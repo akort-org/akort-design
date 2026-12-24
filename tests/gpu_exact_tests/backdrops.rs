@@ -222,6 +222,8 @@ impl Scene<'_> {
             fill_rule: RULE,
             transform,
             radius: self.random.between(2.0, 12.0),
+            is_rect: true,
+            is_in_round_clip: false,
         }
     }
 

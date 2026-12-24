@@ -139,7 +139,7 @@ pub(super) fn blur_seen(
     let size = size_of_texture(&source);
     let radius = kernel_radius(sigma);
     let areas = exact_blur_areas(size, radius, seen, hidden);
-    if runs_exactly(session, sigma, &areas, 1) {
+    if runs_exactly(session, sigma, &areas) {
         let format = source.key().format;
         return exact_blur(session, (exact, format), source, sigma, radius, &areas);
     }
@@ -150,54 +150,19 @@ fn kernel_radius(sigma: f32) -> u32 {
     (sigma * 3.0).ceil().min(MAX_KERNEL_RADIUS as f32) as u32
 }
 
-/// Whether the work cap has room for `count` exact blurs over `areas`.
-fn runs_exactly(
-    session: &GpuReplaySession<'_>,
-    sigma: f32,
-    areas: &[Vec<FrameArea>; 2],
-    count: u64,
-) -> bool {
+/// Whether the work cap has room for an exact blur over `areas`.
+fn runs_exactly(session: &GpuReplaySession<'_>, sigma: f32, areas: &[Vec<FrameArea>; 2]) -> bool {
     let work = &session.work;
     let left = (work.usable_for_large_blurs()).saturating_sub(work.texel_ops());
     let taps = 2 * kernel_radius(sigma) + 1;
     let [horizontal, vertical] = areas.each_ref().map(|areas| pass_texels(areas, taps));
-    let cost = horizontal.saturating_add(vertical).saturating_mul(count);
+    let cost = horizontal.saturating_add(vertical);
     !is_large_blur(sigma)
         || match work.large_blurs {
             LargeBlurs::AsWorkAllows => cost <= left,
             LargeBlurs::Exact => true,
             LargeBlurs::Pyramid => false,
         }
-}
-
-/// Blurs premultiplied `Rgba8Unorm` textures of one size alike, right in `seen`, for a later division of one by another.
-///
-/// What lies beyond them weighs nothing, and the sums are not rounded. A pyramid, which is reported, repeats their edges instead.
-pub(super) fn blur_covered(
-    session: &mut GpuReplaySession<'_>,
-    sources: Vec<PooledTexture>,
-    sigma: f32,
-    seen: FrameArea,
-) -> DesignResult<Vec<PooledTexture>> {
-    let (pipes, radius) = (session.pipes, kernel_radius(sigma));
-    let Some(size) = sources.first().map(size_of_texture) else {
-        return Ok(sources);
-    };
-    let areas = exact_blur_areas(size, radius, seen, None);
-    let is_exact = runs_exactly(session, sigma, &areas, sources.len() as u64);
-    let blurs = sources.into_iter().map(|source| {
-        if is_exact {
-            let into = (&pipes.blur_covered_1x, PoolTextureFormat::Rgba16Float);
-            return exact_blur(session, into, source, sigma, radius, &areas);
-        }
-        let pyramid = [
-            &pipes.blur_rgba_1x,
-            &pipes.blur_downsample_2x_rgba,
-            &pipes.blur_upsample_linear_rgba,
-        ];
-        pyramid_blur(session, pyramid, source, sigma)
-    });
-    blurs.collect()
 }
 
 /// Shrinks `source`, blurs it and scales it up again, which is reported.

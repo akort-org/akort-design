@@ -74,12 +74,14 @@ pub(super) struct ClipSource {
 }
 
 impl ClipSource {
-    /// Keeps the inside of a path that the dispatcher has checked.
-    pub(super) fn new(path: PathId, rule: PathFillRule, transform: Transform2D) -> Self {
-        Self {
-            path: Some((path, rule, transform)),
-            inverted: false,
-        }
+    /// What it keeps or, if it is inverted, hides; `None` without a path.
+    pub(super) fn outline(&self) -> Option<EffectSource> {
+        let (path, fill_rule, transform) = self.path?;
+        Some(EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        })
     }
 
     /// Outline in pixels of the current frame, whichever frame the clip belongs to.
@@ -88,24 +90,12 @@ impl ClipSource {
         session: &mut GpuReplaySession<'_>,
         dl: &DisplayList,
     ) -> DesignResult<FlattenedPath> {
-        let size = session.current_frame()?.size;
-        self.flatten_over(session, dl, [0; 2], size)
-    }
-
-    /// [`Self::flatten`] for `size` pixels from `corner` of the current frame, counted from there.
-    pub(super) fn flatten_over(
-        &self,
-        session: &mut GpuReplaySession<'_>,
-        dl: &DisplayList,
-        corner: [i32; 2],
-        size: [u32; 2],
-    ) -> DesignResult<FlattenedPath> {
         let Some((path, rule, transform)) = self.path else {
             let (path, rule) = (PathData::empty(), PathFillRule::NonZero);
-            return session.flatten_in(&path, rule, &Transform2D::identity().into(), size);
+            return session.flatten(&path, rule, &Transform2D::identity().into());
         };
-        let canvas_ts = session.canvas_ts(transform)?.cropped_at(corner);
-        session.flatten_in(path_data(dl, path)?, rule, &canvas_ts, size)
+        let canvas_ts = session.canvas_ts(transform)?;
+        session.flatten(path_data(dl, path)?, rule, &canvas_ts)
     }
 }
 

@@ -1,35 +1,28 @@
-//! What a background blur sees: the page behind the export, then every open surface from the root inwards, all under the open clips.
+//! What a background blur sees: the page behind the export, then every open surface from the root inwards, in the box that the open clips leave; and its blur.
 
-use tiny_skia::{Pixmap, PremultipliedColorU8};
+use std::ops::Range;
 
-use super::{PixelRegion, ResolvedBgBlur};
+use tiny_skia::{FillRule, PathBuilder, Pixmap, PremultipliedColorU8};
+
+use super::{CanvasFrame, PixelRegion, ResolvedBgBlur, canvas_path_bounds};
 use crate::error::{DesignError, DesignResult};
 use crate::limits::MemoryReservation;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::DisplayList;
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma};
-use crate::raster::exact::over;
+use crate::raster::exact::lattice::{BlurredCanvas, CanvasAxis, Lattice};
+use crate::raster::exact::noise::NoiseTile;
+use crate::raster::exact::{PASS_COUNT, dithered, over, store};
 use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
-use crate::raster::paint::{self, Coverage};
+use crate::raster::paint;
 use crate::raster::surface::source_over_premul;
 
 /// Pixels that stand in for a part of the innermost surface, and where they lie in it.
 pub(super) type Scratch<'p> = (&'p Pixmap, PixelRegion);
 
-/// What a background blur reads, without what is cut off.
-struct Canvas {
-    pixels: Pixmap,
-    page: CanvasPage,
-    /// What the cuts leave; `None` where the page is opaque, so that the alpha says the same, or where nothing is cut.
-    coverage: Option<Vec<u8>>,
-    /// Held as long as the pixels.
-    res: MemoryReservation,
-    _coverage_res: MemoryReservation,
-}
-
 impl CpuTinySkiaBackend<'_> {
-    /// The blurred canvas in `region` of the innermost surface.
+    /// The blurred canvas in `region` of the innermost surface, which the box of the glass touches.
     pub(super) fn blurred_canvas(
         &mut self,
         dl: &DisplayList,
@@ -37,29 +30,8 @@ impl CpuTinySkiaBackend<'_> {
         scratch: Option<Scratch<'_>>,
         blur: &ResolvedBgBlur,
         region: PixelRegion,
+        in_layer: bool,
     ) -> DesignResult<(Pixmap, MemoryReservation)> {
-        let mut canvas = self.canvas_behind(dl, surfaces, scratch, region, blur)?;
-        let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
-        let coverage = match (canvas.page, canvas.coverage.as_deref()) {
-            (CanvasPage::Opaque, _) => Coverage::Alpha,
-            (_, Some(plane)) => Coverage::Plane(plane),
-            (_, None) => Coverage::Full,
-        };
-        self.run_with_eviction_retry(|budget| {
-            paint::blur_covered_pixmap(&mut canvas.pixels, coverage, sigma, budget)
-        })?;
-        Ok((canvas.pixels, canvas.res))
-    }
-
-    /// The canvas as far as the outline of the glass and the open clips leave it.
-    fn canvas_behind(
-        &mut self,
-        dl: &DisplayList,
-        surfaces: &SurfaceStack<'_>,
-        scratch: Option<Scratch<'_>>,
-        region: PixelRegion,
-        blur: &ResolvedBgBlur,
-    ) -> DesignResult<Canvas> {
         let (left, top) = region.origin();
         let view = surfaces.view().shifted(left, top);
         let (x, y) = view.roi_offset;
@@ -71,54 +43,101 @@ impl CpuTinySkiaBackend<'_> {
         }
         let size = [region.width(), region.height()];
         let mut layers = Layers::new(&seen, [x as i64, y as i64], size)?;
-        let width = size[0] as usize;
         let underlay = dl.underlay.as_deref();
-        let page = CanvasPage::of(underlay);
-
         let (mut pixels, res) = self.ground(underlay, view, size)?;
-        for (y, row) in rows(&mut pixels, width) {
+        for (y, row) in rows(&mut pixels, size[0] as usize) {
             layers.lay_over(row, y);
         }
-        if page == CanvasPage::Unknown {
-            self.close_gaps(&mut pixels, underlay, view, &layers)?;
-        }
-        let (mut outline, _outline_res) =
-            self.alloc_mask_evicting(region.width(), region.height())?;
-        let local_ts = region.localize(blur.transform);
-        outline.fill_path(&blur.path, blur.fill_rule, true, local_ts);
-        let own = Window {
-            first: 0,
-            stride: width,
-        };
-        layers.clips.push((outline.data(), own));
-        let mut is_cut = false;
-        for (y, row) in rows(&mut pixels, width) {
-            let cut = |x: usize, cover| {
-                is_cut |= cover < 255;
-                row[x] = scale_premul(row[x], cover);
-            };
-            layers.cut(y, cut, width);
-        }
-        let mut coverage_res = self.try_reserve_evicting(0)?;
-        let coverage = if page == CanvasPage::Opaque || !is_cut {
+        let page = CanvasPage::of(underlay);
+        let turned = if blur.is_upright {
             None
         } else {
-            let len = width * size[1] as usize;
-            coverage_res = self.try_reserve_evicting(len)?;
-            let mut coverage = vec![255_u8; len];
-            for (y, row) in coverage.chunks_exact_mut(width).enumerate() {
-                let scaled = |v: u8, cover: u8| (u16::from(v) * u16::from(cover) + 127) / 255;
-                layers.cut(y, |x, cover| row[x] = scaled(row[x], cover) as u8, width);
-            }
-            Some(coverage)
+            let (mut mask, res) = self.alloc_mask_evicting(size[0], size[1])?;
+            let own_box = PathBuilder::from_rect(blur.path.bounds());
+            let transform = region.localize(blur.transform);
+            mask.fill_path(&own_box, FillRule::Winding, true, transform);
+            Some((mask, res))
         };
-        Ok(Canvas {
-            pixels,
-            page,
-            coverage,
-            res,
-            _coverage_res: coverage_res,
-        })
+        if let Some((mask, _)) = &turned {
+            let window = Window {
+                first: 0,
+                stride: size[0] as usize,
+            };
+            layers.clips.push((mask.data(), window));
+        }
+        match page {
+            CanvasPage::Unknown => self.close_gaps(&mut pixels, underlay, view, &layers)?,
+            // What a round clip hides is closer to nothing than to what lies beside it.
+            CanvasPage::Opaque => {
+                for (y, row) in rows(&mut pixels, size[0] as usize) {
+                    layers.cut(y, row);
+                }
+            }
+            CanvasPage::Translucent => {}
+        }
+
+        let Some(open) = layers.clip_box(size) else {
+            return Ok((pixels, res));
+        };
+        let corner = CanvasFrame::new(view, dl.crop_bounds).texel();
+        let transform = region.localize(blur.transform);
+        let Some(glass) = canvas_path_bounds(&blur.path, transform) else {
+            return Ok((pixels, res));
+        };
+        let radius = f64::from(blur.radius) * f64::from(self.eff_scale);
+        let lattice = Lattice::of_glass(radius, blur.is_rect && !in_layer, blur.is_in_round_clip);
+        let axes = [0, 1].map(|axis: usize| {
+            let from = corner[axis];
+            let shown = open[axis].start + from..open[axis].end + from;
+            let glass = [glass[axis], glass[axis + 2]].map(|edge| edge + f64::from(from));
+            CanvasAxis::new(lattice, axis, shown.clone(), glass, shown)
+        });
+        self.blur_in_place(
+            &mut pixels,
+            (lattice, page == CanvasPage::Opaque),
+            &axes,
+            corner,
+        )?;
+        Ok((pixels, res))
+    }
+
+    /// Replaces the texels of `axes` by the average of the four blurred passes; `corner` is the canvas texel of the first pixel.
+    fn blur_in_place(
+        &mut self,
+        pixels: &mut Pixmap,
+        (lattice, is_opaque): (Lattice, bool),
+        axes: &[CanvasAxis; 2],
+        corner: [i32; 2],
+    ) -> DesignResult<()> {
+        let axes = axes.each_ref();
+        let _cells_res = self.try_reserve_evicting(BlurredCanvas::bytes(axes))?;
+        let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
+        let stride = pixels.width() as usize;
+        let at = |x: i32, y: i32| (y - corner[1]) as usize * stride + (x - corner[0]) as usize;
+        let data = pixels.data_mut().as_chunks_mut::<4>().0;
+        let blurred = BlurredCanvas::new(lattice, axes, is_opaque, |x, y| data[at(x, y)]);
+        let [across, down] = axes;
+        for (y, step) in (down.seen.start..).zip(&down.steps) {
+            let row = blurred.row(step);
+            for (x, right) in (across.seen.start..).zip(&across.steps) {
+                let offset = noise.at(x as u32, y as u32);
+                let mut sums = [0_u32; 4];
+                for pass in 0..PASS_COUNT {
+                    let color = row.evaluate(right, pass);
+                    if color[3] <= 0.0 {
+                        continue;
+                    }
+                    let color = dithered(color, offset);
+                    for (sum, channel) in sums.iter_mut().zip(color) {
+                        *sum += u32::from(store(channel));
+                    }
+                }
+                let [r, g, b, a] = sums.map(|sum| ((sum + 2) / 4) as u8);
+                // tiny-skia refuses the rgb above alpha that dither gives.
+                data[at(x, y)] = [r.min(a), g.min(a), b.min(a), a];
+            }
+        }
+        Ok(())
     }
 
     /// Lays a wider blur of `canvas`, itself laid over itself until it is opaque, below it; the GPU runs the same steps.
@@ -216,13 +235,37 @@ impl<'s> Layers<'s> {
         }
     }
 
-    /// Calls `scale` with what each clip leaves of the pixels of row `y`.
-    fn cut(&self, y: usize, mut scale: impl FnMut(usize, u8), width: usize) {
+    /// Leaves of the pixels of row `y` what the clips do.
+    fn cut(&self, y: usize, row: &mut [PremultipliedColorU8]) {
         for (mask, window) in &self.clips {
-            for (x, &cover) in window.row(mask, y)[..width].iter().enumerate() {
-                scale(x, cover);
+            for (px, &cover) in row.iter_mut().zip(window.row(mask, y)) {
+                *px = scale_premul(*px, cover);
             }
         }
+    }
+
+    /// The box of all pixels that no clip hides; `None` if there are none.
+    ///
+    /// Round corners of a clip cut nothing that a glass blurs.
+    fn clip_box(&self, [width, height]: [u32; 2]) -> Option<[Range<i32>; 2]> {
+        let (mut across, mut down) = (0..width as usize, 0..height as usize);
+        for (mask, window) in &self.clips {
+            let (mut left, mut right) = (usize::MAX, 0);
+            let (mut top, mut bottom) = (usize::MAX, 0);
+            for y in down.clone() {
+                let row = &window.row(mask, y)[..width as usize];
+                let Some(first) = row.iter().position(|cover| *cover > 0) else {
+                    continue;
+                };
+                let last = row.iter().rposition(|cover| *cover > 0).unwrap_or(first);
+                (left, right) = (left.min(first), right.max(last + 1));
+                (top, bottom) = (top.min(y), y + 1);
+            }
+            across = across.start.max(left)..across.end.min(right);
+            down = down.start.max(top)..down.end.min(bottom);
+        }
+        let is_seen = !across.is_empty() && !down.is_empty();
+        is_seen.then(|| [across, down].map(|axis| axis.start as i32..axis.end as i32))
     }
 }
 

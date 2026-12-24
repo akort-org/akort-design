@@ -38,6 +38,8 @@ fn glass(path: PathId) -> BgBlurSpec {
         fill_rule: PathFillRule::NonZero,
         transform: Transform2D::identity(),
         radius: 3.0,
+        is_rect: true,
+        is_in_round_clip: false,
     }
 }
 

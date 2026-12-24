@@ -74,6 +74,12 @@ pub(super) fn tent_reach_px(radius: f32, eff_scale: f32) -> f64 {
     }
 }
 
+/// How far a blur from `exact::lattice` reads or reaches, in canvas texels.
+pub(super) fn lattice_blur_px(radius: f32, eff_scale: f32) -> f64 {
+    // Two cells more, which are a 32nd of the radius or up to about three texels wide.
+    tent_reach_px(radius, eff_scale) * (1.0 + 3.0 / 32.0) + 8.0
+}
+
 /// `rect` and `radius` of an `EffectSource::RoundRect`, which hold the spread already.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RoundRectCaster {
@@ -106,14 +112,11 @@ pub(super) fn tent_fallback_diagnostic(reason: &str) -> CapabilityDiagnostic {
 }
 
 /// What lies at the bottom of the canvas behind a background blur.
-///
-/// Figma leaves out what clips, the outline of the glass and the edge of the canvas cut off, and the rest of the kernel makes up for it. So the blurred canvas is divided by the equally blurred coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CanvasPage {
-    /// The alpha of the canvas is its coverage.
     Opaque,
     Translucent,
-    /// A list that knows no page; gaps that no clip cuts are closed with the colours around them.
+    /// A list that knows no page; gaps in what it draws are closed with the colours around them.
     Unknown,
 }
 
@@ -180,6 +183,13 @@ fn turned_shadow(
     ];
     let is_visible = x0 < x1 && y0 < y1;
     Ok((is_visible.then_some(tent), reach))
+}
+
+/// Whether a glass under this transform has a box of its own that is upright on the canvas.
+///
+/// The backdrop of a turned one is cut to the turned box, and Figma draws it through a layer.
+pub(super) fn is_upright_glass(ts: Transform2D) -> bool {
+    (ts.m01 == 0.0 && ts.m10 == 0.0) || (ts.m00 == 0.0 && ts.m11 == 0.0)
 }
 
 /// The error says why this shadow has no closed form, so that its path is drawn instead.

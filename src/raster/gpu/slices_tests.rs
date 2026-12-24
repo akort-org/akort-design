@@ -10,6 +10,7 @@ use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
     ResolvedPaint,
 };
+use crate::raster::effects::lattice_blur_px;
 
 const RULE: PathFillRule = PathFillRule::NonZero;
 const IDENTITY: Transform2D = Transform2D {
@@ -24,7 +25,7 @@ const POP: PaintCmd = PaintCmd::PopIsolatedLayer;
 const POP_THROUGH: PaintCmd = PaintCmd::PopPassThroughLayer;
 /// Bytes per texel of a frame, whose draws may all read its backdrop, and of the canvas behind a background blur.
 const FRAME: u64 = 4 * 4 + 4 * 8 + 4 * 4;
-const BACKDROP: u64 = FRAME + 4;
+const BACKDROP: u64 = 3 * 4 * 4 + 4;
 /// A layer is averaged before it closes, and one that starts with the pixels below it keeps them.
 const LAYER: u64 = FRAME + 4;
 const THROUGH: u64 = LAYER + 4;
@@ -33,6 +34,11 @@ const MASK: u64 = 4 + 4 * 8 + 3;
 /// Texels that every reach keeps for regions rounded outwards, and that the fill behind a glass reads.
 const EDGE: u32 = 2;
 const FILL: u32 = 3 * 8;
+
+/// Texels that a glass whose radius is `sigma` at scale 1, and so twice that on the canvas, reads around those it shows.
+fn glass_reach(sigma: f32) -> u32 {
+    lattice_blur_px(sigma, 2.0).ceil() as u32 + FILL + EDGE
+}
 
 fn canvas(output: [u32; 2]) -> Canvas {
     let target = GpuReplayTarget {
@@ -155,6 +161,8 @@ fn spec(radius: f32) -> BgBlurSpec {
         fill_rule: RULE,
         transform: IDENTITY,
         radius,
+        is_rect: true,
+        is_in_round_clip: false,
     }
 }
 
@@ -287,7 +295,7 @@ fn a_cut_avoids_what_it_would_have_to_draw_twice() {
     // The glass ends at the cut in the middle or lies far from it.
     assert_eq!(cut(100.0, 300.0, 20.0), (1024, halves.clone()));
     // Across that cut, a glass that is not large costs less than slices of 512 and 1536 texels.
-    let reach = 3 * 20 + FILL + EDGE;
+    let reach = glass_reach(20.0);
     assert_eq!(cut(400.0, 200.0, 20.0), (1024 + reach, halves));
 }
 
@@ -320,14 +328,14 @@ fn only_what_effects_read_of_the_canvas_widens_a_root() {
     assert_eq!(root(vec![shadow(OUTLINE, BlendMode::Normal)]), 0);
     assert_eq!(root(vec![blurred(10.0), fill(PathId(0)), POP]), 0);
     // Every glass sees the one before it, and fills holes with a blur of radius 8 first.
-    let first = 30 + FILL + EDGE;
+    let first = glass_reach(10.0);
     assert_eq!(root(vec![glass(10.0)]), first);
     assert_eq!(
         root(vec![glass(10.0), glass(4.0)]),
-        first + 12 + FILL + EDGE
+        first + glass_reach(4.0)
     );
     let large = 256 + 64 + 16;
-    assert_eq!(root(vec![glass(60.0)]), 3 * 60 + 64 + 16 + FILL + EDGE);
+    assert_eq!(root(vec![glass(60.0)]), glass_reach(60.0));
     assert_eq!(
         root(vec![pass_through(Some(100.0)), POP_THROUGH]),
         large + EDGE
@@ -359,7 +367,7 @@ fn a_glass_that_lies_apart_from_a_core_costs_it_nothing() {
     }
     // Where it does not begin in the core, only the part near the core is read.
     let core = rows(1024, 1536);
-    let read = 30 + FILL + EDGE;
+    let read = glass_reach(10.0);
     assert_eq!(cutter.needs(core).root, rows(1024, 1536 + read));
 }
 
@@ -507,7 +515,7 @@ fn the_canvas_behind_a_background_blur_counts_too() {
     let in_layer = vec![plain_or_full(None), glass(10.0), glass(10.0), POP];
     assert_eq!(peak(in_layer, all), root + 200 * 2000 * LAYER + blur);
     // A window that ends in the glass opens only the part it reads.
-    let read = 100 + 1 + 30 + FILL + EDGE;
+    let read = 100 + 1 + glass_reach(10.0);
     let part = 200 * u64::from(read) * BACKDROP;
     assert_eq!(
         peak(vec![glass(10.0)], rows(0, 700)),
@@ -522,7 +530,7 @@ fn the_canvas_behind_a_background_blur_counts_too() {
         bounds_hint: None,
     };
     let needs = Cutter::new(&dl(vec![over, fill(PathId(0)), POP]), &canvas).needs(rows(0, 700));
-    let window = 700 + 30 + FILL + EDGE;
+    let window = 700 + glass_reach(10.0);
     assert_eq!(needs.root, rows(0, window));
     let window = 200 * u64::from(window);
     // The blur is drawn over a copy of the frame below, whose average stays, beside the pixels of the layer.

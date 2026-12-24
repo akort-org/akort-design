@@ -3,10 +3,10 @@ use wgpu::BindingResource::{Sampler, TextureView as View};
 use super::super::device::PooledTexture;
 use super::super::flatten::{FlattenedPath, WindingRoute};
 use super::super::pack::{
-    COMPOSITE_MODE_BG_BLUR_LERP, CompositeUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP,
-    PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
+    COMPOSITE_MODE_BG_BLUR_LERP, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST,
+    PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
 };
-use super::super::pipelines::paint_uniform_binding;
+use super::super::pipelines::{ClipPair, paint_uniform_binding};
 use super::super::replay_draw::{Fan, FanTarget};
 use super::super::replay_state::{FrameArea, GpuReplaySession};
 use super::passes::{
@@ -129,13 +129,14 @@ pub(super) fn composite_image(
     Ok(())
 }
 
-/// Lerps the samples inside `flat`, under the active clips, towards the 1x `blurred` pixels of `region`.
-pub(super) fn lerp_into_path(
+/// Draws over the samples of `region` inside `flat`, under the active clips; `bind` gets a snapshot of the frame, and every sample loads `loads` texels beside it.
+pub(super) fn draw_into_path(
     session: &mut GpuReplaySession<'_>,
     flat: &FlattenedPath,
     region: Region,
-    blurred: &PooledTexture,
-    opacity: f32,
+    loads: u64,
+    pipelines: &ClipPair<wgpu::RenderPipeline>,
+    bind: impl FnOnce(&GpuReplaySession<'_>, &wgpu::TextureView) -> wgpu::BindGroup,
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
     let Some(visible) = session.visible_area(region.min, region.max)? else {
@@ -143,9 +144,13 @@ pub(super) fn lerp_into_path(
     };
     let converts = flat.route != WindingRoute::Stencil8;
     session.charge_flattened_draw(flat, 0)?;
-    // Each sample of the lerp loads backdrop and blur, and the conversion loads the winding.
-    let draws = 1 + u64::from(converts);
-    session.charge(covers_cost(draws, draws + 1, visible.size()))?;
+    // The conversion loads the winding.
+    let conversion = u64::from(converts);
+    session.charge(covers_cost(
+        1 + conversion,
+        conversion + 1 + loads,
+        visible.size(),
+    ))?;
     let backdrop = session.copy_backdrop_msaa(visible)?;
     let paint = image_paint(target, [0; 2], target, 1.0, BlendMode::Normal);
     let (mesh, paint) = (
@@ -153,14 +158,7 @@ pub(super) fn lerp_into_path(
         session.upload_paint_uniform(&paint)?,
     );
     let fan = Fan::new(session, flat, Some(mesh), paint)?;
-    let mode = COMPOSITE_MODE_BG_BLUR_LERP;
-    let uniform = CompositeUniform {
-        opacity,
-        ..region_uniform(mode, region.origin(), region.size(), target)
-    };
-    let (blurred, backdrop_view) = (view_of(blurred), view_of(&backdrop));
-    let textures = [Some(&blurred), None, Some(&backdrop_view)];
-    let lerp = composite_groups(session, uniform, textures)?;
+    let inputs = bind(session, &view_of(&backdrop));
     let clipped = session.sync_clips(visible)?;
     let winding = fan.winding(session, target, FrameArea::full(target))?;
     let winding = winding.as_ref().map(|total| {
@@ -176,6 +174,8 @@ pub(super) fn lerp_into_path(
         }
         None => fan.stencil(pass, pipes, FanTarget::Color),
     }
-    lerp.draw(pass, pipes.bg_blur_lerp_msaa_4x.select(clipped));
+    pass.set_pipeline(pipelines.select(clipped));
+    pass.set_bind_group(0, &inputs, &[]);
+    pass.draw(0..3, 0..1);
     Ok(())
 }

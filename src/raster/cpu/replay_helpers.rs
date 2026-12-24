@@ -10,6 +10,7 @@ use crate::raster::cpu::{BooleanCoverage, CpuReplayParams, CpuTinySkiaBackend, R
 use crate::raster::display_list::{
     BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
 };
+use crate::raster::effects::is_upright_glass;
 use crate::raster::effects::tent_reach_px;
 use crate::raster::paint::dilate_or_erode_alpha;
 use crate::raster::raster_shadow::lattice_reach_px;
@@ -153,6 +154,9 @@ pub(super) fn resolve_bg_blur(
         fill_rule: spec.fill_rule.to_skia(),
         transform: view.canvas_ts(spec.transform),
         radius: spec.radius,
+        is_rect: spec.is_rect,
+        is_upright: is_upright_glass(spec.transform),
+        is_in_round_clip: spec.is_in_round_clip,
     }))
 }
 

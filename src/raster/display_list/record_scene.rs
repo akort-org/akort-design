@@ -8,6 +8,7 @@ use crate::ir::{
     NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Transform2D,
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
+use crate::raster::effects::is_upright_glass;
 use crate::raster::geometry::scale_vector_path_for_node;
 use crate::raster::transforms::{compute_crop_bounds_from_world_ts, subtree_has_unbounded_ink};
 use crate::raster::{
@@ -20,7 +21,7 @@ use super::record_fills::{push_fills, record_path_fills};
 use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
 use super::record_silhouette::record_silhouette;
-use super::record_strokes::{all_subpaths_closed, prepare_node_strokes};
+use super::record_strokes::{all_subpaths_closed, is_rect_like_kind, prepare_node_strokes};
 use super::record_text::{record_text_node, text_outline};
 use super::{
     BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
@@ -432,10 +433,11 @@ fn pass_through_roi_bounds(
         .then_some([x, y, x + w, y + h])
 }
 
-/// The radius of each background blur that shows, with the index of its effect.
+/// The radius of each background blur that shows, with the index of its effect; Figma draws none without a fill over it.
 fn visible_background_blurs(node: &NodeRecord) -> impl Iterator<Item = (usize, f32)> + '_ {
     let effects = node.effects.iter().enumerate();
     effects
+        .filter(|_| has_visible_fill(node))
         .filter(|(_, e)| e.visible)
         .filter_map(|(at, e)| match e.kind {
             EffectKind::BackgroundBlur { radius } if radius.is_finite() && radius > 0.0 => {
@@ -457,6 +459,7 @@ fn collect_background_blurs(
     let Some((path, fill_rule)) = shape.recorded(ctx)? else {
         return Ok(Vec::new());
     };
+    let is_in_round_clip = ctx.builder.has_open_round_clip();
     for (effect, _) in visible_background_blurs(node) {
         report_gaussian(ctx, node, effect)?;
     }
@@ -466,6 +469,8 @@ fn collect_background_blurs(
             fill_rule,
             transform,
             radius,
+            is_rect: is_rect_like_kind(node.kind) && is_upright_glass(transform),
+            is_in_round_clip,
         })
         .collect())
 }

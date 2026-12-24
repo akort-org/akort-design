@@ -80,22 +80,6 @@ fn fs_blur_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(q.r, 0.0, 255.0) / 255.0, 0.0, 0.0, 1.0);
 }
 
-// Taps beyond the texture are left out, for a later division by what the others weigh.
-@fragment
-fn fs_blur_covered(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = vec2<i32>(pos.xy);
-    let dir = vec2<i32>(u.params.xy);
-    let radius = kernel_radius();
-    var acc = vec4<f32>(0.0);
-    for (var o = -radius; o <= radius; o++) {
-        let tap = at + dir * o;
-        if all(tap == clamp_texel(tap)) {
-            acc += unfused(textureLoad(src_tex, tap, 0) * weights[u32(abs(o))]);
-        }
-    }
-    return acc;
-}
-
 // Pass 1 to Rgba16Sint: horizontal blur of (src_tex = blended layer) - (orig_tex = destination).
 @fragment
 fn fs_passthrough_delta_h(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<i32> {

@@ -792,6 +792,8 @@ fn display_list_reservation_covers_allocated_capacity() {
         fill_rule: PathFillRule::NonZero,
         transform: identity,
         radius: 2.0,
+        is_rect: true,
+        is_in_round_clip: false,
     };
     for _ in 0..3 {
         let layer = PaintCmd::PushIsolatedLayer {

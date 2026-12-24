@@ -8,8 +8,10 @@ use super::store::{STORE_LEVELS, store, store_level};
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use silhouette::RowScan;
 
+mod canvas;
 mod silhouette;
 
+pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep};
 pub use silhouette::Silhouette;
 
 const TILE_TEXELS: i64 = 512;
@@ -25,6 +27,8 @@ const RADIUS_PARTS: i64 = 16;
 pub const SHARE_ONE: u32 = 1 << 8;
 /// Parts of a cell in which its halves lean, by one part of a tap.
 const LEAN_ONE: u32 = 2 * TAP_PARTS as u32;
+/// One over 255 bytes of 65,536 parts; the shaders have the same digits.
+const PART_TO_UNIT: f32 = 5.983_839e-8;
 /// The plane of a channel that is 0 everywhere.
 pub const NO_PLANE: u32 = u32::MAX;
 
@@ -52,7 +56,7 @@ pub struct Lattice {
     cells: i64,
     /// Cells that the texels of the tile hold.
     inside: i64,
-    /// Texels of the silhouette along each side of a cell.
+    /// Texels of the picture that is blurred along each side of a cell.
     per_cell: i64,
     /// Whether the picture has as many texels as it may.
     is_full: bool,
@@ -60,16 +64,35 @@ pub struct Lattice {
     radius: i64,
 }
 
+fn radius_parts(radius: f64) -> i64 {
+    let parts = (radius * RADIUS_PARTS as f64).round().max(1.0);
+    parts.min(f64::from(1 << 24)) as i64
+}
+
 impl Lattice {
     /// `radius` in canvas texels; one without a use is taken for the least or the largest.
     pub fn new(radius: f64) -> Self {
-        let radius = (radius * RADIUS_PARTS as f64).round().max(1.0);
-        let radius = radius.min(f64::from(1 << 24)) as i64;
-        let per_cell = if radius <= UNREDUCED_RADIUS * RADIUS_PARTS {
-            1
+        let is_small = radius_parts(radius) <= UNREDUCED_RADIUS * RADIUS_PARTS;
+        Self::reduced_by(radius, if is_small { 1 } else { 2 })
+    }
+
+    /// Of a background blur: Figma reduces the picture only for a rectangle that it draws straight onto the canvas, not through a layer or a mask.
+    ///
+    /// It draws the canvas into the reduced picture itself, but the content of a round clip into one that is still to be reduced.
+    pub fn of_glass(radius: f64, is_straight: bool, is_in_round_clip: bool) -> Self {
+        let mut lattice = if is_straight {
+            Self::new(radius)
         } else {
-            2
+            Self::reduced_by(radius, 1)
         };
+        if !is_in_round_clip {
+            lattice.per_cell = 1;
+        }
+        lattice
+    }
+
+    fn reduced_by(radius: f64, per_cell: i64) -> Self {
+        let radius = radius_parts(radius);
         let texels = TILE_TEXELS * RADIUS_PARTS;
         let most = PICTURE_TEXELS / per_cell;
         let full = rounded(texels * most, texels + 2 * radius);
@@ -577,8 +600,6 @@ impl LatticeShadow {
 impl LatticeTables {
     /// The premultiplied colour of a texel in a pass, counted from the first one, in units; nothing is drawn where its alpha is 0.
     pub fn evaluate(&self, column: usize, row: usize, pass: usize) -> [f32; 4] {
-        /// One over 255 bytes of 65,536 parts; the shader has the same digits.
-        const PART_TO_UNIT: f32 = 5.983_839e-8;
         let (x, y) = (self.columns[column], self.rows[row]);
         self.planes.map(|plane| {
             if plane == NO_PLANE {

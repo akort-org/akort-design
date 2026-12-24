@@ -540,6 +540,8 @@ mod tests {
             fill_rule: PathFillRule::NonZero,
             transform: ID,
             radius: 2.0,
+            is_rect: true,
+            is_in_round_clip: false,
         };
         let stroke = StrokeSpec {
             weight: 1.0,

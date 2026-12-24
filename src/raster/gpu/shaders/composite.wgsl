@@ -15,8 +15,6 @@ struct CompositeUniform {
 @group(1) @binding(2) var tex_c_msaa: texture_multisampled_2d<f32>;
 @group(1) @binding(3) var tex_sampler: sampler;
 
-// fs_divide_coverage flag bit in u.modes.z.
-const COVERAGE_IN_TEX_B: u32 = 1u;
 // fs_shadow_tint_knockout flag bits in u.modes.z: drop shadow hidden behind its node, inner shadow kept inside it.
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1u;
 const SHADOW_KEEP_INSIDE_SHAPE: u32 = 2u;
@@ -126,25 +124,6 @@ fn fs_mask_subtract(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
     let a = to_bytes(textureLoad(tex_a, at, 0)).r;
     let b = to_bytes(textureLoad(tex_b, at, 0)).r;
     return coverage(mul_coverage(a, 255u - b));
-}
-
-// tex_a: blurred canvas without what is cut off, not divided by its weights; tex_b: the coverage that is left, blurred alike. Without it the alpha of tex_a is that coverage.
-@fragment
-fn fs_divide_coverage(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = target_texel(pos);
-    let sum = textureLoad(tex_a, at, 0);
-    var covered = sum.a;
-    if (u.modes.z & COVERAGE_IN_TEX_B) != 0u {
-        covered = textureLoad(tex_b, at, 0).a;
-    }
-    let part = min(sum, vec4<f32>(covered));
-    let color = vec4<f32>(
-        div_exact(part.r, covered),
-        div_exact(part.g, covered),
-        div_exact(part.b, covered),
-        div_exact(part.a, covered),
-    );
-    return from_bytes(vec4<u32>(unfused(color * 255.0) + vec4<f32>(0.5)));
 }
 
 // tex_a: spread and blurred R8 shadow region; tex_b: unblurred R8 shape on the same grid; u.color: straight RGBA.

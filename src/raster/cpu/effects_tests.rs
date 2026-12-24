@@ -62,6 +62,8 @@ fn glass(b: &mut DisplayListBuilder, xywh: [f32; 4]) {
         fill_rule: RULE,
         transform: Transform2D::identity(),
         radius: 8.0,
+        is_rect: true,
+        is_in_round_clip: false,
     };
     b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
         .unwrap();
@@ -107,6 +109,13 @@ fn rgba(image: &Pixmap, x: u32, y: u32) -> [u8; 4] {
     [px.red(), px.green(), px.blue(), px.alpha()]
 }
 
+/// A glass is dithered, so it may be a level beside what it blurs.
+#[track_caller]
+fn assert_near(actual: [u8; 4], expected: [u8; 4]) {
+    let is_near = actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
+    assert!(is_near, "{actual:?} instead of {expected:?}");
+}
+
 #[test]
 fn a_background_blur_sees_nothing_beside_its_shape_or_outside_the_clip() {
     let beside = render(&list(|b| {
@@ -114,7 +123,7 @@ fn a_background_blur_sees_nothing_beside_its_shape_or_outside_the_clip() {
         fill(b, [30.0, 0.0, 30.0, 40.0], BLUE);
         glass(b, [0.0, 0.0, 30.0, 40.0]);
     }));
-    assert_eq!(rgba(&beside, 29, 20), [255, 0, 0, 255]);
+    assert_near(rgba(&beside, 29, 20), [255, 0, 0, 255]);
 
     let clipped = render(&list(|b| {
         fill(b, [0.0, 0.0, 30.0, 40.0], RED);
@@ -132,7 +141,7 @@ fn a_background_blur_sees_nothing_beside_its_shape_or_outside_the_clip() {
     }));
     let [r, _, b, a] = rgba(&clipped, 29, 20);
     assert!(
-        r >= 250 && b == 0 && a >= 250,
+        r >= 250 && b <= 1 && a >= 250,
         "{:?}",
         rgba(&clipped, 29, 20)
     );
@@ -200,8 +209,8 @@ fn a_background_blur_sees_the_page_and_every_open_surface() {
                 b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
             }
         }));
-        assert_eq!(rgba(&image, 11, 20), [6, 6, 6, 255], "nested {nested}");
-        assert_eq!(rgba(&image, 48, 20), [51, 51, 51, 255], "nested {nested}");
+        assert_near(rgba(&image, 11, 20), [6, 6, 6, 255]);
+        assert_near(rgba(&image, 48, 20), [51, 51, 51, 255]);
         assert_eq!(rgba(&image, 5, 20), [0; 4]);
         assert_eq!(rgba(&image, 55, 20), [0; 4]);
     }
@@ -213,21 +222,21 @@ fn a_background_blur_sees_the_page_and_every_open_surface() {
         glass(b, pane);
         b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
     }));
-    assert_eq!(rgba(&covered, 11, 20), [255, 0, 0, 255]);
+    assert_near(rgba(&covered, 11, 20), [255, 0, 0, 255]);
 
     // Without a page colour what is known closes the hole beside the section, near its edge.
     let bare = render(&list(|b| {
         b.set_underlay(page(None));
         glass(b, pane);
     }));
-    assert_eq!(rgba(&bare, 11, 20), [30, 30, 30, 255]);
+    assert_near(rgba(&bare, 11, 20), [30, 30, 30, 255]);
     assert!(rgba(&bare, 33, 20)[3] > 200);
     let veil = ColorRgba::new(1.0, 1.0, 1.0, 0.4);
     let thin = render(&list(|b| {
         b.set_underlay(page(Some(veil)));
         glass(b, pane);
     }));
-    assert_eq!(rgba(&thin, 48, 20), [102; 4]);
+    assert_near(rgba(&thin, 48, 20), [102; 4]);
 }
 
 #[test]
@@ -343,4 +352,75 @@ fn a_hard_inner_shadow_hides_the_content_at_soft_edges() {
         let close = got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2);
         assert!(close, "x {x}: {got:?} is not {want:?}");
     }
+}
+
+/// Green of the 40 pixels from `x + 4` in a glass of radius 8 at `x`, 130 wide, over the bars of Figma's cells BL3-glass: 10 wide, 20 apart, from `x - 10`.
+fn glass_over_bars(x: f32, veil: f32, fade: Option<f32>) -> Vec<u8> {
+    let white = |a| ColorRgba::new(1.0, 1.0, 1.0, a);
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let size = [x as u32 + 200, 20];
+    let crop = [0.0, 0.0, size[0] as f32, size[1] as f32];
+    let mut b = DisplayListBuilder::new(crop, None, budget.clone()).unwrap();
+    let page = DisplayListBuilder::new(crop, Some(white(1.0)), budget).unwrap();
+    b.set_underlay(page.finish());
+    fill(&mut b, crop, white(1.0));
+    let greens = [0.0, 0.0, 0.0, 170.0, 0.0, 0.0, 0.0, 204.0];
+    for (at, green) in greens.into_iter().enumerate() {
+        let bar = [x - 10.0 + 20.0 * at as f32, 0.0, 10.0, 20.0];
+        fill(&mut b, bar, ColorRgba::new(0.0, green / 255.0, 0.0, 1.0));
+    }
+    if let Some(opacity) = fade {
+        b.push_cmd(PaintCmd::PushPassThroughLayer {
+            opacity,
+            layer_blur_radius: None,
+            max_bg_blur_radius: 8.0,
+            roi_scene_bounds: None,
+        })
+        .unwrap();
+    }
+    let pane = [x, 0.0, 130.0, 20.0];
+    glass(&mut b, pane);
+    fill(&mut b, pane, white(veil));
+    if fade.is_some() {
+        b.push_cmd(PaintCmd::PopPassThroughLayer).unwrap();
+    }
+
+    let mut target = Pixmap::new(2 * size[0], 2 * size[1]).unwrap();
+    let params = CpuReplayParams {
+        viewport_ts: Transform::from_scale(2.0, 2.0),
+        eff_scale: 2.0,
+        band_cull_active: false,
+        band_cull_pad_px: 0.0,
+    };
+    let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
+    CpuTinySkiaBackend::new(&NoAssets, budget)
+        .replay_into_pixmap(&b.finish(), &mut target, params, &mut Vec::new())
+        .unwrap();
+    let mean = |column: u32| {
+        let column = 2 * (x as u32 + 4 + column);
+        let columns = (0..2 * size[1]).flat_map(|y| [(column, y), (column + 1, y)]);
+        let sum: u32 = columns
+            .map(|(x, y)| u32::from(rgba(&target, x, y)[1]))
+            .sum();
+        ((sum + 2 * size[1]) / (4 * size[1])) as u8
+    };
+    (0..40).map(mean).collect()
+}
+
+/// The numbers are means over the rows of Figma's export at 1x; the lattice of the other glass is up to 8 levels away.
+#[test]
+fn a_glass_blurs_in_the_cells_that_figma_takes_for_it() {
+    let straight = glass_over_bars(986.0, 0.01, None);
+    let expected = [
+        239, 226, 210, 191, 168, 139, 109, 81, 61, 46, 39, 40, 49, 65, 88, 115, 145, 173, 195, 210,
+        218, 218, 210, 194, 173, 145, 114, 86, 64, 50, 42, 42, 51, 67, 89, 118, 148, 175, 198, 216,
+    ];
+    let is_near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+    assert!(is_near(&straight, &expected), "{straight:?}");
+    let faded = glass_over_bars(218.0, 0.1, Some(0.5));
+    let expected = [
+        249, 243, 236, 227, 217, 204, 62, 49, 40, 33, 29, 30, 34, 40, 51, 64, 205, 218, 228, 235,
+        239, 238, 235, 227, 218, 205, 63, 50, 40, 33, 30, 30, 33, 40, 51, 64, 204, 218, 228, 236,
+    ];
+    assert!(is_near(&faded, &expected), "{faded:?}");
 }

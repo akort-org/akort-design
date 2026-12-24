@@ -390,3 +390,36 @@ fn image_fallback_and_cull_bounds() {
         }
     ));
 }
+
+#[test]
+fn a_glass_needs_a_fill_and_says_how_it_is_drawn() {
+    let blur = || vec![effect(EffectKind::BackgroundBlur { radius: 6.0 })];
+    let specs = |nodes: Vec<NodeRecord>, root: &str| {
+        let list = record_root(nodes, &ResolvedView::default(), root);
+        let commands = list.commands.iter();
+        let specs = commands.filter_map(|cmd| match cmd {
+            PaintCmd::BackgroundBlur { spec, .. } => Some((spec.is_rect, spec.is_in_round_clip)),
+            _ => None,
+        });
+        specs.collect::<Vec<_>>()
+    };
+    let mut glass = filled("n", 0.5);
+    glass.effects = blur();
+    assert_eq!(specs(vec![glass.clone()], "n"), [(true, false)]);
+    let mut bare = glass.clone();
+    bare.fills.clear();
+    assert!(specs(vec![bare], "n").is_empty());
+    let mut oval = glass.clone();
+    oval.kind = NodeKind::Ellipse;
+    assert_eq!(specs(vec![oval], "n"), [(false, false)]);
+
+    let mut frame = filled("root", 1.0);
+    (frame.kind, frame.clips_content) = (NodeKind::Frame, true);
+    frame.children = vec![glass.id.clone()];
+    assert_eq!(
+        specs(vec![frame.clone(), glass.clone()], "root"),
+        [(true, false)]
+    );
+    frame.corner_radii = crate::ir::CornerRadii::uniform(4.0);
+    assert_eq!(specs(vec![frame, glass], "root"), [(true, true)]);
+}

@@ -171,19 +171,17 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
     let identity = Transform2D::identity();
     let canvas = |scale| Canvas::of(&target([1.0, 0.0, 0.0], scale, SIZE), 2);
     let next = |dl: &DisplayList, scale| DoubleExact.after_limit(TEXELS, dl, &canvas(scale));
-    let background_blur = |radius| {
-        list_of(vec![PaintCmd::BackgroundBlur {
-            spec: BgBlurSpec {
-                path: PathId(0),
-                fill_rule: PathFillRule::NonZero,
-                transform: identity,
-                radius,
-            },
+    let layer_blur = |radius| {
+        list_of(vec![PaintCmd::PushIsolatedLayer {
             opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: Some(radius),
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
         }])
     };
     // At scale 1 the radius is the sigma of the 2x frame.
-    let (large, small) = (background_blur(24.5), background_blur(24.0));
+    let (large, small) = (layer_blur(24.5), layer_blur(24.0));
     assert_eq!(next(&large, 1.0), DoublePyramid);
     let last = DoublePyramid.after_limit(TEXELS, &large, &canvas(1.0));
     assert_eq!(last, Single);
@@ -192,6 +190,18 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
     for limit in ["MAX_GPU_VRAM_BYTES", "MAX_GPU_DRAW_CALLS"] {
         assert_eq!(DoubleExact.after_limit(limit, &large, &canvas(1.0)), Single);
     }
+    let glass = list_of(vec![PaintCmd::BackgroundBlur {
+        spec: BgBlurSpec {
+            path: PathId(0),
+            fill_rule: PathFillRule::NonZero,
+            transform: identity,
+            radius: 100.0,
+            is_rect: true,
+            is_in_round_clip: false,
+        },
+        opacity: 1.0,
+    }]);
+    assert_eq!(next(&glass, 1.0), Single);
     // Neither a closed form nor the lattice runs a blur that a pyramid could replace.
     let shadow = |source, spread, blend_mode| {
         list_of(vec![PaintCmd::DropShadow {

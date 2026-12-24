@@ -37,11 +37,12 @@ pub(super) fn mask_bytes() -> u64 {
     (mask + depth) * u64::from(MSAA_SAMPLES) + 3 * mask
 }
 
-/// Bytes per texel of what a background blur opens for the canvas behind it: the samples of the canvas, a frame without a backdrop that clips them, and their average; or the frames of the page behind an export, if those take more.
+/// Bytes per texel of what a background blur opens for the canvas behind it: its samples and twice as many for the cells of the blur, of which there are at most as many as texels; or the frames of the page behind an export, if those take more.
 fn backdrop_bytes(dl: &DisplayList) -> u64 {
+    let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
     let page = dl.underlay.as_deref();
     let page = page.map_or(0, |page| (1 + deepest_layer(page)) * layer_bytes(false));
-    page.max(frame_bytes() + pixel_bytes())
+    page.max(3 * samples + pixel_bytes())
 }
 
 /// Bytes per texel of a layer, which is averaged before it closes and keeps the pixels it starts with.

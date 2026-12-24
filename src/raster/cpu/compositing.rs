@@ -158,6 +158,20 @@ impl<'t> SurfaceStack<'t> {
         )))
     }
 
+    /// Whether what is drawn now goes through a layer that does more to it than to hold it.
+    pub(super) fn has_altering_layer(&self) -> bool {
+        !self.frames.iter().all(|frame| match &frame.kind {
+            LayerKind::Isolated {
+                opacity,
+                blend_mode: BlendMode::Normal,
+                layer_blur_radius: None,
+                bg_blurs,
+                ..
+            } => *opacity >= 1.0 && bg_blurs.is_empty(),
+            _ => false,
+        })
+    }
+
     fn clip_base(&self) -> usize {
         self.frames.last().map_or(0, |f| f.clip_base)
     }
@@ -293,7 +307,7 @@ impl CpuTinySkiaBackend<'_> {
         }
         if has_bg_blur {
             for blur in &bg_blurs {
-                self.apply_background_blur(dl, s, blur, opacity)?;
+                self.apply_background_blur(dl, s, blur, opacity, true)?;
             }
         }
         let (target, clip) = s.target_and_clip();

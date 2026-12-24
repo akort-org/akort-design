@@ -135,11 +135,17 @@ impl Rig {
 }
 
 fn cpu_render(dl: &DisplayList) -> Vec<u8> {
-    let mut target = Pixmap::new(SIZE[0], SIZE[1]).unwrap();
+    cpu_render_at(dl, 1)
+}
+
+/// The average of `factor` canvas pixels along each side of a pixel.
+fn cpu_render_at(dl: &DisplayList, factor: u32) -> Vec<u8> {
+    let [width, height] = SIZE.map(|side| side * factor);
+    let mut target = Pixmap::new(width, height).unwrap();
     target.fill(color_to_skia(WHITE, 1.0));
     let params = CpuReplayParams {
-        viewport_ts: Transform::identity(),
-        eff_scale: 1.0,
+        viewport_ts: Transform::from_scale(factor as f32, factor as f32),
+        eff_scale: factor as f32,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };
@@ -147,7 +153,18 @@ fn cpu_render(dl: &DisplayList) -> Vec<u8> {
     CpuTinySkiaBackend::new(&NoAssets, budget)
         .replay_into_pixmap(dl, &mut target, params, &mut Vec::new())
         .unwrap();
-    target.data().to_vec()
+    let pixels = target.data().as_chunks::<4>().0;
+    let average = |at: u32| {
+        let corner = [at % SIZE[0] * factor, at / SIZE[0] * factor];
+        std::array::from_fn::<u8, 4, _>(|channel| {
+            let inside = (0..factor * factor).map(|k| {
+                let [x, y] = [corner[0] + k % factor, corner[1] + k / factor];
+                u32::from(pixels[(y * width + x) as usize][channel])
+            });
+            ((inside.sum::<u32>() + factor * factor / 2) / (factor * factor)) as u8
+        })
+    };
+    (0..SIZE[0] * SIZE[1]).flat_map(average).collect()
 }
 
 fn max_diff(actual: &[u8], expected: &[u8]) -> u8 {
@@ -214,6 +231,8 @@ fn blur_spec(path: PathId, radius: f32) -> BgBlurSpec {
         fill_rule: RULE,
         transform: Transform2D::identity(),
         radius,
+        is_rect: true,
+        is_in_round_clip: false,
     }
 }
 
@@ -336,7 +355,14 @@ fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
     for (name, commands) in scenes {
         let dl = scene(commands);
         let (pixels, found) = rig.render(&dl);
-        let diff = max_diff(&pixels, &cpu_render(&dl));
+        // The cells of a glass depend on the scale of the canvas, which is 2x on the GPU.
+        let has_glass = dl.commands.iter().any(|cmd| match cmd {
+            PaintCmd::BackgroundBlur { .. } => true,
+            PaintCmd::PushIsolatedLayer { bg_blurs, .. } => !bg_blurs.is_empty(),
+            _ => false,
+        });
+        let cpu = cpu_render_at(&dl, if has_glass { 2 } else { 1 });
+        let diff = max_diff(&pixels, &cpu);
         assert!(diff <= 3, "{name} differs from the CPU by {diff}");
         assert!(found.is_empty(), "{name}: {found:?}");
         assert_eq!(pixels == plain, name == "empty vector mask", "{name}");

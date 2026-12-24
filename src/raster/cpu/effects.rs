@@ -113,6 +113,9 @@ pub(super) struct ResolvedBgBlur {
     pub(super) fill_rule: FillRule,
     pub(super) transform: Transform,
     pub(super) radius: f32,
+    pub(super) is_rect: bool,
+    pub(super) is_upright: bool,
+    pub(super) is_in_round_clip: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +373,7 @@ impl CpuTinySkiaBackend<'_> {
         surfaces: &mut SurfaceStack<'_>,
         blur: &ResolvedBgBlur,
         opacity: f32,
+        in_layer: bool,
     ) -> DesignResult<()> {
         let opacity = opacity.clamp(0.0, 1.0);
         if opacity <= 0.0 {
@@ -378,7 +382,7 @@ impl CpuTinySkiaBackend<'_> {
         let Some(region) = self.background_blur_region(blur, surfaces.size()) else {
             return Ok(());
         };
-        let (blurred, _res) = self.blurred_canvas(dl, surfaces, None, blur, region)?;
+        let (blurred, _res) = self.blurred_canvas(dl, surfaces, None, blur, region, in_layer)?;
         let (target, clip) = surfaces.target_and_clip();
         self.lerp_into_shape(target, clip, blur, region, &blurred, opacity)
     }
@@ -466,7 +470,7 @@ impl CpuTinySkiaBackend<'_> {
         };
         for (blur, region) in regions {
             let scratch = Some((&pixmap, whole));
-            let (blurred, _res) = self.blurred_canvas(dl, surfaces, scratch, blur, region)?;
+            let (blurred, _res) = self.blurred_canvas(dl, surfaces, scratch, blur, region, true)?;
             let local = ResolvedBgBlur {
                 path: blur.path.clone(),
                 transform: whole.localize(blur.transform),

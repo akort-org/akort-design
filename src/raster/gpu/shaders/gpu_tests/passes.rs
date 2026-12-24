@@ -1,4 +1,4 @@
-use super::super::super::pipelines::{DELTA_FORMAT, SUM_FORMAT};
+use super::super::super::pipelines::DELTA_FORMAT;
 use super::*;
 use crate::error::DesignError;
 
@@ -8,7 +8,6 @@ fn single_sample_passes_run_on_fallback_bindings() {
         for (family, pipeline, format) in [
             (BLUR, &p.blur_rgba_1x, COLOR_FORMAT),
             (BLUR, &p.blur_alpha_1x, COVERAGE_FORMAT),
-            (BLUR, &p.blur_covered_1x, SUM_FORMAT),
             (BLUR, &p.blur_passthrough_delta_h_1x, DELTA_FORMAT),
             (BLUR, &p.blur_passthrough_delta_v_1x, COLOR_FORMAT),
             (BLUR, &p.blur_downsample_2x_rgba, COLOR_FORMAT),
@@ -20,7 +19,6 @@ fn single_sample_passes_run_on_fallback_bindings() {
             (MORPH, &p.morph_erode_h, COVERAGE_FORMAT),
             (MORPH, &p.morph_erode_v, COVERAGE_FORMAT),
             (COMPOSITE, &p.layer_over_1x, COLOR_FORMAT),
-            (COMPOSITE, &p.divide_coverage_1x, COLOR_FORMAT),
             (COMPOSITE, &p.mask_subtract_r8_1x, COVERAGE_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_1x, COLOR_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_replace_1x, COLOR_FORMAT),
@@ -253,22 +251,11 @@ fn background_and_passthrough_blurs_reach_their_targets() {
         let backdrop = rig.solid(MSAA_SAMPLES, [1.0, 0.0, 0.0, 1.0]);
         let winding = rig.winding(&[(BIG, 256)]);
         let inputs = &[Winding(&winding), TexA(&green), Msaa(&backdrop)];
-        let inside = [CLEAR, GREEN, GREEN, GREEN];
-        let stencil = rig.color(inputs, |draws| {
-            draws.fan(&p.stencil_nonzero_4x, BIG, 1);
-            draws.post(COMPOSITE, &p.bg_blur_lerp_msaa_4x.unclipped);
-        });
-        assert_eq!(stencil.probes(), inside);
-        let high_winding = rig.color(inputs, |draws| {
-            draws.mark(&p.high_winding_to_stencil_4x);
-            draws.post(COMPOSITE, &p.bg_blur_lerp_msaa_4x.unclipped);
-        });
-        assert_eq!(high_winding, stencil);
         let clip_only = rig.color(inputs, |draws| {
             draws.mark(&p.depth_clip_normal_hw_4x);
             draws.post(COMPOSITE, &p.bg_blur_lerp_full_4x.clipped);
         });
-        assert_eq!(clip_only, stencil);
+        assert_eq!(clip_only.probes(), [CLEAR, GREEN, GREEN, GREEN]);
 
         // With a unit kernel, destination + (layer - destination) must return the layer exactly.
         let layer = rig.solid(1, [0.2, 0.0, 0.4, 0.8]);

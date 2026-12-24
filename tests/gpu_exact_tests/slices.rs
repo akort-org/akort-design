@@ -226,6 +226,8 @@ fn blur_spec(path: PathId, transform: Transform2D, radius: f32) -> BgBlurSpec {
         fill_rule: RULE,
         transform,
         radius,
+        is_rect: true,
+        is_in_round_clip: false,
     }
 }
 
@@ -694,45 +696,30 @@ fn approximated_blurs_have_the_same_bytes_in_slices() {
         ..at([-30.0, -70.0])
     };
     type Blurred = fn(&Shapes, Transform2D) -> Vec<PaintCmd>;
-    // Which blurs are approximated is the same as in the whole frame only while the rows that slices blur again fit the cap too.
-    let rows: &[[u32; 2]] = &[[1, 2]];
     let any: &[[u32; 2]] = &[[1, 2], [2, 1], [2, 3]];
-    let blurred: [(&str, f32, &[[u32; 2]], Blurred); 4] = [
-        ("layer", -30.0, any, |s, all| {
+    let blurred: [(&str, Blurred); 3] = [
+        ("layer", |s, all| {
             vec![
                 isolated(0.9, BlendMode::Normal, Some(200.0)),
                 paint(s.bars, all, solid(INK)),
                 POP,
             ]
         }),
-        // A glass has every slice compute more of the layers below it, and larger slices leave less to large blurs, so those two are narrower. One that is always exact uses up the rest of the cap.
-        ("glass", 209.0, rows, |s, all| {
-            vec![
-                isolated(0.3, BlendMode::Normal, Some(24.0)),
-                paint(s.square, all, solid(INK)),
-                POP,
-                glass(s.round, all, 130.0),
-            ]
-        }),
-        ("drop shadow", -30.0, any, |s, all| {
+        ("drop shadow", |s, all| {
             vec![drop_shadow(outline(s.letter, all), 200.0, 6.0, true)]
         }),
-        ("inner shadow", -30.0, any, |s, all| {
+        ("inner shadow", |s, all| {
             let source = outline(s.round, all);
             vec![inner_shadow(source, 90.0, 11.0, BlendMode::Normal)]
         }),
     ];
-    for (name, left, grids, commands) in blurred {
+    for (name, commands) in blurred {
         let dl = list(|b| {
             let shapes = shapes(b, turn);
             page(b, false);
-            let layer_ts = Transform2D {
-                m02: left,
-                ..everything
-            };
             for _ in 0..2 {
                 let layer = isolated(0.3, BlendMode::Normal, Some(90.0));
-                let ink = paint(shapes.square, layer_ts, solid(INK));
+                let ink = paint(shapes.square, everything, solid(INK));
                 for cmd in [layer, ink, POP] {
                     b.push_cmd(cmd).unwrap();
                 }
@@ -742,6 +729,6 @@ fn approximated_blurs_have_the_same_bytes_in_slices() {
             }
         });
         let codes = ["GpuBlurApproximation"];
-        assert_equal_bytes(&mut gpu, name, &dl, grids, &codes);
+        assert_equal_bytes(&mut gpu, name, &dl, any, &codes);
     }
 }

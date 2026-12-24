@@ -188,6 +188,10 @@ pub struct BgBlurSpec {
     pub fill_rule: PathFillRule,
     pub transform: Transform2D,
     pub radius: f32,
+    /// Whether the path is a rectangle, rounded or not, with upright sides on the canvas.
+    pub is_rect: bool,
+    /// Whether one of the open clips has round corners.
+    pub is_in_round_clip: bool,
 }
 
 /// Premultiplied sRGB RGBA8 pixels, row-major without padding.

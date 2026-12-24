@@ -32,8 +32,8 @@ fn bg_blur(radius: f32) -> Effect {
     }
 }
 
-/// A 256 px halo at 1280x800: one full 2x surface by default, 1x once the budget is too tight.
-fn assert_chained_halo_plans(doc: &AkDesignDocument, resolved: &ResolvedView) {
+/// A halo of this many pixels at 1280x800: one full 2x surface by default, 1x once the budget is too tight.
+fn assert_chained_halo_plans(doc: &AkDesignDocument, resolved: &ResolvedView, halo: usize) {
     let plan = |budget: RequestMemoryBudget| {
         plan_banded_supersample(doc, resolved, None, &budget, 1280, 800, 1.0)
     };
@@ -51,7 +51,7 @@ fn assert_chained_halo_plans(doc: &AkDesignDocument, resolved: &ResolvedView) {
         plan(RequestMemoryBudget::new(20 * 1024 * 1024)),
         SupersamplePlan::BudgetFallback {
             available_bytes: 10 * 1024 * 1024,
-            required_bytes: 2560 * 4 * (2 * 256 + 16) * 2,
+            required_bytes: 2560 * 4 * (2 * halo + 16) * 2,
         }
     );
 }
@@ -120,7 +120,7 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
         compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
         256
     );
-    assert_chained_halo_plans(&doc, &resolved);
+    assert_chained_halo_plans(&doc, &resolved, 256);
     assert!(matches!(
         plan_banded_supersample(&doc, &resolved, None, &budget, 128, 128, 1.0),
         SupersamplePlan::Active {
@@ -218,9 +218,9 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     let resolved = ResolvedView::default();
     assert_eq!(
         compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
-        256
+        312
     );
-    assert_chained_halo_plans(&doc, &resolved);
+    assert_chained_halo_plans(&doc, &resolved, 312);
 
     let mut rev_doc = AkDesignDocument::default();
     let mut rev_root = make_rect("rev-root", Vec::new());
@@ -233,7 +233,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     rev_doc.nodes.insert(lb.id.clone(), lb);
     assert_eq!(
         compute_supersample_halo_pad(&rev_doc, &resolved, None, 1.0),
-        128
+        156
     );
     rev_doc
         .nodes
@@ -245,7 +245,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     });
     assert_eq!(
         compute_supersample_halo_pad(&rev_doc, &resolved, None, 1.0),
-        256
+        284
     );
 }
 
@@ -292,7 +292,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
     }
     assert_eq!(
         compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
-        256
+        284
     );
     iso_doc
         .nodes
@@ -301,7 +301,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         .blend_mode = BlendMode::Normal;
     assert_eq!(
         compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
-        256
+        284
     );
 
     let multi_roots = [
@@ -317,7 +317,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         .insert(NodeId::new("r2"), make_rect("r2", vec![bg_blur(128.0)]));
     assert_eq!(
         compute_supersample_halo_pad(&root_doc, &resolved, Some(&multi_roots), 1.0),
-        256
+        312
     );
 }
 

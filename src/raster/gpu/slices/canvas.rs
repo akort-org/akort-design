@@ -10,7 +10,9 @@ use crate::ir::Transform2D;
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
 };
-use crate::raster::effects::{CanvasScale, RoundRectCaster, clamp_effect_sigma, tent_shadow};
+use crate::raster::effects::{
+    CanvasScale, RoundRectCaster, clamp_effect_sigma, lattice_blur_px, tent_shadow,
+};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::raster_shadow::has_lattice;
@@ -173,10 +175,10 @@ impl Canvas {
 
     /// A background blur, which first fills the holes in its backdrop.
     pub(super) fn backdrop_blur(&self, radius: f32) -> Blur {
-        let kernel = self.kernel(radius);
+        let reach = lattice_blur_px(radius, self.eff_scale).ceil() as u32;
         Blur {
-            reach: kernel.reach + blur_support(self.sigma(BACKDROP_FILL_RADIUS)),
-            ..kernel
+            reach: reach + EDGE_SLACK + blur_support(self.sigma(BACKDROP_FILL_RADIUS)),
+            large_taps: None,
         }
     }
 

@@ -291,6 +291,8 @@ fn layers_over_a_tight_region_show_the_bytes_of_layers_over_the_canvas() {
             fill_rule: NONZERO,
             transform: Transform2D::identity(),
             radius: 4.0,
+            is_rect: true,
+            is_in_round_clip: false,
         },
         opacity: 1.0,
     };

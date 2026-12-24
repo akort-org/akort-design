@@ -1,24 +1,25 @@
-//! What a background blur sees: the page behind the export, then every open frame from the root inwards, all under the open clips.
+//! What a background blur sees: the page behind the export, then every open frame from the root inwards.
 
 use std::sync::Arc;
 
 use wgpu::BindingResource::TextureView as View;
 
 use super::super::device::PooledTexture;
-use super::super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT, CompositeUniform};
+use super::super::flatten::FlattenedPath;
+use super::super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT};
 use super::super::pipelines::{
     COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
 };
 use super::super::replay::{path_data, replay_commands};
-use super::super::replay_draw::{ClipSource, DrawState};
+use super::super::replay_draw::DrawState;
 use super::super::replay_state::{FrameArea, GpuReplaySession, clear_color, fills_area, internal};
 use super::super::shaders::CANVAS_WGSL;
 use super::blur::run_exact_or_pyramid_blur;
 use super::passes::{
     Region, begin_cleared_pass, bind_group, composite_groups, composite_pass, covers_cost,
-    duplicate, layer_over, region_uniform, size_of_texture, upload_uniform, view_of,
+    duplicate, layer_over, region_uniform, upload_uniform, view_of,
 };
-use super::{LayerStack, RGBA8, pop_layer_average, push_layer_frame};
+use super::{LayerStack, RGBA8, pop_layer_samples, push_layer_frame};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, ColorRgba};
 use crate::raster::display_list::{DisplayList, PaintCmd, ResolvedPaint};
@@ -62,9 +63,18 @@ enum Ground {
     Samples(PooledTexture),
 }
 
-/// The canvas in `region` of the current frame as far as `outline` and the open clips leave it, and then its coverage, unless its alpha says the same.
+/// What a background blur sees, over a region of the current frame.
+pub(super) struct Canvas {
+    pub(super) samples: PooledTexture,
+    /// Stands in for all samples where the holes in them had to be closed.
+    pub(super) average: Option<PooledTexture>,
+    /// Whether all samples are opaque but for those that a clip hides, so that their alpha is what weighs.
+    pub(super) is_opaque: bool,
+}
+
+/// The canvas in `region` of the current frame.
 ///
-/// Frames and clips meet sample by sample, so that no colour beside a clip bleeds over its edge. What the canvas is like is decided over `whole`, the pixels a blur reads if nothing is cropped, so that every crop is drawn alike.
+/// `turned` is the box of a glass that is not upright, in pixels of `region`. Frames meet sample by sample. Whether the page is one colour is decided over `whole`, the pixels a blur reads if nothing is cropped, so that every crop is drawn alike.
 pub(super) fn canvas_behind(
     session: &mut GpuReplaySession<'_>,
     draw: &DrawState,
@@ -72,8 +82,8 @@ pub(super) fn canvas_behind(
     dl: &DisplayList,
     region: Region,
     whole: Region,
-    outline: ClipSource,
-) -> DesignResult<Vec<PooledTexture>> {
+    turned: Option<FlattenedPath>,
+) -> DesignResult<Canvas> {
     let underlay = dl.underlay.as_deref();
     let ground = match underlay {
         Some(underlay) => match flat_bytes(session, underlay, whole)? {
@@ -86,52 +96,85 @@ pub(super) fn canvas_behind(
     let canvas = frames.into_iter().try_fold(ground, |below, at| {
         frame_over(session, at, &below, region).map(Ground::Samples)
     })?;
-    let Ground::Samples(canvas) = canvas else {
+    let Ground::Samples(samples) = canvas else {
         return Err(internal("a background blur outside of every frame"));
     };
     let page = CanvasPage::of(underlay);
-    let clips = cutting_clips(session, draw, dl, whole, outline)?;
-    let canvas = if page == CanvasPage::Unknown {
-        let canvas = resolve_clipped(session, dl, Source::Samples(&canvas), region, &[])?;
-        let filled = fill_holes(session, canvas)?;
-        if clips.is_empty() {
-            filled
-        } else {
-            resolve_clipped(session, dl, Source::Average(&filled), region, &clips)?
-        }
-    } else {
-        resolve_clipped(session, dl, Source::Samples(&canvas), region, &clips)?
-    };
     if page == CanvasPage::Opaque {
-        return Ok(vec![canvas]);
+        let cuts = clip_samples(session, draw, dl, &samples, region, turned)?;
+        return Ok(Canvas {
+            is_opaque: true,
+            samples: cuts.unwrap_or(samples),
+            average: None,
+        });
     }
-    let white = session.acquire_frame_color(region.size())?;
-    let target = view_of(&white);
-    drop(begin_cleared_pass(
-        &mut session.encoder,
-        &target,
-        wgpu::Color::WHITE,
-    ));
-    let coverage = resolve_clipped(session, dl, Source::Samples(&white), region, &clips)?;
-    Ok(vec![canvas, coverage])
+    let average = if page == CanvasPage::Unknown {
+        let size = region.size();
+        let uniform = region_uniform(COMPOSITE_MODE_PRESENT, [0; 2], size, size);
+        let resolve = &session.pipes.resolve_msaa_rgba_1x;
+        let view = view_of(&samples);
+        let textures = [None, None, Some(&view)];
+        let average = composite_pass(session, resolve, RGBA8, size, uniform, textures)?;
+        Some(fill_holes(session, average)?)
+    } else {
+        None
+    };
+    Ok(Canvas {
+        samples,
+        average,
+        is_opaque: false,
+    })
 }
 
-/// Divides a blurred canvas by its blurred coverage, both as [`canvas_behind`] returns them.
-pub(super) fn divide_coverage(
+/// `samples` of `region` without those that open clips hide or that lie beside the box of a `turned` glass; `None` if that leaves all.
+///
+/// Figma shows there what the content of a round clip is without it. The canvas does not hold that, and what lies beside the clip is further from it than nothing.
+fn clip_samples(
     session: &mut GpuReplaySession<'_>,
-    blurred: &[PooledTexture],
-) -> DesignResult<PooledTexture> {
-    let [canvas, coverage @ ..] = blurred else {
-        return Err(internal("a background blur without a canvas"));
-    };
-    let (pipeline, size) = (&session.pipes.divide_coverage_1x, size_of_texture(canvas));
-    let uniform = CompositeUniform {
-        flags: u32::from(!coverage.is_empty()),
-        ..region_uniform(COMPOSITE_MODE_PRESENT, [0; 2], size, size)
-    };
-    let (canvas, coverage) = (view_of(canvas), coverage.first().map(view_of));
-    let textures = [Some(&canvas), coverage.as_ref(), None];
-    composite_pass(session, pipeline, RGBA8, size, uniform, textures)
+    draw: &DrawState,
+    dl: &DisplayList,
+    samples: &PooledTexture,
+    region: Region,
+    turned: Option<FlattenedPath>,
+) -> DesignResult<Option<PooledTexture>> {
+    let size = region.size();
+    push_layer_frame(session, region)?;
+    let whole = FrameArea::full(size);
+    let mut open = 0;
+    for clip in draw.open_clips() {
+        let flat = clip.flatten(session, dl)?;
+        let cuts = if clip.inverted {
+            !FrameArea::touching(flat.cover_bbox).misses(whole)
+        } else {
+            !fills_area(&flat, whole)
+        };
+        if cuts {
+            session.push_clip(Arc::new(flat), clip.inverted)?;
+            open += 1;
+        }
+    }
+    if let Some(turned) = turned {
+        session.push_clip(Arc::new(turned), false)?;
+        open += 1;
+    }
+    let all = Region::full(size);
+    if open > 0
+        && let Some(visible) = session.visible_area(all.min, all.max)?
+    {
+        session.charge(covers_cost(1, 1, visible.size()))?;
+        // The shader copies the samples outside of its region.
+        let uniform = region_uniform(COMPOSITE_MODE_BG_BLUR_LERP, [0; 2], [0; 2], size);
+        let view = view_of(samples);
+        let copy = composite_groups(session, uniform, [None, None, Some(&view)])?;
+        let clipped = session.sync_clips(visible)?;
+        let pipeline = session.pipes.bg_blur_lerp_full_4x.select(clipped);
+        copy.draw(session.frame_pass(visible)?, pipeline);
+    }
+    for _ in 0..open {
+        session.pop_clip()?;
+    }
+    let cut = pop_layer_samples(session)?;
+    Ok((open > 0).then_some(cut.texture))
 }
 
 /// The open frames that a canvas consists of, from the root of the list inwards.
@@ -274,82 +317,6 @@ fn flat_bytes(
         }
     }
     Ok(Some(bytes))
-}
-
-/// `outline` and the open clips of the list, whichever frame they belong to, that may hide a part of `region`, counted from the current one.
-fn cutting_clips(
-    session: &mut GpuReplaySession<'_>,
-    draw: &DrawState,
-    dl: &DisplayList,
-    region: Region,
-    outline: ClipSource,
-) -> DesignResult<Vec<ClipSource>> {
-    let mut cutting = Vec::new();
-    for &clip in draw.open_clips().iter().chain([&outline]) {
-        let flat = clip.flatten_over(session, dl, region.origin(), region.size())?;
-        let area = FrameArea::full(region.size());
-        let cuts = if clip.inverted {
-            !FrameArea::touching(flat.cover_bbox).misses(area)
-        } else {
-            !fills_area(&flat, area)
-        };
-        if cuts {
-            cutting.push(clip);
-        }
-    }
-    Ok(cutting)
-}
-
-/// A canvas over the pixels of a region.
-#[derive(Clone, Copy)]
-enum Source<'t> {
-    Samples(&'t PooledTexture),
-    /// Only for [`resolve_clipped`] with clips.
-    Average(&'t PooledTexture),
-}
-
-/// The pixels of a canvas over `region` of the current frame, without what `clips` cut off.
-fn resolve_clipped(
-    session: &mut GpuReplaySession<'_>,
-    dl: &DisplayList,
-    canvas: Source<'_>,
-    region: Region,
-    clips: &[ClipSource],
-) -> DesignResult<PooledTexture> {
-    let (pipes, size) = (session.pipes, region.size());
-    let (Source::Samples(canvas) | Source::Average(canvas), is_average) =
-        (canvas, matches!(canvas, Source::Average(_)));
-    let view = view_of(canvas);
-    let textures = if is_average {
-        [Some(&view), None, None]
-    } else {
-        [None, None, Some(&view)]
-    };
-    if clips.is_empty() {
-        let uniform = region_uniform(COMPOSITE_MODE_PRESENT, [0; 2], size, size);
-        let resolve = &pipes.resolve_msaa_rgba_1x;
-        return composite_pass(session, resolve, RGBA8, size, uniform, textures);
-    }
-    push_layer_frame(session, region)?;
-    for clip in clips {
-        let flat = clip.flatten(session, dl)?;
-        session.push_clip(Arc::new(flat), clip.inverted)?;
-    }
-    let whole = Region::full(size);
-    if let Some(visible) = session.visible_area(whole.min, whole.max)? {
-        session.charge(covers_cost(1, 1, visible.size()))?;
-        // The shader copies the average in its region and the samples outside of it.
-        let inside = if is_average { size } else { [0; 2] };
-        let uniform = region_uniform(COMPOSITE_MODE_BG_BLUR_LERP, [0; 2], inside, size);
-        let copy = composite_groups(session, uniform, textures)?;
-        let clipped = session.sync_clips(visible)?;
-        let pipeline = pipes.bg_blur_lerp_full_4x.select(clipped);
-        copy.draw(session.frame_pass(visible)?, pipeline);
-    }
-    for _ in clips {
-        session.pop_clip()?;
-    }
-    pop_layer_average(session).map(|pixels| pixels.texture)
 }
 
 /// Closes the holes in a canvas from their surroundings, in the same steps as the CPU.

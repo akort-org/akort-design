@@ -120,6 +120,8 @@ mod tests {
             fill_rule: RULE,
             transform: identity,
             radius: 4.0,
+            is_rect: true,
+            is_in_round_clip: false,
         };
         let clipped_glass = |isolated: bool| {
             list(|b| {

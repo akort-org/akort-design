@@ -6,6 +6,7 @@ mod blur;
 mod canvas;
 mod cells;
 mod composite;
+mod glass;
 mod lattice;
 mod layers;
 mod passes;
@@ -16,10 +17,12 @@ mod tests;
 
 pub use blur::run_exact_or_pyramid_blur;
 pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
-use blur::{add_blurred_delta, blur_covered, blur_seen};
+use blur::{add_blurred_delta, blur_seen};
 pub(super) use canvas::CanvasPipelines;
-use canvas::{canvas_area, canvas_behind, divide_coverage};
-use composite::{lerp_into_path, overwrite_region};
+use composite::overwrite_region;
+pub(super) use glass::GlassPipelines;
+pub use glass::apply_background_blur;
+use glass::glass_region;
 pub(super) use lattice::LatticePipelines;
 pub(super) use layers::LayerPipelines;
 use layers::{LayerBlend, LayerPixels, draw_layer, extract_mask, seed_frame};
@@ -29,14 +32,12 @@ pub use shadows::{draw_drop_shadow, draw_inner_shadow};
 pub(super) use tent::TentPipelines;
 
 use super::device::PoolTextureFormat;
-use super::replay::path_data;
-use super::replay_draw::{ClipSource, DrawState, source_canvas_bounds};
+use super::replay_draw::DrawState;
 use super::replay_state::{FrameArea, GpuReplaySession, TargetFrame, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
 use crate::raster::effects::clamp_effect_sigma;
-use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 const RGBA8: PoolTextureFormat = PoolTextureFormat::Rgba8Unorm;
 
@@ -78,6 +79,19 @@ impl LayerStack {
             below: frames,
             open: Vec::new(),
         }
+    }
+
+    /// Whether what is drawn now goes through a layer that does more to it than to hold it.
+    pub(super) fn alters(&self) -> bool {
+        !self.open.iter().all(|layer| match layer {
+            Layer::Isolated {
+                opacity,
+                blend_mode: BlendMode::Normal,
+                sigma,
+                bg_blurs,
+            } => *opacity >= 1.0 && *sigma <= MIN_SIGMA && bg_blurs.is_empty(),
+            _ => false,
+        })
     }
 
     /// Index of the root frame of the display list.
@@ -282,7 +296,7 @@ pub fn pop_isolated_layer(
         }
     } else {
         for spec in &bg_blurs {
-            apply_background_blur(session, draw, layers, dl, spec, opacity)?;
+            apply_background_blur(session, draw, layers, dl, spec, opacity, true)?;
         }
     }
     draw_layer(session, &layer, opacity, LayerBlend::Isolated(blend_mode))
@@ -298,7 +312,7 @@ fn blurred_backdrop(
 ) -> DesignResult<Option<LayerPixels>> {
     let mut covered: Option<Region> = None;
     for spec in blurs {
-        if let Some((region, _)) = bg_blur_region(session, dl, spec)? {
+        if let Some(region) = glass_region(session, dl, spec)? {
             covered = Some(covered.map_or(region, |all| all.union(region)));
         }
     }
@@ -310,7 +324,7 @@ fn blurred_backdrop(
     let region = whole.intersect(frame).unwrap_or(Region::full([1; 2]));
     push_seeded_frame(session, region, whole)?;
     for spec in blurs {
-        apply_background_blur(session, draw, layers, dl, spec, 1.0)?;
+        apply_background_blur(session, draw, layers, dl, spec, 1.0, true)?;
     }
     pop_layer_samples(session).map(Some)
 }
@@ -429,68 +443,4 @@ pub fn pop_mask_group(
     let blend = LayerBlend::Isolated(BlendMode::Normal);
     draw_layer(session, &content, 1.0, blend)?;
     draw.pop_clip(session)
-}
-
-/// Pixels a background blur reads if nothing is cropped, which is the box of its path, and its sigma; `None` when it changes nothing.
-fn bg_blur_region(
-    session: &GpuReplaySession<'_>,
-    dl: &DisplayList,
-    spec: &BgBlurSpec,
-) -> DesignResult<Option<(Region, f32)>> {
-    let sigma = clamp_effect_sigma(spec.radius, session.eff_scale);
-    if sigma <= MIN_SIGMA {
-        return Ok(None);
-    }
-    let source = EffectSource::Path {
-        path: spec.path,
-        fill_rule: spec.fill_rule,
-        transform: spec.transform,
-    };
-    let bounds = source_canvas_bounds(session, dl, &source)?;
-    let limit = session.current_frame()?.whole;
-    let region = bounds.and_then(|b| Region::around(b, [0.0; 2], 0, limit));
-    Ok(region.map(|region| (region, sigma)))
-}
-
-/// Shows the blurred canvas behind the current frame inside the path, under the active clips.
-pub fn apply_background_blur(
-    session: &mut GpuReplaySession<'_>,
-    draw: &mut DrawState,
-    layers: &LayerStack,
-    dl: &DisplayList,
-    spec: &BgBlurSpec,
-    opacity: f32,
-) -> DesignResult<()> {
-    let opacity = opacity.clamp(0.0, 1.0);
-    if opacity <= 0.0 {
-        return Ok(());
-    }
-    let Some((whole, sigma)) = bg_blur_region(session, dl, spec)? else {
-        return Ok(());
-    };
-    let Some(seen) = session.visible_area(whole.min, whole.max)? else {
-        return Ok(());
-    };
-    let canvas_ts = session.canvas_ts(spec.transform)?;
-    let flat = session.flatten(path_data(dl, spec.path)?, spec.fill_rule, &canvas_ts)?;
-    if flat.is_empty() {
-        return Ok(());
-    }
-    // The plan has every frame hold all that the pixels which matter read, so the others need no blur.
-    let Some(held) = canvas_area(session, layers)? else {
-        return Ok(());
-    };
-    let Some(seen) = Region::of(seen).intersect(held) else {
-        return Ok(());
-    };
-    let fill = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
-    let reach = i64::from(blur_support(sigma) + blur_support(fill));
-    let read = held.intersect(seen.widened([reach; 2]));
-    let read = read.and_then(|read| read.intersect(whole)).unwrap_or(seen);
-    let region = read.on_blur_grid(whole, sigma);
-    let outline = ClipSource::new(spec.path, spec.fill_rule, spec.transform);
-    let canvas = canvas_behind(session, draw, layers, dl, region, whole, outline)?;
-    let blurred = blur_covered(session, canvas, sigma, seen.within(region))?;
-    let blurred = divide_coverage(session, &blurred)?;
-    lerp_into_path(session, &flat, region, &blurred, opacity)
 }

@@ -5,7 +5,7 @@ use crate::ir::{
 };
 use crate::layout::{resolve_occurrence, resolve_root_occurrence};
 
-use super::effects::clamp_effect_sigma;
+use super::effects::{clamp_effect_sigma, lattice_blur_px};
 use super::is_active_sibling_mask;
 
 const MAX_HALO_WALK_DEPTH: usize = 512;
@@ -29,13 +29,10 @@ fn blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
 
 /// A background blur also reads what fills the holes in its backdrop.
 fn background_blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
-    let blur = blur_reach_2x(radius, eff_scale);
-    if blur <= 0.0 {
+    if blur_reach_2x(radius, eff_scale) <= 0.0 {
         return 0.0;
     }
-    let fill = blur_reach_2x(BACKDROP_FILL_RADIUS, eff_scale);
-    // Like the kernel itself, the halo gives up on what lies beyond the longest reach.
-    (blur + fill).min(MAX_BLUR_REACH)
+    lattice_blur_px(radius, eff_scale).ceil() + blur_reach_2x(BACKDROP_FILL_RADIUS, eff_scale)
 }
 
 fn shadow_reach_2x(offset_y: f32, radius: f32, spread: f32, eff_scale: f32) -> f64 {
@@ -346,7 +343,7 @@ mod tests {
         assert_eq!(background_blur_reach_2x(0.0, 2.0), 0.0);
         assert_eq!(background_blur_reach_2x(f32::NAN, 2.0), 0.0);
         // Sigma 4 reaches 12 px and the fill's sigma 8 another 24.
-        assert_eq!(background_blur_reach_2x(4.0, 2.0), 36.0);
-        assert_eq!(background_blur_reach_2x(128.0, 2.0), 256.0);
+        assert_eq!(background_blur_reach_2x(4.0, 2.0), 41.0);
+        assert_eq!(background_blur_reach_2x(128.0, 2.0), 312.0);
     }
 }

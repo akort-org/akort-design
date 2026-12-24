@@ -19,7 +19,6 @@ pub enum PoolTextureFormat {
     R16Float,
     Rg16Float,
     Rgba16Sint,
-    Rgba16Float,
     Depth24PlusStencil8,
 }
 
@@ -31,7 +30,6 @@ impl PoolTextureFormat {
             Self::R16Float => wgpu::TextureFormat::R16Float,
             Self::Rg16Float => wgpu::TextureFormat::Rg16Float,
             Self::Rgba16Sint => wgpu::TextureFormat::Rgba16Sint,
-            Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
             Self::Depth24PlusStencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
         }
     }
@@ -42,7 +40,7 @@ impl PoolTextureFormat {
             Self::R8Unorm => 1,
             Self::R16Float => 2,
             Self::Rgba8Unorm | Self::Rg16Float => 4,
-            Self::Rgba16Sint | Self::Rgba16Float | Self::Depth24PlusStencil8 => 8,
+            Self::Rgba16Sint | Self::Depth24PlusStencil8 => 8,
         }
     }
 }
@@ -425,13 +423,12 @@ mod tests {
     use super::*;
 
     const ATTACHMENT: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT;
-    const FORMATS: [(PoolTextureFormat, u64); 7] = [
+    const FORMATS: [(PoolTextureFormat, u64); 6] = [
         (PoolTextureFormat::Rgba8Unorm, 4),
         (PoolTextureFormat::R8Unorm, 1),
         (PoolTextureFormat::R16Float, 2),
         (PoolTextureFormat::Rg16Float, 4),
         (PoolTextureFormat::Rgba16Sint, 8),
-        (PoolTextureFormat::Rgba16Float, 8),
         (PoolTextureFormat::Depth24PlusStencil8, 8),
     ];
 

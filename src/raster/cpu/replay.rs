@@ -228,7 +228,8 @@ impl CpuTinySkiaBackend<'_> {
                 PaintCmd::PopMaskGroup => self.pop_mask_group(&mut surfaces)?,
                 PaintCmd::BackgroundBlur { spec, opacity } => {
                     if let Some(blur) = resolve_bg_blur(dl, view, spec)? {
-                        self.apply_background_blur(dl, &mut surfaces, &blur, *opacity)?;
+                        let in_layer = surfaces.has_altering_layer();
+                        self.apply_background_blur(dl, &mut surfaces, &blur, *opacity, in_layer)?;
                     }
                 }
                 PaintCmd::DropShadow {

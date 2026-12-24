@@ -189,6 +189,8 @@ fn blurred_scene() -> DisplayList {
                 fill_rule: PathFillRule::NonZero,
                 transform: Transform2D::identity(),
                 radius: 4.0,
+                is_rect: true,
+                is_in_round_clip: false,
             };
             s.cmd(PaintCmd::BackgroundBlur { spec, opacity: 0.9 });
         }

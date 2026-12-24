@@ -57,6 +57,21 @@ impl PathData {
         }
     }
 
+    /// The outline of `[x0, y0, x1, y1]`.
+    pub fn rect(bounds: [f32; 4]) -> Self {
+        let [x0, y0, x1, y1] = bounds;
+        let sides = [PathVerb::LineTo; 3];
+        Self {
+            verbs: [PathVerb::MoveTo]
+                .into_iter()
+                .chain(sides)
+                .chain([PathVerb::Close])
+                .collect(),
+            points: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            bounds,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.verbs.is_empty()
     }

@@ -300,7 +300,10 @@ impl ListReplay<'_, '_, '_> {
             PaintCmd::PopMaskGroup => replay_effects::pop_mask_group(session, draw, layers)?,
             PaintCmd::BackgroundBlur { spec, opacity } => {
                 path_data(dl, spec.path)?;
-                replay_effects::apply_background_blur(session, draw, layers, dl, spec, *opacity)?;
+                let in_layer = layers.alters();
+                replay_effects::apply_background_blur(
+                    session, draw, layers, dl, spec, *opacity, in_layer,
+                )?;
             }
             PaintCmd::DropShadow {
                 source,

@@ -5,6 +5,7 @@ use tiny_skia::{FillRule, Mask, Path, Point, Transform};
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
+use crate::raster::effects::lattice_blur_px;
 use crate::raster::effects::tent_reach_px;
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::paint::crop_to_rows;
@@ -27,7 +28,9 @@ impl VisibleRows {
     /// Blurs are the only commands that read other rows, so the kept rows grow by their total reach.
     pub(super) fn for_band(dl: &DisplayList, kept: Range<u32>, eff_scale: f32) -> Self {
         let pad = |radius: f32| blur_pad_px(radius, eff_scale) + 1;
-        let behind = |radius: f32| pad(radius) + pad(BACKDROP_FILL_RADIUS);
+        let behind = |radius: f32| {
+            lattice_blur_px(radius, eff_scale).ceil() as i64 + 1 + pad(BACKDROP_FILL_RADIUS)
+        };
         let reach: i64 = dl
             .commands
             .iter()

@@ -5,7 +5,7 @@ use kurbo::{Affine, PathEl, Point};
 use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
 };
-use super::effects::{CanvasScale, tent_reach_px};
+use super::effects::{CanvasScale, lattice_blur_px};
 use super::exact::FigmaRounding;
 use super::exact::lattice::{LatticeShadow, Silhouette};
 use super::transforms::transform2d_to_affine;
@@ -38,8 +38,7 @@ pub(super) fn lattice_reach_px(
     if !has_lattice(source, radius, spread) {
         return 0.0;
     }
-    // Two cells more, which are a 32nd of the radius or up to about three texels wide.
-    tent_reach_px(radius, eff_scale) * (1.0 + 3.0 / 32.0) + 8.0
+    lattice_blur_px(radius, eff_scale)
 }
 
 /// A drop shadow of the display list.

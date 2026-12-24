@@ -12,7 +12,8 @@ use super::super::pipelines::GpuPipelines;
 use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
 use super::super::replay_state::{FrameArea, GpuReplayInputs, GpuReplaySession, fan_cost};
 use super::blur::add_blurred_delta;
-use super::composite::{composite_image, lerp_into_path, overwrite_region};
+use super::composite::{composite_image, overwrite_region};
+use super::glass::{SHOW_LOADS, show};
 use super::passes::{Region, composite_pass, region_uniform, view_of};
 use crate::error::DesignError;
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
@@ -22,6 +23,7 @@ use crate::raster::display_list::{
     DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, PathVerb, ResolvedPaint,
 };
 use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::exact::lattice::{CanvasAxis, Lattice};
 use crate::raster::paint::color_to_skia;
 use crate::traits::AssetLookup;
 
@@ -252,20 +254,27 @@ fn gpu_composites_charge_every_load_of_every_sample() {
     }
 
     let identity = Transform2D::identity();
+    let axes = [0, 1].map(|axis: usize| {
+        let seen = REGION.min[axis] as i32..REGION.max[axis] as i32;
+        let glass = [seen.start, seen.end].map(f64::from);
+        CanvasAxis::new(Lattice::new(8.0), axis, seen.clone(), glass, seen)
+    });
+    let cells = axes.each_ref().map(|axis| axis.samples.len() as u32);
+    let cells = session.acquire_frame_color(cells).unwrap();
     let routes = [
-        (1, WindingRoute::Stencil8, 1, 2),
-        (128, WindingRoute::HighWindingR16Float, 2, 3),
+        (1, WindingRoute::Stencil8, 1),
+        (128, WindingRoute::HighWindingR16Float, 2),
     ];
-    for (copies, route, draws, loads) in routes {
+    for (copies, route, draws) in routes {
         let path = stacked_rects(copies);
         let flat = session.flatten(&path, RULE, &identity.into()).unwrap();
         assert_eq!(flat.route, route);
         let fan = fan_cost(&flat, FRAME);
-        let lerp = charged(&mut session, |s| {
-            lerp_into_path(s, &flat, REGION, &image, 0.5).unwrap();
+        let shown = charged(&mut session, |s| {
+            show(s, &flat, REGION, &axes, (&cells, false), 0.5).unwrap();
         });
-        let texels = fan.texels + (loads + 1) * REGION_SAMPLES;
-        assert_eq!(lerp, (fan.draws + draws + 1, texels), "{route:?}");
+        let texels = fan.texels + (draws + 1 + SHOW_LOADS) * REGION_SAMPLES;
+        assert_eq!(shown, (fan.draws + draws + 1, texels), "{route:?}");
     }
 
     let plain = charged(&mut session, |s| {

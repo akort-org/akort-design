@@ -110,6 +110,8 @@ fn blur_spec(id: u32, transform: Transform2D, radius: f32) -> BgBlurSpec {
         fill_rule: RULE,
         transform,
         radius,
+        is_rect: true,
+        is_in_round_clip: false,
     }
 }
 
@@ -862,12 +864,12 @@ fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
                 shown.map(|at| bytes.as_chunks::<4>().0[at]).collect()
             };
             let (expected, actual) = (pixels(&expected), pixels(&actual));
+            // A background blur reads only the box of the clips that keep their inside.
+            let is_glass = name.contains("background blur");
             assert!(
-                actual == pixels(&uncropped),
+                is_glass || actual == pixels(&uncropped),
                 "{name} in wrapper {kind} is cropped"
             );
-            // A background blur reads only what the clip leaves.
-            let is_glass = name.contains("background blur");
             assert!(
                 is_glass || actual == expected,
                 "{name} in wrapper {kind} differs"

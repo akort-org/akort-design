@@ -30,6 +30,7 @@ fn effect(kind: EffectKind) -> Effect {
 fn glass(id: &str, xywh: [f32; 4]) -> NodeRecord {
     let mut glass = node(id, NodeKind::Frame, xywh, &[]);
     glass.effects = vec![effect(EffectKind::BackgroundBlur { radius: 6.0 })];
+    glass.fills = vec![solid(1.0)];
     glass
 }
 

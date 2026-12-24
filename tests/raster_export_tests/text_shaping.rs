@@ -546,12 +546,14 @@ fn f183_chained_bg_blur_siblings_render_at_2x_and_fall_back_to_1x_on_a_tight_bud
     let mut opaque_band = make_node("opaque-band", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 75.0);
     opaque_band.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
     let mut blur_a = make_node("bg-blur-a", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 800.0);
+    blur_a.fills.push(solid_paint(1.0, 0.0, 0.0, 0.004));
     blur_a.effects.push(Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius: 128.0 },
     });
     let mut blur_b = make_node("bg-blur-b", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 800.0);
+    blur_b.fills.push(solid_paint(1.0, 0.0, 0.0, 0.004));
     blur_b.effects.push(Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
@@ -585,7 +587,8 @@ fn f183_chained_bg_blur_siblings_render_at_2x_and_fall_back_to_1x_on_a_tight_bud
         "expected a 2x render within 64 MiB, got {:?}",
         at_2x.diagnostics
     );
-    assert!(pixel_at(&at_2x.image, 640, 204)[3] > 0);
+    // More than the fills of the two glasses give.
+    assert!(pixel_at(&at_2x.image, 640, 204)[3] > 4);
     for y in 180..240 {
         let a0 = pixel_at(&at_2x.image, 640, y)[3];
         let a1 = pixel_at(&at_2x.image, 640, y + 1)[3];

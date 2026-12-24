@@ -353,6 +353,7 @@ fn pass_through_blur_preserves_external_edge_and_scales_bg_blur_with_opacity() {
         let mut glass = make_node("glass", NodeKind::Frame, 10.0, 10.0, 20.0, 20.0);
         glass.blend_mode = BlendMode::PassThrough;
         glass.opacity = opacity;
+        glass.fills.push(solid_paint(1.0, 1.0, 1.0, 0.01));
         glass.effects.push(Effect {
             visible: true,
             blend_mode: BlendMode::Normal,
@@ -399,6 +400,7 @@ fn f57_normal_node_opacity_scales_backdrop_blur_smoothly() {
             let mut glass = make_node("glass", NodeKind::Rectangle, 10.0, 10.0, 20.0, 20.0);
             glass.blend_mode = BlendMode::Normal;
             glass.opacity = op;
+            glass.fills.push(solid_paint(1.0, 1.0, 1.0, 0.01));
             glass.effects.push(Effect {
                 visible: true,
                 blend_mode: BlendMode::Normal,

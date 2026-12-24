@@ -10,7 +10,7 @@ use tiny_skia::{
     PremultipliedColorU8, Stroke as SkiaStroke, StrokeDash, Transform,
 };
 
-pub use blur::{Coverage, blur_covered_pixmap, gaussian_blur_alpha, gaussian_blur_pixmap};
+pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
 pub(crate) use dashes::{dashes_of, fit_and_stroke_budgeted};
 pub(crate) use filters::composite_layer;
 pub(crate) use filters::{FilterKey, filter_texels};

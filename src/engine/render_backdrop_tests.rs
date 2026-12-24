@@ -93,7 +93,9 @@ fn rect(id: &str, attributes: &str) -> String {
 }
 
 fn glass(effect: &str) -> String {
-    format!("  frame \"Glass\" id=\"glass\" x=100 y=100 w=80 h=60 {{\n {effect}\n }}")
+    // Figma draws no glass without a fill.
+    let fill = "fill #ffffff opacity=0.01";
+    format!("  frame \"Glass\" id=\"glass\" x=100 y=100 w=80 h=60 {{\n {fill}\n {effect}\n }}")
 }
 
 #[test]

@@ -12,7 +12,9 @@ use super::curve_rows::ROW_LAYOUT;
 use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex};
 use super::replay_draw::BooleanPipelines;
-use super::replay_effects::{CanvasPipelines, LatticePipelines, LayerPipelines, TentPipelines};
+use super::replay_effects::{
+    CanvasPipelines, GlassPipelines, LatticePipelines, LayerPipelines, TentPipelines,
+};
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
 use crate::raster::exact::gradient::GradientTable;
@@ -23,7 +25,6 @@ pub const COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 pub const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 pub const WINDING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 pub const WINDING_CARRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
-pub const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const DELTA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Sint;
 
 /// Smallest stride between packed [`PaintUniform`] records; WebGPU never requires more than 256.
@@ -239,8 +240,6 @@ pub struct GpuPipelines {
 
     pub blur_rgba_1x: wgpu::RenderPipeline,
     pub blur_alpha_1x: wgpu::RenderPipeline,
-    /// Leaves out what lies beyond the texture and rounds nothing.
-    pub blur_covered_1x: wgpu::RenderPipeline,
     pub blur_passthrough_delta_h_1x: wgpu::RenderPipeline,
     pub blur_passthrough_delta_v_1x: wgpu::RenderPipeline,
     pub blur_downsample_2x_rgba: wgpu::RenderPipeline,
@@ -253,14 +252,11 @@ pub struct GpuPipelines {
     pub morph_erode_h: wgpu::RenderPipeline,
     pub morph_erode_v: wgpu::RenderPipeline,
 
-    /// Lerps inside the stencil; high-winding nodes run `high_winding_to_stencil_4x` first.
-    pub bg_blur_lerp_msaa_4x: ClipPair<wgpu::RenderPipeline>,
     /// Lerps over the whole target without a stencil test.
     pub bg_blur_lerp_full_4x: ClipPair<wgpu::RenderPipeline>,
     /// Writes 1x pixels to the samples of the texels that a blurred pass-through layer changed.
     pub overwrite_changed_4x: ClipPair<wgpu::RenderPipeline>,
     pub layer_over_1x: wgpu::RenderPipeline,
-    pub divide_coverage_1x: wgpu::RenderPipeline,
     pub mask_subtract_r8_1x: wgpu::RenderPipeline,
     pub shadow_tint_knockout_1x: wgpu::RenderPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
@@ -271,6 +267,7 @@ pub struct GpuPipelines {
     pub final_resolve: FinalResolvePipelines,
     pub tent: TentPipelines,
     pub lattice: LatticePipelines,
+    pub glass: GlassPipelines,
     pub canvas: CanvasPipelines,
     pub layer: LayerPipelines,
     pub boolean: BooleanPipelines,
@@ -516,7 +513,6 @@ impl GpuPipelines {
             ),
 
             blur_rgba_1x: blur_1x("blur_rgba_1x", "fs_blur_rgba", COLOR_FORMAT),
-            blur_covered_1x: blur_1x("blur_covered_1x", "fs_blur_covered", SUM_FORMAT),
             blur_alpha_1x: blur_1x("blur_alpha_1x", "fs_blur_alpha", COVERAGE_FORMAT),
             blur_passthrough_delta_h_1x: blur_1x(
                 "blur_passthrough_delta_h_1x",
@@ -554,13 +550,6 @@ impl GpuPipelines {
             morph_erode_h: morph_1x("morph_erode_h", "fs_erode_h"),
             morph_erode_v: morph_1x("morph_erode_v", "fs_erode_v"),
 
-            bg_blur_lerp_msaa_4x: cover(
-                "bg_blur_lerp_msaa_4x",
-                &composite,
-                "fs_bg_blur_lerp_msaa",
-                None,
-                &covered,
-            ),
             bg_blur_lerp_full_4x: cover(
                 "bg_blur_lerp_full_4x",
                 &composite,
@@ -576,11 +565,6 @@ impl GpuPipelines {
                 &ignore_stencil,
             ),
             layer_over_1x: composite_1x("layer_over_1x", "fs_layer_over", COLOR_FORMAT),
-            divide_coverage_1x: composite_1x(
-                "divide_coverage_1x",
-                "fs_divide_coverage",
-                COLOR_FORMAT,
-            ),
             mask_subtract_r8_1x: composite_1x(
                 "mask_subtract_r8_1x",
                 "fs_mask_subtract",
@@ -611,6 +595,7 @@ impl GpuPipelines {
             final_resolve: FinalResolvePipelines::new(device),
             tent: TentPipelines::new(device),
             lattice: LatticePipelines::new(device),
+            glass: GlassPipelines::new(device),
             canvas: CanvasPipelines::new(device),
             layer: LayerPipelines::new(device),
             boolean: BooleanPipelines::new(device),
@@ -771,6 +756,11 @@ impl Target {
         self.depth_stencil = Some(state);
         self
     }
+}
+
+/// Draws where a fan has left a winding, which it resets.
+pub(super) fn covering_stencil(depth_compare: Compare) -> wgpu::DepthStencilState {
+    depth_stencil(depth_compare, false, resetting_stencil(Compare::NotEqual))
 }
 
 pub(super) fn depth_stencil(

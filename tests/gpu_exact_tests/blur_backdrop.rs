@@ -47,6 +47,8 @@ fn glass(path: PathId) -> [PaintCmd; 2] {
         fill_rule: PathFillRule::NonZero,
         transform: Transform2D::identity(),
         radius: 4.0,
+        is_rect: true,
+        is_in_round_clip: false,
     };
     [
         PaintCmd::BackgroundBlur { spec, opacity: 1.0 },
@@ -357,25 +359,6 @@ fn barred_glass(beside: [u8; 4], cut: Option<[f32; 4]>) -> DisplayList {
     })
 }
 
-/// Grey of a column of pixels in the glass, whose kernel keeps only the texels from `first` on.
-fn renormalised(column: u32, first: i32) -> f32 {
-    let [left, _, right, _] = PANE.map(|v| 2 * v as i32);
-    // The sigma of a radius in texels of the 2x canvas.
-    let weight = |distance: i32| (-(distance * distance) as f32 / (2.0 * BLUR * BLUR)).exp();
-    let texel = |at: i32| {
-        let reach = (3.0 * BLUR) as i32;
-        let taps = (at - reach..=at + reach).filter(|tap| (first..right).contains(tap));
-        let (sum, all) = taps.fold((0.0, 0.0), |(sum, all), tap| {
-            let is_bar = (left + 4..left + 12).contains(&tap);
-            let ink = if is_bar { 0.0 } else { 255.0 };
-            (sum + ink * weight(tap - at), all + weight(tap - at))
-        });
-        sum / all
-    };
-    let at = 2 * column as i32;
-    f32::midpoint(texel(at), texel(at + 1))
-}
-
 #[test]
 fn a_glass_leaves_out_what_is_cut_off_and_weighs_the_rest_anew() {
     let Some(mut gpu) = Gpu::open("a_glass_leaves_out_what_is_cut_off") else {
@@ -391,12 +374,21 @@ fn a_glass_leaves_out_what_is_cut_off_and_weighs_the_rest_anew() {
     let own_edge = row(barred_glass(WHITE, None));
     // The clip ends within the bar, and the frame of the glass does not.
     let clipped = row(barred_glass(WHITE, Some([15.0, 0.0, 64.0, 48.0])));
-    for (what, row, first) in [("own edge", &own_edge, left), ("clip", &clipped, 15)] {
-        for (column, [r, g, b, a]) in row.iter().enumerate().take(right).skip(first) {
-            let expected = renormalised(column as u32, 2 * first as i32);
-            let is_close = (f32::from(*g) - expected).abs() <= 1.5;
+    // From the first pixel that the glass sees, by the reference model of Figma's lattice.
+    let own_reference = [
+        137_u8, 139, 140, 143, 152, 166, 182, 195, 206, 218, 229, 239, 247, 253, 255, 255,
+    ];
+    let clipped_reference = [
+        134, 149, 166, 185, 199, 211, 222, 231, 240, 247, 253, 255, 255, 255, 255, 255,
+    ];
+    for (what, row, first, reference) in [
+        ("own edge", &own_edge, left, own_reference),
+        ("clip", &clipped, 15, clipped_reference),
+    ] {
+        for (at, ([r, g, b, a], expected)) in row[first..].iter().zip(reference).enumerate() {
+            let is_close = g.abs_diff(expected) <= 2;
             let is_grey = r == g && g == b && *a == 255;
-            assert!(is_close && is_grey, "{what}, {column}: {g} for {expected}");
+            assert!(is_close && is_grey, "{what}, {at}: {g} for {expected}");
         }
     }
     // What touches the glass from outside does not show in it.

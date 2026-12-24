@@ -33,6 +33,8 @@ fn spec(path: PathId) -> BgBlurSpec {
         fill_rule: RULE,
         transform: Transform2D::identity(),
         radius: 2.0,
+        is_rect: true,
+        is_in_round_clip: false,
     }
 }
 

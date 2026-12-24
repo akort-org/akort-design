@@ -25,8 +25,28 @@ const IGNORED_MESSAGE: &str = "an instance overrides a visual property of a nest
 const UNRESOLVED: &str = "InstanceOverrideStyleUnresolved";
 const UNRESOLVED_MESSAGE: &str = "an instance gives a nested layer a library style that cannot be resolved in the file; the layer keeps the style of its component";
 
-const TRIM_IGNORED: &str = "InstanceOverrideTrimIgnored";
-const TRIM_IGNORED_MESSAGE: &str = "an instance trims the box of a nested text to its capitals, or takes that trim away; the original data is kept for export, but a text that is laid out again follows its component";
+const TEXT_IGNORED: &str = "InstanceOverrideTextStyleIgnored";
+const TEXT_IGNORED_MESSAGE: &str = "an instance states OpenType features, font axes, the look of an underline or a trim for a nested text; the original data is kept for export, but a text that is laid out again follows its component";
+/// Text properties that an override cannot hold; the fields of OpenType features start with [`FEATURE_FIELDS`].
+const TEXT_FIELDS: [&str; 9] = [
+    "leadingTrim",
+    "fontVariations",
+    "toggledOnOTFeatures",
+    "toggledOffOTFeatures",
+    "textDecorationStyle",
+    "textDecorationThickness",
+    "textUnderlineOffset",
+    "textDecorationFillPaints",
+    "textDecorationSkipInk",
+];
+const FEATURE_FIELDS: &str = "fontVariant";
+
+fn states_ignored_text_style(row: &K) -> bool {
+    let is_ignored =
+        |key: &String| key.starts_with(FEATURE_FIELDS) || TEXT_FIELDS.contains(&key.as_str());
+    row.as_object()
+        .is_some_and(|fields| fields.keys().any(is_ignored))
+}
 
 /// Where a row names a style, and which of its fields hold the value cached from that style.
 struct StyleSlot {
@@ -76,10 +96,10 @@ pub(super) fn visual_from_row(
     target: WireGuid,
     ctx: &NodeProjectionCtx<'_>,
 ) -> Option<Box<LayerVisualOverride>> {
-    if row.field("leadingTrim").is_some() {
+    if states_ignored_text_style(row) {
         let node = target.to_string();
         let mut diagnostics = ctx.diagnostics.borrow_mut();
-        diagnostics.record(TRIM_IGNORED, TRIM_IGNORED_MESSAGE, Some(&node));
+        diagnostics.record(TEXT_IGNORED, TEXT_IGNORED_MESSAGE, Some(&node));
     }
     let fields = stated_visual(row, target, ctx);
     if fields.is_empty() {
@@ -510,17 +530,26 @@ mod tests {
     }
 
     #[test]
-    fn a_trim_is_reported_as_ignored() {
-        for purpose in [ImportPurpose::RenderOnly, ImportPurpose::Editable] {
-            let row = vec![("leadingTrim", K::enum_named("CAP_HEIGHT"))];
-            let (visual, diagnostics) = read(purpose, row);
-            assert_eq!(visual, None);
-            assert_eq!(diagnostics.entries().len(), 1);
-            let entry = &diagnostics.entries()[TRIM_IGNORED];
-            assert_eq!(
-                (entry.count, &entry.sample_node_ids[..]),
-                (1, &["1:11".to_owned()][..])
-            );
+    fn a_text_style_that_no_override_holds_is_reported_once_per_layer() {
+        let trim = || ("leadingTrim", K::enum_named("CAP_HEIGHT"));
+        let spacing = || ("fontVariantNumericSpacing", K::enum_named("TABULAR"));
+        let axes = || ("fontVariations", K::Array(vec![]));
+        let skip = || ("textDecorationSkipInk", K::Bool(false));
+        for row in [
+            vec![trim()],
+            vec![spacing()],
+            vec![axes()],
+            vec![skip()],
+            vec![trim(), spacing(), axes(), skip()],
+        ] {
+            for purpose in [ImportPurpose::RenderOnly, ImportPurpose::Editable] {
+                let (visual, diagnostics) = read(purpose, row.clone());
+                assert_eq!(visual, None);
+                assert_eq!(diagnostics.entries().len(), 1);
+                let entry = &diagnostics.entries()[TEXT_IGNORED];
+                assert_eq!(entry.count, 1);
+                assert_eq!(entry.sample_node_ids, ["1:11"]);
+            }
         }
     }
 

@@ -90,3 +90,44 @@ fn a_node_without_area_has_no_finite_space() {
     let flat = Affine::new([0.0, 0.0, 0.0, 2.0, 5.0, 5.0]);
     assert!(!NodeBox::snapped(flat, SIZE).paint_space(PAINT).is_finite());
 }
+
+#[test]
+fn upright_units_describe_the_box_that_paints_are_measured_from() {
+    let [upright, mirrored, rotated, ..] = nodes();
+    for node in [upright, mirrored] {
+        let node = NodeBox::snapped(node, SIZE);
+        let space = node.paint_space(Affine::IDENTITY);
+        let [x, y] = node.upright_units().unwrap();
+        assert_eq!([x[0], y[0]], space.corner.map(i64::from));
+        let factors = [x[1], y[1]].map(|side| (STEPS_PER_TEXEL / side as f64) as f32);
+        assert_eq!([space.rows[0][0], space.rows[1][1]], factors);
+    }
+    assert_eq!(NodeBox::snapped(rotated, SIZE).upright_units(), None);
+    assert_eq!(NodeBox::new(upright, SIZE).upright_units(), None);
+}
+
+/// What gradients got before images had a rule of their own: the f32 bits of their rows.
+const ROW_BITS: [[[u32; 3]; 2]; 3] = [
+    [
+        [985_674_908, 990_478_986, 3_184_315_597],
+        [3_126_395_288, 998_647_793, 1_047_233_823],
+    ],
+    [
+        [3_155_886_816, 977_338_268, 3_184_315_597],
+        [1_001_325_375, 985_418_380, 1_047_233_823],
+    ],
+    [
+        [3_111_212_869, 992_417_275, 3_184_315_844],
+        [3_142_998_255, 992_625_882, 1_047_233_474],
+    ],
+];
+
+#[test]
+fn gradient_rows_keep_their_bits() {
+    let [upright, mirrored, rotated, ..] = nodes();
+    let bits = [upright, mirrored, rotated].map(|node| {
+        let space = NodeBox::snapped(node, SIZE).paint_space(PAINT);
+        space.rows.map(|row| row.map(f32::to_bits))
+    });
+    assert_eq!(bits, ROW_BITS);
+}

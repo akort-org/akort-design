@@ -16,6 +16,9 @@ const MIN_NODE_SIDE: f32 = 1e-4;
 /// Farthest [`PaintSpace::corner`], so that f32 holds it relative to any frame of a canvas of 32,768 texels.
 const MAX_CORNER: f64 = 32_768.0 * STEPS_PER_TEXEL;
 
+/// Bound of [`NodeBox::upright_units`], which leaves room to multiply them in i128.
+const MAX_UNITS: f64 = (1_u64 << 40) as f64;
+
 /// An affine from canvas texels to a paint: gradient space, or an image of size 1.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PaintSpace {
@@ -81,6 +84,24 @@ impl NodeBox {
             across: Vec2::new(snapped_side(x, exact.across.x), 0.0),
             down: Vec2::new(0.0, snapped_side(y, exact.down.y)),
         }
+    }
+
+    /// Corner and signed side per axis in 1/[`UNITS_PER_TEXEL`] texel, if the box is upright and snapped to that grid.
+    pub(super) fn upright_units(&self) -> Option<[[i64; 2]; 2]> {
+        if self.across.y != 0.0 || self.down.x != 0.0 {
+            return None;
+        }
+        let units = |[corner, side]: [f64; 2]| {
+            let steps = [corner, side].map(|v| v * STEPS_PER_TEXEL);
+            let whole = steps
+                .iter()
+                .all(|v| v.fract() == 0.0 && v.abs() < MAX_UNITS);
+            (whole && side != 0.0).then(|| steps.map(|v| v as i64))
+        };
+        Some([
+            units([self.corner.x, self.across.x])?,
+            units([self.corner.y, self.down.y])?,
+        ])
     }
 
     /// Composes the box with `paint`, which maps it to the paint; not finite for a box without area.

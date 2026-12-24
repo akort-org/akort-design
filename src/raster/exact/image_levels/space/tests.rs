@@ -1,0 +1,247 @@
+use super::*;
+
+/// A node with its image, the level it reads, and samples as pass, canvas texel and image texel, by exact fractions.
+const PLACES: &str = include_str!("places.txt");
+
+fn image(size: [u32; 2]) -> ImageLevels {
+    ImageLevels::new(size).unwrap()
+}
+
+/// An upright node on a canvas of two texels per unit.
+fn at([x, y]: [f64; 2]) -> Affine {
+    Affine::new([2.0, 0.0, 0.0, 2.0, x, y])
+}
+
+fn space(
+    corner: [f64; 2],
+    node: [f32; 2],
+    size: [u32; 2],
+    placement: ImagePlacement,
+) -> ImageSpace {
+    ImageSpace::new(at(corner), node, image(size), placement).unwrap()
+}
+
+fn numbers(text: &str) -> Vec<f64> {
+    let words = text.split_whitespace();
+    words.map(|word| word.parse().unwrap()).collect()
+}
+
+fn parsed(head: &str) -> (Affine, [f32; 2], ImageLevels, ImagePlacement) {
+    let (mode, rest) = head.split_once(' ').unwrap();
+    let values = numbers(rest);
+    let &[
+        sx,
+        sy,
+        x,
+        y,
+        w,
+        h,
+        image_w,
+        image_h,
+        tile,
+        m00,
+        m01,
+        m02,
+        m10,
+        m11,
+        m12,
+    ] = values.as_slice()
+    else {
+        panic!("{head}");
+    };
+    let placement = match mode {
+        "FILL" => ImagePlacement::Fill,
+        "FIT" => ImagePlacement::Fit,
+        "STRETCH" => ImagePlacement::Stretch,
+        "CROP" => ImagePlacement::Crop(Affine::new([m00, m10, m01, m11, m02, m12])),
+        "TILE" => ImagePlacement::Tile(tile as f32),
+        other => panic!("{other}"),
+    };
+    let node_to_canvas = Affine::new([sx, 0.0, 0.0, sy, x, y]);
+    let size = [image_w as u32, image_h as u32];
+    (node_to_canvas, [w as f32, h as f32], image(size), placement)
+}
+
+#[test]
+fn places_equal_the_exact_fractions() {
+    let (mut samples, mut empty) = (0, 0);
+    for line in PLACES.lines() {
+        let parts: Vec<&str> = line.split(" | ").collect();
+        let (node, node_size, image, placement) = parsed(parts[0]);
+        let space = ImageSpace::new(node, node_size, image, placement).unwrap();
+        let level = [space.level, space.size[0], space.size[1]].map(f64::from);
+        assert_eq!(level.to_vec(), numbers(parts[1]), "{}", parts[0]);
+        for sample in parts[2].split(" , ") {
+            let &[pass, x, y, u, v] = numbers(sample).as_slice() else {
+                panic!("{sample}");
+            };
+            let expected = (u >= 0.0).then_some([u as u32, v as u32]);
+            let found = space.texel([x as i32, y as i32], pass as usize);
+            assert_eq!(found, expected, "{} {sample}", parts[0]);
+            samples += 1;
+            empty += u32::from(expected.is_none());
+        }
+    }
+    assert_eq!((PLACES.lines().count(), samples), (32, 960));
+    assert!(empty > 20);
+}
+
+/// The place of a sample by fractions, without the fixed point.
+fn exact_texel(line: Line, distance: i64, size: u32, rule: EdgeRule) -> i128 {
+    let numerator = (line.slope * i128::from(distance) + line.offset) * i128::from(size);
+    if numerator.rem_euclid(line.denominator) == 0 && takes_lower(line, rule) {
+        return numerator / line.denominator - 1;
+    }
+    numerator.div_euclid(line.denominator)
+}
+
+#[test]
+fn the_fixed_point_is_exact_across_the_largest_nodes_and_images() {
+    let units = i64::from(UNITS_PER_TEXEL);
+    // Nodes up to the longest canvas of 32,768 texels, images up to the longest that is decoded.
+    for (side, size) in [
+        (32_768 * units, 16_384),
+        (32_768 * units - 1, 16_383),
+        (32_767 * units + 255, 1),
+        (-80 * units, 512),
+        (3, 16_384),
+        (10_007, 4_099),
+    ] {
+        let [line, _] = lines([side; 2], [40.0; 2], [size; 2], ImagePlacement::Fill).unwrap();
+        for rule in [EdgeRule::Upper, EdgeRule::LowerUnlessExact] {
+            let settled = line.settled_by(size, rule).unwrap();
+            let map = AxisMap {
+                corner: 0,
+                step: fixed_fraction(settled.slope, settled.denominator),
+                start: fixed_fraction(settled.offset, settled.denominator),
+                inside: settled.inside(),
+                is_mirrored: settled.slope < 0,
+            };
+            let stride = (side.unsigned_abs() / 50_000).max(1) as usize;
+            for step in (0..=side.unsigned_abs() + 2).step_by(stride) {
+                let distance = side.signum() * (step as i64 - 1);
+                let exact = exact_texel(line, distance, size, rule);
+                let found = map.texel(distance as i32, size, false);
+                assert_eq!(found.is_inside, (0..size.into()).contains(&exact));
+                let nearest = exact.clamp(0, i128::from(size) - 1);
+                assert_eq!(i128::from(found.texel), nearest, "{side} {size} {distance}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sample_on_an_edge_takes_the_lower_texel_unless_the_factor_is_exact() {
+    // 6.4 texels per canvas texel: the first sample of texel 6 lies at 6.25 * 6.4 = 40.
+    let inexact = space([0.0; 2], [40.0; 2], [512; 2], ImagePlacement::Fill);
+    let column = |space: ImageSpace, x: i32, pass: usize| space.texel([x, 9], pass).unwrap()[0];
+    assert_eq!(column(inexact, 5, 2), 32);
+    assert_eq!(column(inexact, 5, 3), 35);
+    let edge = |x: i32, pass: usize| {
+        let sixteenths = 16 * x + i32::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][0]);
+        (sixteenths * 64) % 160 == 0
+    };
+    let on_edges: Vec<_> = (0..80)
+        .flat_map(|x| (0..4).map(move |pass| (x, pass)))
+        .filter(|&(x, pass)| edge(x, pass))
+        .collect();
+    assert_eq!(on_edges.len(), 64);
+    for &(x, pass) in &on_edges {
+        let sixteenths = 16 * x + i32::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][0]);
+        assert_eq!(column(inexact, x, pass), (sixteenths * 64 / 160) as u32 - 1);
+    }
+    // 8 texels per canvas texel: 1/64 is exact in f32.
+    let exact = space([0.0; 2], [32.0; 2], [512; 2], ImagePlacement::Fill);
+    for x in 0..64 {
+        assert_eq!(column(exact, x, 0), 8 * x as u32 + 3);
+        assert_eq!(column(exact, x, 3), 8 * x as u32 + 5);
+    }
+}
+
+#[test]
+fn tiles_keep_their_fractional_size_far_from_the_corner() {
+    // 25.6 px per tile, as on the sds cards: 51.2 canvas texels or 160 texels of the image.
+    let tiled = space([0.0; 2], [5000.0; 2], [160; 2], ImagePlacement::Tile(0.16));
+    assert!(tiled.repeats && tiled.level == 0);
+    for x in (0..10_000).step_by(7) {
+        let place = (f64::from(x) + 6.0 / 16.0) / (f64::from(0.16_f32) * 2.0);
+        let expected = (place.floor() as u32) % 160;
+        assert_eq!(tiled.texel([x, 0], 0).unwrap()[0], expected, "{x}");
+    }
+}
+
+#[test]
+fn a_tile_below_one_texel_still_wraps_at_the_sample() {
+    let tiled = space([0.0; 2], [50.0; 2], [16, 8], ImagePlacement::Tile(0.02));
+    for x in 0..100 {
+        let place = (f64::from(x) + 6.0 / 16.0) / (f64::from(0.02_f32) * 2.0);
+        assert_eq!(
+            tiled.texel([x, 0], 0).unwrap()[0],
+            place.floor() as u32 % 16
+        );
+    }
+    let before = tiled.texel([-1, -1], 0).unwrap();
+    assert_eq!(before, [(-15.625_f64).rem_euclid(16.0) as u32, 2]);
+}
+
+#[test]
+fn only_a_fitted_image_is_empty_beside_itself() {
+    let node = [100.0, 50.0];
+    let fitted = space([0.0; 2], node, [64; 2], ImagePlacement::Fit);
+    assert_eq!(fitted.texel([49, 10], 1), None);
+    assert!(fitted.texel([50, 10], 1).is_some());
+    assert_eq!(fitted.texel([150, 10], 1), None);
+    let filled = space([0.0; 2], node, [64; 2], ImagePlacement::Fill);
+    assert_eq!(filled.texel([-9, 10], 1).unwrap()[0], 0);
+    assert_eq!(filled.texel([900, 10], 1).unwrap()[0], 63);
+}
+
+#[test]
+fn a_turned_node_reads_the_texel_under_the_sample() {
+    let quarter = Affine::new([0.0, 2.0, -2.0, 0.0, 200.0, 10.0]);
+    let turned =
+        ImageSpace::new(quarter, [100.0; 2], image([50; 2]), ImagePlacement::Fill).unwrap();
+    assert!(matches!(turned.position, ImagePosition::Turned(_)));
+    // Two canvas texels per unit and half a texel of the image per unit.
+    assert_eq!(turned.texel([199, 10], 0), Some([0, 0]));
+    assert_eq!(turned.texel([199, 209], 0), Some([49, 0]));
+    assert_eq!(turned.texel([1, 11], 0), Some([0, 49]));
+    let skewed = ImagePlacement::Crop(Affine::new([1.0, 0.2, 0.0, 1.0, 0.0, 0.0]));
+    let cropped = space([0.0; 2], [100.0; 2], [50; 2], skewed);
+    assert!(matches!(cropped.position, ImagePosition::Turned(_)));
+}
+
+#[test]
+fn the_stronger_reduction_picks_the_level() {
+    let full = [2048, 2048];
+    let level = |node| space([0.0; 2], node, full, ImagePlacement::Stretch).level;
+    assert_eq!(level([512.0, 512.0]), 1);
+    assert_eq!(level([512.0, 256.0]), 2);
+    assert_eq!(level([256.0, 512.0]), 2);
+    let turned = Affine::rotate(0.5) * Affine::scale(2.0);
+    let node = ImageSpace::new(turned, [256.5; 2], image(full), ImagePlacement::Fill).unwrap();
+    assert_eq!(node.level, 1);
+}
+
+#[test]
+fn nodes_and_placements_without_area_have_no_space() {
+    let node = |size, placement| ImageSpace::new(at([3.0, 4.0]), size, image([9; 2]), placement);
+    for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            node([10.0; 2], ImagePlacement::Tile(scale)),
+            None,
+            "{scale}"
+        );
+    }
+    for crop in [
+        [0.0; 6],
+        [f64::NAN; 6],
+        [f64::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0],
+    ] {
+        let crop = ImagePlacement::Crop(Affine::new(crop));
+        assert_eq!(node([10.0; 2], crop), None, "{crop:?}");
+    }
+    let collapsed = Affine::new([0.0, 0.0, 0.0, 2.0, 1.0, 1.0]);
+    let space = ImageSpace::new(collapsed, [10.0; 2], image([9; 2]), ImagePlacement::Fill);
+    assert_eq!(space, None);
+}

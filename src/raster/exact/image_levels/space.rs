@@ -1,0 +1,421 @@
+//! Which texel of an image lies under a sample.
+//!
+//! On an upright node the place is an exact fraction, because the node's edges lie on the 1/256
+//! grid. Only a sample exactly on the edge between two texels leaves a choice, see [`takes_lower`].
+//! Moving every place by half of the smallest step between two places makes that choice and keeps
+//! all samples off the edges, so the 64-bit fixed point of [`AxisMap`] always finds the right texel.
+
+use kurbo::Affine;
+
+use super::ImageLevels;
+use crate::raster::exact::SAMPLE_OFFSETS_SIXTEENTHS;
+use crate::raster::exact::curve::UNITS_PER_TEXEL;
+use crate::raster::exact::paint_space::{NodeBox, PaintSpace};
+
+/// Units of a sample offset, which is given in 1/16 texel.
+const UNITS_PER_SIXTEENTH: i32 = UNITS_PER_TEXEL / 16;
+
+/// Node sizes, tile scales and crops become fractions with this denominator.
+const FRACTION_ONE: f64 = (1_u64 << 32) as f64;
+
+/// Bound of the numbers that become fractions; with it no product of a map leaves i128.
+const MAX_NUMBER: f64 = (1 << 20) as f64;
+
+/// Bound of the numbers of a settled line, which are added and doubled.
+const MAX_PRODUCT: i128 = 1 << 124;
+
+/// Farthest corner that a shader's i32 can measure from.
+const MAX_CORNER: i64 = 1 << 30;
+
+/// How a paint places its image in the node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImagePlacement {
+    /// Covers the node, centred.
+    Fill,
+    /// Lies inside the node, centred; the rest stays empty.
+    Fit,
+    /// Takes the shape of the node.
+    Stretch,
+    /// Maps the unit box of the node to the unit box of the image.
+    Crop(Affine),
+    /// Repeats from the node's corner at this many node units per texel of the image.
+    Tile(f32),
+}
+
+/// Where the samples of a node read its image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageSpace {
+    pub position: ImagePosition,
+    pub level: u32,
+    /// Size of that level.
+    pub size: [u32; 2],
+    pub repeats: bool,
+    /// Whether samples beside the image paint nothing instead of the nearest texel.
+    pub is_empty_outside: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImagePosition {
+    Upright([AxisMap; 2]),
+    /// A rotated or skewed node or crop, which no golden shows: f32, and the upper texel on an edge.
+    Turned(PaintSpace),
+}
+
+/// One axis of an upright image, with distances in 1/256 canvas texel from `corner`.
+///
+/// `start + step * distance` in wrapping 64-bit integers is the fraction of the image, and its
+/// product with the size of the level has the texel in the bits above 64. A shader holds each
+/// 64-bit number as two u32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisMap {
+    pub corner: i32,
+    pub step: u64,
+    pub start: u64,
+    /// The first distance on the image and the first one behind it.
+    pub inside: [i32; 2],
+    /// Whether the image runs against the axis.
+    pub is_mirrored: bool,
+}
+
+/// The fraction of an image at a distance: `(slope * distance + offset) / denominator`.
+#[derive(Debug, Clone, Copy)]
+struct Line {
+    slope: i128,
+    offset: i128,
+    denominator: i128,
+}
+
+impl ImageSpace {
+    /// `None` when node, image or placement have no area, are not finite or lie beyond any canvas.
+    pub fn new(
+        node_to_canvas: Affine,
+        node_size: [f32; 2],
+        image: ImageLevels,
+        placement: ImagePlacement,
+    ) -> Option<Self> {
+        let node = NodeBox::snapped(node_to_canvas, node_size);
+        let full = image.size(0);
+        let is_turned_crop = matches!(placement, ImagePlacement::Crop(crop) if is_turned(crop));
+        let upright = node.upright_units().filter(|_| !is_turned_crop);
+        let (level, position) = match upright {
+            Some(axes) => {
+                let lines = lines(axes.map(|[_, side]| side), node_size, full, placement)?;
+                let reduction = [0, 1].map(|axis: usize| lines[axis].texels_per_texel(full[axis]));
+                let level = image.level_for(reduction[0].max(reduction[1]));
+                let size = image.size(level);
+                let map = |axis: usize| AxisMap::new(axes[axis][0], lines[axis], size[axis]);
+                (level, ImagePosition::Upright([map(0)?, map(1)?]))
+            }
+            None => {
+                let space = node.paint_space(unit_placement(node_size, full, placement)?);
+                let level = image.level_for(turned_reduction(&space, full)?);
+                (level, ImagePosition::Turned(space))
+            }
+        };
+        Some(Self {
+            position,
+            level,
+            size: image.size(level),
+            repeats: matches!(placement, ImagePlacement::Tile(_)),
+            is_empty_outside: placement == ImagePlacement::Fit,
+        })
+    }
+
+    /// The texel of the level that a pass reads for a canvas texel; `None` paints nothing.
+    pub fn texel(&self, canvas_texel: [i32; 2], pass: usize) -> Option<[u32; 2]> {
+        let offset = SAMPLE_OFFSETS_SIXTEENTHS[pass];
+        let found = match &self.position {
+            ImagePosition::Upright(maps) => [0, 1].map(|axis: usize| {
+                let units = i32::from(offset[axis]) * UNITS_PER_SIXTEENTH;
+                let place = canvas_texel[axis]
+                    .saturating_mul(UNITS_PER_TEXEL)
+                    .saturating_add(units);
+                maps[axis].texel(place, self.size[axis], self.repeats)
+            }),
+            ImagePosition::Turned(space) => {
+                let point = [0, 1].map(|axis: usize| {
+                    canvas_texel[axis] as f32 + f32::from(offset[axis]) * (1.0 / 16.0)
+                });
+                let place = space.at(point);
+                [0, 1].map(|axis: usize| turned_texel(place[axis], self.size[axis], self.repeats))
+            }
+        };
+        let [x, y] = found;
+        let is_outside = self.is_empty_outside && !(x.is_inside && y.is_inside);
+        (!is_outside).then_some([x.texel, y.texel])
+    }
+}
+
+/// A texel on one axis; beside the image it is the nearest one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Found {
+    texel: u32,
+    is_inside: bool,
+}
+
+impl AxisMap {
+    fn new(corner: i64, line: Line, size: u32) -> Option<Self> {
+        let near = corner.clamp(-MAX_CORNER, MAX_CORNER);
+        let line = line.seen_from(near - corner)?.settled(size)?;
+        Some(Self {
+            corner: near as i32,
+            step: fixed_fraction(line.slope, line.denominator),
+            start: fixed_fraction(line.offset, line.denominator),
+            inside: line.inside(),
+            is_mirrored: line.slope < 0,
+        })
+    }
+
+    fn texel(&self, place: i32, size: u32, repeats: bool) -> Found {
+        let distance = place.saturating_sub(self.corner);
+        let [first, end] = self.inside;
+        if !repeats && (distance < first || distance >= end) {
+            let is_low = (distance < first) != self.is_mirrored;
+            return Found {
+                texel: if is_low { 0 } else { size - 1 },
+                is_inside: false,
+            };
+        }
+        let distance = i64::from(distance).cast_unsigned();
+        let fraction = self.start.wrapping_add(self.step.wrapping_mul(distance));
+        Found {
+            texel: ((u128::from(fraction) * u128::from(size)) >> 64) as u32,
+            is_inside: true,
+        }
+    }
+}
+
+/// Which side a sample takes that lies exactly on the edge between two texels.
+///
+/// The card interpolates the place of a sample as `factor * x + c` and cuts every result off, the
+/// factor included. If f32 cannot hold the factor, the place ends just below the edge and the
+/// sample reads the lower texel; an exact factor, such as a power of two, gives the upper one.
+/// The rule was chosen on sds 9762:1103, 348:13474, 348:13517, 348:15098 and 348:15101. Calibration
+/// nodes I3 to I7 will decide; until then [`EDGE_RULE`] is the only place that knows it.
+fn takes_lower(factor: Line, rule: EdgeRule) -> bool {
+    match rule {
+        EdgeRule::Upper => false,
+        EdgeRule::LowerUnlessExact => !factor.has_f32_slope(),
+    }
+}
+
+const EDGE_RULE: EdgeRule = EdgeRule::LowerUnlessExact;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeRule {
+    /// What factors rounded to nearest give on nearly every edge.
+    #[cfg_attr(not(test), expect(dead_code, reason = "kept for calibration I3 to I7"))]
+    Upper,
+    LowerUnlessExact,
+}
+
+impl Line {
+    fn new(slope: i128, offset: i128, denominator: i128) -> Option<Self> {
+        if slope == 0 || denominator == 0 {
+            return None;
+        }
+        let shared = gcd(gcd(slope, offset), denominator) * denominator.signum();
+        Some(Self {
+            slope: slope / shared,
+            offset: offset / shared,
+            denominator: denominator / shared,
+        })
+    }
+
+    /// The same line for distances that are measured from a point `moved` units further on.
+    fn seen_from(self, moved: i64) -> Option<Self> {
+        let shift = self.slope.checked_mul(i128::from(moved))?;
+        Line::new(
+            self.slope,
+            self.offset.checked_add(shift)?,
+            self.denominator,
+        )
+    }
+
+    /// Moves every place by half of the smallest step between places, away from the edges of `size` texels.
+    fn settled(self, size: u32) -> Option<Self> {
+        self.settled_by(size, EDGE_RULE)
+    }
+
+    fn settled_by(self, size: u32, rule: EdgeRule) -> Option<Self> {
+        let steps = 2 * i128::from(size);
+        let nudge = if takes_lower(self, rule) { -1 } else { 1 };
+        let scaled = |v: i128| v.checked_mul(steps).filter(|v| v.abs() < MAX_PRODUCT);
+        Some(Self {
+            slope: scaled(self.slope)?,
+            offset: scaled(self.offset)? + nudge,
+            denominator: scaled(self.denominator)?,
+        })
+    }
+
+    /// The distances with a place from 0 to below 1, for a line that touches neither.
+    fn inside(self) -> [i32; 2] {
+        // Only whole numbers above the crossing count, so rounding up finds them in both directions.
+        let crossing = |place: i128| ceil_div(place - self.offset, self.slope);
+        let ends = [crossing(0), crossing(self.denominator)];
+        let [first, end] = if self.slope > 0 {
+            ends
+        } else {
+            [ends[1], ends[0]]
+        };
+        [first, end].map(|v| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
+    }
+
+    /// Image texels per canvas texel, for an image of `size` texels.
+    fn texels_per_texel(self, size: u32) -> f64 {
+        let units = i128::from(UNITS_PER_TEXEL) * i128::from(size);
+        let shared = gcd(self.slope * units, self.denominator);
+        (self.slope * units / shared).unsigned_abs() as f64 / (self.denominator / shared) as f64
+    }
+
+    fn has_f32_slope(self) -> bool {
+        let shared = gcd(self.slope, self.denominator);
+        let slope = (self.slope / shared).unsigned_abs();
+        let significant = slope >> slope.trailing_zeros();
+        (self.denominator / shared).count_ones() == 1 && significant < 1 << f32::MANTISSA_DIGITS
+    }
+}
+
+/// The exact line of each axis for a node with these sides in units.
+fn lines(
+    sides: [i64; 2],
+    node_size: [f32; 2],
+    image: [u32; 2],
+    placement: ImagePlacement,
+) -> Option<[Line; 2]> {
+    let one = FRACTION_ONE as i128;
+    let [width, height] = sides.map(|side| i128::from(side.abs()));
+    let [image_w, image_h] = image.map(i128::from);
+    let centred = |is_width_shared: bool| {
+        let (shared_side, shared_texels) = if is_width_shared {
+            (width, image_w)
+        } else {
+            (height, image_h)
+        };
+        [0, 1].map(|axis: usize| {
+            let (side, texels) = (i128::from(sides[axis]), i128::from(image[axis]));
+            let sign = side.signum();
+            Line::new(
+                2 * shared_texels * sign,
+                shared_side * texels - side.abs() * shared_texels,
+                2 * shared_side * texels,
+            )
+        })
+    };
+    let cropped = |axis: usize, scale: f64, offset: f64| {
+        let side = i128::from(sides[axis]);
+        Line::new(fraction(scale)?, fraction(offset)? * side, one * side)
+    };
+    let is_wider = width * image_h >= height * image_w;
+    let [x, y] = match placement {
+        ImagePlacement::Fill => centred(is_wider),
+        ImagePlacement::Fit => centred(!is_wider),
+        ImagePlacement::Stretch => [0, 1].map(|axis| cropped(axis, 1.0, 0.0)),
+        ImagePlacement::Crop(crop) => {
+            let [a, _, _, d, x, y] = crop.as_coeffs();
+            [cropped(0, a, x), cropped(1, d, y)]
+        }
+        ImagePlacement::Tile(scale) => {
+            let scale = fraction(f64::from(scale)).filter(|&scale| scale > 0)?;
+            let tiled = |axis: usize| {
+                let node = fraction(f64::from(node_size[axis]))?;
+                let tile = scale * i128::from(image[axis]);
+                Line::new(node, 0, tile.checked_mul(sides[axis].into())?)
+            };
+            [tiled(0), tiled(1)]
+        }
+    };
+    Some([x?, y?])
+}
+
+/// [`lines`] for a turned node or crop, as an affine from the unit node to the unit image.
+fn unit_placement(
+    node_size: [f32; 2],
+    image: [u32; 2],
+    placement: ImagePlacement,
+) -> Option<Affine> {
+    let [node_w, node_h] = node_size.map(f64::from);
+    let [image_w, image_h] = image.map(f64::from);
+    let (across, down) = (node_w / image_w, node_h / image_h);
+    let centred = |scale: f64| {
+        let (x, y) = (across / scale, down / scale);
+        Affine::new([x, 0.0, 0.0, y, (1.0 - x) * 0.5, (1.0 - y) * 0.5])
+    };
+    let unit = match placement {
+        ImagePlacement::Fill => centred(across.max(down)),
+        ImagePlacement::Fit => centred(across.min(down)),
+        ImagePlacement::Stretch => Affine::IDENTITY,
+        ImagePlacement::Crop(crop) => crop,
+        ImagePlacement::Tile(scale) if scale > 0.0 => {
+            Affine::scale_non_uniform(across / f64::from(scale), down / f64::from(scale))
+        }
+        ImagePlacement::Tile(_) => return None,
+    };
+    unit.is_finite().then_some(unit)
+}
+
+fn is_turned(crop: Affine) -> bool {
+    let [_, skew_y, skew_x, ..] = crop.as_coeffs();
+    skew_y != 0.0 || skew_x != 0.0
+}
+
+/// Image texels per canvas texel along the canvas axis that skips the most.
+fn turned_reduction(space: &PaintSpace, image: [u32; 2]) -> Option<f64> {
+    let [x, y] = [0, 1].map(|canvas_axis: usize| {
+        let steps = [0, 1]
+            .map(|axis: usize| f64::from(space.rows[axis][canvas_axis]) * f64::from(image[axis]));
+        steps[0].hypot(steps[1])
+    });
+    let reduction = x.max(y);
+    (space.is_finite() && reduction > 0.0).then_some(reduction)
+}
+
+fn turned_texel(place: f32, size: u32, repeats: bool) -> Found {
+    let is_inside = repeats || (0.0..1.0).contains(&place);
+    let place = if repeats {
+        place - place.floor()
+    } else {
+        place
+    };
+    // The cast takes everything below 0 to 0.
+    let texel = (place * size as f32) as u32;
+    Found {
+        texel: texel.min(size - 1),
+        is_inside,
+    }
+}
+
+/// A number in 1/[`FRACTION_ONE`], for numbers that a design can hold.
+fn fraction(value: f64) -> Option<i128> {
+    (value.abs() < MAX_NUMBER).then(|| (value * FRACTION_ONE).round() as i128)
+}
+
+/// The part of a fraction behind the point, in 1/2^64, rounded to nearest.
+fn fixed_fraction(numerator: i128, denominator: i128) -> u64 {
+    let mut rest = numerator.rem_euclid(denominator);
+    let mut bits = 0_u64;
+    for _ in 0..u64::BITS {
+        rest *= 2;
+        bits <<= 1;
+        if rest >= denominator {
+            rest -= denominator;
+            bits |= 1;
+        }
+    }
+    bits.wrapping_add(u64::from(2 * rest >= denominator))
+}
+
+fn ceil_div(numerator: i128, denominator: i128) -> i128 {
+    -(-numerator * denominator.signum()).div_euclid(denominator.abs())
+}
+
+fn gcd(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+#[cfg(test)]
+mod tests;

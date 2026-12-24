@@ -1,4 +1,5 @@
-//! The paints of one node as Figma draws them: constant neighbours in one store, everything else on its own.
+//! The paints of one node as Figma draws them: a constant gradient in one store with the flat paint below it,
+//! everything else on its own.
 
 use std::borrow::Cow;
 
@@ -77,6 +78,9 @@ fn composed(below: Option<ResolvedPaintCmd>, color: ColorRgba, opacity: f32) -> 
 
 /// The visible `paints` of a node with the layer blend mode `node_mode`, bottom to top.
 ///
+/// Solids stay apart, and a constant gradient joins the flat paint below it. Not measured: a constant
+/// gradient as the lower of the two, below either kind.
+///
 /// Unless the node passes through, its lowest paint meets an empty layer, so that the mode of this paint has no effect.
 pub(super) fn fill_layers<'n>(
     paints: impl IntoIterator<Item = &'n Paint>,
@@ -100,8 +104,11 @@ pub(super) fn fill_layers<'n>(
             continue;
         };
         let opacity = paint.opacity.clamp(0.0, 1.0);
+        // Figma stores every solid on its own; an opaque one still hides the flat paints below it.
+        let is_solid = matches!(paint.kind, PaintKind::Solid { .. });
+        let folds = mode == BlendMode::Normal && (!is_solid || color.a * opacity >= 1.0);
         let joins = |layer: &mut FillLayer<'n>| {
-            mode == BlendMode::Normal
+            folds
                 && matches!(layer, FillLayer::Constant(cmd) if cmd.blend_mode == BlendMode::Normal)
         };
         let below = match layers.pop_if(joins) {

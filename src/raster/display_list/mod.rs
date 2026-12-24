@@ -73,7 +73,7 @@ pub struct StrokeSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedPaint {
     Solid(ColorRgba),
-    /// Several constant paints in one: premultiplied, and not stored in between.
+    /// Constant gradients and the flat paint below them in one: premultiplied, and not stored in between.
     Constant([f32; 4]),
     LinearGradient {
         stops: StopRange,

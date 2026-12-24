@@ -1,6 +1,10 @@
-//! Cells of Figma's calibration export `blend-cal` as documents on both backends: layers of every mode and faded frames.
+//! Cells of Figma's calibration export `blend-cal` as documents on both backends: stacks of fills, layers of every mode
+//! and faded frames.
 
-use akort_design::ir::{BlendMode, FigmaRounding, NodeKind, NodeRecord};
+use akort_design::ir::{
+    BlendMode, ColorRgba, FigmaRounding, GradientStop, NodeKind, NodeRecord, Paint, PaintKind,
+    Transform2D,
+};
 use akort_design::raster::RenderBackend;
 
 use crate::{Scene, filled, node, pixel_at, require_gpu_or_skip, solid};
@@ -84,6 +88,44 @@ const FRAMES: [Stack; 8] = [
     ),
 ];
 
+/// Two fills of one node with their opacities, and what they show if stored one by one and if stored once.
+type Pair = ([(Rgb, f32); 2], [Rgb; 2]);
+
+const PAIRS: [Pair; 8] = [
+    (
+        [([124, 212, 25], 1.0), ([199, 246, 136], 0.1)],
+        [[132, 216, 37], [131, 215, 36]],
+    ),
+    (
+        [([81, 36, 86], 1.0), ([96, 173, 50], 0.1)],
+        [[83, 49, 83], [82, 50, 82]],
+    ),
+    (
+        [([185, 143, 199], 1.0), ([216, 31, 51], 0.37)],
+        [[197, 101, 145], [196, 102, 144]],
+    ),
+    (
+        [([69, 188, 41], 1.0), ([31, 58, 77], 0.18)],
+        [[63, 164, 48], [62, 165, 47]],
+    ),
+    (
+        [([188, 74, 160], 0.31), ([238, 120, 158], 0.18)],
+        [[214, 154, 162], [215, 153, 161]],
+    ),
+    (
+        [([247, 78, 53], 0.44), ([15, 101, 181], 0.37)],
+        [[152, 129, 139], [151, 130, 140]],
+    ),
+    (
+        [([175, 70, 28], 0.23), ([43, 199, 15], 0.5)],
+        [[125, 184, 73], [126, 185, 74]],
+    ),
+    (
+        [([104, 83, 9], 0.44), ([121, 213, 152], 0.37)],
+        [[152, 172, 116], [151, 173, 117]],
+    ),
+];
+
 const SIDE: u32 = 8;
 
 fn rgba([r, g, b]: Rgb, alpha: f32) -> [f32; 4] {
@@ -96,12 +138,16 @@ fn cell(column: usize, row: usize) -> [f32; 4] {
     [column as f32 * side, row as f32 * side, side, side]
 }
 
+/// How far tiny-skia, which rounds translucent fills in its own way, may be off.
+const TRANSLUCENT_SLACK: u8 = 1;
+
 /// Renders `nodes` on the ground colour and compares the middle of every cell.
 fn assert_cells(
     nodes: Vec<NodeRecord>,
     inner: Vec<NodeRecord>,
     rounding: FigmaRounding,
     cells: &[(String, [usize; 2], Rgb)],
+    cpu_slack: u8,
 ) {
     let (width, height) = ((17 * SIDE) as f32, (2 * SIDE) as f32);
     let ground = filled(
@@ -111,7 +157,7 @@ fn assert_cells(
         rgba(GROUND, 1.0),
     );
     let nodes = [vec![ground], nodes].concat();
-    let mut scene = Scene::board(width, height, nodes).with_nodes(inner.clone());
+    let mut scene = Scene::board(width, height, nodes).with_nodes(inner);
     scene.rounding = rounding;
     for backend in [RenderBackend::Cpu, RenderBackend::Gpu] {
         let image = scene.render(backend).image;
@@ -119,8 +165,11 @@ fn assert_cells(
             let [x, y] = [column, row].map(|at| *at as u32 * SIDE + SIDE / 2);
             let found = pixel_at(&image, x, y);
             let expected = [*r, *g, *b, 255];
-            // tiny-skia rounds the translucent fills inside a frame in its own way.
-            let slack = u8::from(backend == RenderBackend::Cpu && !inner.is_empty());
+            let slack = if backend == RenderBackend::Cpu {
+                cpu_slack
+            } else {
+                0
+            };
             let is_near = found
                 .iter()
                 .zip(expected)
@@ -163,7 +212,7 @@ fn layers_of_every_mode_show_the_bytes_of_figma() {
                 cells.push((name, [column, row], expected));
             }
         }
-        assert_cells(nodes, Vec::new(), rounding, &cells);
+        assert_cells(nodes, Vec::new(), rounding, &cells, 0);
     }
 }
 
@@ -188,7 +237,7 @@ fn faded_normal_frames_show_the_bytes_of_figma() {
             nodes.push(frame);
             cells.push((name, [column, 0], expected[which]));
         }
-        assert_cells(nodes, inner, rounding, &cells);
+        assert_cells(nodes, inner, rounding, &cells, TRANSLUCENT_SLACK);
     }
 }
 
@@ -209,6 +258,57 @@ fn a_screen_fill_shows_the_bytes_of_figma() {
     target.blend_mode = BlendMode::PassThrough;
     for rounding in ROUNDINGS {
         let cells = [("H4".to_owned(), [0, 0], [171, 181, 246])];
-        assert_cells(vec![target.clone()], Vec::new(), rounding, &cells);
+        assert_cells(vec![target.clone()], Vec::new(), rounding, &cells, 0);
+    }
+}
+
+fn constant_gradient(ink: Rgb, opacity: f32) -> Paint {
+    let [r, g, b, a] = rgba(ink, 1.0);
+    let stop = |position| GradientStop {
+        position,
+        color: ColorRgba::new(r, g, b, a),
+        token_ref: None,
+    };
+    Paint {
+        kind: PaintKind::GradientLinear {
+            stops: vec![stop(0.0), stop(1.0)],
+            transform: Transform2D::identity(),
+        },
+        opacity,
+        ..solid([0.0; 4])
+    }
+}
+
+/// The cells A and B, and in the second row the same colours with a constant gradient on top, which Figma stores once.
+#[test]
+fn solids_are_stored_one_by_one_and_a_constant_gradient_with_the_solid_below_it() {
+    let test = "solids_are_stored_one_by_one_and_a_constant_gradient_with_the_solid_below_it";
+    if !require_gpu_or_skip(test) {
+        return;
+    }
+    let (mut nodes, mut cells) = (Vec::new(), Vec::new());
+    for (column, ([(low, below), (high, above)], expected)) in PAIRS.into_iter().enumerate() {
+        let faded = |ink, opacity| Paint {
+            opacity,
+            ..solid(rgba(ink, 1.0))
+        };
+        let tops = [faded(high, above), constant_gradient(high, above)];
+        for (row, (top, expected)) in tops.into_iter().zip(expected).enumerate() {
+            let name = format!("pair{column}-{row}");
+            let mut target = node(&name, NodeKind::Rectangle, cell(column, row));
+            target.fills = vec![faded(low, below), top];
+            target.blend_mode = BlendMode::PassThrough;
+            nodes.push(target);
+            cells.push((name, [column, row], expected));
+        }
+    }
+    for rounding in ROUNDINGS {
+        assert_cells(
+            nodes.clone(),
+            Vec::new(),
+            rounding,
+            &cells,
+            TRANSLUCENT_SLACK,
+        );
     }
 }

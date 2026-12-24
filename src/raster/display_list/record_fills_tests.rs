@@ -48,16 +48,17 @@ fn kinds(paints: &[Paint], node_mode: BlendMode) -> Vec<(&'static str, BlendMode
 }
 
 #[test]
-fn neighbouring_constants_join_and_ramps_split_them() {
+fn constant_gradients_join_what_is_flat_below_them_and_solids_stay_apart() {
     use BlendMode::{Normal, PassThrough};
     let half = |rgb| tint(rgb, 0.5, Normal);
     let [red, blue] = [RED, BLUE].map(|[r, g, b]| ColorRgba::new(r, g, b, 0.5));
     let paints = [
         half(RED),
+        tint(RED, 0.0, Normal),
         ramp([blue; 2]),
         ramp([red, blue]),
+        ramp([blue; 2]),
         half(BLUE),
-        tint(RED, 0.0, Normal),
         half(RED),
     ];
     assert_eq!(
@@ -65,7 +66,9 @@ fn neighbouring_constants_join_and_ramps_split_them() {
         [
             ("constant", Normal),
             ("varying", Normal),
-            ("constant", Normal)
+            ("solid", Normal),
+            ("solid", Normal),
+            ("solid", Normal)
         ]
     );
     let [FillLayer::Constant(cmd), ..] = &fill_layers(&paints, PassThrough)[..] else {
@@ -116,7 +119,7 @@ fn only_a_pass_through_node_lets_its_lowest_fill_blend() {
         (
             vec![multiply(), plain()],
             vec![("solid", Multiply), ("solid", Normal)],
-            vec![("constant", Normal)],
+            vec![("solid", Normal), ("solid", Normal)],
         ),
         (
             vec![multiply(), tint(BLUE, 0.5, Screen)],

@@ -1,9 +1,9 @@
-use tiny_skia::{LineCap, LineJoin, Stroke as SkiaStroke, StrokeDash};
+use tiny_skia::{LineCap, LineJoin, Path, Stroke as SkiaStroke, StrokeDash};
 
-use super::is_rect_like_kind;
-use super::rounded_ring::is_round;
+use super::rounded_ring::{build_per_side_stroke_path, is_round};
+use super::{is_rect_like_kind, per_side_weights};
 use crate::ir::{CornerRadii, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap, StrokeJoin};
-use crate::raster::display_list::StrokeSpec;
+use crate::raster::display_list::{PathFillRule, StrokeSpec};
 use crate::raster::geometry::circle_radius;
 
 /// How `stroke` runs along the outline of `node`, whose sides are equally wide.
@@ -34,6 +34,18 @@ pub(crate) fn stroke_spec(
         open_shape,
         svg_hairline_compat: false,
     }
+}
+
+/// The area of a stroke whose sides differ in weight, itself `None` for a box without a size.
+pub(crate) fn per_side_stroke(
+    node: &NodeRecord,
+    stroke: &Stroke,
+    [w, h]: [f32; 2],
+) -> Option<Option<(Path, PathFillRule)>> {
+    let weights = per_side_weights(node, stroke)?;
+    let (radii, smoothing) = (node.corner_radii, node.corner_smoothing);
+    let area = build_per_side_stroke_path(w, h, radii, smoothing, weights, stroke.align);
+    Some(area)
 }
 
 pub(crate) fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> SkiaStroke {

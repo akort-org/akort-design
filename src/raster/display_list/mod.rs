@@ -7,7 +7,7 @@ mod origin_tests;
 pub mod path_data;
 pub(crate) mod record_boolean;
 pub(crate) mod record_ctx;
-mod record_fills;
+pub(crate) mod record_fills;
 pub(crate) mod record_icons;
 pub(crate) mod record_pattern;
 pub(crate) mod record_scene;

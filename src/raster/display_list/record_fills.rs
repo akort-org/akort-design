@@ -18,7 +18,7 @@ pub(super) enum FillLayer<'n> {
     Varying(Cow<'n, Paint>),
 }
 
-pub(super) fn is_visible_paint(paint: &Paint) -> bool {
+pub(crate) fn is_visible_paint(paint: &Paint) -> bool {
     let clear = matches!(&paint.kind, PaintKind::Solid { color, .. } if color.a <= 0.0);
     paint.visible && paint.opacity > 0.0 && !clear
 }

@@ -4,6 +4,7 @@ use tiny_skia::Path;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BooleanOp, NodeId, NodeKind, NodeRecord, OccurrenceId, Transform2D};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
+use crate::raster::boolean_operands::operand;
 use crate::raster::boolean_outline::{BooleanShape, outline_of, skia_path};
 use crate::raster::geometry::scale_vector_path_for_node;
 use crate::raster::transforms::transform2d_to_affine;
@@ -80,10 +81,15 @@ fn build_boolean_expr(
             operands.extend(nested);
             continue;
         }
-        if let Some(path) = operand_path(ctx, &child, child_node, w, h)? {
+        let budget = ctx.budget.clone();
+        let (operand, problem) = operand(child_node, [w, h], &budget)?;
+        if let Some(problem) = problem {
+            report_approximate(ctx, child_node, problem)?;
+        }
+        if let Some(path) = operand_path(ctx, &child, &operand, w, h)? {
             operands.push(BooleanExpr::Leaf {
                 path: ctx.push_skia_path(&path)?,
-                fill_rule: PathFillRule::from_skia(resolve_fill_rule(child_node)),
+                fill_rule: PathFillRule::from_skia(resolve_fill_rule(&operand)),
                 transform: child_ts,
             });
         } else if lacks_outline(child_node) {

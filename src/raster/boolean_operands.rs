@@ -1,17 +1,61 @@
-//! A Boolean operation as one shape.
+//! What a layer adds to the Boolean operation above it, and the Boolean as one shape.
+use std::borrow::Cow;
+
 use kurbo::Affine;
 use tiny_skia::FillRule;
 
-use super::boolean_outline::BooleanShape;
+use super::boolean_outline::{BooleanShape, outline_of, skia_path};
+use super::display_list::record_fills::is_visible_paint;
+use super::display_list::record_strokes::{
+    all_subpaths_closed, expand_stroke_path_for_scale, per_side_stroke, stroke_spec,
+};
+use super::display_list::{PathData, StrokeAlignClip};
+use super::geometry::thin_shape_stroke;
 use super::vector_outline::path_text;
 use super::{
     build_node_local_transform, build_node_path, resolve_fill_rule, resolve_occurrence_box,
 };
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{AkDesignDocument, BooleanOp, NodeKind, NodeRecord, ResolvedView, VectorData};
+use crate::ir::{
+    AkDesignDocument, BooleanOp, NodeKind, NodeRecord, ResolvedView, Stroke, VectorData,
+};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
-use crate::limits::MAX_AST_DEPTH;
+use crate::limits::{MAX_AST_DEPTH, RequestMemoryBudget};
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
+
+/// The layer whose filled path is what `node` adds, and why that is only an approximation.
+///
+/// Figma takes the stroke of a layer without a fill, and ignores the stroke of a filled one.
+pub(crate) fn operand<'a>(
+    node: &'a NodeRecord,
+    [w, h]: [f32; 2],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Cow<'a, NodeRecord>, Option<&'static str>)> {
+    let strokes = || node.strokes.iter().filter(|s| is_visible_paint(&s.paint));
+    let takes_fill = matches!(node.kind, NodeKind::BooleanOperation | NodeKind::Image)
+        || node.fills.iter().any(is_visible_paint);
+    if takes_fill || strokes().next().is_none() {
+        return Ok((Cow::Borrowed(node), None));
+    }
+    let mut parts = Vec::new();
+    for stroke in strokes() {
+        parts.extend(stroke_shape(node, stroke, [w, h], budget)?);
+    }
+    if parts.is_empty() {
+        return Ok((Cow::Borrowed(node), None));
+    }
+    let area = BooleanShape::Combine {
+        op: BooleanOp::Union,
+        parts,
+    };
+    Ok(match outline_of(&area) {
+        Ok(outline) => {
+            let path = outline.and_then(|outline| skia_path(&outline, Affine::IDENTITY));
+            (Cow::Owned(as_vector(node, path.as_ref(), [w, h])), None)
+        }
+        Err(reason) => (Cow::Borrowed(node), Some(reason)),
+    })
+}
 
 /// `node` with `path` as its outline and nothing else changed.
 pub(crate) fn as_vector(
@@ -32,6 +76,62 @@ pub(crate) fn as_vector(
     }
 }
 
+fn stroke_shape(
+    node: &NodeRecord,
+    stroke: &Stroke,
+    [w, h]: [f32; 2],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<BooleanShape>> {
+    let leaf = |path: &tiny_skia::Path, rule: FillRule| {
+        BooleanShape::leaf(path, Affine::IDENTITY, rule == FillRule::EvenOdd)
+    };
+    if let Some(ring) = per_side_stroke(node, stroke, [w, h]) {
+        return Ok(ring.map(|(path, rule)| leaf(&path, rule.to_skia())));
+    }
+    let thin = thin_shape_stroke(node, w, h, stroke);
+    let path = match &thin {
+        Some(thin) => Some(thin.path.clone()),
+        None => build_node_path(node, w, h)?,
+    };
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let is_open = thin.is_some() || (node.kind == NodeKind::Vector && !all_subpaths_closed(&path));
+    let mut spec = stroke_spec(node, stroke, [w, h], is_open);
+    if let Some(thin) = &thin {
+        spec.weight = thin.weight;
+    }
+    let data = PathData::from_tiny_skia_path(&path);
+    let area = expand_stroke_path_for_scale(&data, [w, h], &spec, 1.0, budget)?;
+    let Some(area) = area else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    if let Some(band) = area.stroke_path.to_tiny_skia_path() {
+        parts.push(leaf(&band, area.fill_rule.to_skia()));
+    }
+    if let Some(caps) = area
+        .arrow_caps_path
+        .and_then(|caps| caps.to_tiny_skia_path())
+    {
+        parts.push(leaf(&caps, FillRule::Winding));
+    }
+    let band = BooleanShape::Combine {
+        op: BooleanOp::Union,
+        parts,
+    };
+    let op = match area.align_clip {
+        StrokeAlignClip::None => return Ok(Some(band)),
+        StrokeAlignClip::Inside => BooleanOp::Intersect,
+        StrokeAlignClip::Outside => BooleanOp::Subtract,
+    };
+    let inside = leaf(&path, resolve_fill_rule(node));
+    Ok(Some(BooleanShape::Combine {
+        op,
+        parts: vec![band, inside],
+    }))
+}
+
 /// The Boolean `occ` in its own space; `None` without any part.
 pub(crate) fn boolean_shape(
     doc: &AkDesignDocument,
@@ -39,6 +139,7 @@ pub(crate) fn boolean_shape(
     occ: &ResolvedOccurrence<'_>,
     abs_origin: (f32, f32),
     to_space: Affine,
+    budget: &RequestMemoryBudget,
     depth: usize,
 ) -> DesignResult<Option<BooleanShape>> {
     if depth > MAX_AST_DEPTH {
@@ -60,15 +161,20 @@ pub(crate) fn boolean_shape(
         let local = build_node_local_transform(x - abs_origin.0, y - abs_origin.1, w, h, node);
         let to_space = to_space * transform2d_to_affine(skia_to_transform2d(local));
         if node.kind == NodeKind::BooleanOperation {
-            let nested = boolean_shape(doc, resolved, &child, (x, y), to_space, depth + 1)?;
+            let nested = boolean_shape(doc, resolved, &child, (x, y), to_space, budget, depth + 1)?;
             parts.extend(nested);
             continue;
         }
-        if let Some(path) = build_node_path(node, w, h)? {
-            let even_odd = resolve_fill_rule(node) == FillRule::EvenOdd;
+        let (node, _) = operand(node, [w, h], budget)?;
+        if let Some(path) = build_node_path(&node, w, h)? {
+            let even_odd = resolve_fill_rule(&node) == FillRule::EvenOdd;
             parts.push(BooleanShape::leaf(&path, to_space, even_odd));
         }
     }
     let op = occ.node.boolean_op.unwrap_or(BooleanOp::Union);
     Ok((!parts.is_empty()).then_some(BooleanShape::Combine { op, parts }))
 }
+
+#[cfg(test)]
+#[path = "boolean_operands_tests.rs"]
+mod tests;

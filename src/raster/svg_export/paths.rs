@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use tiny_skia::{Path, PathSegment, Point, Transform};
@@ -9,6 +10,7 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence, transformed_rect_aabb};
 use crate::limits::MAX_AST_DEPTH;
+use crate::raster::boolean_operands::operand;
 use crate::raster::corner_radii::clamp_corner_radii;
 use crate::raster::geometry::{ThinStroke, line_stroke_ends};
 use crate::raster::{
@@ -81,7 +83,17 @@ impl<'a> SvgExportContext<'a> {
                     bool_depth + 1,
                 )?
             } else {
-                (0.0, 0.0, cw, ch)
+                let (operand, _) = operand(child_node, [cw, ch], self.budget)?;
+                match operand {
+                    Cow::Borrowed(_) => (0.0, 0.0, cw, ch),
+                    Cow::Owned(area) => {
+                        let Some(path) = build_node_path(&area, cw, ch)? else {
+                            continue;
+                        };
+                        let b = path.bounds();
+                        (b.left(), b.top(), b.width(), b.height())
+                    }
+                }
             };
             let (ox0, oy0, ox1, oy1) = transformed_rect_aabb(
                 child_ts.local_ts,

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use tiny_skia::FillRule;
@@ -9,6 +10,7 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::limits::MAX_AST_DEPTH;
+use crate::raster::boolean_operands::operand;
 use crate::raster::display_list::record_boolean::{lacks_outline, missing_operand};
 use crate::raster::display_list::record_scene::{
     EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK, STROKED_MASK_IGNORED,
@@ -504,7 +506,7 @@ impl<'a> SvgExportContext<'a> {
         }
         let mut operands: Vec<BooleanOperand<'a>> = Vec::new();
         for (child_occ_id, child_src_id) in &occ.children {
-            let Some(child_occ) =
+            let Some(mut child_occ) =
                 resolve_occurrence(self.doc, self.resolved, child_occ_id, child_src_id)
             else {
                 continue;
@@ -532,6 +534,17 @@ impl<'a> SvgExportContext<'a> {
                 crop_shift,
                 None,
             );
+            let (operand, problem) = operand(child_node, [cw, ch], self.budget)?;
+            if let Some(problem) = problem {
+                self.note_approximate_boolean(child_node, problem);
+            }
+            let area = match operand {
+                Cow::Owned(area) => Some(area),
+                Cow::Borrowed(_) => None,
+            };
+            if let Some(area) = area {
+                child_occ.node = Cow::Owned(area);
+            }
             operands.push((
                 child_occ,
                 (cx, cy),

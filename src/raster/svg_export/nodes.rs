@@ -443,7 +443,7 @@ impl<'a> SvgExportContext<'a> {
     ) -> DesignResult<Result<Option<tiny_skia::Path>, &'static str>> {
         let to_space = kurbo::Affine::IDENTITY;
         let (doc, resolved) = (self.doc, self.resolved);
-        let shape = boolean_shape(doc, resolved, occ, abs_origin, to_space, 0)?;
+        let shape = boolean_shape(doc, resolved, occ, abs_origin, to_space, self.budget, 0)?;
         let outline = shape.map_or(Ok(None), |shape| outline_of(&shape));
         Ok(outline.map(|outline| outline.and_then(|line| skia_path(&line, to_space))))
     }

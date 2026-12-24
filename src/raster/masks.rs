@@ -5,6 +5,7 @@ use crate::ir::{AkDesignDocument, BooleanOp, NodeKind, NodeRecord, ResolvedView}
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::limits::{MAX_AST_DEPTH, MAX_RENDER_EDGE, MAX_RENDER_PIXELS};
 
+use super::boolean_operands::operand;
 use super::{
     MemoryReservation, RequestMemoryBudget, alloc_budgeted_mask, build_node_local_transform,
     build_node_path, resolve_fill_rule, resolve_occurrence_box,
@@ -159,11 +160,12 @@ fn eval_boolean_mask_into(
                 bool_depth + 1,
             )?
         } else {
-            let Some(child_path) = build_node_path(child_node, cw_node, ch_node)? else {
+            let (operand, _) = operand(child_node, [cw_node, ch_node], budget)?;
+            let Some(child_path) = build_node_path(&operand, cw_node, ch_node)? else {
                 continue;
             };
             let (mut m, r) = alloc_budgeted_mask(budget, cw, ch)?;
-            m.fill_path(&child_path, resolve_fill_rule(child_node), true, child_ts);
+            m.fill_path(&child_path, resolve_fill_rule(&operand), true, child_ts);
             Some((m, r))
         };
         let Some((rhs_mask, _rhs_res)) = rhs_opt else {

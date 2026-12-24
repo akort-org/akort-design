@@ -34,7 +34,7 @@ mod arrow_caps;
 mod rounded_ring;
 mod spec;
 
-pub(crate) use spec::{build_skia_stroke_from_spec, stroke_spec};
+pub(crate) use spec::{build_skia_stroke_from_spec, per_side_stroke, stroke_spec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrokeAlignClip {

@@ -268,8 +268,8 @@ pub(super) fn release_freed(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        DisplayList, DisplayListBuilder, InlineImage, PackedGradientStop, PathFillRule, PathId,
-        PathVerb, StrokeSpec,
+        DisplayList, DisplayListBuilder, GlyphRun, InlineImage, PackedGradientStop, PathFillRule,
+        PathId, PathVerb, StrokeSpec,
     };
     use super::*;
     use crate::ir::{
@@ -342,6 +342,7 @@ mod tests {
         stops: &Vec<PackedGradientStop>,
         booleans: &Vec<BooleanExpr>,
         commands: &Vec<PaintCmd>,
+        glyph_runs: &Vec<GlyphRun>,
         diagnostics: &Vec<CapabilityDiagnostic>,
     ) -> usize {
         let path_heap: usize = paths
@@ -359,6 +360,7 @@ mod tests {
             + vec_bytes(stops)
             + vec_bytes(booleans)
             + vec_bytes(commands)
+            + vec_bytes(glyph_runs)
             + vec_bytes(diagnostics)
             + path_heap
             + diag_heap
@@ -372,6 +374,7 @@ mod tests {
             &dl.gradient_stops,
             &dl.booleans,
             &dl.commands,
+            &dl.glyph_runs,
             &dl.diagnostics,
         )
     }
@@ -383,6 +386,7 @@ mod tests {
                 &b.gradient_stops,
                 &b.booleans,
                 &b.commands,
+                &b.glyph_runs,
                 &b.diagnostics,
             );
         let reserved = b.reserved_bytes();
@@ -468,13 +472,15 @@ mod tests {
         let begin = b.begin_subtree(None).unwrap();
         for _ in 0..4_096 {
             b.push_cmd(fill(solid())).unwrap();
+            // Runs of one command each, the most a list can hold.
+            b.mark_glyph(b.commands.len()).unwrap();
             assert_builder_covers_live(&b);
         }
         b.end_subtree(begin).unwrap();
         assert_builder_covers_live(&b);
 
         let dl = b.finish();
-        assert_eq!(dl.commands.len(), 4_098);
+        assert_eq!((dl.commands.len(), dl.glyph_runs.len()), (4_098, 4_096));
         assert!(dl.diagnostics.is_empty());
         let live = live_allocated_capacity_bytes(&dl);
         assert!(dl.reserved_bytes() >= live);

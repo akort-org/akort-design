@@ -1,5 +1,6 @@
 mod compositing;
 mod effects;
+mod glyph_runs;
 mod images;
 mod replay;
 mod row_cull;

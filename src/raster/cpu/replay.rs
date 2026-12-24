@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tiny_skia::{FillRule, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
+use tiny_skia::{FillRule, Mask, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, GradientStop, StrokeAlign, Transform2D};
@@ -27,11 +27,11 @@ use super::{CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 #[path = "replay_helpers.rs"]
 mod replay_helpers;
 
-pub(super) use replay_helpers::malformed;
 use replay_helpers::{
-    is_outside_band, is_tiny_skia_hairline, max_boolean_stroke_weight, path_data, resolve_bg_blur,
+    is_outside_band, is_tiny_skia_hairline, max_boolean_stroke_weight, resolve_bg_blur,
     spread_path_data, subtree_end, with_tent_reach,
 };
+pub(super) use replay_helpers::{malformed, path_data};
 
 const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
@@ -101,6 +101,10 @@ impl CpuTinySkiaBackend<'_> {
         while let Some(cmd) = dl.commands.get(idx) {
             let mut next = idx + 1;
             let view = surfaces.view();
+            if let Some(after) = self.replay_glyph_run(dl, &mut surfaces, idx)? {
+                idx = after;
+                continue;
+            }
             if let Some(after) = self.index_after_hidden(dl, idx, view)? {
                 idx = after;
                 continue;
@@ -126,34 +130,9 @@ impl CpuTinySkiaBackend<'_> {
                         return Err(malformed(idx, "EndSubtree does not close the open subtree"));
                     }
                 }
-                PaintCmd::FillPath {
-                    path,
-                    fill_rule,
-                    transform,
-                    node_size,
-                    paint,
-                    blend_mode,
-                    opacity,
-                } => {
-                    if let Some(skia_path) = path_data(dl, *path)?.to_tiny_skia_path() {
-                        let geom = PaintGeometry {
-                            path: &skia_path,
-                            fill_rule: fill_rule.to_skia(),
-                            transform: view.canvas_ts(*transform),
-                            node_size: *node_size,
-                            rows: self.surface_rows(view, surfaces.size().1),
-                        };
-                        let (target, clip) = surfaces.target_and_clip();
-                        self.dispatch_paint_fill(
-                            dl,
-                            target,
-                            clip,
-                            geom,
-                            paint,
-                            *blend_mode,
-                            *opacity,
-                        )?;
-                    }
+                PaintCmd::FillPath { .. } => {
+                    let (target, clip) = surfaces.target_and_clip();
+                    self.replay_fill(dl, target, clip, view, idx)?;
                 }
                 PaintCmd::StrokePath {
                     path,
@@ -363,6 +342,40 @@ impl CpuTinySkiaBackend<'_> {
             return Err(malformed(idx, "subtree left open at the end of the list"));
         }
         surfaces.finish()
+    }
+
+    /// Draws the `FillPath` at `idx`.
+    pub(super) fn replay_fill(
+        &mut self,
+        dl: &DisplayList,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        view: ReplayView,
+        idx: usize,
+    ) -> DesignResult<()> {
+        let Some(PaintCmd::FillPath {
+            path,
+            fill_rule,
+            transform,
+            node_size,
+            paint,
+            blend_mode,
+            opacity,
+        }) = dl.commands.get(idx)
+        else {
+            return Err(malformed(idx, "expected a fill"));
+        };
+        let Some(path) = path_data(dl, *path)?.to_tiny_skia_path() else {
+            return Ok(());
+        };
+        let geom = PaintGeometry {
+            path: &path,
+            fill_rule: fill_rule.to_skia(),
+            transform: view.canvas_ts(*transform),
+            node_size: *node_size,
+            rows: self.surface_rows(view, target.height()),
+        };
+        self.dispatch_paint_fill(dl, target, clip, geom, paint, *blend_mode, *opacity)
     }
 
     fn replay_stroke(

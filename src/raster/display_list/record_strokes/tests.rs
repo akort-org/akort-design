@@ -597,6 +597,7 @@ fn a_resized_dashed_layer_draws_the_outline_its_instance_stores() {
         (Some(true), vec![EvenOdd, NonZero]),
         "the empty blob draws nothing"
     );
+    assert!(dl.glyph_runs().is_empty(), "a baked stroke is no text");
     let PaintCmd::FillPath { path, .. } = &dl.commands[1] else {
         panic!("not an outline: {:?}", dl.commands[1]);
     };

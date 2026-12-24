@@ -1,0 +1,261 @@
+use super::super::tests::{
+    glyph, record_node, stored_doc, stored_view, text_node, two_glyphs, underlined,
+};
+use super::*;
+use crate::ir::{
+    AkDesignDocument, DecorationRect, DerivedTextGlyph, GradientStop, NodeRecord, Paint, PaintKind,
+    ResolvedView, TextData, TextDecoration, TextRun, TextStyle, Transform2D, WireGuid,
+};
+use crate::limits::RequestMemoryBudget;
+use crate::raster::display_list::record_boolean::test_support::solid;
+use crate::raster::display_list::{InlineImage, PathId, StopRange};
+
+const GUID: WireGuid = WireGuid {
+    session_id: 1,
+    local_id: 2,
+};
+const RED: ColorRgba = ColorRgba {
+    r: 1.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.5,
+};
+
+fn plain(content: &str) -> TextData {
+    let mut text = underlined(content, 14.0);
+    text.default_style.decoration = TextDecoration::None;
+    text
+}
+
+/// First command of each run and the one after its last.
+fn ranges(list: &DisplayList) -> Vec<(usize, usize)> {
+    let runs = list.glyph_runs().iter().map(|run| run.commands());
+    runs.map(|run| (run.start, run.end)).collect()
+}
+
+/// The runs of `node` with these saved glyphs, and how many commands it takes.
+fn recorded(node: &NodeRecord, glyphs: Vec<DerivedTextGlyph>) -> (Vec<(usize, usize)>, usize) {
+    let doc = stored_doc(node.text.as_ref().unwrap(), glyphs, &[]);
+    let list = record_node(&doc, &ResolvedView::default(), node, "t1");
+    (ranges(&list), list.commands.len())
+}
+
+#[test]
+fn text_of_one_colour_is_one_run_with_its_lines() {
+    for (decoration, commands) in [
+        (TextDecoration::None, 2),
+        (TextDecoration::Underline, 4),
+        (TextDecoration::Strikethrough, 4),
+    ] {
+        let mut text = plain("ll");
+        text.default_style.decoration = decoration;
+        let node = text_node(&text);
+        assert_eq!(
+            recorded(&node, two_glyphs()),
+            (vec![(0, commands)], commands)
+        );
+    }
+
+    let text = underlined("ll", 14.0);
+    let line = DecorationRect {
+        style_id: 0,
+        rect: [1.25, 20.344, 9.0, 0.7],
+    };
+    let doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[line])]);
+    let list = record_node(&doc, &stored_view("t1"), &text_node(&text), "t1");
+    assert_eq!((ranges(&list), list.commands.len()), (vec![(0, 3)], 3));
+}
+
+#[test]
+fn shaped_text_with_an_arrow_and_overlapping_letters_are_one_run() {
+    let doc = AkDesignDocument::default();
+    let node = text_node(&underlined("a\u{2192}b", 14.0));
+    let list = record_node(&doc, &ResolvedView::default(), &node, "t1");
+    assert_eq!((ranges(&list), list.commands.len()), (vec![(0, 6)], 6));
+
+    let node = text_node(&plain("ll"));
+    let overlapping = vec![glyph(1.0, 15.0, 14.0, 0), glyph(3.0, 15.0, 14.0, 1)];
+    assert_eq!(recorded(&node, overlapping), (vec![(0, 2)], 2));
+}
+
+#[test]
+fn a_second_colour_and_an_emoji_end_a_run() {
+    let mut text = plain("llll");
+    text.runs.push(TextRun {
+        start: 2,
+        end: 4,
+        style: TextStyle {
+            color: Some(RED),
+            ..text.default_style.clone()
+        },
+    });
+    let at = |x: f32, first| glyph(x, 15.0, 14.0, first);
+    let glyphs = vec![at(1.0, 0), at(9.0, 1), at(17.0, 2), at(25.0, 3)];
+    assert_eq!(
+        recorded(&text_node(&text), glyphs),
+        (vec![(0, 2), (2, 4)], 4)
+    );
+
+    let mut glyphs = vec![at(1.0, 0), at(9.0, 1), at(25.0, 2)];
+    glyphs[1].emoji_code_points = vec![0x1F600];
+    let node = text_node(&plain("lll"));
+    assert_eq!(recorded(&node, glyphs), (vec![(0, 1), (2, 3)], 3));
+}
+
+#[test]
+fn only_a_single_constant_fill_makes_a_run() {
+    let stop = |position| GradientStop {
+        position,
+        color: RED,
+        token_ref: None,
+    };
+    let gradient = Paint {
+        kind: PaintKind::GradientLinear {
+            stops: vec![stop(0.0), stop(1.0)],
+            transform: Transform2D::identity(),
+        },
+        ..solid(0.0)
+    };
+    let multiplied = Paint {
+        blend_mode: BlendMode::Multiply,
+        opacity: 0.5,
+        ..solid(1.0)
+    };
+    let equal = Paint {
+        opacity: 0.5,
+        ..solid(1.0)
+    };
+    for (fills, runs, commands) in [
+        (vec![gradient.clone()], vec![], 2),
+        (vec![equal.clone(), equal.clone()], vec![], 4),
+        (vec![equal.clone(), gradient], vec![], 4),
+        (vec![equal], vec![(0, 2)], 2),
+        (vec![multiplied], vec![(0, 2)], 2),
+    ] {
+        let mut text = plain("ll");
+        text.default_style.color = None;
+        let mut node = text_node(&text);
+        node.fills = fills;
+        assert_eq!(recorded(&node, two_glyphs()), (runs, commands));
+    }
+}
+
+fn builder() -> DisplayListBuilder {
+    DisplayListBuilder::new([0.0; 4], None, RequestMemoryBudget::new(1024 * 1024)).unwrap()
+}
+
+fn fill(fill_rule: PathFillRule, paint: ResolvedPaint, opacity: f32) -> PaintCmd {
+    PaintCmd::FillPath {
+        path: PathId(0),
+        fill_rule,
+        transform: Transform2D::identity(),
+        node_size: [1.0; 2],
+        paint,
+        blend_mode: BlendMode::Normal,
+        opacity,
+    }
+}
+
+fn red() -> PaintCmd {
+    fill(PathFillRule::NonZero, ResolvedPaint::Solid(RED), 1.0)
+}
+
+#[test]
+fn neighbouring_texts_and_commands_nobody_marks_stay_apart() {
+    let mut b = builder();
+    for (text_start, count) in [(0, 2), (2, 3)] {
+        for _ in 0..count {
+            b.push_cmd(red()).unwrap();
+            b.mark_glyph(text_start).unwrap();
+        }
+    }
+    // A stroke baked into an outline is an ordinary fill of the same colour.
+    b.push_cmd(red()).unwrap();
+    b.push_cmd(red()).unwrap();
+    b.mark_glyph(5).unwrap();
+    let list = b.finish();
+    assert_eq!(ranges(&list), [(0, 2), (2, 5), (6, 7)]);
+    let starts: Vec<_> = (0..8)
+        .filter(|&at| list.glyph_run_at(at).is_some())
+        .collect();
+    assert_eq!(starts, [0, 2, 6]);
+}
+
+#[test]
+fn even_odd_paths_other_paints_and_other_commands_never_join() {
+    let gradient = ResolvedPaint::LinearGradient {
+        stops: StopRange { start: 0, len: 0 },
+        transform: Transform2D::identity(),
+    };
+    let image = PaintCmd::DrawInlineImage {
+        image: InlineImage::new(1, 1, vec![0; 4]).unwrap(),
+        transform: Transform2D::identity(),
+        node_size: [1.0; 2],
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    };
+    let solid = ResolvedPaint::Solid(RED);
+    for between in [
+        fill(PathFillRule::EvenOdd, solid.clone(), 1.0),
+        fill(PathFillRule::NonZero, gradient, 1.0),
+        image,
+        PaintCmd::PopClip,
+    ] {
+        let mut b = builder();
+        for cmd in [red(), between, red()] {
+            b.push_cmd(cmd).unwrap();
+            b.mark_glyph(0).unwrap();
+        }
+        assert_eq!(ranges(&b.finish()), [(0, 1), (2, 3)]);
+    }
+    let mut b = builder();
+    for cmd in [red(), fill(PathFillRule::NonZero, solid, 0.5), red()] {
+        b.push_cmd(cmd).unwrap();
+        b.mark_glyph(0).unwrap();
+    }
+    assert_eq!(ranges(&b.finish()), [(0, 1), (1, 2), (2, 3)]);
+}
+
+#[test]
+fn truncating_the_commands_leaves_the_runs_of_what_remains() {
+    /// Marks the commands of two texts with one plain fill between them, up to `len` commands.
+    fn up_to(len: usize) -> DisplayListBuilder {
+        let mut b = builder();
+        for at in 0..len {
+            b.push_cmd(red()).unwrap();
+            if at != 3 {
+                b.mark_glyph(if at < 3 { 0 } else { 4 }).unwrap();
+            }
+        }
+        b
+    }
+    for len in 0..=8 {
+        let mut b = up_to(8);
+        b.truncate_commands(len);
+        assert!(b.glyph_runs_fit());
+        // What is recorded next must not join a run that was cut.
+        let mut fresh = up_to(len);
+        for b in [&mut b, &mut fresh] {
+            b.push_cmd(red()).unwrap();
+            b.mark_glyph(len).unwrap();
+        }
+        assert_eq!(ranges(&b.finish()), ranges(&fresh.finish()), "{len}");
+    }
+}
+
+#[test]
+fn the_check_finds_runs_that_lost_their_commands() {
+    let run = |start, end| GlyphRun { start, end };
+    let commands = [red(), red(), PaintCmd::PopClip, red()];
+    assert!(runs_fit(&[run(0, 2), run(3, 4)], &commands));
+    for broken in [
+        vec![run(0, 3)],
+        vec![run(2, 3)],
+        vec![run(3, 5)],
+        vec![run(1, 1)],
+        vec![run(0, 2), run(1, 2)],
+        vec![run(3, 4), run(0, 1)],
+    ] {
+        assert!(!runs_fit(&broken, &commands), "{broken:?}");
+    }
+}

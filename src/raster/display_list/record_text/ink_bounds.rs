@@ -33,6 +33,7 @@ pub(crate) fn text_ink_bounds(
         w: width,
         h: height,
         world_ts: Transform2D::identity(),
+        first_command: 0,
         uses_stored: true,
     };
     let SavedGlyphs {

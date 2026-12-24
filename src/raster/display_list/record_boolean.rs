@@ -257,9 +257,18 @@ pub(super) mod test_support {
             nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
             ..AkDesignDocument::default()
         };
+        record_doc(&doc, resolved, record)
+    }
+
+    /// The commands that `record` adds for `doc`.
+    pub(crate) fn record_doc(
+        doc: &AkDesignDocument,
+        resolved: &ResolvedView,
+        record: impl FnOnce(&mut RecordContext<'_>) -> DesignResult<()>,
+    ) -> DisplayList {
         let svc = NoopServices;
         let inputs = RecordInputs {
-            doc: &doc,
+            doc,
             resolved,
             shaper: &svc,
             icons: &svc,

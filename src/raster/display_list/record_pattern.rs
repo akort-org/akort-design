@@ -342,7 +342,7 @@ impl TilePainter<'_> {
             let cost = ctx.builder.commands.len() - first_tile;
             if index == 0 && !fits_draw_limit(first_tile, tiles, cost) {
                 // The tile is balanced, so without it the clip is still the innermost open scope.
-                ctx.builder.commands.truncate(first_tile);
+                ctx.builder.truncate_commands(first_tile);
                 emit_draw_limit(ctx, node_id, tiles)?;
                 break;
             }
@@ -417,10 +417,18 @@ fn emit_draw_limit(ctx: &mut RecordContext<'_>, node_id: &str, tiles: u64) -> De
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
     use super::super::origin_tests::record_export;
-    use super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
+    use super::super::record_boolean::test_support::{
+        command_tags, node, record_doc, record_root, solid,
+    };
+    use super::super::record_scene::record_children_with_masks;
     use super::*;
-    use crate::ir::{OccurrenceId, PropertyValue, UnknownPaintRaw, WireGuid};
+    use crate::ir::{
+        AkDesignDocument, DerivedTextData, DerivedTextGlyph, OccurrenceId, PreservedFigData,
+        PropertyValue, RawBlobRef, TextData, UnknownPaintRaw, WireGuid,
+    };
     use crate::kiwi::schema_table::try_default_fig_schema;
     use crate::raster::display_list::DisplayList;
 
@@ -687,6 +695,85 @@ mod tests {
         let list = record(filled(pattern(2, [scale])), &ResolvedView::default());
         assert_eq!(codes(&list), ["PatternDrawLimit"]);
         assert_eq!(command_tags(&list), ["begin", "clip", "unclip", "end"]);
+    }
+
+    /// Tiles whose frame shows a text of two saved glyphs that overlap, and nothing else.
+    fn record_text_tiles(scale: f64, resolved: &ResolvedView) -> DisplayList {
+        let guid = WireGuid::new(1, 7);
+        let mut blob = Vec::new();
+        for (cmd, x, y) in [(1_u8, 0.0_f32, 0.0_f32), (2, 0.5, 0.0), (2, 0.5, 0.7)] {
+            blob.push(cmd);
+            blob.extend([x, y].iter().flat_map(|v| v.to_le_bytes()));
+        }
+        blob.push(0);
+        let blob = RawBlobRef {
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(&blob),
+            ..RawBlobRef::default()
+        };
+        let glyph = |x| DerivedTextGlyph {
+            position_x: Some(x),
+            position_y: Some(4.0),
+            font_size: 4.0,
+            ..DerivedTextGlyph::default()
+        };
+        let derived = DerivedTextData {
+            glyphs: vec![glyph(1.0), glyph(2.0)],
+            ..DerivedTextData::default()
+        };
+        let mut preserved = PreservedFigData::default();
+        preserved.extra_blobs.insert(0, blob);
+        preserved.derived_text.insert(guid, derived);
+
+        let mut text = node("dot", NodeKind::Text, [1.0, 0.0, 8.0, 5.0], &[]);
+        text.parent = Some(NodeId::new("1:2"));
+        text.wire_guid = Some(guid);
+        text.text = Some(TextData {
+            content: "ll".to_owned(),
+            ..TextData::default()
+        });
+        text.text.as_mut().unwrap().default_style.font_size = 4.0;
+        text.fills = vec![Paint {
+            opacity: 0.5,
+            ..solid(1.0)
+        }];
+        let [frame, _] = tile();
+        let root = filled(pattern(2, [("scale", PropertyValue::Float(scale))]));
+        let doc = AkDesignDocument {
+            nodes: [root, frame, text].map(|n| (n.id.clone(), n)).into(),
+            preserved: Some(preserved.into()),
+            ..AkDesignDocument::default()
+        };
+        let roots = [(OccurrenceId::new("root"), NodeId::new("root"))];
+        record_doc(&doc, resolved, |ctx| {
+            record_children_with_masks(ctx, &roots, Transform2D::identity(), None)
+        })
+    }
+
+    #[test]
+    fn every_tile_keeps_the_glyph_run_of_its_text() {
+        let mut stored = ResolvedView::default();
+        let world = Transform2D {
+            m02: 500.0,
+            m12: 600.0,
+            ..Transform2D::identity()
+        };
+        let source = OccurrenceId::new("1:2");
+        stored.world_transforms.insert(source, world);
+        for resolved in [ResolvedView::default(), stored] {
+            let list = record_text_tiles(1.0, &resolved);
+            assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
+            let fills = |at: &usize| matches!(list.commands[*at], PaintCmd::FillPath { .. });
+            let fills: Vec<usize> = (0..list.commands.len()).filter(fills).collect();
+            assert_eq!(fills.len(), 4 * 2, "four tiles of two glyphs");
+            let runs = list.glyph_runs().iter().map(|run| run.commands());
+            let expected = fills.chunks(2).map(|pair| pair[0]..pair[1] + 1);
+            assert!(runs.eq(expected), "{:?}", list.glyph_runs());
+        }
+
+        let list = record_text_tiles(0.01, &ResolvedView::default());
+        assert_eq!(codes(&list), ["PatternDrawLimit"]);
+        assert_eq!(command_tags(&list), ["begin", "clip", "unclip", "end"]);
+        assert!(list.glyph_runs().is_empty(), "{:?}", list.glyph_runs());
     }
 
     fn typed(tile_type: PatternTileType, alignment: PatternAlignment) -> PatternPaint {

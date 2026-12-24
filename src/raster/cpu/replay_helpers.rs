@@ -129,7 +129,7 @@ pub(in crate::raster::cpu) fn malformed(idx: usize, what: &str) -> DesignError {
     DesignError::Internal(format!("malformed display list at command {idx}: {what}"))
 }
 
-pub(super) fn path_data(dl: &DisplayList, id: PathId) -> DesignResult<&PathData> {
+pub(in crate::raster::cpu) fn path_data(dl: &DisplayList, id: PathId) -> DesignResult<&PathData> {
     dl.path(id)
         .ok_or_else(|| DesignError::Internal(format!("display list has no path {}", id.0)))
 }

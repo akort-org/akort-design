@@ -21,6 +21,7 @@ pub(crate) use record_ctx::{RecordContext, RecordInputs};
 pub(crate) use record_strokes::{
     ExpandedStroke, StrokeAlignClip, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
 };
+pub use record_text::GlyphRun;
 
 use std::sync::Arc;
 
@@ -339,6 +340,7 @@ pub struct DisplayList {
     pub gradient_stops: Vec<PackedGradientStop>,
     pub booleans: Vec<BooleanExpr>,
     pub commands: Vec<PaintCmd>,
+    glyph_runs: Vec<GlyphRun>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
     pub budget_guard: ReservationHandle,
 }
@@ -383,6 +385,7 @@ pub struct DisplayListBuilder {
     gradient_stops: Vec<PackedGradientStop>,
     booleans: Vec<BooleanExpr>,
     commands: Vec<PaintCmd>,
+    glyph_runs: Vec<GlyphRun>,
     diagnostics: Vec<CapabilityDiagnostic>,
     known_diagnostics: DiagnosticIndex,
     open_clips: usize,
@@ -406,6 +409,7 @@ impl DisplayListBuilder {
             gradient_stops: Vec::new(),
             booleans: Vec::new(),
             commands: Vec::new(),
+            glyph_runs: Vec::new(),
             diagnostics: Vec::new(),
             known_diagnostics: DiagnosticIndex::default(),
             open_clips: 0,
@@ -623,6 +627,7 @@ impl DisplayListBuilder {
     }
 
     pub fn finish(mut self) -> DisplayList {
+        debug_assert!(self.glyph_runs_fit(), "a glyph run lost its commands");
         let scratch = std::mem::take(&mut self.saved_open_clips);
         let scratch_bytes = slot_bytes::<usize>(scratch.capacity());
         drop(scratch);
@@ -635,6 +640,7 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.gradient_stops),
             shrink_arena(&mut self.booleans),
             shrink_arena(&mut self.commands),
+            shrink_arena(&mut self.glyph_runs),
             shrink_arena(&mut self.diagnostics),
         ];
         // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
@@ -653,6 +659,7 @@ impl DisplayListBuilder {
             gradient_stops: self.gradient_stops,
             booleans: self.booleans,
             commands: self.commands,
+            glyph_runs: self.glyph_runs,
             diagnostics: self.diagnostics,
             budget_guard: ReservationHandle::from_reservation(self.reservation),
         }

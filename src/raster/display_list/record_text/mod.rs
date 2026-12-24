@@ -1,9 +1,11 @@
 mod decorations;
 pub(super) mod glyphs;
 pub(crate) mod ink_bounds;
+mod runs;
 
 pub(crate) use decorations::{decoration_metrics, snap_baseline};
 pub(crate) use glyphs::EmOutlines;
+pub use runs::GlyphRun;
 
 use tiny_skia::{PathBuilder, Rect, Transform};
 
@@ -37,6 +39,8 @@ struct TextDraw<'n> {
     w: f32,
     h: f32,
     world_ts: Transform2D,
+    /// Where the commands of this text begin.
+    first_command: usize,
     /// The box came from the file, so the glyphs in the file belong to it.
     uses_stored: bool,
 }
@@ -64,6 +68,7 @@ pub(crate) fn record_text_node(
         w,
         h,
         world_ts,
+        first_command: ctx.builder.commands.len(),
         uses_stored: ctx.resolved.stored_geometry.contains(occ_id),
     };
     if draw.uses_stored {
@@ -147,6 +152,7 @@ fn push_solid_fill(
             opacity: 1.0,
         };
         push_fill(ctx, draw, path, transform, solid)?;
+        ctx.builder.mark_glyph(draw.first_command)?;
     }
     Ok(())
 }
@@ -165,6 +171,10 @@ fn push_node_space_path(
         (None, NodeTextPaint::Fills(fills)) => {
             for fill in fills {
                 push_fill(ctx, draw, path, draw.world_ts, fill.clone())?;
+            }
+            // Each of several fills covers the whole text, so none of them may merge with the next.
+            if fills.len() == 1 {
+                ctx.builder.mark_glyph(draw.first_command)?;
             }
             Ok(())
         }
@@ -538,7 +548,7 @@ mod tests {
         }
     }
 
-    fn glyph(x: f32, y: f32, font_size: f32, first: u32) -> DerivedTextGlyph {
+    pub(super) fn glyph(x: f32, y: f32, font_size: f32, first: u32) -> DerivedTextGlyph {
         DerivedTextGlyph {
             commands_blob: 7,
             position_x: Some(x),
@@ -578,7 +588,7 @@ mod tests {
     }
 
     /// Records `node` as occurrence `occ` in a box of 80 by 60 at (10, 20).
-    fn record_node(
+    pub(super) fn record_node(
         doc: &AkDesignDocument,
         resolved: &ResolvedView,
         node: &NodeRecord,
@@ -606,10 +616,10 @@ mod tests {
         ctx.finish()
     }
 
-    type StoredRects<'a> = (&'a [WireGuid], &'a [DecorationRect]);
+    pub(super) type StoredRects<'a> = (&'a [WireGuid], &'a [DecorationRect]);
 
     /// A render-only document with text `t1` and an instance `i1` of its master.
-    fn stored_doc(
+    pub(super) fn stored_doc(
         text: &TextData,
         glyphs: Vec<DerivedTextGlyph>,
         stored: &[StoredRects<'_>],
@@ -655,7 +665,7 @@ mod tests {
         }
     }
 
-    fn text_node(text: &TextData) -> NodeRecord {
+    pub(super) fn text_node(text: &TextData) -> NodeRecord {
         NodeRecord {
             id: NodeId::new("t1"),
             kind: NodeKind::Text,
@@ -665,14 +675,14 @@ mod tests {
         }
     }
 
-    fn stored_view(occ: &str) -> ResolvedView {
+    pub(super) fn stored_view(occ: &str) -> ResolvedView {
         ResolvedView {
             stored_geometry: [OccurrenceId::new(occ)].into(),
             ..ResolvedView::default()
         }
     }
 
-    fn underlined(content: &str, font_size: f32) -> TextData {
+    pub(super) fn underlined(content: &str, font_size: f32) -> TextData {
         let mut text = TextData {
             content: content.to_owned(),
             ..TextData::default()
@@ -684,7 +694,7 @@ mod tests {
         text
     }
 
-    fn two_glyphs() -> Vec<DerivedTextGlyph> {
+    pub(super) fn two_glyphs() -> Vec<DerivedTextGlyph> {
         vec![glyph(1.0, 15.4, 14.0, 0), glyph(9.0, 15.4, 14.0, 1)]
     }
 
@@ -832,6 +842,8 @@ mod tests {
         let list = record_node(&doc, &view, &node, "i1/t1");
         assert_eq!(glyph_sizes(&list), [18.0]);
         assert_eq!(list.commands.len(), 2);
+        let runs = list.glyph_runs().iter().map(|run| run.commands().len());
+        assert_eq!(runs.collect::<Vec<_>>(), [2]);
         for cmd in &list.commands {
             let PaintCmd::FillPath { paint, .. } = cmd else {
                 panic!("not a fill: {cmd:?}");

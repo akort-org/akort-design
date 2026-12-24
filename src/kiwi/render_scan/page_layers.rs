@@ -1,6 +1,6 @@
 //! Reads, of the page layers below a target that are not kept, what tells whether a background blur meets them.
 use crate::error::DesignResult;
-use crate::ir::{NodeId, UnloadedLayer, UnloadedLayers, WireGuid};
+use crate::ir::{Effect, EffectKind, NodeId, NodeKind, UnloadedLayer, UnloadedLayers, WireGuid};
 use crate::kiwi::convert::page_layers::LayerProjector;
 use crate::kiwi::schema_table::{
     FieldSelection, KiwiSchema, SchemaIndex, alloc_exact_vec_budgeted, decode_selected_exact,
@@ -9,7 +9,7 @@ use crate::kiwi::schema_table::{
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::closure::KeptRecords;
-use super::layer_reach::{Item, Part, reach_of_layers};
+use super::layer_reach::{Item, Part, overlaps, reach_of_layers};
 use super::skeleton::{RecordClass, Skeleton};
 
 /// Name, visibility and all that moves the edges of a layer, but none of its content.
@@ -40,7 +40,7 @@ const LAYER_FIELDS: &[&str] = &[
     "borderLeftWeight",
 ];
 
-/// The layers below the topmost of `roots` on each page that are not kept whole, each with all records under it.
+/// The layers below the topmost of `roots` on each page that are not kept whole, each with all records under it, and those roots if there are any.
 ///
 /// Sorted by record; empty if no kept record has a background blur.
 pub(super) fn layers_below(
@@ -64,27 +64,15 @@ pub(super) fn layers_below(
             continue;
         };
         let on_page = roots.iter().copied().filter(shares_page);
-        let top = on_page.map(place).max();
+        let top = on_page.clone().map(place).max();
+        let first_on_page = below.len();
         for &layer in skeleton.children_of(page) {
             if skeleton.node(layer).class != RecordClass::Scene || Some(place(layer)) >= top {
                 continue;
             }
             let first = below.len();
-            let mut next = first;
-            push_budgeted(
-                &mut below,
-                Item::layer(layer),
-                usize::MAX,
-                budget,
-                &mut reservation,
-            )?;
-            while let Some(parent) = below.get(next).map(|item| item.record) {
-                next += 1;
-                for &child in skeleton.children_of(parent) {
-                    let item = Item::under(parent, child);
-                    push_budgeted(&mut below, item, usize::MAX, budget, &mut reservation)?;
-                }
-            }
+            let layer = Item::layer(layer, false);
+            push_tree(skeleton, layer, &mut below, budget, &mut reservation)?;
             // One that is needed elsewhere may be kept without its children.
             if below[first..]
                 .iter()
@@ -93,9 +81,44 @@ pub(super) fn layers_below(
                 below.truncate(first);
             }
         }
+        if below.len() > first_on_page {
+            for root in on_page {
+                let root = Item::layer(root, true);
+                push_tree(skeleton, root, &mut below, budget, &mut reservation)?;
+            }
+        }
     }
     below.sort_unstable_by_key(|item| item.record);
     Ok((below, reservation))
+}
+
+fn push_tree(
+    skeleton: &Skeleton,
+    top: Item,
+    items: &mut Vec<Item>,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let mut next = items.len();
+    push_budgeted(items, top, usize::MAX, budget, reservation)?;
+    while let Some(parent) = items.get(next).copied() {
+        next += 1;
+        for &child in skeleton.children_of(parent.record) {
+            let item = Item::under(&parent, child);
+            push_budgeted(items, item, usize::MAX, budget, reservation)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the second pass found below the targets.
+pub(super) struct FoundLayers {
+    /// All that may be seen, with their charge.
+    pub(super) layers: (UnloadedLayers, MemoryReservation),
+    /// Those that a target above them overlaps, whose background blurs may so show them.
+    pub(super) met: Vec<WireGuid>,
+    /// Records that the pass did not come across.
+    pub(super) missing: usize,
 }
 
 /// Takes the layers out of the records of the second pass.
@@ -106,6 +129,10 @@ pub(super) struct LayerReader<'a> {
     items: Vec<Item>,
     /// How many of `items` are read.
     read: usize,
+    /// Records of the targets that state a background blur, shown or not.
+    glasses: Vec<u32>,
+    /// Whether a background blur that shows was found, or one whose node lies elsewhere.
+    has_glass: bool,
     /// By record; the name and visibility come from the record, the rest from the skeleton.
     layers: Vec<(u32, UnloadedLayer)>,
     budget: &'a RequestMemoryBudget,
@@ -133,6 +160,13 @@ impl<'a> LayerReader<'a> {
             None => NodeId::new(guid.to_string()),
         };
         let tops = || items.iter().filter(|item| item.parent.is_none());
+        let states_blur = |record: &u32| skeleton.node(*record).blurs_backdrop;
+        let of_target = |record: &u32| {
+            let at = items.binary_search_by_key(record, |item| item.record);
+            at.is_ok_and(|at| items[at].is_target)
+        };
+        let blurs = kept.records.iter().copied().filter(states_blur);
+        let (glasses, elsewhere): (Vec<u32>, Vec<u32>) = blurs.partition(of_target);
         let mut layers = alloc_exact_vec_budgeted(tops().count(), budget, &mut reservation)?;
         for item in tops() {
             let node = skeleton.node(item.record);
@@ -154,6 +188,8 @@ impl<'a> LayerReader<'a> {
             projector: LayerProjector::new(schema, limits),
             items,
             read: 0,
+            glasses,
+            has_glass: !elsewhere.is_empty(),
             layers,
             budget,
             limits,
@@ -180,6 +216,13 @@ impl<'a> LayerReader<'a> {
         let (nc, _nc_res) =
             decode_selected_exact(index, "NodeChange", fields, bytes, budget, limits)?;
         let node = self.projector.project(&nc, budget)?;
+        if self.glasses.contains(&record_order) {
+            let is_shown =
+                |e: &Effect| e.visible && matches!(e.kind, EffectKind::BackgroundBlur { .. });
+            // The effects of an instance's content are stated in its overrides.
+            self.has_glass |= node.kind == NodeKind::Instance
+                || (node.visible && node.effects.iter().any(is_shown));
+        }
         let is_layer = item.parent.is_none();
         self.items[self.read - 1].part = Part::of(&nc, &node, is_layer);
         let at = self
@@ -193,20 +236,41 @@ impl<'a> LayerReader<'a> {
         Ok(())
     }
 
-    /// The layers that may be seen, and how many records were not found; the reservation covers them.
-    pub(super) fn finish(mut self) -> DesignResult<((UnloadedLayers, MemoryReservation), usize)> {
+    pub(super) fn finish(mut self) -> DesignResult<FoundLayers> {
         reach_of_layers(&self.items, &mut self.layers);
         let mut held = self.budget.try_reserve(0)?;
         let mut out = UnloadedLayers::default();
         let items = &self.items;
-        for (record, layer) in self.layers {
+        let item_of = |record: u32| {
             let at = items.binary_search_by_key(&record, |item| item.record);
-            if at.is_ok_and(|at| !matches!(items[at].part, Part::Cut)) {
-                out.push(layer, self.budget, &mut held)?;
+            at.ok().map(|at| items[at])
+        };
+        let is_target = |(record, _): &(u32, UnloadedLayer)| {
+            item_of(*record).is_some_and(|item| item.is_target)
+        };
+        let (targets, layers): (Vec<_>, Vec<_>) = self.layers.into_iter().partition(is_target);
+        let mut met = Vec::new();
+        for (record, layer) in layers {
+            if item_of(record).is_none_or(|item| matches!(item.part, Part::Cut)) {
+                continue;
             }
+            let shows_under = |(_, target): &(u32, UnloadedLayer)| {
+                let boxes = layer.bounds.zip(target.bounds);
+                target.page == layer.page
+                    && layer.key() < target.key()
+                    && boxes.is_some_and(|(layer, target)| overlaps(layer, target))
+            };
+            if self.has_glass && targets.iter().any(shows_under) {
+                met.push(layer.guid);
+            }
+            out.push(layer, self.budget, &mut held)?;
         }
         out.sort();
-        Ok(((out, held), self.items.len() - self.read))
+        Ok(FoundLayers {
+            layers: (out, held),
+            met,
+            missing: self.items.len() - self.read,
+        })
     }
 }
 
@@ -244,7 +308,7 @@ mod tests {
         };
         let kept = select_records(&skeleton, scope, &budget).unwrap();
         let layers = kept.layers_below.iter();
-        let layers = layers.filter(|item| item.parent.is_none());
+        let layers = layers.filter(|item| item.parent.is_none() && !item.is_target);
         layers
             .map(|item| skeleton.node(item.record).guid.local_id)
             .collect()

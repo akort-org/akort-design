@@ -17,14 +17,27 @@ use crate::raster::transforms::{
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::{is_plain, is_visible_paint, record_path_fills};
-use super::super::{DisplayList, PaintCmd, PathFillRule, PathId, move_page_bounds};
-use super::ShapePath;
+use super::super::{
+    DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, PathVerb,
+    ResolvedPaint, move_page_bounds,
+};
 use super::shadows::{has_visible_effect, is_frame, is_unclipped_frame};
+use super::{ShapePath, record_children_with_masks};
 
 /// Code of the diagnostic for a blur that does not see all that Figma shows behind it.
 const INCOMPLETE: &str = "BlurBackdropIncomplete";
 
 type Outline = (PathId, PathFillRule, Transform2D);
+/// Occurrences with their sources, from bottom to top.
+type Layers = Vec<(OccurrenceId, NodeId)>;
+
+/// The layers below an export that its background blurs meet.
+#[derive(Debug, Default)]
+struct LayersBelow {
+    on_page: Layers,
+    /// By ancestor, from the outermost.
+    in_ancestors: Vec<Layers>,
+}
 
 /// The pixels one background blur reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,9 +46,13 @@ struct BlurBox {
     bounds: [f32; 4],
     /// Whether the export draws anything before the blur.
     is_over_content: bool,
+    /// Whether an opaque fill of a clipping node in the export hides from it all that lies below.
+    is_backed: bool,
 }
 
-/// The page colour and the fills of the ancestors, if there are any and a background blur of the export can see them.
+/// The page colour, the fills of the ancestors and the layers below the export, if there are any and a background blur of the export can see them.
+///
+/// Figma blurs the canvas as it stands. Calibration node `glass-root` shows this for layers on the page; for those in an ancestor no golden does.
 pub(in crate::raster::display_list) fn record_underlay(
     ctx: &mut RecordContext<'_>,
     target: &StandaloneTarget<'_>,
@@ -52,12 +69,18 @@ pub(in crate::raster::display_list) fn record_underlay(
     let crop_bounds = ctx.builder.crop_bounds;
     let mut below = RecordContext::new(ctx.inputs(), crop_bounds, color.filter(|c| c.a > 0.0))?;
     below.set_scene_origin(origin);
-    record_ancestor_fills(&mut below, &target.ancestors, origin)?;
+    let layers = layers_below(ctx, target, page, blurs)?;
+    let to_scene = Transform2D {
+        m02: -origin[0],
+        m12: -origin[1],
+        ..Transform2D::identity()
+    };
+    record_children_with_masks(&mut below, &layers.on_page, to_scene, None)?;
+    record_ancestors(&mut below, target, &layers.in_ancestors, origin)?;
     move_page_bounds(&mut below.builder.commands, origin);
     let (underlay, diagnostics) = below.finish_with_diagnostics();
     ctx.extend_diagnostics_dedup(&diagnostics, None)?;
 
-    report_left_out(ctx, target, page, blurs)?;
     let is_empty = underlay.background.is_none() && underlay.commands.is_empty();
     Ok((!is_empty).then_some(underlay))
 }
@@ -69,14 +92,117 @@ fn page_of<'a>(ctx: &RecordContext<'a>, top: &ResolvedOccurrence<'_>) -> Option<
     pages.find(|page| page.root_children.iter().any(holds_top))
 }
 
+/// An opaque fill whose clips are all still open.
+struct Ground {
+    path: PathId,
+    transform: Transform2D,
+    /// Its box if it is an upright rectangle.
+    bounds: Option<[f32; 4]>,
+    /// How many clips and layers were open around it.
+    open: [usize; 2],
+}
+
+/// Follows the commands of an export to tell which fills hide all below them from a blur.
+#[derive(Default)]
+struct Grounds {
+    clips: Vec<Option<(PathId, Transform2D)>>,
+    layers: usize,
+    found: Vec<Ground>,
+}
+
+impl Grounds {
+    fn follow(&mut self, cmd: &PaintCmd, builder: &DisplayListBuilder) {
+        match cmd {
+            PaintCmd::PushClip {
+                path,
+                transform,
+                inverted,
+                ..
+            } => self.clips.push((!inverted).then_some((*path, *transform))),
+            PaintCmd::PopClip => {
+                self.clips.pop();
+            }
+            PaintCmd::PushIsolatedLayer { .. }
+            | PaintCmd::PushPassThroughLayer { .. }
+            | PaintCmd::PushMaskGroup { .. } => self.layers += 1,
+            PaintCmd::PopIsolatedLayer | PaintCmd::PopPassThroughLayer | PaintCmd::PopMaskGroup => {
+                self.layers = self.layers.saturating_sub(1)
+            }
+            // The source of a mask lies in no canvas.
+            PaintCmd::BeginMaskContent => {
+                let layers = self.layers;
+                self.found.retain(|ground| ground.open[1] < layers);
+            }
+            PaintCmd::FillPath {
+                path,
+                transform,
+                paint: ResolvedPaint::Solid(color),
+                blend_mode: BlendMode::Normal | BlendMode::PassThrough,
+                opacity,
+                ..
+            } if color.a >= 1.0 && *opacity >= 1.0 => self.found.push(Ground {
+                path: *path,
+                transform: *transform,
+                bounds: builder
+                    .path(*path)
+                    .and_then(|path| upright_box(path, *transform)),
+                open: [self.clips.len(), self.layers],
+            }),
+            _ => {}
+        }
+        // What clipped or faded a fill may have left less of it than the blur sees now.
+        let open = [self.clips.len(), self.layers];
+        self.found
+            .retain(|ground| ground.open[0] <= open[0] && ground.open[1] <= open[1]);
+    }
+
+    /// Whether a fill covers `bounds`, or all that a clip of the same outline leaves of them.
+    fn hide_the_page(&self, bounds: [f32; 4]) -> bool {
+        let mut clips = self.clips.iter().flatten();
+        let mut found = self.found.iter();
+        found.any(|ground| {
+            ground
+                .bounds
+                .is_some_and(|own| common(own, bounds) == bounds)
+        }) || clips.any(|(path, transform)| {
+            let mut found = self.found.iter();
+            found.any(|ground| ground.path == *path && ground.transform == *transform)
+        })
+    }
+}
+
+fn upright_box(path: &PathData, ts: Transform2D) -> Option<[f32; 4]> {
+    let [x0, y0, x1, y1] = path.bounds;
+    let is_corner = |[x, y]: &[f32; 2]| (*x == x0 || *x == x1) && (*y == y0 || *y == y1);
+    let lines = [PathVerb::LineTo; 3];
+    let is_rect = path.verbs.first() == Some(&PathVerb::MoveTo)
+        && path.verbs.get(1..4) == Some(&lines[..])
+        && path.verbs.get(4..) == Some(&[PathVerb::Close][..])
+        && path.points.iter().all(is_corner)
+        // Each side of the box runs along one line of the path.
+        && path.points.windows(2).all(|two| (two[0][0] == two[1][0]) != (two[0][1] == two[1][1]));
+    let is_upright = ts.m01 == 0.0 && ts.m10 == 0.0;
+    (is_rect && is_upright).then(|| {
+        let (x0, y0, x1, y1) = transformed_rect_aabb(ts, x0, y0, x1, y1);
+        [x0, y0, x1, y1]
+    })
+}
+
+/// The blurs that may see below the export.
 fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
     let (mut boxes, mut is_over_content) = (Vec::new(), false);
+    let mut grounds = Grounds::default();
     for cmd in &ctx.builder.commands {
         let specs = match cmd {
             PaintCmd::BackgroundBlur { spec, .. } => std::slice::from_ref(spec),
             PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs,
-            PaintCmd::BeginSubtree { .. } | PaintCmd::PushPassThroughLayer { .. } => continue,
+            PaintCmd::BeginSubtree { .. } => continue,
+            PaintCmd::PushPassThroughLayer { .. } => {
+                grounds.follow(cmd, &ctx.builder);
+                continue;
+            }
             _ => {
+                grounds.follow(cmd, &ctx.builder);
                 is_over_content = true;
                 continue;
             }
@@ -88,8 +214,10 @@ fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
             Some(BlurBox {
                 bounds: [min_x + x, min_y + y, max_x + x, max_y + y],
                 is_over_content,
+                is_backed: grounds.hide_the_page([min_x, min_y, max_x, max_y]),
             })
         }));
+        grounds.follow(cmd, &ctx.builder);
     }
     boxes
 }
@@ -98,14 +226,28 @@ fn is_shown(node: &NodeRecord) -> bool {
     node.visible && node.opacity > 0.0
 }
 
-/// Fills from the outside in; opacity and blend mode of the ancestors themselves do not count.
-fn record_ancestor_fills(
+fn open_clips(ctx: &mut RecordContext<'_>, waiting: &mut Vec<Outline>) -> DesignResult<usize> {
+    let count = waiting.len();
+    for (path, fill_rule, transform) in waiting.drain(..) {
+        ctx.builder.push_cmd(PaintCmd::PushClip {
+            path,
+            fill_rule,
+            transform,
+            inverted: false,
+        })?;
+    }
+    Ok(count)
+}
+
+/// Fills and `layers` from the outside in; opacity and blend mode of the ancestors themselves do not count.
+fn record_ancestors(
     ctx: &mut RecordContext<'_>,
-    ancestors: &[PlacedOccurrence<'_>],
+    target: &StandaloneTarget<'_>,
+    layers: &[Layers],
     [x, y]: [f32; 2],
 ) -> DesignResult<()> {
     let (mut waiting, mut open): (Vec<Outline>, usize) = (Vec::new(), 0);
-    for ancestor in ancestors {
+    for (at, ancestor) in target.ancestors.iter().enumerate() {
         let node = ancestor.occ.node.as_ref();
         // On the page this hides everything further in as well.
         if !is_shown(node) {
@@ -120,23 +262,16 @@ fn record_ancestor_fills(
         transform.m12 -= y;
         let size = [ancestor.width, ancestor.height];
         let mut shape = ShapePath::build(ctx, node, size[0], size[1])?;
-        let Some((path, fill_rule)) = shape.recorded(ctx)? else {
-            if node.clips_content {
-                break;
-            }
-            continue;
-        };
-        ctx.collect_node_paint_diagnostics(node, true, false)?;
-        if node.fills.iter().any(is_visible_paint) {
-            for (path, fill_rule, transform) in waiting.drain(..) {
-                ctx.builder.push_cmd(PaintCmd::PushClip {
-                    path,
-                    fill_rule,
-                    transform,
-                    inverted: false,
-                })?;
-                open += 1;
-            }
+        let outline = shape.recorded(ctx)?;
+        if outline.is_none() && node.clips_content {
+            break;
+        }
+        if outline.is_some() {
+            ctx.collect_node_paint_diagnostics(node, true, false)?;
+        }
+        if let Some((path, fill_rule)) = outline.filter(|_| node.fills.iter().any(is_visible_paint))
+        {
+            open += open_clips(ctx, &mut waiting)?;
             // The fills of an isolated group blend with each other only.
             let isolates = node.blend_mode != BlendMode::PassThrough
                 && node
@@ -157,8 +292,12 @@ fn record_ancestor_fills(
                 ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
             }
         }
-        if node.clips_content {
+        if let Some((path, fill_rule)) = outline.filter(|_| node.clips_content) {
             waiting.push((path, fill_rule, transform));
+        }
+        if let Some(layers) = layers.get(at).filter(|layers| !layers.is_empty()) {
+            open += open_clips(ctx, &mut waiting)?;
+            record_children_with_masks(ctx, layers, transform, Some(ancestor.abs_origin))?;
         }
     }
     for _ in 0..open {
@@ -167,25 +306,31 @@ fn record_ancestor_fills(
     Ok(())
 }
 
-/// Names every node below the export that meets a blur, and every ancestor that draws more than its fills there.
-fn report_left_out<'a>(
+/// Finds the layers below the export that meet a blur; names those that cannot be drawn, and every ancestor that draws more than its fills there.
+fn layers_below<'a>(
     ctx: &mut RecordContext<'a>,
     target: &StandaloneTarget<'_>,
     page: Option<&PageMeta>,
     mut blurs: Vec<BlurBox>,
-) -> DesignResult<()> {
+) -> DesignResult<LayersBelow> {
     let (doc, resolved) = (ctx.doc, ctx.resolved);
+    let mut found = LayersBelow {
+        in_ancestors: vec![Layers::new(); target.ancestors.len()],
+        ..LayersBelow::default()
+    };
+    let export: [f32; 4] = target.crop_bounds.into();
     let root = target.occ.node.as_ref();
     let (.., w, h) =
         resolve_occurrence_box(resolved, &target.occ.occ_id, root, target.parent_origin);
     blurs.retain(|blur| {
-        !(blur.is_over_content && backs(root, target.root_world_ts, [w, h], blur.bounds))
+        !blur.is_backed
+            && !(blur.is_over_content && backs(root, target.root_world_ts, [w, h], blur.bounds))
     });
 
     let mut inner = &target.occ;
     for (depth, parent) in target.ancestors.iter().enumerate().rev() {
         if blurs.is_empty() {
-            return Ok(());
+            return Ok(found);
         }
         let node = parent.occ.node.as_ref();
         let mut siblings = parent.occ.children.clone();
@@ -198,18 +343,20 @@ fn report_left_out<'a>(
         }
         let window = clip_window(&target.ancestors[..=depth]);
         let own = siblings.iter().position(|(id, _)| *id == inner.occ_id);
+        let layers = &mut found.in_ancestors[depth];
         for (id, source) in siblings.iter().take(own.unwrap_or(0)) {
             let bounds = shown_page_bounds(doc, resolved, id, source, Some(parent));
             let sibling = resolve_occurrence(doc, resolved, id, source);
-            report_sibling(ctx, sibling, bounds, window, &blurs)?;
+            keep_sibling(ctx, layers, sibling, bounds, (window, export), &blurs)?;
         }
+        drop_unused_masks(ctx, layers);
         report_more_than_fills(ctx, parent, &blurs)?;
         let size = [parent.width, parent.height];
         blurs.retain(|blur| !backs(node, parent.world_ts, size, blur.bounds));
         inner = &parent.occ;
     }
     let Some(page) = page.filter(|_| !blurs.is_empty()) else {
-        return Ok(());
+        return Ok(found);
     };
     let is_inner = |id: &NodeId| *id == inner.source_id || *id == inner.node.id;
     let own = page.root_children.iter().position(is_inner);
@@ -233,12 +380,38 @@ fn report_left_out<'a>(
         };
         let (occ_id, source): (&OccurrenceId, _) = (&sibling.occ_id, &sibling.source_id);
         let bounds = shown_page_bounds(doc, resolved, occ_id, source, None);
-        report_sibling(ctx, Some(sibling), bounds, None, &blurs)?;
+        let layers = &mut found.on_page;
+        keep_sibling(ctx, layers, Some(sibling), bounds, (None, export), &blurs)?;
     }
+    drop_unused_masks(ctx, &mut found.on_page);
     for layer in unloaded {
         report_unloaded(ctx, layer, &blurs)?;
     }
-    Ok(())
+    Ok(found)
+}
+
+/// A mask counts only for a layer that follows it.
+fn drop_unused_masks(ctx: &RecordContext<'_>, layers: &mut Layers) {
+    let is_mask = |(id, source): &(OccurrenceId, NodeId)| {
+        resolve_occurrence(ctx.doc, ctx.resolved, id, source)
+            .is_some_and(|occ| is_active_sibling_mask(&occ.node))
+    };
+    while layers.pop_if(|layer| is_mask(layer)).is_some() {}
+}
+
+/// Whether anything that shows in `occ` has an effect that `matches`.
+fn holds_effect(
+    ctx: &RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+    matches: fn(&EffectKind) -> bool,
+) -> bool {
+    let node = occ.node.as_ref();
+    is_shown(node)
+        && (has_visible_effect(node, matches)
+            || occ.children.iter().any(|(id, source)| {
+                resolve_occurrence(ctx.doc, ctx.resolved, id, source)
+                    .is_some_and(|child| holds_effect(ctx, &child, matches))
+            }))
 }
 
 /// The layers of `page` that a scoped import left out, from bottom to top.
@@ -254,7 +427,7 @@ fn unloaded_layers<'a>(
         .flat_map(|layers| layers.on_page(&page.id))
 }
 
-/// Like [`report_sibling`]; what the import could not tell counts as met.
+/// Names a layer that was not loaded where a blur meets it; what the import could not tell counts as met.
 fn report_unloaded(
     ctx: &mut RecordContext<'_>,
     layer: &UnloadedLayer,
@@ -283,11 +456,13 @@ fn emit_left_out(
     ctx.emit_diag(INCOMPLETE, id.as_str(), message)
 }
 
-fn report_sibling(
+/// Adds a layer that a blur meets to `layers`, and every mask, because it may be one of theirs.
+fn keep_sibling(
     ctx: &mut RecordContext<'_>,
+    layers: &mut Layers,
     sibling: Option<ResolvedOccurrence<'_>>,
     bounds: Option<[f32; 4]>,
-    window: Option<[f32; 4]>,
+    (window, export): (Option<[f32; 4]>, [f32; 4]),
     blurs: &[BlurBox],
 ) -> DesignResult<()> {
     let (Some(sibling), Some(bounds)) = (sibling, bounds) else {
@@ -295,10 +470,20 @@ fn report_sibling(
     };
     let shown = window.map_or(bounds, |window| common(bounds, window));
     let is_met = blurs.iter().any(|blur| overlaps(shown, blur.bounds));
-    if !is_met || is_active_sibling_mask(&sibling.node) {
+    if !is_met && !is_active_sibling_mask(&sibling.node) {
         return Ok(());
     }
-    emit_left_out(ctx, &sibling.node.id, &sibling.node.name, true)
+    // The underlay is no larger than the export, so a layer blur would miss what lies beside it.
+    let [x0, y0, x1, y1] = common(bounds, export);
+    let sticks_out = [x0, y0, x1, y1] != bounds;
+    let is_glass = |e: &EffectKind| matches!(e, EffectKind::BackgroundBlur { .. });
+    let is_blur = |e: &EffectKind| matches!(e, EffectKind::LayerBlur { .. });
+    if holds_effect(ctx, &sibling, is_glass) || (sticks_out && holds_effect(ctx, &sibling, is_blur))
+    {
+        return emit_left_out(ctx, &sibling.node.id, &sibling.node.name, true);
+    }
+    layers.push((sibling.occ_id.clone(), sibling.source_id.clone()));
+    Ok(())
 }
 
 fn report_more_than_fills(

@@ -4,7 +4,7 @@ use super::super::{RecordInputs, record_node_display_list, record_page_display_l
 use super::*;
 use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
 use crate::ir::{
-    ColorRgba, Effect, GradientStop, PageMeta, PreservedFigData, RenderFacts,
+    ColorRgba, CornerRadii, Effect, GradientStop, PageMeta, PreservedFigData, RenderFacts,
     SharedPreservedFigData, Stroke, StrokeAlign, UnloadedLayer, WireGuid,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -156,7 +156,7 @@ fn only_an_exported_node_with_a_blur_that_shows_has_an_underlay() {
 }
 
 #[test]
-fn nodes_below_the_export_are_named_where_a_blur_meets_them() {
+fn layers_below_the_export_are_drawn_for_the_blurs_that_meet_them() {
     let below = |id: &str, x: f32| {
         let mut n = node(id, NodeKind::Rectangle, [x, 5.0, 30.0, 30.0], &[]);
         n.fills = vec![solid(1.0)];
@@ -177,14 +177,35 @@ fn nodes_below_the_export_are_named_where_a_blur_meets_them() {
     nodes.push(table);
     let on_page = ["table", "outer"];
     let list = export(nodes.clone(), &on_page, Some(GREY));
-    assert_eq!(left_out(&list), ["met"]);
+    assert!(left_out(&list).is_empty(), "{:?}", list.diagnostics);
+    let reds = |list: &DisplayList| {
+        let below = fills(list.underlay.as_deref().unwrap()).into_iter();
+        below.map(|(red, _)| red).collect::<Vec<_>>()
+    };
+    assert_eq!(reds(&list), [0.1, 0.2, 1.0]);
+    let below = fills(list.underlay.as_deref().unwrap());
+    // 60 to the right of the inner section, which lies 50 to the left of the glass.
+    assert_eq!(below[2].1, [10.25, -5.0]);
+    assert!(!command_tags(&list).contains(&"clip") && !reds(&list).is_empty());
 
     // Without opaque sections the page shows through.
     for section in &mut nodes[..2] {
         section.fills[0].opacity = 0.5;
     }
     let list = export(nodes.clone(), &on_page, Some(GREY));
-    assert_eq!(left_out(&list), ["met", "table"]);
+    // The filter leaves out the sections, which are no longer opaque.
+    assert_eq!(reds(&list), [0.7, 1.0]);
+
+    // One that blurs what lies below itself is not drawn, but named.
+    let mut frosted = nodes.clone();
+    for n in &mut frosted {
+        if n.id.as_str() == "met" {
+            n.effects = vec![effect(EffectKind::BackgroundBlur { radius: 3.0 })];
+        }
+    }
+    let list = export(frosted, &on_page, Some(GREY));
+    assert_eq!(left_out(&list), ["met"]);
+    assert_eq!(reds(&list), [0.7]);
 
     // A blur over the opaque body of the export itself sees all there is.
     nodes[2].effects.clear();
@@ -194,6 +215,71 @@ fn nodes_below_the_export_are_named_where_a_blur_meets_them() {
     let list = export(nodes, &on_page, Some(GREY));
     assert!(list.underlay.is_some());
     assert!(left_out(&list).is_empty(), "{:?}", list.diagnostics);
+}
+
+#[test]
+fn an_opaque_frame_hides_the_page_from_a_glass_that_it_clips() {
+    let table = section("table", 0.7, [900.0, 500.0, 400.0, 300.0], &[]);
+    let mut phone = node("phone", NodeKind::Frame, [10.0, 0.0, 60.0, 60.0], &["pane"]);
+    (phone.fills, phone.clips_content) = (vec![solid(0.9)], true);
+    phone.corner_radii = CornerRadii {
+        top_left: 20.0,
+        top_right: 20.0,
+        bottom_right: 20.0,
+        bottom_left: 20.0,
+    };
+    let mut root = node(
+        "glass",
+        NodeKind::Frame,
+        [1000.0, 520.0, 80.0, 60.0],
+        &["phone"],
+    );
+    root.fills.clear();
+    // It reaches into the round corners, where only the clip keeps the page out.
+    let nodes = vec![table, root, phone, glass("pane", [0.0, 0.0, 60.0, 20.0])];
+    let on_page = ["table", "glass"];
+    let drawn = |nodes: Vec<NodeRecord>| {
+        let list = export(nodes, &on_page, Some(GREY));
+        assert!(left_out(&list).is_empty(), "{:?}", list.diagnostics);
+        fills(list.underlay.as_deref().unwrap()).len()
+    };
+    assert_eq!(drawn(nodes.clone()), 0);
+    for change in [
+        |phone: &mut NodeRecord| phone.fills[0].opacity = 0.5,
+        |phone: &mut NodeRecord| phone.clips_content = false,
+    ] {
+        let mut nodes = nodes.clone();
+        change(&mut nodes[2]);
+        assert_eq!(drawn(nodes), 1);
+    }
+}
+
+#[test]
+fn an_opaque_box_in_the_export_hides_the_page_from_the_glass_over_it() {
+    let frosted = glass("frosted", [900.0, 500.0, 400.0, 300.0]);
+    let children = ["sheet", "pane"];
+    let mut root = node(
+        "glass",
+        NodeKind::Frame,
+        [1000.0, 520.0, 80.0, 60.0],
+        &children,
+    );
+    (root.clips_content, root.corner_radii.top_left) = (true, 16.0);
+    root.fills.clear();
+    let mut sheet = node("sheet", NodeKind::Rectangle, [0.0, -20.0, 80.0, 200.0], &[]);
+    sheet.fills = vec![solid(1.0)];
+    let nodes = vec![frosted, root, sheet, glass("pane", [0.0, 0.0, 80.0, 60.0])];
+    let named = |change: fn(&mut NodeRecord)| {
+        let mut nodes = nodes.clone();
+        change(&mut nodes[2]);
+        let list = export(nodes, &["frosted", "glass"], Some(GREY));
+        !left_out(&list).is_empty()
+    };
+    assert!(!named(|_| {}));
+    assert!(named(|sheet| sheet.width = 70.0));
+    assert!(named(|sheet| sheet.opacity = 0.5));
+    assert!(named(|sheet| sheet.corner_radii.top_right = 30.0));
+    assert!(named(|sheet| sheet.is_mask = true));
 }
 
 #[test]
@@ -340,12 +426,12 @@ fn unloaded_page_layers_are_named_in_place_and_a_doubt_is_reported() {
         let target = resolve_standalone_target(&doc, inputs.resolved, &target).unwrap();
         record_node_display_list(inputs, &target, None).unwrap().0
     });
-    assert_eq!(left_out(&list), ["1:1", "1:2", "loaded", "1:4", "1:5"]);
+    assert_eq!(left_out(&list), ["1:1", "1:2", "1:4", "1:5"]);
     let doubts: Vec<_> = list
         .diagnostics
         .iter()
         .filter(|diag| diag.code == "BlurBackdropIncomplete")
         .map(|diag| diag.message.contains(" may meet "))
         .collect();
-    assert_eq!(doubts, [false, true, false, true, true]);
+    assert_eq!(doubts, [false, true, true, true]);
 }

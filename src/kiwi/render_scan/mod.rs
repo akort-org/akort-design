@@ -91,9 +91,9 @@ pub(crate) struct FileIndex {
     _reservation: MemoryReservation,
 }
 
-/// Streams the message twice: once to index it, and once to copy what `scope` needs.
+/// Reads what `scope` needs, and the page layers that a background blur of a target may show.
 ///
-/// The scan caps bound what is read, `max_node_changes` bounds what is kept.
+/// The scan caps bound what is read, `max_node_changes` bounds what is kept. Where these layers do not fit into the caps they are left out, and the recorder names those that a blur meets.
 pub(crate) fn read_scoped_message(
     data: KiwiDataChunk<'_>,
     schema: &KiwiSchema,
@@ -101,6 +101,45 @@ pub(crate) fn read_scoped_message(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<ScopedMessage> {
+    let (message, met) = read_targets(data, schema, scope, budget, limits)?;
+    let RenderScope::Targets {
+        targets,
+        whole_pages,
+    } = scope
+    else {
+        return Ok(message);
+    };
+    if met.is_empty() {
+        return Ok(message);
+    }
+    drop(message);
+    let met: Vec<String> = met.iter().map(WireGuid::to_string).collect();
+    let with_layers: Vec<&str> = targets
+        .iter()
+        .copied()
+        .chain(met.iter().map(String::as_str))
+        .collect();
+    let wider = RenderScope::Targets {
+        targets: &with_layers,
+        whole_pages,
+    };
+    let read = match read_targets(data, schema, wider, budget, limits) {
+        Err(DesignError::LimitExceeded { .. }) => {
+            read_targets(data, schema, scope, budget, limits)?
+        }
+        read => read?,
+    };
+    Ok(read.0)
+}
+
+/// Streams the message twice: once to index it, and once to copy what `scope` needs; also returns the unkept layers that a target with a background blur overlaps.
+fn read_targets(
+    data: KiwiDataChunk<'_>,
+    schema: &KiwiSchema,
+    scope: RenderScope<'_>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(ScopedMessage, Vec<WireGuid>)> {
     let mut builder = SkeletonBuilder::new(schema, budget)?;
     let totals = scan_message_records(data.open(budget)?, schema, limits, budget, &mut builder)?;
     check_count(totals.blobs as usize, limits.max_kiwi_scan_records)?;
@@ -132,24 +171,22 @@ pub(crate) fn read_scoped_message(
         layers,
     };
     let copied = scan_message_records(data.open(budget)?, schema, limits, budget, &mut copier)?;
-    let (layers_below, missing) = copier
-        .layers
-        .take()
-        .map(LayerReader::finish)
-        .transpose()?
-        .unzip();
-    if copied != totals || copier.heads.len() != 0 || missing.is_some_and(|count| count != 0) {
+    let found = copier.layers.take().map(LayerReader::finish).transpose()?;
+    let is_complete = found.as_ref().is_none_or(|found| found.missing == 0);
+    if copied != totals || copier.heads.len() != 0 || !is_complete {
         return Err(DesignError::Internal(format!(
             "the second pass over the message read {copied:?} after {totals:?}"
         )));
     }
     let (store, store_reservation) = copier.finish()?;
-    Ok(ScopedMessage {
+    let (layers_below, met) = found.map(|found| (found.layers, found.met)).unzip();
+    let message = ScopedMessage {
         store,
         store_reservation,
         file,
         layers_below,
-    })
+    };
+    Ok((message, met.unwrap_or_default()))
 }
 
 impl ScopedMessage {
@@ -307,10 +344,10 @@ impl RecordSink for RecordCopier<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::skeleton::tests::fixture::{BLOBS, Record, message};
+    use super::skeleton::tests::fixture::{BLOBS, Record, list, message, object};
     use super::*;
     use crate::ir::wire_render_only::PRUNED_RANGE;
-    use crate::kiwi::schema_table::try_default_fig_schema;
+    use crate::kiwi::schema_table::{KiwiValue, try_default_fig_schema};
     use crate::kiwi::wire::compress_raw_deflate;
 
     /// Root `1:10` with one layer, and root `1:20` with the same semantic id on that layer; seven records.
@@ -331,7 +368,16 @@ mod tests {
         limits: &DesignLimits,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<ScopedMessage> {
-        let deflated = compress_raw_deflate(&message(records())).unwrap();
+        import_of(records(), scope, limits, budget)
+    }
+
+    fn import_of(
+        records: Vec<Record>,
+        scope: RenderScope<'_>,
+        limits: &DesignLimits,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<ScopedMessage> {
+        let deflated = compress_raw_deflate(&message(records)).unwrap();
         let data = KiwiDataChunk::preflight(&deflated, limits).unwrap();
         let schema = try_default_fig_schema().unwrap();
         read_scoped_message(data, schema, scope, budget, limits)
@@ -460,6 +506,47 @@ mod tests {
         let mut exportable = CompactWireStore::default();
         let refused = ScopedMessage::retain_records(&mut exportable, Vec::new(), &mut held);
         assert!(matches!(refused, Err(DesignError::Internal(_))));
+    }
+
+    #[test]
+    fn a_layer_below_a_glass_that_does_not_fit_into_the_limits_is_left_out_and_known() {
+        let sized = |record: Record| {
+            let float = KiwiValue::Float;
+            let [one, none] = [1.0, 0.0].map(|value| move || float(value));
+            let across = [("m00", one()), ("m01", none()), ("m02", none())];
+            let down = [("m10", none()), ("m11", one()), ("m12", none())];
+            let [[a, b, c], [d, e, f]] = [across, down];
+            record
+                .with("size", object([("x", float(50.0)), ("y", float(50.0))]))
+                .with("transform", object([a, b, c, d, e, f]))
+        };
+        let blur = [
+            ("type", KiwiValue::enum_named("BACKGROUND_BLUR")),
+            ("visible", KiwiValue::Bool(true)),
+        ];
+        let glass = Record::new(20, "FRAME").under(1, "\"");
+        let records = vec![
+            Record::new(0, "DOCUMENT"),
+            Record::new(1, "CANVAS").under(0, "!"),
+            sized(Record::new(10, "FRAME").under(1, "!")),
+            sized(Record::new(11, "FRAME").under(10, "!")),
+            sized(glass).with("effects", list([object(blur)])),
+        ];
+        let kept = |max_node_changes| {
+            let limits = DesignLimits {
+                max_node_changes,
+                ..DesignLimits::default()
+            };
+            let budget = RequestMemoryBudget::default();
+            let scoped = import_of(records.clone(), only(&["1:20"]), &limits, &budget).unwrap();
+            let left_out = scoped.layers_below.as_ref();
+            let is_complete = left_out.is_none_or(|(layers, _)| layers.is_empty());
+            let kept = scoped.store.node_slices.keys().copied().collect::<Vec<_>>();
+            (kept, is_complete)
+        };
+        assert_eq!(kept(5), (guids(&[0, 1, 10, 11, 20]), true));
+        assert_eq!(kept(4), (guids(&[0, 1, 20]), false));
+        assert_eq!(kept(3), (guids(&[0, 1, 20]), false));
     }
 
     #[test]

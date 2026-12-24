@@ -43,24 +43,26 @@ pub(crate) struct Item {
     /// `None` for the layer on the page.
     pub(crate) parent: Option<u32>,
     pub(crate) part: Part,
+    /// Whether it belongs to a target itself and not to a layer below one.
+    pub(crate) is_target: bool,
 }
 
 impl Item {
-    pub(super) fn layer(record: u32) -> Self {
-        let (parent, part) = (None, Part::Unread);
+    pub(super) fn layer(record: u32, is_target: bool) -> Self {
         Self {
             record,
-            parent,
-            part,
+            parent: None,
+            part: Part::Unread,
+            is_target,
         }
     }
 
-    pub(super) fn under(parent: u32, record: u32) -> Self {
-        let (parent, part) = (Some(parent), Part::Unread);
+    pub(super) fn under(parent: &Self, record: u32) -> Self {
         Self {
             record,
-            parent,
-            part,
+            parent: Some(parent.record),
+            part: Part::Unread,
+            is_target: parent.is_target,
         }
     }
 
@@ -172,6 +174,10 @@ pub(super) fn reach_of_layers(items: &[Item], layers: &mut [(u32, UnloadedLayer)
         let own = [x0 - left, y0 - top, x1 + right, y1 + bottom];
         layer.bounds = Some(layer.bounds.map_or(own, |all| union(all, own)));
     }
+}
+
+pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
 fn union(a: Bounds, b: Bounds) -> Bounds {

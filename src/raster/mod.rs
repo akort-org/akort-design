@@ -47,7 +47,7 @@ use crate::ir::{
     AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, OccurrenceId,
     PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage,
     ShapedGlyphRun, ShapedText, TextData, TextPaintSource, TextStyle, Transform2D, VariableValue,
-    extend_diagnostics_dedup, is_unfilled_stored_text, node_text_paint_source,
+    is_unfilled_stored_text, node_text_paint_source,
 };
 use crate::layout::resolve_root_occurrence;
 use crate::limits::{DesignLimits, ReservationHandle};
@@ -373,9 +373,7 @@ impl<'a> Rasterizer<'a> {
             surface::compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
         // Enforces the CPU surface limits before recording; the lazily zeroed pixels are never touched.
         drop(alloc_budgeted_pixmap(&opts.budget, width, height)?);
-        let (mut display_list, recorded) = record()?;
-        // `recorded` holds them too, and the replay compares each with all before it.
-        display_list.diagnostics = Vec::new();
+        let (display_list, recorded) = record()?;
         // The list may be recorded relative to another origin than `crop_bounds`.
         let [crop_x, crop_y, ..] = display_list.crop_bounds;
 
@@ -420,7 +418,7 @@ impl<'a> Rasterizer<'a> {
         drop(display_list);
 
         let mut diagnostics = recorded;
-        extend_diagnostics_dedup(&mut diagnostics, gpu_diagnostics);
+        crate::ir::extend_diagnostics_dedup(&mut diagnostics, gpu_diagnostics);
         let image = RgbaImage {
             width,
             height,

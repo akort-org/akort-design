@@ -18,7 +18,9 @@ use super::replay_supersample::{
 use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan};
 use super::{GpuWorkTracker, LargeBlurs};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
+use crate::ir::{
+    CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D, extend_diagnostics_dedup,
+};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
 use crate::raster::paint::background_bytes;
@@ -541,9 +543,7 @@ pub async fn render_display_list_to_texture_async(
     target: GpuReplayTarget,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<PooledTexture> {
-    for recorded in &dl.diagnostics {
-        push_diagnostic_dedup_into(diagnostics, recorded.clone());
-    }
+    extend_diagnostics_dedup(diagnostics, dl.diagnostics.iter().cloned());
     let ctx = resources.ctx;
     let (longest, cap) = (
         ctx.limits.max_texture_dimension_2d,

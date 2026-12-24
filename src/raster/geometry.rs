@@ -1,14 +1,14 @@
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::TAU;
 use std::fmt::Write as _;
 
 use svgtypes::{PathParser, PathSegment as SvgPathSegment};
 use tiny_skia::{Path, PathBuilder, PathSegment, Point, Rect, Transform};
 
-use crate::error::{DesignError, DesignResult};
+use crate::error::DesignResult;
 use crate::ir::{CornerRadii, EllipseArc, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap};
-use crate::limits::MAX_POLYGON_SIDES;
 
 use super::corner_radii::{MIN_RADIUS, RoundedBox, clamp_corner_radii, radii_arr};
+use super::polygons::{build_polygon_path, build_star_path};
 use super::svg_export;
 
 /// Inner radius ratio from which an ellipse arc counts as a bare outline.
@@ -59,7 +59,12 @@ pub(super) fn build_node_path_checked(
             Ok((pb.finish(), false))
         }
         NodeKind::Polygon => Ok((
-            build_polygon_path(w, h, node.polygon_sides.unwrap_or(3))?,
+            build_polygon_path(
+                w,
+                h,
+                node.polygon_sides.unwrap_or(3),
+                node.corner_radii.top_left,
+            )?,
             false,
         )),
         NodeKind::Star => Ok((
@@ -68,6 +73,7 @@ pub(super) fn build_node_path_checked(
                 h,
                 node.polygon_sides.unwrap_or(5),
                 node.star_inner_radius.unwrap_or(0.382),
+                node.corner_radii.top_left,
             )?,
             false,
         )),
@@ -377,80 +383,6 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
         pb.close();
     }
     pb.finish()
-}
-
-pub(crate) fn build_polygon_path(w: f32, h: f32, sides: u32) -> DesignResult<Option<Path>> {
-    if sides > MAX_POLYGON_SIDES {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_POLYGON_SIDES",
-            actual: u64::from(sides),
-            max: u64::from(MAX_POLYGON_SIDES),
-        });
-    }
-    if w <= 0.0 || h <= 0.0 {
-        return Ok(None);
-    }
-    let sides = sides.max(3);
-    let rx = w * 0.5;
-    let ry = h * 0.5;
-    let cx = rx;
-    let cy = ry;
-    let mut pb = PathBuilder::new();
-    for i in 0..sides {
-        let angle = -FRAC_PI_2 + TAU * (i as f32 / sides as f32);
-        let x = cx + rx * angle.cos();
-        let y = cy + ry * angle.sin();
-        if i == 0 {
-            pb.move_to(x, y);
-        } else {
-            pb.line_to(x, y);
-        }
-    }
-    pb.close();
-    Ok(pb.finish())
-}
-
-pub(crate) fn build_star_path(
-    w: f32,
-    h: f32,
-    points: u32,
-    inner_ratio: f32,
-) -> DesignResult<Option<Path>> {
-    if points > MAX_POLYGON_SIDES {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_POLYGON_SIDES",
-            actual: u64::from(points),
-            max: u64::from(MAX_POLYGON_SIDES),
-        });
-    }
-    let points = points.max(3);
-    let total = points.checked_mul(2).ok_or(DesignError::LimitExceeded {
-        limit: "MAX_POLYGON_SIDES",
-        actual: u64::from(points),
-        max: u64::from(MAX_POLYGON_SIDES),
-    })?;
-    if w <= 0.0 || h <= 0.0 {
-        return Ok(None);
-    }
-    let inner = inner_ratio.clamp(0.01, 1.0);
-    let rx = w * 0.5;
-    let ry = h * 0.5;
-    let cx = rx;
-    let cy = ry;
-    let mut pb = PathBuilder::new();
-    for i in 0..total {
-        let angle = -FRAC_PI_2 + PI * (i as f32 / points as f32);
-        let r_scale = if i & 1 == 0 { 1.0 } else { inner };
-        let x = cx + rx * r_scale * angle.cos();
-        let y = cy + ry * r_scale * angle.sin();
-        if i == 0 {
-            pb.move_to(x, y);
-        } else {
-            pb.line_to(x, y);
-        }
-    }
-    pb.close();
-    Ok(pb.finish())
 }
 
 pub(crate) fn build_vector_path(commands: &[String]) -> Option<Path> {
@@ -828,6 +760,8 @@ pub(super) fn decode_glyph_blob_path(raw: &[u8]) -> DecodedGlyphBlob {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
     use super::*;
 
     fn node(kind: NodeKind, arc: Option<(f32, f32, f32)>) -> NodeRecord {

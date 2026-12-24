@@ -12,6 +12,7 @@ mod effects;
 mod geometry;
 pub(crate) mod halo;
 mod masks;
+mod polygons;
 mod raster_shadow;
 mod supersample;
 mod surface;

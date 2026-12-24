@@ -34,7 +34,6 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
     let what = match node.kind {
         NodeKind::Text | NodeKind::TextPath => "text",
         NodeKind::Icon => "icon",
-        NodeKind::Star | NodeKind::Polygon => return report_corner_radius(ctx, node),
         _ => return Ok(()),
     };
     let is_drawn = |weight: f32| weight.is_finite() && weight > 0.0;
@@ -53,26 +52,11 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
     Ok(())
 }
 
-fn report_corner_radius(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<()> {
-    let radii = node.corner_radii;
-    let radii = [
-        radii.top_left,
-        radii.top_right,
-        radii.bottom_right,
-        radii.bottom_left,
-    ];
-    if radii.iter().any(|radius| *radius > 0.0) {
-        let message = "the corner radius of this star or polygon is not drawn".to_owned();
-        ctx.emit_diag("UndrawnCornerRadius", node.id.as_str(), message)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::super::record_boolean::test_support::{node, record_root, solid};
     use crate::ir::{
-        BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, NodeKind, NodeRecord, ResolvedView,
+        BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, ResolvedView,
         Stroke, TextData,
     };
 
@@ -143,14 +127,6 @@ mod tests {
             effect.visible = false;
         }
         assert!(reported(vec![root]).is_empty());
-    }
-
-    #[test]
-    fn the_corner_radius_of_a_star_is_reported() {
-        let mut root = node("root", NodeKind::Star, BOX, &[]);
-        assert!(reported(vec![root.clone()]).is_empty());
-        root.corner_radii = CornerRadii::uniform(4.0);
-        assert_eq!(reported(vec![root]), [line("UndrawnCornerRadius", "root")]);
     }
 
     #[test]

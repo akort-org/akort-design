@@ -1,9 +1,12 @@
+use kurbo::Affine;
 use tiny_skia::Path;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BooleanOp, NodeId, NodeKind, NodeRecord, OccurrenceId, Transform2D};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
+use crate::raster::boolean_outline::{BooleanShape, outline_of, skia_path};
 use crate::raster::geometry::scale_vector_path_for_node;
+use crate::raster::transforms::transform2d_to_affine;
 use crate::raster::{resolve_fill_rule, resolve_occurrence_box};
 
 use super::record_ctx::RecordContext;
@@ -75,7 +78,9 @@ fn build_boolean_expr(
                 depth + 1,
             )?;
             operands.extend(nested);
-        } else if let Some(path) = operand_path(ctx, &child, w, h)? {
+            continue;
+        }
+        if let Some(path) = operand_path(ctx, &child, child_node, w, h)? {
             operands.push(BooleanExpr::Leaf {
                 path: ctx.push_skia_path(&path)?,
                 fill_rule: PathFillRule::from_skia(resolve_fill_rule(child_node)),
@@ -114,10 +119,10 @@ pub(crate) fn missing_operand(boolean: &NodeRecord) -> (&'static str, String) {
 fn operand_path(
     ctx: &mut RecordContext<'_>,
     child: &ResolvedOccurrence<'_>,
+    node: &NodeRecord,
     w: f32,
     h: f32,
 ) -> DesignResult<Option<Path>> {
-    let node = child.node.as_ref();
     if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
         return text_outline(ctx, (&child.occ_id, &child.source_id), node, (w, h));
     }
@@ -154,9 +159,25 @@ pub(crate) fn record_boolean_operation(
         Ok(())
     })?;
     record_inner_shadows(ctx, node, source, node_size)?;
+    if node.strokes.is_empty() {
+        return Ok(());
+    }
+    let outline = match stroke_line(ctx, bool_id, world_ts) {
+        Ok(None) => return ctx.collect_node_paint_diagnostics(node, false, true),
+        Ok(Some(path)) => Some(ctx.push_skia_path(&path)?),
+        Err(problem) => {
+            report_approximate(ctx, node, problem)?;
+            None
+        }
+    };
     for stroke in &node.strokes {
         if !stroke.weight.is_finite() || stroke.weight <= 0.0 {
             ctx.emit_unsupported_paint_diagnostic(&stroke.paint, node.id.as_str(), false)?;
+            continue;
+        }
+        if let Some(path) = outline {
+            let rule = PathFillRule::NonZero;
+            emit_single_stroke(ctx, node, stroke, path, rule, world_ts, w, h, false)?;
             continue;
         }
         if let Some(res) = ctx.resolve_paint(&stroke.paint, node.id.as_str())? {
@@ -173,6 +194,54 @@ pub(crate) fn record_boolean_operation(
         }
     }
     Ok(())
+}
+
+fn report_approximate(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    problem: &str,
+) -> DesignResult<()> {
+    let msg = format!("the stroke in or around this Boolean is approximated: {problem}");
+    ctx.emit_diag("BooleanStrokeApproximation", node.id.as_str(), msg)
+}
+
+/// The outline of a Boolean in the space of its layer, which its strokes follow.
+fn stroke_line(
+    ctx: &RecordContext<'_>,
+    id: BooleanId,
+    world_ts: Transform2D,
+) -> Result<Option<Path>, &'static str> {
+    let to_scene = transform2d_to_affine(world_ts);
+    // A layer squeezed to a line has no area to stroke.
+    if to_scene.determinant() == 0.0 {
+        return Ok(None);
+    }
+    let expr = ctx.builder.boolean(id).ok_or("it was not recorded")?;
+    let shape = shape_of(ctx, expr, to_scene.inverse()).ok_or("the outline of a part is broken")?;
+    let outline = outline_of(&shape)?;
+    Ok(outline.and_then(|outline| skia_path(&outline, Affine::IDENTITY)))
+}
+
+fn shape_of(ctx: &RecordContext<'_>, expr: &BooleanExpr, to_space: Affine) -> Option<BooleanShape> {
+    match expr {
+        BooleanExpr::Leaf {
+            path,
+            fill_rule,
+            transform,
+        } => {
+            let path = ctx.builder.path(*path)?.to_tiny_skia_path()?;
+            let to_space = to_space * transform2d_to_affine(*transform);
+            let is_even_odd = *fill_rule == PathFillRule::EvenOdd;
+            Some(BooleanShape::leaf(&path, to_space, is_even_odd))
+        }
+        BooleanExpr::Combine { op, children } => {
+            let parts = children.iter().map(|child| shape_of(ctx, child, to_space));
+            Some(BooleanShape::Combine {
+                op: *op,
+                parts: parts.collect::<Option<_>>()?,
+            })
+        }
+    }
 }
 
 fn record_vector_fallback(
@@ -440,7 +509,7 @@ mod tests {
         );
         assert_eq!(
             command_tags(&list),
-            ["begin", "drop", "fillbool", "inner", "strokebool", "end"]
+            ["begin", "drop", "fillbool", "inner", "stroke", "end"]
         );
         let [
             BooleanExpr::Combine {

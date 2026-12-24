@@ -11,6 +11,8 @@ use crate::layout::{
     ResolvedOccurrence, build_local_transform2d, compose_transform2d, resolve_occurrence,
     transform_point_2d,
 };
+use crate::raster::boolean_operands::{as_vector, boolean_shape};
+use crate::raster::boolean_outline::{outline_of, skia_path};
 use crate::raster::display_list::record_scene::undrawn_strokes;
 use crate::raster::{
     build_vector_path, is_active_sibling_mask, is_identity_transform2d, path_to_svg_d,
@@ -397,7 +399,16 @@ impl<'a> SvgExportContext<'a> {
         if let Some((final_mask, bounds)) =
             self.register_boolean_mask(occ, abs_origin, parent_world_ts, crop_shift, w, h, 0)?
         {
-            return Ok(Some(BooleanRenderSource::Mask { final_mask, bounds }));
+            let outline = if occ.node.strokes.is_empty() {
+                Ok(None)
+            } else {
+                self.boolean_outline(occ, abs_origin)?
+            };
+            return Ok(Some(BooleanRenderSource::Mask {
+                final_mask,
+                bounds,
+                outline,
+            }));
         }
         let Some(path) = occ
             .node
@@ -422,6 +433,24 @@ impl<'a> SvgExportContext<'a> {
             (0.0, 0.0, w.max(1.0), h.max(1.0))
         };
         Ok(Some(BooleanRenderSource::Vector { path_d, bounds }))
+    }
+
+    /// The line that the strokes of a Boolean follow, or why it was not found.
+    fn boolean_outline(
+        &self,
+        occ: &ResolvedOccurrence<'_>,
+        abs_origin: (f32, f32),
+    ) -> DesignResult<Result<Option<tiny_skia::Path>, &'static str>> {
+        let to_space = kurbo::Affine::IDENTITY;
+        let (doc, resolved) = (self.doc, self.resolved);
+        let shape = boolean_shape(doc, resolved, occ, abs_origin, to_space, 0)?;
+        let outline = shape.map_or(Ok(None), |shape| outline_of(&shape));
+        Ok(outline.map(|outline| outline.and_then(|line| skia_path(&line, to_space))))
+    }
+
+    pub(super) fn note_approximate_boolean(&mut self, node: &NodeRecord, problem: &str) {
+        let message = format!("the stroke in or around this Boolean is approximated: {problem}");
+        self.report("BooleanStrokeApproximation", message, node);
     }
 
     fn emit_boolean_operation(
@@ -498,6 +527,7 @@ impl<'a> SvgExportContext<'a> {
                 BooleanRenderSource::Mask {
                     final_mask,
                     bounds: (bx, by, bw, bh),
+                    ..
                 } => {
                     let (bx, by, bw, bh) = (*bx, *by, *bw, *bh);
                     let mut g_attrs = BTreeMap::new();
@@ -572,9 +602,20 @@ impl<'a> SvgExportContext<'a> {
 
         match source {
             BooleanRenderSource::Mask {
+                outline: Ok(outline),
+                ..
+            } => {
+                let area = as_vector(node, outline.as_ref(), [w, h]);
+                if outline.is_some() {
+                    self.emit_shape_strokes(&area, w, h, out, depth)?;
+                }
+            }
+            BooleanRenderSource::Mask {
                 final_mask,
                 bounds: (bx, by, bw, bh),
+                outline: Err(problem),
             } => {
+                self.note_approximate_boolean(node, problem);
                 let (bx, by, bw, bh) = (*bx, *by, *bw, *bh);
                 let paint_w = if w > 0.0 { w } else { bw };
                 let paint_h = if h > 0.0 { h } else { bh };

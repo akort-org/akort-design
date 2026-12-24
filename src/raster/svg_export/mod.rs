@@ -68,6 +68,8 @@ enum BooleanRenderSource {
     Mask {
         final_mask: String,
         bounds: (f32, f32, f32, f32),
+        /// What its strokes follow, `None` around nothing, or why it was not found.
+        outline: Result<Option<tiny_skia::Path>, &'static str>,
     },
     Vector {
         path_d: String,

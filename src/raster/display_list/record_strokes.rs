@@ -1,11 +1,9 @@
-use tiny_skia::{
-    FillRule, LineCap, LineJoin, Path, PathSegment, Stroke as SkiaStroke, StrokeDash, Transform,
-};
+use tiny_skia::{FillRule, Path, PathSegment, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CornerRadii, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
-    Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, UnpaintedStrokeStyle,
+    AkDesignDocument, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, UnpaintedStrokeStyle,
     VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
@@ -18,8 +16,8 @@ use crate::limits::RequestMemoryBudget;
 use crate::raster::corner_radii::radii_arr;
 use crate::raster::corner_radii::stays_smooth;
 use crate::raster::geometry::{
-    DecodedGlyphBlob, build_vector_path_checked, circle_radius, decode_glyph_blob_path,
-    is_thin_shape, scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
+    DecodedGlyphBlob, build_vector_path_checked, decode_glyph_blob_path, is_thin_shape,
+    scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
     build_arrow_caps_path_budgeted, dash_and_stroke_budgeted, fit_and_stroke_budgeted,
@@ -30,12 +28,13 @@ use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 use super::record_ctx::RecordContext;
 use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
-use rounded_ring::{
-    SolidRing, build_per_side_stroke_path, has_distinct_per_side_weights, is_round,
-};
+use rounded_ring::{SolidRing, build_per_side_stroke_path, has_distinct_per_side_weights};
 
 mod arrow_caps;
 mod rounded_ring;
+mod spec;
+
+pub(crate) use spec::{build_skia_stroke_from_spec, stroke_spec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrokeAlignClip {
@@ -439,7 +438,6 @@ pub(crate) fn emit_single_stroke(
     if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
         return Ok(());
     }
-    let rect_like = is_rect_like_kind(node.kind);
     let per_side = per_side_weights(node, stroke);
     if stroke.weight <= 0.0 && per_side.is_none() {
         ctx.emit_unsupported_paint_diagnostic(&stroke.paint, node.id.as_str(), false)?;
@@ -468,27 +466,7 @@ pub(crate) fn emit_single_stroke(
         return Ok(());
     }
 
-    use StrokeAlign as A;
-    let open_shape = force_open_shape || node.kind == NodeKind::Line;
-    let align = if open_shape { A::Center } else { stroke.align };
-    let dashed = !stroke.dash_pattern.is_empty();
-    let takes_ring = !dashed && rect_like && is_round([w, h], node.corner_radii);
-    let ring = match circle_radius(node, w, h).filter(|_| !dashed) {
-        Some(radius) => Some((CornerRadii::uniform(radius), 0.0)),
-        None => takes_ring.then_some((node.corner_radii, node.corner_smoothing)),
-    };
-    let spec = StrokeSpec {
-        weight: stroke.weight,
-        align,
-        cap: stroke.cap,
-        join: stroke.join,
-        miter_limit: stroke.miter_limit,
-        dash_pattern: stroke.dash_pattern.clone(),
-        dash_offset: 0.0,
-        ring,
-        open_shape,
-        svg_hairline_compat: false,
-    };
+    let spec = stroke_spec(node, stroke, [w, h], force_open_shape);
     if let Some(reason) = SolidRing::of(&spec, [w, h]).and_then(|ring| ring.obstacle()) {
         report_approximate_stroke(ctx, node, reason)?;
     }
@@ -516,6 +494,9 @@ fn report_approximate_stroke(
     ctx.emit_diag("RoundedStrokeApproximation", node.id.as_str(), msg)
 }
 
+/// The edges of a stroke are fitted as if it were drawn this much larger.
+const STROKE_FIT: f32 = 8.0;
+
 pub(crate) fn expand_stroke_path_for_scale(
     path: &PathData,
     node_size: [f32; 2],
@@ -531,6 +512,12 @@ pub(crate) fn expand_stroke_path_for_scale(
         active_res_scale.max(1.0)
     } else {
         1.0
+    };
+    // At its own scale the edge beside a quarter circle is off by a tenth of a pixel in places.
+    let scale = if spec.svg_hairline_compat {
+        scale
+    } else {
+        scale * STROKE_FIT
     };
     let align = if spec.open_shape {
         A::Center
@@ -931,41 +918,6 @@ pub(super) fn is_rect_like_kind(kind: NodeKind) -> bool {
         K::Image,
     ];
     RECT_LIKE.contains(&kind)
-}
-
-pub(crate) fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> SkiaStroke {
-    use StrokeCap as C;
-    use StrokeJoin as J;
-    let line_cap = match spec.cap {
-        C::None | C::LineArrow | C::TriangleArrow => LineCap::Butt,
-        C::Round => LineCap::Round,
-        C::Square => LineCap::Square,
-    };
-    let line_join = match spec.join {
-        J::Miter => LineJoin::Miter,
-        J::Bevel => LineJoin::Bevel,
-        J::Round => LineJoin::Round,
-    };
-    let pat = &spec.dash_pattern;
-    let dash = (spec.svg_hairline_compat && !pat.is_empty()).then(|| {
-        let mut arr: Vec<_> = pat
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .collect();
-        if arr.len() & 1 == 1 {
-            arr.extend_from_within(..);
-        }
-        let d = spec.dash_offset;
-        StrokeDash::new(arr, if d.is_finite() { d } else { 0.0 })
-    });
-    SkiaStroke {
-        width: width.max(0.0),
-        miter_limit: spec.miter_limit.max(1.0),
-        line_cap,
-        line_join,
-        dash: dash.flatten(),
-    }
 }
 
 #[cfg(test)]

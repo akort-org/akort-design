@@ -449,6 +449,12 @@ impl DisplayListBuilder {
             .and_then(|idx| self.paths.get(idx))
     }
 
+    pub(crate) fn boolean(&self, id: BooleanId) -> Option<&BooleanExpr> {
+        usize::try_from(id.0)
+            .ok()
+            .and_then(|idx| self.booleans.get(idx))
+    }
+
     pub fn diagnostics(&self) -> &[CapabilityDiagnostic] {
         &self.diagnostics
     }

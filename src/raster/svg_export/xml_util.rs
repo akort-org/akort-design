@@ -189,6 +189,7 @@ pub(super) fn emit_boolean_silhouette(
         BooleanRenderSource::Mask {
             final_mask,
             bounds: (bx, by, bw, bh),
+            ..
         } => {
             emit_masked_rect(out, depth, *bx, *by, *bw, *bh, "#ffffff", final_mask)?;
         }

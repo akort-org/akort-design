@@ -1,3 +1,5 @@
+pub(crate) mod boolean_operands;
+pub(crate) mod boolean_outline;
 pub(crate) mod corner_radii;
 pub(crate) mod cpu;
 pub mod display_list;

@@ -55,6 +55,7 @@ fn outline(radii: [f32; 4]) -> RoundedOutline {
     RoundedOutline {
         rect: WHOLE,
         radii,
+        radii_down: radii,
         is_smoothed: false,
     }
 }
@@ -165,7 +166,7 @@ fn smoothing_counts_only_where_it_leaves_plain_corners() {
 }
 
 #[test]
-fn only_rects_and_frames_have_entries() {
+fn only_rects_frames_and_whole_ellipses_have_entries() {
     for kind in [
         NodeKind::Frame,
         NodeKind::Section,
@@ -180,7 +181,6 @@ fn only_rects_and_frames_have_entries() {
         assert_eq!(outlines(&list), [outline([8.0; 4])], "{kind:?}");
     }
     for kind in [
-        NodeKind::Ellipse,
         NodeKind::Polygon,
         NodeKind::Star,
         NodeKind::Line,
@@ -214,7 +214,7 @@ fn ellipse(size: [f32; 2], arc: Option<[f32; 3]>, dashes: &[f32]) -> DisplayList
 }
 
 #[test]
-fn whole_circles_are_rounded_rects_and_other_ellipses_are_not() {
+fn whole_ellipses_have_entries_and_circles_the_ring_of_a_rounded_rect() {
     let ring = |list: &DisplayList| {
         let mut strokes = list.commands.iter().filter_map(|cmd| match cmd {
             PaintCmd::StrokePath { stroke, .. } => Some(stroke.dashed_rrect),
@@ -225,6 +225,7 @@ fn whole_circles_are_rounded_rects_and_other_ellipses_are_not() {
     let circle = RoundedOutline {
         rect: [0.0, 0.0, 30.0, 30.0],
         radii: [15.0; 4],
+        radii_down: [15.0; 4],
         is_smoothed: false,
     };
     let whole = [0.0, std::f32::consts::TAU, 0.0];
@@ -236,8 +237,15 @@ fn whole_circles_are_rounded_rects_and_other_ellipses_are_not() {
     // Dashes follow the outline itself.
     let dashed = ellipse([30.0; 2], None, &[4.0, 2.0]);
     assert_eq!((outlines(&dashed), ring(&dashed)), (vec![circle], None));
+    let uneven = ellipse([30.0, 20.0], None, &[]);
+    let expected = RoundedOutline {
+        rect: [0.0, 0.0, 30.0, 20.0],
+        radii_down: [10.0; 4],
+        ..circle
+    };
+    assert_eq!((outlines(&uneven), ring(&uneven)), (vec![expected], None));
     for (size, arc) in [
-        ([30.0, 20.0], None),
+        ([30.0, 20.0], Some([0.0, 2.0, 0.0])),
         ([30.0; 2], Some([0.0, 2.0, 0.0])),
         ([30.0; 2], Some([0.0, whole[1], 0.4])),
     ] {
@@ -518,10 +526,14 @@ fn every_entry_gives_the_path_it_belongs_to() {
             let id = PathId(at as u32);
             let drawn = list.path(id).unwrap();
             let size = [n.width, n.height];
-            let is_round = n.kind != NodeKind::Ellipse
-                && radii_arr(n.corner_radii).iter().any(|r| *r > MIN_RADIUS)
-                && !stays_smooth(size, n.corner_radii, n.corner_smoothing);
             let entry = list.rounded_rect(id);
+            if n.kind == NodeKind::Ellipse {
+                let own = entry.and_then(|entry| entry.ellipse_path()).unwrap();
+                assert_eq!(PathData::from_tiny_skia_path(&own), *drawn, "{n:?}");
+                continue;
+            }
+            let is_round = radii_arr(n.corner_radii).iter().any(|r| *r > MIN_RADIUS)
+                && !stays_smooth(size, n.corner_radii, n.corner_smoothing);
             assert_eq!(entry.is_some(), is_round, "{n:?}");
             let Some(entry) = entry else {
                 continue;

@@ -83,6 +83,9 @@ impl Region {
             radii: outline
                 .radii
                 .map(|radius| f64::from(radius) * f64::from(ts.m00.abs()) * per_px),
+            radii_down: outline
+                .radii_down
+                .map(|radius| f64::from(radius) * f64::from(ts.m00.abs()) * per_px),
             is_smoothed: outline.is_smoothed,
             used_as: RectUse::Area,
         };

@@ -262,6 +262,15 @@ fn thin_arc_stroke(w: f32, h: f32, arc: EllipseArc, stroke: &Stroke) -> Option<T
     Some(ThinStroke { path, weight })
 }
 
+/// Whether an `ELLIPSE` is neither partial nor hollow.
+pub(crate) fn is_whole_ellipse(node: &NodeRecord) -> bool {
+    node.kind == NodeKind::Ellipse && node.ellipse_arc.is_none_or(is_whole)
+}
+
+fn is_whole(arc: EllipseArc) -> bool {
+    is_full_sweep(arc.end_angle - arc.start_angle) && arc.inner_radius <= 1e-4
+}
+
 /// The radius of an `ELLIPSE` that is a whole circle without a hole, which Figma draws like a rounded rect of that radius; no export shows a turned one, which keeps cubics.
 pub(crate) fn circle_radius(node: &NodeRecord, w: f32, h: f32) -> Option<f32> {
     let is_ellipse = node.kind == NodeKind::Ellipse && w > 0.0;
@@ -269,9 +278,6 @@ pub(crate) fn circle_radius(node: &NodeRecord, w: f32, h: f32) -> Option<f32> {
 }
 
 fn is_circle(w: f32, h: f32, arc: Option<EllipseArc>) -> bool {
-    let is_whole = |arc: EllipseArc| {
-        is_full_sweep(arc.end_angle - arc.start_angle) && arc.inner_radius <= 1e-4
-    };
     w == h && arc.is_none_or(is_whole)
 }
 

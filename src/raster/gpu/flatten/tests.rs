@@ -553,6 +553,7 @@ fn only_upright_and_even_transforms_draw_the_rounded_rect() {
     let outline = RoundedOutline {
         rect: [0.0, 0.0, 30.0, 20.0],
         radii: [6.0; 4],
+        radii_down: [6.0; 4],
         is_smoothed: false,
     };
     let own = CornerRadii::uniform(6.0);
@@ -589,6 +590,7 @@ fn only_upright_and_even_transforms_draw_the_rounded_rect() {
         ]
         .map(f64::from),
         radii: [18.0; 4],
+        radii_down: [18.0; 4],
         is_smoothed: false,
         used_as: RectUse::Area,
     };

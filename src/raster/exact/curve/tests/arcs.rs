@@ -6,6 +6,7 @@ fn area(edges: [f64; 4], radii: [f64; 4]) -> RoundedRect {
     RoundedRect {
         edges,
         radii,
+        radii_down: radii,
         is_smoothed: false,
         used_as: RectUse::Area,
     }
@@ -187,10 +188,12 @@ fn only_plain_areas_with_equal_radii_are_circular() {
         },
         RoundedRect {
             radii: [20.0, 20.0, 20.0, 19.0],
+            radii_down: [20.0, 20.0, 20.0, 19.0],
             ..plain
         },
         RoundedRect {
             radii: [20.0, 0.0, 0.0, 20.0],
+            radii_down: [20.0, 0.0, 0.0, 20.0],
             ..plain
         },
     ];
@@ -301,5 +304,39 @@ fn time_per_arc_row() {
             &format!("circles, radius {radius}"),
             &corners.collect::<Vec<_>>(),
         );
+    }
+}
+
+#[test]
+fn an_uneven_ellipse_holds_the_samples_within_its_half_axes() {
+    let mut random = Random(131);
+    for _ in 0..200 {
+        let mut between = |low: i32, high: i32| f64::from(random.within(low, high)) / 64.0;
+        let [left, top] = [between(-256, 256), between(-256, 256)];
+        let [width, height] = [between(20, 1_500), between(20, 1_500)];
+        let outline = RoundedRect {
+            radii_down: [height / 2.0; 4],
+            ..area([left, top, left + width, top + height], [width / 2.0; 4])
+        };
+        let outline = outline.outline().unwrap();
+        assert!(is_circular(&outline));
+        assert_fan_and_rows(std::slice::from_ref(&outline));
+        let points: Vec<GridPoint> = outline.iter().flat_map(|s| s.points().to_vec()).collect();
+        for (texel, pass, _) in Grid::new(&window_around(&points)).samples() {
+            let point = sample_point(texel[0], texel[1], pass);
+            let [x, y] = point.map(|v| v as f64 / 256.0);
+            let across = (x - left - width / 2.0) / (width / 2.0);
+            let down = (y - top - height / 2.0) / (height / 2.0);
+            let distance = across * across + down * down;
+            if (distance - 1.0).abs() < 1e-9 {
+                continue;
+            }
+            let winding = outline_winding(std::slice::from_ref(&outline), point).unwrap();
+            assert_eq!(
+                winding != 0,
+                distance < 1.0,
+                "{width} {height} {texel:?} {pass}"
+            );
+        }
     }
 }

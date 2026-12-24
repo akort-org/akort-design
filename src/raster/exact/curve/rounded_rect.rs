@@ -21,6 +21,8 @@ pub struct RoundedRect {
     pub edges: [f64; 4],
     /// Radii in canvas texels at (left, top), (right, top), (right, bottom) and (left, bottom), already limited by `clamp_corner_radii`.
     pub radii: [f64; 4],
+    /// The same downwards; other than `radii` only for an ellipse, which is a rectangle without sides.
+    pub radii_down: [f64; 4],
     /// Whether corner smoothing is above 0. A corner with room for it has an outline of its own.
     pub is_smoothed: bool,
     pub used_as: RectUse,
@@ -35,35 +37,43 @@ impl RoundedRect {
         let Self {
             edges: [mut left, mut top, mut right, mut bottom],
             mut radii,
+            mut radii_down,
             ..
         } = *self;
         if !radii
             .iter()
+            .chain(&radii_down)
             .all(|radius| radius.is_finite() && *radius >= 0.0)
         {
             return Err(DesignError::InvalidParams(format!(
-                "corner radii {radii:?} must be 0 or more"
+                "corner radii {radii:?} and {radii_down:?} must be 0 or more"
             )));
         }
-        for radius in radii {
+        for radius in radii.into_iter().chain(radii_down) {
             snap(radius)?;
         }
         if left > right {
             (left, right) = (right, left);
-            radii = [radii[1], radii[0], radii[3], radii[2]];
+            for radii in [&mut radii, &mut radii_down] {
+                *radii = [radii[1], radii[0], radii[3], radii[2]];
+            }
         }
         if top > bottom {
             (top, bottom) = (bottom, top);
-            radii = [radii[3], radii[2], radii[1], radii[0]];
+            for radii in [&mut radii, &mut radii_down] {
+                *radii = [radii[3], radii[2], radii[1], radii[0]];
+            }
         }
         let edges = [left, top, right, bottom];
         let is_circular = self.used_as == RectUse::Area
             && !self.is_smoothed
-            && radii.iter().all(|radius| *radius == radii[0]);
+            && [radii, radii_down]
+                .iter()
+                .all(|radii| radii.iter().all(|radius| *radius == radii[0]));
         let corners = if is_circular {
-            circles(edges, radii[0])?.map(Segment::Arc)
+            arcs(edges, [radii[0], radii_down[0]])?.map(Segment::Arc)
         } else {
-            cubics(edges, radii)?
+            cubics(edges, radii, radii_down)?
         };
         let side =
             |index: usize| Segment::Line([corners[index].end(), corners[(index + 1) % 4].start()]);
@@ -77,21 +87,28 @@ impl RoundedRect {
     }
 }
 
-fn circles([left, top, right, bottom]: [f64; 4], radius: f64) -> DesignResult<[Arc; 4]> {
-    let radius = radius.min((right - left).min(bottom - top) / 2.0) * f64::from(UNITS_PER_TEXEL);
-    let ([left, top], [right, bottom]) = (snap_point([left, top])?, snap_point([right, bottom])?);
-    let whole = radius.ceil() as i32;
-    // Rounded sides can be too short for both arcs by a unit; then the second gets what the first leaves.
-    let reaches = |low: i32, high: i32| {
-        let first = whole.min(high - low);
-        [first, whole.min(high - low - first)]
+fn arcs([left, top, right, bottom]: [f64; 4], radii: [f64; 2]) -> DesignResult<[Arc; 4]> {
+    let halves = [right - left, bottom - top].map(|side| side / 2.0);
+    let [across, down] = radii;
+    let limited = if across == down {
+        [across.min(halves[0].min(halves[1])); 2]
+    } else {
+        [across.min(halves[0]), down.min(halves[1])]
     };
-    let [from_left, from_right] = reaches(left, right);
-    let [from_top, from_bottom] = reaches(top, bottom);
-    let radius = fixed_radius(radius);
+    let radii = limited.map(|radius| radius * f64::from(UNITS_PER_TEXEL));
+    let ([left, top], [right, bottom]) = (snap_point([left, top])?, snap_point([right, bottom])?);
+    let whole = radii.map(|radius| radius.ceil() as i32);
+    // Rounded sides can be too short for both arcs by a unit; then the second gets what the first leaves.
+    let reaches = |axis: usize, low: i32, high: i32| {
+        let first = whole[axis].min(high - low);
+        [first, whole[axis].min(high - low - first)]
+    };
+    let [from_left, from_right] = reaches(0, left, right);
+    let [from_top, from_bottom] = reaches(1, top, bottom);
+    let radii = radii.map(fixed_radius);
     let arc = |points, is_left, is_top| Arc {
         points,
-        radius,
+        radii,
         is_left,
         is_top,
     };
@@ -131,7 +148,11 @@ fn circles([left, top, right, bottom]: [f64; 4], radius: f64) -> DesignResult<[A
     ])
 }
 
-fn cubics([left, top, right, bottom]: [f64; 4], radii: [f64; 4]) -> DesignResult<[Segment; 4]> {
+fn cubics(
+    [left, top, right, bottom]: [f64; 4],
+    radii: [f64; 4],
+    radii_down: [f64; 4],
+) -> DesignResult<[Segment; 4]> {
     // The corner point, then the directions along the sides to the start and to the end.
     let corners = [
         ([left, top], [0.0, 1.0], [1.0, 0.0]),
@@ -141,15 +162,17 @@ fn cubics([left, top, right, bottom]: [f64; 4], radii: [f64; 4]) -> DesignResult
     ];
     let mut segments = [Segment::Line([[0; 2]; 2]); 4];
     for (index, ([x, y], to_start, to_end)) in corners.into_iter().enumerate() {
-        let radius = radii[index];
-        let handle = radius * (1.0 - KAPPA);
-        let place =
-            |[dx, dy]: [f64; 2], length: f64| snap_point([x + dx * length, y + dy * length]);
+        let radii = [radii[index], radii_down[index]];
+        let handle = 1.0 - KAPPA;
+        let place = |[dx, dy]: [f64; 2], share: f64| {
+            let [across, down] = radii.map(|radius| radius * share);
+            snap_point([x + dx * across, y + dy * down])
+        };
         segments[index] = Segment::Cubic([
-            place(to_start, radius)?,
+            place(to_start, 1.0)?,
             place(to_start, handle)?,
             place(to_end, handle)?,
-            place(to_end, radius)?,
+            place(to_end, 1.0)?,
         ]);
     }
     Ok(segments)

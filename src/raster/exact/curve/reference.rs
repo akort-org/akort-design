@@ -102,19 +102,26 @@ fn sector_winding(arc: &Arc, point: [i64; 2]) -> i32 {
         .into_iter()
         .map(|side| line_winding(side, point))
         .sum();
-    let radius = i128::from(arc.radius);
     let mut is_cut = true;
-    let mut distance = 0;
+    let mut to_centers = [0; 2];
     for axis in 0..2 {
         // One of the ends has the corner's coordinate, the other is as far as the arc reaches.
         let [corner, far] = [corner[axis], start[axis] + end[axis] - corner[axis]].map(i64::from);
         is_cut &= (corner.min(far)..corner.max(far)).contains(&point[axis]);
         let from_side = i128::from((point[axis] - corner).abs());
-        let to_center = radius - from_side * i128::from(RADIUS_ONE);
+        let to_center = i128::from(arc.radii[axis]) - from_side * i128::from(RADIUS_ONE);
         is_cut &= to_center > 0;
-        distance += to_center * to_center;
+        to_centers[axis] = to_center;
     }
-    triangle + i32::from(is_cut && distance > radius * radius)
+    let ([x, y], [across, down]) = (to_centers, arc.radii.map(i128::from));
+    let is_outside = if across == down {
+        x * x + y * y > across * across
+    } else {
+        // The integers would need 240 bits.
+        let share = |v: i128, radius: i128| (v as f64 / radius as f64).powi(2);
+        share(x, across) + share(y, down) > 1.0
+    };
+    triangle + i32::from(is_cut && is_outside)
 }
 
 /// The winding just left and just right of the origin.

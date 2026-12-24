@@ -10,7 +10,7 @@ use crate::ir::{CornerRadii, NodeRecord};
 use crate::raster::corner_radii::{
     MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, radii_arr, stays_smooth,
 };
-use crate::raster::geometry::{build_circle_path, circle_radius};
+use crate::raster::geometry::{build_ellipse_path, is_whole_ellipse};
 
 /// Least and largest distance of a fill under an opaque inside stroke from the outline of its node.
 const FILL_INSET: [f32; 2] = [0.25, 0.5];
@@ -22,6 +22,8 @@ pub struct RoundedOutline {
     pub rect: [f32; 4],
     /// In the order TL, TR, BR, BL, limited by `clamp_corner_radii`; 0 for a square corner.
     pub radii: [f32; 4],
+    /// The same downwards; other than `radii` only for an uneven ellipse, whose rect has no straight sides.
+    pub radii_down: [f32; 4],
     /// Whether the node asks for smooth corners; none of them has room for it.
     pub is_smoothed: bool,
 }
@@ -38,13 +40,19 @@ impl RoundedOutline {
         radii.iter().any(|r| *r > 0.0).then_some(Self {
             rect: [0.0, 0.0, w, h],
             radii,
+            radii_down: radii,
             is_smoothed: smoothing > 0.0,
         })
     }
 
     pub(super) fn of(node: &NodeRecord, w: f32, h: f32) -> Option<Self> {
-        if let Some(radius) = circle_radius(node, w, h) {
-            return Self::new([w, h], CornerRadii::uniform(radius), 0.0);
+        if is_whole_ellipse(node) && w > 0.0 && h > 0.0 {
+            return Some(Self {
+                rect: [0.0, 0.0, w, h],
+                radii: [w * 0.5; 4],
+                radii_down: [h * 0.5; 4],
+                is_smoothed: false,
+            });
         }
         let is_rect = is_rect_like_kind(node.kind);
         let outline = || Self::new([w, h], node.corner_radii, node.corner_smoothing);
@@ -57,7 +65,7 @@ impl RoundedOutline {
         let outline = RoundedBox {
             rect: [x0, y0, x1 - x0, y1 - y0],
             rx: self.radii,
-            ry: self.radii,
+            ry: self.radii_down,
             smoothing: [0.0; 4],
         };
         let mut pb = PathBuilder::new();
@@ -65,16 +73,23 @@ impl RoundedOutline {
         pb.finish()
     }
 
+    /// The outline that an `ELLIPSE` is recorded with; `None` for a rect with straight sides.
+    pub(super) fn ellipse_path(&self) -> Option<Path> {
+        let [x0, y0, w, h] = self.rect;
+        let halves = ([w * 0.5; 4], [h * 0.5; 4]);
+        let is_ellipse = [x0, y0] == [0.0; 2] && (self.radii, self.radii_down) == halves;
+        is_ellipse.then(|| build_ellipse_path(w, h, None)).flatten()
+    }
+
     /// Whether `path` is this outline, or the fill inset within it under an opaque inside stroke.
     fn fits(&self, path: &PathData) -> bool {
+        let is_path = |own: Path| PathData::from_tiny_skia_path(&own) == *path;
+        // Rounding can put the bounds of an oval beside its rect.
+        if self.ellipse_path().is_some_and(is_path) {
+            return true;
+        }
         if path.bounds == self.rect {
-            let [x0, y0, x1, y1] = self.rect;
-            let is_circle = [x0, y0, x1] == [0.0, 0.0, y1] && self.radii == [x1 * 0.5; 4];
-            let circle = is_circle.then(|| build_circle_path(x1)).flatten();
-            let own = [self.path(), circle].into_iter().flatten();
-            return own
-                .map(|own| PathData::from_tiny_skia_path(&own))
-                .any(|own| own == *path);
+            return self.path().is_some_and(is_path);
         }
         let ([x0, y0, x1, y1], [left, top, right, bottom]) = (self.rect, path.bounds);
         let gaps = [left - x0, top - y0, x1 - right, y1 - bottom];

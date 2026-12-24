@@ -6,7 +6,7 @@ use super::{GridPoint, UNITS_PER_TEXEL};
 /// One unit in the steps that radii count in; every f32 radius of at least `2^-14` texel is exact.
 pub(super) const RADIUS_ONE: i64 = 1 << 30;
 
-/// A quarter circle that touches two sides of a rectangle, made by [`super::RoundedRect::outline`].
+/// A quarter of a circle, or of an ellipse whose axes are parallel to the canvas, that touches two sides of a rectangle, made by [`super::RoundedRect::outline`].
 ///
 /// The sides are on the grid; radius and centre are not. Crossings are f64 from basic operations and a
 /// square root, the same on every platform. A sample exactly on the circle is inside.
@@ -15,7 +15,8 @@ pub(super) const RADIUS_ONE: i64 = 1 << 30;
 pub struct Arc {
     /// Start, the rectangle's corner, end; both ends are the first grid points past the arc.
     pub(super) points: [GridPoint; 3],
-    pub(super) radius: i64,
+    /// Half axes across and down.
+    pub(super) radii: [i64; 2],
     pub(super) is_left: bool,
     pub(super) is_top: bool,
 }
@@ -49,18 +50,22 @@ impl Arc {
     pub(super) fn is_shortened(&self) -> bool {
         let [start, corner, end] = self.points;
         let reach = |axis: usize| (start[axis] + end[axis] - 2 * corner[axis]).abs();
-        i64::from(reach(0).min(reach(1))) * RADIUS_ONE < self.radius
+        [0, 1]
+            .into_iter()
+            .any(|axis| i64::from(reach(axis)) * RADIUS_ONE < self.radii[axis])
     }
 
     /// The smallest whole distance from the upright side that is inside, at a distance from the level side.
     ///
     /// A sample can only be on the circle if the radius is on the grid, and then f64 finds the exact root.
     fn inset(&self, from_level: i64) -> i64 {
-        let radius = self.radius as f64 / RADIUS_ONE as f64;
+        let [across, down] = self.radii.map(|radius| radius as f64 / RADIUS_ONE as f64);
         let level = from_level as f64;
-        if level >= radius {
+        if level >= down {
             return 0;
         }
-        (radius - (level * (2.0 * radius - level)).sqrt()).ceil() as i64
+        // The factor of a circle is exactly 1.
+        let stretch = across / down;
+        (across - (level * (2.0 * down - level)).sqrt() * stretch).ceil() as i64
     }
 }

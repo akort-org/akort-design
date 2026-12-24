@@ -12,7 +12,7 @@ use self::coverage::{
 };
 use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
 use self::paint::{
-    ReadyPaint, fetch_image, gradient_stop_reads, rect_path, resolve_paint, samples_nearest,
+    GRADIENT_READS, ReadyPaint, fetch_image, rect_path, resolve_paint, samples_nearest,
 };
 use self::runs::RunShape;
 use super::device::PooledTexture;
@@ -20,7 +20,7 @@ use super::flatten::{CanvasTransform, FlattenedPath, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST,
-    PAINT_KIND_IMAGE, PaintUniform, blend_mode_id,
+    PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_mode_id,
 };
 use super::replay::path_data;
 use super::replay_effects::Region;
@@ -211,7 +211,7 @@ fn paint_shape(
     })
 }
 
-/// Worst-case reads of a cover of `size`: gradient stop probes, image taps, backdrop and high-winding loads.
+/// Reads of a cover of `size`: gradient table and noise, image taps, backdrop and high-winding loads.
 fn cover_read_cost(
     uniform: &PaintUniform,
     size: [u32; 2],
@@ -226,7 +226,10 @@ fn cover_read_cost(
         // Both triangles of the quad shade its diagonal.
         (width * height).saturating_add(width + height)
     };
-    let gradient_reads = gradient_stop_reads(uniform.stop_count).saturating_mul(fragments);
+    let gradient_reads = match uniform.paint_kind {
+        PAINT_KIND_SOLID | PAINT_KIND_IMAGE => 0,
+        _ => fragments.saturating_mul(GRADIENT_READS),
+    };
     let image_reads = if uniform.paint_kind == PAINT_KIND_IMAGE {
         // Four taps are either the bilinear footprint or the nearest loads of `PAINT_FLAG_MINIFIED`.
         let taps = if uniform.flags & PAINT_FLAG_NEAREST != 0 {
@@ -316,7 +319,7 @@ fn cover_shape(
         bind(session, &pipes.layouts.blend_bg2_bgl, &resources)
     });
     let inputs = CoverInputs {
-        stops: paint.stops.as_ref(),
+        gradient: paint.gradient.as_ref(),
         image: paint.image.as_deref(),
         mask,
         winding: winding.as_ref(),
@@ -700,7 +703,7 @@ impl ImageQuad {
                 ..white_uniform([1; 2])
             },
             canvas_ts: self.canvas_ts,
-            stops: None,
+            gradient: None,
             image: Some(image),
             fit_area: None,
         };

@@ -1,11 +1,6 @@
 // Paint evaluation of paint.wgsl and blend.wgsl; it stands in front of both.
 
 // Byte layouts frozen by `pack.rs`.
-struct Stop {
-    color: vec4<f32>,
-    pos_and_pad: vec4<f32>,
-}
-
 struct PaintUniform {
     color: vec4<f32>,
     paint_ts_row0: vec4<f32>,
@@ -28,14 +23,20 @@ const PAINT_FLAG_NEAREST: u32 = 4u;
 const PAINT_FLAG_REPEAT: u32 = 8u;
 const PAINT_FLAG_IMAGE_FILTERS: u32 = 16u;
 const PAINT_FLAG_MINIFIED: u32 = 64u;
+const PAINT_FLAG_HALF_FLOAT: u32 = 256u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
 const STEP_TO_TEXELS: f32 = 0.00390625;
+
+// `raster/exact/gradient`: t = 1 in 1/256 of a table entry.
+const POSITION_ONE: u32 = 262144u;
+const TABLE_END: u32 = 1023u;
+const DITHER_FACTOR: u32 = 257u;
 const TAU: f32 = 6.2831855;
 const WINDING_RADIX: f32 = 1024.0;
 
 @group(0) @binding(0) var<uniform> u: PaintUniform;
-@group(0) @binding(1) var<storage, read> stops: array<Stop>;
+@group(0) @binding(1) var<storage, read> gradient_table: array<vec2<u32>, 1024>;
 @group(0) @binding(2) var noise_tile: texture_2d<u32>;
 
 @group(1) @binding(0) var img_tex: texture_2d<f32>;
@@ -54,7 +55,7 @@ fn has_flag(flag: u32) -> bool {
     return (u.kind_params.w & flag) != 0u;
 }
 
-// All samples of a pixel evaluate paint at its center, exactly like the CPU rasterizer.
+// All samples of a pixel evaluate an image at its center.
 fn pixel_center(pos: vec2<f32>) -> vec2<f32> {
     return floor(pos) + vec2<f32>(0.5);
 }
@@ -69,7 +70,7 @@ fn premultiply(color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
-// `PaintSpace::at`: a point of the target in gradient space or as unit image UV.
+// `PaintSpace::at`: a point of the target as unit image UV, or in the space of `GradientSpace`.
 fn paint_point(point: vec2<f32>) -> vec2<f32> {
     // Whole numbers, so every target that shows a texel of the canvas gets the same distance.
     let steps = point * TEXEL_TO_STEPS - vec2<f32>(u.paint_ts_row0.w, u.paint_ts_row1.w);
@@ -78,57 +79,39 @@ fn paint_point(point: vec2<f32>) -> vec2<f32> {
     return (products.xz + products.yw) + vec2<f32>(u.paint_ts_row0.z, u.paint_ts_row1.z);
 }
 
-fn is_before_stop(t: f32, stop: u32, upper_tie: bool) -> bool {
-    let pos = stops[stop].pos_and_pad.x;
-    return t < pos || (t == pos && !upper_tie);
+// `floor(2 * POSITION_ONE * t)`.
+fn half_steps(t: f32) -> u32 {
+    return u32(clamp(t, 0.0, 1.0) * 524288.0);
 }
 
-// `upper_tie`: tiny-skia linear/radial take the later hard stop; their t stays unclamped for stops at 0.
-fn sample_stops(raw_t: f32, upper_tie: bool, opacity: f32) -> vec4<f32> {
-    // Angular/diamond clamp like the CPU, which takes the first of several stops at 1 beyond them.
-    let t = select(clamp(raw_t, 0.0, 1.0), raw_t, upper_tie);
-    // `gradient_stop_reads` in replay_draw/paint.rs charges every read of `stops` below.
-    let first = u.kind_params.y;
-    let count = u.kind_params.z;
-    if (count == 0u) {
-        return vec4<f32>(0.0);
+// `root_in_half_steps`: the integer correction hides the last bits of the estimate.
+fn root_in_half_steps(square: f32) -> u32 {
+    if (square >= 1.0) {
+        return 2u * POSITION_ONE;
     }
-    let last = first + count - 1u;
+    if (square < 3.637978807091713e-12) {
+        return 0u;
+    }
+    let bits = bitcast<u32>(square);
+    var inverse = bitcast<f32>(0x5f3759dfu - (bits >> 1u));
+    for (var i = 0u; i < 3u; i++) {
+        inverse = inverse * (1.5 - unfused1(0.5 * square * inverse * inverse));
+    }
+    let estimate = u32(square * inverse * 524288.0);
 
-    var lo = first;
-    var hi = first;
-    var k = 0.0;
-    if (count > 1u && !is_before_stop(t, first, upper_tie)) {
-        if (t >= stops[last].pos_and_pad.x) {
-            lo = last;
-            hi = last;
-        } else {
-            // `t` is never before stop `lo` but before stop `hi`; halving ends within 32 steps.
-            hi = last;
-            while (hi - lo > 1u) {
-                let mid = lo + (hi - lo) / 2u;
-                if (is_before_stop(t, mid, upper_tie)) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let p0 = stops[lo].pos_and_pad.x;
-            let span = stops[hi].pos_and_pad.x - p0;
-            if (span > 1e-6) {
-                k = (t - p0) / span;
-            }
-        }
+    let exponent = bits >> 23u;
+    let mantissa = (bits & 0x7fffffu) | 0x800000u;
+    var scaled = 0u;
+    if (exponent >= 112u) {
+        scaled = mantissa << (exponent - 112u);
+    } else {
+        scaled = mantissa >> (112u - exponent);
     }
-
-    var c0 = stops[lo].color;
-    var c1 = stops[hi].color;
-    if (upper_tie) {
-        c0 = clamp(c0, vec4<f32>(0.0), vec4<f32>(1.0));
-        c1 = clamp(c1, vec4<f32>(0.0), vec4<f32>(1.0));
+    let remainder = bitcast<i32>(scaled - estimate * estimate);
+    if (remainder < 0) {
+        return estimate - 1u;
     }
-    let color = c0 + (c1 - c0) * k;
-    return premultiply(vec4<f32>(color.rgb, color.a * opacity));
+    return estimate + u32(u32(remainder) > 2u * estimate);
 }
 
 // Mirrors Rust `rem_euclid(TAU) / TAU`, which yields 1.0 when a tiny negative angle rounds to TAU.
@@ -141,6 +124,97 @@ fn angular_param(d: vec2<f32>) -> f32 {
         angle = angle + TAU;
     }
     return angle / TAU;
+}
+
+// `GradientSpace::position` at a point of the target.
+fn gradient_position(point: vec2<f32>) -> u32 {
+    let p = paint_point(point);
+    var steps = 0u;
+    switch u.kind_params.x {
+        case PAINT_KIND_LINEAR: {
+            steps = half_steps(p.x);
+        }
+        case PAINT_KIND_RADIAL: {
+            steps = root_in_half_steps(unfused1(p.x * p.x) + unfused1(p.y * p.y));
+        }
+        case PAINT_KIND_ANGULAR: {
+            steps = half_steps(angular_param(p));
+        }
+        default: {
+            steps = half_steps(abs(p.x) + abs(p.y));
+        }
+    }
+    return (steps + 1u) >> 1u;
+}
+
+fn gradient_entry(index: u32) -> vec4<u32> {
+    let entry = gradient_table[index];
+    return vec4<u32>(entry.x & 0xffffu, entry.x >> 16u, entry.y & 0xffffu, entry.y >> 16u);
+}
+
+// `GradientTable::sample`: the filtered colour in 1/65535.
+fn sample_gradient(position: u32) -> vec4<u32> {
+    let shifted = min(position, POSITION_ONE) + 128u;
+    let next = shifted >> 8u;
+    let weight = shifted & 255u;
+    // `GRADIENT_READS` in replay_draw/paint.rs charges these two and the noise.
+    let near = gradient_entry(max(next, 1u) - 1u);
+    let far = gradient_entry(min(next, TABLE_END));
+    let low_from_far = u32(weight >= 128u);
+    let high = (near >> vec4<u32>(8u)) * (255u - weight + low_from_far)
+        + (far >> vec4<u32>(8u)) * (weight - low_from_far);
+    let low = select(near, far, low_from_far == 1u) & vec4<u32>(255u);
+    return ((high + low) * 257u + 128u) >> vec4<u32>(8u);
+}
+
+// `f16(f32(sampled / 65535))` in 1/65536.
+fn half_float(sampled: vec4<u32>) -> vec4<u32> {
+    let is_tie = sampled == vec4<u32>(65455u) | sampled == vec4<u32>(65519u);
+    let value = sampled + vec4<u32>(is_tie);
+    let shift = firstLeadingBit(max(value, vec4<u32>(1024u))) - vec4<u32>(10u);
+    return ((value + ((vec4<u32>(1u) << shift) >> vec4<u32>(1u))) >> shift) << shift;
+}
+
+// `f32(sampled / 65535)`; every product is exact.
+fn unit_quotient(sampled: vec4<u32>) -> vec4<f32> {
+    let first = unfused(vec4<f32>(sampled) * 1.52587890625e-5);
+    let second = unfused(first * 1.52587890625e-5);
+    let third = unfused(second * 1.52587890625e-5);
+    return first + (second + third);
+}
+
+// The bytes of `floor(4096 * |color + (2n - 1) * 257 / 65536|)` for a colour in 1/65536.
+fn dithered_store(color: vec4<u32>, noise: u32) -> vec4<u32> {
+    let dither = noise * DITHER_FACTOR;
+    let steps = vec4<i32>(color + vec4<u32>(dither >> 19u)) - vec4<i32>(i32(DITHER_FACTOR));
+    let rest = u32((dither & 0x7ffffu) != 0u);
+    let below = (vec4<u32>(abs(steps)) - vec4<u32>(rest)) >> vec4<u32>(4u);
+    let above = vec4<u32>(abs(steps)) >> vec4<u32>(4u);
+    let level = min(select(above, below, steps < vec4<i32>(0)), vec4<u32>(4096u));
+    return (level * 255u + vec4<u32>(2047u)) >> vec4<u32>(12u);
+}
+
+// `dithered_texel`; Figma stores every gradient before it blends it.
+fn gradient_paint(pos: vec2<f32>, point: vec2<f32>) -> vec4<u32> {
+    let sampled = sample_gradient(gradient_position(point));
+    let opacity = paint_opacity();
+    let is_half = has_flag(PAINT_FLAG_HALF_FLOAT);
+    let noise = noise_at(noise_tile, canvas_texel(pos));
+    var color = vec4<f32>(0.0);
+    if (is_half) {
+        let half = half_float(sampled);
+        if (opacity >= 1.0) {
+            return select(dithered_store(half, noise.units), vec4<u32>(0u), sampled.a == 0u);
+        }
+        color = vec4<f32>(half) * 1.52587890625e-5;
+    } else {
+        color = unit_quotient(sampled);
+    }
+    color = unfused(color * opacity);
+    if (color.a <= 0.0) {
+        return vec4<u32>(0u);
+    }
+    return store(abs(color + vec4<f32>(noise.offset)));
 }
 
 fn quantize_unorm8(v: vec3<f32>) -> vec3<f32> {
@@ -240,35 +314,19 @@ fn image_paint(center: vec2<f32>) -> vec4<f32> {
     return sample_image(paint_point(center)) * paint_opacity();
 }
 
-fn eval_paint(center: vec2<f32>) -> vec4<f32> {
-    let kind = u.kind_params.x;
-    if (kind == PAINT_KIND_SOLID) {
-        return solid_paint();
-    }
-    if (kind == PAINT_KIND_IMAGE) {
-        return image_paint(center);
-    }
-    let opacity = paint_opacity();
-    let p = paint_point(center);
-    let d = p - vec2<f32>(0.5);
-    var result = vec4<f32>(0.0);
-    switch kind {
-        case PAINT_KIND_LINEAR: {
-            result = sample_stops(p.x, true, opacity);
+// The paint of sample `s` of the fragment at `pos`.
+fn eval_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
+    switch u.kind_params.x {
+        case PAINT_KIND_SOLID: {
+            return solid_paint();
         }
-        case PAINT_KIND_RADIAL: {
-            result = sample_stops(length(d) * 2.0, true, opacity);
-        }
-        case PAINT_KIND_ANGULAR: {
-            result = sample_stops(angular_param(d), false, opacity);
-        }
-        case PAINT_KIND_DIAMOND: {
-            result = sample_stops((abs(d.x) + abs(d.y)) * 2.0, false, opacity);
+        case PAINT_KIND_IMAGE: {
+            return image_paint(pixel_center(pos));
         }
         default: {
+            return target_color(gradient_paint(pos, floor(pos) + sample_offset(s)));
         }
     }
-    return result;
 }
 
 fn load_coverage(pos: vec2<f32>) -> f32 {

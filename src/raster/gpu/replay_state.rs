@@ -24,10 +24,10 @@ use super::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
 use super::pipelines::{GpuPipelines, MSAA_SAMPLES};
 use super::readback::ensure_healthy;
 use super::replay_effects::Region;
+use super::replay_upload::{GradientTables, UploadArenas, new_encoder};
 pub use super::replay_upload::{UPLOAD_CHUNK_BYTES, UploadKind, UploadSlice};
-use super::replay_upload::{UploadArenas, new_encoder};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, CapabilityDiagnostic, Transform2D};
+use crate::ir::{BlendMode, CapabilityDiagnostic, FigmaRounding, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{
     ExpandedStroke, PathData, PathFillRule, StrokeAlignClip, StrokeSpec,
@@ -318,6 +318,7 @@ pub struct GpuReplayInputs<'a> {
     pub viewport_ts: Transform2D,
     pub eff_scale: f32,
     pub target_size: [u32; 2],
+    pub rounding: FigmaRounding,
 }
 
 /// State shared by every replay lane; dropping it without [`Self::finish`] discards the open commands.
@@ -339,6 +340,7 @@ pub struct GpuReplaySession<'a> {
     pub target_size: [u32; 2],
     /// Bytes above which idle textures leave the pool before it gets a new one.
     pub(super) pool_limit: u64,
+    pub(super) rounding: FigmaRounding,
     /// Any allocating method may submit and replace it, so never cache it across calls.
     pub encoder: FrameEncoder,
     pub target_stack: Vec<TargetFrame>,
@@ -346,6 +348,7 @@ pub struct GpuReplaySession<'a> {
     pub(super) retained_host_res: Vec<MemoryReservation>,
     pub(super) retained_images: Vec<Arc<GpuImage>>,
     pub(super) stroke_cache: StrokeCache,
+    pub(super) gradient_tables: GradientTables,
     pub(super) arenas: UploadArenas,
 }
 
@@ -371,11 +374,13 @@ impl<'a> GpuReplaySession<'a> {
             samples_per_px: 1.0,
             target_size: inputs.target_size,
             pool_limit: inputs.vram.limit_bytes(),
+            rounding: inputs.rounding,
             target_stack: Vec::new(),
             retained_buffers: Vec::new(),
             retained_host_res: Vec::new(),
             retained_images: Vec::new(),
             stroke_cache: StrokeCache::default(),
+            gradient_tables: GradientTables::default(),
             arenas: UploadArenas::default(),
         })
     }

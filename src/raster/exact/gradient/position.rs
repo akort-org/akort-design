@@ -3,6 +3,9 @@
 //! A radial position needs a square root, and cards round theirs differently. So the root is only
 //! estimated, with Newton's method, and then corrected by comparing its square with the squared
 //! distance in integers. The result is the exact root rounded down, whatever the estimate's last bits.
+//! Angular positions come from `atan2`, whose last bits still differ between cards.
+
+use std::f32::consts::TAU;
 
 use kurbo::{Affine, Vec2};
 
@@ -18,13 +21,16 @@ const MIN_SQUARE: f32 = 1.0 / (1_u64 << 38) as f32;
 pub enum GradientShape {
     Linear,
     Radial,
+    Angular,
+    Diamond,
 }
 
 /// Maps canvas texels to a gradient, as the constants a shader reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GradientSpace {
     pub shape: GradientShape,
-    /// Linear: `t` is the first coordinate. Radial: its length, measured from the centre in radii.
+    /// Linear: `t` is the first coordinate. The others measure from the centre in radii: radial takes
+    /// the length, diamond the sum of both distances, angular the turn from the first axis.
     pub space: PaintSpace,
 }
 
@@ -38,7 +44,7 @@ impl GradientSpace {
     ) -> Option<Self> {
         let paint = match shape {
             GradientShape::Linear => paint,
-            GradientShape::Radial => paint.then_translate(Vec2::new(-0.5, -0.5)).then_scale(2.0),
+            _ => paint.then_translate(Vec2::new(-0.5, -0.5)).then_scale(2.0),
         };
         let space = NodeBox::snapped(node_to_canvas, node_size).paint_space(paint);
         space.is_finite().then_some(Self { shape, space })
@@ -48,11 +54,18 @@ impl GradientSpace {
     pub fn position(&self, point: [f32; 2]) -> u32 {
         let [x, y] = self.space.at(point);
         let half_steps = match self.shape {
-            GradientShape::Linear => (x.clamp(0.0, 1.0) * (2 * POSITION_ONE) as f32) as u32,
+            GradientShape::Linear => half_steps(x),
             GradientShape::Radial => root_in_half_steps(x * x + y * y),
+            GradientShape::Angular => half_steps(y.atan2(x).rem_euclid(TAU) / TAU),
+            GradientShape::Diamond => half_steps(x.abs() + y.abs()),
         };
         half_steps.div_ceil(2)
     }
+}
+
+/// `floor(2 * POSITION_ONE * t)` with `t` clamped to 0..1.
+fn half_steps(t: f32) -> u32 {
+    (t.clamp(0.0, 1.0) * (2 * POSITION_ONE) as f32) as u32
 }
 
 /// `floor(2 * POSITION_ONE * sqrt(square))`, at most `2 * POSITION_ONE`, without a square root.

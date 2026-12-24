@@ -14,6 +14,8 @@ mod effect_sources;
 #[cfg(feature = "gpu")]
 mod glyph_runs;
 #[cfg(feature = "gpu")]
+mod gradients;
+#[cfg(feature = "gpu")]
 mod harness;
 #[cfg(feature = "gpu")]
 mod opaque_edges;

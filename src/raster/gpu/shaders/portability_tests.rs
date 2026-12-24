@@ -40,11 +40,7 @@ const ALLOWED: [(&str, &str); 6] = [
 /// Offending functions and the lane of the exact colour work that cleans each of them.
 type Debts = &'static [(&'static str, &'static str)];
 
-const GRADIENT: Debts = &[
-    ("sample_stops", "5c"),
-    ("angular_param", "5c"),
-    ("eval_paint", "5c"),
-];
+const GRADIENT: Debts = &[("angular_param", "5c")];
 const IMAGE: Debts = &[
     ("sample_image", "5d"),
     ("apply_image_filters", "5d"),

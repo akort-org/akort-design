@@ -1,4 +1,4 @@
-//! S11: the colour of linear and radial gradients, from the paint's stops to the stored texel.
+//! S11: the colour of gradients, from the paint's stops to the stored texel.
 //!
 //! A paint becomes a table of 1,024 premultiplied colours with two bytes per channel. Figma reads it
 //! with one filtered sample, which NVIDIA cards compute with 8-bit weights; here that is integer
@@ -9,8 +9,8 @@
 //! they use integers and single f32 additions and multiplications. No product may be fused with a
 //! following addition unless it is exact, so a shader wraps the others in `unfused`.
 //!
-//! Angular and diamond gradients are missing because nobody has measured them yet. Paint opacity
-//! below 1 is measured for [`FigmaRounding::Plugin`] only.
+//! Nobody has measured the positions of angular and diamond gradients yet. Paint opacity below 1 is
+//! measured for [`FigmaRounding::Plugin`] only.
 
 mod position;
 
@@ -18,7 +18,7 @@ pub use position::{GradientShape, GradientSpace, POSITION_ONE};
 
 use super::FigmaRounding;
 use super::noise::{DITHER_FACTOR, NOISE_ONE};
-use super::store::store_level;
+use super::store::{store, store_level};
 use crate::ir::ColorRgba;
 
 pub const TABLE_ENTRIES: usize = 1024;
@@ -33,6 +33,9 @@ const STEP: f32 = 1.0 / 65_536.0;
 const DITHER_FRACTION_BITS: u32 = NOISE_ONE.ilog2() - 1;
 const DITHER_FRACTION_ONE: u32 = 1 << DITHER_FRACTION_BITS;
 
+/// The factor from `2n - 1` in units of [`NOISE_ONE`] to a dither offset; exact.
+const DITHER_UNIT: f32 = DITHER_FACTOR as f32 * STEP / NOISE_ONE as f32;
+
 /// Premultiplied 16-bit colours at `i / 1023`, without the paint's opacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GradientTable {
@@ -40,6 +43,16 @@ pub struct GradientTable {
 }
 
 impl GradientTable {
+    /// Length of [`Self::to_storage_bytes`].
+    pub const STORAGE_BYTES: usize = TABLE_ENTRIES * size_of::<[u16; 4]>();
+
+    /// Memory that [`Self::new`] uses for so many stops, the table included.
+    pub const fn build_bytes(stops: usize) -> usize {
+        stops
+            .saturating_mul(size_of::<Stop>())
+            .saturating_add(Self::STORAGE_BYTES)
+    }
+
     /// The table of straight colours at their positions; `None` without stops, which paint nothing.
     pub fn new(stops: impl IntoIterator<Item = (f32, ColorRgba)>) -> Option<Self> {
         let stops = sorted_stops(stops);
@@ -125,11 +138,19 @@ fn filter(near: u32, far: u32, weight: u32) -> u32 {
 
 /// The stored premultiplied texel of a sampled colour; `noise` is `NoiseTile::units_at` its texel.
 pub fn dithered_texel(sampled: [u32; 4], opacity: f32, noise: u32, mode: FigmaRounding) -> [u8; 4] {
+    if mode == FigmaRounding::Export && opacity >= 1.0 {
+        return match sampled {
+            [.., 0] => [0; 4],
+            color => color.map(|channel| store_level(dithered_level(half_float(channel), noise))),
+        };
+    }
     let color = sampled.map(|channel| unit_color(channel, mode) * opacity);
     if color[3] <= 0.0 {
         return [0; 4];
     }
-    color.map(|channel| store_level(dithered_level(channel, noise)))
+    // S9: the sum is rounded to f32, unlike the one above.
+    let offset = dither_offset(noise);
+    color.map(|channel| store((channel + offset).abs()))
 }
 
 fn unit_color(sampled: u32, mode: FigmaRounding) -> f32 {
@@ -137,6 +158,11 @@ fn unit_color(sampled: u32, mode: FigmaRounding) -> f32 {
         FigmaRounding::Export => half_float(sampled) as f32 * STEP,
         FigmaRounding::Plugin => unit_quotient(sampled),
     }
+}
+
+/// `NoiseTile::at` for a texel with this noise.
+fn dither_offset(noise: u32) -> f32 {
+    (2.0 * noise as f32 - NOISE_ONE as f32) * DITHER_UNIT
 }
 
 /// `f16(f32(sampled / 65535))` in 1/65536.
@@ -155,19 +181,14 @@ fn unit_quotient(sampled: u32) -> f32 {
     first + (second + third)
 }
 
-/// `floor(4096 * |color + (2n - 1) * 257 / 65536|)` without rounding the sum.
-fn dithered_level(color: f32, noise: u32) -> u32 {
-    let scaled = color * (1.0 / STEP);
-    let whole = scaled.floor();
-    let rest = (scaled - whole) * DITHER_FRACTION_ONE as f32;
+/// `floor(4096 * |color + (2n - 1) * 257 / 65536|)` for a colour in 1/65536, without rounding.
+fn dithered_level(color: u32, noise: u32) -> u32 {
     let dither = noise * DITHER_FACTOR;
-    let fraction = rest as u32 + dither % DITHER_FRACTION_ONE;
-    let steps = whole as i32 + (dither >> DITHER_FRACTION_BITS) as i32 - DITHER_FACTOR as i32
-        + (fraction >> DITHER_FRACTION_BITS) as i32;
+    let steps = (color + (dither >> DITHER_FRACTION_BITS)).cast_signed() - DITHER_FACTOR as i32;
     if steps >= 0 {
-        return steps as u32 >> 4;
+        return steps.unsigned_abs() >> 4;
     }
-    let is_whole = fraction.is_multiple_of(DITHER_FRACTION_ONE) && rest.floor() == rest;
+    let is_whole = dither.is_multiple_of(DITHER_FRACTION_ONE);
     (steps.unsigned_abs() - u32::from(!is_whole)) >> 4
 }
 

@@ -6,7 +6,9 @@ use tiny_skia::PathBuilder;
 
 use super::tests::{Gpu, MIB, push_rects, rgba};
 use super::*;
-use crate::ir::{BooleanOp, ColorRgba, ImageScaleMode, MaskKind, StrokeCap, StrokeJoin};
+use crate::ir::{
+    BooleanOp, ColorRgba, FigmaRounding, ImageScaleMode, MaskKind, StrokeCap, StrokeJoin,
+};
 use crate::raster::display_list::{
     BooleanExpr, DisplayListBuilder, EffectSource, InlineImage, PackedGradientStop, PaintCmd,
     StopRange,
@@ -109,6 +111,7 @@ fn render(gpu: &mut Gpu, dl: &DisplayList, origin: [i32; 2], size: [u32; 2]) -> 
         viewport_ts: affine([2.0, 0.0, -4003.37, 0.0, 2.0, 1941.83]),
         eff_scale: 2.0,
         target_size: CANVAS,
+        rounding: FigmaRounding::DEFAULT,
     })
     .unwrap();
     let clear = wgpu::Color::TRANSPARENT;

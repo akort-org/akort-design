@@ -223,8 +223,6 @@ pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
         origin: [0; 2],
         opacity: 1.0,
         paint_kind: PAINT_KIND_SOLID,
-        stop_start: 0,
-        stop_count: 0,
         flags: 0,
         image_size: [1.0; 2],
         viewport_size: size.map(|side| side as f32),
@@ -378,7 +376,7 @@ impl<'f> Fan<'f> {
 /// What a cover samples; unused slots are bound to dummies.
 #[derive(Default)]
 pub(super) struct CoverInputs<'i> {
-    pub(super) stops: Option<&'i UploadSlice>,
+    pub(super) gradient: Option<&'i UploadSlice>,
     pub(super) image: Option<&'i GpuImage>,
     pub(super) mask: Option<&'i PooledTexture>,
     pub(super) winding: Option<&'i PooledTexture>,
@@ -400,13 +398,13 @@ impl Cover {
         inputs: CoverInputs<'_>,
     ) -> DesignResult<Self> {
         let (layouts, dummies) = (&session.pipes.layouts, &session.pipes.dummies);
-        let stops = match inputs.stops {
-            Some(stops) => stops.binding(),
+        let gradient = match inputs.gradient {
+            Some(table) => table.binding(),
             None => dummies.dummy_storage.as_entire_binding(),
         };
         let paint = [
             paint_uniform_binding(uniform.buffer.buffer()),
-            stops,
+            gradient,
             session.ctx.noise.binding(),
         ];
         let image = match inputs.image {

@@ -6,7 +6,7 @@ use wgpu::{BindingResource, BufferUsages, Color, RenderPipeline, Texture, Textur
 use super::super::device::GpuContext;
 use super::super::pack::{
     BlurUniform, ByteWriter, CompositeUniform, MorphUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_MASK,
-    PAINT_KIND_SOLID, PaintUniform, PosVertex, Stop, blend_mode_id,
+    PAINT_KIND_SOLID, PaintUniform, PosVertex, blend_mode_id,
 };
 use super::super::pipelines::{
     COLOR_FORMAT, COVERAGE_FORMAT, DEPTH_STENCIL_FORMAT, GpuPipelines, MSAA_SAMPLES,
@@ -17,6 +17,7 @@ use super::*;
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, ImageFilters};
 use crate::limits::RequestMemoryBudget;
+use crate::raster::exact::gradient::GradientTable;
 use crate::raster::exact::paint_space::PaintSpace;
 
 const SIZE: u32 = 16;
@@ -61,8 +62,6 @@ fn paints() -> [PaintUniform; 6] {
         origin: [0; 2],
         opacity: 1.0,
         paint_kind: PAINT_KIND_SOLID,
-        stop_start: 0,
-        stop_count: 0,
         flags,
         image_size: [1.0; 2],
         viewport_size: [SIZE as f32; 2],
@@ -605,21 +604,21 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
     let uniform = |bytes: &[u8]| buffer(&ctx, BufferUsages::UNIFORM, bytes);
     let storage = |bytes: &[u8]| buffer(&ctx, BufferUsages::STORAGE, bytes);
 
-    assert_eq!((PaintUniform::SIZE, Stop::SIZE), (128, 32));
+    assert_eq!(PaintUniform::SIZE, 128);
     let paint = pattern(PaintUniform::SIZE, 1);
-    let stops = pattern(Stop::SIZE * 3, 1000);
-    let (paint_buffer, stops_buffer) = (uniform(&paint), storage(&stops));
+    let table = pattern(GradientTable::STORAGE_BYTES, 1000);
+    let (paint_buffer, table_buffer) = (uniform(&paint), storage(&table));
     let paint_fields = "u.color; u.paint_ts_row0; u.paint_ts_row1; \
          u.paint_params; u.kind_params; u.size_params; u.filters0; u.filters1";
-    let stop_fields = "stops[0].color; stops[0].pos_and_pad; stops[1].color; \
-         stops[1].pos_and_pad; stops[2].color; stops[2].pos_and_pad; \
-         vec4<u32>(arrayLength(&stops), 0u, 0u, 0u)";
+    let table_fields = "vec4<u32>(gradient_table[0], gradient_table[1]); \
+         vec4<u32>(gradient_table[1022], gradient_table[1023])";
     let bytes = probe_abi(&ctx, STENCIL_WGSL, paint_fields, &[&paint_buffer]);
     assert_eq!(bytes, paint);
     for source in [PAINT_WGSL, BLEND_WGSL] {
-        let fields = format!("{paint_fields}; {stop_fields}");
-        let bytes = probe_abi(&ctx, source, &fields, &[&paint_buffer, &stops_buffer]);
-        assert_eq!(bytes, [&paint[..], &stops, &count(3)].concat());
+        let fields = format!("{paint_fields}; {table_fields}");
+        let bytes = probe_abi(&ctx, source, &fields, &[&paint_buffer, &table_buffer]);
+        let (first, last) = (&table[..16], &table[table.len() - 16..]);
+        assert_eq!(bytes, [&paint[..], first, last].concat());
     }
 
     let blur = pattern(BlurUniform::SIZE, 1);

@@ -1,9 +1,9 @@
-//! Normal draws of translucent paints against S2: solids, images, gradients and Booleans, also in slices and in a layer.
+//! Normal draws of translucent paints against S2: solids, images and Booleans, also in slices and in a layer.
 
 use akort_design::ir::{BlendMode, ImageScaleMode, Transform2D};
 use akort_design::raster::display_list::{
-    BooleanExpr, DisplayList, DisplayListBuilder, InlineImage, PackedGradientStop, PaintCmd,
-    PathFillRule, PathId, ResolvedPaint,
+    BooleanExpr, DisplayList, DisplayListBuilder, InlineImage, PaintCmd, PathFillRule, PathId,
+    ResolvedPaint,
 };
 use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, over, store};
 use akort_design::raster::gpu::ForcedSlices;
@@ -385,63 +385,6 @@ fn images_blend_exactly_whatever_their_alpha() {
                 });
                 let what = format!("{sprite:?} as {way} at {opacity}, shift {shift}, {in_layer}");
                 assert_whole_and_sliced(&mut gpu, &what, &dl, view, &expected);
-            }
-        }
-    }
-}
-
-/// The gradient alone gives its stored colours, which must blend like any other source.
-#[test]
-fn gradients_blend_their_stored_colours() {
-    let Some(mut gpu) = Gpu::open("gradients_blend_their_stored_colours") else {
-        return;
-    };
-    // One canvas texel per pixel, whose four samples share one colour.
-    let view = view(SPRITE_SIZE, Canvas::Single);
-    let [width, height] = SPRITE_SIZE.map(|side| side as f32);
-    for alphas in [[255; 3], [255, 90, 0], [140, 140, 20]] {
-        for kind in 0..4 {
-            let gradient = |b: &mut DisplayListBuilder| {
-                let colors = [[255, 25, 0], [0, 204, 255], [250, 255, 77]];
-                let stops = [0.1, 0.45, 0.9].into_iter().zip(colors).zip(alphas);
-                let stops = stops.map(|((position, [r, g, b]), a)| PackedGradientStop {
-                    position,
-                    color: unit([r, g, b, a]),
-                });
-                let stops = b.push_stops(stops.collect()).unwrap();
-                let transform = Transform2D {
-                    m00: 0.9,
-                    m01: 0.3,
-                    ..Transform2D::identity()
-                };
-                let paint = match kind {
-                    0 => ResolvedPaint::LinearGradient { stops, transform },
-                    1 => ResolvedPaint::RadialGradient { stops, transform },
-                    2 => ResolvedPaint::AngularGradient { stops, transform },
-                    _ => ResolvedPaint::DiamondGradient { stops, transform },
-                };
-                let path = rect_path(b, [0.0, 0.0, width, height]);
-                let mut command = painted(path, paint, 1.0);
-                if let PaintCmd::FillPath { node_size, .. } = &mut command {
-                    *node_size = [width, height];
-                }
-                push(b, [command]);
-            };
-            let alone = gpu.premultiplied(&recorded(false, gradient), view);
-            for in_layer in [false, true] {
-                let dl = recorded(in_layer, |b| {
-                    stripes(b);
-                    gradient(b);
-                    gradient(b);
-                });
-                let below = four_passes(view, striped);
-                let expected: Vec<_> = alone
-                    .iter()
-                    .zip(below)
-                    .map(|(&source, below)| over(source, over(source, below)))
-                    .collect();
-                let what = format!("gradient {kind} with {alphas:?}, layer {in_layer}");
-                assert_exact(&what, view, &gpu.premultiplied(&dl, view), &expected);
             }
         }
     }

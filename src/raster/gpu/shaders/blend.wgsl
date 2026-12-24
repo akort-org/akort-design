@@ -18,7 +18,7 @@ fn blend_mode() -> u32 {
 }
 
 fn blend_paint_msaa(pos: vec2<f32>, s: u32) -> vec4<f32> {
-    var src = eval_paint(pixel_center(pos));
+    var src = eval_paint(pos, s);
     if (has_flag(PAINT_FLAG_MASK)) {
         src = src * load_coverage(pos);
     }

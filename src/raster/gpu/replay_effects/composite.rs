@@ -150,8 +150,6 @@ fn image_paint(
         origin: [0; 2],
         opacity,
         paint_kind: PAINT_KIND_IMAGE,
-        stop_start: 0,
-        stop_count: 0,
         flags: PAINT_FLAG_NEAREST | (blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT),
         image_size: to_f32(size),
         viewport_size: to_f32(target),

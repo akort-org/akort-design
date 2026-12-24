@@ -6,7 +6,7 @@ use super::flatten::{
     CanvasTransform, FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
 };
 use super::images::GpuImageCache;
-use super::pack::{ByteWriter, PAINT_KIND_SOLID, PaintUniform, PosVertex, Stop};
+use super::pack::{ByteWriter, PAINT_KIND_SOLID, PaintUniform, PosVertex};
 use super::pipelines::GpuPipelines;
 use super::readback::{
     ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking, wait_for_submission,
@@ -14,10 +14,13 @@ use super::readback::{
 use super::replay_state::*;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CapabilityDiagnostic, ImageFilters, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
+    CapabilityDiagnostic, ColorRgba, FigmaRounding, ImageFilters, StrokeAlign, StrokeCap,
+    StrokeJoin, Transform2D,
 };
 use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::{PathData, PathFillRule, PathVerb, StrokeSpec};
+use crate::raster::display_list::{
+    PackedGradientStop, PathData, PathFillRule, PathVerb, StrokeSpec,
+};
 use crate::raster::exact::paint_space::PaintSpace;
 use crate::traits::AssetLookup;
 
@@ -69,6 +72,7 @@ impl Rig {
             viewport_ts: ts([2.0, 0.0, 3.0, 0.0, 2.0, 4.0]),
             eff_scale: 2.0,
             target_size: SIZE,
+            rounding: FigmaRounding::DEFAULT,
         })
         .unwrap()
     }
@@ -122,8 +126,6 @@ pub(super) fn paint(opacity: f32) -> PaintUniform {
         origin: [0; 2],
         opacity,
         paint_kind: PAINT_KIND_SOLID,
-        stop_start: 0,
-        stop_count: 0,
         flags: 0,
         image_size: [1.0; 2],
         viewport_size: [1.0; 2],
@@ -531,16 +533,13 @@ fn gpu_uploads_are_aligned_share_chunks_and_report_non_finite_values() {
         (256, 256)
     );
 
-    let stop = Stop {
-        color: [1.0; 4],
-        pos: 0.5,
-    };
-    session.upload_stops(&[stop]).unwrap();
-    let stops = session.upload_stops(&[stop; 3]).unwrap();
+    let [_, table] = [0.25, 0.5].map(|position| {
+        let color = ColorRgba::new(1.0, 1.0, 1.0, position);
+        let stops = [PackedGradientStop { position, color }];
+        session.gradient_table(&stops).unwrap().unwrap()
+    });
     let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
-    assert!(stops.offset > 0 && stops.offset.is_multiple_of(alignment));
-    let index = stops.first_element(Stop::SIZE).unwrap();
-    assert_eq!(u64::from(index) * Stop::SIZE as u64, stops.offset);
+    assert!(table.offset > 0 && table.offset.is_multiple_of(alignment));
 
     let large = vec![PosVertex { pos: [0.0; 2] }; 40_000];
     let large = session.upload_vertices(&large).unwrap();

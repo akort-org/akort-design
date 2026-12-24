@@ -1,0 +1,327 @@
+//! Gradients against `raster::exact::gradient` at every sample: shapes, stops, opacity, stacks, rotated nodes and slices.
+
+use akort_design::ir::{BlendMode, FigmaRounding, Transform2D};
+use akort_design::raster::display_list::{
+    DisplayListBuilder, PackedGradientStop, PaintCmd, PathFillRule, ResolvedPaint,
+};
+use akort_design::raster::exact::blend;
+use akort_design::raster::exact::gradient::{
+    GradientShape, GradientSpace, GradientTable, dithered_texel,
+};
+use akort_design::raster::exact::noise::NoiseTile;
+use akort_design::raster::gpu::ForcedSlices;
+use kurbo::Affine;
+
+use super::harness::{Canvas, Gpu, MODES, View, assert_exact, four_passes, list, rect_path, unit};
+
+const SIZE: [u32; 2] = [330, 290];
+const GROUND: [u8; 4] = [250, 240, 230, 255];
+/// Positions of `four_passes` in one output pixel.
+const UNITS: f32 = 32.0;
+
+const OPAQUE: &[(f32, [u8; 4])] = &[
+    (0.1, [255, 25, 0, 255]),
+    (0.45, [0, 204, 255, 255]),
+    (0.9, [250, 255, 77, 255]),
+];
+const HARD: &[(f32, [u8; 4])] = &[
+    (0.0, [30, 60, 200, 255]),
+    (0.4, [30, 200, 60, 255]),
+    (0.4, [220, 10, 90, 255]),
+    (0.7, [220, 10, 90, 255]),
+    (0.7, [0, 0, 0, 255]),
+];
+const FADING: &[(f32, [u8; 4])] = &[
+    (0.0, [255, 255, 255, 0]),
+    (0.6, [40, 90, 255, 140]),
+    (1.0, [9, 3, 1, 255]),
+];
+const DARK: &[(f32, [u8; 4])] = &[(0.0, [0, 0, 0, 0]), (1.0, [255, 200, 3, 4])];
+const LONE: &[(f32, [u8; 4])] = &[(0.3, [90, 200, 17, 199])];
+
+/// One gradient that covers the whole view.
+#[derive(Clone, Copy)]
+struct Ramp {
+    shape: GradientShape,
+    stops: &'static [(f32, [u8; 4])],
+    /// Node-local units to output pixels.
+    node: [f32; 6],
+    size: [f32; 2],
+    paint: [f32; 6],
+    opacity: f32,
+    blend_mode: BlendMode,
+}
+
+const DOWN: [f32; 6] = [0.0, 1.0, 0.0, -1.0, 0.0, 1.0];
+const SKEWED: [f32; 6] = [0.8, 0.35, -0.1, -0.35, 1.1, 0.07];
+
+const PLAIN: Ramp = Ramp {
+    shape: GradientShape::Linear,
+    stops: OPAQUE,
+    node: [1.0, 0.0, 12.0, 0.0, 1.0, 7.0],
+    size: [301.0, 260.0],
+    paint: DOWN,
+    opacity: 1.0,
+    blend_mode: BlendMode::Normal,
+};
+
+fn transform([m00, m01, m02, m10, m11, m12]: [f32; 6]) -> Transform2D {
+    Transform2D {
+        m00,
+        m01,
+        m02,
+        m10,
+        m11,
+        m12,
+    }
+}
+
+fn affine([m00, m01, m02, m10, m11, m12]: [f32; 6]) -> Affine {
+    Affine::new([m00, m10, m01, m11, m02, m12].map(f64::from))
+}
+
+fn view(canvas: Canvas, rounding: FigmaRounding) -> View {
+    View {
+        size: SIZE,
+        canvas,
+        background: Some(unit(GROUND)),
+        rounding,
+    }
+}
+
+impl Ramp {
+    fn record(self, b: &mut DisplayListBuilder) {
+        let stops = self
+            .stops
+            .iter()
+            .map(|&(position, ink)| PackedGradientStop {
+                position,
+                color: unit(ink),
+            });
+        let stops = b.push_stops(stops.collect()).unwrap();
+        let transform_of_paint = transform(self.paint);
+        let path = rect_path(b, [-2000.0, -2000.0, 2000.0, 2000.0]);
+        let command = PaintCmd::FillPath {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            transform: transform(self.node),
+            node_size: self.size,
+            paint: match self.shape {
+                GradientShape::Linear => ResolvedPaint::LinearGradient {
+                    stops,
+                    transform: transform_of_paint,
+                },
+                GradientShape::Radial => ResolvedPaint::RadialGradient {
+                    stops,
+                    transform: transform_of_paint,
+                },
+                GradientShape::Angular => ResolvedPaint::AngularGradient {
+                    stops,
+                    transform: transform_of_paint,
+                },
+                GradientShape::Diamond => ResolvedPaint::DiamondGradient {
+                    stops,
+                    transform: transform_of_paint,
+                },
+            },
+            blend_mode: self.blend_mode,
+            opacity: self.opacity,
+        };
+        b.push_cmd(command).unwrap();
+    }
+
+    fn reference(self, view: View) -> impl Fn([u32; 2]) -> [u8; 4] {
+        let texels = match view.canvas {
+            Canvas::Double => 2.0,
+            Canvas::Single => 1.0,
+        };
+        let node = Affine::scale(texels) * affine(self.node);
+        let space = GradientSpace::new(self.shape, node, self.size, affine(self.paint)).unwrap();
+        let stops = self.stops.iter().map(|&(at, ink)| (at, unit(ink)));
+        let table = GradientTable::new(stops).unwrap();
+        let noise = NoiseTile::get().unwrap();
+        move |at| {
+            let point = at.map(|v| v as f32 / UNITS * texels as f32);
+            let [x, y] = point.map(|v| v as u32);
+            let sampled = table.sample(space.position(point));
+            dithered_texel(sampled, self.opacity, noise.units_at(x, y), view.rounding)
+        }
+    }
+}
+
+fn expected(ramps: &[Ramp], view: View) -> Vec<[u8; 4]> {
+    let sources: Vec<_> = ramps
+        .iter()
+        .map(|ramp| (ramp.blend_mode, ramp.reference(view)))
+        .collect();
+    four_passes(view, |at| {
+        sources.iter().fold(GROUND, |below, (mode, source)| {
+            blend(*mode, source(at), below)
+        })
+    })
+}
+
+fn scenes() -> Vec<(&'static str, Vec<Ramp>)> {
+    let (sin, cos) = 0.61_f32.sin_cos();
+    let radial = Ramp {
+        shape: GradientShape::Radial,
+        ..PLAIN
+    };
+    // Its corners lie between the steps of the snapping grid.
+    let shifted = Ramp {
+        node: [1.0, 0.0, 20.3341, 0.0, 1.0, -7.7137],
+        size: [211.37, 263.19],
+        paint: SKEWED,
+        ..PLAIN
+    };
+    let rotated = Ramp {
+        node: [cos, -sin, 80.3, sin, cos, -40.1],
+        size: [250.0, 190.0],
+        ..PLAIN
+    };
+    let fading = Ramp {
+        stops: FADING,
+        ..shifted
+    };
+    vec![
+        ("linear", vec![PLAIN]),
+        ("radial", vec![radial]),
+        ("shifted", vec![shifted]),
+        (
+            "shifted radial",
+            vec![Ramp {
+                shape: GradientShape::Radial,
+                stops: FADING,
+                ..shifted
+            }],
+        ),
+        ("rotated", vec![rotated]),
+        (
+            "rotated radial",
+            vec![Ramp {
+                shape: GradientShape::Radial,
+                ..rotated
+            }],
+        ),
+        (
+            "hard stops",
+            vec![Ramp {
+                stops: HARD,
+                ..shifted
+            }],
+        ),
+        ("translucent stops", vec![fading]),
+        (
+            "nearly black",
+            vec![Ramp {
+                stops: DARK,
+                ..PLAIN
+            }],
+        ),
+        (
+            "one stop",
+            vec![Ramp {
+                stops: LONE,
+                ..PLAIN
+            }],
+        ),
+        (
+            "ten percent",
+            vec![Ramp {
+                opacity: 0.1,
+                ..shifted
+            }],
+        ),
+        (
+            "translucent stops and paint",
+            vec![Ramp {
+                opacity: 0.37,
+                ..fading
+            }],
+        ),
+        (
+            "diamond",
+            vec![Ramp {
+                shape: GradientShape::Diamond,
+                ..shifted
+            }],
+        ),
+        (
+            "a stack",
+            vec![
+                shifted,
+                fading,
+                Ramp {
+                    opacity: 0.6,
+                    ..radial
+                },
+                Ramp {
+                    stops: FADING,
+                    blend_mode: BlendMode::Multiply,
+                    ..PLAIN
+                },
+                Ramp {
+                    stops: DARK,
+                    ..rotated
+                },
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn gradients_equal_the_reference_on_every_sample() {
+    let Some(mut gpu) = Gpu::open("gradients_equal_the_reference_on_every_sample") else {
+        return;
+    };
+    for (what, ramps) in scenes() {
+        let dl = list(|b| ramps.iter().for_each(|ramp| ramp.record(b)));
+        for (canvas, rounding) in [Canvas::Double, Canvas::Single]
+            .into_iter()
+            .flat_map(|canvas| MODES.map(|mode| (canvas, mode)))
+        {
+            let view = view(canvas, rounding);
+            let expected = expected(&ramps, view);
+            let grids: &[[u32; 2]] = match canvas {
+                Canvas::Double => &[[1, 1], [2, 2]],
+                Canvas::Single => &[[1, 1]],
+            };
+            for &grid in grids {
+                gpu.force_slices(ForcedSlices::Grid(grid));
+                let (actual, found) = gpu.premultiplied_with_diagnostics(&dl, view);
+                let other = found.iter().find(|found| found.code != "GpuTestSlices");
+                assert_eq!(other, None, "{what}");
+                let what = format!("{what}, {canvas:?}, {rounding:?}, slices {grid:?}");
+                assert_exact(&what, view, &actual, &expected);
+            }
+        }
+    }
+}
+
+/// The angle comes from `atan2`, whose last bits belong to the card.
+#[test]
+fn angular_gradients_are_within_one_step_of_the_reference() {
+    let Some(mut gpu) = Gpu::open("angular_gradients_are_within_one_step_of_the_reference") else {
+        return;
+    };
+    let ramp = Ramp {
+        shape: GradientShape::Angular,
+        // Both ends have one colour, so that no sample sits next to a jump.
+        stops: &[
+            (0.0, [255, 25, 0, 255]),
+            (0.5, [0, 204, 255, 200]),
+            (1.0, [255, 25, 0, 255]),
+        ],
+        paint: SKEWED,
+        ..PLAIN
+    };
+    let dl = list(|b| ramp.record(b));
+    for rounding in MODES {
+        let view = view(Canvas::Double, rounding);
+        let actual = gpu.premultiplied(&dl, view);
+        let pairs = actual.iter().zip(expected(&[ramp], view));
+        let channels = pairs.flat_map(|(a, b)| a.iter().copied().zip(b).collect::<Vec<_>>());
+        let worst = channels.map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(worst <= 1, "{rounding:?}: off by {worst}");
+    }
+}

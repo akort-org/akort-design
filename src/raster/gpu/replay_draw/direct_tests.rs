@@ -17,7 +17,7 @@ fn ready(paint_kind: u32, alpha: f32, opacity: f32) -> ReadyPaint {
             ..white_uniform([1; 2])
         },
         canvas_ts: Transform2D::identity().into(),
-        stops: None,
+        gradient: None,
         image: None,
         fit_area: None,
     }

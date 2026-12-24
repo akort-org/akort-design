@@ -91,6 +91,7 @@ impl Rig {
             viewport_ts: Transform2D::identity(),
             eff_scale: 1.0,
             target_size: SIZE,
+            rounding: FigmaRounding::DEFAULT,
         })?;
         session.work = GpuWorkTracker::with_caps(100, cap);
         let (width, height) = (source.width(), source.height());

@@ -1,11 +1,14 @@
 //! Budgeted uploads, submission and memory reclaim of a [`GpuReplaySession`].
 
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use sha2::{Digest as _, Sha256};
+
 use super::device::{BudgetedBuffer, GpuContext};
 use super::images::{GpuImage, GpuImageCache};
-use super::pack::{ByteWriter, PaintUniform, PosVertex, Stop};
+use super::pack::{ByteWriter, PaintUniform, PosVertex};
 use super::pipelines::paint_uniform_stride;
 use super::readback::ensure_healthy;
 #[cfg(not(target_arch = "wasm32"))]
@@ -14,6 +17,8 @@ use super::replay_state::{GpuReplaySession, StrokeCache, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
 use crate::limits::MemoryReservation;
+use crate::raster::display_list::PackedGradientStop;
+use crate::raster::exact::gradient::GradientTable;
 use crate::raster::push_diagnostic_dedup_into;
 
 /// Smallest GPU buffer allocated for uploads; larger uploads get a buffer of their own.
@@ -112,6 +117,19 @@ impl UploadArenas {
     }
 }
 
+/// Uploaded [`GradientTable`]s of one session by the digest of their stops.
+pub(super) type GradientTables = HashMap<[u8; 32], UploadSlice>;
+
+fn stops_digest(stops: &[PackedGradientStop]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for PackedGradientStop { position, color } in stops {
+        for value in [*position, color.r, color.g, color.b, color.a] {
+            digest.update(value.to_le_bytes());
+        }
+    }
+    digest.finalize().into()
+}
+
 /// Everything a submission used or wrote, kept charged until the GPU retires it.
 #[derive(Debug)]
 struct RetiredBatch {
@@ -193,17 +211,30 @@ impl GpuReplaySession<'_> {
         )
     }
 
-    /// Bind `binding` with stop start 0, or `chunk_binding` with `first_element(Stop::SIZE)`.
-    /// Converts each stop while writing it, so nothing but the charged writer grows with their number.
-    pub fn upload_stops<S>(&mut self, stops: &[S]) -> DesignResult<UploadSlice>
-    where
-        S: Copy + Into<Stop>,
-    {
-        let bytes = stops.len().saturating_mul(Stop::SIZE);
+    /// The colour table of `stops`, built and uploaded once per session; `None` without stops.
+    pub(super) fn gradient_table(
+        &mut self,
+        stops: &[PackedGradientStop],
+    ) -> DesignResult<Option<UploadSlice>> {
+        let key = stops_digest(stops);
+        if let Some(table) = self.gradient_tables.get(&key) {
+            return Ok(Some(table.clone()));
+        }
+        let bytes = GradientTable::build_bytes(stops.len());
+        let charge = self.with_reclaim(|s| s.budget.try_reserve(bytes))?;
+        let colors = stops.iter().map(|stop| (stop.position, stop.color));
+        let Some(table) = GradientTable::new(colors) else {
+            return Ok(None);
+        };
         let align = self.default_alignment(UploadKind::Storage);
-        self.upload_records(UploadKind::Storage, align, bytes, |writer| {
-            stops.iter().try_for_each(|&stop| stop.into().write(writer))
-        })
+        let words = table.to_storage_bytes();
+        drop((table, charge));
+        let slice = self.upload_records(UploadKind::Storage, align, words.len(), |writer| {
+            let mut words = words.as_chunks::<4>().0.iter();
+            words.try_for_each(|word| writer.write_u32(u32::from_le_bytes(*word)))
+        })?;
+        self.gradient_tables.insert(key, slice.clone());
+        Ok(Some(slice))
     }
 
     /// Uploads packed records at an offset that is valid for binding them as `kind`.
@@ -221,9 +252,7 @@ impl GpuReplaySession<'_> {
         match kind {
             UploadKind::Vertex => PosVertex::SIZE as u64,
             UploadKind::Uniform => u64::from(limits.min_uniform_buffer_offset_alignment),
-            UploadKind::Storage => {
-                u64::from(limits.min_storage_buffer_offset_alignment).max(Stop::SIZE as u64)
-            }
+            UploadKind::Storage => u64::from(limits.min_storage_buffer_offset_alignment),
         }
     }
 
@@ -412,10 +441,14 @@ impl GpuReplaySession<'_> {
             Err(error) if is_reclaimable(&error) => {}
             result => return result,
         }
-        if self.images.is_empty() && self.stroke_cache.entries.is_empty() {
+        if self.images.is_empty()
+            && self.stroke_cache.entries.is_empty()
+            && self.gradient_tables.is_empty()
+        {
             return Err(original);
         }
         self.stroke_cache = StrokeCache::default();
+        self.gradient_tables = GradientTables::default();
         *self.images = GpuImageCache::new(self.ctx);
         self.settle()?;
         self.pool.trim();

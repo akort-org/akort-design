@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 use std::str::FromStr;
 
-use super::super::store;
+use super::super::noise::NoiseTile;
 use super::*;
 
 const MODES: [FigmaRounding; 2] = [FigmaRounding::Export, FigmaRounding::Plugin];
@@ -149,13 +149,21 @@ fn three_exact_products_give_the_correctly_rounded_quotient() {
     }
 }
 
-/// `min(floor(4096 * |color + (2n - 1) * 257 / 65536|), 4096)` in whole numbers of 2^-80.
-fn rational_level(color: f32, noise: u32) -> u32 {
-    let color = f64::from(color) * 2_f64.powi(80);
-    assert_eq!(color.fract(), 0.0);
+/// `floor(4096 * |sum|)` of a colour and its dither in whole numbers of 2^-80, at most 4096.
+fn rational_level(color: f32, noise: u32, mode: FigmaRounding, opacity: f32) -> u32 {
+    let units = |value: f32| {
+        let scaled = f64::from(value) * 2_f64.powi(80);
+        assert_eq!(scaled.fract(), 0.0);
+        scaled as i128
+    };
     let dither = (2 * i128::from(noise) - i128::from(NOISE_ONE)) * 257;
-    let sum = (color as i128 + (dither << 44)).unsigned_abs();
-    (sum >> 68).min(4096) as u32
+    let sum = if mode == FigmaRounding::Export && opacity == 1.0 {
+        units(color) + (dither << 44)
+    } else {
+        let offset = (dither as f64 / 2_f64.powi(36)) as f32;
+        units((f64::from(color) + f64::from(offset)) as f32)
+    };
+    (sum.unsigned_abs() >> 68).min(4096) as u32
 }
 
 /// The byte nearest to `level / 4096`; an exact half goes down.
@@ -183,7 +191,7 @@ fn dithered_store_equals_the_rational_reference_on_random_inputs() {
             let expected = if color[3] == 0.0 {
                 [0; 4]
             } else {
-                color.map(|channel| stored[rational_level(channel, noise) as usize])
+                color.map(|channel| stored[rational_level(channel, noise, mode, opacity) as usize])
             };
             assert_eq!(texel, expected, "{sampled:?} {opacity} {noise} {mode:?}");
         }
@@ -205,7 +213,7 @@ fn opaque_paint_follows_the_integer_dither_of_the_rule() {
             } else {
                 (-sum - rest) >> 4
             };
-            let found = dithered_level(color as f32 * STEP, noise);
+            let found = dithered_level(color, noise);
             assert_eq!(i64::from(found), level, "{color} {noise}");
         }
     }
@@ -223,5 +231,13 @@ fn transparent_colours_get_no_dither() {
             dithered_texel([65_535; 4], 1.0, 0, mode),
             [store(1.0 - 257.0 / 65_536.0); 4]
         );
+    }
+}
+
+#[test]
+fn dither_offsets_equal_those_of_the_tile() {
+    let tile = NoiseTile::get().unwrap();
+    for (&units, &offset) in tile.units().iter().zip(tile.offsets()) {
+        assert_eq!(dither_offset(units), offset, "{units}");
     }
 }

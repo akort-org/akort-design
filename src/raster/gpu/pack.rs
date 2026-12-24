@@ -3,7 +3,6 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ImageFilters};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::PackedGradientStop;
 use crate::raster::exact::paint_space::PaintSpace;
 
 const VEC4_SIZE: usize = 16;
@@ -25,6 +24,8 @@ pub const PAINT_FLAG_EVEN_ODD: u32 = 32;
 pub const PAINT_FLAG_MINIFIED: u32 = 64;
 /// The backdrop is transparent wherever the draw covers it, and none is bound.
 pub const PAINT_FLAG_BLANK_BACKDROP: u32 = 128;
+/// Export mode: gradient colours pass through a half float.
+pub const PAINT_FLAG_HALF_FLOAT: u32 = 256;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 
@@ -218,37 +219,6 @@ impl PosVertex {
     }
 }
 
-/// Gradient stop with straight (unpremultiplied) RGBA; `pos` is stored in `pos_and_pad.x`.
-///
-/// ```wgsl
-/// struct Stop { color: vec4<f32>, pos_and_pad: vec4<f32> }
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Stop {
-    pub color: [f32; 4],
-    pub pos: f32,
-}
-
-impl Stop {
-    pub const SIZE: usize = 32;
-
-    pub fn write(&self, out: &mut ByteWriter) -> DesignResult<()> {
-        out.reserve(Self::SIZE)?;
-        out.write_vec4_f32(self.color)?;
-        out.write_vec4_f32([self.pos, 0.0, 0.0, 0.0])
-    }
-}
-
-impl From<PackedGradientStop> for Stop {
-    fn from(stop: PackedGradientStop) -> Self {
-        let c = stop.color;
-        Self {
-            color: [c.r, c.g, c.b, c.a],
-            pos: stop.position,
-        }
-    }
-}
-
 /// Per-draw paint parameters.
 ///
 /// ```wgsl
@@ -257,7 +227,7 @@ impl From<PackedGradientStop> for Stop {
 ///     paint_ts_row0: vec4<f32>, // (m00, m01, m02, corner_x), texels from the corner -> gradient space or image UV
 ///     paint_ts_row1: vec4<f32>, // (m10, m11, m12, corner_y), corner in 1/256 target texel
 ///     paint_params: vec4<f32>,  // (opacity, origin_x, origin_y, 0)
-///     kind_params: vec4<u32>,   // (paint_kind, stop_start, stop_count, flags)
+///     kind_params: vec4<u32>,   // (paint_kind, 0, 0, flags)
 ///     size_params: vec4<f32>,   // (image_w, image_h, viewport_w, viewport_h)
 ///     filters0: vec4<f32>,      // (exposure, contrast, saturation, temperature)
 ///     filters1: vec4<f32>,      // (tint, highlights, shadows, 0)
@@ -272,8 +242,6 @@ pub struct PaintUniform {
     pub origin: [i32; 2],
     pub opacity: f32,
     pub paint_kind: u32,
-    pub stop_start: u32,
-    pub stop_count: u32,
     /// `PAINT_FLAG_*` bits, plus `blend_mode_id(..) << PAINT_BLEND_SHIFT`.
     pub flags: u32,
     pub image_size: [f32; 2],
@@ -293,12 +261,7 @@ impl PaintUniform {
         }
         let [origin_x, origin_y] = self.origin.map(|texel| texel as f32);
         out.write_vec4_f32([self.opacity, origin_x, origin_y, 0.0])?;
-        out.write_vec4_u32([
-            self.paint_kind,
-            self.stop_start,
-            self.stop_count,
-            self.flags,
-        ])?;
+        out.write_vec4_u32([self.paint_kind, 0, 0, self.flags])?;
         let [image_w, image_h] = self.image_size;
         let [viewport_w, viewport_h] = self.viewport_size;
         out.write_vec4_f32([image_w, image_h, viewport_w, viewport_h])?;
@@ -439,7 +402,6 @@ pub fn aligned_bytes_per_row(width: u32, bytes_per_pixel: u32) -> DesignResult<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::ColorRgba;
 
     const MIB: usize = 1024 * 1024;
 
@@ -484,27 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn stops_are_tightly_strided() {
-        let stops = [0.25_f32, 0.5, 0.75].map(|position| PackedGradientStop {
-            position,
-            color: ColorRgba {
-                r: position + 1.0,
-                g: position + 2.0,
-                b: position + 3.0,
-                a: position + 4.0,
-            },
-        });
-        let bytes = packed(|out| stops.iter().try_for_each(|s| Stop::from(*s).write(out)));
-        assert_eq!(Stop::SIZE, 32);
-        assert_eq!(bytes.len(), 96);
-        for (i, p) in [0.25_f32, 0.5, 0.75].into_iter().enumerate() {
-            let color = [p + 1.0, p + 2.0, p + 3.0, p + 4.0];
-            assert_eq!(vec4_f32(&bytes, i * 32), color);
-            assert_eq!(vec4_f32(&bytes, i * 32 + 16), [p, 0.0, 0.0, 0.0]);
-        }
-    }
-
-    #[test]
     fn paint_uniform_layout() {
         let flags = PAINT_FLAG_REPEAT | (blend_mode_id(BlendMode::Luminosity) << PAINT_BLEND_SHIFT);
         let uniform = PaintUniform {
@@ -516,8 +457,6 @@ mod tests {
             origin: [-512, 18],
             opacity: 19.0,
             paint_kind: PAINT_KIND_IMAGE,
-            stop_start: 20,
-            stop_count: 21,
             flags,
             image_size: [22.0, 23.0],
             viewport_size: [24.0, 25.0],
@@ -538,7 +477,7 @@ mod tests {
         assert_eq!(vec4_f32(&bytes, 16), [5.0, 6.0, 7.0, -16_777_216.0]);
         assert_eq!(vec4_f32(&bytes, 32), [11.0, 12.0, 13.0, 10.0]);
         assert_eq!(vec4_f32(&bytes, 48), [19.0, -512.0, 18.0, 0.0]);
-        assert_eq!(vec4_u32(&bytes, 64), [5, 20, 21, 0x0012_0008]);
+        assert_eq!(vec4_u32(&bytes, 64), [5, 0, 0, 0x0012_0008]);
         assert_eq!(vec4_f32(&bytes, 80), [22.0, 23.0, 24.0, 25.0]);
         assert_eq!(vec4_f32(&bytes, 96), [26.0, 27.0, 28.0, 29.0]);
         assert_eq!(vec4_f32(&bytes, 112), [30.0, 31.0, 32.0, 0.0]);
@@ -630,11 +569,15 @@ mod tests {
     fn struct_write_is_atomic_when_only_a_prefix_fits() {
         let budget = RequestMemoryBudget::new(40);
         let mut out = ByteWriter::with_capacity(&budget, 16).unwrap();
-        let stop = Stop {
-            color: [1.0; 4],
-            pos: 0.5,
+        let blur = BlurUniform {
+            dir: [1, 0],
+            radius: 1,
+            mode: BLUR_MODE_EXACT,
+            src_size: [1.0; 2],
+            sigma: 1.0,
+            scale: 1.0,
         };
-        assert!(stop.write(&mut out).is_err());
+        assert!(blur.write(&mut out).is_err());
         assert!(out.is_empty());
         assert_eq!(budget.current_bytes(), out.reservation.bytes());
     }

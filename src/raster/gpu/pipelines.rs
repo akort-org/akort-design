@@ -9,10 +9,11 @@ use std::num::NonZeroU64;
 use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
 use super::final_resolve::FinalResolvePipelines;
-use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex, Stop};
+use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex};
 use super::replay_effects::{CanvasPipelines, TentPipelines};
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
+use crate::raster::exact::gradient::GradientTable;
 
 pub const MSAA_SAMPLES: u32 = 4;
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -81,7 +82,7 @@ pub struct GpuBindGroupLayouts {
     pub stencil_bg0_bgl: wgpu::BindGroupLayout,
     /// `(winding_msaa, accum_rg16f)`
     pub stencil_bg1_winding_bgl: wgpu::BindGroupLayout,
-    /// `(PaintUniform @ dynamic offset, stops, noise_tile)`; see [`paint_uniform_binding`].
+    /// `(PaintUniform @ dynamic offset, gradient_table, noise_tile)`; see [`paint_uniform_binding`].
     pub paint_bg0_bgl: wgpu::BindGroupLayout,
     /// `(img_tex, img_sampler, cov_tex, winding_msaa)`
     pub paint_bg1_bgl: wgpu::BindGroupLayout,
@@ -115,7 +116,11 @@ impl GpuBindGroupLayouts {
             stencil_bg1_winding_bgl: layout("stencil_bg1_winding", &[msaa, msaa]),
             paint_bg0_bgl: layout(
                 "paint_bg0",
-                &[paint_uniform, storage_type(Stop::SIZE), uint],
+                &[
+                    paint_uniform,
+                    storage_type(GradientTable::STORAGE_BYTES),
+                    uint,
+                ],
             ),
             paint_bg1_bgl: layout("paint_bg1", &[float, sampler, float, msaa]),
             blend_bg2_bgl: layout("blend_bg2", &[msaa, float]),
@@ -138,7 +143,7 @@ impl GpuBindGroupLayouts {
     }
 }
 
-/// Zero-filled 1x1 textures and a one-element storage buffer for bindings a draw does not read.
+/// Zero-filled 1x1 textures and a storage buffer for bindings a draw does not read.
 #[derive(Debug)]
 pub struct GpuDummies {
     pub dummy_rgba_1x: wgpu::TextureView,
@@ -147,7 +152,7 @@ pub struct GpuDummies {
     pub dummy_msaa_4x_rgba: wgpu::TextureView,
     pub dummy_msaa_4x_r16f: wgpu::TextureView,
     pub dummy_msaa_4x_rg16f: wgpu::TextureView,
-    /// Large enough for one [`Stop`]; stands in for `stops` and `weights`.
+    /// Large enough for a [`GradientTable`]; stands in for `gradient_table` and `weights`.
     pub dummy_storage: wgpu::Buffer,
 }
 
@@ -163,7 +168,7 @@ impl GpuDummies {
             dummy_msaa_4x_rg16f: texture("dummy_msaa_4x_rg16f", WINDING_CARRY_FORMAT, MSAA_SAMPLES),
             dummy_storage: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dummy_storage"),
-                size: Stop::SIZE as u64,
+                size: GradientTable::STORAGE_BYTES as u64,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }),

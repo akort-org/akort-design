@@ -1,4 +1,4 @@
-//! Turns a [`ResolvedPaint`] into the uniform, stops and image a cover needs, with the CPU's skip rules.
+//! Turns a [`ResolvedPaint`] into the uniform, gradient table and image a cover needs, with the CPU's skip rules.
 
 use std::sync::Arc;
 
@@ -8,18 +8,19 @@ use tiny_skia::{PathBuilder, Rect, Transform};
 use super::DrawPaint;
 use super::encode::white_uniform;
 use crate::error::DesignResult;
-use crate::ir::{CapabilityDiagnostic, ImageFilters, ImageScaleMode, Transform2D};
+use crate::ir::{CapabilityDiagnostic, FigmaRounding, ImageFilters, ImageScaleMode, Transform2D};
 use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
+use crate::raster::exact::gradient::{GradientShape, GradientSpace};
 use crate::raster::exact::paint_space::NodeBox;
 use crate::raster::exact::store;
 use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::images::alpha::ImageAlpha;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_NEAREST, PAINT_FLAG_REPEAT,
-    PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL,
-    PAINT_KIND_SOLID, PaintUniform,
+    PAINT_FLAG_HALF_FLOAT, PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_NEAREST,
+    PAINT_FLAG_REPEAT, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR,
+    PAINT_KIND_RADIAL, PAINT_KIND_SOLID, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::transforms::transform2d_to_affine;
@@ -29,7 +30,7 @@ use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 pub(super) struct ReadyPaint {
     pub(super) uniform: PaintUniform,
     pub(super) canvas_ts: CanvasTransform,
-    pub(super) stops: Option<UploadSlice>,
+    pub(super) gradient: Option<UploadSlice>,
     pub(super) image: Option<Arc<GpuImage>>,
     /// Node-local area of a letterboxed image, outside of which nothing is painted.
     pub(super) fit_area: Option<PathData>,
@@ -104,22 +105,26 @@ pub(super) fn resolve_paint(
             ..white_uniform([1; 2])
         },
         canvas_ts: session.canvas_ts(draw.transform)?,
-        stops: None,
+        gradient: None,
         image: None,
         fit_area: None,
     };
-    let (kind, range, transform) = match draw.paint {
+    let (kind, shape, range, transform) = match draw.paint {
         ResolvedPaint::Solid(color) => {
             paint.uniform.color = [color.r, color.g, color.b, color.a];
             return Ok(Some(paint));
         }
-        ResolvedPaint::LinearGradient { stops, transform } => (PAINT_KIND_LINEAR, stops, transform),
-        ResolvedPaint::RadialGradient { stops, transform } => (PAINT_KIND_RADIAL, stops, transform),
+        ResolvedPaint::LinearGradient { stops, transform } => {
+            (PAINT_KIND_LINEAR, GradientShape::Linear, stops, transform)
+        }
+        ResolvedPaint::RadialGradient { stops, transform } => {
+            (PAINT_KIND_RADIAL, GradientShape::Radial, stops, transform)
+        }
         ResolvedPaint::AngularGradient { stops, transform } => {
-            (PAINT_KIND_ANGULAR, stops, transform)
+            (PAINT_KIND_ANGULAR, GradientShape::Angular, stops, transform)
         }
         ResolvedPaint::DiamondGradient { stops, transform } => {
-            (PAINT_KIND_DIAMOND, stops, transform)
+            (PAINT_KIND_DIAMOND, GradientShape::Diamond, stops, transform)
         }
         ResolvedPaint::Image {
             asset_hash,
@@ -160,21 +165,35 @@ pub(super) fn resolve_paint(
         )));
     }
     // tiny-skia turns a single stop into a solid color before it looks at the transform.
-    let inverts = packed.len() > 1 && matches!(kind, PAINT_KIND_LINEAR | PAINT_KIND_RADIAL);
+    let inverts =
+        packed.len() > 1 && matches!(shape, GradientShape::Linear | GradientShape::Radial);
     if packed.is_empty() || (inverts && transform2d_to_skia(*transform).invert().is_none()) {
         return Ok(None);
     }
     if paint.canvas_ts.to_skia().invert().is_none() {
         return Ok(None);
     }
-    let node = NodeBox::snapped(paint.canvas_ts.to_canvas(), draw.node_size);
-    let space = node.paint_space(transform2d_to_affine(*transform));
-    paint.stops = Some(session.upload_stops(packed)?);
+    let (node_to_canvas, paint_ts) = (
+        paint.canvas_ts.to_canvas(),
+        transform2d_to_affine(*transform),
+    );
+    let Some(gradient) = GradientSpace::new(shape, node_to_canvas, draw.node_size, paint_ts) else {
+        let diagnostic = CapabilityDiagnostic {
+            code: "GpuNonFiniteUniform".to_owned(),
+            node_id: None,
+            message: "a gradient whose place is not finite was not drawn".to_owned(),
+        };
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+        return Ok(None);
+    };
+    paint.gradient = session.gradient_table(packed)?;
     paint.uniform.paint_kind = kind;
-    paint.uniform.stop_count = range.len;
     let origin = session.current_frame()?.origin;
-    paint.uniform.space = space.seen_from(origin);
+    paint.uniform.space = gradient.space.seen_from(origin);
     paint.uniform.origin = origin;
+    if session.rounding == FigmaRounding::Export {
+        paint.uniform.flags |= PAINT_FLAG_HALF_FLOAT;
+    }
     Ok(Some(paint))
 }
 
@@ -224,17 +243,8 @@ fn resolve_image(
     Ok(ready)
 }
 
-/// Most storage reads of one WGSL `sample_stops` call: both end tests, a probe per halving of `stop_count - 1`, two positions and two colors; a lone stop needs only the colors.
-pub(super) fn gradient_stop_reads(stop_count: u32) -> u64 {
-    match stop_count {
-        0 => 0,
-        1 => 2,
-        _ => {
-            let probes = u64::from(stop_count - 1).next_power_of_two().ilog2();
-            6 + u64::from(probes)
-        }
-    }
-}
+/// Loads of one WGSL `gradient_paint` call: two table entries and the noise.
+pub(super) const GRADIENT_READS: u64 = 3;
 
 fn report_video_poster(session: &mut GpuReplaySession<'_>, node_id: &str, has_poster: bool) {
     let message = if has_poster {

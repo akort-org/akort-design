@@ -41,11 +41,20 @@ fn exact_t(shape: GradientShape, [u, v]: [f64; 2], paint: Transform2D) -> f64 {
     match shape {
         GradientShape::Linear => x,
         GradientShape::Radial => 2.0 * (x - 0.5).hypot(y - 0.5),
+        GradientShape::Angular => {
+            (y - 0.5).atan2(x - 0.5).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU
+        }
+        GradientShape::Diamond => 2.0 * ((x - 0.5).abs() + (y - 0.5).abs()),
     }
 }
 
 fn assert_follows(node: Transform2D, size: [f32; 2], unit_point: impl Fn([f64; 2]) -> [f64; 2]) {
-    for shape in [GradientShape::Linear, GradientShape::Radial] {
+    for shape in [
+        GradientShape::Linear,
+        GradientShape::Radial,
+        GradientShape::Angular,
+        GradientShape::Diamond,
+    ] {
         for paint in PAINTS {
             let space = space_of(shape, node, size, paint).unwrap();
             for row in (0..320).step_by(7) {
@@ -55,7 +64,13 @@ fn assert_follows(node: Transform2D, size: [f32; 2], unit_point: impl Fn([f64; 2
                         column as f32 + f32::from(dx) / 16.0,
                         row as f32 + f32::from(dy) / 16.0,
                     ];
-                    let t = exact_t(shape, unit_point(point.map(f64::from)), paint);
+                    let unit = unit_point(point.map(f64::from));
+                    // Close to the centre an angle magnifies the rounding of its point.
+                    let radius = exact_t(GradientShape::Radial, unit, paint);
+                    if shape == GradientShape::Angular && radius < 0.1 {
+                        continue;
+                    }
+                    let t = exact_t(shape, unit, paint);
                     let expected = (t.clamp(0.0, 1.0) * f64::from(POSITION_ONE) + 0.5) as u32;
                     let found = space.position(point);
                     assert!(

@@ -15,7 +15,7 @@ use super::blur::add_blurred_delta;
 use super::composite::{composite_image, lerp_into_path, overwrite_region};
 use super::passes::{Region, composite_pass, region_uniform, view_of};
 use crate::error::DesignError;
-use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
+use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
@@ -80,6 +80,7 @@ impl Rig {
             viewport_ts: Transform2D::identity(),
             eff_scale: 1.0,
             target_size: FRAME,
+            rounding: FigmaRounding::DEFAULT,
         })
         .unwrap()
     }

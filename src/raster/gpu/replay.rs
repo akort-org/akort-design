@@ -459,6 +459,7 @@ fn replay_slice(
         viewport_ts: canvas.viewport_ts,
         eff_scale: canvas.eff_scale,
         target_size: canvas.size,
+        rounding: target.rounding,
     };
     let mut session = GpuReplaySession::new(inputs)?;
     session.samples_per_px = factor as f32;

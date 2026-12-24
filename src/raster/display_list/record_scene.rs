@@ -21,7 +21,7 @@ use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
 use super::record_silhouette::record_silhouette;
 use super::record_strokes::{all_subpaths_closed, prepare_node_strokes};
-use super::record_text::record_text_node;
+use super::record_text::{record_text_node, text_outline};
 use super::{
     BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
     RoundedOutline, inset_fill_path_for_opaque_inside_stroke,
@@ -302,7 +302,7 @@ fn mask_frame(
 }
 
 /// Fills the outline of the node, or those of all children of a group; false if there is none.
-fn record_mask_outline(
+pub(super) fn record_mask_outline(
     ctx: &mut RecordContext<'_>,
     occ: &ResolvedOccurrence<'_>,
     parent_world_ts: Transform2D,
@@ -342,7 +342,17 @@ fn record_mask_outline(
             }
         })
     } else {
-        let outline = ShapePath::build(ctx, node, w, h)?.recorded(ctx)?;
+        let outline = if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+            if let Some(node) = stroked_mask(node) {
+                record_text_node(ctx, &occ.occ_id, &occ.source_id, &node, w, h, world_ts)?;
+                return Ok(true);
+            }
+            let outline = text_outline(ctx, (&occ.occ_id, &occ.source_id), node, (w, h))?;
+            let path = outline.map(|path| ctx.push_skia_path(&path)).transpose()?;
+            path.map(|path| (path, PathFillRule::NonZero))
+        } else {
+            ShapePath::build(ctx, node, w, h)?.recorded(ctx)?
+        };
         outline.map(|(path, fill_rule)| PaintCmd::FillPath {
             path,
             fill_rule,

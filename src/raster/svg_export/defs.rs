@@ -878,7 +878,15 @@ mod tests {
             let (alphas, _, codes) = masked_by(mask, Vec::new(), &[(20, 20)]);
             assert_eq!(alphas, [0], "{kind:?}");
             for codes in codes {
-                assert_eq!(codes, [MISSING_MASK_OUTLINE.0, EMPTY_OUTLINE_MASK.0]);
+                let missing = [MISSING_MASK_OUTLINE.0, EMPTY_OUTLINE_MASK.0];
+                assert!(
+                    codes
+                        .iter()
+                        .map(String::as_str)
+                        .skip_while(|c| *c == "TextPathFallback")
+                        .eq(missing),
+                    "{codes:?}"
+                );
             }
         }
     }

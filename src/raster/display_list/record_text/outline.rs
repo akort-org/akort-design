@@ -105,8 +105,10 @@ mod tests {
         AkDesignDocument, BooleanOp, ColorRgba, DecorationRect, GradientStop, NodeId, NodeKind,
         NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Stroke, StrokeAlign, Transform2D,
     };
+    use crate::layout::resolve_occurrence;
     use crate::raster::display_list::record_boolean::record_boolean_expr;
     use crate::raster::display_list::record_boolean::test_support::{node, record_doc, solid};
+    use crate::raster::display_list::record_scene::record_mask_outline;
     use crate::raster::display_list::{BooleanExpr, DisplayList, PaintCmd};
 
     fn record(node: &NodeRecord) -> DisplayList {
@@ -206,5 +208,36 @@ mod tests {
         };
         // Two triangles in the space of the text.
         assert_eq!(list.path(*path).unwrap().points.len(), 6);
+    }
+
+    #[test]
+    fn a_text_masks_with_its_outline_and_the_strokes_that_leave_it() {
+        let text = underlined("ll", 14.0);
+        let mut doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[])]);
+        let view = stored_view("t1");
+        let mut commands = |mask: &NodeRecord| {
+            doc.nodes.insert(NodeId::new("t1"), mask.clone());
+            let list = record_doc(&doc, &view, |ctx| {
+                let (occ, id) = (OccurrenceId::new("t1"), NodeId::new("t1"));
+                let mask = resolve_occurrence(ctx.doc, ctx.resolved, &occ, &id).unwrap();
+                let world = Transform2D::identity();
+                record_mask_outline(ctx, &mask, world, None).map(|found| assert!(found))
+            });
+            assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
+            let tags = list.commands.iter().map(|cmd| match cmd {
+                PaintCmd::FillPath { opacity, .. } => ("fill", *opacity),
+                PaintCmd::StrokePath { opacity, .. } => ("stroke", *opacity),
+                other => panic!("{other:?}"),
+            });
+            tags.collect::<Vec<_>>()
+        };
+        let mut faint = solid(0.5);
+        faint.opacity = 0.25;
+        let mut mask = stroked(Some(faint));
+        mask.strokes[0].paint.opacity = 0.5;
+        let (fill, stroke) = (("fill", 1.0), ("stroke", 1.0));
+        assert_eq!(commands(&mask), [fill, fill, stroke]);
+        mask.strokes[0].align = StrokeAlign::Inside;
+        assert_eq!(commands(&mask), [fill], "all letters at once");
     }
 }

@@ -81,12 +81,9 @@ fn build_boolean_expr(
                 fill_rule: PathFillRule::from_skia(resolve_fill_rule(child_node)),
                 transform: child_ts,
             });
-        } else if !child_node.kind.has_single_outline() && !is_blank_text(child_node) {
-            let message = format!(
-                "this layer has no supported outline and is left out of the Boolean `{}`",
-                node.id.as_str()
-            );
-            ctx.emit_diag("MissingBooleanOperand", child_node.id.as_str(), message)?;
+        } else if lacks_outline(child_node) {
+            let (code, message) = missing_operand(node);
+            ctx.emit_diag(code, child_node.id.as_str(), message)?;
         }
     }
     if operands.is_empty() {
@@ -98,9 +95,20 @@ fn build_boolean_expr(
     }))
 }
 
-fn is_blank_text(node: &NodeRecord) -> bool {
+/// Whether a layer that gives no path shows something all the same.
+pub(crate) fn lacks_outline(node: &NodeRecord) -> bool {
     let text = node.text.as_ref();
-    text.is_some_and(|text| text.content.trim().is_empty())
+    let is_blank_text = text.is_some_and(|text| text.content.trim().is_empty());
+    !node.kind.has_single_outline() && !is_blank_text
+}
+
+/// The code and the message for an operand of `boolean` that has no path; the SVG export emits them too.
+pub(crate) fn missing_operand(boolean: &NodeRecord) -> (&'static str, String) {
+    let message = format!(
+        "this layer has no supported outline and is left out of the Boolean `{}`",
+        boolean.id.as_str()
+    );
+    ("MissingBooleanOperand", message)
 }
 
 fn operand_path(

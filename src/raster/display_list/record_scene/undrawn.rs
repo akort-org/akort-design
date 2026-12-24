@@ -29,6 +29,20 @@ fn lacks_outline(node: &NodeRecord, effect: &Effect) -> bool {
         }
 }
 
+/// The code of each stroke that shows but that `what` is drawn without, and a message.
+pub(crate) fn undrawn_strokes(
+    node: &NodeRecord,
+    what: &str,
+) -> impl Iterator<Item = (&'static str, String)> {
+    let is_drawn = |weight: f32| weight.is_finite() && weight > 0.0;
+    let strokes = node.strokes.iter().enumerate();
+    let shown = strokes.filter(move |(_, s)| is_visible_paint(&s.paint) && is_drawn(s.weight));
+    shown.map(move |(at, _)| {
+        let message = format!("stroke {} of this {what} is not drawn", at + 1);
+        ("UndrawnStroke", message)
+    })
+}
+
 pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<()> {
     let id = node.id.as_str();
     let what = match node.kind {
@@ -36,15 +50,9 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
         NodeKind::Icon => "icon",
         _ => return Ok(()),
     };
-    let is_drawn = |weight: f32| weight.is_finite() && weight > 0.0;
-    let strokes = match node.kind {
-        NodeKind::Icon => node.strokes.as_slice(),
-        _ => &[],
-    };
-    for (at, stroke) in strokes.iter().enumerate() {
-        if is_visible_paint(&stroke.paint) && is_drawn(stroke.weight) {
-            let message = format!("stroke {} of this {what} is not drawn", at + 1);
-            ctx.emit_diag("UndrawnStroke", id, message)?;
+    if node.kind == NodeKind::Icon {
+        for (code, message) in undrawn_strokes(node, what) {
+            ctx.emit_diag(code, id, message)?;
         }
     }
     for (at, effect) in node.effects.iter().enumerate() {

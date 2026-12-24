@@ -52,6 +52,7 @@ pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
 pub(super) use underlay::record_underlay;
 use undrawn::report_undrawn;
+pub(crate) use undrawn::undrawn_strokes;
 
 /// Reported by the SVG export, which cuts with the outline alone.
 pub(crate) const STROKED_MASK_IGNORED: (&str, &str) = (

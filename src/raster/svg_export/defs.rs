@@ -9,6 +9,7 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::limits::MAX_AST_DEPTH;
+use crate::raster::display_list::record_boolean::{lacks_outline, missing_operand};
 use crate::raster::display_list::record_scene::{
     EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK, STROKED_MASK_IGNORED,
     effective_mask_kind, stroked_mask,
@@ -133,11 +134,34 @@ impl<'a> SvgExportContext<'a> {
     }
 
     fn note_mask_outline(&mut self, (code, message): (&str, &str), node: &NodeRecord) {
+        self.report(code, message.to_owned(), node);
+    }
+
+    pub(super) fn report(&mut self, code: &str, message: String, node: &NodeRecord) {
         self.push_diagnostic_dedup(CapabilityDiagnostic {
             code: code.to_owned(),
             node_id: Some(node.id.as_str().to_owned()),
-            message: message.to_owned(),
+            message,
         });
+    }
+
+    /// Reports the operands of a Boolean, and of those within it, that have no path.
+    pub(super) fn report_missing_operands(&mut self, occ: &ResolvedOccurrence<'_>, depth: usize) {
+        if depth > MAX_AST_DEPTH {
+            return;
+        }
+        for (child_occ, child_src) in &occ.children {
+            let child = resolve_occurrence(self.doc, self.resolved, child_occ, child_src);
+            let Some(child) = child.filter(|c| c.node.visible && c.node.opacity > 0.0) else {
+                continue;
+            };
+            if child.node.kind == NodeKind::BooleanOperation {
+                self.report_missing_operands(&child, depth + 1);
+            } else if lacks_outline(&child.node) {
+                let (code, message) = missing_operand(&occ.node);
+                self.report(code, message, &child.node);
+            }
+        }
     }
 
     /// Fills the outline of the node, or those of all children of a group; false if there is none.
@@ -165,6 +189,9 @@ impl<'a> SvgExportContext<'a> {
             None,
         );
         if node.kind != NodeKind::Group {
+            if node.kind == NodeKind::BooleanOperation {
+                self.report_missing_operands(occ, 0);
+            }
             let has_outline = self.emit_boolean_operand_in_color(
                 occ,
                 (x, y),
@@ -744,7 +771,7 @@ mod tests {
     use super::super::{EmptyAssets, export_svg_with_budget};
     use super::*;
     use crate::ir::{
-        AkDesignDocument, BlendMode, ColorRgba, CornerRadii, Paint, PaintKind, ResolvedView,
+        AkDesignDocument, BlendMode, ColorRgba, CornerRadii, Paint, PaintKind, ResolvedView, Stroke,
     };
     use crate::limits::RequestMemoryBudget;
     use crate::raster::{RasterOptions, Rasterizer, RenderBackend};
@@ -772,15 +799,7 @@ mod tests {
     ) -> (Vec<u8>, String, [Vec<String>; 2]) {
         (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Vector));
         let mut content = node("red", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
-        content.fills = vec![Paint {
-            visible: true,
-            opacity: 1.0,
-            blend_mode: BlendMode::Normal,
-            kind: PaintKind::Solid {
-                color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
-                token_ref: None,
-            },
-        }];
+        content.fills = vec![red()];
         let size = [0.0, 0.0, 40.0, 40.0];
         let root = node("root", NodeKind::Frame, size, &["mask", "red"]);
         let nodes = [root, mask, content].into_iter().chain(outlines);
@@ -809,6 +828,18 @@ mod tests {
         let codes = [png.diagnostics, svg.diagnostics]
             .map(|diags| diags.into_iter().map(|d| d.code).collect());
         (alphas, svg.svg, codes)
+    }
+
+    fn red() -> Paint {
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+                token_ref: None,
+            },
+        }
     }
 
     #[test]
@@ -869,6 +900,51 @@ mod tests {
         let shown = points.map(|(x, y)| pixmap.pixels()[y * 40 + x].alpha() > 127);
         assert_eq!(shown, [true, true, true, false, false, false], "{svg}");
         assert_eq!(codes, [Vec::<String>::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn what_the_svg_leaves_out_of_texts_and_booleans_is_reported() {
+        let size = [0.0, 0.0, 40.0, 40.0];
+        let mut text = node("text", NodeKind::Text, size, &[]);
+        let mut boolean = node("bool", NodeKind::BooleanOperation, size, &["text", "outer"]);
+        boolean.boolean_op = Some(BooleanOp::Union);
+        let outer = node("outer", NodeKind::Ellipse, size, &[]);
+        let (_, _, [_, codes]) = masked_by(
+            node("mask", NodeKind::Group, size, &["bool"]),
+            vec![boolean, text.clone(), outer],
+            &[],
+        );
+        assert_eq!(codes, ["MissingBooleanOperand"]);
+
+        text.strokes = vec![Stroke {
+            paint: red(),
+            weight: 2.0,
+            ..Stroke::default()
+        }];
+        let root = node("root", NodeKind::Frame, size, &["text"]);
+        let doc = AkDesignDocument {
+            nodes: [root, text].map(|n| (n.id.clone(), n)).into(),
+            ..AkDesignDocument::default()
+        };
+        let svg = export_svg_with_budget(
+            &doc,
+            &NodeId::new("root"),
+            &ResolvedView::default(),
+            &EmptyAssets,
+            &CosmicTextShaper::new(),
+            &LucideIconResolver::new(),
+            &RequestMemoryBudget::default(),
+        )
+        .unwrap();
+        let found = svg
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.node_id.as_deref()));
+        assert!(
+            found.eq([("UndrawnStroke", Some("text"))]),
+            "{:?}",
+            svg.diagnostics
+        );
     }
 
     #[test]

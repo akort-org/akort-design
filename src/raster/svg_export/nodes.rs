@@ -11,6 +11,7 @@ use crate::layout::{
     ResolvedOccurrence, build_local_transform2d, compose_transform2d, resolve_occurrence,
     transform_point_2d,
 };
+use crate::raster::display_list::record_scene::undrawn_strokes;
 use crate::raster::{
     build_vector_path, is_active_sibling_mask, is_identity_transform2d, path_to_svg_d,
     resolve_fill_rule, resolve_occurrence_box,
@@ -201,6 +202,14 @@ impl<'a> SvgExportContext<'a> {
         write_tag(out, "g", &g_attrs, false)?;
         out.push('\n')?;
 
+        let what = match node.kind {
+            NodeKind::Text | NodeKind::TextPath => Some("text in an SVG"),
+            NodeKind::Icon => Some("icon"),
+            _ => None,
+        };
+        for (code, message) in what.iter().flat_map(|what| undrawn_strokes(node, what)) {
+            self.report(code, message, node);
+        }
         match node.kind {
             NodeKind::Text | NodeKind::TextPath => {
                 if node.kind == NodeKind::TextPath {
@@ -384,6 +393,7 @@ impl<'a> SvgExportContext<'a> {
         w: f32,
         h: f32,
     ) -> DesignResult<Option<BooleanRenderSource>> {
+        self.report_missing_operands(occ, 0);
         if let Some((final_mask, bounds)) =
             self.register_boolean_mask(occ, abs_origin, parent_world_ts, crop_shift, w, h, 0)?
         {

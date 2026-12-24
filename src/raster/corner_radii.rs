@@ -63,6 +63,13 @@ pub(crate) fn fit_smoothing(
     })
 }
 
+/// Whether a corner has room for its smoothing; the offset of such a corner is not one of the same form.
+pub(crate) fn stays_smooth([w, h]: [f32; 2], radii: CornerRadii, smoothing: f32) -> bool {
+    let radii = radii_arr(clamp_corner_radii(w, h, radii));
+    let fitted = fit_smoothing([w, h], radii, radii, [smoothing; 4]);
+    fitted.iter().any(|&s| s > 0.0)
+}
+
 /// Which point a closed outline starts at; both run clockwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutlineStart {

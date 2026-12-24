@@ -284,6 +284,40 @@ fn mixed_corner_radii_do_not() {
 }
 
 #[test]
+fn smooth_corners_do_not_unless_they_have_no_room() {
+    let mut root = shadowed(NodeKind::Rectangle, &[]);
+    root.corner_radii = CornerRadii::uniform(8.0);
+    root.corner_smoothing = 0.6;
+    assert_raster(vec![root.clone()], SPREAD);
+    root.effects = vec![effect(EffectKind::LayerBlur { radius: 6.0 })];
+    let list = record(vec![root.clone()]);
+    assert_eq!((forms(&list).len(), gaussians(&list)), (0, 1));
+
+    // Arcs that fill the short side and square corners are drawn as without smoothing.
+    root.effects = shadowed(NodeKind::Rectangle, &[]).effects;
+    root.corner_radii = CornerRadii::uniform(15.0);
+    assert_closed(vec![root.clone()], SPREAD, 15.0);
+    root.corner_radii = CornerRadii::default();
+    assert_closed(vec![root], SPREAD, 0.0);
+}
+
+#[test]
+fn a_stroke_that_leaves_the_fill_does_not() {
+    for align in [StrokeAlign::Center, StrokeAlign::Outside] {
+        let mut rect = shadowed(NodeKind::Rectangle, &[]);
+        rect.strokes = vec![stroke(align)];
+        let mut frame = shadowed(NodeKind::Frame, &["a"]);
+        (frame.strokes, frame.clips_content) = (rect.strokes.clone(), true);
+        for mut root in [rect, frame] {
+            let inside = child([1.0, 2.0, 10.0, 12.0]);
+            assert_raster(vec![root.clone(), inside.clone()], SPREAD);
+            root.strokes[0].paint.visible = false;
+            assert_closed(vec![root, inside], SPREAD, 0.0);
+        }
+    }
+}
+
+#[test]
 fn unblurred_and_blended_shadows_keep_their_path() {
     let mut root = shadowed(NodeKind::Rectangle, &[]);
     root.effects = vec![drop_shadow(0.0, SPREAD), inner_shadow(0.0, SPREAD)];

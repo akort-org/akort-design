@@ -5,7 +5,7 @@ use tiny_skia::{Path, PathBuilder, Rect};
 use crate::ir::{CornerRadii, StrokeAlign, StrokeJoin, StrokeWeights};
 use crate::raster::corner_radii::{
     MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, corner_fit_factors, fit_smoothing,
-    radii_arr,
+    radii_arr, stays_smooth,
 };
 use crate::raster::display_list::{PathFillRule, StrokeSpec};
 
@@ -87,13 +87,6 @@ impl SolidRing {
 pub(super) fn is_round([w, h]: [f32; 2], radii: CornerRadii) -> bool {
     let radii = radii_arr(clamp_corner_radii(w, h, radii));
     radii.iter().any(|&r| r > MIN_RADIUS)
-}
-
-/// Whether a corner has room for its smoothing; the offset of such a corner is not one of the same form.
-pub(super) fn stays_smooth([w, h]: [f32; 2], radii: CornerRadii, smoothing: f32) -> bool {
-    let radii = radii_arr(clamp_corner_radii(w, h, radii));
-    let fitted = fit_smoothing([w, h], radii, radii, [smoothing; 4]);
-    fitted.iter().any(|&s| s > 0.0)
 }
 
 pub(super) fn build_per_side_stroke_path(

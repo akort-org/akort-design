@@ -2,9 +2,10 @@
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D,
+    BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Stroke,
+    StrokeAlign, Transform2D,
 };
-use crate::raster::corner_radii::{clamp_corner_radii, radii_arr};
+use crate::raster::corner_radii::{clamp_corner_radii, radii_arr, stays_smooth};
 
 use super::super::record_ctx::RecordContext;
 use super::super::{EffectSource, PaintCmd, PathFillRule, PathId};
@@ -105,9 +106,17 @@ pub(super) fn closed_form_rect(
     {
         return None;
     }
+    // Open: no golden shows the shadow of a smooth corner, and the formula knows only arcs.
+    if stays_smooth([w, h], node.corner_radii, node.corner_smoothing) {
+        return None;
+    }
+    // Open: no golden shows a shadow under a stroke that leaves the fill (sds 9762:1184 has one, but is never drawn).
+    if visible_strokes(node).any(|stroke| stroke.align != StrokeAlign::Inside) {
+        return None;
+    }
     let radius = equal_radius(node, w, h)?;
     if is_unclipped_frame(node) {
-        let is_plain = radius == 0.0 && !has_visible_stroke(node);
+        let is_plain = radius == 0.0 && visible_strokes(node).next().is_none();
         match content {
             Content::NoneShown => {}
             Content::WithinOutline if is_plain => {}
@@ -176,10 +185,10 @@ fn paints_its_outline(node: &NodeRecord) -> bool {
     fills.any(|fill| is_visible_paint(fill) && is_drawn(fill))
 }
 
-fn has_visible_stroke(node: &NodeRecord) -> bool {
+fn visible_strokes(node: &NodeRecord) -> impl Iterator<Item = &Stroke> {
     let sides = node.stroke_weights.as_ref();
     let sides = sides.map(|s| [s.top, s.right, s.bottom, s.left]);
-    node.strokes.iter().any(|stroke| {
+    node.strokes.iter().filter(move |stroke| {
         let weights = sides.unwrap_or([stroke.weight; 4]);
         is_visible_paint(&stroke.paint) && weights.iter().any(|w| *w > 0.0)
     })
@@ -207,7 +216,8 @@ pub(super) fn blurred_rect(
         return Ok(None);
     }
     let has_one_effect = node.effects.iter().filter(|e| e.visible).count() == 1;
-    if !has_one_effect || has_visible_stroke(node) || content != Content::NoneShown {
+    let has_stroke = visible_strokes(node).next().is_some();
+    if !has_one_effect || has_stroke || content != Content::NoneShown {
         return Ok(None);
     }
     let blur = ShadowShape {

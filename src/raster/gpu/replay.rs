@@ -292,6 +292,7 @@ impl ListReplay<'_, '_, '_> {
                 let group = MaskGroup {
                     kind: *kind,
                     vector_mask: *vector_mask,
+                    bounds_hint: self.frames.bounds.get(idx),
                     needed,
                 };
                 replay_effects::push_mask_group(session, draw, layers, dl, group)?;

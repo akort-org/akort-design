@@ -3,7 +3,7 @@
 use super::super::device::PoolTextureFormat;
 use super::super::layer_bounds::LayerBounds;
 use super::super::pipelines::MSAA_SAMPLES;
-use super::super::replay_effects::blur_reach;
+use super::super::replay_effects::{MASK_GROUP_PAD, blur_reach};
 use super::super::replay_state::FrameArea;
 use super::canvas::{Blur, Canvas, clip_box, overlap, texels};
 use crate::error::DesignResult;
@@ -361,9 +361,12 @@ impl Frames {
                     let clip = clip_box(dl, canvas, mask);
                     frame.scissors.push(overlap(frame.visible(), clip));
                 }
+                let bounds = self.bounds.get(command);
+                let region =
+                    bounds.map_or(whole, |hint| canvas.touched(identity, hint, MASK_GROUP_PAD));
                 OpenFrame {
                     masked_by_clip,
-                    ..OpenFrame::over(whole)
+                    ..OpenFrame::over(region)
                 }
             }
             _ => {

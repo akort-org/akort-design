@@ -275,6 +275,9 @@ mod pass {
             fill(PathId(1)),
             PaintCmd::PopMaskGroup,
         ];
+        // The group itself needs no more than its source and its content.
+        let own = derive_at(&scene(masked.clone()), IDENTITY, 1.0).get(0);
+        assert_near(own, [10.0, 10.0, 110.0, 60.0]);
         let bounds = around(masked, IDENTITY, 1.0);
         assert_near(bounds, [10.0, 10.0, 110.0, 60.0]);
     }

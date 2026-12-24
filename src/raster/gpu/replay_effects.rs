@@ -39,6 +39,8 @@ use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
 use crate::raster::effects::clamp_effect_sigma;
 
+/// Pixels that the frame of a mask group keeps around its source and content.
+pub(super) const MASK_GROUP_PAD: u32 = 2;
 const RGBA8: PoolTextureFormat = PoolTextureFormat::Rgba8Unorm;
 
 /// One open layer; every layer draws into a frame of its own.
@@ -55,7 +57,11 @@ enum Layer {
         sigma: f32,
     },
     /// Alpha or luminance source, drawn until `BeginMaskContent`.
-    MaskSource(MaskKind),
+    MaskSource {
+        kind: MaskKind,
+        /// Of the group, in pixels of the frame below, if nothing cropped it.
+        whole: Region,
+    },
     /// Vector mask, already the parent's innermost clip but still waiting for `BeginMaskContent`.
     VectorMask,
     /// Masked content; without `mask` the parent's innermost clip is the mask.
@@ -160,6 +166,8 @@ pub struct PassThroughLayer {
 pub struct MaskGroup {
     pub kind: MaskKind,
     pub vector_mask: Option<(PathId, PathFillRule, Transform2D)>,
+    /// Of source and content, in scene units; `None` keeps the whole frame below.
+    pub bounds_hint: Option<[f32; 4]>,
     /// As in [`IsolatedLayer`].
     pub needed: Option<FrameArea>,
 }
@@ -385,21 +393,22 @@ pub fn push_mask_group(
     dl: &DisplayList,
     group: MaskGroup,
 ) -> DesignResult<()> {
+    let whole = layer_region(session, group.bounds_hint, MASK_GROUP_PAD)?;
+    let whole = whole.unwrap_or(Region::full([1; 2]));
+    let region = needed_region(session, whole, group.needed)?;
     let layer = match (group.kind, group.vector_mask) {
         (MaskKind::Vector, mask) => {
             // Without a path every sample is rejected, like by the CPU's blank mask.
             draw.push_clip(session, dl, mask, false)?;
             Layer::VectorMask
         }
-        (kind, None) => Layer::MaskSource(kind),
+        (kind, None) => Layer::MaskSource { kind, whole },
         (kind, Some(_)) => {
             return Err(internal(format!(
                 "PushMaskGroup carries a vector mask for a {kind:?} mask"
             )));
         }
     };
-    let whole = session.current_frame()?.whole;
-    let region = needed_region(session, whole, group.needed)?;
     push_cropped_frame(session, region, whole)?;
     layers.open.push(layer);
     Ok(())
@@ -413,10 +422,9 @@ pub fn begin_mask_content(
     let command = "BeginMaskContent";
     let mask = match layers.close(session, command)? {
         Layer::VectorMask => None,
-        Layer::MaskSource(kind) => {
+        Layer::MaskSource { kind, whole } => {
             let source = pop_layer_samples(session)?;
             let mask = extract_mask(session, source, kind)?;
-            let whole = session.current_frame()?.whole;
             push_cropped_frame(session, mask.region, whole)?;
             Some(mask)
         }

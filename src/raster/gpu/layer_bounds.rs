@@ -1,4 +1,4 @@
-//! Scene bounds of everything that an isolated layer without a `bounds_hint` touches, to which its frame may be cropped.
+//! Scene bounds of everything that a mask group or an isolated layer without a `bounds_hint` touches, to which its frame may be cropped.
 
 use std::f64::consts::SQRT_2;
 
@@ -358,7 +358,11 @@ impl<'d> Scene<'d> {
                     stack.push(layer);
                     continue;
                 }
-                PaintCmd::PopMaskGroup => close(stack, LayerKind::MaskContent)?.inside,
+                PaintCmd::PopMaskGroup => {
+                    let layer = close(stack, LayerKind::MaskContent)?;
+                    entries.get_mut(layer.entry)?.bounds = layer.inside.hint();
+                    layer.inside
+                }
                 PaintCmd::FillPath {
                     path, transform, ..
                 } => self.path(*path, transform),

@@ -17,7 +17,7 @@ use super::super::shaders::CANVAS_WGSL;
 use super::blur::run_exact_or_pyramid_blur;
 use super::passes::{
     Region, begin_cleared_pass, bind_group, composite_groups, composite_pass, covers_cost,
-    duplicate, layer_over, region_uniform, upload_uniform, view_of,
+    duplicate, layer_over, region_uniform, size_of_texture, upload_uniform, view_of,
 };
 use super::{LayerStack, RGBA8, pop_layer_samples, push_layer_frame};
 use crate::error::DesignResult;
@@ -205,6 +205,21 @@ pub(super) fn canvas_area(
     Ok(area)
 }
 
+/// S2 of a layer over what lies below it, two sets of cells of the same size.
+pub(super) fn layer_over_cells(
+    session: &mut GpuReplaySession<'_>,
+    layer: &PooledTexture,
+    below: &PooledTexture,
+) -> DesignResult<PooledTexture> {
+    let size = size_of_texture(below);
+    samples_over(
+        session,
+        (&view_of(layer), [0; 2]),
+        &Ground::Samples(below.clone()),
+        size,
+    )
+}
+
 /// S2 of the samples that the open frame `index` has in `region` of the current one over the canvas below it.
 fn frame_over(
     session: &mut GpuReplaySession<'_>,
@@ -212,7 +227,7 @@ fn frame_over(
     below: &Ground,
     region: Region,
 ) -> DesignResult<PooledTexture> {
-    let (pipes, size) = (session.pipes, region.size());
+    let size = region.size();
     let inner = session.current_frame()?.origin;
     let frame = session.target_stack.get(index);
     let frame = frame.ok_or_else(|| internal("a frame of the canvas is closed"))?;
@@ -226,6 +241,17 @@ fn frame_over(
         return Err(internal("a layer lies outside of the frame below it"));
     }
     let above = frame.samples().clone();
+    samples_over(session, (&above, shift), below, size)
+}
+
+/// `size` samples of `above` from the texel `shift` on over `below`.
+fn samples_over(
+    session: &mut GpuReplaySession<'_>,
+    (above, shift): (&wgpu::TextureView, [i32; 2]),
+    below: &Ground,
+    size: [u32; 2],
+) -> DesignResult<PooledTexture> {
+    let pipes = session.pipes;
     let (flat, has_canvas, samples) = match below {
         Ground::Flat(bytes) => (*bytes, 0, pipes.dummies.dummy_msaa_4x_rgba.clone()),
         Ground::Samples(texture) => ([0; 4], 1, view_of(texture)),
@@ -238,7 +264,7 @@ fn frame_over(
         }
         Ok(())
     })?;
-    let inputs = [uniform.binding(), View(&above), View(&samples)];
+    let inputs = [uniform.binding(), View(above), View(&samples)];
     let inputs = bind_group(session, &pipes.canvas.layout, &inputs);
     let canvas = session.acquire_frame_color(size)?;
     let target = view_of(&canvas);

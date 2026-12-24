@@ -93,6 +93,19 @@ impl Lattice {
         lattice
     }
 
+    /// Whether the content of a round clip is reduced before the blur, two texels along each side of a cell.
+    pub fn reduces_round_clips(self) -> bool {
+        self.per_cell == 2
+    }
+
+    /// The same cells for a picture with one texel for each.
+    pub fn straight(self) -> Self {
+        Self {
+            per_cell: 1,
+            ..self
+        }
+    }
+
     fn reduced_by(radius: f64, per_cell: i64) -> Self {
         let radius = radius_parts(radius);
         let texels = TILE_TEXELS * RADIUS_PARTS;

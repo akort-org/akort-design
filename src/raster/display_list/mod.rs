@@ -18,6 +18,8 @@ pub(crate) mod record_strokes;
 pub(crate) mod record_text;
 mod rounded_rects;
 
+#[cfg(feature = "gpu")]
+pub(in crate::raster) use backdrop::Backdrop;
 pub(crate) use constant_paint::straight_color;
 pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb, Placement,

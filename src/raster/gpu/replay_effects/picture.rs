@@ -1,5 +1,7 @@
 //! Draws something once more in the pictures of `exact::lattice`, which Figma blurs: a layer with its blur, and what else is not simply on the canvas.
 
+use std::ops::Range;
+
 use wgpu::BindingResource::TextureView as View;
 
 use super::super::device::PooledTexture;
@@ -91,11 +93,12 @@ impl SceneView {
 
 /// Calls `draw` with an empty frame over every picture of `axes` and returns the cells that these make, each sample those of one pass.
 ///
-/// `draw` finds the scene where the session says it is, and must close all that it opens. The frame holds the texels that the cells read, or all of the picture if `is_whole`, because something that is drawn reads others.
+/// Only cells whose sample lies between the edges of `kept` on the canvas are written, if there are any. `draw` finds the scene where the session says it is, and must close all that it opens. The frame holds the texels that the cells read, or all of the picture if `is_whole`, because something that is drawn reads others.
 pub(super) fn draw_pictures<'a>(
     session: &mut GpuReplaySession<'a>,
     axes: &[PictureAxis; 2],
     is_whole: bool,
+    kept: Option<[[f64; 2]; 2]>,
     mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
 ) -> DesignResult<PooledTexture> {
     let cells = session.acquire_frame_color(axes.each_ref().map(|axis| axis.cells))?;
@@ -126,7 +129,11 @@ pub(super) fn draw_pictures<'a>(
                 draw(session)?;
                 let picture = session.pop_target_frame()?;
                 let picture = (picture.samples(), corner);
-                reduce(session, axes, part, pass, picture, &cells)?;
+                let kept = kept.map(|edges| {
+                    [0, 1]
+                        .map(|axis: usize| axes[axis].cells_between(part[axis], pass, edges[axis]))
+                });
+                reduce(session, axes, (part, kept), pass, picture, &cells)?;
             }
         }
         Ok(())
@@ -140,7 +147,7 @@ pub(super) fn draw_pictures<'a>(
 fn reduce(
     session: &mut GpuReplaySession<'_>,
     axes: &[PictureAxis; 2],
-    part: [&PicturePart; 2],
+    (part, kept): ([&PicturePart; 2], Option<[Range<i32>; 2]>),
     pass: usize,
     (picture, corner): (&wgpu::TextureView, [i32; 2]),
     cells: &PooledTexture,
@@ -181,7 +188,20 @@ fn reduce(
             })],
             ..Default::default()
         });
-    target.set_scissor_rect(first[0], first[1], size[0], size[1]);
+    let written = [0, 1].map(|axis: usize| {
+        let (start, end) = (first[axis], first[axis] + size[axis]);
+        let Some(kept) = &kept else {
+            return [start, end - start];
+        };
+        let within = |at: i32| (at.max(0) as u32).clamp(start, end);
+        let from = within(kept[axis].start);
+        [from, within(kept[axis].end).max(from) - from]
+    });
+    let [[x, width], [y, height]] = written;
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    target.set_scissor_rect(x, y, width, height);
     target.set_pipeline(&pipes.reduce);
     target.set_bind_group(0, &inputs, &[]);
     target.draw(0..3, 0..1);
@@ -210,7 +230,7 @@ pub fn draw_blurred_layer<'a>(
             on_root(seen.min[axis])..on_root(seen.max[axis]),
         )
     });
-    let cells = draw_pictures(session, &axes, reads_canvas, draw)?;
+    let cells = draw_pictures(session, &axes, reads_canvas, None, draw)?;
     let cells = blur_picture(session, lattice, cells, false)?;
     show_layer(session, seen, &axes, &cells)
 }

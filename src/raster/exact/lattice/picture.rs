@@ -81,6 +81,19 @@ impl PictureAxis {
         [scale, shift + f64::from(sixteenths) / 16.0 - 0.5]
     }
 
+    /// The cells of the table that have their one sample between two edges on the canvas in `pass`.
+    pub fn cells_between(&self, part: &PicturePart, pass: usize, edges: [f64; 2]) -> Range<i32> {
+        let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][self.axis];
+        let [scale, shift] = self.lattice.placement(part.tile, sixteenths, 1);
+        // Vertices lie on this grid of a cell.
+        let parts = 256.0;
+        let [start, end] = edges.map(|edge| {
+            let snapped = ((edge * scale + shift) * parts).round_ties_even();
+            (snapped / parts - 0.5).ceil() as i32 + part.offset
+        });
+        start..end.max(start)
+    }
+
     /// Weights of the texels of a cell in `pass`, out of [`HALVES_ONE`].
     pub fn halves(&self, pass: usize) -> [u32; 2] {
         self.lattice
@@ -121,5 +134,27 @@ mod tests {
         let lows = axis.steps.iter().map(|step| step.low);
         assert_eq!(lows.clone().min(), Some(reach));
         assert_eq!(lows.max(), Some(axis.cells - reach - 2));
+    }
+
+    #[test]
+    fn a_box_keeps_the_cells_whose_sample_it_holds() {
+        let lattice = Lattice::new(20.0);
+        let halved = PictureAxis::new(lattice, 0, 0..512);
+        let axis = PictureAxis::new(lattice.straight(), 0, 0..512);
+        let [left, right] = [100.3, 187.0];
+        for (pass, offset) in SAMPLE_OFFSETS_SIXTEENTHS.iter().enumerate() {
+            let part = &axis.parts[0];
+            let kept = axis.cells_between(part, pass, [left, right]);
+            let [scale, shift] = axis.placement(part, pass);
+            let shift = shift + 0.5 - f64::from(offset[0]) / 16.0;
+            let sample = |cell: i32| (f64::from(cell - part.offset) + 0.5 - shift) / scale;
+            let grid = 1.0 / 256.0 / scale;
+            assert!(sample(kept.start) > left - grid && sample(kept.start - 1) < left + grid);
+            assert!(sample(kept.end - 1) < right + grid && sample(kept.end) > right - grid);
+            // It asks for whole cells, whatever the texels of the picture are.
+            let same = halved.cells_between(&halved.parts[0], pass, [left, right]);
+            assert_eq!(same, kept);
+            assert!(axis.cells_between(part, pass, [right, left]).is_empty());
+        }
     }
 }

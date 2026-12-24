@@ -1,6 +1,7 @@
 //! What Figma draws once more behind a glass: the commands below it that touch its box, without any background blur.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::{
     BooleanExpr, BooleanId, DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathData,
@@ -13,8 +14,16 @@ use crate::limits::RequestMemoryBudget;
 /// Farthest that the fill of a frame lies within its outline, under an opaque inside stroke.
 const FILL_INSET: f32 = 0.51;
 
+/// What Figma draws behind a glass.
+pub(in crate::raster) struct Backdrop {
+    /// The page and all that is drawn straight over it.
+    pub(in crate::raster) below: DisplayList,
+    /// The content of the outermost frame around the glass that clips to round corners, a layer over the rest; its fill belongs to that.
+    pub(in crate::raster) inside: Option<DisplayList>,
+}
+
 impl DisplayList {
-    /// The canvas below the command `end` in `area` of the scene, as a list of its own over `page`; `touches` says whether a command of a list may draw there.
+    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw there, and `splits` whether the content of a round clip is wanted apart.
     ///
     /// Layers that are still open count as plain ones, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
     pub(in crate::raster) fn backdrop(
@@ -22,12 +31,14 @@ impl DisplayList {
         end: usize,
         area: [f32; 4],
         page: ColorRgba,
+        splits: bool,
         budget: &RequestMemoryBudget,
         mut touches: impl FnMut(&Self, &PaintCmd) -> bool,
-    ) -> DesignResult<Self> {
-        let mut builder = DisplayListBuilder::new(self.crop_bounds, None, budget.clone())?;
-        let path = builder.push_path(PathData::rect(area))?;
-        builder.push_cmd(PaintCmd::FillPath {
+    ) -> DesignResult<Backdrop> {
+        let builder = || DisplayListBuilder::new(self.crop_bounds, None, budget.clone());
+        let mut below = builder()?;
+        let path = below.push_path(PathData::rect(area))?;
+        below.push_cmd(PaintCmd::FillPath {
             path,
             fill_rule: PathFillRule::NonZero,
             transform: Transform2D::identity(),
@@ -37,11 +48,39 @@ impl DisplayList {
             opacity: 1.0,
         })?;
         if let Some(underlay) = self.underlay.as_deref() {
-            Copier::new(underlay, &mut builder)
-                .copy(underlay.commands.len(), &mut |cmd| touches(underlay, cmd))?;
+            let all = underlay.commands.len();
+            Copier::new(underlay, &mut below)
+                .copy(0..all, all, &mut |cmd| touches(underlay, cmd))?;
         }
-        Copier::new(self, &mut builder).copy(end, &mut |cmd| touches(self, cmd))?;
-        Ok(builder.finish())
+        let split = self.commands.get(..end).filter(|_| splits);
+        let split = split.and_then(|commands| self.outermost_round_clip(commands));
+        let start = split.unwrap_or(end);
+        Copier::new(self, &mut below).copy(0..start, end, &mut |cmd| touches(self, cmd))?;
+        let mut inside = builder()?;
+        Copier::new(self, &mut inside).copy(start..end, end, &mut |cmd| touches(self, cmd))?;
+        let inside = inside.finish();
+        Ok(Backdrop {
+            below: below.finish(),
+            inside: (!inside.commands.is_empty()).then_some(inside),
+        })
+    }
+
+    /// The first clip to round corners that `commands` leave open.
+    fn outermost_round_clip(&self, commands: &[PaintCmd]) -> Option<usize> {
+        open_at_end(commands).into_iter().find_map(|open| {
+            let Open::Clip(at) = open else {
+                return None;
+            };
+            let PaintCmd::PushClip {
+                path,
+                inverted: false,
+                ..
+            } = commands.get(at)?
+            else {
+                return None;
+            };
+            self.rounded_rect(*path).map(|_| at)
+        })
     }
 }
 
@@ -74,16 +113,24 @@ impl<'l, 'b> Copier<'l, 'b> {
         }
     }
 
-    fn copy(mut self, end: usize, touches: &mut impl FnMut(&PaintCmd) -> bool) -> DesignResult<()> {
+    /// Copies the commands from `range` of a backdrop that ends at `below`.
+    fn copy(
+        mut self,
+        range: Range<usize>,
+        below: usize,
+        touches: &mut impl FnMut(&PaintCmd) -> bool,
+    ) -> DesignResult<()> {
         let list = self.list;
-        let commands = list.commands.get(..end).ok_or_else(|| {
-            DesignError::Internal(format!("a backdrop ends beyond its list, at {end}"))
+        let end = range.end;
+        let commands = list.commands.get(..below).ok_or_else(|| {
+            DesignError::Internal(format!("a backdrop ends beyond its list, at {below}"))
         })?;
+        // Also what opens behind the range, because the fill of its frame comes before.
         let open = open_at_end(commands);
         // Places of the pushes in the new list, and whether what lies in them is blurred together.
         let mut pushed: Vec<(usize, bool)> = Vec::new();
-        let mut at = 0;
-        while let Some(cmd) = commands.get(at) {
+        let mut at = range.start;
+        while let Some(cmd) = commands.get(at).filter(|_| at < end) {
             let skipped = open.iter().find_map(|open| match *open {
                 Open::Clip(clip) => (clip == at).then_some(at),
                 Open::Skipped { from, to } => (from..=to).contains(&at).then_some(to),

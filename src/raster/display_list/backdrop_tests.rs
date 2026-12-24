@@ -70,14 +70,16 @@ fn is_in_area(list: &DisplayList, cmd: &PaintCmd) -> bool {
 /// The commands of a backdrop behind the page, and the box of each fill.
 fn backdrop(list: &DisplayList, end: usize) -> Vec<(&'static str, Option<[f32; 4]>)> {
     let budget = RequestMemoryBudget::new(1024 * 1024);
-    let found = list.backdrop(end, AREA, PAGE, &budget, is_in_area).unwrap();
-    let [page, commands @ ..] = found.commands.as_slice() else {
+    let found = list.backdrop(end, AREA, PAGE, false, &budget, is_in_area);
+    let Backdrop { below, inside } = found.unwrap();
+    assert!(inside.is_none());
+    let [page, commands @ ..] = below.commands.as_slice() else {
         panic!("nothing was copied");
     };
     let is_page = |cmd: &PaintCmd| matches!(cmd, PaintCmd::FillPath { paint: ResolvedPaint::Solid(color), .. } if *color == PAGE);
     assert!(is_page(page), "{page:?}");
     let named = commands.iter().map(|cmd| match cmd {
-        PaintCmd::FillPath { path, .. } => ("fill", Some(found.path(*path).unwrap().bounds)),
+        PaintCmd::FillPath { path, .. } => ("fill", Some(below.path(*path).unwrap().bounds)),
         PaintCmd::PushClip { .. } => ("clip", None),
         PaintCmd::PopClip => ("unclip", None),
         PaintCmd::PushIsolatedLayer { bg_blurs, .. } => {
@@ -170,34 +172,78 @@ fn what_is_still_open_is_left_out_with_the_source_of_its_mask() {
     assert_eq!(names(&list, 4), ["fill"]);
 }
 
+fn push_round(b: &mut DisplayListBuilder) -> PathId {
+    let radii = crate::ir::CornerRadii::uniform(4.0);
+    let outline = RoundedOutline::new([20.0, 20.0], radii, 0.0).unwrap();
+    let path = PathData::from_tiny_skia_path(&outline.path().unwrap());
+    b.push_rounded_path(path, Some(outline)).unwrap()
+}
+
+/// Whether the outline of a fill has round corners, and its box.
+fn corners(list: &DisplayList, fill: &PaintCmd) -> (bool, [f32; 4]) {
+    let PaintCmd::FillPath { path, .. } = fill else {
+        panic!("no fill: {fill:?}");
+    };
+    let bounds = list.path(*path).unwrap().bounds;
+    (list.rounded_rect(*path).is_some(), bounds)
+}
+
+const ROUND_BOX: [f32; 4] = [0.0, 0.0, 20.0, 20.0];
+
 #[test]
 fn the_fill_of_a_frame_whose_round_clip_is_open_gets_square_corners() {
-    let rounded = || {
-        let radii = crate::ir::CornerRadii::uniform(4.0);
-        RoundedOutline::new([20.0, 20.0], radii, 0.0).unwrap()
-    };
     let list = list(|b| {
-        let outline = || rounded().path().unwrap();
-        let path = PathData::from_tiny_skia_path(&outline());
-        let round = b.push_rounded_path(path, Some(rounded())).unwrap();
+        let round = push_round(b);
         for cmd in [fill(round), clip(round), fill(round), PaintCmd::PopClip] {
             b.push_cmd(cmd).unwrap();
         }
     });
     let budget = RequestMemoryBudget::new(1024 * 1024);
-    let corners = |end| {
-        let found = list
-            .backdrop(end, AREA, PAGE, &budget, |_, _| true)
-            .unwrap();
-        let PaintCmd::FillPath { path, .. } = found.commands[1] else {
-            panic!("no fill");
-        };
-        (
-            found.rounded_rect(path).is_some(),
-            found.path(path).unwrap().bounds,
-        )
+    let first = |end| {
+        let found = list.backdrop(end, AREA, PAGE, false, &budget, |_, _| true);
+        let below = found.unwrap().below;
+        corners(&below, &below.commands[1])
     };
-    let bounds = [0.0, 0.0, 20.0, 20.0];
-    assert_eq!(corners(2), (false, bounds));
-    assert_eq!(corners(4), (true, bounds));
+    assert_eq!(first(2), (false, ROUND_BOX));
+    assert_eq!(first(4), (true, ROUND_BOX));
+}
+
+#[test]
+fn only_the_content_of_the_outermost_round_clip_is_apart() {
+    let list = list(|b| {
+        let near = b.push_path(PathData::rect(NEAR)).unwrap();
+        let round = push_round(b);
+        for cmd in [
+            fill(near),
+            clip(near),
+            fill(round),
+            clip(round),
+            fill(near),
+            fill(round),
+            clip(round),
+            fill(near),
+        ] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let split = |end, splits| {
+        let found = list.backdrop(end, AREA, PAGE, splits, &budget, |_, _| true);
+        let Backdrop { below, inside } = found.unwrap();
+        let fills = |list: &DisplayList| {
+            let fills = list.commands.iter().map(|cmd| corners(list, cmd));
+            fills.collect::<Vec<_>>()
+        };
+        (fills(&below), inside.as_ref().map(fills))
+    };
+    let (page, near, square) = ((false, AREA), (false, NEAR), (false, ROUND_BOX));
+    let below = vec![page, near, square];
+    // The fills of both frames get square corners, but only that of the outer one lies below.
+    assert_eq!(
+        split(8, true),
+        (below.clone(), Some(vec![near, square, near]))
+    );
+    assert_eq!(split(4, true), (below, None));
+    assert_eq!(split(3, true).1, None);
+    assert_eq!(split(8, false).1, None);
 }

@@ -32,6 +32,7 @@ use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::pattern_sources;
+use super::stroke_looks;
 use super::text::{report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_known_stroke_cap, is_unset_guid, matrix_from_kiwi,
@@ -870,6 +871,13 @@ pub(super) fn project_node_record_from_nc(
         Vec::new()
     });
 
+    let (stroke_look, says_more) = stroke_looks::from_kiwi(nc);
+    if says_more && ctx.purpose == ImportPurpose::Editable {
+        let (code, message) = (stroke_looks::UNREADABLE, stroke_looks::UNREADABLE_MESSAGE);
+        let mut diagnostics = ctx.diagnostics.borrow_mut();
+        diagnostics.record(code, message, Some(node_id.as_str()));
+    }
+
     Ok(NodeRecord {
         id: node_id,
         source_id,
@@ -926,6 +934,7 @@ pub(super) fn project_node_record_from_nc(
         unpainted_stroke_style,
         effects,
         export_presets,
+        stroke_look,
         auto_layout: layout.auto_layout,
         explicit_layout: crate::ir::ExplicitLayoutFields::default(),
         layout_sizing_h: layout.layout_sizing_h,

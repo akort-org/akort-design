@@ -27,6 +27,7 @@ mod raw_match;
 mod render_facts;
 mod render_only;
 mod scene_headers;
+mod stroke_looks;
 mod text;
 pub(crate) mod utf;
 mod variables;
@@ -117,6 +118,8 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "borderStrokeWeightsIndependent",
     "effects",
     "exportSettings",
+    "variableWidthPoints",
+    "dynamicStrokeSettings",
     "mask",
     "maskType",
     "frameMaskDisabled",

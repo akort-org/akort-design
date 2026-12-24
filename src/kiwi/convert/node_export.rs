@@ -41,6 +41,7 @@ use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, raw_parent_pos,
     set_parent_index_on_nc, text_shaping_matches_raw_nc,
 };
+use super::stroke_looks;
 use super::text::export_node_text_and_derived;
 use super::utf::{
     export_node_base_props, export_node_plugins, fractional_position, guid_from_kiwi, guid_to_kiwi,
@@ -710,6 +711,7 @@ fn export_one_node(
         c.sha256_to_wire,
     )?;
     write_presets(&mut nc, node, raw_ref, schema)?;
+    stroke_looks::write(&mut nc, node, raw_ref, schema)?;
     if node.strokes.is_empty() {
         for field in ["strokeAlign", "strokeJoin"] {
             if should_omit_default_with_raw(preserved, guid, raw_ref, is_invalidated, field) {

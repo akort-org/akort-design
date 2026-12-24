@@ -69,7 +69,7 @@ fn rows(doc: &AkDesignDocument) -> Vec<String> {
 fn round_trip(row: &str, assets: &AssetStore) -> Fields {
     let fig = compile_fig(&document(row), assets, None).unwrap();
     let (mut doc, assets) = import_fig(&fig).unwrap();
-    assert_eq!(rows(&doc), [row]);
+    assert_eq!(rows(&doc).join("\n"), row);
     let wire = nodes(&fig).remove("n").unwrap();
     let look = |fig: &[u8]| {
         let mut wire = nodes(fig).remove("n").unwrap();
@@ -346,4 +346,46 @@ fn newer_effects_keep_every_value() {
         let error = parse_source(&source, None, ParseMode::Strict).unwrap_err();
         assert!(error.to_string().contains(expected), "{row}: {error}");
     }
+}
+
+/// The values are those of a file that Figma opened and drew.
+#[test]
+fn strokes_have_a_changing_width_or_waver() {
+    let none = AssetStore::new();
+    let stroke = "stroke #000000 weight=8 align=center";
+    let row = format!(
+        "{stroke}\nwidth-point 0 ascent=0 descent=0\nwidth-point 1 ascent=1 descent=1 segment=2"
+    );
+    let wire = round_trip(&row, &none);
+    let points: Vec<_> = wire["variableWidthPoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .collect();
+    let parts = |point: &KiwiValue| {
+        let segment = point.field("segmentId").and_then(KiwiValue::as_i32);
+        (
+            float(point, "position"),
+            float(point, "ascent"),
+            float(point, "descent"),
+            segment,
+        )
+    };
+    assert_eq!(parts(points[0]), (0.0, 0.0, 0.0, Some(0)));
+    assert_eq!(parts(points[1]), (1.0, 1.0, 1.0, Some(2)));
+    let message = "the changing width of this stroke is not drawn yet; it is an even line";
+    let expected = ("StrokeLookNotDrawn".to_owned(), message.to_owned());
+    assert_eq!(reported(&row, &[]), [expected]);
+
+    let row = format!("{stroke}\ndynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0.5");
+    let wire = round_trip(&row, &none);
+    let own = &wire["dynamicStrokeSettings"];
+    let values = ["frequency", "wiggle", "smoothen"].map(|name| float(own, name));
+    assert_eq!(values, [0.3, 0.8, 0.5]);
+    let message = "the wavering of this stroke is not drawn yet; it is an even line";
+    let expected = ("StrokeLookNotDrawn".to_owned(), message.to_owned());
+    assert_eq!(reported(&row, &[]), [expected]);
+    let still = format!("{stroke}\ndynamic-stroke frequency=1 wiggle=0 smoothen=0");
+    round_trip(&still, &none);
+    assert_eq!(reported(&still, &[]), []);
 }

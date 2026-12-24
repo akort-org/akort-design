@@ -321,6 +321,7 @@ fn diff_node_pair(
         &b.export_presets,
         &h.export_presets,
     );
+    push_prop_change(changes, key, "stroke_look", &b.stroke_look, &h.stroke_look);
     push_prop_change(changes, key, "auto_layout", &b.auto_layout, &h.auto_layout);
     push_prop_change(
         changes,

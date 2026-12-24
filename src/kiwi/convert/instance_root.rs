@@ -157,6 +157,9 @@ fn changed_fields(
     if !node.export_presets.is_empty() && node.export_presets != component.export_presets {
         fields.push("exportSettings");
     }
+    if node.stroke_look.is_some() && node.stroke_look != component.stroke_look {
+        fields.extend([super::stroke_looks::WIDTHS, super::stroke_looks::DYNAMIC]);
+    }
     fields.extend(changed_stroke_fields(&own, component));
     fields
 }

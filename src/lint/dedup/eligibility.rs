@@ -190,7 +190,10 @@ fn check_arena_pair(
     if t.corner_radii != c.corner_radii || !f32_eq(t.corner_smoothing, c.corner_smoothing) {
         return Err(format!("{loc}: corner_radii/smoothing differs"));
     }
-    if t.strokes != c.strokes || t.stroke_weights != c.stroke_weights {
+    if t.strokes != c.strokes
+        || t.stroke_weights != c.stroke_weights
+        || t.stroke_look != c.stroke_look
+    {
         return Err(format!("{loc}: strokes differ"));
     }
     if t.effects != c.effects {

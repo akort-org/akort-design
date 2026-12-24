@@ -134,7 +134,7 @@ pub struct PreservedFigData {
 }
 
 /// The level of the texts that this version writes.
-pub const TEXT_LEVEL: u32 = 5;
+pub const TEXT_LEVEL: u32 = 6;
 
 impl PreservedFigData {
     pub fn has_wire_node(&self, guid: WireGuid) -> bool {

@@ -297,6 +297,14 @@ impl<'a> Parser<'a> {
                 let eff = self.parse_effect_directive(kw, dtok)?;
                 node.effects.push(eff);
             }
+            "width-point" => {
+                self.advance();
+                self.parse_width_point(node)?;
+            }
+            "dynamic-stroke" => {
+                self.advance();
+                self.parse_dynamic_stroke(node)?;
+            }
             "export" => {
                 self.advance();
                 node.export_presets.push(self.parse_export_preset()?);

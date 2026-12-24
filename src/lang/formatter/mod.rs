@@ -2,6 +2,7 @@ mod attrs;
 mod export_presets;
 mod module;
 mod nodes;
+mod stroke_looks;
 mod tokens_styles;
 
 use std::collections::{BTreeMap, BTreeSet};

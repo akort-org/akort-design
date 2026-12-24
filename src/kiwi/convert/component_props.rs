@@ -17,6 +17,7 @@ use super::export_presets;
 use super::import_pass::ImportPurpose;
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_from_kiwi;
+use super::stroke_looks;
 use super::text::stated_text_runs;
 use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
@@ -458,6 +459,10 @@ pub(super) fn import_native_instance_overrides(
         {
             let message = export_presets::OVERRIDE_IGNORED_MESSAGE;
             sink.note(export_presets::OVERRIDE_IGNORED, message);
+        }
+        let (look, says_more) = stroke_looks::from_kiwi(ov);
+        if ctx.purpose == ImportPurpose::Editable && (look.is_some() || says_more) {
+            sink.note(stroke_looks::UNREADABLE, stroke_looks::UNREADABLE_MESSAGE);
         }
         let ids = paths.resolve_path(&scope, &gs, gn);
         let (own, parent) = paths.stack_modes(target);

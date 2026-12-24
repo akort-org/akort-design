@@ -82,6 +82,7 @@ pub(super) fn node_semantically_equal(
         && a.unpainted_stroke_style == b.unpainted_stroke_style
         && a.effects == b.effects
         && a.export_presets == b.export_presets
+        && a.stroke_look == b.stroke_look
         && a.auto_layout == b.auto_layout
         && a.layout_sizing_h == b.layout_sizing_h
         && a.layout_sizing_v == b.layout_sizing_v
@@ -681,6 +682,13 @@ pub(super) fn merge_three_nodes(
             &t.unpainted_stroke_style,
         ),
         effects: state.merge_field(key, "effects", &b.effects, &o.effects, &t.effects),
+        stroke_look: state.merge_field(
+            key,
+            "stroke_look",
+            &b.stroke_look,
+            &o.stroke_look,
+            &t.stroke_look,
+        ),
         export_presets: state.merge_field(
             key,
             "export_presets",

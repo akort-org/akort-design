@@ -303,6 +303,7 @@ fn format_node_once<'a>(
             .is_some_and(|data| !data.vertex_styles.is_empty())
         || !node.effects.is_empty()
         || !node.export_presets.is_empty()
+        || node.stroke_look.is_some()
         || !node.pinned_modes.is_empty()
         || !custom_style_refs.is_empty()
         || !remaining_bindings.is_empty()

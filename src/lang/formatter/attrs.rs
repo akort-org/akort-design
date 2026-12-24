@@ -155,6 +155,9 @@ pub(super) fn format_node_body_directives(
         }
         out.push('\n');
     }
+    if let Some(look) = &node.stroke_look {
+        super::stroke_looks::format_stroke_look(out, look, child_indent);
+    }
     for effect in &node.effects {
         format_effect_directive(out, effect, child_indent);
     }

@@ -22,6 +22,9 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
     for (own, stored) in paints(&mut own).zip(paints(&mut stored.clone())) {
         complete_paint(own, stored, level);
     }
+    if level < 6 && own.stroke_look.is_none() {
+        own.stroke_look.clone_from(&stored.stroke_look);
+    }
     for (own, stored) in own.effects.iter_mut().zip(&stored.effects) {
         if level < 5 && says_less(&own.kind, &stored.kind) {
             own.kind.clone_from(&stored.kind);

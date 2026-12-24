@@ -401,7 +401,7 @@ mod tests {
     }
 
     /// Records `text` at (10, 20) from saved `glyphs`, or by shaping it when there are none.
-    fn record(text: &TextData, glyphs: Vec<DerivedTextGlyph>) -> Vec<(PathId, Transform2D)> {
+    fn record(text: &TextData, glyphs: Vec<DerivedTextGlyph>) -> DisplayList {
         let mut preserved = PreservedFigData::default();
         preserved.extra_blobs.insert(7, triangle_blob());
         let derived = DerivedTextData {
@@ -414,7 +414,7 @@ mod tests {
             ..AkDesignDocument::default()
         };
         let view = ResolvedView::default();
-        fills(&record_node(&doc, &view, &text_node(text), "t1"))
+        record_node(&doc, &view, &text_node(text), "t1")
     }
 
     fn fills(list: &DisplayList) -> Vec<(PathId, Transform2D)> {
@@ -542,9 +542,29 @@ mod tests {
         list.diagnostics.iter().map(|d| d.code.as_str()).collect()
     }
 
-    fn glyph_sizes(list: &DisplayList) -> Vec<f32> {
-        let scales = fills(list).into_iter().map(|(_, ts)| ts);
-        scales.filter(|ts| ts.m11 < 0.0).map(|ts| ts.m00).collect()
+    /// The boxes of the glyphs in the coordinates of the text; lines are lower than any of them.
+    fn glyph_boxes(list: &DisplayList) -> Vec<[f32; 4]> {
+        let boxes = fills(list).into_iter();
+        let boxes = boxes.map(|(path, _)| list.path(path).unwrap().bounds);
+        boxes
+            .filter(|[_, top, _, bottom]| bottom - top > 3.0)
+            .collect()
+    }
+
+    /// The font sizes of glyphs that are the stored triangle, 0 for all others.
+    fn stored_sizes(list: &DisplayList) -> Vec<f32> {
+        let sizes = glyph_boxes(list)
+            .into_iter()
+            .map(|[left, top, right, bottom]| {
+                // The triangle is 0.5 em wide and 0.7 em high.
+                let [size, same] = [(right - left) / 0.5, (bottom - top) / 0.7];
+                if (size - same).abs() < 1e-3 {
+                    size.round()
+                } else {
+                    0.0
+                }
+            });
+        sizes.collect()
     }
 
     #[test]
@@ -620,11 +640,11 @@ mod tests {
             .insert(OccurrenceId::new("t1"), [bound].into());
         let node = text_node(&text);
         let list = record_node(&doc, &view, &node, "t1");
-        assert_eq!(glyph_sizes(&list), [14.0, 14.0]);
+        assert_eq!(stored_sizes(&list), [14.0, 14.0]);
 
         view.stored_geometry.clear();
         let list = record_node(&doc, &view, &node, "t1");
-        assert_eq!(glyph_sizes(&list), [20.0, 20.0]);
+        assert_eq!(stored_sizes(&list), [0.0; 2], "shaped again");
     }
 
     fn view_of_instance(text: &NodeRecord, doc: &AkDesignDocument) -> ResolvedView {
@@ -680,7 +700,7 @@ mod tests {
         texts.insert(format!("{INSTANCE}/{GUID}"), symbol);
         let view = view_of_instance(&node, &doc);
         let list = record_node(&doc, &view, &node, "i1/t1");
-        assert_eq!(glyph_sizes(&list), [18.0]);
+        assert_eq!(stored_sizes(&list), [18.0]);
         assert_eq!(list.commands.len(), 2);
         let runs = list.glyph_runs().iter().map(|run| run.commands().len());
         assert_eq!(runs.collect::<Vec<_>>(), [2]);
@@ -749,14 +769,14 @@ mod tests {
         };
 
         let stored = record_node(&doc, &stored_view("t1"), &node, "t1");
-        assert_eq!(glyph_sizes(&stored), [14.0; 2]);
+        assert_eq!(glyph_boxes(&stored).len(), 2);
         assert_eq!(fills(&stored).len(), 3, "two letters and their line");
         let messages = missing(&stored);
         assert!(!messages.is_empty());
         assert!(messages.iter().all(|m| m.contains("left blank")));
 
         let computed = record_node(&doc, &ResolvedView::default(), &node, "t1");
-        assert_eq!(glyph_sizes(&computed), [14.0; 3]);
+        assert_eq!(glyph_boxes(&computed).len(), 3);
         assert_eq!(fills(&computed).len(), 4);
         let messages = missing(&computed);
         assert!(!messages.is_empty());
@@ -772,17 +792,17 @@ mod tests {
         let same = text_node(&master);
         let view = view_of_instance(&same, &doc);
         let list = record_node(&doc, &view, &same, "i1/t1");
-        assert_eq!(glyph_sizes(&list), [14.0, 14.0]);
+        assert_eq!(stored_sizes(&list), [14.0, 14.0]);
 
         let node = text_node(&underlined("abc", 20.0));
         let view = view_of_instance(&node, &doc);
         let list = record_node(&doc, &view, &node, "i1/t1");
-        assert_eq!(glyph_sizes(&list), [20.0; 3]);
+        assert_eq!(stored_sizes(&list), [0.0; 3], "shaped again");
         assert!(codes(&list).contains(&"StoredGlyphsNotUsed"));
     }
 
     #[test]
-    fn preserved_glyphs_flip_y_snap_baseline_and_share_path_ids() {
+    fn preserved_glyphs_flip_y_and_snap_their_baseline_in_the_space_of_the_text() {
         let text = TextData {
             content: "ll".to_owned(),
             ..TextData::default()
@@ -791,17 +811,15 @@ mod tests {
             &text,
             vec![glyph(1.0, 15.4, 14.0, 0), glyph(9.0, 15.4, 14.0, 1)],
         );
-        let expected = |m02: f32| Transform2D {
-            m00: 14.0,
-            m02,
-            m11: -14.0,
-            m12: 35.0,
+        let to_page = Transform2D {
+            m02: 10.0,
+            m12: 20.0,
             ..Transform2D::identity()
         };
-        assert_eq!(
-            recorded,
-            vec![(PathId(0), expected(11.0)), (PathId(0), expected(19.0))]
-        );
+        assert!(fills(&recorded).iter().all(|(_, ts)| *ts == to_page));
+        let top = 15.0 - 0.7 * 14.0;
+        let expected = [1.0, 9.0].map(|x| [x, top, x + 7.0, 15.0]);
+        assert_eq!(glyph_boxes(&recorded), expected);
     }
 
     #[test]
@@ -821,15 +839,18 @@ mod tests {
         assert!(glyphs.iter().any(|g| g.y.fract() != 0.0), "nothing to snap");
         let saved = glyphs.iter().map(|g| glyph(g.x, g.y, 15.0, g.cluster));
 
-        // Decoration rects carry the plain node transform, glyphs the em scale.
-        let glyph_ts = |fills: Vec<(PathId, Transform2D)>| -> Vec<Transform2D> {
-            let ts = fills.into_iter().map(|(_, ts)| ts);
-            ts.filter(|ts| ts.m11 < 0.0).collect()
-        };
         let direct = record(&text, Vec::new());
-        assert_eq!(direct.len(), 5, "four glyphs and their lines");
-        let direct = glyph_ts(direct);
-        assert!(direct.iter().all(|ts| ts.m12.fract() == 0.0), "{direct:?}");
-        assert_eq!(direct, glyph_ts(record(&text, saved.collect())));
+        assert_eq!(fills(&direct).len(), 5, "four glyphs and their lines");
+        let [direct, saved] =
+            [direct, record(&text, saved.collect())].map(|list| glyph_boxes(&list));
+        // The saved triangles start where the letters do, on the baseline of their line.
+        assert_eq!((direct.len(), saved.len()), (4, 4));
+        for (letter, triangle) in direct.iter().zip(&saved) {
+            assert!(triangle[3].fract() == 0.0, "{triangle:?}");
+            assert!(
+                (letter[3] - triangle[3]).abs() < 0.5,
+                "{letter:?} {triangle:?}"
+            );
+        }
     }
 }

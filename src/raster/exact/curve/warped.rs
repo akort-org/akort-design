@@ -1,6 +1,6 @@
 //! A cubic as Figma's triangles show it: only their corners are rounded to the grid, and the curve inside follows them.
 
-use super::{GridPoint, Segment, TIE_QUANTA_PER_UNIT, UNITS_PER_TEXEL, snap_point};
+use super::{GridPoint, QUANTA_PER_UNIT, Segment, UNITS_PER_TEXEL, snap_point};
 use crate::error::DesignResult;
 
 /// Control points in units, from the first grid point of the curve.
@@ -112,7 +112,7 @@ impl Segment {
             let shifts = exact.iter().flatten().zip(grid.iter().flatten());
             shifts
                 .map(|(exact, grid)| (exact - grid).abs())
-                .all(|shift| shift * TIE_QUANTA_PER_UNIT < 1.0)
+                .all(|shift| shift * QUANTA_PER_UNIT < 1.0)
         };
         if is_on_grid() {
             return Ok(Self::Cubic(points));

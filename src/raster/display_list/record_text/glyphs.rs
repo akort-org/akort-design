@@ -28,7 +28,7 @@ use super::decorations::{
 };
 use super::{
     NodeTextPaint, TextDraw, content_differs_from_source, preserved_text_matches_baseline,
-    push_node_space_path, push_solid_fill, record_shaped_text, resolve_node_text_paint,
+    push_node_space_path, record_shaped_text, resolve_node_text_paint,
 };
 
 /// Em-space bounds of the square Figma stores as the outline of every emoji.
@@ -59,28 +59,21 @@ pub(super) fn push_placed_glyph(
     if !draw.is_painted {
         return Ok(());
     }
-    match (run_color, paint) {
-        (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => {
-            let world = transform2d_to_skia(draw.world_ts).pre_concat(glyph_ts);
-            push_solid_fill(ctx, draw, path, skia_to_transform2d(world), color)
-        }
-        // Multi-fill and gradient paints sample node space, so the glyph is baked into it.
-        (None, NodeTextPaint::Fills(_)) => {
-            let baked = glyph_path_data(ctx, path)?
-                .to_tiny_skia_path()
-                .and_then(|p| p.transform(glyph_ts));
-            if let Some(baked) = baked {
-                let baked = ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&baked))?;
-                let draw = &TextDraw {
-                    outline: None,
-                    ..*draw
-                };
-                push_node_space_path(ctx, draw, baked, None, paint)?;
-            }
-            Ok(())
-        }
-        (None, NodeTextPaint::Hidden) => Ok(()),
-    }
+    // Figma adds up a glyph's place in the coordinates of its text, in f32, before anything else moves it.
+    let baked = glyph_path_data(ctx, path)?
+        .to_tiny_skia_path()
+        .and_then(|p| p.transform(glyph_ts));
+    let Some(baked) = baked else {
+        return Ok(());
+    };
+    let baked = ctx
+        .builder
+        .push_path(PathData::from_tiny_skia_path(&baked))?;
+    let draw = &TextDraw {
+        outline: None,
+        ..*draw
+    };
+    push_node_space_path(ctx, draw, baked, run_color, paint)
 }
 
 pub(super) fn record_prepared_glyphs(
@@ -817,7 +810,8 @@ mod tests {
 
     fn glyph_xs(list: &DisplayList) -> Vec<f32> {
         let x = |cmd: &PaintCmd| match cmd {
-            PaintCmd::FillPath { transform, .. } => Some(transform.m02),
+            // The triangle starts at the glyph's origin.
+            PaintCmd::FillPath { path, .. } => Some(list.path(*path)?.points[0][0]),
             _ => None,
         };
         list.commands.iter().filter_map(x).collect()

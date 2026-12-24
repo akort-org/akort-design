@@ -42,8 +42,11 @@ pub const MAX_ROWS_PER_TEXEL_ROW: usize = 6;
 
 const COORDINATE_LIMIT: &str = "MAX_CURVE_COORDINATE_TEXELS";
 
-/// Quanta per unit; coordinates that round to the same quantum as a tie are ties.
-const TIE_QUANTA_PER_UNIT: f64 = 1024.0;
+/// Points closer to the grid than this share of a unit are on it.
+const QUANTA_PER_UNIT: f64 = 1024.0;
+
+/// Figma draws the canvas in tiles of this many texels, each with clip coordinates of its own.
+const TILE_TEXELS: f64 = 512.0;
 
 /// A point in 1/256 texel of the canvas.
 pub type GridPoint = [i32; 2];
@@ -123,7 +126,7 @@ pub struct CurveRow {
     pub end: [u16; 4],
 }
 
-/// Rounds canvas texels to the grid with ties to even; quantizing first keeps f32 noise from breaking ties.
+/// Rounds canvas texels to the grid with ties to even, by way of the f32 clip coordinates that Figma has.
 pub fn snap_point(texels: [f64; 2]) -> DesignResult<GridPoint> {
     let [x, y] = texels;
     Ok([snap(x)?, snap(y)?])
@@ -142,9 +145,12 @@ fn snap(texels: f64) -> DesignResult<i32> {
 
 /// The grid line next to a coordinate in texels, as whole units, by the rounding of [`snap_point`].
 pub fn nearest_unit(texels: f64) -> f64 {
-    let units = texels * f64::from(UNITS_PER_TEXEL);
-    let quantized = (units * TIE_QUANTA_PER_UNIT).round() / TIE_QUANTA_PER_UNIT;
-    quantized.round_ties_even()
+    let tile = (texels / TILE_TEXELS).floor() * TILE_TEXELS;
+    let half = TILE_TEXELS / 2.0;
+    // Two roundings: the place in the tile, then the step to its middle.
+    let clip = (texels - tile) as f32 / half as f32 - 1.0;
+    let units = (f64::from(clip) + 1.0) * half * f64::from(UNITS_PER_TEXEL);
+    units.round_ties_even() + tile * f64::from(UNITS_PER_TEXEL)
 }
 
 fn check_coordinate(texels: u64) -> DesignResult<()> {

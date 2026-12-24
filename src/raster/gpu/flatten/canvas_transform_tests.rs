@@ -40,7 +40,7 @@ fn ties_go_to_the_even_raster_step_and_noise_around_them_is_ignored() {
     ] {
         assert_eq!(snapped(steps), expected, "{steps}");
     }
-    let (noise, offset) = (0.4 / 1024.0, 1.1 / 1024.0);
+    let (noise, offset) = (0.0015, 0.012);
     for (tie, even, below, above) in [
         (1.5, 2.0, 1.0, 2.0),
         (2.5, 2.0, 2.0, 3.0),
@@ -50,6 +50,35 @@ fn ties_go_to_the_even_raster_step_and_noise_around_them_is_ignored() {
         assert_eq!([tie - noise, tie + noise].map(snapped), [even; 2], "{tie}");
         let beside = [tie - offset, tie + offset].map(snapped);
         assert_eq!(beside, [below, above], "{tie}");
+    }
+}
+
+/// Curves of letters in an export (vesuvite) whose second handle falls beside a tie; its pixels show where Figma put it.
+#[test]
+fn letters_beside_a_tie_go_where_figma_has_them() {
+    type Case = ([[f32; 2]; 3], f32, [f32; 2], [f32; 2], usize, i32);
+    #[rustfmt::skip]
+    let cases: [Case; 6] = [
+        ([[0.256, 0.436], [0.218, 0.4], [0.155, 0.4]], 11.0, [178.083_98, 11.0], [788.0, 438.0], 0, 294_016),
+        ([[0.209, 0.448], [0.178, 0.414], [0.178, 0.35]], 11.0, [98.935_55, 11.0], [1260.0, 438.0], 0, 374_218),
+        ([[0.256, 0.436], [0.218, 0.4], [0.155, 0.4]], 11.0, [178.083_98, 11.0], [1260.0, 438.0], 0, 414_848),
+        ([[0.366, 0.365], [0.359, 0.378], [0.343, 0.382]], 16.0, [150.1875, 18.0], [1112.0, 680.0], 1, 180_188),
+        ([[0.303, 0.098], [0.351, 0.098], [0.378, 0.126]], 11.0, [79.681_64, 11.0], [2382.0, 782.0], 1, 205_220),
+        ([[0.488, 0.461], [0.515, 0.414], [0.515, 0.35]], 11.0, [151.808_6, 11.0], [2462.0, 842.0], 1, 218_972),
+    ];
+    for (points, size, [x, y], [left, top], axis, expected) in cases {
+        let place = Transform::from_translate(x, y).pre_scale(size, -size);
+        let placed = points.map(|[x, y]| {
+            let mut point = tiny_skia::Point::from_xy(x, y);
+            place.map_point(&mut point);
+            Point::new(f64::from(point.x), f64::from(point.y))
+        });
+        let [from, handle, to] = placed;
+        let raised = [from, to].map(|end| end.lerp(handle, 2.0 / 3.0));
+        let canvas_ts = CanvasTransform::from(ts([2.0, 0.0, left, 0.0, 2.0, top]));
+        let curve = [from, raised[0], raised[1], to].map(|p| [p.x, p.y]);
+        let curve = canvas_ts.cubic(curve).unwrap();
+        assert_eq!(curve.points()[2][axis], expected, "{points:?} at {x}");
     }
 }
 

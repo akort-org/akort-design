@@ -526,7 +526,8 @@ fn fans_and_rows_add_up_to_the_exact_winding() {
         let grid = |index: usize| snap_point(points[index].map(f64::from)).unwrap();
         let raised = |end: usize| {
             let [end, handle] = [points[end], points[1]].map(|p| p.map(f64::from));
-            [0, 1].map(|axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0)
+            let raised = |axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0;
+            [0, 1].map(|axis| f64::from(raised(axis) as f32))
         };
         let exact = |index: usize| points[index].map(f64::from);
         let cubic = |whole: [[f64; 2]; 4]| {

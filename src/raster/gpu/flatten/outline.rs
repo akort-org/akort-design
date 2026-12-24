@@ -100,8 +100,11 @@ impl<'p> Outline<'p> {
                 PathEl::MoveTo(p) => (Step::Start(vertex(p)?), p),
                 PathEl::LineTo(p) => (Step::Line(vertex(p)?), p),
                 PathEl::QuadTo(a, p) => {
-                    // Figma makes every quadratic a cubic before it rounds the points.
-                    let [b, c] = [last, p].map(|end| end.lerp(a, 2.0 / 3.0));
+                    // Figma makes every quadratic a cubic, in the f32 coordinates of its node, before it places the points.
+                    let [b, c] = [last, p].map(|end| {
+                        let Point { x, y } = end.lerp(a, 2.0 / 3.0);
+                        Point::new(f64::from(x as f32), f64::from(y as f32))
+                    });
                     (curve(coordinates([last, b, c, p]))?, p)
                 }
                 PathEl::CurveTo(a, b, p) => {

@@ -464,8 +464,8 @@ fn a_window_cuts_the_rows_and_moves_their_origin() {
 #[test]
 fn points_snap_to_the_grid_with_ties_to_even() {
     let snapped = |units: f64| snap_point([units / 256.0, 0.0]).unwrap()[0];
-    let noise = 0.4 / TIE_QUANTA_PER_UNIT;
-    let offset = 1.1 / TIE_QUANTA_PER_UNIT;
+    // f32 clip coordinates have steps of 1/256 unit, at the end of a tile after a first rounding to 1/128.
+    let (noise, offset) = (0.0015, 0.012);
     for (units, expected) in [(0.0, 0), (0.5, 0), (1.0, 1), (-0.5, 0), (25_601.5, 25_602)] {
         assert_eq!(snapped(units), expected, "{units}");
     }

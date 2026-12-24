@@ -3,7 +3,9 @@
 use akort_design::ir::Transform2D;
 use akort_design::raster::display_list::{PathData, PathFillRule, PathVerb, RoundedOutline};
 use akort_design::raster::exact::curve::reference::{outline_winding, sample_point};
-use akort_design::raster::exact::curve::{GridPoint, RectUse, RoundedRect, Segment, snap_point};
+use akort_design::raster::exact::curve::{
+    RectUse, RoundedRect, Segment, double_points, part_of, snap_point,
+};
 
 /// A scene transform followed by whole canvas texels per scene unit, applied in f64.
 #[derive(Debug, Clone, Copy)]
@@ -13,12 +15,12 @@ pub struct Placed {
 }
 
 impl Placed {
-    fn grid(self, [x, y]: [f64; 2]) -> GridPoint {
+    fn texels(self, [x, y]: [f64; 2]) -> [f64; 2] {
         let ts = self.transform;
         let row = |a: f32, b: f32, c: f32| {
             (f64::from(a) * x + f64::from(b) * y + f64::from(c)) * f64::from(self.per_px)
         };
-        snap_point([row(ts.m00, ts.m01, ts.m02), row(ts.m10, ts.m11, ts.m12)]).unwrap()
+        [row(ts.m00, ts.m01, ts.m02), row(ts.m10, ts.m11, ts.m12)]
     }
 }
 
@@ -47,20 +49,37 @@ impl Region {
                 PathVerb::QuadTo => {
                     let [handle, to] = [next(), next()];
                     let raised = |end: [f64; 2]| {
-                        [0, 1].map(|axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0)
+                        let raised = |axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0;
+                        [0, 1].map(|axis| f64::from(raised(axis) as f32))
                     };
                     vec![from, raised(from), raised(to), to]
                 }
                 PathVerb::CubicTo => vec![from, next(), next(), next()],
             };
             from = points[points.len() - 1];
-            let grid: Vec<_> = points.into_iter().map(|point| placed.grid(point)).collect();
-            let segment = match grid[..] {
-                [a, b] => Segment::Line([a, b]),
-                [a, b, c, d] => Segment::Cubic([a, b, c, d]),
+            let contour = contours.last_mut().unwrap();
+            match points[..] {
+                [a, b] => {
+                    let grid = |point| snap_point(placed.texels(point)).unwrap();
+                    contour.push(Segment::Line([a, b].map(grid)));
+                }
+                [a, b, c, d] => {
+                    let whole = [a, b, c, d];
+                    let cuts = double_points(&whole).filter(|_| *verb == PathVerb::CubicTo);
+                    let ends: Vec<_> = [0.0].into_iter().chain(cuts).chain([1.0]).collect();
+                    for ends in ends.windows(2) {
+                        let is_whole = ends == [0.0, 1.0];
+                        let part = if is_whole {
+                            whole
+                        } else {
+                            part_of(&whole, [ends[0], ends[1]])
+                        };
+                        let part = part.map(|point| placed.texels(point));
+                        contour.push(Segment::of_cubic(part).unwrap());
+                    }
+                }
                 _ => unreachable!("lines have two points and curves four"),
-            };
-            contours.last_mut().unwrap().push(segment);
+            }
         }
         contours.retain(|contour| !contour.is_empty());
         Self { contours, rule }

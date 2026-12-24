@@ -174,9 +174,9 @@ impl CurveArea {
             columns: left.div_euclid(UNITS_PER_TEXEL)..right.div_euclid(UNITS_PER_TEXEL) + 1,
             lines,
             rows_per_texel_row: if runs < 3 {
-                // At most one crossing beside another curve crossing or the chord, of either sign unless all is convex.
-                let bends_at_joint = matches!(segment, Segment::Warped(_));
-                let is_one_area = is_convex(points) && !is_shortened && !bends_at_joint;
+                // At most one crossing beside another curve crossing or the chord. Triangles over a convex
+                // polygon keep the curve on one side of its chord, so then all spans have one sign.
+                let is_one_area = is_convex(points) && !is_shortened;
                 if is_one_area { 1 } else { 2 }
             } else if runs == 3 {
                 4

@@ -1,4 +1,6 @@
-use super::prepare::{CurveArea, FIRST_LINE, LINE_SPACING, LINES_PER_TEXEL, Piece, Shape};
+use super::prepare::{
+    Axis, CurveArea, FIRST_LINE, LINE_SPACING, LINES_PER_TEXEL, MAX_PIECES, Piece, Shape,
+};
 use super::{CurveRow, GridPoint, MAX_ROWS_PER_TEXEL_ROW, TexelWindow, UNITS_PER_TEXEL};
 use crate::raster::exact::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 
@@ -63,7 +65,12 @@ fn cross_line([from, to]: [GridPoint; 2], y: i64, pass: usize) -> Option<(i64, b
     Some((whole + i64::from(rest > 0), rest == 0, winding))
 }
 
-/// Collects the spans of one texel row: two of each winding at most.
+/// The most spans of one winding on a line of samples: every span has two of the crossings with the pieces and the chord.
+const MAX_SPANS: usize = MAX_ROWS_PER_TEXEL_ROW / 2;
+
+const _: () = assert!(MAX_SPANS == MAX_PIECES.div_ceil(2));
+
+/// Collects the spans of one texel row, first those of winding 1.
 #[derive(Default)]
 struct RowSpans {
     spans: [[[u16; 2]; PASS_COUNT]; MAX_ROWS_PER_TEXEL_ROW],
@@ -72,8 +79,9 @@ struct RowSpans {
 
 impl RowSpans {
     fn add(&mut self, pass: usize, winding: i32, span: [u16; 2]) {
-        let first = if winding > 0 { 0 } else { 2 };
-        let slot = first + usize::from(self.spans[first][pass] != [0; 2]);
+        let first = if winding > 0 { 0 } else { MAX_SPANS };
+        let earlier = self.spans[first..first + MAX_SPANS].iter();
+        let slot = first + earlier.filter(|spans| spans[pass] != [0; 2]).count();
         self.spans[slot][pass] = span;
         self.used[slot] = true;
     }
@@ -83,7 +91,7 @@ impl RowSpans {
             if self.used[slot] {
                 rows.push(CurveRow {
                     row,
-                    winding: if slot < 2 { 1 } else { -1 },
+                    winding: if slot < MAX_SPANS { 1 } else { -1 },
                     start: spans.map(|[start, _]| start),
                     end: spans.map(|[_, end]| end),
                 });
@@ -107,9 +115,9 @@ impl CurveArea {
         if lines.is_empty() {
             return;
         }
-        let mut walks = [0, 1, 2].map(|index: usize| Walk {
-            t: self.pieces[index].t[0],
-            y: self.pieces[index].y[0],
+        let mut walks = self.pieces.each_ref().map(|piece| Walk {
+            t: piece.t[0],
+            y: piece.y[0],
         });
         let [left, right] = [window.columns.start, window.columns.end].map(i64::from);
         let first = lines.start.div_euclid(LINES_PER_TEXEL);
@@ -118,7 +126,7 @@ impl CurveArea {
             let mut spans = RowSpans::default();
             for pass in 0..PASS_COUNT {
                 let line = row * LINES_PER_TEXEL + pass as i32;
-                let mut crossings = [Crossing::default(); 4];
+                let mut crossings = [Crossing::default(); MAX_PIECES + 1];
                 let count = self.cross(line, pass, &mut walks, &mut crossings);
                 emit_spans(&mut crossings[..count], |winding, start, end| {
                     let (start, end) = (start.max(left), end.min(right));
@@ -137,8 +145,8 @@ impl CurveArea {
         &self,
         line: i32,
         pass: usize,
-        walks: &mut [Walk; 3],
-        crossings: &mut [Crossing; 4],
+        walks: &mut [Walk; MAX_PIECES],
+        crossings: &mut [Crossing; MAX_PIECES + 1],
     ) -> usize {
         let y = FIRST_LINE + line * LINE_SPACING;
         let from_start = f64::from(y - self.start[1]);
@@ -153,7 +161,7 @@ impl CurveArea {
                 let t = self.parameter(piece, walk, from_start);
                 *walk = Walk { t, y: from_start };
                 Crossing {
-                    place: self.place(t, pass, from_start),
+                    place: self.place(self.axes[piece.part], t, pass, from_start),
                     winding: piece.winding,
                 }
             };
@@ -192,6 +200,7 @@ impl CurveArea {
     /// Newton's method from the last point of the piece, kept between two bounds.
     fn solve_cubic(&self, piece: &Piece, walk: &Walk, y: f64) -> f64 {
         let direction = f64::from(piece.winding);
+        let y_axis = self.axes[piece.part][1];
         let (mut below, mut above) = (walk.t, piece.t[1]);
         let guarded = |t: f64, below: f64, above: f64| {
             if (t > below && t < above) || (t < below && t > above) {
@@ -201,13 +210,13 @@ impl CurveArea {
             }
         };
         // The parabola that touches the curve at the last point.
-        let slope = self.y.slope(walk.t);
+        let slope = y_axis.slope(walk.t);
         let rise = y - walk.y;
-        let square = slope * slope + 4.0 * self.y.half_bend(walk.t) * rise;
+        let square = slope * slope + 4.0 * y_axis.half_bend(walk.t) * rise;
         let step = 2.0 * rise / (slope + direction * square.max(0.0).sqrt());
         let mut t = guarded(walk.t + step, below, above);
         for _ in 0..MAX_ROOT_STEPS {
-            let error = self.y.at(t) - y;
+            let error = y_axis.at(t) - y;
             if error == 0.0 {
                 break;
             }
@@ -216,15 +225,14 @@ impl CurveArea {
             } else {
                 above = t;
             }
-            let step = -error / self.y.slope(t);
+            let step = -error / y_axis.slope(t);
             // What Taylor's formula leaves of the error after this step.
             let rest = step
                 * step
-                * self
-                    .y
+                * y_axis
                     .half_bend(t)
                     .abs()
-                    .max(self.y.half_bend(t + step).abs());
+                    .max(y_axis.half_bend(t + step).abs());
             if error.abs() <= self.slack || rest <= self.slack {
                 // The step can be too small to leave the bound that `t` has just become.
                 let [low, high] = piece.t;
@@ -240,15 +248,15 @@ impl CurveArea {
     }
 
     /// Where the curve's point at `t` lies among the samples of `pass`.
-    fn place(&self, t: f64, pass: usize, y: f64) -> i64 {
+    fn place(&self, axes: [Axis; 2], t: f64, pass: usize, y: f64) -> i64 {
         let per_texel = i64::from(UNITS_PER_TEXEL);
         let offset = i64::from(self.start[0] - sample_x(pass));
-        let x = self.x.at(t);
+        let x = axes[0].at(t);
         // Halfway between two samples either one will do.
         let nearest = (x as i64 + offset + per_texel / 2).div_euclid(per_texel);
         let sample = (nearest * per_texel - offset) as f64;
         let place = 2 * nearest;
-        if (x - sample).abs() <= NEAR_UNITS && self.touches(t, [sample, y]) {
+        if (x - sample).abs() <= NEAR_UNITS && self.touches(axes, t, [sample, y]) {
             place + 1
         } else if x > sample {
             place + 2
@@ -258,13 +266,13 @@ impl CurveArea {
     }
 
     /// Whether the curve near `t` passes through `point`, up to f64 rounding.
-    fn touches(&self, mut t: f64, point: [f64; 2]) -> bool {
+    fn touches(&self, [along_x, along_y]: [Axis; 2], mut t: f64, point: [f64; 2]) -> bool {
         for _ in 0..MAX_NEAREST_STEPS {
-            let [x, y] = [point[0] - self.x.at(t), point[1] - self.y.at(t)];
+            let [x, y] = [point[0] - along_x.at(t), point[1] - along_y.at(t)];
             if x.abs() <= self.slack && y.abs() <= self.slack {
                 return true;
             }
-            let [dx, dy] = [self.x.slope(t), self.y.slope(t)];
+            let [dx, dy] = [along_x.slope(t), along_y.slope(t)];
             let length = dx * dx + dy * dy;
             if length == 0.0 {
                 return false;
@@ -304,7 +312,7 @@ fn emit_spans(crossings: &mut [Crossing], mut emit: impl FnMut(i32, i64, i64)) {
         return;
     }
     crossings.sort_unstable_by_key(|crossing| crossing.place);
-    for level in [1, 2, -1, -2_i32] {
+    for level in [1, 2, 3, -1, -2, -3_i32] {
         let is_inside = |winding: i32| winding * level.signum() >= level.abs();
         let (mut winding, mut opened) = (0, None);
         for group in crossings.chunk_by(|a, b| a.place == b.place) {

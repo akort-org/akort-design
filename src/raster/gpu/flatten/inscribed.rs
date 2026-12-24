@@ -24,9 +24,10 @@ fn point_at(curve: &Segment, t: f64) -> [f64; 2] {
     match curve {
         Segment::Line(points) => mix(points, &[s, t]),
         Segment::Quad(points) => mix(points, &[s * s, 2.0 * s * t, t * t]),
-        Segment::Cubic(points) => {
+        // Within a unit of the curve, far less than samples lie from texel edges.
+        Segment::Cubic(_) | Segment::Warped(_) => {
             let weights = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
-            mix(points, &weights)
+            mix(curve.points(), &weights)
         }
         Segment::Arc(_) => {
             // The ellipse through the ends is within a unit of the circle, far less than samples lie from texel edges.

@@ -211,7 +211,7 @@ fn only_plain_areas_with_equal_radii_are_circular() {
         place(handle, 0.0),
         place(20.0, 0.0),
     ];
-    assert_eq!(outline[0], Segment::Cubic(corner));
+    assert_eq!(outline[0].points(), corner);
     assert_eq!(
         outline[1],
         Segment::Line([place(20.0, 0.0), place(70.0, 0.0)])

@@ -1,0 +1,118 @@
+//! Cubics whose control points do not lie on the grid.
+
+use super::*;
+
+/// Points at a fraction of a unit, in texels.
+fn random_points(random: &mut Random, size: i32) -> [[f64; 2]; 4] {
+    let whole: [GridPoint; 4] = random_cubic(random, size);
+    whole.map(|p| p.map(|v| (f64::from(v) + f64::from(random.within(-500, 500)) / 1000.0) / 256.0))
+}
+
+/// Whether the outline of a curve and its chord covers a sample, given in units.
+fn covers(texels: [[f64; 2]; 4], [column, row]: [i32; 2], pass: usize) -> bool {
+    let segment = Segment::of_cubic(texels).unwrap();
+    Grid::of(&segment, &window_around(segment.points())).at([column, row], pass) != 0
+}
+
+#[test]
+fn warped_cubics_match_the_reference() {
+    let mut random = Random(23);
+    let mut warped = 0;
+    for size in [200, 700, 2600] {
+        for _ in 0..400 {
+            let segment = Segment::of_cubic(random_points(&mut random, size)).unwrap();
+            warped += usize::from(matches!(segment, Segment::Warped(_)));
+            assert_matches_reference(&segment);
+        }
+    }
+    assert!(warped > 900, "{warped}");
+}
+
+#[test]
+fn points_on_the_grid_leave_the_cubic_alone() {
+    let mut random = Random(29);
+    for _ in 0..200 {
+        let points: [GridPoint; 4] = random.points(2600);
+        let texels = points.map(|p| p.map(|v| f64::from(v) / 256.0));
+        assert_eq!(Segment::of_cubic(texels).unwrap(), Segment::Cubic(points));
+    }
+}
+
+#[test]
+fn the_parts_agree_with_the_corners_and_meet_on_the_diagonal() {
+    let mut random = Random(31);
+    let mut joints = 0;
+    for _ in 0..2_000 {
+        let Segment::Warped(warped) = Segment::of_cubic(random_points(&mut random, 2600)).unwrap()
+        else {
+            continue;
+        };
+        let origin = warped.points[0].map(f64::from);
+        let ends = [(0, 0, 0.0), (1, 3, 1.0)];
+        for (part, point, t) in ends {
+            let [at, ..] = part_of(&warped.parts[part], [t, t]);
+            let grid =
+                [0, 1].map(|axis: usize| f64::from(warped.points[point][axis]) - origin[axis]);
+            let inner = warped.joint == 1.0;
+            assert!(inner || (0..2).all(|axis| (at[axis] - grid[axis]).abs() < 1e-6));
+        }
+        if warped.joint < 1.0 {
+            joints += 1;
+            let [a, b] = warped
+                .parts
+                .map(|part| part_of(&part, [warped.joint; 2])[0]);
+            let size = a[0].abs().max(a[1].abs()).max(1.0);
+            assert!(
+                (0..2).all(|axis| (a[axis] - b[axis]).abs() < 1e-6 * size),
+                "{warped:?}"
+            );
+        }
+    }
+    assert!(joints > 500, "{joints}");
+}
+
+/// Read from the contour lines of an export; the cubic through the rounded points gets every one of them wrong.
+#[test]
+fn samples_of_an_export_lie_on_the_side_that_figma_shows() {
+    type Case = ([[f64; 2]; 4], [i32; 2], usize, bool);
+    #[rustfmt::skip]
+    let cases: [Case; 7] = [
+        // The diagonal from the first to the third point is the shorter one.
+        ([[117.130981, 0.050842], [79.755554, 9.273804], [46.314331, 37.432465], [0.044037, 76.446442]], [55, 31], 1, false),
+        ([[0.380314, 21.58844], [16.098511, 18.931396], [32.927231, 15.194946], [50.353928, 0.913361]], [15, 18], 1, true),
+        // The other diagonal is.
+        ([[0.122101, 0.24411], [38.783768, 25.048187], [64.016495, 60.622467], [86.169968, 92.035522]], [55, 51], 1, true),
+        ([[0.596966, 11.436052], [17.87286, 1.961429], [59.421387, 0.435853], [67.713814, 7.019914]], [34, 3], 1, true),
+        ([[79.988373, 0.713516], [51.326889, 19.843277], [24.200836, 44.777344], [0.230972, 66.850159]], [34, 35], 3, false),
+        // One point lies inside the triangle of the others.
+        ([[0.735817, 0.452877], [43.444, 46.462952], [83.230499, 78.423515], [115.197189, 104.139862]], [33, 33], 3, true),
+        ([[0.202866, 0.378983], [27.430161, 23.951859], [45.495239, 39.501694], [42.037811, 54.63797]], [15, 13], 3, true),
+    ];
+    for (points, texel, pass, is_covered) in cases {
+        assert_eq!(covers(points, texel, pass), is_covered, "{points:?}");
+        let rounded = points.map(|point| snap_point(point).unwrap());
+        let through_grid = Grid::of(&Segment::Cubic(rounded), &window_around(&rounded));
+        assert_eq!(through_grid.at(texel, pass) != 0, !is_covered);
+    }
+}
+
+/// Of the same export: the curve would meet itself just past its start, and Figma cuts it there.
+#[test]
+fn a_cubic_is_cut_where_it_meets_itself() {
+    let whole = [
+        [61.404266, 5.050545],
+        [61.14798, 4.967514],
+        [32.78688, 0.068596],
+        [0.837936, 6.129967],
+    ];
+    let cuts: Vec<f64> = double_points(&whole).collect();
+    assert!(
+        cuts.len() == 1 && (cuts[0] - 0.097).abs() < 0.001,
+        "{cuts:?}"
+    );
+    let rest = part_of(&whole, [cuts[0], 1.0]);
+    assert!(!covers(whole, [44, 3], 1));
+    assert!(covers(rest, [44, 3], 1));
+    let arch = [[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]];
+    assert_eq!(double_points(&arch).count(), 0);
+}

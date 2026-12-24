@@ -5,7 +5,9 @@ use super::*;
 use crate::ir::{CornerRadii, Transform2D};
 use crate::raster::display_list::{Placement, RoundedOutline};
 use crate::raster::exact::curve::reference::{line_winding, outline_winding, sample_point};
-use crate::raster::exact::curve::{RectUse, RoundedRect, Segment, snap_point};
+use crate::raster::exact::curve::{
+    RectUse, RoundedRect, Segment, double_points, part_of, snap_point,
+};
 use crate::raster::geometry::build_rounded_rect_path;
 use PathVerb::{Close, CubicTo, LineTo, MoveTo, QuadTo};
 use tiny_skia::PathBuilder;
@@ -524,14 +526,27 @@ fn fans_and_rows_add_up_to_the_exact_winding() {
         let grid = |index: usize| snap_point(points[index].map(f64::from)).unwrap();
         let raised = |end: usize| {
             let [end, handle] = [points[end], points[1]].map(|p| p.map(f64::from));
-            snap_point([0, 1].map(|axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0)).unwrap()
+            [0, 1].map(|axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0)
         };
-        let contour = vec![
-            Segment::Cubic([grid(0), raised(0), raised(2), grid(2)]),
-            Segment::Cubic([grid(2), grid(3), grid(4), grid(5)]),
-            Segment::Line([grid(5), grid(6)]),
-            Segment::Cubic([grid(6), grid(7), grid(8), grid(9)]),
-        ];
+        let exact = |index: usize| points[index].map(f64::from);
+        let cubic = |whole: [[f64; 2]; 4]| {
+            let ends: Vec<_> = double_points(&whole).chain([1.0]).collect();
+            let starts = [0.0].into_iter().chain(ends.clone());
+            let parts = starts.zip(ends).map(|(from, to)| {
+                let is_whole = to - from == 1.0;
+                let points = if is_whole {
+                    whole
+                } else {
+                    part_of(&whole, [from, to])
+                };
+                Segment::of_cubic(points).unwrap()
+            });
+            parts.collect::<Vec<_>>()
+        };
+        let mut contour = cubic([exact(0), raised(0), raised(2), exact(2)]);
+        contour.extend(cubic([exact(2), exact(3), exact(4), exact(5)]));
+        contour.push(Segment::Line([grid(5), grid(6)]));
+        contour.extend(cubic([exact(6), exact(7), exact(8), exact(9)]));
         let origin = [round % 7, round % 5];
         let canvas = CanvasTransform::from(Transform2D::identity()).cropped_at(origin);
         let mut frame = FrameFlattenTracker::default();

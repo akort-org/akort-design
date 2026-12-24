@@ -7,7 +7,7 @@ use kurbo::{PathEl, Point};
 use super::{CanvasTransform, reject_non_finite};
 use crate::error::DesignResult;
 use crate::raster::display_list::{PathData, PathVerb, RoundedOutline};
-use crate::raster::exact::curve::{GridPoint, Segment};
+use crate::raster::exact::curve::{Segment, double_points, part_of};
 
 /// A path to fill or to clip with; Figma draws the corners of its rounded rect, if there is one, as true circles.
 #[derive(Debug, Clone, Copy)]
@@ -30,18 +30,31 @@ impl<'p> Outline<'p> {
     pub(super) fn edges(&self) -> u64 {
         // A rounded rect has as many corners and sides as its path or more.
         let drawn = self.path.verbs.iter().filter(|verb| draws(**verb)).count();
-        (drawn + self.contours()).max(self.rounded.map_or(0, |_| 9)) as u64
+        (drawn + self.cuts() + self.contours()).max(self.rounded.map_or(0, |_| 9)) as u64
     }
 
     /// Upper bound on the edges of all control polygons.
     pub(super) fn control_edges(&self) -> usize {
-        self.path.points.len() + self.contours()
+        self.path.points.len() + 3 * self.cuts() + self.contours()
     }
 
     pub(super) fn curves(&self) -> usize {
         let is_curve = |verb: &&PathVerb| matches!(verb, PathVerb::QuadTo | PathVerb::CubicTo);
-        let curves = self.path.verbs.iter().filter(is_curve).count();
+        let curves = self.path.verbs.iter().filter(is_curve).count() + self.cuts();
         curves.max(self.rounded.map_or(0, |_| 4))
+    }
+
+    /// Where [`Self::walk`] cuts cubics that meet themselves.
+    fn cuts(&self) -> usize {
+        let mut last = Point::ZERO;
+        let mut cuts = 0;
+        for element in PathElements::new(self.path) {
+            if let PathEl::CurveTo(a, b, p) = element {
+                cuts += double_points(&coordinates([last, a, b, p])).count();
+            }
+            last = element.end_point().unwrap_or(last);
+        }
+        cuts
     }
 
     /// Upper bound on the contours that get a fan.
@@ -75,9 +88,11 @@ impl<'p> Outline<'p> {
             let vertex = canvas_ts.vertex(point);
             reject_non_finite(vertex).map(|()| vertex)
         };
-        let grid = |point: Point| -> DesignResult<GridPoint> {
-            vertex(point)?;
-            canvas_ts.grid_point(point)
+        let curve = |points: [[f64; 2]; 4]| -> DesignResult<Step> {
+            for [x, y] in points {
+                vertex(Point::new(x, y))?;
+            }
+            canvas_ts.cubic(points).map(Step::Curve)
         };
         let mut last = Point::ZERO;
         for element in PathElements::new(self.path) {
@@ -87,12 +102,21 @@ impl<'p> Outline<'p> {
                 PathEl::QuadTo(a, p) => {
                     // Figma makes every quadratic a cubic before it rounds the points.
                     let [b, c] = [last, p].map(|end| end.lerp(a, 2.0 / 3.0));
-                    let points = [grid(last)?, grid(b)?, grid(c)?, grid(p)?];
-                    (Step::Curve(Segment::Cubic(points)), p)
+                    (curve(coordinates([last, b, c, p]))?, p)
                 }
                 PathEl::CurveTo(a, b, p) => {
-                    let points = [grid(last)?, grid(a)?, grid(b)?, grid(p)?];
-                    (Step::Curve(Segment::Cubic(points)), p)
+                    let whole = coordinates([last, a, b, p]);
+                    let mut from = 0.0;
+                    for to in double_points(&whole) {
+                        visit(curve(part_of(&whole, [from, to]))?)?;
+                        from = to;
+                    }
+                    let rest = if from > 0.0 {
+                        part_of(&whole, [from, 1.0])
+                    } else {
+                        whole
+                    };
+                    (curve(rest)?, p)
                 }
                 PathEl::ClosePath => (Step::Close, last),
             };
@@ -124,6 +148,10 @@ pub(super) enum Step {
     Line([f32; 2]),
     Curve(Segment),
     Close,
+}
+
+fn coordinates(points: [Point; 4]) -> [[f64; 2]; 4] {
+    points.map(|point| [point.x, point.y])
 }
 
 fn draws(verb: PathVerb) -> bool {

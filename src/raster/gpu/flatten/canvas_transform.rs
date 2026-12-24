@@ -8,7 +8,7 @@ use crate::ir::Transform2D;
 use crate::raster::display_list::RoundedOutline;
 use crate::raster::effects::UPRIGHT_SLACK;
 use crate::raster::exact::curve::{
-    GridPoint, RectUse, RoundedRect, UNITS_PER_TEXEL, nearest_unit, snap_point,
+    GridPoint, RectUse, RoundedRect, Segment, UNITS_PER_TEXEL, nearest_unit,
 };
 use crate::raster::transforms::transform2d_to_affine;
 
@@ -77,10 +77,12 @@ impl CanvasTransform {
         to_frame([point.x, point.y].map(nearest_unit), self.origin)
     }
 
-    /// [`Self::vertex`] in units of the canvas; fails far outside of any canvas.
-    pub(super) fn grid_point(&self, point: Point) -> DesignResult<GridPoint> {
-        let point = self.to_canvas * point;
-        snap_point([point.x, point.y])
+    /// The curve on the canvas; fails far outside of any canvas.
+    pub(super) fn cubic(&self, points: [[f64; 2]; 4]) -> DesignResult<Segment> {
+        Segment::of_cubic(points.map(|[x, y]| {
+            let point = self.to_canvas * Point::new(x, y);
+            [point.x, point.y]
+        }))
     }
 
     /// A point of the canvas grid in texels of the frame.

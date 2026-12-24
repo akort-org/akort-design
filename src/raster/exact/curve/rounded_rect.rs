@@ -166,14 +166,14 @@ fn cubics(
         let handle = 1.0 - KAPPA;
         let place = |[dx, dy]: [f64; 2], share: f64| {
             let [across, down] = radii.map(|radius| radius * share);
-            snap_point([x + dx * across, y + dy * down])
+            [x + dx * across, y + dy * down]
         };
-        segments[index] = Segment::Cubic([
-            place(to_start, 1.0)?,
-            place(to_start, handle)?,
-            place(to_end, handle)?,
-            place(to_end, 1.0)?,
-        ]);
+        segments[index] = Segment::of_cubic([
+            place(to_start, 1.0),
+            place(to_start, handle),
+            place(to_end, handle),
+            place(to_end, 1.0),
+        ])?;
     }
     Ok(segments)
 }

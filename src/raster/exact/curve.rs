@@ -1,8 +1,9 @@
 //! S13: which samples lie between a curve and its chord.
 //!
-//! Figma does not flatten curves. Their points are placed in canvas texels and rounded to 1/256
-//! texel ([`snap_point`]), and every sample is tested against the exact curve. We draw a curve as one
-//! chord of the triangle fan and add [`CurveRow`]s for the area between chord and curve.
+//! Figma does not flatten curves. It draws a cubic with triangles over its control points, which are
+//! placed in canvas texels and rounded to 1/256 texel ([`snap_point`]), and tests every sample against
+//! the exact curve ([`Warped`]). We draw a curve as one chord of the triangle fan and add
+//! [`CurveRow`]s for the area between chord and curve.
 //!
 //! The loop runs along the curve and back along the chord. Its winding is positive where it runs
 //! counter-clockwise on the screen, as in a fan. A sample on the chord follows the top-left rule: a
@@ -24,10 +25,12 @@ mod crossings;
 mod prepare;
 pub mod reference;
 mod rounded_rect;
+mod warped;
 
 pub use arc::Arc;
 pub use prepare::CurveArea;
 pub use rounded_rect::{RectUse, RoundedRect};
+pub use warped::{Warped, double_points, part_of};
 
 pub const UNITS_PER_TEXEL: i32 = 256;
 
@@ -35,7 +38,7 @@ pub const UNITS_PER_TEXEL: i32 = 256;
 pub const MAX_COORDINATE_TEXELS: i32 = 1 << 21;
 
 /// The most rows one curve needs per texel row.
-pub const MAX_ROWS_PER_TEXEL_ROW: usize = 4;
+pub const MAX_ROWS_PER_TEXEL_ROW: usize = 6;
 
 const COORDINATE_LIMIT: &str = "MAX_CURVE_COORDINATE_TEXELS";
 
@@ -45,11 +48,13 @@ const TIE_QUANTA_PER_UNIT: f64 = 1024.0;
 /// A point in 1/256 texel of the canvas.
 pub type GridPoint = [i32; 2];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Segment {
     Line([GridPoint; 2]),
     Quad([GridPoint; 3]),
+    /// A cubic through the grid points themselves.
     Cubic([GridPoint; 4]),
+    Warped(Warped),
     Arc(Arc),
 }
 
@@ -60,6 +65,7 @@ impl Segment {
             Self::Line(points) => points,
             Self::Quad(points) => points,
             Self::Cubic(points) => points,
+            Self::Warped(warped) => &warped.points,
             Self::Arc(arc) => &arc.points,
         }
     }

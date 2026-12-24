@@ -3,7 +3,7 @@
 use super::arc::RADIUS_ONE;
 use super::crossings::sample_x;
 use super::prepare::{FIRST_LINE, LINE_SPACING};
-use super::{Arc, GridPoint, Segment, UNITS_PER_TEXEL, check_points};
+use super::{Arc, GridPoint, Segment, UNITS_PER_TEXEL, Warped, check_points, part_of};
 use crate::error::DesignResult;
 
 /// A point this close to the curve, in units, counts as on it.
@@ -12,6 +12,8 @@ const TOUCH_UNITS: f64 = 1.0 / (1_u64 << 30) as f64;
 const FLAT_BITS: u32 = 36;
 /// Coordinates grow by 3 bits per level and the curve shrinks by 1, so 40 levels stay in i128.
 const MAX_LEVELS: u32 = 40;
+/// The bits that this adds still fit into i128, because so fine a curve is flat after fewer levels.
+const WARPED_UNIT: i128 = 1 << 16;
 
 /// The canvas position of a sample in units.
 pub fn sample_point(column: i32, row: i32, pass: usize) -> [i64; 2] {
@@ -77,22 +79,30 @@ pub fn loop_winding(segment: &Segment, point: [i64; 2]) -> DesignResult<i32> {
             (cubic, 3)
         }
         Segment::Cubic(points) => (points.each_ref().map(offset), 1),
+        Segment::Warped(warped) => return Ok(warped_winding(warped, point)),
     };
-    let chord = [segment.end(), segment.start()];
-    let mut around = Around {
-        left: crossing(chord, point, false),
-        right: crossing(chord, point, true),
-        is_on: false,
-    };
+    let mut around = Around::chord([segment.end(), segment.start()], point);
     around.add(cubic, unit, 0);
-    let Around { left, right, is_on } = around;
-    Ok(if !is_on {
-        right
-    } else if left.signum() != right.signum() {
-        0
-    } else {
-        left.signum() * left.abs().min(right.abs())
-    })
+    Ok(around.winding())
+}
+
+/// The parts of the curve in steps of `1 / WARPED_UNIT` unit, a little coarser than the rows are.
+fn warped_winding(warped: &Warped, point: [i64; 2]) -> i32 {
+    let [start, .., end] = warped.points;
+    let mut around = Around::chord([end, start], point);
+    let ranges = [[0.0, warped.joint], [warped.joint, 1.0]];
+    for (part, range) in warped.parts.iter().zip(ranges) {
+        if range[0] < range[1] {
+            let cubic = part_of(part, range).map(|p| {
+                [0, 1].map(|axis: usize| {
+                    let from_point = i128::from(start[axis]) - i128::from(point[axis]);
+                    from_point * WARPED_UNIT + (p[axis] * WARPED_UNIT as f64).round() as i128
+                })
+            });
+            around.add(cubic, WARPED_UNIT, 0);
+        }
+    }
+    around.winding()
 }
 
 /// The triangle around the arc by the top-left rule, without what the circle cuts off its corner; arcs run clockwise.
@@ -132,6 +142,25 @@ struct Around {
 }
 
 impl Around {
+    fn chord(chord: [GridPoint; 2], point: [i64; 2]) -> Self {
+        Self {
+            left: crossing(chord, point, false),
+            right: crossing(chord, point, true),
+            is_on: false,
+        }
+    }
+
+    fn winding(&self) -> i32 {
+        let Self { left, right, is_on } = *self;
+        if !is_on {
+            right
+        } else if left.signum() != right.signum() {
+            0
+        } else {
+            left.signum() * left.abs().min(right.abs())
+        }
+    }
+
     /// Adds the crossings of a cubic whose coordinates count in `1 / unit`.
     fn add(&mut self, cubic: [[i128; 2]; 4], unit: i128, level: u32) {
         let [a, b, c, d] = cubic;

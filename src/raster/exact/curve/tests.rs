@@ -8,6 +8,7 @@ use crate::raster::exact::PASS_COUNT;
 mod arcs;
 mod chords;
 mod outline;
+mod warped;
 
 use outline::{assert_fan_and_rows, print_time};
 

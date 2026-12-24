@@ -13,8 +13,8 @@ pub struct Placed {
 }
 
 impl Placed {
-    fn grid(self, [x, y]: [f32; 2]) -> GridPoint {
-        let (ts, [x, y]) = (self.transform, [x, y].map(f64::from));
+    fn grid(self, [x, y]: [f64; 2]) -> GridPoint {
+        let ts = self.transform;
         let row = |a: f32, b: f32, c: f32| {
             (f64::from(a) * x + f64::from(b) * y + f64::from(c)) * f64::from(self.per_px)
         };
@@ -31,23 +31,35 @@ pub struct Region {
 
 impl Region {
     pub fn of_path(path: &PathData, rule: PathFillRule, placed: Placed) -> Self {
-        let mut points = path.points.iter().map(|point| placed.grid(*point));
+        let mut points = path.points.iter().map(|point| point.map(f64::from));
         let mut next = || points.next().unwrap();
         let mut contours: Vec<Vec<Segment>> = Vec::new();
-        let mut last = [0; 2];
+        let mut from = [0.0; 2];
         for verb in &path.verbs {
-            let segment = match verb {
+            let points = match verb {
                 PathVerb::MoveTo => {
-                    last = next();
+                    from = next();
                     contours.push(Vec::new());
                     continue;
                 }
                 PathVerb::Close => continue,
-                PathVerb::LineTo => Segment::Line([last, next()]),
-                PathVerb::QuadTo => Segment::Quad([last, next(), next()]),
-                PathVerb::CubicTo => Segment::Cubic([last, next(), next(), next()]),
+                PathVerb::LineTo => vec![from, next()],
+                PathVerb::QuadTo => {
+                    let [handle, to] = [next(), next()];
+                    let raised = |end: [f64; 2]| {
+                        [0, 1].map(|axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0)
+                    };
+                    vec![from, raised(from), raised(to), to]
+                }
+                PathVerb::CubicTo => vec![from, next(), next(), next()],
             };
-            last = segment.end();
+            from = points[points.len() - 1];
+            let grid: Vec<_> = points.into_iter().map(|point| placed.grid(point)).collect();
+            let segment = match grid[..] {
+                [a, b] => Segment::Line([a, b]),
+                [a, b, c, d] => Segment::Cubic([a, b, c, d]),
+                _ => unreachable!("lines have two points and curves four"),
+            };
             contours.last_mut().unwrap().push(segment);
         }
         contours.retain(|contour| !contour.is_empty());

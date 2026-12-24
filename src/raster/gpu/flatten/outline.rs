@@ -85,8 +85,10 @@ impl<'p> Outline<'p> {
                 PathEl::MoveTo(p) => (Step::Start(vertex(p)?), p),
                 PathEl::LineTo(p) => (Step::Line(vertex(p)?), p),
                 PathEl::QuadTo(a, p) => {
-                    let points = [grid(last)?, grid(a)?, grid(p)?];
-                    (Step::Curve(Segment::Quad(points)), p)
+                    // Figma makes every quadratic a cubic before it rounds the points.
+                    let [b, c] = [last, p].map(|end| end.lerp(a, 2.0 / 3.0));
+                    let points = [grid(last)?, grid(b)?, grid(c)?, grid(p)?];
+                    (Step::Curve(Segment::Cubic(points)), p)
                 }
                 PathEl::CurveTo(a, b, p) => {
                     let points = [grid(last)?, grid(a)?, grid(b)?, grid(p)?];

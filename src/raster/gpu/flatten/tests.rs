@@ -521,8 +521,12 @@ fn fans_and_rows_add_up_to_the_exact_winding() {
             .collect();
         let shape = path(&verbs, &points);
         let grid = |index: usize| snap_point(points[index].map(f64::from)).unwrap();
+        let raised = |end: usize| {
+            let [end, handle] = [points[end], points[1]].map(|p| p.map(f64::from));
+            snap_point([0, 1].map(|axis: usize| (end[axis] + 2.0 * handle[axis]) / 3.0)).unwrap()
+        };
         let contour = vec![
-            Segment::Quad([grid(0), grid(1), grid(2)]),
+            Segment::Cubic([grid(0), raised(0), raised(2), grid(2)]),
             Segment::Cubic([grid(2), grid(3), grid(4), grid(5)]),
             Segment::Line([grid(5), grid(6)]),
             Segment::Cubic([grid(6), grid(7), grid(8), grid(9)]),

@@ -262,7 +262,7 @@ fn thin_arc_stroke(w: f32, h: f32, arc: EllipseArc, stroke: &Stroke) -> Option<T
     Some(ThinStroke { path, weight })
 }
 
-/// The radius of an `ELLIPSE` that is a whole circle without a hole, which Figma draws like a rounded rect of that radius.
+/// The radius of an `ELLIPSE` that is a whole circle without a hole, which Figma draws like a rounded rect of that radius; no export shows a turned one, which keeps cubics.
 pub(crate) fn circle_radius(node: &NodeRecord, w: f32, h: f32) -> Option<f32> {
     let is_ellipse = node.kind == NodeKind::Ellipse && w > 0.0;
     (is_ellipse && is_circle(w, h, node.ellipse_arc)).then_some(w * 0.5)

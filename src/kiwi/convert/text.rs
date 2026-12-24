@@ -20,8 +20,11 @@ use super::paints::{
 use super::utf::{color_to_kiwi, utf8_offset_to_utf16};
 use super::variables::make_variable_alias_data;
 
+mod features;
 mod run_styles;
 
+pub(super) use features::emit_ot_features;
+use features::features_over;
 pub(super) use run_styles::stated_text_runs;
 use run_styles::{set_solid_text_paint, text_runs};
 
@@ -257,26 +260,7 @@ fn text_style_from_nc_with_mode(
             set_solid_text_paint(&mut style, &converted);
         }
     }
-    if let Some(on) = nc
-        .field("toggledOnOTFeatures")
-        .and_then(KiwiValue::as_array)
-    {
-        for item in on {
-            if let Some(tag) = item.as_str() {
-                style.opentype_features.insert(tag.to_owned(), 1);
-            }
-        }
-    }
-    if let Some(off) = nc
-        .field("toggledOffOTFeatures")
-        .and_then(KiwiValue::as_array)
-    {
-        for item in off {
-            if let Some(tag) = item.as_str() {
-                style.opentype_features.insert(tag.to_owned(), 0);
-            }
-        }
-    }
+    style.opentype_features = features_over(nc, &base.opentype_features);
     style
 }
 
@@ -390,32 +374,6 @@ pub(super) fn font_name_to_kiwi(font: &FontSpec) -> KiwiValue {
     );
     map.insert("postscript".to_owned(), KiwiValue::String(String::new()));
     KiwiValue::Object(map)
-}
-
-pub(super) fn emit_ot_features(
-    map: &mut BTreeMap<String, KiwiValue>,
-    features: &BTreeMap<String, u32>,
-    schema: &KiwiSchema,
-) {
-    let mut on = Vec::new();
-    let mut off = Vec::new();
-    for (tag, &val) in features {
-        let upper = tag.to_ascii_uppercase();
-        if schema.enum_value("OpenTypeFeature", &upper).is_none() {
-            continue;
-        }
-        if val != 0 {
-            on.push(KiwiValue::enum_named(upper));
-        } else {
-            off.push(KiwiValue::enum_named(upper));
-        }
-    }
-    if !on.is_empty() {
-        map.insert("toggledOnOTFeatures".to_owned(), KiwiValue::Array(on));
-    }
-    if !off.is_empty() {
-        map.insert("toggledOffOTFeatures".to_owned(), KiwiValue::Array(off));
-    }
 }
 
 fn solid_parts(paint: Option<&Paint>) -> Option<(ColorRgba, Option<&str>)> {
@@ -537,6 +495,9 @@ pub(super) fn build_text_data_kiwi(
             }
             _ => None,
         };
+        let mut text_fields = BTreeMap::new();
+        let text_features = &text.default_style.opentype_features;
+        emit_ot_features(&mut text_fields, text_features, schema, |_| false)?;
         let mut override_table = Vec::with_capacity(style_entries.len());
         for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();
@@ -631,7 +592,10 @@ pub(super) fn build_text_data_kiwi(
             {
                 ov.insert("fillPaints".to_owned(), KiwiValue::Array(vec![sk]));
             }
-            emit_ot_features(&mut ov, &style.opentype_features, schema);
+            // A run says so where it leaves out a feature of the whole text.
+            emit_ot_features(&mut ov, &style.opentype_features, schema, |field| {
+                text_fields.contains_key(field)
+            })?;
             override_table.push(KiwiValue::Object(ov));
         }
 
@@ -674,6 +638,15 @@ pub(super) fn build_text_data_kiwi(
     }
 
     Ok(KiwiValue::Object(td))
+}
+
+fn in_text(node: &NodeRecord, err: DesignError) -> DesignError {
+    match err {
+        DesignError::Validation(message) => {
+            DesignError::Validation(format!("text `{}`: {message}", node.id.as_str()))
+        }
+        other => other,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,7 +746,10 @@ pub(super) fn export_node_text_and_derived(
     if let Some(ml) = text.max_lines {
         nc.insert("maxLines".to_owned(), KiwiValue::Int(ml as i32));
     }
-    emit_ot_features(nc, &text.default_style.opentype_features, schema);
+    emit_ot_features(nc, &text.default_style.opentype_features, schema, |field| {
+        raw_nc.is_some_and(|raw| raw.field(field).is_some())
+    })
+    .map_err(|err| in_text(node, err))?;
     let raw_text_data = raw_nc.and_then(|raw| raw.field("textData"));
     nc.insert(
         "textData".to_owned(),
@@ -785,7 +761,8 @@ pub(super) fn export_node_text_and_derived(
             resolve_var_guid,
             sha256_to_wire,
             raw_text_data,
-        )?,
+        )
+        .map_err(|err| in_text(node, err))?,
     );
 
     // Reuse preserved derivedTextData verbatim when text shaping is unchanged; otherwise consume PreparedRenderData.

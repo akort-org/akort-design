@@ -143,8 +143,27 @@ impl Default for TextStyle {
     }
 }
 
+/// Features that are off where nothing is said, and that a file only names to turn them on.
+const OFF_BY_DEFAULT: [&str; 14] = [
+    "lnum", "onum", "pnum", "tnum", "frac", "afrc", "smcp", "c2sc", "pcap", "c2pc", "unic", "titl",
+    "subs", "sups",
+];
+
+/// Sets an OpenType feature by its lower-case tag; one that is off anyway is left out.
+pub fn set_opentype_feature(features: &mut BTreeMap<String, u32>, tag: &str, value: u32) {
+    let tag = tag.to_ascii_lowercase();
+    if value == 0 && OFF_BY_DEFAULT.contains(&tag.as_str()) {
+        features.remove(&tag);
+    } else {
+        features.insert(tag, value);
+    }
+}
+
 impl TextStyle {
     pub fn normalize(&mut self) {
+        for (tag, value) in std::mem::take(&mut self.opentype_features) {
+            set_opentype_feature(&mut self.opentype_features, &tag, value);
+        }
         self.font_size = normalize_f32(self.font_size);
         self.line_height.normalize();
         self.letter_spacing.normalize();

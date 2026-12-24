@@ -11,6 +11,7 @@ use crate::ir::paint::{
 };
 use crate::ir::text::{
     FontSpec, LetterSpacing, LineHeight, TextCase, TextData, TextDecoration, TextRun, TextStyle,
+    set_opentype_feature,
 };
 use crate::scene::tree::{is_effect_style_key, is_fill_style_key, is_stroke_style_key};
 
@@ -166,7 +167,9 @@ impl TextRunOverride {
             None => (base.color, base.color_token.clone()),
         };
         let mut opentype_features = base.opentype_features.clone();
-        opentype_features.extend(self.opentype_features.clone());
+        for (tag, value) in &self.opentype_features {
+            set_opentype_feature(&mut opentype_features, tag, *value);
+        }
         TextStyle {
             font: self.font.clone().unwrap_or_else(|| base.font.clone()),
             font_size: self.font_size.unwrap_or(base.font_size),

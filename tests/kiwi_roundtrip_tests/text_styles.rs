@@ -1,0 +1,165 @@
+//! What a text style says about its letters: `.akdesign` to `.fig` and back, with the fields on the wire.
+
+use akort_design::error::DesignError;
+use akort_design::ir::{
+    AkDesignDocument, AssetStore, ColorRgba, NodeId, NodeRecord, ParseMode, TextData,
+};
+use akort_design::kiwi::KiwiFigCompiler;
+use akort_design::lang::{AkDesignFormatter, AkDesignParser};
+use akort_design::traits::{DesignFormatter as _, DesignParser as _, FigCompiler as _};
+use serde_json::{Value, json};
+
+use crate::common::decode_fig_message_parts;
+
+/// A board with the text `abcd` in Inter, with `attrs` on the text and `body` in it.
+fn document(attrs: &str, body: &str) -> AkDesignDocument {
+    let source = format!(
+        "design \"T\" version=1 {{\n  artboard \"Board\" id=\"board\" w=400 h=300 {{\n    text \"abcd\" id=\"t\" name=\"T\" x=8 y=8 w=100 h=40 font=\"Inter\" weight=400 size=20 color=#000000 {attrs} {{ {body} }}\n  }}\n}}\n"
+    );
+    parse(&source)
+}
+
+fn parse(source: &str) -> AkDesignDocument {
+    AkDesignParser::new()
+        .parse(source, ParseMode::LosslessImport)
+        .unwrap_or_else(|err| panic!("{err}\n{source}"))
+        .document
+}
+
+fn compile(doc: &AkDesignDocument) -> Result<Vec<u8>, DesignError> {
+    KiwiFigCompiler::new().compile_fig(doc, &AssetStore::default(), None)
+}
+
+fn import(fig: &[u8]) -> AkDesignDocument {
+    KiwiFigCompiler::new().import_fig(fig).expect("import").0
+}
+
+fn text_id(doc: &AkDesignDocument) -> NodeId {
+    let is_text = |node: &&NodeRecord| node.name == "T";
+    let node = doc.nodes.values().find(is_text).expect("text node");
+    node.id.clone()
+}
+
+fn text_of(doc: &AkDesignDocument) -> TextData {
+    doc.nodes[&text_id(doc)].text.clone().expect("text")
+}
+
+/// The record of the text node in `fig`.
+fn wire(fig: &[u8]) -> Value {
+    let (nodes, _) = decode_fig_message_parts(fig);
+    let mut records = nodes.into_values().flatten();
+    let text = records.find(|node| node["type"] == json!("TEXT"));
+    text.expect("text on the wire")
+}
+
+/// Compiles the text, checks that it comes back the same through `.fig` and through its own source, and returns its record.
+fn round_trip(attrs: &str, body: &str) -> Value {
+    let authored = document(attrs, body);
+    let fig = compile(&authored).unwrap_or_else(|err| panic!("{attrs}: {err}"));
+    let imported = import(&fig);
+    assert_eq!(text_of(&imported), text_of(&authored), "{attrs} {body}");
+    let source = AkDesignFormatter::new().format(&imported);
+    assert_eq!(text_of(&parse(&source)), text_of(&authored), "{source}");
+    assert_eq!(compile(&imported).expect("compile again"), fig, "{attrs}");
+    wire(&fig)
+}
+
+#[test]
+fn opentype_features_reach_the_field_figma_keeps_them_in() {
+    for (features, field, value) in [
+        ("frac=1", "fontVariantNumericFraction", json!("DIAGONAL")),
+        ("afrc=1", "fontVariantNumericFraction", json!("STACKED")),
+        ("tnum=1", "fontVariantNumericSpacing", json!("TABULAR")),
+        ("pnum=1", "fontVariantNumericSpacing", json!("PROPORTIONAL")),
+        ("lnum=1", "fontVariantNumericFigure", json!("LINING")),
+        ("onum=1", "fontVariantNumericFigure", json!("OLDSTYLE")),
+        ("smcp=1", "fontVariantCaps", json!("SMALL")),
+        ("smcp=1, c2sc=1", "fontVariantCaps", json!("ALL_SMALL")),
+        ("subs=1", "fontVariantPosition", json!("SUB")),
+        ("sups=1", "fontVariantPosition", json!("SUPER")),
+        ("liga=0", "fontVariantCommonLigatures", json!(false)),
+        ("calt=0", "fontVariantContextualLigatures", json!(false)),
+        ("dlig=1", "fontVariantDiscretionaryLigatures", json!(true)),
+        ("hlig=1", "fontVariantHistoricalLigatures", json!(true)),
+        ("ordn=1", "fontVariantOrdinal", json!(true)),
+        ("zero=1", "fontVariantSlashedZero", json!(true)),
+        (
+            "ss02=1, cv11=1",
+            "toggledOnOTFeatures",
+            json!(["CV11", "SS02"]),
+        ),
+        ("liga=1", "toggledOnOTFeatures", json!(["LIGA"])),
+        (
+            "pcap=1, c2pc=1",
+            "toggledOnOTFeatures",
+            json!(["C2PC", "PCAP"]),
+        ),
+        (
+            "kern=0, dlig=0",
+            "toggledOffOTFeatures",
+            json!(["DLIG", "KERN"]),
+        ),
+    ] {
+        let node = round_trip(&format!("opentype={{{features}}}"), "");
+        assert_eq!(node[field], value, "{features}");
+    }
+    let node = round_trip("", "");
+    let fields = node.as_object().expect("record").keys();
+    let features = fields.filter(|key| key.starts_with("fontVariant") || key.contains("OTFeat"));
+    assert_eq!(features.count(), 0, "a plain text states no feature");
+}
+
+#[test]
+fn a_run_says_which_features_of_the_text_it_leaves_out() {
+    let runs = "span start=0 end=2 font=\"Inter\" size=20 color=#000000 opentype={frac=1}
+      span start=2 end=3 font=\"Inter\" size=20 color=#000000 opentype={tnum=1, calt=0, ss02=1}";
+    let node = round_trip("opentype={tnum=1, calt=0, ss02=1}", runs);
+    let rows = &node["textData"]["styleOverrideTable"];
+    assert_eq!(rows[0]["fontVariantNumericFraction"], json!("DIAGONAL"));
+    assert_eq!(rows[0]["fontVariantNumericSpacing"], json!("NORMAL"));
+    assert_eq!(rows[0]["fontVariantContextualLigatures"], json!(true));
+    assert_eq!(rows[0]["toggledOnOTFeatures"], json!([]));
+    assert_eq!(rows[1]["fontVariantNumericSpacing"], json!("TABULAR"));
+}
+
+#[test]
+fn an_edit_keeps_the_features_and_taking_one_away_is_stated() {
+    let fig = compile(&document("opentype={tnum=1, calt=0}", "")).expect("compile");
+    let mut doc = import(&fig);
+    let id = text_id(&doc);
+    let edit = |doc: &mut AkDesignDocument, change: &dyn Fn(&mut TextData)| {
+        let node = doc.nodes.get_mut(&id).expect("node");
+        change(node.text.as_mut().expect("text"));
+        wire(&compile(doc).expect("compile the edit"))
+    };
+    let node = edit(&mut doc, &|text| {
+        text.default_style.color = Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0));
+    });
+    assert_eq!(node["fontVariantNumericSpacing"], json!("TABULAR"));
+    assert_eq!(node["fontVariantContextualLigatures"], json!(false));
+    let node = edit(&mut doc, &|text| {
+        text.default_style.opentype_features.clear()
+    });
+    assert_eq!(node["fontVariantNumericSpacing"], json!("NORMAL"));
+    assert_eq!(node["fontVariantContextualLigatures"], json!(true));
+}
+
+#[test]
+fn features_a_fig_file_cannot_hold_are_an_error() {
+    for features in ["salt=2", "abcd=1", "tnum=1, pnum=1", "c2sc=1"] {
+        let err = compile(&document(&format!("opentype={{{features}}}"), "")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("OpenType features"),
+            "{features}: {message}"
+        );
+        assert!(message.contains("text `t`"), "{message}");
+    }
+}
+
+#[test]
+fn feature_tags_have_one_spelling_and_off_by_default_is_left_out() {
+    let text = text_of(&document("opentype={SS02=1, tnum=0, calt=0}", ""));
+    let features: Vec<_> = text.default_style.opentype_features.into_iter().collect();
+    assert_eq!(features, [("calt".to_owned(), 0), ("ss02".to_owned(), 1)]);
+}

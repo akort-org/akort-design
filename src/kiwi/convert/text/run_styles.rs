@@ -9,6 +9,7 @@ use crate::kiwi::convert::paints::paint_from_kiwi;
 use crate::kiwi::convert::utf::{guid_from_kiwi, is_unset_guid, utf16_offset_to_utf8};
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 
+use super::features::stated_features;
 use super::text_style_from_nc;
 
 const UNRESOLVED: &str = "TextPropertyRunStyleUnresolved";
@@ -217,7 +218,7 @@ fn stated_style(
         color: style.color.map(|color| TextRunColor { color, token }),
         text_case: states("textCase").then_some(style.text_case),
         decoration: states("textDecoration").then_some(style.decoration),
-        opentype_features: style.opentype_features,
+        opentype_features: stated_features(entry),
     }
 }
 

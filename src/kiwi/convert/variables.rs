@@ -754,7 +754,11 @@ pub(super) fn emit_internal_canvas_resources(
                     KiwiValue::enum_named(text_decoration_to_wire(ts.decoration)),
                 );
             }
-            emit_ot_features(&mut s_nc, &ts.opentype_features, schema);
+            let raw = raw_entry.as_ref().map(|(raw, _)| raw);
+            emit_ot_features(&mut s_nc, &ts.opentype_features, schema, |field| {
+                raw.is_some_and(|raw| raw.field(field).is_some())
+            })
+            .map_err(|err| DesignError::Validation(format!("text style `{style_name}`: {err}")))?;
         }
         if !style.effects.is_empty() {
             let ke: Vec<KiwiValue> = style

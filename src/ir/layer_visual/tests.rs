@@ -86,7 +86,7 @@ fn red_run() -> TextRunOverride {
             color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
             token: Some("t/red".to_owned()),
         }),
-        opentype_features: BTreeMap::from([("SMCP".to_owned(), 1)]),
+        opentype_features: BTreeMap::from([("smcp".to_owned(), 1)]),
         ..TextRunOverride::default()
     }
 }
@@ -434,7 +434,7 @@ fn heap_bytes_count_the_struct_the_fields_and_what_they_own() {
     let dashes = 2 * size_of::<f32>();
     let entry_slots = 3 * size_of::<(Box<str>, Option<Box<str>>)>();
     let runs = size_of::<TextRunOverride>() + size_of::<(String, u32)>();
-    let run_names = "t/redSMCP7:1".len();
+    let run_names = "t/redsmcp7:1".len();
     let visual = LayerVisualOverride::new(fields);
     assert_eq!(
         visual.heap_bytes(),
@@ -457,7 +457,7 @@ fn text_runs_replace_those_of_the_layer_and_inherit_its_style() {
         font_size: 20.0,
         color: Some(ColorRgba::new(0.0, 0.0, 1.0, 1.0)),
         color_token: Some("t/blue".to_owned()),
-        opentype_features: BTreeMap::from([("LIGA".to_owned(), 0)]),
+        opentype_features: BTreeMap::from([("liga".to_owned(), 0)]),
         ..TextStyle::default()
     };
     let old = TextRun {
@@ -490,7 +490,7 @@ fn text_runs_replace_those_of_the_layer_and_inherit_its_style() {
         font_size: 8.0,
         color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
         color_token: Some("t/red".to_owned()),
-        opentype_features: BTreeMap::from([("LIGA".to_owned(), 0), ("SMCP".to_owned(), 1)]),
+        opentype_features: BTreeMap::from([("liga".to_owned(), 0), ("smcp".to_owned(), 1)]),
         ..base
     };
     let run = |start, end, style| TextRun { start, end, style };

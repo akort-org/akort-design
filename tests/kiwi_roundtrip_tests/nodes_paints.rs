@@ -89,7 +89,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                     color_token: None,
                     text_case: TextCase::Original,
                     decoration: TextDecoration::None,
-                    opentype_features: BTreeMap::from([("LIGA".to_owned(), 1)]),
+                    opentype_features: BTreeMap::from([("liga".to_owned(), 1)]),
                 },
                 runs: vec![TextRun {
                     start: world_start,

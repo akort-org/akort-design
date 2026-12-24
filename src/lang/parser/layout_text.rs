@@ -2,7 +2,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     Align, AutoLayout, GridPlacement, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle,
     NodeKind, NodeRecord, Padding, SizingMode, TextAlign, TextAlignVertical, TextAutoResize,
-    TextCase, TextData, TextDecoration, TextRun, TextStyle,
+    TextCase, TextData, TextDecoration, TextRun, TextStyle, set_opentype_feature,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -560,7 +560,7 @@ impl<'a> Parser<'a> {
                         self.advance();
                     }
                     let val = self.expect_u32("opentype feature value")?;
-                    ts.opentype_features.insert(tag, val);
+                    set_opentype_feature(&mut ts.opentype_features, &tag, val);
                     if self.peek().kind == TokenKind::Comma {
                         self.advance();
                     }

@@ -302,7 +302,7 @@ fn f203_openpencil_timeout_kills_process_group_and_caps_logs() {
 
 #[test]
 fn f206_cache_version_r4_skips_r3_artifact() {
-    assert!(COMPILER_VERSION.ends_with("-r10"));
+    assert!(COMPILER_VERSION.ends_with("-r11"));
     let d = TempDir::new().expect("d");
     wf(
         d.path(),

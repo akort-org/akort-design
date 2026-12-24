@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     Align, AutoLayout, ConstraintAxis, GridPlacement, GridTrack, Justify, LayoutMode, NodeId,
     NodeRecord, Padding, SizingMode, WireGuid,
@@ -80,6 +81,48 @@ fn grid_child_align_from_wire(s: Option<&str>) -> Option<Align> {
         Some("MAX") => Some(Align::End),
         _ => None,
     }
+}
+
+/// `None` for what a grid cell cannot do in Figma, where a child that fills its cell says so by its size.
+fn grid_child_align_to_wire(align: Align) -> Option<&'static str> {
+    match align {
+        Align::Start => Some("MIN"),
+        Align::Center => Some("CENTER"),
+        Align::End => Some("MAX"),
+        Align::Stretch | Align::SpaceBetween | Align::Baseline => None,
+    }
+}
+
+/// Writes how `node` lies in its grid cell.
+pub(super) fn emit_grid_child_align(
+    nc: &mut BTreeMap<String, KiwiValue>,
+    node: &NodeRecord,
+) -> DesignResult<()> {
+    let Some(placement) = node.grid_placement else {
+        return Ok(());
+    };
+    for (field, attr, align) in [
+        (
+            "gridChildHorizontalAlign",
+            "grid-align-x",
+            placement.grid_child_horizontal_align,
+        ),
+        (
+            "gridChildVerticalAlign",
+            "grid-align-y",
+            placement.grid_child_vertical_align,
+        ),
+    ] {
+        let Some(align) = align else { continue };
+        let wire = grid_child_align_to_wire(align).ok_or_else(|| {
+            DesignError::Validation(format!(
+                "node `{}`: `{attr}={align:?}` cannot be written to a .fig file; use start, center or end, or let the child fill its cell with `w=fill` or `h=fill`",
+                node.id.as_str()
+            ))
+        })?;
+        nc.insert(field.to_owned(), KiwiValue::enum_named(wire));
+    }
+    Ok(())
 }
 
 pub(super) fn align_to_stack_align_wire(a: Align) -> &'static str {

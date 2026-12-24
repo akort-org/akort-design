@@ -4,7 +4,7 @@ use cosmic_text::{Align, AttrsList, Wrap};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    LineHeight, ShapedText, TextAlign, TextAlignVertical, TextAutoResize, TextData, TextMetrics,
+    LineHeight, ShapedText, TextAlign, TextAlignVertical, TextData, TextGrowth, TextMetrics,
     TextStyle,
 };
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
@@ -36,12 +36,11 @@ pub(super) fn shape_with_state(
     let align = map_align(text.align);
     let width_opt = max_width.filter(|w| w.is_finite()).map(|w| w.max(0.0));
     let height_opt = max_height.filter(|h| h.is_finite()).map(|h| h.max(0.0));
-    let single_line_truncate = text.auto_resize == TextAutoResize::Truncate
-        && text.max_lines == Some(1)
-        && width_opt.is_some();
-    let wrap = match text.auto_resize {
-        TextAutoResize::WidthAndHeight => Wrap::None,
-        TextAutoResize::None | TextAutoResize::Height | TextAutoResize::Truncate => {
+    let single_line_truncate =
+        text.auto_resize.truncates() && text.max_lines == Some(1) && width_opt.is_some();
+    let wrap = match text.auto_resize.growth() {
+        TextGrowth::WidthAndHeight => Wrap::None,
+        TextGrowth::None | TextGrowth::Height => {
             if width_opt.is_some() && !single_line_truncate {
                 Wrap::WordOrGlyph
             } else {
@@ -76,7 +75,15 @@ pub(super) fn shape_with_state(
     }
 
     let max_lines = text.max_lines.map(|n| n as usize);
-    let height_truncates = text.auto_resize == TextAutoResize::Truncate && height_opt.is_some();
+    // A box that grew with its text is a whole number of lines high, whose height may differ a little from ours.
+    let slack = match text.auto_resize.growth() {
+        TextGrowth::None => 0.0,
+        TextGrowth::WidthAndHeight | TextGrowth::Height => 0.5,
+    };
+    let is_cut_off = |line_top: f32, line_height: f32| {
+        let max_height = height_opt.filter(|_| text.auto_resize.truncates());
+        max_height.is_some_and(|max_h| line_top + line_height > max_h + slack * line_height)
+    };
 
     let mut kept_tracker = BudgetTracker::new(budget, 0)?;
     let mut para_texts: Vec<String> = Vec::new();
@@ -222,11 +229,7 @@ pub(super) fn shape_with_state(
                     }
                     let line_top = y_cursor + first_vmetrics.line_top;
                     let line_height = first_vmetrics.line_height;
-                    if height_truncates
-                        && let Some(max_h) = height_opt
-                        && !kept_lines.is_empty()
-                        && line_top + line_height > max_h
-                    {
+                    if !kept_lines.is_empty() && is_cut_off(line_top, line_height) {
                         truncated = true;
                         break 'outer;
                     }
@@ -354,11 +357,7 @@ pub(super) fn shape_with_state(
                     }
                     let t_line_top = tail_y_cursor + tail_vmetrics.line_top;
                     let t_line_height = tail_vmetrics.line_height;
-                    if height_truncates
-                        && let Some(max_h) = height_opt
-                        && !kept_lines.is_empty()
-                        && t_line_top + t_line_height > max_h
-                    {
+                    if !kept_lines.is_empty() && is_cut_off(t_line_top, t_line_height) {
                         truncated = true;
                         break 'outer;
                     }
@@ -420,11 +419,7 @@ pub(super) fn shape_with_state(
 
                 let line_top = y_cursor + vmetrics.line_top;
                 let line_height = vmetrics.line_height;
-                if height_truncates
-                    && let Some(max_h) = height_opt
-                    && !kept_lines.is_empty()
-                    && line_top + line_height > max_h
-                {
+                if !kept_lines.is_empty() && is_cut_off(line_top, line_height) {
                     truncated = true;
                     break 'outer;
                 }
@@ -611,7 +606,8 @@ pub(super) fn effective_line_height(style: &TextStyle, font_size: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::super::CosmicTextShaper;
-    use super::{TextAutoResize, TextData};
+    use super::TextData;
+    use crate::ir::TextAutoResize;
     use crate::traits::TextShaper;
 
     fn text_data(content: &str, auto_resize: TextAutoResize, max_lines: Option<u32>) -> TextData {
@@ -669,5 +665,35 @@ mod tests {
         assert!(!fit.truncated);
         let fit_rendered: String = fit.runs.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(fit_rendered, "Create with friends");
+    }
+
+    #[test]
+    fn a_growing_text_is_cut_off_at_its_lines_or_a_lower_box() {
+        let shaper = CosmicTextShaper::new();
+        let words = "one two three four five six seven eight";
+        let shape = |resize, max_lines, height| {
+            let text = text_data(words, resize, max_lines);
+            let shaped = shaper.shape_text(&text, Some(60.0), height).expect("shape");
+            (
+                shaped.metrics.line_count,
+                shaped.truncated,
+                shaped.metrics.height,
+            )
+        };
+        let (all, _, full) = shape(TextAutoResize::Height, None, None);
+        assert!(all > 3);
+        let line = full / all as f32;
+        let growing = TextAutoResize::TruncateHeight;
+        let count = |shaped: (usize, bool, f32)| (shaped.0, shaped.1);
+        assert_eq!(count(shape(growing, None, None)), (all, false));
+        assert_eq!(count(shape(growing, Some(2), None)), (2, true));
+        // A box of Figma that is a little lower than our two lines still holds both.
+        assert_eq!(
+            count(shape(growing, Some(2), Some(2.0 * line - 1.0))),
+            (2, true)
+        );
+        assert_eq!(count(shape(growing, None, Some(3.0 * line))), (3, true));
+        let fixed = TextAutoResize::Truncate;
+        assert_eq!(count(shape(fixed, None, Some(2.0 * line - 1.0))), (1, true));
     }
 }

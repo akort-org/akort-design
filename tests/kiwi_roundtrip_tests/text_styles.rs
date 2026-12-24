@@ -237,3 +237,63 @@ fn an_edit_keeps_the_axes_and_a_new_weight_replaces_the_old() {
     assert_eq!(with_weight(650), [slant.clone(), weight(650.0)]);
     assert_eq!(with_weight(700), [slant, weight(700.0)]);
 }
+
+#[test]
+fn a_text_that_grows_and_is_cut_off_keeps_both() {
+    for (attrs, resize, truncation) in [
+        ("auto-resize=none", "NONE", Value::Null),
+        ("auto-resize=truncate", "NONE", json!("ENDING")),
+        ("auto-resize=height", "HEIGHT", Value::Null),
+        ("auto-resize=height-truncate", "HEIGHT", json!("ENDING")),
+        (
+            "auto-resize=width-and-height",
+            "WIDTH_AND_HEIGHT",
+            Value::Null,
+        ),
+        (
+            "auto-resize=width-and-height-truncate",
+            "WIDTH_AND_HEIGHT",
+            json!("ENDING"),
+        ),
+    ] {
+        let node = round_trip(&format!("{attrs} max-lines=2"), "");
+        assert_eq!(node["textAutoResize"], json!(resize), "{attrs}");
+        assert_eq!(node["textTruncation"], truncation, "{attrs}");
+        assert_eq!(node["maxLines"], json!(2), "{attrs}");
+    }
+}
+
+/// A grid of two columns with one child, a text of `attrs`.
+fn grid_document(attrs: &str) -> AkDesignDocument {
+    parse(&format!(
+        "design \"T\" version=1 {{\n  artboard \"Board\" id=\"board\" w=200 h=80 layout=grid grid-cols=[100, 100] grid-rows=[80] {{\n    text \"abcd\" id=\"t\" name=\"T\" w=40 h=20 font=\"Inter\" size=14 color=#000000 {attrs}\n  }}\n}}\n"
+    ))
+}
+
+#[test]
+fn a_grid_child_keeps_its_place_in_the_cell() {
+    let placed = |doc: &AkDesignDocument| doc.nodes[&text_id(doc)].grid_placement;
+    for (attrs, horizontal, vertical) in [
+        (
+            "grid-align-x=center grid-align-y=center",
+            json!("CENTER"),
+            json!("CENTER"),
+        ),
+        ("grid-align-x=end", json!("MAX"), Value::Null),
+        ("grid-align-y=start", Value::Null, json!("MIN")),
+        ("", Value::Null, Value::Null),
+    ] {
+        let authored = grid_document(&format!("grid-row=1 grid-col=2 {attrs}"));
+        let fig = compile(&authored).expect("compile");
+        let node = wire(&fig);
+        assert_eq!(node["gridChildHorizontalAlign"], horizontal, "{attrs}");
+        assert_eq!(node["gridChildVerticalAlign"], vertical, "{attrs}");
+        let imported = import(&fig);
+        assert_eq!(placed(&imported), placed(&authored), "{attrs}");
+        let source = AkDesignFormatter::new().format(&imported);
+        assert_eq!(placed(&parse(&source)), placed(&authored), "{source}");
+        assert_eq!(compile(&imported).expect("compile again"), fig, "{attrs}");
+    }
+    let err = compile(&grid_document("grid-align-x=stretch")).unwrap_err();
+    assert!(err.to_string().contains("grid-align-x"), "{err}");
+}

@@ -14,8 +14,8 @@ use super::transforms::{
 use super::{MainSize, NodePlacement, ParentFlexContext, PreservedTextDims};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    Align, AutoLayout, GridTrack, Justify, LayoutMode, NodeKind, NodeRecord, SizingMode,
-    TextAutoResize, TextData,
+    Align, AutoLayout, GridTrack, Justify, LayoutMode, NodeKind, NodeRecord, SizingMode, TextData,
+    TextGrowth,
 };
 use crate::traits::TextShaper;
 
@@ -28,7 +28,7 @@ pub(super) fn is_auto_layout(node: &NodeRecord) -> bool {
 pub(super) fn effective_text_sizing_h(node: &NodeRecord) -> SizingMode {
     if node.kind == NodeKind::Text
         && let Some(text) = &node.text
-        && text.auto_resize == TextAutoResize::WidthAndHeight
+        && text.auto_resize.growth() == TextGrowth::WidthAndHeight
     {
         return if node.layout_sizing_h == SizingMode::Fill {
             SizingMode::Fill
@@ -43,8 +43,8 @@ pub(super) fn effective_text_sizing_v(node: &NodeRecord) -> SizingMode {
     if node.kind == NodeKind::Text
         && let Some(text) = &node.text
         && matches!(
-            text.auto_resize,
-            TextAutoResize::WidthAndHeight | TextAutoResize::Height
+            text.auto_resize.growth(),
+            TextGrowth::WidthAndHeight | TextGrowth::Height
         )
     {
         return if node.layout_sizing_v == SizingMode::Fill {
@@ -517,8 +517,8 @@ pub(super) fn measure_standalone_text(
             .map(|v| v.max(0.0))
     };
 
-    match text.auto_resize {
-        TextAutoResize::WidthAndHeight => {
+    match text.auto_resize.growth() {
+        TextGrowth::WidthAndHeight => {
             if let Some(preserved) = preserved_dims
                 && max_w_clamp.is_none_or(|mx| mx + PRESERVED_WIDTH_TOLERANCE >= preserved.width)
                 && max_h_clamp.is_none_or(|mh| mh + PRESERVED_WIDTH_TOLERANCE >= preserved.height)
@@ -540,7 +540,7 @@ pub(super) fn measure_standalone_text(
                     .unwrap_or_else(|| sanitize_non_neg(metrics.height)),
             ))
         }
-        TextAutoResize::Height => {
+        TextGrowth::Height => {
             let w = clamp_if_allowed(
                 base_w,
                 node.min_width,
@@ -561,7 +561,7 @@ pub(super) fn measure_standalone_text(
                     .unwrap_or_else(|| sanitize_non_neg(metrics.height)),
             ))
         }
-        TextAutoResize::None | TextAutoResize::Truncate => {
+        TextGrowth::None => {
             let hug_h = placement.forced_w.is_none() && node.layout_sizing_h == SizingMode::Hug;
             let hug_v = placement.forced_h.is_none() && node.layout_sizing_v == SizingMode::Hug;
             if hug_h || hug_v {

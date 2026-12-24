@@ -395,6 +395,8 @@ impl<'a> Parser<'a> {
                     "width-and-height" => TextAutoResize::WidthAndHeight,
                     "height" => TextAutoResize::Height,
                     "truncate" => TextAutoResize::Truncate,
+                    "height-truncate" => TextAutoResize::TruncateHeight,
+                    "width-and-height-truncate" => TextAutoResize::TruncateWidthAndHeight,
                     _ => {
                         return Err(self.error_at(
                             &tok,

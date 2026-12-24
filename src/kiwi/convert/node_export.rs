@@ -4,7 +4,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, Align, BooleanOp, CompiledGeometry, ConstraintAxis, FontFaceData, LayoutMode,
     NodeId, NodeKind, NodeRecord, OccurrenceId, PreparedRenderData, PreservedFigData, SizingMode,
-    TextAutoResize, Transform2D, VariableType, WireGuid,
+    TextGrowth, Transform2D, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -29,8 +29,8 @@ use super::component_props_merge::merge_raw_component_prop_assignments;
 use super::geometry::{compose_export_transform, find_compiled_geometry, transforms_approx_eq};
 use super::layout::{
     align_to_child_align_self_wire, align_to_stack_align_wire, build_grid_tracks_kiwi,
-    constraint_to_wire, extract_grid_track_guids, justify_to_wire, reconcile_grid_anchors_on_nc,
-    sizing_to_wire,
+    constraint_to_wire, emit_grid_child_align, extract_grid_track_guids, justify_to_wire,
+    reconcile_grid_anchors_on_nc, sizing_to_wire,
 };
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::export_node_fills_strokes_effects;
@@ -214,12 +214,10 @@ fn layout_matches_raw(
         Some(t) if !n.is_artboard && shaping_ok => {
             let hc = it.parent_resized.0 && stretched(n.constraints.horizontal);
             let vc = it.parent_resized.1 && stretched(n.constraints.vertical);
-            let w_hug = t.auto_resize == TextAutoResize::WidthAndHeight
+            let w_hug = t.auto_resize.growth() == TextGrowth::WidthAndHeight
                 || n.layout_sizing_h == SizingMode::Hug;
-            let h_hug = matches!(
-                t.auto_resize,
-                TextAutoResize::WidthAndHeight | TextAutoResize::Height
-            ) || n.layout_sizing_v == SizingMode::Hug;
+            let h_hug =
+                t.auto_resize.growth() != TextGrowth::None || n.layout_sizing_v == SizingMode::Hug;
             (w_hug && !hc, h_hug && !vc)
         }
         _ => (false, false),
@@ -725,6 +723,7 @@ fn export_one_node(
     }
     let container = flows.resolve(doc, &item.nid, parent_node, c.limits)?;
     export_node_layout_and_shapes(&mut nc, &step, container, raw_ref, c, s);
+    emit_grid_child_align(&mut nc, node)?;
     if let Some(vd) = &node.vector {
         export_node_vector_geometry(&mut nc, node, vd, raw_ref, (out_w, out_h), budget, s.blobs)?;
     }

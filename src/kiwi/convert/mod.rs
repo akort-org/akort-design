@@ -148,6 +148,8 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "gridColumnAnchor",
     "gridRowSpan",
     "gridColumnSpan",
+    "gridChildHorizontalAlign",
+    "gridChildVerticalAlign",
     "gridRowGap",
     "gridColumnGap",
     "booleanOperation",

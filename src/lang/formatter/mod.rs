@@ -515,6 +515,8 @@ fn fmt_text_auto_resize(a: TextAutoResize) -> &'static str {
         TextAutoResize::WidthAndHeight => "width-and-height",
         TextAutoResize::Height => "height",
         TextAutoResize::Truncate => "truncate",
+        TextAutoResize::TruncateHeight => "height-truncate",
+        TextAutoResize::TruncateWidthAndHeight => "width-and-height-truncate",
     }
 }
 

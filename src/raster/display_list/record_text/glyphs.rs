@@ -12,7 +12,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData,
     DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
-    ResolvedView, ShapedGlyphRun, TextAutoResize, TextDecoration, WireGuid,
+    ResolvedView, ShapedGlyphRun, TextDecoration, WireGuid,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
@@ -478,8 +478,8 @@ pub(super) fn record_preserved_glyphs(
     let snap_baselines = !glyphs
         .iter()
         .any(|g| g.rotation.is_finite() && g.rotation.abs() > 1e-5);
-    let truncated = truncation_start_index.is_some()
-        || text.is_some_and(|t| t.auto_resize == TextAutoResize::Truncate);
+    let truncated =
+        truncation_start_index.is_some() || text.is_some_and(|t| t.auto_resize.truncates());
     let glyphs = shown_glyphs(glyphs, truncated);
     let mut drawn = 0_usize;
     let mut unreadable = false;

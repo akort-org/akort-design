@@ -4,8 +4,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, CompiledGeometry, FontFaceData, FontSpec,
     LetterSpacing, LineHeight, ListStyle, NodeRecord, Paint, PaintKind, PreservedFigData,
-    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle,
-    VariableType, WireGuid,
+    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextGrowth,
+    TextStyle, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_message_exact_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -323,14 +323,14 @@ pub(super) fn text_data_from_nc_with_styles(
         Some("BOTTOM") => TextAlignVertical::Bottom,
         _ => TextAlignVertical::Top,
     };
-    let auto_resize = if nc.field("textTruncation").and_then(KiwiValue::as_str) == Some("ENDING") {
-        TextAutoResize::Truncate
-    } else {
-        match nc.field("textAutoResize").and_then(KiwiValue::as_str) {
-            Some("WIDTH_AND_HEIGHT") => TextAutoResize::WidthAndHeight,
-            Some("HEIGHT") => TextAutoResize::Height,
-            _ => TextAutoResize::None,
-        }
+    let truncates = nc.field("textTruncation").and_then(KiwiValue::as_str) == Some("ENDING");
+    let auto_resize = match nc.field("textAutoResize").and_then(KiwiValue::as_str) {
+        Some("WIDTH_AND_HEIGHT") if truncates => TextAutoResize::TruncateWidthAndHeight,
+        Some("WIDTH_AND_HEIGHT") => TextAutoResize::WidthAndHeight,
+        Some("HEIGHT") if truncates => TextAutoResize::TruncateHeight,
+        Some("HEIGHT") => TextAutoResize::Height,
+        _ if truncates => TextAutoResize::Truncate,
+        _ => TextAutoResize::None,
     };
     let list_style = match td
         .and_then(|t| t.field("lines"))
@@ -710,23 +710,16 @@ pub(super) fn export_node_text_and_derived(
             TextAlignVertical::Bottom => "BOTTOM",
         }),
     );
-    match text.auto_resize {
-        TextAutoResize::None => {
-            nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("NONE"));
-        }
-        TextAutoResize::WidthAndHeight => {
-            nc.insert(
-                "textAutoResize".to_owned(),
-                KiwiValue::enum_named("WIDTH_AND_HEIGHT"),
-            );
-        }
-        TextAutoResize::Height => {
-            nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("HEIGHT"));
-        }
-        TextAutoResize::Truncate => {
-            nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("NONE"));
-            nc.insert("textTruncation".to_owned(), KiwiValue::enum_named("ENDING"));
-        }
+    nc.insert(
+        "textAutoResize".to_owned(),
+        KiwiValue::enum_named(match text.auto_resize.growth() {
+            TextGrowth::None => "NONE",
+            TextGrowth::WidthAndHeight => "WIDTH_AND_HEIGHT",
+            TextGrowth::Height => "HEIGHT",
+        }),
+    );
+    if text.auto_resize.truncates() {
+        nc.insert("textTruncation".to_owned(), KiwiValue::enum_named("ENDING"));
     }
     if text.default_style.text_case != TextCase::Original {
         nc.insert(

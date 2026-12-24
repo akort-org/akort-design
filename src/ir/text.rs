@@ -84,7 +84,37 @@ pub enum TextAutoResize {
     None,
     WidthAndHeight,
     Height,
+    /// A fixed box whose text ends with an ellipsis where it does not fit.
     Truncate,
+    /// Like `Height`, up to the maximum of lines or height; then an ellipsis.
+    TruncateHeight,
+    /// Like `WidthAndHeight`, up to the maximum of lines, width or height; then an ellipsis.
+    TruncateWidthAndHeight,
+}
+
+/// Which sides of its box a text sets by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextGrowth {
+    None,
+    WidthAndHeight,
+    Height,
+}
+
+impl TextAutoResize {
+    pub fn growth(self) -> TextGrowth {
+        match self {
+            Self::None | Self::Truncate => TextGrowth::None,
+            Self::WidthAndHeight | Self::TruncateWidthAndHeight => TextGrowth::WidthAndHeight,
+            Self::Height | Self::TruncateHeight => TextGrowth::Height,
+        }
+    }
+
+    pub fn truncates(self) -> bool {
+        matches!(
+            self,
+            Self::Truncate | Self::TruncateHeight | Self::TruncateWidthAndHeight
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

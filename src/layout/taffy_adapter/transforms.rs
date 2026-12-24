@@ -15,7 +15,7 @@ const HUG_WIDTH_CEIL_EPSILON: f32 = 1e-3;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ConstraintAxis, Constraints, LayoutBox, NodeId, NodeKind, NodeRecord,
-    OccurrenceId, ResolvedView, SizingMode, TextAutoResize, Transform2D,
+    OccurrenceId, ResolvedView, SizingMode, TextGrowth, Transform2D,
 };
 use crate::layout::bounds::{
     apply_constraints, build_local_transform2d, compose_transform2d,
@@ -386,12 +386,12 @@ impl<'a> LayoutContext<'a> {
             } else if child_node.kind == NodeKind::Text
                 && let Some(text) = &child_node.text
             {
-                match text.auto_resize {
-                    TextAutoResize::WidthAndHeight => {
+                match text.auto_resize.growth() {
+                    TextGrowth::WidthAndHeight => {
                         (stretch_h.then_some(cw), stretch_v.then_some(ch))
                     }
-                    TextAutoResize::Height => (Some(cw), stretch_v.then_some(ch)),
-                    TextAutoResize::None | TextAutoResize::Truncate => (
+                    TextGrowth::Height => (Some(cw), stretch_v.then_some(ch)),
+                    TextGrowth::None => (
                         (child_node.layout_sizing_h != SizingMode::Hug || stretch_h).then_some(cw),
                         (child_node.layout_sizing_v != SizingMode::Hug || stretch_v).then_some(ch),
                     ),
@@ -408,7 +408,7 @@ impl<'a> LayoutContext<'a> {
                 && child_node
                     .text
                     .as_ref()
-                    .is_some_and(|text| text.auto_resize == TextAutoResize::WidthAndHeight)
+                    .is_some_and(|text| text.auto_resize.growth() == TextGrowth::WidthAndHeight)
                 && let Some([saved_x, saved_y]) = self
                     .preserved_text_dims(
                         &child_resolved.occ_id,
@@ -530,8 +530,8 @@ pub(super) fn measure_taffy_leaf(
                 }
                 return size;
             }
-            let (max_w, max_h) = match ctx.text.auto_resize {
-                TextAutoResize::WidthAndHeight => {
+            let (max_w, max_h) = match ctx.text.auto_resize.growth() {
+                TextGrowth::WidthAndHeight => {
                     let mw = if let Some(w) = kw {
                         Some(w)
                     } else if ctx.sizing_h == SizingMode::Fill {
@@ -548,7 +548,7 @@ pub(super) fn measure_taffy_leaf(
                         combine_min_opt(kh, ctx.max_height_clamp),
                     )
                 }
-                TextAutoResize::Height => {
+                TextGrowth::Height => {
                     let mw = if let Some(w) = kw {
                         Some(w)
                     } else {
@@ -566,7 +566,7 @@ pub(super) fn measure_taffy_leaf(
                         combine_min_opt(kh, ctx.max_height_clamp),
                     )
                 }
-                TextAutoResize::None | TextAutoResize::Truncate => {
+                TextGrowth::None => {
                     let mw = kw
                         .or(available_space.width.into_option())
                         .or((ctx.authored_width > 0.0).then_some(ctx.authored_width));
@@ -590,44 +590,38 @@ pub(super) fn measure_taffy_leaf(
                     }
                     let measured_w = sanitize_non_neg(metrics.width);
                     let measured_h = sanitize_non_neg(metrics.height);
-                    let width = match ctx.text.auto_resize {
-                        TextAutoResize::WidthAndHeight => kw.unwrap_or_else(|| {
+                    let width = match ctx.text.auto_resize.growth() {
+                        TextGrowth::WidthAndHeight => kw.unwrap_or_else(|| {
                             if ctx.sizing_h == SizingMode::Hug {
                                 hug_text_width(measured_w, ctx.max_width_clamp)
                             } else {
                                 measured_w
                             }
                         }),
-                        TextAutoResize::Height => kw.unwrap_or_else(|| {
+                        TextGrowth::Height => kw.unwrap_or_else(|| {
                             if ctx.sizing_h == SizingMode::Fixed && ctx.authored_width > 0.0 {
                                 ctx.authored_width
                             } else {
                                 measured_w
                             }
                         }),
-                        TextAutoResize::None | TextAutoResize::Truncate => {
-                            kw.unwrap_or_else(|| {
-                                if ctx.sizing_h == SizingMode::Hug || ctx.authored_width <= 0.0 {
-                                    measured_w
-                                } else {
-                                    ctx.authored_width
-                                }
-                            })
-                        }
+                        TextGrowth::None => kw.unwrap_or_else(|| {
+                            if ctx.sizing_h == SizingMode::Hug || ctx.authored_width <= 0.0 {
+                                measured_w
+                            } else {
+                                ctx.authored_width
+                            }
+                        }),
                     };
-                    let height = match ctx.text.auto_resize {
-                        TextAutoResize::WidthAndHeight | TextAutoResize::Height => {
-                            kh.unwrap_or(measured_h)
-                        }
-                        TextAutoResize::None | TextAutoResize::Truncate => {
-                            kh.unwrap_or_else(|| {
-                                if ctx.sizing_v == SizingMode::Hug || ctx.authored_height <= 0.0 {
-                                    measured_h
-                                } else {
-                                    ctx.authored_height
-                                }
-                            })
-                        }
+                    let height = match ctx.text.auto_resize.growth() {
+                        TextGrowth::WidthAndHeight | TextGrowth::Height => kh.unwrap_or(measured_h),
+                        TextGrowth::None => kh.unwrap_or_else(|| {
+                            if ctx.sizing_v == SizingMode::Hug || ctx.authored_height <= 0.0 {
+                                measured_h
+                            } else {
+                                ctx.authored_height
+                            }
+                        }),
                     };
                     Size { width, height }
                 }
@@ -651,8 +645,8 @@ fn resolve_preserved_text_leaf_size(
     kh: Option<f32>,
     available_space: Size<AvailableSpace>,
 ) -> Option<Size<f32>> {
-    match ctx.text.auto_resize {
-        TextAutoResize::WidthAndHeight => {
+    match ctx.text.auto_resize.growth() {
+        TextGrowth::WidthAndHeight => {
             if ctx
                 .max_width_clamp
                 .is_some_and(|mx| mx + PRESERVED_WIDTH_TOLERANCE < preserved.width)
@@ -667,7 +661,7 @@ fn resolve_preserved_text_leaf_size(
                 height: kh.unwrap_or(preserved.height),
             })
         }
-        TextAutoResize::Height => {
+        TextGrowth::Height => {
             let target_w = kw
                 .or_else(|| match available_space.width {
                     AvailableSpace::Definite(w) => Some(w),
@@ -694,7 +688,7 @@ fn resolve_preserved_text_leaf_size(
                 None
             }
         }
-        TextAutoResize::None | TextAutoResize::Truncate => {
+        TextGrowth::None => {
             let target_w = kw
                 .or(available_space.width.into_option())
                 .or((ctx.authored_width > 0.0).then_some(ctx.authored_width));

@@ -4,8 +4,8 @@ use std::collections::hash_map::Entry;
 use tiny_skia::{Path, PathBuilder, Rect, Transform};
 
 use crate::ir::{
-    AkDesignDocument, DerivedTextGlyph, NodeKind, PreservedFigData, ResolvedView, TextAutoResize,
-    TextData, TextDecoration, Transform2D,
+    AkDesignDocument, DerivedTextGlyph, NodeKind, PreservedFigData, ResolvedView, TextData,
+    TextDecoration, Transform2D,
 };
 use crate::layout::ResolvedOccurrence;
 use crate::raster::geometry::{DecodedGlyphBlob, decode_glyph_blob_path};
@@ -50,8 +50,8 @@ pub(crate) fn text_ink_bounds(
     let snap = !glyphs
         .iter()
         .any(|g| g.rotation.is_finite() && g.rotation.abs() > 1e-5);
-    let truncated = truncation_start_index.is_some()
-        || text.is_some_and(|t| t.auto_resize == TextAutoResize::Truncate);
+    let truncated =
+        truncation_start_index.is_some() || text.is_some_and(|t| t.auto_resize.truncates());
     let mut outlines = HashMap::new();
     let mut ink: Option<Rect> = None;
     for glyph in shown_glyphs(glyphs, truncated) {
@@ -234,6 +234,7 @@ mod tests {
 
     use super::fixtures::{BLANK, TRIANGLE, UNREADABLE, glyph, stored_text_doc};
     use super::*;
+    use crate::ir::TextAutoResize;
     use crate::ir::{NodeId, OccurrenceId};
     use crate::limits::{DesignLimits, RequestMemoryBudget};
     use crate::raster::display_list::PaintCmd;

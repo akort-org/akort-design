@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use tiny_skia::Path;
@@ -46,7 +47,7 @@ use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect, lone_shape};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
-pub(crate) use masks::{effective_mask_kind, is_blank_mask, stroked_mask};
+pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
     PaintedCaster, ShadowBody, empty_source, has_visible_effect, has_visible_fill, is_container,
     is_unclipped_frame, painted_caster, push_drop_shadows, push_inner_shadows, record_node_strokes,
@@ -62,7 +63,7 @@ pub(crate) use undrawn::undrawn_strokes;
 /// Reported by the SVG export, which cuts with the outline alone.
 pub(crate) const STROKED_MASK_IGNORED: (&str, &str) = (
     "VectorMaskStrokeIgnored",
-    "this vector mask also cuts with its strokes, which the SVG leaves out",
+    "this vector mask also cuts with its strokes, shadows and blur, which the SVG leaves out",
 );
 /// Diagnostics of the outline masks on groups, as code and message; the SVG export emits them too.
 pub(crate) const EMPTY_OUTLINE_MASK: (&str, &str) = (
@@ -229,18 +230,14 @@ pub(crate) fn record_children_with_masks(
                 ctx.emit_diag(code, child.node.id.as_str(), message.to_owned())?;
             }
         } else if kind == MaskKind::Vector
-            && let Some(node) = stroked_mask(&child.node)
+            && let Some(node) = drawn_mask(&child.node)
         {
             ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
                 kind: MaskKind::Alpha,
                 vector_mask: None,
             })?;
             let frame = mask_frame(ctx, &child, parent_world_ts, parent_origin);
-            let NodeFrame { w, h, .. } = frame;
-            let mut shape = ShapePath::build(ctx, &node, w, h)?;
-            let strokes = prepare_node_strokes(ctx, &node, &child.occ_id, &child.source_id, w, h)?;
-            record_shape_fills(ctx, &node, frame, &mut shape)?;
-            record_node_strokes(ctx, &node, frame, &mut shape, Some(strokes))?;
+            record_composited_node(ctx, &alone(&child, node), frame)?;
         } else if kind == MaskKind::Vector {
             let mask = record_vector_mask(ctx, &child, parent_world_ts, parent_origin)?;
             ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
@@ -281,6 +278,16 @@ pub(crate) fn record_children_with_masks(
         ctx.builder.push_cmd(PaintCmd::PopMaskGroup)?;
     }
     Ok(())
+}
+
+/// `node` in place of the one of `occ`, without its children.
+fn alone(occ: &ResolvedOccurrence<'_>, node: NodeRecord) -> ResolvedOccurrence<'static> {
+    ResolvedOccurrence {
+        occ_id: occ.occ_id.clone(),
+        source_id: occ.source_id.clone(),
+        node: Cow::Owned(node),
+        children: Vec::new(),
+    }
 }
 
 fn mask_frame(
@@ -352,8 +359,8 @@ pub(super) fn record_mask_outline(
         })
     } else {
         let outline = if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
-            if let Some(node) = stroked_mask(node) {
-                record_text_node(ctx, &occ.occ_id, &occ.source_id, &node, w, h, world_ts)?;
+            if let Some(node) = drawn_mask(node) {
+                record_composited_node(ctx, &alone(occ, node), frame)?;
                 return Ok(true);
             }
             let outline = text_outline(ctx, (&occ.occ_id, &occ.source_id), node, (w, h))?;

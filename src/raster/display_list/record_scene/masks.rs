@@ -1,7 +1,7 @@
 //! What a mask cuts with, where that is not simply its picture.
 
 use crate::ir::{
-    BlendMode, ColorRgba, MaskKind, NodeKind, NodeRecord, Paint, PaintKind, StrokeAlign,
+    BlendMode, ColorRgba, EffectKind, MaskKind, NodeKind, NodeRecord, Paint, PaintKind, StrokeAlign,
 };
 use crate::raster::exact::store;
 
@@ -51,13 +51,20 @@ pub(crate) fn is_blank_mask(node: &NodeRecord, has_children: bool) -> bool {
     !may_be_seen_elsewhere && !has_visible_fill(node) && visible_strokes(node).next().is_none()
 }
 
-/// The node to draw in place of a vector mask whose strokes reach where its outline does not: they cut too, and
-/// without a fill they cut alone. A frame without both cuts with its outline if it has children.
-pub(crate) fn stroked_mask(node: &NodeRecord) -> Option<NodeRecord> {
+/// The node to draw in place of a vector mask that cuts with more than the outline of its fill: strokes, drop shadows and a
+/// layer blur count too, and without a fill they cut alone. A frame without paints cuts with its outline if it has children.
+pub(crate) fn drawn_mask(node: &NodeRecord) -> Option<NodeRecord> {
     let has_fill = has_visible_fill(node);
-    let mut strokes = visible_strokes(node).peekable();
-    strokes.peek()?;
-    if has_fill && strokes.all(|stroke| stroke.align == StrokeAlign::Inside) {
+    let cuts = |kind: &EffectKind| {
+        matches!(
+            kind,
+            EffectKind::DropShadow { .. } | EffectKind::LayerBlur { .. }
+        )
+    };
+    let reaches_out = visible_strokes(node).any(|stroke| stroke.align != StrokeAlign::Inside);
+    let has_strokes = visible_strokes(node).next().is_some();
+    let has_effect = (has_fill || has_strokes) && has_visible_effect(node, cuts);
+    if !(reaches_out || has_strokes && !has_fill || has_effect) {
         return None;
     }
     let opaque = Paint {
@@ -73,10 +80,13 @@ pub(crate) fn stroked_mask(node: &NodeRecord) -> Option<NodeRecord> {
     for stroke in &mut strokes {
         stroke.paint = opaque.clone();
     }
+    let effects = node.effects.iter().filter(|effect| cuts(&effect.kind));
     Some(NodeRecord {
         fills: if has_fill { vec![opaque] } else { Vec::new() },
         strokes,
-        effects: Vec::new(),
+        effects: effects.cloned().collect(),
+        opacity: 1.0,
+        blend_mode: BlendMode::PassThrough,
         ..node.clone()
     })
 }

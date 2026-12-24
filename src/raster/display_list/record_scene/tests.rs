@@ -297,6 +297,45 @@ fn only_an_opaque_square_rect_that_covers_all_cuts_without_its_luminance() {
 }
 
 #[test]
+fn a_vector_mask_cuts_with_its_drop_shadow_and_its_blur() {
+    let tags_of = |effects: Vec<Effect>| {
+        let mut mask = node("m", NodeKind::Rectangle, BOX, &[]);
+        (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Vector));
+        (mask.fills, mask.effects) = (vec![solid(0.5)], effects);
+        (mask.fills[0].opacity, mask.opacity) = (0.2, 0.3);
+        let root = node("root", NodeKind::Group, BOX, &["m", "a"]);
+        let nodes = vec![root, mask, filled("a", 0.5)];
+        let list = record_root(nodes, &ResolvedView::default(), "root");
+        let end = command_tags(&list).iter().position(|tag| *tag == "masked");
+        let tags = command_tags(&list)[2..end.unwrap()].to_vec();
+        let mut opacities = list.commands.iter().filter_map(|cmd| match cmd {
+            PaintCmd::FillPath { opacity, .. } | PaintCmd::PushIsolatedLayer { opacity, .. } => {
+                Some(*opacity)
+            }
+            _ => None,
+        });
+        assert!(opacities.all(|opacity| opacity == 1.0));
+        (mask_kinds(&list)[0], tags)
+    };
+    let shadow = |visible| Effect {
+        visible,
+        ..effect(EffectKind::DropShadow {
+            color: ColorRgba::default(),
+            offset_x: 4.0,
+            offset_y: 4.0,
+            radius: 0.0,
+            spread: 0.0,
+            show_shadow_behind_node: false,
+        })
+    };
+    let blur = effect(EffectKind::LayerBlur { radius: 6.0 });
+    let (alpha, vector) = (MaskKind::Alpha, MaskKind::Vector);
+    assert_eq!(tags_of(vec![shadow(true)]), (alpha, vec!["drop", "fill"]));
+    assert_eq!(tags_of(vec![blur]), (alpha, vec!["iso", "drop", "uniso"]));
+    assert_eq!(tags_of(vec![shadow(false)]), (vector, vec![]));
+}
+
+#[test]
 fn a_vector_mask_without_any_paint_hides_all_but_a_frame_with_a_child_cuts() {
     let cuts = |change: &dyn Fn(&mut NodeRecord)| {
         let mut mask = node("m", NodeKind::Rectangle, BOX, &[]);

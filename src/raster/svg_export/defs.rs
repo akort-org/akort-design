@@ -14,7 +14,7 @@ use crate::raster::boolean_operands::operand;
 use crate::raster::display_list::record_boolean::{lacks_outline, missing_operand};
 use crate::raster::display_list::record_scene::{
     EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK, STROKED_MASK_IGNORED,
-    effective_mask_kind, is_blank_mask, stroked_mask,
+    drawn_mask, effective_mask_kind, is_blank_mask,
 };
 use crate::raster::{
     build_node_path, covers_masked_siblings, rasterize_boolean_mask_coverage, resolve_fill_rule,
@@ -67,7 +67,7 @@ impl<'a> SvgExportContext<'a> {
                 "alpha"
             }
             MaskKind::Vector => {
-                if stroked_mask(mask_node).is_some() {
+                if drawn_mask(mask_node).is_some() {
                     self.note_mask_outline(STROKED_MASK_IGNORED, mask_node);
                 }
                 let (ax, ay, w, h) =

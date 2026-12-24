@@ -115,11 +115,10 @@ fn rounded(side: [f32; 2], radii: [f32; 4], is_smoothed: bool) -> Shape {
 }
 
 fn ellipse([w, h]: [f32; 2]) -> Shape {
-    let whole = Rect::from_xywh(0.0, 0.0, w, h).unwrap();
     let mut shape = rounded([w, h], [w * 0.5; 4], false);
-    shape.path = PathBuilder::from_oval(whole).unwrap();
     if let Some(outline) = &mut shape.rounded {
         outline.radii_down = [h * 0.5; 4];
+        shape.path = outline.ellipse_path().unwrap();
     }
     shape
 }

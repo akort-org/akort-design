@@ -97,7 +97,7 @@ impl RoundedOutline {
     }
 
     /// The outline that an `ELLIPSE` is recorded with; `None` for a rect with straight sides.
-    pub(super) fn ellipse_path(&self) -> Option<Path> {
+    pub fn ellipse_path(&self) -> Option<Path> {
         let [.., w, h] = self.rect;
         let path = || build_ellipse_path(w, h, None);
         self.is_ellipse().then(path).flatten()

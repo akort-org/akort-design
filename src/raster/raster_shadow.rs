@@ -53,6 +53,8 @@ pub(super) struct Caster {
     pub(super) color: ColorRgba,
     /// Whether the shadow lies in the node, around the moved hole.
     pub(super) is_inner: bool,
+    /// Whether a picture casts it, see `PaintCmd::DropShadow`.
+    pub(super) is_layered: bool,
 }
 
 /// A shadow on the lattice and the box it can reach, in canvas texels; the box of the node for an inner one.
@@ -103,12 +105,13 @@ pub(super) fn raster_shadow(
         }
     };
     // The light in the hole of an inner shadow is blurred alone and tinted at the end.
-    let ink = if caster.is_inner {
-        [0.0, 0.0, 0.0, 1.0]
+    let lattice = if caster.is_inner {
+        LatticeShadow::new(silhouette, [0.0, 0.0, 0.0, 1.0], radius, rounding)
+    } else if caster.is_layered {
+        LatticeShadow::of_picture(silhouette, color, radius, rounding)
     } else {
-        color
+        LatticeShadow::new(silhouette, color, radius, rounding)
     };
-    let lattice = LatticeShadow::new(silhouette, ink, radius, rounding);
     if caster.is_inner {
         let mut own = Outlines::new(dl, at_rest);
         own.source(caster.source, false)?;

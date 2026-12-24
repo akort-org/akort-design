@@ -301,6 +301,8 @@ pub enum PaintCmd {
         spread: f32,
         show_behind_node: bool,
         blend_mode: BlendMode,
+        /// Whether Figma casts it from a picture, as of several draws, which gets the colour later.
+        is_layered: bool,
     },
     InnerShadow {
         source: EffectSource,
@@ -582,6 +584,13 @@ impl DisplayListBuilder {
             _ => Err(DesignError::Internal(format!(
                 "command index {idx} is not a shadow"
             ))),
+        }
+    }
+
+    /// Says that a picture casts the shadow at `idx`.
+    fn mark_layered_shadow(&mut self, idx: usize) {
+        if let Some(PaintCmd::DropShadow { is_layered, .. }) = self.commands.get_mut(idx) {
+            *is_layered = true;
         }
     }
 

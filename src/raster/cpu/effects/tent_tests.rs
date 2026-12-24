@@ -103,6 +103,7 @@ impl Shadow {
                 spread,
                 show_behind_node: self.behind,
                 blend_mode,
+                is_layered: false,
             },
             TentKind::Inner => PaintCmd::InnerShadow {
                 source,

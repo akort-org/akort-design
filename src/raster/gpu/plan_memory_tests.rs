@@ -73,6 +73,7 @@ fn lattice_shadow(source: EffectSource) -> PaintCmd {
         spread: 0.0,
         show_behind_node: false,
         blend_mode: BlendMode::Multiply,
+        is_layered: false,
     }
 }
 
@@ -96,6 +97,7 @@ fn shadow(source: EffectSource, is_inner: bool) -> PaintCmd {
             spread: 2.0,
             show_behind_node: false,
             blend_mode,
+            is_layered: false,
         }
     }
 }

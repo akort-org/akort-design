@@ -268,6 +268,7 @@ pub(in crate::raster::gpu) fn every_variant() -> DisplayList {
                 spread: 1.0,
                 show_behind_node: false,
                 blend_mode: BlendMode::Normal,
+                is_layered: false,
             },
             PaintCmd::InnerShadow {
                 source: EffectSource::Boolean(bool_id),
@@ -470,6 +471,7 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
             spread: 1.0,
             show_behind_node: true,
             blend_mode: BlendMode::Normal,
+            is_layered: false,
         };
         b.push_cmd(shadow).unwrap();
     });

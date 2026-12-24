@@ -46,6 +46,7 @@ impl Shadow {
             spread,
             show_behind_node: false,
             blend_mode,
+            is_layered: false,
         }
     }
 }

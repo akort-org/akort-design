@@ -190,6 +190,7 @@ fn a_shadow_without_blur_blends_in_every_mode() {
                 spread: 0.0,
                 show_behind_node: true,
                 blend_mode: mode,
+                is_layered: false,
             };
             b.push_cmd(shadow).unwrap();
         };

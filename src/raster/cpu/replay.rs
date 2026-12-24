@@ -240,6 +240,7 @@ impl CpuTinySkiaBackend<'_> {
                     spread,
                     show_behind_node,
                     blend_mode,
+                    is_layered,
                 } => {
                     let spec = ShadowSpec {
                         color: *color,
@@ -247,6 +248,7 @@ impl CpuTinySkiaBackend<'_> {
                         radius: *radius,
                         spread: *spread,
                         blend_mode: *blend_mode,
+                        is_layered: *is_layered,
                     };
                     let kind = ShadowKind::Drop {
                         show_behind_node: *show_behind_node,
@@ -267,6 +269,7 @@ impl CpuTinySkiaBackend<'_> {
                         radius: *radius,
                         spread: *spread,
                         blend_mode: *blend_mode,
+                        is_layered: false,
                     };
                     self.replay_shadow(dl, &mut surfaces, *source, spec, ShadowKind::Inner)?;
                 }

@@ -359,6 +359,7 @@ pub(super) fn blurred_rect(
         spread: form.spread,
         show_behind_node: true,
         blend_mode: BlendMode::Normal,
+        is_layered: false,
     }))
 }
 

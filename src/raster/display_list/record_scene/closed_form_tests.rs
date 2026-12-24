@@ -384,7 +384,29 @@ fn a_frame_without_a_fill_takes_it_from_one_rect_or_circle_wherever_it_lies() {
     });
     assert!(form(vector.clone()).is_some());
     vector.vector.as_mut().unwrap().path_commands = vec!["M0 0L40 0L40 30Z".to_owned()];
-    assert_eq!(form(vector), None);
+    assert_eq!(form(vector.clone()), None);
+    let is_layered = |nodes| {
+        let marked = |cmd: &PaintCmd| {
+            matches!(
+                cmd,
+                PaintCmd::DropShadow {
+                    is_layered: true,
+                    ..
+                }
+            )
+        };
+        record(nodes).commands.iter().any(marked)
+    };
+    assert!(!is_layered(vec![root.clone(), vector.clone()]));
+    let mut filled = root.clone();
+    filled.fills = vec![solid(0.5)];
+    assert!(is_layered(vec![filled, vector.clone()]));
+    vector.fills = vec![image()];
+    assert!(is_layered(vec![root.clone(), vector.clone()]));
+    vector.fills = cover.fills.clone();
+    let mut round = root.clone();
+    (round.clips_content, round.corner_radii) = (true, CornerRadii::uniform(8.0));
+    assert!(is_layered(vec![round, vector]));
     let mut twice = cover.clone();
     twice.fills.push(solid(0.1));
     twice.fills[1].blend_mode = BlendMode::Multiply;
@@ -543,6 +565,7 @@ fn a_blurred_rect_is_recorded_as_its_shadow() {
         spread,
         show_behind_node,
         blend_mode,
+        is_layered: false,
     } = list.commands[2]
     else {
         panic!("expected a shadow");

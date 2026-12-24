@@ -340,3 +340,23 @@ fn an_inner_shadow_is_what_the_light_of_its_hole_leaves() {
         "all dark far from the hole: {far}"
     );
 }
+
+/// Figma's cells `dim` and `dark` in `SH5` have colours of 1.2 to 4.5 levels.
+#[test]
+fn one_shape_is_drawn_in_a_stored_ink_and_a_picture_gets_its_colour_later() {
+    let mut differ = 0;
+    for (level, stored) in [(76.5, 76), (2.9, 3), (12.75, 13)] {
+        let ink = |level: f32| [0.0, 0.0, 0.0, level / 255.0];
+        for (radius, rounding) in [(4.0, FigmaRounding::Plugin), (32.0, FigmaRounding::Export)] {
+            let tables = |level| {
+                let shape = card([40.0, 40.0, 200.0, 160.0], 14.0);
+                LatticeShadow::new(shape, ink(level), radius, rounding).tables(0..260, 0..220)
+            };
+            assert_eq!(tables(level), tables(stored as f32), "{level}, {radius}");
+            let shape = card([40.0, 40.0, 200.0, 160.0], 14.0);
+            let picture = LatticeShadow::of_picture(shape, ink(level), radius, rounding);
+            differ += usize::from(picture.tables(0..260, 0..220) != tables(level));
+        }
+    }
+    assert!(differ > 0);
+}

@@ -95,6 +95,7 @@ impl Scene {
             spread: 2.0,
             show_behind_node: false,
             blend_mode: BlendMode::Normal,
+            is_layered: false,
         });
         self.cmd(PaintCmd::InnerShadow {
             source,

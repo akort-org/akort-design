@@ -38,6 +38,7 @@ fn shadow(rect: [f32; 4], transform: Transform2D) -> Shadow {
         radius: 5.0,
         spread: 0.0,
         blend_mode: BlendMode::Normal,
+        is_layered: false,
     }
 }
 

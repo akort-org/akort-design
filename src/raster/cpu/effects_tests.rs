@@ -258,6 +258,7 @@ fn a_spread_outline_casts_the_shadow_and_the_shape_knocks_it_out() {
             spread: 4.0,
             show_behind_node: false,
             blend_mode: BlendMode::Normal,
+            is_layered: false,
         })
         .unwrap();
     }));
@@ -292,6 +293,7 @@ fn content_shadows_follow_the_union_of_its_shapes() {
                     spread: 0.0,
                     show_behind_node: false,
                     blend_mode: BlendMode::Normal,
+                    is_layered: false,
                 }
             } else {
                 PaintCmd::InnerShadow {

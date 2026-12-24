@@ -202,6 +202,7 @@ impl Scene<'_> {
                 spread: 2.0,
                 show_behind_node: true,
                 blend_mode,
+                is_layered: false,
             }
         } else {
             PaintCmd::InnerShadow {

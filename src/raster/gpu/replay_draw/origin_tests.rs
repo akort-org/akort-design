@@ -282,6 +282,7 @@ fn shadow(source: EffectSource) -> [PaintCmd; 2] {
             spread: 0.0,
             show_behind_node: false,
             blend_mode,
+            is_layered: false,
         },
         PaintCmd::InnerShadow {
             source,

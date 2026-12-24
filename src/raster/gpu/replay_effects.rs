@@ -196,6 +196,7 @@ pub struct Shadow {
     pub radius: f32,
     pub spread: f32,
     pub blend_mode: BlendMode,
+    pub is_layered: bool,
 }
 
 /// Opens a transparent frame over `region` of the current one.

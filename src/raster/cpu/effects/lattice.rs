@@ -35,6 +35,7 @@ impl CpuTinySkiaBackend<'_> {
             spread: spec.spread,
             color: spec.color,
             is_inner,
+            is_layered: spec.is_layered,
         };
         let (width, height) = (target.width(), target.height());
         let frame = CanvasFrame::new(view, dl.crop_bounds);

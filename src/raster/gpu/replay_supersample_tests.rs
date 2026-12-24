@@ -184,6 +184,7 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
             spread: 1.0,
             show_behind_node: true,
             blend_mode: BlendMode::Normal,
+            is_layered: false,
         }])
     };
     let layer_blur = |radius| {
@@ -228,6 +229,7 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
             spread,
             show_behind_node: true,
             blend_mode,
+            is_layered: false,
         }])
     };
     let (path, fill_rule) = (PathId(0), PathFillRule::NonZero);
@@ -621,6 +623,7 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
                 spread: 1.0,
                 show_behind_node: true,
                 blend_mode: BlendMode::Normal,
+                is_layered: false,
             };
             b.push_cmd(shadow).unwrap();
         }

@@ -869,6 +869,7 @@ fn a_blur_over_the_cap_is_approximated_and_reported() {
                 spread: 0.001,
                 show_behind_node: true,
                 blend_mode: BlendMode::Normal,
+                is_layered: false,
             },
         ];
         let dl = list(&[rect_path(&[[512.0, 256.0, 3500.0, 1750.0]])], commands);

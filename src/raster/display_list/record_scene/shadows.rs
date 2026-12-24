@@ -11,7 +11,10 @@ use crate::raster::raster_shadow::{has_lattice, is_exact_radius};
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
-use super::super::{BooleanExpr, EffectSource, PaintCmd, PathData, PathFillRule, PathId};
+use super::super::{
+    BooleanExpr, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+};
+use super::child_boxes::is_rect;
 use super::closed_form::{Content, ShadowShape, closed_form_rect, visible_strokes};
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
@@ -462,6 +465,45 @@ fn stroked_closed_form(
     Ok(Some((source, form.spread)))
 }
 
+/// Notes on each of `shadows` that a picture casts it: the draws in `commands` and `others` if they are several, or one that Figma draws as a picture.
+///
+/// The letters of a text are one draw. Read from Figma's cells `cs-one-*` and `cs-two-*`, and sds 56:15608.
+pub(super) fn mark_layered(
+    ctx: &mut RecordContext<'_>,
+    commands: std::ops::Range<usize>,
+    others: usize,
+    shadows: &[RecordedShadow],
+) {
+    let draws = ctx.builder.commands.get(commands).unwrap_or_default();
+    let is_draw = |cmd: &&PaintCmd| {
+        matches!(
+            cmd,
+            PaintCmd::FillPath { .. }
+                | PaintCmd::StrokePath { .. }
+                | PaintCmd::FillBoolean { .. }
+                | PaintCmd::StrokeBoolean { .. }
+                | PaintCmd::DrawSvgIcon { .. }
+                | PaintCmd::DrawInlineImage { .. }
+        )
+    };
+    // Open: there the frame has a round clip and its child an image, and no golden tells which of them makes the picture.
+    let is_picture = |cmd: &PaintCmd| match cmd {
+        PaintCmd::FillPath { paint, .. } => matches!(paint, ResolvedPaint::Image { .. }),
+        PaintCmd::PushClip { path, .. } => {
+            let outline = ctx.builder.path(*path);
+            !outline.is_some_and(|outline| is_rect(outline))
+        }
+        _ => false,
+    };
+    let is_layered =
+        draws.iter().filter(is_draw).count() + others > 1 || draws.iter().any(is_picture);
+    if is_layered {
+        for shadow in shadows {
+            ctx.builder.mark_layered_shadow(shadow.command);
+        }
+    }
+}
+
 /// Whether one weight holds for a whole solid stroke.
 fn has_plain_strokes(node: &NodeRecord) -> bool {
     let sides = node.stroke_weights;
@@ -582,6 +624,7 @@ pub(super) fn push_drop_shadows(
                 spread: painted_spread(node, spread),
                 show_behind_node: show_shadow_behind_node,
                 blend_mode: drawn.blend_mode,
+                is_layered: false,
             })?;
             recorded.push(RecordedShadow { command, effect });
             if knockout.is_some() {

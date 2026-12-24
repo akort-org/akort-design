@@ -182,6 +182,7 @@ fn shadows_blurred_beside_their_shape_show_the_bytes_of_shadows_blurred_everywhe
                     spread: random(9) as f32 - 4.0,
                     show_behind_node: false,
                     blend_mode: BlendMode::Normal,
+                    is_layered: false,
                 };
                 // Nested in a layer and a clip, whose frame starts at another pixel.
                 let commands = [
@@ -364,6 +365,7 @@ fn board(size: [f32; 2], cards: usize, sections: usize) -> DisplayList {
         spread: 1.0,
         show_behind_node: false,
         blend_mode: BlendMode::Normal,
+        is_layered: false,
     };
     let (paper, ink) = ([0.95, 0.95, 0.97, 1.0], [0.2, 0.2, 0.4, 1.0]);
     let identity = Transform2D::identity();

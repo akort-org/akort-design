@@ -295,8 +295,8 @@ pub fn blurred(values: &[u8], width: usize, tent: &Tent, gain: f64) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub struct LatticeShadow {
     silhouette: Silhouette,
-    /// Premultiplied and not stored.
-    color: [f32; 4],
+    /// Premultiplied colour from 0 to 1.
+    color: [f64; 4],
     /// Of the export, as the mean of a cell is stored like the pixels of a pass.
     rounding: FigmaRounding,
     lattice: Lattice,
@@ -383,17 +383,38 @@ struct BlurredTile {
 }
 
 impl LatticeShadow {
-    /// `color` is premultiplied, `radius` in canvas texels.
+    /// One shape that is drawn in the colour of the shadow, so that a picture stores this first; `color` is premultiplied, `radius` in canvas texels.
     pub fn new(
         silhouette: Silhouette,
         color: [f32; 4],
         radius: f64,
         rounding: FigmaRounding,
     ) -> Self {
+        let stored = color.map(|channel| f64::from(store(channel)) / 255.0);
+        Self::with_ink(silhouette, stored, radius, rounding)
+    }
+
+    /// Several draws in a picture of their own, which gets its colour only where the blur reads it.
+    pub fn of_picture(
+        silhouette: Silhouette,
+        color: [f32; 4],
+        radius: f64,
+        rounding: FigmaRounding,
+    ) -> Self {
+        let color = color.map(|channel| f64::from(channel.clamp(0.0, 1.0)));
+        Self::with_ink(silhouette, color, radius, rounding)
+    }
+
+    fn with_ink(
+        silhouette: Silhouette,
+        color: [f64; 4],
+        radius: f64,
+        rounding: FigmaRounding,
+    ) -> Self {
         let lattice = Lattice::new(radius);
         Self {
             silhouette,
-            color: color.map(|channel| channel.clamp(0.0, 1.0)),
+            color,
             rounding,
             lattice,
             tent: lattice.tent(),
@@ -410,8 +431,8 @@ impl LatticeShadow {
     }
 
     /// The channels that need a plane of their own.
-    fn inks(&self) -> Vec<f32> {
-        let mut inks: Vec<f32> = Vec::with_capacity(4);
+    fn inks(&self) -> Vec<f64> {
+        let mut inks: Vec<f64> = Vec::with_capacity(4);
         for ink in self.color {
             if ink > 0.0 && !inks.contains(&ink) {
                 inks.push(ink);
@@ -443,7 +464,7 @@ impl LatticeShadow {
         let down = TilePart::all(rows, self.lattice);
         let width = |parts: &[TilePart]| parts.iter().map(TilePart::len).sum::<usize>();
         let (stride, height, inks) = (width(&across), width(&down), self.inks());
-        let plane = |ink: &f32| inks.iter().position(|known| known == ink);
+        let plane = |ink: &f64| inks.iter().position(|known| known == ink);
         let mut tables = LatticeTables {
             stride: stride as u32,
             height: height as u32,
@@ -503,7 +524,7 @@ impl LatticeShadow {
         if self.is_hole {
             let size = stride * height;
             for (plane, ink) in inks.iter().enumerate() {
-                let ink = store(*ink);
+                let ink = store(*ink as f32);
                 for cell in &mut tables.cells[plane * size..(plane + 1) * size] {
                     *cell = cell.map(|light| ink.saturating_sub(light));
                 }
@@ -578,35 +599,26 @@ impl LatticeShadow {
     fn planes_of(
         &self,
         covered: &[u8],
-        inks: &[f32],
+        inks: &[f64],
         [columns, rows]: [usize; 2],
         shares: &[f64; 16],
     ) -> Vec<Vec<u8>> {
         let width = columns + 2 * self.tent.reach();
         let first = covered.first().copied().unwrap_or(0);
         let is_flat = covered.iter().all(|part| *part == first);
-        let plane = |ink: &f32| {
-            let ink = f64::from(*ink);
-            // Without a reduction the blur reads the silhouette, whose ink is not stored.
+        let plane = |ink: &f64| {
+            // Without a reduction the blur itself reads the silhouette in its colour.
             let (values, gain) = if self.lattice.per_cell == 1 {
-                (
-                    std::array::from_fn(|part| if part > 0 { 255 } else { 0 }),
-                    ink,
-                )
+                let hard = std::array::from_fn(|part| if part > 0 { 255 } else { 0 });
+                (hard, *ink)
             } else {
-                (
-                    shares.map(|share| store_mean(ink * share, self.rounding)),
-                    1.0,
-                )
+                let kept = shares.map(|share| store_mean(ink * share, self.rounding));
+                (kept, 1.0)
             };
-            let value = values[usize::from(first)];
             if is_flat {
                 // A blur keeps one value.
-                let kept = if gain < 1.0 && value > 0 {
-                    store(gain as f32)
-                } else {
-                    value
-                };
+                let value = values[usize::from(first)];
+                let kept = store((f64::from(value) / 255.0 * gain) as f32);
                 return vec![kept; columns * rows];
             }
             let hard: Vec<u8> = covered

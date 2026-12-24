@@ -339,6 +339,7 @@ impl ListReplay<'_, '_, '_> {
                 spread,
                 show_behind_node,
                 blend_mode,
+                is_layered,
             } => {
                 check_source(dl, source)?;
                 let shadow = Shadow {
@@ -348,6 +349,7 @@ impl ListReplay<'_, '_, '_> {
                     radius: *radius,
                     spread: *spread,
                     blend_mode: *blend_mode,
+                    is_layered: *is_layered,
                 };
                 replay_effects::draw_drop_shadow(session, draw, dl, shadow, *show_behind_node)?;
             }
@@ -367,6 +369,7 @@ impl ListReplay<'_, '_, '_> {
                     radius: *radius,
                     spread: *spread,
                     blend_mode: *blend_mode,
+                    is_layered: false,
                 };
                 replay_effects::draw_inner_shadow(session, draw, dl, shadow)?;
             }

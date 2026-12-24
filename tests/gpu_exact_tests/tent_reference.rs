@@ -103,6 +103,7 @@ impl Shadow {
             spread,
             show_behind_node: self.behind_node,
             blend_mode: self.blend_mode,
+            is_layered: false,
         }
     }
 }

@@ -45,14 +45,14 @@ use blurred_group::BlurredGroup;
 use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
-use closed_form::{Content, blurred_rect, lone_shape};
+use closed_form::{Content, blurred_rect, lone_shape, visible_strokes};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
     PaintedCaster, ShadowBody, empty_source, has_visible_effect, has_visible_fill, is_container,
-    is_unclipped_frame, painted_caster, push_drop_shadows, push_inner_shadows, record_node_strokes,
-    report_gaussian, settle_lone_shadows, settle_shadows, settle_stroked_shadows, shadow_body,
-    shadow_source, stroked_cutout,
+    is_unclipped_frame, mark_layered, painted_caster, push_drop_shadows, push_inner_shadows,
+    record_node_strokes, report_gaussian, settle_lone_shadows, settle_shadows,
+    settle_stroked_shadows, shadow_body, shadow_source, stroked_cutout,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -740,10 +740,12 @@ fn record_node_content(
             PaintedCaster::Strokes(_) => None,
         };
         let strokes = strokes_start..ctx.builder.commands.len();
-        let source = match record_silhouette(ctx, node, fill, strokes)? {
+        let source = match record_silhouette(ctx, node, fill, strokes.clone())? {
             Some(source) => source,
             None => empty_source(ctx, world_ts)?,
         };
+        let fills = usize::from(fill.is_some());
+        mark_layered(ctx, strokes, fills, &shadows[..drop_shadows]);
         let inner = shadows.split_off(drop_shadows);
         settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
         shadows = inner;
@@ -757,11 +759,17 @@ fn record_node_content(
             && is_container(node)
             // Open: no golden shows a frame that clips.
             && !node.clips_content
-            && let Some(lone) = lone_shape(&ctx.builder, found, content)
+            && let Some(lone) = lone_shape(&ctx.builder, found, content.clone())
         {
             let inner = shadows.split_off(drop_shadows.min(shadows.len()));
             settle_lone_shadows(ctx, node, lone, &shadows)?;
             shadows = inner;
+        }
+        if is_container(node) {
+            // The strokes of an unclipped frame lie before its content.
+            let strokes = visible_strokes(node).filter(|_| is_unclipped_frame(node));
+            let others = usize::from(own_shape.is_some()) + strokes.count();
+            mark_layered(ctx, content, others, &shadows);
         }
         let shown = shown_content(ctx, occ, frame, source == own_shape);
         (source, shown)

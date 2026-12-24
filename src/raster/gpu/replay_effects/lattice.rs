@@ -95,6 +95,7 @@ pub(super) fn draw_raster_shadow(
         spread: shadow.spread,
         color: shadow.color,
         is_inner: shown == OwnSamples::Inside,
+        is_layered: shadow.is_layered,
     };
     let Some(found) = raster_shadow(dl, caster, scale, session.rounding)? else {
         return Ok(false);

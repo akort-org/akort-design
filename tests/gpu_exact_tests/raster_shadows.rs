@@ -131,6 +131,7 @@ fn scene(case: Case) -> DisplayList {
                 spread: 0.0,
                 show_behind_node: case.behind,
                 blend_mode: BlendMode::Normal,
+                is_layered: false,
             }
         };
         builder.push_cmd(shadow).unwrap();
@@ -274,6 +275,7 @@ fn turned_cards_and_circles_have_the_shadows_of_the_rust_formula() {
                     spread: 0.0,
                     show_behind_node: true,
                     blend_mode: BlendMode::Normal,
+                    is_layered: false,
                 }
             };
             builder.push_cmd(shadow).unwrap();

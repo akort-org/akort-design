@@ -34,6 +34,7 @@ pub(super) struct ShadowSpec {
     pub(super) radius: f32,
     pub(super) spread: f32,
     pub(super) blend_mode: BlendMode,
+    pub(super) is_layered: bool,
 }
 
 #[derive(Clone, Copy)]

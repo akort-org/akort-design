@@ -92,6 +92,7 @@ fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
                         spread,
                         show_behind_node: *show_behind_node,
                         blend_mode,
+                        is_layered: false,
                     }
                 } else {
                     PaintCmd::InnerShadow {

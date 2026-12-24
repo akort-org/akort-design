@@ -189,6 +189,7 @@ mod tests {
                 spread: 3.0,
                 show_behind_node: false,
                 blend_mode: BlendMode::Normal,
+                is_layered: false,
             })
             .unwrap();
         });

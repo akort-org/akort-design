@@ -101,6 +101,7 @@ fn drop_shadow(source: EffectSource, offset: [f32; 2], radius: f32, spread: f32)
         spread,
         show_behind_node: false,
         blend_mode: BlendMode::Normal,
+        is_layered: false,
     }
 }
 

@@ -47,6 +47,7 @@ fn blurred_shadows(radii: &[f32]) -> DisplayList {
             spread: 0.001,
             show_behind_node: true,
             blend_mode: BlendMode::Normal,
+            is_layered: false,
         };
         builder.push_cmd(shadow).unwrap();
     }

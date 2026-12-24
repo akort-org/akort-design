@@ -146,6 +146,7 @@ fn shadow(source: EffectSource, blend_mode: BlendMode) -> PaintCmd {
         spread: 3.0,
         show_behind_node: true,
         blend_mode,
+        is_layered: false,
     }
 }
 

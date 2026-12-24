@@ -42,6 +42,11 @@ const MODES: [BlendMode; 18] = [
     BlendMode::Luminosity,
 ];
 
+/// Where every grid of `compare` cuts, in output pixels.
+const CUT: f32 = 256.0;
+/// How far the frame of a slice may reach beyond its cut in these scenes: a glass and a layer blur, one after the other.
+const PADDING: f32 = 48.0;
+
 /// Numbers that repeat from run to run.
 struct Random(u32);
 
@@ -68,8 +73,8 @@ impl Random {
 
 /// One random list; every group it opens is closed again.
 struct Scene<'b> {
-    /// Whether some shapes are turned.
-    turns: bool,
+    /// Whether the rasteriser gets every sample right; else no shape is turned and no oval crosses the edge of a frame.
+    is_exact: bool,
     /// Whether this lies behind an export, where nothing is ever recorded that reads what is below it.
     is_behind: bool,
     random: &'b mut Random,
@@ -85,27 +90,34 @@ impl Scene<'_> {
         let largest = if self.random.chance(20) { 300.0 } else { 90.0 };
         let [w, h] = [0; 2].map(|_| self.random.between(4.0, largest));
         let bounds = Rect::from_xywh(0.0, 0.0, w, h).unwrap();
-        let mut path = PathBuilder::new();
-        if self.random.chance(50) {
-            path.push_oval(bounds);
-        } else {
-            path.push_rect(bounds);
-        }
-        let path = self.list.push_tiny_skia_path(&path.finish().unwrap());
-        let turn = if self.random.chance(30) && self.turns {
+        let is_oval = self.random.chance(50);
+        let turn = if self.random.chance(30) && self.is_exact {
             0.4_f32
         } else {
             0.0
         };
         let (sin, cos) = turn.sin_cos();
+        let [x, y] = [260.0, 300.0].map(|high| self.random.between(-20.0, high));
         let transform = Transform2D {
             m00: cos,
             m01: -sin,
-            m02: self.random.between(-20.0, 260.0),
+            m02: x,
             m10: sin,
             m11: cos,
-            m12: self.random.between(-20.0, 300.0),
+            m12: y,
         };
+        // llvmpipe clips a triangle at the edge of a frame and then misjudges samples on its long edges:
+        // 12 of 102 ellipses that crossed it were wrong and none of 1,025 inside. NVIDIA is right at 74 frame heights.
+        let stays_inside = [(x, w), (y, h)]
+            .iter()
+            .all(|(low, side)| *low >= 0.0 && low + side <= CUT - PADDING);
+        let mut path = PathBuilder::new();
+        if is_oval && (self.is_exact || stays_inside) {
+            path.push_oval(bounds);
+        } else {
+            path.push_rect(bounds);
+        }
+        let path = self.list.push_tiny_skia_path(&path.finish().unwrap());
         (path.unwrap(), transform, [w, h])
     }
 
@@ -306,12 +318,12 @@ fn builder(background: Option<[u8; 4]>) -> DisplayListBuilder {
 }
 
 /// Half of the scenes are exports with a page and blending ancestors behind them.
-fn scene(random: &mut Random, turns: bool) -> DisplayList {
+fn scene(random: &mut Random, is_exact: bool) -> DisplayList {
     let mut list = builder(None);
     if random.chance(50) {
         let mut below = builder(Some([90, 140, 60, 255]));
         let mut page = Scene {
-            turns,
+            is_exact,
             is_behind: true,
             random: &mut *random,
             list: &mut below,
@@ -320,7 +332,7 @@ fn scene(random: &mut Random, turns: bool) -> DisplayList {
         list.set_underlay(below.finish());
     }
     let mut all = Scene {
-        turns,
+        is_exact,
         is_behind: false,
         random,
         list: &mut list,
@@ -338,10 +350,9 @@ fn codes(found: &[CapabilityDiagnostic]) -> BTreeSet<&str> {
 /// Compares every scene, drawn whole and in slices with shared backdrops, with the whole one whose draws each copy their own.
 fn compare(gpu: &mut Gpu, seed: u32, scenes: u32) {
     let mut random = Random(seed);
-    // llvmpipe misjudges samples right on long oblique edges, in whole canvases too.
-    let turns = !gpu.is_software();
+    let is_exact = !gpu.is_software();
     for index in 0..scenes {
-        let dl = scene(&mut random, turns);
+        let dl = scene(&mut random, is_exact);
         let background = [None, Some(unit([200, 60, 90, 180]))][random.below(2) as usize];
         let view = View {
             size: SIZE,
@@ -378,5 +389,45 @@ fn shared_backdrops_and_slices_change_none_of_many_random_scenes() {
     let test = "shared_backdrops_and_slices_change_none_of_many_random_scenes";
     if let Some(mut gpu) = Gpu::open(test) {
         compare(&mut gpu, 0x7e57_0002, MANY_SCENES);
+    }
+}
+
+/// The case that llvmpipe gets wrong; every real card has to pass it.
+#[test]
+fn an_ellipse_across_the_edge_of_a_frame_keeps_its_samples() {
+    let Some(mut gpu) = Gpu::open("an_ellipse_across_the_edge_of_a_frame") else {
+        return;
+    };
+    if gpu.is_software() {
+        eprintln!("SKIP an_ellipse_across_the_edge_of_a_frame: the software rasteriser clips it");
+        return;
+    }
+    // A sample of its outline lies 0.0002 texels from a chord that ends 24 pixels below it.
+    for up in 0..24_u8 {
+        let dl = super::harness::list(|b| {
+            let mut path = PathBuilder::new();
+            path.push_oval(Rect::from_xywh(0.0, 0.0, 77.421875, 291.54492).unwrap());
+            let path = b.push_tiny_skia_path(&path.finish().unwrap()).unwrap();
+            let mut cmd = super::harness::fill(path, [137, 42, 250, 255]);
+            if let PaintCmd::FillPath { transform, .. } = &mut cmd {
+                (transform.m02, transform.m12) = (164.02344, 190.0 - f32::from(up));
+            }
+            b.push_cmd(cmd).unwrap();
+        });
+        let mut draw = |height| {
+            let view = View {
+                size: [SIZE[0], height],
+                canvas: Canvas::Double,
+                background: None,
+                rounding: FigmaRounding::DEFAULT,
+            };
+            (view, gpu.premultiplied(&dl, view))
+        };
+        let (_, whole) = draw(500);
+        for height in [259, 264, 267] {
+            let (view, cut) = draw(height);
+            let what = format!("moved up by {up}, in a frame of {height}");
+            assert_exact(&what, view, &cut, &whole[..cut.len()]);
+        }
     }
 }

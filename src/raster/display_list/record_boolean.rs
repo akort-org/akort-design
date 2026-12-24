@@ -3,7 +3,9 @@ use tiny_skia::Path;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BooleanOp, NodeId, NodeKind, NodeRecord, OccurrenceId, Transform2D};
-use crate::layout::{ResolvedOccurrence, resolve_occurrence};
+use crate::layout::{
+    ResolvedOccurrence, build_local_transform2d, compose_transform2d, resolve_occurrence,
+};
 use crate::raster::boolean_operands::operand;
 use crate::raster::boolean_outline::{BooleanShape, outline_of, skia_path};
 use crate::raster::geometry::scale_vector_path_for_node;
@@ -58,7 +60,7 @@ fn build_boolean_expr(
         }
         let (x, y, w, h) =
             resolve_occurrence_box(resolved, &child.occ_id, child_node, Some(abs_origin));
-        let child_ts = ctx.resolve_occurrence_scene_transform(
+        let placed = ctx.resolve_occurrence_scene_transform(
             &child.occ_id,
             child_node,
             world_ts,
@@ -69,6 +71,7 @@ fn build_boolean_expr(
             w,
             h,
         );
+        let child_ts = operand_transform(ctx, child_node, world_ts, placed, [w, h]);
         if child_node.kind == NodeKind::BooleanOperation {
             let nested = build_boolean_expr(
                 ctx,
@@ -104,6 +107,31 @@ fn build_boolean_expr(
         op: node.boolean_op.unwrap_or(BooleanOp::Union),
         children: operands,
     }))
+}
+
+/// Where an operand lies in the scene. Figma combines operands in the space of the Boolean, so only the
+/// place of the Boolean is rounded to the f32 of the page, and `placed` counts only if a layout moved the operand.
+fn operand_transform(
+    ctx: &RecordContext<'_>,
+    node: &NodeRecord,
+    boolean_ts: Transform2D,
+    placed: Transform2D,
+    [w, h]: [f32; 2],
+) -> Transform2D {
+    let local = build_local_transform2d(node.transform.m02, node.transform.m12, w, h, node);
+    let exact = compose_transform2d(boolean_ts, local);
+    let on_page = ctx.to_page_space(placed);
+    let is_rounding = |exact: f32, placed: f32, on_page: f32| {
+        // Two sums on the way, each rounded to the grid of f32 at that distance.
+        (exact - placed).abs() <= 2.0 * f32::EPSILON * on_page.abs().max(1.0)
+    };
+    if is_rounding(exact.m02, placed.m02, on_page.m02)
+        && is_rounding(exact.m12, placed.m12, on_page.m12)
+    {
+        exact
+    } else {
+        placed
+    }
 }
 
 /// Whether a layer that gives no path shows something all the same.

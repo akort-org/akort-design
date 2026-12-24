@@ -1,7 +1,7 @@
 //! A node is recorded relative to the whole-pixel origin of its crop, wherever it lies on the page.
 use super::record_boolean::test_support::{node, solid};
 use super::*;
-use crate::ir::{AkDesignDocument, LayoutBox, NodeKind, NodeRecord, ResolvedView};
+use crate::ir::{AkDesignDocument, BooleanOp, LayoutBox, NodeKind, NodeRecord, ResolvedView};
 use crate::layout::resolve_root_occurrence;
 use crate::limits::DesignLimits;
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
@@ -124,4 +124,38 @@ fn only_whole_pixels_of_a_finite_crop_origin_are_taken_off() {
         assert_eq!(found, [origin; 2], "{crop}");
         assert!(found[0] != 0.0 || found[0].is_sign_positive(), "{crop}");
     }
+}
+
+#[test]
+fn operands_keep_their_place_in_a_boolean_that_the_page_rounds() {
+    let root = node(
+        "root",
+        NodeKind::Frame,
+        [32137.0, -435.0, 40.0, 20.0],
+        &["shape"],
+    );
+    let shape_box = [7.251_907_3, 5.0, 20.0, 10.0];
+    let mut shape = node("shape", NodeKind::BooleanOperation, shape_box, &["a"]);
+    shape.boolean_op = Some(BooleanOp::Union);
+    shape.fills = vec![solid(0.5)];
+    let a = node(
+        "a",
+        NodeKind::Rectangle,
+        [0.669_456_5, 0.606_604_64, 9.0, 8.0],
+        &[],
+    );
+    let list = record_export(vec![root, shape, a], &ResolvedView::default());
+    let [BooleanExpr::Combine { children, .. }] = list.booleans.as_slice() else {
+        panic!("expected one Boolean");
+    };
+    let [BooleanExpr::Leaf { transform, .. }] = children.as_slice() else {
+        panic!("expected one operand");
+    };
+    // The next f32 to 32144.2519073 is 32144.251953125, and the operand is not rounded once more.
+    let place = [7.251_953 + 0.669_456_5, 5.0 + 0.606_604_64];
+    let found = [transform.m02, transform.m12];
+    assert!(
+        (0..2).all(|axis| (found[axis] - place[axis]).abs() < 1e-5),
+        "{found:?}"
+    );
 }

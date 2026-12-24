@@ -158,27 +158,73 @@ fn required_limits(_adapter: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits::default()
 }
 
-/// Never dropped, because the Vulkan loader can crash while threads create and destroy instances.
+/// Dropped only by [`release_instance`], because the Vulkan loader can crash while threads create and destroy instances.
 #[cfg(not(target_arch = "wasm32"))]
-static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+static INSTANCE: Mutex<Option<SharedInstance>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct SharedInstance {
+    instance: wgpu::Instance,
+    /// Cloned into every [`GpuContext`], so that its count tells how many of them are left.
+    in_use: Arc<()>,
+}
+
+impl From<wgpu::Instance> for SharedInstance {
+    fn from(instance: wgpu::Instance) -> Self {
+        let in_use = Arc::default();
+        Self { instance, in_use }
+    }
+}
 
 /// Held while a native context is set up, because drivers can crash when threads enumerate adapters at once.
 #[cfg(not(target_arch = "wasm32"))]
 static CONTEXT_SETUP: Mutex<()> = Mutex::new(());
 
 /// Returns the wgpu instance, shared by the whole process on native targets, and rejects builds without a backend instead of letting wgpu panic.
+///
+/// The caller drops its clone before the process releases the instance; only those of a [`GpuContext`] are counted.
 pub fn create_instance() -> DesignResult<wgpu::Instance> {
+    Ok(shared_instance()?.instance)
+}
+
+fn shared_instance() -> DesignResult<SharedInstance> {
     if wgpu::Instance::enabled_backend_features().is_empty() {
         return Err(DesignError::UnsupportedFeature(
             "no wgpu backend is compiled in for this target platform".to_owned(),
         ));
     }
-    let create = || wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let create =
+        || wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()).into();
     #[cfg(not(target_arch = "wasm32"))]
-    let instance = INSTANCE.get_or_init(create).clone();
+    let instance = lock_recovering(&INSTANCE)
+        .get_or_insert_with(create)
+        .clone();
     #[cfg(target_arch = "wasm32")]
     let instance = create();
     Ok(instance)
+}
+
+/// Never blocks: a taken lock means that an instance is being created or destroyed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn instance_may_exist() -> bool {
+    INSTANCE.try_lock().map_or(true, |shared| shared.is_some())
+}
+
+/// Destroys the shared instance, or fails and keeps it while a context still uses it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn release_instance() -> DesignResult<()> {
+    let _setup = lock_recovering(&CONTEXT_SETUP);
+    let mut shared = lock_recovering(&INSTANCE);
+    let contexts = shared
+        .as_ref()
+        .map_or(0, |shared| Arc::strong_count(&shared.in_use) - 1);
+    if contexts > 0 {
+        return Err(DesignError::Render(format!(
+            "{contexts} GPU context(s) are still in use, so the GPU instance stays"
+        )));
+    }
+    *shared = None;
+    Ok(())
 }
 
 /// Owns the wgpu device, its error state and the VRAM budget shared by all GPU allocations.
@@ -199,12 +245,14 @@ pub struct GpuContext {
     pub forced_slices: Option<ForcedSlices>,
     /// TEST HOOK, not a setting: renews a backdrop before every read, also where it is not stale.
     pub always_copy_backdrops: bool,
+    /// The last field, because fields drop in order and it stands for all of them.
+    _instance_use: Arc<()>,
 }
 
 impl GpuContext {
     /// Concurrent native callers must use [`Self::new_headless_blocking`], which serializes the setup.
     pub async fn new_headless_async() -> DesignResult<Self> {
-        Self::init(create_instance()?, None).await
+        Self::init(shared_instance()?, None).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -219,13 +267,14 @@ impl GpuContext {
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
     ) -> DesignResult<Self> {
-        Self::init(instance, Some(surface)).await
+        Self::init(instance.into(), Some(surface)).await
     }
 
     async fn init(
-        instance: wgpu::Instance,
+        shared: SharedInstance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
     ) -> DesignResult<Self> {
+        let SharedInstance { instance, in_use } = shared;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -283,6 +332,7 @@ impl GpuContext {
             submissions: SubmissionTracker::default(),
             forced_slices: ForcedSlices::from_environment()?,
             always_copy_backdrops: false,
+            _instance_use: in_use,
         })
     }
 
@@ -668,6 +718,13 @@ pub(super) mod tests {
         ] {
             assert_eq!(required_limits(&of(adapter)), of(expected));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn asking_for_the_instance_never_waits_for_a_hung_release() {
+        let _hung = lock_recovering(&INSTANCE);
+        assert!(instance_may_exist());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

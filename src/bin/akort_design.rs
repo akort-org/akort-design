@@ -37,7 +37,23 @@ use std::process::ExitCode;
 use akort_design::error::{DesignError, DesignResult};
 use args::{CliAction, exit_code_for_error, parse_args_os, print_error};
 
+#[cfg(feature = "gpu")]
+const GPU_SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Releases the GPU at every end of `main`, a panic included; NVIDIA's exit handler can crash next to a live device.
+struct GpuShutdown;
+
+impl Drop for GpuShutdown {
+    fn drop(&mut self) {
+        #[cfg(feature = "gpu")]
+        if let Err(err) = akort_design::raster::gpu::shutdown_blocking(GPU_SHUTDOWN_LIMIT) {
+            eprintln!("warning[GpuShutdown]: {err}");
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    let _gpu = GpuShutdown;
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let early_json = raw_args.iter().any(|a| a.to_str() == Some("--json"));
     let action = match parse_args_os(raw_args) {

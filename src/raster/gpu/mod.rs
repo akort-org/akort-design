@@ -21,6 +21,8 @@ mod replay_state_tests;
 mod replay_supersample;
 pub mod replay_upload;
 pub mod shaders;
+#[cfg(not(target_arch = "wasm32"))]
+mod shutdown;
 mod slices;
 mod texture_pool;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
@@ -31,6 +33,8 @@ use crate::error::{DesignError, DesignResult};
 pub use native::render_display_list_blocking;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{GpuPrewarm, prewarm};
+#[cfg(not(target_arch = "wasm32"))]
+pub use shutdown::shutdown_blocking;
 pub use slices::ForcedSlices;
 
 /// Hard cap on draw calls encoded for one frame, all its slices together.
@@ -206,7 +210,7 @@ mod native {
 
     pub(super) type RuntimeSlot = Mutex<Option<CachedGpuRuntime>>;
 
-    static RUNTIME: OnceLock<RuntimeSlot> = OnceLock::new();
+    pub(super) static RUNTIME: OnceLock<RuntimeSlot> = OnceLock::new();
 
     /// A runtime being created in the background; dropping it waits, so the process never exits inside the driver.
     #[derive(Debug)]

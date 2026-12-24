@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use akort_design::engine::{CommitReport, WatchTickResult};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
     CapabilityDiagnostic, CompiledFigArtifact, LintFixPlan, LintIssue, ResolvedRenderBackend,
-    ViewportSpec,
+    ViewportSpec, extend_diagnostics_dedup, summarize_diagnostics,
 };
 use akort_design::lint::LintReport;
 use serde::Serialize;
@@ -160,12 +160,18 @@ impl RenderOneOutput {
         }
     }
 
-    pub(super) fn diagnostics(&self) -> &[CapabilityDiagnostic] {
+    fn diagnostics_mut(&mut self) -> &mut Vec<CapabilityDiagnostic> {
         match self {
-            Self::SvgFile(out) => &out.diagnostics,
-            Self::SvgInline(out) => &out.diagnostics,
-            Self::Png(out) => &out.diagnostics,
+            Self::SvgFile(out) => &mut out.diagnostics,
+            Self::SvgInline(out) => &mut out.diagnostics,
+            Self::Png(out) => &mut out.diagnostics,
         }
+    }
+
+    /// Prints the warnings and leaves their short form for the summary.
+    pub(super) fn report_diagnostics(&mut self) {
+        let diagnostics = self.diagnostics_mut();
+        *diagnostics = emit_diagnostics_stderr(diagnostics);
     }
 
     pub(super) fn summary_json(&self) -> DesignResult<String> {
@@ -175,17 +181,26 @@ impl RenderOneOutput {
     }
 }
 
-pub(super) fn emit_diagnostics_stderr(diagnostics: &[CapabilityDiagnostic]) {
-    let mut seen = BTreeSet::new();
-    for d in diagnostics {
-        if !seen.insert((d.code.as_str(), d.node_id.as_deref(), d.message.as_str())) {
-            continue;
-        }
+/// Prints the warnings in their short form and returns it for summaries in text output.
+pub(super) fn emit_diagnostics_stderr(
+    diagnostics: &[CapabilityDiagnostic],
+) -> Vec<CapabilityDiagnostic> {
+    let mut unique = Vec::new();
+    extend_diagnostics_dedup(&mut unique, diagnostics.iter().cloned());
+    let short = summarize_diagnostics(&unique);
+    for d in &short {
         match d.node_id.as_deref() {
             Some(node_id) => eprintln!("warning[{}] ({node_id}): {}", d.code, d.message),
             None => eprintln!("warning[{}]: {}", d.code, d.message),
         }
     }
+    if short.len() < unique.len() {
+        eprintln!(
+            "note: {} warnings are grouped; --json lists each",
+            unique.len()
+        );
+    }
+    short
 }
 
 #[derive(Serialize)]

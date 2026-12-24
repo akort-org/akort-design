@@ -6,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileSection;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, ParityReport,
-    ParityTarget, RenderSettings, ResolvedView, RgbaImage, ThemeOverlay,
+    ParityTarget, RenderSettings, ResolvedView, RgbaImage, ThemeOverlay, extend_diagnostics_dedup,
 };
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -19,8 +19,7 @@ use super::load::is_fig_path;
 use super::render_session::validate_compared_target;
 use super::{
     CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, RenderRequest, RenderResult,
-    RenderedPngPayload, enforce_render_limits_before_raster, extend_diagnostics_dedup,
-    into_png_payload,
+    RenderedPngPayload, enforce_render_limits_before_raster, into_png_payload,
 };
 
 impl DesignEngine {

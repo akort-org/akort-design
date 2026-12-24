@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use akort_design::assets::{enforce_budget_ceiling, read_bytes_budgeted};
 use akort_design::engine::DesignEngine;
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::ir::{ParityReport, ParityTarget, RenderBackend, ResolvedRenderBackend};
+use akort_design::ir::{
+    CapabilityDiagnostic, ParityReport, ParityTarget, RenderBackend, ResolvedRenderBackend,
+    summarize_diagnostics,
+};
 use akort_design::limits::{MAX_IMAGE_ENCODED_BYTES, RequestMemoryBudget};
 use akort_design::parity::{OpenPencilConfig, ParityEngine, ParityRunOptions, ParityRunner};
 use akort_design::traits::RenderAndCompare;
@@ -107,15 +110,27 @@ pub(crate) fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
             );
         }
         for result in &report.results {
-            let mut seen = BTreeSet::new();
-            for diag in &result.report.diagnostics {
-                if seen.insert(diag.as_str()) {
-                    eprintln!("warning[parity:{}]: {diag}", result.target_name);
-                }
+            for line in short_lines(&result.report.diagnostics) {
+                eprintln!("warning[parity:{}]: {line}", result.target_name);
             }
         }
     }
     Ok(report.exit_code() as u8)
+}
+
+/// What is no diagnostic of the renderer, then the diagnostics grouped by code; `--json` keeps every line.
+fn short_lines(lines: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let (mut short, mut diagnostics) = (Vec::new(), Vec::new());
+    for line in lines.iter().filter(|line| seen.insert(line.as_str())) {
+        match CapabilityDiagnostic::from_line(line) {
+            Some(diag) => diagnostics.push(diag),
+            None => short.push(line.clone()),
+        }
+    }
+    let grouped = summarize_diagnostics(&diagnostics);
+    short.extend(grouped.iter().map(CapabilityDiagnostic::to_line));
+    short
 }
 
 fn resolve_openpencil_config(ws_root: &Path, cmd: &ParsedCmd) -> DesignResult<OpenPencilConfig> {

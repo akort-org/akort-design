@@ -8,7 +8,7 @@ use crate::ir::{
     McpScreenshotContent, McpStructuredContent, McpToolResult, McpVerifyDiffDesignContent,
     McpVerifyDiffPixelsContent, McpVerifyLintContent, McpVerifyLintMatrixContent,
     McpVerifyOverlapsContent, McpVerifyOverlapsMatrixContent, ParseMode, RenderBackend,
-    ThemeOverlay, VerifyDesignParams, ViewportSpec,
+    ThemeOverlay, VerifyDesignParams, ViewportSpec, summarize_diagnostics,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
@@ -385,7 +385,7 @@ impl DesignEngine {
             diff_pct: report.diff_pct,
             ssim: report.ssim,
             diff_bounds: bounds.map(diff_bounds_to_mcp),
-            diagnostics,
+            diagnostics: summarize_diagnostics(&diagnostics),
         });
         Ok(
             McpToolResult::ok_with_blocks(summary, extra_blocks, structured)
@@ -444,7 +444,7 @@ impl DesignEngine {
             node_id: node_id.map(str::to_owned),
             semantic: result.semantic,
             visual: result.visual,
-            diagnostics: result.diagnostics,
+            diagnostics: summarize_diagnostics(&result.diagnostics),
         });
         Ok(McpToolResult::ok(summary, structured)
             .with_response_limit_bytes(effective_limits.max_mcp_response_bytes))
@@ -644,7 +644,7 @@ impl DesignService for DesignEngine {
             height: rendered.output.image.height,
             scale_applied: rendered.output.scale_applied,
             cache_hit: rendered.artifact.cache_hit,
-            diagnostics: rendered.output.diagnostics,
+            diagnostics: summarize_diagnostics(&rendered.output.diagnostics),
         });
         Ok(
             McpToolResult::ok_with_blocks(summary, vec![image_block], structured)

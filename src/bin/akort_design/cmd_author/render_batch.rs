@@ -47,9 +47,9 @@ pub(super) fn run_render_batch(engine: &DesignEngine, args: &BatchArgs<'_>) -> D
 
     let failed = results.iter().filter(|result| result.is_err()).count();
     let mut nodes = Vec::with_capacity(results.len());
-    for (node_id, result) in node_ids.iter().copied().zip(results) {
+    for (node_id, mut result) in node_ids.iter().copied().zip(results) {
         if !args.json {
-            report_node(args.rel, node_id, &result)?;
+            report_node(args.rel, node_id, &mut result)?;
         }
         let error = result.as_ref().err().map(CliErrorDetail::new);
         nodes.push(RenderBatchNodeOutput {
@@ -80,11 +80,11 @@ pub(super) fn run_render_batch(engine: &DesignEngine, args: &BatchArgs<'_>) -> D
 fn report_node(
     rel: &str,
     node_id: &str,
-    result: &DesignResult<super::json_out::RenderPngOutput>,
+    result: &mut DesignResult<super::json_out::RenderPngOutput>,
 ) -> DesignResult<()> {
     match result {
         Ok(png) => {
-            emit_diagnostics_stderr(&png.diagnostics);
+            png.diagnostics = emit_diagnostics_stderr(&png.diagnostics);
             let summary = serde_json::to_string(png).map_err(|err| {
                 DesignError::Internal(format!("failed to serialize render summary: {err}"))
             })?;

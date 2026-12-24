@@ -116,10 +116,7 @@ pub(super) fn render_target_from_rasterizer(
 pub(super) fn format_capability_diagnostics(diagnostics: &[CapabilityDiagnostic]) -> Vec<String> {
     diagnostics
         .iter()
-        .map(|d| match &d.node_id {
-            Some(nid) => format!("[{}] {}: {}", d.code, nid, d.message),
-            None => format!("[{}] {}", d.code, d.message),
-        })
+        .map(CapabilityDiagnostic::to_line)
         .collect()
 }
 

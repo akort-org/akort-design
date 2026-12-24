@@ -1,0 +1,82 @@
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::{McpClient, run_akort_ok, write_file};
+
+const CODE: &str = "BlurKernelApproximation";
+const COUNT: usize = 12;
+const MANIFEST: &str = "[[targets]]\nname = \"dots\"\nsource = \"dots.akdesign\"\nnode_id = \"a\"\ntarget_png = \"dots.png\"\n";
+
+/// A dozen ellipses with a shadow that no closed form covers.
+fn workspace() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let mut source =
+        "design \"Dots\" version=1 {\n  artboard \"A\" id=\"a\" w=120 h=20 fill=#ffffff {\n"
+            .to_owned();
+    for at in 0..COUNT {
+        let x = 2 + 9 * at;
+        source.push_str(&format!(
+            "    ellipse \"E\" id=\"e{at}\" x={x} y=5 w=6 h=6 fill=#3366ff {{ shadow x=0 y=1 blur=2 color=#112233 }}\n"
+        ));
+    }
+    source.push_str("  }\n}\n");
+    write_file(dir.path(), "dots.akdesign", source.as_bytes());
+    write_file(dir.path(), "parity.toml", MANIFEST.as_bytes());
+    dir
+}
+
+fn blurs(diagnostics: &Value) -> Vec<&str> {
+    let entries = diagnostics.as_array().expect("diagnostics");
+    let found = entries.iter().filter(|d| d["code"] == json!(CODE));
+    found
+        .map(|d| d["message"].as_str().expect("message"))
+        .collect()
+}
+
+#[test]
+fn text_and_mcp_group_equal_warnings_and_json_lists_each() {
+    let dir = workspace();
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let png = dir.path().join("dots.png");
+    let png = png.to_str().expect("UTF-8 path");
+    let render = ["render", "dots.akdesign", "--backend", "cpu", "-o", png];
+    let nodes: Vec<String> = (0..8).map(|at| format!("e{at}")).collect();
+    let note = format!("({COUNT} occurrences; sample nodes: {})", nodes.join(", "));
+
+    let text = run_akort_ok(&[&["--root", root], &render[..]].concat());
+    let warnings: Vec<_> = text.stderr.lines().filter(|l| l.contains(CODE)).collect();
+    assert_eq!(warnings.len(), 1, "{}", text.stderr);
+    assert!(warnings[0].starts_with(&format!("warning[{CODE}] (e0): ")));
+    assert!(warnings[0].ends_with(&note), "{}", warnings[0]);
+    assert!(text.stderr.contains("--json lists each"));
+    assert_eq!(text.stdout.matches(CODE).count(), 1, "{}", text.stdout);
+
+    let full = run_akort_ok(&[&["--root", root, "--json"], &render[..]].concat());
+    let full: Value = serde_json::from_str(&full.stdout).expect("render JSON");
+    assert_eq!(blurs(&full["diagnostics"]).len(), COUNT);
+
+    let parity = ["parity", "parity.toml", "--backend", "cpu"];
+    let text = run_akort_ok(&[&["--root", root], &parity[..]].concat());
+    let warnings: Vec<_> = text.stderr.lines().filter(|l| l.contains(CODE)).collect();
+    assert_eq!(warnings.len(), 1, "{}", text.stderr);
+    assert!(warnings[0].starts_with(&format!("warning[parity:dots]: [{CODE}] e0: ")));
+    assert!(warnings[0].ends_with(&note), "{}", warnings[0]);
+    let full = run_akort_ok(&[&["--root", root, "--json"], &parity[..]].concat());
+    let full: Value = serde_json::from_str(&full.stdout).expect("parity JSON");
+    let lines = full["results"][0]["report"]["diagnostics"].as_array();
+    let lines = lines.expect("diagnostics").iter();
+    let blurs_in_report = lines.filter(|l| l.as_str().is_some_and(|l| l.contains(CODE)));
+    assert_eq!(blurs_in_report.count(), COUNT);
+
+    let mut client = McpClient::spawn(dir.path());
+    client.init(1);
+    let (_, shot) = client.call(
+        2,
+        "get_screenshot",
+        json!({ "file": "dots.akdesign", "nodeId": "a" }),
+    );
+    let found = blurs(&shot["result"]["structuredContent"]["diagnostics"]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].ends_with(&note), "{}", found[0]);
+    client.finish_ok();
+}

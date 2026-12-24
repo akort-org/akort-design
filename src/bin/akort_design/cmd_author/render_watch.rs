@@ -147,8 +147,8 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
                 cells: &cells,
             })?;
         } else {
-            for cell in &cells {
-                emit_diagnostics_stderr(cell.result.diagnostics());
+            for cell in &mut cells {
+                cell.result.report_diagnostics();
             }
             println!(
                 "Rendered {} matrix cell(s) ({fmt}) for `{rel}`",
@@ -159,7 +159,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
     }
 
     let out_p = out.map(Path::new);
-    let meta = render_one(
+    let mut meta = render_one(
         &engine,
         RenderOneArgs {
             rel: &rel,
@@ -179,12 +179,12 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
     if cmd.json {
         print_json(&meta)?;
     } else if fmt == "svg" && out_p.is_none() {
-        emit_diagnostics_stderr(meta.diagnostics());
+        meta.report_diagnostics();
         if let Some(s) = meta.inline_svg() {
             print!("{s}");
         }
     } else {
-        emit_diagnostics_stderr(meta.diagnostics());
+        meta.report_diagnostics();
         println!("Rendered `{rel}` ({fmt}): {}", meta.summary_json()?);
     }
     Ok(0)

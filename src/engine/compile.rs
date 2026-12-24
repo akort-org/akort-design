@@ -10,7 +10,7 @@ use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
     ParseMode, PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedRenderBackend,
-    ThemeOverlay, ViewportSpec, check_text_fill_color_conflict,
+    ThemeOverlay, ViewportSpec, check_text_fill_color_conflict, extend_diagnostics_dedup,
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
@@ -33,7 +33,7 @@ use super::filter::{resolve_target_node_id, validate_render_request};
 use super::load::{apply_effective_theme_to_doc, is_fig_path};
 use super::{
     CompileFigOptions, CompiledFig, CompiledFigBytes, DesignDiffResult, DesignEngine,
-    RenderRequest, diff_rgba_normalized, extend_diagnostics_dedup, scope_cache_key_for_limits,
+    RenderRequest, diff_rgba_normalized, scope_cache_key_for_limits,
 };
 
 /// Lent out only by reference, so the render-only variant stays private to rendering.

@@ -517,21 +517,6 @@ impl DesignEngine {
     }
 }
 
-pub(super) fn extend_diagnostics_dedup(
-    dst: &mut Vec<CapabilityDiagnostic>,
-    src: Vec<CapabilityDiagnostic>,
-) {
-    for diag in src {
-        if !dst.iter().any(|existing| {
-            existing.code == diag.code
-                && existing.node_id == diag.node_id
-                && existing.message == diag.message
-        }) {
-            dst.push(diag);
-        }
-    }
-}
-
 pub(super) fn diff_rgba_normalized(
     rgba_a: &RgbaImage,
     rgba_b: &RgbaImage,

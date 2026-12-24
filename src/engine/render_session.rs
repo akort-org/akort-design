@@ -6,6 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
     ParityReport, ParityTarget, ParseMode, RenderSettings, ResolvedView, ThemeOverlay,
+    extend_diagnostics_dedup,
 };
 use crate::kiwi::convert::{FigImportSource, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -20,7 +21,7 @@ use super::filter::{build_parity_overlay, format_capability_diagnostics, validat
 use super::load::is_fig_path;
 use super::{
     CompileFigOptions, DesignEngine, RenderRequest, RenderResult, SSIM_CHECK_DISABLED,
-    diff_rgba_normalized, extend_diagnostics_dedup, into_png_payload,
+    diff_rgba_normalized, into_png_payload,
 };
 
 type OverlayFor<'a> = &'a dyn Fn(&AkDesignDocument) -> DesignResult<Option<ThemeOverlay>>;

@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
 
-use crate::engine::extend_diagnostics_dedup;
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, CompiledGeometry, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    AkDesignDocument, CompiledGeometry, DiagnosticList, NodeId, NodeKind, NodeRecord, OccurrenceId,
     PreparedRenderData, ResolvedView,
 };
 use crate::layout::materialize_node_bindings;
@@ -27,7 +26,8 @@ pub fn build_prepared_render_data(
         invalidated_nodes: invalidation.invalidated_nodes.clone(),
         ..Default::default()
     };
-    extend_diagnostics_dedup(&mut prepared.diagnostics, resolved.diagnostics.clone());
+    let mut diagnostics = DiagnosticList::default();
+    diagnostics.extend(resolved.diagnostics.iter().cloned());
 
     for (occ_id, layout_box) in &resolved.layout {
         let (src_id, effective_node) = if let Some(exp) = resolved.instances.get(occ_id) {
@@ -65,18 +65,13 @@ pub fn build_prepared_render_data(
                     prepared.budget_guard.push(res);
                 }
             }
-            let shaped_diags = shaped
-                .diagnostics
-                .iter()
-                .map(|diag| {
-                    let mut diag = diag.clone();
-                    if diag.node_id.is_none() {
-                        diag.node_id = Some(occ_id.as_str().to_owned());
-                    }
-                    diag
-                })
-                .collect();
-            extend_diagnostics_dedup(&mut prepared.diagnostics, shaped_diags);
+            diagnostics.extend(shaped.diagnostics.iter().map(|diag| {
+                let mut diag = diag.clone();
+                if diag.node_id.is_none() {
+                    diag.node_id = Some(occ_id.as_str().to_owned());
+                }
+                diag
+            }));
             // ReservationHandle wraps Arc<MemoryReservation>, so cloning shares the existing budget charge.
             prepared.budget_guard.extend(shaped.budget_guard.clone());
             Some(shaped)
@@ -94,6 +89,7 @@ pub fn build_prepared_render_data(
         );
     }
 
+    prepared.diagnostics = diagnostics.into_vec();
     prepared.normalize();
     Ok(Some(prepared))
 }

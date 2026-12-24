@@ -149,7 +149,7 @@ pub struct RgbaImage {
     pub budget_guard: ReservationHandle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct CapabilityDiagnostic {
     pub code: String,
     pub node_id: Option<String>,

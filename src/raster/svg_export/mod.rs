@@ -19,8 +19,8 @@ use image::ImageReader;
 use crate::error::{DesignError, DesignResult};
 use crate::fs_section::design_from_io;
 use crate::ir::{
-    AkDesignDocument, BlendMode, CapabilityDiagnostic, EffectKind, GradientStop, ImageFilters,
-    NodeId, NodeRecord, OccurrenceId, ResolvedView, Transform2D,
+    AkDesignDocument, BlendMode, CapabilityDiagnostic, DiagnosticList, EffectKind, GradientStop,
+    ImageFilters, NodeId, NodeRecord, OccurrenceId, ResolvedView, Transform2D,
 };
 use crate::layout::{ResolvedOccurrence, resolve_root_occurrence};
 use crate::limits::MemoryReservation;
@@ -181,7 +181,7 @@ pub fn export_svg_with_budget(
         budget,
         defs: BudgetedStringBuf::new(budget)?,
         embedded_images: BTreeMap::new(),
-        diagnostics: Vec::new(),
+        diagnostics: DiagnosticList::default(),
         next_id: 1,
     };
     ctx.extend_diagnostics_dedup(&resolved.diagnostics, None);
@@ -197,7 +197,7 @@ pub fn export_svg_with_budget(
         1,
     )?;
 
-    let diagnostics = ctx.diagnostics;
+    let diagnostics = ctx.diagnostics.into_vec();
     let (svg, res) = assemble_svg_document(width, height, ctx.defs, body, budget)?;
     Ok(SvgExportOutput {
         svg,
@@ -228,7 +228,7 @@ fn export_page_svg(
         budget,
         defs: BudgetedStringBuf::new(budget)?,
         embedded_images: BTreeMap::new(),
-        diagnostics: Vec::new(),
+        diagnostics: DiagnosticList::default(),
         next_id: 1,
     };
     ctx.extend_diagnostics_dedup(&resolved.diagnostics, None);
@@ -258,7 +258,7 @@ fn export_page_svg(
         .collect();
     ctx.emit_children_with_masks(&ordered, None, None, (crop_x, crop_y), &mut body, 1)?;
 
-    let diagnostics = ctx.diagnostics;
+    let diagnostics = ctx.diagnostics.into_vec();
     let (svg, res) = assemble_svg_document(width, height, ctx.defs, body, budget)?;
     Ok(SvgExportOutput {
         svg,
@@ -276,19 +276,12 @@ struct SvgExportContext<'a> {
     budget: &'a RequestMemoryBudget,
     defs: BudgetedStringBuf<'a>,
     embedded_images: BTreeMap<String, EmbeddedImageRef>,
-    diagnostics: Vec<CapabilityDiagnostic>,
+    diagnostics: DiagnosticList,
     next_id: usize,
 }
 
 impl<'a> SvgExportContext<'a> {
     pub(super) fn push_diagnostic_dedup(&mut self, diag: CapabilityDiagnostic) {
-        if self.diagnostics.iter().any(|existing| {
-            existing.code == diag.code
-                && existing.node_id == diag.node_id
-                && existing.message == diag.message
-        }) {
-            return;
-        }
         self.diagnostics.push(diag);
     }
 

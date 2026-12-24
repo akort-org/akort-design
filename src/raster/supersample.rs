@@ -3,7 +3,7 @@ use tiny_skia::{Pixmap, Transform};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ColorRgba, NodeId, OccurrenceId, ResolvedRenderBackend,
-    ResolvedView,
+    ResolvedView, extend_diagnostics_dedup,
 };
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 
@@ -13,7 +13,7 @@ use super::exact::pass_store_table;
 use super::halo::compute_supersample_halo_pad;
 use super::paint::fill_background;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
-use super::{FigmaRounding, RasterOptions, RasterOutput, Rasterizer, push_diagnostic_dedup_into};
+use super::{FigmaRounding, RasterOptions, RasterOutput, Rasterizer};
 
 const SS_BASE_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
 const SS_MIN_BAND_CAP_BYTES: usize = 256 * 1024;
@@ -330,15 +330,9 @@ impl<'a> Rasterizer<'a> {
         drop(display_list);
         drop(cpu_backend);
 
-        let mut diagnostics = Vec::with_capacity(recorded_diagnostics.len());
-        for diag in recorded_diagnostics
-            .into_iter()
-            .chain(fallback_diag)
-            .chain(replay_diagnostics)
-            .chain(backend_diag)
-        {
-            push_diagnostic_dedup_into(&mut diagnostics, diag);
-        }
+        let mut diagnostics = recorded_diagnostics;
+        let replayed = fallback_diag.into_iter().chain(replay_diagnostics);
+        extend_diagnostics_dedup(&mut diagnostics, replayed.chain(backend_diag));
 
         finalize_raster_output(
             canvas,

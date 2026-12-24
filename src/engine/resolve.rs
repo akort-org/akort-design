@@ -16,7 +16,7 @@ use crate::text_icons::CosmicTextShaper;
 use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
 
 use super::cache::stale_stored_text_nodes;
-use super::extend_diagnostics_dedup;
+use crate::ir::extend_diagnostics_dedup;
 
 /// The page roots to resolve; a page without an entry is left out, `None` stands for all its roots.
 type PageRoots = BTreeMap<NodeId, Option<BTreeSet<NodeId>>>;

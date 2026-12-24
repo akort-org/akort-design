@@ -31,9 +31,9 @@ use self::charge::{
 };
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, ImageFilters,
-    ImageScaleMode, MaskKind, NodeId, OccurrenceId, StrokeAlign, StrokeCap, StrokeJoin,
-    Transform2D,
+    BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, DiagnosticIndex,
+    ImageFilters, ImageScaleMode, MaskKind, NodeId, OccurrenceId, StrokeAlign, StrokeCap,
+    StrokeJoin, Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::raster::transforms::StandaloneTarget;
@@ -384,6 +384,7 @@ pub struct DisplayListBuilder {
     booleans: Vec<BooleanExpr>,
     commands: Vec<PaintCmd>,
     diagnostics: Vec<CapabilityDiagnostic>,
+    known_diagnostics: DiagnosticIndex,
     open_clips: usize,
     saved_open_clips: Vec<usize>,
     budget: RequestMemoryBudget,
@@ -406,6 +407,7 @@ impl DisplayListBuilder {
             booleans: Vec::new(),
             commands: Vec::new(),
             diagnostics: Vec::new(),
+            known_diagnostics: DiagnosticIndex::default(),
             open_clips: 0,
             saved_open_clips: Vec::new(),
             budget,
@@ -605,13 +607,13 @@ impl DisplayListBuilder {
     }
 
     pub fn push_diagnostic_dedup(&mut self, diag: CapabilityDiagnostic) -> DesignResult<()> {
-        if self.diagnostics.iter().any(|existing| {
-            existing.code == diag.code
-                && existing.node_id == diag.node_id
-                && existing.message == diag.message
-        }) {
+        if !self.known_diagnostics.insert(&self.diagnostics, &diag) {
             return Ok(());
         }
+        let count = self.diagnostics.len();
+        let [held, needed] = [count, count + 1].map(DiagnosticIndex::heap_bytes);
+        let grown = self.reservation.bytes().saturating_add(needed - held);
+        self.reservation.resize(grown)?;
         push_charged(
             &mut self.diagnostics,
             diag,
@@ -624,8 +626,11 @@ impl DisplayListBuilder {
         let scratch = std::mem::take(&mut self.saved_open_clips);
         let scratch_bytes = slot_bytes::<usize>(scratch.capacity());
         drop(scratch);
+        let index_bytes = DiagnosticIndex::heap_bytes(self.diagnostics.len());
+        self.known_diagnostics = DiagnosticIndex::default();
         let freed = [
             scratch_bytes,
+            index_bytes.checked_sub(DiagnosticIndex::heap_bytes(0)),
             shrink_arena(&mut self.paths),
             shrink_arena(&mut self.gradient_stops),
             shrink_arena(&mut self.booleans),

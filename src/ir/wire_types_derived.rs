@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::CapabilityDiagnostic;
+use crate::ir::diagnostics::grouped_message;
 
 pub const IMPORT_DIAGNOSTIC_MAX_SAMPLES: usize = 8;
 
@@ -143,22 +144,14 @@ impl ImportDiagnostics {
     pub fn to_capability_diagnostics(&self) -> Vec<CapabilityDiagnostic> {
         self.entries
             .iter()
-            .map(|(code, entry)| {
-                let noun = if entry.count == 1 {
-                    "occurrence"
-                } else {
-                    "occurrences"
-                };
-                let samples = if entry.sample_node_ids.is_empty() {
-                    String::new()
-                } else {
-                    format!("; sample nodes: {}", entry.sample_node_ids.join(", "))
-                };
-                CapabilityDiagnostic {
-                    code: code.clone(),
-                    node_id: entry.sample_node_ids.first().cloned(),
-                    message: format!("{} ({} {noun}{samples})", entry.message, entry.count),
-                }
+            .map(|(code, entry)| CapabilityDiagnostic {
+                code: code.clone(),
+                node_id: entry.sample_node_ids.first().cloned(),
+                message: grouped_message(
+                    &entry.message,
+                    entry.count,
+                    &entry.sample_node_ids.join(", "),
+                ),
             })
             .collect()
     }

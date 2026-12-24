@@ -18,10 +18,10 @@ use std::sync::Arc;
 use tiny_skia::{FillRule, Mask, Path, Pixmap, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{CapabilityDiagnostic, Transform2D};
+use crate::ir::{CapabilityDiagnostic, Transform2D, extend_diagnostics_dedup};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BooleanId, DisplayList, StrokeAlignClip};
-use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
+use crate::raster::transform2d_to_skia;
 use crate::traits::AssetLookup;
 
 use row_cull::VisibleRows;
@@ -171,9 +171,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
         }
         let result = self.replay_commands(display_list, target, params);
         self.boolean_cache = None;
-        for diag in self.diagnostics.drain(..) {
-            push_diagnostic_dedup_into(diagnostics, diag);
-        }
+        extend_diagnostics_dedup(diagnostics, self.diagnostics.drain(..));
         result
     }
 }

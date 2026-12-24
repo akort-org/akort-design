@@ -648,6 +648,80 @@ fn texts_without_a_fill_look_the_same_from_a_fig_file() {
     assert_eq!(shown, [(true, false), (false, false), hollow, hollow]);
 }
 
+/// The stored layout of the only text in `fig`.
+fn stored_layout(fig: &[u8]) -> KiwiValue {
+    let zip = read_zip_archive(fig).expect("zip");
+    let container = decode_fig_container(&zip["canvas.fig"]).expect("container");
+    let schema = decode_binary_schema(&container.schema_raw).expect("schema");
+    let msg = decode_message(&schema, "Message", &container.data_raw).expect("message");
+    let nodes = msg.field("nodeChanges").and_then(KiwiValue::as_array);
+    let mut layouts = nodes.into_iter().flatten();
+    let layout = layouts.find_map(|node| node.field("derivedTextData"));
+    layout.expect("a stored layout").clone()
+}
+
+/// Figma shows a stored layout as it is. Its own numbers, from umcode and vesuvite: the font is higher than the lines of
+/// the first text are apart, and lower in the second.
+#[test]
+fn a_stored_layout_has_the_lines_and_advances_of_figma() {
+    let field =
+        |value: &KiwiValue, key: &str| value.field(key).and_then(KiwiValue::as_f32).unwrap();
+    for (attrs, top_height_ascent, baseline, height) in [
+        ("size=10 line-height=12", [0.0, 13.2, 10.0], 9.6, 24.0),
+        ("size=11", [0.0, 15.0, 11.0], 11.46, 30.0),
+    ] {
+        let ws = Workspace::single(&format!(
+            r##"design "Lines" version=1 {{
+  artboard "Screen" id="screen" w=200 h=100 fill=#ffffff {{
+    text "ab cd\nef" id="t" font="JetBrains Mono" letter-spacing=-40% auto-resize=width-and-height color=#000000 {attrs}
+  }}
+}}
+"##
+        ));
+        let layout = stored_layout(&ws.compile("doc.akdesign", "out.fig"));
+        let lines = layout
+            .field("baselines")
+            .and_then(KiwiValue::as_array)
+            .unwrap();
+        assert_eq!(lines.len(), 2, "{attrs}");
+        let pitch = height / 2.0;
+        for (at, line) in lines.iter().enumerate() {
+            let y = at as f32 * pitch;
+            let [top, line_height, ascent] = top_height_ascent;
+            for (key, expected) in [
+                ("lineY", y + top),
+                ("lineHeight", line_height),
+                ("lineAscent", ascent),
+            ] {
+                assert!(
+                    (field(line, key) - expected).abs() < 0.01,
+                    "{attrs} {key} {line:?}"
+                );
+            }
+            let position = line.field("position").unwrap();
+            assert!(
+                (field(position, "y") - (y + baseline)).abs() < 0.01,
+                "{attrs} {line:?}"
+            );
+        }
+        let ends = lines.iter().map(|line| {
+            let index = |key: &str| line.field(key).and_then(KiwiValue::as_u32).unwrap();
+            [index("firstCharacter"), index("endCharacter")]
+        });
+        assert_eq!(ends.collect::<Vec<_>>(), [[0, 6], [6, 8]]);
+        // Every letter of the font is 0.6 wide; the spacing only moves them.
+        for glyph in layout
+            .field("glyphs")
+            .and_then(KiwiValue::as_array)
+            .unwrap()
+        {
+            assert!((field(glyph, "advance") - 0.6).abs() < 1e-4, "{glyph:?}");
+        }
+        let size = layout.field("layoutSize").unwrap();
+        assert!((field(size, "y") - height).abs() < 0.01, "{attrs} {size:?}");
+    }
+}
+
 /// A hugging row follows the trimmed boxes, and the lines keep their place, thickness and color.
 #[test]
 fn trimmed_and_underlined_texts_look_the_same_from_a_fig_file() {

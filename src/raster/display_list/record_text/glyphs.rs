@@ -143,6 +143,7 @@ pub(super) fn record_prepared_glyphs(
 /// Glyph outlines of one font instance in Y-up em units, the form Figma stores in glyph blobs.
 pub(crate) struct EmOutlines<'f> {
     outlines: OutlineGlyphCollection<'f>,
+    font: FontRef<'f>,
     location: Location,
     units_per_em: f32,
 }
@@ -152,12 +153,22 @@ impl<'f> EmOutlines<'f> {
         let metrics = font.metrics(SkrifaSize::unscaled(), LocationRef::default());
         Self {
             outlines: font.outline_glyphs(),
+            font: font.clone(),
             location: font.axes().location([
                 (Tag::new(b"wght"), f32::from(weight)),
                 (Tag::new(b"opsz"), font_size),
             ]),
             units_per_em: f32::from(metrics.units_per_em.max(1)),
         }
+    }
+
+    /// How far the font moves on after the glyph, without kerning or letter spacing.
+    pub(crate) fn advance(&self, glyph_id: u16) -> Option<f32> {
+        let metrics = self
+            .font
+            .glyph_metrics(SkrifaSize::unscaled(), &self.location);
+        let advance = metrics.advance_width(GlyphId::from(glyph_id))?;
+        Some(advance / self.units_per_em)
     }
 
     pub(crate) fn draw(&self, glyph_id: u16, pen: &mut impl OutlinePen) -> bool {

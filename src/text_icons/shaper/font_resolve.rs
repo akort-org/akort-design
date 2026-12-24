@@ -16,6 +16,7 @@ use crate::ir::{
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
+use super::font_metrics::{FontHeights, UNKNOWN_LINE_HEIGHT};
 use super::truncate::floor_char_boundary;
 
 pub(super) fn push_diagnostic_dedup(
@@ -115,6 +116,9 @@ struct FaceRegistrationMeta {
     italic: bool,
 }
 
+/// Styles whose line height is kept.
+const MAX_LINE_HEIGHTS: usize = 1024;
+
 pub(super) struct ShaperState {
     pub(super) font_system: FontSystem,
     pub(super) faces_by_db_id: HashMap<fontdb::ID, FaceEntry>,
@@ -122,9 +126,41 @@ pub(super) struct ShaperState {
     pub(super) retained_font_bytes: usize,
     pub(super) budget: Option<RequestMemoryBudget>,
     pub(super) font_reservations: Vec<MemoryReservation>,
+    /// Natural line heights by family, weight and italic.
+    line_heights: HashMap<(String, u16, bool), f32>,
 }
 
 impl ShaperState {
+    /// The height of a line of the font of `style` in font sizes, before anyone sets another.
+    pub(super) fn natural_line_height(&mut self, style: &TextStyle) -> f32 {
+        let font = &style.font;
+        let key = (font.family.clone(), font.weight, font.italic);
+        if let Some(height) = self.line_heights.get(&key) {
+            return *height;
+        }
+        let db = self.font_system.db();
+        let attrs = build_attrs(db, style, 0, 1.0, 1.0);
+        let families = [attrs.family, Family::SansSerif];
+        let query = fontdb::Query {
+            families: &families,
+            weight: attrs.weight,
+            stretch: attrs.stretch,
+            style: attrs.style,
+        };
+        let heights = db.query(&query).and_then(|id| {
+            let of_font = |bytes: &[u8], index| {
+                FontHeights::of(&FontRef::from_index(bytes, index).ok()?, font.weight)
+            };
+            db.with_face_data(id, of_font).flatten()
+        });
+        let height = heights.map_or(UNKNOWN_LINE_HEIGHT, |heights| heights.line);
+        if self.line_heights.len() >= MAX_LINE_HEIGHTS {
+            self.line_heights.clear();
+        }
+        self.line_heights.insert(key, height);
+        height
+    }
+
     pub(super) fn from_db(
         db: fontdb::Database,
         retained_font_bytes: usize,
@@ -139,6 +175,7 @@ impl ShaperState {
             retained_font_bytes,
             budget,
             font_reservations,
+            line_heights: HashMap::new(),
         };
         state.register_all_faces();
         state

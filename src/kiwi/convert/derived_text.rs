@@ -5,13 +5,14 @@ use sha2::{Digest, Sha256};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight, PositionedGlyph,
-    ShapedGlyphRun, ShapedText, TextData, TextDecoration, TextStyle, normalize_f32,
+    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, PositionedGlyph, ShapedGlyphRun,
+    ShapedText, TextData, TextDecoration, TextStyle, normalize_f32,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_message_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::record_text::{EmOutlines, decoration_metrics, snap_baseline};
 use crate::raster::run_style_for_cluster;
+use crate::text_icons::{FontHeights, line_pitch};
 
 use super::blob_table::{BlobTable, push_budgeted_vec, rows_of};
 use super::text::font_name_to_kiwi;
@@ -164,11 +165,11 @@ fn match_run_font_style(text: &TextData, run: &ShapedGlyphRun) -> String {
         .unwrap_or_default()
 }
 
-fn font_meta_entry(spec: &FontSpec, face_opt: Option<&FontFaceData>) -> KiwiValue {
+fn font_meta_entry(spec: &FontSpec, face_opt: Option<&FontFaceData>, line: f32) -> KiwiValue {
     let style_name = if spec.italic { "ITALIC" } else { "NORMAL" };
     let mut fm = kv_map([
         ("key", font_name_to_kiwi(spec)),
-        ("fontLineHeight", KiwiValue::Float(1.2)),
+        ("fontLineHeight", KiwiValue::Float(line)),
         ("fontStyle", KiwiValue::enum_named(style_name)),
         ("fontWeight", KiwiValue::Int(i32::from(spec.weight))),
     ]);
@@ -179,6 +180,43 @@ fn font_meta_entry(spec: &FontSpec, face_opt: Option<&FontFaceData>) -> KiwiValu
         );
     }
     KiwiValue::Object(fm)
+}
+
+/// The font of a run without a face, whose heights nobody can read.
+const UNKNOWN_FONT: FontHeights = FontHeights {
+    ascent: 1.0,
+    line: 1.2,
+};
+
+/// The line of a text as Figma stores it, from the baseline that all its runs share.
+#[derive(Default)]
+struct LineHeights {
+    pitch: f32,
+    font: f32,
+    ascent: f32,
+}
+
+impl LineHeights {
+    fn add(&mut self, style: &TextStyle, font_size: f32, font: FontHeights) {
+        let pitch = line_pitch(style.line_height, font_size, font.line);
+        self.pitch = self.pitch.max(pitch);
+        self.font = self.font.max(font.line * font_size);
+        self.ascent = self.ascent.max(font.ascent * font_size);
+    }
+
+    /// The font sits in the middle of the pitch, also where it is higher.
+    fn top(&self, baseline: f32) -> f32 {
+        baseline - self.ascent - (self.pitch - self.font) * 0.5
+    }
+
+    fn height(&self) -> f32 {
+        self.pitch.max(self.font)
+    }
+
+    fn whole_ascent(&self) -> f32 {
+        // A whole ascent may fall just short of itself in f32.
+        (self.ascent + 1e-3).floor()
+    }
 }
 
 fn intern_glyph_outline(
@@ -300,7 +338,7 @@ pub(super) fn build_derived_text_from_shaped(
 ) -> DesignResult<KiwiValue> {
     let u16_len = text.content.encode_utf16().count();
     let mut logical_offsets = vec![0.0_f32; u16_len];
-    let mut glyph_cache: BTreeMap<(String, u32, u16, u32, u16), Option<u32>> = BTreeMap::new();
+    let mut glyph_cache: BTreeMap<_, (Option<u32>, Option<f32>)> = BTreeMap::new();
     let (mut baselines, mut glyphs, mut derived_lines, mut font_meta) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut seen_fonts = BTreeSet::new();
@@ -314,27 +352,39 @@ pub(super) fn build_derived_text_from_shaped(
             .or_default()
             .push(run);
     }
-    let default_lh = match text.default_style.line_height {
-        LineHeight::Pixels(px) => px,
-        LineHeight::Percent(pct) => text.default_style.font_size * (pct / 100.0),
-        LineHeight::Auto => (text.default_style.font_size * 1.2).max(1.0),
+    let first_character = |runs: &[&ShapedGlyphRun]| {
+        let glyphs = runs.iter().flat_map(|run| &run.glyphs);
+        let first = glyphs.map(|g| g.cluster as usize).min();
+        first.map(|cluster| utf8_offset_to_utf16(&text.content, cluster) as u32)
     };
+    let starts: Vec<_> = line_groups
+        .values()
+        .map(|runs| first_character(runs))
+        .collect();
 
-    for runs in line_groups.values() {
-        let first_run = runs[0];
-        let (mut first_c, mut end_c) = (u32::MAX, 0_u32);
-        let (mut line_x, mut line_w) = (f32::INFINITY, 0.0_f32);
+    for (line, runs) in line_groups.values().enumerate() {
+        let baseline = runs[0].line_y;
+        let line_x = runs.iter().map(|run| run.x).fold(f32::INFINITY, f32::min);
+        let line_x = if line_x.is_finite() { line_x } else { 0.0 };
+        let mut line_end = line_x;
+        let mut heights = LineHeights::default();
 
         for run in runs {
-            line_x = line_x.min(run.x);
-            line_w += run.width;
             let face = font_faces.get(&run.face_id);
             let fidx = face
                 .filter(|f| f.face_index != 0)
                 .map_or(run.face_index, |f| f.face_index);
-            let outlines = face
-                .and_then(|f| FontRef::from_index(&f.bytes, fidx).ok())
-                .map(|font| EmOutlines::new(&font, run.font_weight, run.font_size));
+            let font = face.and_then(|f| FontRef::from_index(&f.bytes, fidx).ok());
+            let outlines = font
+                .as_ref()
+                .map(|font| EmOutlines::new(font, run.font_weight, run.font_size));
+            let font = font.and_then(|font| FontHeights::of(&font, run.font_weight));
+            let font = font.unwrap_or(UNKNOWN_FONT);
+            let style = run
+                .glyphs
+                .first()
+                .and_then(|g| run_style_for_cluster(text, g.cluster as usize));
+            heights.add(style.unwrap_or(&text.default_style), run.font_size, font);
 
             let fkey = (
                 run.font_family.clone(),
@@ -349,21 +399,14 @@ pub(super) fn build_derived_text_from_shaped(
                     weight: run.font_weight,
                     italic: run.font_italic,
                 };
-                font_meta.push(font_meta_entry(&spec, face));
+                font_meta.push(font_meta_entry(&spec, face, font.line));
             }
 
             for g in &run.glyphs {
                 let u16_i = utf8_offset_to_utf16(&text.content, g.cluster as usize);
-                first_c = first_c.min(u16_i as u32);
-                end_c = end_c.max((u16_i + 1) as u32);
                 if u16_i < logical_offsets.len() {
-                    logical_offsets[u16_i] = (g.x - run.x).max(0.0);
+                    logical_offsets[u16_i] = (g.x - line_x).max(0.0);
                 }
-                let adv = if run.font_size > 0.0 {
-                    g.x_advance / run.font_size
-                } else {
-                    0.0
-                };
                 // The optical size axis makes the outline depend on the font size too.
                 let ckey = (
                     run.face_id.clone(),
@@ -372,14 +415,21 @@ pub(super) fn build_derived_text_from_shaped(
                     run.font_size.to_bits(),
                     g.glyph_id,
                 );
-                let bidx = match glyph_cache.get(&ckey) {
-                    Some(&c) => c,
+                let (bidx, own_advance) = match glyph_cache.get(&ckey) {
+                    Some(&known) => known,
                     None => {
-                        let i = intern_glyph_outline(outlines.as_ref(), g.glyph_id, blobs)?;
-                        glyph_cache.insert(ckey, i);
-                        i
+                        let outline = intern_glyph_outline(outlines.as_ref(), g.glyph_id, blobs)?;
+                        let advance = outlines.as_ref().and_then(|font| font.advance(g.glyph_id));
+                        glyph_cache.insert(ckey, (outline, advance));
+                        (outline, advance)
                     }
                 };
+                let adv = match own_advance {
+                    Some(advance) => advance,
+                    None if run.font_size > 0.0 => g.x_advance / run.font_size,
+                    None => 0.0,
+                };
+                line_end = line_end.max(g.x + adv * run.font_size);
                 let cluster = g.cluster as usize;
                 decorations.push(
                     char_style_ids.get(u16_i).copied().unwrap_or(0),
@@ -404,20 +454,16 @@ pub(super) fn build_derived_text_from_shaped(
 
         decorations.end_segment();
 
-        let fc = if first_c == u32::MAX { 0 } else { first_c };
-        let lx = if line_x.is_finite() { line_x } else { 0.0 };
-        let ascent = shaped
-            .metrics
-            .baseline
-            .max(default_lh - first_run.font_size * 0.2)
-            .max(0.0);
-        let ec = end_c.min(u16_len as u32);
+        let fc = starts[line].unwrap_or(0);
+        // A line also holds the space or the break that ends it.
+        let ec = starts.get(line + 1).copied().flatten();
+        let ec = ec.unwrap_or(u16_len as u32);
         baselines.push(KiwiValue::Object(kv_map([
-            ("position", vector_to_kiwi(lx, first_run.line_y + ascent)),
-            ("width", KiwiValue::Float(line_w)),
-            ("lineY", KiwiValue::Float(first_run.line_y)),
-            ("lineHeight", KiwiValue::Float(default_lh)),
-            ("lineAscent", KiwiValue::Float(ascent)),
+            ("position", vector_to_kiwi(line_x, baseline)),
+            ("width", KiwiValue::Float(line_end - line_x)),
+            ("lineY", KiwiValue::Float(heights.top(baseline))),
+            ("lineHeight", KiwiValue::Float(heights.height())),
+            ("lineAscent", KiwiValue::Float(heights.whole_ascent())),
             ("firstCharacter", KiwiValue::Uint(fc)),
             ("endCharacter", KiwiValue::Uint(ec)),
         ])));
@@ -426,7 +472,11 @@ pub(super) fn build_derived_text_from_shaped(
     }
 
     if font_meta.is_empty() {
-        font_meta.push(font_meta_entry(&text.default_style.font, None));
+        font_meta.push(font_meta_entry(
+            &text.default_style.font,
+            None,
+            UNKNOWN_FONT.line,
+        ));
     }
 
     let layout_sz = vector_to_kiwi(shaped.metrics.width, shaped.metrics.height);

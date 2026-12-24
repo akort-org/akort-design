@@ -113,7 +113,7 @@ pub(super) fn append_ellipsis(
     let ell_scratch_bytes = layout_scratch_estimate(kept_tracker.budget, "…".len())?;
     let _ell_layout_scratch = kept_tracker.budget.try_reserve(ell_scratch_bytes)?;
     let fs = sanitize_font_size(line.last_style.font_size);
-    let lh = effective_line_height(line.last_style, fs);
+    let lh = effective_line_height(state, line.last_style, fs);
     let attrs = build_attrs(state.font_system.db(), line.last_style, 0, fs, lh);
     let ell_attrs = AttrsList::new(&attrs);
     let ell_shape = ShapeLine::new(

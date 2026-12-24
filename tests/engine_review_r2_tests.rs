@@ -380,7 +380,7 @@ fn f167_semantic_diff_rejects_expanded_instance_occurrence() {
 
 #[test]
 fn f168_compiler_version_bump_invalidates_stale_cache_key() {
-    assert!(COMPILER_VERSION.ends_with("-r18"));
+    assert!(COMPILER_VERSION.ends_with("-r19"));
     let d = TempDir::new().unwrap();
     let src = br##"design "K" version=1 { page "P" id="p" { frame "F" id="f" w=32 h=32 fill=#123456 {} } }"##;
     wf(d.path(), "a.akdesign", src);

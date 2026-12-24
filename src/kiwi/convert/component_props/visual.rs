@@ -25,6 +25,9 @@ const IGNORED_MESSAGE: &str = "an instance overrides a visual property of a nest
 const UNRESOLVED: &str = "InstanceOverrideStyleUnresolved";
 const UNRESOLVED_MESSAGE: &str = "an instance gives a nested layer a library style that cannot be resolved in the file; the layer keeps the style of its component";
 
+const TRIM_IGNORED: &str = "InstanceOverrideTrimIgnored";
+const TRIM_IGNORED_MESSAGE: &str = "an instance trims the box of a nested text to its capitals, or takes that trim away; the original data is kept for export, but a text that is laid out again follows its component";
+
 /// Where a row names a style, and which of its fields hold the value cached from that style.
 struct StyleSlot {
     modern: &'static str,
@@ -73,6 +76,11 @@ pub(super) fn visual_from_row(
     target: WireGuid,
     ctx: &NodeProjectionCtx<'_>,
 ) -> Option<Box<LayerVisualOverride>> {
+    if row.field("leadingTrim").is_some() {
+        let node = target.to_string();
+        let mut diagnostics = ctx.diagnostics.borrow_mut();
+        diagnostics.record(TRIM_IGNORED, TRIM_IGNORED_MESSAGE, Some(&node));
+    }
     let fields = stated_visual(row, target, ctx);
     if fields.is_empty() {
         return None;
@@ -499,6 +507,21 @@ mod tests {
         assert_eq!(cached(effects), [cleared]);
         let font = vec![(TEXT.modern, library_style()), ("fontSize", K::Float(9.0))];
         assert_eq!(cached(font), [VisualField::TextStyle(None)]);
+    }
+
+    #[test]
+    fn a_trim_is_reported_as_ignored() {
+        for purpose in [ImportPurpose::RenderOnly, ImportPurpose::Editable] {
+            let row = vec![("leadingTrim", K::enum_named("CAP_HEIGHT"))];
+            let (visual, diagnostics) = read(purpose, row);
+            assert_eq!(visual, None);
+            assert_eq!(diagnostics.entries().len(), 1);
+            let entry = &diagnostics.entries()[TRIM_IGNORED];
+            assert_eq!(
+                (entry.count, &entry.sample_node_ids[..]),
+                (1, &["1:11".to_owned()][..])
+            );
+        }
     }
 
     #[test]

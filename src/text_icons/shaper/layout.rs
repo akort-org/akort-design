@@ -7,12 +7,13 @@ use cosmic_text::{
 
 use crate::error::DesignResult;
 use crate::ir::{
-    LeadingTrim, LineHeight, ShapedText, TextAlign, TextAlignVertical, TextData, TextGrowth,
-    TextMetrics, TextStyle,
+    LeadingTrim, ShapedText, TextAlign, TextAlignVertical, TextData, TextGrowth, TextMetrics,
+    TextStyle,
 };
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 
 use super::collect_feature_boundaries;
+use super::font_metrics::line_pitch;
 use super::font_resolve::{
     ShaperState, ShapingDiagnostics, TransformedParagraph, build_attrs, build_paragraph,
     flatten_style_runs, font_family_loaded, next_paragraph,
@@ -35,7 +36,7 @@ pub(super) fn shape_with_state(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<ShapedText> {
     let default_font_size = sanitize_font_size(text.default_style.font_size);
-    let default_line_height = effective_line_height(&text.default_style, default_font_size);
+    let default_line_height = effective_line_height(state, &text.default_style, default_font_size);
     let align = map_align(text.align);
     let width_opt = max_width.filter(|w| w.is_finite()).map(|w| w.max(0.0));
     let height_opt = max_height.filter(|h| h.is_finite()).map(|h| h.max(0.0));
@@ -169,7 +170,7 @@ pub(super) fn shape_with_state(
             }
             if let Some(style) = all_styles.get(*style_idx) {
                 let fs = sanitize_font_size(style.font_size);
-                let lh = effective_line_height(style, fs);
+                let lh = effective_line_height(state, style, fs);
                 let attrs = build_attrs(state.font_system.db(), style, *style_idx, fs, lh);
                 attrs_list.add_span(range.clone(), &attrs);
             }
@@ -316,7 +317,7 @@ pub(super) fn shape_with_state(
                         && let Some(style) = all_styles.get(*style_idx)
                     {
                         let fs = sanitize_font_size(style.font_size);
-                        let lh = effective_line_height(style, fs);
+                        let lh = effective_line_height(state, style, fs);
                         let attrs = build_attrs(state.font_system.db(), style, *style_idx, fs, lh);
                         tail_attrs.add_span(s..e, &attrs);
                     }
@@ -621,25 +622,9 @@ pub(super) fn sanitize_font_size(font_size: f32) -> f32 {
     }
 }
 
-pub(super) fn effective_line_height(style: &TextStyle, font_size: f32) -> f32 {
-    match style.line_height {
-        LineHeight::Auto => font_size * 1.2,
-        LineHeight::Pixels(px) => {
-            if px.is_finite() && px > 0.0 {
-                px
-            } else {
-                font_size * 1.2
-            }
-        }
-        LineHeight::Percent(pct) => {
-            let lh = font_size * (pct / 100.0);
-            if lh.is_finite() && lh > 0.0 {
-                lh
-            } else {
-                font_size * 1.2
-            }
-        }
-    }
+/// The distance of two lines of `style` in the text of `state`'s fonts.
+pub(super) fn effective_line_height(state: &mut ShaperState, style: &TextStyle, size: f32) -> f32 {
+    line_pitch(style.line_height, size, state.natural_line_height(style))
 }
 
 #[cfg(test)]

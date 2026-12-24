@@ -492,7 +492,7 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
     let enough_for_one = GpuWorkTracker::with_caps(1000, slice_cost * 5 / 3);
     let mut draw = |attempt: ReplayAttempt, plan: &SlicePlan, work: GpuWorkTracker| {
         let pyramids = (attempt == DoubleExact && plan.slices.len() > 1)
-            .then(|| plan.pyramids(work.usable_for_large_blurs()));
+            .then(|| plan.pyramids(work.usable_for_sliced_blurs(plan.drawn_and_shown())));
         let frame = Frame {
             target,
             attempt,

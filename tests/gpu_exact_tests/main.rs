@@ -4,6 +4,8 @@
 #[cfg(feature = "gpu")]
 mod adapter;
 #[cfg(feature = "gpu")]
+mod backdrops;
+#[cfg(feature = "gpu")]
 mod blur_backdrop;
 #[cfg(feature = "gpu")]
 mod effect_sources;

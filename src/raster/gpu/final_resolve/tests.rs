@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
+use super::super::pipelines::depth_stencil;
 use super::super::readback::{ensure_healthy, readback_texture_rgba_blocking};
+use super::super::replay_state::FrameArea;
 use super::super::replay_state_tests::{BLACK, MIB, Rig};
 use super::*;
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store};
@@ -142,7 +144,13 @@ fn resolved(rig: &mut Rig, samples: &Samples, size: [u32; 2], rounding: FigmaRou
         immediate_size: 0,
     });
     let program = Program::fullscreen(&module, &pipeline_layout, "vs_fullscreen");
-    let pipeline = program.pipeline(device, "samples", "fs_write", Target::msaa(COLOR_FORMAT));
+    let state = depth_stencil(
+        wgpu::CompareFunction::Always,
+        false,
+        wgpu::StencilState::default(),
+    );
+    let target = Target::msaa(COLOR_FORMAT).depth_stencil(state);
+    let pipeline = program.pipeline(device, "samples", "fs_write", target);
     let view = texture.create_view(&Default::default());
     let inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -152,23 +160,10 @@ fn resolved(rig: &mut Rig, samples: &Samples, size: [u32; 2], rounding: FigmaRou
             resource: wgpu::BindingResource::TextureView(&view),
         }],
     });
-    let color_view = session.current_frame().unwrap().color_view.clone();
-    let mut pass = session
-        .encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &color_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations::default(),
-            })],
-            ..Default::default()
-        });
+    let pass = session.frame_pass(FrameArea::full(CANVAS)).unwrap();
     pass.set_pipeline(&pipeline);
     pass.set_bind_group(0, &inputs, &[]);
     pass.draw(0..3, 0..1);
-    drop(pass);
     let root = session.pop_target_frame().unwrap();
     let output = resolve_root(&mut session, root, size, rounding).unwrap();
     session.finish().unwrap();

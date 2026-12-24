@@ -66,7 +66,6 @@ impl Held {
 pub(in crate::raster::gpu) struct Needs {
     /// Texels of the root that reach the output of the window.
     pub(super) root: FrameArea,
-    root_bytes: u64,
     held: Held,
     /// Longest side of a layer or of what an effect computes.
     pub(super) longest: u32,
@@ -104,7 +103,6 @@ impl Needs {
         let reservation = budget.try_reserve(count * entry)?;
         let mut found = Self {
             root: core,
-            root_bytes: frame_bytes(frames.root_reads),
             held: Held::default(),
             longest: 0,
             large_blurs: Vec::with_capacity(count),
@@ -186,7 +184,7 @@ impl Needs {
         if let Some(blur) = layer.blur {
             self.charge(closed.closing, blur, closed.seen, area);
         }
-        let per_texel = frame_bytes(layer.reads);
+        let per_texel = frame_bytes();
         if layer.below == Below::SameFrame {
             below.need = joined(below.need, area);
             below.held.add_same_size(per_texel, closed.held);
@@ -254,8 +252,7 @@ impl Needs {
 
     /// Bytes of all frames that are open at the same time, at most, over a root of `size`.
     pub(super) fn bytes(&self, size: [u32; 2]) -> u64 {
-        self.held
-            .with(texels(FrameArea::full(size)), self.root_bytes)
+        self.held.with(texels(FrameArea::full(size)), frame_bytes())
     }
 }
 

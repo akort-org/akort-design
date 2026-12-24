@@ -1,8 +1,8 @@
 use tiny_skia::{PathBuilder, Rect};
 
-use super::super::WASM_VRAM_BUDGET_BYTES;
 use super::super::replay::GpuReplayTarget;
 use super::super::replay::tests::{MIB, clip, fill, list};
+use super::super::{GpuWorkTracker, WASM_VRAM_BUDGET_BYTES};
 use super::canvas::overlap;
 use super::*;
 use crate::ir::{BlendMode, ColorRgba, FigmaRounding, MaskKind, Transform2D};
@@ -21,10 +21,9 @@ const IDENTITY: Transform2D = Transform2D {
 };
 const POP: PaintCmd = PaintCmd::PopIsolatedLayer;
 const POP_THROUGH: PaintCmd = PaintCmd::PopPassThroughLayer;
-/// Bytes per texel of a frame without a copy of its samples, of that copy, and of the canvas behind a background blur.
-const FRAME: u64 = 4 * 4 + 4 * 8;
-const COPY: u64 = 4 * 4;
-const BACKDROP: u64 = FRAME + COPY + 4;
+/// Bytes per texel of a frame, whose draws may all read its backdrop, and of the canvas behind a background blur.
+const FRAME: u64 = 4 * 4 + 4 * 8 + 4 * 4;
+const BACKDROP: u64 = FRAME + 4;
 /// Texels that every reach keeps for regions rounded outwards, and that the fill behind a glass reads.
 const EDGE: u32 = 2;
 const FILL: u32 = 3 * 8;
@@ -247,8 +246,9 @@ fn rows_are_cut_before_columns() {
         let columns = columns.count();
         Some([columns, plan.slices.len() / columns])
     };
-    let whole = bare_frame_bytes(canvas.size);
-    assert_eq!(cutter.slicer().whole_bytes().unwrap(), whole);
+    let whole = cutter.slicer().whole_bytes().unwrap();
+    assert_eq!(whole, 4096 * 4096 * (FRAME + 1));
+    assert!(bare_frame_bytes(canvas.size) < whole);
     assert_eq!(grid(8192, whole), Some([1, 1]));
     assert_eq!(grid(8192, whole - 1), Some([1, 2]));
     assert_eq!(grid(8192, whole / 3), Some([1, 4]));
@@ -421,16 +421,15 @@ fn layers_that_are_open_together_count_together() {
     };
     let fill = || fill(PathId(0));
     assert_eq!(peak(vec![fill()]), area * FRAME);
-    assert_eq!(peak(vec![multiplied()]), area * (FRAME + COPY));
+    assert_eq!(peak(vec![multiplied()]), area * FRAME);
     let nested = vec![plain_layer(), plain_layer(), fill(), POP, POP];
     assert_eq!(peak(nested), area * 3 * FRAME);
     let one_by_one = vec![plain_layer(), fill(), POP, plain_layer(), fill(), POP];
     assert_eq!(peak(one_by_one), area * 2 * FRAME);
-    // The copy belongs to the frame that is read, not to the layer that blends with it.
     let blended = layer(BlendMode::Multiply, None, Some([0.0, 0.0, 50.0, 50.0]));
     let blended = peak(vec![blended, fill(), POP]);
     let half = 2 + 100 + 1;
-    assert_eq!(blended, area * (FRAME + COPY) + half * 100 * FRAME);
+    assert_eq!(blended, area * FRAME + half * 100 * FRAME);
     let masked = vec![
         mask(),
         fill(),
@@ -450,18 +449,17 @@ fn the_canvas_behind_a_background_blur_counts_too() {
         needs.bytes([200, core.max[1] - core.min[1]])
     };
     let all = rows(0, 2000);
-    let (root, blur) = (200 * 2000 * (FRAME + COPY), 200 * 202 * BACKDROP);
+    let (root, blur) = (200 * 2000 * FRAME, 200 * 202 * BACKDROP);
     assert_eq!(peak(vec![glass(10.0)], all), root + blur);
     // Only one of them is open at a time, but both need the layer around them.
     let in_layer = vec![plain_or_full(None), glass(10.0), glass(10.0), POP];
-    let [frame, copy] = [FRAME, COPY].map(|bytes| 200 * 2000 * bytes);
-    assert_eq!(peak(in_layer, all), frame + frame + copy + blur);
+    assert_eq!(peak(in_layer, all), 2 * root + blur);
     // A window that ends in the glass opens only the part it reads.
     let read = 100 + 1 + 30 + FILL + EDGE;
     let part = 200 * u64::from(read) * BACKDROP;
     assert_eq!(
         peak(vec![glass(10.0)], rows(0, 700)),
-        200 * 700 * (FRAME + COPY) + part
+        200 * 700 * FRAME + part
     );
     // A layer over blurs is as large as the frame below it, which holds more than the core.
     let over = PaintCmd::PushIsolatedLayer {
@@ -477,7 +475,7 @@ fn the_canvas_behind_a_background_blur_counts_too() {
     let window = 200 * u64::from(window);
     assert_eq!(
         needs.bytes(needs.root.max),
-        window * (FRAME + COPY) + (window * FRAME).max(part)
+        window * FRAME + (window * FRAME).max(part)
     );
 }
 
@@ -517,10 +515,10 @@ fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() 
         plan.slices.len()
     };
     let fill = || fill(PathId(0));
-    assert_eq!(slices([1440, 870], vec![fill()]), 1);
-    assert_eq!(slices([1440, 870], vec![fill(), multiplied()]), 2);
+    assert_eq!(slices([1200, 850], vec![fill()]), 1);
+    assert_eq!(slices([1440, 870], vec![fill()]), 2);
     let full = layer(BlendMode::Normal, None, Some([0.0, 0.0, 1200.0, 900.0]));
-    assert_eq!(slices([1200, 900], vec![full, fill(), POP]), 2);
+    assert_eq!(slices([1200, 900], vec![full, fill(), POP]), 3);
     // Wide shadows used to fill every slice with their padding.
     let mut wide = shadow(OUTLINE, BlendMode::Normal);
     if let PaintCmd::DropShadow { radius, .. } = &mut wide {
@@ -573,5 +571,32 @@ fn large_blurs_are_chosen_in_order_by_their_work_in_all_slices() {
         (&halves, 2 * both + small, &[]),
     ] {
         assert_eq!(plan.pyramids(usable), expected, "{usable}");
+    }
+}
+
+#[test]
+fn slices_that_draw_more_leave_less_of_the_cap_to_large_blurs() {
+    let work = GpuWorkTracker::with_caps(1000, 8000);
+    let canvas = canvas([500, 1000]);
+    let usable = |commands, grid| {
+        let cutter = Cutter::new(&scene([0.0, 450.0, 500.0, 100.0], commands), &canvas);
+        let limits = SliceLimits {
+            max_texture_side: 8192,
+            bytes: u64::MAX,
+        };
+        let plan = cutter.slicer().forced(grid, limits).unwrap().unwrap();
+        let [drawn, shown] = plan.drawn_and_shown();
+        assert_eq!(shown, 1000 * 2000);
+        assert_eq!(
+            drawn,
+            plan.slices.len() as u64 * 1000 * u64::from(plan.root[1])
+        );
+        (drawn > shown, work.usable_for_sliced_blurs([drawn, shown]))
+    };
+    assert_eq!(usable(vec![], [1, 1]), (false, 6000));
+    let (padded, left) = usable(vec![glass(60.0)], [1, 2]);
+    assert!(padded && left < 6000, "{left}");
+    for (drawn, left) in [(150, 5000), (400, 0), (900, 0), (101, 5980)] {
+        assert_eq!(work.usable_for_sliced_blurs([drawn, 100]), left);
     }
 }

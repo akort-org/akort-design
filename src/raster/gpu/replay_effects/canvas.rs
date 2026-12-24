@@ -126,15 +126,15 @@ fn frame_over(
     if !fits {
         return Err(internal("a layer lies outside of the frame below it"));
     }
-    let above = frame.color_view.clone();
-    let (flat, samples) = match below {
-        Ground::Flat(bytes) => (*bytes, pipes.dummies.dummy_msaa_4x_rgba.clone()),
-        Ground::Samples(texture) => ([0; 4], view_of(texture)),
+    let above = frame.samples().clone();
+    let (flat, has_canvas, samples) = match below {
+        Ground::Flat(bytes) => (*bytes, 0, pipes.dummies.dummy_msaa_4x_rgba.clone()),
+        Ground::Samples(texture) => ([0; 4], 1, view_of(texture)),
     };
     session.charge(covers_cost(1, 3, size))?;
     let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
         out.write_vec4_u32(flat.map(u32::from))?;
-        for value in shift.into_iter().chain([0; 2]) {
+        for value in shift.into_iter().chain([has_canvas, 0]) {
             out.write_i32(value)?;
         }
         Ok(())

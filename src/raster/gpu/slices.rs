@@ -108,6 +108,13 @@ impl SlicePlan {
         }
     }
 
+    /// Texels of all roots together, padding included, and those of the canvas.
+    pub(super) fn drawn_and_shown(&self) -> [u64; 2] {
+        let root = texels(FrameArea::full(self.root));
+        let cores = self.slices.iter().map(|slice| texels(slice.core));
+        [root * self.slices.len() as u64, cores.sum()]
+    }
+
     /// The commands, earlier ones being served first, whose large blurs no longer fit into `usable` texel operations.
     pub(super) fn pyramids(&self, usable: u64) -> Vec<usize> {
         let (mut spent, mut pyramids) = (0_u64, Vec::new());

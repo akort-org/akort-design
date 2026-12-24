@@ -470,7 +470,12 @@ fn gpu_backdrop_winding_and_draw_charges() {
     let part = area([2, 1, 7, 4]);
     assert_internal(session.copy_backdrop_msaa(part));
     session.push_target_frame(SIZE, [0, 0], BLACK).unwrap();
+    // Nothing was drawn, so the copy is cleared like the frame.
     let backdrop = session.copy_backdrop_msaa(part).unwrap();
+    assert_eq!(work(&session), (1, SAMPLES));
+    session.frame_pass(FrameArea::full(SIZE)).unwrap();
+    let again = session.copy_backdrop_msaa(part).unwrap();
+    assert_eq!(again.texture(), backdrop.texture());
     // One draw that loads each sample of the 5x3 pixels, whatever the size of the frame.
     let copied = SAMPLES + 4 * 5 * 3;
     assert_eq!(work(&session), (2, copied));

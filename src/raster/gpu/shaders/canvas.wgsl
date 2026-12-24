@@ -1,13 +1,14 @@
 // What a background blur sees: the frames of a replay, joined sample by sample.
 
 struct CanvasUniform {
-    ground: vec4<u32>, // bytes below everything
+    ground: vec4<u32>, // bytes below everything, unless there is a canvas
     shift: vec2<i32>,  // texel of the frame at the first pixel of the canvas
+    has_canvas: i32,   // 0 when `canvas` is a stand-in of another size, which must not be read
 }
 
 @group(0) @binding(0) var<uniform> u: CanvasUniform;
 @group(0) @binding(1) var frame: texture_multisampled_2d<f32>;
-// The canvas below the frame, or nothing.
+// The canvas below the frame.
 @group(0) @binding(2) var canvas: texture_multisampled_2d<f32>;
 
 @vertex
@@ -30,6 +31,9 @@ fn fs_canvas_over(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let at = vec2<i32>(floor(pos.xy));
-    let below = over(to_bytes(textureLoad(canvas, at, s)), u.ground);
+    var below = u.ground;
+    if u.has_canvas != 0 {
+        below = to_bytes(textureLoad(canvas, at, s));
+    }
     return from_bytes(over(to_bytes(textureLoad(frame, at + u.shift, s)), below));
 }

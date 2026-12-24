@@ -372,7 +372,7 @@ pub fn encode_clip_marks(
     if let Some((fan, ..)) = marks.first() {
         let [width, height] = size.map(|side| side as f32);
         for area in clears {
-            let pass = session.frame_pass(*area)?;
+            let pass = session.colorless_pass(*area)?;
             // An empty depth range turns the 1.0 that this pipeline marks unstencilled samples with into 0.0.
             pass.set_viewport(0.0, 0.0, width, height, 0.0, 0.0);
             fan.fullscreen(pass, &pipes.depth_clip_normal_8bit_4x, None);
@@ -388,7 +388,7 @@ pub fn encode_clip_marks(
             (true, true) => &pipes.depth_clip_inverted_hw_4x,
         };
         for area in *boxes {
-            let pass = session.frame_pass(*area)?;
+            let pass = session.colorless_pass(*area)?;
             if group.is_none() {
                 fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
             }

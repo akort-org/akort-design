@@ -172,7 +172,10 @@ impl<'d> SlicePlanner<'d> {
 /// Commands whose large blurs every slice of `plan` approximates; `None` when nothing but the attempt decides.
 pub(super) fn sliced_pyramids(attempt: ReplayAttempt, plan: &SlicePlan) -> Option<Vec<usize>> {
     let decides = attempt == ReplayAttempt::DoubleExact && plan.slices.len() > 1;
-    decides.then(|| plan.pyramids(attempt.work().usable_for_large_blurs()))
+    decides.then(|| {
+        let usable = (attempt.work()).usable_for_sliced_blurs(plan.drawn_and_shown());
+        plan.pyramids(usable)
+    })
 }
 
 /// How one replay renders the frame, in the order in which attempts step down.

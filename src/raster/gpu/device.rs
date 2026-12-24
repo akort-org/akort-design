@@ -197,6 +197,8 @@ pub struct GpuContext {
     submissions: SubmissionTracker,
     /// For tests and measurements only; see [`ForcedSlices`].
     pub forced_slices: Option<ForcedSlices>,
+    /// TEST HOOK, not a setting: renews a backdrop before every read, also where it is not stale.
+    pub always_copy_backdrops: bool,
 }
 
 impl GpuContext {
@@ -280,6 +282,7 @@ impl GpuContext {
             vram_budget: GpuVramBudget::for_platform(),
             submissions: SubmissionTracker::default(),
             forced_slices: ForcedSlices::from_environment()?,
+            always_copy_backdrops: false,
         })
     }
 

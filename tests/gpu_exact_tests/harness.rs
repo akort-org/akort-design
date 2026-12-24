@@ -136,6 +136,11 @@ impl Gpu {
         self.ctx.forced_slices = Some(slices);
     }
 
+    /// Whether every read of a backdrop copies it anew, needed or not.
+    pub fn always_copy_backdrops(&mut self, always: bool) {
+        self.ctx.always_copy_backdrops = always;
+    }
+
     fn resources(&mut self) -> GpuReplayResources<'_> {
         GpuReplayResources {
             ctx: &self.ctx,

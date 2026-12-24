@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use self::backdrop::Backdrop;
 use self::clips::DepthMarks;
 pub use self::clips::{
     ActiveClip, ClipMark, FrameArea, clip_sync_cost, fan_cost, fills_area, largest_filled_core,
@@ -19,7 +20,7 @@ use super::flatten::{
     flatten_path,
 };
 use super::images::{GpuImage, GpuImageCache};
-use super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT, CompositeUniform};
+use super::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
 use super::pipelines::{GpuPipelines, MSAA_SAMPLES};
 use super::readback::ensure_healthy;
 use super::replay_effects::Region;
@@ -34,6 +35,10 @@ use crate::raster::display_list::{
 };
 use crate::traits::AssetLookup;
 
+mod backdrop;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod backdrop_tests;
+mod boxes;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod clip_tests;
 mod clips;
@@ -90,11 +95,15 @@ pub fn stroke_res_scale(canvas_ts: &CanvasTransform) -> f32 {
 /// One 4x MSAA surface with its own clip stack.
 #[derive(Debug)]
 pub struct TargetFrame {
-    pub color_msaa: PooledTexture,
+    color_msaa: PooledTexture,
+    /// Only [`GpuReplaySession::frame_pass`] may draw here, because it alone tells the backdrop.
+    color_view: wgpu::TextureView,
+    /// Reads the color; wgpu refuses it as an attachment.
+    samples: wgpu::TextureView,
+    backdrop: Backdrop,
     /// Allocated by the first resolve, because most roots never need one.
     resolve_1x: Option<(PooledTexture, wgpu::TextureView)>,
     pub depth_stencil: PooledTexture,
-    pub color_view: wgpu::TextureView,
     pub depth_stencil_view: wgpu::TextureView,
     pub size: [u32; 2],
     /// Top-left pixel in root target coordinates, not relative to the parent frame.
@@ -136,11 +145,15 @@ impl TargetFrame {
 
     /// Drops everything but the MSAA color.
     pub(super) fn into_color(self) -> (PooledTexture, wgpu::TextureView) {
-        (self.color_msaa, self.color_view)
+        (self.color_msaa, self.samples)
     }
 
-    /// Loads and stores the color contents.
-    pub fn color_attachment(&self) -> wgpu::RenderPassColorAttachment<'_> {
+    /// The MSAA color, for reading alone.
+    pub(super) fn samples(&self) -> &wgpu::TextureView {
+        &self.samples
+    }
+
+    fn color_attachment(&self) -> wgpu::RenderPassColorAttachment<'_> {
         color_attachment(&self.color_view, wgpu::LoadOp::Load)
     }
 
@@ -391,8 +404,14 @@ impl<'a> GpuReplaySession<'a> {
             usage: Usage::RENDER_ATTACHMENT,
         })?;
         let view = |target: &PooledTexture| target.texture().create_view(&Default::default());
+        let samples = wgpu::TextureViewDescriptor {
+            usage: Some(Usage::TEXTURE_BINDING),
+            ..Default::default()
+        };
         let frame = TargetFrame {
             color_view: view(&color_msaa),
+            samples: color_msaa.texture().create_view(&samples),
+            backdrop: Backdrop::cleared(clear),
             depth_stencil_view: view(&depth_stencil),
             color_msaa,
             resolve_1x: None,
@@ -450,6 +469,15 @@ impl<'a> GpuReplaySession<'a> {
     ///
     /// It may already hold earlier draws, so set every pipeline, bind group and buffer again.
     pub fn frame_pass(&mut self, area: FrameArea) -> DesignResult<&mut wgpu::RenderPass<'static>> {
+        self.current_frame_mut()?.backdrop.drawn(area);
+        self.colorless_pass(area)
+    }
+
+    /// [`Self::frame_pass`] for pipelines that write no color, whose draws leave the backdrop as it is.
+    pub(super) fn colorless_pass(
+        &mut self,
+        area: FrameArea,
+    ) -> DesignResult<&mut wgpu::RenderPass<'static>> {
         let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
         let pass = self.encoder.frame_pass(frame);
         let ([x, y], [width, height]) = (area.min, area.size());
@@ -562,40 +590,6 @@ impl<'a> GpuReplaySession<'a> {
         self.charge(GpuCost::new(1, texels))
     }
 
-    /// Copies the MSAA color of `area` so that a blend can read it while drawing there; the rest stays stale.
-    ///
-    /// WebGPU copies multisampled textures only as a whole, so a pass loads each sample of `area` instead.
-    pub fn copy_backdrop_msaa(&mut self, area: FrameArea) -> DesignResult<PooledTexture> {
-        let size = self.current_frame()?.size;
-        self.charge(GpuCost::new(1, msaa_samples(area.size())))?;
-        let backdrop =
-            self.acquire_msaa(PoolTextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty())?;
-        // No pixel lies in an empty region, and the shader returns the backdrop outside of its region.
-        let uniform = CompositeUniform {
-            color: [0.0; 4],
-            opacity: 1.0,
-            offset: [0.0; 2],
-            src_size: [0.0; 2],
-            dst_size: size.map(|side| side as f32),
-            mode: COMPOSITE_MODE_BG_BLUR_LERP,
-            blend_mode: BlendMode::Normal,
-            flags: 0,
-        };
-        let groups = self.msaa_read_groups("backdrop-copy", uniform)?;
-        let backdrop_view = backdrop.texture().create_view(&Default::default());
-        let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
-        let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("backdrop-copy"),
-            color_attachments: &[Some(color_attachment(&backdrop_view, wgpu::LoadOp::Load))],
-            depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
-            ..Default::default()
-        });
-        let pipeline = &self.pipes.bg_blur_lerp_full_4x.unclipped;
-        groups.draw(&mut pass, pipeline, area);
-        drop(pass);
-        Ok(backdrop)
-    }
-
     /// Binds the current frame's MSAA color as the only real input of a `composite.wgsl` pass.
     fn msaa_read_groups(
         &mut self,
@@ -631,7 +625,7 @@ impl<'a> GpuReplaySession<'a> {
             &[
                 unused.clone(),
                 unused,
-                wgpu::BindingResource::TextureView(&frame.color_view),
+                wgpu::BindingResource::TextureView(&frame.samples),
                 wgpu::BindingResource::Sampler(&self.pipes.linear_clamp_sampler),
             ],
         );

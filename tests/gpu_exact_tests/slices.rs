@@ -705,9 +705,14 @@ fn approximated_blurs_have_the_same_bytes_in_slices() {
                 POP,
             ]
         }),
-        // A glass has every slice compute more of the layers below it, so these are narrower.
-        ("glass", 153.0, rows, |s, all| {
-            vec![glass(s.round, all, 130.0)]
+        // A glass has every slice compute more of the layers below it, and larger slices leave less to large blurs, so those two are narrower. One that is always exact uses up the rest of the cap.
+        ("glass", 209.0, rows, |s, all| {
+            vec![
+                isolated(0.3, BlendMode::Normal, Some(24.0)),
+                paint(s.square, all, solid(INK)),
+                POP,
+                glass(s.round, all, 130.0),
+            ]
         }),
         ("drop shadow", -30.0, any, |s, all| {
             vec![drop_shadow(outline(s.letter, all), 200.0, 6.0, true)]

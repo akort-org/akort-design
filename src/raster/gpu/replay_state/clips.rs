@@ -2,15 +2,13 @@
 
 use std::sync::Arc;
 
+use super::boxes::DirtyBoxes;
 use super::{
     GpuCost, GpuReplaySession, UploadSlice, high_winding_overhead, internal, msaa_samples,
 };
 use crate::error::DesignResult;
 use crate::raster::gpu::flatten::FlattenedPath;
 use crate::raster::gpu::replay_draw;
-
-/// More boxes than this are tracked as their union, which bounds the clears of one rebuild.
-const MAX_DIRTY_BOXES: usize = 32;
 
 /// Cost of one fan plus its high-winding overhead; nothing for an empty path.
 pub fn fan_cost(flat: &FlattenedPath, size: [u32; 2]) -> GpuCost {
@@ -93,14 +91,14 @@ impl FrameArea {
         }
     }
 
-    fn union(self, other: Self) -> Self {
+    pub(super) fn union(self, other: Self) -> Self {
         Self {
             min: [0, 1].map(|axis: usize| self.min[axis].min(other.min[axis])),
             max: [0, 1].map(|axis: usize| self.max[axis].max(other.max[axis])),
         }
     }
 
-    fn contains(self, other: Self) -> bool {
+    pub(super) fn contains(self, other: Self) -> bool {
         self.intersect(other) == other
     }
 
@@ -284,7 +282,7 @@ pub struct DepthMarks {
     /// Where the depth is that of `clips`; `None` when that holds nowhere.
     pub area: Option<FrameArea>,
     /// The depth is 0.0 outside of these boxes.
-    dirty: Vec<FrameArea>,
+    dirty: DirtyBoxes,
 }
 
 impl DepthMarks {
@@ -293,33 +291,7 @@ impl DepthMarks {
         Self {
             clips: 0,
             area: Some(FrameArea::full(size)),
-            dirty: Vec::new(),
-        }
-    }
-
-    /// Boxes whose reset leaves 0.0 in all of `area`, never more than `area` itself.
-    fn stale(&self, area: FrameArea) -> Vec<FrameArea> {
-        let cut = self.dirty.iter().map(|dirty| dirty.intersect(area));
-        let stale: Vec<_> = cut.filter(|cut| !cut.is_empty()).collect();
-        let samples = |boxes: &[FrameArea]| -> u64 {
-            boxes.iter().map(|area| msaa_samples(area.size())).sum()
-        };
-        if samples(&stale) > samples(&[area]) {
-            vec![area]
-        } else {
-            stale
-        }
-    }
-
-    fn add_dirty(&mut self, area: FrameArea) {
-        if self.dirty.iter().any(|dirty| dirty.contains(area)) {
-            return;
-        }
-        self.dirty.retain(|dirty| !area.contains(*dirty));
-        self.dirty.push(area);
-        if self.dirty.len() > MAX_DIRTY_BOXES {
-            let all = self.dirty.drain(..).reduce(FrameArea::union);
-            self.dirty.extend(all);
+            dirty: DirtyBoxes::default(),
         }
     }
 }
@@ -409,7 +381,7 @@ impl GpuReplaySession<'_> {
             return Ok(true);
         }
         let clears = if rebuild {
-            frame.marks.stale(area)
+            frame.marks.dirty.within(area)
         } else {
             Vec::new()
         };
@@ -437,7 +409,7 @@ impl GpuReplaySession<'_> {
 
         let frame = self.current_frame_mut()?;
         if rebuild {
-            frame.marks.dirty.retain(|dirty| !area.contains(*dirty));
+            frame.marks.dirty.drop_inside(area);
             for clip in &mut frame.clip_stack {
                 clip.marked = false;
             }
@@ -446,7 +418,7 @@ impl GpuReplaySession<'_> {
             frame.clip_stack[index].marked = true;
         }
         for area in marks.iter().flat_map(|mark| &mark.boxes) {
-            frame.marks.add_dirty(*area);
+            frame.marks.dirty.add(*area);
         }
         frame.marks.clips = frame.clip_stack.len();
         frame.marks.area = Some(area);

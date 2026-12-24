@@ -330,7 +330,9 @@ impl TexturePool {
         let lease = self.core.acquire(key, || {
             self.memory.create_texture("akort-pooled-texture", key)
         })?;
-        Ok(PooledTexture { lease })
+        Ok(PooledTexture {
+            lease: Arc::new(lease),
+        })
     }
 
     /// Drops the idle textures the GPU is done with and releases their VRAM charge.
@@ -358,10 +360,10 @@ impl TexturePool {
     }
 }
 
-/// A leased texture that returns to its pool, still charged, when dropped.
-#[derive(Debug)]
+/// A leased texture that returns to its pool, still charged, when its last clone is dropped.
+#[derive(Debug, Clone)]
 pub struct PooledTexture {
-    lease: PoolLease<wgpu::Texture>,
+    lease: Arc<PoolLease<wgpu::Texture>>,
 }
 
 impl PooledTexture {

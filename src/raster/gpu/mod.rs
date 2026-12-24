@@ -111,7 +111,15 @@ impl GpuWorkTracker {
 
     /// Texel operations of a frame up to which its large blurs may run exactly.
     fn usable_for_large_blurs(&self) -> u64 {
-        self.max_texel_ops - self.max_texel_ops / RESERVED_WORK_SHARE
+        self.usable_for_sliced_blurs([1, 1])
+    }
+
+    /// [`Self::usable_for_large_blurs`] of a frame whose slices have `drawn` texels together, for the `shown` ones of its canvas; what else it draws grows alike.
+    fn usable_for_sliced_blurs(&self, [drawn, shown]: [u64; 2]) -> u64 {
+        let reserve = u128::from(self.max_texel_ops / RESERVED_WORK_SHARE) * u128::from(drawn);
+        let reserve = reserve.div_ceil(u128::from(shown.max(1)));
+        let left = u128::from(self.max_texel_ops).saturating_sub(reserve);
+        u64::try_from(left).unwrap_or(self.max_texel_ops)
     }
 
     pub fn charge_draw_calls(&mut self, n: u64) -> DesignResult<()> {

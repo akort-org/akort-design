@@ -318,7 +318,7 @@ fn lerp_layer_over_backdrop(
     let (pipes, frame) = (session.pipes, session.current_frame()?);
     let target = frame.size;
     let (_, resolved) = frame.resolved()?;
-    let (resolved, msaa) = (resolved.clone(), frame.color_view.clone());
+    let (resolved, msaa) = (resolved.clone(), frame.samples().clone());
     let mode = COMPOSITE_MODE_LAYER_LERP;
     let uniform = CompositeUniform {
         opacity,

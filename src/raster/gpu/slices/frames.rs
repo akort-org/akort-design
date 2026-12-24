@@ -7,41 +7,27 @@ use super::super::replay_effects::blur_reach;
 use super::super::replay_state::FrameArea;
 use super::canvas::{Blur, Canvas, clip_box, overlap, texels};
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, MaskKind, Transform2D};
+use crate::ir::{MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
 use crate::raster::effects::clamp_effect_sigma;
 
-fn blends(mode: BlendMode) -> bool {
-    !matches!(mode, BlendMode::Normal | BlendMode::PassThrough)
-}
-
-/// Whether `cmd` copies the samples of its frame before it draws.
-fn reads_backdrop(cmd: &PaintCmd) -> bool {
-    match cmd {
-        PaintCmd::FillPath { blend_mode, .. }
-        | PaintCmd::StrokePath { blend_mode, .. }
-        | PaintCmd::FillBoolean { blend_mode, .. }
-        | PaintCmd::StrokeBoolean { blend_mode, .. }
-        | PaintCmd::DrawInlineImage { blend_mode, .. }
-        | PaintCmd::DropShadow { blend_mode, .. }
-        | PaintCmd::InnerShadow { blend_mode, .. } => blends(*blend_mode),
-        PaintCmd::BackgroundBlur { .. } => true,
-        _ => false,
-    }
-}
-
-/// Bytes per texel of the samples and the depth-stencil of a frame, and of its copy when a draw reads it.
-pub(super) fn frame_bytes(reads: bool) -> u64 {
+/// Bytes per texel of the samples of a frame and of its depth-stencil.
+fn drawn_bytes() -> u64 {
     let color = PoolTextureFormat::Rgba8Unorm.bytes_per_sample();
     let depth = PoolTextureFormat::Depth24PlusStencil8.bytes_per_sample();
-    let copy = if reads { color } else { 0 };
-    (color + depth + copy) * u64::from(MSAA_SAMPLES)
+    (color + depth) * u64::from(MSAA_SAMPLES)
 }
 
-/// Bytes per texel of what a background blur opens for the canvas behind it: the samples of the canvas, a frame that clips them, and their average.
+/// Bytes per texel of the samples of a frame, of its depth-stencil and of the backdrop that its draws read, which almost every frame needs.
+pub(super) fn frame_bytes() -> u64 {
+    let color = PoolTextureFormat::Rgba8Unorm.bytes_per_sample();
+    drawn_bytes() + color * u64::from(MSAA_SAMPLES)
+}
+
+/// Bytes per texel of what a background blur opens for the canvas behind it: the samples of the canvas, a frame without a backdrop that clips them, and their average.
 pub(super) fn backdrop_bytes() -> u64 {
-    frame_bytes(true) + PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
+    frame_bytes() + PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
 }
 
 /// Bytes of the finished pixels behind so many canvas texels of a 2x frame.
@@ -49,11 +35,11 @@ pub(super) fn output_bytes(canvas_texels: u64) -> u64 {
     canvas_texels / 4 * PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
 }
 
-/// Bytes of a whole 2x frame without layers, which every way of drawing it at once needs.
+/// Bytes of a whole 2x frame without layers and backdrop, which every way of drawing it at once needs.
 pub(in crate::raster::gpu) fn bare_frame_bytes(size: [u32; 2]) -> u64 {
     let texels = texels(FrameArea::full(size));
     texels
-        .saturating_mul(frame_bytes(false))
+        .saturating_mul(drawn_bytes())
         .saturating_add(output_bytes(texels))
 }
 
@@ -69,12 +55,12 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
         }
         if most_background_blurs(cmd) > 0 {
             // The layer over the blurs is still held, and the blurs draw into a frame of their own.
-            backdrop = 2 * frame_bytes(true) + backdrop_bytes();
+            backdrop = 2 * frame_bytes() + backdrop_bytes();
         }
     }
     let texels = texels(FrameArea::full(size));
     texels
-        .saturating_mul(frame_bytes(true).saturating_mul(deepest) + backdrop)
+        .saturating_mul(frame_bytes().saturating_mul(deepest) + backdrop)
         .saturating_add(output_bytes(texels))
 }
 
@@ -132,8 +118,6 @@ pub(super) struct Layer {
     /// Whether a texel of it is visible when the whole canvas is drawn.
     pub(super) is_shown: bool,
     pub(super) blur: Option<Blur>,
-    /// Whether something drawn into it reads its samples.
-    pub(super) reads: bool,
     pub(super) below: Below,
 }
 
@@ -166,8 +150,6 @@ struct OpenFrame {
     layer: Option<usize>,
     /// What each open clip leaves of `region`, innermost last.
     scissors: Vec<FrameArea>,
-    /// Whether closing it reads what is below.
-    reads_below: bool,
     /// Whether it is under a vector mask, which is a clip of the frame below.
     masked_by_clip: bool,
     /// Drawn into the frame below when it closes.
@@ -180,7 +162,6 @@ impl OpenFrame {
             region,
             layer: None,
             scissors: Vec::new(),
-            reads_below: false,
             masked_by_clip: false,
             background_blurs: Vec::new(),
         }
@@ -205,7 +186,6 @@ impl OpenFrame {
 pub(in crate::raster::gpu) struct Frames {
     pub(in crate::raster::gpu) bounds: LayerBounds,
     pub(super) canvas: FrameArea,
-    pub(super) root_reads: bool,
     pub(super) layers: Vec<Layer>,
     /// In the order of their commands; empty for a list whose layers and clips do not nest.
     pub(super) steps: Vec<(usize, Step)>,
@@ -232,7 +212,6 @@ impl Frames {
         let mut found = Self {
             bounds,
             canvas: FrameArea::full(canvas.size),
-            root_reads: false,
             layers: Vec::with_capacity(layers),
             steps: Vec::with_capacity(steps),
             _reservation: reservation,
@@ -284,7 +263,6 @@ impl Frames {
             }
             PaintCmd::PopClip => return frame.scissors.pop().map(|_| ()),
             PaintCmd::PushIsolatedLayer {
-                blend_mode,
                 layer_blur_radius,
                 bg_blurs,
                 bounds_hint,
@@ -301,7 +279,6 @@ impl Frames {
                     whole
                 };
                 OpenFrame {
-                    reads_below: blends(*blend_mode) || !bg_blurs.is_empty(),
                     background_blurs: bg_blurs.iter().map(|spec| glass(frame, spec)).collect(),
                     ..OpenFrame::over(region)
                 }
@@ -350,9 +327,6 @@ impl Frames {
                         }
                     }
                 }
-                if reads_backdrop(cmd) {
-                    self.mark_reading(open);
-                }
                 return Some(());
             }
         };
@@ -366,7 +340,6 @@ impl Frames {
             visible,
             is_shown: below_is_shown && !visible.is_empty(),
             blur,
-            reads: false,
             below,
         });
         open.push(opened);
@@ -383,16 +356,6 @@ impl Frames {
         if closed.masked_by_clip {
             below.scissors.pop()?;
         }
-        if closed.reads_below {
-            self.mark_reading(open);
-        }
         closed.scissors.is_empty().then_some(())
-    }
-
-    fn mark_reading(&mut self, open: &[OpenFrame]) {
-        match open.last().and_then(|frame| frame.layer) {
-            Some(layer) => self.layers[layer].reads = true,
-            None => self.root_reads = true,
-        }
     }
 }

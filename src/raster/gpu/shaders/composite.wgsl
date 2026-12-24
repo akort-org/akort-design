@@ -126,6 +126,15 @@ fn fs_mask_subtract(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
     return coverage(mul_coverage(a, 255u - b));
 }
 
+// tex_a: blurred canvas whose page is opaque; holes that clips cut leave no transparency in it.
+@fragment
+fn fs_opaque(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let color = to_bytes(textureLoad(tex_a, target_texel(pos), 0));
+    let alpha = max(color.a, 1u);
+    let opaque = (510u * color + vec4<u32>(alpha)) / vec4<u32>(2u * alpha);
+    return from_bytes(select(color, min(opaque, vec4<u32>(255u)), color.a > 0u));
+}
+
 // tex_a: spread and blurred R8 shadow region; tex_b: unblurred R8 shape on the same grid; u.color: straight RGBA.
 @fragment
 fn fs_shadow_tint_knockout(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {

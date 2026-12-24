@@ -16,7 +16,7 @@ use super::super::shaders::CANVAS_WGSL;
 use super::blur::run_exact_or_pyramid_blur;
 use super::passes::{
     Region, begin_cleared_pass, bind_group, composite_groups, composite_pass, covers_cost,
-    duplicate, layer_over, region_uniform, upload_uniform, view_of,
+    duplicate, layer_over, region_uniform, size_of_texture, upload_uniform, view_of,
 };
 use super::{LayerStack, RGBA8, pop_layer_average, push_layer_frame};
 use crate::error::DesignResult;
@@ -65,7 +65,7 @@ enum Ground {
 
 /// The canvas in `region` of the current frame, opaque wherever the page has a colour or a frame is opaque.
 ///
-/// Frames and clips meet sample by sample, so that no colour beside a clip bleeds over its edge. What the canvas is like is decided over `whole`, the pixels a blur reads if nothing is cropped, so that every crop is drawn alike.
+/// Frames and clips meet sample by sample, so that no colour beside a clip bleeds over its edge. What the canvas is like is decided over `whole`, the pixels a blur reads if nothing is cropped, so that every crop is drawn alike. The holes say whether [`without_holes`] has to follow the blur.
 pub(super) fn canvas_behind(
     session: &mut GpuReplaySession<'_>,
     draw: &DrawState,
@@ -73,7 +73,7 @@ pub(super) fn canvas_behind(
     dl: &DisplayList,
     region: Region,
     whole: Region,
-) -> DesignResult<PooledTexture> {
+) -> DesignResult<(PooledTexture, CanvasHoles)> {
     let underlay = dl.underlay.as_deref();
     let ground = match underlay {
         Some(underlay) => match flat_bytes(session, underlay, whole)? {
@@ -95,10 +95,27 @@ pub(super) fn canvas_behind(
         push_diagnostic_dedup_into(session.diagnostics, thin_glass_diagnostic());
     }
     let canvas = resolve_clipped(session, dl, &canvas, region, &clips)?;
-    match holes {
-        CanvasHoles::Closed => fill_holes(session, canvas),
-        CanvasHoles::None | CanvasHoles::LeftOpen => Ok(canvas),
+    let canvas = match holes {
+        CanvasHoles::Closed | CanvasHoles::ClosedOverPage => fill_holes(session, canvas)?,
+        CanvasHoles::None | CanvasHoles::LeftOpen => canvas,
+    };
+    Ok((canvas, holes))
+}
+
+/// The blurred canvas, opaque again where its page is.
+pub(super) fn without_holes(
+    session: &mut GpuReplaySession<'_>,
+    blurred: PooledTexture,
+    holes: CanvasHoles,
+) -> DesignResult<PooledTexture> {
+    if holes != CanvasHoles::ClosedOverPage {
+        return Ok(blurred);
     }
+    let (pipeline, size) = (&session.pipes.opaque_1x, size_of_texture(&blurred));
+    let uniform = region_uniform(COMPOSITE_MODE_PRESENT, [0; 2], size, size);
+    let blurred = view_of(&blurred);
+    let textures = [Some(&blurred), None, None];
+    composite_pass(session, pipeline, RGBA8, size, uniform, textures)
 }
 
 /// The open frames that a canvas consists of, from the root of the list inwards.

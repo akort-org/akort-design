@@ -120,6 +120,8 @@ pub(super) enum CanvasHoles {
     None,
     /// Closed with the colours around them, a guess until lane 8b: Figma may leave them out or repeat the edge.
     Closed,
+    /// [`Self::Closed`], and what is left of them after the blur is made opaque, because the page is opaque and only clips cut it.
+    ClosedOverPage,
     /// Closing them would make a glass over a translucent page opaque.
     LeftOpen,
 }
@@ -129,7 +131,7 @@ impl CanvasHoles {
         let page = underlay.and_then(|page| page.background);
         match page.map(|color| paint::background_bytes(Some(color))[3]) {
             None => Self::Closed,
-            Some(255) if is_cut => Self::Closed,
+            Some(255) if is_cut => Self::ClosedOverPage,
             Some(_) if is_cut => Self::LeftOpen,
             Some(_) => Self::None,
         }

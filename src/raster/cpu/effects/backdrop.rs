@@ -9,7 +9,7 @@ use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::DisplayList;
 use crate::raster::effects::{CanvasHoles, clamp_effect_sigma, thin_glass_diagnostic};
-use crate::raster::exact::over;
+use crate::raster::exact::{opaque, over};
 use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::paint;
 use crate::raster::push_diagnostic_dedup_into;
@@ -28,11 +28,16 @@ impl CpuTinySkiaBackend<'_> {
         blur: &ResolvedBgBlur,
         region: PixelRegion,
     ) -> DesignResult<(Pixmap, MemoryReservation)> {
-        let (mut canvas, res) = self.canvas_behind(dl, surfaces, scratch, region)?;
+        let (mut canvas, res, holes) = self.canvas_behind(dl, surfaces, scratch, region)?;
         let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
         self.run_with_eviction_retry(|budget| {
             paint::gaussian_blur_pixmap(&mut canvas, sigma, budget)
         })?;
+        if holes == CanvasHoles::ClosedOverPage {
+            for px in canvas.pixels_mut() {
+                *px = without_transparency(*px);
+            }
+        }
         Ok((canvas, res))
     }
 
@@ -43,7 +48,7 @@ impl CpuTinySkiaBackend<'_> {
         surfaces: &SurfaceStack<'_>,
         scratch: Option<Scratch<'_>>,
         region: PixelRegion,
-    ) -> DesignResult<(Pixmap, MemoryReservation)> {
+    ) -> DesignResult<(Pixmap, MemoryReservation, CanvasHoles)> {
         let (left, top) = region.origin();
         let view = surfaces.view().shifted(left, top);
         let (x, y) = view.roi_offset;
@@ -67,8 +72,9 @@ impl CpuTinySkiaBackend<'_> {
             layers.lay_over(row, y);
         }
         let is_opaque = canvas.pixels().iter().all(|px| px.alpha() == 255);
-        if holes != CanvasHoles::Closed || is_opaque {
-            return Ok((canvas, res));
+        let is_closed = matches!(holes, CanvasHoles::Closed | CanvasHoles::ClosedOverPage);
+        if !is_closed || is_opaque {
+            return Ok((canvas, res, holes));
         }
 
         // The fill is a wider blur, laid over itself until it is opaque; the GPU runs the same steps.
@@ -96,7 +102,7 @@ impl CpuTinySkiaBackend<'_> {
                 *px = source_over_premul(own, fill);
             }
         }
-        Ok((canvas, res))
+        Ok((canvas, res, holes))
     }
 
     /// A surface at `view` that shows the page behind the export and nothing else.
@@ -212,6 +218,11 @@ fn joined(above: PremultipliedColorU8, below: PremultipliedColorU8) -> Premultip
     let [r, g, b, a] = over(bytes(above), bytes(below));
     let [r, g, b] = [r, g, b].map(|channel| channel.min(a));
     PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
+}
+
+fn without_transparency(px: PremultipliedColorU8) -> PremultipliedColorU8 {
+    let [r, g, b, a] = opaque([px.red(), px.green(), px.blue(), px.alpha()]);
+    PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(px)
 }
 
 pub(super) fn scale_premul(px: PremultipliedColorU8, cov: u8) -> PremultipliedColorU8 {

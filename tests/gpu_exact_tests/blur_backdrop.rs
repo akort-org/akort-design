@@ -263,3 +263,63 @@ fn a_clipping_ancestor_cuts_the_canvas_but_not_what_the_glass_reads() {
     assert_eq!(at(&pixels, [14, 24]), over(TINT, SECTION));
     assert_eq!(at(&pixels, [50, 24]), over(TINT, PAGE));
 }
+
+/// A wide glass over all of `below`, cut along the diagonal of the frame.
+fn half_glass(below: DisplayList) -> DisplayList {
+    list(|b| {
+        b.set_underlay(below);
+        let mut half = PathBuilder::new();
+        half.move_to(0.0, 0.0);
+        half.line_to(64.0, 48.0);
+        half.line_to(0.0, 48.0);
+        half.close();
+        let half = b.push_tiny_skia_path(&half.finish().unwrap()).unwrap();
+        let path = rect_path(b, [0.0, 0.0, 64.0, 48.0]);
+        let [mut blur, tint] = glass(path);
+        if let PaintCmd::BackgroundBlur { spec, .. } = &mut blur {
+            spec.radius = 40.0;
+        }
+        for cmd in [clip(half), blur, tint, PaintCmd::PopClip] {
+            b.push_cmd(cmd).unwrap();
+        }
+    })
+}
+
+/// The pixels that lie whole on the visible side of [`half_glass`].
+fn on_the_glass(pixels: Vec<[u8; 4]>) -> impl Iterator<Item = [u8; 4]> {
+    (0_u32..).zip(pixels).filter_map(|(index, pixel)| {
+        let [x, y] = [index % SIZE[0], index / SIZE[0]];
+        (3 * (x + 1) < 4 * y).then_some(pixel)
+    })
+}
+
+#[test]
+fn a_clip_leaves_no_transparency_in_a_glass_over_an_opaque_page() {
+    let Some(mut gpu) = Gpu::open("a_clip_leaves_no_transparency_in_a_glass") else {
+        return;
+    };
+    // The hole beside the diagonal is too deep for the fill, and the blur reads far into it.
+    let dl = half_glass(page(Some(PAGE), &[]));
+    let actual = gpu.premultiplied(&dl, view(Canvas::Double, MODES[0]));
+    let expected = over([0, 0, 0, TINT[3]], PAGE);
+    for pixel in on_the_glass(actual) {
+        let is_close = pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
+        assert!(pixel[3] == 255 && is_close, "{pixel:?}");
+    }
+}
+
+#[test]
+fn a_glass_over_a_translucent_backdrop_stays_translucent() {
+    let Some(mut gpu) = Gpu::open("a_glass_over_a_translucent_backdrop") else {
+        return;
+    };
+    let view = view(Canvas::Double, MODES[0]);
+    let highest = over([0, 0, 0, TINT[3]], [123, 123, 123, 128])[3];
+    let thin = half_glass(page(Some([245, 245, 245, 128]), &[]));
+    let (thin, _) = gpu.premultiplied_with_diagnostics(&thin, view);
+    assert!(on_the_glass(thin).all(|pixel| pixel[3] <= highest));
+    // Without a page only what the fill makes of a far section gives the glass a backdrop.
+    let none = half_glass(page(None, &[([-400.0, -400.0, -380.0, -380.0], SECTION)]));
+    let none = gpu.premultiplied(&none, view);
+    assert!(on_the_glass(none).all(|pixel| pixel == [0, 0, 0, TINT[3]]));
+}

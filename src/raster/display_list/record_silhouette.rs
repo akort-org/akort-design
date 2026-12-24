@@ -896,7 +896,7 @@ mod tests {
         let list = record(vec![root]);
         assert!(matches!(shadows(&list)[0].0, EffectSource::Boolean(_)));
         let codes: Vec<_> = list.diagnostics.iter().map(|d| d.code.as_str()).collect();
-        assert_eq!(codes, ["BlurKernelApproximation"; 2], "one per shadow");
+        assert_eq!(codes, ["BlurKernelApproximation"], "of the inner shadow");
     }
 
     #[test]

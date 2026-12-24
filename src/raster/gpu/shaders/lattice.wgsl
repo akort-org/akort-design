@@ -36,7 +36,7 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32
     return vec4<f32>(corner * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
 }
 
-const SHARE_ONE: u32 = 4096u;
+const SHARE_ONE: u32 = 256u;
 // One over 255 bytes of 65,536 parts; `LatticeTables::evaluate` has the same digits.
 const PART_TO_UNIT: f32 = 5.98383920e-8;
 
@@ -74,7 +74,7 @@ fn evaluate(texel: vec2<i32>, s: u32) -> vec4<f32> {
             sum[channel] = plane_at(u.planes[channel], x, y, s);
         }
     }
-    return unfused(vec4<f32>(sum >> vec4<u32>(8u)) * PART_TO_UNIT);
+    return unfused(vec4<f32>(sum) * PART_TO_UNIT);
 }
 
 fn is_in_own(pixel: vec2<i32>, s: u32) -> bool {

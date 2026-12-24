@@ -11,20 +11,28 @@ mod silhouette;
 pub use silhouette::Silhouette;
 
 const TILE_TEXELS: i64 = 512;
-/// Lattice cells along the radius of the tent, unless the tile would need too many.
+/// Most lattice cells along the radius of the tent.
 const CELLS_PER_RADIUS: i64 = 32;
-const MAX_CELLS: i64 = 256;
+/// Texels of the picture that a tile and its surroundings are drawn into.
+const PICTURE_TEXELS: i64 = 512;
+/// Canvas texels of blur up to which every texel of that picture is a cell; above, two by two make one.
+const UNREDUCED_RADIUS: i64 = 4;
 /// The radius is kept in these parts of a canvas texel.
 const RADIUS_PARTS: i64 = 16;
-/// Two shares and a byte fill 32 bits, so that every card interpolates without rounding.
-pub const SHARE_ONE: u32 = 1 << 12;
-/// Samples along each side of a cell.
-const SAMPLES_PER_CELL: i64 = 2;
+/// Texture units interpolate in these parts, so two shares and a byte fit 24 bits and are not rounded.
+pub const SHARE_ONE: u32 = 1 << 8;
+/// Parts of a cell in which its halves lean; any lean of this order gives the same bytes.
+const LEAN_ONE: u64 = 1000;
 /// The plane of a channel that is 0 everywhere.
 pub const NO_PLANE: u32 = u32::MAX;
 
 fn ceil_div(value: i64, by: i64) -> i64 {
     -(-value).div_euclid(by)
+}
+
+/// `value / by` to the nearest whole number, halves upwards.
+fn rounded(value: i64, by: i64) -> i64 {
+    (2 * value + by).div_euclid(2 * by)
 }
 
 /// Two neighbours and the share of the second one, out of [`SHARE_ONE`].
@@ -38,10 +46,14 @@ pub struct LatticeStep {
 /// The lattice that every tile has along each axis; its middle is the middle of the tile, also where the canvas ends before the tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lattice {
-    /// Cells with those beyond the tile.
+    /// Even, with those beyond the tile.
     cells: i64,
     /// Cells that the texels of the tile hold.
     inside: i64,
+    /// Texels of the silhouette along each side of a cell.
+    per_cell: i64,
+    /// Whether the picture has as many texels as it may.
+    is_full: bool,
     /// Of the blur, in [`RADIUS_PARTS`].
     radius: i64,
 }
@@ -51,14 +63,46 @@ impl Lattice {
     pub fn new(radius: f64) -> Self {
         let radius = (radius * RADIUS_PARTS as f64).round().max(1.0);
         let radius = radius.min(f64::from(1 << 24)) as i64;
+        let per_cell = if radius <= UNREDUCED_RADIUS * RADIUS_PARTS {
+            1
+        } else {
+            2
+        };
         let texels = TILE_TEXELS * RADIUS_PARTS;
-        let length = texels + 2 * radius;
-        let cells = ceil_div(CELLS_PER_RADIUS * length, radius).min(MAX_CELLS);
-        let inside = (2 * texels * cells + length) / (2 * length);
+        let most = PICTURE_TEXELS / per_cell;
+        let full = rounded(texels * most, texels + 2 * radius);
+        let wanted = rounded(texels * CELLS_PER_RADIUS, radius);
+        let is_full = per_cell == 1 || full <= wanted;
+        let inside = if is_full { full } else { wanted.max(1) };
+        let cells = if is_full {
+            most
+        } else {
+            // A cell more than the tent reads beyond the tile.
+            2 * ceil_div(inside * (texels + 2 * radius) + 2 * texels, 2 * texels)
+        };
         Self {
             cells,
-            inside: inside.max(1),
+            inside,
+            per_cell,
+            is_full,
             radius,
+        }
+    }
+
+    /// Weights of the first and the second texel of a cell along an axis, out of [`LEAN_ONE`].
+    ///
+    /// Where the jitter ends halfway between two places of a tap, the mean of a cell leans to one side, which decides the ties.
+    fn halves(self, sixteenths: u8) -> [u64; 2] {
+        let jitter = (i64::from(sixteenths) - 8) * self.inside;
+        let is_tie = self.is_full && self.per_cell == 2 && jitter.rem_euclid(32) == 16;
+        if !is_tie {
+            return [LEAN_ONE / 2; 2];
+        }
+        // The jitter goes to the even place, and the tap with it.
+        if jitter.div_euclid(32) % 2 == 0 {
+            [LEAN_ONE / 2 + 1, LEAN_ONE / 2 - 1]
+        } else {
+            [LEAN_ONE / 2 - 1, LEAN_ONE / 2 + 1]
         }
     }
 
@@ -88,7 +132,8 @@ impl Lattice {
         let from_middle = 2 * texel + 1 - TILE_TEXELS;
         let at = from_middle * self.inside + (self.cells - 1) * TILE_TEXELS;
         let (cell, rest) = (at.div_euclid(one), at.rem_euclid(one));
-        let share = (2 * i64::from(SHARE_ONE) * rest + one) / (2 * one);
+        // To the nearest part, halves downwards.
+        let share = ceil_div(2 * i64::from(SHARE_ONE) * rest - one, 2 * one);
         (cell, share as u32)
     }
 
@@ -114,6 +159,7 @@ impl Lattice {
 
 /// Parts of a texel in which a texture unit places a bilinear tap.
 const TAP_PARTS: i64 = 256;
+
 /// Weights from the middle cell outwards to both sides, whole numbers whose sums with bytes are exact.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tent {
@@ -298,7 +344,7 @@ impl TilePart {
     }
 }
 
-/// How many of the four samples of each cell a silhouette covers, and the planes that come of it.
+/// Which samples of each cell a silhouette covers, and the planes that come of it.
 #[derive(Debug, Clone)]
 struct BlurredTile {
     covered: Vec<u8>,
@@ -369,6 +415,7 @@ impl LatticeShadow {
                 .collect(),
         };
         for pass in 0..PASS_COUNT {
+            let sums = self.sample_sums(pass);
             // Straight edges give the same tile many times over.
             let mut above: Vec<Option<BlurredTile>> = vec![None; across.len()];
             let mut upper: Option<&TilePart> = None;
@@ -385,7 +432,8 @@ impl LatticeShadow {
                         (false, _) => None,
                         (true, Some(known)) => Some(known.clone()),
                         (true, None) => {
-                            let planes = planes_of(&covered, &inks, [x.len(), y.len()], &self.tent);
+                            let planes =
+                                planes_of(&covered, &inks, [x.len(), y.len()], &self.tent, sums);
                             Some(BlurredTile { covered, planes })
                         }
                     };
@@ -409,57 +457,79 @@ impl LatticeShadow {
         tables
     }
 
-    /// Of the four samples in each cell, those that lie in the silhouette, with the cells around the seen ones that the blur reads.
+    /// Which of its four samples lie in the silhouette, one bit each from the top left on, for each cell that is seen or that the blur reads.
     fn coverage(&self, x: &TilePart, y: &TilePart, pass: usize) -> Vec<u8> {
         let reach = self.tent.reach() as i64;
         let reached = |part: &TilePart| part.read.start - reach..part.read.end + reach;
         let (cells_x, cells_y) = (reached(x), reached(y));
+        let per_cell = self.lattice.per_cell;
         let place = |axis: usize, tile| {
-            self.lattice.placement(
-                tile,
-                SAMPLE_OFFSETS_SIXTEENTHS[pass][axis],
-                SAMPLES_PER_CELL,
-            )
+            let jitter = SAMPLE_OFFSETS_SIXTEENTHS[pass][axis];
+            self.lattice.placement(tile, jitter, per_cell)
         };
         let places = [place(0, x.tile), place(1, y.tile)];
         let width = (cells_x.end - cells_x.start) as usize;
         let mut covered = vec![0_u8; width * (cells_y.end - cells_y.start) as usize];
-        let samples = 2 * cells_x.start..2 * cells_x.end;
-        let mut scan = RowScan::new(&self.silhouette, places, 2 * cells_y.start..2 * cells_y.end);
-        for (row, counts) in covered.chunks_exact_mut(width).enumerate() {
-            for sample in 0..2 {
-                for span in scan.spans(2 * (cells_y.start + row as i64) + sample) {
-                    let from = span.start.max(samples.start) - samples.start;
-                    let to = span.end.min(samples.end) - samples.start;
-                    if from >= to {
-                        continue;
-                    }
-                    let (from, to) = (from as usize, to as usize);
-                    let (first, last) = (from.div_ceil(2), to / 2);
-                    if from % 2 == 1 {
-                        counts[from / 2] += 1;
-                    }
-                    counts[first..last].iter_mut().for_each(|count| *count += 2);
-                    if to % 2 == 1 {
-                        counts[last] += 1;
-                    }
+        let columns = per_cell * cells_x.start..per_cell * cells_x.end;
+        let rows = per_cell * cells_y.start..per_cell * cells_y.end;
+        let mut scan = RowScan::new(&self.silhouette, places, rows.clone());
+        for (row, at) in rows.enumerate() {
+            let bits = if per_cell == 1 {
+                ALL_SAMPLES
+            } else {
+                0b11 << (2 * (row % 2))
+            };
+            let first = row / per_cell as usize * width;
+            let cells = &mut covered[first..first + width];
+            for span in scan.spans(at) {
+                let from = span.start.max(columns.start) - columns.start;
+                let to = span.end.min(columns.end) - columns.start;
+                if from >= to {
+                    continue;
+                }
+                let (from, to) = (from as usize, to as usize);
+                if per_cell == 1 {
+                    cells[from..to].fill(ALL_SAMPLES);
+                    continue;
+                }
+                if from % 2 == 1 {
+                    cells[from / 2] |= bits & RIGHT_SAMPLES;
+                }
+                let whole = from.div_ceil(2)..to / 2;
+                cells[whole].iter_mut().for_each(|cell| *cell |= bits);
+                if to % 2 == 1 {
+                    cells[to / 2] |= bits & !RIGHT_SAMPLES;
                 }
             }
         }
         covered
     }
+
+    /// What a cell of ink 255 keeps for each set of covered samples, out of the square of [`LEAN_ONE`].
+    fn sample_sums(&self, pass: usize) -> [u64; 16] {
+        let [across, down] = SAMPLE_OFFSETS_SIXTEENTHS[pass].map(|at| self.lattice.halves(at));
+        std::array::from_fn(|covered| {
+            let samples = (0..4).filter(|sample| covered >> sample & 1 == 1);
+            samples.map(|at| across[at % 2] * down[at / 2]).sum()
+        })
+    }
 }
+
+const ALL_SAMPLES: u8 = 0b1111;
+const RIGHT_SAMPLES: u8 = 0b1010;
 
 fn planes_of(
     covered: &[u8],
     inks: &[u8],
     [columns, rows]: [usize; 2],
     tent: &Tent,
+    sums: [u64; 16],
 ) -> Vec<Vec<u8>> {
     let width = columns + 2 * tent.reach();
     let plane = |ink: &u8| {
-        let stored: [u8; 5] = std::array::from_fn(|part| {
-            store_level(u32::from(*ink) * part as u32 * STORE_LEVELS / (4 * 255))
+        let stored = sums.map(|sum| {
+            let level = u64::from(*ink) * sum * u64::from(STORE_LEVELS);
+            store_level((level / (255 * LEAN_ONE * LEAN_ONE)) as u32)
         });
         let first = covered.first().copied().unwrap_or(0);
         // A blur keeps one value.
@@ -493,7 +563,7 @@ impl LatticeTables {
                 cell(down, x.low) * (SHARE_ONE - x.share) + cell(down, x.high) * x.share
             };
             let sum = across(y.low) * (SHARE_ONE - y.share) + across(y.high) * y.share;
-            (sum >> 8) as f32 * PART_TO_UNIT
+            sum as f32 * PART_TO_UNIT
         })
     }
 }

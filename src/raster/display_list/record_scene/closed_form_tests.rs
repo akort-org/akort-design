@@ -9,7 +9,7 @@ use crate::ir::{
 const SIZE: [f32; 2] = [40.0, 30.0];
 const BOX: [f32; 4] = [10.0, 20.0, 40.0, 30.0];
 const SPREAD: f32 = 3.0;
-/// Below the radii that the lattice draws exactly, so that every shadow without a closed form is reported.
+/// The one blur that the lattice does not draw exactly, so that every shadow without a closed form is reported.
 const SMALL_BLUR: f32 = 3.0;
 const GAUSSIAN: &str = "BlurKernelApproximation";
 
@@ -712,7 +712,8 @@ fn a_drop_shadow_that_the_lattice_draws_exactly_is_not_reported() {
     };
     assert_eq!(reported(NodeKind::Vector, 4.0, 0.0), 0);
     assert_eq!(reported(NodeKind::Ellipse, 4.0, SPREAD), 0);
-    assert_eq!(reported(NodeKind::Vector, 3.9, 0.0), 1);
+    assert_eq!(reported(NodeKind::Vector, 2.0, 0.0), 0);
+    assert_eq!(reported(NodeKind::Vector, 3.0, 0.0), 1);
     // Figma draws no spread of a vector.
     assert_eq!(reported(NodeKind::Vector, 4.0, SPREAD), 0);
 }

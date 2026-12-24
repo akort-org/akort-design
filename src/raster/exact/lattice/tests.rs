@@ -31,27 +31,44 @@ fn alpha(shadow: &LatticeShadow, [x, y]: [i32; 2]) -> [f32; PASS_COUNT] {
 /// `vectors.txt` of the measured rule: two texels per card and their level in each pass.
 #[test]
 fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
-    let card_a = ([16.0, 200.0, 2608.0, 1040.0], 28.0, 108.0, 255);
-    let card_b = ([864.0, 490.0, 1184.0, 682.0], 28.0, 32.0, 255);
-    let card_c = ([276.0, 706.0, 980.0, 1086.0], 4.0, 12.0, 76);
+    type Card = ([f64; 4], f64, f64, u8);
+    let blur_54: Card = ([16.0, 200.0, 2608.0, 1040.0], 28.0, 108.0, 255);
+    let blur_16: Card = ([864.0, 490.0, 1184.0, 682.0], 28.0, 32.0, 255);
+    let blur_6: Card = ([276.0, 706.0, 980.0, 1086.0], 4.0, 12.0, 76);
+    let blur_2: Card = ([128.0, 128.0, 448.0, 448.0], 28.0, 4.0, 255);
+    let blur_2_double: Card = ([1280.5, 256.5, 1920.5, 896.5], 56.0, 8.0, 255);
+    let blur_3: Card = ([128.0, 1152.0, 448.0, 1472.0], 28.0, 6.0, 255);
+    let blur_48: Card = ([2328.0, 1304.0, 2792.0, 1768.0], 28.0, 96.0, 255);
+    let two = |a: f32, b: f32| [a, b, a, b];
     let cases = [
-        (card_a, [600, 130], [15.726_562; 4]),
-        (card_a, [700, 140], [25.632_812; 4]),
+        (blur_54, [600, 130], [15.726_562; 4]),
+        (blur_54, [700, 140], [25.632_812; 4]),
+        (blur_16, [856, 550], two(70.921_875, 77.832_03)),
         (
-            card_b,
-            [856, 550],
-            [70.921_875, 77.832_03, 70.921_875, 77.832_03],
-        ),
-        (
-            card_b,
+            blur_16,
             [858, 484],
             [13.164_062, 14.367_386, 13.367_386, 14.367_386],
         ),
-        (card_c, [980, 900], [35.785_156; 4]),
+        (blur_6, [980, 900], [35.796_875; 4]),
         (
-            card_c,
+            blur_6,
             [976, 700],
-            [6.876_51, 6.876_51, 7.822_355, 9.022_551],
+            [6.872_086, 6.872_086, 7.818_39, 9.017_609],
+        ),
+        (blur_2, [125, 300], [16.25; 4]),
+        (blur_2, [126, 132], [0.0; 4]),
+        (
+            blur_2_double,
+            [1277, 600],
+            [41.5625, 60.164_062, 42.5625, 60.164_062],
+        ),
+        (blur_2_double, [1282, 262], [0.0; 4]),
+        (blur_3, [125, 1300], [46.648_438; 4]),
+        (blur_48, [2300, 1500], [64.992_19; 4]),
+        (
+            blur_48,
+            [2330, 1290],
+            [46.078_125, 46.080_872, 46.078_125, 46.085_938],
         ),
     ];
     for ((rect, corner, radius, level), at, expected) in cases {
@@ -60,19 +77,46 @@ fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
         let near = found
             .iter()
             .zip(expected)
-            .all(|(a, b)| (a - b).abs() < 0.02);
-        assert!(near, "{rect:?} {at:?}: {found:?} for {expected:?}");
+            .all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(near, "{radius} {at:?}: {found:?} for {expected:?}");
     }
 }
 
 #[test]
 fn lattices_have_the_measured_sizes() {
-    for (radius, cells, inside, reach) in
-        [(108, 216, 152, 32), (32, 256, 228, 14), (12, 256, 245, 5)]
-    {
+    for (radius, cells, inside, per_cell) in [
+        (2, 512, 508, 1),
+        (4, 512, 504, 1),
+        (8, 256, 248, 2),
+        (12, 256, 245, 2),
+        (32, 256, 228, 2),
+        (64, 256, 205, 2),
+        (96, 238, 171, 2),
+        (108, 220, 152, 2),
+        (216, 144, 76, 2),
+    ] {
         let lattice = Lattice::new(f64::from(radius));
-        assert_eq!((lattice.cells, lattice.inside), (cells, inside), "{radius}");
-        assert_eq!(lattice.tent().reach(), reach, "{radius}");
+        let found = (lattice.cells, lattice.inside, lattice.per_cell);
+        assert_eq!(found, (cells, inside, per_cell), "{radius}");
+    }
+}
+
+#[test]
+fn halves_lean_only_where_the_jitter_is_a_tie_in_a_full_picture() {
+    let (even, left, right) = ([500, 500], [501, 499], [499, 501]);
+    for (radius, expected) in [
+        (8.0, [right, left, right, left]),
+        (48.0, [right, left, right, left]),
+        (12.0, [even; 4]),
+        (108.0, [even; 4]),
+        (4.0, [even; 4]),
+    ] {
+        let lattice = Lattice::new(radius);
+        assert_eq!(
+            [2, 6, 10, 14].map(|at| lattice.halves(at)),
+            expected,
+            "{radius}"
+        );
     }
 }
 

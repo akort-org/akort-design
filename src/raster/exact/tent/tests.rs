@@ -585,3 +585,33 @@ fn a_turned_shape_has_the_shadow_of_the_upright_one_in_its_own_axes() {
         }
     }
 }
+
+/// Read from Figma's cells `ci-sq90-b6`, `ci-sq20-b6`, `ci-ell64x64-b6` and `ci-ro0-b6`.
+#[test]
+fn only_circles_and_tilted_holes_have_the_noise_on_the_light() {
+    let on_light = |kind, turn: Option<f64>, is_circle| {
+        let shadow = TentShadow::new(kind, caster([20.0, 60.0], [30.0, 52.0], 6.0), 0.0, 9.0);
+        let shadow = shadow.unwrap().of_circle(is_circle);
+        let shadow = match turn {
+            Some(degrees) => {
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                // As a transform in f32 leaves it.
+                shadow.turned([cos, sin].map(|part| f64::from(part as f32)))
+            }
+            None => shadow,
+        };
+        shadow.tables(0..1, 0..1).is_noise_on_light
+    };
+    for (turn, is_circle, expected) in [
+        (None, false, false),
+        (None, true, true),
+        (Some(20.0), false, true),
+        (Some(90.0), false, false),
+        (Some(-90.0), false, false),
+        (Some(90.0), true, true),
+    ] {
+        let found = on_light(TentKind::Inner, turn, is_circle);
+        assert_eq!(found, expected, "{turn:?}, {is_circle}");
+        assert!(!on_light(TentKind::Drop, turn, is_circle));
+    }
+}

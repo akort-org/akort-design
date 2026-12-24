@@ -5,6 +5,9 @@ use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, dithered, dithered_rest};
 /// Points at which the kernel is sampled along one axis.
 pub const TENT_POINTS: usize = 4;
 
+/// What rounding leaves in the axis of a shape after a quarter turn.
+const AXIS_SLACK: f64 = 1e-6;
+
 /// The offset shape before spread, in canvas texels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TentCaster {
@@ -48,6 +51,13 @@ struct Turn {
     axis: [f64; 2],
 }
 
+impl Turn {
+    /// Whether the sides still run along the canvas.
+    fn is_quarter(&self) -> bool {
+        self.axis.iter().any(|part| part.abs() < AXIS_SLACK)
+    }
+}
+
 /// A turned shape as the shader gets it: `middle` in texels from the first one, all else in blur radii.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnedTent {
@@ -84,7 +94,7 @@ pub struct TentTables {
     pub rows: Vec<[TentLine; PASS_COUNT]>,
     /// Of a turned shape, for which every column and row is empty.
     pub turned: Option<TurnedTent>,
-    /// See `dithered_rest`: so in the inner shadows of circles and of turned shapes.
+    /// See `dithered_rest`: so in the inner shadows of circles and of shapes whose sides do not run along the canvas.
     pub is_noise_on_light: bool,
 }
 
@@ -332,7 +342,8 @@ impl TentShadow {
                     half: [self.x.half(), self.y.half()].map(unit),
                     corner_radius: unit(self.corner_radius),
                 }),
-                is_noise_on_light: self.kind == TentKind::Inner,
+                is_noise_on_light: self.kind == TentKind::Inner
+                    && (self.is_circle || !turn.is_quarter()),
             };
         }
         let lines = |span: Span, axis: usize, range: Range<i32>| {

@@ -1,6 +1,6 @@
 //! What the text of an older import could not say yet, taken from the stored node instead of read as removed.
 
-use crate::ir::{NodeRecord, Paint, PaintKind};
+use crate::ir::{END_RADIUS, EffectKind, EffectValue, EffectWord, NodeRecord, Paint, PaintKind};
 
 /// `node` with what its text had no words for when it was written; `None` if that is nothing.
 ///
@@ -22,7 +22,29 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
     for (own, stored) in paints(&mut own).zip(paints(&mut stored.clone())) {
         complete_paint(own, stored, level);
     }
+    for (own, stored) in own.effects.iter_mut().zip(&stored.effects) {
+        if level < 5 && says_less(&own.kind, &stored.kind) {
+            own.kind.clone_from(&stored.kind);
+        }
+    }
     (own != *node).then_some(own)
+}
+
+/// Whether `own` is what an import made of the effect `stored` before it had words for it: its bytes, or a plain blur.
+fn says_less(own: &EffectKind, stored: &EffectKind) -> bool {
+    let EffectKind::Exotic { kind, raw } = stored else {
+        return false;
+    };
+    let Some((_, values)) = EffectWord::of(kind, raw) else {
+        return false;
+    };
+    let ends_at = |radius: f32| values.contains(&(END_RADIUS, EffectValue::Float(radius)));
+    match own {
+        EffectKind::Exotic { kind: own, raw } => own == kind && !raw.kiwi_bytes.is_empty(),
+        EffectKind::LayerBlur { radius } => kind == "FOREGROUND_BLUR" && ends_at(*radius),
+        EffectKind::BackgroundBlur { radius } => kind == "BACKGROUND_BLUR" && ends_at(*radius),
+        _ => false,
+    }
 }
 
 fn paints(node: &mut NodeRecord) -> impl Iterator<Item = &mut Paint> {

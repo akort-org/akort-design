@@ -5,12 +5,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::ir::{
-    BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, Effect, EffectKind,
-    GradientStop, HUE_METHODS, HueMethod, INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride,
-    LayerFontOverride, LayerOverride, LetterSpacing, LineHeight, MaskKind, NodeRecord,
-    OverrideValue, PATTERN_ALIGNMENTS, PATTERN_TILES, Paint, PaintKind, PatternAlignment,
-    PatternTileType, PatternWords, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap,
-    StrokeJoin, TextRun, Transform2D, names_of, normalize_f32,
+    BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, END_RADIUS, Effect,
+    EffectKind, EffectValue, EffectWord, GradientStop, HUE_METHODS, HueMethod,
+    INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride, LayerFontOverride, LayerOverride,
+    LetterSpacing, LineHeight, MaskKind, NodeRecord, OverrideValue, PATTERN_ALIGNMENTS,
+    PATTERN_TILES, Paint, PaintKind, PatternAlignment, PatternTileType, PatternWords,
+    PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D,
+    names_of, normalize_f32,
 };
 
 use super::module::{format_auto_layout_attrs, format_size_attrs, format_transform_attrs};
@@ -461,6 +462,46 @@ fn format_stroke_directive(out: &mut String, stroke: &Stroke, indent: usize) {
     out.push('\n');
 }
 
+fn format_effect_in_words(
+    out: &mut String,
+    word: &EffectWord,
+    values: &[(&'static str, EffectValue)],
+) {
+    out.push_str(word.word);
+    if let Some(variant) = word.variant {
+        let _ = write!(out, " {variant}");
+    }
+    let is_blur = matches!(word.word, "blur" | "backdrop-blur");
+    let radius = values.iter().find(|(name, _)| *name == END_RADIUS);
+    let mut is_told_apart = !is_blur;
+    if is_blur {
+        let radius = match radius {
+            Some((_, EffectValue::Float(radius))) => *radius,
+            _ => 0.0,
+        };
+        let _ = write!(out, " {}", fmt_f32(radius));
+    }
+    for (name, value) in values {
+        if is_blur && *name == END_RADIUS {
+            continue;
+        }
+        is_told_apart = true;
+        let _ = match value {
+            EffectValue::Float(value) => write!(out, " {name}={}", fmt_f32(*value)),
+            EffectValue::Bool(value) => write!(out, " {name}={value}"),
+            EffectValue::Color(value) => write!(out, " {name}={}", format_color(*value)),
+            EffectValue::Point([x, y]) if x == y => write!(out, " {name}={}", fmt_f32(*x)),
+            EffectValue::Point([x, y]) => {
+                write!(out, " {name}=[{}, {}]", fmt_f32(*x), fmt_f32(*y))
+            }
+        };
+    }
+    // Without a word of its own it would read as a plain blur.
+    if !is_told_apart {
+        out.push_str(" start-radius=0");
+    }
+}
+
 pub(super) fn format_effect_directive(out: &mut String, effect: &Effect, indent: usize) {
     push_indent(out, indent);
     match &effect.kind {
@@ -507,6 +548,11 @@ pub(super) fn format_effect_directive(out: &mut String, effect: &Effect, indent:
         }
         EffectKind::BackgroundBlur { radius } => {
             let _ = write!(out, "backdrop-blur {}", fmt_f32(*radius));
+        }
+        EffectKind::Exotic { kind, raw }
+            if let Some((word, values)) = EffectWord::of(kind, raw) =>
+        {
+            format_effect_in_words(out, word, &values);
         }
         EffectKind::Exotic { kind, raw } => {
             let _ = write!(out, "effect-exotic \"{}\" ", escape_str(kind));

@@ -644,37 +644,8 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "blur" | "backdrop-blur" => {
-                let mut radius = if matches!(self.peek().kind, TokenKind::Number(_)) {
-                    self.expect_f32("blur radius")?
-                } else {
-                    0.0
-                };
-                while self.is_attr_start() {
-                    let key_tok = self.advance().clone();
-                    let key = self.expect_ident_str(&key_tok)?;
-                    self.expect_token(TokenKind::Eq, "`=`")?;
-                    match key.as_str() {
-                        "radius" => radius = self.expect_f32("blur radius")?,
-                        _ if self.apply_common_effect_attr(
-                            &key,
-                            &mut visible,
-                            &mut blend_mode,
-                        )? => {}
-                        _ => {
-                            return Err(self.error_at(
-                                &key_tok,
-                                format!("unknown `{kw}` attribute `{key}`"),
-                                None,
-                            ));
-                        }
-                    }
-                }
-                if kw == "blur" {
-                    EffectKind::LayerBlur { radius }
-                } else {
-                    EffectKind::BackgroundBlur { radius }
-                }
+            "blur" | "backdrop-blur" | "noise" | "texture" | "glass" => {
+                self.parse_effect_in_words(kw, kw_tok, &mut visible, &mut blend_mode)?
             }
             "effect-exotic" => {
                 let kind_name = self.expect_string("exotic effect kind")?;
@@ -708,7 +679,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn apply_common_effect_attr(
+    pub(super) fn apply_common_effect_attr(
         &mut self,
         key: &str,
         visible: &mut bool,

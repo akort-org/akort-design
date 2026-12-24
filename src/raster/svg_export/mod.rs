@@ -20,7 +20,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs_section::design_from_io;
 use crate::ir::{
     AkDesignDocument, BlendMode, CapabilityDiagnostic, DiagnosticList, EffectKind, GradientStop,
-    ImageFilters, NodeId, NodeRecord, OccurrenceId, ResolvedView, Transform2D,
+    ImageFilters, NodeId, NodeRecord, OccurrenceId, ResolvedView, Transform2D, exotic_effect_name,
 };
 use crate::layout::{ResolvedOccurrence, resolve_root_occurrence};
 use crate::limits::MemoryReservation;
@@ -349,12 +349,13 @@ impl<'a> SvgExportContext<'a> {
                                 .to_owned(),
                     });
                 }
-                EffectKind::Exotic { kind, .. } => {
+                EffectKind::Exotic { kind, raw } => {
                     self.diagnostics.push(CapabilityDiagnostic {
                         code: "UnsupportedEffectDiagnostic".to_owned(),
                         node_id: Some(node.id.as_str().to_owned()),
                         message: format!(
-                            "unsupported exotic effect `{kind}` skipped during SVG export"
+                            "unsupported {} skipped during SVG export",
+                            exotic_effect_name(kind, raw)
                         ),
                     });
                 }

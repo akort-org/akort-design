@@ -222,3 +222,128 @@ fn a_pattern_names_the_node_that_is_its_tile() {
         "{error}"
     );
 }
+
+/// The only effect of the shape, without what all effects have.
+fn only_effect(wire: &Fields) -> Vec<(String, String)> {
+    let [effect] = wire["effects"].as_array().unwrap() else {
+        panic!("one effect");
+    };
+    let fields = effect.as_object().unwrap().iter();
+    let own = fields.filter(|(name, _)| !["visible", "blendMode"].contains(&name.as_str()));
+    let text = |value: &KiwiValue| match value {
+        KiwiValue::Float(value) => value.to_string(),
+        KiwiValue::Bool(value) => value.to_string(),
+        KiwiValue::Enum(word, _) => word.clone(),
+        KiwiValue::Object(parts) => {
+            let parts = parts
+                .values()
+                .map(|part| part.as_f32().unwrap().to_string());
+            parts.collect::<Vec<_>>().join(" ")
+        }
+        other => panic!("{other:?}"),
+    };
+    own.map(|(name, value)| (name.clone(), text(value)))
+        .collect()
+}
+
+/// The values are those of a file that Figma opened and drew.
+#[test]
+fn newer_effects_have_words_and_the_fields_of_figma() {
+    let progressive = [
+        ("blurOpType", "PROGRESSIVE"),
+        ("endOffset", "0.5 1"),
+        ("radius", "16"),
+        ("startOffset", "0.5 0"),
+        ("startRadius", "0"),
+    ];
+    let noise = |kind, more: &[(&'static str, &'static str)]| {
+        let mut fields = vec![
+            ("color", "1 0 0 0"),
+            ("density", "0.5"),
+            ("noiseSize", "2 2"),
+            ("noiseType", kind),
+        ];
+        fields.extend(more);
+        fields.push(("type", "NOISE"));
+        fields
+    };
+    let with_type = |kind| [&progressive[..], &[("type", kind)]].concat();
+    let texture = vec![
+        ("clipToShape", "true"),
+        ("noiseSize", "4 4"),
+        ("radius", "8"),
+        ("type", "GRAIN"),
+    ];
+    let glass = vec![
+        ("chromaticAberration", "0.5"),
+        ("radius", "2"),
+        ("refractionIntensity", "0.8"),
+        ("refractionRadius", "20"),
+        ("specularAngle", "45"),
+        ("specularIntensity", "0.5"),
+        ("type", "GLASS"),
+    ];
+    for (row, name, mut expected) in [
+        (
+            "blur 16 start-radius=0",
+            "progressive layer blur",
+            with_type("FOREGROUND_BLUR"),
+        ),
+        (
+            "backdrop-blur 16 start-radius=0",
+            "progressive background blur",
+            with_type("BACKGROUND_BLUR"),
+        ),
+        ("noise mono size=2", "noise effect", noise("MONOTONE", &[])),
+        (
+            "noise duo size=2",
+            "noise effect",
+            noise("DUOTONE", &[("secondaryColor", "1 0 0 1")]),
+        ),
+        (
+            "noise multi size=2 opacity=0.5",
+            "noise effect",
+            noise("MULTITONE", &[("opacity", "0.5")]),
+        ),
+        ("texture size=4 radius=8", "texture effect", texture),
+        ("glass frost=2", "glass effect", glass),
+    ] {
+        let wire = round_trip(row, &AssetStore::new());
+        expected.sort_unstable();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .collect();
+        assert_eq!(only_effect(&wire), expected, "{row}");
+        let message = format!("unsupported {name} skipped during rasterization");
+        let expected = ("UnsupportedEffectDiagnostic".to_owned(), message);
+        assert!(reported(row, &[]).contains(&expected), "{row}");
+    }
+}
+
+#[test]
+fn newer_effects_keep_every_value() {
+    let none = AssetStore::new();
+    for row in [
+        "blur 4 start-radius=2 start=[0, 0.25] end=1 blend=multiply",
+        "noise duo size=[3, 2] density=0.25 color=#ffffff80 secondary-color=#00ff00 visible=false",
+        "texture size=0.5 radius=12 clip=false",
+        "glass depth=5 refraction=1 light=0.25 angle=-30 dispersion=0 frost=6 bevel=3 reflection=2",
+        "blur 16",
+        "backdrop-blur 8",
+    ] {
+        round_trip(row, &none);
+    }
+    for (row, expected) in [
+        ("noise size=2", "needs its kind"),
+        (
+            "noise mono opacity=1",
+            "unknown `noise` attribute `opacity`",
+        ),
+        ("glass radius=1", "unknown `glass` attribute `radius`"),
+    ] {
+        let source = format!(r#"design "D" version=1 {{ rect "R" id="r" {{ {row} }} }}"#);
+        let error = parse_source(&source, None, ParseMode::Strict).unwrap_err();
+        assert!(error.to_string().contains(expected), "{row}: {error}");
+    }
+}

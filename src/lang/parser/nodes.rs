@@ -291,7 +291,8 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_vertex_row(node)?;
             }
-            "shadow" | "inner-shadow" | "blur" | "backdrop-blur" | "effect-exotic" => {
+            "shadow" | "inner-shadow" | "blur" | "backdrop-blur" | "noise" | "texture"
+            | "glass" | "effect-exotic" => {
                 self.advance();
                 let eff = self.parse_effect_directive(kw, dtok)?;
                 node.effects.push(eff);

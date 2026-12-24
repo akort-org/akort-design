@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, Effect, EffectKind, Paint, PreservedFigData, UnknownEffectRaw, WireGuid,
+    BlendMode, Effect, EffectKind, EffectWord, Paint, PreservedFigData, UnknownEffectRaw, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, encode_message, kiwi_to_property,
@@ -32,6 +32,28 @@ fn decode_unknown_effect_raw(
     raw: &UnknownEffectRaw,
 ) -> DesignResult<Option<BTreeMap<String, KiwiValue>>> {
     decode_unknown_raw(schema, "Effect", &raw.kiwi_bytes, raw.metadata.as_ref())
+}
+
+fn is_progressive(effect: &KiwiValue) -> bool {
+    effect.field("blurOpType").and_then(KiwiValue::as_str) == Some("PROGRESSIVE")
+}
+
+/// An effect without a type of its own: in words if the language has them for all of it, else as its bytes.
+fn raw_effect(kind: &str, effect: &KiwiValue, schema: &KiwiSchema) -> EffectKind {
+    if let Some(fields) = effect.as_object() {
+        let mut own = fields.clone();
+        for common in ["type", "visible", "blendMode"] {
+            own.remove(common);
+        }
+        let said = UnknownEffectRaw::from_metadata(kiwi_to_property(&KiwiValue::Object(own)));
+        if let Some((word, values)) = EffectWord::of(kind, &said) {
+            return word.effect(&values);
+        }
+    }
+    EffectKind::Exotic {
+        kind: kind.to_owned(),
+        raw: encode_unknown_effect_raw(schema, effect),
+    }
 }
 
 pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
@@ -86,12 +108,10 @@ pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
                 spread: e.field("spread").and_then(KiwiValue::as_f32).unwrap_or(0.0),
             }
         }
+        "FOREGROUND_BLUR" | "BACKGROUND_BLUR" if is_progressive(e) => raw_effect(etype, e, schema),
         "FOREGROUND_BLUR" | "LAYER_BLUR" => EffectKind::LayerBlur { radius },
         "BACKGROUND_BLUR" => EffectKind::BackgroundBlur { radius },
-        other => EffectKind::Exotic {
-            kind: other.to_owned(),
-            raw: encode_unknown_effect_raw(schema, e),
-        },
+        other => raw_effect(other, e, schema),
     };
 
     Effect {

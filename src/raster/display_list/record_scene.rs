@@ -6,7 +6,7 @@ use tiny_skia::Path;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BlendMode, EffectKind, ImageScaleMode, MaskKind, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Transform2D,
+    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Transform2D, exotic_effect_name,
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::raster::effects::is_upright_glass;
@@ -505,12 +505,15 @@ fn record_composited_node(
     let layer_blur_radius = layer_blur.map(|(_, radius)| radius);
     for effect in &node.effects {
         if effect.visible
-            && let EffectKind::Exotic { kind, .. } = &effect.kind
+            && let EffectKind::Exotic { kind, raw } = &effect.kind
         {
             ctx.emit_diag(
                 "UnsupportedEffectDiagnostic",
                 node.id.as_str(),
-                format!("unsupported exotic effect `{kind}` skipped during rasterization"),
+                format!(
+                    "unsupported {} skipped during rasterization",
+                    exotic_effect_name(kind, raw)
+                ),
             )?;
         }
     }

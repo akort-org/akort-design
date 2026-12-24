@@ -97,7 +97,7 @@ pub(super) fn is_unclipped_frame(node: &NodeRecord) -> bool {
     !node.clips_content && is_frame(node)
 }
 
-fn has_visible_fill(node: &NodeRecord) -> bool {
+pub(super) fn has_visible_fill(node: &NodeRecord) -> bool {
     node.fills.iter().any(is_visible_paint)
 }
 

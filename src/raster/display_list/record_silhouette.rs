@@ -25,7 +25,7 @@ const COVER_SLACK: f32 = 0.01;
 const MAX_CONVEX_POINTS: usize = 16;
 
 /// Scene box as `[min_x, min_y, max_x, max_y]`.
-type SceneBox = [f32; 4];
+pub(super) type SceneBox = [f32; 4];
 
 fn overlaps(a: SceneBox, b: SceneBox) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
@@ -40,7 +40,7 @@ fn join(a: SceneBox, b: SceneBox) -> SceneBox {
     ]
 }
 
-fn to_scene(ts: &Transform2D, [x, y]: [f32; 2]) -> [f32; 2] {
+pub(super) fn to_scene(ts: &Transform2D, [x, y]: [f32; 2]) -> [f32; 2] {
     [
         ts.m00 * x + ts.m01 * y + ts.m02,
         ts.m10 * x + ts.m11 * y + ts.m12,
@@ -56,11 +56,11 @@ fn depth_behind([ax, ay]: [f32; 2], [bx, by]: [f32; 2], [px, py]: [f32; 2]) -> O
 
 /// Convex polygon inscribed in a shape, wound so that its inside lies at positive cross products.
 #[derive(Debug, Clone, PartialEq)]
-struct Convex(Vec<[f32; 2]>);
+pub(super) struct Convex(Vec<[f32; 2]>);
 
 impl Convex {
     /// `None` unless `path` is a single convex contour, filled non-zero.
-    fn of(path: &PathData, rule: PathFillRule, ts: &Transform2D) -> Option<Self> {
+    pub(super) fn of(path: &PathData, rule: PathFillRule, ts: &Transform2D) -> Option<Self> {
         if rule != PathFillRule::NonZero || path.verbs.len() > MAX_CONVEX_POINTS {
             return None;
         }
@@ -116,7 +116,7 @@ impl Convex {
         Some(Self(corners))
     }
 
-    fn holds(&self, [x0, y0, x1, y1]: SceneBox) -> bool {
+    pub(super) fn holds(&self, [x0, y0, x1, y1]: SceneBox) -> bool {
         let ends = self.0.iter().cycle().skip(1);
         self.0.iter().zip(ends).all(|(&from, &to)| {
             [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
@@ -382,7 +382,7 @@ fn is_painted(paint: &ResolvedPaint, opacity: f32) -> bool {
     opacity > 0.0 && !is_clear
 }
 
-fn expr_bounds(builder: &DisplayListBuilder, expr: &BooleanExpr) -> Option<SceneBox> {
+pub(super) fn expr_bounds(builder: &DisplayListBuilder, expr: &BooleanExpr) -> Option<SceneBox> {
     match expr {
         BooleanExpr::Leaf {
             path,

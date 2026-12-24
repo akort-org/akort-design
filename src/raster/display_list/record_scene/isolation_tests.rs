@@ -189,6 +189,45 @@ fn round_clips_isolate_fills_and_children_unless_the_ground_is_opaque() {
 }
 
 #[test]
+fn a_round_clip_that_cuts_nothing_needs_no_layer() {
+    let isolates = |fills: Vec<Paint>, place: [f32; 4], change: fn(&mut NodeRecord)| {
+        let mut child = rect("a", vec![solid(0.5)], BlendMode::PassThrough);
+        (child.transform.m02, child.transform.m12) = (place[0], place[1]);
+        (child.width, child.height) = (place[2], place[3]);
+        change(&mut child);
+        let frame = round_frame(fills, BlendMode::PassThrough);
+        let list = record_root(vec![frame, child], &ResolvedView::default(), "n");
+        command_tags(&list).contains(&"iso")
+    };
+    let shadow = |child: &mut NodeRecord| {
+        child.effects = vec![Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::DropShadow {
+                color: ColorRgba::default(),
+                offset_x: 0.0,
+                offset_y: 0.0,
+                radius: 9.0,
+                spread: 0.0,
+                show_shadow_behind_node: false,
+            },
+        }];
+    };
+    // The frame is 40 by 30, and only its top left corner is round, with a radius of 8.
+    let middle = [12.0, 12.0, 10.0, 8.0];
+    assert!(!isolates(Vec::new(), middle, |_| {}));
+    assert!(!isolates(Vec::new(), [0.0, 10.0, 40.0, 20.0], |_| {}));
+    assert!(isolates(Vec::new(), [1.0, 2.0, 10.0, 10.0], |_| {}));
+    assert!(isolates(Vec::new(), [30.0, 12.0, 20.0, 8.0], |_| {}));
+    // The frame's own fill lies in the corner.
+    assert!(isolates(vec![tint(0.5, BlendMode::Normal)], middle, |_| {}));
+    // What a shadow adds counts, and what nobody sees does not.
+    assert!(isolates(Vec::new(), middle, shadow));
+    let hidden = |child: &mut NodeRecord| child.fills[0].visible = false;
+    assert!(!isolates(Vec::new(), [0.0, 0.0, 40.0, 30.0], hidden));
+}
+
+#[test]
 fn a_faded_leaf_with_one_paint_is_drawn_directly() {
     use BlendMode::{Multiply, Normal, PassThrough};
     let faded = |fills, mode| {

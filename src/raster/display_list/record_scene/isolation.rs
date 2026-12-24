@@ -1,6 +1,5 @@
 //! Which nodes Figma draws into a layer of their own, and which of these layers would not change a byte.
 
-use crate::error::DesignResult;
 use crate::ir::{BlendMode, NodeKind, NodeRecord, StrokeAlign, StrokeCap};
 use crate::layout::ResolvedOccurrence;
 
@@ -53,7 +52,7 @@ pub(super) fn isolates_node(occ: &ResolvedOccurrence<'_>) -> bool {
     !is_opaque
 }
 
-/// Whether the fills and children of a pass-through node share a layer because it clips them to round corners.
+/// Whether the fills and children of a pass-through node share a layer if they reach its round corners.
 pub(super) fn isolates_round_clip(ctx: &RecordContext<'_>, occ: &ResolvedOccurrence<'_>) -> bool {
     let node = occ.node.as_ref();
     node.blend_mode == BlendMode::PassThrough
@@ -153,15 +152,14 @@ pub(super) fn fade_single_draw(
     true
 }
 
-pub(super) fn push_plain_layer(ctx: &mut RecordContext<'_>) -> DesignResult<()> {
-    ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
+pub(super) fn plain_layer() -> PaintCmd {
+    PaintCmd::PushIsolatedLayer {
         opacity: 1.0,
         blend_mode: BlendMode::Normal,
         layer_blur_radius: None,
         bg_blurs: Vec::new(),
         bounds_hint: None,
-    })?;
-    Ok(())
+    }
 }
 
 #[cfg(test)]

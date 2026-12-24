@@ -27,20 +27,20 @@ use super::{
     RoundedOutline, inset_fill_path_for_opaque_inside_stroke,
 };
 
+mod clip_reach;
 mod closed_form;
 mod isolation;
 mod shadows;
 mod underlay;
 
+use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect};
-use isolation::{
-    fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, push_plain_layer,
-};
+use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 use shadows::{
-    ShadowBody, empty_source, has_visible_effect, is_unclipped_frame, push_drop_shadows,
-    push_inner_shadows, record_node_strokes, report_gaussian, settle_shadows, shadow_body,
-    shadow_source,
+    ShadowBody, empty_source, has_visible_effect, has_visible_fill, is_unclipped_frame,
+    push_drop_shadows, push_inner_shadows, record_node_strokes, report_gaussian, settle_shadows,
+    shadow_body, shadow_source,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -590,10 +590,7 @@ fn record_node_content(
         shadows = push_drop_shadows(ctx, node, source, clip_knockout, world_ts)?;
     }
 
-    let isolates_clip = isolates_round_clip(ctx, occ);
-    if isolates_clip {
-        push_plain_layer(ctx)?;
-    }
+    let layer_start = ctx.builder.commands.len();
     let mut pending_strokes = None;
     let mut has_shape_body = false;
     match node.kind {
@@ -626,9 +623,16 @@ fn record_node_content(
     if body == ShadowBody::ShapeAndContent {
         content_start = ctx.builder.commands.len();
     }
+    let children_start = ctx.builder.commands.len();
     record_node_children(ctx, occ, frame, &mut shape)?;
-    if isolates_clip {
-        ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+    if isolates_round_clip(ctx, occ)
+        && let Some((path, fill_rule)) = shape.recorded(ctx)?
+        // A fill of its own lies in the corners; the first command after it is the clip.
+        && (has_visible_fill(node)
+            || cuts_content(&ctx.builder, (path, fill_rule, world_ts), children_start + 1))
+    {
+        ctx.builder
+            .enclose_commands(layer_start, plain_layer(), PaintCmd::PopIsolatedLayer)?;
     }
     if (has_shape_body || body == ShadowBody::Content)
         && has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }))

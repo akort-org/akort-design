@@ -1,11 +1,14 @@
 use std::ops::Range;
 
-use cosmic_text::{Align, AttrsList, Wrap};
+use cosmic_text::{
+    Align, AttrsList, Wrap,
+    skrifa::{FontRef, MetadataProvider, Tag, instance::Size},
+};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    LineHeight, ShapedText, TextAlign, TextAlignVertical, TextData, TextGrowth, TextMetrics,
-    TextStyle,
+    LeadingTrim, LineHeight, ShapedText, TextAlign, TextAlignVertical, TextData, TextGrowth,
+    TextMetrics, TextStyle,
 };
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 
@@ -491,16 +494,33 @@ pub(super) fn shape_with_state(
         )?;
     }
 
-    let total_height = kept_lines
-        .last()
-        .map_or(0.0, |line| (line.line_top + line.line_height).max(0.0));
+    let trim = match text.default_style.leading_trim {
+        LeadingTrim::None => None,
+        LeadingTrim::CapHeight => {
+            let capitals = kept_lines.first().and_then(|line| cap_height(state, line));
+            if capitals.is_none() && !kept_lines.is_empty() {
+                diagnostics.push(
+                    "LeadingTrimIgnored",
+                    "the font does not say how high its capitals are; the box of this text keeps the whole first and last line".to_owned(),
+                );
+            }
+            capitals
+        }
+    };
+    let line_ends = kept_lines.first().zip(kept_lines.last());
+    let line_ends = line_ends.map(|(first, last)| (first.line_y, last.line_y, last));
+    let (trim_offset, total_height) = match (line_ends, trim) {
+        (Some((first, last, _)), Some(capitals)) => (capitals - first, last - first + capitals),
+        (Some((_, _, last)), None) => (0.0, (last.line_top + last.line_height).max(0.0)),
+        (None, _) => (0.0, 0.0),
+    };
     let v_offset = match (height_opt, text.align_vertical) {
         (Some(max_h), TextAlignVertical::Center) if total_height < max_h => {
             (max_h - total_height) * 0.5
         }
         (Some(max_h), TextAlignVertical::Bottom) if total_height < max_h => max_h - total_height,
         _ => 0.0,
-    };
+    } + trim_offset;
 
     let mut output_tracker = BudgetTracker::new(budget, 0)?;
     let mut runs = Vec::new();
@@ -551,7 +571,12 @@ pub(super) fn shape_with_state(
     let mut shaped = ShapedText {
         metrics: TextMetrics {
             width: max_line_width,
-            height: total_height,
+            // Figma rounds the trimmed box of a text that grows to whole pixels.
+            height: if trim.is_some() && text.auto_resize.growth() != TextGrowth::None {
+                total_height.round()
+            } else {
+                total_height
+            },
             baseline,
             line_count: kept_lines.len(),
         },
@@ -563,6 +588,20 @@ pub(super) fn shape_with_state(
     shaped.budget_guard.push(output_tracker.into_reservation());
     shaped.normalize();
     Ok(shaped)
+}
+
+/// The height of the capitals at the start of `line` in pixels, where the font states it.
+fn cap_height(state: &ShaperState, line: &KeptVisualLine<'_>) -> Option<f32> {
+    let glyph = line.glyphs.first()?;
+    let of_font = |bytes: &[u8], face_index| {
+        let font = FontRef::from_index(bytes, face_index).ok()?;
+        let location = [(Tag::new(b"wght"), f32::from(glyph.font_weight))];
+        let location = font.axes().location(location);
+        let metrics = font.metrics(Size::new(glyph.font_size), &location);
+        metrics.cap_height.filter(|height| *height > 0.0)
+    };
+    let db = state.font_system.db();
+    db.with_face_data(glyph.font_id, of_font).flatten()
 }
 
 fn map_align(align: TextAlign) -> Align {
@@ -607,7 +646,7 @@ pub(super) fn effective_line_height(style: &TextStyle, font_size: f32) -> f32 {
 mod tests {
     use super::super::CosmicTextShaper;
     use super::TextData;
-    use crate::ir::TextAutoResize;
+    use crate::ir::{LeadingTrim, LineHeight, TextAutoResize};
     use crate::traits::TextShaper;
 
     fn text_data(content: &str, auto_resize: TextAutoResize, max_lines: Option<u32>) -> TextData {
@@ -695,5 +734,28 @@ mod tests {
         assert_eq!(count(shape(growing, None, Some(3.0 * line))), (3, true));
         let fixed = TextAutoResize::Truncate;
         assert_eq!(count(shape(fixed, None, Some(2.0 * line - 1.0))), (1, true));
+    }
+
+    /// Carbon's trimmed texts: the box begins at the capitals of the first line and ends at the last baseline.
+    #[test]
+    fn a_trimmed_box_holds_the_capitals_only() {
+        let shaper = CosmicTextShaper::new();
+        let shape = |trim, resize, height| {
+            let mut text = text_data("Hxg\nHxg", resize, None);
+            text.default_style.font_size = 20.0;
+            text.default_style.line_height = LineHeight::Pixels(30.0);
+            text.default_style.leading_trim = trim;
+            shaper.shape_text(&text, None, height).expect("shape")
+        };
+        // Inter's capitals are 1490 of 2048 units high.
+        let capitals = 20.0 * 1490.0 / 2048.0;
+        let hug = TextAutoResize::WidthAndHeight;
+        let trimmed = shape(LeadingTrim::CapHeight, hug, None).metrics;
+        assert!((trimmed.baseline - capitals).abs() < 0.02, "{trimmed:?}");
+        assert_eq!(trimmed.height, (30.0 + capitals).round());
+        assert_eq!(shape(LeadingTrim::None, hug, None).metrics.height, 60.0);
+
+        let fixed = shape(LeadingTrim::CapHeight, TextAutoResize::None, Some(100.0));
+        assert!((fixed.metrics.baseline - capitals).abs() < 0.02);
     }
 }

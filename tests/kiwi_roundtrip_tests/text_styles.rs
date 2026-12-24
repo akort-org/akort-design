@@ -297,3 +297,81 @@ fn a_grid_child_keeps_its_place_in_the_cell() {
     let err = compile(&grid_document("grid-align-x=stretch")).unwrap_err();
     assert!(err.to_string().contains("grid-align-x"), "{err}");
 }
+
+#[test]
+fn the_look_of_a_decoration_and_the_trim_reach_the_wire() {
+    let number = |value: f64, units: &str| json!({"value": value, "units": units});
+    let red = json!([{
+        "type": "SOLID", "color": {"r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0},
+        "opacity": 0.5, "visible": true, "blendMode": "NORMAL"
+    }]);
+    for (attrs, field, value) in [
+        (
+            "decoration-style=dotted",
+            "textDecorationStyle",
+            json!("DOTTED"),
+        ),
+        (
+            "decoration-style=wavy",
+            "textDecorationStyle",
+            json!("WAVY"),
+        ),
+        (
+            "decoration-thickness=2.5",
+            "textDecorationThickness",
+            number(2.5, "PIXELS"),
+        ),
+        (
+            "decoration-thickness=20%",
+            "textDecorationThickness",
+            number(20.0, "PERCENT"),
+        ),
+        (
+            "underline-offset=3",
+            "textUnderlineOffset",
+            number(3.0, "PIXELS"),
+        ),
+        (
+            "underline-offset=-10%",
+            "textUnderlineOffset",
+            number(-10.0, "PERCENT"),
+        ),
+        ("skip-ink=true", "textDecorationSkipInk", json!(true)),
+        ("skip-ink=false", "textDecorationSkipInk", json!(false)),
+        (
+            "decoration-color=rgba(1, 0, 0, 0.5)",
+            "textDecorationFillPaints",
+            red,
+        ),
+        (
+            "leading-trim=cap-height",
+            "leadingTrim",
+            json!("CAP_HEIGHT"),
+        ),
+    ] {
+        let node = round_trip(&format!("decoration=underline {attrs}"), "");
+        assert_eq!(node[field], value, "{attrs}");
+    }
+    let node = round_trip("decoration=underline", "");
+    let fields = node.as_object().expect("record").keys();
+    let look = fields.filter(|key| {
+        let is_look = key.starts_with("textDecoration") && *key != "textDecoration";
+        is_look || *key == "textUnderlineOffset" || *key == "leadingTrim"
+    });
+    assert_eq!(look.count(), 0, "a plain underline states no look");
+}
+
+#[test]
+fn a_run_says_which_look_of_the_text_it_leaves_out() {
+    let runs = "span start=0 end=2 font=\"Inter\" size=20 color=#000000 decoration=underline
+      span start=2 end=3 font=\"Inter\" size=20 color=#000000 decoration=underline decoration-style=dotted decoration-thickness=3 decoration-color=#00ff00";
+    let attrs = "decoration=underline decoration-style=wavy decoration-thickness=2 underline-offset=4 decoration-color=#ff0000";
+    let node = round_trip(attrs, runs);
+    let rows = &node["textData"]["styleOverrideTable"];
+    let auto = json!({"value": 0.0, "units": "RAW"});
+    assert_eq!(rows[0]["textDecorationStyle"], json!("SOLID"));
+    assert_eq!(rows[0]["textDecorationThickness"], auto);
+    assert_eq!(rows[0]["textDecorationFillPaints"], json!([]));
+    assert_eq!(rows[1]["textDecorationStyle"], json!("DOTTED"));
+    assert_eq!(rows[1]["textUnderlineOffset"], auto);
+}

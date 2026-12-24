@@ -9,6 +9,7 @@ use crate::kiwi::convert::paints::paint_from_kiwi;
 use crate::kiwi::convert::utf::{guid_from_kiwi, is_unset_guid, utf16_offset_to_utf8};
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 
+use super::decoration::states_look;
 use super::features::stated_features;
 use super::text_style_from_nc;
 
@@ -223,6 +224,7 @@ fn stated_style(
         color: style.color.map(|color| TextRunColor { color, token }),
         text_case: states("textCase").then_some(style.text_case),
         decoration: states("textDecoration").then_some(style.decoration),
+        decoration_look: states_look(entry).then_some(style.decoration_look),
         opentype_features: stated_features(entry),
     }
 }

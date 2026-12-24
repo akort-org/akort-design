@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CapabilityDiagnostic, ColorRgba, ImageScaleMode, NodeRecord, Paint, PaintKind, ShapedGlyphRun,
-    TextData, TextDecoration, TextStyle,
+    CapabilityDiagnostic, ColorRgba, DecorationStyle, ImageScaleMode, NodeRecord, Paint, PaintKind,
+    ShapedGlyphRun, TextData, TextDecoration, TextStyle,
 };
 use crate::raster::display_list::record_text::snap_baseline;
 use crate::raster::{
@@ -346,6 +346,30 @@ fn span_attrs(run: &ShapedGlyphRun, style: &TextStyle) -> BTreeMap<&'static str,
             attrs.insert("text-decoration", "line-through".to_owned());
         }
         TextDecoration::None => {}
+    }
+    if style.decoration != TextDecoration::None {
+        let look = style.decoration_look;
+        match look.style {
+            DecorationStyle::Solid => {}
+            DecorationStyle::Dotted => {
+                attrs.insert("text-decoration-style", "dotted".to_owned());
+            }
+            DecorationStyle::Wavy => {
+                attrs.insert("text-decoration-style", "wavy".to_owned());
+            }
+        }
+        for (key, length) in [
+            ("text-decoration-thickness", look.thickness),
+            ("text-underline-offset", look.offset),
+        ] {
+            if let Some(length) = length {
+                let pixels = fmt_f32(length.in_pixels(run.font_size));
+                attrs.insert(key, format!("{pixels}px"));
+            }
+        }
+        if let Some(color) = look.color {
+            attrs.insert("text-decoration-color", color_hex_rgb(color));
+        }
     }
     attrs.insert("x", fmt_f32(run.x));
     attrs.insert("y", fmt_f32(snap_baseline(run.line_y)));

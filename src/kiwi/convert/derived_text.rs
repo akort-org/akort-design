@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::error::DesignResult;
 use crate::ir::{
     DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight, PositionedGlyph,
-    ShapedGlyphRun, ShapedText, TextData, TextDecoration, normalize_f32,
+    ShapedGlyphRun, ShapedText, TextData, TextDecoration, TextStyle, normalize_f32,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_message_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -219,12 +219,12 @@ impl DecorationRects {
     fn push(
         &mut self,
         style_id: u32,
-        decoration: TextDecoration,
+        style: &TextStyle,
         font_size: f32,
         g: &PositionedGlyph,
         is_space: bool,
     ) {
-        let metrics = decoration_metrics(decoration, font_size).filter(|_| font_size > 0.0);
+        let metrics = decoration_metrics(style, font_size).filter(|_| font_size > 0.0);
         let Some((top, h)) = metrics else {
             self.end_segment();
             return;
@@ -232,13 +232,13 @@ impl DecorationRects {
         let continues = self
             .open
             .as_ref()
-            .is_some_and(|s| s.style_id == style_id && s.decoration == decoration);
+            .is_some_and(|s| s.style_id == style_id && s.decoration == style.decoration);
         if !continues {
             self.end_segment();
         }
         let segment = self.open.get_or_insert_with(|| DecorationSegment {
             style_id,
-            decoration,
+            decoration: style.decoration,
             x: g.x,
             right: f32::NEG_INFINITY,
             y: snap_baseline(g.y) + top,
@@ -383,9 +383,7 @@ pub(super) fn build_derived_text_from_shaped(
                 let cluster = g.cluster as usize;
                 decorations.push(
                     char_style_ids.get(u16_i).copied().unwrap_or(0),
-                    run_style_for_cluster(text, cluster)
-                        .unwrap_or(&text.default_style)
-                        .decoration,
+                    run_style_for_cluster(text, cluster).unwrap_or(&text.default_style),
                     run.font_size,
                     g,
                     bidx.is_none() && is_whitespace_at(&text.content, cluster),

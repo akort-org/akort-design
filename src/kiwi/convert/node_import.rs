@@ -29,7 +29,7 @@ use super::import_pass::ImportPurpose;
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
-use super::text::text_data_from_nc_with_styles;
+use super::text::{report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_unset_guid, matrix_from_kiwi, plugin_data_from_nc,
     read_akort_plugin, stroke_align_from_wire, stroke_cap_from_wire, stroke_join_from_wire,
@@ -313,6 +313,7 @@ pub(super) fn project_node_record_from_nc(
 
     let text =
         if matches!(kind, NodeKind::Text | NodeKind::TextPath) || nc.field("textData").is_some() {
+            report_decoration_paints(nc, &node_id, ctx);
             Some(text_data_from_nc_with_styles(
                 nc,
                 ctx.schema,

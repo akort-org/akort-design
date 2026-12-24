@@ -309,6 +309,8 @@ fn apply_resolved_style_to_node(
             }
             text.default_style.text_case = ts.text_case;
             text.default_style.decoration = ts.decoration;
+            text.default_style.decoration_look = ts.decoration_look;
+            text.default_style.leading_trim = ts.leading_trim;
             if !ts.opentype_features.is_empty() {
                 text.default_style.opentype_features = ts.opentype_features.clone();
             }

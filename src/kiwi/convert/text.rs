@@ -21,10 +21,13 @@ use super::paints::{
 use super::utf::{color_to_kiwi, utf8_offset_to_utf16};
 use super::variables::make_variable_alias_data;
 
+mod decoration;
 mod features;
 mod font_axes;
 mod run_styles;
 
+use decoration::read_decoration;
+pub(super) use decoration::{emit_decoration, report_decoration_paints};
 pub(super) use features::emit_ot_features;
 use features::features_over;
 pub(super) use font_axes::emit_font_axes;
@@ -253,6 +256,7 @@ fn text_style_from_nc_with_mode(
     if let Some(td) = nc.field("textDecoration").and_then(KiwiValue::as_str) {
         style.decoration = text_decoration_from_wire(Some(td));
     }
+    read_decoration(nc, &mut style);
     if let Some(paints) = nc.field("fillPaints").and_then(KiwiValue::as_array)
         && let Some(first) = paints.first()
     {
@@ -508,6 +512,7 @@ pub(super) fn build_text_data_kiwi(
         let text_features = &text.default_style.opentype_features;
         emit_ot_features(&mut text_fields, text_features, schema, |_| false)?;
         emit_font_axes(&mut text_fields, &text.default_style, None, false)?;
+        emit_decoration(&mut text_fields, &text.default_style, |_| false);
         let mut override_table = Vec::with_capacity(style_entries.len());
         for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();
@@ -536,6 +541,7 @@ pub(super) fn build_text_data_kiwi(
                     KiwiValue::enum_named(text_decoration_to_wire(style.decoration)),
                 );
             }
+            emit_decoration(&mut ov, style, |field| text_fields.contains_key(field));
             let span_paint =
                 text_color_paint(doc, Some(node), style.color, style.color_token.as_deref())?;
             let span_solid = solid_parts(span_paint.as_ref());
@@ -737,6 +743,9 @@ pub(super) fn export_node_text_and_derived(
             KiwiValue::enum_named(text_decoration_to_wire(text.default_style.decoration)),
         );
     }
+    emit_decoration(nc, &text.default_style, |field| {
+        raw_nc.is_some_and(|raw| raw.field(field).is_some())
+    });
     if text.paragraph_spacing != 0.0 {
         nc.insert(
             "paragraphSpacing".to_owned(),

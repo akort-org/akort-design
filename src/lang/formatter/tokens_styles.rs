@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{
-    CodeConnectEntry, CodeConnectLabel, FontSpec, LetterSpacing, LineHeight, ListStyle, NodeKind,
-    NodeRecord, NumberSemantic, SharedStyle, SharedStyleKind, TextAlign, TextAlignVertical,
-    TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VariableCollection, VariableDef,
-    VariableType, VariableValue, normalize_f32,
+    CodeConnectEntry, CodeConnectLabel, DecorationLength, DecorationStyle, FontSpec, LeadingTrim,
+    LetterSpacing, LineHeight, ListStyle, NodeKind, NodeRecord, NumberSemantic, SharedStyle,
+    SharedStyleKind, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData,
+    TextDecoration, TextStyle, VariableCollection, VariableDef, VariableType, VariableValue,
+    normalize_f32,
 };
 
 use super::attrs::{format_effect_directive, format_fill_directive, inline_solid_paint};
@@ -449,6 +450,31 @@ pub(super) fn format_text_style_attrs(
     }
     if ts.decoration != TextDecoration::None {
         let _ = write!(out, " decoration={}", fmt_text_decoration(ts.decoration));
+    }
+    let look = ts.decoration_look;
+    match look.style {
+        DecorationStyle::Solid => {}
+        DecorationStyle::Dotted => out.push_str(" decoration-style=dotted"),
+        DecorationStyle::Wavy => out.push_str(" decoration-style=wavy"),
+    }
+    for (key, length) in [
+        ("decoration-thickness", look.thickness),
+        ("underline-offset", look.offset),
+    ] {
+        let _ = match length {
+            None => Ok(()),
+            Some(DecorationLength::Pixels(v)) => write!(out, " {key}={}", fmt_f32(v)),
+            Some(DecorationLength::Percent(v)) => write!(out, " {key}={}%", fmt_f32(v)),
+        };
+    }
+    if let Some(color) = look.color {
+        let _ = write!(out, " decoration-color={}", format_color(color));
+    }
+    if let Some(skips) = look.skip_ink {
+        let _ = write!(out, " skip-ink={skips}");
+    }
+    if ts.leading_trim == LeadingTrim::CapHeight {
+        out.push_str(" leading-trim=cap-height");
     }
     if !ts.opentype_features.is_empty() {
         out.push_str(" opentype={");

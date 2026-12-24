@@ -10,8 +10,8 @@ use crate::ir::paint::{
     BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, StrokeAlign, StrokeCap, StrokeWeights,
 };
 use crate::ir::text::{
-    FontSpec, LetterSpacing, LineHeight, TextCase, TextData, TextDecoration, TextRun, TextStyle,
-    set_opentype_feature,
+    DecorationLook, FontSpec, LetterSpacing, LineHeight, TextCase, TextData, TextDecoration,
+    TextRun, TextStyle, set_opentype_feature,
 };
 use crate::scene::tree::{is_effect_style_key, is_fill_style_key, is_stroke_style_key};
 
@@ -117,6 +117,8 @@ pub struct TextRunOverride {
     pub text_case: Option<TextCase>,
     /// Underline or strikethrough.
     pub decoration: Option<TextDecoration>,
+    /// How the line looks.
+    pub decoration_look: Option<DecorationLook>,
     /// OpenType features to add to those of the whole text.
     pub opentype_features: BTreeMap<String, u32>,
 }
@@ -137,6 +139,9 @@ impl TextRunOverride {
         }
         if let Some(color) = &mut self.color {
             color.color.normalize();
+        }
+        if let Some(look) = &mut self.decoration_look {
+            look.normalize();
         }
     }
 
@@ -196,6 +201,8 @@ impl TextRunOverride {
             color_token,
             text_case: self.text_case.unwrap_or(base.text_case),
             decoration: self.decoration.unwrap_or(base.decoration),
+            decoration_look: self.decoration_look.unwrap_or(base.decoration_look),
+            leading_trim: base.leading_trim,
             opentype_features,
         }
     }

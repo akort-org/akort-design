@@ -766,6 +766,38 @@ fn authored_text_exports_upright_glyphs() {
     }
 }
 
+/// A hugging row follows the trimmed boxes, and the lines keep their place, thickness and color.
+#[test]
+fn trimmed_and_underlined_texts_look_the_same_from_a_fig_file() {
+    let ws = Workspace::single(
+        r##"design "Lines" version=1 {
+  artboard "Screen" id="screen" w=360 h=160 fill=#ffffff {
+    frame "Row" id="row" x=10 y=10 h=hug w=hug layout=row p=4 gap=8 fill=#eeeeee {
+      text "Hxg" id="trim" font="Inter" size=24 line-height=40 color=#000000 auto-resize=width-and-height leading-trim=cap-height
+      text "Hxg" id="whole" font="Inter" size=24 line-height=40 color=#000000 auto-resize=width-and-height
+    }
+    text "underlined" id="line" x=10 y=80 w=200 h=40 font="Inter" size=24 color=#000000 decoration=underline decoration-thickness=3 underline-offset=6 decoration-color=#ff0000
+  }
+}
+"##,
+    );
+    ws.assert_parity("doc.akdesign", "screen", &["Row", "Hxg", "underlined"]);
+    let boxes = ws.boxes("doc.akdesign");
+    let heights: Vec<_> = boxes["Hxg"].iter().map(|sides| sides[3]).collect();
+    // The capitals of Inter are 1490 of 2048 units high.
+    assert_eq!(heights, [17.0, 40.0]);
+    let image = ws.render("doc.akdesign", "screen", None);
+    let red = |y| {
+        let pixel = image
+            .pixels
+            .chunks_exact(4)
+            .nth(((y * image.width) + 60) as usize);
+        pixel.is_some_and(|px| px[0] > 200 && px[1] < 60 && px[2] < 60)
+    };
+    let rows: Vec<_> = (80..140).filter(|y| red(*y)).collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+}
+
 #[test]
 fn compact_relative_and_arc_paths_round_trip() {
     let ws = Workspace::single(

@@ -473,6 +473,8 @@ pub(crate) fn find_matching_text_style<'a>(
             && style.letter_spacing == candidate.letter_spacing
             && style.text_case == candidate.text_case
             && style.decoration == candidate.decoration
+            && style.decoration_look == candidate.decoration_look
+            && style.leading_trim == candidate.leading_trim
         {
             return Some((*key, *shared));
         }

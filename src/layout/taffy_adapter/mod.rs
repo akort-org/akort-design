@@ -806,6 +806,8 @@ fn baseline_default_text_style(raw_node: &NodeRecord, doc: &AkDesignDocument) ->
         expected.letter_spacing = ts.letter_spacing;
         expected.text_case = ts.text_case;
         expected.decoration = ts.decoration;
+        expected.decoration_look = ts.decoration_look;
+        expected.leading_trim = ts.leading_trim;
         if !ts.opentype_features.is_empty() {
             expected.opentype_features = ts.opentype_features.clone();
         }
@@ -841,6 +843,7 @@ fn text_style_layout_matches(a: &TextStyle, b: &TextStyle) -> bool {
         && line_height_matches(a.line_height, b.line_height)
         && letter_spacing_matches(a.letter_spacing, b.letter_spacing)
         && a.text_case == b.text_case
+        && a.leading_trim == b.leading_trim
         && a.opentype_features == b.opentype_features
 }
 

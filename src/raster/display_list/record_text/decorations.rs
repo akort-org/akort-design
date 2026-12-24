@@ -1,7 +1,10 @@
 use tiny_skia::{PathBuilder, Rect};
 
 use crate::error::DesignResult;
-use crate::ir::{ColorRgba, DecorationRect, TextDecoration};
+use crate::ir::{
+    ColorRgba, DecorationLook, DecorationRect, DecorationStyle, NodeRecord, TextDecoration,
+    TextStyle,
+};
 
 use super::super::PathData;
 use super::super::record_ctx::RecordContext;
@@ -35,26 +38,57 @@ pub(super) fn decoration_span(
 }
 
 /// Unclamped line top (y-down, relative to the baseline) and thickness in pixels.
-pub(crate) fn decoration_metrics(decoration: TextDecoration, font_size: f32) -> Option<(f32, f32)> {
-    let top = match decoration {
+///
+/// Measured where the style leaves both to Figma. An offset of its own counts like in CSS, from the baseline to the
+/// top of the line; no file has shown yet what Figma does with it.
+pub(crate) fn decoration_metrics(style: &TextStyle, font_size: f32) -> Option<(f32, f32)> {
+    let DecorationLook {
+        thickness, offset, ..
+    } = style.decoration_look;
+    let top = match style.decoration {
+        TextDecoration::Underline if offset.is_some() => offset?.in_pixels(font_size),
         TextDecoration::Underline => font_size * 0.198_87,
         TextDecoration::Strikethrough => font_size * -0.327_42,
         TextDecoration::None => return None,
     };
-    Some((top, font_size * 0.068_18))
+    let thickness = thickness.map(|length| length.in_pixels(font_size).max(0.0));
+    Some((top, thickness.unwrap_or(font_size * 0.068_18)))
 }
 
 pub(super) fn decoration_rect(
-    decoration: TextDecoration,
+    style: &TextStyle,
     font_size: f32,
     [x, baseline]: [f32; 2],
     span: f32,
 ) -> Option<Rect> {
-    let (top, thickness) = decoration_metrics(decoration, font_size)?;
+    let (top, thickness) = decoration_metrics(style, font_size)?;
     if span <= 0.0 {
         return None;
     }
     Rect::from_xywh(x, baseline + top, span, thickness.max(1.0))
+}
+
+/// Reports a line that is drawn straight and whole although its style asks for something else.
+pub(super) fn report_undrawn_line(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    style: &TextStyle,
+) -> DesignResult<()> {
+    let look = style.decoration_look;
+    let skips = look.skip_ink == Some(true) && style.decoration == TextDecoration::Underline;
+    if look.style == DecorationStyle::Solid && !skips {
+        return Ok(());
+    }
+    let message = format!(
+        "the line of this text is drawn solid and without gaps; it should be {:?}{}",
+        look.style,
+        if skips {
+            " with gaps around descenders"
+        } else {
+            ""
+        }
+    );
+    ctx.emit_diag("TextDecorationApproximated", node.id.as_str(), message)
 }
 
 /// Fills the rectangles a file stores, neither snapped nor clamped; overlaps of one color are painted once.
@@ -66,6 +100,8 @@ pub(super) fn record_stored_decorations(
     paint: &NodeTextPaint,
 ) -> DesignResult<()> {
     let node_id = draw.node.id.as_str();
+    let text = draw.node.text.as_ref();
+    let own_color = text.and_then(|text| text.default_style.decoration_look.color);
     let mut by_color: Vec<(Option<ColorRgba>, Vec<[f32; 4]>)> = Vec::new();
     for item in stored {
         let [x, y, w, h] = item.rect;
@@ -78,7 +114,7 @@ pub(super) fn record_stored_decorations(
             continue;
         }
         let color = match (item.style_id, color_at(styled, item.rect)) {
-            (0, _) => None,
+            (0, _) => own_color,
             (_, Some(color)) => color,
             (style_id, None) => {
                 let message = format!(
@@ -149,6 +185,25 @@ fn union_rects(mut rects: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::DecorationLength;
+
+    fn lined(decoration: TextDecoration) -> TextStyle {
+        TextStyle {
+            decoration,
+            ..TextStyle::default()
+        }
+    }
+
+    #[test]
+    fn a_line_takes_its_own_thickness_and_offset() {
+        let mut style = lined(TextDecoration::Underline);
+        style.decoration_look.thickness = Some(DecorationLength::Pixels(4.0));
+        style.decoration_look.offset = Some(DecorationLength::Percent(25.0));
+        assert_eq!(decoration_metrics(&style, 16.0), Some((4.0, 4.0)));
+        style.decoration = TextDecoration::Strikethrough;
+        let (top, thickness) = decoration_metrics(&style, 16.0).expect("line");
+        assert_eq!((top < 0.0, thickness), (true, 4.0));
+    }
 
     #[test]
     fn union_joins_only_overlapping_or_touching_rects_of_one_line() {
@@ -191,18 +246,23 @@ mod tests {
     #[test]
     fn decoration_metrics_match_figma_and_stay_unclamped() {
         let (top, thickness) =
-            decoration_metrics(TextDecoration::Underline, 16.0).expect("underline");
+            decoration_metrics(&lined(TextDecoration::Underline), 16.0).expect("underline");
         assert!((snap_baseline(17.0) + top - 20.18).abs() < 0.005);
         assert!((thickness - 1.09).abs() < 0.005);
 
         let (top, thickness) =
-            decoration_metrics(TextDecoration::Strikethrough, 10.0).expect("strikethrough");
+            decoration_metrics(&lined(TextDecoration::Strikethrough), 10.0).expect("strikethrough");
         assert!((top + 3.2742).abs() < 0.005);
         assert!((thickness - 0.6818).abs() < 0.005);
-        let rect = decoration_rect(TextDecoration::Strikethrough, 10.0, [0.0, 17.0], 5.0)
-            .expect("raster rect");
+        let rect = decoration_rect(
+            &lined(TextDecoration::Strikethrough),
+            10.0,
+            [0.0, 17.0],
+            5.0,
+        )
+        .expect("raster rect");
         assert!((rect.height() - 1.0).abs() < 1e-5, "raster keeps its clamp");
 
-        assert_eq!(decoration_metrics(TextDecoration::None, 16.0), None);
+        assert_eq!(decoration_metrics(&lined(TextDecoration::None), 16.0), None);
     }
 }

@@ -18,7 +18,7 @@ use super::component_props::export_component_props_and_overrides;
 use super::paints::{effect_to_kiwi, paint_to_kiwi, text_color_paint};
 use super::raw_match::{collection_matches_raw_nc, style_matches_raw_nc, variable_matches_raw_nc};
 use super::text::{
-    emit_font_axes, emit_ot_features, font_name_to_kiwi, letter_spacing_to_kiwi,
+    emit_decoration, emit_font_axes, emit_ot_features, font_name_to_kiwi, letter_spacing_to_kiwi,
     line_height_to_kiwi, text_case_to_wire, text_decoration_to_wire,
 };
 use super::utf::{
@@ -759,6 +759,9 @@ pub(super) fn emit_internal_canvas_resources(
                     KiwiValue::enum_named(text_decoration_to_wire(ts.decoration)),
                 );
             }
+            emit_decoration(&mut s_nc, ts, |field| {
+                raw.is_some_and(|raw| raw.field(field).is_some())
+            });
             emit_ot_features(&mut s_nc, &ts.opentype_features, schema, |field| {
                 raw.is_some_and(|raw| raw.field(field).is_some())
             })

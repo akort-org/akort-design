@@ -456,6 +456,8 @@ fn feed_text_style(h: &mut Sha256, style: &TextStyle) {
     feed_opt_str(h, style.color_token.as_deref());
     feed_str(h, &format!("{:?}", style.text_case));
     feed_str(h, &format!("{:?}", style.decoration));
+    feed_str(h, &format!("{:?}", style.decoration_look));
+    feed_str(h, &format!("{:?}", style.leading_trim));
     feed_u64(h, style.font_axes.len() as u64);
     for (tag, &value) in &style.font_axes {
         feed_str(h, tag);

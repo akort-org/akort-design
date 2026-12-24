@@ -137,6 +137,76 @@ pub enum TextDecoration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DecorationStyle {
+    #[default]
+    Solid,
+    Dotted,
+    Wavy,
+}
+
+/// A length of a decoration; a percentage is of the font size.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum DecorationLength {
+    Pixels(f32),
+    Percent(f32),
+}
+
+impl DecorationLength {
+    pub fn in_pixels(self, font_size: f32) -> f32 {
+        match self {
+            Self::Pixels(value) => value,
+            Self::Percent(value) => value / 100.0 * font_size,
+        }
+    }
+}
+
+/// How the line of a decorated text looks; `None` leaves the choice to Figma.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct DecorationLook {
+    pub style: DecorationStyle,
+    pub thickness: Option<DecorationLength>,
+    /// From the baseline down to an underline.
+    pub offset: Option<DecorationLength>,
+    /// The color of the letters without one.
+    pub color: Option<ColorRgba>,
+    /// Whether an underline leaves gaps around descenders; Figma draws none where the file says nothing.
+    pub skip_ink: Option<bool>,
+}
+
+impl DecorationLook {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn normalize(&mut self) {
+        for length in [&mut self.thickness, &mut self.offset] {
+            if let Some(DecorationLength::Pixels(v) | DecorationLength::Percent(v)) = length {
+                *v = normalize_f32(*v);
+            }
+        }
+        if let Some(color) = &mut self.color {
+            color.normalize();
+        }
+    }
+}
+
+/// Where the box of a text begins and ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum LeadingTrim {
+    /// With the first line and the last.
+    #[default]
+    None,
+    /// At the top of the capitals of the first line and at the baseline of the last.
+    CapHeight,
+}
+
+impl LeadingTrim {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ListStyle {
     #[default]
     None,
@@ -157,6 +227,10 @@ pub struct TextStyle {
     pub color_token: Option<String>,
     pub text_case: TextCase,
     pub decoration: TextDecoration,
+    #[serde(default, skip_serializing_if = "DecorationLook::is_default")]
+    pub decoration_look: DecorationLook,
+    #[serde(default, skip_serializing_if = "LeadingTrim::is_none")]
+    pub leading_trim: LeadingTrim,
     pub opentype_features: BTreeMap<String, u32>,
 }
 
@@ -172,6 +246,8 @@ impl Default for TextStyle {
             color_token: None,
             text_case: TextCase::Original,
             decoration: TextDecoration::None,
+            decoration_look: DecorationLook::default(),
+            leading_trim: LeadingTrim::None,
             opentype_features: BTreeMap::new(),
         }
     }
@@ -219,6 +295,7 @@ impl TextStyle {
         self.font_size = normalize_f32(self.font_size);
         self.line_height.normalize();
         self.letter_spacing.normalize();
+        self.decoration_look.normalize();
         if let Some(color) = &mut self.color {
             color.normalize();
         }

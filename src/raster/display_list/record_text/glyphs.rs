@@ -12,7 +12,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData,
     DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
-    ResolvedView, ShapedGlyphRun, TextDecoration, WireGuid,
+    ResolvedView, ShapedGlyphRun, WireGuid,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
@@ -23,7 +23,8 @@ use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
 use super::super::record_ctx::{CachedGlyphBlob, RecordContext};
 use super::super::{PaintCmd, PathData, PathId};
 use super::decorations::{
-    StyledGlyph, decoration_rect, decoration_span, record_stored_decorations, snap_baseline,
+    StyledGlyph, decoration_rect, decoration_span, record_stored_decorations, report_undrawn_line,
+    snap_baseline,
 };
 use super::{
     NodeTextPaint, TextDraw, content_differs_from_source, preserved_text_matches_baseline,
@@ -520,7 +521,9 @@ pub(super) fn record_preserved_glyphs(
         if needs_styled_glyphs && run_style.is_some() {
             styled_glyphs.push(StyledGlyph {
                 position: [px, py],
-                color: run_color,
+                color: run_style
+                    .and_then(|style| style.decoration_look.color)
+                    .or(run_color),
             });
         }
 
@@ -589,18 +592,19 @@ pub(super) fn record_preserved_glyphs(
             && snap_baselines
             && (draw.outline.is_some() || !matches!(paint, NodeTextPaint::Hidden))
         {
-            let deco = run_style
-                .or(default_style)
-                .map_or(TextDecoration::None, |s| s.decoration);
             let next = glyphs.get(idx + 1).and_then(|ng| {
                 let nx = ng.position_x.filter(|v| v.is_finite())?;
                 let ny = ng.position_y.filter(|v| v.is_finite())?;
                 Some([nx, ny])
             });
             let span = decoration_span([px, py], next, bounds[2] * font_size);
-            if let Some(rect) = decoration_rect(deco, font_size, [px, glyph_y], span) {
+            if let Some(style) = run_style.or(default_style)
+                && let Some(rect) = decoration_rect(style, font_size, [px, glyph_y], span)
+            {
+                report_undrawn_line(ctx, node, style)?;
                 let deco_path = push_rect_path(ctx, rect)?;
-                push_node_space_path(ctx, draw, deco_path, run_color, &paint)?;
+                let color = style.decoration_look.color.or(run_color);
+                push_node_space_path(ctx, draw, deco_path, color, &paint)?;
                 computed_decoration = true;
             }
         }

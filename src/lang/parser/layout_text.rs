@@ -1,8 +1,9 @@
 use crate::error::DesignResult;
 use crate::ir::{
-    Align, AutoLayout, GridPlacement, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle,
-    NodeKind, NodeRecord, Padding, SizingMode, TextAlign, TextAlignVertical, TextAutoResize,
-    TextCase, TextData, TextDecoration, TextRun, TextStyle, set_font_axis, set_opentype_feature,
+    Align, AutoLayout, DecorationLength, DecorationStyle, GridPlacement, Justify, LayoutMode,
+    LeadingTrim, LetterSpacing, LineHeight, ListStyle, NodeKind, NodeRecord, Padding, SizingMode,
+    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun,
+    TextStyle, set_font_axis, set_opentype_feature,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -489,6 +490,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_decoration_length(&mut self, what: &str) -> DesignResult<DecorationLength> {
+        let value = self.expect_f32(what)?;
+        if self.peek().kind == TokenKind::Percent {
+            self.advance();
+            Ok(DecorationLength::Percent(value))
+        } else {
+            Ok(DecorationLength::Pixels(value))
+        }
+    }
+
     pub(super) fn apply_text_style_attr(
         &mut self,
         ts: &mut TextStyle,
@@ -575,6 +586,41 @@ impl<'a> Parser<'a> {
                             format!("unknown text decoration `{s}`"),
                             None,
                         ));
+                    }
+                };
+            }
+            "decoration-style" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("decoration style")?;
+                ts.decoration_look.style = match s.as_str() {
+                    "solid" => DecorationStyle::Solid,
+                    "dotted" => DecorationStyle::Dotted,
+                    "wavy" => DecorationStyle::Wavy,
+                    _ => {
+                        let hint = Some("expected solid, dotted or wavy");
+                        let message = format!("unknown decoration style `{s}`");
+                        return Err(self.error_at(&tok, message, hint));
+                    }
+                };
+            }
+            "decoration-thickness" => {
+                ts.decoration_look.thickness = Some(self.parse_decoration_length(key)?);
+            }
+            "underline-offset" => {
+                ts.decoration_look.offset = Some(self.parse_decoration_length(key)?);
+            }
+            "decoration-color" => ts.decoration_look.color = Some(self.expect_color()?),
+            "skip-ink" => ts.decoration_look.skip_ink = Some(self.expect_bool("skip-ink")?),
+            "leading-trim" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("leading trim")?;
+                ts.leading_trim = match s.as_str() {
+                    "none" => LeadingTrim::None,
+                    "cap-height" => LeadingTrim::CapHeight,
+                    _ => {
+                        let hint = Some("expected none or cap-height");
+                        let message = format!("unknown leading trim `{s}`");
+                        return Err(self.error_at(&tok, message, hint));
                     }
                 };
             }

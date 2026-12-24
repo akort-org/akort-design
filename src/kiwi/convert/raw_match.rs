@@ -520,9 +520,11 @@ pub(super) fn canonicalize_node_for_raw_match(
 fn strip_text_colors_for_shaping(mut td: TextData) -> TextData {
     td.default_style.color = None;
     td.default_style.color_token = None;
+    td.default_style.decoration_look.color = None;
     for run in &mut td.runs {
         run.style.color = None;
         run.style.color_token = None;
+        run.style.decoration_look.color = None;
     }
     td.normalize();
     td

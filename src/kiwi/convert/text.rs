@@ -424,6 +424,7 @@ pub(super) fn text_lines(content: &str, list_style: ListStyle) -> KiwiValue {
     KiwiValue::Array((0..content.split('\n').count()).map(line).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_text_data_kiwi(
     doc: &AkDesignDocument,
     node: &NodeRecord,

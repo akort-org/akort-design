@@ -2,22 +2,23 @@
 
 use wgpu::BindingResource::TextureView as View;
 
-use super::super::device::PooledTexture;
+use super::super::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use super::super::pack::blend_mode_id;
 use super::super::pipelines::{
-    COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, depth_stencil, texture_type,
-    uniform_type,
+    COLOR_FORMAT, COVERAGE_FORMAT, ClipPair, MSAA_SAMPLES, Program, Target, bind_group_layout,
+    depth_stencil, texture_type, uniform_type,
 };
 use super::super::replay_state::{FrameArea, GpuReplaySession};
 use super::super::shaders::LAYER_WGSL;
-use super::passes::{Region, bind_group, covers_cost, upload_uniform, view_of};
+use super::passes::{Region, begin_cleared_pass, bind_group, covers_cost, upload_uniform, view_of};
 use crate::error::DesignResult;
-use crate::ir::BlendMode;
+use crate::ir::{BlendMode, MaskKind};
 use crate::raster::exact::store;
 
 const UNIFORM_BYTES: usize = 40;
 const FLAG_AVERAGED: u32 = 1;
 const FLAG_BLANK_BELOW: u32 = 2;
+const FLAG_LUMINANCE: u32 = 4;
 
 #[derive(Debug)]
 pub struct LayerPipelines {
@@ -26,6 +27,8 @@ pub struct LayerPipelines {
     blend: ClipPair<wgpu::RenderPipeline>,
     fade: ClipPair<wgpu::RenderPipeline>,
     over_glass: ClipPair<wgpu::RenderPipeline>,
+    masked: ClipPair<wgpu::RenderPipeline>,
+    mask: wgpu::RenderPipeline,
 }
 
 impl LayerPipelines {
@@ -52,19 +55,24 @@ impl LayerPipelines {
                 program.pipeline(device, entry, entry, target)
             })
         };
-        let [seed, blend, fade, over_glass] = [
+        let [seed, blend, fade, over_glass, masked] = [
             "fs_layer_seed",
             "fs_layer_blend",
             "fs_layer_fade",
             "fs_layer_over_glass",
+            "fs_layer_masked",
         ]
         .map(cover);
+        let target = Target::msaa(COVERAGE_FORMAT);
+        let mask = program.pipeline(device, "fs_layer_mask", "fs_layer_mask", target);
         Self {
             layout,
             seed,
             blend,
             fade,
             over_glass,
+            masked,
+            mask,
         }
     }
 }
@@ -80,9 +88,11 @@ pub(super) struct LayerPixels {
 struct LayerCover<'t> {
     layer: &'t wgpu::TextureView,
     averaged: bool,
+    luminance: bool,
     corner: [i32; 2],
     below: Option<&'t wgpu::TextureView>,
-    glass: Option<&'t LayerPixels>,
+    /// Background blurs or a mask.
+    extra: Option<&'t LayerPixels>,
     opacity: f32,
     blend_mode: BlendMode,
 }
@@ -90,14 +100,15 @@ struct LayerCover<'t> {
 impl LayerCover<'_> {
     fn bind(&self, session: &mut GpuReplaySession<'_>) -> DesignResult<wgpu::BindGroup> {
         let flag = |set: bool, flag: u32| if set { flag } else { 0 };
-        let flags =
-            flag(self.averaged, FLAG_AVERAGED) | flag(self.below.is_none(), FLAG_BLANK_BELOW);
-        let (glass_corner, glass_size) = self.glass.map_or(([0; 2], [0; 2]), |glass| {
-            (glass.region.origin(), glass.region.size())
+        let flags = flag(self.averaged, FLAG_AVERAGED)
+            | flag(self.below.is_none(), FLAG_BLANK_BELOW)
+            | flag(self.luminance, FLAG_LUMINANCE);
+        let (extra_corner, extra_size) = self.extra.map_or(([0; 2], [0; 2]), |extra| {
+            (extra.region.origin(), extra.region.size())
         });
         let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
-            let size = glass_size.map(|side| side as i32);
-            for value in [self.corner, glass_corner, size].into_iter().flatten() {
+            let size = extra_size.map(|side| side as i32);
+            for value in [self.corner, extra_corner, size].into_iter().flatten() {
                 out.write_i32(value)?;
             }
             out.write_u32(blend_mode_id(self.blend_mode))?;
@@ -106,7 +117,7 @@ impl LayerCover<'_> {
             out.write_u32(u32::from(store(self.opacity)))
         })?;
         let (pipes, dummies) = (session.pipes, &session.pipes.dummies);
-        let glass = self.glass.map(|glass| view_of(&glass.texture));
+        let extra = self.extra.map(|extra| view_of(&extra.texture));
         let [samples, average] = if self.averaged {
             [&dummies.dummy_msaa_4x_rgba, self.layer]
         } else {
@@ -117,7 +128,7 @@ impl LayerCover<'_> {
             View(samples),
             View(average),
             View(self.below.unwrap_or(&dummies.dummy_msaa_4x_rgba)),
-            View(glass.as_ref().unwrap_or(&dummies.dummy_msaa_4x_rgba)),
+            View(extra.as_ref().unwrap_or(&dummies.dummy_msaa_4x_rgba)),
         ];
         Ok(bind_group(session, &pipes.layer.layout, &inputs))
     }
@@ -134,15 +145,54 @@ pub(super) fn seed_frame(
     let seed = LayerCover {
         layer: parent,
         averaged: false,
+        luminance: false,
         corner: corner.map(|texel| -texel),
         below: None,
-        glass: None,
+        extra: None,
         opacity: 1.0,
         blend_mode: BlendMode::Normal,
     };
     let inputs = seed.bind(session)?;
     let pipeline = &session.pipes.layer.seed.unclipped;
     draw(session, FrameArea::full(size), pipeline, &inputs)
+}
+
+/// Reduces a closed mask source to the mask value of every sample.
+pub(super) fn extract_mask(
+    session: &mut GpuReplaySession<'_>,
+    source: LayerPixels,
+    kind: MaskKind,
+) -> DesignResult<LayerPixels> {
+    let region = source.region;
+    let [width, height] = region.size();
+    session.charge(covers_cost(1, 1, [width, height]))?;
+    let extract = LayerCover {
+        layer: &view_of(&source.texture),
+        averaged: false,
+        luminance: kind == MaskKind::Luminance,
+        corner: [0; 2],
+        below: None,
+        extra: None,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+    };
+    let inputs = extract.bind(session)?;
+    let texture = session.acquire_texture(TextureKey {
+        width,
+        height,
+        format: PoolTextureFormat::R8Unorm,
+        sample_count: MSAA_SAMPLES,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    })?;
+    let pipeline = &session.pipes.layer.mask;
+    let target = view_of(&texture);
+    let clear = wgpu::Color::TRANSPARENT;
+    let mut pass = begin_cleared_pass(&mut session.encoder, &target, clear);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &inputs, &[]);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    Ok(LayerPixels { texture, region })
 }
 
 /// How a closed layer meets the frame below it.
@@ -154,6 +204,8 @@ pub(super) enum LayerBlend<'g> {
     Seeded,
     /// S6p of a layer over the background blurs of the frame below.
     OverGlass(&'g LayerPixels),
+    /// Scaled by a mask of the same pixels, and then S2.
+    Masked(&'g LayerPixels),
 }
 
 /// Draws a closed layer into the current frame, under the active clips.
@@ -168,10 +220,11 @@ pub(super) fn draw_layer(
         return Ok(());
     };
     let pipes = &session.pipes.layer;
-    let (pipelines, glass, blend_mode, loads) = match blend {
+    let (pipelines, extra, blend_mode, loads) = match blend {
         LayerBlend::Isolated(mode) => (&pipes.blend, None, mode, 2),
         LayerBlend::Seeded => (&pipes.fade, None, BlendMode::Normal, 2),
         LayerBlend::OverGlass(glass) => (&pipes.over_glass, Some(glass), BlendMode::Normal, 3),
+        LayerBlend::Masked(mask) => (&pipes.masked, Some(mask), BlendMode::Normal, 3),
     };
     session.charge(covers_cost(1, loads, visible.size()))?;
     let below = session.backdrop_unless_blank(visible)?;
@@ -179,9 +232,10 @@ pub(super) fn draw_layer(
     let cover = LayerCover {
         layer: &view_of(texture),
         averaged: texture.key().sample_count == 1,
+        luminance: false,
         corner: region.origin(),
         below: below.as_ref(),
-        glass,
+        extra,
         opacity,
         blend_mode,
     };

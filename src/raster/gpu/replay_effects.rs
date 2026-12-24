@@ -18,16 +18,15 @@ pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
 use blur::{add_blurred_delta, blur_seen};
 pub(super) use canvas::CanvasPipelines;
 use canvas::{canvas_area, canvas_behind};
-use composite::{composite_image, lerp_into_path, overwrite_region};
+use composite::{lerp_into_path, overwrite_region};
 pub(super) use layers::LayerPipelines;
-use layers::{LayerBlend, LayerPixels, draw_layer, seed_frame};
+use layers::{LayerBlend, LayerPixels, draw_layer, extract_mask, seed_frame};
 pub(super) use passes::Region;
-use passes::{composite_pass, copy_region, layer_region, needed_region, region_uniform, view_of};
+use passes::{copy_region, layer_region, needed_region, view_of};
 pub use shadows::{draw_drop_shadow, draw_inner_shadow};
 pub(super) use tent::TentPipelines;
 
-use super::device::{PoolTextureFormat, PooledTexture};
-use super::pack::{COMPOSITE_MODE_MASK_APPLY, COMPOSITE_MODE_MASK_EXTRACT, CompositeUniform};
+use super::device::PoolTextureFormat;
 use super::replay::path_data;
 use super::replay_draw::{DrawState, source_canvas_bounds};
 use super::replay_state::{FrameArea, GpuReplaySession, TargetFrame, internal};
@@ -36,9 +35,6 @@ use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
 use crate::raster::effects::clamp_effect_sigma;
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
-
-/// Flag of `fs_mask_extract`.
-const EXTRACT_LUMINANCE: u32 = 1;
 
 const RGBA8: PoolTextureFormat = PoolTextureFormat::Rgba8Unorm;
 
@@ -59,9 +55,9 @@ enum Layer {
     MaskSource(MaskKind),
     /// Vector mask, already the parent's innermost clip but still waiting for `BeginMaskContent`.
     VectorMask,
-    /// Masked content; without `coverage` the parent's innermost clip is the mask.
+    /// Masked content; without `mask` the parent's innermost clip is the mask.
     MaskContent {
-        coverage: Option<PooledTexture>,
+        mask: Option<LayerPixels>,
     },
 }
 
@@ -399,40 +395,19 @@ pub fn begin_mask_content(
     layers: &mut LayerStack,
 ) -> DesignResult<()> {
     let command = "BeginMaskContent";
-    let coverage = match layers.close(session, command)? {
+    let mask = match layers.close(session, command)? {
         Layer::VectorMask => None,
         Layer::MaskSource(kind) => {
-            let (coverage, region) = extract_mask(session, kind)?;
+            let source = pop_layer_samples(session)?;
+            let mask = extract_mask(session, source, kind)?;
             let whole = session.current_frame()?.whole;
-            push_cropped_frame(session, region, whole)?;
-            Some(coverage)
+            push_cropped_frame(session, mask.region, whole)?;
+            Some(mask)
         }
         _ => return Err(unbalanced(command)),
     };
-    layers.open.push(Layer::MaskContent { coverage });
+    layers.open.push(Layer::MaskContent { mask });
     Ok(())
-}
-
-/// Closes the mask source frame and reduces it to `R8Unorm` coverage of the returned region.
-fn extract_mask(
-    session: &mut GpuReplaySession<'_>,
-    kind: MaskKind,
-) -> DesignResult<(PooledTexture, Region)> {
-    let LayerPixels {
-        texture: source,
-        region,
-    } = pop_layer_average(session)?;
-    let (pipeline, size) = (&session.pipes.mask_extract_r8_1x, region.size());
-    let luminance = kind == MaskKind::Luminance;
-    let uniform = CompositeUniform {
-        flags: if luminance { EXTRACT_LUMINANCE } else { 0 },
-        ..region_uniform(COMPOSITE_MODE_MASK_EXTRACT, [0; 2], size, size)
-    };
-    let view = view_of(&source);
-    let format = PoolTextureFormat::R8Unorm;
-    let textures = [Some(&view), None, None];
-    let coverage = composite_pass(session, pipeline, format, size, uniform, textures)?;
-    Ok((coverage, region))
 }
 
 /// Composites the masked content into the parent, under the parent's clips.
@@ -442,26 +417,16 @@ pub fn pop_mask_group(
     layers: &mut LayerStack,
 ) -> DesignResult<()> {
     let command = "PopMaskGroup";
-    let Layer::MaskContent { coverage } = layers.close(session, command)? else {
+    let Layer::MaskContent { mask } = layers.close(session, command)? else {
         return Err(unbalanced(command));
     };
-    let Some(coverage) = coverage else {
-        let content = pop_layer_samples(session)?;
-        let blend = LayerBlend::Isolated(BlendMode::Normal);
-        draw_layer(session, &content, 1.0, blend)?;
-        return draw.pop_clip(session);
-    };
-    let LayerPixels {
-        texture: content,
-        region,
-    } = pop_layer_average(session)?;
-    let (origin, size) = (region.origin(), region.size());
-    let pipeline = &session.pipes.mask_apply_1x;
-    let uniform = region_uniform(COMPOSITE_MODE_MASK_APPLY, [0; 2], size, size);
-    let (content_view, coverage_view) = (view_of(&content), view_of(&coverage));
-    let textures = [Some(&content_view), Some(&coverage_view), None];
-    let masked = composite_pass(session, pipeline, RGBA8, size, uniform, textures)?;
-    composite_image(session, &masked, origin, 1.0, BlendMode::Normal)
+    let content = pop_layer_samples(session)?;
+    if let Some(mask) = mask {
+        return draw_layer(session, &content, 1.0, LayerBlend::Masked(&mask));
+    }
+    let blend = LayerBlend::Isolated(BlendMode::Normal);
+    draw_layer(session, &content, 1.0, blend)?;
+    draw.pop_clip(session)
 }
 
 /// Pixels a background blur reads if nothing is cropped, which is the box of its path, and its sigma; `None` when it changes nothing.

@@ -1,6 +1,6 @@
 //! Layers, groups and masks sample by sample: S6p for pass-through groups, S7 and S2m for isolated layers, all of it under clips that cross their edges.
 
-use akort_design::ir::{BlendMode, Transform2D};
+use akort_design::ir::{BlendMode, MaskKind, Transform2D};
 use akort_design::raster::display_list::{DisplayListBuilder, PaintCmd, PathFillRule, PathId};
 use akort_design::raster::exact::{blend, fade_seeded, over, store};
 use tiny_skia::PathBuilder;
@@ -49,6 +49,9 @@ enum Node {
     Clip(Corners, Vec<Node>),
     Group(f32, Vec<Node>),
     Layer(f32, BlendMode, Vec<Node>),
+    /// Its source and its content.
+    AlphaMask(Vec<Node>, Vec<Node>),
+    VectorMask(Corners, Vec<Node>),
 }
 
 fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
@@ -76,6 +79,24 @@ fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
                     roi_scene_bounds: None,
                 };
                 (group, inner, PaintCmd::PopPassThroughLayer)
+            }
+            Node::AlphaMask(source, inner) => {
+                let mask = PaintCmd::PushMaskGroup {
+                    kind: MaskKind::Alpha,
+                    vector_mask: None,
+                };
+                b.push_cmd(mask).unwrap();
+                record(b, source);
+                (PaintCmd::BeginMaskContent, inner, PaintCmd::PopMaskGroup)
+            }
+            Node::VectorMask(corners, inner) => {
+                let path = triangle(b, *corners);
+                let mask = PaintCmd::PushMaskGroup {
+                    kind: MaskKind::Vector,
+                    vector_mask: Some((path, RULE, Transform2D::identity())),
+                };
+                b.push_cmd(mask).unwrap();
+                (PaintCmd::BeginMaskContent, inner, PaintCmd::PopMaskGroup)
             }
             Node::Layer(opacity, blend_mode, inner) => {
                 let layer = PaintCmd::PushIsolatedLayer {
@@ -107,7 +128,15 @@ fn shown(nodes: &[Node], below: [u8; 4], at: [u32; 2]) -> [u8; 4] {
     nodes.iter().fold(below, |below, node| match node {
         Node::Fill(corners, ink) if holds(*corners, at) => over(ink_of(*ink), below),
         Node::Clip(corners, inner) if holds(*corners, at) => shown(inner, below, at),
-        Node::Fill(..) | Node::Clip(..) => below,
+        Node::VectorMask(corners, inner) if holds(*corners, at) => {
+            over(shown(inner, [0; 4], at), below)
+        }
+        Node::Fill(..) | Node::Clip(..) | Node::VectorMask(..) => below,
+        Node::AlphaMask(source, inner) => {
+            let mask = u32::from(shown(source, [0; 4], at)[3]);
+            let masked = |byte| ((u32::from(byte) * mask + 255) >> 8) as u8;
+            over(shown(inner, [0; 4], at).map(masked), below)
+        }
         Node::Group(opacity, inner) => fade_seeded(shown(inner, below, at), below, store(*opacity)),
         Node::Layer(opacity, mode, inner) => {
             blend(*mode, faded(shown(inner, [0; 4], at), *opacity), below)
@@ -176,6 +205,26 @@ fn every_sample_of_a_layer_meets_its_own_backdrop() {
         let layer = || Node::Layer(0.6, mode, inner());
         scenes.push(("layer", vec![below(), layer()]));
         scenes.push(("clipped layer", vec![below(), window(vec![layer()])]));
+    }
+    assert_scenes(&mut gpu, scenes);
+}
+
+#[test]
+fn every_sample_of_a_mask_meets_its_own_content() {
+    let Some(mut gpu) = Gpu::open("every_sample_of_a_mask_meets_its_own_content") else {
+        return;
+    };
+    let below = || Node::Fill(LARGE, GREEN);
+    let inner = || vec![Node::Fill(STEEP, RED), Node::Fill(FLAT, BLUE)];
+    let mut scenes = vec![(
+        "vector mask",
+        vec![below(), Node::VectorMask(WINDOW, inner())],
+    )];
+    for (what, ink) in [("hard mask", BLUE), ("soft mask", RED)] {
+        let mask = || Node::AlphaMask(vec![Node::Fill(WINDOW, ink)], inner());
+        scenes.push((what, vec![below(), mask()]));
+        scenes.push((what, vec![below(), Node::Group(0.37, vec![mask()])]));
+        scenes.push((what, vec![below(), Node::Clip(LARGE, vec![mask()])]));
     }
     assert_scenes(&mut gpu, scenes);
 }

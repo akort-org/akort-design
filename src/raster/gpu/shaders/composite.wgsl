@@ -15,8 +15,6 @@ struct CompositeUniform {
 @group(1) @binding(2) var tex_c_msaa: texture_multisampled_2d<f32>;
 @group(1) @binding(3) var tex_sampler: sampler;
 
-// fs_mask_extract flag bit in u.modes.z.
-const MASK_LUMINANCE: u32 = 1u;
 // fs_boolean_combine operators in u.modes.z.
 const BOOLEAN_UNION: u32 = 0u;
 const BOOLEAN_INTERSECT: u32 = 1u;
@@ -86,12 +84,6 @@ fn msaa_average(at: vec2<i32>) -> vec4<u32> {
         + to_bytes(textureLoad(tex_c_msaa, at, 3)));
 }
 
-// surface.rs lerp_premul_pixel; its alpha ~= 1 shortcut rounds to the same bytes.
-fn lerp_premul(d: vec4<u32>, s: vec4<u32>, t: f32) -> vec4<f32> {
-    let mixed = unfused(vec4<f32>(d) * (1.0 - t)) + unfused(vec4<f32>(s) * t);
-    return clamp(round_half_away(mixed), vec4<f32>(0.0), vec4<f32>(255.0)) / 255.0;
-}
-
 // tex_a: blurred backdrop region; tex_c_msaa: original backdrop in target pixels, returned as is outside the region.
 @fragment
 fn fs_bg_blur_lerp_msaa(
@@ -103,7 +95,8 @@ fn fs_bg_blur_lerp_msaa(
     if !in_region(at) {
         return from_bytes(backdrop);
     }
-    return lerp_premul(backdrop, to_bytes(textureLoad(tex_a, at, 0)), opacity());
+    let blurred = to_bytes(textureLoad(tex_a, at, 0));
+    return from_bytes(fade_seeded(blurred, backdrop, store(vec4<f32>(opacity())).x));
 }
 
 // tex_a: pixels to write to every sample; tex_b: the other version of the same region. Where both agree, nothing was
@@ -127,39 +120,6 @@ fn fs_layer_over(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let at = target_texel(pos);
     let layer = to_bytes(textureLoad(tex_a, at, 0));
     return from_bytes(over(layer, to_bytes(textureLoad(tex_b, at, 0))));
-}
-
-// tex_a: mask source. Luminance keeps tiny-skia's f32 order because ceil() exposes its last-bit rounding.
-@fragment
-fn fs_mask_extract(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = to_bytes(textureLoad(tex_a, target_texel(pos), 0));
-    if (u.modes.z & MASK_LUMINANCE) == 0u {
-        return coverage(p.a);
-    }
-    if p.a == 0u {
-        return coverage(0u);
-    }
-    let premultiplied = units(p);
-    let a = premultiplied.a;
-    let straight = vec4<f32>(
-        div_exact(premultiplied.r, a),
-        div_exact(premultiplied.g, a),
-        div_exact(premultiplied.b, a),
-        0.0,
-    );
-    let weighted = unfused(straight * vec4<f32>(0.2126, 0.7152, 0.0722, 0.0));
-    let luma = (weighted.r + weighted.g) + weighted.b;
-    return coverage(u32(ceil(clamp((luma * a) * 255.0, 0.0, 255.0))));
-}
-
-// tex_a: content; tex_b: R8 mask; (c * m + 255) >> 8 is tiny-skia's lowp DestinationIn, used by apply_mask.
-@fragment
-fn fs_mask_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = target_texel(pos);
-    let content = to_bytes(textureLoad(tex_a, at, 0));
-    let mask = to_bytes(textureLoad(tex_b, at, 0)).r;
-    let masked = (content * mask + vec4<u32>(255u)) >> vec4<u32>(8u);
-    return from_bytes(masked);
 }
 
 // tex_a: accumulated R8 coverage; tex_b: next operand's R8 coverage.

@@ -239,8 +239,6 @@ pub struct GpuPipelines {
     /// Writes 1x pixels to the samples of the texels that a blurred pass-through layer changed.
     pub overwrite_changed_4x: ClipPair<wgpu::RenderPipeline>,
     pub layer_over_1x: wgpu::RenderPipeline,
-    pub mask_extract_r8_1x: wgpu::RenderPipeline,
-    pub mask_apply_1x: wgpu::RenderPipeline,
     pub boolean_combine_r8_1x: wgpu::RenderPipeline,
     pub shadow_tint_knockout_1x: wgpu::RenderPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
@@ -525,12 +523,6 @@ impl GpuPipelines {
                 &ignore_stencil,
             ),
             layer_over_1x: composite_1x("layer_over_1x", "fs_layer_over", COLOR_FORMAT),
-            mask_extract_r8_1x: composite_1x(
-                "mask_extract_r8_1x",
-                "fs_mask_extract",
-                COVERAGE_FORMAT,
-            ),
-            mask_apply_1x: composite_1x("mask_apply_1x", "fs_mask_apply", COLOR_FORMAT),
             boolean_combine_r8_1x: composite_1x(
                 "boolean_combine_r8_1x",
                 "fs_boolean_combine",

@@ -215,12 +215,60 @@ impl CpuTinySkiaBackend<'_> {
             let diagnostic = reduction.diagnostic(&asset_hash, Some(paint.node_id));
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
-        let variant = ImageVariant {
-            asset_hash,
-            level: space.level,
-            filters: paint.filters.and_then(FilterKey::new),
+        let filters = paint.filters.and_then(FilterKey::new);
+        let stored = self.stored_level(&asset_hash, &levels, &space, paint.node_id)?;
+        let variant = match stored {
+            Some(thumbnail) => ImageVariant {
+                filters,
+                ..ImageVariant::full(&thumbnail)
+            },
+            None => ImageVariant {
+                asset_hash,
+                level: space.level,
+                filters,
+            },
         };
         Ok(Some(PlacedImage { variant, space }))
+    }
+
+    /// The thumbnail that a file stores, if it is the level that `space` reads.
+    ///
+    /// Figma's smallest level is this thumbnail, and one of a JPEG was compressed again. A file without
+    /// one was not saved by Figma, so its levels are only halved.
+    fn stored_level(
+        &mut self,
+        asset_hash: &str,
+        levels: &ImageLevels,
+        space: &ImageSpace,
+        node_id: &str,
+    ) -> DesignResult<Option<String>> {
+        if space.level == 0 || space.level != levels.last() {
+            return Ok(None);
+        }
+        let assets = self.assets;
+        let Some(thumbnail) = assets.thumbnail_of(asset_hash) else {
+            return Ok(None);
+        };
+        let (reason, extra) = match self.image_source(thumbnail, node_id)? {
+            Ok(source) if source.levels.size(0) == space.size => {
+                return Ok(Some(thumbnail.to_owned()));
+            }
+            Ok(source) => (format!("it has {:?} texels", source.levels.size(0)), None),
+            Err(diagnostic) => (diagnostic.message.clone(), Some(diagnostic)),
+        };
+        let message = format!(
+            "image asset `{asset_hash}` is halved to {:?} instead of drawn from its stored thumbnail `{thumbnail}`: {reason}",
+            space.size
+        );
+        let unused = CapabilityDiagnostic {
+            code: "ImageThumbnailUnused".to_owned(),
+            node_id: Some(node_id.to_owned()),
+            message,
+        };
+        for diagnostic in extra.into_iter().chain([unused]) {
+            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+        }
+        Ok(None)
     }
 
     /// The image of a paint, or else its stored thumbnail, which is reported; never for tiles, which are sized in texels of the image.

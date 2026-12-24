@@ -166,6 +166,27 @@ fn a_thumbnail_is_drawn_only_when_its_image_is_unusable_and_then_reported() {
 }
 
 #[test]
+fn the_smallest_level_is_the_stored_thumbnail() {
+    const UNUSED: &str = "ImageThumbnailUnused";
+    let fill = image_paint(ImageScaleMode::Fill, false);
+    let stored = |size| Some((solid(size, BLUE), Served::InMemory));
+    // Of an image of 1040 texels there are levels of 520 and 260.
+    for (name, thumbnail, node, color, codes) in [
+        ("smallest", stored(260), 4, BLUE, vec![]),
+        ("the one before", stored(260), 400, RED, vec![]),
+        ("another size", stored(130), 4, RED, vec![UNUSED]),
+        ("not stored", None, 4, RED, vec![MISSING, UNUSED]),
+    ] {
+        let mut assets = pair(thumbnail);
+        assets.image.as_mut().unwrap().bytes = solid(1040, RED);
+        let (out, _, diagnostics) = draw(&assets, &fill, (node, 1)).unwrap();
+        assert_eq!(out.data()[..4], color, "{name}");
+        let found: Vec<_> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(found, codes, "{name}");
+    }
+}
+
+#[test]
 fn an_image_over_a_limit_gives_way_to_its_thumbnail_or_fails() {
     let mut bytes = small_jpeg();
     bytes.resize(MAX_IMAGE_ENCODED_BYTES + 1, 0);

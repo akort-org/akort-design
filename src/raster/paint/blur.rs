@@ -62,6 +62,85 @@ pub fn gaussian_blur_alpha(
     blur_plane::<1>(alpha, w, h, sigma, budget, auto_workers)
 }
 
+/// Blurs a premultiplied canvas of which parts are cut off, and divides it by its equally blurred `coverage`; without one its alpha says the same.
+///
+/// What lies beyond the edges weighs nothing.
+pub fn blur_covered_pixmap(
+    pixmap: &mut Pixmap,
+    coverage: Option<&[u8]>,
+    sigma: f32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<()> {
+    let size = [pixmap.width() as usize, pixmap.height() as usize];
+    let kernel = build_gaussian_kernel(sigma);
+    let (sums, _sum_res) = blurred_sums::<4>(pixmap.data(), size, &kernel, budget)?;
+    let covered = coverage.map(|coverage| blurred_sums::<1>(coverage, size, &kernel, budget));
+    let covered = covered.transpose()?;
+    let sums = sums.as_chunks::<4>().0;
+    let pixels = pixmap.data_mut().as_chunks_mut::<4>().0;
+    for (at, (px, sum)) in pixels.iter_mut().zip(sums).enumerate() {
+        let weight = covered.as_ref().map_or(sum[3], |(covered, _)| covered[at]);
+        if weight <= 0.0 {
+            *px = [0; 4];
+            continue;
+        }
+        *px = sum.map(|sum| (sum.min(weight) / weight * 255.0 + 0.5) as u8);
+        let [r, g, b, a] = *px;
+        *px = [r.min(a), g.min(a), b.min(a), a];
+    }
+    Ok(())
+}
+
+/// Weighted sums of the bytes within reach, neither rounded nor made up for where the kernel sticks out.
+fn blurred_sums<const C: usize>(
+    data: &[u8],
+    [w, h]: [usize; 2],
+    kernel: &[f32],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<f32>, MemoryReservation)> {
+    let (stride, reach) = (w * C, kernel.len() / 2);
+    let len = stride * h;
+    let mut res = budget.try_reserve(2 * len * size_of::<f32>())?;
+    let mut across = vec![0.0_f32; len];
+    let mut sums = vec![0.0_f32; len];
+    if len == 0 {
+        return Ok((sums, res));
+    }
+    let workers = auto_workers(len.saturating_mul(kernel.len())).clamp(1, h);
+    let chunk = h.div_ceil(workers) * stride;
+    run_chunks(&mut across, chunk, |start, out| {
+        let rows = data[start..start + out.len()].chunks_exact(stride);
+        for (out, row) in out.chunks_exact_mut(stride).zip(rows) {
+            for (k, weight) in kernel.iter().enumerate() {
+                let (before, after) = (reach.saturating_sub(k), k.saturating_sub(reach));
+                if before.max(after) >= w {
+                    continue;
+                }
+                let out = &mut out[before * C..stride - after * C];
+                for (sum, &byte) in out.iter_mut().zip(&row[after * C..]) {
+                    *sum += f32::from(byte) * weight;
+                }
+            }
+        }
+    });
+    run_chunks(&mut sums, chunk, |start, out| {
+        for (y, out) in (start / stride..).zip(out.chunks_exact_mut(stride)) {
+            for (k, weight) in kernel.iter().enumerate() {
+                let Some(from) = (y + k).checked_sub(reach).filter(|&from| from < h) else {
+                    continue;
+                };
+                let row = &across[from * stride..][..stride];
+                for (sum, value) in out.iter_mut().zip(row) {
+                    *sum += value * weight;
+                }
+            }
+        }
+    });
+    drop(across);
+    res.resize(len * size_of::<f32>())?;
+    Ok((sums, res))
+}
+
 fn auto_workers(taps: usize) -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let wanted = taps / MIN_TAPS_PER_WORKER;
@@ -123,7 +202,7 @@ fn reserve_workers(
         .unwrap_or((1, None))
 }
 
-fn run_chunks(out: &mut [u8], chunk_len: usize, job: impl Fn(usize, &mut [u8]) + Sync) {
+fn run_chunks<T: Send>(out: &mut [T], chunk_len: usize, job: impl Fn(usize, &mut [T]) + Sync) {
     if chunk_len >= out.len() {
         return job(0, out);
     }

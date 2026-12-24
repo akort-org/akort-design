@@ -137,24 +137,79 @@ pub(super) fn blur_seen(
         other => return Err(internal(format!("cannot blur a {other:?} texture"))),
     };
     let size = size_of_texture(&source);
-    let radius = (sigma * 3.0).ceil().min(MAX_KERNEL_RADIUS as f32) as u32;
+    let radius = kernel_radius(sigma);
+    let areas = exact_blur_areas(size, radius, seen, hidden);
+    if runs_exactly(session, sigma, &areas, 1) {
+        let format = source.key().format;
+        return exact_blur(session, (exact, format), source, sigma, radius, &areas);
+    }
+    pyramid_blur(session, [exact, down, up], source, sigma)
+}
+
+fn kernel_radius(sigma: f32) -> u32 {
+    (sigma * 3.0).ceil().min(MAX_KERNEL_RADIUS as f32) as u32
+}
+
+/// Whether the work cap has room for `count` exact blurs over `areas`.
+fn runs_exactly(
+    session: &GpuReplaySession<'_>,
+    sigma: f32,
+    areas: &[Vec<FrameArea>; 2],
+    count: u64,
+) -> bool {
     let work = &session.work;
     let left = (work.usable_for_large_blurs()).saturating_sub(work.texel_ops());
-    let areas = exact_blur_areas(size, radius, seen, hidden);
-    let [horizontal, vertical] = areas
-        .each_ref()
-        .map(|areas| pass_texels(areas, 2 * radius + 1));
-    let cost = horizontal.saturating_add(vertical);
-    let forced = work.large_blurs == LargeBlurs::Pyramid;
-    let affordable = match work.large_blurs {
-        LargeBlurs::AsWorkAllows => cost <= left,
-        LargeBlurs::Exact => true,
-        LargeBlurs::Pyramid => false,
-    };
-    if !is_large_blur(sigma) || affordable {
-        return exact_blur(session, exact, source, sigma, radius, &areas);
-    }
+    let taps = 2 * kernel_radius(sigma) + 1;
+    let [horizontal, vertical] = areas.each_ref().map(|areas| pass_texels(areas, taps));
+    let cost = horizontal.saturating_add(vertical).saturating_mul(count);
+    !is_large_blur(sigma)
+        || match work.large_blurs {
+            LargeBlurs::AsWorkAllows => cost <= left,
+            LargeBlurs::Exact => true,
+            LargeBlurs::Pyramid => false,
+        }
+}
 
+/// Blurs premultiplied `Rgba8Unorm` textures of one size alike, right in `seen`, for a later division of one by another.
+///
+/// What lies beyond them weighs nothing, and the sums are not rounded. A pyramid, which is reported, repeats their edges instead.
+pub(super) fn blur_covered(
+    session: &mut GpuReplaySession<'_>,
+    sources: Vec<PooledTexture>,
+    sigma: f32,
+    seen: FrameArea,
+) -> DesignResult<Vec<PooledTexture>> {
+    let (pipes, radius) = (session.pipes, kernel_radius(sigma));
+    let Some(size) = sources.first().map(size_of_texture) else {
+        return Ok(sources);
+    };
+    let areas = exact_blur_areas(size, radius, seen, None);
+    let is_exact = runs_exactly(session, sigma, &areas, sources.len() as u64);
+    let blurs = sources.into_iter().map(|source| {
+        if is_exact {
+            let into = (&pipes.blur_covered_1x, PoolTextureFormat::Rgba16Float);
+            return exact_blur(session, into, source, sigma, radius, &areas);
+        }
+        let pyramid = [
+            &pipes.blur_rgba_1x,
+            &pipes.blur_downsample_2x_rgba,
+            &pipes.blur_upsample_linear_rgba,
+        ];
+        pyramid_blur(session, pyramid, source, sigma)
+    });
+    blurs.collect()
+}
+
+/// Shrinks `source`, blurs it and scales it up again, which is reported.
+fn pyramid_blur(
+    session: &mut GpuReplaySession<'_>,
+    [exact, down, up]: [&wgpu::RenderPipeline; 3],
+    source: PooledTexture,
+    sigma: f32,
+) -> DesignResult<PooledTexture> {
+    let (size, radius) = (size_of_texture(&source), kernel_radius(sigma));
+    let forced = session.work.large_blurs == LargeBlurs::Pyramid;
+    let format = source.key().format;
     let levels = (sigma / EXACT_BLUR_SIGMA).log2().ceil();
     let levels = levels.clamp(1.0, MAX_PYRAMID_LEVELS as f32) as u32;
     let [width, height] = size;
@@ -182,7 +237,7 @@ pub(super) fn blur_seen(
     let (sigma, radius) = (sigma / shrink as f32, radius.div_ceil(shrink));
     let small = size_of_texture(&texture);
     let areas = exact_blur_areas(small, radius, FrameArea::full(small), None);
-    texture = exact_blur(session, exact, texture, sigma, radius, &areas)?;
+    texture = exact_blur(session, (exact, format), texture, sigma, radius, &areas)?;
     for size in sizes.into_iter().rev().skip(1) {
         texture = resample(session, up, BLUR_MODE_UPSAMPLE, texture, size)?;
     }
@@ -217,13 +272,13 @@ fn exact_blur_areas(
 
 fn exact_blur(
     session: &mut GpuReplaySession<'_>,
-    pipeline: &wgpu::RenderPipeline,
+    (pipeline, format): (&wgpu::RenderPipeline, PoolTextureFormat),
     mut texture: PooledTexture,
     sigma: f32,
     radius: u32,
     areas: &[Vec<FrameArea>; 2],
 ) -> DesignResult<PooledTexture> {
-    let (format, size) = (texture.key().format, size_of_texture(&texture));
+    let size = size_of_texture(&texture);
     let weights = upload_weights(session, sigma, radius)?;
     for (dir, areas) in [[1, 0], [0, 1]].into_iter().zip(areas) {
         let uniform = BlurUniform {

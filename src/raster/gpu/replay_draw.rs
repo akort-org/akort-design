@@ -74,6 +74,14 @@ pub(super) struct ClipSource {
 }
 
 impl ClipSource {
+    /// Keeps the inside of a path that the dispatcher has checked.
+    pub(super) fn new(path: PathId, rule: PathFillRule, transform: Transform2D) -> Self {
+        Self {
+            path: Some((path, rule, transform)),
+            inverted: false,
+        }
+    }
+
     /// Outline in pixels of the current frame, whichever frame the clip belongs to.
     pub(super) fn flatten(
         &self,

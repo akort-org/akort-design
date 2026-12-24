@@ -103,37 +103,26 @@ pub(super) fn tent_fallback_diagnostic(reason: &str) -> CapabilityDiagnostic {
     }
 }
 
-/// What becomes of the pixels that a background blur sees nothing in.
+/// What lies at the bottom of the canvas behind a background blur.
+///
+/// Figma leaves out what clips, the outline of the glass and the edge of the canvas cut off, and the rest of the kernel makes up for it. So the blurred canvas is divided by the equally blurred coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CanvasHoles {
-    None,
-    /// Closed with the colours around them, a guess until lane 8b: Figma may leave them out or repeat the edge.
-    Closed,
-    /// [`Self::Closed`], and what is left of them after the blur is made opaque, because the page is opaque and only clips cut it.
-    ClosedOverPage,
-    /// Closing them would make a glass over a translucent page opaque.
-    LeftOpen,
+pub(super) enum CanvasPage {
+    /// The alpha of the canvas is its coverage.
+    Opaque,
+    Translucent,
+    /// A list that knows no page; gaps that no clip cuts are closed with the colours around them.
+    Unknown,
 }
 
-impl CanvasHoles {
-    pub(super) fn of(underlay: Option<&DisplayList>, is_cut: bool) -> Self {
+impl CanvasPage {
+    pub(super) fn of(underlay: Option<&DisplayList>) -> Self {
         let page = underlay.and_then(|page| page.background);
         match page.map(|color| paint::background_bytes(Some(color))[3]) {
-            None => Self::Closed,
-            Some(255) if is_cut => Self::ClosedOverPage,
-            Some(_) if is_cut => Self::LeftOpen,
-            Some(_) => Self::None,
+            None => Self::Unknown,
+            Some(255) => Self::Opaque,
+            Some(_) => Self::Translucent,
         }
-    }
-}
-
-pub(super) fn thin_glass_diagnostic() -> CapabilityDiagnostic {
-    CapabilityDiagnostic {
-        code: "BlurBackdropIncomplete".to_owned(),
-        node_id: None,
-        message:
-            "a clip cuts a background blur over a translucent page, so it fades out towards the cut"
-                .to_owned(),
     }
 }
 

@@ -23,6 +23,7 @@ pub const COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 pub const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 pub const WINDING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 pub const WINDING_CARRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+pub const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const DELTA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Sint;
 
 /// Smallest stride between packed [`PaintUniform`] records; WebGPU never requires more than 256.
@@ -238,6 +239,8 @@ pub struct GpuPipelines {
 
     pub blur_rgba_1x: wgpu::RenderPipeline,
     pub blur_alpha_1x: wgpu::RenderPipeline,
+    /// Leaves out what lies beyond the texture and rounds nothing.
+    pub blur_covered_1x: wgpu::RenderPipeline,
     pub blur_passthrough_delta_h_1x: wgpu::RenderPipeline,
     pub blur_passthrough_delta_v_1x: wgpu::RenderPipeline,
     pub blur_downsample_2x_rgba: wgpu::RenderPipeline,
@@ -257,7 +260,7 @@ pub struct GpuPipelines {
     /// Writes 1x pixels to the samples of the texels that a blurred pass-through layer changed.
     pub overwrite_changed_4x: ClipPair<wgpu::RenderPipeline>,
     pub layer_over_1x: wgpu::RenderPipeline,
-    pub opaque_1x: wgpu::RenderPipeline,
+    pub divide_coverage_1x: wgpu::RenderPipeline,
     pub mask_subtract_r8_1x: wgpu::RenderPipeline,
     pub shadow_tint_knockout_1x: wgpu::RenderPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
@@ -513,6 +516,7 @@ impl GpuPipelines {
             ),
 
             blur_rgba_1x: blur_1x("blur_rgba_1x", "fs_blur_rgba", COLOR_FORMAT),
+            blur_covered_1x: blur_1x("blur_covered_1x", "fs_blur_covered", SUM_FORMAT),
             blur_alpha_1x: blur_1x("blur_alpha_1x", "fs_blur_alpha", COVERAGE_FORMAT),
             blur_passthrough_delta_h_1x: blur_1x(
                 "blur_passthrough_delta_h_1x",
@@ -572,7 +576,11 @@ impl GpuPipelines {
                 &ignore_stencil,
             ),
             layer_over_1x: composite_1x("layer_over_1x", "fs_layer_over", COLOR_FORMAT),
-            opaque_1x: composite_1x("opaque_1x", "fs_opaque", COLOR_FORMAT),
+            divide_coverage_1x: composite_1x(
+                "divide_coverage_1x",
+                "fs_divide_coverage",
+                COLOR_FORMAT,
+            ),
             mask_subtract_r8_1x: composite_1x(
                 "mask_subtract_r8_1x",
                 "fs_mask_subtract",

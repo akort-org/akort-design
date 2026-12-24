@@ -16,9 +16,9 @@ mod tests;
 
 pub use blur::run_exact_or_pyramid_blur;
 pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
-use blur::{add_blurred_delta, blur_seen};
+use blur::{add_blurred_delta, blur_covered, blur_seen};
 pub(super) use canvas::CanvasPipelines;
-use canvas::{canvas_area, canvas_behind, without_holes};
+use canvas::{canvas_area, canvas_behind, divide_coverage};
 use composite::{lerp_into_path, overwrite_region};
 pub(super) use lattice::LatticePipelines;
 pub(super) use layers::LayerPipelines;
@@ -30,7 +30,7 @@ pub(super) use tent::TentPipelines;
 
 use super::device::PoolTextureFormat;
 use super::replay::path_data;
-use super::replay_draw::{DrawState, source_canvas_bounds};
+use super::replay_draw::{ClipSource, DrawState, source_canvas_bounds};
 use super::replay_state::{FrameArea, GpuReplaySession, TargetFrame, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
@@ -488,8 +488,9 @@ pub fn apply_background_blur(
     let read = held.intersect(seen.widened([reach; 2]));
     let read = read.and_then(|read| read.intersect(whole)).unwrap_or(seen);
     let region = read.on_blur_grid(whole, sigma);
-    let (canvas, holes) = canvas_behind(session, draw, layers, dl, region, whole)?;
-    let blurred = blur_seen(session, canvas, sigma, seen.within(region), None)?;
-    let blurred = without_holes(session, blurred, holes)?;
+    let outline = ClipSource::new(spec.path, spec.fill_rule, spec.transform);
+    let canvas = canvas_behind(session, draw, layers, dl, region, whole, outline)?;
+    let blurred = blur_covered(session, canvas, sigma, seen.within(region))?;
+    let blurred = divide_coverage(session, &blurred)?;
     lerp_into_path(session, &flat, region, &blurred, opacity)
 }

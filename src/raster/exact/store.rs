@@ -71,15 +71,6 @@ pub fn fade_seeded(layer: [u8; 4], parent: [u8; 4], opacity: u8) -> [u8; 4] {
     })
 }
 
-/// A premultiplied colour without its transparency; nothing is known of one with alpha 0.
-pub fn opaque(color: [u8; 4]) -> [u8; 4] {
-    let alpha = u32::from(color[3]);
-    if alpha == 0 {
-        return color;
-    }
-    color.map(|channel| saturate((510 * u32::from(channel) + alpha) / (2 * alpha)))
-}
-
 pub(super) fn saturate(value: u32) -> u8 {
     value.min(255) as u8
 }

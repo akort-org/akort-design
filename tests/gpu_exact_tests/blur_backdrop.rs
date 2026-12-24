@@ -323,3 +323,85 @@ fn a_glass_over_a_translucent_backdrop_stays_translucent() {
     let none = gpu.premultiplied(&none, view);
     assert!(on_the_glass(none).all(|pixel| pixel == [0, 0, 0, TINT[3]]));
 }
+
+const BLUR: f32 = 9.0;
+/// Whole pixels, so that every texel lies inside or outside.
+const PANE: [f32; 4] = [12.0, 10.0, 52.0, 38.0];
+const WHITE: [u8; 4] = [255; 4];
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+/// A black bar two pixels inside the left edge of a glass on white, and `beside` up to that edge.
+fn barred_glass(beside: [u8; 4], cut: Option<[f32; 4]>) -> DisplayList {
+    list(|b| {
+        b.set_underlay(page(Some(PAGE), &[]));
+        let [left, _, right, _] = PANE;
+        for (bounds, ink) in [
+            (EVERYWHERE, WHITE),
+            ([left + 2.0, -20.0, left + 6.0, 90.0], BLACK),
+            ([-20.0, -20.0, left, 90.0], beside),
+            ([right, -20.0, 90.0, 90.0], beside),
+        ] {
+            let path = rect_path(b, bounds);
+            b.push_cmd(fill(path, ink)).unwrap();
+        }
+        let path = rect_path(b, PANE);
+        let [mut blur, _] = glass(path);
+        if let PaintCmd::BackgroundBlur { spec, .. } = &mut blur {
+            spec.radius = BLUR;
+        }
+        let cut = cut.map(|cut| clip(rect_path(b, cut)));
+        let closing = cut.is_some().then_some(PaintCmd::PopClip);
+        for cmd in cut.into_iter().chain([blur]).chain(closing) {
+            b.push_cmd(cmd).unwrap();
+        }
+    })
+}
+
+/// Grey of a column of pixels in the glass, whose kernel keeps only the texels from `first` on.
+fn renormalised(column: u32, first: i32) -> f32 {
+    let [left, _, right, _] = PANE.map(|v| 2 * v as i32);
+    // The sigma of a radius in texels of the 2x canvas.
+    let weight = |distance: i32| (-(distance * distance) as f32 / (2.0 * BLUR * BLUR)).exp();
+    let texel = |at: i32| {
+        let reach = (3.0 * BLUR) as i32;
+        let taps = (at - reach..=at + reach).filter(|tap| (first..right).contains(tap));
+        let (sum, all) = taps.fold((0.0, 0.0), |(sum, all), tap| {
+            let is_bar = (left + 4..left + 12).contains(&tap);
+            let ink = if is_bar { 0.0 } else { 255.0 };
+            (sum + ink * weight(tap - at), all + weight(tap - at))
+        });
+        sum / all
+    };
+    let at = 2 * column as i32;
+    f32::midpoint(texel(at), texel(at + 1))
+}
+
+#[test]
+fn a_glass_leaves_out_what_is_cut_off_and_weighs_the_rest_anew() {
+    let Some(mut gpu) = Gpu::open("a_glass_leaves_out_what_is_cut_off") else {
+        return;
+    };
+    let view = view(Canvas::Double, MODES[0]);
+    let mut row = |list: DisplayList| {
+        let pixels = gpu.premultiplied(&list, view);
+        let start = (24 * SIZE[0]) as usize;
+        pixels[start..start + SIZE[0] as usize].to_vec()
+    };
+    let [left, _, right, _] = PANE.map(|v| v as usize);
+    let own_edge = row(barred_glass(WHITE, None));
+    // The clip ends within the bar, and the frame of the glass does not.
+    let clipped = row(barred_glass(WHITE, Some([15.0, 0.0, 64.0, 48.0])));
+    for (what, row, first) in [("own edge", &own_edge, left), ("clip", &clipped, 15)] {
+        for (column, [r, g, b, a]) in row.iter().enumerate().take(right).skip(first) {
+            let expected = renormalised(column as u32, 2 * first as i32);
+            let is_close = (f32::from(*g) - expected).abs() <= 1.5;
+            let is_grey = r == g && g == b && *a == 255;
+            assert!(is_close && is_grey, "{what}, {column}: {g} for {expected}");
+        }
+    }
+    // What touches the glass from outside does not show in it.
+    for beside in [BLACK, [255, 0, 0, 255]] {
+        let row = row(barred_glass(beside, None));
+        assert_eq!(row[left..right], own_edge[left..right], "beside {beside:?}");
+    }
+}

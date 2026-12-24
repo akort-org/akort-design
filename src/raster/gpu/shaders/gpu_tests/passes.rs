@@ -1,4 +1,4 @@
-use super::super::super::pipelines::DELTA_FORMAT;
+use super::super::super::pipelines::{DELTA_FORMAT, SUM_FORMAT};
 use super::*;
 use crate::error::DesignError;
 
@@ -8,6 +8,7 @@ fn single_sample_passes_run_on_fallback_bindings() {
         for (family, pipeline, format) in [
             (BLUR, &p.blur_rgba_1x, COLOR_FORMAT),
             (BLUR, &p.blur_alpha_1x, COVERAGE_FORMAT),
+            (BLUR, &p.blur_covered_1x, SUM_FORMAT),
             (BLUR, &p.blur_passthrough_delta_h_1x, DELTA_FORMAT),
             (BLUR, &p.blur_passthrough_delta_v_1x, COLOR_FORMAT),
             (BLUR, &p.blur_downsample_2x_rgba, COLOR_FORMAT),
@@ -19,7 +20,7 @@ fn single_sample_passes_run_on_fallback_bindings() {
             (MORPH, &p.morph_erode_h, COVERAGE_FORMAT),
             (MORPH, &p.morph_erode_v, COVERAGE_FORMAT),
             (COMPOSITE, &p.layer_over_1x, COLOR_FORMAT),
-            (COMPOSITE, &p.opaque_1x, COLOR_FORMAT),
+            (COMPOSITE, &p.divide_coverage_1x, COLOR_FORMAT),
             (COMPOSITE, &p.mask_subtract_r8_1x, COVERAGE_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_1x, COLOR_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_replace_1x, COLOR_FORMAT),

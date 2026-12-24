@@ -176,6 +176,7 @@ impl Scene<'_> {
                 radius: 0.0,
                 fill_rule: RULE,
                 transform,
+                is_circle: false,
             }
         } else {
             EffectSource::Path {

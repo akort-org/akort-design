@@ -7,7 +7,7 @@ use crate::ir::BlendMode;
 use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_shadow};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::tent::{TentKind, TentLine, TentShadow, TentTables};
-use crate::raster::exact::{PASS_COUNT, blend, dithered, store};
+use crate::raster::exact::{PASS_COUNT, blend, store};
 
 use super::{
     CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec, fractional_effect_offset,
@@ -182,14 +182,6 @@ impl Clearance {
     }
 }
 
-/// What a sample stores (S9), thinned by the coverage of its pixel.
-fn source(color: [f32; 4], strength: f32, offset: f32, cover: f32) -> [u8; 4] {
-    if strength <= 0.0 {
-        return [0; 4];
-    }
-    dithered(color.map(|channel| channel * strength), offset).map(|channel| store(channel * cover))
-}
-
 /// Blends each sample as the GPU does and keeps their mean, which this one antialiased pass stands for.
 pub(super) fn blend_samples(
     mode: BlendMode,
@@ -240,7 +232,10 @@ fn blend_tent(
                 TentKind::Inner => covered,
             };
             let seen = clip.map_or(255, |mask| mask[to]);
-            if shown == 0 || seen == 0 || (is_inner && row_clearance.is_clear_of(*clearance)) {
+            if shown == 0
+                || seen == 0
+                || (is_inner && tables.turned.is_none() && row_clearance.is_clear_of(*clearance))
+            {
                 continue;
             }
             let column = tables.first_column + x as i32;
@@ -258,7 +253,13 @@ fn blend_tent(
             }
             let offset = noise.at(column as u32, row as u32);
             let cover = part(seen) * part(shown);
-            let sources = strengths.map(|strength| source(color, strength, offset, cover));
+            let sources = strengths.map(|strength| {
+                if strength <= 0.0 {
+                    return [0; 4];
+                }
+                let sample = tables.dithered(color, strength, offset);
+                sample.map(|channel| store(channel * cover))
+            });
             pixels[to] = blend_samples(spec.blend_mode, sources, pixels[to]);
         }
     }

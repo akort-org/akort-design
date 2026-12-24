@@ -7,6 +7,7 @@ struct TentUniform {
     columns: u32,
     kind: u32,
     blend_mode: u32, // `pack.rs::blend_mode_id`
+    on_light: u32, // whether the noise lies on the light that an inner shadow leaves out
 }
 
 // Byte layout frozen by `upload_tables` in replay_effects/tent.rs.
@@ -22,6 +23,7 @@ struct TentLine {
 const KIND_INNER: u32 = 1u;
 // The first line holds a `TurnedTent` and is the only one.
 const KIND_TURNED: u32 = 2u;
+const KIND_TURNED_INNER: u32 = 3u;
 const SAMPLES: u32 = 4u;
 
 @group(0) @binding(0) var<uniform> u: TentUniform;
@@ -68,8 +70,8 @@ fn turned_along(along: vec2<f32>, across: vec2<f32>, corner: f32) -> f32 {
     return unfused1(unfused1(sum / total) * (unit_integral(-low) - unit_integral(-high)));
 }
 
-// `TurnedTent::strength` in tent.rs.
-fn turned_strength(at: vec2<u32>, s: u32) -> f32 {
+// `TurnedTent::coverage` in tent.rs.
+fn turned_coverage(at: vec2<u32>, s: u32) -> f32 {
     var offsets = array(
         vec2<f32>(6.0, 2.0),
         vec2<f32>(14.0, 6.0),
@@ -98,7 +100,10 @@ fn turned_strength(at: vec2<u32>, s: u32) -> f32 {
 fn evaluate(texel: vec2<i32>, s: u32) -> f32 {
     let at = vec2<u32>(texel - u.first);
     if u.kind == KIND_TURNED {
-        return turned_strength(at, s);
+        return turned_coverage(at, s);
+    }
+    if u.kind == KIND_TURNED_INNER {
+        return 1.0 - turned_coverage(at, s);
     }
     let column = at.x * SAMPLES + s;
     let row = (u.columns + at.y) * SAMPLES + s;
@@ -139,6 +144,10 @@ fn fs_tent(
     if strength <= 0.0 {
         discard;
     }
-    let source = dithered(unfused(u.color * strength), noise_at(noise_tile, texel));
+    let noise = noise_at(noise_tile, texel);
+    var source = dithered(unfused(u.color * strength), noise);
+    if u.on_light != 0u {
+        source = dithered_rest(u.color, strength, noise);
+    }
     return blend_over_texel(u.blend_mode, source, textureLoad(backdrop, vec2<i32>(pos.xy), s));
 }

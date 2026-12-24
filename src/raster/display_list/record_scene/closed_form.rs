@@ -92,6 +92,7 @@ pub(super) struct ClosedForm {
     pub(super) radius: f32,
     /// What Figma takes of the effect's spread for this node.
     pub(super) spread: f32,
+    pub(super) is_circle: bool,
 }
 
 /// The only place that decides whether a shadow of `node` takes the closed form.
@@ -107,9 +108,8 @@ pub(super) fn closed_form_rect(
         NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Image
     );
     let is_drop = shadow.side == ShadowSide::Drop;
-    // Figma blurs the picture of a hole that is an ellipse, even around a circle.
-    let circle = circle_radius(node, w, h).filter(|_| is_drop);
-    let is_placed = is_upright(transform) || (is_drop && is_turned(transform));
+    let circle = circle_radius(node, w, h);
+    let is_placed = is_upright(transform) || is_turned(transform);
     let has_area = w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
     if !(is_rect || circle.is_some() || is_frame(node))
         || !has_area
@@ -160,6 +160,7 @@ pub(super) fn closed_form_rect(
         rect: [x0, y0, x1, y1],
         radius,
         spread,
+        is_circle: circle.is_some(),
     })
 }
 
@@ -260,6 +261,7 @@ pub(super) fn lone_shape(
         radius,
         fill_rule,
         transform,
+        is_circle: false,
     })
 }
 
@@ -332,9 +334,7 @@ pub(super) fn blurred_rect(
         blend_mode: BlendMode::Normal,
     };
     let (size, transform) = ([frame.w, frame.h], frame.world_ts);
-    // Open: no golden shows a turned one.
     let form = closed_form_rect(node, size, transform, content, blur);
-    let form = form.filter(|_| is_upright(transform));
     let Some(form) = form else {
         return Ok(None);
     };
@@ -348,6 +348,7 @@ pub(super) fn blurred_rect(
             radius: form.radius,
             fill_rule,
             transform,
+            is_circle: form.is_circle,
         },
         color: ColorRgba {
             a: color.a * fill.opacity.min(1.0),

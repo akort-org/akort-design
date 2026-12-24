@@ -26,6 +26,11 @@ fn dithered(color: vec4<f32>, noise: Noise) -> vec4<f32> {
     return vec4<f32>(shifted.rgb, select(shifted.a, 1.0, color.a >= FULL_ALPHA));
 }
 
+// `dithered_rest` in store.rs: the noise lies on the light whose `rest` is the shadow.
+fn dithered_rest(ink: vec4<f32>, rest: f32, noise: Noise) -> vec4<f32> {
+    return unfused(ink * select(abs(rest - noise.offset), 1.0, rest >= FULL_ALPHA));
+}
+
 // What an RGBA8 target has to receive so that it keeps these bytes.
 fn target_color(bytes: vec4<u32>) -> vec4<f32> {
     return vec4<f32>(bytes) * BYTE_TO_UNIT;

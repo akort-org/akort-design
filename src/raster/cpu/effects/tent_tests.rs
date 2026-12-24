@@ -9,8 +9,8 @@ use crate::raster::cpu::CpuReplayParams;
 use crate::raster::display_list::{
     DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, ResolvedPaint,
 };
-use crate::raster::exact::over;
 use crate::raster::exact::tent::TentCaster;
+use crate::raster::exact::{dithered, over};
 use crate::raster::geometry::build_rounded_rect_path;
 use crate::traits::AssetLookup;
 
@@ -83,6 +83,7 @@ impl Shadow {
                 radius,
                 fill_rule,
                 transform,
+                is_circle: false,
             }
         } else {
             EffectSource::Path {

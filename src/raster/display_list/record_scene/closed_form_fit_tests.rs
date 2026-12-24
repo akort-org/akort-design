@@ -127,6 +127,7 @@ impl Case {
             rect: form.rect,
             radius: form.radius,
             transform: self.transform(),
+            is_circle: form.is_circle,
         };
         let [x, y] = self.crop;
         let viewport = Transform::from_scale(self.scale, self.scale).pre_translate(-x, -y);

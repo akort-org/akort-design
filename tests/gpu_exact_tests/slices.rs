@@ -483,6 +483,7 @@ fn round_rect(s: &Shapes, transform: Transform2D) -> EffectSource {
         radius: 18.0,
         fill_rule: RULE,
         transform,
+        is_circle: false,
     }
 }
 

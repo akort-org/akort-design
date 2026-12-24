@@ -66,6 +66,7 @@ fn sources(ctx: &mut RecordContext<'_>, card: &NodeRecord) -> DesignResult<[Effe
             radius: card.corner_radii.top_left,
             fill_rule,
             transform,
+            is_circle: false,
         },
     ])
 }

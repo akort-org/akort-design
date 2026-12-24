@@ -99,9 +99,7 @@ fn fs_lattice(
     let noise = noise_at(noise_tile, texel);
     var source = dithered(color, noise);
     if u.is_inner != 0u {
-        // `dithered_rest` in store.rs: the noise is on the light that the hole lets in.
-        let shown = select(abs(color.a - noise.offset), 1.0, color.a >= FULL_ALPHA);
-        source = unfused(u.color * shown);
+        source = dithered_rest(u.color, color.a, noise);
     }
     return blend_over_texel(u.blend_mode, source, textureLoad(backdrop, vec2<i32>(pos.xy), s));
 }

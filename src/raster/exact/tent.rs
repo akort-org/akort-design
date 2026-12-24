@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
+use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, dithered, dithered_rest};
 
 /// Points at which the kernel is sampled along one axis.
 pub const TENT_POINTS: usize = 4;
@@ -36,6 +36,7 @@ pub struct TentShadow {
     corner_radius: f64,
     blur_radius: f64,
     turn: Option<Turn>,
+    is_circle: bool,
 }
 
 /// A shape whose spans count from its own middle, along sides that are not those of the canvas.
@@ -47,7 +48,7 @@ struct Turn {
     axis: [f64; 2],
 }
 
-/// A turned drop shadow as the shader gets it: `middle` in texels from the first one, all else in blur radii.
+/// A turned shape as the shader gets it: `middle` in texels from the first one, all else in blur radii.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnedTent {
     pub middle: [f32; 2],
@@ -83,6 +84,8 @@ pub struct TentTables {
     pub rows: Vec<[TentLine; PASS_COUNT]>,
     /// Of a turned shape, for which every column and row is empty.
     pub turned: Option<TurnedTent>,
+    /// See `dithered_rest`: so in the inner shadows of circles and of turned shapes.
+    pub is_noise_on_light: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,10 +178,16 @@ impl TentShadow {
             corner_radius: (caster.corner_radius + outset).max(0.0),
             blur_radius,
             turn: None,
+            is_circle: false,
         })
     }
 
-    /// The drop shadow of the shape after a turn about its middle, which takes the x axis to `axis`.
+    /// For the outline of an ellipse node; a rounded rect of the same form gets another noise in its inner shadow.
+    pub fn of_circle(self, is_circle: bool) -> Self {
+        Self { is_circle, ..self }
+    }
+
+    /// The shadow of the shape after a turn about its middle, which takes the x axis to `axis`.
     pub fn turned(self, axis: [f64; 2]) -> Self {
         let around = |span: Span| Span {
             low: -span.half(),
@@ -323,6 +332,7 @@ impl TentShadow {
                     half: [self.x.half(), self.y.half()].map(unit),
                     corner_radius: unit(self.corner_radius),
                 }),
+                is_noise_on_light: self.kind == TentKind::Inner,
             };
         }
         let lines = |span: Span, axis: usize, range: Range<i32>| {
@@ -341,6 +351,7 @@ impl TentShadow {
             columns: lines(self.x, 0, columns),
             rows: lines(self.y, 1, rows),
             turned: None,
+            is_noise_on_light: self.kind == TentKind::Inner && self.is_circle,
         }
     }
 }
@@ -368,11 +379,24 @@ fn rounded(line: TentLine<f64>) -> TentLine {
 }
 
 impl TentTables {
+    /// What a sample adds to the canvas before the store (S9).
+    pub fn dithered(&self, ink: [f32; 4], strength: f32, offset: f32) -> [f32; 4] {
+        if self.is_noise_on_light {
+            dithered_rest(ink, strength, offset)
+        } else {
+            dithered(ink.map(|channel| channel * strength), offset)
+        }
+    }
+
     /// The strength at one sample inside the table's ranges, in the shader's f32 steps.
     pub fn evaluate(&self, column: i32, row: i32, pass: usize) -> f32 {
         if let Some(turned) = &self.turned {
             let at = [column - self.first_column, row - self.first_row];
-            return turned.strength(at, SAMPLE_OFFSETS_SIXTEENTHS[pass]);
+            let coverage = turned.coverage(at, SAMPLE_OFFSETS_SIXTEENTHS[pass]);
+            return match self.kind {
+                TentKind::Drop => coverage,
+                TentKind::Inner => 1.0 - coverage,
+            };
         }
         let column = &self.columns[(column - self.first_column) as usize][pass];
         let row = &self.rows[(row - self.first_row) as usize][pass];
@@ -415,8 +439,8 @@ fn evaluate_lines(kind: TentKind, column: &TentLine, row: &TentLine) -> f32 {
 }
 
 impl TurnedTent {
-    /// The formula of [`TentShadow::reference`] for a sample of a texel, in the steps of `turned_strength` in tent.wgsl.
-    fn strength(&self, texel: [i32; 2], sixteenths: [u8; 2]) -> f32 {
+    /// The formula of [`TentShadow::reference`] for a sample of a texel, in the steps of `turned_coverage` in tent.wgsl; an inner shadow is what it leaves.
+    fn coverage(&self, texel: [i32; 2], sixteenths: [u8; 2]) -> f32 {
         let [dx, dy] = [0, 1]
             .map(|at: usize| texel[at] as f32 + f32::from(sixteenths[at]) / 16.0 - self.middle[at]);
         let [cos, sin] = self.axis;

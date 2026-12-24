@@ -31,6 +31,7 @@ fn shadow(rect: [f32; 4], transform: Transform2D) -> Shadow {
             radius: 0.0,
             fill_rule: PathFillRule::NonZero,
             transform,
+            is_circle: false,
         },
         color: ColorRgba::new(0.1, 0.2, 0.3, 0.5),
         offset: [2.0, 3.0],
@@ -117,6 +118,7 @@ fn a_half_turn_that_f32_leaves_slightly_skewed_counts_as_upright() {
             m11: -1.0,
             m12: 36.0,
         },
+        is_circle: false,
     };
     let scale = CanvasScale {
         viewport: transform2d_to_skia(Transform2D::identity()),

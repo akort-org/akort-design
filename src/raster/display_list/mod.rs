@@ -136,6 +136,8 @@ pub enum EffectSource {
         rect: [f32; 4],
         /// Limited by `clamp_corner_radii` before the spread; 0 for square corners.
         radius: f32,
+        /// Whether the node is an ellipse, whose inner shadow Figma dithers otherwise than that of a rectangle of this form.
+        is_circle: bool,
         fill_rule: PathFillRule,
         transform: Transform2D,
     },

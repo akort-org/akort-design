@@ -11,7 +11,7 @@ use akort_design::raster::exact::{dithered, dithered_rest, over, store};
 use akort_design::raster::gpu::ForcedSlices;
 
 use super::harness::{Canvas, Gpu, MODES, View, assert_exact, fill, four_passes, list, rect_path};
-use super::tent_reference::texel_and_pass;
+use super::tent_reference::{push_outline, texel_and_pass};
 
 /// More than one tile of the lattice each way.
 const VIEW: View = View {
@@ -220,76 +220,127 @@ fn a_raster_shadow_shows_the_cells_of_the_rust_rule_in_every_slice() {
     }
 }
 
-/// The closed form of a turned card; the noise, the store and the shader's formula are checked together.
+/// Closed forms of a turned card and of a circle; the noise, the store and the shader's formula are checked together.
 #[test]
-fn a_turned_card_has_the_shadow_of_the_rust_formula() {
-    let Some(mut gpu) = Gpu::open("a_turned_card") else {
+fn turned_cards_and_circles_have_the_shadows_of_the_rust_formula() {
+    let Some(mut gpu) = Gpu::open("turned_cards_and_circles") else {
         return;
     };
-    let (sin, cos) = 0.35_f64.sin_cos();
-    let transform = Transform2D {
-        m00: cos as f32,
-        m01: -sin as f32,
-        m02: 130.0,
-        m10: sin as f32,
-        m11: cos as f32,
-        m12: 60.0,
-    };
-    for (radius, blur) in [(0.0, 16.0), (9.0, 5.0)] {
-        let (rect, [r, g, b, a]) = ([0.0, 0.0, 100.0, 70.0], INK);
+    for (size, radius, blur, angle, is_inner) in [
+        ([100.0, 70.0], 0.0, 16.0, 0.35, false),
+        ([100.0, 70.0], 9.0, 5.0, 0.35, false),
+        ([100.0, 70.0], 0.0, 16.0, 0.35, true),
+        ([100.0, 70.0], 9.0, 5.0, 0.35, true),
+        ([80.0, 80.0], 40.0, 12.0, 0.0, true),
+    ] {
+        let (sin, cos) = f64::sin_cos(angle);
+        let transform = Transform2D {
+            m00: cos as f32,
+            m01: -sin as f32,
+            m02: 130.0,
+            m10: sin as f32,
+            m11: cos as f32,
+            m12: 60.0,
+        };
+        let is_circle = angle == 0.0;
+        let (rect, [r, g, b, a]) = ([0.0, 0.0, size[0], size[1]], INK);
         let dl = list(|builder| {
             let page = rect_path(builder, [0.0, 0.0, 300.0, 280.0]);
             builder.push_cmd(fill(page, PAPER)).unwrap();
-            let path = rect_path(builder, rect);
             let source = EffectSource::RoundRect {
-                path,
+                path: push_outline(builder, (rect, radius)),
                 rect,
                 radius,
                 fill_rule: PathFillRule::NonZero,
                 transform,
+                is_circle,
             };
-            let shadow = PaintCmd::DropShadow {
-                source,
-                color: ColorRgba::new(r, g, b, a),
-                offset: OFFSET,
-                radius: blur,
-                spread: 0.0,
-                show_behind_node: true,
-                blend_mode: BlendMode::Normal,
+            let color = ColorRgba::new(r, g, b, a);
+            let shadow = if is_inner {
+                PaintCmd::InnerShadow {
+                    source,
+                    color,
+                    offset: OFFSET,
+                    radius: blur,
+                    spread: 0.0,
+                    blend_mode: BlendMode::Normal,
+                }
+            } else {
+                PaintCmd::DropShadow {
+                    source,
+                    color,
+                    offset: OFFSET,
+                    radius: blur,
+                    spread: 0.0,
+                    show_behind_node: true,
+                    blend_mode: BlendMode::Normal,
+                }
             };
             builder.push_cmd(shadow).unwrap();
         });
         let ts = [transform.m00, transform.m01, transform.m10, transform.m11].map(f64::from);
-        let middle = [
-            130.0 + ts[0] * 50.0 + ts[1] * 35.0 + 6.0,
-            60.0 + ts[2] * 50.0 + ts[3] * 35.0 - 9.0,
+        let half = size.map(f64::from).map(|side| side / 2.0);
+        let node_middle = [
+            130.0 + ts[0] * half[0] + ts[1] * half[1],
+            60.0 + ts[2] * half[0] + ts[3] * half[1],
         ]
         .map(|v| v * 2.0);
+        let middle = [node_middle[0] + 12.0, node_middle[1] - 18.0];
         let caster = TentCaster {
-            x: [middle[0] - 100.0, middle[0] + 100.0],
-            y: [middle[1] - 70.0, middle[1] + 70.0],
+            x: [middle[0] - half[0] * 2.0, middle[0] + half[0] * 2.0],
+            y: [middle[1] - half[1] * 2.0, middle[1] + half[1] * 2.0],
             corner_radius: f64::from(radius) * 2.0,
         };
-        let tent = TentShadow::new(TentKind::Drop, caster, 0.0, f64::from(blur) * 2.0).unwrap();
-        let size = VIEW.size.map(|side| side as i32 * 2);
-        let tables = tent.turned([cos, sin]).tables(0..size[0], 0..size[1]);
+        let kind = if is_inner {
+            TentKind::Inner
+        } else {
+            TentKind::Drop
+        };
+        let tent = TentShadow::new(kind, caster, 0.0, f64::from(blur) * 2.0).unwrap();
+        let tent = if is_circle {
+            tent.of_circle(true)
+        } else {
+            tent.turned([cos, sin])
+        };
+        let canvas = VIEW.size.map(|side| side as i32 * 2);
+        let tables = tent.tables(0..canvas[0], 0..canvas[1]);
+        // How far a point lies inside the outline of the node, in texels.
+        let depth = |x: f64, y: f64| {
+            let (dx, dy) = (x - node_middle[0], y - node_middle[1]);
+            let corner = f64::from(radius) * 2.0;
+            let u = (dx * cos + dy * sin).abs() - half[0] * 2.0 + corner;
+            let v = (dy * cos - dx * sin).abs() - half[1] * 2.0 + corner;
+            corner - u.max(0.0).hypot(v.max(0.0)) - u.max(v).min(0.0)
+        };
         let noise = NoiseTile::get().unwrap();
         let expected = four_passes(VIEW, |at| {
             let ([x, y], pass) = texel_and_pass(VIEW, at);
             let strength = tables.evaluate(x, y, pass);
-            if strength <= 0.0 {
+            let is_hidden = is_inner && depth(f64::from(x) + 0.5, f64::from(y) + 0.5) < 0.0;
+            if strength <= 0.0 || is_hidden {
                 return PAPER;
             }
-            let color = [r * a, g * a, b * a, a].map(|channel| channel * strength);
-            over(
-                dithered(color, noise.at(x as u32, y as u32)).map(store),
-                PAPER,
-            )
+            let offset = noise.at(x as u32, y as u32);
+            let ink = [r * a, g * a, b * a, a];
+            let sample = if is_inner {
+                dithered_rest(ink, strength, offset)
+            } else {
+                dithered(ink.map(|channel| channel * strength), offset)
+            };
+            over(sample.map(store), PAPER)
         });
         let found = gpu.premultiplied(&dl, VIEW);
+        // The edge of the node is left to the tests of outlines.
+        let is_edge = |at: usize| {
+            let [x, y] = [at as u32 % VIEW.size[0], at as u32 / VIEW.size[0]];
+            is_inner && depth(f64::from(x * 2 + 1), f64::from(y * 2 + 1)).abs() < 3.0
+        };
         // Square roots and quotients may end in another bit, which moves a byte at a tie of the store.
-        let pairs = found.iter().zip(&expected);
-        let wrong: Vec<_> = pairs.filter(|(a, b)| a != b).collect();
+        let pairs = found.iter().zip(&expected).enumerate();
+        let wrong: Vec<_> = pairs
+            .filter(|(at, (a, b))| a != b && !is_edge(*at))
+            .map(|(_, pair)| pair)
+            .collect();
         assert!(wrong.len() <= found.len() / 1000, "{} wrong", wrong.len());
         let near = |a: &[u8; 4], b: &[u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
         assert!(wrong.iter().all(|(a, b)| near(a, b)));

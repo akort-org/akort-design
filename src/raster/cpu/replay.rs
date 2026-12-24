@@ -623,11 +623,18 @@ impl CpuTinySkiaBackend<'_> {
             fill_rule: fill_rule.to_skia(),
             transform: view.canvas_ts(transform),
         });
-        if let EffectSource::RoundRect { rect, radius, .. } = source {
+        if let EffectSource::RoundRect {
+            rect,
+            radius,
+            is_circle,
+            ..
+        } = source
+        {
             let caster = RoundRectCaster {
                 rect,
                 radius,
                 transform,
+                is_circle,
             };
             if self.replay_tent_shadow(dl, surfaces, caster, sources[1], spec, kind)? {
                 return Ok(());

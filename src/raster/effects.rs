@@ -97,6 +97,7 @@ pub(super) struct RoundRectCaster {
     pub(super) rect: [f32; 4],
     pub(super) radius: f32,
     pub(super) transform: Transform2D,
+    pub(super) is_circle: bool,
 }
 
 /// The way from the scene to the texels of the whole canvas.
@@ -142,7 +143,7 @@ impl CanvasPage {
     }
 }
 
-/// The closed form for a drop shadow whose sides do not run along the canvas; `map` is the turn with its scale, by rows.
+/// The closed form for a shadow whose sides do not run along the canvas; `map` is the turn with its scale, by rows.
 fn turned_shadow(
     kind: TentKind,
     caster: RoundRectCaster,
@@ -151,9 +152,6 @@ fn turned_shadow(
     offset_px: [f64; 2],
     blur: f64,
 ) -> Result<Tent, &'static str> {
-    if kind == TentKind::Inner {
-        return Err("its transform turns or skews the shape");
-    }
     let size = a.hypot(c);
     let slack = size * TURN_SLACK;
     let (keeps, mirrors) = (
@@ -182,7 +180,9 @@ fn turned_shadow(
     };
     upright.corner_radius = upright.corner_radius.min(upright.half_short_side());
     let axis = [a / size, c / size];
-    let tent = TentShadow::new(kind, upright, 0.0, blur)?.turned(axis);
+    let tent = TentShadow::new(kind, upright, 0.0, blur)?
+        .turned(axis)
+        .of_circle(caster.is_circle);
     let [cos, sin] = axis.map(f64::abs);
     let reach_x = half[0] * cos + half[1] * sin + blur * (cos + sin);
     let reach_y = half[0] * sin + half[1] * cos + blur * (cos + sin);
@@ -192,7 +192,7 @@ fn turned_shadow(
         middle[0] + reach_x,
         middle[1] + reach_y,
     ];
-    let is_visible = x0 < x1 && y0 < y1;
+    let is_visible = kind == TentKind::Inner || (x0 < x1 && y0 < y1);
     Ok((is_visible.then_some(tent), reach))
 }
 
@@ -219,6 +219,7 @@ pub(super) fn tent_shadow(
         rect,
         radius,
         transform,
+        is_circle,
     } = caster;
     let [x0, y0, x1, y1] = rect.map(f64::from);
     let radius = f64::from(radius);
@@ -264,7 +265,7 @@ pub(super) fn tent_shadow(
     };
     // The recorder rounds the rect and the radius to f32 one by one, so a full radius may come out too large.
     caster.corner_radius = caster.corner_radius.min(caster.half_short_side());
-    let tent = TentShadow::new(kind, caster, 0.0, blur)?;
+    let tent = TentShadow::new(kind, caster, 0.0, blur)?.of_circle(is_circle);
     let is_visible = kind == TentKind::Inner || !is_empty;
     let reach = [x[0] - blur, y[0] - blur, x[1] + blur, y[1] + blur];
     Ok((is_visible.then_some(tent), reach))

@@ -75,6 +75,7 @@ pub(super) fn draw_tent_shadow(
         radius,
         fill_rule,
         transform,
+        is_circle,
     } = shadow.source
     else {
         return Ok(false);
@@ -92,6 +93,7 @@ pub(super) fn draw_tent_shadow(
         rect,
         radius,
         transform,
+        is_circle,
     };
     let (tent, reached) = match tent_shadow(kind, caster, scale, offset, shadow.radius) {
         Ok(tent) => tent,
@@ -234,7 +236,8 @@ fn write_uniform(
         out.write_i32(value)?;
     }
     let kind = match (tables.kind, tables.turned) {
-        (_, Some(_)) => 2,
+        (TentKind::Drop, Some(_)) => 2,
+        (TentKind::Inner, Some(_)) => 3,
         (TentKind::Drop, None) => 0,
         (TentKind::Inner, None) => 1,
     };
@@ -242,7 +245,7 @@ fn write_uniform(
         tables.columns.len() as u32,
         kind,
         blend_mode_id(shadow.blend_mode),
-        0,
+        u32::from(tables.is_noise_on_light),
     ])
 }
 

@@ -242,6 +242,7 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
         radius: 1.0,
         fill_rule,
         transform: identity,
+        is_circle: false,
     };
     for (source, spread, blend_mode, expected) in [
         (outline, 0.0, BlendMode::Normal, Single),

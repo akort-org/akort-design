@@ -82,6 +82,7 @@ impl Shadow {
             radius,
             fill_rule: PathFillRule::NonZero,
             transform: self.transform(),
+            is_circle: false,
         };
         let (color, offset, blur, spread) = (self.color, self.offset, self.blur, self.spread);
         if self.inner {

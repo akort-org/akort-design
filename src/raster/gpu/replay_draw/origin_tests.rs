@@ -325,6 +325,7 @@ fn scenes(
         radius: 40.0,
         fill_rule: NonZero,
         transform,
+        is_circle: false,
     };
     let [mut drop, mut inner] = shadow(round_rect);
     if let (PaintCmd::DropShadow { radius: a, .. }, PaintCmd::InnerShadow { radius: b, .. }) =

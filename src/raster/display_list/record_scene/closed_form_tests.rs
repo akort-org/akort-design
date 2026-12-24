@@ -251,9 +251,9 @@ fn an_image_counts_as_a_fill() {
     assert_closed(vec![root], SPREAD, 0.0);
 }
 
-/// Read from Figma's `SH7` cells `rotated` and `rotated-s8`; no golden shows an inner shadow of a turned shape.
+/// Read from Figma's cells `rotated` and `rotated-s8` of `SH7` and `t-inner`.
 #[test]
-fn turned_shapes_take_it_for_the_drop_shadow_and_skewed_ones_do_not() {
+fn turned_shapes_take_it_and_skewed_ones_do_not() {
     let turns = [
         ([0.6, -0.8, 0.8, 0.6], true),
         ([0.0, -1.0, 1.0, 0.0], true),
@@ -272,7 +272,8 @@ fn turned_shapes_take_it_for_the_drop_shadow_and_skewed_ones_do_not() {
             ..root.transform
         };
         let form = closed.then_some(([-3.0, -3.0, 43.0, 33.0], 11.0));
-        assert_eq!(forms(&record(vec![root])), [form, None]);
+        let hole = closed.then_some(([3.0, 3.0, 37.0, 27.0], 5.0));
+        assert_eq!(forms(&record(vec![root])), [form, hole]);
     }
     let mut mirrored = shadowed(NodeKind::Rectangle, &[]);
     (mirrored.transform.m00, mirrored.transform.m01) = (-1.0, 8.7e-8);
@@ -288,7 +289,9 @@ fn a_circle_takes_it_and_a_gradient_that_fades_only_with_a_spread() {
     let expected = Some(([-3.0, -3.0, 43.0, 43.0], 23.0));
     assert_eq!(forms(&record(vec![circle.clone()])), [expected]);
     circle.effects = vec![inner_shadow(16.0, SPREAD)];
-    assert_eq!(forms(&record(vec![circle])), [None], "as `in-ell` in `SHA`");
+    // As `in-ell` in `SHA`.
+    let hole = Some(([3.0, 3.0, 37.0, 37.0], 17.0));
+    assert_eq!(forms(&record(vec![circle])), [hole]);
 
     let mut root = shadowed(NodeKind::Rectangle, &[]);
     root.fills = vec![gradient(2)];
@@ -574,6 +577,17 @@ fn a_blurred_circle_is_recorded_as_a_shadow_but_no_other_ellipse() {
         inner_radius: 0.0,
     });
     assert_eq!(layer_blurs(&record(vec![circle])), [6.0]);
+}
+
+/// Read from Figma's cell `t-layerblur`.
+#[test]
+fn a_blurred_rect_that_is_turned_is_recorded_as_a_shadow() {
+    let mut root = blurred();
+    (root.transform.m00, root.transform.m01) = (0.6, -0.8);
+    (root.transform.m10, root.transform.m11) = (0.8, 0.6);
+    let list = record(vec![root]);
+    assert_eq!(forms(&list), [Some(([0.0, 0.0, 40.0, 30.0], 8.0))]);
+    assert_eq!(gaussians(&list), 0);
 }
 
 #[test]

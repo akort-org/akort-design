@@ -263,6 +263,7 @@ fn with_round_rect_sources(mut dl: DisplayList) -> DisplayList {
                 radius: 0.0,
                 fill_rule,
                 transform,
+                is_circle: false,
             };
         }
     }

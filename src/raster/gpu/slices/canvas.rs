@@ -87,6 +87,7 @@ impl Canvas {
             rect,
             radius: corner_radius,
             transform,
+            is_circle,
             ..
         } = source
         else {
@@ -102,6 +103,7 @@ impl Canvas {
             rect: *rect,
             radius: *corner_radius,
             transform: *transform,
+            is_circle: *is_circle,
         };
         let offset = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
         let tent = tent_shadow(kind, caster, scale, offset, radius);

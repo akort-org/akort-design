@@ -147,6 +147,7 @@ fn a_round_rect_without_a_closed_form_casts_the_shadows_of_its_path() {
                 radius,
                 fill_rule,
                 transform,
+                is_circle: false,
             };
             let empty = gpu.premultiplied(&scene(radius, &[], as_path), view);
             for shadow in &shadows {

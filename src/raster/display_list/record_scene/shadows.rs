@@ -351,6 +351,7 @@ pub(super) fn settle_shadows(
                 radius: form.radius,
                 fill_rule,
                 transform,
+                is_circle: form.is_circle,
             };
             ctx.builder.set_shadow_source(command, new)?;
             continue;
@@ -456,6 +457,7 @@ fn stroked_closed_form(
         radius: form.radius,
         fill_rule: PathFillRule::NonZero,
         transform,
+        is_circle: form.is_circle,
     };
     Ok(Some((source, form.spread)))
 }

@@ -4,8 +4,8 @@ use tiny_skia::{
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, UnpaintedStrokeStyle,
+    AkDesignDocument, CornerRadii, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
+    Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, UnpaintedStrokeStyle,
     VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
@@ -18,8 +18,8 @@ use crate::limits::RequestMemoryBudget;
 use crate::raster::corner_radii::radii_arr;
 use crate::raster::corner_radii::stays_smooth;
 use crate::raster::geometry::{
-    DecodedGlyphBlob, build_vector_path_checked, decode_glyph_blob_path, is_thin_shape,
-    scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
+    DecodedGlyphBlob, build_vector_path_checked, circle_radius, decode_glyph_blob_path,
+    is_thin_shape, scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{build_arrow_caps_path_budgeted, dash_and_stroke_budgeted};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
@@ -457,8 +457,11 @@ pub(crate) fn emit_single_stroke(
     } else {
         is_round([w, h], node.corner_radii)
     };
-    let dashed_rrect =
-        (rect_like && takes_rrect).then_some((node.corner_radii, node.corner_smoothing));
+    let circle = circle_radius(node, w, h).filter(|_| !dashed);
+    let dashed_rrect = match circle {
+        Some(radius) => Some((CornerRadii::uniform(radius), 0.0)),
+        None => (rect_like && takes_rrect).then_some((node.corner_radii, node.corner_smoothing)),
+    };
     let spec = StrokeSpec {
         weight: stroke.weight,
         align,

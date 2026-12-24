@@ -10,6 +10,7 @@ use crate::ir::{CornerRadii, NodeRecord};
 use crate::raster::corner_radii::{
     MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, radii_arr, stays_smooth,
 };
+use crate::raster::geometry::{build_circle_path, circle_radius};
 
 /// Least and largest distance of a fill under an opaque inside stroke from the outline of its node.
 const FILL_INSET: [f32; 2] = [0.25, 0.5];
@@ -42,6 +43,9 @@ impl RoundedOutline {
     }
 
     pub(super) fn of(node: &NodeRecord, w: f32, h: f32) -> Option<Self> {
+        if let Some(radius) = circle_radius(node, w, h) {
+            return Self::new([w, h], CornerRadii::uniform(radius), 0.0);
+        }
         let is_rect = is_rect_like_kind(node.kind);
         let outline = || Self::new([w, h], node.corner_radii, node.corner_smoothing);
         is_rect.then(outline).flatten()
@@ -64,8 +68,13 @@ impl RoundedOutline {
     /// Whether `path` is this outline, or the fill inset within it under an opaque inside stroke.
     fn fits(&self, path: &PathData) -> bool {
         if path.bounds == self.rect {
-            let own = self.path();
-            return own.is_some_and(|own| PathData::from_tiny_skia_path(&own) == *path);
+            let [x0, y0, x1, y1] = self.rect;
+            let is_circle = [x0, y0, x1] == [0.0, 0.0, y1] && self.radii == [x1 * 0.5; 4];
+            let circle = is_circle.then(|| build_circle_path(x1)).flatten();
+            let own = [self.path(), circle].into_iter().flatten();
+            return own
+                .map(|own| PathData::from_tiny_skia_path(&own))
+                .any(|own| own == *path);
         }
         let ([x0, y0, x1, y1], [left, top, right, bottom]) = (self.rect, path.bounds);
         let gaps = [left - x0, top - y0, x1 - right, y1 - bottom];

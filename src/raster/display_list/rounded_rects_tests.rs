@@ -2,8 +2,8 @@ use super::super::origin_tests::record_export;
 use super::super::record_boolean::test_support::{node, record_root, record_with, solid};
 use super::*;
 use crate::ir::{
-    BooleanOp, ColorRgba, Effect, EffectKind, ExpandedInstance, LayoutBox, MaskKind, NodeId,
-    NodeKind, OccurrenceId, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
+    BooleanOp, ColorRgba, Effect, EffectKind, EllipseArc, ExpandedInstance, LayoutBox, MaskKind,
+    NodeId, NodeKind, OccurrenceId, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{BooleanExpr, EffectSource, PaintCmd};
@@ -194,6 +194,59 @@ fn only_rects_and_frames_have_entries() {
             ..VectorData::default()
         });
         assert!(outlines(&record(vec![root])).is_empty(), "{kind:?}");
+    }
+}
+
+/// An ellipse with an inside stroke that may have dashes.
+fn ellipse(size: [f32; 2], arc: Option<[f32; 3]>, dashes: &[f32]) -> DisplayList {
+    let [w, h] = size;
+    let mut root = round("root", NodeKind::Ellipse, [10.0, 20.0, w, h], [0.0; 4]);
+    root.ellipse_arc = arc.map(|[start_angle, end_angle, inner_radius]| EllipseArc {
+        start_angle,
+        end_angle,
+        inner_radius,
+    });
+    root.strokes = vec![Stroke {
+        dash_pattern: dashes.to_vec(),
+        ..stroke(1.0, StrokeAlign::Inside)
+    }];
+    record(vec![root])
+}
+
+#[test]
+fn whole_circles_are_rounded_rects_and_other_ellipses_are_not() {
+    let ring = |list: &DisplayList| {
+        let mut strokes = list.commands.iter().filter_map(|cmd| match cmd {
+            PaintCmd::StrokePath { stroke, .. } => Some(stroke.dashed_rrect),
+            _ => None,
+        });
+        strokes.next().expect("one stroke")
+    };
+    let circle = RoundedOutline {
+        rect: [0.0, 0.0, 30.0, 30.0],
+        radii: [15.0; 4],
+        is_smoothed: false,
+    };
+    let whole = [0.0, std::f32::consts::TAU, 0.0];
+    for arc in [None, Some(whole)] {
+        let list = ellipse([30.0; 2], arc, &[]);
+        assert_eq!(outlines(&list), [circle]);
+        assert_eq!(ring(&list), Some((CornerRadii::uniform(15.0), 0.0)));
+    }
+    // Dashes follow the outline itself.
+    let dashed = ellipse([30.0; 2], None, &[4.0, 2.0]);
+    assert_eq!((outlines(&dashed), ring(&dashed)), (vec![circle], None));
+    for (size, arc) in [
+        ([30.0, 20.0], None),
+        ([30.0; 2], Some([0.0, 2.0, 0.0])),
+        ([30.0; 2], Some([0.0, whole[1], 0.4])),
+    ] {
+        let list = ellipse(size, arc, &[]);
+        assert_eq!(
+            (outlines(&list), ring(&list)),
+            (vec![], None),
+            "{size:?} {arc:?}"
+        );
     }
 }
 

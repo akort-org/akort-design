@@ -1,8 +1,10 @@
 //! Curved outlines against exact curves, sample by sample: fills, clips, masks, high windings and runs, whole and in slices.
 
-use akort_design::ir::{BlendMode, MaskKind, Transform2D};
+use akort_design::ir::{
+    BlendMode, CornerRadii, MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
+};
 use akort_design::raster::display_list::{
-    DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint, RoundedOutline,
+    DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint, RoundedOutline, StrokeSpec,
 };
 use akort_design::raster::exact::{over, store};
 use akort_design::raster::gpu::ForcedSlices;
@@ -427,5 +429,73 @@ fn runs_of_curved_letters_blend_once() {
                 PAPER
             }
         });
+    }
+}
+
+#[test]
+fn a_circle_is_filled_as_one_and_stroked_between_two_cubic_outlines() {
+    let Some(mut gpu) = Gpu::open("a_circle_is_filled_as_one_and_stroked") else {
+        return;
+    };
+    const RING: [u8; 4] = [90, 10, 60, 255];
+    let view = view(SIZE, Canvas::Double);
+    for (side, place) in [(48.0, at(5.0, 4.0, 1.0)), (31.0, at(9.5, 7.37, 1.0))] {
+        let radius = side * 0.5;
+        // At this inset a circle has the same cubics as the recorded outline of an ellipse.
+        let edge = |inset: f32| {
+            let near = inset + (radius - inset) * (1.0 - 0.552_284_8);
+            let [low, middle, high] = [inset, radius, side - inset];
+            let far = side - near;
+            free(NonZero, |p| {
+                p.move_to(high, middle);
+                p.cubic_to(high, far, far, high, middle, high);
+                p.cubic_to(near, high, low, far, low, middle);
+                p.cubic_to(low, near, near, low, middle, low);
+                p.cubic_to(far, low, high, near, high, middle);
+                p.close();
+            })
+            .moved(place)
+        };
+        let circle = Shape {
+            rounded: rounded([side; 2], [radius; 4], false).rounded,
+            ..edge(0.0)
+        };
+        let regions = [&circle, &edge(0.0), &edge(1.0)].map(|shape| shape.region(view));
+        let draw = |b: &mut DisplayListBuilder| {
+            paint(b, &circle, INK);
+            let path = circle.push(b);
+            b.push_cmd(PaintCmd::StrokePath {
+                path,
+                fill_rule: NonZero,
+                transform: place,
+                node_size: [side; 2],
+                stroke: StrokeSpec {
+                    weight: 1.0,
+                    align: StrokeAlign::Inside,
+                    cap: StrokeCap::None,
+                    join: StrokeJoin::Miter,
+                    miter_limit: 4.0,
+                    dash_pattern: Vec::new(),
+                    dash_offset: 0.0,
+                    dashed_rrect: Some((CornerRadii::uniform(radius), 0.0)),
+                    open_shape: false,
+                    svg_hairline_compat: false,
+                },
+                paint: ResolvedPaint::Solid(unit(RING)),
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            })
+            .unwrap();
+        };
+        check(
+            &mut gpu,
+            &format!("side {side}"),
+            view,
+            draw,
+            |texel, pass| {
+                let [fill, outer, inner] = regions.each_ref().map(|r| r.contains(texel, pass));
+                if outer && !inner { RING } else { ink_if(fill) }
+            },
+        );
     }
 }

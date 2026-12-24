@@ -262,10 +262,42 @@ fn thin_arc_stroke(w: f32, h: f32, arc: EllipseArc, stroke: &Stroke) -> Option<T
     Some(ThinStroke { path, weight })
 }
 
+/// The radius of an `ELLIPSE` that is a whole circle without a hole, which Figma draws like a rounded rect of that radius.
+pub(crate) fn circle_radius(node: &NodeRecord, w: f32, h: f32) -> Option<f32> {
+    let is_ellipse = node.kind == NodeKind::Ellipse && w > 0.0;
+    (is_ellipse && is_circle(w, h, node.ellipse_arc)).then_some(w * 0.5)
+}
+
+fn is_circle(w: f32, h: f32, arc: Option<EllipseArc>) -> bool {
+    let is_whole = |arc: EllipseArc| {
+        is_full_sweep(arc.end_angle - arc.start_angle) && arc.inner_radius <= 1e-4
+    };
+    w == h && arc.is_none_or(is_whole)
+}
+
+/// Four cubics, clockwise from the right, where Skia starts, which sets the phase of dashes.
+pub(crate) fn build_circle_path(side: f32) -> Option<Path> {
+    /// How far the handles are from the corners of the square, as a share of the radius.
+    const NEAR: f32 = 1.0 - 0.552_284_8;
+    let middle = side * 0.5;
+    let (near, far) = (middle * NEAR, side - middle * NEAR);
+    let mut pb = PathBuilder::new();
+    pb.move_to(side, middle);
+    pb.cubic_to(side, far, far, side, middle, side);
+    pb.cubic_to(near, side, 0.0, far, 0.0, middle);
+    pb.cubic_to(0.0, near, near, 0.0, middle, 0.0);
+    pb.cubic_to(far, 0.0, side, near, side, middle);
+    pb.close();
+    pb.finish()
+}
+
 /// `None` for a thin arc, which has no fill area.
 pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Option<Path> {
     if w <= 0.0 || h <= 0.0 || is_thin_arc(arc) {
         return None;
+    }
+    if is_circle(w, h, arc) {
+        return build_circle_path(w);
     }
     let rx = w * 0.5;
     let ry = h * 0.5;

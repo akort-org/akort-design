@@ -106,7 +106,7 @@ fn rounded(side: [f32; 2], radii: [f32; 4], is_smoothed: bool) -> Shape {
             rect: [0.0, 0.0, w, h],
             radii,
             radii_down: radii,
-            is_smoothed,
+            has_cubic_corners: is_smoothed,
             is_stroked: false,
         }),
         rule: NonZero,

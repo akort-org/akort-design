@@ -570,7 +570,7 @@ fn only_upright_and_even_transforms_draw_the_rounded_rect() {
         rect: [0.0, 0.0, 30.0, 20.0],
         radii: [6.0; 4],
         radii_down: [6.0; 4],
-        is_smoothed: false,
+        has_cubic_corners: false,
         is_stroked: false,
     };
     let own = CornerRadii::uniform(6.0);

@@ -502,15 +502,21 @@ fn the_clip_of_a_stored_outline_is_a_cubic_copy_of_the_shape() {
             _ => None,
         });
         let clips: Vec<_> = clips.collect();
-        let [(shape, entry)] = *dl.rounded_rects() else {
-            panic!("expected one entry, got {:?}", dl.rounded_rects());
+        let [(fill, under_stroke), (shape, entry)] = *dl.rounded_rects() else {
+            panic!("expected two entries, got {:?}", dl.rounded_rects());
         };
-        assert_eq!(entry.radii, [6.0; 4]);
+        assert_eq!((under_stroke.radii, entry.radii), ([6.0; 4], [6.0; 4]));
+        assert!(under_stroke.has_cubic_corners && !entry.has_cubic_corners);
+        assert_eq!(dl.path(fill), dl.path(shape));
         let clip = clips[0].0;
         assert_eq!(clips, [(clip, inverted); 2], "both strokes share a copy");
         assert_ne!(clip, shape);
         assert_eq!(dl.path(clip), dl.path(shape));
-        assert_eq!(dl.paths.len(), 3, "the shape, its copy and the outline");
+        assert_eq!(
+            dl.paths.len(),
+            4,
+            "the fill, the shape, its copy and the outline"
+        );
     }
 }
 

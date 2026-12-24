@@ -4,7 +4,7 @@ use super::*;
 use crate::ir::{
     BlendMode, BooleanOp, ColorRgba, Effect, EffectKind, EllipseArc, ExpandedInstance,
     ExportPreset, ExportValue, ImageScaleMode, LayoutBox, MaskKind, NodeId, NodeKind, OccurrenceId,
-    PaintKind, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
+    Paint, PaintKind, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{BooleanExpr, EffectSource, PaintCmd};
@@ -57,7 +57,7 @@ fn outline(radii: [f32; 4]) -> RoundedOutline {
         rect: WHOLE,
         radii,
         radii_down: radii,
-        is_smoothed: false,
+        has_cubic_corners: false,
         is_stroked: false,
     }
 }
@@ -138,7 +138,11 @@ fn radii_are_kept_as_they_are_drawn() {
         let [entry] = outlines(&list)[..] else {
             panic!("{given:?}: {:?}", list.rounded_rects());
         };
-        assert_eq!((entry.rect, entry.is_smoothed), (WHOLE, false), "{given:?}");
+        assert_eq!(
+            (entry.rect, entry.has_cubic_corners),
+            (WHOLE, false),
+            "{given:?}"
+        );
         for (got, want) in entry.radii.iter().zip(drawn) {
             assert!((got - want).abs() <= 1e-5, "{given:?}: {:?}", entry.radii);
         }
@@ -156,7 +160,7 @@ fn smoothing_counts_only_where_it_leaves_plain_corners() {
         outlines(&record(vec![root]))
     };
     let pill = RoundedOutline {
-        is_smoothed: true,
+        has_cubic_corners: true,
         is_stroked: false,
         ..outline([15.0; 4])
     };
@@ -166,6 +170,54 @@ fn smoothing_counts_only_where_it_leaves_plain_corners() {
         smooth([15.0, 15.0, 4.0, 15.0]).is_empty(),
         "one stays smooth"
     );
+}
+
+#[test]
+fn the_fill_of_a_stroked_shape_has_cubic_corners_but_its_clip_and_a_frame_stay_round() {
+    let mut root = card([8.0; 4]);
+    root.clips_content = true;
+    root.children = vec![NodeId::new("child")];
+    let child = node("child", NodeKind::Rectangle, [30.0, 20.0, 40.0, 30.0], &[]);
+    let stroke = |opacity, align| Stroke {
+        paint: Paint {
+            opacity,
+            ..solid(1.0)
+        },
+        ..stroke(0.6, align)
+    };
+    let kinds = [NodeKind::RoundedRectangle, NodeKind::Frame];
+    let cases = [
+        (vec![], false),
+        (vec![stroke(0.0, StrokeAlign::Inside)], false),
+        (vec![stroke(0.1, StrokeAlign::Inside)], true),
+        (vec![stroke(0.1, StrokeAlign::Outside)], true),
+        (vec![stroke(1.0, StrokeAlign::Center)], true),
+    ];
+    for ((strokes, is_cubic), kind) in cases
+        .iter()
+        .flat_map(|case| kinds.map(|kind| (case.clone(), kind)))
+    {
+        let list = record(vec![
+            NodeRecord {
+                kind,
+                strokes,
+                ..root.clone()
+            },
+            child.clone(),
+        ]);
+        let corners = |path| list.rounded_rect(path).map(|r| r.has_cubic_corners);
+        let fill = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::FillPath { path, .. } => Some(*path),
+            _ => None,
+        });
+        let clip = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::PushClip { path, .. } => Some(*path),
+            _ => None,
+        });
+        let is_shape = kind != NodeKind::Frame;
+        assert_eq!(corners(fill.unwrap()), Some(is_cubic && is_shape));
+        assert_eq!(corners(clip.unwrap()), Some(false));
+    }
 }
 
 #[test]
@@ -229,7 +281,7 @@ fn whole_ellipses_have_entries_and_circles_the_ring_of_a_rounded_rect() {
         rect: [0.0, 0.0, 30.0, 30.0],
         radii: [15.0; 4],
         radii_down: [15.0; 4],
-        is_smoothed: false,
+        has_cubic_corners: false,
         is_stroked: true,
     };
     let whole = [0.0, std::f32::consts::TAU, 0.0];
@@ -318,6 +370,7 @@ fn a_fill_inset_under_a_stroke_has_the_whole_outline() {
                 is_stroked: true,
                 ..whole
             });
+            let whole = whole.map(|whole| whole.of_fill(true));
             assert_eq!(list.rounded_rect(fill), whole, "{radii:?}");
             let [x0, y0, x1, y1] = list.path(fill).unwrap().bounds;
             let gaps = [x0, y0, 40.0 - x1, 30.0 - y1];
@@ -556,7 +609,7 @@ fn every_entry_gives_the_path_it_belongs_to() {
             let node_path = build_rounded_rect_path(w, h, n.corner_radii, n.corner_smoothing);
             assert_eq!(own, PathData::from_tiny_skia_path(&node_path.unwrap()));
             entries += 1;
-            smoothed += usize::from(entry.is_smoothed);
+            smoothed += usize::from(entry.has_cubic_corners);
         }
     }
     assert!(entries > 4_000 && smoothed > 500, "{entries}, {smoothed}");

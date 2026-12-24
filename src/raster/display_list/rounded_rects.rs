@@ -30,8 +30,8 @@ pub struct RoundedOutline {
     pub radii: [f32; 4],
     /// The same downwards; other than `radii` only for an uneven ellipse, whose rect has no straight sides.
     pub radii_down: [f32; 4],
-    /// Whether the node asks for smooth corners; none of them has room for it.
-    pub is_smoothed: bool,
+    /// Whether Figma draws the corners as cubics: if the node asks for smooth corners, though none has room for it, and in a fill under a stroke.
+    pub has_cubic_corners: bool,
     /// Whether the node has a stroke, with which Figma draws the outline as a path into the picture of a shadow.
     pub is_stroked: bool,
 }
@@ -49,9 +49,17 @@ impl RoundedOutline {
             rect: [0.0, 0.0, w, h],
             radii,
             radii_down: radii,
-            is_smoothed: smoothing > 0.0,
+            has_cubic_corners: smoothing > 0.0,
             is_stroked: false,
         })
+    }
+
+    /// What the fill of a rect is drawn with: under the stroke of a shape its corners are no true circles, under that of a frame they are.
+    pub(super) fn of_fill(self, has_stroke: bool) -> Self {
+        Self {
+            has_cubic_corners: self.has_cubic_corners || has_stroke,
+            ..self
+        }
     }
 
     pub(super) fn of(node: &NodeRecord, w: f32, h: f32) -> Option<Self> {
@@ -60,7 +68,7 @@ impl RoundedOutline {
                 rect: [0.0, 0.0, w, h],
                 radii: [w * 0.5; 4],
                 radii_down: [h * 0.5; 4],
-                is_smoothed: false,
+                has_cubic_corners: false,
                 is_stroked: false,
             });
         }

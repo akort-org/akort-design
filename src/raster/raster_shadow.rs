@@ -427,7 +427,7 @@ mod tests {
                 rect: [0.0, 0.0, 40.0, 30.0],
                 radii,
                 radii_down: radii,
-                is_smoothed: false,
+                has_cubic_corners: false,
                 is_stroked,
             };
             let path = PathData::from_tiny_skia_path(&rounded.path().unwrap());

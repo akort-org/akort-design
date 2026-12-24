@@ -896,10 +896,15 @@ fn record_fill_targets(
         }
         return Ok(targets);
     }
-    if let Some(inset) = inset_fill_path_for_opaque_inside_stroke(node, w, h) {
-        // Figma fills the whole outline and draws the stroke over it.
-        let inset = PathData::from_tiny_skia_path(&inset);
-        let path = ctx.builder.push_rounded_path(inset, shape.rounded)?;
+    let is_shape = matches!(node.kind, NodeKind::Rectangle | NodeKind::RoundedRectangle);
+    let fill = |rounded: RoundedOutline| rounded.of_fill(is_shape && rounded.is_stroked);
+    let rounded = shape.rounded.map(fill);
+    // Figma fills the whole outline and draws an opaque stroke over it.
+    let inset = inset_fill_path_for_opaque_inside_stroke(node, w, h);
+    let own = shape.path.as_ref().filter(|_| rounded != shape.rounded);
+    if let Some(path) = inset.as_ref().or(own) {
+        let path = PathData::from_tiny_skia_path(path);
+        let path = ctx.builder.push_rounded_path(path, rounded)?;
         return Ok(vec![(path, shape.fill_rule)]);
     }
     Ok(shape.recorded(ctx)?.into_iter().collect())

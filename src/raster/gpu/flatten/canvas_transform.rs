@@ -101,7 +101,7 @@ impl CanvasTransform {
             edges: [x0 * sx + tx, y0 * sy + ty, x1 * sx + tx, y1 * sy + ty],
             radii: outline.radii.map(|radius| f64::from(radius) * across),
             radii_down: outline.radii_down.map(|radius| f64::from(radius) * across),
-            is_smoothed: outline.is_smoothed,
+            is_smoothed: outline.has_cubic_corners,
             used_as: RectUse::Area,
         })
     }

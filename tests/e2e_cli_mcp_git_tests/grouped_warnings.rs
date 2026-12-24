@@ -7,7 +7,7 @@ const CODE: &str = "BlurKernelApproximation";
 const COUNT: usize = 12;
 const MANIFEST: &str = "[[targets]]\nname = \"dots\"\nsource = \"dots.akdesign\"\nnode_id = \"a\"\ntarget_png = \"dots.png\"\n";
 
-/// A dozen ellipses with a shadow that no closed form covers.
+/// A dozen polygons with a shadow whose blur is only close to Figma's.
 fn workspace() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     let mut source =
@@ -16,7 +16,7 @@ fn workspace() -> TempDir {
     for at in 0..COUNT {
         let x = 2 + 9 * at;
         source.push_str(&format!(
-            "    ellipse \"E\" id=\"e{at}\" x={x} y=5 w=6 h=6 fill=#3366ff {{ shadow x=0 y=1 blur=2 color=#112233 }}\n"
+            "    polygon \"E\" id=\"e{at}\" sides=5 x={x} y=5 w=6 h=6 fill=#3366ff {{ shadow x=0 y=1 blur=3 color=#112233 }}\n"
         ));
     }
     source.push_str("  }\n}\n");

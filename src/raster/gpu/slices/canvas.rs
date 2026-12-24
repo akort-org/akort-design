@@ -94,7 +94,7 @@ impl Canvas {
         };
         let offset = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
         let tent = tent_shadow(kind, caster, scale, offset, radius, blend_mode);
-        (!matches!(tent, Ok(Ok(_)))).then_some(radius)
+        tent.is_err().then_some(radius)
     }
 
     /// The box of a shadow command without a closed form, and its blur.

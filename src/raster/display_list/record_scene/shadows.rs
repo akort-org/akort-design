@@ -16,6 +16,7 @@ use super::super::{
 };
 use super::child_boxes::is_rect;
 use super::closed_form::{Content, ShadowShape, closed_form_rect, visible_strokes};
+use super::cutouts::Cutout;
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
 
@@ -151,6 +152,19 @@ pub(super) fn is_container(node: &NodeRecord) -> bool {
 
 pub(super) fn is_unclipped_frame(node: &NodeRecord) -> bool {
     !node.clips_content && is_frame(node)
+}
+
+/// Is there a drop shadow that is not drawn behind the node?
+pub(super) fn hides_shadow(node: &NodeRecord) -> bool {
+    has_visible_effect(node, |kind| {
+        matches!(
+            kind,
+            EffectKind::DropShadow {
+                show_shadow_behind_node: false,
+                ..
+            }
+        )
+    })
 }
 
 pub(super) fn has_visible_fill(node: &NodeRecord) -> bool {
@@ -582,7 +596,7 @@ pub(in crate::raster::display_list) fn record_drop_shadows(
     source: EffectSource,
     size: [f32; 2],
 ) -> DesignResult<()> {
-    let shadows = push_drop_shadows(ctx, node, source, None, Transform2D::identity())?;
+    let shadows = push_drop_shadows(ctx, node, source, &[])?;
     settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
 }
 
@@ -591,8 +605,7 @@ pub(super) fn push_drop_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
-    clip_knockout: Option<(PathId, PathFillRule)>,
-    world_ts: Transform2D,
+    cutouts: &[Cutout],
 ) -> DesignResult<Vec<RecordedShadow>> {
     let mut recorded = Vec::new();
     for (effect, drawn) in node.effects.iter().enumerate().filter(|(_, e)| e.visible) {
@@ -607,12 +620,16 @@ pub(super) fn push_drop_shadows(
         {
             // A clipping unfilled frame with `show_shadow_behind_node == false` knocks out its own clip box
             // so the shadow of its children does not bleed into transparent gaps inside the frame.
-            let knockout = clip_knockout.filter(|_| !show_shadow_behind_node);
-            if let Some((path, fill_rule)) = knockout {
+            let cutouts = if show_shadow_behind_node {
+                &[]
+            } else {
+                cutouts
+            };
+            for cutout in cutouts {
                 ctx.builder.push_cmd(PaintCmd::PushClip {
-                    path,
-                    fill_rule,
-                    transform: world_ts,
+                    path: cutout.path,
+                    fill_rule: cutout.fill_rule,
+                    transform: cutout.transform,
                     inverted: true,
                 })?;
             }
@@ -627,7 +644,7 @@ pub(super) fn push_drop_shadows(
                 is_layered: false,
             })?;
             recorded.push(RecordedShadow { command, effect });
-            if knockout.is_some() {
+            for _ in cutouts {
                 ctx.builder.push_cmd(PaintCmd::PopClip)?;
             }
         }

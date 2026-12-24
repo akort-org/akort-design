@@ -9,12 +9,12 @@ use super::super::record_silhouette::to_scene;
 use super::super::{PathData, PathVerb};
 use super::NodeFrame;
 
-fn scene_box(ts: &Transform2D, w: f32, h: f32) -> [f32; 4] {
+pub(super) fn scene_box(ts: &Transform2D, w: f32, h: f32) -> [f32; 4] {
     let corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
     PathData::compute_bounds(&corners.map(|corner| to_scene(ts, corner)))
 }
 
-fn shown_children<'n>(
+pub(super) fn shown_children<'n>(
     ctx: &RecordContext<'n>,
     occ: &'n ResolvedOccurrence<'n>,
 ) -> impl Iterator<Item = ResolvedOccurrence<'n>> {
@@ -56,6 +56,22 @@ fn placed(
     let (x, y, w, h) = resolve_occurrence_box(ctx.resolved, id, node, origin);
     let ts = ctx.resolve_occurrence_scene_transform(id, node, parent, origin, None, x, y, w, h);
     ([w, h], ts)
+}
+
+pub(super) fn child_frame(
+    ctx: &RecordContext<'_>,
+    parent: NodeFrame,
+    child: &ResolvedOccurrence<'_>,
+) -> NodeFrame {
+    let (node, origin) = (child.node.as_ref(), Some(parent.abs_origin));
+    let (x, y, ..) = resolve_occurrence_box(ctx.resolved, &child.occ_id, node, origin);
+    let ([w, h], world_ts) = placed(ctx, parent, child);
+    NodeFrame {
+        world_ts,
+        abs_origin: (x, y),
+        w,
+        h,
+    }
 }
 
 /// How far the box of a child stays inside each side of its parent, in units of the parent; negative beyond it.

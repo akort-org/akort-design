@@ -35,6 +35,7 @@ mod blurred_group;
 mod child_boxes;
 mod clip_reach;
 mod closed_form;
+mod cutouts;
 mod isolation;
 mod masks;
 mod shadows;
@@ -47,6 +48,7 @@ use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect, lone_child_shape, lone_shape, visible_strokes};
+use cutouts::{Cutout, child_cutouts};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
@@ -673,7 +675,14 @@ fn record_node_content(
             None if body == ShadowBody::Content && node.clips_content => shape.recorded(ctx)?,
             None => None,
         };
-        shadows = push_drop_shadows(ctx, node, source, clip_knockout, world_ts)?;
+        let own = clip_knockout.map(|(path, fill_rule)| Cutout {
+            path,
+            fill_rule,
+            transform: world_ts,
+        });
+        let mut cutouts = child_cutouts(ctx, occ, frame, body, &mut shape)?;
+        cutouts.extend(own);
+        shadows = push_drop_shadows(ctx, node, source, &cutouts)?;
     }
     let drop_shadows = shadows.len();
 

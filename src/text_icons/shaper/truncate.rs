@@ -8,6 +8,7 @@ use crate::ir::{PositionedGlyph, ShapedGlyphRun, TextAlign, TextStyle};
 use super::advances::settle_advances;
 use super::font_resolve::{ShaperState, ShapingDiagnostics, build_attrs, undrawn_axes};
 use super::layout::{effective_line_height, sanitize_font_size};
+use super::line_end::trim_line_end;
 use super::metrics::{
     BudgetTracker, KeptVisualLine, LineGlyphItem, ParagraphLayoutOpts, layout_scratch_estimate,
     reserve_vec_push,
@@ -530,8 +531,9 @@ pub(super) fn shape_and_layout_paragraph(
         feature_boundaries,
     );
     settle_advances(font_system, &mut shape_line, attrs_list, opts.font_size);
+    let hanging = trim_line_end(&mut shape_line, line_str, attrs_list, opts.has_break);
     let rtl = shape_line.rtl;
-    let layout_lines = shape_line.layout(
+    let mut layout_lines = shape_line.layout(
         opts.font_size,
         opts.width_opt,
         opts.wrap,
@@ -539,6 +541,7 @@ pub(super) fn shape_and_layout_paragraph(
         None,
         Hinting::Disabled,
     );
+    hanging.restore(&mut layout_lines);
     (rtl, layout_lines)
 }
 

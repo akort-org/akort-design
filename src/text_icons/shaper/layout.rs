@@ -211,6 +211,7 @@ pub(super) fn shape_with_state(
                         width_opt: Some(first_line_w),
                         wrap,
                         align,
+                        has_break: has_next_para,
                     },
                 );
 
@@ -337,6 +338,7 @@ pub(super) fn shape_with_state(
                         width_opt: Some(max_w),
                         wrap,
                         align,
+                        has_break: has_next_para,
                     },
                 );
 
@@ -394,6 +396,7 @@ pub(super) fn shape_with_state(
                     width_opt,
                     wrap,
                     align,
+                    has_break: has_next_para,
                 },
             );
 

@@ -22,7 +22,7 @@ use crate::ir::{
 use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
 
-pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r28");
+pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r29");
 pub const SCHEMA_VERSION: &str = "fig-kiwi-101";
 pub const DESIGN_CACHE_DIR: &str = ".akort/design-cache";
 const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;

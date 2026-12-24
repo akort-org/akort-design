@@ -151,6 +151,8 @@ pub(super) struct ParagraphLayoutOpts {
     pub(super) width_opt: Option<f32>,
     pub(super) wrap: Wrap,
     pub(super) align: Align,
+    /// Whether a line break follows the paragraph.
+    pub(super) has_break: bool,
 }
 
 #[derive(Clone, Copy)]

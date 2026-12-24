@@ -2,6 +2,7 @@ mod advances;
 mod font_metrics;
 mod font_resolve;
 mod layout;
+mod line_end;
 mod metrics;
 mod truncate;
 

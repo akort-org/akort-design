@@ -673,6 +673,12 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
 fn format_layer_override(out: &mut String, layer: &LayerOverride) {
     out.push_str(" layer {");
     let attrs_start = out.len();
+    if let Some(name) = &layer.name {
+        let _ = write!(out, " name=\"{}\"", escape_str(name));
+    }
+    if let Some(locked) = layer.locked {
+        let _ = write!(out, " locked={locked}");
+    }
     if let Some(arc) = layer.arc_data {
         let _ = write!(
             out,

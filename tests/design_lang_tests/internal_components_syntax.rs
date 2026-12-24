@@ -246,6 +246,8 @@ fn font(font: LayerFontOverride) -> LayerOverride {
 #[test]
 fn full_layer_override_has_fixed_attribute_order() {
     let layer = LayerOverride {
+        name: Some("a \"b\"".into()),
+        locked: Some(true),
         arc_data: Some(EllipseArc {
             start_angle: 0.0,
             end_angle: 1.5,
@@ -281,7 +283,7 @@ fn full_layer_override_has_fixed_attribute_order() {
     };
     assert_layer_line(
         layer,
-        "arc=[0, 1.5, 0.5] stroke-weight=5 pt=11 pr=13 pb=14 pl=12 gap=9 row-gap=4 w=hug h=fill \
+        "name=\"a \\\"b\\\"\" locked=true arc=[0, 1.5, 0.5] stroke-weight=5 pt=11 pr=13 pb=14 pl=12 gap=9 row-gap=4 w=hug h=fill \
          font=\"Inter\" font-style=\"Bold\" font-weight=700 italic=true font-size=30 \
          line-height=20 letter-spacing=2% auto-resize=height truncate=true max-lines=2 \
          align=right align-v=center",

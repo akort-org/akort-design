@@ -10,7 +10,7 @@ use crate::kiwi::convert::asset_refs::record_absent_library_style;
 use crate::kiwi::convert::import_pass::ImportPurpose;
 use crate::kiwi::convert::node_import::NodeProjectionCtx;
 use crate::kiwi::convert::paints::effect_for;
-use crate::kiwi::convert::text::text_decoration_from_wire;
+use crate::kiwi::convert::text::{LAYOUT_VERSIONS, text_decoration_from_wire};
 use crate::kiwi::convert::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_unset_guid, stroke_align_from_wire,
     stroke_cap_from_wire,
@@ -40,6 +40,34 @@ const TEXT_FIELDS: [&str; 9] = [
     "textDecorationSkipInk",
 ];
 const FEATURE_FIELDS: &str = "fontVariant";
+
+/// Text properties that the language has no word for, and whether a row states something else than what a text without
+/// them has.
+const WORDLESS: [(&str, &str, fn(&K) -> bool); 3] = [
+    (
+        "InstanceOverrideLinkIgnored",
+        "an instance gives a nested text another link; the original data is kept for export, but the language has no word for links",
+        |row| row.field("hyperlink").is_some(),
+    ),
+    (
+        "InstanceOverrideOpticalSizeIgnored",
+        "an instance detaches the optical size of a nested text from its font size; the original data is kept for export, but the language has no word for it",
+        |row| {
+            let detached = row.field("detachOpticalSizeFromFontSize");
+            detached.and_then(K::as_bool) == Some(true)
+        },
+    ),
+    (
+        "InstanceOverrideLayoutVersionIgnored",
+        "an instance keeps a nested text in an older text layout of Figma; the original data is kept for export, but a text that is laid out again gets today's",
+        |row| {
+            LAYOUT_VERSIONS.iter().any(|(field, today)| {
+                let stated = row.field(field).and_then(K::as_u32);
+                stated.is_some_and(|stated| stated != *today)
+            })
+        },
+    ),
+];
 
 fn states_ignored_text_style(row: &K) -> bool {
     let is_ignored =
@@ -100,6 +128,13 @@ pub(super) fn visual_from_row(
         let node = target.to_string();
         let mut diagnostics = ctx.diagnostics.borrow_mut();
         diagnostics.record(TEXT_IGNORED, TEXT_IGNORED_MESSAGE, Some(&node));
+    }
+    for (code, message, states) in WORDLESS {
+        if states(row) {
+            let node = target.to_string();
+            let mut diagnostics = ctx.diagnostics.borrow_mut();
+            diagnostics.record(code, message, Some(&node));
+        }
     }
     let fields = stated_visual(row, target, ctx);
     if fields.is_empty() {
@@ -467,6 +502,24 @@ mod tests {
         let (visual, diagnostics) = read(ImportPurpose::RenderOnly, fields);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         visual.map_or_else(Vec::new, |visual| visual.fields().to_vec())
+    }
+
+    #[test]
+    fn a_text_field_without_a_word_is_reported_only_where_it_says_something() {
+        let found = |field: &str, value: K| -> Vec<&str> {
+            let row = K::Object([(field.to_owned(), value)].into());
+            let states = WORDLESS.iter().filter(|(.., states)| states(&row));
+            states.map(|(code, ..)| *code).collect()
+        };
+        let link = K::Object([("url".to_owned(), K::String("https://a.b".into()))].into());
+        assert_eq!(found("hyperlink", link), ["InstanceOverrideLinkIgnored"]);
+        let detach = "detachOpticalSizeFromFontSize";
+        let code = "InstanceOverrideOpticalSizeIgnored";
+        assert_eq!(found(detach, K::Bool(true)), [code]);
+        assert!(found(detach, K::Bool(false)).is_empty());
+        let code = "InstanceOverrideLayoutVersionIgnored";
+        assert_eq!(found("textUserLayoutVersion", K::Uint(4)), [code]);
+        assert!(found("textUserLayoutVersion", K::Uint(5)).is_empty());
     }
 
     #[test]

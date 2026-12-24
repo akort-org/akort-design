@@ -72,6 +72,8 @@ pub(super) fn layer_from_row(
         None => LayoutMode::None,
     };
     let layer = LayerOverride {
+        name: label(row, "name").map(Into::into),
+        locked: row.field("locked").and_then(K::as_bool),
         arc_data: arc_from_row(row),
         stroke_weight: float(row, "strokeWeight"),
         padding: stated(padding_from_row(row)),
@@ -313,6 +315,12 @@ fn row_fields(
         return Err("a value is not finite");
     }
     let mut out = BTreeMap::new();
+    if let Some(name) = &layer.name {
+        out.insert("name".to_owned(), K::String(name.to_string()));
+    }
+    if let Some(locked) = layer.locked {
+        out.insert("locked".to_owned(), K::Bool(locked));
+    }
     if let Some(arc) = layer.arc_data {
         let angles = [
             ("startingAngle", arc.start_angle),
@@ -537,6 +545,19 @@ mod tests {
             ("strokeWeight", K::Float(f32::INFINITY)),
         ]);
         assert_eq!(layer_from_row(&row, None, None), None);
+    }
+
+    #[test]
+    fn a_name_and_a_lock_round_trip() {
+        let row = obj([
+            ("name", K::String("Now".into())),
+            ("locked", K::Bool(false)),
+        ]);
+        let layer = assert_round_trip(&row, &LayerTarget::default());
+        assert_eq!(
+            (layer.name.as_deref(), layer.locked),
+            (Some("Now"), Some(false))
+        );
     }
 
     #[test]

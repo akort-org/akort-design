@@ -11,7 +11,7 @@ use crate::lang::lexer::TokenKind;
 use super::Parser;
 use super::primitives::token_desc;
 
-const LAYER_KEYS_HINT: &str = "supported attributes: arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v";
+const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v";
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
@@ -219,6 +219,8 @@ impl<'a> Parser<'a> {
             let key = self.expect_ident_str(&key_tok)?;
             self.expect_token(TokenKind::Eq, "`=`")?;
             match key.as_str() {
+                "name" => layer.name = Some(self.expect_string("layer name")?.into()),
+                "locked" => layer.locked = Some(self.expect_bool("locked")?),
                 "arc" => {
                     let vals = self.parse_f32_array(3, "arc")?;
                     layer.arc_data = Some(EllipseArc {

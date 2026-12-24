@@ -645,7 +645,7 @@ pub(super) fn build_text_data_kiwi(
 
 /// The rules by which Figma lays out a new text; a text without them gets old ones, which round no line height and
 /// know no trim. All 3,254 texts of umcode and vesuvite have these. An imported text keeps its own.
-const LAYOUT_VERSIONS: [(&str, u32); 3] = [
+pub(super) const LAYOUT_VERSIONS: [(&str, u32); 3] = [
     ("textUserLayoutVersion", 5),
     ("textExplicitLayoutVersion", 1),
     ("textBidiVersion", 1),

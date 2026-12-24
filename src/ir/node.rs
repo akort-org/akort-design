@@ -294,6 +294,10 @@ fn set_if_some<T: Copy>(target: &mut T, value: Option<T>) {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LayerOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc_data: Option<EllipseArc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke_weight: Option<f32>,
@@ -345,7 +349,9 @@ impl LayerOverride {
         fn unset<T: Default + PartialEq>(group: &Option<T>) -> bool {
             group.as_ref().is_none_or(|g| *g == T::default())
         }
-        self.arc_data.is_none()
+        self.name.is_none()
+            && self.locked.is_none()
+            && self.arc_data.is_none()
             && self.stroke_weight.is_none()
             && unset(&self.padding)
             && unset(&self.spacing)
@@ -365,7 +371,8 @@ impl LayerOverride {
                 .sum()
         });
         let visual = self.visual.as_ref().map_or(0, |v| v.heap_bytes());
-        std::mem::size_of::<Self>() + strings + visual
+        let name = self.name.as_deref().map_or(0, str::len);
+        std::mem::size_of::<Self>() + name + strings + visual
     }
 
     /// Every `f32` that is set, for finiteness checks.
@@ -399,6 +406,10 @@ impl LayerOverride {
 
     /// Sets the stated properties on `node`; padding and spacing need auto layout, font and text box need text.
     pub fn apply_to(&self, node: &mut NodeRecord) {
+        if let Some(name) = &self.name {
+            node.name = name.to_string();
+        }
+        set_if_some(&mut node.locked, self.locked);
         if let Some(arc) = self.arc_data {
             node.ellipse_arc = Some(arc);
         }

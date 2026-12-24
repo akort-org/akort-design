@@ -43,6 +43,8 @@ fn visual(fields: Vec<VisualField>) -> Box<LayerVisualOverride> {
 
 fn full_layer(v: f32) -> LayerOverride {
     LayerOverride {
+        name: Some("layer".into()),
+        locked: Some(true),
         arc_data: Some(EllipseArc {
             start_angle: v,
             end_angle: v,

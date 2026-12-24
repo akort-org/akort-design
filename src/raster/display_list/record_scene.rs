@@ -46,7 +46,7 @@ use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect, lone_shape};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
-pub(crate) use masks::{effective_mask_kind, stroked_mask};
+pub(crate) use masks::{effective_mask_kind, is_blank_mask, stroked_mask};
 use shadows::{
     PaintedCaster, ShadowBody, empty_source, has_visible_effect, has_visible_fill, is_container,
     is_unclipped_frame, painted_caster, push_drop_shadows, push_inner_shadows, record_node_strokes,
@@ -390,9 +390,9 @@ fn record_vector_mask(
     let NodeFrame { world_ts, w, h, .. } = mask_frame(ctx, mask, parent_world_ts, parent_origin);
     let mut shape = ShapePath::build(ctx, mask.node.as_ref(), w, h)?;
     let (path, fill_rule) = match shape.recorded(ctx)? {
-        Some(recorded) => recorded,
+        Some(recorded) if !is_blank_mask(&mask.node, !mask.children.is_empty()) => recorded,
         // A mask without geometry has zero coverage, so the masked siblings stay hidden.
-        None => (
+        _ => (
             ctx.builder.push_path(PathData::empty())?,
             PathFillRule::NonZero,
         ),

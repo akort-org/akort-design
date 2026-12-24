@@ -297,6 +297,33 @@ fn only_an_opaque_square_rect_that_covers_all_cuts_without_its_luminance() {
 }
 
 #[test]
+fn a_vector_mask_without_any_paint_hides_all_but_a_frame_with_a_child_cuts() {
+    let cuts = |change: &dyn Fn(&mut NodeRecord)| {
+        let mut mask = node("m", NodeKind::Rectangle, BOX, &[]);
+        (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Vector));
+        change(&mut mask);
+        let root = node("root", NodeKind::Group, BOX, &["m", "a"]);
+        let nodes = vec![root, mask, filled("a", 0.5), filled("b", 0.5)];
+        let list = record_root(nodes, &ResolvedView::default(), "root");
+        let paths = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::PushMaskGroup { vector_mask, .. } => *vector_mask,
+            _ => None,
+        });
+        !list.path(paths.unwrap().0).unwrap().is_empty()
+    };
+    assert!(!cuts(&|_| {}));
+    assert!(!cuts(&|mask| {
+        mask.fills = vec![solid(0.5)];
+        mask.fills[0].visible = false;
+    }));
+    assert!(cuts(&|mask| mask.fills = vec![solid(0.5)]));
+    assert!(!cuts(&|mask| mask.kind = NodeKind::Frame));
+    assert!(cuts(&|mask| {
+        (mask.kind, mask.children) = (NodeKind::Frame, vec![NodeId::new("b")]);
+    }));
+}
+
+#[test]
 fn a_vector_mask_cuts_with_its_strokes() {
     let tags_of = |fills: Vec<Paint>, align: Option<StrokeAlign>| {
         let mut mask = node("m", NodeKind::Ellipse, BOX, &[]);

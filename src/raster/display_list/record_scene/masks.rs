@@ -43,8 +43,16 @@ fn is_opaque_rect(node: &NodeRecord) -> bool {
         && !has_visible_effect(node, |_| true)
 }
 
+/// Whether nothing at all is painted by a vector mask, which then hides all it masks; `has_children` if there may be more to it.
+pub(crate) fn is_blank_mask(node: &NodeRecord, has_children: bool) -> bool {
+    let may_be_seen_elsewhere = has_children
+        || !node.kind.has_single_outline()
+        || (node.kind == NodeKind::Image && node.image_asset.is_some());
+    !may_be_seen_elsewhere && !has_visible_fill(node) && visible_strokes(node).next().is_none()
+}
+
 /// The node to draw in place of a vector mask whose strokes reach where its outline does not: they cut too, and
-/// without a fill they cut alone. A mask without fill and stroke cuts with its outline.
+/// without a fill they cut alone. A frame without both cuts with its outline if it has children.
 pub(crate) fn stroked_mask(node: &NodeRecord) -> Option<NodeRecord> {
     let has_fill = has_visible_fill(node);
     let mut strokes = visible_strokes(node).peekable();

@@ -206,6 +206,7 @@ fn sibling_masks_alpha_luminance_vector_match_in_raster_and_svg() {
     let mut vmask = make_node("vmask", NodeKind::Ellipse, 0.0, 0.0, 32.0, 32.0);
     vmask.is_mask = true;
     vmask.mask_kind = Some(MaskKind::Vector);
+    vmask.fills.push(solid_paint(1.0, 0.0, 0.0, 0.5));
     let mut vtarget = make_node("vtarget", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
     vtarget.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
     let mut zero_mask = make_node("zmask", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);

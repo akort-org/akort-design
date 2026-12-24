@@ -229,24 +229,30 @@ pub(super) fn stroke_align_to_wire(a: StrokeAlign) -> &'static str {
     }
 }
 
-pub(super) fn stroke_cap_from_wire(s: Option<&str>) -> StrokeCap {
-    match s {
-        Some("ROUND") => StrokeCap::Round,
-        Some("SQUARE") => StrokeCap::Square,
-        Some("ARROW_LINES") => StrokeCap::LineArrow,
-        Some("ARROW_EQUILATERAL") => StrokeCap::TriangleArrow,
-        _ => StrokeCap::None,
-    }
+const STROKE_CAPS: [(StrokeCap, &str); 8] = [
+    (StrokeCap::None, "NONE"),
+    (StrokeCap::Round, "ROUND"),
+    (StrokeCap::Square, "SQUARE"),
+    (StrokeCap::LineArrow, "ARROW_LINES"),
+    (StrokeCap::TriangleArrow, "ARROW_EQUILATERAL"),
+    (StrokeCap::TriangleFilled, "TRIANGLE_FILLED"),
+    (StrokeCap::Diamond, "DIAMOND_FILLED"),
+    (StrokeCap::Circle, "CIRCLE_FILLED"),
+];
+
+/// Whether the text can say this cap; any other is imported as none and must be reported.
+pub(super) fn is_known_stroke_cap(name: &str) -> bool {
+    STROKE_CAPS.iter().any(|(_, wire)| *wire == name)
 }
 
-pub(super) fn stroke_cap_to_wire(c: StrokeCap) -> &'static str {
-    match c {
-        StrokeCap::None => "NONE",
-        StrokeCap::Round => "ROUND",
-        StrokeCap::Square => "SQUARE",
-        StrokeCap::LineArrow => "ARROW_LINES",
-        StrokeCap::TriangleArrow => "ARROW_EQUILATERAL",
-    }
+pub(super) fn stroke_cap_from_wire(name: Option<&str>) -> StrokeCap {
+    let found = STROKE_CAPS.iter().find(|(_, wire)| Some(*wire) == name);
+    found.map_or(StrokeCap::None, |(cap, _)| *cap)
+}
+
+pub(super) fn stroke_cap_to_wire(cap: StrokeCap) -> &'static str {
+    let found = STROKE_CAPS.iter().find(|(known, _)| *known == cap);
+    found.map_or("NONE", |(_, wire)| wire)
 }
 
 pub(super) fn stroke_join_from_wire(s: Option<&str>) -> StrokeJoin {

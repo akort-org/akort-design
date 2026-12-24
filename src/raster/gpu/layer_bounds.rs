@@ -5,19 +5,18 @@ use std::ops::Range;
 
 use super::replay_effects::blur_reach;
 use crate::error::DesignResult;
-use crate::ir::{MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D};
+use crate::ir::{MaskKind, StrokeAlign, StrokeJoin, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
     PathVerb, StrokeSpec,
 };
 use crate::raster::effects::{clamp_effect_sigma, layer_blur_px, scaled_effect_i64, tent_reach_px};
+use crate::raster::paint::CapShape;
 use crate::raster::raster_shadow::lattice_reach_px;
 
 /// Eight f32 rounding errors, relative to the largest term of a mapped coordinate.
 const F32_SLACK: f64 = 1.0 / 2_097_152.0;
-/// Reach of an arrow cap in weights of at least 1: its wings lie sqrt(3^2 + 1.5^2) from the tip and may be stroked half a weight wide.
-const ARROW_REACH: f64 = 4.0;
 /// Pixels around a stroke for the stroker's tolerance and for hairlines, which are one pixel wide at any scale.
 const STROKE_PAD_PX: f64 = 2.0;
 /// Pixels that every isolated layer and blur region keeps around its content besides the blur reach.
@@ -485,8 +484,8 @@ impl<'d> Scene<'d> {
             StrokeJoin::Bevel | StrokeJoin::Round => 1.0,
         };
         let arrow = match spec.cap {
-            StrokeCap::LineArrow | StrokeCap::TriangleArrow => ARROW_REACH * weight.max(1.0),
-            StrokeCap::None | StrokeCap::Round | StrokeCap::Square => 0.0,
+            cap if CapShape::is_head(cap) => f64::from(CapShape::of(cap).reach) * weight,
+            _ => 0.0,
         };
         // A square cap reaches sqrt(2) radii from its end point.
         let reach = (radius * miter.max(SQRT_2)).max(arrow);

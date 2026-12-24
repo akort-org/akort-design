@@ -133,3 +133,32 @@ fn a_vertex_that_does_not_exist_is_an_error() {
         assert!(error.to_string().contains(message), "{row}: {error}");
     }
 }
+
+#[test]
+fn every_cap_reaches_the_wire_and_comes_back() {
+    let caps = [
+        ("none", None),
+        ("round", Some("ROUND")),
+        ("square", Some("SQUARE")),
+        ("line-arrow", Some("ARROW_LINES")),
+        ("triangle-arrow", Some("ARROW_EQUILATERAL")),
+        ("triangle-filled", Some("TRIANGLE_FILLED")),
+        ("diamond", Some("DIAMOND_FILLED")),
+        ("circle", Some("CIRCLE_FILLED")),
+    ];
+    let nodes = caps.map(|(cap, _)| {
+        format!(
+            r##"    vector "{cap}" id="v-{cap}" x=10 y=10 w=90 h=40 path="M 0 40 L 90 0" winding="NONE" {{
+      stroke #000000 weight=2 align=center cap={cap}
+    }}"##
+        )
+    });
+    let wire = stable(&nodes.join("\n"));
+    for (cap, want) in caps {
+        let stored = wire
+            .node(cap)
+            .field("strokeCap")
+            .and_then(KiwiValue::as_str);
+        assert_eq!(stored.filter(|name| *name != "NONE"), want, "{cap}");
+    }
+}

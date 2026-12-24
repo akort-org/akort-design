@@ -482,6 +482,9 @@ fn fmt_stroke_cap(c: StrokeCap) -> &'static str {
         StrokeCap::Square => "square",
         StrokeCap::LineArrow => "line-arrow",
         StrokeCap::TriangleArrow => "triangle-arrow",
+        StrokeCap::TriangleFilled => "triangle-filled",
+        StrokeCap::Diamond => "diamond",
+        StrokeCap::Circle => "circle",
     }
 }
 

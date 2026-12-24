@@ -21,6 +21,7 @@ use crate::raster::geometry::{
 };
 use crate::raster::paint::{
     build_arrow_caps_path_budgeted, dash_and_stroke_budgeted, fit_and_stroke_budgeted,
+    line_between_heads,
 };
 use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
@@ -494,9 +495,6 @@ fn report_approximate_stroke(
     ctx.emit_diag("RoundedStrokeApproximation", node.id.as_str(), msg)
 }
 
-/// The edges of a stroke are fitted as if it were drawn this much larger.
-const STROKE_FIT: f32 = 8.0;
-
 pub(crate) fn expand_stroke_path_for_scale(
     path: &PathData,
     node_size: [f32; 2],
@@ -512,12 +510,6 @@ pub(crate) fn expand_stroke_path_for_scale(
         active_res_scale.max(1.0)
     } else {
         1.0
-    };
-    // At its own scale the edge beside a quarter circle is off by a tenth of a pixel in places.
-    let scale = if spec.svg_hairline_compat {
-        scale
-    } else {
-        scale * STROKE_FIT
     };
     let align = if spec.open_shape {
         A::Center
@@ -546,14 +538,12 @@ pub(crate) fn expand_stroke_path_for_scale(
     // An icon keeps the dashes of SVG, which build_skia_stroke_from_spec puts into the stroke.
     let stroked = if spec.svg_hairline_compat {
         dash_and_stroke_budgeted(&skia_path, &spec.dash_pattern, &mut st, scale, budget)?
+    } else if let Some(line) = line_between_heads(&skia_path, spec.cap, spec.weight) {
+        fit_and_stroke_budgeted(&line, &spec.dash_pattern, &mut st, scale, budget)?
     } else {
-        fit_and_stroke_budgeted(&skia_path, &spec.dash_pattern, &mut st, scale, budget)?
+        None
     };
-    let Some((stroked, res)) = stroked else {
-        return Ok(None);
-    };
-    let stroke_path = PathData::from_tiny_skia_path(&stroked);
-    drop((stroked, res));
+    let line = stroked.map(|(line, _res)| PathData::from_tiny_skia_path(&line));
 
     let align_clip = match align {
         A::Center => StrokeAlignClip::None,
@@ -570,6 +560,15 @@ pub(crate) fn expand_stroke_path_for_scale(
     };
     let arrow_caps_path = build_arrow_caps_path_budgeted(&skia_path, &arrow, scale, budget)?
         .map(|(ap, _)| PathData::from_tiny_skia_path(&ap));
+    let Some(stroke_path) = line else {
+        // The heads of a short line leave nothing of it.
+        return Ok(arrow_caps_path.map(|heads| ExpandedStroke {
+            stroke_path: heads,
+            fill_rule: PathFillRule::NonZero,
+            align_clip,
+            arrow_caps_path: None,
+        }));
+    };
     let joined = arrow_caps_path
         .as_ref()
         .filter(|_| align_clip == StrokeAlignClip::None)

@@ -38,6 +38,11 @@ pub(crate) fn dashes_of<'a>(
     Ok(dashes.map(|(path, res)| (Cow::Owned(path), Some(res))))
 }
 
+/// The edges of a stroke are fitted as if it were drawn this much larger.
+///
+/// At its own scale the edge beside a quarter circle is off by a tenth of a pixel in places.
+const STROKE_FIT: f32 = 8.0;
+
 /// The area of a stroke whose dashes fit each segment of `path`; `None` without any.
 pub(crate) fn fit_and_stroke_budgeted(
     path: &Path,
@@ -49,13 +54,13 @@ pub(crate) fn fit_and_stroke_budgeted(
     let Some((dashes, _res)) = dashes_of(path, pattern, budget)? else {
         return Ok(None);
     };
-    dash_and_stroke_budgeted(&dashes, &[], stroke, res_scale, budget)
+    dash_and_stroke_budgeted(&dashes, &[], stroke, res_scale * STROKE_FIT, budget)
 }
 
 /// Of a length in px and of the place of a length on its side.
 const ACCURACY: f64 = 1e-6;
 
-struct Side {
+pub(super) struct Side {
     segment: PathSeg,
     length: f64,
 }
@@ -68,6 +73,24 @@ struct Span {
 }
 
 impl Side {
+    pub(super) fn length(&self) -> f64 {
+        self.length
+    }
+
+    pub(super) fn point_at(&self, length: f64) -> kurbo::Point {
+        self.segment.eval(self.parameter_at(length))
+    }
+
+    /// Adds the part between two lengths along the side.
+    pub(super) fn push_between(&self, from: f64, to: f64, starts: bool, pb: &mut PathBuilder) {
+        let span = Span {
+            side: 0,
+            from: self.parameter_at(from),
+            to: self.parameter_at(to),
+        };
+        self.push_to(&span, starts, pb);
+    }
+
     /// The parameter where `length` of the side lies behind.
     fn parameter_at(&self, length: f64) -> f64 {
         if length <= 0.0 {
@@ -134,7 +157,7 @@ impl Side {
 }
 
 /// The subpaths of `path`, each with whether it is closed.
-fn contours(path: &Path) -> Vec<(Vec<Side>, bool)> {
+pub(super) fn contours(path: &Path) -> Vec<(Vec<Side>, bool)> {
     let of = |p: Point| kurbo::Point::new(f64::from(p.x), f64::from(p.y));
     let mut out: Vec<(Vec<Side>, bool)> = Vec::new();
     let (mut start, mut last) = (kurbo::Point::ZERO, kurbo::Point::ZERO);

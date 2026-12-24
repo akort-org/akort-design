@@ -2,6 +2,7 @@ use crate::ir::{
     ConstraintAxis, Constraints, EffectKind, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap,
     StrokeJoin, Transform2D, normalize_f32,
 };
+use crate::raster::vector_outline::heads_bounds;
 
 fn sanitize_non_neg(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
@@ -234,15 +235,7 @@ fn line_stroke_expansion(stroke: &Stroke, w: f32, h: f32) -> (f32, f32, f32, f32
     if weight <= 0.0 || len <= 1e-6 {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    match stroke.cap {
-        StrokeCap::LineArrow | StrokeCap::TriangleArrow => {
-            let pad = weight.max(1.0) * 3.0;
-            (pad, pad, pad, pad)
-        }
-        StrokeCap::None | StrokeCap::Round | StrokeCap::Square => {
-            (weight * w / len, weight * h / len, 0.0, 0.0)
-        }
-    }
+    (weight * w / len, weight * h / len, 0.0, 0.0)
 }
 
 fn may_have_acute_miter_joins(kind: NodeKind) -> bool {
@@ -282,6 +275,14 @@ pub(crate) fn compute_ink_render_bounds(
     let mut expand_left = 0.0_f32;
 
     for stroke in node.strokes.iter().filter(|s| s.paint.visible) {
+        if let Some([head_left, head_top, head_right, head_bottom]) =
+            heads_bounds(node, stroke, w, h)
+        {
+            expand_top = expand_top.max(top - head_top);
+            expand_right = expand_right.max(head_right - right);
+            expand_bottom = expand_bottom.max(head_bottom - bottom);
+            expand_left = expand_left.max(left - head_left);
+        }
         if node.kind == NodeKind::Line {
             let (top, right, bottom, left) = line_stroke_expansion(stroke, w, h);
             expand_top = expand_top.max(top);
@@ -341,7 +342,8 @@ pub(crate) fn compute_ink_render_bounds(
                 StrokeCap::None => 0.0,
                 StrokeCap::Round | StrokeCap::Square if is_open_path => max_sw * 0.5,
                 StrokeCap::Round | StrokeCap::Square => 0.0,
-                StrokeCap::LineArrow | StrokeCap::TriangleArrow => max_sw.max(1.0) * 3.0,
+                // The heads of a line add their own bounds.
+                _ => 0.0,
             };
             let styles = node.vector.iter().flat_map(|data| &data.vertex_styles);
             let caps = styles.filter_map(|style| style.cap);

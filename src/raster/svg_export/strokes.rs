@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
-use std::f32::consts::SQRT_2;
 
 use tiny_skia::{FillRule, Path};
 
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, CapabilityDiagnostic, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind,
-    Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights,
+    Stroke, StrokeAlign, StrokeJoin, StrokeWeights,
 };
 use crate::raster::display_list::record_strokes::all_subpaths_closed;
 use crate::raster::geometry::{
     is_thin_shape, path_to_svg_d, scale_vector_path_for_node, thin_shape_stroke,
 };
-use crate::raster::paint::dashes_of;
+use crate::raster::paint::{
+    CapShape, build_arrow_caps_path_budgeted, dashes_of, line_between_heads,
+};
 use crate::raster::vector_outline::{
     mixes_caps_or_joins, path_text, straddling, stroke_with_vertex_styles,
 };
@@ -20,8 +21,7 @@ use crate::raster::{build_node_path, resolve_fill_rule};
 
 use super::SvgExportContext;
 use super::paths::{
-    build_per_side_stroke_svg_d, emit_arrow_caps_for_path, emit_geometry_element, emit_thin_stroke,
-    path_has_closed_subpath,
+    build_per_side_stroke_svg_d, emit_geometry_element, emit_thin_stroke, path_has_closed_subpath,
 };
 use super::xml_util::{
     BudgetedStringBuf, apply_stroke_attrs, emit_masked_rect, fmt_f32, write_indent, write_tag,
@@ -474,30 +474,42 @@ impl<'a> SvgExportContext<'a> {
                 continue;
             }
 
-            let dashes = if stroke.dash_pattern.is_empty() {
-                None
-            } else {
-                let line = match &thin {
-                    Some(thin) => Some(thin.path.clone()),
-                    None => build_node_path(node, w, h)?,
-                };
-                let Some(line) = line else { continue };
-                let Some((dashes, _res)) = dashes_of(&line, &stroke.dash_pattern, self.budget)?
-                else {
-                    continue;
-                };
-                Some(dashes.into_owned())
+            let whole = match &thin {
+                Some(thin) => Some(thin.path.clone()),
+                None => build_node_path(node, w, h)?,
+            };
+            let weight = thin.as_ref().map_or(stroke.weight, |thin| thin.weight);
+            let heads = Stroke {
+                weight,
+                ..stroke.clone()
+            };
+            let heads = match &whole {
+                Some(path) => build_arrow_caps_path_budgeted(path, &heads, 1.0, self.budget)?,
+                None => None,
+            };
+            let is_whole = stroke.dash_pattern.is_empty() && heads.is_none();
+            let dashes = match &whole {
+                Some(path) if !is_whole => {
+                    let line = line_between_heads(path, stroke.cap, weight);
+                    let dashes = match &line {
+                        Some(line) => dashes_of(line, &stroke.dash_pattern, self.budget)?,
+                        None => None,
+                    };
+                    dashes.map(|(dashes, _res)| dashes.into_owned())
+                }
+                _ => None,
             };
             let dashes = dashes.as_ref();
 
-            if let Some(thin) = &thin
-                && dashes.is_none()
+            if !is_whole && dashes.is_none() {
+                // Nothing is left between the heads.
+            } else if let Some(thin) = &thin
+                && is_whole
             {
                 emit_thin_stroke(node, w, h, stroke, thin, attrs, out, depth)?;
             } else {
                 match effective_align {
                     _ if thin.is_some() => {
-                        let weight = thin.as_ref().map_or(stroke.weight, |thin| thin.weight);
                         apply_stroke_attrs(&mut attrs, stroke, weight);
                         emit_stroked_geometry(node, w, h, dashes, attrs, out, depth)?;
                     }
@@ -528,23 +540,19 @@ impl<'a> SvgExportContext<'a> {
                 }
             }
 
-            let arrow_path = match &thin {
-                Some(thin) => Some((&thin.path, thin.weight)),
-                None => cached_path.as_ref().map(|p| (p, stroke.weight)),
-            };
-            if matches!(stroke.cap, StrokeCap::LineArrow | StrokeCap::TriangleArrow)
-                && let Some((path, weight)) = arrow_path
-            {
-                emit_arrow_caps_for_path(
-                    path,
-                    stroke,
-                    weight,
-                    &paint_val,
-                    stroke_opacity,
-                    css_blend,
-                    out,
-                    depth,
-                )?;
+            if let Some((heads, _res)) = &heads {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("d", path_to_svg_d(heads));
+                attrs.insert("fill", paint_val);
+                if let Some(opacity) = stroke_opacity {
+                    attrs.insert("fill-opacity", fmt_f32(opacity));
+                }
+                if let Some(blend) = css_blend {
+                    attrs.insert("style", format!("mix-blend-mode:{blend}"));
+                }
+                write_indent(out, depth)?;
+                write_tag(out, "path", &attrs, true)?;
+                out.push('\n')?;
             }
         }
         Ok(())
@@ -720,11 +728,7 @@ pub(super) fn stroke_outer_pad(s: &Stroke) -> f32 {
     } else {
         s.weight * align_mult
     };
-    let cap_pad = match s.cap {
-        StrokeCap::LineArrow | StrokeCap::TriangleArrow => s.weight.max(1.0) * 3.0,
-        StrokeCap::Square => s.weight * 0.5 * SQRT_2,
-        StrokeCap::Round | StrokeCap::None => s.weight * 0.5,
-    };
+    let cap_pad = s.weight * CapShape::of(s.cap).reach;
     let base = join_pad.max(s.weight * 0.5).max(cap_pad);
     if base.is_finite() {
         base.ceil() + 2.0

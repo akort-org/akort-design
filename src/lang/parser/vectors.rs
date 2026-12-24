@@ -87,6 +87,9 @@ impl Parser<'_> {
             "square" => StrokeCap::Square,
             "line-arrow" => StrokeCap::LineArrow,
             "triangle-arrow" => StrokeCap::TriangleArrow,
+            "triangle-filled" => StrokeCap::TriangleFilled,
+            "diamond" => StrokeCap::Diamond,
+            "circle" => StrokeCap::Circle,
             _ => return Err(self.error_at(&tok, format!("unknown stroke cap `{name}`"), None)),
         })
     }

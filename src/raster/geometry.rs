@@ -220,8 +220,13 @@ pub(crate) fn line_stroke_ends(w: f32, h: f32, stroke: &Stroke) -> Option<[Point
     let half = stroke.weight * 0.5;
     let (nx, ny) = (uy * half, -ux * half);
     let inset = match stroke.cap {
-        StrokeCap::Round | StrokeCap::Square => half.min(len * 0.5),
-        StrokeCap::None | StrokeCap::LineArrow | StrokeCap::TriangleArrow => 0.0,
+        StrokeCap::None | StrokeCap::TriangleArrow => 0.0,
+        StrokeCap::Round
+        | StrokeCap::Square
+        | StrokeCap::LineArrow
+        | StrokeCap::TriangleFilled
+        | StrokeCap::Diamond
+        | StrokeCap::Circle => half.min(len * 0.5),
     };
     let (ix, iy) = (ux * inset, uy * inset);
     Some([
@@ -798,7 +803,13 @@ mod tests {
         let cases = [
             (160.0, 0.0, StrokeCap::None, [0.0, -2.0, 160.0, -2.0]),
             (160.0, 0.0, StrokeCap::Round, [2.0, -2.0, 158.0, -2.0]),
-            (160.0, 0.0, StrokeCap::LineArrow, [0.0, -2.0, 160.0, -2.0]),
+            (160.0, 0.0, StrokeCap::LineArrow, [2.0, -2.0, 158.0, -2.0]),
+            (
+                160.0,
+                0.0,
+                StrokeCap::TriangleArrow,
+                [0.0, -2.0, 160.0, -2.0],
+            ),
             (0.0, 50.0, StrokeCap::Square, [2.0, 2.0, 2.0, 48.0]),
             (3.0, 0.0, StrokeCap::Round, [1.5, -2.0, 1.5, -2.0]),
         ];

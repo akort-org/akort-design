@@ -157,7 +157,9 @@ fn every_end_has_its_own_cap_and_every_vertex_its_own_join() {
         0.0,
     );
     let mask = covered(&arrow, &stroke);
-    assert!(is_in(&mask, 52, 30) && !is_in(&mask, 48, 30) && !is_in(&mask, 28, 30));
+    // The head starts 50 px before the tip and narrows to it.
+    assert!(is_in(&mask, 35, 15) && !is_in(&mask, 28, 30));
+    assert!(is_in(&mask, 60, 30) && !is_in(&mask, 65, 30));
     // Nothing cancels where the parts overlap.
     assert!((16..79).all(|x| is_in(&mask, x, 40)));
 

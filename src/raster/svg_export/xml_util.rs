@@ -218,7 +218,7 @@ pub(super) fn apply_stroke_attrs(attrs: &mut BTreeMap<&str, String>, stroke: &St
         StrokeCap::Square => {
             attrs.insert("stroke-linecap", "square".to_owned());
         }
-        StrokeCap::None | StrokeCap::LineArrow | StrokeCap::TriangleArrow => {}
+        _ => {}
     }
     match stroke.join {
         StrokeJoin::Bevel => {

@@ -32,9 +32,9 @@ use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::text::{report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
-    blend_mode_from_wire, guid_from_kiwi, is_unset_guid, matrix_from_kiwi, plugin_data_from_nc,
-    read_akort_plugin, stroke_align_from_wire, stroke_cap_from_wire, stroke_join_from_wire,
-    vector_from_kiwi,
+    blend_mode_from_wire, guid_from_kiwi, is_known_stroke_cap, is_unset_guid, matrix_from_kiwi,
+    plugin_data_from_nc, read_akort_plugin, stroke_align_from_wire, stroke_cap_from_wire,
+    stroke_join_from_wire, vector_from_kiwi,
 };
 use super::variables::{extract_alias_guid, variable_field_to_ir};
 use super::vertex_styles::{self, VertexData};
@@ -251,7 +251,15 @@ pub(super) fn project_node_record_from_nc(
         .filter(|v| v.is_finite())
         .unwrap_or(1.0);
     let stroke_align = stroke_align_from_wire(nc.field("strokeAlign").and_then(KiwiValue::as_str));
-    let stroke_cap = stroke_cap_from_wire(nc.field("strokeCap").and_then(KiwiValue::as_str));
+    let cap_name = nc.field("strokeCap").and_then(KiwiValue::as_str);
+    if let Some(name) = cap_name.filter(|name| !is_known_stroke_cap(name)) {
+        ctx.diagnostics.borrow_mut().record(
+            "UnknownStrokeCap",
+            &format!("a stroke has the cap {name}, which the text cannot say; only the preserved file data keeps it"),
+            Some(node_id.as_str()),
+        );
+    }
+    let stroke_cap = stroke_cap_from_wire(cap_name);
     let stroke_join = stroke_join_from_wire(nc.field("strokeJoin").and_then(KiwiValue::as_str));
     let miter_limit = nc
         .field("miterLimit")

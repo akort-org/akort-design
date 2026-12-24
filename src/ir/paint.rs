@@ -311,6 +311,10 @@ pub enum StrokeCap {
     Square,
     LineArrow,
     TriangleArrow,
+    /// A triangle that points back along the line.
+    TriangleFilled,
+    Diamond,
+    Circle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

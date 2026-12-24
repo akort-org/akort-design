@@ -1,7 +1,8 @@
 //! Which nodes Figma draws into a layer of their own, and which of these layers would not change a byte.
 
-use crate::ir::{BlendMode, NodeKind, NodeRecord, StrokeAlign, StrokeCap};
+use crate::ir::{BlendMode, NodeKind, NodeRecord, StrokeAlign};
 use crate::layout::ResolvedOccurrence;
+use crate::raster::paint::CapShape;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::{has_opaque_fill, is_plain, is_visible_paint};
@@ -85,7 +86,7 @@ fn draws_caps_apart(builder: &DisplayListBuilder, cmd: &PaintCmd) -> bool {
     let PaintCmd::StrokePath { path, stroke, .. } = cmd else {
         return false;
     };
-    let has_arrows = matches!(stroke.cap, StrokeCap::LineArrow | StrokeCap::TriangleArrow);
+    let has_arrows = CapShape::is_head(stroke.cap);
     let is_cut = stroke.align != StrokeAlign::Center && !stroke.open_shape;
     let has_ring = builder
         .path(*path)

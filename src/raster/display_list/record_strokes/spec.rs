@@ -52,9 +52,9 @@ pub(crate) fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> Skia
     use StrokeCap as C;
     use StrokeJoin as J;
     let line_cap = match spec.cap {
-        C::None | C::LineArrow | C::TriangleArrow => LineCap::Butt,
         C::Round => LineCap::Round,
         C::Square => LineCap::Square,
+        _ => LineCap::Butt,
     };
     let line_join = match spec.join {
         J::Miter => LineJoin::Miter,

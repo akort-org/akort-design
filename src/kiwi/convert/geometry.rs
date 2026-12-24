@@ -583,13 +583,17 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
         return Ok(None);
     };
     let mut ts_stroke = crate::raster::paint::build_skia_stroke(stroke);
-    let stroked = crate::raster::paint::fit_and_stroke_budgeted(
-        &path,
-        &stroke.dash_pattern,
-        &mut ts_stroke,
-        1.0,
-        budget,
-    )?;
+    let line = crate::raster::paint::line_between_heads(&path, stroke.cap, stroke.weight);
+    let stroked = match line {
+        Some(line) => crate::raster::paint::fit_and_stroke_budgeted(
+            &line,
+            &stroke.dash_pattern,
+            &mut ts_stroke,
+            1.0,
+            budget,
+        )?,
+        None => None,
+    };
     let arrow = crate::raster::paint::build_arrow_caps_path_budgeted(&path, stroke, 1.0, budget)?;
     let count_bytes = |p: &tiny_skia::Path| -> DesignResult<usize> {
         let mut n = 0_usize;

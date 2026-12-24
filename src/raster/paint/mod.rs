@@ -1,4 +1,5 @@
 mod blur;
+mod caps;
 mod dashes;
 mod filters;
 mod gradients;
@@ -11,6 +12,7 @@ use tiny_skia::{
 };
 
 pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
+pub(crate) use caps::{CapShape, line_between_heads, line_ends, push_cap, trim_ends};
 pub(crate) use dashes::{dashes_of, fit_and_stroke_budgeted};
 pub(crate) use filters::composite_layer;
 pub(crate) use filters::{FilterKey, filter_texels};
@@ -21,7 +23,7 @@ pub(crate) use gradients::{
 };
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
 pub(crate) use row_crop::crop_to_rows;
-pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke, push_cap};
+pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba};

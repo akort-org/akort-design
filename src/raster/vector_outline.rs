@@ -7,8 +7,10 @@ use crate::ir::{
     CornerRadii, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap, StrokeJoin, VectorData,
 };
 use crate::limits::RequestMemoryBudget;
-use crate::raster::geometry::build_vector_path_checked;
-use crate::raster::paint::{build_skia_stroke, fit_and_stroke_budgeted, push_cap};
+use crate::raster::geometry::{build_node_path, build_vector_path_checked, thin_shape_stroke};
+use crate::raster::paint::{
+    CapShape, build_skia_stroke, fit_and_stroke_budgeted, line_ends, push_cap, trim_ends,
+};
 
 /// Handle length of a quarter circle with radius 1.
 const KAPPA: f64 = 0.552_284_749_8;
@@ -343,6 +345,55 @@ pub(crate) fn mixes_caps_or_joins(data: &VectorData, stroke: &Stroke) -> bool {
     })
 }
 
+/// The box around the heads of a line in the space of the node, `None` without a head.
+pub(crate) fn heads_bounds(node: &NodeRecord, stroke: &Stroke, w: f32, h: f32) -> Option<[f32; 4]> {
+    let styles = node.vector.iter().flat_map(|data| &data.vertex_styles);
+    let mut caps = styles.filter_map(|style| style.cap).chain([stroke.cap]);
+    if !caps.any(CapShape::is_head) || !stroke.weight.is_finite() || stroke.weight <= 0.0 {
+        return None;
+    }
+    let path = match thin_shape_stroke(node, w, h, stroke) {
+        Some(thin) => thin.path,
+        None => build_node_path(node, w, h).ok()??,
+    };
+    let empty = VectorData::default();
+    let data = node.vector.as_ref().unwrap_or(&empty);
+    let sharp = build_vector_path_checked(&data.outline).0;
+    let subpaths = subpaths(sharp.as_ref().unwrap_or(&path));
+    let caps = |at: usize| end_caps(node_radius(node), stroke, data, &subpaths, at);
+    // Bounds need no exact curves and no share of a budget.
+    let budget = RequestMemoryBudget::new(1 << 20);
+    let mut heads = PathBuilder::new();
+    let ends = line_ends(&path, stroke.weight, caps)
+        .into_iter()
+        .enumerate();
+    for (at, ends) in ends.filter_map(|(at, ends)| Some((at, ends?))) {
+        for (cap, end) in caps(at).into_iter().zip(&ends) {
+            if CapShape::is_head(cap) {
+                push_cap(&mut heads, cap, end, stroke, 1.0, &budget).ok()?;
+            }
+        }
+    }
+    let bounds = heads.finish()?.bounds();
+    Some([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()])
+}
+
+/// The caps of the first and the last vertex of a subpath.
+fn end_caps(
+    radius: f32,
+    stroke: &Stroke,
+    data: &VectorData,
+    subpaths: &[Subpath],
+    at: usize,
+) -> [StrokeCap; 2] {
+    let Some(sub) = subpaths.get(at) else {
+        return [stroke.cap; 2];
+    };
+    let first: usize = subpaths[..at].iter().map(|sub| sub.points.len()).sum();
+    let last = first + sub.points.len().saturating_sub(1);
+    [first, last].map(|vertex| look(radius, Some(stroke), data, vertex).cap)
+}
+
 /// The area that `stroke` covers around the vector, with the cap and the join of every vertex; `None` without any.
 ///
 /// The parts overlap with one direction, so they fill as one shape by the non-zero rule.
@@ -368,27 +419,32 @@ pub(crate) fn stroke_with_vertex_styles(
     // A bevel lies inside every other join, and a butt end inside every cap.
     let mut plain = build_skia_stroke(stroke);
     (plain.line_cap, plain.line_join) = (LineCap::Butt, LineJoin::Bevel);
-    let base = fit_and_stroke_budgeted(&centre, &stroke.dash_pattern, &mut plain, 1.0, budget)?;
+    let subpaths = subpaths(&outline);
+    let caps = |at: usize| end_caps(radius, stroke, data, &subpaths, at);
+    let cuts = |at: usize| caps(at).map(|cap| CapShape::of(cap).line_end * stroke.weight);
+    let ends = line_ends(&centre, stroke.weight, caps);
+    let base = match trim_ends(&centre, cuts) {
+        Some(line) => {
+            fit_and_stroke_budgeted(&line, &stroke.dash_pattern, &mut plain, 1.0, budget)?
+        }
+        None => None,
+    };
     let mut out = PathBuilder::new();
     if let Some((base, _res)) = &base {
         out.push_path(base);
     }
     let mut first_vertex = 0;
-    for sub in subpaths(&outline) {
+    for (number, sub) in subpaths.iter().enumerate() {
         let count = sub.points.len();
         for at in 0..count {
             let look = look(first_vertex + at);
             let is_end = !sub.is_closed && (at == 0 || at + 1 == count);
-            let arms = arms(&sub, at, stroke.weight);
+            let arms = arms(sub, at, stroke.weight);
             if is_end {
-                let ([Some(inner), _] | [None, Some(inner)]) = arms else {
-                    continue;
-                };
-                let tip = sub.points[at];
-                let (dx, dy) = (tip.x - inner.x, tip.y - inner.y);
-                let length = dx.hypot(dy);
-                let outward = [dx / length, dy / length];
-                push_cap(&mut out, look.cap, tip, outward, stroke, 1.0, budget)?;
+                if let Some(Some(ends)) = ends.get(number) {
+                    let end = &ends[usize::from(at > 0)];
+                    push_cap(&mut out, look.cap, end, stroke, 1.0, budget)?;
+                }
             } else if look.join != StrokeJoin::Bevel
                 && let [Some(before), Some(after)] = arms
                 && (look.radius <= 0.0 || sub.handles[at].is_some())

@@ -100,7 +100,6 @@ pub(crate) fn transform2d_to_skia(t: Transform2D) -> Transform {
     Transform::from_row(t.m00, t.m10, t.m01, t.m11, t.m02, t.m12)
 }
 
-#[cfg(any(test, feature = "gpu"))]
 pub(crate) fn transform2d_to_affine(t: Transform2D) -> kurbo::Affine {
     kurbo::Affine::new([t.m00, t.m10, t.m01, t.m11, t.m02, t.m12].map(f64::from))
 }

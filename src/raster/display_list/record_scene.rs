@@ -23,7 +23,7 @@ use super::record_strokes::prepare_node_strokes;
 use super::record_text::record_text_node;
 use super::{
     BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
-    inset_fill_path_for_opaque_inside_stroke,
+    RoundedOutline, inset_fill_path_for_opaque_inside_stroke,
 };
 
 mod closed_form;
@@ -65,6 +65,7 @@ struct NodeFrame {
 
 struct ShapePath {
     path: Option<Path>,
+    rounded: Option<RoundedOutline>,
     fill_rule: PathFillRule,
     id: Option<PathId>,
 }
@@ -73,6 +74,7 @@ impl ShapePath {
     fn build(ctx: &mut RecordContext<'_>, node: &NodeRecord, w: f32, h: f32) -> DesignResult<Self> {
         Ok(Self {
             path: ctx.build_node_path_for_ctx(node, w, h)?,
+            rounded: RoundedOutline::of(node, w, h),
             fill_rule: PathFillRule::from_skia(resolve_fill_rule(node)),
             id: None,
         })
@@ -92,7 +94,8 @@ impl ShapePath {
         let id = match self.id {
             Some(id) => id,
             None => {
-                let id = ctx.push_skia_path(path)?;
+                let path = PathData::from_tiny_skia_path(path);
+                let id = ctx.builder.push_rounded_path(path, self.rounded)?;
                 self.id = Some(id);
                 id
             }
@@ -750,7 +753,10 @@ fn record_fill_targets(
         return Ok(targets);
     }
     if let Some(inset) = inset_fill_path_for_opaque_inside_stroke(node, w, h) {
-        return Ok(vec![(ctx.push_skia_path(&inset)?, shape.fill_rule)]);
+        // Figma fills the whole outline and draws the stroke over it.
+        let inset = PathData::from_tiny_skia_path(&inset);
+        let path = ctx.builder.push_rounded_path(inset, shape.rounded)?;
+        return Ok(vec![(path, shape.fill_rule)]);
     }
     Ok(shape.recorded(ctx)?.into_iter().collect())
 }

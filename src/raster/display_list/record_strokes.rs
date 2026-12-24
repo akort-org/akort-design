@@ -312,6 +312,7 @@ pub(crate) fn emit_node_strokes(
         if baked.is_empty() {
             return Ok(());
         }
+        let mut clip_path = None;
         for stroke in &node.strokes {
             if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
                 continue;
@@ -331,6 +332,10 @@ pub(crate) fn emit_node_strokes(
                 ctx.emit_diag("StrokeAlignClipFallback", node.id.as_str(), msg.to_owned())?;
             }
             if let Some((inverted, (path, fill_rule))) = clip {
+                let path = match clip_path {
+                    Some(recorded) => recorded,
+                    None => *clip_path.insert(ctx.builder.stroke_clip_path(path)?),
+                };
                 ctx.builder.push_cmd(PaintCmd::PushClip {
                     path,
                     fill_rule,
@@ -895,7 +900,7 @@ fn decode_resized_vector_stroke_path(
     Ok(path)
 }
 
-fn is_rect_like_kind(kind: NodeKind) -> bool {
+pub(super) fn is_rect_like_kind(kind: NodeKind) -> bool {
     use NodeKind as K;
     const RECT_LIKE: [K; 8] = [
         K::Frame,

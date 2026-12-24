@@ -426,8 +426,8 @@ mod tests {
     use super::super::record_scene::record_children_with_masks;
     use super::*;
     use crate::ir::{
-        AkDesignDocument, DerivedTextData, DerivedTextGlyph, OccurrenceId, PreservedFigData,
-        PropertyValue, RawBlobRef, TextData, UnknownPaintRaw, WireGuid,
+        AkDesignDocument, CornerRadii, DerivedTextData, DerivedTextGlyph, OccurrenceId,
+        PreservedFigData, PropertyValue, RawBlobRef, TextData, UnknownPaintRaw, WireGuid,
     };
     use crate::kiwi::schema_table::try_default_fig_schema;
     use crate::raster::display_list::DisplayList;
@@ -695,6 +695,48 @@ mod tests {
         let list = record(filled(pattern(2, [scale])), &ResolvedView::default());
         assert_eq!(codes(&list), ["PatternDrawLimit"]);
         assert_eq!(command_tags(&list), ["begin", "clip", "unclip", "end"]);
+    }
+
+    #[test]
+    fn rounded_rects_keep_their_paths_in_tiles_and_after_a_tile_is_taken_back() {
+        for (scale, codes_and_entries) in
+            [(1.0, (vec![], 6)), (0.01, (vec!["PatternDrawLimit"], 3))]
+        {
+            let mut root = node("root", NodeKind::Frame, BOX, &["a", "b"]);
+            root.fills = vec![solid(0.5)];
+            root.corner_radii = CornerRadii::uniform(4.0);
+            let round = |id, paint, radius| NodeRecord {
+                corner_radii: CornerRadii::uniform(radius),
+                fills: vec![paint],
+                ..node(id, NodeKind::Rectangle, [0.0, 0.0, 40.0, 20.0], &[])
+            };
+            let scale = ("scale", PropertyValue::Float(scale));
+            let [frame, mut dot] = tile();
+            dot.corner_radii = CornerRadii::uniform(0.5);
+            let nodes = vec![
+                root,
+                round("a", pattern(2, [scale]), 0.0),
+                round("b", solid(0.5), 6.0),
+                frame,
+                dot,
+            ];
+            let list = record_root(nodes, &ResolvedView::default(), "root");
+            let radii = list.rounded_rects().iter().map(|(_, r)| r.radii[0]);
+            let radii: Vec<_> = radii.collect();
+            assert_eq!((codes(&list), radii.len()), codes_and_entries);
+            assert_eq!((radii[0], radii[radii.len() - 1]), (4.0, 6.0));
+            assert!(radii[1..radii.len() - 1].iter().all(|r| *r == 0.5));
+            for cmd in &list.commands {
+                let PaintCmd::FillPath {
+                    path, node_size, ..
+                } = cmd
+                else {
+                    continue;
+                };
+                let [w, h] = *node_size;
+                assert_eq!(list.rounded_rect(*path).unwrap().rect, [0.0, 0.0, w, h]);
+            }
+        }
     }
 
     /// Tiles whose frame shows a text of two saved glyphs that overlap, and nothing else.

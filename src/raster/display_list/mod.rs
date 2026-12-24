@@ -12,6 +12,7 @@ pub(crate) mod record_scene;
 mod record_silhouette;
 pub(crate) mod record_strokes;
 pub(crate) mod record_text;
+mod rounded_rects;
 
 pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb,
@@ -22,6 +23,7 @@ pub(crate) use record_strokes::{
     ExpandedStroke, StrokeAlignClip, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
 };
 pub use record_text::GlyphRun;
+pub use rounded_rects::RoundedOutline;
 
 use std::sync::Arc;
 
@@ -341,6 +343,7 @@ pub struct DisplayList {
     pub booleans: Vec<BooleanExpr>,
     pub commands: Vec<PaintCmd>,
     glyph_runs: Vec<GlyphRun>,
+    rounded_rects: Vec<(PathId, RoundedOutline)>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
     pub budget_guard: ReservationHandle,
 }
@@ -386,6 +389,7 @@ pub struct DisplayListBuilder {
     booleans: Vec<BooleanExpr>,
     commands: Vec<PaintCmd>,
     glyph_runs: Vec<GlyphRun>,
+    rounded_rects: Vec<(PathId, RoundedOutline)>,
     diagnostics: Vec<CapabilityDiagnostic>,
     known_diagnostics: DiagnosticIndex,
     open_clips: usize,
@@ -410,6 +414,7 @@ impl DisplayListBuilder {
             booleans: Vec::new(),
             commands: Vec::new(),
             glyph_runs: Vec::new(),
+            rounded_rects: Vec::new(),
             diagnostics: Vec::new(),
             known_diagnostics: DiagnosticIndex::default(),
             open_clips: 0,
@@ -628,6 +633,7 @@ impl DisplayListBuilder {
 
     pub fn finish(mut self) -> DisplayList {
         debug_assert!(self.glyph_runs_fit(), "a glyph run lost its commands");
+        debug_assert!(self.rounded_rects_fit(), "a rounded rect lost its path");
         let scratch = std::mem::take(&mut self.saved_open_clips);
         let scratch_bytes = slot_bytes::<usize>(scratch.capacity());
         drop(scratch);
@@ -641,6 +647,7 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.booleans),
             shrink_arena(&mut self.commands),
             shrink_arena(&mut self.glyph_runs),
+            shrink_arena(&mut self.rounded_rects),
             shrink_arena(&mut self.diagnostics),
         ];
         // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
@@ -660,6 +667,7 @@ impl DisplayListBuilder {
             booleans: self.booleans,
             commands: self.commands,
             glyph_runs: self.glyph_runs,
+            rounded_rects: self.rounded_rects,
             diagnostics: self.diagnostics,
             budget_guard: ReservationHandle::from_reservation(self.reservation),
         }

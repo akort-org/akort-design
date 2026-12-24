@@ -269,12 +269,12 @@ pub(super) fn release_freed(
 mod tests {
     use super::super::{
         DisplayList, DisplayListBuilder, GlyphRun, InlineImage, PackedGradientStop, PathFillRule,
-        PathId, PathVerb, StrokeSpec,
+        PathId, PathVerb, RoundedOutline, StrokeSpec,
     };
     use super::*;
     use crate::ir::{
-        BlendMode, BooleanOp, ColorRgba, ImageScaleMode, MaskKind, StrokeAlign, StrokeCap,
-        StrokeJoin, Transform2D,
+        BlendMode, BooleanOp, ColorRgba, CornerRadii, ImageScaleMode, MaskKind, StrokeAlign,
+        StrokeCap, StrokeJoin, Transform2D,
     };
 
     const ID: Transform2D = Transform2D {
@@ -343,6 +343,7 @@ mod tests {
         booleans: &Vec<BooleanExpr>,
         commands: &Vec<PaintCmd>,
         glyph_runs: &Vec<GlyphRun>,
+        rounded_rects: &Vec<(PathId, RoundedOutline)>,
         diagnostics: &Vec<CapabilityDiagnostic>,
     ) -> usize {
         let path_heap: usize = paths
@@ -361,6 +362,7 @@ mod tests {
             + vec_bytes(booleans)
             + vec_bytes(commands)
             + vec_bytes(glyph_runs)
+            + vec_bytes(rounded_rects)
             + vec_bytes(diagnostics)
             + path_heap
             + diag_heap
@@ -375,6 +377,7 @@ mod tests {
             &dl.booleans,
             &dl.commands,
             &dl.glyph_runs,
+            &dl.rounded_rects,
             &dl.diagnostics,
         )
     }
@@ -387,6 +390,7 @@ mod tests {
                 &b.booleans,
                 &b.commands,
                 &b.glyph_runs,
+                &b.rounded_rects,
                 &b.diagnostics,
             );
         let reserved = b.reserved_bytes();
@@ -499,6 +503,11 @@ mod tests {
             bounds: [0.0, 0.0, 1.0, 1.0],
         })
         .unwrap();
+        assert_builder_covers_live(&b);
+        let rounded = RoundedOutline::new([4.0, 2.0], CornerRadii::uniform(1.0), 0.0);
+        let outline = rounded.and_then(|r| r.path()).unwrap();
+        let outline = PathData::from_tiny_skia_path(&outline);
+        b.push_rounded_path(outline, rounded).unwrap();
         assert_builder_covers_live(&b);
 
         let stop = PackedGradientStop {

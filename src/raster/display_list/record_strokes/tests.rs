@@ -11,6 +11,7 @@ use crate::limits::{DesignLimits, MemoryReservation};
 use crate::raster::build_rounded_rect_path;
 use crate::raster::display_list::DisplayList;
 use crate::raster::display_list::record_ctx::RecordInputs;
+use crate::raster::display_list::record_scene::record_children_with_masks;
 use crate::traits::{IconResolver, TextShaper};
 
 mod rounded;
@@ -477,6 +478,42 @@ fn render_only_dashes_are_drawn_from_their_blobs() {
         let diag = &dl.diagnostics[0];
         assert_eq!(diag.node_id.as_deref(), Some("dashed"));
         assert!(diag.message.contains(&format!("blob {bad} ")));
+    }
+}
+
+#[test]
+fn the_clip_of_a_stored_outline_is_a_cubic_copy_of_the_shape() {
+    let triangle = triangle_blob();
+    for (align, inverted) in [(StrokeAlign::Inside, false), (StrokeAlign::Outside, true)] {
+        let mut n = dashed_rect(vec![0], &[]);
+        n.corner_radii = CornerRadii::uniform(6.0);
+        n.fills = vec![Paint::default(), Paint::default()];
+        n.strokes[0].align = align;
+        n.strokes.push(n.strokes[0].clone());
+        let (doc, noop) = (render_only_doc(&n, &[&triangle]), Noop);
+        let resolved = ResolvedView::default();
+        let mut ctx = make_ctx(&doc, &resolved, &noop);
+        let roots = [(OccurrenceId::new("dashed"), n.id.clone())];
+        record_children_with_masks(&mut ctx, &roots, Transform2D::identity(), None).unwrap();
+        let dl = ctx.finish();
+        assert_eq!(codes(&dl), "");
+
+        let clips = dl.commands.iter().filter_map(|cmd| match cmd {
+            PaintCmd::PushClip {
+                path, inverted: i, ..
+            } => Some((*path, *i)),
+            _ => None,
+        });
+        let clips: Vec<_> = clips.collect();
+        let [(shape, entry)] = *dl.rounded_rects() else {
+            panic!("expected one entry, got {:?}", dl.rounded_rects());
+        };
+        assert_eq!(entry.radii, [6.0; 4]);
+        let clip = clips[0].0;
+        assert_eq!(clips, [(clip, inverted); 2], "both strokes share a copy");
+        assert_ne!(clip, shape);
+        assert_eq!(dl.path(clip), dl.path(shape));
+        assert_eq!(dl.paths.len(), 3, "the shape, its copy and the outline");
     }
 }
 

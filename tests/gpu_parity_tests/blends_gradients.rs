@@ -65,7 +65,11 @@ const ROUTES: [Route; 2] = [Route::Fill, Route::Layer];
 
 fn blended(mut source: NodeRecord, route: Route, mode: BlendMode) -> NodeRecord {
     match route {
-        Route::Fill => source.fills[0].blend_mode = mode,
+        // A Normal node is isolated, so only a pass-through node lets its fill see the backdrop.
+        Route::Fill => {
+            source.blend_mode = BlendMode::PassThrough;
+            source.fills[0].blend_mode = mode;
+        }
         Route::Layer => source.blend_mode = mode,
     }
     source

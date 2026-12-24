@@ -21,7 +21,7 @@ use crate::raster::{
 use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
 
 use super::super::record_ctx::{CachedGlyphBlob, RecordContext};
-use super::super::{PaintCmd, PathData, PathId, ResolvedPaint};
+use super::super::{PaintCmd, PathData, PathId};
 use super::decorations::{
     StyledGlyph, decoration_rect, decoration_span, record_stored_decorations, snap_baseline,
 };
@@ -239,9 +239,9 @@ fn emoji_opacity(run_color: Option<ColorRgba>, paint: &NodeTextPaint) -> f32 {
     let opacity = match (run_color, paint) {
         (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => color.a,
         (None, NodeTextPaint::Fills(fills)) => {
-            let see_through = fills.iter().map(|fill| match fill.paint {
-                ResolvedPaint::Solid(color) => 1.0 - fill.opacity * color.a,
-                _ => 1.0 - fill.opacity,
+            let see_through = fills.iter().map(|fill| {
+                let alpha = fill.paint.constant_color().map_or(1.0, |color| color.a);
+                1.0 - fill.opacity * alpha
             });
             1.0 - see_through.product::<f32>()
         }

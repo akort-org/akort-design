@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, ColorRgba};
+use crate::ir::BlendMode;
 use crate::raster::display_list::charge::reserve_charged;
 use crate::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, ResolvedPaint,
@@ -23,15 +23,15 @@ impl GlyphRun {
 }
 
 /// The paint of a command that may belong to a run.
-fn run_paint(cmd: &PaintCmd) -> Option<(ColorRgba, BlendMode, f32)> {
+fn run_paint(cmd: &PaintCmd) -> Option<(&ResolvedPaint, BlendMode, f32)> {
     match cmd {
         PaintCmd::FillPath {
             fill_rule: PathFillRule::NonZero,
-            paint: ResolvedPaint::Solid(color),
+            paint: paint @ (ResolvedPaint::Solid(_) | ResolvedPaint::Constant(_)),
             blend_mode,
             opacity,
             ..
-        } => Some((*color, *blend_mode, *opacity)),
+        } => Some((paint, *blend_mode, *opacity)),
         _ => None,
     }
 }

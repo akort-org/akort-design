@@ -446,6 +446,7 @@ pub fn draw_stroke_path(
     let shaded = matches!(
         paint.paint,
         ResolvedPaint::Solid(_)
+            | ResolvedPaint::Constant(_)
             | ResolvedPaint::LinearGradient { .. }
             | ResolvedPaint::RadialGradient { .. }
     );

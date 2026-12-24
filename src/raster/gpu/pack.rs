@@ -30,6 +30,8 @@ pub const PAINT_FLAG_BLANK_BACKDROP: u32 = 128;
 pub const PAINT_FLAG_HALF_FLOAT: u32 = 256;
 /// Samples beside the image paint nothing.
 pub const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512;
+/// The colour of a [`PAINT_KIND_SOLID`] is premultiplied.
+pub const PAINT_FLAG_PREMULTIPLIED: u32 = 1 << 15;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 

@@ -4,7 +4,7 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Point, Rect, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
-use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd, ResolvedPaint};
+use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd};
 use crate::raster::masks::intersect_mask_in_place;
 
 use super::CpuTinySkiaBackend;
@@ -20,11 +20,14 @@ type PixelBox = [u32; 4];
 fn shows_overlaps(cmd: Option<&PaintCmd>) -> bool {
     match cmd {
         Some(PaintCmd::FillPath {
-            paint: ResolvedPaint::Solid(color),
+            paint,
             blend_mode,
             opacity,
             ..
         }) => {
+            let Some(color) = paint.constant_color() else {
+                return false;
+            };
             let is_normal = matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough);
             let alpha = color.a.clamp(0.0, 1.0) * opacity.clamp(0.0, 1.0);
             alpha > 0.0 && (alpha < 1.0 || !is_normal)

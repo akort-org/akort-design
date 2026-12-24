@@ -27,6 +27,7 @@ const PAINT_FLAG_UPRIGHT: u32 = 16u;
 const PAINT_FLAG_TEXELS: u32 = 64u;
 const PAINT_FLAG_HALF_FLOAT: u32 = 256u;
 const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512u;
+const PAINT_FLAG_PREMULTIPLIED: u32 = 32768u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
 const STEP_TO_TEXELS: f32 = 0.00390625;
@@ -264,6 +265,9 @@ fn paint_opacity() -> f32 {
 }
 
 fn solid_paint() -> vec4<f32> {
+    if (has_flag(PAINT_FLAG_PREMULTIPLIED)) {
+        return clamp(u.color, vec4<f32>(0.0), vec4<f32>(1.0)) * paint_opacity();
+    }
     return premultiply(vec4<f32>(u.color.rgb, u.color.a * paint_opacity()));
 }
 

@@ -7,6 +7,7 @@ use crate::ir::{BlendMode, GradientStop, StrokeAlign, Transform2D};
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, ResolvedPaint,
     StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
+    straight_color,
 };
 use crate::raster::effects::{RoundRectCaster, tent_fallback_diagnostic};
 use crate::raster::exact::tent::TentKind;
@@ -491,6 +492,9 @@ impl CpuTinySkiaBackend<'_> {
     ) -> DesignResult<bool> {
         let shader = match cmd.paint {
             ResolvedPaint::Solid(color) => Shader::SolidColor(color_to_skia(*color, cmd.opacity)),
+            ResolvedPaint::Constant(color) => {
+                Shader::SolidColor(color_to_skia(straight_color(*color), cmd.opacity))
+            }
             ResolvedPaint::LinearGradient { stops, transform } => {
                 let ir_stops: Vec<GradientStop> = dl
                     .stops(*stops)

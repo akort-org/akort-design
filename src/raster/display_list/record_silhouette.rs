@@ -378,7 +378,7 @@ fn merged(builder: &mut DisplayListBuilder, mut group: Vec<Part>) -> DesignResul
 }
 
 fn is_painted(paint: &ResolvedPaint, opacity: f32) -> bool {
-    let is_clear = matches!(paint, ResolvedPaint::Solid(color) if color.a <= 0.0);
+    let is_clear = paint.constant_color().is_some_and(|c| c.a <= 0.0);
     opacity > 0.0 && !is_clear
 }
 

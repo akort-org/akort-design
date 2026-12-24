@@ -23,7 +23,9 @@ use crate::limits::{
     estimate_image_decode_scratch_bytes, estimate_image_decode_total_bytes,
 };
 use crate::raster::display_list::record_icons::icon_usvg_options;
-use crate::raster::display_list::{DisplayList, InlineImage, ResolvedPaint, StopRange};
+use crate::raster::display_list::{
+    DisplayList, InlineImage, ResolvedPaint, StopRange, straight_color,
+};
 use crate::raster::exact::image_levels::ImageLevels;
 use crate::raster::paint::PaintImage;
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
@@ -687,6 +689,10 @@ fn resolved_paint_kind(dl: &DisplayList, paint: &ResolvedPaint) -> DesignResult<
     Ok(match paint {
         ResolvedPaint::Solid(color) => PaintKind::Solid {
             color: *color,
+            token_ref: None,
+        },
+        ResolvedPaint::Constant(color) => PaintKind::Solid {
+            color: straight_color(*color),
             token_ref: None,
         },
         ResolvedPaint::LinearGradient { stops, transform } => PaintKind::GradientLinear {

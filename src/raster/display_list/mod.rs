@@ -1,4 +1,5 @@
 mod charge;
+mod constant_paint;
 #[cfg(test)]
 mod effect_source_tests;
 #[cfg(test)]
@@ -14,6 +15,7 @@ pub(crate) mod record_strokes;
 pub(crate) mod record_text;
 mod rounded_rects;
 
+pub(crate) use constant_paint::straight_color;
 pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb,
     inset_fill_path_data_for_opaque_inside_stroke, inset_fill_path_for_opaque_inside_stroke,
@@ -70,6 +72,8 @@ pub struct StrokeSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedPaint {
     Solid(ColorRgba),
+    /// Several constant paints in one: premultiplied, and not stored in between.
+    Constant([f32; 4]),
     LinearGradient {
         stops: StopRange,
         transform: Transform2D,

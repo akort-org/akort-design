@@ -17,9 +17,10 @@ use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::images::alpha::ImageAlpha;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_EMPTY_OUTSIDE, PAINT_FLAG_HALF_FLOAT, PAINT_FLAG_NEAREST, PAINT_FLAG_REPEAT,
-    PAINT_FLAG_TEXELS, PAINT_FLAG_UPRIGHT, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND,
-    PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PAINT_KIND_SOLID, PaintUniform,
+    PAINT_FLAG_EMPTY_OUTSIDE, PAINT_FLAG_HALF_FLOAT, PAINT_FLAG_NEAREST, PAINT_FLAG_PREMULTIPLIED,
+    PAINT_FLAG_REPEAT, PAINT_FLAG_TEXELS, PAINT_FLAG_UPRIGHT, PAINT_KIND_ANGULAR,
+    PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PAINT_KIND_SOLID,
+    PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::transforms::transform2d_to_affine;
@@ -103,6 +104,11 @@ pub(super) fn resolve_paint(
     let (kind, shape, range, transform) = match draw.paint {
         ResolvedPaint::Solid(color) => {
             paint.uniform.color = [color.r, color.g, color.b, color.a];
+            return Ok(Some(paint));
+        }
+        ResolvedPaint::Constant(color) => {
+            paint.uniform.color = *color;
+            paint.uniform.flags |= PAINT_FLAG_PREMULTIPLIED;
             return Ok(Some(paint));
         }
         ResolvedPaint::LinearGradient { stops, transform } => {

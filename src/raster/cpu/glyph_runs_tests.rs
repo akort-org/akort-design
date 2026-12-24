@@ -4,7 +4,7 @@ use super::*;
 use crate::ir::{BlendMode, ColorRgba, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::CpuReplayParams;
-use crate::raster::display_list::{DisplayListBuilder, PathFillRule};
+use crate::raster::display_list::{DisplayListBuilder, PathFillRule, ResolvedPaint};
 use crate::traits::AssetLookup;
 
 const EDGE: u32 = 40;

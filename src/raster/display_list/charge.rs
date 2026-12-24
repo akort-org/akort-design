@@ -58,6 +58,7 @@ impl ArenaItem for ResolvedPaint {
                 node_id.shrink_to_fit();
             }
             ResolvedPaint::Solid(_)
+            | ResolvedPaint::Constant(_)
             | ResolvedPaint::LinearGradient { .. }
             | ResolvedPaint::RadialGradient { .. }
             | ResolvedPaint::AngularGradient { .. }
@@ -73,6 +74,7 @@ impl ArenaItem for ResolvedPaint {
                 ..
             } => asset_hash.capacity().checked_add(node_id.capacity()),
             ResolvedPaint::Solid(_)
+            | ResolvedPaint::Constant(_)
             | ResolvedPaint::LinearGradient { .. }
             | ResolvedPaint::RadialGradient { .. }
             | ResolvedPaint::AngularGradient { .. }

@@ -3,8 +3,8 @@ use super::super::tests::{
 };
 use super::*;
 use crate::ir::{
-    AkDesignDocument, DecorationRect, DerivedTextGlyph, GradientStop, NodeRecord, Paint, PaintKind,
-    ResolvedView, TextData, TextDecoration, TextRun, TextStyle, Transform2D, WireGuid,
+    AkDesignDocument, ColorRgba, DecorationRect, DerivedTextGlyph, GradientStop, NodeRecord, Paint,
+    PaintKind, ResolvedView, TextData, TextDecoration, TextRun, TextStyle, Transform2D, WireGuid,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::record_boolean::test_support::solid;

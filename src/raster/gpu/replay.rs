@@ -191,6 +191,9 @@ impl ListReplay<'_, '_, '_> {
                 opacity,
             } => {
                 path_data(dl, *path)?;
+                if let Some(next) = replay_draw::draw_glyph_run(session, draw, dl, idx)? {
+                    return Ok(next);
+                }
                 let paint = DrawPaint {
                     transform: *transform,
                     node_size: *node_size,

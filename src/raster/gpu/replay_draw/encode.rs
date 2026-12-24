@@ -29,6 +29,11 @@ pub(super) struct PixelRect {
 }
 
 impl PixelRect {
+    pub(super) const EMPTY: Self = Self {
+        min: [0; 2],
+        max: [0; 2],
+    };
+
     pub(super) fn of_region(MaskRegion { origin, size }: MaskRegion) -> Self {
         Self {
             min: origin,

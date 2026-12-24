@@ -14,6 +14,7 @@ use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, 
 use self::paint::{
     ReadyPaint, fetch_image, gradient_stop_reads, rect_path, resolve_paint, samples_nearest,
 };
+use self::runs::RunShape;
 use super::device::PooledTexture;
 use super::flatten::{CanvasTransform, FlattenedPath, WindingRoute};
 use super::images::GpuImage;
@@ -46,6 +47,7 @@ mod gradient_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod origin_tests;
 mod paint;
+mod runs;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
@@ -153,10 +155,14 @@ pub struct MaskRegion {
     pub size: [u32; 2],
 }
 
+pub use self::runs::draw_glyph_run;
+
 /// What a paint fills, in frame pixels.
 #[derive(Clone, Copy)]
 enum Shape<'s> {
     Path(&'s FlattenedPath),
+    /// Glyphs that count once where they overlap.
+    Run(&'s RunShape),
     /// Frame-aligned coverage whose texels are valid only inside `area`.
     Mask {
         texture: &'s PooledTexture,
@@ -190,6 +196,7 @@ fn paint_shape(
 ) -> DesignResult<()> {
     let area = match shape {
         Shape::Path(flat) => PixelRect::touching(flat.cover_bbox),
+        Shape::Run(run) => run.area,
         Shape::Mask { area, .. } => area,
     };
     if visible(session, area)?.is_none() {
@@ -255,7 +262,7 @@ fn cover_shape(
     uniform.viewport_size = size.map(|side| side as f32);
     uniform.flags |= blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT;
     // Coverage in a mask may be grey.
-    let is_direct = matches!(shape, Shape::Path(_))
+    let is_direct = !matches!(shape, Shape::Mask { .. })
         && matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal)
         && paint.is_direct();
     let (flat, mask, cost) = match shape {
@@ -263,6 +270,7 @@ fn cover_shape(
             let cost = scissored_fan_cost(flat, visible, size).plus(GpuCost::new(1, 0));
             (Some(flat), None, cost)
         }
+        Shape::Run(run) => (None, None, run.cost(visible, size)),
         Shape::Mask { texture, .. } => {
             uniform.flags |= PAINT_FLAG_MASK;
             let cost = GpuCost::new(1, msaa_texels(visible.size()));
@@ -296,6 +304,10 @@ fn cover_shape(
         winding = ready.winding(session, size, visible)?;
         fan = Some(ready);
     }
+    let run = match shape {
+        Shape::Run(run) => Some(run.ready(session, &uniform, visible)?),
+        Shape::Path(_) | Shape::Mask { .. } => None,
+    };
     let (pipes, dummies) = (session.pipes, &session.pipes.dummies);
     let backdrop_group = backdrop.as_ref().map(|backdrop| {
         let samples = backdrop.as_ref().map(view);
@@ -323,6 +335,9 @@ fn cover_shape(
     let pass = session.frame_pass(visible)?;
     if let Some(fan) = stencil_fan {
         fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
+    }
+    if let Some(run) = &run {
+        run.stencil(pass, pipes);
     }
     cover.draw(pass, pipeline, backdrop_group.as_ref());
     Ok(())

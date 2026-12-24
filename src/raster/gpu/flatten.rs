@@ -13,6 +13,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb};
 
 pub use self::canvas_transform::CanvasTransform;
+pub(super) use self::overlap::SNAP_PX;
 use self::overlap::{ContourBox, max_overlap};
 
 mod canvas_transform;

@@ -28,6 +28,9 @@ const _: () = assert!(PaintUniform::SIZE <= PAINT_UNIFORM_MIN_STRIDE as usize);
 
 const NONZERO_MASK: u32 = 0xFF;
 const EVEN_ODD_MASK: u32 = 0x01;
+/// The stencil bit of samples that an earlier glyph of a run covers; it is also the reference of the commit.
+pub const RUN_COVERED: u32 = 0x80;
+const RUN_WINDING_MASK: u32 = NONZERO_MASK & !RUN_COVERED;
 
 /// Stride for `ByteWriter::pad_to`; draw `i` passes dynamic offset `i * stride` for group 0.
 pub fn paint_uniform_stride(limits: &wgpu::Limits) -> u32 {
@@ -175,6 +178,10 @@ pub struct GpuPipelines {
     /// Stencil fans for passes with an `Rgba8Unorm` color attachment.
     pub stencil_nonzero_4x: wgpu::RenderPipeline,
     pub stencil_evenodd_4x: wgpu::RenderPipeline,
+    /// Winds glyphs of a run below [`RUN_COVERED`].
+    pub stencil_run_4x: wgpu::RenderPipeline,
+    /// Turns any winding below [`RUN_COVERED`] into that bit, which must be the stencil reference.
+    pub stencil_run_commit_4x: wgpu::RenderPipeline,
     /// Stencil fans for passes with an `R8Unorm` color attachment.
     pub stencil_nonzero_r8_4x: wgpu::RenderPipeline,
     pub stencil_evenodd_r8_4x: wgpu::RenderPipeline,
@@ -336,6 +343,8 @@ impl GpuPipelines {
 
             stencil_nonzero_4x: stencil_fan("stencil_nonzero_4x", COLOR_FORMAT, nonzero_fan()),
             stencil_evenodd_4x: stencil_fan("stencil_evenodd_4x", COLOR_FORMAT, even_odd_fan()),
+            stencil_run_4x: stencil_fan("stencil_run_4x", COLOR_FORMAT, run_fan()),
+            stencil_run_commit_4x: stencil_fan("stencil_run_commit_4x", COLOR_FORMAT, run_commit()),
             stencil_nonzero_r8_4x: stencil_fan(
                 "stencil_nonzero_r8_4x",
                 COVERAGE_FORMAT,
@@ -741,6 +750,27 @@ fn stencil_state(write_mask: u32, [front, back]: [StencilOp; 2]) -> wgpu::Stenci
 fn nonzero_fan() -> wgpu::StencilState {
     let ops = [StencilOp::IncrementWrap, StencilOp::DecrementWrap];
     stencil_state(NONZERO_MASK, ops)
+}
+
+fn run_fan() -> wgpu::StencilState {
+    wgpu::StencilState {
+        write_mask: RUN_WINDING_MASK,
+        ..nonzero_fan()
+    }
+}
+
+fn run_commit() -> wgpu::StencilState {
+    let face = wgpu::StencilFaceState {
+        compare: Compare::NotEqual,
+        pass_op: StencilOp::Replace,
+        ..wgpu::StencilFaceState::IGNORE
+    };
+    wgpu::StencilState {
+        front: face,
+        back: face,
+        read_mask: RUN_WINDING_MASK,
+        write_mask: NONZERO_MASK,
+    }
 }
 
 fn even_odd_fan() -> wgpu::StencilState {

@@ -4,7 +4,7 @@ use crate::error::DesignResult;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 /// Boxes grow by this many pixels, far more than rasterizers move a vertex when snapping it.
-const SNAP_PX: f32 = 1.0 / 16.0;
+pub(in crate::raster::gpu) const SNAP_PX: f32 = 1.0 / 16.0;
 /// Heap bytes per box of [`max_overlap`]: two events, two sorted edges and the tree over both.
 const SWEEP_BYTES: usize = 2 * size_of::<Event>() + 2 * size_of::<f32>() + 8 * size_of::<Node>();
 

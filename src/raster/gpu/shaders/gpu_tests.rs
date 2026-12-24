@@ -633,5 +633,6 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
     assert_eq!(bytes, composite);
 }
 
+mod blend;
 mod exact;
 mod passes;

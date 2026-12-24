@@ -2,18 +2,19 @@
 
 use std::sync::Arc;
 
-use super::super::pack::ByteWriter;
+use super::super::device::PooledTexture;
+use super::super::pack::{ByteWriter, blend_mode_id};
 use super::super::pipelines::{
     COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, depth_stencil, storage_type,
-    uniform_type,
+    texture_type, uniform_type,
 };
 use super::super::replay::path_data;
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::TENT_WGSL;
 use super::Shadow;
-use super::passes::{Region, bind_group, covers_cost, upload_uniform};
+use super::passes::{Region, bind_group, covers_cost, upload_uniform, view_of};
 use crate::error::DesignResult;
-use crate::ir::ColorRgba;
+use crate::ir::BlendMode;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_fallback_diagnostic, tent_shadow};
 use crate::raster::exact::PASS_COUNT;
@@ -22,8 +23,8 @@ use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 const UNIFORM_BYTES: usize = 48;
 const LINE_BYTES: usize = 48;
-/// Per sample: the head of a column and of a row, then the weights and the reach of one of them.
-pub(super) const LINE_LOADS: u64 = 4;
+/// Per sample: the head of a column and of a row, the weights and the reach of one of them, and the backdrop.
+pub(super) const SAMPLE_LOADS: u64 = 5;
 
 #[derive(Debug)]
 pub struct TentPipelines {
@@ -33,7 +34,12 @@ pub struct TentPipelines {
 
 impl TentPipelines {
     pub(in crate::raster::gpu) fn new(device: &wgpu::Device) -> Self {
-        let types = [uniform_type(UNIFORM_BYTES, false), storage_type(LINE_BYTES)];
+        let float = wgpu::TextureSampleType::Float { filterable: false };
+        let types = [
+            uniform_type(UNIFORM_BYTES, false),
+            storage_type(LINE_BYTES),
+            texture_type(float, true),
+        ];
         let layout = bind_group_layout(device, "tent", &types);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tent.wgsl"),
@@ -47,9 +53,7 @@ impl TentPipelines {
         let program = Program::fullscreen(&module, &pipeline_layout, "vs_fullscreen");
         let covers = ClipPair::new(|depth_compare| {
             let state = depth_stencil(depth_compare, false, wgpu::StencilState::default());
-            let target = Target::msaa(COLOR_FORMAT)
-                .blend(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
-                .depth_stencil(state);
+            let target = Target::msaa(COLOR_FORMAT).depth_stencil(state);
             program.pipeline(device, "tent_4x", "fs_tent", target)
         });
         Self { layout, covers }
@@ -86,8 +90,9 @@ pub(super) fn draw_tent_shadow(
         radius,
         transform,
     };
-    let (blur_radius, blend_mode) = (shadow.radius, shadow.blend_mode);
-    let (tent, reached) = match tent_shadow(kind, caster, scale, offset, blur_radius, blend_mode) {
+    // Only the CPU has no closed form for the other modes.
+    let (blur_radius, any_mode) = (shadow.radius, BlendMode::Normal);
+    let (tent, reached) = match tent_shadow(kind, caster, scale, offset, blur_radius, any_mode) {
         Ok(tent) => tent,
         Err(reason) => {
             push_diagnostic_dedup_into(session.diagnostics, tent_fallback_diagnostic(reason));
@@ -111,7 +116,7 @@ pub(super) fn draw_tent_shadow(
         let outline = session.flatten(path_data(dl, path)?, fill_rule, &canvas_ts)?;
         session.push_clip(Arc::new(outline), kind == TentKind::Drop)?;
     }
-    cover(session, &tent, region, shadow.color)?;
+    cover(session, &tent, region, shadow)?;
     if clips {
         session.pop_clip()?;
     }
@@ -133,12 +138,12 @@ fn cover(
     session: &mut GpuReplaySession<'_>,
     tent: &TentShadow,
     region: Region,
-    color: ColorRgba,
+    shadow: &Shadow,
 ) -> DesignResult<()> {
     let Some(visible) = session.visible_area(region.min, region.max)? else {
         return Ok(());
     };
-    session.charge(covers_cost(1, LINE_LOADS, visible.size()))?;
+    session.charge(covers_cost(1, SAMPLE_LOADS, visible.size()))?;
     let origin = session.current_frame()?.origin;
     let bytes = table_bytes(visible.size());
     let host = session.with_reclaim(|s| s.budget.try_reserve(bytes))?;
@@ -149,22 +154,27 @@ fn cover(
     let tables = tent.tables(columns, rows);
     let lines = upload_tables(session, &tables, bytes)?;
     let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
-        write_uniform(out, &tables, origin, color)
+        write_uniform(out, &tables, origin, shadow)
     })?;
     drop((tables, host));
+    let backdrop = session.copy_backdrop_msaa(visible)?;
     let clipped = session.sync_clips(visible)?;
-    draw(session, visible, clipped, &uniform, &lines)
+    draw(session, visible, clipped, (&uniform, &lines, &backdrop))
 }
 
 fn draw(
     session: &mut GpuReplaySession<'_>,
     visible: FrameArea,
     clipped: bool,
-    uniform: &UploadSlice,
-    lines: &UploadSlice,
+    (uniform, lines, backdrop): (&UploadSlice, &UploadSlice, &PooledTexture),
 ) -> DesignResult<()> {
     let pipes = &session.pipes.tent;
-    let inputs = [uniform.binding(), lines.binding()];
+    let backdrop = view_of(backdrop);
+    let inputs = [
+        uniform.binding(),
+        lines.binding(),
+        wgpu::BindingResource::TextureView(&backdrop),
+    ];
     let inputs = bind_group(session, &pipes.layout, &inputs);
     let pass = session.frame_pass(visible)?;
     pass.set_pipeline(pipes.covers.select(clipped));
@@ -208,8 +218,9 @@ fn write_uniform(
     out: &mut ByteWriter,
     tables: &TentTables,
     origin: [i32; 2],
-    color: ColorRgba,
+    shadow: &Shadow,
 ) -> DesignResult<()> {
+    let color = shadow.color;
     let [r, g, b, a] = [color.r, color.g, color.b, color.a].map(|v| v.clamp(0.0, 1.0));
     out.write_vec4_f32([r * a, g * a, b * a, a])?;
     let first = [tables.first_column, tables.first_row];
@@ -220,7 +231,12 @@ fn write_uniform(
         TentKind::Drop => 0,
         TentKind::Inner => 1,
     };
-    out.write_vec4_u32([tables.columns.len() as u32, kind, 0, 0])
+    out.write_vec4_u32([
+        tables.columns.len() as u32,
+        kind,
+        blend_mode_id(shadow.blend_mode),
+        0,
+    ])
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

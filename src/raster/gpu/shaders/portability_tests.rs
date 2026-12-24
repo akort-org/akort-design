@@ -11,8 +11,15 @@ use wgpu::naga::{
 
 use super::*;
 
+mod products;
+
+use products::Products;
+
+const LOADED_BYTE: &str =
+    "a loaded byte times 255 lies far from the halves between two whole numbers";
+
 /// Functions that may keep such an operation for good, and why it cannot change a stored byte.
-const ALLOWED: [(&str, &str); 3] = [
+const ALLOWED: [(&str, &str); 6] = [
     (
         "from_bytes",
         "byte / 255 is stored as the same byte even when it is 1 ulp off",
@@ -25,6 +32,9 @@ const ALLOWED: [(&str, &str); 3] = [
         "target_to_clip",
         "its error stays below 1/512 texel up to 8,192 texels",
     ),
+    ("to_bytes", LOADED_BYTE),
+    ("sample_bytes", LOADED_BYTE),
+    ("round_half_away", LOADED_BYTE),
 ];
 
 /// Offending functions and the lane of the exact colour work that cleans each of them.
@@ -38,24 +48,15 @@ const PAINT: Debts = &[
     ("apply_image_filters", "5d"),
     ("quantize_unorm8", "5d"),
 ];
-const BLEND: Debts = &[
-    ("color_burn", "3d"),
-    ("color_dodge", "3d"),
-    ("soft_light", "3d"),
-    ("lum", "3d"),
-    ("clip_color", "3d"),
-    ("set_sat", "3d"),
-];
 const LERP: Debts = &[("lerp_premul", "4b")];
 
 /// Entry points that may keep such operations for now; a clean function must leave the list.
-const TO_CLEAN: [(&str, &str, &[Debts]); 15] = [
+const TO_CLEAN: [(&str, &str, &[Debts]); 14] = [
     ("paint.wgsl", "fs_paint_src_over", &[PAINT]),
     ("paint.wgsl", "fs_paint_mask_src_over", &[PAINT]),
     ("paint.wgsl", "fs_paint_high_winding", &[PAINT]),
-    ("blend.wgsl", "fs_paint_blend_msaa", &[PAINT, BLEND]),
-    ("blend.wgsl", "fs_paint_blend_high_winding", &[PAINT, BLEND]),
-    ("blend.wgsl", "fs_composite_blend_1x", &[BLEND]),
+    ("blend.wgsl", "fs_paint_blend_msaa", &[PAINT]),
+    ("blend.wgsl", "fs_paint_blend_high_winding", &[PAINT]),
     ("composite.wgsl", "fs_bg_blur_lerp_msaa", &[LERP]),
     ("composite.wgsl", "fs_normal_bg_blur_lerp", &[LERP]),
     ("composite.wgsl", "fs_passthrough_lerp", &[LERP]),
@@ -94,9 +95,13 @@ const TO_CLEAN: [(&str, &str, &[Debts]); 15] = [
 /// Operation names per offending function of an entry point.
 type Offences = BTreeMap<String, BTreeSet<String>>;
 
+/// The name of a product that enters a sum without `unfused`.
+const BARE_PRODUCT: &str = "bare product in a sum";
+
 struct Shader {
     module: Module,
     info: ModuleInfo,
+    products: Products,
 }
 
 impl Shader {
@@ -106,7 +111,12 @@ impl Shader {
         let info = Validator::new(ValidationFlags::all(), Capabilities::all())
             .validate(&module)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
-        Self { module, info }
+        let products = Products::of(&module, &info);
+        Self {
+            module,
+            info,
+            products,
+        }
     }
 
     /// Offences per entry point, those of `ALLOWED` functions included.
@@ -115,8 +125,15 @@ impl Shader {
         entries
             .map(|(index, entry)| {
                 let mut found = Offences::new();
-                let mut note = |name: &str, function: &Function, info: &FunctionInfo| {
-                    let operations = self.unportable(function, info);
+                let mut note = |name: &str,
+                                function: &Function,
+                                info: &FunctionInfo,
+                                handle: Option<Handle<Function>>| {
+                    let mut operations = self.unportable(function, info);
+                    let products = &self.products;
+                    if products.enter_a_sum(&self.module, info, function, handle) {
+                        operations.insert(BARE_PRODUCT.to_owned());
+                    }
                     if !operations.is_empty() {
                         found.insert(name.to_owned(), operations);
                     }
@@ -125,11 +142,12 @@ impl Shader {
                     &entry.name,
                     &entry.function,
                     self.info.get_entry_point(index),
+                    None,
                 );
                 for handle in self.reached_from(&entry.function) {
                     let function = &self.module.functions[handle];
                     let name = function.name.as_deref().unwrap_or("?");
-                    note(name, function, &self.info[handle]);
+                    note(name, function, &self.info[handle], Some(handle));
                 }
                 (entry.name.clone(), found)
             })
@@ -148,9 +166,8 @@ impl Shader {
     }
 
     fn unportable(&self, function: &Function, info: &FunctionInfo) -> BTreeSet<String> {
-        let type_of = |handle: Handle<Expression>| info[handle].ty.inner_with(&self.module.types);
-        let is_float = |handle| type_of(handle).scalar_kind() == Some(ScalarKind::Float);
-        let is_matrix = |handle| matches!(type_of(handle), TypeInner::Matrix { .. });
+        let is_float = |at| scalar_kind(&self.module, info, at) == Some(ScalarKind::Float);
+        let is_matrix = |at| is_matrix(&self.module, info, at);
         let expressions = function.expressions.iter();
         expressions
             .filter_map(|(handle, expression)| match *expression {
@@ -192,30 +209,51 @@ fn is_portable(fun: MathFunction) -> bool {
     )
 }
 
-/// Adds the functions `block` calls that are not in `calls` yet.
-fn collect_calls(block: &Block, calls: &mut Vec<Handle<Function>>) {
+fn scalar_kind(
+    module: &Module,
+    info: &FunctionInfo,
+    handle: Handle<Expression>,
+) -> Option<ScalarKind> {
+    info[handle].ty.inner_with(&module.types).scalar_kind()
+}
+
+fn is_matrix(module: &Module, info: &FunctionInfo, handle: Handle<Expression>) -> bool {
+    let inner = info[handle].ty.inner_with(&module.types);
+    matches!(inner, TypeInner::Matrix { .. })
+}
+
+/// Shows every statement of `block` to `see`, nested ones included.
+fn visit<'a>(block: &'a Block, see: &mut impl FnMut(&'a Statement)) {
     for statement in block {
+        see(statement);
         match statement {
-            Statement::Call { function, .. } if !calls.contains(function) => calls.push(*function),
-            Statement::Block(block) => collect_calls(block, calls),
+            Statement::Block(block) => visit(block, see),
             Statement::If { accept, reject, .. } => {
-                collect_calls(accept, calls);
-                collect_calls(reject, calls);
+                visit(accept, see);
+                visit(reject, see);
             }
             Statement::Switch { cases, .. } => {
                 for case in cases {
-                    collect_calls(&case.body, calls);
+                    visit(&case.body, see);
                 }
             }
             Statement::Loop {
                 body, continuing, ..
             } => {
-                collect_calls(body, calls);
-                collect_calls(continuing, calls);
+                visit(body, see);
+                visit(continuing, see);
             }
             _ => {}
         }
     }
+}
+
+/// Adds the functions `block` calls that are not in `calls` yet.
+fn collect_calls(block: &Block, calls: &mut Vec<Handle<Function>>) {
+    visit(block, &mut |statement| match statement {
+        Statement::Call { function, .. } if !calls.contains(function) => calls.push(*function),
+        _ => {}
+    });
 }
 
 fn is_allowed(function: &str) -> bool {
@@ -316,6 +354,10 @@ fn the_guard_tells_float_operations_from_integer_ones() {
             "textureSampleLevel(image, filtering, f.xy, 0.0)",
             "ImageSample",
         ),
+        ("f * f - f", BARE_PRODUCT),
+        ("f.x - abs(-(f.y * f.z))", BARE_PRODUCT),
+        ("2.0 * (f.x * f.y) + f.z", BARE_PRODUCT),
+        ("vec2<f32>(f.x * f.y, 0.0).x + f.z", BARE_PRODUCT),
     ] {
         let found = rejected(&shader_with(expression));
         let expected =
@@ -326,7 +368,9 @@ fn the_guard_tells_float_operations_from_integer_ones() {
         "n / 255u",
         "vec4<i32>(n) % 7",
         "dot(n, n)",
-        "f * f - f",
+        "min(f * f, vec4<f32>(1e30)) - f",
+        "0.25 * f - f * 2.0",
+        "n * n + n",
         "min(floor(abs(f)), vec4<f32>(1.0))",
         "f32(n.x / 2u) * 0.5",
         "firstLeadingBit(n.x)",
@@ -335,6 +379,55 @@ fn the_guard_tells_float_operations_from_integer_ones() {
     ] {
         let found = rejected(&shader_with(expression));
         assert!(found.is_empty(), "{expression}: {found:?}");
+    }
+}
+
+#[test]
+fn the_guard_follows_products_through_calls_and_variables() {
+    let offends = |sum: &str| {
+        let source = format!(
+            "@group(0) @binding(0) var<uniform> f: vec4<f32>;
+            fn product() -> f32 {{ return f.x * f.y; }}
+            fn held() -> f32 {{ return min(f.x * f.y, 1e30); }}
+            fn plus(value: f32) -> f32 {{ return value + f.z; }}
+            fn stored() -> f32 {{ var v = f.xy; v.x = f.x * f.y; return v.x; }}
+            fn summed() -> f32 {{ var v = f.z; v += f.x * f.y; return v; }}
+            @fragment
+            fn fs_probe() -> @location(0) vec4<f32> {{ return vec4<f32>({sum}); }}"
+        );
+        !rejected(&source).is_empty()
+    };
+    for sum in [
+        "product() + f.z",
+        "plus(f.x * f.y)",
+        "stored() + f.z",
+        "summed()",
+    ] {
+        assert!(offends(sum), "{sum}");
+    }
+    for sum in [
+        "held() + f.z",
+        "plus(held())",
+        "product() * f.z",
+        "plus(f.x)",
+    ] {
+        assert!(!offends(sum), "{sum}");
+    }
+}
+
+/// F299: every product of a blend mode that a driver could fuse is found when it loses its `unfused`.
+#[test]
+fn the_guard_catches_a_blend_formula_without_unfused() {
+    for bare in [
+        ("(sd + ds) - unfused3(s * d)", "(sd + ds) - s * d"),
+        ("unfused3(s.rgb * (1.0 - d.a))", "s.rgb * (1.0 - d.a)"),
+        ("let sd = unfused3(s * da)", "let sd = s * da"),
+    ] {
+        let broken = BLEND_WGSL.replace(bare.0, bare.1);
+        assert_ne!(broken, BLEND_WGSL);
+        let entry = &rejected(&broken)["fs_composite_blend_1x"];
+        let found = entry.values().flatten().all(|name| name == BARE_PRODUCT);
+        assert!(found && !entry.is_empty(), "{bare:?}: {entry:?}");
     }
 }
 

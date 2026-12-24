@@ -155,7 +155,7 @@ fn a_round_rect_without_a_closed_form_casts_the_shadows_of_its_path() {
             let empty = gpu.premultiplied(&scene(radius, &[], as_path), view);
             for shadow in &shadows {
                 let is_turned = transform != Transform2D::identity();
-                if shadow.radius > 0.0 && shadow.blend_mode == BlendMode::Normal && !is_turned {
+                if shadow.radius > 0.0 && !is_turned {
                     continue;
                 }
                 let what = format!("radius {radius}, {shadow:?}");

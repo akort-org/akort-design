@@ -8,7 +8,7 @@ use super::super::accounting_tests::{FRAME, Rig, charged};
 use super::super::blur::run_exact_or_pyramid_blur;
 use super::super::draw_drop_shadow;
 use super::*;
-use crate::ir::{BlendMode, Transform2D};
+use crate::ir::{BlendMode, ColorRgba, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{DisplayListBuilder, PathFillRule, PathId};
 
@@ -41,7 +41,7 @@ fn shadow(rect: [f32; 4], transform: Transform2D) -> Shadow {
 }
 
 #[test]
-fn a_drop_shadow_charges_one_cover_of_what_its_blur_reaches() {
+fn a_drop_shadow_charges_a_copy_and_a_cover_of_what_its_blur_reaches() {
     let Some(mut rig) = Rig::new("a_drop_shadow_charges_one_cover") else {
         return;
     };
@@ -49,6 +49,8 @@ fn a_drop_shadow_charges_one_cover_of_what_its_blur_reaches() {
     let mut session = rig.session();
     let clear = wgpu::Color::TRANSPARENT;
     session.push_target_frame(FRAME, [0, 0], clear).unwrap();
+    // On a cleared frame the first read would copy nothing.
+    session.frame_pass(FrameArea::full(FRAME)).unwrap();
     let mut draw = DrawState::default();
     let mut cost = |shadow: Shadow, behind_node| {
         charged(&mut session, |s| {
@@ -58,11 +60,11 @@ fn a_drop_shadow_charges_one_cover_of_what_its_blur_reaches() {
     // The rect is 18x16 texels large and reaches 5 more on every side.
     let samples = 4 * (18 + 10) * (16 + 10);
     let shown = shadow(RECT, identity);
-    assert_eq!(cost(shown, true), (1, LINE_LOADS * samples));
+    assert_eq!(cost(shown, true), (2, (1 + SAMPLE_LOADS) * samples));
     // The outline of the node is marked as a clip before that.
     let (draws, texels) = cost(shown, false);
-    assert!(draws > 1 && texels > LINE_LOADS * samples);
-    assert!(texels < 2 * LINE_LOADS * samples, "{texels}");
+    assert!(draws > 2 && texels > (1 + SAMPLE_LOADS) * samples);
+    assert!(texels < 2 * SAMPLE_LOADS * samples, "{texels}");
     let empty = shadow([12.0, 10.0, 12.0, 26.0], identity);
     let away = Transform2D {
         m02: 900.0,

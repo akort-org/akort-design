@@ -6,7 +6,7 @@ use super::*;
 use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, over, store};
 
 const SIDE: u32 = 256;
-const PIXELS: usize = (SIDE * SIDE) as usize;
+pub(super) const PIXELS: usize = (SIDE * SIDE) as usize;
 const THRESHOLDS: usize = 255;
 /// Inputs around each threshold of `store`; one more run of this length holds special values.
 const NEIGHBOURS: usize = PIXELS * 4 / (THRESHOLDS + 1);
@@ -42,7 +42,12 @@ fn fs_sample_offset(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
 );
 
 /// Draws one `SIDE`x`SIDE` image per entry point; `inputs` holds the bits of four floats per pixel.
-fn drawn<const N: usize>(ctx: &GpuContext, inputs: &[u32], entries: [&str; N]) -> [Vec<u8>; N] {
+pub(super) fn drawn<const N: usize>(
+    ctx: &GpuContext,
+    source: &str,
+    inputs: &[u32],
+    entries: [&str; N],
+) -> [Vec<u8>; N] {
     let device = &ctx.device;
     let texture = |format, usage| {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -61,7 +66,7 @@ fn drawn<const N: usize>(ctx: &GpuContext, inputs: &[u32], entries: [&str; N]) -
             texture_binding_view_dimension: None,
         })
     };
-    let (module, messages) = compile(ctx, "exact.wgsl", SOURCE);
+    let (module, messages) = compile(ctx, "exact.wgsl", source);
     assert!(messages.is_empty(), "{messages:#?}");
     let bits = texture(
         TextureFormat::Rgba32Uint,
@@ -153,7 +158,12 @@ fn special_values() -> Vec<f32> {
     values
 }
 
-fn assert_bytes<T: std::fmt::Debug>(what: &str, cases: &[T], actual: &[u8], expected: &[u8]) {
+pub(super) fn assert_bytes<T: std::fmt::Debug>(
+    what: &str,
+    cases: &[T],
+    actual: &[u8],
+    expected: &[u8],
+) {
     assert_eq!(actual.len(), expected.len(), "{what}");
     let per_case = expected.len() / cases.len();
     let wrong: Vec<_> = (0..expected.len())
@@ -199,7 +209,7 @@ fn wgsl_store_over_and_sample_offsets_equal_the_rust_rules() {
             .map(|v| v.to_bits()),
     );
     let entries = ["fs_store", "fs_over", "fs_sample_offset"];
-    let [stored, blended, offsets] = drawn(&ctx, &inputs, entries);
+    let [stored, blended, offsets] = drawn(&ctx, SOURCE, &inputs, entries);
 
     let values: Vec<f32> = inputs.iter().map(|bits| f32::from_bits(*bits)).collect();
     let expected: Vec<u8> = values.iter().map(|value| store(*value)).collect();

@@ -6,6 +6,7 @@ struct TentUniform {
     first: vec2<i32>,  // root texel of the first column and the first row in `lines`
     columns: u32,
     kind: u32,
+    blend_mode: u32, // `pack.rs::blend_mode_id`
 }
 
 // Byte layout frozen by `upload_tables` in replay_effects/tent.rs.
@@ -20,11 +21,12 @@ struct TentLine {
 
 const KIND_INNER: u32 = 1u;
 const SAMPLES: u32 = 4u;
-const BYTE_TO_UNIT: f32 = 0.003921568627451;
 
 @group(0) @binding(0) var<uniform> u: TentUniform;
 // Four samples of every column, then of every row.
 @group(0) @binding(1) var<storage, read> lines: array<TentLine>;
+// A snapshot of the target.
+@group(0) @binding(2) var backdrop: texture_multisampled_2d<f32>;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -76,5 +78,5 @@ fn fs_tent(
     }
     let source = unfused(u.color * strength);
     // The dither of `texel` (S9) belongs here, between the source and its store.
-    return vec4<f32>(store(source)) * BYTE_TO_UNIT;
+    return blend_over_texel(u.blend_mode, source, textureLoad(backdrop, vec2<i32>(pos.xy), s));
 }

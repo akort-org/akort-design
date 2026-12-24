@@ -117,11 +117,6 @@ impl Gpu {
         })
     }
 
-    /// Whether fixed-function blending follows S2; RADV blends the unrounded source and may be off by 1.
-    pub fn blends_like_s2(&self) -> bool {
-        !self.ctx.adapter_info.driver.to_lowercase().contains("radv")
-    }
-
     pub fn is_software(&self) -> bool {
         self.ctx.is_software_adapter()
     }

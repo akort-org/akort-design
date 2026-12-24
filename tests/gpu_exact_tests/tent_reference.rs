@@ -6,7 +6,7 @@ use akort_design::raster::display_list::{
     DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, PathId,
 };
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow, TentTables};
-use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, over, store};
+use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, blend, store};
 use akort_design::raster::gpu::flatten::{FrameFlattenTracker, flatten_path};
 
 use super::effect_sources::outline;
@@ -26,6 +26,7 @@ pub struct Shadow {
     pub blur: f32,
     pub color: ColorRgba,
     pub behind_node: bool,
+    pub blend_mode: BlendMode,
     /// Scales and then moves both rects.
     pub scale: [f32; 2],
     pub shift: [f32; 2],
@@ -43,6 +44,7 @@ impl Shadow {
             blur,
             color,
             behind_node: false,
+            blend_mode: BlendMode::Normal,
             scale: [1.0; 2],
             shift: [0.0; 2],
         }
@@ -89,7 +91,7 @@ impl Shadow {
                 offset,
                 radius: blur,
                 spread,
-                blend_mode: BlendMode::Normal,
+                blend_mode: self.blend_mode,
             };
         }
         PaintCmd::DropShadow {
@@ -99,7 +101,7 @@ impl Shadow {
             radius: blur,
             spread,
             show_behind_node: self.behind_node,
-            blend_mode: BlendMode::Normal,
+            blend_mode: self.blend_mode,
         }
     }
 }
@@ -203,6 +205,7 @@ pub struct ShadowSamples {
     tables: Option<TentTables>,
     /// Premultiplied.
     color: [f32; 4],
+    blend_mode: BlendMode,
 }
 
 impl ShadowSamples {
@@ -243,6 +246,7 @@ impl ShadowSamples {
             inner: shadow.inner,
             tables,
             color: [r * a, g * a, b * a, a],
+            blend_mode: shadow.blend_mode,
         }
     }
 
@@ -260,6 +264,6 @@ impl ShadowSamples {
     }
 
     pub fn over(&self, below: [u8; 4], texel: [i32; 2], pass: usize) -> [u8; 4] {
-        over(self.source(texel, pass), below)
+        blend(self.blend_mode, self.source(texel, pass), below)
     }
 }

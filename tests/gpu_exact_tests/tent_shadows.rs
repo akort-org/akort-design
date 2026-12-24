@@ -1,4 +1,4 @@
-//! Closed-form shadows (S10) against the Rust functions; on transparent pixels the output is the stored source, elsewhere RADV may blend 1 off.
+//! Closed-form shadows (S10) against the Rust functions.
 
 use akort_design::ir::{BlendMode, ColorRgba, Transform2D};
 use akort_design::raster::display_list::{DisplayList, PaintCmd, PathFillRule};
@@ -149,28 +149,6 @@ fn an_empty_caster_drops_no_shadow_and_fills_the_shape_with_an_inner_one() {
     }
 }
 
-/// [`assert_exact`], but off by at most `slack` where the adapter does not blend by S2.
-fn assert_blended(
-    what: &str,
-    view: View,
-    gpu: &Gpu,
-    slack: u8,
-    actual: &[[u8; 4]],
-    expected: &[[u8; 4]],
-) {
-    if gpu.blends_like_s2() {
-        return assert_exact(what, view, actual, expected);
-    }
-    let pairs = actual.iter().flatten().zip(expected.iter().flatten());
-    let (mut off, mut largest) = (0, 0);
-    for (a, b) in pairs {
-        off += u32::from(a != b);
-        largest = largest.max(a.abs_diff(*b));
-    }
-    eprintln!("{what}: {off} channels differ by at most {largest}");
-    assert!(largest <= slack, "{what}: off by {largest}");
-}
-
 #[test]
 fn a_clip_cuts_a_shadow_per_sample() {
     let Some(mut gpu) = Gpu::open("a_clip_cuts_a_shadow_per_sample") else {
@@ -262,7 +240,7 @@ fn stacked_shadows_blend_one_after_the_other() {
             });
             let what = format!("{stack:?} on paper {on_paper}, {:?}", view.canvas);
             let actual = gpu.premultiplied(&dl, view);
-            assert_blended(&what, view, &gpu, 1, &actual, &expected);
+            assert_exact(&what, view, &actual, &expected);
         }
     }
 }

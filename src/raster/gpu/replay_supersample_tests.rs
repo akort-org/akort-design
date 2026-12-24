@@ -2,7 +2,7 @@ use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
 use super::super::WASM_VRAM_BUDGET_BYTES;
 use super::super::device::VramReservation;
-use super::super::readback::{ensure_healthy, readback_texture_rgba_blocking};
+use super::super::readback::{ensure_healthy, readback_texture_rgba_blocking, wait_for_submission};
 use super::super::replay::tests::{MIB, NoAssets, Rig, SIZE, clip, fill, list, list_of};
 use super::super::replay::{
     GpuReplayTarget, render_display_list_to_rgba_blocking, render_display_list_to_texture,
@@ -50,6 +50,9 @@ fn render(
     found: &mut Vec<CapabilityDiagnostic>,
 ) -> Vec<u8> {
     let texture = render_display_list_to_texture(rig.resources(), dl, target, found).unwrap();
+    // As the renderer does before its own readback, or idle textures could leave no room for the staging buffer.
+    wait_for_submission(&rig.ctx, None).unwrap();
+    rig.resources().pool.trim();
     let ([width, height], vram) = (target.target_size, rig.ctx.vram_budget());
     assert_eq!(texture.texture().width(), width);
     assert_eq!(texture.texture().height(), height);

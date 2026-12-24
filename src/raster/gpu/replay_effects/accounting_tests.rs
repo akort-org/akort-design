@@ -10,7 +10,7 @@ use super::super::images::GpuImageCache;
 use super::super::pack::{COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform};
 use super::super::pipelines::GpuPipelines;
 use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
-use super::super::replay_state::{GpuReplayInputs, GpuReplaySession, fan_cost};
+use super::super::replay_state::{FrameArea, GpuReplayInputs, GpuReplaySession, fan_cost};
 use super::blur::add_blurred_delta;
 use super::composite::{composite_image, lerp_into_path, overwrite_region};
 use super::passes::{Region, composite_pass, region_uniform, view_of};
@@ -235,6 +235,8 @@ fn gpu_composites_charge_every_load_of_every_sample() {
     let mut session = rig.session();
     let clear = wgpu::Color::TRANSPARENT;
     session.push_target_frame(FRAME, [0, 0], clear).unwrap();
+    // On a cleared frame the first read would copy nothing.
+    session.frame_pass(FrameArea::full(FRAME)).unwrap();
     let image = session.acquire_1x(RGBA8, REGION.size()).unwrap();
     let pixels = view_of(&image);
 
@@ -243,11 +245,10 @@ fn gpu_composites_charge_every_load_of_every_sample() {
             composite_image(s, &image, REGION.origin(), 1.0, mode).unwrap();
         })
     };
-    // The stencil quad and a cover shaded once per pixel.
-    assert_eq!(composite(BlendMode::Normal), (2, 2 * REGION_SAMPLES));
-    // The blend loads image and backdrop per sample, after a copy of the samples it covers.
-    let blended = (3, 4 * REGION_SAMPLES);
-    assert_eq!(composite(BlendMode::Multiply), blended);
+    // A copy of the samples and a cover that loads image and backdrop per sample.
+    for mode in [BlendMode::Normal, BlendMode::Multiply] {
+        assert_eq!(composite(mode), (2, 3 * REGION_SAMPLES), "{mode:?}");
+    }
 
     let identity = Transform2D::identity();
     let routes = [

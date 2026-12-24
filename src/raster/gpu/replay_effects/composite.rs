@@ -78,7 +78,6 @@ struct Fan {
     vertices: UploadSlice,
     count: u32,
     record: UploadSlice,
-    offset: u32,
     params: wgpu::BindGroup,
 }
 
@@ -92,14 +91,12 @@ impl Fan {
         let count = vertices.len() as u32;
         let vertices = session.upload_vertices(vertices)?;
         let record = session.upload_paint_uniform(paint)?;
-        let offset = record.dynamic_offset()?;
         let binding = paint_uniform_binding(record.buffer.buffer());
         let params = bind_group(session, &pipes.layouts.stencil_bg0_bgl, &[binding]);
         Ok(Self {
             vertices,
             count,
             record,
-            offset,
             params,
         })
     }
@@ -113,11 +110,12 @@ impl Fan {
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &wgpu::RenderPipeline,
         vertices: Range<u32>,
-    ) {
+    ) -> DesignResult<()> {
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.params, &[self.offset]);
+        pass.set_bind_group(0, &self.params, &[self.record.dynamic_offset()?]);
         pass.set_vertex_buffer(0, self.vertices.buffer_slice());
         pass.draw(vertices, 0..1);
+        Ok(())
     }
 
     fn draw_fullscreen(
@@ -125,11 +123,12 @@ impl Fan {
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &wgpu::RenderPipeline,
         winding: &wgpu::BindGroup,
-    ) {
+    ) -> DesignResult<()> {
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.params, &[self.offset]);
+        pass.set_bind_group(0, &self.params, &[self.record.dynamic_offset()?]);
         pass.set_bind_group(1, winding, &[]);
         pass.draw(0..3, 0..1);
+        Ok(())
     }
 }
 
@@ -159,7 +158,7 @@ fn image_paint(
     }
 }
 
-/// Composites a premultiplied 1x `image` at `origin` of the current frame, under the active clips.
+/// Composites a premultiplied 1x `image`, stored again with its `opacity` (S7), at `origin` of the current frame, under the active clips.
 pub(super) fn composite_image(
     session: &mut GpuReplaySession<'_>,
     image: &PooledTexture,
@@ -174,27 +173,22 @@ pub(super) fn composite_image(
     let Some(visible) = session.visible_area(min, max)? else {
         return Ok(());
     };
-    let source_over = matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough);
-    // The stencil quad writes each sample; a custom blend then loads image and backdrop per sample.
-    let ops = if source_over { 2 } else { 3 };
-    session.charge(covers_cost(2, ops, visible.size()))?;
-    let (covers, backdrop) = if source_over {
-        (&pipes.cover_src_over_stencil_4x, None)
-    } else {
-        let backdrop = session.copy_backdrop_msaa(visible)?;
-        (&pipes.cover_blend_stencil_4x, Some(backdrop))
-    };
+    // The cover loads image and backdrop per sample.
+    session.charge(covers_cost(1, 2, visible.size()))?;
+    let backdrop = session.copy_backdrop_msaa(visible)?;
     let paint = image_paint(target, origin, size, opacity, blend_mode);
     let ([x0, y0], [width, height]) = (origin.map(|v| v as f32), to_f32(size));
     let [x1, y1] = [x0 + width, y0 + height];
     let quad = [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]];
-    let fan = Fan::upload(session, &quad.map(|pos| PosVertex { pos }), &paint)?;
+    let vertices = session.upload_vertices(&quad.map(|pos| PosVertex { pos }))?;
+    let paint = session.upload_paint_uniform(&paint)?;
     let clipped = session.sync_clips(visible)?;
 
     let (layouts, dummies) = (&pipes.layouts, &pipes.dummies);
-    let record = paint_uniform_binding(fan.record.buffer.buffer());
+    let record = paint_uniform_binding(paint.buffer.buffer());
     let stops = dummies.dummy_storage.as_entire_binding();
-    let paint = bind_group(session, &layouts.paint_bg0_bgl, &[record, stops]);
+    let params = bind_group(session, &layouts.paint_bg0_bgl, &[record, stops]);
+    let offset = paint.dynamic_offset()?;
     let image = view_of(image);
     let inputs = [
         View(&image),
@@ -203,21 +197,18 @@ pub(super) fn composite_image(
         View(&dummies.dummy_msaa_4x_r16f),
     ];
     let inputs = bind_group(session, &layouts.paint_bg1_bgl, &inputs);
-    let blend = backdrop.as_ref().map(|backdrop| {
-        let backdrop = view_of(backdrop);
-        let views = [View(&backdrop), View(&dummies.dummy_rgba_1x)];
-        bind_group(session, &layouts.blend_bg2_bgl, &views)
-    });
+    let backdrop = view_of(&backdrop);
+    let below = [View(&backdrop), View(&dummies.dummy_rgba_1x)];
+    let below = bind_group(session, &layouts.blend_bg2_bgl, &below);
 
     let pass = session.frame_pass(visible)?;
-    fan.draw(pass, &pipes.stencil_nonzero_4x, fan.all());
-    pass.set_pipeline(covers.select(clipped));
-    pass.set_bind_group(0, &paint, &[fan.offset]);
+    // The variant that ignores the stencil: the quad is the whole shape.
+    pass.set_pipeline(pipes.cover_blend_mask_4x.select(clipped));
+    pass.set_bind_group(0, &params, &[offset]);
     pass.set_bind_group(1, &inputs, &[]);
-    if let Some(blend) = &blend {
-        pass.set_bind_group(2, blend, &[]);
-    }
-    pass.draw(fan.all(), 0..1);
+    pass.set_bind_group(2, &below, &[]);
+    pass.set_vertex_buffer(0, vertices.buffer_slice());
+    pass.draw(0..quad.len() as u32, 0..1);
     Ok(())
 }
 
@@ -265,9 +256,9 @@ pub(super) fn lerp_into_path(
     let pass = session.frame_pass(visible)?;
     match &winding {
         Some(winding) => {
-            fan.draw_fullscreen(pass, &pipes.high_winding_to_stencil_4x, winding);
+            fan.draw_fullscreen(pass, &pipes.high_winding_to_stencil_4x, winding)?;
         }
-        None => fan.draw(pass, stencil_fan, fan.all()),
+        None => fan.draw(pass, stencil_fan, fan.all())?,
     }
     lerp.draw(pass, pipes.bg_blur_lerp_msaa_4x.select(clipped));
     Ok(())
@@ -288,7 +279,7 @@ fn accumulate_winding(
     let chunk_view = view_of(&chunk);
     if flat.route == WindingRoute::HighWindingR16Float {
         let mut pass = begin_cleared_pass(&mut session.encoder, &chunk_view, clear);
-        fan.draw(&mut pass, count, fan.all());
+        fan.draw(&mut pass, count, fan.all())?;
         drop(pass);
         return Ok(Some(chunk));
     }
@@ -300,13 +291,13 @@ fn accumulate_winding(
     for start in fan.all().step_by(chunk_vertices as usize) {
         let end = fan.count.min(start + chunk_vertices);
         let mut pass = begin_cleared_pass(&mut session.encoder, &chunk_view, clear);
-        fan.draw(&mut pass, count, start..end);
+        fan.draw(&mut pass, count, start..end)?;
         drop(pass);
         let (total_view, next_view) = (view_of(&total), view_of(&next));
         let inputs = [View(&chunk_view), View(&total_view)];
         let inputs = bind_group(session, layout, &inputs);
         let mut pass = begin_cleared_pass(&mut session.encoder, &next_view, clear);
-        fan.draw_fullscreen(&mut pass, &pipes.high_winding_carry_rg16f_4x, &inputs);
+        fan.draw_fullscreen(&mut pass, &pipes.high_winding_carry_rg16f_4x, &inputs)?;
         drop(pass);
         std::mem::swap(&mut total, &mut next);
     }

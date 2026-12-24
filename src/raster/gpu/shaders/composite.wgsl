@@ -103,17 +103,6 @@ fn source_over(fg: vec4<u32>, bg: vec4<u32>) -> vec4<u32> {
     return vec4<u32>(min(sum.rgb, vec3<u32>(a)), a);
 }
 
-// f32(byte) / 255.0 rounded as on the CPU; WGSL division may be 2.5 ULP off, which flips rounding ties.
-fn byte_to_unit(byte: u32) -> f32 {
-    if byte == 0u {
-        return 0.0;
-    }
-    let shift = firstLeadingBit(byte) + 1u;
-    let fraction = byte * 0x01010101u;
-    let mantissa = (fraction >> shift) + ((fraction >> (shift - 1u)) & 1u);
-    return bitcast<f32>(((shift + 118u) << 23u) + (mantissa - 0x800000u));
-}
-
 // tex_a: blurred backdrop region; tex_c_msaa: original backdrop in target pixels, returned as is outside the region.
 @fragment
 fn fs_bg_blur_lerp_msaa(
@@ -178,11 +167,12 @@ fn fs_mask_extract(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> 
     if p.a == 0u {
         return coverage(0u);
     }
-    let a = byte_to_unit(p.a);
+    let premultiplied = units(p);
+    let a = premultiplied.a;
     let straight = vec4<f32>(
-        div_exact(byte_to_unit(p.r), a),
-        div_exact(byte_to_unit(p.g), a),
-        div_exact(byte_to_unit(p.b), a),
+        div_exact(premultiplied.r, a),
+        div_exact(premultiplied.g, a),
+        div_exact(premultiplied.b, a),
         0.0,
     );
     let weighted = unfused(straight * vec4<f32>(0.2126, 0.7152, 0.0722, 0.0));
@@ -240,7 +230,7 @@ fn fs_shadow_tint_knockout(@builtin(position) pos: vec4<f32>) -> @location(0) ve
         shadow = mul_coverage(shadow, shape);
     }
     let tint = clamp(u.color, vec4<f32>(0.0), vec4<f32>(1.0));
-    let eff_a = byte_to_unit(shadow) * tint.a;
+    let eff_a = units(vec4<u32>(shadow)).x * tint.a;
     let a = clamp(round_half_away(vec4<f32>(eff_a * 255.0)).a, 0.0, 255.0);
     let rgb = round_half_away(vec4<f32>(tint.rgb * a, 0.0)).rgb;
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(a)), a) / 255.0;

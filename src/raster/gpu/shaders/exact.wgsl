@@ -32,6 +32,24 @@ fn unfused(product: vec4<f32>) -> vec4<f32> {
     return min(product, vec4<f32>(1e30));
 }
 
+fn unfused3(product: vec3<f32>) -> vec3<f32> {
+    return min(product, vec3<f32>(1e30));
+}
+
+fn unfused1(product: f32) -> f32 {
+    return min(product, 1e30);
+}
+
+// Correctly rounded bytes / 255; WGSL division may be 2.5 ULP off, which flips rounding ties.
+fn units(bytes: vec4<u32>) -> vec4<f32> {
+    let positive = max(bytes, vec4<u32>(1u));
+    let shift = firstLeadingBit(positive) + vec4<u32>(1u);
+    let fraction = positive * 0x01010101u;
+    let mantissa = (fraction >> shift) + ((fraction >> (shift - vec4<u32>(1u))) & vec4<u32>(1u));
+    let bits = ((shift + vec4<u32>(118u)) << vec4<u32>(23u)) + (mantissa - vec4<u32>(0x800000u));
+    return bitcast<vec4<f32>>(select(vec4<u32>(0u), bits, bytes > vec4<u32>(0u)));
+}
+
 // Correctly rounded n / d for normal positive values with n <= d; zero n gives zero.
 fn div_exact(n: f32, d: f32) -> f32 {
     if n <= 0.0 {
@@ -57,4 +75,30 @@ fn div_exact(n: f32, d: f32) -> f32 {
     }
     let mantissa = (quotient >> 1u) + (quotient & 1u);
     return bitcast<f32>((exponent << 23u) + (mantissa - 0x800000u));
+}
+
+// Correctly rounded square root of a normal positive value; others give zero.
+fn sqrt_exact(value: f32) -> f32 {
+    if value <= 0.0 {
+        return 0.0;
+    }
+    let bits = bitcast<u32>(value);
+    let biased = bits >> 23u;
+    let odd = 1u - (biased & 1u);
+    // Two bits of the radicand give one bit of the root, and the last of 25 rounds; no root is halfway.
+    var radicand = ((bits & 0x7fffffu) | 0x800000u) << (7u + odd);
+    var remainder = 0u;
+    var root = 0u;
+    for (var i = 0u; i < 25u; i++) {
+        remainder = (remainder << 2u) | (radicand >> 30u);
+        radicand = radicand << 2u;
+        let trial = (root << 2u) | 1u;
+        root = root << 1u;
+        if remainder >= trial {
+            remainder -= trial;
+            root |= 1u;
+        }
+    }
+    let mantissa = (root >> 1u) + (root & 1u);
+    return bitcast<f32>((((biased - odd + 127u) >> 1u) << 23u) + (mantissa - 0x800000u));
 }

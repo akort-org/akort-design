@@ -4,8 +4,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, ColorRgba, Effect, EffectKind, GradientStop, ImageFilters, ImageScaleMode, NodeKind,
-    NodeRecord, Paint, PaintKind, PropertyValue, Stroke, StrokeCap, StrokeJoin, TextData,
-    Transform2D, UnknownEffectRaw, UnknownPaintRaw,
+    NodeRecord, Paint, PaintKind, PropertyValue, Stroke, TextData, Transform2D, UnknownEffectRaw,
+    UnknownPaintRaw,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -509,40 +509,8 @@ impl<'a> Parser<'a> {
             match key.as_str() {
                 "weight" | "width" => stroke.weight = self.expect_f32("stroke weight")?,
                 "align" => stroke.align = self.parse_stroke_align()?,
-                "cap" => {
-                    let tok = self.peek().clone();
-                    let s = self.expect_ident("stroke cap")?;
-                    stroke.cap = match s.as_str() {
-                        "none" => StrokeCap::None,
-                        "round" => StrokeCap::Round,
-                        "square" => StrokeCap::Square,
-                        "line-arrow" => StrokeCap::LineArrow,
-                        "triangle-arrow" => StrokeCap::TriangleArrow,
-                        _ => {
-                            return Err(self.error_at(
-                                &tok,
-                                format!("unknown stroke cap `{s}`"),
-                                None,
-                            ));
-                        }
-                    };
-                }
-                "join" => {
-                    let tok = self.peek().clone();
-                    let s = self.expect_ident("stroke join")?;
-                    stroke.join = match s.as_str() {
-                        "miter" => StrokeJoin::Miter,
-                        "bevel" => StrokeJoin::Bevel,
-                        "round" => StrokeJoin::Round,
-                        _ => {
-                            return Err(self.error_at(
-                                &tok,
-                                format!("unknown stroke join `{s}`"),
-                                None,
-                            ));
-                        }
-                    };
-                }
+                "cap" => stroke.cap = self.parse_stroke_cap()?,
+                "join" => stroke.join = self.parse_stroke_join()?,
                 "miter" => stroke.miter_limit = self.expect_f32("stroke miter limit")?,
                 "dash" => stroke.dash_pattern = self.parse_f32_list("stroke dash")?,
                 _ => {

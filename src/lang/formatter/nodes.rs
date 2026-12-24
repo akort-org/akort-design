@@ -290,6 +290,10 @@ fn format_node_once<'a>(
 
     let has_body = !extra_fills.is_empty()
         || !node.strokes.is_empty()
+        || node
+            .vector
+            .as_ref()
+            .is_some_and(|data| !data.vertex_styles.is_empty())
         || !node.effects.is_empty()
         || !node.pinned_modes.is_empty()
         || !custom_style_refs.is_empty()

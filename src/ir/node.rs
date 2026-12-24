@@ -102,10 +102,27 @@ pub struct Constraints {
     pub vertical: ConstraintAxis,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// What one vertex of a vector has instead of what its node says.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct VertexStyle {
+    /// Counts the vertices of `VectorData::outline`, or of `path_commands` without one, as they are drawn.
+    pub vertex: u32,
+    pub cap: Option<StrokeCap>,
+    pub join: Option<StrokeJoin>,
+    pub radius: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct VectorData {
     pub winding_rule: Option<String>,
+    /// What is drawn; corners are round already where `outline` states their vertices.
     pub path_commands: Vec<String>,
+    /// The vertices and their curves before any corner is rounded, one string per path; empty if `path_commands` say it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<String>,
+    /// In the order of their vertices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vertex_styles: Vec<VertexStyle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_winding_rules: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

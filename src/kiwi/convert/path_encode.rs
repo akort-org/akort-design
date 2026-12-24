@@ -91,9 +91,11 @@ pub(super) fn push_path_segments(out: &mut Vec<u8>, path: &Path) {
 ///
 /// Each path with closed subpaths becomes one region with a loop per closed subpath. An open
 /// subpath that returns to its start keeps two vertices there, so that it stays open.
+/// `vertex_styles` has the number and the `styleID` of vertices that are not plain, in their order.
 /// `Ok(None)` means nothing is drawn.
 pub(super) fn encode_vector_network_blob(
     paths: &[(&Path, &str)],
+    vertex_styles: &[(u32, u32)],
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<Vec<u8>>> {
     // One path segment adds at most a vertex (12), a network segment (28) and a loop entry (8),
@@ -107,7 +109,15 @@ pub(super) fn encode_vector_network_blob(
     if net.segments.is_empty() {
         return Ok(None);
     }
-    net.into_bytes().map(Some)
+    if let Some((vertex, _)) = vertex_styles.last()
+        && *vertex as usize >= net.vertices.len()
+    {
+        return Err(DesignError::Validation(format!(
+            "a vector has {} vertices, but vertex {vertex} is styled",
+            net.vertices.len()
+        )));
+    }
+    net.into_bytes(vertex_styles).map(Some)
 }
 
 struct NetworkSegment {
@@ -234,7 +244,7 @@ impl NetworkBuilder {
         Ok(idx)
     }
 
-    fn into_bytes(self) -> DesignResult<Vec<u8>> {
+    fn into_bytes(self, vertex_styles: &[(u32, u32)]) -> DesignResult<Vec<u8>> {
         let mut out = Vec::with_capacity(12 + self.vertices.len() * 12 + self.segments.len() * 28);
         let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
         let push_point = |out: &mut Vec<u8>, p: Point| {
@@ -244,8 +254,10 @@ impl NetworkBuilder {
         for count in [self.vertices.len(), self.segments.len(), self.regions.len()] {
             push_u32(&mut out, network_u32(count)?);
         }
-        for v in &self.vertices {
-            push_u32(&mut out, 0);
+        let mut styled = vertex_styles.iter().peekable();
+        for (index, v) in self.vertices.iter().enumerate() {
+            let style = styled.next_if(|(vertex, _)| *vertex as usize == index);
+            push_u32(&mut out, style.map_or(0, |(_, id)| *id));
             push_point(&mut out, *v);
         }
         for s in &self.segments {

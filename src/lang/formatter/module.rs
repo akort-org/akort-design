@@ -305,6 +305,7 @@ pub(super) fn format_vector_attrs(out: &mut String, vec_data: &VectorData) {
         && vec_data.network_blob_index.is_none()
         && vec_data.fill_geometry_blobs.is_empty()
         && vec_data.stroke_geometry_blobs.is_empty()
+        && vec_data.outline.is_empty()
     {
         out.push_str(" paths=[]");
     } else if vec_data.path_commands.len() == 1 {
@@ -318,6 +319,15 @@ pub(super) fn format_vector_attrs(out: &mut String, vec_data: &VectorData) {
             let _ = write!(out, "\"{}\"", escape_str(cmd));
         }
         out.push(']');
+    }
+    if let [outline] = vec_data.outline.as_slice() {
+        let _ = write!(out, " outline=\"{}\"", escape_str(outline));
+    } else if !vec_data.outline.is_empty() {
+        let quoted = vec_data.outline.iter();
+        let quoted: Vec<_> = quoted
+            .map(|path| format!("\"{}\"", escape_str(path)))
+            .collect();
+        let _ = write!(out, " outlines=[{}]", quoted.join(", "));
     }
     if !vec_data.path_winding_rules.is_empty() {
         out.push_str(" path-windings=[");

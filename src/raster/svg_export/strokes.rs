@@ -8,7 +8,11 @@ use crate::ir::{
     BlendMode, CapabilityDiagnostic, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind,
     Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights,
 };
-use crate::raster::geometry::{is_thin_shape, thin_shape_stroke};
+use crate::raster::display_list::record_strokes::all_subpaths_closed;
+use crate::raster::geometry::{is_thin_shape, scale_vector_path_for_node, thin_shape_stroke};
+use crate::raster::vector_outline::{
+    mixes_caps_or_joins, path_text, straddling, stroke_with_vertex_styles,
+};
 use crate::raster::{build_node_path, resolve_fill_rule};
 
 use super::SvgExportContext;
@@ -412,6 +416,40 @@ impl<'a> SvgExportContext<'a> {
             }
             if let Some(cb) = css_blend {
                 attrs.insert("style", format!("mix-blend-mode:{cb}"));
+            }
+
+            let mixed = node.vector.as_ref().filter(|data| {
+                data.baked_stroke_paths.is_empty() && mixes_caps_or_joins(data, stroke)
+            });
+            if let Some(data) = mixed {
+                let is_closed = cached_path.as_ref().is_some_and(all_subpaths_closed);
+                let wide = straddling(stroke, is_closed);
+                let area = stroke_with_vertex_styles(node, data, &wide, self.budget)?;
+                let area = area.and_then(|area| scale_vector_path_for_node(node, area, w, h));
+                attrs.remove("stroke");
+                attrs.insert("fill", paint_val.clone());
+                if let Some(opacity) = attrs.remove("stroke-opacity") {
+                    attrs.insert("fill-opacity", opacity);
+                }
+                let limit = match effective_align {
+                    StrokeAlign::Inside if is_closed => self
+                        .register_clip_path(node, w, h)?
+                        .map(|id| ("clip-path", id)),
+                    StrokeAlign::Outside if is_closed => self
+                        .register_outside_stroke_mask(node, w, h, stroke, cached_path.as_ref())?
+                        .map(|id| ("mask", id)),
+                    _ => None,
+                };
+                if let Some((kind, id)) = limit {
+                    attrs.insert(kind, format!("url(#{id})"));
+                }
+                if let Some(area) = area {
+                    attrs.insert("d", path_text(&area));
+                    write_indent(out, depth)?;
+                    write_tag(out, "path", &attrs, true)?;
+                    out.push('\n')?;
+                }
+                continue;
             }
 
             if let Some(thin) = &thin {

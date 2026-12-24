@@ -15,6 +15,7 @@ use crate::ir::{
 };
 use crate::limits::DesignLimits;
 use crate::linker::graph::ProjectGraph;
+use crate::raster::vector_outline::round_authored_vector;
 
 pub(crate) use refs::strip_collection_prefix;
 
@@ -215,7 +216,7 @@ pub fn link_project_with_limits(
 
     let primary_modules = merge_modules::collect_primary_modules(&graph);
 
-    let (nodes, mut node_to_file, component_files, packed_modules) = {
+    let (mut nodes, mut node_to_file, component_files, packed_modules) = {
         let mut state = LinkerState {
             graph: &graph,
             alias_tables: &alias_tables,
@@ -273,6 +274,9 @@ pub fn link_project_with_limits(
             actual: nodes.len() as u64,
             max: limits.max_nodes as u64,
         });
+    }
+    for node in nodes.values_mut() {
+        round_authored_vector(node)?;
     }
     let artboard_count = nodes.values().filter(|n| n.is_artboard).count();
     if artboard_count > limits.max_artboards {

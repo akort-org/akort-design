@@ -19,6 +19,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DiffValue, Effect, InstanceOverride, NodeId, NodeKind, NodeRecord,
     NodeSummary, OverrideValue, PageMeta, Paint, Stroke, TextRun, VariableMode, VariableValue,
+    VertexStyle,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::vcs::MergeEntityKey;
@@ -115,7 +116,9 @@ fn estimate_document_clone_bytes(doc: &AkDesignDocument) -> usize {
                 + b
                 + p
                 + sv(&v.baked_stroke_paths)
-                + sv(&v.baked_stroke_windings));
+                + sv(&v.baked_stroke_windings)
+                + sv(&v.outline)
+                + v.vertex_styles.len() * sz::<VertexStyle>());
         }
         for (k, p) in &n.component_props {
             add(k.len()

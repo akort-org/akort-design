@@ -22,6 +22,7 @@ use crate::raster::geometry::{
     is_thin_shape, scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{build_arrow_caps_path_budgeted, dash_and_stroke_budgeted};
+use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 
 use super::record_ctx::RecordContext;
@@ -282,6 +283,25 @@ fn prepare_stored_strokes(
         drop((m, m_res));
         if let Some(prep) = prep {
             return Ok(prep);
+        }
+    }
+
+    if is_vec
+        && vd.baked_stroke_paths.is_empty()
+        && vd.stroke_geometry_blobs.is_empty()
+        && let Some(stroke) = node.strokes.iter().find(|s| s.weight > 0.0)
+        && mixes_caps_or_joins(vd, stroke)
+    {
+        let centre = ctx.build_vector_path_for_node(&vd.path_commands, node.id.as_str())?;
+        let closed = centre.is_some_and(|path| all_subpaths_closed(&path));
+        let stroke = straddling(stroke, closed);
+        let area = stroke_with_vertex_styles(node, vd, &stroke, &ctx.budget.clone())?;
+        let area = area.and_then(|area| scale_vector_path_for_node(node, area, w, h));
+        if let Some(area) = area {
+            let path = ctx.push_skia_path(&area)?;
+            if let Some(prep) = baked_strokes(ctx, node, vec![(path, PathFillRule::NonZero)])? {
+                return Ok(prep);
+            }
         }
     }
 

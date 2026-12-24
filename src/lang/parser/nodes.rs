@@ -287,6 +287,10 @@ impl<'a> Parser<'a> {
                 let stroke = self.parse_stroke_directive()?;
                 node.strokes.push(stroke);
             }
+            "vertex" => {
+                self.advance();
+                self.parse_vertex_row(node)?;
+            }
             "shadow" | "inner-shadow" | "blur" | "backdrop-blur" | "effect-exotic" => {
                 self.advance();
                 let eff = self.parse_effect_directive(kw, dtok)?;
@@ -541,6 +545,16 @@ impl<'a> Parser<'a> {
                     .get_or_insert_with(VectorData::default)
                     .path_commands
                     .push(cmd);
+            }
+            "outline" => {
+                let outline = self.expect_string("vector outline")?;
+                let data = node.vector.get_or_insert_with(VectorData::default);
+                data.outline = vec![outline];
+            }
+            "outlines" => {
+                let outlines = self.parse_string_array("vector outlines")?;
+                let data = node.vector.get_or_insert_with(VectorData::default);
+                data.outline = outlines;
             }
             "paths" => {
                 let cmds = self.parse_string_array("vector paths")?;

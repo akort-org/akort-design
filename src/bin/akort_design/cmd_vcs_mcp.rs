@@ -9,7 +9,8 @@ use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
     AkDesignDocument, AssetStore, DiffOptions, Effect, InstanceOverride, NodeId,
     OverrideValue as Ov, PageMeta, Paint, ParityReport, ParityTarget, ParseMode, PixelDiffReport,
-    SourceId, Stroke, TextRun, ThemeOverlay, VariableMode, VariableValue as Vv, normalize_f64,
+    SourceId, Stroke, TextRun, ThemeOverlay, VariableMode, VariableValue as Vv, VertexStyle,
+    normalize_f64,
 };
 use akort_design::kiwi::convert::{
     compile_fig_with_budget_and_limits, import_fig_with_budget_and_limits,
@@ -299,7 +300,8 @@ fn document_retained_bytes(doc: &AkDesignDocument) -> usize {
         if let Some(v) = &n.vector {
             let b = (v.fill_geometry_blobs.capacity() + v.stroke_geometry_blobs.capacity()) * 4;
             let p = sv(&v.path_commands) + sv(&v.path_winding_rules) + sv(&v.stroke_path_commands);
-            let q = sv(&v.baked_stroke_paths) + sv(&v.baked_stroke_windings);
+            let q = sv(&v.baked_stroke_paths) + sv(&v.baked_stroke_windings) + sv(&v.outline);
+            let q = q + v.vertex_styles.capacity() * sz::<VertexStyle>();
             add(opt(&v.winding_rule) + b + p + q);
         }
         for (k, p) in &n.component_props {

@@ -35,6 +35,7 @@ use super::utf::{
     vector_from_kiwi,
 };
 use super::variables::{extract_alias_guid, variable_field_to_ir};
+use super::vertex_styles::{self, VertexData};
 use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
     AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
@@ -525,9 +526,26 @@ pub(super) fn project_node_record_from_nc(
                 }
             }
         }
+        let mut vertices = VertexData::default();
+        if ctx.purpose == ImportPurpose::Editable
+            && kind == NodeKind::Vector
+            && let Some(network) = network_blob_index
+            && let Some((blob, _blob_res)) = blobs.get_payload(network, budget)?
+        {
+            vertices = vertex_styles::of_node(
+                nc,
+                &blob,
+                &node_id,
+                budget,
+                retained_vector_res,
+                &mut ctx.diagnostics.borrow_mut(),
+            )?;
+        }
         Some(VectorData {
             winding_rule,
             path_commands,
+            outline: vertices.outline,
+            vertex_styles: vertices.styles,
             path_winding_rules,
             stroke_path_commands,
             baked_stroke_paths,

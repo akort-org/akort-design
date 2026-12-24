@@ -1,11 +1,10 @@
 use std::fmt::Write as _;
 
-use tiny_skia::{LineCap, LineJoin, PathSegment, Stroke as SkiaStroke, StrokeDash};
+use tiny_skia::PathSegment;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CornerRadii, NodeRecord, OccurrenceId, PreparedRenderData, Stroke, StrokeCap, StrokeJoin,
-    Transform2D, normalize_f32,
+    CornerRadii, NodeRecord, OccurrenceId, PreparedRenderData, Stroke, Transform2D, normalize_f32,
 };
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
@@ -575,41 +574,6 @@ fn decode_vector_network_blob_inner(
     }
 }
 
-pub(super) fn build_skia_stroke_for_export(stroke: &Stroke) -> SkiaStroke {
-    let line_cap = match stroke.cap {
-        StrokeCap::None | StrokeCap::LineArrow | StrokeCap::TriangleArrow => LineCap::Butt,
-        StrokeCap::Round => LineCap::Round,
-        StrokeCap::Square => LineCap::Square,
-    };
-    let line_join = match stroke.join {
-        StrokeJoin::Miter => LineJoin::Miter,
-        StrokeJoin::Bevel => LineJoin::Bevel,
-        StrokeJoin::Round => LineJoin::Round,
-    };
-    let dash = if !stroke.dash_pattern.is_empty() {
-        let mut arr: Vec<f32> = stroke
-            .dash_pattern
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .collect();
-        if arr.len() & 1 == 1 {
-            let copy = arr.clone();
-            arr.extend(copy);
-        }
-        StrokeDash::new(arr, 0.0)
-    } else {
-        None
-    };
-    SkiaStroke {
-        width: stroke.weight.max(0.0),
-        miter_limit: stroke.miter_limit.max(1.0),
-        line_cap,
-        line_join,
-        dash,
-    }
-}
-
 pub(super) fn expand_stroke_centerline_to_commands_blob(
     cmd: &str,
     stroke: &Stroke,
@@ -618,7 +582,7 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
     let Some(path) = parse_svg_path_strict(cmd)? else {
         return Ok(None);
     };
-    let mut ts_stroke = build_skia_stroke_for_export(stroke);
+    let mut ts_stroke = crate::raster::paint::build_skia_stroke(stroke);
     let stroked = crate::raster::paint::dash_and_stroke_budgeted(
         &path,
         &stroke.dash_pattern,

@@ -16,6 +16,7 @@ mod raster_shadow;
 mod supersample;
 mod surface;
 mod transforms;
+pub(crate) mod vector_outline;
 
 pub use crate::ir::{FigmaRounding, RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
 pub use crate::limits::{MemoryReservation, RequestMemoryBudget};

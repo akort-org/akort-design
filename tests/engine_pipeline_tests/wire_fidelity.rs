@@ -12,6 +12,7 @@ use tempfile::TempDir;
 use crate::common::write_workspace_file;
 
 mod turned_parents;
+mod vertices;
 
 /// Compiles one document without preserved data.
 fn compile(source: &str) -> Vec<u8> {
@@ -24,8 +25,22 @@ fn compile(source: &str) -> Vec<u8> {
     std::fs::read(dir.path().join(artifact.path)).expect("read artifact")
 }
 
+/// The imported text without the numbers of blobs, which only an envelope holds.
 fn text_of(fig: &[u8]) -> String {
-    AkDesignFormatter::new().format(&import_fig(fig).expect("import").0)
+    let mut text = AkDesignFormatter::new().format(&import_fig(fig).expect("import").0);
+    for (name, end) in [
+        (" vector-network-blob=", ' '),
+        (" fill-geometry-blobs=[", ']'),
+        (" stroke-geometry-blobs=[", ']'),
+    ] {
+        while let Some(start) = text.find(name) {
+            let from = start + name.len();
+            let length = text[from..].find(end).expect("the end of an attribute");
+            let last = from + length + usize::from(end == ']');
+            text.replace_range(start..last, "");
+        }
+    }
+    text
 }
 
 /// Compiles the children of an artboard; the text of the result must build the same nodes and the same text again.
@@ -49,7 +64,18 @@ fn stable(children: &str) -> Wire {
     let rebuilt = Wire::of(&again);
     for (name, node) in wire.named() {
         for field in ["transform", "size", "vectorData", "strokeCap", "strokeJoin"] {
-            let (built, came_back) = (node.field(field), rebuilt.node(name).field(field));
+            let content = |wire: &Wire, node: &KiwiValue| {
+                let value = node.field(field)?;
+                let network = value.field("vectorNetworkBlob");
+                let table = value.field("styleOverrideTable").cloned();
+                let network = network.map(|index| wire.blob(Some(index)).to_vec());
+                Some(match network {
+                    Some(network) => (None, table, Some(network)),
+                    None => (Some(value.clone()), table, None),
+                })
+            };
+            let built = content(&wire, node);
+            let came_back = content(&rebuilt, rebuilt.node(name));
             assert_eq!(built, came_back, "`{field}` of `{name}`\n{text}");
         }
     }
@@ -80,6 +106,13 @@ impl Wire {
         let mut found = self.named().filter(|(found, _)| *found == name);
         let node = found.next().unwrap_or_else(|| panic!("no node `{name}`"));
         node.1
+    }
+
+    fn blob(&self, index: Option<&KiwiValue>) -> &[u8] {
+        let index = index.and_then(KiwiValue::as_u32).expect("blob number") as usize;
+        let blobs = self.0.field("blobs").and_then(KiwiValue::as_array);
+        let bytes = blobs.expect("blobs")[index].field("bytes");
+        bytes.and_then(KiwiValue::as_bytes).expect("blob bytes")
     }
 
     fn transform(&self, name: &str) -> Transform2D {

@@ -4,6 +4,7 @@ mod paints_effects;
 mod primitives;
 mod props_overrides;
 mod tokens_styles;
+mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
 

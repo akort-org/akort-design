@@ -1,8 +1,11 @@
-use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Stroke as SkiaStroke};
+use tiny_skia::{
+    LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Stroke as SkiaStroke, StrokeDash,
+};
 
 use super::{STROKE_PLAIN_SEGMENT_EST_BYTES, dash_and_stroke_budgeted};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{Stroke, StrokeCap};
+use crate::raster::vector_outline::push_half_circle;
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
 fn unit_vec(dx: f32, dy: f32) -> Option<(f32, f32)> {
@@ -135,56 +138,126 @@ pub(crate) fn build_arrow_caps_path_budgeted(
             max: budget.limit_bytes() as u64,
         })?;
     let raw_res = budget.try_reserve(est_bytes)?;
-    let w = stroke.weight.max(1.0);
-    let arrow_len = w * 3.0;
-    let arrow_half_w = w * 1.5;
-
     let mut pb = PathBuilder::new();
+    let mut result = Ok(());
     for_each_open_subpath_endpoint(path, |tip, (dx, dy)| {
-        let perp_x = -dy;
-        let perp_y = dx;
-        let base_x = tip.x - dx * arrow_len;
-        let base_y = tip.y - dy * arrow_len;
-        let w1_x = base_x + perp_x * arrow_half_w;
-        let w1_y = base_y + perp_y * arrow_half_w;
-        let w2_x = base_x - perp_x * arrow_half_w;
-        let w2_y = base_y - perp_y * arrow_half_w;
-
-        match stroke.cap {
-            StrokeCap::TriangleArrow => {
-                pb.move_to(tip.x, tip.y);
-                pb.line_to(w1_x, w1_y);
-                pb.line_to(w2_x, w2_y);
-                pb.close();
-            }
-            StrokeCap::LineArrow => {
-                pb.move_to(w1_x, w1_y);
-                pb.line_to(tip.x, tip.y);
-                pb.line_to(w2_x, w2_y);
-            }
-            _ => {}
+        if result.is_ok() {
+            result = push_cap(
+                &mut pb,
+                stroke.cap,
+                tip,
+                [dx, dy],
+                stroke,
+                res_scale,
+                budget,
+            );
         }
     });
+    result?;
+    Ok(pb.finish().map(|path| (path, raw_res)))
+}
 
-    let Some(raw) = pb.finish() else {
-        return Ok(None);
+/// Adds the shape of `cap` at the end `tip` of a line that leaves it in the direction `outward`, wound like an outline of the stroker.
+pub(crate) fn push_cap(
+    out: &mut PathBuilder,
+    cap: StrokeCap,
+    tip: Point,
+    outward: [f32; 2],
+    stroke: &Stroke,
+    res_scale: f32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<()> {
+    let [dx, dy] = outward;
+    let at = |along: f32, across: f32| {
+        Point::from_xy(
+            tip.x + dx * along - dy * across,
+            tip.y + dy * along + dx * across,
+        )
     };
-    match stroke.cap {
-        StrokeCap::TriangleArrow => Ok(Some((raw, raw_res))),
+    let mut polygon = |points: &[Point]| {
+        for (index, p) in points.iter().enumerate() {
+            if index == 0 {
+                out.move_to(p.x, p.y);
+            } else {
+                out.line_to(p.x, p.y);
+            }
+        }
+        out.close();
+    };
+    let half = stroke.weight * 0.5;
+    let arrow = stroke.weight.max(1.0);
+    let (length, half_width) = (arrow * 3.0, arrow * 1.5);
+    match cap {
+        StrokeCap::None => {}
+        StrokeCap::Round => push_half_circle(out, tip, outward, half),
+        StrokeCap::Square => {
+            polygon(&[
+                at(0.0, -half),
+                at(half, -half),
+                at(half, half),
+                at(0.0, half),
+            ]);
+        }
+        StrokeCap::TriangleArrow => {
+            polygon(&[tip, at(-length, half_width), at(-length, -half_width)]);
+        }
         StrokeCap::LineArrow => {
-            let mut chevron_stroke = SkiaStroke {
+            let (a, b) = (at(-length, half_width), at(-length, -half_width));
+            let mut chevron = PathBuilder::new();
+            chevron.move_to(a.x, a.y);
+            chevron.line_to(tip.x, tip.y);
+            chevron.line_to(b.x, b.y);
+            let Some(chevron) = chevron.finish() else {
+                return Ok(());
+            };
+            let mut line = SkiaStroke {
                 width: stroke.weight,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Miter,
                 miter_limit: stroke.miter_limit.max(4.0),
                 dash: None,
             };
-            let stroked =
-                dash_and_stroke_budgeted(&raw, &[], &mut chevron_stroke, res_scale, budget)?;
-            drop(raw);
-            drop(raw_res);
-            Ok(stroked)
+            let stroked = dash_and_stroke_budgeted(&chevron, &[], &mut line, res_scale, budget)?;
+            if let Some((stroked, _res)) = stroked {
+                out.push_path(&stroked);
+            }
         }
-        _ => Ok(None),
+    }
+    Ok(())
+}
+
+/// The stroke of a centre line as Figma draws it, without arrows.
+pub(crate) fn build_skia_stroke(stroke: &Stroke) -> SkiaStroke {
+    let line_cap = match stroke.cap {
+        StrokeCap::None | StrokeCap::LineArrow | StrokeCap::TriangleArrow => LineCap::Butt,
+        StrokeCap::Round => LineCap::Round,
+        StrokeCap::Square => LineCap::Square,
+    };
+    let line_join = match stroke.join {
+        crate::ir::StrokeJoin::Miter => LineJoin::Miter,
+        crate::ir::StrokeJoin::Bevel => LineJoin::Bevel,
+        crate::ir::StrokeJoin::Round => LineJoin::Round,
+    };
+    let dash = if !stroke.dash_pattern.is_empty() {
+        let mut arr: Vec<f32> = stroke
+            .dash_pattern
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .collect();
+        if arr.len() & 1 == 1 {
+            let copy = arr.clone();
+            arr.extend(copy);
+        }
+        StrokeDash::new(arr, 0.0)
+    } else {
+        None
+    };
+    SkiaStroke {
+        width: stroke.weight.max(0.0),
+        miter_limit: stroke.miter_limit.max(1.0),
+        line_cap,
+        line_join,
+        dash,
     }
 }

@@ -5,18 +5,22 @@ use std::collections::BTreeMap;
 use tiny_skia::Path;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{NodeKind, NodeRecord, Stroke, StrokeAlign, VectorData};
+use crate::ir::{ImportDiagnostics, NodeKind, NodeRecord, Stroke, VectorData};
 use crate::kiwi::schema_table::KiwiValue;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::record_strokes::all_subpaths_closed;
+use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
 
 use super::super::blob_table::{BlobBytesLookup, BlobTable, is_finite_vector};
 use super::super::geometry::{encode_commands_blob, expand_stroke_centerline_to_commands_blob};
-use super::super::path_encode::{encode_vector_network_blob, parse_svg_path_strict};
+use super::super::path_encode::{
+    encode_vector_network_blob, parse_svg_path_strict, push_path_segments,
+};
 use super::super::raw_match::{
     match_preserved_stroke_geometry, raw_nc_matches_non_vector_stroke_geometry,
 };
 use super::super::utf::{vector_from_kiwi, vector_to_kiwi};
+use super::super::vertex_styles;
 use super::{ins, kv};
 
 /// Winding rules of a node's paths: one per path, else the node's own, else `NONZERO`.
@@ -61,14 +65,27 @@ pub(super) fn export_node_vector_geometry(
         || (vd.path_commands.is_empty()
             && vd.stroke_path_commands.is_empty()
             && vd.baked_stroke_paths.is_empty());
-    let kept_net = vd.network_blob_index.filter(|_| keep_net);
+    let raw_data = raw_nc.and_then(|raw| raw.field("vectorData"));
+    let mut kept_net = vd.network_blob_index.filter(|_| keep_net);
+    if let Some(net_idx) = kept_net
+        && !vd.outline.is_empty()
+        && !states_the_same_vertices(node, vd, raw_nc, net_idx, budget, blobs)?
+    {
+        kept_net = None;
+    }
     if let Some(net_idx) = kept_net {
-        let size = raw_nc
-            .and_then(|r| r.field("vectorData")?.field("normalizedSize"))
+        let size = raw_data
+            .and_then(|data| data.field("normalizedSize"))
             .and_then(vector_from_kiwi)
             .filter(is_finite_vector)
             .unwrap_or(out_sz);
-        ins(nc, "vectorData", wire_network(net_idx, size));
+        let mut network = wire_network(net_idx, size);
+        if let Some(table) = raw_data.and_then(|data| data.field("styleOverrideTable"))
+            && let KiwiValue::Object(fields) = &mut network
+        {
+            fields.insert("styleOverrideTable".to_owned(), table.clone());
+        }
+        ins(nc, "vectorData", network);
     }
     let default = vd
         .winding_rule
@@ -79,6 +96,11 @@ pub(super) fn export_node_vector_geometry(
         rules: &vd.path_winding_rules,
         default,
     };
+
+    if kept_net.is_none() && !vd.outline.is_empty() {
+        let outline = parse_paths(&vd.outline)?;
+        insert_network(nc, &outline, vd, fill_windings, out_sz, budget, blobs)?;
+    }
 
     // Figma draws strokes only from strokeGeometry, so a vector authored as `path=` plus `stroke=`
     // needs its outline expanded, and a network to stay editable.
@@ -92,7 +114,17 @@ pub(super) fn export_node_vector_geometry(
     {
         let paths = parse_paths(&vd.path_commands)?;
         let closed = all_closed(&paths);
-        let outlines = expand_strokes(&vd.path_commands, stroke, closed, budget, blobs)?;
+        let outlines = if mixes_caps_or_joins(vd, stroke) {
+            let area = stroke_with_vertex_styles(node, vd, &straddling(stroke, closed), budget)?;
+            let entry = |area: Path| -> DesignResult<KiwiValue> {
+                let mut commands = Vec::new();
+                push_path_segments(&mut commands, &area);
+                Ok(wire_geom("NONZERO", blobs.intern(commands)?))
+            };
+            area.map(entry).transpose()?.into_iter().collect()
+        } else {
+            expand_strokes(&vd.path_commands, stroke, closed, budget, blobs)?
+        };
         // An unfilled open path has no fill edge; Figma would paint fillGeometry as an area.
         omit_fill = !outlines.is_empty()
             && !closed
@@ -101,15 +133,8 @@ pub(super) fn export_node_vector_geometry(
         if !outlines.is_empty() {
             ins(nc, "strokeGeometry", KiwiValue::Array(outlines));
         }
-        if kept_net.is_none() {
-            let contours: Vec<(&Path, &str)> = paths
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| Some((p.as_ref()?, fill_windings.rule(i))))
-                .collect();
-            if let Some(blob) = encode_vector_network_blob(&contours, budget)? {
-                ins(nc, "vectorData", wire_network(blobs.intern(blob)?, out_sz));
-            }
+        if kept_net.is_none() && vd.outline.is_empty() {
+            insert_network(nc, &paths, vd, fill_windings, out_sz, budget, blobs)?;
         }
     }
 
@@ -163,6 +188,63 @@ pub(super) fn export_node_vector_geometry(
             }
         }
     }
+    Ok(())
+}
+
+/// Whether the preserved network still says what the text says of the vertices.
+fn states_the_same_vertices(
+    node: &NodeRecord,
+    vd: &VectorData,
+    raw_nc: Option<&KiwiValue>,
+    network: u32,
+    budget: &RequestMemoryBudget,
+    blobs: &BlobTable<'_>,
+) -> DesignResult<bool> {
+    let Some(raw) = raw_nc else {
+        return Ok(false);
+    };
+    let Some((blob, _res)) = BlobBytesLookup::Table(blobs).get_payload(network, budget)? else {
+        return Ok(false);
+    };
+    let mut retained = budget.try_reserve(0)?;
+    let mut diagnostics = ImportDiagnostics::default();
+    let found = vertex_styles::of_node(
+        raw,
+        &blob,
+        &node.id,
+        budget,
+        &mut retained,
+        &mut diagnostics,
+    )?;
+    Ok(found.outline == vd.outline && found.styles == vd.vertex_styles)
+}
+
+/// Writes the network of `paths` with the styles of its vertices.
+fn insert_network(
+    nc: &mut BTreeMap<String, KiwiValue>,
+    paths: &[Option<Path>],
+    vd: &VectorData,
+    windings: Windings<'_>,
+    size: (f32, f32),
+    budget: &RequestMemoryBudget,
+    blobs: &mut BlobTable<'_>,
+) -> DesignResult<()> {
+    let contours: Vec<(&Path, &str)> = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| Some((p.as_ref()?, windings.rule(i))))
+        .collect();
+    let (table, ids) = vertex_styles::to_wire(&vd.vertex_styles);
+    let Some(blob) = encode_vector_network_blob(&contours, &ids, budget)? else {
+        return Ok(());
+    };
+    let mut network = wire_network(blobs.intern(blob)?, size);
+    if !ids.is_empty()
+        && let KiwiValue::Object(fields) = &mut network
+    {
+        fields.insert("styleOverrideTable".to_owned(), table);
+    }
+    ins(nc, "vectorData", network);
     Ok(())
 }
 
@@ -236,11 +318,7 @@ fn expand_strokes(
     budget: &RequestMemoryBudget,
     blobs: &mut BlobTable<'_>,
 ) -> DesignResult<Vec<KiwiValue>> {
-    let mut baked = stroke.clone();
-    // Aligned strokes of closed vectors are clipped to the fill edge, so half of the outline is hidden.
-    if closed && baked.align != StrokeAlign::Center {
-        baked.weight *= 2.0;
-    }
+    let baked = straddling(stroke, closed);
     let mut entries = Vec::with_capacity(centerlines.len());
     for cmd in centerlines {
         if let Some(blob) = expand_stroke_centerline_to_commands_blob(cmd, &baked, budget)? {

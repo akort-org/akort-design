@@ -634,6 +634,14 @@ pub(super) fn hash_node_merkle(
             for cmd in &vec_data.path_commands {
                 feed_str(&mut h, cmd);
             }
+            feed_u64(&mut h, vec_data.outline.len() as u64);
+            for path in &vec_data.outline {
+                feed_str(&mut h, path);
+            }
+            feed_u64(&mut h, vec_data.vertex_styles.len() as u64);
+            for style in &vec_data.vertex_styles {
+                feed_str(&mut h, &format!("{style:?}"));
+            }
             feed_u64(&mut h, vec_data.fill_geometry_blobs.len() as u64);
             for &b in &vec_data.fill_geometry_blobs {
                 feed_u32(&mut h, b);

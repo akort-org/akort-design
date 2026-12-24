@@ -139,6 +139,20 @@ pub(super) fn format_node_body_directives(
     for stroke in &node.strokes {
         format_stroke_directive(out, stroke, child_indent);
     }
+    for style in node.vector.iter().flat_map(|data| &data.vertex_styles) {
+        push_indent(out, child_indent);
+        let _ = write!(out, "vertex {}", style.vertex);
+        if let Some(cap) = style.cap {
+            let _ = write!(out, " cap={}", fmt_stroke_cap(cap));
+        }
+        if let Some(join) = style.join {
+            let _ = write!(out, " join={}", fmt_stroke_join(join));
+        }
+        if let Some(radius) = style.radius {
+            let _ = write!(out, " radius={}", fmt_f32(radius));
+        }
+        out.push('\n');
+    }
     for effect in &node.effects {
         format_effect_directive(out, effect, child_indent);
     }

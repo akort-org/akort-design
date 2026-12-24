@@ -18,7 +18,7 @@ pub(crate) use gradients::{
 };
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
 pub(crate) use row_crop::crop_to_rows;
-pub(crate) use strokes::build_arrow_caps_path_budgeted;
+pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke, push_cap};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba};

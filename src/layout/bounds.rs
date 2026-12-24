@@ -337,12 +337,15 @@ pub(crate) fn compute_ink_render_bounds(
             }
         }
         if is_open_path || node.kind == NodeKind::Vector {
-            let cap_pad = match stroke.cap {
+            let pad = |cap: StrokeCap| match cap {
                 StrokeCap::None => 0.0,
                 StrokeCap::Round | StrokeCap::Square if is_open_path => max_sw * 0.5,
                 StrokeCap::Round | StrokeCap::Square => 0.0,
                 StrokeCap::LineArrow | StrokeCap::TriangleArrow => max_sw.max(1.0) * 3.0,
             };
+            let styles = node.vector.iter().flat_map(|data| &data.vertex_styles);
+            let caps = styles.filter_map(|style| style.cap);
+            let cap_pad = caps.map(pad).fold(pad(stroke.cap), f32::max);
             if cap_pad > 0.0 {
                 expand_top = expand_top.max(cap_pad);
                 expand_right = expand_right.max(cap_pad);

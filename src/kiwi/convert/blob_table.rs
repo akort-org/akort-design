@@ -675,6 +675,11 @@ impl<'a> BlobTable<'a> {
         })
     }
 
+    /// Whether the envelope holds a blob with this number.
+    pub(super) fn holds(&self, number: u32) -> bool {
+        self.preserved.is_some_and(|p| p.has_blob(number))
+    }
+
     pub(super) fn len(&self) -> usize {
         self.base_count.saturating_add(self.appended_blobs.len())
     }

@@ -7,6 +7,7 @@ mod common;
 mod render_scope;
 mod render_session;
 mod stored_layout;
+mod stored_outlines;
 mod streaming_build;
 mod tx_commit;
 mod watch_matrix;

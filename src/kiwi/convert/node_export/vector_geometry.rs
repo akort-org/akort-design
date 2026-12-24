@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use tiny_skia::Path;
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{NodeKind, NodeRecord, Stroke, StrokeAlign, VectorData};
 use crate::kiwi::schema_table::KiwiValue;
 use crate::limits::RequestMemoryBudget;
@@ -44,6 +44,18 @@ pub(super) fn export_node_vector_geometry(
     budget: &RequestMemoryBudget,
     blobs: &mut BlobTable<'_>,
 ) -> DesignResult<()> {
+    let settled;
+    let vd = if vd.blob_numbers().all(|number| blobs.holds(number)) {
+        vd
+    } else {
+        let mut own = vd.clone();
+        own.settle_blobs(|number| blobs.holds(number).then_some(number))
+            .map_err(|missing| {
+                DesignError::Codec(format!("node `{}` ({}): {missing}", node.name, node.id))
+            })?;
+        settled = own;
+        &settled
+    };
     let keep_net = !vd.fill_geometry_blobs.is_empty()
         || !vd.stroke_geometry_blobs.is_empty()
         || (vd.path_commands.is_empty()
@@ -112,11 +124,13 @@ pub(super) fn export_node_vector_geometry(
         ins(nc, "fillGeometry", fill);
     }
 
-    let allow_stroke_geom = node.kind == NodeKind::Vector
-        || (!node.strokes.is_empty()
-            && raw_nc.is_some_and(|raw| {
-                raw_nc_matches_non_vector_stroke_geometry(raw, node, out_sz.0, out_sz.1)
-            }));
+    // Without a stored node there is nothing the outline in words could be out of date with.
+    let is_current = || match raw_nc {
+        Some(raw) => raw_nc_matches_non_vector_stroke_geometry(raw, node, out_sz.0, out_sz.1),
+        None => !vd.baked_stroke_paths.is_empty(),
+    };
+    let allow_stroke_geom =
+        node.kind == NodeKind::Vector || (!node.strokes.is_empty() && is_current());
     if !allow_stroke_geom {
         return Ok(());
     }

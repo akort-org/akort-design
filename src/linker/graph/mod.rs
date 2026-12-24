@@ -1,4 +1,5 @@
 mod dag;
+mod stored_outlines;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -30,6 +31,7 @@ pub use dag::{
     validate_rel_module_path,
 };
 use dag::{compute_topo_order, discover_project_modules, validate_akdesign_module_path};
+use stored_outlines::{EnvelopeBlobs, settle_module};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FsLimitMode {
@@ -210,6 +212,7 @@ fn load_project_graph_impl(
 
     let mut preservation: Option<SharedPreservedFigData> = None;
     let mut sidecar_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut envelope_blobs: BTreeMap<String, EnvelopeBlobs> = BTreeMap::new();
 
     let primary_sidecar = if manifest.is_single_file {
         single_file_sidecar_path(&normalized_entrypoint)
@@ -223,7 +226,8 @@ fn load_project_graph_impl(
             load_preservation_sidecar_with_budget_and_limits(fs, &primary_sidecar, budget, &limits)?
         {
             record_file(&mut total_files, &mut total_bytes, byte_len, &limits)?;
-            sidecar_digests.insert(primary_sidecar, digest);
+            envelope_blobs.insert(primary_sidecar.clone(), EnvelopeBlobs::of(&preserved));
+            sidecar_digests.insert(primary_sidecar.clone(), digest);
             preservation = Some(preserved);
         }
     }
@@ -248,13 +252,27 @@ fn load_project_graph_impl(
             )));
         };
         record_file(&mut total_files, &mut total_bytes, byte_len, &limits)?;
-        sidecar_digests.insert(normalized_ref, digest);
+        sidecar_digests.insert(normalized_ref.clone(), digest);
+        let mut blobs = EnvelopeBlobs::of(&preserved);
         match &mut preservation {
             Some(existing) => {
-                merge_preserved(existing, preserved, budget, &limits)?;
+                blobs.renumber(merge_preserved(existing, preserved, budget, &limits)?);
             }
             None => preservation = Some(preserved),
         }
+        envelope_blobs.insert(normalized_ref, blobs);
+    }
+
+    for (rel_path, module) in &mut modules {
+        let named = match &module.parsed.preservation_ref {
+            Some(ref_path) => Some(validate_rel_module_path(ref_path)?),
+            None if manifest.is_single_file && *rel_path == normalized_entrypoint => {
+                Some(primary_sidecar.clone())
+            }
+            None => None,
+        };
+        let own = named.and_then(|path| envelope_blobs.get(&path));
+        settle_module(&mut module.parsed, own)?;
     }
 
     let mut asset_digests: BTreeMap<String, String> = BTreeMap::new();
@@ -406,12 +424,13 @@ fn variable_wire_kept(
     false
 }
 
+/// Returns the new numbers of the blobs of `incoming` that could not keep theirs.
 fn merge_preserved(
     dst: &mut SharedPreservedFigData,
     incoming: SharedPreservedFigData,
     budget: Option<&RequestMemoryBudget>,
     limits: &DesignLimits,
-) -> DesignResult<()> {
+) -> DesignResult<BTreeMap<u32, u32>> {
     let mut diagnostics = dst.import_diagnostics().clone();
     diagnostics.merge(incoming.import_diagnostics().clone());
     let (mut src, incoming_guard) = incoming.into_parts();
@@ -641,7 +660,7 @@ fn merge_preserved(
         }
     }
     dst.set_import_diagnostics(diagnostics);
-    Ok(())
+    Ok(compose.blob_index_remap)
 }
 
 fn collect_referenced_assets(

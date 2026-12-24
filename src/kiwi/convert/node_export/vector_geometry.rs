@@ -103,7 +103,7 @@ pub(super) fn export_node_vector_geometry(
     }
 
     // Figma draws strokes only from strokeGeometry, so a vector authored as `path=` plus `stroke=`
-    // needs its outline expanded, and a network to stay editable.
+    // needs its outline expanded.
     let mut omit_fill = false;
     if node.kind == NodeKind::Vector
         && vd.stroke_geometry_blobs.is_empty()
@@ -133,7 +133,16 @@ pub(super) fn export_node_vector_geometry(
         if !outlines.is_empty() {
             ins(nc, "strokeGeometry", KiwiValue::Array(outlines));
         }
-        if kept_net.is_none() && vd.outline.is_empty() {
+    }
+
+    // Figma stores a network for every vector, painted or not; the centre line of a stroke says more than its fill.
+    if matches!(node.kind, NodeKind::Vector | NodeKind::Icon)
+        && kept_net.is_none()
+        && vd.outline.is_empty()
+    {
+        let words = [&vd.stroke_path_commands, &vd.path_commands];
+        if let Some(words) = words.into_iter().find(|words| !words.is_empty()) {
+            let paths = parse_paths(words)?;
             insert_network(nc, &paths, vd, fill_windings, out_sz, budget, blobs)?;
         }
     }

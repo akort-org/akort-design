@@ -376,15 +376,22 @@ fn open_path_that_returns_to_its_start_stays_open() {
 }
 
 #[test]
-fn vector_without_a_visible_stroke_is_unchanged() {
+fn vector_without_a_visible_stroke_has_a_network_and_no_stroke() {
     let mut hidden = stroke(2.0, StrokeAlign::Center);
     hidden.paint = paint(false);
     let weightless = stroke(0.0, StrokeAlign::Center);
     for strokes in [Vec::new(), vec![hidden], vec![weightless]] {
         let w = wire(&compile(&vector_doc(paths(&[OPEN]), false, strokes)));
         assert_eq!(w.fill_paths(), Some(vec![OPEN]));
-        assert!(w.stroke.is_none() && w.network.is_none());
+        assert!(w.stroke.is_none());
+        assert_eq!(w.decoded_network(), (None, vec![OPEN.to_owned()]));
     }
+    let filled = compile_stable(&vector_doc(paths(&[CLOSED]), true, Vec::new()));
+    assert_eq!(filled.fill_paths(), Some(vec![CLOSED]));
+    assert_eq!(
+        filled.decoded_network(),
+        (Some("NONZERO".to_owned()), vec![CLOSED.to_owned()])
+    );
 }
 
 #[test]
@@ -398,5 +405,5 @@ fn authored_outline_is_not_replaced() {
         Some(vec![("NONZERO".to_owned(), CLOSED.to_owned())])
     );
     assert_eq!(w.fill_paths(), Some(vec![OPEN]));
-    assert!(w.network.is_none());
+    assert_eq!(w.decoded_network(), (None, vec![OPEN.to_owned()]));
 }

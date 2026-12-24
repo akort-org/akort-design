@@ -2,9 +2,15 @@ use tiny_skia::{LineCap, LineJoin, Path, Stroke as SkiaStroke, StrokeDash};
 
 use super::rounded_ring::{build_per_side_stroke_path, is_round};
 use super::{is_rect_like_kind, per_side_weights};
-use crate::ir::{CornerRadii, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap, StrokeJoin};
+use crate::error::DesignResult;
+use crate::ir::{
+    CornerRadii, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights,
+};
+use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{PathFillRule, StrokeSpec};
+use crate::raster::corner_radii::stays_smooth;
 use crate::raster::geometry::circle_radius;
+use crate::raster::side_strokes::SideStrokes;
 
 /// How `stroke` runs along the outline of `node`, whose sides are equally wide.
 pub(crate) fn stroke_spec(
@@ -36,16 +42,74 @@ pub(crate) fn stroke_spec(
     }
 }
 
-/// The area of a stroke whose sides differ in weight, itself `None` for a box without a size.
+/// The area of a stroke whose sides differ in weight.
+pub(crate) struct SideArea {
+    pub(crate) path: Path,
+    pub(crate) fill_rule: PathFillRule,
+    /// Why the area is only an approximation.
+    pub(crate) problem: Option<&'static str>,
+}
+
+/// `None` for a stroke with one weight, and `Some(None)` where the sides cover nothing.
 pub(crate) fn per_side_stroke(
     node: &NodeRecord,
     stroke: &Stroke,
     [w, h]: [f32; 2],
-) -> Option<Option<(Path, PathFillRule)>> {
-    let weights = per_side_weights(node, stroke)?;
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<Option<SideArea>>> {
+    let Some(weights) = per_side_weights(node, stroke) else {
+        return Ok(None);
+    };
     let (radii, smoothing) = (node.corner_radii, node.corner_smoothing);
-    let area = build_per_side_stroke_path(w, h, radii, smoothing, weights, stroke.align);
-    Some(area)
+    let ring = |problem| {
+        let ring = build_per_side_stroke_path(w, h, radii, smoothing, weights, stroke.align);
+        ring.map(|(path, fill_rule)| SideArea {
+            path,
+            fill_rule,
+            problem,
+        })
+    };
+    let StrokeWeights {
+        top,
+        right,
+        bottom,
+        left,
+    } = weights;
+    let is_even = [right, bottom, left].iter().all(|side| *side == top);
+    let is_dashed = !stroke.dash_pattern.is_empty();
+    // Without an arc or a dash the lines of the sides are just this ring.
+    if !is_dashed && (is_even || !is_round([w, h], radii)) {
+        return Ok(Some(ring(None)));
+    }
+    // Figma lets the ring taper along the corners where their radii differ, as in the oracle's cell w-mixed.
+    if is_round([w, h], radii) && radii != CornerRadii::uniform(radii.top_left) {
+        let problem = if is_dashed {
+            Some("no export has shown dashed sides with corners of different radii")
+        } else {
+            stays_smooth([w, h], radii, smoothing).then_some("its corners are smoothed")
+        };
+        return Ok(Some(ring(problem)));
+    }
+    if stroke.align == StrokeAlign::Center && is_round([w, h], radii) {
+        let problem = "no export has shown centred sides of different weights on round corners";
+        return Ok(Some(ring(Some(problem))));
+    }
+    let sides = SideStrokes {
+        size: [w, h],
+        radii,
+        smoothing,
+        weights,
+        align: stroke.align,
+        dashes: &stroke.dash_pattern,
+    };
+    Ok(Some(match sides.area(budget)? {
+        Ok(area) => area.map(|path| SideArea {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            problem: None,
+        }),
+        Err(problem) => ring(Some(problem)),
+    }))
 }
 
 pub(crate) fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> SkiaStroke {

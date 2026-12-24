@@ -226,7 +226,7 @@ fn a_stroke_around_smooth_corners_without_a_usable_outline_is_reported() {
     let both = format!("StrokeGeometryBlobFallback,{APPROXIMATE}");
     reported(&record(&pruned, &n).0, &both);
 
-    // Sides of their own weight keep their ring, which is no exact offset either.
+    // Sides of their own weight taper along corners of different radii, which is no exact offset either.
     let mut sides = n;
     sides.stroke_weights = Some(StrokeWeights {
         top: 1.0,
@@ -237,6 +237,9 @@ fn a_stroke_around_smooth_corners_without_a_usable_outline_is_reported() {
     let (dl, _) = record(&AkDesignDocument::default(), &sides);
     assert!(matches!(dl.commands[..], [PaintCmd::FillPath { .. }]));
     assert!(dl.glyph_runs().is_empty());
+    assert_eq!(codes(&dl), "", "equal radii cut the straight sides");
+    sides.corner_radii.top_right += 1.0;
+    let (dl, _) = record(&AkDesignDocument::default(), &sides);
     assert_eq!(codes(&dl), APPROXIMATE);
 }
 

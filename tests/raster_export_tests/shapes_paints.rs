@@ -441,10 +441,9 @@ fn f64_asymmetric_per_side_strokes_preserve_rounded_corner_continuity() {
             corner_red >= 2,
             "{label}: outside corner must stay continuous"
         );
-        assert_eq!(
-            pixel_at(img, 7, 1)[3],
-            0,
-            "{label}: outside rounded stroke must not leave square corner artifacts"
+        assert!(
+            pixel_at(img, 7, 1)[3] > 200,
+            "{label}: Figma gives outside sides a square outer corner"
         );
     }
 }

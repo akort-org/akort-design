@@ -29,7 +29,7 @@ use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 use super::record_ctx::RecordContext;
 use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
-use rounded_ring::{SolidRing, build_per_side_stroke_path, has_distinct_per_side_weights};
+use rounded_ring::{SolidRing, has_distinct_per_side_weights};
 
 mod arrow_caps;
 mod rounded_ring;
@@ -447,16 +447,16 @@ pub(crate) fn emit_single_stroke(
     let Some(res) = ctx.resolve_paint(&stroke.paint, node.id.as_str())? else {
         return Ok(());
     };
-    if let Some(sw) = per_side {
-        let (r, smoothing) = (node.corner_radii, node.corner_smoothing);
-        if stays_smooth([w, h], r, smoothing) {
-            report_approximate_stroke(ctx, node, "its corners are smoothed")?;
-        }
-        if let Some((c, rule)) = build_per_side_stroke_path(w, h, r, smoothing, sw, stroke.align) {
-            let cid = ctx.push_skia_path(&c)?;
+    let budget = ctx.budget.clone();
+    if let Some(sides) = per_side_stroke(node, stroke, [w, h], &budget)? {
+        if let Some(sides) = sides {
+            if let Some(problem) = sides.problem {
+                report_approximate_stroke(ctx, node, problem)?;
+            }
+            let path = ctx.push_skia_path(&sides.path)?;
             ctx.builder.push_cmd(PaintCmd::FillPath {
-                path: cid,
-                fill_rule: rule,
+                path,
+                fill_rule: sides.fill_rule,
                 transform: world_ts,
                 node_size: [w, h],
                 paint: res.paint,

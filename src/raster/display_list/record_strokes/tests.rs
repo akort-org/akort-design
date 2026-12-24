@@ -287,7 +287,7 @@ fn dashed_rect(blobs: Vec<u32>, rules: &[&str]) -> NodeRecord {
 
 #[test]
 fn per_side_annular_and_stroke_path_emissions() {
-    use PathFillRule::{EvenOdd, NonZero};
+    use PathFillRule::NonZero;
     use StrokeAlign::{Center, Inside};
     let (doc, resolved, noop) = (AkDesignDocument::default(), ResolvedView::default(), Noop);
     let mut ctx = make_ctx(&doc, &resolved, &noop);
@@ -319,7 +319,7 @@ fn per_side_annular_and_stroke_path_emissions() {
     assert!(matches!(
         dl.commands[0],
         PaintCmd::FillPath {
-            fill_rule: EvenOdd,
+            fill_rule: NonZero,
             ..
         }
     ));

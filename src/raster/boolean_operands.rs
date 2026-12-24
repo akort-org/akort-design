@@ -85,8 +85,8 @@ fn stroke_shape(
     let leaf = |path: &tiny_skia::Path, rule: FillRule| {
         BooleanShape::leaf(path, Affine::IDENTITY, rule == FillRule::EvenOdd)
     };
-    if let Some(ring) = per_side_stroke(node, stroke, [w, h]) {
-        return Ok(ring.map(|(path, rule)| leaf(&path, rule.to_skia())));
+    if let Some(sides) = per_side_stroke(node, stroke, [w, h], budget)? {
+        return Ok(sides.map(|sides| leaf(&sides.path, sides.fill_rule.to_skia())));
     }
     let thin = thin_shape_stroke(node, w, h, stroke);
     let path = match &thin {

@@ -513,7 +513,7 @@ fn f60_svg_export_parity_and_explicit_capability_diagnostics() {
     assert!(
         parsed
             .descendants()
-            .any(|n| n.has_tag_name("path") && n.attribute("fill-rule") == Some("evenodd"))
+            .any(|n| n.has_tag_name("path") && n.attribute("fill") == Some("#1a334d"))
     );
     assert!(parsed.descendants().any(|n| {
         n.has_tag_name("rect")

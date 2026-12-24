@@ -1,20 +1,15 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use tiny_skia::{Path, PathSegment, Point, Transform};
+use tiny_skia::{Path, PathSegment, Point};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{
-    BooleanOp, CornerRadii, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeWeights, Transform2D,
-};
+use crate::ir::{BooleanOp, NodeKind, NodeRecord, Stroke, Transform2D};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence, transformed_rect_aabb};
 use crate::limits::MAX_AST_DEPTH;
 use crate::raster::boolean_operands::operand;
-use crate::raster::corner_radii::clamp_corner_radii;
 use crate::raster::geometry::{ThinStroke, line_stroke_ends};
-use crate::raster::{
-    build_node_path, build_rounded_rect_path, path_to_svg_d, resolve_occurrence_box,
-};
+use crate::raster::{build_node_path, path_to_svg_d, resolve_occurrence_box};
 
 use super::SvgExportContext;
 use super::xml_util::{BudgetedStringBuf, apply_stroke_attrs, fmt_f32, write_indent, write_tag};
@@ -164,159 +159,6 @@ impl<'a> SvgExportContext<'a> {
         };
         Ok(cost)
     }
-}
-
-pub(super) fn build_per_side_stroke_svg_d(
-    w: f32,
-    h: f32,
-    raw_radii: CornerRadii,
-    smoothing: f32,
-    sw: StrokeWeights,
-    align: StrokeAlign,
-) -> Option<(String, (f32, f32, f32, f32))> {
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let t = if sw.top.is_finite() {
-        sw.top.max(0.0)
-    } else {
-        0.0
-    };
-    let r = if sw.right.is_finite() {
-        sw.right.max(0.0)
-    } else {
-        0.0
-    };
-    let b = if sw.bottom.is_finite() {
-        sw.bottom.max(0.0)
-    } else {
-        0.0
-    };
-    let l = if sw.left.is_finite() {
-        sw.left.max(0.0)
-    } else {
-        0.0
-    };
-    if t <= 0.0 && r <= 0.0 && b <= 0.0 && l <= 0.0 {
-        return None;
-    }
-    let radii = clamp_corner_radii(w, h, raw_radii);
-    let (ox, oy, ow, oh, outer_radii, ix, iy, iw, ih, inner_radii) = match align {
-        StrokeAlign::Inside => (
-            0.0,
-            0.0,
-            w,
-            h,
-            radii,
-            l,
-            t,
-            w - l - r,
-            h - t - b,
-            CornerRadii {
-                top_left: (radii.top_left - l.max(t)).max(0.0),
-                top_right: (radii.top_right - r.max(t)).max(0.0),
-                bottom_right: (radii.bottom_right - r.max(b)).max(0.0),
-                bottom_left: (radii.bottom_left - l.max(b)).max(0.0),
-            },
-        ),
-        StrokeAlign::Outside => (
-            -l,
-            -t,
-            w + l + r,
-            h + t + b,
-            CornerRadii {
-                top_left: if radii.top_left > 1e-4 {
-                    radii.top_left + l.max(t)
-                } else {
-                    0.0
-                },
-                top_right: if radii.top_right > 1e-4 {
-                    radii.top_right + r.max(t)
-                } else {
-                    0.0
-                },
-                bottom_right: if radii.bottom_right > 1e-4 {
-                    radii.bottom_right + r.max(b)
-                } else {
-                    0.0
-                },
-                bottom_left: if radii.bottom_left > 1e-4 {
-                    radii.bottom_left + l.max(b)
-                } else {
-                    0.0
-                },
-            },
-            0.0,
-            0.0,
-            w,
-            h,
-            radii,
-        ),
-        StrokeAlign::Center => (
-            -l * 0.5,
-            -t * 0.5,
-            w + (l + r) * 0.5,
-            h + (t + b) * 0.5,
-            CornerRadii {
-                top_left: if radii.top_left > 1e-4 {
-                    radii.top_left + l.max(t) * 0.5
-                } else {
-                    0.0
-                },
-                top_right: if radii.top_right > 1e-4 {
-                    radii.top_right + r.max(t) * 0.5
-                } else {
-                    0.0
-                },
-                bottom_right: if radii.bottom_right > 1e-4 {
-                    radii.bottom_right + r.max(b) * 0.5
-                } else {
-                    0.0
-                },
-                bottom_left: if radii.bottom_left > 1e-4 {
-                    radii.bottom_left + l.max(b) * 0.5
-                } else {
-                    0.0
-                },
-            },
-            l * 0.5,
-            t * 0.5,
-            w - (l + r) * 0.5,
-            h - (t + b) * 0.5,
-            CornerRadii {
-                top_left: (radii.top_left - l.max(t) * 0.5).max(0.0),
-                top_right: (radii.top_right - r.max(t) * 0.5).max(0.0),
-                bottom_right: (radii.bottom_right - r.max(b) * 0.5).max(0.0),
-                bottom_left: (radii.bottom_left - l.max(b) * 0.5).max(0.0),
-            },
-        ),
-    };
-
-    let outer_path = build_rounded_rect_path(ow, oh, outer_radii, smoothing)?;
-    let outer_path = if ox.abs() > 1e-4 || oy.abs() > 1e-4 {
-        outer_path.transform(Transform::from_translate(ox, oy))?
-    } else {
-        outer_path
-    };
-    let mut d = path_to_svg_d(&outer_path);
-    if iw > 1e-4
-        && ih > 1e-4
-        && let Some(inner_path) = build_rounded_rect_path(iw, ih, inner_radii, smoothing)
-    {
-        let inner_path = if ix.abs() > 1e-4 || iy.abs() > 1e-4 {
-            inner_path.transform(Transform::from_translate(ix, iy))
-        } else {
-            Some(inner_path)
-        };
-        if let Some(inner_path) = inner_path {
-            let inner_d = path_to_svg_d(&inner_path);
-            if !inner_d.is_empty() {
-                d.push(' ');
-                d.push_str(&inner_d);
-            }
-        }
-    }
-    (!d.is_empty()).then_some((d, (ox, oy, ow, oh)))
 }
 
 pub(super) fn path_has_closed_subpath(path: &Path) -> bool {

@@ -16,6 +16,7 @@ pub(crate) mod halo;
 mod masks;
 mod polygons;
 mod raster_shadow;
+pub(crate) mod side_strokes;
 mod supersample;
 mod surface;
 mod transforms;

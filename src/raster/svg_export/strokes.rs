@@ -5,9 +5,10 @@ use tiny_skia::{FillRule, Path};
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, CapabilityDiagnostic, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind,
-    Stroke, StrokeAlign, StrokeJoin, StrokeWeights,
+    Stroke, StrokeAlign, StrokeJoin,
 };
-use crate::raster::display_list::record_strokes::all_subpaths_closed;
+use crate::raster::display_list::PathFillRule;
+use crate::raster::display_list::record_strokes::{all_subpaths_closed, per_side_stroke};
 use crate::raster::geometry::{
     is_thin_shape, path_to_svg_d, scale_vector_path_for_node, thin_shape_stroke,
 };
@@ -20,9 +21,7 @@ use crate::raster::vector_outline::{
 use crate::raster::{build_node_path, resolve_fill_rule};
 
 use super::SvgExportContext;
-use super::paths::{
-    build_per_side_stroke_svg_d, emit_geometry_element, emit_thin_stroke, path_has_closed_subpath,
-};
+use super::paths::{emit_geometry_element, emit_thin_stroke, path_has_closed_subpath};
 use super::xml_util::{
     BudgetedStringBuf, apply_stroke_attrs, emit_masked_rect, fmt_f32, write_indent, write_tag,
 };
@@ -361,17 +360,6 @@ impl<'a> SvgExportContext<'a> {
         out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
-        let is_rect_like = matches!(
-            node.kind,
-            NodeKind::Frame
-                | NodeKind::Rectangle
-                | NodeKind::RoundedRectangle
-                | NodeKind::Component
-                | NodeKind::ComponentSet
-                | NodeKind::Instance
-                | NodeKind::Section
-                | NodeKind::Image
-        );
         let cached_path = if node.kind == NodeKind::Vector {
             build_node_path(node, w, h)?
         } else {
@@ -384,25 +372,21 @@ impl<'a> SvgExportContext<'a> {
                 continue;
             }
 
-            if is_rect_like
-                && let Some(sw) = node.stroke_weights
-                && has_distinct_per_side_weights(sw, stroke.weight)
-            {
-                if let Some((d, extent_rect)) = build_per_side_stroke_svg_d(
-                    w,
-                    h,
-                    node.corner_radii,
-                    node.corner_smoothing,
-                    sw,
-                    stroke.align,
-                ) {
+            if let Some(sides) = per_side_stroke(node, stroke, [w, h], self.budget)? {
+                if let Some(sides) = sides {
+                    if let Some(problem) = sides.problem {
+                        let message =
+                            format!("the strokes of the sides are approximated: {problem}");
+                        self.report("RoundedStrokeApproximation", message, node);
+                    }
+                    let bounds = sides.path.bounds();
                     self.emit_filled_path_with_paint(
                         node,
                         w,
                         h,
-                        extent_rect,
-                        &d,
-                        true,
+                        (bounds.left(), bounds.top(), bounds.width(), bounds.height()),
+                        &path_to_svg_d(&sides.path),
+                        sides.fill_rule == PathFillRule::EvenOdd,
                         &stroke.paint,
                         out,
                         depth,
@@ -741,12 +725,4 @@ pub(super) fn stroke_outer_pad(s: &Stroke) -> f32 {
     } else {
         0.0
     }
-}
-
-fn has_distinct_per_side_weights(sw: StrokeWeights, base: f32) -> bool {
-    let eps = 1e-4;
-    (sw.top - base).abs() > eps
-        || (sw.right - base).abs() > eps
-        || (sw.bottom - base).abs() > eps
-        || (sw.left - base).abs() > eps
 }

@@ -14,6 +14,7 @@ mod missing_masters;
 mod named_resources;
 mod nodes_paints;
 mod override_keys;
+mod plugin_data;
 mod preserved_dirty_export;
 mod preserved_roundtrip;
 mod regressions_a;

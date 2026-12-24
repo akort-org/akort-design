@@ -5,7 +5,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, Constraints, CornerRadii, Effect, EllipseArc, ImportDiagnostics,
     InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings, VectorData, WireGuid,
+    PluginDataRecord, SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings,
+    VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -62,6 +63,47 @@ pub(super) struct NodeProjectionCtx<'a> {
     /// Paints of the shared paint styles by style GUID; empty unless `purpose` is render-only.
     pub(super) style_paints: &'a BTreeMap<WireGuid, Vec<Paint>>,
     pub(super) diagnostics: &'a RefCell<ImportDiagnostics>,
+}
+
+/// The overrides that we wrote beside those of Figma.
+fn own_instance_overrides(
+    plugins: &[PluginDataRecord],
+    wire_to_sha256: &BTreeMap<String, String>,
+) -> Option<Vec<InstanceOverride>> {
+    let json = read_akort_plugin(plugins, AKORT_OVERRIDES_KEY)?;
+    let mut parsed = serde_json::from_str::<Vec<InstanceOverride>>(json).ok()?;
+    for ov in &mut parsed {
+        match &mut ov.value {
+            OverrideValue::ImageAsset(h) => {
+                *h = resolve_imported_image_hash(h, wire_to_sha256);
+            }
+            OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
+                for paint in paints {
+                    match &mut paint.kind {
+                        PaintKind::Image { asset_hash, .. } => {
+                            *asset_hash = resolve_imported_image_hash(asset_hash, wire_to_sha256);
+                        }
+                        PaintKind::Video {
+                            poster_hash: Some(poster),
+                            ..
+                        } => {
+                            *poster = resolve_imported_image_hash(poster, wire_to_sha256);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(parsed)
+}
+
+fn has_no_place_in_a_fig(own: &InstanceOverride) -> bool {
+    matches!(
+        own.value,
+        OverrideValue::Icon(_) | OverrideValue::ImageAsset(_)
+    )
 }
 
 /// The fields that shape a stroke whatever paints it.
@@ -135,8 +177,13 @@ pub(super) fn project_node_record_from_nc(
     let is_state_group = nc.field("isStateGroup").and_then(KiwiValue::as_bool) == Some(true);
     let akort_kind_hint = read_akort_plugin(&plugins, AKORT_NODE_KIND_KEY);
 
+    // An icon has no outline in the file; one that got its own in Figma is a vector now.
+    let has_outline = || {
+        let fields = ["fillGeometry", "strokeGeometry", "vectorData"];
+        fields.into_iter().any(|field| nc.field(field).is_some())
+    };
     let kind = match akort_kind_hint {
-        Some("icon") => NodeKind::Icon,
+        Some("icon") if !has_outline() => NodeKind::Icon,
         Some("image") => NodeKind::Image,
         _ => match raw_type {
             "SECTION" => NodeKind::Section,
@@ -630,37 +677,18 @@ pub(super) fn project_node_record_from_nc(
     let component_props = component_prop_defs_from_nc(nc);
     let component_prop_refs = import_component_prop_refs(nc, ctx, budget, retained_vector_res)?;
 
-    let instance_overrides = if let Some(ov_json) = read_akort_plugin(&plugins, AKORT_OVERRIDES_KEY)
-        && let Ok(mut parsed) = serde_json::from_str::<Vec<InstanceOverride>>(ov_json)
-    {
-        for ov in &mut parsed {
-            match &mut ov.value {
-                OverrideValue::ImageAsset(h) => {
-                    *h = resolve_imported_image_hash(h, ctx.wire_to_sha256);
-                }
-                OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
-                    for paint in paints {
-                        match &mut paint.kind {
-                            PaintKind::Image { asset_hash, .. } => {
-                                *asset_hash =
-                                    resolve_imported_image_hash(asset_hash, ctx.wire_to_sha256);
-                            }
-                            PaintKind::Video {
-                                poster_hash: Some(poster),
-                                ..
-                            } => {
-                                *poster = resolve_imported_image_hash(poster, ctx.wire_to_sha256);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
+    let own_overrides = own_instance_overrides(&plugins, ctx.wire_to_sha256);
+    // Figma leaves our data alone when somebody edits the instance, so its own rows count once it saved the file.
+    let is_saved_by_figma = nc.field("derivedSymbolData").is_some();
+    let instance_overrides = match own_overrides {
+        Some(own) if !is_saved_by_figma => own,
+        own => {
+            let mut stored =
+                import_native_instance_overrides(nc, kind, ctx, budget, retained_vector_res)?;
+            let extra = own.into_iter().flatten().filter(has_no_place_in_a_fig);
+            stored.extend(extra);
+            stored
         }
-        parsed
-    } else {
-        import_native_instance_overrides(nc, kind, ctx, budget, retained_vector_res)?
     };
 
     let mut variable_bindings = VariableBindings::default();
@@ -752,9 +780,16 @@ pub(super) fn project_node_record_from_nc(
         }
     }
 
-    let icon_name = read_akort_plugin(&plugins, AKORT_ICON_NAME_KEY).map(str::to_owned);
+    let icon_name = read_akort_plugin(&plugins, AKORT_ICON_NAME_KEY)
+        .filter(|_| kind != NodeKind::Vector)
+        .map(str::to_owned);
+    let is_filled_with = |hash: &String| {
+        let mut paints = fills.iter();
+        paints.any(|paint| matches!(&paint.kind, PaintKind::Image { asset_hash, .. } if asset_hash == hash))
+    };
     let image_asset = read_akort_plugin(&plugins, AKORT_IMAGE_ASSET_KEY)
         .map(|h| resolve_imported_image_hash(h, ctx.wire_to_sha256))
+        .filter(is_filled_with)
         .or_else(|| {
             if kind == NodeKind::Image {
                 fills.iter().find_map(|f| match &f.kind {

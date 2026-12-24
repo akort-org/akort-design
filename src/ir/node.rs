@@ -645,12 +645,27 @@ impl Default for NodeRecord {
 impl NodeRecord {
     /// Whether this record of `doc` states everything, so that a value it leaves out is Figma's default.
     ///
-    /// Figma's records are complete; Akort's exporter writes only what the source states, always with a `source_id`.
+    /// Figma's records are complete. Akort's exporter writes only what the source states; a document that it has just compiled says so, and in a file the record itself tells who wrote it.
     pub(crate) fn is_complete_wire_record(&self, doc: &AkDesignDocument) -> bool {
-        let preserved = doc.preserved.as_ref();
-        preserved.is_some_and(|p| p.wire_store.is_render_only())
-            && self.wire_guid.is_some()
-            && self.source_id.is_none()
+        let store = doc
+            .preserved
+            .as_ref()
+            .map(|preserved| &preserved.wire_store);
+        let Some((message, guid)) = store
+            .and_then(|store| store.render_only.as_ref())
+            .zip(self.wire_guid)
+        else {
+            return false;
+        };
+        if message.is_compiled_from_akdesign() {
+            return self.source_id.is_none();
+        }
+        let instances = &message.render_facts().instances;
+        if self.kind == NodeKind::Instance {
+            !instances.is_bare(guid)
+        } else {
+            !instances.are_all_bare()
+        }
     }
 
     pub fn normalize(&mut self) {

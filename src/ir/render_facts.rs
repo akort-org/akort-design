@@ -25,6 +25,50 @@ pub struct RenderFacts {
     pub derived_strokes: DerivedStrokeTable,
     /// Page layers a scoped import left out below its targets.
     pub unloaded_layers: UnloadedLayers,
+    /// Which instances state what their components give them.
+    pub instances: InstanceRecords,
+}
+
+/// Tells the records of Figma, which are complete, from those that we write, which leave out what the source does not state.
+///
+/// Figma stores `derivedSymbolData` for every instance, even without a layer; we never do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceRecords {
+    bare: Vec<WireGuid>,
+    complete: usize,
+}
+
+impl InstanceRecords {
+    pub(crate) fn push(
+        &mut self,
+        guid: WireGuid,
+        is_complete: bool,
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<()> {
+        if is_complete {
+            self.complete += 1;
+            return Ok(());
+        }
+        reserve_charged(&mut self.bare, 1, budget, reservation)?;
+        self.bare.push(guid);
+        Ok(())
+    }
+
+    /// Makes [`Self::is_bare`] usable once all are added.
+    pub(crate) fn sort(&mut self) {
+        self.bare.sort_unstable();
+    }
+
+    /// Whether the record of this instance leaves out what it takes from its component.
+    pub fn is_bare(&self, guid: WireGuid) -> bool {
+        self.bare.binary_search(&guid).is_ok()
+    }
+
+    /// Whether there are instances and none of them comes from Figma.
+    pub fn are_all_bare(&self) -> bool {
+        self.complete == 0 && !self.bare.is_empty()
+    }
 }
 
 impl RenderFacts {
@@ -34,6 +78,7 @@ impl RenderFacts {
             && self.decorations.is_empty()
             && self.derived_strokes.is_empty()
             && self.unloaded_layers.is_empty()
+            && self.instances.bare.is_empty()
     }
 
     /// Heap bytes allocated by all tables.
@@ -42,6 +87,7 @@ impl RenderFacts {
             + self.decorations.heap_bytes()
             + self.derived_strokes.heap_bytes()
             + self.unloaded_layers.heap_bytes()
+            + vec_bytes(&self.instances.bare)
     }
 
     /// Frees the unused capacity of all tables.
@@ -50,6 +96,7 @@ impl RenderFacts {
         self.decorations.shrink_to_fit();
         self.derived_strokes.shrink_to_fit();
         self.unloaded_layers.shrink_to_fit();
+        self.instances.bare.shrink_to_fit();
     }
 }
 

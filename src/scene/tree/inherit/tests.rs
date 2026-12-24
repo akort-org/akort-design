@@ -410,12 +410,16 @@ fn the_outer_override_wins_whatever_kind_the_inner_one_has() {
     assert_eq!(token.map(String::as_str), Some("t.dim"));
 }
 
-fn render_only_data() -> SharedPreservedFigData {
+fn render_only_data(is_compiled: bool) -> SharedPreservedFigData {
     let budget = RequestMemoryBudget::default();
     let builder = RetainedMessageBuilder::new(&budget).expect("builder");
+    let mut message = builder.finish().expect("message").message;
+    if is_compiled {
+        message.mark_compiled_from_akdesign();
+    }
     SharedPreservedFigData::new(PreservedFigData {
         wire_store: CompactWireStore {
-            render_only: Some(builder.finish().expect("message").message),
+            render_only: Some(message),
             ..CompactWireStore::default()
         },
         ..PreservedFigData::default()
@@ -447,7 +451,7 @@ fn a_complete_wire_instance_inherits_only_after_a_swap() {
             inner,
             instance("top", "w", "i", swap.into_iter().collect()),
         ]);
-        doc.preserved = render_only.then(render_only_data);
+        doc.preserved = render_only.then(|| render_only_data(source_id.is_some()));
         values(effective(&doc, "i"))
     };
     let inherited = values(component("c"));

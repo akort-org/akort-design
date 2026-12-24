@@ -47,7 +47,6 @@ fn color([r, g, b]: [f32; 3], a: f32) -> KiwiValue {
     ])
 }
 
-/// A record without a semantic id, which is what tells Figma's instances from Akort's own.
 fn layer(local: u32, parent: u32, ty: &str, extra: Extra) -> KiwiValue {
     let mut fields: Extra = vec![
         ("parentIndex", mk_pi(1, parent, &format!("{local:06}"))),
@@ -77,6 +76,8 @@ fn instance_in(
         ("symbolOverrides", KiwiValue::Array(rows)),
     ]);
     extra.push(("symbolData", data));
+    // This field tells the instances of Figma from ours.
+    extra.push(("derivedSymbolData", KiwiValue::Array(vec![])));
     layer(local, parent, "INSTANCE", extra)
 }
 

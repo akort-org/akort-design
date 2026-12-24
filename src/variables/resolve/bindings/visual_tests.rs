@@ -73,11 +73,15 @@ fn document() -> AkDesignDocument {
     }
 }
 
-fn mark_render_only(doc: &mut AkDesignDocument) {
+fn mark_render_only(doc: &mut AkDesignDocument, is_compiled: bool) {
     let budget = RequestMemoryBudget::default();
     let builder = RetainedMessageBuilder::new(&budget).expect("builder");
+    let mut message = builder.finish().expect("empty message").message;
+    if is_compiled {
+        message.mark_compiled_from_akdesign();
+    }
     let wire_store = CompactWireStore {
-        render_only: Some(builder.finish().expect("empty message").message),
+        render_only: Some(message),
         ..CompactWireStore::default()
     };
     doc.preserved = Some(SharedPreservedFigData::new(PreservedFigData {
@@ -152,7 +156,7 @@ fn own_pins_beat_the_component_only_on_figma_instances_of_a_render_only_import()
     ] {
         let mut doc = document();
         if render_only {
-            mark_render_only(&mut doc);
+            mark_render_only(&mut doc, source_id.is_some());
         }
         let component = doc.nodes.get_mut(&NodeId::new("c")).expect("component");
         component.pinned_modes = pins("light");
@@ -168,7 +172,7 @@ fn own_pins_beat_the_component_only_on_figma_instances_of_a_render_only_import()
 #[test]
 fn a_figma_instance_keeps_the_pins_of_its_component_that_it_does_not_state() {
     let mut doc = document();
-    mark_render_only(&mut doc);
+    mark_render_only(&mut doc, false);
     let component = doc.nodes.get_mut(&NodeId::new("c")).expect("component");
     component.pinned_modes = pins("dark");
     let instance = doc.nodes.get_mut(&NodeId::new("i")).expect("instance");

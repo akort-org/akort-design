@@ -133,18 +133,16 @@ pub(crate) fn resolve_scoped_view(
     Ok(resolved)
 }
 
-/// The geometry a render-only import kept, unless Akort itself compiled the file.
+/// The geometry a render-only import kept, unless Akort itself compiled a file with instances.
 ///
-/// Compiled nodes carry a source id. Their boxes come from the layout engine, and nothing is stored for the
-/// layers of an instance, so for such a file the engine is the only authority.
+/// It stores nothing for the layers of an instance, so for such a file the layout engine is the only authority.
 fn figma_render_facts(doc: &AkDesignDocument) -> Option<&RenderFacts> {
     let message = doc.preserved.as_deref()?.wire_store.render_only.as_ref()?;
     if message.is_compiled_from_akdesign() {
         return None;
     }
     let facts = message.render_facts();
-    let is_authored = doc.nodes.values().any(|node| node.source_id.is_some());
-    (!facts.is_empty() && !is_authored).then_some(facts)
+    (!facts.is_empty() && !facts.instances.are_all_bare()).then_some(facts)
 }
 
 /// What makes the sizes stored in a file unusable for this view.

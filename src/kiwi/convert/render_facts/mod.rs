@@ -23,6 +23,11 @@ pub(super) fn capture(
     budget: &RequestMemoryBudget,
     reservation: &mut MemoryReservation,
 ) -> DesignResult<()> {
+    if nc.field("type").and_then(KiwiValue::as_str) == Some("INSTANCE") {
+        let is_complete = nc.field("derivedSymbolData").is_some();
+        let instances = &mut facts.instances;
+        instances.push(guid, is_complete, budget, reservation)?;
+    }
     boxes::capture_boxes(nc, guid, &mut facts.boxes, budget, reservation)?;
     boxes::capture_strokes(nc, guid, &mut facts.derived_strokes, budget, reservation)?;
     decorations::capture_decorations(nc, guid, &mut facts.decorations, budget, reservation)

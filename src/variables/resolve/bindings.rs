@@ -215,9 +215,9 @@ fn is_render_only(doc: &AkDesignDocument) -> bool {
     preserved.is_some_and(|p| p.wire_store.is_render_only())
 }
 
-/// Whether the modes pinned on `inst` beat its component's: Figma's do, Akort's (known by their `source_id`) draw as from source.
+/// Whether the modes pinned on `inst` beat its component's: Figma's do, Akort's draw as from source.
 fn own_pins_win(doc: &AkDesignDocument, inst: &NodeRecord) -> bool {
-    is_render_only(doc) && inst.wire_guid.is_some() && inst.source_id.is_none()
+    inst.is_complete_wire_record(doc)
 }
 
 fn effective_modes_for_occurrence(

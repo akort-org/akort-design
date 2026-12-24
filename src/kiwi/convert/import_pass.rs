@@ -633,6 +633,7 @@ pub(super) fn import_fig_inner(
         )?;
     }
     drop(scene_slices_res);
+    facts.instances.sort();
     if let Some((layers, charge)) = layers_below {
         facts.unloaded_layers = layers;
         facts_res.absorb(charge);

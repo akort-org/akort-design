@@ -303,10 +303,11 @@ fn overriding(symbol: u32, rows: Vec<(Vec<u32>, Fields)>) -> Fields {
         K::Object(row)
     });
     let rows = K::Array(rows.collect());
-    vec![(
-        "symbolData",
-        kobj!("symbolID" => local(symbol), "symbolOverrides" => rows),
-    )]
+    let data = kobj!("symbolID" => local(symbol), "symbolOverrides" => rows);
+    vec![
+        ("symbolData", data),
+        ("derivedSymbolData", K::Array(vec![])),
+    ]
 }
 
 /// A render-only import of component 10 with the rectangle 11, and of `extra` nodes on the page.
@@ -428,11 +429,10 @@ fn an_unset_style_id_detaches_the_style_of_the_component() {
 
 #[test]
 fn an_authored_fill_detaches_the_style_of_the_component() {
-    let instance = overriding(10, vec![(vec![11], vec![("fillPaints", solid(0.75))])]);
-    let mut doc = render_only(vec![(20, 1, "INSTANCE", instance)]);
-    let layer = doc.nodes.get_mut(&NodeId::new("1:11")).unwrap();
-    layer.source_id = Some(SourceId::new("card.shape").unwrap());
-    let drawn = drawn(&doc);
+    let mut instance = overriding(10, vec![(vec![11], vec![("fillPaints", solid(0.75))])]);
+    // As in a file that we wrote.
+    instance.retain(|(field, _)| *field != "derivedSymbolData");
+    let drawn = drawn(&render_only(vec![(20, 1, "INSTANCE", instance)]));
     assert!(!drawn.style_refs.contains_key("fill"));
     assert_eq!(drawn.fills.len(), 1);
 }

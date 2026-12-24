@@ -17,7 +17,7 @@ use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, CompiledFigArtifact, INTERNAL_COMPONENTS_PAGE_ID,
     LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, PageMeta, Paint,
     PaintKind, ResolvedView, SharedStyle, ThemeOverlay, VariableCollection, VariableValue,
-    ViewportSpec,
+    ViewportSpec, summarize_diagnostics,
 };
 use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
@@ -58,17 +58,46 @@ pub(crate) fn write_cached_diagnostics(
         }
         return Ok(());
     }
-    let bytes = serde_json::to_vec(diagnostics).map_err(|err| {
-        DesignError::Internal(format!("failed to serialize compile diagnostics: {err}"))
-    })?;
-    if bytes.len() > MAX_CACHE_DIAG_BYTES {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_CACHE_DIAG_BYTES",
-            actual: bytes.len() as u64,
-            max: MAX_CACHE_DIAG_BYTES as u64,
-        });
+    fs.write_atomic(
+        &rel_path,
+        &encode_diagnostics(diagnostics, MAX_CACHE_DIAG_BYTES)?,
+    )
+}
+
+/// The diagnostics as the cache stores them: all of them if they fit into `max` bytes, else grouped, with one that says so.
+fn encode_diagnostics(diagnostics: &[CapabilityDiagnostic], max: usize) -> DesignResult<Vec<u8>> {
+    let encode = |list: &[CapabilityDiagnostic]| {
+        serde_json::to_vec(list).map_err(|err| {
+            DesignError::Internal(format!("failed to serialize compile diagnostics: {err}"))
+        })
+    };
+    let bytes = encode(diagnostics)?;
+    if bytes.len() <= max {
+        return Ok(bytes);
     }
-    fs.write_atomic(&rel_path, &bytes)
+    let mut groups = summarize_diagnostics(diagnostics);
+    let found = groups.len();
+    loop {
+        let left_out = found - groups.len();
+        let rest = if left_out > 0 {
+            format!("; {left_out} of {found} groups did not fit and were left out")
+        } else {
+            String::new()
+        };
+        let count = diagnostics.len();
+        groups.push(CapabilityDiagnostic {
+            code: "CompileDiagnosticsGrouped".to_owned(),
+            node_id: None,
+            message: format!(
+                "{count} diagnostics are too many to keep one by one; the cache holds each message once, with a count and its first nodes{rest}"
+            ),
+        });
+        let bytes = encode(&groups)?;
+        groups.pop();
+        if bytes.len() <= max || groups.pop().is_none() {
+            return Ok(bytes);
+        }
+    }
 }
 
 pub(crate) fn read_cached_diagnostics(
@@ -654,4 +683,50 @@ pub(super) fn view_covers_roots(view: &ResolvedView, roots: &[NodeId]) -> bool {
         let occ = OccurrenceId::new(root.as_str());
         view.instances.contains_key(&occ) && view.layout.contains_key(&occ)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(count: usize, message: impl Fn(usize) -> String) -> Vec<CapabilityDiagnostic> {
+        let diagnostic = |at| CapabilityDiagnostic {
+            code: format!("Code{}", at % 5),
+            node_id: Some(format!("1:{at}")),
+            message: message(at),
+        };
+        (0..count).map(diagnostic).collect()
+    }
+
+    fn cached(found: &[CapabilityDiagnostic], max: usize) -> Vec<CapabilityDiagnostic> {
+        let bytes = encode_diagnostics(found, max).unwrap();
+        assert!(bytes.len() <= max, "{} bytes", bytes.len());
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn diagnostics_that_fit_are_cached_one_by_one() {
+        let found = found(10, |at| format!("message {at}"));
+        assert_eq!(cached(&found, 10_000), found);
+    }
+
+    #[test]
+    fn too_many_diagnostics_are_grouped_and_say_so() {
+        let kept = cached(&found(5_000, |_| "is approximated".to_owned()), 10_000);
+        assert_eq!(kept.len(), 6);
+        assert!(kept[0].message.contains("1000 occurrences"));
+        assert_eq!(kept[5].code, "CompileDiagnosticsGrouped");
+        assert!(kept[5].message.starts_with("5000 diagnostics"));
+        assert!(!kept[5].message.contains("left out"));
+    }
+
+    #[test]
+    fn groups_that_do_not_fit_are_counted() {
+        let kept = cached(&found(20, |at| format!("{at}").repeat(2_000)), 10_000);
+        let note = &kept.last().unwrap().message;
+        assert!(
+            kept.len() > 1 && note.contains("20 groups did not fit"),
+            "{note}"
+        );
+    }
 }

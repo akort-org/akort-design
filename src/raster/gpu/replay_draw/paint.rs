@@ -12,7 +12,6 @@ use crate::raster::cpu::{CpuTinySkiaBackend, ImagePaint, PlacedImage};
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
 use crate::raster::exact::gradient::{GradientShape, GradientSpace};
 use crate::raster::exact::image_levels::{ImagePosition, ImageSpace};
-use crate::raster::exact::paint_space::NodeBox;
 use crate::raster::exact::store;
 use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;

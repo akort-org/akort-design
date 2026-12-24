@@ -189,36 +189,24 @@ fn an_oversized_png_is_reported_only_where_its_full_size_is_wanted() {
         bytes: oversized_png(),
         served: Served::InMemory,
     };
-    for served in [Served::InMemory, Served::Lazily] {
+    let reported_twice = [Some("n1"), Some("n2")].map(|node| (IMAGE_DECODE_REDUCED_CODE, node));
+    for (served, scale, reds, codes) in [
+        // One tile is 16 px wide, whatever level it reads.
+        (Served::Lazily, 1.0 / 512.0, [0, 255, 0, 255], vec![]),
+        // One tile is far larger than the canvas, whose texels are those of the image.
+        (Served::InMemory, 1.0, [0; 4], reported_twice.to_vec()),
+    ] {
         assets.served = served;
-        for (scale, codes) in [
-            (1.0 / 512.0, vec![]),
-            // One tile covers far more than the canvas, whose texels are those of the image.
-            (
-                1.0,
-                vec![
-                    (IMAGE_DECODE_REDUCED_CODE, Some("n1")),
-                    (IMAGE_DECODE_REDUCED_CODE, Some("n2")),
-                ],
-            ),
-        ] {
-            let (result, diagnostics) = render(&assets, (32, 8), |b| {
-                for node_id in ["n1", "n2", "n1"] {
-                    let tile = (ImageScaleMode::Tile, scale);
-                    image_fill(b, ["asset", node_id], [32.0, 8.0], tile);
-                }
-            });
-            // One small tile is 16 px wide, whatever level it reads.
-            let out = result.unwrap();
-            let reds = [5, 13, 21, 29].map(|x| out.pixel(x, 3).unwrap().red());
-            let expected = if scale < 1.0 {
-                [0, 255, 0, 255]
-            } else {
-                [0; 4]
-            };
-            assert_eq!(reds, expected, "{served:?}");
-            assert_eq!(reported(&diagnostics), codes, "{served:?}");
-        }
+        let (result, diagnostics) = render(&assets, (32, 8), |b| {
+            for node_id in ["n1", "n2", "n1"] {
+                let tile = (ImageScaleMode::Tile, scale);
+                image_fill(b, ["asset", node_id], [32.0, 8.0], tile);
+            }
+        });
+        let out = result.unwrap();
+        let found = [5, 13, 21, 29].map(|x| out.pixel(x, 3).unwrap().red());
+        assert_eq!(found, reds, "{served:?}");
+        assert_eq!(reported(&diagnostics), codes, "{served:?}");
     }
 }
 

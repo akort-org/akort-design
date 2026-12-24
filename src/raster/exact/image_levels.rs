@@ -5,7 +5,7 @@
 //! less is halved first, as often as [`ImageLevels`] says, and [`LevelBuilder`] makes such a level row
 //! by row. [`premultiplied`] and [`stored`] turn a pixel of the level into what the canvas gets.
 //!
-//! Levels are measured on square images in Figma's plugin exports only.
+//! Levels are measured in Figma's plugin exports only.
 
 mod space;
 
@@ -50,7 +50,7 @@ impl ImageLevels {
             .count() as u32
     }
 
-    /// Odd sizes lose their last row or column; a side of 1 stays.
+    /// Odd sizes round up.
     pub fn size(&self, level: u32) -> [u32; 2] {
         self.size.map(|side| halved_side(side, level))
     }
@@ -65,7 +65,7 @@ impl ImageLevels {
     }
 }
 
-/// Square images are measured; which side counts for others is open, calibration nodes I1 and I2 will tell.
+/// This and the rounding up rest on one image of 991 x 1801 texels; calibration nodes I1 and I2 will confirm them.
 fn stopping_side([width, height]: [u32; 2]) -> u32 {
     width.max(height)
 }
@@ -75,7 +75,9 @@ fn halved(size: [u32; 2]) -> [u32; 2] {
 }
 
 fn halved_side(side: u32, times: u32) -> u32 {
-    side.checked_shr(times).unwrap_or(0).max(1)
+    1_u32
+        .checked_shl(times)
+        .map_or(1, |texels| side.div_ceil(texels))
 }
 
 /// Makes one level of an image from the rows of the full image and keeps only a few rows itself.
@@ -136,8 +138,8 @@ fn push_through(
 /// Halves an image that arrives in rows.
 #[derive(Debug)]
 struct Halving {
-    /// A single row is halved with itself, since a side of 1 stays.
-    is_single_row: bool,
+    /// The last row of an odd height is halved with itself, like the last column of an odd width.
+    rows_left: u32,
     is_waiting: bool,
     waiting: Vec<u8>,
     halved: Vec<u8>,
@@ -147,7 +149,7 @@ impl Halving {
     fn new(size: [u32; 2]) -> Self {
         let [waiting, halved] = Self::row_bytes(size).map(|bytes| vec![0; bytes]);
         Self {
-            is_single_row: size[1] == 1,
+            rows_left: size[1],
             is_waiting: false,
             waiting,
             halved,
@@ -164,7 +166,8 @@ impl Halving {
     }
 
     fn push_row(&mut self, row: &[u8]) -> Option<&[u8]> {
-        if self.is_single_row {
+        self.rows_left = self.rows_left.saturating_sub(1);
+        if self.rows_left == 0 && !self.is_waiting {
             halve_rows(row, row, &mut self.halved);
             return Some(&self.halved);
         }

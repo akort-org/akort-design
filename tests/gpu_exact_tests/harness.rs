@@ -92,7 +92,7 @@ impl Picture {
     pub fn size(self) -> [u32; 2] {
         match self {
             Self::Small => [160, 90],
-            Self::Large => [2500, 2300],
+            Self::Large => [2501, 2303],
         }
     }
 

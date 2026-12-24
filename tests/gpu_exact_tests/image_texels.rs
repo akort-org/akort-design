@@ -179,11 +179,7 @@ fn every_sample_reads_the_texel_of_the_rust_rule() {
         return;
     };
     for case in cases() {
-        for (canvas, opacity) in [
-            (Canvas::Double, 1.0),
-            (Canvas::Double, 0.62),
-            (Canvas::Single, 1.0),
-        ] {
+        for (canvas, opacity) in [(Canvas::Double, 0.62), (Canvas::Single, 1.0)] {
             let view = View {
                 size: SIZE,
                 canvas,

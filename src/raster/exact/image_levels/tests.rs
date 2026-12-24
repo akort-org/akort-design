@@ -7,7 +7,7 @@ use tiny_skia::ColorU8;
 use super::*;
 use crate::raster::exact::{FigmaRounding, PASS_COUNT, blend_passes, pass_store};
 
-/// Width, height, straight texels, the halved image, and that premultiplied, by lane D's `im13.py`.
+/// Width, height, straight texels, the halved image, and that premultiplied, by lane D's `im13.py`; odd sizes with their edge repeated.
 const LEVELS: &str = include_str!("levels.txt");
 /// An opacity and the store of the bytes 0 to 255, by lane D's `NV` in f64.
 const STORES: &str = include_str!("stores.txt");
@@ -158,11 +158,12 @@ fn pattern_images_give_the_pixels_of_the_reference_script() {
 fn halving_stops_before_the_longer_side_is_256_or_less() {
     for (size, expected) in [
         ([512, 512], vec![]),
-        ([513, 513], vec![]),
-        ([514, 514], vec![[257, 257]]),
+        ([511, 511], vec![]),
+        ([513, 513], vec![[257, 257]]),
+        ([991, 1801], vec![[496, 901], [248, 451]]),
         ([700, 700], vec![[350, 350]]),
         ([1080, 1080], vec![[540, 540], [270, 270]]),
-        ([1031, 1031], vec![[515, 515], [257, 257]]),
+        ([1031, 1031], vec![[516, 516], [258, 258]]),
         ([1200, 300], vec![[600, 150], [300, 75]]),
         ([1, 2000], vec![[1, 1000], [1, 500]]),
         ([1, 1], vec![]),
@@ -224,6 +225,22 @@ fn a_side_of_one_texel_is_halved_with_itself() {
     assert_eq!(halve([2, 1], &texels), expected);
     assert_eq!(halve([1, 2], &texels), expected);
     assert_eq!(halve([1, 1], &texels[..4]), texels[..4]);
+}
+
+/// Figma's plugin export of material3 59445:3251 shows it on an image of 991 x 1801 texels.
+#[test]
+fn the_last_row_and_column_of_an_odd_size_are_halved_with_themselves() {
+    let texel = |[x, y]: [u32; 2]| [(10 * x) as u8, (10 * y) as u8, 0, 255];
+    let image: Vec<u8> = (0..3)
+        .flat_map(|y| (0..3).flat_map(move |x| texel([x, y])))
+        .collect();
+    let expected = [
+        [5, 5, 0, 255],
+        [20, 5, 0, 255],
+        [5, 20, 0, 255],
+        [20, 20, 0, 255],
+    ];
+    assert_eq!(halve([3, 3], &image), expected.concat());
 }
 
 #[test]

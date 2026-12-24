@@ -629,6 +629,16 @@ impl CpuTinySkiaBackend<'_> {
                 return Ok(());
             }
         }
+        if let (EffectSource::Path { .. }, ShadowKind::Drop { show_behind_node }) = (source, kind) {
+            let frame = CanvasFrame::new(view, dl.crop_bounds);
+            let rows = self.surface_rows(view, surfaces.size().1);
+            let place = (view, frame, rows);
+            let (target, clip) = surfaces.target_and_clip();
+            let behind = show_behind_node;
+            if self.apply_large_shadow(target, clip, sources[1], transform, spec, behind, place)? {
+                return Ok(());
+            }
+        }
         self.apply_shadow(surfaces, sources, spec, kind)
     }
 

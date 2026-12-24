@@ -12,7 +12,7 @@ use super::curve_rows::ROW_LAYOUT;
 use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex};
 use super::replay_draw::BooleanPipelines;
-use super::replay_effects::{CanvasPipelines, LayerPipelines, TentPipelines};
+use super::replay_effects::{CanvasPipelines, LatticePipelines, LayerPipelines, TentPipelines};
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
 use crate::raster::exact::gradient::GradientTable;
@@ -267,6 +267,7 @@ pub struct GpuPipelines {
     pub present_rgba8_1x: wgpu::RenderPipeline,
     pub final_resolve: FinalResolvePipelines,
     pub tent: TentPipelines,
+    pub lattice: LatticePipelines,
     pub canvas: CanvasPipelines,
     pub layer: LayerPipelines,
     pub boolean: BooleanPipelines,
@@ -601,6 +602,7 @@ impl GpuPipelines {
             present_rgba8_1x: composite_1x("present_rgba8_1x", "fs_present", COLOR_FORMAT),
             final_resolve: FinalResolvePipelines::new(device),
             tent: TentPipelines::new(device),
+            lattice: LatticePipelines::new(device),
             canvas: CanvasPipelines::new(device),
             layer: LayerPipelines::new(device),
             boolean: BooleanPipelines::new(device),

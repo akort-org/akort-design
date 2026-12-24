@@ -258,6 +258,16 @@ impl HoleSpread {
     }
 }
 
+/// Pixels of a frame at `origin` that a box in root texels touches.
+pub(super) fn frame_region([x0, y0, x1, y1]: [f64; 4], origin: [i32; 2]) -> Region {
+    let to_px = |v: f64, origin: i32| v.clamp(-1e9, 1e9) as i64 - i64::from(origin);
+    let [left, top] = origin;
+    Region {
+        min: [to_px(x0.floor(), left), to_px(y0.floor(), top)],
+        max: [to_px(x1.ceil(), left), to_px(y1.ceil(), top)],
+    }
+}
+
 pub(super) fn texel_count([width, height]: [u32; 2]) -> u64 {
     u64::from(width) * u64::from(height)
 }

@@ -11,6 +11,7 @@ pub mod svg_export;
 mod effects;
 mod geometry;
 pub(crate) mod halo;
+mod large_shadow;
 mod masks;
 mod supersample;
 mod surface;

@@ -28,6 +28,8 @@ mod image_texels;
 #[cfg(feature = "gpu")]
 mod isolation;
 #[cfg(feature = "gpu")]
+mod large_shadows;
+#[cfg(feature = "gpu")]
 mod layers;
 #[cfg(feature = "gpu")]
 mod opaque_edges;

@@ -19,6 +19,7 @@ use super::compositing::SurfaceStack;
 use super::{BooleanCoverage, CpuTinySkiaBackend};
 
 mod backdrop;
+mod lattice;
 mod tent;
 
 use backdrop::scale_premul;

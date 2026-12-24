@@ -12,7 +12,7 @@ use super::super::replay::path_data;
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::TENT_WGSL;
 use super::Shadow;
-use super::passes::{Region, bind_group, covers_cost, upload_uniform, view_of};
+use super::passes::{Region, bind_group, covers_cost, frame_region, upload_uniform, view_of};
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
 use crate::raster::display_list::{DisplayList, EffectSource};
@@ -125,16 +125,6 @@ pub(super) fn draw_tent_shadow(
         session.pop_clip()?;
     }
     Ok(true)
-}
-
-/// Pixels of a frame at `origin` that a box in root texels touches.
-fn frame_region([x0, y0, x1, y1]: [f64; 4], origin: [i32; 2]) -> Region {
-    let to_px = |v: f64, origin: i32| v.clamp(-1e9, 1e9) as i64 - i64::from(origin);
-    let [left, top] = origin;
-    Region {
-        min: [to_px(x0.floor(), left), to_px(y0.floor(), top)],
-        max: [to_px(x1.ceil(), left), to_px(y1.ceil(), top)],
-    }
 }
 
 /// Covers what the clips leave of `region` with the shadow.

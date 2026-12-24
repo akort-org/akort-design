@@ -91,6 +91,8 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     eff_scale: f32,
     pub(super) rounding: FigmaRounding,
     gradient_tables: HashMap<[u8; 32], (Arc<GradientTable>, MemoryReservation)>,
+    /// Texels of the whole canvas; `None` when the target holds all of it.
+    pub(crate) canvas_size: Option<[u32; 2]>,
     visible_rows: Option<VisibleRows>,
     decoded_images: BTreeMap<ImageVariant, images::DecodedAsset>,
     decoded_image_lru: VecDeque<ImageVariant>,
@@ -110,6 +112,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             eff_scale: 1.0,
             rounding: FigmaRounding::DEFAULT,
             gradient_tables: HashMap::new(),
+            canvas_size: None,
             visible_rows: None,
             decoded_images: BTreeMap::new(),
             decoded_image_lru: VecDeque::new(),

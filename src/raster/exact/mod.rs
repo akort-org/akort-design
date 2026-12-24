@@ -2,6 +2,7 @@ mod blend;
 pub mod curve;
 pub mod gradient;
 pub mod image_levels;
+pub mod lattice;
 pub mod noise;
 pub mod paint_space;
 mod resolve;

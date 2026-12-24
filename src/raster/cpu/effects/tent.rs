@@ -55,7 +55,12 @@ impl CanvasFrame {
             .map(|at| at.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
     }
 
-    fn scale(self, view: ReplayView, eff_scale: f32) -> CanvasScale {
+    /// Canvas texel at the corner of the surface.
+    pub(super) fn origin(self) -> [i64; 2] {
+        self.origin
+    }
+
+    pub(super) fn scale(self, view: ReplayView, eff_scale: f32) -> CanvasScale {
         CanvasScale {
             viewport: view.viewport_ts,
             shift: self.shift,

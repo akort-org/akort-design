@@ -17,7 +17,8 @@ use crate::raster::display_list::record_scene::{
     effective_mask_kind, stroked_mask,
 };
 use crate::raster::{
-    build_node_path, rasterize_boolean_mask_coverage, resolve_fill_rule, resolve_occurrence_box,
+    build_node_path, covers_masked_siblings, rasterize_boolean_mask_coverage, resolve_fill_rule,
+    resolve_occurrence_box,
 };
 
 use super::paths::emit_geometry_element;
@@ -28,14 +29,22 @@ impl<'a> SvgExportContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn register_sibling_mask(
         &mut self,
-        mask_occ: &OccurrenceId,
-        mask_src: &NodeId,
+        (mask_occ, mask_src): (&OccurrenceId, &NodeId),
+        siblings: &[(OccurrenceId, NodeId)],
         mask_node: &NodeRecord,
         parent_origin: Option<(f32, f32)>,
         parent_world_ts: Option<Transform2D>,
         crop_shift: (f32, f32),
     ) -> DesignResult<String> {
-        let mask_kind = effective_mask_kind(mask_node);
+        let mask_kind = effective_mask_kind(mask_node, || {
+            covers_masked_siblings(
+                self.doc,
+                self.resolved,
+                siblings,
+                parent_world_ts,
+                parent_origin,
+            )
+        });
         let id = self.alloc_id("mask");
         let mut inner = BudgetedStringBuf::new(self.budget)?;
         let mask_type = match mask_kind {

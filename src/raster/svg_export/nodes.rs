@@ -298,7 +298,7 @@ impl<'a> SvgExportContext<'a> {
         depth: usize,
     ) -> DesignResult<()> {
         let mut active_mask = false;
-        for (child_occ, child_source) in ordered {
+        for (at, (child_occ, child_source)) in ordered.iter().enumerate() {
             let Some(child_resolved) =
                 resolve_occurrence(self.doc, self.resolved, child_occ, child_source)
             else {
@@ -314,8 +314,8 @@ impl<'a> SvgExportContext<'a> {
                     out.push_str("</g>\n")?;
                 }
                 let mask_id = self.register_sibling_mask(
-                    &child_resolved.occ_id,
-                    &child_resolved.source_id,
+                    (&child_resolved.occ_id, &child_resolved.source_id),
+                    &ordered[at..],
                     child_node,
                     parent_origin,
                     parent_world_ts,

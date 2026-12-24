@@ -271,7 +271,7 @@ fn mask_kinds(list: &DisplayList) -> Vec<MaskKind> {
 }
 
 #[test]
-fn only_an_opaque_square_rect_of_one_colour_cuts_without_its_luminance() {
+fn only_an_opaque_square_rect_that_covers_all_cuts_without_its_luminance() {
     let kind_of = |change: &dyn Fn(&mut NodeRecord)| {
         let mut mask = filled("m", 0.3);
         mask.kind = NodeKind::Rectangle;
@@ -282,7 +282,9 @@ fn only_an_opaque_square_rect_of_one_colour_cuts_without_its_luminance() {
         mask_kinds(&record_root(nodes, &ResolvedView::default(), "root"))
     };
     assert_eq!(kind_of(&|_| {}), [MaskKind::Alpha]);
-    let changes: [&dyn Fn(&mut NodeRecord); 5] = [
+    let changes: [&dyn Fn(&mut NodeRecord); 7] = [
+        &|mask| mask.width -= 1.0,
+        &|mask| mask.rotation = 20.0,
         &|mask| mask.kind = NodeKind::Ellipse,
         &|mask| mask.fills[0].opacity = 0.6,
         &|mask| mask.fills.push(solid(0.5)),

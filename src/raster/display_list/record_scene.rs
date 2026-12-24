@@ -13,7 +13,8 @@ use crate::raster::geometry::scale_vector_path_for_node;
 use crate::raster::raster_shadow::is_exact_radius;
 use crate::raster::transforms::{compute_crop_bounds_from_world_ts, subtree_has_unbounded_ink};
 use crate::raster::{
-    fill_rule_from_str, is_active_sibling_mask, resolve_fill_rule, resolve_occurrence_box,
+    covers_masked_siblings, fill_rule_from_str, is_active_sibling_mask, resolve_fill_rule,
+    resolve_occurrence_box,
 };
 
 use super::record_boolean::{record_boolean_expr, record_boolean_operation};
@@ -213,7 +214,10 @@ pub(crate) fn record_children_with_masks(
             continue;
         }
 
-        let kind = effective_mask_kind(&child.node);
+        let kind = effective_mask_kind(&child.node, || {
+            let parent_ts = Some(ctx.to_page_space(parent_world_ts));
+            covers_masked_siblings(doc, resolved, &ordered[idx - 1..], parent_ts, parent_origin)
+        });
         if kind == MaskKind::Vector && !child.node.kind.has_single_outline() {
             // These outlines are no single path, so they are drawn as an opaque alpha mask.
             ctx.builder.push_cmd(PaintCmd::PushMaskGroup {

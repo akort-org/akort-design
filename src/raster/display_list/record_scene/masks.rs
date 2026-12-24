@@ -11,11 +11,14 @@ use super::shadows::{has_round_outline, has_visible_effect, has_visible_fill};
 
 /// The kind a mask acts as.
 ///
-/// Figma cuts with a square rect of one opaque colour as such, whatever its luminance. A gradient, an ellipse and a
-/// translucent rect do count by their luminance. Not measured: round corners, several fills, strokes and effects.
-pub(crate) fn effective_mask_kind(node: &NodeRecord) -> MaskKind {
+/// Figma leaves out a square rect of one opaque colour, whatever its luminance, that covers all it masks. A smaller one
+/// counts by its luminance, and so do a gradient, an ellipse and a translucent rect.
+pub(crate) fn effective_mask_kind(
+    node: &NodeRecord,
+    covers_content: impl FnOnce() -> bool,
+) -> MaskKind {
     let kind = node.mask_kind.unwrap_or(MaskKind::Alpha);
-    if kind == MaskKind::Luminance && is_opaque_rect(node) {
+    if kind == MaskKind::Luminance && is_opaque_rect(node) && covers_content() {
         MaskKind::Alpha
     } else {
         kind

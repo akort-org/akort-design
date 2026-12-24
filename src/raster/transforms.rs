@@ -15,6 +15,7 @@ use crate::layout::{
 
 use super::display_list::record_text::ink_bounds::text_ink_bounds;
 use super::geometry::build_vector_path;
+use super::masks::is_active_sibling_mask;
 
 pub(super) fn skia_to_transform2d(t: Transform) -> Transform2D {
     Transform2D {
@@ -680,6 +681,56 @@ pub(super) fn shown_page_bounds(
     )?;
     let bounds = [x, y, x + w, y + h];
     bounds.iter().all(|v| v.is_finite()).then_some(bounds)
+}
+
+/// Whether the box of the first of `siblings`, which must lie along the axes of its parent, covers all that the others show up to the next mask.
+pub(crate) fn covers_masked_siblings(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    siblings: &[(OccurrenceId, NodeId)],
+    parent_ts: Option<Transform2D>,
+    parent_origin: Option<(f32, f32)>,
+) -> bool {
+    /// Rounding far out on a page, in units.
+    const SLACK: f32 = 0.02;
+    let bounds = |(occ, source): &(OccurrenceId, NodeId)| {
+        let (visited, basis) = (&mut BTreeSet::new(), BoundsBasis::LayoutBox);
+        let (x, y, w, h) = compute_subtree_render_bounds(
+            doc,
+            resolved,
+            occ,
+            source,
+            parent_ts,
+            parent_origin,
+            visited,
+            basis,
+        )?;
+        Some([x, y, x + w, y + h])
+    };
+    let Some((mask, content)) = siblings.split_first() else {
+        return false;
+    };
+    let (Some(node), Some([x0, y0, x1, y1])) = (
+        resolve_occurrence(doc, resolved, &mask.0, &mask.1),
+        bounds(mask),
+    ) else {
+        return false;
+    };
+    let is_mask = |(occ, source): &&(OccurrenceId, NodeId)| {
+        resolve_occurrence(doc, resolved, occ, source)
+            .is_some_and(|o| is_active_sibling_mask(&o.node))
+    };
+    let mut content = content.iter().take_while(|sibling| !is_mask(sibling));
+    let is_along_axes = (node.node.rotation / 90.0).fract().abs() <= 1e-4;
+    is_along_axes
+        && content.all(|sibling| {
+            bounds(sibling).is_none_or(|[left, top, right, bottom]| {
+                left >= x0 - SLACK
+                    && top >= y0 - SLACK
+                    && right <= x1 + SLACK
+                    && bottom <= y1 + SLACK
+            })
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

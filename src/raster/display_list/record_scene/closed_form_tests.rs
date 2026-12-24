@@ -754,3 +754,51 @@ fn a_turned_square_grows_by_its_spread_with_square_corners() {
     );
     assert_eq!(gaussians(&list), 0);
 }
+
+fn stroked(align: StrokeAlign, is_filled: bool, spread: f32) -> NodeRecord {
+    let mut root = shadowed(NodeKind::Rectangle, &[]);
+    root.strokes = vec![Stroke {
+        weight: 4.0,
+        ..stroke(align)
+    }];
+    root.effects = vec![drop_shadow(16.0, spread)];
+    if !is_filled {
+        root.fills.clear();
+    }
+    root
+}
+
+/// The boxes measured on Figma's `SH7` cells `stroke-mid-s8` and `stroke-out-s8`.
+#[test]
+fn strokes_that_leave_the_outline_grow_the_shadow_with_the_spread() {
+    for (align, out) in [(StrokeAlign::Center, 2.0), (StrokeAlign::Outside, 4.0)] {
+        let list = record(vec![stroked(align, true, 8.0)]);
+        let boxes = [out + 8.0, out].map(|by| [-by, -by, 40.0 + by, 30.0 + by]);
+        assert_eq!(cast_and_own_boxes(&list), boxes, "{align:?}");
+        let list = record(vec![stroked(align, true, 0.0)]);
+        assert!(matches!(sources(&list)[0].0, EffectSource::Boolean(_)));
+        assert_eq!(gaussians(&list), 0);
+    }
+    let inside = record(vec![stroked(StrokeAlign::Inside, true, 8.0)]);
+    assert!(forms(&inside)[0].is_some());
+}
+
+#[test]
+fn a_stroke_without_a_fill_casts_a_ring_that_all_within_it_cuts_out() {
+    for spread in [0.0, 8.0] {
+        let list = record(vec![stroked(StrokeAlign::Outside, false, spread)]);
+        assert!(matches!(sources(&list)[0], (EffectSource::Boolean(_), 0.0)));
+        let cut = list.commands.windows(2).find_map(|pair| match pair {
+            [
+                PaintCmd::PushClip { path, inverted, .. },
+                PaintCmd::DropShadow {
+                    show_behind_node, ..
+                },
+            ] => Some((*path, *inverted, *show_behind_node)),
+            _ => None,
+        });
+        let (path, inverted, shows_behind) = cut.expect("a clip around the shadow");
+        assert!(inverted && shows_behind);
+        assert_eq!(list.path(path).unwrap().bounds, [-4.0, -4.0, 44.0, 34.0]);
+    }
+}

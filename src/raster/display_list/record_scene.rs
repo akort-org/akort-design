@@ -20,7 +20,7 @@ use super::record_fills::{push_fills, record_path_fills};
 use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
 use super::record_silhouette::record_silhouette;
-use super::record_strokes::prepare_node_strokes;
+use super::record_strokes::{all_subpaths_closed, prepare_node_strokes};
 use super::record_text::record_text_node;
 use super::{
     BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
@@ -43,9 +43,10 @@ use closed_form::{Content, blurred_rect};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{effective_mask_kind, stroked_mask};
 use shadows::{
-    ShadowBody, empty_source, has_visible_effect, has_visible_fill, is_unclipped_frame,
-    push_drop_shadows, push_inner_shadows, record_node_strokes, report_gaussian, settle_shadows,
-    shadow_body, shadow_source,
+    PaintedCaster, ShadowBody, empty_source, has_visible_effect, has_visible_fill,
+    is_unclipped_frame, painted_caster, push_drop_shadows, push_inner_shadows, record_node_strokes,
+    report_gaussian, settle_shadows, settle_stroked_shadows, shadow_body, shadow_source,
+    stroked_cutout,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -98,6 +99,10 @@ impl ShapePath {
 
     fn exists(&self) -> bool {
         self.path.is_some()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.path.as_ref().is_some_and(all_subpaths_closed)
     }
 
     fn recorded(
@@ -599,19 +604,21 @@ fn record_node_content(
 
     let size = [w, h];
     let body = shadow_body(node, &shape);
+    let caster = painted_caster(node, &shape);
     // Shadows are recorded before what may cast them, so they name their source only at the end.
     let mut shadows = Vec::new();
     let mut content_start = ctx.builder.commands.len();
     if has_visible_effect(node, |k| matches!(k, EffectKind::DropShadow { .. }))
         && let Some(source) = shadow_source(ctx, body, &mut shape, world_ts)?
     {
-        let clip_knockout = if body == ShadowBody::Content && node.clips_content {
-            shape.recorded(ctx)?
-        } else {
-            None
+        let clip_knockout = match caster {
+            Some(caster) => stroked_cutout(ctx, node, &mut shape, caster, size)?,
+            None if body == ShadowBody::Content && node.clips_content => shape.recorded(ctx)?,
+            None => None,
         };
         shadows = push_drop_shadows(ctx, node, source, clip_knockout, world_ts)?;
     }
+    let drop_shadows = shadows.len();
 
     let layer_start = ctx.builder.commands.len();
     let mut pending_strokes = None;
@@ -663,6 +670,7 @@ fn record_node_content(
     {
         shadows.extend(push_inner_shadows(ctx, node, source)?);
     }
+    let strokes_start = ctx.builder.commands.len();
     record_node_strokes(ctx, node, frame, &mut shape, pending_strokes)?;
     if shadows.is_empty() {
         return Ok(());
@@ -671,6 +679,22 @@ fn record_node_content(
         ShadowBody::Shape | ShadowBody::ShapeAndContent => shape.effect_source(ctx, world_ts)?,
         ShadowBody::Content => None,
     };
+    if let Some(caster) = caster
+        && drop_shadows > 0
+    {
+        let fill = match caster {
+            PaintedCaster::ShapeAndStrokes(_) => own_shape,
+            PaintedCaster::Strokes(_) => None,
+        };
+        let strokes = strokes_start..ctx.builder.commands.len();
+        let source = match record_silhouette(ctx, node, fill, strokes)? {
+            Some(source) => source,
+            None => empty_source(ctx, world_ts)?,
+        };
+        let inner = shadows.split_off(drop_shadows);
+        settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
+        shadows = inner;
+    }
     let (source, content) = if body == ShadowBody::Shape {
         (own_shape, Content::NoneShown)
     } else {

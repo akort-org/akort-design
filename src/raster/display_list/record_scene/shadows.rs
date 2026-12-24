@@ -3,14 +3,16 @@ use std::f32::consts::TAU;
 use tiny_skia::Transform;
 
 use crate::error::DesignResult;
-use crate::ir::{CornerRadii, EffectKind, NodeKind, NodeRecord, Transform2D};
+use crate::ir::{
+    BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D,
+};
 use crate::raster::raster_shadow::{has_lattice, is_exact_radius};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
-use super::super::{EffectSource, PaintCmd, PathData, PathFillRule, PathId};
-use super::closed_form::{Content, ShadowShape, ShadowSide, closed_form_rect};
+use super::super::{BooleanExpr, EffectSource, PaintCmd, PathData, PathFillRule, PathId};
+use super::closed_form::{Content, ShadowShape, ShadowSide, closed_form_rect, visible_strokes};
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
 
@@ -37,6 +39,53 @@ pub(super) fn shadow_body(node: &NodeRecord, shape: &ShapePath) -> ShadowBody {
         ShadowBody::Shape
     } else {
         ShadowBody::ShapeAndContent
+    }
+}
+
+/// How far the visible strokes of a node reach out of its outline and into it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct StrokeReach {
+    out: f32,
+    inside: f32,
+}
+
+/// What a node casts its drop shadows with besides its outline, if nothing of its children shows outside of that.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PaintedCaster {
+    /// The outline and strokes that leave it.
+    ShapeAndStrokes(StrokeReach),
+    /// The strokes alone, as there is no fill.
+    Strokes(StrokeReach),
+}
+
+/// `None` for nodes whose outline casts the shadow alone, and for frames that let their children cast it too.
+pub(super) fn painted_caster(node: &NodeRecord, shape: &ShapePath) -> Option<PaintedCaster> {
+    let hides_children = !is_container(node) || takes_spread(node);
+    if !hides_children || !shape.exists() {
+        return None;
+    }
+    let mut reach = StrokeReach {
+        out: 0.0,
+        inside: 0.0,
+    };
+    let sides = node
+        .stroke_weights
+        .map(|s| [s.top, s.right, s.bottom, s.left]);
+    for stroke in visible_strokes(node) {
+        let weights = sides.unwrap_or([stroke.weight; 4]);
+        let weight = weights.into_iter().fold(0.0, f32::max);
+        let (out, inside) = match stroke.align {
+            StrokeAlign::Inside => (0.0, weight),
+            StrokeAlign::Center => (weight / 2.0, weight / 2.0),
+            StrokeAlign::Outside => (weight, 0.0),
+        };
+        reach.out = reach.out.max(out);
+        reach.inside = reach.inside.max(inside);
+    }
+    if has_visible_fill(node) || (node.kind == NodeKind::Image && node.image_asset.is_some()) {
+        (reach.out > 0.0).then_some(PaintedCaster::ShapeAndStrokes(reach))
+    } else {
+        (reach.out + reach.inside > 0.0).then_some(PaintedCaster::Strokes(reach))
     }
 }
 
@@ -107,13 +156,21 @@ pub(super) fn has_visible_fill(node: &NodeRecord) -> bool {
 ///
 /// Figma stores a spread on other shapes too, but draws the same pixels as without one.
 pub(crate) fn painted_spread(node: &NodeRecord, spread: f32) -> f32 {
-    let is_spread = match node.kind {
+    if takes_spread(node) { spread } else { 0.0 }
+}
+
+fn takes_spread(node: &NodeRecord) -> bool {
+    match node.kind {
         NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Image | NodeKind::Ellipse => {
             true
         }
         _ => is_frame(node) && node.clips_content && has_visible_fill(node),
-    };
-    if is_spread { spread } else { 0.0 }
+    }
+}
+
+/// Has the node an outline that Figma draws anew for a spread? Not the part of an ellipse.
+fn grows_whole(node: &NodeRecord) -> bool {
+    takes_spread(node) && (node.kind != NodeKind::Ellipse || has_round_outline(node))
 }
 
 /// Is the node a rounded rectangle or an ellipse, whose spread keeps it round?
@@ -146,8 +203,7 @@ fn grown_outline(
     [w, h]: [f32; 2],
     outset: f32,
 ) -> DesignResult<Option<PathId>> {
-    let is_whole = node.kind != NodeKind::Ellipse || has_round_outline(node);
-    if !(is_whole && outset.is_finite() && outset.abs() <= MAX_SPREAD_OUTLINE) {
+    if !(grows_whole(node) && outset.is_finite() && outset.abs() <= MAX_SPREAD_OUTLINE) {
         return Ok(None);
     }
     let radius = |r: f32| if r > 1e-4 { (r + outset).max(0.0) } else { 0.0 };
@@ -280,6 +336,121 @@ pub(super) fn settle_shadows(
         }
     }
     Ok(())
+}
+
+/// Names what casts the drop shadows of a node with strokes that count: `silhouette` is what they and its fill cover.
+pub(super) fn settle_stroked_shadows(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    caster: PaintedCaster,
+    silhouette: EffectSource,
+    (size, transform): ([f32; 2], Transform2D),
+    shadows: &[RecordedShadow],
+) -> DesignResult<()> {
+    for &RecordedShadow { command, effect } in shadows {
+        let Some(shadow) = node.effects.get(effect).and_then(ShadowShape::of) else {
+            continue;
+        };
+        let spread = painted_spread(node, shadow.spread);
+        let has_spread = spread.is_finite() && spread != 0.0;
+        let grown = if has_spread {
+            spread_strokes(ctx, node, caster, size, transform, spread)?
+        } else {
+            None
+        };
+        if has_spread && (grown.is_none() || !has_plain_strokes(node)) {
+            let message = format!(
+                "effect {} (drop shadow) has a spread, which is drawn as around a solid stroke of one weight or left out",
+                effect + 1
+            );
+            ctx.emit_diag("ShadowSpreadApproximated", node.id.as_str(), message)?;
+        }
+        let source = grown.unwrap_or(silhouette);
+        // The outlines hold the spread already; next to one it only sizes regions.
+        let spread = match source {
+            EffectSource::SpreadPath { .. } => spread,
+            _ => 0.0,
+        };
+        let is_cut_by_clip = matches!(caster, PaintedCaster::Strokes(_)) && grows_whole(node);
+        ctx.builder
+            .set_drop_shadow(command, source, spread, is_cut_by_clip)?;
+        if shadow.is_blurred() && !is_exact_radius(shadow.radius) {
+            report_gaussian(ctx, node, effect)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether one weight holds for a whole solid stroke.
+fn has_plain_strokes(node: &NodeRecord) -> bool {
+    let sides = node.stroke_weights;
+    let is_even = sides.is_none_or(|s| s.top == s.right && s.top == s.bottom && s.top == s.left);
+    is_even && visible_strokes(node).all(|stroke| stroke.dash_pattern.is_empty())
+}
+
+/// What a node with strokes casts with a spread, which also narrows the hole of a ring; `None` if that is no outline.
+fn spread_strokes(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    caster: PaintedCaster,
+    size: [f32; 2],
+    transform: Transform2D,
+    spread: f32,
+) -> DesignResult<Option<EffectSource>> {
+    let fill_rule = PathFillRule::NonZero;
+    let (PaintedCaster::ShapeAndStrokes(reach) | PaintedCaster::Strokes(reach)) = caster;
+    let Some(outer) = grown_outline(ctx, node, size, reach.out + spread)? else {
+        return Ok(None);
+    };
+    if let PaintedCaster::ShapeAndStrokes(_) = caster {
+        let own = grown_outline(ctx, node, size, reach.out)?;
+        return Ok(own.map(|path| EffectSource::SpreadPath {
+            path,
+            spread_path: outer,
+            fill_rule,
+            transform,
+        }));
+    }
+    let Some(hole) = grown_outline(ctx, node, size, -(reach.inside + spread))? else {
+        return Ok(Some(EffectSource::Path {
+            path: outer,
+            fill_rule,
+            transform,
+        }));
+    };
+    let children = [outer, hole].map(|path| BooleanExpr::Leaf {
+        path,
+        fill_rule,
+        transform,
+    });
+    let ring = ctx.builder.push_boolean(BooleanExpr::Combine {
+        op: BooleanOp::Subtract,
+        children: children.into(),
+    })?;
+    Ok(Some(EffectSource::Boolean(ring)))
+}
+
+/// What hides the shadow of a node with strokes and no fill: all that lies within their outer edge.
+pub(super) fn stroked_cutout(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    shape: &mut ShapePath,
+    caster: PaintedCaster,
+    size: [f32; 2],
+) -> DesignResult<Option<(PathId, PathFillRule)>> {
+    let PaintedCaster::Strokes(reach) = caster else {
+        return Ok(None);
+    };
+    if grows_whole(node)
+        && let Some(path) = grown_outline(ctx, node, size, reach.out)?
+    {
+        return Ok(Some((path, PathFillRule::NonZero)));
+    }
+    if shape.is_closed() {
+        shape.recorded(ctx)
+    } else {
+        Ok(None)
+    }
 }
 
 pub(in crate::raster::display_list) fn record_drop_shadows(

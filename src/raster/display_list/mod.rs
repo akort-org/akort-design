@@ -573,6 +573,30 @@ impl DisplayListBuilder {
         }
     }
 
+    /// Like [`Self::set_shadow_source`], for a drop shadow whose outlines may hold its spread and whose node may be cut out by a clip.
+    fn set_drop_shadow(
+        &mut self,
+        idx: usize,
+        new: EffectSource,
+        new_spread: f32,
+        is_cut_by_clip: bool,
+    ) -> DesignResult<()> {
+        let Some(PaintCmd::DropShadow {
+            source,
+            spread,
+            show_behind_node,
+            ..
+        }) = self.commands.get_mut(idx)
+        else {
+            return Err(DesignError::Internal(format!(
+                "command index {idx} is not a drop shadow"
+            )));
+        };
+        (*source, *spread) = (new, new_spread);
+        *show_behind_node |= is_cut_by_clip;
+        Ok(())
+    }
+
     /// Mirrors `SurfaceStack::has_active_clip`: is a clip open on the current surface?
     pub(crate) fn has_active_clip(&self) -> bool {
         self.open_clips > 0

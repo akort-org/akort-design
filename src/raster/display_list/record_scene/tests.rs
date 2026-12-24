@@ -262,6 +262,78 @@ fn sibling_masks_wrap_following_siblings_until_next_mask() {
     assert!(list.path(*path).unwrap().is_empty());
 }
 
+/// The kinds of the mask groups in `list`.
+fn mask_kinds(list: &DisplayList) -> Vec<MaskKind> {
+    let kinds = list.commands.iter().filter_map(|cmd| match cmd {
+        PaintCmd::PushMaskGroup { kind, .. } => Some(*kind),
+        _ => None,
+    });
+    kinds.collect()
+}
+
+#[test]
+fn only_an_opaque_square_rect_of_one_colour_cuts_without_its_luminance() {
+    let kind_of = |change: &dyn Fn(&mut NodeRecord)| {
+        let mut mask = filled("m", 0.3);
+        mask.kind = NodeKind::Rectangle;
+        (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Luminance));
+        change(&mut mask);
+        let root = node("root", NodeKind::Group, BOX, &["m", "a"]);
+        let nodes = vec![root, mask, filled("a", 0.5)];
+        mask_kinds(&record_root(nodes, &ResolvedView::default(), "root"))
+    };
+    assert_eq!(kind_of(&|_| {}), [MaskKind::Alpha]);
+    let changes: [&dyn Fn(&mut NodeRecord); 5] = [
+        &|mask| mask.kind = NodeKind::Ellipse,
+        &|mask| mask.fills[0].opacity = 0.6,
+        &|mask| mask.fills.push(solid(0.5)),
+        &|mask| mask.corner_radii.top_left = 4.0,
+        &|mask| mask.effects = vec![effect(EffectKind::LayerBlur { radius: 3.0 })],
+    ];
+    for change in changes {
+        assert_eq!(kind_of(change), [MaskKind::Luminance]);
+    }
+}
+
+#[test]
+fn a_vector_mask_cuts_with_its_strokes() {
+    let tags_of = |fills: Vec<Paint>, align: Option<StrokeAlign>| {
+        let mut mask = node("m", NodeKind::Ellipse, BOX, &[]);
+        (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Vector));
+        mask.fills = fills;
+        mask.strokes = align
+            .map(|align| Stroke {
+                paint: Paint {
+                    opacity: 0.2,
+                    ..solid(0.5)
+                },
+                weight: 2.0,
+                align,
+                ..Stroke::default()
+            })
+            .into_iter()
+            .collect();
+        let root = node("root", NodeKind::Group, BOX, &["m", "a"]);
+        let nodes = vec![root, mask, filled("a", 0.5)];
+        let list = record_root(nodes, &ResolvedView::default(), "root");
+        let end = command_tags(&list).iter().position(|tag| *tag == "masked");
+        let tags = command_tags(&list)[2..end.unwrap()].to_vec();
+        (mask_kinds(&list)[0], tags)
+    };
+    let filled = || vec![solid(0.5)];
+    let (alpha, vector) = (MaskKind::Alpha, MaskKind::Vector);
+    let (center, inside) = (StrokeAlign::Center, StrokeAlign::Inside);
+    assert_eq!(tags_of(vec![], Some(center)), (alpha, vec!["stroke"]));
+    assert_eq!(
+        tags_of(filled(), Some(center)),
+        (alpha, vec!["fill", "stroke"])
+    );
+    assert_eq!(tags_of(vec![], Some(inside)).0, alpha);
+    // The outline already holds an inside stroke; without any paint it cuts alone.
+    assert_eq!(tags_of(filled(), Some(inside)), (vector, vec![]));
+    assert_eq!(tags_of(vec![], None), (vector, vec![]));
+}
+
 #[test]
 fn vector_fills_keep_per_subpath_windings() {
     let mut v = node("v", NodeKind::Vector, BOX, &[]);

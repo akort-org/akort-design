@@ -571,7 +571,9 @@ fn luminance_masks_round_up_to_the_exact_byte() {
         let [r, g, b, a] = mask.map(f32::from);
         let straight = [r / a, g / a, b / a, a / 255.0];
         let full = [0.0, 0.0, 16.0, 16.0];
-        let source = as_mask(rect("mask", full, straight), MaskKind::Luminance);
+        let mut source = as_mask(rect("mask", full, straight), MaskKind::Luminance);
+        // An opaque square rect would cut without its luminance.
+        source.kind = NodeKind::Ellipse;
         let content = rect("content", full, unit(CONTENT));
         let mut scene = Scene::board(16.0, 16.0, vec![source, content]);
         scene.background = None;

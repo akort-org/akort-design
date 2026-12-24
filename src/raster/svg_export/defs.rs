@@ -10,7 +10,8 @@ use crate::ir::{
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::limits::MAX_AST_DEPTH;
 use crate::raster::display_list::record_scene::{
-    EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK,
+    EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK, STROKED_MASK_IGNORED,
+    effective_mask_kind, stroked_mask,
 };
 use crate::raster::{
     build_node_path, rasterize_boolean_mask_coverage, resolve_fill_rule, resolve_occurrence_box,
@@ -31,7 +32,7 @@ impl<'a> SvgExportContext<'a> {
         parent_world_ts: Option<Transform2D>,
         crop_shift: (f32, f32),
     ) -> DesignResult<String> {
-        let mask_kind = mask_node.mask_kind.unwrap_or(MaskKind::Alpha);
+        let mask_kind = effective_mask_kind(mask_node);
         let id = self.alloc_id("mask");
         let mut inner = BudgetedStringBuf::new(self.budget)?;
         let mask_type = match mask_kind {
@@ -54,6 +55,9 @@ impl<'a> SvgExportContext<'a> {
                 "alpha"
             }
             MaskKind::Vector => {
+                if stroked_mask(mask_node).is_some() {
+                    self.note_mask_outline(STROKED_MASK_IGNORED, mask_node);
+                }
                 let (ax, ay, w, h) =
                     resolve_occurrence_box(self.resolved, mask_occ, mask_node, parent_origin);
                 let transforms = self.resolve_occurrence_transforms(

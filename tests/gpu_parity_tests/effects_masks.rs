@@ -537,10 +537,9 @@ fn masks_of_every_kind_match_the_cpu() {
     }
 }
 
-/// tiny-skia's coverage of one premultiplied pixel, in its f32 order and before its `ceil`.
+/// What a luminance mask leaves of one premultiplied pixel, in f32 order and before the `ceil`.
 fn luminance(pixel: [u8; 4]) -> f32 {
     let [r, g, b, a] = unit(pixel);
-    let [r, g, b] = [r, g, b].map(|channel| channel / a);
     let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
     (luma * a) * 255.0
 }
@@ -557,8 +556,8 @@ fn luminance_masks_round_up_to_the_exact_byte() {
         ([255, 0, 0, 255], 55, [255, 130, 42]),
         ([0, 255, 0, 255], 183, [255, 128, 40]),
         ([0, 0, 255, 255], 19, [255, 134, 40]),
-        ([128, 0, 0, 128], 28, [255, 127, 36]),
-        ([0, 0, 128, 128], 10, [255, 127, 51]),
+        ([105, 0, 0, 128], 12, [255, 127, 42]),
+        ([0, 0, 115, 128], 5, [255, 102, 51]),
         ([12, 200, 34, 255], 149, [255, 128, 39]),
         ([255, 128, 64, 255], 151, [255, 128, 40]),
         ([35, 35, 35, 255], 36, [255, 127, 42]),

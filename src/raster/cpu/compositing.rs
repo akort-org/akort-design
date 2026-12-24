@@ -10,7 +10,7 @@ use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList};
 use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
-use crate::raster::exact::masked;
+use crate::raster::exact::{luminance, masked};
 use crate::raster::masks::{intersect_mask_in_place, mask_nonzero_bounds};
 use crate::raster::paint;
 use crate::raster::surface::lerp_premul_pixel;
@@ -619,7 +619,13 @@ impl CpuTinySkiaBackend<'_> {
         };
         let mask_bytes = (source.width() as usize).saturating_mul(source.height() as usize);
         let mask_res = self.try_reserve_evicting(mask_bytes)?;
-        let mask = Mask::from_pixmap(source.as_ref(), mask_type);
+        let mut mask = Mask::from_pixmap(source.as_ref(), MaskType::Alpha);
+        if mask_type == MaskType::Luminance {
+            let pixels = source.data().as_chunks::<4>().0;
+            for (value, pixel) in mask.data_mut().iter_mut().zip(pixels) {
+                *value = luminance(*pixel);
+            }
+        }
         drop(source);
         drop(source_res);
         self.push_mask_content(s, mask, mask_res, false)

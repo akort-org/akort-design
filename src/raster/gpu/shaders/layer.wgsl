@@ -99,22 +99,15 @@ fn fs_layer_over_glass(
     return target_color(fade_seeded(over(layer_bytes(at, s), backdrop), destination, u.fade));
 }
 
-// The value of a mask source, in tiny-skia's f32 order because ceil() exposes the last bit.
+// `exact::luminance`, whose f32 order counts because ceil() exposes the last bit; or the alpha.
 fn mask_byte(p: vec4<u32>) -> u32 {
     if (u.flags & LAYER_FLAG_LUMINANCE) == 0u || p.a == 0u {
         return p.a;
     }
     let premultiplied = units(p);
-    let a = premultiplied.a;
-    let straight = vec4<f32>(
-        div_exact(premultiplied.r, a),
-        div_exact(premultiplied.g, a),
-        div_exact(premultiplied.b, a),
-        0.0,
-    );
-    let weighted = unfused(straight * vec4<f32>(0.2126, 0.7152, 0.0722, 0.0));
+    let weighted = unfused(premultiplied * vec4<f32>(0.2126, 0.7152, 0.0722, 0.0));
     let luma = (weighted.r + weighted.g) + weighted.b;
-    return u32(ceil(clamp((luma * a) * 255.0, 0.0, 255.0)));
+    return u32(ceil(clamp((luma * premultiplied.a) * 255.0, 0.0, 255.0)));
 }
 
 @fragment

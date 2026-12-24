@@ -45,6 +45,13 @@ pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
     })
 }
 
+/// What a pixel of a luminance mask leaves: the luminance of the premultiplied colour, times the alpha once more.
+pub fn luminance(pixel: [u8; 4]) -> u8 {
+    let [r, g, b, a] = pixel.map(|channel| f32::from(channel) / 255.0);
+    let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
+    (luma * a * 255.0).clamp(0.0, 255.0).ceil() as u8
+}
+
 /// A premultiplied layer under a mask value: S1 of the exact product.
 pub fn masked(layer: [u8; 4], mask: u8) -> [u8; 4] {
     layer.map(|channel| store_level(u32::from(channel) * u32::from(mask) * STORE_LEVELS / 65_025))

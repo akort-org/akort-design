@@ -1,5 +1,7 @@
 mod advances;
 mod cut;
+#[cfg(not(target_arch = "wasm32"))]
+mod font_dirs;
 mod font_metrics;
 mod font_resolve;
 mod layout;
@@ -20,10 +22,14 @@ use cosmic_text::{AttrsList, FontSystem, ShapeLine, ShapeWord, Shaping, fontdb};
 use crate::error::{DesignError, DesignResult};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
-use crate::ir::{FontFaceData, ShapedText, TextCase, TextData, TextMetrics, TextStyle};
+use crate::ir::{
+    CapabilityDiagnostic, FontFaceData, ShapedText, TextCase, TextData, TextMetrics, TextStyle,
+};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::traits::TextShaper;
 
+#[cfg(not(target_arch = "wasm32"))]
+use self::font_dirs::{FONT_DIRS_VAR, FontDirs};
 use self::font_resolve::{
     ShaperState, build_db_from_font_bytes, build_embedded_db, embedded_font_bytes_len,
     normalize_font_features,
@@ -32,6 +38,8 @@ use self::layout::{shape_lines, shape_with_state};
 
 pub struct CosmicTextShaper {
     state: Mutex<ShaperState>,
+    font_diagnostics: Vec<CapabilityDiagnostic>,
+    font_fingerprint: Option<String>,
 }
 
 impl Default for CosmicTextShaper {
@@ -50,7 +58,40 @@ impl CosmicTextShaper {
                 None,
                 Vec::new(),
             )),
+            font_diagnostics: Vec::new(),
+            font_fingerprint: None,
         }
+    }
+
+    /// The built-in fonts and those of the directories in `OPENPENCIL_FONT_DIRS`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_font_dirs() -> Self {
+        let Some(dirs) = std::env::var_os(FONT_DIRS_VAR) else {
+            return Self::new();
+        };
+        let mut db = build_embedded_db();
+        let fonts = FontDirs::load(&dirs, &mut db);
+        let bytes = embedded_font_bytes_len() + fonts.loaded_bytes;
+        Self {
+            state: Mutex::new(ShaperState::from_db(db, bytes, None, Vec::new())),
+            font_diagnostics: fonts.diagnostics,
+            font_fingerprint: fonts.fingerprint,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_font_dirs() -> Self {
+        Self::new()
+    }
+
+    /// What the font directories replace and what in them cannot be used.
+    pub fn font_diagnostics(&self) -> &[CapabilityDiagnostic] {
+        &self.font_diagnostics
+    }
+
+    /// Tells results apart that were laid out with other fonts; `None` with the built-in ones alone.
+    pub fn font_fingerprint(&self) -> Option<&str> {
+        self.font_fingerprint.as_deref()
     }
 
     pub fn new_with_budget(budget: RequestMemoryBudget) -> DesignResult<Self> {
@@ -64,6 +105,8 @@ impl CosmicTextShaper {
                 Some(budget),
                 vec![reservation],
             )),
+            font_diagnostics: Vec::new(),
+            font_fingerprint: None,
         })
     }
 
@@ -79,6 +122,8 @@ impl CosmicTextShaper {
         let embedded_bytes = embedded_font_bytes_len();
         Self {
             state: Mutex::new(ShaperState::from_db(db, embedded_bytes, None, Vec::new())),
+            font_diagnostics: Vec::new(),
+            font_fingerprint: None,
         }
     }
 
@@ -86,6 +131,8 @@ impl CosmicTextShaper {
         let (db, retained_bytes) = build_db_from_font_bytes(fonts);
         Self {
             state: Mutex::new(ShaperState::from_db(db, retained_bytes, None, Vec::new())),
+            font_diagnostics: Vec::new(),
+            font_fingerprint: None,
         }
     }
 
@@ -122,6 +169,8 @@ impl CosmicTextShaper {
                 Some(budget),
                 reservations,
             )),
+            font_diagnostics: Vec::new(),
+            font_fingerprint: None,
         })
     }
 

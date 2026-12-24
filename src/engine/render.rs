@@ -194,7 +194,9 @@ impl DesignEngine {
             backend: req.backend,
             rounding: req.rounding,
         };
-        let output = render_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts)?;
+        let mut output = render_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts)?;
+        let fonts = self.shaper.font_diagnostics().to_vec();
+        extend_diagnostics_dedup(&mut output.diagnostics, fonts);
         // Reopening re-checks each file identity, in case a decoder hid a mid-render change.
         for source in assets.lazy_sources.values() {
             source.open()?;

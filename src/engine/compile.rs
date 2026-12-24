@@ -623,10 +623,19 @@ impl DesignEngine {
             compute_project_cache_key(linked, opts.eff_overlay, opts.theme_sha256, opts.viewport)?;
         Ok(FigCompileTarget {
             fs: self.fs_for_limits(&limits)?,
-            cache_key: scope_cache_key_for_limits(&base_cache_key, &limits),
+            cache_key: self
+                .scope_cache_key_for_fonts(scope_cache_key_for_limits(&base_cache_key, &limits)),
             budget: Self::effective_budget(Some(budget), &limits),
             limits,
         })
+    }
+
+    /// A file laid out with fonts from outside must not be taken for one with the built-in fonts.
+    fn scope_cache_key_for_fonts(&self, key: String) -> String {
+        match self.shaper.font_fingerprint() {
+            Some(fonts) => sha256_hex(format!("fonts-v1:{key}:{fonts}").as_bytes()),
+            None => key,
+        }
     }
 
     fn compile_document_to_fig_artifact(
@@ -835,7 +844,7 @@ impl DesignEngine {
             Cow::Borrowed(source_doc.as_ref())
         };
 
-        let mut diagnostics = Vec::new();
+        let mut diagnostics = self.shaper.font_diagnostics().to_vec();
         let mut prepared = None;
         if let Some(resolved) = resolved_ref {
             let ctx = BakeContext {

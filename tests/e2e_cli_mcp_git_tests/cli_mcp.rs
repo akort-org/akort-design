@@ -450,3 +450,46 @@ fn cli_openpencil_direct_fig_parity_and_relative_import_enforce_source_digest_li
         import.stdout
     );
 }
+
+#[test]
+fn font_directories_reach_the_layout_and_say_what_they_do() {
+    let dir = TempDir::new().unwrap();
+    let source = r#"design "f" {
+  page "p" {
+    text "Hello" id="a" name="a" x=0 y=0 w=100 h=20 font="Inter" size=16 auto-resize=width-and-height
+  }
+}
+"#;
+    write_file(dir.path(), "doc.akdesign", source.as_bytes());
+    let built_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    let own = dir.path().join("own");
+    fs::create_dir(&own).unwrap();
+    // One more byte makes it another file than the built-in Inter.
+    let mut inter = fs::read(built_in.join("Inter-Regular.ttf")).unwrap();
+    inter.push(0);
+    fs::write(own.join("Own.ttf"), inter).unwrap();
+    let build = |fonts: &Path| {
+        let out = Command::new(AKORT_BIN)
+            .current_dir(dir.path())
+            .env("OPENPENCIL_FONT_DIRS", fonts)
+            .args(["build", "doc.akdesign", "-o", "out.fig"])
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        assert!(out.status.success());
+        String::from_utf8(text).unwrap()
+    };
+    let usual = build(&built_in);
+    assert!(!usual.contains("Font"), "{usual}");
+    let replaced = build(&own);
+    assert!(replaced.contains("BuiltInFontReplaced"), "{replaced}");
+    assert!(replaced.contains("hit=false"), "{replaced}");
+    let missing = build(&dir.path().join("missing"));
+    assert!(missing.contains("FontDirUnusable"), "{missing}");
+    // The message comes from the cache too.
+    let again = build(&own);
+    assert!(
+        again.contains("hit=true") && again.contains("BuiltInFontReplaced"),
+        "{again}"
+    );
+}

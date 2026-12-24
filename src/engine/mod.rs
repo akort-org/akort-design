@@ -261,7 +261,7 @@ impl DesignEngine {
         Ok(Self {
             fs,
             tx,
-            shaper: CosmicTextShaper::new(),
+            shaper: CosmicTextShaper::with_font_dirs(),
             icons: LucideIconResolver::new(),
             config,
         })
@@ -287,7 +287,7 @@ impl DesignEngine {
         Ok(Self {
             fs,
             tx,
-            shaper: CosmicTextShaper::new(),
+            shaper: CosmicTextShaper::with_font_dirs(),
             icons: LucideIconResolver::new(),
             config,
         })

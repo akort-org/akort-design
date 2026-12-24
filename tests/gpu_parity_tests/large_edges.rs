@@ -3,6 +3,7 @@
 use akort_design::ir::{ColorRgba, CornerRadii, GradientStop, RgbaImage, Transform2D};
 use akort_design::ir::{EffectKind, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind};
 use akort_design::limits::{MAX_IMAGE_EDGE, MAX_RENDER_EDGE};
+use akort_design::raster::exact::noise::NOISE_TILE_SIZE;
 use akort_design::raster::gpu::device::GpuContext;
 use akort_design::raster::{RenderBackend, encode_rgba_png_deterministic};
 use sha2::{Digest, Sha256};
@@ -142,7 +143,9 @@ fn the_cpu_draws_the_same_shapes_above_the_old_edge_as_near_the_origin() {
                 (scene.render(RenderBackend::Cpu).image, seam * scale)
             };
             let seam = OLD_EDGE as f32 / (scale * samples);
-            let (near, near_at) = rows(200.0, 100.0);
+            // One noise tile from the origin, so that the dither of the shapes is the same at both places.
+            let tile = NOISE_TILE_SIZE as f32 / (scale * samples);
+            let (near, near_at) = rows(tile + 100.0, tile);
             let (far, far_at) = rows(MAX_RENDER_EDGE as f32 / (scale * samples), seam);
             // Below the gradient band, which depends on the length, and up to its antialiased seam.
             let across = (8.0 * scale) as u32..(THICKNESS * scale) as u32;

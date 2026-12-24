@@ -6,8 +6,9 @@ use akort_design::ir::{
     NodeRecord, ResolvedView,
 };
 use akort_design::limits::RequestMemoryBudget;
+use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
-use akort_design::raster::exact::{FigmaRounding, PASS_COUNT, over, pass_store, store};
+use akort_design::raster::exact::{FigmaRounding, PASS_COUNT, dithered, over, pass_store, store};
 use akort_design::raster::{RasterOptions, RasterOutput, Rasterizer};
 
 /// Reaches 696 texels at @2x, like the largest shadow of the dashstack suite.
@@ -88,11 +89,17 @@ fn assert_formula_in_every_band(rounding: FigmaRounding) {
     let shadow = TentShadow::new(TentKind::Drop, caster, 0.0, f64::from(BLUR) * 4.0).unwrap();
     let tables = shadow.tables(0..2 * width as i32, 0..2 * height as i32);
     let color = [INK.r * INK.a, INK.g * INK.a, INK.b * INK.a, INK.a];
+    let noise = NoiseTile::get().unwrap();
     let texel = |column: i32, row: i32, channel: usize| {
         let sum: usize = (0..PASS_COUNT)
             .map(|pass| {
                 let strength = tables.evaluate(column, row, pass);
-                usize::from(over(color.map(|c| store(c * strength)), [255; 4])[channel])
+                if strength <= 0.0 {
+                    return 255;
+                }
+                let offset = noise.at(column as u32, row as u32);
+                let source = color.map(|c| store(dithered(c * strength, offset)));
+                usize::from(over(source, [255; 4])[channel])
             })
             .sum();
         ((sum + PASS_COUNT / 2) / PASS_COUNT) as u8
@@ -240,6 +247,16 @@ fn no_shadow_of_any_size_fails_a_render() {
     }
 }
 
+/// A pixel deep inside a blurred opaque fill at @1x: its four canvas texels are dithered in the layer (S9), then laid over the page (S7).
+fn blurred_fill_over(fill: [f32; 4], page: [u8; 4], [x, y]: [u32; 2]) -> [u8; 4] {
+    let noise = NoiseTile::get().unwrap();
+    let texels = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[right, down]| {
+        let offset = noise.at(2 * x + right, 2 * y + down);
+        over(fill.map(|c| store(dithered(c, offset))), page)
+    });
+    std::array::from_fn(|c| pass_store(texels.map(|texel| texel[c]), FigmaRounding::default()))
+}
+
 #[test]
 fn a_blurred_fill_with_a_mode_of_its_own_blends_with_the_page() {
     let center = |node_mode, fill_mode| {
@@ -260,10 +277,11 @@ fn a_blurred_fill_with_a_mode_of_its_own_blends_with_the_page() {
         (blended, codes),
         ([0; 3], vec!["BlurKernelApproximation".to_owned()])
     );
+    let [r, g, b, _] = blurred_fill_over([0.0, 0.0, 1.0, 1.0], [255, 204, 0, 255], [50, 40]);
     for (node, fill) in [
         (BlendMode::Normal, BlendMode::Multiply),
         (BlendMode::PassThrough, BlendMode::Normal),
     ] {
-        assert_eq!(center(node, fill), ([0, 0, 255], Vec::new()));
+        assert_eq!(center(node, fill), ([r, g, b], Vec::new()));
     }
 }

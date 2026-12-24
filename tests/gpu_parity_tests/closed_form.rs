@@ -4,6 +4,8 @@ use akort_design::ir::{
     BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, NodeKind, NodeRecord,
 };
 use akort_design::raster::RenderBackend;
+use akort_design::raster::exact::noise::NoiseTile;
+use akort_design::raster::exact::{FigmaRounding, dithered, over, pass_store, store};
 
 use crate::{
     ANTIALIASED, Scene, assert_parity, effect, filled, has_diag, pixel_at, require_gpu_or_skip,
@@ -66,6 +68,16 @@ fn corners_that_hardly_exceed_half_the_side_render_on_both_backends() {
     }
 }
 
+/// A pixel deep inside a blurred opaque fill at @1x: its four canvas texels are dithered in the layer (S9), then laid over the page (S7).
+fn blurred_fill_over(fill: [f32; 4], page: [u8; 4], [x, y]: [u32; 2]) -> [u8; 4] {
+    let noise = NoiseTile::get().unwrap();
+    let texels = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[right, down]| {
+        let offset = noise.at(2 * x + right, 2 * y + down);
+        over(fill.map(|c| store(dithered(c, offset))), page)
+    });
+    std::array::from_fn(|c| pass_store(texels.map(|texel| texel[c]), FigmaRounding::default()))
+}
+
 #[test]
 fn a_blurred_fill_keeps_its_blend_mode_on_both_backends() {
     if !require_gpu_or_skip("a_blurred_fill_keeps_its_blend_mode") {
@@ -84,10 +96,12 @@ fn a_blurred_fill_keeps_its_blend_mode_on_both_backends() {
     };
     let blended = center(BlendMode::PassThrough, BlendMode::Multiply);
     assert_eq!(blended, [([0, 0, 0, 255], true); 2]);
+    // The page is opaque (1, 0.8, 0).
+    let covered = blurred_fill_over(BLUE, [255, 204, 0, 255], [50, 50]);
     let isolated = center(BlendMode::Normal, BlendMode::Multiply);
-    assert_eq!(isolated, [([0, 0, 255, 255], false); 2]);
+    assert_eq!(isolated, [(covered, false); 2]);
     let plain = center(BlendMode::PassThrough, BlendMode::Normal);
-    assert_eq!(plain, [([0, 0, 255, 255], false); 2]);
+    assert_eq!(plain, [(covered, false); 2]);
 }
 
 #[test]

@@ -99,7 +99,10 @@ impl ShapePath {
     fn build(ctx: &mut RecordContext<'_>, node: &NodeRecord, w: f32, h: f32) -> DesignResult<Self> {
         Ok(Self {
             path: ctx.build_node_path_for_ctx(node, w, h)?,
-            rounded: RoundedOutline::of(node, w, h),
+            rounded: RoundedOutline::of(node, w, h).map(|outline| RoundedOutline {
+                is_stroked: visible_strokes(node).next().is_some(),
+                ..outline
+            }),
             fill_rule: PathFillRule::from_skia(resolve_fill_rule(node)),
             id: None,
         })

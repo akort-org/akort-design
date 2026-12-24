@@ -268,8 +268,17 @@ impl Silhouette {
             Cut::To(None) => parts.clear(),
             Cut::To(Some(clip)) => {
                 parts.retain(|part| overlaps(part.bounds, clip.bounds));
-                if parts.iter().any(|part| part.hides(&clip)) {
-                    parts = vec![clip];
+                let hiding = parts.iter().position(|part| part.hides(&clip));
+                if let Some(at) = hiding {
+                    // Along the sides that content shares with a round clip, both decide which samples show.
+                    let content = is_round_leaf(builder, &clip.expr).then(|| parts.swap_remove(at));
+                    let bounds = clip.bounds;
+                    parts = vec![match content {
+                        Some(content) => {
+                            Part::combined(BooleanOp::Intersect, [clip, content], bounds)
+                        }
+                        None => clip,
+                    }];
                 } else if !parts.iter().all(|part| clip.hides(part)) {
                     let bounds = clip.bounds;
                     let content = union_of(builder, parts)?;
@@ -664,6 +673,10 @@ pub(super) fn record_silhouette(
         },
         expr => EffectSource::Boolean(ctx.builder.push_boolean(expr)?),
     }))
+}
+
+fn is_round_leaf(builder: &DisplayListBuilder, expr: &BooleanExpr) -> bool {
+    matches!(expr, BooleanExpr::Leaf { path, .. } if builder.rounded_rect(*path).is_some())
 }
 
 fn operands(expr: &BooleanExpr) -> usize {

@@ -6,6 +6,8 @@ use crate::ir::BooleanOp;
 
 /// Parts of a texel to which a rasteriser rounds the ends of a line, halves to the even one.
 const SNAP_PARTS: i64 = 256;
+/// Parts of a texel in which lines are kept.
+const UNITS: i64 = 65_536;
 
 /// A shape on the canvas: lines that close by themselves, or a Boolean of such shapes.
 #[derive(Debug, Clone)]
@@ -14,6 +16,8 @@ pub enum Silhouette {
         /// Never level, sorted by the upper end.
         lines: Vec<Line>,
         even_odd: bool,
+        /// See [`Silhouette::exact`].
+        is_exact: bool,
     },
     /// Folded from the first to the last.
     Combined { op: BooleanOp, parts: Vec<Self> },
@@ -28,6 +32,20 @@ pub struct Line {
 }
 
 impl Silhouette {
+    /// The same outline where a shader decides which samples lie inside, for which nothing is rounded.
+    pub fn exact(self) -> Self {
+        match self {
+            Self::Outline {
+                lines, even_odd, ..
+            } => Self::Outline {
+                lines,
+                even_odd,
+                is_exact: true,
+            },
+            other => other,
+        }
+    }
+
     /// The ends of `lines` are finite.
     pub fn outline(lines: &[[[f64; 2]; 2]], even_odd: bool) -> Self {
         let slanted = lines.iter().filter(|[from, to]| from[1] != to[1]);
@@ -46,11 +64,15 @@ impl Silhouette {
             })
             .collect();
         lines.sort_unstable_by(|a, b| a.top[1].total_cmp(&b.top[1]));
-        Self::Outline { lines, even_odd }
+        Self::Outline {
+            lines,
+            even_odd,
+            is_exact: false,
+        }
     }
 }
 
-/// A line on the picture that is sampled, in [`SNAP_PARTS`].
+/// A line on the picture that is sampled, in [`UNITS`].
 #[derive(Debug, Clone, Copy)]
 struct SnappedLine {
     top: [i64; 2],
@@ -86,20 +108,30 @@ impl RowScan {
 
     /// Texels inside the shape in this row, which must not lie above the one before.
     pub(super) fn spans(&mut self, row: i64) -> Spans {
-        self.0.spans(row * SNAP_PARTS + SNAP_PARTS / 2)
+        self.0.spans(row * UNITS + UNITS / 2)
     }
 }
 
 impl ScanShape {
     fn of(shape: &Silhouette, places: [[f64; 2]; 2], rows: &Range<i64>) -> Self {
         match shape {
-            Silhouette::Outline { lines, even_odd } => {
+            Silhouette::Outline {
+                lines,
+                even_odd,
+                is_exact,
+            } => {
                 let snap = |at: [f64; 2]| {
                     [0, 1].map(|axis: usize| {
                         let [scale, shift] = places[axis];
-                        let parts = (at[axis] * scale + shift) * SNAP_PARTS as f64;
+                        let texels = at[axis] * scale + shift;
+                        let units = if *is_exact {
+                            (texels * UNITS as f64).round()
+                        } else {
+                            (texels * SNAP_PARTS as f64).round_ties_even()
+                                * (UNITS / SNAP_PARTS) as f64
+                        };
                         // No outline within the limits of a canvas comes near.
-                        parts.round_ties_even().clamp(-1e12, 1e12) as i64
+                        units.clamp(-1e14, 1e14) as i64
                     })
                 };
                 let snapped = lines.iter().map(|line| SnappedLine {
@@ -107,7 +139,7 @@ impl ScanShape {
                     bottom: snap(line.bottom),
                     winding: line.winding,
                 });
-                let (first, end) = (rows.start * SNAP_PARTS, rows.end * SNAP_PARTS);
+                let (first, end) = (rows.start * UNITS, rows.end * UNITS);
                 Self::Outline {
                     lines: snapped
                         .take_while(|line| line.top[1] <= end)
@@ -172,8 +204,8 @@ fn first_right_of(line: &SnappedLine, row: i64) -> i64 {
     let wide = i128::from;
     let height = wide(line.bottom[1] - line.top[1]);
     let across = wide(row - line.top[1]) * wide(line.bottom[0] - line.top[0]);
-    let past = wide(line.top[0] - SNAP_PARTS / 2) * height + across;
-    (-(-past).div_euclid(height * wide(SNAP_PARTS))) as i64
+    let past = wide(line.top[0] - UNITS / 2) * height + across;
+    (-(-past).div_euclid(height * wide(UNITS))) as i64
 }
 
 /// Ranges between sorted `steps` in which `is_inside` holds for their sum.

@@ -107,6 +107,7 @@ fn rounded(side: [f32; 2], radii: [f32; 4], is_smoothed: bool) -> Shape {
             radii,
             radii_down: radii,
             is_smoothed,
+            is_stroked: false,
         }),
         rule: NonZero,
         transform: Transform2D::identity(),

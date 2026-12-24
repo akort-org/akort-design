@@ -414,6 +414,10 @@ impl LatticeShadow {
         radius: f64,
         rounding: FigmaRounding,
     ) -> Self {
+        if Lattice::new(radius).per_cell == 1 {
+            // Without a reduction the picture is drawn in its colour at once.
+            return Self::new(silhouette, color, radius, rounding);
+        }
         let color = color.map(|channel| f64::from(channel.clamp(0.0, 1.0)));
         Self::with_ink(silhouette, color, radius, rounding)
     }

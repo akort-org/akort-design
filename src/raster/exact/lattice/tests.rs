@@ -265,6 +265,19 @@ fn ends_of_lines_snap_to_a_256th_of_a_texel_and_halves_to_the_even_one() {
     }
 }
 
+/// The menus of material3 54061:36963 have a left edge at such a half, and a card of 52350:28281 a right one.
+#[test]
+fn an_exact_outline_does_not_snap_and_cuts_a_box_that_does() {
+    let half = [0.5 + 0.5 / 256.0, 0.0];
+    let exact = square(0.0, 10.0).exact();
+    assert_eq!(spans(&exact, half, 3), [(1, 11)]);
+    let shape = Silhouette::Combined {
+        op: BooleanOp::Intersect,
+        parts: vec![square(0.0, 10.0), exact],
+    };
+    assert_eq!(spans(&shape, half, 3), [(1, 10)]);
+}
+
 #[test]
 fn booleans_combine_samples() {
     for (op, expected) in [

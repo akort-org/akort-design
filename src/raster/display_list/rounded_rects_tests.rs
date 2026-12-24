@@ -58,6 +58,7 @@ fn outline(radii: [f32; 4]) -> RoundedOutline {
         radii,
         radii_down: radii,
         is_smoothed: false,
+        is_stroked: false,
     }
 }
 
@@ -156,6 +157,7 @@ fn smoothing_counts_only_where_it_leaves_plain_corners() {
     };
     let pill = RoundedOutline {
         is_smoothed: true,
+        is_stroked: false,
         ..outline([15.0; 4])
     };
     assert_eq!(smooth([999.0; 4]), [pill]);
@@ -228,6 +230,7 @@ fn whole_ellipses_have_entries_and_circles_the_ring_of_a_rounded_rect() {
         radii: [15.0; 4],
         radii_down: [15.0; 4],
         is_smoothed: false,
+        is_stroked: true,
     };
     let whole = [0.0, std::f32::consts::TAU, 0.0];
     for arc in [None, Some(whole)] {
@@ -279,7 +282,11 @@ fn strokes_add_no_entry_and_a_ring_has_none() {
         root.fills[0].opacity = 0.0;
         root.strokes = vec![stroke(4.0, align)];
         let list = record(vec![root.clone()]);
-        assert_eq!(outlines(&list), [outline([8.0; 4])], "{align:?}");
+        let stroked = RoundedOutline {
+            is_stroked: true,
+            ..outline([8.0; 4])
+        };
+        assert_eq!(outlines(&list), [stroked], "{align:?}");
 
         // Sides of different weights record the ring itself as a path.
         root.stroke_weights = Some(crate::ir::StrokeWeights {
@@ -307,6 +314,10 @@ fn a_fill_inset_under_a_stroke_has_the_whole_outline() {
                 panic!("expected one fill: {:?}", list.commands);
             };
             let whole = RoundedOutline::new(SIZE, corners(radii), 0.0);
+            let whole = whole.map(|whole| RoundedOutline {
+                is_stroked: true,
+                ..whole
+            });
             assert_eq!(list.rounded_rect(fill), whole, "{radii:?}");
             let [x0, y0, x1, y1] = list.path(fill).unwrap().bounds;
             let gaps = [x0, y0, 40.0 - x1, 30.0 - y1];

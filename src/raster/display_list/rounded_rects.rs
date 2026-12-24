@@ -32,6 +32,8 @@ pub struct RoundedOutline {
     pub radii_down: [f32; 4],
     /// Whether the node asks for smooth corners; none of them has room for it.
     pub is_smoothed: bool,
+    /// Whether the node has a stroke, with which Figma draws the outline as a path into the picture of a shadow.
+    pub is_stroked: bool,
 }
 
 impl RoundedOutline {
@@ -48,6 +50,7 @@ impl RoundedOutline {
             radii,
             radii_down: radii,
             is_smoothed: smoothing > 0.0,
+            is_stroked: false,
         })
     }
 
@@ -58,6 +61,7 @@ impl RoundedOutline {
                 radii: [w * 0.5; 4],
                 radii_down: [h * 0.5; 4],
                 is_smoothed: false,
+                is_stroked: false,
             });
         }
         let is_rect = is_rect_like_kind(node.kind);
@@ -66,7 +70,7 @@ impl RoundedOutline {
     }
 
     /// The outline with cubic corners, as `build_rounded_rect_path` draws it.
-    pub(super) fn path(&self) -> Option<Path> {
+    pub(crate) fn path(&self) -> Option<Path> {
         let [x0, y0, x1, y1] = self.rect;
         let outline = RoundedBox {
             rect: [x0, y0, x1 - x0, y1 - y0],
@@ -77,6 +81,12 @@ impl RoundedOutline {
         let mut pb = PathBuilder::new();
         outline.push_to(&mut pb);
         pb.finish()
+    }
+
+    /// Whether Figma casts the shadow of a fill with this outline from a box whose corners a shader cuts.
+    pub(crate) fn is_primitive(&self) -> bool {
+        let mut radii = self.radii.iter().chain(&self.radii_down);
+        !self.is_stroked && radii.all(|radius| *radius == self.radii[0])
     }
 
     /// Whether no side has a straight part, as of an `ELLIPSE` or of a rect that is a circle.

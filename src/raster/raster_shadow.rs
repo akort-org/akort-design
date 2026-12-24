@@ -1,16 +1,19 @@
 //! Which drop shadows are drawn from the lattice of `exact::lattice`, on both backends.
 
-use kurbo::{Affine, Ellipse, PathEl, Point, Rect, Shape};
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use kurbo::{Affine, Arc, Ellipse, PathEl, Point, Rect, Shape, Vec2};
 
 use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
+    RoundedOutline,
 };
 use super::effects::{CanvasScale, lattice_blur_px};
 use super::exact::FigmaRounding;
 use super::exact::lattice::{LatticeShadow, Silhouette};
 use super::transforms::transform2d_to_affine;
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{ColorRgba, Transform2D};
+use crate::ir::{BooleanOp, ColorRgba, Transform2D};
 use crate::limits::MAX_AST_DEPTH;
 
 /// At scale 1 the lattice of this blur interpolates exactly between two parts of a cell, and no rule for these ties is known.
@@ -201,14 +204,34 @@ impl<'d> Outlines<'d> {
         fill_rule: PathFillRule,
         transform: Transform2D,
     ) -> DesignResult<Option<Silhouette>> {
-        let rounded = self.dl.rounded_rect(path);
-        // The corners of a rect keep their cubics (`mixed` and `noclip-stroke` in `SH7`).
-        if rounded.is_some_and(|rounded| rounded.is_ellipse()) {
-            return self.ellipse(path, transform);
-        }
         let to_canvas = self.to_canvas * transform2d_to_affine(transform);
-        let elements = path_elements(self.path(path)?, to_canvas);
-        self.silhouette(elements, fill_rule)
+        match self.dl.rounded_rect(path) {
+            Some(rounded) if rounded.is_ellipse() => self.ellipse(path, transform),
+            // A box whose ends are rounded like all others, and corners that are not.
+            Some(rounded) if rounded.is_primitive() => {
+                let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
+                let sides = Rect::new(x0, y0, x1, y1).path_elements(TOLERANCE);
+                let sides = sides.map(|element| to_canvas * element).collect();
+                let sides = self.silhouette(sides, PathFillRule::NonZero)?;
+                let parts = sides.into_iter().chain(self.round(&rounded, to_canvas)?);
+                Ok(Some(Silhouette::Combined {
+                    op: BooleanOp::Intersect,
+                    parts: parts.collect(),
+                }))
+            }
+            _ => self.silhouette(path_elements(self.path(path)?, to_canvas), fill_rule),
+        }
+    }
+
+    /// The outline with true corners, in which nothing is rounded to a grid.
+    fn round(
+        &mut self,
+        rounded: &RoundedOutline,
+        to_canvas: Affine,
+    ) -> DesignResult<Option<Silhouette>> {
+        let elements = round_elements(rounded, to_canvas);
+        let silhouette = self.silhouette(elements, PathFillRule::NonZero)?;
+        Ok(silhouette.map(Silhouette::exact))
     }
 
     /// The true ellipse in the box of `path`, which casts the shadow even where Figma draws four cubics (`ce-*` in `N10`).
@@ -257,6 +280,18 @@ impl<'d> Outlines<'d> {
             BooleanExpr::Combine { op, children } => (*op, children),
         };
         let mut parts = Vec::with_capacity(children.len());
+        let mut children = children.iter();
+        // Only the clip of a frame is a rounded rect that comes first; the operands of a Boolean are paths.
+        if op == BooleanOp::Intersect
+            && let Some(BooleanExpr::Leaf {
+                path, transform, ..
+            }) = children.as_slice().first()
+            && let Some(clip) = self.dl.rounded_rect(*path)
+        {
+            let to_canvas = self.to_canvas * transform2d_to_affine(*transform);
+            parts.extend(self.round(&clip, to_canvas)?);
+            children.next();
+        }
         for child in children {
             parts.extend(self.boolean(child, depth + 1)?);
         }
@@ -270,6 +305,34 @@ fn ellipse_elements(rect: [f32; 4], to_canvas: Affine) -> Vec<PathEl> {
     let shape = Ellipse::from_rect(Rect::new(x0, y0, x1, y1));
     let elements = shape.path_elements(ARC_TOLERANCE);
     elements.map(|element| to_canvas * element).collect()
+}
+
+fn round_elements(rounded: &RoundedOutline, to_canvas: Affine) -> Vec<PathEl> {
+    const ARC_TOLERANCE: f64 = 1e-5;
+    let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
+    let corners = [
+        ([x0, y0], [1.0, 1.0], PI),
+        ([x1, y0], [-1.0, 1.0], -FRAC_PI_2),
+        ([x1, y1], [-1.0, -1.0], 0.0),
+        ([x0, y1], [1.0, -1.0], FRAC_PI_2),
+    ];
+    let mut elements = Vec::new();
+    for (at, ([x, y], [right, down], from)) in corners.into_iter().enumerate() {
+        let [across, along] = [rounded.radii[at], rounded.radii_down[at]].map(f64::from);
+        let centre = Point::new(x + right * across, y + down * along);
+        let arc = Arc::new(centre, (across, along), from, FRAC_PI_2, 0.0);
+        let start = centre + Vec2::new(across * from.cos(), along * from.sin());
+        elements.push(if at == 0 {
+            PathEl::MoveTo(start)
+        } else {
+            PathEl::LineTo(start)
+        });
+        if across > 0.0 && along > 0.0 {
+            elements.extend(arc.append_iter(ARC_TOLERANCE));
+        }
+    }
+    elements.push(PathEl::ClosePath);
+    elements.into_iter().map(|el| to_canvas * el).collect()
 }
 
 fn path_elements(path: &PathData, to_canvas: Affine) -> Vec<PathEl> {
@@ -337,6 +400,8 @@ fn grid_point(point: Point) -> DesignResult<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::RequestMemoryBudget;
+    use crate::raster::display_list::DisplayListBuilder;
 
     #[test]
     fn an_ellipse_is_no_four_cubics() {
@@ -350,5 +415,36 @@ mod tests {
         }
         assert!(lines.windows(2).all(|two| two[0][1] == two[1][0]));
         assert_eq!(lines[0][0], lines[lines.len() - 1][1]);
+    }
+
+    /// `ck-*` and `noclip-stroke` in Figma's oracle, and `mixed` in `SH7`.
+    #[test]
+    fn only_even_corners_without_a_stroke_are_cut_from_a_box() {
+        let budget = RequestMemoryBudget::default();
+        let mut builder = DisplayListBuilder::new([0.0, 0.0, 40.0, 30.0], None, budget).unwrap();
+        let mut push = |radii: [f32; 4], is_stroked: bool| {
+            let rounded = RoundedOutline {
+                rect: [0.0, 0.0, 40.0, 30.0],
+                radii,
+                radii_down: radii,
+                is_smoothed: false,
+                is_stroked,
+            };
+            let path = PathData::from_tiny_skia_path(&rounded.path().unwrap());
+            builder.push_rounded_path(path, Some(rounded)).unwrap()
+        };
+        let cases = [
+            (push([8.0; 4], false), true),
+            (push([8.0; 4], true), false),
+            (push([8.0, 8.0, 0.0, 8.0], false), false),
+        ];
+        let dl = builder.finish();
+        for (path, is_cut) in cases {
+            let mut outlines = Outlines::new(&dl, Affine::IDENTITY);
+            let found = outlines.outline(path, PathFillRule::NonZero, Transform2D::identity());
+            let found = found.unwrap().unwrap();
+            assert_eq!(matches!(found, Silhouette::Combined { .. }), is_cut);
+            assert_eq!(outlines.bounds, [0.0, 0.0, 40.0, 30.0]);
+        }
     }
 }

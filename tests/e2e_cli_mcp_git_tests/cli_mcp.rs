@@ -93,8 +93,9 @@ fn e2e_mcp_stdio_full_lifecycle_errors_and_screenshot_wire_cap() {
     );
     let noise_rel = format!("assets/{}.png", sha256_hex(&noise_png));
     write_file(dir.path(), &noise_rel, &noise_png);
+    // Without the filter of Figma's export the picture passes through byte for byte.
     let huge_src = format!(
-        "design \"Huge\" version=1 {{\n  artboard \"Huge\" id=\"huge\" w=1040 h=1040 fill=#111827 {{\n    image \"{noise_rel}\" id=\"huge.noise\" w=1040 h=1040\n  }}\n}}\n"
+        "design \"Huge\" version=1 {{\n  artboard \"Huge\" id=\"huge\" w=1040 h=1040 fill=#111827 {{\n    export png bicubic=false\n    image \"{noise_rel}\" id=\"huge.noise\" w=1040 h=1040\n  }}\n}}\n"
     );
     write_file(dir.path(), "huge.akdesign", huge_src.as_bytes());
     assert!(!dir.path().join(".akort").exists());

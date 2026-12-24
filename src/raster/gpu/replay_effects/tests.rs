@@ -355,13 +355,17 @@ fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
     for (name, commands) in scenes {
         let dl = scene(commands);
         let (pixels, found) = rig.render(&dl);
-        // The cells of a glass depend on the scale of the canvas, which is 2x on the GPU.
-        let has_glass = dl.commands.iter().any(|cmd| match cmd {
+        // The cells of a blur depend on the scale of the canvas, which is 2x on the GPU.
+        let has_cells = dl.commands.iter().any(|cmd| match cmd {
             PaintCmd::BackgroundBlur { .. } => true,
-            PaintCmd::PushIsolatedLayer { bg_blurs, .. } => !bg_blurs.is_empty(),
+            PaintCmd::PushIsolatedLayer {
+                bg_blurs,
+                layer_blur_radius,
+                ..
+            } => !bg_blurs.is_empty() || layer_blur_radius.is_some(),
             _ => false,
         });
-        let cpu = cpu_render_at(&dl, if has_glass { 2 } else { 1 });
+        let cpu = cpu_render_at(&dl, if has_cells { 2 } else { 1 });
         let diff = max_diff(&pixels, &cpu);
         assert!(diff <= 3, "{name} differs from the CPU by {diff}");
         assert!(found.is_empty(), "{name}: {found:?}");

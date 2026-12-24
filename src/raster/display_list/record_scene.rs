@@ -10,6 +10,7 @@ use crate::ir::{
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::raster::effects::is_upright_glass;
 use crate::raster::geometry::scale_vector_path_for_node;
+use crate::raster::raster_shadow::is_exact_radius;
 use crate::raster::transforms::{compute_crop_bounds_from_world_ts, subtree_has_unbounded_ink};
 use crate::raster::{
     fill_rule_from_str, is_active_sibling_mask, resolve_fill_rule, resolve_occurrence_box,
@@ -28,6 +29,7 @@ use super::{
     RoundedOutline, inset_fill_path_for_opaque_inside_stroke,
 };
 
+mod blurred_group;
 mod child_boxes;
 mod clip_reach;
 mod closed_form;
@@ -37,6 +39,7 @@ mod shadows;
 mod underlay;
 mod undrawn;
 
+use blurred_group::BlurredGroup;
 use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
@@ -525,7 +528,9 @@ fn record_composited_node(
             ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
             return Ok(());
         }
-        report_gaussian(ctx, node, effect)?;
+        if node.blend_mode != BlendMode::PassThrough && !is_exact_radius(radius) {
+            report_gaussian(ctx, node, effect)?;
+        }
     }
 
     if !has_layer_compositing && !isolates_node(occ) {
@@ -537,9 +542,27 @@ fn record_composited_node(
         let mut on_page = frame;
         on_page.world_ts = ctx.to_page_space(frame.world_ts);
         let roi_scene_bounds = pass_through_roi_bounds(ctx.doc, ctx.resolved, occ, on_page);
+        if let Some((effect, radius)) = layer_blur {
+            let layer = BlurredGroup {
+                opacity,
+                radius,
+                bg_blurs,
+                page_bounds: roi_scene_bounds,
+                page_shift: [
+                    on_page.world_ts.m02 - frame.world_ts.m02,
+                    on_page.world_ts.m12 - frame.world_ts.m12,
+                ],
+            };
+            let start = layer.open(ctx)?;
+            record_node_content(ctx, occ, frame, shape)?;
+            if !layer.close(ctx, start)? || !is_exact_radius(radius) {
+                report_gaussian(ctx, node, effect)?;
+            }
+            return Ok(());
+        }
         let open = PaintCmd::PushPassThroughLayer {
             opacity,
-            layer_blur_radius,
+            layer_blur_radius: None,
             max_bg_blur_radius: visible_background_blurs(node)
                 .map(|(_, radius)| radius)
                 .fold(0.0, f32::max),

@@ -1,4 +1,4 @@
-// A background blur: the passes of raster/exact/lattice/canvas.rs over the cells of a glass, one pass of Figma in each sample, and the draw that shows them.
+// Background and layer blurs: the passes of raster/exact/lattice/canvas.rs over the cells, one pass of Figma in each sample, and the draws that show them.
 
 struct BlurUniform {
     cells: vec2<u32>,
@@ -139,12 +139,8 @@ fn blurred_at(at: vec2<u32>, s: u32) -> vec4<u32> {
     return to_bytes(textureLoad(blurred, vec2<i32>(at), s));
 }
 
-@fragment
-fn fs_glass(
-    @builtin(position) pos: vec4<f32>,
-    @builtin(sample_index) s: u32,
-) -> @location(0) vec4<f32> {
-    let texel = vec2<i32>(floor(pos.xy)) + u.origin;
+// What sample `s` of a root texel interpolates between its cells, in parts of a byte.
+fn interpolated(texel: vec2<i32>, s: u32) -> vec4<u32> {
     let at = vec2<u32>(texel - u.first);
     let x = steps[at.x];
     let y = steps[u.columns + at.y];
@@ -155,7 +151,31 @@ fn fs_glass(
         + blurred_at(cell + vec2<u32>(1u, 0u), s) * right;
     let bottom = blurred_at(cell + vec2<u32>(0u, 1u), s) * (SHARE_ONE - right)
         + blurred_at(cell + vec2<u32>(1u, 1u), s) * right;
-    let sum = top * (SHARE_ONE - below) + bottom * below;
+    return top * (SHARE_ONE - below) + bottom * below;
+}
+
+// A blurred layer, drawn into its empty frame.
+@fragment
+fn fs_layer(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let texel = vec2<i32>(floor(pos.xy)) + u.origin;
+    let sum = interpolated(texel, s);
+    if sum.a == 0u {
+        discard;
+    }
+    let color = unfused(vec4<f32>(sum) * PART_TO_UNIT);
+    return target_color(store(dithered(color, noise_at(noise_tile, texel))));
+}
+
+@fragment
+fn fs_glass(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let texel = vec2<i32>(floor(pos.xy)) + u.origin;
+    let sum = interpolated(texel, s);
     if sum.a == 0u {
         discard;
     }

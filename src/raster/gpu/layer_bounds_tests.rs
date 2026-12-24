@@ -196,7 +196,15 @@ mod pass {
 
     fn derive_at(dl: &DisplayList, viewport: Transform2D, eff_scale: f32) -> LayerBounds {
         let budget = RequestMemoryBudget::new(MIB);
-        LayerBounds::derive(dl, viewport, eff_scale, [200, 160], &budget).unwrap()
+        LayerBounds::derive(
+            dl,
+            0..dl.commands.len(),
+            viewport,
+            eff_scale,
+            [200, 160],
+            &budget,
+        )
+        .unwrap()
     }
 
     /// Bounds of a single isolated layer around `commands`.
@@ -246,7 +254,7 @@ mod pass {
 
     #[test]
     fn nested_layers_fold_into_their_parents_with_their_blur() {
-        // Radius 4 is a sigma of 2 px, which reaches 6 px, and the layer keeps 2 px more.
+        // Radius 4 reaches 13 px in cells, a sigma of 2 px reaches 6 px, and the layer keeps 2 px more.
         let dl = scene(vec![
             plain(None),
             fill(PathId(0)),
@@ -257,7 +265,7 @@ mod pass {
         ]);
         let bounds = derive_at(&dl, IDENTITY, 1.0);
         assert_near(bounds.get(2), [100.0, 50.0, 110.0, 60.0]);
-        assert_near(bounds.get(0), [10.0, 10.0, 118.0, 68.0]);
+        assert_near(bounds.get(0), [10.0, 10.0, 125.0, 75.0]);
         assert_eq!(bounds.get(1), None);
 
         let blurred = vec![
@@ -395,7 +403,9 @@ mod pass {
     fn the_table_stays_charged_until_it_is_dropped() {
         let dl = scene(vec![plain(None), fill(PathId(0)), POP]);
         let budget = RequestMemoryBudget::new(MIB);
-        let derive = |budget| LayerBounds::derive(&dl, IDENTITY, 1.0, [200, 160], budget);
+        let derive = |budget| {
+            LayerBounds::derive(&dl, 0..dl.commands.len(), IDENTITY, 1.0, [200, 160], budget)
+        };
         let bounds = derive(&budget).unwrap();
         let held = budget.current_bytes();
         assert!(held > 0 && held < budget.peak_bytes());
@@ -762,8 +772,15 @@ fn derived_bounds_change_no_pixel_of_a_full_canvas_layer() {
             }
 
             let budget = RequestMemoryBudget::new(MIB);
-            let bounds =
-                LayerBounds::derive(&derived, viewport_ts, PLAIN_SCALE, SIZE, &budget).unwrap();
+            let bounds = LayerBounds::derive(
+                &derived,
+                0..derived.commands.len(),
+                viewport_ts,
+                PLAIN_SCALE,
+                SIZE,
+                &budget,
+            )
+            .unwrap();
             let [x0, y0, x1, y1] = bounds.get(0).unwrap();
             let area = (x1 - x0) * (y1 - y0);
             assert!(area < 80.0 * 60.0 * 0.6, "{name} is not cropped: {area}");

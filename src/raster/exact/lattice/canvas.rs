@@ -5,6 +5,8 @@ use std::ops::Range;
 use super::{Lattice, PART_TO_UNIT, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, TilePart};
 use crate::raster::exact::store::{STORE_LEVELS, store_level};
 
+/// Beyond this no canvas has a texel.
+const FARTHEST: f64 = 1e9;
 /// Vertices lie on this grid of a cell.
 const VERTEX_PARTS: f64 = 256.0;
 /// More than what single floats round away, so that whole levels stay whole on every backend.
@@ -62,7 +64,8 @@ impl CanvasAxis {
                 let sample = |sample: i64| {
                     let middle = sample as f64 + 0.5;
                     let at = middle * VERTEX_PARTS;
-                    let mut texel = ((middle - shift) / scale).floor() as i32;
+                    let texel = ((middle - shift) / scale).floor();
+                    let mut texel = texel.clamp(-FARTHEST, FARTHEST) as i32;
                     // What the canvas shows was drawn with vertices on the same grid.
                     if snapped(f64::from(texel) + 1.0) <= at {
                         texel += 1;
@@ -115,6 +118,12 @@ impl CanvasAxis {
             }
         }
         found
+    }
+
+    /// Of a finished layer, beside whose texels there is nothing.
+    pub fn of_layer(lattice: Lattice, axis: usize, seen: Range<i32>) -> Self {
+        let everywhere = [f64::NEG_INFINITY, f64::INFINITY];
+        Self::new(lattice, axis, seen, everywhere, i32::MIN..i32::MAX)
     }
 
     /// The weights of the pass across, stored like the cells that it blurs.

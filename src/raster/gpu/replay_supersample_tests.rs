@@ -171,6 +171,21 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
     let identity = Transform2D::identity();
     let canvas = |scale| Canvas::of(&target([1.0, 0.0, 0.0], scale, SIZE), 2);
     let next = |dl: &DisplayList, scale| DoubleExact.after_limit(TEXELS, dl, &canvas(scale));
+    let spread_shadow = |radius| {
+        list_of(vec![PaintCmd::DropShadow {
+            source: EffectSource::Path {
+                path: PathId(0),
+                fill_rule: PathFillRule::NonZero,
+                transform: identity,
+            },
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            offset: [0.0; 2],
+            radius,
+            spread: 1.0,
+            show_behind_node: true,
+            blend_mode: BlendMode::Normal,
+        }])
+    };
     let layer_blur = |radius| {
         list_of(vec![PaintCmd::PushIsolatedLayer {
             opacity: 1.0,
@@ -180,8 +195,9 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
             bounds_hint: None,
         }])
     };
+    assert_eq!(next(&layer_blur(100.0), 1.0), Single, "from the lattice");
     // At scale 1 the radius is the sigma of the 2x frame.
-    let (large, small) = (layer_blur(24.5), layer_blur(24.0));
+    let (large, small) = (spread_shadow(24.5), spread_shadow(24.0));
     assert_eq!(next(&large, 1.0), DoublePyramid);
     let last = DoublePyramid.after_limit(TEXELS, &large, &canvas(1.0));
     assert_eq!(last, Single);
@@ -583,20 +599,25 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
     rig.budget = RequestMemoryBudget::new(32 * MIB);
     // The last blur is approximated, and the clips exceed the texel cap, only at the double size.
     let dl = list(|b| {
-        let square = Rect::from_xywh(10.0, 10.0, 80.0, 60.0).unwrap();
+        let square = Rect::from_xywh(10.0, 10.0, 980.0, 680.0).unwrap();
         let square = PathBuilder::from_rect(square);
         let path = b.push_tiny_skia_path(&square).unwrap();
         for _ in 0..BLURS {
-            b.push_cmd(PaintCmd::PushIsolatedLayer {
-                opacity: 1.0,
+            let shadow = PaintCmd::DropShadow {
+                source: EffectSource::Path {
+                    path,
+                    fill_rule: PathFillRule::NonZero,
+                    transform: Transform2D::identity(),
+                },
+                color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                offset: [0.0; 2],
+                radius: 30.0,
+                // Keeps it from the lattice.
+                spread: 1.0,
+                show_behind_node: true,
                 blend_mode: BlendMode::Normal,
-                layer_blur_radius: Some(30.0),
-                bg_blurs: Vec::new(),
-                bounds_hint: Some([0.0, 0.0, 1000.0, 700.0]),
-            })
-            .unwrap();
-            b.push_cmd(fill(path)).unwrap();
-            b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            };
+            b.push_cmd(shadow).unwrap();
         }
         // The page crosses each ellipse, so every clip is marked over the whole target.
         let page = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0).unwrap();

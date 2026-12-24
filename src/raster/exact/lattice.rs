@@ -9,9 +9,11 @@ use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use silhouette::RowScan;
 
 mod canvas;
+mod picture;
 mod silhouette;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep};
+pub use picture::{HALVES_ONE, PictureAxis, PicturePart};
 pub use silhouette::Silhouette;
 
 const TILE_TEXELS: i64 = 512;

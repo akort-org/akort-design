@@ -1,5 +1,7 @@
 //! One forward walk over a display list: its layers, and the effects that read or compute texels beside those they show, as boxes on the whole canvas.
 
+use std::ops::Range;
+
 use super::super::device::PoolTextureFormat;
 use super::super::layer_bounds::LayerBounds;
 use super::super::pipelines::MSAA_SAMPLES;
@@ -10,7 +12,7 @@ use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
-use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
 fn drawn_bytes() -> u64 {
@@ -239,15 +241,27 @@ impl Frames {
         canvas: &Canvas,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
+        Self::derive_for(dl, 0..dl.commands.len(), canvas, budget)
+    }
+
+    /// What `commands`, which must be balanced, open on `canvas`.
+    pub(in crate::raster::gpu) fn derive_for(
+        dl: &DisplayList,
+        commands: Range<usize>,
+        canvas: &Canvas,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
         let bounds = LayerBounds::derive(
             dl,
+            commands.clone(),
             canvas.viewport_ts,
             canvas.eff_scale,
             canvas.size,
             budget,
         )?;
-        let layers = dl.commands.iter().filter(|cmd| opens_layer(cmd)).count();
-        let steps: usize = dl.commands.iter().map(most_steps).sum();
+        let walked = &dl.commands[commands.clone()];
+        let layers = walked.iter().filter(|cmd| opens_layer(cmd)).count();
+        let steps: usize = walked.iter().map(most_steps).sum();
         let bytes = layers * size_of::<Layer>() + steps * size_of::<(usize, Step)>();
         let reservation = budget.try_reserve(bytes)?;
         let mut found = Self {
@@ -259,7 +273,7 @@ impl Frames {
             _reservation: reservation,
         };
         let mut open = vec![OpenFrame::over(found.canvas)];
-        let nests = dl.commands.iter().enumerate();
+        let nests = commands.zip(walked);
         let nests = nests
             .map(|command| found.step(dl, canvas, &mut open, command))
             .all(|step| step.is_some());
@@ -311,11 +325,11 @@ impl Frames {
                 blend_mode,
                 ..
             } => {
-                let radius = layer_blur_radius.unwrap_or(0.0);
-                blur = canvas.blur(radius);
+                // It is drawn from pictures of its own, so its frame holds only what shows.
+                let reach = layer_blur_px(layer_blur_radius.unwrap_or(0.0), canvas.eff_scale);
                 let region = if bg_blurs.is_empty() {
                     let hint = bounds_hint.or_else(|| self.bounds.get(command));
-                    let pad = 2 + sigma_reach(radius);
+                    let pad = 2 + reach;
                     hint.map_or(whole, |hint| canvas.touched(identity, hint, pad))
                 } else {
                     below = Below::SameFrame;

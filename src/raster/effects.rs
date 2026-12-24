@@ -80,6 +80,17 @@ pub(super) fn lattice_blur_px(radius: f32, eff_scale: f32) -> f64 {
     tent_reach_px(radius, eff_scale) * (1.0 + 3.0 / 32.0) + 8.0
 }
 
+/// How far a layer blur reaches in whole canvas texels, or 0 for one that changes nothing.
+pub(super) fn layer_blur_px(radius: f32, eff_scale: f32) -> u32 {
+    const LEAST_SIGMA: f32 = 0.05;
+    if clamp_effect_sigma(radius, eff_scale) <= LEAST_SIGMA {
+        return 0;
+    }
+    lattice_blur_px(radius, eff_scale)
+        .ceil()
+        .min(f64::from(1 << 24)) as u32
+}
+
 /// `rect` and `radius` of an `EffectSource::RoundRect`, which hold the spread already.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RoundRectCaster {

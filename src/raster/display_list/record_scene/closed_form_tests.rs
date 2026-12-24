@@ -92,6 +92,17 @@ fn forms(list: &DisplayList) -> Vec<Option<([f32; 4], f32)>> {
     sources(list).into_iter().map(form).collect()
 }
 
+/// The radii of the isolated layers that are blurred.
+fn layer_blurs(list: &DisplayList) -> Vec<f32> {
+    let radius = |cmd: &PaintCmd| match cmd {
+        PaintCmd::PushIsolatedLayer {
+            layer_blur_radius, ..
+        } => *layer_blur_radius,
+        _ => None,
+    };
+    list.commands.iter().filter_map(radius).collect()
+}
+
 fn gaussians(list: &DisplayList) -> usize {
     let mut found = list.diagnostics.iter().filter(|d| d.code == GAUSSIAN);
     assert!(found.all(|d| d.node_id.as_deref() == Some("root")));
@@ -399,7 +410,8 @@ fn smooth_corners_do_not_unless_they_have_no_room() {
     assert_raster(vec![root.clone()], SPREAD);
     root.effects = vec![effect(EffectKind::LayerBlur { radius: 6.0 })];
     let list = record(vec![root.clone()]);
-    assert_eq!((forms(&list).len(), gaussians(&list)), (0, 1));
+    assert_eq!((forms(&list).len(), gaussians(&list)), (0, 0));
+    assert_eq!(layer_blurs(&list), [6.0]);
 
     // Arcs that fill the short side and square corners are drawn as without smoothing.
     root.effects = shadowed(NodeKind::Rectangle, &[]).effects;
@@ -559,19 +571,17 @@ fn a_blurred_circle_is_recorded_as_a_shadow_but_no_other_ellipse() {
         end_angle: 3.0,
         inner_radius: 0.0,
     });
-    assert_eq!(gaussians(&record(vec![circle])), 1);
+    assert_eq!(layer_blurs(&record(vec![circle])), [6.0]);
 }
 
 #[test]
-fn other_layer_blurs_stay_on_the_raster_path() {
+fn other_layer_blurs_are_drawn_as_pictures_unless_they_blend_with_what_lies_below() {
     let mut two_fills = blurred();
     two_fills.fills.push(solid(0.5));
     let mut image_fill = blurred();
     image_fill.fills = vec![image()];
     let mut gradient_fill = blurred();
     gradient_fill.fills = vec![gradient(2)];
-    let mut multiplied = blurred();
-    multiplied.fills[0].blend_mode = BlendMode::Multiply;
     let mut stroked = blurred();
     stroked.strokes = vec![stroke(StrokeAlign::Inside)];
     let mut ellipse = blurred();
@@ -583,13 +593,23 @@ fn other_layer_blurs_stay_on_the_raster_path() {
         two_fills,
         image_fill,
         gradient_fill,
-        multiplied,
         stroked,
         ellipse,
         with_child,
     ];
     for root in others {
         let list = record(vec![root, child([1.0, 1.0, 5.0, 5.0])]);
+        assert_eq!((layer_blurs(&list), gaussians(&list)), (vec![6.0], 0));
+    }
+
+    let mut multiplied = blurred();
+    multiplied.fills[0].blend_mode = BlendMode::Multiply;
+    let mut group = blurred();
+    (group.kind, group.children) = (NodeKind::Group, vec![NodeId::new("a")]);
+    let mut blending = child([1.0, 1.0, 5.0, 5.0]);
+    blending.blend_mode = BlendMode::Multiply;
+    for nodes in [vec![multiplied], vec![group, blending]] {
+        let list = record(nodes);
         assert!(matches!(
             list.commands[1],
             PaintCmd::PushPassThroughLayer {
@@ -637,7 +657,8 @@ fn every_gaussian_is_reported_once_per_effect() {
         visible: false,
         ..inner_shadow(SMALL_BLUR, 0.0)
     });
-    assert_eq!(gaussians(&record(vec![root])), 4);
+    let list = record(vec![root]);
+    assert_eq!((gaussians(&list), layer_blurs(&list)), (3, vec![5.0]));
 
     let mut glass = shadowed(NodeKind::Rectangle, &[]);
     let background = effect(EffectKind::BackgroundBlur { radius: 5.0 });

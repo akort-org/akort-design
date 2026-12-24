@@ -1,6 +1,7 @@
 //! Scene bounds of everything that a mask group or an isolated layer without a `bounds_hint` touches, to which its frame may be cropped.
 
 use std::f64::consts::SQRT_2;
+use std::ops::Range;
 
 use super::replay_effects::blur_reach;
 use crate::error::DesignResult;
@@ -10,7 +11,7 @@ use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
     PathVerb, StrokeSpec,
 };
-use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64, tent_reach_px};
+use crate::raster::effects::{clamp_effect_sigma, layer_blur_px, scaled_effect_i64, tent_reach_px};
 use crate::raster::raster_shadow::lattice_reach_px;
 
 /// Eight f32 rounding errors, relative to the largest term of a mapped coordinate.
@@ -176,15 +177,16 @@ pub(super) struct LayerBounds {
 }
 
 impl LayerBounds {
-    /// Takes the values of one replay attempt; offsets of effects are in its target pixels.
+    /// For the layers that `commands` open; takes the values of one replay attempt; offsets of effects are in its target pixels.
     pub(super) fn derive(
         dl: &DisplayList,
+        commands: Range<usize>,
         viewport_ts: Transform2D,
         eff_scale: f32,
         target_size: [u32; 2],
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
-        let (layers, depth) = measure(&dl.commands);
+        let (layers, depth) = measure(&dl.commands[commands.clone()]);
         let scene = Scene::new(dl, viewport_ts, eff_scale, target_size).filter(|_| layers > 0);
         let Some(mut scene) = scene else {
             return Ok(Self {
@@ -196,7 +198,7 @@ impl LayerBounds {
         let stack_bytes = depth.saturating_mul(size_of::<OpenLayer>());
         let mut reservation = budget.try_reserve(table_bytes.saturating_add(stack_bytes))?;
         let (mut entries, mut stack) = (Vec::with_capacity(layers), Vec::with_capacity(depth));
-        if scene.walk(&mut entries, &mut stack).is_none() {
+        if scene.walk(commands, &mut entries, &mut stack).is_none() {
             // Only a full replay reports what is malformed, so none of its layers may be skipped or cropped.
             entries.clear();
         }
@@ -285,9 +287,14 @@ impl<'d> Scene<'d> {
     }
 
     /// Fills `entries` in command order; `None` when layers and clips do not nest.
-    fn walk(&mut self, entries: &mut Vec<Entry>, stack: &mut Vec<OpenLayer>) -> Option<()> {
+    fn walk(
+        &mut self,
+        commands: Range<usize>,
+        entries: &mut Vec<Entry>,
+        stack: &mut Vec<OpenLayer>,
+    ) -> Option<()> {
         let dl = self.dl;
-        for (command, cmd) in dl.commands.iter().enumerate() {
+        for (command, cmd) in commands.clone().zip(&dl.commands[commands]) {
             let touched = match cmd {
                 // The GPU replay never culls by `cull_bounds`.
                 PaintCmd::BeginSubtree { .. } | PaintCmd::EndSubtree => continue,
@@ -310,8 +317,8 @@ impl<'d> Scene<'d> {
                     ..
                 } => {
                     let mut layer = open_layer(entries, command, LayerKind::Isolated);
-                    let radius = layer_blur_radius.unwrap_or(0.0);
-                    layer.blur = self.blur_pad(radius);
+                    let reach = layer_blur_px(layer_blur_radius.unwrap_or(0.0), self.eff_scale);
+                    layer.blur = self.px(f64::from(reach) + REGION_PAD_PX);
                     for spec in bg_blurs {
                         layer.outside = layer.outside.union(self.background_blur(spec));
                     }

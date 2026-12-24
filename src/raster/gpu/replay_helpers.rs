@@ -55,6 +55,15 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
         .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
 }
 
+/// Whether a command brings a background blur.
+pub(super) fn blurs_canvas(cmd: &PaintCmd) -> bool {
+    match cmd {
+        PaintCmd::BackgroundBlur { .. } => true,
+        PaintCmd::PushIsolatedLayer { bg_blurs, .. } => !bg_blurs.is_empty(),
+        _ => false,
+    }
+}
+
 /// Index just past the pop that matches the layer push at `push_idx`.
 pub(super) fn index_after_layer(dl: &DisplayList, push_idx: usize) -> DesignResult<usize> {
     // Which of the three kinds of layers a command opens or closes.

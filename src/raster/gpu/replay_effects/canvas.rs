@@ -84,7 +84,7 @@ pub(super) fn canvas_behind(
     whole: Region,
     turned: Option<FlattenedPath>,
 ) -> DesignResult<Canvas> {
-    let underlay = dl.underlay.as_deref();
+    let (underlay, page) = layers.page(dl);
     let ground = match underlay {
         Some(underlay) => match flat_bytes(session, underlay, whole)? {
             Some(bytes) => Ground::Flat(bytes),
@@ -99,7 +99,6 @@ pub(super) fn canvas_behind(
     let Ground::Samples(samples) = canvas else {
         return Err(internal("a background blur outside of every frame"));
     };
-    let page = CanvasPage::of(underlay);
     if page == CanvasPage::Opaque {
         let cuts = clip_samples(session, draw, dl, &samples, region, turned)?;
         return Ok(Canvas {

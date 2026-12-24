@@ -697,14 +697,7 @@ fn approximated_blurs_have_the_same_bytes_in_slices() {
     };
     type Blurred = fn(&Shapes, Transform2D) -> Vec<PaintCmd>;
     let any: &[[u32; 2]] = &[[1, 2], [2, 1], [2, 3]];
-    let blurred: [(&str, Blurred); 3] = [
-        ("layer", |s, all| {
-            vec![
-                isolated(0.9, BlendMode::Normal, Some(200.0)),
-                paint(s.bars, all, solid(INK)),
-                POP,
-            ]
-        }),
+    let blurred: [(&str, Blurred); 2] = [
         ("drop shadow", |s, all| {
             vec![drop_shadow(outline(s.letter, all), 200.0, 6.0, true)]
         }),
@@ -718,11 +711,8 @@ fn approximated_blurs_have_the_same_bytes_in_slices() {
             let shapes = shapes(b, turn);
             page(b, false);
             for _ in 0..2 {
-                let layer = isolated(0.3, BlendMode::Normal, Some(90.0));
-                let ink = paint(shapes.square, everything, solid(INK));
-                for cmd in [layer, ink, POP] {
-                    b.push_cmd(cmd).unwrap();
-                }
+                let source = outline(shapes.square, everything);
+                b.push_cmd(drop_shadow(source, 90.0, 6.0, true)).unwrap();
             }
             for cmd in commands(&shapes, everything) {
                 b.push_cmd(cmd).unwrap();

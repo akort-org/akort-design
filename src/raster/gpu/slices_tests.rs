@@ -340,10 +340,10 @@ fn only_what_effects_read_of_the_canvas_widens_a_root() {
         root(vec![pass_through(Some(100.0)), POP_THROUGH]),
         large + EDGE
     );
-    // Inside a layer, too, and then by as much as the layer itself reads on top.
+    // Inside a layer, too, which is drawn from pictures of its own if it is blurred.
     assert_eq!(root(vec![plain_or_full(None), glass(10.0), POP]), first);
     let within = vec![plain_or_full(Some(4.0)), glass(10.0), POP];
-    assert_eq!(root(within), 12 + EDGE + first);
+    assert_eq!(root(within), first);
     // A blur ends with its box, which begins at row 400 with a texel of slack.
     assert_eq!(root(vec![glass(100.0); 9]), 1024 - 399);
 }
@@ -393,8 +393,12 @@ fn a_layer_keeps_what_its_window_needs_and_is_skipped_where_another_shows_it() {
     );
     let cutter = Cutter::new(&dl, &canvas);
     let near = cutter.needs(rows(1024, 1200));
-    let kept = rows(1024 - 30 - EDGE, 1200 + 30 + EDGE);
-    assert_eq!(near.at(0), Some(Need::Layer(kept)));
+    let shown = Need::Layer(rows(1024, 1200));
+    assert_eq!(
+        near.at(0),
+        Some(shown),
+        "the blur draws all it reads itself"
+    );
     assert_eq!(near.at(2), Some(Need::Below(rows(1024, 1200))));
     let far = cutter.needs(rows(2048, 4000));
     assert_eq!(far.at(0), Some(Need::Skip));
@@ -592,20 +596,14 @@ fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() 
 #[test]
 fn large_blurs_are_chosen_in_order_by_their_work_in_all_slices() {
     let canvas = canvas([500, 1000]);
-    let large = || {
-        layer(
-            BlendMode::Normal,
-            Some(30.0),
-            Some([0.0, 0.0, 500.0, 1000.0]),
-        )
-    };
     let mut cast = shadow(OUTLINE, BlendMode::Normal);
     if let PaintCmd::DropShadow { radius, .. } = &mut cast {
         *radius = 30.0;
     }
-    // A layer over the whole canvas, a shadow around a small box, a blur that is always exact and a second layer.
-    let commands = vec![large(), POP, cast, glass(24.0), large(), POP];
-    let cutter = Cutter::new(&scene([200.0, 100.0, 40.0, 40.0], commands), &canvas);
+    // A shadow across the cut, blurs that are always exact and the same shadow again.
+    let blurs = vec![glass(24.0), blurred(30.0), POP];
+    let commands = [vec![cast.clone()], blurs, vec![cast]].concat();
+    let cutter = Cutter::new(&scene([200.0, 480.0, 40.0, 40.0], commands), &canvas);
     let limits = SliceLimits {
         max_texture_side: 8192,
         bytes: u64::MAX,
@@ -614,23 +612,23 @@ fn large_blurs_are_chosen_in_order_by_their_work_in_all_slices() {
     let (one, halves) = (grid([1, 1]), grid([1, 2]));
     assert_eq!([one.slices.len(), halves.slices.len()], [1, 2]);
     let taps = 2 * 90 + 1;
-    let whole = 2 * 1000 * 2000 * taps;
-    // The rows that both slices read for the sums across are blurred twice; a glass between the layers widens neither.
-    let reach = 90 + 64 + 16 + u64::from(EDGE);
-    let both = whole + 2 * 1000 * reach * taps;
     // The box grows by the blur, the offset and the spread, each rounded up, and by one for its own rounding.
     let side = 80 + 2 * (90 + 21 + 7 + 1);
-    let small = 2 * side * side * taps;
-    assert_eq!(one.large_blurs, [(1, whole), (2, small), (5, whole)]);
-    assert_eq!(halves.large_blurs, [(1, both), (2, small), (5, both)]);
+    let whole = 2 * side * side * taps;
+    assert_eq!(one.large_blurs, [(0, whole), (4, whole)]);
+    // The rows that both slices read for the sums across are blurred twice.
+    let [(0, both), (4, again)] = halves.large_blurs[..] else {
+        panic!("{:?}", halves.large_blurs);
+    };
+    // The glass behind the first one reads more of what it shows.
+    assert!(whole < again && again < both && both < 2 * whole, "{both}");
     for (plan, usable, expected) in [
-        (&one, whole + small, &[5][..]),
-        (&one, 2 * whole + small, &[]),
-        (&halves, whole, &[1, 5]),
-        (&halves, both + small, &[5]),
-        (&halves, small, &[1, 5]),
-        (&halves, small - 1, &[1, 2, 5]),
-        (&halves, 2 * both + small, &[]),
+        (&one, whole, &[4][..]),
+        (&one, 2 * whole, &[]),
+        (&halves, whole, &[0, 4]),
+        (&halves, both, &[4]),
+        (&halves, both + again - 1, &[4]),
+        (&halves, both + again, &[]),
     ] {
         assert_eq!(plan.pyramids(usable), expected, "{usable}");
     }

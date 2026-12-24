@@ -10,14 +10,15 @@ mod glass;
 mod lattice;
 mod layers;
 mod passes;
+mod picture;
 mod shadows;
 mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
+use blur::add_blurred_delta;
 pub use blur::run_exact_or_pyramid_blur;
 pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
-use blur::{add_blurred_delta, blur_seen};
 pub(super) use canvas::CanvasPipelines;
 use composite::overwrite_region;
 pub(super) use glass::GlassPipelines;
@@ -28,6 +29,8 @@ pub(super) use layers::LayerPipelines;
 use layers::{LayerBlend, LayerPixels, draw_layer, extract_mask, seed_frame};
 pub(super) use passes::Region;
 use passes::{copy_region, layer_region, needed_region, view_of};
+pub(super) use picture::PicturePipelines;
+pub use picture::draw_blurred_layer;
 pub use shadows::{draw_drop_shadow, draw_inner_shadow};
 pub(super) use tent::TentPipelines;
 
@@ -37,7 +40,7 @@ use super::replay_state::{FrameArea, GpuReplaySession, TargetFrame, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
-use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::effects::{CanvasPage, clamp_effect_sigma, layer_blur_px};
 
 /// Pixels that the frame of a mask group keeps around its source and content.
 pub(super) const MASK_GROUP_PAD: u32 = 2;
@@ -49,7 +52,6 @@ enum Layer {
     Isolated {
         opacity: f32,
         blend_mode: BlendMode,
-        sigma: f32,
         bg_blurs: Vec<BgBlurSpec>,
     },
     PassThrough {
@@ -75,29 +77,41 @@ enum Layer {
 pub struct LayerStack {
     /// Open frames below these layers, the root frame of the display list included.
     below: usize,
+    /// Whether all of it is the content of a layer blur.
+    is_blurred: bool,
     open: Vec<Layer>,
 }
 
 impl LayerStack {
-    /// For a list that is replayed into the last of `frames` open frames.
-    pub fn above(frames: usize) -> Self {
+    /// For commands that are replayed into the last of `frames` open frames, which holds a layer that `is_blurred` or their root.
+    pub fn above(frames: usize, is_blurred: bool) -> Self {
         Self {
             below: frames,
+            is_blurred,
             open: Vec::new(),
         }
     }
 
     /// Whether what is drawn now goes through a layer that does more to it than to hold it.
     pub(super) fn alters(&self) -> bool {
-        !self.open.iter().all(|layer| match layer {
+        let is_plain = self.open.iter().all(|layer| match layer {
             Layer::Isolated {
                 opacity,
                 blend_mode: BlendMode::Normal,
-                sigma,
                 bg_blurs,
-            } => *opacity >= 1.0 && *sigma <= MIN_SIGMA && bg_blurs.is_empty(),
+            } => *opacity >= 1.0 && bg_blurs.is_empty(),
             _ => false,
-        })
+        });
+        self.is_blurred || !is_plain
+    }
+
+    /// The page behind the list; the content of a blurred layer sees none, and gaps in it stay.
+    fn page<'d>(&self, dl: &'d DisplayList) -> (Option<&'d DisplayList>, CanvasPage) {
+        if self.is_blurred {
+            return (None, CanvasPage::Translucent);
+        }
+        let underlay = dl.underlay.as_deref();
+        (underlay, CanvasPage::of(underlay))
     }
 
     /// Index of the root frame of the display list.
@@ -143,7 +157,8 @@ fn unbalanced(command: &str) -> DesignError {
 pub struct IsolatedLayer<'c> {
     pub opacity: f32,
     pub blend_mode: BlendMode,
-    pub layer_blur_radius: Option<f32>,
+    /// By which its content reaches further; [`draw_blurred_layer`] blurs it.
+    pub blur_radius: f32,
     pub bg_blurs: &'c [BgBlurSpec],
     pub bounds_hint: Option<[f32; 4]>,
     /// Otherwise an off-canvas layer is replayed into one pixel, for the sake of its diagnostics.
@@ -242,16 +257,15 @@ pub fn push_isolated_layer(
     layers: &mut LayerStack,
     layer: IsolatedLayer<'_>,
 ) -> DesignResult<bool> {
-    let radius = layer.layer_blur_radius.unwrap_or(0.0);
-    let sigma = clamp_effect_sigma(radius, session.eff_scale);
     let (region, whole) = if layer.bg_blurs.is_empty() {
-        let whole = match layer_region(session, layer.bounds_hint, 2 + blur_reach(sigma))? {
+        let reach = layer_blur_px(layer.blur_radius, session.eff_scale);
+        let whole = match layer_region(session, layer.bounds_hint, 2 + reach)? {
             Some(whole) => whole,
             None if layer.skip_off_canvas => return Ok(false),
             None => Region::full([1; 2]),
         };
         let region = needed_region(session, whole, layer.needed)?;
-        (region.on_blur_grid(whole, sigma), whole)
+        (region, whole)
     } else {
         // The lerp over a blurred backdrop reads layer and target texels alike, so it needs the whole frame.
         let frame = session.current_frame()?;
@@ -261,13 +275,12 @@ pub fn push_isolated_layer(
     layers.open.push(Layer::Isolated {
         opacity: layer.opacity.clamp(0.0, 1.0),
         blend_mode: layer.blend_mode,
-        sigma,
         bg_blurs: layer.bg_blurs.to_vec(),
     });
     Ok(true)
 }
 
-/// Blurs the layer, applies its background blurs to the parent and composites it there.
+/// Applies the background blurs of the layer to the parent and composites it there.
 pub fn pop_isolated_layer(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -278,25 +291,14 @@ pub fn pop_isolated_layer(
     let Layer::Isolated {
         opacity,
         blend_mode,
-        sigma,
         bg_blurs,
     } = layers.close(session, command)?
     else {
         return Err(unbalanced(command));
     };
-    let is_blurred = sigma > MIN_SIGMA;
-    let mut layer = if is_blurred {
-        pop_layer_average(session)?
-    } else {
-        pop_layer_samples(session)?
-    };
+    let layer = pop_layer_samples(session)?;
     if opacity <= 0.0 {
         return Ok(());
-    }
-    let region = layer.region;
-    if is_blurred && let Some(seen) = session.visible_area(region.min, region.max)? {
-        let seen = Region::of(seen).within(region);
-        layer.texture = blur_seen(session, layer.texture, sigma, seen, None)?;
     }
     if blend_mode == BlendMode::Normal {
         if let Some(glass) = blurred_backdrop(session, draw, layers, dl, &bg_blurs)? {

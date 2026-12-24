@@ -437,7 +437,7 @@ fn replay_rejects_the_malformed_lists_the_cpu_rejects() {
     }
 }
 
-/// The cut lies in the middle of the blurred edge of a layer whose blur can be exact only in one of the slices.
+/// The cut lies in the middle of the blurred edge of a shadow whose blur can be exact only in one of the slices.
 #[test]
 fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
     use ReplayAttempt::{DoubleExact, DoublePyramid};
@@ -456,17 +456,22 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
     let dl = list(|b| {
         let rect = PathBuilder::from_rect(Rect::from_xywh(100.0, 200.0, 100.0, 620.0).unwrap());
         let path = b.push_tiny_skia_path(&rect).unwrap();
-        let layer = PaintCmd::PushIsolatedLayer {
-            opacity: 1.0,
-            blend_mode: BlendMode::Normal,
+        let shadow = PaintCmd::DropShadow {
+            source: EffectSource::Path {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+            },
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            offset: [0.0; 2],
             // At 2x this is the sigma, which three taps on each side follow.
-            layer_blur_radius: Some(30.0),
-            bg_blurs: Vec::new(),
-            bounds_hint: Some([0.0, 0.0, 300.0, 1000.0]),
+            radius: 30.0,
+            // Keeps it from the lattice.
+            spread: 1.0,
+            show_behind_node: true,
+            blend_mode: BlendMode::Normal,
         };
-        for cmd in [layer, fill(path), PaintCmd::PopIsolatedLayer] {
-            b.push_cmd(cmd).unwrap();
-        }
+        b.push_cmd(shadow).unwrap();
     });
     let canvas = Canvas::of(&target, 2);
     let (budget, limits) = (
@@ -483,7 +488,7 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
     };
     let sliced = slicer.first(limits).unwrap().unwrap();
     assert_eq!(sliced.slices.len(), 2);
-    // The layer reaches beyond the cut, but nothing in the root does.
+    // The shadow reaches beyond the cut, but nothing in the root does.
     assert_eq!(sliced.root, [600, 1024]);
     let whole = SlicePlan::whole(canvas.size);
     let [(_, all)] = sliced.large_blurs[..] else {

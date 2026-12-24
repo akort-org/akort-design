@@ -1,5 +1,7 @@
 //! Replays a [`DisplayList`] on the GPU by dispatching every command to its lane.
 
+use std::ops::Range;
+
 use super::device::{GpuContext, PoolTextureFormat, PooledTexture, TexturePool, VRAM_LIMIT};
 use super::final_resolve::resolve_root;
 use super::images::GpuImageCache;
@@ -23,6 +25,7 @@ use crate::ir::{
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
+use crate::raster::effects::layer_blur_px;
 use crate::raster::paint::background_bytes;
 use crate::raster::push_diagnostic_dedup_into;
 use crate::traits::AssetLookup;
@@ -30,8 +33,8 @@ use crate::traits::AssetLookup;
 #[path = "replay_helpers.rs"]
 mod replay_helpers;
 
+use replay_helpers::{blurs_canvas, check_source, index_after_layer, malformed, subtree_end};
 pub(super) use replay_helpers::{boolean_expr, path_data};
-use replay_helpers::{check_source, index_after_layer, malformed, subtree_end};
 
 /// What to render: `viewport_ts` maps scene units to target pixels and `eff_scale` scales effects.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,40 +75,49 @@ pub(super) fn replay_commands(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
 ) -> DesignResult<()> {
+    let core = current_core(session)?;
+    replay_list(session, dl, 0..dl.commands.len(), core, None, false)
+}
+
+/// The canvas texels of the current frame.
+fn current_core(session: &GpuReplaySession<'_>) -> DesignResult<FrameArea> {
     let frame = session.current_frame()?;
     let (origin, size) = (frame.origin.map(i64::from), frame.size.map(i64::from));
     let on_canvas = |v: i64| v.clamp(0, u32::MAX.into()) as u32;
-    let core = FrameArea {
+    Ok(FrameArea {
         min: origin.map(on_canvas),
         max: [0, 1].map(|axis: usize| on_canvas(origin[axis] + size[axis])),
-    };
-    replay_list(session, dl, core, None)
+    })
 }
 
+/// Replays `commands`, which must be balanced, into the current frame; `is_blurred` if they are the content of a layer blur.
 fn replay_list(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
+    commands: Range<usize>,
     core: FrameArea,
     pyramids: Option<&[usize]>,
+    is_blurred: bool,
 ) -> DesignResult<()> {
     let canvas = Canvas {
         viewport_ts: session.viewport_ts,
         eff_scale: session.eff_scale,
         size: session.target_size,
     };
-    let frames = Frames::derive(dl, &canvas, session.budget)?;
+    let end = commands.end;
+    let frames = Frames::derive_for(dl, commands.clone(), &canvas, session.budget)?;
     let mut replay = ListReplay {
         needs: Needs::of(&frames, core, session.budget)?,
         frames,
-        layers: LayerStack::above(session.target_stack.len()),
+        layers: LayerStack::above(session.target_stack.len(), is_blurred),
         session,
         draw: DrawState::default(),
         dl,
         open_subtrees: Vec::new(),
         pyramids,
     };
-    let mut idx = 0_usize;
-    while let Some(cmd) = dl.commands.get(idx) {
+    let mut idx = commands.start;
+    while let Some(cmd) = dl.commands[..end].get(idx) {
         if let Some(pyramids) = replay.pyramids {
             replay.session.work.large_blurs = match pyramids.binary_search(&idx) {
                 Ok(_) => LargeBlurs::Pyramid,
@@ -251,7 +263,7 @@ impl ListReplay<'_, '_, '_> {
                 let layer = IsolatedLayer {
                     opacity: *opacity,
                     blend_mode: *blend_mode,
-                    layer_blur_radius: *layer_blur_radius,
+                    blur_radius: layer_blur_radius.unwrap_or(0.0),
                     bg_blurs,
                     bounds_hint: bounds_hint.or_else(|| self.frames.bounds.get(idx)),
                     // Like the CPU, which has no derived bounds and so reports what such layers lack.
@@ -260,6 +272,19 @@ impl ListReplay<'_, '_, '_> {
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
+                }
+                if let Some(radius) =
+                    layer_blur_radius.filter(|r| layer_blur_px(*r, session.eff_scale) > 0)
+                {
+                    let pop = index_after_layer(dl, idx)? - 1;
+                    let pyramids = self.pyramids;
+                    let content = |session: &mut GpuReplaySession<'_>| {
+                        let core = current_core(session)?;
+                        replay_list(session, dl, idx + 1..pop, core, pyramids, true)
+                    };
+                    let reads_canvas = dl.commands[idx + 1..pop].iter().any(blurs_canvas);
+                    replay_effects::draw_blurred_layer(session, radius, reads_canvas, content)?;
+                    return Ok(pop);
                 }
             }
             PaintCmd::PopIsolatedLayer => {
@@ -476,7 +501,8 @@ fn replay_slice(
     session.push_target_frame(plan.root, origin, background)?;
     let root = session.current_frame_mut()?;
     root.whole = Region::full(canvas.size).seen_from(slice.origin.map(i64::from));
-    replay_list(&mut session, dl, slice.core, pyramids)?;
+    let commands = 0..dl.commands.len();
+    replay_list(&mut session, dl, commands, slice.core, pyramids, false)?;
     let root = session.pop_target_frame()?;
     let size = plan.root.map(|side| side / factor);
     let resolved = resolve_root(&mut session, root, size, target.rounding)?;

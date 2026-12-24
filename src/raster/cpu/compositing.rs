@@ -9,7 +9,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList};
-use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::masked;
 use crate::raster::masks::{intersect_mask_in_place, mask_nonzero_bounds};
 use crate::raster::paint;
@@ -253,7 +253,8 @@ impl CpuTinySkiaBackend<'_> {
         let view = s.view();
         // The background-blur composite indexes layer and target alike, so it needs a full surface.
         let bounds = bounds_hint.filter(|_| bg_blurs.is_empty());
-        let extra_pad = 2 + layer_blur_radius.map_or(0, |r| blur_pad_px(r, self.eff_scale));
+        let extra_pad =
+            2 + layer_blur_radius.map_or(0, |r| layer_blur_px(r, self.eff_scale).into());
         let Some((roi_x, roi_y, roi_w, roi_h)) = layer_roi(view, s.size(), bounds, extra_pad)
         else {
             return Ok(false);
@@ -279,6 +280,7 @@ impl CpuTinySkiaBackend<'_> {
             kind,
             pixmap: mut layer,
             _res,
+            view,
             ..
         } = s.pop_frame("PopIsolatedLayer")?;
         let LayerKind::Isolated {
@@ -293,10 +295,7 @@ impl CpuTinySkiaBackend<'_> {
         };
 
         if let Some(radius) = layer_blur_radius {
-            let sigma = clamp_effect_sigma(radius, self.eff_scale);
-            self.run_with_eviction_retry(|budget| {
-                paint::gaussian_blur_pixmap(&mut layer, sigma, budget)
-            })?;
+            self.blur_layer(dl, &mut layer, view, radius)?;
         }
 
         let has_bg_blur = bg_blurs

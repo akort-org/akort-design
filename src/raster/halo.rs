@@ -5,7 +5,7 @@ use crate::ir::{
 };
 use crate::layout::{resolve_occurrence, resolve_root_occurrence};
 
-use super::effects::{clamp_effect_sigma, lattice_blur_px};
+use super::effects::{clamp_effect_sigma, lattice_blur_px, layer_blur_px};
 use super::is_active_sibling_mask;
 
 const MAX_HALO_WALK_DEPTH: usize = 512;
@@ -165,8 +165,9 @@ impl<'a> HaloWalker<'a> {
                     if radius.is_finite() && radius > 0.0 {
                         has_layer_blur = true;
                     }
-                    own_layer_blur_2x =
-                        own_layer_blur_2x.max(blur_reach_2x(radius, self.eff_scale));
+                    own_layer_blur_2x = own_layer_blur_2x
+                        .max(blur_reach_2x(radius, self.eff_scale))
+                        .max(layer_blur_px(radius, self.eff_scale).into());
                 }
                 EffectKind::BackgroundBlur { radius } => {
                     own_bg_blur_2x += background_blur_reach_2x(radius, self.eff_scale);

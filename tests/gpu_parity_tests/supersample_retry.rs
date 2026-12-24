@@ -4,7 +4,7 @@ use akort_design::error::DesignError;
 use akort_design::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, RgbaImage, Transform2D};
 use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
-    DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
+    DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, PathId,
 };
 use akort_design::raster::gpu::MAX_GPU_TEXEL_OPS;
 use tiny_skia::{PathBuilder, Rect};
@@ -15,45 +15,39 @@ const SIZE: [u32; 2] = [1024, 512];
 /// Blur radii at scale 1, which are also the sigmas in pixels of the 2x frame.
 const LARGE: f32 = 56.0;
 const SMALL: f32 = 24.0;
-/// Layers that each listed radius stands for, because one layer is little work beside the cap.
+/// Shadows that each listed radius stands for, because one is little work beside the cap.
 const STACK: usize = 4;
-/// Upper bound of what a layer costs per pixel besides its blur.
-const LAYER_OVERHEAD: u64 = 40;
+/// Upper bound of what a shadow costs per pixel besides its blur.
+const SHADOW_OVERHEAD: u64 = 40;
 
 const APPROXIMATED: &str = "GpuBlurApproximation";
 const RETRY: &str = "GpuSupersamplePyramidRetry";
 const FALLBACK: &str = "GpuSupersampleFallback";
 
-/// [`STACK`] full-frame layers per radius, each blurring the same white rectangle.
-fn blurred_layers(radii: &[f32]) -> DisplayList {
+/// [`STACK`] shadows of an almost full-frame white rectangle per radius, all drawn with a Gaussian.
+fn blurred_shadows(radii: &[f32]) -> DisplayList {
     let budget = RequestMemoryBudget::default();
     let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
-    let rect = Rect::from_xywh(256.0, 128.0, 512.0, 256.0).unwrap();
+    let rect = Rect::from_xywh(16.0, 16.0, 992.0, 480.0).unwrap();
     builder
         .push_tiny_skia_path(&PathBuilder::from_rect(rect))
         .unwrap();
     for &radius in radii.iter().flat_map(|radius| [radius; STACK]) {
-        for command in [
-            PaintCmd::PushIsolatedLayer {
-                opacity: 1.0,
-                blend_mode: BlendMode::Normal,
-                layer_blur_radius: Some(radius),
-                bg_blurs: Vec::new(),
-                bounds_hint: Some([0.0, 0.0, SIZE[0] as f32, SIZE[1] as f32]),
-            },
-            PaintCmd::FillPath {
+        let shadow = PaintCmd::DropShadow {
+            source: EffectSource::Path {
                 path: PathId(0),
                 fill_rule: PathFillRule::NonZero,
                 transform: Transform2D::identity(),
-                node_size: [1.0; 2],
-                paint: ResolvedPaint::Solid(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
-                blend_mode: BlendMode::Normal,
-                opacity: 1.0,
             },
-            PaintCmd::PopIsolatedLayer,
-        ] {
-            builder.push_cmd(command).unwrap();
-        }
+            color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+            offset: [0.0; 2],
+            radius,
+            // Keeps it from the lattice.
+            spread: 0.001,
+            show_behind_node: true,
+            blend_mode: BlendMode::Normal,
+        };
+        builder.push_cmd(shadow).unwrap();
     }
     builder.finish()
 }
@@ -67,11 +61,11 @@ fn exact_cost(radius: f32, factor: u32) -> u64 {
 
 fn overhead(stacks: usize, factor: u32) -> u64 {
     let pixels = u64::from(SIZE[0] * factor) * u64::from(SIZE[1] * factor);
-    LAYER_OVERHEAD * pixels * (stacks * STACK) as u64
+    SHADOW_OVERHEAD * pixels * (stacks * STACK) as u64
 }
 
 fn render(radii: &[f32]) -> (RgbaImage, Vec<CapabilityDiagnostic>) {
-    render_list(&blurred_layers(radii), SIZE, 1.0).unwrap()
+    render_list(&blurred_shadows(radii), SIZE, 1.0).unwrap()
 }
 
 fn codes(found: &[CapabilityDiagnostic]) -> Vec<&str> {
@@ -83,7 +77,7 @@ fn codes(found: &[CapabilityDiagnostic]) -> Vec<&str> {
 fn assert_shows_the_rectangle(image: &RgbaImage) {
     let alpha = |x, y| pixel_at(image, x, y)[3];
     assert!(alpha(512, 256) >= 245, "centre {}", alpha(512, 256));
-    assert!(alpha(0, 0) <= 2, "corner {}", alpha(0, 0));
+    assert!(alpha(0, 0) <= 128, "corner {}", alpha(0, 0));
 }
 
 /// Needs no GPU.
@@ -152,9 +146,9 @@ fn a_frame_without_a_smaller_attempt_fails_at_the_cap() {
     let stacks = 40;
     let radii = vec![SMALL * 2.0 / scale; stacks];
     assert!(exact_cost(SMALL * 2.0, 1) * stacks as u64 > MAX_GPU_TEXEL_OPS);
-    let failed = render_list(&blurred_layers(&radii), SIZE, scale);
+    let failed = render_list(&blurred_shadows(&radii), SIZE, scale);
     let Err(DesignError::LimitExceeded { limit, actual, max }) = failed else {
-        panic!("{stacks} stacks of blurred layers did not hit a limit");
+        panic!("{stacks} stacks of blurred shadows did not hit a limit");
     };
     assert_eq!((limit, max), ("MAX_GPU_TEXEL_OPS", MAX_GPU_TEXEL_OPS));
     assert!(actual > max, "{actual}");

@@ -6,7 +6,8 @@ use akort_design::ir::{
     NodeId, NodeKind, NodeRecord, PageMeta, PaintKind, Stroke, StrokeAlign, Transform2D,
 };
 use akort_design::raster::display_list::{
-    DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+    DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
+    ResolvedPaint,
 };
 use akort_design::raster::gpu::flatten::{
     FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
@@ -855,25 +856,29 @@ fn a_blur_over_the_cap_is_approximated_and_reported() {
         assert!(2 * 4 * pixels < RequestMemoryBudget::default().limit_bytes() as u64);
 
         let commands = vec![
-            PaintCmd::PushIsolatedLayer {
-                opacity: 1.0,
+            // Its region is almost the whole frame, and the spread keeps it from the lattice.
+            PaintCmd::DropShadow {
+                source: EffectSource::Path {
+                    path: PathId(0),
+                    fill_rule: NonZero,
+                    transform: Transform2D::identity(),
+                },
+                color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                offset: [0.0; 2],
+                radius,
+                spread: 0.001,
+                show_behind_node: true,
                 blend_mode: BlendMode::Normal,
-                layer_blur_radius: Some(radius),
-                bg_blurs: Vec::new(),
-                // Without it the layer would shrink to the blurred shape.
-                bounds_hint: Some([0.0, 0.0, SIZE[0] as f32, SIZE[1] as f32]),
             },
-            fill(0, WHITE),
-            PaintCmd::PopIsolatedLayer,
         ];
-        let dl = list(&[rect_path(&[[1024.0, 512.0, 2048.0, 1024.0]])], commands);
+        let dl = list(&[rect_path(&[[512.0, 256.0, 3500.0, 1750.0]])], commands);
         let (image, found) = render_list(&dl, SIZE, EFF_SCALE).unwrap();
         let reported = found.iter().any(|d| d.code == "GpuBlurApproximation");
         assert_eq!(reported, approximated, "sigma {sigma}: {found:?}");
 
         // The shape is over 5.3 sigma wide on each side of its centre, and an edge blurs to one half.
         let alpha = |x, y| pixel_at(&image, x, y)[3];
-        let (centre, edge, corner) = (alpha(2048, 1024), alpha(1024, 1024), alpha(0, 0));
+        let (centre, edge, corner) = (alpha(2048, 1024), alpha(512, 1024), alpha(0, 0));
         assert!(centre >= 245, "sigma {sigma}: centre {centre}");
         assert!(edge.abs_diff(127) <= 8, "sigma {sigma}: edge {edge}");
         assert!(corner <= 2, "sigma {sigma}: corner {corner}");
@@ -914,7 +919,8 @@ fn delta_blur_of_a_node_is_bit_exact_on_both_backends() {
     for (delta, expected) in DELTA_VECTORS {
         let plain = rect("veil", [8.0, 8.0, 24.0, 24.0], unit([255, 255, 255, delta]));
         let mut blurred = plain.clone();
-        // A blurred rect or circle would be recorded as a shadow in an isolated layer instead.
+        // Only what blends with the page is still blurred as the difference that it makes.
+        blurred.fills[0].blend_mode = BlendMode::Multiply;
         blurred.kind = NodeKind::Ellipse;
         blurred.height -= 1.0;
         (blurred.blend_mode, blurred.opacity) = (BlendMode::PassThrough, 0.5);

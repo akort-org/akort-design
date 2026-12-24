@@ -195,22 +195,21 @@ fn layers_follow_blend_opacity_and_blur_rules() {
     let list = record_root(vec![pass.clone()], &ResolvedView::default(), "n");
     assert_eq!(
         command_tags(&list),
-        ["begin", "pass", "bgblur", "fill", "unpass", "end"]
+        ["begin", "iso", "fill", "uniso", "end"]
     );
-    let PaintCmd::PushPassThroughLayer {
+    let PaintCmd::PushIsolatedLayer {
         opacity,
+        blend_mode,
         layer_blur_radius,
-        max_bg_blur_radius,
-        roi_scene_bounds,
+        bg_blurs,
+        bounds_hint,
     } = &list.commands[1]
     else {
-        panic!("expected pass-through layer");
+        panic!("expected a layer");
     };
-    assert_eq!(
-        (*opacity, *layer_blur_radius, *max_bg_blur_radius),
-        (0.5, Some(3.0), 6.0)
-    );
-    assert_eq!(*roi_scene_bounds, Some([-2.0, -1.0, 14.0, 15.0]));
+    assert_eq!((*opacity, *layer_blur_radius), (0.5, Some(3.0)));
+    assert_eq!((*blend_mode, bg_blurs.len()), (BlendMode::Normal, 1));
+    assert_eq!(*bounds_hint, Some([-2.0, -1.0, 14.0, 15.0]));
 
     pass.blend_mode = BlendMode::Multiply;
     let list = record_root(vec![pass], &ResolvedView::default(), "n");

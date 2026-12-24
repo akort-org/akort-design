@@ -70,20 +70,20 @@ fn wide_screen_with_large_halo_gets_twice_the_minimum_band_within_the_budget() {
         ss_w: 3840,
         scratch_h,
         band_h,
-        pad: 128,
+        pad: 144,
         multi_band: true,
     };
 
-    let min_band_bytes = 3840 * 4 * (2 * 128 + 16) * 2;
+    let min_band_bytes = 3840 * 4 * (2 * 144 + 16) * 2;
     assert!(min_band_bytes > SS_BASE_BAND_CAP_BYTES);
-    assert_eq!(plan(MAX_PEAK_REQUEST_BYTES), banded(1088, 288));
-    assert_eq!(plan(min_band_bytes * 2), banded(544, 16));
+    assert_eq!(plan(MAX_PEAK_REQUEST_BYTES), banded(1216, 320));
+    assert_eq!(plan(min_band_bytes * 2), banded(608, 16));
 
     let short_budget = min_band_bytes * 2 - 2;
     assert_eq!(
         plan(short_budget),
         SupersamplePlan::BudgetFallback {
-            available_bytes: 3840 * 4 * 543,
+            available_bytes: 3840 * 4 * 607,
             required_bytes: min_band_bytes,
         }
     );
@@ -99,16 +99,16 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
 
     assert_eq!(
         compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
-        128
+        144
     );
     match plan_banded_supersample(&doc, &resolved, None, &budget, 1280, 800, 1.0) {
         SupersamplePlan::Active {
             pad, multi_band, ..
         } => {
-            assert_eq!(pad, 128);
+            assert_eq!(pad, 144);
             assert!(multi_band);
         }
-        other => panic!("expected Active banded 2x with pad=128, got {other:?}"),
+        other => panic!("expected Active banded 2x with pad=144, got {other:?}"),
     }
 
     let mut parent = make_rect("parent-blur", vec![layer_blur(128.0)]);
@@ -118,9 +118,9 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
 
     assert_eq!(
         compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
-        256
+        288
     );
-    assert_chained_halo_plans(&doc, &resolved, 256);
+    assert_chained_halo_plans(&doc, &resolved, 288);
     assert!(matches!(
         plan_banded_supersample(&doc, &resolved, None, &budget, 128, 128, 1.0),
         SupersamplePlan::Active {
@@ -245,7 +245,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     });
     assert_eq!(
         compute_supersample_halo_pad(&rev_doc, &resolved, None, 1.0),
-        284
+        300
     );
 }
 
@@ -267,12 +267,12 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
     }
     assert_eq!(
         compute_supersample_halo_pad(&sib_lb_doc, &resolved, None, 1.0),
-        128
+        144
     );
     assert!(matches!(
         plan_banded_supersample(&sib_lb_doc, &resolved, None, &budget, 1280, 800, 1.0),
         SupersamplePlan::Active {
-            pad: 128,
+            pad: 144,
             multi_band: true,
             ..
         }
@@ -292,7 +292,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
     }
     assert_eq!(
         compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
-        284
+        300
     );
     iso_doc
         .nodes
@@ -301,7 +301,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         .blend_mode = BlendMode::Normal;
     assert_eq!(
         compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
-        284
+        300
     );
 
     let multi_roots = [

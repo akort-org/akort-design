@@ -5,8 +5,8 @@ use tiny_skia::{FillRule, Mask, Path, Point, Transform};
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
-use crate::raster::effects::lattice_blur_px;
 use crate::raster::effects::tent_reach_px;
+use crate::raster::effects::{lattice_blur_px, layer_blur_px};
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::paint::crop_to_rows;
 use crate::raster::raster_shadow::lattice_reach_px;
@@ -42,7 +42,9 @@ impl VisibleRows {
                     ..
                 } => {
                     let blurs: i64 = bg_blurs.iter().map(|b| behind(b.radius)).sum();
-                    blurs + layer_blur_radius.map_or(0, pad)
+                    blurs
+                        + layer_blur_radius
+                            .map_or(0, |r| i64::from(layer_blur_px(r, eff_scale)) + 1)
                 }
                 PaintCmd::PushPassThroughLayer {
                     layer_blur_radius, ..
@@ -170,7 +172,7 @@ impl CpuTinySkiaBackend<'_> {
                 bounds_hint: Some(bounds),
                 ..
             } if bg_blurs.is_empty() => {
-                let grow = layer_blur_radius.map_or(0, |r| blur_pad_px(r, self.eff_scale)) + 2;
+                let grow = layer_blur_radius.map_or(0, |r| layer_blur_px(r, self.eff_scale)) + 2;
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {

@@ -238,13 +238,10 @@ impl ReplayAttempt {
     }
 }
 
-/// Whether some blur of `dl` can take the pyramid; pass-through layers blur a delta, which cannot.
+/// Whether some blur of `dl` can take the pyramid; layers never do.
 fn has_large_blur(dl: &DisplayList, canvas: &Canvas) -> bool {
     let large = |radius| is_large_blur(clamp_effect_sigma(radius, canvas.eff_scale));
     dl.commands.iter().any(|cmd| match cmd {
-        PaintCmd::PushIsolatedLayer {
-            layer_blur_radius, ..
-        } => layer_blur_radius.is_some_and(large),
         PaintCmd::DropShadow { .. } | PaintCmd::InnerShadow { .. } => {
             canvas.raster_shadow_radius(cmd).is_some_and(large)
         }

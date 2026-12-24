@@ -10,7 +10,7 @@ use crate::limits::MemoryReservation;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::DisplayList;
-use crate::raster::effects::{CanvasPage, clamp_effect_sigma};
+use crate::raster::effects::{CanvasPage, clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::lattice::{BlurredCanvas, CanvasAxis, Lattice};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{PASS_COUNT, dithered, over, store};
@@ -101,6 +101,27 @@ impl CpuTinySkiaBackend<'_> {
         Ok((pixels, res))
     }
 
+    /// Blurs the picture of a layer at `view`, whose texels stand in for what Figma draws of it again.
+    pub(in crate::raster::cpu) fn blur_layer(
+        &mut self,
+        dl: &DisplayList,
+        layer: &mut Pixmap,
+        view: ReplayView,
+        radius: f32,
+    ) -> DesignResult<()> {
+        if layer_blur_px(radius, self.eff_scale) == 0 {
+            return Ok(());
+        }
+        let corner = CanvasFrame::new(view, dl.crop_bounds).texel();
+        let lattice = Lattice::new(f64::from(radius) * f64::from(self.eff_scale));
+        let size = [layer.width(), layer.height()];
+        let axes = [0, 1].map(|axis: usize| {
+            let from = corner[axis];
+            CanvasAxis::of_layer(lattice, axis, from..from + size[axis] as i32)
+        });
+        self.blur_in_place(layer, (lattice, false), &axes, corner)
+    }
+
     /// Replaces the texels of `axes` by the average of the four blurred passes; `corner` is the canvas texel of the first pixel.
     fn blur_in_place(
         &mut self,
@@ -113,9 +134,19 @@ impl CpuTinySkiaBackend<'_> {
         let _cells_res = self.try_reserve_evicting(BlurredCanvas::bytes(axes))?;
         let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
         let stride = pixels.width() as usize;
+        let size = [pixels.width(), pixels.height()];
         let at = |x: i32, y: i32| (y - corner[1]) as usize * stride + (x - corner[0]) as usize;
         let data = pixels.data_mut().as_chunks_mut::<4>().0;
-        let blurred = BlurredCanvas::new(lattice, axes, is_opaque, |x, y| data[at(x, y)]);
+        let blurred = BlurredCanvas::new(lattice, axes, is_opaque, |x, y| {
+            let is_inside = |at: i32, corner: i32, side: u32| {
+                (0..i64::from(side)).contains(&(i64::from(at) - i64::from(corner)))
+            };
+            if is_inside(x, corner[0], size[0]) && is_inside(y, corner[1], size[1]) {
+                data[at(x, y)]
+            } else {
+                [0; 4]
+            }
+        });
         let [across, down] = axes;
         for (y, step) in (down.seen.start..).zip(&down.steps) {
             let row = blurred.row(step);

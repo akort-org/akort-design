@@ -1,4 +1,4 @@
-//! Background blurs: the canvas behind a glass, blurred in the cells of `exact::lattice` and shown in its outline.
+//! Background blurs: the canvas behind a glass, blurred in the cells of `exact::lattice` and shown in its outline; and the passes that layer blurs share with them.
 
 use wgpu::BindingResource::TextureView as View;
 
@@ -6,25 +6,26 @@ use super::super::device::PooledTexture;
 use super::super::flatten::FlattenedPath;
 use super::super::pack::ByteWriter;
 use super::super::pipelines::{
-    COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, covering_stencil, storage_type,
-    texture_type, uniform_type,
+    COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, covering_stencil, depth_stencil,
+    storage_type, texture_type, uniform_type,
 };
 use super::super::replay::path_data;
 use super::super::replay_draw::{DrawState, source_canvas_bounds};
-use super::super::replay_state::{GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::GLASS_WGSL;
 use super::LayerStack;
 use super::blur::{MIN_SIGMA, blur_support};
 use super::canvas::{Canvas, canvas_area, canvas_behind};
 use super::composite::draw_into_path;
 use super::passes::{
-    Region, begin_cleared_pass, bind_group, covers_cost, frame_region, upload_uniform, view_of,
+    Region, begin_cleared_pass, bind_group, covers_cost, frame_region, size_of_texture,
+    upload_uniform, view_of,
 };
 use crate::error::DesignResult;
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule};
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma, is_upright_glass};
 use crate::raster::exact::PASS_COUNT;
-use crate::raster::exact::lattice::{CanvasAxis, Lattice};
+use crate::raster::exact::lattice::{CanvasAxis, CanvasStep, Lattice, PictureAxis};
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 const UNIFORM_BYTES: usize = 32;
@@ -43,6 +44,8 @@ pub struct GlassPipelines {
     show_layout: wgpu::BindGroupLayout,
     /// Inside the stencil.
     show: ClipPair<wgpu::RenderPipeline>,
+    /// Over a whole frame without clips.
+    show_layer: wgpu::RenderPipeline,
 }
 
 impl GlassPipelines {
@@ -87,7 +90,15 @@ impl GlassPipelines {
             let target = Target::msaa(COLOR_FORMAT).depth_stencil(covering_stencil(depth_compare));
             program.pipeline(device, "glass_4x", "fs_glass", target)
         });
+        let unclipped = depth_stencil(
+            wgpu::CompareFunction::Always,
+            false,
+            wgpu::StencilState::default(),
+        );
+        let target = Target::msaa(COLOR_FORMAT).depth_stencil(unclipped);
+        let show_layer = program.pipeline(device, "blurred_layer_4x", "fs_layer", target);
         Self {
+            show_layer,
             sample: cells("glass_sample_4x", "fs_sample"),
             across: cells("glass_across_4x", "fs_across"),
             down: cells("glass_down_4x", "fs_down"),
@@ -178,7 +189,7 @@ pub fn apply_background_blur(
     if axes.iter().any(|axis| axis.read.is_empty()) {
         return Ok(());
     }
-    let region = if CanvasPage::of(dl.underlay.as_deref()) == CanvasPage::Unknown {
+    let region = if layers.page(dl).1 == CanvasPage::Unknown {
         // The holes in it are closed from around.
         let fill = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
         let wider = read.widened([i64::from(blur_support(fill)); 2]);
@@ -276,53 +287,113 @@ fn blur_cells(
             weights.try_for_each(|weight| out.write_f32(*weight as f32))
         },
     )?;
-    let shares: Vec<f64> = lattice.tent().shares().collect();
-    let kind = UploadKind::Storage;
-    let align = session.default_alignment(kind);
-    let tent = session.upload_records(kind, align, shares.len() * size_of::<f32>(), |out| {
-        let mut shares = shares.iter();
-        shares.try_for_each(|share| out.write_f32(*share as f32))
-    })?;
-
-    let size = [across, down].map(|axis| axis.samples.len() as u32);
-    let reach = shares.len() as u32 - 1;
-    let pipes = session.pipes;
+    let glass = &session.pipes.glass;
     let average = canvas.average.as_ref().map(view_of);
-    let average = average.as_ref().unwrap_or(&pipes.dummies.dummy_rgba_1x);
-    let glass = &pipes.glass;
-    let taps = u64::from(2 * reach + 1);
-    let mut source = canvas.samples.clone();
-    for (pipeline, loads) in [
-        (&glass.sample, 1),
-        (&glass.across, taps),
-        (&glass.down, taps),
-    ] {
-        session.charge(covers_cost(1, loads, size))?;
-        let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
-            let has_average = u32::from(canvas.average.is_some());
-            out.write_vec4_u32([size[0], size[1], reach, has_average])?;
-            out.write_vec4_u32([u32::from(canvas.is_opaque), 0, 0, 0])
-        })?;
-        let target = session.acquire_frame_color(size)?;
-        let from = view_of(&source);
-        let inputs = [
-            uniform.binding(),
-            samples.binding(),
-            weights.binding(),
-            tent.binding(),
-            View(&from),
-            View(average),
-        ];
-        let inputs = bind_group(session, &glass.blur_layout, &inputs);
-        let clear = wgpu::Color::TRANSPARENT;
-        let mut pass = begin_cleared_pass(&mut session.encoder, &view_of(&target), clear);
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &inputs, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        source = target;
+    CellPasses {
+        size: [across, down].map(|axis| axis.samples.len() as u32),
+        samples: Some(&samples),
+        weights: &weights,
+        average: average.as_ref(),
+        is_opaque: canvas.is_opaque,
     }
-    Ok(source)
+    .run(
+        session,
+        lattice,
+        canvas.samples.clone(),
+        &[&glass.sample, &glass.across, &glass.down],
+    )
+}
+
+/// Blurs the finished cells of pictures, all of which weigh the same.
+pub(super) fn blur_picture(
+    session: &mut GpuReplaySession<'_>,
+    lattice: Lattice,
+    cells: PooledTexture,
+) -> DesignResult<PooledTexture> {
+    let size = size_of_texture(&cells);
+    let ones = size.map(|side| vec![[1.0_f32; PASS_COUNT]; side as usize]);
+    let ones = ones.each_ref().map(Vec::as_slice);
+    let weights = upload_axes(session, ones, RECORD_BYTES, |out, ones| {
+        ones.iter().try_for_each(|one| out.write_f32(*one))
+    })?;
+    let glass = &session.pipes.glass;
+    CellPasses {
+        size,
+        samples: None,
+        weights: &weights,
+        average: None,
+        is_opaque: false,
+    }
+    .run(session, lattice, cells, &[&glass.across, &glass.down])
+}
+
+/// What the passes over the cells read beside their source.
+struct CellPasses<'c> {
+    size: [u32; 2],
+    /// For the pass that samples a canvas.
+    samples: Option<&'c UploadSlice>,
+    weights: &'c UploadSlice,
+    average: Option<&'c wgpu::TextureView>,
+    is_opaque: bool,
+}
+
+impl CellPasses<'_> {
+    fn run(
+        self,
+        session: &mut GpuReplaySession<'_>,
+        lattice: Lattice,
+        mut source: PooledTexture,
+        pipelines: &[&wgpu::RenderPipeline],
+    ) -> DesignResult<PooledTexture> {
+        let shares: Vec<f64> = lattice.tent().shares().collect();
+        let kind = UploadKind::Storage;
+        let align = session.default_alignment(kind);
+        let tent = session.upload_records(kind, align, shares.len() * size_of::<f32>(), |out| {
+            let mut shares = shares.iter();
+            shares.try_for_each(|share| out.write_f32(*share as f32))
+        })?;
+
+        let (size, reach) = (self.size, shares.len() as u32 - 1);
+        let pipes = session.pipes;
+        let average = self.average.unwrap_or(&pipes.dummies.dummy_rgba_1x);
+        let samples = match self.samples {
+            Some(samples) => samples.binding(),
+            None => pipes.dummies.dummy_storage.as_entire_binding(),
+        };
+        for pipeline in pipelines {
+            let is_sampling = std::ptr::eq(*pipeline, &pipes.glass.sample);
+            let loads = if is_sampling {
+                1
+            } else {
+                u64::from(2 * reach + 1)
+            };
+            session.charge(covers_cost(1, loads, size))?;
+            let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
+                let has_average = u32::from(self.average.is_some());
+                out.write_vec4_u32([size[0], size[1], reach, has_average])?;
+                out.write_vec4_u32([u32::from(self.is_opaque), 0, 0, 0])
+            })?;
+            let target = session.acquire_frame_color(size)?;
+            let from = view_of(&source);
+            let inputs = [
+                uniform.binding(),
+                samples.clone(),
+                self.weights.binding(),
+                tent.binding(),
+                View(&from),
+                View(average),
+            ];
+            let inputs = bind_group(session, &pipes.glass.blur_layout, &inputs);
+            let clear = wgpu::Color::TRANSPARENT;
+            let mut pass = begin_cleared_pass(&mut session.encoder, &view_of(&target), clear);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &inputs, &[]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            source = target;
+        }
+        Ok(source)
+    }
 }
 
 /// Fades the samples of `seen` inside `flat` towards the blurred cells.
@@ -334,8 +405,65 @@ pub(super) fn show(
     (cells, is_opaque): (&PooledTexture, bool),
     opacity: f32,
 ) -> DesignResult<()> {
-    let origin = session.current_frame()?.origin;
     let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
+    let (uniform, steps) = upload_show(session, seen, steps, is_opaque, opacity)?;
+    let glass = &session.pipes.glass;
+    draw_into_path(
+        session,
+        flat,
+        seen,
+        SHOW_LOADS,
+        &glass.show,
+        |session, backdrop| bind_show(session, [&uniform, &steps], cells, backdrop),
+    )
+}
+
+/// Draws blurred cells over `seen` of the current frame, which is empty and has no clips.
+pub(super) fn show_layer(
+    session: &mut GpuReplaySession<'_>,
+    seen: FrameArea,
+    axes: &[PictureAxis; 2],
+    cells: &PooledTexture,
+) -> DesignResult<()> {
+    session.charge(covers_cost(1, SHOW_LOADS, seen.size()))?;
+    let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
+    let (uniform, steps) = upload_show(session, Region::of(seen), steps, false, 1.0)?;
+    let blank = &session.pipes.dummies.dummy_msaa_4x_rgba;
+    let inputs = bind_show(session, [&uniform, &steps], cells, blank);
+    let pipes = session.pipes;
+    let pass = session.frame_pass(seen)?;
+    pass.set_pipeline(&pipes.glass.show_layer);
+    pass.set_bind_group(0, &inputs, &[]);
+    pass.draw(0..3, 0..1);
+    Ok(())
+}
+
+fn bind_show(
+    session: &GpuReplaySession<'_>,
+    [uniform, steps]: [&UploadSlice; 2],
+    cells: &PooledTexture,
+    backdrop: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let cells = view_of(cells);
+    let inputs = [
+        uniform.binding(),
+        steps.binding(),
+        View(&cells),
+        View(backdrop),
+        session.ctx.noise.binding(),
+    ];
+    bind_group(session, &session.pipes.glass.show_layout, &inputs)
+}
+
+/// The uniform and the steps of the columns and rows of `seen`, which show cells.
+fn upload_show(
+    session: &mut GpuReplaySession<'_>,
+    seen: Region,
+    steps: [&[CanvasStep]; 2],
+    is_opaque: bool,
+    opacity: f32,
+) -> DesignResult<(UploadSlice, UploadSlice)> {
+    let origin = session.current_frame()?.origin;
     let columns = steps[0].len() as u32;
     let steps = upload_axes(session, steps, STEP_BYTES, |out, step| {
         out.write_vec4_u32(step.shares)?;
@@ -352,23 +480,5 @@ pub(super) fn show(
         out.write_u32(u32::from(is_opaque))?;
         out.write_u32(0)
     })?;
-    let glass = &session.pipes.glass;
-    draw_into_path(
-        session,
-        flat,
-        seen,
-        SHOW_LOADS,
-        &glass.show,
-        |session, backdrop| {
-            let cells = view_of(cells);
-            let inputs = [
-                uniform.binding(),
-                steps.binding(),
-                View(&cells),
-                View(backdrop),
-                session.ctx.noise.binding(),
-            ];
-            bind_group(session, &glass.show_layout, &inputs)
-        },
-    )
+    Ok((uniform, steps))
 }

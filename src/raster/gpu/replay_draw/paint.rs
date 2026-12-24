@@ -157,7 +157,7 @@ pub(super) fn resolve_paint(
         push_diagnostic_dedup_into(session.diagnostics, unplaced_gradient_diagnostic());
         return Ok(None);
     };
-    paint.gradient = session.gradient_table(packed)?;
+    paint.gradient = session.gradient_table(shape, packed)?;
     paint.uniform.paint_kind = kind;
     let origin = session.current_frame()?.origin;
     paint.uniform.space = gradient.space.seen_from(origin);

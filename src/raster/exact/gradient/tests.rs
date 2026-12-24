@@ -15,7 +15,12 @@ fn color([r, g, b, a]: [f32; 4]) -> ColorRgba {
 }
 
 fn table(stops: &[(f32, [f32; 4])]) -> GradientTable {
-    GradientTable::new(stops.iter().map(|&(at, channels)| (at, color(channels)))).unwrap()
+    table_of(GradientShape::Linear, stops)
+}
+
+fn table_of(shape: GradientShape, stops: &[(f32, [f32; 4])]) -> GradientTable {
+    let stops = stops.iter().map(|&(at, channels)| (at, color(channels)));
+    GradientTable::new(shape, stops).unwrap()
 }
 
 fn position_of(t: f32) -> u32 {
@@ -103,7 +108,31 @@ fn stops_are_clamped_and_sorted_and_the_later_of_equal_positions_wins() {
 
     let vivid = table(&[(0.5, [2.0, -1.0, 0.5, 9.0])]);
     assert_eq!(vivid, table(&[(0.5, [1.0, 0.0, 0.5, 1.0])]));
-    assert!(GradientTable::new([]).is_none());
+    assert!(GradientTable::new(GradientShape::Linear, []).is_none());
+}
+
+/// The oracle's cell angular-inner: black at 0.2 and white at 0.7.
+#[test]
+fn an_angular_gradient_runs_on_around_the_circle() {
+    let (black, white) = ([0.0, 0.0, 0.0, 1.0], [1.0; 4]);
+    let stops = [(0.2, black), (0.7, white)];
+    let circle = table_of(GradientShape::Angular, &stops);
+    for (at, grey) in [
+        (0.0, 0.4),
+        (0.1, 0.2),
+        (0.45, 0.5),
+        (0.7, 1.0),
+        (0.95, 0.5),
+        (1.0, 0.4),
+    ] {
+        let found = f64::from(circle.sample(position_of(at))[0]) / 65_535.0;
+        assert!((found - grey).abs() < 1e-3, "{at}: {found} is not {grey}");
+    }
+    assert_eq!(table(&stops).sample(0), [0, 0, 0, 65_535]);
+    let whole = [(0.0, black), (0.6, white), (1.0, white)];
+    assert_eq!(table_of(GradientShape::Angular, &whole), table(&whole));
+    let one = [(0.5, white)];
+    assert_eq!(table_of(GradientShape::Angular, &one), table(&one));
 }
 
 #[test]

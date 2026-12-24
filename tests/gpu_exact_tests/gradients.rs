@@ -138,7 +138,7 @@ impl Ramp {
         let node = Affine::scale(texels) * affine(self.node);
         let space = GradientSpace::new(self.shape, node, self.size, affine(self.paint)).unwrap();
         let stops = self.stops.iter().map(|&(at, ink)| (at, unit(ink)));
-        let table = GradientTable::new(stops).unwrap();
+        let table = GradientTable::new(self.shape, stops).unwrap();
         let noise = NoiseTile::get().unwrap();
         move |at| {
             let point = at.map(|v| v as f32 / UNITS * texels as f32);
@@ -306,12 +306,8 @@ fn angular_gradients_are_within_one_step_of_the_reference() {
     };
     let ramp = Ramp {
         shape: GradientShape::Angular,
-        // Both ends have one colour, so that no sample sits next to a jump.
-        stops: &[
-            (0.0, [255, 25, 0, 255]),
-            (0.5, [0, 204, 255, 200]),
-            (1.0, [255, 25, 0, 255]),
-        ],
+        // The colour runs on around the circle, so that no sample sits next to a jump.
+        stops: &[(0.1, [255, 25, 0, 255]), (0.6, [0, 204, 255, 200])],
         paint: SKEWED,
         ..PLAIN
     };

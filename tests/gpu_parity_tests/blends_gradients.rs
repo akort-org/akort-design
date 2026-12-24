@@ -497,7 +497,8 @@ fn reference(
     let node = Affine::scale(2.0) * Affine::translate((f64::from(left), f64::from(top)));
     let paint = Affine::new(columns.map(f64::from));
     let space = GradientSpace::new(shape, node, [width, height], paint).unwrap();
-    let table = GradientTable::new(stops.iter().map(|stop| (stop.position, stop.color))).unwrap();
+    let colors = stops.iter().map(|stop| (stop.position, stop.color));
+    let table = GradientTable::new(shape, colors).unwrap();
     let (noise, rounding) = (NoiseTile::get().unwrap(), FigmaRounding::DEFAULT);
     let texel = |[x, y]: [u32; 2], [dx, dy]: [u8; 2]| {
         let inside = (2 * left as u32..2 * (left + width) as u32).contains(&x)

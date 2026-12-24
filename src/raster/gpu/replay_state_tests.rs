@@ -20,6 +20,7 @@ use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{
     PackedGradientStop, PathData, PathFillRule, PathVerb, StrokeSpec,
 };
+use crate::raster::exact::gradient::GradientShape;
 use crate::raster::exact::paint_space::PaintSpace;
 use crate::traits::AssetLookup;
 
@@ -535,7 +536,10 @@ fn gpu_uploads_are_aligned_share_chunks_and_report_non_finite_values() {
     let [_, table] = [0.25, 0.5].map(|position| {
         let color = ColorRgba::new(1.0, 1.0, 1.0, position);
         let stops = [PackedGradientStop { position, color }];
-        session.gradient_table(&stops).unwrap().unwrap()
+        session
+            .gradient_table(GradientShape::Linear, &stops)
+            .unwrap()
+            .unwrap()
     });
     let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
     assert!(table.offset > 0 && table.offset.is_multiple_of(alignment));

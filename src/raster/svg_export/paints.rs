@@ -9,7 +9,9 @@ use crate::ir::{
     PaintKind, Transform2D,
 };
 use crate::layout::compose_transform2d;
-use crate::raster::paint::{sample_sorted_gradient_stops, sort_gradient_stops};
+use crate::raster::paint::{
+    close_angular_stops, sample_sorted_gradient_stops, sort_gradient_stops,
+};
 use crate::raster::resolve_fill_rule;
 
 use super::SvgExportContext;
@@ -444,7 +446,8 @@ impl<'a> SvgExportContext<'a> {
         } else {
             None
         };
-        let sorted = sort_gradient_stops(stops);
+        let mut sorted = sort_gradient_stops(stops);
+        close_angular_stops(&mut sorted);
         let r = grad_extent_radius_for_rect(transform, extent_rect, w, h);
         let (cx, cy) = grad_point_to_node(transform, 0.5, 0.5, w, h);
 

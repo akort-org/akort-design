@@ -16,7 +16,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
 use crate::limits::MemoryReservation;
 use crate::raster::display_list::PackedGradientStop;
-use crate::raster::exact::gradient::GradientTable;
+use crate::raster::exact::gradient::{GradientShape, GradientTable};
 use crate::raster::push_diagnostic_dedup_into;
 
 /// Smallest GPU buffer allocated for uploads; larger uploads get a buffer of their own.
@@ -202,16 +202,17 @@ impl GpuReplaySession<'_> {
     /// The colour table of `stops`, built and uploaded once per session; `None` without stops.
     pub(super) fn gradient_table(
         &mut self,
+        shape: GradientShape,
         stops: &[PackedGradientStop],
     ) -> DesignResult<Option<UploadSlice>> {
         let colors = || stops.iter().map(|stop| (stop.position, stop.color));
-        let key = GradientTable::key(colors());
+        let key = GradientTable::key(shape, colors());
         if let Some(table) = self.gradient_tables.get(&key) {
             return Ok(Some(table.clone()));
         }
         let bytes = GradientTable::build_bytes(stops.len());
         let charge = self.with_reclaim(|s| s.budget.try_reserve(bytes))?;
-        let Some(table) = GradientTable::new(colors()) else {
+        let Some(table) = GradientTable::new(shape, colors()) else {
             return Ok(None);
         };
         let align = self.default_alignment(UploadKind::Storage);

@@ -30,6 +30,17 @@ pub fn sort_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, ColorRgba)> {
     sorted
 }
 
+/// Sorted stops of an angular gradient, whose colour runs on around the circle from the last to the first.
+pub(crate) fn close_angular_stops(sorted: &mut Vec<(f32, ColorRgba)>) {
+    let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
+        return;
+    };
+    if last.0 - first.0 < 1.0 {
+        sorted.insert(0, (last.0 - 1.0, last.1));
+        sorted.push((first.0 + 1.0, first.1));
+    }
+}
+
 pub fn sample_sorted_gradient_stops(
     sorted: &[(f32, ColorRgba)],
     t: f32,

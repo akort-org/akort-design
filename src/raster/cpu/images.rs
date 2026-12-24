@@ -27,7 +27,7 @@ use crate::raster::display_list::record_icons::icon_usvg_options;
 use crate::raster::display_list::{
     DisplayList, InlineImage, ResolvedPaint, StopRange, straight_color,
 };
-use crate::raster::exact::gradient::GradientTable;
+use crate::raster::exact::gradient::{GradientShape, GradientTable};
 use crate::raster::exact::image_levels::ImageLevels;
 use crate::raster::paint::PaintImage;
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
@@ -465,15 +465,15 @@ impl CpuTinySkiaBackend<'_> {
 
     /// The colour table of a gradient, kept for later bands and draws.
     fn gradient_table(&mut self, kind: &PaintKind) -> DesignResult<Option<Arc<GradientTable>>> {
-        let (PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. }) = kind
-        else {
-            return Ok(None);
+        let (shape, stops) = match kind {
+            PaintKind::GradientLinear { stops, .. } => (GradientShape::Linear, stops),
+            PaintKind::GradientRadial { stops, .. } => (GradientShape::Radial, stops),
+            PaintKind::GradientAngular { stops, .. } => (GradientShape::Angular, stops),
+            PaintKind::GradientDiamond { stops, .. } => (GradientShape::Diamond, stops),
+            _ => return Ok(None),
         };
         let colors = || stops.iter().map(|stop| (stop.position, stop.color));
-        let key = GradientTable::key(colors());
+        let key = GradientTable::key(shape, colors());
         if let Some((table, _)) = self.gradient_tables.get(&key) {
             return Ok(Some(Arc::clone(table)));
         }
@@ -481,7 +481,7 @@ impl CpuTinySkiaBackend<'_> {
             self.gradient_tables.clear();
         }
         let mut charge = self.try_reserve_evicting(GradientTable::build_bytes(stops.len()))?;
-        let Some(table) = GradientTable::new(colors()).map(Arc::new) else {
+        let Some(table) = GradientTable::new(shape, colors()).map(Arc::new) else {
             return Ok(None);
         };
         charge.resize(GradientTable::STORAGE_BYTES)?;

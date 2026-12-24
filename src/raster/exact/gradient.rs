@@ -59,8 +59,14 @@ impl GradientTable {
     }
 
     /// The table of straight colours at their positions; `None` without stops, which paint nothing.
-    pub fn new(stops: impl IntoIterator<Item = (f32, ColorRgba)>) -> Option<Self> {
-        let stops = sorted_stops(stops);
+    pub fn new(
+        shape: GradientShape,
+        stops: impl IntoIterator<Item = (f32, ColorRgba)>,
+    ) -> Option<Self> {
+        let mut stops = sorted_stops(stops);
+        if shape == GradientShape::Angular {
+            close_circle(&mut stops);
+        }
         let (first, last) = (stops.first()?, stops.last()?);
         let entries = (0..TABLE_ENTRIES)
             .map(|index| {
@@ -77,8 +83,12 @@ impl GradientTable {
     }
 
     /// Names the table of these stops, for a cache.
-    pub fn key(stops: impl IntoIterator<Item = (f32, ColorRgba)>) -> [u8; 32] {
+    pub fn key(
+        shape: GradientShape,
+        stops: impl IntoIterator<Item = (f32, ColorRgba)>,
+    ) -> [u8; 32] {
         let mut digest = Sha256::new();
+        digest.update([u8::from(shape == GradientShape::Angular)]);
         for (position, color) in stops {
             for value in [position, color.r, color.g, color.b, color.a] {
                 digest.update(value.to_le_bytes());
@@ -135,6 +145,23 @@ fn sorted_stops(stops: impl IntoIterator<Item = (f32, ColorRgba)>) -> Vec<Stop> 
         .collect();
     stops.sort_by(|a, b| a.position.total_cmp(&b.position));
     stops
+}
+
+/// Repeats the last stop one turn before the first and the first one turn after the last: between them the colour
+/// runs on around the circle. Stops at both 0 and 1 leave nothing between them.
+fn close_circle(stops: &mut Vec<Stop>) {
+    let turned = |stop: &Stop, turn: f64| Stop {
+        position: stop.position + turn,
+        color: stop.color,
+    };
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return;
+    };
+    if last.position - first.position < 1.0 {
+        let (before, after) = (turned(last, -1.0), turned(first, 1.0));
+        stops.insert(0, before);
+        stops.push(after);
+    }
 }
 
 fn premultiplied_u16([red, green, blue, alpha]: [f64; 4]) -> [u16; 4] {

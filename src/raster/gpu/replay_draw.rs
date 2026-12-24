@@ -422,14 +422,37 @@ pub fn draw_fill_path(
     fill_rule: PathFillRule,
     paint: DrawPaint<'_>,
 ) -> DesignResult<()> {
+    let is_sharp_rect = dl.is_sharp_rect(path);
     let path = path_data(dl, path)?;
     if path.is_empty() {
         return Ok(());
     }
     match resolve_paint(session, dl, &paint)? {
+        Some(ready) if is_sharp_rect && ready.has_wide_pixels() => {
+            fill_filtered_rect(session, path, fill_rule, ready, paint.blend_mode)
+        }
         Some(ready) => fill_path(session, path, fill_rule, &ready, paint.blend_mode),
         None => Ok(()),
     }
+}
+
+/// Fills a rect with a filtered image, of which Figma takes the coverage where it takes the colour: once per pass and output pixel.
+///
+/// That point lies half a texel beside the sample of each of the four texels, so each gets a draw of its own.
+fn fill_filtered_rect<'p>(
+    session: &mut GpuReplaySession<'_>,
+    path: impl Into<Outline<'p>> + Copy,
+    fill_rule: PathFillRule,
+    mut paint: ReadyPaint,
+    blend_mode: BlendMode,
+) -> DesignResult<()> {
+    let canvas_ts = paint.canvas_ts;
+    for (texel, shift) in (1..).zip([[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]]) {
+        paint.canvas_ts = canvas_ts.moved(shift);
+        paint.uniform.cubic_texel = texel;
+        fill_path(session, path, fill_rule, &paint, blend_mode)?;
+    }
+    Ok(())
 }
 
 /// Strokes a path that the dispatcher has checked to exist; `cmd_idx` keys `expanded_stroke`.

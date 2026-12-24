@@ -126,6 +126,12 @@ fn find(entries: &[(PathId, RoundedOutline)], path: PathId) -> Option<RoundedOut
 }
 
 impl DisplayList {
+    /// Whether a path is a rect without round corners.
+    pub fn is_sharp_rect(&self, path: PathId) -> bool {
+        let is_rect = (self.paths.get(path.0 as usize)).is_some_and(is_rect);
+        is_rect && self.rounded_rect(path).is_none()
+    }
+
     /// What `path` was built from, for fills, clips and masks; the ring and the clip of a `StrokePath` stay cubic.
     pub fn rounded_rect(&self, path: PathId) -> Option<RoundedOutline> {
         find(&self.rounded_rects, path)

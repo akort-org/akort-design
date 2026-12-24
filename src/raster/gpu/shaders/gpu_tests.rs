@@ -66,6 +66,7 @@ fn paints() -> [PaintUniform; 4] {
         viewport_size: [SIZE as f32; 2],
         image_axes: Default::default(),
         cubic: None,
+        cubic_texel: 0,
     };
     let multiply = blend_mode_id(BlendMode::Multiply) << PAINT_BLEND_SHIFT;
     [

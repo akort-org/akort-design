@@ -36,6 +36,12 @@ pub(super) struct ReadyPaint {
 }
 
 impl ReadyPaint {
+    /// Whether it filters an image for output pixels of 2 x 2 texels.
+    pub(super) fn has_wide_pixels(&self) -> bool {
+        let kernel = &self.uniform.cubic;
+        kernel.is_some_and(|kernel| kernel.texels_per_px == 2)
+    }
+
     /// Whether every fragment has stored alpha 0 or 255, so that fixed-function blending is exact.
     pub(super) fn is_direct(&self) -> bool {
         let uniform = &self.uniform;

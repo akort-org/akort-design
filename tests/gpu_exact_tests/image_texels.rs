@@ -3,9 +3,10 @@
 use akort_design::ir::{BlendMode, ImageScaleMode, Transform2D};
 use akort_design::raster::display_list::{DisplayList, PaintCmd, PathFillRule, ResolvedPaint};
 use akort_design::raster::exact::image_levels::{
-    ImageLevels, ImagePlacement, ImageSpace, LevelBuilder, premultiplied, stored,
+    ImageLevels, ImagePlacement, ImageSampling, ImageSpace, LevelBuilder, premultiplied, stored,
 };
-use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, over};
+use akort_design::raster::exact::{FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS, over, store};
+use akort_design::raster::gpu::ForcedSlices;
 use kurbo::Affine;
 
 use super::harness::{Canvas, Gpu, MODES, Picture, View, four_passes, list, rect_path, unit};
@@ -113,6 +114,10 @@ fn cases() -> Vec<Case> {
 
 impl Case {
     fn recorded(&self, opacity: f32) -> DisplayList {
+        self.listed(opacity, false)
+    }
+
+    fn listed(&self, opacity: f32, is_direct: bool) -> DisplayList {
         let [width, height] = self.node_size;
         list(|b| {
             let path = rect_path(b, [0.0, 0.0, width, height]);
@@ -129,7 +134,7 @@ impl Case {
                     scaling_factor: self.scale,
                     filters: None,
                     is_video_poster: false,
-                    is_direct: false,
+                    is_direct,
                 },
                 blend_mode: BlendMode::Normal,
                 opacity,
@@ -139,6 +144,10 @@ impl Case {
     }
 
     fn space(&self, canvas: Canvas) -> ImageSpace {
+        self.sampled(canvas, ImageSampling::Nearest)
+    }
+
+    fn sampled(&self, canvas: Canvas, sampling: ImageSampling) -> ImageSpace {
         let affine =
             |t: Transform2D| Affine::new([t.m00, t.m10, t.m01, t.m11, t.m02, t.m12].map(f64::from));
         let placement = match self.mode {
@@ -153,7 +162,8 @@ impl Case {
         };
         let to_canvas = Affine::scale(texels) * affine(self.transform);
         let levels = ImageLevels::new(self.picture.size()).unwrap();
-        ImageSpace::new(to_canvas, self.node_size, levels, placement).unwrap()
+        let sampling = (sampling, [0; 2]);
+        ImageSpace::sampled(to_canvas, self.node_size, levels, placement, sampling).unwrap()
     }
 }
 
@@ -213,6 +223,72 @@ fn every_sample_reads_the_texel_of_the_rust_rule() {
             let dl = case.recorded(opacity);
             let what = format!("{} on {canvas:?} at {opacity}", case.name);
             assert_whole_and_sliced(&mut gpu, &what, &dl, view, &expected);
+        }
+    }
+}
+
+#[test]
+fn a_filtered_rect_takes_colour_and_coverage_once_per_pass_and_pixel() {
+    let test = "a_filtered_rect_takes_colour_and_coverage_once_per_pass_and_pixel";
+    let Some(mut gpu) = Gpu::open(test) else {
+        return;
+    };
+    // Whole steps of the 1/256 grid, on which the edges stay where they are.
+    let corner = [5.296_875, 4.351_562_5];
+    let node_size = [36.5, 30.125];
+    let upright = [1.0, 0.0, 0.0, 1.0];
+    let beside_the_grid = |picture| Case {
+        transform: placed(upright, corner),
+        ..case("filtered", picture, node_size, 0)
+    };
+    let tiled = Case {
+        mode: ImageScaleMode::Tile,
+        scale: 0.73,
+        ..beside_the_grid(Picture::Small)
+    };
+    for (case, opacity) in [
+        (beside_the_grid(Picture::Large), 1.0),
+        (beside_the_grid(Picture::Small), 0.62),
+        (tiled, 1.0),
+    ] {
+        let view = View {
+            size: [48, 40],
+            canvas: Canvas::Double,
+            background: Some(unit(BACKGROUND)),
+            rounding: FigmaRounding::Export,
+        };
+        let space = case.sampled(view.canvas, ImageSampling::Cubic { texels_per_px: 2 });
+        let kernel = space.cubic.unwrap();
+        let texels = level_of(case.picture, space.level);
+        let expected = four_passes(view, |at| {
+            let offset = at.map(|v| (v % 16) as u8);
+            let mut offsets = SAMPLE_OFFSETS_SIXTEENTHS.iter();
+            let pass = offsets.position(|&known| known == offset).unwrap();
+            let texel = at.map(|v| (v / 16) as i32);
+            let place = kernel.point(texel, pass).map(|v| v / 2.0);
+            let is_inside = (0..2).all(|axis: usize| {
+                let into = place[axis] - corner[axis];
+                (0.0..node_size[axis]).contains(&into)
+            });
+            let load = |x: u32, y: u32| texels[(y * space.size[0] + x) as usize];
+            match space.filtered(&kernel, (texel, pass), load) {
+                Some(color) if is_inside => {
+                    over(color.map(|channel| store(channel * opacity)), BACKGROUND)
+                }
+                _ => BACKGROUND,
+            }
+        });
+        let mut dl = case.listed(opacity, true);
+        dl.is_bicubic = true;
+        let what = format!("{:?} at {opacity}", case.mode);
+        for grid in [[1, 1], [2, 2]] {
+            gpu.force_slices(ForcedSlices::Grid(grid));
+            let (actual, _) = gpu.premultiplied_with_diagnostics(&dl, view);
+            assert_eq!(actual.len(), expected.len(), "{what}");
+            // The two sum up to 225 texels in another order, which can move a level by one.
+            let is_near = |(a, b): (&[u8; 4], &[u8; 4])| (0..4).all(|i| a[i].abs_diff(b[i]) <= 1);
+            let far = actual.iter().zip(&expected).position(|pair| !is_near(pair));
+            assert_eq!(far, None, "{what}, slices {grid:?}");
         }
     }
 }

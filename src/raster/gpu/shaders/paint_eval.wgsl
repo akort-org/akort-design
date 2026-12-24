@@ -354,6 +354,10 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     let half = f32(per_px) * 0.5;
     // 1 or 2 texels, so the mask finds the first one of the pixel for negative texels as well.
     let into_px = canvas_texel(pos) & vec2<i32>(per_px - 1);
+    let only = bitcast<i32>(u.image_y.z);
+    if (only != 0 && only != 1 + into_px.x + 2 * into_px.y) {
+        return vec4<f32>(0.0);
+    }
     let first = floor(pos) - vec2<f32>(into_px);
     // Sixteenths of a texel, which f32 holds exactly.
     let offset = min((sample_offset(s) - vec2<f32>(0.5)) * half, vec2<f32>(1.0));

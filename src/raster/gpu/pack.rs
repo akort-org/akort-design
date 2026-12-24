@@ -258,6 +258,8 @@ pub struct PaintUniform {
     pub image_axes: [AxisMap; 2],
     /// In the place of the axes, with [`PAINT_FLAG_CUBIC`].
     pub cubic: Option<CubicKernel>,
+    /// With `cubic`, the only texel of each output pixel that is painted: 1, 2 in the upper row, 3, 4 in the lower one; 0 for all.
+    pub cubic_texel: i32,
 }
 
 impl PaintUniform {
@@ -280,7 +282,7 @@ impl PaintUniform {
         if let Some(kernel) = &self.cubic {
             out.write_vec4_f32([kernel.width.recip(), kernel.parameter, 0.0, 0.0])?;
             let [reach, texels_per_px] = [kernel.reach, kernel.texels_per_px];
-            for values in [[reach, texels_per_px, 0, 0], [0; 4], [0; 4]] {
+            for values in [[reach, texels_per_px, self.cubic_texel, 0], [0; 4], [0; 4]] {
                 out.write_vec4_u32(values.map(i32::cast_unsigned))?;
             }
             return Ok(());
@@ -509,6 +511,7 @@ mod tests {
                 },
             ],
             cubic: None,
+            cubic_texel: 0,
         };
         let bytes = packed(|out| uniform.write(out));
         assert_eq!(PaintUniform::SIZE, 160);

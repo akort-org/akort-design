@@ -23,13 +23,12 @@ use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
 use super::super::record_ctx::{CachedGlyphBlob, RecordContext};
 use super::super::{PaintCmd, PathData, PathId};
 use super::decorations::{
-    StyledGlyph, decoration_rect, decoration_span, record_stored_decorations, report_undrawn_line,
-    snap_baseline,
+    DecorationLines, StyledGlyph, decoration_rect, decoration_span, record_stored_decorations,
+    report_undrawn_line, snap_baseline,
 };
 use super::{
     NodeTextPaint, TextDraw, content_differs_from_source, preserved_text_matches_baseline,
-    push_node_space_path, push_rect_path, push_solid_fill, record_shaped_text,
-    resolve_node_text_paint,
+    push_node_space_path, push_solid_fill, record_shaped_text, resolve_node_text_paint,
 };
 
 /// Em-space bounds of the square Figma stores as the outline of every emoji.
@@ -517,7 +516,7 @@ pub(super) fn record_preserved_glyphs(
     let mut unreadable = false;
     let mut emoji_cache = EmojiCache::new();
     let mut styled_glyphs = Vec::new();
-    let mut computed_decoration = false;
+    let mut lines = DecorationLines::default();
 
     for (idx, glyph) in glyphs.iter().enumerate() {
         let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
@@ -613,10 +612,7 @@ pub(super) fn record_preserved_glyphs(
                 && let Some(rect) = decoration_rect(style, font_size, [px, glyph_y], span)
             {
                 report_undrawn_line(ctx, node, style)?;
-                let deco_path = push_rect_path(ctx, rect)?;
-                let color = style.decoration_look.color.or(run_color);
-                push_node_space_path(ctx, draw, deco_path, color, &paint)?;
-                computed_decoration = true;
+                lines.push(style.decoration_look.color.or(run_color), rect);
             }
         }
         drawn += 1;
@@ -641,12 +637,15 @@ pub(super) fn record_preserved_glyphs(
     }
     if let Some(rects) = stored_decorations {
         record_stored_decorations(ctx, draw, rects, &styled_glyphs, &paint)?;
-    } else if draw.uses_stored && computed_decoration {
-        ctx.emit_diag(
-            "StoredDecorationsMissing",
-            node.id.as_str(),
-            "the file stores no decoration boxes for this text; they were computed".to_owned(),
-        )?;
+    } else if !lines.is_empty() {
+        lines.record(ctx, draw, &paint)?;
+        if draw.uses_stored {
+            ctx.emit_diag(
+                "StoredDecorationsMissing",
+                node.id.as_str(),
+                "the file stores no decoration boxes for this text; they were computed".to_owned(),
+            )?;
+        }
     }
     Ok(true)
 }

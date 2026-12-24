@@ -11,7 +11,7 @@ pub(super) use outline::text_outline;
 pub(super) use runs::FillStack;
 pub use runs::GlyphRun;
 
-use tiny_skia::{PathBuilder, Rect, Transform};
+use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::{
@@ -25,12 +25,11 @@ use crate::raster::{
 
 use super::record_ctx::{RecordContext, ResolvedPaintCmd};
 use super::record_fills::{fill_layers, resolve_layers};
-use super::{PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint};
+use super::{PaintCmd, PathFillRule, PathId, ResolvedPaint};
 
-use decorations::{decoration_rect, decoration_span, report_undrawn_line};
+use decorations::{DecorationLines, decoration_rect, decoration_span, report_undrawn_line};
 use glyphs::{
-    glyph_path_data, outline_run_glyphs, push_placed_glyph, record_prepared_glyphs,
-    record_preserved_glyphs,
+    outline_run_glyphs, push_placed_glyph, record_prepared_glyphs, record_preserved_glyphs,
 };
 use outline::{TextOutline, is_only_stroked, record_text_strokes, stroked_outline};
 use source_match::{
@@ -210,10 +209,6 @@ fn push_node_space_path(
     }
 }
 
-fn push_rect_path(ctx: &mut RecordContext<'_>, rect: Rect) -> DesignResult<PathId> {
-    ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&PathBuilder::from_rect(rect)))
-}
-
 fn record_live_text(
     ctx: &mut RecordContext<'_>,
     draw: &TextDraw<'_>,
@@ -291,6 +286,7 @@ fn record_shaped_text(
         }
     }
 
+    let mut lines = DecorationLines::default();
     for (idx, &(glyph, font_size, path)) in glyphs.iter().enumerate() {
         let Some(path) = path else {
             continue;
@@ -307,17 +303,15 @@ fn record_shaped_text(
         let neighbours = [Some(idx + 1), idx.checked_sub(1)]
             .into_iter()
             .filter_map(|i| glyphs.get(i?).map(|(g, ..)| [g.x, g.y]));
-        let ink_right = glyph_path_data(ctx, path)?.bounds[2] * font_size;
-        let span = decoration_span([glyph.x, glyph.y], neighbours, ink_right);
+        let span = decoration_span([glyph.x, glyph.y], neighbours, glyph.x_advance);
         if let Some(style) = line_style
             && let Some(rect) = decoration_rect(style, font_size, [glyph.x, baseline], span)
         {
             report_undrawn_line(ctx, node, style)?;
-            let path = push_rect_path(ctx, rect)?;
-            let color = style.decoration_look.color.or(run_color);
-            push_node_space_path(ctx, draw, path, color, &paint)?;
+            lines.push(style.decoration_look.color.or(run_color), rect);
         }
     }
+    lines.record(ctx, draw, &paint)?;
     Ok(glyphs.iter().any(|(_, _, path)| path.is_some()))
 }
 
@@ -576,12 +570,12 @@ mod tests {
 
         let unknown = stored_doc(&text, two_glyphs(), &[]);
         let list = record_node(&unknown, &stored_view("t1"), &node, "t1");
-        assert_eq!(fills(&list).len(), 4);
+        assert_eq!(fills(&list).len(), 3);
         assert_eq!(codes(&list), ["StoredDecorationsMissing"]);
 
         // Without a stored box the authored decoration is computed as before.
         let list = record_node(&known, &ResolvedView::default(), &node, "t1");
-        assert_eq!(fills(&list).len(), 4);
+        assert_eq!(fills(&list).len(), 3);
         assert!(codes(&list).is_empty(), "{:?}", codes(&list));
     }
 
@@ -715,22 +709,27 @@ mod tests {
             let found = list.diagnostics.iter().filter(|d| d.code == MISSING_GLYPH);
             found.map(|d| d.message.clone()).collect()
         };
-        let first_line = |list: &DisplayList| list.path(fills(list)[1].0).unwrap().bounds;
+        // All letters come first, and the line of the text is the last fill.
+        let line = |list: &DisplayList| {
+            let path = list.path(fills(list).last().unwrap().0).unwrap();
+            (path.bounds, path.points.len() / 4)
+        };
 
         let stored = record_node(&doc, &stored_view("t1"), &node, "t1");
         assert_eq!(glyph_sizes(&stored), [14.0; 2]);
-        assert_eq!(fills(&stored).len(), 4, "two letters with their lines");
+        assert_eq!(fills(&stored).len(), 3, "two letters and their line");
         let messages = missing(&stored);
         assert!(!messages.is_empty());
         assert!(messages.iter().all(|m| m.contains("left blank")));
 
         let computed = record_node(&doc, &ResolvedView::default(), &node, "t1");
         assert_eq!(glyph_sizes(&computed), [14.0; 3]);
-        assert_eq!(fills(&computed).len(), 6);
+        assert_eq!(fills(&computed).len(), 4);
         let messages = missing(&computed);
         assert!(!messages.is_empty());
         assert!(messages.iter().all(|m| m.contains("rendered .notdef")));
-        assert_eq!(first_line(&stored), first_line(&computed));
+        let ((bounds, parts), (whole, one)) = (line(&stored), line(&computed));
+        assert_eq!((bounds, parts, one), (whole, 2, 1), "the blank is a gap");
     }
 
     #[test]
@@ -795,7 +794,7 @@ mod tests {
             ts.filter(|ts| ts.m11 < 0.0).collect()
         };
         let direct = record(&text, Vec::new());
-        assert_eq!(direct.len(), 8, "four glyphs, each with its underline");
+        assert_eq!(direct.len(), 5, "four glyphs and their lines");
         let direct = glyph_ts(direct);
         assert!(direct.iter().all(|ts| ts.m12.fract() == 0.0), "{direct:?}");
         assert_eq!(direct, glyph_ts(record(&text, saved.collect())));

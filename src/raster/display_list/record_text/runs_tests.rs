@@ -46,8 +46,8 @@ fn recorded(node: &NodeRecord, glyphs: Vec<DerivedTextGlyph>) -> (Vec<(usize, us
 fn text_of_one_colour_is_one_run_with_its_lines() {
     for (decoration, commands) in [
         (TextDecoration::None, 2),
-        (TextDecoration::Underline, 4),
-        (TextDecoration::Strikethrough, 4),
+        (TextDecoration::Underline, 3),
+        (TextDecoration::Strikethrough, 3),
     ] {
         let mut text = plain("ll");
         text.default_style.decoration = decoration;
@@ -73,7 +73,7 @@ fn shaped_text_with_an_arrow_and_overlapping_letters_are_one_run() {
     let doc = AkDesignDocument::default();
     let node = text_node(&underlined("a\u{2192}b", 14.0));
     let list = record_node(&doc, &ResolvedView::default(), &node, "t1");
-    assert_eq!((ranges(&list), list.commands.len()), (vec![(0, 6)], 6));
+    assert_eq!((ranges(&list), list.commands.len()), (vec![(0, 4)], 4));
 
     let node = text_node(&plain("ll"));
     let overlapping = vec![glyph(1.0, 15.0, 14.0, 0), glyph(3.0, 15.0, 14.0, 1)];

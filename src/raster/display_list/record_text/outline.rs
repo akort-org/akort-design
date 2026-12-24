@@ -175,8 +175,8 @@ mod tests {
         hidden.strokes[0].paint.visible = false;
         assert_eq!(
             authored(&hidden).commands.len(),
-            4,
-            "black letters and lines"
+            3,
+            "black letters and their line"
         );
     }
 

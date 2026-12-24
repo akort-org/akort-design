@@ -25,16 +25,16 @@ pub(crate) fn snap_baseline(y: f32) -> f32 {
     (y + 0.5).floor()
 }
 
-/// Reaches the first neighbour to the right on the same line, else the glyph's own right ink edge.
+/// Reaches the first neighbour to the right on the same line, else as far as the last glyph, `last`: its advance, as in Figma, or its ink where that is all the file keeps.
 pub(super) fn decoration_span(
     [x, y]: [f32; 2],
     neighbours: impl IntoIterator<Item = [f32; 2]>,
-    ink_right: f32,
+    last: f32,
 ) -> f32 {
     neighbours
         .into_iter()
         .find(|[nx, ny]| (ny - y).abs() <= 1e-2 && *nx > x)
-        .map_or(ink_right.max(0.0), |[nx, _]| nx - x)
+        .map_or(last.max(0.0), |[nx, _]| nx - x)
 }
 
 /// Unclamped line top (y-down, relative to the baseline) and thickness in pixels.
@@ -60,12 +60,9 @@ pub(super) fn decoration_rect(
     font_size: f32,
     [x, baseline]: [f32; 2],
     span: f32,
-) -> Option<Rect> {
+) -> Option<[f32; 4]> {
     let (top, thickness) = decoration_metrics(style, font_size)?;
-    if span <= 0.0 {
-        return None;
-    }
-    Rect::from_xywh(x, baseline + top, span, thickness.max(1.0))
+    (span > 0.0 && thickness > 0.0).then_some([x, baseline + top, span, thickness])
 }
 
 /// Reports a line that is drawn straight and whole although its style asks for something else.
@@ -102,7 +99,7 @@ pub(super) fn record_stored_decorations(
     let node_id = draw.node.id.as_str();
     let text = draw.node.text.as_ref();
     let own_color = text.and_then(|text| text.default_style.decoration_look.color);
-    let mut by_color: Vec<(Option<ColorRgba>, Vec<[f32; 4]>)> = Vec::new();
+    let mut lines = DecorationLines::default();
     for item in stored {
         let [x, y, w, h] = item.rect;
         if Rect::from_xywh(x, y, w, h).is_none() {
@@ -124,24 +121,47 @@ pub(super) fn record_stored_decorations(
                 None
             }
         };
-        match by_color.iter_mut().find(|(known, _)| *known == color) {
-            Some((_, rects)) => rects.push(item.rect),
-            None => by_color.push((color, vec![item.rect])),
+        lines.push(color, item.rect);
+    }
+    lines.record(ctx, draw, paint)
+}
+
+/// The pieces of the lines of a text by color. Drawn one by one, they would show a seam between any two letters.
+#[derive(Debug, Default)]
+pub(super) struct DecorationLines(Vec<(Option<ColorRgba>, Vec<[f32; 4]>)>);
+
+impl DecorationLines {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn push(&mut self, color: Option<ColorRgba>, rect: [f32; 4]) {
+        match self.0.iter_mut().find(|(known, _)| *known == color) {
+            Some((_, rects)) => rects.push(rect),
+            None => self.0.push((color, vec![rect])),
         }
     }
-    for (color, rects) in by_color {
-        let mut path = PathBuilder::new();
-        for [x, y, w, h] in union_rects(rects) {
-            if let Some(rect) = Rect::from_xywh(x, y, w, h) {
-                path.push_rect(rect);
+
+    pub(super) fn record(
+        self,
+        ctx: &mut RecordContext<'_>,
+        draw: &TextDraw<'_>,
+        paint: &NodeTextPaint,
+    ) -> DesignResult<()> {
+        for (color, rects) in self.0 {
+            let mut path = PathBuilder::new();
+            for [x, y, w, h] in union_rects(rects) {
+                if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+                    path.push_rect(rect);
+                }
+            }
+            if let Some(path) = path.finish() {
+                let path = ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&path))?;
+                push_node_space_path(ctx, draw, path, color, paint)?;
             }
         }
-        if let Some(path) = path.finish() {
-            let path = ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&path))?;
-            push_node_space_path(ctx, draw, path, color, paint)?;
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The color of the styled glyph on the line of a rectangle that is nearest to it.
@@ -260,8 +280,11 @@ mod tests {
             [0.0, 17.0],
             5.0,
         )
-        .expect("raster rect");
-        assert!((rect.height() - 1.0).abs() < 1e-5, "raster keeps its clamp");
+        .expect("rect");
+        assert!(
+            (rect[3] - 0.6818).abs() < 0.005,
+            "as thin as Figma draws it"
+        );
 
         assert_eq!(decoration_metrics(&lined(TextDecoration::None), 16.0), None);
     }

@@ -7,8 +7,8 @@ use crate::ir::{
     CornerRadii, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights,
 };
 use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::{PathFillRule, StrokeSpec};
 use crate::raster::corner_radii::stays_smooth;
+use crate::raster::display_list::{PathFillRule, StrokeSpec};
 use crate::raster::geometry::circle_radius;
 use crate::raster::side_strokes::SideStrokes;
 

@@ -11,13 +11,14 @@ use self::coverage::{
     CachedBoolean, average_coverage, boolean_coverage, boolean_extent, canvas_path_bounds,
     opaque_core, rasterize_path, stroke_coverage,
 };
-use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
+use self::encode::{Cover, CoverInputs, PixelRect, bind, msaa_texels, view, white_uniform};
+pub(super) use self::encode::{Fan, FanTarget};
 use self::paint::{
     GRADIENT_READS, ReadyPaint, rect_path, report_unusable_image, resolve_paint, samples_nearest,
 };
 use self::runs::RunShape;
 use super::device::PooledTexture;
-use super::flatten::{CanvasTransform, FlattenedPath, WindingRoute};
+use super::flatten::{CanvasTransform, FlattenedPath, Outline, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST, PAINT_FLAG_TEXELS,
@@ -303,8 +304,8 @@ fn cover_shape(
     let quad = session.upload_vertices(&quad.quad())?;
     let (mut fan, mut winding) = (None, None);
     if let Some(flat) = flat {
-        let vertices = session.upload_vertices(flat.vertices())?;
-        let ready = Fan::new(session, flat, Some(vertices), uniform.clone())?;
+        let mesh = session.upload_mesh(flat)?;
+        let ready = Fan::new(session, flat, Some(mesh), uniform.clone())?;
         winding = ready.winding(session, size, visible)?;
         fan = Some(ready);
     }
@@ -337,7 +338,7 @@ fn cover_shape(
     // The scissor also keeps the fan off samples whose stencil the quad would not reset.
     let pass = session.frame_pass(visible)?;
     if let Some(fan) = stencil_fan {
-        fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
+        fan.stencil(pass, pipes, FanTarget::Color);
     }
     if let Some(run) = &run {
         run.stencil(pass, pipes);
@@ -346,9 +347,9 @@ fn cover_shape(
     Ok(())
 }
 
-fn fill_path(
+fn fill_path<'p>(
     session: &mut GpuReplaySession<'_>,
-    path: &PathData,
+    path: impl Into<Outline<'p>>,
     fill_rule: PathFillRule,
     paint: &ReadyPaint,
     blend_mode: BlendMode,
@@ -368,7 +369,7 @@ pub fn encode_clip_marks(
     let pipes = session.pipes;
     let mut marks = Vec::with_capacity(clips.len());
     for ClipMark { clip, boxes } in clips {
-        let fan = Fan::new(session, &clip.flat, clip.vertices.clone(), uniform.clone())?;
+        let fan = Fan::new(session, &clip.flat, clip.mesh.clone(), uniform.clone())?;
         let [first, ..] = boxes[..] else { continue };
         let winding = fan.winding(session, size, first)?.map(|winding| {
             let accumulated = view(&winding);
@@ -402,7 +403,7 @@ pub fn encode_clip_marks(
         for area in *boxes {
             let pass = session.colorless_pass(*area)?;
             if group.is_none() {
-                fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
+                fan.stencil(pass, pipes, FanTarget::Color);
             }
             fan.fullscreen(pass, mark, group);
         }
@@ -438,7 +439,8 @@ pub fn draw_stroke_path(
     stroke: PathStroke<'_>,
     paint: DrawPaint<'_>,
 ) -> DesignResult<()> {
-    let base = path_data(dl, stroke.path)?;
+    // Both the ring and its clip have cubic corners.
+    let base = path_data(dl, stroke.path)?.cubic();
     if paint.opacity <= 0.0 || base.is_empty() {
         return Ok(());
     }
@@ -789,7 +791,7 @@ pub fn source_canvas_bounds(
             path, transform, ..
         } => {
             let canvas_ts = session.canvas_ts(transform)?;
-            Ok(canvas_path_bounds(path_data(dl, path)?, &canvas_ts))
+            Ok(canvas_path_bounds(path_data(dl, path)?.cubic(), &canvas_ts))
         }
         EffectSource::Boolean(id) => {
             let bounds = boolean_extent(session, dl, id)?;

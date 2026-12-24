@@ -16,8 +16,7 @@ use super::device::{
     TexturePool,
 };
 use super::flatten::{
-    CanvasTransform, FlattenedPath, FrameFlattenTracker, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute,
-    flatten_path,
+    CanvasTransform, FlattenedPath, FrameFlattenTracker, Outline, WindingRoute, flatten_path,
 };
 use super::images::{GpuImage, GpuImageCache};
 use super::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
@@ -69,14 +68,14 @@ fn msaa_samples([width, height]: [u32; 2]) -> u64 {
     (u64::from(width) * u64::from(height)).saturating_mul(u64::from(MSAA_SAMPLES))
 }
 
-/// Cost of accumulating winding outside the stencil, on top of the single fan draw.
-pub fn high_winding_overhead(route: WindingRoute, triangles: usize, size: [u32; 2]) -> GpuCost {
+/// Cost of accumulating winding outside the stencil, on top of one fan draw; `chunks` is [`FlattenedPath::winding_chunks`].
+pub fn high_winding_overhead(route: WindingRoute, chunks: usize, size: [u32; 2]) -> GpuCost {
     let samples = msaa_samples(size);
     match route {
         WindingRoute::Stencil8 => GpuCost::default(),
         WindingRoute::HighWindingR16Float => GpuCost::new(0, samples),
         WindingRoute::HighWindingRg16FloatChunked => {
-            let chunks = triangles.div_ceil(RG16_FLOAT_CHUNK_TRIANGLES).max(1) as u64;
+            let chunks = chunks.max(1) as u64;
             let doubled = chunks.saturating_mul(2);
             // Each chunk clears `single` (1) and its carry pass reads `single` + previous `total` (2),
             // plus the initial `total` clear (1).
@@ -542,9 +541,9 @@ impl<'a> GpuReplaySession<'a> {
     }
 
     /// Flattens `path` for the current frame, charging the host budget and the vertex caps.
-    pub fn flatten(
+    pub fn flatten<'p>(
         &mut self,
-        path: &PathData,
+        path: impl Into<Outline<'p>>,
         rule: PathFillRule,
         canvas_ts: &CanvasTransform,
     ) -> DesignResult<FlattenedPath> {
@@ -553,13 +552,14 @@ impl<'a> GpuReplaySession<'a> {
     }
 
     /// [`Self::flatten`] for a frame of `size` that `canvas_ts` knows.
-    pub(super) fn flatten_in(
+    pub(super) fn flatten_in<'p>(
         &mut self,
-        path: &PathData,
+        path: impl Into<Outline<'p>>,
         rule: PathFillRule,
         canvas_ts: &CanvasTransform,
         size: [u32; 2],
     ) -> DesignResult<FlattenedPath> {
+        let path = path.into();
         self.with_reclaim(|s| {
             flatten_path(
                 path,

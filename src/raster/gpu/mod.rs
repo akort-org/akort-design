@@ -1,3 +1,4 @@
+pub mod curve_rows;
 pub mod device;
 mod final_resolve;
 pub mod flatten;

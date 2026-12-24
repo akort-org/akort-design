@@ -2,12 +2,15 @@
 
 use crate::error::{DesignError, DesignResult};
 use crate::raster::display_list::{
-    BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
+    BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathId,
 };
+use crate::raster::gpu::flatten::Outline;
 
-pub(in crate::raster::gpu) fn path_data(dl: &DisplayList, id: PathId) -> DesignResult<&PathData> {
-    dl.path(id)
-        .ok_or_else(|| DesignError::Internal(format!("display list has no path {}", id.0)))
+/// The path with the rounded rect it was built from; strokes take [`Outline::cubic`] of it.
+pub(in crate::raster::gpu) fn path_data(dl: &DisplayList, id: PathId) -> DesignResult<Outline<'_>> {
+    let missing = || DesignError::Internal(format!("display list has no path {}", id.0));
+    let path = dl.path(id).ok_or_else(missing)?;
+    Ok(Outline::new(path, dl.rounded_rect(id)))
 }
 
 pub(in crate::raster::gpu) fn boolean_expr(

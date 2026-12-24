@@ -4,21 +4,21 @@ use std::ops::Range;
 
 use wgpu::BindingResource as Binding;
 
-use super::encode::{Fan, PixelRect, bind, msaa_texels, view};
+use super::encode::{Fan, PixelRect, bind, draw_mesh, msaa_texels, view};
 use super::paint::resolve_paint;
 use super::{DrawPaint, DrawState, Shape, paint_shape, visible};
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
 use crate::limits::MemoryReservation;
 use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd};
+use crate::raster::gpu::curve_rows::Mesh;
 use crate::raster::gpu::device::PooledTexture;
 use crate::raster::gpu::flatten::{FlattenedPath, SNAP_PX, WindingRoute};
-use crate::raster::gpu::pack::PosVertex;
 use crate::raster::gpu::pipelines::{GpuPipelines, RUN_COVERED, paint_uniform_binding};
 use crate::raster::gpu::replay::path_data;
 use crate::raster::gpu::replay_effects::Region;
 use crate::raster::gpu::replay_state::{
-    FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice, internal, scissored_fan_cost,
+    FrameArea, GpuCost, GpuReplaySession, UploadSlice, internal, scissored_fan_cost,
 };
 
 /// Glyphs wound together, because no two of them share a pixel box.
@@ -113,13 +113,14 @@ impl RunShape {
     pub(super) fn cost(&self, area: FrameArea, frame: [u32; 2]) -> GpuCost {
         let fans = self.glyphs.iter().map(|flat| {
             let cost = scissored_fan_cost(flat, area, frame);
-            // The fans of a layer are one draw.
-            GpuCost::new(cost.draws.saturating_sub(1), cost.texels)
+            // The fans of a layer are one draw, and so are its rows.
+            GpuCost::new(cost.draws.saturating_sub(flat.draws()), cost.texels)
         });
         let fans = fans.fold(GpuCost::default(), GpuCost::plus);
         let layers = self.layers.len() as u64;
         let covers = msaa_texels(area.size()).saturating_mul(layers);
-        fans.plus(GpuCost::new(2 * layers, covers))
+        let rows = self.glyphs.iter().any(|flat| !flat.rows().is_empty());
+        fans.plus(GpuCost::new((2 + u64::from(rows)) * layers, covers))
     }
 
     /// Uploads the fans and winds in float what the stencil cannot count.
@@ -130,31 +131,25 @@ impl RunShape {
         visible: FrameArea,
     ) -> DesignResult<ReadyRun> {
         let size = session.current_frame()?.size;
+        let mesh = session.upload_meshes(&self.glyphs)?;
         let quads = self.layers.iter().flat_map(|layer| layer.area.quad());
-        let fans: usize = self.glyphs.iter().map(|flat| flat.vertices().len()).sum();
-        let bytes = (fans + 6 * self.layers.len()) * PosVertex::SIZE;
-        let align = session.default_alignment(UploadKind::Vertex);
-        let vertices = session.upload_records(UploadKind::Vertex, align, bytes, |writer| {
-            let fans = self.glyphs.iter().flat_map(|flat| flat.vertices());
-            fans.copied()
-                .chain(quads.clone())
-                .try_for_each(|vertex| vertex.write(writer))
-        })?;
-        let count = |vertices: usize| {
-            u32::try_from(vertices).map_err(|_| internal("a glyph run has too many vertices"))
+        let quads = session.upload_vertices(&quads.collect::<Vec<_>>())?;
+        let count = |items: usize| {
+            u32::try_from(items).map_err(|_| internal("a glyph run has too many vertices"))
         };
-        let (mut layers, mut start) = (Vec::with_capacity(self.layers.len()), 0);
+        let (mut layers, mut start) = (Vec::with_capacity(self.layers.len()), [0; 2]);
         for layer in &self.layers {
             let glyphs = &self.glyphs[layer.glyphs.clone()];
-            let end = start
-                + glyphs
-                    .iter()
-                    .map(|flat| flat.vertices().len())
-                    .sum::<usize>();
-            let fan = count(start)?..count(end)?;
+            let end = glyphs.iter().fold(start, |[vertices, rows], flat| {
+                [vertices + flat.vertices().len(), rows + flat.rows().len()]
+            });
+            let part = (
+                count(start[0])?..count(end[0])?,
+                count(start[1])?..count(end[1])?,
+            );
             let winding = match glyphs {
                 [flat] if flat.route != WindingRoute::Stencil8 => {
-                    let own = session.upload_vertices(flat.vertices())?;
+                    let own = session.upload_mesh(flat)?;
                     let own = Fan::new(session, flat, Some(own), uniform.clone())?;
                     own.winding(session, size, visible)?
                 }
@@ -170,7 +165,7 @@ impl RunShape {
                     texture,
                 )
             });
-            layers.push(ReadyLayer { fan, winding });
+            layers.push(ReadyLayer { part, winding });
             start = end;
         }
         let layout = &session.pipes.layouts.stencil_bg0_bgl;
@@ -178,15 +173,16 @@ impl RunShape {
         Ok(ReadyRun {
             group: bind(session, layout, &[binding]),
             offset: uniform.dynamic_offset()?,
-            vertices,
-            quads: count(fans)?,
+            mesh,
+            quads,
             layers,
         })
     }
 }
 
 struct ReadyLayer {
-    fan: Range<u32>,
+    /// Vertices and rows of its glyphs in the mesh.
+    part: (Range<u32>, Range<u32>),
     winding: Option<(wgpu::BindGroup, PooledTexture)>,
 }
 
@@ -194,9 +190,9 @@ struct ReadyLayer {
 pub(super) struct ReadyRun {
     group: wgpu::BindGroup,
     offset: u32,
-    /// The fans, then one quad per layer.
-    vertices: UploadSlice,
-    quads: u32,
+    mesh: Mesh,
+    /// One per layer.
+    quads: UploadSlice,
     layers: Vec<ReadyLayer>,
 }
 
@@ -204,28 +200,24 @@ impl ReadyRun {
     /// Leaves the stencil at 0 exactly where no glyph covers a sample.
     pub(super) fn stencil(&self, pass: &mut wgpu::RenderPass<'_>, pipes: &GpuPipelines) {
         pass.set_bind_group(0, &self.group, &[self.offset]);
-        pass.set_vertex_buffer(0, self.vertices.buffer_slice());
-        for (layer, quad) in self.layers.iter().zip((self.quads..).step_by(6)) {
+        let pipelines = [&pipes.stencil_run_4x, &pipes.rows.run_4x];
+        for (quad, layer) in (0..).step_by(6).zip(&self.layers) {
             if let Some((winding, _)) = &layer.winding {
                 pass.set_pipeline(&pipes.high_winding_to_stencil_4x);
                 pass.set_bind_group(1, winding, &[]);
                 pass.draw(0..3, 0..1);
             } else {
-                pass.set_pipeline(&pipes.stencil_run_4x);
-                pass.draw(layer.fan.clone(), 0..1);
+                draw_mesh(pass, &self.mesh, pipelines, layer.part.clone());
             }
             // The cover also tests the bits that the last layer wound.
-            if quad + 6 < self.vertex_count() {
+            if quad as usize / 6 + 1 < self.layers.len() {
                 pass.set_pipeline(&pipes.stencil_run_commit_4x);
+                pass.set_vertex_buffer(0, self.quads.buffer_slice());
                 pass.set_stencil_reference(RUN_COVERED);
                 pass.draw(quad..quad + 6, 0..1);
                 pass.set_stencil_reference(0);
             }
         }
-    }
-
-    fn vertex_count(&self) -> u32 {
-        self.quads + 6 * self.layers.len() as u32
     }
 }
 

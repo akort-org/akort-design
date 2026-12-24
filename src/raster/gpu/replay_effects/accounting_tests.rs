@@ -262,7 +262,7 @@ fn gpu_composites_charge_every_load_of_every_sample() {
         assert_eq!(flat.route, route);
         let fan = fan_cost(&flat, FRAME);
         let lerp = charged(&mut session, |s| {
-            lerp_into_path(s, &flat, RULE, REGION, &image, 0.5).unwrap();
+            lerp_into_path(s, &flat, REGION, &image, 0.5).unwrap();
         });
         let texels = fan.texels + (loads + 1) * REGION_SAMPLES;
         assert_eq!(lerp, (fan.draws + draws + 1, texels), "{route:?}");

@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use super::boxes::DirtyBoxes;
-use super::{
-    GpuCost, GpuReplaySession, UploadSlice, high_winding_overhead, internal, msaa_samples,
-};
+use super::{GpuCost, GpuReplaySession, high_winding_overhead, internal, msaa_samples};
 use crate::error::DesignResult;
-use crate::raster::gpu::flatten::FlattenedPath;
+use crate::raster::gpu::curve_rows::Mesh;
+use crate::raster::gpu::flatten::{FlattenedPath, doubled_area};
 use crate::raster::gpu::replay_draw;
 
 /// Cost of one fan plus its high-winding overhead; nothing for an empty path.
@@ -22,9 +21,9 @@ pub fn scissored_fan_cost(flat: &FlattenedPath, area: FrameArea, frame: [u32; 2]
     }
     let samples = flat.scissored_sample_ops(area.min, area.max);
     // Winding textures are as large as the frame, whatever the scissor.
-    GpuCost::new(1, samples).plus(high_winding_overhead(
+    GpuCost::new(flat.draws(), samples).plus(high_winding_overhead(
         flat.route,
-        flat.fan_triangles(),
+        flat.winding_chunks(),
         frame,
     ))
 }
@@ -120,27 +119,15 @@ impl FrameArea {
     }
 }
 
-/// Whether `flat` is one contour that winds at most once and `visit` accepts all its edges.
+/// Whether `visit` accepts all edges of the polygon known inside `flat`, one contour that winds at most once.
 fn every_edge(flat: &FlattenedPath, mut visit: impl FnMut([f64; 2], [f64; 2]) -> bool) -> bool {
-    // Contours with a common anchor overlap there, so together they would wind twice.
-    if flat.is_empty() || flat.max_winding_bound != 1 {
-        return false;
-    }
-    let mut edge = |from: [f32; 2], to: [f32; 2]| visit(from.map(f64::from), to.map(f64::from));
-    let triangles = flat.vertices().as_chunks::<3>().0;
-    let Some(anchor) = triangles.first().map(|[anchor, ..]| anchor.pos) else {
-        return false;
-    };
-    let mut last = anchor;
-    for [start, from, to] in triangles {
-        // The fan skips triangles at the anchor, whose two edges still belong to the outline.
-        let joined = from.pos == last || (edge(last, anchor) && edge(anchor, from.pos));
-        if start.pos != anchor || !joined || !edge(from.pos, to.pos) {
-            return false;
-        }
-        last = to.pos;
-    }
-    edge(last, anchor)
+    let polygon = flat.inscribed();
+    let nexts = polygon.iter().cycle().skip(1);
+    !polygon.is_empty()
+        && polygon
+            .iter()
+            .zip(nexts)
+            .all(|(from, to)| visit(from.map(f64::from), to.map(f64::from)))
 }
 
 /// Whether `flat` certainly fills all of `area`, which holds for the inside of convex outlines.
@@ -173,16 +160,7 @@ pub(super) fn filled_core(
         return None;
     }
     let ends = [core.min[across], core.max[across]].map(f64::from);
-    let turn: f64 = flat
-        .vertices()
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|triangle| {
-            let [[ax, ay], [bx, by], [cx, cy]] = triangle.map(|v| v.pos.map(f64::from));
-            (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-        })
-        .sum();
+    let turn = doubled_area(flat.inscribed());
     let (mut low, mut high) = (f64::from(area.min[axis]), f64::from(area.max[axis]));
     let single = every_edge(flat, |a, b| {
         // Points inside satisfy `along * (v - a[axis]) + rest >= 0` at both ends.
@@ -226,7 +204,7 @@ pub struct ActiveClip {
     pub flat: Arc<FlattenedPath>,
     pub inverted: bool,
     /// Uploaded by the first mark; most clips only ever move the scissor.
-    pub vertices: Option<UploadSlice>,
+    pub mesh: Option<Mesh>,
     /// Pixels that the boxes of this clip and of those below it leave; nothing is drawn elsewhere.
     scissor: FrameArea,
     /// Whether the depth in the frame's `marked_area` holds a mark of this clip.
@@ -339,7 +317,7 @@ impl GpuReplaySession<'_> {
         self.current_frame_mut()?.clip_stack.push(ActiveClip {
             flat,
             inverted,
-            vertices: None,
+            mesh: None,
             scissor,
             marked: false,
         });
@@ -427,10 +405,10 @@ impl GpuReplaySession<'_> {
 
     fn upload_clip(&mut self, index: usize) -> DesignResult<()> {
         let clip = &self.current_frame()?.clip_stack[index];
-        if clip.vertices.is_none() && !clip.flat.is_empty() {
+        if clip.mesh.is_none() && !clip.flat.is_empty() {
             let flat = Arc::clone(&clip.flat);
-            let vertices = self.upload_vertices(flat.vertices())?;
-            self.current_frame_mut()?.clip_stack[index].vertices = Some(vertices);
+            let mesh = self.upload_mesh(&flat)?;
+            self.current_frame_mut()?.clip_stack[index].mesh = Some(mesh);
         }
         Ok(())
     }

@@ -40,6 +40,58 @@ fn vs_stencil(v: PosVertex) -> @invariant @builtin(position) vec4<f32> {
     return target_to_clip(v.pos, 0.0);
 }
 
+// Byte layout of `CurveRow`: a texel row with a winding of 1 or -1, and `start[k] <= x < end[k]` for sample k.
+struct CurveRowIn {
+    @location(0) row_and_winding: vec2<u32>,
+    @location(1) start: vec4<u32>,
+    @location(2) end: vec4<u32>,
+}
+
+struct CurveRowOut {
+    @invariant @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) start: vec4<u32>,
+    @location(1) @interpolate(flat) end: vec4<u32>,
+}
+
+// Two triangles over the texels of a row, counter-clockwise on the screen for winding 1.
+@vertex
+fn vs_curve_row(@builtin(vertex_index) corner: u32, row: CurveRowIn) -> CurveRowOut {
+    // An uncovered sample has a start and an end of 0.
+    let starts = select(vec4<u32>(0xFFFFu), row.start, row.end > vec4<u32>(0u));
+    let left = min(min(starts.x, starts.y), min(starts.z, starts.w));
+    let right = max(max(row.end.x, row.end.y), max(row.end.z, row.end.w));
+    let is_clockwise = row.row_and_winding.y != 1u;
+    let is_right = (((0x2Cu >> corner) & 1u) == 1u) != is_clockwise;
+    let y = row.row_and_winding.x + ((0x32u >> corner) & 1u);
+    var out: CurveRowOut;
+    out.pos = target_to_clip(vec2<f32>(f32(select(left, right, is_right)), f32(y)), 0.0);
+    out.start = row.start;
+    out.end = row.end;
+    return out;
+}
+
+fn row_samples(pos: vec4<f32>, start: vec4<u32>, end: vec4<u32>) -> u32 {
+    let x = vec4<u32>(u32(pos.x));
+    let bits = select(vec4<u32>(0u), vec4<u32>(1u, 2u, 4u, 8u), (start <= x) & (x < end));
+    return bits.x | bits.y | bits.z | bits.w;
+}
+
+@fragment
+fn fs_curve_row(row: CurveRowOut) -> @builtin(sample_mask) u32 {
+    return row_samples(row.pos, row.start, row.end);
+}
+
+struct RowWinding {
+    @location(0) winding: vec4<f32>,
+    @builtin(sample_mask) samples: u32,
+}
+
+@fragment
+fn fs_curve_row_r16f(row: CurveRowOut, @builtin(front_facing) ff: bool) -> RowWinding {
+    let samples = row_samples(row.pos, row.start, row.end);
+    return RowWinding(vec4<f32>(select(-1.0, 1.0, ff), 0.0, 0.0, 0.0), samples);
+}
+
 @vertex
 fn vs_cover_quad(v: PosVertex) -> @invariant @builtin(position) vec4<f32> {
     return target_to_clip(v.pos, 0.0);

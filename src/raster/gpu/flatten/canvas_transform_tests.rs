@@ -1,6 +1,7 @@
 use super::*;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb};
+use crate::raster::exact::curve::CurveRow;
 use crate::raster::gpu::flatten::{FlattenedPath, FrameFlattenTracker, flatten_path};
 
 const STEP: f32 = 1.0 / 256.0;
@@ -111,6 +112,19 @@ fn flatten(canvas_ts: CanvasTransform) -> FlattenedPath {
     flatten_path(&curved(), rule, &canvas_ts, size, &budget, &mut frame).unwrap()
 }
 
+/// Spans of all rows, counted from `origin` and cut there.
+fn visible_rows(rows: &[CurveRow], [x, y]: [u16; 2]) -> Vec<(u16, i16, [[u16; 2]; 4])> {
+    let below = rows.iter().filter(|row| row.row >= y);
+    let cut = below.map(|row| {
+        let spans = std::array::from_fn(|pass| {
+            let [start, end] = [row.start[pass], row.end[pass]].map(|v| v.saturating_sub(x));
+            if start < end { [start, end] } else { [0; 2] }
+        });
+        (row.row - y, row.winding, spans)
+    });
+    cut.filter(|(.., spans)| *spans != [[0; 2]; 4]).collect()
+}
+
 #[test]
 fn vertices_in_two_frames_differ_by_exactly_the_shift() {
     let (sin, cos) = 33.0_f32.to_radians().sin_cos();
@@ -123,13 +137,15 @@ fn vertices_in_two_frames_differ_by_exactly_the_shift() {
     ] {
         let whole = CanvasTransform::new(viewport, scene, [0; 2]);
         let expected = flatten(whole);
-        assert!(expected.vertices().len() > 100);
+        assert!(expected.rows().len() > 10);
         for origin in [[512, 1024], [1, 777], [1733, 2049]] {
+            let rows = visible_rows(expected.rows(), origin);
             let expected: Vec<_> = expected
                 .vertices()
                 .iter()
-                .map(|v| [0, 1].map(|axis: usize| v.pos[axis] - origin[axis] as f32))
+                .map(|v| [0, 1].map(|axis: usize| v.pos[axis] - f32::from(origin[axis])))
                 .collect();
+            let origin = origin.map(i32::from);
             let halves = origin.map(|v| v / 2);
             let rest = [0, 1].map(|axis: usize| origin[axis] - halves[axis]);
             for shifted in [
@@ -137,6 +153,7 @@ fn vertices_in_two_frames_differ_by_exactly_the_shift() {
                 CanvasTransform::new(viewport, scene, halves).cropped_at(rest),
             ] {
                 let found = flatten(shifted);
+                assert_eq!(visible_rows(found.rows(), [0; 2]), rows, "{scene:?}");
                 let found: Vec<_> = found.vertices().iter().map(|v| v.pos).collect();
                 assert_eq!(found, expected, "{scene:?} from {origin:?}");
             }

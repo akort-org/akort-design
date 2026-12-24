@@ -8,11 +8,12 @@ use super::MaskRegion;
 use crate::error::DesignResult;
 use crate::raster::display_list::PathFillRule;
 use crate::raster::exact::paint_space::PaintSpace;
+use crate::raster::gpu::curve_rows::{Mesh, ROW_CORNERS};
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use crate::raster::gpu::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{PAINT_KIND_SOLID, PaintUniform, PosVertex};
-use crate::raster::gpu::pipelines::{MSAA_SAMPLES, paint_uniform_binding};
+use crate::raster::gpu::pipelines::{GpuPipelines, MSAA_SAMPLES, paint_uniform_binding};
 use crate::raster::gpu::replay_effects::Region;
 use crate::raster::gpu::replay_state::{FrameArea, GpuReplaySession, UploadSlice};
 
@@ -230,67 +231,81 @@ pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
     }
 }
 
-/// An uploaded path fan with the uniform that holds its viewport.
-pub(super) struct Fan<'f> {
+/// The color attachment that a stencil pass has besides its stencil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::raster::gpu) enum FanTarget {
+    Color,
+    Coverage,
+}
+
+/// Part of a path: vertices of its fan, then rows.
+type Part = (Range<u32>, Range<u32>);
+
+/// An uploaded path with the uniform that holds its viewport.
+pub(in crate::raster::gpu) struct Fan<'f> {
     flat: &'f FlattenedPath,
-    /// `None` for an empty path, which draws nothing.
-    vertices: Option<UploadSlice>,
+    mesh: Mesh,
     group: wgpu::BindGroup,
     offset: u32,
     _uniform: UploadSlice,
 }
 
 impl<'f> Fan<'f> {
-    pub(super) fn new(
+    /// Without a `mesh`, as for an empty path, it draws nothing.
+    pub(in crate::raster::gpu) fn new(
         session: &GpuReplaySession<'_>,
         flat: &'f FlattenedPath,
-        vertices: Option<UploadSlice>,
+        mesh: Option<Mesh>,
         uniform: UploadSlice,
     ) -> DesignResult<Self> {
         let layout = &session.pipes.layouts.stencil_bg0_bgl;
         let binding = paint_uniform_binding(uniform.buffer.buffer());
         Ok(Self {
             flat,
-            vertices,
+            mesh: mesh.unwrap_or_default(),
             group: bind(session, layout, &[binding]),
             offset: uniform.dynamic_offset()?,
             _uniform: uniform,
         })
     }
 
-    fn vertex_count(&self) -> u32 {
-        self.flat.vertices().len() as u32
+    fn all(&self) -> Part {
+        let count = |items: usize| 0..items as u32;
+        (
+            count(self.flat.vertices().len()),
+            count(self.flat.rows().len()),
+        )
     }
 
     fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
-        range: Range<u32>,
+        pipelines: [&wgpu::RenderPipeline; 2],
+        part: Part,
     ) {
-        if let Some(vertices) = &self.vertices {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.group, &[self.offset]);
-            pass.set_vertex_buffer(0, vertices.buffer_slice());
-            pass.draw(range, 0..1);
-        }
+        pass.set_bind_group(0, &self.group, &[self.offset]);
+        draw_mesh(pass, &self.mesh, pipelines, part);
     }
 
-    /// Winds the stencil with the pipeline for the path's own fill rule.
-    pub(super) fn stencil(
+    /// Winds the stencil with the pipelines for the path's own fill rule.
+    pub(in crate::raster::gpu) fn stencil(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        nonzero: &wgpu::RenderPipeline,
-        even_odd: &wgpu::RenderPipeline,
+        pipes: &GpuPipelines,
+        target: FanTarget,
     ) {
-        let pipeline = match self.flat.fill_rule {
-            PathFillRule::NonZero => nonzero,
-            PathFillRule::EvenOdd => even_odd,
+        use PathFillRule::{EvenOdd, NonZero};
+        let rows = &pipes.rows;
+        let pipelines = match (self.flat.fill_rule, target) {
+            (NonZero, FanTarget::Color) => [&pipes.stencil_nonzero_4x, &rows.nonzero_4x],
+            (EvenOdd, FanTarget::Color) => [&pipes.stencil_evenodd_4x, &rows.evenodd_4x],
+            (NonZero, FanTarget::Coverage) => [&pipes.stencil_nonzero_r8_4x, &rows.nonzero_r8_4x],
+            (EvenOdd, FanTarget::Coverage) => [&pipes.stencil_evenodd_r8_4x, &rows.evenodd_r8_4x],
         };
-        self.draw(pass, pipeline, 0..self.vertex_count());
+        self.draw(pass, pipelines, self.all());
     }
 
-    pub(super) fn fullscreen(
+    pub(in crate::raster::gpu) fn fullscreen(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &wgpu::RenderPipeline,
@@ -309,7 +324,7 @@ impl<'f> Fan<'f> {
         session: &mut GpuReplaySession<'_>,
         target: &wgpu::TextureView,
         area: FrameArea,
-        range: Range<u32>,
+        part: Part,
     ) {
         let pipes = session.pipes;
         let mut pass = clearing_pass(&mut session.encoder, "winding-fan", target);
@@ -319,12 +334,16 @@ impl<'f> Fan<'f> {
         let [x, y] = area.min;
         let [w, h] = area.size();
         pass.set_scissor_rect(x, y, w, h);
-        self.draw(&mut pass, &pipes.high_winding_r16f_4x, range);
+        let pipelines = [
+            &pipes.high_winding_r16f_4x,
+            &pipes.rows.high_winding_r16f_4x,
+        ];
+        self.draw(&mut pass, pipelines, part);
     }
 
     /// Float winding of paths that overflow the stencil, scissored to `area` so rasterized
     /// samples match `scissored_fan_cost`.
-    pub(super) fn winding(
+    pub(in crate::raster::gpu) fn winding(
         &self,
         session: &mut GpuReplaySession<'_>,
         size: [u32; 2],
@@ -336,7 +355,7 @@ impl<'f> Fan<'f> {
         let single = acquire_msaa(session, PoolTextureFormat::R16Float, size)?;
         let single_view = view(&single);
         if self.flat.route == WindingRoute::HighWindingR16Float {
-            self.accumulate(session, &single_view, area, 0..self.vertex_count());
+            self.accumulate(session, &single_view, area, self.all());
             return Ok(Some(single));
         }
 
@@ -353,13 +372,14 @@ impl<'f> Fan<'f> {
             "winding-total",
             &totals[0],
         ));
-        let (count, chunk) = (self.vertex_count(), 3 * RG16_FLOAT_CHUNK_TRIANGLES);
+        let (vertices, rows) = self.all();
+        let fans = chunks(vertices, 3 * RG16_FLOAT_CHUNK_TRIANGLES).map(|part| (part, 0..0));
+        let rows = chunks(rows, RG16_FLOAT_CHUNK_TRIANGLES).map(|part| (0..0, part));
         let [x, y] = area.min;
         let [w, h] = area.size();
         let mut current = 0;
-        for start in (0..count).step_by(chunk) {
-            let end = start.saturating_add(chunk as u32).min(count);
-            self.accumulate(session, &single_view, area, start..end);
+        for part in fans.chain(rows) {
+            self.accumulate(session, &single_view, area, part);
             let next = 1 - current;
             let mut pass = clearing_pass(&mut session.encoder, "winding-carry", &totals[next]);
             if !area.is_empty() {
@@ -370,6 +390,31 @@ impl<'f> Fan<'f> {
             current = next;
         }
         Ok(Some(if current == 0 { even } else { odd }))
+    }
+}
+
+fn chunks(all: Range<u32>, chunk: usize) -> impl Iterator<Item = Range<u32>> {
+    let end = all.end;
+    all.step_by(chunk)
+        .map(move |start| start..start.saturating_add(chunk as u32).min(end))
+}
+
+/// Draws a part of `mesh` with the pipelines for fans and for rows; group 0 must be set.
+pub(super) fn draw_mesh(
+    pass: &mut wgpu::RenderPass<'_>,
+    mesh: &Mesh,
+    [fan, row]: [&wgpu::RenderPipeline; 2],
+    (vertices, rows): Part,
+) {
+    if let Some(slice) = mesh.fan.as_ref().filter(|_| !vertices.is_empty()) {
+        pass.set_pipeline(fan);
+        pass.set_vertex_buffer(0, slice.buffer_slice());
+        pass.draw(vertices, 0..1);
+    }
+    if let Some(slice) = mesh.rows.as_ref().filter(|_| !rows.is_empty()) {
+        pass.set_pipeline(row);
+        pass.set_vertex_buffer(0, slice.buffer_slice());
+        pass.draw(0..ROW_CORNERS, rows);
     }
 }
 

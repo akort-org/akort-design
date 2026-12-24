@@ -3,8 +3,13 @@
 use kurbo::{Affine, Point, Vec2};
 use tiny_skia::Transform;
 
+use crate::error::DesignResult;
 use crate::ir::Transform2D;
-use crate::raster::exact::curve::{UNITS_PER_TEXEL, nearest_unit};
+use crate::raster::display_list::RoundedOutline;
+use crate::raster::effects::UPRIGHT_SLACK;
+use crate::raster::exact::curve::{
+    GridPoint, RectUse, RoundedRect, UNITS_PER_TEXEL, nearest_unit, snap_point,
+};
 use crate::raster::transforms::transform2d_to_affine;
 
 /// Node-local units to canvas texels; rounding comes before the whole-texel shift into the frame, so every frame gets the same shapes.
@@ -62,16 +67,40 @@ impl CanvasTransform {
         [x0 - x, y0 - y, x1 - x, y1 - y]
     }
 
+    pub(super) fn origin(&self) -> [i32; 2] {
+        self.origin
+    }
+
     /// The frame texel of a vertex, on the grid of 1/256 texel that cards snap to.
     pub(super) fn vertex(&self, point: Point) -> [f32; 2] {
         let point = self.to_canvas * point;
-        let place = |v: f64, origin: i32| {
-            (nearest_unit(v) / f64::from(UNITS_PER_TEXEL) - f64::from(origin)) as f32
-        };
-        [
-            place(point.x, self.origin[0]),
-            place(point.y, self.origin[1]),
-        ]
+        to_frame([point.x, point.y].map(nearest_unit), self.origin)
+    }
+
+    /// [`Self::vertex`] in units of the canvas; fails far outside of any canvas.
+    pub(super) fn grid_point(&self, point: Point) -> DesignResult<GridPoint> {
+        let point = self.to_canvas * point;
+        snap_point([point.x, point.y])
+    }
+
+    /// A point of the canvas grid in texels of the frame.
+    pub(super) fn in_frame_texels(&self, point: GridPoint) -> [f32; 2] {
+        to_frame(point.map(f64::from), self.origin)
+    }
+
+    /// The rounded rect on the canvas; `None` if it is turned or stretched, which leaves its corners cubic.
+    pub(super) fn rounded(&self, outline: &RoundedOutline) -> Option<RoundedRect> {
+        let [sx, ky, kx, sy, tx, ty] = self.to_canvas.as_coeffs();
+        let (across, down) = (sx.abs(), sy.abs());
+        let slack = across.min(down) * UPRIGHT_SLACK;
+        let is_upright = kx.abs().max(ky.abs()) <= slack && (across - down).abs() <= slack;
+        let [x0, y0, x1, y1] = outline.rect.map(f64::from);
+        is_upright.then(|| RoundedRect {
+            edges: [x0 * sx + tx, y0 * sy + ty, x1 * sx + tx, y1 * sy + ty],
+            radii: outline.radii.map(|radius| f64::from(radius) * across),
+            is_smoothed: outline.is_smoothed,
+            used_as: RectUse::Area,
+        })
     }
 
     /// Largest singular value of the linear part: the most any local length can stretch.
@@ -87,6 +116,12 @@ impl CanvasTransform {
     pub(super) fn is_finite(&self) -> bool {
         self.to_canvas.is_finite()
     }
+}
+
+/// Units of the canvas in texels of a frame at `origin`.
+pub(super) fn to_frame(units: [f64; 2], origin: [i32; 2]) -> [f32; 2] {
+    let unit = f64::from(UNITS_PER_TEXEL);
+    [0, 1].map(|axis: usize| (units[axis] / unit - f64::from(origin[axis])) as f32)
 }
 
 /// A frame that starts where the canvas does.

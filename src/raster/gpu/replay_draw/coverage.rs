@@ -4,8 +4,8 @@ use wgpu::BindingResource as Binding;
 
 use super::boolean::{MaskSource, Morph, average_mask, combine_masks, morph, move_mask};
 use super::encode::{
-    Cover, CoverInputs, Fan, PixelRect, acquire_mask, acquire_msaa, bind, cleared, clearing_pass,
-    msaa_texels, view, white_uniform,
+    Cover, CoverInputs, Fan, FanTarget, PixelRect, acquire_mask, acquire_msaa, bind, cleared,
+    clearing_pass, msaa_texels, view, white_uniform,
 };
 use super::{BooleanStroke, DrawState};
 use crate::error::{DesignError, DesignResult};
@@ -15,7 +15,7 @@ use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule, PathVerb,
 };
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture};
-use crate::raster::gpu::flatten::CanvasTransform;
+use crate::raster::gpu::flatten::{CanvasTransform, Outline};
 use crate::raster::gpu::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
 use crate::raster::gpu::replay::{boolean_expr, path_data};
 use crate::raster::gpu::replay_state::{
@@ -100,7 +100,7 @@ fn boolean_bounds(
             path, transform, ..
         } => {
             let canvas_ts = session.canvas_ts(*transform)?;
-            let bounds = canvas_path_bounds(path_data(dl, *path)?, &canvas_ts);
+            let bounds = canvas_path_bounds(path_data(dl, *path)?.cubic(), &canvas_ts);
             return Ok(bounds.map(PixelRect::touching));
         }
         BooleanExpr::Combine { op, children } => (*op, children),
@@ -179,7 +179,7 @@ pub(super) fn canvas_path_bounds(path: &PathData, canvas_ts: &CanvasTransform) -
 /// Pixels of a mask of `size` that [`rasterize_path`] fills with 255; encodes nothing.
 pub(super) fn opaque_core(
     session: &mut GpuReplaySession<'_>,
-    path: &PathData,
+    path: Outline<'_>,
     fill_rule: PathFillRule,
     mask_ts: &CanvasTransform,
     size: [u32; 2],
@@ -199,7 +199,7 @@ pub(super) fn opaque_core(
 /// Unclipped 1x coverage of a path in a new mask of `size`; `None` when it covers nothing.
 pub(super) fn rasterize_path(
     session: &mut GpuReplaySession<'_>,
-    path: &PathData,
+    path: Outline<'_>,
     fill_rule: PathFillRule,
     mask_ts: &CanvasTransform,
     size: [u32; 2],
@@ -214,7 +214,7 @@ pub(super) fn rasterize_path(
 /// [`rasterize_path`] that keeps 0 or 1 for each sample.
 fn rasterize_samples(
     session: &mut GpuReplaySession<'_>,
-    path: &PathData,
+    path: Outline<'_>,
     fill_rule: PathFillRule,
     mask_ts: &CanvasTransform,
     size: [u32; 2],
@@ -229,11 +229,11 @@ fn rasterize_samples(
     session.charge(fan_cost(&flat, size).plus(extra))?;
 
     let quad = session.upload_vertices(&area.quad())?;
-    let vertices = session.upload_vertices(flat.vertices())?;
+    let mesh = session.upload_mesh(&flat)?;
     let uniform = session.upload_paint_uniform(&white_uniform(size))?;
     let samples = acquire_msaa(session, PoolTextureFormat::R8Unorm, size)?;
     let depth_stencil = acquire_msaa(session, PoolTextureFormat::Depth24PlusStencil8, size)?;
-    let fan = Fan::new(session, &flat, Some(vertices), uniform.clone())?;
+    let fan = Fan::new(session, &flat, Some(mesh), uniform.clone())?;
     let winding = fan.winding(session, size, FrameArea::full(size))?;
     let inputs = CoverInputs {
         winding: winding.as_ref(),
@@ -262,11 +262,7 @@ fn rasterize_samples(
             ..Default::default()
         });
     if winding.is_none() {
-        fan.stencil(
-            &mut pass,
-            &pipes.stencil_nonzero_r8_4x,
-            &pipes.stencil_evenodd_r8_4x,
-        );
+        fan.stencil(&mut pass, pipes, FanTarget::Coverage);
         cover.draw(&mut pass, &pipes.boolean_leaf_r8_4x, None);
     } else {
         cover.draw(&mut pass, &pipes.boolean_leaf_hw_r8_4x, None);

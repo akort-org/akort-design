@@ -8,6 +8,7 @@ use std::num::NonZeroU64;
 
 use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
+use super::curve_rows::ROW_LAYOUT;
 use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex};
 use super::replay_draw::BooleanPipelines;
@@ -177,6 +178,17 @@ impl GpuDummies {
     }
 }
 
+/// Draws the rows of a path with the stencil or blend state of the fan pipeline of the same name.
+#[derive(Debug)]
+pub struct RowPipelines {
+    pub nonzero_4x: wgpu::RenderPipeline,
+    pub evenodd_4x: wgpu::RenderPipeline,
+    pub run_4x: wgpu::RenderPipeline,
+    pub nonzero_r8_4x: wgpu::RenderPipeline,
+    pub evenodd_r8_4x: wgpu::RenderPipeline,
+    pub high_winding_r16f_4x: wgpu::RenderPipeline,
+}
+
 /// Every pipeline of the renderer; `_4x` targets are multisampled and `_1x` targets are not.
 #[derive(Debug)]
 pub struct GpuPipelines {
@@ -188,6 +200,8 @@ pub struct GpuPipelines {
     /// Stencil fans for passes with an `Rgba8Unorm` color attachment.
     pub stencil_nonzero_4x: wgpu::RenderPipeline,
     pub stencil_evenodd_4x: wgpu::RenderPipeline,
+    /// Rows next to the fans, which they must follow or precede in the same pass.
+    pub rows: RowPipelines,
     /// Winds glyphs of a run below [`RUN_COVERED`].
     pub stencil_run_4x: wgpu::RenderPipeline,
     /// Turns any winding below [`RUN_COVERED`] into that bit, which must be the stencil reference.
@@ -298,6 +312,10 @@ impl GpuPipelines {
         let composite_layout = layout("composite", &[&l.composite_bg0_bgl, &l.composite_bg1_bgl]);
 
         let fan = Program::vertices(&stencil_module, &stencil_layout, "vs_stencil");
+        let rows = Program {
+            buffers: &[Some(ROW_LAYOUT)],
+            ..Program::fullscreen(&stencil_module, &stencil_layout, "vs_curve_row")
+        };
         let clip = Program::fullscreen(&stencil_module, &stencil_layout, "vs_fullscreen_depth");
         let winding = Program::fullscreen(&stencil_module, &winding_layout, "vs_fullscreen_depth");
         let paint = Program::vertices(&paint_module, &paint_layout, "vs_cover");
@@ -319,6 +337,10 @@ impl GpuPipelines {
         let stencil_fan = |label, format, stencil| {
             let state = depth_stencil(Compare::Always, false, stencil);
             mark(label, &fan, "fs_no_color", format, state)
+        };
+        let row_fan = |label, format, stencil| {
+            let state = depth_stencil(Compare::Always, false, stencil);
+            mark(label, &rows, "fs_curve_row", format, state)
         };
         let clip_8bit = |label, rejected| {
             let state = depth_stencil(Compare::Always, true, resetting_stencil(rejected));
@@ -355,6 +377,19 @@ impl GpuPipelines {
 
             stencil_nonzero_4x: stencil_fan("stencil_nonzero_4x", COLOR_FORMAT, nonzero_fan()),
             stencil_evenodd_4x: stencil_fan("stencil_evenodd_4x", COLOR_FORMAT, even_odd_fan()),
+            rows: RowPipelines {
+                nonzero_4x: row_fan("rows_nonzero_4x", COLOR_FORMAT, nonzero_fan()),
+                evenodd_4x: row_fan("rows_evenodd_4x", COLOR_FORMAT, even_odd_fan()),
+                run_4x: row_fan("rows_run_4x", COLOR_FORMAT, run_fan()),
+                nonzero_r8_4x: row_fan("rows_nonzero_r8_4x", COVERAGE_FORMAT, nonzero_fan()),
+                evenodd_r8_4x: row_fan("rows_evenodd_r8_4x", COVERAGE_FORMAT, even_odd_fan()),
+                high_winding_r16f_4x: rows.pipeline(
+                    device,
+                    "rows_high_winding_r16f_4x",
+                    "fs_curve_row_r16f",
+                    Target::msaa(WINDING_FORMAT).blend(Some(ADDITIVE)),
+                ),
+            },
             stencil_run_4x: stencil_fan("stencil_run_4x", COLOR_FORMAT, run_fan()),
             stencil_run_commit_4x: stencil_fan("stencil_run_commit_4x", COLOR_FORMAT, run_commit()),
             stencil_nonzero_r8_4x: stencil_fan(
@@ -614,8 +649,18 @@ pub(super) struct Program<'a> {
     module: &'a wgpu::ShaderModule,
     layout: &'a wgpu::PipelineLayout,
     vertex: &'static str,
-    reads_vertices: bool,
+    buffers: &'static [Option<wgpu::VertexBufferLayout<'static>>],
 }
+
+const POSITIONS: &[Option<wgpu::VertexBufferLayout<'static>>] = &[Some(wgpu::VertexBufferLayout {
+    array_stride: PosVertex::SIZE as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &[wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 0,
+        shader_location: 0,
+    }],
+})];
 
 impl<'a> Program<'a> {
     fn vertices(
@@ -627,7 +672,7 @@ impl<'a> Program<'a> {
             module,
             layout,
             vertex,
-            reads_vertices: true,
+            buffers: POSITIONS,
         }
     }
 
@@ -637,7 +682,7 @@ impl<'a> Program<'a> {
         vertex: &'static str,
     ) -> Self {
         Self {
-            reads_vertices: false,
+            buffers: &[],
             ..Self::vertices(module, layout, vertex)
         }
     }
@@ -649,15 +694,6 @@ impl<'a> Program<'a> {
         fragment: &str,
         target: Target,
     ) -> wgpu::RenderPipeline {
-        let positions = [Some(wgpu::VertexBufferLayout {
-            array_stride: PosVertex::SIZE as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 0,
-                shader_location: 0,
-            }],
-        })];
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(self.layout),
@@ -665,7 +701,7 @@ impl<'a> Program<'a> {
                 module: self.module,
                 entry_point: Some(self.vertex),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: if self.reads_vertices { &positions } else { &[] },
+                buffers: self.buffers,
             },
             // Never culled: the stencil and high-winding fans need both orientations.
             primitive: wgpu::PrimitiveState::default(),

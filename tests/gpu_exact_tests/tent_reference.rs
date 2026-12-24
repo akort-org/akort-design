@@ -1,17 +1,16 @@
 //! Shadows of rounded rects at single samples, from the Rust functions of `raster::exact` and integer outlines.
 
 use akort_design::ir::{BlendMode, ColorRgba, Transform2D};
-use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
-    DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, PathId,
+    DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
 };
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow, TentTables};
 use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, blend, dithered, store};
-use akort_design::raster::gpu::flatten::{FrameFlattenTracker, flatten_path};
 
+use super::curve_reference::{Placed, Region};
 use super::effect_sources::outline;
-use super::harness::{Canvas, View, list};
+use super::harness::{Canvas, View};
 
 /// One shadow and the node that casts it; lengths are in output pixels before the view's effect scale.
 #[derive(Debug, Clone, Copy)]
@@ -131,69 +130,19 @@ pub fn texel_and_pass(view: View, at: [u32; 2]) -> ([i32; 2], usize) {
     (sixteenths.map(|v| (v / 16) as i32), pass)
 }
 
-/// The edges of a path's fan in 1/256 texel, where the renderer puts its vertices.
-pub struct Outline {
-    edges: Vec<[[i64; 2]; 2]>,
-    /// First and last corner of their box.
-    bounds: [[i64; 2]; 2],
-}
+/// A node's outline with cubic corners, as [`push_outline`] records it.
+pub struct Outline(Region);
 
 impl Outline {
     pub fn new(view: View, shape: ([f32; 4], f32), transform: Transform2D) -> Self {
         let (per_px, _) = scales(view);
-        let factor = per_px as f32;
-        let ts = Transform2D {
-            m00: transform.m00 * factor,
-            m01: transform.m01 * factor,
-            m02: transform.m02 * factor,
-            m10: transform.m10 * factor,
-            m11: transform.m11 * factor,
-            m12: transform.m12 * factor,
-        };
-        let mut path = None;
-        let dl = list(|b| path = Some(push_outline(b, shape)));
-        let flat = flatten_path(
-            dl.path(path.unwrap()).unwrap(),
-            PathFillRule::NonZero,
-            &ts.into(),
-            view.size.map(|side| side * per_px),
-            &RequestMemoryBudget::default(),
-            &mut FrameFlattenTracker::default(),
-        )
-        .unwrap();
-        let triangles = flat.vertices().as_chunks::<3>().0.iter();
-        let edges = triangles.flat_map(|corners| {
-            let [a, b, c] = corners.map(|corner| corner.pos.map(|v| (v * 256.0) as i64));
-            [[a, b], [b, c], [c, a]]
-        });
-        let edges: Vec<_> = edges.collect();
-        let along = |axis: usize| edges.iter().flatten().map(move |at| at[axis]);
-        let bounds = [
-            [0, 1].map(|axis| along(axis).min().unwrap()),
-            [0, 1].map(|axis| along(axis).max().unwrap()),
-        ];
-        Self { edges, bounds }
+        let path = PathData::from_tiny_skia_path(&outline(shape.0, shape.1));
+        let placed = Placed { transform, per_px };
+        Self(Region::of_path(&path, PathFillRule::NonZero, placed))
     }
 
-    /// Winding of a sample; one on an edge belongs to the shape right of it, or else below it.
     pub fn contains(&self, texel: [i32; 2], pass: usize) -> bool {
-        let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass];
-        let at = |axis: usize| i64::from(texel[axis]) * 256 + i64::from(sixteenths[axis]) * 16;
-        let (x, y) = (at(0), at(1));
-        let [[left, top], [right, bottom]] = self.bounds;
-        if x < left || x > right || y < top || y > bottom {
-            return false;
-        }
-        let turns = self.edges.iter().map(|&[from, to]| {
-            let (sign, [ax, ay], [bx, by]) = if from[1] < to[1] {
-                (1, from, to)
-            } else {
-                (-1, to, from)
-            };
-            let crosses = ay <= y && y < by && (x - ax) * (by - ay) >= (bx - ax) * (y - ay);
-            if crosses { sign } else { 0 }
-        });
-        turns.sum::<i32>() != 0
+        self.0.contains(texel, pass)
     }
 }
 

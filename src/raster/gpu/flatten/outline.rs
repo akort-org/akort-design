@@ -1,0 +1,185 @@
+//! What a path is filled with: its lines and exact curves on the canvas grid, or the circles of the rounded rect it was built from.
+
+use std::ops::Deref;
+
+use kurbo::{PathEl, Point};
+
+use super::{CanvasTransform, reject_non_finite};
+use crate::error::DesignResult;
+use crate::raster::display_list::{PathData, PathVerb, RoundedOutline};
+use crate::raster::exact::curve::{GridPoint, Segment};
+
+/// A path to fill or to clip with; Figma draws the corners of its rounded rect, if there is one, as true circles.
+#[derive(Debug, Clone, Copy)]
+pub struct Outline<'p> {
+    path: &'p PathData,
+    rounded: Option<RoundedOutline>,
+}
+
+impl<'p> Outline<'p> {
+    pub fn new(path: &'p PathData, rounded: Option<RoundedOutline>) -> Self {
+        Self { path, rounded }
+    }
+
+    /// The path alone, whose corners are the cubics of a stroke.
+    pub fn cubic(self) -> &'p PathData {
+        self.path
+    }
+
+    /// Upper bound on the edges of the fan, closing edges included.
+    pub(super) fn edges(&self) -> u64 {
+        // A rounded rect has as many corners and sides as its path or more.
+        let drawn = self.path.verbs.iter().filter(|verb| draws(**verb)).count();
+        (drawn + self.contours()).max(self.rounded.map_or(0, |_| 9)) as u64
+    }
+
+    /// Upper bound on the edges of all control polygons.
+    pub(super) fn control_edges(&self) -> usize {
+        self.path.points.len() + self.contours()
+    }
+
+    pub(super) fn curves(&self) -> usize {
+        let is_curve = |verb: &&PathVerb| matches!(verb, PathVerb::QuadTo | PathVerb::CubicTo);
+        let curves = self.path.verbs.iter().filter(is_curve).count();
+        curves.max(self.rounded.map_or(0, |_| 4))
+    }
+
+    /// Upper bound on the contours that get a fan.
+    pub(super) fn contours(&self) -> usize {
+        let (mut contours, mut starts) = (0, true);
+        for verb in &self.path.verbs {
+            contours += usize::from(starts && draws(*verb));
+            starts = !draws(*verb);
+        }
+        contours
+    }
+
+    /// Visits the outline as the frame of `canvas_ts` sees it; curves stay in units of the canvas.
+    pub(super) fn walk(
+        &self,
+        canvas_ts: &CanvasTransform,
+        visit: &mut impl FnMut(Step) -> DesignResult<()>,
+    ) -> DesignResult<()> {
+        if let Some(rect) = self.rounded.and_then(|rounded| canvas_ts.rounded(&rounded)) {
+            let sides = rect.outline()?;
+            visit(Step::Start(canvas_ts.in_frame_texels(sides[0].start())))?;
+            for side in sides {
+                visit(match side {
+                    Segment::Line([_, to]) => Step::Line(canvas_ts.in_frame_texels(to)),
+                    curve => Step::Curve(curve),
+                })?;
+            }
+            return visit(Step::Close);
+        }
+        let vertex = |point: Point| {
+            let vertex = canvas_ts.vertex(point);
+            reject_non_finite(vertex).map(|()| vertex)
+        };
+        let grid = |point: Point| -> DesignResult<GridPoint> {
+            vertex(point)?;
+            canvas_ts.grid_point(point)
+        };
+        let mut last = Point::ZERO;
+        for element in PathElements::new(self.path) {
+            let (step, end) = match element {
+                PathEl::MoveTo(p) => (Step::Start(vertex(p)?), p),
+                PathEl::LineTo(p) => (Step::Line(vertex(p)?), p),
+                PathEl::QuadTo(a, p) => {
+                    let points = [grid(last)?, grid(a)?, grid(p)?];
+                    (Step::Curve(Segment::Quad(points)), p)
+                }
+                PathEl::CurveTo(a, b, p) => {
+                    let points = [grid(last)?, grid(a)?, grid(b)?, grid(p)?];
+                    (Step::Curve(Segment::Cubic(points)), p)
+                }
+                PathEl::ClosePath => (Step::Close, last),
+            };
+            visit(step)?;
+            last = end;
+        }
+        Ok(())
+    }
+}
+
+impl<'p> From<&'p PathData> for Outline<'p> {
+    fn from(path: &'p PathData) -> Self {
+        Self::new(path, None)
+    }
+}
+
+impl Deref for Outline<'_> {
+    type Target = PathData;
+
+    fn deref(&self) -> &PathData {
+        self.path
+    }
+}
+
+/// Lines in texels of the frame, curves in units of the canvas; every step starts where the last one ended.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Step {
+    Start([f32; 2]),
+    Line([f32; 2]),
+    Curve(Segment),
+    Close,
+}
+
+fn draws(verb: PathVerb) -> bool {
+    !matches!(verb, PathVerb::MoveTo | PathVerb::Close)
+}
+
+/// Yields a validated path as kurbo elements in which every contour starts with `MoveTo`.
+pub(super) struct PathElements<'a> {
+    verbs: std::slice::Iter<'a, PathVerb>,
+    points: std::slice::Iter<'a, [f32; 2]>,
+    contour_start: Point,
+    contour_open: bool,
+}
+
+impl<'a> PathElements<'a> {
+    pub(super) fn new(path: &'a PathData) -> Self {
+        Self {
+            verbs: path.verbs.iter(),
+            points: path.points.iter(),
+            contour_start: Point::ZERO,
+            contour_open: false,
+        }
+    }
+
+    fn point(&mut self) -> Option<Point> {
+        let [x, y] = *self.points.next()?;
+        Some(Point::new(f64::from(x), f64::from(y)))
+    }
+}
+
+impl Iterator for PathElements<'_> {
+    type Item = PathEl;
+
+    fn next(&mut self) -> Option<PathEl> {
+        loop {
+            let verb = *self.verbs.as_slice().first()?;
+            if draws(verb) && !self.contour_open {
+                // What follows a `Close` without a `MoveTo` starts where the last contour did.
+                self.contour_open = true;
+                return Some(PathEl::MoveTo(self.contour_start));
+            }
+            self.verbs.next();
+            let element = match verb {
+                PathVerb::MoveTo => {
+                    self.contour_start = self.point()?;
+                    self.contour_open = true;
+                    PathEl::MoveTo(self.contour_start)
+                }
+                PathVerb::LineTo => PathEl::LineTo(self.point()?),
+                PathVerb::QuadTo => PathEl::QuadTo(self.point()?, self.point()?),
+                PathVerb::CubicTo => PathEl::CurveTo(self.point()?, self.point()?, self.point()?),
+                PathVerb::Close if self.contour_open => {
+                    self.contour_open = false;
+                    PathEl::ClosePath
+                }
+                PathVerb::Close => continue,
+            };
+            return Some(element);
+        }
+    }
+}

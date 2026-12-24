@@ -12,6 +12,10 @@ mod blur_backdrop;
 #[cfg(feature = "gpu")]
 mod constants;
 #[cfg(feature = "gpu")]
+mod curve_reference;
+#[cfg(feature = "gpu")]
+mod curves;
+#[cfg(feature = "gpu")]
 mod effect_sources;
 #[cfg(feature = "gpu")]
 mod glyph_runs;

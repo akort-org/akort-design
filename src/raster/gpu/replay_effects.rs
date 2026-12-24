@@ -488,5 +488,5 @@ pub fn apply_background_blur(
     let region = read.on_blur_grid(whole, sigma);
     let canvas = canvas_behind(session, draw, layers, dl, region, whole)?;
     let blurred = blur_seen(session, canvas, sigma, seen.within(region), None)?;
-    lerp_into_path(session, &flat, spec.fill_rule, region, &blurred, opacity)
+    lerp_into_path(session, &flat, region, &blurred, opacity)
 }

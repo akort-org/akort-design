@@ -239,16 +239,15 @@ fn only_the_inside_of_one_convex_contour_certainly_fills_an_area() {
 
 #[test]
 fn high_winding_overhead_matches_each_route_and_saturates() {
-    let overhead = |route, triangles| high_winding_overhead(route, triangles, SIZE);
+    let overhead = |route, chunks| high_winding_overhead(route, chunks, SIZE);
     let chunked = WindingRoute::HighWindingRg16FloatChunked;
-    assert_eq!(overhead(WindingRoute::Stencil8, 5000), GpuCost::default());
+    assert_eq!(overhead(WindingRoute::Stencil8, 5), GpuCost::default());
     assert_eq!(
-        overhead(WindingRoute::HighWindingR16Float, 2048),
+        overhead(WindingRoute::HighWindingR16Float, 2),
         GpuCost::new(0, SAMPLES)
     );
-    assert_eq!(overhead(chunked, 2049), GpuCost::new(5, 10 * SAMPLES));
-    assert_eq!(overhead(chunked, 3072), GpuCost::new(5, 10 * SAMPLES));
-    assert_eq!(overhead(chunked, 3073), GpuCost::new(7, 13 * SAMPLES));
+    assert_eq!(overhead(chunked, 3), GpuCost::new(5, 10 * SAMPLES));
+    assert_eq!(overhead(chunked, 4), GpuCost::new(7, 13 * SAMPLES));
 
     let huge = high_winding_overhead(chunked, usize::MAX, [u32::MAX; 2]);
     assert_eq!(huge.texels, u64::MAX);

@@ -7,7 +7,7 @@ use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::paint;
 
 /// Skew, and difference between two scales, relative to the scale; twice what the recorder leaves in the transform of an upright node.
-const UPRIGHT_SLACK: f64 = 2e-6;
+pub(super) const UPRIGHT_SLACK: f64 = 2e-6;
 
 pub(super) fn tint_alpha_mask_into_pixmap(mask: &Mask, color: ColorRgba, out: &mut Pixmap) {
     let r = color.r.clamp(0.0, 1.0);

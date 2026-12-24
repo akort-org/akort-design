@@ -13,7 +13,7 @@ use akort_design::ir::{
 use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathVerb, ResolvedPaint,
 };
-use akort_design::raster::gpu::MAX_FLATTEN_VERTICES_PER_PATH;
+use akort_design::raster::exact::curve::MAX_COORDINATE_TEXELS;
 use akort_design::raster::gpu::flatten::{FrameFlattenTracker, flatten_path};
 use akort_design::raster::{RenderBackend, RequestMemoryBudget, ResolvedRenderBackend};
 use tempfile::TempDir;
@@ -81,7 +81,7 @@ fn unaligned_rows_are_read_back_without_shear() {
     }
 }
 
-/// Finite, but at the GPU flattening tolerance kurbo would need on the order of 1e11 quads for it.
+/// Finite, but far outside of any canvas.
 fn pathological_cubic() -> PathData {
     let points = vec![[0.0, 0.0], [1e30, -1e30], [-1e30, 1e30], [1.0, 1.0]];
     PathData {
@@ -141,11 +141,11 @@ fn within_preflight_limit<T: Send + 'static>(
     result
 }
 
-fn assert_path_limit<T: std::fmt::Debug>(result: DesignResult<T>) {
+fn assert_coordinate_limit<T: std::fmt::Debug>(result: DesignResult<T>) {
     match result {
         Err(DesignError::LimitExceeded { limit, actual, max }) => {
-            assert_eq!(limit, "MAX_FLATTEN_VERTICES_PER_PATH");
-            assert_eq!(max, MAX_FLATTEN_VERTICES_PER_PATH as u64);
+            assert_eq!(limit, "MAX_CURVE_COORDINATE_TEXELS");
+            assert_eq!(max, u64::from(MAX_COORDINATE_TEXELS.unsigned_abs()));
             assert!(actual > max, "{actual} <= {max}");
         }
         other => panic!("expected LimitExceeded, got {other:?}"),
@@ -153,7 +153,7 @@ fn assert_path_limit<T: std::fmt::Debug>(result: DesignResult<T>) {
 }
 
 #[test]
-fn a_pathological_cubic_is_rejected_before_kurbo_allocates() {
+fn a_pathological_cubic_is_rejected_before_its_rows_are_counted() {
     let budget = RequestMemoryBudget::default();
     let charged = budget.clone();
     let (result, vertices) = within_preflight_limit("flatten_path", move || {
@@ -168,7 +168,7 @@ fn a_pathological_cubic_is_rejected_before_kurbo_allocates() {
         );
         (flat.map(|flat| flat.fan_triangles()), frame.vertices())
     });
-    assert_path_limit(result);
+    assert_coordinate_limit(result);
     assert_eq!(vertices, 0, "a rejected path must not charge the frame");
     assert_eq!(budget.current_bytes(), 0);
     let peak = budget.peak_bytes();
@@ -191,7 +191,7 @@ fn a_pathological_cubic_leaves_the_gpu_runtime_usable() {
     let rejected = within_preflight_limit("render_list", || {
         render_list(&fill_list(pathological_cubic(), COLOR), SIZE, 1.0)
     });
-    assert_path_limit(rejected);
+    assert_coordinate_limit(rejected);
 
     let (after, diagnostics) = render_list(&normal, SIZE, 1.0).unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");

@@ -1,22 +1,20 @@
-use std::ops::Range;
-
 use wgpu::BindingResource::{Sampler, TextureView as View};
 
 use super::super::device::PooledTexture;
-use super::super::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
+use super::super::flatten::{FlattenedPath, WindingRoute};
 use super::super::pack::{
     COMPOSITE_MODE_BG_BLUR_LERP, CompositeUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP,
     PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
 };
 use super::super::pipelines::paint_uniform_binding;
-use super::super::replay_state::{GpuReplaySession, UploadSlice};
+use super::super::replay_draw::{Fan, FanTarget};
+use super::super::replay_state::{FrameArea, GpuReplaySession};
 use super::passes::{
-    Region, begin_cleared_pass, bind_group, composite_groups, covers_cost, region_uniform,
-    size_of_texture, to_f32, view_of,
+    Region, bind_group, composite_groups, covers_cost, region_uniform, size_of_texture, to_f32,
+    view_of,
 };
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
-use crate::raster::display_list::PathFillRule;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::PaintSpace;
 
@@ -41,65 +39,6 @@ pub(super) fn overwrite_region(
     let pipeline = pipes.overwrite_changed_4x.select(clipped);
     image.draw(session.frame_pass(visible)?, pipeline);
     Ok(())
-}
-
-/// Uploaded triangles and paint record of one draw; the slices stay charged until it is recorded.
-struct Fan {
-    vertices: UploadSlice,
-    count: u32,
-    record: UploadSlice,
-    params: wgpu::BindGroup,
-}
-
-impl Fan {
-    fn upload(
-        session: &mut GpuReplaySession<'_>,
-        vertices: &[PosVertex],
-        paint: &PaintUniform,
-    ) -> DesignResult<Self> {
-        let pipes = session.pipes;
-        let count = vertices.len() as u32;
-        let vertices = session.upload_vertices(vertices)?;
-        let record = session.upload_paint_uniform(paint)?;
-        let binding = paint_uniform_binding(record.buffer.buffer());
-        let params = bind_group(session, &pipes.layouts.stencil_bg0_bgl, &[binding]);
-        Ok(Self {
-            vertices,
-            count,
-            record,
-            params,
-        })
-    }
-
-    fn all(&self) -> Range<u32> {
-        0..self.count
-    }
-
-    fn draw(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
-        vertices: Range<u32>,
-    ) -> DesignResult<()> {
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.params, &[self.record.dynamic_offset()?]);
-        pass.set_vertex_buffer(0, self.vertices.buffer_slice());
-        pass.draw(vertices, 0..1);
-        Ok(())
-    }
-
-    fn draw_fullscreen(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
-        winding: &wgpu::BindGroup,
-    ) -> DesignResult<()> {
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.params, &[self.record.dynamic_offset()?]);
-        pass.set_bind_group(1, winding, &[]);
-        pass.draw(0..3, 0..1);
-        Ok(())
-    }
 }
 
 /// Paints a premultiplied `size` image pixel for pixel at `origin` of a `target`-sized frame.
@@ -194,7 +133,6 @@ pub(super) fn composite_image(
 pub(super) fn lerp_into_path(
     session: &mut GpuReplaySession<'_>,
     flat: &FlattenedPath,
-    rule: PathFillRule,
     region: Region,
     blurred: &PooledTexture,
     opacity: f32,
@@ -210,7 +148,11 @@ pub(super) fn lerp_into_path(
     session.charge(covers_cost(draws, draws + 1, visible.size()))?;
     let backdrop = session.copy_backdrop_msaa(visible)?;
     let paint = image_paint(target, [0; 2], target, 1.0, BlendMode::Normal);
-    let fan = Fan::upload(session, flat.vertices(), &paint)?;
+    let (mesh, paint) = (
+        session.upload_mesh(flat)?,
+        session.upload_paint_uniform(&paint)?,
+    );
+    let fan = Fan::new(session, flat, Some(mesh), paint)?;
     let mode = COMPOSITE_MODE_BG_BLUR_LERP;
     let uniform = CompositeUniform {
         opacity,
@@ -220,64 +162,20 @@ pub(super) fn lerp_into_path(
     let textures = [Some(&blurred), None, Some(&backdrop_view)];
     let lerp = composite_groups(session, uniform, textures)?;
     let clipped = session.sync_clips(visible)?;
-    let winding = accumulate_winding(session, flat, &fan)?;
+    let winding = fan.winding(session, target, FrameArea::full(target))?;
     let winding = winding.as_ref().map(|total| {
         let total = view_of(total);
         let views = [View(&total), View(&pipes.dummies.dummy_msaa_4x_rg16f)];
         bind_group(session, &pipes.layouts.stencil_bg1_winding_bgl, &views)
     });
-    let stencil_fan = match rule {
-        PathFillRule::NonZero => &pipes.stencil_nonzero_4x,
-        PathFillRule::EvenOdd => &pipes.stencil_evenodd_4x,
-    };
 
     let pass = session.frame_pass(visible)?;
     match &winding {
         Some(winding) => {
-            fan.draw_fullscreen(pass, &pipes.high_winding_to_stencil_4x, winding)?;
+            fan.fullscreen(pass, &pipes.high_winding_to_stencil_4x, Some(winding));
         }
-        None => fan.draw(pass, stencil_fan, fan.all())?,
+        None => fan.stencil(pass, pipes, FanTarget::Color),
     }
     lerp.draw(pass, pipes.bg_blur_lerp_msaa_4x.select(clipped));
     Ok(())
-}
-
-/// Counts a high-winding fan, already charged with its path, in a float texture; `None` when the stencil can count it.
-fn accumulate_winding(
-    session: &mut GpuReplaySession<'_>,
-    flat: &FlattenedPath,
-    fan: &Fan,
-) -> DesignResult<Option<PooledTexture>> {
-    if flat.route == WindingRoute::Stencil8 {
-        return Ok(None);
-    }
-    let (pipes, clear) = (session.pipes, wgpu::Color::TRANSPARENT);
-    let count = &pipes.high_winding_r16f_4x;
-    let chunk = session.acquire_high_winding_r16f()?;
-    let chunk_view = view_of(&chunk);
-    if flat.route == WindingRoute::HighWindingR16Float {
-        let mut pass = begin_cleared_pass(&mut session.encoder, &chunk_view, clear);
-        fan.draw(&mut pass, count, fan.all())?;
-        drop(pass);
-        return Ok(Some(chunk));
-    }
-    let [mut total, mut next] = session.acquire_high_winding_rg16f_pair()?;
-    let total_view = view_of(&total);
-    drop(begin_cleared_pass(&mut session.encoder, &total_view, clear));
-    let layout = &pipes.layouts.stencil_bg1_winding_bgl;
-    let chunk_vertices = 3 * RG16_FLOAT_CHUNK_TRIANGLES as u32;
-    for start in fan.all().step_by(chunk_vertices as usize) {
-        let end = fan.count.min(start + chunk_vertices);
-        let mut pass = begin_cleared_pass(&mut session.encoder, &chunk_view, clear);
-        fan.draw(&mut pass, count, start..end)?;
-        drop(pass);
-        let (total_view, next_view) = (view_of(&total), view_of(&next));
-        let inputs = [View(&chunk_view), View(&total_view)];
-        let inputs = bind_group(session, layout, &inputs);
-        let mut pass = begin_cleared_pass(&mut session.encoder, &next_view, clear);
-        fan.draw_fullscreen(&mut pass, &pipes.high_winding_carry_rg16f_4x, &inputs)?;
-        drop(pass);
-        std::mem::swap(&mut total, &mut next);
-    }
-    Ok(Some(total))
 }

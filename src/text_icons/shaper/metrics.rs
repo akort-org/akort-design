@@ -6,6 +6,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::font_resolve::ShaperState;
 
+#[derive(Clone)]
 pub(super) struct LineGlyphItem {
     pub(super) font_id: fontdb::ID,
     pub(super) font_weight: u16,

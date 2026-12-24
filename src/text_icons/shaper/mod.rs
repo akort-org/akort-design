@@ -1,4 +1,5 @@
 mod advances;
+mod cut;
 mod font_metrics;
 mod font_resolve;
 mod layout;
@@ -26,7 +27,7 @@ use self::font_resolve::{
     ShaperState, build_db_from_font_bytes, build_embedded_db, embedded_font_bytes_len,
     normalize_font_features,
 };
-use self::layout::shape_with_state;
+use self::layout::{shape_lines, shape_with_state};
 
 pub struct CosmicTextShaper {
     state: Mutex<ShaperState>,
@@ -224,8 +225,13 @@ impl TextShaper for CosmicTextShaper {
         max_width: Option<f32>,
         max_height: Option<f32>,
     ) -> DesignResult<TextMetrics> {
-        self.shape_text(text, max_width, max_height)
-            .map(|shaped| shaped.metrics)
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| DesignError::Internal("text shaper mutex poisoned".to_owned()))?;
+        let budget = state.budget.clone().unwrap_or_default();
+        let shaped = shape_lines(&mut state, text, max_width, max_height, &budget, None)?;
+        Ok(shaped.metrics)
     }
 
     fn shape_text(

@@ -207,6 +207,7 @@ impl TextShaper for MockTextShaper {
                 glyphs,
             }],
             truncated: false,
+            cut: None,
             diagnostics: Vec::new(),
             budget_guard: akort_design::limits::ReservationHandle::default(),
         })

@@ -5,14 +5,14 @@ use cosmic_text::{
     skrifa::{FontRef, MetadataProvider, Tag, instance::Size},
 };
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    LeadingTrim, ShapedText, TextAlign, TextAlignVertical, TextData, TextGrowth, TextMetrics,
-    TextStyle,
+    CapabilityDiagnostic, LeadingTrim, ShapedText, TextAlign, TextAlignVertical, TextCut, TextData,
+    TextGrowth, TextMetrics, TextStyle,
 };
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 
-use super::collect_feature_boundaries;
+use super::cut::{ParagraphPieces, left_out};
 use super::font_metrics::line_pitch;
 use super::font_resolve::{
     ShaperState, ShapingDiagnostics, TransformedParagraph, build_attrs, build_paragraph,
@@ -20,12 +20,10 @@ use super::font_resolve::{
 };
 use super::metrics::{
     BudgetTracker, KeptVisualLine, ParagraphLayoutCtx, ParagraphLayoutOpts, VisualLinePlacement,
-    build_kept_visual_line, layout_line_vertical_metrics, layout_scratch_estimate,
-    reserve_vec_push,
+    build_kept_visual_line, layout_line_vertical_metrics, reserve_vec_push,
 };
 use super::truncate::{
     EllipsisCtx, RunEmitCtx, append_ellipsis, floor_char_boundary, push_grouped_runs,
-    shape_and_layout_paragraph,
 };
 
 pub(super) fn shape_with_state(
@@ -35,6 +33,40 @@ pub(super) fn shape_with_state(
     max_height: Option<f32>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<ShapedText> {
+    let mut shaped = shape_lines(state, text, max_width, max_height, budget, None)?;
+    let wraps = max_width.is_some_and(f32::is_finite)
+        && text.auto_resize.growth() != TextGrowth::WidthAndHeight;
+    let Some(last) = shaped.metrics.line_count.checked_sub(1) else {
+        return Ok(shaped);
+    };
+    if !shaped.truncated || !wraps {
+        return Ok(shaped);
+    }
+    match shape_lines(state, text, max_width, max_height, budget, Some(last)) {
+        Err(DesignError::LimitExceeded { .. }) => {
+            shaped.diagnostics.push(CapabilityDiagnostic {
+                code: "TextCutIncomplete".to_owned(),
+                message:
+                    "the lines behind the dots of this text need too much memory; they are left out"
+                        .to_owned(),
+                ..CapabilityDiagnostic::default()
+            });
+            Ok(shaped)
+        }
+        shaped => shaped,
+    }
+}
+
+/// Lays out a text; without `last_shown` it stops at the line that the text is cut in. `last_shown` is the index of
+/// that line, once it is known, and the lines behind it are laid out too.
+pub(super) fn shape_lines(
+    state: &mut ShaperState,
+    text: &TextData,
+    max_width: Option<f32>,
+    max_height: Option<f32>,
+    budget: &RequestMemoryBudget,
+    last_shown: Option<usize>,
+) -> DesignResult<ShapedText> {
     let default_font_size = sanitize_font_size(text.default_style.font_size);
     let default_line_height = effective_line_height(state, &text.default_style, default_font_size);
     let align = map_align(text.align);
@@ -42,6 +74,7 @@ pub(super) fn shape_with_state(
     let height_opt = max_height.filter(|h| h.is_finite()).map(|h| h.max(0.0));
     let single_line_truncate =
         text.auto_resize.truncates() && text.max_lines == Some(1) && width_opt.is_some();
+    let single_line_truncate = single_line_truncate && last_shown.is_none();
     let wrap = match text.auto_resize.growth() {
         TextGrowth::WidthAndHeight => Wrap::None,
         TextGrowth::None | TextGrowth::Height => {
@@ -73,26 +106,29 @@ pub(super) fn shape_with_state(
             },
             runs: Vec::new(),
             truncated: !text.content.is_empty(),
+            cut: None,
             diagnostics: Vec::new(),
             budget_guard: ReservationHandle::default(),
         });
     }
 
-    let max_lines = text.max_lines.map(|n| n as usize);
+    let max_lines = text.max_lines.filter(|_| last_shown.is_none());
+    let max_lines = max_lines.map(|n| n as usize);
     // A box that grew with its text is a whole number of lines high, whose height may differ a little from ours.
     let slack = match text.auto_resize.growth() {
         TextGrowth::None => 0.0,
         TextGrowth::WidthAndHeight | TextGrowth::Height => 0.5,
     };
     let is_cut_off = |line_top: f32, line_height: f32| {
-        let max_height = height_opt.filter(|_| text.auto_resize.truncates());
+        let max_height =
+            height_opt.filter(|_| text.auto_resize.truncates() && last_shown.is_none());
         max_height.is_some_and(|max_h| line_top + line_height > max_h + slack * line_height)
     };
 
     let mut kept_tracker = BudgetTracker::new(budget, 0)?;
     let mut para_texts: Vec<String> = Vec::new();
     let mut kept_lines: Vec<KeptVisualLine<'_>> = Vec::new();
-    let mut truncated = false;
+    let mut truncated = last_shown.is_some();
     let mut y_cursor = 0.0_f32;
     let mut last_kept_para_idx: Option<usize> = None;
 
@@ -183,13 +219,21 @@ pub(super) fn shape_with_state(
             fallback_cluster,
             para_text_idx,
         };
-        let para_feature_boundaries = collect_feature_boundaries(
-            &spans,
-            0,
-            para_texts[para_text_idx].len(),
-            &all_styles,
-            &text.default_style,
-        );
+        let para_str = para_texts[para_text_idx].as_str();
+        let pieces = ParagraphPieces {
+            text: para_str,
+            attrs: &attrs_list,
+            spans: &spans,
+            all_styles: &all_styles,
+            default_style: &text.default_style,
+            opts: ParagraphLayoutOpts {
+                font_size: default_font_size,
+                width_opt,
+                wrap,
+                align,
+                has_break: has_next_para,
+            },
+        };
 
         if paragraph_indent != 0.0
             && let Some(max_w) = width_opt
@@ -198,25 +242,20 @@ pub(super) fn shape_with_state(
         {
             let first_line_w = (max_w - paragraph_indent).max(1.0);
             let first_outcome = {
-                let first_scratch_bytes =
-                    layout_scratch_estimate(budget, para_texts[para_text_idx].len())?;
-                let _first_layout_scratch = budget.try_reserve(first_scratch_bytes)?;
-                let (first_rtl, first_layout_lines) = shape_and_layout_paragraph(
-                    &mut state.font_system,
-                    para_texts[para_text_idx].as_str(),
-                    &attrs_list,
-                    &para_feature_boundaries,
-                    ParagraphLayoutOpts {
-                        font_size: default_font_size,
-                        width_opt: Some(first_line_w),
-                        wrap,
-                        align,
-                        has_break: has_next_para,
-                    },
-                );
+                let opts = ParagraphLayoutOpts {
+                    width_opt: Some(first_line_w),
+                    ..pieces.opts
+                };
+                let first_wrap = match last_shown {
+                    Some(last) if last == kept_lines.len() => Wrap::Glyph,
+                    _ => wrap,
+                };
+                let first_pieces = ParagraphPieces { opts, ..pieces };
+                let (first_rtl, first_layout_lines) =
+                    first_pieces.lay_out(state, budget, 0, first_wrap)?;
 
                 let mut local_line_top = 0.0_f32;
-                let mut runs_iter = first_layout_lines.iter().filter_map(|layout_line| {
+                let mut runs_iter = first_layout_lines.iter().filter_map(|(_, layout_line)| {
                     layout_line_vertical_metrics(
                         layout_line,
                         &mut local_line_top,
@@ -238,7 +277,6 @@ pub(super) fn shape_with_state(
                         break 'outer;
                     }
 
-                    let para_str = para_texts[para_text_idx].as_str();
                     let end_byte = first_line.glyphs.iter().map(|g| g.end).max().unwrap_or(0);
                     let end_byte = floor_char_boundary(para_str, end_byte);
                     let next_run_opt = runs_iter.next().map(|(line, _)| line);
@@ -300,50 +338,14 @@ pub(super) fn shape_with_state(
                     truncated = true;
                     break 'outer;
                 }
-                let tail_str = &para_texts[para_text_idx][tail_start..];
-                let tail_scratch_bytes = layout_scratch_estimate(budget, tail_str.len())?;
-                let _tail_layout_scratch = budget.try_reserve(tail_scratch_bytes)?;
-
-                let mut tail_attrs = AttrsList::new(&default_attrs);
-                for (range, style_idx) in &spans {
-                    if *style_idx == 0 || range.end <= tail_start {
-                        continue;
-                    }
-                    let s = range.start.saturating_sub(tail_start).min(tail_str.len());
-                    let e = range.end.saturating_sub(tail_start).min(tail_str.len());
-                    if s < e
-                        && let Some(style) = all_styles.get(*style_idx)
-                    {
-                        let fs = sanitize_font_size(style.font_size);
-                        let lh = effective_line_height(state, style, fs);
-                        let attrs = build_attrs(state.font_system.db(), style, *style_idx, fs, lh);
-                        tail_attrs.add_span(s..e, &attrs);
-                    }
+                let (tail_rtl, mut tail_layout_lines) =
+                    pieces.lay_out(state, budget, tail_start, wrap)?;
+                if let Some(at) = last_shown.and_then(|last| last.checked_sub(kept_lines.len())) {
+                    pieces.fill_line(state, budget, &mut tail_layout_lines, at)?;
                 }
 
-                let tail_feature_boundaries = collect_feature_boundaries(
-                    &spans,
-                    tail_start,
-                    tail_str.len(),
-                    &all_styles,
-                    &text.default_style,
-                );
-                let (tail_rtl, tail_layout_lines) = shape_and_layout_paragraph(
-                    &mut state.font_system,
-                    tail_str,
-                    &tail_attrs,
-                    &tail_feature_boundaries,
-                    ParagraphLayoutOpts {
-                        font_size: default_font_size,
-                        width_opt: Some(max_w),
-                        wrap,
-                        align,
-                        has_break: has_next_para,
-                    },
-                );
-
                 let mut local_line_top = 0.0_f32;
-                for tail_line in &tail_layout_lines {
+                for (tail_offset, tail_line) in &tail_layout_lines {
                     let Some(tail_vmetrics) = layout_line_vertical_metrics(
                         tail_line,
                         &mut local_line_top,
@@ -374,7 +376,7 @@ pub(super) fn shape_with_state(
                             is_rtl: tail_rtl,
                             y_base: tail_y_cursor,
                             indent: 0.0,
-                            src_offset: tail_start,
+                            src_offset: *tail_offset,
                         },
                         &mut kept_tracker,
                     )?;
@@ -383,26 +385,14 @@ pub(super) fn shape_with_state(
                 }
             }
         } else {
-            let layout_scratch_bytes =
-                layout_scratch_estimate(budget, para_texts[para_text_idx].len())?;
-            let _layout_scratch = budget.try_reserve(layout_scratch_bytes)?;
-            let (para_rtl, layout_lines) = shape_and_layout_paragraph(
-                &mut state.font_system,
-                para_texts[para_text_idx].as_str(),
-                &attrs_list,
-                &para_feature_boundaries,
-                ParagraphLayoutOpts {
-                    font_size: default_font_size,
-                    width_opt,
-                    wrap,
-                    align,
-                    has_break: has_next_para,
-                },
-            );
+            let (para_rtl, mut layout_lines) = pieces.lay_out(state, budget, 0, wrap)?;
+            if let Some(at) = last_shown.and_then(|last| last.checked_sub(kept_lines.len())) {
+                pieces.fill_line(state, budget, &mut layout_lines, at)?;
+            }
 
             let mut local_line_top = 0.0_f32;
             let mut local_line_idx = 0usize;
-            for layout_line in &layout_lines {
+            for (src_offset, layout_line) in &layout_lines {
                 let Some(vmetrics) = layout_line_vertical_metrics(
                     layout_line,
                     &mut local_line_top,
@@ -440,7 +430,7 @@ pub(super) fn shape_with_state(
                         is_rtl: para_rtl,
                         y_base: y_cursor,
                         indent,
-                        src_offset: 0,
+                        src_offset: *src_offset,
                     },
                     &mut kept_tracker,
                 )?;
@@ -473,6 +463,13 @@ pub(super) fn shape_with_state(
         .min(style_spans_res.bytes());
     style_spans_res.resize(styles_bytes)?;
 
+    let all_lines = kept_lines.last();
+    let all_height = all_lines.map_or(0.0, |line| line.line_top + line.line_height);
+    let mut hidden_lines = Vec::new();
+    if let Some(last) = last_shown.filter(|last| *last < kept_lines.len()) {
+        hidden_lines = kept_lines.split_off(last + 1);
+    }
+    let natural = kept_lines.last().map(|line| line.glyphs.clone());
     if truncated && let Some(last_line) = kept_lines.last_mut() {
         let first_line_indent = last_line.first_line_indent;
         append_ellipsis(
@@ -541,6 +538,30 @@ pub(super) fn shape_with_state(
         )?;
     }
 
+    let (mut hidden, mut dots) = (Vec::new(), 0);
+    let shown = kept_lines.last_mut().zip(natural);
+    if let Some((line, mut natural)) = shown.filter(|_| last_shown.is_some()) {
+        left_out(line, &mut natural);
+        dots = line.glyphs.iter().filter(|glyph| glyph.is_ellipsis).count();
+        line.glyphs = natural;
+        for line in std::iter::once(&*line).chain(&hidden_lines) {
+            push_grouped_runs(
+                state,
+                line,
+                &RunEmitCtx {
+                    para_texts: &para_texts,
+                    all_styles: &all_styles,
+                    default_style: &text.default_style,
+                    line_y: line.line_y + v_offset,
+                    v_offset,
+                },
+                &mut output_tracker,
+                &mut hidden,
+                &mut diagnostics,
+            )?;
+        }
+    }
+
     {
         let db = state.font_system.db();
         for (idx, style) in all_styles.iter().enumerate() {
@@ -577,6 +598,11 @@ pub(super) fn shape_with_state(
         },
         runs,
         truncated,
+        cut: (dots > 0).then_some(TextCut {
+            dots,
+            hidden,
+            height: all_height,
+        }),
         diagnostics: diagnostics.entries,
         budget_guard: ReservationHandle::default(),
     };

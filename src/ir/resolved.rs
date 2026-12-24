@@ -297,10 +297,24 @@ pub struct ShapedText {
     pub metrics: TextMetrics,
     pub runs: Vec<ShapedGlyphRun>,
     pub truncated: bool,
+    /// What a truncated text does not show, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<TextCut>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<CapabilityDiagnostic>,
     #[serde(skip)]
     pub budget_guard: ReservationHandle,
+}
+
+/// The part of a truncated text behind its dots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TextCut {
+    /// How many of the last glyphs that show are the dots.
+    pub dots: usize,
+    /// The letters that gave way to the dots, then the lines below, all where they would stand.
+    pub hidden: Vec<ShapedGlyphRun>,
+    /// The height of all lines.
+    pub height: f32,
 }
 
 impl ShapedText {
@@ -308,6 +322,12 @@ impl ShapedText {
         self.metrics.normalize();
         for run in &mut self.runs {
             run.normalize();
+        }
+        if let Some(cut) = &mut self.cut {
+            cut.height = normalize_f32(cut.height);
+            for run in &mut cut.hidden {
+                run.normalize();
+            }
         }
     }
 }

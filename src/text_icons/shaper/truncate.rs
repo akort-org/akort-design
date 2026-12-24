@@ -98,6 +98,9 @@ fn kept_glyphs_x_bounds(glyphs: &[LineGlyphItem], kept: &[bool]) -> (f32, f32, b
     }
 }
 
+/// Figma lets the dots reach out of the box by up to 0.78 pixels, and not by 2.3, in the texts of umcode, carbon and material3.
+const DOTS_OVERHANG: f32 = 1.0;
+
 pub(super) struct EllipsisCtx<'a> {
     pub(super) width_opt: Option<f32>,
     pub(super) align: TextAlign,
@@ -175,7 +178,7 @@ pub(super) fn append_ellipsis(
                 break;
             }
             let used_w = (max_x - min_x).max(0.0);
-            if used_w + ell_w <= avail_w {
+            if used_w + ell_w <= avail_w + DOTS_OVERHANG {
                 break;
             }
             let Some(popped) = clusters.pop() else {
@@ -205,6 +208,18 @@ pub(super) fn append_ellipsis(
                     }
                 }
             }
+        }
+
+        // The dots follow a letter, not a space.
+        while let Some(last) = clusters.last()
+            && ctx.full_content[floor_char_boundary(ctx.full_content, last.cluster)..]
+                .starts_with(' ')
+        {
+            trunc_cluster = floor_char_boundary(ctx.full_content, last.cluster);
+            for &gi in &last.glyph_indices {
+                kept[gi] = false;
+            }
+            clusters.pop();
         }
 
         let mut keep_iter = kept.into_iter();

@@ -224,8 +224,9 @@ fn f71_ellipsis_preserves_clusters_and_handles_rtl_and_narrow_box() {
             saw_whole_cluster_removed = true;
         }
         for g in shaped.runs.iter().flat_map(|r| &r.glyphs) {
+            // Figma lets the dots reach out by less than a pixel.
             assert!(
-                g.x + g.x_advance <= max_w + 0.5,
+                g.x + g.x_advance <= max_w + 1.0,
                 "truncated glyph exceeded max_w={max_w}: {g:?}"
             );
         }

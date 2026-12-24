@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::error::DesignResult;
 use crate::ir::{
     DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, PositionedGlyph, ShapedGlyphRun,
-    ShapedText, TextData, TextDecoration, TextStyle, normalize_f32,
+    ShapedText, TextData, TextDecoration, TextGrowth, TextStyle, normalize_f32,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_message_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -340,7 +340,7 @@ pub(super) fn build_derived_text_from_shaped(
     text: &TextData,
     char_style_ids: &[u32],
     shaped: &ShapedText,
-    box_width: f32,
+    (box_width, box_height): (f32, f32),
     font_faces: &BTreeMap<String, FontFaceData>,
     blobs: &mut BlobTable<'_>,
 ) -> DesignResult<KiwiValue> {
@@ -354,12 +354,17 @@ pub(super) fn build_derived_text_from_shaped(
 
     // Group shaped runs by quantized line_y so multi-run lines share one Baseline.
     let mut line_groups: BTreeMap<i64, Vec<&ShapedGlyphRun>> = BTreeMap::new();
-    for run in &shaped.runs {
+    // The letters behind the dots of a cut text follow them, and then the lines that do not show.
+    let hidden = shaped.cut.iter().flat_map(|cut| &cut.hidden);
+    for run in shaped.runs.iter().chain(hidden) {
         line_groups
             .entry((run.line_y * 100.0).round() as i64)
             .or_default()
             .push(run);
     }
+    let shown: usize = shaped.runs.iter().map(|run| run.glyphs.len()).sum();
+    let dots = shaped.cut.as_ref().map_or(0, |cut| cut.dots);
+    let dots = shown.saturating_sub(dots)..shown;
     let first_character = |runs: &[&ShapedGlyphRun]| {
         let glyphs = runs.iter().flat_map(|run| &run.glyphs);
         let first = glyphs.map(|g| g.cluster as usize).min();
@@ -412,7 +417,8 @@ pub(super) fn build_derived_text_from_shaped(
 
             for g in &run.glyphs {
                 let u16_i = utf8_offset_to_utf16(&text.content, g.cluster as usize);
-                if u16_i < logical_offsets.len() {
+                let stands_for_dots = dots.contains(&glyphs.len());
+                if u16_i < logical_offsets.len() && !stands_for_dots {
                     logical_offsets[u16_i] = (g.x - line_x).max(0.0);
                 }
                 // The optical size axis makes the outline depend on the font size too.
@@ -437,23 +443,30 @@ pub(super) fn build_derived_text_from_shaped(
                     None if run.font_size > 0.0 => g.x_advance / run.font_size,
                     None => 0.0,
                 };
-                line_end = line_end.max(g.x + grid_advance(adv) * run.font_size);
+                if !stands_for_dots {
+                    line_end = line_end.max(g.x + grid_advance(adv) * run.font_size);
+                }
                 let cluster = g.cluster as usize;
-                decorations.push(
-                    char_style_ids.get(u16_i).copied().unwrap_or(0),
-                    run_style_for_cluster(text, cluster).unwrap_or(&text.default_style),
-                    run.font_size,
-                    g,
-                    g.x + adv * run.font_size,
-                    bidx.is_none() && is_whitespace_at(&text.content, cluster),
-                );
+                if glyphs.len() < shown {
+                    decorations.push(
+                        char_style_ids.get(u16_i).copied().unwrap_or(0),
+                        run_style_for_cluster(text, cluster).unwrap_or(&text.default_style),
+                        run.font_size,
+                        g,
+                        g.x + adv * run.font_size,
+                        bidx.is_none() && is_whitespace_at(&text.content, cluster),
+                    );
+                }
                 let mut gm = kv_map([
                     ("position", vector_to_kiwi(g.x, g.y)),
                     ("fontSize", KiwiValue::Float(run.font_size)),
-                    ("firstCharacter", KiwiValue::Uint(u16_i as u32)),
                     ("advance", KiwiValue::Float(adv)),
                     ("rotation", KiwiValue::Float(0.0)),
                 ]);
+                if !stands_for_dots {
+                    let character = KiwiValue::Uint(u16_i as u32);
+                    gm.insert("firstCharacter".to_owned(), character);
+                }
                 if let Some(b) = bidx {
                     gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(b));
                 }
@@ -476,8 +489,13 @@ pub(super) fn build_derived_text_from_shaped(
             ("firstCharacter", KiwiValue::Uint(fc)),
             ("endCharacter", KiwiValue::Uint(ec)),
         ])));
-        let dl = kv_map([("directionality", KiwiValue::enum_named("LTR"))]);
-        derived_lines.push(KiwiValue::Object(dl));
+    }
+    if u16_len > 0 {
+        // One for each paragraph, however many lines it wraps to.
+        for _ in text.content.split(['\n', '\u{2028}']) {
+            let dl = kv_map([("directionality", KiwiValue::enum_named("LTR"))]);
+            derived_lines.push(KiwiValue::Object(dl));
+        }
     }
 
     if font_meta.is_empty() {
@@ -489,9 +507,18 @@ pub(super) fn build_derived_text_from_shaped(
         ));
     }
 
-    // Figma says how wide the box is, not how wide its lines are.
-    let layout_sz = vector_to_kiwi(box_width, shaped.metrics.height);
-    let trunc_i = if shaped.truncated { u16_len as i32 } else { -1 };
+    // Figma says how wide the box is, not how wide its lines are. A box that grows is as high as all lines would be.
+    let height = match &shaped.cut {
+        _ if text.auto_resize.growth() == TextGrowth::None => box_height,
+        Some(cut) => cut.height,
+        None => shaped.metrics.height,
+    };
+    let layout_sz = vector_to_kiwi(box_width, height);
+    let trunc_i = match (&shaped.cut, shaped.truncated) {
+        (Some(_), _) => shown as i32,
+        (None, true) => u16_len as i32,
+        (None, false) => -1,
+    };
     let trunc_h = if shaped.truncated {
         shaped.metrics.height
     } else {

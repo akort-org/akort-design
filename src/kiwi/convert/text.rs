@@ -845,7 +845,7 @@ pub(super) fn export_node_text_and_derived(
             text,
             &char_style_ids,
             shaped,
-            size.map_or(node.width, |size| size.0),
+            size.unwrap_or((node.width, node.height)),
             font_faces,
             blobs,
         )?;

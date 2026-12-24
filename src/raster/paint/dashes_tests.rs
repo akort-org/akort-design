@@ -88,11 +88,27 @@ fn a_corner_fits_its_own_length() {
 }
 
 #[test]
-fn dots_and_patterns_without_gaps_or_length_are_drawn() {
-    assert_eq!(along(20.0, &[0.0, 10.0]).len(), 3);
+fn zeros_are_dropped_from_a_pattern() {
+    // The oracle's cells dp0-8 and dp20-0.
+    assert_eq!(along(96.0, &[0.0, 8.0]), along(96.0, &[8.0]));
+    assert_near(
+        &along(96.0, &[20.0, 0.0]),
+        &[[0.0, 9.6], [28.8, 48.0], [67.2, 86.4]],
+    );
     assert_near(&along(20.0, &[0.0, 0.0]), &[[0.0, 20.0]]);
-    let square = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 30.0, 30.0).unwrap());
-    assert_eq!(ends(&square, &[10.0, 0.0]).len(), 1);
+}
+
+#[test]
+fn a_corner_shorter_than_a_dash_is_whole() {
+    let corners = |radius: f32, pattern: &[f32]| {
+        let radii = crate::ir::CornerRadii::uniform(radius);
+        let path = crate::raster::build_rounded_rect_path(80.0, 80.0, radii, 0.0).unwrap();
+        ends(&path, pattern).len()
+    };
+    // Four sides of 72 px hold five patterns each, so five dashes, whose halves at the corners are one line.
+    assert_eq!(corners(4.0, &[10.0, 6.0]), 4 * 4 + 4);
+    // An arc of 15.7 px is longer than a dash and has a gap of its own.
+    assert_eq!(corners(10.0, &[10.0, 6.0]), 4 * 3 + 8);
 }
 
 #[test]

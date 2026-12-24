@@ -164,17 +164,42 @@ fn is_full_sweep(sweep: f32) -> bool {
     sweep.abs() >= TAU - 1e-4 || sweep.abs() <= 1e-4
 }
 
-fn push_arc(pb: &mut PathBuilder, arc: kurbo::Arc, tolerance: f64) {
-    arc.to_cubic_beziers(tolerance, |p1, p2, p3| {
-        pb.cubic_to(
-            p1.x as f32,
-            p1.y as f32,
-            p2.x as f32,
-            p2.y as f32,
-            p3.x as f32,
-            p3.y as f32,
-        );
-    });
+/// The angle in double precision: a quarter turn that is stated a little long has twice the pieces.
+fn exact_sweep(arc: EllipseArc) -> f64 {
+    f64::from(arc.end_angle) - f64::from(arc.start_angle)
+}
+
+/// Adds an arc in the pieces that Figma stores: halves of halves until none turns by more than 45 degrees.
+fn push_arc(pb: &mut PathBuilder, arc: kurbo::Arc) {
+    let mut pieces = 1_u32;
+    while arc.sweep_angle.abs() / f64::from(pieces) > std::f64::consts::FRAC_PI_4 {
+        pieces *= 2;
+    }
+    push_pieces(pb, arc, pieces);
+}
+
+/// Adds a whole turn as four cubics.
+fn push_quarters(pb: &mut PathBuilder, arc: kurbo::Arc) {
+    push_pieces(pb, arc, 4);
+}
+
+fn push_pieces(pb: &mut PathBuilder, arc: kurbo::Arc, pieces: u32) {
+    let step = arc.sweep_angle / f64::from(pieces);
+    let reach = 4.0 / 3.0 * (step * 0.25).tan();
+    let turn = kurbo::Vec2::from_angle(arc.x_rotation);
+    let at = |angle: f64, along: f64| {
+        let (sin, cos) = angle.sin_cos();
+        let x = arc.radii.x * (cos - along * sin);
+        let y = arc.radii.y * (sin + along * cos);
+        let p = arc.center + kurbo::Vec2::new(x, y).rotate_scale(turn);
+        (p.x as f32, p.y as f32)
+    };
+    for piece in 0..pieces {
+        let from = arc.start_angle + step * f64::from(piece);
+        let to = from + step;
+        let ((ax, ay), (bx, by), (x, y)) = (at(from, reach), at(to, -reach), at(to, 0.0));
+        pb.cubic_to(ax, ay, bx, by, x, y);
+    }
 }
 
 /// A `LINE`, or an ellipse whose inner radius equals the outer one.
@@ -251,7 +276,12 @@ fn thin_arc_stroke(w: f32, h: f32, arc: EllipseArc, stroke: &Stroke) -> Option<T
     let (rx, ry) = (cx + grow, cy + grow);
     let sweep = arc.end_angle - arc.start_angle;
     let is_full = is_full_sweep(sweep);
-    let sweep = if is_full { TAU } else { sweep };
+    let is_dashed = !stroke.dash_pattern.is_empty();
+    let sweep = if is_full && (!is_dashed || sweep.abs() <= 1e-4) {
+        std::f64::consts::TAU
+    } else {
+        exact_sweep(arc)
+    };
 
     let mut pb = PathBuilder::new();
     pb.move_to(
@@ -262,10 +292,18 @@ fn thin_arc_stroke(w: f32, h: f32, arc: EllipseArc, stroke: &Stroke) -> Option<T
         (f64::from(cx), f64::from(cy)),
         (f64::from(rx), f64::from(ry)),
         f64::from(arc.start_angle),
-        f64::from(sweep),
+        sweep,
         0.0,
     );
-    push_arc(&mut pb, centreline, 1e-3);
+    if !is_dashed {
+        // Fewer joints than Figma's pieces have leave fewer rounding errors in the edges.
+        centreline.to_cubic_beziers(1e-3, |a, b, end| {
+            let [a, b, end] = [a, b, end].map(|p| (p.x as f32, p.y as f32));
+            pb.cubic_to(a.0, a.1, b.0, b.1, end.0, end.1);
+        });
+    } else {
+        push_arc(&mut pb, centreline);
+    }
     if is_full {
         pb.close();
     }
@@ -292,18 +330,19 @@ fn is_circle(w: f32, h: f32, arc: Option<EllipseArc>) -> bool {
     w == h && arc.is_none_or(is_whole)
 }
 
-/// Four cubics, clockwise from the right, where Skia starts, which sets the phase of dashes.
-pub(crate) fn build_circle_path(side: f32) -> Option<Path> {
-    /// How far the handles are from the corners of the square, as a share of the radius.
+/// Four cubics, clockwise from the right, as Figma stores them; dashes fit each of them.
+pub(crate) fn build_oval_path(w: f32, h: f32) -> Option<Path> {
+    /// How far the handles are from the corners of the box, as a share of the radius.
     const NEAR: f32 = 1.0 - 0.552_284_8;
-    let middle = side * 0.5;
-    let (near, far) = (middle * NEAR, side - middle * NEAR);
+    let (middle_x, middle_y) = (w * 0.5, h * 0.5);
+    let (near_x, near_y) = (middle_x * NEAR, middle_y * NEAR);
+    let (far_x, far_y) = (w - near_x, h - near_y);
     let mut pb = PathBuilder::new();
-    pb.move_to(side, middle);
-    pb.cubic_to(side, far, far, side, middle, side);
-    pb.cubic_to(near, side, 0.0, far, 0.0, middle);
-    pb.cubic_to(0.0, near, near, 0.0, middle, 0.0);
-    pb.cubic_to(far, 0.0, side, near, side, middle);
+    pb.move_to(w, middle_y);
+    pb.cubic_to(w, far_y, far_x, h, middle_x, h);
+    pb.cubic_to(near_x, h, 0.0, far_y, 0.0, middle_y);
+    pb.cubic_to(0.0, near_y, near_x, 0.0, middle_x, 0.0);
+    pb.cubic_to(far_x, 0.0, w, near_y, w, middle_y);
     pb.close();
     pb.finish()
 }
@@ -313,47 +352,41 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
     if w <= 0.0 || h <= 0.0 || is_thin_arc(arc) {
         return None;
     }
-    if is_circle(w, h, arc) {
-        return build_circle_path(w);
-    }
     let rx = w * 0.5;
     let ry = h * 0.5;
     let cx = rx;
     let cy = ry;
 
     let Some(arc) = arc else {
-        return Rect::from_xywh(0.0, 0.0, w, h).and_then(PathBuilder::from_oval);
+        return build_oval_path(w, h);
     };
     let sweep = arc.end_angle - arc.start_angle;
     let inner_r = arc.inner_radius.clamp(0.0, 1.0);
     let is_full = is_full_sweep(sweep);
 
     if is_full && inner_r <= 1e-4 {
-        return Rect::from_xywh(0.0, 0.0, w, h).and_then(PathBuilder::from_oval);
+        return build_oval_path(w, h);
     }
 
     let mut pb = PathBuilder::new();
     if is_full {
-        if let Some(outer_rect) = Rect::from_xywh(0.0, 0.0, w, h) {
-            pb.push_oval(outer_rect);
-        }
-        let irx = rx * inner_r;
-        let iry = ry * inner_r;
-        let inner_arc = kurbo::Arc::new(
+        pb.push_path(&build_oval_path(w, h)?);
+        // The hole starts at the left and runs the other way.
+        let hole = kurbo::Arc::new(
             (f64::from(cx), f64::from(cy)),
-            (f64::from(irx), f64::from(iry)),
-            0.0,
+            (f64::from(rx * inner_r), f64::from(ry * inner_r)),
+            std::f64::consts::PI,
             -std::f64::consts::TAU,
             0.0,
         );
-        pb.move_to(cx + irx, cy);
-        push_arc(&mut pb, inner_arc, 0.1);
+        pb.move_to(cx - rx * inner_r, cy);
+        push_quarters(&mut pb, hole);
         pb.close();
         return pb.finish();
     }
 
     let start = f64::from(arc.start_angle);
-    let sweep_f64 = f64::from(sweep);
+    let sweep_f64 = exact_sweep(arc);
     let outer_start_x = cx + rx * arc.start_angle.cos();
     let outer_start_y = cy + ry * arc.start_angle.sin();
 
@@ -370,7 +403,7 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
         let iry = ry * inner_r;
         let end_angle = arc.end_angle;
         pb.move_to(outer_start_x, outer_start_y);
-        push_arc(&mut pb, outer_arc, 0.1);
+        push_arc(&mut pb, outer_arc);
         pb.line_to(cx + irx * end_angle.cos(), cy + iry * end_angle.sin());
         let inner_arc = kurbo::Arc::new(
             (f64::from(cx), f64::from(cy)),
@@ -379,12 +412,12 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
             -sweep_f64,
             0.0,
         );
-        push_arc(&mut pb, inner_arc, 0.1);
+        push_arc(&mut pb, inner_arc);
         pb.close();
     } else {
         pb.move_to(cx, cy);
         pb.line_to(outer_start_x, outer_start_y);
-        push_arc(&mut pb, outer_arc, 0.1);
+        push_arc(&mut pb, outer_arc);
         pb.close();
     }
     pb.finish()
@@ -543,7 +576,7 @@ fn build_vector_path_inner(commands: &[String]) -> (Option<Path>, bool) {
                         sweep,
                     };
                     if let Some(arc) = kurbo::Arc::from_svg_arc(&svg_arc) {
-                        push_arc(&mut pb, arc, 0.1);
+                        push_arc(&mut pb, arc);
                     } else {
                         pb.line_to(nx as f32, ny as f32);
                     }

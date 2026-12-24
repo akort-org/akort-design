@@ -8,7 +8,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> BooleanShape {
 }
 
 fn circle(x: f64, y: f64, side: f32) -> BooleanShape {
-    let path = crate::raster::geometry::build_circle_path(side).unwrap();
+    let path = crate::raster::geometry::build_oval_path(side, side).unwrap();
     BooleanShape::leaf(&path, Affine::translate((x, y)), false)
 }
 

@@ -8,21 +8,12 @@ use super::{MAX_STROKE_DASH_REPEATS, STROKE_SEGMENT_EST_BYTES, dash_and_stroke_b
 use crate::error::{DesignError, DesignResult};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
-/// A pattern without any gap or length draws a solid line.
-fn is_solid(pattern: &[f32]) -> bool {
-    let is_valid = pattern.iter().all(|v| v.is_finite() && *v >= 0.0);
-    // The dashes and gaps of an uneven pattern change places every time.
-    let gaps = if pattern.len().is_multiple_of(2) {
-        2
-    } else {
-        1
-    };
-    !is_valid
-        || pattern
-            .iter()
-            .skip(gaps - 1)
-            .step_by(gaps)
-            .all(|gap| *gap == 0.0)
+/// The numbers that Figma uses: it drops every zero, so `[0, 8]` draws like `[8]`; empty for a solid line.
+fn lengths(pattern: &[f32]) -> Vec<f32> {
+    if !pattern.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        return Vec::new();
+    }
+    pattern.iter().copied().filter(|v| *v > 0.0).collect()
 }
 
 /// `path`, or its dashes, which fit each segment of it.
@@ -31,10 +22,11 @@ pub(crate) fn dashes_of<'a>(
     pattern: &[f32],
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<(Cow<'a, Path>, Option<MemoryReservation>)>> {
-    if is_solid(pattern) {
+    let pattern = lengths(pattern);
+    if pattern.is_empty() {
         return Ok(Some((Cow::Borrowed(path), None)));
     }
-    let dashes = fit_dashes(path, pattern, budget)?;
+    let dashes = fit_dashes(path, &pattern, budget)?;
     Ok(dashes.map(|(path, res)| (Cow::Owned(path), Some(res))))
 }
 
@@ -115,9 +107,7 @@ impl Side {
         let mut at = -f64::from(pattern[0]) * 0.5 * scale;
         for (i, dash) in pattern.iter().cycle().enumerate() {
             let next = at + f64::from(*dash) * scale;
-            // A dash without a length still shows its caps.
-            let is_dot = *dash == 0.0 && at >= -slack;
-            if i % 2 == 0 && (next > slack || is_dot) {
+            if i % 2 == 0 && next > slack {
                 let end = if next > self.length - slack {
                     self.length
                 } else {
@@ -130,8 +120,7 @@ impl Side {
                 });
             }
             at = next;
-            let is_dot_next = i % 2 == 1 && pattern[(i + 1) % pattern.len()] == 0.0;
-            if at > self.length + slack || (at >= self.length - slack && !is_dot_next) {
+            if at >= self.length - slack {
                 break;
             }
         }
@@ -192,6 +181,34 @@ pub(super) fn contours(path: &Path) -> Vec<(Vec<Side>, bool)> {
     out
 }
 
+/// Whether a side is the arc of a rounded corner: a curve that goes on from a straight side without a turn.
+///
+/// One that is shorter than a dash stays whole, as in 517 of 521 real frames.
+fn is_corner(sides: &[Side], at: usize, is_closed: bool) -> bool {
+    if matches!(sides[at].segment, PathSeg::Line(_)) {
+        return false;
+    }
+    let direction = |side: &Side, at_end: bool| {
+        let near = side.length * 1e-3;
+        let place = |length: f64| side.point_at(if at_end { side.length - length } else { length });
+        let along = if at_end {
+            place(0.0) - place(near)
+        } else {
+            place(near) - place(0.0)
+        };
+        along.normalize()
+    };
+    let goes_on = |before: usize, after: usize| {
+        let (before, after) = (&sides[before], &sides[after]);
+        let is_straight = |side: &Side| matches!(side.segment, PathSeg::Line(_));
+        (is_straight(before) || is_straight(after))
+            && direction(before, true).dot(direction(after, false)) > 0.999
+    };
+    let n = sides.len();
+    ((is_closed || at > 0) && goes_on((at + n - 1) % n, at))
+        || ((is_closed || at + 1 < n) && goes_on(at, (at + 1) % n))
+}
+
 /// Cuts `path` into open dashes, whose ends lie in the middle of the sides' first and last dash.
 ///
 /// Two half dashes that meet at a vertex stay one line, so that the vertex keeps its join.
@@ -230,7 +247,15 @@ fn fit_dashes(
     for (sides, is_closed) in &contours {
         spans.clear();
         for (i, side) in sides.iter().enumerate() {
-            side.push_spans(i, pattern, period, &mut spans);
+            if side.length < f64::from(pattern[0]) && is_corner(sides, i, *is_closed) {
+                spans.push(Span {
+                    side: i,
+                    from: 0.0,
+                    to: 1.0,
+                });
+            } else {
+                side.push_spans(i, pattern, period, &mut spans);
+            }
         }
         let n = spans.len();
         let goes_on = |i: usize| {

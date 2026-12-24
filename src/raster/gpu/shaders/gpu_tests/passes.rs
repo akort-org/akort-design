@@ -19,7 +19,7 @@ fn single_sample_passes_run_on_fallback_bindings() {
             (MORPH, &p.morph_erode_h, COVERAGE_FORMAT),
             (MORPH, &p.morph_erode_v, COVERAGE_FORMAT),
             (COMPOSITE, &p.layer_over_1x, COLOR_FORMAT),
-            (COMPOSITE, &p.boolean_combine_r8_1x, COVERAGE_FORMAT),
+            (COMPOSITE, &p.mask_subtract_r8_1x, COVERAGE_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_1x, COLOR_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_replace_1x, COLOR_FORMAT),
             (COMPOSITE, &p.resolve_msaa_rgba_1x, COLOR_FORMAT),
@@ -83,7 +83,7 @@ fn depth_clips_nest_and_leave_a_clean_stencil() {
             });
             let masked = rig.color(inputs, |draws| {
                 push(draws, clips);
-                draws.cover(&p.cover_blend_mask_4x.clipped, PAINT_RED_MASK);
+                draws.cover(&p.cover_blend_quad_4x.clipped, PAINT_RED);
             });
             assert_eq!(filled, masked);
             filled.probes()
@@ -137,7 +137,7 @@ fn high_winding_routes_survive_counts_that_wrap_the_stencil() {
             ] {
                 let clipped = rig.color(inputs, |draws| {
                     draws.mark(clip);
-                    draws.cover(&p.cover_blend_mask_4x.clipped, PAINT_RED_MASK);
+                    draws.cover(&p.cover_blend_quad_4x.clipped, PAINT_RED);
                 });
                 assert_eq!(clipped.probes(), expected);
             }
@@ -186,7 +186,7 @@ fn advanced_blends_write_the_full_composite_once() {
         let mask = rig.color(inputs, |draws| {
             draws.fan(&p.stencil_nonzero_4x, BIG, 1);
             draws.mark(&p.depth_clip_normal_8bit_4x);
-            draws.cover(&p.cover_blend_mask_4x.clipped, PAINT_MULTIPLY_MASK);
+            draws.cover(&p.cover_blend_quad_4x.clipped, PAINT_MULTIPLY);
         });
         for (name, pixels) in [("stencil", stencil), ("hw", hw), ("mask", mask)] {
             assert_eq!(pixels.at(0, 0), CLEAR, "{name}");
@@ -204,35 +204,43 @@ fn advanced_blends_write_the_full_composite_once() {
 }
 
 #[test]
-fn boolean_leaves_combine_into_a_coverage_mask() {
-    on_gpu("boolean_leaves", |rig, p| {
-        let resolve = |leaf: &Texture| rig.resolve(&p.resolve_msaa_r8_1x, COVERAGE_FORMAT, leaf);
-        let big = resolve(&rig.pass(COVERAGE_FORMAT, MSAA_SAMPLES, &[], |draws| {
-            draws.fan(&p.stencil_nonzero_r8_4x, BIG, 1);
-            draws.cover(&p.boolean_leaf_r8_4x, PAINT_WHITE);
-        }));
-        let ring_leaf = resolve(&rig.pass(COVERAGE_FORMAT, MSAA_SAMPLES, &[], |draws| {
+fn leaves_give_masks_that_a_cover_reads_like_a_winding() {
+    on_gpu("leaves_give_masks", |rig, p| {
+        let ring = rig.pass(COVERAGE_FORMAT, MSAA_SAMPLES, &[], |draws| {
             draws.fan(&p.stencil_evenodd_r8_4x, BIG, 1);
             draws.fan(&p.stencil_evenodd_r8_4x, SMALL, 1);
             draws.cover(&p.boolean_leaf_r8_4x, PAINT_WHITE);
-        }));
-        let winding = rig.winding(&[(SMALL, 256)]);
-        let inputs = &[Winding(&winding)];
-        let small = resolve(&rig.pass(COVERAGE_FORMAT, MSAA_SAMPLES, inputs, |draws| {
-            draws.cover(&p.boolean_leaf_hw_r8_4x, PAINT_WHITE);
-        }));
-        let subtract = &[TexA(&big), TexB(&small), Flags(2)];
-        let ring = rig.pass(COVERAGE_FORMAT, 1, subtract, |draws| {
-            draws.post(COMPOSITE, &p.boolean_combine_r8_1x);
         });
+        let winding = rig.winding(&[(BIG, 256), (SMALL_REVERSED, 256)]);
+        let float_ring = rig.pass(
+            COVERAGE_FORMAT,
+            MSAA_SAMPLES,
+            &[Winding(&winding)],
+            |draws| draws.cover(&p.boolean_leaf_hw_r8_4x, PAINT_WHITE),
+        );
         let below = rig.solid(MSAA_SAMPLES, [0.0; 4]);
-        for coverage in [&ring, &ring_leaf] {
-            let inputs = &[TexB(coverage), Msaa(&below)];
-            let pixels = rig.color(inputs, |draws| {
-                draws.cover(&p.cover_blend_mask_4x.unclipped, PAINT_RED_MASK);
-            });
-            assert_eq!(pixels.probes(), [CLEAR, RED, RED, CLEAR]);
+        for mask in [&ring, &float_ring] {
+            let inputs = &[Winding(mask), Msaa(&below)];
+            for cover in [&p.cover_blend_hw_4x, &p.cover_direct_hw_4x] {
+                let pixels = rig.color(inputs, |draws| {
+                    draws.cover(&cover.unclipped, PAINT_RED);
+                });
+                assert_eq!(pixels.probes(), [CLEAR, RED, RED, CLEAR]);
+            }
         }
+
+        let resolve = |mask| rig.resolve(&p.resolve_msaa_r8_1x, COVERAGE_FORMAT, mask);
+        let (big, hole) = (rig.solid(1, [1.0; 4]), resolve(&ring));
+        let inputs = &[TexA(&big), TexB(&hole)];
+        let rest = rig.pass(COVERAGE_FORMAT, 1, inputs, |draws| {
+            draws.post(COMPOSITE, &p.mask_subtract_r8_1x);
+        });
+        let inputs = &[TexA(&rest), TexB(&rest)];
+        let rest = rig.pass(COLOR_FORMAT, 1, inputs, |draws| {
+            draws.post(COMPOSITE, &p.present_rgba8_1x);
+        });
+        let red = rig.read(&rest).probes().map(|[red, ..]| red);
+        assert_eq!(red, [255, 0, 0, 255]);
     });
 }
 

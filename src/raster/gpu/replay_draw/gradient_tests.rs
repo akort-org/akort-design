@@ -145,9 +145,8 @@ fn every_cover_route_charges_stop_reads_and_backdrops_per_sample() {
         }
         let [direct, read] =
             [&opaque, &translucent].map(|paint| texels(path, paint, BlendMode::Normal));
-        // Coverage in a mask may be grey under any paint.
-        let copy_and_load = if path.is_some() { 2 * samples } else { 0 };
-        assert_eq!(read - direct, copy_and_load, "{name} cover");
+        // An opaque paint needs neither the copy of the backdrop nor its load.
+        assert_eq!(read - direct, 2 * samples, "{name} cover");
     }
     session.flush_and_wait().unwrap();
     drop(session);

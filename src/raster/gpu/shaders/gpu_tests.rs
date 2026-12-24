@@ -5,8 +5,8 @@ use wgpu::{BindingResource, BufferUsages, Color, RenderPipeline, Texture, Textur
 
 use super::super::device::GpuContext;
 use super::super::pack::{
-    BlurUniform, ByteWriter, CompositeUniform, MorphUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_MASK,
-    PAINT_KIND_SOLID, PaintUniform, PosVertex, blend_mode_id,
+    BlurUniform, ByteWriter, CompositeUniform, MorphUniform, PAINT_BLEND_SHIFT, PAINT_KIND_SOLID,
+    PaintUniform, PosVertex, blend_mode_id,
 };
 use super::super::pipelines::{
     COLOR_FORMAT, COVERAGE_FORMAT, DEPTH_STENCIL_FORMAT, GpuPipelines, MSAA_SAMPLES,
@@ -47,20 +47,19 @@ const PAINT_RED: u32 = 0;
 const PAINT_GREEN: u32 = 1;
 const PAINT_WHITE: u32 = 2;
 const PAINT_MULTIPLY: u32 = 3;
-const PAINT_MULTIPLY_MASK: u32 = 4;
-const PAINT_RED_MASK: u32 = 5;
 
 /// Bind group families for `Draws::post`.
 const BLUR: usize = 0;
 const MORPH: usize = 1;
 const COMPOSITE: usize = 2;
 
-fn paints() -> [PaintUniform; 6] {
+fn paints() -> [PaintUniform; 4] {
     let solid = |color, flags| PaintUniform {
         color,
         space: PaintSpace::default(),
         origin: [0; 2],
         opacity: 1.0,
+        coverage_corner: [0; 2],
         paint_kind: PAINT_KIND_SOLID,
         flags,
         image_size: [1.0; 2],
@@ -73,8 +72,6 @@ fn paints() -> [PaintUniform; 6] {
         solid([0.0, 1.0, 0.0, 1.0], 0),
         solid([1.0; 4], 0),
         solid([1.0, 0.6, 0.2, 1.0], multiply),
-        solid([1.0, 0.6, 0.2, 1.0], multiply | PAINT_FLAG_MASK),
-        solid([1.0, 0.0, 0.0, 1.0], PAINT_FLAG_MASK),
     ]
 }
 
@@ -141,7 +138,6 @@ enum Input<'a> {
     TexB(&'a Texture),
     Msaa(&'a Texture),
     Delta(&'a Texture),
-    Flags(u32),
     Clear(Color),
 }
 use Input::*;
@@ -314,7 +310,6 @@ impl Rig {
         let mut tex_b = dummies.dummy_r8_1x.clone();
         let mut msaa = dummies.dummy_msaa_4x_rgba.clone();
         let mut delta = dummies.dummy_rgba16sint_1x.clone();
-        let mut flags = 0;
         for input in inputs {
             let (slot, texture) = match input {
                 Winding(texture) => (&mut winding, texture),
@@ -323,10 +318,6 @@ impl Rig {
                 TexB(texture) => (&mut tex_b, texture),
                 Msaa(texture) => (&mut msaa, texture),
                 Delta(texture) => (&mut delta, texture),
-                Flags(bits) => {
-                    flags = *bits;
-                    continue;
-                }
                 Clear(_) => continue,
             };
             *slot = texture.create_view(&Default::default());
@@ -351,7 +342,7 @@ impl Rig {
             dst_size: [extent; 2],
             mode: 0,
             blend_mode: BlendMode::Normal,
-            flags,
+            flags: 0,
         };
         let composite = uniform(packed(|out| composite.write(out)));
 

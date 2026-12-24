@@ -15,7 +15,6 @@ pub const PAINT_KIND_ANGULAR: u32 = 3;
 pub const PAINT_KIND_DIAMOND: u32 = 4;
 pub const PAINT_KIND_IMAGE: u32 = 5;
 
-pub const PAINT_FLAG_MASK: u32 = 1;
 pub const PAINT_FLAG_HIGH_WINDING: u32 = 2;
 pub const PAINT_FLAG_NEAREST: u32 = 4;
 pub const PAINT_FLAG_REPEAT: u32 = 8;
@@ -230,7 +229,7 @@ impl PosVertex {
 ///     paint_ts_row0: vec4<f32>, // (m00, m01, m02, corner_x), texels from the corner -> gradient space or image UV
 ///     paint_ts_row1: vec4<f32>, // (m10, m11, m12, corner_y), corner in 1/256 target texel
 ///     paint_params: vec4<f32>,  // (opacity, origin_x, origin_y, 0)
-///     kind_params: vec4<u32>,   // (paint_kind, 0, 0, flags)
+///     kind_params: vec4<u32>,   // (paint_kind, coverage_corner_x, coverage_corner_y, flags), the corner as i32
 ///     size_params: vec4<f32>,   // (image_w, image_h, viewport_w, viewport_h)
 ///     image_x: vec4<u32>,       // (step_lo, step_hi, start_lo, start_hi) of the x axis of an upright image
 ///     image_y: vec4<u32>,
@@ -246,6 +245,8 @@ pub struct PaintUniform {
     /// Canvas texel at the first texel of the target.
     pub origin: [i32; 2],
     pub opacity: f32,
+    /// Texel of the target under the first one of the mask that a cover reads as its winding.
+    pub coverage_corner: [i32; 2],
     pub paint_kind: u32,
     /// `PAINT_FLAG_*` bits, plus `blend_mode_id(..) << PAINT_BLEND_SHIFT`.
     pub flags: u32,
@@ -267,7 +268,8 @@ impl PaintUniform {
         }
         let [origin_x, origin_y] = self.origin.map(|texel| texel as f32);
         out.write_vec4_f32([self.opacity, origin_x, origin_y, 0.0])?;
-        out.write_vec4_u32([self.paint_kind, 0, 0, self.flags])?;
+        let [left, top] = self.coverage_corner.map(i32::cast_unsigned);
+        out.write_vec4_u32([self.paint_kind, left, top, self.flags])?;
         let [image_w, image_h] = self.image_size;
         let [viewport_w, viewport_h] = self.viewport_size;
         out.write_vec4_f32([image_w, image_h, viewport_w, viewport_h])?;
@@ -473,6 +475,7 @@ mod tests {
             },
             origin: [-512, 18],
             opacity: 19.0,
+            coverage_corner: [-33, 34],
             paint_kind: PAINT_KIND_IMAGE,
             flags,
             image_size: [22.0, 23.0],
@@ -501,7 +504,7 @@ mod tests {
         assert_eq!(vec4_f32(&bytes, 16), [5.0, 6.0, 7.0, -16_777_216.0]);
         assert_eq!(vec4_f32(&bytes, 32), [11.0, 12.0, 13.0, 10.0]);
         assert_eq!(vec4_f32(&bytes, 48), [19.0, -512.0, 18.0, 0.0]);
-        assert_eq!(vec4_u32(&bytes, 64), [5, 0, 0, 0x0012_0008]);
+        assert_eq!(vec4_u32(&bytes, 64), [5, u32::MAX - 32, 34, 0x0012_0008]);
         assert_eq!(vec4_f32(&bytes, 80), [22.0, 23.0, 24.0, 25.0]);
         assert_eq!(vec4_u32(&bytes, 96), [27, 28, 29, 30]);
         assert_eq!(vec4_u32(&bytes, 112), [u32::MAX - 1, u32::MAX, 34, 0]);

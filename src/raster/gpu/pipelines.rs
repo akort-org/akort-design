@@ -10,6 +10,7 @@ use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
 use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex};
+use super::replay_draw::BooleanPipelines;
 use super::replay_effects::{CanvasPipelines, LayerPipelines, TentPipelines};
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
@@ -84,7 +85,7 @@ pub struct GpuBindGroupLayouts {
     pub stencil_bg1_winding_bgl: wgpu::BindGroupLayout,
     /// `(PaintUniform @ dynamic offset, gradient_table, noise_tile)`; see [`paint_uniform_binding`].
     pub paint_bg0_bgl: wgpu::BindGroupLayout,
-    /// `(img_tex, img_sampler, cov_tex, winding_msaa)`
+    /// `(img_tex, img_sampler, unused, winding_msaa)`
     pub paint_bg1_bgl: wgpu::BindGroupLayout,
     /// `(backdrop_msaa, backdrop_1x)`
     pub blend_bg2_bgl: wgpu::BindGroupLayout,
@@ -212,8 +213,9 @@ pub struct GpuPipelines {
     pub cover_direct_hw_4x: ClipPair<wgpu::RenderPipeline>,
     /// Blend covers read the backdrop and replace it.
     pub cover_blend_stencil_4x: ClipPair<wgpu::RenderPipeline>,
-    /// Ignores the stencil; `PAINT_FLAG_MASK` in the uniform flags multiplies by the bound coverage.
-    pub cover_blend_mask_4x: ClipPair<wgpu::RenderPipeline>,
+    /// Ignores the stencil, because the quad is the whole shape.
+    pub cover_blend_quad_4x: ClipPair<wgpu::RenderPipeline>,
+    /// The samples of a Boolean's mask stand in for a winding.
     pub cover_blend_hw_4x: ClipPair<wgpu::RenderPipeline>,
     pub composite_blend_1x: wgpu::RenderPipeline,
     /// Unclipped covers into `R8Unorm`; draw them with an opaque white solid paint.
@@ -241,7 +243,7 @@ pub struct GpuPipelines {
     /// Writes 1x pixels to the samples of the texels that a blurred pass-through layer changed.
     pub overwrite_changed_4x: ClipPair<wgpu::RenderPipeline>,
     pub layer_over_1x: wgpu::RenderPipeline,
-    pub boolean_combine_r8_1x: wgpu::RenderPipeline,
+    pub mask_subtract_r8_1x: wgpu::RenderPipeline,
     pub shadow_tint_knockout_1x: wgpu::RenderPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
     pub shadow_tint_knockout_replace_1x: wgpu::RenderPipeline,
@@ -252,6 +254,7 @@ pub struct GpuPipelines {
     pub tent: TentPipelines,
     pub canvas: CanvasPipelines,
     pub layer: LayerPipelines,
+    pub boolean: BooleanPipelines,
 
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::PipelineLayout,
@@ -431,8 +434,8 @@ impl GpuPipelines {
                 None,
                 &covered,
             ),
-            cover_blend_mask_4x: cover(
-                "cover_blend_mask_4x",
+            cover_blend_quad_4x: cover(
+                "cover_blend_quad_4x",
                 &blend,
                 "fs_paint_blend_msaa",
                 None,
@@ -532,9 +535,9 @@ impl GpuPipelines {
                 &ignore_stencil,
             ),
             layer_over_1x: composite_1x("layer_over_1x", "fs_layer_over", COLOR_FORMAT),
-            boolean_combine_r8_1x: composite_1x(
-                "boolean_combine_r8_1x",
-                "fs_boolean_combine",
+            mask_subtract_r8_1x: composite_1x(
+                "mask_subtract_r8_1x",
+                "fs_mask_subtract",
                 COVERAGE_FORMAT,
             ),
             shadow_tint_knockout_1x: composite.pipeline(
@@ -563,6 +566,7 @@ impl GpuPipelines {
             tent: TentPipelines::new(device),
             canvas: CanvasPipelines::new(device),
             layer: LayerPipelines::new(device),
+            boolean: BooleanPipelines::new(device),
 
             layouts,
             composite_module,

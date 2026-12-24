@@ -1,7 +1,9 @@
 //! Layers, groups and masks sample by sample: S6p for pass-through groups, S7 and S2m for isolated layers, all of it under clips that cross their edges.
 
-use akort_design::ir::{BlendMode, MaskKind, Transform2D};
-use akort_design::raster::display_list::{DisplayListBuilder, PaintCmd, PathFillRule, PathId};
+use akort_design::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
+use akort_design::raster::display_list::{
+    BooleanExpr, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
+};
 use akort_design::raster::exact::{blend, fade_seeded, over, store};
 use tiny_skia::PathBuilder;
 
@@ -46,6 +48,7 @@ fn triangle(b: &mut DisplayListBuilder, corners: Corners) -> PathId {
 /// What a scene consists of; each node is both recorded and evaluated for one sample.
 enum Node {
     Fill(Corners, [u8; 4]),
+    Boolean(BooleanOp, [Corners; 3], [u8; 4]),
     Clip(Corners, Vec<Node>),
     Group(f32, Vec<Node>),
     Layer(f32, BlendMode, Vec<Node>),
@@ -60,6 +63,27 @@ fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
             Node::Fill(corners, ink) => {
                 let path = triangle(b, *corners);
                 b.push_cmd(fill(path, *ink)).unwrap();
+                continue;
+            }
+            Node::Boolean(op, shapes, ink) => {
+                let children = shapes.map(|corners| BooleanExpr::Leaf {
+                    path: triangle(b, corners),
+                    fill_rule: RULE,
+                    transform: Transform2D::identity(),
+                });
+                let expr = BooleanExpr::Combine {
+                    op: *op,
+                    children: children.into(),
+                };
+                let fill = PaintCmd::FillBoolean {
+                    bool_id: b.push_boolean(expr).unwrap(),
+                    transform: Transform2D::identity(),
+                    node_size: SIZE.map(|side| side as f32),
+                    paint: ResolvedPaint::Solid(unit(*ink)),
+                    blend_mode: BlendMode::Normal,
+                    opacity: 1.0,
+                };
+                b.push_cmd(fill).unwrap();
                 continue;
             }
             Node::Clip(corners, inner) => {
@@ -130,6 +154,20 @@ fn shown(nodes: &[Node], below: [u8; 4], at: [u32; 2]) -> [u8; 4] {
         Node::Clip(corners, inner) if holds(*corners, at) => shown(inner, below, at),
         Node::VectorMask(corners, inner) if holds(*corners, at) => {
             over(shown(inner, [0; 4], at), below)
+        }
+        Node::Boolean(op, shapes, ink) => {
+            let [first, rest @ ..] = shapes.map(|corners| holds(corners, at));
+            let covered = rest.into_iter().fold(first, |total, next| match op {
+                BooleanOp::Union => total || next,
+                BooleanOp::Intersect => total && next,
+                BooleanOp::Subtract => total && !next,
+                BooleanOp::Exclude => total != next,
+            });
+            if covered {
+                over(ink_of(*ink), below)
+            } else {
+                below
+            }
         }
         Node::Fill(..) | Node::Clip(..) | Node::VectorMask(..) => below,
         Node::AlphaMask(source, inner) => {
@@ -225,6 +263,33 @@ fn every_sample_of_a_mask_meets_its_own_content() {
         scenes.push((what, vec![below(), mask()]));
         scenes.push((what, vec![below(), Node::Group(0.37, vec![mask()])]));
         scenes.push((what, vec![below(), Node::Clip(LARGE, vec![mask()])]));
+    }
+    assert_scenes(&mut gpu, scenes);
+}
+
+#[test]
+fn booleans_combine_sample_by_sample() {
+    let Some(mut gpu) = Gpu::open("booleans_combine_sample_by_sample") else {
+        return;
+    };
+    let mut scenes = Vec::new();
+    for (what, op) in [
+        ("union", BooleanOp::Union),
+        ("intersection", BooleanOp::Intersect),
+        ("difference", BooleanOp::Subtract),
+        ("exclusion", BooleanOp::Exclude),
+    ] {
+        for ink in [BLUE, RED] {
+            let shape = || Node::Boolean(op, [LARGE, FLAT, STEEP], ink);
+            let below = || Node::Fill(WINDOW, GREEN);
+            scenes.push((what, vec![below(), shape()]));
+            // The mask and the frame of the layer start at different texels.
+            let clipped = Node::Clip(
+                WINDOW,
+                vec![Node::Layer(0.6, BlendMode::Normal, vec![shape()])],
+            );
+            scenes.push((what, vec![below(), clipped]));
+        }
     }
     assert_scenes(&mut gpu, scenes);
 }

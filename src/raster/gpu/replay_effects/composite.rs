@@ -119,6 +119,7 @@ fn image_paint(
         },
         origin: [0; 2],
         opacity,
+        coverage_corner: [0; 2],
         paint_kind: PAINT_KIND_IMAGE,
         flags: PAINT_FLAG_NEAREST | (blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT),
         image_size: to_f32(size),
@@ -180,7 +181,7 @@ pub(super) fn composite_image(
 
     let pass = session.frame_pass(visible)?;
     // The variant that ignores the stencil: the quad is the whole shape.
-    pass.set_pipeline(pipes.cover_blend_mask_4x.select(clipped));
+    pass.set_pipeline(pipes.cover_blend_quad_4x.select(clipped));
     pass.set_bind_group(0, &params, &[offset]);
     pass.set_bind_group(1, &inputs, &[]);
     pass.set_bind_group(2, &below, &[]);

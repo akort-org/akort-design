@@ -4,7 +4,6 @@ struct PosVertex {
     @location(0) pos: vec2<f32>,
 }
 
-const PAINT_FLAG_MASK: u32 = 1u;
 const PAINT_FLAG_BLANK_BACKDROP: u32 = 128u;
 const PAINT_BLEND_SHIFT: u32 = 16u;
 const PAINT_BLEND_MASK: u32 = 255u;
@@ -18,10 +17,7 @@ fn blend_mode() -> u32 {
 }
 
 fn blend_paint_msaa(pos: vec2<f32>, s: u32) -> vec4<f32> {
-    var src = eval_paint(pos, s);
-    if (has_flag(PAINT_FLAG_MASK)) {
-        src = src * load_coverage(pos);
-    }
+    let src = eval_paint(pos, s);
     var below = vec4<f32>(0.0);
     if (!has_flag(PAINT_FLAG_BLANK_BACKDROP)) {
         below = textureLoad(backdrop_msaa, vec2<i32>(pos), i32(s));

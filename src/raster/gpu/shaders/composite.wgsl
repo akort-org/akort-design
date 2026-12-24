@@ -15,11 +15,6 @@ struct CompositeUniform {
 @group(1) @binding(2) var tex_c_msaa: texture_multisampled_2d<f32>;
 @group(1) @binding(3) var tex_sampler: sampler;
 
-// fs_boolean_combine operators in u.modes.z.
-const BOOLEAN_UNION: u32 = 0u;
-const BOOLEAN_INTERSECT: u32 = 1u;
-const BOOLEAN_SUBTRACT: u32 = 2u;
-const BOOLEAN_EXCLUDE: u32 = 3u;
 // fs_shadow_tint_knockout flag bits in u.modes.z: drop shadow hidden behind its node, inner shadow kept inside it.
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1u;
 const SHADOW_KEEP_INSIDE_SHAPE: u32 = 2u;
@@ -122,28 +117,13 @@ fn fs_layer_over(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return from_bytes(over(layer, to_bytes(textureLoad(tex_b, at, 0))));
 }
 
-// tex_a: accumulated R8 coverage; tex_b: next operand's R8 coverage.
+// tex_a: R8 coverage; tex_b: R8 coverage to take away from it.
 @fragment
-fn fs_boolean_combine(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_mask_subtract(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let at = target_texel(pos);
     let a = to_bytes(textureLoad(tex_a, at, 0)).r;
     let b = to_bytes(textureLoad(tex_b, at, 0)).r;
-    var combined = 0u;
-    switch u.modes.z {
-        case BOOLEAN_INTERSECT: {
-            combined = mul_coverage(a, b);
-        }
-        case BOOLEAN_SUBTRACT: {
-            combined = mul_coverage(a, 255u - b);
-        }
-        case BOOLEAN_EXCLUDE: {
-            combined = min((a * (255u - b) + b * (255u - a) + 127u) / 255u, 255u);
-        }
-        case BOOLEAN_UNION, default: {
-            combined = 255u - mul_coverage(255u - a, 255u - b);
-        }
-    }
-    return coverage(combined);
+    return coverage(mul_coverage(a, 255u - b));
 }
 
 // tex_a: spread and blurred R8 shadow region; tex_b: unblurred R8 shape on the same grid; u.color: straight RGBA.

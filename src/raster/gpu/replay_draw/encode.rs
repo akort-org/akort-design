@@ -221,6 +221,7 @@ pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
         space: PaintSpace::default(),
         origin: [0; 2],
         opacity: 1.0,
+        coverage_corner: [0; 2],
         paint_kind: PAINT_KIND_SOLID,
         flags: 0,
         image_size: [1.0; 2],
@@ -377,7 +378,7 @@ impl<'f> Fan<'f> {
 pub(super) struct CoverInputs<'i> {
     pub(super) gradient: Option<&'i UploadSlice>,
     pub(super) image: Option<&'i GpuImage>,
-    pub(super) mask: Option<&'i PooledTexture>,
+    /// A winding or the mask of a Boolean.
     pub(super) winding: Option<&'i PooledTexture>,
 }
 
@@ -410,11 +411,11 @@ impl Cover {
             Some(image) => image.view(),
             None => &dummies.dummy_rgba_1x,
         };
-        let (mask, winding) = (inputs.mask.map(view), inputs.winding.map(view));
+        let winding = inputs.winding.map(view);
         let textures = [
             Binding::TextureView(image),
             Binding::Sampler(&session.pipes.linear_clamp_sampler),
-            Binding::TextureView(mask.as_ref().unwrap_or(&dummies.dummy_r8_1x)),
+            Binding::TextureView(&dummies.dummy_r8_1x),
             Binding::TextureView(winding.as_ref().unwrap_or(&dummies.dummy_msaa_4x_r16f)),
         ];
         Ok(Self {

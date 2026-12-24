@@ -227,19 +227,16 @@ fn stacks_of_translucent_solids_are_exact_on_every_sample() {
     }
 }
 
-/// The coverage of Booleans still averages its samples, so their edges lie between pixels.
 #[test]
-fn stacks_in_layers_and_of_booleans_are_exact_inside() {
-    let Some(mut gpu) = Gpu::open("stacks_in_layers_and_of_booleans_are_exact_inside") else {
+fn stacks_in_layers_and_of_booleans_are_exact() {
+    let Some(mut gpu) = Gpu::open("stacks_in_layers_and_of_booleans_are_exact") else {
         return;
     };
-    let whole = STACK.map(|(rect, ink, opacity)| (rect.map(|v| v / 16 * 16), ink, opacity));
     let view = view(STACK_SIZE, Canvas::Double);
+    let expected = four_passes(view, |at| stacked([0; 4], &STACK, at));
     for (as_boolean, in_layer) in [(false, true), (true, false), (true, true)] {
-        let cards = if as_boolean { whole } else { STACK };
-        let expected = four_passes(view, |at| stacked([0; 4], &cards, at));
         let dl = recorded(in_layer, |b| {
-            for (rect, ink, opacity) in cards {
+            for (rect, ink, opacity) in STACK {
                 let path = wound_rect(b, rect, 1);
                 let command = if as_boolean {
                     let leaf = BooleanExpr::Leaf {

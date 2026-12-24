@@ -1,7 +1,8 @@
-//! Unclipped 1x coverage masks: rasterized paths, Boolean expressions, their strokes and shifted copies.
+//! Unclipped coverage: 1x masks of paths, and masks of Booleans and their strokes with 0 or 1 in each sample.
 
 use wgpu::BindingResource as Binding;
 
+use super::boolean::{MaskSource, Morph, average_mask, combine_masks, morph, move_mask};
 use super::encode::{
     Cover, CoverInputs, Fan, PixelRect, acquire_mask, acquire_msaa, bind, cleared, clearing_pass,
     msaa_texels, view, white_uniform,
@@ -15,12 +16,10 @@ use crate::raster::display_list::{
 };
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture};
 use crate::raster::gpu::flatten::CanvasTransform;
-use crate::raster::gpu::pack::{
-    COMPOSITE_MODE_BOOLEAN_COMBINE, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform,
-};
+use crate::raster::gpu::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
 use crate::raster::gpu::replay::{boolean_expr, path_data};
 use crate::raster::gpu::replay_state::{
-    FrameArea, GpuCost, GpuReplaySession, UploadKind, fan_cost, internal, largest_filled_core,
+    FrameArea, GpuCost, GpuReplaySession, UploadKind, fan_cost, largest_filled_core,
 };
 
 /// The part of a Boolean that was drawn last.
@@ -34,10 +33,10 @@ pub(super) struct CachedBoolean {
     coverage: Option<Coverage>,
 }
 
-/// 1x `R8Unorm` coverage of the frame pixels in `area`; zero outside `bounds`.
+/// 4x `R8Unorm` coverage of the frame pixels in `area`, 0 or 1 in each sample; zero outside `bounds`.
 #[derive(Debug)]
 pub(super) struct Coverage {
-    mask: PooledTexture,
+    pub(super) mask: PooledTexture,
     pub(super) area: PixelRect,
     pub(super) bounds: PixelRect,
 }
@@ -146,7 +145,7 @@ fn eval_boolean(
                 return Ok(None);
             }
             let mask_ts = session.canvas_ts(*transform)?.cropped_at(area.min);
-            let mask = rasterize_path(session, path, *fill_rule, &mask_ts, area.size())?;
+            let mask = rasterize_samples(session, path, *fill_rule, &mask_ts, area.size())?;
             return Ok(Some(mask));
         }
         BooleanExpr::Combine { op, children } => (*op, children),
@@ -205,13 +204,28 @@ pub(super) fn rasterize_path(
     mask_ts: &CanvasTransform,
     size: [u32; 2],
 ) -> DesignResult<Option<PooledTexture>> {
+    let Some(samples) = rasterize_samples(session, path, fill_rule, mask_ts, size)? else {
+        return Ok(None);
+    };
+    session.charge(GpuCost::new(1, msaa_texels(size)))?;
+    resolve_mask(session, &samples, size).map(Some)
+}
+
+/// [`rasterize_path`] that keeps 0 or 1 for each sample.
+fn rasterize_samples(
+    session: &mut GpuReplaySession<'_>,
+    path: &PathData,
+    fill_rule: PathFillRule,
+    mask_ts: &CanvasTransform,
+    size: [u32; 2],
+) -> DesignResult<Option<PooledTexture>> {
     let flat = session.flatten_in(path, fill_rule, mask_ts, size)?;
     let area = PixelRect::touching(flat.cover_bbox);
     if area.is_empty() {
         return Ok(None);
     }
-    // The cover and the resolve are draws; the clear and the resolve touch every sample.
-    let extra = GpuCost::new(2, msaa_texels(size).saturating_mul(2));
+    // The cover is a draw, and the clear touches every sample.
+    let extra = GpuCost::new(1, msaa_texels(size));
     session.charge(fan_cost(&flat, size).plus(extra))?;
 
     let quad = session.upload_vertices(&area.quad())?;
@@ -258,44 +272,13 @@ pub(super) fn rasterize_path(
         cover.draw(&mut pass, &pipes.boolean_leaf_hw_r8_4x, None);
     }
     drop(pass);
-    let unused = &pipes.dummies.dummy_rgba_1x;
-    let inputs = [unused, unused, &samples_view];
-    composite_mask(session, &pipes.resolve_msaa_r8_1x, 0, inputs, size).map(Some)
+    Ok(Some(samples))
 }
 
-fn combine_masks(
+/// Averages the samples of a mask of `size`; the caller charges it.
+fn resolve_mask(
     session: &mut GpuReplaySession<'_>,
-    op: BooleanOp,
-    lhs: &PooledTexture,
-    rhs: &PooledTexture,
-    size: [u32; 2],
-) -> DesignResult<PooledTexture> {
-    session.charge_post_pass(size[0], size[1], 2)?;
-    // The `BOOLEAN_*` ids of composite.wgsl.
-    let operator = match op {
-        BooleanOp::Union => 0,
-        BooleanOp::Intersect => 1,
-        BooleanOp::Subtract => 2,
-        BooleanOp::Exclude => 3,
-    };
-    let pipes = session.pipes;
-    let (lhs, rhs) = (view(lhs), view(rhs));
-    let inputs = [&lhs, &rhs, &pipes.dummies.dummy_msaa_4x_rgba];
-    composite_mask(
-        session,
-        &pipes.boolean_combine_r8_1x,
-        operator,
-        inputs,
-        size,
-    )
-}
-
-/// Runs a composite shader on `(tex_a, tex_b, tex_c_msaa)` into a new mask of `size`; the caller charges it.
-fn composite_mask(
-    session: &mut GpuReplaySession<'_>,
-    pipeline: &wgpu::RenderPipeline,
-    flags: u32,
-    [tex_a, tex_b, tex_c]: [&wgpu::TextureView; 3],
+    samples: &PooledTexture,
     size: [u32; 2],
 ) -> DesignResult<PooledTexture> {
     let extent = size.map(|side| side as f32);
@@ -305,95 +288,34 @@ fn composite_mask(
         offset: [0.0; 2],
         src_size: extent,
         dst_size: extent,
-        mode: COMPOSITE_MODE_BOOLEAN_COMBINE,
+        mode: COMPOSITE_MODE_PRESENT,
         blend_mode: BlendMode::Normal,
-        flags,
+        flags: 0,
     };
     let (kind, bytes) = (UploadKind::Uniform, CompositeUniform::SIZE);
     let align = session.default_alignment(kind);
     let uniform = session.upload_records(kind, align, bytes, |writer| uniform.write(writer))?;
     let target = acquire_mask(session, size)?;
 
-    let pipes = session.pipes;
-    let params = bind(
-        session,
-        &pipes.layouts.composite_bg0_bgl,
-        &[uniform.binding()],
-    );
+    let (pipes, samples) = (session.pipes, view(samples));
+    let unused = &pipes.dummies.dummy_rgba_1x;
+    let params = &pipes.layouts.composite_bg0_bgl;
+    let params = bind(session, params, &[uniform.binding()]);
     let textures = [
-        Binding::TextureView(tex_a),
-        Binding::TextureView(tex_b),
-        Binding::TextureView(tex_c),
+        Binding::TextureView(unused),
+        Binding::TextureView(unused),
+        Binding::TextureView(&samples),
         Binding::Sampler(&pipes.linear_clamp_sampler),
     ];
     let textures = bind(session, &pipes.layouts.composite_bg1_bgl, &textures);
-    draw_mask_pass(session, pipeline, [&params, &textures], &target);
-    Ok(target)
-}
-
-fn draw_mask_pass(
-    session: &mut GpuReplaySession<'_>,
-    pipeline: &wgpu::RenderPipeline,
-    [params, textures]: [&wgpu::BindGroup; 2],
-    target: &PooledTexture,
-) {
-    let target = view(target);
-    let mut pass = clearing_pass(&mut session.encoder, "mask-post", &target);
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, params, &[]);
-    pass.set_bind_group(1, textures, &[]);
+    let target_view = view(&target);
+    let mut pass = clearing_pass(&mut session.encoder, "mask-resolve", &target_view);
+    pass.set_pipeline(&pipes.resolve_msaa_r8_1x);
+    pass.set_bind_group(0, &params, &[]);
+    pass.set_bind_group(1, &textures, &[]);
     pass.draw(0..3, 0..1);
-}
-
-/// Dilates or erodes a whole mask of `size` along one axis.
-fn morph_pass(
-    session: &mut GpuReplaySession<'_>,
-    source: &PooledTexture,
-    size: [u32; 2],
-    (op, axis): (u32, usize),
-    radius: u32,
-) -> DesignResult<PooledTexture> {
-    let window = radius.saturating_mul(2).saturating_add(1);
-    session.charge_post_pass(size[0], size[1], window.min(size[axis]))?;
-    let uniform = MorphUniform {
-        dir: if axis == 0 { [1, 0] } else { [0, 1] },
-        radius,
-        op,
-        src_size: size.map(|side| side as f32),
-    };
-    let (kind, bytes) = (UploadKind::Uniform, MorphUniform::SIZE);
-    let align = session.default_alignment(kind);
-    let uniform = session.upload_records(kind, align, bytes, |writer| uniform.write(writer))?;
-    let target = acquire_mask(session, size)?;
-
-    let pipes = session.pipes;
-    let pipeline = match (op, axis) {
-        (MORPH_OP_DILATE, 0) => &pipes.morph_dilate_h,
-        (MORPH_OP_DILATE, _) => &pipes.morph_dilate_v,
-        (_, 0) => &pipes.morph_erode_h,
-        _ => &pipes.morph_erode_v,
-    };
-    let source = view(source);
-    let params = bind(session, &pipes.layouts.morph_bg0_bgl, &[uniform.binding()]);
-    let input = [Binding::TextureView(&source)];
-    let input = bind(session, &pipes.layouts.morph_bg1_bgl, &input);
-    draw_mask_pass(session, pipeline, [&params, &input], &target);
+    drop(pass);
     Ok(target)
-}
-
-/// `None` for a radius of zero, which changes nothing.
-fn morph(
-    session: &mut GpuReplaySession<'_>,
-    source: &PooledTexture,
-    size: [u32; 2],
-    op: u32,
-    radius: u32,
-) -> DesignResult<Option<PooledTexture>> {
-    if radius == 0 {
-        return Ok(None);
-    }
-    let across = morph_pass(session, source, size, (op, 0), radius)?;
-    morph_pass(session, &across, size, (op, 1), radius).map(Some)
 }
 
 /// Pixels to dilate and to erode a Boolean by, rounded as on the CPU.
@@ -451,10 +373,13 @@ pub(super) fn stroke_coverage(
     };
     let area = stroke_area(filled.bounds, pad, frame).intersect(read);
     let size = area.size();
-    let base = copy_coverage(session, filled, area, [0; 2], true)?
-        .ok_or_else(|| internal("a Boolean stroke lost the shape it surrounds"))?;
-    let dilated = morph(session, &base, size, MORPH_OP_DILATE, outer)?;
-    let eroded = morph(session, &base, size, MORPH_OP_ERODE, inner)?;
+    let filled = MaskSource {
+        mask: &filled.mask,
+        area: filled.area,
+    };
+    let base = move_mask(session, filled, area)?;
+    let dilated = morph(session, &base, size, Morph::Dilate, outer)?;
+    let eroded = morph(session, &base, size, Morph::Erode, inner)?;
     let mask = combine_masks(
         session,
         BooleanOp::Subtract,
@@ -469,47 +394,20 @@ pub(super) fn stroke_coverage(
     }))
 }
 
-/// Copies `coverage`, which must know what lands in `target`, moved by `offset`, into a new mask over `target`, whose other texels are zero only after `clear`; `None` when nothing lands there.
-pub(super) fn copy_coverage(
+/// 1x average of `coverage`, which must know what lands in `target`, moved by `offset`; `None` when nothing lands there.
+pub(super) fn average_coverage(
     session: &mut GpuReplaySession<'_>,
     coverage: &Coverage,
     target: PixelRect,
     offset: [i32; 2],
-    clear: bool,
 ) -> DesignResult<Option<PooledTexture>> {
     let known = coverage.bounds.intersect(coverage.area);
-    let copied = known.shifted(offset).intersect(target);
-    if copied.is_empty() {
+    if known.shifted(offset).intersect(target).is_empty() {
         return Ok(None);
     }
-    let texels = |[width, height]: [u32; 2]| u64::from(width) * u64::from(height);
-    let cleared = if clear { texels(target.size()) } else { 0 };
-    let cost = texels(copied.size()).saturating_add(cleared);
-    session.charge(GpuCost::new(0, cost))?;
-    let mask = acquire_mask(session, target.size())?;
-    if clear {
-        let mask = view(&mask);
-        drop(clearing_pass(&mut session.encoder, "mask-clear", &mask));
-    }
-    let origin_in = |area: PixelRect| {
-        let [x, y] = [0, 1].map(|axis: usize| copied.min[axis].abs_diff(area.min[axis]));
-        wgpu::Origin3d { x, y, z: 0 }
+    let source = MaskSource {
+        mask: &coverage.mask,
+        area: coverage.area.shifted(offset),
     };
-    let [width, height] = copied.size();
-    session.encoder.copy_texture_to_texture(
-        wgpu::TexelCopyTextureInfo {
-            origin: origin_in(coverage.area.shifted(offset)),
-            ..coverage.mask.texture().as_image_copy()
-        },
-        wgpu::TexelCopyTextureInfo {
-            origin: origin_in(target),
-            ..mask.texture().as_image_copy()
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    Ok(Some(mask))
+    average_mask(session, source, target).map(Some)
 }

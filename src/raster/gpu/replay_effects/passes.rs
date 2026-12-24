@@ -16,8 +16,6 @@ use crate::ir::{BlendMode, Transform2D};
 
 /// Larger spreads are split so that no single pass runs for too long.
 const MAX_MORPH_PASS_RADIUS: u32 = 256;
-/// Subtract operator of `fs_boolean_combine`.
-const COMBINE_SUBTRACT: u32 = 2;
 
 /// Half-open pixel rectangle in coordinates of the current frame, which it may leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,13 +610,10 @@ pub(super) fn inverted_mask(
     let Some(mask) = mask else {
         return Ok(opaque);
     };
-    let uniform = CompositeUniform {
-        flags: COMBINE_SUBTRACT,
-        ..region_uniform(COMPOSITE_MODE_BOOLEAN_COMBINE, [0; 2], size, size)
-    };
+    let uniform = region_uniform(COMPOSITE_MODE_BOOLEAN_COMBINE, [0; 2], size, size);
     let mask = view_of(&mask);
     let textures = [Some(&view), Some(&mask), None];
-    let pipeline = &pipes.boolean_combine_r8_1x;
+    let pipeline = &pipes.mask_subtract_r8_1x;
     let full = FrameArea::full(size);
     let areas = core.map_or_else(|| vec![full], |core| full.around(core));
     composite_pass_in(session, pipeline, format, size, &areas, uniform, textures)

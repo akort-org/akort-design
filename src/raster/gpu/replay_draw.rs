@@ -6,8 +6,9 @@ use kurbo::Affine;
 use tiny_skia::{LineJoin, PathStroker, Rect, Transform};
 use wgpu::BindingResource as Binding;
 
+pub use self::boolean::BooleanPipelines;
 use self::coverage::{
-    CachedBoolean, boolean_coverage, boolean_extent, canvas_path_bounds, copy_coverage,
+    CachedBoolean, average_coverage, boolean_coverage, boolean_extent, canvas_path_bounds,
     opaque_core, rasterize_path, stroke_coverage,
 };
 use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
@@ -19,8 +20,8 @@ use super::device::PooledTexture;
 use super::flatten::{CanvasTransform, FlattenedPath, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
-    PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST,
-    PAINT_FLAG_TEXELS, PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_mode_id,
+    PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST, PAINT_FLAG_TEXELS,
+    PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_mode_id,
 };
 use super::replay::path_data;
 use super::replay_effects::Region;
@@ -38,6 +39,7 @@ use crate::raster::exact::paint_space::NodeBox;
 use crate::raster::paint::{dash_and_stroke_budgeted, dash_path_budgeted, is_custom_blend_mode};
 use crate::raster::push_diagnostic_dedup_into;
 
+mod boolean;
 mod coverage;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod direct_tests;
@@ -163,9 +165,10 @@ enum Shape<'s> {
     Path(&'s FlattenedPath),
     /// Glyphs that count once where they overlap.
     Run(&'s RunShape),
-    /// Frame-aligned coverage whose texels are valid only inside `area`.
+    /// Samples of a mask whose first texel lies at `corner` and which covers nothing outside of `area`.
     Mask {
         texture: &'s PooledTexture,
+        corner: [i32; 2],
         area: PixelRect,
     },
 }
@@ -259,23 +262,25 @@ fn cover_shape(
     let mut uniform = paint.uniform;
     uniform.viewport_size = size.map(|side| side as f32);
     uniform.flags |= blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT;
-    // Coverage in a mask may be grey.
-    let is_direct = !matches!(shape, Shape::Mask { .. })
-        && matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal)
-        && paint.is_direct();
+    let is_direct =
+        matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal) && paint.is_direct();
     let (flat, mask, cost) = match shape {
         Shape::Path(flat) => {
             let cost = scissored_fan_cost(flat, visible, size).plus(GpuCost::new(1, 0));
             (Some(flat), None, cost)
         }
         Shape::Run(run) => (None, None, run.cost(visible, size)),
-        Shape::Mask { texture, .. } => {
-            uniform.flags |= PAINT_FLAG_MASK;
+        Shape::Mask {
+            texture, corner, ..
+        } => {
+            uniform.coverage_corner = corner;
             let cost = GpuCost::new(1, msaa_texels(visible.size()));
             (None, Some(texture), cost)
         }
     };
-    let high_winding = flat.is_some_and(|flat| flat.route != WindingRoute::Stencil8);
+    // The samples of a mask take the place of a float winding.
+    let high_winding =
+        mask.is_some() || flat.is_some_and(|flat| flat.route != WindingRoute::Stencil8);
     let reads = cover_read_cost(&uniform, visible.size(), !is_direct, high_winding);
     session.charge(cost.plus(reads))?;
     let backdrop = if is_direct {
@@ -317,18 +322,16 @@ fn cover_shape(
     let inputs = CoverInputs {
         gradient: paint.gradient.as_ref(),
         image: paint.image.as_deref(),
-        mask,
-        winding: winding.as_ref(),
+        winding: mask.or(winding.as_ref()),
     };
     let cover = Cover::new(session, quad, uniform, inputs)?;
     let stencil_fan = fan.as_ref().filter(|_| winding.is_none());
-    let pipelines = match (is_direct, mask.is_some(), winding.is_some()) {
-        (_, true, _) => &pipes.cover_blend_mask_4x,
-        (true, false, true) => &pipes.cover_direct_hw_4x,
-        (true, false, false) if reads_texels => &pipes.cover_direct_texels_stencil_4x,
-        (true, false, false) => &pipes.cover_direct_stencil_4x,
-        (false, false, true) => &pipes.cover_blend_hw_4x,
-        (false, false, false) => &pipes.cover_blend_stencil_4x,
+    let pipelines = match (is_direct, high_winding) {
+        (true, true) => &pipes.cover_direct_hw_4x,
+        (true, false) if reads_texels => &pipes.cover_direct_texels_stencil_4x,
+        (true, false) => &pipes.cover_direct_stencil_4x,
+        (false, true) => &pipes.cover_blend_hw_4x,
+        (false, false) => &pipes.cover_blend_stencil_4x,
     };
     let pipeline = pipelines.select(clipped);
     // The scissor also keeps the fan off samples whose stencil the quad would not reset.
@@ -623,14 +626,10 @@ fn draw_boolean(
         return Ok(());
     };
     let frame = PixelRect::of(frame);
-    let area = coverage.area.intersect(frame);
-    // The rest of the texture may stay stale, because the cover never leaves the copied pixels.
-    let Some(texture) = copy_coverage(session, coverage, frame, [0; 2], false)? else {
-        return Ok(());
-    };
     let shape = Shape::Mask {
-        texture: &texture,
-        area: coverage.bounds.intersect(area),
+        texture: &coverage.mask,
+        corner: coverage.area.min,
+        area: coverage.bounds.intersect(coverage.area).intersect(frame),
     };
     paint_shape(session, shape, &ready, paint.blend_mode)
 }
@@ -841,7 +840,7 @@ pub fn rasterize_source_alpha_mask(
             let Some(coverage) = boolean_coverage(session, draw, dl, id, wanted)? else {
                 return Ok(None);
             };
-            copy_coverage(session, coverage, target, offset, true)
+            average_coverage(session, coverage, target, offset)
         }
     }
 }

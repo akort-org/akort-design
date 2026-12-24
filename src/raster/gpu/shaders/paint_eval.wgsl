@@ -46,7 +46,6 @@ const WINDING_RADIX: f32 = 1024.0;
 @group(1) @binding(0) var img_tex: texture_2d<f32>;
 // Declared for the frozen layout only: images use textureLoad for CPU-exact weights.
 @group(1) @binding(1) var img_sampler: sampler;
-@group(1) @binding(2) var cov_tex: texture_2d<f32>;
 @group(1) @binding(3) var winding_msaa: texture_multisampled_2d<f32>;
 
 // Must stay identical in stencil.wgsl and paint_eval.wgsl so @invariant positions agree.
@@ -355,12 +354,9 @@ fn eval_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     }
 }
 
-fn load_coverage(pos: vec2<f32>) -> f32 {
-    return textureLoad(cov_tex, vec2<i32>(pos), 0).r;
-}
-
-// R16Float loads return y = 0, so one formula decodes both winding formats.
+// R16Float loads and those of a Boolean's mask return y = 0, so one formula decodes all formats.
 fn load_winding(pos: vec2<f32>, s: u32) -> f32 {
-    let value = textureLoad(winding_msaa, vec2<i32>(pos), i32(s));
+    let at = vec2<i32>(pos) - bitcast<vec2<i32>>(u.kind_params.yz);
+    let value = textureLoad(winding_msaa, at, i32(s));
     return value.x + value.y * WINDING_RADIX;
 }

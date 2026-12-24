@@ -45,7 +45,7 @@ use blurred_group::BlurredGroup;
 use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
-use closed_form::{Content, blurred_rect, lone_shape, visible_strokes};
+use closed_form::{Content, blurred_rect, lone_child_shape, lone_shape, visible_strokes};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
@@ -759,11 +759,16 @@ fn record_node_content(
             && is_container(node)
             // Open: no golden shows a frame that clips.
             && !node.clips_content
-            && let Some(lone) = lone_shape(&ctx.builder, found, content.clone())
         {
-            let inner = shadows.split_off(drop_shadows.min(shadows.len()));
-            settle_lone_shadows(ctx, node, lone, &shadows)?;
-            shadows = inner;
+            let lone = match lone_shape(&ctx.builder, found, content.clone()) {
+                Some(lone) => Some(lone),
+                None => lone_child_shape(ctx, occ, frame)?,
+            };
+            if let Some(lone) = lone {
+                let inner = shadows.split_off(drop_shadows.min(shadows.len()));
+                settle_lone_shadows(ctx, node, lone, &shadows)?;
+                shadows = inner;
+            }
         }
         if is_container(node) {
             // The strokes of an unclipped frame lie before its content.

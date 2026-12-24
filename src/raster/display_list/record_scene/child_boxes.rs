@@ -31,13 +31,37 @@ pub(super) fn shows_children(ctx: &RecordContext<'_>, occ: &ResolvedOccurrence<'
     shown_children(ctx, occ).next().is_some()
 }
 
+/// The only child that shows, its size and its transform to the scene.
+pub(super) fn lone_child<'n>(
+    ctx: &RecordContext<'n>,
+    occ: &'n ResolvedOccurrence<'n>,
+    frame: NodeFrame,
+) -> Option<(ResolvedOccurrence<'n>, [f32; 2], Transform2D)> {
+    let mut shown = shown_children(ctx, occ);
+    let (Some(child), None) = (shown.next(), shown.next()) else {
+        return None;
+    };
+    let (size, transform) = placed(ctx, frame, &child);
+    Some((child, size, transform))
+}
+
+/// The size of a child and its transform to the scene.
+fn placed(
+    ctx: &RecordContext<'_>,
+    frame: NodeFrame,
+    child: &ResolvedOccurrence<'_>,
+) -> ([f32; 2], Transform2D) {
+    let (node, origin) = (child.node.as_ref(), Some(frame.abs_origin));
+    let (id, parent) = (&child.occ_id, frame.world_ts);
+    let (x, y, w, h) = resolve_occurrence_box(ctx.resolved, id, node, origin);
+    let ts = ctx.resolve_occurrence_scene_transform(id, node, parent, origin, None, x, y, w, h);
+    ([w, h], ts)
+}
+
 /// How far the box of a child stays inside each side of its parent, in units of the parent; negative beyond it.
 fn gaps(ctx: &RecordContext<'_>, frame: NodeFrame, child: &ResolvedOccurrence<'_>) -> [f32; 4] {
-    let (node, origin) = (child.node.as_ref(), Some(frame.abs_origin));
-    let (x, y, w, h) = resolve_occurrence_box(ctx.resolved, &child.occ_id, node, origin);
-    let id = &child.occ_id;
+    let ([w, h], ts) = placed(ctx, frame, child);
     let parent = frame.world_ts;
-    let ts = ctx.resolve_occurrence_scene_transform(id, node, parent, origin, None, x, y, w, h);
     let [inner, outer] = [scene_box(&ts, w, h), scene_box(&parent, frame.w, frame.h)];
     let scale = parent.m00.hypot(parent.m10);
     [

@@ -5,6 +5,7 @@ use crate::ir::{
     BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Stroke,
     StrokeAlign, Transform2D,
 };
+use crate::layout::ResolvedOccurrence;
 use crate::raster::corner_radii::{clamp_corner_radii, radii_arr, stays_smooth};
 use crate::raster::geometry::circle_radius;
 
@@ -13,7 +14,7 @@ use super::super::record_fills::{is_plain, is_visible_paint};
 use super::super::{
     DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
 };
-use super::child_boxes::is_rect;
+use super::child_boxes::{is_rect, lone_child};
 use super::shadows::{is_frame, is_unclipped_frame, painted_spread};
 use super::{NodeFrame, ShapePath};
 
@@ -263,6 +264,53 @@ pub(super) fn lone_shape(
         transform,
         is_circle: false,
     })
+}
+
+/// The closed form of a frame that shows nothing but one plain rect or circle, whose inside strokes and further fills do not change what it casts.
+pub(super) fn lone_child_shape(
+    ctx: &mut RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+    frame: NodeFrame,
+) -> DesignResult<Option<EffectSource>> {
+    let Some((child, size, transform)) = lone_child(ctx, occ, frame) else {
+        return Ok(None);
+    };
+    let node = child.node.as_ref();
+    let is_solid =
+        |paint: &Paint| matches!(paint.kind, PaintKind::Solid { .. }) && is_plain(paint.blend_mode);
+    let mut paints = node.fills.iter().filter(|fill| is_visible_paint(fill));
+    // Open: no golden shows other paints, effects or modes of such a child, nor one within another frame.
+    let is_plain_shape = matches!(
+        node.kind,
+        NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Ellipse
+    ) && paints.all(is_solid)
+        && visible_strokes(node).all(|stroke| is_solid(&stroke.paint))
+        && is_plain(node.blend_mode)
+        && !node.is_mask
+        && !node.effects.iter().any(|effect| effect.visible)
+        && visible_strokes(occ.node.as_ref()).next().is_none();
+    if !is_plain_shape {
+        return Ok(None);
+    }
+    let any_blur = ShadowShape {
+        side: ShadowSide::Drop,
+        radius: 1.0,
+        spread: 0.0,
+        blend_mode: BlendMode::Normal,
+    };
+    let form = closed_form_rect(node, size, transform, Content::NoneShown, any_blur);
+    let Some(form) = form else {
+        return Ok(None);
+    };
+    let recorded = ShapePath::build(ctx, node, size[0], size[1])?.recorded(ctx)?;
+    Ok(recorded.map(|(path, fill_rule)| EffectSource::RoundRect {
+        path,
+        rect: form.rect,
+        radius: form.radius,
+        fill_rule,
+        transform,
+        is_circle: form.is_circle,
+    }))
 }
 
 /// The radius of four equal corners as they are drawn; `None` if they differ.

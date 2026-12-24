@@ -411,6 +411,14 @@ fn a_frame_without_a_fill_takes_it_from_one_rect_or_circle_wherever_it_lies() {
     twice.fills.push(solid(0.1));
     twice.fills[1].blend_mode = BlendMode::Multiply;
     assert_eq!(form(twice), None);
+    // Read from Figma's `N10` cells `ck-two-soft`, `ck-stroke-inside` and `ck-stroke-center`.
+    let mut soft = cover.clone();
+    soft.fills = vec![solid(0.5), solid(0.5)];
+    assert!(form(soft.clone()).is_some());
+    soft.strokes = vec![stroke(StrokeAlign::Inside)];
+    assert!(form(soft.clone()).is_some());
+    soft.strokes = vec![stroke(StrokeAlign::Center)];
+    assert_eq!(form(soft), None);
     let mut clips = root.clone();
     clips.clips_content = true;
     assert!(!drop_is_closed(&clips, cover));

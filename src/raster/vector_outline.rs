@@ -294,24 +294,33 @@ pub(crate) fn round_authored_vector(node: &mut NodeRecord) -> DesignResult<()> {
             node.name
         )));
     }
+    let rounded = rounded(data, &data.path_commands, radius)
+        .map_err(|error| DesignError::Validation(format!("vector `{}`: {error}", node.name)))?;
+    data.outline = std::mem::replace(&mut data.path_commands, rounded);
+    Ok(())
+}
+
+/// The paths of `sharp`, which hold the vertices of `data`, with the radius of each vertex.
+pub(crate) fn rounded(
+    data: &VectorData,
+    sharp: &[String],
+    radius: f32,
+) -> DesignResult<Vec<String>> {
     let mut first_vertex = 0;
-    let mut rounded = Vec::with_capacity(data.path_commands.len());
-    for command in &data.path_commands {
+    let mut rounded = Vec::with_capacity(sharp.len());
+    for command in sharp {
         let commands = std::slice::from_ref(command);
         let offset = first_vertex;
         first_vertex += vertex_count(commands);
         let path = build_vector_path_checked(commands).0;
         let radius_of = |vertex: usize| look(radius, None, data, offset + vertex).radius;
         let path = match &path {
-            Some(path) => round_corners(path, radius_of).map_err(|error| {
-                DesignError::Validation(format!("vector `{}`: {error}", node.name))
-            })?,
+            Some(path) => round_corners(path, radius_of)?,
             None => None,
         };
         rounded.push(path.map_or_else(|| command.clone(), |path| path_text(&path)));
     }
-    data.outline = std::mem::replace(&mut data.path_commands, rounded);
-    Ok(())
+    Ok(rounded)
 }
 
 /// Absolute path data, in the form that imported outlines have.

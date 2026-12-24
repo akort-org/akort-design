@@ -11,6 +11,7 @@ use crate::ir::{
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::vector_outline::rounded;
 
 use super::absent_refs::AbsentRefs;
 use super::asset_refs::note_absent_library_style_ref;
@@ -42,6 +43,27 @@ use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
     AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
 };
+
+/// Rounds the corners of paths that were read from the network, as the stored fill outline is rounded.
+fn round_network(vector: &mut VectorData, radius: f32, id: &NodeId, ctx: &NodeProjectionCtx<'_>) {
+    match rounded(vector, &vector.outline, radius) {
+        Ok(paths) => {
+            // The paths of regions come first in the outline, and the lines without a region follow.
+            let regions = vector.path_commands.len().min(paths.len());
+            if !vector.stroke_path_commands.is_empty() {
+                vector.stroke_path_commands.clone_from(&paths);
+                vector.path_commands = paths.into_iter().take(regions).collect();
+            } else {
+                vector.path_commands = paths;
+            }
+        }
+        Err(error) => ctx.diagnostics.borrow_mut().record(
+            "VectorRadiusIgnored",
+            &format!("the corners of a vector without a stored outline stay sharp: {error}"),
+            Some(id.as_str()),
+        ),
+    }
+}
 
 pub(super) struct NodeProjectionCtx<'a> {
     pub(super) schema: &'a KiwiSchema,
@@ -583,8 +605,10 @@ pub(super) fn project_node_record_from_nc(
                 }
             }
         }
+        // Without a stored outline the stroke is computed, and then its vertices matter for the picture too.
+        let computes_stroke = !strokes.is_empty() && stroke_geometry_blobs.is_empty();
         let mut vertices = VertexData::default();
-        if ctx.purpose == ImportPurpose::Editable
+        if (ctx.purpose == ImportPurpose::Editable || computes_stroke)
             && kind == NodeKind::Vector
             && let Some(network) = network_blob_index
             && let Some((blob, _blob_res)) = blobs.get_payload(network, budget)?
@@ -603,7 +627,7 @@ pub(super) fn project_node_record_from_nc(
                 &mut ctx.diagnostics.borrow_mut(),
             )?;
         }
-        Some(VectorData {
+        let mut vector = VectorData {
             winding_rule,
             path_commands,
             outline: vertices.outline,
@@ -615,7 +639,17 @@ pub(super) fn project_node_record_from_nc(
             network_blob_index,
             fill_geometry_blobs,
             stroke_geometry_blobs,
-        })
+        };
+        if computes_stroke && vector.fill_geometry_blobs.is_empty() && !vector.outline.is_empty() {
+            round_network(&mut vector, corner_radii.top_left, &node_id, ctx);
+            let text = vector
+                .path_commands
+                .iter()
+                .chain(&vector.stroke_path_commands);
+            let bytes = text.map(String::capacity).sum();
+            reserve_additional(budget, retained_vector_res, bytes)?;
+        }
+        Some(vector)
     } else {
         None
     };

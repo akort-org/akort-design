@@ -11,6 +11,7 @@ use tempfile::TempDir;
 
 use crate::common::write_workspace_file;
 
+mod bare_networks;
 mod stated_ids;
 mod turned_parents;
 mod vertices;

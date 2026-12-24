@@ -4,4 +4,4 @@ pub mod shaper;
 
 pub use icons::{LucideIconResolver, suggest_icon_names, tint_svg_current_color};
 pub use shaper::CosmicTextShaper;
-pub(crate) use shaper::{FontHeights, line_pitch};
+pub(crate) use shaper::{FontHeights, grid_advance, line_pitch};

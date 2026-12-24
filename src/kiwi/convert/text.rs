@@ -18,7 +18,9 @@ use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
     remap_raw_paint_image_hash, solid_wire_alpha, text_color_paint, text_default_paints,
 };
-use super::utf::{color_to_kiwi, guid_from_kiwi, is_unset_guid, utf8_offset_to_utf16};
+use super::utf::{
+    color_to_kiwi, guid_from_kiwi, is_unset_guid, utf8_offset_to_utf16, vector_from_kiwi,
+};
 use super::variables::make_variable_alias_data;
 
 mod decoration;
@@ -831,8 +833,15 @@ pub(super) fn export_node_text_and_derived(
             .and_then(KiwiValue::as_array)
             .map(|ids| ids.iter().map(|id| id.as_u32().unwrap_or(0)).collect())
             .unwrap_or_default();
-        let dt_val =
-            build_derived_text_from_shaped(text, &char_style_ids, shaped, font_faces, blobs)?;
+        let size = nc.get("size").and_then(vector_from_kiwi);
+        let dt_val = build_derived_text_from_shaped(
+            text,
+            &char_style_ids,
+            shaped,
+            size.map_or(node.width, |size| size.0),
+            font_faces,
+            blobs,
+        )?;
         reserve_kiwi_entry("derivedTextData", &dt_val, budget, nc_res)?;
         nc.insert("derivedTextData".to_owned(), dt_val);
     }

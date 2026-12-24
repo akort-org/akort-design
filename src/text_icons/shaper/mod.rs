@@ -1,9 +1,11 @@
+mod advances;
 mod font_metrics;
 mod font_resolve;
 mod layout;
 mod metrics;
 mod truncate;
 
+pub(crate) use advances::grid_advance;
 pub(crate) use font_metrics::{FontHeights, line_pitch};
 
 use std::collections::BTreeSet;

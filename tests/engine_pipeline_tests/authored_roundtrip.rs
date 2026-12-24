@@ -709,6 +709,17 @@ fn a_stored_layout_has_the_lines_and_advances_of_figma() {
             [index("firstCharacter"), index("endCharacter")]
         });
         assert_eq!(ends.collect::<Vec<_>>(), [[0, 6], [6, 8]]);
+        // The second letter stands 614 of 1,024 steps after the first, which is 0.6 rounded, less the exact spacing.
+        let glyphs = layout
+            .field("glyphs")
+            .and_then(KiwiValue::as_array)
+            .unwrap();
+        let second = field(glyphs[1].field("position").unwrap(), "x");
+        let step = (614.0 / 1024.0 - 0.4) * field(&glyphs[1], "fontSize");
+        assert!(
+            (second - step).abs() < 1e-3,
+            "{attrs}: {second} is not {step}"
+        );
         // Every letter of the font is 0.6 wide; the spacing only moves them.
         for glyph in layout
             .field("glyphs")

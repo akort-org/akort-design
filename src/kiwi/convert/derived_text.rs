@@ -12,7 +12,7 @@ use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_mes
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::record_text::{EmOutlines, decoration_metrics, snap_baseline};
 use crate::raster::run_style_for_cluster;
-use crate::text_icons::{FontHeights, line_pitch};
+use crate::text_icons::{FontHeights, grid_advance, line_pitch};
 
 use super::blob_table::{BlobTable, push_budgeted_vec, rows_of};
 use super::text::font_name_to_kiwi;
@@ -260,6 +260,8 @@ impl DecorationRects {
         style: &TextStyle,
         font_size: f32,
         g: &PositionedGlyph,
+        // Where the glyph itself ends, without letter spacing.
+        glyph_end: f32,
         is_space: bool,
     ) {
         let metrics = decoration_metrics(style, font_size).filter(|_| font_size > 0.0);
@@ -284,7 +286,7 @@ impl DecorationRects {
         });
         segment.x = segment.x.min(g.x);
         if !is_space {
-            segment.right = segment.right.max(g.x + g.x_advance);
+            segment.right = segment.right.max(glyph_end);
         }
     }
 
@@ -333,6 +335,7 @@ pub(super) fn build_derived_text_from_shaped(
     text: &TextData,
     char_style_ids: &[u32],
     shaped: &ShapedText,
+    box_width: f32,
     font_faces: &BTreeMap<String, FontFaceData>,
     blobs: &mut BlobTable<'_>,
 ) -> DesignResult<KiwiValue> {
@@ -429,13 +432,14 @@ pub(super) fn build_derived_text_from_shaped(
                     None if run.font_size > 0.0 => g.x_advance / run.font_size,
                     None => 0.0,
                 };
-                line_end = line_end.max(g.x + adv * run.font_size);
+                line_end = line_end.max(g.x + grid_advance(adv) * run.font_size);
                 let cluster = g.cluster as usize;
                 decorations.push(
                     char_style_ids.get(u16_i).copied().unwrap_or(0),
                     run_style_for_cluster(text, cluster).unwrap_or(&text.default_style),
                     run.font_size,
                     g,
+                    g.x + adv * run.font_size,
                     bidx.is_none() && is_whitespace_at(&text.content, cluster),
                 );
                 let mut gm = kv_map([
@@ -479,7 +483,8 @@ pub(super) fn build_derived_text_from_shaped(
         ));
     }
 
-    let layout_sz = vector_to_kiwi(shaped.metrics.width, shaped.metrics.height);
+    // Figma says how wide the box is, not how wide its lines are.
+    let layout_sz = vector_to_kiwi(box_width, shaped.metrics.height);
     let trunc_i = if shaped.truncated { u16_len as i32 } else { -1 };
     let trunc_h = if shaped.truncated {
         shaped.metrics.height

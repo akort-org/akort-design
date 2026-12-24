@@ -182,7 +182,6 @@ pub(super) fn shape_with_state(
             styles: &all_styles,
             fallback_cluster,
             para_text_idx,
-            para_str: para_texts[para_text_idx].as_str(),
         };
         let para_feature_boundaries = collect_feature_boundaries(
             &spans,
@@ -280,8 +279,6 @@ pub(super) fn shape_with_state(
                             y_base: y_cursor,
                             indent: paragraph_indent,
                             src_offset: 0,
-                            max_width: Some(max_w),
-                            is_last_line_of_para: tail_start_opt.is_none(),
                         },
                         &mut kept_tracker,
                     )?;
@@ -344,8 +341,7 @@ pub(super) fn shape_with_state(
                 );
 
                 let mut local_line_top = 0.0_f32;
-                let tail_total = tail_layout_lines.len();
-                for (tail_idx, tail_line) in tail_layout_lines.iter().enumerate() {
+                for tail_line in &tail_layout_lines {
                     let Some(tail_vmetrics) = layout_line_vertical_metrics(
                         tail_line,
                         &mut local_line_top,
@@ -377,8 +373,6 @@ pub(super) fn shape_with_state(
                             y_base: tail_y_cursor,
                             indent: 0.0,
                             src_offset: tail_start,
-                            max_width: Some(max_w),
-                            is_last_line_of_para: tail_idx + 1 == tail_total,
                         },
                         &mut kept_tracker,
                     )?;
@@ -405,8 +399,7 @@ pub(super) fn shape_with_state(
 
             let mut local_line_top = 0.0_f32;
             let mut local_line_idx = 0usize;
-            let total_lines = layout_lines.len();
-            for (line_idx, layout_line) in layout_lines.iter().enumerate() {
+            for layout_line in &layout_lines {
                 let Some(vmetrics) = layout_line_vertical_metrics(
                     layout_line,
                     &mut local_line_top,
@@ -445,8 +438,6 @@ pub(super) fn shape_with_state(
                         y_base: y_cursor,
                         indent,
                         src_offset: 0,
-                        max_width: width_opt,
-                        is_last_line_of_para: line_idx + 1 == total_lines,
                     },
                     &mut kept_tracker,
                 )?;

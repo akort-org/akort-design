@@ -144,7 +144,13 @@ pub fn blur_covered_pixmap(
         run_chunks(data, rows * w, |at, out| {
             let mut sums = vec![[0.0_f32; 4]; width];
             let mut covers = vec![[0.0_f32; 1]; if plane.is_some() { width } else { 0 }];
-            for y in at / w..(at + out.len()) / w {
+            let rows_here = at / w..(at + out.len()) / w;
+            for (y, down) in down
+                .iter()
+                .enumerate()
+                .take(rows_here.end)
+                .skip(rows_here.start)
+            {
                 let row = y * w - at + start;
                 if y * w > at && same.window_repeats(y, reach) {
                     out.copy_within(row - w..row - w + width, row);
@@ -157,7 +163,7 @@ pub fn blur_covered_pixmap(
                 }
                 for (x, (px, sum)) in out[row..].iter_mut().zip(&sums).enumerate() {
                     let weight = match coverage {
-                        Coverage::Full => 255.0 * across[start + x] * down[y],
+                        Coverage::Full => 255.0 * across[start + x] * *down,
                         Coverage::Alpha => sum[3],
                         Coverage::Plane(_) => covers[x][0],
                     };
@@ -183,9 +189,7 @@ impl SameRows {
         let (mut last_change, mut uneven) = (vec![0; count], vec![0; count]);
         let is_flat = |y: usize| {
             is_even(&colors[y * width..][..width])
-                && covered
-                    .get(y * width..(y + 1) * width)
-                    .is_none_or(|row| is_even(row))
+                && covered.get(y * width..(y + 1) * width).is_none_or(is_even)
         };
         let repeats = |y: usize| {
             let same = |row: usize| (row - 1) * width..row * width;

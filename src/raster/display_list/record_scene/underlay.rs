@@ -16,9 +16,10 @@ use crate::raster::transforms::{
 };
 
 use super::super::record_ctx::RecordContext;
+use super::super::record_fills::{is_plain, is_visible_paint, record_path_fills};
 use super::super::{DisplayList, PaintCmd, PathFillRule, PathId, move_page_bounds};
-use super::shadows::{has_visible_effect, is_frame, is_unclipped_frame, is_visible_paint};
-use super::{ShapePath, record_path_fill};
+use super::ShapePath;
+use super::shadows::{has_visible_effect, is_frame, is_unclipped_frame};
 
 /// Code of the diagnostic for a blur that does not see all that Figma shows behind it.
 const INCOMPLETE: &str = "BlurBackdropIncomplete";
@@ -136,12 +137,12 @@ fn record_ancestor_fills(
                 })?;
                 open += 1;
             }
-            let blends = |fill: &Paint| {
-                !matches!(fill.blend_mode, BlendMode::Normal | BlendMode::PassThrough)
-            };
             // The fills of an isolated group blend with each other only.
             let isolates = node.blend_mode != BlendMode::PassThrough
-                && node.fills.iter().any(|f| is_visible_paint(f) && blends(f));
+                && node
+                    .fills
+                    .iter()
+                    .any(|f| is_visible_paint(f) && !is_plain(f.blend_mode));
             if isolates {
                 ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
                     opacity: 1.0,
@@ -151,9 +152,7 @@ fn record_ancestor_fills(
                     bounds_hint: None,
                 })?;
             }
-            for fill in &node.fills {
-                record_path_fill(ctx, node, fill, &[(path, fill_rule)], transform, size)?;
-            }
+            record_path_fills(ctx, node, &[(path, fill_rule)], transform, size)?;
             if isolates {
                 ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
             }

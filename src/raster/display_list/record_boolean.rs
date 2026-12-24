@@ -5,7 +5,8 @@ use crate::raster::geometry::scale_vector_path_for_node;
 use crate::raster::{resolve_fill_rule, resolve_occurrence_box};
 
 use super::record_ctx::RecordContext;
-use super::record_scene::{record_drop_shadows, record_inner_shadows, record_path_fill};
+use super::record_fills::{fill_layers, record_path_fills, resolve_layers};
+use super::record_scene::{record_drop_shadows, record_inner_shadows};
 use super::record_strokes::emit_single_stroke;
 use super::{BooleanExpr, BooleanId, EffectSource, PaintCmd, PathFillRule};
 
@@ -105,18 +106,18 @@ pub(crate) fn record_boolean_operation(
     let source = EffectSource::Boolean(bool_id);
 
     record_drop_shadows(ctx, node, source, node_size)?;
-    for fill in &node.fills {
-        if let Some(res) = ctx.resolve_paint(fill, node.id.as_str())? {
-            ctx.builder.push_cmd(PaintCmd::FillBoolean {
-                bool_id,
-                transform: world_ts,
-                node_size,
-                paint: res.paint,
-                blend_mode: res.blend_mode,
-                opacity: res.opacity,
-            })?;
-        }
-    }
+    let fills = fill_layers(&node.fills, node.blend_mode);
+    resolve_layers(ctx, fills, node.id.as_str(), |ctx, res| {
+        ctx.builder.push_cmd(PaintCmd::FillBoolean {
+            bool_id,
+            transform: world_ts,
+            node_size,
+            paint: res.paint,
+            blend_mode: res.blend_mode,
+            opacity: res.opacity,
+        })?;
+        Ok(())
+    })?;
     record_inner_shadows(ctx, node, source, node_size)?;
     for stroke in &node.strokes {
         if !stroke.weight.is_finite() || stroke.weight <= 0.0 {
@@ -163,9 +164,7 @@ fn record_vector_fallback(
         transform: world_ts,
     };
     record_drop_shadows(ctx, node, source, [w, h])?;
-    for fill in &node.fills {
-        record_path_fill(ctx, node, fill, &[(path, fill_rule)], world_ts, [w, h])?;
-    }
+    record_path_fills(ctx, node, &[(path, fill_rule)], world_ts, [w, h])?;
     record_inner_shadows(ctx, node, source, [w, h])?;
     for stroke in &node.strokes {
         emit_single_stroke(ctx, node, stroke, path, fill_rule, world_ts, w, h, false)?;

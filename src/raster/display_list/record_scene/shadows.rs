@@ -3,9 +3,10 @@ use std::f32::consts::TAU;
 use tiny_skia::Transform;
 
 use crate::error::DesignResult;
-use crate::ir::{CornerRadii, EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D};
+use crate::ir::{CornerRadii, EffectKind, NodeKind, NodeRecord, Transform2D};
 
 use super::super::record_ctx::RecordContext;
+use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{EffectSource, PaintCmd, PathData, PathFillRule, PathId};
 use super::closed_form::{Content, ShadowShape, closed_form_rect};
@@ -94,11 +95,6 @@ fn is_container(node: &NodeRecord) -> bool {
 
 pub(super) fn is_unclipped_frame(node: &NodeRecord) -> bool {
     !node.clips_content && is_frame(node)
-}
-
-pub(super) fn is_visible_paint(paint: &Paint) -> bool {
-    let clear = matches!(&paint.kind, PaintKind::Solid { color, .. } if color.a <= 0.0);
-    paint.visible && paint.opacity > 0.0 && !clear
 }
 
 fn has_visible_fill(node: &NodeRecord) -> bool {

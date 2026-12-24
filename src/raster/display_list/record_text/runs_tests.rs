@@ -102,20 +102,25 @@ fn a_second_colour_and_an_emoji_end_a_run() {
     assert_eq!(recorded(&node, glyphs), (vec![(0, 1), (2, 3)], 3));
 }
 
-#[test]
-fn only_a_single_constant_fill_makes_a_run() {
+/// From half red to `last`.
+fn ramp(last: ColorRgba) -> Paint {
     let stop = |position, color| GradientStop {
         position,
         color,
         token_ref: None,
     };
-    let gradient = Paint {
+    Paint {
         kind: PaintKind::GradientLinear {
-            stops: vec![stop(0.0, RED), stop(1.0, ColorRgba::default())],
+            stops: vec![stop(0.0, RED), stop(1.0, last)],
             transform: Transform2D::identity(),
         },
         ..solid(0.0)
-    };
+    }
+}
+
+#[test]
+fn only_a_single_constant_fill_makes_a_run() {
+    let gradient = ramp(ColorRgba { a: 1.0, ..RED });
     let multiplied = Paint {
         blend_mode: BlendMode::Multiply,
         opacity: 0.5,
@@ -127,7 +132,8 @@ fn only_a_single_constant_fill_makes_a_run() {
     };
     for (fills, runs, commands) in [
         (vec![gradient.clone()], vec![], 2),
-        (vec![equal.clone(), equal.clone()], vec![], 4),
+        (vec![ramp(RED)], vec![(0, 2)], 2),
+        (vec![equal.clone(), equal.clone()], vec![(0, 2)], 2),
         (vec![equal.clone(), gradient], vec![], 4),
         (vec![equal], vec![(0, 2)], 2),
         (vec![multiplied], vec![(0, 2)], 2),

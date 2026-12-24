@@ -8,8 +8,9 @@ use crate::ir::{
 use crate::raster::corner_radii::{clamp_corner_radii, radii_arr, stays_smooth};
 
 use super::super::record_ctx::RecordContext;
+use super::super::record_fills::{is_plain, is_visible_paint};
 use super::super::{EffectSource, PaintCmd, PathFillRule, PathId};
-use super::shadows::{is_frame, is_unclipped_frame, is_visible_paint, painted_spread};
+use super::shadows::{is_frame, is_unclipped_frame, painted_spread};
 use super::{NodeFrame, ShapePath};
 
 /// Radii below this draw a square corner, as in `build_rounded_rect_path`.
@@ -185,7 +186,7 @@ fn paints_its_outline(node: &NodeRecord) -> bool {
     fills.any(|fill| is_visible_paint(fill) && is_drawn(fill))
 }
 
-fn visible_strokes(node: &NodeRecord) -> impl Iterator<Item = &Stroke> {
+pub(super) fn visible_strokes(node: &NodeRecord) -> impl Iterator<Item = &Stroke> {
     let sides = node.stroke_weights.as_ref();
     let sides = sides.map(|s| [s.top, s.right, s.bottom, s.left]);
     node.strokes.iter().filter(move |stroke| {
@@ -211,8 +212,7 @@ pub(super) fn blurred_rect(
         return Ok(None);
     };
     // The lowest fill of a pass-through node blends with what lies below the node, which a shadow in a layer cannot.
-    let is_plain = matches!(fill.blend_mode, BlendMode::Normal | BlendMode::PassThrough);
-    if node.blend_mode == BlendMode::PassThrough && !is_plain {
+    if node.blend_mode == BlendMode::PassThrough && !is_plain(fill.blend_mode) {
         return Ok(None);
     }
     let has_one_effect = node.effects.iter().filter(|e| e.visible).count() == 1;

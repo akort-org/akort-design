@@ -21,6 +21,7 @@ use crate::raster::{
 };
 
 use super::record_ctx::{RecordContext, ResolvedPaintCmd};
+use super::record_fills::{fill_layers, resolve_layers};
 use super::{PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint};
 
 use decorations::{decoration_rect, decoration_span};
@@ -303,11 +304,11 @@ fn resolve_node_text_paint(
         TextPaintPlan::Layers(layers) => layers,
     };
     let mut fills = Vec::with_capacity(layers.len());
-    for fill in layers {
-        if let Some(resolved) = ctx.resolve_paint(fill, node.id.as_str())? {
-            fills.push(resolved);
-        }
-    }
+    let layers = fill_layers(layers, node.blend_mode);
+    resolve_layers(ctx, layers, node.id.as_str(), |_, resolved| {
+        fills.push(resolved);
+        Ok(())
+    })?;
     Ok(NodeTextPaint::Fills(fills))
 }
 

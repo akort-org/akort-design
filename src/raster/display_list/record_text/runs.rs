@@ -101,6 +101,43 @@ impl DisplayListBuilder {
         Ok(())
     }
 
+    /// Whether the commands of `range` are one run and nothing else.
+    pub(in crate::raster::display_list) fn is_one_run(&self, range: Range<usize>) -> bool {
+        let mut runs = self.glyph_runs.iter().rev();
+        runs.any(|run| run.commands() == range)
+    }
+
+    /// Puts `open` before the commands from `start` on, which must be balanced, and `close` behind them.
+    pub(in crate::raster::display_list) fn enclose_commands(
+        &mut self,
+        start: usize,
+        open: PaintCmd,
+        close: PaintCmd,
+    ) -> DesignResult<()> {
+        self.push_cmd(open)?;
+        self.push_cmd(close)?;
+        let last = self.commands.len() - 1;
+        let Some(moved) = self.commands.get_mut(start..last) else {
+            return Err(DesignError::Internal(format!(
+                "no commands from {start} on to enclose"
+            )));
+        };
+        moved.rotate_right(1);
+        for cmd in moved {
+            if let PaintCmd::BeginSubtree { end_index, .. } = cmd {
+                *end_index += 1;
+            }
+        }
+        for run in self.glyph_runs.iter_mut().rev() {
+            if run.commands().start < start {
+                break;
+            }
+            run.start += 1;
+            run.end += 1;
+        }
+        Ok(())
+    }
+
     /// Drops the commands from `len` on, which must be balanced, and what the runs hold of them.
     pub(in crate::raster::display_list) fn truncate_commands(&mut self, len: usize) {
         self.commands.truncate(len);

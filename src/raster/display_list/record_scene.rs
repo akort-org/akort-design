@@ -16,6 +16,7 @@ use crate::raster::{
 
 use super::record_boolean::{record_boolean_expr, record_boolean_operation};
 use super::record_ctx::RecordContext;
+use super::record_fills::{push_fills, record_path_fills};
 use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
 use super::record_silhouette::record_silhouette;
@@ -27,11 +28,13 @@ use super::{
 };
 
 mod closed_form;
+mod isolation;
 mod shadows;
 mod underlay;
 
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect};
+use isolation::{fade_single_draw, isolates_node, may_draw_once};
 use shadows::{
     ShadowBody, empty_source, has_visible_effect, is_unclipped_frame, push_drop_shadows,
     push_inner_shadows, record_node_strokes, report_gaussian, settle_shadows, shadow_body,
@@ -452,7 +455,7 @@ fn record_composited_node(
     }
 
     let mut shape = ShapePath::build(ctx, node, frame.w, frame.h)?;
-    let bg_blurs = collect_background_blurs(ctx, node, &mut shape, frame.world_ts)?;
+    let mut bg_blurs = collect_background_blurs(ctx, node, &mut shape, frame.world_ts)?;
     let has_layer_compositing = layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4;
     let opacity = node.opacity.clamp(0.0, 1.0);
 
@@ -476,45 +479,46 @@ fn record_composited_node(
         report_gaussian(ctx, node, effect)?;
     }
 
-    if node.blend_mode == BlendMode::PassThrough && has_layer_compositing {
+    if !has_layer_compositing && !isolates_node(occ) {
+        record_background_blurs(ctx, bg_blurs)?;
+        return record_node_content(ctx, occ, frame, shape);
+    }
+    let (open, close) = if node.blend_mode == BlendMode::PassThrough {
         // Children are stored in page space; `move_page_bounds` moves the result to the scene.
         let mut on_page = frame;
         on_page.world_ts = ctx.to_page_space(frame.world_ts);
         let roi_scene_bounds = pass_through_roi_bounds(ctx.doc, ctx.resolved, occ, on_page);
-        ctx.builder.push_cmd(PaintCmd::PushPassThroughLayer {
+        let open = PaintCmd::PushPassThroughLayer {
             opacity,
             layer_blur_radius,
             max_bg_blur_radius: visible_background_blurs(node)
                 .map(|(_, radius)| radius)
                 .fold(0.0, f32::max),
             roi_scene_bounds,
-        })?;
-        record_background_blurs(ctx, bg_blurs)?;
-        record_node_content(ctx, occ, frame, shape)?;
-        ctx.builder.push_cmd(PaintCmd::PopPassThroughLayer)?;
-        return Ok(());
-    }
-
-    let needs_isolation = has_layer_compositing
-        || match node.blend_mode {
-            BlendMode::PassThrough => false,
-            BlendMode::Normal => !occ.children.is_empty(),
-            _ => true,
         };
-    if !needs_isolation {
-        record_background_blurs(ctx, bg_blurs)?;
-        return record_node_content(ctx, occ, frame, shape);
+        (open, PaintCmd::PopPassThroughLayer)
+    } else {
+        let open = PaintCmd::PushIsolatedLayer {
+            opacity,
+            blend_mode: node.blend_mode,
+            layer_blur_radius,
+            bg_blurs: std::mem::take(&mut bg_blurs),
+            bounds_hint: None,
+        };
+        (open, PaintCmd::PopIsolatedLayer)
+    };
+    if !has_layer_compositing && may_draw_once(occ) {
+        let start = ctx.builder.commands.len();
+        record_node_content(ctx, occ, frame, shape)?;
+        if fade_single_draw(&mut ctx.builder, start, opacity, node.blend_mode) {
+            return Ok(());
+        }
+        return ctx.builder.enclose_commands(start, open, close);
     }
-
-    ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
-        opacity,
-        blend_mode: node.blend_mode,
-        layer_blur_radius,
-        bg_blurs,
-        bounds_hint: None,
-    })?;
+    ctx.builder.push_cmd(open)?;
+    record_background_blurs(ctx, bg_blurs)?;
     record_node_content(ctx, occ, frame, shape)?;
-    ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+    ctx.builder.push_cmd(close)?;
     Ok(())
 }
 
@@ -695,9 +699,7 @@ fn record_shape_fills(
     if node.fills.iter().any(|f| f.visible && f.opacity > 0.0) {
         let targets = record_fill_targets(ctx, node, frame, shape)?;
         if !targets.is_empty() {
-            for fill in &node.fills {
-                record_path_fill(ctx, node, fill, &targets, frame.world_ts, size)?;
-            }
+            record_path_fills(ctx, node, &targets, frame.world_ts, size)?;
         }
     }
     if node.kind != NodeKind::Image || !node.fills.is_empty() {
@@ -775,18 +777,7 @@ pub(super) fn record_path_fill(
     let Some(resolved) = ctx.resolve_paint(fill, node.id.as_str())? else {
         return Ok(());
     };
-    for &(path, fill_rule) in targets {
-        ctx.builder.push_cmd(PaintCmd::FillPath {
-            path,
-            fill_rule,
-            transform,
-            node_size,
-            paint: resolved.paint.clone(),
-            blend_mode: resolved.blend_mode,
-            opacity: resolved.opacity,
-        })?;
-    }
-    Ok(())
+    push_fills(ctx, &resolved, targets, transform, node_size)
 }
 
 #[cfg(test)]

@@ -22,6 +22,8 @@ mod harness;
 #[cfg(feature = "gpu")]
 mod image_texels;
 #[cfg(feature = "gpu")]
+mod isolation;
+#[cfg(feature = "gpu")]
 mod layers;
 #[cfg(feature = "gpu")]
 mod opaque_edges;

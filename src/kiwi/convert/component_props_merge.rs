@@ -17,6 +17,7 @@ use super::component_props::{
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_to_kiwi;
 use super::utf::{fractional_position, guid_to_kiwi as g2k, vector_to_kiwi};
+use super::wire_images::WireImages;
 
 type GMap = BTreeMap<NodeId, WireGuid>;
 type Row = (Vec<WireGuid>, BTreeMap<String, K>, Vec<K>);
@@ -75,7 +76,7 @@ pub(super) fn export_component_props_and_overrides(
     ids: &GMap,
     schema: &KiwiSchema,
     rvar: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
-    s2w: &BTreeMap<String, String>,
+    s2w: &WireImages,
     alloc: &mut GuidAllocator,
 ) -> DesignResult<()> {
     if !node.component_props.is_empty() {
@@ -681,7 +682,7 @@ mod tests {
             &ids,
             try_default_fig_schema()?,
             &|_| None,
-            &BTreeMap::new(),
+            &WireImages::default(),
             &mut GuidAllocator::new(),
         )?;
         Ok(nc)

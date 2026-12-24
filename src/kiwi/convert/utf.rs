@@ -14,6 +14,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{push_budgeted_vec, reserve_kiwi_entry};
 use super::paints::{resolve_export_image_wire_key, resolve_imported_image_hash};
+use super::wire_images::WireImages;
 use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
     AKORT_OVERRIDES_KEY, AKORT_PLUGIN_ID, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
@@ -815,7 +816,7 @@ fn plan_managed_akort_key(
     existing: &[PluginDataRecord],
     node: &NodeRecord,
     preserved: Option<&PreservedFigData>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
 ) -> ManagedPluginPlan {
     let prev = read_akort_plugin(existing, key);
     let unchanged = match (key, prev) {
@@ -875,7 +876,7 @@ pub(super) fn export_node_plugins(
     guid: WireGuid,
     preserved: Option<&PreservedFigData>,
     raw_nc: Option<&KiwiValue>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
     schema: &KiwiSchema,
     budget: &RequestMemoryBudget,
     nc_res: &mut MemoryReservation,

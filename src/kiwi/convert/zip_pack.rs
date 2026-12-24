@@ -5,6 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Serialize;
 
+use super::wire_images::WireImages;
 use crate::error::{DesignError, DesignResult};
 use crate::fixtures::KIWI_SCHEMA_BIN;
 use crate::ir::{AkDesignDocument, AssetStore, AssetStream, ColorRgba, PreservedFigData};
@@ -71,6 +72,7 @@ pub(super) struct CompiledMessage {
     pub(super) data_raw: Vec<u8>,
     pub(super) reservation: MemoryReservation,
     pub(super) background: Option<ColorRgba>,
+    pub(super) images: WireImages,
 }
 
 fn encode_canvas(
@@ -139,31 +141,19 @@ fn encode_meta(doc: &AkDesignDocument, background: Option<ColorRgba>) -> DesignR
         .map_err(|err| DesignError::Codec(format!("failed to serialize meta.json: {err}")))
 }
 
-/// Visits every asset once per wire key; on equal entry names the last visit wins, so blobs come last.
+/// Visits every asset once per name; on equal names the last visit wins, so blobs come last.
 fn for_each_image_entry<'a>(
     assets: &'a AssetStore,
-    preserved: Option<&PreservedFigData>,
+    images: &WireImages,
     mut visit: impl FnMut(String, &'a str) -> DesignResult<()>,
 ) -> DesignResult<()> {
-    let mut wire_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Some(p) = preserved {
-        for (wk, sha) in &p.asset_wire_to_sha256 {
-            wire_keys
-                .entry(sha.to_ascii_lowercase())
-                .or_default()
-                .push(wk.to_ascii_lowercase());
-        }
-    }
     let lazy_keys = assets
         .lazy_sources
         .keys()
         .filter(|key| !assets.blobs.contains_key(*key));
     for hash in lazy_keys.chain(assets.blobs.keys()) {
-        let lower = hash.to_ascii_lowercase();
-        let fallback = [lower.clone()];
-        let keys = wire_keys.get(&lower).map_or(&fallback[..], Vec::as_slice);
-        for wire_key in keys {
-            visit(format!("images/{wire_key}"), hash)?;
+        for name in images.names(hash) {
+            visit(format!("images/{name}"), hash)?;
         }
     }
     Ok(())
@@ -203,6 +193,7 @@ pub(super) fn pack_fig_to_vec(
         data_raw,
         reservation,
         background,
+        images,
     } = message;
     let (canvas_fig, mut reservation) =
         encode_canvas(data_raw, reservation, preserved, budget, limits)?;
@@ -237,7 +228,7 @@ pub(super) fn pack_fig_to_vec(
         )?;
     }
 
-    for_each_image_entry(assets, preserved, |entry_name, hash| {
+    for_each_image_entry(assets, &images, |entry_name, hash| {
         check_zip_entry_limit(&zip_entries, &entry_name, max_zip_entries)?;
         let stream = open_asset(assets, hash)?;
         let len = usize::try_from(stream.byte_len).map_err(|_| DesignError::LimitExceeded {
@@ -338,6 +329,7 @@ pub(super) fn pack_fig_to_writer(
         data_raw,
         reservation,
         background,
+        images,
     } = message;
     let (canvas_fig, canvas_reservation) =
         encode_canvas(data_raw, reservation, preserved, budget, limits)?;
@@ -369,7 +361,7 @@ pub(super) fn pack_fig_to_writer(
     add(CANVAS_ENTRY.to_owned(), StreamEntry::Deflated(canvas))?;
     add(META_ENTRY.to_owned(), StreamEntry::Deflated(meta))?;
     add(THUMBNAIL_ENTRY.to_owned(), StreamEntry::Thumbnail)?;
-    for_each_image_entry(assets, preserved, |name, hash| {
+    for_each_image_entry(assets, &images, |name, hash| {
         add(name, StreamEntry::Asset(hash))
     })?;
     if let Some(p) = preserved {
@@ -492,6 +484,11 @@ mod tests {
     const LAZY: &[u8] = b"lazy image";
     const BLOB: &[u8] = b"blob image";
     const CLIP: &[u8] = b"clip";
+    /// Two names that a file has for the same image.
+    const NAMES: [&str; 2] = [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ];
 
     /// Serves `reads[n]` on the n-th open, and the last one from then on.
     struct Source {
@@ -521,8 +518,7 @@ mod tests {
     }
 
     fn document() -> AkDesignDocument {
-        let wire_keys = [("wire-a", LAZY), ("wire-b", LAZY)]
-            .map(|(key, bytes)| (key.to_owned(), sha256_hex(bytes)));
+        let wire_keys = NAMES.map(|name| (name.to_owned(), sha256_hex(LAZY)));
         let preserved = PreservedFigData {
             asset_wire_to_sha256: BTreeMap::from(wire_keys),
             preserved_videos: BTreeMap::from([(
@@ -583,10 +579,11 @@ mod tests {
         );
 
         let entries = read_zip_archive(&in_memory).unwrap();
-        let blob_entry = format!("images/{}", sha256_hex(BLOB));
+        let lazy_entries = NAMES.map(|name| format!("images/{name}"));
+        let blob_entry = format!("images/{}", crate::assets::figma_image_name(BLOB));
         for (name, bytes) in [
-            ("images/wire-a", LAZY),
-            ("images/wire-b", LAZY),
+            (lazy_entries[0].as_str(), LAZY),
+            (lazy_entries[1].as_str(), LAZY),
             (blob_entry.as_str(), BLOB),
             ("videos/clip.mp4", CLIP),
             (THUMBNAIL_ENTRY, MINIMAL_THUMBNAIL_PNG),
@@ -615,7 +612,11 @@ mod tests {
     #[test]
     fn a_lazy_asset_that_changes_between_reads_fails_the_stream() {
         let mut assets = AssetStore::new();
-        insert_lazy(&mut assets, "abc", &[b"first", b"first", b"other"]);
+        insert_lazy(
+            &mut assets,
+            "abc",
+            &[b"first", b"first", b"first", b"first", b"other"],
+        );
         let (in_memory, streamed, _) = compile_both(&assets, &DesignLimits::default());
         assert!(in_memory.is_ok());
         let err = streamed.unwrap_err();

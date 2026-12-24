@@ -1,0 +1,195 @@
+//! Images as Figma accepts them: one with a wrong name makes it refuse the whole file.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+
+use akort_design::assets::figma_image_name;
+use akort_design::ir::{
+    AkDesignDocument, AssetSnapshot, AssetStore, ImageScaleMode, NodeId, NodeKind, NodeRecord,
+    PageMeta, Paint, PaintKind, PreservedFigData, Stroke,
+};
+use akort_design::kiwi::{
+    KiwiValue, compile_fig, decode_binary_schema, decode_fig_container, decode_message, import_fig,
+    read_zip_archive,
+};
+use image::{DynamicImage, ImageFormat, RgbaImage};
+
+use crate::common::sha256_hex;
+
+const SIZES: [[u32; 2]; 2] = [[3, 5], [40, 7]];
+
+fn png([width, height]: [u32; 2]) -> Vec<u8> {
+    let pixels = RgbaImage::from_fn(width, height, |x, y| {
+        image::Rgba([(x * 6) as u8, (y * 30) as u8, 90, 255])
+    });
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(pixels)
+        .write_to(&mut out, ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn image_paint(hash: String, scale_mode: ImageScaleMode) -> Paint {
+    Paint {
+        visible: true,
+        opacity: 1.0,
+        kind: PaintKind::Image {
+            asset_hash: hash,
+            scale_mode,
+            image_transform: None,
+            scaling_factor: 1.0,
+            filters: None,
+        },
+        ..Paint::default()
+    }
+}
+
+/// One rectangle with an image as fill, another as stroke.
+fn document() -> (AkDesignDocument, AssetStore) {
+    let mut assets = AssetStore::new();
+    let hashes = SIZES.map(|size| {
+        let bytes = png(size);
+        let hash = sha256_hex(&bytes);
+        assets.insert(hash.clone(), bytes, AssetSnapshot::default());
+        hash
+    });
+    let [fill, stroke] = hashes;
+    let node = NodeRecord {
+        id: NodeId::new("photo"),
+        name: "Photo".to_owned(),
+        kind: NodeKind::Rectangle,
+        width: 60.0,
+        height: 40.0,
+        fills: vec![image_paint(fill, ImageScaleMode::Fill)],
+        strokes: vec![Stroke {
+            paint: image_paint(stroke, ImageScaleMode::Crop),
+            weight: 4.0,
+            ..Stroke::default()
+        }],
+        ..NodeRecord::default()
+    };
+    let page = PageMeta {
+        id: NodeId::new("page"),
+        name: "Page".to_owned(),
+        root_children: vec![node.id.clone()],
+        ..PageMeta::default()
+    };
+    let doc = AkDesignDocument {
+        name: "Images".to_owned(),
+        version: 1,
+        pages: vec![page],
+        nodes: [(node.id.clone(), node)].into(),
+        ..AkDesignDocument::default()
+    };
+    (doc, assets)
+}
+
+/// Every object below `value` that a paint stores as `image` or `imageThumbnail`.
+fn collect<'v>(value: &'v KiwiValue, found: &mut Vec<(&'v KiwiValue, &'v KiwiValue)>) {
+    match value {
+        KiwiValue::Array(items) => items.iter().for_each(|item| collect(item, found)),
+        KiwiValue::Object(fields) => {
+            for (name, field) in fields {
+                if matches!(name.as_str(), "image" | "imageThumbnail") {
+                    found.push((value, field));
+                }
+                collect(field, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checks each image of a file as Figma does, and gives the paint fields and the archive entry of each.
+fn assert_figma_accepts(fig: &[u8]) -> Vec<(BTreeMap<String, KiwiValue>, Vec<u8>)> {
+    let entries = read_zip_archive(fig).unwrap();
+    for (name, bytes) in &entries {
+        if let Some(name) = name.strip_prefix("images/") {
+            assert_eq!(name, figma_image_name(bytes));
+        }
+    }
+    let container = decode_fig_container(&entries["canvas.fig"]).unwrap();
+    let schema = decode_binary_schema(&container.schema_raw).unwrap();
+    let message = decode_message(&schema, "Message", &container.data_raw).unwrap();
+    let mut found = Vec::new();
+    collect(&message, &mut found);
+    let images = found.into_iter().map(|(paint, image)| {
+        let hash = image.field("hash").and_then(KiwiValue::as_bytes).unwrap();
+        assert_eq!(hash.len(), 20, "{image:?}");
+        assert_eq!(image.field("name").and_then(KiwiValue::as_str), Some(""));
+        let entry = &entries[&format!("images/{}", hex::encode(hash))];
+        (paint.as_object().unwrap().clone(), entry.clone())
+    });
+    images.collect()
+}
+
+#[test]
+fn a_new_image_is_named_and_described_as_in_a_file_of_figma() {
+    let (doc, assets) = document();
+    let fig = compile_fig(&doc, &assets, None).unwrap();
+    let images = assert_figma_accepts(&fig);
+    assert_eq!(images.len(), 4, "two paints with an image and a thumbnail");
+    for (paint, bytes) in &images {
+        let size = ["originalImageWidth", "originalImageHeight"]
+            .map(|field| paint[field].as_u32().unwrap());
+        assert!(SIZES.contains(&size) && *bytes == png(size), "{size:?}");
+        assert_eq!(paint["scale"].as_f32(), Some(1.0));
+        assert_eq!(paint["rotation"].as_f32(), Some(0.0));
+        for field in [
+            "transform",
+            "animationFrame",
+            "imageShouldColorManage",
+            "thumbHash",
+            "altText",
+        ] {
+            assert!(paint.contains_key(field), "{field}");
+        }
+    }
+}
+
+#[test]
+fn an_image_comes_back_under_its_sha256_and_keeps_its_name() {
+    let (doc, assets) = document();
+    let fig = compile_fig(&doc, &assets, None).unwrap();
+    let (imported, images) = import_fig(&fig).unwrap();
+    let paints = |doc: &AkDesignDocument| {
+        let node = doc
+            .nodes
+            .values()
+            .find(|node| node.name == "Photo")
+            .unwrap();
+        (node.fills.clone(), node.strokes[0].paint.clone())
+    };
+    assert_eq!(paints(&imported), paints(&doc));
+    assert!(images.blobs.keys().eq(assets.blobs.keys()));
+
+    let again = compile_fig(&imported, &images, None).unwrap();
+    assert_eq!(assert_figma_accepts(&again), assert_figma_accepts(&fig));
+}
+
+#[test]
+fn an_image_that_is_not_among_the_assets_fails_the_build() {
+    let (doc, _) = document();
+    let error = compile_fig(&doc, &AssetStore::new(), None).unwrap_err();
+    let PaintKind::Image { asset_hash, .. } = &doc.nodes[&NodeId::new("photo")].fills[0].kind
+    else {
+        panic!("expected an image");
+    };
+    assert!(error.to_string().contains(asset_hash.as_str()), "{error}");
+}
+
+/// Files that we wrote before name an image by its SHA-256, in nodes that are otherwise kept as they are.
+#[test]
+fn an_old_file_of_ours_gets_names_that_figma_accepts() {
+    let (doc, assets) = document();
+    let (mut imported, images) = import_fig(&compile_fig(&doc, &assets, None).unwrap()).unwrap();
+    let mut preserved = PreservedFigData::clone(imported.preserved.as_ref().unwrap());
+    let new_names = std::mem::take(&mut preserved.asset_wire_to_sha256);
+    let old = new_names
+        .into_values()
+        .map(|sha256| (sha256.clone(), sha256));
+    preserved.asset_wire_to_sha256 = old.collect();
+    imported.preserved = Some(preserved.into());
+    let again = compile_fig(&imported, &images, None).unwrap();
+    assert_eq!(assert_figma_accepts(&again).len(), 4);
+}

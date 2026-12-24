@@ -26,6 +26,7 @@ mod scene_headers;
 mod text;
 pub(crate) mod utf;
 mod variables;
+mod wire_images;
 mod wire_names;
 mod zip_pack;
 

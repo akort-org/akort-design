@@ -1,5 +1,6 @@
 //! Hashes of the images that a paint names: its `image` and its `imageThumbnail` both resolve here.
 
+use crate::kiwi::convert::wire_images::WireImages;
 use std::collections::BTreeMap;
 
 use crate::kiwi::convert::utf::hex_or_utf8_bytes;
@@ -15,7 +16,7 @@ pub(in crate::kiwi::convert) fn resolve_imported_image_hash(
 
 pub(in crate::kiwi::convert) fn resolve_export_image_wire_key(
     asset_hash: &str,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
 ) -> String {
     let key = crate::assets::normalize_asset_hash(asset_hash)
         .unwrap_or_else(|| asset_hash.to_ascii_lowercase());
@@ -24,7 +25,7 @@ pub(in crate::kiwi::convert) fn resolve_export_image_wire_key(
 
 pub(in crate::kiwi::convert) fn remap_raw_paint_image_hash(
     paint: &mut KiwiValue,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
 ) {
     let KiwiValue::Object(pm) = paint else {
         return;
@@ -50,7 +51,7 @@ mod tests {
         let wire = "ab".repeat(20);
         let sha256 = "cd".repeat(32);
         let imported = BTreeMap::from([(wire.clone(), sha256.clone())]);
-        let exported = BTreeMap::from([(sha256.clone(), wire.clone())]);
+        let exported = WireImages::from_names([(&sha256, &wire)]);
 
         let upper = wire.to_ascii_uppercase();
         assert_eq!(resolve_imported_image_hash(&upper, &imported), sha256);
@@ -71,7 +72,7 @@ mod tests {
                 KiwiValue::Object(image),
             )]))
         };
-        let exported = BTreeMap::from([("cd".repeat(32), "ab".repeat(20))]);
+        let exported = WireImages::from_names([(&"cd".repeat(32), &"ab".repeat(20))]);
         for (hash, expected) in [
             (vec![0xCD; 32], vec![0xAB; 20]),
             (vec![0x01; 32], vec![0x01; 32]),

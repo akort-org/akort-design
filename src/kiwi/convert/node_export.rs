@@ -14,6 +14,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 mod container_flow;
 mod vector_geometry;
 
+use super::wire_images::{WireImages, names_refused_image};
 use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
 use vector_geometry::export_node_vector_geometry;
 
@@ -72,7 +73,7 @@ pub(super) struct NodeExportCtx<'a> {
     pub(super) style_name_to_guid: &'a BTreeMap<String, WireGuid>,
     pub(super) var_guid_to_token: &'a BTreeMap<WireGuid, String>,
     pub(super) wire_to_sha256: &'a BTreeMap<String, String>,
-    pub(super) sha256_to_wire: &'a BTreeMap<String, String>,
+    pub(super) sha256_to_wire: &'a WireImages,
     pub(super) raw_grid_parent_col_guids: &'a BTreeMap<WireGuid, Vec<WireGuid>>,
     pub(super) raw_grid_parent_row_guids: &'a BTreeMap<WireGuid, Vec<WireGuid>>,
     pub(super) proj_ctx: &'a NodeProjectionCtx<'a>,
@@ -597,6 +598,7 @@ fn export_one_node(
     let matches_raw = if !is_invalidated
         && layout_ok
         && let Some((raw_nc, _)) = raw_pair.as_ref()
+        && !names_refused_image(raw_nc)
     {
         let raw_pg = raw_nc
             .field("parentIndex")

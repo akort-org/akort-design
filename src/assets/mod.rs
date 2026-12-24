@@ -2,6 +2,7 @@
 
 pub mod png_budget;
 pub(crate) mod reduce;
+pub(crate) mod sha1;
 pub mod store;
 pub mod validate;
 
@@ -10,6 +11,7 @@ pub use png_budget::{
     png_decoder_limits, read_and_decode_png_budgeted, read_bytes_budgeted, validate_png_stream,
 };
 
+pub use sha1::figma_image_name;
 pub use store::{
     AssetInventory, AssetReference, MalformedAssetEntry, RECOMMENDED_MAX_IMAGE_DECODED_BYTES,
     WorkspaceAssetStore, canonical_assets_digest, collect_asset_references,

@@ -25,6 +25,7 @@ use super::utf::{
     color_from_kiwi, color_to_kiwi, emit_plugin_and_shared_data, fractional_position,
     guid_from_kiwi, guid_to_kiwi, matrix_to_kiwi,
 };
+use super::wire_images::WireImages;
 use super::wire_names::wire_name;
 
 pub(super) fn variable_field_to_ir(vf: &str) -> String {
@@ -316,7 +317,7 @@ pub(super) fn export_node_props_overrides_vars_styles(
     style_name_to_guid: &BTreeMap<String, WireGuid>,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
     alloc: &mut GuidAllocator,
 ) -> DesignResult<()> {
     export_component_props_and_overrides(
@@ -413,7 +414,7 @@ pub(super) struct InternalCanvasEmitCtx<'a> {
     pub(super) var_guid_to_pair: &'a BTreeMap<WireGuid, (String, String)>,
     pub(super) var_guid_to_token: &'a BTreeMap<WireGuid, String>,
     pub(super) wire_to_sha256: &'a BTreeMap<String, String>,
-    pub(super) sha256_to_wire: &'a BTreeMap<String, String>,
+    pub(super) sha256_to_wire: &'a WireImages,
     pub(super) resolve_var_guid: &'a dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
 }
 

@@ -5,6 +5,7 @@ mod common;
 mod figma_export_paint_text;
 mod figma_export_vectors;
 mod geometry_vectors;
+mod image_names;
 mod internal_components;
 mod limits_budgets;
 mod missing_masters;

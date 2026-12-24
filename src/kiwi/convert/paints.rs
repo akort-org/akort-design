@@ -25,6 +25,7 @@ use super::utf::{
     stroke_align_to_wire, stroke_cap_to_wire, stroke_join_to_wire, vector_from_kiwi,
 };
 use super::variables::{extract_alias_guid, make_variable_alias_data};
+use super::wire_images::WireImages;
 pub(super) use thumbnail::{
     remap_raw_paint_image_hash, resolve_export_image_wire_key, resolve_imported_image_hash,
 };
@@ -284,7 +285,11 @@ pub(super) fn paint_from_kiwi(
                 Some("TILE") => ImageScaleMode::Tile,
                 _ => ImageScaleMode::Fill,
             };
-            let image_transform = p.field("transform").and_then(matrix_from_kiwi);
+            // Figma always writes one; the identity shows the whole image, as no transform does.
+            let image_transform = p
+                .field("transform")
+                .and_then(matrix_from_kiwi)
+                .filter(|&placed| placed != Transform2D::identity());
             let scaling_factor = p
                 .field("scale")
                 .and_then(KiwiValue::as_f32)
@@ -381,7 +386,7 @@ pub(super) fn paint_to_kiwi(
     paint: &Paint,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
 ) -> DesignResult<KiwiValue> {
     let mut map = BTreeMap::new();
     map.insert("opacity".to_owned(), KiwiValue::Float(paint.opacity));
@@ -458,13 +463,14 @@ pub(super) fn paint_to_kiwi(
             filters,
         } => {
             map.insert("type".to_owned(), KiwiValue::enum_named("IMAGE"));
-            let wire_key = resolve_export_image_wire_key(asset_hash, sha256_to_wire);
-            let mut img = BTreeMap::new();
-            img.insert(
-                "hash".to_owned(),
-                KiwiValue::Bytes(hex_or_utf8_bytes(&wire_key)),
-            );
-            map.insert("image".to_owned(), KiwiValue::Object(img));
+            // The schema of an older file may lack some of them.
+            let known = |field: &str| schema.field_of("Paint", field).is_some();
+            for (field, value) in sha256_to_wire.paint_fields(asset_hash)? {
+                if known(field) {
+                    map.insert(field.to_owned(), value);
+                }
+            }
+            map.insert("rotation".to_owned(), KiwiValue::Float(0.0));
             let mode_str = match scale_mode {
                 ImageScaleMode::Fill => "FILL",
                 ImageScaleMode::Fit => "FIT",
@@ -472,12 +478,9 @@ pub(super) fn paint_to_kiwi(
                 ImageScaleMode::Tile => "TILE",
             };
             map.insert("imageScaleMode".to_owned(), KiwiValue::enum_named(mode_str));
-            if let Some(t) = image_transform {
-                map.insert("transform".to_owned(), matrix_to_kiwi(*t));
-            }
-            if (*scaling_factor - 1.0).abs() > 1e-6 {
-                map.insert("scale".to_owned(), KiwiValue::Float(*scaling_factor));
-            }
+            let placed = image_transform.unwrap_or_else(Transform2D::identity);
+            map.insert("transform".to_owned(), matrix_to_kiwi(placed));
+            map.insert("scale".to_owned(), KiwiValue::Float(*scaling_factor));
             if let Some(f) = filters {
                 let mut pf = BTreeMap::new();
                 if f.exposure != 0.0 {
@@ -521,13 +524,9 @@ pub(super) fn paint_to_kiwi(
             );
             map.insert("video".to_owned(), KiwiValue::Object(vid));
             if let Some(poster) = poster_hash {
-                let wire_poster = resolve_export_image_wire_key(poster, sha256_to_wire);
-                let mut img = BTreeMap::new();
-                img.insert(
-                    "hash".to_owned(),
-                    KiwiValue::Bytes(hex_or_utf8_bytes(&wire_poster)),
-                );
-                map.insert("image".to_owned(), KiwiValue::Object(img));
+                for (field, value) in sha256_to_wire.paint_fields(poster)? {
+                    map.insert(field.to_owned(), value);
+                }
             }
         }
         PaintKind::Pattern { raw } => {
@@ -564,7 +563,7 @@ pub(super) fn paint_to_kiwi(
 
 pub(super) fn extract_raw_override_non_solid_paints(
     raw_text_data: Option<&KiwiValue>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
 ) -> BTreeMap<u32, Vec<(bool, KiwiValue)>> {
     let mut out = BTreeMap::new();
     let Some(table) = raw_text_data
@@ -748,7 +747,7 @@ pub(super) fn export_node_fills_strokes_effects(
     preserved: Option<&PreservedFigData>,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
 ) -> DesignResult<()> {
     let mut effective_fills = text_default_paints(doc, node)?;
     if effective_fills.is_empty()
@@ -902,7 +901,7 @@ mod tests {
         assert_eq!(typed(&paint).unwrap(), Some(expected));
 
         let schema = try_default_fig_schema().unwrap();
-        let exported = paint_to_kiwi(&paint, schema, &|_| None, &BTreeMap::new()).unwrap();
+        let exported = paint_to_kiwi(&paint, schema, &|_| None, &WireImages::default()).unwrap();
         assert_eq!(typed(&import(&exported)).unwrap(), Some(expected));
         for field in ["sourceNodeId", "patternSpacing", "spacing", "scale"] {
             assert_eq!(exported.field(field), pattern().field(field), "{field}");

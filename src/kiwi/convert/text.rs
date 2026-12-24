@@ -12,6 +12,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{BlobTable, reserve_kiwi_entry};
 use super::derived_text::build_derived_text_from_shaped;
+use super::wire_images::WireImages;
 
 use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
@@ -409,7 +410,7 @@ pub(super) fn build_text_data_kiwi(
     text: &TextData,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
     raw_text_data: Option<&KiwiValue>,
 ) -> DesignResult<KiwiValue> {
     let mut td = BTreeMap::new();
@@ -670,7 +671,7 @@ pub(super) fn export_node_text_and_derived(
     font_faces: &BTreeMap<String, FontFaceData>,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
-    sha256_to_wire: &BTreeMap<String, String>,
+    sha256_to_wire: &WireImages,
     blobs: &mut BlobTable<'_>,
     budget: &RequestMemoryBudget,
     nc_res: &mut MemoryReservation,

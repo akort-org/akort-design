@@ -39,6 +39,7 @@ use super::utf::{
     color_to_kiwi, emit_plugin_and_shared_data, fractional_position, guid_to_kiwi, matrix_to_kiwi,
 };
 use super::variables::{InternalCanvasEmitCtx, emit_internal_canvas_resources};
+use super::wire_images::WireImages;
 use super::zip_pack::{CompiledFigStream, CompiledMessage, pack_fig_to_vec, pack_fig_to_writer};
 
 type GridMaps = (
@@ -519,7 +520,7 @@ pub fn compile_fig_to_writer_with_budget_and_limits(
 ) -> DesignResult<CompiledFigStream> {
     let l = limits.clamped_to_hard_ceilings();
     let eff = budget.with_effective_cap(l.max_peak_request_bytes);
-    let message = compile_message(doc, prepared, &eff, &l)?;
+    let message = compile_message(doc, assets, prepared, &eff, &l)?;
     pack_fig_to_writer(doc, assets, message, out, &eff, &l)
 }
 
@@ -530,13 +531,14 @@ fn compile_fig_inner(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<u8>> {
-    let message = compile_message(doc, prepared, budget, limits)?;
+    let message = compile_message(doc, assets, prepared, budget, limits)?;
     pack_fig_to_vec(doc, assets, message, budget, limits)
 }
 
 /// Separate from packing so the wire reader, schema and export maps are freed before it starts.
 fn compile_message(
     doc: &AkDesignDocument,
+    assets: &AssetStore,
     prepared: Option<&PreparedRenderData>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
@@ -548,14 +550,7 @@ fn compile_message(
         .transpose()?;
     let effective_pages = visible_export_pages(doc);
     let placement = place_components(doc, &effective_pages, budget)?;
-    let mut sha256_to_wire = BTreeMap::new();
-    if let Some(p) = preserved {
-        for (wk, sha) in &p.asset_wire_to_sha256 {
-            sha256_to_wire
-                .entry(sha.to_ascii_lowercase())
-                .or_insert_with(|| wk.to_ascii_lowercase());
-        }
-    }
+    let sha256_to_wire = WireImages::collect(assets, preserved, budget)?;
 
     let schema = match owned_schema.as_ref() {
         Some((s, _)) => s,
@@ -832,5 +827,6 @@ fn compile_message(
         data_raw,
         reservation,
         background: effective_pages.first().and_then(|page| page.background),
+        images: sha256_to_wire,
     })
 }

@@ -30,7 +30,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
     let icon_id = NodeId::new("board.icon");
     let image_id = NodeId::new("board.image");
 
-    let img_hash = "0123456789abcdef0123456789abcdef01234567";
+    let img_hash = "ed0fb1b1f907145c943d9b21f96ce826e358d977";
     let img_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
     assets.insert(
         img_hash,
@@ -277,7 +277,7 @@ fn comprehensive_roundtrip_and_interop_quirks() {
     assert!(zip.contains_key("canvas.fig"));
     assert!(zip.contains_key("meta.json"));
     assert!(zip.contains_key("thumbnail.png"));
-    assert!(zip.contains_key("images/0123456789abcdef0123456789abcdef01234567"));
+    assert!(zip.contains_key("images/ed0fb1b1f907145c943d9b21f96ce826e358d977"));
 
     let container = decode_fig_container(&zip["canvas.fig"]).expect("decode container");
     let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
@@ -343,7 +343,7 @@ fn comprehensive_roundtrip_and_interop_quirks() {
             .as_ref()
             .and_then(|p| p
                 .asset_wire_to_sha256
-                .get("0123456789abcdef0123456789abcdef01234567"))
+                .get("ed0fb1b1f907145c943d9b21f96ce826e358d977"))
             .map(String::as_str),
         Some(expected_img_sha.as_str())
     );

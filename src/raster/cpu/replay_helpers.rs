@@ -12,6 +12,7 @@ use crate::raster::display_list::{
 };
 use crate::raster::effects::tent_reach_px;
 use crate::raster::paint::dilate_or_erode_alpha;
+use crate::raster::raster_shadow::lattice_reach_px;
 
 impl CpuTinySkiaBackend<'_> {
     pub(super) fn boolean_stroke_mask(
@@ -162,30 +163,42 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
         .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
 }
 
-/// Band culling knows the boxes of the nodes only, so its margin must span the longest closed-form shadow.
+/// Band culling knows the boxes of the nodes only, so its margin must span the longest shadow that no kernel limit cuts.
 pub(super) fn with_tent_reach(dl: &DisplayList, params: CpuReplayParams) -> CpuReplayParams {
     let px = |v: f32| (v * params.eff_scale).abs();
-    let reach = dl.commands.iter().filter_map(|cmd| match cmd {
-        PaintCmd::DropShadow {
-            source:
-                EffectSource::RoundRect {
-                    path,
-                    rect: [_, top, _, bottom],
-                    transform,
-                    ..
-                },
+    let reach = dl.commands.iter().filter_map(|cmd| {
+        let PaintCmd::DropShadow {
+            source,
             offset,
             radius,
             spread,
             ..
-        } => {
+        } = cmd
+        else {
+            return None;
+        };
+        // The path stands in if a closed form is refused.
+        let lattice = lattice_reach_px(*source, *radius, *spread, params.eff_scale);
+        let (blur, overhang) = if let EffectSource::RoundRect {
+            path,
+            rect: [_, top, _, bottom],
+            transform,
+            ..
+        } = source
+        {
             let [_, own_top, _, own_bottom] = dl.path(*path)?.bounds;
             // The spread is scaled with the shape, which in a pattern has a scale of its own.
             let overhang = (own_top - top).max(bottom - own_bottom).max(0.0) * transform.m11;
-            let blur = tent_reach_px(*radius, params.eff_scale) as f32;
-            Some(blur + px(offset[1]) + px(*spread).max(px(overhang)) + 1.0)
-        }
-        _ => None,
+            (
+                lattice.max(tent_reach_px(*radius, params.eff_scale)),
+                overhang,
+            )
+        } else if lattice > 0.0 {
+            (lattice, 0.0)
+        } else {
+            return None;
+        };
+        Some(blur as f32 + px(offset[1]) + px(*spread).max(px(overhang)) + 1.0)
     });
     CpuReplayParams {
         band_cull_pad_px: reach.fold(params.band_cull_pad_px, f32::max),

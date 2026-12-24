@@ -3,10 +3,11 @@
 use tiny_skia::{Mask, Pixmap, PremultipliedColorU8, Transform};
 
 use crate::error::{DesignError, DesignResult};
+use crate::ir::BlendMode;
 use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_shadow};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::tent::{TentKind, TentLine, TentShadow, TentTables};
-use crate::raster::exact::{PASS_COUNT, dithered, over, store};
+use crate::raster::exact::{PASS_COUNT, blend, dithered, store};
 
 use super::{
     CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec, fractional_effect_offset,
@@ -191,8 +192,12 @@ fn source(color: [f32; 4], strength: f32, offset: f32, cover: f32) -> [u8; 4] {
 }
 
 /// Blends each sample as the GPU does and keeps their mean, which this one antialiased pass stands for.
-fn blend_samples(sources: [[u8; 4]; PASS_COUNT], below: [u8; 4]) -> [u8; 4] {
-    let blended = sources.map(|source| over(source, below));
+pub(super) fn blend_samples(
+    mode: BlendMode,
+    sources: [[u8; 4]; PASS_COUNT],
+    below: [u8; 4],
+) -> [u8; 4] {
+    let blended = sources.map(|source| blend(mode, source, below));
     std::array::from_fn(|channel| {
         let sum: usize = blended.iter().map(|px| usize::from(px[channel])).sum();
         ((sum + PASS_COUNT / 2) / PASS_COUNT) as u8
@@ -254,7 +259,7 @@ fn blend_tent(
             let offset = noise.at(column as u32, row as u32);
             let cover = part(seen) * part(shown);
             let sources = strengths.map(|strength| source(color, strength, offset, cover));
-            pixels[to] = blend_samples(sources, pixels[to]);
+            pixels[to] = blend_samples(BlendMode::Normal, sources, pixels[to]);
         }
     }
 }

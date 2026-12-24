@@ -600,6 +600,9 @@ impl CpuTinySkiaBackend<'_> {
                     return Ok(());
                 };
                 let src = ShadowSource::Boolean(&coverage);
+                if self.replay_raster_shadow(dl, surfaces, source, src, spec, kind)? {
+                    return Ok(());
+                }
                 return self.apply_shadow(surfaces, [src; 2], spec, kind);
             }
         };
@@ -629,17 +632,30 @@ impl CpuTinySkiaBackend<'_> {
                 return Ok(());
             }
         }
-        if let (EffectSource::Path { .. }, ShadowKind::Drop { show_behind_node }) = (source, kind) {
-            let frame = CanvasFrame::new(view, dl.crop_bounds);
-            let rows = self.surface_rows(view, surfaces.size().1);
-            let place = (view, frame, rows);
-            let (target, clip) = surfaces.target_and_clip();
-            let behind = show_behind_node;
-            if self.apply_large_shadow(target, clip, sources[1], transform, spec, behind, place)? {
-                return Ok(());
-            }
+        if self.replay_raster_shadow(dl, surfaces, source, sources[1], spec, kind)? {
+            return Ok(());
         }
         self.apply_shadow(surfaces, sources, spec, kind)
+    }
+
+    /// False for a shadow that keeps the Gaussian.
+    fn replay_raster_shadow(
+        &mut self,
+        dl: &DisplayList,
+        surfaces: &mut SurfaceStack<'_>,
+        source: EffectSource,
+        own: ShadowSource<'_>,
+        spec: ShadowSpec,
+        kind: ShadowKind,
+    ) -> DesignResult<bool> {
+        let ShadowKind::Drop { show_behind_node } = kind else {
+            return Ok(false);
+        };
+        let view = surfaces.view();
+        let place = (view, self.surface_rows(view, surfaces.size().1));
+        let own = (!show_behind_node).then_some(own);
+        let surface = surfaces.target_and_clip();
+        self.apply_raster_shadow(dl, surface, source, own, spec, place)
     }
 
     /// False if the shadow has no closed form after all and must be drawn from its path.

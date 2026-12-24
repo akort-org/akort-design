@@ -1,0 +1,180 @@
+//! Drop shadows without a closed form against the tables of `exact::lattice`; the reference has the noise, the store and the knock-out of its own.
+
+use akort_design::ir::{BlendMode, BooleanOp, ColorRgba, Transform2D};
+use akort_design::raster::display_list::{
+    BooleanExpr, DisplayList, EffectSource, PaintCmd, PathFillRule,
+};
+use akort_design::raster::exact::lattice::{LatticeShadow, Silhouette};
+use akort_design::raster::exact::noise::NoiseTile;
+use akort_design::raster::exact::{dithered, over, store};
+use akort_design::raster::gpu::ForcedSlices;
+
+use super::harness::{Canvas, Gpu, MODES, View, assert_exact, fill, four_passes, list, rect_path};
+use super::tent_reference::texel_and_pass;
+
+/// More than one tile of the lattice each way.
+const VIEW: View = View {
+    size: [300, 280],
+    canvas: Canvas::Double,
+    background: None,
+    rounding: MODES[0],
+};
+/// Output pixels; the lower right one runs out of the view.
+const CARDS: [[f32; 4]; 2] = [[120.0, 90.0, 210.0, 170.0], [180.0, 130.0, 2500.0, 700.0]];
+const OFFSET: [f32; 2] = [6.0, -9.0];
+const INK: [f32; 4] = [0.137, 0.711, 0.918, 0.6431];
+const PAPER: [u8; 4] = [240, 200, 90, 255];
+
+#[derive(Debug, Clone, Copy)]
+struct Case {
+    /// `None` casts the shadow of the first card alone.
+    op: Option<BooleanOp>,
+    radius: f32,
+    behind: bool,
+}
+
+const CASES: [Case; 5] = [
+    Case {
+        op: None,
+        radius: 108.0,
+        behind: true,
+    },
+    Case {
+        op: None,
+        radius: 6.0,
+        behind: false,
+    },
+    Case {
+        op: Some(BooleanOp::Union),
+        radius: 4.0,
+        behind: false,
+    },
+    Case {
+        op: Some(BooleanOp::Exclude),
+        radius: 12.5,
+        behind: false,
+    },
+    Case {
+        op: Some(BooleanOp::Subtract),
+        radius: 40.0,
+        behind: true,
+    },
+];
+
+fn scene(case: Case) -> DisplayList {
+    let [r, g, b, a] = INK;
+    list(|builder| {
+        let page = rect_path(builder, [0.0, 0.0, 300.0, 280.0]);
+        builder.push_cmd(fill(page, PAPER)).unwrap();
+        let [first, second] = CARDS.map(|card| rect_path(builder, card));
+        let (fill_rule, transform) = (PathFillRule::NonZero, Transform2D::identity());
+        let source = match case.op {
+            None => EffectSource::Path {
+                path: first,
+                fill_rule,
+                transform,
+            },
+            Some(op) => {
+                let children = [first, second].map(|path| BooleanExpr::Leaf {
+                    path,
+                    fill_rule,
+                    transform,
+                });
+                let expr = BooleanExpr::Combine {
+                    op,
+                    children: children.into(),
+                };
+                EffectSource::Boolean(builder.push_boolean(expr).unwrap())
+            }
+        };
+        let shadow = PaintCmd::DropShadow {
+            source,
+            color: ColorRgba::new(r, g, b, a),
+            offset: OFFSET,
+            radius: case.radius,
+            spread: 0.0,
+            show_behind_node: case.behind,
+            blend_mode: BlendMode::Normal,
+        };
+        builder.push_cmd(shadow).unwrap();
+    })
+}
+
+fn expected(case: Case) -> Vec<[u8; 4]> {
+    let cards = CARDS.map(|card| card.map(|v| v as i32 * 2));
+    let [dx, dy] = OFFSET.map(|v| v as i32 * 2);
+    let [first, second] = cards.map(|[x0, y0, x1, y1]| {
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let corners = corners.map(|[x, y]| [x + dx, y + dy].map(|v| v * 256));
+        let lines: Vec<_> = (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect();
+        Silhouette::outline(&lines, false)
+    });
+    let silhouette = match case.op {
+        None => first,
+        Some(op) => Silhouette::Combined {
+            op,
+            parts: vec![first, second],
+        },
+    };
+    let [r, g, b, a] = INK;
+    let color = [r * a, g * a, b * a, a].map(store);
+    let radius = f64::from(case.radius) * 2.0;
+    let shadow = LatticeShadow::new(silhouette, color, radius);
+    let size = VIEW.size.map(|side| side as i32 * 2);
+    let tables = shadow.tables(0..size[0], 0..size[1]);
+    let noise = NoiseTile::get().unwrap();
+    four_passes(VIEW, |at| {
+        let ([x, y], pass) = texel_and_pass(VIEW, at);
+        let [in_a, in_b] =
+            cards.map(|[x0, y0, x1, y1]| (x0..x1).contains(&x) && (y0..y1).contains(&y));
+        let is_own = match case.op {
+            None => in_a,
+            Some(BooleanOp::Union) => in_a || in_b,
+            Some(BooleanOp::Intersect) => in_a && in_b,
+            Some(BooleanOp::Subtract) => in_a && !in_b,
+            Some(BooleanOp::Exclude) => in_a != in_b,
+        };
+        let seen = tables.evaluate(x as usize, y as usize, pass);
+        if seen[3] <= 0.0 || (is_own && !case.behind) {
+            return PAPER;
+        }
+        let offset = noise.at(x as u32, y as u32);
+        over(dithered(seen, offset).map(store), PAPER)
+    })
+}
+
+#[test]
+fn a_raster_shadow_shows_the_cells_of_the_rust_rule_in_every_slice() {
+    let Some(mut gpu) = Gpu::open("a_raster_shadow_shows_the_cells") else {
+        return;
+    };
+    let scenes = CASES.map(|case| (case, scene(case), expected(case)));
+    for (case, dl, expected) in &scenes {
+        assert!(expected.iter().any(|pixel| *pixel != PAPER));
+        let whole = gpu.premultiplied(dl, VIEW);
+        assert_exact(&format!("{case:?}"), VIEW, &whole, expected);
+    }
+    for grid in [[2, 1], [1, 2], [3, 2]] {
+        gpu.force_slices(ForcedSlices::Grid(grid));
+        for (case, dl, expected) in &scenes {
+            let (sliced, found) = gpu.premultiplied_with_diagnostics(dl, VIEW);
+            assert!(found.iter().all(|d| d.code == "GpuTestSlices"), "{found:?}");
+            assert_exact(&format!("{case:?} in {grid:?}"), VIEW, &sliced, expected);
+        }
+    }
+}
+
+#[test]
+fn a_radius_below_the_measured_ones_keeps_the_gaussian() {
+    let Some(mut gpu) = Gpu::open("a_radius_below_the_measured_ones") else {
+        return;
+    };
+    let case = Case {
+        op: None,
+        radius: 3.5,
+        behind: true,
+    };
+    let pixels = gpu.premultiplied(&scene(case), VIEW);
+    let differs = pixels.iter().zip(expected(case)).any(|(a, b)| *a != b);
+    assert!(differs);
+}

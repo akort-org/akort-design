@@ -1,78 +1,25 @@
-//! Shadows of large layers that Figma blurs as pictures: a coarse lattice per tile of the canvas, in integers up to the last interpolation.
+//! Shadows that Figma blurs as pictures: a coarse lattice per tile of the canvas and pass, in integers up to the last interpolation.
 
 use std::ops::Range;
 
-use super::curve::{GridPoint, UNITS_PER_TEXEL};
-use super::store::store_level;
+use super::store::{STORE_LEVELS, store_level};
+use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
+use silhouette::RowScan;
 
-/// How far above its place the silhouette is drawn, in canvas texels.
-///
-/// PROVISIONAL: measured at @2x only, where a quarter of an output pixel is as long; a calibration export at both scales has to decide.
-const SILHOUETTE_RISE_TEXELS: f64 = 0.5;
-const RISE_UNITS: i64 = (SILHOUETTE_RISE_TEXELS * UNITS_PER_TEXEL as f64) as i64;
+mod silhouette;
+
+pub use silhouette::Silhouette;
 
 const TILE_TEXELS: i64 = 512;
 /// Lattice cells along the radius of the tent, unless the tile would need too many.
 const CELLS_PER_RADIUS: i64 = 32;
 const MAX_CELLS: i64 = 256;
+/// The radius is kept in these parts of a canvas texel.
+const RADIUS_PARTS: i64 = 16;
 /// Two shares and a byte fill 32 bits, so that every card interpolates without rounding.
 pub const SHARE_ONE: u32 = 1 << 12;
-/// The weights of a kernel sum to exactly this.
-const WEIGHT_ONE: u32 = 1 << 24;
-
-/// A closed silhouette on the canvas as lines between grid points.
-#[derive(Debug, Clone, Default)]
-pub struct Silhouette {
-    lines: Vec<[GridPoint; 2]>,
-    even_odd: bool,
-}
-
-impl Silhouette {
-    pub fn new(lines: Vec<[GridPoint; 2]>, even_odd: bool) -> Self {
-        Self { lines, even_odd }
-    }
-
-    /// Columns whose centres lie inside in the row of centres `row`, by the top-left rule.
-    fn spans(&self, row: i64) -> Vec<Range<i64>> {
-        let units = i64::from(UNITS_PER_TEXEL);
-        let y = row * units + units / 2 + RISE_UNITS;
-        let mut crossings: Vec<(i64, i32)> = Vec::new();
-        for line in &self.lines {
-            let [from, to] = line.map(|point| point.map(i64::from));
-            let ([low, high], winding) = if from[1] < to[1] {
-                ([from, to], 1)
-            } else {
-                ([to, from], -1)
-            };
-            if low[1] <= y && y < high[1] {
-                let height = high[1] - low[1];
-                let across = (low[0] - units / 2) * height + (y - low[1]) * (high[0] - low[0]);
-                crossings.push((ceil_div(across, units * height), winding));
-            }
-        }
-        crossings.sort_unstable();
-        let mut spans: Vec<Range<i64>> = Vec::new();
-        let (mut winding, mut start) = (0, 0);
-        for (column, step) in crossings {
-            let was_inside = self.is_inside(winding);
-            winding += step;
-            match (was_inside, self.is_inside(winding)) {
-                (false, true) => start = column,
-                (true, false) if start < column => spans.push(start..column),
-                _ => {}
-            }
-        }
-        spans
-    }
-
-    fn is_inside(&self, winding: i32) -> bool {
-        if self.even_odd {
-            winding % 2 != 0
-        } else {
-            winding != 0
-        }
-    }
-}
+/// The plane of a channel that is 0 everywhere.
+pub const NO_PLANE: u32 = u32::MAX;
 
 fn ceil_div(value: i64, by: i64) -> i64 {
     -(-value).div_euclid(by)
@@ -86,73 +33,196 @@ pub struct LatticeStep {
     pub share: u32,
 }
 
-/// The lattice of one tile along one axis.
+/// The lattice that every tile has along each axis; its middle is the middle of the tile, also where the canvas ends before the tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Axis {
-    /// First canvas texel of the region that the tile is blurred from.
-    origin: i64,
-    /// Texels of that region.
-    length: i64,
+pub struct Lattice {
+    /// Cells with those beyond the tile.
     cells: i64,
+    /// Cells that the texels of the tile hold.
+    inside: i64,
+    /// Of the blur, in [`RADIUS_PARTS`].
     radius: i64,
 }
 
-impl Axis {
-    /// `end` cuts the last tile, as Figma does with layers this large.
-    fn new(tile: i64, radius: i64, end: Option<i64>) -> Self {
-        let start = tile * TILE_TEXELS;
-        let stop = end.map_or(start + TILE_TEXELS, |end| end.min(start + TILE_TEXELS));
-        let length = stop - start + 2 * radius;
+impl Lattice {
+    /// `radius` in canvas texels; one without a use is taken for the least or the largest.
+    pub fn new(radius: f64) -> Self {
+        let radius = (radius * RADIUS_PARTS as f64).round().max(1.0);
+        let radius = radius.min(f64::from(1 << 24)) as i64;
+        let texels = TILE_TEXELS * RADIUS_PARTS;
+        let length = texels + 2 * radius;
+        let cells = ceil_div(CELLS_PER_RADIUS * length, radius).min(MAX_CELLS);
+        let inside = (2 * texels * cells + length) / (2 * length);
         Self {
-            origin: start - radius,
-            length,
-            cells: ceil_div(CELLS_PER_RADIUS * length, radius).min(MAX_CELLS),
+            cells,
+            inside: inside.max(1),
             radius,
         }
     }
 
-    /// The four silhouette texels that the two taps of a cell read, with weights out of `8 * cells`.
-    fn taps(self, cell: i64) -> [(i64, u32); 4] {
-        let one = 4 * self.cells;
-        let centre = self.origin * one + (4 * cell + 2) * (self.length - 1);
-        let tap = |at: i64| {
-            let (texel, rest) = (at.div_euclid(one), at.rem_euclid(one));
-            [(texel, (one - rest) as u32), (texel + 1, rest as u32)]
-        };
-        let ([a, b], [c, d]) = (tap(centre - self.length), tap(centre + self.length));
-        [a, b, c, d]
-    }
-
-    /// The tent integrated over each cell, from the farthest cell on one side to the other.
-    fn weights(self) -> Vec<u32> {
-        let radius = (self.radius * self.cells) as f64 / self.length as f64;
-        let reach = (radius + 0.5).ceil() as i64;
-        let below = |t: f64| {
-            let t = (t / radius).clamp(-1.0, 1.0);
-            let part = if t < 0.0 {
-                0.5 * ((1.0 + t) * (1.0 + t))
-            } else {
-                1.0 - 0.5 * ((1.0 - t) * (1.0 - t))
-            };
-            (part * f64::from(WEIGHT_ONE)).round() as u32
-        };
-        (-reach..=reach)
-            .map(|cell| below(cell as f64 + 0.5) - below(cell as f64 - 0.5))
-            .collect()
-    }
-
-    /// Where a canvas texel reads the lattice, corner aligned like the taps.
-    fn step(self, texel: i64) -> LatticeStep {
-        let one = 2 * (self.length - 1);
-        let at = 2 * self.cells * (texel - self.origin) - (self.length - 1);
-        let (cell, rest) = (at.div_euclid(one), at.rem_euclid(one));
-        let inside = |cell: i64| cell.clamp(0, self.cells - 1) as u32;
-        LatticeStep {
-            low: inside(cell),
-            high: inside(cell + 1),
-            share: ((2 * i64::from(SHARE_ONE) * rest + one) / (2 * one)) as u32,
+    /// The tent over whole cells, read by the middle cell alone and one bilinear tap for each two cells beyond it.
+    pub fn tent(self) -> Tent {
+        let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);
+        let reach = (height - 1) / fall;
+        let exact = |cell: i64| (height - fall * cell).max(0);
+        let mut weights = vec![exact(0) * TAP_PARTS];
+        for near in (1..=reach).step_by(2) {
+            let (near, far) = (exact(near), exact(near + 1));
+            // Texture units place a tap at a 256th between two texels.
+            let share = (2 * TAP_PARTS * far + near + far) / (2 * (near + far));
+            weights.extend([TAP_PARTS - share, share].map(|share| (near + far) * share));
+        }
+        weights.truncate(reach as usize + 1);
+        let sum = 2 * weights.iter().sum::<i64>() - weights[0];
+        Tent {
+            weights: weights.iter().map(|weight| *weight as f64).collect(),
+            sum: sum as f64,
         }
     }
+
+    /// The cell before a texel of a tile and the share of the next one.
+    pub fn step(self, texel: i64) -> (i64, u32) {
+        let one = 2 * TILE_TEXELS;
+        let from_middle = 2 * texel + 1 - TILE_TEXELS;
+        let at = from_middle * self.inside + (self.cells - 1) * TILE_TEXELS;
+        let (cell, rest) = (at.div_euclid(one), at.rem_euclid(one));
+        let share = (2 * i64::from(SHARE_ONE) * rest + one) / (2 * one);
+        (cell, share as u32)
+    }
+
+    /// Cells that the given texels of a tile read.
+    fn read(self, texels: &Range<i64>) -> Range<i64> {
+        self.step(texels.start).0..self.step(texels.end - 1).0 + 2
+    }
+
+    /// Where the silhouette is sampled for a tile in a pass that moves its samples by `jitter` sixteenths of a canvas texel, two samples per cell.
+    fn samples(self, tile: i64, jitter: i64) -> SampleLine {
+        let (units, inside) = (UNITS_PER_SIXTEENTH, self.inside);
+        let middle = (16 * tile + 8) * TILE_TEXELS + jitter;
+        let first = middle * inside + 4 * (1 - 2 * self.cells) * TILE_TEXELS;
+        SampleLine {
+            first: first * units,
+            step: 8 * TILE_TEXELS * units,
+            parts: inside,
+        }
+    }
+}
+
+/// Parts of a texel in which a texture unit places a bilinear tap.
+const TAP_PARTS: i64 = 256;
+const UNITS_PER_SIXTEENTH: i64 = super::curve::UNITS_PER_TEXEL as i64 / 16;
+
+/// Sample `k` lies at `(first + step * k) / parts` grid units.
+#[derive(Debug, Clone, Copy)]
+struct SampleLine {
+    first: i64,
+    step: i64,
+    parts: i64,
+}
+
+impl SampleLine {
+    fn at(self, sample: i64) -> i64 {
+        self.first + self.step * sample
+    }
+}
+
+/// Weights from the middle cell outwards to both sides, whole numbers whose sums with bytes are exact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tent {
+    weights: Vec<f64>,
+    sum: f64,
+}
+
+impl Tent {
+    /// Cells beside the middle one.
+    pub fn reach(&self) -> usize {
+        self.weights.len() - 1
+    }
+
+    /// Blurs the columns of `values` and stores them; loses as many rows at the top and at the bottom as the tent reaches.
+    fn blur_down(&self, values: &[u8], width: usize) -> Vec<u8> {
+        // Straight edges give long runs of equal columns.
+        let mut is_new = vec![0_u8; width];
+        for row in values.chunks_exact(width) {
+            for (is_new, pair) in is_new[1..].iter_mut().zip(row.windows(2)) {
+                *is_new |= pair[0] ^ pair[1];
+            }
+        }
+        let starts: Vec<usize> = (0..width)
+            .filter(|at| *at == 0 || is_new[*at] != 0)
+            .collect();
+        if 2 * starts.len() > width {
+            return self.blur_columns(values, width);
+        }
+        let rows = values.chunks_exact(width);
+        let few: Vec<u8> = rows
+            .flat_map(|row| starts.iter().map(|at| row[*at]))
+            .collect();
+        let blurred = self.blur_columns(&few, starts.len());
+        let mut out = vec![0; blurred.len() / starts.len() * width];
+        let ends = starts.iter().skip(1).chain([&width]);
+        let runs: Vec<_> = starts
+            .iter()
+            .zip(ends)
+            .map(|(from, to)| *from..*to)
+            .collect();
+        for (row, values) in out
+            .chunks_exact_mut(width)
+            .zip(blurred.chunks_exact(runs.len()))
+        {
+            for (run, value) in runs.iter().zip(values) {
+                row[run.clone()].fill(*value);
+            }
+        }
+        out
+    }
+
+    fn blur_columns(&self, values: &[u8], width: usize) -> Vec<u8> {
+        let reach = self.reach();
+        let rows = values.len() / width;
+        let row = |at: usize| &values[at * width..(at + 1) * width];
+        // Less than the smallest step of a sum and more than its rounding, so that whole levels stay whole.
+        let slack = 1.0 + f64::EPSILON * 8.0;
+        let to_level = f64::from(STORE_LEVELS) / (255.0 * self.sum) * slack;
+        let mut out = Vec::with_capacity(rows.saturating_sub(2 * reach) * width);
+        let mut sums = vec![0.0_f64; width];
+        for middle in reach..rows.saturating_sub(reach) {
+            for (sum, value) in sums.iter_mut().zip(row(middle)) {
+                *sum = f64::from(*value) * self.weights[0];
+            }
+            for (away, weight) in self.weights.iter().enumerate().skip(1) {
+                let pairs = row(middle - away).iter().zip(row(middle + away));
+                for (sum, (a, b)) in sums.iter_mut().zip(pairs) {
+                    *sum += f64::from(u16::from(*a) + u16::from(*b)) * weight;
+                }
+            }
+            out.extend(sums.iter().map(|sum| store_level((sum * to_level) as u32)));
+        }
+        out
+    }
+}
+
+fn transposed(values: &[u8], width: usize) -> Vec<u8> {
+    const BLOCK: usize = 16;
+    let height = values.len() / width;
+    let mut out = vec![0; values.len()];
+    for top in (0..height).step_by(BLOCK) {
+        for left in (0..width).step_by(BLOCK) {
+            for y in top..(top + BLOCK).min(height) {
+                for x in left..(left + BLOCK).min(width) {
+                    out[x * height + y] = values[y * width + x];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One channel of the cells of a pass, `width` to a row, blurred across and then down with a store after each; loses the cells that the tent reaches.
+pub fn blurred(values: &[u8], width: usize, tent: &Tent) -> Vec<u8> {
+    let height = values.len() / width;
+    let half = tent.blur_down(&transposed(values, width), height);
+    tent.blur_down(&transposed(&half, height), half.len() / height)
 }
 
 /// A drop shadow drawn this way.
@@ -161,232 +231,272 @@ pub struct LatticeShadow {
     silhouette: Silhouette,
     /// Stored premultiplied colour.
     color: [u8; 4],
-    /// Blur radius in canvas texels.
-    radius: i64,
-    /// End of the canvas, at which the last tiles are cut.
-    end: [Option<i64>; 2],
+    lattice: Lattice,
+    tent: Tent,
 }
 
 /// The blurred cells of the tiles under a part of the canvas, and where each of its columns and rows reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatticeTables {
-    /// Cells per row of `cells`.
+    /// Cells per row.
     pub stride: u32,
-    pub cells: Vec<[u8; 4]>,
+    /// Rows per plane.
+    pub height: u32,
+    /// Which plane of `cells` each channel reads, or [`NO_PLANE`].
+    pub planes: [u32; 4],
+    /// One byte per pass.
+    pub cells: Vec<[u8; PASS_COUNT]>,
     pub columns: Vec<LatticeStep>,
     pub rows: Vec<LatticeStep>,
 }
 
-impl LatticeShadow {
-    /// `radius` in whole canvas texels, above 0.
-    pub fn new(
-        silhouette: Silhouette,
-        color: [u8; 4],
-        radius: u32,
-        end: [Option<u32>; 2],
-    ) -> Option<Self> {
-        (radius > 0).then_some(Self {
-            silhouette,
-            color,
-            radius: i64::from(radius),
-            end: end.map(|end| end.map(i64::from)),
-        })
-    }
+/// The seen part of a tile along one axis.
+#[derive(Debug, Clone)]
+struct TilePart {
+    tile: i64,
+    /// Texels of the tile.
+    seen: Range<i64>,
+    /// Cells of the lattice that they read.
+    read: Range<i64>,
+    /// Where the first of them lies in the tables.
+    first: usize,
+}
 
-    fn axes(&self, axis: usize, texels: &Range<i32>) -> Vec<(i64, Axis)> {
-        let tiles = i64::from(texels.start).div_euclid(TILE_TEXELS)
-            ..ceil_div(i64::from(texels.end), TILE_TEXELS);
+impl TilePart {
+    fn all(texels: Range<i32>, lattice: Lattice) -> Vec<Self> {
+        let texels = i64::from(texels.start)..i64::from(texels.end);
+        if texels.is_empty() {
+            return Vec::new();
+        }
+        let tiles = texels.start.div_euclid(TILE_TEXELS)..ceil_div(texels.end, TILE_TEXELS);
+        let mut first = 0;
         tiles
-            .map(|tile| (tile, Axis::new(tile, self.radius, self.end[axis])))
+            .map(|tile| {
+                let start = tile * TILE_TEXELS;
+                let seen = (texels.start - start).max(0)..(texels.end - start).min(TILE_TEXELS);
+                let read = lattice.read(&seen);
+                let part = Self {
+                    tile,
+                    seen,
+                    read,
+                    first,
+                };
+                first += part.len();
+                part
+            })
             .collect()
     }
 
+    fn len(&self) -> usize {
+        (self.read.end - self.read.start) as usize
+    }
+
+    fn steps(&self, lattice: Lattice) -> impl Iterator<Item = LatticeStep> {
+        let first = self.first as i64 - self.read.start;
+        self.seen.clone().map(move |texel| {
+            let (cell, share) = lattice.step(texel);
+            let low = (cell + first) as u32;
+            LatticeStep {
+                low,
+                high: low + 1,
+                share,
+            }
+        })
+    }
+}
+
+/// How many of the four samples of each cell a silhouette covers, and the planes that come of it.
+#[derive(Debug, Clone)]
+struct BlurredTile {
+    covered: Vec<u8>,
+    planes: Vec<Vec<u8>>,
+}
+
+impl LatticeShadow {
+    /// `radius` in canvas texels.
+    pub fn new(silhouette: Silhouette, color: [u8; 4], radius: f64) -> Self {
+        let lattice = Lattice::new(radius);
+        Self {
+            silhouette,
+            color,
+            lattice,
+            tent: lattice.tent(),
+        }
+    }
+
+    /// The bytes that need a plane of their own.
+    fn inks(&self) -> Vec<u8> {
+        let mut inks: Vec<u8> = Vec::with_capacity(4);
+        for ink in self.color {
+            if ink > 0 && !inks.contains(&ink) {
+                inks.push(ink);
+            }
+        }
+        inks
+    }
+
     /// Bytes that [`Self::tables`] returns and works in, at most.
-    pub fn table_bytes(columns: u32, rows: u32) -> usize {
-        let cells = |texels: u32| (texels as usize / TILE_TEXELS as usize + 2) * MAX_CELLS as usize;
-        2 * cells(columns) * cells(rows) * size_of::<[u8; 4]>()
+    pub fn table_bytes(&self, columns: u32, rows: u32) -> usize {
+        // A cell is never narrower than a texel but by rounding, and mostly wider than two.
+        let tiles = |texels: u32| texels as usize / TILE_TEXELS as usize + 2;
+        let cells = |texels: u32| {
+            let most = tiles(texels) * MAX_CELLS as usize;
+            most.min(texels as usize + 4 * tiles(texels))
+        };
+        let inks = self.inks().len();
+        let side = MAX_CELLS as usize + 2 * self.tent.reach();
+        let tile = side * side * (1 + inks);
+        inks * cells(columns) * cells(rows) * PASS_COUNT
+            + (tiles(columns) + 4) * tile
             + (columns as usize + rows as usize) * size_of::<LatticeStep>()
     }
 
     /// What the given canvas texels read.
     pub fn tables(&self, columns: Range<i32>, rows: Range<i32>) -> LatticeTables {
-        let (across, down) = (self.axes(0, &columns), self.axes(1, &rows));
-        let width = |axes: &[(i64, Axis)]| axes.iter().map(|(_, axis)| axis.cells).sum::<i64>();
-        let stride = width(&across) as usize;
-        let mut cells = vec![[0_u8; 4]; stride * width(&down) as usize];
-        let mut top = 0;
-        for (_, y) in &down {
-            let mut left = 0;
-            for (_, x) in &across {
-                self.blur_tile(*x, *y, &mut cells[top * stride + left..], stride);
-                left += x.cells as usize;
-            }
-            top += y.cells as usize;
-        }
-        LatticeTables {
+        let across = TilePart::all(columns, self.lattice);
+        let down = TilePart::all(rows, self.lattice);
+        let width = |parts: &[TilePart]| parts.iter().map(TilePart::len).sum::<usize>();
+        let (stride, height, inks) = (width(&across), width(&down), self.inks());
+        let plane = |ink: &u8| inks.iter().position(|known| known == ink);
+        let mut tables = LatticeTables {
             stride: stride as u32,
-            cells,
-            columns: steps(&across, columns),
-            rows: steps(&down, rows),
-        }
-    }
-
-    fn blur_tile(&self, x: Axis, y: Axis, out: &mut [[u8; 4]], stride: usize) {
-        let kernels = [x, y].map(Axis::weights);
-        let [reach_x, reach_y] = kernels.each_ref().map(|kernel| kernel.len() as i64 / 2);
-        let covered = self.coverage(x, y, reach_x, reach_y);
-        let whole = 64 * (x.cells * y.cells) as u64;
-        let stored =
-            |ink: u8, part: u64| store_level((u64::from(ink) * part * 4096 / (255 * whole)) as u32);
-        // Most tiles lie wholly inside or outside of the shape, and a blur keeps one value.
-        if let Some(&part) = covered.first()
-            && covered.iter().all(|other| *other == part)
-        {
-            let cell = self.color.map(|ink| stored(ink, part));
-            for row in out.chunks_mut(stride).take(y.cells as usize) {
-                row[..x.cells as usize].fill(cell);
-            }
-            return;
-        }
-        let width = (x.cells + 2 * reach_x) as usize;
-        let mut done: Vec<(u8, Vec<u8>)> = Vec::new();
-        for channel in 0..4 {
-            let ink = self.color[channel];
-            if !done.iter().any(|(known, _)| *known == ink) {
-                let hard: Vec<u8> = covered.iter().map(|&part| stored(ink, part)).collect();
-                done.push((ink, blurred(&hard, width, &kernels)));
-            }
-            let Some((_, plane)) = done.iter().find(|(known, _)| *known == ink) else {
-                continue;
-            };
-            for (row, values) in plane.chunks_exact(x.cells as usize).enumerate() {
-                for (cell, value) in out[row * stride..].iter_mut().zip(values) {
-                    cell[channel] = *value;
-                }
-            }
-        }
-    }
-
-    /// The part of each cell that the silhouette covers, out of `64 * cells * cells`, with the cells around the tile that the blur reads.
-    fn coverage(&self, x: Axis, y: Axis, reach_x: i64, reach_y: i64) -> Vec<u64> {
-        let taps: Vec<_> = (-reach_x..x.cells + reach_x).map(|k| x.taps(k)).collect();
-        let mut known: Vec<(i64, Vec<Range<i64>>, Vec<u32>)> = Vec::new();
-        let mut covered = Vec::with_capacity(taps.len() * (y.cells + 2 * reach_y) as usize);
-        for cell in -reach_y..y.cells + reach_y {
-            let mut sums = vec![0_u64; taps.len()];
-            for (row, weight) in y.taps(cell) {
-                let index = known.iter().position(|(known, ..)| *known == row);
-                let index = index.unwrap_or_else(|| {
-                    let spans = self.silhouette.spans(row);
-                    let alike = known.last().filter(|(_, last, _)| *last == spans);
-                    let line = match alike {
-                        Some((.., line)) => line.clone(),
-                        None => taps.iter().map(|taps| covered_part(taps, &spans)).collect(),
+            height: height as u32,
+            planes: self
+                .color
+                .map(|ink| plane(&ink).map_or(NO_PLANE, |at| at as u32)),
+            cells: vec![[0; PASS_COUNT]; stride * height * inks.len()],
+            columns: across
+                .iter()
+                .flat_map(|part| part.steps(self.lattice))
+                .collect(),
+            rows: down
+                .iter()
+                .flat_map(|part| part.steps(self.lattice))
+                .collect(),
+        };
+        for pass in 0..PASS_COUNT {
+            // Straight edges give the same tile many times over.
+            let mut above: Vec<Option<BlurredTile>> = vec![None; across.len()];
+            let mut upper: Option<&TilePart> = None;
+            for y in &down {
+                let is_like_upper = upper.is_some_and(|upper| upper.len() == y.len());
+                for (at, x) in across.iter().enumerate() {
+                    let covered = self.coverage(x, y, pass);
+                    let same = |tile: &&BlurredTile| tile.covered == covered;
+                    let left = at.checked_sub(1);
+                    let left = left.filter(|left| across[*left].len() == x.len());
+                    let left = left.and_then(|left| above[left].as_ref()).filter(same);
+                    let over = above[at].as_ref().filter(|_| is_like_upper).filter(same);
+                    let tile = match (covered.iter().any(|part| *part > 0), left.or(over)) {
+                        (false, _) => None,
+                        (true, Some(known)) => Some(known.clone()),
+                        (true, None) => {
+                            let planes = planes_of(&covered, &inks, [x.len(), y.len()], &self.tent);
+                            Some(BlurredTile { covered, planes })
+                        }
                     };
-                    // One cell reads four rows, so older ones are done with.
-                    if known.len() == 8 {
-                        known.remove(0);
+                    for (plane, values) in
+                        tile.iter().flat_map(|tile| tile.planes.iter().enumerate())
+                    {
+                        let rows = values.chunks_exact(x.len()).enumerate();
+                        for (row, values) in rows {
+                            let to = (plane * height + y.first + row) * stride + x.first;
+                            let cells = &mut tables.cells[to..to + x.len()];
+                            for (cell, value) in cells.iter_mut().zip(values) {
+                                cell[pass] = *value;
+                            }
+                        }
                     }
-                    known.push((row, spans, line));
-                    known.len() - 1
-                });
-                for (sum, part) in sums.iter_mut().zip(&known[index].2) {
-                    *sum += u64::from(weight) * u64::from(*part);
+                    above[at] = tile;
+                }
+                upper = Some(y);
+            }
+        }
+        tables
+    }
+
+    /// Of the four samples in each cell, those that lie in the silhouette, with the cells around the seen ones that the blur reads.
+    fn coverage(&self, x: &TilePart, y: &TilePart, pass: usize) -> Vec<u8> {
+        let reach = self.tent.reach() as i64;
+        let reached = |part: &TilePart| part.read.start - reach..part.read.end + reach;
+        let (cells_x, cells_y) = (reached(x), reached(y));
+        let jitter = |axis: usize| i64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][axis]) - 8;
+        let (across, down) = (
+            self.lattice.samples(x.tile, jitter(0)),
+            self.lattice.samples(y.tile, jitter(1)),
+        );
+        let width = (cells_x.end - cells_x.start) as usize;
+        let mut covered = vec![0_u8; width * (cells_y.end - cells_y.start) as usize];
+        let samples = 2 * cells_x.start..2 * cells_x.end;
+        let mut scan = RowScan::new(&self.silhouette, across, down.parts);
+        for (row, counts) in covered.chunks_exact_mut(width).enumerate() {
+            for sample in 0..2 {
+                let at = down.at(2 * (cells_y.start + row as i64) + sample);
+                for span in scan.spans(at) {
+                    let from = span.start.max(samples.start) - samples.start;
+                    let to = span.end.min(samples.end) - samples.start;
+                    if from >= to {
+                        continue;
+                    }
+                    let (from, to) = (from as usize, to as usize);
+                    let (first, last) = (from.div_ceil(2), to / 2);
+                    if from % 2 == 1 {
+                        counts[from / 2] += 1;
+                    }
+                    counts[first..last].iter_mut().for_each(|count| *count += 2);
+                    if to % 2 == 1 {
+                        counts[last] += 1;
+                    }
                 }
             }
-            covered.extend(sums);
         }
         covered
     }
 }
 
-fn covered_part(taps: &[(i64, u32); 4], spans: &[Range<i64>]) -> u32 {
-    let inside = |texel: &i64| spans.iter().any(|span| span.contains(texel));
-    let hit = taps.iter().filter(|(texel, _)| inside(texel));
-    hit.map(|(_, weight)| weight).sum()
-}
-
-/// Across and then down, each pass stored in bytes; the result loses the cells around the tile.
-fn blurred(hard: &[u8], width: usize, [across, down]: &[Vec<u32>; 2]) -> Vec<u8> {
-    let kept = width - (across.len() - 1);
-    let mut half: Vec<u8> = Vec::with_capacity(hard.len() / width * kept);
-    let mut before: &[u8] = &[];
-    for row in hard.chunks_exact(width) {
-        if row == before {
-            half.extend_from_within(half.len() - kept..);
-        } else {
-            half.extend(row.windows(across.len()).map(|seen| weighted(seen, across)));
+fn planes_of(
+    covered: &[u8],
+    inks: &[u8],
+    [columns, rows]: [usize; 2],
+    tent: &Tent,
+) -> Vec<Vec<u8>> {
+    let width = columns + 2 * tent.reach();
+    let plane = |ink: &u8| {
+        let stored: [u8; 5] = std::array::from_fn(|part| {
+            store_level(u32::from(*ink) * part as u32 * STORE_LEVELS / (4 * 255))
+        });
+        let first = covered.first().copied().unwrap_or(0);
+        // A blur keeps one value.
+        if covered.iter().all(|part| *part == first) {
+            return vec![stored[usize::from(first)]; columns * rows];
         }
-        before = row;
-    }
-    let rows: Vec<&[u8]> = half.chunks_exact(kept).collect();
-    let mut out = Vec::with_capacity((rows.len() + 1 - down.len()) * kept);
-    let mut sums = vec![0_u32; kept];
-    for seen in rows.windows(down.len()) {
-        sums.fill(0);
-        for (row, weight) in seen.iter().zip(down) {
-            for (sum, value) in sums.iter_mut().zip(*row) {
-                *sum += u32::from(*value) * weight;
-            }
-        }
-        out.extend(sums.iter().map(|sum| store_sum(*sum)));
-    }
-    out
-}
-
-fn weighted(values: &[u8], weights: &[u32]) -> u8 {
-    let parts = values.iter().zip(weights);
-    store_sum(
-        parts
-            .map(|(value, weight)| u32::from(*value) * weight)
-            .sum(),
-    )
-}
-
-/// S1 for a sum of bytes with weights out of [`WEIGHT_ONE`].
-fn store_sum(sum: u32) -> u8 {
-    store_level(sum / (255 * (WEIGHT_ONE / 4096)))
-}
-
-fn steps(axes: &[(i64, Axis)], texels: Range<i32>) -> Vec<LatticeStep> {
-    let mut found = Vec::with_capacity(texels.len());
-    let mut first = 0;
-    for (tile, axis) in axes {
-        let start = i64::from(texels.start).max(tile * TILE_TEXELS);
-        let end = i64::from(texels.end).min((tile + 1) * TILE_TEXELS);
-        found.extend((start..end).map(|texel| {
-            let step = axis.step(texel);
-            LatticeStep {
-                low: first + step.low,
-                high: first + step.high,
-                ..step
-            }
-        }));
-        first += axis.cells as u32;
-    }
-    found
+        let hard: Vec<u8> = covered
+            .iter()
+            .map(|part| stored[usize::from(*part)])
+            .collect();
+        blurred(&hard, width, tent)
+    };
+    inks.iter().map(plane).collect()
 }
 
 impl LatticeTables {
-    /// The premultiplied colour of a texel, counted from the first one, in units; nothing is drawn where its alpha is 0.
-    pub fn evaluate(&self, column: usize, row: usize) -> [f32; 4] {
-        /// One over 255 bytes of 65,536 parts; the shader has the same value.
+    /// The premultiplied colour of a texel in a pass, counted from the first one, in units; nothing is drawn where its alpha is 0.
+    pub fn evaluate(&self, column: usize, row: usize, pass: usize) -> [f32; 4] {
+        /// One over 255 bytes of 65,536 parts; the shader has the same digits.
         const PART_TO_UNIT: f32 = 5.983_839e-8;
         let (x, y) = (self.columns[column], self.rows[row]);
-        let cell = |down: u32, across: u32| {
-            self.cells[(down * self.stride + across) as usize].map(u32::from)
-        };
-        let corners = [
-            cell(y.low, x.low),
-            cell(y.low, x.high),
-            cell(y.high, x.low),
-            cell(y.high, x.high),
-        ];
-        std::array::from_fn(|channel| {
-            let [a, b, c, d] = corners.map(|cell| cell[channel]);
-            let top = a * (SHARE_ONE - x.share) + b * x.share;
-            let bottom = c * (SHARE_ONE - x.share) + d * x.share;
-            let sum = top * (SHARE_ONE - y.share) + bottom * y.share;
+        self.planes.map(|plane| {
+            if plane == NO_PLANE {
+                return 0.0;
+            }
+            let cell = |down: u32, across: u32| {
+                let at = (plane * self.height + down) * self.stride + across;
+                u32::from(self.cells[at as usize][pass])
+            };
+            let across = |down: u32| {
+                cell(down, x.low) * (SHARE_ONE - x.share) + cell(down, x.high) * x.share
+            };
+            let sum = across(y.low) * (SHARE_ONE - y.share) + across(y.high) * y.share;
             (sum >> 8) as f32 * PART_TO_UNIT
         })
     }

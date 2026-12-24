@@ -11,6 +11,7 @@ use crate::raster::display_list::{
     PathVerb, StrokeSpec,
 };
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64, tent_reach_px};
+use crate::raster::raster_shadow::lattice_reach_px;
 
 /// Eight f32 rounding errors, relative to the largest term of a mapped coordinate.
 const F32_SLACK: f64 = 1.0 / 2_097_152.0;
@@ -561,9 +562,11 @@ impl<'d> Scene<'d> {
                 all.union(shape.shifted(self.scene_vector(corner)))
             })
         };
+        let lattice = lattice_reach_px(*source, radius, spread, self.eff_scale);
         let spread = scaled_effect_i64(spread, self.eff_scale, self.max_side).unsigned_abs();
         // Boolean masks move by whole pixels, which rounds the offset by up to half a pixel.
-        let pad = self.blur_px(radius) + spread as f64 + REGION_PAD_PX + 1.0;
+        let blur = self.blur_px(radius).max(lattice);
+        let pad = blur + spread as f64 + REGION_PAD_PX + 1.0;
         let masked = moved(shape).grown(self.px(pad));
         let EffectSource::RoundRect {
             rect, transform, ..

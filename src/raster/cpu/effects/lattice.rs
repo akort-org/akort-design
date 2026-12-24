@@ -1,58 +1,47 @@
-//! Drop shadows of large layers, read from the blurred cells of `exact::lattice`.
+//! Drop shadows without a closed form, read from the blurred cells of `exact::lattice`.
 
 use tiny_skia::{Mask, Pixmap};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, Transform2D};
 use crate::raster::cpu::ReplayView;
-use crate::raster::exact::lattice::LatticeShadow;
+use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{dithered, over, store};
-use crate::raster::large_shadow::{PathCaster, large_shadow};
+use crate::raster::exact::{PASS_COUNT, dithered, store};
+use crate::raster::raster_shadow::{Caster, raster_shadow};
 
+use super::tent::blend_samples;
 use super::{
     CanvasFrame, CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec,
     fractional_effect_offset, matching_clip,
 };
 
 impl CpuTinySkiaBackend<'_> {
-    /// `false` asks for the Gaussian; `transform` places `source` in the scene and `is_shown_behind` keeps what the node covers.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::raster::cpu) fn apply_large_shadow(
+    /// `false` asks for the Gaussian; `own` hides the shadow unless it is `None`.
+    pub(in crate::raster::cpu) fn apply_raster_shadow(
         &mut self,
-        target: &mut Pixmap,
-        clip: Option<&Mask>,
-        source: ShadowSource<'_>,
-        transform: Transform2D,
+        dl: &DisplayList,
+        (target, clip): (&mut Pixmap, Option<&Mask>),
+        source: EffectSource,
+        own: Option<ShadowSource<'_>>,
         spec: ShadowSpec,
-        is_shown_behind: bool,
-        (view, frame, rows): (ReplayView, CanvasFrame, Option<(u32, u32)>),
+        (view, rows): (ReplayView, Option<(u32, u32)>),
     ) -> DesignResult<bool> {
-        let ShadowSource::Path {
-            path, fill_rule, ..
-        } = source
-        else {
-            return Ok(false);
-        };
-        if spec.spread != 0.0 || spec.blend_mode != BlendMode::Normal {
-            return Ok(false);
-        }
-        let caster = PathCaster {
-            path,
-            even_odd: fill_rule == tiny_skia::FillRule::EvenOdd,
-            transform,
+        let caster = Caster {
+            source,
             offset: spec
                 .offset
                 .map(|v| fractional_effect_offset(v, self.eff_scale)),
-            blur_radius: spec.radius,
+            radius: spec.radius,
+            spread: spec.spread,
             color: spec.color,
         };
         let (width, height) = (target.width(), target.height());
-        let canvas = self.canvas_size.unwrap_or([width, height]);
+        let frame = CanvasFrame::new(view, dl.crop_bounds);
         let scale = frame.scale(view, self.eff_scale);
-        let Some((shadow, [x0, y0, x1, y1])) = large_shadow(caster, scale, canvas)? else {
+        let Some(found) = raster_shadow(dl, caster, scale)? else {
             return Ok(false);
         };
+        let [x0, y0, x1, y1] = found.reach;
         let [left, top] = frame.origin();
         let (x, y) = (left as f64, top as f64);
         let reached = [x0 - x, y0 - y, x1 - x, y1 - y];
@@ -61,19 +50,20 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(true);
         };
         let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
-        let own = if is_shown_behind {
-            None
-        } else {
-            let (mut mask, reserved) = self.alloc_region_mask(region)?;
-            source.rasterize_into(&mut mask, region, None);
-            Some((mask, reserved))
+        let own = match own {
+            Some(own) => {
+                let (mut mask, reserved) = self.alloc_region_mask(region)?;
+                own.rasterize_into(&mut mask, region, None);
+                Some((mask, reserved))
+            }
+            None => None,
         };
-        let bytes = LatticeShadow::table_bytes(region.width(), region.height());
+        let bytes = found.lattice.table_bytes(region.width(), region.height());
         let _tables_res = self.try_reserve_evicting(bytes)?;
         let [first_column, first_row] =
             [region.min_x + left, region.min_y + top].map(|texel| texel as i32);
         let (columns, lines) = (region.width() as i32, region.height() as i32);
-        let tables = shadow.tables(
+        let tables = found.lattice.tables(
             first_column..first_column + columns,
             first_row..first_row + lines,
         );
@@ -90,16 +80,22 @@ impl CpuTinySkiaBackend<'_> {
                 if cover <= 0.0 {
                     continue;
                 }
-                let color = tables.evaluate(column, row);
-                if color[3] <= 0.0 {
+                let colors: [[f32; 4]; PASS_COUNT] =
+                    std::array::from_fn(|pass| tables.evaluate(column, row, pass));
+                if colors.iter().all(|color| color[3] <= 0.0) {
                     continue;
                 }
                 let offset = noise.at(
                     (first_column + column as i32) as u32,
                     (first_row + row as i32) as u32,
                 );
-                let stored = dithered(color, offset).map(|channel| store(channel * cover));
-                pixels[to] = over(stored, pixels[to]);
+                let sources = colors.map(|color| {
+                    if color[3] <= 0.0 {
+                        return [0; 4];
+                    }
+                    dithered(color, offset).map(|channel| store(channel * cover))
+                });
+                pixels[to] = blend_samples(spec.blend_mode, sources, pixels[to]);
             }
         }
         Ok(true)

@@ -1,19 +1,15 @@
 use super::*;
+use crate::ir::BooleanOp;
 
-const CANVAS: [u32; 2] = [5760, 4280];
-const RADIUS: u32 = 216;
-/// `[x0, y0, x1, y1]` and the corner radius of dashstack's card 0:20275 with the offset of its shadow, in canvas texels.
-const CARD: ([f64; 4], f64) = ([484.0, 3360.0, 5668.0, 5040.0], 56.0);
-
-fn card() -> Silhouette {
-    let ([x0, y0, x1, y1], radius) = CARD;
+/// Box `[x0, y0, x1, y1]` with round corners, in canvas texels.
+fn card([x0, y0, x1, y1]: [f64; 4], radius: f64) -> Silhouette {
     let corners = [
         (x1 - radius, y0 + radius, -90.0_f64),
         (x1 - radius, y1 - radius, 0.0),
         (x0 + radius, y1 - radius, 90.0),
         (x0 + radius, y0 + radius, 180.0),
     ];
-    let points: Vec<GridPoint> = corners
+    let points: Vec<_> = corners
         .into_iter()
         .flat_map(|(x, y, from)| {
             (0..=90).map(move |step| {
@@ -23,93 +19,184 @@ fn card() -> Silhouette {
         })
         .collect();
     let next = points.iter().cycle().skip(1);
-    let lines = points.iter().zip(next).map(|(a, b)| [*a, *b]).collect();
-    Silhouette::new(lines, false)
+    let lines: Vec<_> = points.iter().zip(next).map(|(a, b)| [*a, *b]).collect();
+    Silhouette::outline(&lines, false)
 }
 
-fn shadow(color: [u8; 4]) -> LatticeShadow {
-    LatticeShadow::new(card(), color, RADIUS, CANVAS.map(Some)).unwrap()
+fn alpha(shadow: &LatticeShadow, [x, y]: [i32; 2]) -> [f32; PASS_COUNT] {
+    let tables = shadow.tables(x..x + 1, y..y + 1);
+    std::array::from_fn(|pass| tables.evaluate(0, 0, pass)[3] * 255.0)
+}
+
+/// `vectors.txt` of the measured rule: two texels per card and their level in each pass.
+#[test]
+fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
+    let card_a = ([16.0, 200.0, 2608.0, 1040.0], 28.0, 108.0, 255);
+    let card_b = ([864.0, 490.0, 1184.0, 682.0], 28.0, 32.0, 255);
+    let card_c = ([276.0, 706.0, 980.0, 1086.0], 4.0, 12.0, 76);
+    let cases = [
+        (card_a, [600, 130], [15.726_562; 4]),
+        (card_a, [700, 140], [25.632_812; 4]),
+        (
+            card_b,
+            [856, 550],
+            [70.921_875, 77.832_03, 70.921_875, 77.832_03],
+        ),
+        (
+            card_b,
+            [858, 484],
+            [13.164_062, 14.367_386, 13.367_386, 14.367_386],
+        ),
+        (card_c, [980, 900], [35.785_156; 4]),
+        (
+            card_c,
+            [976, 700],
+            [6.876_51, 6.876_51, 7.822_355, 9.022_551],
+        ),
+    ];
+    for ((rect, corner, radius, level), at, expected) in cases {
+        let shadow = LatticeShadow::new(card(rect, corner), [0, 0, 0, level], radius);
+        let found = alpha(&shadow, at);
+        let near = found
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 0.02);
+        assert!(near, "{rect:?} {at:?}: {found:?} for {expected:?}");
+    }
 }
 
 #[test]
-fn texels_equal_the_model_that_was_scored_on_the_goldens() {
-    let shadow = shadow([0, 0, 0, 13]);
-    // Alpha in bytes, from the numpy model.
-    for (x, y, alpha) in [
-        (440, 3300, 1.0),
-        (452, 3340, 2.0),
-        (484, 3360, 3.0),
-        (500, 3372, 4.0),
-        (511, 3328, 3.0),
-        (512, 3328, 3.0),
-        (3000, 3250, 1.9942),
-        (3000, 3359, 6.1766),
-        (5660, 3400, 4.2635),
-        (5700, 3330, 2.0),
-        (5632, 3300, 2.0),
-        (5759, 3500, 2.0),
-        (300, 4200, 0.0),
-        (420, 4279, 3.0),
-    ] {
-        let [r, g, b, a] = shadow.tables(x..x + 1, y..y + 1).evaluate(0, 0);
-        assert!((a * 255.0 - alpha).abs() < 2e-3, "{x}, {y}: {}", a * 255.0);
-        assert_eq!([r, g, b], [0.0; 3]);
+fn lattices_have_the_measured_sizes() {
+    for (radius, cells, inside, reach) in
+        [(108, 216, 152, 32), (32, 256, 228, 14), (12, 256, 245, 5)]
+    {
+        let lattice = Lattice::new(f64::from(radius));
+        assert_eq!((lattice.cells, lattice.inside), (cells, inside), "{radius}");
+        assert_eq!(lattice.tent().reach(), reach, "{radius}");
     }
 }
 
 #[test]
 fn any_part_of_the_canvas_reads_the_same_values() {
-    let shadow = shadow([5, 9, 5, 40]);
-    let whole = shadow.tables(300..1100, 3100..3700);
-    let part = shadow.tables(500..530, 3300..3600);
-    for (column, row) in [(0, 0), (11, 27), (12, 28), (29, 299), (13, 284)] {
-        let expected = whole.evaluate(column + 200, row + 200);
-        assert_eq!(part.evaluate(column, row), expected, "{column}, {row}");
+    let color = [5, 9, 5, 40];
+    let shadow = LatticeShadow::new(card([484.0, 336.0, 1668.0, 1040.0], 56.0), color, 24.0);
+    let whole = shadow.tables(300..1100, 100..1200);
+    assert_eq!(whole.planes, [0, 1, 0, 2]);
+    let part = shadow.tables(500..530, 300..600);
+    for pass in 0..PASS_COUNT {
+        for (column, row) in [(0, 0), (11, 27), (12, 28), (29, 299), (13, 211), (12, 212)] {
+            let expected = whole.evaluate(column + 200, row + 200, pass);
+            assert_eq!(
+                part.evaluate(column, row, pass),
+                expected,
+                "{column}, {row}"
+            );
+        }
     }
 }
 
 #[test]
 fn deep_inside_a_shape_the_shadow_has_its_own_colour() {
-    let color = [255, 128, 1, 255];
-    let tables = shadow(color).tables(2000..2001, 4100..4101);
-    let shown = tables.evaluate(0, 0).map(|v| (v * 255.0).round() as u8);
+    let color = [255, 128, 0, 255];
+    let shadow = LatticeShadow::new(card([0.0, 0.0, 900.0, 900.0], 8.0), color, 24.0);
+    let tables = shadow.tables(400..401, 500..501);
+    let shown = tables.evaluate(0, 0, 2).map(|v| (v * 255.0).round() as u8);
     assert_eq!(shown, color);
+    assert_eq!(tables.planes, [0, 1, NO_PLANE, 0]);
 }
 
+/// The first weights from the middle and the last two, from `vectors.txt`.
 #[test]
-fn an_edge_on_a_whole_texel_takes_the_row_above_and_loses_its_last() {
-    let square = [[0, 0], [2560, 0], [2560, 2560], [0, 2560]];
-    let lines = (0..4).map(|i| [square[i], square[(i + 1) % 4]]).collect();
-    let square = Silhouette::new(lines, true);
-    assert!(square.spans(-2).is_empty());
-    for row in [-1, 0, 8] {
-        assert_eq!(square.spans(row), std::slice::from_ref(&(0..10)), "{row}");
-    }
-    assert!(square.spans(9).is_empty());
-}
-
-#[test]
-fn kernels_keep_a_constant_and_taps_lie_beside_their_cell() {
-    for (tile, end) in [(0, Some(5760)), (11, Some(5760)), (3, None)] {
-        let axis = Axis::new(tile, 216, end);
-        assert_eq!(axis.weights().iter().sum::<u32>(), WEIGHT_ONE);
-        for cell in [0, 1, axis.cells - 1] {
-            let taps = axis.taps(cell);
-            let weight: u32 = taps.iter().map(|(_, weight)| weight).sum();
-            assert_eq!(i64::from(weight), 8 * axis.cells);
+fn the_tent_reads_pairs_of_cells_with_rounded_taps() {
+    for (radius, first, last) in [
+        (
+            108,
+            [0.031_187_31, 0.030_192_75, 0.029_263_75, 0.028_216_95],
+            [5.984e-5, 0.001_034_45],
+        ),
+        (
+            32,
+            [0.070_110_7, 0.065_181_04, 0.060_280_21, 0.055_369_77],
+            [0.001_239_62, 0.006_140_45],
+        ),
+        (
+            12,
+            [0.173_144_88, 0.142_905_26, 0.112_925_13, 0.082_926_6],
+            [0.022_379_27, 0.052_291_3],
+        ),
+    ] {
+        let tent = Lattice::new(f64::from(radius)).tent();
+        let found = tent.weights.iter().map(|weight| weight / tent.sum);
+        let ends = found.clone().rev().take(2);
+        let expected = first.iter().chain(&last);
+        for (found, expected) in found.clone().take(4).chain(ends).zip(expected) {
+            assert!(
+                (found - expected).abs() < 2e-8,
+                "{radius}: {found} {expected}"
+            );
         }
+        assert_eq!(
+            2.0 * tent.weights.iter().sum::<f64>() - tent.weights[0],
+            tent.sum
+        );
     }
-    // The last tile of this canvas is 128 texels wide.
-    assert_eq!(Axis::new(11, 216, Some(5760)).cells, 83);
-    assert_eq!(Axis::new(0, 216, None).cells, 140);
 }
 
 #[test]
-fn a_tile_of_one_value_equals_its_blur() {
-    for part in [0_u8, 1, 13, 128, 254, 255] {
-        let weights = Axis::new(0, 216, None).weights();
-        let hard = vec![part; (weights.len() + 9) * (weights.len() + 4)];
-        let out = blurred(&hard, weights.len() + 9, &[weights.clone(), weights]);
-        assert!(out.iter().all(|value| *value == part), "{part}");
+fn equal_columns_blur_like_all_of_them() {
+    let tent = Lattice::new(6.25).tent();
+    let (rows, width) = (2 * tent.reach() + 9, 40);
+    let value = |at: usize| ((at / width) * 37 + (at % width) / 13 * 91) as u8;
+    let values: Vec<u8> = (0..rows * width).map(value).collect();
+    assert_eq!(
+        tent.blur_down(&values, width),
+        tent.blur_columns(&values, width)
+    );
+    let flat = vec![13; rows * width];
+    assert!(tent.blur_columns(&flat, width).iter().all(|v| *v == 13));
+}
+
+#[test]
+fn samples_on_an_edge_belong_to_the_shape_on_the_right_and_below() {
+    let square = [[0, 0], [2560, 0], [2560, 2560], [0, 2560]];
+    let lines: Vec<_> = (0..4).map(|i| [square[i], square[(i + 1) % 4]]).collect();
+    let square = Silhouette::outline(&lines, true);
+    // One sample per texel, at its corner.
+    let line = SampleLine {
+        first: 0,
+        step: 256,
+        parts: 1,
+    };
+    let mut scan = RowScan::new(&square, line, 1);
+    assert!(scan.spans(-1).is_empty());
+    for row in [0, 100, 2559] {
+        assert_eq!(scan.spans(row), std::slice::from_ref(&(0..10)), "{row}");
+    }
+    assert!(scan.spans(2560).is_empty());
+}
+
+#[test]
+fn booleans_combine_samples() {
+    let square = |x: i32| {
+        let corners = [[x, 0], [x + 1024, 0], [x + 1024, 1024], [x, 1024]];
+        let lines: Vec<_> = (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect();
+        Silhouette::outline(&lines, false)
+    };
+    let line = SampleLine {
+        first: 128,
+        step: 256,
+        parts: 1,
+    };
+    for (op, expected) in [
+        (BooleanOp::Union, &[(0, 6)][..]),
+        (BooleanOp::Intersect, &[(2, 4)]),
+        (BooleanOp::Subtract, &[(0, 2)]),
+        (BooleanOp::Exclude, &[(0, 2), (4, 6)]),
+    ] {
+        let parts = vec![square(0), square(512)];
+        let shape = Silhouette::Combined { op, parts };
+        let found = RowScan::new(&shape, line, 1).spans(128);
+        let found: Vec<_> = found.iter().map(|span| (span.start, span.end)).collect();
+        assert_eq!(found, expected, "{op:?}");
     }
 }

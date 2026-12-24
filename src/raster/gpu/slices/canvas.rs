@@ -13,6 +13,7 @@ use crate::raster::display_list::{
 use crate::raster::effects::{CanvasScale, RoundRectCaster, clamp_effect_sigma, tent_shadow};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
+use crate::raster::raster_shadow::has_lattice;
 use crate::raster::transform2d_to_skia;
 
 /// The canvas that one attempt draws the whole frame on: its size in texels and how the scene lies on it.
@@ -54,6 +55,8 @@ impl Canvas {
     }
 
     /// Radius of the blur that a shadow command runs, or `None` for other commands and shadows with a closed form.
+    ///
+    /// Those from the lattice run none either; that of a Boolean is planned like one because of its mask.
     pub(in crate::raster::gpu) fn raster_shadow_radius(&self, cmd: &PaintCmd) -> Option<f32> {
         let (kind, source, offset, radius, blend_mode) = match cmd {
             PaintCmd::DropShadow {
@@ -72,6 +75,12 @@ impl Canvas {
             } => (TentKind::Inner, source, offset, *radius, *blend_mode),
             _ => return None,
         };
+        let from_lattice = match cmd {
+            PaintCmd::DropShadow { spread, .. } => has_lattice(*source, radius, *spread),
+            _ => false,
+        };
+        let path_radius =
+            (!from_lattice || matches!(source, EffectSource::Boolean(_))).then_some(radius);
         let EffectSource::RoundRect {
             rect,
             radius: corner_radius,
@@ -79,7 +88,7 @@ impl Canvas {
             ..
         } = source
         else {
-            return Some(radius);
+            return path_radius;
         };
         let viewport = transform2d_to_skia(self.viewport_ts);
         let scale = CanvasScale {
@@ -94,7 +103,7 @@ impl Canvas {
         };
         let offset = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
         let tent = tent_shadow(kind, caster, scale, offset, radius, blend_mode);
-        tent.is_err().then_some(radius)
+        path_radius.filter(|_| tent.is_err())
     }
 
     /// The box of a shadow command without a closed form, and its blur.

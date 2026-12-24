@@ -9,6 +9,8 @@ use crate::ir::{
 const SIZE: [f32; 2] = [40.0, 30.0];
 const BOX: [f32; 4] = [10.0, 20.0, 40.0, 30.0];
 const SPREAD: f32 = 3.0;
+/// Below the radii that the lattice draws, so that every shadow without a closed form is reported.
+const SMALL_BLUR: f32 = 3.0;
 const GAUSSIAN: &str = "BlurKernelApproximation";
 
 fn effect(kind: EffectKind) -> Effect {
@@ -43,7 +45,10 @@ fn inner_shadow(radius: f32, spread: f32) -> Effect {
 fn shadowed(kind: NodeKind, children: &[&str]) -> NodeRecord {
     let mut root = node("root", kind, BOX, children);
     root.fills = vec![solid(0.25)];
-    root.effects = vec![drop_shadow(4.0, SPREAD), inner_shadow(4.0, SPREAD)];
+    root.effects = vec![
+        drop_shadow(SMALL_BLUR, SPREAD),
+        inner_shadow(SMALL_BLUR, SPREAD),
+    ];
     root
 }
 
@@ -377,7 +382,10 @@ fn unblurred_and_blended_shadows_keep_their_path() {
     assert!(sources(&list).iter().all(is_path));
     assert_eq!(gaussians(&list), 0);
 
-    root.effects = vec![drop_shadow(4.0, SPREAD), inner_shadow(4.0, SPREAD)];
+    root.effects = vec![
+        drop_shadow(SMALL_BLUR, SPREAD),
+        inner_shadow(SMALL_BLUR, SPREAD),
+    ];
     for effect in &mut root.effects {
         effect.blend_mode = BlendMode::Multiply;
     }
@@ -390,12 +398,12 @@ fn the_radius_is_limited_before_the_spread() {
     pill.fills = vec![solid(0.5)];
     pill.corner_radii = CornerRadii::uniform(999.0);
     pill.effects = vec![
-        drop_shadow(4.0, 0.0),
-        drop_shadow(4.0, 2.0),
-        drop_shadow(4.0, -3.0),
-        inner_shadow(4.0, 2.0),
-        inner_shadow(4.0, -3.0),
-        inner_shadow(4.0, 14.0),
+        drop_shadow(SMALL_BLUR, 0.0),
+        drop_shadow(SMALL_BLUR, 2.0),
+        drop_shadow(SMALL_BLUR, -3.0),
+        inner_shadow(SMALL_BLUR, 2.0),
+        inner_shadow(SMALL_BLUR, -3.0),
+        inner_shadow(SMALL_BLUR, 14.0),
     ];
     let forms = forms(&record(vec![pill]));
     let radii: Vec<f32> = forms.iter().flatten().map(|(_, radius)| *radius).collect();
@@ -406,10 +414,10 @@ fn the_radius_is_limited_before_the_spread() {
 fn a_rect_that_its_spread_uses_up_stays_without_area() {
     let mut root = shadowed(NodeKind::Rectangle, &[]);
     root.effects = vec![
-        drop_shadow(4.0, -15.0),
-        drop_shadow(4.0, -50.0),
-        inner_shadow(4.0, 16.0),
-        inner_shadow(4.0, f32::NAN),
+        drop_shadow(SMALL_BLUR, -15.0),
+        drop_shadow(SMALL_BLUR, -50.0),
+        inner_shadow(SMALL_BLUR, 16.0),
+        inner_shadow(SMALL_BLUR, f32::NAN),
     ];
     let list = record(vec![root]);
     let rects: Vec<[f32; 4]> = forms(&list)
@@ -542,8 +550,8 @@ fn a_fill_that_blends_with_nothing_below_still_takes_the_closed_form() {
 fn every_gaussian_is_reported_once_per_effect() {
     let mut root = shadowed(NodeKind::Ellipse, &[]);
     root.effects = vec![
-        drop_shadow(4.0, 0.0),
-        drop_shadow(4.0, 0.0),
+        drop_shadow(SMALL_BLUR, 0.0),
+        drop_shadow(SMALL_BLUR, 0.0),
         drop_shadow(0.0, 0.0),
         effect(EffectKind::BackgroundBlur { radius: 5.0 }),
         effect(EffectKind::BackgroundBlur { radius: 0.0 }),
@@ -551,7 +559,7 @@ fn every_gaussian_is_reported_once_per_effect() {
     ];
     root.effects.push(Effect {
         visible: false,
-        ..inner_shadow(4.0, 0.0)
+        ..inner_shadow(SMALL_BLUR, 0.0)
     });
     assert_eq!(gaussians(&record(vec![root])), 4);
 
@@ -683,4 +691,24 @@ fn an_overflowing_child_joins_the_silhouette() {
         list.booleans.as_slice(),
         [BooleanExpr::Combine { op: BooleanOp::Union, children }] if children.len() == 2
     ));
+}
+
+#[test]
+fn a_drop_shadow_from_the_lattice_is_not_reported() {
+    let reported = |kind, blur, spread| {
+        let mut root = shadowed(kind, &[]);
+        root.vector = Some(VectorData {
+            path_commands: vec!["M0 0L40 0L20 30Z".to_owned()],
+            ..VectorData::default()
+        });
+        root.effects = vec![drop_shadow(blur, spread)];
+        let list = record(vec![root]);
+        assert_eq!(forms(&list), [None]);
+        gaussians(&list)
+    };
+    assert_eq!(reported(NodeKind::Vector, 4.0, 0.0), 0);
+    assert_eq!(reported(NodeKind::Ellipse, 4.0, SPREAD), 0);
+    assert_eq!(reported(NodeKind::Vector, 3.9, 0.0), 1);
+    // Coverage that grows by a square is no outline that could be sampled.
+    assert_eq!(reported(NodeKind::Vector, 4.0, SPREAD), 1);
 }

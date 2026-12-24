@@ -8,6 +8,7 @@ use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedP
 use crate::raster::effects::tent_reach_px;
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::paint::crop_to_rows;
+use crate::raster::raster_shadow::lattice_reach_px;
 
 use super::compositing::blur_pad_px;
 use super::replay::malformed;
@@ -142,6 +143,7 @@ impl CpuTinySkiaBackend<'_> {
                 };
                 let px = |v: f32| (f64::from(v) * f64::from(self.eff_scale)).abs().ceil();
                 let blur = blur_pad_px(*radius, self.eff_scale) as f64;
+                let blur = blur.max(lattice_reach_px(*source, *radius, *spread, self.eff_scale));
                 let grow = blur + px(offset[1]) + px(*spread) + AA_MARGIN_PX;
                 let mut missed = path_missed(*path, transform, grow);
                 if let (PaintCmd::DropShadow { .. }, EffectSource::RoundRect { rect, .. }) =

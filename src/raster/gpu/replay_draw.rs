@@ -857,6 +857,18 @@ pub fn rasterize_source_alpha_mask(
     }
 }
 
+/// The unclipped samples of a Boolean, right at least in `region`, and the pixel they start at; `None` when it covers none there.
+pub(in crate::raster::gpu) fn boolean_samples(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    id: BooleanId,
+    region: Region,
+) -> DesignResult<Option<(wgpu::TextureView, [i32; 2])>> {
+    let coverage = boolean_coverage(session, draw, dl, id, PixelRect::of(region))?;
+    Ok(coverage.map(|found| (view(&found.mask), found.area.min)))
+}
+
 /// Pixels of `region` that [`rasterize_source_alpha_mask`] fills with 255 for `source` moved by `offset`, as far as is cheap to know.
 pub fn source_opaque_core(
     session: &mut GpuReplaySession<'_>,

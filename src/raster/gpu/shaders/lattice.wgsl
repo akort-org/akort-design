@@ -1,11 +1,15 @@
-// Shadows of large layers: reads the blurred cells of raster/exact/lattice.rs with the steps of `LatticeTables::evaluate`.
+// Drop shadows without a closed form: reads the blurred cells of raster/exact/lattice.rs with the steps of `LatticeTables::evaluate`.
 
 struct LatticeUniform {
     origin: vec2<i32>, // root texel of the frame's first pixel
     first: vec2<i32>,  // root texel of the first column and the first row in `steps`
+    own_corner: vec2<i32>, // frame pixel of the first texel of `own`
     columns: u32,
-    stride: u32,     // cells per row of `cells`
-    blend_mode: u32, // `pack.rs::blend_mode_id`
+    stride: u32,       // cells per row of `cells`
+    planes: vec4<u32>, // of each channel, or NO_PLANE
+    height: u32,       // rows per plane
+    blend_mode: u32,   // `pack.rs::blend_mode_id`
+    has_own: u32,
 }
 
 // Byte layout frozen by `upload_tables` in replay_effects/lattice.rs.
@@ -18,11 +22,13 @@ struct LatticeStep {
 @group(0) @binding(0) var<uniform> u: LatticeUniform;
 // Every column, then every row.
 @group(0) @binding(1) var<storage, read> steps: array<LatticeStep>;
-// Premultiplied bytes, red lowest.
+// One byte per pass, the first one lowest.
 @group(0) @binding(2) var<storage, read> cells: array<u32>;
 // A snapshot of the target.
 @group(0) @binding(3) var backdrop: texture_multisampled_2d<f32>;
 @group(0) @binding(4) var noise_tile: texture_2d<u32>;
+// The node itself, 0 or 1 in each sample.
+@group(0) @binding(5) var own: texture_multisampled_2d<f32>;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -34,19 +40,47 @@ const SHARE_ONE: u32 = 4096u;
 // One over 255 bytes of 65,536 parts; `LatticeTables::evaluate` has the same digits.
 const PART_TO_UNIT: f32 = 5.98383920e-8;
 
-fn cell(down: u32, across: u32) -> vec4<u32> {
-    let bytes = cells[down * u.stride + across];
-    return (vec4<u32>(bytes) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u);
+const NO_PLANE: u32 = 0xffffffffu;
+
+fn plane_at(plane: u32, x: LatticeStep, y: LatticeStep, s: u32) -> u32 {
+    if plane == NO_PLANE {
+        return 0u;
+    }
+    let first = plane * u.height;
+    let rows = (vec2<u32>(first) + vec2<u32>(y.low, y.high)) * u.stride;
+    let read = vec4<u32>(
+        cells[rows.x + x.low],
+        cells[rows.x + x.high],
+        cells[rows.y + x.low],
+        cells[rows.y + x.high],
+    );
+    let cell = (read >> vec4<u32>(8u * s)) & vec4<u32>(255u);
+    let top = cell.x * (SHARE_ONE - x.share) + cell.y * x.share;
+    let bottom = cell.z * (SHARE_ONE - x.share) + cell.w * x.share;
+    return top * (SHARE_ONE - y.share) + bottom * y.share;
 }
 
-fn evaluate(texel: vec2<i32>) -> vec4<f32> {
+fn evaluate(texel: vec2<i32>, s: u32) -> vec4<f32> {
     let at = vec2<u32>(texel - u.first);
     let x = steps[at.x];
     let y = steps[u.columns + at.y];
-    let top = cell(y.low, x.low) * (SHARE_ONE - x.share) + cell(y.low, x.high) * x.share;
-    let bottom = cell(y.high, x.low) * (SHARE_ONE - x.share) + cell(y.high, x.high) * x.share;
-    let sum = top * (SHARE_ONE - y.share) + bottom * y.share;
+    // Most shadows are black, and their colours share a plane at the least.
+    let a = plane_at(u.planes.a, x, y, s);
+    var sum = vec4<u32>(0u, 0u, 0u, a);
+    for (var channel = 0u; channel < 3u; channel++) {
+        if u.planes[channel] == u.planes.a {
+            sum[channel] = a;
+        } else {
+            sum[channel] = plane_at(u.planes[channel], x, y, s);
+        }
+    }
     return unfused(vec4<f32>(sum >> vec4<u32>(8u)) * PART_TO_UNIT);
+}
+
+fn is_in_own(pixel: vec2<i32>, s: u32) -> bool {
+    let at = pixel - u.own_corner;
+    let inside = all(at >= vec2<i32>(0)) && all(at < vec2<i32>(textureDimensions(own)));
+    return u.has_own != 0u && inside && textureLoad(own, at, s).r >= 0.5;
 }
 
 @fragment
@@ -55,8 +89,8 @@ fn fs_lattice(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(floor(pos.xy)) + u.origin;
-    let color = evaluate(texel);
-    if color.a <= 0.0 {
+    let color = evaluate(texel, s);
+    if color.a <= 0.0 || is_in_own(vec2<i32>(pos.xy), s) {
         discard;
     }
     let source = dithered(color, noise_at(noise_tile, texel));

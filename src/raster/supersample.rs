@@ -212,7 +212,6 @@ impl<'a> Rasterizer<'a> {
                         Transform::from_scale(eff_scale, eff_scale).pre_translate(-crop_x, -crop_y);
                     let band_cull_pad_px = if multi_band { (pad as f32) * 2.0 } else { 0.0 };
 
-                    cpu_backend.canvas_size = Some([ss_w, px_h * 2]);
                     let mut y0: u32 = 0;
                     let mut pass_limit_err: Option<(&'static str, u64, u64)> = None;
                     while y0 < px_h {
@@ -310,7 +309,6 @@ impl<'a> Rasterizer<'a> {
         }
 
         if use_1x {
-            cpu_backend.canvas_size = None;
             if background.is_some() {
                 fill_background(&mut canvas, background);
             }

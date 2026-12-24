@@ -61,6 +61,19 @@ fn plain() -> PaintCmd {
     layer(BlendMode::Normal, None, Vec::new())
 }
 
+/// Without a spread, so that its blur comes from the lattice.
+fn lattice_shadow(source: EffectSource) -> PaintCmd {
+    PaintCmd::DropShadow {
+        source,
+        color: ColorRgba::new(0.1, 0.2, 0.3, 0.5),
+        offset: [3.0, 4.0],
+        radius: 6.0,
+        spread: 0.0,
+        show_behind_node: false,
+        blend_mode: BlendMode::Multiply,
+    }
+}
+
 fn shadow(source: EffectSource, is_inner: bool) -> PaintCmd {
     let (color, blend_mode) = (ColorRgba::new(0.0, 0.0, 0.0, 0.5), BlendMode::Multiply);
     if is_inner {
@@ -146,6 +159,11 @@ fn scenes() -> Vec<(&'static str, Vec<PaintCmd>)> {
     vec![
         ("fills", vec![blends(), blends()]),
         ("drop shadow", vec![blends(), shadow(OUTLINE, false)]),
+        ("lattice", vec![blends(), lattice_shadow(OUTLINE)]),
+        (
+            "lattice of a Boolean",
+            vec![blends(), lattice_shadow(EffectSource::Boolean(BOOLEAN))],
+        ),
         ("inner shadow", vec![blends(), shadow(OUTLINE, true)]),
         (
             "shadow of a Boolean",

@@ -9,6 +9,7 @@ use crate::raster::cpu::CpuReplayParams;
 use crate::raster::display_list::{
     DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, ResolvedPaint,
 };
+use crate::raster::exact::over;
 use crate::raster::exact::tent::TentCaster;
 use crate::raster::geometry::build_rounded_rect_path;
 use crate::traits::AssetLookup;

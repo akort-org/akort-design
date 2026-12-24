@@ -4,12 +4,13 @@ use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::{CornerRadii, EffectKind, NodeKind, NodeRecord, Transform2D};
+use crate::raster::raster_shadow::has_lattice;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{EffectSource, PaintCmd, PathData, PathFillRule, PathId};
-use super::closed_form::{Content, ShadowShape, closed_form_rect};
+use super::closed_form::{Content, ShadowShape, ShadowSide, closed_form_rect};
 use super::{NodeFrame, ShapePath};
 
 /// A longer spread grows coverage by a square; its corners lie far outside of any canvas.
@@ -251,7 +252,8 @@ pub(super) fn settle_shadows(
         let spread = painted_spread(node, shadow.spread);
         let new = spread_source(ctx, node, source, size, shadow.side.outset(spread))?;
         ctx.builder.set_shadow_source(command, new)?;
-        if shadow.is_blurred() {
+        let is_exact = shadow.side == ShadowSide::Drop && has_lattice(new, shadow.radius, spread);
+        if shadow.is_blurred() && !is_exact {
             report_gaussian(ctx, node, effect)?;
         }
     }

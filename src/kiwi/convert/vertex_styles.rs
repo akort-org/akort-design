@@ -1,7 +1,7 @@
 //! `vectorData.styleOverrideTable`: what single vertices of a vector have instead of the values of their node.
 
 use crate::error::DesignResult;
-use crate::ir::{ImportDiagnostics, NodeId, StrokeCap, StrokeJoin, VertexStyle};
+use crate::ir::{ImportDiagnostics, NodeId, StrokeCap, StrokeJoin, VectorData, VertexStyle};
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -236,10 +236,42 @@ impl Network {
     }
 }
 
+/// The vertices of the nodeChange `nc` when an instance gives it `size`, as they matter for its stroke.
+pub(crate) fn vertices_at_size(
+    nc: &KiwiValue,
+    blob: &[u8],
+    size: [f32; 2],
+    id: &NodeId,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<VectorData> {
+    let mut retained = budget.try_reserve(0)?;
+    // The import has reported what a network with branches cannot say.
+    let mut diagnostics = ImportDiagnostics::default();
+    let found = of_node(
+        nc,
+        blob,
+        Some(size),
+        false,
+        id,
+        budget,
+        &mut retained,
+        &mut diagnostics,
+    )?;
+    Ok(VectorData {
+        outline: found.outline,
+        vertex_styles: found.styles,
+        ..VectorData::default()
+    })
+}
+
 /// [`from_wire`] of the nodeChange `nc`, whose network is `blob`; `needs_line` if no other path says the line.
+///
+/// `at_size` replaces the size of the node itself.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn of_node(
     nc: &KiwiValue,
     blob: &[u8],
+    at_size: Option<[f32; 2]>,
     needs_line: bool,
     id: &NodeId,
     budget: &RequestMemoryBudget,
@@ -256,7 +288,10 @@ pub(super) fn of_node(
         let is_usable = own > 0.0 && normal > 0.0 && ratio.is_finite();
         if is_usable { ratio } else { 1.0 }
     };
-    let scale = size(nc.field("size"))
+    let own_size = at_size
+        .map(|[w, h]| (w, h))
+        .or_else(|| size(nc.field("size")));
+    let scale = own_size
         .zip(size(data.field("normalizedSize")))
         .map(|((w, h), (nx, ny))| [ratio(w, nx), ratio(h, ny)]);
     let name = |field: &str| nc.field(field).and_then(KiwiValue::as_str);
@@ -460,7 +495,16 @@ mod tests {
         let mut retained = budget.try_reserve(0).unwrap();
         let mut found = ImportDiagnostics::default();
         let id = NodeId::new("v");
-        let read = of_node(&nc, &blob, true, &id, &budget, &mut retained, &mut found);
+        let read = of_node(
+            &nc,
+            &blob,
+            None,
+            true,
+            &id,
+            &budget,
+            &mut retained,
+            &mut found,
+        );
         read.unwrap().outline
     }
 

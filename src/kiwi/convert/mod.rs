@@ -60,6 +60,7 @@ pub(crate) use raw_match::{
 pub(crate) use render_only::{RenderOnlyDocument, import_fig_for_render};
 pub(crate) use text::font_style_name;
 pub use utf::{utf8_offset_to_utf16, utf16_offset_to_utf8};
+pub(crate) use vertex_styles::vertices_at_size;
 pub use zip_pack::CompiledFigStream;
 
 const AKORT_PLUGIN_ID: &str = "akort.design";

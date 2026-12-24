@@ -10,7 +10,7 @@ use crate::ir::{
 use crate::raster::display_list::PathFillRule;
 use crate::raster::display_list::record_strokes::{all_subpaths_closed, per_side_stroke};
 use crate::raster::geometry::{
-    is_thin_shape, path_to_svg_d, scale_vector_path_for_node, thin_shape_stroke,
+    is_thin_shape, path_to_svg_d, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
     CapShape, build_arrow_caps_path_budgeted, dashes_of, line_between_heads,
@@ -436,8 +436,8 @@ impl<'a> SvgExportContext<'a> {
             if let Some(data) = mixed {
                 let is_closed = cached_path.as_ref().is_some_and(all_subpaths_closed);
                 let wide = straddling(stroke, is_closed);
-                let area = stroke_with_vertex_styles(node, data, &wide, self.budget)?;
-                let area = area.and_then(|area| scale_vector_path_for_node(node, area, w, h));
+                let resize = vector_scale_transform(node, w, h);
+                let area = stroke_with_vertex_styles(node, data, &wide, resize, self.budget)?;
                 attrs.remove("stroke");
                 attrs.insert("fill", paint_val.clone());
                 if let Some(opacity) = attrs.remove("stroke-opacity") {

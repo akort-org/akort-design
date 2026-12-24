@@ -10,6 +10,7 @@ use crate::ir::{CornerRadii, EllipseArc, NodeKind, NodeRecord, Stroke, StrokeAli
 use super::corner_radii::{MIN_RADIUS, RoundedBox, clamp_corner_radii, radii_arr};
 use super::polygons::{build_polygon_path, build_star_path};
 use super::svg_export;
+use super::vector_outline::resized_outline;
 
 /// Inner radius ratio from which an ellipse arc counts as a bare outline.
 const THIN_ARC_INNER_RADIUS: f32 = 1.0 - 1e-3;
@@ -83,7 +84,14 @@ pub(super) fn build_node_path_checked(
             };
             let (path, truncated) = build_vector_path_inner(&v.path_commands);
             Ok((
-                path.and_then(|p| scale_vector_path_for_node(node, p, w, h)),
+                match vector_scale_transform(node, w, h) {
+                    // Where the radius cannot be rounded anew, `resized_radius_problem` says why.
+                    Some(resize) => match resized_outline(node, resize) {
+                        Ok(Some(round)) => Some(round),
+                        Ok(None) | Err(_) => path.and_then(|p| p.transform(resize)),
+                    },
+                    None => path,
+                },
                 truncated,
             ))
         }
@@ -91,6 +99,15 @@ pub(super) fn build_node_path_checked(
             Ok((None, false))
         }
     }
+}
+
+/// Why the round corners of a stretched vector are stretched too, `None` where they keep their radius.
+pub(crate) fn resized_radius_problem(node: &NodeRecord, w: f32, h: f32) -> Option<String> {
+    let resize = vector_scale_transform(node, w, h)?;
+    let error = resized_outline(node, resize).err()?;
+    Some(format!(
+        "the round corners of this resized vector are stretched: {error}"
+    ))
 }
 
 pub(crate) fn vector_scale_transform(node: &NodeRecord, w: f32, h: f32) -> Option<Transform> {

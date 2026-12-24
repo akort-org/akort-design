@@ -1,4 +1,4 @@
-use tiny_skia::{PathBuilder, Rect};
+use tiny_skia::{PathBuilder, Rect, Transform};
 
 use super::*;
 use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};

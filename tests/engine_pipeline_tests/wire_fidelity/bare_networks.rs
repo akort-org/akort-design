@@ -80,3 +80,48 @@ fn a_network_alone_draws_the_same_stroke() {
         assert!(far <= Some(40), "{what}: {far:?}");
     }
 }
+
+#[test]
+fn a_stretched_vector_keeps_its_weight_caps_and_radii() {
+    let small = "M 5 5 L 45 15 L 10 30 L 45 45";
+    let large = "M 10 10 L 90 30 L 20 60 L 90 90";
+    for (what, radius, vertices) in [
+        ("plain", "", ""),
+        ("radius", "radius=8", ""),
+        ("one end", "", "vertex last cap=triangle-arrow"),
+        (
+            "all",
+            "radius=6",
+            "vertex last cap=line-arrow\n vertex 1 join=round",
+        ),
+    ] {
+        let vector = |path: &str, side: u32| {
+            format!(
+                r##"vector "v" id="v" x=0 y=0 w={side} h={side} constraints-h=scale constraints-v=scale path="{path}" winding="NONE" {radius} {{
+      stroke #000000 weight=4 align=center
+      {vertices}
+    }}"##
+            )
+        };
+        let design = |nodes: String| format!("design \"D\" version=1 {{\n{nodes}\n}}\n");
+        let board = |child: String| {
+            format!(
+                "  artboard \"Board\" id=\"board\" x=300 y=0 w=120 h=120 clip=true {{\n    {child}\n  }}"
+            )
+        };
+        let stretched = design(format!(
+            "  component \"C\" id=\"c\" w=50 h=50 {{\n    {}\n  }}\n{}",
+            vector(small, 50),
+            board("instance \"I\" id=\"i\" component=\"c\" x=0 y=0 w=100 h=100".to_owned()),
+        ));
+        let drawn = design(board(vector(large, 100)));
+        let (stretched, drawn) = (picture(&compile(&stretched)), picture(&compile(&drawn)));
+        let wrong = stretched
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(drawn.as_chunks::<4>().0);
+        let wrong = wrong.filter(|(a, b)| a[3].abs_diff(b[3]) > 40).count();
+        assert_eq!(wrong, 0, "{what}");
+    }
+}

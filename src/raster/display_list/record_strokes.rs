@@ -1,4 +1,4 @@
-use tiny_skia::{FillRule, Path, PathSegment, Transform};
+use tiny_skia::{FillRule, Path, PathSegment};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -29,9 +29,11 @@ use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 use super::record_ctx::RecordContext;
 use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
+use resized::{ResizedStroke, resized_vector_stroke};
 use rounded_ring::{SolidRing, has_distinct_per_side_weights};
 
 mod arrow_caps;
+mod resized;
 mod rounded_ring;
 mod spec;
 
@@ -205,9 +207,17 @@ fn prepare_stored_strokes(
         && let Some(ts) = vector_scale_transform(node, w, h)
         && has_visible_stroke(node, |s| s.weight > 0.0)
         && let Some(idx) = vd.network_blob_index
-        && let Some(p) = decode_resized_vector_stroke_path(ctx, node, source_id, idx, (w, h), ts)?
+        && let Some(stroke) = resized_vector_stroke(ctx, node, source_id, idx, (w, h), ts)?
     {
-        return push_vector_stroke(ctx, &p);
+        match stroke {
+            ResizedStroke::Line(line) => return push_vector_stroke(ctx, &line),
+            ResizedStroke::Area(area) => {
+                let path = ctx.push_skia_path(&area)?;
+                if let Some(prep) = baked_strokes(ctx, node, vec![(path, PathFillRule::NonZero)])? {
+                    return Ok(prep);
+                }
+            }
+        }
     }
 
     let doc = ctx.doc;
@@ -296,8 +306,8 @@ fn prepare_stored_strokes(
         let centre = ctx.build_vector_path_for_node(&vd.path_commands, node.id.as_str())?;
         let closed = centre.is_some_and(|path| all_subpaths_closed(&path));
         let stroke = straddling(stroke, closed);
-        let area = stroke_with_vertex_styles(node, vd, &stroke, &ctx.budget.clone())?;
-        let area = area.and_then(|area| scale_vector_path_for_node(node, area, w, h));
+        let resize = vector_scale_transform(node, w, h);
+        let area = stroke_with_vertex_styles(node, vd, &stroke, resize, &ctx.budget.clone())?;
         if let Some(area) = area {
             let path = ctx.push_skia_path(&area)?;
             if let Some(prep) = baked_strokes(ctx, node, vec![(path, PathFillRule::NonZero)])? {
@@ -853,55 +863,6 @@ fn resolve_wire_guid(
     source_id: Option<&NodeId>,
 ) -> Option<WireGuid> {
     wire_guid_of(preserved, node, source_id).filter(|g| preserved.has_wire_node(*g))
-}
-
-fn decode_resized_vector_stroke_path(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    source_id: &NodeId,
-    net_idx: u32,
-    (w, h): (f32, f32),
-    scale_ts: Transform,
-) -> DesignResult<Option<Path>> {
-    let id = node.id.as_str();
-    let preserved = match preserved_with_blob(ctx.doc, net_idx) {
-        Ok(p) => p,
-        Err(reason) => {
-            let msg = format!("{reason}; falling back to baked stroke paths");
-            ctx.emit_diag("ResizedVectorStrokeFallback", id, msg)?;
-            return Ok(None);
-        }
-    };
-    let _ = ctx.ensure_wire_reader()?;
-    let guid = resolve_wire_guid(preserved, node, Some(source_id));
-    let (mut sx, mut sy) = (scale_ts.sx, scale_ts.sy);
-    if let (Some(g), Some((r, s))) = (guid, ctx.wire_reader())
-        && let Some((nc, _)) =
-            r.decode_primary_node_change(s, &preserved.wire_store, g, &ctx.budget, &ctx.limits)?
-        && let Some(norm) = nc
-            .field("vectorData")
-            .and_then(|v| v.field("normalizedSize"))
-    {
-        let axis = |k, dim, cur| match norm.field(k).and_then(KiwiValue::as_f32) {
-            Some(n) if n.is_finite() && n > 0.0 && dim > 0.0 => dim / n,
-            _ => cur,
-        };
-        (sx, sy) = (axis("x", w, sx), axis("y", h, sy));
-    }
-    let net = decode_preserved_network(ctx, preserved, net_idx, (sx, sy))?;
-    let cmds = net.map(network_centerline).unwrap_or_default();
-    let (path, truncated) = build_vector_path_checked(&cmds);
-    if truncated {
-        let msg = "vector path command failed to parse and was truncated".to_owned();
-        ctx.emit_diag("InvalidVectorPathTruncated", id, msg)?;
-    }
-    if path.is_none() {
-        let msg = format!(
-            "vector network blob {net_idx} yielded no stroke path; falling back to baked stroke paths"
-        );
-        ctx.emit_diag("ResizedVectorStrokeFallback", id, msg)?;
-    }
-    Ok(path)
 }
 
 pub(super) fn is_rect_like_kind(kind: NodeKind) -> bool {

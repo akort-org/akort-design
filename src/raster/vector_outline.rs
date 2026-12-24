@@ -1,6 +1,6 @@
 //! What single vertices of a vector change: rounded corners of its outline, and caps and joins of its stroke.
 
-use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, PathStroker, Point};
+use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, PathStroker, Point, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -323,6 +323,20 @@ pub(crate) fn rounded(
     Ok(rounded)
 }
 
+/// What a stretched vector with round corners draws, whose radii stay; `None` for one that states no radius.
+pub(crate) fn resized_outline(node: &NodeRecord, resize: Transform) -> DesignResult<Option<Path>> {
+    let Some(data) = node.vector.as_ref().filter(|data| !data.outline.is_empty()) else {
+        return Ok(None);
+    };
+    let sharp = build_vector_path_checked(&data.outline).0;
+    let Some(sharp) = sharp.and_then(|path| path.transform(resize)) else {
+        return Ok(None);
+    };
+    round_corners(&sharp, |vertex| {
+        look(node_radius(node), None, data, vertex).radius
+    })
+}
+
 /// Absolute path data, in the form that imported outlines have.
 pub(crate) fn path_text(path: &Path) -> String {
     let segments = path.segments().map(|segment| match segment {
@@ -405,11 +419,14 @@ fn end_caps(
 
 /// The area that `stroke` covers around the vector, with the cap and the join of every vertex; `None` without any.
 ///
+/// `resize` moves the vertices alone: weights, caps and radii keep their size when an instance stretches a vector.
+///
 /// The parts overlap with one direction, so they fill as one shape by the non-zero rule.
 pub(crate) fn stroke_with_vertex_styles(
     node: &NodeRecord,
     data: &VectorData,
     stroke: &Stroke,
+    resize: Option<Transform>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<Path>> {
     let commands = if data.outline.is_empty() {
@@ -417,7 +434,9 @@ pub(crate) fn stroke_with_vertex_styles(
     } else {
         &data.outline
     };
-    let Some(outline) = build_vector_path_checked(commands).0 else {
+    let outline = build_vector_path_checked(commands).0;
+    let outline = outline.and_then(|path| path.transform(resize.unwrap_or_default()));
+    let Some(outline) = outline else {
         return Ok(None);
     };
     let radius = node_radius(node);

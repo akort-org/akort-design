@@ -15,6 +15,7 @@ use crate::layout::{build_local_transform2d, compose_transform2d};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::raster::geometry::{
     DecodedGlyphBlob, build_node_path_checked, build_vector_path_checked, decode_glyph_blob_path,
+    resized_radius_problem,
 };
 use crate::raster::paint::undrawn::paint_approximation;
 use crate::raster::transforms::{derive_local_origin_2d, transform2d_to_skia};
@@ -268,6 +269,9 @@ impl<'a> RecordContext<'a> {
         h: f32,
     ) -> DesignResult<Option<Path>> {
         let (path, truncated) = build_node_path_checked(node, w, h)?;
+        if let Some(problem) = resized_radius_problem(node, w, h) {
+            self.emit_diag("VectorRadiusIgnored", node.id.as_str(), problem)?;
+        }
         if truncated {
             self.emit_diag(
                 "InvalidVectorPathTruncated",

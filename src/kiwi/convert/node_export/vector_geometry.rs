@@ -115,7 +115,8 @@ pub(super) fn export_node_vector_geometry(
         let paths = parse_paths(&vd.path_commands)?;
         let closed = all_closed(&paths);
         let outlines = if mixes_caps_or_joins(vd, stroke) {
-            let area = stroke_with_vertex_styles(node, vd, &straddling(stroke, closed), budget)?;
+            let area =
+                stroke_with_vertex_styles(node, vd, &straddling(stroke, closed), None, budget)?;
             let entry = |area: Path| -> DesignResult<KiwiValue> {
                 let mut commands = Vec::new();
                 push_path_segments(&mut commands, &area);
@@ -220,6 +221,7 @@ fn states_the_same_vertices(
     let found = vertex_styles::of_node(
         raw,
         &blob,
+        None,
         vd.lacks_its_line(),
         &node.id,
         budget,

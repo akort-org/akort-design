@@ -635,6 +635,7 @@ pub(super) fn project_node_record_from_nc(
             vertices = vertex_styles::of_node(
                 nc,
                 &blob,
+                None,
                 needs_line,
                 &node_id,
                 budget,

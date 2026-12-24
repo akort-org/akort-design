@@ -111,7 +111,7 @@ fn a_radius_that_cannot_be_drawn_is_an_error() {
 fn covered(node: &NodeRecord, stroke: &Stroke) -> Mask {
     let budget = RequestMemoryBudget::new(MIB);
     let data = node.vector.as_ref().unwrap();
-    let area = stroke_with_vertex_styles(node, data, stroke, &budget).unwrap();
+    let area = stroke_with_vertex_styles(node, data, stroke, None, &budget).unwrap();
     let mut mask = Mask::new(120, 80).unwrap();
     mask.fill_path(
         &area.unwrap(),

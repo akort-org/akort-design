@@ -126,6 +126,11 @@ impl DisplayList {
 }
 
 impl DisplayListBuilder {
+    /// Like [`DisplayList::rounded_rect`].
+    pub(super) fn rounded_rect(&self, path: PathId) -> Option<RoundedOutline> {
+        find(&self.rounded_rects, path)
+    }
+
     /// Records `path`, which is `rounded` with cubic corners or the fill inset within it.
     pub fn push_rounded_path(
         &mut self,

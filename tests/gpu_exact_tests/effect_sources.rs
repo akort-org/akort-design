@@ -70,16 +70,12 @@ pub fn outline([x0, y0, x1, y1]: [f32; 4], radius: f32) -> Path {
     path.finish().unwrap()
 }
 
-/// A slight turn about the middle of the canvas.
-fn tilted() -> Transform2D {
-    let (sin, cos) = 0.2_f32.sin_cos();
+/// A slight skew about the middle of the canvas.
+fn skewed() -> Transform2D {
     Transform2D {
-        m00: cos,
-        m01: -sin,
-        m02: 28.0 - 28.0 * cos + 24.0 * sin,
-        m10: sin,
-        m11: cos,
-        m12: 24.0 - 28.0 * sin - 24.0 * cos,
+        m01: -0.2,
+        m02: 0.2 * 24.0,
+        ..Transform2D::identity()
     }
 }
 
@@ -138,7 +134,7 @@ fn a_round_rect_without_a_closed_form_casts_the_shadows_of_its_path() {
         for (radius, transform) in
             RADII
                 .into_iter()
-                .zip([Transform2D::identity(), tilted(), Transform2D::identity()])
+                .zip([Transform2D::identity(), skewed(), Transform2D::identity()])
         {
             let as_path = |path| EffectSource::Path {
                 path,
@@ -154,8 +150,8 @@ fn a_round_rect_without_a_closed_form_casts_the_shadows_of_its_path() {
             };
             let empty = gpu.premultiplied(&scene(radius, &[], as_path), view);
             for shadow in &shadows {
-                let is_turned = transform != Transform2D::identity();
-                if shadow.radius > 0.0 && !is_turned {
+                let is_skewed = transform != Transform2D::identity();
+                if shadow.radius > 0.0 && !is_skewed {
                     continue;
                 }
                 let what = format!("radius {radius}, {shadow:?}");

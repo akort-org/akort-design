@@ -91,8 +91,7 @@ impl TentEffect {
     ) -> Result<Self, &'static str> {
         let offset = spec.offset.map(|v| fractional_effect_offset(v, eff_scale));
         let scale = frame.scale(view, eff_scale);
-        let (shadow, [x0, y0, x1, y1]) =
-            tent_shadow(kind, caster, scale, offset, spec.radius, spec.blend_mode)?;
+        let (shadow, [x0, y0, x1, y1]) = tent_shadow(kind, caster, scale, offset, spec.radius)?;
         let [left, top] = frame.origin.map(|texel| texel as f64);
         Ok(Self {
             shadow,
@@ -250,6 +249,7 @@ fn blend_tent(
             let mean = strengths.iter().sum::<f32>() / PASS_COUNT as f32 * part(seen);
             let [pr, pg, pb, pa] = pixels[to];
             if is_inner
+                && spec.blend_mode == BlendMode::Normal
                 && let Some(px) = PremultipliedColorU8::from_rgba(pr, pg, pb, pa)
                 && let Some(shaded) = shade_lone_edge(px, covered, shade, mean * a)
             {
@@ -259,7 +259,7 @@ fn blend_tent(
             let offset = noise.at(column as u32, row as u32);
             let cover = part(seen) * part(shown);
             let sources = strengths.map(|strength| source(color, strength, offset, cover));
-            pixels[to] = blend_samples(BlendMode::Normal, sources, pixels[to]);
+            pixels[to] = blend_samples(spec.blend_mode, sources, pixels[to]);
         }
     }
 }

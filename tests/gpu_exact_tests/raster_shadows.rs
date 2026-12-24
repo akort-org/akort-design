@@ -6,6 +6,7 @@ use akort_design::raster::display_list::{
 };
 use akort_design::raster::exact::lattice::{LatticeShadow, Silhouette};
 use akort_design::raster::exact::noise::NoiseTile;
+use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
 use akort_design::raster::exact::{dithered, over, store};
 use akort_design::raster::gpu::ForcedSlices;
 
@@ -166,5 +167,82 @@ fn a_raster_shadow_shows_the_cells_of_the_rust_rule_in_every_slice() {
             assert!(found.iter().all(|d| d.code == "GpuTestSlices"), "{found:?}");
             assert_exact(&format!("{case:?} in {grid:?}"), VIEW, &sliced, expected);
         }
+    }
+}
+
+/// The closed form of a turned card; the noise, the store and the shader's formula are checked together.
+#[test]
+fn a_turned_card_has_the_shadow_of_the_rust_formula() {
+    let Some(mut gpu) = Gpu::open("a_turned_card") else {
+        return;
+    };
+    let (sin, cos) = 0.35_f64.sin_cos();
+    let transform = Transform2D {
+        m00: cos as f32,
+        m01: -sin as f32,
+        m02: 130.0,
+        m10: sin as f32,
+        m11: cos as f32,
+        m12: 60.0,
+    };
+    for (radius, blur) in [(0.0, 16.0), (9.0, 5.0)] {
+        let (rect, [r, g, b, a]) = ([0.0, 0.0, 100.0, 70.0], INK);
+        let dl = list(|builder| {
+            let page = rect_path(builder, [0.0, 0.0, 300.0, 280.0]);
+            builder.push_cmd(fill(page, PAPER)).unwrap();
+            let path = rect_path(builder, rect);
+            let source = EffectSource::RoundRect {
+                path,
+                rect,
+                radius,
+                fill_rule: PathFillRule::NonZero,
+                transform,
+            };
+            let shadow = PaintCmd::DropShadow {
+                source,
+                color: ColorRgba::new(r, g, b, a),
+                offset: OFFSET,
+                radius: blur,
+                spread: 0.0,
+                show_behind_node: true,
+                blend_mode: BlendMode::Normal,
+            };
+            builder.push_cmd(shadow).unwrap();
+        });
+        let ts = [transform.m00, transform.m01, transform.m10, transform.m11].map(f64::from);
+        let middle = [
+            130.0 + ts[0] * 50.0 + ts[1] * 35.0 + 6.0,
+            60.0 + ts[2] * 50.0 + ts[3] * 35.0 - 9.0,
+        ]
+        .map(|v| v * 2.0);
+        let caster = TentCaster {
+            x: [middle[0] - 100.0, middle[0] + 100.0],
+            y: [middle[1] - 70.0, middle[1] + 70.0],
+            corner_radius: f64::from(radius) * 2.0,
+        };
+        let tent = TentShadow::new(TentKind::Drop, caster, 0.0, f64::from(blur) * 2.0).unwrap();
+        let size = VIEW.size.map(|side| side as i32 * 2);
+        let tables = tent.turned([cos, sin]).tables(0..size[0], 0..size[1]);
+        let noise = NoiseTile::get().unwrap();
+        let expected = four_passes(VIEW, |at| {
+            let ([x, y], pass) = texel_and_pass(VIEW, at);
+            let strength = tables.evaluate(x, y, pass);
+            if strength <= 0.0 {
+                return PAPER;
+            }
+            let color = [r * a, g * a, b * a, a].map(|channel| channel * strength);
+            over(
+                dithered(color, noise.at(x as u32, y as u32)).map(store),
+                PAPER,
+            )
+        });
+        let found = gpu.premultiplied(&dl, VIEW);
+        // Square roots and quotients may end in another bit, which moves a byte at a tie of the store.
+        let pairs = found.iter().zip(&expected);
+        let wrong: Vec<_> = pairs.filter(|(a, b)| a != b).collect();
+        assert!(wrong.len() <= found.len() / 1000, "{} wrong", wrong.len());
+        let near = |a: &[u8; 4], b: &[u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
+        assert!(wrong.iter().all(|(a, b)| near(a, b)));
+        assert!(expected.iter().any(|pixel| *pixel != PAPER));
     }
 }

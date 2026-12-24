@@ -554,3 +554,34 @@ fn full_coverage_keeps_a_full_alpha_under_the_dither() {
     }
     assert!(inside > 10_000, "{inside}");
 }
+
+#[test]
+fn a_turned_shape_has_the_shadow_of_the_upright_one_in_its_own_axes() {
+    for (corner_radius, blur) in [(0.0, 9.0), (6.0, 14.0), (11.0, 3.0)] {
+        let caster = TentCaster {
+            x: [20.0, 60.0],
+            y: [30.0, 52.0],
+            corner_radius,
+        };
+        let upright = TentShadow::new(TentKind::Drop, caster, 0.0, blur).unwrap();
+        let (sin, cos) = 0.7_f64.sin_cos();
+        let turned = upright.turned([cos, sin]);
+        for (x, y) in [(40.0, 41.0), (21.5, 30.0), (63.0, 55.5), (15.0, 40.0)] {
+            let (dx, dy) = (x - 40.0, y - 41.0);
+            let at = [40.0 + dx * cos - dy * sin, 41.0 + dx * sin + dy * cos];
+            let expected = upright.strength_at(x, y);
+            assert!((turned.strength_at(at[0], at[1]) - expected).abs() < 1e-12);
+        }
+        let tables = turned.tables(5..80, 10..75);
+        for (column, row) in [(5, 10), (30, 30), (44, 40), (60, 70), (79, 74), (20, 47)] {
+            for pass in 0..PASS_COUNT {
+                let found = f64::from(tables.evaluate(column, row, pass));
+                let expected = turned.reference(column, row, pass);
+                assert!(
+                    (found - expected).abs() < 1e-5,
+                    "{column}, {row}: {found} {expected}"
+                );
+            }
+        }
+    }
+}

@@ -142,7 +142,7 @@ pub(super) fn is_frame(node: &NodeRecord) -> bool {
     )
 }
 
-fn is_container(node: &NodeRecord) -> bool {
+pub(super) fn is_container(node: &NodeRecord) -> bool {
     is_frame(node) || node.kind == NodeKind::Group
 }
 
@@ -294,6 +294,34 @@ pub(super) fn report_gaussian(
         effect + 1
     );
     ctx.emit_diag("BlurKernelApproximation", node.id.as_str(), message)
+}
+
+/// Names the one shape that casts each of the drop shadows of a node without a fill, which never spread.
+pub(super) fn settle_lone_shadows(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    lone: EffectSource,
+    shadows: &[RecordedShadow],
+) -> DesignResult<()> {
+    for &RecordedShadow { command, effect } in shadows {
+        let shadow = node.effects.get(effect).and_then(ShadowShape::of);
+        let is_blurred = shadow.is_some_and(|shadow| shadow.is_blurred());
+        let source = match lone {
+            EffectSource::RoundRect {
+                path,
+                fill_rule,
+                transform,
+                ..
+            } if !is_blurred => EffectSource::Path {
+                path,
+                fill_rule,
+                transform,
+            },
+            lone => lone,
+        };
+        ctx.builder.set_shadow_source(command, source)?;
+    }
+    Ok(())
 }
 
 /// Names what casts each of `shadows`, once `source` and `content` are known.

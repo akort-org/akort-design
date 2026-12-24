@@ -1,18 +1,13 @@
 //! Where the boxes of a node's children lie, which decides how Figma casts its shadows.
 
-use crate::ir::{NodeId, NodeKind, OccurrenceId, PaintKind, Transform2D};
+use crate::ir::{NodeId, OccurrenceId, Transform2D};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::raster::resolve_occurrence_box;
 
 use super::super::record_ctx::RecordContext;
-use super::super::record_fills::is_visible_paint;
 use super::super::record_silhouette::to_scene;
-use super::super::{PathData, PathId, PathVerb};
+use super::super::{PathData, PathVerb};
 use super::NodeFrame;
-use super::closed_form::visible_strokes;
-
-/// Units by which boxes that ought to coincide may differ.
-const BOX_SLACK: f32 = 1e-2;
 
 fn scene_box(ts: &Transform2D, w: f32, h: f32) -> [f32; 4] {
     let corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
@@ -70,53 +65,17 @@ pub(super) fn least_gap(
     )
 }
 
-/// Whether all that the node shows is one opaque rectangle that fills its box.
-pub(super) fn is_filled_by_one_rect(
-    ctx: &RecordContext<'_>,
-    occ: &ResolvedOccurrence<'_>,
-    frame: NodeFrame,
-) -> bool {
-    let mut children = shown_children(ctx, occ);
-    let (Some(child), None) = (children.next(), children.next()) else {
-        return false;
-    };
-    let node = child.node.as_ref();
-    let is_opaque =
-        |kind: &PaintKind| matches!(kind, PaintKind::Solid { color, .. } if color.a >= 1.0);
-    let mut fills = node.fills.iter().filter(|fill| is_visible_paint(fill));
-    // The recorder checks that a vector is a rectangle.
-    let is_shape = matches!(
-        node.kind,
-        NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Vector
-    );
-    is_shape
-        && node.opacity >= 1.0
-        && fills.any(|fill| fill.opacity >= 1.0 && is_opaque(&fill.kind))
-        && visible_strokes(node).next().is_none()
-        && !node.effects.iter().any(|effect| effect.visible)
-        && gaps(ctx, frame, &child)
-            .iter()
-            .all(|gap| gap.abs() <= BOX_SLACK)
-}
-
-/// Is the path the rectangle from the origin to `size` and nothing else?
-pub(super) fn is_rect(ctx: &RecordContext<'_>, path: PathId, [w, h]: [f32; 2]) -> bool {
+/// Is the path one rectangle along its axes and nothing else?
+pub(super) fn is_rect(data: &PathData) -> bool {
     let near = |a: f32, b: f32| (a - b).abs() <= 1e-3;
-    ctx.builder.path(path).is_some_and(|data| {
-        let corners =
-            |[x, y]: [f32; 2]| (near(x, 0.0) || near(x, w)) && (near(y, 0.0) || near(y, h));
-        let is_polygon = |verb: &PathVerb| !matches!(verb, PathVerb::QuadTo | PathVerb::CubicTo);
-        let [x0, y0, x1, y1] = data.bounds;
-        let turns = data
-            .points
-            .windows(2)
-            .all(|p| near(p[0][0], p[1][0]) || near(p[0][1], p[1][1]));
-        [[x0, 0.0], [y0, 0.0], [x1, w], [y1, h]]
-            .iter()
-            .all(|[a, b]| near(*a, *b))
-            && data.points.iter().copied().all(corners)
-            && data.verbs.iter().all(is_polygon)
-            && (4..=5).contains(&data.points.len())
-            && turns
-    })
+    let [x0, y0, x1, y1] = data.bounds;
+    let corner = |[x, y]: [f32; 2]| (near(x, x0) || near(x, x1)) && (near(y, y0) || near(y, y1));
+    let is_polygon = |verb: &PathVerb| !matches!(verb, PathVerb::QuadTo | PathVerb::CubicTo);
+    let turns = |p: &[[f32; 2]]| near(p[0][0], p[1][0]) != near(p[0][1], p[1][1]) || p[0] == p[1];
+    x1 > x0
+        && y1 > y0
+        && data.points.iter().copied().all(corner)
+        && data.verbs.iter().all(is_polygon)
+        && (4..=5).contains(&data.points.len())
+        && data.points.windows(2).all(turns)
 }

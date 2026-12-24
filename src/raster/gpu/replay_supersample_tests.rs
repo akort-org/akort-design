@@ -222,7 +222,7 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
         (outline, 1.0, BlendMode::Normal, DoublePyramid),
         (rect, 1.0, BlendMode::Normal, Single),
         (rect, 0.0, BlendMode::Multiply, Single),
-        (rect, 1.0, BlendMode::Multiply, DoublePyramid),
+        (rect, 1.0, BlendMode::Multiply, Single),
     ] {
         let scene = shadow(source, spread, blend_mode);
         assert_eq!(next(&scene, 1.0), expected, "{source:?}, {spread}");

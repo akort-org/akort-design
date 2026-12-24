@@ -36,17 +36,17 @@ mod shadows;
 mod underlay;
 mod undrawn;
 
-use child_boxes::{is_filled_by_one_rect, is_rect, least_gap, shows_children};
+use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
-use closed_form::{Content, blurred_rect};
+use closed_form::{Content, blurred_rect, lone_shape};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{effective_mask_kind, stroked_mask};
 use shadows::{
-    PaintedCaster, ShadowBody, empty_source, has_visible_effect, has_visible_fill,
+    PaintedCaster, ShadowBody, empty_source, has_visible_effect, has_visible_fill, is_container,
     is_unclipped_frame, painted_caster, push_drop_shadows, push_inner_shadows, record_node_strokes,
-    report_gaussian, settle_shadows, settle_stroked_shadows, shadow_body, shadow_source,
-    stroked_cutout,
+    report_gaussian, settle_lone_shadows, settle_shadows, settle_stroked_shadows, shadow_body,
+    shadow_source, stroked_cutout,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -710,15 +710,18 @@ fn record_node_content(
         (own_shape, Content::NoneShown)
     } else {
         let content = content_start..ctx.builder.commands.len();
-        let source = record_silhouette(ctx, node, own_shape, content)?;
-        let is_one_rect = own_shape.is_none()
-            && matches!(source, Some(EffectSource::Path { path, .. }) if is_rect(ctx, path, size))
-            && is_filled_by_one_rect(ctx, occ, frame);
-        let shown = if is_one_rect {
-            Content::OneRect
-        } else {
-            shown_content(ctx, occ, frame, source == own_shape)
-        };
+        let source = record_silhouette(ctx, node, own_shape, content.clone())?;
+        if let (None, Some(found)) = (own_shape, source)
+            && is_container(node)
+            // Open: no golden shows a frame that clips.
+            && !node.clips_content
+            && let Some(lone) = lone_shape(&ctx.builder, found, content)
+        {
+            let inner = shadows.split_off(drop_shadows.min(shadows.len()));
+            settle_lone_shadows(ctx, node, lone, &shadows)?;
+            shadows = inner;
+        }
+        let shown = shown_content(ctx, occ, frame, source == own_shape);
         (source, shown)
     };
     let source = match source {

@@ -136,7 +136,7 @@ impl Case {
             eff_scale: self.scale,
         };
         let blur = self.shadow.radius;
-        tent_shadow(kind, caster, scale, [0.0, 4.0], blur, BlendMode::Normal).err()
+        tent_shadow(kind, caster, scale, [0.0, 4.0], blur).err()
     }
 }
 

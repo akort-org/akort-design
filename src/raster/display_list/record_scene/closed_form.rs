@@ -10,7 +10,10 @@ use crate::raster::geometry::circle_radius;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::{is_plain, is_visible_paint};
-use super::super::{EffectSource, PaintCmd, PathFillRule, PathId};
+use super::super::{
+    DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+};
+use super::child_boxes::is_rect;
 use super::shadows::{is_frame, is_unclipped_frame, painted_spread};
 use super::{NodeFrame, ShapePath};
 
@@ -22,6 +25,8 @@ const RADIUS_SLACK: f32 = 1e-3;
 const GAP_SLACK: f32 = 1e-2;
 /// Skew that rounding leaves in the transform of an upright node.
 const SKEW_SLACK: f32 = 1e-6;
+/// The same for a turned node, relative to its scale.
+const TURN_SLACK: f32 = 5e-6;
 
 /// What the children of a node show, as far as the node does not clip them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,8 +35,6 @@ pub(super) enum Content {
     /// With the least distance of the box of a child from a side of the node.
     WithinOutline(f32),
     BeyondOutline,
-    /// One rectangle that covers a node without a fill, whose own outline then casts the shadow.
-    OneRect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,13 +106,17 @@ pub(super) fn closed_form_rect(
         node.kind,
         NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Image
     );
+    let is_drop = shadow.side == ShadowSide::Drop;
+    // Figma blurs the picture of a hole that is an ellipse, even around a circle.
+    let circle = circle_radius(node, w, h).filter(|_| is_drop);
+    let is_placed = is_upright(transform) || (is_drop && is_turned(transform));
     let has_area = w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
-    if !(is_rect || is_frame(node))
+    if !(is_rect || circle.is_some() || is_frame(node))
         || !has_area
         || !shadow.is_blurred()
-        || shadow.blend_mode != BlendMode::Normal
-        || !is_upright(transform)
-        || !(paints_its_outline(node) || content == Content::OneRect)
+        || !is_placed
+        || (is_drop && fades_without_spread(node, shadow.spread))
+        || !paints_its_outline(node)
     {
         return None;
     }
@@ -121,9 +128,11 @@ pub(super) fn closed_form_rect(
     if visible_strokes(node).any(|stroke| stroke.align != StrokeAlign::Inside) {
         return None;
     }
-    let radius = equal_radius(node, w, h)?;
+    let radius = match circle {
+        Some(radius) => radius,
+        None => equal_radius(node, w, h)?,
+    };
     if is_unclipped_frame(node) {
-        let is_drop = shadow.side == ShadowSide::Drop;
         let has_stroke = visible_strokes(node).next().is_some();
         let is_closed = match content {
             // Open: no golden shows an inner shadow under the stroke of such a frame.
@@ -131,14 +140,11 @@ pub(super) fn closed_form_rect(
             // Open: gaps between a quarter of the radius, which is raster, and all of it.
             Content::WithinOutline(gap) if is_drop => !has_stroke && gap + GAP_SLACK >= radius,
             Content::WithinOutline(_) => !has_stroke && radius == 0.0,
-            Content::OneRect => is_drop && !has_stroke && radius == 0.0,
             Content::BeyondOutline => false,
         };
         if !is_closed {
             return None;
         }
-    } else if content == Content::OneRect {
-        return None;
     }
     let spread = painted_spread(node, shadow.spread);
     let spread = if spread.is_finite() { spread } else { 0.0 };
@@ -172,6 +178,89 @@ fn is_upright(ts: Transform2D) -> bool {
     let (x, y) = (ts.m00.abs(), ts.m11.abs());
     let has_scale = x.is_finite() && x > 0.0 && (x - y).abs() <= SKEW_SLACK * x;
     has_scale && ts.m01.abs() <= SKEW_SLACK * x && ts.m10.abs() <= SKEW_SLACK * x
+}
+
+/// Does the transform turn as well, but neither skew nor stretch?
+fn is_turned(ts: Transform2D) -> bool {
+    let size = ts.m00.hypot(ts.m10);
+    let keeps = (ts.m00 - ts.m11).abs().max((ts.m01 + ts.m10).abs());
+    let mirrors = (ts.m00 + ts.m11).abs().max((ts.m01 - ts.m10).abs());
+    size.is_finite() && size > 0.0 && keeps.min(mirrors) <= TURN_SLACK * size
+}
+
+/// Figma blurs the picture of a shape whose gradient has a translucent stop, unless the shadow is spread.
+fn fades_without_spread(node: &NodeRecord, spread: f32) -> bool {
+    let fades = |fill: &Paint| {
+        let (PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. }) = &fill.kind
+        else {
+            return false;
+        };
+        stops.iter().any(|stop| stop.color.a < 1.0)
+    };
+    let mut fills = node.fills.iter().filter(|fill| is_visible_paint(fill));
+    painted_spread(node, spread) == 0.0 && fills.next().is_some_and(fades) && fills.all(fades)
+}
+
+/// The rounded rect or circle that a recorded path is, and its radius; `None` for other shapes.
+pub(super) fn rounded_rect_of(
+    builder: &DisplayListBuilder,
+    path: PathId,
+) -> Option<([f32; 4], f32)> {
+    if let Some(outline) = builder.rounded_rect(path) {
+        let [radius, ..] = outline.radii;
+        let mut radii = outline.radii.iter().chain(&outline.radii_down);
+        let are_equal = radii.all(|r| (r - radius).abs() <= RADIUS_SLACK);
+        let is_whole = builder.path(path)?.bounds == outline.rect;
+        return (are_equal && is_whole).then_some((outline.rect, radius));
+    }
+    let data = builder.path(path)?;
+    let [x0, y0, x1, y1] = data.bounds;
+    is_rect(data).then_some(([x0, y0, x1, y1], 0.0))
+}
+
+/// The one plain shape that casts for a node without a fill, if the closed form is right for it.
+pub(super) fn lone_shape(
+    builder: &DisplayListBuilder,
+    source: EffectSource,
+    content: std::ops::Range<usize>,
+) -> Option<EffectSource> {
+    let EffectSource::Path {
+        path,
+        fill_rule,
+        transform,
+    } = source
+    else {
+        return None;
+    };
+    let mut fills = 0;
+    for cmd in builder.commands.get(content)? {
+        match cmd {
+            PaintCmd::FillPath {
+                path: drawn, paint, ..
+            } if *drawn == path && matches!(paint, ResolvedPaint::Solid(_)) => fills += 1,
+            PaintCmd::BeginSubtree { .. }
+            | PaintCmd::EndSubtree
+            | PaintCmd::PushClip { .. }
+            | PaintCmd::PopClip => {}
+            // The shadows of the node itself, which have no source yet.
+            PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. }
+                if matches!(source, EffectSource::Path { path, .. }
+                    if builder.path(*path).is_some_and(PathData::is_empty)) => {}
+            // Open: no golden shows a second fill, a stroke, an effect or a layer.
+            _ => return None,
+        }
+    }
+    let (rect, radius) = rounded_rect_of(builder, path).filter(|_| fills == 1)?;
+    (is_upright(transform) || is_turned(transform)).then_some(EffectSource::RoundRect {
+        path,
+        rect,
+        radius,
+        fill_rule,
+        transform,
+    })
 }
 
 /// The radius of four equal corners as they are drawn; `None` if they differ.
@@ -243,15 +332,9 @@ pub(super) fn blurred_rect(
         blend_mode: BlendMode::Normal,
     };
     let (size, transform) = ([frame.w, frame.h], frame.world_ts);
-    let form = match circle_radius(node, frame.w, frame.h) {
-        // Open: no golden shows a blurred ellipse that is no circle.
-        Some(radius) if blur.is_blurred() && is_upright(transform) => Some(ClosedForm {
-            rect: [0.0, 0.0, frame.w, frame.h],
-            radius,
-            spread: 0.0,
-        }),
-        _ => closed_form_rect(node, size, transform, content, blur),
-    };
+    // Open: no golden shows a turned one.
+    let form = closed_form_rect(node, size, transform, content, blur);
+    let form = form.filter(|_| is_upright(transform));
     let Some(form) = form else {
         return Ok(None);
     };

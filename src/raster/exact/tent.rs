@@ -35,6 +35,25 @@ pub struct TentShadow {
     y: Span,
     corner_radius: f64,
     blur_radius: f64,
+    turn: Option<Turn>,
+}
+
+/// A shape whose spans count from its own middle, along sides that are not those of the canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Turn {
+    /// Of the shape, on the canvas.
+    middle: [f64; 2],
+    /// Unit vector of its x axis; mirrored shapes have the same shadow.
+    axis: [f64; 2],
+}
+
+/// A turned drop shadow as the shader gets it: `middle` in texels from the first one, all else in blur radii.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnedTent {
+    pub middle: [f32; 2],
+    pub axis: [f32; 2],
+    pub half: [f32; 2],
+    pub corner_radius: f32,
 }
 
 /// One sample row or column; every length but `centre_distance` is in blur radii.
@@ -62,6 +81,8 @@ pub struct TentTables {
     pub first_row: i32,
     pub columns: Vec<[TentLine; PASS_COUNT]>,
     pub rows: Vec<[TentLine; PASS_COUNT]>,
+    /// Of a turned shape, for which every column and row is empty.
+    pub turned: Option<TurnedTent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,7 +174,25 @@ impl TentShadow {
             y: y.grown(outset),
             corner_radius: (caster.corner_radius + outset).max(0.0),
             blur_radius,
+            turn: None,
         })
+    }
+
+    /// The drop shadow of the shape after a turn about its middle, which takes the x axis to `axis`.
+    pub fn turned(self, axis: [f64; 2]) -> Self {
+        let around = |span: Span| Span {
+            low: -span.half(),
+            high: span.half(),
+        };
+        Self {
+            x: around(self.x),
+            y: around(self.y),
+            turn: Some(Turn {
+                middle: [self.x.centre(), self.y.centre()],
+                axis,
+            }),
+            ..self
+        }
     }
 
     /// The strength of the shadow at one sample, straight from the formula in f64.
@@ -165,6 +204,16 @@ impl TentShadow {
     }
 
     fn strength_at(&self, x: f64, y: f64) -> f64 {
+        let (x, y) = match self.turn {
+            None => (x, y),
+            Some(Turn {
+                middle,
+                axis: [cos, sin],
+            }) => {
+                let (dx, dy) = (x - middle[0], y - middle[1]);
+                (dx * cos + dy * sin, dy * cos - dx * sin)
+            }
+        };
         let is_beside = (x - self.x.centre()).abs() > (y - self.y.centre()).abs();
         // Without corners both axes give the same product.
         let coverage = if self.corner_radius == 0.0 || is_beside {
@@ -259,6 +308,23 @@ impl TentShadow {
 
     /// The lines for the visible texels; both ranges are absolute canvas positions.
     pub fn tables(&self, columns: Range<i32>, rows: Range<i32>) -> TentTables {
+        if let Some(turn) = self.turn {
+            let first = [columns.start, rows.start];
+            let unit = |v: f64| (v / self.blur_radius) as f32;
+            return TentTables {
+                kind: self.kind,
+                first_column: columns.start,
+                first_row: rows.start,
+                columns: vec![[EMPTY_LINE; PASS_COUNT]; columns.len()],
+                rows: vec![[EMPTY_LINE; PASS_COUNT]; rows.len()],
+                turned: Some(TurnedTent {
+                    middle: [0, 1].map(|at: usize| (turn.middle[at] - f64::from(first[at])) as f32),
+                    axis: turn.axis.map(unit),
+                    half: [self.x.half(), self.y.half()].map(unit),
+                    corner_radius: unit(self.corner_radius),
+                }),
+            };
+        }
         let lines = |span: Span, axis: usize, range: Range<i32>| {
             range
                 .map(|index| {
@@ -274,11 +340,21 @@ impl TentShadow {
             first_row: rows.start,
             columns: lines(self.x, 0, columns),
             rows: lines(self.y, 1, rows),
+            turned: None,
         }
     }
 }
 
-/// The only step from f64 to f32.
+const EMPTY_LINE: TentLine = TentLine {
+    centre_distance: 0.0,
+    near_edge: 0.0,
+    far_edge: 0.0,
+    gain: 0.0,
+    weights: [0.0; TENT_POINTS],
+    reach: [0.0; TENT_POINTS],
+};
+
+/// The only step from f64 to f32 for an upright shape.
 fn rounded(line: TentLine<f64>) -> TentLine {
     let round = |value: f64| value as f32;
     TentLine {
@@ -294,6 +370,10 @@ fn rounded(line: TentLine<f64>) -> TentLine {
 impl TentTables {
     /// The strength at one sample inside the table's ranges, in the shader's f32 steps.
     pub fn evaluate(&self, column: i32, row: i32, pass: usize) -> f32 {
+        if let Some(turned) = &self.turned {
+            let at = [column - self.first_column, row - self.first_row];
+            return turned.strength(at, SAMPLE_OFFSETS_SIXTEENTHS[pass]);
+        }
         let column = &self.columns[(column - self.first_column) as usize][pass];
         let row = &self.rows[(row - self.first_row) as usize][pass];
         evaluate_lines(self.kind, column, row)
@@ -332,6 +412,56 @@ fn evaluate_lines(kind: TentKind, column: &TentLine, row: &TentLine) -> f32 {
         TentKind::Drop => along.gain * sum,
         TentKind::Inner => along.gain + (1.0 - along.gain) * sum,
     }
+}
+
+impl TurnedTent {
+    /// The formula of [`TentShadow::reference`] for a sample of a texel, in the steps of `turned_strength` in tent.wgsl.
+    fn strength(&self, texel: [i32; 2], sixteenths: [u8; 2]) -> f32 {
+        let [dx, dy] = [0, 1]
+            .map(|at: usize| texel[at] as f32 + f32::from(sixteenths[at]) / 16.0 - self.middle[at]);
+        let [cos, sin] = self.axis;
+        let across = dx * cos + dy * sin;
+        let down = dy * cos - dx * sin;
+        let [width, height] = self.half;
+        if self.corner_radius == 0.0 || across.abs() > down.abs() {
+            self.along([down, height], [across, width])
+        } else {
+            self.along([across, width], [down, height])
+        }
+    }
+
+    /// Samples the kernel along one axis and integrates it across the other; each gives a position and half a side.
+    fn along(&self, [position, half]: [f32; 2], [offset, half_across]: [f32; 2]) -> f32 {
+        let (first, last) = (-half - position, half - position);
+        let low = (-1.0_f32).max(first).min(last);
+        let high = 1.0_f32.max(first).min(last);
+        let step = (high - low) * 0.25;
+        let corner = self.corner_radius;
+        let (mut sum, mut total) = (0.0, 0.0);
+        for point in 0..TENT_POINTS {
+            let middle = low + (point as f32 + 0.5) * step;
+            let weight = (1.0 - middle.abs()).max(0.0) * step;
+            let into_corner = (half - corner - (position + middle).abs()).min(0.0);
+            let arc = (corner * corner - into_corner * into_corner)
+                .max(0.0)
+                .sqrt();
+            let reach = half_across - corner + arc;
+            sum += weight * (unit_integral(offset + reach) - unit_integral(offset - reach));
+            total += weight;
+        }
+        if total <= 0.0 {
+            return 0.0;
+        }
+        sum / total * (unit_integral(-low) - unit_integral(-high))
+    }
+}
+
+/// [`tent_integral`] in f32.
+fn unit_integral(t: f32) -> f32 {
+    let t = t.clamp(-1.0, 1.0);
+    let rest = 1.0 - t.abs();
+    let tail = 0.5 * (rest * rest);
+    if t < 0.0 { tail } else { 1.0 - tail }
 }
 
 #[cfg(test)]

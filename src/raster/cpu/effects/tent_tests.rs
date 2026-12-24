@@ -389,14 +389,9 @@ fn a_mirrored_box_casts_the_mirrored_shadow() {
 
 #[test]
 fn what_has_no_closed_form_is_drawn_from_its_path_and_reported() {
-    let (sin, cos) = 0.3_f32.sin_cos();
-    let turned = Transform2D {
-        m00: cos,
-        m01: -sin,
-        m02: 20.0,
-        m10: sin,
-        m11: cos,
-        m12: -10.0,
+    let skewed = Transform2D {
+        m01: -0.3,
+        ..Transform2D::identity()
     };
     let stretched = Transform2D {
         m00: 1.25,
@@ -410,9 +405,9 @@ fn what_has_no_closed_form_is_drawn_from_its_path_and_reported() {
         };
         for (reason, shadow) in [
             (
-                "turns or skews",
+                "skews",
                 Shadow {
-                    transform: turned,
+                    transform: skewed,
                     ..shadow
                 },
             ),
@@ -427,13 +422,6 @@ fn what_has_no_closed_form_is_drawn_from_its_path_and_reported() {
                 "blur radius",
                 Shadow {
                     blur: 0.0,
-                    ..shadow
-                },
-            ),
-            (
-                "blend mode",
-                Shadow {
-                    blend_mode: BlendMode::Multiply,
                     ..shadow
                 },
             ),

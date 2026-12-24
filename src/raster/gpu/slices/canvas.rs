@@ -58,21 +58,19 @@ impl Canvas {
     ///
     /// Those from the lattice run none either; that of a Boolean is planned like one because of its mask.
     pub(in crate::raster::gpu) fn raster_shadow_radius(&self, cmd: &PaintCmd) -> Option<f32> {
-        let (kind, source, offset, radius, blend_mode) = match cmd {
+        let (kind, source, offset, radius) = match cmd {
             PaintCmd::DropShadow {
                 source,
                 offset,
                 radius,
-                blend_mode,
                 ..
-            } => (TentKind::Drop, source, offset, *radius, *blend_mode),
+            } => (TentKind::Drop, source, offset, *radius),
             PaintCmd::InnerShadow {
                 source,
                 offset,
                 radius,
-                blend_mode,
                 ..
-            } => (TentKind::Inner, source, offset, *radius, *blend_mode),
+            } => (TentKind::Inner, source, offset, *radius),
             _ => return None,
         };
         let from_lattice = match cmd {
@@ -102,7 +100,7 @@ impl Canvas {
             transform: *transform,
         };
         let offset = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
-        let tent = tent_shadow(kind, caster, scale, offset, radius, blend_mode);
+        let tent = tent_shadow(kind, caster, scale, offset, radius);
         path_radius.filter(|_| tent.is_err())
     }
 

@@ -105,7 +105,7 @@ fn a_large_blur_is_exact_only_while_a_quarter_of_the_cap_stays_free() {
 }
 
 #[test]
-fn a_half_turn_that_f32_leaves_slightly_skewed_keeps_the_closed_form() {
+fn a_half_turn_that_f32_leaves_slightly_skewed_counts_as_upright() {
     let caster = |m01: f32| RoundRectCaster {
         rect: RECT,
         radius: 2.0,
@@ -125,9 +125,10 @@ fn a_half_turn_that_f32_leaves_slightly_skewed_keeps_the_closed_form() {
     };
     let tent = |m01| {
         let kind = TentKind::Drop;
-        tent_shadow(kind, caster(m01), scale, [2.0, 3.0], 5.0, BlendMode::Normal)
+        tent_shadow(kind, caster(m01), scale, [2.0, 3.0], 5.0)
     };
     let (_, reached) = tent(8.7e-8).unwrap();
     assert_eq!(reached, [7.0, 8.0, 35.0, 34.0]);
-    assert!(tent(1e-3).is_err());
+    let (turned, _) = tent(1e-3).unwrap();
+    assert!(turned.unwrap().tables(0..1, 0..1).turned.is_some());
 }

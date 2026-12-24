@@ -201,12 +201,17 @@ fn a_node_without_a_visible_fill_does_not() {
         let mut root = shadowed(kind, &["a"]);
         root.fills[0].opacity = 0.0;
         root.clips_content = kind == NodeKind::Frame;
-        assert_raster(vec![root, child([1.0, 2.0, 10.0, 12.0])], spread);
+        let list = record(vec![root, child([1.0, 2.0, 10.0, 12.0])]);
+        // The child casts the drop shadow of a group, and closes it.
+        let closed = kind == NodeKind::Group;
+        assert_eq!(forms(&list)[0].is_some(), closed, "{kind:?}");
+        assert_eq!(forms(&list)[1], None);
+        assert!(sources(&list).iter().all(|(_, given)| *given == spread));
     }
 }
 
 #[test]
-fn vectors_ellipses_and_booleans_do_not() {
+fn vectors_uneven_ellipses_and_booleans_do_not() {
     let mut vector = shadowed(NodeKind::Vector, &[]);
     vector.vector = Some(VectorData {
         path_commands: vec!["M0 0L40 0L40 30L0 30Z".to_owned()],
@@ -233,15 +238,17 @@ fn an_image_counts_as_a_fill() {
     assert_closed(vec![root], SPREAD, 0.0);
 }
 
+/// Read from Figma's `SH7` cells `rotated` and `rotated-s8`; no golden shows an inner shadow of a turned shape.
 #[test]
-fn turned_and_skewed_shapes_do_not() {
+fn turned_shapes_take_it_for_the_drop_shadow_and_skewed_ones_do_not() {
     let turns = [
-        [0.6, -0.8, 0.8, 0.6],
-        [0.0, -1.0, 1.0, 0.0],
-        [1.0, 0.2, 0.0, 1.0],
-        [2.0, 0.0, 0.0, 1.0],
+        ([0.6, -0.8, 0.8, 0.6], true),
+        ([0.0, -1.0, 1.0, 0.0], true),
+        ([0.6, 0.8, 0.8, -0.6], true),
+        ([1.0, 0.2, 0.0, 1.0], false),
+        ([2.0, 0.0, 0.0, 1.0], false),
     ];
-    for [m00, m01, m10, m11] in turns {
+    for ([m00, m01, m10, m11], closed) in turns {
         let mut root = shadowed(NodeKind::Rectangle, &[]);
         root.corner_radii = CornerRadii::uniform(8.0);
         root.transform = Transform2D {
@@ -251,11 +258,31 @@ fn turned_and_skewed_shapes_do_not() {
             m11,
             ..root.transform
         };
-        assert_raster(vec![root], SPREAD);
+        let form = closed.then_some(([-3.0, -3.0, 43.0, 33.0], 11.0));
+        assert_eq!(forms(&record(vec![root])), [form, None]);
     }
     let mut mirrored = shadowed(NodeKind::Rectangle, &[]);
     (mirrored.transform.m00, mirrored.transform.m01) = (-1.0, 8.7e-8);
     assert_closed(vec![mirrored], SPREAD, 0.0);
+}
+
+/// Read from Figma's `SH7` cells `ellipse`, `gradient-alpha` and their twins with a spread.
+#[test]
+fn a_circle_takes_it_and_a_gradient_that_fades_only_with_a_spread() {
+    let mut circle = shadowed(NodeKind::Ellipse, &[]);
+    circle.height = 40.0;
+    circle.effects = vec![drop_shadow(16.0, SPREAD)];
+    let expected = Some(([-3.0, -3.0, 43.0, 43.0], 23.0));
+    assert_eq!(forms(&record(vec![circle.clone()])), [expected]);
+    circle.effects = vec![inner_shadow(16.0, SPREAD)];
+    assert_eq!(forms(&record(vec![circle])), [None], "as `in-ell` in `SHA`");
+
+    let mut root = shadowed(NodeKind::Rectangle, &[]);
+    root.fills = vec![gradient(2)];
+    root.effects = vec![drop_shadow(16.0, 0.0)];
+    assert_eq!(forms(&record(vec![root.clone()])), [None]);
+    root.effects = vec![drop_shadow(16.0, SPREAD)];
+    assert!(forms(&record(vec![root]))[0].is_some());
 }
 
 #[test]
@@ -305,28 +332,47 @@ fn a_round_unclipped_frame_keeps_its_radius_free_of_children() {
     assert!(!drop_is_closed(&root, child([8.0, 8.0, 24.0, 14.0])));
 }
 
+/// Read from Figma's `SH7` cells `child-small`, `child-round`, `child-half`, `child-ellipse` and `child-out`.
 #[test]
-fn a_frame_without_a_fill_takes_it_only_from_one_rect_that_covers_it() {
+fn a_frame_without_a_fill_takes_it_from_one_rect_or_circle_wherever_it_lies() {
     let mut root = shadowed(NodeKind::Frame, &["a"]);
     root.fills.clear();
     let cover = child([0.0, 0.0, 40.0, 30.0]);
-    assert!(drop_is_closed(&root, cover.clone()));
+    let form = |child: NodeRecord| forms(&record(vec![root.clone(), child]))[0];
+    assert_eq!(form(cover.clone()), Some(([0.0, 0.0, 40.0, 30.0], 0.0)));
+    assert!(form(child([-5.0, 3.0, 60.0, 8.0])).is_some());
+    let mut round = cover.clone();
+    round.corner_radii = CornerRadii::uniform(4.0);
+    assert_eq!(form(round.clone()), Some(([0.0, 0.0, 40.0, 30.0], 4.0)));
+    round.corner_radii.top_left = 9.0;
+    assert_eq!(form(round), None);
+    let mut faint = cover.clone();
+    faint.fills[0].opacity = 0.5;
+    assert!(form(faint.clone()).is_some());
+    // A lone fill takes the opacity of its layer, so this is drawn like the one before.
+    (faint.fills[0].opacity, faint.opacity) = (1.0, 0.5);
+    assert!(form(faint).is_some());
+    let ellipse = |h: f32| {
+        let mut ellipse = child([1.0, 2.0, 20.0, h]);
+        ellipse.kind = NodeKind::Ellipse;
+        ellipse
+    };
+    assert_eq!(form(ellipse(20.0)), Some(([0.0, 0.0, 20.0, 20.0], 10.0)));
+    assert_eq!(form(ellipse(18.0)), None);
+
     let mut vector = node("a", NodeKind::Vector, [0.0, 0.0, 40.0, 30.0], &[]);
     vector.fills = cover.fills.clone();
     vector.vector = Some(VectorData {
         path_commands: vec!["M0 0L40 0L40 30L0 30Z".to_owned()],
         ..VectorData::default()
     });
-    assert!(drop_is_closed(&root, vector.clone()));
+    assert!(form(vector.clone()).is_some());
     vector.vector.as_mut().unwrap().path_commands = vec!["M0 0L40 0L40 30Z".to_owned()];
-    assert!(!drop_is_closed(&root, vector));
-    assert!(!drop_is_closed(&root, child([0.0, 0.0, 39.0, 30.0])));
-    let mut round = cover.clone();
-    round.corner_radii = CornerRadii::uniform(4.0);
-    assert!(!drop_is_closed(&root, round));
-    let mut faint = cover.clone();
-    faint.opacity = 0.5;
-    assert!(!drop_is_closed(&root, faint));
+    assert_eq!(form(vector), None);
+    let mut twice = cover.clone();
+    twice.fills.push(solid(0.1));
+    twice.fills[1].blend_mode = BlendMode::Multiply;
+    assert_eq!(form(twice), None);
     let mut clips = root.clone();
     clips.clips_content = true;
     assert!(!drop_is_closed(&clips, cover));
@@ -386,7 +432,7 @@ fn a_stroke_that_leaves_the_fill_takes_it_for_the_drop_shadow_alone() {
 }
 
 #[test]
-fn unblurred_and_blended_shadows_keep_an_outline() {
+fn unblurred_shadows_keep_an_outline_and_blended_ones_take_it() {
     let mut root = shadowed(NodeKind::Rectangle, &[]);
     root.effects = vec![drop_shadow(0.0, SPREAD), inner_shadow(0.0, SPREAD)];
     let list = record(vec![root.clone()]);
@@ -402,7 +448,7 @@ fn unblurred_and_blended_shadows_keep_an_outline() {
     for effect in &mut root.effects {
         effect.blend_mode = BlendMode::Multiply;
     }
-    assert_raster(vec![root], SPREAD);
+    assert_closed(vec![root], SPREAD, 0.0);
 }
 
 #[test]
@@ -757,15 +803,9 @@ fn cast_and_own_boxes(list: &DisplayList) -> [[f32; 4]; 2] {
 }
 
 #[test]
-fn a_turned_square_grows_by_its_spread_with_square_corners() {
+fn a_skewed_square_grows_by_its_spread_with_square_corners() {
     let mut root = shadowed(NodeKind::Rectangle, &[]);
-    let ts = [0.6, -0.8, 0.8, 0.6];
-    [
-        root.transform.m00,
-        root.transform.m01,
-        root.transform.m10,
-        root.transform.m11,
-    ] = ts;
+    root.transform.m01 = 0.2;
     root.effects = vec![drop_shadow(8.0, SPREAD)];
     let list = record(vec![root]);
     let expected = [[-3.0, -3.0, 43.0, 33.0], [0.0, 0.0, 40.0, 30.0]];
@@ -773,12 +813,8 @@ fn a_turned_square_grows_by_its_spread_with_square_corners() {
     let EffectSource::SpreadPath { spread_path, .. } = sources(&list)[0].0 else {
         panic!("checked above");
     };
-    assert!(
-        list.path(spread_path)
-            .unwrap()
-            .points
-            .contains(&[-3.0, -3.0])
-    );
+    let outline = list.path(spread_path).unwrap();
+    assert!(outline.points.contains(&[-3.0, -3.0]));
     assert_eq!(gaussians(&list), 0);
 }
 

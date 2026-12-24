@@ -9,6 +9,8 @@ use super::paint;
 
 /// Skew, and difference between two scales, relative to the scale; twice what the recorder leaves in the transform of an upright node.
 pub(super) const UPRIGHT_SLACK: f64 = 2e-6;
+/// The same for a turned node, whose sines and cosines are rounded one by one.
+const TURN_SLACK: f64 = 1e-5;
 
 pub(super) fn tint_alpha_mask_into_pixmap(mask: &Mask, color: ColorRgba, out: &mut Pixmap) {
     let texels: [[u8; 4]; 256] = std::array::from_fn(|coverage| tinted(color, coverage as u8));
@@ -126,6 +128,60 @@ impl CanvasPage {
     }
 }
 
+/// The closed form for a drop shadow whose sides do not run along the canvas; `map` is the turn with its scale, by rows.
+fn turned_shadow(
+    kind: TentKind,
+    caster: RoundRectCaster,
+    [a, b, c, d]: [f64; 4],
+    scale: CanvasScale,
+    offset_px: [f64; 2],
+    blur: f64,
+) -> Result<Tent, &'static str> {
+    if kind == TentKind::Inner {
+        return Err("its transform turns or skews the shape");
+    }
+    let size = a.hypot(c);
+    let slack = size * TURN_SLACK;
+    let (keeps, mirrors) = (
+        (a - d).abs().max((b + c).abs()),
+        (a + d).abs().max((b - c).abs()),
+    );
+    if size <= 0.0 || !size.is_finite() || keeps.min(mirrors) > slack {
+        return Err("its transform skews or stretches the shape");
+    }
+    let (ts, vp) = (caster.transform, scale.viewport);
+    let through =
+        |a: f32, b: f32, c: f32, d: f32| f64::from(a) * f64::from(b) + f64::from(c) * f64::from(d);
+    let shift = [
+        through(vp.sx, ts.m02, vp.kx, ts.m12) + scale.shift[0] + offset_px[0],
+        through(vp.ky, ts.m02, vp.sy, ts.m12) + scale.shift[1] + offset_px[1],
+    ];
+    let [x0, y0, x1, y1] = caster.rect.map(f64::from);
+    let (x, y) = (f64::midpoint(x0, x1), f64::midpoint(y0, y1));
+    let middle = [a * x + b * y + shift[0], c * x + d * y + shift[1]];
+    let half = [(x1 - x0) / 2.0, (y1 - y0) / 2.0].map(|half| half.max(0.0) * size);
+    let around = |at: usize| [middle[at] - half[at], middle[at] + half[at]];
+    let mut upright = TentCaster {
+        x: around(0),
+        y: around(1),
+        corner_radius: f64::from(caster.radius) * size,
+    };
+    upright.corner_radius = upright.corner_radius.min(upright.half_short_side());
+    let axis = [a / size, c / size];
+    let tent = TentShadow::new(kind, upright, 0.0, blur)?.turned(axis);
+    let [cos, sin] = axis.map(f64::abs);
+    let reach_x = half[0] * cos + half[1] * sin + blur * (cos + sin);
+    let reach_y = half[0] * sin + half[1] * cos + blur * (cos + sin);
+    let reach = [
+        middle[0] - reach_x,
+        middle[1] - reach_y,
+        middle[0] + reach_x,
+        middle[1] + reach_y,
+    ];
+    let is_visible = x0 < x1 && y0 < y1;
+    Ok((is_visible.then_some(tent), reach))
+}
+
 /// The error says why this shadow has no closed form, so that its path is drawn instead.
 pub(super) fn tent_shadow(
     kind: TentKind,
@@ -133,14 +189,10 @@ pub(super) fn tent_shadow(
     scale: CanvasScale,
     offset_px: [f64; 2],
     blur_radius: f32,
-    blend_mode: BlendMode,
 ) -> Result<Tent, &'static str> {
     let blur = f64::from(blur_radius) * f64::from(scale.eff_scale);
     if !blur.is_finite() || blur <= 0.0 {
         return Err("its blur radius is not above 0");
-    }
-    if blend_mode != BlendMode::Normal {
-        return Err("its blend mode is not Normal");
     }
     let RoundRectCaster {
         rect,
@@ -163,7 +215,8 @@ pub(super) fn tent_shadow(
         return Err("its rectangle is not finite");
     }
     if skew_x.abs().max(skew_y.abs()) > slack {
-        return Err("its transform turns or skews the shape");
+        let map = [scale_x, skew_x, skew_y, scale_y];
+        return turned_shadow(kind, caster, map, scale, offset_px, blur);
     }
     if radius > 0.0 && scales[0].max(scales[1]) - least_scale > slack {
         return Err("its transform stretches round corners");

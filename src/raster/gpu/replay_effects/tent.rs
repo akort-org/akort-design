@@ -14,11 +14,10 @@ use super::super::shaders::TENT_WGSL;
 use super::Shadow;
 use super::passes::{Region, bind_group, covers_cost, frame_region, upload_uniform, view_of};
 use crate::error::DesignResult;
-use crate::ir::BlendMode;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_fallback_diagnostic, tent_shadow};
 use crate::raster::exact::PASS_COUNT;
-use crate::raster::exact::tent::{TentKind, TentLine, TentShadow, TentTables};
+use crate::raster::exact::tent::{TentKind, TentLine, TentShadow, TentTables, TurnedTent};
 use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 const UNIFORM_BYTES: usize = 48;
@@ -94,9 +93,7 @@ pub(super) fn draw_tent_shadow(
         radius,
         transform,
     };
-    // Only the CPU has no closed form for the other modes.
-    let (blur_radius, any_mode) = (shadow.radius, BlendMode::Normal);
-    let (tent, reached) = match tent_shadow(kind, caster, scale, offset, blur_radius, any_mode) {
+    let (tent, reached) = match tent_shadow(kind, caster, scale, offset, shadow.radius) {
         Ok(tent) => tent,
         Err(reason) => {
             push_diagnostic_dedup_into(session.diagnostics, tent_fallback_diagnostic(reason));
@@ -189,6 +186,20 @@ fn upload_tables(
     bytes: usize,
 ) -> DesignResult<UploadSlice> {
     let align = session.default_alignment(UploadKind::Storage);
+    if let Some(turned) = tables.turned {
+        let TurnedTent {
+            middle: [x, y],
+            axis: [cos, sin],
+            half: [width, height],
+            corner_radius,
+        } = turned;
+        // The fields of a line that `turned_strength` reads.
+        return session.upload_records(UploadKind::Storage, align, LINE_BYTES, |out| {
+            out.write_vec4_f32([x, y, cos, sin])?;
+            out.write_vec4_f32([width, height, corner_radius, 0.0])?;
+            out.write_vec4_f32([0.0; 4])
+        });
+    }
     session.upload_records(UploadKind::Storage, align, bytes, |out| {
         let lines = tables.columns.iter().chain(&tables.rows).flatten();
         lines.copied().try_for_each(|line| write_line(out, line))
@@ -222,9 +233,10 @@ fn write_uniform(
     for value in origin.into_iter().chain(first) {
         out.write_i32(value)?;
     }
-    let kind = match tables.kind {
-        TentKind::Drop => 0,
-        TentKind::Inner => 1,
+    let kind = match (tables.kind, tables.turned) {
+        (_, Some(_)) => 2,
+        (TentKind::Drop, None) => 0,
+        (TentKind::Inner, None) => 1,
     };
     out.write_vec4_u32([
         tables.columns.len() as u32,

@@ -914,8 +914,9 @@ fn delta_blur_of_a_node_is_bit_exact_on_both_backends() {
     for (delta, expected) in DELTA_VECTORS {
         let plain = rect("veil", [8.0, 8.0, 24.0, 24.0], unit([255, 255, 255, delta]));
         let mut blurred = plain.clone();
-        // A blurred rect would be recorded as a shadow in an isolated layer instead.
+        // A blurred rect or circle would be recorded as a shadow in an isolated layer instead.
         blurred.kind = NodeKind::Ellipse;
+        blurred.height -= 1.0;
         (blurred.blend_mode, blurred.opacity) = (BlendMode::PassThrough, 0.5);
         blurred.effects = vec![effect(EffectKind::LayerBlur { radius: 0.5 })];
         for (veil, expected) in [(plain, delta), (blurred, expected)] {

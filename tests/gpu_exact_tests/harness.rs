@@ -6,6 +6,7 @@ use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
 };
+use akort_design::raster::exact::image_levels;
 use akort_design::raster::exact::{
     PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, blend_passes, pass_store, unpremultiply,
 };
@@ -64,8 +65,7 @@ impl Sprite {
     /// The bytes of a texel as they are uploaded.
     pub fn premultiplied(self, at: [u32; 2]) -> [u8; 4] {
         let [r, g, b, a] = self.straight(at);
-        let color = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
-        [color.red(), color.green(), color.blue(), color.alpha()]
+        image_levels::premultiplied([r, g, b, a])
     }
 }
 

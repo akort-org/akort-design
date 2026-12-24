@@ -2,12 +2,11 @@ use std::fmt::Debug;
 use std::str::FromStr;
 
 use kurbo::Affine;
-use tiny_skia::ColorU8;
 
 use super::*;
 use crate::raster::exact::{FigmaRounding, PASS_COUNT, blend_passes, pass_store};
 
-/// Width, height, straight texels, the halved image, and that premultiplied, by lane D's `im13.py`; odd sizes with their edge repeated.
+/// Width, height, straight texels and the halved image, by lane D's `im13.py`; odd sizes with their edge repeated.
 const LEVELS: &str = include_str!("levels.txt");
 /// An opacity and the store of the bytes 0 to 255, by lane D's `NV` in f64.
 const STORES: &str = include_str!("stores.txt");
@@ -68,9 +67,6 @@ fn halved_images_equal_the_reference_script() {
         let size = [words[0], words[1]].map(|side| side.parse().unwrap());
         let half = halve(size, &bytes(words[2]));
         assert_eq!(half, bytes(words[3]), "{line}");
-        let texels = half.as_chunks::<4>().0.iter();
-        let premultiplied: Vec<u8> = texels.flat_map(|&texel| premultiplied(texel)).collect();
-        assert_eq!(premultiplied, bytes(words[4]), "{line}");
     }
 }
 
@@ -99,11 +95,11 @@ fn an_opaque_paint_stores_texels_unchanged() {
 }
 
 #[test]
-fn premultiplied_texels_equal_those_of_the_decoder() {
+fn premultiplied_texels_are_the_stored_products() {
     for alpha in 0..=255 {
         for colour in 0..=255 {
-            let decoded = ColorU8::from_rgba(colour, 0, 255, alpha).premultiply();
-            let expected = [decoded.red(), decoded.green(), decoded.blue(), alpha];
+            let product = f32::from(colour) / 255.0 * (f32::from(alpha) / 255.0);
+            let expected = [store(product), 0, alpha, alpha];
             assert_eq!(premultiplied([colour, 0, 255, alpha]), expected);
         }
     }

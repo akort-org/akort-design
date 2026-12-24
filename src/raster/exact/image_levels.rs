@@ -13,7 +13,7 @@ mod space;
 pub use cubic::{CubicKernel, ImageSampling};
 pub use space::{AxisMap, ImagePlacement, ImagePosition, ImageSpace};
 
-use super::store::store;
+use super::store::{STORE_LEVELS, store, store_level};
 use crate::error::{DesignError, DesignResult};
 
 /// An image is halved only while its longer side stays above this.
@@ -216,10 +216,10 @@ fn mean_texel(texels: [[u8; 4]; 4]) -> [u8; 4] {
     [colour(0), colour(1), colour(2), (alpha + 2) / 4].map(|value| value as u8)
 }
 
-/// The premultiplied form of a straight texel, rounded half up; the same bytes as tiny-skia gives.
+/// The premultiplied form of a straight texel, which Figma multiplies in the shader and stores as S1 does.
 pub fn premultiplied(texel: [u8; 4]) -> [u8; 4] {
     let [red, green, blue, alpha] = texel.map(u32::from);
-    let colour = |channel: u32| ((2 * channel * alpha + 255) / 510) as u8;
+    let colour = |channel: u32| store_level(channel * alpha * STORE_LEVELS / (255 * 255));
     [colour(red), colour(green), colour(blue), texel[3]]
 }
 

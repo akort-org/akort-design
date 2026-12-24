@@ -104,14 +104,14 @@ fn a_second_colour_and_an_emoji_end_a_run() {
 
 #[test]
 fn only_a_single_constant_fill_makes_a_run() {
-    let stop = |position| GradientStop {
+    let stop = |position, color| GradientStop {
         position,
-        color: RED,
+        color,
         token_ref: None,
     };
     let gradient = Paint {
         kind: PaintKind::GradientLinear {
-            stops: vec![stop(0.0), stop(1.0)],
+            stops: vec![stop(0.0, RED), stop(1.0, ColorRgba::default())],
             transform: Transform2D::identity(),
         },
         ..solid(0.0)

@@ -49,6 +49,13 @@ pub(crate) struct ResolvedPaintCmd {
     pub(crate) opacity: f32,
 }
 
+/// The colour of a gradient whose stops are all the same: Figma draws it flat, without dither.
+pub(super) fn constant_color(stops: impl IntoIterator<Item = ColorRgba>) -> Option<ColorRgba> {
+    let mut stops = stops.into_iter();
+    let first = stops.next()?;
+    stops.all(|color| color == first).then_some(first)
+}
+
 enum WireSchemaHolder {
     Static(&'static KiwiSchema),
     Owned {
@@ -561,6 +568,14 @@ impl<'a> RecordContext<'a> {
             | PaintKind::GradientRadial { stops, transform }
             | PaintKind::GradientAngular { stops, transform }
             | PaintKind::GradientDiamond { stops, transform } => {
+                let colors = stops.iter().map(|stop| stop.color);
+                if let Some(color) = constant_color(colors) {
+                    return Ok(Some(ResolvedPaintCmd {
+                        paint: ResolvedPaint::Solid(color),
+                        blend_mode: paint.blend_mode,
+                        opacity,
+                    }));
+                }
                 let Some(range) = self.push_gradient_stops(stops)? else {
                     return Ok(None);
                 };

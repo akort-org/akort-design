@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{first_solid_fill_color, tint_svg_current_color};
 
-use super::record_ctx::RecordContext;
+use super::record_ctx::{RecordContext, constant_color};
 use super::{
     PackedGradientStop, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint, StrokeSpec,
 };
@@ -593,19 +593,23 @@ fn push_paint(
     opacity: usvg::Opacity,
     size: [f32; 2],
 ) -> DesignResult<ResolvedPaint> {
-    Ok(
-        match native_paint(paint, opacity, size).ok_or_else(|| unscanned("paint"))? {
-            NativePaint::Solid(color) => ResolvedPaint::Solid(color),
-            NativePaint::Linear(stops, transform) => ResolvedPaint::LinearGradient {
-                stops: ctx.builder.push_stops(stops)?,
-                transform,
-            },
-            NativePaint::Radial(stops, transform) => ResolvedPaint::RadialGradient {
-                stops: ctx.builder.push_stops(stops)?,
-                transform,
-            },
+    let paint = native_paint(paint, opacity, size).ok_or_else(|| unscanned("paint"))?;
+    if let NativePaint::Linear(stops, _) | NativePaint::Radial(stops, _) = &paint
+        && let Some(color) = constant_color(stops.iter().map(|stop| stop.color))
+    {
+        return Ok(ResolvedPaint::Solid(color));
+    }
+    Ok(match paint {
+        NativePaint::Solid(color) => ResolvedPaint::Solid(color),
+        NativePaint::Linear(stops, transform) => ResolvedPaint::LinearGradient {
+            stops: ctx.builder.push_stops(stops)?,
+            transform,
         },
-    )
+        NativePaint::Radial(stops, transform) => ResolvedPaint::RadialGradient {
+            stops: ctx.builder.push_stops(stops)?,
+            transform,
+        },
+    })
 }
 
 fn record_path(

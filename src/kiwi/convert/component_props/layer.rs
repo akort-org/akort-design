@@ -14,6 +14,7 @@ use crate::kiwi::convert::layout::{
 use crate::kiwi::convert::text::{
     FontFaces, font_name_to_kiwi, font_style_name, infer_font_weight_and_italic,
     letter_spacing_from_kiwi, letter_spacing_to_kiwi, line_height_from_kiwi, line_height_to_kiwi,
+    text_box,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
 use crate::kiwi::wire::reserve_additional;
@@ -77,6 +78,7 @@ pub(super) fn layer_from_row(
         spacing: stated(spacing_from_row(row, mode)),
         sizing: stated(sizing_from_row(row, sizing_mode, mode_from_wire(parent))),
         font: stated(font_from_row(row)),
+        text_box: stated(text_box::from_wire(row)),
         visual: None,
     };
     (!layer.is_empty()).then_some(layer)
@@ -355,6 +357,9 @@ fn row_fields(
             out.insert("letterSpacing".to_owned(), letter_spacing_to_kiwi(spacing));
         }
     }
+    if let Some(text_box) = &layer.text_box {
+        out.extend(text_box::to_wire(text_box));
+    }
     Ok(out)
 }
 
@@ -532,6 +537,28 @@ mod tests {
             ("strokeWeight", K::Float(f32::INFINITY)),
         ]);
         assert_eq!(layer_from_row(&row, None, None), None);
+    }
+
+    #[test]
+    fn a_text_box_round_trips_field_by_field() {
+        let cases = [
+            ("textAutoResize", en("NONE"), en("HEIGHT")),
+            ("textTruncation", en("ENDING"), en("DISABLED")),
+            ("maxLines", K::Int(2), K::Int(0)),
+            ("textAlignHorizontal", en("LEFT"), en("JUSTIFIED")),
+            ("textAlignVertical", en("TOP"), en("BOTTOM")),
+        ];
+        let plain = target(LayoutMode::None, LayoutMode::Horizontal);
+        for (key, one, other) in cases {
+            let [one, other] = [one, other].map(|value| {
+                let row = through_wire([(key.to_owned(), value)].into());
+                let layer = assert_round_trip(&row, &plain);
+                let written = row_fields(&layer, &plain).unwrap();
+                assert_eq!(written.keys().collect::<Vec<_>>(), [key]);
+                layer
+            });
+            assert_ne!(one, other, "{key}");
+        }
     }
 
     #[test]

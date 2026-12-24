@@ -349,6 +349,32 @@ impl<'a> Parser<'a> {
         Ok(true)
     }
 
+    pub(super) fn parse_text_align(&mut self) -> DesignResult<TextAlign> {
+        let tok = self.peek().clone();
+        let s = self.expect_ident("text align")?;
+        Ok(match s.as_str() {
+            "left" => TextAlign::Left,
+            "center" => TextAlign::Center,
+            "right" => TextAlign::Right,
+            "justified" | "justify" => TextAlign::Justified,
+            _ => return Err(self.error_at(&tok, format!("unknown text align `{s}`"), None)),
+        })
+    }
+
+    pub(super) fn parse_text_align_vertical(&mut self) -> DesignResult<TextAlignVertical> {
+        let tok = self.peek().clone();
+        let s = self.expect_ident("vertical text align")?;
+        Ok(match s.as_str() {
+            "top" => TextAlignVertical::Top,
+            "center" => TextAlignVertical::Center,
+            "bottom" => TextAlignVertical::Bottom,
+            _ => {
+                let message = format!("unknown vertical text align `{s}`");
+                return Err(self.error_at(&tok, message, None));
+            }
+        })
+    }
+
     pub(super) fn apply_text_node_attr(
         &mut self,
         node: &mut NodeRecord,
@@ -357,37 +383,12 @@ impl<'a> Parser<'a> {
     ) -> DesignResult<()> {
         match key {
             "align" => {
-                let tok = self.peek().clone();
-                let s = self.expect_ident("text align")?;
-                let a = match s.as_str() {
-                    "left" => TextAlign::Left,
-                    "center" => TextAlign::Center,
-                    "right" => TextAlign::Right,
-                    "justified" | "justify" => TextAlign::Justified,
-                    _ => {
-                        return Err(self.error_at(&tok, format!("unknown text align `{s}`"), None));
-                    }
-                };
-                node.text.get_or_insert_with(TextData::default).align = a;
+                node.text.get_or_insert_with(TextData::default).align = self.parse_text_align()?;
             }
             "align-v" => {
-                let tok = self.peek().clone();
-                let s = self.expect_ident("vertical text align")?;
-                let a = match s.as_str() {
-                    "top" => TextAlignVertical::Top,
-                    "center" => TextAlignVertical::Center,
-                    "bottom" => TextAlignVertical::Bottom,
-                    _ => {
-                        return Err(self.error_at(
-                            &tok,
-                            format!("unknown vertical text align `{s}`"),
-                            None,
-                        ));
-                    }
-                };
                 node.text
                     .get_or_insert_with(TextData::default)
-                    .align_vertical = a;
+                    .align_vertical = self.parse_text_align_vertical()?;
             }
             "auto-resize" => {
                 let tok = self.peek().clone();

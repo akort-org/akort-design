@@ -93,7 +93,7 @@ pub enum TextAutoResize {
 }
 
 /// Which sides of its box a text sets by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextGrowth {
     None,
     WidthAndHeight,
@@ -101,6 +101,17 @@ pub enum TextGrowth {
 }
 
 impl TextAutoResize {
+    pub fn new(growth: TextGrowth, truncates: bool) -> Self {
+        match (growth, truncates) {
+            (TextGrowth::None, false) => Self::None,
+            (TextGrowth::None, true) => Self::Truncate,
+            (TextGrowth::WidthAndHeight, false) => Self::WidthAndHeight,
+            (TextGrowth::WidthAndHeight, true) => Self::TruncateWidthAndHeight,
+            (TextGrowth::Height, false) => Self::Height,
+            (TextGrowth::Height, true) => Self::TruncateHeight,
+        }
+    }
+
     pub fn growth(self) -> TextGrowth {
         match self {
             Self::None | Self::Truncate => TextGrowth::None,

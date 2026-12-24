@@ -5,8 +5,8 @@ use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, Align, EllipseArc, INTERNAL_COMPONENTS_PAGE_ID, InstanceOverride,
     LayerFontOverride, LayerOverride, LayerPaddingOverride, LayerSizingOverride,
-    LayerSpacingOverride, LetterSpacing, LineHeight, NodeId, OverrideValue, PageMeta, ParseMode,
-    SizingMode,
+    LayerSpacingOverride, LayerTextBoxOverride, LetterSpacing, LineHeight, NodeId, OverrideValue,
+    PageMeta, ParseMode, SizingMode, TextAlign, TextAlignVertical, TextGrowth,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::linker::{link_project, load_project_graph};
@@ -270,13 +270,21 @@ fn full_layer_override_has_fixed_attribute_order() {
             line_height: Some(LineHeight::Pixels(20.0)),
             letter_spacing: Some(LetterSpacing::Percent(2.0)),
         }),
+        text_box: Some(LayerTextBoxOverride {
+            growth: Some(TextGrowth::Height),
+            truncates: Some(true),
+            max_lines: Some(2),
+            align: Some(TextAlign::Right),
+            align_vertical: Some(TextAlignVertical::Center),
+        }),
         visual: None,
     };
     assert_layer_line(
         layer,
         "arc=[0, 1.5, 0.5] stroke-weight=5 pt=11 pr=13 pb=14 pl=12 gap=9 row-gap=4 w=hug h=fill \
          font=\"Inter\" font-style=\"Bold\" font-weight=700 italic=true font-size=30 \
-         line-height=20 letter-spacing=2%",
+         line-height=20 letter-spacing=2% auto-resize=height truncate=true max-lines=2 \
+         align=right align-v=center",
     );
 }
 
@@ -286,6 +294,19 @@ fn single_field_layer_overrides_keep_zero_false_and_fixed() {
     let f = LayerFontOverride::default;
     let cases = [
         (LayerOverride::default(), ""),
+        (
+            LayerOverride {
+                text_box: Some(LayerTextBoxOverride {
+                    growth: Some(TextGrowth::None),
+                    truncates: Some(false),
+                    max_lines: Some(0),
+                    align: Some(TextAlign::Left),
+                    align_vertical: Some(TextAlignVertical::Top),
+                }),
+                ..Default::default()
+            },
+            "auto-resize=none truncate=false max-lines=0 align=left align-v=top",
+        ),
         (
             LayerOverride {
                 arc_data: Some(EllipseArc {

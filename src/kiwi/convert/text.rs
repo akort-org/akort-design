@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, CompiledGeometry, FontFaceData, FontSpec,
-    LetterSpacing, LineHeight, ListStyle, NodeRecord, Paint, PaintKind, PreservedFigData,
-    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextGrowth,
-    TextStyle, VariableType, WireGuid,
+    LayerTextBoxOverride, LetterSpacing, LineHeight, ListStyle, NodeRecord, Paint, PaintKind,
+    PreservedFigData, TextAutoResize, TextCase, TextData, TextDecoration, TextGrowth, TextStyle,
+    VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_message_exact_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -28,6 +28,7 @@ mod features;
 mod font_axes;
 mod font_names;
 mod run_styles;
+pub(super) mod text_box;
 
 use decoration::read_decoration;
 pub(super) use decoration::{emit_decoration, report_decoration_paints};
@@ -293,26 +294,11 @@ pub(super) fn text_data_from_nc_with_styles(
         )
     });
 
-    let align = match nc.field("textAlignHorizontal").and_then(KiwiValue::as_str) {
-        Some("CENTER") => TextAlign::Center,
-        Some("RIGHT") => TextAlign::Right,
-        Some("JUSTIFIED") => TextAlign::Justified,
-        _ => TextAlign::Left,
-    };
-    let align_vertical = match nc.field("textAlignVertical").and_then(KiwiValue::as_str) {
-        Some("CENTER") => TextAlignVertical::Center,
-        Some("BOTTOM") => TextAlignVertical::Bottom,
-        _ => TextAlignVertical::Top,
-    };
-    let truncates = nc.field("textTruncation").and_then(KiwiValue::as_str) == Some("ENDING");
-    let auto_resize = match nc.field("textAutoResize").and_then(KiwiValue::as_str) {
-        Some("WIDTH_AND_HEIGHT") if truncates => TextAutoResize::TruncateWidthAndHeight,
-        Some("WIDTH_AND_HEIGHT") => TextAutoResize::WidthAndHeight,
-        Some("HEIGHT") if truncates => TextAutoResize::TruncateHeight,
-        Some("HEIGHT") => TextAutoResize::Height,
-        _ if truncates => TextAutoResize::Truncate,
-        _ => TextAutoResize::None,
-    };
+    let text_box = text_box::from_wire(nc);
+    let auto_resize = TextAutoResize::new(
+        text_box.growth.unwrap_or(TextGrowth::None),
+        text_box.truncates.unwrap_or(false),
+    );
     let list_style = match td
         .and_then(|t| t.field("lines"))
         .and_then(KiwiValue::as_array)
@@ -324,17 +310,12 @@ pub(super) fn text_data_from_nc_with_styles(
         Some("UNORDERED_LIST") => ListStyle::Unordered,
         _ => ListStyle::None,
     };
-    let max_lines = nc
-        .field("maxLines")
-        .and_then(KiwiValue::as_i32)
-        .and_then(|v| (v > 0).then_some(v as u32));
-
     TextData {
         content,
         default_style,
         runs,
-        align,
-        align_vertical,
+        align: text_box.align.unwrap_or_default(),
+        align_vertical: text_box.align_vertical.unwrap_or_default(),
         auto_resize,
         paragraph_spacing: nc
             .field("paragraphSpacing")
@@ -347,7 +328,7 @@ pub(super) fn text_data_from_nc_with_styles(
             .filter(|v| v.is_finite())
             .unwrap_or(0.0),
         list_style,
-        max_lines,
+        max_lines: text_box.max_lines.filter(|lines| *lines > 0),
         no_fill: states_no_fill(nc),
     }
 }
@@ -715,34 +696,14 @@ pub(super) fn export_node_text_and_derived(
         "letterSpacing".to_owned(),
         letter_spacing_to_kiwi(text.default_style.letter_spacing),
     );
-    nc.insert(
-        "textAlignHorizontal".to_owned(),
-        KiwiValue::enum_named(match text.align {
-            TextAlign::Left => "LEFT",
-            TextAlign::Center => "CENTER",
-            TextAlign::Right => "RIGHT",
-            TextAlign::Justified => "JUSTIFIED",
-        }),
-    );
-    nc.insert(
-        "textAlignVertical".to_owned(),
-        KiwiValue::enum_named(match text.align_vertical {
-            TextAlignVertical::Top => "TOP",
-            TextAlignVertical::Center => "CENTER",
-            TextAlignVertical::Bottom => "BOTTOM",
-        }),
-    );
-    nc.insert(
-        "textAutoResize".to_owned(),
-        KiwiValue::enum_named(match text.auto_resize.growth() {
-            TextGrowth::None => "NONE",
-            TextGrowth::WidthAndHeight => "WIDTH_AND_HEIGHT",
-            TextGrowth::Height => "HEIGHT",
-        }),
-    );
-    if text.auto_resize.truncates() {
-        nc.insert("textTruncation".to_owned(), KiwiValue::enum_named("ENDING"));
-    }
+    let truncates = text.auto_resize.truncates();
+    nc.extend(text_box::to_wire(&LayerTextBoxOverride {
+        growth: Some(text.auto_resize.growth()),
+        truncates: truncates.then_some(true),
+        max_lines: text.max_lines,
+        align: Some(text.align),
+        align_vertical: Some(text.align_vertical),
+    }));
     if text.default_style.text_case != TextCase::Original {
         nc.insert(
             "textCase".to_owned(),
@@ -769,9 +730,6 @@ pub(super) fn export_node_text_and_derived(
             "paragraphIndent".to_owned(),
             KiwiValue::Float(text.paragraph_indent),
         );
-    }
-    if let Some(ml) = text.max_lines {
-        nc.insert("maxLines".to_owned(), KiwiValue::Int(ml as i32));
     }
     emit_ot_features(nc, &text.default_style.opentype_features, schema, |field| {
         raw_nc.is_some_and(|raw| raw.field(field).is_some())

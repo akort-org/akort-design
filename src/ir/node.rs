@@ -9,7 +9,10 @@ use crate::ir::paint::{
     StrokeWeights,
 };
 use crate::ir::property::PropertyValue;
-use crate::ir::text::{LetterSpacing, LineHeight, TextData, TextStyle};
+use crate::ir::text::{
+    LetterSpacing, LineHeight, TextAlign, TextAlignVertical, TextAutoResize, TextData, TextGrowth,
+    TextStyle,
+};
 use crate::ir::variable::VariableBindings;
 use crate::ir::{AkDesignDocument, NodeId, SourceId, WireGuid, normalize_f32};
 
@@ -253,6 +256,35 @@ impl LayerFontOverride {
     }
 }
 
+/// How a text sits in its box and what happens where it does not fit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LayerTextBoxOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth: Option<TextGrowth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncates: Option<bool>,
+    /// 0 takes the limit away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<TextAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_vertical: Option<TextAlignVertical>,
+}
+
+impl LayerTextBoxOverride {
+    fn apply_to(&self, text: &mut TextData) {
+        let growth = self.growth.unwrap_or(text.auto_resize.growth());
+        let truncates = self.truncates.unwrap_or(text.auto_resize.truncates());
+        text.auto_resize = TextAutoResize::new(growth, truncates);
+        if let Some(lines) = self.max_lines {
+            text.max_lines = (lines > 0).then_some(lines);
+        }
+        set_if_some(&mut text.align, self.align);
+        set_if_some(&mut text.align_vertical, self.align_vertical);
+    }
+}
+
 fn set_if_some<T: Copy>(target: &mut T, value: Option<T>) {
     if let Some(value) = value {
         *target = value;
@@ -273,6 +305,8 @@ pub struct LayerOverride {
     pub sizing: Option<LayerSizingOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<LayerFontOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_box: Option<LayerTextBoxOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual: Option<Box<LayerVisualOverride>>,
 }
@@ -317,6 +351,7 @@ impl LayerOverride {
             && unset(&self.spacing)
             && unset(&self.sizing)
             && unset(&self.font)
+            && unset(&self.text_box)
             && self.visual.as_ref().is_none_or(|v| v.is_empty())
     }
 
@@ -362,7 +397,7 @@ impl LayerOverride {
             .chain(self.visual.iter().flat_map(|v| v.float_values()))
     }
 
-    /// Sets the stated properties on `node`; padding and spacing need auto layout, font needs text.
+    /// Sets the stated properties on `node`; padding and spacing need auto layout, font and text box need text.
     pub fn apply_to(&self, node: &mut NodeRecord) {
         if let Some(arc) = self.arc_data {
             node.ellipse_arc = Some(arc);
@@ -396,6 +431,9 @@ impl LayerOverride {
             for run in &mut text.runs {
                 font.apply_to(&mut run.style);
             }
+        }
+        if let (Some(text_box), Some(text)) = (&self.text_box, &mut node.text) {
+            text_box.apply_to(text);
         }
         if let Some(visual) = &self.visual {
             visual.apply_to(node);

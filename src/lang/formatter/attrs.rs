@@ -8,10 +8,10 @@ use crate::ir::{
     BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, END_RADIUS, Effect,
     EffectKind, EffectValue, EffectWord, GradientStop, HUE_METHODS, HueMethod,
     INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride, LayerFontOverride, LayerOverride,
-    LetterSpacing, LineHeight, MaskKind, NodeRecord, OverrideValue, PATTERN_ALIGNMENTS,
-    PATTERN_TILES, Paint, PaintKind, PatternAlignment, PatternTileType, PatternWords,
-    PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D,
-    names_of, normalize_f32,
+    LayerTextBoxOverride, LetterSpacing, LineHeight, MaskKind, NodeRecord, OverrideValue,
+    PATTERN_ALIGNMENTS, PATTERN_TILES, Paint, PaintKind, PatternAlignment, PatternTileType,
+    PatternWords, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap, StrokeJoin,
+    TextAutoResize, TextRun, Transform2D, names_of, normalize_f32,
 };
 
 use super::module::{
@@ -20,8 +20,9 @@ use super::module::{
 use super::tokens_styles::format_text_style_attrs;
 use super::{
     escape_str, fmt_align, fmt_blend_mode, fmt_constraint_axis, fmt_f32, fmt_image_scale_mode,
-    fmt_mask_kind, fmt_stroke_align, fmt_stroke_cap, fmt_stroke_join, format_color,
-    format_token_shorthand, is_valid_ref_name, push_indent, write_ident_or_string,
+    fmt_mask_kind, fmt_stroke_align, fmt_stroke_cap, fmt_stroke_join, fmt_text_align,
+    fmt_text_align_vertical, fmt_text_auto_resize, format_color, format_token_shorthand,
+    is_valid_ref_name, push_indent, write_ident_or_string,
 };
 
 pub(super) fn format_node_geometry_attrs<'a>(
@@ -702,10 +703,32 @@ fn format_layer_override(out: &mut String, layer: &LayerOverride) {
     if let Some(font) = &layer.font {
         format_layer_font_attrs(out, font);
     }
+    if let Some(text_box) = &layer.text_box {
+        format_layer_text_box(out, text_box);
+    }
     if out.len() > attrs_start {
         out.push(' ');
     }
     out.push_str("}\n");
+}
+
+fn format_layer_text_box(out: &mut String, text_box: &LayerTextBoxOverride) {
+    if let Some(growth) = text_box.growth {
+        let growth = fmt_text_auto_resize(TextAutoResize::new(growth, false));
+        let _ = write!(out, " auto-resize={growth}");
+    }
+    if let Some(truncates) = text_box.truncates {
+        let _ = write!(out, " truncate={truncates}");
+    }
+    if let Some(lines) = text_box.max_lines {
+        let _ = write!(out, " max-lines={lines}");
+    }
+    if let Some(align) = text_box.align {
+        let _ = write!(out, " align={}", fmt_text_align(align));
+    }
+    if let Some(align) = text_box.align_vertical {
+        let _ = write!(out, " align-v={}", fmt_text_align_vertical(align));
+    }
 }
 
 fn format_layer_font_attrs(out: &mut String, font: &LayerFontOverride) {

@@ -72,6 +72,13 @@ fn full_layer(v: f32) -> LayerOverride {
             line_height: Some(LineHeight::Pixels(v)),
             letter_spacing: Some(LetterSpacing::Percent(v)),
         }),
+        text_box: Some(LayerTextBoxOverride {
+            growth: Some(TextGrowth::Height),
+            truncates: Some(true),
+            max_lines: Some(2),
+            align: Some(TextAlign::Right),
+            align_vertical: Some(TextAlignVertical::Bottom),
+        }),
         visual: Some(visual(vec![VisualField::corner_radii(
             Some(true),
             None,
@@ -278,4 +285,36 @@ fn layer_heap_bytes_count_font_strings() {
     let base = LayerOverride::default().heap_bytes();
     assert_eq!(base, std::mem::size_of::<LayerOverride>());
     assert!(full_layer(1.0).heap_bytes() >= base + "RobotoBold Italic".len());
+}
+
+#[test]
+fn layer_text_box_changes_only_what_it_states() {
+    let mut start = node();
+    let text = start.text.as_mut().expect("text");
+    text.auto_resize = TextAutoResize::WidthAndHeight;
+    text.max_lines = Some(3);
+    let apply = |text_box: LayerTextBoxOverride| {
+        let mut actual = start.clone();
+        let layer = LayerOverride {
+            text_box: Some(text_box),
+            ..LayerOverride::default()
+        };
+        layer.apply_to(&mut actual);
+        actual.text.expect("text")
+    };
+    let grown = apply(LayerTextBoxOverride {
+        growth: Some(TextGrowth::Height),
+        ..LayerTextBoxOverride::default()
+    });
+    assert_eq!(grown.auto_resize, TextAutoResize::Height);
+    assert_eq!(grown.max_lines, Some(3));
+    let cut = apply(LayerTextBoxOverride {
+        truncates: Some(true),
+        max_lines: Some(0),
+        align: Some(TextAlign::Center),
+        ..LayerTextBoxOverride::default()
+    });
+    assert_eq!(cut.auto_resize, TextAutoResize::TruncateWidthAndHeight);
+    assert_eq!((cut.max_lines, cut.align), (None, TextAlign::Center));
+    assert_eq!(cut.align_vertical, TextAlignVertical::Top);
 }

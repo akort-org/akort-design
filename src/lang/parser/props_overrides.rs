@@ -3,15 +3,15 @@ use std::collections::BTreeMap;
 use crate::error::DesignResult;
 use crate::ir::{
     ComponentPropDef, ComponentPropType, EllipseArc, InstanceOverride, LayerFontOverride,
-    LayerOverride, LayerPaddingOverride, LayerSizingOverride, LayerSpacingOverride, NodeId,
-    OverrideValue, PropertyValue, SizingMode,
+    LayerOverride, LayerPaddingOverride, LayerSizingOverride, LayerSpacingOverride,
+    LayerTextBoxOverride, NodeId, OverrideValue, PropertyValue, SizingMode, TextGrowth,
 };
 use crate::lang::lexer::TokenKind;
 
 use super::Parser;
 use super::primitives::token_desc;
 
-const LAYER_KEYS_HINT: &str = "supported attributes: arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing";
+const LAYER_KEYS_HINT: &str = "supported attributes: arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v";
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
@@ -318,6 +318,9 @@ impl<'a> Parser<'a> {
                         .get_or_insert_with(LayerFontOverride::default)
                         .letter_spacing = Some(self.parse_letter_spacing()?);
                 }
+                "auto-resize" | "truncate" | "max-lines" | "align" | "align-v" => {
+                    self.parse_layer_text_box(&key, layer.text_box.get_or_insert_default())?;
+                }
                 _ => {
                     return Err(self.error_at(
                         &key_tok,
@@ -330,6 +333,36 @@ impl<'a> Parser<'a> {
         self.leave_depth();
         self.expect_token(TokenKind::RBrace, "`}`")?;
         Ok(layer)
+    }
+
+    fn parse_layer_text_box(
+        &mut self,
+        key: &str,
+        text_box: &mut LayerTextBoxOverride,
+    ) -> DesignResult<()> {
+        match key {
+            "truncate" => text_box.truncates = Some(self.expect_bool("truncate")?),
+            "max-lines" => text_box.max_lines = Some(self.expect_u32("max-lines")?),
+            "align" => text_box.align = Some(self.parse_text_align()?),
+            "align-v" => text_box.align_vertical = Some(self.parse_text_align_vertical()?),
+            _ => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("text auto-resize")?;
+                text_box.growth = Some(match s.as_str() {
+                    "none" => TextGrowth::None,
+                    "width-and-height" => TextGrowth::WidthAndHeight,
+                    "height" => TextGrowth::Height,
+                    _ => {
+                        return Err(self.error_at(
+                            &tok,
+                            format!("unknown auto-resize `{s}` in a `layer` override"),
+                            Some("expected none, width-and-height or height; cut texts are stated with truncate"),
+                        ));
+                    }
+                });
+            }
+        }
+        Ok(())
     }
 
     fn parse_layer_sizing_mode(&mut self) -> DesignResult<SizingMode> {

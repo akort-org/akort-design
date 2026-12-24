@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, PositionedGlyph, ShapedGlyphRun,
-    ShapedText, TextData, TextDecoration, TextGrowth, TextStyle, normalize_f32,
+    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LetterSpacing, PositionedGlyph,
+    ShapedGlyphRun, ShapedText, TextData, TextDecoration, TextGrowth, TextStyle, normalize_f32,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_message_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -336,6 +336,42 @@ fn is_whitespace_at(content: &str, cluster: usize) -> bool {
         .is_some_and(char::is_whitespace)
 }
 
+/// The spaces that the shaper leaves out where a line wraps; Figma stores them behind the last letter.
+struct SpacesAtWrap<'a> {
+    /// The run that holds the last letter.
+    run: &'a ShapedGlyphRun,
+    x: f32,
+    y: f32,
+    /// Their places in the text.
+    at: std::ops::Range<usize>,
+}
+
+/// The spaces between the last letter of a line in `runs` and the next line, which starts at byte `next`. Nothing for
+/// a line that does not end with its rightmost letter: no file shows where Figma puts the spaces of such a line.
+fn spaces_at_wrap<'a>(
+    content: &str,
+    runs: &[&'a ShapedGlyphRun],
+    next: usize,
+) -> Option<SpacesAtWrap<'a>> {
+    let glyphs = || {
+        let glyphs = |run: &'a ShapedGlyphRun| run.glyphs.iter().map(move |glyph| (run, glyph));
+        runs.iter().copied().flat_map(glyphs)
+    };
+    let (run, last) = glyphs().max_by_key(|(_, glyph)| glyph.cluster)?;
+    if glyphs().any(|(_, glyph)| glyph.x > last.x) {
+        return None;
+    }
+    let before = content.get(..next)?;
+    let start = before.trim_end_matches(' ').len();
+    let start = start.max(last.cluster as usize + 1);
+    (start < next).then_some(SpacesAtWrap {
+        run,
+        x: last.x + last.x_advance,
+        y: last.y,
+        at: start..next,
+    })
+}
+
 pub(super) fn build_derived_text_from_shaped(
     text: &TextData,
     char_style_ids: &[u32],
@@ -365,14 +401,19 @@ pub(super) fn build_derived_text_from_shaped(
     let shown: usize = shaped.runs.iter().map(|run| run.glyphs.len()).sum();
     let dots = shaped.cut.as_ref().map_or(0, |cut| cut.dots);
     let dots = shown.saturating_sub(dots)..shown;
-    let first_character = |runs: &[&ShapedGlyphRun]| {
+    let (mut placed, mut dots_end) = (0_usize, shown);
+    let first_cluster = |runs: &[&ShapedGlyphRun]| {
         let glyphs = runs.iter().flat_map(|run| &run.glyphs);
-        let first = glyphs.map(|g| g.cluster as usize).min();
-        first.map(|cluster| utf8_offset_to_utf16(&text.content, cluster) as u32)
+        glyphs.map(|g| g.cluster as usize).min()
     };
-    let starts: Vec<_> = line_groups
+    let first_clusters: Vec<_> = line_groups
         .values()
-        .map(|runs| first_character(runs))
+        .map(|runs| first_cluster(runs))
+        .collect();
+    let u16_at = |cluster: usize| utf8_offset_to_utf16(&text.content, cluster) as u32;
+    let starts: Vec<_> = first_clusters
+        .iter()
+        .map(|cluster| cluster.map(u16_at))
         .collect();
 
     for (line, runs) in line_groups.values().enumerate() {
@@ -380,6 +421,8 @@ pub(super) fn build_derived_text_from_shaped(
         let line_x = runs.iter().map(|run| run.x).fold(f32::INFINITY, f32::min);
         let line_x = if line_x.is_finite() { line_x } else { 0.0 };
         let mut line_end = line_x;
+        let next = first_clusters.get(line + 1).copied().flatten();
+        let mut left_out = next.and_then(|next| spaces_at_wrap(&text.content, runs, next));
         let mut heights = LineHeights::default();
 
         for run in runs {
@@ -417,7 +460,7 @@ pub(super) fn build_derived_text_from_shaped(
 
             for g in &run.glyphs {
                 let u16_i = utf8_offset_to_utf16(&text.content, g.cluster as usize);
-                let stands_for_dots = dots.contains(&glyphs.len());
+                let stands_for_dots = dots.contains(&placed);
                 if u16_i < logical_offsets.len() && !stands_for_dots {
                     logical_offsets[u16_i] = (g.x - line_x).max(0.0);
                 }
@@ -447,7 +490,7 @@ pub(super) fn build_derived_text_from_shaped(
                     line_end = line_end.max(g.x + grid_advance(adv) * run.font_size);
                 }
                 let cluster = g.cluster as usize;
-                if glyphs.len() < shown {
+                if placed < shown {
                     decorations.push(
                         char_style_ids.get(u16_i).copied().unwrap_or(0),
                         run_style_for_cluster(text, cluster).unwrap_or(&text.default_style),
@@ -471,6 +514,38 @@ pub(super) fn build_derived_text_from_shaped(
                     gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(b));
                 }
                 glyphs.push(KiwiValue::Object(gm));
+                placed += 1;
+                if placed == shown {
+                    dots_end = glyphs.len();
+                }
+            }
+
+            let spaces = left_out.take_if(|spaces| std::ptr::eq(spaces.run, *run));
+            let advance = outlines.as_ref().and_then(EmOutlines::space_advance);
+            let Some((spaces, advance)) = spaces.zip(advance) else {
+                continue;
+            };
+            let mut x = spaces.x;
+            for at in spaces.at {
+                let style = run_style_for_cluster(text, at).unwrap_or(&text.default_style);
+                let end = x + grid_advance(advance) * run.font_size;
+                line_end = line_end.max(end);
+                let character = u16_at(at);
+                if let Some(offset) = logical_offsets.get_mut(character as usize) {
+                    *offset = (x - line_x).max(0.0);
+                }
+                glyphs.push(KiwiValue::Object(kv_map([
+                    ("position", vector_to_kiwi(x, spaces.y)),
+                    ("fontSize", KiwiValue::Float(run.font_size)),
+                    ("firstCharacter", KiwiValue::Uint(character)),
+                    ("advance", KiwiValue::Float(advance)),
+                    ("rotation", KiwiValue::Float(0.0)),
+                ])));
+                x = end
+                    + match style.letter_spacing {
+                        LetterSpacing::Pixels(spacing) => spacing,
+                        LetterSpacing::Percent(spacing) => spacing * 0.01 * run.font_size,
+                    };
             }
         }
 
@@ -515,7 +590,7 @@ pub(super) fn build_derived_text_from_shaped(
     };
     let layout_sz = vector_to_kiwi(box_width, height);
     let trunc_i = match (&shaped.cut, shaped.truncated) {
-        (Some(_), _) => shown as i32,
+        (Some(_), _) => dots_end as i32,
         (None, true) => u16_len as i32,
         (None, false) => -1,
     };
@@ -555,6 +630,29 @@ mod tests {
             map.insert("firstCharacter".to_owned(), KiwiValue::Uint(fc));
         }
         KiwiValue::Object(map)
+    }
+
+    #[test]
+    fn spaces_at_a_wrap_follow_the_last_letter() {
+        let glyph = |cluster, x| PositionedGlyph {
+            cluster,
+            x,
+            x_advance: 7.0,
+            ..PositionedGlyph::default()
+        };
+        let run = |glyphs| ShapedGlyphRun {
+            glyphs,
+            ..ShapedGlyphRun::default()
+        };
+        let line = run(vec![glyph(0, 0.0), glyph(1, 7.0)]);
+        let found = |content, next| {
+            spaces_at_wrap(content, &[&line], next).map(|spaces| (spaces.x, spaces.at))
+        };
+        assert_eq!(found("ab  cd", 4), Some((14.0, 2..4)));
+        assert_eq!(found("abcd", 2), None, "wrapped between letters");
+        assert_eq!(found("ab \ncd", 4), None, "a line break is no space");
+        let from_right = run(vec![glyph(1, 0.0), glyph(0, 7.0)]);
+        assert!(spaces_at_wrap("ab cd", &[&from_right], 3).is_none());
     }
 
     #[test]

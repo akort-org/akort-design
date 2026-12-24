@@ -170,6 +170,12 @@ impl<'f> EmOutlines<'f> {
         Some(advance / self.units_per_em)
     }
 
+    /// The advance of the space in this font.
+    pub(crate) fn space_advance(&self) -> Option<f32> {
+        let glyph = self.font.charmap().map(' ')?;
+        self.advance(u16::try_from(glyph.to_u32()).ok()?)
+    }
+
     pub(crate) fn draw(&self, glyph_id: u16, pen: &mut impl OutlinePen) -> bool {
         // skrifa rounds points to 1/64 px, so draw at one px per font unit and divide.
         let size = SkrifaSize::new(self.units_per_em);

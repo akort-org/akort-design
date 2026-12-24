@@ -62,6 +62,15 @@ fn render(
     read.unwrap().0
 }
 
+/// [`fill`] in a colour that needs no backdrop, which would take memory of its own.
+fn opaque_fill(path: PathId) -> PaintCmd {
+    let mut command = fill(path);
+    if let PaintCmd::FillPath { paint, .. } = &mut command {
+        *paint = ResolvedPaint::Solid(ColorRgba::new(0.2, 0.4, 0.6, 1.0));
+    }
+    command
+}
+
 fn diagnostic(code: &str) -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: code.to_owned(),
@@ -435,7 +444,7 @@ fn idle_textures_of_a_frame_near_the_vram_cap_do_not_block_its_readback() {
     let _pin = leave_vram(&rig, 1024 * MIB as u64);
     // The 2x frame takes 1060 of 1073 MB, and the staging buffer needs 20 MB more.
     let view = target([1.0, 0.0, 0.0], 1.0, [2000, 2500]);
-    let (dl, mut found) = (list_of(vec![fill(PathId(0))]), Vec::new());
+    let (dl, mut found) = (list_of(vec![opaque_fill(PathId(0))]), Vec::new());
     let rendered = render_display_list_to_rgba_blocking(rig.resources(), &dl, view, &mut found);
     assert_eq!(rendered.unwrap().0.len(), 2000 * 2500 * 4);
     assert!(found.is_empty(), "{found:?}");
@@ -660,7 +669,7 @@ fn a_frame_that_meets_the_cap_midway_ends_at_2x_in_smaller_slices() {
         let path = b
             .push_tiny_skia_path(&PathBuilder::from_rect(rect))
             .unwrap();
-        b.push_cmd(fill(path)).unwrap();
+        b.push_cmd(opaque_fill(path)).unwrap();
     });
     let readback = render_display_list_to_rgba_blocking(
         rig.resources(),

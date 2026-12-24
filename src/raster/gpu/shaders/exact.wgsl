@@ -8,12 +8,19 @@ const SAMPLE_OFFSETS: array<vec2<f32>, 4> = array<vec2<f32>, 4>(
     vec2<f32>(0.625, 0.875),
 );
 
+const BYTE_TO_UNIT: f32 = 0.003921568627451;
+
 // S1: the bytes an RGBA8 target keeps for a shader value; negative values and NaN give 0.
 fn store(value: vec4<f32>) -> vec4<u32> {
     let level = vec4<u32>(clamp(value, vec4<f32>(0.0), vec4<f32>(1.0)) * 4096.0);
     let bytes = (level * 255u + vec4<u32>(2047u)) >> vec4<u32>(12u);
     // The bits of NaN lie above those of infinity, and the sign bit above both.
     return select(vec4<u32>(0u), bytes, bitcast<vec4<u32>>(value) <= vec4<u32>(0x7f800000u));
+}
+
+// What an RGBA8 target has to receive so that it keeps these bytes.
+fn target_color(bytes: vec4<u32>) -> vec4<f32> {
+    return vec4<f32>(bytes) * BYTE_TO_UNIT;
 }
 
 // S2: a stored premultiplied source over a premultiplied destination.

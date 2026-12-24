@@ -24,32 +24,84 @@ use super::adapter;
 
 pub const MODES: [FigmaRounding; 2] = [FigmaRounding::Export, FigmaRounding::Plugin];
 
-/// The only asset: an opaque image of 61 x 43 texels.
+/// The asset hash of an opaque image of 61 x 43 texels.
 pub const PHOTO: &str = "photo";
+
+/// Side of every [`Sprite`] in texels.
+pub const SPRITE_SIDE: u32 = 8;
+
+/// Small images by the alpha of their texels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sprite {
+    Opaque,
+    /// Alpha 0 and 255 next to each other.
+    Binary,
+    Partial,
+}
+
+impl Sprite {
+    pub const ALL: [Self; 3] = [Self::Opaque, Self::Binary, Self::Partial];
+
+    /// Its asset hash.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Opaque => "opaque",
+            Self::Binary => "binary",
+            Self::Partial => "partial",
+        }
+    }
+
+    fn straight(self, [x, y]: [u32; 2]) -> [u8; 4] {
+        let alpha = match self {
+            Self::Opaque => 255,
+            Self::Binary => ((x * 5 + y * 3) % 4 / 2 * 255) as u8,
+            Self::Partial => ((y * SPRITE_SIDE + x) * 4 + 1) as u8,
+        };
+        [(x * 36) as u8, (y * 33) as u8, 90, alpha]
+    }
+
+    /// The bytes of a texel as they are uploaded.
+    pub fn premultiplied(self, at: [u32; 2]) -> [u8; 4] {
+        let [r, g, b, a] = self.straight(at);
+        let color = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+        [color.red(), color.green(), color.blue(), color.alpha()]
+    }
+}
+
+fn png(width: u32, height: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(texel(x, y)))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
 
 struct Assets {
     photo: Vec<u8>,
+    sprites: [Vec<u8>; 3],
 }
 
 impl Assets {
     /// Neighbouring texels differ in every channel.
     fn new() -> Self {
-        let mut out = Cursor::new(Vec::new());
-        image::RgbaImage::from_fn(61, 43, |x, y| {
+        let photo = png(61, 43, |x, y| {
             let channel = |a: u32, b: u32| ((x * a + y * b) % 256) as u8;
-            image::Rgba([channel(83, 131), channel(151, 59), channel(37, 197), 255])
-        })
-        .write_to(&mut out, image::ImageFormat::Png)
-        .unwrap();
-        Self {
-            photo: out.into_inner(),
-        }
+            [channel(83, 131), channel(151, 59), channel(37, 197), 255]
+        });
+        let sprites =
+            Sprite::ALL.map(|sprite| png(SPRITE_SIDE, SPRITE_SIDE, |x, y| sprite.straight([x, y])));
+        Self { photo, sprites }
     }
 }
 
 impl AssetLookup for Assets {
     fn get_asset(&self, hash: &str) -> Option<&[u8]> {
-        (hash == PHOTO).then_some(self.photo.as_slice())
+        if hash == PHOTO {
+            return Some(&self.photo);
+        }
+        let mut sprites = Sprite::ALL.iter().zip(&self.sprites);
+        let (_, png) = sprites.find(|(sprite, _)| sprite.name() == hash)?;
+        Some(png)
     }
 }
 

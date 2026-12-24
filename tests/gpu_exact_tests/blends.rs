@@ -84,6 +84,31 @@ fn layer(
     }
 }
 
+/// S1 of a straight colour.
+fn tinted((ink, opacity): ([u8; 3], f32)) -> [u8; 4] {
+    let [r, g, b, _] = opaque(ink).map(|byte| f32::from(byte) / 255.0 * opacity);
+    [r, g, b, opacity].map(store)
+}
+
+fn blended_fill(
+    b: &mut DisplayListBuilder,
+    rect: [f32; 4],
+    (ink, opacity): ([u8; 3], f32),
+    mode: BlendMode,
+) {
+    let path = rect_path(b, rect);
+    let mut command = fill(path, opaque(ink));
+    if let PaintCmd::FillPath {
+        blend_mode,
+        paint: ResolvedPaint::Solid(color),
+        ..
+    } = &mut command
+    {
+        (*blend_mode, color.a) = (mode, opacity);
+    }
+    b.push_cmd(command).unwrap();
+}
+
 /// Columns of backdrops, crossed by rows of sources that `draw` adds; `source` is what it stores.
 fn assert_crossed(
     what: &str,
@@ -128,26 +153,9 @@ fn a_fill_blends_its_stored_colour_in_every_mode() {
     let Some(mut gpu) = Gpu::open("a_fill_blends_its_stored_colour_in_every_mode") else {
         return;
     };
-    // Normal fills still go through fixed-function blending.
-    for mode in &BLEND_MODES[1..] {
-        let draw = |b: &mut DisplayListBuilder, rect, (ink, opacity)| {
-            let path = rect_path(b, rect);
-            let mut command = fill(path, opaque(ink));
-            if let PaintCmd::FillPath {
-                blend_mode,
-                paint: ResolvedPaint::Solid(color),
-                ..
-            } = &mut command
-            {
-                (*blend_mode, color.a) = (*mode, opacity);
-            }
-            b.push_cmd(command).unwrap();
-        };
-        let source = |(ink, opacity): ([u8; 3], f32)| {
-            let [r, g, b, _] = opaque(ink).map(|byte| f32::from(byte) / 255.0 * opacity);
-            [r, g, b, opacity].map(store)
-        };
-        assert_crossed("fill", &mut gpu, *mode, draw, source);
+    for mode in BLEND_MODES {
+        let draw = |b: &mut _, rect, ink| blended_fill(b, rect, ink, mode);
+        assert_crossed("fill", &mut gpu, mode, draw, tinted);
     }
 }
 
@@ -228,6 +236,113 @@ fn a_closed_form_shadow_blends_in_every_mode() {
                 samples.over(samples.over(below, texel, pass), texel, pass)
             });
             let what = format!("{shadow:?}, {:?}", view.canvas);
+            assert_exact(&what, view, &gpu.premultiplied(&dl, view), &expected);
+        }
+    }
+}
+
+/// How a frame starts, before the first draw blends with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Transparent,
+    Coloured,
+    /// An isolated layer, which is transparent as well.
+    Layer,
+    /// A pass-through group, which starts with the pixels of a transparent parent.
+    Seeded,
+}
+
+#[test]
+fn every_mode_gives_the_source_where_nothing_was_drawn() {
+    let name = "every_mode_gives_the_source_where_nothing_was_drawn";
+    let Some(mut gpu) = Gpu::open(name) else {
+        return;
+    };
+    const PAPER: [u8; 4] = [200, 60, 90, 255];
+    let ink = |alpha: u32| {
+        (
+            [alpha * 7 % 256, 255 - alpha, 90].map(|v| v as u8),
+            alpha as f32 / 255.0,
+        )
+    };
+    // Cells beside each other, so that each one meets the frame as it started.
+    let cell = |alpha: u32| {
+        let [x, y] = [alpha % 16, alpha / 16].map(|v| (v * CELL) as f32);
+        [x, y, x + CELL as f32, y + CELL as f32]
+    };
+    let starts = [
+        Start::Transparent,
+        Start::Coloured,
+        Start::Layer,
+        Start::Seeded,
+    ];
+    for (mode, start, as_layer) in BLEND_MODES.into_iter().flat_map(|mode| {
+        starts
+            .into_iter()
+            .flat_map(move |start| [false, true].map(|as_layer| (mode, start, as_layer)))
+    }) {
+        let dl = list(|b| {
+            let open = match start {
+                Start::Transparent | Start::Coloured => None,
+                Start::Layer => Some((
+                    PaintCmd::PushIsolatedLayer {
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        layer_blur_radius: None,
+                        bg_blurs: Vec::new(),
+                        bounds_hint: None,
+                    },
+                    PaintCmd::PopIsolatedLayer,
+                )),
+                Start::Seeded => Some((
+                    PaintCmd::PushPassThroughLayer {
+                        opacity: 1.0,
+                        layer_blur_radius: None,
+                        max_bg_blur_radius: 0.0,
+                        roi_scene_bounds: None,
+                    },
+                    PaintCmd::PopPassThroughLayer,
+                )),
+            };
+            let (open, close) = open.unzip();
+            if let Some(open) = open {
+                b.push_cmd(open).unwrap();
+            }
+            for alpha in 0..=255 {
+                if as_layer {
+                    layer(b, cell(alpha), ink(alpha), mode);
+                } else {
+                    blended_fill(b, cell(alpha), ink(alpha), mode);
+                }
+            }
+            if let Some(close) = close {
+                b.push_cmd(close).unwrap();
+            }
+        });
+        let below = if start == Start::Coloured {
+            PAPER
+        } else {
+            [0; 4]
+        };
+        let view = View {
+            size: [16 * CELL; 2],
+            canvas: Canvas::Double,
+            background: (start == Start::Coloured).then(|| unit(PAPER)),
+            rounding: MODES[0],
+        };
+        let expected = four_passes(view, |at| {
+            let [column, row] = at.map(|v| v / 32 / CELL);
+            let ink = ink(row * 16 + column);
+            let source = if as_layer { faded(ink) } else { tinted(ink) };
+            if start != Start::Coloured {
+                assert_eq!(blend(mode, source, below), source, "{mode:?}");
+                return source;
+            }
+            blend(mode, source, below)
+        });
+        for always_copy in [false, true] {
+            gpu.always_copy_backdrops(always_copy);
+            let what = format!("{mode:?}, {start:?}, layer {as_layer}, copy {always_copy}");
             assert_exact(&what, view, &gpu.premultiplied(&dl, view), &expected);
         }
     }

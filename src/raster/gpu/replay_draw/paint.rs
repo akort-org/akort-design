@@ -12,11 +12,14 @@ use crate::ir::{CapabilityDiagnostic, ImageFilters, ImageScaleMode, Transform2D}
 use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
 use crate::raster::exact::paint_space::NodeBox;
+use crate::raster::exact::store;
 use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
+use crate::raster::gpu::images::alpha::ImageAlpha;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_REPEAT, PAINT_KIND_ANGULAR,
-    PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PaintUniform,
+    PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_NEAREST, PAINT_FLAG_REPEAT,
+    PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL,
+    PAINT_KIND_SOLID, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::transforms::transform2d_to_affine;
@@ -30,6 +33,29 @@ pub(super) struct ReadyPaint {
     pub(super) image: Option<Arc<GpuImage>>,
     /// Node-local area of a letterboxed image, outside of which nothing is painted.
     pub(super) fit_area: Option<PathData>,
+}
+
+impl ReadyPaint {
+    /// Whether every fragment has stored alpha 0 or 255, so that fixed-function blending is exact.
+    pub(super) fn is_direct(&self) -> bool {
+        let uniform = &self.uniform;
+        if uniform.paint_kind == PAINT_KIND_SOLID {
+            let [_, _, _, alpha] = uniform.color;
+            return matches!(store(alpha * uniform.opacity), 0 | 255);
+        }
+        // Gradients read even when they are opaque, because dither may lower their stored alpha to 254.
+        let Some(image) = &self.image else {
+            return false;
+        };
+        let one_texel = uniform.flags & PAINT_FLAG_NEAREST != 0;
+        uniform.opacity >= 1.0
+            && match image.alpha() {
+                ImageAlpha::Opaque => true,
+                // Several texels in one fragment would mix 0 and 255.
+                ImageAlpha::Binary => one_texel,
+                ImageAlpha::Partial => false,
+            }
+    }
 }
 
 /// The image settings that place an image in its node; the default is a plain `Fill`.

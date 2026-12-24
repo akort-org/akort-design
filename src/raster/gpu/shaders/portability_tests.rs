@@ -40,10 +40,12 @@ const ALLOWED: [(&str, &str); 6] = [
 /// Offending functions and the lane of the exact colour work that cleans each of them.
 type Debts = &'static [(&'static str, &'static str)];
 
-const PAINT: Debts = &[
+const GRADIENT: Debts = &[
     ("sample_stops", "5c"),
     ("angular_param", "5c"),
     ("eval_paint", "5c"),
+];
+const IMAGE: Debts = &[
     ("sample_image", "5d"),
     ("apply_image_filters", "5d"),
     ("quantize_unorm8", "5d"),
@@ -51,12 +53,15 @@ const PAINT: Debts = &[
 const LERP: Debts = &[("lerp_premul", "4b")];
 
 /// Entry points that may keep such operations for now; a clean function must leave the list.
-const TO_CLEAN: [(&str, &str, &[Debts]); 14] = [
-    ("paint.wgsl", "fs_paint_src_over", &[PAINT]),
-    ("paint.wgsl", "fs_paint_mask_src_over", &[PAINT]),
-    ("paint.wgsl", "fs_paint_high_winding", &[PAINT]),
-    ("blend.wgsl", "fs_paint_blend_msaa", &[PAINT]),
-    ("blend.wgsl", "fs_paint_blend_high_winding", &[PAINT]),
+const TO_CLEAN: [(&str, &str, &[Debts]); 13] = [
+    ("paint.wgsl", "fs_paint_direct", &[IMAGE]),
+    ("paint.wgsl", "fs_paint_direct_high_winding", &[IMAGE]),
+    ("blend.wgsl", "fs_paint_blend_msaa", &[GRADIENT, IMAGE]),
+    (
+        "blend.wgsl",
+        "fs_paint_blend_high_winding",
+        &[GRADIENT, IMAGE],
+    ),
     ("composite.wgsl", "fs_bg_blur_lerp_msaa", &[LERP]),
     ("composite.wgsl", "fs_normal_bg_blur_lerp", &[LERP]),
     ("composite.wgsl", "fs_passthrough_lerp", &[LERP]),

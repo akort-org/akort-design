@@ -22,6 +22,8 @@ mod tent_reference;
 #[cfg(feature = "gpu")]
 mod tent_shadows;
 #[cfg(feature = "gpu")]
+mod translucent;
+#[cfg(feature = "gpu")]
 mod untouched_edges;
 
 #[cfg(not(feature = "gpu"))]

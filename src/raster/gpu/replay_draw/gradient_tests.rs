@@ -239,7 +239,11 @@ fn stop_reads_grow_with_the_logarithm_of_the_stop_count() {
     ] {
         assert_eq!(gradient_stop_reads(count), reads, "{count} stops");
     }
-    let whole = gradient_cost(u32::MAX, [u32::MAX; 2], true);
+    let endless = PaintUniform {
+        stop_count: u32::MAX,
+        ..white_uniform([1; 2])
+    };
+    let whole = cover_read_cost(&endless, [u32::MAX; 2], true, false);
     assert_eq!(whole, GpuCost::new(0, u64::MAX));
 }
 
@@ -293,7 +297,7 @@ fn rejection<T>(result: DesignResult<T>) -> (&'static str, u64, u64) {
 }
 
 #[test]
-fn every_cover_route_charges_stop_reads_at_its_shading_rate() {
+fn every_cover_route_charges_stop_reads_and_backdrops_per_sample() {
     let Some(mut gpu) = Gpu::open("every_cover_route_charges_stop_reads") else {
         return;
     };
@@ -318,20 +322,26 @@ fn every_cover_route_charges_stop_reads_at_its_shading_rate() {
         .unwrap();
         session.work.texel_ops() - before
     };
-    // Five stops take 8 reads; the 20x10 quad shades up to 30 pixels twice, or 4 samples per pixel.
-    let (per_pixel, per_sample) = (8 * (200 + 30), 8 * 4 * 200);
-    let solid = ResolvedPaint::Solid(COLORS[0]);
-    for (name, path, blend_mode, reads) in [
-        ("stencil", Some(plain), BlendMode::Normal, per_pixel),
-        ("mask", None, BlendMode::Normal, per_pixel),
-        ("winding", Some(wound), BlendMode::Normal, per_sample),
-        ("stencil", Some(plain), BlendMode::Multiply, per_sample),
-        ("mask", None, BlendMode::Multiply, per_sample),
-        ("winding", Some(wound), BlendMode::Multiply, per_sample),
+    let samples = 4 * 200;
+    let [opaque, translucent] = [COLORS[0], COLORS[3]].map(ResolvedPaint::Solid);
+    // Nothing lies below the first draw, so only later ones copy what they read.
+    texels(Some(plain), &opaque, BlendMode::Normal);
+    for (name, path) in [
+        ("stencil", Some(plain)),
+        ("mask", None),
+        ("winding", Some(wound)),
     ] {
-        let base = texels(path, &solid, blend_mode);
-        let total = texels(path, &shaded, blend_mode);
-        assert_eq!(total - base, reads, "{blend_mode:?} {name} cover");
+        for blend_mode in [BlendMode::Normal, BlendMode::Multiply] {
+            let base = texels(path, &translucent, blend_mode);
+            let total = texels(path, &shaded, blend_mode);
+            // Five stops take 8 reads.
+            assert_eq!(total - base, 8 * samples, "{blend_mode:?} {name} cover");
+        }
+        let [direct, read] =
+            [&opaque, &translucent].map(|paint| texels(path, paint, BlendMode::Normal));
+        // Coverage in a mask may be grey under any paint.
+        let copy_and_load = if path.is_some() { 2 * samples } else { 0 };
+        assert_eq!(read - direct, copy_and_load, "{name} cover");
     }
     session.flush_and_wait().unwrap();
     drop(session);
@@ -341,7 +351,7 @@ fn every_cover_route_charges_stop_reads_at_its_shading_rate() {
 #[test]
 fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
     const SIZE: [u32; 2] = [1440, 900];
-    const STOP_READS: u64 = 20 * (1440 * 900 + 1440 + 900);
+    const SAMPLES: u64 = 4 * 1440 * 900;
     let Some(mut gpu) = Gpu::open("full_frames_of_16384_stops_fit_the_cap") else {
         return;
     };
@@ -359,8 +369,10 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
     let (budget, mut found) = (RequestMemoryBudget::new(64 * MIB), Vec::new());
     let mut session = open_session(&mut gpu, &budget, &mut found, SIZE);
     session.work = GpuWorkTracker::default();
-    draw(&mut session, &ResolvedPaint::Solid(COLORS[0])).unwrap();
-    let cost = session.work.texel_ops() + STOP_READS;
+    draw(&mut session, &ResolvedPaint::Solid(COLORS[3])).unwrap();
+    let cover = session.work.texel_ops() + 20 * SAMPLES;
+    // From the second draw on, each copies the one below it.
+    let cost = cover + SAMPLES;
     session.work = GpuWorkTracker::with_caps(100, cost);
     draw(&mut session, &shaded).unwrap();
     assert_eq!(session.work.texel_ops(), cost);
@@ -371,7 +383,12 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
     for _ in 0..fitting {
         draw(&mut session, &shaded).unwrap();
     }
-    let attempted = (fitting + 1) * cost;
+    let drawn = fitting * cost;
+    let attempted = if drawn + cover > MAX_GPU_TEXEL_OPS {
+        drawn + cover
+    } else {
+        drawn + cost
+    };
     let expected = ("MAX_GPU_TEXEL_OPS", attempted, MAX_GPU_TEXEL_OPS);
     assert_eq!(rejection(draw(&mut session, &shaded)), expected);
     // Dropped unsubmitted, so the GPU never runs the repeated frames.
@@ -381,8 +398,8 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
     let path = path_data(&dl, full).unwrap();
     let clip = session.flatten(path, NonZero, &Transform2D::identity().into());
     session.push_clip(Arc::new(clip.unwrap()), false).unwrap();
-    session.work = GpuWorkTracker::with_caps(100, cost - 1);
-    let expected = ("MAX_GPU_TEXEL_OPS", cost, cost - 1);
+    session.work = GpuWorkTracker::with_caps(100, cover - 1);
+    let expected = ("MAX_GPU_TEXEL_OPS", cover, cover - 1);
     assert_eq!(rejection(draw(&mut session, &shaded)), expected);
     let charged = (session.work.draw_calls(), session.work.texel_ops());
     assert_eq!(charged, (0, 0));

@@ -5,8 +5,8 @@ use wgpu::BindingResource::{Sampler, TextureView as View};
 use super::super::device::PooledTexture;
 use super::super::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
 use super::super::pack::{
-    COMPOSITE_MODE_BG_BLUR_LERP, CompositeUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_NEAREST,
-    PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
+    COMPOSITE_MODE_BG_BLUR_LERP, CompositeUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP,
+    PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
 };
 use super::super::pipelines::paint_uniform_binding;
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadSlice};
@@ -175,8 +175,11 @@ pub(super) fn composite_image(
     };
     // The cover loads image and backdrop per sample.
     session.charge(covers_cost(1, 2, visible.size()))?;
-    let backdrop = session.copy_backdrop_msaa(visible)?;
-    let paint = image_paint(target, origin, size, opacity, blend_mode);
+    let backdrop = session.backdrop_unless_blank(visible)?;
+    let mut paint = image_paint(target, origin, size, opacity, blend_mode);
+    if backdrop.is_none() {
+        paint.flags |= PAINT_FLAG_BLANK_BACKDROP;
+    }
     let ([x0, y0], [width, height]) = (origin.map(|v| v as f32), to_f32(size));
     let [x1, y1] = [x0 + width, y0 + height];
     let quad = [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]];
@@ -197,8 +200,9 @@ pub(super) fn composite_image(
         View(&dummies.dummy_msaa_4x_r16f),
     ];
     let inputs = bind_group(session, &layouts.paint_bg1_bgl, &inputs);
-    let backdrop = view_of(&backdrop);
-    let below = [View(&backdrop), View(&dummies.dummy_rgba_1x)];
+    let backdrop = backdrop.as_ref().map(view_of);
+    let backdrop = backdrop.as_ref().unwrap_or(&dummies.dummy_msaa_4x_rgba);
+    let below = [View(backdrop), View(&dummies.dummy_rgba_1x)];
     let below = bind_group(session, &layouts.blend_bg2_bgl, &below);
 
     let pass = session.frame_pass(visible)?;

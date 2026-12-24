@@ -6,6 +6,7 @@ use std::sync::Arc;
 use sha2::{Digest as _, Sha256};
 use tiny_skia::{Pixmap, Transform};
 
+use self::alpha::ImageAlpha;
 use super::device::{GpuContext, GpuVramBudget, PoolTextureFormat, TextureKey, VramReservation};
 #[cfg(not(target_arch = "wasm32"))]
 use super::readback::wait_for_submission;
@@ -18,6 +19,8 @@ use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedAsset, tile
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, PaintCmd};
 use crate::raster::{alloc_budgeted_pixmap, push_diagnostic_dedup_into};
 use crate::traits::AssetLookup;
+
+pub(super) mod alpha;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ImageKey {
@@ -57,6 +60,7 @@ impl ImageKey {
 pub struct GpuImage {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    alpha: ImageAlpha,
     diagnostics: Vec<CapabilityDiagnostic>,
     reduction: Option<ImageReduction>,
     vram: Arc<VramReservation>,
@@ -69,6 +73,11 @@ impl GpuImage {
 
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+
+    /// Which alpha its texels have.
+    pub(super) fn alpha(&self) -> ImageAlpha {
+        self.alpha
     }
 
     /// Size of the texture, which is smaller than the source of a reduced image.
@@ -392,6 +401,7 @@ impl GpuImageCache {
         Ok(GpuImage {
             texture,
             view,
+            alpha: ImageAlpha::of(pixels),
             diagnostics: Vec::new(),
             reduction: None,
             vram: texture_res,

@@ -47,13 +47,14 @@ const PAINT_GREEN: u32 = 1;
 const PAINT_WHITE: u32 = 2;
 const PAINT_MULTIPLY: u32 = 3;
 const PAINT_MULTIPLY_MASK: u32 = 4;
+const PAINT_RED_MASK: u32 = 5;
 
 /// Bind group families for `Draws::post`.
 const BLUR: usize = 0;
 const MORPH: usize = 1;
 const COMPOSITE: usize = 2;
 
-fn paints() -> [PaintUniform; 5] {
+fn paints() -> [PaintUniform; 6] {
     let solid = |color, flags| PaintUniform {
         color,
         space: PaintSpace::default(),
@@ -73,6 +74,7 @@ fn paints() -> [PaintUniform; 5] {
         solid([1.0; 4], 0),
         solid([1.0, 0.6, 0.2, 1.0], multiply),
         solid([1.0, 0.6, 0.2, 1.0], multiply | PAINT_FLAG_MASK),
+        solid([1.0, 0.0, 0.0, 1.0], PAINT_FLAG_MASK),
     ]
 }
 

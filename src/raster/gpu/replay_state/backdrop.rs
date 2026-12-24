@@ -32,9 +32,27 @@ impl Backdrop {
     pub(super) fn drawn(&mut self, area: FrameArea) {
         self.stale.add(area);
     }
+
+    /// Whether `area` is known to be transparent without a copy.
+    fn is_blank(&self, area: FrameArea) -> bool {
+        let nothing_drawn = self.copy.is_none() && self.stale.within(area).is_empty();
+        nothing_drawn && self.clear == wgpu::Color::TRANSPARENT
+    }
 }
 
 impl GpuReplaySession<'_> {
+    /// [`Self::copy_backdrop_msaa`], or `None` where the frame is still transparent.
+    pub(in crate::raster::gpu) fn backdrop_unless_blank(
+        &mut self,
+        area: FrameArea,
+    ) -> DesignResult<Option<PooledTexture>> {
+        let is_blank = self.current_frame()?.backdrop.is_blank(area);
+        if is_blank && !self.ctx.always_copy_backdrops {
+            return Ok(None);
+        }
+        self.copy_backdrop_msaa(area).map(Some)
+    }
+
     /// The frame's samples in `area` as they are now, for a draw that covers no more; elsewhere they may be older.
     ///
     /// All reads of one frame share this texture, so it changes with the next read after a draw.

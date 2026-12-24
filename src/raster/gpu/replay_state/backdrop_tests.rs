@@ -144,3 +144,28 @@ fn gpu_the_view_that_effects_get_of_a_frame_cannot_be_drawn_to() {
     assert!(error.is_some(), "a pass past `frame_pass` went through");
     session.flush_and_wait().unwrap();
 }
+
+#[test]
+fn gpu_only_untouched_transparent_pixels_are_blank() {
+    let Some(mut rig) = Rig::new("gpu_only_untouched_transparent_pixels_are_blank", MIB) else {
+        return;
+    };
+    let mut session = rig.session();
+    let [left, right] = [area([0, 0, 40, 64]), area([50, 0, 96, 64])];
+    let is_blank =
+        |s: &mut GpuReplaySession<'_>, at| s.backdrop_unless_blank(at).unwrap().is_none();
+
+    let colour = wgpu::Color::WHITE;
+    session.push_target_frame(FRAME, [0, 0], colour).unwrap();
+    assert!(!is_blank(&mut session, left), "it has a colour");
+
+    let clear = wgpu::Color::TRANSPARENT;
+    session.push_target_frame(FRAME, [0, 0], clear).unwrap();
+    assert!(is_blank(&mut session, left));
+    session.colorless_pass(left).unwrap();
+    assert!(is_blank(&mut session, left));
+    session.frame_pass(left).unwrap();
+    assert!(is_blank(&mut session, right));
+    assert!(!is_blank(&mut session, left));
+    session.flush_and_wait().unwrap();
+}

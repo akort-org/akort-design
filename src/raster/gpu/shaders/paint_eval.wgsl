@@ -219,12 +219,30 @@ fn sample_image(uv: vec2<f32>) -> vec4<f32> {
     return mix(mix(t00, t10, w.x), mix(t01, t11, w.x), w.y);
 }
 
+fn paint_opacity() -> f32 {
+    return clamp(u.paint_params.x, 0.0, 1.0);
+}
+
+fn solid_paint() -> vec4<f32> {
+    return premultiply(vec4<f32>(u.color.rgb, u.color.a * paint_opacity()));
+}
+
+fn image_paint(center: vec2<f32>) -> vec4<f32> {
+    if (has_flag(PAINT_FLAG_MINIFIED)) {
+        return sample_image_minified(center) * paint_opacity();
+    }
+    return sample_image(paint_point(center)) * paint_opacity();
+}
+
 fn eval_paint(center: vec2<f32>) -> vec4<f32> {
-    let opacity = clamp(u.paint_params.x, 0.0, 1.0);
     let kind = u.kind_params.x;
     if (kind == PAINT_KIND_SOLID) {
-        return premultiply(vec4<f32>(u.color.rgb, u.color.a * opacity));
+        return solid_paint();
     }
+    if (kind == PAINT_KIND_IMAGE) {
+        return image_paint(center);
+    }
+    let opacity = paint_opacity();
     let p = paint_point(center);
     let d = p - vec2<f32>(0.5);
     var result = vec4<f32>(0.0);
@@ -240,13 +258,6 @@ fn eval_paint(center: vec2<f32>) -> vec4<f32> {
         }
         case PAINT_KIND_DIAMOND: {
             result = sample_stops((abs(d.x) + abs(d.y)) * 2.0, false, opacity);
-        }
-        case PAINT_KIND_IMAGE: {
-            if (has_flag(PAINT_FLAG_MINIFIED)) {
-                result = sample_image_minified(center) * opacity;
-            } else {
-                result = sample_image(p) * opacity;
-            }
         }
         default: {
         }

@@ -20,8 +20,6 @@ const BLEND_SATURATION: u32 = 16u;
 const BLEND_COLOR: u32 = 17u;
 const BLEND_LUMINOSITY: u32 = 18u;
 
-const BLEND_BYTE_TO_UNIT: f32 = 0.003921568627451;
-
 // The helpers take premultiplied colours and return `sa * da * B(cb, cs)`.
 
 fn color_burn(s: f32, d: f32, sa: f32, da: f32) -> f32 {
@@ -216,5 +214,5 @@ fn blend(mode: u32, source: vec4<u32>, destination: vec4<u32>) -> vec4<u32> {
 // What a target without fixed-function blending has to receive for an unstored source over a loaded backdrop texel.
 fn blend_over_texel(mode: u32, source: vec4<f32>, backdrop: vec4<f32>) -> vec4<f32> {
     let destination = vec4<u32>(round(backdrop * 255.0));
-    return vec4<f32>(blend(mode, store(source), destination)) * BLEND_BYTE_TO_UNIT;
+    return target_color(blend(mode, store(source), destination));
 }

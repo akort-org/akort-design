@@ -18,8 +18,8 @@ use super::device::PooledTexture;
 use super::flatten::{CanvasTransform, FlattenedPath, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
-    PAINT_BLEND_SHIFT, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform,
-    blend_mode_id,
+    PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST,
+    PAINT_KIND_IMAGE, PaintUniform, blend_mode_id,
 };
 use super::replay::path_data;
 use super::replay_effects::Region;
@@ -38,6 +38,8 @@ use crate::raster::paint::{dash_and_stroke_budgeted, dash_path_budgeted, is_cust
 use crate::raster::push_diagnostic_dedup_into;
 
 mod coverage;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod direct_tests;
 mod encode;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gradient_tests;
@@ -202,34 +204,22 @@ fn paint_shape(
     })
 }
 
-/// Worst-case stop reads of a cover of `size`: per sample when the shader takes `sample_index`,
-/// else per pixel, where both triangles of the quad shade its diagonal.
-fn gradient_cost(stop_count: u32, size: [u32; 2], per_sample: bool) -> GpuCost {
-    let [width, height] = size.map(u64::from);
-    let fragments = if per_sample {
-        msaa_texels(size)
-    } else {
-        (width * height).saturating_add(width + height)
-    };
-    GpuCost::new(0, gradient_stop_reads(stop_count).saturating_mul(fragments))
-}
-
-/// Worst-case texture/storage reads of a cover of `size`: gradient stop probes, image taps,
-/// custom-blend backdrop loads, and high-winding buffer loads.
+/// Worst-case reads of a cover of `size`: gradient stop probes, image taps, backdrop and high-winding loads.
 fn cover_read_cost(
     uniform: &PaintUniform,
     size: [u32; 2],
-    blends: bool,
+    reads_backdrop: bool,
     high_winding: bool,
 ) -> GpuCost {
-    let per_sample = blends || high_winding;
+    let per_sample = reads_backdrop || high_winding;
     let [width, height] = size.map(u64::from);
     let fragments = if per_sample {
         msaa_texels(size)
     } else {
+        // Both triangles of the quad shade its diagonal.
         (width * height).saturating_add(width + height)
     };
-    let gradient_reads = gradient_cost(uniform.stop_count, size, per_sample).texels;
+    let gradient_reads = gradient_stop_reads(uniform.stop_count).saturating_mul(fragments);
     let image_reads = if uniform.paint_kind == PAINT_KIND_IMAGE {
         // Four taps are either the bilinear footprint or the nearest loads of `PAINT_FLAG_MINIFIED`.
         let taps = if uniform.flags & PAINT_FLAG_NEAREST != 0 {
@@ -241,7 +231,7 @@ fn cover_read_cost(
     } else {
         0
     };
-    let backdrop_reads = if blends { msaa_texels(size) } else { 0 };
+    let backdrop_reads = if reads_backdrop { msaa_texels(size) } else { 0 };
     let winding_reads = if high_winding { msaa_texels(size) } else { 0 };
     let total = gradient_reads
         .saturating_add(image_reads)
@@ -263,10 +253,11 @@ fn cover_shape(
     let size = session.current_frame()?.size;
     let mut uniform = paint.uniform;
     uniform.viewport_size = size.map(|side| side as f32);
-    let blends = !matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal);
-    if blends {
-        uniform.flags |= blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT;
-    }
+    uniform.flags |= blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT;
+    // Coverage in a mask may be grey.
+    let is_direct = matches!(shape, Shape::Path(_))
+        && matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal)
+        && paint.is_direct();
     let (flat, mask, cost) = match shape {
         Shape::Path(flat) => {
             let cost = scissored_fan_cost(flat, visible, size).plus(GpuCost::new(1, 0));
@@ -279,8 +270,17 @@ fn cover_shape(
         }
     };
     let high_winding = flat.is_some_and(|flat| flat.route != WindingRoute::Stencil8);
-    let reads = cover_read_cost(&uniform, visible.size(), blends, high_winding);
+    let reads = cover_read_cost(&uniform, visible.size(), !is_direct, high_winding);
     session.charge(cost.plus(reads))?;
+    let backdrop = if is_direct {
+        None
+    } else {
+        let backdrop = session.backdrop_unless_blank(visible)?;
+        if backdrop.is_none() {
+            uniform.flags |= PAINT_FLAG_BLANK_BACKDROP;
+        }
+        Some(backdrop)
+    };
     let clipped = session.sync_clips(visible)?;
 
     let uniform = session.upload_paint_uniform(&uniform)?;
@@ -296,16 +296,11 @@ fn cover_shape(
         winding = ready.winding(session, size, visible)?;
         fan = Some(ready);
     }
-    let backdrop = if blends {
-        Some(session.copy_backdrop_msaa(visible)?)
-    } else {
-        None
-    };
-
-    let pipes = session.pipes;
+    let (pipes, dummies) = (session.pipes, &session.pipes.dummies);
     let backdrop_group = backdrop.as_ref().map(|backdrop| {
-        let snapshot = view(backdrop);
-        let resources = [&snapshot, &pipes.dummies.dummy_rgba_1x].map(Binding::TextureView);
+        let samples = backdrop.as_ref().map(view);
+        let samples = samples.as_ref().unwrap_or(&dummies.dummy_msaa_4x_rgba);
+        let resources = [samples, &dummies.dummy_rgba_1x].map(Binding::TextureView);
         bind(session, &pipes.layouts.blend_bg2_bgl, &resources)
     });
     let inputs = CoverInputs {
@@ -316,13 +311,12 @@ fn cover_shape(
     };
     let cover = Cover::new(session, quad, uniform, inputs)?;
     let stencil_fan = fan.as_ref().filter(|_| winding.is_none());
-    let pipelines = match (blends, mask.is_some(), winding.is_some()) {
-        (false, true, _) => &pipes.cover_src_over_mask_4x,
-        (false, false, true) => &pipes.cover_src_over_hw_4x,
-        (false, false, false) => &pipes.cover_src_over_stencil_4x,
-        (true, true, _) => &pipes.cover_blend_mask_4x,
-        (true, false, true) => &pipes.cover_blend_hw_4x,
-        (true, false, false) => &pipes.cover_blend_stencil_4x,
+    let pipelines = match (is_direct, mask.is_some(), winding.is_some()) {
+        (_, true, _) => &pipes.cover_blend_mask_4x,
+        (true, false, true) => &pipes.cover_direct_hw_4x,
+        (true, false, false) => &pipes.cover_direct_stencil_4x,
+        (false, false, true) => &pipes.cover_blend_hw_4x,
+        (false, false, false) => &pipes.cover_blend_stencil_4x,
     };
     let pipeline = pipelines.select(clipped);
     // The scissor also keeps the fan off samples whose stencil the quad would not reset.

@@ -1,4 +1,4 @@
-// Cover-pass paint shaders for SourceOver; every entry point returns premultiplied RGBA.
+// Covers whose every fragment has stored alpha 0 or 255: solids and images, for which fixed-function blending is exact on every adapter.
 
 struct PosVertex {
     @location(0) pos: vec2<f32>,
@@ -9,23 +9,25 @@ fn vs_cover(v: PosVertex) -> @invariant @builtin(position) vec4<f32> {
     return target_to_clip(v.pos, 0.0);
 }
 
-@fragment
-fn fs_paint_src_over(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return eval_paint(pixel_center(pos.xy));
+fn direct_paint(pos: vec2<f32>) -> vec4<f32> {
+    if (u.kind_params.x == PAINT_KIND_IMAGE) {
+        return target_color(store(image_paint(pixel_center(pos))));
+    }
+    return target_color(store(solid_paint()));
 }
 
 @fragment
-fn fs_paint_mask_src_over(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return eval_paint(pixel_center(pos.xy)) * load_coverage(pos.xy);
+fn fs_paint_direct(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return direct_paint(pos.xy);
 }
 
 @fragment
-fn fs_paint_high_winding(
+fn fs_paint_direct_high_winding(
     @builtin(position) pos: vec4<f32>,
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     if (abs(load_winding(pos.xy, s)) < 0.5) {
         discard;
     }
-    return eval_paint(pixel_center(pos.xy));
+    return direct_paint(pos.xy);
 }

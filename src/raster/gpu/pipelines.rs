@@ -189,12 +189,12 @@ pub struct GpuPipelines {
     pub depth_clip_normal_hw_4x: wgpu::RenderPipeline,
     pub depth_clip_inverted_hw_4x: wgpu::RenderPipeline,
 
-    /// Stencil covers serve both fill rules and reset the stencil under the whole quad.
-    pub cover_src_over_stencil_4x: ClipPair<wgpu::RenderPipeline>,
-    pub cover_src_over_mask_4x: ClipPair<wgpu::RenderPipeline>,
-    pub cover_src_over_hw_4x: ClipPair<wgpu::RenderPipeline>,
+    /// Direct covers take only solids and images whose stored alpha is 0 or 255 everywhere; stencil covers reset the stencil under the quad.
+    pub cover_direct_stencil_4x: ClipPair<wgpu::RenderPipeline>,
+    pub cover_direct_hw_4x: ClipPair<wgpu::RenderPipeline>,
+    /// Blend covers read the backdrop and replace it.
     pub cover_blend_stencil_4x: ClipPair<wgpu::RenderPipeline>,
-    /// Requires `PAINT_FLAG_MASK` in the uniform flags.
+    /// Ignores the stencil; `PAINT_FLAG_MASK` in the uniform flags multiplies by the bound coverage.
     pub cover_blend_mask_4x: ClipPair<wgpu::RenderPipeline>,
     pub cover_blend_hw_4x: ClipPair<wgpu::RenderPipeline>,
     pub composite_blend_1x: wgpu::RenderPipeline,
@@ -385,24 +385,17 @@ impl GpuPipelines {
                 "fs_high_winding_clip_inverted",
             ),
 
-            cover_src_over_stencil_4x: cover(
-                "cover_src_over_stencil_4x",
+            cover_direct_stencil_4x: cover(
+                "cover_direct_stencil_4x",
                 &paint,
-                "fs_paint_src_over",
+                "fs_paint_direct",
                 src_over,
                 &covered,
             ),
-            cover_src_over_mask_4x: cover(
-                "cover_src_over_mask_4x",
+            cover_direct_hw_4x: cover(
+                "cover_direct_hw_4x",
                 &paint,
-                "fs_paint_mask_src_over",
-                src_over,
-                &ignore_stencil,
-            ),
-            cover_src_over_hw_4x: cover(
-                "cover_src_over_hw_4x",
-                &paint,
-                "fs_paint_high_winding",
+                "fs_paint_direct_high_winding",
                 src_over,
                 &ignore_stencil,
             ),
@@ -436,7 +429,7 @@ impl GpuPipelines {
             boolean_leaf_r8_4x: paint.pipeline(
                 device,
                 "boolean_leaf_r8_4x",
-                "fs_paint_src_over",
+                "fs_paint_direct",
                 Target::msaa(COVERAGE_FORMAT).depth_stencil(depth_stencil(
                     Compare::Always,
                     false,
@@ -446,7 +439,7 @@ impl GpuPipelines {
             boolean_leaf_hw_r8_4x: paint.pipeline(
                 device,
                 "boolean_leaf_hw_r8_4x",
-                "fs_paint_high_winding",
+                "fs_paint_direct_high_winding",
                 Target::msaa(COVERAGE_FORMAT).depth_stencil(depth_stencil(
                     Compare::Always,
                     false,

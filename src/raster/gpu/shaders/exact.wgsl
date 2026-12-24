@@ -109,3 +109,16 @@ fn sqrt_exact(value: f32) -> f32 {
     let mantissa = (root >> 1u) + (root & 1u);
     return bitcast<f32>((((biased - odd + 127u) >> 1u) << 23u) + (mantissa - 0x800000u));
 }
+
+// S9 of one canvas texel, the same for all its samples and channels.
+struct Noise {
+    offset: f32, // e = (2n - 1) * 257 / 65536
+    units: u32,  // n in 1 / NOISE_ONE
+}
+
+// The only place where dither enters: a tile with offset 0 turns it off.
+fn noise_at(tile: texture_2d<u32>, canvas_texel: vec2<i32>) -> Noise {
+    let last = vec2<i32>(textureDimensions(tile)) - vec2<i32>(1);
+    let bits = textureLoad(tile, canvas_texel & last, 0).xy;
+    return Noise(bitcast<f32>(bits.x), bits.y);
+}

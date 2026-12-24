@@ -81,7 +81,7 @@ pub struct GpuBindGroupLayouts {
     pub stencil_bg0_bgl: wgpu::BindGroupLayout,
     /// `(winding_msaa, accum_rg16f)`
     pub stencil_bg1_winding_bgl: wgpu::BindGroupLayout,
-    /// `(PaintUniform @ dynamic offset, stops)`; see [`paint_uniform_binding`].
+    /// `(PaintUniform @ dynamic offset, stops, noise_tile)`; see [`paint_uniform_binding`].
     pub paint_bg0_bgl: wgpu::BindGroupLayout,
     /// `(img_tex, img_sampler, cov_tex, winding_msaa)`
     pub paint_bg1_bgl: wgpu::BindGroupLayout,
@@ -108,11 +108,15 @@ impl GpuBindGroupLayouts {
         let float = texture_type(wgpu::TextureSampleType::Float { filterable: true }, false);
         let msaa = texture_type(wgpu::TextureSampleType::Float { filterable: false }, true);
         let sint = texture_type(wgpu::TextureSampleType::Sint, false);
+        let uint = texture_type(wgpu::TextureSampleType::Uint, false);
         let paint_uniform = uniform_type(PaintUniform::SIZE, true);
         Self {
             stencil_bg0_bgl: layout("stencil_bg0", &[paint_uniform]),
             stencil_bg1_winding_bgl: layout("stencil_bg1_winding", &[msaa, msaa]),
-            paint_bg0_bgl: layout("paint_bg0", &[paint_uniform, storage_type(Stop::SIZE)]),
+            paint_bg0_bgl: layout(
+                "paint_bg0",
+                &[paint_uniform, storage_type(Stop::SIZE), uint],
+            ),
             paint_bg1_bgl: layout("paint_bg1", &[float, sampler, float, msaa]),
             blend_bg2_bgl: layout("blend_bg2", &[msaa, float]),
             blur_bg0_bgl: layout(

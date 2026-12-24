@@ -147,6 +147,7 @@ fn image_paint(
             corner: origin.map(|texel| texel.saturating_mul(UNITS_PER_TEXEL)),
             rows: [[across, 0.0, 0.0], [0.0, down, 0.0]],
         },
+        origin: [0; 2],
         opacity,
         paint_kind: PAINT_KIND_IMAGE,
         stop_start: 0,
@@ -190,7 +191,11 @@ pub(super) fn composite_image(
     let (layouts, dummies) = (&pipes.layouts, &pipes.dummies);
     let record = paint_uniform_binding(paint.buffer.buffer());
     let stops = dummies.dummy_storage.as_entire_binding();
-    let params = bind_group(session, &layouts.paint_bg0_bgl, &[record, stops]);
+    let params = bind_group(
+        session,
+        &layouts.paint_bg0_bgl,
+        &[record, stops, session.ctx.noise.binding()],
+    );
     let offset = paint.dynamic_offset()?;
     let image = view_of(image);
     let inputs = [

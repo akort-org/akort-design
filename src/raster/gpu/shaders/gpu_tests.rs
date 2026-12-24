@@ -58,6 +58,7 @@ fn paints() -> [PaintUniform; 6] {
     let solid = |color, flags| PaintUniform {
         color,
         space: PaintSpace::default(),
+        origin: [0; 2],
         opacity: 1.0,
         paint_kind: PAINT_KIND_SOLID,
         stop_start: 0,
@@ -364,7 +365,10 @@ impl Rig {
         Groups {
             stencil: bind(&layouts.stencil_bg0_bgl, &[paint()]),
             winding: bind(&layouts.stencil_bg1_winding_bgl, &[winding.clone(), accum]),
-            paint: bind(&layouts.paint_bg0_bgl, &[paint(), stops]),
+            paint: bind(
+                &layouts.paint_bg0_bgl,
+                &[paint(), stops, self.ctx.noise.binding()],
+            ),
             paint_inputs: bind(
                 &layouts.paint_bg1_bgl,
                 &[tex_a.clone(), nearest, tex_b.clone(), winding],

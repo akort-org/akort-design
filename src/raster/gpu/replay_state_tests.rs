@@ -119,6 +119,7 @@ pub(super) fn paint(opacity: f32) -> PaintUniform {
     PaintUniform {
         color: [1.0; 4],
         space: PaintSpace::default(),
+        origin: [0; 2],
         opacity,
         paint_kind: PAINT_KIND_SOLID,
         stop_start: 0,

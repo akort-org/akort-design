@@ -256,7 +256,7 @@ impl From<PackedGradientStop> for Stop {
 ///     color: vec4<f32>,         // straight RGBA solid colour
 ///     paint_ts_row0: vec4<f32>, // (m00, m01, m02, corner_x), texels from the corner -> gradient space or image UV
 ///     paint_ts_row1: vec4<f32>, // (m10, m11, m12, corner_y), corner in 1/256 target texel
-///     paint_params: vec4<f32>,  // (opacity, 0, 0, 0)
+///     paint_params: vec4<f32>,  // (opacity, origin_x, origin_y, 0)
 ///     kind_params: vec4<u32>,   // (paint_kind, stop_start, stop_count, flags)
 ///     size_params: vec4<f32>,   // (image_w, image_h, viewport_w, viewport_h)
 ///     filters0: vec4<f32>,      // (exposure, contrast, saturation, temperature)
@@ -268,6 +268,8 @@ pub struct PaintUniform {
     pub color: [f32; 4],
     /// Its corner counts from the first texel of the target.
     pub space: PaintSpace,
+    /// Canvas texel at the first texel of the target.
+    pub origin: [i32; 2],
     pub opacity: f32,
     pub paint_kind: u32,
     pub stop_start: u32,
@@ -289,7 +291,8 @@ impl PaintUniform {
         for (corner, [x, y, offset]) in corner.into_iter().zip(rows) {
             out.write_vec4_f32([x, y, offset, corner as f32])?;
         }
-        out.write_vec4_f32([self.opacity, 0.0, 0.0, 0.0])?;
+        let [origin_x, origin_y] = self.origin.map(|texel| texel as f32);
+        out.write_vec4_f32([self.opacity, origin_x, origin_y, 0.0])?;
         out.write_vec4_u32([
             self.paint_kind,
             self.stop_start,
@@ -510,6 +513,7 @@ mod tests {
                 corner: [-(1 << 24), 10],
                 rows: [[5.0, 6.0, 7.0], [11.0, 12.0, 13.0]],
             },
+            origin: [-512, 18],
             opacity: 19.0,
             paint_kind: PAINT_KIND_IMAGE,
             stop_start: 20,
@@ -533,7 +537,7 @@ mod tests {
         assert_eq!(vec4_f32(&bytes, 0), [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(vec4_f32(&bytes, 16), [5.0, 6.0, 7.0, -16_777_216.0]);
         assert_eq!(vec4_f32(&bytes, 32), [11.0, 12.0, 13.0, 10.0]);
-        assert_eq!(vec4_f32(&bytes, 48), [19.0, 0.0, 0.0, 0.0]);
+        assert_eq!(vec4_f32(&bytes, 48), [19.0, -512.0, 18.0, 0.0]);
         assert_eq!(vec4_u32(&bytes, 64), [5, 20, 21, 0x0012_0008]);
         assert_eq!(vec4_f32(&bytes, 80), [22.0, 23.0, 24.0, 25.0]);
         assert_eq!(vec4_f32(&bytes, 96), [26.0, 27.0, 28.0, 29.0]);

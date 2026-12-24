@@ -220,6 +220,7 @@ pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
     PaintUniform {
         color: [1.0; 4],
         space: PaintSpace::default(),
+        origin: [0; 2],
         opacity: 1.0,
         paint_kind: PAINT_KIND_SOLID,
         stop_start: 0,
@@ -403,7 +404,11 @@ impl Cover {
             Some(stops) => stops.binding(),
             None => dummies.dummy_storage.as_entire_binding(),
         };
-        let paint = [paint_uniform_binding(uniform.buffer.buffer()), stops];
+        let paint = [
+            paint_uniform_binding(uniform.buffer.buffer()),
+            stops,
+            session.ctx.noise.binding(),
+        ];
         let image = match inputs.image {
             Some(image) => image.view(),
             None => &dummies.dummy_rgba_1x,

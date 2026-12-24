@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::NATIVE_VRAM_BUDGET_BYTES;
 #[cfg(target_arch = "wasm32")]
 use super::WASM_VRAM_BUDGET_BYTES;
+use super::noise::NoiseTexture;
 use super::slices::ForcedSlices;
 pub use super::texture_pool::{PoolTextureFormat, PooledTexture, TextureKey, TexturePool};
 use crate::error::{DesignError, DesignResult};
@@ -241,6 +242,8 @@ pub struct GpuContext {
     memory: DeviceMemory,
     vram_budget: GpuVramBudget,
     submissions: SubmissionTracker,
+    /// 2 MiB outside the budget, like the pipelines and their stand-ins.
+    pub noise: NoiseTexture,
     /// For tests and measurements only; see [`ForcedSlices`].
     pub forced_slices: Option<ForcedSlices>,
     /// TEST HOOK, not a setting: renews a backdrop before every read, also where it is not stale.
@@ -313,6 +316,7 @@ impl GpuContext {
         });
 
         let limits = device.limits();
+        let noise = NoiseTexture::new(&device, &queue)?;
         let memory = DeviceMemory {
             device: device.clone(),
             #[cfg(test)]
@@ -330,6 +334,7 @@ impl GpuContext {
             memory,
             vram_budget: GpuVramBudget::for_platform(),
             submissions: SubmissionTracker::default(),
+            noise,
             forced_slices: ForcedSlices::from_environment()?,
             always_copy_backdrops: false,
             _instance_use: in_use,

@@ -36,6 +36,7 @@ const WINDING_RADIX: f32 = 1024.0;
 
 @group(0) @binding(0) var<uniform> u: PaintUniform;
 @group(0) @binding(1) var<storage, read> stops: array<Stop>;
+@group(0) @binding(2) var noise_tile: texture_2d<u32>;
 
 @group(1) @binding(0) var img_tex: texture_2d<f32>;
 // Declared for the frozen layout only: images use textureLoad for CPU-exact weights and filters.
@@ -56,6 +57,11 @@ fn has_flag(flag: u32) -> bool {
 // All samples of a pixel evaluate paint at its center, exactly like the CPU rasterizer.
 fn pixel_center(pos: vec2<f32>) -> vec2<f32> {
     return floor(pos) + vec2<f32>(0.5);
+}
+
+// The canvas texel under a fragment, for `noise_at(noise_tile, ..)`.
+fn canvas_texel(pos: vec2<f32>) -> vec2<i32> {
+    return vec2<i32>(floor(pos)) + vec2<i32>(u.paint_params.yz);
 }
 
 fn premultiply(color: vec4<f32>) -> vec4<f32> {

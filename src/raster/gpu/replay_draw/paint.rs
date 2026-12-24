@@ -172,7 +172,9 @@ pub(super) fn resolve_paint(
     paint.stops = Some(session.upload_stops(packed)?);
     paint.uniform.paint_kind = kind;
     paint.uniform.stop_count = range.len;
-    paint.uniform.space = space.seen_from(session.current_frame()?.origin);
+    let origin = session.current_frame()?.origin;
+    paint.uniform.space = space.seen_from(origin);
+    paint.uniform.origin = origin;
     Ok(Some(paint))
 }
 

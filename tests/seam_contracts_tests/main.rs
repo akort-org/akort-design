@@ -466,6 +466,7 @@ fn shaped_glyph_run_and_artboard_contracts() {
                     face_id: "inter-600-normal".into(),
                     face_index: 0,
                     line_y: -0.0,
+                    is_marker: false,
                     text: "Hi".into(),
                     x: -0.0,
                     width: 18.5,

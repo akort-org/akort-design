@@ -278,6 +278,9 @@ pub struct ShapedGlyphRun {
     pub x: f32,
     pub width: f32,
     pub glyphs: Vec<PositionedGlyph>,
+    /// The bullet or number of a list item, which stands for no character.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_marker: bool,
 }
 
 impl ShapedGlyphRun {

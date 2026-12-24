@@ -12,6 +12,8 @@ pub(super) use outline::text_outline;
 pub(super) use runs::FillStack;
 pub use runs::GlyphRun;
 
+use std::collections::BTreeSet;
+
 use tiny_skia::Transform;
 
 use crate::error::DesignResult;
@@ -251,6 +253,7 @@ fn record_shaped_text(
     // Figma leaves a missing glyph blank; it stays here without a path to end the line of its neighbour.
     let left_blank = |glyph: &PositionedGlyph| draw.uses_stored && glyph.glyph_id == 0;
     let mut glyphs: Vec<(&PositionedGlyph, f32, Option<PathId>)> = Vec::new();
+    let mut list_marks = BTreeSet::new();
 
     for run in &shaped.runs {
         if run.glyphs.iter().any(left_blank) {
@@ -278,6 +281,9 @@ fn record_shaped_text(
             }
         };
         for (glyph, outline) in run.glyphs.iter().zip(outlines) {
+            if run.is_marker {
+                list_marks.insert(glyphs.len());
+            }
             if left_blank(glyph) {
                 glyphs.push((glyph, run.font_size, None));
             } else if let Some(outline) = outline {
@@ -306,6 +312,7 @@ fn record_shaped_text(
             .filter_map(|i| glyphs.get(i?).map(|(g, ..)| [g.x, g.y]));
         let span = decoration_span([glyph.x, glyph.y], neighbours, glyph.x_advance);
         if let Some(style) = line_style
+            && !list_marks.contains(&idx)
             && let Some(rect) = decoration_rect(style, font_size, [glyph.x, baseline], span)
         {
             report_undrawn_line(ctx, node, style)?;

@@ -5,6 +5,7 @@ use crate::ir::{TextData, TextStyle};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::font_resolve::ShaperState;
+use super::list::Marker;
 
 #[derive(Clone)]
 pub(super) struct LineGlyphItem {
@@ -134,6 +135,7 @@ pub(super) struct KeptVisualLine<'a> {
     pub(super) line_w: f32,
     pub(super) first_line_indent: f32,
     pub(super) glyphs: Vec<LineGlyphItem>,
+    pub(super) marker: Marker,
     pub(super) last_cluster: usize,
     pub(super) last_style: &'a TextStyle,
 }
@@ -265,6 +267,7 @@ pub(super) fn build_kept_visual_line<'a>(
         line_w,
         first_line_indent: placement.indent,
         glyphs,
+        marker: Marker::default(),
         last_cluster,
         last_style,
     })

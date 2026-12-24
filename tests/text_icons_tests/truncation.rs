@@ -36,8 +36,8 @@ fn text_case_lists_spacing_indent_and_truncation() {
         .iter()
         .map(|r| r.text.as_str())
         .collect();
-    assert!(ordered_text.contains("1. "));
-    assert!(ordered_text.contains("2. "));
+    assert!(ordered_text.contains("1."));
+    assert!(ordered_text.contains("2."));
 
     let mut unordered = text_with_font("Alpha\nBeta", "Inter", 400, 14.0);
     unordered.list_style = ListStyle::Unordered;
@@ -47,7 +47,7 @@ fn text_case_lists_spacing_indent_and_truncation() {
         .iter()
         .map(|r| r.text.as_str())
         .collect();
-    assert!(unordered_text.contains("• "));
+    assert!(unordered_text.contains('•'));
 
     let base_multi = text_with_font("One\nTwo", "Inter", 400, 14.0);
     let mut spaced_multi = base_multi.clone();

@@ -11,8 +11,7 @@ use cosmic_text::{
 use crate::error::{DesignError, DesignResult};
 use crate::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
 use crate::ir::{
-    CapabilityDiagnostic, LetterSpacing, ListStyle, TextCase, TextData, TextDecoration, TextStyle,
-    WEIGHT_AXIS,
+    CapabilityDiagnostic, LetterSpacing, TextCase, TextData, TextDecoration, TextStyle, WEIGHT_AXIS,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -614,7 +613,6 @@ pub(super) fn flatten_style_runs<'a>(
 
 pub(super) fn build_paragraph(
     text: &TextData,
-    para_idx: usize,
     para: &ParagraphSlice,
     all_styles: &[&TextStyle],
     disjoint_spans: &[DisjointStyleSpan],
@@ -624,18 +622,6 @@ pub(super) fn build_paragraph(
     let mut out_text = String::new();
     let mut byte_map = Vec::new();
     let mut spans = Vec::new();
-
-    let prefix = match text.list_style {
-        ListStyle::None => None,
-        ListStyle::Ordered => Some(format!("{}. ", para_idx + 1)),
-        ListStyle::Unordered => Some("• ".to_owned()),
-    };
-    if let Some(pfx) = prefix.filter(|_| para.starts_paragraph) {
-        let pfx_start = out_text.len();
-        out_text.push_str(&pfx);
-        byte_map.extend(std::iter::repeat_n(para.start, pfx.len()));
-        spans.push((pfx_start..out_text.len(), 0));
-    }
 
     while *span_cursor < disjoint_spans.len() && disjoint_spans[*span_cursor].1 <= para.start {
         *span_cursor += 1;

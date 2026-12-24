@@ -1,6 +1,4 @@
-use cosmic_text::{
-    AttrsList, FontSystem, Hinting, LayoutGlyph, LayoutLine, ShapeLine, Shaping, Wrap,
-};
+use cosmic_text::{AttrsList, FontSystem, Hinting, LayoutLine, ShapeLine, Shaping, Wrap};
 
 use crate::error::DesignResult;
 use crate::ir::{PositionedGlyph, ShapedGlyphRun, TextAlign, TextStyle};
@@ -108,6 +106,48 @@ pub(super) struct EllipsisCtx<'a> {
     pub(super) full_content: &'a str,
 }
 
+/// The glyphs of a sign that the text itself does not hold, from the origin on, and their width.
+pub(super) fn shape_sign(
+    state: &mut ShaperState,
+    style: &TextStyle,
+    sign: &str,
+    tracker: &mut BudgetTracker<'_>,
+) -> DesignResult<(Vec<LineGlyphItem>, f32)> {
+    let scratch = layout_scratch_estimate(tracker.budget, sign.len())?;
+    let _scratch = tracker.budget.try_reserve(scratch)?;
+    let size = sanitize_font_size(style.font_size);
+    let height = effective_line_height(state, style, size);
+    let attrs = build_attrs(state.font_system.db(), style, 0, size, height);
+    let attrs = AttrsList::new(&attrs);
+    let mut shaped = ShapeLine::new(&mut state.font_system, sign, &attrs, Shaping::Advanced, 8);
+    settle_advances(&state.font_system, &mut shaped, &attrs, size);
+    let lines = shaped.layout(size, None, Wrap::None, None, None, Hinting::Disabled);
+    let Some(line) = lines.first() else {
+        return Ok((Vec::new(), 0.0));
+    };
+    let bytes = tracker.checked_mul(line.glyphs.len(), std::mem::size_of::<LineGlyphItem>())?;
+    tracker.reserve_additional(bytes)?;
+    let glyphs = line.glyphs.iter().map(|g| {
+        let face = state.faces_by_db_id.get(&g.font_id);
+        LineGlyphItem {
+            font_id: g.font_id,
+            font_weight: g.font_weight.0,
+            font_size: g.font_size,
+            font_italic: style.font.italic || face.is_some_and(|face| face.italic),
+            glyph_id: g.glyph_id,
+            x: g.x + g.font_size * g.x_offset,
+            y: -g.font_size * g.y_offset,
+            x_advance: g.w,
+            cluster: 0,
+            style_idx: 0,
+            src_start: 0,
+            src_end: 0,
+            is_ellipsis: false,
+        }
+    });
+    Ok((glyphs.collect(), line.w.max(0.0)))
+}
+
 pub(super) fn append_ellipsis(
     state: &mut ShaperState,
     line: &mut KeptVisualLine<'_>,
@@ -115,38 +155,14 @@ pub(super) fn append_ellipsis(
     kept_tracker: &mut BudgetTracker<'_>,
     diagnostics: &mut ShapingDiagnostics,
 ) -> DesignResult<()> {
-    let ell_scratch_bytes = layout_scratch_estimate(kept_tracker.budget, "…".len())?;
-    let _ell_layout_scratch = kept_tracker.budget.try_reserve(ell_scratch_bytes)?;
-    let fs = sanitize_font_size(line.last_style.font_size);
-    let lh = effective_line_height(state, line.last_style, fs);
-    let attrs = build_attrs(state.font_system.db(), line.last_style, 0, fs, lh);
-    let ell_attrs = AttrsList::new(&attrs);
-    let mut ell_shape = ShapeLine::new(
-        &mut state.font_system,
-        "…",
-        &ell_attrs,
-        Shaping::Advanced,
-        8,
-    );
-    settle_advances(&state.font_system, &mut ell_shape, &ell_attrs, fs);
-    let ell_lines = ell_shape.layout(fs, None, Wrap::None, None, None, Hinting::Disabled);
-
-    let Some(ell_run) = ell_lines.first() else {
-        diagnostics.push(
-            "TextTruncationOverflow",
-            "unable to shape truncation ellipsis glyph; line truncated without ellipsis".to_owned(),
-        );
-        return Ok(());
-    };
-    let ell_glyphs: &[LayoutGlyph] = &ell_run.glyphs;
-    if ell_glyphs.is_empty() {
+    let (mut dots, ell_w) = shape_sign(state, line.last_style, "…", kept_tracker)?;
+    if dots.is_empty() {
         diagnostics.push(
             "TextTruncationOverflow",
             "truncation ellipsis produced no glyphs; line truncated without ellipsis".to_owned(),
         );
         return Ok(());
     }
-    let ell_w = ell_run.w.max(0.0);
     let line_is_rtl = detect_line_is_rtl(line);
     let content_left = ctx.first_line_indent;
 
@@ -226,10 +242,6 @@ pub(super) fn append_ellipsis(
         line.glyphs.retain(|_| keep_iter.next().unwrap_or(false));
     }
 
-    let ell_bytes =
-        kept_tracker.checked_mul(ell_glyphs.len(), std::mem::size_of::<LineGlyphItem>())?;
-    kept_tracker.reserve_additional(ell_bytes)?;
-
     let insert_x = if line.glyphs.is_empty() {
         if matches!(ctx.align, TextAlign::Left | TextAlign::Justified) {
             content_left
@@ -245,27 +257,14 @@ pub(super) fn append_ellipsis(
         }
     };
 
-    for g in ell_glyphs {
-        let entry_italic = state
-            .faces_by_db_id
-            .get(&g.font_id)
-            .is_some_and(|e| e.italic);
-        line.glyphs.push(LineGlyphItem {
-            font_id: g.font_id,
-            font_weight: g.font_weight.0,
-            font_size: g.font_size,
-            font_italic: line.last_style.font.italic || entry_italic,
-            glyph_id: g.glyph_id,
-            x: insert_x + g.x + g.font_size * g.x_offset,
-            y: line.line_y - g.font_size * g.y_offset,
-            x_advance: g.w,
-            cluster: trunc_cluster as u32,
-            style_idx: usize::MAX,
-            src_start: 0,
-            src_end: 0,
-            is_ellipsis: true,
-        });
+    for dot in &mut dots {
+        dot.x += insert_x;
+        dot.y += line.line_y;
+        dot.cluster = trunc_cluster as u32;
+        dot.style_idx = usize::MAX;
+        dot.is_ellipsis = true;
     }
+    line.glyphs.append(&mut dots);
 
     let (cur_min_x, cur_max_x) = glyphs_x_bounds(&line.glyphs);
     let new_w = (cur_max_x - cur_min_x).max(0.0);
@@ -308,6 +307,7 @@ pub(super) struct RunEmitCtx<'a, 'b> {
     pub(super) v_offset: f32,
 }
 
+/// Adds the runs of `line`, its list mark first.
 pub(super) fn push_grouped_runs(
     state: &mut ShaperState,
     line: &KeptVisualLine<'_>,
@@ -316,14 +316,42 @@ pub(super) fn push_grouped_runs(
     out: &mut Vec<ShapedGlyphRun>,
     diagnostics: &mut ShapingDiagnostics,
 ) -> DesignResult<()> {
+    for is_marker in [true, false] {
+        push_runs(
+            state,
+            line,
+            is_marker,
+            ctx,
+            output_tracker,
+            out,
+            diagnostics,
+        )?;
+    }
+    Ok(())
+}
+
+fn push_runs(
+    state: &mut ShaperState,
+    line: &KeptVisualLine<'_>,
+    is_marker: bool,
+    ctx: &RunEmitCtx<'_, '_>,
+    output_tracker: &mut BudgetTracker<'_>,
+    out: &mut Vec<ShapedGlyphRun>,
+    diagnostics: &mut ShapingDiagnostics,
+) -> DesignResult<()> {
+    let glyphs = if is_marker {
+        &line.marker.glyphs
+    } else {
+        &line.glyphs
+    };
     let para_text = ctx
         .para_texts
         .get(line.para_idx)
         .map(String::as_str)
         .unwrap_or("");
     let mut i = 0usize;
-    while i < line.glyphs.len() {
-        let first = &line.glyphs[i];
+    while i < glyphs.len() {
+        let first = &glyphs[i];
         let key = (
             first.font_id,
             first.font_weight,
@@ -333,8 +361,8 @@ pub(super) fn push_grouped_runs(
             first.style_idx,
         );
         let mut j = i + 1;
-        while j < line.glyphs.len() {
-            let g = &line.glyphs[j];
+        while j < glyphs.len() {
+            let g = &glyphs[j];
             let next_key = (
                 g.font_id,
                 g.font_weight,
@@ -349,7 +377,7 @@ pub(super) fn push_grouped_runs(
             j += 1;
         }
 
-        let group = &line.glyphs[i..j];
+        let group = &glyphs[i..j];
         let requested_style = if first.is_ellipsis {
             line.last_style
         } else {
@@ -441,7 +469,9 @@ pub(super) fn push_grouped_runs(
             }
         }
 
-        let run_text_slice = if first.is_ellipsis {
+        let run_text_slice = if is_marker {
+            line.marker.text.as_str()
+        } else if first.is_ellipsis {
             "…"
         } else if min_src <= max_src && min_src <= para_text.len() {
             let s = floor_char_boundary(para_text, min_src);
@@ -508,6 +538,7 @@ pub(super) fn push_grouped_runs(
             x,
             width,
             glyphs: positioned,
+            is_marker,
         });
 
         i = j;

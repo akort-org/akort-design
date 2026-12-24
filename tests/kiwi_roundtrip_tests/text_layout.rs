@@ -102,6 +102,7 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
                     face_id: "inter-regular".to_owned(),
                     face_index: 0,
                     line_y: 0.0,
+                    is_marker: false,
                     text: "Hi!".to_owned(),
                     x: 0.0,
                     width: 64.0,

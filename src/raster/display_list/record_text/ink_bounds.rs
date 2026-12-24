@@ -56,7 +56,7 @@ pub(crate) fn text_ink_bounds(
         truncation_start_index.is_some() || text.is_some_and(|t| t.auto_resize.truncates());
     let mut outlines = HashMap::new();
     let mut ink: Option<Rect> = None;
-    for glyph in shown_glyphs(glyphs, truncated) {
+    for glyph in shown_glyphs(glyphs, truncated, truncation_start_index) {
         let outline = match outlines.entry(glyph.commands_blob) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(slot) => slot.insert(stored_outline(preserved, glyph.commands_blob)?),

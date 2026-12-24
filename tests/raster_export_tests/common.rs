@@ -201,6 +201,7 @@ impl TextShaper for MockTextShaper {
                 face_id: face.face_id.clone(),
                 face_index: face.face_index,
                 line_y: baseline,
+                is_marker: false,
                 text: text.content.clone(),
                 x: 0.0,
                 width: cursor_x,

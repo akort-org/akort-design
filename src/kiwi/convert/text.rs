@@ -388,11 +388,12 @@ pub(super) fn text_lines(content: &str, list_style: ListStyle) -> KiwiValue {
         ListStyle::Unordered => "UNORDERED_LIST",
         ListStyle::None => "PLAIN",
     };
+    let level = i32::from(list_style != ListStyle::None);
     let line = |at: usize| {
         let fields = [
             ("lineType", KiwiValue::enum_named(line_type)),
             ("styleId", KiwiValue::Int(0)),
-            ("indentationLevel", KiwiValue::Int(0)),
+            ("indentationLevel", KiwiValue::Int(level)),
             ("sourceDirectionality", KiwiValue::enum_named("AUTO")),
             ("listStartOffset", KiwiValue::Int(0)),
             (

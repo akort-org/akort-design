@@ -7,8 +7,8 @@ use cosmic_text::{
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CapabilityDiagnostic, LeadingTrim, ShapedText, TextAlign, TextAlignVertical, TextCut, TextData,
-    TextGrowth, TextMetrics, TextStyle,
+    CapabilityDiagnostic, LeadingTrim, ListStyle, ShapedText, TextAlign, TextAlignVertical,
+    TextCut, TextData, TextGrowth, TextMetrics, TextStyle,
 };
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 
@@ -18,6 +18,7 @@ use super::font_resolve::{
     ShaperState, ShapingDiagnostics, SliceEnd, TransformedParagraph, build_attrs, build_paragraph,
     flatten_style_runs, font_family_loaded, next_paragraph,
 };
+use super::list::{Marker, item_offset, place_marker};
 use super::metrics::{
     BudgetTracker, KeptVisualLine, ParagraphLayoutCtx, ParagraphLayoutOpts, VisualLinePlacement,
     build_kept_visual_line, layout_line_vertical_metrics, reserve_vec_push,
@@ -141,6 +142,12 @@ pub(super) fn shape_lines(
     let mut diagnostics = ShapingDiagnostics::default();
     let mut span_cursor = 0usize;
 
+    // Where the items of a list start: their line, their number and their place in the text.
+    let mut items: Vec<(usize, (usize, usize))> = Vec::new();
+    let item_x = item_offset(text.list_style, default_font_size);
+    let box_width = width_opt;
+    let width_opt = box_width.map(|width| (width - item_x).max(0.0));
+
     'outer: while let Some((para_slice, slice_end)) =
         next_paragraph(content_bytes, &mut para_cursor, &mut para_done)
     {
@@ -150,6 +157,10 @@ pub(super) fn shape_lines(
             0.0
         };
         let kept_before = kept_lines.len();
+        if para_slice.starts_paragraph && text.list_style != ListStyle::None {
+            reserve_vec_push(&mut items, &mut kept_tracker)?;
+            items.push((kept_before, (para_idx + 1, para_slice.start)));
+        }
         let raw_para_len = para_slice.end.saturating_sub(para_slice.start);
         let scratch_per_byte = std::mem::size_of::<usize>().saturating_add(3);
         let initial_scratch =
@@ -163,7 +174,6 @@ pub(super) fn shape_lines(
             fallback_cluster,
         } = build_paragraph(
             text,
-            para_idx,
             &para_slice,
             &all_styles,
             &disjoint_spans,
@@ -321,7 +331,7 @@ pub(super) fn shape_lines(
                             vmetrics: first_vmetrics,
                             is_rtl: first_rtl,
                             y_base: y_cursor,
-                            indent: paragraph_indent,
+                            indent: item_x + paragraph_indent,
                             src_offset: 0,
                         },
                         &mut kept_tracker,
@@ -379,7 +389,7 @@ pub(super) fn shape_lines(
                             vmetrics: tail_vmetrics,
                             is_rtl: tail_rtl,
                             y_base: tail_y_cursor,
-                            indent: 0.0,
+                            indent: item_x,
                             src_offset: *tail_offset,
                         },
                         &mut kept_tracker,
@@ -432,13 +442,13 @@ pub(super) fn shape_lines(
                         vmetrics,
                         is_rtl: para_rtl,
                         y_base: y_cursor,
-                        indent,
+                        indent: item_x + indent,
                         src_offset: *src_offset,
                     },
                     &mut kept_tracker,
                 )?;
                 if single_line_truncate
-                    && let Some(max_w) = width_opt
+                    && let Some(max_w) = box_width
                     && kept.line_w > max_w
                 {
                     truncated = true;
@@ -456,6 +466,13 @@ pub(super) fn shape_lines(
             }
         }
         para_idx += usize::from(slice_end == SliceEnd::Paragraph);
+    }
+
+    for (at, item) in items {
+        if let Some(line) = kept_lines.get_mut(at) {
+            let style = &text.default_style;
+            place_marker(state, line, text.list_style, style, item, &mut kept_tracker)?;
+        }
     }
 
     drop(disjoint_spans);
@@ -478,7 +495,7 @@ pub(super) fn shape_lines(
             state,
             last_line,
             &EllipsisCtx {
-                width_opt,
+                width_opt: box_width,
                 align: text.align,
                 first_line_indent,
                 full_content: &text.content,
@@ -546,6 +563,7 @@ pub(super) fn shape_lines(
         left_out(line, &mut natural);
         dots = line.glyphs.iter().filter(|glyph| glyph.is_ellipsis).count();
         line.glyphs = natural;
+        line.marker = Marker::default();
         for line in std::iter::once(&*line).chain(&hidden_lines) {
             push_grouped_runs(
                 state,
@@ -674,14 +692,14 @@ mod tests {
         let shaped = CosmicTextShaper::new().shape_text(&text, None, None);
         let runs = shaped.expect("shaped").runs;
         let lines: Vec<_> = runs.iter().map(|run| run.text.as_str()).collect();
-        assert_eq!(lines, ["1. ab", "cd", "2. ef"]);
+        assert_eq!(lines, ["1.", "ab", "cd", "2.", "ef"]);
         let pitch = [
-            runs[1].line_y - runs[0].line_y,
             runs[2].line_y - runs[1].line_y,
+            runs[4].line_y - runs[2].line_y,
         ];
         assert!((pitch[1] - pitch[0] - 10.0).abs() < 1e-3, "{pitch:?}");
-        assert_eq!([runs[0].x, runs[1].x, runs[2].x], [5.0, 0.0, 5.0]);
-        assert_eq!(runs[1].glyphs[0].cluster, 5);
+        assert_eq!([runs[1].x, runs[2].x, runs[4].x], [26.0, 21.0, 26.0]);
+        assert_eq!(runs[2].glyphs[0].cluster, 5);
     }
 
     #[test]

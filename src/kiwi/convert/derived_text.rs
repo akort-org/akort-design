@@ -355,7 +355,8 @@ fn spaces_at_wrap<'a>(
 ) -> Option<SpacesAtWrap<'a>> {
     let glyphs = || {
         let glyphs = |run: &'a ShapedGlyphRun| run.glyphs.iter().map(move |glyph| (run, glyph));
-        runs.iter().copied().flat_map(glyphs)
+        let runs = runs.iter().copied().filter(|run| !run.is_marker);
+        runs.flat_map(glyphs)
     };
     let (run, last) = glyphs().max_by_key(|(_, glyph)| glyph.cluster)?;
     if glyphs().any(|(_, glyph)| glyph.x > last.x) {
@@ -418,7 +419,8 @@ pub(super) fn build_derived_text_from_shaped(
 
     for (line, runs) in line_groups.values().enumerate() {
         let baseline = runs[0].line_y;
-        let line_x = runs.iter().map(|run| run.x).fold(f32::INFINITY, f32::min);
+        let own_runs = runs.iter().filter(|run| !run.is_marker);
+        let line_x = own_runs.map(|run| run.x).fold(f32::INFINITY, f32::min);
         let line_x = if line_x.is_finite() { line_x } else { 0.0 };
         let mut line_end = line_x;
         let next = first_clusters.get(line + 1).copied().flatten();
@@ -460,8 +462,8 @@ pub(super) fn build_derived_text_from_shaped(
 
             for g in &run.glyphs {
                 let u16_i = utf8_offset_to_utf16(&text.content, g.cluster as usize);
-                let stands_for_dots = dots.contains(&placed);
-                if u16_i < logical_offsets.len() && !stands_for_dots {
+                let is_sign = run.is_marker || dots.contains(&placed);
+                if u16_i < logical_offsets.len() && !is_sign {
                     logical_offsets[u16_i] = (g.x - line_x).max(0.0);
                 }
                 // The optical size axis makes the outline depend on the font size too.
@@ -486,11 +488,11 @@ pub(super) fn build_derived_text_from_shaped(
                     None if run.font_size > 0.0 => g.x_advance / run.font_size,
                     None => 0.0,
                 };
-                if !stands_for_dots {
+                if !is_sign {
                     line_end = line_end.max(g.x + grid_advance(adv) * run.font_size);
                 }
                 let cluster = g.cluster as usize;
-                if placed < shown {
+                if placed < shown && !run.is_marker {
                     decorations.push(
                         char_style_ids.get(u16_i).copied().unwrap_or(0),
                         run_style_for_cluster(text, cluster).unwrap_or(&text.default_style),
@@ -506,7 +508,7 @@ pub(super) fn build_derived_text_from_shaped(
                     ("advance", KiwiValue::Float(adv)),
                     ("rotation", KiwiValue::Float(0.0)),
                 ]);
-                if !stands_for_dots {
+                if !is_sign {
                     let character = KiwiValue::Uint(u16_i as u32);
                     gm.insert("firstCharacter".to_owned(), character);
                 }

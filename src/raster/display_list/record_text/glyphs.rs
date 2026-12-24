@@ -222,9 +222,19 @@ pub(super) fn outline_run_glyphs(
         .collect())
 }
 
-/// The stored glyphs that show: a truncated text ends at its ellipsis, the first glyph that stands for no character.
-pub(super) fn shown_glyphs(glyphs: &[DerivedTextGlyph], truncated: bool) -> &[DerivedTextGlyph] {
-    let ellipsis = || glyphs.iter().position(|g| g.first_character.is_none());
+/// The stored glyphs that show. A truncated text ends at its ellipsis, a glyph that stands for no character: the last one
+/// before `cut`, or else the first of all. The mark of a list item stands for no character either.
+pub(super) fn shown_glyphs(
+    glyphs: &[DerivedTextGlyph],
+    truncated: bool,
+    cut: Option<u32>,
+) -> &[DerivedTextGlyph] {
+    let is_sign = |at: &usize| glyphs.get(*at).is_some_and(|g| g.first_character.is_none());
+    let stated = cut.and_then(|cut| (cut as usize).checked_sub(1));
+    let ellipsis = || {
+        let first = || glyphs.iter().position(|g| g.first_character.is_none());
+        stated.filter(is_sign).or_else(first)
+    };
     match truncated.then(ellipsis).flatten() {
         Some(last) => &glyphs[..=last],
         None => glyphs,
@@ -517,7 +527,7 @@ pub(super) fn record_preserved_glyphs(
         .any(|g| g.rotation.is_finite() && g.rotation.abs() > 1e-5);
     let truncated =
         truncation_start_index.is_some() || text.is_some_and(|t| t.auto_resize.truncates());
-    let glyphs = shown_glyphs(glyphs, truncated);
+    let glyphs = shown_glyphs(glyphs, truncated, truncation_start_index);
     let mut drawn = 0_usize;
     let mut unreadable = false;
     let mut emoji_cache = EmojiCache::new();

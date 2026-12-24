@@ -5,6 +5,7 @@ mod runs;
 
 pub(crate) use decorations::{decoration_metrics, snap_baseline};
 pub(crate) use glyphs::EmOutlines;
+pub(super) use runs::FillStack;
 pub use runs::GlyphRun;
 
 use tiny_skia::{PathBuilder, Rect, Transform};
@@ -72,8 +73,14 @@ pub(crate) fn record_text_node(
         first_command: ctx.builder.commands.len(),
         uses_stored: ctx.resolved.stored_geometry.contains(occ_id),
     };
+    record_text(ctx, &draw)?;
+    ctx.builder.close_fill_stack()
+}
+
+fn record_text(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> DesignResult<()> {
+    let node = draw.node;
     if draw.uses_stored {
-        if record_preserved_glyphs(ctx, &draw)? {
+        if record_preserved_glyphs(ctx, draw)? {
             return Ok(());
         }
         let text = node.text.as_ref();
@@ -84,8 +91,8 @@ pub(crate) fn record_text_node(
                 "the file has no usable glyphs for this text; it was shaped again".to_owned(),
             )?;
         }
-    } else if saved_text_glyphs_valid(ctx, &draw)
-        && (record_preserved_glyphs(ctx, &draw)? || record_prepared_glyphs(ctx, &draw)?)
+    } else if saved_text_glyphs_valid(ctx, draw)
+        && (record_preserved_glyphs(ctx, draw)? || record_prepared_glyphs(ctx, draw)?)
     {
         return Ok(());
     }
@@ -97,7 +104,7 @@ pub(crate) fn record_text_node(
         )?;
     }
     if let Some(text) = &node.text {
-        record_live_text(ctx, &draw, text)?;
+        record_live_text(ctx, draw, text)?;
     }
     Ok(())
 }
@@ -173,11 +180,11 @@ fn push_node_space_path(
             for fill in fills {
                 push_fill(ctx, draw, path, draw.world_ts, fill.clone())?;
             }
-            // Each of several fills covers the whole text, so none of them may merge with the next.
-            if fills.len() == 1 {
-                ctx.builder.mark_glyph(draw.first_command)?;
+            match fills.len() {
+                0 => Ok(()),
+                1 => ctx.builder.mark_glyph(draw.first_command),
+                several => ctx.builder.mark_filled_glyph(several),
             }
-            Ok(())
         }
         (None, NodeTextPaint::Hidden) => Ok(()),
     }

@@ -22,6 +22,14 @@ impl GlyphRun {
     }
 }
 
+/// Neighbouring glyphs of one text, each drawn with the same `fills` paints in a row.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::raster::display_list) struct FillStack {
+    start: usize,
+    end: usize,
+    fills: usize,
+}
+
 /// The paint of a command that may belong to a run.
 fn run_paint(cmd: &PaintCmd) -> Option<(&ResolvedPaint, BlendMode, f32)> {
     match cmd {
@@ -34,6 +42,20 @@ fn run_paint(cmd: &PaintCmd) -> Option<(&ResolvedPaint, BlendMode, f32)> {
         } => Some((paint, *blend_mode, *opacity)),
         _ => None,
     }
+}
+
+fn glyph_run(commands: Range<usize>) -> DesignResult<GlyphRun> {
+    let index = |at: usize| {
+        u32::try_from(at).map_err(|_| DesignError::LimitExceeded {
+            limit: "DISPLAY_LIST_MAX_COMMANDS",
+            actual: at as u64,
+            max: u64::from(u32::MAX),
+        })
+    };
+    Ok(GlyphRun {
+        start: index(commands.start)?,
+        end: index(commands.end)?,
+    })
 }
 
 /// Whether the runs are in order, apart from each other, and hold only fills of one paint each.
@@ -52,7 +74,7 @@ fn runs_fit(runs: &[GlyphRun], commands: &[PaintCmd]) -> bool {
 }
 
 impl DisplayList {
-    /// In the order of their commands. A text that fills its glyphs more than once has no runs.
+    /// In the order of their commands. Each constant fill of a text is a run of its own.
     pub fn glyph_runs(&self) -> &[GlyphRun] {
         &self.glyph_runs
     }
@@ -69,19 +91,14 @@ impl DisplayList {
 impl DisplayListBuilder {
     /// Marks the last command as the only fill of a glyph of the text whose commands begin at `text_start`.
     pub fn mark_glyph(&mut self, text_start: usize) -> DesignResult<()> {
+        self.close_fill_stack()?;
         let Some(last) = self.commands.len().checked_sub(1) else {
             return Ok(());
         };
         let Some(paint) = self.commands.get(last).and_then(run_paint) else {
             return Ok(());
         };
-        let too_many = || DesignError::LimitExceeded {
-            limit: "DISPLAY_LIST_MAX_COMMANDS",
-            actual: self.commands.len() as u64,
-            max: u64::from(u32::MAX),
-        };
-        let end = u32::try_from(self.commands.len()).map_err(|_| too_many())?;
-        let start = end.saturating_sub(1);
+        let GlyphRun { start, end } = glyph_run(last..last + 1)?;
         if let Some(run) = self.glyph_runs.last_mut()
             && run.end == start
             && run.commands().start >= text_start
@@ -90,6 +107,10 @@ impl DisplayListBuilder {
             run.end = end;
             return Ok(());
         }
+        self.push_glyph_run(GlyphRun { start, end })
+    }
+
+    fn push_glyph_run(&mut self, run: GlyphRun) -> DesignResult<()> {
         reserve_charged(
             &mut self.glyph_runs,
             1,
@@ -97,7 +118,45 @@ impl DisplayListBuilder {
             &self.budget,
             &mut self.reservation,
         )?;
-        self.glyph_runs.push(GlyphRun { start, end });
+        self.glyph_runs.push(run);
+        Ok(())
+    }
+
+    /// Marks the last `fills` commands as all the fills of one glyph, bottom to top.
+    pub(super) fn mark_filled_glyph(&mut self, fills: usize) -> DesignResult<()> {
+        let end = self.commands.len();
+        let start = end.saturating_sub(fills);
+        if let Some(stack) = &mut self.fill_stack
+            && (stack.end, stack.fills) == (start, fills)
+        {
+            stack.end = end;
+            return Ok(());
+        }
+        self.close_fill_stack()?;
+        self.fill_stack = Some(FillStack { start, end, fills });
+        Ok(())
+    }
+
+    /// Lets each fill of the open stack cover all its glyphs before the next fill begins.
+    pub(super) fn close_fill_stack(&mut self) -> DesignResult<()> {
+        let Some(FillStack { start, end, fills }) = self.fill_stack.take() else {
+            return Ok(());
+        };
+        let slots = self.commands.get_mut(start..end).unwrap_or_default();
+        let glyphs = slots.len().checked_div(fills).unwrap_or(0);
+        if glyphs > 1 {
+            let _copy = self.budget.try_reserve(size_of_val(slots))?;
+            let by_glyph = slots.to_vec();
+            let by_fill = (0..fills).flat_map(|fill| by_glyph.iter().skip(fill).step_by(fills));
+            for (slot, cmd) in slots.iter_mut().zip(by_fill) {
+                slot.clone_from(cmd);
+            }
+        }
+        for first in (start..end).step_by(glyphs.max(1)) {
+            if self.commands.get(first).and_then(run_paint).is_some() {
+                self.push_glyph_run(glyph_run(first..first + glyphs)?)?;
+            }
+        }
         Ok(())
     }
 

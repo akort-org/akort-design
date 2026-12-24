@@ -394,6 +394,8 @@ pub struct DisplayListBuilder {
     booleans: Vec<BooleanExpr>,
     commands: Vec<PaintCmd>,
     glyph_runs: Vec<GlyphRun>,
+    /// Glyphs of the text being recorded that several fills cover.
+    fill_stack: Option<record_text::FillStack>,
     rounded_rects: Vec<(PathId, RoundedOutline)>,
     diagnostics: Vec<CapabilityDiagnostic>,
     known_diagnostics: DiagnosticIndex,
@@ -419,6 +421,7 @@ impl DisplayListBuilder {
             booleans: Vec::new(),
             commands: Vec::new(),
             glyph_runs: Vec::new(),
+            fill_stack: None,
             rounded_rects: Vec::new(),
             diagnostics: Vec::new(),
             known_diagnostics: DiagnosticIndex::default(),

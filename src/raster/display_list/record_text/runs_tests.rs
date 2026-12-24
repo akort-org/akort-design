@@ -151,12 +151,16 @@ fn faded_text_is_drawn_directly_only_as_one_run() {
     assert_eq!(faded(&one, vec![solid(1.0)], two_glyphs()), direct);
 
     let layer = vec!["pass", "fill", "fill", "unpass"];
-    let half = Paint {
+    let half = || Paint {
         opacity: 0.5,
         ..solid(1.0)
     };
-    let two_paints = faded(&one, vec![half.clone(), half], two_glyphs());
-    assert_eq!(two_paints, (layer.clone(), vec![(2, 4)], vec![1.0; 2]));
+    let half_ramp = || ramp(RED);
+    let two_paints = faded(&one, vec![half(), half()], two_glyphs());
+    let four = vec!["pass", "fill", "fill", "fill", "fill", "unpass"];
+    assert_eq!(two_paints, (four, vec![(2, 4), (4, 6)], vec![0.5; 4]));
+    let folded = faded(&one, vec![half(), half_ramp()], two_glyphs());
+    assert_eq!(folded, (layer.clone(), vec![(2, 4)], vec![1.0; 2]));
     let shaded = vec![ramp(ColorRgba { a: 1.0, ..RED })];
     let shaded = faded(&one, shaded, two_glyphs());
     assert_eq!(shaded, (layer.clone(), vec![], vec![1.0; 2]));
@@ -181,7 +185,7 @@ fn faded_text_is_drawn_directly_only_as_one_run() {
 }
 
 #[test]
-fn only_a_single_constant_fill_makes_a_run() {
+fn every_constant_fill_is_a_run_and_a_constant_gradient_joins_the_solid_below_it() {
     let gradient = ramp(ColorRgba { a: 1.0, ..RED });
     let multiplied = Paint {
         blend_mode: BlendMode::Multiply,
@@ -195,8 +199,14 @@ fn only_a_single_constant_fill_makes_a_run() {
     for (fills, runs, commands) in [
         (vec![gradient.clone()], vec![], 2),
         (vec![ramp(RED)], vec![(0, 2)], 2),
-        (vec![equal.clone(), equal.clone()], vec![(0, 2)], 2),
-        (vec![equal.clone(), gradient], vec![], 4),
+        (vec![equal.clone(), ramp(RED)], vec![(0, 2)], 2),
+        (vec![equal.clone(), equal.clone()], vec![(0, 2), (2, 4)], 4),
+        (vec![equal.clone(), gradient.clone()], vec![(0, 2)], 4),
+        (
+            vec![equal.clone(), gradient, multiplied.clone()],
+            vec![(0, 2), (4, 6)],
+            6,
+        ),
         (vec![equal], vec![(0, 2)], 2),
         (vec![multiplied], vec![(0, 2)], 2),
     ] {
@@ -206,6 +216,44 @@ fn only_a_single_constant_fill_makes_a_run() {
         node.fills = fills;
         assert_eq!(recorded(&node, two_glyphs()), (runs, commands));
     }
+}
+
+#[test]
+fn each_of_several_fills_covers_all_letters_before_the_next() {
+    let half = |v: f32| Paint {
+        opacity: 0.5,
+        ..solid(v)
+    };
+    let opaque = |red: f32| ResolvedPaint::Solid(ColorRgba::new(red, 0.0, 0.0, 1.0));
+    let mut text = plain("llll");
+    text.default_style.color = None;
+    // The third letter has a colour of its own.
+    text.runs.push(TextRun {
+        start: 2,
+        end: 3,
+        style: TextStyle {
+            color: Some(RED),
+            ..text.default_style.clone()
+        },
+    });
+    let mut node = text_node(&text);
+    node.fills = vec![half(0.0), half(1.0)];
+    let at = |x: f32, first| glyph(x, 15.0, 14.0, first);
+    let glyphs = vec![at(1.0, 0), at(3.0, 1), at(5.0, 2), at(7.0, 3)];
+    let doc = stored_doc(&text, glyphs, &[]);
+    let list = record_node(&doc, &stored_view("t1"), &node, "t1");
+    let paints: Vec<_> = list
+        .commands
+        .iter()
+        .map(|cmd| match cmd {
+            PaintCmd::FillPath { paint, .. } => paint.clone(),
+            other => panic!("{other:?} is no fill"),
+        })
+        .collect();
+    let [low, high, own] = [opaque(0.0), opaque(1.0), ResolvedPaint::Solid(RED)];
+    let expected = [&low, &low, &high, &high, &own, &low, &high];
+    assert_eq!(paints.iter().collect::<Vec<_>>(), expected);
+    assert_eq!(ranges(&list), [(0, 2), (2, 4), (4, 5), (5, 6), (6, 7)]);
 }
 
 fn builder() -> DisplayListBuilder {

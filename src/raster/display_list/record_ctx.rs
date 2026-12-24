@@ -167,6 +167,20 @@ impl<'a> RecordContext<'a> {
         Ok(ctx)
     }
 
+    /// What this context was made from, for a second list of the same document.
+    pub(super) fn inputs(&self) -> RecordInputs<'a> {
+        RecordInputs {
+            doc: self.doc,
+            resolved: self.resolved,
+            shaper: self.shaper,
+            icons: self.icons,
+            prepared: self.prepared,
+            cosmic_shaper: self.cosmic_shaper,
+            limits: self.limits,
+            budget: self.budget.clone(),
+        }
+    }
+
     /// Records relative to `origin` on the page; the caller moves the root and the crop along.
     pub(super) fn set_scene_origin(&mut self, origin: [f32; 2]) {
         self.page_remap = (origin != [0.0; 2]).then(|| SceneRemap::with_origin(origin));

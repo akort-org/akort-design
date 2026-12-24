@@ -178,11 +178,14 @@ pub(crate) fn resolve_occurrence_box(
     )
 }
 
+/// A node that is exported on its own, and what encloses it on its page.
 pub(crate) struct StandaloneTarget<'a> {
     pub occ: ResolvedOccurrence<'a>,
     pub root_world_ts: Transform2D,
     pub parent_origin: Option<(f32, f32)>,
     pub crop_bounds: (f32, f32, f32, f32),
+    /// From the outermost to the parent; empty for a node that lies on the page itself.
+    pub ancestors: Vec<PlacedOccurrence<'a>>,
 }
 
 fn collect_node_ancestor_path(doc: &AkDesignDocument, node_id: &NodeId) -> Vec<NodeId> {
@@ -220,12 +223,112 @@ fn collect_node_ancestor_path(doc: &AkDesignDocument, node_id: &NodeId) -> Vec<N
     path
 }
 
-struct StandaloneStep<'a> {
-    occ: ResolvedOccurrence<'a>,
-    world_ts: Transform2D,
-    abs_origin: (f32, f32),
-    width: f32,
-    height: f32,
+/// An occurrence and where it lies on its page.
+pub(crate) struct PlacedOccurrence<'a> {
+    pub occ: ResolvedOccurrence<'a>,
+    pub world_ts: Transform2D,
+    pub abs_origin: (f32, f32),
+    pub width: f32,
+    pub height: f32,
+}
+
+impl<'a> PlacedOccurrence<'a> {
+    /// An occurrence that no other encloses.
+    pub(super) fn on_page(resolved: &ResolvedView, occ: ResolvedOccurrence<'a>) -> Self {
+        let (x, y, width, height) = resolve_occurrence_box(resolved, &occ.occ_id, &occ.node, None);
+        let world_ts = resolved
+            .world_transforms
+            .get(&occ.occ_id)
+            .copied()
+            .unwrap_or_else(|| build_local_transform2d(x, y, width, height, &occ.node));
+        Self {
+            occ,
+            world_ts,
+            abs_origin: (x, y),
+            width,
+            height,
+        }
+    }
+
+    /// The occurrence of the child `step_id`, listed or not.
+    fn child_named(&self, step_id: &NodeId) -> (OccurrenceId, NodeId) {
+        let mut children = self.occ.children.iter();
+        children
+            .find(|(_, src)| src == step_id)
+            .cloned()
+            .unwrap_or_else(|| (self.occ.occ_id.child(step_id.as_str()), step_id.clone()))
+    }
+}
+
+/// The way from the page down to an occurrence.
+struct Descent<'a> {
+    doc: &'a AkDesignDocument,
+    resolved: &'a ResolvedView,
+    passed: Vec<PlacedOccurrence<'a>>,
+    at: PlacedOccurrence<'a>,
+}
+
+impl<'a> Descent<'a> {
+    fn from(
+        doc: &'a AkDesignDocument,
+        resolved: &'a ResolvedView,
+        top: ResolvedOccurrence<'a>,
+    ) -> Self {
+        Self {
+            doc,
+            resolved,
+            passed: Vec::new(),
+            at: PlacedOccurrence::on_page(resolved, top),
+        }
+    }
+
+    fn enter(&mut self, occ_id: &OccurrenceId, source_id: &NodeId) -> Option<()> {
+        let (world_ts, abs_origin) = (self.at.world_ts, self.at.abs_origin);
+        let next = step_standalone_occurrence(
+            self.doc,
+            self.resolved,
+            world_ts,
+            abs_origin,
+            occ_id,
+            source_id,
+        )?;
+        self.passed.push(std::mem::replace(&mut self.at, next));
+        Some(())
+    }
+
+    fn along(&mut self, path: &[NodeId]) -> Option<()> {
+        for step_id in path {
+            let (occ_id, source_id) = self.at.child_named(step_id);
+            self.enter(&occ_id, &source_id)?;
+        }
+        Some(())
+    }
+
+    fn finish(self) -> StandaloneTarget<'a> {
+        let PlacedOccurrence {
+            occ,
+            world_ts,
+            abs_origin,
+            width,
+            height,
+        } = self.at;
+        let crop_bounds = compute_export_crop_bounds(
+            self.doc,
+            self.resolved,
+            &occ,
+            world_ts,
+            abs_origin,
+            width,
+            height,
+        );
+        StandaloneTarget {
+            occ,
+            root_world_ts: world_ts,
+            parent_origin: self.passed.last().map(|parent| parent.abs_origin),
+            crop_bounds,
+            ancestors: self.passed,
+        }
+    }
 }
 
 fn step_standalone_occurrence<'a>(
@@ -235,7 +338,7 @@ fn step_standalone_occurrence<'a>(
     cur_abs: (f32, f32),
     next_occ_id: &OccurrenceId,
     next_src_id: &NodeId,
-) -> Option<StandaloneStep<'a>> {
+) -> Option<PlacedOccurrence<'a>> {
     let next = resolve_occurrence(doc, resolved, next_occ_id, next_src_id)?;
     let (nx, ny, nw, nh) =
         resolve_occurrence_box(resolved, &next.occ_id, &next.node, Some(cur_abs));
@@ -252,7 +355,7 @@ fn step_standalone_occurrence<'a>(
                 build_local_transform2d(local_x, local_y, nw, nh, &next.node),
             )
         });
-    Some(StandaloneStep {
+    Some(PlacedOccurrence {
         occ: next,
         world_ts: next_world_ts,
         abs_origin: (nx, ny),
@@ -266,57 +369,11 @@ fn resolve_standalone_from_node_path<'a>(
     resolved: &'a ResolvedView,
     path: &[NodeId],
 ) -> Option<StandaloneTarget<'a>> {
-    let top_id = path.first()?;
-    let mut cur = resolve_root_occurrence(doc, resolved, top_id)?;
-    let (mut cur_abs_x, mut cur_abs_y, mut cur_w, mut cur_h) =
-        resolve_occurrence_box(resolved, &cur.occ_id, &cur.node, None);
-    let mut cur_world_ts = resolved
-        .world_transforms
-        .get(&cur.occ_id)
-        .copied()
-        .unwrap_or_else(|| build_local_transform2d(cur_abs_x, cur_abs_y, cur_w, cur_h, &cur.node));
-    let mut parent_origin: Option<(f32, f32)> = None;
-
-    for step_id in &path[1..] {
-        let (next_occ_id, next_src_id) = cur
-            .children
-            .iter()
-            .find(|(_, src)| src == step_id)
-            .cloned()
-            .unwrap_or_else(|| (cur.occ_id.child(step_id.as_str()), step_id.clone()));
-        let p_origin = (cur_abs_x, cur_abs_y);
-        let step = step_standalone_occurrence(
-            doc,
-            resolved,
-            cur_world_ts,
-            p_origin,
-            &next_occ_id,
-            &next_src_id,
-        )?;
-        parent_origin = Some(p_origin);
-        cur_world_ts = step.world_ts;
-        cur_abs_x = step.abs_origin.0;
-        cur_abs_y = step.abs_origin.1;
-        cur_w = step.width;
-        cur_h = step.height;
-        cur = step.occ;
-    }
-
-    let crop_bounds = compute_export_crop_bounds(
-        doc,
-        resolved,
-        &cur,
-        cur_world_ts,
-        (cur_abs_x, cur_abs_y),
-        cur_w,
-        cur_h,
-    );
-    Some(StandaloneTarget {
-        occ: cur,
-        root_world_ts: cur_world_ts,
-        parent_origin,
-        crop_bounds,
-    })
+    let (top_id, below) = path.split_first()?;
+    let top = resolve_root_occurrence(doc, resolved, top_id)?;
+    let mut descent = Descent::from(doc, resolved, top);
+    descent.along(below)?;
+    Some(descent.finish())
 }
 
 fn resolve_standalone_occurrence_target<'a>(
@@ -357,72 +414,15 @@ fn resolve_standalone_occurrence_target<'a>(
             .map(|doc_id| collect_node_ancestor_path(doc, doc_id))
             .filter(|ancestors| ancestors.len() > 1);
 
-        let (
-            mut cur,
-            mut cur_world_ts,
-            mut cur_abs_x,
-            mut cur_abs_y,
-            mut cur_w,
-            mut cur_h,
-            mut parent_origin,
-        ) = if let Some(ancestors) = top_ancestors {
-            let mut anc = resolve_root_occurrence(doc, resolved, &ancestors[0])?;
-            let (mut ax, mut ay, aw, ah) =
-                resolve_occurrence_box(resolved, &anc.occ_id, &anc.node, None);
-            let mut awt = resolved
-                .world_transforms
-                .get(&anc.occ_id)
-                .copied()
-                .unwrap_or_else(|| build_local_transform2d(ax, ay, aw, ah, &anc.node));
-            for step_id in &ancestors[1..ancestors.len() - 1] {
-                let (next_occ_id, next_src_id) = anc
-                    .children
-                    .iter()
-                    .find(|(_, src)| src == step_id)
-                    .cloned()
-                    .unwrap_or_else(|| (anc.occ_id.child(step_id.as_str()), step_id.clone()));
-                let step = step_standalone_occurrence(
-                    doc,
-                    resolved,
-                    awt,
-                    (ax, ay),
-                    &next_occ_id,
-                    &next_src_id,
-                )?;
-                anc = step.occ;
-                awt = step.world_ts;
-                ax = step.abs_origin.0;
-                ay = step.abs_origin.1;
-            }
-            let p_origin = (ax, ay);
-            let top_step = step_standalone_occurrence(
-                doc,
-                resolved,
-                awt,
-                p_origin,
-                top_occ,
-                &top_inst.source_node_id,
-            )?;
-            (
-                top_step.occ,
-                top_step.world_ts,
-                top_step.abs_origin.0,
-                top_step.abs_origin.1,
-                top_step.width,
-                top_step.height,
-                Some(p_origin),
-            )
+        let mut descent = if let Some(ancestors) = top_ancestors {
+            let top = resolve_root_occurrence(doc, resolved, &ancestors[0])?;
+            let mut descent = Descent::from(doc, resolved, top);
+            descent.along(&ancestors[1..ancestors.len() - 1])?;
+            descent.enter(top_occ, &top_inst.source_node_id)?;
+            descent
         } else {
-            let top_resolved =
-                resolve_occurrence(doc, resolved, top_occ, &top_inst.source_node_id)?;
-            let (tx, ty, tw, th) =
-                resolve_occurrence_box(resolved, &top_resolved.occ_id, &top_resolved.node, None);
-            let top_wt = resolved
-                .world_transforms
-                .get(&top_resolved.occ_id)
-                .copied()
-                .unwrap_or_else(|| build_local_transform2d(tx, ty, tw, th, &top_resolved.node));
-            (top_resolved, top_wt, tx, ty, tw, th, None)
+            let top = resolve_occurrence(doc, resolved, top_occ, &top_inst.source_node_id)?;
+            Descent::from(doc, resolved, top)
         };
 
         for step_occ in &occ_chain[1..] {
@@ -439,39 +439,9 @@ fn resolve_standalone_occurrence_target<'a>(
                             .unwrap_or(step_occ.as_str()),
                     )
                 });
-            let p_origin = (cur_abs_x, cur_abs_y);
-            let step = step_standalone_occurrence(
-                doc,
-                resolved,
-                cur_world_ts,
-                p_origin,
-                step_occ,
-                &step_src,
-            )?;
-            parent_origin = Some(p_origin);
-            cur_world_ts = step.world_ts;
-            cur_abs_x = step.abs_origin.0;
-            cur_abs_y = step.abs_origin.1;
-            cur_w = step.width;
-            cur_h = step.height;
-            cur = step.occ;
+            descent.enter(step_occ, &step_src)?;
         }
-
-        let crop_bounds = compute_export_crop_bounds(
-            doc,
-            resolved,
-            &cur,
-            cur_world_ts,
-            (cur_abs_x, cur_abs_y),
-            cur_w,
-            cur_h,
-        );
-        return Some(StandaloneTarget {
-            occ: cur,
-            root_world_ts: cur_world_ts,
-            parent_origin,
-            crop_bounds,
-        });
+        return Some(descent.finish());
     }
 
     if target_occ.as_str().contains('/') {
@@ -498,45 +468,13 @@ fn resolve_standalone_occurrence_target<'a>(
             }
         };
         let ancestors = collect_node_ancestor_path(doc, &first_node_id);
-        let top_id = ancestors.first()?;
-        let mut cur = resolve_root_occurrence(doc, resolved, top_id)?;
-        let (mut cur_abs_x, mut cur_abs_y, mut cur_w, mut cur_h) =
-            resolve_occurrence_box(resolved, &cur.occ_id, &cur.node, None);
-        let mut cur_world_ts = resolved
-            .world_transforms
-            .get(&cur.occ_id)
-            .copied()
-            .unwrap_or_else(|| {
-                build_local_transform2d(cur_abs_x, cur_abs_y, cur_w, cur_h, &cur.node)
-            });
-        let mut parent_origin: Option<(f32, f32)> = None;
-
-        for step_id in &ancestors[1..] {
-            let (next_occ_id, next_src_id) = cur
-                .children
-                .iter()
-                .find(|(_, src)| src == step_id)
-                .cloned()
-                .unwrap_or_else(|| (cur.occ_id.child(step_id.as_str()), step_id.clone()));
-            let p_origin = (cur_abs_x, cur_abs_y);
-            let step = step_standalone_occurrence(
-                doc,
-                resolved,
-                cur_world_ts,
-                p_origin,
-                &next_occ_id,
-                &next_src_id,
-            )?;
-            parent_origin = Some(p_origin);
-            cur_world_ts = step.world_ts;
-            cur_abs_x = step.abs_origin.0;
-            cur_abs_y = step.abs_origin.1;
-            cur_w = step.width;
-            cur_h = step.height;
-            cur = step.occ;
-        }
+        let (top_id, below) = ancestors.split_first()?;
+        let top = resolve_root_occurrence(doc, resolved, top_id)?;
+        let mut descent = Descent::from(doc, resolved, top);
+        descent.along(below)?;
 
         for &seg in &segments[1..] {
+            let cur = &descent.at.occ;
             let expected_occ = cur.occ_id.child(seg);
             let matched = cur
                 .children
@@ -567,39 +505,9 @@ fn resolve_standalone_occurrence_target<'a>(
             } else {
                 return None;
             };
-            let p_origin = (cur_abs_x, cur_abs_y);
-            let step = step_standalone_occurrence(
-                doc,
-                resolved,
-                cur_world_ts,
-                p_origin,
-                &next_occ_id,
-                &next_src_id,
-            )?;
-            parent_origin = Some(p_origin);
-            cur_world_ts = step.world_ts;
-            cur_abs_x = step.abs_origin.0;
-            cur_abs_y = step.abs_origin.1;
-            cur_w = step.width;
-            cur_h = step.height;
-            cur = step.occ;
+            descent.enter(&next_occ_id, &next_src_id)?;
         }
-
-        let crop_bounds = compute_export_crop_bounds(
-            doc,
-            resolved,
-            &cur,
-            cur_world_ts,
-            (cur_abs_x, cur_abs_y),
-            cur_w,
-            cur_h,
-        );
-        return Some(StandaloneTarget {
-            occ: cur,
-            root_world_ts: cur_world_ts,
-            parent_origin,
-            crop_bounds,
-        });
+        return Some(descent.finish());
     }
 
     if let Some(node) = doc.nodes.values().find(|n| {
@@ -746,6 +654,28 @@ pub(crate) fn compute_page_crop_bounds(
     } else {
         (0.0, 0.0, 1.0, 1.0)
     }
+}
+
+/// `[x0, y0, x1, y1]` on the page of all that `occ_id` shows; `None` when that is nothing.
+pub(super) fn shown_page_bounds(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    occ_id: &OccurrenceId,
+    source_id: &NodeId,
+    parent: Option<&PlacedOccurrence<'_>>,
+) -> Option<[f32; 4]> {
+    let (x, y, w, h) = compute_subtree_render_bounds(
+        doc,
+        resolved,
+        occ_id,
+        source_id,
+        parent.map(|p| p.world_ts),
+        parent.map(|p| p.abs_origin),
+        &mut BTreeSet::new(),
+        BoundsBasis::LayoutBox,
+    )?;
+    let bounds = [x, y, x + w, y + h];
+    bounds.iter().all(|v| v.is_finite()).then_some(bounds)
 }
 
 #[allow(clippy::too_many_arguments)]

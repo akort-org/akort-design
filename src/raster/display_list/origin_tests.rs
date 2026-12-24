@@ -2,6 +2,7 @@
 use super::record_boolean::test_support::{node, solid};
 use super::*;
 use crate::ir::{AkDesignDocument, LayoutBox, NodeKind, NodeRecord, ResolvedView};
+use crate::layout::resolve_root_occurrence;
 use crate::limits::DesignLimits;
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
 
@@ -23,9 +24,14 @@ pub(super) fn record_export(nodes: Vec<NodeRecord>, resolved: &ResolvedView) -> 
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(4 * 1024 * 1024),
     };
-    let crop = [world.m02, world.m12, 40.0, 20.0];
-    let occ = OccurrenceId::new(root.as_str());
-    let recorded = record_node_display_list(inputs, &occ, &root, world, None, crop, None);
+    let target = StandaloneTarget {
+        occ: resolve_root_occurrence(&doc, resolved, &root).unwrap(),
+        root_world_ts: world,
+        parent_origin: None,
+        crop_bounds: (world.m02, world.m12, 40.0, 20.0),
+        ancestors: Vec::new(),
+    };
+    let recorded = record_node_display_list(inputs, &target, None);
     recorded.unwrap().0
 }
 

@@ -28,6 +28,7 @@ use super::{
 
 mod closed_form;
 mod shadows;
+mod underlay;
 
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect};
@@ -38,6 +39,7 @@ use shadows::{
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
+pub(super) use underlay::record_underlay;
 
 /// Diagnostics of the outline masks on groups, as code and message; the SVG export emits them too.
 pub(crate) const EMPTY_OUTLINE_MASK: (&str, &str) = (
@@ -785,3 +787,5 @@ pub(super) fn record_path_fill(
 mod closed_form_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod underlay_tests;

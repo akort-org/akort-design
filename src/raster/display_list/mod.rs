@@ -36,6 +36,7 @@ use crate::ir::{
     Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
+use crate::raster::transforms::StandaloneTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PackedGradientStop {
@@ -330,6 +331,10 @@ pub enum PaintCmd {
 pub struct DisplayList {
     pub crop_bounds: [f32; 4],
     pub background: Option<ColorRgba>,
+    /// The page behind an exported node with a background blur, which only such blurs see.
+    ///
+    /// Its `background` is the colour of the page, `None` where the page shows none.
+    pub underlay: Option<Box<DisplayList>>,
     pub paths: Vec<PathData>,
     pub gradient_stops: Vec<PackedGradientStop>,
     pub booleans: Vec<BooleanExpr>,
@@ -373,6 +378,7 @@ impl DisplayList {
 pub struct DisplayListBuilder {
     crop_bounds: [f32; 4],
     background: Option<ColorRgba>,
+    underlay: Option<Box<DisplayList>>,
     paths: Vec<PathData>,
     gradient_stops: Vec<PackedGradientStop>,
     booleans: Vec<BooleanExpr>,
@@ -394,6 +400,7 @@ impl DisplayListBuilder {
         Ok(Self {
             crop_bounds,
             background,
+            underlay: None,
             paths: Vec::new(),
             gradient_stops: Vec::new(),
             booleans: Vec::new(),
@@ -422,6 +429,11 @@ impl DisplayListBuilder {
 
     pub fn diagnostics(&self) -> &[CapabilityDiagnostic] {
         &self.diagnostics
+    }
+
+    /// Must describe the same scene space; its bytes stay charged to its own reservation.
+    pub fn set_underlay(&mut self, underlay: DisplayList) {
+        self.underlay = Some(Box::new(underlay));
     }
 
     pub fn push_path(&mut self, path: PathData) -> DesignResult<PathId> {
@@ -631,6 +643,7 @@ impl DisplayListBuilder {
         DisplayList {
             crop_bounds: self.crop_bounds,
             background: self.background,
+            underlay: self.underlay,
             paths: self.paths,
             gradient_stops: self.gradient_stops,
             booleans: self.booleans,
@@ -678,13 +691,11 @@ fn move_page_bounds(commands: &mut [PaintCmd], [x, y]: [f32; 2]) {
 /// position of a glyph. Replay with the `crop_bounds` of the list, not with those passed in.
 pub(crate) fn record_node_display_list(
     inputs: RecordInputs<'_>,
-    occ_id: &OccurrenceId,
-    source_id: &NodeId,
-    mut root_world_ts: Transform2D,
-    parent_origin: Option<(f32, f32)>,
-    mut crop_bounds: [f32; 4],
+    target: &StandaloneTarget<'_>,
     background: Option<ColorRgba>,
 ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
+    let mut crop_bounds: [f32; 4] = target.crop_bounds.into();
+    let mut root_world_ts = target.root_world_ts;
     let origin = whole_pixel_origin(crop_bounds);
     crop_bounds[0] -= origin[0];
     crop_bounds[1] -= origin[1];
@@ -694,13 +705,16 @@ pub(crate) fn record_node_display_list(
     ctx.set_scene_origin(origin);
     record_scene::record_node_subtree(
         &mut ctx,
-        occ_id,
-        source_id,
+        &target.occ.occ_id,
+        &target.occ.source_id,
         Transform2D::identity(),
-        parent_origin,
+        target.parent_origin,
         Some(root_world_ts),
     )?;
     move_page_bounds(&mut ctx.builder.commands, origin);
+    if let Some(underlay) = record_scene::record_underlay(&mut ctx, target, origin)? {
+        ctx.builder.set_underlay(underlay);
+    }
     Ok(ctx.finish_with_diagnostics())
 }
 

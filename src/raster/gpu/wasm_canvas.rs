@@ -640,15 +640,7 @@ impl WasmGpuRenderer {
         } else {
             let node = resolve_standalone_target(&doc, &resolved, &target_id)
                 .ok_or_else(|| DesignError::NotFound(format!("node `{target_id}` not found")))?;
-            let recorded = record_node_display_list(
-                inputs,
-                &node.occ.occ_id,
-                &node.occ.source_id,
-                node.root_world_ts,
-                node.parent_origin,
-                node.crop_bounds.into(),
-                None,
-            )?;
+            let recorded = record_node_display_list(inputs, &node, None)?;
             (node.crop_bounds, None, recorded)
         };
 

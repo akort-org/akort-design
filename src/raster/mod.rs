@@ -248,16 +248,8 @@ impl<'a> Rasterizer<'a> {
         target: &StandaloneTarget<'_>,
         opts: &RasterOptions,
     ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
-        let (crop_x, crop_y, crop_w, crop_h) = target.crop_bounds;
-        display_list::record_node_display_list(
-            self.record_inputs(opts.budget.clone()),
-            &target.occ.occ_id,
-            &target.occ.source_id,
-            target.root_world_ts,
-            target.parent_origin,
-            [crop_x, crop_y, crop_w, crop_h],
-            opts.background,
-        )
+        let inputs = self.record_inputs(opts.budget.clone());
+        display_list::record_node_display_list(inputs, target, opts.background)
     }
 
     pub fn render_page(

@@ -1,0 +1,273 @@
+//! What the recorder keeps of the page behind an exported node, and what it reports as left out.
+use super::super::record_boolean::test_support::{command_tags, node, solid};
+use super::super::{RecordInputs, record_node_display_list, record_page_display_list};
+use super::*;
+use crate::ir::{ColorRgba, Effect, GradientStop, PageMeta, Stroke, StrokeAlign};
+use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::raster::display_list::DisplayList;
+use crate::raster::resolve_standalone_target;
+use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
+
+const GREY: ColorRgba = ColorRgba {
+    r: 0.96,
+    g: 0.96,
+    b: 0.96,
+    a: 1.0,
+};
+
+fn effect(kind: EffectKind) -> Effect {
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind,
+    }
+}
+
+fn glass(id: &str, xywh: [f32; 4]) -> NodeRecord {
+    let mut glass = node(id, NodeKind::Frame, xywh, &[]);
+    glass.effects = vec![effect(EffectKind::BackgroundBlur { radius: 6.0 })];
+    glass
+}
+
+fn section(id: &str, red: f32, xywh: [f32; 4], children: &[&str]) -> NodeRecord {
+    let mut section = node(id, NodeKind::Section, xywh, children);
+    section.fills = vec![solid(red)];
+    section
+}
+
+/// Two sections far out on the page, the inner one around the glass, which lies at (1000.25, 520).
+fn nested() -> Vec<NodeRecord> {
+    vec![
+        section("outer", 0.1, [900.0, 500.0, 400.0, 300.0], &["inner"]),
+        section("inner", 0.2, [50.25, 10.0, 200.0, 100.0], &["glass"]),
+        glass("glass", [50.0, 10.0, 40.0, 20.0]),
+    ]
+}
+
+fn with_doc<T>(
+    nodes: Vec<NodeRecord>,
+    on_page: &[&str],
+    background: Option<ColorRgba>,
+    record: impl FnOnce(&AkDesignDocument, RecordInputs<'_>) -> T,
+) -> T {
+    let doc = AkDesignDocument {
+        nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page"),
+            name: "page".to_owned(),
+            background,
+            root_children: on_page.iter().map(|id| NodeId::new(*id)).collect(),
+        }],
+        ..AkDesignDocument::default()
+    };
+    let (shaper, icons) = (CosmicTextShaper::new(), LucideIconResolver::new());
+    let resolved = ResolvedView::default();
+    let inputs = RecordInputs {
+        doc: &doc,
+        resolved: &resolved,
+        shaper: &shaper,
+        icons: &icons,
+        prepared: None,
+        cosmic_shaper: None,
+        limits: DesignLimits::default(),
+        budget: RequestMemoryBudget::new(4 * 1024 * 1024),
+    };
+    record(&doc, inputs)
+}
+
+/// Exports `glass` from a page of this colour that holds `on_page`, bottom to top.
+fn export(nodes: Vec<NodeRecord>, on_page: &[&str], background: Option<ColorRgba>) -> DisplayList {
+    with_doc(nodes, on_page, background, |doc, inputs| {
+        let resolved = inputs.resolved;
+        let target = resolve_standalone_target(doc, resolved, &NodeId::new("glass")).unwrap();
+        record_node_display_list(inputs, &target, None).unwrap().0
+    })
+}
+
+fn left_out(list: &DisplayList) -> Vec<&str> {
+    let found = list.diagnostics.iter();
+    found
+        .filter(|diag| diag.code == "BlurBackdropIncomplete")
+        .filter_map(|diag| diag.node_id.as_deref())
+        .collect()
+}
+
+/// Red and position of each solid fill.
+fn fills(list: &DisplayList) -> Vec<(f32, [f32; 2])> {
+    let commands = list.commands.iter();
+    commands
+        .filter_map(|cmd| match cmd {
+            PaintCmd::FillPath {
+                paint: ResolvedPaint::Solid(color),
+                transform,
+                opacity: 1.0,
+                ..
+            } => Some((color.r, [transform.m02, transform.m12])),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_glass_in_nested_sections_sees_the_page_and_both_sections() {
+    let list = export(nested(), &["outer"], Some(GREY));
+    assert_eq!(list.crop_bounds, [0.25, 0.0, 40.0, 20.0]);
+    let below = list.underlay.as_deref().unwrap();
+    assert_eq!(below.background, Some(GREY));
+    assert_eq!(below.crop_bounds, list.crop_bounds);
+    let expected = [(0.1, [-100.0, -20.0]), (0.2, [-49.75, -10.0])];
+    assert_eq!(fills(below), expected);
+    assert_eq!(command_tags(below), ["fill", "fill"]);
+    assert!(left_out(&list).is_empty(), "{:?}", list.diagnostics);
+}
+
+#[test]
+fn a_page_shows_its_colour_only_when_it_has_one() {
+    let clear = ColorRgba { a: 0.0, ..GREY };
+    let veil = ColorRgba { a: 0.5, ..GREY };
+    for (color, shown) in [(None, None), (Some(clear), None), (Some(veil), Some(veil))] {
+        let list = export(nested(), &["outer"], color);
+        let below = list.underlay.as_deref().unwrap();
+        assert_eq!(below.background, shown);
+        assert_eq!(below.commands.len(), 2);
+    }
+}
+
+#[test]
+fn only_an_exported_node_with_a_blur_that_shows_has_an_underlay() {
+    let mut hidden = nested();
+    hidden[2].effects[0].visible = false;
+    let mut flat = nested();
+    flat[2].effects = vec![effect(EffectKind::BackgroundBlur { radius: 0.0 })];
+    for nodes in [hidden, flat] {
+        assert!(export(nodes, &["outer"], Some(GREY)).underlay.is_none());
+    }
+    let page = with_doc(nested(), &["outer"], Some(GREY), |_, inputs| {
+        let roots = [(OccurrenceId::new("outer"), NodeId::new("outer"))];
+        let crop = [900.0, 500.0, 400.0, 300.0];
+        record_page_display_list(inputs, &roots, crop, Some(GREY)).unwrap()
+    });
+    assert!(page.0.underlay.is_none());
+    assert!(command_tags(&page.0).contains(&"bgblur"));
+}
+
+#[test]
+fn nodes_below_the_export_are_named_where_a_blur_meets_them() {
+    let below = |id: &str, x: f32| {
+        let mut n = node(id, NodeKind::Rectangle, [x, 5.0, 30.0, 30.0], &[]);
+        n.fills = vec![solid(1.0)];
+        n
+    };
+    let mut nodes = nested();
+    nodes[1].children = ["met", "far", "mask", "gone", "glass", "above"]
+        .map(NodeId::new)
+        .to_vec();
+    nodes.extend([below("met", 60.0), below("far", 90.0), below("above", 60.0)]);
+    let (mut mask, mut gone) = (below("mask", 60.0), below("gone", 60.0));
+    mask.is_mask = true;
+    gone.visible = false;
+    nodes.extend([mask, gone]);
+    // These two lie under the glass as well, but the fill of the inner section hides them.
+    let mut table = section("table", 0.7, [900.0, 500.0, 400.0, 300.0], &[]);
+    table.children = Vec::new();
+    nodes.push(table);
+    let on_page = ["table", "outer"];
+    let list = export(nodes.clone(), &on_page, Some(GREY));
+    assert_eq!(left_out(&list), ["met"]);
+
+    // Without opaque sections the page shows through.
+    for section in &mut nodes[..2] {
+        section.fills[0].opacity = 0.5;
+    }
+    let list = export(nodes.clone(), &on_page, Some(GREY));
+    assert_eq!(left_out(&list), ["met", "table"]);
+
+    // A blur over the opaque body of the export itself sees all there is.
+    nodes[2].effects.clear();
+    nodes[2].fills = vec![solid(0.9)];
+    nodes[2].children = vec![NodeId::new("pane")];
+    nodes.push(glass("pane", [5.0, 5.0, 10.0, 10.0]));
+    let list = export(nodes, &on_page, Some(GREY));
+    assert!(list.underlay.is_some());
+    assert!(left_out(&list).is_empty(), "{:?}", list.diagnostics);
+}
+
+#[test]
+fn ancestors_count_in_full_cut_what_they_clip_and_hide_all_when_hidden() {
+    let mut nodes = nested();
+    nodes[0].opacity = 0.5;
+    nodes[0].blend_mode = BlendMode::Multiply;
+    nodes[0].clips_content = true;
+    let list = export(nodes.clone(), &["outer"], Some(GREY));
+    let below = list.underlay.as_deref().unwrap();
+    assert_eq!(command_tags(below), ["fill", "clip", "fill", "unclip"]);
+    assert_eq!(fills(below).len(), 2);
+    assert!(left_out(&list).is_empty(), "{:?}", list.diagnostics);
+
+    nodes[1].visible = false;
+    let list = export(nodes.clone(), &["outer"], Some(GREY));
+    assert_eq!(fills(list.underlay.as_deref().unwrap()).len(), 1);
+    nodes[0].opacity = 0.0;
+    let list = export(nodes, &["outer"], Some(GREY));
+    let below = list.underlay.as_deref().unwrap();
+    assert!(below.commands.is_empty() && below.background == Some(GREY));
+}
+
+#[test]
+fn turned_ancestors_keep_their_place_and_their_paints() {
+    let mut nodes = nested();
+    let turn = Transform2D {
+        m00: 0.0,
+        m01: -1.0,
+        m02: 1100.0,
+        m10: 1.0,
+        m11: 0.0,
+        m12: 450.0,
+    };
+    nodes[0].transform = turn;
+    let stop = |position, color| GradientStop {
+        position,
+        color,
+        token_ref: None,
+    };
+    nodes[0].fills[0].kind = PaintKind::GradientLinear {
+        stops: vec![stop(0.0, GREY), stop(1.0, ColorRgba::default())],
+        transform: Transform2D::identity(),
+    };
+    nodes[1].fills[0].blend_mode = BlendMode::Multiply;
+    nodes[1].blend_mode = BlendMode::Normal;
+    let list = export(nodes, &["outer"], Some(GREY));
+    let below = list.underlay.as_deref().unwrap();
+    assert_eq!(command_tags(below), ["fill", "iso", "fill", "uniso"]);
+    let PaintCmd::FillPath {
+        paint: ResolvedPaint::LinearGradient { .. },
+        transform,
+        ..
+    } = &below.commands[0]
+    else {
+        panic!("{:?}", below.commands[0]);
+    };
+    assert_eq!((transform.m01, transform.m10), (-1.0, 1.0));
+    // The crop starts at x = 1100 - 20 - 20 and y = 450 + 100.25, rounded towards zero.
+    assert_eq!((transform.m02, transform.m12), (40.0, -100.0));
+}
+
+#[test]
+fn an_ancestor_that_draws_more_than_fills_is_named_where_a_blur_reaches_that() {
+    let mut nodes = nested();
+    nodes[1].strokes = vec![Stroke {
+        paint: solid(1.0),
+        weight: 4.0,
+        align: StrokeAlign::Inside,
+        ..Stroke::default()
+    }];
+    assert!(left_out(&export(nodes.clone(), &["outer"], None)).is_empty());
+    nodes[2].transform.m02 = 3.0;
+    assert_eq!(
+        left_out(&export(nodes.clone(), &["outer"], None)),
+        ["inner"]
+    );
+    // Then the stroke lies over the children.
+    nodes[1].clips_content = true;
+    assert!(left_out(&export(nodes, &["outer"], None)).is_empty());
+}

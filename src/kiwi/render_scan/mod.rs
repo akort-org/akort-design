@@ -172,10 +172,11 @@ fn read_targets(
     };
     let copied = scan_message_records(data.open(budget)?, schema, limits, budget, &mut copier)?;
     let found = copier.layers.take().map(LayerReader::finish).transpose()?;
-    let is_complete = found.as_ref().is_none_or(|found| found.missing == 0);
-    if copied != totals || copier.heads.len() != 0 || !is_complete {
+    let missing = found.as_ref().map_or(0, |found| found.missing);
+    let unmatched = copier.heads.len();
+    if copied != totals || unmatched != 0 || missing != 0 {
         return Err(DesignError::Internal(format!(
-            "the second pass over the message read {copied:?} after {totals:?}"
+            "the second pass over the message read {copied:?} after {totals:?}, without {unmatched} of the kept records and {missing} of the layers around a background blur"
         )));
     }
     let (store, store_reservation) = copier.finish()?;
@@ -508,8 +509,8 @@ mod tests {
         assert!(matches!(refused, Err(DesignError::Internal(_))));
     }
 
-    #[test]
-    fn a_layer_below_a_glass_that_does_not_fit_into_the_limits_is_left_out_and_known() {
+    /// The layer `1:10` with `1:11` in it, and over it the glass `1:20` with `1:21` and `1:22` in it.
+    fn glass_over_a_layer() -> Vec<Record> {
         let sized = |record: Record| {
             let float = KiwiValue::Float;
             let [one, none] = [1.0, 0.0].map(|value| move || float(value));
@@ -525,28 +526,56 @@ mod tests {
             ("visible", KiwiValue::Bool(true)),
         ];
         let glass = Record::new(20, "FRAME").under(1, "\"");
-        let records = vec![
+        vec![
             Record::new(0, "DOCUMENT"),
             Record::new(1, "CANVAS").under(0, "!"),
             sized(Record::new(10, "FRAME").under(1, "!")),
             sized(Record::new(11, "FRAME").under(10, "!")),
             sized(glass).with("effects", list([object(blur)])),
-        ];
-        let kept = |max_node_changes| {
-            let limits = DesignLimits {
-                max_node_changes,
-                ..DesignLimits::default()
-            };
-            let budget = RequestMemoryBudget::default();
-            let scoped = import_of(records.clone(), only(&["1:20"]), &limits, &budget).unwrap();
-            let left_out = scoped.layers_below.as_ref();
-            let is_complete = left_out.is_none_or(|(layers, _)| layers.is_empty());
-            let kept = scoped.store.node_slices.keys().copied().collect::<Vec<_>>();
-            (kept, is_complete)
+            sized(Record::new(21, "FRAME").under(20, "!")),
+            sized(Record::new(22, "FRAME").under(20, "\"")),
+        ]
+    }
+
+    /// The kept nodes, and whether no layer below a glass was left out.
+    fn kept_below_a_glass(targets: &[&str], max_node_changes: usize) -> (Vec<WireGuid>, bool) {
+        let limits = DesignLimits {
+            max_node_changes,
+            ..DesignLimits::default()
         };
-        assert_eq!(kept(5), (guids(&[0, 1, 10, 11, 20]), true));
-        assert_eq!(kept(4), (guids(&[0, 1, 20]), false));
-        assert_eq!(kept(3), (guids(&[0, 1, 20]), false));
+        let budget = RequestMemoryBudget::default();
+        let scoped = import_of(glass_over_a_layer(), only(targets), &limits, &budget).unwrap();
+        let left_out = scoped.layers_below.as_ref();
+        let is_complete = left_out.is_none_or(|(layers, _)| layers.is_empty());
+        let kept = scoped.store.node_slices.keys().copied().collect();
+        (kept, is_complete)
+    }
+
+    #[test]
+    fn a_layer_below_a_glass_that_does_not_fit_into_the_limits_is_left_out_and_known() {
+        let kept = |most| kept_below_a_glass(&["1:20"], most);
+        let glass = guids(&[0, 1, 20, 21, 22]);
+        assert_eq!(kept(7), (guids(&[0, 1, 10, 11, 20, 21, 22]), true));
+        assert_eq!(kept(6), (glass.clone(), false));
+        assert_eq!(kept(5), (glass, false));
+    }
+
+    #[test]
+    fn targets_that_share_a_root_or_lie_below_the_glass_of_another_are_read_once() {
+        let all = (guids(&[0, 1, 10, 11, 20, 21, 22]), true);
+        for targets in [
+            &["1:21", "1:22"][..],
+            &["1:20", "1:20"],
+            &["1:20", "1:21", "1:10"],
+            &["1:11", "1:22", "1:10", "1:21"],
+        ] {
+            assert_eq!(kept_below_a_glass(targets, 7), all, "{targets:?}");
+            // Two scans without the layer leave it out, unless it is a target itself.
+            if !targets.iter().any(|target| target.starts_with("1:1")) {
+                let without = (guids(&[0, 1, 20, 21, 22]), false);
+                assert_eq!(kept_below_a_glass(targets, 6), without, "{targets:?}");
+            }
+        }
     }
 
     #[test]

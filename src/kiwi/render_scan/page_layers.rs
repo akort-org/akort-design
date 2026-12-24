@@ -42,7 +42,7 @@ const LAYER_FIELDS: &[&str] = &[
 
 /// The layers below the topmost of `roots` on each page that are not kept whole, each with all records under it, and those roots if there are any.
 ///
-/// Sorted by record; empty if no kept record has a background blur.
+/// Sorted by record and each only once, although several targets may share a root; empty if no kept record has a background blur.
 pub(super) fn layers_below(
     skeleton: &Skeleton,
     roots: &[u32],
@@ -57,17 +57,23 @@ pub(super) fn layers_below(
     }
     // In the order of `children_by_parent` in the import.
     let place = |record: u32| (skeleton.position_of(record), skeleton.node(record).guid);
+    let is_first = |at: usize| !roots[..at].contains(&roots[at]);
     for (at, &root) in roots.iter().enumerate() {
         let page = skeleton.parent_of(root).filter(|&at| skeleton.is_page(at));
         let shares_page = |&other: &u32| skeleton.parent_of(other) == page;
         let Some(page) = page.filter(|_| !roots[..at].iter().any(&shares_page)) else {
             continue;
         };
-        let on_page = roots.iter().copied().filter(shares_page);
+        let on_page = (0..roots.len())
+            .filter(|at| is_first(*at))
+            .map(|at| roots[at]);
+        let on_page = on_page.filter(shares_page);
         let top = on_page.clone().map(place).max();
         let first_on_page = below.len();
         for &layer in skeleton.children_of(page) {
-            if skeleton.node(layer).class != RecordClass::Scene || Some(place(layer)) >= top {
+            let is_root = roots.contains(&layer);
+            let is_scene = skeleton.node(layer).class == RecordClass::Scene;
+            if is_root || !is_scene || Some(place(layer)) >= top {
                 continue;
             }
             let first = below.len();

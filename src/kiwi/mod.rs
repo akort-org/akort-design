@@ -8,6 +8,7 @@ use crate::error::DesignResult;
 use crate::ir::{AkDesignDocument, AssetStore, PreparedRenderData};
 use crate::traits::FigCompiler;
 
+pub(crate) use convert::font_style_name;
 pub use convert::{
     compile_fig, compile_fig_with_budget, compile_fig_with_budget_and_limits,
     compile_fig_with_limits, decode_commands_blob, import_fig, import_fig_with_budget,

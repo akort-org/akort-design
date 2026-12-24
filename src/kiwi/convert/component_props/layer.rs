@@ -12,8 +12,8 @@ use crate::kiwi::convert::layout::{
     align_to_child_align_self_wire, sizing_from_wire, sizing_to_wire,
 };
 use crate::kiwi::convert::text::{
-    font_name_to_kiwi, infer_font_weight_and_italic, letter_spacing_from_kiwi,
-    letter_spacing_to_kiwi, line_height_from_kiwi, line_height_to_kiwi, synthesize_font_style,
+    FontFaces, font_name_to_kiwi, font_style_name, infer_font_weight_and_italic,
+    letter_spacing_from_kiwi, letter_spacing_to_kiwi, line_height_from_kiwi, line_height_to_kiwi,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
 use crate::kiwi::wire::reserve_additional;
@@ -297,6 +297,9 @@ pub(in crate::kiwi::convert) fn layer_to_row_fields(
     Ok(fields)
 }
 
+/// An override names its font without the font files; the families of the real files need none.
+static NO_FACES: FontFaces = FontFaces::new();
+
 fn row_fields(
     layer: &LayerOverride,
     target: &LayerTarget,
@@ -340,7 +343,7 @@ fn row_fields(
     }
     if let Some(font) = &layer.font {
         if let Some(name) = full_font_name(font, target.font.as_ref())? {
-            out.insert("fontName".to_owned(), font_name_to_kiwi(&name));
+            out.insert("fontName".to_owned(), font_name_to_kiwi(&name, &NO_FACES));
         }
         if let Some(size) = font.size {
             out.insert("fontSize".to_owned(), K::Float(size));
@@ -442,7 +445,7 @@ fn full_font_name(
         weight: font.weight.unwrap_or(weight),
         italic: font.italic.unwrap_or(italic),
     };
-    let (weight, italic) = infer_font_weight_and_italic(&synthesize_font_style(&name));
+    let (weight, italic) = infer_font_weight_and_italic(&font_style_name(&name, &NO_FACES).name);
     if font.weight.is_some_and(|w| w != weight) || font.italic.is_some_and(|i| i != italic) {
         return Err("the wire has only a style name, which does not give this weight and italic");
     }

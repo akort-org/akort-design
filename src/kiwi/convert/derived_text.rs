@@ -165,10 +165,15 @@ fn match_run_font_style(text: &TextData, run: &ShapedGlyphRun) -> String {
         .unwrap_or_default()
 }
 
-fn font_meta_entry(spec: &FontSpec, face_opt: Option<&FontFaceData>, line: f32) -> KiwiValue {
+fn font_meta_entry(
+    spec: &FontSpec,
+    face_opt: Option<&FontFaceData>,
+    font_faces: &BTreeMap<String, FontFaceData>,
+    line: f32,
+) -> KiwiValue {
     let style_name = if spec.italic { "ITALIC" } else { "NORMAL" };
     let mut fm = kv_map([
-        ("key", font_name_to_kiwi(spec)),
+        ("key", font_name_to_kiwi(spec, font_faces)),
         ("fontLineHeight", KiwiValue::Float(line)),
         ("fontStyle", KiwiValue::enum_named(style_name)),
         ("fontWeight", KiwiValue::Int(i32::from(spec.weight))),
@@ -402,7 +407,7 @@ pub(super) fn build_derived_text_from_shaped(
                     weight: run.font_weight,
                     italic: run.font_italic,
                 };
-                font_meta.push(font_meta_entry(&spec, face, font.line));
+                font_meta.push(font_meta_entry(&spec, face, font_faces, font.line));
             }
 
             for g in &run.glyphs {
@@ -479,6 +484,7 @@ pub(super) fn build_derived_text_from_shaped(
         font_meta.push(font_meta_entry(
             &text.default_style.font,
             None,
+            font_faces,
             UNKNOWN_FONT.line,
         ));
     }

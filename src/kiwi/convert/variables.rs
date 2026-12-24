@@ -18,8 +18,8 @@ use super::component_props::export_component_props_and_overrides;
 use super::paints::{effect_to_kiwi, paint_to_kiwi, text_color_paint};
 use super::raw_match::{collection_matches_raw_nc, style_matches_raw_nc, variable_matches_raw_nc};
 use super::text::{
-    emit_decoration, emit_font_axes, emit_ot_features, font_name_to_kiwi, letter_spacing_to_kiwi,
-    line_height_to_kiwi, text_case_to_wire, text_decoration_to_wire,
+    FontFaces, emit_decoration, emit_font_axes, emit_ot_features, font_name_to_kiwi,
+    letter_spacing_to_kiwi, line_height_to_kiwi, text_case_to_wire, text_decoration_to_wire,
 };
 use super::utf::{
     color_from_kiwi, color_to_kiwi, emit_plugin_and_shared_data, fractional_position,
@@ -403,6 +403,7 @@ pub(super) struct InternalCanvasEmitCtx<'a> {
     pub(super) doc: &'a AkDesignDocument,
     pub(super) preserved: Option<&'a PreservedFigData>,
     pub(super) schema: &'a KiwiSchema,
+    pub(super) font_faces: &'a FontFaces,
     pub(super) doc_guid: WireGuid,
     pub(super) internal_canvas_guid: WireGuid,
     pub(super) effective_page_count: usize,
@@ -739,8 +740,11 @@ pub(super) fn emit_internal_canvas_resources(
             let raw = raw_entry.as_ref().map(|(raw, _)| raw);
             let in_style =
                 |err| DesignError::Validation(format!("text style `{style_name}`: {err}"));
-            s_nc.insert("fontName".to_owned(), font_name_to_kiwi(&ts.font));
-            emit_font_axes(&mut s_nc, ts, raw, false).map_err(in_style)?;
+            s_nc.insert(
+                "fontName".to_owned(),
+                font_name_to_kiwi(&ts.font, ctx.font_faces),
+            );
+            emit_font_axes(&mut s_nc, ts, ctx.font_faces, raw, false).map_err(in_style)?;
             s_nc.insert("fontSize".to_owned(), KiwiValue::Float(ts.font_size));
             s_nc.insert("lineHeight".to_owned(), line_height_to_kiwi(ts.line_height));
             s_nc.insert(

@@ -405,3 +405,45 @@ fn a_text_without_a_fill_is_black_and_one_that_says_none_stays_without() {
         assert_eq!(again["fillPaints"], paints, "{source}");
     }
 }
+
+#[test]
+fn a_new_text_asks_for_the_layout_of_today_and_an_imported_one_keeps_its_own() {
+    let versions = |node: &Value| {
+        [
+            "textUserLayoutVersion",
+            "textExplicitLayoutVersion",
+            "textBidiVersion",
+        ]
+        .map(|field| node[field].clone())
+    };
+    let fig = compile(&document("", "")).expect("compile");
+    assert_eq!(versions(&wire(&fig)), [json!(5), json!(1), json!(1)]);
+    let mut doc = import(&fig);
+    let id = text_id(&doc);
+    let node = doc.nodes.get_mut(&id).expect("node");
+    node.text.as_mut().expect("text").content = "other".to_owned();
+    let edited = compile(&doc).expect("compile the edit");
+    assert_eq!(versions(&wire(&edited)), [json!(5), json!(1), json!(1)]);
+}
+
+#[test]
+fn a_weight_gets_the_style_name_of_its_family() {
+    let source = |family: &str, attrs: &str| {
+        parse(&format!(
+            "design \"T\" version=1 {{\n  artboard \"Board\" id=\"board\" w=400 h=300 {{\n    text \"abcd\" id=\"t\" name=\"T\" w=100 h=40 font=\"{family}\" {attrs}\n  }}\n}}\n"
+        ))
+    };
+    for (family, attrs, style) in [
+        ("Inter", "weight=600", "Semi Bold"),
+        ("Inter", "weight=800", "Extra Bold"),
+        ("Inter", "weight=200", "Extra Light"),
+        ("Inter", "weight=600 italic=true", "Semi Bold Italic"),
+        ("DM Sans", "weight=600", "SemiBold"),
+        ("IBM Plex Sans", "weight=600", "SemiBold"),
+        ("Inter", "font-style=\"SemiBold\" weight=600", "SemiBold"),
+    ] {
+        let node = wire(&compile(&source(family, attrs)).expect("compile"));
+        assert_eq!(node["fontName"]["style"], json!(style), "{family} {attrs}");
+        assert_eq!(node["fontVariations"], Value::Null, "{family} {attrs}");
+    }
+}

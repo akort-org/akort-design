@@ -1,15 +1,40 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, CompiledGeometry, DiagnosticList, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    PreparedRenderData, ResolvedView,
+    AkDesignDocument, CapabilityDiagnostic, CompiledGeometry, DiagnosticList, FontFaceData, NodeId,
+    NodeKind, NodeRecord, OccurrenceId, PreparedRenderData, ResolvedView, TextData,
 };
+use crate::kiwi::font_style_name;
 use crate::layout::materialize_node_bindings;
 use crate::limits::RequestMemoryBudget;
 use crate::text_icons::CosmicTextShaper;
 
 use super::InvalidationReport;
+
+/// Reports each font whose style name the file can only guess; Figma calls a font missing if the name is not its own.
+fn report_guessed_font_names(
+    text: &TextData,
+    faces: &BTreeMap<String, FontFaceData>,
+    node: &OccurrenceId,
+    diagnostics: &mut DiagnosticList,
+) {
+    let runs = text.runs.iter().map(|run| &run.style.font);
+    let mut reported = BTreeSet::new();
+    for font in std::iter::once(&text.default_style.font).chain(runs) {
+        let style = font_style_name(font, faces);
+        if style.is_guess && reported.insert((&font.family, style.name.clone())) {
+            diagnostics.extend([CapabilityDiagnostic {
+                code: "FontStyleNameGuessed".to_owned(),
+                node_id: Some(node.as_str().to_owned()),
+                message: format!(
+                    "the font '{}' is not here to ask how it spells its style; the file says '{}', and Figma reports a missing font if that is not the name. `font-style` states the name",
+                    font.family, style.name
+                ),
+            }]);
+        }
+    }
+}
 
 pub fn build_prepared_render_data(
     doc: &AkDesignDocument,
@@ -65,6 +90,7 @@ pub fn build_prepared_render_data(
                     prepared.budget_guard.push(res);
                 }
             }
+            report_guessed_font_names(text_data, &prepared.font_faces, occ_id, &mut diagnostics);
             diagnostics.extend(shaped.diagnostics.iter().map(|diag| {
                 let mut diag = diag.clone();
                 if diag.node_id.is_none() {

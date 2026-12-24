@@ -5,7 +5,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{TextStyle, WEIGHT_AXIS, set_font_axis};
 use crate::kiwi::schema_table::KiwiValue;
 
-use super::{infer_font_weight_and_italic, synthesize_font_style};
+use super::{FontFaces, font_style_name, infer_font_weight_and_italic};
 
 pub(in crate::kiwi::convert) const FONT_VARIATIONS: &str = "fontVariations";
 
@@ -71,11 +71,12 @@ fn axis_to_kiwi(tag: &str, name: &str, value: f32) -> DesignResult<KiwiValue> {
 pub(in crate::kiwi::convert) fn emit_font_axes(
     map: &mut BTreeMap<String, KiwiValue>,
     style: &TextStyle,
+    faces: &FontFaces,
     raw: Option<&KiwiValue>,
     is_stated: bool,
 ) -> DesignResult<()> {
     let known = raw.and_then(stated);
-    let named_weight = infer_font_weight_and_italic(&synthesize_font_style(&style.font)).0;
+    let named_weight = infer_font_weight_and_italic(&font_style_name(&style.font, faces).name).0;
     let is_named = style.font_axes.is_empty() && style.font.weight == named_weight;
     if is_named && known.is_none() && !is_stated {
         return Ok(());

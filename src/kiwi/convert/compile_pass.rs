@@ -831,6 +831,7 @@ fn compile_message(
             doc,
             preserved,
             schema,
+            font_faces: prepared.map_or(&empty_fonts, |p| &p.font_faces),
             doc_guid,
             internal_canvas_guid: ic_guid,
             effective_page_count: effective_pages.len(),

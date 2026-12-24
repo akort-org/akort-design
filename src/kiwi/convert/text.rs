@@ -26,6 +26,7 @@ use super::variables::make_variable_alias_data;
 mod decoration;
 mod features;
 mod font_axes;
+mod font_names;
 mod run_styles;
 
 use decoration::read_decoration;
@@ -34,6 +35,7 @@ pub(super) use features::emit_ot_features;
 use features::features_over;
 pub(super) use font_axes::emit_font_axes;
 use font_axes::{FONT_VARIATIONS, read_font_axes};
+pub(crate) use font_names::font_style_name;
 pub(super) use run_styles::stated_text_runs;
 use run_styles::{set_solid_text_paint, text_runs};
 
@@ -64,33 +66,6 @@ pub(super) fn infer_font_weight_and_italic(style: &str) -> (u16, bool) {
         400
     };
     (weight, italic)
-}
-
-pub(super) fn synthesize_font_style(font: &FontSpec) -> String {
-    let default_regular = font.style.eq_ignore_ascii_case("regular");
-    if !font.style.is_empty() && !(default_regular && (font.weight != 400 || font.italic)) {
-        return font.style.clone();
-    }
-    let base = match font.weight {
-        ..=150 => "Thin",
-        151..=250 => "ExtraLight",
-        251..=350 => "Light",
-        351..=450 => "Regular",
-        451..=550 => "Medium",
-        551..=650 => "SemiBold",
-        651..=750 => "Bold",
-        751..=850 => "ExtraBold",
-        851.. => "Black",
-    };
-    if font.italic {
-        if base == "Regular" {
-            "Italic".to_owned()
-        } else {
-            format!("{base} Italic")
-        }
-    } else {
-        base.to_owned()
-    }
 }
 
 pub(super) fn line_height_from_kiwi(val: &KiwiValue) -> LineHeight {
@@ -388,12 +363,15 @@ fn states_no_fill(nc: &KiwiValue) -> bool {
         && style.and_then(guid_from_kiwi).is_none_or(is_unset_guid)
 }
 
-pub(super) fn font_name_to_kiwi(font: &FontSpec) -> KiwiValue {
+/// The font names of a file are those of `faces` where a style does not state its own.
+pub(super) type FontFaces = BTreeMap<String, FontFaceData>;
+
+pub(super) fn font_name_to_kiwi(font: &FontSpec, faces: &FontFaces) -> KiwiValue {
     let mut map = BTreeMap::new();
     map.insert("family".to_owned(), KiwiValue::String(font.family.clone()));
     map.insert(
         "style".to_owned(),
-        KiwiValue::String(synthesize_font_style(font)),
+        KiwiValue::String(font_style_name(font, faces).name),
     );
     map.insert("postscript".to_owned(), KiwiValue::String(String::new()));
     KiwiValue::Object(map)
@@ -453,6 +431,7 @@ pub(super) fn build_text_data_kiwi(
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &WireImages,
+    font_faces: &FontFaces,
     raw_text_data: Option<&KiwiValue>,
 ) -> DesignResult<KiwiValue> {
     let mut td = BTreeMap::new();
@@ -525,15 +504,24 @@ pub(super) fn build_text_data_kiwi(
         let mut text_fields = BTreeMap::new();
         let text_features = &text.default_style.opentype_features;
         emit_ot_features(&mut text_fields, text_features, schema, |_| false)?;
-        emit_font_axes(&mut text_fields, &text.default_style, None, false)?;
+        emit_font_axes(
+            &mut text_fields,
+            &text.default_style,
+            font_faces,
+            None,
+            false,
+        )?;
         emit_decoration(&mut text_fields, &text.default_style, |_| false);
         let mut override_table = Vec::with_capacity(style_entries.len());
         for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();
             ov.insert("styleID".to_owned(), KiwiValue::Uint(sid));
-            ov.insert("fontName".to_owned(), font_name_to_kiwi(&style.font));
+            ov.insert(
+                "fontName".to_owned(),
+                font_name_to_kiwi(&style.font, font_faces),
+            );
             let has_axes = text_fields.contains_key(FONT_VARIATIONS);
-            emit_font_axes(&mut ov, style, None, has_axes)?;
+            emit_font_axes(&mut ov, style, font_faces, None, has_axes)?;
             ov.insert("fontSize".to_owned(), KiwiValue::Float(style.font_size));
             ov.insert(
                 "lineHeight".to_owned(),
@@ -672,6 +660,14 @@ pub(super) fn build_text_data_kiwi(
     Ok(KiwiValue::Object(td))
 }
 
+/// The rules by which Figma lays out a new text; a text without them gets old ones, which round no line height and
+/// know no trim. All 3,254 texts of umcode and vesuvite have these. An imported text keeps its own.
+const LAYOUT_VERSIONS: [(&str, u32); 3] = [
+    ("textUserLayoutVersion", 5),
+    ("textExplicitLayoutVersion", 1),
+    ("textBidiVersion", 1),
+];
+
 fn in_text(node: &NodeRecord, err: DesignError) -> DesignError {
     match err {
         DesignError::Validation(message) => {
@@ -706,9 +702,10 @@ pub(super) fn export_node_text_and_derived(
     );
     nc.insert(
         "fontName".to_owned(),
-        font_name_to_kiwi(&text.default_style.font),
+        font_name_to_kiwi(&text.default_style.font, font_faces),
     );
-    emit_font_axes(nc, &text.default_style, raw_nc, false).map_err(|err| in_text(node, err))?;
+    emit_font_axes(nc, &text.default_style, font_faces, raw_nc, false)
+        .map_err(|err| in_text(node, err))?;
     nc.insert(
         "lineHeight".to_owned(),
         line_height_to_kiwi(text.default_style.line_height),
@@ -779,6 +776,14 @@ pub(super) fn export_node_text_and_derived(
         raw_nc.is_some_and(|raw| raw.field(field).is_some())
     })
     .map_err(|err| in_text(node, err))?;
+    if raw_nc.is_none() {
+        let known = LAYOUT_VERSIONS
+            .into_iter()
+            .filter(|(field, _)| schema.field_of("NodeChange", field).is_some());
+        for (field, version) in known {
+            nc.insert(field.to_owned(), KiwiValue::Uint(version));
+        }
+    }
     let raw_text_data = raw_nc.and_then(|raw| raw.field("textData"));
     nc.insert(
         "textData".to_owned(),
@@ -789,6 +794,7 @@ pub(super) fn export_node_text_and_derived(
             schema,
             resolve_var_guid,
             sha256_to_wire,
+            font_faces,
             raw_text_data,
         )
         .map_err(|err| in_text(node, err))?,

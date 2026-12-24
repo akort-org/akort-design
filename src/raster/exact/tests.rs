@@ -137,6 +137,18 @@ fn over_matches_the_rational_rule_for_every_destination_and_alpha() {
 }
 
 #[test]
+fn the_dither_moves_every_alpha_but_1() {
+    const LARGEST: f32 = 257.0 / 65_536.0;
+    let stored = |alpha: f32, offset| dithered([0.0, 0.5, 1.0, alpha], offset).map(store);
+    assert_eq!(stored(1.0, -LARGEST), [1, 126, 254, 255]);
+    assert_eq!(stored(1.0, LARGEST), [1, 128, 255, 255]);
+    // Full coverage of a fainter shadow is dithered, as material3 50732:11518 shows for 15%.
+    assert_eq!(stored(0.5, -LARGEST)[3], 126);
+    assert_eq!(stored(0.5, LARGEST)[3], 128);
+    assert_eq!(stored(65_534.0 / 65_535.0, -LARGEST)[3], 254);
+}
+
+#[test]
 fn masked_stores_the_product_of_every_pair_of_bytes() {
     for mask in 0..=255_u8 {
         for channel in 0..=255_u8 {

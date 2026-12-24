@@ -521,3 +521,36 @@ fn invalid_input_is_refused() {
         4.0
     ));
 }
+
+#[test]
+fn full_coverage_keeps_a_full_alpha_under_the_dither() {
+    let mut inside = 0;
+    for (size, corner_radius) in [
+        ([70.0, 70.0], 0.0),
+        ([131.7, 96.3], 0.0),
+        ([140.2, 120.6], 16.0),
+        ([210.0, 97.0], 31.4),
+    ] {
+        for blur_radius in [1.5, 6.0, 12.0, 32.0] {
+            let caster = caster([3.3, 3.3 + size[0]], [7.0, 7.0 + size[1]], corner_radius);
+            let shadow = TentShadow::new(TentKind::Drop, caster, 0.0, blur_radius).unwrap();
+            let (columns, rows) = (0..size[0] as i32 + 8, 0..size[1] as i32 + 8);
+            let tables = shadow.tables(columns.clone(), rows.clone());
+            for (column, row) in columns.flat_map(|x| rows.clone().map(move |y| (x, y))) {
+                for pass in 0..PASS_COUNT {
+                    let is_full = shadow.reference(column, row, pass) >= 1.0 - 1e-12;
+                    let strength = tables.evaluate(column, row, pass);
+                    let [.., alpha] = crate::raster::exact::dithered([strength; 4], -0.003);
+                    if is_full {
+                        assert_eq!(
+                            alpha, 1.0,
+                            "{size:?} {corner_radius} {blur_radius} at {column}, {row}: {strength}"
+                        );
+                        inside += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(inside > 10_000, "{inside}");
+}

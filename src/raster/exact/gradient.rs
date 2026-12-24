@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::FigmaRounding;
 use super::noise::{DITHER_FACTOR, NOISE_ONE};
-use super::store::{store, store_level};
+use super::store::{dithered, store, store_level};
 use crate::ir::ColorRgba;
 
 pub const TABLE_ENTRIES: usize = 1024;
@@ -153,20 +153,17 @@ fn filter(near: u32, far: u32, weight: u32) -> u32 {
 }
 
 /// The stored premultiplied texel of a sampled colour; `noise` is `NoiseTile::units_at` its texel.
-///
-/// The dither never lowers the alpha of an opaque colour: Figma's exports of opaque gradients on
-/// nothing have alpha 255 everywhere.
+/// An opaque colour keeps its alpha, as in [`dithered`].
 pub fn dithered_texel(sampled: [u32; 4], opacity: f32, noise: u32, mode: FigmaRounding) -> [u8; 4] {
-    let [red, green, blue, alpha] = dithered_channels(sampled, opacity, noise, mode);
-    let is_opaque = sampled[3] == OPAQUE && opacity >= 1.0;
-    [red, green, blue, if is_opaque { 255 } else { alpha }]
-}
-
-fn dithered_channels(sampled: [u32; 4], opacity: f32, noise: u32, mode: FigmaRounding) -> [u8; 4] {
     if mode == FigmaRounding::Export && opacity >= 1.0 {
+        let stored = |channel| store_level(dithered_level(half_float(channel), noise));
         return match sampled {
             [.., 0] => [0; 4],
-            color => color.map(|channel| store_level(dithered_level(half_float(channel), noise))),
+            [red, green, blue, OPAQUE] => {
+                let [red, green, blue] = [red, green, blue].map(stored);
+                [red, green, blue, 255]
+            }
+            color => color.map(stored),
         };
     }
     let color = sampled.map(|channel| unit_color(channel, mode) * opacity);
@@ -175,7 +172,7 @@ fn dithered_channels(sampled: [u32; 4], opacity: f32, noise: u32, mode: FigmaRou
     }
     // S9: the sum is rounded to f32, unlike the one above.
     let offset = dither_offset(noise);
-    color.map(|channel| store((channel + offset).abs()))
+    dithered(color, offset).map(store)
 }
 
 fn unit_color(sampled: u32, mode: FigmaRounding) -> f32 {

@@ -24,9 +24,16 @@ pub fn tinted(color: ColorRgba, coverage: u8) -> [u8; 4] {
     [r * a, g * a, b * a, a].map(|channel| store(channel * covered))
 }
 
-/// S9: a premultiplied channel under the dither offset `e` of its texel, which all four channels share; still to be stored.
-pub fn dithered(value: f32, offset: f32) -> f32 {
-    (value + offset).abs()
+/// Alphas from here on are 1 up to the rounding of the sums that make them.
+const FULL_ALPHA: f32 = 1.0 - 1.0 / 4_194_304.0;
+
+/// S9: a premultiplied colour under the dither offset `e` of its texel, which all four channels share; still to be stored.
+///
+/// An alpha of 1 stays: gold has no alpha of 254 in opaque gradients or shadows, while their colours and every lower alpha are dithered.
+pub fn dithered(color: [f32; 4], offset: f32) -> [f32; 4] {
+    let [red, green, blue, alpha] = color.map(|channel| (channel + offset).abs());
+    let is_opaque = color[3] >= FULL_ALPHA;
+    [red, green, blue, if is_opaque { 1.0 } else { alpha }]
 }
 
 /// S2: a stored premultiplied source over a premultiplied destination.

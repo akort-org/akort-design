@@ -73,7 +73,7 @@ fn blurred_fill_over(fill: [f32; 4], page: [u8; 4], [x, y]: [u32; 2]) -> [u8; 4]
     let noise = NoiseTile::get().unwrap();
     let texels = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[right, down]| {
         let offset = noise.at(2 * x + right, 2 * y + down);
-        over(fill.map(|c| store(dithered(c, offset))), page)
+        over(dithered(fill, offset).map(store), page)
     });
     std::array::from_fn(|c| pass_store(texels.map(|texel| texel[c]), FigmaRounding::default()))
 }

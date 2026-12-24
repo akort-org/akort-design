@@ -187,7 +187,7 @@ fn source(color: [f32; 4], strength: f32, offset: f32, cover: f32) -> [u8; 4] {
     if strength <= 0.0 {
         return [0; 4];
     }
-    color.map(|channel| store(dithered(channel * strength, offset) * cover))
+    dithered(color.map(|channel| channel * strength), offset).map(|channel| store(channel * cover))
 }
 
 /// Blends each sample as the GPU does and keeps their mean, which this one antialiased pass stands for.

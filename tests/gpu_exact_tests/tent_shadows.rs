@@ -72,6 +72,28 @@ fn assert_sources(gpu: &mut Gpu, size: [u32; 2], shadows: &[Shadow]) {
 }
 
 #[test]
+fn only_a_full_alpha_escapes_the_dither_at_full_coverage() {
+    let Some(mut gpu) = Gpu::open("only_a_full_alpha_escapes_the_dither_at_full_coverage") else {
+        return;
+    };
+    let [opaque, half] = [1.0, 0.5].map(|a| Shadow {
+        behind_node: true,
+        ..Shadow::drop(([10.0, 8.0, 60.0, 50.0], 5.0), 6.0, ColorRgba { a, ..INK })
+    });
+    assert_sources(&mut gpu, SIZE, &[opaque, half]);
+    // At the other scale the blur is too large for these rects to reach full coverage.
+    let [view, _] = views(SIZE);
+    let mut alphas = |shadow| {
+        let pixels = gpu.premultiplied(&scene(&[shadow]), view);
+        let rows = pixels.chunks(SIZE[0] as usize).skip(24).take(8);
+        let middle = rows.flat_map(|row| row[30..44].iter().map(|px| px[3]));
+        middle.collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(alphas(opaque).into_iter().eq([255]));
+    assert!(alphas(half).len() > 1);
+}
+
+#[test]
 fn a_shadow_stores_the_bytes_of_the_rust_rule() {
     let Some(mut gpu) = Gpu::open("a_shadow_stores_the_bytes_of_the_rust_rule") else {
         return;

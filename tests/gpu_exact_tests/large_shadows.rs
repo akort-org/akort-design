@@ -67,7 +67,7 @@ fn expected(behind: bool) -> Vec<[u8; 4]> {
             return PAPER;
         }
         let offset = noise.at(x as u32, y as u32);
-        over(seen.map(|channel| store(dithered(channel, offset))), PAPER)
+        over(dithered(seen, offset).map(store), PAPER)
     })
 }
 

@@ -98,7 +98,7 @@ impl CpuTinySkiaBackend<'_> {
                     (first_column + column as i32) as u32,
                     (first_row + row as i32) as u32,
                 );
-                let stored = color.map(|channel| store(dithered(channel, offset) * cover));
+                let stored = dithered(color, offset).map(|channel| store(channel * cover));
                 pixels[to] = over(stored, pixels[to]);
             }
         }

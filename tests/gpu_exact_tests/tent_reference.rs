@@ -216,8 +216,7 @@ impl ShadowSamples {
         let offset = NoiseTile::get()
             .unwrap()
             .at(texel[0] as u32, texel[1] as u32);
-        self.color
-            .map(|channel| store(dithered(channel * strength, offset)))
+        dithered(self.color.map(|channel| channel * strength), offset).map(store)
     }
 
     pub fn over(&self, below: [u8; 4], texel: [i32; 2], pass: usize) -> [u8; 4] {

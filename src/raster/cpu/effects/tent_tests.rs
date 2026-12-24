@@ -271,7 +271,10 @@ fn every_texel_is_the_mean_of_the_formula_blended_per_sample() {
                     return *below;
                 }
                 let offset = NoiseTile::get().unwrap().at(x, y);
-                over(color.map(|c| store(dithered(c * strength, offset))), *below)
+                over(
+                    dithered(color.map(|c| c * strength), offset).map(store),
+                    *below,
+                )
             });
             for channel in 0..4 {
                 let sum: u32 = samples.iter().map(|px| u32::from(px[channel])).sum();
@@ -348,7 +351,7 @@ fn a_spread_that_leaves_nothing_drops_no_shadow_and_fills_the_shape() {
             255 => {
                 let (x, y) = (at as u32 % SIZE[0], at as u32 / SIZE[0]);
                 let offset = NoiseTile::get().unwrap().at(x, y);
-                let source = color.map(|c| store(dithered(c, offset)));
+                let source = dithered(color, offset).map(store);
                 assert_eq!(texels(&full)[at], over(source, texels(&empty)[at]));
             }
             _ => {}

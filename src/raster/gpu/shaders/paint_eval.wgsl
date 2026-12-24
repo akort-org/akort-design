@@ -199,11 +199,7 @@ fn dithered_store(color: vec4<u32>, noise: u32) -> vec4<u32> {
 
 // `dithered_texel`; Figma stores every gradient before it blends it.
 fn gradient_paint(pos: vec2<f32>, point: vec2<f32>) -> vec4<u32> {
-    let sampled = sample_gradient(gradient_position(point));
-    let stored = dithered_texel(pos, sampled);
-    // An opaque colour stays opaque.
-    let is_opaque = sampled.a == 65535u && paint_opacity() >= 1.0;
-    return vec4<u32>(stored.rgb, select(stored.a, 255u, is_opaque));
+    return dithered_texel(pos, sample_gradient(gradient_position(point)));
 }
 
 fn dithered_texel(pos: vec2<f32>, sampled: vec4<u32>) -> vec4<u32> {
@@ -214,7 +210,10 @@ fn dithered_texel(pos: vec2<f32>, sampled: vec4<u32>) -> vec4<u32> {
     if (is_half) {
         let half = half_float(sampled);
         if (opacity >= 1.0) {
-            return select(dithered_store(half, noise.units), vec4<u32>(0u), sampled.a == 0u);
+            let stored = dithered_store(half, noise.units);
+            // An alpha of 1 stays, as in `dithered`.
+            let kept = vec4<u32>(stored.rgb, select(stored.a, 255u, sampled.a == 65535u));
+            return select(kept, vec4<u32>(0u), sampled.a == 0u);
         }
         color = vec4<f32>(half) * 1.52587890625e-5;
     } else {
@@ -224,7 +223,7 @@ fn dithered_texel(pos: vec2<f32>, sampled: vec4<u32>) -> vec4<u32> {
     if (color.a <= 0.0) {
         return vec4<u32>(0u);
     }
-    return store(abs(color + vec4<f32>(noise.offset)));
+    return store(dithered(color, noise));
 }
 
 fn load_image_texel(coord: vec2<i32>, size: vec2<i32>) -> vec4<f32> {

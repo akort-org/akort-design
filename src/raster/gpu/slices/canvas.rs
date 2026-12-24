@@ -1,0 +1,241 @@
+//! The canvas of one attempt and the boxes that clips, layers and shadows have on it.
+
+use super::super::EXACT_BLUR_SIGMA;
+use super::super::replay::GpuReplayTarget;
+use super::super::replay_effects::blur_reach;
+use super::super::replay_state::{FrameArea, canvas_transform};
+use crate::ir::Transform2D;
+use crate::raster::display_list::{
+    BooleanExpr, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
+};
+use crate::raster::effects::{CanvasScale, RoundRectCaster, clamp_effect_sigma, tent_shadow};
+use crate::raster::exact::tent::TentKind;
+use crate::raster::transform2d_to_skia;
+
+/// The canvas that one attempt draws the whole frame on: its size in texels and how the scene lies on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::raster::gpu) struct Canvas {
+    pub(in crate::raster::gpu) viewport_ts: Transform2D,
+    pub(in crate::raster::gpu) eff_scale: f32,
+    pub(in crate::raster::gpu) size: [u32; 2],
+}
+
+impl Canvas {
+    /// `factor` canvas texels for each output pixel along both axes.
+    pub(in crate::raster::gpu) fn of(target: &GpuReplayTarget, factor: u32) -> Self {
+        let (ts, scale) = (target.viewport_ts, factor as f32);
+        Self {
+            viewport_ts: Transform2D {
+                m00: ts.m00 * scale,
+                m01: ts.m01 * scale,
+                m02: ts.m02 * scale,
+                m10: ts.m10 * scale,
+                m11: ts.m11 * scale,
+                m12: ts.m12 * scale,
+            },
+            eff_scale: target.eff_scale * scale,
+            size: target.target_size.map(|side| side.saturating_mul(factor)),
+        }
+    }
+
+    /// Radius of the blur that a shadow command runs, or `None` for other commands and shadows with a closed form.
+    pub(in crate::raster::gpu) fn raster_shadow_radius(&self, cmd: &PaintCmd) -> Option<f32> {
+        let (kind, source, offset, radius, blend_mode) = match cmd {
+            PaintCmd::DropShadow {
+                source,
+                offset,
+                radius,
+                blend_mode,
+                ..
+            } => (TentKind::Drop, source, offset, *radius, *blend_mode),
+            PaintCmd::InnerShadow {
+                source,
+                offset,
+                radius,
+                blend_mode,
+                ..
+            } => (TentKind::Inner, source, offset, *radius, *blend_mode),
+            _ => return None,
+        };
+        let EffectSource::RoundRect {
+            rect,
+            radius: corner_radius,
+            transform,
+            ..
+        } = source
+        else {
+            return Some(radius);
+        };
+        let viewport = transform2d_to_skia(self.viewport_ts);
+        let scale = CanvasScale {
+            viewport,
+            shift: [viewport.tx, viewport.ty].map(f64::from),
+            eff_scale: self.eff_scale,
+        };
+        let caster = RoundRectCaster {
+            rect: *rect,
+            radius: *corner_radius,
+            transform: *transform,
+        };
+        let offset = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
+        let tent = tent_shadow(kind, caster, scale, offset, radius, blend_mode);
+        (!matches!(tent, Ok(Ok(_)))).then_some(radius)
+    }
+
+    /// The blur radius and the box of a shadow command without a closed form.
+    pub(super) fn raster_shadow(
+        &self,
+        dl: &DisplayList,
+        cmd: &PaintCmd,
+    ) -> Option<(f32, FrameArea)> {
+        let radius = self.raster_shadow_radius(cmd)?;
+        let (PaintCmd::DropShadow {
+            source,
+            offset,
+            spread,
+            ..
+        }
+        | PaintCmd::InnerShadow {
+            source,
+            offset,
+            spread,
+            ..
+        }) = cmd
+        else {
+            return None;
+        };
+        let reach = blur_reach(clamp_effect_sigma(radius, self.eff_scale));
+        let around = reach.saturating_add(self.shadow_shift(*offset, *spread));
+        Some((radius, grown(source_box(dl, self, source), around)))
+    }
+
+    /// Texels by which offset and spread may move the edge of a shadow.
+    pub(super) fn shadow_shift(&self, offset: [f32; 2], spread: f32) -> u32 {
+        let moved = self.length(offset[0]).max(self.length(offset[1]));
+        moved.saturating_add(self.length(spread))
+    }
+
+    /// Whole texels of a scene length in either direction, and one for effects that round it themselves.
+    pub(super) fn length(&self, v: f32) -> u32 {
+        ((f64::from(v) * f64::from(self.eff_scale)).abs().ceil() + 1.0) as u32
+    }
+
+    /// Texels that one pass of a blur reads for each one it writes, if the blur is large enough for a pyramid.
+    pub(super) fn large_blur(&self, radius: f32) -> Option<u64> {
+        let sigma = clamp_effect_sigma(radius, self.eff_scale);
+        (sigma > EXACT_BLUR_SIGMA).then(|| 2 * u64::from(blur_reach(sigma)) + 1)
+    }
+
+    /// Texels of the canvas that a box in the space of `transform` touches, with one more for rounding and `pad` more on all sides; all of them when that is unknown.
+    pub(super) fn touched(
+        &self,
+        transform: Transform2D,
+        [x0, y0, x1, y1]: [f32; 4],
+        pad: u32,
+    ) -> FrameArea {
+        let whole = FrameArea::full(self.size);
+        let ts = canvas_transform(self.viewport_ts, transform, [0, 0]);
+        let axis = |along_x: f32, along_y: f32, shift: f32| {
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
+                let [along_x, along_y, shift] = [along_x, along_y, shift].map(f64::from);
+                along_x * f64::from(x) + along_y * f64::from(y) + shift
+            })
+        };
+        let corners = [axis(ts.m00, ts.m01, ts.m02), axis(ts.m10, ts.m11, ts.m12)];
+        if !corners.iter().flatten().all(|v| v.is_finite()) {
+            return whole;
+        }
+        let pad = f64::from(pad) + 1.0;
+        let least = corners.map(|axis| axis.into_iter().fold(f64::INFINITY, f64::min));
+        let most = corners.map(|axis| axis.into_iter().fold(f64::NEG_INFINITY, f64::max));
+        // The casts saturate, and the overlap cuts both corners at the canvas.
+        overlap(
+            FrameArea {
+                min: least.map(|v| (v - pad).floor() as u32),
+                max: most.map(|v| (v + pad).ceil() as u32),
+            },
+            whole,
+        )
+    }
+}
+
+/// The common texels of two boxes, without area when there are none.
+pub(super) fn overlap(a: FrameArea, b: FrameArea) -> FrameArea {
+    let min = [0, 1].map(|axis: usize| a.min[axis].max(b.min[axis]));
+    let max = [0, 1].map(|axis: usize| a.max[axis].min(b.max[axis]).max(min[axis]));
+    FrameArea { min, max }
+}
+
+/// The smallest box around both.
+fn hull(a: FrameArea, b: FrameArea) -> FrameArea {
+    FrameArea {
+        min: [0, 1].map(|axis: usize| a.min[axis].min(b.min[axis])),
+        max: [0, 1].map(|axis: usize| a.max[axis].max(b.max[axis])),
+    }
+}
+
+pub(super) fn grown(area: FrameArea, by: u32) -> FrameArea {
+    FrameArea {
+        min: area.min.map(|v| v.saturating_sub(by)),
+        max: area.max.map(|v| v.saturating_add(by)),
+    }
+}
+
+pub(super) fn texels(area: FrameArea) -> u64 {
+    let [width, height] = area.size().map(u64::from);
+    width * height
+}
+
+/// The box of a clip on the canvas; empty without a path, because such a mask hides everything.
+pub(super) fn clip_box(
+    dl: &DisplayList,
+    canvas: &Canvas,
+    clip: Option<(PathId, Transform2D)>,
+) -> FrameArea {
+    let Some((path, transform)) = clip else {
+        return FrameArea::full([0; 2]);
+    };
+    match dl.path(path) {
+        // A path without `MoveTo` starts at an origin that its bounds leave out.
+        Some(path) if matches!(path.verbs.first(), Some(PathVerb::MoveTo)) => {
+            canvas.touched(transform, path.bounds, 0)
+        }
+        _ => FrameArea::full(canvas.size),
+    }
+}
+
+/// The box of what casts a shadow and of the node itself; subtracting and intersecting operands count in full.
+pub(super) fn source_box(dl: &DisplayList, canvas: &Canvas, source: &EffectSource) -> FrameArea {
+    let boxed =
+        |path: PathId, transform: Transform2D| clip_box(dl, canvas, Some((path, transform)));
+    match *source {
+        EffectSource::Path {
+            path, transform, ..
+        }
+        | EffectSource::RoundRect {
+            path, transform, ..
+        } => boxed(path, transform),
+        EffectSource::SpreadPath {
+            path,
+            spread_path,
+            transform,
+            ..
+        } => hull(boxed(path, transform), boxed(spread_path, transform)),
+        EffectSource::Boolean(id) => {
+            let mut left: Vec<_> = dl.boolean(id).into_iter().collect();
+            let mut all: Option<FrameArea> = None;
+            while let Some(expr) = left.pop() {
+                match expr {
+                    BooleanExpr::Leaf {
+                        path, transform, ..
+                    } => {
+                        let leaf = boxed(*path, *transform);
+                        all = Some(all.map_or(leaf, |all| hull(all, leaf)));
+                    }
+                    BooleanExpr::Combine { children, .. } => left.extend(children),
+                }
+            }
+            all.unwrap_or(FrameArea::full([0; 2]))
+        }
+    }
+}

@@ -1,18 +1,26 @@
-//! 2x supersampling of a whole replay: when it runs and how it steps down.
+//! 2x supersampling of a whole replay: when it runs, in which slices, and how it steps down.
 
-use super::EXACT_BLUR_SIGMA;
-use super::device::{PoolTextureFormat, TextureKey};
-use super::pipelines::MSAA_SAMPLES;
+use super::replay::GpuReplayTarget;
+use super::slices::{
+    Canvas, FrameLoads, SliceLimits, SlicePlan, bare_frame_bytes, plan_slices, safe_padding,
+    smallest_slices, whole_frame_bound,
+};
+use super::{EXACT_BLUR_SIGMA, GpuWorkTracker, LargeBlurs, MAX_GPU_SLICE_BYTES};
+use crate::error::DesignResult;
 use crate::ir::CapabilityDiagnostic;
+use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{DisplayList, PaintCmd};
 use crate::raster::effects::clamp_effect_sigma;
 
+/// How often a 2x frame that ran out of memory is cut into smaller slices before 1x replaces it.
+const MAX_SLICE_RETRIES: u32 = 2;
+
 /// Whether to render at twice the target size and average the result down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SupersamplePlan {
     /// The scale gets no supersampling on the CPU either, so 1x is not a degradation.
     Inactive,
-    Active,
+    Active(SlicePlan),
     Refused {
         limit: &'static str,
         actual: u64,
@@ -20,53 +28,137 @@ pub(super) enum SupersamplePlan {
     },
 }
 
-/// Ignores current VRAM usage, because the idle pool and the image cache are reclaimable.
-pub(super) fn plan_supersample(
-    eff_scale: f32,
-    [width, height]: [u32; 2],
-    max_dimension: u32,
+/// Cuts one 2x frame into slices, and into smaller ones whenever a replay runs out of memory.
+pub(super) struct SlicePlanner<'d> {
+    dl: &'d DisplayList,
+    canvas: Canvas,
+    budget: &'d RequestMemoryBudget,
+    max_texture_side: u32,
     vram_cap: u64,
-) -> SupersamplePlan {
-    if !eff_scale.is_finite() || eff_scale <= 0.0 || eff_scale > 2.0 {
-        return SupersamplePlan::Inactive;
+    slice_bytes: u64,
+    retries: u32,
+    loads: Option<FrameLoads>,
+}
+
+impl<'d> SlicePlanner<'d> {
+    /// Ignores current VRAM usage, because the idle pool and the image cache are reclaimable.
+    pub(super) fn new(
+        dl: &'d DisplayList,
+        target: &GpuReplayTarget,
+        budget: &'d RequestMemoryBudget,
+        max_texture_side: u32,
+        vram_cap: u64,
+    ) -> Self {
+        Self {
+            dl,
+            canvas: Canvas::of(target, 2),
+            budget,
+            max_texture_side,
+            vram_cap,
+            slice_bytes: vram_cap.min(MAX_GPU_SLICE_BYTES),
+            retries: MAX_SLICE_RETRIES,
+            loads: None,
+        }
     }
-    let (side, max) = (u64::from(width.max(height)) * 2, u64::from(max_dimension));
-    if side > max {
-        return SupersamplePlan::Refused {
+
+    pub(super) fn first(&mut self) -> DesignResult<SupersamplePlan> {
+        // Twice the scale of the target.
+        let scale = self.canvas.eff_scale;
+        if !scale.is_finite() || scale <= 0.0 || scale > 4.0 {
+            return Ok(SupersamplePlan::Inactive);
+        }
+        let size = self.canvas.size;
+        let (side, longest) = (size[0].max(size[1]), self.max_texture_side);
+        let too_long = SupersamplePlan::Refused {
             limit: "MAX_GPU_TEXTURE_DIMENSION",
-            actual: side,
-            max,
+            actual: u64::from(side),
+            max: u64::from(longest),
         };
+        // No slices help an output that is itself longer than a texture.
+        if side.div_ceil(2) > longest {
+            return Ok(too_long);
+        }
+        // Most frames are far below the budget, so they need no closer look at their layers.
+        let fits = self.limits(0).allows_side(side)
+            && whole_frame_bound(self.dl, size) <= self.slice_bytes;
+        if fits {
+            return Ok(SupersamplePlan::Active(SlicePlan::whole(size)));
+        }
+        if let Some(plan) = self.plan()? {
+            return Ok(SupersamplePlan::Active(plan));
+        }
+        // No grid fits, so the frame gets its chance as a whole if it is not hopeless.
+        let bare = bare_frame_bytes(size);
+        Ok(if side > longest {
+            too_long
+        } else if bare > self.vram_cap {
+            SupersamplePlan::Refused {
+                limit: "MAX_GPU_VRAM_BYTES",
+                actual: bare,
+                max: self.vram_cap,
+            }
+        } else {
+            SupersamplePlan::Active(SlicePlan::whole(size))
+        })
     }
-    let bytes = |[width, height]: [u32; 2], format, sample_count| {
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let key = TextureKey {
-            width,
-            height,
-            format,
-            sample_count,
-            usage,
+
+    /// Slices for half the memory of `failed`, or the smallest that the padding allows; `None` when there are none or enough were tried.
+    pub(super) fn smaller(&mut self, failed: &SlicePlan) -> DesignResult<Option<SlicePlan>> {
+        let Some(left) = self.retries.checked_sub(1) else {
+            return Ok(None);
         };
-        key.byte_size().unwrap_or(u64::MAX)
-    };
-    // Cannot overflow, because the doubled sides fit the device limit.
-    let (ss_size, rgba) = ([width * 2, height * 2], PoolTextureFormat::Rgba8Unorm);
-    let actual = bytes(ss_size, rgba, MSAA_SAMPLES)
-        .saturating_add(bytes(ss_size, rgba, 1))
-        .saturating_add(bytes(
-            ss_size,
-            PoolTextureFormat::Depth24PlusStencil8,
-            MSAA_SAMPLES,
-        ))
-        .saturating_add(bytes([width, height], rgba, 1));
-    if actual > vram_cap {
-        return SupersamplePlan::Refused {
-            limit: "MAX_GPU_VRAM_BYTES",
-            actual,
-            max: vram_cap,
-        };
+        self.retries = left;
+        let size = self.canvas.size;
+        // Halving a budget that the plan did not use up would only repeat the plan.
+        let needed = failed.bytes(size, self.loads()?);
+        self.slice_bytes = self.slice_bytes.min(needed) / 2;
+        if let Some(plan) = self.plan()? {
+            return Ok(Some(plan));
+        }
+        let limits = self.limits(safe_padding(self.dl, &self.canvas));
+        let loads = self.loads()?;
+        Ok(smallest_slices(size, limits, loads).filter(|plan| plan.bytes(size, loads) < needed))
     }
-    SupersamplePlan::Active
+
+    /// Commands whose large blurs every slice of `plan` approximates; `None` when nothing but the attempt decides.
+    pub(super) fn pyramids(
+        &mut self,
+        attempt: ReplayAttempt,
+        plan: &SlicePlan,
+    ) -> DesignResult<Option<Vec<usize>>> {
+        if attempt != ReplayAttempt::DoubleExact || plan.slices.len() <= 1 {
+            return Ok(None);
+        }
+        let usable = attempt.work().usable_for_large_blurs();
+        Ok(Some(self.loads()?.pyramids(plan, usable)))
+    }
+
+    fn plan(&mut self) -> DesignResult<Option<SlicePlan>> {
+        let (size, unpadded) = (self.canvas.size, self.limits(0));
+        let whole = SlicePlan::whole(size);
+        let needed = whole.bytes(size, self.loads()?);
+        if unpadded.allows_side(size[0].max(size[1])) && needed <= unpadded.bytes {
+            return Ok(Some(whole));
+        }
+        let limits = self.limits(safe_padding(self.dl, &self.canvas));
+        Ok(plan_slices(size, limits, self.loads()?))
+    }
+
+    fn limits(&self, padding: u32) -> SliceLimits {
+        SliceLimits {
+            max_texture_side: self.max_texture_side,
+            padding,
+            bytes: self.slice_bytes,
+        }
+    }
+
+    fn loads(&mut self) -> DesignResult<&FrameLoads> {
+        let loads = match self.loads.take() {
+            Some(loads) => loads,
+            None => FrameLoads::derive(self.dl, &self.canvas, self.budget)?,
+        };
+        Ok(self.loads.insert(loads))
+    }
 }
 
 /// How one replay renders the frame, in the order in which attempts step down.
@@ -88,11 +180,21 @@ impl ReplayAttempt {
         }
     }
 
+    /// Counters at the start of the attempt.
+    pub(super) fn work(self) -> GpuWorkTracker {
+        GpuWorkTracker {
+            large_blurs: match self {
+                Self::DoubleExact | Self::Single => LargeBlurs::AsWorkAllows,
+                Self::DoublePyramid => LargeBlurs::Pyramid,
+            },
+            ..GpuWorkTracker::default()
+        }
+    }
+
     /// The attempt that follows one that exceeded `limit`; pyramids save only texel operations.
-    pub(super) fn after_limit(self, limit: &str, dl: &DisplayList, eff_scale: f32) -> Self {
-        let helps = self == Self::DoubleExact
-            && limit == "MAX_GPU_TEXEL_OPS"
-            && has_large_blur(dl, eff_scale * self.factor() as f32);
+    pub(super) fn after_limit(self, limit: &str, dl: &DisplayList, canvas: &Canvas) -> Self {
+        let helps =
+            self == Self::DoubleExact && limit == "MAX_GPU_TEXEL_OPS" && has_large_blur(dl, canvas);
         if helps {
             Self::DoublePyramid
         } else {
@@ -102,8 +204,8 @@ impl ReplayAttempt {
 }
 
 /// Whether some blur of `dl` can take the pyramid; pass-through layers blur a delta, which cannot.
-fn has_large_blur(dl: &DisplayList, eff_scale: f32) -> bool {
-    let large = |radius| clamp_effect_sigma(radius, eff_scale) > EXACT_BLUR_SIGMA;
+fn has_large_blur(dl: &DisplayList, canvas: &Canvas) -> bool {
+    let large = |radius| clamp_effect_sigma(radius, canvas.eff_scale) > EXACT_BLUR_SIGMA;
     dl.commands.iter().any(|cmd| match cmd {
         PaintCmd::PushIsolatedLayer {
             layer_blur_radius,
@@ -111,40 +213,48 @@ fn has_large_blur(dl: &DisplayList, eff_scale: f32) -> bool {
             ..
         } => layer_blur_radius.is_some_and(large) || bg_blurs.iter().any(|spec| large(spec.radius)),
         PaintCmd::BackgroundBlur { spec, .. } => large(spec.radius),
-        PaintCmd::DropShadow { radius, .. } | PaintCmd::InnerShadow { radius, .. } => {
-            large(*radius)
+        PaintCmd::DropShadow { .. } | PaintCmd::InnerShadow { .. } => {
+            canvas.raster_shadow_radius(cmd).is_some_and(large)
         }
         _ => false,
     })
 }
 
-/// Reports that a 2x frame exceeded `limit` and that `next` replaces it.
-pub(super) fn step_down_diagnostic(
-    next: ReplayAttempt,
-    limit: &str,
-    actual: u64,
-    max: u64,
-) -> CapabilityDiagnostic {
-    let (code, action) = match next {
-        ReplayAttempt::Single => ("GpuSupersampleFallback", "falling back to 1x rendering"),
-        ReplayAttempt::DoubleExact | ReplayAttempt::DoublePyramid => (
+/// What replaces a 2x frame that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    /// The same frame in so many slices.
+    Slices(usize),
+    Pyramids,
+    Single,
+}
+
+/// Why a 2x frame failed at one of our own limits.
+pub(super) fn limit_reason(limit: &str, actual: u64, max: u64) -> String {
+    format!("exceeded {limit} ({actual} > {max})")
+}
+
+/// Why a 2x frame failed whose adapter had less memory than the VRAM budget allows.
+pub(super) fn out_of_memory_reason(message: &str) -> String {
+    format!("failed ({message})")
+}
+
+pub(super) fn step_diagnostic(step: Step, reason: &str) -> CapabilityDiagnostic {
+    let (code, action) = match step {
+        Step::Slices(count) => ("GpuSliceRetry", format!("retrying at 2x in {count} slices")),
+        Step::Pyramids => (
             "GpuSupersamplePyramidRetry",
-            "retrying at 2x with large blurs approximated by pyramids",
+            "retrying at 2x with large blurs approximated by pyramids".to_owned(),
+        ),
+        Step::Single => (
+            "GpuSupersampleFallback",
+            "falling back to 1x rendering".to_owned(),
         ),
     };
     CapabilityDiagnostic {
         code: code.to_owned(),
         node_id: None,
-        message: format!("2x supersampling exceeded {limit} ({actual} > {max}); {action}"),
-    }
-}
-
-/// Reports that the adapter had less memory than the VRAM budget allows, so that 1x replaces the 2x frame.
-pub(super) fn out_of_memory_diagnostic(reason: &str) -> CapabilityDiagnostic {
-    CapabilityDiagnostic {
-        code: "GpuSupersampleFallback".to_owned(),
-        node_id: None,
-        message: format!("2x supersampling failed ({reason}); falling back to 1x rendering"),
+        message: format!("2x supersampling {reason}; {action}"),
     }
 }
 

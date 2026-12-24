@@ -67,11 +67,22 @@ fn diagnostic(code: &str) -> CapabilityDiagnostic {
     }
 }
 
+fn first_plan(eff_scale: f32, size: [u32; 2], longest: u32, cap: u64) -> SupersamplePlan {
+    let (dl, budget) = (list(|_| ()), RequestMemoryBudget::new(MIB));
+    let target = target([1.0, 0.0, 0.0], eff_scale, size);
+    let mut planner = SlicePlanner::new(&dl, &target, &budget, longest, cap);
+    planner.first().unwrap()
+}
+
+fn whole(output: [u32; 2]) -> SupersamplePlan {
+    SupersamplePlan::Active(SlicePlan::whole(output.map(|side| side * 2)))
+}
+
 #[test]
 fn only_scales_in_the_cpu_range_are_supersampled() {
-    let plan = |scale| plan_supersample(scale, [64, 32], 8192, u64::MAX);
+    let plan = |scale| first_plan(scale, [64, 32], 8192, u64::MAX);
     for scale in [f32::MIN_POSITIVE, 0.5, 1.0, 2.0] {
-        assert_eq!(plan(scale), SupersamplePlan::Active, "{scale}");
+        assert_eq!(plan(scale), whole([64, 32]), "{scale}");
     }
     let infinite = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
     for scale in [0.0, -0.0, -1.0, PLAIN_SCALE].into_iter().chain(infinite) {
@@ -80,16 +91,22 @@ fn only_scales_in_the_cpu_range_are_supersampled() {
 }
 
 #[test]
-fn the_plan_refuses_what_exceeds_the_device_or_the_vram_cap() {
-    let plan = |size, cap| plan_supersample(1.0, size, 8192, cap);
+fn the_plan_cuts_what_exceeds_a_texture_and_refuses_what_no_slices_help() {
+    let plan = |size, cap| first_plan(1.0, size, 8192, cap);
     for size in [[4096, 1], [1, 4096]] {
-        assert_eq!(plan(size, u64::MAX), SupersamplePlan::Active);
+        assert_eq!(plan(size, u64::MAX), whole(size));
     }
-    for (size, actual) in [
-        ([4097, 1], 8194),
-        ([1, 4097], 8194),
-        ([u32::MAX, 1], u64::from(u32::MAX) * 2),
+    for (size, root) in [
+        ([4097, 1], [4608, 2]),
+        ([1, 4097], [2, 4608]),
+        ([8192, 1], [8192, 2]),
     ] {
+        let SupersamplePlan::Active(slices) = plan(size, u64::MAX) else {
+            panic!("{size:?} was refused");
+        };
+        assert_eq!((slices.root, slices.slices.len()), (root, 2), "{size:?}");
+    }
+    for (size, actual) in [([8193, 1], 16_386), ([u32::MAX, 1], u64::from(u32::MAX))] {
         let refused = SupersamplePlan::Refused {
             limit: "MAX_GPU_TEXTURE_DIMENSION",
             actual,
@@ -97,18 +114,41 @@ fn the_plan_refuses_what_exceeds_the_device_or_the_vram_cap() {
         };
         assert_eq!(plan(size, u64::MAX), refused);
     }
-    let odd = plan_supersample(1.0, [4096, 1], 8191, u64::MAX);
-    assert!(matches!(odd, SupersamplePlan::Refused { max: 8191, .. }));
 
-    // Per target pixel: 4 texels of 4x RGBA8, 1x RGBA8 and 4x depth-stencil, then the output.
-    let bytes = 100 * 50 * (4 * (4 * 4 + 4 + 4 * 8) + 4);
-    assert_eq!(plan([100, 50], bytes), SupersamplePlan::Active);
+    // Per target pixel: 4 texels of 4x RGBA8 and 4x depth-stencil, then the output; one tile cannot be cut.
+    let bytes = 100 * 50 * (4 * (4 * 4 + 4 * 8) + 4);
+    assert_eq!(plan([100, 50], bytes), whole([100, 50]));
     let refused = SupersamplePlan::Refused {
         limit: "MAX_GPU_VRAM_BYTES",
         actual: bytes,
         max: bytes - 1,
     };
     assert_eq!(plan([100, 50], bytes - 1), refused);
+    // Slices get three quarters of the native budget, but what no grid cuts may use all of it.
+    let native = super::super::NATIVE_VRAM_BUDGET_BYTES;
+    let SupersamplePlan::Active(slices) = plan([4096, 4096], native) else {
+        panic!("a large frame was refused");
+    };
+    assert_eq!((slices.root, slices.slices.len()), ([8192, 4096], 2));
+}
+
+#[test]
+fn a_frame_is_cut_smaller_at_most_twice() {
+    let (dl, budget) = (list(|_| ()), RequestMemoryBudget::new(MIB));
+    let target = target([1.0, 0.0, 0.0], 1.0, [2048, 2048]);
+    let mut planner = SlicePlanner::new(&dl, &target, &budget, 8192, u64::MAX);
+    let SupersamplePlan::Active(mut plan) = planner.first().unwrap() else {
+        panic!("not supersampled");
+    };
+    let mut counts = vec![plan.slices.len()];
+    while let Some(smaller) = planner.smaller(&plan).unwrap() {
+        counts.push(smaller.slices.len());
+        plan = smaller;
+    }
+    // Half of what the frame needs, although the budget allowed far more; the output takes its share too.
+    assert_eq!(counts, [1, 3, 8]);
+    drop(planner);
+    assert_eq!(budget.current_bytes(), 0);
 }
 
 #[test]
@@ -116,12 +156,15 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
     use ReplayAttempt::{DoubleExact, DoublePyramid, Single};
 
     const TEXELS: &str = "MAX_GPU_TEXEL_OPS";
+    let identity = Transform2D::identity();
+    let canvas = |scale| Canvas::of(&target([1.0, 0.0, 0.0], scale, SIZE), 2);
+    let next = |dl: &DisplayList, scale| DoubleExact.after_limit(TEXELS, dl, &canvas(scale));
     let background_blur = |radius| {
         list_of(vec![PaintCmd::BackgroundBlur {
             spec: BgBlurSpec {
                 path: PathId(0),
                 fill_rule: PathFillRule::NonZero,
-                transform: Transform2D::identity(),
+                transform: identity,
                 radius,
             },
             opacity: 1.0,
@@ -129,20 +172,54 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
     };
     // At scale 1 the radius is the sigma of the 2x frame.
     let (large, small) = (background_blur(24.5), background_blur(24.0));
-    assert_eq!(DoubleExact.after_limit(TEXELS, &large, 1.0), DoublePyramid);
-    assert_eq!(DoublePyramid.after_limit(TEXELS, &large, 1.0), Single);
-    assert_eq!(DoubleExact.after_limit(TEXELS, &small, 1.0), Single);
-    assert_eq!(DoubleExact.after_limit(TEXELS, &small, 1.5), DoublePyramid);
+    assert_eq!(next(&large, 1.0), DoublePyramid);
+    let last = DoublePyramid.after_limit(TEXELS, &large, &canvas(1.0));
+    assert_eq!(last, Single);
+    assert_eq!(next(&small, 1.0), Single);
+    assert_eq!(next(&small, 1.5), DoublePyramid);
     for limit in ["MAX_GPU_VRAM_BYTES", "MAX_GPU_DRAW_CALLS"] {
-        assert_eq!(DoubleExact.after_limit(limit, &large, 1.0), Single);
+        assert_eq!(DoubleExact.after_limit(limit, &large, &canvas(1.0)), Single);
     }
+    // A closed form runs no blur that a pyramid could replace.
+    let shadow = |source, blend_mode| {
+        list_of(vec![PaintCmd::DropShadow {
+            source,
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            offset: [0.0; 2],
+            radius: 108.0,
+            spread: 0.0,
+            show_behind_node: true,
+            blend_mode,
+        }])
+    };
+    let (path, fill_rule) = (PathId(0), PathFillRule::NonZero);
+    let outline = EffectSource::Path {
+        path,
+        fill_rule,
+        transform: identity,
+    };
+    let rect = EffectSource::RoundRect {
+        path,
+        rect: [0.0, 0.0, 4.0, 4.0],
+        radius: 1.0,
+        fill_rule,
+        transform: identity,
+    };
+    assert_eq!(
+        next(&shadow(outline, BlendMode::Normal), 1.0),
+        DoublePyramid
+    );
+    assert_eq!(next(&shadow(rect, BlendMode::Normal), 1.0), Single);
+    assert_eq!(next(&shadow(rect, BlendMode::Multiply), 1.0), DoublePyramid);
+
     let factors = [DoubleExact, DoublePyramid, Single].map(ReplayAttempt::factor);
     assert_eq!(factors, [2, 2, 1]);
-    for (next, code) in [
-        (DoublePyramid, "GpuSupersamplePyramidRetry"),
-        (Single, "GpuSupersampleFallback"),
+    for (step, code) in [
+        (Step::Slices(3), "GpuSliceRetry"),
+        (Step::Pyramids, "GpuSupersamplePyramidRetry"),
+        (Step::Single, "GpuSupersampleFallback"),
     ] {
-        let found = step_down_diagnostic(next, TEXELS, 3, 2);
+        let found = step_diagnostic(step, &limit_reason(TEXELS, 3, 2));
         assert_eq!(found.code, code);
         assert!(found.message.contains("MAX_GPU_TEXEL_OPS (3 > 2)"));
     }
@@ -219,26 +296,106 @@ fn boolean_strokes_match_the_supersampled_cpu_replay() {
     }
 }
 
+/// Cards of solid colour every 40 pixels, with a gap beside each.
+fn cards([width, height]: [u32; 2]) -> DisplayList {
+    list(|b| {
+        for (x, y) in (0..height)
+            .step_by(40)
+            .flat_map(|y| (0..width).step_by(40).map(move |x| (x, y)))
+        {
+            let rect = Rect::from_xywh(x as f32 + 3.25, y as f32 + 2.5, 33.5, 30.25).unwrap();
+            let path = b
+                .push_tiny_skia_path(&PathBuilder::from_rect(rect))
+                .unwrap();
+            b.push_cmd(fill(path)).unwrap();
+        }
+    })
+}
+
 #[test]
-fn a_target_wider_than_half_the_device_limit_steps_down_once() {
-    let Some(mut rig) = Rig::new("a_target_wider_than_half_the_device_limit") else {
+fn a_target_wider_than_half_the_device_limit_stays_at_2x_in_slices() {
+    let name = "a_target_wider_than_half_the_device_limit";
+    let (Some(mut small), Some(mut large)) = (Rig::new(name), Rig::new(name)) else {
         return;
     };
     let (caller, recorded) = (diagnostic("Caller"), diagnostic("Recorded"));
-    let mut dl = list_of(vec![fill(PathId(0))]);
-    dl.diagnostics.push(recorded.clone());
-    let max = rig.ctx.limits.max_texture_dimension_2d;
-    let (ts, size) = ([1.0, 0.3, 0.6], [max / 2 + 1, 5]);
-    let mut found = vec![caller.clone()];
-    let actual = render(&mut rig, &dl, target(ts, 1.0, size), &mut found);
+    const EDGE: u32 = 1024;
+    small.limit_texture_edge(EDGE);
+    for size in [
+        [EDGE / 2 + 1, 50],
+        [50, EDGE / 2 + 1],
+        [1000, 700],
+        [EDGE, EDGE],
+    ] {
+        let mut dl = cards(size);
+        dl.diagnostics.push(recorded.clone());
+        for rig in [&mut small, &mut large] {
+            rig.budget = RequestMemoryBudget::new(32 * MIB);
+        }
+        let view = target([1.0, 0.0, 0.0], 1.0, size);
+        let mut found = vec![caller.clone()];
+        let sliced = render(&mut small, &dl, view, &mut found);
+        assert_eq!(found, [caller.clone(), recorded.clone()], "{size:?}");
+        assert!(
+            sliced == render(&mut large, &dl, view, &mut Vec::new()),
+            "{size:?}"
+        );
+        let plain = target([1.0, 0.0, 0.0], PLAIN_SCALE, size);
+        assert!(sliced != render(&mut large, &dl, plain, &mut Vec::new()));
+        assert_eq!(small.budget.current_bytes(), 0);
+    }
 
-    let plain = target(ts, PLAIN_SCALE, size);
-    assert_eq!(actual, render(&mut rig, &dl, plain, &mut Vec::new()));
-    assert_eq!(&found[..2], [caller, recorded]);
-    assert_eq!(found.len(), 3, "{found:?}");
-    assert_eq!(found[2].code, "GpuSupersampleFallback");
-    let numbers = format!("MAX_GPU_TEXTURE_DIMENSION ({} > {max})", 2 * (max / 2 + 1));
-    assert!(found[2].message.contains(&numbers), "{found:?}");
+    // The real limit, on which textures of the doubled size would be invalid.
+    let max = large.ctx.limits.max_texture_dimension_2d;
+    let size = [max / 2 + 1, 5];
+    let (dl, mut found) = (cards(size), Vec::new());
+    let pixels = render(
+        &mut large,
+        &dl,
+        target([1.0, 0.0, 0.0], 1.0, size),
+        &mut found,
+    );
+    assert!(found.is_empty(), "{found:?}");
+    let last_card = (max / 2 / 40 * 40 - 40) as usize;
+    let row = 4 * size[0] as usize * 4;
+    let alpha = |x: usize| pixels[row + 4 * x + 3];
+    assert_eq!([alpha(last_card + 1), alpha(last_card + 20)], [0, 127]);
+}
+
+#[test]
+fn slices_share_the_images_and_the_work_cap_of_their_frame() {
+    const SCREEN: [u32; 2] = [1974, 1525];
+    let Some(mut rig) = Rig::new("slices_share_the_images_and_the_work_cap") else {
+        return;
+    };
+    rig.limit_texture_edge(2048);
+    rig.budget = RequestMemoryBudget::new(64 * MIB);
+    let view = target([1.0, 0.0, 0.0], 1.0, SCREEN);
+    let image = PaintCmd::DrawInlineImage {
+        image: InlineImage::new(64, 64, vec![200; 64 * 64 * 4]).unwrap(),
+        transform: Transform2D::identity(),
+        node_size: SCREEN.map(|side| side as f32),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    };
+    let dl = list_of(vec![image]);
+    let submissions = rig.ctx.submissions().clone();
+    let mut submitted = || {
+        let (before, mut found) = (submissions.submitted(), Vec::new());
+        render_display_list_to_texture(rig.resources(), &dl, view, &mut found).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        submissions.submitted() - before
+    };
+    // 3948 x 3050 texels in roots of at most 2048: one submission each, and the upload once.
+    assert_eq!([submitted(), submitted()], [5, 4]);
+
+    // No slice alone comes near the cap, but the frame does not fit it.
+    let dl = multiplied(80, [0.0, 0.0, 1974.0, 1525.0]);
+    let mut found = Vec::new();
+    render(&mut rig, &dl, view, &mut found);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code, "GpuSupersampleFallback");
+    assert!(found[0].message.contains("MAX_GPU_TEXEL_OPS"), "{found:?}");
 }
 
 #[test]
@@ -451,15 +608,13 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
 }
 
 #[test]
-fn tight_256mib_budget_retires_2x_before_1x_fallback_and_before_readback() {
-    let Some(mut rig) = Rig::new("tight_256mib_budget_retires_2x") else {
+fn a_frame_that_meets_the_cap_midway_ends_at_2x_in_smaller_slices() {
+    let Some(mut rig) = Rig::new("a_frame_that_meets_the_cap_midway") else {
         return;
     };
     rig.budget = RequestMemoryBudget::new(64 * MIB);
-    let _pin = leave_vram(&rig, WASM_VRAM_BUDGET_BYTES);
 
-    // F245 case 1: 1200x900 with a full-frame isolated layer overflows 256 MiB at 2x,
-    // retires the 2x submission, trims the pool, and succeeds at 1x.
+    // F245 case 1: 1200x900 with a full-frame isolated layer needs more than 256 MiB as a whole.
     let dl_layer = list(|b| {
         let rect = Rect::from_xywh(0.0, 0.0, 1200.0, 900.0).unwrap();
         let path = b
@@ -476,19 +631,24 @@ fn tight_256mib_budget_retires_2x_before_1x_fallback_and_before_readback() {
         b.push_cmd(fill(path)).unwrap();
         b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
     });
+    let view = target([1.0, 0.0, 0.0], 1.0, [1200, 900]);
     let mut found = Vec::new();
-    let fallback = render_display_list_to_rgba_blocking(
-        rig.resources(),
-        &dl_layer,
-        target([1.0, 0.0, 0.0], 1.0, [1200, 900]),
-        &mut found,
-    );
-    assert_eq!(fallback.unwrap().0.len(), 1200 * 900 * 4);
-    assert!(
-        found.iter().any(|d| d.code == "GpuSupersampleFallback"),
-        "{found:?}"
-    );
+    let expected = render(&mut rig, &dl_layer, view, &mut found);
+    assert!(found.is_empty(), "{found:?}");
     rig.resources().pool.trim();
+    let vram = rig.ctx.vram_budget().clone();
+    assert_eq!(vram.current_bytes(), 0);
+
+    let _pin = leave_vram(&rig, WASM_VRAM_BUDGET_BYTES);
+    let pinned = vram.current_bytes();
+    assert!(expected == render(&mut rig, &dl_layer, view, &mut found));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code, "GpuSliceRetry");
+    assert!(found[0].message.contains("MAX_GPU_VRAM_BYTES"), "{found:?}");
+    // The abandoned attempt left nothing behind.
+    rig.resources().pool.trim();
+    assert_eq!(rig.budget.current_bytes(), 0);
+    assert_eq!(vram.current_bytes(), pinned);
 
     // F245 case 2: 1440x870 fits 256 MiB at 2x, retires and trims before readback staging.
     found.clear();

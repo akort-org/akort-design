@@ -1,6 +1,6 @@
 //! Replays a [`DisplayList`] on the GPU by dispatching every command to its lane.
 
-use super::device::{GpuContext, PooledTexture, TexturePool};
+use super::device::{GpuContext, PoolTextureFormat, PooledTexture, TexturePool, VRAM_LIMIT};
 use super::final_resolve::resolve_root;
 use super::images::GpuImageCache;
 use super::layer_bounds::LayerBounds;
@@ -8,11 +8,13 @@ use super::pipelines::GpuPipelines;
 use super::readback::{readback_texture_rgba_async, wait_for_submitted_work_async};
 use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
-use super::replay_state::{GpuReplayInputs, GpuReplaySession, clear_color};
+use super::replay_state::{GpuCost, GpuReplayInputs, GpuReplaySession, clear_color, internal};
 use super::replay_supersample::{
-    ReplayAttempt, SupersamplePlan, out_of_memory_diagnostic, plan_supersample,
-    step_down_diagnostic,
+    ReplayAttempt, SlicePlanner, Step, SupersamplePlan, limit_reason, out_of_memory_reason,
+    step_diagnostic,
 };
+use super::slices::{Canvas, Slice, SlicePlan};
+use super::{GpuWorkTracker, LargeBlurs};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -56,12 +58,22 @@ struct ListReplay<'s, 'a, 'd> {
     dl: &'d DisplayList,
     derived_bounds: LayerBounds,
     open_subtrees: Vec<usize>,
+    /// Commands whose large blurs are approximated, in order, while all others run exactly; `None` leaves the choice as it is.
+    pyramids: Option<&'d [usize]>,
 }
 
 /// Replays the whole list on top of what the current frame holds.
 pub(super) fn replay_commands(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
+) -> DesignResult<()> {
+    replay_list(session, dl, None)
+}
+
+fn replay_list(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    pyramids: Option<&[usize]>,
 ) -> DesignResult<()> {
     let (viewport_ts, eff_scale) = (session.viewport_ts, session.eff_scale);
     let size = session.target_size;
@@ -72,9 +84,16 @@ pub(super) fn replay_commands(
         draw: DrawState::default(),
         dl,
         open_subtrees: Vec::new(),
+        pyramids,
     };
     let mut idx = 0_usize;
     while let Some(cmd) = dl.commands.get(idx) {
+        if let Some(pyramids) = replay.pyramids {
+            replay.session.work.large_blurs = match pyramids.binary_search(&idx) {
+                Ok(_) => LargeBlurs::Pyramid,
+                Err(_) => LargeBlurs::Exact,
+            };
+        }
         idx = replay.dispatch(idx, cmd)?;
     }
     if !replay.open_subtrees.is_empty() {
@@ -328,15 +347,35 @@ impl ListReplay<'_, '_, '_> {
     }
 }
 
-fn replay_once(
-    resources: &mut GpuReplayResources<'_>,
-    dl: &DisplayList,
+/// How one attempt draws a frame.
+#[derive(Clone, Copy)]
+struct Frame<'f> {
     target: GpuReplayTarget,
     attempt: ReplayAttempt,
+    canvas: Canvas,
+    plan: &'f SlicePlan,
+    /// As in [`ListReplay`]; the same for all slices, or a blur could show where they meet.
+    pyramids: Option<&'f [usize]>,
+}
+
+/// Replays `slice` into a root of its own and resolves that into `output`, which the first slice of several creates.
+fn replay_slice(
+    resources: &mut GpuReplayResources<'_>,
+    dl: &DisplayList,
+    frame: Frame<'_>,
+    slice: Slice,
+    output: &mut Option<PooledTexture>,
+    work: &mut GpuWorkTracker,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
-) -> DesignResult<PooledTexture> {
-    let (factor, ts) = (attempt.factor(), target.viewport_ts);
-    let scale = factor as f32;
+) -> DesignResult<()> {
+    let Frame {
+        target,
+        attempt,
+        canvas,
+        plan,
+        pyramids,
+    } = frame;
+    let factor = attempt.factor();
     let inputs = GpuReplayInputs {
         ctx: resources.ctx,
         pipes: resources.pipes,
@@ -346,34 +385,91 @@ fn replay_once(
         assets: resources.assets,
         budget: resources.budget,
         diagnostics,
-        viewport_ts: Transform2D {
-            m00: ts.m00 * scale,
-            m01: ts.m01 * scale,
-            m02: ts.m02 * scale,
-            m10: ts.m10 * scale,
-            m11: ts.m11 * scale,
-            m12: ts.m12 * scale,
-        },
-        eff_scale: target.eff_scale * scale,
-        target_size: target.target_size.map(|side| side * factor),
+        viewport_ts: canvas.viewport_ts,
+        eff_scale: canvas.eff_scale,
+        target_size: canvas.size,
     };
     let mut session = GpuReplaySession::new(inputs)?;
-    session.samples_per_px = scale;
-    session.work.pyramid_large_blurs = attempt == ReplayAttempt::DoublePyramid;
+    session.samples_per_px = factor as f32;
+    session.work = work.clone();
+    if plan.slices.len() > 1 && output.is_none() {
+        *output = Some(session.acquire_1x(PoolTextureFormat::Rgba8Unorm, target.target_size)?);
+    }
     let background = clear_color(background_bytes(target.background));
-    session.push_target_frame(session.target_size, [0, 0], background)?;
-    replay_commands(&mut session, dl)?;
+    let origin = slice.origin.map(u32::cast_signed);
+    session.push_target_frame(plan.root, origin, background)?;
+    replay_list(&mut session, dl, pyramids)?;
     let root = session.pop_target_frame()?;
-    let output = resolve_root(&mut session, root, target.target_size, target.rounding)?;
-    session.finish()?;
-    Ok(output)
+    let size = plan.root.map(|side| side / factor);
+    let resolved = resolve_root(&mut session, root, size, target.rounding)?;
+    match output {
+        Some(output) => copy_core(&mut session, &resolved, slice, factor, output)?,
+        None => *output = Some(resolved),
+    }
+    *work = session.work.clone();
+    session.finish()
+}
+
+/// Copies the resolved `slice` without its padding to its place in `output`.
+fn copy_core(
+    session: &mut GpuReplaySession<'_>,
+    resolved: &PooledTexture,
+    slice: Slice,
+    factor: u32,
+    output: &PooledTexture,
+) -> DesignResult<()> {
+    let at = |[x, y]: [u32; 2]| wgpu::Origin3d {
+        x: x / factor,
+        y: y / factor,
+        z: 0,
+    };
+    let core = slice.core;
+    let [width, height] = core.size().map(|side| side / factor);
+    session.charge(GpuCost::new(0, u64::from(width) * u64::from(height)))?;
+    let padding = [0, 1].map(|axis: usize| core.min[axis] - slice.origin[axis]);
+    session.encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            origin: at(padding),
+            ..resolved.texture().as_image_copy()
+        },
+        wgpu::TexelCopyTextureInfo {
+            origin: at(core.min),
+            ..output.texture().as_image_copy()
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    Ok(())
+}
+
+/// Draws all slices of one attempt, whose work counts together, on top of `work`.
+async fn replay_frame(
+    resources: &mut GpuReplayResources<'_>,
+    dl: &DisplayList,
+    frame: Frame<'_>,
+    mut work: GpuWorkTracker,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+) -> DesignResult<PooledTexture> {
+    let mut output = None;
+    for (index, &slice) in frame.plan.slices.iter().enumerate() {
+        if index > 0 {
+            // Only what the GPU is done with can make room for layers of another size.
+            wait_for_submitted_work_async(resources.ctx).await?;
+        }
+        let (output, work) = (&mut output, &mut work);
+        replay_slice(resources, dl, frame, slice, output, work, diagnostics)?;
+    }
+    output.ok_or_else(|| internal("a frame without slices"))
 }
 
 /// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the
 /// CPU would be, and adds the recorded and the replay diagnostics without duplicates.
 ///
-/// A 2x frame over the texel cap is retried at 2x with pyramid blurs, and only then at 1x; one the
-/// adapter has no memory for is retried at 1x.
+/// A 2x frame that needs too much memory is drawn in slices. One that still runs out of it is retried
+/// in smaller slices, and one over the texel cap with pyramid blurs; only then does 1x replace them.
 pub async fn render_display_list_to_texture_async(
     mut resources: GpuReplayResources<'_>,
     dl: &DisplayList,
@@ -384,43 +480,75 @@ pub async fn render_display_list_to_texture_async(
         push_diagnostic_dedup_into(diagnostics, recorded.clone());
     }
     let ctx = resources.ctx;
-    let mut attempt = match plan_supersample(
-        target.eff_scale,
-        target.target_size,
+    let (longest, cap) = (
         ctx.limits.max_texture_dimension_2d,
         ctx.vram_budget().limit_bytes(),
-    ) {
-        SupersamplePlan::Inactive => ReplayAttempt::Single,
-        SupersamplePlan::Active => ReplayAttempt::DoubleExact,
+    );
+    let mut planner = SlicePlanner::new(dl, &target, resources.budget, longest, cap);
+    let single = SlicePlan::whole(target.target_size);
+    let (mut attempt, mut plan) = match planner.first()? {
+        SupersamplePlan::Inactive => (ReplayAttempt::Single, single.clone()),
+        SupersamplePlan::Active(plan) => (ReplayAttempt::DoubleExact, plan),
         SupersamplePlan::Refused { limit, actual, max } => {
-            let refused = step_down_diagnostic(ReplayAttempt::Single, limit, actual, max);
+            let refused = step_diagnostic(Step::Single, &limit_reason(limit, actual, max));
             push_diagnostic_dedup_into(diagnostics, refused);
-            ReplayAttempt::Single
+            (ReplayAttempt::Single, single.clone())
         }
     };
-    let kept = diagnostics.len();
+    let (kept, mut steps) = (diagnostics.len(), Vec::new());
     loop {
-        let failed = match replay_once(&mut resources, dl, target, attempt, diagnostics) {
+        let pyramids = planner.pyramids(attempt, &plan)?;
+        let frame = Frame {
+            target,
+            attempt,
+            canvas: Canvas::of(&target, attempt.factor()),
+            plan: &plan,
+            pyramids: pyramids.as_deref(),
+        };
+        let work = attempt.work();
+        let failed = match replay_frame(&mut resources, dl, frame, work, diagnostics).await {
             Err(error) if attempt != ReplayAttempt::Single => error,
             result => return result,
         };
         // Comes first, because a refused allocation can also surface as whatever failed after it.
-        let stepped = if let Some(reason) = ctx.take_out_of_memory() {
-            attempt = ReplayAttempt::Single;
+        let (limit, reason) = if let Some(message) = ctx.take_out_of_memory() {
             *resources.images = GpuImageCache::new(ctx);
-            out_of_memory_diagnostic(&reason)
+            (VRAM_LIMIT, out_of_memory_reason(&message))
         } else if let DesignError::LimitExceeded { limit, actual, max } = failed {
-            attempt = attempt.after_limit(limit, dl, target.eff_scale);
-            step_down_diagnostic(attempt, limit, actual, max)
+            (limit, limit_reason(limit, actual, max))
         } else {
             return Err(failed);
         };
-        // Only what describes the frame that is finally returned may stay.
-        diagnostics.truncate(kept);
         // Submissions in flight still hold host budget and VRAM that the retry needs.
         wait_for_submitted_work_async(ctx).await?;
         resources.pool.trim();
-        push_diagnostic_dedup_into(diagnostics, stepped);
+        let smaller = if limit == VRAM_LIMIT {
+            planner.smaller(&plan)?
+        } else {
+            None
+        };
+        let step = if let Some(smaller) = smaller {
+            plan = smaller;
+            Step::Slices(plan.slices.len())
+        } else {
+            attempt = attempt.after_limit(limit, dl, &frame.canvas);
+            if attempt == ReplayAttempt::Single {
+                plan = single.clone();
+                Step::Single
+            } else {
+                Step::Pyramids
+            }
+        };
+        // Only what describes the frame that is finally returned may stay.
+        diagnostics.truncate(kept);
+        let stepped = step_diagnostic(step, &reason);
+        let replaced =
+            |old: &CapabilityDiagnostic| step == Step::Single || old.code == stepped.code;
+        steps.retain(|old| !replaced(old));
+        steps.push(stepped);
+        for step in &steps {
+            push_diagnostic_dedup_into(diagnostics, step.clone());
+        }
     }
 }
 

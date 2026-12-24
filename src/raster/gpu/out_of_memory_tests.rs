@@ -30,9 +30,13 @@ fn view(target_size: [u32; 2]) -> GpuReplayTarget {
 }
 
 fn render(rig: &mut Rig, dl: &DisplayList) -> Rendered {
+    render_at(rig, dl, FRAME)
+}
+
+fn render_at(rig: &mut Rig, dl: &DisplayList, size: [u32; 2]) -> Rendered {
     let mut found = Vec::new();
     let rendered =
-        render_display_list_to_rgba_blocking(rig.resources(), dl, view(FRAME), &mut found);
+        render_display_list_to_rgba_blocking(rig.resources(), dl, view(size), &mut found);
     rendered.map(|(pixels, _reservation)| (pixels, found))
 }
 
@@ -61,7 +65,7 @@ fn a_double_size_frame_the_adapter_refuses_becomes_a_reported_1x_frame() {
     };
     let dl = every_variant();
     let (double, plain_found) = render(&mut rig, &dl).unwrap();
-    // No 2x frame fits these textures, so this is what a frame at 1x looks like.
+    // No 2x frame fits these textures, and it is too small to be cut, so this is what a frame at 1x looks like.
     single.limit_texture_edge(2 * FRAME[0] - 1);
     let (expected, _) = render(&mut single, &dl).unwrap();
     assert_ne!(double, expected);
@@ -83,6 +87,37 @@ fn a_double_size_frame_the_adapter_refuses_becomes_a_reported_1x_frame() {
     // The refused textures must not come back from the pool once there is memory again.
     memory.refuse_above(u64::MAX);
     assert!(render(&mut rig, &dl).unwrap() == (double, plain_found));
+}
+
+#[test]
+fn a_frame_the_adapter_refuses_as_a_whole_is_drawn_in_slices_before_it_loses_quality() {
+    // At 2x it has three tiles above each other.
+    const TALL: [u32; 2] = [200, 600];
+    const DEPTH_1X: u64 = 200 * 600 * 4 * 8;
+    let Some(mut rig) = Rig::new("a_frame_the_adapter_refuses_as_a_whole") else {
+        return;
+    };
+    // Its effects lie in the first slice, where no cut can reach them.
+    let dl = every_variant();
+    let (expected, plain_found) = render_at(&mut rig, &dl, TALL).unwrap();
+    let memory = rig.ctx.memory().simulated.clone();
+    memory.refuse_above(4 * DEPTH_1X - 1);
+    let (pixels, mut found) = render_at(&mut rig, &dl, TALL).unwrap();
+    assert!(pixels == expected);
+    let at = found.iter().position(|d| d.code == "GpuSliceRetry");
+    let retry = found.remove(at.unwrap());
+    let reason = "2x supersampling failed (GPU out of memory: simulated); retrying at 2x in";
+    assert!(retry.message.starts_with(reason), "{retry:?}");
+    assert_eq!(found, plain_found);
+    ensure_healthy(&rig.ctx).unwrap();
+    assert_eq!(rig.budget.current_bytes(), 0);
+
+    // One tile is still larger than the whole frame at 1x.
+    memory.refuse_above(DEPTH_1X);
+    let (_, found) = render_at(&mut rig, &dl, TALL).unwrap();
+    let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"GpuSupersampleFallback"), "{codes:?}");
+    assert!(!codes.contains(&"GpuSliceRetry"), "{codes:?}");
 }
 
 #[test]

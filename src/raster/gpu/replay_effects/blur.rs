@@ -2,12 +2,12 @@
 
 use wgpu::BindingResource::{Sampler, TextureView as View};
 
-use super::super::EXACT_BLUR_SIGMA;
 use super::super::device::{PoolTextureFormat, PooledTexture};
 use super::super::pack::{
     BLUR_MODE_DELTA_EXACT, BLUR_MODE_DOWNSAMPLE, BLUR_MODE_EXACT, BLUR_MODE_UPSAMPLE, BlurUniform,
 };
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice, internal};
+use super::super::{EXACT_BLUR_SIGMA, LargeBlurs};
 use super::passes::{
     PassGroups, pass_texels, post_pass, post_pass_in, size_of_texture, to_f32, upload_uniform,
     view_of,
@@ -21,8 +21,6 @@ pub(super) const MIN_SIGMA: f32 = 0.05;
 /// Reach at which the CPU truncates every Gaussian kernel.
 const MAX_KERNEL_RADIUS: u32 = 256;
 const MAX_PYRAMID_LEVELS: f32 = 4.0;
-/// Part of the texel cap, 2 G of the default one, that an exact large blur leaves to the rest of the frame.
-const RESERVED_WORK_SHARE: u64 = 4;
 
 /// Kernel reach in pixels, rounded in f64 like the CPU's paddings and its pass-through kernel.
 pub(in crate::raster::gpu) fn blur_reach(sigma: f32) -> u32 {
@@ -121,15 +119,19 @@ pub(super) fn blur_around(
     let size = size_of_texture(&source);
     let radius = (sigma * 3.0).ceil().min(MAX_KERNEL_RADIUS as f32) as u32;
     let work = &session.work;
-    let usable = work.max_texel_ops() - work.max_texel_ops() / RESERVED_WORK_SHARE;
-    let left = usable.saturating_sub(work.texel_ops());
+    let left = (work.usable_for_large_blurs()).saturating_sub(work.texel_ops());
     let areas = exact_blur_areas(size, radius, unseen);
     let [horizontal, vertical] = areas
         .each_ref()
         .map(|areas| pass_texels(areas, 2 * radius + 1));
     let cost = horizontal.saturating_add(vertical);
-    let forced = work.pyramid_large_blurs;
-    if sigma <= EXACT_BLUR_SIGMA || (cost <= left && !forced) {
+    let forced = work.large_blurs == LargeBlurs::Pyramid;
+    let affordable = match work.large_blurs {
+        LargeBlurs::AsWorkAllows => cost <= left,
+        LargeBlurs::Exact => true,
+        LargeBlurs::Pyramid => false,
+    };
+    if sigma <= EXACT_BLUR_SIGMA || affordable {
         return exact_blur(session, exact, source, sigma, radius, &areas);
     }
 

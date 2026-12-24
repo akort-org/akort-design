@@ -21,6 +21,7 @@ mod replay_state_tests;
 mod replay_supersample;
 pub mod replay_upload;
 pub mod shaders;
+mod slices;
 mod texture_pool;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm_canvas;
@@ -31,22 +32,38 @@ pub use native::render_display_list_blocking;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{GpuPrewarm, prewarm};
 
-/// Hard cap on draw calls encoded for one frame.
+/// Hard cap on draw calls encoded for one frame, all its slices together.
 pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;
-/// Hard cap on shaded or copied texels across every pass of one frame.
+/// Hard cap on shaded or copied texels across every pass of one frame, all its slices together.
 pub const MAX_GPU_TEXEL_OPS: u64 = 8_000_000_000;
 /// Hard cap on vertices produced by flattening one path.
 pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 500_000;
 /// Hard cap on triangles produced by flattening one path.
 pub const MAX_FLATTEN_TRIANGLES_PER_PATH: usize = 166_666;
-/// Hard cap on flattened vertices across one frame.
+/// Hard cap on flattened vertices across one frame, or one slice of it.
 pub const MAX_FLATTEN_VERTICES_PER_FRAME: usize = 8_000_000;
 /// Largest blur sigma in pixels that is never approximated, whatever it costs.
 const EXACT_BLUR_SIGMA: f32 = 24.0;
-/// Default VRAM budget for native targets (4 GiB); an adapter with less free memory steps down when it refuses an allocation.
+/// Default VRAM budget for native targets (4 GiB); an adapter with less free memory gets smaller slices when it refuses an allocation.
 pub const NATIVE_VRAM_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Most memory that the plan of a 2x frame gives to one slice (3 GiB); the rest of the native budget is for images, uploads and passes.
+const MAX_GPU_SLICE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 /// Default VRAM budget for wasm32 targets (256 MiB).
 pub const WASM_VRAM_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Part of the texel cap, 2 G of the default one, that exact large blurs leave to the rest of the frame.
+const RESERVED_WORK_SHARE: u64 = 4;
+
+/// How a blur above [`EXACT_BLUR_SIGMA`] is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LargeBlurs {
+    /// Exactly while the work charged so far leaves room for it.
+    #[default]
+    AsWorkAllows,
+    Exact,
+    /// Approximated, even while the caps leave room for it.
+    Pyramid,
+}
 
 /// Per-frame GPU work counters; callers must charge strictly before encoding the work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +72,7 @@ pub struct GpuWorkTracker {
     texel_ops: u64,
     max_draw_calls: u64,
     max_texel_ops: u64,
-    /// Saves work by never running a large blur exactly, even while the caps leave room for it.
-    pyramid_large_blurs: bool,
+    large_blurs: LargeBlurs,
 }
 
 impl Default for GpuWorkTracker {
@@ -72,7 +88,7 @@ impl GpuWorkTracker {
             texel_ops: 0,
             max_draw_calls,
             max_texel_ops,
-            pyramid_large_blurs: false,
+            large_blurs: LargeBlurs::default(),
         }
     }
 
@@ -90,6 +106,11 @@ impl GpuWorkTracker {
 
     pub fn max_texel_ops(&self) -> u64 {
         self.max_texel_ops
+    }
+
+    /// Texel operations of a frame up to which its large blurs may run exactly.
+    fn usable_for_large_blurs(&self) -> u64 {
+        self.max_texel_ops - self.max_texel_ops / RESERVED_WORK_SHARE
     }
 
     pub fn charge_draw_calls(&mut self, n: u64) -> DesignResult<()> {

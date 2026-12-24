@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
-use super::super::readback::{ensure_healthy, gpu_or_skip};
+use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
+use super::super::slices::{FrameLoads, SliceLimits, plan_slices, safe_padding};
 use super::*;
 use crate::ir::{
     BlendMode, BooleanOp, FigmaRounding, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
@@ -432,6 +433,82 @@ fn replay_rejects_the_malformed_lists_the_cpu_rejects() {
     if let Some(rig) = &rig {
         ensure_healthy(&rig.ctx).unwrap();
     }
+}
+
+/// The cut lies in the middle of the blurred edge of a layer whose blur can be exact only in one of the slices.
+#[test]
+fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
+    use ReplayAttempt::{DoubleExact, DoublePyramid};
+
+    let Some(mut rig) = Rig::new("a_blur_across_a_cut_has_one_kernel") else {
+        return;
+    };
+    rig.budget = RequestMemoryBudget::new(16 * MIB);
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: [300, 1000],
+        background: None,
+        rounding: FigmaRounding::DEFAULT,
+    };
+    let dl = list(|b| {
+        let rect = PathBuilder::from_rect(Rect::from_xywh(100.0, 200.0, 100.0, 620.0).unwrap());
+        let path = b.push_tiny_skia_path(&rect).unwrap();
+        let layer = PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            // At 2x this is the sigma, which three taps on each side follow.
+            layer_blur_radius: Some(30.0),
+            bg_blurs: Vec::new(),
+            bounds_hint: Some([0.0, 0.0, 300.0, 1000.0]),
+        };
+        for cmd in [layer, fill(path), PaintCmd::PopIsolatedLayer] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    let canvas = Canvas::of(&target, 2);
+    let loads = FrameLoads::derive(&dl, &canvas, &rig.budget.clone()).unwrap();
+    let limits = SliceLimits {
+        max_texture_side: 1200,
+        padding: safe_padding(&dl, &canvas),
+        bytes: u64::MAX,
+    };
+    let sliced = plan_slices(canvas.size, limits, &loads).unwrap();
+    assert_eq!(sliced.slices.len(), 2);
+    let whole = SlicePlan::whole(canvas.size);
+    let slice_cost = 2 * 600 * u64::from(sliced.root[1]) * (2 * 90 + 1);
+    // Exact large blurs may take three quarters of the cap.
+    let enough_for_one = GpuWorkTracker::with_caps(1000, slice_cost * 5 / 3);
+    let mut draw = |attempt: ReplayAttempt, plan: &SlicePlan, work: GpuWorkTracker| {
+        let pyramids = (attempt == DoubleExact && plan.slices.len() > 1)
+            .then(|| loads.pyramids(plan, work.usable_for_large_blurs()));
+        let frame = Frame {
+            target,
+            attempt,
+            canvas,
+            plan,
+            pyramids: pyramids.as_deref(),
+        };
+        let (mut resources, mut found) = (rig.resources(), Vec::new());
+        let drawn = replay_frame(&mut resources, &dl, frame, work, &mut found);
+        let texture = futures_executor::block_on(drawn).unwrap();
+        let ([width, height], vram) = (target.target_size, rig.ctx.vram_budget());
+        let (ctx, budget, texture) = (&rig.ctx, &rig.budget, texture.texture());
+        let read = readback_texture_rgba_blocking(ctx, vram, budget, texture, width, height, None);
+        let approximated = found.iter().any(|d| d.code == "GpuBlurApproximation");
+        (read.unwrap().0, approximated)
+    };
+    let (exact, approximated) = draw(DoubleExact, &sliced, DoubleExact.work());
+    assert!(!approximated);
+    assert!(exact == draw(DoubleExact, &whole, DoubleExact.work()).0);
+    let (pyramid, _) = draw(DoublePyramid, &sliced, DoublePyramid.work());
+
+    let (actual, approximated) = draw(DoubleExact, &sliced, enough_for_one);
+    assert!(approximated);
+    assert!(actual == pyramid);
+    // Both sides of the cut at 512 pixels show which kernel drew them.
+    let cut = 512 * 300 * 4;
+    assert!(exact[..cut] != pyramid[..cut] && exact[cut..] != pyramid[cut..]);
 }
 
 #[test]

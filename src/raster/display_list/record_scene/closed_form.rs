@@ -6,6 +6,7 @@ use crate::ir::{
     StrokeAlign, Transform2D,
 };
 use crate::raster::corner_radii::{clamp_corner_radii, radii_arr, stays_smooth};
+use crate::raster::geometry::circle_radius;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::{is_plain, is_visible_paint};
@@ -210,7 +211,7 @@ pub(super) fn visible_strokes(node: &NodeRecord) -> impl Iterator<Item = &Stroke
     })
 }
 
-/// A layer blur of `radius` on nothing but one solid rect, as the shadow that shows the same.
+/// A layer blur of `radius` on nothing but one solid rect or circle, as the shadow that shows the same.
 pub(super) fn blurred_rect(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
@@ -242,7 +243,16 @@ pub(super) fn blurred_rect(
         blend_mode: BlendMode::Normal,
     };
     let (size, transform) = ([frame.w, frame.h], frame.world_ts);
-    let Some(form) = closed_form_rect(node, size, transform, content, blur) else {
+    let form = match circle_radius(node, frame.w, frame.h) {
+        // Open: no golden shows a blurred ellipse that is no circle.
+        Some(radius) if blur.is_blurred() && is_upright(transform) => Some(ClosedForm {
+            rect: [0.0, 0.0, frame.w, frame.h],
+            radius,
+            spread: 0.0,
+        }),
+        _ => closed_form_rect(node, size, transform, content, blur),
+    };
+    let Some(form) = form else {
         return Ok(None);
     };
     let Some((path, fill_rule)) = shape.recorded(ctx)? else {

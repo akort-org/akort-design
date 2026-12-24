@@ -3,8 +3,8 @@ use super::super::record_ctx::RecordInputs;
 use super::super::{BooleanExpr, DisplayList};
 use super::*;
 use crate::ir::{
-    AkDesignDocument, BooleanOp, ColorRgba, CornerRadii, Effect, GradientStop, Stroke, StrokeAlign,
-    TextData, VectorData,
+    AkDesignDocument, BooleanOp, ColorRgba, CornerRadii, Effect, EllipseArc, GradientStop, Stroke,
+    StrokeAlign, TextData, VectorData,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
@@ -497,6 +497,23 @@ fn a_blurred_rect_is_recorded_as_its_shadow() {
     assert!(show_behind_node);
     assert_eq!(blend_mode, BlendMode::Normal);
     assert_eq!(gaussians(&list), 0);
+}
+
+#[test]
+fn a_blurred_circle_is_recorded_as_a_shadow_but_no_other_ellipse() {
+    let mut circle = node("root", NodeKind::Ellipse, [0.0, 0.0, 30.0, 30.0], &[]);
+    circle.fills = vec![solid(0.5)];
+    circle.effects = vec![effect(EffectKind::LayerBlur { radius: 6.0 })];
+    let list = record(vec![circle.clone()]);
+    assert_eq!(forms(&list), [Some(([0.0, 0.0, 30.0, 30.0], 15.0))]);
+    assert_eq!(gaussians(&list), 0);
+
+    circle.ellipse_arc = Some(EllipseArc {
+        start_angle: 0.0,
+        end_angle: 3.0,
+        inner_radius: 0.0,
+    });
+    assert_eq!(gaussians(&record(vec![circle])), 1);
 }
 
 #[test]

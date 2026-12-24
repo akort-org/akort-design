@@ -1,6 +1,6 @@
 //! What a background blur sees: the page behind the export, then every open surface from the root inwards, all under the open clips.
 
-use tiny_skia::{Mask, Pixmap, PremultipliedColorU8};
+use tiny_skia::{Pixmap, PremultipliedColorU8};
 
 use super::{PixelRegion, ResolvedBgBlur};
 use crate::error::{DesignError, DesignResult};
@@ -11,7 +11,7 @@ use crate::raster::display_list::DisplayList;
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma};
 use crate::raster::exact::over;
 use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
-use crate::raster::paint;
+use crate::raster::paint::{self, Coverage};
 use crate::raster::surface::source_over_premul;
 
 /// Pixels that stand in for a part of the innermost surface, and where they lie in it.
@@ -20,7 +20,8 @@ pub(super) type Scratch<'p> = (&'p Pixmap, PixelRegion);
 /// What a background blur reads, without what is cut off.
 struct Canvas {
     pixels: Pixmap,
-    /// What the cuts leave; `None` where the alpha of the pixels says the same.
+    page: CanvasPage,
+    /// What the cuts leave; `None` where the page is opaque, so that the alpha says the same, or where nothing is cut.
     coverage: Option<Vec<u8>>,
     /// Held as long as the pixels.
     res: MemoryReservation,
@@ -37,27 +38,27 @@ impl CpuTinySkiaBackend<'_> {
         blur: &ResolvedBgBlur,
         region: PixelRegion,
     ) -> DesignResult<(Pixmap, MemoryReservation)> {
-        let (mut outline, _outline_res) =
-            self.alloc_mask_evicting(region.width(), region.height())?;
-        let local_ts = region.localize(blur.transform);
-        outline.fill_path(&blur.path, blur.fill_rule, true, local_ts);
-        let mut canvas = self.canvas_behind(dl, surfaces, scratch, region, &outline)?;
+        let mut canvas = self.canvas_behind(dl, surfaces, scratch, region, blur)?;
         let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
-        let coverage = canvas.coverage.as_deref();
+        let coverage = match (canvas.page, canvas.coverage.as_deref()) {
+            (CanvasPage::Opaque, _) => Coverage::Alpha,
+            (_, Some(plane)) => Coverage::Plane(plane),
+            (_, None) => Coverage::Full,
+        };
         self.run_with_eviction_retry(|budget| {
             paint::blur_covered_pixmap(&mut canvas.pixels, coverage, sigma, budget)
         })?;
         Ok((canvas.pixels, canvas.res))
     }
 
-    /// The canvas as far as the `outline` of the glass and the open clips leave it.
+    /// The canvas as far as the outline of the glass and the open clips leave it.
     fn canvas_behind(
         &mut self,
         dl: &DisplayList,
         surfaces: &SurfaceStack<'_>,
         scratch: Option<Scratch<'_>>,
         region: PixelRegion,
-        outline: &Mask,
+        blur: &ResolvedBgBlur,
     ) -> DesignResult<Canvas> {
         let (left, top) = region.origin();
         let view = surfaces.view().shifted(left, top);
@@ -71,11 +72,6 @@ impl CpuTinySkiaBackend<'_> {
         let size = [region.width(), region.height()];
         let mut layers = Layers::new(&seen, [x as i64, y as i64], size)?;
         let width = size[0] as usize;
-        let own = Window {
-            first: 0,
-            stride: width,
-        };
-        layers.clips.push((outline.data(), own));
         let underlay = dl.underlay.as_deref();
         let page = CanvasPage::of(underlay);
 
@@ -86,11 +82,25 @@ impl CpuTinySkiaBackend<'_> {
         if page == CanvasPage::Unknown {
             self.close_gaps(&mut pixels, underlay, view, &layers)?;
         }
+        let (mut outline, _outline_res) =
+            self.alloc_mask_evicting(region.width(), region.height())?;
+        let local_ts = region.localize(blur.transform);
+        outline.fill_path(&blur.path, blur.fill_rule, true, local_ts);
+        let own = Window {
+            first: 0,
+            stride: width,
+        };
+        layers.clips.push((outline.data(), own));
+        let mut is_cut = false;
         for (y, row) in rows(&mut pixels, width) {
-            layers.cut(y, |x, cover| row[x] = scale_premul(row[x], cover), width);
+            let cut = |x: usize, cover| {
+                is_cut |= cover < 255;
+                row[x] = scale_premul(row[x], cover);
+            };
+            layers.cut(y, cut, width);
         }
         let mut coverage_res = self.try_reserve_evicting(0)?;
-        let coverage = if page == CanvasPage::Opaque {
+        let coverage = if page == CanvasPage::Opaque || !is_cut {
             None
         } else {
             let len = width * size[1] as usize;
@@ -104,6 +114,7 @@ impl CpuTinySkiaBackend<'_> {
         };
         Ok(Canvas {
             pixels,
+            page,
             coverage,
             res,
             _coverage_res: coverage_res,

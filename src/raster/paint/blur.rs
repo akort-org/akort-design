@@ -62,83 +62,251 @@ pub fn gaussian_blur_alpha(
     blur_plane::<1>(alpha, w, h, sigma, budget, auto_workers)
 }
 
-/// Blurs a premultiplied canvas of which parts are cut off, and divides it by its equally blurred `coverage`; without one its alpha says the same.
+/// What the clips leave of a canvas.
+#[derive(Debug, Clone, Copy)]
+pub enum Coverage<'c> {
+    Full,
+    /// The alpha of the canvas says it.
+    Alpha,
+    /// One byte per pixel.
+    Plane(&'c [u8]),
+}
+
+/// Columns that are blurred at a time.
+const STRIP: usize = 128;
+
+/// Blurs a premultiplied canvas of which parts are cut off, and divides it by its equally blurred coverage.
 ///
-/// What lies beyond the edges weighs nothing.
+/// What lies beyond the edges weighs nothing. It works in place, strip by strip, and holds beside the canvas only the sums of one strip and the original columns that the next strip still reads.
 pub fn blur_covered_pixmap(
     pixmap: &mut Pixmap,
-    coverage: Option<&[u8]>,
+    coverage: Coverage<'_>,
     sigma: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<()> {
-    let size = [pixmap.width() as usize, pixmap.height() as usize];
+    let [w, h] = [pixmap.width() as usize, pixmap.height() as usize];
     let kernel = build_gaussian_kernel(sigma);
-    let (sums, _sum_res) = blurred_sums::<4>(pixmap.data(), size, &kernel, budget)?;
-    let covered = coverage.map(|coverage| blurred_sums::<1>(coverage, size, &kernel, budget));
-    let covered = covered.transpose()?;
-    let sums = sums.as_chunks::<4>().0;
-    let pixels = pixmap.data_mut().as_chunks_mut::<4>().0;
-    for (at, (px, sum)) in pixels.iter_mut().zip(sums).enumerate() {
-        let weight = covered.as_ref().map_or(sum[3], |(covered, _)| covered[at]);
-        if weight <= 0.0 {
-            *px = [0; 4];
-            continue;
+    let reach = kernel.len() / 2;
+    let plane = match coverage {
+        Coverage::Plane(plane) => Some(plane),
+        Coverage::Full | Coverage::Alpha => None,
+    };
+    let strip = STRIP.min(w);
+    let cells = strip * h;
+    let covered_cells = if plane.is_some() { cells } else { 0 };
+    let sums = cells * size_of::<[f32; 4]>() + covered_cells * size_of::<f32>();
+    let _res = budget.try_reserve(sums + reach * h * 4 + (w + h) * size_of::<f32>())?;
+    let mut colors = vec![[0.0_f32; 4]; cells];
+    let mut covered = vec![[0.0_f32; 1]; covered_cells];
+    // The columns to the left of the strip, as they were before their own strip was blurred.
+    let mut left = vec![[0_u8; 4]; reach * h];
+    let [across, down] = [w, h].map(|len| weights_inside(len, &kernel));
+    let workers = auto_workers((w * h * 4).saturating_mul(kernel.len())).clamp(1, h.max(1));
+    let rows = h.div_ceil(workers).max(1);
+
+    for start in (0..w).step_by(strip) {
+        let width = strip.min(w - start);
+        let end = (start + width + reach).min(w);
+        let pixels = pixmap.data().as_chunks::<4>().0;
+        sum_across(
+            &mut colors[..width * h],
+            [width, rows],
+            &kernel,
+            |y, line| {
+                line[..reach].copy_from_slice(&left[y * reach..][..reach]);
+                line[reach..][..end - start].copy_from_slice(&pixels[y * w + start..y * w + end]);
+            },
+        );
+        if let Some(plane) = plane {
+            let plane = plane.as_chunks::<1>().0;
+            let (first, skipped) = (start.saturating_sub(reach), reach.saturating_sub(start));
+            sum_across(
+                &mut covered[..width * h],
+                [width, rows],
+                &kernel,
+                |y, line| {
+                    line[skipped..][..end - first]
+                        .copy_from_slice(&plane[y * w + first..y * w + end]);
+                },
+            );
         }
-        *px = sum.map(|sum| (sum.min(weight) / weight * 255.0 + 0.5) as u8);
-        let [r, g, b, a] = *px;
-        *px = [r.min(a), g.min(a), b.min(a), a];
+        for (kept, row) in left
+            .chunks_exact_mut(reach.max(1))
+            .zip(pixels.chunks_exact(w))
+        {
+            let shown = &row[start..start + width];
+            kept.copy_within(width.min(reach).., 0);
+            let new = &shown[width - width.min(reach)..];
+            kept[reach - new.len()..].copy_from_slice(new);
+        }
+        let same = SameRows::of(&colors[..width * h], &covered, width);
+        let data = pixmap.data_mut().as_chunks_mut::<4>().0;
+        run_chunks(data, rows * w, |at, out| {
+            let mut sums = vec![[0.0_f32; 4]; width];
+            let mut covers = vec![[0.0_f32; 1]; if plane.is_some() { width } else { 0 }];
+            for y in at / w..(at + out.len()) / w {
+                let row = y * w - at + start;
+                if y * w > at && same.window_repeats(y, reach) {
+                    out.copy_within(row - w..row - w + width, row);
+                    continue;
+                }
+                let is_flat = same.window_is_flat(y, reach);
+                sum_down(&colors[..width * h], &mut sums, y, &kernel, is_flat);
+                if plane.is_some() {
+                    sum_down(&covered[..width * h], &mut covers, y, &kernel, is_flat);
+                }
+                for (x, (px, sum)) in out[row..].iter_mut().zip(&sums).enumerate() {
+                    let weight = match coverage {
+                        Coverage::Full => 255.0 * across[start + x] * down[y],
+                        Coverage::Alpha => sum[3],
+                        Coverage::Plane(_) => covers[x][0],
+                    };
+                    *px = divided(*sum, weight);
+                }
+            }
+        });
     }
     Ok(())
 }
 
-/// Weighted sums of the bytes within reach, neither rounded nor made up for where the kernel sticks out.
-fn blurred_sums<const C: usize>(
-    data: &[u8],
-    [w, h]: [usize; 2],
-    kernel: &[f32],
-    budget: &RequestMemoryBudget,
-) -> DesignResult<(Vec<f32>, MemoryReservation)> {
-    let (stride, reach) = (w * C, kernel.len() / 2);
-    let len = stride * h;
-    let mut res = budget.try_reserve(2 * len * size_of::<f32>())?;
-    let mut across = vec![0.0_f32; len];
-    let mut sums = vec![0.0_f32; len];
-    if len == 0 {
-        return Ok((sums, res));
+/// Rows of a strip that need no sums of their own.
+struct SameRows {
+    /// By row, the last one up to it that differs from the one above.
+    last_change: Vec<usize>,
+    /// By row, how many up to it are not the same in every column.
+    uneven: Vec<usize>,
+}
+
+impl SameRows {
+    fn of(colors: &[[f32; 4]], covered: &[[f32; 1]], width: usize) -> Self {
+        let count = colors.len() / width;
+        let (mut last_change, mut uneven) = (vec![0; count], vec![0; count]);
+        let is_flat = |y: usize| {
+            is_even(&colors[y * width..][..width])
+                && covered
+                    .get(y * width..(y + 1) * width)
+                    .is_none_or(|row| is_even(row))
+        };
+        let repeats = |y: usize| {
+            let same = |row: usize| (row - 1) * width..row * width;
+            let below = y * width..(y + 1) * width;
+            colors[same(y)] == colors[below.clone()] && covered.get(same(y)) == covered.get(below)
+        };
+        for y in 0..count {
+            let before = y.checked_sub(1);
+            last_change[y] = match before {
+                Some(before) if repeats(y) => last_change[before],
+                _ => y,
+            };
+            uneven[y] = before.map_or(0, |before| uneven[before]) + usize::from(!is_flat(y));
+        }
+        Self {
+            last_change,
+            uneven,
+        }
     }
-    let workers = auto_workers(len.saturating_mul(kernel.len())).clamp(1, h);
-    let chunk = h.div_ceil(workers) * stride;
-    run_chunks(&mut across, chunk, |start, out| {
-        let rows = data[start..start + out.len()].chunks_exact(stride);
-        for (out, row) in out.chunks_exact_mut(stride).zip(rows) {
-            for (k, weight) in kernel.iter().enumerate() {
-                let (before, after) = (reach.saturating_sub(k), k.saturating_sub(reach));
-                if before.max(after) >= w {
-                    continue;
-                }
-                let out = &mut out[before * C..stride - after * C];
-                for (sum, &byte) in out.iter_mut().zip(&row[after * C..]) {
-                    *sum += f32::from(byte) * weight;
-                }
+
+    /// Whether row `y` reads the same as the one above, whose kernel sticks out as little.
+    fn window_repeats(&self, y: usize, reach: usize) -> bool {
+        let last = self.last_change.get(y + reach);
+        y > reach && last.is_some_and(|last| *last < y - reach)
+    }
+
+    fn window_is_flat(&self, y: usize, reach: usize) -> bool {
+        let last = (y + reach).min(self.uneven.len() - 1);
+        let before = (y.saturating_sub(reach)).checked_sub(1);
+        self.uneven[last] == before.map_or(0, |before| self.uneven[before])
+    }
+}
+
+fn is_even<T: PartialEq>(row: &[T]) -> bool {
+    row.windows(2).all(|two| two[0] == two[1])
+}
+
+/// The weight that a kernel keeps around each of `len` places.
+fn weights_inside(len: usize, kernel: &[f32]) -> Vec<f32> {
+    let reach = kernel.len() / 2;
+    let weight = |at: usize| {
+        let first = reach.saturating_sub(at);
+        kernel[first..(reach + len - at).min(kernel.len())]
+            .iter()
+            .sum()
+    };
+    (0..len).map(weight).collect()
+}
+
+fn divided(sum: [f32; 4], weight: f32) -> [u8; 4] {
+    if weight <= 0.0 {
+        return [0; 4];
+    }
+    let [r, g, b, a] = sum.map(|sum| (sum.min(weight) / weight * 255.0 + 0.5) as u8);
+    [r.min(a), g.min(a), b.min(a), a]
+}
+
+/// Sums along the rows of a strip; `load` fills the zeroed line of a row, which reaches beyond the strip on both sides.
+fn sum_across<const C: usize>(
+    out: &mut [[f32; C]],
+    [width, rows]: [usize; 2],
+    kernel: &[f32],
+    load: impl Fn(usize, &mut [[u8; C]]) + Sync,
+) {
+    run_chunks(out, rows * width, |at, out| {
+        let length = width + kernel.len() - 1;
+        let (mut line, mut above) = (vec![[0_u8; C]; length], vec![[0_u8; C]; length]);
+        for start in (0..out.len()).step_by(width) {
+            std::mem::swap(&mut line, &mut above);
+            line.fill([0; C]);
+            load((at + start) / width, &mut line);
+            if start > 0 && line == above {
+                out.copy_within(start - width..start, start);
+                continue;
             }
-        }
-    });
-    run_chunks(&mut sums, chunk, |start, out| {
-        for (y, out) in (start / stride..).zip(out.chunks_exact_mut(stride)) {
-            for (k, weight) in kernel.iter().enumerate() {
-                let Some(from) = (y + k).checked_sub(reach).filter(|&from| from < h) else {
-                    continue;
+            let out = &mut out[start..start + width];
+            out.fill([0.0; C]);
+            if is_even(&line) {
+                let sum = |c: usize| {
+                    kernel
+                        .iter()
+                        .fold(0.0, |sum, w| sum + f32::from(line[0][c]) * w)
                 };
-                let row = &across[from * stride..][..stride];
-                for (sum, value) in out.iter_mut().zip(row) {
-                    *sum += value * weight;
+                out.fill(std::array::from_fn(sum));
+                continue;
+            }
+            for (k, weight) in kernel.iter().enumerate() {
+                for (sum, bytes) in out.iter_mut().zip(&line[k..]) {
+                    for c in 0..C {
+                        sum[c] += f32::from(bytes[c]) * weight;
+                    }
                 }
             }
         }
     });
-    drop(across);
-    res.resize(len * size_of::<f32>())?;
-    Ok((sums, res))
+}
+
+/// Sums along the columns of a strip for its row `y`; `is_flat` when no row in reach changes from column to column.
+fn sum_down<const C: usize>(
+    strip: &[[f32; C]],
+    out: &mut [[f32; C]],
+    y: usize,
+    kernel: &[f32],
+    is_flat: bool,
+) {
+    let (width, reach) = (out.len(), kernel.len() / 2);
+    out.fill([0.0; C]);
+    let rows = strip.chunks_exact(width).skip(y.saturating_sub(reach));
+    // One column stands for all where every row is the same throughout.
+    let summed = if is_flat { 1 } else { width };
+    for (row, weight) in rows.zip(&kernel[reach.saturating_sub(y)..]) {
+        for (sum, value) in out[..summed].iter_mut().zip(row) {
+            for c in 0..C {
+                sum[c] += value[c] * weight;
+            }
+        }
+    }
+    if is_flat {
+        let sum = out[0];
+        out.fill(sum);
+    }
 }
 
 fn auto_workers(taps: usize) -> usize {

@@ -211,3 +211,88 @@ fn blurred_pixmaps_stay_premultiplied() {
             .all(|px| px.red().max(px.green()).max(px.blue()) <= px.alpha())
     );
 }
+
+/// The rule itself: every tap that lies inside, weighed and divided at once.
+fn direct(pixels: &[[u8; 4]], cover: &[u8], [w, h]: [i32; 2], sigma: f32) -> Vec<[f32; 4]> {
+    let reach = (sigma * 3.0).ceil() as i32;
+    let weight = |d: i32| (-(d * d) as f32 / (2.0 * sigma * sigma)).exp();
+    let mut out = Vec::new();
+    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+        let (mut sum, mut all) = ([0.0_f32; 4], 0.0_f32);
+        for v in (y - reach).max(0)..=(y + reach).min(h - 1) {
+            for u in (x - reach).max(0)..=(x + reach).min(w - 1) {
+                let at = (v * w + u) as usize;
+                let weight = weight(v - y) * weight(u - x);
+                all += weight * f32::from(cover[at]) / 255.0;
+                for (sum, byte) in sum.iter_mut().zip(pixels[at]) {
+                    *sum += weight * f32::from(byte);
+                }
+            }
+        }
+        out.push(sum.map(|sum| if all > 0.0 { sum / all } else { 0.0 }));
+    }
+    out
+}
+
+#[test]
+fn a_covered_blur_weighs_only_what_is_there_in_every_strip() {
+    let budget = RequestMemoryBudget::new(16 * 1024 * 1024);
+    // One strip and three, with a reach below and above the width of a strip.
+    for ([w, h], sigma) in [
+        ([40_u32, 30_u32], 4.0),
+        ([300, 20], 5.0),
+        ([290, 12], 50.0),
+        ([150, 200], 3.0),
+    ] {
+        let at = |index: usize| (index as u32 % w, index as u32 / w);
+        // The lower half is flat, so that the shortcuts take part.
+        let ink = |index: usize| {
+            let (x, y) = at(index);
+            if y > h / 2 {
+                return [90, 200, 10, 255];
+            }
+            [
+                (x * 7 % 256) as u8,
+                (y * 11 % 256) as u8,
+                (x * y % 256) as u8,
+                255,
+            ]
+        };
+        let count = (w * h) as usize;
+        for is_cut in [false, true] {
+            let cover: Vec<u8> = (0..count)
+                .map(|index| {
+                    if is_cut && at(index).0 > w / 2 + at(index).1 {
+                        0
+                    } else {
+                        255
+                    }
+                })
+                .collect();
+            let ink: Vec<[u8; 4]> = (0..count)
+                .map(|index| if cover[index] > 0 { ink(index) } else { [0; 4] })
+                .collect();
+            let expected = direct(&ink, &cover, [w as i32, h as i32], sigma);
+            let mut modes = vec![Coverage::Alpha, Coverage::Plane(&cover)];
+            if !is_cut {
+                modes.push(Coverage::Full);
+            }
+            for coverage in modes {
+                let mut pixmap = Pixmap::new(w, h).unwrap();
+                pixmap.data_mut().copy_from_slice(ink.as_flattened());
+                blur_covered_pixmap(&mut pixmap, coverage, sigma, &budget).unwrap();
+                let found = pixmap.data().as_chunks::<4>().0;
+                for (index, (found, expected)) in found.iter().zip(&expected).enumerate() {
+                    // Nothing shows where the whole kernel is cut off.
+                    let off = found
+                        .iter()
+                        .zip(expected)
+                        .map(|(a, b)| (f32::from(*a) - b).abs());
+                    let off = off.fold(0.0, f32::max);
+                    assert!(off <= 0.6, "{w}x{h}, cut {is_cut}, {:?}: {off}", at(index));
+                }
+            }
+        }
+    }
+    assert_eq!(budget.current_bytes(), 0);
+}

@@ -86,7 +86,7 @@ pub(super) fn draw_raster_shadow(
         spread: shadow.spread,
         color: shadow.color,
     };
-    let Some(found) = raster_shadow(dl, caster, scale)? else {
+    let Some(found) = raster_shadow(dl, caster, scale, session.rounding)? else {
         return Ok(false);
     };
     let region = frame_region(found.reach, session.current_frame()?.origin);

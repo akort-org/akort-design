@@ -6,8 +6,8 @@ use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
 };
 use super::effects::{CanvasScale, tent_reach_px};
+use super::exact::FigmaRounding;
 use super::exact::lattice::{LatticeShadow, Silhouette};
-use super::exact::store;
 use super::transforms::transform2d_to_affine;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{ColorRgba, Transform2D};
@@ -66,6 +66,7 @@ pub(super) fn raster_shadow(
     dl: &DisplayList,
     caster: Caster,
     scale: CanvasScale,
+    rounding: FigmaRounding,
 ) -> DesignResult<Option<RasterShadow>> {
     if !has_lattice(caster.source, caster.radius, caster.spread) {
         return Ok(None);
@@ -118,7 +119,7 @@ pub(super) fn raster_shadow(
     };
     let ColorRgba { r, g, b, a } = caster.color;
     let [r, g, b, a] = [r, g, b, a].map(|v| v.clamp(0.0, 1.0));
-    let color = [r * a, g * a, b * a, a].map(store);
+    let color = [r * a, g * a, b * a, a];
     let radius = f64::from(caster.radius) * f64::from(scale.eff_scale);
     let silhouette = silhouette.unwrap_or_else(|| Silhouette::outline(&[], false));
     let [x0, y0, x1, y1] = outlines.bounds;
@@ -128,7 +129,7 @@ pub(super) fn raster_shadow(
     } else {
         [0.0; 4]
     };
-    let lattice = LatticeShadow::new(silhouette, color, radius);
+    let lattice = LatticeShadow::new(silhouette, color, radius, rounding);
     Ok(Some(RasterShadow { lattice, reach }))
 }
 

@@ -122,9 +122,9 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
         },
     };
     let [r, g, b, a] = INK;
-    let color = [r * a, g * a, b * a, a].map(store);
+    let color = [r * a, g * a, b * a, a];
     let radius = f64::from(case.radius) * 2.0;
-    let shadow = LatticeShadow::new(silhouette, color, radius);
+    let shadow = LatticeShadow::new(silhouette, color, radius, VIEW.rounding);
     let size = VIEW.size.map(|side| side as i32 * 2);
     let tables = shadow.tables(0..size[0], 0..size[1]);
     let noise = NoiseTile::get().unwrap();

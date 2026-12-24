@@ -109,6 +109,18 @@ pub fn pass_store(texels: [u8; 4], mode: FigmaRounding) -> u8 {
     pass_store_table(mode)[sum]
 }
 
+/// S3 for a mean from 0 to 1 that is no sum of bytes.
+pub(super) fn store_mean(mean: f64, mode: FigmaRounding) -> u8 {
+    // Fine enough that a mean keeps its place among the halves, and small enough for `nearest_half_float`.
+    const PARTS: u64 = 1 << 30;
+    let mean = Ratio {
+        numerator: (mean.clamp(0.0, 1.0) * PARTS as f64).round() as u64 + (PARTS >> 17),
+        denominator: PARTS,
+    };
+    let mean = lin(mean, mode);
+    store_level((mean.numerator * u64::from(STORE_LEVELS) / mean.denominator) as u32)
+}
+
 /// S4: one pass blended onto the accumulated byte.
 pub fn blend_pass(pass: u8, accumulated: u8, weight: u8) -> u8 {
     let weight = u32::from(weight);

@@ -38,7 +38,7 @@ impl CpuTinySkiaBackend<'_> {
         let (width, height) = (target.width(), target.height());
         let frame = CanvasFrame::new(view, dl.crop_bounds);
         let scale = frame.scale(view, self.eff_scale);
-        let Some(found) = raster_shadow(dl, caster, scale)? else {
+        let Some(found) = raster_shadow(dl, caster, scale, self.rounding)? else {
             return Ok(false);
         };
         let [x0, y0, x1, y1] = found.reach;

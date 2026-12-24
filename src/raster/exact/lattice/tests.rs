@@ -1,4 +1,6 @@
 use super::*;
+
+const MODE: FigmaRounding = FigmaRounding::Plugin;
 use crate::ir::BooleanOp;
 
 /// Box `[x0, y0, x1, y1]` with round corners, in canvas texels.
@@ -31,14 +33,14 @@ fn alpha(shadow: &LatticeShadow, [x, y]: [i32; 2]) -> [f32; PASS_COUNT] {
 /// `vectors.txt` of the measured rule: two texels per card and their level in each pass.
 #[test]
 fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
-    type Card = ([f64; 4], f64, f64, u8);
-    let blur_54: Card = ([16.0, 200.0, 2608.0, 1040.0], 28.0, 108.0, 255);
-    let blur_16: Card = ([864.0, 490.0, 1184.0, 682.0], 28.0, 32.0, 255);
-    let blur_6: Card = ([276.0, 706.0, 980.0, 1086.0], 4.0, 12.0, 76);
-    let blur_2: Card = ([128.0, 128.0, 448.0, 448.0], 28.0, 4.0, 255);
-    let blur_2_double: Card = ([1280.5, 256.5, 1920.5, 896.5], 56.0, 8.0, 255);
-    let blur_3: Card = ([128.0, 1152.0, 448.0, 1472.0], 28.0, 6.0, 255);
-    let blur_48: Card = ([2328.0, 1304.0, 2792.0, 1768.0], 28.0, 96.0, 255);
+    type Card = ([f64; 4], f64, f64, f32);
+    let blur_54: Card = ([16.0, 200.0, 2608.0, 1040.0], 28.0, 108.0, 255.0);
+    let blur_16: Card = ([864.0, 490.0, 1184.0, 682.0], 28.0, 32.0, 255.0);
+    let blur_6: Card = ([276.0, 706.0, 980.0, 1086.0], 4.0, 12.0, 76.5);
+    let blur_2: Card = ([128.0, 128.0, 448.0, 448.0], 28.0, 4.0, 255.0);
+    let blur_2_double: Card = ([1280.5, 256.5, 1920.5, 896.5], 56.0, 8.0, 255.0);
+    let blur_3: Card = ([128.0, 1152.0, 448.0, 1472.0], 28.0, 6.0, 255.0);
+    let blur_48: Card = ([2328.0, 1304.0, 2792.0, 1768.0], 28.0, 96.0, 255.0);
     let two = |a: f32, b: f32| [a, b, a, b];
     let cases = [
         (blur_54, [600, 130], [15.726_562; 4]),
@@ -72,7 +74,12 @@ fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
         ),
     ];
     for ((rect, corner, radius, level), at, expected) in cases {
-        let shadow = LatticeShadow::new(card(rect, corner), [0, 0, 0, level], radius);
+        let shadow = LatticeShadow::new(
+            card(rect, corner),
+            [0.0, 0.0, 0.0, level / 255.0],
+            radius,
+            MODE,
+        );
         let found = alpha(&shadow, at);
         let near = found
             .iter()
@@ -103,7 +110,7 @@ fn lattices_have_the_measured_sizes() {
 
 #[test]
 fn halves_lean_only_where_the_jitter_is_a_tie_in_a_full_picture() {
-    let (even, left, right) = ([500, 500], [501, 499], [499, 501]);
+    let (even, left, right) = ([256, 256], [258, 254], [254, 258]);
     for (radius, expected) in [
         (8.0, [right, left, right, left]),
         (48.0, [right, left, right, left]),
@@ -122,8 +129,13 @@ fn halves_lean_only_where_the_jitter_is_a_tie_in_a_full_picture() {
 
 #[test]
 fn any_part_of_the_canvas_reads_the_same_values() {
-    let color = [5, 9, 5, 40];
-    let shadow = LatticeShadow::new(card([484.0, 336.0, 1668.0, 1040.0], 56.0), color, 24.0);
+    let color = [5.0, 9.0, 5.0, 40.0].map(|v: f32| v / 255.0);
+    let shadow = LatticeShadow::new(
+        card([484.0, 336.0, 1668.0, 1040.0], 56.0),
+        color,
+        24.0,
+        MODE,
+    );
     let whole = shadow.tables(300..1100, 100..1200);
     assert_eq!(whole.planes, [0, 1, 0, 2]);
     let part = shadow.tables(500..530, 300..600);
@@ -141,8 +153,13 @@ fn any_part_of_the_canvas_reads_the_same_values() {
 
 #[test]
 fn deep_inside_a_shape_the_shadow_has_its_own_colour() {
-    let color = [255, 128, 0, 255];
-    let shadow = LatticeShadow::new(card([0.0, 0.0, 900.0, 900.0], 8.0), color, 24.0);
+    let color = [255, 128, 0, 255_u8];
+    let shadow = LatticeShadow::new(
+        card([0.0, 0.0, 900.0, 900.0], 8.0),
+        color.map(|v| f32::from(v) / 255.0),
+        24.0,
+        MODE,
+    );
     let tables = shadow.tables(400..401, 500..501);
     let shown = tables.evaluate(0, 0, 2).map(|v| (v * 255.0).round() as u8);
     assert_eq!(shown, color);
@@ -193,11 +210,15 @@ fn equal_columns_blur_like_all_of_them() {
     let value = |at: usize| ((at / width) * 37 + (at % width) / 13 * 91) as u8;
     let values: Vec<u8> = (0..rows * width).map(value).collect();
     assert_eq!(
-        tent.blur_down(&values, width),
-        tent.blur_columns(&values, width)
+        tent.blur_down(&values, width, 1.0),
+        tent.blur_columns(&values, width, 1.0)
     );
     let flat = vec![13; rows * width];
-    assert!(tent.blur_columns(&flat, width).iter().all(|v| *v == 13));
+    assert!(
+        tent.blur_columns(&flat, width, 1.0)
+            .iter()
+            .all(|v| *v == 13)
+    );
 }
 
 fn square(corner: f64, side: f64) -> Silhouette {
@@ -273,9 +294,14 @@ fn a_position_finds_its_cell_in_the_picture_of_a_tile() {
 
 #[test]
 fn the_estimate_covers_the_tables_and_not_much_more() {
-    let color = [5, 9, 5, 40];
+    let color = [5.0, 9.0, 5.0, 40.0].map(|v: f32| v / 255.0);
     for radius in [8.0, 32.0, 432.0] {
-        let shadow = LatticeShadow::new(card([84.0, 36.0, 1668.0, 1040.0], 56.0), color, radius);
+        let shadow = LatticeShadow::new(
+            card([84.0, 36.0, 1668.0, 1040.0], 56.0),
+            color,
+            radius,
+            MODE,
+        );
         for (columns, rows) in [
             (0..1400, 0..1000),
             (511..513, 1023..1025),

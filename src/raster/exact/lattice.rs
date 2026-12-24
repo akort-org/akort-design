@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use super::store::{STORE_LEVELS, store_level};
+use super::FigmaRounding;
+use super::resolve::store_mean;
+use super::store::{STORE_LEVELS, store, store_level};
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use silhouette::RowScan;
 
@@ -21,8 +23,8 @@ const UNREDUCED_RADIUS: i64 = 4;
 const RADIUS_PARTS: i64 = 16;
 /// Texture units interpolate in these parts, so two shares and a byte fit 24 bits and are not rounded.
 pub const SHARE_ONE: u32 = 1 << 8;
-/// Parts of a cell in which its halves lean; any lean of this order gives the same bytes.
-const LEAN_ONE: u64 = 1000;
+/// Parts of a cell in which its halves lean, by one part of a tap.
+const LEAN_ONE: u32 = 2 * TAP_PARTS as u32;
 /// The plane of a channel that is 0 everywhere.
 pub const NO_PLANE: u32 = u32::MAX;
 
@@ -92,7 +94,7 @@ impl Lattice {
     /// Weights of the first and the second texel of a cell along an axis, out of [`LEAN_ONE`].
     ///
     /// Where the jitter ends halfway between two places of a tap, the mean of a cell leans to one side, which decides the ties.
-    fn halves(self, sixteenths: u8) -> [u64; 2] {
+    fn halves(self, sixteenths: u8) -> [u32; 2] {
         let jitter = (i64::from(sixteenths) - 8) * self.inside;
         let is_tie = self.is_full && self.per_cell == 2 && jitter.rem_euclid(32) == 16;
         if !is_tie {
@@ -100,9 +102,9 @@ impl Lattice {
         }
         // The jitter goes to the even place, and the tap with it.
         if jitter.div_euclid(32) % 2 == 0 {
-            [LEAN_ONE / 2 + 1, LEAN_ONE / 2 - 1]
+            [LEAN_ONE / 2 + 2, LEAN_ONE / 2 - 2]
         } else {
-            [LEAN_ONE / 2 - 1, LEAN_ONE / 2 + 1]
+            [LEAN_ONE / 2 - 2, LEAN_ONE / 2 + 2]
         }
     }
 
@@ -179,7 +181,7 @@ impl Tent {
     }
 
     /// Blurs the columns of `values` and stores them; loses as many rows at the top and at the bottom as the tent reaches.
-    fn blur_down(&self, values: &[u8], width: usize) -> Vec<u8> {
+    fn blur_down(&self, values: &[u8], width: usize, gain: f64) -> Vec<u8> {
         // Straight edges give long runs of equal columns.
         let mut is_new = vec![0_u8; width];
         for row in values.chunks_exact(width) {
@@ -191,13 +193,13 @@ impl Tent {
             .filter(|at| *at == 0 || is_new[*at] != 0)
             .collect();
         if 2 * starts.len() > width {
-            return self.blur_columns(values, width);
+            return self.blur_columns(values, width, gain);
         }
         let rows = values.chunks_exact(width);
         let few: Vec<u8> = rows
             .flat_map(|row| starts.iter().map(|at| row[*at]))
             .collect();
-        let blurred = self.blur_columns(&few, starts.len());
+        let blurred = self.blur_columns(&few, starts.len(), gain);
         let mut out = vec![0; blurred.len() / starts.len() * width];
         let ends = starts.iter().skip(1).chain([&width]);
         let runs: Vec<_> = starts
@@ -216,13 +218,13 @@ impl Tent {
         out
     }
 
-    fn blur_columns(&self, values: &[u8], width: usize) -> Vec<u8> {
+    fn blur_columns(&self, values: &[u8], width: usize, gain: f64) -> Vec<u8> {
         let reach = self.reach();
         let rows = values.len() / width;
         let row = |at: usize| &values[at * width..(at + 1) * width];
         // Less than the smallest step of a sum and more than its rounding, so that whole levels stay whole.
         let slack = 1.0 + f64::EPSILON * 8.0;
-        let to_level = f64::from(STORE_LEVELS) / (255.0 * self.sum) * slack;
+        let to_level = f64::from(STORE_LEVELS) / (255.0 * self.sum) * slack * gain;
         let mut out = Vec::with_capacity(rows.saturating_sub(2 * reach) * width);
         let mut sums = vec![0.0_f64; width];
         for middle in reach..rows.saturating_sub(reach) {
@@ -257,19 +259,21 @@ fn transposed(values: &[u8], width: usize) -> Vec<u8> {
     out
 }
 
-/// One channel of the cells of a pass, `width` to a row, blurred across and then down with a store after each; loses the cells that the tent reaches.
-pub fn blurred(values: &[u8], width: usize, tent: &Tent) -> Vec<u8> {
+/// One channel of the cells of a pass, `width` to a row, blurred across and then down with a store after each; loses the cells that the tent reaches; `gain` scales the values and is not rounded before the first store.
+pub fn blurred(values: &[u8], width: usize, tent: &Tent, gain: f64) -> Vec<u8> {
     let height = values.len() / width;
-    let half = tent.blur_down(&transposed(values, width), height);
-    tent.blur_down(&transposed(&half, height), half.len() / height)
+    let half = tent.blur_down(&transposed(values, width), height, gain);
+    tent.blur_down(&transposed(&half, height), half.len() / height, 1.0)
 }
 
 /// A drop shadow drawn this way.
 #[derive(Debug, Clone)]
 pub struct LatticeShadow {
     silhouette: Silhouette,
-    /// Stored premultiplied colour.
-    color: [u8; 4],
+    /// Premultiplied and not stored.
+    color: [f32; 4],
+    /// Of the export, as the mean of a cell is stored like the pixels of a pass.
+    rounding: FigmaRounding,
     lattice: Lattice,
     tent: Tent,
 }
@@ -352,22 +356,28 @@ struct BlurredTile {
 }
 
 impl LatticeShadow {
-    /// `radius` in canvas texels.
-    pub fn new(silhouette: Silhouette, color: [u8; 4], radius: f64) -> Self {
+    /// `color` is premultiplied, `radius` in canvas texels.
+    pub fn new(
+        silhouette: Silhouette,
+        color: [f32; 4],
+        radius: f64,
+        rounding: FigmaRounding,
+    ) -> Self {
         let lattice = Lattice::new(radius);
         Self {
             silhouette,
-            color,
+            color: color.map(|channel| channel.clamp(0.0, 1.0)),
+            rounding,
             lattice,
             tent: lattice.tent(),
         }
     }
 
-    /// The bytes that need a plane of their own.
-    fn inks(&self) -> Vec<u8> {
-        let mut inks: Vec<u8> = Vec::with_capacity(4);
+    /// The channels that need a plane of their own.
+    fn inks(&self) -> Vec<f32> {
+        let mut inks: Vec<f32> = Vec::with_capacity(4);
         for ink in self.color {
-            if ink > 0 && !inks.contains(&ink) {
+            if ink > 0.0 && !inks.contains(&ink) {
                 inks.push(ink);
             }
         }
@@ -397,7 +407,7 @@ impl LatticeShadow {
         let down = TilePart::all(rows, self.lattice);
         let width = |parts: &[TilePart]| parts.iter().map(TilePart::len).sum::<usize>();
         let (stride, height, inks) = (width(&across), width(&down), self.inks());
-        let plane = |ink: &u8| inks.iter().position(|known| known == ink);
+        let plane = |ink: &f32| inks.iter().position(|known| known == ink);
         let mut tables = LatticeTables {
             stride: stride as u32,
             height: height as u32,
@@ -415,7 +425,7 @@ impl LatticeShadow {
                 .collect(),
         };
         for pass in 0..PASS_COUNT {
-            let sums = self.sample_sums(pass);
+            let shares = self.sample_shares(pass);
             // Straight edges give the same tile many times over.
             let mut above: Vec<Option<BlurredTile>> = vec![None; across.len()];
             let mut upper: Option<&TilePart> = None;
@@ -433,7 +443,7 @@ impl LatticeShadow {
                         (true, Some(known)) => Some(known.clone()),
                         (true, None) => {
                             let planes =
-                                planes_of(&covered, &inks, [x.len(), y.len()], &self.tent, sums);
+                                self.planes_of(&covered, &inks, [x.len(), y.len()], &shares);
                             Some(BlurredTile { covered, planes })
                         }
                     };
@@ -505,12 +515,13 @@ impl LatticeShadow {
         covered
     }
 
-    /// What a cell of ink 255 keeps for each set of covered samples, out of the square of [`LEAN_ONE`].
-    fn sample_sums(&self, pass: usize) -> [u64; 16] {
+    /// The part of the ink that a cell gets from each set of covered samples.
+    fn sample_shares(&self, pass: usize) -> [f64; 16] {
         let [across, down] = SAMPLE_OFFSETS_SIXTEENTHS[pass].map(|at| self.lattice.halves(at));
         std::array::from_fn(|covered| {
             let samples = (0..4).filter(|sample| covered >> sample & 1 == 1);
-            samples.map(|at| across[at % 2] * down[at / 2]).sum()
+            let sum: u32 = samples.map(|at| across[at % 2] * down[at / 2]).sum();
+            f64::from(sum) / f64::from(LEAN_ONE * LEAN_ONE)
         })
     }
 }
@@ -518,31 +529,49 @@ impl LatticeShadow {
 const ALL_SAMPLES: u8 = 0b1111;
 const RIGHT_SAMPLES: u8 = 0b1010;
 
-fn planes_of(
-    covered: &[u8],
-    inks: &[u8],
-    [columns, rows]: [usize; 2],
-    tent: &Tent,
-    sums: [u64; 16],
-) -> Vec<Vec<u8>> {
-    let width = columns + 2 * tent.reach();
-    let plane = |ink: &u8| {
-        let stored = sums.map(|sum| {
-            let level = u64::from(*ink) * sum * u64::from(STORE_LEVELS);
-            store_level((level / (255 * LEAN_ONE * LEAN_ONE)) as u32)
-        });
+impl LatticeShadow {
+    fn planes_of(
+        &self,
+        covered: &[u8],
+        inks: &[f32],
+        [columns, rows]: [usize; 2],
+        shares: &[f64; 16],
+    ) -> Vec<Vec<u8>> {
+        let width = columns + 2 * self.tent.reach();
         let first = covered.first().copied().unwrap_or(0);
-        // A blur keeps one value.
-        if covered.iter().all(|part| *part == first) {
-            return vec![stored[usize::from(first)]; columns * rows];
-        }
-        let hard: Vec<u8> = covered
-            .iter()
-            .map(|part| stored[usize::from(*part)])
-            .collect();
-        blurred(&hard, width, tent)
-    };
-    inks.iter().map(plane).collect()
+        let is_flat = covered.iter().all(|part| *part == first);
+        let plane = |ink: &f32| {
+            let ink = f64::from(*ink);
+            // Without a reduction the blur reads the silhouette, whose ink is not stored.
+            let (values, gain) = if self.lattice.per_cell == 1 {
+                (
+                    std::array::from_fn(|part| if part > 0 { 255 } else { 0 }),
+                    ink,
+                )
+            } else {
+                (
+                    shares.map(|share| store_mean(ink * share, self.rounding)),
+                    1.0,
+                )
+            };
+            let value = values[usize::from(first)];
+            if is_flat {
+                // A blur keeps one value.
+                let kept = if gain < 1.0 && value > 0 {
+                    store(gain as f32)
+                } else {
+                    value
+                };
+                return vec![kept; columns * rows];
+            }
+            let hard: Vec<u8> = covered
+                .iter()
+                .map(|part| values[usize::from(*part)])
+                .collect();
+            blurred(&hard, width, &self.tent, gain)
+        };
+        inks.iter().map(plane).collect()
+    }
 }
 
 impl LatticeTables {

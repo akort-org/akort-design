@@ -125,8 +125,8 @@ pub(super) fn closed_form_rect(
         let is_drop = shadow.side == ShadowSide::Drop;
         let has_stroke = visible_strokes(node).next().is_some();
         let is_closed = match content {
-            // Not exact under a stroke, which Figma casts with the frame on the raster path, but closer than ours.
-            Content::NoneShown => true,
+            // Open: no golden shows an inner shadow under the stroke of such a frame.
+            Content::NoneShown => !(has_stroke && is_drop),
             // Open: gaps between a quarter of the radius, which is raster, and all of it.
             Content::WithinOutline(gap) if is_drop => !has_stroke && gap + GAP_SLACK >= radius,
             Content::WithinOutline(_) => !has_stroke && radius == 0.0,

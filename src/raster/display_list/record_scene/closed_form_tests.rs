@@ -270,7 +270,10 @@ fn translucent_and_gradient_fills_and_childless_frames_take_it() {
     hidden.visible = false;
     assert_closed(vec![frame.clone(), hidden.clone()], 0.0, 8.0);
     frame.strokes = vec![stroke(StrokeAlign::Inside)];
-    assert_closed(vec![frame, hidden], 0.0, 8.0);
+    let [drop, _] = forms(&record(vec![frame, hidden]))[..] else {
+        panic!("expected two shadows");
+    };
+    assert_eq!(drop, None, "the stroke casts it too");
 }
 
 /// Whether the drop shadow of a 40 by 30 frame with this child takes the closed form.

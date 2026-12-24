@@ -200,7 +200,10 @@ fn turned_shadow(
 ///
 /// The backdrop of a turned one is cut to the turned box, and Figma draws it through a layer.
 pub(super) fn is_upright_glass(ts: Transform2D) -> bool {
-    (ts.m01 == 0.0 && ts.m10 == 0.0) || (ts.m00 == 0.0 && ts.m11 == 0.0)
+    let [a, b, c, d] = [ts.m00, ts.m01, ts.m10, ts.m11].map(|v| f64::from(v.abs()));
+    // Turns by whole quarters are stored with the rounding of sine and cosine.
+    let slack = TURN_SLACK * (a + b + c + d);
+    b.max(c) <= slack || a.max(d) <= slack
 }
 
 /// The error says why this shadow has no closed form, so that its path is drawn instead.

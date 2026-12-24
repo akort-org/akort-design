@@ -490,3 +490,22 @@ fn a_glass_needs_a_fill_and_says_how_it_is_drawn() {
     frame.corner_radii = crate::ir::CornerRadii::uniform(4.0);
     assert_eq!(specs(vec![frame, glass], "root"), [(true, true)]);
 }
+
+#[test]
+fn a_glass_turned_by_half_is_as_upright_as_figma_stores_it() {
+    let straight = |degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let turned = Transform2D {
+            m00: cos,
+            m01: -sin,
+            m10: sin,
+            m11: cos,
+            ..Transform2D::identity()
+        };
+        crate::raster::effects::is_upright_glass(turned)
+    };
+    for degrees in [0.0, 90.0, 180.0, 270.0] {
+        assert!(straight(degrees), "{degrees}");
+    }
+    assert!(!straight(0.1) && !straight(45.0));
+}

@@ -62,10 +62,30 @@ fn cell_at(at: vec2<i32>, s: u32) -> vec4<f32> {
     return textureLoad(source, at, s);
 }
 
-fn tent(middle: vec2<i32>, along: vec2<i32>, s: u32) -> vec4<f32> {
+// A cell of the pass before in an opaque canvas; its alpha is what its colour weighs.
+fn weighed_at(at: vec2<i32>, s: u32) -> vec4<f32> {
+    let cell = cell_at(at, s);
+    if b.is_opaque == 0u {
+        return cell;
+    }
+    return vec4<f32>(unfused3(cell.rgb * cell.a), cell.a);
+}
+
+fn tent_across(middle: vec2<i32>, s: u32) -> vec4<f32> {
     var sum = unfused(cell_at(middle, s) * shares[0]);
     for (var away = 1; away <= i32(b.reach); away++) {
-        let pair = cell_at(middle - along * away, s) + cell_at(middle + along * away, s);
+        let along = vec2<i32>(away, 0);
+        let pair = cell_at(middle - along, s) + cell_at(middle + along, s);
+        sum += unfused(pair * shares[away]);
+    }
+    return sum;
+}
+
+fn tent_down(middle: vec2<i32>, s: u32) -> vec4<f32> {
+    var sum = unfused(weighed_at(middle, s) * shares[0]);
+    for (var away = 1; away <= i32(b.reach); away++) {
+        let along = vec2<i32>(0, away);
+        let pair = weighed_at(middle - along, s) + weighed_at(middle + along, s);
         sum += unfused(pair * shares[away]);
     }
     return sum;
@@ -75,8 +95,7 @@ fn tent(middle: vec2<i32>, along: vec2<i32>, s: u32) -> vec4<f32> {
 const LEVEL_SLACK: f32 = 1.000002;
 
 // Each pass divides by what it weighs and then stores, so that a flat colour stays the same up to the edge of a glass.
-fn divided(sum: vec4<f32>, table_weight: f32) -> vec4<f32> {
-    let weight = select(table_weight, sum.a, b.is_opaque != 0u);
+fn divided(sum: vec4<f32>, weight: f32) -> vec4<f32> {
     if weight <= 0.0 {
         return vec4<f32>(0.0);
     }
@@ -95,7 +114,12 @@ fn fs_across(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let cell = vec2<u32>(pos.xy);
-    return divided(tent(vec2<i32>(cell), vec2<i32>(1, 0), s), weights[cell.x][s]);
+    let sum = tent_across(vec2<i32>(cell), s);
+    if b.is_opaque == 0u {
+        return divided(sum, weights[cell.x][s]);
+    }
+    let kept = target_color(store(vec4<f32>(sum.a * LEVEL_SLACK)));
+    return vec4<f32>(divided(sum, sum.a).rgb, kept.a);
 }
 
 @fragment
@@ -104,7 +128,8 @@ fn fs_down(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let cell = vec2<u32>(pos.xy);
-    return divided(tent(vec2<i32>(cell), vec2<i32>(0, 1), s), weights[b.cells.x + cell.y][s]);
+    let sum = tent_down(vec2<i32>(cell), s);
+    return divided(sum, select(weights[b.cells.x + cell.y][s], sum.a, b.is_opaque != 0u));
 }
 
 struct GlassUniform {

@@ -78,24 +78,16 @@ impl Lattice {
         Self::reduced_by(radius, if is_small { 1 } else { 2 })
     }
 
-    /// Of a background blur: Figma reduces the picture only for a rectangle that it draws straight onto the canvas, not through a layer or a mask.
+    /// Of a background blur: Figma draws what lies behind a rectangle into the reduced picture itself, if the rectangle goes straight onto the canvas.
     ///
-    /// It draws the canvas into the reduced picture itself, but the content of a round clip into one that is still to be reduced.
+    /// The content of a round clip, and all that lies behind a glass that goes through a layer or a mask, is drawn into a picture that is still to be reduced.
     pub fn of_glass(radius: f64, is_straight: bool, is_in_round_clip: bool) -> Self {
-        let mut lattice = if is_straight {
-            Self::new(radius)
+        let lattice = Self::new(radius);
+        if is_straight && !is_in_round_clip {
+            lattice.straight()
         } else {
-            Self::reduced_by(radius, 1)
-        };
-        if !is_in_round_clip {
-            lattice.per_cell = 1;
+            lattice
         }
-        lattice
-    }
-
-    /// Whether the content of a round clip is reduced before the blur, two texels along each side of a cell.
-    pub fn reduces_round_clips(self) -> bool {
-        self.per_cell == 2
     }
 
     /// The same cells for a picture with one texel for each.

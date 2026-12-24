@@ -31,6 +31,7 @@ impl PicturePipelines {
         let types = [
             uniform_type(UNIFORM_BYTES, false),
             texture_type(float, true),
+            texture_type(float, true),
         ];
         let layout = bind_group_layout(device, "picture", &types);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -93,12 +94,13 @@ impl SceneView {
 
 /// Calls `draw` with an empty frame over every picture of `axes` and returns the cells that these make, each sample those of one pass.
 ///
-/// Only cells whose sample lies between the edges of `kept` on the canvas are written, if there are any. `draw` finds the scene where the session says it is, and must close all that it opens. The frame holds the texels that the cells read, or all of the picture if `is_whole`, because something that is drawn reads others.
+/// Only cells whose sample lies between the edges of `kept` on the canvas are written, if there are any. `below` are cells of the same lattice that all is laid over. `draw` finds the scene where the session says it is, and must close all that it opens. The frame holds the texels that the cells read, or all of the picture if `is_whole`, because something that is drawn reads others.
 pub(super) fn draw_pictures<'a>(
     session: &mut GpuReplaySession<'a>,
     axes: &[PictureAxis; 2],
     is_whole: bool,
     kept: Option<[[f64; 2]; 2]>,
+    below: Option<&PooledTexture>,
     mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
 ) -> DesignResult<PooledTexture> {
     let cells = session.acquire_frame_color(axes.each_ref().map(|axis| axis.cells))?;
@@ -133,7 +135,7 @@ pub(super) fn draw_pictures<'a>(
                     [0, 1]
                         .map(|axis: usize| axes[axis].cells_between(part[axis], pass, edges[axis]))
                 });
-                reduce(session, axes, (part, kept), pass, picture, &cells)?;
+                reduce(session, axes, (part, kept), pass, (picture, below), &cells)?;
             }
         }
         Ok(())
@@ -149,7 +151,7 @@ fn reduce(
     axes: &[PictureAxis; 2],
     (part, kept): ([&PicturePart; 2], Option<[Range<i32>; 2]>),
     pass: usize,
-    (picture, corner): (&wgpu::TextureView, [i32; 2]),
+    ((picture, corner), below): ((&wgpu::TextureView, [i32; 2]), Option<&PooledTexture>),
     cells: &PooledTexture,
 ) -> DesignResult<()> {
     let per_cell = axes[0].per_cell();
@@ -166,10 +168,17 @@ fn reduce(
         }
         let [across, down] = axes.each_ref().map(|axis| axis.halves(pass));
         out.write_vec4_u32([across[0], across[1], down[0], down[1]])?;
-        out.write_vec4_u32([per_cell, pass as u32, u32::from(is_export), 0])
+        out.write_vec4_u32([
+            per_cell,
+            pass as u32,
+            u32::from(is_export),
+            u32::from(below.is_some()),
+        ])
     })?;
     let pipes = &session.pipes.picture;
-    let inputs = bind_group(session, &pipes.layout, &[uniform.binding(), View(picture)]);
+    let below = below.map_or_else(|| session.pipes.dummies.dummy_msaa_4x_rgba.clone(), view_of);
+    let inputs = [uniform.binding(), View(picture), View(&below)];
+    let inputs = bind_group(session, &pipes.layout, &inputs);
     let first = part.map(|part| (part.texels.start / per_cell as i32 + part.offset) as u32);
     let target = view_of(cells);
     let ops = wgpu::Operations {
@@ -230,7 +239,7 @@ pub fn draw_blurred_layer<'a>(
             on_root(seen.min[axis])..on_root(seen.max[axis]),
         )
     });
-    let cells = draw_pictures(session, &axes, reads_canvas, None, draw)?;
+    let cells = draw_pictures(session, &axes, reads_canvas, None, None, draw)?;
     let cells = blur_picture(session, lattice, cells, false)?;
     show_layer(session, seen, &axes, &cells)
 }

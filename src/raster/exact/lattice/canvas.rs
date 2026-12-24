@@ -204,10 +204,15 @@ impl BlurredCanvas {
                     } else {
                         255.0 * weights[pass]
                     };
-                    half.extend(divided(sums, weight));
+                    let [r, g, b, mut a] = divided(sums, weight);
+                    if is_opaque {
+                        // The other pass weighs the colour by the alpha that is kept.
+                        a = divided(&[sums[3]; 4], 255.0)[3];
+                    }
+                    half.extend([r, g, b, a]);
                 }
             }
-            let rows: Vec<&[u8]> = half.chunks_exact(4 * stride).collect();
+            let rows: Vec<&[Pixel]> = half.as_chunks::<4>().0.chunks_exact(stride).collect();
             for (y, weights) in down.weights.iter().enumerate() {
                 if weights[pass] <= 0.0 {
                     continue;
@@ -217,7 +222,9 @@ impl BlurredCanvas {
                     let below = (away > 0).then_some(y + away);
                     for at in [y.checked_sub(away), below].into_iter().flatten() {
                         if let Some(row) = rows.get(at) {
-                            add_bytes(&mut sums, row, *share);
+                            for (sums, cell) in sums.as_chunks_mut::<4>().0.iter_mut().zip(*row) {
+                                add(sums, &weighed(*cell, is_opaque), *share);
+                            }
                         }
                     }
                 }
@@ -299,10 +306,11 @@ fn add(sums: &mut [f64], values: &[f64], share: f64) {
     }
 }
 
-fn add_bytes(sums: &mut [f64], values: &[u8], share: f64) {
-    for (sum, value) in sums.iter_mut().zip(values) {
-        *sum += f64::from(*value) * share;
-    }
+/// A cell of the first pass; in an opaque canvas its alpha is what its colour weighs.
+fn weighed(cell: Pixel, is_opaque: bool) -> [f64; 4] {
+    let [r, g, b, a] = cell.map(f64::from);
+    let weight = if is_opaque { a / 255.0 } else { 1.0 };
+    [r * weight, g * weight, b * weight, a]
 }
 
 #[cfg(test)]
@@ -355,15 +363,33 @@ mod tests {
     }
 
     #[test]
-    fn only_a_glass_drawn_straight_reads_the_canvas_in_reduced_cells() {
-        let [straight, clipped, layered] =
-            [(true, false), (true, true), (false, false)].map(|(a, b)| axis(a, b).1);
-        // Cells are a little wider than two texels, or than one.
-        assert!(straight.samples.len() < 130 && layered.samples.len() > 200);
-        let has_two = |axis: &CanvasAxis| {
+    fn a_first_pass_keeps_what_its_cells_weigh_for_the_second() {
+        let (lattice, axis) = axis(true, false);
+        // Rows of the left half are dark, those of the right half are light and hidden for the most part.
+        let texel = |x: i32, y: i32| match (x < 200, y % 64 < 16) {
+            (_, true) => [0, 0, 0, 255],
+            (true, false) => [200, 200, 200, 255],
+            (false, false) => [0; 4],
+        };
+        let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, texel);
+        let [left, right] = [40, 180].map(|x| {
+            let rows =
+                (60..140).map(|y| blurred.row(&axis.steps[y]).evaluate(&axis.steps[x], 0)[0]);
+            rows.sum::<f32>() / 80.0
+        });
+        // Without the weights each row would count the same, and what little is left on the right with it.
+        assert!(left > 0.5 && right < 0.1, "{left} {right}");
+    }
+
+    #[test]
+    fn only_a_glass_drawn_straight_has_one_sample_for_a_cell() {
+        let all = [(true, false), (true, true), (false, false)].map(|(a, b)| axis(a, b).1);
+        let has_two = all.each_ref().map(|axis| {
+            // Cells are a little wider than two texels.
+            assert!(axis.samples.len() < 135);
             let mut samples = axis.samples.iter().flatten();
             samples.any(|[a, b]| a.is_some() && b.is_some() && a != b)
-        };
-        assert!(has_two(&clipped) && !has_two(&straight) && !has_two(&layered));
+        });
+        assert_eq!(has_two, [false, true, true]);
     }
 }

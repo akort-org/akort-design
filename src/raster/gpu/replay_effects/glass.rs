@@ -171,10 +171,12 @@ pub fn apply_background_blur(
 
     let origin = session.current_frame()?.origin;
     let radius = f64::from(spec.radius) * f64::from(session.eff_scale);
-    let lattice = Lattice::of_glass(radius, spec.is_rect && !in_layer, spec.is_in_round_clip);
-    if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, lattice, below, (glass, whole))?
-    {
-        let (axes, cells) = redrawn.blurred(session, lattice, seen)?;
+    let is_straight = spec.is_rect && !in_layer;
+    let lattice = Lattice::of_glass(radius, is_straight, spec.is_in_round_clip);
+    let ground = Lattice::of_glass(radius, is_straight, false);
+    let splits = ground != lattice;
+    if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, splits, below, (glass, whole))? {
+        let (axes, cells) = redrawn.blurred(session, [ground, lattice], seen)?;
         let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
         return show(session, &flat, seen, steps, (&cells, true), opacity);
     }

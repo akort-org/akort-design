@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, CompactWireStore, ComponentPropType, INTERNAL_COMPONENTS_PAGE_ID, NodeId,
-    NodeKind, NodeRecord, PageMeta, PreservedFigData, PropertyValue, SourceId, WireGuid,
-    WireNodeSlice,
+    NodeKind, NodeRecord, PageMeta, PreservedFigData, PropertyValue, SourceId, Transform2D,
+    WireGuid, WireNodeSlice,
 };
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::stream::WireStoreReader;
@@ -235,7 +235,7 @@ pub(super) fn export_root_subtrees(
             parent_guid,
             parent_node_id: None,
             parent_occ: None,
-            parent_world_origin: (0.0, 0.0),
+            parent_world: Transform2D::identity(),
             parent_resized: (false, false),
             sibling_idx: first_idx.saturating_add(idx),
             keep_raw_positions,

@@ -8,6 +8,7 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
+use crate::layout::{compose_transform2d, transform_point_2d};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 mod container_flow;
@@ -49,7 +50,7 @@ pub(super) struct ExportStackItem {
     pub(super) parent_guid: WireGuid,
     pub(super) parent_node_id: Option<NodeId>,
     pub(super) parent_occ: Option<OccurrenceId>,
-    pub(super) parent_world_origin: (f32, f32),
+    pub(super) parent_world: Transform2D,
     pub(super) parent_resized: (bool, bool),
     pub(super) sibling_idx: usize,
     pub(super) keep_raw_positions: bool,
@@ -125,21 +126,53 @@ fn tf_close(a: Transform2D, b: Transform2D) -> bool {
     .all(|d| d.abs() <= 1e-3)
 }
 
+/// Where the layout put `node` in its parent, whose space may be turned, scaled or mirrored in the world.
+fn local_position(node: &NodeRecord, cg: &CompiledGeometry, parent: Transform2D) -> (f32, f32) {
+    let (x, y) = (cg.layout.x, cg.layout.y);
+    let stated = (node.transform.m02, node.transform.m12);
+    let (stated_x, stated_y) = transform_point_2d(parent, stated.0, stated.1);
+    // World positions far from the origin have fewer bits than the stated one they came from.
+    let rounding = 4.0 * f32::EPSILON;
+    let is_same = |a: f32, b: f32, origin: f32, local: f32| {
+        (a - b).abs() <= rounding * a.abs().max(origin.abs()).max(local.abs())
+    };
+    if is_same(x, stated_x, parent.m02, stated.0) && is_same(y, stated_y, parent.m12, stated.1) {
+        return stated;
+    }
+    let (dx, dy) = (x - parent.m02, y - parent.m12);
+    if [parent.m00, parent.m01, parent.m10, parent.m11] == [1.0, 0.0, 0.0, 1.0] {
+        return (dx, dy);
+    }
+    let [a, b, c, d, dx, dy] =
+        [parent.m00, parent.m01, parent.m10, parent.m11, dx, dy].map(f64::from);
+    let det = a * d - b * c;
+    let local = ((d * dx - b * dy) / det, (a * dy - c * dx) / det);
+    if local.0.is_finite() && local.1.is_finite() {
+        (local.0 as f32, local.1 as f32)
+    } else {
+        // A parent that is flat in the world shows no position.
+        stated
+    }
+}
+
 fn push_children(
     stack: &mut Vec<ExportStackItem>,
     step: &NodeStep<'_>,
     resized: (bool, bool),
     ctx: &NodeExportCtx<'_>,
 ) {
-    let origin = step.compiled_geom.map_or_else(
-        || {
-            (
-                step.item.parent_world_origin.0 + step.node.transform.m02,
-                step.item.parent_world_origin.1 + step.node.transform.m12,
-            )
-        },
-        |cg| (cg.layout.x, cg.layout.y),
-    );
+    let (node, parent) = (step.node, step.item.parent_world);
+    let local = match step.compiled_geom {
+        Some(cg) => {
+            let (x, y) = local_position(node, cg, parent);
+            compose_export_transform(node, x, y, cg.layout.width, cg.layout.height)
+        }
+        None => {
+            let at = node.transform;
+            compose_export_transform(node, at.m02, at.m12, node.width, node.height)
+        }
+    };
+    let world = compose_transform2d(parent, local);
     let keep = ctx.preserved.zip(ctx.wire_reader).is_some_and(|(p, r)| {
         children_raw_positions_valid(
             ctx.schema,
@@ -156,7 +189,7 @@ fn push_children(
             parent_guid: step.guid,
             parent_node_id: Some(step.item.nid.clone()),
             parent_occ: Some(step.occ_id.clone()),
-            parent_world_origin: origin,
+            parent_world: world,
             parent_resized: resized,
             sibling_idx: cidx,
             keep_raw_positions: keep,
@@ -194,8 +227,8 @@ fn layout_matches_raw(
         if aw { rw } else { cg.layout.width },
         if ah { rh } else { cg.layout.height },
     );
-    let (ox, oy) = it.parent_world_origin;
-    let tf = compose_export_transform(n, cg.layout.x - ox, cg.layout.y - oy, cw, ch);
+    let (x, y) = local_position(n, cg, it.parent_world);
+    let tf = compose_export_transform(n, x, y, cw, ch);
     (aw || (cg.layout.width - rw).abs() <= 1e-3)
         && (ah || (cg.layout.height - rh).abs() <= 1e-3)
         && tf_close(tf, rtf)
@@ -646,14 +679,8 @@ fn export_one_node(
             || (is_modified && !(node.text.is_some() && text_shaping_unchanged))
             || saved_geom.is_none());
     let (out_w, out_h, out_tf) = if use_compiled && let Some(cg) = compiled_geom {
-        let (ox, oy) = item.parent_world_origin;
-        let tf = compose_export_transform(
-            node,
-            cg.layout.x - ox,
-            cg.layout.y - oy,
-            cg.layout.width,
-            cg.layout.height,
-        );
+        let (x, y) = local_position(node, cg, item.parent_world);
+        let tf = compose_export_transform(node, x, y, cg.layout.width, cg.layout.height);
         (cg.layout.width, cg.layout.height, tf)
     } else if (!is_modified || text_shaping_unchanged)
         && let Some(saved) = saved_geom

@@ -10,6 +10,7 @@ mod stored_layout;
 mod streaming_build;
 mod tx_commit;
 mod watch_matrix;
+mod wire_fidelity;
 
 use std::sync::Arc;
 

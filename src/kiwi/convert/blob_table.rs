@@ -16,6 +16,7 @@ use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
+use super::component_props::parse_wire_guid_str;
 pub(super) use super::derived_text::extract_derived_text_data;
 use super::derived_text::{ExtractedDerivedText, extract_derived_glyphs_and_truncation};
 use super::import_pass::ImportPurpose;
@@ -583,6 +584,16 @@ impl GuidAllocator {
     pub(super) fn reserve(&mut self, guid: WireGuid) {
         self.used.insert(guid);
     }
+
+    /// The GUID that `id` itself is, as the text of an import names it, else one made from `key`.
+    pub(super) fn alloc_named(&mut self, id: &str, key: &str) -> WireGuid {
+        let own = parse_wire_guid_str(id).filter(|guid| guid.to_string() == id);
+        match own {
+            Some(guid) if self.used.insert(guid) => guid,
+            _ => self.alloc_deterministic(key, 1),
+        }
+    }
+
     pub(super) fn alloc_deterministic(&mut self, key: &str, session_id: u32) -> WireGuid {
         let d = Sha256::digest(key.as_bytes());
         let mut local_id = (u32::from_le_bytes([d[0], d[1], d[2], d[3]]) & 0x7fff_ffff).max(1);

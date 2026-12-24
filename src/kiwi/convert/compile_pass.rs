@@ -5,8 +5,8 @@ use std::io::Write;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, CompactWireStore, DocumentColorProfile, ImportDiagnostics,
-    LayoutMode, NodeId, PageMeta, PreparedRenderData, PreservedFigData, Transform2D, VariableType,
-    WireByteRange, WireGuid,
+    LayoutMode, NodeId, PageMeta, PluginDataRecord, PreparedRenderData, PreservedFigData,
+    Transform2D, VariableType, WireByteRange, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, encode_field_with_budget,
@@ -37,10 +37,12 @@ use super::raw_match::{
 };
 use super::utf::{
     color_to_kiwi, emit_plugin_and_shared_data, fractional_position, guid_to_kiwi, matrix_to_kiwi,
+    plugin_data_from_nc, read_akort_plugin,
 };
 use super::variables::{InternalCanvasEmitCtx, emit_internal_canvas_resources};
 use super::wire_images::WireImages;
 use super::zip_pack::{CompiledFigStream, CompiledMessage, pack_fig_to_vec, pack_fig_to_writer};
+use super::{AKORT_PLUGIN_ID, AKORT_SEMANTIC_ID_KEY};
 
 type GridMaps = (
     BTreeMap<WireGuid, Vec<WireGuid>>,
@@ -244,21 +246,23 @@ impl<'a> WireCtx<'a> {
             .and_then(|p| p.node_unmodeled_fields.get(&g))
             .is_some_and(|m| !m.is_empty())
     }
+    fn plugins_of(&self, g: WireGuid) -> Vec<PluginDataRecord> {
+        let stored = self.preserved.and_then(|p| p.plugin_data.get(&g));
+        stored.cloned().unwrap_or_default()
+    }
+
     fn splice_container(
         &self,
         mut nc: BTreeMap<String, KiwiValue>,
         g: WireGuid,
         raw: Option<(KiwiValue, MemoryReservation)>,
+        plugins: Vec<PluginDataRecord>,
         pending: &mut PendingNodeEmissions<'_>,
         emitted: &mut BTreeSet<WireGuid>,
     ) -> DesignResult<()> {
         let mut nc_res = self.budget.try_reserve(0)?;
         let raw_ref = raw.as_ref().map(|(v, _)| v);
         let p = self.preserved;
-        let plugins = p
-            .and_then(|p| p.plugin_data.get(&g))
-            .cloned()
-            .unwrap_or_default();
         emit_plugin_and_shared_data(
             &mut nc,
             plugins,
@@ -404,7 +408,7 @@ fn emit_doc_node(
         "documentColorProfile".to_owned(),
         KiwiValue::enum_named(prof),
     );
-    c.splice_container(nc, doc_guid, raw, pending, emitted)
+    c.splice_container(nc, doc_guid, raw, c.plugins_of(doc_guid), pending, emitted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,7 +427,7 @@ fn emit_page_node(
     if !c.has_override(pg)
         && raw
             .as_ref()
-            .is_some_and(|(nc, _)| page_matches_raw_nc(page, nc))
+            .is_some_and(|(nc, _)| page_matches_raw_nc(page, nc) && states_page_id(page, pg, nc))
         && let (Some(p), Some(r), Some((mut nc, res))) = (c.preserved, c.reader, raw.take())
     {
         if keep_pos {
@@ -466,7 +470,42 @@ fn emit_page_node(
     if !has_pt {
         nc.insert("pageType".to_owned(), KiwiValue::enum_named("DESIGN"));
     }
-    c.splice_container(nc, pg, raw, pending, emitted)
+    let raw_node = raw.as_ref().map(|(node, _)| node);
+    let plugins = page_plugins(c, page, pg, raw_node);
+    c.splice_container(nc, pg, raw, plugins, pending, emitted)
+}
+
+/// Whether an import of `raw` gives the page the id that it has.
+fn states_page_id(page: &PageMeta, pg: WireGuid, raw: &KiwiValue) -> bool {
+    let records = plugin_data_from_nc(raw);
+    match read_akort_plugin(&records, AKORT_SEMANTIC_ID_KEY) {
+        Some(id) => id == page.id.as_str(),
+        None => pg.to_string() == page.id.as_str(),
+    }
+}
+
+/// The plugin data of a page, with its id unless that is its GUID.
+fn page_plugins(
+    c: &WireCtx<'_>,
+    page: &PageMeta,
+    pg: WireGuid,
+    raw: Option<&KiwiValue>,
+) -> Vec<PluginDataRecord> {
+    let mut plugins = c.plugins_of(pg);
+    if raw.is_some_and(|raw| states_page_id(page, pg, raw)) {
+        return plugins;
+    }
+    plugins.retain(|record| {
+        record.plugin_id != AKORT_PLUGIN_ID || record.key != AKORT_SEMANTIC_ID_KEY
+    });
+    if pg.to_string() != page.id.as_str() {
+        plugins.push(PluginDataRecord {
+            plugin_id: AKORT_PLUGIN_ID.to_owned(),
+            key: AKORT_SEMANTIC_ID_KEY.to_owned(),
+            value: page.id.as_str().to_owned(),
+        });
+    }
+    plugins
 }
 
 pub fn compile_fig(
@@ -598,7 +637,7 @@ fn compile_message(
         let g = n
             .wire_guid
             .or_else(|| preserved.and_then(|p| p.source_to_wire.get(nid).copied()))
-            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("node:{}", nid.as_str()), 1));
+            .unwrap_or_else(|| alloc.alloc_named(nid.as_str(), &format!("node:{}", nid.as_str())));
         id_to_g.insert(nid.clone(), g);
     }
     let mut page_to_g = BTreeMap::new();
@@ -606,7 +645,9 @@ fn compile_message(
         let g = preserved
             .and_then(|p| p.source_to_wire.get(&page.id).copied())
             .or_else(|| doc.nodes.get(&page.id).and_then(|n| n.wire_guid))
-            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("page:{}", page.id.as_str()), 1));
+            .unwrap_or_else(|| {
+                alloc.alloc_named(page.id.as_str(), &format!("page:{}", page.id.as_str()))
+            });
         page_to_g.insert(page.id.clone(), g);
         id_to_g.entry(page.id.clone()).or_insert(g);
     }

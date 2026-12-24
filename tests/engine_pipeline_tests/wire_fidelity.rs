@@ -11,6 +11,7 @@ use tempfile::TempDir;
 
 use crate::common::write_workspace_file;
 
+mod stated_ids;
 mod turned_parents;
 mod vertices;
 
@@ -51,15 +52,7 @@ fn stable(children: &str) -> Wire {
     let fig = compile(&source);
     let text = text_of(&fig);
     let again = compile(&text);
-    // A page gets another number with every build.
-    let nodes = |text: &str| -> Vec<String> {
-        let lines = text
-            .lines()
-            .filter(|line| !line.trim().starts_with("page "));
-        lines.map(str::to_owned).collect()
-    };
-    let came_back = nodes(&text_of(&again));
-    assert_eq!(came_back, nodes(&text), "the text changes on the way");
+    assert_eq!(text_of(&again), text, "the text changes on the way");
     let wire = Wire::of(&fig);
     let rebuilt = Wire::of(&again);
     for (name, node) in wire.named() {

@@ -70,7 +70,7 @@ fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
         (
             blur_48,
             [2330, 1290],
-            [46.078_125, 46.080_872, 46.078_125, 46.085_938],
+            [46.078_125, 46.080_87, 46.078_125, 46.085_938],
         ),
     ];
     for ((rect, corner, radius, level), at, expected) in cases {

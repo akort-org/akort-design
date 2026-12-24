@@ -790,8 +790,9 @@ fn trimmed_and_underlined_texts_look_the_same_from_a_fig_file() {
     let red = |y| {
         let pixel = image
             .pixels
-            .chunks_exact(4)
-            .nth(((y * image.width) + 60) as usize);
+            .as_chunks::<4>()
+            .0
+            .get(((y * image.width) + 60) as usize);
         pixel.is_some_and(|px| px[0] > 200 && px[1] < 60 && px[2] < 60)
     };
     let rows: Vec<_> = (80..140).filter(|y| red(*y)).collect();

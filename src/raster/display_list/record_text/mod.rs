@@ -1,6 +1,7 @@
 mod decorations;
 pub(super) mod glyphs;
 pub(crate) mod ink_bounds;
+mod line_styles;
 mod outline;
 mod runs;
 mod source_match;
@@ -308,7 +309,8 @@ fn record_shaped_text(
             && let Some(rect) = decoration_rect(style, font_size, [glyph.x, baseline], span)
         {
             report_undrawn_line(ctx, node, style)?;
-            lines.push(style.decoration_look.color.or(run_color), rect);
+            let look = style.decoration_look;
+            lines.push((look.style, look.color.or(run_color)), rect);
         }
     }
     lines.record(ctx, draw, &paint)?;
@@ -347,9 +349,10 @@ mod tests {
     use super::*;
     use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
     use crate::ir::{
-        AkDesignDocument, DecorationRect, DerivedSymbolText, DerivedTextData, DerivedTextGlyph,
-        ExpandedInstance, PreservedFigData, RawBlobRef, RenderFacts, ResolvedView,
-        SavedLayoutGeometry, TextDecoration, TextRun, TextStyle, VariableValue, WireGuid,
+        AkDesignDocument, DecorationLength, DecorationRect, DecorationStyle, DerivedSymbolText,
+        DerivedTextData, DerivedTextGlyph, ExpandedInstance, PreservedFigData, RawBlobRef,
+        RenderFacts, ResolvedView, SavedLayoutGeometry, TextDecoration, TextRun, TextStyle,
+        VariableValue, WireGuid,
     };
     use crate::limits::{DesignLimits, RequestMemoryBudget};
     use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
@@ -698,6 +701,29 @@ mod tests {
         let list = record_node(&doc, &view, &node, "i1/t1");
         assert!(list.commands.is_empty(), "{:?}", list.commands);
         assert!(codes(&list).is_empty(), "{:?}", codes(&list));
+    }
+
+    #[test]
+    fn a_dotted_line_is_one_row_of_dots_under_all_letters() {
+        let mut text = underlined("lll", 14.0);
+        let look = &mut text.default_style.decoration_look;
+        look.style = DecorationStyle::Dotted;
+        look.thickness = Some(DecorationLength::Pixels(1.0));
+        let node = text_node(&text);
+        let list = record_node(
+            &AkDesignDocument::default(),
+            &stored_view("t1"),
+            &node,
+            "t1",
+        );
+        assert_eq!(fills(&list).len(), 4, "three letters and their line");
+        let line = list.path(fills(&list).last().unwrap().0).unwrap();
+        let [x0, y0, x1, y1] = line.bounds;
+        assert!((y1 - y0 - 1.0).abs() < 1e-3, "{:?}", line.bounds);
+        let dots = (x1 - x0 - 1.0) / 2.0;
+        assert!(dots >= 2.0 && (dots - dots.round()).abs() < 1e-3, "{dots}");
+        let found = codes(&list);
+        assert!(!found.contains(&"TextDecorationApproximated"), "{found:?}");
     }
 
     #[test]

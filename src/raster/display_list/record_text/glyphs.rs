@@ -528,12 +528,11 @@ pub(super) fn record_preserved_glyphs(
         });
         let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
 
-        if needs_styled_glyphs && run_style.is_some() {
+        if needs_styled_glyphs && let Some(style) = run_style {
+            let look = style.decoration_look;
             styled_glyphs.push(StyledGlyph {
                 position: [px, py],
-                color: run_style
-                    .and_then(|style| style.decoration_look.color)
-                    .or(run_color),
+                line: (look.style, look.color.or(run_color)),
             });
         }
 
@@ -612,7 +611,8 @@ pub(super) fn record_preserved_glyphs(
                 && let Some(rect) = decoration_rect(style, font_size, [px, glyph_y], span)
             {
                 report_undrawn_line(ctx, node, style)?;
-                lines.push(style.decoration_look.color.or(run_color), rect);
+                let look = style.decoration_look;
+                lines.push((look.style, look.color.or(run_color)), rect);
             }
         }
         drawn += 1;

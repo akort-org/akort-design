@@ -8,16 +8,20 @@ use crate::ir::{
 
 use super::super::PathData;
 use super::super::record_ctx::RecordContext;
+use super::line_styles::{is_too_long, line_path};
 use super::{NodeTextPaint, TextDraw, push_node_space_path};
 
 /// Stored rectangles of one line this close to each other are one; float rounding leaves such gaps.
 const JOIN_GAP: f32 = 1e-2;
 
-/// Where a glyph with a character style of its own sits, and its color if that differs from the node paint.
+/// The style of a line, and its color if that differs from the node paint.
+pub(super) type LineLook = (DecorationStyle, Option<ColorRgba>);
+
+/// Where a glyph with a character style of its own sits, and how its line looks.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StyledGlyph {
     pub(super) position: [f32; 2],
-    pub(super) color: Option<ColorRgba>,
+    pub(super) line: LineLook,
 }
 
 /// Rounds an unrotated glyph baseline to a whole node-space pixel, as Figma does.
@@ -40,7 +44,7 @@ pub(super) fn decoration_span(
 /// Unclamped line top (y-down, relative to the baseline) and thickness in pixels.
 ///
 /// Measured where the style leaves both to Figma. An offset of its own counts like in CSS, from the baseline to the
-/// top of the line; no file has shown yet what Figma does with it.
+/// top of the line.
 pub(crate) fn decoration_metrics(style: &TextStyle, font_size: f32) -> Option<(f32, f32)> {
     let DecorationLook {
         thickness, offset, ..
@@ -65,7 +69,7 @@ pub(super) fn decoration_rect(
     (span > 0.0 && thickness > 0.0).then_some([x, baseline + top, span, thickness])
 }
 
-/// Reports a line that is drawn straight and whole although its style asks for something else.
+/// Reports a line that is drawn whole although its style asks for gaps around descenders.
 pub(super) fn report_undrawn_line(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
@@ -73,19 +77,15 @@ pub(super) fn report_undrawn_line(
 ) -> DesignResult<()> {
     let look = style.decoration_look;
     let skips = look.skip_ink == Some(true) && style.decoration == TextDecoration::Underline;
-    if look.style == DecorationStyle::Solid && !skips {
+    if !skips {
         return Ok(());
     }
-    let message = format!(
-        "the line of this text is drawn solid and without gaps; it should be {:?}{}",
-        look.style,
-        if skips {
-            " with gaps around descenders"
-        } else {
-            ""
-        }
-    );
-    ctx.emit_diag("TextDecorationApproximated", node.id.as_str(), message)
+    let message = "the line under this text is drawn whole; it should have gaps around descenders";
+    ctx.emit_diag(
+        "TextDecorationApproximated",
+        node.id.as_str(),
+        message.to_owned(),
+    )
 }
 
 /// Fills the rectangles a file stores, neither snapped nor clamped; overlaps of one color are painted once.
@@ -98,7 +98,8 @@ pub(super) fn record_stored_decorations(
 ) -> DesignResult<()> {
     let node_id = draw.node.id.as_str();
     let text = draw.node.text.as_ref();
-    let own_color = text.and_then(|text| text.default_style.decoration_look.color);
+    let own = text.map(|text| text.default_style.decoration_look);
+    let own = own.map_or_else(Default::default, |look| (look.style, look.color));
     let mut lines = DecorationLines::default();
     for item in stored {
         let [x, y, w, h] = item.rect;
@@ -110,35 +111,35 @@ pub(super) fn record_stored_decorations(
             ctx.emit_diag("InvalidStoredDecoration", node_id, message)?;
             continue;
         }
-        let color = match (item.style_id, color_at(styled, item.rect)) {
-            (0, _) => own_color,
-            (_, Some(color)) => color,
+        let line = match (item.style_id, line_at(styled, item.rect)) {
+            (0, _) => own,
+            (_, Some(line)) => line,
             (style_id, None) => {
                 let message = format!(
                     "no glyph has text style {style_id} of a stored decoration; painted like the node"
                 );
                 ctx.emit_diag("StoredDecorationColorFallback", node_id, message)?;
-                None
+                (own.0, None)
             }
         };
-        lines.push(color, item.rect);
+        lines.push(line, item.rect);
     }
     lines.record(ctx, draw, paint)
 }
 
-/// The pieces of the lines of a text by color. Drawn one by one, they would show a seam between any two letters.
+/// The pieces of the lines of a text by look. Drawn one by one, they would show a seam between any two letters.
 #[derive(Debug, Default)]
-pub(super) struct DecorationLines(Vec<(Option<ColorRgba>, Vec<[f32; 4]>)>);
+pub(super) struct DecorationLines(Vec<(LineLook, Vec<[f32; 4]>)>);
 
 impl DecorationLines {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub(super) fn push(&mut self, color: Option<ColorRgba>, rect: [f32; 4]) {
-        match self.0.iter_mut().find(|(known, _)| *known == color) {
+    pub(super) fn push(&mut self, look: LineLook, rect: [f32; 4]) {
+        match self.0.iter_mut().find(|(known, _)| *known == look) {
             Some((_, rects)) => rects.push(rect),
-            None => self.0.push((color, vec![rect])),
+            None => self.0.push((look, vec![rect])),
         }
     }
 
@@ -148,11 +149,16 @@ impl DecorationLines {
         draw: &TextDraw<'_>,
         paint: &NodeTextPaint,
     ) -> DesignResult<()> {
-        for (color, rects) in self.0 {
+        for ((style, color), rects) in self.0 {
             let mut path = PathBuilder::new();
-            for [x, y, w, h] in union_rects(rects) {
-                if let Some(rect) = Rect::from_xywh(x, y, w, h) {
-                    path.push_rect(rect);
+            for rect in union_rects(rects) {
+                if is_too_long(style, rect) {
+                    let message = "a dotted or wavy line is too thin for its length; drawn solid";
+                    let node_id = draw.node.id.as_str();
+                    ctx.emit_diag("TextDecorationApproximated", node_id, message.to_owned())?;
+                }
+                if let Some(line) = line_path(style, rect) {
+                    path.push_path(&line);
                 }
             }
             if let Some(path) = path.finish() {
@@ -164,8 +170,8 @@ impl DecorationLines {
     }
 }
 
-/// The color of the styled glyph on the line of a rectangle that is nearest to it.
-fn color_at(styled: &[StyledGlyph], [x, y, w, _]: [f32; 4]) -> Option<Option<ColorRgba>> {
+/// The look of the styled glyph on the line of a rectangle that is nearest to it.
+fn line_at(styled: &[StyledGlyph], [x, y, w, _]: [f32; 4]) -> Option<LineLook> {
     let distance = |glyph: &StyledGlyph| {
         let [glyph_x, glyph_y] = glyph.position;
         let beside = (x - glyph_x).max(glyph_x - (x + w)).max(0.0);
@@ -178,7 +184,7 @@ fn color_at(styled: &[StyledGlyph], [x, y, w, _]: [f32; 4]) -> Option<Option<Col
             .then(beside_a.total_cmp(&beside_b))
             .then(x_a.total_cmp(&x_b))
     });
-    nearest.map(|glyph| glyph.color)
+    nearest.map(|glyph| glyph.line)
 }
 
 /// Joins rectangles of equal top and height that overlap or touch.
@@ -248,7 +254,10 @@ mod tests {
     fn a_rect_takes_the_color_of_the_nearest_glyph_on_its_own_line() {
         let glyph = |x, y, r| StyledGlyph {
             position: [x, y],
-            color: Some(ColorRgba::new(r, 0.0, 0.0, 1.0)),
+            line: (
+                DecorationStyle::Solid,
+                Some(ColorRgba::new(r, 0.0, 0.0, 1.0)),
+            ),
         };
         let styled = [
             glyph(0.0, 20.0, 0.1),
@@ -256,11 +265,11 @@ mod tests {
             glyph(12.0, 40.0, 0.3),
             glyph(20.0, 40.0, 0.4),
         ];
-        let red = |rect| color_at(&styled, rect).flatten().map(|color| color.r);
+        let red = |rect| line_at(&styled, rect).and_then(|(_, color)| Some(color?.r));
         assert_eq!(red([0.0, 22.0, 12.0, 1.0]), Some(0.1));
         assert_eq!(red([12.0, 22.0, 30.0, 1.0]), Some(0.2));
         assert_eq!(red([22.0, 42.0, 3.0, 1.0]), Some(0.4));
-        assert_eq!(color_at(&[], [0.0, 0.0, 1.0, 1.0]), None);
+        assert_eq!(line_at(&[], [0.0, 0.0, 1.0, 1.0]), None);
     }
 
     #[test]

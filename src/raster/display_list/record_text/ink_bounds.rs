@@ -4,8 +4,8 @@ use std::collections::hash_map::Entry;
 use tiny_skia::{Path, PathBuilder, Rect, Transform};
 
 use crate::ir::{
-    AkDesignDocument, DerivedTextGlyph, NodeKind, PreservedFigData, ResolvedView, TextData,
-    TextDecoration, Transform2D,
+    AkDesignDocument, DecorationStyle, DerivedTextGlyph, NodeKind, PreservedFigData, ResolvedView,
+    TextData, TextDecoration, Transform2D,
 };
 use crate::layout::ResolvedOccurrence;
 use crate::raster::geometry::{DecodedGlyphBlob, decode_glyph_blob_path};
@@ -45,7 +45,7 @@ pub(crate) fn text_ink_bounds(
         ..
     } = stored_glyphs(doc, resolved, &draw, preserved)?;
     let text = node.text.as_ref();
-    if decorations.is_none() && text.is_some_and(is_decorated) {
+    if text.is_some_and(|text| is_beyond_boxes(text, decorations.is_some())) {
         return None;
     }
 
@@ -70,9 +70,13 @@ pub(crate) fn text_ink_bounds(
     ink
 }
 
-fn is_decorated(text: &TextData) -> bool {
+/// True for a line without a stored box, and for a wavy one, which swings out of its box.
+fn is_beyond_boxes(text: &TextData, has_boxes: bool) -> bool {
     let mut styles = std::iter::once(&text.default_style).chain(text.runs.iter().map(|r| &r.style));
-    styles.any(|style| style.decoration != TextDecoration::None)
+    styles.any(|style| {
+        let is_wavy = style.decoration_look.style == DecorationStyle::Wavy;
+        style.decoration != TextDecoration::None && (is_wavy || !has_boxes)
+    })
 }
 
 /// `Some(None)` for a blank glyph and `None` for a blob that cannot be read.

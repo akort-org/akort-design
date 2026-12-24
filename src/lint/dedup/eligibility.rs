@@ -169,6 +169,7 @@ fn check_arena_pair(
         || !f32_eq(t.rotation, c.rotation)
         || t.flip_x != c.flip_x
         || t.flip_y != c.flip_y
+        || t.matrix != c.matrix
     {
         return Err(format!("{loc}: transform/mask/clip property differs"));
     }

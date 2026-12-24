@@ -41,7 +41,7 @@ pub use svg_export::{SvgExportOutput, export_svg, export_svg_with_assets, export
 use transforms::StandaloneTarget;
 pub(crate) use transforms::{
     build_node_local_transform, compute_page_crop_bounds, covers_masked_siblings,
-    resolve_occurrence_box, resolve_standalone_target, transform2d_to_skia,
+    resolve_occurrence_box, resolve_standalone_target, transform2d_to_affine, transform2d_to_skia,
 };
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]

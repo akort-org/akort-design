@@ -73,6 +73,7 @@ pub(super) fn node_semantically_equal(
         && f32_eq(a.rotation, b.rotation)
         && a.flip_x == b.flip_x
         && a.flip_y == b.flip_y
+        && a.matrix == b.matrix
         && a.constraints == b.constraints
         && a.corner_radii == b.corner_radii
         && f32_eq(a.corner_smoothing, b.corner_smoothing)
@@ -644,6 +645,7 @@ pub(super) fn merge_three_nodes(
         rotation: state.merge_field(key, "rotation", &b.rotation, &o.rotation, &t.rotation),
         flip_x: state.merge_field(key, "flip_x", &b.flip_x, &o.flip_x, &t.flip_x),
         flip_y: state.merge_field(key, "flip_y", &b.flip_y, &o.flip_y, &t.flip_y),
+        matrix: state.merge_field(key, "matrix", &b.matrix, &o.matrix, &t.matrix),
         constraints: state.merge_field(
             key,
             "constraints",

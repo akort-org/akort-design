@@ -83,6 +83,7 @@ impl<'a> Parser<'a> {
             "rotation" | "rotate" => node.rotation = self.expect_f32("rotation")?,
             "flip-x" => node.flip_x = self.expect_bool("flip-x")?,
             "flip-y" => node.flip_y = self.expect_bool("flip-y")?,
+            "matrix" => node.matrix = Some(self.parse_transform2d()?),
             "min-w" => {
                 if !self.take_token_binding(node, "min_width") {
                     node.min_width = Some(self.expect_f32("min-w")?);

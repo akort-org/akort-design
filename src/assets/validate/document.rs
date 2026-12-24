@@ -505,6 +505,9 @@ fn check_node_floats(node_id: &NodeId, node: &NodeRecord) -> DesignResult<()> {
     check_finite(node.width, &ctx)?;
     check_finite(node.height, &ctx)?;
     check_finite(node.rotation, &ctx)?;
+    if let Some(matrix) = &node.matrix {
+        check_transform(matrix, &ctx)?;
+    }
     check_finite(node.corner_radii.top_left, &ctx)?;
     check_finite(node.corner_radii.top_right, &ctx)?;
     check_finite(node.corner_radii.bottom_right, &ctx)?;

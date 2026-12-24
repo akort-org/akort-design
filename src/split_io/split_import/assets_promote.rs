@@ -493,6 +493,7 @@ pub(crate) fn apply_promoted_components(
                     rotation: orig_comp.rotation,
                     flip_x: orig_comp.flip_x,
                     flip_y: orig_comp.flip_y,
+                    matrix: orig_comp.matrix,
                     constraints: orig_comp.constraints,
                     layout_sizing_h: orig_comp.layout_sizing_h,
                     layout_sizing_v: orig_comp.layout_sizing_v,
@@ -543,6 +544,7 @@ pub(crate) fn apply_promoted_components(
                     comp_node.rotation = 0.0;
                     comp_node.flip_x = false;
                     comp_node.flip_y = false;
+                    comp_node.matrix = None;
                 }
             }
             Some(ModuleKind::Page) => {

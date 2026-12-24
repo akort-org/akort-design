@@ -214,6 +214,7 @@ pub fn extract_component_with_limits(
         wrapped_child.rotation = 0.0;
         wrapped_child.flip_x = false;
         wrapped_child.flip_y = false;
+        wrapped_child.matrix = None;
         wrapped_child.layout_positioning_absolute = false;
         wrapped_child.grid_placement = None;
         wrapped_child.align_self = None;
@@ -347,6 +348,7 @@ pub fn extract_component_with_limits(
         rotation: root_node.rotation,
         flip_x: root_node.flip_x,
         flip_y: root_node.flip_y,
+        matrix: root_node.matrix,
         constraints: root_node.constraints,
         auto_layout: None,
         layout_sizing_h: root_node.layout_sizing_h,

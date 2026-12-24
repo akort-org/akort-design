@@ -1,7 +1,11 @@
+use kurbo::Affine;
+
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     ConstraintAxis, Constraints, EffectKind, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap,
     StrokeJoin, Transform2D, normalize_f32,
 };
+use crate::raster::transform2d_to_affine;
 use crate::raster::vector_outline::heads_bounds;
 
 fn sanitize_non_neg(v: f32) -> f32 {
@@ -56,7 +60,7 @@ pub fn build_local_transform2d(
         || m10.abs() > 1e-4
         || (m11 - 1.0).abs() > 1e-4;
 
-    let mut ts = if has_linear {
+    let base = if has_linear {
         Transform2D {
             m00,
             m01,
@@ -72,40 +76,85 @@ pub fn build_local_transform2d(
             ..Transform2D::identity()
         }
     };
+    let turn = box_turn([w, h], node.rotation, [node.flip_x, node.flip_y]);
+    let turned = to_transform2d(transform2d_to_affine(base) * turn);
+    node.matrix.map_or(turned, |stated| settled(turned, stated))
+}
 
-    if node.rotation.is_finite() && node.rotation.abs() > 1e-4 {
-        let cx = w * 0.5;
-        let cy = h * 0.5;
-        let (sin, cos) = node.rotation.to_radians().sin_cos();
-        let rot = Transform2D {
-            m00: cos,
-            m01: -sin,
-            m02: cx - cx * cos + cy * sin,
-            m10: sin,
-            m11: cos,
-            m12: cy - cx * sin - cy * cos,
-        };
-        ts = compose_transform2d(ts, rot);
+/// The turn of a box about its middle and its flips, in double precision.
+pub(crate) fn box_turn([w, h]: [f32; 2], rotation: f32, [flip_x, flip_y]: [bool; 2]) -> Affine {
+    let [w, h] = [w, h].map(f64::from);
+    let mut turn = Affine::IDENTITY;
+    if rotation.is_finite() && rotation.abs() > 1e-4 {
+        turn = Affine::rotate_about(f64::from(rotation).to_radians(), (w * 0.5, h * 0.5));
     }
-
-    if node.flip_x || node.flip_y {
-        let sx = if node.flip_x { -1.0 } else { 1.0 };
-        let sy = if node.flip_y { -1.0 } else { 1.0 };
-        let tx = if node.flip_x { w } else { 0.0 };
-        let ty = if node.flip_y { h } else { 0.0 };
-        let flip = Transform2D {
-            m00: sx,
-            m01: 0.0,
-            m02: tx,
-            m10: 0.0,
-            m11: sy,
-            m12: ty,
-        };
-        ts = compose_transform2d(ts, flip);
+    if flip_x || flip_y {
+        let axis = |flips: bool, side: f64| if flips { (-1.0, side) } else { (1.0, 0.0) };
+        let ((sx, tx), (sy, ty)) = (axis(flip_x, w), axis(flip_y, h));
+        turn *= Affine::new([sx, 0.0, 0.0, sy, tx, ty]);
     }
+    turn
+}
 
-    ts.normalize();
-    ts
+pub(crate) fn to_transform2d(affine: Affine) -> Transform2D {
+    let [m00, m10, m01, m11, m02, m12] = affine.as_coeffs().map(|v| v as f32);
+    let mut out = Transform2D {
+        m00,
+        m01,
+        m02,
+        m10,
+        m11,
+        m12,
+    };
+    out.normalize();
+    out
+}
+
+/// Whether two placements turn and flip alike but for their last digits.
+fn is_same_turn(a: Transform2D, b: Transform2D) -> bool {
+    [
+        (a.m00, b.m00),
+        (a.m01, b.m01),
+        (a.m10, b.m10),
+        (a.m11, b.m11),
+    ]
+    .iter()
+    .all(|(a, b)| (a - b).abs() < 1e-4)
+}
+
+/// The stated digits for a computed placement; a node that was moved keeps those of its turn alone.
+fn settled(turned: Transform2D, stated: Transform2D) -> Transform2D {
+    if !is_same_turn(turned, stated) {
+        return turned;
+    }
+    let is_near = |a: f32, b: f32| (a - b).abs() <= 1e-3 + a.abs() * 1e-6;
+    if is_near(turned.m02, stated.m02) && is_near(turned.m12, stated.m12) {
+        return stated;
+    }
+    Transform2D {
+        m02: turned.m02,
+        m12: turned.m12,
+        ..stated
+    }
+}
+
+/// A stated `matrix` that turns otherwise than the angle and the flips would be ignored, so it is an error.
+pub(crate) fn check_stated_matrix(node: &NodeRecord) -> DesignResult<()> {
+    let Some(stated) = node.matrix else {
+        return Ok(());
+    };
+    let without = NodeRecord {
+        matrix: None,
+        ..node.clone()
+    };
+    let turned = build_local_transform2d(0.0, 0.0, node.width, node.height, &without);
+    if is_same_turn(turned, stated) {
+        return Ok(());
+    }
+    Err(DesignError::Validation(format!(
+        "node `{}` ({}): `matrix` does not fit `rotation` and the flips; remove it, or state both alike",
+        node.name, node.id
+    )))
 }
 
 pub fn transformed_rect_aabb(

@@ -14,7 +14,9 @@ use crate::ir::{
     names_of, normalize_f32,
 };
 
-use super::module::{format_auto_layout_attrs, format_size_attrs, format_transform_attrs};
+use super::module::{
+    format_auto_layout_attrs, format_matrix, format_size_attrs, format_transform_attrs,
+};
 use super::tokens_styles::format_text_style_attrs;
 use super::{
     escape_str, fmt_align, fmt_blend_mode, fmt_constraint_axis, fmt_f32, fmt_image_scale_mode,
@@ -66,6 +68,9 @@ pub(super) fn format_node_geometry_attrs<'a>(
     }
     if node.flip_y {
         out.push_str(" flip-y=true");
+    }
+    if let Some(matrix) = node.matrix {
+        format_matrix(out, "matrix", matrix);
     }
     for (attr, stored_key, limit) in [
         ("min-w", "min_width", node.min_width),

@@ -112,27 +112,7 @@ pub(crate) fn build_node_local_transform(
     h: f32,
     node: &NodeRecord,
 ) -> Transform {
-    let raw = node.transform;
-    let has_linear_matrix = (raw.m00 - 1.0).abs() > 1e-4
-        || raw.m01.abs() > 1e-4
-        || raw.m10.abs() > 1e-4
-        || (raw.m11 - 1.0).abs() > 1e-4;
-    let mut ts = if has_linear_matrix {
-        Transform::from_row(raw.m00, raw.m10, raw.m01, raw.m11, local_x, local_y)
-    } else {
-        Transform::from_translate(local_x, local_y)
-    };
-    if node.rotation.abs() > 1e-4 {
-        ts = ts.pre_rotate_at(node.rotation, w * 0.5, h * 0.5);
-    }
-    if node.flip_x || node.flip_y {
-        let sx = if node.flip_x { -1.0 } else { 1.0 };
-        let sy = if node.flip_y { -1.0 } else { 1.0 };
-        let tx = if node.flip_x { w } else { 0.0 };
-        let ty = if node.flip_y { h } else { 0.0 };
-        ts = ts.pre_concat(Transform::from_row(sx, 0.0, 0.0, sy, tx, ty));
-    }
-    ts
+    transform2d_to_skia(build_local_transform2d(local_x, local_y, w, h, node))
 }
 
 fn lookup_layout_box(

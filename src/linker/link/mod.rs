@@ -13,6 +13,7 @@ use crate::ir::{
     ProjectProvenance, ProjectSourceIndex, SharedStyle, SourceSpan, ThemeOverlay,
     VariableCollection, VariableValue, ViewportSpec, normalize_f32,
 };
+use crate::layout::check_stated_matrix;
 use crate::limits::DesignLimits;
 use crate::linker::graph::ProjectGraph;
 use crate::raster::vector_outline::round_authored_vector;
@@ -276,6 +277,7 @@ pub fn link_project_with_limits(
         });
     }
     for node in nodes.values_mut() {
+        check_stated_matrix(node)?;
         round_authored_vector(node)?;
     }
     let artboard_count = nodes.values().filter(|n| n.is_artboard).count();

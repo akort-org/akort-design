@@ -532,6 +532,8 @@ pub struct NodeRecord {
     pub rotation: f32,
     pub flip_x: bool,
     pub flip_y: bool,
+    /// The whole placement in the parent as the file states it, where the angle and the flips do not give its last digits.
+    pub matrix: Option<Transform2D>,
     pub constraints: Constraints,
     pub corner_radii: CornerRadii,
     pub corner_smoothing: f32,
@@ -604,6 +606,7 @@ impl Default for NodeRecord {
             rotation: 0.0,
             flip_x: false,
             flip_y: false,
+            matrix: None,
             constraints: Constraints::default(),
             corner_radii: CornerRadii::default(),
             corner_smoothing: 0.0,

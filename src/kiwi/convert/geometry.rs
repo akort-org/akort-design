@@ -8,8 +8,9 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
-use crate::layout::{build_local_transform2d, compose_transform2d};
+use crate::layout::{box_turn, build_local_transform2d, to_transform2d};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::transform2d_to_affine;
 
 pub(super) use super::path_encode::encode_commands_blob;
 use super::path_encode::{parse_svg_path_strict, push_path_segments};
@@ -653,105 +654,87 @@ pub(super) fn normalize_angle_deg(deg: f32) -> f32 {
     if (r + 180.0).abs() < 1e-4 { 180.0 } else { r }
 }
 
+/// A stored placement as the text says it.
+pub(super) struct StatedPlacement {
+    pub(super) transform: Transform2D,
+    pub(super) rotation: f32,
+    pub(super) flips: [bool; 2],
+    /// The stored matrix where the rest does not give all its digits back.
+    pub(super) matrix: Option<Transform2D>,
+}
+
 pub(super) fn decompose_wire_transform(
     t: Transform2D,
     width: f32,
     height: f32,
     force_flip_xy: bool,
-) -> (Transform2D, f32, bool, bool) {
+) -> StatedPlacement {
     let col0_len2 = t.m00 * t.m00 + t.m10 * t.m10;
     let col1_len2 = t.m01 * t.m01 + t.m11 * t.m11;
     let dot = t.m00 * t.m01 + t.m10 * t.m11;
     let is_orthogonal =
         (col0_len2 - 1.0).abs() < 1e-3 && (col1_len2 - 1.0).abs() < 1e-3 && dot.abs() < 1e-3;
     if !is_orthogonal {
-        let mut clean = t;
-        clean.normalize();
-        return (clean, 0.0, false, false);
+        let mut transform = t;
+        transform.normalize();
+        return StatedPlacement {
+            transform,
+            rotation: 0.0,
+            flips: [false; 2],
+            matrix: None,
+        };
     }
 
+    let angle = |y: f32, x: f32| {
+        let degrees = f64::from(y).atan2(f64::from(x)).to_degrees();
+        normalize_angle_deg(degrees as f32)
+    };
     let det = t.m00 * t.m11 - t.m01 * t.m10;
-    let (rotation, flip_x, flip_y) = if det < 0.0 {
-        let rot_fx = normalize_angle_deg((-t.m10).atan2(-t.m00).to_degrees());
-        let rot_fy = normalize_angle_deg(t.m10.atan2(t.m00).to_degrees());
+    let (rotation, flips) = if det < 0.0 {
+        let rot_fx = angle(-t.m10, -t.m00);
+        let rot_fy = angle(t.m10, t.m00);
         if rot_fy.abs() < rot_fx.abs() {
-            (rot_fy, false, true)
+            (rot_fy, [false, true])
         } else {
-            (rot_fx, true, false)
+            (rot_fx, [true, false])
         }
     } else if force_flip_xy {
-        let base_rot = normalize_angle_deg(t.m10.atan2(t.m00).to_degrees());
+        let base_rot = angle(t.m10, t.m00);
         let shifted = normalize_angle_deg(if base_rot > 0.0 {
             base_rot - 180.0
         } else {
             base_rot + 180.0
         });
-        (shifted, true, true)
+        (shifted, [true, true])
     } else {
-        (
-            normalize_angle_deg(t.m10.atan2(t.m00).to_degrees()),
-            false,
-            false,
-        )
+        (angle(t.m10, t.m00), [false, false])
     };
 
-    let w = if width.is_finite() {
-        width.max(0.0)
-    } else {
-        0.0
+    let size = [width, height].map(|side| if side.is_finite() { side.max(0.0) } else { 0.0 });
+    let turn = box_turn(size, rotation, flips);
+    let place = |stored: f32, moved: f64| {
+        if stored.is_finite() {
+            normalize_f32((f64::from(stored) - moved) as f32)
+        } else {
+            0.0
+        }
     };
-    let h = if height.is_finite() {
-        height.max(0.0)
-    } else {
-        0.0
-    };
-    let mut residual = Transform2D::identity();
-    if rotation.abs() > 1e-4 {
-        let cx = w * 0.5;
-        let cy = h * 0.5;
-        let (sin, cos) = rotation.to_radians().sin_cos();
-        let rot = Transform2D {
-            m00: cos,
-            m01: -sin,
-            m02: cx - cx * cos + cy * sin,
-            m10: sin,
-            m11: cos,
-            m12: cy - cx * sin - cy * cos,
-        };
-        residual = compose_transform2d(residual, rot);
-    }
-    if flip_x || flip_y {
-        let sx = if flip_x { -1.0 } else { 1.0 };
-        let sy = if flip_y { -1.0 } else { 1.0 };
-        let tx = if flip_x { w } else { 0.0 };
-        let ty = if flip_y { h } else { 0.0 };
-        let flip = Transform2D {
-            m00: sx,
-            m01: 0.0,
-            m02: tx,
-            m10: 0.0,
-            m11: sy,
-            m12: ty,
-        };
-        residual = compose_transform2d(residual, flip);
-    }
-
-    let lx = if t.m02.is_finite() {
-        normalize_f32(t.m02 - residual.m02)
-    } else {
-        0.0
-    };
-    let ly = if t.m12.is_finite() {
-        normalize_f32(t.m12 - residual.m12)
-    } else {
-        0.0
-    };
-    let base = Transform2D {
-        m02: lx,
-        m12: ly,
+    let moved = turn.translation();
+    let transform = Transform2D {
+        m02: place(t.m02, moved.x),
+        m12: place(t.m12, moved.y),
         ..Transform2D::identity()
     };
-    (base, rotation, flip_x, flip_y)
+    let is_turned = rotation.abs() > 1e-4 || flips != [false; 2];
+    let given_back = to_transform2d(transform2d_to_affine(transform) * turn);
+    let mut stored = t;
+    stored.normalize();
+    StatedPlacement {
+        transform,
+        rotation,
+        flips,
+        matrix: (is_turned && given_back != stored).then_some(stored),
+    }
 }
 
 pub(super) fn compose_export_transform(

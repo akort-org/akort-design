@@ -422,17 +422,13 @@ pub(super) fn format_transform_attrs(out: &mut String, t: Transform2D) {
             let _ = write!(out, " y={}", fmt_f32(t.m12));
         }
     } else {
-        let _ = write!(
-            out,
-            " transform=[{}, {}, {}, {}, {}, {}]",
-            fmt_f32(t.m00),
-            fmt_f32(t.m01),
-            fmt_f32(t.m02),
-            fmt_f32(t.m10),
-            fmt_f32(t.m11),
-            fmt_f32(t.m12)
-        );
+        format_matrix(out, "transform", t);
     }
+}
+
+pub(super) fn format_matrix(out: &mut String, name: &str, t: Transform2D) {
+    let [m00, m01, m02, m10, m11, m12] = [t.m00, t.m01, t.m02, t.m10, t.m11, t.m12].map(fmt_f32);
+    let _ = write!(out, " {name}=[{m00}, {m01}, {m02}, {m10}, {m11}, {m12}]");
 }
 
 pub(super) fn format_size_attrs<'a>(

@@ -24,7 +24,7 @@ use super::component_props::{
 };
 use super::export_presets;
 use super::geometry::{
-    corner_radii_from_kiwi, decode_commands_blob_with_budget,
+    StatedPlacement, corner_radii_from_kiwi, decode_commands_blob_with_budget,
     decode_vector_network_blob_into_reservation, decompose_wire_transform,
 };
 use super::import_pass::ImportPurpose;
@@ -249,8 +249,12 @@ pub(super) fn project_node_record_from_nc(
         .map(finite_transform)
         .unwrap_or_default();
     let force_flip_xy = read_akort_plugin(&plugins, AKORT_FLIP_KEY) == Some("xy");
-    let (transform, rotation, flip_x, flip_y) =
-        decompose_wire_transform(wire_transform, width, height, force_flip_xy);
+    let StatedPlacement {
+        transform,
+        rotation,
+        flips: [flip_x, flip_y],
+        matrix,
+    } = decompose_wire_transform(wire_transform, width, height, force_flip_xy);
 
     let corner_radii = corner_radii_from_kiwi(nc);
     let corner_smoothing = nc
@@ -927,6 +931,7 @@ pub(super) fn project_node_record_from_nc(
         rotation,
         flip_x,
         flip_y,
+        matrix,
         constraints: Constraints {
             horizontal: constraint_from_wire(
                 nc.field("horizontalConstraint").and_then(KiwiValue::as_str),

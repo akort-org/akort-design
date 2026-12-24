@@ -517,6 +517,7 @@ fn compute_missing(
                 rotation: 0.0,
                 flip_x: false,
                 flip_y: false,
+                matrix: None,
                 width,
                 height,
                 min_width: None,

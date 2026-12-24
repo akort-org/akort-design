@@ -289,6 +289,7 @@ fn diff_node_pair(
     push_prop_change(changes, key, "rotation", &b.rotation, &h.rotation);
     push_prop_change(changes, key, "flip_x", &b.flip_x, &h.flip_x);
     push_prop_change(changes, key, "flip_y", &b.flip_y, &h.flip_y);
+    push_prop_change(changes, key, "matrix", &b.matrix, &h.matrix);
     push_prop_change(changes, key, "constraints", &b.constraints, &h.constraints);
     push_prop_change(
         changes,

@@ -122,7 +122,7 @@ fn stroke_spec(weight: f32, align: StrokeAlign, cap: StrokeCap, join: StrokeJoin
         miter_limit: 4.0,
         dash_pattern: Vec::new(),
         dash_offset: 0.0,
-        dashed_rrect: None,
+        ring: None,
         open_shape: false,
         svg_hairline_compat: false,
     }
@@ -432,7 +432,7 @@ mod pass {
                             spec.miter_limit = 20.0;
                             if dashed {
                                 spec.dash_pattern = vec![4.0, 2.0];
-                                spec.dashed_rrect = Some((CornerRadii::uniform(4.0), 0.5));
+                                spec.ring = Some((CornerRadii::uniform(4.0), 0.5));
                             }
                             let expanded = expand_stroke_path_for_scale(
                                 &shape, node_size, &spec, 1.0, &budget,

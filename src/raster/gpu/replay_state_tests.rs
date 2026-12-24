@@ -696,7 +696,7 @@ fn gpu_session_caches_strokes_by_command_and_scale() {
         miter_limit: 4.0,
         dash_pattern: Vec::new(),
         dash_offset: 0.0,
-        dashed_rrect: None,
+        ring: None,
         open_shape: false,
         svg_hairline_compat: false,
     };

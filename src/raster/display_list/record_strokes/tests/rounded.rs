@@ -202,7 +202,7 @@ fn a_stroke_around_smooth_corners_draws_its_stored_outline() {
 fn a_stroke_around_smooth_corners_without_a_usable_outline_is_reported() {
     let triangle = triangle_blob();
     let reported = |dl: &DisplayList, want: &str| {
-        assert!(only_stroke(dl).1.dashed_rrect.is_some());
+        assert!(only_stroke(dl).1.ring.is_some());
         assert_eq!(codes(dl), want);
         assert_eq!(dl.diagnostics[0].node_id.as_deref(), Some("round"));
     };
@@ -275,7 +275,7 @@ fn an_undashed_stroke_expands_to_a_ring_where_that_is_exact() {
         };
         let case = format!("{align:?} {corner_radii:?} {corner_smoothing}");
         let (dl, _) = record(&doc, &n);
-        assert_eq!(only_stroke(&dl).1.dashed_rrect.is_some(), marked, "{case}");
+        assert_eq!(only_stroke(&dl).1.ring.is_some(), marked, "{case}");
         let expanded = expanded(&dl, [108.0, 40.0]);
         assert_eq!((expanded.fill_rule, expanded.align_clip), want, "{case}");
         assert!(expanded.arrow_caps_path.is_none(), "{case}");

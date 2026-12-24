@@ -217,7 +217,7 @@ fn ellipse(size: [f32; 2], arc: Option<[f32; 3]>, dashes: &[f32]) -> DisplayList
 fn whole_ellipses_have_entries_and_circles_the_ring_of_a_rounded_rect() {
     let ring = |list: &DisplayList| {
         let mut strokes = list.commands.iter().filter_map(|cmd| match cmd {
-            PaintCmd::StrokePath { stroke, .. } => Some(stroke.dashed_rrect),
+            PaintCmd::StrokePath { stroke, .. } => Some(stroke.ring),
             _ => None,
         });
         strokes.next().expect("one stroke")

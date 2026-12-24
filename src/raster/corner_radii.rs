@@ -70,15 +70,6 @@ pub(crate) fn stays_smooth([w, h]: [f32; 2], radii: CornerRadii, smoothing: f32)
     fitted.iter().any(|&s| s > 0.0)
 }
 
-/// Which point a closed outline starts at; both run clockwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutlineStart {
-    /// The start of the top side.
-    Top,
-    /// The end of the left side, where Skia starts, which sets the phase of dashes.
-    Left,
-}
-
 /// A box with elliptical corners that fit on its sides, in the order TL, TR, BR, BL.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RoundedBox {
@@ -92,7 +83,7 @@ pub(crate) struct RoundedBox {
 
 impl RoundedBox {
     /// Adds the closed outline as Figma stores it: one cubic per plain corner, up to three per smooth one.
-    pub(crate) fn push_to(self, pb: &mut PathBuilder, start: OutlineStart) {
+    pub(crate) fn push_to(self, pb: &mut PathBuilder) {
         let [x, y, w, h] = self.rect;
         let (mut rx, mut ry) = (self.rx, self.ry);
         for (a, b) in rx.iter_mut().zip(ry.iter_mut()) {
@@ -118,21 +109,13 @@ impl RoundedBox {
             corner(2, [x1, y1], [0.0, -ry[2]], [-rx[2], 0.0]),
             corner(3, [x, y1], [rx[3], 0.0], [0.0, -ry[3]]),
         ];
-        match start {
-            OutlineStart::Top => pb.move_to(top_left.end()[0], top_left.end()[1]),
-            OutlineStart::Left => {
-                pb.move_to(top_left.start()[0], top_left.start()[1]);
-                top_left.push_to(pb);
-            }
-        }
+        pb.move_to(top_left.end()[0], top_left.end()[1]);
         for corner in others {
             pb.line_to(corner.start()[0], corner.start()[1]);
             corner.push_to(pb);
         }
         pb.line_to(top_left.start()[0], top_left.start()[1]);
-        if start == OutlineStart::Top {
-            top_left.push_to(pb);
-        }
+        top_left.push_to(pb);
         pb.close();
     }
 }

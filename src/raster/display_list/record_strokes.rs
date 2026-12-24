@@ -21,7 +21,9 @@ use crate::raster::geometry::{
     DecodedGlyphBlob, build_vector_path_checked, circle_radius, decode_glyph_blob_path,
     is_thin_shape, scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
 };
-use crate::raster::paint::{build_arrow_caps_path_budgeted, dash_and_stroke_budgeted};
+use crate::raster::paint::{
+    build_arrow_caps_path_budgeted, dash_and_stroke_budgeted, fit_and_stroke_budgeted,
+};
 use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 
@@ -29,8 +31,7 @@ use super::record_ctx::RecordContext;
 use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
 use rounded_ring::{
-    SolidRing, build_per_side_stroke_path, dashed_centerline, has_distinct_per_side_weights,
-    is_round,
+    SolidRing, build_per_side_stroke_path, has_distinct_per_side_weights, is_round,
 };
 
 mod arrow_caps;
@@ -471,16 +472,10 @@ pub(crate) fn emit_single_stroke(
     let open_shape = force_open_shape || node.kind == NodeKind::Line;
     let align = if open_shape { A::Center } else { stroke.align };
     let dashed = !stroke.dash_pattern.is_empty();
-    // Despite its name this also marks undashed strokes, which `SolidRing` draws.
-    let takes_rrect = if dashed {
-        align != A::Center
-    } else {
-        is_round([w, h], node.corner_radii)
-    };
-    let circle = circle_radius(node, w, h).filter(|_| !dashed);
-    let dashed_rrect = match circle {
+    let takes_ring = !dashed && rect_like && is_round([w, h], node.corner_radii);
+    let ring = match circle_radius(node, w, h).filter(|_| !dashed) {
         Some(radius) => Some((CornerRadii::uniform(radius), 0.0)),
-        None => (rect_like && takes_rrect).then_some((node.corner_radii, node.corner_smoothing)),
+        None => takes_ring.then_some((node.corner_radii, node.corner_smoothing)),
     };
     let spec = StrokeSpec {
         weight: stroke.weight,
@@ -490,7 +485,7 @@ pub(crate) fn emit_single_stroke(
         miter_limit: stroke.miter_limit,
         dash_pattern: stroke.dash_pattern.clone(),
         dash_offset: 0.0,
-        dashed_rrect,
+        ring,
         open_shape,
         svg_hairline_compat: false,
     };
@@ -542,23 +537,6 @@ pub(crate) fn expand_stroke_path_for_scale(
     } else {
         spec.align
     };
-    let [w, h] = node_size;
-
-    if let Some((r, sm)) = spec.dashed_rrect
-        && !spec.dash_pattern.is_empty()
-        && let Some(centerline) = dashed_centerline(w, h, r, sm, spec.weight, align)
-    {
-        let mut st = build_skia_stroke_from_spec(spec, spec.weight);
-        let out =
-            dash_and_stroke_budgeted(&centerline, &spec.dash_pattern, &mut st, scale, budget)?;
-        return Ok(out.map(|(p, _)| ExpandedStroke {
-            stroke_path: PathData::from_tiny_skia_path(&p),
-            fill_rule: PathFillRule::NonZero,
-            align_clip: StrokeAlignClip::None,
-            arrow_caps_path: None,
-        }));
-    }
-
     let ring = SolidRing::of(spec, node_size).and_then(|ring| ring.exact_outline());
     if let Some((ring, fill_rule)) = ring {
         return Ok(Some(ExpandedStroke {
@@ -578,9 +556,13 @@ pub(crate) fn expand_stroke_path_for_scale(
         spec.weight * 2.0
     };
     let mut st = build_skia_stroke_from_spec(spec, width);
-    let Some((stroked, res)) =
+    // An icon keeps the dashes of SVG, which build_skia_stroke_from_spec puts into the stroke.
+    let stroked = if spec.svg_hairline_compat {
         dash_and_stroke_budgeted(&skia_path, &spec.dash_pattern, &mut st, scale, budget)?
-    else {
+    } else {
+        fit_and_stroke_budgeted(&skia_path, &spec.dash_pattern, &mut st, scale, budget)?
+    };
+    let Some((stroked, res)) = stroked else {
         return Ok(None);
     };
     let stroke_path = PathData::from_tiny_skia_path(&stroked);
@@ -965,7 +947,7 @@ pub(crate) fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> Skia
         J::Round => LineJoin::Round,
     };
     let pat = &spec.dash_pattern;
-    let dash = (!pat.is_empty()).then(|| {
+    let dash = (spec.svg_hairline_compat && !pat.is_empty()).then(|| {
         let mut arr: Vec<_> = pat
             .iter()
             .copied()

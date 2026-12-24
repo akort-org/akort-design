@@ -549,7 +549,7 @@ mod tests {
             miter_limit: 4.0,
             dash_pattern: slack_vec([4.0, 2.0]),
             dash_offset: 0.0,
-            dashed_rrect: None,
+            ring: None,
             open_shape: false,
             svg_hairline_compat: false,
         };

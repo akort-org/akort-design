@@ -219,7 +219,7 @@ fn stroke_spec(weight: f32, align: StrokeAlign) -> StrokeSpec {
         miter_limit: 4.0,
         dash_pattern: Vec::new(),
         dash_offset: 0.0,
-        dashed_rrect: None,
+        ring: None,
         open_shape: false,
         svg_hairline_compat: false,
     }
@@ -609,7 +609,8 @@ fn hairlines_become_one_faded_pixel() {
         outline.map(|(outline, _res)| outline.bounds)
     };
     assert_eq!(bounds(&spec), Some([4.0, 7.5, 20.0, 8.5]));
-    // The first dash is 3 local units long and the rest of the line is a gap.
+    spec.svg_hairline_compat = true;
+    // The first dash of an icon is 3 local units long and the rest of the line is a gap.
     spec.dash_pattern = vec![3.0, 50.0];
     assert_eq!(bounds(&spec), Some([4.0, 7.5, 10.0, 8.5]));
 }

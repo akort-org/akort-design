@@ -583,7 +583,7 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
         return Ok(None);
     };
     let mut ts_stroke = crate::raster::paint::build_skia_stroke(stroke);
-    let stroked = crate::raster::paint::dash_and_stroke_budgeted(
+    let stroked = crate::raster::paint::fit_and_stroke_budgeted(
         &path,
         &stroke.dash_pattern,
         &mut ts_stroke,

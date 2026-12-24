@@ -503,7 +503,7 @@ fn native_stroke(stroke: &usvg::Stroke) -> Option<StrokeSpec> {
         miter_limit: stroke.miterlimit().get(),
         dash_pattern: stroke.dasharray().unwrap_or_default().to_vec(),
         dash_offset: stroke.dashoffset(),
-        dashed_rrect: None,
+        ring: None,
         open_shape: false,
         svg_hairline_compat: true,
     })

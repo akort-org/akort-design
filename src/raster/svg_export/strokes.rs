@@ -9,7 +9,10 @@ use crate::ir::{
     Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights,
 };
 use crate::raster::display_list::record_strokes::all_subpaths_closed;
-use crate::raster::geometry::{is_thin_shape, scale_vector_path_for_node, thin_shape_stroke};
+use crate::raster::geometry::{
+    is_thin_shape, path_to_svg_d, scale_vector_path_for_node, thin_shape_stroke,
+};
+use crate::raster::paint::dashes_of;
 use crate::raster::vector_outline::{
     mixes_caps_or_joins, path_text, straddling, stroke_with_vertex_styles,
 };
@@ -23,6 +26,25 @@ use super::paths::{
 use super::xml_util::{
     BudgetedStringBuf, apply_stroke_attrs, emit_masked_rect, fmt_f32, write_indent, write_tag,
 };
+
+/// The outline of `node`, or its `dashes`.
+fn emit_stroked_geometry(
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+    dashes: Option<&Path>,
+    mut attrs: BTreeMap<&str, String>,
+    out: &mut BudgetedStringBuf<'_>,
+    depth: usize,
+) -> DesignResult<()> {
+    let Some(dashes) = dashes else {
+        return emit_geometry_element(node, w, h, attrs, out, depth).map(drop);
+    };
+    attrs.insert("d", path_to_svg_d(dashes));
+    write_indent(out, depth)?;
+    write_tag(out, "path", &attrs, true)?;
+    out.push('\n')
+}
 
 impl<'a> SvgExportContext<'a> {
     fn register_outside_stroke_mask(
@@ -452,19 +474,42 @@ impl<'a> SvgExportContext<'a> {
                 continue;
             }
 
-            if let Some(thin) = &thin {
+            let dashes = if stroke.dash_pattern.is_empty() {
+                None
+            } else {
+                let line = match &thin {
+                    Some(thin) => Some(thin.path.clone()),
+                    None => build_node_path(node, w, h)?,
+                };
+                let Some(line) = line else { continue };
+                let Some((dashes, _res)) = dashes_of(&line, &stroke.dash_pattern, self.budget)?
+                else {
+                    continue;
+                };
+                Some(dashes.into_owned())
+            };
+            let dashes = dashes.as_ref();
+
+            if let Some(thin) = &thin
+                && dashes.is_none()
+            {
                 emit_thin_stroke(node, w, h, stroke, thin, attrs, out, depth)?;
             } else {
                 match effective_align {
+                    _ if thin.is_some() => {
+                        let weight = thin.as_ref().map_or(stroke.weight, |thin| thin.weight);
+                        apply_stroke_attrs(&mut attrs, stroke, weight);
+                        emit_stroked_geometry(node, w, h, dashes, attrs, out, depth)?;
+                    }
                     StrokeAlign::Center => {
                         apply_stroke_attrs(&mut attrs, stroke, stroke.weight);
-                        let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                        emit_stroked_geometry(node, w, h, dashes, attrs, out, depth)?;
                     }
                     StrokeAlign::Inside => {
                         if let Some(clip_id) = self.register_clip_path(node, w, h)? {
                             attrs.insert("clip-path", format!("url(#{clip_id})"));
                             apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
-                            let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                            emit_stroked_geometry(node, w, h, dashes, attrs, out, depth)?;
                         }
                     }
                     StrokeAlign::Outside => {
@@ -477,7 +522,7 @@ impl<'a> SvgExportContext<'a> {
                         )? {
                             attrs.insert("mask", format!("url(#{mask_id})"));
                             apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
-                            let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                            emit_stroked_geometry(node, w, h, dashes, attrs, out, depth)?;
                         }
                     }
                 }

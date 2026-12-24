@@ -8,7 +8,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{CornerRadii, EllipseArc, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap};
 use crate::limits::MAX_POLYGON_SIDES;
 
-use super::corner_radii::{MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, radii_arr};
+use super::corner_radii::{MIN_RADIUS, RoundedBox, clamp_corner_radii, radii_arr};
 use super::svg_export;
 
 /// Inner radius ratio from which an ellipse arc counts as a bare outline.
@@ -146,7 +146,7 @@ pub(crate) fn build_rounded_rect_path(
         smoothing: [smoothing; 4],
     };
     let mut pb = PathBuilder::new();
-    outline.push_to(&mut pb, OutlineStart::Top);
+    outline.push_to(&mut pb);
     pb.finish()
 }
 

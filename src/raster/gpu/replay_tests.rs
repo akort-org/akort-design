@@ -225,7 +225,7 @@ pub(in crate::raster::gpu) fn every_variant() -> DisplayList {
                     miter_limit: 4.0,
                     dash_pattern: Vec::new(),
                     dash_offset: 0.0,
-                    dashed_rrect: None,
+                    ring: None,
                     open_shape: false,
                     svg_hairline_compat: false,
                 },

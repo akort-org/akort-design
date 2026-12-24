@@ -8,7 +8,7 @@ use super::{DisplayList, DisplayListBuilder, PathData, PathId};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CornerRadii, NodeRecord};
 use crate::raster::corner_radii::{
-    MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, radii_arr, stays_smooth,
+    MIN_RADIUS, RoundedBox, clamp_corner_radii, radii_arr, stays_smooth,
 };
 use crate::raster::geometry::{build_ellipse_path, is_whole_ellipse};
 
@@ -69,7 +69,7 @@ impl RoundedOutline {
             smoothing: [0.0; 4],
         };
         let mut pb = PathBuilder::new();
-        outline.push_to(&mut pb, OutlineStart::Top);
+        outline.push_to(&mut pb);
         pb.finish()
     }
 

@@ -1,6 +1,4 @@
-use tiny_skia::{
-    LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Stroke as SkiaStroke, StrokeDash,
-};
+use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Stroke as SkiaStroke};
 
 use super::{STROKE_PLAIN_SEGMENT_EST_BYTES, dash_and_stroke_budgeted};
 use crate::error::{DesignError, DesignResult};
@@ -226,7 +224,7 @@ pub(crate) fn push_cap(
     Ok(())
 }
 
-/// The stroke of a centre line as Figma draws it, without arrows.
+/// The stroke of a centre line as Figma draws it, without dashes and arrows.
 pub(crate) fn build_skia_stroke(stroke: &Stroke) -> SkiaStroke {
     let line_cap = match stroke.cap {
         StrokeCap::None | StrokeCap::LineArrow | StrokeCap::TriangleArrow => LineCap::Butt,
@@ -238,26 +236,11 @@ pub(crate) fn build_skia_stroke(stroke: &Stroke) -> SkiaStroke {
         crate::ir::StrokeJoin::Bevel => LineJoin::Bevel,
         crate::ir::StrokeJoin::Round => LineJoin::Round,
     };
-    let dash = if !stroke.dash_pattern.is_empty() {
-        let mut arr: Vec<f32> = stroke
-            .dash_pattern
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .collect();
-        if arr.len() & 1 == 1 {
-            let copy = arr.clone();
-            arr.extend(copy);
-        }
-        StrokeDash::new(arr, 0.0)
-    } else {
-        None
-    };
     SkiaStroke {
         width: stroke.weight.max(0.0),
         miter_limit: stroke.miter_limit.max(1.0),
         line_cap,
         line_join,
-        dash,
+        dash: None,
     }
 }

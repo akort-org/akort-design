@@ -4,8 +4,8 @@ use tiny_skia::{Path, PathBuilder, Rect};
 
 use crate::ir::{CornerRadii, StrokeAlign, StrokeJoin, StrokeWeights};
 use crate::raster::corner_radii::{
-    MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, corner_fit_factors, fit_smoothing,
-    radii_arr, stays_smooth,
+    MIN_RADIUS, RoundedBox, clamp_corner_radii, corner_fit_factors, fit_smoothing, radii_arr,
+    stays_smooth,
 };
 use crate::raster::display_list::{PathFillRule, StrokeSpec};
 
@@ -31,7 +31,7 @@ impl SolidRing {
     /// `None` if `spec` has dashes or is not the stroke of a round box.
     pub(super) fn of(spec: &StrokeSpec, size: [f32; 2]) -> Option<Self> {
         let is_solid = spec.dash_pattern.is_empty() && !spec.open_shape;
-        let (radii, smoothing) = spec.dashed_rrect.filter(|_| is_solid)?;
+        let (radii, smoothing) = spec.ring.filter(|_| is_solid)?;
         Some(Self {
             size,
             radii,
@@ -137,15 +137,6 @@ fn clean_non_neg(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
-fn map_radii(r: CornerRadii, f: impl Fn(f32) -> f32) -> CornerRadii {
-    CornerRadii {
-        top_left: f(r.top_left),
-        top_right: f(r.top_right),
-        bottom_right: f(r.bottom_right),
-        bottom_left: f(r.bottom_left),
-    }
-}
-
 fn push_elliptical_rounded_rect(
     pb: &mut PathBuilder,
     [x, y, w, h]: [f32; 4],
@@ -176,53 +167,7 @@ fn push_elliptical_rounded_rect(
         ry,
         smoothing,
     };
-    outline.push_to(pb, OutlineStart::Top);
-}
-
-/// The line the dashes of an aligned stroke run along: half a weight inside or outside the box.
-pub(super) fn dashed_centerline(
-    w: f32,
-    h: f32,
-    radii: CornerRadii,
-    smoothing: f32,
-    weight: f32,
-    align: StrokeAlign,
-) -> Option<Path> {
-    let (half, fitted) = (weight * 0.5, clamp_corner_radii(w, h, radii));
-    match align {
-        StrokeAlign::Inside => {
-            let inner = map_radii(fitted, |r| (r - half).max(0.0));
-            build_skia_order_rrect([half, half, w - weight, h - weight], inner, smoothing)
-        }
-        StrokeAlign::Outside => {
-            let outer = map_radii(fitted, |r| if r > 1e-4 { r + half } else { 0.0 });
-            build_skia_order_rrect([-half, -half, w + weight, h + weight], outer, smoothing)
-        }
-        StrokeAlign::Center => None,
-    }
-}
-
-fn build_skia_order_rrect(
-    [x, y, w, h]: [f32; 4],
-    radii: CornerRadii,
-    smoothing: f32,
-) -> Option<Path> {
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let radii = radii_arr(clamp_corner_radii(w, h, radii));
-    if radii.iter().all(|&r| r <= MIN_RADIUS) {
-        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
-    }
-    let outline = RoundedBox {
-        rect: [x, y, w, h],
-        rx: radii,
-        ry: radii,
-        smoothing: [smoothing; 4],
-    };
-    let mut pb = PathBuilder::new();
-    outline.push_to(&mut pb, OutlineStart::Left);
-    pb.finish()
+    outline.push_to(pb);
 }
 
 #[cfg(test)]
@@ -305,21 +250,6 @@ mod tests {
             let bounds = path.bounds();
             assert_eq!([bounds.width(), bounds.height()], size, "{align:?}");
         }
-    }
-
-    #[test]
-    fn dashes_run_beside_the_fitted_box() {
-        let given = radii([100.0, 0.0, 0.0, 100.0]);
-        for (align, radius) in [(StrokeAlign::Inside, 18.0), (StrokeAlign::Outside, 22.0)] {
-            let line = dashed_centerline(108.0, 40.0, given, 0.0, 4.0, align).unwrap();
-            let points = arc_points(&line).concat();
-            assert_eq!(points.len(), 34);
-            for point in points {
-                let distance = (point.x - 20.0).hypot(point.y - 20.0);
-                assert!((distance - radius).abs() < 0.01, "{align:?}: {point:?}");
-            }
-        }
-        assert!(dashed_centerline(108.0, 40.0, given, 0.0, 4.0, StrokeAlign::Center).is_none());
     }
 
     #[test]

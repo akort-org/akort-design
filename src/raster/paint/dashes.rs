@@ -1,0 +1,238 @@
+//! Dashes that fit each side of an outline, as Figma lays them.
+use std::borrow::Cow;
+
+use kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, PathSeg, QuadBez};
+use tiny_skia::{Path, PathBuilder, PathSegment, Point, Stroke as SkiaStroke};
+
+use super::{MAX_STROKE_DASH_REPEATS, STROKE_SEGMENT_EST_BYTES, dash_and_stroke_budgeted};
+use crate::error::{DesignError, DesignResult};
+use crate::raster::{MemoryReservation, RequestMemoryBudget};
+
+/// A pattern without any gap or length draws a solid line.
+fn is_solid(pattern: &[f32]) -> bool {
+    let is_valid = pattern.iter().all(|v| v.is_finite() && *v >= 0.0);
+    // The dashes and gaps of an uneven pattern change places every time.
+    let gaps = if pattern.len().is_multiple_of(2) {
+        2
+    } else {
+        1
+    };
+    !is_valid
+        || pattern
+            .iter()
+            .skip(gaps - 1)
+            .step_by(gaps)
+            .all(|gap| *gap == 0.0)
+}
+
+/// `path`, or its dashes, which fit each segment of it.
+pub(crate) fn dashes_of<'a>(
+    path: &'a Path,
+    pattern: &[f32],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(Cow<'a, Path>, Option<MemoryReservation>)>> {
+    if is_solid(pattern) {
+        return Ok(Some((Cow::Borrowed(path), None)));
+    }
+    let dashes = fit_dashes(path, pattern, budget)?;
+    Ok(dashes.map(|(path, res)| (Cow::Owned(path), Some(res))))
+}
+
+/// The area of a stroke whose dashes fit each segment of `path`; `None` without any.
+pub(crate) fn fit_and_stroke_budgeted(
+    path: &Path,
+    pattern: &[f32],
+    stroke: &mut SkiaStroke,
+    res_scale: f32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(Path, MemoryReservation)>> {
+    let Some((dashes, _res)) = dashes_of(path, pattern, budget)? else {
+        return Ok(None);
+    };
+    dash_and_stroke_budgeted(&dashes, &[], stroke, res_scale, budget)
+}
+
+/// Of a length in px and of the place of a length on its side.
+const ACCURACY: f64 = 1e-6;
+
+struct Side {
+    segment: PathSeg,
+    length: f64,
+}
+
+/// A dash, or the part of one that lies on one side, between two parameters of it.
+struct Span {
+    side: usize,
+    from: f64,
+    to: f64,
+}
+
+impl Side {
+    /// The parameter where `length` of the side lies behind.
+    fn parameter_at(&self, length: f64) -> f64 {
+        if length <= 0.0 {
+            0.0
+        } else if length >= self.length {
+            1.0
+        } else {
+            self.segment.inv_arclen(length, ACCURACY)
+        }
+    }
+
+    /// The whole patterns that fit best, at least one.
+    fn repeats(&self, period: f64) -> f64 {
+        (self.length / period + 0.5).floor().max(1.0)
+    }
+
+    /// Dashes along the side, from the middle of the first dash of the pattern.
+    fn push_spans(&self, side: usize, pattern: &[f32], period: f64, spans: &mut Vec<Span>) {
+        let scale = self.length / (self.repeats(period) * period);
+        // The end is often the middle of a dash, which rounding must not turn into a gap.
+        let slack = self.length * 1e-9;
+        let mut at = -f64::from(pattern[0]) * 0.5 * scale;
+        for (i, dash) in pattern.iter().cycle().enumerate() {
+            let next = at + f64::from(*dash) * scale;
+            // A dash without a length still shows its caps.
+            let is_dot = *dash == 0.0 && at >= -slack;
+            if i % 2 == 0 && (next > slack || is_dot) {
+                let end = if next > self.length - slack {
+                    self.length
+                } else {
+                    next
+                };
+                spans.push(Span {
+                    side,
+                    from: self.parameter_at(at),
+                    to: self.parameter_at(end),
+                });
+            }
+            at = next;
+            let is_dot_next = i % 2 == 1 && pattern[(i + 1) % pattern.len()] == 0.0;
+            if at > self.length + slack || (at >= self.length - slack && !is_dot_next) {
+                break;
+            }
+        }
+    }
+
+    fn push_to(&self, span: &Span, starts: bool, pb: &mut PathBuilder) {
+        let part = self.segment.subsegment(span.from..span.to);
+        let xy = |p: kurbo::Point| (p.x as f32, p.y as f32);
+        if starts {
+            let (x, y) = xy(part.start());
+            pb.move_to(x, y);
+        }
+        let (x, y) = xy(part.end());
+        match part {
+            PathSeg::Line(_) => pb.line_to(x, y),
+            PathSeg::Quad(q) => pb.quad_to(xy(q.p1).0, xy(q.p1).1, x, y),
+            PathSeg::Cubic(c) => {
+                let ((ax, ay), (bx, by)) = (xy(c.p1), xy(c.p2));
+                pb.cubic_to(ax, ay, bx, by, x, y);
+            }
+        }
+    }
+}
+
+/// The subpaths of `path`, each with whether it is closed.
+fn contours(path: &Path) -> Vec<(Vec<Side>, bool)> {
+    let of = |p: Point| kurbo::Point::new(f64::from(p.x), f64::from(p.y));
+    let mut out: Vec<(Vec<Side>, bool)> = Vec::new();
+    let (mut start, mut last) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
+    for segment in path.segments() {
+        let side = match segment {
+            PathSegment::MoveTo(p) => {
+                (start, last) = (of(p), of(p));
+                out.push((Vec::new(), false));
+                continue;
+            }
+            PathSegment::LineTo(p) => PathSeg::Line(Line::new(last, of(p))),
+            PathSegment::QuadTo(q, p) => PathSeg::Quad(QuadBez::new(last, of(q), of(p))),
+            PathSegment::CubicTo(a, b, p) => {
+                PathSeg::Cubic(CubicBez::new(last, of(a), of(b), of(p)))
+            }
+            PathSegment::Close => PathSeg::Line(Line::new(last, start)),
+        };
+        last = side.end();
+        let Some((sides, is_closed)) = out.last_mut() else {
+            continue;
+        };
+        *is_closed |= segment == PathSegment::Close;
+        let length = side.arclen(ACCURACY);
+        // A length that is no number must reach the check of the limits.
+        if length != 0.0 {
+            sides.push(Side {
+                segment: side,
+                length,
+            });
+        }
+    }
+    out
+}
+
+/// Cuts `path` into open dashes, whose ends lie in the middle of the sides' first and last dash.
+///
+/// Two half dashes that meet at a vertex stay one line, so that the vertex keeps its join.
+fn fit_dashes(
+    path: &Path,
+    pattern: &[f32],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(Path, MemoryReservation)>> {
+    let limit = |limit, actual: f64| DesignError::LimitExceeded {
+        limit,
+        actual: actual as u64,
+        max: MAX_STROKE_DASH_REPEATS as u64,
+    };
+    let mut res =
+        budget.try_reserve(path.verbs().len().saturating_mul(STROKE_SEGMENT_EST_BYTES))?;
+    let period: f64 = pattern.iter().copied().map(f64::from).sum();
+    let contours = contours(path);
+    let mut count = 0.0_f64;
+    for side in contours.iter().flat_map(|(sides, _)| sides) {
+        if !side.length.is_finite() {
+            return Err(limit("stroke_dash_overflow", f64::MAX));
+        }
+        count += (side.repeats(period) + 1.0) * pattern.len().div_ceil(2) as f64;
+    }
+    if count == 0.0 {
+        return Ok(None);
+    }
+    if count.is_nan() || count > MAX_STROKE_DASH_REPEATS {
+        return Err(limit("stroke_dash_segments", count));
+    }
+    let bytes = (count as usize).saturating_mul(STROKE_SEGMENT_EST_BYTES);
+    res.resize(res.bytes().saturating_add(bytes))?;
+
+    let mut pb = PathBuilder::new();
+    let mut spans = Vec::new();
+    for (sides, is_closed) in &contours {
+        spans.clear();
+        for (i, side) in sides.iter().enumerate() {
+            side.push_spans(i, pattern, period, &mut spans);
+        }
+        let n = spans.len();
+        let goes_on = |i: usize| {
+            let (this, next): (&Span, &Span) = (&spans[i], &spans[(i + 1) % n]);
+            (*is_closed || i + 1 < n)
+                && this.to == 1.0
+                && next.from == 0.0
+                && next.side == (this.side + 1) % sides.len()
+        };
+        let first = (0..n).find(|&i| !goes_on((i + n - 1) % n));
+        for step in 0..n {
+            let i = (first.unwrap_or(0) + step) % n;
+            let starts = match first {
+                Some(_) => !goes_on((i + n - 1) % n),
+                None => step == 0,
+            };
+            sides[spans[i].side].push_to(&spans[i], starts, &mut pb);
+        }
+        if n > 0 && first.is_none() {
+            pb.close();
+        }
+    }
+    Ok(pb.finish().map(|path| (path, res)))
+}
+
+#[cfg(test)]
+#[path = "dashes_tests.rs"]
+mod tests;

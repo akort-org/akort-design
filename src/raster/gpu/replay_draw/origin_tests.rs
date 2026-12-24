@@ -261,7 +261,7 @@ fn stroke(path: PathId, transform: Transform2D, weight: f32, align: StrokeAlign)
             miter_limit: 4.0,
             dash_pattern: vec![17.3, 9.1],
             dash_offset: 0.0,
-            dashed_rrect: None,
+            ring: None,
             open_shape: false,
             svg_hairline_compat: true,
         },

@@ -315,7 +315,7 @@ fn per_side_annular_and_stroke_path_emissions() {
 
     let dl = ctx.finish();
     assert_eq!((dl.commands.len(), dl.paths.len()), (3, 2));
-    let ok = |c: &PaintCmd, a, dr| matches!(c, PaintCmd::StrokePath { stroke: s, .. } if s.align == a && s.dashed_rrect == dr && !s.open_shape);
+    let ok = |c: &PaintCmd, a, dr| matches!(c, PaintCmd::StrokePath { stroke: s, .. } if s.align == a && s.ring == dr && !s.open_shape);
     assert!(matches!(
         dl.commands[0],
         PaintCmd::FillPath {
@@ -324,11 +324,8 @@ fn per_side_annular_and_stroke_path_emissions() {
         }
     ));
     assert!(ok(&dl.commands[1], Center, None));
-    assert!(ok(
-        &dl.commands[2],
-        Inside,
-        Some((CornerRadii::uniform(6.0), 0.5))
-    ));
+    // Dashes follow the outline itself, under a clip.
+    assert!(ok(&dl.commands[2], Inside, None));
 }
 
 #[test]
@@ -404,7 +401,7 @@ fn thin_shapes_stroke_their_own_centreline() {
     let check = |n: &NodeRecord| {
         let (dl, _) = record(&doc, n);
         let (path, spec) = only_stroke(&dl);
-        assert!(spec.open_shape && spec.dashed_rrect.is_none());
+        assert!(spec.open_shape && spec.ring.is_none());
         assert_eq!(
             (spec.align, spec.weight, spec.join),
             (StrokeAlign::Center, 4.0, StrokeJoin::Bevel)
@@ -524,7 +521,7 @@ fn stored_dashes_are_not_drawn_for_an_edited_or_editable_node() {
     let recomputed = |doc: &AkDesignDocument, n: &NodeRecord| {
         let (dl, _) = record(doc, n);
         assert_eq!(codes(&dl), "");
-        assert!(only_stroke(&dl).1.dashed_rrect.is_some());
+        assert!(!only_stroke(&dl).1.dash_pattern.is_empty());
     };
     type Edit = fn(&mut NodeRecord);
     let edits: [Edit; 7] = [
@@ -728,7 +725,7 @@ fn an_outline_stored_for_another_size_than_the_outer_instance_states_is_stale() 
 }
 
 #[test]
-fn expand_stroke_scales_align_clips_dashed_rrect_and_arrows() {
+fn expand_stroke_scales_align_clips_ring_and_arrows() {
     use StrokeAlign::{Center, Inside, Outside};
     use StrokeAlignClip as Clip;
     let budget = RequestMemoryBudget::new(8 * 1024 * 1024);
@@ -748,7 +745,7 @@ fn expand_stroke_scales_align_clips_dashed_rrect_and_arrows() {
         miter_limit: 4.0,
         dash_pattern: vec![],
         dash_offset: 0.0,
-        dashed_rrect: None,
+        ring: None,
         open_shape: false,
         svg_hairline_compat: false,
     };
@@ -761,16 +758,16 @@ fn expand_stroke_scales_align_clips_dashed_rrect_and_arrows() {
     sp.align = Outside;
     assert_eq!(run(&curved, &sp, 1.0).align_clip, Clip::Outside);
 
-    (sp.align, sp.dash_pattern, sp.dashed_rrect) = (Inside, vec![4.0, 2.0], Some((r8, 0.0)));
+    (sp.align, sp.dash_pattern, sp.ring) = (Inside, vec![4.0, 2.0], None);
     let de = run(&curved, &sp, 1.0);
-    assert!(de.align_clip == Clip::None && de.arrow_caps_path.is_none());
+    assert!(de.align_clip == Clip::Inside && de.arrow_caps_path.is_none());
     assert!(!de.stroke_path.is_empty());
 
     let mut pb = PathBuilder::new();
     pb.move_to(0.0, 0.0);
     pb.line_to(40.0, 0.0);
     let line = PathData::from_tiny_skia_path(&pb.finish().unwrap());
-    (sp.dash_pattern, sp.dashed_rrect, sp.open_shape) = (vec![], None, true);
+    (sp.dash_pattern, sp.ring, sp.open_shape) = (vec![], None, true);
     for cap in [StrokeCap::LineArrow, StrokeCap::TriangleArrow] {
         sp.cap = cap;
         let ae = run(&line, &sp, 1.0);

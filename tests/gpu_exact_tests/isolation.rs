@@ -164,7 +164,7 @@ fn a_translucent_line_blends_once_with_its_caps() {
                     miter_limit: 4.0,
                     dash_pattern: Vec::new(),
                     dash_offset: 0.0,
-                    dashed_rrect: None,
+                    ring: None,
                     open_shape: true,
                     svg_hairline_compat: false,
                 },

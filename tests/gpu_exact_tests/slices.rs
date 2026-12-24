@@ -160,7 +160,7 @@ fn stroke(path: PathId, transform: Transform2D, align: StrokeAlign, dash: &[f32]
             miter_limit: 4.0,
             dash_pattern: dash.to_vec(),
             dash_offset: 0.0,
-            dashed_rrect: None,
+            ring: None,
             open_shape: false,
             svg_hairline_compat: false,
         },

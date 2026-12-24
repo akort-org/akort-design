@@ -457,8 +457,8 @@ impl<'d> Scene<'d> {
             return Extent::Empty;
         }
         let mut local = path_local_bounds(base);
-        if spec.dashed_rrect.is_some() {
-            // This outline runs half a weight beside the node box instead of along the path.
+        if spec.ring.is_some() {
+            // This outline runs beside the node box instead of along the path.
             let [w, h] = node_size.map(f64::from);
             local = join(local, [w.min(0.0), h.min(0.0), w.max(0.0), h.max(0.0)]);
         }

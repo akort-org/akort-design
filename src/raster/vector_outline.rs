@@ -8,7 +8,7 @@ use crate::ir::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::geometry::build_vector_path_checked;
-use crate::raster::paint::{build_skia_stroke, dash_and_stroke_budgeted, push_cap};
+use crate::raster::paint::{build_skia_stroke, fit_and_stroke_budgeted, push_cap};
 
 /// Handle length of a quarter circle with radius 1.
 const KAPPA: f64 = 0.552_284_749_8;
@@ -368,12 +368,11 @@ pub(crate) fn stroke_with_vertex_styles(
     // A bevel lies inside every other join, and a butt end inside every cap.
     let mut plain = build_skia_stroke(stroke);
     (plain.line_cap, plain.line_join) = (LineCap::Butt, LineJoin::Bevel);
-    let base = dash_and_stroke_budgeted(&centre, &stroke.dash_pattern, &mut plain, 1.0, budget)?;
+    let base = fit_and_stroke_budgeted(&centre, &stroke.dash_pattern, &mut plain, 1.0, budget)?;
     let mut out = PathBuilder::new();
     if let Some((base, _res)) = &base {
         out.push_path(base);
     }
-    plain.dash = None;
     let mut first_vertex = 0;
     for sub in subpaths(&outline) {
         let count = sub.points.len();

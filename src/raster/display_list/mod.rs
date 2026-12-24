@@ -64,9 +64,12 @@ pub struct StrokeSpec {
     pub join: StrokeJoin,
     pub miter_limit: f32,
     pub dash_pattern: Vec<f32>,
+    /// Of icons only; the dashes of a layer fit its sides.
     pub dash_offset: f32,
-    pub dashed_rrect: Option<(CornerRadii, f32)>,
+    /// The round box whose undashed stroke is an exact ring: its radii and their smoothing.
+    pub ring: Option<(CornerRadii, f32)>,
     pub open_shape: bool,
+    /// An icon's stroke: a thin one is a hairline, and its dashes run on unscaled as SVG asks.
     pub svg_hairline_compat: bool,
 }
 
@@ -839,7 +842,7 @@ mod tests {
                     miter_limit: 4.0,
                     dash_pattern: vec![4.0, 2.0],
                     dash_offset: 1.0,
-                    dashed_rrect: Some((CornerRadii::uniform(4.0), 0.6)),
+                    ring: Some((CornerRadii::uniform(4.0), 0.6)),
                     open_shape: false,
                     svg_hairline_compat: false,
                 },

@@ -489,7 +489,7 @@ fn a_circle_is_filled_as_one_and_stroked_between_two_cubic_outlines() {
                     miter_limit: 4.0,
                     dash_pattern: Vec::new(),
                     dash_offset: 0.0,
-                    dashed_rrect: Some((CornerRadii::uniform(radius), 0.0)),
+                    ring: Some((CornerRadii::uniform(radius), 0.0)),
                     open_shape: false,
                     svg_hairline_compat: false,
                 },

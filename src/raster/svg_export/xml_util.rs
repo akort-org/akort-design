@@ -207,6 +207,7 @@ pub(super) fn emit_boolean_silhouette(
     Ok(())
 }
 
+/// Everything but the dashes, which SVG cannot fit to the sides of an outline.
 pub(super) fn apply_stroke_attrs(attrs: &mut BTreeMap<&str, String>, stroke: &Stroke, width: f32) {
     attrs.insert("stroke-width", fmt_f32(width));
     match stroke.cap {
@@ -230,10 +231,6 @@ pub(super) fn apply_stroke_attrs(attrs: &mut BTreeMap<&str, String>, stroke: &St
                 attrs.insert("stroke-miterlimit", fmt_f32(stroke.miter_limit));
             }
         }
-    }
-    if !stroke.dash_pattern.is_empty() {
-        let list: Vec<String> = stroke.dash_pattern.iter().map(|v| fmt_f32(*v)).collect();
-        attrs.insert("stroke-dasharray", list.join(" "));
     }
 }
 

@@ -220,11 +220,12 @@ fn stroke_paths_agree_between_2x_and_forced_1x() {
     assert_eq!(diag_count(&at_1x, BUDGET_FALLBACK), 1);
 
     for (label, x, y, want) in [
-        ("first dash", 13, 9, RED),
-        ("inner half of an inside dash", 13, 11, RED),
-        ("dash gap", 21, 9, CLEAR),
-        ("second dash", 29, 9, RED),
-        ("outside the inside-aligned dash", 13, 6, CLEAR),
+        ("corner half dash", 9, 9, RED),
+        ("dash after the corner", 20, 9, RED),
+        ("inner half of an inside dash", 20, 11, RED),
+        ("dash gap", 14, 9, CLEAR),
+        ("second whole dash", 34, 9, RED),
+        ("outside the inside-aligned dash", 20, 6, CLEAR),
         ("unfilled rect interior", 28, 28, CLEAR),
         ("miter tip beyond any round join", 103, 10, GREEN),
         ("above the miter tip", 103, 5, CLEAR),

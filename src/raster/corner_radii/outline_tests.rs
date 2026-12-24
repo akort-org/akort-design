@@ -181,33 +181,6 @@ fn an_outline_has_the_control_points_that_figma_stores() {
 }
 
 #[test]
-fn both_starts_give_the_same_corners() {
-    let radii = [20.0, 4.0, 0.0, 10.0];
-    let outline = |start| {
-        let mut pb = PathBuilder::new();
-        let shape = RoundedBox {
-            rect: [3.0, -2.0, 80.0, 60.0],
-            rx: radii,
-            ry: radii,
-            smoothing: [0.6; 4],
-        };
-        shape.push_to(&mut pb, start);
-        pb.finish().unwrap()
-    };
-    let (top, left) = (outline(OutlineStart::Top), outline(OutlineStart::Left));
-    assert_eq!(cubics_of(&top).len(), 9);
-    let mut turned = cubics_of(&left);
-    turned.rotate_left(3);
-    assert_eq!(cubics_of(&top), turned);
-    let start = |path: &Path| match path.segments().next() {
-        Some(PathSegment::MoveTo(p)) => [p.x, p.y],
-        other => panic!("no start: {other:?}"),
-    };
-    assert!((start(&top)[0] - 33.0).abs() < 1e-4 && start(&top)[1] == -2.0);
-    assert!((start(&left)[1] - 28.0).abs() < 1e-4 && start(&left)[0] == 3.0);
-}
-
-#[test]
 fn smoothing_keeps_to_its_own_half_of_the_short_side() {
     for (size, radii, smoothing, want) in [
         ([100.0, 60.0], [10.0; 4], 0.5, [0.5; 4]),
@@ -251,7 +224,7 @@ fn elliptical_corners_are_stretched_round_ones() {
             ry,
             smoothing: [0.5; 4],
         };
-        shape.push_to(&mut pb, OutlineStart::Top);
+        shape.push_to(&mut pb);
         cubics_of(&pb.finish().unwrap())
     };
     let round = outline([0.0, 0.0, 80.0, 80.0], [10.0; 4], [10.0; 4]);

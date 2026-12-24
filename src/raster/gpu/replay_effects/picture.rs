@@ -211,6 +211,6 @@ pub fn draw_blurred_layer<'a>(
         )
     });
     let cells = draw_pictures(session, &axes, reads_canvas, draw)?;
-    let cells = blur_picture(session, lattice, cells)?;
+    let cells = blur_picture(session, lattice, cells, false)?;
     show_layer(session, seen, &axes, &cells)
 }

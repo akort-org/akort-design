@@ -247,6 +247,39 @@ fn measure(commands: &[PaintCmd]) -> (usize, usize) {
     (layers, deepest)
 }
 
+/// Whether single commands may draw in an area of the scene, at one viewport.
+pub(super) struct Toucher<'d> {
+    scene: Option<Scene<'d>>,
+    area: [f64; 4],
+}
+
+impl<'d> Toucher<'d> {
+    pub(super) fn new(
+        dl: &'d DisplayList,
+        viewport_ts: Transform2D,
+        eff_scale: f32,
+        target_size: [u32; 2],
+        area: [f64; 4],
+    ) -> Self {
+        let scene = Scene::new(dl, viewport_ts, eff_scale, target_size);
+        Self { scene, area }
+    }
+
+    pub(super) fn touches(&mut self, cmd: &PaintCmd) -> bool {
+        let Some(scene) = &mut self.scene else {
+            return true;
+        };
+        match scene.touched(cmd) {
+            Extent::Empty => false,
+            Extent::Unknown => true,
+            Extent::Known([x0, y0, x1, y1]) => {
+                let [left, top, right, bottom] = self.area;
+                x0 <= right && left <= x1 && y0 <= bottom && top <= y1
+            }
+        }
+    }
+}
+
 /// Turns single commands into extents for one viewport.
 struct Scene<'d> {
     dl: &'d DisplayList,
@@ -369,59 +402,67 @@ impl<'d> Scene<'d> {
                     entries.get_mut(layer.entry)?.bounds = layer.inside.hint();
                     layer.inside
                 }
-                PaintCmd::FillPath {
-                    path, transform, ..
-                } => self.path(*path, transform),
-                PaintCmd::StrokePath {
-                    path,
-                    transform,
-                    node_size,
-                    stroke,
-                    ..
-                } => self.stroke(*path, transform, *node_size, stroke),
-                PaintCmd::BackgroundBlur { spec, .. } => self.background_blur(spec),
-                PaintCmd::DropShadow {
-                    source,
-                    offset,
-                    radius,
-                    spread,
-                    ..
-                } => self.drop_shadow(source, *offset, *radius, *spread),
-                // Never leaves its shape, but its region keeps one uncovered pixel around it.
-                PaintCmd::InnerShadow { source, .. } => {
-                    let shape = self.source(source);
-                    shape.grown(self.px(REGION_PAD_PX))
-                }
-                PaintCmd::FillBoolean { bool_id, .. } => self.boolean(*bool_id),
-                PaintCmd::StrokeBoolean {
-                    bool_id, weight, ..
-                } => {
-                    let shape = self.boolean(*bool_id);
-                    shape.grown(self.boolean_stroke_pad(*weight))
-                }
-                // The icon is an image inside exactly this rectangle, so nothing overflows it.
-                PaintCmd::DrawSvgIcon {
-                    transform,
-                    node_size,
-                    ..
-                } => {
-                    let [width, height] = node_size.map(|side| f64::from(side.max(1.0)));
-                    Extent::mapped(transform, [0.0, 0.0, width, height])
-                }
-                PaintCmd::DrawInlineImage {
-                    transform,
-                    node_size,
-                    ..
-                } => {
-                    let [width, height] = node_size.map(f64::from);
-                    Extent::mapped(transform, [0.0, 0.0, width, height])
-                }
+                drawn => self.touched(drawn),
             };
             if let Some(layer) = stack.last_mut() {
                 layer.inside = layer.inside.union(touched);
             }
         }
         stack.is_empty().then_some(())
+    }
+
+    /// What a command that opens and closes nothing touches; `Empty` for the others.
+    fn touched(&mut self, cmd: &PaintCmd) -> Extent {
+        match cmd {
+            PaintCmd::FillPath {
+                path, transform, ..
+            } => self.path(*path, transform),
+            PaintCmd::StrokePath {
+                path,
+                transform,
+                node_size,
+                stroke,
+                ..
+            } => self.stroke(*path, transform, *node_size, stroke),
+            PaintCmd::BackgroundBlur { spec, .. } => self.background_blur(spec),
+            PaintCmd::DropShadow {
+                source,
+                offset,
+                radius,
+                spread,
+                ..
+            } => self.drop_shadow(source, *offset, *radius, *spread),
+            // Never leaves its shape, but its region keeps one uncovered pixel around it.
+            PaintCmd::InnerShadow { source, .. } => {
+                let shape = self.source(source);
+                shape.grown(self.px(REGION_PAD_PX))
+            }
+            PaintCmd::FillBoolean { bool_id, .. } => self.boolean(*bool_id),
+            PaintCmd::StrokeBoolean {
+                bool_id, weight, ..
+            } => {
+                let shape = self.boolean(*bool_id);
+                shape.grown(self.boolean_stroke_pad(*weight))
+            }
+            // The icon is an image inside exactly this rectangle, so nothing overflows it.
+            PaintCmd::DrawSvgIcon {
+                transform,
+                node_size,
+                ..
+            } => {
+                let [width, height] = node_size.map(|side| f64::from(side.max(1.0)));
+                Extent::mapped(transform, [0.0, 0.0, width, height])
+            }
+            PaintCmd::DrawInlineImage {
+                transform,
+                node_size,
+                ..
+            } => {
+                let [width, height] = node_size.map(f64::from);
+                Extent::mapped(transform, [0.0, 0.0, width, height])
+            }
+            _ => Extent::Empty,
+        }
     }
 
     fn px(&self, pixels: f64) -> f64 {

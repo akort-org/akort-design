@@ -271,8 +271,8 @@ fn underlay_samples(
     Ok(samples)
 }
 
-/// The one colour that the underlay has in `region`, counted from the current frame, if solid fills and clips cover all or nothing of it.
-fn flat_bytes(
+/// The one colour that a list has in `region`, counted from the current frame, if solid fills and clips cover all or nothing of it.
+pub(super) fn flat_bytes(
     session: &mut GpuReplaySession<'_>,
     underlay: &DisplayList,
     region: Region,

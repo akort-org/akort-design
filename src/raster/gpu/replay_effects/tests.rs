@@ -762,3 +762,33 @@ fn a_hole_is_spread_only_where_it_ends_up() {
         assert_eq!(shrinking.areas(axis, 8), [area([9, 16, 89, 96])]);
     }
 }
+
+/// Figma blurs what is below a glass anew, and leaves the blur of a lower one out.
+#[test]
+fn a_glass_sees_the_fill_of_a_lower_one_but_not_its_blur() {
+    let Some(mut rig) = Rig::new("a_glass_sees_the_fill_of_a_lower_one") else {
+        return;
+    };
+    let glass = |path| PaintCmd::BackgroundBlur {
+        spec: blur_spec(path, 5.0),
+        opacity: 1.0,
+    };
+    let mut shown = |commands: Vec<PaintCmd>| {
+        let mut dl = scene(commands);
+        let budget = RequestMemoryBudget::new(MIB);
+        let page = DisplayListBuilder::new([0.0; 4], Some(WHITE), budget).unwrap();
+        dl.underlay = Some(Box::new(page.finish()));
+        let (pixels, _) = rig.render(&dl);
+        let [x0, y0, w, h] = RECTS[2].map(|v| v as usize);
+        let row = |y: usize| {
+            let first = 4 * (y * SIZE[0] as usize + x0);
+            pixels[first..first + 4 * w].to_vec()
+        };
+        (y0..y0 + h).flat_map(row).collect::<Vec<u8>>()
+    };
+    let veil = rgba(1.0, 1.0, 1.0, 0.3);
+    let both = shown(vec![glass(ALL), fill(ALL, veil), glass(RIGHT)]);
+    let upper = shown(vec![fill(ALL, veil), glass(RIGHT)]);
+    assert!(both == upper);
+    assert!(both != shown(vec![glass(RIGHT)]));
+}

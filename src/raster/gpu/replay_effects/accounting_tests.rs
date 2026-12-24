@@ -271,7 +271,8 @@ fn gpu_composites_charge_every_load_of_every_sample() {
         assert_eq!(flat.route, route);
         let fan = fan_cost(&flat, FRAME);
         let shown = charged(&mut session, |s| {
-            show(s, &flat, REGION, &axes, (&cells, false), 0.5).unwrap();
+            let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
+            show(s, &flat, REGION, steps, (&cells, false), 0.5).unwrap();
         });
         let texels = fan.texels + (draws + 1 + SHOW_LOADS) * REGION_SAMPLES;
         assert_eq!(shown, (fan.draws + draws + 1, texels), "{route:?}");

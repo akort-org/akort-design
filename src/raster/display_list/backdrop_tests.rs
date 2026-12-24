@@ -1,0 +1,203 @@
+use super::super::BgBlurSpec;
+use super::*;
+use crate::raster::display_list::RoundedOutline;
+
+const RULE: PathFillRule = PathFillRule::NonZero;
+const PAGE: ColorRgba = ColorRgba {
+    r: 0.5,
+    g: 0.5,
+    b: 0.5,
+    a: 1.0,
+};
+const AREA: [f32; 4] = [0.0, 0.0, 50.0, 50.0];
+
+fn list(build: impl FnOnce(&mut DisplayListBuilder)) -> DisplayList {
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let mut builder = DisplayListBuilder::new([0.0, 0.0, 100.0, 100.0], None, budget).unwrap();
+    build(&mut builder);
+    builder.finish()
+}
+
+fn fill(path: PathId) -> PaintCmd {
+    PaintCmd::FillPath {
+        path,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+        node_size: [10.0; 2],
+        paint: ResolvedPaint::Solid(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    }
+}
+
+fn clip(path: PathId) -> PaintCmd {
+    PaintCmd::PushClip {
+        path,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+        inverted: false,
+    }
+}
+
+fn layer(radius: Option<f32>, bg_blurs: Vec<BgBlurSpec>) -> PaintCmd {
+    PaintCmd::PushIsolatedLayer {
+        opacity: 0.5,
+        blend_mode: BlendMode::Normal,
+        layer_blur_radius: radius,
+        bg_blurs,
+        bounds_hint: None,
+    }
+}
+
+fn blur(path: PathId) -> BgBlurSpec {
+    BgBlurSpec {
+        path,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+        radius: 4.0,
+        is_rect: true,
+        is_in_round_clip: false,
+    }
+}
+
+fn is_in_area(list: &DisplayList, cmd: &PaintCmd) -> bool {
+    let PaintCmd::FillPath { path, .. } = cmd else {
+        return true;
+    };
+    list.path(*path).unwrap().bounds[0] < AREA[2]
+}
+
+/// The commands of a backdrop behind the page, and the box of each fill.
+fn backdrop(list: &DisplayList, end: usize) -> Vec<(&'static str, Option<[f32; 4]>)> {
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let found = list.backdrop(end, AREA, PAGE, &budget, is_in_area).unwrap();
+    let [page, commands @ ..] = found.commands.as_slice() else {
+        panic!("nothing was copied");
+    };
+    let is_page = |cmd: &PaintCmd| matches!(cmd, PaintCmd::FillPath { paint: ResolvedPaint::Solid(color), .. } if *color == PAGE);
+    assert!(is_page(page), "{page:?}");
+    let named = commands.iter().map(|cmd| match cmd {
+        PaintCmd::FillPath { path, .. } => ("fill", Some(found.path(*path).unwrap().bounds)),
+        PaintCmd::PushClip { .. } => ("clip", None),
+        PaintCmd::PopClip => ("unclip", None),
+        PaintCmd::PushIsolatedLayer { bg_blurs, .. } => {
+            assert!(bg_blurs.is_empty());
+            ("layer", None)
+        }
+        PaintCmd::PopIsolatedLayer => ("unlayer", None),
+        PaintCmd::PushMaskGroup { .. } => ("mask", None),
+        PaintCmd::BeginMaskContent => ("content", None),
+        PaintCmd::PopMaskGroup => ("unmask", None),
+        other => panic!("unexpected {other:?}"),
+    });
+    named.collect()
+}
+
+fn names(list: &DisplayList, end: usize) -> Vec<&'static str> {
+    backdrop(list, end)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+const NEAR: [f32; 4] = [10.0, 10.0, 20.0, 20.0];
+const FAR: [f32; 4] = [70.0, 10.0, 80.0, 20.0];
+
+#[test]
+fn only_what_touches_the_area_is_copied_and_no_background_blur() {
+    let list = list(|b| {
+        let near = b.push_path(PathData::rect(NEAR)).unwrap();
+        let far = b.push_path(PathData::rect(FAR)).unwrap();
+        for cmd in [
+            fill(far),
+            fill(near),
+            PaintCmd::BackgroundBlur {
+                spec: blur(near),
+                opacity: 1.0,
+            },
+            layer(None, vec![blur(near)]),
+            fill(near),
+            PaintCmd::PopIsolatedLayer,
+            // Nothing of this one is left.
+            layer(None, Vec::new()),
+            clip(near),
+            fill(far),
+            PaintCmd::PopClip,
+            PaintCmd::PopIsolatedLayer,
+            // What is blurred may reach the area from outside.
+            layer(Some(9.0), Vec::new()),
+            fill(far),
+            PaintCmd::PopIsolatedLayer,
+            fill(near),
+        ] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    let whole = [
+        "fill", "layer", "fill", "unlayer", "layer", "fill", "unlayer",
+    ];
+    assert_eq!(names(&list, 14), whole);
+    let found = backdrop(&list, 14);
+    assert_eq!((found[0].1, found[5].1), (Some(NEAR), Some(FAR)));
+    assert_eq!(names(&list, 2), ["fill"]);
+}
+
+#[test]
+fn what_is_still_open_is_left_out_with_the_source_of_its_mask() {
+    let list = list(|b| {
+        let near = b.push_path(PathData::rect(NEAR)).unwrap();
+        let mask = PaintCmd::PushMaskGroup {
+            kind: crate::ir::MaskKind::Alpha,
+            vector_mask: None,
+        };
+        for cmd in [
+            clip(near),
+            layer(None, Vec::new()),
+            mask,
+            fill(near),
+            PaintCmd::BeginMaskContent,
+            fill(near),
+            clip(near),
+            fill(near),
+            PaintCmd::PopClip,
+            fill(near),
+        ] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    assert_eq!(names(&list, 9), ["fill", "clip", "fill", "unclip"]);
+    // Inside of the source, that is what is drawn.
+    assert_eq!(names(&list, 4), ["fill"]);
+}
+
+#[test]
+fn the_fill_of_a_frame_whose_round_clip_is_open_gets_square_corners() {
+    let rounded = || {
+        let radii = crate::ir::CornerRadii::uniform(4.0);
+        RoundedOutline::new([20.0, 20.0], radii, 0.0).unwrap()
+    };
+    let list = list(|b| {
+        let outline = || rounded().path().unwrap();
+        let path = PathData::from_tiny_skia_path(&outline());
+        let round = b.push_rounded_path(path, Some(rounded())).unwrap();
+        for cmd in [fill(round), clip(round), fill(round), PaintCmd::PopClip] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let corners = |end| {
+        let found = list
+            .backdrop(end, AREA, PAGE, &budget, |_, _| true)
+            .unwrap();
+        let PaintCmd::FillPath { path, .. } = found.commands[1] else {
+            panic!("no fill");
+        };
+        (
+            found.rounded_rect(path).is_some(),
+            found.path(path).unwrap().bounds,
+        )
+    };
+    let bounds = [0.0, 0.0, 20.0, 20.0];
+    assert_eq!(corners(2), (false, bounds));
+    assert_eq!(corners(4), (true, bounds));
+}

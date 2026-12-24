@@ -10,7 +10,7 @@ struct BlurUniform {
 @group(0) @binding(0) var<uniform> b: BlurUniform;
 // Pixels of the canvas under both samples of every column and then every row, or -1.
 @group(0) @binding(1) var<storage, read> samples: array<vec4<i32>>;
-// Of the same cells, those of the columns stored like the cells.
+// Of the same cells what the tent finds of a box of ones.
 @group(0) @binding(2) var<storage, read> weights: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> shares: array<f32>;
 // The canvas or the cells of the pass before.
@@ -74,25 +74,9 @@ fn tent(middle: vec2<i32>, along: vec2<i32>, s: u32) -> vec4<f32> {
 // `LEVEL_SLACK`: more than the sums round away, so that whole levels stay whole.
 const LEVEL_SLACK: f32 = 1.000002;
 
-@fragment
-fn fs_across(
-    @builtin(position) pos: vec4<f32>,
-    @builtin(sample_index) s: u32,
-) -> @location(0) vec4<f32> {
-    return target_color(store(tent(vec2<i32>(pos.xy), vec2<i32>(1, 0), s) * LEVEL_SLACK));
-}
-
-@fragment
-fn fs_down(
-    @builtin(position) pos: vec4<f32>,
-    @builtin(sample_index) s: u32,
-) -> @location(0) vec4<f32> {
-    let cell = vec2<u32>(pos.xy);
-    let sum = tent(vec2<i32>(cell), vec2<i32>(0, 1), s);
-    var weight = weights[cell.x][s] * weights[b.cells.x + cell.y][s];
-    if b.is_opaque != 0u {
-        weight = sum.a;
-    }
+// Each pass divides by what it weighs and then stores, so that a flat colour stays the same up to the edge of a glass.
+fn divided(sum: vec4<f32>, table_weight: f32) -> vec4<f32> {
+    let weight = select(table_weight, sum.a, b.is_opaque != 0u);
     if weight <= 0.0 {
         return vec4<f32>(0.0);
     }
@@ -103,6 +87,24 @@ fn fs_down(
         div_exact(part.b, weight),
         div_exact(part.a, weight),
     )));
+}
+
+@fragment
+fn fs_across(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let cell = vec2<u32>(pos.xy);
+    return divided(tent(vec2<i32>(cell), vec2<i32>(1, 0), s), weights[cell.x][s]);
+}
+
+@fragment
+fn fs_down(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let cell = vec2<u32>(pos.xy);
+    return divided(tent(vec2<i32>(cell), vec2<i32>(0, 1), s), weights[b.cells.x + cell.y][s]);
 }
 
 struct GlassUniform {

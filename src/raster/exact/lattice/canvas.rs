@@ -125,15 +125,6 @@ impl CanvasAxis {
         let everywhere = [f64::NEG_INFINITY, f64::INFINITY];
         Self::new(lattice, axis, seen, everywhere, i32::MIN..i32::MAX)
     }
-
-    /// The weights of the pass across, stored like the cells that it blurs.
-    pub fn stored_weights(&self) -> impl Iterator<Item = [u8; PASS_COUNT]> {
-        let store = |weight: f64| {
-            let level = weight * f64::from(STORE_LEVELS) * LEVEL_SLACK;
-            store_level((level as u32).min(STORE_LEVELS))
-        };
-        self.weights.iter().map(move |weights| weights.map(store))
-    }
 }
 
 type Pixel = [u8; 4];
@@ -168,11 +159,9 @@ impl BlurredCanvas {
         let stride = across.samples.len();
         let mut cells = vec![[[0; 4]; PASS_COUNT]; stride * down.samples.len()];
         let mut half: Vec<u8> = Vec::with_capacity(4 * cells.len());
-        let stored: Vec<_> = across.stored_weights().collect();
         let pad = 4 * reach;
         let mut hard = vec![0.0_f64; 4 * stride + 2 * pad];
         let mut sums = vec![0.0_f64; 4 * stride];
-        let level = f64::from(STORE_LEVELS) * LEVEL_SLACK;
         for pass in 0..PASS_COUNT {
             half.clear();
             for y in down.samples.iter().map(|texels| texels[pass]) {
@@ -209,8 +198,14 @@ impl BlurredCanvas {
                         add(&mut sums, &hard[pad + 4 * away..], *share);
                     }
                 }
-                let to_level = level / 255.0;
-                half.extend(sums.iter().map(|sum| store_level((sum * to_level) as u32)));
+                for (sums, weights) in sums.as_chunks::<4>().0.iter().zip(&across.weights) {
+                    let weight = if is_opaque {
+                        sums[3]
+                    } else {
+                        255.0 * weights[pass]
+                    };
+                    half.extend(divided(sums, weight));
+                }
             }
             let rows: Vec<&[u8]> = half.chunks_exact(4 * stride).collect();
             for (y, weights) in down.weights.iter().enumerate() {
@@ -227,17 +222,13 @@ impl BlurredCanvas {
                     }
                 }
                 let out = &mut cells[y * stride..][..stride];
-                let (sums, _) = sums.as_chunks::<4>();
-                for ((out, sums), stored) in out.iter_mut().zip(sums).zip(&stored) {
+                for (out, sums) in out.iter_mut().zip(sums.as_chunks::<4>().0) {
                     let weight = if is_opaque {
                         sums[3]
                     } else {
-                        f64::from(stored[pass]) * weights[pass]
+                        255.0 * weights[pass]
                     };
-                    if weight > 0.0 {
-                        let to_level = level / weight;
-                        out[pass] = sums.map(|sum| store_level((sum * to_level) as u32));
-                    }
+                    out[pass] = divided(sums, weight);
                 }
             }
         }
@@ -291,6 +282,15 @@ impl BlurredRow {
         }
         color
     }
+}
+
+/// Each pass divides by what it weighs and then stores, so that a flat colour stays the same up to the edge of a glass.
+fn divided(sums: &[f64; 4], weight: f64) -> Pixel {
+    if weight <= 0.0 {
+        return [0; 4];
+    }
+    let to_level = f64::from(STORE_LEVELS) * LEVEL_SLACK / weight;
+    sums.map(|sum| store_level((sum * to_level) as u32))
 }
 
 fn add(sums: &mut [f64], values: &[f64], share: f64) {

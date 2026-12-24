@@ -11,6 +11,7 @@ mod lattice;
 mod layers;
 mod passes;
 mod picture;
+mod redrawn;
 mod shadows;
 mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -53,6 +54,8 @@ enum Layer {
         opacity: f32,
         blend_mode: BlendMode,
         bg_blurs: Vec<BgBlurSpec>,
+        /// The command that opened it.
+        push: usize,
     },
     PassThrough {
         opacity: f32,
@@ -99,6 +102,7 @@ impl LayerStack {
                 opacity,
                 blend_mode: BlendMode::Normal,
                 bg_blurs,
+                ..
             } => *opacity >= 1.0 && bg_blurs.is_empty(),
             _ => false,
         });
@@ -155,6 +159,8 @@ fn unbalanced(command: &str) -> DesignError {
 /// The dispatcher has checked every `bg_blurs` path; bounds are in scene units.
 #[derive(Debug, Clone, Copy)]
 pub struct IsolatedLayer<'c> {
+    /// Index of its command.
+    pub push: usize,
     pub opacity: f32,
     pub blend_mode: BlendMode,
     /// By which its content reaches further; [`draw_blurred_layer`] blurs it.
@@ -277,6 +283,7 @@ pub fn push_isolated_layer(
         opacity: layer.opacity.clamp(0.0, 1.0),
         blend_mode: layer.blend_mode,
         bg_blurs: layer.bg_blurs.to_vec(),
+        push: layer.push,
     });
     Ok(true)
 }
@@ -293,6 +300,7 @@ pub fn pop_isolated_layer(
         opacity,
         blend_mode,
         bg_blurs,
+        push: below,
     } = layers.close(session, command)?
     else {
         return Err(unbalanced(command));
@@ -302,12 +310,12 @@ pub fn pop_isolated_layer(
         return Ok(());
     }
     if blend_mode == BlendMode::Normal {
-        if let Some(glass) = blurred_backdrop(session, draw, layers, dl, &bg_blurs)? {
+        if let Some(glass) = blurred_backdrop(session, draw, layers, dl, &bg_blurs, below)? {
             return draw_layer(session, &layer, opacity, LayerBlend::OverGlass(&glass));
         }
     } else {
         for spec in &bg_blurs {
-            apply_background_blur(session, draw, layers, dl, spec, opacity, true)?;
+            apply_background_blur(session, draw, layers, dl, spec, opacity, (below, true))?;
         }
     }
     draw_layer(session, &layer, opacity, LayerBlend::Isolated(blend_mode))
@@ -320,6 +328,7 @@ fn blurred_backdrop(
     layers: &LayerStack,
     dl: &DisplayList,
     blurs: &[BgBlurSpec],
+    below: usize,
 ) -> DesignResult<Option<LayerPixels>> {
     let mut covered: Option<Region> = None;
     for spec in blurs {
@@ -335,7 +344,7 @@ fn blurred_backdrop(
     let region = whole.intersect(frame).unwrap_or(Region::full([1; 2]));
     push_seeded_frame(session, region, whole)?;
     for spec in blurs {
-        apply_background_blur(session, draw, layers, dl, spec, 1.0, true)?;
+        apply_background_blur(session, draw, layers, dl, spec, 1.0, (below, true))?;
     }
     pop_layer_samples(session).map(Some)
 }

@@ -261,6 +261,7 @@ impl ListReplay<'_, '_, '_> {
                     path_data(dl, spec.path)?;
                 }
                 let layer = IsolatedLayer {
+                    push: idx,
                     opacity: *opacity,
                     blend_mode: *blend_mode,
                     blur_radius: layer_blur_radius.unwrap_or(0.0),
@@ -328,7 +329,13 @@ impl ListReplay<'_, '_, '_> {
                 path_data(dl, spec.path)?;
                 let in_layer = layers.alters();
                 replay_effects::apply_background_blur(
-                    session, draw, layers, dl, spec, *opacity, in_layer,
+                    session,
+                    draw,
+                    layers,
+                    dl,
+                    spec,
+                    *opacity,
+                    (idx, in_layer),
                 )?;
             }
             PaintCmd::DropShadow {

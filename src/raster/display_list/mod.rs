@@ -1,3 +1,5 @@
+#[cfg(feature = "gpu")]
+mod backdrop;
 mod charge;
 mod constant_paint;
 #[cfg(test)]

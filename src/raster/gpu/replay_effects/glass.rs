@@ -21,6 +21,7 @@ use super::passes::{
     Region, begin_cleared_pass, bind_group, covers_cost, frame_region, size_of_texture,
     upload_uniform, view_of,
 };
+use super::redrawn::Redrawn;
 use crate::error::DesignResult;
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule};
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma, is_upright_glass};
@@ -131,7 +132,7 @@ fn outline_of(spec: &BgBlurSpec) -> EffectSource {
     }
 }
 
-/// Shows the blurred canvas behind the current frame inside the path, under the active clips; `in_layer` if the glass belongs to a layer, open or not.
+/// Shows the blurred canvas behind the current frame inside the path, under the active clips; `below` is the command that starts its node, and it is `in_layer` if it belongs to a layer, open or not.
 pub fn apply_background_blur(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -139,7 +140,7 @@ pub fn apply_background_blur(
     dl: &DisplayList,
     spec: &BgBlurSpec,
     opacity: f32,
-    in_layer: bool,
+    (below, in_layer): (usize, bool),
 ) -> DesignResult<()> {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 {
@@ -171,6 +172,11 @@ pub fn apply_background_blur(
     let origin = session.current_frame()?.origin;
     let radius = f64::from(spec.radius) * f64::from(session.eff_scale);
     let lattice = Lattice::of_glass(radius, spec.is_rect && !in_layer, spec.is_in_round_clip);
+    if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, below, glass, whole)? {
+        let (axes, cells) = redrawn.blurred(session, lattice, seen)?;
+        let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
+        return show(session, &flat, seen, steps, (&cells, true), opacity);
+    }
     let axes = [0, 1].map(|axis: usize| {
         let from = f64::from(origin[axis]);
         let on_root = |[low, high]: [i64; 2]| low as i32 + origin[axis]..high as i32 + origin[axis];
@@ -212,7 +218,8 @@ pub fn apply_background_blur(
     let cells = blur_cells(session, lattice, &axes, &canvas, corner)?;
     let is_opaque = canvas.is_opaque;
     drop(canvas);
-    show(session, &flat, seen, &axes, (&cells, is_opaque), opacity)
+    let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
+    show(session, &flat, seen, steps, (&cells, is_opaque), opacity)
 }
 
 /// The box of the glass in pixels of the current frame, as far as the boxes of the open clips leave it: round corners cut neither what is blurred nor how it is weighed.
@@ -274,19 +281,11 @@ fn blur_cells(
         RECORD_BYTES,
         |out, texels| texels.iter().try_for_each(|at| out.write_i32(*at)),
     )?;
-    let columns = across.stored_weights();
-    let columns: Vec<_> = columns
-        .map(|stored| stored.map(|byte| f64::from(byte) / 255.0))
-        .collect();
-    let weights = upload_axes(
-        session,
-        [&columns, &down.weights],
-        RECORD_BYTES,
-        |out, weights| {
-            let mut weights = weights.iter();
-            weights.try_for_each(|weight| out.write_f32(*weight as f32))
-        },
-    )?;
+    let weights = [&across.weights, &down.weights].map(Vec::as_slice);
+    let weights = upload_axes(session, weights, RECORD_BYTES, |out, weights| {
+        let mut weights = weights.iter();
+        weights.try_for_each(|weight| out.write_f32(*weight as f32))
+    })?;
     let glass = &session.pipes.glass;
     let average = canvas.average.as_ref().map(view_of);
     CellPasses {
@@ -304,11 +303,12 @@ fn blur_cells(
     )
 }
 
-/// Blurs the finished cells of pictures, all of which weigh the same.
+/// Blurs the finished cells of pictures; all weigh the same, or as much as their alpha if they are else opaque.
 pub(super) fn blur_picture(
     session: &mut GpuReplaySession<'_>,
     lattice: Lattice,
     cells: PooledTexture,
+    is_opaque: bool,
 ) -> DesignResult<PooledTexture> {
     let size = size_of_texture(&cells);
     let ones = size.map(|side| vec![[1.0_f32; PASS_COUNT]; side as usize]);
@@ -322,7 +322,7 @@ pub(super) fn blur_picture(
         samples: None,
         weights: &weights,
         average: None,
-        is_opaque: false,
+        is_opaque,
     }
     .run(session, lattice, cells, &[&glass.across, &glass.down])
 }
@@ -401,11 +401,10 @@ pub(super) fn show(
     session: &mut GpuReplaySession<'_>,
     flat: &FlattenedPath,
     seen: Region,
-    axes: &[CanvasAxis; 2],
+    steps: [&[CanvasStep]; 2],
     (cells, is_opaque): (&PooledTexture, bool),
     opacity: f32,
 ) -> DesignResult<()> {
-    let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
     let (uniform, steps) = upload_show(session, seen, steps, is_opaque, opacity)?;
     let glass = &session.pipes.glass;
     draw_into_path(

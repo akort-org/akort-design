@@ -2,8 +2,8 @@
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, Paint, PaintKind,
-    Transform2D,
+    AkDesignDocument, BlendMode, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta,
+    Paint, PaintKind, Transform2D, UnloadedLayer,
 };
 use crate::layout::{
     ResolvedOccurrence, compute_transformed_render_bounds, resolve_occurrence,
@@ -169,8 +169,8 @@ fn record_ancestor_fills(
 }
 
 /// Names every node below the export that meets a blur, and every ancestor that draws more than its fills there.
-fn report_left_out(
-    ctx: &mut RecordContext<'_>,
+fn report_left_out<'a>(
+    ctx: &mut RecordContext<'a>,
     target: &StandaloneTarget<'_>,
     page: Option<&PageMeta>,
     mut blurs: Vec<BlurBox>,
@@ -214,7 +214,21 @@ fn report_left_out(
     };
     let is_inner = |id: &NodeId| *id == inner.source_id || *id == inner.node.id;
     let own = page.root_children.iter().position(is_inner);
+    let place = |node: &'a NodeRecord| Some((node.order_key.as_str(), node.wire_guid?));
+    let own_place = doc.nodes.get(&inner.source_id).and_then(place);
+    let mut unloaded = unloaded_layers(doc, page)
+        .take_while(|layer| own_place.is_none_or(|own| layer.key() < own))
+        .peekable();
     for id in page.root_children.iter().take(own.unwrap_or(0)) {
+        let upper = doc.nodes.get(id).and_then(place);
+        while let Some(layer) = unloaded.next_if(|layer| upper.is_some_and(|at| layer.key() < at)) {
+            report_unloaded(ctx, layer, &blurs)?;
+        }
+        // It is loaded without its children, for the sake of one of them.
+        if let Some(layer) = unloaded.next_if(|layer| Some(layer.key()) == upper) {
+            report_unloaded(ctx, layer, &blurs)?;
+            continue;
+        }
         let Some(sibling) = resolve_root_occurrence(doc, resolved, id) else {
             continue;
         };
@@ -222,7 +236,52 @@ fn report_left_out(
         let bounds = shown_page_bounds(doc, resolved, occ_id, source, None);
         report_sibling(ctx, Some(sibling), bounds, None, &blurs)?;
     }
+    for layer in unloaded {
+        report_unloaded(ctx, layer, &blurs)?;
+    }
     Ok(())
+}
+
+/// The layers of `page` that a scoped import left out, from bottom to top.
+fn unloaded_layers<'a>(
+    doc: &'a AkDesignDocument,
+    page: &'a PageMeta,
+) -> impl Iterator<Item = &'a UnloadedLayer> {
+    let message = doc.preserved.as_ref();
+    let message = message.and_then(|kept| kept.wire_store.render_only.as_ref());
+    let facts = message.map(|message| &message.render_facts().unloaded_layers);
+    facts
+        .into_iter()
+        .flat_map(|layers| layers.on_page(&page.id))
+}
+
+/// Like [`report_sibling`]; what the import could not tell counts as met.
+fn report_unloaded(
+    ctx: &mut RecordContext<'_>,
+    layer: &UnloadedLayer,
+    blurs: &[BlurBox],
+) -> DesignResult<()> {
+    let is_met = layer.bounds.is_some_and(|bounds| {
+        let mut blurs = blurs.iter();
+        blurs.any(|blur| overlaps(bounds, blur.bounds))
+    });
+    if !is_met && layer.bounds.is_some() && !layer.may_reach_further {
+        return Ok(());
+    }
+    emit_left_out(ctx, &layer.id, &layer.name, is_met && !layer.may_be_hidden)
+}
+
+fn emit_left_out(
+    ctx: &mut RecordContext<'_>,
+    id: &NodeId,
+    name: &str,
+    is_certain: bool,
+) -> DesignResult<()> {
+    let meets = if is_certain { "meets" } else { "may meet" };
+    let message = format!(
+        "\"{name}\" lies below the exported node and {meets} a background blur in it, which does not see it"
+    );
+    ctx.emit_diag(INCOMPLETE, id.as_str(), message)
 }
 
 fn report_sibling(
@@ -240,8 +299,7 @@ fn report_sibling(
     if !is_met || is_active_sibling_mask(&sibling.node) {
         return Ok(());
     }
-    let message = "this node lies below the exported one and meets a background blur in it, which does not see it";
-    ctx.emit_diag(INCOMPLETE, sibling.node.id.as_str(), message.to_owned())
+    emit_left_out(ctx, &sibling.node.id, &sibling.node.name, true)
 }
 
 fn report_more_than_fills(

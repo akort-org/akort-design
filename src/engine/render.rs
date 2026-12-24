@@ -401,3 +401,7 @@ impl RenderAndCompare for DesignEngine {
         Ok(Some(Box::new(self.open_target_session(targets)?)))
     }
 }
+
+#[cfg(test)]
+#[path = "render_backdrop_tests.rs"]
+mod backdrop_tests;

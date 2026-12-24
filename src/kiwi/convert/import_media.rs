@@ -9,7 +9,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs_section::{FileSection, STREAM_CHUNK_BYTES, design_from_io};
 use crate::ir::{
     AssetSnapshot, AssetSourceHandle, AssetStore, AssetStream, AssetStreamSource, CompactWireStore,
-    FigMetaJson,
+    FigMetaJson, UnloadedLayers,
 };
 use crate::kiwi::render_scan::{FileIndex, RenderScope, ScopedMessage, read_scoped_message};
 use crate::kiwi::schema_table::{KiwiSchema, decode_binary_schema_with_limits};
@@ -57,6 +57,7 @@ pub(super) struct ImportedMessage {
     pub(super) store_reservation: MemoryReservation,
     /// Set for a render-only import.
     pub(super) file: Option<FileIndex>,
+    pub(super) layers_below: Option<(UnloadedLayers, MemoryReservation)>,
 }
 
 impl ImportedMessage {
@@ -97,6 +98,7 @@ impl ImportedMessage {
             store,
             store_reservation,
             file: None,
+            layers_below: None,
         })
     }
 
@@ -114,6 +116,7 @@ impl ImportedMessage {
             store,
             store_reservation,
             file,
+            layers_below,
         } = read_scoped_message(split.data, &schema, scope, budget, limits)?;
         Ok(Self {
             container_version: split.version,
@@ -125,6 +128,7 @@ impl ImportedMessage {
             store,
             store_reservation,
             file: Some(file),
+            layers_below,
         })
     }
 }

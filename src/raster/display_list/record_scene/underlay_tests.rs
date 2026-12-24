@@ -2,7 +2,11 @@
 use super::super::record_boolean::test_support::{command_tags, node, solid};
 use super::super::{RecordInputs, record_node_display_list, record_page_display_list};
 use super::*;
-use crate::ir::{ColorRgba, Effect, GradientStop, PageMeta, Stroke, StrokeAlign};
+use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
+use crate::ir::{
+    ColorRgba, Effect, GradientStop, PageMeta, PreservedFigData, RenderFacts,
+    SharedPreservedFigData, Stroke, StrokeAlign, UnloadedLayer, WireGuid,
+};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::raster::display_list::DisplayList;
 use crate::raster::resolve_standalone_target;
@@ -270,4 +274,78 @@ fn an_ancestor_that_draws_more_than_fills_is_named_where_a_blur_reaches_that() {
     // Then the stroke lies over the children.
     nodes[1].clips_content = true;
     assert!(left_out(&export(nodes, &["outer"], None)).is_empty());
+}
+
+#[test]
+fn unloaded_page_layers_are_named_in_place_and_a_doubt_is_reported() {
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let mut charge = budget.try_reserve(0).unwrap();
+    let mut facts = RenderFacts::default();
+    let met = Some([90.0, 90.0, 120.0, 120.0]);
+    for (id, order_key, page, bounds, may_be_hidden) in [
+        (9, "9", "page", met, false),
+        (4, "4", "page", None, false),
+        (2, "2", "page", met, true),
+        (1, "1", "page", met, false),
+        (5, "5", "page", Some([0.0, 0.0, 100.0, 90.0]), false),
+        (6, "6", "other", met, false),
+    ] {
+        let layer = UnloadedLayer {
+            page: NodeId::new(page),
+            order_key: order_key.to_owned(),
+            guid: WireGuid::new(1, id),
+            id: NodeId::new(format!("1:{id}")),
+            name: format!("Layer {id}"),
+            bounds,
+            may_be_hidden,
+            may_reach_further: id == 5,
+        };
+        let layers = &mut facts.unloaded_layers;
+        layers.push(layer, &budget, &mut charge).unwrap();
+    }
+    facts.unloaded_layers.sort();
+    let builder = RetainedMessageBuilder::new(&budget).unwrap();
+    let RetainedMessage {
+        mut message,
+        mut reservation,
+        ..
+    } = builder.finish().unwrap();
+    message
+        .attach_render_facts(facts, charge, &mut reservation)
+        .unwrap();
+    let mut preserved = PreservedFigData::default();
+    preserved.wire_store.render_only = Some(message);
+
+    let placed = |mut node: NodeRecord, id: u32| {
+        node.order_key = id.to_string();
+        node.wire_guid = Some(WireGuid::new(1, id));
+        node
+    };
+    let mut loaded = node("loaded", NodeKind::Rectangle, [90.0, 90.0, 30.0, 30.0], &[]);
+    loaded.fills = vec![solid(1.0)];
+    let nodes = vec![
+        placed(loaded, 3),
+        placed(glass("glass", [100.0, 100.0, 40.0, 20.0]), 8),
+    ];
+    let list = with_doc(nodes, &["loaded", "glass"], Some(GREY), |doc, inputs| {
+        let doc = AkDesignDocument {
+            preserved: Some(SharedPreservedFigData::new(preserved)),
+            ..doc.clone()
+        };
+        let inputs = RecordInputs {
+            doc: &doc,
+            ..inputs
+        };
+        let target = NodeId::new("glass");
+        let target = resolve_standalone_target(&doc, inputs.resolved, &target).unwrap();
+        record_node_display_list(inputs, &target, None).unwrap().0
+    });
+    assert_eq!(left_out(&list), ["1:1", "1:2", "loaded", "1:4", "1:5"]);
+    let doubts: Vec<_> = list
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.code == "BlurBackdropIncomplete")
+        .map(|diag| diag.message.contains(" may meet "))
+        .collect();
+    assert_eq!(doubts, [false, true, false, true, true]);
 }

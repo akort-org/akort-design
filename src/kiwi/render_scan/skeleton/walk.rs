@@ -79,6 +79,8 @@ enum Role {
     Derived,
     FillGeometry,
     StrokeGeometry,
+    /// `Effect.type`.
+    EffectType,
 }
 
 impl Role {
@@ -87,6 +89,7 @@ impl Role {
             name if UNFOLLOWED_FIELDS.contains(&name) => Self::Unfollowed,
             "alias" => Self::Alias,
             "colorVar" => Self::PaintToken,
+            "type" if def_name == "Effect" => Self::EffectType,
             _ if def_name != "NodeChange" => Self::Plain,
             "fillPaints" | "strokePaints" => Self::Paints,
             "variableConsumptionMap" | "parameterConsumptionMap" => Self::VariableBindings,
@@ -130,7 +133,7 @@ impl Context {
     fn enter(self, role: Role) -> Self {
         let inner = Self { top: false, ..self };
         match role {
-            Role::Plain | Role::FillGeometry | Role::StrokeGeometry => inner,
+            Role::Plain | Role::FillGeometry | Role::StrokeGeometry | Role::EffectType => inner,
             Role::Unfollowed => Self {
                 follow: false,
                 unbound: true,
@@ -181,6 +184,8 @@ struct FieldPlan {
     has_guids: bool,
     /// The field is or contains a blob index.
     has_blobs: bool,
+    /// The field is or contains the type of an effect.
+    has_effects: bool,
     /// Position in `KiwiSchema::defs` of the struct or message the field holds.
     child: usize,
 }
@@ -218,6 +223,7 @@ pub(super) struct RecordPlan {
     frame: Option<u32>,
     styles: [Option<u32>; 4],
     plain_shapes: [Option<u32>; PLAIN_SHAPES.len()],
+    background_blur: Option<u32>,
     pub(super) removed: Option<u32>,
 }
 
@@ -239,6 +245,14 @@ impl RecordPlan {
         let is_guid = |field: &KiwiField| type_name(field) == Some("GUID");
         let count = schema.defs.len();
         let (mut guids, mut blobs) = (vec![false; count], vec![false; count]);
+        let mut effects = vec![false; count];
+        let is_effect_type = |def_name: &str, field: &KiwiField| {
+            Role::of(def_name, &field.name) == Role::EffectType
+                && !field.is_array
+                && type_name(field)
+                    .and_then(|name| schema.definition(name).ok())
+                    .is_some_and(|def| def.kind == KiwiDefKind::Enum)
+        };
         let mut changed = true;
         while changed {
             changed = false;
@@ -251,9 +265,14 @@ impl RecordPlan {
                     let has_guids = is_guid(field) || child.is_some_and(|c| guids[c]);
                     let has_blobs = is_known_blob_index_field(&def.name, field)
                         || child.is_some_and(|c| blobs[c]);
-                    changed |= (has_guids && !guids[at]) || (has_blobs && !blobs[at]);
+                    let has_effects =
+                        is_effect_type(&def.name, field) || child.is_some_and(|c| effects[c]);
+                    changed |= (has_guids && !guids[at])
+                        || (has_blobs && !blobs[at])
+                        || (has_effects && !effects[at]);
                     guids[at] |= has_guids;
                     blobs[at] |= has_blobs;
+                    effects[at] |= has_effects;
                 }
             }
         }
@@ -268,6 +287,8 @@ impl RecordPlan {
                     is_blob,
                     has_guids: is_guid || child.is_some_and(|c| guids[c]),
                     has_blobs: is_blob || child.is_some_and(|c| blobs[c]),
+                    has_effects: is_effect_type(&def.name, field)
+                        || child.is_some_and(|c| effects[c]),
                     child: child.unwrap_or_default(),
                 }
             });
@@ -294,6 +315,10 @@ impl RecordPlan {
             frame: enum_id("type", "FRAME"),
             styles: ["FILL", "TEXT", "EFFECT", "GRID"].map(|style| enum_id("styleType", style)),
             plain_shapes: PLAIN_SHAPES.map(|shape| enum_id("type", shape)),
+            background_blur: schema
+                .field_of("Effect", "type")
+                .and_then(type_name)
+                .and_then(|name| schema.enum_value(name, "BACKGROUND_BLUR")),
             removed: enum_id("phase", "REMOVED"),
         })
     }
@@ -389,6 +414,7 @@ pub(super) struct Head {
     has_dashes: bool,
     has_radius: bool,
     has_smoothing: bool,
+    pub(super) blurs_backdrop: bool,
 }
 
 type DefOf<'i, 's> = <&'i SchemaIndex<'s> as SchemaView<'s>>::Def;
@@ -455,6 +481,7 @@ struct RefWalker<'a, 'i, 's> {
     budget: &'a RequestMemoryBudget,
     reservation: &'a mut MemoryReservation,
     binds: bool,
+    blurs_backdrop: bool,
     /// Where `blob_refs` holds the record's own `fillGeometry` and `strokeGeometry`.
     fill_outlines: Range<usize>,
     stroke_outlines: Range<usize>,
@@ -492,8 +519,14 @@ impl<'i, 's> RefWalker<'_, 'i, 's> {
         }
         let context = context.enter(plan.role);
         let needs_guids = context.follow || context.in_value || context.binds;
-        if !plan.has_blobs && !(plan.has_guids && needs_guids) {
+        let has_effects = plan.has_effects && context.follow;
+        if !plan.has_blobs && !has_effects && !(plan.has_guids && needs_guids) {
             return skip_field(index, field, r, depth);
+        }
+        if plan.role == Role::EffectType && has_effects {
+            let kind = Some(r.read_var_uint()?);
+            self.blurs_backdrop |= kind == self.plan.background_blur;
+            return Ok(());
         }
         let kiwi = index.kiwi_field(field);
         let count = element_count(kiwi, r)?;
@@ -586,6 +619,7 @@ impl SkeletonBuilder<'_> {
             budget,
             reservation: &mut self.reservation,
             binds: false,
+            blurs_backdrop: false,
             fill_outlines: 0..0,
             stroke_outlines: 0..0,
         };
@@ -644,6 +678,7 @@ impl SkeletonBuilder<'_> {
             )));
         }
         let binds = walker.binds;
+        head.blurs_backdrop = walker.blurs_backdrop;
         let (fills, strokes) = (walker.fill_outlines, walker.stroke_outlines);
         // The type may follow the record's own outlines, so they are taken out again only here.
         if head.node_type.is_some() && plan.plain_shapes.contains(&head.node_type) {

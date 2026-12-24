@@ -51,6 +51,8 @@ pub(crate) struct SkeletonNode {
     /// The record itself uses a variable or a shared style.
     pub(crate) binds: bool,
     pub(crate) is_removed: bool,
+    /// An effect in the record, of the node or of an override, is a background blur, shown or not.
+    pub(crate) blurs_backdrop: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<SkeletonNode>() == 36);
@@ -325,6 +327,7 @@ impl<'a> SkeletonBuilder<'a> {
             class: self.plan.class_of(&head),
             binds,
             is_removed: head.phase.is_some() && head.phase == self.plan.removed,
+            blurs_backdrop: head.blurs_backdrop,
         };
         let span = NodeSpan {
             refs_end: to_u32(self.refs.len())?,

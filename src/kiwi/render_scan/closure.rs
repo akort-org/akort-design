@@ -5,6 +5,8 @@ use crate::kiwi::schema_table::{alloc_exact_vec_budgeted, push_budgeted};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::RenderScope;
+use super::layer_reach::Item;
+use super::page_layers::layers_below;
 use super::skeleton::{RecordClass, Skeleton};
 
 /// The records and blobs to copy; both lists are strictly ascending.
@@ -16,12 +18,27 @@ pub(crate) struct KeptRecords {
     pub(crate) blobs: Vec<u32>,
     /// Index of the target that has no place under a page root, which is why every record was kept.
     pub(crate) unplaced_target: Option<usize>,
+    /// What a background blur of a target may see on its page and is not kept, sorted by record.
+    pub(crate) layers_below: Vec<Item>,
+    layers_res: Option<MemoryReservation>,
     _reservation: MemoryReservation,
 }
 
 impl KeptRecords {
     pub(crate) fn contains_record(&self, record_order: u32) -> bool {
         self.records.binary_search(&record_order).is_ok()
+    }
+
+    /// Leaves none behind; the reservation covers the list.
+    pub(super) fn take_layers_below(
+        &mut self,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<(Vec<Item>, MemoryReservation)> {
+        let reservation = match self.layers_res.take() {
+            Some(reservation) => reservation,
+            None => budget.try_reserve(0)?,
+        };
+        Ok((std::mem::take(&mut self.layers_below), reservation))
     }
 
     pub(crate) fn contains_blob(&self, index: u32) -> bool {
@@ -70,7 +87,11 @@ pub(crate) fn select_records(
     {
         closure.keep(root, Mark::Subtree)?;
     }
-    closure.finish()
+    let mut kept = closure.finish()?;
+    let (below, below_res) = layers_below(skeleton, &seeds, &kept, budget)?;
+    kept.layers_below = below;
+    kept.layers_res = Some(below_res);
+    Ok(kept)
 }
 
 fn keep_everything(
@@ -89,6 +110,8 @@ fn keep_everything(
         records,
         blobs,
         unplaced_target,
+        layers_below: Vec::new(),
+        layers_res: None,
         _reservation: reservation,
     })
 }
@@ -206,6 +229,8 @@ impl<'a> Closure<'a> {
             records,
             blobs,
             unplaced_target: None,
+            layers_below: Vec::new(),
+            layers_res: None,
             _reservation: reservation,
         })
     }
@@ -408,6 +433,8 @@ mod tests {
             records: vec![0, 4, 9],
             blobs: vec![2],
             unplaced_target: None,
+            layers_below: Vec::new(),
+            layers_res: None,
             _reservation: RequestMemoryBudget::new(0).try_reserve(0).unwrap(),
         };
         assert!(kept.contains_record(4) && !kept.contains_record(2));

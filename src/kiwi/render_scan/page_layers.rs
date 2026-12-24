@@ -1,0 +1,295 @@
+//! Reads, of the page layers below a target that are not kept, what tells whether a background blur meets them.
+use crate::error::DesignResult;
+use crate::ir::{NodeId, UnloadedLayer, UnloadedLayers, WireGuid};
+use crate::kiwi::convert::page_layers::LayerProjector;
+use crate::kiwi::schema_table::{
+    FieldSelection, KiwiSchema, SchemaIndex, alloc_exact_vec_budgeted, decode_selected_exact,
+    push_budgeted,
+};
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+
+use super::closure::KeptRecords;
+use super::layer_reach::{Item, Part, reach_of_layers};
+use super::skeleton::{RecordClass, Skeleton};
+
+/// Name, visibility and all that moves the edges of a layer, but none of its content.
+const LAYER_FIELDS: &[&str] = &[
+    "type",
+    "name",
+    "visible",
+    "opacity",
+    "size",
+    "transform",
+    "mask",
+    "variableConsumptionMap",
+    "parameterConsumptionMap",
+    "effects",
+    "frameMaskDisabled",
+    "resizeToFit",
+    "strokePaints.type",
+    "strokePaints.visible",
+    "strokeWeight",
+    "strokeAlign",
+    "strokeCap",
+    "strokeJoin",
+    "miterLimit",
+    "borderStrokeWeightsIndependent",
+    "borderTopWeight",
+    "borderRightWeight",
+    "borderBottomWeight",
+    "borderLeftWeight",
+];
+
+/// The layers below the topmost of `roots` on each page that are not kept whole, each with all records under it.
+///
+/// Sorted by record; empty if no kept record has a background blur.
+pub(super) fn layers_below(
+    skeleton: &Skeleton,
+    roots: &[u32],
+    kept: &KeptRecords,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<Item>, MemoryReservation)> {
+    let mut reservation = budget.try_reserve(0)?;
+    let mut below: Vec<Item> = Vec::new();
+    let mut records = kept.records.iter();
+    if !records.any(|&record| skeleton.node(record).blurs_backdrop) {
+        return Ok((below, reservation));
+    }
+    // In the order of `children_by_parent` in the import.
+    let place = |record: u32| (skeleton.position_of(record), skeleton.node(record).guid);
+    for (at, &root) in roots.iter().enumerate() {
+        let page = skeleton.parent_of(root).filter(|&at| skeleton.is_page(at));
+        let shares_page = |&other: &u32| skeleton.parent_of(other) == page;
+        let Some(page) = page.filter(|_| !roots[..at].iter().any(&shares_page)) else {
+            continue;
+        };
+        let on_page = roots.iter().copied().filter(shares_page);
+        let top = on_page.map(place).max();
+        for &layer in skeleton.children_of(page) {
+            if skeleton.node(layer).class != RecordClass::Scene || Some(place(layer)) >= top {
+                continue;
+            }
+            let first = below.len();
+            let mut next = first;
+            push_budgeted(
+                &mut below,
+                Item::layer(layer),
+                usize::MAX,
+                budget,
+                &mut reservation,
+            )?;
+            while let Some(parent) = below.get(next).map(|item| item.record) {
+                next += 1;
+                for &child in skeleton.children_of(parent) {
+                    let item = Item::under(parent, child);
+                    push_budgeted(&mut below, item, usize::MAX, budget, &mut reservation)?;
+                }
+            }
+            // One that is needed elsewhere may be kept without its children.
+            if below[first..]
+                .iter()
+                .all(|item| kept.contains_record(item.record))
+            {
+                below.truncate(first);
+            }
+        }
+    }
+    below.sort_unstable_by_key(|item| item.record);
+    Ok((below, reservation))
+}
+
+/// Takes the layers out of the records of the second pass.
+pub(super) struct LayerReader<'a> {
+    index: SchemaIndex<'a>,
+    fields: FieldSelection,
+    projector: LayerProjector<'a>,
+    items: Vec<Item>,
+    /// How many of `items` are read.
+    read: usize,
+    /// By record; the name and visibility come from the record, the rest from the skeleton.
+    layers: Vec<(u32, UnloadedLayer)>,
+    budget: &'a RequestMemoryBudget,
+    limits: &'a DesignLimits,
+    _reservation: MemoryReservation,
+    _schema_reservation: MemoryReservation,
+}
+
+impl<'a> LayerReader<'a> {
+    /// `None` when `kept` asks for no layer, so that a target without a background blur pays nothing.
+    pub(super) fn new(
+        schema: &'a KiwiSchema,
+        skeleton: &Skeleton,
+        kept: &mut KeptRecords,
+        budget: &'a RequestMemoryBudget,
+        limits: &'a DesignLimits,
+    ) -> DesignResult<Option<Self>> {
+        let (items, mut reservation) = kept.take_layers_below(budget)?;
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let _schema_reservation = budget.try_reserve(SchemaIndex::estimated_bytes(schema))?;
+        let id_of = |guid: WireGuid| match skeleton.semantic_ids.get(&guid) {
+            Some(id) => NodeId::from(id.clone()),
+            None => NodeId::new(guid.to_string()),
+        };
+        let tops = || items.iter().filter(|item| item.parent.is_none());
+        let mut layers = alloc_exact_vec_budgeted(tops().count(), budget, &mut reservation)?;
+        for item in tops() {
+            let node = skeleton.node(item.record);
+            let layer = UnloadedLayer {
+                page: id_of(node.parent.unwrap_or_default()),
+                order_key: skeleton.position_of(item.record).to_owned(),
+                guid: node.guid,
+                id: id_of(node.guid),
+                name: String::new(),
+                bounds: None,
+                may_be_hidden: false,
+                may_reach_further: false,
+            };
+            layers.push((item.record, layer));
+        }
+        Ok(Some(Self {
+            index: SchemaIndex::new(schema),
+            fields: FieldSelection::new(schema, "NodeChange", LAYER_FIELDS)?,
+            projector: LayerProjector::new(schema, limits),
+            items,
+            read: 0,
+            layers,
+            budget,
+            limits,
+            _reservation: reservation,
+            _schema_reservation,
+        }))
+    }
+
+    pub(super) fn push_record(&mut self, bytes: &[u8], record_order: u32) -> DesignResult<()> {
+        let Some(&item) = self.items.get(self.read) else {
+            return Ok(());
+        };
+        if item.record != record_order {
+            return Ok(());
+        }
+        let is_cut = item.is_cut_by_parent(&self.items);
+        self.read += 1;
+        if is_cut {
+            self.items[self.read - 1].part = Part::Cut;
+            return Ok(());
+        }
+        let (budget, limits) = (self.budget, self.limits);
+        let (index, fields) = (&self.index, &self.fields);
+        let (nc, _nc_res) =
+            decode_selected_exact(index, "NodeChange", fields, bytes, budget, limits)?;
+        let node = self.projector.project(&nc, budget)?;
+        let is_layer = item.parent.is_none();
+        self.items[self.read - 1].part = Part::of(&nc, &node, is_layer);
+        let at = self
+            .layers
+            .binary_search_by_key(&record_order, |(record, _)| *record);
+        if let Ok(at) = at {
+            let layer = &mut self.layers[at].1;
+            layer.may_be_hidden = !(node.visible && node.opacity > 0.0);
+            layer.name = node.name;
+        }
+        Ok(())
+    }
+
+    /// The layers that may be seen, and how many records were not found; the reservation covers them.
+    pub(super) fn finish(mut self) -> DesignResult<((UnloadedLayers, MemoryReservation), usize)> {
+        reach_of_layers(&self.items, &mut self.layers);
+        let mut held = self.budget.try_reserve(0)?;
+        let mut out = UnloadedLayers::default();
+        let items = &self.items;
+        for (record, layer) in self.layers {
+            let at = items.binary_search_by_key(&record, |item| item.record);
+            if at.is_ok_and(|at| !matches!(items[at].part, Part::Cut)) {
+                out.push(layer, self.budget, &mut held)?;
+            }
+        }
+        out.sort();
+        Ok(((out, held), self.items.len() - self.read))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::skeleton::tests::fixture::{Record, list, object, scan};
+    use super::super::{RenderScope, select_records};
+    use super::*;
+    use crate::kiwi::schema_table::KiwiValue;
+
+    fn effects(kind: &str) -> KiwiValue {
+        list([object([("type", KiwiValue::enum_named(kind))])])
+    }
+
+    fn blurred(record: Record) -> Record {
+        record.with("effects", effects("BACKGROUND_BLUR"))
+    }
+
+    fn frame(id: u32, page: u32, position: &str) -> Record {
+        Record::new(id, "FRAME").under(page, position)
+    }
+
+    /// Two pages, `1:1` and `1:2`, with `records` after them.
+    fn below(records: impl IntoIterator<Item = Record>, targets: &[&str], whole: bool) -> Vec<u32> {
+        let budget = RequestMemoryBudget::default();
+        let pages = [
+            Record::new(0, "DOCUMENT"),
+            Record::new(1, "CANVAS").under(0, "!"),
+            Record::new(2, "CANVAS").under(0, "\""),
+        ];
+        let skeleton = scan(pages.into_iter().chain(records), &budget);
+        let scope = RenderScope::Targets {
+            targets,
+            whole_pages: whole,
+        };
+        let kept = select_records(&skeleton, scope, &budget).unwrap();
+        let layers = kept.layers_below.iter();
+        let layers = layers.filter(|item| item.parent.is_none());
+        layers
+            .map(|item| skeleton.node(item.record).guid.local_id)
+            .collect()
+    }
+
+    fn two_pages() -> Vec<Record> {
+        vec![
+            frame(14, 1, "%"),
+            blurred(frame(13, 1, "$")),
+            frame(11, 1, "\""),
+            frame(10, 1, "!"),
+            frame(15, 10, "!"),
+            frame(12, 1, "#").removed(),
+            frame(20, 2, "!"),
+            blurred(frame(21, 2, "\"")),
+        ]
+    }
+
+    #[test]
+    fn only_page_layers_under_the_topmost_target_are_read() {
+        assert_eq!(below(two_pages(), &["1:13"], false), [11, 10]);
+        assert_eq!(below(two_pages(), &["1:13", "1:11"], false), [10]);
+        assert_eq!(below(two_pages(), &["1:21", "1:13"], false), [11, 10, 20]);
+        assert!(below(two_pages(), &["1:13"], true).is_empty());
+        assert!(below(two_pages(), &["1:1"], false).is_empty());
+        assert!(below(two_pages(), &["1:14"], false).is_empty());
+        assert!(below(two_pages(), &["nope"], false).is_empty());
+    }
+
+    #[test]
+    fn a_blur_counts_wherever_a_kept_record_states_it() {
+        let master = Record::new(30, "SYMBOL").under(2, "!");
+        let instance = |id| frame(id, 1, "\"").instance_of(30);
+        let of = |records: Vec<Record>| below(records, &["1:11"], false);
+        let floor = || frame(10, 1, "!");
+        assert!(of(vec![floor(), instance(11), master.clone()]).is_empty());
+        assert_eq!(of(vec![floor(), instance(11), blurred(master)]), [10]);
+
+        let row = |kind| {
+            let row = object([("effects", effects(kind))]);
+            frame(11, 1, "\"").with("symbolData", object([("symbolOverrides", list([row]))]))
+        };
+        assert_eq!(of(vec![floor(), row("BACKGROUND_BLUR")]), [10]);
+        for kind in ["FOREGROUND_BLUR", "DROP_SHADOW"] {
+            assert!(of(vec![floor(), row(kind)]).is_empty(), "{kind}");
+        }
+    }
+}

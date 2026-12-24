@@ -1,5 +1,7 @@
 //! Scoped render-only import: one streamed pass indexes the message, a second one copies the records in scope.
 pub(crate) mod closure;
+mod layer_reach;
+mod page_layers;
 pub(crate) mod skeleton;
 pub(crate) mod window;
 
@@ -8,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
 use crate::ir::{
-    CompactWireStore, SourceId, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice,
+    CompactWireStore, SourceId, UnloadedLayers, WireBlobSlice, WireByteRange, WireGuid,
+    WireNodeSlice,
 };
 use crate::kiwi::schema_table::{KiwiSchema, alloc_exact_vec_budgeted};
 use crate::kiwi::wire::reserve_additional;
@@ -16,6 +19,7 @@ use crate::kiwi::wire::stream_read::KiwiDataChunk;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use closure::{KeptRecords, select_records};
+use page_layers::LayerReader;
 use skeleton::{Skeleton, SkeletonBuilder};
 use window::scan_message_records;
 
@@ -71,6 +75,8 @@ pub(crate) struct ScopedMessage {
     /// Covers `store`.
     pub(crate) store_reservation: MemoryReservation,
     pub(crate) file: FileIndex,
+    /// The unkept layers below the targets with their charge; `None` unless a kept record has a background blur.
+    pub(crate) layers_below: Option<(UnloadedLayers, MemoryReservation)>,
 }
 
 /// Facts about the whole file that the kept records alone cannot tell.
@@ -99,7 +105,7 @@ pub(crate) fn read_scoped_message(
     let totals = scan_message_records(data.open(budget)?, schema, limits, budget, &mut builder)?;
     check_count(totals.blobs as usize, limits.max_kiwi_scan_records)?;
     let skeleton = builder.finish()?;
-    let kept = select_records(&skeleton, scope, budget)?;
+    let mut kept = select_records(&skeleton, scope, budget)?;
     check_count(kept.records.len(), limits.max_node_changes)?;
     check_count(kept.blobs.len(), limits.max_node_changes)?;
 
@@ -113,6 +119,7 @@ pub(crate) fn read_scoped_message(
             is_removed: node.is_removed,
         }
     }));
+    let layers = LayerReader::new(schema, &skeleton, &mut kept, budget, limits)?;
     let file = FileIndex::new(skeleton, &kept, scope, budget)?;
 
     let mut copier = RecordCopier {
@@ -122,9 +129,16 @@ pub(crate) fn read_scoped_message(
         node_slices: BTreeMap::new(),
         budget,
         slices_res: budget.try_reserve(0)?,
+        layers,
     };
     let copied = scan_message_records(data.open(budget)?, schema, limits, budget, &mut copier)?;
-    if copied != totals || copier.heads.len() != 0 {
+    let (layers_below, missing) = copier
+        .layers
+        .take()
+        .map(LayerReader::finish)
+        .transpose()?
+        .unzip();
+    if copied != totals || copier.heads.len() != 0 || missing.is_some_and(|count| count != 0) {
         return Err(DesignError::Internal(format!(
             "the second pass over the message read {copied:?} after {totals:?}"
         )));
@@ -134,6 +148,7 @@ pub(crate) fn read_scoped_message(
         store,
         store_reservation,
         file,
+        layers_below,
     })
 }
 
@@ -233,6 +248,7 @@ struct RecordCopier<'a> {
     node_slices: BTreeMap<WireGuid, Vec<WireNodeSlice>>,
     budget: &'a RequestMemoryBudget,
     slices_res: MemoryReservation,
+    layers: Option<LayerReader<'a>>,
 }
 
 impl RecordCopier<'_> {
@@ -260,6 +276,9 @@ impl RecordSink for RecordCopier<'_> {
         _range: WireByteRange,
         record_order: u32,
     ) -> DesignResult<()> {
+        if let Some(layers) = &mut self.layers {
+            layers.push_record(bytes, record_order)?;
+        }
         let next = self.heads.as_slice().first().copied();
         let Some(head) = next.filter(|head| head.record_order == record_order) else {
             return Ok(());

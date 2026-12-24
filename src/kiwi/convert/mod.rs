@@ -16,6 +16,7 @@ mod legacy_upgrade;
 mod node_export;
 mod node_import;
 mod override_paths;
+pub(crate) mod page_layers;
 mod paints;
 mod path_encode;
 mod raw_match;

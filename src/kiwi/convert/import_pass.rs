@@ -160,6 +160,7 @@ pub(super) fn import_fig_inner(
         store: mut wire_store,
         store_reservation: mut wire_store_res,
         file,
+        layers_below,
     } = message;
 
     let records = match &wire_store.render_only {
@@ -632,6 +633,10 @@ pub(super) fn import_fig_inner(
         )?;
     }
     drop(scene_slices_res);
+    if let Some((layers, charge)) = layers_below {
+        facts.unloaded_layers = layers;
+        facts_res.absorb(charge);
+    }
     drop((style_paints, style_paints_res));
     drop((preserved_prop_defs, prop_defs_res));
     let asset_diagnostics = decoder.into_asset_diagnostics();

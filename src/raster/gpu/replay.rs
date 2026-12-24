@@ -18,7 +18,7 @@ use super::replay_supersample::{
     sliced_pyramids, step_diagnostic,
 };
 use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan};
-use super::{GpuWorkTracker, LargeBlurs};
+use super::{GpuWorkTracker, LargeBlurs, WORK_LIMIT};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D, extend_diagnostics_dedup,
@@ -549,7 +549,7 @@ fn copy_core(
     Ok(())
 }
 
-/// Draws all slices of one attempt, whose work counts together, on top of `work`.
+/// Draws all slices of one attempt on top of `work`, which counts for all of them together unless the plan splits it.
 async fn replay_frame(
     resources: &mut GpuReplayResources<'_>,
     dl: &DisplayList,
@@ -562,6 +562,9 @@ async fn replay_frame(
         if index > 0 {
             // Only what the GPU is done with can make room for layers of another size.
             wait_for_submitted_work_async(resources.ctx).await?;
+            if frame.plan.splits_work {
+                work.restart_texel_ops();
+            }
         }
         let (output, work) = (&mut output, &mut work);
         replay_slice(resources, dl, frame, slice, output, work, diagnostics)?;
@@ -573,7 +576,7 @@ async fn replay_frame(
 /// CPU would be, and adds the recorded and the replay diagnostics without duplicates.
 ///
 /// A 2x frame that needs too much memory is drawn in slices. One that still runs out of it is retried
-/// in smaller slices, and one over the texel cap with pyramid blurs; only then does 1x replace them.
+/// in smaller slices, and one over the texel cap in slices with a cap of their own and then with pyramid blurs; only then does 1x replace them.
 pub async fn render_display_list_to_texture_async(
     mut resources: GpuReplayResources<'_>,
     dl: &DisplayList,
@@ -629,10 +632,10 @@ pub async fn render_display_list_to_texture_async(
         // Submissions in flight still hold host budget and VRAM that the retry needs.
         wait_for_submitted_work_async(ctx).await?;
         resources.pool.trim();
-        let smaller = if limit == VRAM_LIMIT {
-            planner.smaller(&plan)?
-        } else {
-            None
+        let smaller = match limit {
+            VRAM_LIMIT => planner.smaller(&plan)?,
+            WORK_LIMIT => planner.lighter(&plan)?,
+            _ => None,
         };
         let step = if let Some(smaller) = smaller {
             plan = smaller;

@@ -405,7 +405,7 @@ fn a_target_wider_than_half_the_device_limit_stays_at_2x_in_slices() {
 }
 
 #[test]
-fn slices_share_the_images_and_the_work_cap_of_their_frame() {
+fn slices_share_the_images_of_their_frame_and_its_work_cap_while_they_can() {
     const SCREEN: [u32; 2] = [1974, 1525];
     let Some(mut rig) = Rig::new("slices_share_the_images_and_the_work_cap") else {
         return;
@@ -431,13 +431,14 @@ fn slices_share_the_images_and_the_work_cap_of_their_frame() {
     // 3948 x 3050 texels in roots of at most 2048: one submission each, and the upload once.
     assert_eq!([submitted(), submitted()], [5, 4]);
 
-    // No slice alone comes near the cap, but the frame does not fit it.
+    // No slice alone comes near the cap, but the frame does not fit it, so each gets one for itself.
     let dl = multiplied(80, [0.0, 0.0, 1974.0, 1525.0]);
     let mut found = Vec::new();
     render(&mut rig, &dl, view, &mut found);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].code, "GpuSupersampleFallback");
+    assert_eq!(found[0].code, "GpuSliceRetry");
     assert!(found[0].message.contains("MAX_GPU_TEXEL_OPS"), "{found:?}");
+    assert!(found[0].message.contains("in 4 slices"), "{found:?}");
 }
 
 #[test]
@@ -572,7 +573,7 @@ fn work_and_memory_of_a_double_size_frame_follow_what_is_visible() {
 }
 
 #[test]
-fn blends_that_cover_the_whole_frame_still_report_the_fallback() {
+fn blends_over_the_whole_frame_that_exceed_the_work_cap_stay_at_2x_in_slices() {
     const SCREEN: [u32; 2] = [1974, 1525];
     let Some(mut rig) = Rig::new("blends_that_cover_the_whole_frame") else {
         return;
@@ -583,8 +584,9 @@ fn blends_that_cover_the_whole_frame_still_report_the_fallback() {
     let view = target([1.0, 0.0, 0.0], 1.0, SCREEN);
     let pixels = render(&mut rig, &dl, view, &mut found);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].code, "GpuSupersampleFallback");
+    assert_eq!(found[0].code, "GpuSliceRetry");
     assert!(found[0].message.contains("MAX_GPU_TEXEL_OPS"), "{found:?}");
+    // They end on whole pixels, so that both scales give the same.
     let plain = target([1.0, 0.0, 0.0], PLAIN_SCALE, SCREEN);
     assert!(pixels == render(&mut rig, &dl, plain, &mut Vec::new()));
 }
@@ -593,10 +595,12 @@ fn blends_that_cover_the_whole_frame_still_report_the_fallback() {
 fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
     const BLURS: usize = 4;
     const CLIPS: usize = 400;
+    // Too many even for the largest of the slices that share the work.
+    const BLENDS: usize = 170;
     let Some(mut rig) = Rig::new("a_failed_double_size_pass") else {
         return;
     };
-    rig.budget = RequestMemoryBudget::new(32 * MIB);
+    rig.budget = RequestMemoryBudget::new(64 * MIB);
     // The last blur is approximated, and the clips exceed the texel cap, only at the double size.
     let dl = list(|b| {
         let square = Rect::from_xywh(10.0, 10.0, 980.0, 680.0).unwrap();
@@ -632,6 +636,13 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
         b.push_cmd(fill(page)).unwrap();
         for _ in 0..CLIPS {
             b.push_cmd(PaintCmd::PopClip).unwrap();
+        }
+        for _ in 0..BLENDS {
+            let mut blend = fill(page);
+            if let PaintCmd::FillPath { blend_mode, .. } = &mut blend {
+                *blend_mode = BlendMode::Multiply;
+            }
+            b.push_cmd(blend).unwrap();
         }
     });
     let mut found = Vec::new();

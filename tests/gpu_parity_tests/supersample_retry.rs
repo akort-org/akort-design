@@ -1,4 +1,4 @@
-//! Order in which a frame over the GPU work cap steps down: 2x exact, 2x with pyramid blurs, 1x.
+//! Order in which a frame over the GPU work cap steps down: 2x exact, 2x in slices, 2x with pyramid blurs, 1x.
 
 use akort_design::error::DesignError;
 use akort_design::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, RgbaImage, Transform2D};
@@ -20,8 +20,9 @@ const STACK: usize = 4;
 /// Upper bound of what a shadow costs per pixel besides its blur.
 const SHADOW_OVERHEAD: u64 = 40;
 
-const APPROXIMATED: &str = "GpuBlurApproximation";
-const RETRY: &str = "GpuSupersamplePyramidRetry";
+const SLICES: &str = "GpuSliceRetry";
+/// How many times [`SMALL`] exceeds the cap even in the most slices that a frame is cut into for its work.
+const TOO_MANY: usize = 14;
 const FALLBACK: &str = "GpuSupersampleFallback";
 
 /// [`STACK`] shadows of an almost full-frame white rectangle per radius, all drawn with a Gaussian.
@@ -77,7 +78,8 @@ fn codes(found: &[CapabilityDiagnostic]) -> Vec<&str> {
 fn assert_shows_the_rectangle(image: &RgbaImage) {
     let alpha = |x, y| pixel_at(image, x, y)[3];
     assert!(alpha(512, 256) >= 245, "centre {}", alpha(512, 256));
-    assert!(alpha(0, 0) <= 128, "corner {}", alpha(0, 0));
+    // The more shadows lie over each other, the darker it gets.
+    assert!(alpha(0, 0) <= 150, "corner {}", alpha(0, 0));
 }
 
 /// Needs no GPU.
@@ -87,11 +89,11 @@ fn the_scenes_of_this_file_lie_on_their_side_of_the_cap() {
     // Exact large blurs leave a quarter of the cap to the rest of the frame.
     assert!(large + overhead(1, 2) < MAX_GPU_TEXEL_OPS / 4 * 3);
     assert!(large + small > MAX_GPU_TEXEL_OPS);
-    // The pyramid halves the large blur twice, which leaves far less than a small blur's work.
-    assert!(large / 16 < small);
     assert!(2 * small + overhead(2, 2) < MAX_GPU_TEXEL_OPS);
-    assert!(4 * small > MAX_GPU_TEXEL_OPS);
-    let single = exact_cost(LARGE, 1) + 4 * exact_cost(SMALL, 1) + overhead(5, 1);
+    let many = TOO_MANY as u64;
+    // A quarter of the frame has at least a quarter of the work.
+    assert!(many * small / 4 > MAX_GPU_TEXEL_OPS);
+    let single = exact_cost(LARGE, 1) + many * exact_cost(SMALL, 1) + overhead(TOO_MANY + 1, 1);
     assert!(single < MAX_GPU_TEXEL_OPS);
 }
 
@@ -108,27 +110,31 @@ fn a_frame_that_fits_at_2x_keeps_its_exact_blurs() {
 }
 
 #[test]
-fn a_frame_over_the_cap_is_retried_at_2x_with_pyramid_blurs() {
-    if !require_gpu_or_skip("a_frame_over_the_cap_is_retried_at_2x_with_pyramid_blurs") {
+fn a_frame_over_the_cap_is_retried_at_2x_in_slices_with_exact_blurs() {
+    if !require_gpu_or_skip("a_frame_over_the_cap_is_retried_at_2x_in_slices") {
         return;
     }
-    let (image, found) = render(&[LARGE, SMALL]);
-    assert_eq!(codes(&found), [RETRY, APPROXIMATED], "{found:?}");
-    assert!(found.iter().any(|d| {
-        d.code == RETRY
-            && d.message.contains("MAX_GPU_TEXEL_OPS")
-            && d.message.contains(&format!("> {MAX_GPU_TEXEL_OPS})"))
-    }));
-    assert_shows_the_rectangle(&image);
+    for radii in [&[LARGE, SMALL][..], &[LARGE, SMALL, SMALL, SMALL, SMALL]] {
+        let (image, found) = render(radii);
+        assert_eq!(codes(&found), [SLICES], "{radii:?}: {found:?}");
+        assert!(found.iter().any(|d| {
+            d.code == SLICES
+                && d.message.contains("MAX_GPU_TEXEL_OPS")
+                && d.message.contains(&format!("> {MAX_GPU_TEXEL_OPS})"))
+        }));
+        assert_shows_the_rectangle(&image);
+    }
 }
 
 #[test]
-fn a_frame_over_the_cap_even_with_pyramid_blurs_falls_back_to_1x() {
-    if !require_gpu_or_skip("a_frame_over_the_cap_even_with_pyramid_blurs_falls_back_to_1x") {
+fn a_frame_over_the_cap_even_in_slices_falls_back_to_1x() {
+    if !require_gpu_or_skip("a_frame_over_the_cap_even_in_slices_falls_back_to_1x") {
         return;
     }
     // Without a large blur the pyramid retry would repeat the failed frame, so it is left out.
-    for radii in [&[LARGE, SMALL, SMALL, SMALL, SMALL][..], &[SMALL; 4]] {
+    let mut with_large = vec![LARGE];
+    with_large.extend([SMALL; TOO_MANY]);
+    for radii in [with_large.as_slice(), &[SMALL; TOO_MANY]] {
         let (image, found) = render(radii);
         // Nothing of the abandoned 2x attempts is reported, as the 1x blurs are exact.
         assert_eq!(codes(&found), [FALLBACK], "{radii:?}: {found:?}");

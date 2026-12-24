@@ -6,7 +6,7 @@ use super::slices::{
     Canvas, ForcedSlices, Frames, SliceLimits, SlicePlan, Slicer, bare_frame_bytes,
     whole_frame_bound,
 };
-use super::{GpuWorkTracker, LargeBlurs, MAX_GPU_SLICE_BYTES};
+use super::{GpuWorkTracker, LargeBlurs, MAX_GPU_SLICE_BYTES, MAX_WORK_SLICES, WORK_LIMIT};
 use crate::error::DesignResult;
 use crate::ir::CapabilityDiagnostic;
 use crate::limits::RequestMemoryBudget;
@@ -141,6 +141,35 @@ impl<'d> SlicePlanner<'d> {
         Ok(smallest.filter(|plan| plan.bytes.is_some_and(|bytes| bytes < needed)))
     }
 
+    /// Slices that share the texel work of `failed`, which exceeded the cap; `None` when they would be too many or need too much memory.
+    pub(super) fn lighter(&mut self, failed: &SlicePlan) -> DesignResult<Option<SlicePlan>> {
+        let count = failed.slices.len();
+        if count > 1 && !failed.splits_work {
+            return Ok(Some(SlicePlan {
+                splits_work: true,
+                ..failed.clone()
+            }));
+        }
+        let wanted = 2 * count;
+        if wanted > MAX_WORK_SLICES {
+            return Ok(None);
+        }
+        let (wanted, limits) = (wanted as u32, self.limits());
+        let slicer = self.slicer()?;
+        // Slices are cut between tiles, of which a flat canvas has too few rows.
+        for grid in [[1, wanted], [2, wanted / 2]] {
+            let plan = slicer.forced(grid, limits)?;
+            let fits = |plan: &SlicePlan| plan.bytes.is_some_and(|bytes| bytes <= limits.bytes);
+            if let Some(plan) = plan.filter(|plan| fits(plan) && plan.slices.len() > count) {
+                return Ok(Some(SlicePlan {
+                    splits_work: true,
+                    ..plan
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Bytes that the textures of a frame of `plan` may take together with idle ones, which the adapter may need elsewhere.
     pub(super) fn pool_limit(&self, plan: &SlicePlan) -> u64 {
         let needed = plan
@@ -192,7 +221,12 @@ pub(super) fn sliced_pyramids(attempt: ReplayAttempt, plan: &SlicePlan) -> Optio
     let decides = attempt == ReplayAttempt::DoubleExact && plan.slices.len() > 1;
     decides.then(|| {
         let usable = (attempt.work()).usable_for_sliced_blurs(plan.drawn_and_shown());
-        plan.pyramids(usable)
+        let shares = if plan.splits_work {
+            plan.slices.len() as u64
+        } else {
+            1
+        };
+        plan.pyramids(usable.saturating_mul(shares))
     })
 }
 
@@ -228,8 +262,7 @@ impl ReplayAttempt {
 
     /// The attempt that follows one that exceeded `limit`; pyramids save only texel operations.
     pub(super) fn after_limit(self, limit: &str, dl: &DisplayList, canvas: &Canvas) -> Self {
-        let helps =
-            self == Self::DoubleExact && limit == "MAX_GPU_TEXEL_OPS" && has_large_blur(dl, canvas);
+        let helps = self == Self::DoubleExact && limit == WORK_LIMIT && has_large_blur(dl, canvas);
         if helps {
             Self::DoublePyramid
         } else {

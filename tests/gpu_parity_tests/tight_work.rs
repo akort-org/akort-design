@@ -409,7 +409,12 @@ fn a_board_of_many_small_effects_stays_at_2x() {
     let size = [1720, 1240];
     // The reserve of large blurs lets three of four cards keep exact shadows and leaves room for 28 sections, but not for 48.
     let approximated = &["GpuBlurApproximation"][..];
-    let retried = &["GpuSupersamplePyramidRetry", "GpuBlurApproximation"][..];
+    // Every slice says it of its own part of a blur.
+    let retried = &[
+        "GpuSliceRetry",
+        "GpuBlurApproximation",
+        "GpuBlurApproximation",
+    ][..];
     // Half as many sections again must fit too, so the cap is not merely grazed.
     for (cards, sections, expected) in [
         (1, 8, &[][..]),

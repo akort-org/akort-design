@@ -92,6 +92,8 @@ pub(super) struct SlicePlan {
     pub(super) large_blurs: Vec<(usize, u64)>,
     /// Bytes of the output and of the slice that needs most, if they were added up.
     pub(super) bytes: Option<u64>,
+    /// Whether every slice has the texel cap for itself.
+    pub(super) splits_work: bool,
 }
 
 impl SlicePlan {
@@ -105,6 +107,7 @@ impl SlicePlan {
             slices: vec![slice],
             large_blurs: Vec::new(),
             bytes: None,
+            splits_work: false,
         }
     }
 
@@ -284,6 +287,7 @@ impl Slicer<'_> {
             slices,
             large_blurs,
             bytes: Some(bytes),
+            splits_work: false,
         };
         Ok(Some((plan, bytes)))
     }

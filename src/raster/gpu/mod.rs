@@ -41,8 +41,12 @@ pub use slices::ForcedSlices;
 
 /// Hard cap on draw calls encoded for one frame, all its slices together.
 pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;
-/// Hard cap on shaded or copied texels across every pass of one frame, all its slices together.
+/// Hard cap on shaded or copied texels across every pass of one frame, all its slices together; one that exceeds it is cut into at most [`MAX_WORK_SLICES`] slices, each with the whole cap.
 pub const MAX_GPU_TEXEL_OPS: u64 = 8_000_000_000;
+/// Name of [`MAX_GPU_TEXEL_OPS`] in errors.
+const WORK_LIMIT: &str = "MAX_GPU_TEXEL_OPS";
+/// Most slices into which a frame is cut because of its texel work alone.
+const MAX_WORK_SLICES: usize = 4;
 /// Hard cap on vertices produced by flattening one path.
 pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 500_000;
 /// Hard cap on triangles produced by flattening one path.
@@ -128,6 +132,11 @@ impl GpuWorkTracker {
         u64::try_from(left).unwrap_or(self.max_texel_ops)
     }
 
+    /// Gives the next slice the whole texel cap; the draw calls of a frame keep counting.
+    fn restart_texel_ops(&mut self) {
+        self.texel_ops = 0;
+    }
+
     pub fn charge_draw_calls(&mut self, n: u64) -> DesignResult<()> {
         self.charge(n, 0)
     }
@@ -144,12 +153,7 @@ impl GpuWorkTracker {
             self.max_draw_calls,
             "MAX_GPU_DRAW_CALLS",
         )?;
-        let texel_ops = checked_total(
-            self.texel_ops,
-            texels,
-            self.max_texel_ops,
-            "MAX_GPU_TEXEL_OPS",
-        )?;
+        let texel_ops = checked_total(self.texel_ops, texels, self.max_texel_ops, WORK_LIMIT)?;
         self.draw_calls = draw_calls;
         self.texel_ops = texel_ops;
         Ok(())

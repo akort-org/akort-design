@@ -549,7 +549,8 @@ fn image_placement_maps_the_node_box_onto_the_image() {
             ..ImageFill::default()
         };
         let (uv, to_local) = image_placement(&fill, [16.0, 16.0], [4.0, 2.0]);
-        ([uv.m00, uv.m02, uv.m11, uv.m12], to_local.sx)
+        let [m00, _, _, m11, m02, m12] = uv.as_coeffs();
+        ([m00, m02, m11, m12], to_local.sx)
     };
     assert_eq!(
         placed(ImageScaleMode::Fill, 1.0),
@@ -574,7 +575,7 @@ fn image_placement_maps_the_node_box_onto_the_image() {
         ..ImageFill::default()
     };
     let (uv, to_local) = image_placement(&crop, [16.0, 16.0], [4.0, 2.0]);
-    assert_eq!(uv, Transform2D::identity());
+    assert_eq!(uv, Affine::IDENTITY);
     assert_eq!((to_local.sx, to_local.sy), (4.0, 8.0));
 
     for (scale, nearest) in [
@@ -618,7 +619,7 @@ fn boolean_strokes_round_and_pad_like_the_cpu() {
 
 #[test]
 fn hairlines_become_one_faded_pixel() {
-    let identity = Transform2D::identity();
+    let identity = Transform::identity();
     assert_eq!(hairline_coverage(0.0, identity), Some(1.0));
     assert_eq!(hairline_coverage(0.5, identity), Some(0.5));
     assert_eq!(hairline_coverage(1.5, identity), None);

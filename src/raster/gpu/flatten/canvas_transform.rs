@@ -1,0 +1,101 @@
+//! Places node-local points on the whole canvas in f64, and only then in the frame that is drawn.
+
+use kurbo::{Affine, Point, Vec2};
+use tiny_skia::Transform;
+
+use crate::ir::Transform2D;
+use crate::raster::exact::curve::{UNITS_PER_TEXEL, nearest_unit};
+use crate::raster::transforms::transform2d_to_affine;
+
+/// Node-local units to canvas texels; rounding comes before the whole-texel shift into the frame, so every frame gets the same shapes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasTransform {
+    to_canvas: Affine,
+    /// First texel of the frame on the canvas.
+    origin: [i32; 2],
+}
+
+impl CanvasTransform {
+    pub fn new(viewport: Transform2D, scene: Transform2D, origin: [i32; 2]) -> Self {
+        Self {
+            to_canvas: transform2d_to_affine(viewport) * transform2d_to_affine(scene),
+            origin,
+        }
+    }
+
+    pub fn to_canvas(&self) -> Affine {
+        self.to_canvas
+    }
+
+    /// [`Self::to_canvas`] in f32, for what tiny-skia measures and strokes.
+    pub fn to_skia(&self) -> Transform {
+        let [sx, ky, kx, sy, tx, ty] = self.to_canvas.as_coeffs().map(|v| v as f32);
+        Transform::from_row(sx, ky, kx, sy, tx, ty)
+    }
+
+    /// For the same frame and paths that are in canvas texels already.
+    pub fn of_canvas_paths(self) -> Self {
+        Self {
+            to_canvas: Affine::IDENTITY,
+            ..self
+        }
+    }
+
+    /// Moves the shape by so many texels.
+    pub fn moved(self, [x, y]: [f64; 2]) -> Self {
+        Self {
+            to_canvas: self.to_canvas.then_translate(Vec2::new(x, y)),
+            ..self
+        }
+    }
+
+    /// Moves the frame to its own texel `corner`.
+    pub fn cropped_at(self, corner: [i32; 2]) -> Self {
+        let origin = [0, 1].map(|axis: usize| self.origin[axis].saturating_add(corner[axis]));
+        Self { origin, ..self }
+    }
+
+    /// `[x0, y0, x1, y1]` of the canvas in texels of the frame.
+    pub fn in_frame(&self, [x0, y0, x1, y1]: [f32; 4]) -> [f64; 4] {
+        let [x, y] = self.origin.map(f64::from);
+        let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(f64::from);
+        [x0 - x, y0 - y, x1 - x, y1 - y]
+    }
+
+    /// The frame texel of a vertex, on the grid of 1/256 texel that cards snap to.
+    pub(super) fn vertex(&self, point: Point) -> [f32; 2] {
+        let point = self.to_canvas * point;
+        let place = |v: f64, origin: i32| {
+            (nearest_unit(v) / f64::from(UNITS_PER_TEXEL) - f64::from(origin)) as f32
+        };
+        [
+            place(point.x, self.origin[0]),
+            place(point.y, self.origin[1]),
+        ]
+    }
+
+    /// Largest singular value of the linear part: the most any local length can stretch.
+    pub fn max_stretch(&self) -> f64 {
+        let [m00, m10, m01, m11, ..] = self.to_canvas.as_coeffs();
+        let a = m00 * m00 + m10 * m10;
+        let b = m01 * m01 + m11 * m11;
+        let c = m00 * m01 + m10 * m11;
+        let spread = ((a - b) * (a - b) + 4.0 * c * c).sqrt();
+        (0.5 * (a + b + spread)).sqrt()
+    }
+
+    pub(super) fn is_finite(&self) -> bool {
+        self.to_canvas.is_finite()
+    }
+}
+
+/// A frame that starts where the canvas does.
+impl From<Transform2D> for CanvasTransform {
+    fn from(to_canvas: Transform2D) -> Self {
+        Self::new(Transform2D::identity(), to_canvas, [0; 2])
+    }
+}
+
+#[cfg(test)]
+#[path = "canvas_transform_tests.rs"]
+mod tests;

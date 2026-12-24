@@ -1,5 +1,7 @@
 use super::*;
+use crate::ir::Transform2D;
 use crate::raster::exact::SAMPLE_OFFSETS_SIXTEENTHS;
+use crate::raster::transforms::transform2d_to_affine;
 
 const fn affine([m00, m01, m02, m10, m11, m12]: [f32; 6]) -> Transform2D {
     Transform2D {
@@ -21,6 +23,16 @@ const PAINTS: [Transform2D; 4] = [
     affine([2.5, -1.25, 0.2, 0.5, 3.0, -1.1]),
 ];
 
+fn space_of(
+    shape: GradientShape,
+    node: Transform2D,
+    size: [f32; 2],
+    paint: Transform2D,
+) -> Option<GradientSpace> {
+    let [node, paint] = [node, paint].map(transform2d_to_affine);
+    GradientSpace::new(shape, node, size, paint)
+}
+
 /// The rule in f64: `u` and `v` in the node's box, then the paint transform.
 fn exact_t(shape: GradientShape, [u, v]: [f64; 2], paint: Transform2D) -> f64 {
     let row = |a: f32, b: f32, c: f32| f64::from(a) * u + f64::from(b) * v + f64::from(c);
@@ -35,7 +47,7 @@ fn exact_t(shape: GradientShape, [u, v]: [f64; 2], paint: Transform2D) -> f64 {
 fn assert_follows(node: Transform2D, size: [f32; 2], unit_point: impl Fn([f64; 2]) -> [f64; 2]) {
     for shape in [GradientShape::Linear, GradientShape::Radial] {
         for paint in PAINTS {
-            let space = GradientSpace::new(shape, node, size, paint).unwrap();
+            let space = space_of(shape, node, size, paint).unwrap();
             for row in (0..320).step_by(7) {
                 for column in (0..520).step_by(11) {
                     let [dx, dy] = SAMPLE_OFFSETS_SIXTEENTHS[(row + column) % 4];
@@ -86,7 +98,7 @@ fn rotated_nodes_use_the_exact_inverse_without_snapping() {
 fn corners_that_snap_together_give_the_same_space() {
     let space = |x: f32| {
         let node = affine([2.0, 0.0, x, 0.0, 2.0, 8.0]);
-        GradientSpace::new(GradientShape::Linear, node, [64.0; 2], PAINTS[2]).unwrap()
+        space_of(GradientShape::Linear, node, [64.0; 2], PAINTS[2]).unwrap()
     };
     let step = 1.0 / 256.0;
     assert_eq!(space(10.0), space(10.0 + 0.49 * step));
@@ -98,16 +110,16 @@ fn corners_that_snap_together_give_the_same_space() {
 fn a_line_keeps_its_height_and_a_node_without_area_has_no_space() {
     let shape = GradientShape::Linear;
     let node = affine([2.0, 0.0, 37.0, 0.0, 2.0, 81.0]);
-    let line = GradientSpace::new(shape, node, [100.0, 0.0], PAINTS[0]).unwrap();
+    let line = space_of(shape, node, [100.0, 0.0], PAINTS[0]).unwrap();
     assert_eq!(line.position([137.0, 80.0]), POSITION_ONE / 2);
     let flat = affine([0.0, 0.0, 5.0, 0.0, 2.0, 5.0]);
-    assert!(GradientSpace::new(shape, flat, SIZE, PAINTS[0]).is_none());
+    assert!(space_of(shape, flat, SIZE, PAINTS[0]).is_none());
 }
 
 #[test]
 fn positions_stop_at_both_ends() {
     let node = affine([1.0, 0.0, 100.0, 0.0, 1.0, 100.0]);
-    let space = |shape| GradientSpace::new(shape, node, [50.0; 2], PAINTS[0]).unwrap();
+    let space = |shape| space_of(shape, node, [50.0; 2], PAINTS[0]).unwrap();
     let linear = space(GradientShape::Linear);
     for (x, expected) in [
         (-900.0, 0),

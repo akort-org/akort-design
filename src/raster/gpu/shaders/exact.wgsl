@@ -29,7 +29,7 @@ fn sample_offset(s: u32) -> vec2<f32> {
 
 // The bound is never reached; it keeps drivers from fusing a product into a following add (CPU rounds both).
 fn unfused(product: vec4<f32>) -> vec4<f32> {
-    return min(product, vec4<f32>(65536.0));
+    return min(product, vec4<f32>(1e30));
 }
 
 // Correctly rounded n / d for normal positive values with n <= d; zero n gives zero.

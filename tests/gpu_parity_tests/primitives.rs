@@ -236,7 +236,7 @@ fn high_winding_spiral_matches_cpu() {
         let flat = flatten_path(
             &path,
             PathFillRule::NonZero,
-            &to_2x,
+            &to_2x.into(),
             [2 * CELL; 2],
             &RequestMemoryBudget::default(),
             &mut FrameFlattenTracker::default(),
@@ -368,7 +368,7 @@ fn sheared_strokes_match_cpu() {
         ..Transform2D::identity()
     };
     // The stroke must be expanded for more than the canvas scale of 1.
-    assert!(stroke_res_scale(shear) > 1.4);
+    assert!(stroke_res_scale(&shear.into()) > 1.4);
     let nodes = || -> Vec<NodeRecord> {
         let filled_rect = filled("rect", NodeKind::Rectangle, SHAPE, RED);
         let mut dashed = ink_stroke(StrokeAlign::Outside);

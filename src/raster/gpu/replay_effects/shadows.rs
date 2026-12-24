@@ -57,7 +57,7 @@ fn source_mask(
         origin: region.origin(),
         size: region.size(),
     };
-    rasterize_source_alpha_mask(session, draw, dl, source, area, offset.map(|v| v as f32))
+    rasterize_source_alpha_mask(session, draw, dl, source, area, offset)
 }
 
 /// Composites the shadow under the active clips; its coverage itself is unclipped.
@@ -196,7 +196,7 @@ fn inner_shadow_coverage(
             origin: work.origin(),
             size: work.size(),
         };
-        source_opaque_core(session, dl, cast, area, offset.map(|v| v as f32))?
+        source_opaque_core(session, dl, cast, area, offset)?
     } else {
         None
     };
@@ -252,8 +252,7 @@ fn hard_inner_shadow_parts(
         origin: region.origin(),
         size: region.size(),
     };
-    let moved = offset.map(|v| v as f32);
-    let Some(core) = source_opaque_core(session, dl, cast, area, moved)? else {
+    let Some(core) = source_opaque_core(session, dl, cast, area, offset)? else {
         return Ok(vec![region]);
     };
     let parts = FrameArea::full(region.size()).around(core);

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use kurbo::Affine;
 use tiny_skia::{PathBuilder, Rect, Transform};
 
 use super::DrawPaint;
@@ -10,19 +11,21 @@ use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ImageFilters, ImageScaleMode, Transform2D};
 use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
+use crate::raster::exact::paint_space::NodeBox;
+use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{
     PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_REPEAT, PAINT_KIND_ANGULAR,
     PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
-use crate::raster::transforms::skia_to_transform2d;
+use crate::raster::transforms::transform2d_to_affine;
 use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 /// A paint resolved for one node; each draw adds its viewport, blend mode and mask flag.
 pub(super) struct ReadyPaint {
     pub(super) uniform: PaintUniform,
-    pub(super) canvas_ts: Transform2D,
+    pub(super) canvas_ts: CanvasTransform,
     pub(super) stops: Option<UploadSlice>,
     pub(super) image: Option<Arc<GpuImage>>,
     /// Node-local area of a letterboxed image, outside of which nothing is painted.
@@ -71,7 +74,6 @@ pub(super) fn resolve_paint(
     }
     let mut paint = ReadyPaint {
         uniform: PaintUniform {
-            node_size: draw.node_size,
             opacity: draw.opacity.clamp(0.0, 1.0),
             ..white_uniform([1; 2])
         },
@@ -112,7 +114,15 @@ pub(super) fn resolve_paint(
                     filters: *filters,
                 }
             };
-            return resolve_image(session, asset_hash, node_id, fill, *is_video_poster, paint);
+            let asset = (asset_hash.as_str(), node_id.as_str());
+            return resolve_image(
+                session,
+                asset,
+                fill,
+                *is_video_poster,
+                draw.node_size,
+                paint,
+            );
         }
     };
 
@@ -128,29 +138,30 @@ pub(super) fn resolve_paint(
     if packed.is_empty() || (inverts && transform2d_to_skia(*transform).invert().is_none()) {
         return Ok(None);
     }
-    let Some(inverse) = transform2d_to_skia(paint.canvas_ts).invert() else {
+    if paint.canvas_ts.to_skia().invert().is_none() {
         return Ok(None);
-    };
+    }
+    let node = NodeBox::snapped(paint.canvas_ts.to_canvas(), draw.node_size);
+    let space = node.paint_space(transform2d_to_affine(*transform));
     paint.stops = Some(session.upload_stops(packed)?);
     paint.uniform.paint_kind = kind;
     paint.uniform.stop_count = range.len;
-    paint.uniform.inv_ts = skia_to_transform2d(inverse);
-    paint.uniform.paint_ts = *transform;
+    paint.uniform.space = space.seen_from(session.current_frame()?.origin);
     Ok(Some(paint))
 }
 
 /// Draws the stored thumbnail in place of its image when that covers the drawn size, and fetches only the one it draws.
 fn resolve_image(
     session: &mut GpuReplaySession<'_>,
-    asset_hash: &str,
-    node_id: &str,
+    (asset_hash, node_id): (&str, &str),
     mut fill: ImageFill,
     is_video_poster: bool,
+    node_size: [f32; 2],
     paint: ReadyPaint,
 ) -> DesignResult<Option<ReadyPaint>> {
-    let canvas = transform2d_to_skia(paint.canvas_ts);
+    let canvas = paint.canvas_ts.to_skia();
     let coverage_ts = CpuTinySkiaBackend::thumbnail_coverage_ts(canvas, session.samples_per_px);
-    let node_size = placed_node_size(&paint);
+    let node_size = node_size.map(|side| side.max(1e-4));
     let choice = if fill.scale_mode == ImageScaleMode::Tile {
         Ok(None)
     } else {
@@ -174,7 +185,8 @@ fn resolve_image(
     fill.scaling_factor = image.tile_scale(fill.scaling_factor);
     let (width, height) = image.size();
     let reduced = is_reduced(&fill, canvas, node_size, [width as f32, height as f32]);
-    let ready = place_image(image, fill, paint);
+    let origin = session.current_frame()?.origin;
+    let ready = place_image(image, fill, node_size, origin, paint);
     if ready.is_some()
         && reduced
         && let Some(diagnostic) = unusable
@@ -210,19 +222,24 @@ fn report_video_poster(session: &mut GpuReplaySession<'_>, node_id: &str, has_po
     push_diagnostic_dedup_into(session.diagnostics, diagnostic);
 }
 
-/// Unit node box to unit image UV, then image pixels to node-local units, as in the CPU's `build_image_shader`.
+/// Unit node box to unit image UV, then image pixels to node-local units, placed as in the CPU's `build_image_shader`.
 pub(super) fn image_placement(
     fill: &ImageFill,
-    [node_w, node_h]: [f32; 2],
-    [image_w, image_h]: [f32; 2],
-) -> (Transform2D, Transform) {
+    node_size: [f32; 2],
+    image_size: [f32; 2],
+) -> (Affine, Transform) {
+    let [node_w, node_h] = node_size.map(f64::from);
+    let [image_w, image_h] = image_size.map(f64::from);
     let (across, down) = (node_w / image_w, node_h / image_h);
     let (scale, centered) = match fill.scale_mode {
         ImageScaleMode::Fill => (across.max(down), true),
         ImageScaleMode::Fit => (across.min(down), true),
         ImageScaleMode::Tile => {
             let valid = fill.scaling_factor.is_finite() && fill.scaling_factor > 0.0;
-            (if valid { fill.scaling_factor } else { 1.0 }, false)
+            (
+                f64::from(if valid { fill.scaling_factor } else { 1.0 }),
+                false,
+            )
         }
         ImageScaleMode::Crop => {
             let crop = fill.image_transform.and_then(|uv| {
@@ -230,10 +247,11 @@ pub(super) fn image_placement(
                 inverse.is_finite().then_some((uv, inverse))
             });
             let (uv, inverse) = crop.unwrap_or((Transform2D::identity(), Transform::identity()));
+            let [[node_w, node_h], [image_w, image_h]] = [node_size, image_size];
             let to_local = Transform::from_scale(node_w, node_h)
                 .pre_concat(inverse)
                 .pre_concat(Transform::from_scale(1.0 / image_w, 1.0 / image_h));
-            return (uv, to_local);
+            return (transform2d_to_affine(uv), to_local);
         }
     };
     let (drawn_w, drawn_h) = (image_w * scale, image_h * scale);
@@ -242,15 +260,17 @@ pub(super) fn image_placement(
     } else {
         (0.0, 0.0)
     };
-    let uv = Transform2D {
-        m00: node_w / drawn_w,
-        m01: 0.0,
-        m02: -tx / drawn_w,
-        m10: 0.0,
-        m11: node_h / drawn_h,
-        m12: -ty / drawn_h,
-    };
-    (uv, Transform::from_row(scale, 0.0, 0.0, scale, tx, ty))
+    let uv = [
+        node_w / drawn_w,
+        0.0,
+        0.0,
+        node_h / drawn_h,
+        -tx / drawn_w,
+        -ty / drawn_h,
+    ];
+    let [scale, tx, ty] = [scale, tx, ty].map(|v| v as f32);
+    let to_local = Transform::from_row(scale, 0.0, 0.0, scale, tx, ty);
+    (Affine::new(uv), to_local)
 }
 
 /// Canvas pixels per texel along the most and the least reduced direction.
@@ -310,16 +330,17 @@ fn covers_drawn_size(
     longest <= ImageScaleMode::THUMBNAIL_COVERS_UP_TO
 }
 
-fn placed_node_size(paint: &ReadyPaint) -> [f32; 2] {
-    paint.uniform.node_size.map(|side| side.max(1e-4))
-}
-
-fn place_image(image: Arc<GpuImage>, fill: ImageFill, mut paint: ReadyPaint) -> Option<ReadyPaint> {
+fn place_image(
+    image: Arc<GpuImage>,
+    fill: ImageFill,
+    node_size: [f32; 2],
+    origin: [i32; 2],
+    mut paint: ReadyPaint,
+) -> Option<ReadyPaint> {
     let (width, height) = image.size();
     let image_size = [width as f32, height as f32];
-    let node_size = placed_node_size(&paint);
     let (uv, to_local) = image_placement(&fill, node_size, image_size);
-    let canvas = transform2d_to_skia(paint.canvas_ts);
+    let canvas = paint.canvas_ts.to_skia();
     let to_canvas = canvas.pre_concat(to_local);
     if !to_canvas.invert()?.is_finite() {
         return None;
@@ -329,10 +350,11 @@ fn place_image(image: Arc<GpuImage>, fill: ImageFill, mut paint: ReadyPaint) -> 
         let area = Rect::from_xywh(to_local.tx, to_local.ty, w, h)?;
         paint.fit_area = Some(rect_path(area));
     }
+    canvas.invert()?;
+    let node = NodeBox::new(paint.canvas_ts.to_canvas(), node_size);
     let uniform = &mut paint.uniform;
     uniform.paint_kind = PAINT_KIND_IMAGE;
-    uniform.inv_ts = skia_to_transform2d(canvas.invert()?);
-    uniform.paint_ts = uv;
+    uniform.space = node.paint_space(uv).seen_from(origin);
     uniform.image_size = image_size;
     if fill.scale_mode == ImageScaleMode::Tile {
         uniform.flags |= PAINT_FLAG_REPEAT;

@@ -31,7 +31,6 @@ const ALLOWED: [(&str, &str); 3] = [
 type Debts = &'static [(&'static str, &'static str)];
 
 const PAINT: Debts = &[
-    ("paint_point", "2b"),
     ("sample_stops", "5c"),
     ("angular_param", "5c"),
     ("eval_paint", "5c"),

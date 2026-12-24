@@ -152,7 +152,7 @@ impl Outline {
         let flat = flatten_path(
             dl.path(path.unwrap()).unwrap(),
             PathFillRule::NonZero,
-            &ts,
+            &ts.into(),
             view.size.map(|side| side * per_px),
             &RequestMemoryBudget::default(),
             &mut FrameFlattenTracker::default(),

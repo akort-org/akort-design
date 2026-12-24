@@ -15,8 +15,9 @@ use super::super::pipelines::{
 use super::super::readback::{gpu_or_skip, readback_texture_rgba_blocking};
 use super::*;
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, ImageFilters, Transform2D};
+use crate::ir::{BlendMode, ImageFilters};
 use crate::limits::RequestMemoryBudget;
+use crate::raster::exact::paint_space::PaintSpace;
 
 const SIZE: u32 = 16;
 const MIB: usize = 1024 * 1024;
@@ -55,9 +56,7 @@ const COMPOSITE: usize = 2;
 fn paints() -> [PaintUniform; 5] {
     let solid = |color, flags| PaintUniform {
         color,
-        inv_ts: Transform2D::default(),
-        paint_ts: Transform2D::default(),
-        node_size: [SIZE as f32; 2],
+        space: PaintSpace::default(),
         opacity: 1.0,
         paint_kind: PAINT_KIND_SOLID,
         stop_start: 0,
@@ -600,12 +599,12 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
     let uniform = |bytes: &[u8]| buffer(&ctx, BufferUsages::UNIFORM, bytes);
     let storage = |bytes: &[u8]| buffer(&ctx, BufferUsages::STORAGE, bytes);
 
-    assert_eq!((PaintUniform::SIZE, Stop::SIZE), (160, 32));
+    assert_eq!((PaintUniform::SIZE, Stop::SIZE), (128, 32));
     let paint = pattern(PaintUniform::SIZE, 1);
     let stops = pattern(Stop::SIZE * 3, 1000);
     let (paint_buffer, stops_buffer) = (uniform(&paint), storage(&stops));
-    let paint_fields = "u.color; u.inv_ts_row0; u.inv_ts_row1; u.paint_ts_row0; \
-         u.paint_ts_row1; u.node_params; u.kind_params; u.size_params; u.filters0; u.filters1";
+    let paint_fields = "u.color; u.paint_ts_row0; u.paint_ts_row1; \
+         u.paint_params; u.kind_params; u.size_params; u.filters0; u.filters1";
     let stop_fields = "stops[0].color; stops[0].pos_and_pad; stops[1].color; \
          stops[1].pos_and_pad; stops[2].color; stops[2].pos_and_pad; \
          vec4<u32>(arrayLength(&stops), 0u, 0u, 0u)";

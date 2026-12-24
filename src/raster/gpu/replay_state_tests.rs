@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use super::GpuWorkTracker;
 use super::device::{GpuContext, PoolTextureFormat, TextureKey, TexturePool};
-use super::flatten::{FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path};
+use super::flatten::{
+    CanvasTransform, FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
+};
 use super::images::GpuImageCache;
 use super::pack::{ByteWriter, PAINT_KIND_SOLID, PaintUniform, PosVertex, Stop};
 use super::pipelines::GpuPipelines;
@@ -16,7 +18,7 @@ use crate::ir::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb, StrokeSpec};
-use crate::raster::transform2d_to_skia;
+use crate::raster::exact::paint_space::PaintSpace;
 use crate::traits::AssetLookup;
 
 pub(super) const MIB: usize = 1024 * 1024;
@@ -106,7 +108,7 @@ fn flat(path: &PathData, size: [u32; 2]) -> Arc<FlattenedPath> {
     let mut frame = FrameFlattenTracker::default();
     let identity = Transform2D::identity();
     let rule = PathFillRule::NonZero;
-    Arc::new(flatten_path(path, rule, &identity, size, &budget, &mut frame).unwrap())
+    Arc::new(flatten_path(path, rule, &identity.into(), size, &budget, &mut frame).unwrap())
 }
 
 fn triangle() -> PathData {
@@ -116,9 +118,7 @@ fn triangle() -> PathData {
 pub(super) fn paint(opacity: f32) -> PaintUniform {
     PaintUniform {
         color: [1.0; 4],
-        inv_ts: Transform2D::identity(),
-        paint_ts: Transform2D::identity(),
-        node_size: [1.0; 2],
+        space: PaintSpace::default(),
         opacity,
         paint_kind: PAINT_KIND_SOLID,
         stop_start: 0,
@@ -254,24 +254,8 @@ fn high_winding_overhead_matches_each_route_and_saturates() {
 }
 
 #[test]
-fn canvas_transform_is_bit_identical_to_the_cpu_formula() {
-    let viewport = ts([1.7, 0.0, 3.3, 0.0, 1.7, -4.1]);
-    let scene = ts([0.9, -0.3, 10.7, 0.4, 1.1, 20.9]);
-    let cpu = transform2d_to_skia(viewport).pre_concat(transform2d_to_skia(scene));
-    let bits = |t: tiny_skia::Transform| [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f32::to_bits);
-    for (origin, expected) in [
-        ([0, 0], cpu),
-        ([5, 0], cpu.post_translate(-5.0, -0.0)),
-        ([7, -3], cpu.post_translate(-7.0, 3.0)),
-    ] {
-        let actual = canvas_transform(viewport, scene, origin);
-        assert_eq!(bits(transform2d_to_skia(actual)), bits(expected));
-    }
-}
-
-#[test]
 fn stroke_scale_uses_the_larger_axis_and_never_shrinks() {
-    let scale = |m00, m11| stroke_res_scale(ts([m00, 0.0, 9.0, 0.0, m11, 9.0]));
+    let scale = |m00, m11| stroke_res_scale(&ts([m00, 0.0, 9.0, 0.0, m11, 9.0]).into());
     assert_eq!([scale(2.0, 3.0), scale(0.5, 0.25)], [3.0, 1.0]);
 }
 
@@ -288,7 +272,9 @@ fn gpu_frame_clear_resolves_to_exact_bytes() {
         .unwrap();
     assert_eq!(work(&session), (1, SAMPLES));
     let canvas = session.canvas_ts(ts([1.0, 0.0, 10.0, 0.0, 1.0, 20.0]));
-    assert_eq!(canvas.unwrap(), ts([2.0, 0.0, 18.0, 0.0, 2.0, 50.0]));
+    let (viewport, scene) = (session.viewport_ts, ts([1.0, 0.0, 10.0, 0.0, 1.0, 20.0]));
+    let expected = CanvasTransform::new(viewport, scene, [5, -6]);
+    assert_eq!(canvas.unwrap(), expected);
     let all = FrameArea::full(SIZE);
     session.frame_pass(all).unwrap();
     session.resolve_current_frame().unwrap();
@@ -495,7 +481,8 @@ fn gpu_backdrop_winding_and_draw_charges() {
     assert_ne!(pair[0].texture(), pair[1].texture());
 
     let identity = Transform2D::identity();
-    let mut flatten = |path: &PathData| session.flatten(path, PathFillRule::NonZero, &identity);
+    let mut flatten =
+        |path: &PathData| session.flatten(path, PathFillRule::NonZero, &identity.into());
     let (shape, empty) = (
         flatten(&triangle()).unwrap(),
         flatten(&PathData::empty()).unwrap(),

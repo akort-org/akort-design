@@ -15,7 +15,8 @@ use super::device::{
     TexturePool,
 };
 use super::flatten::{
-    FlattenedPath, FrameFlattenTracker, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute, flatten_path,
+    CanvasTransform, FlattenedPath, FrameFlattenTracker, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute,
+    flatten_path,
 };
 use super::images::{GpuImage, GpuImageCache};
 use super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT, CompositeUniform};
@@ -30,8 +31,6 @@ use crate::raster::display_list::{
     ExpandedStroke, PathData, PathFillRule, StrokeAlignClip, StrokeSpec,
     expand_stroke_path_for_scale,
 };
-use crate::raster::transform2d_to_skia;
-use crate::raster::transforms::skia_to_transform2d;
 use crate::traits::AssetLookup;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -81,22 +80,9 @@ pub fn high_winding_overhead(route: WindingRoute, triangles: usize, size: [u32; 
     }
 }
 
-/// Bit-exact twin of the CPU's `ReplayView::canvas_ts`; `origin` is in root target pixels.
-pub fn canvas_transform(
-    viewport: Transform2D,
-    scene: Transform2D,
-    origin: [i32; 2],
-) -> Transform2D {
-    let ts = transform2d_to_skia(viewport).pre_concat(transform2d_to_skia(scene));
-    skia_to_transform2d(match origin {
-        [0, 0] => ts,
-        [x, y] => ts.post_translate(-(x as f32), -(y as f32)),
-    })
-}
-
 /// Resolution scale at which the CPU expands a stroke drawn through `canvas_ts`.
-pub fn stroke_res_scale(canvas_ts: Transform2D) -> f32 {
-    let (sx, sy) = transform2d_to_skia(canvas_ts).get_scale();
+pub fn stroke_res_scale(canvas_ts: &CanvasTransform) -> f32 {
+    let (sx, sy) = canvas_ts.to_skia().get_scale();
     sx.max(sy).max(1.0)
 }
 
@@ -495,10 +481,10 @@ impl<'a> GpuReplaySession<'a> {
         Ok(())
     }
 
-    /// Maps `scene_ts` into the pixels of the current frame.
-    pub fn canvas_ts(&self, scene_ts: Transform2D) -> DesignResult<Transform2D> {
+    /// Where `scene_ts` puts a shape on the canvas and in the current frame.
+    pub fn canvas_ts(&self, scene_ts: Transform2D) -> DesignResult<CanvasTransform> {
         let origin = self.current_frame()?.origin;
-        Ok(canvas_transform(self.viewport_ts, scene_ts, origin))
+        Ok(CanvasTransform::new(self.viewport_ts, scene_ts, origin))
     }
 
     /// Flattens `path` for the current frame, charging the host budget and the vertex caps.
@@ -506,7 +492,7 @@ impl<'a> GpuReplaySession<'a> {
         &mut self,
         path: &PathData,
         rule: PathFillRule,
-        canvas_ts: &Transform2D,
+        canvas_ts: &CanvasTransform,
     ) -> DesignResult<FlattenedPath> {
         let size = self.current_frame()?.size;
         self.with_reclaim(|s| {

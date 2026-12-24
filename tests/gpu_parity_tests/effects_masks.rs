@@ -98,7 +98,7 @@ fn flatten(path: &Path, rule: PathFillRule, size: [u32; 2]) -> FlattenedPath {
         FrameFlattenTracker::default(),
     );
     let (path, ts) = (PathData::from_tiny_skia_path(path), Transform2D::identity());
-    flatten_path(&path, rule, &ts, size, &budget, &mut frame).unwrap()
+    flatten_path(&path, rule, &ts.into(), size, &budget, &mut frame).unwrap()
 }
 
 fn drop_shadow(rgba: [f32; 4], offset: [f32; 2], radius: f32, spread: f32, behind: bool) -> Effect {

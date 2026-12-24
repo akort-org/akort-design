@@ -6,8 +6,9 @@ use wgpu::BindingResource as Binding;
 
 use super::MaskRegion;
 use crate::error::DesignResult;
-use crate::ir::{ImageFilters, Transform2D};
+use crate::ir::ImageFilters;
 use crate::raster::display_list::PathFillRule;
+use crate::raster::exact::paint_space::PaintSpace;
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use crate::raster::gpu::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
 use crate::raster::gpu::images::GpuImage;
@@ -40,7 +41,8 @@ impl PixelRect {
     }
 
     /// Every pixel that `[x0, y0, x1, y1]` touches; the casts saturate.
-    pub(super) fn touching([x0, y0, x1, y1]: [f32; 4]) -> Self {
+    pub(super) fn touching<T: Into<f64>>(bounds: [T; 4]) -> Self {
+        let [x0, y0, x1, y1]: [f64; 4] = bounds.map(Into::into);
         Self {
             min: [x0, y0].map(|v| v.floor() as i32),
             max: [x1, y1].map(|v| v.ceil() as i32),
@@ -203,9 +205,7 @@ pub(super) fn clearing_pass<'e>(
 pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
     PaintUniform {
         color: [1.0; 4],
-        inv_ts: Transform2D::identity(),
-        paint_ts: Transform2D::identity(),
-        node_size: [1.0; 2],
+        space: PaintSpace::default(),
         opacity: 1.0,
         paint_kind: PAINT_KIND_SOLID,
         stop_start: 0,

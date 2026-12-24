@@ -8,13 +8,13 @@ use super::encode::{
 };
 use super::{BooleanStroke, DrawState};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, BooleanOp, StrokeAlign, Transform2D};
+use crate::ir::{BlendMode, BooleanOp, StrokeAlign};
 use crate::limits::{MAX_AST_DEPTH, MAX_RENDER_EDGE, MAX_RENDER_PIXELS};
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule, PathVerb,
 };
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture};
-use crate::raster::gpu::flatten::{FlattenedPath, flatten_path};
+use crate::raster::gpu::flatten::{CanvasTransform, FlattenedPath, flatten_path};
 use crate::raster::gpu::pack::{
     COMPOSITE_MODE_BOOLEAN_COMBINE, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform,
 };
@@ -22,8 +22,6 @@ use crate::raster::gpu::replay::{boolean_expr, path_data};
 use crate::raster::gpu::replay_state::{
     FrameArea, GpuCost, GpuReplaySession, UploadKind, fan_cost, internal, largest_filled_core,
 };
-use crate::raster::transform2d_to_skia;
-use crate::raster::transforms::skia_to_transform2d;
 
 #[derive(Debug)]
 pub(super) struct CachedBoolean {
@@ -81,7 +79,7 @@ fn boolean_bounds(
             path, transform, ..
         } => {
             let canvas_ts = session.canvas_ts(*transform)?;
-            let bounds = canvas_path_bounds(path_data(dl, *path)?, canvas_ts);
+            let bounds = canvas_path_bounds(path_data(dl, *path)?, &canvas_ts);
             return Ok(bounds.map(PixelRect::touching));
         }
         BooleanExpr::Combine { op, children } => (*op, children),
@@ -125,9 +123,8 @@ fn eval_boolean(
             if path.to_tiny_skia_path().is_none() {
                 return Ok(None);
             }
-            let canvas_ts = session.canvas_ts(*transform)?;
-            let to_area = area.min.map(|v| -(v as f32));
-            let mask = rasterize_path(session, path, *fill_rule, canvas_ts, to_area, area.size())?;
+            let mask_ts = session.canvas_ts(*transform)?.cropped_at(area.min);
+            let mask = rasterize_path(session, path, *fill_rule, &mask_ts, area.size())?;
             return Ok(Some(mask));
         }
         BooleanExpr::Combine { op, children } => (*op, children),
@@ -152,25 +149,23 @@ fn eval_boolean(
 }
 
 /// Bounds of the control points in frame pixels, as the CPU sizes its effects; `None` without a drawable path.
-pub(super) fn canvas_path_bounds(path: &PathData, canvas_ts: Transform2D) -> Option<[f32; 4]> {
+pub(super) fn canvas_path_bounds(path: &PathData, canvas_ts: &CanvasTransform) -> Option<[f64; 4]> {
     let path = path.to_tiny_skia_path()?;
-    let bounds = path.transform(transform2d_to_skia(canvas_ts))?.bounds();
-    Some([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()])
+    let bounds = path.transform(canvas_ts.to_skia())?.bounds();
+    Some(canvas_ts.in_frame([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]))
 }
 
-/// `path` moved by `shift` pixels as a fan over a mask of `size`.
+/// `path` as a fan over a mask of `size`, whose own frame `mask_ts` knows.
 fn flatten_in_mask(
     session: &mut GpuReplaySession<'_>,
     path: &PathData,
     fill_rule: PathFillRule,
-    canvas_ts: Transform2D,
-    [dx, dy]: [f32; 2],
+    mask_ts: &CanvasTransform,
     size: [u32; 2],
 ) -> DesignResult<FlattenedPath> {
-    let mask_ts = skia_to_transform2d(transform2d_to_skia(canvas_ts).post_translate(dx, dy));
     session.with_reclaim(|s| {
         let tracker = &mut s.flatten_tracker;
-        flatten_path(path, fill_rule, &mask_ts, size, s.budget, tracker)
+        flatten_path(path, fill_rule, mask_ts, size, s.budget, tracker)
     })
 }
 
@@ -179,8 +174,7 @@ pub(super) fn opaque_core(
     session: &mut GpuReplaySession<'_>,
     path: &PathData,
     fill_rule: PathFillRule,
-    canvas_ts: Transform2D,
-    shift: [f32; 2],
+    mask_ts: &CanvasTransform,
     size: [u32; 2],
 ) -> DesignResult<Option<FrameArea>> {
     // Only the core of a single contour is known, so others need not be flattened.
@@ -188,23 +182,22 @@ pub(super) fn opaque_core(
     if contours.count() != 1 {
         return Ok(None);
     }
-    let flat = flatten_in_mask(session, path, fill_rule, canvas_ts, shift, size)?;
+    let flat = flatten_in_mask(session, path, fill_rule, mask_ts, size)?;
     Ok(largest_filled_core(
         &flat,
         FrameArea::touching(flat.cover_bbox),
     ))
 }
 
-/// Unclipped 1x coverage of a path moved by `shift` pixels, in a new mask of `size`; `None` when it covers nothing.
+/// Unclipped 1x coverage of a path in a new mask of `size`; `None` when it covers nothing.
 pub(super) fn rasterize_path(
     session: &mut GpuReplaySession<'_>,
     path: &PathData,
     fill_rule: PathFillRule,
-    canvas_ts: Transform2D,
-    shift: [f32; 2],
+    mask_ts: &CanvasTransform,
     size: [u32; 2],
 ) -> DesignResult<Option<PooledTexture>> {
-    let flat = flatten_in_mask(session, path, fill_rule, canvas_ts, shift, size)?;
+    let flat = flatten_in_mask(session, path, fill_rule, mask_ts, size)?;
     let area = PixelRect::touching(flat.cover_bbox);
     if area.is_empty() {
         return Ok(None);

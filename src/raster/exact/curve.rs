@@ -131,9 +131,14 @@ fn snap(texels: f64) -> DesignResult<i32> {
     }
     // The cast saturates.
     check_coordinate(texels.abs().ceil() as u64)?;
+    Ok(nearest_unit(texels) as i32)
+}
+
+/// The grid line next to a coordinate in texels, as whole units, by the rounding of [`snap_point`].
+pub fn nearest_unit(texels: f64) -> f64 {
     let units = texels * f64::from(UNITS_PER_TEXEL);
     let quantized = (units * TIE_QUANTA_PER_UNIT).round() / TIE_QUANTA_PER_UNIT;
-    Ok(quantized.round_ties_even() as i32)
+    quantized.round_ties_even()
 }
 
 fn check_coordinate(texels: u64) -> DesignResult<()> {

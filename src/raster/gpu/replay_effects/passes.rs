@@ -12,7 +12,6 @@ use super::super::pipelines::MSAA_SAMPLES;
 use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, Transform2D};
-use crate::raster::transform2d_to_skia;
 
 /// Larger spreads are split so that no single pass runs for too long.
 const MAX_MORPH_PASS_RADIUS: u32 = 256;
@@ -35,8 +34,8 @@ impl Region {
     }
 
     /// Moved and rounded outwards, but not cut at the frame; empty when the bounds are.
-    pub(super) fn moved(bounds: [f32; 4], offset: [f64; 2]) -> Self {
-        let edge = |index: usize| f64::from(bounds[index]) + offset[index % 2];
+    pub(super) fn moved(bounds: [f64; 4], offset: [f64; 2]) -> Self {
+        let edge = |index: usize| bounds[index] + offset[index % 2];
         let to_px = |v: f64| v.clamp(-1e9, 1e9) as i64;
         Self {
             min: [0, 1].map(|axis: usize| to_px(edge(axis).floor())),
@@ -46,7 +45,7 @@ impl Region {
 
     /// The CPU's `PixelRegion::around`: moved, rounded outwards, padded and cut at the frame.
     pub(super) fn around(
-        bounds: [f32; 4],
+        bounds: [f64; 4],
         offset: [f64; 2],
         pad: i64,
         size: [u32; 2],
@@ -131,7 +130,8 @@ pub(super) fn layer_region(
 ) -> DesignResult<Option<Region>> {
     let size = session.current_frame()?.size;
     let full = Some(Region::full(size));
-    let ts = transform2d_to_skia(session.canvas_ts(Transform2D::identity())?);
+    let canvas_ts = session.canvas_ts(Transform2D::identity())?;
+    let ts = canvas_ts.to_skia();
     let Some([left, top, right, bottom]) = scene_bounds.filter(|_| ts.invert().is_some()) else {
         return Ok(full);
     };
@@ -145,7 +145,7 @@ pub(super) fn layer_region(
         min = [min[0].min(point.x), min[1].min(point.y)];
         max = [max[0].max(point.x), max[1].max(point.y)];
     }
-    let bounds = [min[0], min[1], max[0], max[1]];
+    let bounds = canvas_ts.in_frame([min[0], min[1], max[0], max[1]]);
     Ok(Region::around(bounds, [0.0; 2], i64::from(pad), size))
 }
 

@@ -1,9 +1,10 @@
 //! Frozen CPU -> WGSL byte layouts. Every multi-byte value is little-endian.
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, ImageFilters, Transform2D};
+use crate::ir::{BlendMode, ImageFilters};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::PackedGradientStop;
+use crate::raster::exact::paint_space::PaintSpace;
 
 const VEC4_SIZE: usize = 16;
 
@@ -251,11 +252,9 @@ impl From<PackedGradientStop> for Stop {
 /// ```wgsl
 /// struct PaintUniform {
 ///     color: vec4<f32>,         // straight RGBA solid colour
-///     inv_ts_row0: vec4<f32>,   // (m00, m01, m02, 0), target px -> node-local
-///     inv_ts_row1: vec4<f32>,   // (m10, m11, m12, 0)
-///     paint_ts_row0: vec4<f32>, // (m00, m01, m02, 0), gradient or image transform
-///     paint_ts_row1: vec4<f32>, // (m10, m11, m12, 0)
-///     node_params: vec4<f32>,   // (node_w, node_h, opacity, 0)
+///     paint_ts_row0: vec4<f32>, // (m00, m01, m02, corner_x), texels from the corner -> gradient space or image UV
+///     paint_ts_row1: vec4<f32>, // (m10, m11, m12, corner_y), corner in 1/256 target texel
+///     paint_params: vec4<f32>,  // (opacity, 0, 0, 0)
 ///     kind_params: vec4<u32>,   // (paint_kind, stop_start, stop_count, flags)
 ///     size_params: vec4<f32>,   // (image_w, image_h, viewport_w, viewport_h)
 ///     filters0: vec4<f32>,      // (exposure, contrast, saturation, temperature)
@@ -265,9 +264,8 @@ impl From<PackedGradientStop> for Stop {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaintUniform {
     pub color: [f32; 4],
-    pub inv_ts: Transform2D,
-    pub paint_ts: Transform2D,
-    pub node_size: [f32; 2],
+    /// Its corner counts from the first texel of the target.
+    pub space: PaintSpace,
     pub opacity: f32,
     pub paint_kind: u32,
     pub stop_start: u32,
@@ -280,17 +278,16 @@ pub struct PaintUniform {
 }
 
 impl PaintUniform {
-    pub const SIZE: usize = 160;
+    pub const SIZE: usize = 128;
 
     pub fn write(&self, out: &mut ByteWriter) -> DesignResult<()> {
         out.reserve(Self::SIZE)?;
         out.write_vec4_f32(self.color)?;
-        for ts in [&self.inv_ts, &self.paint_ts] {
-            out.write_vec4_f32([ts.m00, ts.m01, ts.m02, 0.0])?;
-            out.write_vec4_f32([ts.m10, ts.m11, ts.m12, 0.0])?;
+        let PaintSpace { corner, rows } = self.space;
+        for (corner, [x, y, offset]) in corner.into_iter().zip(rows) {
+            out.write_vec4_f32([x, y, offset, corner as f32])?;
         }
-        let [node_w, node_h] = self.node_size;
-        out.write_vec4_f32([node_w, node_h, self.opacity, 0.0])?;
+        out.write_vec4_f32([self.opacity, 0.0, 0.0, 0.0])?;
         out.write_vec4_u32([
             self.paint_kind,
             self.stop_start,
@@ -507,23 +504,10 @@ mod tests {
         let flags = PAINT_FLAG_REPEAT | (blend_mode_id(BlendMode::Luminosity) << PAINT_BLEND_SHIFT);
         let uniform = PaintUniform {
             color: [1.0, 2.0, 3.0, 4.0],
-            inv_ts: Transform2D {
-                m00: 5.0,
-                m01: 6.0,
-                m02: 7.0,
-                m10: 8.0,
-                m11: 9.0,
-                m12: 10.0,
+            space: PaintSpace {
+                corner: [-(1 << 24), 10],
+                rows: [[5.0, 6.0, 7.0], [11.0, 12.0, 13.0]],
             },
-            paint_ts: Transform2D {
-                m00: 11.0,
-                m01: 12.0,
-                m02: 13.0,
-                m10: 14.0,
-                m11: 15.0,
-                m12: 16.0,
-            },
-            node_size: [17.0, 18.0],
             opacity: 19.0,
             paint_kind: PAINT_KIND_IMAGE,
             stop_start: 20,
@@ -542,18 +526,16 @@ mod tests {
             },
         };
         let bytes = packed(|out| uniform.write(out));
-        assert_eq!(PaintUniform::SIZE, 160);
-        assert_eq!(bytes.len(), 160);
+        assert_eq!(PaintUniform::SIZE, 128);
+        assert_eq!(bytes.len(), 128);
         assert_eq!(vec4_f32(&bytes, 0), [1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(vec4_f32(&bytes, 16), [5.0, 6.0, 7.0, 0.0]);
-        assert_eq!(vec4_f32(&bytes, 32), [8.0, 9.0, 10.0, 0.0]);
-        assert_eq!(vec4_f32(&bytes, 48), [11.0, 12.0, 13.0, 0.0]);
-        assert_eq!(vec4_f32(&bytes, 64), [14.0, 15.0, 16.0, 0.0]);
-        assert_eq!(vec4_f32(&bytes, 80), [17.0, 18.0, 19.0, 0.0]);
-        assert_eq!(vec4_u32(&bytes, 96), [5, 20, 21, 0x0012_0008]);
-        assert_eq!(vec4_f32(&bytes, 112), [22.0, 23.0, 24.0, 25.0]);
-        assert_eq!(vec4_f32(&bytes, 128), [26.0, 27.0, 28.0, 29.0]);
-        assert_eq!(vec4_f32(&bytes, 144), [30.0, 31.0, 32.0, 0.0]);
+        assert_eq!(vec4_f32(&bytes, 16), [5.0, 6.0, 7.0, -16_777_216.0]);
+        assert_eq!(vec4_f32(&bytes, 32), [11.0, 12.0, 13.0, 10.0]);
+        assert_eq!(vec4_f32(&bytes, 48), [19.0, 0.0, 0.0, 0.0]);
+        assert_eq!(vec4_u32(&bytes, 64), [5, 20, 21, 0x0012_0008]);
+        assert_eq!(vec4_f32(&bytes, 80), [22.0, 23.0, 24.0, 25.0]);
+        assert_eq!(vec4_f32(&bytes, 96), [26.0, 27.0, 28.0, 29.0]);
+        assert_eq!(vec4_f32(&bytes, 112), [30.0, 31.0, 32.0, 0.0]);
     }
 
     #[test]

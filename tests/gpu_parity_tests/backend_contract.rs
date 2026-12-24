@@ -161,7 +161,7 @@ fn a_pathological_cubic_is_rejected_before_kurbo_allocates() {
         let flat = flatten_path(
             &pathological_cubic(),
             PathFillRule::NonZero,
-            &Transform2D::identity(),
+            &Transform2D::identity().into(),
             SIZE,
             &charged,
             &mut frame,

@@ -7,11 +7,9 @@ struct PosVertex {
 // Byte layout frozen by `pack.rs::PaintUniform`.
 struct PaintUniform {
     color: vec4<f32>,
-    inv_ts_row0: vec4<f32>,
-    inv_ts_row1: vec4<f32>,
     paint_ts_row0: vec4<f32>,
     paint_ts_row1: vec4<f32>,
-    node_params: vec4<f32>,
+    paint_params: vec4<f32>,
     kind_params: vec4<u32>,
     size_params: vec4<f32>,
     filters0: vec4<f32>,

@@ -2,19 +2,20 @@
 
 use std::cmp::Ordering;
 
-use kurbo::{Affine, PathEl, Point};
+use kurbo::{PathEl, Point};
 
 use super::pack::PosVertex;
 use super::{
     MAX_FLATTEN_TRIANGLES_PER_PATH, MAX_FLATTEN_VERTICES_PER_FRAME, MAX_FLATTEN_VERTICES_PER_PATH,
 };
 use crate::error::{DesignError, DesignResult};
-use crate::ir::Transform2D;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb};
 
+pub use self::canvas_transform::CanvasTransform;
 use self::overlap::{ContourBox, max_overlap};
 
+mod canvas_transform;
 mod overlap;
 #[cfg(test)]
 mod tests;
@@ -38,12 +39,9 @@ const MIN_LOCAL_FLATTEN_TOL: f64 = 1e-60;
 const KURBO_TO_QUAD_TOL: f64 = 0.1;
 /// Size of one `(QuadBez, FlattenParams)` entry in kurbo's scratch buffer.
 const KURBO_QUAD_SCRATCH_BYTES: usize = 88;
+const NON_FINITE_LIMIT: &str = "MAX_FLATTEN_NON_FINITE_COORDINATES";
 const VERTICES_PER_TRIANGLE: usize = 3;
 const MSAA_SAMPLES: u64 = 4;
-/// Subpixel steps per target pixel to which GPU rasterizers snap vertices.
-const RASTER_STEPS_PER_PX: f64 = 256.0;
-/// Quanta per raster step; coordinates that round to the same quantum as a tie are ties.
-const TIE_QUANTA_PER_STEP: f64 = 1024.0;
 
 // Equal caps let one vertex check enforce both.
 const _: () = assert!(
@@ -178,19 +176,18 @@ impl FlattenedPath {
     }
 }
 
-/// Flattens `path` through `target_ts`, rejecting oversized work before kurbo allocates anything.
+/// Flattens `path` into the frame of `canvas_ts`, rejecting oversized work before kurbo allocates anything.
 pub fn flatten_path(
     path: &PathData,
     fill_rule: PathFillRule,
-    target_ts: &Transform2D,
+    canvas_ts: &CanvasTransform,
     target_size: [u32; 2],
     budget: &RequestMemoryBudget,
     frame: &mut FrameFlattenTracker,
 ) -> DesignResult<FlattenedPath> {
     validate_path(path)?;
-    let ts = *target_ts;
-    reject_non_finite([ts.m00, ts.m01, ts.m02, ts.m10, ts.m11, ts.m12])?;
-    let scale = max_singular_value(&ts);
+    check_limit(NON_FINITE_LIMIT, u64::from(!canvas_ts.is_finite()), 0)?;
+    let scale = canvas_ts.max_stretch();
     let tolerance = local_tolerance(scale);
     let estimate = if scale > MIN_FLATTEN_SCALE {
         preflight(path, tolerance)?
@@ -207,7 +204,7 @@ pub fn flatten_path(
         _ => 0,
     };
     let _box_reservation = budget.try_reserve(boxes * size_of::<ContourBox>())?;
-    let mut fan = FanBuilder::new(&ts, target_size, buffer, max_vertices);
+    let mut fan = FanBuilder::new(*canvas_ts, target_size, buffer, max_vertices);
     fan.boxes.reserve_exact(boxes);
     fan.max_boxes = boxes;
     if max_vertices > 0 {
@@ -251,16 +248,6 @@ pub fn flatten_path(
     })
 }
 
-/// Largest singular value of the linear part: the most any local length can stretch.
-pub fn max_singular_value(ts: &Transform2D) -> f64 {
-    let [m00, m01, m10, m11] = [ts.m00, ts.m01, ts.m10, ts.m11].map(f64::from);
-    let a = m00 * m00 + m10 * m10;
-    let b = m01 * m01 + m11 * m11;
-    let c = m00 * m01 + m10 * m11;
-    let spread = ((a - b) * (a - b) + 4.0 * c * c).sqrt();
-    (0.5 * (a + b + spread)).sqrt()
-}
-
 fn local_tolerance(scale: f64) -> f64 {
     (TARGET_FLATTEN_TOL_PX / scale).clamp(MIN_LOCAL_FLATTEN_TOL, MAX_LOCAL_FLATTEN_TOL)
 }
@@ -280,7 +267,7 @@ fn check_path_triangles(triangles: u64) -> DesignResult<()> {
 
 fn reject_non_finite(values: impl IntoIterator<Item = f32>) -> DesignResult<()> {
     let count = values.into_iter().filter(|v| !v.is_finite()).count();
-    check_limit("MAX_FLATTEN_NON_FINITE_COORDINATES", count as u64, 0)
+    check_limit(NON_FINITE_LIMIT, count as u64, 0)
 }
 
 fn validate_path(path: &PathData) -> DesignResult<()> {
@@ -503,7 +490,7 @@ struct Contour {
 
 /// Turns kurbo's polylines into fans while tracking winding, bounds and sample cost.
 struct FanBuilder {
-    to_target: Affine,
+    canvas_ts: CanvasTransform,
     vertices: Vec<PosVertex>,
     max_vertices: usize,
     contour: Option<Contour>,
@@ -520,14 +507,14 @@ struct FanBuilder {
 
 impl FanBuilder {
     fn new(
-        ts: &Transform2D,
+        canvas_ts: CanvasTransform,
         [width, height]: [u32; 2],
         vertices: Vec<PosVertex>,
         max_vertices: usize,
     ) -> Self {
         let target_samples = MSAA_SAMPLES.saturating_mul(u64::from(width));
         Self {
-            to_target: Affine::new([ts.m00, ts.m10, ts.m01, ts.m11, ts.m02, ts.m12].map(f64::from)),
+            canvas_ts,
             vertices,
             max_vertices,
             contour: None,
@@ -569,8 +556,7 @@ impl FanBuilder {
     }
 
     fn project(&self, p: Point) -> DesignResult<[f32; 2]> {
-        let p = self.to_target * p;
-        let target = [snap_to_raster_grid(p.x), snap_to_raster_grid(p.y)];
+        let target = self.canvas_ts.vertex(p);
         reject_non_finite(target)?;
         Ok(target)
     }
@@ -644,12 +630,6 @@ impl FanBuilder {
         let [y0, y1] = [y0, y1].map(|y| y.clamp(0.0, h));
         [x0, y0, x1, y1]
     }
-}
-
-/// Rounds to the raster grid with ties to even; quantizing first keeps f32 noise from breaking ties.
-fn snap_to_raster_grid(v: f64) -> f32 {
-    let steps = (v * RASTER_STEPS_PER_PX * TIE_QUANTA_PER_STEP).round() / TIE_QUANTA_PER_STEP;
-    (steps.round_ties_even() / RASTER_STEPS_PER_PX) as f32
 }
 
 fn to_point([x, y]: [f32; 2]) -> Point {
@@ -726,61 +706,4 @@ fn cover_sample_ops([min_x, min_y, max_x, max_y]: [f32; 4]) -> u64 {
     let width = (max_x.ceil() - min_x.floor()) as u64;
     let height = (max_y.ceil() - min_y.floor()) as u64;
     MSAA_SAMPLES.saturating_mul(width).saturating_mul(height)
-}
-
-#[cfg(test)]
-mod snap_tests {
-    use super::*;
-
-    fn snapped_steps(steps: f64) -> f64 {
-        f64::from(snap_to_raster_grid(steps / RASTER_STEPS_PER_PX)) * RASTER_STEPS_PER_PX
-    }
-
-    #[test]
-    fn ties_go_to_the_even_raster_step() {
-        for (steps, expected) in [
-            (0.0, 0.0),
-            (0.5, 0.0),
-            (1.0, 1.0),
-            (1.5, 2.0),
-            (2.5, 2.0),
-            (3.5, 4.0),
-            (-0.5, 0.0),
-            (-1.5, -2.0),
-            (-2.5, -2.0),
-            (25_600.5, 25_600.0),
-            (25_601.5, 25_602.0),
-        ] {
-            assert_eq!(snapped_steps(steps), expected, "{steps}");
-        }
-    }
-
-    #[test]
-    fn noise_around_a_tie_is_ignored_and_larger_offsets_round_to_nearest() {
-        let noise = 0.4 / TIE_QUANTA_PER_STEP;
-        let offset = 1.1 / TIE_QUANTA_PER_STEP;
-        for (tie, even, below, above) in [
-            (1.5, 2.0, 1.0, 2.0),
-            (2.5, 2.0, 2.0, 3.0),
-            (-1.5, -2.0, -2.0, -1.0),
-            (-2.5, -2.0, -3.0, -2.0),
-        ] {
-            assert_eq!(snapped_steps(tie - noise), even, "{tie} - noise");
-            assert_eq!(snapped_steps(tie + noise), even, "{tie} + noise");
-            assert_eq!(snapped_steps(tie - offset), below, "{tie} - offset");
-            assert_eq!(snapped_steps(tie + offset), above, "{tie} + offset");
-        }
-    }
-
-    #[test]
-    fn project_snaps_after_the_transform_and_still_rejects_overflow() {
-        let mut ts = Transform2D::identity();
-        (ts.m00, ts.m11, ts.m02) = (2.0, 2.0, 10.0);
-        let fan = FanBuilder::new(&ts, [256, 256], Vec::new(), 0);
-        let point = Point::new(2.5 / 512.0, 1.5 / 512.0);
-        let expected = [10.0 + 2.0 / 256.0, 2.0 / 256.0];
-        assert_eq!(fan.project(point).unwrap(), expected);
-        assert!(fan.project(Point::new(f64::from(f32::MAX), 0.0)).is_err());
-        assert!(fan.project(Point::new(0.0, f64::NAN)).is_err());
-    }
 }

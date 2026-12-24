@@ -15,8 +15,10 @@ use super::passes::{
     size_of_texture, to_f32, view_of,
 };
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, ImageFilters, Transform2D};
+use crate::ir::{BlendMode, ImageFilters};
 use crate::raster::display_list::PathFillRule;
+use crate::raster::exact::curve::UNITS_PER_TEXEL;
+use crate::raster::exact::paint_space::PaintSpace;
 
 /// Writes the 1x `image` to every sample of the current frame, which must be new and without clips.
 pub(super) fn seed_frame(
@@ -139,16 +141,13 @@ fn image_paint(
     opacity: f32,
     blend_mode: BlendMode,
 ) -> PaintUniform {
-    let [x, y] = origin.map(|v| v as f32);
+    let [across, down] = size.map(|side| 1.0 / side as f32);
     PaintUniform {
         color: [0.0; 4],
-        inv_ts: Transform2D {
-            m02: -x,
-            m12: -y,
-            ..Transform2D::identity()
+        space: PaintSpace {
+            corner: origin.map(|texel| texel.saturating_mul(UNITS_PER_TEXEL)),
+            rows: [[across, 0.0, 0.0], [0.0, down, 0.0]],
         },
-        paint_ts: Transform2D::identity(),
-        node_size: to_f32(size),
         opacity,
         paint_kind: PAINT_KIND_IMAGE,
         stop_start: 0,

@@ -1,0 +1,127 @@
+//! Where a paint lies on the canvas, measured from a grid point so that f32 is exact and every frame gets the same bits.
+
+use kurbo::{Affine, Point, Vec2};
+
+use super::curve::UNITS_PER_TEXEL;
+
+/// Steps of the grid to which a card snaps the corners of a shape.
+const STEPS_PER_TEXEL: f64 = UNITS_PER_TEXEL as f64;
+
+/// Off-diagonal terms below this count as an unrotated node, as in the measured rule of gradients.
+const UNROTATED_BELOW: f64 = 1e-9;
+
+/// The smallest node side the renderers divide by.
+const MIN_NODE_SIDE: f32 = 1e-4;
+
+/// Farthest [`PaintSpace::corner`], so that f32 holds it relative to any frame of a canvas of 32,768 texels.
+const MAX_CORNER: f64 = 32_768.0 * STEPS_PER_TEXEL;
+
+/// An affine from canvas texels to a paint: gradient space, or an image of size 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PaintSpace {
+    /// The point that `rows` measure from, in 1/[`UNITS_PER_TEXEL`] texel: the corner of the node on that grid.
+    pub corner: [i32; 2],
+    /// Factors of x and y in texels from the corner, and an offset.
+    pub rows: [[f32; 3]; 2],
+}
+
+impl PaintSpace {
+    /// The same space for texels that are counted from `origin`.
+    pub fn seen_from(self, origin: [i32; 2]) -> Self {
+        let steps = origin.map(|texel| texel.saturating_mul(UNITS_PER_TEXEL));
+        let corner = [0, 1].map(|axis: usize| self.corner[axis].saturating_sub(steps[axis]));
+        Self { corner, ..self }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.rows
+            .iter()
+            .flatten()
+            .all(|constant| constant.is_finite())
+    }
+
+    /// The paint at a point in texels, with the f32 steps of a shader.
+    pub fn at(&self, point: [f32; 2]) -> [f32; 2] {
+        let [dx, dy] = [0, 1].map(|axis: usize| {
+            let steps = point[axis] * STEPS_PER_TEXEL as f32 - self.corner[axis] as f32;
+            steps * (1.0 / STEPS_PER_TEXEL) as f32
+        });
+        self.rows.map(|[x, y, offset]| (x * dx + y * dy) + offset)
+    }
+}
+
+/// The unit box of a node on the canvas: its corner, and its sides from there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeBox {
+    corner: Point,
+    across: Vec2,
+    down: Vec2,
+}
+
+impl NodeBox {
+    pub fn new(node_to_canvas: Affine, node_size: [f32; 2]) -> Self {
+        let [a, b, c, d, x, y] = node_to_canvas.as_coeffs();
+        let [width, height] = node_size.map(|side| f64::from(side.max(MIN_NODE_SIDE)));
+        Self {
+            corner: Point::new(x, y),
+            across: Vec2::new(a * width, b * width),
+            down: Vec2::new(c * height, d * height),
+        }
+    }
+
+    /// The box with its corners where a card draws them; a rotated node stays exact, which is not measured.
+    pub fn snapped(node_to_canvas: Affine, node_size: [f32; 2]) -> Self {
+        let exact = Self::new(node_to_canvas, node_size);
+        let [_, skew_y, skew_x, _, x, y] = node_to_canvas.as_coeffs();
+        if skew_x.abs() + skew_y.abs() >= UNROTATED_BELOW {
+            return exact;
+        }
+        Self {
+            corner: Point::new(snap(x), snap(y)),
+            across: Vec2::new(snapped_side(x, exact.across.x), 0.0),
+            down: Vec2::new(0.0, snapped_side(y, exact.down.y)),
+        }
+    }
+
+    /// Composes the box with `paint`, which maps it to the paint; not finite for a box without area.
+    pub fn paint_space(&self, paint: Affine) -> PaintSpace {
+        let determinant = self.across.cross(self.down);
+        let to_unit = |v: Vec2| {
+            Vec2::new(
+                v.cross(self.down) / determinant,
+                self.across.cross(v) / determinant,
+            )
+        };
+        let corner = [self.corner.x, self.corner.y]
+            .map(|v| (v * STEPS_PER_TEXEL).round().clamp(-MAX_CORNER, MAX_CORNER));
+        let from_corner = Point::new(corner[0], corner[1]).to_vec2() / STEPS_PER_TEXEL;
+        let start = to_unit(from_corner - self.corner.to_vec2());
+        let (x, y) = (to_unit(Vec2::new(1.0, 0.0)), to_unit(Vec2::new(0.0, 1.0)));
+        let [a, b, c, d, e, f] = paint.as_coeffs();
+        let row = |[u, v, offset]: [f64; 3]| {
+            [
+                u * x.x + v * x.y,
+                u * y.x + v * y.y,
+                (u * start.x + v * start.y) + offset,
+            ]
+            .map(|constant| constant as f32)
+        };
+        PaintSpace {
+            corner: corner.map(|steps| steps as i32),
+            rows: [row([a, c, e]), row([b, d, f])],
+        }
+    }
+}
+
+fn snap(coordinate: f64) -> f64 {
+    (coordinate * STEPS_PER_TEXEL + 0.5).floor() / STEPS_PER_TEXEL
+}
+
+/// A side between snapped ends; one that would vanish, such as the height of a line, stays as it is.
+fn snapped_side(start: f64, side: f64) -> f64 {
+    let snapped = snap(start + side) - snap(start);
+    if snapped == 0.0 { side } else { snapped }
+}
+
+#[cfg(test)]
+mod tests;

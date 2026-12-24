@@ -238,10 +238,10 @@ fn fs_paint_blend_high_winding(
     return blend_paint_msaa(pos.xy, s);
 }
 
-// `img_tex` holds a premultiplied layer aligned with the target; node_params.z is its opacity.
+// `img_tex` holds a premultiplied layer aligned with the target; paint_params.x is its opacity.
 @fragment
 fn fs_composite_blend_1x(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(pos.xy);
-    let src = textureLoad(img_tex, coord, 0) * clamp(u.node_params.z, 0.0, 1.0);
+    let src = textureLoad(img_tex, coord, 0) * clamp(u.paint_params.x, 0.0, 1.0);
     return composite(src, textureLoad(backdrop_1x, coord, 0));
 }

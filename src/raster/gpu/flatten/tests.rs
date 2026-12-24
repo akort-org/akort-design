@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::CornerRadii;
+use crate::ir::{CornerRadii, Transform2D};
 use crate::raster::geometry::build_rounded_rect_path;
 use PathVerb::{Close, CubicTo, LineTo, MoveTo, QuadTo};
 use tiny_skia::PathBuilder;
@@ -44,13 +44,20 @@ fn try_flatten(
     budget: &RequestMemoryBudget,
     frame: &mut FrameFlattenTracker,
 ) -> DesignResult<FlattenedPath> {
-    flatten_path(path, PathFillRule::NonZero, &ts, TARGET, budget, frame)
+    flatten_path(
+        path,
+        PathFillRule::NonZero,
+        &ts.into(),
+        TARGET,
+        budget,
+        frame,
+    )
 }
 
 fn flatten_with(path: &PathData, rule: PathFillRule, size: [u32; 2]) -> FlattenedPath {
     let budget = RequestMemoryBudget::default();
     let mut frame = FrameFlattenTracker::default();
-    let ts = Transform2D::identity();
+    let ts = Transform2D::identity().into();
     flatten_path(path, rule, &ts, size, &budget, &mut frame).unwrap()
 }
 
@@ -127,7 +134,7 @@ fn tolerance_uses_the_exact_largest_stretch() {
         (linear(3.0 * cos, -3.0 * sin, 3.0 * sin, 3.0 * cos), 3.0),
         (linear(1.0, 2.0, 2.0, 4.0), 5.0),
     ] {
-        let scale = max_singular_value(&ts);
+        let scale = CanvasTransform::from(ts).max_stretch();
         assert!((scale - expected).abs() < 1e-5, "{scale} != {expected}");
         let target_tolerance = local_tolerance(scale) * expected;
         assert!((target_tolerance - TARGET_FLATTEN_TOL_PX).abs() < 1e-7);
@@ -466,7 +473,7 @@ fn small_glyph_quadratic_dot_keeps_msaa_samples_within_curve() {
     let flat = flatten_path(
         &dot,
         PathFillRule::NonZero,
-        &ts,
+        &ts.into(),
         [2880, 1800],
         &budget,
         &mut frame,

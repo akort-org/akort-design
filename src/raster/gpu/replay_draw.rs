@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use kurbo::Affine;
 use tiny_skia::{LineJoin, PathStroker, Rect, Transform};
 use wgpu::BindingResource as Binding;
 
@@ -14,7 +15,7 @@ use self::paint::{
     ReadyPaint, fetch_image, gradient_stop_reads, rect_path, resolve_paint, samples_nearest,
 };
 use super::device::PooledTexture;
-use super::flatten::{FlattenedPath, WindingRoute};
+use super::flatten::{CanvasTransform, FlattenedPath, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform,
@@ -31,14 +32,16 @@ use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, InlineImage, PathData, PathFillRule, PathId,
     ResolvedPaint, StrokeSpec, build_skia_stroke_from_spec,
 };
+use crate::raster::exact::paint_space::NodeBox;
 use crate::raster::paint::{dash_and_stroke_budgeted, dash_path_budgeted, is_custom_blend_mode};
-use crate::raster::transforms::skia_to_transform2d;
-use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
+use crate::raster::push_diagnostic_dedup_into;
 
 mod coverage;
 mod encode;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gradient_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod origin_tests;
 mod paint;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -69,7 +72,7 @@ impl ClipSource {
     ) -> DesignResult<FlattenedPath> {
         let Some((path, rule, transform)) = self.path else {
             let (path, rule) = (PathData::empty(), PathFillRule::NonZero);
-            return session.flatten(&path, rule, &Transform2D::identity());
+            return session.flatten(&path, rule, &Transform2D::identity().into());
         };
         let canvas_ts = session.canvas_ts(transform)?;
         session.flatten(path_data(dl, path)?, rule, &canvas_ts)
@@ -434,12 +437,12 @@ pub fn draw_stroke_path(
     if spec.svg_hairline_compat
         && shaded
         && !is_custom_blend_mode(blend_mode)
-        && let Some(coverage) = hairline_coverage(spec.weight, canvas_ts)
+        && let Some(coverage) = hairline_coverage(spec.weight, canvas_ts.to_skia())
     {
         return draw_hairline(session, dl, base, spec, coverage, &paint);
     }
 
-    let res_scale = stroke_res_scale(canvas_ts);
+    let res_scale = stroke_res_scale(&canvas_ts);
     let Some(expanded) =
         session.expanded_stroke(cmd_idx, base, paint.node_size, spec, res_scale)?
     else {
@@ -468,7 +471,7 @@ pub fn draw_stroke_path(
 }
 
 /// Opacity of the 1px line tiny-skia draws for a stroke of at most one pixel; `None` for wider ones.
-fn hairline_coverage(width: f32, canvas_ts: Transform2D) -> Option<f32> {
+fn hairline_coverage(width: f32, canvas: Transform) -> Option<f32> {
     if !width.is_finite() || width < 0.0 {
         return None;
     }
@@ -479,10 +482,7 @@ fn hairline_coverage(width: f32, canvas_ts: Transform2D) -> Option<f32> {
         let (x, y) = ((x * width).abs(), (y * width).abs());
         x.max(y) + x.min(y) * 0.5
     };
-    let (across, down) = (
-        length(canvas_ts.m00, canvas_ts.m10),
-        length(canvas_ts.m01, canvas_ts.m11),
-    );
+    let (across, down) = (length(canvas.sx, canvas.ky), length(canvas.kx, canvas.sy));
     (across <= 1.0 && down <= 1.0).then_some((across + down) * 0.5)
 }
 
@@ -502,16 +502,20 @@ fn draw_hairline(
         let alpha = (255 * (coverage * 256.0) as i32) >> 8;
         ready.uniform.opacity *= alpha as f32 / 255.0;
     }
-    let canvas = transform2d_to_skia(ready.canvas_ts);
+    let canvas = ready.canvas_ts.to_skia();
     let outline = session.with_reclaim(|s| hairline_outline(base, spec, canvas, s.budget))?;
     let Some((outline, _res)) = outline else {
         return Ok(());
     };
-    let flat = session.flatten(&outline, PathFillRule::NonZero, &Transform2D::identity())?;
+    let flat = session.flatten(
+        &outline,
+        PathFillRule::NonZero,
+        &ready.canvas_ts.of_canvas_paths(),
+    )?;
     paint_shape(session, Shape::Path(&flat), &ready, paint.blend_mode)
 }
 
-/// Outline of a line one frame pixel wide, already in frame pixels and dashed like the CPU's.
+/// Outline of a line one pixel wide, already in canvas pixels and dashed like the CPU's.
 fn hairline_outline(
     base: &PathData,
     spec: &StrokeSpec,
@@ -579,7 +583,7 @@ fn draw_boolean(
     paint: DrawPaint<'_>,
 ) -> DesignResult<()> {
     // The CPU fills a node-local rect through the mask, and a singular transform flattens that rect.
-    let canvas = transform2d_to_skia(session.canvas_ts(paint.transform)?);
+    let canvas = session.canvas_ts(paint.transform)?.to_skia();
     if paint.opacity <= 0.0 || canvas.invert().is_none() {
         return Ok(());
     }
@@ -608,9 +612,8 @@ fn draw_boolean(
 
 /// The node-local rectangle `[0, 0, node_size]` that an image is stretched over.
 struct ImageQuad {
-    canvas_ts: Transform2D,
+    canvas_ts: CanvasTransform,
     canvas: Transform,
-    inverse: Transform,
     node_size: [f32; 2],
     path: PathData,
 }
@@ -623,16 +626,15 @@ impl ImageQuad {
         node_size: [f32; 2],
     ) -> DesignResult<Option<Self>> {
         let canvas_ts = session.canvas_ts(transform)?;
-        let canvas = transform2d_to_skia(canvas_ts);
+        let canvas = canvas_ts.to_skia();
         let [width, height] = node_size;
         let area = Rect::from_xywh(0.0, 0.0, width, height).filter(|_| width > 0.0 && height > 0.0);
-        let (Some(inverse), Some(area)) = (canvas.invert(), area) else {
+        let (Some(_), Some(area)) = (canvas.invert(), area) else {
             return Ok(None);
         };
         Ok(Some(Self {
             canvas_ts,
             canvas,
-            inverse,
             node_size,
             path: rect_path(area),
         }))
@@ -655,10 +657,11 @@ impl ImageQuad {
     ) -> DesignResult<()> {
         session.retain_image(Arc::clone(&image));
         let (width, height) = image.size();
+        let node = NodeBox::new(self.canvas_ts.to_canvas(), self.node_size);
+        let origin = session.current_frame()?.origin;
         let ready = ReadyPaint {
             uniform: PaintUniform {
-                inv_ts: skia_to_transform2d(self.inverse),
-                node_size: self.node_size,
+                space: node.paint_space(Affine::IDENTITY).seen_from(origin),
                 opacity: opacity.clamp(0.0, 1.0),
                 paint_kind: PAINT_KIND_IMAGE,
                 flags: if nearest { PAINT_FLAG_NEAREST } else { 0 },
@@ -752,7 +755,7 @@ pub fn source_canvas_bounds(
     draw: &mut DrawState,
     dl: &DisplayList,
     source: &EffectSource,
-) -> DesignResult<Option<[f32; 4]>> {
+) -> DesignResult<Option<[f64; 4]>> {
     match *source {
         EffectSource::Path {
             path, transform, ..
@@ -764,13 +767,13 @@ pub fn source_canvas_bounds(
             path, transform, ..
         } => {
             let canvas_ts = session.canvas_ts(transform)?;
-            Ok(canvas_path_bounds(path_data(dl, path)?, canvas_ts))
+            Ok(canvas_path_bounds(path_data(dl, path)?, &canvas_ts))
         }
         EffectSource::Boolean(id) => {
             let coverage = boolean_coverage(session, draw, dl, id)?;
             Ok(coverage.map(|coverage| {
                 let PixelRect { min, max } = coverage.bounds;
-                [min[0], min[1], max[0], max[1]].map(|v| v as f32)
+                [min[0], min[1], max[0], max[1]].map(f64::from)
             }))
         }
     }
@@ -783,7 +786,7 @@ pub fn rasterize_source_alpha_mask(
     dl: &DisplayList,
     source: &EffectSource,
     region: MaskRegion,
-    offset: [f32; 2],
+    offset: [f64; 2],
 ) -> DesignResult<Option<PooledTexture>> {
     match *source {
         EffectSource::Path {
@@ -804,9 +807,9 @@ pub fn rasterize_source_alpha_mask(
             ..
         } => {
             let path = path_data(dl, path)?;
-            let canvas_ts = session.canvas_ts(transform)?;
-            let shift = mask_shift(region, offset);
-            rasterize_path(session, path, fill_rule, canvas_ts, shift, region.size)
+            let mask_ts = session.canvas_ts(transform)?.moved(offset);
+            let mask_ts = mask_ts.cropped_at(region.origin);
+            rasterize_path(session, path, fill_rule, &mask_ts, region.size)
         }
         EffectSource::Boolean(id) => {
             let Some(coverage) = boolean_coverage(session, draw, dl, id)? else {
@@ -825,7 +828,7 @@ pub fn source_opaque_core(
     dl: &DisplayList,
     source: &EffectSource,
     region: MaskRegion,
-    offset: [f32; 2],
+    offset: [f64; 2],
 ) -> DesignResult<Option<FrameArea>> {
     let (EffectSource::Path {
         path,
@@ -848,13 +851,7 @@ pub fn source_opaque_core(
         return Ok(None);
     };
     let path = path_data(dl, path)?;
-    let canvas_ts = session.canvas_ts(transform)?;
-    let shift = mask_shift(region, offset);
-    opaque_core(session, path, fill_rule, canvas_ts, shift, region.size)
-}
-
-/// Translation from frame pixels, moved by `offset`, into the mask of `region`.
-fn mask_shift(region: MaskRegion, offset: [f32; 2]) -> [f32; 2] {
-    let axis = |axis: usize| f64::from(offset[axis]) - f64::from(region.origin[axis]);
-    [axis(0) as f32, axis(1) as f32]
+    let mask_ts = session.canvas_ts(transform)?.moved(offset);
+    let mask_ts = mask_ts.cropped_at(region.origin);
+    opaque_core(session, path, fill_rule, &mask_ts, region.size)
 }

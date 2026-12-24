@@ -8,11 +8,9 @@ struct Stop {
 
 struct PaintUniform {
     color: vec4<f32>,
-    inv_ts_row0: vec4<f32>,
-    inv_ts_row1: vec4<f32>,
     paint_ts_row0: vec4<f32>,
     paint_ts_row1: vec4<f32>,
-    node_params: vec4<f32>,
+    paint_params: vec4<f32>,
     kind_params: vec4<u32>,
     size_params: vec4<f32>,
     filters0: vec4<f32>,
@@ -31,6 +29,8 @@ const PAINT_FLAG_REPEAT: u32 = 8u;
 const PAINT_FLAG_IMAGE_FILTERS: u32 = 16u;
 const PAINT_FLAG_MINIFIED: u32 = 64u;
 
+const TEXEL_TO_STEPS: f32 = 256.0;
+const STEP_TO_TEXELS: f32 = 0.00390625;
 const TAU: f32 = 6.2831855;
 const WINDING_RADIX: f32 = 1024.0;
 
@@ -63,13 +63,13 @@ fn premultiply(color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
-// Target px -> node-local px -> unit node box -> paint_ts (gradient space or unit image UV).
-fn paint_point(center: vec2<f32>) -> vec2<f32> {
-    let p = vec3<f32>(center, 1.0);
-    let local = vec2<f32>(dot(u.inv_ts_row0.xyz, p), dot(u.inv_ts_row1.xyz, p));
-    let inv_size = vec2<f32>(1.0) / max(u.node_params.xy, vec2<f32>(1e-4));
-    let unit = vec3<f32>(local * inv_size, 1.0);
-    return vec2<f32>(dot(u.paint_ts_row0.xyz, unit), dot(u.paint_ts_row1.xyz, unit));
+// `PaintSpace::at`: a point of the target in gradient space or as unit image UV.
+fn paint_point(point: vec2<f32>) -> vec2<f32> {
+    // Whole numbers, so every target that shows a texel of the canvas gets the same distance.
+    let steps = point * TEXEL_TO_STEPS - vec2<f32>(u.paint_ts_row0.w, u.paint_ts_row1.w);
+    let from_corner = (steps * STEP_TO_TEXELS).xyxy;
+    let products = unfused(vec4<f32>(u.paint_ts_row0.xy, u.paint_ts_row1.xy) * from_corner);
+    return (products.xz + products.yw) + vec2<f32>(u.paint_ts_row0.z, u.paint_ts_row1.z);
 }
 
 fn is_before_stop(t: f32, stop: u32, upper_tie: bool) -> bool {
@@ -220,7 +220,7 @@ fn sample_image(uv: vec2<f32>) -> vec4<f32> {
 }
 
 fn eval_paint(center: vec2<f32>) -> vec4<f32> {
-    let opacity = clamp(u.node_params.z, 0.0, 1.0);
+    let opacity = clamp(u.paint_params.x, 0.0, 1.0);
     let kind = u.kind_params.x;
     if (kind == PAINT_KIND_SOLID) {
         return premultiply(vec4<f32>(u.color.rgb, u.color.a * opacity));

@@ -379,7 +379,7 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
 
     let mut session = open_session(&mut gpu, &budget, &mut found, SIZE);
     let path = path_data(&dl, full).unwrap();
-    let clip = session.flatten(path, NonZero, &Transform2D::identity());
+    let clip = session.flatten(path, NonZero, &Transform2D::identity().into());
     session.push_clip(Arc::new(clip.unwrap()), false).unwrap();
     session.work = GpuWorkTracker::with_caps(100, cost - 1);
     let expected = ("MAX_GPU_TEXEL_OPS", cost, cost - 1);

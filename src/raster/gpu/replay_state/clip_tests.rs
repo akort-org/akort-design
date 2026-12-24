@@ -34,7 +34,7 @@ fn rounded([x, y, w, h]: [f32; 4], radius: f32, angle: f32) -> Arc<FlattenedPath
         FrameFlattenTracker::default(),
     );
     let rule = PathFillRule::NonZero;
-    Arc::new(flatten_path(&path, rule, &ts, FRAME, &budget, &mut frame).unwrap())
+    Arc::new(flatten_path(&path, rule, &ts.into(), FRAME, &budget, &mut frame).unwrap())
 }
 
 #[test]

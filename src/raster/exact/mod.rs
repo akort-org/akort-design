@@ -1,6 +1,7 @@
 pub mod curve;
 pub mod gradient;
 pub mod noise;
+pub mod paint_space;
 mod resolve;
 mod store;
 pub mod tent;

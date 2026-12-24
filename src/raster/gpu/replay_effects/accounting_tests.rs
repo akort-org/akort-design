@@ -256,7 +256,7 @@ fn gpu_composites_charge_every_load_of_every_sample() {
     ];
     for (copies, route, draws, loads) in routes {
         let path = stacked_rects(copies);
-        let flat = session.flatten(&path, RULE, &identity).unwrap();
+        let flat = session.flatten(&path, RULE, &identity.into()).unwrap();
         assert_eq!(flat.route, route);
         let fan = fan_cost(&flat, FRAME);
         let lerp = charged(&mut session, |s| {
@@ -274,12 +274,16 @@ fn gpu_composites_charge_every_load_of_every_sample() {
         overwrite_region(s, REGION, &pixels, &pixels).unwrap();
     };
     // A whole-pixel rectangle only narrows the region to its own 8x4 pixels.
-    let rect = session.flatten(&stacked_rects(1), RULE, &identity).unwrap();
+    let rect = session
+        .flatten(&stacked_rects(1), RULE, &identity.into())
+        .unwrap();
     session.push_clip(Arc::new(rect), false).unwrap();
     assert_eq!(charged(&mut session, overwrite), (1, 2 * 4 * 8 * 4));
     session.pop_clip().unwrap();
     // Both contours of an inverted clip lie in the region, whose samples must then be tested.
-    let hole = session.flatten(&stacked_rects(2), RULE, &identity).unwrap();
+    let hole = session
+        .flatten(&stacked_rects(2), RULE, &identity.into())
+        .unwrap();
     session.push_clip(Arc::new(hole), true).unwrap();
     let visible = session.visible_area(REGION.min, REGION.max).unwrap();
     assert!(session.sync_clips(visible.unwrap()).unwrap());

@@ -1,3 +1,5 @@
+use crate::ir::ColorRgba;
+
 pub(super) const STORE_LEVELS: u32 = 4096;
 
 pub(super) const fn store_level(level: u32) -> u8 {
@@ -13,6 +15,13 @@ pub(super) const fn store_level(level: u32) -> u8 {
 pub fn store(value: f32) -> u8 {
     let level = value * STORE_LEVELS as f32;
     store_level(level.clamp(0.0, STORE_LEVELS as f32) as u32)
+}
+
+/// S1 of a straight colour under a coverage, as premultiplied bytes; every channel is stored on its own, not multiplied with the stored alpha.
+pub fn tinted(color: ColorRgba, coverage: u8) -> [u8; 4] {
+    let [r, g, b, a] = [color.r, color.g, color.b, color.a].map(|v| v.clamp(0.0, 1.0));
+    let covered = f32::from(coverage) / 255.0;
+    [r * a, g * a, b * a, a].map(|channel| store(channel * covered))
 }
 
 /// S9: a premultiplied channel under the dither offset `e` of its texel, which all four channels share; still to be stored.

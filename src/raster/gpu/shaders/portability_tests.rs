@@ -44,7 +44,7 @@ const GRADIENT: Debts = &[("angular_param", "5c")];
 const IMAGE: Debts = &[("sample_image", "inline images and icons")];
 
 /// Entry points that may keep such operations for now; a clean function must leave the list.
-const TO_CLEAN: [(&str, &str, &[Debts]); 10] = [
+const TO_CLEAN: [(&str, &str, &[Debts]); 9] = [
     ("paint.wgsl", "fs_paint_direct", &[IMAGE]),
     ("paint.wgsl", "fs_paint_direct_high_winding", &[IMAGE]),
     ("blend.wgsl", "fs_paint_blend_msaa", &[GRADIENT, IMAGE]),
@@ -52,11 +52,6 @@ const TO_CLEAN: [(&str, &str, &[Debts]); 10] = [
         "blend.wgsl",
         "fs_paint_blend_high_winding",
         &[GRADIENT, IMAGE],
-    ),
-    (
-        "composite.wgsl",
-        "fs_shadow_tint_knockout",
-        &[&[("fs_shadow_tint_knockout", "8a, 8b")]],
     ),
     (
         "blur.wgsl",

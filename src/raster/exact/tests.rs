@@ -304,3 +304,19 @@ fn export_steps_together_give_the_predicted_calibration_row() {
         assert_eq!([straight, alpha], expected, "grey {grey} cut {cut}/8");
     }
 }
+
+/// Umcode 4:612: a spread of blue at 16 % over (250, 250, 251) is (214, 222, 246) in Figma's export.
+#[test]
+fn a_tint_stores_each_channel_of_the_exact_product() {
+    let blue = crate::ir::ColorRgba::new(27.0 / 255.0, 78.0 / 255.0, 216.0 / 255.0, 0.16);
+    assert_eq!(tinted(blue, 255), [4, 12, 35, 41]);
+    assert_eq!(
+        over(tinted(blue, 255), [250, 250, 251, 255]),
+        [214, 222, 246, 255]
+    );
+    assert_eq!(tinted(blue, 0), [0; 4]);
+    for coverage in 0..=255 {
+        let [r, g, b, a] = tinted(blue, coverage);
+        assert!(r.max(g).max(b) <= a, "{coverage}");
+    }
+}

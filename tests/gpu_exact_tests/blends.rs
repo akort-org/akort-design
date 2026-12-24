@@ -185,13 +185,7 @@ fn a_shadow_without_blur_blends_in_every_mode() {
             };
             b.push_cmd(shadow).unwrap();
         };
-        // The mask path tints whole bytes of coverage.
-        let source = |(ink, opacity): ([u8; 3], f32)| {
-            let alpha = (opacity * 255.0).round();
-            let [r, g, b, _] = opaque(ink).map(|byte| (f32::from(byte) / 255.0 * alpha).round());
-            [r, g, b, alpha].map(|v| v as u8)
-        };
-        assert_crossed("shadow without blur", &mut gpu, mode, draw, source);
+        assert_crossed("shadow without blur", &mut gpu, mode, draw, tinted);
     }
 }
 

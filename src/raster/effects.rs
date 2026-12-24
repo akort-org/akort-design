@@ -1,31 +1,20 @@
-use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
+use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, Transform};
 
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 
 use super::display_list::DisplayList;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
+use super::exact::tinted;
 use super::paint;
 
 /// Skew, and difference between two scales, relative to the scale; twice what the recorder leaves in the transform of an upright node.
 pub(super) const UPRIGHT_SLACK: f64 = 2e-6;
 
 pub(super) fn tint_alpha_mask_into_pixmap(mask: &Mask, color: ColorRgba, out: &mut Pixmap) {
-    let r = color.r.clamp(0.0, 1.0);
-    let g = color.g.clamp(0.0, 1.0);
-    let b = color.b.clamp(0.0, 1.0);
-    let ca = color.a.clamp(0.0, 1.0);
-    for (dst, &ma) in out.pixels_mut().iter_mut().zip(mask.data().iter()) {
-        if ma == 0 {
-            *dst = PremultipliedColorU8::TRANSPARENT;
-            continue;
-        }
-        let eff_a = (f32::from(ma) / 255.0) * ca;
-        let a_u8 = (eff_a * 255.0).round().clamp(0.0, 255.0) as u8;
-        let r_u8 = (r * f32::from(a_u8)).round().clamp(0.0, f32::from(a_u8)) as u8;
-        let g_u8 = (g * f32::from(a_u8)).round().clamp(0.0, f32::from(a_u8)) as u8;
-        let b_u8 = (b * f32::from(a_u8)).round().clamp(0.0, f32::from(a_u8)) as u8;
-        *dst = PremultipliedColorU8::from_rgba(r_u8, g_u8, b_u8, a_u8)
-            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    let texels: [[u8; 4]; 256] = std::array::from_fn(|coverage| tinted(color, coverage as u8));
+    let pixels = out.data_mut().as_chunks_mut::<4>().0.iter_mut();
+    for (pixel, coverage) in pixels.zip(mask.data()) {
+        *pixel = texels[usize::from(*coverage)];
     }
 }
 

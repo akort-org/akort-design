@@ -151,10 +151,9 @@ fn fs_shadow_tint_knockout(@builtin(position) pos: vec4<f32>) -> @location(0) ve
         shadow = mul_coverage(shadow, shape);
     }
     let tint = clamp(u.color, vec4<f32>(0.0), vec4<f32>(1.0));
-    let eff_a = units(vec4<u32>(shadow)).x * tint.a;
-    let a = clamp(round_half_away(vec4<f32>(eff_a * 255.0)).a, 0.0, 255.0);
-    let rgb = round_half_away(vec4<f32>(tint.rgb * a, 0.0)).rgb;
-    return vec4<f32>(rgb, a) / 255.0;
+    // `tinted` of raster/exact/store.rs.
+    let color = vec4<f32>(tint.rgb * tint.a, tint.a);
+    return target_color(store(color * units(vec4<u32>(shadow))));
 }
 
 // tex_c_msaa: 4x layer or coverage target; explicit rounded average per pixel.

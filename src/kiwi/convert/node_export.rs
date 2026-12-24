@@ -36,6 +36,7 @@ use super::layout::{
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::older_text;
 use super::paints::export_node_fills_strokes_effects;
+use super::pattern_sources;
 use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, raw_parent_pos,
     set_parent_index_on_nc, text_shaping_matches_raw_nc,
@@ -696,10 +697,11 @@ fn export_one_node(
         }
     }
 
+    let painted = pattern_sources::with_guids(node, c.node_id_to_guid)?;
     export_node_fills_strokes_effects(
         &mut nc,
         doc,
-        node,
+        painted.as_ref().unwrap_or(node),
         guid,
         is_invalidated,
         preserved,

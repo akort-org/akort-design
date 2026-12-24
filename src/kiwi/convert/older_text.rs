@@ -40,6 +40,12 @@ fn complete_paint(own: &mut Paint, stored: &Paint, level: u32) {
         *own = stored;
     }
     match (&mut own.kind, &stored.kind) {
+        // The bytes that stood here before the words.
+        (PaintKind::Pattern { raw }, PaintKind::Pattern { raw: stored })
+            if level < 4 && !raw.kiwi_bytes.is_empty() =>
+        {
+            raw.clone_from(stored);
+        }
         (
             PaintKind::Image {
                 asset_hash,

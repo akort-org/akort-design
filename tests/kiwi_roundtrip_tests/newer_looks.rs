@@ -191,3 +191,34 @@ fn a_gradient_mixes_in_a_space_of_its_own() {
             .is_none()
     );
 }
+
+#[test]
+fn a_pattern_names_the_node_that_is_its_tile() {
+    let none = AssetStore::new();
+    let wire = round_trip(r#"fill pattern "tile" spacing=[4, 4]"#, &none);
+    let paint = only_paint(&wire);
+    let word = |field: &str| paint.field(field).and_then(KiwiValue::as_str);
+    for (field, expected) in [
+        ("type", "PATTERN"),
+        ("patternTileType", "RECTANGULAR"),
+        ("horizontalAlignment", "START"),
+        ("verticalAlignment", "START"),
+    ] {
+        assert_eq!(word(field), Some(expected));
+    }
+    assert_eq!([float(paint, "scale"), float(paint, "spacing")], [1.0, 0.0]);
+    let spacing = paint.field("patternSpacing").unwrap();
+    assert_eq!([float(spacing, "x"), float(spacing, "y")], [4.0, 4.0]);
+    let fig = compile_fig(&document(r#"fill pattern "tile""#), &none, None).unwrap();
+    assert_eq!(paint.field("sourceNodeId"), nodes(&fig)["Tile"].get("guid"));
+    assert_eq!(paint.as_object().unwrap().len(), 11);
+
+    let row = r#"fill pattern "tile" tile=horizontal-hexagonal scale=0.5 spacing=[0.25, 0] align-x=center align-y=end opacity=0.5"#;
+    round_trip(row, &none);
+    assert_eq!(reported(row, &[]), []);
+    let error = compile_fig(&document(r#"fill pattern "nowhere""#), &none, None).unwrap_err();
+    assert!(
+        error.to_string().contains("the source `nowhere`"),
+        "{error}"
+    );
+}

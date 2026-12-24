@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, NodeId, NodeKind, NodeRecord, Paint, PaintKind, PatternAlignment,
-    PatternPaint, PatternTileType, ResolvedView, Transform2D,
+    PatternPaint, PatternTileType, PatternWords, ResolvedView, Transform2D,
 };
 use crate::layout::{
     ResolvedOccurrence, compose_transform2d, resolve_occurrence, resolve_root_occurrence,
@@ -40,7 +40,15 @@ pub(super) fn try_record_pattern_fill(
         return Ok(true);
     }
     let node_id = node.id.as_str();
-    let pattern = match ctx.decode_pattern(raw) {
+    let words = PatternWords::from_raw(raw);
+    let named = words
+        .as_ref()
+        .map(|words| NodeId::new(words.source.as_str()));
+    let decoded = match &words {
+        Some(words) => Ok(Some(words.paint())),
+        None => ctx.decode_pattern(raw),
+    };
+    let pattern = match decoded {
         Ok(Some(pattern)) => pattern,
         Ok(None) => return Ok(false),
         Err(DesignError::Codec(reason)) => {
@@ -50,18 +58,17 @@ pub(super) fn try_record_pattern_fill(
         }
         Err(err) => return Err(err),
     };
-    let Some(source_guid) = pattern.source else {
-        return Ok(false);
+    let (source_name, source_id) = match (named, pattern.source) {
+        (Some(id), _) => (id.to_string(), Some(id)),
+        (None, Some(guid)) => (guid.to_string(), ctx.node_of_wire_guid(guid)),
+        (None, None) => return Ok(false),
     };
 
     let (doc, resolved) = (ctx.doc, ctx.resolved);
-    let source = ctx
-        .node_of_wire_guid(source_guid)
-        .and_then(|id| resolve_root_occurrence(doc, resolved, &id));
+    let source = source_id.and_then(|id| resolve_root_occurrence(doc, resolved, &id));
     let Some(source) = source else {
-        let message = format!(
-            "pattern paint skipped: its source node {source_guid} is not in the imported document"
-        );
+        let message =
+            format!("pattern paint skipped: its source node {source_name} is not in the document");
         ctx.emit_diag("PatternSourceMissing", node_id, message)?;
         return Ok(true);
     };

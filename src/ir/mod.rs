@@ -9,6 +9,7 @@ pub mod layout;
 pub mod mcp;
 pub mod node;
 pub mod paint;
+pub(crate) mod pattern_words;
 pub mod preserved;
 pub mod project;
 pub mod property;
@@ -49,6 +50,7 @@ pub use mcp::{
 };
 pub use node::*;
 pub use paint::*;
+pub(crate) use pattern_words::*;
 pub use preserved::*;
 pub use project::*;
 pub use property::*;

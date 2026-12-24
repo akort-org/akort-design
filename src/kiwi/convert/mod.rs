@@ -22,6 +22,7 @@ mod override_paths;
 pub(crate) mod page_layers;
 mod paints;
 mod path_encode;
+mod pattern_sources;
 mod raw_match;
 mod render_facts;
 mod render_only;

@@ -31,6 +31,7 @@ use super::import_pass::ImportPurpose;
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
+use super::pattern_sources;
 use super::text::{report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_known_stroke_cap, is_unset_guid, matrix_from_kiwi,
@@ -257,7 +258,7 @@ pub(super) fn project_node_record_from_nc(
         .filter(|v| v.is_finite())
         .unwrap_or(0.0);
 
-    let fills: Vec<Paint> = nc
+    let mut fills: Vec<Paint> = nc
         .field("fillPaints")
         .and_then(KiwiValue::as_array)
         .map(|arr| {
@@ -298,7 +299,7 @@ pub(super) fn project_node_record_from_nc(
                 .collect()
         })
         .unwrap_or_default();
-    let strokes: Vec<Stroke> = nc
+    let mut strokes: Vec<Stroke> = nc
         .field("strokePaints")
         .and_then(KiwiValue::as_array)
         .map(|arr| {
@@ -850,6 +851,12 @@ pub(super) fn project_node_record_from_nc(
             }
         });
     let slot_name = read_akort_plugin(&plugins, AKORT_SLOT_NAME_KEY).map(str::to_owned);
+
+    if ctx.purpose == ImportPurpose::Editable {
+        let strokes = strokes.iter_mut().map(|stroke| &mut stroke.paint);
+        let paints = fills.iter_mut().chain(strokes);
+        pattern_sources::put_into_words(paints, ctx.schema, ctx.guid_to_node_id);
+    }
 
     let export_presets = export_presets::presets_from_kiwi(nc).unwrap_or_else(|| {
         if ctx.purpose == ImportPurpose::Editable {

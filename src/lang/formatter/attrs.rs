@@ -8,7 +8,8 @@ use crate::ir::{
     BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, Effect, EffectKind,
     GradientStop, HUE_METHODS, HueMethod, INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride,
     LayerFontOverride, LayerOverride, LetterSpacing, LineHeight, MaskKind, NodeRecord,
-    OverrideValue, Paint, PaintKind, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap,
+    OverrideValue, PATTERN_ALIGNMENTS, PATTERN_TILES, Paint, PaintKind, PatternAlignment,
+    PatternTileType, PatternWords, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap,
     StrokeJoin, TextRun, Transform2D, names_of, normalize_f32,
 };
 
@@ -325,6 +326,9 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
                 );
             }
         }
+        PaintKind::Pattern { raw } if let Some(words) = PatternWords::from_raw(raw) => {
+            format_pattern(out, &words);
+        }
         PaintKind::Pattern { raw } => {
             out.push_str("pattern ");
             format_unknown_raw(out, &raw.kiwi_bytes, raw.metadata.as_ref());
@@ -351,6 +355,28 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
     }
     if paint.blend_mode != BlendMode::Normal {
         let _ = write!(out, " blend={}", fmt_blend_mode(paint.blend_mode));
+    }
+}
+
+fn format_pattern(out: &mut String, words: &PatternWords) {
+    let _ = write!(out, "pattern \"{}\"", escape_str(&words.source));
+    if words.tile != PatternTileType::default() {
+        let _ = write!(out, " tile={}", names_of(words.tile, &PATTERN_TILES).1);
+    }
+    if normalize_f32(words.scale) != 1.0 {
+        let _ = write!(out, " scale={}", fmt_f32(words.scale));
+    }
+    let [x, y] = words.spacing;
+    if [x, y] != [0.0; 2] {
+        let _ = write!(out, " spacing=[{}, {}]", fmt_f32(x), fmt_f32(y));
+    }
+    for (name, side) in [
+        ("align-x", words.alignment[0]),
+        ("align-y", words.alignment[1]),
+    ] {
+        if side != PatternAlignment::default() {
+            let _ = write!(out, " {name}={}", names_of(side, &PATTERN_ALIGNMENTS).1);
+        }
     }
 }
 

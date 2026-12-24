@@ -4,8 +4,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, ColorRgba, Effect, EffectKind, GradientStop, HUE_METHODS, INTERPOLATION_SPACES,
-    ImageFilters, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, PropertyValue, Stroke,
-    TextData, Transform2D, UnknownEffectRaw, UnknownPaintRaw,
+    ImageFilters, ImageScaleMode, NodeKind, NodeRecord, PATTERN_ALIGNMENTS, PATTERN_TILES, Paint,
+    PaintKind, PatternWords, PropertyValue, Stroke, TextData, Transform2D, UnknownEffectRaw,
+    UnknownPaintRaw,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -216,13 +217,17 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(s) if s == "pattern" => {
                 self.advance();
-                let (kiwi_bytes, metadata) = self.parse_unknown_raw_payload()?;
-                paint.kind = PaintKind::Pattern {
-                    raw: UnknownPaintRaw {
+                let raw = if matches!(self.peek().kind, TokenKind::StringLit(_)) {
+                    let source = self.expect_string("pattern source")?;
+                    PatternWords::new(source).into_raw()
+                } else {
+                    let (kiwi_bytes, metadata) = self.parse_unknown_raw_payload()?;
+                    UnknownPaintRaw {
                         kiwi_bytes,
                         metadata,
-                    },
+                    }
                 };
+                paint.kind = PaintKind::Pattern { raw };
             }
             TokenKind::Ident(s) if s == "custom" => {
                 self.advance();
@@ -297,12 +302,38 @@ impl<'a> Parser<'a> {
         Ok(paint)
     }
 
+    /// `tile`, `scale`, `spacing`, `align-x` and `align-y` of a pattern whose source is named.
+    fn apply_pattern_attr(&mut self, paint: &mut Paint, key: &str) -> DesignResult<bool> {
+        let PaintKind::Pattern { raw } = &mut paint.kind else {
+            return Ok(false);
+        };
+        let Some(mut words) = PatternWords::from_raw(raw) else {
+            return Ok(false);
+        };
+        match key {
+            "tile" => words.tile = self.expect_word("pattern tile", &PATTERN_TILES)?,
+            "scale" => words.scale = self.expect_f32("pattern scale")?,
+            "spacing" => {
+                let spacing = self.parse_f32_array(2, "pattern spacing")?;
+                words.spacing = [spacing[0], spacing[1]];
+            }
+            "align-x" => words.alignment[0] = self.expect_word("align-x", &PATTERN_ALIGNMENTS)?,
+            "align-y" => words.alignment[1] = self.expect_word("align-y", &PATTERN_ALIGNMENTS)?,
+            _ => return Ok(false),
+        }
+        *raw = words.into_raw();
+        Ok(true)
+    }
+
     fn apply_paint_attr(
         &mut self,
         paint: &mut Paint,
         key: &str,
         key_tok: &Token,
     ) -> DesignResult<bool> {
+        if self.apply_pattern_attr(paint, key)? {
+            return Ok(true);
+        }
         match key {
             "visible" => paint.visible = self.expect_bool("paint visible")?,
             "opacity" => paint.opacity = self.expect_f32("paint opacity")?,

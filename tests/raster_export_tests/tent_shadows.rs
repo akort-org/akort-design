@@ -230,3 +230,31 @@ fn no_shadow_of_any_size_fails_a_render() {
         }
     }
 }
+
+#[test]
+fn a_blurred_fill_with_a_mode_of_its_own_blends_with_the_page() {
+    let center = |node_mode, fill_mode| {
+        let mut rect = make_node("rect", NodeKind::Rectangle, 20.0, 10.0, 60.0, 60.0);
+        let mut fill = solid_paint(0.0, 0.0, 1.0, 1.0);
+        fill.blend_mode = fill_mode;
+        (rect.fills, rect.blend_mode) = (vec![fill], node_mode);
+        rect.effects
+            .push(effect(EffectKind::LayerBlur { radius: 4.0 }));
+        let out = render_plain(rect, [1.0, 0.8, 0.0, 1.0], 1.0);
+        let codes: Vec<_> = out.diagnostics.iter().map(|d| d.code.clone()).collect();
+        let at = ((40 * out.image.width + 50) * 4) as usize;
+        let [r, g, b] = [0, 1, 2].map(|channel| out.image.pixels[at + channel]);
+        ([r, g, b], codes)
+    };
+    let (blended, codes) = center(BlendMode::PassThrough, BlendMode::Multiply);
+    assert_eq!(
+        (blended, codes),
+        ([0; 3], vec!["BlurKernelApproximation".to_owned()])
+    );
+    for (node, fill) in [
+        (BlendMode::Normal, BlendMode::Multiply),
+        (BlendMode::PassThrough, BlendMode::Normal),
+    ] {
+        assert_eq!(center(node, fill), ([0, 0, 255], Vec::new()));
+    }
+}

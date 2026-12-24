@@ -201,6 +201,11 @@ pub(super) fn blurred_rect(
     let PaintKind::Solid { color, .. } = &fill.kind else {
         return Ok(None);
     };
+    // The lowest fill of a pass-through node blends with what lies below the node, which a shadow in a layer cannot.
+    let is_plain = matches!(fill.blend_mode, BlendMode::Normal | BlendMode::PassThrough);
+    if node.blend_mode == BlendMode::PassThrough && !is_plain {
+        return Ok(None);
+    }
     let has_one_effect = node.effects.iter().filter(|e| e.visible).count() == 1;
     if !has_one_effect || has_visible_stroke(node) || content != Content::NoneShown {
         return Ok(None);

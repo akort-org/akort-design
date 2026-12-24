@@ -399,6 +399,10 @@ fn other_layer_blurs_stay_on_the_raster_path() {
     two_fills.fills.push(solid(0.5));
     let mut image_fill = blurred();
     image_fill.fills = vec![image()];
+    let mut gradient_fill = blurred();
+    gradient_fill.fills = vec![gradient(2)];
+    let mut multiplied = blurred();
+    multiplied.fills[0].blend_mode = BlendMode::Multiply;
     let mut stroked = blurred();
     stroked.strokes = vec![stroke(StrokeAlign::Inside)];
     let mut ellipse = blurred();
@@ -406,7 +410,16 @@ fn other_layer_blurs_stay_on_the_raster_path() {
     let mut with_child = blurred();
     (with_child.kind, with_child.clips_content) = (NodeKind::Frame, true);
     with_child.children = vec![NodeId::new("a")];
-    for root in [two_fills, image_fill, stroked, ellipse, with_child] {
+    let others = [
+        two_fills,
+        image_fill,
+        gradient_fill,
+        multiplied,
+        stroked,
+        ellipse,
+        with_child,
+    ];
+    for root in others {
         let list = record(vec![root, child([1.0, 1.0, 5.0, 5.0])]);
         assert!(matches!(
             list.commands[1],
@@ -416,6 +429,27 @@ fn other_layer_blurs_stay_on_the_raster_path() {
             }
         ));
         assert_eq!(gaussians(&list), 1);
+    }
+}
+
+#[test]
+fn a_fill_that_blends_with_nothing_below_still_takes_the_closed_form() {
+    let mut own_layer = blurred();
+    own_layer.blend_mode = BlendMode::Screen;
+    own_layer.fills[0].blend_mode = BlendMode::Multiply;
+    let mut unset = blurred();
+    unset.fills[0].blend_mode = BlendMode::PassThrough;
+    for (root, blend_mode) in [(own_layer, BlendMode::Screen), (unset, BlendMode::Normal)] {
+        let list = record(vec![root]);
+        let PaintCmd::PushIsolatedLayer {
+            blend_mode: found, ..
+        } = &list.commands[1]
+        else {
+            panic!("expected a layer, got {:?}", list.commands[1]);
+        };
+        assert_eq!(*found, blend_mode);
+        assert!(forms(&list)[0].is_some());
+        assert_eq!(gaussians(&list), 0);
     }
 }
 

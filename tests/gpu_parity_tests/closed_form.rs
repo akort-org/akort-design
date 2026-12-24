@@ -1,11 +1,16 @@
 //! Shadows and blurs around the borders of the closed form, on both backends.
 
-use akort_design::ir::{ColorRgba, CornerRadii, Effect, EffectKind, NodeKind, NodeRecord};
+use akort_design::ir::{
+    BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, NodeKind, NodeRecord,
+};
 use akort_design::raster::RenderBackend;
 
-use crate::{ANTIALIASED, Scene, assert_parity, effect, filled, require_gpu_or_skip};
+use crate::{
+    ANTIALIASED, Scene, assert_parity, effect, filled, has_diag, pixel_at, require_gpu_or_skip,
+};
 
 const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const GAUSSIAN: &str = "BlurKernelApproximation";
 
 fn shadow(inner: bool, length: f32, spread: f32) -> Effect {
     let (color, offset_x, offset_y) = (ColorRgba::new(0.0, 0.0, 0.0, 0.5), 0.0, 4.0);
@@ -59,6 +64,30 @@ fn corners_that_hardly_exceed_half_the_side_render_on_both_backends() {
         let (gpu, _) = assert_parity(&name, &scene, ANTIALIASED);
         assert!(gpu.diagnostics.is_empty(), "{:?}", gpu.diagnostics);
     }
+}
+
+#[test]
+fn a_blurred_fill_keeps_its_blend_mode_on_both_backends() {
+    if !require_gpu_or_skip("a_blurred_fill_keeps_its_blend_mode") {
+        return;
+    }
+    let center = |node_mode, fill_mode| {
+        let mut rect = filled("rect", NodeKind::Rectangle, [20.0, 20.0, 60.0, 60.0], BLUE);
+        (rect.blend_mode, rect.fills[0].blend_mode) = (node_mode, fill_mode);
+        rect.effects = vec![effect(EffectKind::LayerBlur { radius: 4.0 })];
+        let mut scene = Scene::board(100.0, 100.0, vec![rect]);
+        scene.background = Some(ColorRgba::new(1.0, 0.8, 0.0, 1.0));
+        [RenderBackend::Cpu, RenderBackend::Gpu].map(|backend| {
+            let out = scene.render(backend);
+            (pixel_at(&out.image, 50, 50), has_diag(&out, GAUSSIAN))
+        })
+    };
+    let blended = center(BlendMode::PassThrough, BlendMode::Multiply);
+    assert_eq!(blended, [([0, 0, 0, 255], true); 2]);
+    let isolated = center(BlendMode::Normal, BlendMode::Multiply);
+    assert_eq!(isolated, [([0, 0, 255, 255], false); 2]);
+    let plain = center(BlendMode::PassThrough, BlendMode::Normal);
+    assert_eq!(plain, [([0, 0, 255, 255], false); 2]);
 }
 
 #[test]

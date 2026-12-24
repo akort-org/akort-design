@@ -1,9 +1,12 @@
 //! The canvas of one attempt and the boxes that clips, layers and shadows have on it.
 
+use kurbo::Point;
+
 use super::super::EXACT_BLUR_SIGMA;
+use super::super::flatten::CanvasTransform;
 use super::super::replay::GpuReplayTarget;
 use super::super::replay_effects::blur_reach;
-use super::super::replay_state::{FrameArea, canvas_transform};
+use super::super::replay_state::FrameArea;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{
     BooleanExpr, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
@@ -134,17 +137,13 @@ impl Canvas {
         pad: u32,
     ) -> FrameArea {
         let whole = FrameArea::full(self.size);
-        let ts = canvas_transform(self.viewport_ts, transform, [0, 0]);
-        let axis = |along_x: f32, along_y: f32, shift: f32| {
-            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
-                let [along_x, along_y, shift] = [along_x, along_y, shift].map(f64::from);
-                along_x * f64::from(x) + along_y * f64::from(y) + shift
-            })
-        };
-        let corners = [axis(ts.m00, ts.m01, ts.m02), axis(ts.m10, ts.m11, ts.m12)];
-        if !corners.iter().flatten().all(|v| v.is_finite()) {
+        let to_canvas = CanvasTransform::new(self.viewport_ts, transform, [0; 2]).to_canvas();
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            .map(|(x, y)| to_canvas * Point::new(f64::from(x), f64::from(y)));
+        if !corners.iter().all(|corner| corner.is_finite()) {
             return whole;
         }
+        let corners = [corners.map(|corner| corner.x), corners.map(|corner| corner.y)];
         let pad = f64::from(pad) + 1.0;
         let least = corners.map(|axis| axis.into_iter().fold(f64::INFINITY, f64::min));
         let most = corners.map(|axis| axis.into_iter().fold(f64::NEG_INFINITY, f64::max));

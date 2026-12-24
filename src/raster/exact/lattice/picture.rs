@@ -100,9 +100,9 @@ mod tests {
             for (texel, step) in (480..).zip(&axis.steps) {
                 let tile = i64::from(texel / 512);
                 let part = axis.parts.iter().find(|part| part.tile == tile).unwrap();
-                for pass in 0..PASS_COUNT {
+                for (pass, offset) in SAMPLE_OFFSETS_SIXTEENTHS.iter().enumerate() {
                     let [scale, shift] = axis.placement(part, pass);
-                    let sixteenths = f64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][1]) / 16.0;
+                    let sixteenths = f64::from(offset[1]) / 16.0;
                     // The sample of a canvas texel lies on that of the picture, wherever the pass puts them.
                     let at = (f64::from(texel) + sixteenths) * scale + shift - sixteenths + 0.5;
                     let cell = at / f64::from(axis.per_cell()) - 0.5;

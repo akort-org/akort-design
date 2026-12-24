@@ -194,7 +194,12 @@ impl Network {
                     for id in ids {
                         used[*id] = true;
                     }
-                    Some((first.ends[usize::from(!is_forward)], ids.clone(), true))
+                    let start = first.ends[usize::from(!is_forward)];
+                    let end = ids.iter().fold(start, |at, id| {
+                        let ends = self.segments[*id].ends;
+                        ends[usize::from(ends[0] == at)]
+                    });
+                    Some((start, ids.clone(), end == start))
                 })
                 .collect();
             paths.push(chains);
@@ -231,10 +236,11 @@ impl Network {
     }
 }
 
-/// [`from_wire`] of the nodeChange `nc`, whose network is `blob`.
+/// [`from_wire`] of the nodeChange `nc`, whose network is `blob`; `needs_line` if no other path says the line.
 pub(super) fn of_node(
     nc: &KiwiValue,
     blob: &[u8],
+    needs_line: bool,
     id: &NodeId,
     budget: &RequestMemoryBudget,
     retained: &mut MemoryReservation,
@@ -244,11 +250,15 @@ pub(super) fn of_node(
         return Ok(VertexData::default());
     };
     let size = |value: Option<&KiwiValue>| value.and_then(vector_from_kiwi);
+    // A straight line has no width or no height, and still a scale along itself.
+    let ratio = |own: f32, normal: f32| {
+        let ratio = own / normal;
+        let is_usable = own > 0.0 && normal > 0.0 && ratio.is_finite();
+        if is_usable { ratio } else { 1.0 }
+    };
     let scale = size(nc.field("size"))
         .zip(size(data.field("normalizedSize")))
-        .filter(|((w, h), (nx, ny))| [w, h, nx, ny].iter().all(|side| **side > 0.0))
-        .map(|((w, h), (nx, ny))| [w / nx, h / ny])
-        .filter(|scale| scale.iter().all(|v| v.is_finite()));
+        .map(|((w, h), (nx, ny))| [ratio(w, nx), ratio(h, ny)]);
     let name = |field: &str| nc.field(field).and_then(KiwiValue::as_str);
     let node = NodeLook {
         cap: stroke_cap_from_wire(name("strokeCap")),
@@ -262,6 +272,7 @@ pub(super) fn of_node(
         blob,
         scale.unwrap_or([1.0; 2]),
         (node, is_stroked),
+        needs_line,
         id,
         budget,
         retained,
@@ -269,22 +280,23 @@ pub(super) fn of_node(
     )
 }
 
-/// Reads the vertices that differ from their node, or have a radius at all; empty if there are none.
+/// Reads the vertices that differ from their node, or have a radius at all; empty if there are none and no line is needed.
 ///
-/// A network whose vertices join more than two segments has no such paths; losing its styles is reported.
+/// A network whose vertices join more than two segments has no paths that say the styles; losing them is reported.
 #[allow(clippy::too_many_arguments)]
 fn from_wire(
     vector_data: &KiwiValue,
     blob: &[u8],
     scale: [f32; 2],
     (node, is_stroked): (NodeLook, bool),
+    needs_line: bool,
     id: &NodeId,
     budget: &RequestMemoryBudget,
     retained: &mut MemoryReservation,
     diagnostics: &mut ImportDiagnostics,
 ) -> DesignResult<VertexData> {
     let rows = rows(vector_data);
-    if rows.is_empty() && node.radius <= 0.0 {
+    if rows.is_empty() && node.radius <= 0.0 && !needs_line {
         return Ok(VertexData::default());
     }
     let _scratch = budget.try_reserve(blob.len().saturating_mul(4))?;
@@ -309,7 +321,8 @@ fn from_wire(
         }
     };
     let plain = VertexStyle::default();
-    if !network.is_plain() {
+    let is_plain = network.is_plain();
+    if !is_plain {
         let differs = |vertex: &NetVertex| {
             style_of(vertex, true) != plain || style_of(vertex, false) != plain
         };
@@ -320,7 +333,9 @@ fn from_wire(
                 Some(id.as_str()),
             );
         }
-        return Ok(VertexData::default());
+        if !needs_line {
+            return Ok(VertexData::default());
+        }
     }
     let mut found = VertexData::default();
     let mut has_radius = node.radius > 0.0;
@@ -334,7 +349,7 @@ fn from_wire(
             for index in 0..points {
                 let is_end = !is_closed && (index == 0 || index + 1 == points);
                 let style = style_of(&network.vertices[at], is_end);
-                if style != plain {
+                if is_plain && style != plain {
                     has_radius |= style.radius.is_some();
                     found.styles.push(VertexStyle {
                         vertex: count,
@@ -350,7 +365,7 @@ fn from_wire(
         }
         found.outline.push(path);
     }
-    if found.styles.is_empty() && !has_radius {
+    if found.styles.is_empty() && !has_radius && !needs_line {
         return Ok(VertexData::default());
     }
     let text: usize = found.outline.iter().map(String::capacity).sum();
@@ -402,5 +417,68 @@ fn write_chain(
     }
     if is_closed {
         out.push_str(" Z");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn object<const N: usize>(fields: [(&str, KiwiValue); N]) -> KiwiValue {
+        KiwiValue::Object(BTreeMap::from(
+            fields.map(|(name, value)| (name.to_owned(), value)),
+        ))
+    }
+
+    /// The paths of a node of `size` whose network joins `points` in a row; one region holds them all if `in_region`.
+    fn lines(
+        points: &[[f32; 2]],
+        normal: [f32; 2],
+        size: [f32; 2],
+        in_region: bool,
+    ) -> Vec<String> {
+        let count = points.len() as u32;
+        let mut words = vec![count, count - 1, u32::from(in_region)];
+        for [x, y] in points {
+            words.extend([0, x.to_bits(), y.to_bits()]);
+        }
+        for from in 0..count - 1 {
+            words.extend([0, from, 0, 0, from + 1, 0, 0]);
+        }
+        if in_region {
+            words.extend([1, 1, count - 1]);
+            words.extend(0..count - 1);
+        }
+        let blob: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let vector =
+            |[x, y]: [f32; 2]| object([("x", KiwiValue::Float(x)), ("y", KiwiValue::Float(y))]);
+        let data = object([("normalizedSize", vector(normal))]);
+        let nc = object([("size", vector(size)), ("vectorData", data)]);
+        let budget = RequestMemoryBudget::default();
+        let mut retained = budget.try_reserve(0).unwrap();
+        let mut found = ImportDiagnostics::default();
+        let id = NodeId::new("v");
+        let read = of_node(&nc, &blob, true, &id, &budget, &mut retained, &mut found);
+        read.unwrap().outline
+    }
+
+    #[test]
+    fn a_line_without_a_width_is_scaled_along_itself() {
+        let points = [[0.0, 0.0], [0.0, 4.0]];
+        assert_eq!(
+            lines(&points, [0.0, 4.0], [0.0, 2.0], false),
+            ["M 0 0 L 0 2"]
+        );
+    }
+
+    #[test]
+    fn an_open_line_in_a_region_stays_open() {
+        let mut points = vec![[0.0, 6.0], [5.0, 4.0], [9.0, 0.0]];
+        let size = [9.0, 6.0];
+        assert_eq!(lines(&points, size, size, true), ["M 0 6 L 5 4 L 9 0"]);
+        points.push([0.0, 6.0]);
+        assert!(!lines(&points, size, size, false)[0].contains('Z'));
     }
 }

@@ -581,9 +581,14 @@ pub(super) fn project_node_record_from_nc(
             && let Some(network) = network_blob_index
             && let Some((blob, _blob_res)) = blobs.get_payload(network, budget)?
         {
+            // As `VectorData::lacks_its_line` asks of the finished record.
+            let needs_line = path_commands.is_empty()
+                && stroke_path_commands.is_empty()
+                && !baked_stroke_paths.is_empty();
             vertices = vertex_styles::of_node(
                 nc,
                 &blob,
+                needs_line,
                 &node_id,
                 budget,
                 retained_vector_res,

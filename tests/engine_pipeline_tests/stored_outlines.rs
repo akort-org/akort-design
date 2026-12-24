@@ -184,3 +184,24 @@ fn a_stroke_outline_in_words_reaches_a_frame_without_envelope() {
     let expected = ("Card strokeGeometry".to_owned(), Some(outline.to_owned()));
     assert!(found.contains(&expected), "{found:?}");
 }
+
+#[test]
+fn the_line_of_a_stroked_vector_is_in_the_text() {
+    let imported = Imported::new();
+    let text = imported.text();
+    let line = r#" outline="M 0 0 L 50 40""#;
+    assert!(text.contains(line), "{text}");
+    let whole = imported.compile(TEXT, "whole.fig").unwrap();
+    write_workspace_file(imported.root(), TEXT, text.replace(line, "").as_bytes());
+    let older = imported.compile(TEXT, "older.fig").unwrap();
+    assert!(older == whole, "an older text left the line out");
+
+    write_workspace_file(imported.root(), TEXT, text.as_bytes());
+    std::fs::remove_file(imported.root().join(ENVELOPE)).unwrap();
+    let rebuilt = imported.compile(TEXT, "rebuilt.fig").unwrap();
+    let (doc, _) = akort_design::kiwi::import_fig(&rebuilt).unwrap();
+    let node = doc.nodes.values().find(|node| node.name == "Line").unwrap();
+    let vector = node.vector.as_ref().unwrap();
+    assert!(vector.network_blob_index.is_some());
+    assert_eq!(vector.outline, ["M 0 0 L 50 40"]);
+}

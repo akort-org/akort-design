@@ -315,6 +315,21 @@ fn emit_matched_raw(
     Ok(())
 }
 
+/// Texts from before the import wrote the line of a stroked vector did not change it by leaving it out.
+fn forget_line_that_the_text_does_not_say(stored: &mut NodeRecord, node: &NodeRecord) {
+    let says_none = node
+        .vector
+        .as_ref()
+        .is_some_and(|own| own.outline.is_empty());
+    if let Some(stored) = &mut stored.vector
+        && says_none
+        && stored.vertex_styles.is_empty()
+        && stored.lacks_its_line()
+    {
+        stored.outline.clear();
+    }
+}
+
 fn export_node_layout_and_shapes(
     nc: &mut BTreeMap<String, KiwiValue>,
     step: &NodeStep<'_>,
@@ -601,6 +616,7 @@ fn export_one_node(
             &mut vec_res,
         )?;
         let mut cur = node.clone();
+        forget_line_that_the_text_does_not_say(&mut proj, &cur);
         for rec in [&mut proj, &mut cur] {
             canonicalize_node_for_raw_match(
                 rec,

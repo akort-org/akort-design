@@ -12,6 +12,13 @@ pub struct MissingOutline {
 }
 
 impl VectorData {
+    /// Whether the paths say which area the stroke covers, but not the line that it follows.
+    pub(crate) fn lacks_its_line(&self) -> bool {
+        self.path_commands.is_empty()
+            && self.stroke_path_commands.is_empty()
+            && !self.baked_stroke_paths.is_empty()
+    }
+
     /// Every stored outline that the node names.
     pub fn blob_numbers(&self) -> impl Iterator<Item = u32> + '_ {
         let fills = self.fill_geometry_blobs.iter();

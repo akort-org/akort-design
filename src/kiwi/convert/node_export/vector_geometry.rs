@@ -220,6 +220,7 @@ fn states_the_same_vertices(
     let found = vertex_styles::of_node(
         raw,
         &blob,
+        vd.lacks_its_line(),
         &node.id,
         budget,
         &mut retained,

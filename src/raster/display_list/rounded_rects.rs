@@ -73,12 +73,18 @@ impl RoundedOutline {
         pb.finish()
     }
 
-    /// The outline that an `ELLIPSE` is recorded with; `None` for a rect with straight sides.
-    pub(super) fn ellipse_path(&self) -> Option<Path> {
+    /// Whether no side has a straight part, as of an `ELLIPSE` or of a rect that is a circle.
+    pub(crate) fn is_ellipse(&self) -> bool {
         let [x0, y0, w, h] = self.rect;
         let halves = ([w * 0.5; 4], [h * 0.5; 4]);
-        let is_ellipse = [x0, y0] == [0.0; 2] && (self.radii, self.radii_down) == halves;
-        is_ellipse.then(|| build_ellipse_path(w, h, None)).flatten()
+        [x0, y0] == [0.0; 2] && (self.radii, self.radii_down) == halves
+    }
+
+    /// The outline that an `ELLIPSE` is recorded with; `None` for a rect with straight sides.
+    pub(super) fn ellipse_path(&self) -> Option<Path> {
+        let [.., w, h] = self.rect;
+        let path = || build_ellipse_path(w, h, None);
+        self.is_ellipse().then(path).flatten()
     }
 
     /// Whether `path` is this outline, or the fill inset within it under an opaque inside stroke.

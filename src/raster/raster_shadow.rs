@@ -1,6 +1,6 @@
 //! Which drop shadows are drawn from the lattice of `exact::lattice`, on both backends.
 
-use kurbo::{Affine, PathEl, Point};
+use kurbo::{Affine, Ellipse, PathEl, Point, Rect, Shape};
 
 use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
@@ -179,7 +179,19 @@ impl<'d> Outlines<'d> {
                 return self.boolean(expr, 0);
             }
         };
+        // A spread grows an ellipse to another one.
+        let is_ellipse = |path| self.dl.rounded_rect(path).is_some_and(|r| r.is_ellipse());
+        if let EffectSource::SpreadPath { path: own, .. } = source
+            && is_ellipse(own)
+        {
+            return self.ellipse(path, transform);
+        }
         self.outline(path, fill_rule, transform)
+    }
+
+    fn path(&self, path: PathId) -> DesignResult<&'d PathData> {
+        let found = self.dl.path(path);
+        found.ok_or_else(|| DesignError::Internal(format!("display list has no path {}", path.0)))
     }
 
     /// `None` without a path.
@@ -189,12 +201,33 @@ impl<'d> Outlines<'d> {
         fill_rule: PathFillRule,
         transform: Transform2D,
     ) -> DesignResult<Option<Silhouette>> {
-        let path = self
-            .dl
-            .path(path)
-            .ok_or_else(|| DesignError::Internal(format!("display list has no path {}", path.0)))?;
+        let rounded = self.dl.rounded_rect(path);
+        // The corners of a rect keep their cubics (`mixed` and `noclip-stroke` in `SH7`).
+        if rounded.is_some_and(|rounded| rounded.is_ellipse()) {
+            return self.ellipse(path, transform);
+        }
         let to_canvas = self.to_canvas * transform2d_to_affine(transform);
-        let lines = canvas_lines(path, to_canvas)?;
+        let elements = path_elements(self.path(path)?, to_canvas);
+        self.silhouette(elements, fill_rule)
+    }
+
+    /// The true ellipse in the box of `path`, which casts the shadow even where Figma draws four cubics (`ce-*` in `N10`).
+    fn ellipse(
+        &mut self,
+        path: PathId,
+        transform: Transform2D,
+    ) -> DesignResult<Option<Silhouette>> {
+        let to_canvas = self.to_canvas * transform2d_to_affine(transform);
+        let elements = ellipse_elements(self.path(path)?.bounds, to_canvas);
+        self.silhouette(elements, PathFillRule::NonZero)
+    }
+
+    fn silhouette(
+        &mut self,
+        elements: Vec<PathEl>,
+        fill_rule: PathFillRule,
+    ) -> DesignResult<Option<Silhouette>> {
+        let lines = canvas_lines(elements)?;
         if lines.is_empty() {
             return Ok(None);
         }
@@ -231,6 +264,14 @@ impl<'d> Outlines<'d> {
     }
 }
 
+fn ellipse_elements(rect: [f32; 4], to_canvas: Affine) -> Vec<PathEl> {
+    const ARC_TOLERANCE: f64 = 1e-5;
+    let [x0, y0, x1, y1] = rect.map(f64::from);
+    let shape = Ellipse::from_rect(Rect::new(x0, y0, x1, y1));
+    let elements = shape.path_elements(ARC_TOLERANCE);
+    elements.map(|element| to_canvas * element).collect()
+}
+
 fn path_elements(path: &PathData, to_canvas: Affine) -> Vec<PathEl> {
     let mut points = path.points.iter();
     let mut next = || {
@@ -247,11 +288,11 @@ fn path_elements(path: &PathData, to_canvas: Affine) -> Vec<PathEl> {
     elements.collect()
 }
 
-fn canvas_lines(path: &PathData, to_canvas: Affine) -> DesignResult<Vec<[[f64; 2]; 2]>> {
+fn canvas_lines(elements: Vec<PathEl>) -> DesignResult<Vec<[[f64; 2]; 2]>> {
     let mut lines = Vec::new();
     let (mut start, mut last) = ([0.0; 2], [0.0; 2]);
     let mut outcome: DesignResult<()> = Ok(());
-    kurbo::flatten(path_elements(path, to_canvas), TOLERANCE, |element| {
+    kurbo::flatten(elements, TOLERANCE, |element| {
         let mut accept = || {
             match element {
                 PathEl::MoveTo(p) => {
@@ -291,4 +332,23 @@ fn grid_point(point: Point) -> DesignResult<[f64; 2]> {
         )));
     }
     Ok(at.map(|v| (v * PARTS).round() / PARTS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ellipse_is_no_four_cubics() {
+        let shift = Affine::translate((5.0, 7.0));
+        let ellipse = ellipse_elements([0.0, 0.0, 1440.0, 1280.0], shift);
+        let lines = canvas_lines(ellipse).unwrap();
+        // Four cubics would lie up to 0.19 texels outside.
+        for [x, y] in lines.iter().flatten() {
+            let (u, v) = ((x - 725.0) / 720.0, (y - 647.0) / 640.0);
+            assert!((u.hypot(v) - 1.0).abs() * 720.0 < 1e-3, "{x}, {y}");
+        }
+        assert!(lines.windows(2).all(|two| two[0][1] == two[1][0]));
+        assert_eq!(lines[0][0], lines[lines.len() - 1][1]);
+    }
 }

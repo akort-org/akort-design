@@ -34,7 +34,9 @@ mod underlay;
 
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect};
-use isolation::{fade_single_draw, isolates_node, may_draw_once};
+use isolation::{
+    fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, push_plain_layer,
+};
 use shadows::{
     ShadowBody, empty_source, has_visible_effect, is_unclipped_frame, push_drop_shadows,
     push_inner_shadows, record_node_strokes, report_gaussian, settle_shadows, shadow_body,
@@ -507,7 +509,7 @@ fn record_composited_node(
         };
         (open, PaintCmd::PopIsolatedLayer)
     };
-    if !has_layer_compositing && may_draw_once(occ) {
+    if may_draw_once(occ) {
         let start = ctx.builder.commands.len();
         record_node_content(ctx, occ, frame, shape)?;
         if fade_single_draw(&mut ctx.builder, start, opacity, node.blend_mode) {
@@ -588,6 +590,10 @@ fn record_node_content(
         shadows = push_drop_shadows(ctx, node, source, clip_knockout, world_ts)?;
     }
 
+    let isolates_clip = isolates_round_clip(ctx, occ);
+    if isolates_clip {
+        push_plain_layer(ctx)?;
+    }
     let mut pending_strokes = None;
     let mut has_shape_body = false;
     match node.kind {
@@ -621,6 +627,9 @@ fn record_node_content(
         content_start = ctx.builder.commands.len();
     }
     record_node_children(ctx, occ, frame, &mut shape)?;
+    if isolates_clip {
+        ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+    }
     if (has_shape_body || body == ShadowBody::Content)
         && has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }))
         && let Some(source) = shadow_source(ctx, body, &mut shape, world_ts)?

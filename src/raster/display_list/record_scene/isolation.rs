@@ -1,12 +1,15 @@
 //! Which nodes Figma draws into a layer of their own, and which of these layers would not change a byte.
 
+use crate::error::DesignResult;
 use crate::ir::{BlendMode, NodeKind, NodeRecord, StrokeAlign, StrokeCap};
 use crate::layout::ResolvedOccurrence;
 
+use super::super::record_ctx::RecordContext;
 use super::super::record_fills::{has_opaque_fill, is_plain, is_visible_paint};
 use super::super::{DisplayListBuilder, PaintCmd, PathVerb};
-use super::closed_form::visible_strokes;
-use super::shadows::has_visible_effect;
+use super::closed_form::{Content, visible_strokes};
+use super::shadows::{has_round_outline, has_visible_effect, is_frame};
+use super::shown_content;
 
 /// The operands of a Boolean are no children that show anything themselves.
 fn has_children(occ: &ResolvedOccurrence<'_>) -> bool {
@@ -48,6 +51,19 @@ pub(super) fn isolates_node(occ: &ResolvedOccurrence<'_>) -> bool {
     let has_effect = has_visible_effect(node, |_| true);
     let is_opaque = covers_its_outline(node) && stays_inside && strokes_blend_once && !has_effect;
     !is_opaque
+}
+
+/// Whether the fills and children of a pass-through node share a layer because it clips them to round corners.
+pub(super) fn isolates_round_clip(ctx: &RecordContext<'_>, occ: &ResolvedOccurrence<'_>) -> bool {
+    let node = occ.node.as_ref();
+    node.blend_mode == BlendMode::PassThrough
+        && node.clips_content
+        && is_frame(node)
+        && has_round_outline(node)
+        // Such fills need what lies below the frame.
+        && !has_blending_fill(node)
+        && !covers_its_outline(node)
+        && shown_content(ctx, occ, true) != Content::NoneShown
 }
 
 /// Whether [`fade_single_draw`] may find that the node needs no layer.
@@ -135,6 +151,17 @@ pub(super) fn fade_single_draw(
         }
     }
     true
+}
+
+pub(super) fn push_plain_layer(ctx: &mut RecordContext<'_>) -> DesignResult<()> {
+    ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        layer_blur_radius: None,
+        bg_blurs: Vec::new(),
+        bounds_hint: None,
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

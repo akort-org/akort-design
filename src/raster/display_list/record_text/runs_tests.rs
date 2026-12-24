@@ -3,11 +3,13 @@ use super::super::tests::{
 };
 use super::*;
 use crate::ir::{
-    AkDesignDocument, ColorRgba, DecorationRect, DerivedTextGlyph, GradientStop, NodeRecord, Paint,
-    PaintKind, ResolvedView, TextData, TextDecoration, TextRun, TextStyle, Transform2D, WireGuid,
+    AkDesignDocument, ColorRgba, DecorationRect, DerivedTextGlyph, GradientStop, NodeId,
+    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, TextData, TextDecoration, TextRun,
+    TextStyle, Transform2D, WireGuid,
 };
 use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::record_boolean::test_support::solid;
+use crate::raster::display_list::record_boolean::test_support::{command_tags, record_doc, solid};
+use crate::raster::display_list::record_scene::record_children_with_masks;
 use crate::raster::display_list::{InlineImage, PathId, StopRange};
 
 const GUID: WireGuid = WireGuid {
@@ -116,6 +118,66 @@ fn ramp(last: ColorRgba) -> Paint {
         },
         ..solid(0.0)
     }
+}
+
+/// The commands of the text at half opacity, without its subtree marks, and its runs.
+fn faded(
+    text: &TextData,
+    fills: Vec<Paint>,
+    glyphs: Vec<DerivedTextGlyph>,
+) -> (Vec<&'static str>, Vec<(usize, usize)>, Vec<f32>) {
+    let mut doc = stored_doc(text, glyphs, &[]);
+    let id = NodeId::new("t1");
+    let node = doc.nodes.get_mut(&id).unwrap();
+    (node.opacity, node.fills) = (0.5, fills);
+    let roots = [(OccurrenceId::new("t1"), id)];
+    let list = record_doc(&doc, &ResolvedView::default(), |ctx| {
+        record_children_with_masks(ctx, &roots, Transform2D::identity(), None)
+    });
+    let mut tags = command_tags(&list);
+    tags.retain(|tag| !matches!(*tag, "begin" | "end"));
+    let opacities = list.commands.iter().filter_map(|cmd| match cmd {
+        PaintCmd::FillPath { opacity, .. } => Some(*opacity),
+        _ => None,
+    });
+    (tags, ranges(&list), opacities.collect())
+}
+
+#[test]
+fn faded_text_is_drawn_directly_only_as_one_run() {
+    let one = plain("ll");
+    let direct = (vec!["fill"; 2], vec![(1, 3)], vec![0.5; 2]);
+    assert_eq!(faded(&one, Vec::new(), two_glyphs()), direct);
+    assert_eq!(faded(&one, vec![solid(1.0)], two_glyphs()), direct);
+
+    let layer = vec!["pass", "fill", "fill", "unpass"];
+    let half = Paint {
+        opacity: 0.5,
+        ..solid(1.0)
+    };
+    let two_paints = faded(&one, vec![half.clone(), half], two_glyphs());
+    assert_eq!(two_paints, (layer.clone(), vec![(2, 4)], vec![1.0; 2]));
+    let shaded = vec![ramp(ColorRgba { a: 1.0, ..RED })];
+    let shaded = faded(&one, shaded, two_glyphs());
+    assert_eq!(shaded, (layer.clone(), vec![], vec![1.0; 2]));
+
+    let mut two_colours = plain("ll");
+    two_colours.runs.push(TextRun {
+        start: 1,
+        end: 2,
+        style: TextStyle {
+            color: Some(RED),
+            ..two_colours.default_style.clone()
+        },
+    });
+    let two_colours = faded(&two_colours, Vec::new(), two_glyphs());
+    assert_eq!(two_colours, (layer, vec![(2, 3), (3, 4)], vec![1.0; 2]));
+
+    let mut glyphs = two_glyphs();
+    glyphs[1].emoji_code_points = vec![0x1F600];
+    let (tags, runs, _) = faded(&one, Vec::new(), glyphs);
+    assert_eq!(tags, ["pass", "fill", "inline", "unpass"]);
+    assert_eq!(runs, [(2, 3)]);
 }
 
 #[test]

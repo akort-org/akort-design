@@ -775,7 +775,22 @@ fn expand_stroke_scales_align_clips_dashed_rrect_and_arrows() {
         sp.cap = cap;
         let ae = run(&line, &sp, 1.0);
         assert_eq!(ae.align_clip, Clip::None);
-        assert!(!ae.arrow_caps_path.as_ref().unwrap().is_empty());
-        assert!(ae.estimated_bytes() > ae.stroke_path.estimated_bytes());
+        assert!(ae.arrow_caps_path.is_none());
+        // The caps are wider than the line, and nothing cancels where they meet it.
+        assert!(
+            ae.stroke_path.bounds[3] > 2.0,
+            "{:?}",
+            ae.stroke_path.bounds
+        );
+        let path = ae.stroke_path.to_tiny_skia_path().unwrap();
+        let mut mask = tiny_skia::Mask::new(40, 1).unwrap();
+        mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
+        assert!(mask.data()[4..36].iter().all(|v| *v == 255), "{cap:?}");
+        sp.align = Outside;
+        sp.open_shape = false;
+        let cut = run(&line, &sp, 1.0);
+        assert!(!cut.arrow_caps_path.as_ref().unwrap().is_empty());
+        assert!(cut.estimated_bytes() > cut.stroke_path.estimated_bytes());
+        (sp.align, sp.open_shape) = (Center, true);
     }
 }

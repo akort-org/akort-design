@@ -32,6 +32,7 @@ use rounded_ring::{
     is_round,
 };
 
+mod arrow_caps;
 mod rounded_ring;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,6 +578,18 @@ pub(crate) fn expand_stroke_path_for_scale(
     };
     let arrow_caps_path = build_arrow_caps_path_budgeted(&skia_path, &arrow, scale, budget)?
         .map(|(ap, _)| PathData::from_tiny_skia_path(&ap));
+    let joined = arrow_caps_path
+        .as_ref()
+        .filter(|_| align_clip == StrokeAlignClip::None)
+        .and_then(|caps| arrow_caps::joined(&stroke_path, caps));
+    if let Some(stroke_path) = joined {
+        return Ok(Some(ExpandedStroke {
+            stroke_path,
+            fill_rule: PathFillRule::NonZero,
+            align_clip,
+            arrow_caps_path: None,
+        }));
+    }
     Ok(Some(ExpandedStroke {
         stroke_path,
         fill_rule: PathFillRule::NonZero,

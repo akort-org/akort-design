@@ -1,6 +1,6 @@
 use super::super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
 use super::super::*;
-use crate::ir::{ColorRgba, Effect, Stroke, StrokeAlign, StrokeCap};
+use crate::ir::{ColorRgba, CornerRadii, Effect, Stroke, StrokeAlign, StrokeCap};
 use crate::raster::display_list::DisplayList;
 
 const BOX: [f32; 4] = [10.0, 20.0, 40.0, 30.0];
@@ -16,6 +16,16 @@ fn tint(alpha: f32, blend_mode: BlendMode) -> Paint {
 fn rect(id: &str, fills: Vec<Paint>, blend_mode: BlendMode) -> NodeRecord {
     let mut n = node(id, NodeKind::Rectangle, [1.0, 2.0, 10.0, 10.0], &[]);
     (n.fills, n.blend_mode) = (fills, blend_mode);
+    n
+}
+
+fn round_frame(fills: Vec<Paint>, blend_mode: BlendMode) -> NodeRecord {
+    let mut n = node("n", NodeKind::Frame, BOX, &["a"]);
+    (n.fills, n.blend_mode, n.clips_content) = (fills, blend_mode, true);
+    n.corner_radii = CornerRadii {
+        top_left: 8.0,
+        ..CornerRadii::default()
+    };
     n
 }
 
@@ -131,4 +141,106 @@ fn a_normal_parent_needs_no_layer_on_an_opaque_ground_it_clips_to() {
         },
     }];
     assert_eq!(tags(shadowed)[0], "iso");
+}
+
+#[test]
+fn round_clips_isolate_fills_and_children_unless_the_ground_is_opaque() {
+    use BlendMode::{Multiply, Normal, PassThrough};
+    let direct = ["fill", "clip", "fill", "unclip"];
+    let isolated = ["iso", "fill", "clip", "fill", "unclip", "uniso"];
+    assert_eq!(
+        tags(round_frame(vec![tint(0.5, Normal)], PassThrough)),
+        isolated
+    );
+    assert_eq!(
+        tags(round_frame(vec![tint(1.0, Normal)], PassThrough)),
+        direct
+    );
+    // Its fill blends with what lies below the frame.
+    assert_eq!(
+        tags(round_frame(vec![tint(0.5, Multiply)], PassThrough)),
+        direct
+    );
+    assert_eq!(
+        tags(round_frame(Vec::new(), PassThrough)),
+        ["iso", "clip", "fill", "unclip", "uniso"]
+    );
+
+    let mut open = round_frame(vec![tint(0.5, Normal)], PassThrough);
+    open.clips_content = false;
+    assert_eq!(tags(open), ["fill", "fill"]);
+    let mut square = round_frame(vec![tint(0.5, Normal)], PassThrough);
+    square.corner_radii = CornerRadii::default();
+    assert_eq!(tags(square), direct);
+    let mut childless = round_frame(vec![tint(0.5, Normal)], PassThrough);
+    childless.children.clear();
+    assert_eq!(tags(childless), ["fill"]);
+
+    // The stroke lies on top of the layer, and an opacity goes around it.
+    let mut faded = round_frame(vec![tint(0.5, Normal)], PassThrough);
+    faded.strokes = vec![stroke(StrokeCap::None, StrokeAlign::Inside)];
+    faded.opacity = 0.5;
+    assert_eq!(
+        tags(faded),
+        [
+            "pass", "iso", "fill", "clip", "fill", "unclip", "uniso", "stroke", "unpass"
+        ]
+    );
+}
+
+#[test]
+fn a_faded_leaf_with_one_paint_is_drawn_directly() {
+    use BlendMode::{Multiply, Normal, PassThrough};
+    let faded = |fills, mode| {
+        let mut n = rect("n", fills, mode);
+        n.opacity = 0.25;
+        n
+    };
+    for mode in [PassThrough, Normal] {
+        let list = record(faded(vec![tint(0.5, Normal)], mode));
+        assert_eq!(command_tags(&list), ["begin", "fill", "end"], "{mode:?}");
+        assert_eq!(fill_modes(&list), [(Normal, 0.125)], "{mode:?}");
+    }
+    let layered = ["pass", "fill", "unpass"];
+    // Two paints in one draw are still two paints.
+    let two = vec![tint(0.5, Normal), tint(1.0, Normal)];
+    assert_eq!(tags(faded(two, PassThrough)), layered);
+    assert_eq!(tags(faded(vec![tint(0.5, Multiply)], PassThrough)), layered);
+    assert_eq!(tags(faded(vec![tint(0.5, Multiply)], Normal)), ["fill"]);
+    assert_eq!(
+        tags(faded(vec![tint(0.5, Normal)], Multiply)),
+        ["iso", "fill", "uniso"]
+    );
+    let mut parent = node("n", NodeKind::Group, BOX, &["a"]);
+    parent.opacity = 0.5;
+    assert_eq!(tags(parent), layered);
+}
+
+#[test]
+fn a_faded_line_keeps_its_layer_only_where_its_caps_are_apart() {
+    let line = |kind, cap, align| {
+        let mut n = node("n", kind, BOX, &[]);
+        (n.opacity, n.strokes) = (0.5, vec![stroke(cap, align)]);
+        n
+    };
+    let vector = |path: &str, align| {
+        let mut n = line(NodeKind::Vector, StrokeCap::TriangleArrow, align);
+        n.vector = Some(crate::ir::VectorData {
+            path_commands: vec![path.to_owned()],
+            ..Default::default()
+        });
+        n
+    };
+    let (open, ring) = ("M0 0L40 30", "M0 0L40 0L40 30Z");
+    assert_eq!(tags(vector(open, StrokeAlign::Center)), ["stroke"]);
+    let layered = ["pass", "stroke", "unpass"];
+    assert_eq!(tags(vector(ring, StrokeAlign::Center)), layered);
+    let rect = line(
+        NodeKind::Rectangle,
+        StrokeCap::TriangleArrow,
+        StrokeAlign::Inside,
+    );
+    assert_eq!(tags(rect), layered);
+    let plain = line(NodeKind::Rectangle, StrokeCap::None, StrokeAlign::Inside);
+    assert_eq!(tags(plain), ["stroke"]);
 }

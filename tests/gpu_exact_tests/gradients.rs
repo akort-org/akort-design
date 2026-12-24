@@ -149,13 +149,13 @@ impl Ramp {
     }
 }
 
-fn expected(ramps: &[Ramp], view: View) -> Vec<[u8; 4]> {
+fn expected(ramps: &[Ramp], view: View, ground: [u8; 4]) -> Vec<[u8; 4]> {
     let sources: Vec<_> = ramps
         .iter()
         .map(|ramp| (ramp.blend_mode, ramp.reference(view)))
         .collect();
     four_passes(view, |at| {
-        sources.iter().fold(GROUND, |below, (mode, source)| {
+        sources.iter().fold(ground, |below, (mode, source)| {
             blend(*mode, source(at), below)
         })
     })
@@ -281,7 +281,7 @@ fn gradients_equal_the_reference_on_every_sample() {
             .flat_map(|canvas| MODES.map(|mode| (canvas, mode)))
         {
             let view = view(canvas, rounding);
-            let expected = expected(&ramps, view);
+            let expected = expected(&ramps, view, GROUND);
             let grids: &[[u32; 2]] = match canvas {
                 Canvas::Double => &[[1, 1], [2, 2]],
                 Canvas::Single => &[[1, 1]],
@@ -319,9 +319,31 @@ fn angular_gradients_are_within_one_step_of_the_reference() {
     for rounding in MODES {
         let view = view(Canvas::Double, rounding);
         let actual = gpu.premultiplied(&dl, view);
-        let pairs = actual.iter().zip(expected(&[ramp], view));
+        let pairs = actual.iter().zip(expected(&[ramp], view, GROUND));
         let channels = pairs.flat_map(|(a, b)| a.iter().copied().zip(b).collect::<Vec<_>>());
         let worst = channels.map(|(a, b)| a.abs_diff(b)).max().unwrap();
         assert!(worst <= 1, "{rounding:?}: off by {worst}");
+    }
+}
+
+#[test]
+fn opaque_gradients_on_nothing_have_no_translucent_pixel() {
+    let Some(mut gpu) = Gpu::open("opaque_gradients_on_nothing_have_no_translucent_pixel") else {
+        return;
+    };
+    let dl = list(|b| PLAIN.record(b));
+    for rounding in MODES {
+        let view = View {
+            background: None,
+            ..view(Canvas::Double, rounding)
+        };
+        let actual = gpu.premultiplied(&dl, view);
+        assert_exact(
+            "on nothing",
+            view,
+            &actual,
+            &expected(&[PLAIN], view, [0; 4]),
+        );
+        assert!(actual.iter().all(|pixel| pixel[3] == 255), "{rounding:?}");
     }
 }

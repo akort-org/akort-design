@@ -66,7 +66,8 @@ fn texels_equal_the_reference_script() {
             let sampled = current.sample(position_of(t.parse().unwrap()));
             assert_eq!(sampled, values[1..5], "{line}");
             for (mode, expected) in MODES.into_iter().zip([&values[5..9], &values[9..13]]) {
-                let texel = dithered_texel(sampled, opacity, values[0], mode);
+                // The script also dithers an opaque alpha, unlike Figma.
+                let texel = dithered_channels(sampled, opacity, values[0], mode);
                 assert_eq!(texel.map(u32::from), expected, "{mode:?} {line}");
             }
             samples += 1;
@@ -186,7 +187,7 @@ fn dithered_store_equals_the_rational_reference_on_random_inputs() {
             _ => random.below(1 << 24) as f32 / (1 << 24) as f32,
         };
         for mode in MODES {
-            let texel = dithered_texel(sampled, opacity, noise, mode);
+            let texel = dithered_channels(sampled, opacity, noise, mode);
             let color = sampled.map(|channel| unit_color(channel, mode) * opacity);
             let expected = if color[3] == 0.0 {
                 [0; 4]
@@ -229,8 +230,20 @@ fn transparent_colours_get_no_dither() {
         assert_eq!(dithered_texel([0, 0, 0, 1], 1.0, 0, mode), [1; 4]);
         assert_eq!(
             dithered_texel([65_535; 4], 1.0, 0, mode),
-            [store(1.0 - 257.0 / 65_536.0); 4]
+            [254, 254, 254, 255]
         );
+    }
+}
+
+#[test]
+fn only_an_opaque_colour_under_a_full_opacity_keeps_its_alpha() {
+    for mode in MODES {
+        for (alpha, opacity, stored) in
+            [(65_535, 1.0, 255), (65_534, 1.0, 254), (65_535, 0.999, 254)]
+        {
+            let texel = dithered_texel([0, 0, 0, alpha], opacity, 0, mode);
+            assert_eq!(texel[3], stored, "{mode:?} {alpha} {opacity}");
+        }
     }
 }
 

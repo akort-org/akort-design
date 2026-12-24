@@ -26,6 +26,9 @@ pub const TABLE_ENTRIES: usize = 1024;
 const LAST_ENTRY: u32 = TABLE_ENTRIES as u32 - 1;
 const HALF_ENTRY: u32 = POSITION_ONE / TABLE_ENTRIES as u32 / 2;
 
+/// A sampled alpha of 1.
+const OPAQUE: u32 = 65_535;
+
 /// The unit of sampled and dithered colours.
 const STEP: f32 = 1.0 / 65_536.0;
 
@@ -137,7 +140,16 @@ fn filter(near: u32, far: u32, weight: u32) -> u32 {
 }
 
 /// The stored premultiplied texel of a sampled colour; `noise` is `NoiseTile::units_at` its texel.
+///
+/// The dither never lowers the alpha of an opaque colour: Figma's exports of opaque gradients on
+/// nothing have alpha 255 everywhere.
 pub fn dithered_texel(sampled: [u32; 4], opacity: f32, noise: u32, mode: FigmaRounding) -> [u8; 4] {
+    let [red, green, blue, alpha] = dithered_channels(sampled, opacity, noise, mode);
+    let is_opaque = sampled[3] == OPAQUE && opacity >= 1.0;
+    [red, green, blue, if is_opaque { 255 } else { alpha }]
+}
+
+fn dithered_channels(sampled: [u32; 4], opacity: f32, noise: u32, mode: FigmaRounding) -> [u8; 4] {
     if mode == FigmaRounding::Export && opacity >= 1.0 {
         return match sampled {
             [.., 0] => [0; 4],

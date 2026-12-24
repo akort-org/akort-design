@@ -200,6 +200,13 @@ fn dithered_store(color: vec4<u32>, noise: u32) -> vec4<u32> {
 // `dithered_texel`; Figma stores every gradient before it blends it.
 fn gradient_paint(pos: vec2<f32>, point: vec2<f32>) -> vec4<u32> {
     let sampled = sample_gradient(gradient_position(point));
+    let stored = dithered_texel(pos, sampled);
+    // An opaque colour stays opaque.
+    let is_opaque = sampled.a == 65535u && paint_opacity() >= 1.0;
+    return vec4<u32>(stored.rgb, select(stored.a, 255u, is_opaque));
+}
+
+fn dithered_texel(pos: vec2<f32>, sampled: vec4<u32>) -> vec4<u32> {
     let opacity = paint_opacity();
     let is_half = has_flag(PAINT_FLAG_HALF_FLOAT);
     let noise = noise_at(noise_tile, canvas_texel(pos));

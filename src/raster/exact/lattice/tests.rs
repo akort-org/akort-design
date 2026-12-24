@@ -83,7 +83,7 @@ fn an_edge_on_a_whole_texel_takes_the_row_above_and_loses_its_last() {
     let square = Silhouette::new(lines, true);
     assert!(square.spans(-2).is_empty());
     for row in [-1, 0, 8] {
-        assert_eq!(square.spans(row), [0..10], "{row}");
+        assert_eq!(square.spans(row), std::slice::from_ref(&(0..10)), "{row}");
     }
     assert!(square.spans(9).is_empty());
 }

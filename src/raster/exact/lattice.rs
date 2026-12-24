@@ -370,8 +370,8 @@ fn steps(axes: &[(i64, Axis)], texels: Range<i32>) -> Vec<LatticeStep> {
 impl LatticeTables {
     /// The premultiplied colour of a texel, counted from the first one, in units; nothing is drawn where its alpha is 0.
     pub fn evaluate(&self, column: usize, row: usize) -> [f32; 4] {
-        /// One over 255 bytes of 65,536 parts; the shader has the same digits.
-        const PART_TO_UNIT: f32 = 5.983_839_20e-8;
+        /// One over 255 bytes of 65,536 parts; the shader has the same value.
+        const PART_TO_UNIT: f32 = 5.983_839e-8;
         let (x, y) = (self.columns[column], self.rows[row]);
         let cell = |down: u32, across: u32| {
             self.cells[(down * self.stride + across) as usize].map(u32::from)

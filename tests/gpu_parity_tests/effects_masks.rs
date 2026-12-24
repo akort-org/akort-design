@@ -551,17 +551,17 @@ fn luminance_masks_round_up_to_the_exact_byte() {
         return;
     }
     // Premultiplied mask pixels; the greys exceed a whole number only by f32 rounding.
-    // The straight colours come from the Python reference of the export rounding.
+    // The straight colours come from the Python references of the mask store and the export rounding.
     for (mask, coverage, [r, g, b]) in [
         ([255, 0, 0, 255], 55, [255, 130, 42]),
         ([0, 255, 0, 255], 183, [255, 128, 40]),
         ([0, 0, 255, 255], 19, [255, 134, 40]),
-        ([128, 0, 0, 128], 28, [255, 127, 46]),
+        ([128, 0, 0, 128], 28, [255, 127, 36]),
         ([0, 0, 128, 128], 10, [255, 127, 51]),
-        ([12, 200, 34, 255], 149, [255, 128, 41]),
+        ([12, 200, 34, 255], 149, [255, 128, 39]),
         ([255, 128, 64, 255], 151, [255, 128, 40]),
         ([35, 35, 35, 255], 36, [255, 127, 42]),
-        ([140, 140, 140, 255], 141, [255, 128, 42]),
+        ([140, 140, 140, 255], 141, [255, 128, 40]),
     ] {
         let expected = [r, g, b, coverage];
         let exact = luminance(mask);

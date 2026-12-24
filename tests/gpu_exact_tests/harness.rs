@@ -1,3 +1,5 @@
+use std::io::Cursor;
+
 use akort_design::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
 use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
@@ -6,6 +8,7 @@ use akort_design::raster::display_list::{
 use akort_design::raster::exact::{
     PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, blend_passes, pass_store, unpremultiply,
 };
+use akort_design::raster::gpu::ForcedSlices;
 use akort_design::raster::gpu::device::{GpuContext, TexturePool};
 use akort_design::raster::gpu::images::GpuImageCache;
 use akort_design::raster::gpu::pipelines::GpuPipelines;
@@ -21,11 +24,32 @@ use super::adapter;
 
 pub const MODES: [FigmaRounding; 2] = [FigmaRounding::Export, FigmaRounding::Plugin];
 
-struct NoAssets;
+/// The only asset: an opaque image of 61 x 43 texels.
+pub const PHOTO: &str = "photo";
 
-impl AssetLookup for NoAssets {
-    fn get_asset(&self, _: &str) -> Option<&[u8]> {
-        None
+struct Assets {
+    photo: Vec<u8>,
+}
+
+impl Assets {
+    /// Neighbouring texels differ in every channel.
+    fn new() -> Self {
+        let mut out = Cursor::new(Vec::new());
+        image::RgbaImage::from_fn(61, 43, |x, y| {
+            let channel = |a: u32, b: u32| ((x * a + y * b) % 256) as u8;
+            image::Rgba([channel(83, 131), channel(151, 59), channel(37, 197), 255])
+        })
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+        Self {
+            photo: out.into_inner(),
+        }
+    }
+}
+
+impl AssetLookup for Assets {
+    fn get_asset(&self, hash: &str) -> Option<&[u8]> {
+        (hash == PHOTO).then_some(self.photo.as_slice())
     }
 }
 
@@ -67,6 +91,7 @@ pub struct Gpu {
     pool: TexturePool,
     pipes: GpuPipelines,
     budget: RequestMemoryBudget,
+    assets: Assets,
     ctx: GpuContext,
 }
 
@@ -87,6 +112,7 @@ impl Gpu {
             pool: TexturePool::new(&ctx),
             pipes: GpuPipelines::new(&ctx.device),
             budget: RequestMemoryBudget::default(),
+            assets: Assets::new(),
             ctx,
         })
     }
@@ -96,13 +122,27 @@ impl Gpu {
         !self.ctx.adapter_info.driver.to_lowercase().contains("radv")
     }
 
+    pub fn is_software(&self) -> bool {
+        self.ctx.is_software_adapter()
+    }
+
+    /// Submissions to the queue so far.
+    pub fn submitted(&self) -> u64 {
+        self.ctx.submissions().submitted()
+    }
+
+    /// Cuts every 2x frame from now on.
+    pub fn force_slices(&mut self, slices: ForcedSlices) {
+        self.ctx.forced_slices = Some(slices);
+    }
+
     fn resources(&mut self) -> GpuReplayResources<'_> {
         GpuReplayResources {
             ctx: &self.ctx,
             pipes: &self.pipes,
             pool: &mut self.pool,
             images: &mut self.images,
-            assets: &NoAssets,
+            assets: &self.assets,
             budget: &self.budget,
         }
     }

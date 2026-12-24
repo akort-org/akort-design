@@ -10,6 +10,7 @@ use super::super::pack::{
 };
 use super::super::pipelines::MSAA_SAMPLES;
 use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
+use super::blur::{PYRAMID_STEP, is_large_blur};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, Transform2D};
 
@@ -18,19 +19,49 @@ const MAX_MORPH_PASS_RADIUS: u32 = 256;
 /// Subtract operator of `fs_boolean_combine`.
 const COMBINE_SUBTRACT: u32 = 2;
 
-/// Half-open pixel rectangle in coordinates of the current frame; only inner shadows leave the frame.
+/// Half-open pixel rectangle in coordinates of the current frame, which it may leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Region {
-    pub(super) min: [i64; 2],
-    pub(super) max: [i64; 2],
+pub(in crate::raster::gpu) struct Region {
+    pub(in crate::raster::gpu) min: [i64; 2],
+    pub(in crate::raster::gpu) max: [i64; 2],
 }
 
 impl Region {
-    pub(super) fn full(size: [u32; 2]) -> Self {
+    pub(in crate::raster::gpu) fn full(size: [u32; 2]) -> Self {
         Self {
             min: [0; 2],
             max: size.map(i64::from),
         }
+    }
+
+    /// The same pixels counted from `corner`.
+    pub(in crate::raster::gpu) fn seen_from(self, corner: [i64; 2]) -> Self {
+        let from = |at: [i64; 2]| [0, 1].map(|axis: usize| at[axis] - corner[axis]);
+        Self {
+            min: from(self.min),
+            max: from(self.max),
+        }
+    }
+
+    /// The pixels of a frame or canvas that `area` names.
+    pub(in crate::raster::gpu) fn of(area: FrameArea) -> Self {
+        Self {
+            min: area.min.map(i64::from),
+            max: area.max.map(i64::from),
+        }
+    }
+
+    /// Cut so that it begins whole steps of a pyramid from the corner of `whole`, which contains it, if a blur of `sigma` may take one; that wide a blur never needs the pixels in between.
+    pub(super) fn on_blur_grid(self, whole: Self, sigma: f32) -> Self {
+        if !is_large_blur(sigma) {
+            return self;
+        }
+        let step = i64::from(PYRAMID_STEP);
+        let min = [0, 1].map(|axis: usize| {
+            let steps = (self.min[axis] - whole.min[axis] + step - 1).div_euclid(step);
+            whole.min[axis] + steps * step
+        });
+        self.intersect(Self { min, ..self }).unwrap_or(self)
     }
 
     /// Moved and rounded outwards, but not cut at the frame; empty when the bounds are.
@@ -43,19 +74,19 @@ impl Region {
         }
     }
 
-    /// The CPU's `PixelRegion::around`: moved, rounded outwards, padded and cut at the frame.
+    /// The CPU's `PixelRegion::around`: moved, rounded outwards, padded and cut at `limit`.
     pub(super) fn around(
         bounds: [f64; 4],
         offset: [f64; 2],
         pad: i64,
-        size: [u32; 2],
+        limit: Self,
     ) -> Option<Self> {
         let moved = Self::moved(bounds, offset);
-        moved.widened([pad; 2]).intersect(Self::full(size))
+        moved.widened([pad; 2]).intersect(limit)
     }
 
     /// Grown by so many pixels at both ends of each axis.
-    fn widened(self, by: [i64; 2]) -> Self {
+    pub(super) fn widened(self, by: [i64; 2]) -> Self {
         Self {
             min: [0, 1].map(|axis: usize| self.min[axis] - by[axis]),
             max: [0, 1].map(|axis: usize| self.max[axis] + by[axis]),
@@ -122,14 +153,14 @@ impl Region {
     }
 }
 
-/// Part of the current frame a layer needs; the whole frame when its bounds are unknown.
+/// The pixels a layer would take if nothing cropped it; all that the current frame could hold when its bounds are unknown.
 pub(super) fn layer_region(
     session: &GpuReplaySession<'_>,
     scene_bounds: Option<[f32; 4]>,
     pad: u32,
 ) -> DesignResult<Option<Region>> {
-    let size = session.current_frame()?.size;
-    let full = Some(Region::full(size));
+    let whole = session.current_frame()?.whole;
+    let full = Some(whole);
     let canvas_ts = session.canvas_ts(Transform2D::identity())?;
     let ts = canvas_ts.to_skia();
     let Some([left, top, right, bottom]) = scene_bounds.filter(|_| ts.invert().is_some()) else {
@@ -146,31 +177,22 @@ pub(super) fn layer_region(
         max = [max[0].max(point.x), max[1].max(point.y)];
     }
     let bounds = canvas_ts.in_frame([min[0], min[1], max[0], max[1]]);
-    Ok(Region::around(bounds, [0.0; 2], i64::from(pad), size))
+    Ok(Region::around(bounds, [0.0; 2], i64::from(pad), whole))
 }
 
-/// Part of `region` within `reach` pixels of what the clips leave visible there; one pixel of it when nothing is.
+/// Part of a layer's `region` that `needed` names on the canvas, or that lies in the frame without it; one pixel of the frame when nothing is left.
 ///
 /// A hidden layer is still replayed, for the sake of its diagnostics.
-pub(super) fn crop_to_visible(
+pub(super) fn needed_region(
     session: &GpuReplaySession<'_>,
     region: Region,
-    reach: Option<u32>,
+    needed: Option<FrameArea>,
 ) -> DesignResult<Region> {
-    let Some(reach) = reach.map(i64::from) else {
-        return Ok(region);
-    };
-    let visible = session.visible_area(region.min, region.max)?;
-    let kept = visible.and_then(|FrameArea { min, max }| {
-        region.intersect(Region {
-            min: min.map(|v| i64::from(v) - reach),
-            max: max.map(|v| i64::from(v) + reach),
-        })
+    let frame = session.current_frame()?;
+    let kept = needed.map_or(Region::full(frame.size), |needed| {
+        Region::of(needed).seen_from(frame.origin.map(i64::from))
     });
-    Ok(kept.unwrap_or(Region {
-        min: region.min,
-        max: region.min.map(|v| v + 1),
-    }))
+    Ok(region.intersect(kept).unwrap_or(Region::full([1; 2])))
 }
 
 /// Where hole, `spread` and a blur that reads `reach - 1` pixels far are computed, so that `own` comes out as on an endless canvas.

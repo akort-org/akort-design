@@ -7,8 +7,8 @@ use tiny_skia::{LineJoin, PathStroker, Rect, Transform};
 use wgpu::BindingResource as Binding;
 
 use self::coverage::{
-    CachedBoolean, boolean_coverage, canvas_path_bounds, copy_coverage, opaque_core,
-    rasterize_path, stroke_coverage,
+    CachedBoolean, boolean_coverage, boolean_extent, canvas_path_bounds, copy_coverage,
+    opaque_core, rasterize_path, stroke_coverage,
 };
 use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
 use self::paint::{
@@ -22,6 +22,7 @@ use super::pack::{
     blend_mode_id,
 };
 use super::replay::path_data;
+use super::replay_effects::Region;
 use super::replay_state::{
     ClipMark, FrameArea, GpuCost, GpuReplaySession, scissored_fan_cost, stroke_res_scale,
 };
@@ -70,12 +71,24 @@ impl ClipSource {
         session: &mut GpuReplaySession<'_>,
         dl: &DisplayList,
     ) -> DesignResult<FlattenedPath> {
+        let size = session.current_frame()?.size;
+        self.flatten_over(session, dl, [0; 2], size)
+    }
+
+    /// [`Self::flatten`] for `size` pixels from `corner` of the current frame, counted from there.
+    pub(super) fn flatten_over(
+        &self,
+        session: &mut GpuReplaySession<'_>,
+        dl: &DisplayList,
+        corner: [i32; 2],
+        size: [u32; 2],
+    ) -> DesignResult<FlattenedPath> {
         let Some((path, rule, transform)) = self.path else {
             let (path, rule) = (PathData::empty(), PathFillRule::NonZero);
-            return session.flatten(&path, rule, &Transform2D::identity().into());
+            return session.flatten_in(&path, rule, &Transform2D::identity().into(), size);
         };
-        let canvas_ts = session.canvas_ts(transform)?;
-        session.flatten(path_data(dl, path)?, rule, &canvas_ts)
+        let canvas_ts = session.canvas_ts(transform)?.cropped_at(corner);
+        session.flatten_in(path_data(dl, path)?, rule, &canvas_ts, size)
     }
 }
 
@@ -587,25 +600,34 @@ fn draw_boolean(
     if paint.opacity <= 0.0 || canvas.invert().is_none() {
         return Ok(());
     }
-    let Some(filled) = boolean_coverage(session, draw, dl, id)? else {
+    let frame = Region::full(session.current_frame()?.size);
+    let Some(wanted) = session.needed_area(frame.min, frame.max)? else {
         return Ok(());
     };
-    let stroked = match stroke {
-        Some(stroke) => Some(stroke_coverage(session, filled, stroke)?),
-        None => None,
+    let wanted = PixelRect::of(Region::of(wanted));
+    let stroked;
+    let coverage = match stroke {
+        Some(stroke) => {
+            stroked = stroke_coverage(session, draw, dl, id, stroke, wanted)?;
+            stroked.as_ref()
+        }
+        None => boolean_coverage(session, draw, dl, id, wanted)?,
     };
-    let coverage = stroked.as_ref().unwrap_or(filled);
+    let Some(coverage) = coverage else {
+        return Ok(());
+    };
     let Some(ready) = resolve_paint(session, dl, &paint)? else {
         return Ok(());
     };
-    let frame = PixelRect::of_frame(session.current_frame()?.size);
+    let frame = PixelRect::of(frame);
+    let area = coverage.area.intersect(frame);
     // The rest of the texture may stay stale, because the cover never leaves the copied pixels.
     let Some(texture) = copy_coverage(session, coverage, frame, [0; 2], false)? else {
         return Ok(());
     };
     let shape = Shape::Mask {
         texture: &texture,
-        area: coverage.bounds.intersect(frame),
+        area: coverage.bounds.intersect(area),
     };
     paint_shape(session, shape, &ready, paint.blend_mode)
 }
@@ -749,10 +771,9 @@ pub fn draw_inline_image(
     quad.fill(session, image, nearest, blend_mode, opacity)
 }
 
-/// Unclipped `[x0, y0, x1, y1]` of what `source` itself covers in current-frame pixels, or `None` without coverage; charges any work it encodes.
+/// Unclipped `[x0, y0, x1, y1]` of what `source` itself covers in current-frame pixels, or `None` when it cannot cover any.
 pub fn source_canvas_bounds(
-    session: &mut GpuReplaySession<'_>,
-    draw: &mut DrawState,
+    session: &GpuReplaySession<'_>,
     dl: &DisplayList,
     source: &EffectSource,
 ) -> DesignResult<Option<[f64; 4]>> {
@@ -770,11 +791,11 @@ pub fn source_canvas_bounds(
             Ok(canvas_path_bounds(path_data(dl, path)?, &canvas_ts))
         }
         EffectSource::Boolean(id) => {
-            let coverage = boolean_coverage(session, draw, dl, id)?;
-            Ok(coverage.map(|coverage| {
-                let PixelRect { min, max } = coverage.bounds;
-                [min[0], min[1], max[0], max[1]].map(f64::from)
-            }))
+            let bounds = boolean_extent(session, dl, id)?;
+            Ok(
+                bounds
+                    .map(|PixelRect { min, max }| [min[0], min[1], max[0], max[1]].map(f64::from)),
+            )
         }
     }
 }
@@ -812,11 +833,12 @@ pub fn rasterize_source_alpha_mask(
             rasterize_path(session, path, fill_rule, &mask_ts, region.size)
         }
         EffectSource::Boolean(id) => {
-            let Some(coverage) = boolean_coverage(session, draw, dl, id)? else {
-                return Ok(None);
-            };
             let offset = offset.map(|v| v.round() as i32);
             let target = PixelRect::of_region(region);
+            let wanted = target.shifted(offset.map(i32::saturating_neg));
+            let Some(coverage) = boolean_coverage(session, draw, dl, id, wanted)? else {
+                return Ok(None);
+            };
             copy_coverage(session, coverage, target, offset, true)
         }
     }

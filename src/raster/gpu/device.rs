@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::NATIVE_VRAM_BUDGET_BYTES;
 #[cfg(target_arch = "wasm32")]
 use super::WASM_VRAM_BUDGET_BYTES;
+use super::slices::ForcedSlices;
 pub use super::texture_pool::{PoolTextureFormat, PooledTexture, TextureKey, TexturePool};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
@@ -194,6 +195,8 @@ pub struct GpuContext {
     memory: DeviceMemory,
     vram_budget: GpuVramBudget,
     submissions: SubmissionTracker,
+    /// For tests and measurements only; see [`ForcedSlices`].
+    pub forced_slices: Option<ForcedSlices>,
 }
 
 impl GpuContext {
@@ -276,6 +279,7 @@ impl GpuContext {
             memory,
             vram_budget: GpuVramBudget::for_platform(),
             submissions: SubmissionTracker::default(),
+            forced_slices: ForcedSlices::from_environment()?,
         })
     }
 

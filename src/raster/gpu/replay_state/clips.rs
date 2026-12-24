@@ -86,7 +86,7 @@ impl FrameArea {
         self.intersect(other).is_empty()
     }
 
-    fn intersect(self, other: Self) -> Self {
+    pub(in crate::raster::gpu) fn intersect(self, other: Self) -> Self {
         Self {
             min: [0, 1].map(|axis: usize| self.min[axis].max(other.min[axis])),
             max: [0, 1].map(|axis: usize| self.max[axis].min(other.max[axis])),
@@ -325,8 +325,19 @@ impl DepthMarks {
 }
 
 impl GpuReplaySession<'_> {
-    /// Part of the pixels from `min` to `max` that the clips' boxes leave; `None` when nothing is left.
+    /// Part of the pixels from `min` to `max` that are still needed and that the clips' boxes leave; `None` when nothing is left.
     pub fn visible_area(&self, min: [i64; 2], max: [i64; 2]) -> DesignResult<Option<FrameArea>> {
+        let (needed, scissor) = (self.needed_area(min, max)?, self.scissor()?);
+        let visible = needed.map(|needed| needed.intersect(scissor));
+        Ok(visible.filter(|visible| !visible.is_empty()))
+    }
+
+    /// [`Self::visible_area`] that disregards the clips.
+    pub(in crate::raster::gpu) fn needed_area(
+        &self,
+        min: [i64; 2],
+        max: [i64; 2],
+    ) -> DesignResult<Option<FrameArea>> {
         let frame = self.current_frame()?;
         let clamped = |corner: [i64; 2]| {
             [0, 1].map(|axis: usize| corner[axis].clamp(0, i64::from(frame.size[axis])) as u32)
@@ -335,8 +346,8 @@ impl GpuReplaySession<'_> {
             min: clamped(min),
             max: clamped(max),
         };
-        let visible = area.intersect(self.scissor()?);
-        Ok((!visible.is_empty()).then_some(visible))
+        let needed = area.intersect(frame.needed);
+        Ok((!needed.is_empty()).then_some(needed))
     }
 
     fn scissor(&self) -> DesignResult<FrameArea> {

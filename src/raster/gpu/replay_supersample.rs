@@ -1,11 +1,12 @@
 //! 2x supersampling of a whole replay: when it runs, in which slices, and how it steps down.
 
 use super::replay::GpuReplayTarget;
+use super::replay_effects::is_large_blur;
 use super::slices::{
-    Canvas, FrameLoads, SliceLimits, SlicePlan, bare_frame_bytes, plan_slices, safe_padding,
-    smallest_slices, whole_frame_bound,
+    Canvas, ForcedSlices, Frames, SliceLimits, SlicePlan, Slicer, bare_frame_bytes,
+    whole_frame_bound,
 };
-use super::{EXACT_BLUR_SIGMA, GpuWorkTracker, LargeBlurs, MAX_GPU_SLICE_BYTES};
+use super::{GpuWorkTracker, LargeBlurs, MAX_GPU_SLICE_BYTES};
 use crate::error::DesignResult;
 use crate::ir::CapabilityDiagnostic;
 use crate::limits::RequestMemoryBudget;
@@ -37,7 +38,8 @@ pub(super) struct SlicePlanner<'d> {
     vram_cap: u64,
     slice_bytes: u64,
     retries: u32,
-    loads: Option<FrameLoads>,
+    forced: Option<ForcedSlices>,
+    frames: Option<Frames>,
 }
 
 impl<'d> SlicePlanner<'d> {
@@ -57,8 +59,18 @@ impl<'d> SlicePlanner<'d> {
             vram_cap,
             slice_bytes: vram_cap.min(MAX_GPU_SLICE_BYTES),
             retries: MAX_SLICE_RETRIES,
-            loads: None,
+            forced: None,
+            frames: None,
         }
+    }
+
+    /// Cuts the first plan as `forced` says.
+    pub(super) fn forced(mut self, forced: Option<ForcedSlices>) -> Self {
+        if let Some(ForcedSlices::Bytes(bytes)) = forced {
+            self.slice_bytes = self.slice_bytes.min(bytes);
+        }
+        self.forced = forced;
+        self
     }
 
     pub(super) fn first(&mut self) -> DesignResult<SupersamplePlan> {
@@ -78,9 +90,15 @@ impl<'d> SlicePlanner<'d> {
         if side.div_ceil(2) > longest {
             return Ok(too_long);
         }
+        if let Some(ForcedSlices::Grid(grid)) = self.forced {
+            let limits = self.limits();
+            if let Some(plan) = self.slicer()?.forced(grid, limits)? {
+                return Ok(SupersamplePlan::Active(plan));
+            }
+        }
         // Most frames are far below the budget, so they need no closer look at their layers.
-        let fits = self.limits(0).allows_side(side)
-            && whole_frame_bound(self.dl, size) <= self.slice_bytes;
+        let fits =
+            self.limits().allows_side(side) && whole_frame_bound(self.dl, size) <= self.slice_bytes;
         if fits {
             return Ok(SupersamplePlan::Active(SlicePlan::whole(size)));
         }
@@ -102,63 +120,59 @@ impl<'d> SlicePlanner<'d> {
         })
     }
 
-    /// Slices for half the memory of `failed`, or the smallest that the padding allows; `None` when there are none or enough were tried.
+    /// Slices for half the memory of `failed`, or the smallest that its effects allow; `None` when there are none or enough were tried.
     pub(super) fn smaller(&mut self, failed: &SlicePlan) -> DesignResult<Option<SlicePlan>> {
         let Some(left) = self.retries.checked_sub(1) else {
             return Ok(None);
         };
         self.retries = left;
-        let size = self.canvas.size;
         // Halving a budget that the plan did not use up would only repeat the plan.
-        let needed = failed.bytes(size, self.loads()?);
+        let needed = match failed.bytes {
+            Some(bytes) => bytes,
+            None => self.slicer()?.whole_bytes()?,
+        };
         self.slice_bytes = self.slice_bytes.min(needed) / 2;
         if let Some(plan) = self.plan()? {
             return Ok(Some(plan));
         }
-        let limits = self.limits(safe_padding(self.dl, &self.canvas));
-        let loads = self.loads()?;
-        Ok(smallest_slices(size, limits, loads).filter(|plan| plan.bytes(size, loads) < needed))
-    }
-
-    /// Commands whose large blurs every slice of `plan` approximates; `None` when nothing but the attempt decides.
-    pub(super) fn pyramids(
-        &mut self,
-        attempt: ReplayAttempt,
-        plan: &SlicePlan,
-    ) -> DesignResult<Option<Vec<usize>>> {
-        if attempt != ReplayAttempt::DoubleExact || plan.slices.len() <= 1 {
-            return Ok(None);
-        }
-        let usable = attempt.work().usable_for_large_blurs();
-        Ok(Some(self.loads()?.pyramids(plan, usable)))
+        let limits = self.limits();
+        let smallest = self.slicer()?.smallest(limits)?;
+        Ok(smallest.filter(|plan| plan.bytes.is_some_and(|bytes| bytes < needed)))
     }
 
     fn plan(&mut self) -> DesignResult<Option<SlicePlan>> {
-        let (size, unpadded) = (self.canvas.size, self.limits(0));
-        let whole = SlicePlan::whole(size);
-        let needed = whole.bytes(size, self.loads()?);
-        if unpadded.allows_side(size[0].max(size[1])) && needed <= unpadded.bytes {
-            return Ok(Some(whole));
+        let (size, limits) = (self.canvas.size, self.limits());
+        let slicer = self.slicer()?;
+        let fits = limits.allows_side(size[0].max(size[1]));
+        if fits && slicer.whole_bytes()? <= limits.bytes {
+            return Ok(Some(SlicePlan::whole(size)));
         }
-        let limits = self.limits(safe_padding(self.dl, &self.canvas));
-        Ok(plan_slices(size, limits, self.loads()?))
+        slicer.first(limits)
     }
 
-    fn limits(&self, padding: u32) -> SliceLimits {
+    fn limits(&self) -> SliceLimits {
         SliceLimits {
             max_texture_side: self.max_texture_side,
-            padding,
             bytes: self.slice_bytes,
         }
     }
 
-    fn loads(&mut self) -> DesignResult<&FrameLoads> {
-        let loads = match self.loads.take() {
-            Some(loads) => loads,
-            None => FrameLoads::derive(self.dl, &self.canvas, self.budget)?,
+    fn slicer(&mut self) -> DesignResult<Slicer<'_>> {
+        let frames = match self.frames.take() {
+            Some(frames) => frames,
+            None => Frames::derive(self.dl, &self.canvas, self.budget)?,
         };
-        Ok(self.loads.insert(loads))
+        Ok(Slicer {
+            frames: self.frames.insert(frames),
+            budget: self.budget,
+        })
     }
+}
+
+/// Commands whose large blurs every slice of `plan` approximates; `None` when nothing but the attempt decides.
+pub(super) fn sliced_pyramids(attempt: ReplayAttempt, plan: &SlicePlan) -> Option<Vec<usize>> {
+    let decides = attempt == ReplayAttempt::DoubleExact && plan.slices.len() > 1;
+    decides.then(|| plan.pyramids(attempt.work().usable_for_large_blurs()))
 }
 
 /// How one replay renders the frame, in the order in which attempts step down.
@@ -205,7 +219,7 @@ impl ReplayAttempt {
 
 /// Whether some blur of `dl` can take the pyramid; pass-through layers blur a delta, which cannot.
 fn has_large_blur(dl: &DisplayList, canvas: &Canvas) -> bool {
-    let large = |radius| clamp_effect_sigma(radius, canvas.eff_scale) > EXACT_BLUR_SIGMA;
+    let large = |radius| is_large_blur(clamp_effect_sigma(radius, canvas.eff_scale));
     dl.commands.iter().any(|cmd| match cmd {
         PaintCmd::PushIsolatedLayer {
             layer_blur_radius,

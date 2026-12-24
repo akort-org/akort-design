@@ -1,0 +1,398 @@
+//! One forward walk over a display list: its layers, and the effects that read or compute texels beside those they show, as boxes on the whole canvas.
+
+use super::super::device::PoolTextureFormat;
+use super::super::layer_bounds::LayerBounds;
+use super::super::pipelines::MSAA_SAMPLES;
+use super::super::replay_effects::blur_reach;
+use super::super::replay_state::FrameArea;
+use super::canvas::{Blur, Canvas, clip_box, overlap, texels};
+use crate::error::DesignResult;
+use crate::ir::{BlendMode, MaskKind, Transform2D};
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
+use crate::raster::effects::clamp_effect_sigma;
+
+fn blends(mode: BlendMode) -> bool {
+    !matches!(mode, BlendMode::Normal | BlendMode::PassThrough)
+}
+
+/// Whether `cmd` copies the samples of its frame before it draws.
+fn reads_backdrop(cmd: &PaintCmd) -> bool {
+    match cmd {
+        PaintCmd::FillPath { blend_mode, .. }
+        | PaintCmd::StrokePath { blend_mode, .. }
+        | PaintCmd::FillBoolean { blend_mode, .. }
+        | PaintCmd::StrokeBoolean { blend_mode, .. }
+        | PaintCmd::DrawInlineImage { blend_mode, .. }
+        | PaintCmd::DropShadow { blend_mode, .. }
+        | PaintCmd::InnerShadow { blend_mode, .. } => blends(*blend_mode),
+        PaintCmd::BackgroundBlur { .. } => true,
+        _ => false,
+    }
+}
+
+/// Bytes per texel of the samples and the depth-stencil of a frame, and of its copy when a draw reads it.
+pub(super) fn frame_bytes(reads: bool) -> u64 {
+    let color = PoolTextureFormat::Rgba8Unorm.bytes_per_sample();
+    let depth = PoolTextureFormat::Depth24PlusStencil8.bytes_per_sample();
+    let copy = if reads { color } else { 0 };
+    (color + depth + copy) * u64::from(MSAA_SAMPLES)
+}
+
+/// Bytes per texel of what a background blur opens for the canvas behind it: the samples of the canvas, a frame that clips them, and their average.
+pub(super) fn backdrop_bytes() -> u64 {
+    frame_bytes(true) + PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
+}
+
+/// Bytes of the finished pixels behind so many canvas texels of a 2x frame.
+pub(super) fn output_bytes(canvas_texels: u64) -> u64 {
+    canvas_texels / 4 * PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
+}
+
+/// Bytes of a whole 2x frame without layers, which every way of drawing it at once needs.
+pub(in crate::raster::gpu) fn bare_frame_bytes(size: [u32; 2]) -> u64 {
+    let texels = texels(FrameArea::full(size));
+    texels
+        .saturating_mul(frame_bytes(false))
+        .saturating_add(output_bytes(texels))
+}
+
+/// An upper bound of what the whole canvas needs that takes nothing but the nesting of the layers.
+pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]) -> u64 {
+    let (mut open, mut deepest, mut backdrop) = (1_u64, 1_u64, 0);
+    for cmd in &dl.commands {
+        if opens_layer(cmd) {
+            open += 1;
+            deepest = deepest.max(open);
+        } else if closes_layer(cmd) {
+            open = open.saturating_sub(1);
+        }
+        if most_background_blurs(cmd) > 0 {
+            // The layer over the blurs is still held, and the blurs draw into a frame of their own.
+            backdrop = 2 * frame_bytes(true) + backdrop_bytes();
+        }
+    }
+    let texels = texels(FrameArea::full(size));
+    texels
+        .saturating_mul(frame_bytes(true).saturating_mul(deepest) + backdrop)
+        .saturating_add(output_bytes(texels))
+}
+
+fn opens_layer(cmd: &PaintCmd) -> bool {
+    matches!(
+        cmd,
+        PaintCmd::PushIsolatedLayer { .. }
+            | PaintCmd::PushPassThroughLayer { .. }
+            | PaintCmd::PushMaskGroup { .. }
+    )
+}
+
+fn closes_layer(cmd: &PaintCmd) -> bool {
+    matches!(
+        cmd,
+        PaintCmd::PopIsolatedLayer | PaintCmd::PopPassThroughLayer | PaintCmd::PopMaskGroup
+    )
+}
+
+fn most_background_blurs(cmd: &PaintCmd) -> usize {
+    match cmd {
+        PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs.len(),
+        PaintCmd::BackgroundBlur { .. } => 1,
+        _ => 0,
+    }
+}
+
+/// How many [`Step`]s the walk may take for `cmd`, closing its layer included.
+fn most_steps(cmd: &PaintCmd) -> usize {
+    match cmd {
+        PaintCmd::DropShadow { .. } | PaintCmd::InnerShadow { .. } | PaintCmd::BeginMaskContent => {
+            1
+        }
+        _ if opens_layer(cmd) => 2 + most_background_blurs(cmd),
+        _ => most_background_blurs(cmd),
+    }
+}
+
+/// What a layer needs from the frame below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Below {
+    Nothing,
+    /// It starts with those pixels.
+    Pixels,
+    /// It lies over background blurs and takes a frame of the same size.
+    SameFrame,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Layer {
+    /// Its frame if nothing cropped it.
+    pub(super) region: FrameArea,
+    /// What the clips around it leave of `region`.
+    pub(super) visible: FrameArea,
+    /// Whether a texel of it is visible when the whole canvas is drawn.
+    pub(super) is_shown: bool,
+    pub(super) blur: Option<Blur>,
+    /// Whether something drawn into it reads its samples.
+    pub(super) reads: bool,
+    pub(super) below: Below,
+}
+
+/// An effect that computes more texels than it shows.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Spill {
+    /// Beyond this box nothing is computed.
+    pub(super) region: FrameArea,
+    /// What the clips around it leave of `region`.
+    pub(super) visible: FrameArea,
+    pub(super) blur: Blur,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Step {
+    /// Both by the index of the layer.
+    Open(usize),
+    Close(usize),
+    MaskContent,
+    /// Reads what is drawn already, in all open frames.
+    BackgroundBlur(Spill),
+    /// Reads only textures of its own.
+    Shadow(Spill),
+}
+
+/// A frame that is open at some point of the walk.
+struct OpenFrame {
+    region: FrameArea,
+    /// `None` for the root.
+    layer: Option<usize>,
+    /// What each open clip leaves of `region`, innermost last.
+    scissors: Vec<FrameArea>,
+    /// Whether closing it reads what is below.
+    reads_below: bool,
+    /// Whether it is under a vector mask, which is a clip of the frame below.
+    masked_by_clip: bool,
+    /// Drawn into the frame below when it closes.
+    background_blurs: Vec<Spill>,
+}
+
+impl OpenFrame {
+    fn over(region: FrameArea) -> Self {
+        Self {
+            region,
+            layer: None,
+            scissors: Vec::new(),
+            reads_below: false,
+            masked_by_clip: false,
+            background_blurs: Vec::new(),
+        }
+    }
+
+    fn visible(&self) -> FrameArea {
+        self.scissors.last().copied().unwrap_or(self.region)
+    }
+
+    fn spill(&self, region: FrameArea, blur: Blur) -> Spill {
+        let region = overlap(region, self.region);
+        Spill {
+            region,
+            visible: overlap(region, self.visible()),
+            blur,
+        }
+    }
+}
+
+/// All frames of a list on the whole canvas; stays charged until drop.
+#[derive(Debug)]
+pub(in crate::raster::gpu) struct Frames {
+    pub(in crate::raster::gpu) bounds: LayerBounds,
+    pub(super) canvas: FrameArea,
+    pub(super) root_reads: bool,
+    pub(super) layers: Vec<Layer>,
+    /// In the order of their commands; empty for a list whose layers and clips do not nest.
+    pub(super) steps: Vec<(usize, Step)>,
+    _reservation: MemoryReservation,
+}
+
+impl Frames {
+    pub(in crate::raster::gpu) fn derive(
+        dl: &DisplayList,
+        canvas: &Canvas,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        let bounds = LayerBounds::derive(
+            dl,
+            canvas.viewport_ts,
+            canvas.eff_scale,
+            canvas.size,
+            budget,
+        )?;
+        let layers = dl.commands.iter().filter(|cmd| opens_layer(cmd)).count();
+        let steps: usize = dl.commands.iter().map(most_steps).sum();
+        let bytes = layers * size_of::<Layer>() + steps * size_of::<(usize, Step)>();
+        let reservation = budget.try_reserve(bytes)?;
+        let mut found = Self {
+            bounds,
+            canvas: FrameArea::full(canvas.size),
+            root_reads: false,
+            layers: Vec::with_capacity(layers),
+            steps: Vec::with_capacity(steps),
+            _reservation: reservation,
+        };
+        let mut open = vec![OpenFrame::over(found.canvas)];
+        let nests = dl.commands.iter().enumerate();
+        let nests = nests
+            .map(|command| found.step(dl, canvas, &mut open, command))
+            .all(|step| step.is_some());
+        if !nests || open.len() != 1 {
+            // Only a full replay reports what is malformed, so nothing of it may be cropped or skipped.
+            found.steps.clear();
+            found.layers.clear();
+        }
+        Ok(found)
+    }
+
+    /// `None` when a layer or clip closes that is not open.
+    fn step(
+        &mut self,
+        dl: &DisplayList,
+        canvas: &Canvas,
+        open: &mut Vec<OpenFrame>,
+        (command, cmd): (usize, &PaintCmd),
+    ) -> Option<()> {
+        if closes_layer(cmd) {
+            return self.close(open, command);
+        }
+        let frame = open.last_mut()?;
+        let sigma_reach = |radius| blur_reach(clamp_effect_sigma(radius, canvas.eff_scale));
+        let identity = Transform2D::identity();
+        let whole = self.canvas;
+        let glass = |frame: &OpenFrame, spec: &BgBlurSpec| {
+            let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
+            frame.spill(shape, canvas.backdrop_blur(spec.radius))
+        };
+        let (mut below, mut blur) = (Below::Nothing, None);
+        let mut opened = match cmd {
+            PaintCmd::PushClip {
+                path,
+                transform,
+                inverted,
+                ..
+            } => {
+                let clip = clip_box(dl, canvas, Some((*path, *transform)));
+                let clip = if *inverted { whole } else { clip };
+                frame.scissors.push(overlap(frame.visible(), clip));
+                return Some(());
+            }
+            PaintCmd::PopClip => return frame.scissors.pop().map(|_| ()),
+            PaintCmd::PushIsolatedLayer {
+                blend_mode,
+                layer_blur_radius,
+                bg_blurs,
+                bounds_hint,
+                ..
+            } => {
+                let radius = layer_blur_radius.unwrap_or(0.0);
+                blur = canvas.blur(radius);
+                let region = if bg_blurs.is_empty() {
+                    let hint = bounds_hint.or_else(|| self.bounds.get(command));
+                    let pad = 2 + sigma_reach(radius);
+                    hint.map_or(whole, |hint| canvas.touched(identity, hint, pad))
+                } else {
+                    below = Below::SameFrame;
+                    whole
+                };
+                OpenFrame {
+                    reads_below: blends(*blend_mode) || !bg_blurs.is_empty(),
+                    background_blurs: bg_blurs.iter().map(|spec| glass(frame, spec)).collect(),
+                    ..OpenFrame::over(region)
+                }
+            }
+            PaintCmd::PushPassThroughLayer {
+                layer_blur_radius,
+                max_bg_blur_radius,
+                roi_scene_bounds,
+                ..
+            } => {
+                let radius = layer_blur_radius.unwrap_or(0.0);
+                // The difference it makes is always blurred exactly.
+                let exact = canvas.blur(radius).map(|blur| Blur {
+                    large_taps: None,
+                    ..blur
+                });
+                (below, blur) = (Below::Pixels, exact);
+                let pad = 4 + sigma_reach(radius).max(sigma_reach(*max_bg_blur_radius));
+                let region =
+                    roi_scene_bounds.map_or(whole, |roi| canvas.touched(identity, roi, pad));
+                OpenFrame::over(region)
+            }
+            PaintCmd::PushMaskGroup { kind, vector_mask } => {
+                let masked_by_clip = *kind == MaskKind::Vector;
+                if masked_by_clip {
+                    let mask = vector_mask.map(|(path, _, transform)| (path, transform));
+                    let clip = clip_box(dl, canvas, mask);
+                    frame.scissors.push(overlap(frame.visible(), clip));
+                }
+                OpenFrame {
+                    masked_by_clip,
+                    ..OpenFrame::over(whole)
+                }
+            }
+            _ => {
+                match cmd {
+                    PaintCmd::BeginMaskContent => self.steps.push((command, Step::MaskContent)),
+                    PaintCmd::BackgroundBlur { spec, .. } => {
+                        let spill = Step::BackgroundBlur(glass(frame, spec));
+                        self.steps.push((command, spill));
+                    }
+                    _ => {
+                        if let Some((area, blur)) = canvas.raster_shadow(dl, cmd) {
+                            let spill = Step::Shadow(frame.spill(area, blur));
+                            self.steps.push((command, spill));
+                        }
+                    }
+                }
+                if reads_backdrop(cmd) {
+                    self.mark_reading(open);
+                }
+                return Some(());
+            }
+        };
+        opened.region = overlap(opened.region, frame.region);
+        opened.layer = Some(self.layers.len());
+        let visible = overlap(opened.region, frame.visible());
+        let below_is_shown = frame.layer.is_none_or(|below| self.layers[below].is_shown);
+        self.steps.push((command, Step::Open(self.layers.len())));
+        self.layers.push(Layer {
+            region: opened.region,
+            visible,
+            is_shown: below_is_shown && !visible.is_empty(),
+            blur,
+            reads: false,
+            below,
+        });
+        open.push(opened);
+        Some(())
+    }
+
+    fn close(&mut self, open: &mut Vec<OpenFrame>, command: usize) -> Option<()> {
+        let closed = open.pop()?;
+        let below = open.last_mut()?;
+        self.steps.push((command, Step::Close(closed.layer?)));
+        let blurs = closed.background_blurs.into_iter();
+        self.steps
+            .extend(blurs.map(|spill| (command, Step::BackgroundBlur(spill))));
+        if closed.masked_by_clip {
+            below.scissors.pop()?;
+        }
+        if closed.reads_below {
+            self.mark_reading(open);
+        }
+        closed.scissors.is_empty().then_some(())
+    }
+
+    fn mark_reading(&mut self, open: &[OpenFrame]) {
+        match open.last().and_then(|frame| frame.layer) {
+            Some(layer) => self.layers[layer].reads = true,
+            None => self.root_reads = true,
+        }
+    }
+}

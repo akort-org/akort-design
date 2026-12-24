@@ -1,8 +1,7 @@
-//! How far layer frames may be cropped without changing a visible pixel: to the scene bounds of everything an isolated layer without a `bounds_hint` touches, and to the visible pixels plus the reach of the effects inside any layer.
+//! Scene bounds of everything that an isolated layer without a `bounds_hint` touches, to which its frame may be cropped.
 
 use std::f64::consts::SQRT_2;
 
-use super::EXACT_BLUR_SIGMA;
 use super::replay_effects::blur_reach;
 use crate::error::DesignResult;
 use crate::ir::{MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D};
@@ -12,7 +11,6 @@ use crate::raster::display_list::{
     PathVerb, StrokeSpec,
 };
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64, tent_reach_px};
-use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 /// Eight f32 rounding errors, relative to the largest term of a mapped coordinate.
 const F32_SLACK: f64 = 1.0 / 2_097_152.0;
@@ -22,8 +20,6 @@ const ARROW_REACH: f64 = 4.0;
 const STROKE_PAD_PX: f64 = 2.0;
 /// Pixels that every isolated layer and blur region keeps around its content besides the blur reach.
 const REGION_PAD_PX: f64 = 2.0;
-/// Pixels by which the box and linear filters of the deepest blur pyramid read beyond its kernel.
-const PYRAMID_SLACK_PX: u32 = 64;
 
 /// Scene-space box of everything some commands touch.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,14 +131,6 @@ struct OpenLayer {
     outside: Extent,
     /// Scene units by which a layer blur spreads and reads around the layer.
     blur: f64,
-    /// Pixels from its frame's edges within which cropping that frame may have changed the content so far.
-    reach: u32,
-    /// Pixels by which closing the layer adds to `reach`.
-    blur_reach: u32,
-    /// Pixels by which the background blurs under the layer add to the parent's `reach`.
-    backdrop_reach: u32,
-    /// Whether the content reads what the frames below show, so that its reach adds to theirs.
-    sees_below: bool,
     clips: usize,
 }
 
@@ -154,23 +142,8 @@ impl OpenLayer {
             inside: Extent::Empty,
             outside: Extent::Empty,
             blur: 0.0,
-            reach: 0,
-            blur_reach: 0,
-            backdrop_reach: 0,
-            // Such a layer starts as the pixels of its parent.
-            sees_below: kind == LayerKind::PassThrough,
             clips: 0,
         }
-    }
-}
-
-/// Hands the reach of a closed layer on to its parent.
-fn hand_on_reach(stack: &mut [OpenLayer], layer: &OpenLayer, entry_reach: u32) {
-    if let Some(parent) = stack.last_mut() {
-        let read_from = if layer.sees_below { parent.reach } else { 0 };
-        let behind = parent.reach.saturating_add(layer.backdrop_reach);
-        parent.reach = behind.max(read_from.saturating_add(entry_reach));
-        parent.sees_below |= layer.sees_below || layer.backdrop_reach > 0;
     }
 }
 
@@ -179,21 +152,8 @@ fn open_layer(entries: &mut Vec<Entry>, command: usize, kind: LayerKind) -> Open
     entries.push(Entry {
         command,
         bounds: None,
-        reach: 0,
     });
     OpenLayer::new(kind, entries.len() - 1)
-}
-
-/// Pixels of a scene length in either direction, rounded up twice for effects that round it themselves.
-fn scaled_effect_px(value: f32, eff_scale: f32, max_side: i64) -> u32 {
-    let pixels = (f64::from(value) * f64::from(eff_scale)).abs().ceil() + 1.0;
-    // Nothing reaches farther than the target is large; a value that is not finite counts as that far.
-    let max = max_side as f64;
-    if pixels <= max {
-        pixels as u32
-    } else {
-        max as u32
-    }
 }
 
 fn close(stack: &mut Vec<OpenLayer>, kind: LayerKind) -> Option<OpenLayer> {
@@ -204,10 +164,9 @@ fn close(stack: &mut Vec<OpenLayer>, kind: LayerKind) -> Option<OpenLayer> {
 struct Entry {
     command: usize,
     bounds: Option<[f32; 4]>,
-    reach: u32,
 }
 
-/// Derived bounds and reach by the index of the push command they belong to; stays charged until drop.
+/// Derived bounds by the index of the push command they belong to; stays charged until drop.
 #[derive(Debug)]
 pub(super) struct LayerBounds {
     /// Sorted by command.
@@ -216,7 +175,7 @@ pub(super) struct LayerBounds {
 }
 
 impl LayerBounds {
-    /// Takes the values of one replay attempt; reach and offsets of effects are in its target pixels.
+    /// Takes the values of one replay attempt; offsets of effects are in its target pixels.
     pub(super) fn derive(
         dl: &DisplayList,
         viewport_ts: Transform2D,
@@ -248,21 +207,12 @@ impl LayerBounds {
         })
     }
 
-    fn entry(&self, command: usize) -> Option<&Entry> {
+    /// `None` when the layer needs the whole frame or already has a hint.
+    pub(super) fn get(&self, command: usize) -> Option<[f32; 4]> {
         let found = self
             .entries
             .binary_search_by_key(&command, |entry| entry.command);
-        self.entries.get(found.ok()?)
-    }
-
-    /// `None` when the layer needs the whole frame or already has a hint.
-    pub(super) fn get(&self, command: usize) -> Option<[f32; 4]> {
-        self.entry(command)?.bounds
-    }
-
-    /// Pixels around the visible ones that a layer of any kind must keep, its own blur included; `None` when unknown.
-    pub(super) fn reach(&self, command: usize) -> Option<u32> {
-        Some(self.entry(command)?.reach)
+        self.entries.get(found.ok()?)?.bounds
     }
 }
 
@@ -361,11 +311,8 @@ impl<'d> Scene<'d> {
                     let mut layer = open_layer(entries, command, LayerKind::Isolated);
                     let radius = layer_blur_radius.unwrap_or(0.0);
                     layer.blur = self.blur_pad(radius);
-                    layer.blur_reach = self.blur_support(radius);
                     for spec in bg_blurs {
                         layer.outside = layer.outside.union(self.background_blur(spec));
-                        let behind = self.backdrop_support(spec.radius);
-                        layer.backdrop_reach = layer.backdrop_reach.saturating_add(behind);
                     }
                     stack.push(layer);
                     continue;
@@ -376,8 +323,6 @@ impl<'d> Scene<'d> {
                     if needs_bounds(dl.commands.get(entry.command)?) {
                         entry.bounds = layer.inside.hint();
                     }
-                    entry.reach = layer.reach.saturating_add(layer.blur_reach);
-                    hand_on_reach(stack, &layer, entry.reach);
                     layer.inside.grown(layer.blur).union(layer.outside)
                 }
                 // The region only cuts the content; outside of the content the layer equals its snapshot.
@@ -387,15 +332,11 @@ impl<'d> Scene<'d> {
                     let mut layer = open_layer(entries, command, LayerKind::PassThrough);
                     let radius = layer_blur_radius.unwrap_or(0.0);
                     layer.blur = self.blur_pad(radius);
-                    layer.blur_reach = self.blur_support(radius);
                     stack.push(layer);
                     continue;
                 }
                 PaintCmd::PopPassThroughLayer => {
                     let layer = close(stack, LayerKind::PassThrough)?;
-                    let entry = entries.get_mut(layer.entry)?;
-                    entry.reach = layer.reach.saturating_add(layer.blur_reach);
-                    hand_on_reach(stack, &layer, entry.reach);
                     layer.inside.grown(layer.blur)
                 }
                 // Sources count like content, because cropping their effects would change the mask.
@@ -416,12 +357,7 @@ impl<'d> Scene<'d> {
                     stack.push(layer);
                     continue;
                 }
-                PaintCmd::PopMaskGroup => {
-                    let layer = close(stack, LayerKind::MaskContent)?;
-                    entries.get_mut(layer.entry)?.reach = layer.reach;
-                    hand_on_reach(stack, &layer, layer.reach);
-                    layer.inside
-                }
+                PaintCmd::PopMaskGroup => close(stack, LayerKind::MaskContent)?.inside,
                 PaintCmd::FillPath {
                     path, transform, ..
                 } => self.path(*path, transform),
@@ -472,58 +408,9 @@ impl<'d> Scene<'d> {
             };
             if let Some(layer) = stack.last_mut() {
                 layer.inside = layer.inside.union(touched);
-                layer.reach = self.reach_after(cmd, layer.reach);
-                layer.sees_below |= matches!(cmd, PaintCmd::BackgroundBlur { .. });
             }
         }
         stack.is_empty().then_some(())
-    }
-
-    /// Reach of a frame's content once `cmd`, which opens and closes no layer, is drawn on content of reach `so_far`.
-    fn reach_after(&self, cmd: &PaintCmd, so_far: u32) -> u32 {
-        match cmd {
-            // The only commands that read what is already drawn, here and in the frames below.
-            PaintCmd::BackgroundBlur { spec, .. } => {
-                so_far.saturating_add(self.backdrop_support(spec.radius))
-            }
-            PaintCmd::DropShadow {
-                offset,
-                radius,
-                spread,
-                ..
-            }
-            | PaintCmd::InnerShadow {
-                offset,
-                radius,
-                spread,
-                ..
-            } => {
-                let px = |v: f32| scaled_effect_px(v, self.eff_scale, self.max_side);
-                let moved = px(offset[0]).max(px(offset[1]));
-                let own = moved.saturating_add(px(*spread));
-                so_far.max(own.saturating_add(self.blur_support(*radius)))
-            }
-            PaintCmd::StrokeBoolean { weight, .. } => {
-                so_far.max(scaled_effect_px(*weight, self.eff_scale, self.max_side))
-            }
-            _ => so_far,
-        }
-    }
-
-    /// Pixels that a blur of `radius` may read beside the one it writes, exactly or by a pyramid.
-    fn blur_support(&self, radius: f32) -> u32 {
-        let sigma = clamp_effect_sigma(radius, self.eff_scale);
-        let slack = if sigma > EXACT_BLUR_SIGMA {
-            PYRAMID_SLACK_PX
-        } else {
-            0
-        };
-        blur_reach(sigma) + slack
-    }
-
-    /// [`Self::blur_support`] of a background blur, which first fills the holes in its backdrop.
-    fn backdrop_support(&self, radius: f32) -> u32 {
-        self.blur_support(radius) + self.blur_support(BACKDROP_FILL_RADIUS)
     }
 
     fn px(&self, pixels: f64) -> f64 {

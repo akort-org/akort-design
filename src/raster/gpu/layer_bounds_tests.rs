@@ -293,57 +293,6 @@ mod pass {
     }
 
     #[test]
-    fn reach_adds_up_along_what_effects_read() {
-        let glass = || PaintCmd::BackgroundBlur {
-            spec: blur_spec(1, IDENTITY, 4.0),
-            opacity: 1.0,
-        };
-        let reach = |commands: Vec<PaintCmd>| {
-            let dl = scene(commands);
-            let bounds = derive_at(&dl, IDENTITY, 1.0);
-            (0..dl.commands.len())
-                .filter_map(|command| bounds.reach(command))
-                .collect::<Vec<_>>()
-        };
-        let pop_pass = || PaintCmd::PopPassThroughLayer;
-        // Sigma 2 reaches 6 px, and the fill behind glass has sigma 4 and reaches 12 px more.
-        assert_eq!(reach(vec![plain(None), fill(PathId(0)), POP]), [0]);
-        assert_eq!(reach(vec![plain(Some(4.0)), glass(), glass(), POP]), [42]);
-        // Shadows read only their shape: 21 px of offset and 4 of spread, each rounded up, and 6 of blur.
-        let shadow = || drop_shadow(path_source(1), [20.0, -10.0], 4.0, 3.0);
-        assert_eq!(reach(vec![plain(None), shadow(), shadow(), POP]), [31]);
-        // A pass-through layer starts as its parent's pixels, and an isolated one starts empty.
-        let nested = vec![
-            pass_through(None),
-            glass(),
-            pass_through(Some(4.0)),
-            glass(),
-            pop_pass(),
-            pop_pass(),
-        ];
-        assert_eq!(reach(nested), [42, 24]);
-        let nested = vec![
-            pass_through(None),
-            glass(),
-            plain(Some(4.0)),
-            POP,
-            pop_pass(),
-        ];
-        assert_eq!(reach(nested), [18, 6]);
-        let masked = vec![
-            mask(MaskKind::Alpha),
-            shadow(),
-            PaintCmd::BeginMaskContent,
-            glass(),
-            PaintCmd::PopMaskGroup,
-        ];
-        assert_eq!(reach(masked), [49]);
-        let endless = drop_shadow(path_source(1), [f32::INFINITY, 0.0], 0.0, 0.0);
-        assert!(reach(vec![plain(None), endless, POP])[0] >= 200);
-        assert!(reach(vec![plain(None), fill(PathId(0))]).is_empty());
-    }
-
-    #[test]
     fn unknown_bounds_spread_to_enclosing_layers_only() {
         let far = |x| fill_with(0, ts([1.0, 0.0, x, 0.0, 1.0, 0.0]), INK, 1.0);
         let shadow = drop_shadow(path_source(0), [f32::NAN, 0.0], 1.0, 0.0);

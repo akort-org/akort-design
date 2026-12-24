@@ -14,6 +14,7 @@ use crate::raster::gpu::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, Win
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{PAINT_KIND_SOLID, PaintUniform, PosVertex};
 use crate::raster::gpu::pipelines::{MSAA_SAMPLES, paint_uniform_binding};
+use crate::raster::gpu::replay_effects::Region;
 use crate::raster::gpu::replay_state::{FrameArea, GpuReplaySession, UploadSlice};
 
 /// Boolean masks grow to this grid, so shapes of similar size share pooled textures.
@@ -35,9 +36,13 @@ impl PixelRect {
         }
     }
 
-    pub(super) fn of_frame(size: [u32; 2]) -> Self {
-        let origin = [0; 2];
-        Self::of_region(MaskRegion { origin, size })
+    /// The casts saturate.
+    pub(super) fn of(Region { min, max }: Region) -> Self {
+        let to_px = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        Self {
+            min: min.map(to_px),
+            max: max.map(to_px),
+        }
     }
 
     /// Every pixel that `[x0, y0, x1, y1]` touches; the casts saturate.
@@ -63,6 +68,10 @@ impl PixelRect {
             min: [0, 1].map(|axis: usize| self.min[axis].max(other.min[axis])),
             max: [0, 1].map(|axis: usize| self.max[axis].min(other.max[axis])),
         }
+    }
+
+    pub(super) fn contains(self, other: Self) -> bool {
+        self.intersect(other) == other
     }
 
     pub(super) fn union(self, other: Self) -> Self {

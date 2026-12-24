@@ -6,8 +6,9 @@ use super::super::replay::tests::{MIB, clip, fill, list};
 use super::canvas::overlap;
 use super::*;
 use crate::ir::{BlendMode, ColorRgba, FigmaRounding, MaskKind, Transform2D};
-use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::{BgBlurSpec, EffectSource, PathFillRule, PathId};
+use crate::raster::display_list::{
+    BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
+};
 
 const RULE: PathFillRule = PathFillRule::NonZero;
 const IDENTITY: Transform2D = Transform2D {
@@ -19,9 +20,14 @@ const IDENTITY: Transform2D = Transform2D {
     m12: 0.0,
 };
 const POP: PaintCmd = PaintCmd::PopIsolatedLayer;
-/// Bytes per texel of a frame without a copy of its samples, and of that copy.
+const POP_THROUGH: PaintCmd = PaintCmd::PopPassThroughLayer;
+/// Bytes per texel of a frame without a copy of its samples, of that copy, and of the canvas behind a background blur.
 const FRAME: u64 = 4 * 4 + 4 * 8;
 const COPY: u64 = 4 * 4;
+const BACKDROP: u64 = FRAME + COPY + 4;
+/// Texels that every reach keeps for regions rounded outwards, and that the fill behind a glass reads.
+const EDGE: u32 = 2;
+const FILL: u32 = 3 * 8;
 
 fn canvas(output: [u32; 2]) -> Canvas {
     let target = GpuReplayTarget {
@@ -45,8 +51,37 @@ fn scene([x, y, w, h]: [f32; 4], commands: Vec<PaintCmd>) -> DisplayList {
     })
 }
 
-fn loads(dl: &DisplayList, canvas: &Canvas) -> FrameLoads {
-    FrameLoads::derive(dl, canvas, &RequestMemoryBudget::new(MIB)).unwrap()
+/// The frames of a list on one canvas.
+struct Cutter {
+    frames: Frames,
+    budget: RequestMemoryBudget,
+}
+
+impl Cutter {
+    fn new(dl: &DisplayList, canvas: &Canvas) -> Self {
+        let budget = RequestMemoryBudget::new(MIB);
+        let frames = Frames::derive(dl, canvas, &budget).unwrap();
+        Self { frames, budget }
+    }
+
+    fn slicer(&self) -> Slicer<'_> {
+        Slicer {
+            frames: &self.frames,
+            budget: &self.budget,
+        }
+    }
+
+    fn needs(&self, core: FrameArea) -> Needs {
+        Needs::of(&self.frames, core, &self.budget).unwrap()
+    }
+
+    fn first(&self, max_texture_side: u32, bytes: u64) -> Option<SlicePlan> {
+        let limits = SliceLimits {
+            max_texture_side,
+            bytes,
+        };
+        self.slicer().first(limits).unwrap()
+    }
 }
 
 fn layer(blend_mode: BlendMode, blur: Option<f32>, hint: Option<[f32; 4]>) -> PaintCmd {
@@ -61,6 +96,26 @@ fn layer(blend_mode: BlendMode, blur: Option<f32>, hint: Option<[f32; 4]>) -> Pa
 
 fn plain_layer() -> PaintCmd {
     layer(BlendMode::Normal, None, Some([0.0, 0.0, 100.0, 50.0]))
+}
+
+fn blurred(radius: f32) -> PaintCmd {
+    layer(BlendMode::Normal, Some(radius), None)
+}
+
+fn pass_through(blur: Option<f32>) -> PaintCmd {
+    PaintCmd::PushPassThroughLayer {
+        opacity: 0.5,
+        layer_blur_radius: blur,
+        max_bg_blur_radius: 0.0,
+        roi_scene_bounds: None,
+    }
+}
+
+fn mask() -> PaintCmd {
+    PaintCmd::PushMaskGroup {
+        kind: MaskKind::Alpha,
+        vector_mask: None,
+    }
 }
 
 fn multiplied() -> PaintCmd {
@@ -83,19 +138,40 @@ fn shadow(source: EffectSource, blend_mode: BlendMode) -> PaintCmd {
     }
 }
 
-fn glass(radius: f32) -> PaintCmd {
-    let spec = BgBlurSpec {
+const OUTLINE: EffectSource = EffectSource::Path {
+    path: PathId(0),
+    fill_rule: RULE,
+    transform: IDENTITY,
+};
+
+fn spec(radius: f32) -> BgBlurSpec {
+    BgBlurSpec {
         path: PathId(0),
         fill_rule: RULE,
         transform: IDENTITY,
         radius,
-    };
-    PaintCmd::BackgroundBlur { spec, opacity: 1.0 }
+    }
 }
 
-/// Every texel of the canvas belongs to one core, and every root holds its core with the padding around it.
-fn assert_covers(plan: &SlicePlan, size: [u32; 2], limits: SliceLimits) {
-    let longest = limits.max_texture_side.min(8192);
+fn glass(radius: f32) -> PaintCmd {
+    PaintCmd::BackgroundBlur {
+        spec: spec(radius),
+        opacity: 1.0,
+    }
+}
+
+/// Rows of a canvas that is 200 texels wide.
+fn rows(y0: u32, y1: u32) -> FrameArea {
+    FrameArea {
+        min: [0, y0],
+        max: [200, y1],
+    }
+}
+
+/// Every texel of the canvas belongs to one core, and every root holds what its core needs.
+fn assert_covers(cutter: &Cutter, plan: &SlicePlan, max_texture_side: u32) {
+    let size = cutter.frames.canvas.max;
+    let longest = max_texture_side.min(8192);
     assert!(plan.root.iter().all(|side| *side <= longest), "{plan:?}");
     let area: u64 = plan.slices.iter().map(|slice| texels(slice.core)).sum();
     assert_eq!(area, texels(FrameArea::full(size)), "{plan:?}");
@@ -106,20 +182,20 @@ fn assert_covers(plan: &SlicePlan, size: [u32; 2], limits: SliceLimits) {
                 .iter()
                 .all(|other| overlap(slice.core, other.core).is_empty())
         );
+        let needed = cutter.needs(slice.core).root;
         for axis in 0..2 {
             let (origin, end) = (slice.origin[axis], slice.origin[axis] + plan.root[axis]);
             let [low, high] = [slice.core.min[axis], slice.core.max[axis]];
             assert!(low % 512 == 0 && (high % 512 == 0 || high == size[axis]));
             assert!(origin % 2 == 0 && end <= size[axis], "{plan:?}");
-            assert!(origin <= low.saturating_sub(limits.padding), "{plan:?}");
-            assert!(end >= (high + limits.padding).min(size[axis]), "{plan:?}");
+            assert!(needed.min[axis] <= low && high <= needed.max[axis]);
+            assert!(origin <= needed.min[axis] && needed.max[axis] <= end);
         }
     }
 }
 
 #[test]
-fn slices_meet_on_tiles_and_keep_their_padding_within_the_longest_side() {
-    let empty = list(|_| ());
+fn slices_meet_on_tiles_and_hold_all_they_need_within_the_longest_side() {
     for output in [
         [4096, 4096],
         [8192, 60],
@@ -128,23 +204,21 @@ fn slices_meet_on_tiles_and_keep_their_padding_within_the_longest_side() {
         [256, 257],
     ] {
         let canvas = canvas(output);
-        let loads = loads(&empty, &canvas);
-        let whole = SlicePlan::whole(canvas.size).bytes(canvas.size, &loads);
-        for padding in [0, 1, 74, 513] {
+        let [width, height] = output.map(|side| side as f32);
+        for commands in [vec![], vec![glass(8.0)], vec![glass(100.0)]] {
+            let large = commands.last() == Some(&glass(100.0));
+            let dl = scene([0.0, 0.0, width, height], commands);
+            let cutter = Cutter::new(&dl, &canvas);
+            let whole = cutter.slicer().whole_bytes().unwrap();
             for max_texture_side in [2048, 8192, 16_384] {
                 for part in [1, 2, 5, 9] {
-                    let limits = SliceLimits {
-                        max_texture_side,
-                        padding,
-                        bytes: whole / part,
-                    };
-                    let Some(plan) = plan_slices(canvas.size, limits, &loads) else {
-                        // Small canvases have too few tiles, and wide padding fills every slice.
-                        assert!(part > 1 || padding > 74, "{output:?} {limits:?}");
+                    let Some(plan) = cutter.first(max_texture_side, whole / part) else {
+                        // Small canvases have too few tiles, and wide blurs fill every slice.
+                        assert!(part > 1 || large, "{output:?} {part}");
                         continue;
                     };
-                    assert!(plan.bytes(canvas.size, &loads) <= limits.bytes);
-                    assert_covers(&plan, canvas.size, limits);
+                    assert!(plan.bytes.unwrap() <= whole / part);
+                    assert_covers(&cutter, &plan, max_texture_side);
                 }
             }
         }
@@ -152,29 +226,188 @@ fn slices_meet_on_tiles_and_keep_their_padding_within_the_longest_side() {
 }
 
 #[test]
+fn the_test_hook_takes_only_a_number_of_bytes() {
+    let parse = |value: &str| ForcedSlices::parse(value.as_ref());
+    assert_eq!(parse("1073741824").unwrap(), ForcedSlices::Bytes(1 << 30));
+    for value in ["", "0", "-1", "1 GiB", "1e9", "99999999999999999999"] {
+        assert!(
+            matches!(parse(value), Err(DesignError::InvalidParams(_))),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
 fn rows_are_cut_before_columns() {
     let canvas = canvas([2048, 2048]);
-    let loads = loads(&list(|_| ()), &canvas);
+    let cutter = Cutter::new(&list(|_| ()), &canvas);
     let grid = |max_texture_side, bytes| {
-        let limits = SliceLimits {
-            max_texture_side,
-            padding: 0,
-            bytes,
-        };
-        let plan = plan_slices(canvas.size, limits, &loads)?;
+        let plan = cutter.first(max_texture_side, bytes)?;
         let columns = plan.slices.iter().filter(|slice| slice.core.min[1] == 0);
         let columns = columns.count();
         Some([columns, plan.slices.len() / columns])
     };
     let whole = bare_frame_bytes(canvas.size);
+    assert_eq!(cutter.slicer().whole_bytes().unwrap(), whole);
     assert_eq!(grid(8192, whole), Some([1, 1]));
     assert_eq!(grid(8192, whole - 1), Some([1, 2]));
     assert_eq!(grid(8192, whole / 3), Some([1, 4]));
     // Rows of one tile are still too large.
     assert_eq!(grid(8192, whole / 9), Some([2, 8]));
     assert_eq!(grid(2048, u64::MAX), Some([2, 2]));
-    // 65 tiles or more are never tried.
+    // More than 64 slices are never tried.
     assert_eq!(grid(8192, whole / 70), None);
+}
+
+#[test]
+fn a_cut_avoids_what_it_would_have_to_draw_twice() {
+    let cores = |plan: SlicePlan| -> Vec<[u32; 2]> {
+        let cores = plan.slices.iter().map(|slice| slice.core);
+        cores.map(|core| [core.min[1], core.max[1]]).collect()
+    };
+    let canvas = canvas([100, 1024]);
+    let cut = |y: f32, h: f32, radius: f32| {
+        let dl = scene([0.0, y, 100.0, h], vec![glass(radius)]);
+        let cutter = Cutter::new(&dl, &canvas);
+        let limits = SliceLimits {
+            max_texture_side: 8192,
+            bytes: u64::MAX,
+        };
+        let plan = cutter.slicer().forced([1, 2], limits).unwrap().unwrap();
+        assert_covers(&cutter, &plan, 8192);
+        (plan.root[1], cores(plan))
+    };
+    let halves = vec![[0, 1024], [1024, 2048]];
+    // The glass ends at the cut in the middle or lies far from it.
+    assert_eq!(cut(100.0, 300.0, 20.0), (1024, halves.clone()));
+    // Across that cut, a glass that is not large costs less than slices of 512 and 1536 texels.
+    let reach = 3 * 20 + FILL + EDGE;
+    assert_eq!(cut(400.0, 200.0, 20.0), (1024 + reach, halves));
+}
+
+#[test]
+fn of_two_equal_cuts_the_one_beside_a_glass_wins() {
+    // Five tiles, which leave slices of two and three wherever the middle is cut.
+    let canvas = canvas([100, 1280]);
+    for (y, cut) in [(480.0, 1536), (736.0, 1024)] {
+        let dl = scene([0.0, y, 100.0, 64.0], vec![glass(10.0)]);
+        let cutter = Cutter::new(&dl, &canvas);
+        let limits = SliceLimits {
+            max_texture_side: 8192,
+            bytes: u64::MAX,
+        };
+        let plan = cutter.slicer().forced([1, 2], limits).unwrap().unwrap();
+        assert_eq!((plan.root[1], plan.slices[1].core.min[1]), (1536, cut));
+    }
+}
+
+#[test]
+fn only_what_effects_read_of_the_canvas_widens_a_root() {
+    let canvas = canvas([100, 2000]);
+    let root = |commands| {
+        let dl = scene([0.0, 200.0, 100.0, 600.0], commands);
+        let root = Cutter::new(&dl, &canvas).needs(rows(1024, 2048)).root;
+        1024 - root.min[1]
+    };
+    assert_eq!(root(vec![fill(PathId(0)), multiplied()]), 0);
+    // Shadows and isolated layers are computed beside the root, whatever they read of themselves.
+    assert_eq!(root(vec![shadow(OUTLINE, BlendMode::Normal)]), 0);
+    assert_eq!(root(vec![blurred(10.0), fill(PathId(0)), POP]), 0);
+    // Every glass sees the one before it, and fills holes with a blur of radius 8 first.
+    let first = 30 + FILL + EDGE;
+    assert_eq!(root(vec![glass(10.0)]), first);
+    assert_eq!(
+        root(vec![glass(10.0), glass(4.0)]),
+        first + 12 + FILL + EDGE
+    );
+    let large = 256 + 64 + 16;
+    assert_eq!(root(vec![glass(60.0)]), 3 * 60 + 64 + 16 + FILL + EDGE);
+    assert_eq!(
+        root(vec![pass_through(Some(100.0)), POP_THROUGH]),
+        large + EDGE
+    );
+    // Inside a layer, too, and then by as much as the layer itself reads on top.
+    assert_eq!(root(vec![plain_or_full(None), glass(10.0), POP]), first);
+    let within = vec![plain_or_full(Some(4.0)), glass(10.0), POP];
+    assert_eq!(root(within), 12 + EDGE + first);
+    // A blur ends with its box, which begins at row 400 with a texel of slack.
+    assert_eq!(root(vec![glass(100.0); 9]), 1024 - 399);
+}
+
+/// An isolated layer over everything.
+fn plain_or_full(blur: Option<f32>) -> PaintCmd {
+    layer(
+        BlendMode::Normal,
+        blur,
+        Some([-500.0, -500.0, 5000.0, 5000.0]),
+    )
+}
+
+#[test]
+fn a_glass_that_lies_apart_from_a_core_costs_it_nothing() {
+    let canvas = canvas([100, 2000]);
+    let dl = scene([0.0, 700.0, 100.0, 100.0], vec![glass(10.0)]);
+    let cutter = Cutter::new(&dl, &canvas);
+    for core in [rows(0, 1024), rows(2048, 4000)] {
+        assert_eq!(cutter.needs(core).root, core);
+    }
+    // Where it does not begin in the core, only the part near the core is read.
+    let core = rows(1024, 1536);
+    let read = 30 + FILL + EDGE;
+    assert_eq!(cutter.needs(core).root, rows(1024, 1536 + read));
+}
+
+#[test]
+fn a_layer_keeps_what_its_window_needs_and_is_skipped_where_another_shows_it() {
+    let canvas = canvas([100, 2000]);
+    let dl = scene(
+        [0.0, 600.0, 100.0, 100.0],
+        vec![
+            layer(
+                BlendMode::Normal,
+                Some(10.0),
+                Some([0.0, 400.0, 100.0, 800.0]),
+            ),
+            fill(PathId(0)),
+            POP,
+            clip(PathId(0)),
+            layer(BlendMode::Normal, None, Some([0.0, 0.0, 100.0, 100.0])),
+            POP,
+            PaintCmd::PopClip,
+            fill(PathId(0)),
+        ],
+    );
+    let cutter = Cutter::new(&dl, &canvas);
+    let near = cutter.needs(rows(1024, 1200));
+    let kept = rows(1024 - 30 - EDGE, 1200 + 30 + EDGE);
+    assert_eq!(near.at(0), Some(Need::Layer(kept)));
+    assert_eq!(near.at(2), Some(Need::Below(rows(1024, 1200))));
+    let far = cutter.needs(rows(2048, 4000));
+    assert_eq!(far.at(0), Some(Need::Skip));
+    // A clip hides this one from every window, so each replays it for its diagnostics.
+    for needs in [near, far] {
+        let Some(Need::Layer(area)) = needs.at(4) else {
+            panic!("{:?}", needs.at(4));
+        };
+        assert!(area.is_empty());
+        assert_eq!([needs.at(1), needs.at(3), needs.at(7)], [None; 3]);
+    }
+}
+
+#[test]
+fn lists_that_do_not_nest_are_never_cropped() {
+    let canvas = canvas([100, 2000]);
+    for broken in [
+        vec![POP, POP],
+        vec![PaintCmd::PopClip, plain_layer(), POP],
+        vec![plain_layer()],
+        vec![plain_layer(), clip(PathId(0)), POP, PaintCmd::PopClip],
+    ] {
+        let dl = scene([0.0, 0.0, 100.0, 50.0], broken);
+        let needs = Cutter::new(&dl, &canvas).needs(rows(1024, 2048));
+        assert_eq!(needs.root, rows(1024, 2048));
+        assert!((0..dl.commands.len()).all(|command| needs.at(command).is_none()));
+    }
 }
 
 #[test]
@@ -182,10 +415,9 @@ fn layers_that_are_open_together_count_together() {
     let (canvas, area) = (canvas([100, 50]), 200 * 100);
     let peak = |commands| {
         let dl = scene([0.0, 0.0, 100.0, 50.0], commands);
-        let loads = loads(&dl, &canvas);
-        let peak = loads.peak(FrameArea::full(canvas.size));
-        assert!(whole_frame_bound(&dl, canvas.size) >= peak + output_bytes(area));
-        peak
+        let whole = Cutter::new(&dl, &canvas).slicer().whole_bytes().unwrap();
+        assert!(whole_frame_bound(&dl, canvas.size) >= whole);
+        whole - output_bytes(area)
     };
     let fill = || fill(PathId(0));
     assert_eq!(peak(vec![fill()]), area * FRAME);
@@ -199,22 +431,54 @@ fn layers_that_are_open_together_count_together() {
     let blended = peak(vec![blended, fill(), POP]);
     let half = 2 + 100 + 1;
     assert_eq!(blended, area * (FRAME + COPY) + half * 100 * FRAME);
-    let mask = PaintCmd::PushMaskGroup {
-        kind: MaskKind::Alpha,
-        vector_mask: None,
-    };
     let masked = vec![
-        mask,
+        mask(),
         fill(),
         PaintCmd::BeginMaskContent,
         fill(),
         PaintCmd::PopMaskGroup,
     ];
     assert_eq!(peak(masked), area * 2 * FRAME);
-    // The replay rejects these lists, which must not stop the plan.
-    for broken in [vec![POP, POP], vec![PaintCmd::PopClip, plain_layer()]] {
-        assert!(peak(broken) >= area * FRAME);
-    }
+}
+
+#[test]
+fn the_canvas_behind_a_background_blur_counts_too() {
+    let canvas = canvas([100, 1000]);
+    let dl = |commands| scene([0.0, 300.0, 100.0, 100.0], commands);
+    let peak = |commands, core| {
+        let needs = Cutter::new(&dl(commands), &canvas).needs(core);
+        needs.bytes([200, core.max[1] - core.min[1]])
+    };
+    let all = rows(0, 2000);
+    let (root, blur) = (200 * 2000 * (FRAME + COPY), 200 * 202 * BACKDROP);
+    assert_eq!(peak(vec![glass(10.0)], all), root + blur);
+    // Only one of them is open at a time, but both need the layer around them.
+    let in_layer = vec![plain_or_full(None), glass(10.0), glass(10.0), POP];
+    let [frame, copy] = [FRAME, COPY].map(|bytes| 200 * 2000 * bytes);
+    assert_eq!(peak(in_layer, all), frame + frame + copy + blur);
+    // A window that ends in the glass opens only the part it reads.
+    let read = 100 + 1 + 30 + FILL + EDGE;
+    let part = 200 * u64::from(read) * BACKDROP;
+    assert_eq!(
+        peak(vec![glass(10.0)], rows(0, 700)),
+        200 * 700 * (FRAME + COPY) + part
+    );
+    // A layer over blurs is as large as the frame below it, which holds more than the core.
+    let over = PaintCmd::PushIsolatedLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        layer_blur_radius: None,
+        bg_blurs: vec![spec(10.0)],
+        bounds_hint: None,
+    };
+    let needs = Cutter::new(&dl(vec![over, fill(PathId(0)), POP]), &canvas).needs(rows(0, 700));
+    let window = 700 + 30 + FILL + EDGE;
+    assert_eq!(needs.root, rows(0, window));
+    let window = 200 * u64::from(window);
+    assert_eq!(
+        needs.bytes(needs.root.max),
+        window * (FRAME + COPY) + (window * FRAME).max(part)
+    );
 }
 
 #[test]
@@ -229,37 +493,27 @@ fn a_layer_counts_only_where_the_window_and_the_open_clips_show_it() {
         plain_layer(),
         POP,
     ];
-    let loads = loads(&scene([0.0, 600.0, 100.0, 100.0], commands), &canvas);
-    let window = |y0, y1| FrameArea {
-        min: [0, y0],
-        max: [200, y1],
+    let cutter = Cutter::new(&scene([0.0, 600.0, 100.0, 100.0], commands), &canvas);
+    let layer_rows = |y0, y1| {
+        let bytes = cutter.needs(rows(y0, y1)).bytes([200, y1 - y0]);
+        bytes / (200 * FRAME) - u64::from(y1 - y0)
     };
-    let frames = |y0, y1| loads.peak(window(y0, y1)) as f64 / (200.0 * 400.0 * FRAME as f64);
     // The clip spans 1200..1400 and gets a texel of slack at both ends.
-    assert!(
-        (frames(1100, 1500) - 1.505).abs() < 1e-9,
-        "{}",
-        frames(1100, 1500)
-    );
-    assert_eq!(frames(1500, 1900), 1.0);
-    assert!((frames(0, 400) - 1.2575).abs() < 1e-9, "{}", frames(0, 400));
+    assert_eq!(layer_rows(1100, 1500), 202);
+    assert_eq!(layer_rows(1500, 1900), 0);
+    assert_eq!(layer_rows(0, 400), 103);
 }
 
 #[test]
 fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() {
-    let budget = RequestMemoryBudget::new(MIB);
     let slices = |output: [u32; 2], commands| {
         let [width, height] = output.map(|side| side as f32);
         let dl = scene([0.0, 0.0, width, height], commands);
-        let canvas = canvas(output);
-        let limits = SliceLimits {
-            max_texture_side: 8192,
-            padding: safe_padding(&dl, &canvas),
-            bytes: WASM_VRAM_BUDGET_BYTES,
-        };
-        let loads = FrameLoads::derive(&dl, &canvas, &budget).unwrap();
-        let plan = plan_slices(canvas.size, limits, &loads).unwrap();
-        assert_covers(&plan, canvas.size, limits);
+        let cutter = Cutter::new(&dl, &canvas(output));
+        let plan = cutter.first(8192, WASM_VRAM_BUDGET_BYTES).unwrap();
+        assert_covers(&cutter, &plan, 8192);
+        drop(cutter.frames);
+        assert_eq!(cutter.budget.current_bytes(), 0);
         plan.slices.len()
     };
     let fill = || fill(PathId(0));
@@ -267,57 +521,12 @@ fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() 
     assert_eq!(slices([1440, 870], vec![fill(), multiplied()]), 2);
     let full = layer(BlendMode::Normal, None, Some([0.0, 0.0, 1200.0, 900.0]));
     assert_eq!(slices([1200, 900], vec![full, fill(), POP]), 2);
-    assert_eq!(budget.current_bytes(), 0);
-}
-
-#[test]
-fn padding_adds_up_raster_effects_and_leaves_out_closed_forms() {
-    let canvas = canvas([4000, 4000]);
-    let padding = |commands| safe_padding(&scene([0.0, 0.0, 40.0, 40.0], commands), &canvas);
-    let path = EffectSource::Path {
-        path: PathId(0),
-        fill_rule: RULE,
-        transform: IDENTITY,
-    };
-    let rect = |transform| EffectSource::RoundRect {
-        path: PathId(0),
-        rect: [0.0, 0.0, 40.0, 40.0],
-        radius: 4.0,
-        fill_rule: RULE,
-        transform,
-    };
-    assert_eq!(padding(vec![fill(PathId(0)), multiplied()]), 0);
-    assert_eq!(padding(vec![shadow(rect(IDENTITY), BlendMode::Normal)]), 0);
-    // At 2x the radius is the sigma: an offset of 21 texels, a spread of 7, a blur of 24 and 2 for rounding.
-    let raster = 21 + 7 + 24 + 2;
-    let turned = Transform2D {
-        m00: 0.0,
-        m01: 1.0,
-        m10: 1.0,
-        m11: 0.5,
-        ..IDENTITY
-    };
-    for cmd in [
-        shadow(path, BlendMode::Normal),
-        shadow(rect(IDENTITY), BlendMode::Multiply),
-        shadow(rect(turned), BlendMode::Normal),
-    ] {
-        assert_eq!(padding(vec![cmd.clone()]), raster, "{cmd:?}");
-        assert_eq!(padding(vec![cmd.clone(), cmd]), raster);
+    // Wide shadows used to fill every slice with their padding.
+    let mut wide = shadow(OUTLINE, BlendMode::Normal);
+    if let PaintCmd::DropShadow { radius, .. } = &mut wide {
+        *radius = 108.0;
     }
-    // Every glass sees the one before it, and fills holes with a blur of radius 8 first.
-    assert_eq!(padding(vec![glass(10.0)]), 30 + 24 + 2);
-    assert_eq!(
-        padding(vec![glass(10.0), glass(4.0)]),
-        30 + 24 + 12 + 24 + 2
-    );
-    let blurred = || layer(BlendMode::Normal, Some(10.0), None);
-    assert_eq!(padding(vec![blurred(), POP, blurred(), POP]), 30 + 2);
-    assert_eq!(padding(vec![blurred(), blurred(), POP, POP]), 60 + 2);
-    let large = layer(BlendMode::Normal, Some(100.0), None);
-    assert_eq!(padding(vec![large, POP]), 256 + 64 + 2);
-    // No padding is wider than the canvas.
-    assert_eq!(padding(vec![glass(100.0); 40]), 8000);
+    assert_eq!(slices([1440, 870], vec![wide, multiplied()]), 2);
 }
 
 #[test]
@@ -330,39 +539,39 @@ fn large_blurs_are_chosen_in_order_by_their_work_in_all_slices() {
             Some([0.0, 0.0, 500.0, 1000.0]),
         )
     };
-    let source = EffectSource::Path {
-        path: PathId(0),
-        fill_rule: RULE,
-        transform: IDENTITY,
-    };
-    let mut inner = shadow(source, BlendMode::Normal);
-    if let PaintCmd::DropShadow { radius, .. } = &mut inner {
+    let mut cast = shadow(OUTLINE, BlendMode::Normal);
+    if let PaintCmd::DropShadow { radius, .. } = &mut cast {
         *radius = 30.0;
     }
     // A layer over the whole canvas, a shadow around a small box, a blur that is always exact and a second layer.
-    let commands = vec![large(), POP, inner, glass(24.0), large(), POP];
-    let loads = loads(&scene([200.0, 100.0, 40.0, 40.0], commands), &canvas);
-    let halves = SlicePlan::grid(
-        &Cut::every(1024, canvas.size[0], 0),
-        &Cut::every(1024, canvas.size[1], 0),
-    );
-    assert_eq!(halves.slices.len(), 2);
+    let commands = vec![large(), POP, cast, glass(24.0), large(), POP];
+    let cutter = Cutter::new(&scene([200.0, 100.0, 40.0, 40.0], commands), &canvas);
+    let limits = SliceLimits {
+        max_texture_side: 8192,
+        bytes: u64::MAX,
+    };
+    let grid = |grid| cutter.slicer().forced(grid, limits).unwrap().unwrap();
+    let (one, halves) = (grid([1, 1]), grid([1, 2]));
+    assert_eq!([one.slices.len(), halves.slices.len()], [1, 2]);
     let taps = 2 * 90 + 1;
-    let both = 2 * 1000 * 2 * 1024 * taps;
     let whole = 2 * 1000 * 2000 * taps;
+    // The rows that both slices read for the sums across are blurred twice; a glass between the layers widens neither.
+    let reach = 90 + 64 + 16 + u64::from(EDGE);
+    let both = whole + 2 * 1000 * reach * taps;
     // The box grows by the blur, the offset and the spread, each rounded up, and by one for its own rounding.
     let side = 80 + 2 * (90 + 21 + 7 + 1);
-    let cast = 2 * side * side * taps;
-    assert!(both > whole);
+    let small = 2 * side * side * taps;
+    assert_eq!(one.large_blurs, [(1, whole), (2, small), (5, whole)]);
+    assert_eq!(halves.large_blurs, [(1, both), (2, small), (5, both)]);
     for (plan, usable, expected) in [
-        (&SlicePlan::whole(canvas.size), whole + cast, &[5][..]),
-        (&SlicePlan::whole(canvas.size), 2 * whole + cast, &[]),
+        (&one, whole + small, &[5][..]),
+        (&one, 2 * whole + small, &[]),
         (&halves, whole, &[1, 5]),
-        (&halves, both + cast, &[5]),
-        (&halves, cast, &[1, 5]),
-        (&halves, cast - 1, &[1, 2, 5]),
-        (&halves, 2 * both + cast, &[]),
+        (&halves, both + small, &[5]),
+        (&halves, small, &[1, 5]),
+        (&halves, small - 1, &[1, 2, 5]),
+        (&halves, 2 * both + small, &[]),
     ] {
-        assert_eq!(loads.pyramids(plan, usable), expected, "{usable}");
+        assert_eq!(plan.pyramids(usable), expected, "{usable}");
     }
 }

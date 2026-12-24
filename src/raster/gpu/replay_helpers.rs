@@ -54,18 +54,24 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
 
 /// Index just past the pop that matches the layer push at `push_idx`.
 pub(super) fn index_after_layer(dl: &DisplayList, push_idx: usize) -> DesignResult<usize> {
-    let isolated = matches!(
-        dl.commands.get(push_idx),
-        Some(PaintCmd::PushIsolatedLayer { .. })
-    );
+    // Which of the three kinds of layers a command opens or closes.
+    let kind = |cmd: &PaintCmd| match cmd {
+        PaintCmd::PushIsolatedLayer { .. } => Some((0, true)),
+        PaintCmd::PopIsolatedLayer => Some((0, false)),
+        PaintCmd::PushPassThroughLayer { .. } => Some((1, true)),
+        PaintCmd::PopPassThroughLayer => Some((1, false)),
+        PaintCmd::PushMaskGroup { .. } => Some((2, true)),
+        PaintCmd::PopMaskGroup => Some((2, false)),
+        _ => None,
+    };
+    let pushed = dl.commands.get(push_idx).and_then(kind);
     let mut depth = 0_usize;
     for (idx, cmd) in dl.commands.iter().enumerate().skip(push_idx) {
-        match cmd {
-            PaintCmd::PushIsolatedLayer { .. } if isolated => depth += 1,
-            PaintCmd::PushPassThroughLayer { .. } if !isolated => depth += 1,
-            PaintCmd::PopIsolatedLayer if isolated => depth -= 1,
-            PaintCmd::PopPassThroughLayer if !isolated => depth -= 1,
-            _ => continue,
+        match kind(cmd) {
+            Some((other, _)) if pushed.is_none_or(|(pushed, _)| pushed != other) => continue,
+            Some((_, true)) => depth += 1,
+            Some((_, false)) => depth = depth.saturating_sub(1),
+            None => continue,
         }
         if depth == 0 {
             return Ok(idx + 1);

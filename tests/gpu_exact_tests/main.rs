@@ -12,6 +12,8 @@ mod harness;
 #[cfg(feature = "gpu")]
 mod opaque_edges;
 #[cfg(feature = "gpu")]
+mod slices;
+#[cfg(feature = "gpu")]
 mod tent_reference;
 #[cfg(feature = "gpu")]
 mod tent_shadows;

@@ -65,17 +65,21 @@ enum Ground {
 
 /// The canvas in `region` of the current frame, opaque wherever the page has a colour or a frame is opaque.
 ///
-/// Frames and clips meet sample by sample, so that no colour beside a clip bleeds over its edge.
+/// Frames and clips meet sample by sample, so that no colour beside a clip bleeds over its edge. What the canvas is like is decided over `whole`, the pixels a blur reads if nothing is cropped, so that every crop is drawn alike.
 pub(super) fn canvas_behind(
     session: &mut GpuReplaySession<'_>,
     draw: &DrawState,
     layers: &LayerStack,
     dl: &DisplayList,
     region: Region,
+    whole: Region,
 ) -> DesignResult<PooledTexture> {
     let underlay = dl.underlay.as_deref();
     let ground = match underlay {
-        Some(underlay) => underlay_samples(session, underlay, region)?,
+        Some(underlay) => match flat_bytes(session, underlay, whole)? {
+            Some(bytes) => Ground::Flat(bytes),
+            None => Ground::Samples(underlay_samples(session, underlay, region)?),
+        },
         None => Ground::Flat([0; 4]),
     };
     let (root, frames) = (layers.root_frame(), session.target_stack.len());
@@ -90,7 +94,7 @@ pub(super) fn canvas_behind(
     let Ground::Samples(canvas) = canvas else {
         return Err(internal("a background blur outside of every frame"));
     };
-    let clips = cutting_clips(session, draw, dl, region)?;
+    let clips = cutting_clips(session, draw, dl, whole)?;
     let holes = CanvasHoles::of(underlay, !clips.is_empty());
     if holes == CanvasHoles::LeftOpen {
         push_diagnostic_dedup_into(session.diagnostics, thin_glass_diagnostic());
@@ -153,10 +157,7 @@ fn underlay_samples(
     session: &mut GpuReplaySession<'_>,
     underlay: &DisplayList,
     region: Region,
-) -> DesignResult<Ground> {
-    if let Some(bytes) = flat_bytes(session, underlay, region)? {
-        return Ok(Ground::Flat(bytes));
-    }
+) -> DesignResult<PooledTexture> {
     let ([px, py], [x, y]) = (session.current_frame()?.origin, region.origin());
     let page = clear_color(background_bytes(underlay.background));
     session.push_target_frame(region.size(), [px + x, py + y], page)?;
@@ -165,16 +166,16 @@ fn underlay_samples(
     replay_commands(session, underlay)?;
     session.stroke_cache = strokes;
     let (samples, _) = session.pop_target_frame()?.into_color();
-    Ok(Ground::Samples(samples))
+    Ok(samples)
 }
 
-/// The one colour that `region` of the current frame has, if solid fills and clips cover all or nothing of it.
+/// The one colour that the underlay has in `region`, counted from the current frame, if solid fills and clips cover all or nothing of it.
 fn flat_bytes(
     session: &mut GpuReplaySession<'_>,
     underlay: &DisplayList,
     region: Region,
 ) -> DesignResult<Option<[u8; 4]>> {
-    let area = region.frame_area();
+    let area = FrameArea::full(region.size());
     let mut bytes = background_bytes(underlay.background);
     for cmd in &underlay.commands {
         let (path, rule, transform, ink) = match cmd {
@@ -199,8 +200,9 @@ fn flat_bytes(
             PaintCmd::PopClip => continue,
             _ => return Ok(None),
         };
-        let canvas_ts = session.canvas_ts(*transform)?;
-        let flat = session.flatten(path_data(underlay, *path)?, *rule, &canvas_ts)?;
+        let canvas_ts = session.canvas_ts(*transform)?.cropped_at(region.origin());
+        let path = path_data(underlay, *path)?;
+        let flat = session.flatten_in(path, *rule, &canvas_ts, region.size())?;
         let misses = flat.is_empty() || FrameArea::touching(flat.cover_bbox).misses(area);
         match ink {
             Some(_) if misses => {}
@@ -214,7 +216,7 @@ fn flat_bytes(
     Ok(Some(bytes))
 }
 
-/// The open clips of the list, whichever frame they belong to, that may hide a part of `region` of the current one.
+/// The open clips of the list, whichever frame they belong to, that may hide a part of `region`, counted from the current one.
 fn cutting_clips(
     session: &mut GpuReplaySession<'_>,
     draw: &DrawState,
@@ -223,8 +225,8 @@ fn cutting_clips(
 ) -> DesignResult<Vec<ClipSource>> {
     let mut cutting = Vec::new();
     for &clip in draw.open_clips() {
-        let flat = clip.flatten(session, dl)?;
-        let area = region.frame_area();
+        let flat = clip.flatten_over(session, dl, region.origin(), region.size())?;
+        let area = FrameArea::full(region.size());
         let cuts = if clip.inverted {
             !FrameArea::touching(flat.cover_bbox).misses(area)
         } else {

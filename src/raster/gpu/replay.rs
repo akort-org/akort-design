@@ -3,17 +3,19 @@
 use super::device::{GpuContext, PoolTextureFormat, PooledTexture, TexturePool, VRAM_LIMIT};
 use super::final_resolve::resolve_root;
 use super::images::GpuImageCache;
-use super::layer_bounds::LayerBounds;
 use super::pipelines::GpuPipelines;
 use super::readback::{readback_texture_rgba_async, wait_for_submitted_work_async};
 use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
+use super::replay_effects::Region;
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
-use super::replay_state::{GpuCost, GpuReplayInputs, GpuReplaySession, clear_color, internal};
+use super::replay_state::{
+    FrameArea, GpuCost, GpuReplayInputs, GpuReplaySession, clear_color, internal,
+};
 use super::replay_supersample::{
     ReplayAttempt, SlicePlanner, Step, SupersamplePlan, limit_reason, out_of_memory_reason,
-    step_diagnostic,
+    sliced_pyramids, step_diagnostic,
 };
-use super::slices::{Canvas, Slice, SlicePlan};
+use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan};
 use super::{GpuWorkTracker, LargeBlurs};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
@@ -56,29 +58,43 @@ struct ListReplay<'s, 'a, 'd> {
     draw: DrawState,
     layers: LayerStack,
     dl: &'d DisplayList,
-    derived_bounds: LayerBounds,
+    frames: Frames,
+    needs: Needs,
     open_subtrees: Vec<usize>,
     /// Commands whose large blurs are approximated, in order, while all others run exactly; `None` leaves the choice as it is.
     pyramids: Option<&'d [usize]>,
 }
 
-/// Replays the whole list on top of what the current frame holds.
+/// Replays the whole list on top of what the current frame holds, all of which is needed.
 pub(super) fn replay_commands(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
 ) -> DesignResult<()> {
-    replay_list(session, dl, None)
+    let frame = session.current_frame()?;
+    let (origin, size) = (frame.origin.map(i64::from), frame.size.map(i64::from));
+    let on_canvas = |v: i64| v.clamp(0, u32::MAX.into()) as u32;
+    let core = FrameArea {
+        min: origin.map(on_canvas),
+        max: [0, 1].map(|axis: usize| on_canvas(origin[axis] + size[axis])),
+    };
+    replay_list(session, dl, core, None)
 }
 
 fn replay_list(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
+    core: FrameArea,
     pyramids: Option<&[usize]>,
 ) -> DesignResult<()> {
-    let (viewport_ts, eff_scale) = (session.viewport_ts, session.eff_scale);
-    let size = session.target_size;
+    let canvas = Canvas {
+        viewport_ts: session.viewport_ts,
+        eff_scale: session.eff_scale,
+        size: session.target_size,
+    };
+    let frames = Frames::derive(dl, &canvas, session.budget)?;
     let mut replay = ListReplay {
-        derived_bounds: LayerBounds::derive(dl, viewport_ts, eff_scale, size, session.budget)?,
+        needs: Needs::of(&frames, core, session.budget)?,
+        frames,
         layers: LayerStack::above(session.target_stack.len()),
         session,
         draw: DrawState::default(),
@@ -94,7 +110,19 @@ fn replay_list(
                 Err(_) => LargeBlurs::Exact,
             };
         }
-        idx = replay.dispatch(idx, cmd)?;
+        let need = replay.needs.at(idx);
+        idx = match need {
+            Some(Need::Skip) => index_after_layer(dl, idx)?,
+            _ => {
+                replay.before(need)?;
+                let next = replay.dispatch(idx, cmd, need)?;
+                // A layer that was not opened leaves the frame as it was.
+                if next == idx + 1 {
+                    replay.after(need)?;
+                }
+                next
+            }
+        };
     }
     if !replay.open_subtrees.is_empty() {
         return Err(malformed(idx, "subtree left open at the end of the list"));
@@ -103,9 +131,44 @@ fn replay_list(
 }
 
 impl ListReplay<'_, '_, '_> {
+    /// Tells the frame that a command draws into what of it is still needed.
+    fn before(&mut self, need: Option<Need>) -> DesignResult<()> {
+        match need {
+            Some(Need::BackgroundBlur(area)) => self.narrow(0, area),
+            Some(Need::Below(area)) => self.narrow(1, area),
+            Some(Need::Skip | Need::Layer(_) | Need::MaskContent(_)) | None => Ok(()),
+        }
+    }
+
+    /// Tells a frame that a command has opened what of it is needed.
+    fn after(&mut self, need: Option<Need>) -> DesignResult<()> {
+        match need {
+            Some(Need::Layer(area) | Need::MaskContent(area)) => self.narrow(0, area),
+            Some(Need::Skip | Need::BackgroundBlur(_) | Need::Below(_)) | None => Ok(()),
+        }
+    }
+
+    /// Leaves only `area` of the canvas to draw in the open frame that lies so far `below` the current one.
+    ///
+    /// The single pixel of a hidden layer stays, for the sake of its diagnostics.
+    fn narrow(&mut self, below: usize, area: FrameArea) -> DesignResult<()> {
+        let frames = &mut self.session.target_stack;
+        let index = frames.len().checked_sub(1 + below);
+        let frame = index.and_then(|index| frames.get_mut(index));
+        let frame = frame.ok_or_else(|| internal("a layer closes without a frame below it"))?;
+        if !area.is_empty() {
+            frame.needed = frame.own(area);
+        }
+        Ok(())
+    }
+
     /// Runs one command and returns the index of the next one.
-    fn dispatch(&mut self, idx: usize, cmd: &PaintCmd) -> DesignResult<usize> {
+    fn dispatch(&mut self, idx: usize, cmd: &PaintCmd, need: Option<Need>) -> DesignResult<usize> {
         let dl = self.dl;
+        let needed = match need {
+            Some(Need::Layer(area)) => Some(area),
+            _ => None,
+        };
         let (session, draw, layers) = (&mut *self.session, &mut self.draw, &mut self.layers);
         match cmd {
             PaintCmd::BeginSubtree { end_index, .. } => {
@@ -185,10 +248,10 @@ impl ListReplay<'_, '_, '_> {
                     blend_mode: *blend_mode,
                     layer_blur_radius: *layer_blur_radius,
                     bg_blurs,
-                    bounds_hint: bounds_hint.or_else(|| self.derived_bounds.get(idx)),
+                    bounds_hint: bounds_hint.or_else(|| self.frames.bounds.get(idx)),
                     // Like the CPU, which has no derived bounds and so reports what such layers lack.
                     skip_off_canvas: bounds_hint.is_some(),
-                    reach: self.derived_bounds.reach(idx),
+                    needed,
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
@@ -208,7 +271,7 @@ impl ListReplay<'_, '_, '_> {
                     layer_blur_radius: *layer_blur_radius,
                     max_bg_blur_radius: *max_bg_blur_radius,
                     roi_scene_bounds: *roi_scene_bounds,
-                    reach: self.derived_bounds.reach(idx),
+                    needed,
                 };
                 if !replay_effects::push_passthrough_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
@@ -224,7 +287,7 @@ impl ListReplay<'_, '_, '_> {
                 let group = MaskGroup {
                     kind: *kind,
                     vector_mask: *vector_mask,
-                    reach: self.derived_bounds.reach(idx),
+                    needed,
                 };
                 replay_effects::push_mask_group(session, draw, layers, dl, group)?;
             }
@@ -398,7 +461,9 @@ fn replay_slice(
     let background = clear_color(background_bytes(target.background));
     let origin = slice.origin.map(u32::cast_signed);
     session.push_target_frame(plan.root, origin, background)?;
-    replay_list(&mut session, dl, pyramids)?;
+    let root = session.current_frame_mut()?;
+    root.whole = Region::full(canvas.size).seen_from(slice.origin.map(i64::from));
+    replay_list(&mut session, dl, slice.core, pyramids)?;
     let root = session.pop_target_frame()?;
     let size = plan.root.map(|side| side / factor);
     let resolved = resolve_root(&mut session, root, size, target.rounding)?;
@@ -484,7 +549,11 @@ pub async fn render_display_list_to_texture_async(
         ctx.limits.max_texture_dimension_2d,
         ctx.vram_budget().limit_bytes(),
     );
-    let mut planner = SlicePlanner::new(dl, &target, resources.budget, longest, cap);
+    if let Some(forced) = ctx.forced_slices {
+        push_diagnostic_dedup_into(diagnostics, forced.diagnostic());
+    }
+    let mut planner =
+        SlicePlanner::new(dl, &target, resources.budget, longest, cap).forced(ctx.forced_slices);
     let single = SlicePlan::whole(target.target_size);
     let (mut attempt, mut plan) = match planner.first()? {
         SupersamplePlan::Inactive => (ReplayAttempt::Single, single.clone()),
@@ -497,7 +566,7 @@ pub async fn render_display_list_to_texture_async(
     };
     let (kept, mut steps) = (diagnostics.len(), Vec::new());
     loop {
-        let pyramids = planner.pyramids(attempt, &plan)?;
+        let pyramids = sliced_pyramids(attempt, &plan);
         let frame = Frame {
             target,
             attempt,

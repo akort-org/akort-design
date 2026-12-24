@@ -2,10 +2,9 @@
 
 use kurbo::Point;
 
-use super::super::EXACT_BLUR_SIGMA;
 use super::super::flatten::CanvasTransform;
 use super::super::replay::GpuReplayTarget;
-use super::super::replay_effects::blur_reach;
+use super::super::replay_effects::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
 use super::super::replay_state::FrameArea;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{
@@ -13,6 +12,7 @@ use crate::raster::display_list::{
 };
 use crate::raster::effects::{CanvasScale, RoundRectCaster, clamp_effect_sigma, tent_shadow};
 use crate::raster::exact::tent::TentKind;
+use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::transform2d_to_skia;
 
 /// The canvas that one attempt draws the whole frame on: its size in texels and how the scene lies on it.
@@ -21,6 +21,18 @@ pub(in crate::raster::gpu) struct Canvas {
     pub(in crate::raster::gpu) viewport_ts: Transform2D,
     pub(in crate::raster::gpu) eff_scale: f32,
     pub(in crate::raster::gpu) size: [u32; 2],
+}
+
+/// Texels by which the edges of regions and masks are rounded outwards.
+const EDGE_SLACK: u32 = 2;
+
+/// How far an effect sees and what that takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Blur {
+    /// Texels around those it shows from which it computes them.
+    pub(super) reach: u32,
+    /// Texels that one pass reads for each one it writes, if the blur is large enough for a pyramid.
+    pub(super) large_taps: Option<u64>,
 }
 
 impl Canvas {
@@ -85,12 +97,12 @@ impl Canvas {
         (!matches!(tent, Ok(Ok(_)))).then_some(radius)
     }
 
-    /// The blur radius and the box of a shadow command without a closed form.
+    /// The box of a shadow command without a closed form, and its blur.
     pub(super) fn raster_shadow(
         &self,
         dl: &DisplayList,
         cmd: &PaintCmd,
-    ) -> Option<(f32, FrameArea)> {
+    ) -> Option<(FrameArea, Blur)> {
         let radius = self.raster_shadow_radius(cmd)?;
         let (PaintCmd::DropShadow {
             source,
@@ -107,26 +119,52 @@ impl Canvas {
         else {
             return None;
         };
-        let reach = blur_reach(clamp_effect_sigma(radius, self.eff_scale));
-        let around = reach.saturating_add(self.shadow_shift(*offset, *spread));
-        Some((radius, grown(source_box(dl, self, source), around)))
+        let kernel = self.kernel(radius);
+        let around =
+            blur_reach(self.sigma(radius)).saturating_add(self.shadow_shift(*offset, *spread));
+        let blur = Blur {
+            reach: kernel.reach.saturating_add(self.length(*spread)),
+            ..kernel
+        };
+        Some((grown(source_box(dl, self, source), around), blur))
     }
 
     /// Texels by which offset and spread may move the edge of a shadow.
-    pub(super) fn shadow_shift(&self, offset: [f32; 2], spread: f32) -> u32 {
+    fn shadow_shift(&self, offset: [f32; 2], spread: f32) -> u32 {
         let moved = self.length(offset[0]).max(self.length(offset[1]));
         moved.saturating_add(self.length(spread))
     }
 
     /// Whole texels of a scene length in either direction, and one for effects that round it themselves.
-    pub(super) fn length(&self, v: f32) -> u32 {
+    fn length(&self, v: f32) -> u32 {
         ((f64::from(v) * f64::from(self.eff_scale)).abs().ceil() + 1.0) as u32
     }
 
-    /// Texels that one pass of a blur reads for each one it writes, if the blur is large enough for a pyramid.
-    pub(super) fn large_blur(&self, radius: f32) -> Option<u64> {
-        let sigma = clamp_effect_sigma(radius, self.eff_scale);
-        (sigma > EXACT_BLUR_SIGMA).then(|| 2 * u64::from(blur_reach(sigma)) + 1)
+    fn sigma(&self, radius: f32) -> f32 {
+        clamp_effect_sigma(radius, self.eff_scale)
+    }
+
+    fn kernel(&self, radius: f32) -> Blur {
+        let sigma = self.sigma(radius);
+        let taps = 2 * u64::from(blur_reach(sigma)) + 1;
+        Blur {
+            reach: blur_support(sigma) + EDGE_SLACK,
+            large_taps: is_large_blur(sigma).then_some(taps),
+        }
+    }
+
+    /// The blur of a layer, unless it changes nothing.
+    pub(super) fn blur(&self, radius: f32) -> Option<Blur> {
+        (self.sigma(radius) > MIN_SIGMA).then(|| self.kernel(radius))
+    }
+
+    /// A background blur, which first fills the holes in its backdrop.
+    pub(super) fn backdrop_blur(&self, radius: f32) -> Blur {
+        let kernel = self.kernel(radius);
+        Blur {
+            reach: kernel.reach + blur_support(self.sigma(BACKDROP_FILL_RADIUS)),
+            ..kernel
+        }
     }
 
     /// Texels of the canvas that a box in the space of `transform` touches, with one more for rounding and `pad` more on all sides; all of them when that is unknown.
@@ -143,7 +181,10 @@ impl Canvas {
         if !corners.iter().all(|corner| corner.is_finite()) {
             return whole;
         }
-        let corners = [corners.map(|corner| corner.x), corners.map(|corner| corner.y)];
+        let corners = [
+            corners.map(|corner| corner.x),
+            corners.map(|corner| corner.y),
+        ];
         let pad = f64::from(pad) + 1.0;
         let least = corners.map(|axis| axis.into_iter().fold(f64::INFINITY, f64::min));
         let most = corners.map(|axis| axis.into_iter().fold(f64::NEG_INFINITY, f64::max));
@@ -166,7 +207,7 @@ pub(super) fn overlap(a: FrameArea, b: FrameArea) -> FrameArea {
 }
 
 /// The smallest box around both.
-fn hull(a: FrameArea, b: FrameArea) -> FrameArea {
+pub(super) fn hull(a: FrameArea, b: FrameArea) -> FrameArea {
     FrameArea {
         min: [0, 1].map(|axis: usize| a.min[axis].min(b.min[axis])),
         max: [0, 1].map(|axis: usize| a.max[axis].max(b.max[axis])),

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
 use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
-use super::super::slices::{FrameLoads, SliceLimits, plan_slices, safe_padding};
+use super::super::slices::{SliceLimits, Slicer};
 use super::*;
 use crate::ir::{
     BlendMode, BooleanOp, FigmaRounding, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
@@ -467,21 +467,32 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
         }
     });
     let canvas = Canvas::of(&target, 2);
-    let loads = FrameLoads::derive(&dl, &canvas, &rig.budget.clone()).unwrap();
-    let limits = SliceLimits {
-        max_texture_side: 1200,
-        padding: safe_padding(&dl, &canvas),
-        bytes: u64::MAX,
+    let (budget, limits) = (
+        RequestMemoryBudget::new(MIB),
+        SliceLimits {
+            max_texture_side: 1200,
+            bytes: u64::MAX,
+        },
+    );
+    let frames = Frames::derive(&dl, &canvas, &budget).unwrap();
+    let slicer = Slicer {
+        frames: &frames,
+        budget: &budget,
     };
-    let sliced = plan_slices(canvas.size, limits, &loads).unwrap();
+    let sliced = slicer.first(limits).unwrap().unwrap();
     assert_eq!(sliced.slices.len(), 2);
+    // The layer reaches beyond the cut, but nothing in the root does.
+    assert_eq!(sliced.root, [600, 1024]);
     let whole = SlicePlan::whole(canvas.size);
-    let slice_cost = 2 * 600 * u64::from(sliced.root[1]) * (2 * 90 + 1);
+    let [(_, all)] = sliced.large_blurs[..] else {
+        panic!("{:?}", sliced.large_blurs);
+    };
+    let slice_cost = all / 2;
     // Exact large blurs may take three quarters of the cap.
     let enough_for_one = GpuWorkTracker::with_caps(1000, slice_cost * 5 / 3);
     let mut draw = |attempt: ReplayAttempt, plan: &SlicePlan, work: GpuWorkTracker| {
         let pyramids = (attempt == DoubleExact && plan.slices.len() > 1)
-            .then(|| loads.pyramids(plan, work.usable_for_large_blurs()));
+            .then(|| plan.pyramids(work.usable_for_large_blurs()));
         let frame = Frame {
             target,
             attempt,
@@ -521,8 +532,14 @@ fn replay_skips_past_the_pop_that_matches_the_layer() {
         PaintCmd::PopPassThroughLayer,
         PaintCmd::PopIsolatedLayer,
         pass_through(),
+        mask(MaskKind::Alpha, None),
+        mask(MaskKind::Alpha, None),
+        PaintCmd::BeginMaskContent,
+        PaintCmd::PopMaskGroup,
+        PaintCmd::BeginMaskContent,
+        PaintCmd::PopMaskGroup,
     ]);
-    for (push, next) in [(0, 6), (1, 5), (2, 4)] {
+    for (push, next) in [(0, 6), (1, 5), (2, 4), (7, 13), (8, 11)] {
         assert_eq!(index_after_layer(&dl, push).unwrap(), next);
     }
     assert!(matches!(

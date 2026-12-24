@@ -97,8 +97,8 @@ fn the_plan_cuts_what_exceeds_a_texture_and_refuses_what_no_slices_help() {
         assert_eq!(plan(size, u64::MAX), whole(size));
     }
     for (size, root) in [
-        ([4097, 1], [4608, 2]),
-        ([1, 4097], [2, 4608]),
+        ([4097, 1], [4098, 2]),
+        ([1, 4097], [2, 4098]),
         ([8192, 1], [8192, 2]),
     ] {
         let SupersamplePlan::Active(slices) = plan(size, u64::MAX) else {

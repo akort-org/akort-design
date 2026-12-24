@@ -17,15 +17,33 @@ use crate::ir::CapabilityDiagnostic;
 use crate::raster::push_diagnostic_dedup_into;
 
 /// Blurs at or below this sigma change nothing, as on the CPU.
-pub(super) const MIN_SIGMA: f32 = 0.05;
+pub(in crate::raster::gpu) const MIN_SIGMA: f32 = 0.05;
 /// Reach at which the CPU truncates every Gaussian kernel.
 const MAX_KERNEL_RADIUS: u32 = 256;
-const MAX_PYRAMID_LEVELS: f32 = 4.0;
+const MAX_PYRAMID_LEVELS: u32 = 4;
+/// Pixels between the corners of two textures from which every pyramid of the same picture takes the same samples.
+pub(super) const PYRAMID_STEP: u32 = 1 << MAX_PYRAMID_LEVELS;
+/// Pixels by which the filters of the deepest pyramid read beyond its kernel, and those that moving a corner to its step may cost.
+const PYRAMID_SLACK: u32 = 64 + PYRAMID_STEP;
 
 /// Kernel reach in pixels, rounded in f64 like the CPU's paddings and its pass-through kernel.
 pub(in crate::raster::gpu) fn blur_reach(sigma: f32) -> u32 {
     let reach = (f64::from(sigma) * 3.0).ceil();
     reach.clamp(0.0, f64::from(MAX_KERNEL_RADIUS)) as u32
+}
+
+pub(in crate::raster::gpu) fn is_large_blur(sigma: f32) -> bool {
+    sigma > EXACT_BLUR_SIGMA
+}
+
+/// Pixels around one that it may depend on, whether the blur is exact or a pyramid.
+pub(in crate::raster::gpu) fn blur_support(sigma: f32) -> u32 {
+    let slack = if is_large_blur(sigma) {
+        PYRAMID_SLACK
+    } else {
+        0
+    };
+    blur_reach(sigma) + slack
 }
 
 /// The CPU's normalized kernel from its center outwards, summed in the CPU's order.
@@ -89,15 +107,17 @@ pub fn run_exact_or_pyramid_blur(
     source: PooledTexture,
     sigma: f32,
 ) -> DesignResult<PooledTexture> {
-    blur_around(session, source, sigma, None)
+    let seen = FrameArea::full(size_of_texture(&source));
+    blur_seen(session, source, sigma, seen, None)
 }
 
-/// [`run_exact_or_pyramid_blur`] whose pixels in `unseen` may have any value, which saves most of an exact blur.
-pub(super) fn blur_around(
+/// [`run_exact_or_pyramid_blur`] whose pixels outside of `seen` and in `hidden` may have any value, which saves most of an exact blur.
+pub(super) fn blur_seen(
     session: &mut GpuReplaySession<'_>,
     source: PooledTexture,
     sigma: f32,
-    unseen: Option<FrameArea>,
+    seen: FrameArea,
+    hidden: Option<FrameArea>,
 ) -> DesignResult<PooledTexture> {
     if !sigma.is_finite() || sigma <= MIN_SIGMA {
         return Ok(source);
@@ -120,7 +140,7 @@ pub(super) fn blur_around(
     let radius = (sigma * 3.0).ceil().min(MAX_KERNEL_RADIUS as f32) as u32;
     let work = &session.work;
     let left = (work.usable_for_large_blurs()).saturating_sub(work.texel_ops());
-    let areas = exact_blur_areas(size, radius, unseen);
+    let areas = exact_blur_areas(size, radius, seen, hidden);
     let [horizontal, vertical] = areas
         .each_ref()
         .map(|areas| pass_texels(areas, 2 * radius + 1));
@@ -131,12 +151,12 @@ pub(super) fn blur_around(
         LargeBlurs::Exact => true,
         LargeBlurs::Pyramid => false,
     };
-    if sigma <= EXACT_BLUR_SIGMA || affordable {
+    if !is_large_blur(sigma) || affordable {
         return exact_blur(session, exact, source, sigma, radius, &areas);
     }
 
     let levels = (sigma / EXACT_BLUR_SIGMA).log2().ceil();
-    let levels = levels.clamp(1.0, MAX_PYRAMID_LEVELS) as u32;
+    let levels = levels.clamp(1.0, MAX_PYRAMID_LEVELS as f32) as u32;
     let [width, height] = size;
     let reason = if forced {
         "would use up the GPU work cap of the 2x frame"
@@ -160,7 +180,8 @@ pub(super) fn blur_around(
     }
     let shrink = 1_u32 << levels;
     let (sigma, radius) = (sigma / shrink as f32, radius.div_ceil(shrink));
-    let areas = exact_blur_areas(size_of_texture(&texture), radius, None);
+    let small = size_of_texture(&texture);
+    let areas = exact_blur_areas(small, radius, FrameArea::full(small), None);
     texture = exact_blur(session, exact, texture, sigma, radius, &areas)?;
     for size in sizes.into_iter().rev().skip(1) {
         texture = resample(session, up, BLUR_MODE_UPSAMPLE, texture, size)?;
@@ -168,19 +189,30 @@ pub(super) fn blur_around(
     Ok(texture)
 }
 
-/// Pixels that the horizontal and the vertical pass must compute for a result that is right outside `unseen`.
-fn exact_blur_areas(size: [u32; 2], radius: u32, unseen: Option<FrameArea>) -> [Vec<FrameArea>; 2] {
-    let full = FrameArea::full(size);
-    let around = |hole: Option<FrameArea>| match hole.filter(|hole| !hole.is_empty()) {
-        Some(hole) => full.around(hole),
-        None => vec![full],
+/// Pixels that the horizontal and the vertical pass must compute for a result that is right in `seen`, except in `hidden`.
+fn exact_blur_areas(
+    size: [u32; 2],
+    radius: u32,
+    seen: FrameArea,
+    hidden: Option<FrameArea>,
+) -> [Vec<FrameArea>; 2] {
+    let without = |area: FrameArea, hole: Option<FrameArea>| {
+        let hole = hole.map(|hole| hole.intersect(area));
+        match hole.filter(|hole| !hole.is_empty()) {
+            Some(hole) => area.around(hole),
+            None => vec![area],
+        }
     };
     // A seen pixel reads `radius` rows above and below itself.
-    let unread = unseen.map(|FrameArea { min, max }| FrameArea {
+    let read = FrameArea {
+        min: [seen.min[0], seen.min[1].saturating_sub(radius)],
+        max: [seen.max[0], seen.max[1].saturating_add(radius).min(size[1])],
+    };
+    let unread = hidden.map(|FrameArea { min, max }| FrameArea {
         min: [min[0], min[1].saturating_add(radius)],
         max: [max[0], max[1].saturating_sub(radius)],
     });
-    [around(unread), around(unseen)]
+    [without(read, unread), without(seen, hidden)]
 }
 
 fn exact_blur(
@@ -302,13 +334,33 @@ mod tests {
         };
         let texels = |areas: &[FrameArea]| pass_texels(areas, 1);
         let size = [100, 200];
-        let [across, down] = exact_blur_areas(size, 30, Some(area([10, 20, 90, 180])));
+        let (full, hidden) = (FrameArea::full(size), Some(area([10, 20, 90, 180])));
+        let [across, down] = exact_blur_areas(size, 30, full, hidden);
         assert_eq!(texels(&down), 100 * 200 - 80 * 160);
         assert_eq!(texels(&across), 100 * 200 - 80 * 100);
         // No row is far enough inside to go unread.
-        let [across, down] = exact_blur_areas(size, 80, Some(area([10, 20, 90, 180])));
+        let [across, down] = exact_blur_areas(size, 80, full, hidden);
         assert_eq!(across, [area([0, 0, 100, 200])]);
         assert_eq!(texels(&down), 100 * 200 - 80 * 160);
-        assert_eq!(exact_blur_areas(size, 3, None), [across.clone(), across]);
+        assert_eq!(
+            exact_blur_areas(size, 3, full, None),
+            [across.clone(), across]
+        );
+    }
+
+    #[test]
+    fn a_blur_computes_only_the_rows_that_its_seen_pixels_read() {
+        let area = |[x0, y0, x1, y1]: [u32; 4]| FrameArea {
+            min: [x0, y0],
+            max: [x1, y1],
+        };
+        let (size, seen) = ([100, 200], area([10, 20, 90, 60]));
+        let expected = [vec![area([10, 0, 90, 90])], vec![seen]];
+        assert_eq!(exact_blur_areas(size, 30, seen, None), expected);
+        // What is hidden of the seen pixels is left out as well, and what else is hidden costs nothing anyway.
+        let hidden = Some(area([0, 30, 50, 200]));
+        let [across, down] = exact_blur_areas(size, 5, seen, hidden);
+        assert_eq!(pass_texels(&down, 1), 80 * 40 - 40 * 30);
+        assert_eq!(pass_texels(&across, 1), 80 * 50 - 40 * 30);
     }
 }

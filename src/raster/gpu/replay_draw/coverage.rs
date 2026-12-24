@@ -14,7 +14,7 @@ use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule, PathVerb,
 };
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture};
-use crate::raster::gpu::flatten::{CanvasTransform, FlattenedPath, flatten_path};
+use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::pack::{
     COMPOSITE_MODE_BOOLEAN_COMBINE, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform,
 };
@@ -23,45 +23,67 @@ use crate::raster::gpu::replay_state::{
     FrameArea, GpuCost, GpuReplaySession, UploadKind, fan_cost, internal, largest_filled_core,
 };
 
+/// The part of a Boolean that was drawn last.
 #[derive(Debug)]
 pub(super) struct CachedBoolean {
-    /// Boolean id, frame origin and frame size, which together fix the coverage.
-    key: (BooleanId, [i32; 2], [u32; 2]),
+    /// Boolean id, frame origin and what the frame would be without cropping, which together fix the coverage.
+    key: (BooleanId, [i32; 2], PixelRect),
+    /// Where the coverage is known.
+    area: PixelRect,
+    /// `None` when nothing is covered there.
     coverage: Option<Coverage>,
 }
 
-/// 1x `R8Unorm` coverage of the frame pixels in `area`; zero outside `bounds`, which `area` contains.
+/// 1x `R8Unorm` coverage of the frame pixels in `area`; zero outside `bounds`.
 #[derive(Debug)]
 pub(super) struct Coverage {
     mask: PooledTexture,
-    area: PixelRect,
+    pub(super) area: PixelRect,
     pub(super) bounds: PixelRect,
 }
 
-/// Unclipped coverage of a Boolean in the current frame, or `None` without any; charges what it encodes.
+/// Pixels that a Boolean can cover, as far as the frame would reach without cropping; `None` without any.
+pub(super) fn boolean_extent(
+    session: &GpuReplaySession<'_>,
+    dl: &DisplayList,
+    id: BooleanId,
+) -> DesignResult<Option<PixelRect>> {
+    let limit = PixelRect::of(session.current_frame()?.whole);
+    let bounds = boolean_bounds(session, dl, boolean_expr(dl, id)?, 0)?;
+    let bounds = bounds.map(|bounds| bounds.intersect(limit));
+    Ok(bounds.filter(|bounds| !bounds.is_empty()))
+}
+
+/// Unclipped coverage of a Boolean, right at least in `wanted`, or `None` without any there; charges what it encodes.
 pub(super) fn boolean_coverage<'d>(
     session: &mut GpuReplaySession<'_>,
     draw: &'d mut DrawState,
     dl: &DisplayList,
     id: BooleanId,
+    wanted: PixelRect,
 ) -> DesignResult<Option<&'d Coverage>> {
     let frame = session.current_frame()?;
-    let key = (id, frame.origin, frame.size);
-    if draw.boolean.as_ref().is_none_or(|cached| cached.key != key) {
+    let limit = PixelRect::of(frame.whole);
+    let key = (id, frame.origin, limit);
+    let Some(bounds) = boolean_extent(session, dl, id)? else {
+        return Ok(None);
+    };
+    let wanted = bounds.intersect(wanted);
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let known = |cached: &CachedBoolean| cached.key == key && cached.area.contains(wanted);
+    if !draw.boolean.as_ref().is_some_and(known) {
         // Dropped before evaluating, so that its texture can be reused.
         draw.boolean = None;
-        let expr = boolean_expr(dl, id)?;
-        let limit = PixelRect::of_frame(key.2);
-        let bounds = boolean_bounds(session, dl, expr, 0)?.map(|bounds| bounds.intersect(limit));
-        let coverage = match bounds {
-            Some(bounds) if !bounds.is_empty() => {
-                let area = bounds.snapped_within(limit);
-                let mask = eval_boolean(session, dl, expr, area)?.flatten();
-                mask.map(|mask| Coverage { mask, area, bounds })
-            }
-            _ => None,
-        };
-        draw.boolean = Some(CachedBoolean { key, coverage });
+        let area = wanted.snapped_within(limit);
+        let mask = eval_boolean(session, dl, boolean_expr(dl, id)?, area)?.flatten();
+        let coverage = mask.map(|mask| Coverage { mask, area, bounds });
+        draw.boolean = Some(CachedBoolean {
+            key,
+            area,
+            coverage,
+        });
     }
     let cached = draw.boolean.as_ref();
     Ok(cached.and_then(|cached| cached.coverage.as_ref()))
@@ -155,20 +177,6 @@ pub(super) fn canvas_path_bounds(path: &PathData, canvas_ts: &CanvasTransform) -
     Some(canvas_ts.in_frame([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]))
 }
 
-/// `path` as a fan over a mask of `size`, whose own frame `mask_ts` knows.
-fn flatten_in_mask(
-    session: &mut GpuReplaySession<'_>,
-    path: &PathData,
-    fill_rule: PathFillRule,
-    mask_ts: &CanvasTransform,
-    size: [u32; 2],
-) -> DesignResult<FlattenedPath> {
-    session.with_reclaim(|s| {
-        let tracker = &mut s.flatten_tracker;
-        flatten_path(path, fill_rule, mask_ts, size, s.budget, tracker)
-    })
-}
-
 /// Pixels of a mask of `size` that [`rasterize_path`] fills with 255; encodes nothing.
 pub(super) fn opaque_core(
     session: &mut GpuReplaySession<'_>,
@@ -182,7 +190,7 @@ pub(super) fn opaque_core(
     if contours.count() != 1 {
         return Ok(None);
     }
-    let flat = flatten_in_mask(session, path, fill_rule, mask_ts, size)?;
+    let flat = session.flatten_in(path, fill_rule, mask_ts, size)?;
     Ok(largest_filled_core(
         &flat,
         FrameArea::touching(flat.cover_bbox),
@@ -197,7 +205,7 @@ pub(super) fn rasterize_path(
     mask_ts: &CanvasTransform,
     size: [u32; 2],
 ) -> DesignResult<Option<PooledTexture>> {
-    let flat = flatten_in_mask(session, path, fill_rule, mask_ts, size)?;
+    let flat = session.flatten_in(path, fill_rule, mask_ts, size)?;
     let area = PixelRect::touching(flat.cover_bbox);
     if area.is_empty() {
         return Ok(None);
@@ -410,9 +418,8 @@ pub(super) fn stroke_radii(
     }
 }
 
-/// `bounds` grown by `pad`, cut one empty pixel outside the frame so that its edges erode too; the CPU drops that border for oversized buffers.
-pub(super) fn stroke_area(bounds: PixelRect, pad: u32, frame: [u32; 2]) -> PixelRect {
-    let frame = PixelRect::of_frame(frame);
+/// `bounds` grown by `pad`, cut one empty pixel outside the uncropped frame so that its edges erode too; the CPU drops that border for oversized buffers.
+pub(super) fn stroke_area(bounds: PixelRect, pad: u32, frame: PixelRect) -> PixelRect {
     let grown = bounds.grown(pad);
     let (full, cut) = (grown.size(), grown.intersect(frame).size());
     let fits = full.map(|side| side <= MAX_RENDER_EDGE);
@@ -420,21 +427,29 @@ pub(super) fn stroke_area(bounds: PixelRect, pad: u32, frame: [u32; 2]) -> Pixel
     let oversized = u64::from(width) * u64::from(height) > MAX_RENDER_PIXELS;
     let border = fits.map(|fits| i32::from(fits && !oversized));
     let limit = PixelRect {
-        min: border.map(|border| -border),
+        min: [0, 1].map(|axis: usize| frame.min[axis] - border[axis]),
         max: [0, 1].map(|axis: usize| frame.max[axis] + border[axis]),
     };
     grown.intersect(limit)
 }
 
-/// The dilated shape minus the eroded one.
+/// The dilated shape minus the eroded one, right at least in `wanted`; `None` when the shape is not near.
 pub(super) fn stroke_coverage(
     session: &mut GpuReplaySession<'_>,
-    filled: &Coverage,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    id: BooleanId,
     stroke: BooleanStroke,
-) -> DesignResult<Coverage> {
-    let frame = session.current_frame()?.size;
-    let [outer, inner] = stroke_radii(stroke, session.eff_scale, frame);
-    let area = stroke_area(filled.bounds, outer.max(inner) + 1, frame);
+    wanted: PixelRect,
+) -> DesignResult<Option<Coverage>> {
+    let frame = PixelRect::of(session.current_frame()?.whole);
+    let [outer, inner] = stroke_radii(stroke, session.eff_scale, frame.size());
+    let pad = outer.max(inner) + 1;
+    let read = wanted.grown(pad);
+    let Some(filled) = boolean_coverage(session, draw, dl, id, read)? else {
+        return Ok(None);
+    };
+    let area = stroke_area(filled.bounds, pad, frame).intersect(read);
     let size = area.size();
     let base = copy_coverage(session, filled, area, [0; 2], true)?
         .ok_or_else(|| internal("a Boolean stroke lost the shape it surrounds"))?;
@@ -447,14 +462,14 @@ pub(super) fn stroke_coverage(
         eroded.as_ref().unwrap_or(&base),
         size,
     )?;
-    Ok(Coverage {
+    Ok(Some(Coverage {
         mask,
         area,
         bounds: area,
-    })
+    }))
 }
 
-/// Copies `coverage`, moved by `offset`, into a new mask over `target`, whose other texels are zero only after `clear`; `None` when nothing lands there.
+/// Copies `coverage`, which must know what lands in `target`, moved by `offset`, into a new mask over `target`, whose other texels are zero only after `clear`; `None` when nothing lands there.
 pub(super) fn copy_coverage(
     session: &mut GpuReplaySession<'_>,
     coverage: &Coverage,
@@ -462,7 +477,8 @@ pub(super) fn copy_coverage(
     offset: [i32; 2],
     clear: bool,
 ) -> DesignResult<Option<PooledTexture>> {
-    let copied = coverage.bounds.shifted(offset).intersect(target);
+    let known = coverage.bounds.intersect(coverage.area);
+    let copied = known.shifted(offset).intersect(target);
     if copied.is_empty() {
         return Ok(None);
     }

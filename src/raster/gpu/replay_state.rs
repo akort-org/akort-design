@@ -22,6 +22,7 @@ use super::images::{GpuImage, GpuImageCache};
 use super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT, CompositeUniform};
 use super::pipelines::{GpuPipelines, MSAA_SAMPLES};
 use super::readback::ensure_healthy;
+use super::replay_effects::Region;
 pub use super::replay_upload::{UPLOAD_CHUNK_BYTES, UploadKind, UploadSlice};
 use super::replay_upload::{UploadArenas, new_encoder};
 use crate::error::{DesignError, DesignResult};
@@ -100,9 +101,27 @@ pub struct TargetFrame {
     pub origin: [i32; 2],
     pub clip_stack: Vec<ActiveClip>,
     pub marks: DepthMarks,
+    /// What it would hold if nothing cropped it, in its own pixels; effects end there and not where the frame does.
+    pub(super) whole: Region,
+    /// Its pixels that something still reads or shows; the others may have any value.
+    pub(super) needed: FrameArea,
 }
 
 impl TargetFrame {
+    /// The part of the canvas `area` that lies in the frame, in its own pixels.
+    pub(super) fn own(&self, area: FrameArea) -> FrameArea {
+        let at = |corner: [u32; 2]| {
+            [0, 1].map(|axis: usize| {
+                let at = i64::from(corner[axis]) - i64::from(self.origin[axis]);
+                at.clamp(0, i64::from(self.size[axis])) as u32
+            })
+        };
+        FrameArea {
+            min: at(area.min),
+            max: at(area.max),
+        }
+    }
+
     /// Pixels of the last resolve and their view.
     pub fn resolved(&self) -> DesignResult<(&PooledTexture, &wgpu::TextureView)> {
         let (texture, view) = self.resolve_1x.as_ref().ok_or_else(never_resolved)?;
@@ -382,6 +401,8 @@ impl<'a> GpuReplaySession<'a> {
             origin,
             clip_stack: Vec::new(),
             marks: DepthMarks::cleared(size),
+            whole: Region::full(size),
+            needed: FrameArea::full(size),
         };
         let clear = wgpu::LoadOp::Clear(clear);
         self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -495,6 +516,17 @@ impl<'a> GpuReplaySession<'a> {
         canvas_ts: &CanvasTransform,
     ) -> DesignResult<FlattenedPath> {
         let size = self.current_frame()?.size;
+        self.flatten_in(path, rule, canvas_ts, size)
+    }
+
+    /// [`Self::flatten`] for a frame of `size` that `canvas_ts` knows.
+    pub(super) fn flatten_in(
+        &mut self,
+        path: &PathData,
+        rule: PathFillRule,
+        canvas_ts: &CanvasTransform,
+        size: [u32; 2],
+    ) -> DesignResult<FlattenedPath> {
         self.with_reclaim(|s| {
             flatten_path(
                 path,

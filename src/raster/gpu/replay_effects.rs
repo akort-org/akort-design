@@ -12,15 +12,16 @@ mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-pub(super) use blur::blur_reach;
 pub use blur::run_exact_or_pyramid_blur;
-use blur::{MIN_SIGMA, add_blurred_delta};
+pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
+use blur::{add_blurred_delta, blur_seen};
 pub(super) use canvas::CanvasPipelines;
 use canvas::canvas_behind;
 use composite::{composite_image, lerp_into_path, overwrite_region, seed_frame};
+pub(super) use passes::Region;
 use passes::{
-    Region, composite_pass, copy_region, copy_resolved, crop_to_visible, layer_region,
-    region_uniform, view_of,
+    composite_pass, copy_region, copy_resolved, layer_region, needed_region, region_uniform,
+    view_of,
 };
 pub use shadows::{draw_drop_shadow, draw_inner_shadow};
 pub(super) use tent::TentPipelines;
@@ -32,11 +33,12 @@ use super::pack::{
 };
 use super::replay::path_data;
 use super::replay_draw::{DrawState, source_canvas_bounds};
-use super::replay_state::{GpuReplaySession, internal};
+use super::replay_state::{FrameArea, GpuReplaySession, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
 use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 /// Flag of `fs_mask_extract`.
 const EXTRACT_LUMINANCE: u32 = 1;
@@ -131,8 +133,8 @@ pub struct IsolatedLayer<'c> {
     pub bounds_hint: Option<[f32; 4]>,
     /// Otherwise an off-canvas layer is replayed into one pixel, for the sake of its diagnostics.
     pub skip_off_canvas: bool,
-    /// Pixels to keep around the visible ones; `None` keeps the whole region.
-    pub reach: Option<u32>,
+    /// Texels of the canvas that the layer has to hold; `None` keeps all that lie in the frame below.
+    pub needed: Option<FrameArea>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,7 +144,7 @@ pub struct PassThroughLayer {
     pub max_bg_blur_radius: f32,
     pub roi_scene_bounds: Option<[f32; 4]>,
     /// As in [`IsolatedLayer`].
-    pub reach: Option<u32>,
+    pub needed: Option<FrameArea>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,7 +152,7 @@ pub struct MaskGroup {
     pub kind: MaskKind,
     pub vector_mask: Option<(PathId, PathFillRule, Transform2D)>,
     /// As in [`IsolatedLayer`].
-    pub reach: Option<u32>,
+    pub needed: Option<FrameArea>,
 }
 
 /// `offset`, `radius` and `spread` are in scene units, still to be scaled by `eff_scale`.
@@ -170,13 +172,25 @@ fn push_layer_frame(session: &mut GpuReplaySession<'_>, region: Region) -> Desig
     session.push_target_frame(region.size(), [px + x, py + y], wgpu::Color::TRANSPARENT)
 }
 
-/// Opens a frame over `region` of the current one that starts with those pixels, copied to `snapshot`.
+/// [`push_layer_frame`] over the part `region` of what would be `whole` without cropping.
+fn push_cropped_frame(
+    session: &mut GpuReplaySession<'_>,
+    region: Region,
+    whole: Region,
+) -> DesignResult<()> {
+    push_layer_frame(session, region)?;
+    session.current_frame_mut()?.whole = whole.seen_from(region.min);
+    Ok(())
+}
+
+/// Opens a frame over `region` of the current one, cropped from `whole`, that starts with those pixels, copied to `snapshot`.
 fn push_snapshot_frame(
     session: &mut GpuReplaySession<'_>,
     region: Region,
+    whole: Region,
     snapshot: &PooledTexture,
 ) -> DesignResult<()> {
-    push_layer_frame(session, region)?;
+    push_cropped_frame(session, region, whole)?;
     seed_frame(session, &view_of(snapshot))
 }
 
@@ -199,16 +213,20 @@ pub fn push_isolated_layer(
 ) -> DesignResult<bool> {
     let radius = layer.layer_blur_radius.unwrap_or(0.0);
     let sigma = clamp_effect_sigma(radius, session.eff_scale);
-    // The lerp over a blurred backdrop reads layer and target texels alike, so it needs the whole frame.
-    let bounds = layer.bounds_hint.filter(|_| layer.bg_blurs.is_empty());
-    let region = match layer_region(session, bounds, 2 + blur_reach(sigma))? {
-        Some(region) => region,
-        None if layer.skip_off_canvas => return Ok(false),
-        None => Region::full([1; 2]),
+    let (region, whole) = if layer.bg_blurs.is_empty() {
+        let whole = match layer_region(session, layer.bounds_hint, 2 + blur_reach(sigma))? {
+            Some(whole) => whole,
+            None if layer.skip_off_canvas => return Ok(false),
+            None => Region::full([1; 2]),
+        };
+        let region = needed_region(session, whole, layer.needed)?;
+        (region.on_blur_grid(whole, sigma), whole)
+    } else {
+        // The lerp over a blurred backdrop reads layer and target texels alike, so it needs the whole frame.
+        let frame = session.current_frame()?;
+        (Region::full(frame.size), frame.whole)
     };
-    let reach = layer.reach.filter(|_| layer.bg_blurs.is_empty());
-    let region = crop_to_visible(session, region, reach)?;
-    push_layer_frame(session, region)?;
+    push_cropped_frame(session, region, whole)?;
     layers.open.push(Layer::Isolated {
         opacity: layer.opacity.clamp(0.0, 1.0),
         blend_mode: layer.blend_mode,
@@ -239,7 +257,14 @@ pub fn pop_isolated_layer(
     if opacity <= 0.0 {
         return Ok(());
     }
-    let layer = run_exact_or_pyramid_blur(session, layer, sigma)?;
+    let seen = session.visible_area(region.min, region.max)?;
+    let layer = match seen {
+        Some(seen) => {
+            let seen = Region::of(seen).within(region);
+            blur_seen(session, layer, sigma, seen, None)?
+        }
+        None => layer,
+    };
     if blend_mode == BlendMode::Normal {
         if let Some(backdrop) = blurred_backdrop(session, draw, layers, dl, &bg_blurs)? {
             return lerp_layer_over_backdrop(session, &layer, backdrop, opacity);
@@ -262,17 +287,20 @@ fn blurred_backdrop(
 ) -> DesignResult<Option<(PooledTexture, Region)>> {
     let mut covered: Option<Region> = None;
     for spec in blurs {
-        if let Some((region, _)) = bg_blur_region(session, draw, dl, spec)? {
+        if let Some((region, _)) = bg_blur_region(session, dl, spec)? {
             covered = Some(covered.map_or(region, |all| all.union(region)));
         }
     }
-    let Some(region) = covered else {
+    let Some(whole) = covered else {
         return Ok(None);
     };
+    // Outside of the frame nothing is needed, but its pixels are lerped as they are with every blur in it.
+    let frame = Region::full(session.current_frame()?.size);
+    let region = whole.intersect(frame).unwrap_or(Region::full([1; 2]));
     // The caller lerps the whole frame from what is resolved here.
     session.resolve_current_frame()?;
     let snapshot = copy_resolved(session, region)?;
-    push_snapshot_frame(session, region, &snapshot)?;
+    push_snapshot_frame(session, region, whole, &snapshot)?;
     drop(snapshot);
     for spec in blurs {
         apply_background_blur(session, draw, layers, dl, spec, 1.0)?;
@@ -313,12 +341,12 @@ pub fn push_passthrough_layer(
     let sigma = clamp_effect_sigma(radius, session.eff_scale);
     let bg_sigma = clamp_effect_sigma(layer.max_bg_blur_radius, session.eff_scale);
     let pad = blur_reach(sigma).max(blur_reach(bg_sigma)) + 4;
-    let Some(region) = layer_region(session, layer.roi_scene_bounds, pad)? else {
+    let Some(whole) = layer_region(session, layer.roi_scene_bounds, pad)? else {
         return Ok(false);
     };
-    let region = crop_to_visible(session, region, layer.reach)?;
+    let region = needed_region(session, whole, layer.needed)?;
     let snapshot = copy_region(session, region)?;
-    push_snapshot_frame(session, region, &snapshot)?;
+    push_snapshot_frame(session, region, whole, &snapshot)?;
     layers.open.push(Layer::PassThrough {
         opacity: layer.opacity.clamp(0.0, 1.0),
         sigma,
@@ -382,9 +410,9 @@ pub fn push_mask_group(
             )));
         }
     };
-    let frame = Region::full(session.current_frame()?.size);
-    let region = crop_to_visible(session, frame, group.reach)?;
-    push_layer_frame(session, region)?;
+    let whole = session.current_frame()?.whole;
+    let region = needed_region(session, whole, group.needed)?;
+    push_cropped_frame(session, region, whole)?;
     layers.open.push(layer);
     Ok(())
 }
@@ -399,7 +427,8 @@ pub fn begin_mask_content(
         Layer::VectorMask => None,
         Layer::MaskSource(kind) => {
             let (coverage, region) = extract_mask(session, kind)?;
-            push_layer_frame(session, region)?;
+            let whole = session.current_frame()?.whole;
+            push_cropped_frame(session, region, whole)?;
             Some(coverage)
         }
         _ => return Err(unbalanced(command)),
@@ -451,10 +480,9 @@ pub fn pop_mask_group(
     composite_image(session, &masked, origin, 1.0, BlendMode::Normal)
 }
 
-/// Pixels a background blur reads, which is the box of its path, and its sigma; `None` when it changes nothing.
+/// Pixels a background blur reads if nothing is cropped, which is the box of its path, and its sigma; `None` when it changes nothing.
 fn bg_blur_region(
-    session: &mut GpuReplaySession<'_>,
-    draw: &mut DrawState,
+    session: &GpuReplaySession<'_>,
     dl: &DisplayList,
     spec: &BgBlurSpec,
 ) -> DesignResult<Option<(Region, f32)>> {
@@ -467,9 +495,9 @@ fn bg_blur_region(
         fill_rule: spec.fill_rule,
         transform: spec.transform,
     };
-    let bounds = source_canvas_bounds(session, draw, dl, &source)?;
-    let size = session.current_frame()?.size;
-    let region = bounds.and_then(|b| Region::around(b, [0.0; 2], 0, size));
+    let bounds = source_canvas_bounds(session, dl, &source)?;
+    let limit = session.current_frame()?.whole;
+    let region = bounds.and_then(|b| Region::around(b, [0.0; 2], 0, limit));
     Ok(region.map(|region| (region, sigma)))
 }
 
@@ -486,7 +514,10 @@ pub fn apply_background_blur(
     if opacity <= 0.0 {
         return Ok(());
     }
-    let Some((region, sigma)) = bg_blur_region(session, draw, dl, spec)? else {
+    let Some((whole, sigma)) = bg_blur_region(session, dl, spec)? else {
+        return Ok(());
+    };
+    let Some(seen) = session.visible_area(whole.min, whole.max)? else {
         return Ok(());
     };
     let canvas_ts = session.canvas_ts(spec.transform)?;
@@ -494,7 +525,14 @@ pub fn apply_background_blur(
     if flat.is_empty() {
         return Ok(());
     }
-    let canvas = canvas_behind(session, draw, layers, dl, region)?;
-    let blurred = run_exact_or_pyramid_blur(session, canvas, sigma)?;
+    let (frame, seen) = (session.current_frame()?.size, Region::of(seen));
+    let fill = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
+    let reach = i64::from(blur_support(sigma) + blur_support(fill));
+    // The frames hold all of this around pixels that matter; other pixels may come out wrong.
+    let read = Region::full(frame).intersect(seen.widened([reach; 2]));
+    let read = read.and_then(|read| read.intersect(whole)).unwrap_or(seen);
+    let region = read.on_blur_grid(whole, sigma);
+    let canvas = canvas_behind(session, draw, layers, dl, region, whole)?;
+    let blurred = blur_seen(session, canvas, sigma, seen.within(region), None)?;
     lerp_into_path(session, &flat, spec.fill_rule, region, &blurred, opacity)
 }

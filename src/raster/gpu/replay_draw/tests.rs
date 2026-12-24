@@ -600,19 +600,24 @@ fn boolean_strokes_round_and_pad_like_the_cpu() {
 
     let rect = |min, max| PixelRect { min, max };
     let inner = rect([10, 10], [20, 20]);
-    assert_eq!(stroke_area(inner, 3, [40, 24]), rect([7, 7], [23, 23]));
+    let frame = rect([0, 0], [40, 24]);
+    assert_eq!(stroke_area(inner, 3, frame), rect([7, 7], [23, 23]));
     let bleeding = rect([0, 2], [40, 24]);
-    assert_eq!(stroke_area(bleeding, 5, [40, 24]), rect([-1, -1], [41, 25]));
+    assert_eq!(stroke_area(bleeding, 5, frame), rect([-1, -1], [41, 25]));
     // At the pixel limit the CPU's buffer has no room for the border.
-    let size = [8192, 4096];
+    let size = [8192_u32, 4096];
     assert_eq!(
         size.map(u64::from).iter().product::<u64>(),
         MAX_RENDER_PIXELS
     );
-    let full = PixelRect::of_frame(size);
-    assert_eq!(stroke_area(full, 2, size), full);
+    let full = rect([0, 0], [8192, 4096]);
+    assert_eq!(stroke_area(full, 2, full), full);
+    // A cropped frame begins inside of what it would be, where nothing ends.
+    let uncropped = rect([-30, -500], [40, 24]);
+    let shape = rect([-30, -500], [4, 4]);
+    assert_eq!(stroke_area(shape, 5, uncropped), rect([-31, -501], [9, 9]));
 
-    let frame = PixelRect::of_frame([100, 70]);
+    let frame = rect([0, 0], [100, 70]);
     let snapped = rect([65, 3], [90, 66]).snapped_within(frame);
     assert_eq!(snapped, rect([64, 0], [100, 70]));
 }

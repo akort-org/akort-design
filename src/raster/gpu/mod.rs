@@ -31,6 +31,7 @@ use crate::error::{DesignError, DesignResult};
 pub use native::render_display_list_blocking;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{GpuPrewarm, prewarm};
+pub use slices::ForcedSlices;
 
 /// Hard cap on draw calls encoded for one frame, all its slices together.
 pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;

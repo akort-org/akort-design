@@ -27,12 +27,14 @@ use super::{
     RoundedOutline, inset_fill_path_for_opaque_inside_stroke,
 };
 
+mod child_boxes;
 mod clip_reach;
 mod closed_form;
 mod isolation;
 mod shadows;
 mod underlay;
 
+use child_boxes::{is_filled_by_one_rect, is_rect, least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect};
@@ -462,7 +464,7 @@ fn record_composited_node(
     let opacity = node.opacity.clamp(0.0, 1.0);
 
     if let Some((effect, radius)) = layer_blur {
-        let content = shown_content(ctx, occ, true);
+        let content = shown_content(ctx, occ, frame, true);
         if let Some(blurred) = blurred_rect(ctx, node, frame, &mut shape, content, radius)? {
             ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
                 opacity,
@@ -528,16 +530,13 @@ fn record_composited_node(
 fn shown_content(
     ctx: &RecordContext<'_>,
     occ: &ResolvedOccurrence<'_>,
+    frame: NodeFrame,
     is_within: bool,
 ) -> Content {
-    let shows = |(id, source): &(OccurrenceId, NodeId)| {
-        resolve_occurrence(ctx.doc, ctx.resolved, id, source)
-            .is_some_and(|child| child.node.visible && child.node.opacity > 0.0)
-    };
-    if !occ.children.iter().any(shows) {
+    if !shows_children(ctx, occ) {
         Content::NoneShown
     } else if is_within {
-        Content::WithinOutline
+        Content::WithinOutline(least_gap(ctx, occ, frame))
     } else {
         Content::BeyondOutline
     }
@@ -653,7 +652,15 @@ fn record_node_content(
     } else {
         let content = content_start..ctx.builder.commands.len();
         let source = record_silhouette(ctx, node, own_shape, content)?;
-        (source, shown_content(ctx, occ, source == own_shape))
+        let is_one_rect = own_shape.is_none()
+            && matches!(source, Some(EffectSource::Path { path, .. }) if is_rect(ctx, path, size))
+            && is_filled_by_one_rect(ctx, occ, frame);
+        let shown = if is_one_rect {
+            Content::OneRect
+        } else {
+            shown_content(ctx, occ, frame, source == own_shape)
+        };
+        (source, shown)
     };
     let source = match source {
         Some(source) => source,

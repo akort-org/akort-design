@@ -175,9 +175,6 @@ fn an_unclipped_frame_takes_it_only_plain_and_around_its_children() {
     assert_closed(vec![root.clone(), inside.clone()], 0.0, 0.0);
     assert_closed(vec![root.clone(), child([0.0, 0.0, 40.0, 30.0])], 0.0, 0.0);
 
-    let mut round = root.clone();
-    round.corner_radii = CornerRadii::uniform(8.0);
-    assert_raster(vec![round, inside.clone()], 0.0);
     let mut stroked = root.clone();
     stroked.strokes = vec![stroke(StrokeAlign::Inside)];
     assert_raster(vec![stroked.clone(), inside.clone()], 0.0);
@@ -264,10 +261,64 @@ fn translucent_and_gradient_fills_and_childless_frames_take_it() {
 
     let mut frame = shadowed(NodeKind::Frame, &["a"]);
     frame.corner_radii = CornerRadii::uniform(8.0);
-    frame.strokes = vec![stroke(StrokeAlign::Inside)];
     let mut hidden = child([0.0, 0.0, 90.0, 90.0]);
     hidden.visible = false;
+    assert_closed(vec![frame.clone(), hidden.clone()], 0.0, 8.0);
+    frame.strokes = vec![stroke(StrokeAlign::Inside)];
     assert_closed(vec![frame, hidden], 0.0, 8.0);
+}
+
+/// Whether the drop shadow of a 40 by 30 frame with this child takes the closed form.
+fn drop_is_closed(root: &NodeRecord, child: NodeRecord) -> bool {
+    let list = record(vec![root.clone(), child]);
+    assert!(sources(&list).iter().all(|(_, spread)| *spread == 0.0));
+    forms(&list)[0].is_some()
+}
+
+#[test]
+fn a_round_unclipped_frame_keeps_its_radius_free_of_children() {
+    let mut root = shadowed(NodeKind::Frame, &["a"]);
+    root.corner_radii = CornerRadii::uniform(8.0);
+    assert!(drop_is_closed(&root, child([8.0, 8.0, 24.0, 14.0])));
+    assert!(!drop_is_closed(&root, child([2.0, 8.0, 24.0, 14.0])));
+    // It touches one side, far from the corners.
+    let at_the_side = child([20.0, 10.0, 20.0, 10.0]);
+    assert!(!drop_is_closed(&root, at_the_side.clone()));
+    let mut unpainted = at_the_side;
+    unpainted.fills.clear();
+    assert!(
+        !drop_is_closed(&root, unpainted),
+        "its box counts all the same"
+    );
+    root.strokes = vec![stroke(StrokeAlign::Inside)];
+    assert!(!drop_is_closed(&root, child([8.0, 8.0, 24.0, 14.0])));
+}
+
+#[test]
+fn a_frame_without_a_fill_takes_it_only_from_one_rect_that_covers_it() {
+    let mut root = shadowed(NodeKind::Frame, &["a"]);
+    root.fills.clear();
+    let cover = child([0.0, 0.0, 40.0, 30.0]);
+    assert!(drop_is_closed(&root, cover.clone()));
+    let mut vector = node("a", NodeKind::Vector, [0.0, 0.0, 40.0, 30.0], &[]);
+    vector.fills = cover.fills.clone();
+    vector.vector = Some(VectorData {
+        path_commands: vec!["M0 0L40 0L40 30L0 30Z".to_owned()],
+        ..VectorData::default()
+    });
+    assert!(drop_is_closed(&root, vector.clone()));
+    vector.vector.as_mut().unwrap().path_commands = vec!["M0 0L40 0L40 30Z".to_owned()];
+    assert!(!drop_is_closed(&root, vector));
+    assert!(!drop_is_closed(&root, child([0.0, 0.0, 39.0, 30.0])));
+    let mut round = cover.clone();
+    round.corner_radii = CornerRadii::uniform(4.0);
+    assert!(!drop_is_closed(&root, round));
+    let mut faint = cover.clone();
+    faint.opacity = 0.5;
+    assert!(!drop_is_closed(&root, faint));
+    let mut clips = root.clone();
+    clips.clips_content = true;
+    assert!(!drop_is_closed(&clips, cover));
 }
 
 #[test]

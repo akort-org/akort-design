@@ -17,15 +17,20 @@ use super::{NodeFrame, ShapePath};
 const SQUARE_RADIUS: f32 = 1e-4;
 /// Units by which four equal radii may differ.
 const RADIUS_SLACK: f32 = 1e-3;
+/// Units by which a child may come closer to a side than the radius.
+const GAP_SLACK: f32 = 1e-2;
 /// Skew that rounding leaves in the transform of an upright node.
 const SKEW_SLACK: f32 = 1e-6;
 
 /// What the children of a node show, as far as the node does not clip them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Content {
     NoneShown,
-    WithinOutline,
+    /// With the least distance of the box of a child from a side of the node.
+    WithinOutline(f32),
     BeyondOutline,
+    /// One rectangle that covers a node without a fill, whose own outline then casts the shadow.
+    OneRect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +108,7 @@ pub(super) fn closed_form_rect(
         || !shadow.is_blurred()
         || shadow.blend_mode != BlendMode::Normal
         || !is_upright(transform)
-        || !paints_its_outline(node)
+        || !(paints_its_outline(node) || content == Content::OneRect)
     {
         return None;
     }
@@ -117,12 +122,22 @@ pub(super) fn closed_form_rect(
     }
     let radius = equal_radius(node, w, h)?;
     if is_unclipped_frame(node) {
-        let is_plain = radius == 0.0 && visible_strokes(node).next().is_none();
-        match content {
-            Content::NoneShown => {}
-            Content::WithinOutline if is_plain => {}
-            Content::WithinOutline | Content::BeyondOutline => return None,
+        let is_drop = shadow.side == ShadowSide::Drop;
+        let has_stroke = visible_strokes(node).next().is_some();
+        let is_closed = match content {
+            // Not exact under a stroke, which Figma casts with the frame on the raster path, but closer than ours.
+            Content::NoneShown => true,
+            // Open: gaps between a quarter of the radius, which is raster, and all of it.
+            Content::WithinOutline(gap) if is_drop => !has_stroke && gap + GAP_SLACK >= radius,
+            Content::WithinOutline(_) => !has_stroke && radius == 0.0,
+            Content::OneRect => is_drop && !has_stroke && radius == 0.0,
+            Content::BeyondOutline => false,
+        };
+        if !is_closed {
+            return None;
         }
+    } else if content == Content::OneRect {
+        return None;
     }
     let spread = painted_spread(node, shadow.spread);
     let spread = if spread.is_finite() { spread } else { 0.0 };

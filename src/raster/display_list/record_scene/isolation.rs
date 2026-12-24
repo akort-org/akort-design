@@ -6,9 +6,9 @@ use crate::layout::ResolvedOccurrence;
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::{has_opaque_fill, is_plain, is_visible_paint};
 use super::super::{DisplayListBuilder, PaintCmd, PathVerb};
-use super::closed_form::{Content, visible_strokes};
+use super::child_boxes::shows_children;
+use super::closed_form::visible_strokes;
 use super::shadows::{has_round_outline, has_visible_effect, is_frame};
-use super::shown_content;
 
 /// The operands of a Boolean are no children that show anything themselves.
 fn has_children(occ: &ResolvedOccurrence<'_>) -> bool {
@@ -62,7 +62,7 @@ pub(super) fn isolates_round_clip(ctx: &RecordContext<'_>, occ: &ResolvedOccurre
         // Such fills need what lies below the frame.
         && !has_blending_fill(node)
         && !covers_its_outline(node)
-        && shown_content(ctx, occ, true) != Content::NoneShown
+        && shows_children(ctx, occ)
 }
 
 /// Whether [`fade_single_draw`] may find that the node needs no layer.

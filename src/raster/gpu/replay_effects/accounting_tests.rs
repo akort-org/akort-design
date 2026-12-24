@@ -289,7 +289,7 @@ fn gpu_composites_charge_every_load_of_every_sample() {
     session.push_clip(Arc::new(hole), true).unwrap();
     let visible = session.visible_area(REGION.min, REGION.max).unwrap();
     assert!(session.sync_clips(visible.unwrap()).unwrap());
-    assert_eq!(charged(&mut session, overwrite), (2, 4 * REGION_SAMPLES));
+    assert_eq!(charged(&mut session, overwrite), (1, 2 * REGION_SAMPLES));
 
     session.pop_clip().unwrap();
     drop(session.pop_target_frame().unwrap());

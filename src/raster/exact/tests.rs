@@ -161,6 +161,23 @@ fn fade_matches_the_rational_rule() {
 }
 
 #[test]
+fn fade_seeded_matches_the_rational_rule() {
+    let bytes = || 0..=255_u8;
+    for (opacity, layer) in bytes().flat_map(|opacity| bytes().map(move |layer| (opacity, layer))) {
+        assert_eq!(fade_seeded([layer; 4], [layer; 4], opacity), [layer; 4]);
+        for parent in bytes() {
+            let numerator = u32::from(layer) * u32::from(opacity)
+                + u32::from(parent) * (255 - u32::from(opacity));
+            let [out, ..] = fade_seeded([layer; 4], [parent; 4], opacity);
+            assert!(
+                is_nearest(out.into(), numerator, 255),
+                "l {layer} d {parent} opacity {opacity} gave {out}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pass_store_matches_the_rational_rule_for_every_sum() {
     for mode in MODES {
         for (sum, &byte) in pass_store_table(mode).iter().enumerate() {

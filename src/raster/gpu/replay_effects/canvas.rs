@@ -18,7 +18,7 @@ use super::passes::{
     Region, begin_cleared_pass, bind_group, composite_groups, composite_pass, covers_cost,
     duplicate, layer_over, region_uniform, upload_uniform, view_of,
 };
-use super::{LayerStack, RGBA8, pop_layer_frame, push_layer_frame};
+use super::{LayerStack, RGBA8, pop_layer_average, push_layer_frame};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, ColorRgba};
 use crate::raster::display_list::{DisplayList, PaintCmd, ResolvedPaint};
@@ -299,7 +299,7 @@ fn resolve_clipped(
     for _ in clips {
         session.pop_clip()?;
     }
-    pop_layer_frame(session).map(|(pixels, _)| pixels)
+    pop_layer_average(session).map(|pixels| pixels.texture)
 }
 
 /// Closes the holes in a canvas from their surroundings, in the same steps as the CPU.

@@ -1,0 +1,181 @@
+//! Layers, groups and masks sample by sample: S6p for pass-through groups, S7 and S2m for isolated layers, all of it under clips that cross their edges.
+
+use akort_design::ir::{BlendMode, Transform2D};
+use akort_design::raster::display_list::{DisplayListBuilder, PaintCmd, PathFillRule, PathId};
+use akort_design::raster::exact::{blend, fade_seeded, over, store};
+use tiny_skia::PathBuilder;
+
+use super::harness::{Canvas, Gpu, MODES, View, fill, list, unit};
+use super::translucent::assert_whole_and_sliced;
+
+const RULE: PathFillRule = PathFillRule::NonZero;
+/// Large enough for slices.
+const SIZE: [u32; 2] = [290, 280];
+
+/// A triangle whose corners are in 1/32 px; no sample may lie on its outline.
+type Corners = [[i32; 2]; 3];
+
+const LARGE: Corners = [[203, 151], [8757, 1703], [2609, 8611]];
+const STEEP: Corners = [[7001, 307], [8903, 8407], [1105, 6707]];
+const FLAT: Corners = [[507, 5205], [8809, 3307], [6403, 7909]];
+const WINDOW: Corners = [[1303, 803], [8207, 2909], [3101, 8003]];
+
+fn holds(corners: Corners, at: [u32; 2]) -> bool {
+    let [x, y] = at.map(i64::from);
+    let corners = corners.map(|corner| corner.map(i64::from));
+    let sides = [0, 1, 2].map(|index| {
+        let ([ax, ay], [bx, by]) = (corners[index], corners[(index + 1) % 3]);
+        (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+    });
+    let on_outline = sides.contains(&0)
+        && (sides.iter().all(|side| *side >= 0) || sides.iter().all(|side| *side <= 0));
+    assert!(!on_outline, "{corners:?} has {at:?} on its outline");
+    sides.iter().all(|side| *side > 0) || sides.iter().all(|side| *side < 0)
+}
+
+fn triangle(b: &mut DisplayListBuilder, corners: Corners) -> PathId {
+    let [a, second, third] = corners.map(|corner| corner.map(|v| v as f32 / 32.0));
+    let mut path = PathBuilder::new();
+    path.move_to(a[0], a[1]);
+    path.line_to(second[0], second[1]);
+    path.line_to(third[0], third[1]);
+    path.close();
+    b.push_tiny_skia_path(&path.finish().unwrap()).unwrap()
+}
+
+/// What a scene consists of; each node is both recorded and evaluated for one sample.
+enum Node {
+    Fill(Corners, [u8; 4]),
+    Clip(Corners, Vec<Node>),
+    Group(f32, Vec<Node>),
+    Layer(f32, BlendMode, Vec<Node>),
+}
+
+fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
+    for node in nodes {
+        let (open, inner, close) = match node {
+            Node::Fill(corners, ink) => {
+                let path = triangle(b, *corners);
+                b.push_cmd(fill(path, *ink)).unwrap();
+                continue;
+            }
+            Node::Clip(corners, inner) => {
+                let clip = PaintCmd::PushClip {
+                    path: triangle(b, *corners),
+                    fill_rule: RULE,
+                    transform: Transform2D::identity(),
+                    inverted: false,
+                };
+                (clip, inner, PaintCmd::PopClip)
+            }
+            Node::Group(opacity, inner) => {
+                let group = PaintCmd::PushPassThroughLayer {
+                    opacity: *opacity,
+                    layer_blur_radius: None,
+                    max_bg_blur_radius: 0.0,
+                    roi_scene_bounds: None,
+                };
+                (group, inner, PaintCmd::PopPassThroughLayer)
+            }
+            Node::Layer(opacity, blend_mode, inner) => {
+                let layer = PaintCmd::PushIsolatedLayer {
+                    opacity: *opacity,
+                    blend_mode: *blend_mode,
+                    layer_blur_radius: None,
+                    bg_blurs: Vec::new(),
+                    bounds_hint: None,
+                };
+                (layer, inner, PaintCmd::PopIsolatedLayer)
+            }
+        };
+        b.push_cmd(open).unwrap();
+        record(b, inner);
+        b.push_cmd(close).unwrap();
+    }
+}
+
+fn faded(bytes: [u8; 4], opacity: f32) -> [u8; 4] {
+    bytes.map(|byte| store(f32::from(byte) / 255.0 * opacity))
+}
+
+fn ink_of(ink: [u8; 4]) -> [u8; 4] {
+    let [r, g, b, a] = ink.map(|byte| f32::from(byte) / 255.0);
+    [r * a, g * a, b * a, a].map(store)
+}
+
+fn shown(nodes: &[Node], below: [u8; 4], at: [u32; 2]) -> [u8; 4] {
+    nodes.iter().fold(below, |below, node| match node {
+        Node::Fill(corners, ink) if holds(*corners, at) => over(ink_of(*ink), below),
+        Node::Clip(corners, inner) if holds(*corners, at) => shown(inner, below, at),
+        Node::Fill(..) | Node::Clip(..) => below,
+        Node::Group(opacity, inner) => fade_seeded(shown(inner, below, at), below, store(*opacity)),
+        Node::Layer(opacity, mode, inner) => {
+            blend(*mode, faded(shown(inner, [0; 4], at), *opacity), below)
+        }
+    })
+}
+
+fn assert_scenes(gpu: &mut Gpu, scenes: Vec<(&str, Vec<Node>)>) {
+    for (what, nodes) in scenes {
+        let dl = list(|b| record(b, &nodes));
+        for canvas in [Canvas::Double, Canvas::Single] {
+            for background in [[0; 4], [250, 240, 230, 255]] {
+                let view = View {
+                    size: SIZE,
+                    canvas,
+                    background: (background[3] > 0).then(|| unit(background)),
+                    rounding: MODES[0],
+                };
+                let expected =
+                    super::harness::four_passes(view, |at| shown(&nodes, background, at));
+                let what = format!("{what} on {background:?}");
+                assert_whole_and_sliced(gpu, &what, &dl, view, &expected);
+            }
+        }
+    }
+}
+
+const GREEN: [u8; 4] = [23, 179, 87, 128];
+const RED: [u8; 4] = [255, 0, 90, 201];
+const BLUE: [u8; 4] = [40, 130, 220, 255];
+
+#[test]
+fn every_sample_of_a_layer_meets_its_own_backdrop() {
+    let Some(mut gpu) = Gpu::open("every_sample_of_a_layer_meets_its_own_backdrop") else {
+        return;
+    };
+    let below = || Node::Fill(LARGE, GREEN);
+    let inner = || vec![Node::Fill(STEEP, RED), Node::Fill(FLAT, BLUE)];
+    let window = |nodes| Node::Clip(WINDOW, nodes);
+    let mut scenes = vec![
+        ("group", vec![below(), Node::Group(0.3, inner())]),
+        ("opaque group", vec![below(), Node::Group(1.0, inner())]),
+        (
+            "clipped group",
+            vec![below(), window(vec![Node::Group(0.3, inner())])],
+        ),
+        (
+            "group that clips",
+            vec![below(), Node::Group(0.62, vec![window(inner())])],
+        ),
+        (
+            "group in a layer in a clipped group",
+            vec![
+                below(),
+                window(vec![Node::Group(
+                    0.503,
+                    vec![
+                        Node::Fill(FLAT, GREEN),
+                        Node::Layer(0.75, BlendMode::Normal, vec![Node::Group(0.37, inner())]),
+                    ],
+                )]),
+            ],
+        ),
+    ];
+    for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen] {
+        let layer = || Node::Layer(0.6, mode, inner());
+        scenes.push(("layer", vec![below(), layer()]));
+        scenes.push(("clipped layer", vec![below(), window(vec![layer()])]));
+    }
+    assert_scenes(&mut gpu, scenes);
+}

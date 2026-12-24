@@ -34,6 +34,12 @@ fn over(source: vec4<u32>, destination: vec4<u32>) -> vec4<u32> {
     return min(source + backdrop, vec4<u32>(255u));
 }
 
+// S6p: a layer that started with the pixels of its parent, faded over them by a stored opacity.
+fn fade_seeded(layer: vec4<u32>, parent: vec4<u32>, opacity: u32) -> vec4<u32> {
+    let sum = layer * opacity + parent * (255u - opacity);
+    return (2u * sum + vec4<u32>(255u)) / vec4<u32>(510u);
+}
+
 // Where sample `s` lies inside its texel.
 fn sample_offset(s: u32) -> vec2<f32> {
     return SAMPLE_OFFSETS[s];

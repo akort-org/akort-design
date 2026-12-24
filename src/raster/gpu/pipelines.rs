@@ -1,4 +1,4 @@
-//! Render pipelines, bind group layouts and fallback bindings for the eight WGSL modules.
+//! Render pipelines, bind group layouts and fallback bindings for the WGSL modules.
 //!
 //! Depth 0.0 means inside every active clip and 1.0 means outside; stencil is 0 between draws.
 //! `vs_stencil`/`vs_cover` pipelines read [`PosVertex`]; fullscreen ones draw vertices `0..3` bufferless.
@@ -10,7 +10,7 @@ use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
 use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex};
-use super::replay_effects::{CanvasPipelines, TentPipelines};
+use super::replay_effects::{CanvasPipelines, LayerPipelines, TentPipelines};
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
 use crate::raster::exact::gradient::GradientTable;
@@ -236,10 +236,9 @@ pub struct GpuPipelines {
     pub bg_blur_lerp_msaa_4x: ClipPair<wgpu::RenderPipeline>,
     /// Lerps over the whole target without a stencil test.
     pub bg_blur_lerp_full_4x: ClipPair<wgpu::RenderPipeline>,
-    /// Writes 1x pixels to the samples of the texels that changed.
+    /// Writes 1x pixels to the samples of the texels that a blurred pass-through layer changed.
     pub overwrite_changed_4x: ClipPair<wgpu::RenderPipeline>,
-    pub normal_bg_blur_lerp_1x: wgpu::RenderPipeline,
-    pub passthrough_lerp_1x: wgpu::RenderPipeline,
+    pub layer_over_1x: wgpu::RenderPipeline,
     pub mask_extract_r8_1x: wgpu::RenderPipeline,
     pub mask_apply_1x: wgpu::RenderPipeline,
     pub boolean_combine_r8_1x: wgpu::RenderPipeline,
@@ -252,6 +251,7 @@ pub struct GpuPipelines {
     pub final_resolve: FinalResolvePipelines,
     pub tent: TentPipelines,
     pub canvas: CanvasPipelines,
+    pub layer: LayerPipelines,
 
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::PipelineLayout,
@@ -524,16 +524,7 @@ impl GpuPipelines {
                 None,
                 &ignore_stencil,
             ),
-            normal_bg_blur_lerp_1x: composite_1x(
-                "normal_bg_blur_lerp_1x",
-                "fs_normal_bg_blur_lerp",
-                COLOR_FORMAT,
-            ),
-            passthrough_lerp_1x: composite_1x(
-                "passthrough_lerp_1x",
-                "fs_passthrough_lerp",
-                COLOR_FORMAT,
-            ),
+            layer_over_1x: composite_1x("layer_over_1x", "fs_layer_over", COLOR_FORMAT),
             mask_extract_r8_1x: composite_1x(
                 "mask_extract_r8_1x",
                 "fs_mask_extract",
@@ -570,6 +561,7 @@ impl GpuPipelines {
             final_resolve: FinalResolvePipelines::new(device),
             tent: TentPipelines::new(device),
             canvas: CanvasPipelines::new(device),
+            layer: LayerPipelines::new(device),
 
             layouts,
             composite_module,

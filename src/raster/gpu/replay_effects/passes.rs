@@ -335,11 +335,7 @@ pub(super) fn layer_over(
     layer: &PooledTexture,
     backdrop: &PooledTexture,
 ) -> DesignResult<PooledTexture> {
-    let (pipeline, size) = (
-        &session.pipes.normal_bg_blur_lerp_1x,
-        size_of_texture(layer),
-    );
-    // At opacity 1 the lerp ignores the original pixels, so their slot keeps its dummy.
+    let (pipeline, size) = (&session.pipes.layer_over_1x, size_of_texture(layer));
     let uniform = region_uniform(COMPOSITE_MODE_LAYER_LERP, [0; 2], size, size);
     let (layer, backdrop) = (view_of(layer), view_of(backdrop));
     let textures = [Some(&layer), Some(&backdrop), None];

@@ -18,6 +18,8 @@ mod gradients;
 #[cfg(feature = "gpu")]
 mod harness;
 #[cfg(feature = "gpu")]
+mod layers;
+#[cfg(feature = "gpu")]
 mod opaque_edges;
 #[cfg(feature = "gpu")]
 mod sliced_glass;

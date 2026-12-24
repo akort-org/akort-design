@@ -6,6 +6,7 @@ mod blur;
 mod canvas;
 mod cells;
 mod composite;
+mod layers;
 mod passes;
 mod shadows;
 mod tent;
@@ -17,23 +18,19 @@ pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
 use blur::{add_blurred_delta, blur_seen};
 pub(super) use canvas::CanvasPipelines;
 use canvas::{canvas_area, canvas_behind};
-use composite::{composite_image, lerp_into_path, overwrite_region, seed_frame};
+use composite::{composite_image, lerp_into_path, overwrite_region};
+pub(super) use layers::LayerPipelines;
+use layers::{LayerBlend, LayerPixels, draw_layer, seed_frame};
 pub(super) use passes::Region;
-use passes::{
-    composite_pass, copy_region, copy_resolved, layer_region, needed_region, region_uniform,
-    view_of,
-};
+use passes::{composite_pass, copy_region, layer_region, needed_region, region_uniform, view_of};
 pub use shadows::{draw_drop_shadow, draw_inner_shadow};
 pub(super) use tent::TentPipelines;
 
 use super::device::{PoolTextureFormat, PooledTexture};
-use super::pack::{
-    COMPOSITE_MODE_LAYER_LERP, COMPOSITE_MODE_MASK_APPLY, COMPOSITE_MODE_MASK_EXTRACT,
-    COMPOSITE_MODE_PASSTHROUGH_LERP, CompositeUniform,
-};
+use super::pack::{COMPOSITE_MODE_MASK_APPLY, COMPOSITE_MODE_MASK_EXTRACT, CompositeUniform};
 use super::replay::path_data;
 use super::replay_draw::{DrawState, source_canvas_bounds};
-use super::replay_state::{FrameArea, GpuReplaySession, internal};
+use super::replay_state::{FrameArea, GpuReplaySession, TargetFrame, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
@@ -57,15 +54,15 @@ enum Layer {
     PassThrough {
         opacity: f32,
         sigma: f32,
-        /// Resolved parent pixels under the layer.
-        snapshot: PooledTexture,
     },
     /// Alpha or luminance source, drawn until `BeginMaskContent`.
     MaskSource(MaskKind),
     /// Vector mask, already the parent's innermost clip but still waiting for `BeginMaskContent`.
     VectorMask,
     /// Masked content; without `coverage` the parent's innermost clip is the mask.
-    MaskContent { coverage: Option<PooledTexture> },
+    MaskContent {
+        coverage: Option<PooledTexture>,
+    },
 }
 
 /// Open layers of one replay, innermost last; private state of the effects lane.
@@ -183,26 +180,40 @@ fn push_cropped_frame(
     Ok(())
 }
 
-/// Opens a frame over `region` of the current one, cropped from `whole`, that starts with those pixels, copied to `snapshot`.
-fn push_snapshot_frame(
+/// [`push_cropped_frame`] that starts with the samples of the current frame.
+fn push_seeded_frame(
     session: &mut GpuReplaySession<'_>,
     region: Region,
     whole: Region,
-    snapshot: &PooledTexture,
 ) -> DesignResult<()> {
+    let parent = session.current_frame()?.samples().clone();
     push_cropped_frame(session, region, whole)?;
-    seed_frame(session, &view_of(snapshot))
+    seed_frame(session, &parent, region.origin())
 }
 
-/// Resolves and closes the current frame; returns its pixels and where they lie in the parent frame.
-fn pop_layer_frame(session: &mut GpuReplaySession<'_>) -> DesignResult<(PooledTexture, Region)> {
-    session.resolve_current_frame()?;
+/// Closes the current frame; returns its samples and where they lie in the parent frame.
+fn pop_layer_samples(session: &mut GpuReplaySession<'_>) -> DesignResult<LayerPixels> {
     let child = session.pop_target_frame()?;
+    let region = region_in_parent(session, &child)?;
+    let (texture, _) = child.into_color();
+    Ok(LayerPixels { texture, region })
+}
+
+fn region_in_parent(session: &GpuReplaySession<'_>, child: &TargetFrame) -> DesignResult<Region> {
     let [px, py] = session.current_frame()?.origin.map(i64::from);
     let ([x, y], [width, height]) = (child.origin.map(i64::from), child.size.map(i64::from));
     let min = [x - px, y - py];
     let max = [min[0] + width, min[1] + height];
-    Ok((child.into_resolved()?, Region { min, max }))
+    Ok(Region { min, max })
+}
+
+/// Closes the current frame; returns the average of its samples, which only raster effects read, and where it lies in the parent frame.
+fn pop_layer_average(session: &mut GpuReplaySession<'_>) -> DesignResult<LayerPixels> {
+    session.resolve_current_frame()?;
+    let child = session.pop_target_frame()?;
+    let region = region_in_parent(session, &child)?;
+    let texture = child.into_resolved()?;
+    Ok(LayerPixels { texture, region })
 }
 
 /// Returns `false`, with nothing opened, when the layer is off-canvas; the dispatcher then jumps past its pop.
@@ -253,28 +264,30 @@ pub fn pop_isolated_layer(
     else {
         return Err(unbalanced(command));
     };
-    let (layer, region) = pop_layer_frame(session)?;
+    let is_blurred = sigma > MIN_SIGMA;
+    let mut layer = if is_blurred {
+        pop_layer_average(session)?
+    } else {
+        pop_layer_samples(session)?
+    };
     if opacity <= 0.0 {
         return Ok(());
     }
-    let seen = session.visible_area(region.min, region.max)?;
-    let layer = match seen {
-        Some(seen) => {
-            let seen = Region::of(seen).within(region);
-            blur_seen(session, layer, sigma, seen, None)?
-        }
-        None => layer,
-    };
+    let region = layer.region;
+    if is_blurred && let Some(seen) = session.visible_area(region.min, region.max)? {
+        let seen = Region::of(seen).within(region);
+        layer.texture = blur_seen(session, layer.texture, sigma, seen, None)?;
+    }
     if blend_mode == BlendMode::Normal {
-        if let Some(backdrop) = blurred_backdrop(session, draw, layers, dl, &bg_blurs)? {
-            return lerp_layer_over_backdrop(session, &layer, backdrop, opacity);
+        if let Some(glass) = blurred_backdrop(session, draw, layers, dl, &bg_blurs)? {
+            return draw_layer(session, &layer, opacity, LayerBlend::OverGlass(&glass));
         }
     } else {
         for spec in &bg_blurs {
             apply_background_blur(session, draw, layers, dl, spec, opacity)?;
         }
     }
-    composite_image(session, &layer, region.origin(), opacity, blend_mode)
+    draw_layer(session, &layer, opacity, LayerBlend::Isolated(blend_mode))
 }
 
 /// Current frame's pixels with every blur applied, over the union of their regions; `None` without an effect.
@@ -284,7 +297,7 @@ fn blurred_backdrop(
     layers: &LayerStack,
     dl: &DisplayList,
     blurs: &[BgBlurSpec],
-) -> DesignResult<Option<(PooledTexture, Region)>> {
+) -> DesignResult<Option<LayerPixels>> {
     let mut covered: Option<Region> = None;
     for spec in blurs {
         if let Some((region, _)) = bg_blur_region(session, dl, spec)? {
@@ -294,41 +307,14 @@ fn blurred_backdrop(
     let Some(whole) = covered else {
         return Ok(None);
     };
-    // Outside of the frame nothing is needed, but its pixels are lerped as they are with every blur in it.
+    // Outside of the frame nothing is needed.
     let frame = Region::full(session.current_frame()?.size);
     let region = whole.intersect(frame).unwrap_or(Region::full([1; 2]));
-    // The caller lerps the whole frame from what is resolved here.
-    session.resolve_current_frame()?;
-    let snapshot = copy_resolved(session, region)?;
-    push_snapshot_frame(session, region, whole, &snapshot)?;
-    drop(snapshot);
+    push_seeded_frame(session, region, whole)?;
     for spec in blurs {
         apply_background_blur(session, draw, layers, dl, spec, 1.0)?;
     }
-    pop_layer_frame(session).map(Some)
-}
-
-/// Lerps the current frame, still as last resolved, towards the full-frame `layer` over `backdrop`.
-fn lerp_layer_over_backdrop(
-    session: &mut GpuReplaySession<'_>,
-    layer: &PooledTexture,
-    (backdrop, region): (PooledTexture, Region),
-    opacity: f32,
-) -> DesignResult<()> {
-    let (pipes, frame) = (session.pipes, session.current_frame()?);
-    let target = frame.size;
-    let (_, resolved) = frame.resolved()?;
-    let (resolved, msaa) = (resolved.clone(), frame.samples().clone());
-    let mode = COMPOSITE_MODE_LAYER_LERP;
-    let uniform = CompositeUniform {
-        opacity,
-        ..region_uniform(mode, region.origin(), region.size(), target)
-    };
-    let (layer, blurred) = (view_of(layer), view_of(&backdrop));
-    let textures = [Some(&layer), Some(&blurred), Some(&msaa)];
-    let pipeline = &pipes.normal_bg_blur_lerp_1x;
-    let result = composite_pass(session, pipeline, RGBA8, target, uniform, textures)?;
-    overwrite_region(session, Region::full(target), &resolved, &view_of(&result))
+    pop_layer_samples(session).map(Some)
 }
 
 /// Same result contract as [`push_isolated_layer`]; the layer starts as a copy of the parent's pixels.
@@ -345,48 +331,38 @@ pub fn push_passthrough_layer(
         return Ok(false);
     };
     let region = needed_region(session, whole, layer.needed)?;
-    let snapshot = copy_region(session, region)?;
-    push_snapshot_frame(session, region, whole, &snapshot)?;
+    push_seeded_frame(session, region, whole)?;
     layers.open.push(Layer::PassThrough {
         opacity: layer.opacity.clamp(0.0, 1.0),
         sigma,
-        snapshot,
     });
     Ok(true)
 }
 
-/// Lerps the parent towards the layer, blurring only the difference between the two.
+/// Fades the parent towards the layer; a layer blur takes the average of the difference between the two.
 pub fn pop_passthrough_layer(
     session: &mut GpuReplaySession<'_>,
     layers: &mut LayerStack,
 ) -> DesignResult<()> {
     let command = "PopPassThroughLayer";
-    let Layer::PassThrough {
-        opacity,
-        sigma,
-        snapshot,
-    } = layers.close(session, command)?
-    else {
+    let Layer::PassThrough { opacity, sigma } = layers.close(session, command)? else {
         return Err(unbalanced(command));
     };
-    let (layer, region) = pop_layer_frame(session)?;
+    if sigma <= MIN_SIGMA {
+        let layer = pop_layer_samples(session)?;
+        if opacity <= 0.0 {
+            return Ok(());
+        }
+        return draw_layer(session, &layer, opacity, LayerBlend::Seeded);
+    }
+    let LayerPixels { texture, region } = pop_layer_average(session)?;
     if opacity <= 0.0 {
         return Ok(());
     }
-    let base = view_of(&snapshot);
-    let result = if sigma > MIN_SIGMA {
-        add_blurred_delta(session, &layer, &snapshot, sigma, opacity)?
-    } else {
-        let (pipeline, size) = (&session.pipes.passthrough_lerp_1x, region.size());
-        let uniform = CompositeUniform {
-            opacity,
-            ..region_uniform(COMPOSITE_MODE_PASSTHROUGH_LERP, [0; 2], size, size)
-        };
-        let layer = view_of(&layer);
-        let textures = [Some(&layer), Some(&base), None];
-        composite_pass(session, pipeline, RGBA8, size, uniform, textures)?
-    };
-    overwrite_region(session, region, &base, &view_of(&result))
+    // The parent has not changed since the layer started with its pixels.
+    let snapshot = copy_region(session, region)?;
+    let result = add_blurred_delta(session, &texture, &snapshot, sigma, opacity)?;
+    overwrite_region(session, region, &view_of(&snapshot), &view_of(&result))
 }
 
 /// Opens the mask source, or clips the parent by a vector mask whose path the dispatcher has checked.
@@ -442,7 +418,10 @@ fn extract_mask(
     session: &mut GpuReplaySession<'_>,
     kind: MaskKind,
 ) -> DesignResult<(PooledTexture, Region)> {
-    let (source, region) = pop_layer_frame(session)?;
+    let LayerPixels {
+        texture: source,
+        region,
+    } = pop_layer_average(session)?;
     let (pipeline, size) = (&session.pipes.mask_extract_r8_1x, region.size());
     let luminance = kind == MaskKind::Luminance;
     let uniform = CompositeUniform {
@@ -466,12 +445,17 @@ pub fn pop_mask_group(
     let Layer::MaskContent { coverage } = layers.close(session, command)? else {
         return Err(unbalanced(command));
     };
-    let (content, region) = pop_layer_frame(session)?;
-    let (origin, size) = (region.origin(), region.size());
     let Some(coverage) = coverage else {
-        composite_image(session, &content, origin, 1.0, BlendMode::Normal)?;
+        let content = pop_layer_samples(session)?;
+        let blend = LayerBlend::Isolated(BlendMode::Normal);
+        draw_layer(session, &content, 1.0, blend)?;
         return draw.pop_clip(session);
     };
+    let LayerPixels {
+        texture: content,
+        region,
+    } = pop_layer_average(session)?;
+    let (origin, size) = (region.origin(), region.size());
     let pipeline = &session.pipes.mask_apply_1x;
     let uniform = region_uniform(COMPOSITE_MODE_MASK_APPLY, [0; 2], size, size);
     let (content_view, coverage_view) = (view_of(&content), view_of(&coverage));

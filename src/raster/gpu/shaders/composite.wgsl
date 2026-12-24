@@ -92,12 +92,6 @@ fn lerp_premul(d: vec4<u32>, s: vec4<u32>, t: f32) -> vec4<f32> {
     return clamp(round_half_away(mixed), vec4<f32>(0.0), vec4<f32>(255.0)) / 255.0;
 }
 
-// S2 of 8-bit colours; b * (255 - fa) / 255 is never halfway, so integers give the same bytes.
-fn source_over(fg: vec4<u32>, bg: vec4<u32>) -> vec4<u32> {
-    let sum = fg + (bg * (255u - fg.a) + vec4<u32>(127u)) / vec4<u32>(255u);
-    return min(sum, vec4<u32>(255u));
-}
-
 // tex_a: blurred backdrop region; tex_c_msaa: original backdrop in target pixels, returned as is outside the region.
 @fragment
 fn fs_bg_blur_lerp_msaa(
@@ -127,29 +121,12 @@ fn fs_overwrite_changed(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<
     return from_bytes(bytes);
 }
 
-// tex_a: full-target layer; tex_b: blurred backdrop region; tex_c_msaa: original backdrop, averaged per pixel.
+// tex_a: layer; tex_b: what lies below it, of the same size.
 @fragment
-fn fs_normal_bg_blur_lerp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_layer_over(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let at = target_texel(pos);
-    let region_at = region_texel(pos);
-    let dst = msaa_average(at);
-    var backdrop = dst;
-    if in_region(region_at) {
-        backdrop = to_bytes(textureLoad(tex_b, region_at, 0));
-    }
     let layer = to_bytes(textureLoad(tex_a, at, 0));
-    return lerp_premul(dst, source_over(layer, backdrop), opacity());
-}
-
-// tex_a: PassThrough layer region; tex_b: destination snapshot in target pixels, returned as is outside the region.
-@fragment
-fn fs_passthrough_lerp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let dst = to_bytes(textureLoad(tex_b, target_texel(pos), 0));
-    let at = region_texel(pos);
-    if !in_region(at) {
-        return from_bytes(dst);
-    }
-    return lerp_premul(dst, to_bytes(textureLoad(tex_a, at, 0)), opacity());
+    return from_bytes(over(layer, to_bytes(textureLoad(tex_b, at, 0))));
 }
 
 // tex_a: mask source. Luminance keeps tiny-skia's f32 order because ceil() exposes its last-bit rounding.

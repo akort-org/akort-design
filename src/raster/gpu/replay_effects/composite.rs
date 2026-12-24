@@ -9,7 +9,7 @@ use super::super::pack::{
     PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
 };
 use super::super::pipelines::paint_uniform_binding;
-use super::super::replay_state::{FrameArea, GpuReplaySession, UploadSlice};
+use super::super::replay_state::{GpuReplaySession, UploadSlice};
 use super::passes::{
     Region, begin_cleared_pass, bind_group, composite_groups, covers_cost, region_uniform,
     size_of_texture, to_f32, view_of,
@@ -20,25 +20,9 @@ use crate::raster::display_list::PathFillRule;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::PaintSpace;
 
-/// Writes the 1x `image` to every sample of the current frame, which must be new and without clips.
-pub(super) fn seed_frame(
-    session: &mut GpuReplaySession<'_>,
-    image: &wgpu::TextureView,
-) -> DesignResult<()> {
-    let size = session.current_frame()?.size;
-    let area = FrameArea::full(size);
-    session.charge(covers_cost(1, 2, size))?;
-    // At opacity 1 the MSAA backdrop has weight 0, so its dummy never shows.
-    let uniform = region_uniform(COMPOSITE_MODE_BG_BLUR_LERP, [0; 2], size, size);
-    let image = composite_groups(session, uniform, [Some(image), None, None])?;
-    let pipeline = &session.pipes.bg_blur_lerp_full_4x.unclipped;
-    image.draw(session.frame_pass(area)?, pipeline);
-    Ok(())
-}
-
-/// Replaces the pixels of `region` that differ between `base`, the region as last resolved, and the 1x `image`.
+/// Replaces the pixels of `region` that differ between `base`, the region as last resolved, and the 1x `image`, under the active clips.
 ///
-/// Draws under the active clips; pixels that are equal in both keep their separate samples.
+/// Pixels that are equal in both keep their separate samples.
 pub(super) fn overwrite_region(
     session: &mut GpuReplaySession<'_>,
     region: Region,
@@ -50,26 +34,12 @@ pub(super) fn overwrite_region(
         return Ok(());
     };
     let clipped = session.sync_clips(visible)?;
-    // Two loads each, charged per sample.
-    let draws = 1 + u64::from(clipped);
-    session.charge(covers_cost(draws, 2 * draws, visible.size()))?;
+    session.charge(covers_cost(1, 2, visible.size()))?;
     let mode = COMPOSITE_MODE_BG_BLUR_LERP;
     let uniform = region_uniform(mode, region.origin(), region.size(), target);
-    let levelled = if clipped {
-        let textures = [Some(base), Some(image), None];
-        Some(composite_groups(session, uniform, textures)?)
-    } else {
-        None
-    };
     let image = composite_groups(session, uniform, [Some(image), Some(base), None])?;
-
-    let pipelines = &pipes.overwrite_changed_4x;
-    let pass = session.frame_pass(visible)?;
-    if let Some(levelled) = &levelled {
-        // Levelling the changed pixels first makes a partly clipped one mix old and new by coverage, like the CPU.
-        levelled.draw(pass, &pipelines.unclipped);
-    }
-    image.draw(pass, pipelines.select(clipped));
+    let pipeline = pipes.overwrite_changed_4x.select(clipped);
+    image.draw(session.frame_pass(visible)?, pipeline);
     Ok(())
 }
 

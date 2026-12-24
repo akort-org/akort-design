@@ -18,6 +18,11 @@ pub const COMPOSITE_WGSL: &str =
     concat!(include_str!("exact.wgsl"), include_str!("composite.wgsl"));
 pub const RESOLVE_WGSL: &str = include_str!("resolve.wgsl");
 pub const CANVAS_WGSL: &str = concat!(include_str!("exact.wgsl"), include_str!("canvas.wgsl"));
+pub const LAYER_WGSL: &str = concat!(
+    include_str!("exact.wgsl"),
+    include_str!("blend_modes.wgsl"),
+    include_str!("layer.wgsl")
+);
 pub const TENT_WGSL: &str = concat!(
     include_str!("exact.wgsl"),
     include_str!("blend_modes.wgsl"),
@@ -25,7 +30,7 @@ pub const TENT_WGSL: &str = concat!(
 );
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-const MODULES: [(&str, &str); 9] = [
+const MODULES: [(&str, &str); 10] = [
     ("stencil.wgsl", STENCIL_WGSL),
     ("paint.wgsl", PAINT_WGSL),
     ("blend.wgsl", BLEND_WGSL),
@@ -35,6 +40,7 @@ const MODULES: [(&str, &str); 9] = [
     ("resolve.wgsl", RESOLVE_WGSL),
     ("tent.wgsl", TENT_WGSL),
     ("canvas.wgsl", CANVAS_WGSL),
+    ("layer.wgsl", LAYER_WGSL),
 ];
 
 #[cfg(test)]

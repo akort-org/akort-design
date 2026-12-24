@@ -40,6 +40,16 @@ pub fn fade(layer: [u8; 4], destination: [u8; 4], opacity: u8) -> [u8; 4] {
     })
 }
 
+/// S6p: a layer that started with the pixels of its parent, faded over them by a stored opacity.
+pub fn fade_seeded(layer: [u8; 4], parent: [u8; 4], opacity: u8) -> [u8; 4] {
+    let opacity = u32::from(opacity);
+    std::array::from_fn(|channel| {
+        let sum =
+            u32::from(layer[channel]) * opacity + u32::from(parent[channel]) * (255 - opacity);
+        saturate((2 * sum + 255) / 510)
+    })
+}
+
 fn saturate(value: u32) -> u8 {
     value.min(255) as u8
 }

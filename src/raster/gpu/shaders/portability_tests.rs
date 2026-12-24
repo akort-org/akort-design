@@ -49,7 +49,7 @@ const IMAGE: Debts = &[
 const LERP: Debts = &[("lerp_premul", "4b")];
 
 /// Entry points that may keep such operations for now; a clean function must leave the list.
-const TO_CLEAN: [(&str, &str, &[Debts]); 13] = [
+const TO_CLEAN: [(&str, &str, &[Debts]); 11] = [
     ("paint.wgsl", "fs_paint_direct", &[IMAGE]),
     ("paint.wgsl", "fs_paint_direct_high_winding", &[IMAGE]),
     ("blend.wgsl", "fs_paint_blend_msaa", &[GRADIENT, IMAGE]),
@@ -59,8 +59,6 @@ const TO_CLEAN: [(&str, &str, &[Debts]); 13] = [
         &[GRADIENT, IMAGE],
     ),
     ("composite.wgsl", "fs_bg_blur_lerp_msaa", &[LERP]),
-    ("composite.wgsl", "fs_normal_bg_blur_lerp", &[LERP]),
-    ("composite.wgsl", "fs_passthrough_lerp", &[LERP]),
     (
         "composite.wgsl",
         "fs_shadow_tint_knockout",

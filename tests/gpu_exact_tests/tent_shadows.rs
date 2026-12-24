@@ -245,12 +245,6 @@ fn stacked_shadows_blend_one_after_the_other() {
     }
 }
 
-/// Average of the samples of a texel, as a closing layer takes it today.
-fn averaged(samples: [[u8; 4]; 4]) -> [u8; 4] {
-    let sum = |c: usize| samples.iter().map(|s| u32::from(s[c])).sum::<u32>();
-    std::array::from_fn(|c| ((sum(c) + 2) / 4) as u8)
-}
-
 /// The shadow in a layer over `bounds`, or over the bounds that the renderer derives.
 fn layered(shadow: &Shadow, bounds: Option<[f32; 4]>) -> DisplayList {
     list(|b| {
@@ -274,12 +268,12 @@ fn layer_reference(view: View, shadow: &Shadow, kept: [i32; 4]) -> Vec<[u8; 4]> 
     let per_px = if view.canvas == Canvas::Double { 2 } else { 1 };
     let [left, top, right, bottom] = kept.map(|v| v * per_px);
     four_passes(view, |at| {
-        let (texel, _) = texel_and_pass(view, at);
+        let (texel, pass) = texel_and_pass(view, at);
         let inside = (left..right).contains(&texel[0]) && (top..bottom).contains(&texel[1]);
         if !inside {
             return [0; 4];
         }
-        averaged(std::array::from_fn(|pass| samples.source(texel, pass)))
+        samples.source(texel, pass)
     })
 }
 

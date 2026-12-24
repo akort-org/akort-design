@@ -77,7 +77,7 @@ fn recorded(in_layer: bool, draw: impl Fn(&mut DisplayListBuilder)) -> DisplayLi
 }
 
 /// Compares the frame in one piece and, where it is supersampled, in slices.
-fn assert_whole_and_sliced(
+pub fn assert_whole_and_sliced(
     gpu: &mut Gpu,
     what: &str,
     dl: &DisplayList,
@@ -226,16 +226,17 @@ fn stacks_of_translucent_solids_are_exact_on_every_sample() {
     }
 }
 
-/// Layers and the coverage of Booleans still average their samples, so all edges lie between pixels.
+/// The coverage of Booleans still averages its samples, so their edges lie between pixels.
 #[test]
 fn stacks_in_layers_and_of_booleans_are_exact_inside() {
     let Some(mut gpu) = Gpu::open("stacks_in_layers_and_of_booleans_are_exact_inside") else {
         return;
     };
-    let cards = STACK.map(|(rect, ink, opacity)| (rect.map(|v| v / 16 * 16), ink, opacity));
+    let whole = STACK.map(|(rect, ink, opacity)| (rect.map(|v| v / 16 * 16), ink, opacity));
     let view = view(STACK_SIZE, Canvas::Double);
-    let expected = four_passes(view, |at| stacked([0; 4], &cards, at));
     for (as_boolean, in_layer) in [(false, true), (true, false), (true, true)] {
+        let cards = if as_boolean { whole } else { STACK };
+        let expected = four_passes(view, |at| stacked([0; 4], &cards, at));
         let dl = recorded(in_layer, |b| {
             for (rect, ink, opacity) in cards {
                 let path = wound_rect(b, rect, 1);
@@ -366,8 +367,7 @@ fn images_blend_exactly_whatever_their_alpha() {
                 ]
                 .map(|how| (way, how))
             }) {
-                // An edge inside of a texel needs separate samples in the layer.
-                if shift > 0 && (in_layer || canvas == Canvas::Single) {
+                if shift > 0 && canvas == Canvas::Single {
                     continue;
                 }
                 let dl = recorded(in_layer, |b| {

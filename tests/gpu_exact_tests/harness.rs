@@ -215,6 +215,8 @@ impl Gpu {
         let output =
             render_display_list_to_texture(self.resources(), dl, view.target(), &mut found)
                 .unwrap();
+        // Idle textures of the frames before stay charged and could leave no room for the staging buffer.
+        self.pool.trim();
         let ([width, height], vram) = (view.size, self.ctx.vram_budget());
         let (ctx, texture) = (&self.ctx, output.texture());
         let (pixels, _reservation) =

@@ -16,7 +16,7 @@ pub use blur::run_exact_or_pyramid_blur;
 pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
 use blur::{add_blurred_delta, blur_seen};
 pub(super) use canvas::CanvasPipelines;
-use canvas::canvas_behind;
+use canvas::{canvas_area, canvas_behind};
 use composite::{composite_image, lerp_into_path, overwrite_region, seed_frame};
 pub(super) use passes::Region;
 use passes::{
@@ -525,11 +525,16 @@ pub fn apply_background_blur(
     if flat.is_empty() {
         return Ok(());
     }
-    let (frame, seen) = (session.current_frame()?.size, Region::of(seen));
+    // The plan has every frame hold all that the pixels which matter read, so the others need no blur.
+    let Some(held) = canvas_area(session, layers)? else {
+        return Ok(());
+    };
+    let Some(seen) = Region::of(seen).intersect(held) else {
+        return Ok(());
+    };
     let fill = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
     let reach = i64::from(blur_support(sigma) + blur_support(fill));
-    // The frames hold all of this around pixels that matter; other pixels may come out wrong.
-    let read = Region::full(frame).intersect(seen.widened([reach; 2]));
+    let read = held.intersect(seen.widened([reach; 2]));
     let read = read.and_then(|read| read.intersect(whole)).unwrap_or(seen);
     let region = read.on_blur_grid(whole, sigma);
     let canvas = canvas_behind(session, draw, layers, dl, region, whole)?;

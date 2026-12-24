@@ -1,6 +1,10 @@
-//! Draws that blend share one copy of the frame below them; random scenes look the same as with a new copy for every draw.
+//! Random scenes look the same with one shared copy of the frame below its blending draws as with a new copy for every draw, and the same in slices as whole.
 
-use akort_design::ir::{BlendMode, BooleanOp, FigmaRounding, MaskKind, Transform2D};
+use std::collections::BTreeSet;
+
+use akort_design::ir::{
+    BlendMode, BooleanOp, CapabilityDiagnostic, FigmaRounding, MaskKind, Transform2D,
+};
 use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
     BgBlurSpec, BooleanExpr, DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule,
@@ -14,6 +18,7 @@ use super::harness::{Canvas, Gpu, View, assert_exact, unit};
 /// Two tiles in both directions on the canvas.
 const SIZE: [u32; 2] = [290, 330];
 const SCENES: u32 = 48;
+const MANY_SCENES: u32 = 3000;
 const RULE: PathFillRule = PathFillRule::NonZero;
 
 const MODES: [BlendMode; 18] = [
@@ -63,8 +68,10 @@ impl Random {
 
 /// One random list; every group it opens is closed again.
 struct Scene<'b> {
-    /// Whether layers may lie over a background blur, which slices cannot always draw under a clip.
-    glass_layers: bool,
+    /// Whether some shapes are turned.
+    turns: bool,
+    /// Whether this lies behind an export, where nothing is ever recorded that reads what is below it.
+    is_behind: bool,
     random: &'b mut Random,
     list: &'b mut DisplayListBuilder,
 }
@@ -85,7 +92,11 @@ impl Scene<'_> {
             path.push_rect(bounds);
         }
         let path = self.list.push_tiny_skia_path(&path.finish().unwrap());
-        let turn = if self.random.chance(30) { 0.4_f32 } else { 0.0 };
+        let turn = if self.random.chance(30) && self.turns {
+            0.4_f32
+        } else {
+            0.0
+        };
         let (sin, cos) = turn.sin_cos();
         let transform = Transform2D {
             m00: cos,
@@ -212,7 +223,7 @@ impl Scene<'_> {
     }
 
     fn isolated(&mut self, depth: u32) {
-        let glass = self.glass_layers && self.random.chance(20);
+        let glass = self.random.chance(20);
         let cmd = PaintCmd::PushIsolatedLayer {
             opacity: self.opacity(),
             blend_mode: self.random.mode(),
@@ -275,6 +286,7 @@ impl Scene<'_> {
                 0..=4 => self.fill(),
                 5 => self.boolean(),
                 6 => self.shadow(),
+                7 if self.is_behind => self.fill(),
                 7 => {
                     let (spec, opacity) = (self.glass(), self.opacity());
                     self.push(PaintCmd::BackgroundBlur { spec, opacity });
@@ -294,12 +306,13 @@ fn builder(background: Option<[u8; 4]>) -> DisplayListBuilder {
 }
 
 /// Half of the scenes are exports with a page and blending ancestors behind them.
-fn scene(random: &mut Random, glass_layers: bool) -> DisplayList {
+fn scene(random: &mut Random, turns: bool) -> DisplayList {
     let mut list = builder(None);
     if random.chance(50) {
         let mut below = builder(Some([90, 140, 60, 255]));
         let mut page = Scene {
-            glass_layers,
+            turns,
+            is_behind: true,
             random: &mut *random,
             list: &mut below,
         };
@@ -307,7 +320,8 @@ fn scene(random: &mut Random, glass_layers: bool) -> DisplayList {
         list.set_underlay(below.finish());
     }
     let mut all = Scene {
-        glass_layers,
+        turns,
+        is_behind: false,
         random,
         list: &mut list,
     };
@@ -315,19 +329,19 @@ fn scene(random: &mut Random, glass_layers: bool) -> DisplayList {
     list.finish()
 }
 
-#[test]
-fn shared_backdrops_are_never_stale() {
-    let Some(mut gpu) = Gpu::open("shared_backdrops_are_never_stale") else {
-        return;
-    };
-    let mut random = Random(0x1d87_2b41);
-    for index in 0..SCENES {
-        let grids: &[[u32; 2]] = if index % 2 == 0 {
-            &[[1, 1]]
-        } else {
-            &[[1, 2], [2, 2]]
-        };
-        let dl = scene(&mut random, grids.len() == 1);
+/// The kinds of approximation in the frame; how it was cut is not one.
+fn codes(found: &[CapabilityDiagnostic]) -> BTreeSet<&str> {
+    let codes = found.iter().map(|d| d.code.as_str());
+    codes.filter(|code| *code != "GpuTestSlices").collect()
+}
+
+/// Compares every scene, drawn whole and in slices with shared backdrops, with the whole one whose draws each copy their own.
+fn compare(gpu: &mut Gpu, seed: u32, scenes: u32) {
+    let mut random = Random(seed);
+    // llvmpipe misjudges samples right on long oblique edges, in whole canvases too.
+    let turns = !gpu.is_software();
+    for index in 0..scenes {
+        let dl = scene(&mut random, turns);
         let background = [None, Some(unit([200, 60, 90, 180]))][random.below(2) as usize];
         let view = View {
             size: SIZE,
@@ -335,19 +349,34 @@ fn shared_backdrops_are_never_stale() {
             background,
             rounding: FigmaRounding::DEFAULT,
         };
-        for &grid in grids {
+        let mut draw = |grid, always_copy| {
             gpu.force_slices(ForcedSlices::Grid(grid));
-            gpu.always_copy_backdrops(true);
-            let (expected, codes) = gpu.premultiplied_with_diagnostics(&dl, view);
-            gpu.always_copy_backdrops(false);
-            let (actual, found) = gpu.premultiplied_with_diagnostics(&dl, view);
-            assert_exact(
-                &format!("scene {index} in {grid:?}"),
-                view,
-                &actual,
-                &expected,
-            );
-            assert_eq!(found, codes, "scene {index} in {grid:?}");
+            gpu.always_copy_backdrops(always_copy);
+            gpu.premultiplied_with_diagnostics(&dl, view)
+        };
+        let (whole, found) = draw([1, 1], true);
+        for grid in [[1, 1], [1, 2], [2, 2]] {
+            let (actual, same) = draw(grid, false);
+            let what = format!("scene {index} of {seed:#x} in {grid:?}");
+            assert_exact(&what, view, &actual, &whole);
+            assert_eq!(codes(&same), codes(&found), "{what}");
         }
+    }
+}
+
+#[test]
+fn shared_backdrops_and_slices_change_no_random_scene() {
+    let test = "shared_backdrops_and_slices_change_no_random_scene";
+    if let Some(mut gpu) = Gpu::open(test) {
+        compare(&mut gpu, 0x1d87_2b41, SCENES);
+    }
+}
+
+#[test]
+#[ignore = "takes minutes; run it after changes to slices, frames or backdrops"]
+fn shared_backdrops_and_slices_change_none_of_many_random_scenes() {
+    let test = "shared_backdrops_and_slices_change_none_of_many_random_scenes";
+    if let Some(mut gpu) = Gpu::open(test) {
+        compare(&mut gpu, 0x7e57_0002, MANY_SCENES);
     }
 }

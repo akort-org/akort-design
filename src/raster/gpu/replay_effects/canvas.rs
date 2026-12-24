@@ -82,15 +82,10 @@ pub(super) fn canvas_behind(
         },
         None => Ground::Flat([0; 4]),
     };
-    let (root, frames) = (layers.root_frame(), session.target_stack.len());
-    // Another frame holds the pixels of the one below it already.
-    let own = (root..frames).filter(|&at| at + 1 == frames || !layers.continues_parent(at + 1));
-    let canvas = own
-        .collect::<Vec<_>>()
-        .into_iter()
-        .try_fold(ground, |below, at| {
-            frame_over(session, at, &below, region).map(Ground::Samples)
-        })?;
+    let frames = canvas_frames(session, layers).collect::<Vec<_>>();
+    let canvas = frames.into_iter().try_fold(ground, |below, at| {
+        frame_over(session, at, &below, region).map(Ground::Samples)
+    })?;
     let Ground::Samples(canvas) = canvas else {
         return Err(internal("a background blur outside of every frame"));
     };
@@ -104,6 +99,35 @@ pub(super) fn canvas_behind(
         CanvasHoles::Closed => fill_holes(session, canvas),
         CanvasHoles::None | CanvasHoles::LeftOpen => Ok(canvas),
     }
+}
+
+/// The open frames that a canvas consists of, from the root of the list inwards.
+fn canvas_frames(
+    session: &GpuReplaySession<'_>,
+    layers: &LayerStack,
+) -> impl Iterator<Item = usize> {
+    let (root, frames) = (layers.root_frame(), session.target_stack.len());
+    // Another frame holds the pixels of the one below it already.
+    (root..frames).filter(move |&at| at + 1 == frames || !layers.continues_parent(at + 1))
+}
+
+/// The pixels of the current frame that every frame of the canvas holds; `None` when there are none.
+///
+/// A layer may reach beyond the frames below it, for the sake of its blur or because nothing of it shows, so only these have a canvas behind them.
+pub(super) fn canvas_area(
+    session: &GpuReplaySession<'_>,
+    layers: &LayerStack,
+) -> DesignResult<Option<Region>> {
+    let current = session.current_frame()?;
+    let mut area = Some(Region::full(current.size));
+    for index in canvas_frames(session, layers) {
+        let frame = &session.target_stack[index];
+        let corner = [0, 1]
+            .map(|axis: usize| i64::from(current.origin[axis]) - i64::from(frame.origin[axis]));
+        let held = Region::full(frame.size).seen_from(corner);
+        area = area.and_then(|area| area.intersect(held));
+    }
+    Ok(area)
 }
 
 /// S2 of the samples that the open frame `index` has in `region` of the current one over the canvas below it.
@@ -160,7 +184,10 @@ fn underlay_samples(
 ) -> DesignResult<PooledTexture> {
     let ([px, py], [x, y]) = (session.current_frame()?.origin, region.origin());
     let page = clear_color(background_bytes(underlay.background));
-    session.push_target_frame(region.size(), [px + x, py + y], page)?;
+    let origin = [px + x, py + y];
+    session.push_target_frame(region.size(), origin, page)?;
+    let canvas = Region::full(session.target_size);
+    session.current_frame_mut()?.whole = canvas.seen_from(origin.map(i64::from));
     // Its keys are the indices of the commands of one list.
     let strokes = std::mem::take(&mut session.stroke_cache);
     replay_commands(session, underlay)?;

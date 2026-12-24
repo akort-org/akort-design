@@ -30,6 +30,14 @@ pub(super) enum ComponentChange<'a> {
     Variant(&'a NodeRecord),
 }
 
+/// The record of an instance that states what its component gives it as well as what it says itself.
+pub(crate) fn with_component_properties(inst: &NodeRecord, comp: &NodeRecord) -> NodeRecord {
+    let mut own = inst.clone();
+    let flags = OverrideFlags::default();
+    inherit_component_properties(&mut own, comp, ComponentChange::None, flags);
+    own
+}
+
 pub(super) fn inherit_component_properties(
     inst: &mut NodeRecord,
     comp: &NodeRecord,

@@ -1,22 +1,26 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    ComponentPropType as PT, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
+    ComponentPropType as PT, ListStyle, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
     PropertyValue as PV, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
-use super::blob_table::{GuidAllocator, estimate_kiwi_value_bytes};
+use super::MODELED_NODE_CHANGE_FIELDS;
+use super::blob_table::{GuidAllocator, estimate_kiwi_value_bytes, rows_of};
 use super::component_props::{
-    alloc_det, emb_guid, layer_export_error, layer_to_row_fields, parse_wire_guid_str, ref_g,
-    res_id, split_prop, vguid, with_map,
+    alloc_det, component_prop_defs_from_nc, emb_guid, layer_export_error, layer_to_row_fields,
+    parse_wire_guid_str, ref_g, res_id, split_prop, vguid, with_map,
 };
+use super::instance_root::is_root_row;
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_to_kiwi;
+use super::text::text_lines;
 use super::utf::{fractional_position, guid_to_kiwi as g2k, vector_to_kiwi};
+use super::variables::extract_alias_guid;
 use super::wire_images::WireImages;
 
 type GMap = BTreeMap<NodeId, WireGuid>;
@@ -35,10 +39,30 @@ enum ModeledAssignValue {
     Guid(WireGuid),
 }
 
+/// The value of a text property.
+fn text_value(text: &str) -> K {
+    kobj!(
+        "characters" => K::String(text.to_owned()),
+        "lines" => text_lines(text, ListStyle::None),
+    )
+}
+
+/// `varValue`, the only value of a property that Figma still reads.
+fn var_value(data_type: &str, value: K, schema: &KiwiSchema) -> Option<K> {
+    let is_known = |definition| schema.enum_value(definition, data_type).is_some();
+    (is_known("VariableDataType") && is_known("VariableResolvedDataType")).then(|| {
+        kobj!(
+            "dataType" => K::enum_named(data_type),
+            "resolvedDataType" => K::enum_named(data_type),
+            "value" => value,
+        )
+    })
+}
+
 fn prop_assign_kiwi(dg: WireGuid, val: &OV, ids: &GMap, sc: &KiwiSchema) -> Option<K> {
     let (pv, dt, av) = match val {
         OV::Text(s) | OV::Property(PV::String(s)) => {
-            let td = kobj!("characters" => K::String(s.clone()));
+            let td = text_value(s);
             let tv = kobj!("textValue" => td.clone());
             (tv, "TEXT_DATA", kobj!("textDataValue" => td))
         }
@@ -55,15 +79,8 @@ fn prop_assign_kiwi(dg: WireGuid, val: &OV, ids: &GMap, sc: &KiwiSchema) -> Opti
         OV::Opacity(_) | OV::Size { .. } | OV::Property(_) | OV::Layer(_) => return None,
     };
     let mut m = kmap!("defID" => g2k(dg), "value" => pv);
-    let ok = sc.enum_value("VariableDataType", dt).is_some()
-        && sc.enum_value("VariableResolvedDataType", dt).is_some();
-    if ok {
-        let vv = kobj!(
-            "dataType" => K::enum_named(dt),
-            "resolvedDataType" => K::enum_named(dt),
-            "value" => av,
-        );
-        m.insert("varValue".into(), vv);
+    if let Some(value) = var_value(dt, av, sc) {
+        m.insert("varValue".into(), value);
     }
     Some(K::Object(m))
 }
@@ -89,20 +106,31 @@ pub(super) fn export_component_props_and_overrides(
                 (g, None)
             });
             let (dv, s) = (&pd.default_value, pd.default_value.as_str().unwrap_or(""));
-            let tv = || kobj!("textValue" => kobj!("characters" => K::String(s.into())));
-            let (pt, iv) = match pd.prop_type {
-                PT::Boolean => (
-                    "BOOL",
-                    kobj!("boolValue" => K::Bool(dv.as_bool().unwrap_or(false))),
-                ),
-                PT::Text => ("TEXT", tv()),
-                PT::Variant => ("VARIANT", tv()),
+            let empty = || K::Object(BTreeMap::new());
+            let (pt, iv, dt, vv, preferred) = match pd.prop_type {
+                PT::Boolean => {
+                    let value = kobj!("boolValue" => K::Bool(dv.as_bool().unwrap_or(false)));
+                    ("BOOL", value.clone(), "BOOLEAN", value, empty())
+                }
+                PT::Text => {
+                    let (iv, vv) = (text_value(s), text_value(s));
+                    let (iv, vv) = (kobj!("textValue" => iv), kobj!("textDataValue" => vv));
+                    ("TEXT", iv, "TEXT_DATA", vv, empty())
+                }
+                PT::Variant => {
+                    let iv = kobj!("textValue" => text_value(s));
+                    let vv = kobj!("textValue" => K::String(s.into()));
+                    ("VARIANT", iv, "STRING", vv, empty())
+                }
                 PT::InstanceSwap => {
-                    let g = res_id(s, ids);
-                    (
-                        "INSTANCE_SWAP",
-                        g.map_or_else(|| kobj!(), |x| kobj!("guidValue" => g2k(x))),
-                    )
+                    let target = res_id(s, ids).map(g2k);
+                    let iv = target
+                        .clone()
+                        .map_or_else(empty, |g| kobj!("guidValue" => g));
+                    let vv =
+                        target.map_or_else(empty, |g| kobj!("symbolIdValue" => kobj!("guid" => g)));
+                    let preferred = kobj!("instanceSwapValues" => K::Array(vec![]));
+                    ("INSTANCE_SWAP", iv, "SYMBOL_ID", vv, preferred)
                 }
             };
             let mut dm = kmap!(
@@ -111,7 +139,11 @@ pub(super) fn export_component_props_and_overrides(
                 "sortPosition" => K::String(fractional_position(i)),
                 "type" => K::enum_named(pt),
                 "initialValue" => iv,
+                "preferredValues" => preferred,
             );
+            if let Some(value) = var_value(dt, vv, schema) {
+                dm.insert("varValue".into(), value);
+            }
             if let Some(p) = par {
                 dm.insert("parentPropDefId".into(), g2k(p));
             }
@@ -423,6 +455,59 @@ fn raw_top_prop_assignments(raw: &K) -> impl Iterator<Item = &K> {
     direct.chain(from_empty_overrides)
 }
 
+/// Whether the written instance `nc` has the value of `field` that the stored one had.
+fn is_left_alone(field: &str, nc: &BTreeMap<String, K>, raw: &K) -> bool {
+    let (written, stored) = (nc.get(field), raw.field(field));
+    match field {
+        // The order of the entries and what is no binding say nothing here.
+        "variableConsumptionMap" | "parameterConsumptionMap" => bound(written) == bound(stored),
+        // The text has no place for the style of a stroke that is not painted.
+        "strokeWeight" | "strokeAlign" | "strokeCap" | "strokeJoin" | "miterLimit"
+        | "dashPattern" => written == stored || !nc.contains_key("strokePaints"),
+        _ => written == stored,
+    }
+}
+
+/// The variables that a consumption map binds, by field.
+fn bound(map: Option<&K>) -> BTreeSet<(String, WireGuid)> {
+    let entries = rows_of(map, "entries").iter();
+    let bound = entries.filter_map(|entry| {
+        let variable = extract_alias_guid(entry.field("variableData")?)?;
+        Some((entry.field("variableField")?.as_str()?.to_owned(), variable))
+    });
+    bound.collect()
+}
+
+/// What stays of the stored row in which an instance changes itself: every field that the document left alone, even one that repeats the component.
+fn kept_root_fields(nc: &BTreeMap<String, K>, raw: &K) -> BTreeMap<String, K> {
+    let symbol = raw
+        .field("symbolData")
+        .and_then(|data| data.field("symbolID"));
+    let Some(symbol) = symbol.and_then(vguid) else {
+        return BTreeMap::new();
+    };
+    let rows = rows_of(raw.field("symbolData"), "symbolOverrides").iter();
+    let fields = rows
+        .filter(|row| is_root_row(row, symbol))
+        .filter_map(K::as_object)
+        .flatten();
+    let kept = fields.filter_map(|(field, stored)| {
+        // The document has an override of its own for this one, and does not read the assignments of this row.
+        if field == "fillPaints" {
+            return None;
+        }
+        let is_modeled = field != "componentPropAssignments"
+            && MODELED_NODE_CHANGE_FIELDS.contains(&field.as_str());
+        let value = if !is_modeled || is_left_alone(field, nc, raw) {
+            stored
+        } else {
+            nc.get(field)?
+        };
+        Some((field.clone(), value.clone()))
+    });
+    kept.collect()
+}
+
 fn merge_symbol_overrides(
     nc: &mut BTreeMap<String, K>,
     raw_ref: Option<&K>,
@@ -437,6 +522,7 @@ fn merge_symbol_overrides(
                 .as_array()
         })
         .unwrap_or(&[]);
+    let mut kept_root = raw_ref.map_or_else(BTreeMap::new, |raw| kept_root_fields(nc, raw));
     let Some(K::Object(sd_map)) = nc.get_mut("symbolData") else {
         return Ok(());
     };
@@ -495,11 +581,20 @@ fn merge_symbol_overrides(
                 if let Some(raw_path) = raw_ov.field("guidPath") {
                     mod_map.insert("guidPath".to_owned(), raw_path.clone());
                 }
+                if symbol.is_some_and(|symbol| is_root_row(raw_ov, symbol)) {
+                    mod_map.append(&mut kept_root);
+                }
             }
             merged_ovs.push(mod_ov);
             continue;
         }
 
+        if symbol.is_some_and(|symbol| is_root_row(raw_ov, symbol)) {
+            if kept_root.len() > 1 {
+                merged_ovs.push(K::Object(std::mem::take(&mut kept_root)));
+            }
+            continue;
+        }
         if let Some(raw_a) = raw_assigns {
             let preserved_a = merge_assignment_arrays(Vec::new(), raw_a, def_to_canonical);
             if !preserved_a.is_empty()
@@ -566,7 +661,51 @@ pub(super) fn merge_raw_component_prop_assignments(
             nc.insert("componentPropAssignments".to_owned(), arr_val);
         }
     }
+    merge_raw_prop_defs(nc, raw_ref, budget, nc_res)?;
     merge_symbol_overrides(nc, raw_ref, proj_ctx, budget, nc_res)
+}
+
+/// Keeps each stored definition that the document did not change, as the text says less of it, and those without a name.
+fn merge_raw_prop_defs(
+    nc: &mut BTreeMap<String, K>,
+    raw_ref: Option<&K>,
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let raw_defs = rows_of(raw_ref, "componentPropDefs");
+    if raw_defs.is_empty() {
+        return Ok(());
+    }
+    let mut defs = match nc.remove("componentPropDefs") {
+        Some(K::Array(defs)) => defs,
+        _ => Vec::new(),
+    };
+    let read = |def: &K| {
+        component_prop_defs_from_nc(&kobj!("componentPropDefs" => K::Array(vec![def.clone()])))
+    };
+    for raw in raw_defs {
+        let id = raw.field("id").and_then(vguid);
+        let is_nameless = raw
+            .field("name")
+            .and_then(K::as_str)
+            .is_none_or(str::is_empty);
+        let at = defs
+            .iter()
+            .position(|def| def.field("id").and_then(vguid) == id);
+        match at {
+            Some(at) if read(&defs[at]) != read(raw) => continue,
+            None if !is_nameless => continue,
+            _ => reserve_additional(budget, nc_res, estimate_kiwi_value_bytes(raw))?,
+        }
+        match at {
+            Some(at) => defs[at] = raw.clone(),
+            None => defs.push(raw.clone()),
+        }
+    }
+    if !defs.is_empty() {
+        nc.insert("componentPropDefs".to_owned(), K::Array(defs));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

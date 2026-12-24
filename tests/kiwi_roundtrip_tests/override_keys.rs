@@ -348,7 +348,10 @@ fn keyed_rows_are_kept_verbatim_and_written_once_after_an_edit() {
         let overrides = node(&doc, instance).instance_overrides.clone();
         rename(&mut doc, instance, "renamed");
         let edited = export(&doc, &assets);
-        assert_eq!(wire_rows(&edited, local), expected, "{instance}");
+        let mut rows = wire_rows(&edited, local);
+        let name = rows.pop().and_then(|row| row.field("name").cloned());
+        assert_eq!(name, Some(KiwiValue::String("renamed".to_owned())));
+        assert_eq!(rows, expected, "{instance}");
         let (back, _) = import(&edited);
         assert_eq!(node(&back, instance).name, "renamed");
         assert_eq!(node(&back, instance).instance_overrides, overrides);
@@ -469,8 +472,9 @@ fn root_fill_clear_imports_expands_and_survives_two_round_trips() {
 
     rename(&mut doc, "cleared", "cleared and renamed");
     let edited = export(&doc, &assets);
-    let expected = row(&[(1, 10)], vec![("fillPaints", KiwiValue::Array(vec![]))]);
-    assert_eq!(wire_rows(&edited, 40), [expected]);
+    let name = KiwiValue::String("cleared and renamed".to_owned());
+    let changes = vec![("fillPaints", KiwiValue::Array(vec![])), ("name", name)];
+    assert_eq!(wire_rows(&edited, 40), [row(&[(1, 10)], changes)]);
     let symbol = wire_nodes(&edited)[&(1, 40)]
         .field("symbolData")
         .and_then(|sd| sd.field("symbolID"))

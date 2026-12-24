@@ -15,6 +15,7 @@ mod container_flow;
 mod vector_geometry;
 
 use super::export_presets::write_presets;
+use super::instance_root::write_root_row;
 use super::wire_images::{WireImages, names_refused_image};
 use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
 use vector_geometry::export_node_vector_geometry;
@@ -29,9 +30,8 @@ use super::compile_pass::{
 use super::component_props_merge::merge_raw_component_prop_assignments;
 use super::geometry::{compose_export_transform, find_compiled_geometry, transforms_approx_eq};
 use super::layout::{
-    align_to_child_align_self_wire, align_to_stack_align_wire, build_grid_tracks_kiwi,
-    constraint_to_wire, emit_grid_child_align, extract_grid_track_guids, justify_to_wire,
-    reconcile_grid_anchors_on_nc, sizing_to_wire,
+    align_to_child_align_self_wire, build_grid_tracks_kiwi, constraint_to_wire,
+    emit_grid_child_align, extract_grid_track_guids, reconcile_grid_anchors_on_nc, stack_fields,
 };
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::export_node_fills_strokes_effects;
@@ -334,27 +334,7 @@ fn export_node_layout_and_shapes(
     if let Some(al) = &node.auto_layout
         && al.mode != LayoutMode::None
     {
-        let (mode, prim, ctr) = match al.mode {
-            LayoutMode::Horizontal => ("HORIZONTAL", node.layout_sizing_h, node.layout_sizing_v),
-            LayoutMode::Vertical => ("VERTICAL", node.layout_sizing_v, node.layout_sizing_h),
-            LayoutMode::Grid => ("GRID", SizingMode::Fixed, SizingMode::Fixed),
-            LayoutMode::None => ("NONE", SizingMode::Fixed, SizingMode::Fixed),
-        };
-        for (k, v) in [
-            ("stackMode", en(mode)),
-            ("stackSpacing", fl(al.gap)),
-            ("stackVerticalPadding", fl(al.padding.top)),
-            ("stackHorizontalPadding", fl(al.padding.left)),
-            ("stackPaddingBottom", fl(al.padding.bottom)),
-            ("stackPaddingRight", fl(al.padding.right)),
-            ("stackPrimarySizing", en(sizing_to_wire(prim))),
-            ("stackCounterSizing", en(sizing_to_wire(ctr))),
-            ("stackPrimaryAlignItems", en(justify_to_wire(al.justify))),
-            (
-                "stackCounterAlignItems",
-                en(align_to_stack_align_wire(al.align_items)),
-            ),
-        ] {
+        for (k, v) in stack_fields(al, node.layout_sizing_h, node.layout_sizing_v) {
             ins(nc, k, v);
         }
         if al.wrap {
@@ -762,6 +742,7 @@ fn export_one_node(
         c.sha256_to_wire,
         s.alloc,
     )?;
+    write_root_row(&mut nc, doc, node);
     merge_raw_component_prop_assignments(&mut nc, raw_ref, c.proj_ctx, budget, &mut nc_res)?;
     export_node_plugins(
         &mut nc,

@@ -404,6 +404,30 @@ fn same_text_paint(
     }
 }
 
+/// What Figma stores for each line of a text.
+pub(super) fn text_lines(content: &str, list_style: ListStyle) -> KiwiValue {
+    let line_type = match list_style {
+        ListStyle::Ordered => "ORDERED_LIST",
+        ListStyle::Unordered => "UNORDERED_LIST",
+        ListStyle::None => "PLAIN",
+    };
+    let line = |at: usize| {
+        let fields = [
+            ("lineType", KiwiValue::enum_named(line_type)),
+            ("styleId", KiwiValue::Int(0)),
+            ("indentationLevel", KiwiValue::Int(0)),
+            ("sourceDirectionality", KiwiValue::enum_named("AUTO")),
+            ("listStartOffset", KiwiValue::Int(0)),
+            (
+                "isFirstLineOfList",
+                KiwiValue::Bool(at == 0 && list_style != ListStyle::None),
+            ),
+        ];
+        KiwiValue::Object(fields.map(|(name, value)| (name.to_owned(), value)).into())
+    };
+    KiwiValue::Array((0..content.split('\n').count()).map(line).collect())
+}
+
 pub(super) fn build_text_data_kiwi(
     doc: &AkDesignDocument,
     node: &NodeRecord,
@@ -419,30 +443,10 @@ pub(super) fn build_text_data_kiwi(
         KiwiValue::String(text.content.clone()),
     );
 
-    let line_type = match text.list_style {
-        ListStyle::Ordered => "ORDERED_LIST",
-        ListStyle::Unordered => "UNORDERED_LIST",
-        ListStyle::None => "PLAIN",
-    };
-    let line_count = text.content.split('\n').count().max(1);
-    let mut lines = Vec::with_capacity(line_count);
-    for idx in 0..line_count {
-        let mut lm = BTreeMap::new();
-        lm.insert("lineType".to_owned(), KiwiValue::enum_named(line_type));
-        lm.insert("styleId".to_owned(), KiwiValue::Int(0));
-        lm.insert("indentationLevel".to_owned(), KiwiValue::Int(0));
-        lm.insert(
-            "sourceDirectionality".to_owned(),
-            KiwiValue::enum_named("AUTO"),
-        );
-        lm.insert("listStartOffset".to_owned(), KiwiValue::Int(0));
-        lm.insert(
-            "isFirstLineOfList".to_owned(),
-            KiwiValue::Bool(idx == 0 && text.list_style != ListStyle::None),
-        );
-        lines.push(KiwiValue::Object(lm));
-    }
-    td.insert("lines".to_owned(), KiwiValue::Array(lines));
+    td.insert(
+        "lines".to_owned(),
+        text_lines(&text.content, text.list_style),
+    );
 
     let raw_non_solid_paints = extract_raw_override_non_solid_paints(raw_text_data, sha256_to_wire);
     let raw_char_ids: Vec<u32> = raw_text_data

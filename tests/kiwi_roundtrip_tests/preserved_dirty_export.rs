@@ -269,7 +269,7 @@ fn dirty_instance_merges_component_prop_assignments_and_symbol_overrides() {
             1,
             20,
             "INSTANCE",
-            "CardInst",
+            "CardComp",
             vec![
                 ("parentIndex", mk_pi(1, 1, "\"")),
                 ("size", mk_sz(120.0, 40.0)),
@@ -443,7 +443,7 @@ fn dirty_instance_reconciles_empty_guid_path_symbol_override_assignments() {
             1,
             20,
             "INSTANCE",
-            "CardInst",
+            "CardComp",
             vec![
                 ("parentIndex", mk_pi(1, 1, "\"")),
                 ("size", mk_sz(120.0, 40.0)),
@@ -613,7 +613,7 @@ fn dirty_instance_unmodeled_assignment_does_not_steal_modeled_def_slot() {
             1,
             20,
             "INSTANCE",
-            "CardInst",
+            "CardComp",
             vec![
                 ("parentIndex", mk_pi(1, 1, "\"")),
                 ("size", mk_sz(120.0, 40.0)),

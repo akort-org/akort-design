@@ -11,6 +11,7 @@ mod geometry;
 mod import_media;
 mod import_pass;
 mod import_resources;
+mod instance_root;
 pub(crate) mod internal_components;
 mod layout;
 mod legacy_upgrade;

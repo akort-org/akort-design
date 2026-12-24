@@ -159,6 +159,40 @@ pub(super) fn sizing_to_wire(s: SizingMode) -> &'static str {
     }
 }
 
+/// How a container lays out its children, without what only a wrapping or grid layout has.
+pub(super) fn stack_fields(
+    layout: &AutoLayout,
+    horizontal: SizingMode,
+    vertical: SizingMode,
+) -> [(&'static str, KiwiValue); 10] {
+    let (mode, primary, counter) = match layout.mode {
+        LayoutMode::Horizontal => ("HORIZONTAL", horizontal, vertical),
+        LayoutMode::Vertical => ("VERTICAL", vertical, horizontal),
+        LayoutMode::Grid => ("GRID", SizingMode::Fixed, SizingMode::Fixed),
+        LayoutMode::None => ("NONE", SizingMode::Fixed, SizingMode::Fixed),
+    };
+    let word = |word: &str| KiwiValue::enum_named(word);
+    let number = KiwiValue::Float;
+    [
+        ("stackMode", word(mode)),
+        ("stackSpacing", number(layout.gap)),
+        ("stackVerticalPadding", number(layout.padding.top)),
+        ("stackHorizontalPadding", number(layout.padding.left)),
+        ("stackPaddingBottom", number(layout.padding.bottom)),
+        ("stackPaddingRight", number(layout.padding.right)),
+        ("stackPrimarySizing", word(sizing_to_wire(primary))),
+        ("stackCounterSizing", word(sizing_to_wire(counter))),
+        (
+            "stackPrimaryAlignItems",
+            word(justify_to_wire(layout.justify)),
+        ),
+        (
+            "stackCounterAlignItems",
+            word(align_to_stack_align_wire(layout.align_items)),
+        ),
+    ]
+}
+
 pub(super) fn extract_grid_track_guids(nc: &KiwiValue, field: &str) -> Vec<WireGuid> {
     let Some(entries) = nc
         .field(field)

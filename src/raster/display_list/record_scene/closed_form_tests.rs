@@ -377,12 +377,13 @@ fn a_stroke_that_leaves_the_fill_does_not() {
 }
 
 #[test]
-fn unblurred_and_blended_shadows_keep_their_path() {
+fn unblurred_and_blended_shadows_keep_an_outline() {
     let mut root = shadowed(NodeKind::Rectangle, &[]);
     root.effects = vec![drop_shadow(0.0, SPREAD), inner_shadow(0.0, SPREAD)];
     let list = record(vec![root.clone()]);
-    let is_path = |(source, _): &(EffectSource, f32)| matches!(source, EffectSource::Path { .. });
-    assert!(sources(&list).iter().all(is_path));
+    let is_spread =
+        |(source, _): &(EffectSource, f32)| matches!(source, EffectSource::SpreadPath { .. });
+    assert!(sources(&list).iter().all(is_spread));
     assert_eq!(gaussians(&list), 0);
 
     root.effects = vec![
@@ -714,4 +715,42 @@ fn a_drop_shadow_that_the_lattice_draws_exactly_is_not_reported() {
     assert_eq!(reported(NodeKind::Vector, 3.9, 0.0), 1);
     // Figma draws no spread of a vector.
     assert_eq!(reported(NodeKind::Vector, 4.0, SPREAD), 0);
+}
+
+/// Boxes of the outlines that cast the drop shadow and hide it, in the space of the node.
+fn cast_and_own_boxes(list: &DisplayList) -> [[f32; 4]; 2] {
+    let (source, _) = sources(list)[0];
+    let EffectSource::SpreadPath {
+        path, spread_path, ..
+    } = source
+    else {
+        panic!("expected an outline of its own, got {source:?}");
+    };
+    [spread_path, path].map(|path| list.path(path).unwrap().bounds)
+}
+
+#[test]
+fn a_turned_square_grows_by_its_spread_with_square_corners() {
+    let mut root = shadowed(NodeKind::Rectangle, &[]);
+    let ts = [0.6, -0.8, 0.8, 0.6];
+    [
+        root.transform.m00,
+        root.transform.m01,
+        root.transform.m10,
+        root.transform.m11,
+    ] = ts;
+    root.effects = vec![drop_shadow(8.0, SPREAD)];
+    let list = record(vec![root]);
+    let expected = [[-3.0, -3.0, 43.0, 33.0], [0.0, 0.0, 40.0, 30.0]];
+    assert_eq!(cast_and_own_boxes(&list), expected);
+    let EffectSource::SpreadPath { spread_path, .. } = sources(&list)[0].0 else {
+        panic!("checked above");
+    };
+    assert!(
+        list.path(spread_path)
+            .unwrap()
+            .points
+            .contains(&[-3.0, -3.0])
+    );
+    assert_eq!(gaussians(&list), 0);
 }

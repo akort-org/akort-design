@@ -136,27 +136,19 @@ pub(crate) fn has_round_outline(node: &NodeRecord) -> bool {
     }
 }
 
-/// Gives a round shape that is grown by `outset` (or shrunk, if negative) the outline Figma draws:
+/// The outline of a node that is grown by `outset` (or shrunk, if negative), as Figma draws it:
 /// each radius changes by the same amount, square corners stay square, and round ones are cubics and no circles.
-fn spread_source(
+///
+/// `None` for a part of an ellipse, for sizes out of all proportion, and where nothing is left.
+fn grown_outline(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
-    source: EffectSource,
     [w, h]: [f32; 2],
     outset: f32,
-) -> DesignResult<EffectSource> {
-    let EffectSource::Path {
-        path,
-        fill_rule,
-        transform,
-    } = source
-    else {
-        return Ok(source);
-    };
-    // False for NaN and infinity too, which the replays count as no spread.
-    let has_outline = outset != 0.0 && outset.abs() <= MAX_SPREAD_OUTLINE;
-    if !has_outline || !has_round_outline(node) {
-        return Ok(source);
+) -> DesignResult<Option<PathId>> {
+    let is_whole = node.kind != NodeKind::Ellipse || has_round_outline(node);
+    if !(is_whole && outset.is_finite() && outset.abs() <= MAX_SPREAD_OUTLINE) {
+        return Ok(None);
     }
     let radius = |r: f32| if r > 1e-4 { (r + outset).max(0.0) } else { 0.0 };
     let radii = node.corner_radii;
@@ -171,18 +163,45 @@ fn spread_source(
         corner_smoothing: node.corner_smoothing,
         ..NodeRecord::default()
     };
-    let outline = ctx
-        .build_node_path_for_ctx(&grown, w + 2.0 * outset, h + 2.0 * outset)?
-        .and_then(|path| path.transform(Transform::from_translate(-outset, -outset)));
-    // Shrunk to nothing: eroding the shape itself leaves nothing either.
-    let Some(outline) = outline else {
-        return Ok(source);
-    };
-    Ok(EffectSource::SpreadPath {
+    let (w, h) = (w + 2.0 * outset, h + 2.0 * outset);
+    if w <= 0.0 || h <= 0.0 {
+        return Ok(None);
+    }
+    let outline = ctx.build_node_path_for_ctx(&grown, w, h)?;
+    let moved =
+        outline.and_then(|path| path.transform(Transform::from_translate(-outset, -outset)));
+    moved.map(|path| ctx.push_skia_path(&path)).transpose()
+}
+
+/// Gives a shape whose spread is `outset` its grown outline.
+fn spread_source(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    source: EffectSource,
+    size: [f32; 2],
+    outset: f32,
+) -> DesignResult<EffectSource> {
+    let EffectSource::Path {
         path,
-        spread_path: ctx.push_skia_path(&outline)?,
         fill_rule,
         transform,
+    } = source
+    else {
+        return Ok(source);
+    };
+    // False for NaN and infinity too, which the replays count as no spread.
+    if !(outset.is_finite() && outset != 0.0) {
+        return Ok(source);
+    }
+    // Shrunk to nothing: eroding the shape itself leaves nothing either.
+    Ok(match grown_outline(ctx, node, size, outset)? {
+        Some(spread_path) => EffectSource::SpreadPath {
+            path,
+            spread_path,
+            fill_rule,
+            transform,
+        },
+        None => source,
     })
 }
 

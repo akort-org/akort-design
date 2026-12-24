@@ -22,7 +22,7 @@ const MODES: [BlendMode; 17] = [
 
 type Rgb64 = [f64; 3];
 
-/// The W3C formula of a separable mode, on straight colours; `None` for the four others.
+/// The formula of a separable mode, W3C's but for soft light, on straight colours; `None` for the four others.
 fn separable(mode: BlendMode, cb: f64, cs: f64) -> Option<f64> {
     let hard_light = |cb: f64, cs: f64| {
         if cs <= 0.5 {
@@ -47,15 +47,9 @@ fn separable(mode: BlendMode, cb: f64, cs: f64) -> Option<f64> {
         BlendMode::ColorDodge => (cb / (1.0 - cs)).min(1.0),
         BlendMode::Overlay => hard_light(cs, cb),
         BlendMode::HardLight => hard_light(cb, cs),
-        BlendMode::SoftLight if cs <= 0.5 => cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb),
-        BlendMode::SoftLight => {
-            let d = if cb <= 0.25 {
-                ((16.0 * cb - 12.0) * cb + 4.0) * cb
-            } else {
-                cb.sqrt()
-            };
-            cb + (2.0 * cs - 1.0) * (d - cb)
-        }
+        // Figma's formula, whose halves are swapped against W3C.
+        BlendMode::SoftLight if cs <= 0.5 => (cb - (1.0 - 2.0 * cs) * (cb.sqrt() - cb)).max(0.0),
+        BlendMode::SoftLight => cb + (2.0 * cs - 1.0) * cb * (1.0 - cb),
         BlendMode::Difference => (cb - cs).abs(),
         BlendMode::Exclusion => cb + cs - 2.0 * cb * cs,
         _ => return None,
@@ -142,6 +136,17 @@ const COLORS: [[u8; 3]; 10] = [
 /// Fails unless the byte is what S1 gives for some value within `slack` of the exact one.
 fn assert_near(mode: BlendMode, s: [u8; 4], d: [u8; 4]) {
     const SLACK: f64 = 1e-6;
+    if let Some(found) = blend_on_card(mode, s, d) {
+        // Half a byte of rounding; Linear dodge has no W3C mixing and is checked on its own.
+        let exact = composed(mode, s, d).map(|v| v * 255.0);
+        let is_near = (0..4).all(|c| (f64::from(found[c]) - exact[c]).abs() < 0.501);
+        let is_sum = mode == BlendMode::LinearDodge;
+        assert!(
+            is_near || is_sum,
+            "{mode:?} of {s:?} over {d:?}: {found:?} instead of {exact:?}"
+        );
+        return;
+    }
     let (actual, exact) = (blend(mode, s, d), composed(mode, s, d));
     for c in 0..4 {
         let [low, high] = [-SLACK, SLACK].map(|by| store((exact[c] + by) as f32));
@@ -153,7 +158,7 @@ fn assert_near(mode: BlendMode, s: [u8; 4], d: [u8; 4]) {
 }
 
 #[test]
-fn every_mode_stores_the_w3c_formula() {
+fn every_mode_stores_its_formula() {
     for mode in MODES {
         for (cs, cb) in COLORS.iter().flat_map(|cs| COLORS.map(|cb| (*cs, cb))) {
             for (sa, da) in LEVELS.iter().flat_map(|sa| LEVELS.map(|da| (*sa, da))) {
@@ -181,7 +186,14 @@ fn a_missing_side_leaves_the_other_one_as_it_is() {
             }
         }
         let opaque = [90, 200, 0, 255];
-        assert_eq!(blend(mode, [1, 1, 0, 0], opaque), opaque, "{mode:?}");
+        // The card adds such colour or takes it away, as it does under Normal.
+        let slack = u8::from(blend_on_card(mode, opaque, opaque).is_some());
+        let found = blend(mode, [1, 1, 0, 0], opaque);
+        let is_kept = found
+            .iter()
+            .zip(opaque)
+            .all(|(a, b)| a.abs_diff(b) <= slack);
+        assert!(is_kept, "{mode:?}: {found:?}");
     }
 }
 
@@ -219,4 +231,145 @@ fn measured_modes_keep_their_bytes() {
     }
     let alone = opaque([224; 3]);
     assert_eq!(blend(BlendMode::Multiply, alone, [0; 4]), alone);
+}
+
+/// `blend-cal` of Figma's calibration export: layers of #619ED3 over #DBC8A3, in plugin mode.
+const LAYER_CELLS: [(BlendMode, [u8; 3], [u8; 3]); 17] = [
+    (BlendMode::Darken, [97, 158, 163], [170, 183, 163]),
+    (BlendMode::Multiply, [83, 124, 135], [165, 170, 152]),
+    (BlendMode::LinearBurn, [61, 103, 119], [156, 161, 145]),
+    (BlendMode::ColorBurn, [160, 166, 144], [195, 186, 155]),
+    (BlendMode::Lighten, [219, 200, 211], [219, 200, 182]),
+    (BlendMode::Screen, [233, 234, 239], [225, 214, 193]),
+    (BlendMode::LinearDodge, [255, 255, 255], [255, 255, 247]),
+    (BlendMode::ColorDodge, [255, 255, 255], [233, 222, 200]),
+    (BlendMode::Overlay, [210, 213, 223], [216, 205, 187]),
+    (BlendMode::SoftLight, [215, 210, 201], [217, 204, 178]),
+    (BlendMode::HardLight, [167, 213, 223], [198, 205, 187]),
+    (BlendMode::Difference, [122, 42, 48], [180, 137, 117]),
+    (BlendMode::Exclusion, [149, 110, 104], [191, 164, 140]),
+    (BlendMode::Hue, [178, 208, 234], [202, 203, 191]),
+    (BlendMode::Saturation, [237, 198, 123], [226, 199, 147]),
+    (BlendMode::Color, [162, 212, 255], [196, 205, 200]),
+    (BlendMode::Luminosity, [163, 144, 107], [197, 178, 141]),
+];
+const LAYER: [u8; 4] = [97, 158, 211, 255];
+const GROUND: [u8; 4] = [219, 200, 163, 255];
+
+/// Mode, opacity and colour of the cells that differ in Figma's own export.
+const EXPORT_CELLS: [(BlendMode, f32, [u8; 3]); 3] = [
+    (BlendMode::SoftLight, 1.0, [215, 210, 202]),
+    (BlendMode::ColorBurn, 0.4, [196, 186, 155]),
+    (BlendMode::Luminosity, 0.4, [197, 177, 141]),
+];
+
+#[test]
+fn layers_give_the_bytes_of_figma_in_both_roundings() {
+    for (mode, full, faint) in LAYER_CELLS {
+        for (opacity, plugin) in [(1.0, full), (0.4, faint)] {
+            let differs = |cell: &&(BlendMode, f32, [u8; 3])| cell.0 == mode && cell.1 == opacity;
+            let export = EXPORT_CELLS
+                .iter()
+                .find(differs)
+                .map_or(plugin, |cell| cell.2);
+            for (rounding, [r, g, b]) in [
+                (FigmaRounding::Plugin, plugin),
+                (FigmaRounding::Export, export),
+            ] {
+                let found = blend_layer(mode, LAYER, opacity, GROUND, rounding);
+                assert_eq!(found, [r, g, b, 255], "{mode:?} {opacity} {rounding:?}");
+            }
+        }
+    }
+}
+
+/// Two solids in a frame of the mode Normal: colour and percent of both, the frame's opacity, and what both exports show.
+type Stack = ([[u8; 3]; 2], [f32; 2], f32, [[u8; 3]; 2]);
+const NORMAL_CELLS: [Stack; 8] = [
+    (
+        [[198, 66, 30], [200, 51, 47]],
+        [1.0, 0.5],
+        0.3,
+        [[214, 157, 125]; 2],
+    ),
+    (
+        [[111, 35, 182], [74, 100, 108]],
+        [1.0, 0.5],
+        0.3,
+        [[182, 160, 157], [182, 160, 158]],
+    ),
+    (
+        [[179, 56, 153], [105, 194, 177]],
+        [1.0, 0.5],
+        0.3,
+        [[197, 177, 163]; 2],
+    ),
+    (
+        [[74, 29, 206], [92, 201, 30]],
+        [1.0, 0.5],
+        0.3,
+        [[179, 174, 149]; 2],
+    ),
+    (
+        [[174, 28, 116], [201, 86, 26]],
+        [0.44, 0.18],
+        0.62,
+        [[206, 148, 137], [207, 148, 138]],
+    ),
+    (
+        [[51, 66, 179], [61, 118, 74]],
+        [0.44, 0.18],
+        0.62,
+        [[163, 161, 156], [164, 161, 157]],
+    ),
+    (
+        [[58, 112, 30], [145, 183, 81]],
+        [0.44, 0.18],
+        0.3,
+        [[198, 190, 145]; 2],
+    ),
+    (
+        [[172, 208, 222], [152, 144, 58]],
+        [0.23, 0.5],
+        0.3,
+        [[208, 192, 149]; 2],
+    ),
+];
+
+#[test]
+fn a_faded_normal_layer_gives_the_bytes_of_figma_in_both_roundings() {
+    for (inks, percents, opacity, expected) in NORMAL_CELLS {
+        let layer = inks
+            .iter()
+            .zip(percents)
+            .fold([0; 4], |below, (ink, alpha)| {
+                let [r, g, b] = ink.map(|byte| f32::from(byte) / 255.0 * alpha);
+                over([r, g, b, alpha].map(store), below)
+            });
+        let roundings = [FigmaRounding::Plugin, FigmaRounding::Export];
+        for (rounding, [r, g, b]) in roundings.into_iter().zip(expected) {
+            let found = blend_layer(BlendMode::Normal, layer, opacity, GROUND, rounding);
+            assert_eq!(found, [r, g, b, 255], "{inks:?} {rounding:?}");
+        }
+    }
+}
+
+/// A fill of the mode Screen over #783CC8 in the same node.
+#[test]
+fn a_fill_of_the_mode_screen_is_blended_by_the_card() {
+    let below = [120, 60, 200, 255];
+    assert_eq!(blend(BlendMode::Screen, LAYER, below), [171, 181, 246, 255]);
+}
+
+#[test]
+fn an_opaque_layer_keeps_its_bytes_in_both_roundings() {
+    for rounding in [FigmaRounding::Plugin, FigmaRounding::Export] {
+        for byte in 0..=255 {
+            let layer = [byte; 4];
+            assert_eq!(
+                blend_layer(BlendMode::Normal, layer, 1.0, [0; 4], rounding),
+                layer
+            );
+        }
+    }
 }

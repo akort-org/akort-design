@@ -73,6 +73,6 @@ pub fn opaque(color: [u8; 4]) -> [u8; 4] {
     color.map(|channel| saturate((510 * u32::from(channel) + alpha) / (2 * alpha)))
 }
 
-fn saturate(value: u32) -> u8 {
+pub(super) fn saturate(value: u32) -> u8 {
     value.min(255) as u8
 }

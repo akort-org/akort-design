@@ -4,7 +4,7 @@ use akort_design::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use akort_design::raster::display_list::{
     BooleanExpr, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, PathId, ResolvedPaint,
 };
-use akort_design::raster::exact::{blend, fade_seeded, masked, over, store};
+use akort_design::raster::exact::{blend_layer, fade_seeded, masked, over, store};
 use tiny_skia::PathBuilder;
 
 use super::harness::{Canvas, Gpu, MODES, View, fill, list, unit};
@@ -180,10 +180,6 @@ fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
     }
 }
 
-fn faded(bytes: [u8; 4], opacity: f32) -> [u8; 4] {
-    bytes.map(|byte| store(f32::from(byte) / 255.0 * opacity))
-}
-
 fn ink_of(ink: [u8; 4]) -> [u8; 4] {
     let [r, g, b, a] = ink.map(|byte| f32::from(byte) / 255.0);
     [r * a, g * a, b * a, a].map(store)
@@ -232,7 +228,8 @@ fn shown(nodes: &[Node], below: [u8; 4], at: [u32; 2]) -> [u8; 4] {
         }
         Node::Group(opacity, inner) => fade_seeded(shown(inner, below, at), below, store(*opacity)),
         Node::Layer(opacity, mode, inner) => {
-            blend(*mode, faded(shown(inner, [0; 4], at), *opacity), below)
+            let layer = shown(inner, [0; 4], at);
+            blend_layer(*mode, layer, *opacity, below, MODES[0])
         }
     })
 }

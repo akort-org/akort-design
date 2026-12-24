@@ -407,7 +407,7 @@ fn the_guard_follows_products_through_calls_and_variables() {
 #[test]
 fn the_guard_catches_a_blend_formula_without_unfused() {
     for bare in [
-        ("(sd + ds) - unfused3(s * d)", "(sd + ds) - s * d"),
+        ("return unfused3(s * d);", "return s * d;"),
         ("unfused3(s.rgb * (1.0 - d.a))", "s.rgb * (1.0 - d.a)"),
         ("let sd = unfused3(s * da)", "let sd = s * da"),
     ] {

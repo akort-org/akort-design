@@ -13,6 +13,7 @@ struct LayerUniform {
 const LAYER_FLAG_AVERAGED: u32 = 1u;
 const LAYER_FLAG_BLANK_BELOW: u32 = 2u;
 const LAYER_FLAG_LUMINANCE: u32 = 4u;
+const LAYER_FLAG_HALF_FLOAT: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> u: LayerUniform;
 // The layer has either its samples or, after a blur, one value per texel.
@@ -60,15 +61,16 @@ fn fs_layer_seed(
     return target_color(layer_bytes(texel_at(pos), s));
 }
 
-// S7, then S2 or a blend mode.
+// S7, then S2 or a blend mode: `exact::blend_layer`.
 @fragment
 fn fs_layer_blend(
     @builtin(position) pos: vec4<f32>,
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let at = texel_at(pos);
-    let source = store(units(layer_bytes(at, s)) * u.opacity);
-    return target_color(blend(u.mode, source, bytes_below(at, s)));
+    let is_half = (u.flags & LAYER_FLAG_HALF_FLOAT) != 0u;
+    let below = bytes_below(at, s);
+    return target_color(blend_layer(u.mode, layer_bytes(at, s), u.opacity, below, is_half));
 }
 
 // S6p.

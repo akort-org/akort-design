@@ -1,4 +1,4 @@
-// S2m: one source over one backdrop in any blend mode, with the steps of raster/exact/blend.rs; needs exact.wgsl.
+// S2m: one source over one backdrop in any blend mode, with the steps and the evidence of raster/exact/blend.rs; needs exact.wgsl.
 
 // Ids from `pack.rs::blend_mode_id`; 0 (PassThrough) and 1 (Normal) are plain "over".
 const BLEND_NORMAL: u32 = 1u;
@@ -52,22 +52,18 @@ fn hard_light(s: vec3<f32>, d: vec3<f32>, sa: f32, da: f32) -> vec3<f32> {
     return select(light, dark, 2.0 * s <= vec3<f32>(sa));
 }
 
+// Not known for backdrops below 0.6, see raster/exact/blend.rs.
 fn soft_light(s: f32, d: f32, sa: f32, da: f32) -> f32 {
     var m = 1.0;
     if d < da {
         m = div_exact(d, da);
     }
     let bias = 2.0 * s - sa;
-    if bias <= 0.0 {
+    if bias > 0.0 {
         return unfused1(d * (sa + unfused1(bias * (1.0 - m))));
     }
-    var delta = 0.0;
-    if 4.0 * d <= da {
-        delta = unfused1((unfused1((16.0 * m - 12.0) * m) + 3.0) * m);
-    } else {
-        delta = sqrt_exact(m) - m;
-    }
-    return unfused1(d * sa) + unfused1(unfused1(da * bias) * delta);
+    let root = unfused1(unfused1(da * bias) * (sqrt_exact(m) - m));
+    return max(unfused1(d * sa) + root, 0.0);
 }
 
 fn lum(c: vec3<f32>) -> f32 {
@@ -146,12 +142,6 @@ fn blend_term(mode: u32, s: vec3<f32>, d: vec3<f32>, sa: f32, da: f32) -> vec3<f
         case BLEND_LIGHTEN: {
             return max(sd, ds);
         }
-        case BLEND_SCREEN: {
-            return (sd + ds) - unfused3(s * d);
-        }
-        case BLEND_LINEAR_DODGE: {
-            return min(sd + ds, vec3<f32>(both));
-        }
         case BLEND_COLOR_DODGE: {
             return vec3<f32>(
                 color_dodge(s.r, d.r, sa, da),
@@ -175,9 +165,6 @@ fn blend_term(mode: u32, s: vec3<f32>, d: vec3<f32>, sa: f32, da: f32) -> vec3<f
         case BLEND_DIFFERENCE: {
             return abs(sd - ds);
         }
-        case BLEND_EXCLUSION: {
-            return (sd + ds) - 2.0 * unfused3(s * d);
-        }
         case BLEND_HUE: {
             return set_lum(set_sat(s, unfused1(sat(d) * sa)), unfused1(lum(d) * sa), both);
         }
@@ -196,19 +183,70 @@ fn blend_term(mode: u32, s: vec3<f32>, d: vec3<f32>, sa: f32, da: f32) -> vec3<f
     }
 }
 
-// Both colours are stored bytes; rgb may exceed alpha and stays that way.
-fn blend(mode: u32, source: vec4<u32>, destination: vec4<u32>) -> vec4<u32> {
-    if mode <= BLEND_NORMAL {
-        return over(source, destination);
+fn blends_on_card(mode: u32) -> bool {
+    return mode <= BLEND_NORMAL || mode == BLEND_SCREEN || mode == BLEND_LINEAR_DODGE
+        || mode == BLEND_EXCLUSION;
+}
+
+// The modes of `blends_on_card`, on stored bytes.
+fn blend_on_card(mode: u32, s: vec4<u32>, d: vec4<u32>) -> vec4<u32> {
+    let normal = over(s, d);
+    var color = normal;
+    switch mode {
+        case BLEND_SCREEN: {
+            color = s + (2u * d * (vec4<u32>(255u) - s) + vec4<u32>(255u)) / vec4<u32>(510u);
+        }
+        case BLEND_LINEAR_DODGE: {
+            color = s + d;
+        }
+        case BLEND_EXCLUSION: {
+            let parts = s * (vec4<u32>(255u) - d) + d * (vec4<u32>(255u) - s);
+            color = (2u * parts + vec4<u32>(255u)) / vec4<u32>(510u);
+        }
+        default: {
+        }
     }
-    let s = units(source);
-    let d = units(destination);
+    return vec4<u32>(min(color.rgb, vec3<u32>(255u)), normal.a);
+}
+
+// The other modes, on unstored colours.
+fn blend_in_shader(mode: u32, s: vec4<f32>, d: vec4<f32>) -> vec4<u32> {
     var term = vec3<f32>(0.0);
-    if source.a > 0u && destination.a > 0u {
+    if s.a > 0.0 && d.a > 0.0 {
         term = blend_term(mode, s.rgb, d.rgb, s.a, d.a);
     }
     let alone = unfused3(s.rgb * (1.0 - d.a)) + unfused3(d.rgb * (1.0 - s.a));
     return store(vec4<f32>(alone + term, s.a + unfused1(d.a * (1.0 - s.a))));
+}
+
+// For fills and shadows. Both colours are stored bytes; rgb may exceed alpha and stays that way.
+fn blend(mode: u32, source: vec4<u32>, destination: vec4<u32>) -> vec4<u32> {
+    if blends_on_card(mode) {
+        return blend_on_card(mode, source, destination);
+    }
+    return blend_in_shader(mode, units(source), units(destination));
+}
+
+// The bytes / 255 that the draw of a layer reads, which are half floats in export mode.
+fn layer_units(bytes: vec4<u32>, is_half: bool) -> vec4<f32> {
+    let unit = units(bytes);
+    let half = (bitcast<vec4<u32>>(unit) + vec4<u32>(0x1000u)) & vec4<u32>(0xffffe000u);
+    return select(unit, bitcast<vec4<f32>>(half), is_half);
+}
+
+// S7 and S2m of a layer.
+fn blend_layer(
+    mode: u32,
+    layer: vec4<u32>,
+    opacity: f32,
+    destination: vec4<u32>,
+    is_half: bool,
+) -> vec4<u32> {
+    let source = unfused(layer_units(layer, is_half) * opacity);
+    if blends_on_card(mode) {
+        return blend_on_card(mode, store(source), destination);
+    }
+    return blend_in_shader(mode, source, layer_units(destination, is_half));
 }
 
 // What a target without fixed-function blending has to receive for an unstored source over a loaded backdrop texel.

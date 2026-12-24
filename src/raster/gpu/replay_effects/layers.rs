@@ -12,13 +12,14 @@ use super::super::replay_state::{FrameArea, GpuReplaySession};
 use super::super::shaders::LAYER_WGSL;
 use super::passes::{Region, begin_cleared_pass, bind_group, covers_cost, upload_uniform, view_of};
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, MaskKind};
+use crate::ir::{BlendMode, FigmaRounding, MaskKind};
 use crate::raster::exact::store;
 
 const UNIFORM_BYTES: usize = 40;
 const FLAG_AVERAGED: u32 = 1;
 const FLAG_BLANK_BELOW: u32 = 2;
 const FLAG_LUMINANCE: u32 = 4;
+const FLAG_HALF_FLOAT: u32 = 8;
 
 #[derive(Debug)]
 pub struct LayerPipelines {
@@ -102,7 +103,8 @@ impl LayerCover<'_> {
         let flag = |set: bool, flag: u32| if set { flag } else { 0 };
         let flags = flag(self.averaged, FLAG_AVERAGED)
             | flag(self.below.is_none(), FLAG_BLANK_BELOW)
-            | flag(self.luminance, FLAG_LUMINANCE);
+            | flag(self.luminance, FLAG_LUMINANCE)
+            | flag(session.rounding == FigmaRounding::Export, FLAG_HALF_FLOAT);
         let (extra_corner, extra_size) = self.extra.map_or(([0; 2], [0; 2]), |extra| {
             (extra.region.origin(), extra.region.size())
         });

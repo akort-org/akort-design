@@ -298,23 +298,8 @@ impl CpuTinySkiaBackend<'_> {
         }
         let (target, clip) = s.target_and_clip();
 
-        if paint::is_custom_blend_mode(blend_mode) {
-            paint::composite_custom_blend(target, &layer, roi_x, roi_y, opacity, blend_mode, clip);
-        } else {
-            let pp = PixmapPaint {
-                opacity,
-                blend_mode: paint::map_blend_mode(blend_mode),
-                quality: FilterQuality::Nearest,
-            };
-            target.draw_pixmap(
-                roi_x,
-                roi_y,
-                layer.as_ref(),
-                &pp,
-                Transform::identity(),
-                clip,
-            );
-        }
+        let look = (opacity, blend_mode, self.rounding);
+        paint::composite_layer(target, &layer, [roi_x, roi_y], look, clip);
         Ok(())
     }
 

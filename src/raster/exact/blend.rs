@@ -1,6 +1,11 @@
-//! S2m: a stored source over its backdrop in any blend mode, in f32 with one store; blend_modes.wgsl has the same steps.
+//! S2m: a source over its backdrop in any blend mode; blend_modes.wgsl has the same steps.
+//!
+//! Figma lets the card blend Normal, Screen, Linear dodge and Exclusion, on the stored source. A shader
+//! computes the other modes in f32, with one store. Measured on Figma's exports of 34 layers, at
+//! opacities of 100 % and 40 %; nothing is known of Linear dodge over a translucent backdrop.
 
-use super::store::{over, store};
+use super::FigmaRounding;
+use super::store::{over, saturate, store};
 use crate::ir::BlendMode;
 
 type Rgb = [f32; 3];
@@ -10,14 +15,62 @@ fn channels(value: impl Fn(usize) -> f32) -> Rgb {
 }
 
 /// Both colours are premultiplied bytes; rgb may exceed alpha and stays that way.
+///
+/// This is the rule of fills and shadows, whose source is stored in every mode. Layers follow [`blend_layer`].
 pub fn blend(mode: BlendMode, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
-    if matches!(mode, BlendMode::PassThrough | BlendMode::Normal) {
-        return over(source, destination);
-    }
     let unit = |bytes: [u8; 4]| bytes.map(|byte| f32::from(byte) / 255.0);
-    let ([sr, sg, sb, sa], [dr, dg, db, da]) = (unit(source), unit(destination));
+    blend_on_card(mode, source, destination)
+        .unwrap_or_else(|| blend_in_shader(mode, unit(source), unit(destination)))
+}
+
+/// S7 and S2m: a premultiplied layer under its opacity over the pixels below it.
+pub fn blend_layer(
+    mode: BlendMode,
+    layer: [u8; 4],
+    opacity: f32,
+    destination: [u8; 4],
+    rounding: FigmaRounding,
+) -> [u8; 4] {
+    let source = layer.map(|byte| layer_unit(byte, rounding) * opacity);
+    blend_on_card(mode, source.map(store), destination).unwrap_or_else(|| {
+        let below = destination.map(|byte| layer_unit(byte, rounding));
+        blend_in_shader(mode, source, below)
+    })
+}
+
+/// A byte as the draw of a layer reads it: `byte / 255`, which is a half float in export mode.
+fn layer_unit(byte: u8, rounding: FigmaRounding) -> f32 {
+    let unit = f32::from(byte) / 255.0;
+    match rounding {
+        // None of these quotients is a tie or below the normal half floats.
+        FigmaRounding::Export => f32::from_bits((unit.to_bits() + 0x1000) & !0x1fff),
+        FigmaRounding::Plugin => unit,
+    }
+}
+
+/// The modes with integer steps on stored bytes; `None` for the others.
+fn blend_on_card(mode: BlendMode, source: [u8; 4], destination: [u8; 4]) -> Option<[u8; 4]> {
+    let blended = |channel: fn(u32, u32) -> u32| {
+        let [r, g, b, _] =
+            std::array::from_fn(|c| saturate(channel(source[c].into(), destination[c].into())));
+        [r, g, b, over(source, destination)[3]]
+    };
+    Some(match mode {
+        BlendMode::PassThrough | BlendMode::Normal => over(source, destination),
+        BlendMode::Screen => blended(|s, d| s + (2 * d * (255 - s) + 255) / 510),
+        BlendMode::LinearDodge => blended(|s, d| s + d),
+        BlendMode::Exclusion => blended(|s, d| (2 * (s * (255 - d) + d * (255 - s)) + 255) / 510),
+        _ => return None,
+    })
+}
+
+fn blend_in_shader(
+    mode: BlendMode,
+    [sr, sg, sb, sa]: [f32; 4],
+    [dr, dg, db, da]: [f32; 4],
+) -> [u8; 4] {
     let (s, d) = ([sr, sg, sb], [dr, dg, db]);
-    let term = if source[3] > 0 && destination[3] > 0 {
+    let term = if sa > 0.0 && da > 0.0 {
         blend_term(mode, s, d, sa, da)
     } else {
         [0.0; 3]
@@ -30,20 +83,22 @@ pub fn blend(mode: BlendMode, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] 
 fn blend_term(mode: BlendMode, s: Rgb, d: Rgb, sa: f32, da: f32) -> Rgb {
     let (sd, ds, both) = (s.map(|v| v * da), d.map(|v| v * sa), sa * da);
     match mode {
-        BlendMode::PassThrough | BlendMode::Normal => sd,
+        // The card blends these, see `blend_on_card`.
+        BlendMode::PassThrough
+        | BlendMode::Normal
+        | BlendMode::Screen
+        | BlendMode::LinearDodge
+        | BlendMode::Exclusion => sd,
         BlendMode::Darken => channels(|c| sd[c].min(ds[c])),
         BlendMode::Multiply => channels(|c| s[c] * d[c]),
         BlendMode::LinearBurn => channels(|c| ((sd[c] + ds[c]) - both).max(0.0)),
         BlendMode::ColorBurn => channels(|c| color_burn(s[c], d[c], sa, da)),
         BlendMode::Lighten => channels(|c| sd[c].max(ds[c])),
-        BlendMode::Screen => channels(|c| (sd[c] + ds[c]) - s[c] * d[c]),
-        BlendMode::LinearDodge => channels(|c| (sd[c] + ds[c]).min(both)),
         BlendMode::ColorDodge => channels(|c| color_dodge(s[c], d[c], sa, da)),
         BlendMode::Overlay => channels(|c| hard_light(d[c], s[c], da, sa)),
         BlendMode::SoftLight => channels(|c| soft_light(s[c], d[c], sa, da)),
         BlendMode::HardLight => channels(|c| hard_light(s[c], d[c], sa, da)),
         BlendMode::Difference => channels(|c| (sd[c] - ds[c]).abs()),
-        BlendMode::Exclusion => channels(|c| (sd[c] + ds[c]) - 2.0 * (s[c] * d[c])),
         BlendMode::Hue => set_lum(set_sat(s, sat(d) * sa), lum(d) * sa, both),
         BlendMode::Saturation => set_lum(set_sat(d, sat(s) * da), lum(d) * sa, both),
         BlendMode::Color => set_lum(sd, lum(d) * sa, both),
@@ -81,18 +136,16 @@ fn hard_light(s: f32, d: f32, sa: f32, da: f32) -> f32 {
     }
 }
 
+/// The two halves of the W3C formula change places in Figma: a dark source takes the root.
+///
+/// Measured for backdrops above 0.6 only; W3C has a third case below 0.25, which is not known here.
 fn soft_light(s: f32, d: f32, sa: f32, da: f32) -> f32 {
     let m = if d < da { d / da } else { 1.0 };
     let bias = 2.0 * s - sa;
-    if bias <= 0.0 {
+    if bias > 0.0 {
         return d * (sa + bias * (1.0 - m));
     }
-    let delta = if 4.0 * d <= da {
-        ((16.0 * m - 12.0) * m + 3.0) * m
-    } else {
-        m.sqrt() - m
-    };
-    d * sa + da * bias * delta
+    (d * sa + da * bias * (m.sqrt() - m)).max(0.0)
 }
 
 fn lum([r, g, b]: Rgb) -> f32 {

@@ -1,10 +1,10 @@
-//! Every way a cover reads its backdrop, against `exact::blend`: layers, fills, shadows without blur and closed-form shadows.
+//! Every way a cover reads its backdrop, against `exact::blend` and `exact::blend_layer`: layers, fills, shadows without blur and closed-form shadows.
 
 use akort_design::ir::{BlendMode, ColorRgba, Transform2D};
 use akort_design::raster::display_list::{
     DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, ResolvedPaint,
 };
-use akort_design::raster::exact::{blend, store};
+use akort_design::raster::exact::{FigmaRounding, blend, blend_layer, store};
 
 use super::harness::{
     Canvas, Gpu, MODES, View, assert_exact, fill, four_passes, list, rect_path, unit,
@@ -47,12 +47,15 @@ const INKS: [([u8; 3], f32); 9] = [
 const CELL: u32 = 3;
 const SIDE: u32 = INKS.len() as u32 * CELL;
 
-fn views() -> [View; 2] {
-    [Canvas::Double, Canvas::Single].map(|canvas| View {
-        size: [SIDE; 2],
-        canvas,
-        background: None,
-        rounding: MODES[0],
+fn views() -> impl Iterator<Item = View> {
+    let canvases = [Canvas::Double, Canvas::Single].into_iter();
+    canvases.flat_map(|canvas| {
+        MODES.map(|rounding| View {
+            size: [SIDE; 2],
+            canvas,
+            background: None,
+            rounding,
+        })
     })
 }
 
@@ -60,9 +63,9 @@ fn opaque([r, g, b]: [u8; 3]) -> [u8; 4] {
     [r, g, b, 255]
 }
 
-/// S7: a byte of a layer times its opacity, stored again.
-fn faded((ink, opacity): ([u8; 3], f32)) -> [u8; 4] {
-    opaque(ink).map(|byte| store(f32::from(byte) / 255.0 * opacity))
+/// S7 of an opaque layer over nothing.
+fn faded((ink, opacity): ([u8; 3], f32), rounding: FigmaRounding) -> [u8; 4] {
+    blend_layer(BlendMode::Normal, opaque(ink), opacity, [0; 4], rounding)
 }
 
 fn layer(
@@ -109,13 +112,13 @@ fn blended_fill(
     b.push_cmd(command).unwrap();
 }
 
-/// Columns of backdrops, crossed by rows of sources that `draw` adds; `source` is what it stores.
+/// Columns of backdrops, crossed by rows of sources that `draw` adds; `blended` puts one of them over a backdrop.
 fn assert_crossed(
     what: &str,
     gpu: &mut Gpu,
     mode: BlendMode,
     draw: impl Fn(&mut DisplayListBuilder, [f32; 4], ([u8; 3], f32)),
-    source: impl Fn(([u8; 3], f32)) -> [u8; 4],
+    blended: impl Fn(([u8; 3], f32), [u8; 4], FigmaRounding) -> [u8; 4],
 ) {
     let dl = list(|b| {
         let edge = |index: usize| (index as u32 * CELL) as f32;
@@ -130,21 +133,24 @@ fn assert_crossed(
     for view in views() {
         let expected = four_passes(view, |at| {
             let [column, row] = at.map(|v| INKS[(v / 32 / CELL) as usize]);
-            blend(mode, source(row), faded(column))
+            blended(row, faded(column, view.rounding), view.rounding)
         });
-        let what = format!("{what}, {mode:?}, {:?}", view.canvas);
+        let what = format!("{what}, {mode:?}, {:?}, {:?}", view.canvas, view.rounding);
         assert_exact(&what, view, &gpu.premultiplied(&dl, view), &expected);
     }
 }
 
 #[test]
-fn a_layer_blends_its_stored_pixels_in_every_mode() {
-    let Some(mut gpu) = Gpu::open("a_layer_blends_its_stored_pixels_in_every_mode") else {
+fn a_layer_blends_its_pixels_in_every_mode() {
+    let Some(mut gpu) = Gpu::open("a_layer_blends_its_pixels_in_every_mode") else {
         return;
     };
     for mode in BLEND_MODES {
         let draw = |b: &mut _, rect, ink| layer(b, rect, ink, mode);
-        assert_crossed("layer", &mut gpu, mode, draw, faded);
+        let blended = |(ink, opacity): ([u8; 3], f32), below, rounding| {
+            blend_layer(mode, opaque(ink), opacity, below, rounding)
+        };
+        assert_crossed("layer", &mut gpu, mode, draw, blended);
     }
 }
 
@@ -155,7 +161,9 @@ fn a_fill_blends_its_stored_colour_in_every_mode() {
     };
     for mode in BLEND_MODES {
         let draw = |b: &mut _, rect, ink| blended_fill(b, rect, ink, mode);
-        assert_crossed("fill", &mut gpu, mode, draw, tinted);
+        assert_crossed("fill", &mut gpu, mode, draw, |ink, below, _| {
+            blend(mode, tinted(ink), below)
+        });
     }
 }
 
@@ -185,7 +193,13 @@ fn a_shadow_without_blur_blends_in_every_mode() {
             };
             b.push_cmd(shadow).unwrap();
         };
-        assert_crossed("shadow without blur", &mut gpu, mode, draw, tinted);
+        assert_crossed(
+            "shadow without blur",
+            &mut gpu,
+            mode,
+            draw,
+            |ink, below, _| blend(mode, tinted(ink), below),
+        );
     }
 }
 
@@ -226,7 +240,7 @@ fn a_closed_form_shadow_blends_in_every_mode() {
             let samples = ShadowSamples::new(view, &shadow);
             let expected = four_passes(view, |at| {
                 let (texel, pass) = texel_and_pass(view, at);
-                let below = faded(INKS[(at[0] / 32 / CELL) as usize]);
+                let below = faded(INKS[(at[0] / 32 / CELL) as usize], view.rounding);
                 samples.over(samples.over(below, texel, pass), texel, pass)
             });
             let what = format!("{shadow:?}, {:?}", view.canvas);
@@ -327,12 +341,17 @@ fn every_mode_gives_the_source_where_nothing_was_drawn() {
         let expected = four_passes(view, |at| {
             let [column, row] = at.map(|v| v / 32 / CELL);
             let ink = ink(row * 16 + column);
-            let source = if as_layer { faded(ink) } else { tinted(ink) };
+            let (source, blended) = if as_layer {
+                let (color, opacity) = (opaque(ink.0), ink.1);
+                let blended = blend_layer(mode, color, opacity, below, view.rounding);
+                (faded(ink, view.rounding), blended)
+            } else {
+                (tinted(ink), blend(mode, tinted(ink), below))
+            };
             if start != Start::Coloured {
-                assert_eq!(blend(mode, source, below), source, "{mode:?}");
-                return source;
+                assert_eq!(blended, source, "{mode:?}");
             }
-            blend(mode, source, below)
+            blended
         });
         for always_copy in [false, true] {
             gpu.always_copy_backdrops(always_copy);

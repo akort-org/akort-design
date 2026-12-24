@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 
-use tiny_skia::{Mask, Pixmap, PremultipliedColorU8};
+use tiny_skia::{Mask, Pixmap};
 
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, ImageFilters};
+use crate::ir::{BlendMode, FigmaRounding, ImageFilters};
 use crate::raster::RequestMemoryBudget;
+use crate::raster::exact::{blend, blend_layer, over, store};
 
+/// Blends `src` as a fill or a shadow, whose source is stored before it is blended.
 pub fn composite_custom_blend(
     dst: &mut Pixmap,
     src: &Pixmap,
@@ -15,91 +17,74 @@ pub fn composite_custom_blend(
     mode: BlendMode,
     mask: Option<&Mask>,
 ) {
-    let opacity = opacity.clamp(0.0, 1.0);
-    if opacity <= 0.0 {
-        return;
-    }
-    let dst_w = dst.width() as i32;
-    let dst_h = dst.height() as i32;
-    let src_w = src.width() as i32;
-    let src_h = src.height() as i32;
-
-    let x_start = offset_x.max(0);
-    let y_start = offset_y.max(0);
-    let x_end = offset_x.saturating_add(src_w).min(dst_w);
-    let y_end = offset_y.saturating_add(src_h).min(dst_h);
-    if x_start >= x_end || y_start >= y_end {
-        return;
-    }
-
-    let mask_data = mask.and_then(|m| {
-        if m.width() == dst.width() && m.height() == dst.height() {
-            Some(m.data())
-        } else {
-            None
-        }
+    let stored: [u8; 256] =
+        std::array::from_fn(|byte| store(byte as f32 / 255.0 * opacity.clamp(0.0, 1.0)));
+    composite_pixels(dst, src, [offset_x, offset_y], mask, |source, below| {
+        blend(mode, source.map(|byte| stored[usize::from(byte)]), below)
     });
-    let dst_stride = dst.width() as usize;
-    let src_stride = src.width() as usize;
-    let src_pixels = src.pixels();
-    let dst_pixels = dst.pixels_mut();
+}
 
-    for dy in y_start..y_end {
-        let sy = (dy - offset_y) as usize;
-        let dst_row = dy as usize * dst_stride;
-        let src_row = sy * src_stride;
-        for dx in x_start..x_end {
-            let sx = (dx - offset_x) as usize;
-            let sp = src_pixels[src_row + sx];
-            if sp.alpha() == 0 {
+/// Draws a closed layer at `corner` of the canvas below it.
+pub(crate) fn composite_layer(
+    dst: &mut Pixmap,
+    layer: &Pixmap,
+    corner: [i32; 2],
+    (opacity, mode, rounding): (f32, BlendMode, FigmaRounding),
+    mask: Option<&Mask>,
+) {
+    if matches!(mode, BlendMode::Normal | BlendMode::PassThrough) {
+        let nothing = [0; 4];
+        let stored: [u8; 256] = std::array::from_fn(|byte| {
+            blend_layer(mode, [byte as u8; 4], opacity, nothing, rounding)[0]
+        });
+        composite_pixels(dst, layer, corner, mask, |source, below| {
+            over(source.map(|byte| stored[usize::from(byte)]), below)
+        });
+        return;
+    }
+    composite_pixels(dst, layer, corner, mask, |source, below| {
+        blend_layer(mode, source, opacity, below, rounding)
+    });
+}
+
+/// Replaces every pixel under a pixel of `src` that is not transparent, as far as `mask` covers it.
+fn composite_pixels(
+    dst: &mut Pixmap,
+    src: &Pixmap,
+    [offset_x, offset_y]: [i32; 2],
+    mask: Option<&Mask>,
+    blended: impl Fn([u8; 4], [u8; 4]) -> [u8; 4],
+) {
+    let size = |pixmap: &Pixmap| [pixmap.width() as i32, pixmap.height() as i32];
+    let ([dst_w, dst_h], [src_w, src_h]) = (size(dst), size(src));
+    let (left, right) = (offset_x.max(0), offset_x.saturating_add(src_w).min(dst_w));
+    let (top, bottom) = (offset_y.max(0), offset_y.saturating_add(src_h).min(dst_h));
+    if left >= right || top >= bottom {
+        return;
+    }
+    let mask = mask.filter(|mask| [mask.width() as i32, mask.height() as i32] == [dst_w, dst_h]);
+    let coverage = mask.map(Mask::data);
+    let sources = src.data().as_chunks::<4>().0;
+    let targets = dst.data_mut().as_chunks_mut::<4>().0;
+    for y in top..bottom {
+        let from = ((y - offset_y) * src_w + (left - offset_x)) as usize;
+        let to = (y * dst_w + left) as usize..(y * dst_w + right) as usize;
+        for (at, source) in to.zip(&sources[from..]) {
+            let covered = coverage.map_or(255, |data| u32::from(data[at]));
+            if covered == 0 || *source == [0; 4] {
                 continue;
             }
-            let dst_idx = dst_row + dx as usize;
-            let mask_factor = mask_data.map_or(1.0_f32, |m| f32::from(m[dst_idx]) / 255.0);
-            let scale = opacity * mask_factor;
-            if scale <= 0.0 {
-                continue;
-            }
-
-            let sd = sp.demultiply();
-            let sr = f32::from(sd.red()) / 255.0;
-            let sg = f32::from(sd.green()) / 255.0;
-            let sb = f32::from(sd.blue()) / 255.0;
-            let sa = (f32::from(sd.alpha()) / 255.0) * scale;
-
-            let dp = dst_pixels[dst_idx];
-            let dd = dp.demultiply();
-            let dr = f32::from(dd.red()) / 255.0;
-            let dg = f32::from(dd.green()) / 255.0;
-            let db = f32::from(dd.blue()) / 255.0;
-            let da = f32::from(dd.alpha()) / 255.0;
-
-            let blend = |d: f32, s: f32| -> f32 {
-                match mode {
-                    BlendMode::LinearBurn => (d + s - 1.0).clamp(0.0, 1.0),
-                    BlendMode::LinearDodge => (d + s).min(1.0),
-                    _ => s,
-                }
+            let below = targets[at];
+            let result = blended(*source, below);
+            targets[at] = if covered == 255 {
+                result
+            } else {
+                std::array::from_fn(|c| {
+                    let sum =
+                        u32::from(result[c]) * covered + u32::from(below[c]) * (255 - covered);
+                    ((sum + 127) / 255) as u8
+                })
             };
-
-            let out_a = (sa + da * (1.0 - sa)).clamp(0.0, 1.0);
-            if out_a <= 0.0 {
-                dst_pixels[dst_idx] = PremultipliedColorU8::TRANSPARENT;
-                continue;
-            }
-
-            let mix = |d: f32, s: f32| -> f32 {
-                ((1.0 - da) * sa * s + (1.0 - sa) * da * d + sa * da * blend(d, s))
-                    .clamp(0.0, out_a)
-            };
-            let out_a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-            let to_pm =
-                |c: f32| -> u8 { ((c * 255.0).round().clamp(0.0, f32::from(out_a_u8))) as u8 };
-            let pr = to_pm(mix(dr, sr));
-            let pg = to_pm(mix(dg, sg));
-            let pb = to_pm(mix(db, sb));
-            dst_pixels[dst_idx] = PremultipliedColorU8::from_rgba(pr, pg, pb, out_a_u8)
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
 }

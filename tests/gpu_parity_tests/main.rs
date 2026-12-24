@@ -3,6 +3,8 @@
 #[cfg(feature = "gpu")]
 mod backend_contract;
 #[cfg(feature = "gpu")]
+mod blend_cells;
+#[cfg(feature = "gpu")]
 mod blends_gradients;
 #[cfg(feature = "gpu")]
 mod closed_form;
@@ -111,6 +113,7 @@ mod harness {
         pub(crate) icons: Box<dyn IconResolver>,
         pub(crate) scale: f32,
         pub(crate) background: Option<ColorRgba>,
+        pub(crate) rounding: FigmaRounding,
     }
 
     impl Scene {
@@ -131,6 +134,7 @@ mod harness {
                 icons: Box::new(LucideIconResolver::new()),
                 scale: 1.0,
                 background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+                rounding: FigmaRounding::DEFAULT,
             };
             scene.with_nodes(nodes)
         }
@@ -151,6 +155,7 @@ mod harness {
                 scale: self.scale,
                 background: self.background,
                 backend,
+                rounding: self.rounding,
                 ..RasterOptions::default()
             };
             Rasterizer::new_with_cosmic_shaper(

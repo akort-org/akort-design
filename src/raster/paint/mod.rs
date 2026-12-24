@@ -10,6 +10,7 @@ use tiny_skia::{
 };
 
 pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
+pub(crate) use filters::composite_layer;
 pub(crate) use filters::{FilterKey, filter_texels};
 pub use filters::{composite_custom_blend, dilate_or_erode_alpha};
 pub(crate) use gradients::{
@@ -24,8 +25,16 @@ use crate::ir::{BlendMode, ColorRgba};
 use crate::raster::exact::store;
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
+/// Modes that tiny-skia lacks or blends unlike Figma.
 pub fn is_custom_blend_mode(mode: BlendMode) -> bool {
-    matches!(mode, BlendMode::LinearBurn | BlendMode::LinearDodge)
+    matches!(
+        mode,
+        BlendMode::LinearBurn
+            | BlendMode::LinearDodge
+            | BlendMode::SoftLight
+            | BlendMode::Screen
+            | BlendMode::Exclusion
+    )
 }
 
 pub fn map_blend_mode(mode: BlendMode) -> SkiaBlendMode {

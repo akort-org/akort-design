@@ -2,7 +2,9 @@
 
 use super::super::replay_state::FrameArea;
 use super::canvas::{Blur, grown, hull, overlap, texels};
-use super::frames::{Below, Frames, Layer, Spill, Step, backdrop_bytes, frame_bytes};
+use super::frames::{
+    Below, Frames, Layer, Spill, Step, frame_bytes, layer_bytes, mask_bytes, pixel_bytes,
+};
 use crate::error::DesignResult;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -38,6 +40,8 @@ struct Held {
     bytes: u64,
     /// The same for layers as large as the frame itself, whose size is not known yet: bytes per texel, and what these hold.
     same_size: Option<[u64; 2]>,
+    /// Whether something reads the average of the frame itself, which then stays.
+    averaged: bool,
 }
 
 impl Held {
@@ -54,7 +58,8 @@ impl Held {
 
     /// Together with a frame of so many texels.
     fn with(self, texels: u64, per_texel: u64) -> u64 {
-        let own = texels.saturating_mul(per_texel);
+        let average = if self.averaged { pixel_bytes() } else { 0 };
+        let own = texels.saturating_mul(per_texel + average);
         let [same, held] = self.same_size.unwrap_or_default();
         let same = texels.saturating_mul(same).saturating_add(held);
         own.saturating_add(self.bytes.max(same))
@@ -138,16 +143,17 @@ impl Needs {
         let top = open.last_mut()?;
         match step {
             Step::Shadow(spill) => {
-                self.compute(
-                    command,
-                    spill.blur,
-                    overlap(top.need, spill.region),
-                    spill.region,
-                );
+                let seen = overlap(top.need, spill.region);
+                let read = self.compute(command, spill.blur, seen, spill.region);
+                top.held.add(texels(read).saturating_mul(mask_bytes()));
+            }
+            Step::Mask(area) => {
+                let drawn = texels(overlap(top.need, area));
+                top.held.add(drawn.saturating_mul(mask_bytes()));
             }
             Step::BackgroundBlur(spill) => {
                 let need = top.need;
-                self.read_canvas(open, command, spill);
+                self.read_canvas(open, command, spill, frames.backdrop);
                 self.note(command, Need::BackgroundBlur(need));
             }
             Step::MaskContent => {
@@ -184,13 +190,14 @@ impl Needs {
         if let Some(blur) = layer.blur {
             self.charge(closed.closing, blur, closed.seen, area);
         }
-        let per_texel = frame_bytes();
+        let per_texel = layer_bytes(layer.below == Below::Pixels);
         if layer.below == Below::SameFrame {
             below.need = joined(below.need, area);
             below.held.add_same_size(per_texel, closed.held);
         } else {
             if layer.below == Below::Pixels {
                 below.need = joined(below.need, area);
+                below.held.averaged = true;
             }
             self.longest = self.longest.max(longest_side(area));
             below.held.add(closed.held.with(texels(area), per_texel));
@@ -204,13 +211,20 @@ impl Needs {
     }
 
     /// Adds what `spill` reads to all open frames, because it sees through each of them.
-    fn read_canvas(&mut self, open: &mut [Open], command: usize, spill: Spill) {
+    fn read_canvas(&mut self, open: &mut [Open], command: usize, spill: Spill, per_texel: u64) {
         let Some(top) = open.last_mut() else {
             return;
         };
         let seen = overlap(top.need, spill.visible);
         let read = self.compute(command, spill.blur, seen, spill.region);
-        top.held.add(texels(read).saturating_mul(backdrop_bytes()));
+        let mut bytes = texels(read).saturating_mul(per_texel);
+        if spill.copy > 0 {
+            let copied = texels(overlap(joined(top.need, read), spill.region));
+            let layer = texels(top.need).saturating_mul(pixel_bytes());
+            bytes = bytes.saturating_add(copied.saturating_mul(spill.copy) + layer);
+            top.held.averaged = true;
+        }
+        top.held.add(bytes);
         for frame in open {
             frame.need = joined(frame.need, read);
         }

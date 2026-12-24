@@ -136,7 +136,7 @@ fn the_plan_cuts_what_exceeds_a_texture_and_refuses_what_no_slices_help() {
         max: bytes - 1,
     };
     assert_eq!(plan([100, 50], bytes - 1), refused);
-    // Slices get three quarters of the native budget, but what no grid cuts may use all of it.
+    // Slices get seven eighths of the native budget, but what no grid cuts may use all of it.
     let native = super::super::NATIVE_VRAM_BUDGET_BYTES;
     let SupersamplePlan::Active(slices) = plan([4096, 4096], native) else {
         panic!("a large frame was refused");

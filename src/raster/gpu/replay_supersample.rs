@@ -15,6 +15,8 @@ use crate::raster::effects::clamp_effect_sigma;
 
 /// How often a 2x frame that ran out of memory is cut into smaller slices before 1x replaces it.
 const MAX_SLICE_RETRIES: u32 = 2;
+/// Textures that the pool may keep for reuse however little a frame needs, because making room waits for the GPU.
+const MIN_POOL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Whether to render at twice the target size and average the result down.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,10 +98,9 @@ impl<'d> SlicePlanner<'d> {
                 return Ok(SupersamplePlan::Active(plan));
             }
         }
-        // Most frames are far below the budget, so they need no closer look at their layers.
-        let fits =
-            self.limits().allows_side(side) && whole_frame_bound(self.dl, size) <= self.slice_bytes;
-        if fits {
+        // Most frames are far below the budget and what the pool may keep, so they need no closer look at their layers.
+        let bound = whole_frame_bound(self.dl, size);
+        if self.limits().allows_side(side) && bound <= self.least_pool() {
             return Ok(SupersamplePlan::Active(SlicePlan::whole(size)));
         }
         if let Some(plan) = self.plan()? {
@@ -140,12 +141,29 @@ impl<'d> SlicePlanner<'d> {
         Ok(smallest.filter(|plan| plan.bytes.is_some_and(|bytes| bytes < needed)))
     }
 
+    /// Bytes that the textures of a frame of `plan` may take together with idle ones, which the adapter may need elsewhere.
+    pub(super) fn pool_limit(&self, plan: &SlicePlan) -> u64 {
+        let needed = plan
+            .bytes
+            .unwrap_or_else(|| whole_frame_bound(self.dl, plan.root));
+        needed.max(self.least_pool()).min(self.vram_cap)
+    }
+
+    /// An adapter that refused a frame has less to spare than [`MIN_POOL_BYTES`].
+    fn least_pool(&self) -> u64 {
+        MIN_POOL_BYTES.min(self.slice_bytes)
+    }
+
     fn plan(&mut self) -> DesignResult<Option<SlicePlan>> {
         let (size, limits) = (self.canvas.size, self.limits());
         let slicer = self.slicer()?;
         let fits = limits.allows_side(size[0].max(size[1]));
-        if fits && slicer.whole_bytes()? <= limits.bytes {
-            return Ok(Some(SlicePlan::whole(size)));
+        let bytes = slicer.whole_bytes()?;
+        if fits && bytes <= limits.bytes {
+            return Ok(Some(SlicePlan {
+                bytes: Some(bytes),
+                ..SlicePlan::whole(size)
+            }));
         }
         slicer.first(limits)
     }
@@ -278,3 +296,7 @@ pub(super) fn step_diagnostic(step: Step, reason: &str) -> CapabilityDiagnostic 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "replay_supersample_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "plan_memory_tests.rs"]
+mod memory_tests;

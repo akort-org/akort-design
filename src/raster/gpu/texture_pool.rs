@@ -1,6 +1,7 @@
 //! Texture keys and the budgeted pool that recycles their textures.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::device::{
@@ -156,6 +157,8 @@ impl<T> IdleState<T> {
 #[derive(Debug)]
 struct PoolShared<T> {
     idle: Mutex<IdleState<T>>,
+    /// Bytes of all textures of the pool, idle or not.
+    bytes: AtomicU64,
     submissions: SubmissionTracker,
 }
 
@@ -193,7 +196,11 @@ impl<T: Clone> PoolCore<T> {
             recording: false,
         });
         Self {
-            shared: Arc::new(PoolShared { idle, submissions }),
+            shared: Arc::new(PoolShared {
+                idle,
+                bytes: AtomicU64::new(0),
+                submissions,
+            }),
             budget,
         }
     }
@@ -206,6 +213,7 @@ impl<T: Clone> PoolCore<T> {
                     .byte_size()
                     .ok_or_else(|| self.budget.exceeded(u64::MAX))?;
                 let reservation = self.reserve_evicting(bytes)?;
+                self.shared.bytes.fetch_add(bytes, Ordering::AcqRel);
                 (create(), reservation)
             }
         };
@@ -229,7 +237,10 @@ impl<T: Clone> PoolCore<T> {
         let mut idle = lock_recovering(&self.shared.idle);
         let is_retired = |entry: &IdleEntry<T>| self.shared.is_retired(entry);
         let index = idle.entries.iter().position(is_retired)?;
-        idle.entries.remove(index)
+        let entry = idle.entries.remove(index)?;
+        let bytes = entry.reservation.bytes();
+        self.shared.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        Some(entry)
     }
 
     fn reserve_evicting(&self, bytes: u64) -> DesignResult<VramReservation> {
@@ -250,6 +261,29 @@ impl<T: Clone> PoolCore<T> {
         while let Some(evicted) = self.take_oldest_retired() {
             drop(evicted);
         }
+    }
+
+    /// Evicts idle textures until a new one of `key` keeps the pool within `limit` and the budget within its cap; `false` when some that must go are still in use.
+    fn make_room(&self, key: &TextureKey, limit: u64) -> bool {
+        let is_idle = || {
+            let idle = lock_recovering(&self.shared.idle);
+            idle.entries.iter().any(|entry| entry.key == *key)
+        };
+        if is_idle() {
+            return true;
+        }
+        let needed = key.byte_size().unwrap_or(u64::MAX);
+        let fits = || {
+            let pooled = self.shared.bytes.load(Ordering::Acquire);
+            pooled.saturating_add(needed) <= limit
+                && self.budget.current_bytes().saturating_add(needed) <= self.budget.limit_bytes()
+        };
+        while !fits() {
+            if self.take_oldest_retired().is_none() {
+                return self.idle_count() == 0;
+            }
+        }
+        true
     }
 
     fn idle_count(&self) -> usize {
@@ -338,6 +372,11 @@ impl TexturePool {
     /// Drops the idle textures the GPU is done with and releases their VRAM charge.
     pub fn trim(&self) {
         self.core.trim();
+    }
+
+    /// Evicts idle textures, unless one of them is a `key`, until a new one keeps the pool within `limit` bytes; `false` when the GPU still has to finish with some of them.
+    pub(super) fn make_room(&self, key: &TextureKey, limit: u64) -> bool {
+        self.core.make_room(key, limit)
     }
 
     /// From here on, returned textures count as used by commands that are not submitted yet.
@@ -615,6 +654,35 @@ mod tests {
         pool.trim();
         assert_eq!((pool.idle_count(), budget.current_bytes()), (1, 35));
         drop(made_room);
+    }
+
+    #[test]
+    fn idle_textures_leave_only_for_new_ones_that_take_the_pool_over_its_limit() {
+        let (budget, submissions) = (GpuVramBudget::new(100), SubmissionTracker::default());
+        let _elsewhere = budget.try_reserve(20).unwrap();
+        let pool = PoolCore::new(budget.clone(), submissions.clone());
+        let _held = pool.acquire(key(10, 1), || 10).unwrap();
+        for width in [20, 25] {
+            drop(pool.acquire(key(width, 1), || width).unwrap());
+        }
+        let epoch = submissions.close_epoch();
+        let last = pool.acquire(key(5, 1), || 5).unwrap();
+        submissions.close_epoch();
+        drop(last);
+        assert_eq!((pool.idle_count(), budget.current_bytes()), (3, 80));
+        // What the budget holds elsewhere does not count, and an idle texture of the same key needs no room.
+        assert!(pool.make_room(&key(15, 1), 75));
+        assert!(pool.make_room(&key(20, 1), 0));
+        assert_eq!(pool.idle_count(), 3);
+        submissions.retire(epoch);
+        assert!(pool.make_room(&key(15, 1), 55));
+        assert_eq!((pool.idle_count(), budget.current_bytes()), (2, 60));
+        assert!(!pool.make_room(&key(15, 1), 20));
+        assert_eq!(pool.idle_count(), 1, "still in use");
+        submissions.retire(submissions.submitted());
+        assert!(pool.make_room(&key(70, 1), 1000));
+        assert_eq!((pool.idle_count(), budget.current_bytes()), (0, 30));
+        assert!(pool.make_room(&key(500, 1), 20), "nothing is left to evict");
     }
 
     #[test]

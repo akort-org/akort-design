@@ -7,7 +7,7 @@ use super::super::replay_effects::blur_reach;
 use super::super::replay_state::FrameArea;
 use super::canvas::{Blur, Canvas, clip_box, overlap, texels};
 use crate::error::DesignResult;
-use crate::ir::{MaskKind, Transform2D};
+use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
 use crate::raster::effects::clamp_effect_sigma;
@@ -25,9 +25,42 @@ pub(super) fn frame_bytes() -> u64 {
     drawn_bytes() + color * u64::from(MSAA_SAMPLES)
 }
 
-/// Bytes per texel of what a background blur opens for the canvas behind it: the samples of the canvas, a frame without a backdrop that clips them, and their average.
-pub(super) fn backdrop_bytes() -> u64 {
-    frame_bytes() + PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
+/// Bytes per texel of finished pixels: the average of a frame, or a copy of one.
+pub(super) fn pixel_bytes() -> u64 {
+    PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
+}
+
+/// Bytes per texel of drawing the coverage of a shape: its samples, their depth-stencil and their average, beside two more masks to combine it with.
+pub(super) fn mask_bytes() -> u64 {
+    let mask = PoolTextureFormat::R8Unorm.bytes_per_sample();
+    let depth = PoolTextureFormat::Depth24PlusStencil8.bytes_per_sample();
+    (mask + depth) * u64::from(MSAA_SAMPLES) + 3 * mask
+}
+
+/// Bytes per texel of what a background blur opens for the canvas behind it: the samples of the canvas, a frame without a backdrop that clips them, and their average; or the frames of the page behind an export, if those take more.
+fn backdrop_bytes(dl: &DisplayList) -> u64 {
+    let page = dl.underlay.as_deref();
+    let page = page.map_or(0, |page| (1 + deepest_layer(page)) * layer_bytes(false));
+    page.max(frame_bytes() + pixel_bytes())
+}
+
+/// Bytes per texel of a layer, which is averaged before it closes and keeps the pixels it starts with.
+pub(super) fn layer_bytes(starts_with_pixels: bool) -> u64 {
+    frame_bytes() + pixel_bytes() * (1 + u64::from(starts_with_pixels))
+}
+
+/// Most layers that are open at a time.
+fn deepest_layer(dl: &DisplayList) -> u64 {
+    let (mut open, mut deepest) = (0_u64, 0);
+    for cmd in &dl.commands {
+        if opens_layer(cmd) {
+            open += 1;
+            deepest = deepest.max(open);
+        } else if closes_layer(cmd) {
+            open = open.saturating_sub(1);
+        }
+    }
+    deepest
 }
 
 /// Bytes of the finished pixels behind so many canvas texels of a 2x frame.
@@ -45,22 +78,20 @@ pub(in crate::raster::gpu) fn bare_frame_bytes(size: [u32; 2]) -> u64 {
 
 /// An upper bound of what the whole canvas needs that takes nothing but the nesting of the layers.
 pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]) -> u64 {
-    let (mut open, mut deepest, mut backdrop) = (1_u64, 1_u64, 0);
-    for cmd in &dl.commands {
-        if opens_layer(cmd) {
-            open += 1;
-            deepest = deepest.max(open);
-        } else if closes_layer(cmd) {
-            open = open.saturating_sub(1);
-        }
-        if most_background_blurs(cmd) > 0 {
-            // The layer over the blurs is still held, and the blurs draw into a frame of their own.
-            backdrop = 2 * frame_bytes() + backdrop_bytes();
-        }
-    }
+    let effects = dl.commands.iter().map(|cmd| match cmd {
+        // Those of a layer draw into a frame of their own, beside its pixels.
+        _ if most_background_blurs(cmd) > 0 => layer_bytes(true) + backdrop_bytes(dl),
+        PaintCmd::DropShadow { .. }
+        | PaintCmd::InnerShadow { .. }
+        | PaintCmd::FillBoolean { .. }
+        | PaintCmd::StrokeBoolean { .. } => mask_bytes(),
+        _ => 0,
+    });
+    let effects = effects.max().unwrap_or(0);
+    let layers = layer_bytes(true).saturating_mul(1 + deepest_layer(dl));
     let texels = texels(FrameArea::full(size));
     texels
-        .saturating_mul(frame_bytes().saturating_mul(deepest) + backdrop)
+        .saturating_mul(layers.saturating_add(effects))
         .saturating_add(output_bytes(texels))
 }
 
@@ -91,9 +122,11 @@ fn most_background_blurs(cmd: &PaintCmd) -> usize {
 /// How many [`Step`]s the walk may take for `cmd`, closing its layer included.
 fn most_steps(cmd: &PaintCmd) -> usize {
     match cmd {
-        PaintCmd::DropShadow { .. } | PaintCmd::InnerShadow { .. } | PaintCmd::BeginMaskContent => {
-            1
-        }
+        PaintCmd::DropShadow { .. }
+        | PaintCmd::InnerShadow { .. }
+        | PaintCmd::FillBoolean { .. }
+        | PaintCmd::StrokeBoolean { .. }
+        | PaintCmd::BeginMaskContent => 1,
         _ if opens_layer(cmd) => 2 + most_background_blurs(cmd),
         _ => most_background_blurs(cmd),
     }
@@ -129,6 +162,8 @@ pub(super) struct Spill {
     /// What the clips around it leave of `region`.
     pub(super) visible: FrameArea,
     pub(super) blur: Blur,
+    /// Bytes per texel of the frame over `region` that it is drawn into first, if it is one that a layer lies over.
+    pub(super) copy: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,6 +176,8 @@ pub(super) enum Step {
     BackgroundBlur(Spill),
     /// Reads only textures of its own.
     Shadow(Spill),
+    /// A Boolean, which is drawn as a mask of this box.
+    Mask(FrameArea),
 }
 
 /// A frame that is open at some point of the walk.
@@ -177,6 +214,7 @@ impl OpenFrame {
             region,
             visible: overlap(region, self.visible()),
             blur,
+            copy: 0,
         }
     }
 }
@@ -189,6 +227,8 @@ pub(in crate::raster::gpu) struct Frames {
     pub(super) layers: Vec<Layer>,
     /// In the order of their commands; empty for a list whose layers and clips do not nest.
     pub(super) steps: Vec<(usize, Step)>,
+    /// Bytes per texel of the canvas behind a background blur.
+    pub(super) backdrop: u64,
     _reservation: MemoryReservation,
 }
 
@@ -214,6 +254,7 @@ impl Frames {
             canvas: FrameArea::full(canvas.size),
             layers: Vec::with_capacity(layers),
             steps: Vec::with_capacity(steps),
+            backdrop: backdrop_bytes(dl),
             _reservation: reservation,
         };
         let mut open = vec![OpenFrame::over(found.canvas)];
@@ -266,6 +307,7 @@ impl Frames {
                 layer_blur_radius,
                 bg_blurs,
                 bounds_hint,
+                blend_mode,
                 ..
             } => {
                 let radius = layer_blur_radius.unwrap_or(0.0);
@@ -278,8 +320,18 @@ impl Frames {
                     below = Below::SameFrame;
                     whole
                 };
+                // Any other mode blends with the blurs where they are.
+                let copy = if *blend_mode == BlendMode::Normal {
+                    layer_bytes(false)
+                } else {
+                    0
+                };
+                let glass = |spec| Spill {
+                    copy,
+                    ..glass(frame, spec)
+                };
                 OpenFrame {
-                    background_blurs: bg_blurs.iter().map(|spec| glass(frame, spec)).collect(),
+                    background_blurs: bg_blurs.iter().map(glass).collect(),
                     ..OpenFrame::over(region)
                 }
             }
@@ -319,6 +371,18 @@ impl Frames {
                     PaintCmd::BackgroundBlur { spec, .. } => {
                         let spill = Step::BackgroundBlur(glass(frame, spec));
                         self.steps.push((command, spill));
+                    }
+                    PaintCmd::FillBoolean { bool_id, .. } => {
+                        let area = canvas.boolean_box(dl, *bool_id, 0.0);
+                        let area = overlap(area, frame.region);
+                        self.steps.push((command, Step::Mask(area)));
+                    }
+                    PaintCmd::StrokeBoolean {
+                        bool_id, weight, ..
+                    } => {
+                        let area = canvas.boolean_box(dl, *bool_id, *weight);
+                        let area = overlap(area, frame.region);
+                        self.steps.push((command, Step::Mask(area)));
                     }
                     _ => {
                         if let Some((area, blur)) = canvas.raster_shadow(dl, cmd) {

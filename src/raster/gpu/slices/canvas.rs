@@ -8,7 +8,7 @@ use super::super::replay_effects::{MIN_SIGMA, blur_reach, blur_support, is_large
 use super::super::replay_state::FrameArea;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{
-    BooleanExpr, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
+    BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
 };
 use crate::raster::effects::{CanvasScale, RoundRectCaster, clamp_effect_sigma, tent_shadow};
 use crate::raster::exact::tent::TentKind;
@@ -127,6 +127,12 @@ impl Canvas {
             ..kernel
         };
         Some((grown(source_box(dl, self, source), around), blur))
+    }
+
+    /// The box of a Boolean, or of its stroke of `weight`.
+    pub(super) fn boolean_box(&self, dl: &DisplayList, id: BooleanId, weight: f32) -> FrameArea {
+        let shape = source_box(dl, self, &EffectSource::Boolean(id));
+        grown(shape, self.length(weight))
     }
 
     /// Texels by which offset and spread may move the edge of a shadow.

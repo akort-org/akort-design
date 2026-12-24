@@ -1,0 +1,285 @@
+//! A whole 2x frame never needs more memory at a time than its plan says, whatever it draws.
+
+use tiny_skia::{PathBuilder, Rect};
+
+use super::super::readback::wait_for_submission;
+use super::super::replay::tests::{MIB, Rig, list};
+use super::super::replay::{GpuReplayTarget, render_display_list_to_texture};
+use super::super::replay_upload::UPLOAD_CHUNK_BYTES;
+use super::*;
+use crate::ir::{BlendMode, BooleanOp, ColorRgba, FigmaRounding, MaskKind, Transform2D};
+use crate::raster::display_list::{
+    BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PathFillRule, PathId,
+    ResolvedPaint,
+};
+
+const OUTPUT: [u32; 2] = [700, 500];
+const RULE: PathFillRule = PathFillRule::NonZero;
+/// A slanted outline over the whole frame.
+const SHAPE: PathId = PathId(0);
+const POP: PaintCmd = PaintCmd::PopIsolatedLayer;
+
+fn fill(blend_mode: BlendMode) -> PaintCmd {
+    PaintCmd::FillPath {
+        path: SHAPE,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+        node_size: [1.0; 2],
+        paint: ResolvedPaint::Solid(ColorRgba::new(0.2, 0.5, 0.7, 0.6)),
+        blend_mode,
+        opacity: 1.0,
+    }
+}
+
+fn spec() -> BgBlurSpec {
+    BgBlurSpec {
+        path: SHAPE,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+        radius: 5.0,
+    }
+}
+
+fn glass() -> PaintCmd {
+    PaintCmd::BackgroundBlur {
+        spec: spec(),
+        opacity: 0.9,
+    }
+}
+
+fn layer(blend_mode: BlendMode, blur: Option<f32>, bg_blurs: Vec<BgBlurSpec>) -> PaintCmd {
+    PaintCmd::PushIsolatedLayer {
+        opacity: 0.7,
+        blend_mode,
+        layer_blur_radius: blur,
+        bg_blurs,
+        bounds_hint: None,
+    }
+}
+
+fn plain() -> PaintCmd {
+    layer(BlendMode::Normal, None, Vec::new())
+}
+
+fn shadow(source: EffectSource, is_inner: bool) -> PaintCmd {
+    let (color, blend_mode) = (ColorRgba::new(0.0, 0.0, 0.0, 0.5), BlendMode::Multiply);
+    if is_inner {
+        PaintCmd::InnerShadow {
+            source,
+            color,
+            offset: [3.0, 4.0],
+            radius: 6.0,
+            spread: 2.0,
+            blend_mode,
+        }
+    } else {
+        PaintCmd::DropShadow {
+            source,
+            color,
+            offset: [3.0, 4.0],
+            radius: 6.0,
+            spread: 2.0,
+            show_behind_node: false,
+            blend_mode,
+        }
+    }
+}
+
+const OUTLINE: EffectSource = EffectSource::Path {
+    path: SHAPE,
+    fill_rule: RULE,
+    transform: Transform2D {
+        m00: 1.0,
+        m01: 0.0,
+        m02: 0.0,
+        m10: 0.0,
+        m11: 1.0,
+        m12: 0.0,
+    },
+};
+const BOOLEAN: BooleanId = BooleanId(0);
+
+fn boolean() -> PaintCmd {
+    PaintCmd::FillBoolean {
+        bool_id: BOOLEAN,
+        transform: Transform2D::identity(),
+        node_size: OUTPUT.map(|side| side as f32),
+        paint: ResolvedPaint::Solid(ColorRgba::new(0.8, 0.1, 0.1, 0.8)),
+        blend_mode: BlendMode::Screen,
+        opacity: 1.0,
+    }
+}
+
+fn masked(kind: MaskKind, content: Vec<PaintCmd>) -> Vec<PaintCmd> {
+    let source = vec![
+        PaintCmd::PushMaskGroup {
+            kind,
+            vector_mask: None,
+        },
+        fill(BlendMode::Multiply),
+        PaintCmd::BeginMaskContent,
+    ];
+    [source, content, vec![PaintCmd::PopMaskGroup]].concat()
+}
+
+fn within(open: PaintCmd, content: Vec<PaintCmd>, close: PaintCmd) -> Vec<PaintCmd> {
+    [vec![open], content, vec![close]].concat()
+}
+
+fn pass_through(blur: Option<f32>) -> PaintCmd {
+    PaintCmd::PushPassThroughLayer {
+        opacity: 0.6,
+        layer_blur_radius: blur,
+        max_bg_blur_radius: 5.0,
+        roi_scene_bounds: None,
+    }
+}
+
+const POP_THROUGH: PaintCmd = PaintCmd::PopPassThroughLayer;
+
+fn scenes() -> Vec<(&'static str, Vec<PaintCmd>)> {
+    let blends = || fill(BlendMode::Multiply);
+    let glasses = |blend_mode, blur, count| {
+        let open = layer(blend_mode, blur, vec![spec(); count]);
+        within(open, vec![blends()], POP)
+    };
+    vec![
+        ("fills", vec![blends(), blends()]),
+        ("drop shadow", vec![blends(), shadow(OUTLINE, false)]),
+        ("inner shadow", vec![blends(), shadow(OUTLINE, true)]),
+        (
+            "shadow of a Boolean",
+            vec![blends(), shadow(EffectSource::Boolean(BOOLEAN), true)],
+        ),
+        ("Boolean", vec![blends(), boolean()]),
+        (
+            "shadow in a layer",
+            within(plain(), vec![blends(), shadow(OUTLINE, false)], POP),
+        ),
+        (
+            "blurred layers",
+            within(
+                layer(BlendMode::Screen, Some(6.0), Vec::new()),
+                within(
+                    layer(BlendMode::Normal, Some(4.0), Vec::new()),
+                    vec![blends()],
+                    POP,
+                ),
+                POP,
+            ),
+        ),
+        (
+            "pass-through layers",
+            within(
+                pass_through(None),
+                within(pass_through(Some(5.0)), vec![blends()], POP_THROUGH),
+                POP_THROUGH,
+            ),
+        ),
+        (
+            "masks",
+            masked(
+                MaskKind::Alpha,
+                masked(MaskKind::Luminance, vec![blends(), boolean()]),
+            ),
+        ),
+        ("background blur", vec![blends(), glass()]),
+        (
+            "background blur in layers",
+            within(
+                plain(),
+                within(pass_through(None), vec![blends(), glass()], POP_THROUGH),
+                POP,
+            ),
+        ),
+        ("layer over glass", glasses(BlendMode::Normal, None, 1)),
+        (
+            "blurred layer over two glasses",
+            glasses(BlendMode::Normal, Some(7.0), 2),
+        ),
+        (
+            "blending layer over glass",
+            glasses(BlendMode::Multiply, None, 2),
+        ),
+        (
+            "layer over glass in a mask",
+            masked(MaskKind::Alpha, glasses(BlendMode::Normal, None, 2)),
+        ),
+    ]
+}
+
+/// The page behind the export, with an ancestor whose fills blend with each other only.
+fn page() -> DisplayList {
+    list(|b| {
+        push_shape(b);
+        for cmd in within(plain(), vec![fill(BlendMode::Multiply)], POP) {
+            b.push_cmd(cmd).unwrap();
+        }
+    })
+}
+
+fn push_shape(b: &mut DisplayListBuilder) {
+    let [width, height] = OUTPUT.map(|side| side as f32);
+    let mut path = PathBuilder::new();
+    path.push_oval(Rect::from_ltrb(-90.0, -70.0, width + 90.0, height + 70.0).unwrap());
+    b.push_tiny_skia_path(&path.finish().unwrap()).unwrap();
+}
+
+#[test]
+fn a_whole_frame_stays_within_the_memory_of_its_plan() {
+    let Some(mut rig) = Rig::new("a_whole_frame_stays_within_the_memory_of_its_plan") else {
+        return;
+    };
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: OUTPUT,
+        background: None,
+        rounding: FigmaRounding::DEFAULT,
+    };
+    for has_page in [false, true] {
+        for (name, commands) in scenes() {
+            let dl = list(|b| {
+                if has_page {
+                    b.set_underlay(page());
+                }
+                push_shape(b);
+                let leaf = |x| BooleanExpr::Leaf {
+                    path: SHAPE,
+                    fill_rule: RULE,
+                    transform: Transform2D {
+                        m02: x,
+                        ..Transform2D::identity()
+                    },
+                };
+                b.push_boolean(BooleanExpr::Combine {
+                    op: BooleanOp::Intersect,
+                    children: vec![leaf(20.0), leaf(-20.0)],
+                })
+                .unwrap();
+                for cmd in commands {
+                    b.push_cmd(cmd).unwrap();
+                }
+            });
+            let budget = RequestMemoryBudget::new(8 * MIB);
+            let mut planner = SlicePlanner::new(&dl, &target, &budget, 8192, u64::MAX);
+            let planned = planner.slicer().unwrap().whole_bytes().unwrap();
+            assert!(
+                planned <= whole_frame_bound(&dl, planner.canvas.size),
+                "{name}"
+            );
+            // Uploads of each kind, and masks that one texel in a hundred outgrows by rounding.
+            let left = planned + planned / 100 + 6 * UPLOAD_CHUNK_BYTES;
+            rig.resources().pool.trim();
+            let vram = rig.ctx.vram_budget().clone();
+            assert_eq!(vram.current_bytes(), 0, "{name}");
+            let pin = vram.try_reserve(vram.limit_bytes() - left).unwrap();
+            let mut found = Vec::new();
+            let drawn = render_display_list_to_texture(rig.resources(), &dl, target, &mut found);
+            drawn.unwrap();
+            assert!(found.is_empty(), "{name}, page {has_page}: {found:?}");
+            wait_for_submission(&rig.ctx, None).unwrap();
+            drop(pin);
+        }
+    }
+}

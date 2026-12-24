@@ -7,7 +7,8 @@ use super::canvas::overlap;
 use super::*;
 use crate::ir::{BlendMode, ColorRgba, FigmaRounding, MaskKind, Transform2D};
 use crate::raster::display_list::{
-    BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
+    BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
+    ResolvedPaint,
 };
 
 const RULE: PathFillRule = PathFillRule::NonZero;
@@ -24,6 +25,11 @@ const POP_THROUGH: PaintCmd = PaintCmd::PopPassThroughLayer;
 /// Bytes per texel of a frame, whose draws may all read its backdrop, and of the canvas behind a background blur.
 const FRAME: u64 = 4 * 4 + 4 * 8 + 4 * 4;
 const BACKDROP: u64 = FRAME + 4;
+/// A layer is averaged before it closes, and one that starts with the pixels below it keeps them.
+const LAYER: u64 = FRAME + 4;
+const THROUGH: u64 = LAYER + 4;
+/// Coverage of a shape: 4x samples, their depth-stencil, their average and two more masks.
+const MASK: u64 = 4 + 4 * 8 + 3;
 /// Texels that every reach keeps for regions rounded outwards, and that the fill behind a glass reads.
 const EDGE: u32 = 2;
 const FILL: u32 = 3 * 8;
@@ -423,13 +429,13 @@ fn layers_that_are_open_together_count_together() {
     assert_eq!(peak(vec![fill()]), area * FRAME);
     assert_eq!(peak(vec![multiplied()]), area * FRAME);
     let nested = vec![plain_layer(), plain_layer(), fill(), POP, POP];
-    assert_eq!(peak(nested), area * 3 * FRAME);
+    assert_eq!(peak(nested), area * (FRAME + 2 * LAYER));
     let one_by_one = vec![plain_layer(), fill(), POP, plain_layer(), fill(), POP];
-    assert_eq!(peak(one_by_one), area * 2 * FRAME);
+    assert_eq!(peak(one_by_one), area * (FRAME + LAYER));
     let blended = layer(BlendMode::Multiply, None, Some([0.0, 0.0, 50.0, 50.0]));
     let blended = peak(vec![blended, fill(), POP]);
     let half = 2 + 100 + 1;
-    assert_eq!(blended, area * FRAME + half * 100 * FRAME);
+    assert_eq!(blended, area * FRAME + half * 100 * LAYER);
     let masked = vec![
         mask(),
         fill(),
@@ -437,7 +443,53 @@ fn layers_that_are_open_together_count_together() {
         fill(),
         PaintCmd::PopMaskGroup,
     ];
-    assert_eq!(peak(masked), area * 2 * FRAME);
+    assert_eq!(peak(masked), area * (FRAME + LAYER));
+    // The frame below keeps the average that the layer started with.
+    let through = vec![pass_through(None), fill(), POP_THROUGH];
+    assert_eq!(peak(through), area * (FRAME + 4 + THROUGH));
+}
+
+#[test]
+fn masks_of_shadows_and_booleans_count_where_they_are_drawn() {
+    let canvas = canvas([100, 1000]);
+    let bytes = |command, core| {
+        let dl = list(|b| {
+            let rect = Rect::from_xywh(0.0, 300.0, 100.0, 100.0).unwrap();
+            let path = b
+                .push_tiny_skia_path(&PathBuilder::from_rect(rect))
+                .unwrap();
+            let leaf = BooleanExpr::Leaf {
+                path,
+                fill_rule: RULE,
+                transform: IDENTITY,
+            };
+            b.push_boolean(leaf).unwrap();
+            b.push_cmd(command).unwrap();
+        });
+        let needs = Cutter::new(&dl, &canvas).needs(core);
+        assert_eq!(needs.root, core);
+        needs.bytes(core.size()) - 200 * FRAME * u64::from(core.max[1] - core.min[1])
+    };
+    let boolean = || PaintCmd::FillBoolean {
+        bool_id: BooleanId(0),
+        transform: IDENTITY,
+        node_size: [100.0; 2],
+        paint: ResolvedPaint::Solid(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    };
+    // The shape spans 600..800, with one texel that boxes are rounded by and one for a stroke.
+    assert_eq!(bytes(boolean(), rows(0, 2000)), 200 * 204 * MASK);
+    assert_eq!(bytes(boolean(), rows(0, 700)), 200 * 102 * MASK);
+    assert_eq!(bytes(boolean(), rows(900, 1000)), 0);
+    let cast = || shadow(OUTLINE, BlendMode::Multiply);
+    // Kernel, offset and spread, the latter two rounded up by one more.
+    let around = 24 + (20 + 1) + (6 + 1);
+    assert_eq!(
+        bytes(cast(), rows(0, 2000)),
+        200 * (202 + 2 * around) * MASK
+    );
+    assert_eq!(bytes(cast(), rows(1200, 1300)), 0);
 }
 
 #[test]
@@ -453,7 +505,7 @@ fn the_canvas_behind_a_background_blur_counts_too() {
     assert_eq!(peak(vec![glass(10.0)], all), root + blur);
     // Only one of them is open at a time, but both need the layer around them.
     let in_layer = vec![plain_or_full(None), glass(10.0), glass(10.0), POP];
-    assert_eq!(peak(in_layer, all), 2 * root + blur);
+    assert_eq!(peak(in_layer, all), root + 200 * 2000 * LAYER + blur);
     // A window that ends in the glass opens only the part it reads.
     let read = 100 + 1 + 30 + FILL + EDGE;
     let part = 200 * u64::from(read) * BACKDROP;
@@ -473,9 +525,11 @@ fn the_canvas_behind_a_background_blur_counts_too() {
     let window = 700 + 30 + FILL + EDGE;
     assert_eq!(needs.root, rows(0, window));
     let window = 200 * u64::from(window);
+    // The blur is drawn over a copy of the frame below, whose average stays, beside the pixels of the layer.
+    let glasses = part + part / BACKDROP * LAYER + 200 * 700 * 4;
     assert_eq!(
         needs.bytes(needs.root.max),
-        window * FRAME + (window * FRAME).max(part)
+        window * (FRAME + 4) + (window * LAYER).max(glasses)
     );
 }
 
@@ -494,7 +548,7 @@ fn a_layer_counts_only_where_the_window_and_the_open_clips_show_it() {
     let cutter = Cutter::new(&scene([0.0, 600.0, 100.0, 100.0], commands), &canvas);
     let layer_rows = |y0, y1| {
         let bytes = cutter.needs(rows(y0, y1)).bytes([200, y1 - y0]);
-        bytes / (200 * FRAME) - u64::from(y1 - y0)
+        (bytes - 200 * FRAME * u64::from(y1 - y0)) / (200 * LAYER)
     };
     // The clip spans 1200..1400 and gets a texel of slack at both ends.
     assert_eq!(layer_rows(1100, 1500), 202);
@@ -519,12 +573,12 @@ fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() 
     assert_eq!(slices([1440, 870], vec![fill()]), 2);
     let full = layer(BlendMode::Normal, None, Some([0.0, 0.0, 1200.0, 900.0]));
     assert_eq!(slices([1200, 900], vec![full, fill(), POP]), 3);
-    // Wide shadows used to fill every slice with their padding.
+    // A wide shadow fills no slice with its padding, but its masks need memory beside every one.
     let mut wide = shadow(OUTLINE, BlendMode::Normal);
     if let PaintCmd::DropShadow { radius, .. } = &mut wide {
         *radius = 108.0;
     }
-    assert_eq!(slices([1440, 870], vec![wide, multiplied()]), 2);
+    assert_eq!(slices([1440, 870], vec![wide, multiplied()]), 4);
 }
 
 #[test]

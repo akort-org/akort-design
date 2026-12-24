@@ -337,6 +337,8 @@ pub struct GpuReplaySession<'a> {
     /// Canvas pixels per output pixel along each axis: 2 in a supersampled replay, else 1.
     pub(super) samples_per_px: f32,
     pub target_size: [u32; 2],
+    /// Bytes above which idle textures leave the pool before it gets a new one.
+    pub(super) pool_limit: u64,
     /// Any allocating method may submit and replace it, so never cache it across calls.
     pub encoder: FrameEncoder,
     pub target_stack: Vec<TargetFrame>,
@@ -368,6 +370,7 @@ impl<'a> GpuReplaySession<'a> {
             eff_scale: inputs.eff_scale,
             samples_per_px: 1.0,
             target_size: inputs.target_size,
+            pool_limit: inputs.vram.limit_bytes(),
             target_stack: Vec::new(),
             retained_buffers: Vec::new(),
             retained_host_res: Vec::new(),
@@ -667,11 +670,10 @@ impl<'a> GpuReplaySession<'a> {
 
     /// The texture holds stale contents, so its first pass must clear or overwrite all of it.
     pub fn acquire_texture(&mut self, key: TextureKey) -> DesignResult<PooledTexture> {
-        let needed = key.byte_size().unwrap_or(u64::MAX);
-        let total = self.vram.current_bytes().saturating_add(needed);
         // The pool evicts only what the GPU is done with, so what this frame returned must retire first.
-        if total > self.vram.limit_bytes() && self.pool.idle_count() > 0 {
+        if !self.pool.make_room(&key, self.pool_limit) {
             self.settle()?;
+            self.pool.make_room(&key, self.pool_limit);
         }
         self.with_reclaim(|s| s.pool.acquire(key))
     }

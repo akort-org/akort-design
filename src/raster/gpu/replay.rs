@@ -421,6 +421,8 @@ struct Frame<'f> {
     plan: &'f SlicePlan,
     /// As in [`ListReplay`]; the same for all slices, or a blur could show where they meet.
     pyramids: Option<&'f [usize]>,
+    /// As in [`GpuReplaySession`].
+    pool_limit: u64,
 }
 
 /// Replays `slice` into a root of its own and resolves that into `output`, which the first slice of several creates.
@@ -439,6 +441,7 @@ fn replay_slice(
         canvas,
         plan,
         pyramids,
+        pool_limit,
     } = frame;
     let factor = attempt.factor();
     let inputs = GpuReplayInputs {
@@ -457,6 +460,7 @@ fn replay_slice(
     let mut session = GpuReplaySession::new(inputs)?;
     session.samples_per_px = factor as f32;
     session.work = work.clone();
+    session.pool_limit = pool_limit;
     if plan.slices.len() > 1 && output.is_none() {
         *output = Some(session.acquire_1x(PoolTextureFormat::Rgba8Unorm, target.target_size)?);
     }
@@ -573,6 +577,7 @@ pub async fn render_display_list_to_texture_async(
             canvas: Canvas::of(&target, attempt.factor()),
             plan: &plan,
             pyramids: pyramids.as_deref(),
+            pool_limit: planner.pool_limit(&plan),
         };
         let work = attempt.work();
         let failed = match replay_frame(&mut resources, dl, frame, work, diagnostics).await {

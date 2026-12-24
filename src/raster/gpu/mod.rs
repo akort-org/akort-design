@@ -51,8 +51,8 @@ pub const MAX_FLATTEN_VERTICES_PER_FRAME: usize = 8_000_000;
 const EXACT_BLUR_SIGMA: f32 = 24.0;
 /// Default VRAM budget for native targets (4 GiB); an adapter with less free memory gets smaller slices when it refuses an allocation.
 pub const NATIVE_VRAM_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Most memory that the plan of a 2x frame gives to one slice (3 GiB); the rest of the native budget is for images, uploads and passes.
-const MAX_GPU_SLICE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Most memory that the plan of a 2x frame gives to one slice (3.5 GiB), counting its frames and all that effects draw beside them; the rest of the native budget is for images and uploads.
+const MAX_GPU_SLICE_BYTES: u64 = 7 * 512 * 1024 * 1024;
 /// Default VRAM budget for wasm32 targets (256 MiB).
 pub const WASM_VRAM_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 

@@ -494,6 +494,7 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
         let pyramids = (attempt == DoubleExact && plan.slices.len() > 1)
             .then(|| plan.pyramids(work.usable_for_sliced_blurs(plan.drawn_and_shown())));
         let frame = Frame {
+            pool_limit: u64::MAX,
             target,
             attempt,
             canvas,

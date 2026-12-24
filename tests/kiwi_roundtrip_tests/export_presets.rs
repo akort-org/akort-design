@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use akort_design::ir::{AkDesignDocument, AssetStore, NodeId, ParseMode};
+use akort_design::ir::{
+    AkDesignDocument, AssetStore, NodeId, ParseMode, PreservedFigData, TEXT_LEVEL,
+};
 use akort_design::kiwi::{
     KiwiValue, compile_fig, decode_binary_schema, decode_fig_container, decode_message, import_fig,
     read_zip_archive,
@@ -152,4 +154,23 @@ fn what_a_file_does_not_say_stays_unsaid() {
     assert_eq!(fields(0), ["constraint", "imageType", "suffix"]);
     assert!(!fields(1).contains(&"constraint") && !fields(1).contains(&"suffix"));
     assert!(fields(1).contains(&"contentsOnly"));
+}
+
+/// A text from before the language knew presets does not remove them by saying nothing.
+#[test]
+fn an_older_text_keeps_the_presets_of_its_file() {
+    let (mut doc, assets) = import_fig(&compile(&parse(&PRESETS))).unwrap();
+    let mut preserved = PreservedFigData::clone(doc.preserved.as_ref().unwrap());
+    assert_eq!(preserved.text_level, TEXT_LEVEL);
+    preserved.text_level = 0;
+    doc.preserved = Some(preserved.into());
+    let id = doc.nodes.values().find(|node| node.name == "Box").unwrap();
+    let id: NodeId = id.id.clone();
+    let node = doc.nodes.get_mut(&id).unwrap();
+    node.export_presets.clear();
+    for opacity in [1.0, 0.5] {
+        doc.nodes.get_mut(&id).unwrap().opacity = opacity;
+        let fig = compile_fig(&doc, &assets, None).unwrap();
+        assert_eq!(stored(&fig, "Box").len(), PRESETS.len(), "{opacity}");
+    }
 }

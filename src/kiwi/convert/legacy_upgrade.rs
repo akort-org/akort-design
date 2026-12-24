@@ -130,6 +130,7 @@ impl SidecarJson<'_> {
             baseline_collection_digests,
             baseline_variable_digests,
             baseline_style_digests,
+            text_level,
         } = env;
 
         let owned_schema = if needs_upgrade && !schema_blob.is_empty() {
@@ -223,6 +224,7 @@ impl SidecarJson<'_> {
             baseline_collection_digests,
             baseline_variable_digests,
             baseline_style_digests,
+            text_level,
         };
         parsed_res.absorb(upgrade_res);
         parsed_res.resize(preserved.estimated_heap_bytes())?;

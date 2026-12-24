@@ -193,6 +193,13 @@ fn the_line_of_a_stroked_vector_is_in_the_text() {
     assert!(text.contains(line), "{text}");
     let whole = imported.compile(TEXT, "whole.fig").unwrap();
     write_workspace_file(imported.root(), TEXT, text.replace(line, "").as_bytes());
+    let envelope = std::fs::read_to_string(imported.root().join(ENVELOPE)).unwrap();
+    let older = {
+        let level = format!(r#""text_level": {}"#, akort_design::ir::TEXT_LEVEL);
+        envelope.replace(&level, r#""text_level": 0"#)
+    };
+    assert!(older != envelope, "no level in the envelope");
+    write_workspace_file(imported.root(), ENVELOPE, older.as_bytes());
     let older = imported.compile(TEXT, "older.fig").unwrap();
     assert!(older == whole, "an older text left the line out");
 

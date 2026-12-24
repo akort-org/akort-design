@@ -957,6 +957,7 @@ pub(super) fn merge_preserved(
                 baseline_collection_digests: baselines.baseline_collection_digests,
                 baseline_variable_digests: baselines.baseline_variable_digests,
                 baseline_style_digests: baselines.baseline_style_digests,
+                text_level: o.text_level.min(t.text_level),
             };
             if out.wire_store.is_empty() {
                 ensure_required_blobs_on_preserved(

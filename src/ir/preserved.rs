@@ -128,7 +128,13 @@ pub struct PreservedFigData {
     pub baseline_variable_digests: BTreeMap<String, String>,
     #[serde(default)]
     pub baseline_style_digests: BTreeMap<String, String>,
+    /// How much the text beside this data could say when it was written, up to [`TEXT_LEVEL`].
+    #[serde(default)]
+    pub text_level: u32,
 }
+
+/// The level of the texts that this version writes.
+pub const TEXT_LEVEL: u32 = 1;
 
 impl PreservedFigData {
     pub fn has_wire_node(&self, guid: WireGuid) -> bool {
@@ -467,6 +473,8 @@ pub struct LegacyPreservedEnvelope {
     pub baseline_variable_digests: BTreeMap<String, String>,
     #[serde(default)]
     pub baseline_style_digests: BTreeMap<String, String>,
+    #[serde(default)]
+    pub text_level: u32,
 }
 
 impl LegacyPreservedEnvelope {

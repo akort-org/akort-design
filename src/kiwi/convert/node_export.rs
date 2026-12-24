@@ -4,7 +4,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, Align, BooleanOp, CompiledGeometry, ConstraintAxis, FontFaceData, LayoutMode,
     NodeId, NodeKind, NodeRecord, OccurrenceId, PreparedRenderData, PreservedFigData, SizingMode,
-    TextGrowth, Transform2D, VariableType, WireGuid,
+    TEXT_LEVEL, TextGrowth, Transform2D, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -34,6 +34,7 @@ use super::layout::{
     emit_grid_child_align, extract_grid_track_guids, reconcile_grid_anchors_on_nc, stack_fields,
 };
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
+use super::older_text;
 use super::paints::export_node_fills_strokes_effects;
 use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, raw_parent_pos,
@@ -315,21 +316,6 @@ fn emit_matched_raw(
     Ok(())
 }
 
-/// Texts from before the import wrote the line of a stroked vector did not change it by leaving it out.
-fn forget_line_that_the_text_does_not_say(stored: &mut NodeRecord, node: &NodeRecord) {
-    let says_none = node
-        .vector
-        .as_ref()
-        .is_some_and(|own| own.outline.is_empty());
-    if let Some(stored) = &mut stored.vector
-        && says_none
-        && stored.vertex_styles.is_empty()
-        && stored.lacks_its_line()
-    {
-        stored.outline.clear();
-    }
-}
-
 fn export_node_layout_and_shapes(
     nc: &mut BTreeMap<String, KiwiValue>,
     step: &NodeStep<'_>,
@@ -552,6 +538,43 @@ fn export_one_node(
                     .get(&item.parent_guid)
                     .map(Vec::as_slice)
     });
+    let mut raw_pair = match preserved.zip(c.wire_reader) {
+        Some((p, r)) => {
+            r.decode_primary_node_change(schema, &p.wire_store, guid, budget, c.limits)?
+        }
+        None => None,
+    };
+    // The stored record as a node with the place of this one.
+    let project = |raw_nc: &KiwiValue, blobs: &BlobTable<'_>| {
+        let raw_pg = raw_nc
+            .field("parentIndex")
+            .and_then(|pi| pi.field("guid"))
+            .and_then(guid_from_kiwi)
+            .or(Some(item.parent_guid));
+        project_node_record_from_nc(
+            raw_nc,
+            guid,
+            item.nid.clone(),
+            item.parent_node_id.clone(),
+            raw_pg,
+            parent_stack_mode,
+            false,
+            String::new(),
+            Vec::new(),
+            c.proj_ctx,
+            BlobBytesLookup::Table(blobs),
+            budget,
+            &mut budget.try_reserve(0)?,
+        )
+    };
+    let text_level = preserved.map_or(TEXT_LEVEL, |p| p.text_level);
+    let older = match &raw_pair {
+        Some((raw_nc, _)) if text_level < TEXT_LEVEL => {
+            older_text::completed(node, &project(raw_nc, s.blobs)?, text_level)
+        }
+        _ => None,
+    };
+    let node = older.as_ref().unwrap_or(node);
     let step = NodeStep {
         item: &item,
         node,
@@ -563,12 +586,6 @@ fn export_one_node(
         grid_stable,
     };
 
-    let mut raw_pair = match preserved.zip(c.wire_reader) {
-        Some((p, r)) => {
-            r.decode_primary_node_change(schema, &p.wire_store, guid, budget, c.limits)?
-        }
-        None => None,
-    };
     let saved_geom = preserved.and_then(|p| p.saved_geometry.get(&guid));
     let raw_size = raw_pair
         .as_ref()
@@ -594,29 +611,8 @@ fn export_one_node(
         && let Some((raw_nc, _)) = raw_pair.as_ref()
         && !names_refused_image(raw_nc)
     {
-        let raw_pg = raw_nc
-            .field("parentIndex")
-            .and_then(|pi| pi.field("guid"))
-            .and_then(guid_from_kiwi)
-            .or(Some(item.parent_guid));
-        let mut vec_res = budget.try_reserve(0)?;
-        let mut proj = project_node_record_from_nc(
-            raw_nc,
-            guid,
-            item.nid.clone(),
-            item.parent_node_id.clone(),
-            raw_pg,
-            parent_stack_mode,
-            false,
-            String::new(),
-            Vec::new(),
-            c.proj_ctx,
-            BlobBytesLookup::Table(s.blobs),
-            budget,
-            &mut vec_res,
-        )?;
+        let mut proj = project(raw_nc, s.blobs)?;
         let mut cur = node.clone();
-        forget_line_that_the_text_does_not_say(&mut proj, &cur);
         for rec in [&mut proj, &mut cur] {
             canonicalize_node_for_raw_match(
                 rec,

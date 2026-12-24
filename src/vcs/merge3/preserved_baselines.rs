@@ -496,6 +496,7 @@ pub(super) fn remap_single_preserved(
         baseline_collection_digests,
         baseline_variable_digests: src.baseline_variable_digests.clone(),
         baseline_style_digests,
+        text_level: src.text_level,
     })
 }
 

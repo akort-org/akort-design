@@ -17,6 +17,7 @@ mod layout;
 mod legacy_upgrade;
 mod node_export;
 mod node_import;
+mod older_text;
 mod override_paths;
 pub(crate) mod page_layers;
 mod paints;

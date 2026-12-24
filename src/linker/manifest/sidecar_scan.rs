@@ -34,7 +34,7 @@ enum Section {
 impl Section {
     fn of_top_level_key(key: &[u8]) -> Self {
         match key {
-            b"schema_blob" | b"container_version" | b"color_profile" => Self::Bytes,
+            b"schema_blob" | b"container_version" | b"color_profile" | b"text_level" => Self::Bytes,
             b"wire_store" => Self::WireStore,
             b"node_unmodeled_fields" => Self::NodeUnmodeledFields,
             b"node_field_presence" => Self::FieldPresence,

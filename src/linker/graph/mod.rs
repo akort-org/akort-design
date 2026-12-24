@@ -526,7 +526,15 @@ fn merge_preserved(
         baseline_collection_digests,
         baseline_variable_digests,
         baseline_style_digests,
+        text_level,
     } = src;
+
+    // An envelope without records says nothing about a text.
+    dst_mut.text_level = if existing_wire_guids.is_empty() {
+        text_level
+    } else {
+        dst_mut.text_level.min(text_level)
+    };
 
     if dst_mut.container_version == 0 && container_version != 0 {
         dst_mut.container_version = container_version;

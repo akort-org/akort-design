@@ -154,6 +154,7 @@ struct FigEnvelopeView<'a> {
     baseline_collection_digests: &'a BTreeMap<String, String>,
     baseline_variable_digests: &'a BTreeMap<String, String>,
     baseline_style_digests: &'a BTreeMap<String, String>,
+    text_level: u32,
 }
 
 impl<'a> FigEnvelopeView<'a> {
@@ -181,6 +182,7 @@ impl<'a> FigEnvelopeView<'a> {
             baseline_collection_digests: _,
             baseline_variable_digests: _,
             baseline_style_digests: _,
+            text_level,
         } = preserved;
         Self {
             schema_blob,
@@ -204,6 +206,7 @@ impl<'a> FigEnvelopeView<'a> {
             baseline_collection_digests: &reconciled.digests.collections,
             baseline_variable_digests: &reconciled.digests.variables,
             baseline_style_digests: &reconciled.digests.styles,
+            text_level: *text_level,
         }
     }
 }
@@ -872,6 +875,7 @@ mod tests {
             baseline_collection_digests: one(text("c"), text("d2")),
             baseline_variable_digests: one(text("c.v"), text("d3")),
             baseline_style_digests: one(text("s"), text("d4")),
+            text_level: 1,
         }
     }
 

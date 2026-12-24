@@ -173,6 +173,7 @@ pub(super) fn import_fig_inner(
         schema_blob: schema_raw,
         container_version,
         preserved_videos,
+        text_level: crate::ir::TEXT_LEVEL,
         ..Default::default()
     };
     let mut preserved_reservation = budget.try_reserve(0)?;

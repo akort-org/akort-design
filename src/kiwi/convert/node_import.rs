@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, Constraints, CornerRadii, Effect, EllipseArc, ImportDiagnostics,
-    InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    PluginDataRecord, SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings,
-    VectorData, WireGuid,
+    InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue,
+    PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, Paint, PaintKind, PluginDataRecord,
+    SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings, VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -30,7 +30,7 @@ use super::geometry::{
 use super::import_pass::ImportPurpose;
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
-use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
+use super::paints::{effect_for, paint_from_kiwi, resolve_imported_image_hash};
 use super::pattern_sources;
 use super::stroke_looks;
 use super::text::{report_decoration_paints, text_data_from_nc_with_styles};
@@ -376,7 +376,16 @@ pub(super) fn project_node_record_from_nc(
         .and_then(KiwiValue::as_array)
         .map(|arr| {
             arr.iter()
-                .map(|e| effect_from_kiwi(e, ctx.schema))
+                .map(|e| {
+                    let (effect, is_approximated) = effect_for(e, ctx.schema, ctx.purpose);
+                    if is_approximated {
+                        let (code, message) =
+                            (PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE);
+                        let mut diagnostics = ctx.diagnostics.borrow_mut();
+                        diagnostics.record(code, message, Some(node_id.as_str()));
+                    }
+                    effect
+                })
                 .collect()
         })
         .unwrap_or_default();

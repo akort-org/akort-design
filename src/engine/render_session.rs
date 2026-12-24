@@ -242,8 +242,9 @@ impl DesignEngine {
             let fs = self.fs_for_limits(limits)?;
             let LinkedProject { document: doc, .. } = linked;
             let assets = WorkspaceAssetStore::open_referenced_lazy(&fs, &doc, limits, budget)?;
+            let (doc, diagnostics) = DirectRenderDoc::linked(doc);
             return Ok(LoadedSource {
-                doc: DirectRenderDoc::Linked(Box::new(doc)),
+                doc,
                 assets: assets.into_inner(),
                 overlay,
                 artifact: CompiledFigArtifact {
@@ -252,7 +253,7 @@ impl DesignEngine {
                     bytes_len: 0,
                     cache_hit: false,
                 },
-                compile_diagnostics: Vec::new(),
+                compile_diagnostics: diagnostics,
                 fence,
             });
         }

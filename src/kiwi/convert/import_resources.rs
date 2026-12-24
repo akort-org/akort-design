@@ -13,7 +13,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use super::asset_refs::{AssetIndex, AssetTarget};
 use super::blob_table::{CaptureMode, capture_preserved_fields, push_budgeted_vec};
 use super::import_pass::ImportPurpose;
-use super::paints::{effect_from_kiwi, paint_from_kiwi};
+use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
 use super::text::text_style_from_nc;
 use super::utf::guid_from_kiwi;
@@ -620,7 +620,7 @@ impl ImportResources {
                 .and_then(KiwiValue::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .map(|e| effect_from_kiwi(e, ctx.schema))
+                        .map(|e| effect_for(e, ctx.schema, self.purpose).0)
                         .collect()
                 })
                 .unwrap_or_default();

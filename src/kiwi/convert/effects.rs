@@ -13,6 +13,7 @@ use crate::kiwi::schema_table::{
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 
+use super::import_pass::ImportPurpose;
 use super::paints::{decode_unknown_raw, paint_from_kiwi, unknown_kind_enum};
 use super::utf::{
     blend_mode_from_wire, blend_mode_to_wire, color_from_kiwi, color_to_kiwi, guid_from_kiwi,
@@ -54,6 +55,29 @@ fn raw_effect(kind: &str, effect: &KiwiValue, schema: &KiwiSchema) -> EffectKind
         kind: kind.to_owned(),
         raw: encode_unknown_effect_raw(schema, effect),
     }
+}
+
+/// [`effect_from_kiwi`] for this import. A render-only one takes an even blur for a progressive one, which it cannot draw yet.
+///
+/// The flag tells whether that changes what the effect shows.
+pub(super) fn effect_for(
+    effect: &KiwiValue,
+    schema: &KiwiSchema,
+    purpose: ImportPurpose,
+) -> (Effect, bool) {
+    let read = effect_from_kiwi(effect, schema);
+    if purpose != ImportPurpose::RenderOnly || !is_progressive(effect) {
+        return (read, false);
+    }
+    let radius = effect.field("radius").and_then(KiwiValue::as_f32);
+    let radius = radius.unwrap_or(0.0);
+    let kind = match effect.field("type").and_then(KiwiValue::as_str) {
+        Some("FOREGROUND_BLUR") => EffectKind::LayerBlur { radius },
+        Some("BACKGROUND_BLUR") => EffectKind::BackgroundBlur { radius },
+        _ => return (read, false),
+    };
+    let is_shown = read.visible;
+    (Effect { kind, ..read }, is_shown)
 }
 
 pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {

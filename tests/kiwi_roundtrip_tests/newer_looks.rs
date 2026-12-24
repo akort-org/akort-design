@@ -315,9 +315,11 @@ fn newer_effects_have_words_and_the_fields_of_figma() {
             .map(|(a, b)| (a.to_owned(), b.to_owned()))
             .collect();
         assert_eq!(only_effect(&wire), expected, "{row}");
-        let message = format!("unsupported {name} skipped during rasterization");
-        let expected = ("UnsupportedEffectDiagnostic".to_owned(), message);
-        assert!(reported(row, &[]).contains(&expected), "{row}");
+        if !name.starts_with("progressive") {
+            let message = format!("unsupported {name} skipped during rasterization");
+            let expected = ("UnsupportedEffectDiagnostic".to_owned(), message);
+            assert!(reported(row, &[]).contains(&expected), "{row}");
+        }
     }
 }
 
@@ -388,4 +390,49 @@ fn strokes_have_a_changing_width_or_waver() {
     let still = format!("{stroke}\ndynamic-stroke frequency=1 wiggle=0 smoothen=0");
     round_trip(&still, &none);
     assert_eq!(reported(&still, &[]), []);
+}
+
+/// Until they are drawn as they are, both from the text and from a file, whichever way it is drawn.
+#[test]
+fn a_progressive_blur_is_drawn_as_an_even_one_and_reported() {
+    let dir = TempDir::new().unwrap();
+    let engine = DesignEngine::new(dir.path()).unwrap();
+    let drawn = |row: &str| {
+        let doc = document(&format!("fill #ff000080\n{row}"));
+        let text = AkDesignFormatter::new().format(&doc);
+        std::fs::write(dir.path().join("doc.akdesign"), text).unwrap();
+        let fig = compile_fig(&doc, &AssetStore::new(), None).unwrap();
+        std::fs::write(dir.path().join("doc.fig"), fig).unwrap();
+        let request = RenderRequest::default();
+        let board = Some("board");
+        [
+            engine.render("doc.akdesign", board, &request),
+            engine.render_direct("doc.akdesign", board, &request),
+            engine.render_direct("doc.fig", board, &request),
+        ]
+        .map(|result| result.unwrap().output)
+    };
+    for word in ["blur", "backdrop-blur"] {
+        let even = drawn(&format!("{word} 8"));
+        let progressive = drawn(&format!("{word} 8 start-radius=2 start=[0, 0.5] end=1"));
+        let none = drawn(&format!("{word} 0"));
+        for ((even, progressive), none) in even.iter().zip(&progressive).zip(&none) {
+            assert!(progressive.image == even.image, "{word}");
+            if word == "blur" {
+                assert!(progressive.image != none.image, "no blur at all");
+            }
+            let codes = |output: &akort_design::raster::RasterOutput| {
+                let codes = output.diagnostics.iter().map(|found| found.code.clone());
+                codes
+                    .filter(|code| code != "BlurKernelApproximation")
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                codes(progressive),
+                ["ProgressiveBlurApproximated"],
+                "{word}"
+            );
+            assert_eq!(codes(even), [""; 0], "{word}");
+        }
+    }
 }

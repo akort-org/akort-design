@@ -115,7 +115,7 @@ impl DesignEngine {
             budget,
             Some(req),
         )?;
-        let output = self.render_doc_to_raster_output_with_limits(
+        let mut output = self.render_doc_to_raster_output_with_limits(
             &inputs.doc,
             inputs.assets,
             inputs.overlay.as_ref(),
@@ -124,6 +124,7 @@ impl DesignEngine {
             &inputs.budget,
             &inputs.limits,
         )?;
+        extend_diagnostics_dedup(&mut output.diagnostics, inputs.diagnostics);
         Ok(RenderResult {
             artifact: inputs.artifact,
             output,

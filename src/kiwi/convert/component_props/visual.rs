@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    Effect, LayerOverride, LayerVisualOverride, MaskKind, StatedEntries, VisualField, WireGuid,
-    binding_key,
+    Effect, LayerOverride, LayerVisualOverride, MaskKind, PROGRESSIVE_APPROXIMATED,
+    PROGRESSIVE_APPROXIMATED_MESSAGE, StatedEntries, VisualField, WireGuid, binding_key,
 };
 use crate::kiwi::convert::asset_refs::record_absent_library_style;
 use crate::kiwi::convert::import_pass::ImportPurpose;
 use crate::kiwi::convert::node_import::NodeProjectionCtx;
-use crate::kiwi::convert::paints::effect_from_kiwi;
+use crate::kiwi::convert::paints::effect_for;
 use crate::kiwi::convert::text::text_decoration_from_wire;
 use crate::kiwi::convert::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_unset_guid, stroke_align_from_wire,
@@ -126,7 +126,16 @@ fn stated_visual(row: &K, target: WireGuid, ctx: &NodeProjectionCtx<'_>) -> Vec<
     let effects = arr(row, "effects").map(|list| {
         let effects: Box<[Effect]> = list
             .iter()
-            .map(|effect| effect_from_kiwi(effect, ctx.schema))
+            .map(|effect| {
+                let (effect, is_approximated) = effect_for(effect, ctx.schema, ctx.purpose);
+                if is_approximated {
+                    let (code, message) =
+                        (PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE);
+                    let mut diagnostics = ctx.diagnostics.borrow_mut();
+                    diagnostics.record(code, message, Some(&target.to_string()));
+                }
+                effect
+            })
             .collect();
         VisualField::Effects(effects)
     });

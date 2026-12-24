@@ -9,8 +9,9 @@ use crate::fs::{JailedFs, WorkspaceFs as _};
 use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    ParseMode, PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedRenderBackend,
-    ThemeOverlay, ViewportSpec, check_text_fill_color_conflict, extend_diagnostics_dedup,
+    PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, ParseMode, PixelDiffReport,
+    PreparedRenderData, RenderBackend, ResolvedRenderBackend, ThemeOverlay, ViewportSpec,
+    check_text_fill_color_conflict, even_blur, extend_diagnostics_dedup,
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
@@ -53,8 +54,39 @@ impl Deref for DirectRenderDoc {
     }
 }
 
+impl DirectRenderDoc {
+    /// A linked document with what stands for the effects that no renderer draws yet, as the import of a `.fig` has it.
+    pub(super) fn linked(mut doc: AkDesignDocument) -> (Self, Vec<CapabilityDiagnostic>) {
+        let mut found = Vec::new();
+        let styles = doc
+            .styles
+            .values_mut()
+            .map(|style| (None, &mut style.effects));
+        let nodes = doc.nodes.iter_mut();
+        let nodes = nodes.map(|(id, node)| (Some(id), &mut node.effects));
+        for (id, effects) in styles.chain(nodes) {
+            for effect in effects {
+                let Some(even) = even_blur(&effect.kind) else {
+                    continue;
+                };
+                effect.kind = even;
+                if effect.visible {
+                    found.push(CapabilityDiagnostic {
+                        code: PROGRESSIVE_APPROXIMATED.to_owned(),
+                        node_id: id.map(|id| id.as_str().to_owned()),
+                        message: PROGRESSIVE_APPROXIMATED_MESSAGE.to_owned(),
+                    });
+                }
+            }
+        }
+        (Self::Linked(Box::new(doc)), found)
+    }
+}
+
 pub(super) struct DirectRenderInputs {
     pub(super) doc: DirectRenderDoc,
+    /// About the document itself, beside what drawing it reports.
+    pub(super) diagnostics: Vec<CapabilityDiagnostic>,
     pub(super) assets: AssetStore,
     pub(super) overlay: Option<ThemeOverlay>,
     pub(super) artifact: CompiledFigArtifact,
@@ -205,6 +237,7 @@ impl DesignEngine {
                 )?;
                 return Ok(DirectRenderInputs {
                     doc: DirectRenderDoc::Fig(Box::new(doc)),
+                    diagnostics: Vec::new(),
                     assets,
                     overlay: eff_overlay,
                     artifact,
@@ -232,8 +265,10 @@ impl DesignEngine {
                 &peeked.effective_limits,
                 &effective_budget,
             )?;
+            let (doc, diagnostics) = DirectRenderDoc::linked(linked.document);
             Ok(DirectRenderInputs {
-                doc: DirectRenderDoc::Linked(Box::new(linked.document)),
+                doc,
+                diagnostics,
                 assets: asset_store.into_inner(),
                 overlay: eff_overlay,
                 artifact: CompiledFigArtifact {
@@ -282,7 +317,7 @@ impl DesignEngine {
                     DesignError::NotFound("document contains no pages to export".to_owned())
                 })?,
         };
-        export_svg_with_budget(
+        let mut output = export_svg_with_budget(
             &inputs.doc,
             &target_id,
             &resolved,
@@ -290,7 +325,9 @@ impl DesignEngine {
             &self.shaper,
             &self.icons,
             &inputs.budget,
-        )
+        )?;
+        extend_diagnostics_dedup(&mut output.diagnostics, inputs.diagnostics);
+        Ok(output)
     }
 
     pub fn diff(

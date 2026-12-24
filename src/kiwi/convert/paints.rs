@@ -19,7 +19,7 @@ use crate::variables::resolve::{find_collection, resolve_token_ref};
 
 use super::PAINT_FILTER_CONTRAST_SCALE;
 pub(crate) use super::effects::RawStylePaintDecoder;
-pub(super) use super::effects::{effect_from_kiwi, effect_to_kiwi};
+pub(super) use super::effects::{effect_for, effect_from_kiwi, effect_to_kiwi};
 use super::utf::{
     blend_mode_from_wire, blend_mode_to_wire, color_from_kiwi, color_to_kiwi, guid_from_kiwi,
     hex_or_utf8_bytes, is_unset_guid, matrix_from_kiwi, matrix_to_kiwi, should_omit_default,

@@ -78,6 +78,12 @@ fn build_boolean_expr(
                 fill_rule: PathFillRule::from_skia(resolve_fill_rule(child_node)),
                 transform: child_ts,
             });
+        } else if !child_node.kind.has_single_outline() {
+            let message = format!(
+                "this layer has no supported outline and is left out of the Boolean `{}`",
+                node.id.as_str()
+            );
+            ctx.emit_diag("MissingBooleanOperand", child_node.id.as_str(), message)?;
         }
     }
     if operands.is_empty() {

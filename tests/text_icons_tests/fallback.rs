@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use akort_design::error::DesignError;
 use akort_design::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
-use akort_design::ir::{FontSpec, TextData, TextRun, TextStyle};
+use akort_design::ir::{FontSpec, TextCase, TextData, TextRun, TextStyle};
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::text_icons::{
     CosmicTextShaper, LucideIconResolver, suggest_icon_names, tint_svg_current_color,
@@ -470,4 +470,19 @@ fn an_axis_that_would_change_the_letters_and_is_not_drawn_is_reported() {
     assert_eq!(reported(&[("opsz", 14.0)]).len(), 1);
     assert_eq!(reported(&[("wght", 400.5)]).len(), 1);
     assert!(reported(&[("opsz", 20.0), ("slnt", -4.0)]).is_empty());
+}
+
+#[test]
+fn small_caps_of_a_font_without_them_are_reported() {
+    let shaper = CosmicTextShaper::from_font_bytes_only(vec![INTER_FONT_TTF.to_vec()]);
+    let codes = |case| {
+        let mut text = text_with_font("Small", "Inter", 400, 16.0);
+        text.default_style.text_case = case;
+        let shaped = shaper.shape_text(&text, None, None).unwrap();
+        let codes = shaped.diagnostics.into_iter().map(|diag| diag.code);
+        codes.collect::<Vec<_>>()
+    };
+    assert!(codes(TextCase::Upper).is_empty());
+    assert_eq!(codes(TextCase::SmallCaps), ["SmallCapsUnavailable"]);
+    assert_eq!(codes(TextCase::SmallCapsForced), ["SmallCapsUnavailable"]);
 }

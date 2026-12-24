@@ -80,3 +80,20 @@ fn text_and_mcp_group_equal_warnings_and_json_lists_each() {
     assert!(found[0].ends_with(&note), "{}", found[0]);
     client.finish_ok();
 }
+
+#[test]
+fn build_reports_the_glyphs_it_bakes_with_another_face() {
+    let dir = TempDir::new().expect("tempdir");
+    let source = "design \"T\" version=1 {\n  artboard \"A\" id=\"a\" w=120 h=40 {\n    text \"Tilt\" id=\"t\" font=\"Inter\" italic=true case=small-caps size=16 fill=#000000\n  }\n}\n";
+    write_file(dir.path(), "tilt.akdesign", source.as_bytes());
+    let root = dir.path().to_str().expect("UTF-8 root");
+    // The second build comes from the cache.
+    for _ in 0..2 {
+        let text = run_akort_ok(&["--root", root, "build", "tilt.akdesign"]);
+        assert!(text.stderr.contains("warning[FontStyleFallback] (a/t)"));
+        assert!(text.stderr.contains("warning[SmallCapsUnavailable] (a/t)"));
+    }
+    let full = run_akort_ok(&["--root", root, "--json", "build", "tilt.akdesign"]);
+    let full: Value = serde_json::from_str(&full.stdout).expect("build JSON");
+    assert_eq!(full["diagnostics"].as_array().map(Vec::len), Some(2));
+}

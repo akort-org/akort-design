@@ -86,7 +86,20 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<CompiledFigArtifact> {
-        self.compile_to_fig_inner(file, overlay, viewport, None)
+        Ok(self
+            .compile_to_fig_inner(file, overlay, viewport, None)?
+            .artifact)
+    }
+
+    /// `compile_to_fig` with what was approximated or left out while the texts were shaped.
+    pub fn compile_to_fig_reported(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+    ) -> DesignResult<(CompiledFigArtifact, Vec<CapabilityDiagnostic>)> {
+        let compiled = self.compile_to_fig_inner(file, overlay, viewport, None)?;
+        Ok((compiled.artifact, compiled.diagnostics))
     }
 
     pub fn compile_to_fig_with_budget(
@@ -97,7 +110,9 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
     ) -> DesignResult<CompiledFigArtifact> {
         enforce_budget_ceiling(budget)?;
-        self.compile_to_fig_inner(file, overlay, viewport, Some(budget))
+        Ok(self
+            .compile_to_fig_inner(file, overlay, viewport, Some(budget))?
+            .artifact)
     }
 
     fn compile_to_fig_inner(
@@ -106,19 +121,17 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
         budget: Option<&RequestMemoryBudget>,
-    ) -> DesignResult<CompiledFigArtifact> {
+    ) -> DesignResult<CompiledFig> {
         self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget = Self::effective_budget(budget, &peeked.effective_limits);
-            Ok(self
-                .compile_fig_artifact_with_peeked(
-                    file,
-                    overlay,
-                    viewport,
-                    &effective_budget,
-                    &peeked,
-                )?
-                .artifact)
+            self.compile_fig_artifact_with_peeked(
+                file,
+                overlay,
+                viewport,
+                &effective_budget,
+                &peeked,
+            )
         })
     }
 

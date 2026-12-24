@@ -11,6 +11,7 @@ use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{EffectSource, PaintCmd, PathData, PathFillRule, PathId};
 use super::closed_form::{Content, ShadowShape, ShadowSide, closed_form_rect};
+use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
 
 /// A longer spread grows coverage by a square; its corners lie far outside of any canvas.
@@ -204,12 +205,9 @@ pub(super) fn report_gaussian(
     node: &NodeRecord,
     effect: usize,
 ) -> DesignResult<()> {
-    let name = match node.effects.get(effect).map(|e| &e.kind) {
-        Some(EffectKind::DropShadow { .. }) => "drop shadow",
-        Some(EffectKind::InnerShadow { .. }) => "inner shadow",
-        Some(EffectKind::LayerBlur { .. }) => "layer blur",
-        Some(EffectKind::BackgroundBlur { .. }) => "background blur",
-        Some(EffectKind::Exotic { .. }) | None => return Ok(()),
+    let kind = node.effects.get(effect).map(|e| &e.kind);
+    let Some(name) = kind.and_then(effect_name) else {
+        return Ok(());
     };
     let message = format!(
         "effect {} ({name}) is blurred with a Gaussian, which only comes close to Figma's kernel",

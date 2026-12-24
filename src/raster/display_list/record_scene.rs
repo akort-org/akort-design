@@ -33,6 +33,7 @@ mod closed_form;
 mod isolation;
 mod shadows;
 mod underlay;
+mod undrawn;
 
 use child_boxes::{is_filled_by_one_rect, is_rect, least_gap, shows_children};
 use clip_reach::cuts_content;
@@ -47,6 +48,7 @@ use shadows::{
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
 pub(super) use underlay::record_underlay;
+use undrawn::report_undrawn;
 
 /// Diagnostics of the outline masks on groups, as code and message; the SVG export emits them too.
 pub(crate) const EMPTY_OUTLINE_MASK: (&str, &str) = (
@@ -457,6 +459,8 @@ fn record_composited_node(
             )?;
         }
     }
+
+    report_undrawn(ctx, node)?;
 
     let mut shape = ShapePath::build(ctx, node, frame.w, frame.h)?;
     let mut bg_blurs = collect_background_blurs(ctx, node, &mut shape, frame.world_ts)?;

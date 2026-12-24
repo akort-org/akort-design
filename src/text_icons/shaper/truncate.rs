@@ -384,6 +384,14 @@ pub(super) fn push_grouped_runs(
                         ),
                     );
             }
+            if entry.lacks_small_caps(requested_style.text_case) {
+                diagnostics.push(
+                    "SmallCapsUnavailable",
+                    format!(
+                        "face '{resolved_label}' has no small capitals; the letters are drawn as written"
+                    ),
+                );
+            }
 
             (
                 entry.face_id.clone(),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cosmic_text::{
     Attrs, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Style, UnderlineStyle, Weight,
     fontdb,
-    skrifa::{FontRef, MetadataProvider, Tag},
+    skrifa::{FontRef, MetadataProvider, Tag, raw::TableProvider},
 };
 
 use crate::error::{DesignError, DesignResult};
@@ -74,6 +74,8 @@ pub(super) struct FaceEntry {
     pub(super) weight_range: Option<(u16, u16)>,
     pub(super) italic: bool,
     pub(super) supports_italic: bool,
+    /// The substitutions the face has among `smcp` and `c2sc`.
+    small_caps: Vec<[u8; 4]>,
     axes_probed: bool,
 }
 
@@ -93,6 +95,13 @@ impl FaceEntry {
 
     pub(super) fn italic_mismatch(&self, requested_italic: bool) -> bool {
         requested_italic != self.italic && !(requested_italic && self.supports_italic)
+    }
+
+    /// Whether `case` asks for small capitals that the face does not have.
+    pub(super) fn lacks_small_caps(&self, case: TextCase) -> bool {
+        small_caps_features(case)
+            .iter()
+            .any(|tag| !self.small_caps.contains(tag))
     }
 }
 
@@ -205,7 +214,9 @@ impl ShaperState {
         }
         let (weight_range, has_italic_axis) =
             inspect_face_variation_axes(self.font_system.db(), id);
+        let small_caps = face_small_caps(self.font_system.db(), id);
         if let Some(entry) = self.faces_by_db_id.get_mut(&id) {
+            entry.small_caps = small_caps;
             entry.weight_range = weight_range;
             entry.supports_italic = entry.italic || has_italic_axis;
             entry.axes_probed = true;
@@ -236,6 +247,7 @@ impl ShaperState {
             weight_range: None,
             italic: meta.italic,
             supports_italic: meta.italic,
+            small_caps: Vec::new(),
             axes_probed: false,
         };
         self.db_id_by_face_id.insert(candidate.clone(), meta.id);
@@ -306,6 +318,24 @@ pub(super) fn undrawn_axes<'s>(
         axes.filter(|(tag, value)| differs(&font, tag, **value))
             .map(|(tag, value)| (tag.as_str(), *value))
             .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn face_small_caps(db: &fontdb::Database, id: fontdb::ID) -> Vec<[u8; 4]> {
+    db.with_face_data(id, |bytes, face_index| {
+        let features = FontRef::from_index(bytes, face_index)
+            .and_then(|font| font.gsub())
+            .and_then(|gsub| gsub.feature_list());
+        let Ok(features) = features else {
+            return Vec::new();
+        };
+        let has = |tag: &[u8; 4]| {
+            let mut records = features.feature_records().iter();
+            records.any(|record| record.feature_tag() == Tag::new(tag))
+        };
+        let wanted = small_caps_features(TextCase::SmallCapsForced);
+        wanted.iter().copied().filter(has).collect()
     })
     .unwrap_or_default()
 }
@@ -735,20 +765,23 @@ fn effective_letter_spacing_em(style: &TextStyle, font_size: f32) -> f32 {
     }
 }
 
+/// The OpenType features that draw `case`.
+fn small_caps_features(case: TextCase) -> &'static [[u8; 4]] {
+    const FORCED: [[u8; 4]; 2] = [*b"smcp", *b"c2sc"];
+    match case {
+        TextCase::SmallCaps => &FORCED[..1],
+        TextCase::SmallCapsForced => &FORCED,
+        TextCase::Original | TextCase::Upper | TextCase::Lower | TextCase::Title => &[],
+    }
+}
+
 pub(super) fn normalize_font_features(
     map: &BTreeMap<String, u32>,
     text_case: TextCase,
 ) -> Vec<([u8; 4], u32)> {
     let mut normalized = BTreeMap::new();
-    match text_case {
-        TextCase::SmallCaps => {
-            normalized.insert(*b"smcp", 1);
-        }
-        TextCase::SmallCapsForced => {
-            normalized.insert(*b"smcp", 1);
-            normalized.insert(*b"c2sc", 1);
-        }
-        TextCase::Original | TextCase::Upper | TextCase::Lower | TextCase::Title => {}
+    for &tag in small_caps_features(text_case) {
+        normalized.insert(tag, 1);
     }
     for (tag, &value) in map {
         let bytes = tag.as_bytes();

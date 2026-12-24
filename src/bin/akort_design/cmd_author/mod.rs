@@ -107,7 +107,8 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
         }
         return Ok(0);
     }
-    let art = engine.compile_to_fig(&rel, ov.as_ref(), vp.as_ref())?;
+    let (art, diagnostics) = engine.compile_to_fig_reported(&rel, ov.as_ref(), vp.as_ref())?;
+    let diagnostics = emit_diagnostics_stderr(&diagnostics);
     if let Some(p) = out {
         let effective = engine.peek_effective_limits()?;
         export_artifact(&engine, &art, &effective, Path::new(p))?;
@@ -120,6 +121,7 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
             bytes_len: art.bytes_len,
             cache_hit: art.cache_hit,
             out,
+            diagnostics: &diagnostics,
         })?;
     } else {
         println!(

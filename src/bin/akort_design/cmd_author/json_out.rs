@@ -27,6 +27,7 @@ pub(super) struct BuildJsonOutput<'a> {
     pub(super) bytes_len: usize,
     pub(super) cache_hit: bool,
     pub(super) out: Option<&'a str>,
+    pub(super) diagnostics: &'a [CapabilityDiagnostic],
 }
 
 #[derive(Serialize)]

@@ -69,8 +69,11 @@ pub(super) fn isolates_round_clip(ctx: &RecordContext<'_>, occ: &ResolvedOccurre
 pub(super) fn may_draw_once(occ: &ResolvedOccurrence<'_>) -> bool {
     let node = occ.node.as_ref();
     let paints = node.fills.iter().filter(|fill| is_visible_paint(fill));
+    // Figma fades the stroke of a frame as a group; only other nodes multiply it into the paint.
+    let strokes_a_frame = is_frame(node) && visible_strokes(node).next().is_some();
     // An icon looks at the clips around it while it is recorded.
     is_plain(node.blend_mode)
+        && !strokes_a_frame
         && !has_children(occ)
         && node.kind != NodeKind::Icon
         && !has_visible_effect(node, |_| true)

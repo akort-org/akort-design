@@ -256,6 +256,23 @@ fn a_faded_leaf_with_one_paint_is_drawn_directly() {
 }
 
 #[test]
+fn a_faded_frame_with_only_a_stroke_keeps_its_layer() {
+    let faded = |kind, fills| {
+        let mut n = node("n", kind, BOX, &[]);
+        (n.opacity, n.fills) = (0.38, fills);
+        n
+    };
+    let stroked = |kind| {
+        let mut n = faded(kind, Vec::new());
+        n.strokes = vec![stroke(StrokeCap::None, StrokeAlign::Inside)];
+        n
+    };
+    assert_eq!(tags(stroked(NodeKind::Frame)), ["pass", "stroke", "unpass"]);
+    assert_eq!(tags(stroked(NodeKind::Rectangle)), ["stroke"]);
+    assert_eq!(tags(faded(NodeKind::Frame, vec![solid(1.0)])), ["fill"]);
+}
+
+#[test]
 fn a_faded_line_keeps_its_layer_only_where_its_caps_are_apart() {
     let line = |kind, cap, align| {
         let mut n = node("n", kind, BOX, &[]);

@@ -60,8 +60,8 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
 mod tests {
     use super::super::super::record_boolean::test_support::{node, record_root, solid};
     use crate::ir::{
-        BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, ResolvedView, Stroke,
-        TextData,
+        BlendMode, ColorRgba, Effect, EffectKind, NodeId, NodeKind, NodeRecord, ResolvedView,
+        Stroke, TextData,
     };
 
     const BOX: [f32; 4] = [0.0, 0.0, 40.0, 30.0];
@@ -133,12 +133,21 @@ mod tests {
     }
 
     #[test]
-    fn a_text_in_a_boolean_is_reported() {
-        let root = node("root", NodeKind::BooleanOperation, BOX, &["text", "rect"]);
-        let mut text = node("text", NodeKind::Text, BOX, &[]);
-        text.text = Some(TextData::default());
+    fn an_operand_without_outline_is_reported_unless_it_is_blank() {
+        let operands = ["icon", "blank", "text", "rect"];
+        let root = node("root", NodeKind::BooleanOperation, BOX, &operands);
+        let icon = node("icon", NodeKind::Icon, BOX, &[]);
+        let mut blank = node("blank", NodeKind::Text, BOX, &[]);
+        blank.text = Some(TextData::default());
+        let mut text = blank.clone();
+        (text.id, text.text) = (NodeId::new("text"), Some(TextData::default()));
+        if let Some(text) = &mut text.text {
+            // The shaper of these tests knows no letters.
+            text.content = "a".to_owned();
+        }
         let rect = node("rect", NodeKind::Rectangle, BOX, &[]);
-        let found = reported(vec![root, text, rect]);
-        assert_eq!(found, [line("MissingBooleanOperand", "text")]);
+        let found = reported(vec![root, icon, blank, text, rect]);
+        let missing = |id| line("MissingBooleanOperand", id);
+        assert_eq!(found, [missing("icon"), missing("text")]);
     }
 }

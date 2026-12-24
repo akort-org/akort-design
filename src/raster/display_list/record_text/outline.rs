@@ -1,18 +1,20 @@
-//! The letters and lines of a text as one outline: strokes are drawn along it.
+//! The letters and lines of a text as one outline: strokes are drawn along it, and a Boolean combines it.
 
 use std::cell::RefCell;
 
 use tiny_skia::{Path, PathBuilder, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{NodeRecord, TextPaintSource, node_text_paint_source};
+use crate::ir::{
+    NodeId, NodeRecord, OccurrenceId, TextPaintSource, Transform2D, node_text_paint_source,
+};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::emit_single_stroke;
 use super::super::{PathFillRule, PathId};
-use super::TextDraw;
 use super::glyphs::glyph_path_data;
+use super::{TextDraw, record_text};
 
 /// Collects what a text draws, in the space of its node.
 #[derive(Default)]
@@ -70,17 +72,42 @@ pub(super) fn record_text_strokes(
     Ok(())
 }
 
+/// The outline of a text that is not drawn itself; `None` if it shows no letters.
+pub(crate) fn text_outline(
+    ctx: &mut RecordContext<'_>,
+    (occ_id, source_id): (&OccurrenceId, &NodeId),
+    node: &NodeRecord,
+    (w, h): (f32, f32),
+) -> DesignResult<Option<Path>> {
+    let outline = TextOutline::default();
+    let draw = TextDraw {
+        occ_id,
+        source_id,
+        node,
+        w,
+        h,
+        world_ts: Transform2D::identity(),
+        first_command: ctx.builder.commands.len(),
+        uses_stored: ctx.resolved.stored_geometry.contains(occ_id),
+        outline: Some(&outline),
+        is_painted: false,
+    };
+    record_text(ctx, &draw)?;
+    Ok(outline.take())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
         GUID, record_node, stored_doc, stored_view, text_node, two_glyphs, underlined,
     };
     use crate::ir::{
-        AkDesignDocument, ColorRgba, DecorationRect, GradientStop, NodeRecord, Paint, PaintKind,
-        ResolvedView, Stroke, StrokeAlign, Transform2D,
+        AkDesignDocument, BooleanOp, ColorRgba, DecorationRect, GradientStop, NodeId, NodeKind,
+        NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Stroke, StrokeAlign, Transform2D,
     };
-    use crate::raster::display_list::record_boolean::test_support::solid;
-    use crate::raster::display_list::{DisplayList, PaintCmd};
+    use crate::raster::display_list::record_boolean::record_boolean_expr;
+    use crate::raster::display_list::record_boolean::test_support::{node, record_doc, solid};
+    use crate::raster::display_list::{BooleanExpr, DisplayList, PaintCmd};
 
     fn record(node: &NodeRecord) -> DisplayList {
         let line = DecorationRect {
@@ -154,5 +181,30 @@ mod tests {
             4,
             "black letters and lines"
         );
+    }
+
+    #[test]
+    fn the_outline_for_a_boolean_draws_nothing_itself() {
+        let text = underlined("ll", 14.0);
+        let doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[])]);
+        let mut root = node("root", NodeKind::BooleanOperation, [0.0; 4], &["t1"]);
+        root.boolean_op = Some(BooleanOp::Union);
+        let occ = OccurrenceId::new("t1");
+        let children = [(occ, NodeId::new("t1"))];
+        let list = record_doc(&doc, &stored_view("t1"), |ctx| {
+            let world = Transform2D::identity();
+            record_boolean_expr(ctx, &root, &children, world, (0.0, 0.0)).map(|found| {
+                assert!(found.is_some());
+            })
+        });
+        assert!(list.commands.is_empty(), "{:?}", list.commands);
+        let [BooleanExpr::Combine { children, .. }] = list.booleans.as_slice() else {
+            panic!("expected one Boolean");
+        };
+        let [BooleanExpr::Leaf { path, .. }] = children.as_slice() else {
+            panic!("expected one operand");
+        };
+        // Two triangles in the space of the text.
+        assert_eq!(list.path(*path).unwrap().points.len(), 6);
     }
 }

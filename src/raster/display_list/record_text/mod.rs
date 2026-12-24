@@ -6,6 +6,7 @@ mod runs;
 
 pub(crate) use decorations::{decoration_metrics, snap_baseline};
 pub(crate) use glyphs::EmOutlines;
+pub(super) use outline::text_outline;
 pub(super) use runs::FillStack;
 pub use runs::GlyphRun;
 

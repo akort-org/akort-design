@@ -1,6 +1,8 @@
+use tiny_skia::Path;
+
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BooleanOp, NodeId, NodeKind, NodeRecord, OccurrenceId, Transform2D};
-use crate::layout::resolve_occurrence;
+use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::raster::geometry::scale_vector_path_for_node;
 use crate::raster::{resolve_fill_rule, resolve_occurrence_box};
 
@@ -8,6 +10,7 @@ use super::record_ctx::RecordContext;
 use super::record_fills::{fill_layers, record_path_fills, resolve_layers};
 use super::record_scene::{record_drop_shadows, record_inner_shadows};
 use super::record_strokes::emit_single_stroke;
+use super::record_text::text_outline;
 use super::{BooleanExpr, BooleanId, EffectSource, PaintCmd, PathFillRule};
 
 pub(crate) fn record_boolean_expr(
@@ -72,13 +75,13 @@ fn build_boolean_expr(
                 depth + 1,
             )?;
             operands.extend(nested);
-        } else if let Some(path) = ctx.build_node_path_for_ctx(child_node, w, h)? {
+        } else if let Some(path) = operand_path(ctx, &child, w, h)? {
             operands.push(BooleanExpr::Leaf {
                 path: ctx.push_skia_path(&path)?,
                 fill_rule: PathFillRule::from_skia(resolve_fill_rule(child_node)),
                 transform: child_ts,
             });
-        } else if !child_node.kind.has_single_outline() {
+        } else if !child_node.kind.has_single_outline() && !is_blank_text(child_node) {
             let message = format!(
                 "this layer has no supported outline and is left out of the Boolean `{}`",
                 node.id.as_str()
@@ -93,6 +96,24 @@ fn build_boolean_expr(
         op: node.boolean_op.unwrap_or(BooleanOp::Union),
         children: operands,
     }))
+}
+
+fn is_blank_text(node: &NodeRecord) -> bool {
+    let text = node.text.as_ref();
+    text.is_some_and(|text| text.content.trim().is_empty())
+}
+
+fn operand_path(
+    ctx: &mut RecordContext<'_>,
+    child: &ResolvedOccurrence<'_>,
+    w: f32,
+    h: f32,
+) -> DesignResult<Option<Path>> {
+    let node = child.node.as_ref();
+    if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+        return text_outline(ctx, (&child.occ_id, &child.source_id), node, (w, h));
+    }
+    ctx.build_node_path_for_ctx(node, w, h)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -34,29 +34,28 @@ fn preset_from_kiwi(row: &KiwiValue) -> Option<ExportPreset> {
     if !row.as_object()?.keys().all(known) {
         return None;
     }
-    let mut preset = ExportPreset::new(match row.field("imageType") {
-        Some(format) => known_word(format, &EXPORT_FORMATS)?,
-        None => EXPORT_FORMATS[0].to_owned(),
-    });
+    let mut preset = ExportPreset::new(known_word(row.field("imageType")?, &EXPORT_FORMATS)?);
+    preset.size = None;
     if let Some(constraint) = row.field("constraint") {
         let value = constraint.field("value")?.as_f32()?;
         if !value.is_finite() || value <= 0.0 {
             return None;
         }
-        preset.size = match constraint.field("type")?.as_str()? {
+        preset.size = Some(match constraint.field("type")?.as_str()? {
             "CONTENT_SCALE" => ExportSize::Scale(value),
             "CONTENT_WIDTH" => ExportSize::Width(value),
             "CONTENT_HEIGHT" => ExportSize::Height(value),
             _ => return None,
-        };
+        });
     }
-    if let Some(suffix) = row.field("suffix") {
-        suffix.as_str()?.clone_into(&mut preset.suffix);
-    }
+    preset.suffix = match row.field("suffix") {
+        Some(suffix) => Some(suffix.as_str()?.to_owned()),
+        None => None,
+    };
     for option in &EXPORT_OPTIONS {
         let value = match row.field(option.wire) {
             Some(value) => option_from_kiwi(option, value)?,
-            None if option.default_for(&preset.format).is_some() => option.zero(),
+            None if option.default_for(&preset.format).is_some() => ExportValue::Unset,
             None => continue,
         };
         preset.set(option, value);
@@ -85,8 +84,9 @@ pub(super) fn write_presets(
     schema: &KiwiSchema,
 ) -> DesignResult<()> {
     if node.export_presets.is_empty() {
-        let unreadable = raw.filter(|raw| presets_from_kiwi(raw).is_none());
-        if let Some(stored) = unreadable.and_then(|raw| raw.field(FIELD)) {
+        // An empty list and one that the language cannot say are not in the text.
+        let unsaid = raw.filter(|raw| presets_from_kiwi(raw).is_none_or(|found| found.is_empty()));
+        if let Some(stored) = unsaid.and_then(|raw| raw.field(FIELD)) {
             nc.insert(FIELD.to_owned(), stored.clone());
         }
         return Ok(());
@@ -107,24 +107,18 @@ fn preset_to_kiwi(
     node: &NodeRecord,
     schema: &KiwiSchema,
 ) -> DesignResult<KiwiValue> {
-    let (constraint, _, value) = preset.size.parts();
-    let mut row = BTreeMap::from([
-        (
-            "suffix".to_owned(),
-            KiwiValue::String(preset.suffix.clone()),
-        ),
-        (
-            "imageType".to_owned(),
-            KiwiValue::enum_named(preset.format.as_str()),
-        ),
-        (
-            "constraint".to_owned(),
-            object([
-                ("type", KiwiValue::enum_named(constraint)),
-                ("value", KiwiValue::Float(value)),
-            ]),
-        ),
-    ]);
+    let format = KiwiValue::enum_named(preset.format.as_str());
+    let mut row = BTreeMap::from([("imageType".to_owned(), format)]);
+    if let Some(suffix) = &preset.suffix {
+        row.insert("suffix".to_owned(), KiwiValue::String(suffix.clone()));
+    }
+    if let Some((constraint, _, value)) = preset.size.map(ExportSize::parts) {
+        let constraint = object([
+            ("type", KiwiValue::enum_named(constraint)),
+            ("value", KiwiValue::Float(value)),
+        ]);
+        row.insert("constraint".to_owned(), constraint);
+    }
     for option in &EXPORT_OPTIONS {
         let Some(value) = preset.get(option) else {
             continue;
@@ -147,6 +141,7 @@ fn preset_to_kiwi(
                 ("numerator", KiwiValue::Uint(numerator)),
                 ("denominator", KiwiValue::Uint(denominator)),
             ]),
+            ExportValue::Unset => continue,
         };
         row.insert(option.wire.to_owned(), value);
     }
@@ -178,7 +173,10 @@ mod tests {
             assert_eq!(write(&unknown), unknown);
         }
         let known = node_with("suffix", KiwiValue::String("@2x".to_owned()));
-        assert_eq!(presets_from_kiwi(&known).unwrap()[0].suffix, "@2x");
+        assert_eq!(
+            presets_from_kiwi(&known).unwrap()[0].suffix.as_deref(),
+            Some("@2x")
+        );
         assert_eq!(write(&known), object([]));
     }
 }

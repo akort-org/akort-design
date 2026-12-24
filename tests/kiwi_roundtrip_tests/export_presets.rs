@@ -10,7 +10,7 @@ use akort_design::kiwi::{
 use akort_design::lang::{AkDesignFormatter, parse_source};
 use akort_design::traits::DesignFormatter as _;
 
-const PRESETS: [&str; 7] = [
+const PRESETS: [&str; 9] = [
     r#"export png scale=2 suffix="@2x""#,
     "export png scale=1 contents-only=false absolute-bounds=true bicubic=false",
     r#"export jpeg width=640 suffix="\"wide\"" color-profile=display-p3-v4 quality=0.8"#,
@@ -18,6 +18,8 @@ const PRESETS: [&str; 7] = [
     "export pdf height=300 color-profile=cmyk quality=0.5 print=true",
     "export mp4 scale=1 frame-rate-ratio=[30000, 1001] duration=2.5 codec=h264",
     "export gif scale=0.5 frame-rate=12 loop-count=-1 background=transparent",
+    "export png scale=2 contents-only=unset absolute-bounds=unset color-profile=unset bicubic=unset",
+    "export pdf scale=unset suffix=unset color-profile=srgb",
 ];
 
 fn source(presets: &[&str]) -> String {
@@ -141,4 +143,13 @@ fn a_setting_that_the_fig_version_lacks_fails_the_build() {
     let error = compile_fig(&doc, &AssetStore::new(), None).unwrap_err();
     let error = error.to_string();
     assert!(error.contains("node `Box` (box)") && error.contains("`crop-marks`"));
+}
+
+#[test]
+fn what_a_file_does_not_say_stays_unsaid() {
+    let rows = stored(&compile(&parse(&PRESETS[7..])), "Box");
+    let fields = |row: usize| rows[row].keys().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(fields(0), ["constraint", "imageType", "suffix"]);
+    assert!(!fields(1).contains(&"constraint") && !fields(1).contains(&"suffix"));
+    assert!(fields(1).contains(&"contentsOnly"));
 }

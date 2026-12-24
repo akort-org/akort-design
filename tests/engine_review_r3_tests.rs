@@ -368,7 +368,7 @@ fn f175_compiler_version_r3_invalidates_r2_cache() {
         build_cache_key_for_project, link_project, load_project_graph_with_budget,
     };
 
-    assert!(COMPILER_VERSION.ends_with("-r20"));
+    assert!(COMPILER_VERSION.ends_with("-r21"));
     let d = TempDir::new().unwrap();
     let src = br##"design "K" version=1 { page "P" id="p" { frame "F" id="f" w=32 h=32 fill=#123456 {} } }"##;
     wf(d.path(), "a.akdesign", src);
@@ -555,7 +555,7 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
 
 #[test]
 fn f186_f188_compile_diagnostics_propagate_on_fresh_and_cached_render() {
-    assert!(COMPILER_VERSION.ends_with("-r20"));
+    assert!(COMPILER_VERSION.ends_with("-r21"));
     let dir = TempDir::new().unwrap();
     let src = r##"design "MissingFont" version=1 {
   page "P" id="p" {

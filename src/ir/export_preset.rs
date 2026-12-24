@@ -48,7 +48,12 @@ pub enum ExportValue {
     /// One of the words of the option.
     Word(String),
     Ratio(u32, u32),
+    /// The file does not state an option that Figma writes today.
+    Unset,
 }
+
+/// How the language says that a file leaves out what a new preset states.
+pub const EXPORT_UNSET: &str = "unset";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportValueKind {
@@ -180,17 +185,6 @@ impl ExportOption {
             ExportDefault::Word(word) => ExportValue::Word(word.to_owned()),
         })
     }
-
-    /// What a file means that leaves the option out although Figma writes it.
-    pub fn zero(&self) -> ExportValue {
-        match self.kind {
-            ExportValueKind::Bool => ExportValue::Bool(false),
-            ExportValueKind::Int => ExportValue::Int(0),
-            ExportValueKind::Float => ExportValue::Float(0.0),
-            ExportValueKind::Words(words) => ExportValue::Word(words[0].to_owned()),
-            ExportValueKind::Ratio => ExportValue::Ratio(0, 0),
-        }
-    }
 }
 
 /// One row of the Export section.
@@ -198,9 +192,10 @@ impl ExportOption {
 pub struct ExportPreset {
     /// One of [`EXPORT_FORMATS`].
     pub format: String,
-    pub size: ExportSize,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub suffix: String,
+    /// `None` if the file does not state it.
+    pub size: Option<ExportSize>,
+    /// `None` if the file does not state it, which is not the same as an empty one.
+    pub suffix: Option<String>,
     /// Values other than the default, by the wire name of the option.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, ExportValue>,
@@ -210,8 +205,8 @@ impl ExportPreset {
     pub fn new(format: impl Into<String>) -> Self {
         Self {
             format: format.into(),
-            size: ExportSize::Scale(1.0),
-            suffix: String::new(),
+            size: Some(ExportSize::Scale(1.0)),
+            suffix: Some(String::new()),
             options: BTreeMap::new(),
         }
     }
@@ -225,15 +220,20 @@ impl ExportPreset {
         }
     }
 
+    /// The value to write, if any.
     pub fn get(&self, option: &ExportOption) -> Option<ExportValue> {
         let stated = self.options.get(option.wire).cloned();
-        stated.or_else(|| option.default_for(&self.format))
+        let value = stated.or_else(|| option.default_for(&self.format))?;
+        (value != ExportValue::Unset).then_some(value)
     }
 
     pub fn normalize(&mut self) {
-        let (ExportSize::Scale(value) | ExportSize::Width(value) | ExportSize::Height(value)) =
-            &mut self.size;
-        *value = normalize_f32(*value);
+        if let Some(
+            ExportSize::Scale(value) | ExportSize::Width(value) | ExportSize::Height(value),
+        ) = &mut self.size
+        {
+            *value = normalize_f32(*value);
+        }
         for value in self.options.values_mut() {
             if let ExportValue::Float(value) = value {
                 *value = normalize_f32(*value);

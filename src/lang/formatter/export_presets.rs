@@ -1,17 +1,21 @@
 use std::fmt::Write as _;
 
-use crate::ir::{EXPORT_OPTIONS, ExportPreset, ExportValue, export_word};
+use crate::ir::{EXPORT_OPTIONS, EXPORT_UNSET, ExportPreset, ExportSize, ExportValue, export_word};
 
 use super::{escape_str, fmt_f32, push_indent};
 
 pub(super) fn format_export_preset(out: &mut String, preset: &ExportPreset, indent: usize) {
     push_indent(out, indent);
-    let (_, size, value) = preset.size.parts();
-    let format = export_word(&preset.format);
-    let _ = write!(out, "export {format} {size}={}", fmt_f32(value));
-    if !preset.suffix.is_empty() {
-        let _ = write!(out, " suffix=\"{}\"", escape_str(&preset.suffix));
-    }
+    let _ = write!(out, "export {}", export_word(&preset.format));
+    let _ = match preset.size.map(ExportSize::parts) {
+        Some((_, size, value)) => write!(out, " {size}={}", fmt_f32(value)),
+        None => write!(out, " scale={EXPORT_UNSET}"),
+    };
+    let _ = match preset.suffix.as_deref() {
+        Some("") => Ok(()),
+        Some(suffix) => write!(out, " suffix=\"{}\"", escape_str(suffix)),
+        None => write!(out, " suffix={EXPORT_UNSET}"),
+    };
     for option in &EXPORT_OPTIONS {
         let Some(value) = preset.options.get(option.wire) else {
             continue;
@@ -25,6 +29,7 @@ pub(super) fn format_export_preset(out: &mut String, preset: &ExportPreset, inde
             ExportValue::Ratio(numerator, denominator) => {
                 write!(out, "[{numerator}, {denominator}]")
             }
+            ExportValue::Unset => write!(out, "{EXPORT_UNSET}"),
         };
     }
     out.push('\n');

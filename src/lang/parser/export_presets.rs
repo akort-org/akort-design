@@ -1,7 +1,7 @@
 use crate::error::DesignResult;
 use crate::ir::{
-    EXPORT_FORMATS, EXPORT_OPTIONS, ExportOption, ExportPreset, ExportSize, ExportValue,
-    ExportValueKind, export_word,
+    EXPORT_FORMATS, EXPORT_OPTIONS, EXPORT_UNSET, ExportOption, ExportPreset, ExportSize,
+    ExportValue, ExportValueKind, export_word,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -17,7 +17,17 @@ impl Parser<'_> {
             let key_tok = self.advance().clone();
             let key = self.expect_ident_str(&key_tok)?;
             self.expect_token(TokenKind::Eq, "`=`")?;
+            let is_unset =
+                matches!(&self.peek().kind, TokenKind::Ident(word) if word == EXPORT_UNSET);
+            if is_unset {
+                self.advance();
+            }
             match key.as_str() {
+                "scale" if is_unset && !has_size => {
+                    has_size = true;
+                    preset.size = None;
+                }
+                "suffix" if is_unset => preset.suffix = None,
                 "scale" | "width" | "height" => {
                     let value = self.expect_f32(&key)?;
                     if value <= 0.0 || has_size {
@@ -29,20 +39,24 @@ impl Parser<'_> {
                         return Err(self.error_at(&key_tok, message, None));
                     }
                     has_size = true;
-                    preset.size = match key.as_str() {
+                    preset.size = Some(match key.as_str() {
                         "scale" => ExportSize::Scale(value),
                         "width" => ExportSize::Width(value),
                         _ => ExportSize::Height(value),
-                    };
+                    });
                 }
-                "suffix" => preset.suffix = self.expect_string("export suffix")?,
+                "suffix" => preset.suffix = Some(self.expect_string("export suffix")?),
                 _ => {
                     let option = EXPORT_OPTIONS.iter().find(|option| option.name == key);
                     let Some(option) = option else {
                         let message = format!("unknown `export` attribute `{key}`");
                         return Err(self.error_at(&key_tok, message, None));
                     };
-                    let value = self.parse_export_value(option)?;
+                    let value = if is_unset {
+                        ExportValue::Unset
+                    } else {
+                        self.parse_export_value(option)?
+                    };
                     preset.set(option, value);
                 }
             }

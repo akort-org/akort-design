@@ -170,6 +170,15 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
     let size = VIEW.size.map(|side| side as i32 * 2);
     let tables = shadow.tables(0..size[0], 0..size[1]);
     let noise = NoiseTile::get().unwrap();
+    // A shadow ends at its radius from the box of the casters, whatever its cells hold beyond.
+    let casters = if case.op.is_some() { 2 } else { 1 };
+    let grow = radius as i32;
+    let reached = |x: i32, y: i32| {
+        let ends = |at: usize| cards[..casters].iter().map(move |card| card[at]);
+        let first = |at: usize| ends(at).min().unwrap() - grow;
+        let last = |at: usize| ends(at).max().unwrap() + grow;
+        (first(0) + dx..last(2) + dx).contains(&x) && (first(1) + dy..last(3) + dy).contains(&y)
+    };
     four_passes(VIEW, |at| {
         let ([x, y], pass) = texel_and_pass(VIEW, at);
         let [in_a, in_b] =
@@ -185,7 +194,7 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
         let is_cut = if case.inner {
             !is_own
         } else {
-            is_own && !case.behind
+            (is_own && !case.behind) || !reached(x, y)
         };
         if seen[3] <= 0.0 || is_cut {
             return PAPER;

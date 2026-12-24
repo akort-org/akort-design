@@ -99,7 +99,6 @@ pub(super) fn raster_shadow(
     let radius = f64::from(caster.radius) * f64::from(scale.eff_scale);
     let silhouette = silhouette.unwrap_or_else(|| Silhouette::outline(&[], false));
     let [x0, y0, x1, y1] = outlines.bounds;
-    let grow = lattice_reach_px(caster.source, caster.radius, caster.spread, scale.eff_scale);
     let grown = |[x0, y0, x1, y1]: [f64; 4], by: f64| {
         if x0 <= x1 && y0 <= y1 {
             [x0 - by, y0 - by, x1 + by, y1 + by]
@@ -125,7 +124,8 @@ pub(super) fn raster_shadow(
             color,
         }));
     }
-    let reach = grown([x0, y0, x1, y1], grow);
+    // The cells reach a little further, but Figma draws no more than this (material3 58966:3975).
+    let reach = grown([x0, y0, x1, y1], radius);
     Ok(Some(RasterShadow {
         lattice,
         reach,

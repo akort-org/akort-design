@@ -5,7 +5,7 @@ use cosmic_text::{
 use crate::error::DesignResult;
 use crate::ir::{PositionedGlyph, ShapedGlyphRun, TextAlign, TextStyle};
 
-use super::font_resolve::{ShaperState, ShapingDiagnostics, build_attrs};
+use super::font_resolve::{ShaperState, ShapingDiagnostics, build_attrs, undrawn_axes};
 use super::layout::{effective_line_height, sanitize_font_size};
 use super::metrics::{
     BudgetTracker, KeptVisualLine, LineGlyphItem, ParagraphLayoutOpts,
@@ -355,6 +355,15 @@ pub(super) fn push_grouped_runs(
                 diagnostics.record_family_fallback(req_family, resolved_label);
             }
 
+            let db = state.font_system.db();
+            for (tag, value) in undrawn_axes(db, first.font_id, requested_style) {
+                diagnostics.push(
+                    "FontAxisNotDrawn",
+                    format!(
+                        "text shaped with '{resolved_label}' does not follow its font axis {tag}={value}; only the weight does"
+                    ),
+                );
+            }
             let req_weight = requested_style.font.weight;
             let res_weight = entry.resolved_weight(req_weight);
             let weight_mismatch = res_weight.abs_diff(req_weight) >= 100;

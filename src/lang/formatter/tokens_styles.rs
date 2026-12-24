@@ -400,6 +400,17 @@ pub(super) fn format_text_style_attrs(
     if ts.font.italic {
         out.push_str(" italic=true");
     }
+    if !ts.font_axes.is_empty() {
+        out.push_str(" axes={");
+        for (i, (tag, value)) in ts.font_axes.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_ident_or_string(out, tag);
+            let _ = write!(out, "={}", fmt_f32(*value));
+        }
+        out.push('}');
+    }
     if emit_defaults || normalize_f32(ts.font_size) != 14.0 {
         let _ = write!(out, " size={}", fmt_f32(ts.font_size));
     }

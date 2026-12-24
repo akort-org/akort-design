@@ -103,6 +103,8 @@ pub struct TextRunOverride {
     pub end: usize,
     /// Font face.
     pub font: Option<FontSpec>,
+    /// Axes of a variable font, stated with the font.
+    pub font_axes: BTreeMap<String, f32>,
     /// Font size.
     pub font_size: Option<f32>,
     /// Line height.
@@ -124,6 +126,9 @@ impl TextRunOverride {
         if let Some(size) = &mut self.font_size {
             *size = normalize_f32(*size);
         }
+        for value in self.font_axes.values_mut() {
+            *value = normalize_f32(*value);
+        }
         if let Some(height) = &mut self.line_height {
             height.normalize();
         }
@@ -139,7 +144,11 @@ impl TextRunOverride {
         let font = self.font.as_ref();
         let token = self.color.as_ref().and_then(|color| color.token.as_ref());
         let features = self.opentype_features.keys();
+        let axes = self.font_axes.keys();
         font.map_or(0, |font| font.family.len() + font.style.len())
+            + axes
+                .map(|tag| tag.len() + size_of::<(String, f32)>())
+                .sum::<usize>()
             + token.map_or(0, String::len)
             + features
                 .map(|tag| tag.len() + size_of::<(String, u32)>())
@@ -156,7 +165,11 @@ impl TextRunOverride {
         });
         let color = self.color.as_ref().map(|c| c.color);
         let color = color.map(|c| [c.r, c.g, c.b, c.a]);
-        let numbers = [self.font_size, height, spacing].into_iter().flatten();
+        let axes = self.font_axes.values().copied();
+        let numbers = [self.font_size, height, spacing]
+            .into_iter()
+            .flatten()
+            .chain(axes);
         numbers.chain(color.into_iter().flatten()).collect()
     }
 
@@ -172,6 +185,10 @@ impl TextRunOverride {
         }
         TextStyle {
             font: self.font.clone().unwrap_or_else(|| base.font.clone()),
+            font_axes: match &self.font {
+                Some(_) => self.font_axes.clone(),
+                None => base.font_axes.clone(),
+            },
             font_size: self.font_size.unwrap_or(base.font_size),
             line_height: self.line_height.unwrap_or(base.line_height),
             letter_spacing: self.letter_spacing.unwrap_or(base.letter_spacing),

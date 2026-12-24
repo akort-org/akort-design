@@ -2,7 +2,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     Align, AutoLayout, GridPlacement, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle,
     NodeKind, NodeRecord, Padding, SizingMode, TextAlign, TextAlignVertical, TextAutoResize,
-    TextCase, TextData, TextDecoration, TextRun, TextStyle, set_opentype_feature,
+    TextCase, TextData, TextDecoration, TextRun, TextStyle, set_font_axis, set_opentype_feature,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -498,6 +498,30 @@ impl<'a> Parser<'a> {
             "weight" => {
                 let w = self.expect_u32("font weight")?;
                 ts.font.weight = u16::try_from(w).unwrap_or(u16::MAX);
+            }
+            "axes" => {
+                self.expect_token(TokenKind::LBrace, "`{`")?;
+                while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                    let tag_tok = self.peek().clone();
+                    let tag = self.expect_ident_or_string("font axis tag")?;
+                    if tag.len() != 4 || !tag.is_ascii() {
+                        let hint = Some("a font axis has a tag of four letters, like slnt");
+                        return Err(self.error_at(
+                            &tag_tok,
+                            format!("invalid font axis `{tag}`"),
+                            hint,
+                        ));
+                    }
+                    if matches!(self.peek().kind, TokenKind::Eq | TokenKind::Colon) {
+                        self.advance();
+                    }
+                    let value = self.expect_f32("font axis value")?;
+                    set_font_axis(ts, &tag, value);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    }
+                }
+                self.expect_token(TokenKind::RBrace, "`}`")?;
             }
             "italic" => ts.font.italic = self.expect_bool("italic")?,
             "size" => ts.font_size = self.expect_f32("font size")?,

@@ -163,3 +163,77 @@ fn feature_tags_have_one_spelling_and_off_by_default_is_left_out() {
     let features: Vec<_> = text.default_style.opentype_features.into_iter().collect();
     assert_eq!(features, [("calt".to_owned(), 0), ("ss02".to_owned(), 1)]);
 }
+
+/// Tag, name and value of each axis that a record or a row states.
+fn axes(style: &Value) -> Vec<(String, String, f64)> {
+    let axes = style["fontVariations"].as_array().expect("axes").iter();
+    let tag = |axis: &Value| {
+        let tag = axis["axisTag"].as_u64().expect("tag");
+        String::from_utf8(u32::try_from(tag).expect("tag").to_be_bytes().to_vec()).expect("tag")
+    };
+    let name = |axis: &Value| axis["axisName"].as_str().expect("name").to_owned();
+    axes.map(|axis| {
+        (
+            tag(axis),
+            name(axis),
+            axis["value"].as_f64().expect("value"),
+        )
+    })
+    .collect()
+}
+
+fn axis(tag: &str, name: &str, value: f64) -> (String, String, f64) {
+    (tag.to_owned(), name.to_owned(), value)
+}
+
+#[test]
+fn a_weight_that_the_font_style_does_not_name_is_an_axis() {
+    let node = round_trip("font-style=\"Bold\" weight=600", "");
+    assert_eq!(node["fontName"]["style"], json!("Bold"));
+    assert_eq!(axes(&node), [axis("wght", "Weight", 600.0)]);
+    // What the name says needs no axis.
+    let node = round_trip("font-style=\"Bold\" weight=700", "");
+    assert_eq!(node["fontVariations"], Value::Null);
+
+    let node = round_trip(
+        "font-style=\"Medium\" weight=450 axes={slnt=-4, wght=450.5, FILL=1, XTRA=2}",
+        "",
+    );
+    let expected = [
+        axis("FILL", "Fill", 1.0),
+        axis("XTRA", "XTRA", 2.0),
+        axis("slnt", "Slant", -4.0),
+        axis("wght", "Weight", 450.5),
+    ];
+    assert_eq!(axes(&node), expected);
+}
+
+#[test]
+fn a_run_states_its_axes_where_the_text_has_some() {
+    let span = |range, style| format!("span {range} font=\"Inter\" size=20 color=#000000 {style}");
+    let runs = [
+        span("start=0 end=1", "font-style=\"Bold\" weight=700"),
+        span("start=1 end=2", "font-style=\"Bold\" weight=650"),
+    ]
+    .join("\n");
+    let node = round_trip("font-style=\"Bold\" weight=600", &runs);
+    let rows = &node["textData"]["styleOverrideTable"];
+    assert_eq!(rows[0]["fontVariations"], json!([]));
+    assert_eq!(axes(&rows[1]), [axis("wght", "Weight", 650.0)]);
+}
+
+#[test]
+fn an_edit_keeps_the_axes_and_a_new_weight_replaces_the_old() {
+    let source = document("font-style=\"Bold\" weight=600 axes={slnt=0}", "");
+    let mut doc = import(&compile(&source).expect("compile"));
+    let id = text_id(&doc);
+    let mut with_weight = |weight| {
+        let node = doc.nodes.get_mut(&id).expect("node");
+        node.text.as_mut().expect("text").default_style.font.weight = weight;
+        axes(&wire(&compile(&doc).expect("compile the edit")))
+    };
+    let slant = axis("slnt", "Slant", 0.0);
+    let weight = |value| axis("wght", "Weight", value);
+    assert_eq!(with_weight(650), [slant.clone(), weight(650.0)]);
+    assert_eq!(with_weight(700), [slant, weight(700.0)]);
+}

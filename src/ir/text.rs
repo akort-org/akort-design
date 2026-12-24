@@ -117,6 +117,9 @@ pub enum ListStyle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub font: FontSpec,
+    /// Axes of a variable font by tag. The weight is in `font`; it is here only where it is no whole number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub font_axes: BTreeMap<String, f32>,
     pub font_size: f32,
     pub line_height: LineHeight,
     pub letter_spacing: LetterSpacing,
@@ -131,6 +134,7 @@ impl Default for TextStyle {
     fn default() -> Self {
         Self {
             font: FontSpec::default(),
+            font_axes: BTreeMap::new(),
             font_size: 14.0,
             line_height: LineHeight::Auto,
             letter_spacing: LetterSpacing::default(),
@@ -159,8 +163,26 @@ pub fn set_opentype_feature(features: &mut BTreeMap<String, u32>, tag: &str, val
     }
 }
 
+/// The tag of the axis that `FontSpec::weight` stands for.
+pub const WEIGHT_AXIS: &str = "wght";
+
+/// Sets one axis of the variable font of `style`.
+pub fn set_font_axis(style: &mut TextStyle, tag: &str, value: f32) {
+    if tag == WEIGHT_AXIS {
+        style.font.weight = value.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+        if value == f32::from(style.font.weight) {
+            style.font_axes.remove(tag);
+            return;
+        }
+    }
+    style.font_axes.insert(tag.to_owned(), value);
+}
+
 impl TextStyle {
     pub fn normalize(&mut self) {
+        for value in self.font_axes.values_mut() {
+            *value = normalize_f32(*value);
+        }
         for (tag, value) in std::mem::take(&mut self.opentype_features) {
             set_opentype_feature(&mut self.opentype_features, &tag, value);
         }

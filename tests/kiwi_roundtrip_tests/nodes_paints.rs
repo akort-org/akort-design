@@ -90,6 +90,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                     text_case: TextCase::Original,
                     decoration: TextDecoration::None,
                     opentype_features: BTreeMap::from([("liga".to_owned(), 1)]),
+                    ..TextStyle::default()
                 },
                 runs: vec![TextRun {
                     start: world_start,
@@ -109,6 +110,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                         text_case: TextCase::Upper,
                         decoration: TextDecoration::Underline,
                         opentype_features: BTreeMap::new(),
+                        ..TextStyle::default()
                     },
                 }],
                 align: TextAlign::Center,

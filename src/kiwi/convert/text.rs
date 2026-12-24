@@ -21,10 +21,13 @@ use super::utf::{color_to_kiwi, utf8_offset_to_utf16};
 use super::variables::make_variable_alias_data;
 
 mod features;
+mod font_axes;
 mod run_styles;
 
 pub(super) use features::emit_ot_features;
 use features::features_over;
+pub(super) use font_axes::emit_font_axes;
+use font_axes::{FONT_VARIATIONS, read_font_axes};
 pub(super) use run_styles::stated_text_runs;
 use run_styles::{set_solid_text_paint, text_runs};
 
@@ -231,6 +234,7 @@ fn text_style_from_nc_with_mode(
             italic,
         };
     }
+    read_font_axes(nc, &mut style);
     if let Some(fs) = nc.field("fontSize").and_then(KiwiValue::as_f32)
         && fs.is_finite()
     {
@@ -498,11 +502,14 @@ pub(super) fn build_text_data_kiwi(
         let mut text_fields = BTreeMap::new();
         let text_features = &text.default_style.opentype_features;
         emit_ot_features(&mut text_fields, text_features, schema, |_| false)?;
+        emit_font_axes(&mut text_fields, &text.default_style, None, false)?;
         let mut override_table = Vec::with_capacity(style_entries.len());
         for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();
             ov.insert("styleID".to_owned(), KiwiValue::Uint(sid));
             ov.insert("fontName".to_owned(), font_name_to_kiwi(&style.font));
+            let has_axes = text_fields.contains_key(FONT_VARIATIONS);
+            emit_font_axes(&mut ov, style, None, has_axes)?;
             ov.insert("fontSize".to_owned(), KiwiValue::Float(style.font_size));
             ov.insert(
                 "lineHeight".to_owned(),
@@ -676,6 +683,7 @@ pub(super) fn export_node_text_and_derived(
         "fontName".to_owned(),
         font_name_to_kiwi(&text.default_style.font),
     );
+    emit_font_axes(nc, &text.default_style, raw_nc, false).map_err(|err| in_text(node, err))?;
     nc.insert(
         "lineHeight".to_owned(),
         line_height_to_kiwi(text.default_style.line_height),

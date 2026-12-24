@@ -12,6 +12,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
 use crate::ir::{
     CapabilityDiagnostic, LetterSpacing, ListStyle, TextCase, TextData, TextDecoration, TextStyle,
+    WEIGHT_AXIS,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -274,6 +275,39 @@ fn inspect_face_variation_axes(
         (weight_range, has_italic_axis)
     })
     .unwrap_or((None, false))
+}
+
+/// The axes that `style` moves away from where the font `id` is drawn: at its defaults, but for weight and optical size.
+pub(super) fn undrawn_axes<'s>(
+    db: &fontdb::Database,
+    id: fontdb::ID,
+    style: &'s TextStyle,
+) -> Vec<(&'s str, f32)> {
+    if style.font_axes.is_empty() {
+        return Vec::new();
+    }
+    let differs = |font: &FontRef<'_>, tag: &str, value: f32| {
+        let axis = Tag::new_checked(tag.as_bytes()).ok();
+        let axis = axis.and_then(|tag| font.axes().get_by_tag(tag));
+        axis.is_some_and(|axis| {
+            let drawn = match tag {
+                WEIGHT_AXIS => f32::from(style.font.weight),
+                "opsz" => style.font_size.clamp(axis.min_value(), axis.max_value()),
+                _ => axis.default_value(),
+            };
+            value != drawn
+        })
+    };
+    db.with_face_data(id, |bytes, face_index| {
+        let Ok(font) = FontRef::from_index(bytes, face_index) else {
+            return Vec::new();
+        };
+        let axes = style.font_axes.iter();
+        axes.filter(|(tag, value)| differs(&font, tag, **value))
+            .map(|(tag, value)| (tag.as_str(), *value))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub(super) fn embedded_font_bytes_len() -> usize {

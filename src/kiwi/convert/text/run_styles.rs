@@ -211,6 +211,11 @@ fn stated_style(
     TextRunOverride {
         start: 0,
         end: 0,
+        font_axes: if states("fontName") {
+            style.font_axes
+        } else {
+            BTreeMap::new()
+        },
         font: states("fontName").then_some(style.font),
         font_size: finite_size.filter(|size| size.is_finite()),
         line_height: states("lineHeight").then_some(style.line_height),

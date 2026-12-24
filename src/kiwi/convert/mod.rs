@@ -157,6 +157,7 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "starInnerScale",
     "fontSize",
     "fontName",
+    "fontVariations",
     "textAlignHorizontal",
     "textAlignVertical",
     "textAutoResize",

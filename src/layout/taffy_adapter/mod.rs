@@ -797,6 +797,7 @@ fn baseline_default_text_style(raw_node: &NodeRecord, doc: &AkDesignDocument) ->
     if let Some(ts) = shared_ts {
         if !ts.font.family.is_empty() {
             expected.font = ts.font.clone();
+            expected.font_axes = ts.font_axes.clone();
         }
         if ts.font_size.is_finite() && ts.font_size > 0.0 {
             expected.font_size = ts.font_size;
@@ -835,6 +836,7 @@ fn letter_spacing_matches(a: LetterSpacing, b: LetterSpacing) -> bool {
 
 fn text_style_layout_matches(a: &TextStyle, b: &TextStyle) -> bool {
     a.font == b.font
+        && a.font_axes == b.font_axes
         && approx_f32(a.font_size, b.font_size)
         && line_height_matches(a.line_height, b.line_height)
         && letter_spacing_matches(a.letter_spacing, b.letter_spacing)

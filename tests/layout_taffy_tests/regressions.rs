@@ -477,6 +477,7 @@ fn materialize_node_bindings_applies_styles_and_visual_bindings() {
                         text_case: TextCase::Upper,
                         decoration: TextDecoration::Underline,
                         opentype_features: BTreeMap::from([("tnum".to_owned(), 1)]),
+                        ..TextStyle::default()
                     }),
                     ..Default::default()
                 },

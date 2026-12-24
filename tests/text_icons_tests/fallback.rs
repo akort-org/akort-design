@@ -447,3 +447,27 @@ fn f65_shaped_text_retains_budget_reservation_until_dropped() {
     drop(empty_shaped);
     assert_eq!(budget.current_bytes(), 0);
 }
+
+#[test]
+fn an_axis_that_would_change_the_letters_and_is_not_drawn_is_reported() {
+    let shaper = CosmicTextShaper::new();
+    let reported = |axes: &[(&str, f32)]| -> Vec<String> {
+        let mut text = TextData {
+            content: "abc".to_owned(),
+            ..TextData::default()
+        };
+        text.default_style.font_size = 20.0;
+        let axes = axes.iter().map(|(tag, value)| ((*tag).to_owned(), *value));
+        text.default_style.font_axes = axes.collect();
+        let shaped = shaper.shape_text(&text, None, None).expect("shape");
+        let found = shaped.diagnostics.into_iter();
+        found
+            .filter(|diag| diag.code == "FontAxisNotDrawn")
+            .map(|diag| diag.message)
+            .collect()
+    };
+    // Inter has the axes opsz, which follows the font size, and wght.
+    assert_eq!(reported(&[("opsz", 14.0)]).len(), 1);
+    assert_eq!(reported(&[("wght", 400.5)]).len(), 1);
+    assert!(reported(&[("opsz", 20.0), ("slnt", -4.0)]).is_empty());
+}

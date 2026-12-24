@@ -294,6 +294,7 @@ fn apply_resolved_style_to_node(
         {
             if !ts.font.family.is_empty() {
                 text.default_style.font = ts.font.clone();
+                text.default_style.font_axes = ts.font_axes.clone();
             }
             if ts.font_size.is_finite() && ts.font_size > 0.0 {
                 text.default_style.font_size = ts.font_size;

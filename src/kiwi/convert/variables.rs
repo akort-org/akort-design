@@ -18,8 +18,8 @@ use super::component_props::export_component_props_and_overrides;
 use super::paints::{effect_to_kiwi, paint_to_kiwi, text_color_paint};
 use super::raw_match::{collection_matches_raw_nc, style_matches_raw_nc, variable_matches_raw_nc};
 use super::text::{
-    emit_ot_features, font_name_to_kiwi, letter_spacing_to_kiwi, line_height_to_kiwi,
-    text_case_to_wire, text_decoration_to_wire,
+    emit_font_axes, emit_ot_features, font_name_to_kiwi, letter_spacing_to_kiwi,
+    line_height_to_kiwi, text_case_to_wire, text_decoration_to_wire,
 };
 use super::utf::{
     color_from_kiwi, color_to_kiwi, emit_plugin_and_shared_data, fractional_position,
@@ -735,7 +735,11 @@ pub(super) fn emit_internal_canvas_resources(
             );
         }
         if let Some(ts) = &style.text_style {
+            let raw = raw_entry.as_ref().map(|(raw, _)| raw);
+            let in_style =
+                |err| DesignError::Validation(format!("text style `{style_name}`: {err}"));
             s_nc.insert("fontName".to_owned(), font_name_to_kiwi(&ts.font));
+            emit_font_axes(&mut s_nc, ts, raw, false).map_err(in_style)?;
             s_nc.insert("fontSize".to_owned(), KiwiValue::Float(ts.font_size));
             s_nc.insert("lineHeight".to_owned(), line_height_to_kiwi(ts.line_height));
             s_nc.insert(
@@ -754,11 +758,10 @@ pub(super) fn emit_internal_canvas_resources(
                     KiwiValue::enum_named(text_decoration_to_wire(ts.decoration)),
                 );
             }
-            let raw = raw_entry.as_ref().map(|(raw, _)| raw);
             emit_ot_features(&mut s_nc, &ts.opentype_features, schema, |field| {
                 raw.is_some_and(|raw| raw.field(field).is_some())
             })
-            .map_err(|err| DesignError::Validation(format!("text style `{style_name}`: {err}")))?;
+            .map_err(in_style)?;
         }
         if !style.effects.is_empty() {
             let ke: Vec<KiwiValue> = style

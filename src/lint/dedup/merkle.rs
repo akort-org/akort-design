@@ -456,6 +456,11 @@ fn feed_text_style(h: &mut Sha256, style: &TextStyle) {
     feed_opt_str(h, style.color_token.as_deref());
     feed_str(h, &format!("{:?}", style.text_case));
     feed_str(h, &format!("{:?}", style.decoration));
+    feed_u64(h, style.font_axes.len() as u64);
+    for (tag, &value) in &style.font_axes {
+        feed_str(h, tag);
+        feed_f32(h, value);
+    }
     feed_u64(h, style.opentype_features.len() as u64);
     for (k, &v) in &style.opentype_features {
         feed_str(h, k);

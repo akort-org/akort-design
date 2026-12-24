@@ -357,6 +357,7 @@ fn apply_text_style_overlay(base: &TextStyle, ts: &TextStyle) -> TextStyle {
     let mut out = base.clone();
     if !ts.font.family.is_empty() {
         out.font = ts.font.clone();
+        out.font_axes = ts.font_axes.clone();
     }
     if ts.font_size.is_finite() && ts.font_size > 0.0 {
         out.font_size = ts.font_size;
@@ -387,6 +388,7 @@ fn text_shaping_style_matches(a: &TextStyle, b: &TextStyle) -> bool {
         && a.font.style.eq_ignore_ascii_case(&b.font.style)
         && a.font.weight == b.font.weight
         && a.font.italic == b.font.italic
+        && a.font_axes == b.font_axes
         && (a.font_size - b.font_size).abs() <= 1e-3
         && a.line_height == b.line_height
         && a.letter_spacing == b.letter_spacing

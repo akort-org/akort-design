@@ -4,7 +4,7 @@ use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::{CornerRadii, EffectKind, NodeKind, NodeRecord, Transform2D};
-use crate::raster::raster_shadow::has_lattice;
+use crate::raster::raster_shadow::{has_lattice, is_exact_radius};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
@@ -210,7 +210,7 @@ pub(super) fn report_gaussian(
         return Ok(());
     };
     let message = format!(
-        "effect {} ({name}) is blurred with a Gaussian, which only comes close to Figma's kernel",
+        "effect {} ({name}) is blurred with a kernel that only comes close to Figma's",
         effect + 1
     );
     ctx.emit_diag("BlurKernelApproximation", node.id.as_str(), message)
@@ -250,7 +250,9 @@ pub(super) fn settle_shadows(
         let spread = painted_spread(node, shadow.spread);
         let new = spread_source(ctx, node, source, size, shadow.side.outset(spread))?;
         ctx.builder.set_shadow_source(command, new)?;
-        let is_exact = shadow.side == ShadowSide::Drop && has_lattice(new, shadow.radius, spread);
+        let is_exact = shadow.side == ShadowSide::Drop
+            && has_lattice(new, shadow.radius, spread)
+            && is_exact_radius(shadow.radius);
         if shadow.is_blurred() && !is_exact {
             report_gaussian(ctx, node, effect)?;
         }

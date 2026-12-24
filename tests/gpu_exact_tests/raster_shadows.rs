@@ -33,7 +33,12 @@ struct Case {
     behind: bool,
 }
 
-const CASES: [Case; 5] = [
+const CASES: [Case; 6] = [
+    Case {
+        op: None,
+        radius: 2.0,
+        behind: false,
+    },
     Case {
         op: None,
         radius: 108.0,
@@ -162,19 +167,4 @@ fn a_raster_shadow_shows_the_cells_of_the_rust_rule_in_every_slice() {
             assert_exact(&format!("{case:?} in {grid:?}"), VIEW, &sliced, expected);
         }
     }
-}
-
-#[test]
-fn a_radius_below_the_measured_ones_keeps_the_gaussian() {
-    let Some(mut gpu) = Gpu::open("a_radius_below_the_measured_ones") else {
-        return;
-    };
-    let case = Case {
-        op: None,
-        radius: 3.5,
-        behind: true,
-    };
-    let pixels = gpu.premultiplied(&scene(case), VIEW);
-    let differs = pixels.iter().zip(expected(case)).any(|(a, b)| *a != b);
-    assert!(differs);
 }

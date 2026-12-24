@@ -9,7 +9,7 @@ use crate::ir::{
 const SIZE: [f32; 2] = [40.0, 30.0];
 const BOX: [f32; 4] = [10.0, 20.0, 40.0, 30.0];
 const SPREAD: f32 = 3.0;
-/// Below the radii that the lattice draws, so that every shadow without a closed form is reported.
+/// Below the radii that the lattice draws exactly, so that every shadow without a closed form is reported.
 const SMALL_BLUR: f32 = 3.0;
 const GAUSSIAN: &str = "BlurKernelApproximation";
 
@@ -697,7 +697,7 @@ fn an_overflowing_child_joins_the_silhouette() {
 }
 
 #[test]
-fn a_drop_shadow_from_the_lattice_is_not_reported() {
+fn a_drop_shadow_that_the_lattice_draws_exactly_is_not_reported() {
     let reported = |kind, blur, spread| {
         let mut root = shadowed(kind, &[]);
         root.vector = Some(VectorData {

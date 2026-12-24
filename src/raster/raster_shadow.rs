@@ -13,14 +13,19 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{ColorRgba, Transform2D};
 use crate::limits::MAX_AST_DEPTH;
 
-/// Smaller radii were measured too, but the rule does not hold for all of their edges; they keep the Gaussian.
-const LEAST_RADIUS: f32 = 4.0;
+/// Below it the rule misses some edges by a level, though far fewer than the Gaussian does.
+const LEAST_EXACT_RADIUS: f32 = 4.0;
 /// Canvas texels between a curve and its lines.
 const TOLERANCE: f64 = 0.002;
 
 /// Is a drop shadow with this blur and spread drawn from the lattice, unless it has a closed form?
 pub(super) fn has_lattice(source: EffectSource, radius: f32, spread: f32) -> bool {
-    radius.is_finite() && radius >= LEAST_RADIUS && source.kernel_spread(spread) == 0.0
+    radius.is_finite() && radius > 0.0 && source.kernel_spread(spread) == 0.0
+}
+
+/// Whether the lattice is known to equal Figma's for this blur; shadows where it is not are reported.
+pub(super) fn is_exact_radius(radius: f32) -> bool {
+    radius >= LEAST_EXACT_RADIUS
 }
 
 /// How far such a shadow reaches beyond its caster, in canvas texels; 0 for one that keeps the Gaussian.

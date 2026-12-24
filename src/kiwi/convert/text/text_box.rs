@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::ir::{LayerTextBoxOverride, TextAlign, TextAlignVertical, TextGrowth};
 use crate::kiwi::schema_table::KiwiValue;
 
-/// The fields that `nc` states; a label that this version does not know counts as the default of Figma.
+/// The fields that `nc` states, without the list, which its text holds; a label that this version does not know counts as the default of Figma.
 pub(in crate::kiwi::convert) fn from_wire(nc: &KiwiValue) -> LayerTextBoxOverride {
     let label = |key: &str| nc.field(key).and_then(KiwiValue::as_str);
     LayerTextBoxOverride {
@@ -30,10 +30,11 @@ pub(in crate::kiwi::convert) fn from_wire(nc: &KiwiValue) -> LayerTextBoxOverrid
             "BOTTOM" => TextAlignVertical::Bottom,
             _ => TextAlignVertical::Top,
         }),
+        list: None,
     }
 }
 
-/// The wire fields of what `text_box` states.
+/// The wire fields of what `text_box` states, without the list.
 pub(in crate::kiwi::convert) fn to_wire(
     text_box: &LayerTextBoxOverride,
 ) -> BTreeMap<String, KiwiValue> {

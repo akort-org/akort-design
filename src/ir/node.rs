@@ -13,6 +13,7 @@ use crate::ir::text::{
     LetterSpacing, LineHeight, TextAlign, TextAlignVertical, TextAutoResize, TextData, TextGrowth,
     TextStyle,
 };
+use crate::ir::text_list::LineList;
 use crate::ir::variable::VariableBindings;
 use crate::ir::{AkDesignDocument, NodeId, SourceId, WireGuid, normalize_f32};
 
@@ -270,6 +271,9 @@ pub struct LayerTextBoxOverride {
     pub align: Option<TextAlign>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_vertical: Option<TextAlignVertical>,
+    /// The list of each line, like [`TextData::list`]; an empty one makes every line plain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<Vec<LineList>>,
 }
 
 impl LayerTextBoxOverride {
@@ -282,6 +286,9 @@ impl LayerTextBoxOverride {
         }
         set_if_some(&mut text.align, self.align);
         set_if_some(&mut text.align_vertical, self.align_vertical);
+        if let Some(list) = &self.list {
+            text.list.clone_from(list);
+        }
     }
 }
 
@@ -371,8 +378,13 @@ impl LayerOverride {
                 .sum()
         });
         let visual = self.visual.as_ref().map_or(0, |v| v.heap_bytes());
+        let list = self
+            .text_box
+            .as_ref()
+            .and_then(|text_box| text_box.list.as_ref());
+        let list = list.map_or(0, |list| std::mem::size_of_val(&**list));
         let name = self.name.as_deref().map_or(0, str::len);
-        std::mem::size_of::<Self>() + name + strings + visual
+        std::mem::size_of::<Self>() + name + strings + list + visual
     }
 
     /// Every `f32` that is set, for finiteness checks.

@@ -40,6 +40,8 @@ const SCENE_INDEX_FIELDS: &[&str] = &[
     "borderBottomWeight",
     "borderLeftWeight",
     "arcData",
+    "textData.lines.lineType",
+    "textData.lines.indentationLevel",
     "vectorData.normalizedSize",
     "symbolData.symbolID",
     "symbolData.symbolOverrides.overriddenSymbolID",

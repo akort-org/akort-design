@@ -10,7 +10,7 @@ use crate::kiwi::convert::asset_refs::record_absent_library_style;
 use crate::kiwi::convert::import_pass::ImportPurpose;
 use crate::kiwi::convert::node_import::NodeProjectionCtx;
 use crate::kiwi::convert::paints::effect_for;
-use crate::kiwi::convert::text::{LAYOUT_VERSIONS, text_decoration_from_wire};
+use crate::kiwi::convert::text::{LAYOUT_VERSIONS, lists, text_decoration_from_wire};
 use crate::kiwi::convert::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_unset_guid, stroke_align_from_wire,
     stroke_cap_from_wire,
@@ -41,9 +41,15 @@ const TEXT_FIELDS: [&str; 9] = [
 ];
 const FEATURE_FIELDS: &str = "fontVariant";
 
+/// Code and message of a diagnostic, and whether a row gives reason for it.
+type RowCheck = (&'static str, &'static str, fn(&K) -> bool);
+
 /// Text properties that the language has no word for, and whether a row states something else than what a text without
 /// them has.
-const WORDLESS: [(&str, &str, fn(&K) -> bool); 3] = [
+const WORDLESS: [RowCheck; 4] = [
+    (lists::LINE_IGNORED, lists::LINE_IGNORED_MESSAGE, |row| {
+        row.field("textData").is_some_and(lists::says_more)
+    }),
     (
         "InstanceOverrideLinkIgnored",
         "an instance gives a nested text another link; the original data is kept for export, but the language has no word for links",

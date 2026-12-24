@@ -20,7 +20,7 @@ use super::module::{
 use super::tokens_styles::format_text_style_attrs;
 use super::{
     escape_str, fmt_align, fmt_blend_mode, fmt_constraint_axis, fmt_f32, fmt_image_scale_mode,
-    fmt_mask_kind, fmt_stroke_align, fmt_stroke_cap, fmt_stroke_join, fmt_text_align,
+    fmt_list, fmt_mask_kind, fmt_stroke_align, fmt_stroke_cap, fmt_stroke_join, fmt_text_align,
     fmt_text_align_vertical, fmt_text_auto_resize, format_color, format_token_shorthand,
     is_valid_ref_name, push_indent, write_ident_or_string,
 };
@@ -734,6 +734,9 @@ fn format_layer_text_box(out: &mut String, text_box: &LayerTextBoxOverride) {
     }
     if let Some(align) = text_box.align_vertical {
         let _ = write!(out, " align-v={}", fmt_text_align_vertical(align));
+    }
+    if let Some(list) = &text_box.list {
+        let _ = write!(out, " list={}", fmt_list(list, usize::MAX));
     }
 }
 

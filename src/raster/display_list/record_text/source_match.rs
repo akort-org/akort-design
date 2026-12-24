@@ -134,7 +134,7 @@ fn text_layout_inputs_differ(
         || cur.auto_resize != orig.auto_resize
         || (cur.paragraph_spacing - orig.paragraph_spacing).abs() > 1e-3
         || (cur.paragraph_indent - orig.paragraph_indent).abs() > 1e-3
-        || cur.list_style != orig.list_style
+        || cur.list != orig.list
         || cur.max_lines != orig.max_lines
         || (!text_shaping_style_matches(&cur.default_style, &orig.default_style)
             && !expected_baseline_text_style(doc, raw)

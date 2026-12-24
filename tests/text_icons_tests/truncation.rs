@@ -1,4 +1,4 @@
-use akort_design::ir::{ListStyle, TextAlign, TextAutoResize, TextCase};
+use akort_design::ir::{LineList, ListStyle, TextAlign, TextAutoResize, TextCase};
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::TextShaper;
 
@@ -29,7 +29,7 @@ fn text_case_lists_spacing_indent_and_truncation() {
     }
 
     let mut ordered = text_with_font("First\nSecond", "Inter", 400, 14.0);
-    ordered.list_style = ListStyle::Ordered;
+    ordered.list = vec![LineList::new(ListStyle::Ordered)];
     let ordered_shaped = shaper.shape_text(&ordered, None, None).unwrap();
     let ordered_text: String = ordered_shaped
         .runs
@@ -40,7 +40,7 @@ fn text_case_lists_spacing_indent_and_truncation() {
     assert!(ordered_text.contains("2."));
 
     let mut unordered = text_with_font("Alpha\nBeta", "Inter", 400, 14.0);
-    unordered.list_style = ListStyle::Unordered;
+    unordered.list = vec![LineList::new(ListStyle::Unordered)];
     let unordered_shaped = shaper.shape_text(&unordered, None, None).unwrap();
     let unordered_text: String = unordered_shaped
         .runs

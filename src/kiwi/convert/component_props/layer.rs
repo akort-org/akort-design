@@ -6,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, Align, EllipseArc, FontSpec, LayerFontOverride, LayerOverride,
     LayerPaddingOverride, LayerSizingOverride, LayerSpacingOverride, LayoutMode, LineHeight,
-    NodeId, NodeKind, NodeRecord, OverrideValue, SizingMode,
+    LineList, NodeId, NodeKind, NodeRecord, OverrideValue, SizingMode,
 };
 use crate::kiwi::convert::layout::{
     align_to_child_align_self_wire, sizing_from_wire, sizing_to_wire,
@@ -14,7 +14,7 @@ use crate::kiwi::convert::layout::{
 use crate::kiwi::convert::text::{
     FontFaces, font_name_to_kiwi, font_style_name, infer_font_weight_and_italic,
     letter_spacing_from_kiwi, letter_spacing_to_kiwi, line_height_from_kiwi, line_height_to_kiwi,
-    text_box,
+    lists, text_box,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
 use crate::kiwi::wire::reserve_additional;
@@ -84,6 +84,19 @@ pub(super) fn layer_from_row(
         visual: None,
     };
     (!layer.is_empty()).then_some(layer)
+}
+
+/// Adds the list that the text of a row states.
+pub(super) fn with_list(
+    layer: Option<LayerOverride>,
+    list: Option<Vec<LineList>>,
+) -> Option<LayerOverride> {
+    let Some(list) = list else {
+        return layer;
+    };
+    let mut layer = layer.unwrap_or_default();
+    layer.text_box.get_or_insert_default().list = Some(list);
+    Some(layer)
 }
 
 fn arc_from_row(row: &K) -> Option<EllipseArc> {
@@ -192,6 +205,8 @@ pub(super) struct LayerTarget {
     fills_v: bool,
     align_self: Option<Align>,
     font: Option<FontSpec>,
+    /// The text and its lists, where an override states a list or the text has one.
+    text: Option<(String, Vec<LineList>)>,
 }
 
 impl LayerTarget {
@@ -237,13 +252,17 @@ impl LayerTarget {
             fills_v: fills(by_parent_v, node.layout_sizing_v),
             align_self: node.align_self,
             font: node.text.as_ref().map(|t| t.default_style.font.clone()),
+            text: None,
         })
     }
 
     fn heap_bytes(&self) -> usize {
-        self.font
-            .as_ref()
-            .map_or(0, |f| f.family.capacity() + f.style.capacity())
+        let font = self.font.as_ref();
+        let font = font.map_or(0, |f| f.family.capacity() + f.style.capacity());
+        let text = self.text.as_ref();
+        font + text.map_or(0, |(text, list)| {
+            text.capacity() + std::mem::size_of_val(&**list)
+        })
     }
 }
 
@@ -260,13 +279,29 @@ pub(super) fn collect_layer_targets(
 ) -> DesignResult<BTreeMap<NodeId, LayerTarget>> {
     let mut out = BTreeMap::new();
     for ov in doc.nodes.values().flat_map(|n| &n.instance_overrides) {
-        if !matches!(ov.value, OverrideValue::Layer(_)) {
+        let states_list = match &ov.value {
+            OverrideValue::Layer(layer) => {
+                let text_box = layer.text_box.as_ref();
+                text_box.is_some_and(|text_box| text_box.list.is_some())
+            }
+            OverrideValue::Text(_) => false,
+            _ => continue,
+        };
+        let Some(id) = target_id(&ov.target_path) else {
+            continue;
+        };
+        let text = doc.nodes.get(&id).and_then(|node| node.text.as_ref());
+        let text = text.filter(|text| states_list || text.has_list());
+        let text = text.map(|text| (text.content.clone(), text.list.clone()));
+        if text.is_none() && matches!(ov.value, OverrideValue::Text(_)) {
             continue;
         }
-        if let Some(id) = target_id(&ov.target_path)
-            && !out.contains_key(&id)
-            && let Some(target) = LayerTarget::of(doc, &id)
+        if out
+            .get(&id)
+            .is_none_or(|known: &LayerTarget| known.text.is_none() && text.is_some())
+            && let Some(mut target) = LayerTarget::of(doc, &id)
         {
+            target.text = text;
             let bytes = TARGET_ENTRY + id.0.len() + target.heap_bytes();
             reserve_additional(budget, res, bytes)?;
             out.insert(id, target);
@@ -299,6 +334,26 @@ pub(in crate::kiwi::convert) fn layer_to_row_fields(
         return Err(layer_export_error(target_path, &why));
     }
     Ok(fields)
+}
+
+/// The `textData` of a row that states `text`, `list` or both for the text at `target_path`.
+pub(in crate::kiwi::convert) fn text_to_row(
+    text: Option<&str>,
+    list: Option<&[LineList]>,
+    target_path: &str,
+) -> DesignResult<K> {
+    let target = target_id(target_path);
+    let target = target.and_then(|id| with_map(|m| m.layer_targets.get(&id)?.text.clone()));
+    let (own_text, own_list) = target.unzip();
+    let Some(text) = text.or(own_text.as_deref()) else {
+        let why = "its list needs a text, and the target has none";
+        return Err(layer_export_error(target_path, why));
+    };
+    let mut fields = BTreeMap::from([("characters".to_owned(), K::String(text.to_owned()))]);
+    if let Some(list) = list.or(own_list.as_deref()) {
+        fields.insert("lines".to_owned(), lists::list_to_wire(text, list));
+    }
+    Ok(K::Object(fields))
 }
 
 /// An override names its font without the font files; the families of the real files need none.

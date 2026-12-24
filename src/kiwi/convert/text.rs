@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, CompiledGeometry, FontFaceData, FontSpec,
-    LayerTextBoxOverride, LetterSpacing, LineHeight, ListStyle, NodeRecord, Paint, PaintKind,
+    LayerTextBoxOverride, LetterSpacing, LineHeight, NodeRecord, Paint, PaintKind,
     PreservedFigData, TextAutoResize, TextCase, TextData, TextDecoration, TextGrowth, TextStyle,
     VariableType, WireGuid,
 };
@@ -27,6 +27,7 @@ mod decoration;
 mod features;
 mod font_axes;
 mod font_names;
+pub(super) mod lists;
 mod run_styles;
 pub(super) mod text_box;
 
@@ -299,17 +300,6 @@ pub(super) fn text_data_from_nc_with_styles(
         text_box.growth.unwrap_or(TextGrowth::None),
         text_box.truncates.unwrap_or(false),
     );
-    let list_style = match td
-        .and_then(|t| t.field("lines"))
-        .and_then(KiwiValue::as_array)
-        .and_then(|lines| lines.first())
-        .and_then(|l| l.field("lineType"))
-        .and_then(KiwiValue::as_str)
-    {
-        Some("ORDERED_LIST") => ListStyle::Ordered,
-        Some("UNORDERED_LIST") => ListStyle::Unordered,
-        _ => ListStyle::None,
-    };
     TextData {
         content,
         default_style,
@@ -327,7 +317,7 @@ pub(super) fn text_data_from_nc_with_styles(
             .and_then(KiwiValue::as_f32)
             .filter(|v| v.is_finite())
             .unwrap_or(0.0),
-        list_style,
+        list: td.map(lists::list_from_wire).unwrap_or_default(),
         max_lines: text_box.max_lines.filter(|lines| *lines > 0),
         no_fill: states_no_fill(nc),
     }
@@ -381,31 +371,6 @@ fn same_text_paint(
     }
 }
 
-/// What Figma stores for each line of a text.
-pub(super) fn text_lines(content: &str, list_style: ListStyle) -> KiwiValue {
-    let line_type = match list_style {
-        ListStyle::Ordered => "ORDERED_LIST",
-        ListStyle::Unordered => "UNORDERED_LIST",
-        ListStyle::None => "PLAIN",
-    };
-    let level = i32::from(list_style != ListStyle::None);
-    let line = |at: usize| {
-        let fields = [
-            ("lineType", KiwiValue::enum_named(line_type)),
-            ("styleId", KiwiValue::Int(0)),
-            ("indentationLevel", KiwiValue::Int(level)),
-            ("sourceDirectionality", KiwiValue::enum_named("AUTO")),
-            ("listStartOffset", KiwiValue::Int(0)),
-            (
-                "isFirstLineOfList",
-                KiwiValue::Bool(at == 0 && list_style != ListStyle::None),
-            ),
-        ];
-        KiwiValue::Object(fields.map(|(name, value)| (name.to_owned(), value)).into())
-    };
-    KiwiValue::Array((0..content.split('\n').count()).map(line).collect())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_text_data_kiwi(
     doc: &AkDesignDocument,
@@ -425,7 +390,7 @@ pub(super) fn build_text_data_kiwi(
 
     td.insert(
         "lines".to_owned(),
-        text_lines(&text.content, text.list_style),
+        lists::list_to_wire(&text.content, &text.list),
     );
 
     let raw_non_solid_paints = extract_raw_override_non_solid_paints(raw_text_data, sha256_to_wire);
@@ -704,6 +669,7 @@ pub(super) fn export_node_text_and_derived(
         max_lines: text.max_lines,
         align: Some(text.align),
         align_vertical: Some(text.align_vertical),
+        list: None,
     }));
     if text.default_style.text_case != TextCase::Original {
         nc.insert(

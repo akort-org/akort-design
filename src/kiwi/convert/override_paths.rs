@@ -22,6 +22,7 @@ use super::blob_table::{
 };
 use super::compile_pass::WireCtx;
 use super::component_props::{parse_wire_guid_str, swap_prop_ref, vguid};
+use super::text::lists::list_from_wire;
 use super::utf::{guid_from_kiwi, matrix_from_kiwi, vector_from_kiwi};
 
 mod prop_swaps;
@@ -49,6 +50,7 @@ struct NodeFacts {
     parent: Option<WireGuid>,
     override_key: Option<WireGuid>,
     stack_mode: Option<&'static str>,
+    has_list: bool,
     role: Role,
     /// Raw definition of the property that swaps this instance.
     swap_prop: Option<WireGuid>,
@@ -236,6 +238,9 @@ impl OverridePathIndex {
                 Some("GRID") => Some("GRID"),
                 _ => None,
             },
+            has_list: nc
+                .field("textData")
+                .is_some_and(|text| !list_from_wire(text).is_empty()),
             role,
             swap_prop: swap_prop_ref(nc).filter(|_| role == Role::Instance),
         };
@@ -357,6 +362,11 @@ impl OverridePathIndex {
             .iter()
             .map(|guid| self.override_key(*guid).unwrap_or(*guid))
             .collect()
+    }
+
+    /// Whether a line of the text `guid` belongs to a list.
+    pub(super) fn has_list(&self, guid: WireGuid) -> bool {
+        self.nodes.get(&guid).is_some_and(|facts| facts.has_list)
     }
 
     /// Wire `stackMode` of a node and of its parent; an instance parent has none, as its children sit in slots.

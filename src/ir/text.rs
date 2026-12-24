@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::normalize_f32;
 use crate::ir::paint::ColorRgba;
+use crate::ir::text_list::LineList;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FontSpec {
@@ -217,14 +218,6 @@ impl LeadingTrim {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum ListStyle {
-    #[default]
-    None,
-    Ordered,
-    Unordered,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub font: FontSpec,
@@ -338,7 +331,9 @@ pub struct TextData {
     pub auto_resize: TextAutoResize,
     pub paragraph_spacing: f32,
     pub paragraph_indent: f32,
-    pub list_style: ListStyle,
+    /// The list of each line; the last entry holds for the lines behind it, and a plain text has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub list: Vec<LineList>,
     pub max_lines: Option<u32>,
     /// `fill=none`; without it a text that states no paint is black.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

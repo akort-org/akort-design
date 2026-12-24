@@ -909,7 +909,7 @@ fn text_layout_matches_baseline(
 ) -> bool {
     actual.content == raw.content
         && actual.auto_resize == raw.auto_resize
-        && actual.list_style == raw.list_style
+        && actual.list == raw.list
         && actual.max_lines == raw.max_lines
         && approx_f32(actual.paragraph_spacing, raw.paragraph_spacing)
         && approx_f32(actual.paragraph_indent, raw.paragraph_indent)

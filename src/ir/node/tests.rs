@@ -2,6 +2,7 @@ use super::*;
 use crate::ir::layer_visual::VisualField;
 use crate::ir::layout::Padding;
 use crate::ir::text::TextRun;
+use crate::ir::text_list::ListStyle;
 
 const ARC: EllipseArc = EllipseArc {
     start_angle: 0.5,
@@ -80,6 +81,10 @@ fn full_layer(v: f32) -> LayerOverride {
             max_lines: Some(2),
             align: Some(TextAlign::Right),
             align_vertical: Some(TextAlignVertical::Bottom),
+            list: Some(vec![LineList {
+                style: ListStyle::Ordered,
+                level: 2,
+            }]),
         }),
         visual: Some(visual(vec![VisualField::corner_radii(
             Some(true),

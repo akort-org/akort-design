@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, Align, BlendMode, BooleanOp, ColorRgba, ConstraintAxis, ImageScaleMode,
-    Justify, ListStyle, MaskKind, ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule, SourceId,
-    StrokeAlign, StrokeCap, StrokeJoin, TextAlign, TextAlignVertical, TextAutoResize, TextCase,
-    TextDecoration, is_valid_source_id, normalize_f32,
+    Justify, LineList, ListStyle, MaskKind, ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule,
+    SourceId, StrokeAlign, StrokeCap, StrokeJoin, TextAlign, TextAlignVertical, TextAutoResize,
+    TextCase, TextDecoration, is_valid_source_id, normalize_f32,
 };
 use crate::traits::DesignFormatter;
 
@@ -544,10 +544,26 @@ fn fmt_text_decoration(d: TextDecoration) -> &'static str {
     }
 }
 
-fn fmt_list_style(l: ListStyle) -> &'static str {
-    match l {
-        ListStyle::None => "none",
-        ListStyle::Ordered => "ordered",
-        ListStyle::Unordered => "unordered",
+/// The value of `list` for a text of `lines` lines: one word if all are alike.
+fn fmt_list(list: &[LineList], lines: usize) -> String {
+    let word = |line: &LineList| {
+        let word = match line.style {
+            ListStyle::None => "none",
+            ListStyle::Ordered => "ordered",
+            ListStyle::Unordered => "unordered",
+        };
+        if *line == LineList::new(line.style) {
+            word.to_owned()
+        } else {
+            format!("{word} {}", line.level)
+        }
+    };
+    match &list[..list.len().min(lines)] {
+        [] => "none".to_owned(),
+        [line] if *line == LineList::new(line.style) => word(line),
+        lines => format!(
+            "[{}]",
+            lines.iter().map(word).collect::<Vec<_>>().join(", ")
+        ),
     }
 }

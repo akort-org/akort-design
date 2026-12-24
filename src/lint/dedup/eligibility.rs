@@ -64,7 +64,7 @@ fn check_text_override(
                 || t.auto_resize != c.auto_resize
                 || (t.paragraph_spacing - c.paragraph_spacing).abs() > 1e-4
                 || (t.paragraph_indent - c.paragraph_indent).abs() > 1e-4
-                || t.list_style != c.list_style
+                || t.list != c.list
                 || t.max_lines != c.max_lines
                 || t.no_fill != c.no_fill
             {

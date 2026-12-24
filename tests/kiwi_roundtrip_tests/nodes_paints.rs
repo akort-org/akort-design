@@ -4,10 +4,10 @@ use akort_design::error::DesignError;
 use akort_design::ir::{
     AkDesignDocument, Align, AssetSnapshot, AssetStore, BlendMode, BooleanOp, ColorRgba,
     ComponentPropDef, ComponentPropType, DocumentColorProfile, Effect, EffectKind, FontSpec,
-    ImageFilters, ImageScaleMode, InstanceOverride, LetterSpacing, LineHeight, ListStyle, NodeId,
-    NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, PropertyValue, SizingMode, SourceId,
-    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun,
-    TextStyle, Transform2D, UnknownEffectRaw, UnknownPaintRaw, VariableValue,
+    ImageFilters, ImageScaleMode, InstanceOverride, LetterSpacing, LineHeight, LineList, ListStyle,
+    NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, PropertyValue, SizingMode,
+    SourceId, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration,
+    TextRun, TextStyle, Transform2D, UnknownEffectRaw, UnknownPaintRaw, VariableValue,
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, KiwiValue, decode_binary_schema, decode_fig_container, decode_message,
@@ -118,7 +118,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                 auto_resize: TextAutoResize::Height,
                 paragraph_spacing: 8.0,
                 paragraph_indent: 4.0,
-                list_style: ListStyle::Unordered,
+                list: vec![LineList::new(ListStyle::Unordered)],
                 max_lines: Some(3),
                 no_fill: false,
             }),
@@ -474,7 +474,7 @@ fn comprehensive_roundtrip_and_interop_quirks() {
     assert!(run.style.font.italic);
     assert_eq!(run.style.text_case, TextCase::Upper);
     assert_eq!(run.style.decoration, TextDecoration::Underline);
-    assert_eq!(rt_td.list_style, ListStyle::Unordered);
+    assert_eq!(rt_td.list, [LineList::new(ListStyle::Unordered)]);
     assert_eq!(rt_td.max_lines, Some(3));
 
     // Check shapes, components, variables, styles

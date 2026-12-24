@@ -505,7 +505,7 @@ fn feed_text_structure(h: &mut Sha256, text: &TextData) {
     feed_str(h, &format!("{:?}", text.auto_resize));
     feed_f32(h, text.paragraph_spacing);
     feed_f32(h, text.paragraph_indent);
-    feed_str(h, &format!("{:?}", text.list_style));
+    feed_str(h, &format!("{:?}", text.list));
     feed_bool(h, text.no_fill);
     match text.max_lines {
         Some(m) => {

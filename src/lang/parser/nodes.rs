@@ -83,10 +83,26 @@ impl<'a> Parser<'a> {
                 self.expect_token(TokenKind::RBrace, "`}`")?;
             }
 
+            self.check_list(&node, &start_tok)?;
             Ok(self.finish_node(node, start_tok))
         })();
         self.leave_depth();
         res
+    }
+
+    /// A list cannot say more lines than its text has.
+    fn check_list(&mut self, node: &NodeRecord, start: &Token) -> DesignResult<()> {
+        let entries = std::mem::take(&mut self.list_entries);
+        let text = node.text.as_ref();
+        let lines = text.map_or(0, |text| text.content.split('\n').count());
+        if entries > lines.max(1) {
+            let message = format!(
+                "`list` says something about line {}, but the text has {lines}",
+                lines + 1
+            );
+            return Err(self.error_at(start, message, None));
+        }
+        Ok(())
     }
 
     #[inline(never)]

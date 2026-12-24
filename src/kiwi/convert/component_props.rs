@@ -18,6 +18,7 @@ use super::import_pass::ImportPurpose;
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_from_kiwi;
 use super::stroke_looks;
+use super::text::lists::list_from_wire;
 use super::text::stated_text_runs;
 use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
@@ -25,8 +26,8 @@ mod layer;
 mod prop_refs;
 mod visual;
 
-use layer::{LayerTarget, collect_layer_targets, layer_from_row};
-pub(super) use layer::{layer_export_error, layer_to_row_fields};
+use layer::{LayerTarget, collect_layer_targets, layer_from_row, with_list};
+pub(super) use layer::{layer_export_error, layer_to_row_fields, text_to_row};
 pub(super) use prop_refs::{import_component_prop_refs, swap_prop_ref};
 use visual::{merge_visual, visual_from_row};
 
@@ -39,6 +40,8 @@ const NODE_PAIR_ENTRY: usize = std::mem::size_of::<(NodeId, NodeId)>() + 48;
 const GLOBAL_REF_ENTRY: usize = std::mem::size_of::<(String, WireGuid)>() + 48;
 pub(super) const SIBLING_VARIANT_PROP: &str = "SiblingVariantPropertyIgnored";
 const SIBLING_VARIANT_PROP_MESSAGE: &str = "an instance assigns a property of another variant than the one it uses; the value has no effect";
+const LIST_IGNORED: &str = "TextPropertyListIgnored";
+const LIST_IGNORED_MESSAGE: &str = "the value of a text property says which lines are a list; the original data is kept for export, but a text that is laid out again takes the list of its layer";
 const RUNS_IGNORED: &str = "InstanceTextRunStylesIgnored";
 const RUNS_IGNORED_MESSAGE: &str = "an instance gives a text character styles that an editable import does not model; the original data is kept for export, but previews show the component's styles";
 const SLOT_IGNORED: &str = "SlotContentIgnored";
@@ -356,6 +359,10 @@ impl OvSink<'_, '_, '_> {
         let (refs, ids) = (self.ctx.absent_refs, self.ctx.guid_to_node_id);
         Ok(match value {
             AssignValue::Plain(value) => [Some(value.clone()), None],
+            AssignValue::Styled(text, td) if !list_from_wire(td).is_empty() => {
+                self.note(LIST_IGNORED, LIST_IGNORED_MESSAGE);
+                [Some(OV::Text((*text).into())), self.text_runs(td)]
+            }
             AssignValue::Styled(text, td) => [Some(OV::Text((*text).into())), self.text_runs(td)],
             AssignValue::Swap(target) => {
                 let id = refs.swap_target(*target, self.instance, ids)?;
@@ -483,8 +490,10 @@ pub(super) fn import_native_instance_overrides(
         let sz = ov.field("size").and_then(vector_from_kiwi);
         let sz = sz.filter(|(w, h)| w.is_finite() && h.is_finite());
         let op = ov.field("opacity").and_then(K::as_f32);
+        let list = td.map(list_from_wire);
+        let list = list.filter(|list| !list.is_empty() || paths.has_list(target));
         let layer = merge_visual(
-            layer_from_row(ov, own, parent),
+            with_list(layer_from_row(ov, own, parent), list),
             visual_from_row(ov, target, ctx),
         );
         let vals = [

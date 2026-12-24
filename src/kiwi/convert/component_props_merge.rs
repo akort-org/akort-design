@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    ComponentPropType as PT, ListStyle, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
+    ComponentPropType as PT, LineList, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
     PropertyValue as PV, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
@@ -13,17 +13,19 @@ use super::MODELED_NODE_CHANGE_FIELDS;
 use super::blob_table::{GuidAllocator, estimate_kiwi_value_bytes, rows_of};
 use super::component_props::{
     alloc_det, component_prop_defs_from_nc, emb_guid, layer_export_error, layer_to_row_fields,
-    parse_wire_guid_str, ref_g, res_id, split_prop, vguid, with_map,
+    parse_wire_guid_str, ref_g, res_id, split_prop, text_to_row, vguid, with_map,
 };
 use super::instance_root::is_root_row;
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_to_kiwi;
-use super::text::text_lines;
+use super::text::lists::list_to_wire;
 use super::utf::{fractional_position, guid_to_kiwi as g2k, vector_to_kiwi};
 use super::variables::extract_alias_guid;
 use super::wire_images::WireImages;
 
 type GMap = BTreeMap<NodeId, WireGuid>;
+/// The target path, the text and the list that overrides state for a text.
+type StatedText<'a> = (&'a str, Option<&'a str>, Option<&'a [LineList]>);
 type Row = (Vec<WireGuid>, BTreeMap<String, K>, Vec<K>);
 
 macro_rules! kmap {
@@ -43,7 +45,7 @@ enum ModeledAssignValue {
 fn text_value(text: &str) -> K {
     kobj!(
         "characters" => K::String(text.to_owned()),
-        "lines" => text_lines(text, ListStyle::None),
+        "lines" => list_to_wire(text, &[]),
     )
 }
 
@@ -192,6 +194,8 @@ pub(super) fn export_component_props_and_overrides(
             rs.len() - 1
         }
     };
+    // Text and list of a row, which share one field.
+    let mut texts: BTreeMap<usize, StatedText<'_>> = BTreeMap::new();
     for ov in &node.instance_overrides {
         if let Some((pfx, key)) = split_prop(&ov.target_path) {
             let ncid = with_map(|m| m.nested(pfx).cloned());
@@ -228,13 +232,21 @@ pub(super) fn export_component_props_and_overrides(
             let fields = layer_to_row_fields(layer, &ov.target_path, schema)?;
             let i = row_i(&mut rows, gs);
             rows[i].1.extend(fields);
+            let text_box = layer.text_box.as_ref();
+            if let Some(list) = text_box.and_then(|text_box| text_box.list.as_deref()) {
+                texts.entry(i).or_insert((&ov.target_path, None, None)).2 = Some(list);
+            }
             continue;
         }
         if gs.is_empty() {
             continue;
         }
         let kv: Option<(&str, K)> = match &ov.value {
-            OV::Text(s) => Some(("textData", kobj!("characters" => K::String(s.clone())))),
+            OV::Text(s) => {
+                let i = row_i(&mut rows, gs);
+                texts.entry(i).or_insert((&ov.target_path, None, None)).1 = Some(s);
+                continue;
+            }
             OV::Visible(v) => Some(("visible", K::Bool(*v))),
             OV::Fills(ps) => Some(("fillPaints", K::Array(enc(ps)?))),
             OV::StrokePaints(ps) => Some(("strokePaints", K::Array(enc(ps)?))),
@@ -251,6 +263,10 @@ pub(super) fn export_component_props_and_overrides(
             let i = row_i(&mut rows, gs);
             rows[i].1.insert(k.into(), v);
         }
+    }
+    for (i, (path, text, list)) in texts {
+        let value = text_to_row(text, list, path)?;
+        rows[i].1.insert("textData".into(), value);
     }
     if !top.is_empty() {
         nc.insert("componentPropAssignments".into(), K::Array(top));

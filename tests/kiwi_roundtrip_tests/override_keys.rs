@@ -6,9 +6,9 @@ use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, AssetStore, EllipseArc, ExpandedInstance, InstanceOverride,
     LayerFontOverride, LayerOverride, LayerPaddingOverride, LayerSizingOverride,
-    LayerSpacingOverride, NodeId, NodeRecord, OccurrenceId, OverrideValue, ParseMode,
-    PreservedFigData, SizingMode, VariableCollection, VariableDef, VariableMode, VariableType,
-    VariableValue,
+    LayerSpacingOverride, LayerTextBoxOverride, LineList, ListStyle, NodeId, NodeRecord,
+    OccurrenceId, OverrideValue, ParseMode, PreservedFigData, SizingMode, VariableCollection,
+    VariableDef, VariableMode, VariableType, VariableValue,
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, KiwiValue, decode_binary_schema, decode_fig_container, decode_message,
@@ -677,6 +677,75 @@ fn layer_rows_import_expand_and_round_trip() {
         expected_layers()
     );
     assert_layer_scene(&edited);
+}
+
+/// `textData` whose lines have the given types and levels.
+fn listed(characters: &str, lines: &[(&str, i32)]) -> (&'static str, KiwiValue) {
+    let lines = lines.iter().map(|(line_type, level)| {
+        kv_obj([
+            ("lineType", KiwiValue::enum_named(*line_type)),
+            ("indentationLevel", KiwiValue::Int(*level)),
+        ])
+    });
+    let data = [
+        ("characters", text(characters)),
+        ("lines", KiwiValue::Array(lines.collect())),
+    ];
+    ("textData", kv_obj(data))
+}
+
+#[test]
+fn the_list_of_an_overridden_text_round_trips_line_by_line() {
+    let bullets = [("UNORDERED_LIST", 1), ("UNORDERED_LIST", 1)];
+    let mixed = [("PLAIN", 0), ("ORDERED_LIST", 2), ("UNORDERED_LIST", 1)];
+    let plain = [("PLAIN", 0), ("PLAIN", 0)];
+    let rows = |lines: (&'static str, KiwiValue)| vec![row(&[(1, 12)], vec![lines])];
+    let bytes = fig(
+        vec![
+            layer_nc(10, 1, "SYMBOL", "m", vec![]),
+            layer_nc(12, 10, "TEXT", "m.label", vec![listed("a\nb", &bullets)]),
+            instance_nc(40, "mixed", 10, rows(listed("c\nd\ne", &mixed))),
+            instance_nc(41, "plain", 10, rows(listed("f\ng", &plain))),
+        ],
+        vec![],
+    );
+    let item = |style, level| LineList { style, level };
+    let expected = |content: &str, list: Vec<LineList>| {
+        let layer = LayerOverride {
+            text_box: Some(LayerTextBoxOverride {
+                list: Some(list),
+                ..LayerTextBoxOverride::default()
+            }),
+            ..LayerOverride::default()
+        };
+        vec![
+            ov("m.label", OverrideValue::Text(content.to_owned())),
+            ov("m.label", OverrideValue::Layer(Box::new(layer))),
+        ]
+    };
+    let mixed = vec![
+        LineList::default(),
+        item(ListStyle::Ordered, 2),
+        item(ListStyle::Unordered, 1),
+    ];
+    let (mut doc, assets) = import(&bytes);
+    let check = |doc: &AkDesignDocument| {
+        let label = node(doc, "m.label").text.as_ref().expect("text");
+        assert_eq!(label.list, [item(ListStyle::Unordered, 1)]);
+        let overrides = |id| node(doc, id).instance_overrides.clone();
+        assert_eq!(overrides("mixed"), expected("c\nd\ne", mixed.clone()));
+        assert_eq!(overrides("plain"), expected("f\ng", vec![]));
+        let shown = shown(doc, "mixed", "m.label").text.expect("text");
+        assert_eq!(
+            (shown.content.as_str(), shown.list),
+            ("c\nd\ne", mixed.clone())
+        );
+    };
+    check(&doc);
+    rename(&mut doc, "mixed", "edited");
+    rename(&mut doc, "plain", "edited too");
+    let (edited, _) = import(&export(&doc, &assets));
+    check(&edited);
 }
 
 #[test]

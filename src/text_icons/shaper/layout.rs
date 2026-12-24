@@ -7,8 +7,8 @@ use cosmic_text::{
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CapabilityDiagnostic, LeadingTrim, ListStyle, ShapedText, TextAlign, TextAlignVertical,
-    TextCut, TextData, TextGrowth, TextMetrics, TextStyle,
+    CapabilityDiagnostic, LeadingTrim, ListCounter, ListStyle, ShapedText, TextAlign,
+    TextAlignVertical, TextCut, TextData, TextGrowth, TextMetrics, TextStyle,
 };
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 
@@ -142,11 +142,10 @@ pub(super) fn shape_lines(
     let mut diagnostics = ShapingDiagnostics::default();
     let mut span_cursor = 0usize;
 
-    // Where the items of a list start: their line, their number and their place in the text.
-    let mut items: Vec<(usize, (usize, usize))> = Vec::new();
-    let item_x = item_offset(text.list_style, default_font_size);
+    // Where the items of a list start: their line, their style, their number and their place in the text.
+    let mut items: Vec<(usize, ListStyle, (usize, usize))> = Vec::new();
+    let mut counter = ListCounter::default();
     let box_width = width_opt;
-    let width_opt = box_width.map(|width| (width - item_x).max(0.0));
 
     'outer: while let Some((para_slice, slice_end)) =
         next_paragraph(content_bytes, &mut para_cursor, &mut para_done)
@@ -156,10 +155,21 @@ pub(super) fn shape_lines(
         } else {
             0.0
         };
+        let list = text.list_of_line(para_idx);
+        let item_x = item_offset(list, default_font_size);
+        let width_opt = box_width.map(|width| (width - item_x).max(0.0));
         let kept_before = kept_lines.len();
-        if para_slice.starts_paragraph && text.list_style != ListStyle::None {
+        if para_slice.starts_paragraph
+            && let Some(number) = counter.next(list)
+        {
             reserve_vec_push(&mut items, &mut kept_tracker)?;
-            items.push((kept_before, (para_idx + 1, para_slice.start)));
+            items.push((kept_before, list.style, (number, para_slice.start)));
+            if list.style == ListStyle::Ordered && list.level > 1 {
+                diagnostics.push(
+                    "ListMarkAssumed",
+                    "the items of an ordered list below its first level are marked 1, 2, 3; which marks Figma takes there is not known".to_owned(),
+                );
+            }
         }
         let raw_para_len = para_slice.end.saturating_sub(para_slice.start);
         let scratch_per_byte = std::mem::size_of::<usize>().saturating_add(3);
@@ -468,10 +478,10 @@ pub(super) fn shape_lines(
         para_idx += usize::from(slice_end == SliceEnd::Paragraph);
     }
 
-    for (at, item) in items {
+    for (at, list, item) in items {
         if let Some(line) = kept_lines.get_mut(at) {
             let style = &text.default_style;
-            place_marker(state, line, text.list_style, style, item, &mut kept_tracker)?;
+            place_marker(state, line, list, style, item, &mut kept_tracker)?;
         }
     }
 
@@ -671,7 +681,7 @@ pub(super) fn effective_line_height(state: &mut ShaperState, style: &TextStyle, 
 mod tests {
     use super::super::CosmicTextShaper;
     use super::TextData;
-    use crate::ir::{LeadingTrim, LineHeight, ListStyle, TextAutoResize};
+    use crate::ir::{LeadingTrim, LineHeight, LineList, ListStyle, TextAutoResize};
     use crate::traits::TextShaper;
 
     fn text_data(content: &str, auto_resize: TextAutoResize, max_lines: Option<u32>) -> TextData {
@@ -688,7 +698,7 @@ mod tests {
         let mut text = text_data("ab\u{2028}cd\nef", TextAutoResize::WidthAndHeight, None);
         text.paragraph_spacing = 10.0;
         text.paragraph_indent = 5.0;
-        text.list_style = ListStyle::Ordered;
+        text.list = vec![LineList::new(ListStyle::Ordered)];
         let shaped = CosmicTextShaper::new().shape_text(&text, None, None);
         let runs = shaped.expect("shaped").runs;
         let lines: Vec<_> = runs.iter().map(|run| run.text.as_str()).collect();

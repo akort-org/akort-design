@@ -11,7 +11,7 @@ use crate::lang::lexer::TokenKind;
 use super::Parser;
 use super::primitives::token_desc;
 
-const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v";
+const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list";
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
@@ -320,7 +320,7 @@ impl<'a> Parser<'a> {
                         .get_or_insert_with(LayerFontOverride::default)
                         .letter_spacing = Some(self.parse_letter_spacing()?);
                 }
-                "auto-resize" | "truncate" | "max-lines" | "align" | "align-v" => {
+                "auto-resize" | "truncate" | "max-lines" | "align" | "align-v" | "list" => {
                     self.parse_layer_text_box(&key, layer.text_box.get_or_insert_default())?;
                 }
                 _ => {
@@ -345,6 +345,11 @@ impl<'a> Parser<'a> {
         match key {
             "truncate" => text_box.truncates = Some(self.expect_bool("truncate")?),
             "max-lines" => text_box.max_lines = Some(self.expect_u32("max-lines")?),
+            "list" => {
+                text_box.list = Some(self.parse_list()?);
+                // The text belongs to the component; its lines are not known here.
+                self.list_entries = 0;
+            }
             "align" => text_box.align = Some(self.parse_text_align()?),
             "align-v" => text_box.align_vertical = Some(self.parse_text_align_vertical()?),
             _ => {

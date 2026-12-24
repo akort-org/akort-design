@@ -3,17 +3,16 @@ use std::fmt::Write as _;
 
 use crate::ir::{
     CodeConnectEntry, CodeConnectLabel, DecorationLength, DecorationStyle, FontSpec, LeadingTrim,
-    LetterSpacing, LineHeight, ListStyle, NodeKind, NodeRecord, NumberSemantic, SharedStyle,
-    SharedStyleKind, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextStyle, VariableCollection, VariableDef, VariableType, VariableValue,
-    normalize_f32,
+    LetterSpacing, LineHeight, NodeKind, NodeRecord, NumberSemantic, SharedStyle, SharedStyleKind,
+    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle,
+    VariableCollection, VariableDef, VariableType, VariableValue, normalize_f32,
 };
 
 use super::attrs::{format_effect_directive, format_fill_directive, inline_solid_paint};
 use super::{
-    escape_str, fmt_f32, fmt_list_style, fmt_text_align, fmt_text_align_vertical,
-    fmt_text_auto_resize, fmt_text_case, fmt_text_decoration, format_color, is_valid_ref_name,
-    push_indent, write_ident_or_string,
+    escape_str, fmt_f32, fmt_list, fmt_text_align, fmt_text_align_vertical, fmt_text_auto_resize,
+    fmt_text_case, fmt_text_decoration, format_color, is_valid_ref_name, push_indent,
+    write_ident_or_string,
 };
 
 fn variable_type_kw(var: &VariableDef) -> &'static str {
@@ -376,8 +375,9 @@ pub(super) fn format_text_attrs<'a>(
     if normalize_f32(text.paragraph_indent) != 0.0 {
         let _ = write!(out, " paragraph-indent={}", fmt_f32(text.paragraph_indent));
     }
-    if text.list_style != ListStyle::None {
-        let _ = write!(out, " list={}", fmt_list_style(text.list_style));
+    if !text.list.is_empty() {
+        let lines = text.content.split('\n').count();
+        let _ = write!(out, " list={}", fmt_list(&text.list, lines));
     }
     if let Some(ml) = text.max_lines {
         let _ = write!(out, " max-lines={ml}");

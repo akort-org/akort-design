@@ -63,6 +63,7 @@ pub fn parse_source_with_limits(
         limits,
         depth: 0,
         node_count: 0,
+        list_entries: 0,
         artboard_count: 0,
         missing_counter: 0,
         reserved_literals,
@@ -95,6 +96,8 @@ pub(super) struct Parser<'a> {
     pub(super) limits: DesignLimits,
     pub(super) depth: usize,
     pub(super) node_count: usize,
+    /// Lines that the `list` of the node being read speaks of.
+    pub(super) list_entries: usize,
     pub(super) artboard_count: usize,
     pub(super) missing_counter: usize,
     pub(super) reserved_literals: BTreeSet<String>,

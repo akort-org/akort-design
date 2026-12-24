@@ -1,9 +1,9 @@
 use crate::error::DesignResult;
 use crate::ir::{
     Align, AutoLayout, DecorationLength, DecorationStyle, GridPlacement, Justify, LayoutMode,
-    LeadingTrim, LetterSpacing, LineHeight, ListStyle, NodeKind, NodeRecord, Padding, SizingMode,
-    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun,
-    TextStyle, set_font_axis, set_opentype_feature,
+    LeadingTrim, LetterSpacing, LineHeight, LineList, ListStyle, NodeKind, NodeRecord, Padding,
+    SizingMode, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration,
+    TextRun, TextStyle, canonical_list, set_font_axis, set_opentype_feature,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -349,6 +349,56 @@ impl<'a> Parser<'a> {
         Ok(true)
     }
 
+    /// One word for every line, or a word and a level for each line in brackets.
+    pub(super) fn parse_list(&mut self) -> DesignResult<Vec<LineList>> {
+        if self.peek().kind != TokenKind::LBracket {
+            return Ok(canonical_list(vec![self.parse_line_list("every line")?]));
+        }
+        self.advance();
+        let mut lines = Vec::new();
+        while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+            let line = format!("line {}", lines.len() + 1);
+            lines.push(self.parse_line_list(&line)?);
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect_token(TokenKind::RBracket, "`]`")?;
+        // The entries beyond the last line are looked for once the whole text is known.
+        self.list_entries = lines.len();
+        Ok(canonical_list(lines))
+    }
+
+    fn parse_line_list(&mut self, line: &str) -> DesignResult<LineList> {
+        let tok = self.peek().clone();
+        let word = self.expect_ident("list style")?;
+        let mut list = LineList::new(match word.as_str() {
+            "none" => ListStyle::None,
+            "ordered" => ListStyle::Ordered,
+            "unordered" => ListStyle::Unordered,
+            _ => {
+                let message = format!("unknown list style `{word}` for {line}");
+                let hint = "expected none, ordered or unordered, with an optional level like `unordered 2`";
+                return Err(self.error_at(&tok, message, Some(hint)));
+            }
+        });
+        if matches!(self.peek().kind, TokenKind::Number(_)) {
+            let tok = self.peek().clone();
+            let level = self.expect_u32("list level")?;
+            let least = u32::from(list.level);
+            list.level = u8::try_from(level)
+                .ok()
+                .filter(|_| level >= least)
+                .ok_or_else(|| {
+                    let message = format!("list level {level} of {line} is out of range");
+                    self.error_at(&tok, message, Some("the outermost items have level 1"))
+                })?;
+        }
+        Ok(list)
+    }
+
     pub(super) fn parse_text_align(&mut self) -> DesignResult<TextAlign> {
         let tok = self.peek().clone();
         let s = self.expect_ident("text align")?;
@@ -423,17 +473,8 @@ impl<'a> Parser<'a> {
                     .paragraph_indent = v;
             }
             "list" => {
-                let tok = self.peek().clone();
-                let s = self.expect_ident("list style")?;
-                let l = match s.as_str() {
-                    "none" => ListStyle::None,
-                    "ordered" => ListStyle::Ordered,
-                    "unordered" => ListStyle::Unordered,
-                    _ => {
-                        return Err(self.error_at(&tok, format!("unknown list style `{s}`"), None));
-                    }
-                };
-                node.text.get_or_insert_with(TextData::default).list_style = l;
+                let list = self.parse_list()?;
+                node.text.get_or_insert_with(TextData::default).list = list;
             }
             "max-lines" => {
                 let v = self.expect_u32("max-lines")?;

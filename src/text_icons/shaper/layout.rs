@@ -15,7 +15,7 @@ use crate::limits::{RequestMemoryBudget, ReservationHandle};
 use super::cut::{ParagraphPieces, left_out};
 use super::font_metrics::line_pitch;
 use super::font_resolve::{
-    ShaperState, ShapingDiagnostics, TransformedParagraph, build_attrs, build_paragraph,
+    ShaperState, ShapingDiagnostics, SliceEnd, TransformedParagraph, build_attrs, build_paragraph,
     flatten_style_runs, font_family_loaded, next_paragraph,
 };
 use super::metrics::{
@@ -130,7 +130,6 @@ pub(super) fn shape_lines(
     let mut kept_lines: Vec<KeptVisualLine<'_>> = Vec::new();
     let mut truncated = last_shown.is_some();
     let mut y_cursor = 0.0_f32;
-    let mut last_kept_para_idx: Option<usize> = None;
 
     let content_bytes = text.content.as_bytes();
     let mut para_cursor = 0usize;
@@ -142,9 +141,15 @@ pub(super) fn shape_lines(
     let mut diagnostics = ShapingDiagnostics::default();
     let mut span_cursor = 0usize;
 
-    'outer: while let Some((para_slice, has_next_para)) =
+    'outer: while let Some((para_slice, slice_end)) =
         next_paragraph(content_bytes, &mut para_cursor, &mut para_done)
     {
+        let paragraph_indent = if para_slice.starts_paragraph {
+            paragraph_indent
+        } else {
+            0.0
+        };
+        let kept_before = kept_lines.len();
         let raw_para_len = para_slice.end.saturating_sub(para_slice.start);
         let scratch_per_byte = std::mem::size_of::<usize>().saturating_add(3);
         let initial_scratch =
@@ -231,7 +236,7 @@ pub(super) fn shape_lines(
                 width_opt,
                 wrap,
                 align,
-                has_break: has_next_para,
+                has_break: slice_end != SliceEnd::Text,
             },
         };
 
@@ -323,7 +328,6 @@ pub(super) fn shape_lines(
                     )?;
                     let tail_y_cursor = kept0.line_top + kept0.line_height;
                     kept_lines.push(kept0);
-                    last_kept_para_idx = Some(para_idx);
 
                     Some((tail_y_cursor, tail_start_opt))
                 } else {
@@ -381,7 +385,6 @@ pub(super) fn shape_lines(
                         &mut kept_tracker,
                     )?;
                     kept_lines.push(kept_tail);
-                    last_kept_para_idx = Some(para_idx);
                 }
             }
         } else {
@@ -441,19 +444,18 @@ pub(super) fn shape_lines(
                     truncated = true;
                 }
                 kept_lines.push(kept);
-                last_kept_para_idx = Some(para_idx);
             }
         }
 
         if let Some(last) = kept_lines.last()
-            && last_kept_para_idx == Some(para_idx)
+            && kept_lines.len() > kept_before
         {
             y_cursor = last.line_top + last.line_height;
-            if has_next_para {
+            if slice_end == SliceEnd::Paragraph {
                 y_cursor += paragraph_spacing;
             }
         }
-        para_idx += 1;
+        para_idx += usize::from(slice_end == SliceEnd::Paragraph);
     }
 
     drop(disjoint_spans);
@@ -651,7 +653,7 @@ pub(super) fn effective_line_height(state: &mut ShaperState, style: &TextStyle, 
 mod tests {
     use super::super::CosmicTextShaper;
     use super::TextData;
-    use crate::ir::{LeadingTrim, LineHeight, TextAutoResize};
+    use crate::ir::{LeadingTrim, LineHeight, ListStyle, TextAutoResize};
     use crate::traits::TextShaper;
 
     fn text_data(content: &str, auto_resize: TextAutoResize, max_lines: Option<u32>) -> TextData {
@@ -661,6 +663,25 @@ mod tests {
             max_lines,
             ..TextData::default()
         }
+    }
+
+    #[test]
+    fn a_line_separator_starts_a_line_and_no_paragraph() {
+        let mut text = text_data("ab\u{2028}cd\nef", TextAutoResize::WidthAndHeight, None);
+        text.paragraph_spacing = 10.0;
+        text.paragraph_indent = 5.0;
+        text.list_style = ListStyle::Ordered;
+        let shaped = CosmicTextShaper::new().shape_text(&text, None, None);
+        let runs = shaped.expect("shaped").runs;
+        let lines: Vec<_> = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(lines, ["1. ab", "cd", "2. ef"]);
+        let pitch = [
+            runs[1].line_y - runs[0].line_y,
+            runs[2].line_y - runs[1].line_y,
+        ];
+        assert!((pitch[1] - pitch[0] - 10.0).abs() < 1e-3, "{pitch:?}");
+        assert_eq!([runs[0].x, runs[1].x, runs[2].x], [5.0, 0.0, 5.0]);
+        assert_eq!(runs[1].glyphs[0].cluster, 5);
     }
 
     #[test]

@@ -435,10 +435,24 @@ fn slugify(input: &str) -> String {
     }
 }
 
+/// A paragraph, or the part of it up to a line separator.
 pub(super) struct ParagraphSlice {
     pub(super) start: usize,
     pub(super) end: usize,
+    /// False behind a line separator, which goes on in the same paragraph.
+    pub(super) starts_paragraph: bool,
 }
+
+/// What ends a [`ParagraphSlice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SliceEnd {
+    Text,
+    /// U+2028, a new line without the spacing, indent and list mark of a new paragraph.
+    Line,
+    Paragraph,
+}
+
+const LINE_SEPARATOR: &[u8] = "\u{2028}".as_bytes();
 
 pub(super) struct TransformedParagraph {
     pub(super) text: String,
@@ -453,33 +467,30 @@ pub(super) fn next_paragraph(
     bytes: &[u8],
     cursor: &mut usize,
     done: &mut bool,
-) -> Option<(ParagraphSlice, bool)> {
+) -> Option<(ParagraphSlice, SliceEnd)> {
     if *done {
         return None;
     }
     let start = *cursor;
-    let mut i = start;
-    while i < bytes.len() {
+    let slice = |end| ParagraphSlice {
+        start,
+        end,
+        starts_paragraph: !bytes[..start].ends_with(LINE_SEPARATOR),
+    };
+    for i in start..bytes.len() {
         if bytes[i] == b'\n' {
-            let end = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
+            let is_crlf = i > start && bytes[i - 1] == b'\r';
             *cursor = i + 1;
-            return Some((ParagraphSlice { start, end }, true));
+            return Some((slice(i - usize::from(is_crlf)), SliceEnd::Paragraph));
         }
-        i += 1;
+        if bytes[i..].starts_with(LINE_SEPARATOR) {
+            *cursor = i + LINE_SEPARATOR.len();
+            return Some((slice(i), SliceEnd::Line));
+        }
     }
     *cursor = bytes.len();
     *done = true;
-    Some((
-        ParagraphSlice {
-            start,
-            end: bytes.len(),
-        },
-        false,
-    ))
+    Some((slice(bytes.len()), SliceEnd::Text))
 }
 
 pub(super) fn flatten_style_runs<'a>(
@@ -619,7 +630,7 @@ pub(super) fn build_paragraph(
         ListStyle::Ordered => Some(format!("{}. ", para_idx + 1)),
         ListStyle::Unordered => Some("• ".to_owned()),
     };
-    if let Some(pfx) = prefix {
+    if let Some(pfx) = prefix.filter(|_| para.starts_paragraph) {
         let pfx_start = out_text.len();
         out_text.push_str(&pfx);
         byte_map.extend(std::iter::repeat_n(para.start, pfx.len()));

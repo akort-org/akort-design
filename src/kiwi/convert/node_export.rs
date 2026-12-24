@@ -14,6 +14,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 mod container_flow;
 mod vector_geometry;
 
+use super::export_presets::write_presets;
 use super::wire_images::{WireImages, names_refused_image};
 use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
 use vector_geometry::export_node_vector_geometry;
@@ -714,6 +715,7 @@ fn export_one_node(
         c.resolve_var_guid,
         c.sha256_to_wire,
     )?;
+    write_presets(&mut nc, node, raw_ref, schema)?;
     if node.strokes.is_empty() {
         for field in ["strokeAlign", "strokeJoin"] {
             if should_omit_default_with_raw(preserved, guid, raw_ref, is_invalidated, field) {

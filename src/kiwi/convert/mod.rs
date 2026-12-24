@@ -6,6 +6,7 @@ mod component_props;
 mod component_props_merge;
 mod derived_text;
 mod effects;
+mod export_presets;
 mod geometry;
 mod import_media;
 mod import_pass;
@@ -111,6 +112,7 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "borderLeftWeight",
     "borderStrokeWeightsIndependent",
     "effects",
+    "exportSettings",
     "mask",
     "maskType",
     "frameMaskDisabled",

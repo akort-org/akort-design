@@ -96,6 +96,7 @@ fn estimate_document_clone_bytes(doc: &AkDesignDocument) -> usize {
         add(n.fills.len() * sz::<Paint>()
             + n.strokes.len() * sz::<Stroke>()
             + n.effects.len() * sz::<Effect>()
+            + n.export_presets.len() * sz::<crate::ir::ExportPreset>()
             + mb(&n.component_props));
         add(n.instance_overrides.len() * sz::<InstanceOverride>()
             + sm(&n.style_refs)

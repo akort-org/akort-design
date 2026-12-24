@@ -195,6 +195,9 @@ fn check_arena_pair(
     if t.effects != c.effects {
         return Err(format!("{loc}: effects differ"));
     }
+    if t.export_presets != c.export_presets {
+        return Err(format!("{loc}: export presets differ"));
+    }
     if t.vector != c.vector
         || t.boolean_op != c.boolean_op
         || t.ellipse_arc != c.ellipse_arc

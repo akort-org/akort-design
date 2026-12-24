@@ -13,6 +13,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{GuidAllocator, push_budgeted_vec};
 pub(super) use super::component_props_merge::export_component_props_and_overrides;
+use super::export_presets;
 use super::import_pass::ImportPurpose;
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_from_kiwi;
@@ -452,6 +453,12 @@ pub(super) fn import_native_instance_overrides(
             }
             continue;
         }
+        if ctx.purpose == ImportPurpose::Editable
+            && arr(ov, export_presets::FIELD).is_some_and(|rows| !rows.is_empty())
+        {
+            let message = export_presets::OVERRIDE_IGNORED_MESSAGE;
+            sink.note(export_presets::OVERRIDE_IGNORED, message);
+        }
         let ids = paths.resolve_path(&scope, &gs, gn);
         let (own, parent) = paths.stack_modes(target);
         let pts: Vec<_> = ids.iter().map(NodeId::as_str).collect();
@@ -816,5 +823,21 @@ mod assigned_value_tests {
         let (out, found) = import(&instance(51), ImportPurpose::RenderOnly);
         assert_eq!(out.len(), 2);
         assert_eq!(codes(&found), [SLOT_MISSING]);
+    }
+
+    #[test]
+    fn presets_for_a_layer_inside_an_instance_are_reported() {
+        let path = obj(vec![("guids", K::Array(vec![guid(50)]))]);
+        let presets = K::Array(vec![obj(vec![("imageType", K::enum_named("PNG"))])]);
+        let row = obj(vec![("guidPath", path), (export_presets::FIELD, presets)]);
+        let symbol = vec![
+            ("symbolID", guid(2)),
+            ("symbolOverrides", K::Array(vec![row])),
+        ];
+        let nc = obj(vec![("guid", guid(1)), ("symbolData", obj(symbol))]);
+        let (_, found) = import(&nc, ImportPurpose::Editable);
+        let codes: Vec<_> = found.entries().keys().cloned().collect();
+        assert_eq!(codes, [export_presets::OVERRIDE_IGNORED]);
+        assert!(import(&nc, ImportPurpose::RenderOnly).1.is_empty());
     }
 }

@@ -2,6 +2,7 @@ pub mod backend;
 pub mod binding;
 pub mod code_connect;
 pub mod diagnostics;
+pub mod export_preset;
 pub mod hash;
 pub mod layer_visual;
 pub mod layout;
@@ -29,6 +30,7 @@ pub use code_connect::*;
 pub use diagnostics::{
     DiagnosticIndex, DiagnosticList, extend_diagnostics_dedup, summarize_diagnostics,
 };
+pub use export_preset::*;
 pub use hash::{CanonicalJsonSerializer, sha256_canonical_json, try_sha256_canonical_json};
 pub use layer_visual::*;
 pub use layout::*;

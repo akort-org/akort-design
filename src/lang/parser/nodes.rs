@@ -296,6 +296,10 @@ impl<'a> Parser<'a> {
                 let eff = self.parse_effect_directive(kw, dtok)?;
                 node.effects.push(eff);
             }
+            "export" => {
+                self.advance();
+                node.export_presets.push(self.parse_export_preset()?);
+            }
             "mask" => {
                 self.advance();
                 node.is_mask = true;

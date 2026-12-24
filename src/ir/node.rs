@@ -542,6 +542,8 @@ pub struct NodeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpainted_stroke_style: Option<Box<UnpaintedStrokeStyle>>,
     pub effects: Vec<Effect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_presets: Vec<crate::ir::ExportPreset>,
     pub auto_layout: Option<AutoLayout>,
     #[serde(default, skip_serializing_if = "ExplicitLayoutFields::is_empty")]
     pub explicit_layout: ExplicitLayoutFields,
@@ -607,6 +609,7 @@ impl Default for NodeRecord {
             stroke_weights: None,
             unpainted_stroke_style: None,
             effects: Vec::new(),
+            export_presets: Vec::new(),
             auto_layout: None,
             explicit_layout: ExplicitLayoutFields::default(),
             layout_sizing_h: SizingMode::Fixed,
@@ -670,9 +673,9 @@ impl NodeRecord {
         if let Some(style) = &mut self.unpainted_stroke_style {
             style.normalize();
         }
-        for effect in &mut self.effects {
-            effect.normalize();
-        }
+        self.effects.iter_mut().for_each(Effect::normalize);
+        let presets = self.export_presets.iter_mut();
+        presets.for_each(crate::ir::ExportPreset::normalize);
         if let Some(al) = &mut self.auto_layout {
             al.normalize();
             if self.kind != NodeKind::Instance || al.mode != crate::ir::LayoutMode::None {

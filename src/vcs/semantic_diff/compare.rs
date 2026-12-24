@@ -314,6 +314,13 @@ fn diff_node_pair(
         &h.stroke_weights,
     );
     push_prop_change(changes, key, "effects", &b.effects, &h.effects);
+    push_prop_change(
+        changes,
+        key,
+        "export_presets",
+        &b.export_presets,
+        &h.export_presets,
+    );
     push_prop_change(changes, key, "auto_layout", &b.auto_layout, &h.auto_layout);
     push_prop_change(
         changes,

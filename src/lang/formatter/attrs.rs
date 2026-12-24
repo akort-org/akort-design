@@ -156,6 +156,9 @@ pub(super) fn format_node_body_directives(
     for effect in &node.effects {
         format_effect_directive(out, effect, child_indent);
     }
+    for preset in &node.export_presets {
+        super::export_presets::format_export_preset(out, preset, child_indent);
+    }
     for (col_name, mode_name) in &node.pinned_modes {
         push_indent(out, child_indent);
         out.push_str("mode ");

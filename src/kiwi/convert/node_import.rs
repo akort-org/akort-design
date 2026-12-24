@@ -20,6 +20,7 @@ use super::blob_table::{
 use super::component_props::{
     component_prop_defs_from_nc, import_component_prop_refs, import_native_instance_overrides,
 };
+use super::export_presets;
 use super::geometry::{
     corner_radii_from_kiwi, decode_commands_blob_with_budget,
     decode_vector_network_blob_into_reservation, decompose_wire_transform,
@@ -767,6 +768,18 @@ pub(super) fn project_node_record_from_nc(
         });
     let slot_name = read_akort_plugin(&plugins, AKORT_SLOT_NAME_KEY).map(str::to_owned);
 
+    let export_presets = export_presets::presets_from_kiwi(nc).unwrap_or_else(|| {
+        if ctx.purpose == ImportPurpose::Editable {
+            let mut diagnostics = ctx.diagnostics.borrow_mut();
+            let (code, message) = (
+                export_presets::UNREADABLE,
+                export_presets::UNREADABLE_MESSAGE,
+            );
+            diagnostics.record(code, message, Some(node_id.as_str()));
+        }
+        Vec::new()
+    });
+
     Ok(NodeRecord {
         id: node_id,
         source_id,
@@ -822,6 +835,7 @@ pub(super) fn project_node_record_from_nc(
         stroke_weights,
         unpainted_stroke_style,
         effects,
+        export_presets,
         auto_layout: layout.auto_layout,
         explicit_layout: crate::ir::ExplicitLayoutFields::default(),
         layout_sizing_h: layout.layout_sizing_h,

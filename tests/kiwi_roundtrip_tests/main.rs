@@ -2,6 +2,7 @@
 
 mod authored_shapes;
 mod common;
+mod export_presets;
 mod figma_export_paint_text;
 mod figma_export_vectors;
 mod geometry_vectors;

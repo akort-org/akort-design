@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use sha2::{Digest as _, Sha256};
-
 use super::device::{BudgetedBuffer, GpuContext};
 use super::images::{GpuImage, GpuImageCache};
 use super::pack::{ByteWriter, PaintUniform, PosVertex};
@@ -117,18 +115,8 @@ impl UploadArenas {
     }
 }
 
-/// Uploaded [`GradientTable`]s of one session by the digest of their stops.
+/// Uploaded [`GradientTable`]s of one session by [`GradientTable::key`].
 pub(super) type GradientTables = HashMap<[u8; 32], UploadSlice>;
-
-fn stops_digest(stops: &[PackedGradientStop]) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    for PackedGradientStop { position, color } in stops {
-        for value in [*position, color.r, color.g, color.b, color.a] {
-            digest.update(value.to_le_bytes());
-        }
-    }
-    digest.finalize().into()
-}
 
 /// Everything a submission used or wrote, kept charged until the GPU retires it.
 #[derive(Debug)]
@@ -216,14 +204,14 @@ impl GpuReplaySession<'_> {
         &mut self,
         stops: &[PackedGradientStop],
     ) -> DesignResult<Option<UploadSlice>> {
-        let key = stops_digest(stops);
+        let colors = || stops.iter().map(|stop| (stop.position, stop.color));
+        let key = GradientTable::key(colors());
         if let Some(table) = self.gradient_tables.get(&key) {
             return Ok(Some(table.clone()));
         }
         let bytes = GradientTable::build_bytes(stops.len());
         let charge = self.with_reclaim(|s| s.budget.try_reserve(bytes))?;
-        let colors = stops.iter().map(|stop| (stop.position, stop.color));
-        let Some(table) = GradientTable::new(colors) else {
+        let Some(table) = GradientTable::new(colors()) else {
             return Ok(None);
         };
         let align = self.default_alignment(UploadKind::Storage);

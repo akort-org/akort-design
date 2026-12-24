@@ -1,22 +1,25 @@
-use std::f32::consts::TAU;
-
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, Color, FilterQuality, GradientStop as SkiaGradientStop,
-    LinearGradient, Paint as SkiaPaint, Path, Pixmap, PixmapPaint, Point, RadialGradient, Shader,
+    BlendMode as SkiaBlendMode, FilterQuality, Paint as SkiaPaint, Path, Pixmap, Shader,
     SpreadMode, Transform,
 };
 
 use super::{
-    FillTarget, color_to_premul_u8, color_to_skia, composite_custom_blend, crop_to_rows,
-    is_custom_blend_mode, map_blend_mode,
+    FillTarget, color_to_skia, composite_custom_blend, crop_to_rows, is_custom_blend_mode,
+    map_blend_mode,
 };
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, CapabilityDiagnostic, ColorRgba, GradientStop, Paint, PaintKind, Transform2D,
+    BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, GradientStop, Paint, PaintKind,
+    Transform2D,
 };
 use crate::raster::exact::PASS_COUNT;
+use crate::raster::exact::gradient::{GradientShape, GradientSpace, GradientTable, dithered_texel};
 use crate::raster::exact::image_levels::{ImageSpace, stored};
-use crate::raster::{alloc_budgeted_mask, alloc_budgeted_pixmap, transform2d_to_skia};
+use crate::raster::exact::noise::NoiseTile;
+use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
+use crate::raster::{
+    alloc_budgeted_mask, alloc_budgeted_pixmap, push_diagnostic_dedup_into, transform2d_to_skia,
+};
 
 pub fn sort_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, ColorRgba)> {
     let mut sorted: Vec<(f32, ColorRgba)> = stops
@@ -80,16 +83,49 @@ pub fn sample_gradient_stops(stops: &[GradientStop], t: f32, opacity: f32) -> Co
     sample_sorted_gradient_stops(&sorted, t, opacity)
 }
 
-fn to_skia_stops(stops: &[GradientStop], opacity: f32) -> Vec<SkiaGradientStop> {
-    let mut pairs: Vec<(f32, Color)> = stops
-        .iter()
-        .map(|s| (s.position.clamp(0.0, 1.0), color_to_skia(s.color, opacity)))
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pairs
-        .into_iter()
-        .map(|(pos, color)| SkiaGradientStop::new(pos, color))
-        .collect()
+/// Whether tiny-skia, and with it both renderers, draws nothing for this place of a gradient.
+pub(crate) fn has_no_gradient_space(
+    shape: GradientShape,
+    stop_count: usize,
+    paint: Transform2D,
+    node_to_canvas: Transform,
+) -> bool {
+    // A single stop is a solid colour, whatever its transform.
+    let inverts = stop_count > 1 && matches!(shape, GradientShape::Linear | GradientShape::Radial);
+    node_to_canvas.invert().is_none() || (inverts && transform2d_to_skia(paint).invert().is_none())
+}
+
+/// What the texels of a gradient need besides its paint.
+#[derive(Clone, Copy)]
+pub(crate) struct GradientSource<'a> {
+    pub(crate) table: &'a GradientTable,
+    /// Canvas texel at the first pixel of the target.
+    pub(crate) origin: [i32; 2],
+    pub(crate) rounding: FigmaRounding,
+}
+
+/// One gradient on the pixels of a target.
+struct PlacedGradient<'a> {
+    source: GradientSource<'a>,
+    space: GradientSpace,
+    opacity: f32,
+    noise: &'static NoiseTile,
+}
+
+impl PlacedGradient<'_> {
+    /// The stored colour at the centre of a pixel.
+    fn texel(&self, [x, y]: [u32; 2]) -> [u8; 4] {
+        let GradientSource {
+            table,
+            origin,
+            rounding,
+        } = self.source;
+        let position = self.space.position([x as f32 + 0.5, y as f32 + 0.5]);
+        // The tile wraps at a power of two, so the cast keeps the phase of negative texels.
+        let texel = |axis: usize, at: u32| origin[axis].wrapping_add_unsigned(at).cast_unsigned();
+        let noise = self.noise.units_at(texel(0, x), texel(1, y));
+        dithered_texel(table.sample(position), self.opacity, noise, rounding)
+    }
 }
 
 pub(super) fn transformed_path_clamped_rect(
@@ -112,62 +148,6 @@ pub(super) fn transformed_path_clamped_rect(
         return None;
     }
     Some((min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32))
-}
-
-pub(crate) fn build_linear_gradient_shader(
-    stops: &[GradientStop],
-    grad_ts: Transform2D,
-    node_w: f32,
-    node_h: f32,
-    opacity: f32,
-) -> Option<Shader<'static>> {
-    let skia_stops = to_skia_stops(stops, opacity);
-    if skia_stops.is_empty() {
-        return None;
-    }
-    if skia_stops.len() == 1 {
-        return Some(Shader::SolidColor(color_to_skia(stops[0].color, opacity)));
-    }
-    let uv_to_grad = transform2d_to_skia(grad_ts);
-    let grad_to_uv = uv_to_grad.invert()?;
-    let box_scale = Transform::from_scale(node_w.max(1e-4), node_h.max(1e-4));
-    let grad_to_node = box_scale.pre_concat(grad_to_uv);
-    LinearGradient::new(
-        Point::from_xy(0.0, 0.5),
-        Point::from_xy(1.0, 0.5),
-        skia_stops,
-        SpreadMode::Pad,
-        grad_to_node,
-    )
-}
-
-pub(crate) fn build_radial_gradient_shader(
-    stops: &[GradientStop],
-    grad_ts: Transform2D,
-    node_w: f32,
-    node_h: f32,
-    opacity: f32,
-) -> Option<Shader<'static>> {
-    let skia_stops = to_skia_stops(stops, opacity);
-    if skia_stops.is_empty() {
-        return None;
-    }
-    if skia_stops.len() == 1 {
-        return Some(Shader::SolidColor(color_to_skia(stops[0].color, opacity)));
-    }
-    let uv_to_grad = transform2d_to_skia(grad_ts);
-    let grad_to_uv = uv_to_grad.invert()?;
-    let box_scale = Transform::from_scale(node_w.max(1e-4), node_h.max(1e-4));
-    let grad_to_node = box_scale.pre_concat(grad_to_uv);
-    RadialGradient::new(
-        Point::from_xy(0.5, 0.5),
-        0.0,
-        Point::from_xy(0.5, 0.5),
-        0.5,
-        skia_stops,
-        SpreadMode::Pad,
-        grad_to_node,
-    )
 }
 
 /// Lengths of the shortest and longest axis of a unit circle under `ts`.
@@ -241,6 +221,21 @@ fn fill_with_placed_image(
     opacity: f32,
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
+    fill_with_texels(target, blend_mode, |out, [left, top], _| {
+        let origin = [left, top].map(u32::cast_signed);
+        sample_passes(out, origin, level, space, opacity);
+        Ok(())
+    })
+}
+
+/// Fills with one colour per canvas pixel, which `paint` writes for a part of the canvas.
+///
+/// `paint` also gets the corner of that part and the path in canvas pixels.
+fn fill_with_texels(
+    target: &mut FillTarget<'_>,
+    blend_mode: BlendMode,
+    paint: impl FnOnce(&mut Pixmap, [u32; 2], &Path) -> DesignResult<()>,
+) -> DesignResult<()> {
     let Some((rx, ry, rw, rh)) = transformed_path_clamped_rect(
         target.path,
         target.transform,
@@ -262,8 +257,7 @@ fn fill_with_placed_image(
         return Ok(());
     };
     let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, rw, bottom - top)?;
-    let origin = [left, top].map(u32::cast_signed);
-    sample_passes(&mut scratch, origin, level, space, opacity);
+    paint(&mut scratch, [left, top], &device_path)?;
     let shader = tiny_skia::Pattern::new(
         scratch.as_ref(),
         SpreadMode::Pad,
@@ -280,6 +274,7 @@ fn fill_with_placed_image(
         node_h: target.node_h,
         clip_mask: target.clip_mask,
         rows: target.rows,
+        gradient: None,
         budget: target.budget,
     };
     fill_path_with_shader(&mut device_target, shader, blend_mode)
@@ -367,89 +362,60 @@ fn fill_path_with_shader(
     Ok(())
 }
 
-fn paint_procedural_gradient(
+/// Reported by both renderers, which then leave the paint out.
+pub(crate) fn unplaced_gradient_diagnostic() -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "UnsupportedPaintDiagnostic".to_owned(),
+        node_id: None,
+        message: "a gradient whose place on the canvas is not finite was not drawn".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Fills with a gradient whose colour is evaluated once per canvas pixel, at its centre.
+fn fill_with_gradient(
     target: &mut FillTarget<'_>,
-    stops: &[GradientStop],
-    grad_ts: Transform2D,
-    is_angular: bool,
+    shape: GradientShape,
+    stop_count: usize,
+    paint: Transform2D,
     opacity: f32,
     blend_mode: BlendMode,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<()> {
-    let Some((rx, ry, rw, rh)) = transformed_path_clamped_rect(
-        target.path,
-        target.transform,
-        target.pixmap.width(),
-        target.pixmap.height(),
-    ) else {
+    if stop_count == 0 || has_no_gradient_space(shape, stop_count, paint, target.transform) {
+        return Ok(());
+    }
+    let source = target.gradient.ok_or_else(|| {
+        DesignError::Internal("a gradient fill came without its colour table".to_owned())
+    })?;
+    let node_to_canvas = transform2d_to_affine(skia_to_transform2d(target.transform));
+    let node_size = [target.node_w, target.node_h];
+    let paint = transform2d_to_affine(paint);
+    let Some(space) = GradientSpace::new(shape, node_to_canvas, node_size, paint) else {
+        push_diagnostic_dedup_into(diagnostics, unplaced_gradient_diagnostic());
         return Ok(());
     };
-    let Some(inv_canvas) = target.transform.invert() else {
-        return Ok(());
+    let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
+    let gradient = PlacedGradient {
+        source,
+        space,
+        opacity,
+        noise,
     };
-    let (mut scratch, _pix_res) = alloc_budgeted_pixmap(target.budget, rw, rh)?;
-    let (mut shape_mask, _mask_res) = alloc_budgeted_mask(target.budget, rw, rh)?;
-    let local_ts = target.transform.post_translate(-(rx as f32), -(ry as f32));
-    shape_mask.fill_path(target.path, target.fill_rule, true, local_ts);
-
-    let sorted_stops = sort_gradient_stops(stops);
-    let inv_w = 1.0 / target.node_w.max(1e-4);
-    let inv_h = 1.0 / target.node_h.max(1e-4);
-    let mask_data = shape_mask.data();
-    let scratch_pixels = scratch.pixels_mut();
-    let rw_usize = rw as usize;
-
-    for ly in 0..rh as usize {
-        let cy = ry as f32 + ly as f32 + 0.5;
-        let row = ly * rw_usize;
-        for lx in 0..rw_usize {
-            let cov = mask_data[row + lx];
-            if cov == 0 {
-                continue;
+    let (budget, fill_rule) = (target.budget, target.fill_rule);
+    fill_with_texels(target, blend_mode, |out, [left, top], path| {
+        let (width, height) = (out.width(), out.height());
+        let (mut covered, _reservation) = alloc_budgeted_mask(budget, width, height)?;
+        let to_part = Transform::from_translate(-(left as f32), -(top as f32));
+        covered.fill_path(path, fill_rule, true, to_part);
+        let texels = out.data_mut().as_chunks_mut::<4>().0.iter_mut();
+        for (index, (texel, cover)) in (0_u32..).zip(texels.zip(covered.data())) {
+            if *cover > 0 {
+                *texel = gradient.texel([left + index % width, top + index / width]);
             }
-            let cx = rx as f32 + lx as f32 + 0.5;
-            let mut pt = Point::from_xy(cx, cy);
-            inv_canvas.map_point(&mut pt);
-            let u = pt.x * inv_w;
-            let v = pt.y * inv_h;
-            let gx = grad_ts.m00 * u + grad_ts.m01 * v + grad_ts.m02;
-            let gy = grad_ts.m10 * u + grad_ts.m11 * v + grad_ts.m12;
-            let param = if is_angular {
-                (gy - 0.5).atan2(gx - 0.5).rem_euclid(TAU) / TAU
-            } else {
-                ((gx - 0.5).abs() + (gy - 0.5).abs()) * 2.0
-            };
-            let cov_f = f32::from(cov) / 255.0;
-            let color = sample_sorted_gradient_stops(&sorted_stops, param, opacity * cov_f);
-            scratch_pixels[row + lx] = color_to_premul_u8(color, 1.0);
         }
-    }
-
-    if is_custom_blend_mode(blend_mode) {
-        composite_custom_blend(
-            target.pixmap,
-            &scratch,
-            rx,
-            ry,
-            1.0,
-            blend_mode,
-            target.clip_mask,
-        );
-    } else {
-        let pp = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: map_blend_mode(blend_mode),
-            quality: FilterQuality::Nearest,
-        };
-        target.pixmap.draw_pixmap(
-            rx,
-            ry,
-            scratch.as_ref(),
-            &pp,
-            Transform::identity(),
-            target.clip_mask,
-        );
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) fn paint_fill(
@@ -463,40 +429,35 @@ pub(crate) fn paint_fill(
         return Ok(());
     }
     let opacity = paint.opacity.clamp(0.0, 1.0);
+    let mut fill_gradient =
+        |target: &mut FillTarget<'_>, shape, stops: &[GradientStop], transform| {
+            let blend_mode = paint.blend_mode;
+            fill_with_gradient(
+                target,
+                shape,
+                stops.len(),
+                transform,
+                opacity,
+                blend_mode,
+                diagnostics,
+            )
+        };
     match &paint.kind {
         PaintKind::Solid { color, .. } => {
             let shader = Shader::SolidColor(color_to_skia(*color, opacity));
             fill_path_with_shader(target, shader, paint.blend_mode)
         }
         PaintKind::GradientLinear { stops, transform } => {
-            if let Some(shader) = build_linear_gradient_shader(
-                stops,
-                *transform,
-                target.node_w,
-                target.node_h,
-                opacity,
-            ) {
-                fill_path_with_shader(target, shader, paint.blend_mode)?;
-            }
-            Ok(())
+            fill_gradient(target, GradientShape::Linear, stops, *transform)
         }
         PaintKind::GradientRadial { stops, transform } => {
-            if let Some(shader) = build_radial_gradient_shader(
-                stops,
-                *transform,
-                target.node_w,
-                target.node_h,
-                opacity,
-            ) {
-                fill_path_with_shader(target, shader, paint.blend_mode)?;
-            }
-            Ok(())
+            fill_gradient(target, GradientShape::Radial, stops, *transform)
         }
         PaintKind::GradientAngular { stops, transform } => {
-            paint_procedural_gradient(target, stops, *transform, true, opacity, paint.blend_mode)
+            fill_gradient(target, GradientShape::Angular, stops, *transform)
         }
         PaintKind::GradientDiamond { stops, transform } => {
-            paint_procedural_gradient(target, stops, *transform, false, opacity, paint.blend_mode)
+            fill_gradient(target, GradientShape::Diamond, stops, *transform)
         }
         PaintKind::Image { .. } => match image {
             Some(image) => fill_with_image(target, image, paint, opacity),

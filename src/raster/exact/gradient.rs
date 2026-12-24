@@ -16,6 +16,8 @@ mod position;
 
 pub use position::{GradientShape, GradientSpace, POSITION_ONE};
 
+use sha2::{Digest as _, Sha256};
+
 use super::FigmaRounding;
 use super::noise::{DITHER_FACTOR, NOISE_ONE};
 use super::store::{store, store_level};
@@ -72,6 +74,17 @@ impl GradientTable {
             })
             .collect();
         Some(Self { entries })
+    }
+
+    /// Names the table of these stops, for a cache.
+    pub fn key(stops: impl IntoIterator<Item = (f32, ColorRgba)>) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for (position, color) in stops {
+            for value in [position, color.r, color.g, color.b, color.a] {
+                digest.update(value.to_le_bytes());
+            }
+        }
+        digest.finalize().into()
     }
 
     /// The table as WGSL `array<vec2<u32>, 1024>`, each entry `(r | g << 16, b | a << 16)`.

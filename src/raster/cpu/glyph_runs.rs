@@ -214,6 +214,8 @@ impl CpuTinySkiaBackend<'_> {
             transform: Transform::identity(),
             node_size: *node_size,
             rows: None,
+            // Runs are solid, see `shows_overlaps`.
+            origin: [0; 2],
         };
         self.dispatch_paint_fill(dl, target, Some(mask), geom, paint, *blend_mode, *opacity)
     }

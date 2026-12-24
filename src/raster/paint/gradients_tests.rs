@@ -51,6 +51,7 @@ fn draw(
         node_h,
         clip_mask: None,
         rows,
+        gradient: None,
         budget: &budget,
     };
     let mut diagnostics = Vec::new();

@@ -95,6 +95,7 @@ fn draw(
         transform: Transform::from_scale(scale as f32, scale as f32),
         node_size: [side, side],
         rows: None,
+        origin: [0; 2],
     };
     let normal = BlendMode::Normal;
     let result = backend.dispatch_paint_fill(&dl, &mut target, None, geom, paint, normal, 1.0);

@@ -23,8 +23,9 @@ use crate::raster::gpu::pack::{
     PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
+use crate::raster::paint::{has_no_gradient_space, unplaced_gradient_diagnostic};
+use crate::raster::push_diagnostic_dedup_into;
 use crate::raster::transforms::transform2d_to_affine;
-use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 /// A paint resolved for one node; each draw adds its viewport, blend mode and mask flag.
 pub(super) struct ReadyPaint {
@@ -144,13 +145,8 @@ pub(super) fn resolve_paint(
             range.start, range.len
         )));
     }
-    // tiny-skia turns a single stop into a solid color before it looks at the transform.
-    let inverts =
-        packed.len() > 1 && matches!(shape, GradientShape::Linear | GradientShape::Radial);
-    if packed.is_empty() || (inverts && transform2d_to_skia(*transform).invert().is_none()) {
-        return Ok(None);
-    }
-    if paint.canvas_ts.to_skia().invert().is_none() {
+    let canvas_ts = paint.canvas_ts.to_skia();
+    if packed.is_empty() || has_no_gradient_space(shape, packed.len(), *transform, canvas_ts) {
         return Ok(None);
     }
     let (node_to_canvas, paint_ts) = (
@@ -158,12 +154,7 @@ pub(super) fn resolve_paint(
         transform2d_to_affine(*transform),
     );
     let Some(gradient) = GradientSpace::new(shape, node_to_canvas, draw.node_size, paint_ts) else {
-        let diagnostic = CapabilityDiagnostic {
-            code: "GpuNonFiniteUniform".to_owned(),
-            node_id: None,
-            message: "a gradient whose place is not finite was not drawn".to_owned(),
-        };
-        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+        push_diagnostic_dedup_into(session.diagnostics, unplaced_gradient_diagnostic());
         return Ok(None);
     };
     paint.gradient = session.gradient_table(packed)?;

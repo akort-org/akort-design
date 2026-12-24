@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tiny_skia::{FillRule, Mask, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, GradientStop, StrokeAlign, Transform2D};
+use crate::ir::{BlendMode, StrokeAlign, Transform2D};
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, ResolvedPaint,
     StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
@@ -14,8 +14,7 @@ use crate::raster::exact::tent::TentKind;
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint::{
-    build_linear_gradient_shader, build_radial_gradient_shader, color_to_skia, dash_path_budgeted,
-    is_custom_blend_mode, map_blend_mode,
+    color_to_skia, dash_path_budgeted, is_custom_blend_mode, map_blend_mode,
 };
 use crate::raster::push_diagnostic_dedup_into;
 
@@ -375,6 +374,7 @@ impl CpuTinySkiaBackend<'_> {
             transform: view.canvas_ts(*transform),
             node_size: *node_size,
             rows: self.surface_rows(view, target.height()),
+            origin: CanvasFrame::new(view, dl.crop_bounds).texel(),
         };
         self.dispatch_paint_fill(dl, target, clip, geom, paint, *blend_mode, *opacity)
     }
@@ -397,7 +397,7 @@ impl CpuTinySkiaBackend<'_> {
         if stroke.svg_hairline_compat
             && is_tiny_skia_hairline(stroke.weight, ts)
             && !is_custom_blend_mode(cmd.blend_mode)
-            && self.try_replay_svg_hairline_stroke(dl, surfaces, base, stroke, cmd, ts)?
+            && self.try_replay_svg_hairline_stroke(surfaces, base, stroke, cmd, ts)?
         {
             return Ok(());
         }
@@ -422,6 +422,7 @@ impl CpuTinySkiaBackend<'_> {
             transform: ts,
             node_size: cmd.node_size,
             rows: self.surface_rows(surfaces.view(), surfaces.size().1),
+            origin: CanvasFrame::new(surfaces.view(), dl.crop_bounds).texel(),
         };
         match expanded.align_clip {
             StrokeAlignClip::None => {
@@ -483,7 +484,6 @@ impl CpuTinySkiaBackend<'_> {
 
     fn try_replay_svg_hairline_stroke(
         &mut self,
-        dl: &DisplayList,
         surfaces: &mut SurfaceStack<'_>,
         base: &PathData,
         stroke: &StrokeSpec,
@@ -494,48 +494,6 @@ impl CpuTinySkiaBackend<'_> {
             ResolvedPaint::Solid(color) => Shader::SolidColor(color_to_skia(*color, cmd.opacity)),
             ResolvedPaint::Constant(color) => {
                 Shader::SolidColor(color_to_skia(straight_color(*color), cmd.opacity))
-            }
-            ResolvedPaint::LinearGradient { stops, transform } => {
-                let ir_stops: Vec<GradientStop> = dl
-                    .stops(*stops)
-                    .iter()
-                    .map(|s| GradientStop {
-                        position: s.position,
-                        color: s.color,
-                        token_ref: None,
-                    })
-                    .collect();
-                let Some(s) = build_linear_gradient_shader(
-                    &ir_stops,
-                    *transform,
-                    cmd.node_size[0],
-                    cmd.node_size[1],
-                    cmd.opacity,
-                ) else {
-                    return Ok(true);
-                };
-                s
-            }
-            ResolvedPaint::RadialGradient { stops, transform } => {
-                let ir_stops: Vec<GradientStop> = dl
-                    .stops(*stops)
-                    .iter()
-                    .map(|s| GradientStop {
-                        position: s.position,
-                        color: s.color,
-                        token_ref: None,
-                    })
-                    .collect();
-                let Some(s) = build_radial_gradient_shader(
-                    &ir_stops,
-                    *transform,
-                    cmd.node_size[0],
-                    cmd.node_size[1],
-                    cmd.opacity,
-                ) else {
-                    return Ok(true);
-                };
-                s
             }
             _ => return Ok(false),
         };
@@ -756,6 +714,7 @@ impl CpuTinySkiaBackend<'_> {
             transform: ts,
             node_size: cmd.node_size,
             rows: self.surface_rows(view, ch),
+            origin: CanvasFrame::new(view, dl.crop_bounds).texel(),
         };
         let owned_mask = match stroke {
             Some((weight, align)) => {

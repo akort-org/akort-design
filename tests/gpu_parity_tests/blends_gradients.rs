@@ -10,7 +10,15 @@ use akort_design::ir::{
     BlendMode, ColorRgba, GradientStop, ImageFilters, ImageScaleMode, NodeKind, NodeRecord, Paint,
     PaintKind, RgbaImage, Transform2D,
 };
+use akort_design::raster::exact::gradient::{
+    GradientShape, GradientSpace, GradientTable, dithered_texel,
+};
+use akort_design::raster::exact::noise::NoiseTile;
+use akort_design::raster::exact::{
+    FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS, blend_passes, over, pass_store,
+};
 use akort_design::raster::{RasterOutput, RenderBackend, encode_rgba_png_deterministic};
+use kurbo::Affine;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -389,6 +397,7 @@ fn blends_match_the_cpu_where_antialiased_edges_cross() {
 
 struct Gradient {
     name: &'static str,
+    shape: GradientShape,
     paint: fn(Vec<GradientStop>, Transform2D) -> PaintKind,
     /// `t` of a point relative to the gradient's centre.
     parameter: fn(f64, f64) -> f64,
@@ -401,6 +410,7 @@ struct Gradient {
 const GRADIENTS: [Gradient; 4] = [
     Gradient {
         name: "linear",
+        shape: GradientShape::Linear,
         paint: |stops, transform| PaintKind::GradientLinear { stops, transform },
         parameter: |x, _| x + 0.5,
         wraps: false,
@@ -408,6 +418,7 @@ const GRADIENTS: [Gradient; 4] = [
     },
     Gradient {
         name: "radial",
+        shape: GradientShape::Radial,
         paint: |stops, transform| PaintKind::GradientRadial { stops, transform },
         parameter: |x, y| 2.0 * x.hypot(y),
         wraps: false,
@@ -416,6 +427,7 @@ const GRADIENTS: [Gradient; 4] = [
     // `atan2` is inexact on GPUs, so the ramp must be gentle.
     Gradient {
         name: "angular",
+        shape: GradientShape::Angular,
         paint: |stops, transform| PaintKind::GradientAngular { stops, transform },
         parameter: |x, y| (y.atan2(x) / TAU).rem_euclid(1.0),
         wraps: true,
@@ -423,6 +435,7 @@ const GRADIENTS: [Gradient; 4] = [
     },
     Gradient {
         name: "diamond",
+        shape: GradientShape::Diamond,
         paint: |stops, transform| PaintKind::GradientDiamond { stops, transform },
         parameter: |x, y| 2.0 * (x.abs() + y.abs()),
         wraps: false,
@@ -443,13 +456,21 @@ const TURNED: Transform2D = Transform2D {
     m12: -0.375,
 };
 
-/// Smallest distance in `t` from a 2x sample centre to the jump at 0.5 or at the seam.
+/// Smallest distance in `t` from a sample of the GPU to the jump at 0.5 or at the seam.
 fn jump_clearance(gradient: &Gradient, ts: Transform2D) -> f64 {
     let [columns, rows] = [GRADIENT_BOX[2], GRADIENT_BOX[3]].map(|side| 2 * side as u32);
+    let texels = (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y)));
+    let samples = texels.flat_map(|(x, y)| {
+        SAMPLE_OFFSETS_SIXTEENTHS.map(|offset| {
+            let [dx, dy] = offset.map(|v| f64::from(v) / 16.0);
+            [
+                (f64::from(x) + dx) / f64::from(columns),
+                (f64::from(y) + dy) / f64::from(rows),
+            ]
+        })
+    });
     let mut clearance = f64::INFINITY;
-    for (x, y) in (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y))) {
-        let u = (f64::from(x) + 0.5) / f64::from(columns);
-        let v = (f64::from(y) + 0.5) / f64::from(rows);
+    for [u, v] in samples {
         let row = |a: f32, b: f32, c: f32| f64::from(a) * u + f64::from(b) * v + f64::from(c);
         let (gx, gy) = (row(ts.m00, ts.m01, ts.m02), row(ts.m10, ts.m11, ts.m12));
         let t = (gradient.parameter)(gx - 0.5, gy - 0.5);
@@ -459,6 +480,57 @@ fn jump_clearance(gradient: &Gradient, ts: Transform2D) -> f64 {
         }
     }
     clearance
+}
+
+/// [`fill_scene`] by the rule of `raster::exact` with one pass for each place in a texel, in 1/16.
+fn reference(
+    shape: GradientShape,
+    stops: &[GradientStop],
+    paint: Transform2D,
+    opacity: f32,
+    offsets: &[[u8; 2]],
+) -> RgbaImage {
+    let [left, top, width, height] = GRADIENT_BOX;
+    let columns = [
+        paint.m00, paint.m10, paint.m01, paint.m11, paint.m02, paint.m12,
+    ];
+    let node = Affine::scale(2.0) * Affine::translate((f64::from(left), f64::from(top)));
+    let paint = Affine::new(columns.map(f64::from));
+    let space = GradientSpace::new(shape, node, [width, height], paint).unwrap();
+    let table = GradientTable::new(stops.iter().map(|stop| (stop.position, stop.color))).unwrap();
+    let (noise, rounding) = (NoiseTile::get().unwrap(), FigmaRounding::DEFAULT);
+    let texel = |[x, y]: [u32; 2], [dx, dy]: [u8; 2]| {
+        let inside = (2 * left as u32..2 * (left + width) as u32).contains(&x)
+            && (2 * top as u32..2 * (top + height) as u32).contains(&y);
+        if !inside {
+            return [255; 4];
+        }
+        let point = [(x, dx), (y, dy)].map(|(at, offset)| at as f32 + f32::from(offset) / 16.0);
+        let color = table.sample(space.position(point));
+        let source = dithered_texel(color, opacity, noise.units_at(x, y), rounding);
+        over(source, [255; 4])
+    };
+    let pixel = |[px, py]: [u32; 2]| -> [u8; 4] {
+        let passes = offsets.iter().map(|&offset| {
+            let quad = [[0, 0], [1, 0], [0, 1], [1, 1]];
+            let quad = quad.map(|[x, y]| texel([2 * px + x, 2 * py + y], offset));
+            from_fn(|c| pass_store(quad.map(|bytes: [u8; 4]| bytes[c]), rounding))
+        });
+        let passes: Vec<[u8; 4]> = passes.collect();
+        match passes[..] {
+            [only] => only,
+            [a, b, c, d] => from_fn(|i| blend_passes([a[i], b[i], c[i], d[i]])),
+            _ => panic!("one pass or four, not {}", passes.len()),
+        }
+    };
+    let [columns, rows] = [2.0 * left + width, 2.0 * top + height].map(|side| side as u32);
+    let pixels = (0..rows).flat_map(|y| (0..columns).map(move |x| [x, y]));
+    RgbaImage {
+        width: columns,
+        height: rows,
+        pixels: pixels.flat_map(pixel).collect(),
+        ..RgbaImage::default()
+    }
 }
 
 fn stop(position: f32, [r, g, b, a]: [f32; 4]) -> GradientStop {
@@ -495,9 +567,10 @@ fn fill_scene(xywh: [f32; 4], kind: PaintKind, opacity: f32) -> Scene {
     Scene::board(w + 2.0 * x, h + 2.0 * y, vec![target])
 }
 
+/// The GPU takes four samples of a texel and the CPU its centre, so steep ramps differ between them.
 #[test]
-fn gradients_match_the_cpu() {
-    if !require_gpu_or_skip("gradients_match_the_cpu") {
+fn gradients_match_the_rule_where_each_backend_samples_it() {
+    if !require_gpu_or_skip("gradients_match_the_rule_where_each_backend_samples_it") {
         return;
     }
     let translucent = [
@@ -514,13 +587,8 @@ fn gradients_match_the_cpu() {
     for gradient in &GRADIENTS {
         let kind = gradient.name;
         for (placed, transform) in [("identity", Transform2D::identity()), ("turned", TURNED)] {
-            // WGSL allows `atan2` 4096 ulp, which is below 1.6e-4 turns.
-            let clearance = jump_clearance(gradient, transform);
-            let clear = clearance > 2e-4;
-            assert!(
-                clear,
-                "{placed} {kind}: a centre is {clearance} from a jump"
-            );
+            // WGSL allows `atan2` 4096 ulp, below 1.6e-4 turns, so an angle this close to a jump may cross it.
+            let may_jump = gradient.wraps && jump_clearance(gradient, transform) <= 2e-4;
             for (listed, stops) in [
                 ("two translucent stops", translucent.to_vec()),
                 ("three stops at 0.5", hard.to_vec()),
@@ -530,7 +598,16 @@ fn gradients_match_the_cpu() {
                     let paint = (gradient.paint)(stops.clone(), transform);
                     let name = format!("{placed} {kind} with {listed} at opacity {opacity}");
                     let scene = fill_scene(GRADIENT_BOX, paint, opacity);
-                    assert_parity(&name, &scene, ALIGNED);
+                    for (backend, offsets) in [
+                        (RenderBackend::Gpu, &SAMPLE_OFFSETS_SIXTEENTHS[..]),
+                        (RenderBackend::Cpu, &[[8, 8]]),
+                    ] {
+                        let want = reference(gradient.shape, &stops, transform, opacity, offsets);
+                        let diff = pixel_diff(&scene.render(backend).image, &want);
+                        let crossed = u64::from(may_jump && backend == RenderBackend::Gpu) * 4;
+                        let is_exact = diff.max_delta <= 1 || diff.changed_px <= crossed;
+                        assert!(is_exact, "{backend}: {name}: {diff}");
+                    }
                 }
             }
         }

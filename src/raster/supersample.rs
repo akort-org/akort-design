@@ -194,6 +194,7 @@ impl<'a> Rasterizer<'a> {
         );
 
         let mut cpu_backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
+        cpu_backend.rounding = opts.rounding;
         let mut replay_diagnostics: Vec<CapabilityDiagnostic> = Vec::new();
         let mut fallback_diag: Option<CapabilityDiagnostic> = None;
         let mut use_1x = false;
@@ -260,6 +261,7 @@ impl<'a> Rasterizer<'a> {
                         replay_diagnostics.clear();
                         // A fresh backend releases the failed pass's decoded images and stroke cache.
                         cpu_backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
+                        cpu_backend.rounding = opts.rounding;
                         fallback_diag = Some(supersample_fallback_diag(
                             "SupersampleBudgetFallback",
                             format!(

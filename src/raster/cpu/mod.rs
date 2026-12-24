@@ -19,9 +19,10 @@ use std::sync::Arc;
 use tiny_skia::{FillRule, Mask, Path, Pixmap, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{CapabilityDiagnostic, Transform2D, extend_diagnostics_dedup};
+use crate::ir::{CapabilityDiagnostic, FigmaRounding, Transform2D, extend_diagnostics_dedup};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BooleanId, DisplayList, StrokeAlignClip};
+use crate::raster::exact::gradient::GradientTable;
 use crate::raster::transform2d_to_skia;
 use crate::traits::AssetLookup;
 
@@ -88,6 +89,8 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     assets: &'a dyn AssetLookup,
     budget: RequestMemoryBudget,
     eff_scale: f32,
+    pub(super) rounding: FigmaRounding,
+    gradient_tables: HashMap<[u8; 32], (Arc<GradientTable>, MemoryReservation)>,
     visible_rows: Option<VisibleRows>,
     decoded_images: BTreeMap<ImageVariant, images::DecodedAsset>,
     decoded_image_lru: VecDeque<ImageVariant>,
@@ -105,6 +108,8 @@ impl<'a> CpuTinySkiaBackend<'a> {
             assets,
             budget,
             eff_scale: 1.0,
+            rounding: FigmaRounding::DEFAULT,
+            gradient_tables: HashMap::new(),
             visible_rows: None,
             decoded_images: BTreeMap::new(),
             decoded_image_lru: VecDeque::new(),

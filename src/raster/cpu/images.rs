@@ -4,6 +4,7 @@ mod source;
 pub(crate) use source::{ImagePaint, ImageVariant, PlacedImage};
 
 use std::io::{self, Cursor, Read};
+use std::sync::Arc;
 
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
 use tiny_skia::{
@@ -26,6 +27,7 @@ use crate::raster::display_list::record_icons::icon_usvg_options;
 use crate::raster::display_list::{
     DisplayList, InlineImage, ResolvedPaint, StopRange, straight_color,
 };
+use crate::raster::exact::gradient::GradientTable;
 use crate::raster::exact::image_levels::ImageLevels;
 use crate::raster::paint::PaintImage;
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
@@ -42,6 +44,9 @@ const CPU_IMAGE_CACHE_CAP_BYTES: usize = 64 * 1024 * 1024;
 /// Bytes of a PNG up to and including the interlace method in its IHDR.
 const PNG_HEADER_LEN: usize = 29;
 
+/// Two MiB of tables.
+const MAX_GRADIENT_TABLES: usize = 256;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PaintGeometry<'p> {
     pub(super) path: &'p Path,
@@ -49,6 +54,8 @@ pub(super) struct PaintGeometry<'p> {
     pub(super) transform: Transform,
     pub(super) node_size: [f32; 2],
     pub(super) rows: Option<(u32, u32)>,
+    /// Canvas texel at the first pixel of the target, where gradients take their dither from.
+    pub(super) origin: [i32; 2],
 }
 
 pub(crate) type DecodedImage = (Pixmap, MemoryReservation);
@@ -410,9 +417,10 @@ impl CpuTinySkiaBackend<'_> {
         }
         let canvas_pixels = (target.width() as usize).saturating_mul(target.height() as usize);
         let paint_scratch = match &ir_paint.kind {
-            PaintKind::GradientAngular { .. } | PaintKind::GradientDiamond { .. } => {
-                canvas_pixels.saturating_mul(5)
-            }
+            PaintKind::GradientLinear { .. }
+            | PaintKind::GradientRadial { .. }
+            | PaintKind::GradientAngular { .. }
+            | PaintKind::GradientDiamond { .. } => canvas_pixels.saturating_mul(5),
             _ if placed.is_some() => canvas_pixels.saturating_mul(4),
             _ => 0,
         };
@@ -420,6 +428,7 @@ impl CpuTinySkiaBackend<'_> {
         let variant = placed.as_ref().map(|placed| &placed.variant);
         self.make_room(paint_scratch.saturating_add(blend_scratch), variant);
 
+        let table = self.gradient_table(&ir_paint.kind)?;
         let image = placed.as_ref().and_then(|PlacedImage { variant, space }| {
             let decoded = self.decoded_images.get(variant)?;
             Some(PaintImage::Placed(&decoded.pixmap, space))
@@ -438,6 +447,11 @@ impl CpuTinySkiaBackend<'_> {
             node_h: geom.node_size[1],
             clip_mask: clip,
             rows: geom.rows,
+            gradient: table.as_deref().map(|table| paint::GradientSource {
+                table,
+                origin: geom.origin,
+                rounding: self.rounding,
+            }),
             budget: &self.budget,
         };
         paint::paint_fill(
@@ -447,6 +461,33 @@ impl CpuTinySkiaBackend<'_> {
             image,
             &mut self.diagnostics,
         )
+    }
+
+    /// The colour table of a gradient, kept for later bands and draws.
+    fn gradient_table(&mut self, kind: &PaintKind) -> DesignResult<Option<Arc<GradientTable>>> {
+        let (PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. }) = kind
+        else {
+            return Ok(None);
+        };
+        let colors = || stops.iter().map(|stop| (stop.position, stop.color));
+        let key = GradientTable::key(colors());
+        if let Some((table, _)) = self.gradient_tables.get(&key) {
+            return Ok(Some(Arc::clone(table)));
+        }
+        if self.gradient_tables.len() >= MAX_GRADIENT_TABLES {
+            self.gradient_tables.clear();
+        }
+        let mut charge = self.try_reserve_evicting(GradientTable::build_bytes(stops.len()))?;
+        let Some(table) = GradientTable::new(colors()).map(Arc::new) else {
+            return Ok(None);
+        };
+        charge.resize(GradientTable::STORAGE_BYTES)?;
+        self.gradient_tables
+            .insert(key, (Arc::clone(&table), charge));
+        Ok(Some(table))
     }
 
     pub(super) fn draw_svg_icon(
@@ -538,6 +579,7 @@ impl CpuTinySkiaBackend<'_> {
             node_h,
             clip_mask: clip,
             rows: None,
+            gradient: None,
             budget: &self.budget,
         };
         paint::paint_fill(

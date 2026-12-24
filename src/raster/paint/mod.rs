@@ -13,7 +13,7 @@ pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
 pub(crate) use filters::{FilterKey, filter_texels};
 pub use filters::{composite_custom_blend, dilate_or_erode_alpha};
 pub(crate) use gradients::{
-    PaintImage, build_linear_gradient_shader, build_radial_gradient_shader, paint_fill,
+    GradientSource, PaintImage, has_no_gradient_space, paint_fill, unplaced_gradient_diagnostic,
 };
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
 pub(crate) use row_crop::crop_to_rows;
@@ -89,6 +89,8 @@ pub(crate) struct FillTarget<'a> {
     pub(crate) clip_mask: Option<&'a Mask>,
     /// The only target rows that must be exact; `None` means every row.
     pub(crate) rows: Option<(u32, u32)>,
+    /// Required by gradients alone.
+    pub(crate) gradient: Option<GradientSource<'a>>,
     pub(crate) budget: &'a RequestMemoryBudget,
 }
 

@@ -49,6 +49,12 @@ impl CanvasFrame {
         }
     }
 
+    /// Canvas texel at the first pixel of the surface.
+    pub(in crate::raster::cpu) fn texel(self) -> [i32; 2] {
+        self.origin
+            .map(|at| at.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
+    }
+
     fn scale(self, view: ReplayView, eff_scale: f32) -> CanvasScale {
         CanvasScale {
             viewport: view.viewport_ts,

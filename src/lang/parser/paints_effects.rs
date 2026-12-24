@@ -199,6 +199,7 @@ impl<'a> Parser<'a> {
                     image_transform: None,
                     scaling_factor: 1.0,
                     filters: None,
+                    rotation: 0.0,
                 };
             }
             TokenKind::Ident(s) if s == "video" => {
@@ -390,6 +391,13 @@ impl<'a> Parser<'a> {
                         None,
                     ));
                 }
+            }
+            "rotation" => {
+                let PaintKind::Image { rotation, .. } = &mut paint.kind else {
+                    let message = "`rotation` is only valid on image paints";
+                    return Err(self.error_at(key_tok, message, None));
+                };
+                *rotation = self.expect_f32("image rotation")?;
             }
             "filters" => {
                 if let PaintKind::Image { filters, .. } = &mut paint.kind {

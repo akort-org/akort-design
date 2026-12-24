@@ -82,6 +82,7 @@ fn budget_rejects_oversized_image_asset_before_decode() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     });
     doc.nodes.insert(node.id.clone(), node);
@@ -119,6 +120,7 @@ fn budget_rejects_oversized_image_asset_before_decode() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     });
     bad_doc.nodes.insert(bad_node.id.clone(), bad_node);
@@ -542,6 +544,7 @@ fn f44_progressive_jpeg_decode_reserves_codec_scratch() {
                 image_transform: None,
                 scaling_factor: 1.0,
                 filters: None,
+                rotation: 0.0,
             },
         });
         doc.nodes.insert(node.id.clone(), node);

@@ -63,6 +63,7 @@ fn svg_export_renders_images_angular_diamond_and_booleans() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     });
 
@@ -380,6 +381,7 @@ fn f60_svg_export_parity_and_explicit_capability_diagnostics() {
             }),
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     });
 

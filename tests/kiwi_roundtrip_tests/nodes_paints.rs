@@ -246,6 +246,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                         highlights: 0.1,
                         shadows: -0.2,
                     }),
+                    rotation: 0.0,
                 },
             }],
             ..Default::default()

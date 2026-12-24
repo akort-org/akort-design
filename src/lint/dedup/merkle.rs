@@ -249,6 +249,7 @@ pub(super) fn feed_paint_structure(h: &mut Sha256, paint: &Paint, parameterize_s
             image_transform,
             scaling_factor,
             filters,
+            rotation,
         } => {
             feed_str(h, "Image");
             feed_bool(h, paint.visible);
@@ -264,6 +265,9 @@ pub(super) fn feed_paint_structure(h: &mut Sha256, paint: &Paint, parameterize_s
             }
             feed_f32(h, *scaling_factor);
             feed_opt_filters(h, filters.as_ref());
+            if *rotation != 0.0 {
+                feed_f32(h, *rotation);
+            }
         }
         PaintKind::Pattern { raw } => {
             feed_str(h, "Pattern");

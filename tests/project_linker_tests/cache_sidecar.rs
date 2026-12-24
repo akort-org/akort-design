@@ -241,6 +241,7 @@ fn transitive_cache_key_invalidation_and_determinism() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
         ..Default::default()
     }];

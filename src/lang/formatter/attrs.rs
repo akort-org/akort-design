@@ -275,6 +275,7 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
             image_transform,
             scaling_factor,
             filters,
+            rotation,
         } => {
             let _ = write!(out, "image \"{}\"", escape_str(asset_hash));
             if *scale_mode != ImageScaleMode::Fill {
@@ -282,6 +283,9 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
             }
             if normalize_f32(*scaling_factor) != 1.0 {
                 let _ = write!(out, " scaling-factor={}", fmt_f32(*scaling_factor));
+            }
+            if normalize_f32(*rotation) != 0.0 {
+                let _ = write!(out, " rotation={}", fmt_f32(*rotation));
             }
             if let Some(t) = image_transform {
                 let _ = write!(

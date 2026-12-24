@@ -389,8 +389,10 @@ fn check_paint(paint: &Paint, ctx: &str) -> DesignResult<()> {
             image_transform,
             scaling_factor,
             filters,
+            rotation,
             ..
         } => {
+            check_finite(*rotation, ctx)?;
             if let Some(t) = image_transform {
                 check_transform(t, ctx)?;
             }

@@ -185,6 +185,11 @@ pub struct PatternPaint {
     pub has_transform: bool,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PaintKind {
     Solid {
@@ -213,6 +218,9 @@ pub enum PaintKind {
         image_transform: Option<Transform2D>,
         scaling_factor: f32,
         filters: Option<ImageFilters>,
+        /// In degrees, as Figma turns an image inside its box, in steps of 90.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        rotation: f32,
     },
     Pattern {
         raw: UnknownPaintRaw,
@@ -253,8 +261,10 @@ impl PaintKind {
                 image_transform,
                 scaling_factor,
                 filters,
+                rotation,
                 ..
             } => {
+                *rotation = normalize_f32(*rotation);
                 if let Some(t) = image_transform {
                     t.normalize();
                 }

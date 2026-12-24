@@ -651,6 +651,7 @@ fn image_scene(fill: ImageFill) -> Scene {
         image_transform: fill.image_transform,
         scaling_factor: fill.scaling_factor,
         filters: fill.filters,
+        rotation: 0.0,
     };
     let mut scene = fill_scene(IMAGE_BOX, paint, 1.0);
     scene.assets.0.insert(hash, png);

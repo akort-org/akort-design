@@ -322,12 +322,14 @@ pub(super) fn paint_from_kiwi(
                     .and_then(KiwiValue::as_f32)
                     .unwrap_or(0.0),
             });
+            let rotation = p.field("rotation").and_then(KiwiValue::as_f32);
             PaintKind::Image {
                 asset_hash,
                 scale_mode,
                 image_transform,
                 scaling_factor,
                 filters,
+                rotation: rotation.filter(|v| v.is_finite()).unwrap_or(0.0),
             }
         }
         "VIDEO" => {
@@ -461,6 +463,7 @@ pub(super) fn paint_to_kiwi(
             image_transform,
             scaling_factor,
             filters,
+            rotation,
         } => {
             map.insert("type".to_owned(), KiwiValue::enum_named("IMAGE"));
             // The schema of an older file may lack some of them.
@@ -470,7 +473,7 @@ pub(super) fn paint_to_kiwi(
                     map.insert(field.to_owned(), value);
                 }
             }
-            map.insert("rotation".to_owned(), KiwiValue::Float(0.0));
+            map.insert("rotation".to_owned(), KiwiValue::Float(*rotation));
             let mode_str = match scale_mode {
                 ImageScaleMode::Fill => "FILL",
                 ImageScaleMode::Fit => "FIT",
@@ -767,6 +770,7 @@ pub(super) fn export_node_fills_strokes_effects(
                 image_transform: None,
                 scaling_factor: 1.0,
                 filters: None,
+                rotation: 0.0,
             },
         });
     }

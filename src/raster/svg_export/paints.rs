@@ -9,6 +9,7 @@ use crate::ir::{
     PaintKind, Transform2D,
 };
 use crate::layout::compose_transform2d;
+use crate::raster::paint::undrawn::paint_approximation;
 use crate::raster::paint::{
     close_angular_stops, sample_sorted_gradient_stops, sort_gradient_stops,
 };
@@ -498,6 +499,12 @@ impl<'a> SvgExportContext<'a> {
         Ok(())
     }
 
+    pub(super) fn report_approximation(&mut self, paint: &Paint, node_id: &str) {
+        if let Some(missing) = paint_approximation(paint, node_id) {
+            self.extend_diagnostics_dedup(&[missing], None);
+        }
+    }
+
     pub(super) fn emit_single_fill(
         &mut self,
         node: &NodeRecord,
@@ -510,6 +517,7 @@ impl<'a> SvgExportContext<'a> {
         if !fill.visible || fill.opacity <= 0.0 {
             return Ok(());
         }
+        self.report_approximation(fill, node.id.as_str());
         let opacity = fill.opacity.clamp(0.0, 1.0);
         match &fill.kind {
             PaintKind::GradientAngular { stops, transform } => self.emit_angular_gradient(
@@ -544,6 +552,7 @@ impl<'a> SvgExportContext<'a> {
                 image_transform,
                 scaling_factor,
                 filters,
+                ..
             } => self.emit_image_fill(
                 node,
                 w,

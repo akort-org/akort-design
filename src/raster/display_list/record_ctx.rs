@@ -16,6 +16,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::raster::geometry::{
     DecodedGlyphBlob, build_node_path_checked, build_vector_path_checked, decode_glyph_blob_path,
 };
+use crate::raster::paint::undrawn::paint_approximation;
 use crate::raster::transforms::{derive_local_origin_2d, transform2d_to_skia};
 use crate::traits::{IconResolver, TextShaper};
 
@@ -561,6 +562,9 @@ impl<'a> RecordContext<'a> {
         if !paint.visible || paint.opacity.is_nan() || paint.opacity <= 0.0 {
             return Ok(None);
         }
+        if let Some(missing) = paint_approximation(paint, node_id) {
+            self.push_diagnostic_dedup(missing)?;
+        }
         let opacity = paint.opacity.clamp(0.0, 1.0);
         let resolved_paint = match &paint.kind {
             PaintKind::Solid { color, .. } => ResolvedPaint::Solid(*color),
@@ -604,6 +608,7 @@ impl<'a> RecordContext<'a> {
                 image_transform,
                 scaling_factor,
                 filters,
+                ..
             } => ResolvedPaint::Image {
                 asset_hash: asset_hash.clone(),
                 node_id: node_id.to_owned(),
@@ -856,6 +861,7 @@ mod tests {
                 image_transform: Some(Transform2D::identity()),
                 scaling_factor: 2.0,
                 filters: Some(ImageFilters::default()),
+                rotation: 0.0,
             },
             0.8,
             BlendMode::Screen,

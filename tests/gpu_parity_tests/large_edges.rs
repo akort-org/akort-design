@@ -181,6 +181,7 @@ fn image_board(image: &RgbaImage, board: [f32; 2], scale: f32) -> Scene {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
         ..Paint::default()
     }];

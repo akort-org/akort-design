@@ -205,6 +205,7 @@ fn image_scale_mode_fit_keeps_letterbox_bars_transparent() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     });
     doc.nodes.insert(node.id.clone(), node);

@@ -12,6 +12,7 @@ mod internal_components;
 mod limits_budgets;
 mod missing_masters;
 mod named_resources;
+mod newer_looks;
 mod nodes_paints;
 mod override_keys;
 mod plugin_data;

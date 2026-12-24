@@ -425,6 +425,7 @@ pub(super) fn canonicalize_node_for_raw_match(
                 image_transform: None,
                 scaling_factor: 1.0,
                 filters: None,
+                rotation: 0.0,
             },
         });
     }

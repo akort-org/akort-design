@@ -116,6 +116,7 @@ fn f48_svg_export_budget_and_image_deduplication_and_boolean_budget() {
                 image_transform: None,
                 scaling_factor: 1.0,
                 filters: None,
+                rotation: 0.0,
             },
         });
         root_children.push(rect.id.clone());
@@ -319,6 +320,7 @@ fn f61_multi_image_stack_decodes_on_demand_without_pinning_over_16mib() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     });
     node.fills.push(Paint {
@@ -331,6 +333,7 @@ fn f61_multi_image_stack_decodes_on_demand_without_pinning_over_16mib() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     });
     doc.nodes.insert(node.id.clone(), node);

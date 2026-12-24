@@ -5,6 +5,7 @@ mod filters;
 mod gradients;
 mod row_crop;
 mod strokes;
+pub(crate) mod undrawn;
 
 use tiny_skia::{
     BlendMode as SkiaBlendMode, Color, ColorU8, FillRule, Mask, Path, PathSegment, Pixmap, Point,

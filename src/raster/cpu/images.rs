@@ -568,6 +568,7 @@ impl CpuTinySkiaBackend<'_> {
                 image_transform: None,
                 scaling_factor: 1.0,
                 filters: None,
+                rotation: 0.0,
             },
         };
         let mut fill_target = paint::FillTarget {
@@ -774,6 +775,7 @@ fn resolved_paint_kind(dl: &DisplayList, paint: &ResolvedPaint) -> DesignResult<
             image_transform: *image_transform,
             scaling_factor: *scaling_factor,
             filters: *filters,
+            rotation: 0.0,
         },
     })
 }

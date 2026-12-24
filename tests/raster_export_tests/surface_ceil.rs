@@ -149,6 +149,7 @@ fn export_image_board(assets: &dyn AssetLookup) -> DesignResult<String> {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     }];
     export_svg_with_assets(

@@ -244,6 +244,7 @@ fn malformed_asset_references_reported_before_missing_and_orphans() {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
         ..Paint::default()
     });
@@ -257,6 +258,7 @@ fn malformed_asset_references_reported_before_missing_and_orphans() {
                 image_transform: None,
                 scaling_factor: 1.0,
                 filters: None,
+                rotation: 0.0,
             },
             ..Paint::default()
         },
@@ -277,6 +279,7 @@ fn malformed_asset_references_reported_before_missing_and_orphans() {
                 image_transform: None,
                 scaling_factor: 1.0,
                 filters: None,
+                rotation: 0.0,
             },
             ..Paint::default()
         }]),
@@ -313,6 +316,7 @@ fn malformed_asset_references_reported_before_missing_and_orphans() {
                     image_transform: None,
                     scaling_factor: 1.0,
                     filters: None,
+                    rotation: 0.0,
                 },
                 ..Paint::default()
             }],

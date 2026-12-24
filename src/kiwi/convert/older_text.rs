@@ -1,6 +1,6 @@
 //! What the text of an older import could not say yet, taken from the stored node instead of read as removed.
 
-use crate::ir::NodeRecord;
+use crate::ir::{NodeRecord, Paint, PaintKind};
 
 /// `node` with what its text had no words for when it was written; `None` if that is nothing.
 ///
@@ -19,5 +19,34 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
             own.outline.clone_from(&stored.outline);
         }
     }
+    for (own, stored) in paints(&mut own).zip(paints(&mut stored.clone())) {
+        complete_paint(own, stored, level);
+    }
     (own != *node).then_some(own)
+}
+
+fn paints(node: &mut NodeRecord) -> impl Iterator<Item = &mut Paint> {
+    let strokes = node.strokes.iter_mut().map(|stroke| &mut stroke.paint);
+    node.fills.iter_mut().chain(strokes)
+}
+
+/// A paint of the same place in the list, if it still is the same one.
+fn complete_paint(own: &mut Paint, stored: &Paint, level: u32) {
+    match (&mut own.kind, &stored.kind) {
+        (
+            PaintKind::Image {
+                asset_hash,
+                rotation,
+                ..
+            },
+            PaintKind::Image {
+                asset_hash: stored_hash,
+                rotation: stored_rotation,
+                ..
+            },
+        ) if level < 2 && *rotation == 0.0 && asset_hash == stored_hash => {
+            *rotation = *stored_rotation;
+        }
+        _ => {}
+    }
 }

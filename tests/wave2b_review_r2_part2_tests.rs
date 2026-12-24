@@ -149,6 +149,7 @@ fn compile_image_fig(seed: u64, id: &str) -> Vec<u8> {
             image_transform: None,
             scaling_factor: 1.0,
             filters: None,
+            rotation: 0.0,
         },
     }];
     let mut assets = AssetStore::new();

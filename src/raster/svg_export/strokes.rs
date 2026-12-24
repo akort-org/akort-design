@@ -130,6 +130,7 @@ impl<'a> SvgExportContext<'a> {
         if !paint.visible || paint.opacity <= 0.0 {
             return Ok(());
         }
+        self.report_approximation(paint, node.id.as_str());
         let opacity = paint.opacity.clamp(0.0, 1.0);
         let (rx, ry, rw, rh) = rect;
         match &paint.kind {
@@ -165,6 +166,7 @@ impl<'a> SvgExportContext<'a> {
                 image_transform,
                 scaling_factor,
                 filters,
+                ..
             } => self.emit_image_fill(
                 node,
                 paint_w,

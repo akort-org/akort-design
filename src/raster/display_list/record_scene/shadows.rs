@@ -491,7 +491,7 @@ pub(super) fn mark_layered(
         PaintCmd::FillPath { paint, .. } => matches!(paint, ResolvedPaint::Image { .. }),
         PaintCmd::PushClip { path, .. } => {
             let outline = ctx.builder.path(*path);
-            !outline.is_some_and(|outline| is_rect(outline))
+            !outline.is_some_and(is_rect)
         }
         _ => false,
     };

@@ -209,11 +209,11 @@ fn vectors_ellipses_and_booleans_do_not() {
         path_commands: vec!["M0 0L40 0L40 30L0 30Z".to_owned()],
         ..VectorData::default()
     });
-    assert_raster(vec![vector], SPREAD);
+    assert_raster(vec![vector], 0.0);
     assert_raster(vec![shadowed(NodeKind::Ellipse, &[])], SPREAD);
     let mut boolean = shadowed(NodeKind::BooleanOperation, &["a"]);
     boolean.boolean_op = Some(BooleanOp::Union);
-    assert_raster(vec![boolean, child([0.0, 0.0, 40.0, 30.0])], SPREAD);
+    assert_raster(vec![boolean, child([0.0, 0.0, 40.0, 30.0])], 0.0);
 
     let mut text = shadowed(NodeKind::Text, &[]);
     text.text = Some(TextData::default());
@@ -712,6 +712,6 @@ fn a_drop_shadow_that_the_lattice_draws_exactly_is_not_reported() {
     assert_eq!(reported(NodeKind::Vector, 4.0, 0.0), 0);
     assert_eq!(reported(NodeKind::Ellipse, 4.0, SPREAD), 0);
     assert_eq!(reported(NodeKind::Vector, 3.9, 0.0), 1);
-    // Coverage that grows by a square is no outline that could be sampled.
-    assert_eq!(reported(NodeKind::Vector, 4.0, SPREAD), 1);
+    // Figma draws no spread of a vector.
+    assert_eq!(reported(NodeKind::Vector, 4.0, SPREAD), 0);
 }

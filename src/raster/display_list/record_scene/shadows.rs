@@ -103,14 +103,17 @@ pub(super) fn has_visible_fill(node: &NodeRecord) -> bool {
     node.fills.iter().any(is_visible_paint)
 }
 
-/// Only a filled frame that clips spreads its shadow; layout bounds keep the full spread all the same.
+/// Only rectangles, ellipses and filled frames that clip spread their shadow; layout bounds keep the full spread all the same.
+///
+/// Figma stores a spread on other shapes too, but draws the same pixels as without one.
 pub(crate) fn painted_spread(node: &NodeRecord, spread: f32) -> f32 {
-    let is_cast_by_content = is_container(node) && !has_visible_fill(node);
-    if is_unclipped_frame(node) || is_cast_by_content {
-        0.0
-    } else {
-        spread
-    }
+    let is_spread = match node.kind {
+        NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Image | NodeKind::Ellipse => {
+            true
+        }
+        _ => is_frame(node) && node.clips_content && has_visible_fill(node),
+    };
+    if is_spread { spread } else { 0.0 }
 }
 
 /// Is the node a rounded rectangle or an ellipse, whose spread keeps it round?

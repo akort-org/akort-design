@@ -23,7 +23,7 @@ use super::import_pass::ImportPurpose;
 use super::utf::{
     extract_plugin_and_shared_data, guid_from_kiwi, matrix_from_kiwi, sha256_hex, vector_from_kiwi,
 };
-use super::{INVALIDATED_STALE_UNMODELED_FIELDS, MODELED_NODE_CHANGE_FIELDS};
+use super::{INVALIDATED_STALE_UNMODELED_FIELDS, MODELED_NODE_CHANGE_FIELDS, TEXT_STYLE_FIELDS};
 
 fn codec(msg: impl Into<String>) -> DesignError {
     DesignError::Codec(msg.into())
@@ -463,8 +463,12 @@ pub(super) fn apply_raw_unmodeled_fields(
     let Some(raw_obj) = raw_nc.and_then(KiwiValue::as_object) else {
         return Ok(());
     };
+    let has_font = nc_obj.contains_key("fontName");
     for (field_name, val) in raw_obj {
-        if MODELED_NODE_CHANGE_FIELDS.contains(&field_name.as_str())
+        let field = field_name.as_str();
+        let is_modeled = MODELED_NODE_CHANGE_FIELDS.contains(&field)
+            && (has_font || !TEXT_STYLE_FIELDS.contains(&field));
+        if is_modeled
             || nc_obj.contains_key(field_name)
             || (invalidated && INVALIDATED_STALE_UNMODELED_FIELDS.contains(&field_name.as_str()))
         {

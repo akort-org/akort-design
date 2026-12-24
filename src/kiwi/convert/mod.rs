@@ -228,6 +228,30 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "internalOnly",
 ];
 
+/// Modeled for what has a font. Other nodes may carry them too, like the outlined texts of material3, and keep them raw.
+const TEXT_STYLE_FIELDS: &[&str] = &[
+    "fontVariations",
+    "textDecorationStyle",
+    "textDecorationThickness",
+    "textUnderlineOffset",
+    "textDecorationFillPaints",
+    "textDecorationSkipInk",
+    "leadingTrim",
+    "fontVariantCommonLigatures",
+    "fontVariantContextualLigatures",
+    "fontVariantDiscretionaryLigatures",
+    "fontVariantHistoricalLigatures",
+    "fontVariantOrdinal",
+    "fontVariantSlashedZero",
+    "fontVariantNumericFigure",
+    "fontVariantNumericSpacing",
+    "fontVariantNumericFraction",
+    "fontVariantCaps",
+    "fontVariantPosition",
+    "toggledOnOTFeatures",
+    "toggledOffOTFeatures",
+];
+
 const INVALIDATED_STALE_UNMODELED_FIELDS: &[&str] = &[
     "derivedTextData",
     "derivedSymbolData",

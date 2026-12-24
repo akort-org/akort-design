@@ -4,7 +4,7 @@ use akort_design::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use akort_design::raster::display_list::{
     BooleanExpr, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
 };
-use akort_design::raster::exact::{blend, fade_seeded, over, store};
+use akort_design::raster::exact::{blend, fade_seeded, masked, over, store};
 use tiny_skia::PathBuilder;
 
 use super::harness::{Canvas, Gpu, MODES, View, fill, list, unit};
@@ -171,9 +171,8 @@ fn shown(nodes: &[Node], below: [u8; 4], at: [u32; 2]) -> [u8; 4] {
         }
         Node::Fill(..) | Node::Clip(..) | Node::VectorMask(..) => below,
         Node::AlphaMask(source, inner) => {
-            let mask = u32::from(shown(source, [0; 4], at)[3]);
-            let masked = |byte| ((u32::from(byte) * mask + 255) >> 8) as u8;
-            over(shown(inner, [0; 4], at).map(masked), below)
+            let [_, _, _, mask] = shown(source, [0; 4], at);
+            over(masked(shown(inner, [0; 4], at), mask), below)
         }
         Node::Group(opacity, inner) => fade_seeded(shown(inner, below, at), below, store(*opacity)),
         Node::Layer(opacity, mode, inner) => {

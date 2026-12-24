@@ -38,6 +38,11 @@ pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
     })
 }
 
+/// A premultiplied layer under a mask value: S1 of the exact product.
+pub fn masked(layer: [u8; 4], mask: u8) -> [u8; 4] {
+    layer.map(|channel| store_level(u32::from(channel) * u32::from(mask) * STORE_LEVELS / 65_025))
+}
+
 /// S6: a premultiplied layer faded over its backdrop by a stored opacity.
 pub fn fade(layer: [u8; 4], destination: [u8; 4], opacity: u8) -> [u8; 4] {
     let opacity = u32::from(opacity);

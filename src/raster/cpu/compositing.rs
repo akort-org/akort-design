@@ -10,6 +10,7 @@ use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList};
 use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::exact::masked;
 use crate::raster::masks::{intersect_mask_in_place, mask_nonzero_bounds};
 use crate::raster::paint;
 use crate::raster::surface::lerp_premul_pixel;
@@ -663,7 +664,10 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Err(unbalanced("PopMaskGroup"));
         };
-        group.apply_mask(&mask);
+        let pixels = group.data_mut().as_chunks_mut::<4>().0;
+        for (pixel, &mask) in pixels.iter_mut().zip(mask.data()) {
+            *pixel = masked(*pixel, mask);
+        }
         let pp = PixmapPaint {
             opacity: 1.0,
             blend_mode: SkiaBlendMode::SourceOver,

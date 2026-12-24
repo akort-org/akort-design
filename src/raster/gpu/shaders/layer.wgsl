@@ -123,7 +123,12 @@ fn fs_layer_mask(
     return target_color(vec4<u32>(mask_byte(layer_bytes(texel_at(pos), s))));
 }
 
-// (c * m + 255) >> 8 is tiny-skia's DestinationIn; S2 follows.
+// `exact::masked`: S1 of the exact product.
+fn masked(layer: vec4<u32>, mask: u32) -> vec4<u32> {
+    let level = layer * mask * 4096u / vec4<u32>(65025u);
+    return (level * 255u + vec4<u32>(2047u)) >> vec4<u32>(12u);
+}
+
 @fragment
 fn fs_layer_masked(
     @builtin(position) pos: vec4<f32>,
@@ -131,6 +136,5 @@ fn fs_layer_masked(
 ) -> @location(0) vec4<f32> {
     let at = texel_at(pos);
     let mask = to_bytes(textureLoad(extra, at - u.corner, s)).r;
-    let source = (layer_bytes(at, s) * mask + vec4<u32>(255u)) >> vec4<u32>(8u);
-    return target_color(over(source, bytes_below(at, s)));
+    return target_color(over(masked(layer_bytes(at, s), mask), bytes_below(at, s)));
 }

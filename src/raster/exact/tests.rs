@@ -137,6 +137,30 @@ fn over_matches_the_rational_rule_for_every_destination_and_alpha() {
 }
 
 #[test]
+fn masked_stores_the_product_of_every_pair_of_bytes() {
+    for mask in 0..=255_u8 {
+        for channel in 0..=255_u8 {
+            let [out, ..] = masked([channel; 4], mask);
+            let product = f64::from(channel) * f64::from(mask) / 65_025.0;
+            assert_eq!(out, store(product as f32), "{channel} under {mask}");
+        }
+        assert_eq!(masked([mask; 4], 255), [mask; 4]);
+        assert_eq!(masked([mask; 4], 0), [0; 4]);
+    }
+}
+
+#[test]
+fn a_masked_colour_never_brightens_the_same_colour_below() {
+    let mut darker = 0;
+    for mask in 0..=255 {
+        let [out, ..] = over(masked([244, 244, 244, 255], mask), [244, 244, 244, 255]);
+        assert!((243..=244).contains(&out), "{out} under {mask}");
+        darker += u32::from(out == 243);
+    }
+    assert_eq!(darker, 10);
+}
+
+#[test]
 fn fade_matches_the_rational_rule() {
     const BYTES: [u8; 17] = [
         0, 1, 2, 3, 31, 64, 77, 85, 126, 127, 128, 129, 191, 200, 253, 254, 255,

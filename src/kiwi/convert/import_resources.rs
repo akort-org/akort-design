@@ -670,7 +670,7 @@ impl ImportResources {
 #[cfg(test)]
 mod tests {
     use crate::fixtures::KIWI_SCHEMA_BIN;
-    use crate::ir::{ColorRgba, NodeKind, is_unfilled_stored_text};
+    use crate::ir::{ColorRgba, NodeKind, TextPaintSource, text_paint_source};
     use crate::kiwi::convert::utf::{color_to_kiwi, guid_to_kiwi};
     use crate::kiwi::convert::variables::make_variable_alias_data;
     use crate::kiwi::convert::{FigImportSource, import_fig, import_fig_for_render};
@@ -783,7 +783,7 @@ mod tests {
         assert_eq!(label.kind, NodeKind::Text);
         let style_ref = label.style_refs.get("text").map(String::as_str);
         assert_eq!(style_ref, Some("Body"));
-        assert!(is_unfilled_stored_text(&doc, label));
+        assert_eq!(text_paint_source(&doc, label), TextPaintSource::NoFill);
     }
 
     #[test]

@@ -46,6 +46,11 @@ impl<'a> Parser<'a> {
                     let sref = sref.clone();
                     self.advance();
                     node.style_refs.insert("fill".to_owned(), sref);
+                } else if matches!(node.kind, NodeKind::Text | NodeKind::TextPath)
+                    && matches!(&self.peek().kind, TokenKind::Ident(s) if s == "none")
+                {
+                    self.advance();
+                    node.text.get_or_insert_with(TextData::default).no_fill = true;
                 } else {
                     let paint = self.parse_inline_fill_value()?;
                     bind_solid_token(node, &paint, "fill");

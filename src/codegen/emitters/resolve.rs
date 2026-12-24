@@ -281,6 +281,7 @@ pub(super) fn resolve_text_color(
         }
         TextPaintSource::StyleRef(_)
         | TextPaintSource::Color(_)
+        | TextPaintSource::NoFill
         | TextPaintSource::DefaultBlack => {
             // Occurrence snapshots may carry a style the document no longer lists.
             if let Some((slot, style)) = resolve_style_text_style(occ_id, node, doc, resolved) {

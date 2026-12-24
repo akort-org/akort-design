@@ -120,6 +120,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                 paragraph_indent: 4.0,
                 list_style: ListStyle::Unordered,
                 max_lines: Some(3),
+                no_fill: false,
             }),
             ..Default::default()
         },

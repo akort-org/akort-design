@@ -18,7 +18,7 @@ use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
     remap_raw_paint_image_hash, solid_wire_alpha, text_color_paint, text_default_paints,
 };
-use super::utf::{color_to_kiwi, utf8_offset_to_utf16};
+use super::utf::{color_to_kiwi, guid_from_kiwi, is_unset_guid, utf8_offset_to_utf16};
 use super::variables::make_variable_alias_data;
 
 mod decoration;
@@ -371,7 +371,19 @@ pub(super) fn text_data_from_nc_with_styles(
             .unwrap_or(0.0),
         list_style,
         max_lines,
+        no_fill: states_no_fill(nc),
     }
+}
+
+/// Whether a text has neither paints nor a style that gives it some.
+fn states_no_fill(nc: &KiwiValue) -> bool {
+    let paints = nc.field("fillPaints").and_then(KiwiValue::as_array);
+    let style = nc
+        .field("styleIdForFill")
+        .and_then(|style| style.field("guid"));
+    let style = style.or_else(|| nc.field("inheritFillStyleID"));
+    paints.is_none_or(<[KiwiValue]>::is_empty)
+        && style.and_then(guid_from_kiwi).is_none_or(is_unset_guid)
 }
 
 pub(super) fn font_name_to_kiwi(font: &FontSpec) -> KiwiValue {

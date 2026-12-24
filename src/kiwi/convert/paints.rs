@@ -8,7 +8,7 @@ use crate::ir::{
     ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, PatternAlignment, PatternPaint,
     PatternTileType, PreservedFigData, PropertyValue, StrokeCap, TextPaintSource, ThemeOverlay,
     Transform2D, UnknownPaintRaw, VariableType, VariableValue, WireGuid, effective_binding,
-    text_paint_source,
+    has_visible_stroke, text_paint_source,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, decode_message_exact, encode_message, kiwi_to_property,
@@ -730,7 +730,10 @@ pub(super) fn text_default_paints(
                 })?;
             (text_style.color, text_style.color_token.as_deref())
         }
-        TextPaintSource::DefaultBlack => (None, None),
+        TextPaintSource::NoFill => (None, None),
+        TextPaintSource::DefaultBlack if has_visible_stroke(node) => (None, None),
+        // Figma draws a text without a paint as nothing.
+        TextPaintSource::DefaultBlack => (Some(ColorRgba::default()), None),
     };
     Ok(text_color_paint(doc, Some(node), color, token)?
         .into_iter()

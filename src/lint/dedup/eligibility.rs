@@ -66,6 +66,7 @@ fn check_text_override(
                 || (t.paragraph_indent - c.paragraph_indent).abs() > 1e-4
                 || t.list_style != c.list_style
                 || t.max_lines != c.max_lines
+                || t.no_fill != c.no_fill
             {
                 return Err("text layout/formatting differs".to_owned());
             }

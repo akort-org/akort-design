@@ -30,6 +30,8 @@ pub enum TextPaintSource<'a> {
     },
     /// A shared text style supplies the colour; holds the stored ref (doc-aware helper only).
     StyleRef(&'a str),
+    /// `fill=none` and no other paint.
+    NoFill,
     DefaultBlack,
 }
 
@@ -45,8 +47,18 @@ pub fn node_text_paint_source(node: &NodeRecord) -> TextPaintSource<'_> {
         (Some(color), Some(token)) => TextPaintSource::ColorWithToken { color, token },
         (None, Some(token)) => TextPaintSource::ColorToken(token),
         (Some(color), None) => TextPaintSource::Color(color),
+        (None, None) if node.text.as_ref().is_some_and(|text| text.no_fill) => {
+            TextPaintSource::NoFill
+        }
         (None, None) => TextPaintSource::DefaultBlack,
     }
+}
+
+/// Whether an outline shows; such a text is hollow and not black if it states no paint.
+pub(crate) fn has_visible_stroke(node: &NodeRecord) -> bool {
+    let shows = |paint: &Paint| paint.visible && paint.opacity > 0.0;
+    let mut strokes = node.strokes.iter();
+    strokes.any(|stroke| shows(&stroke.paint) && stroke.weight > 0.0)
 }
 
 /// Paint source of a raw node; an unresolved style ref falls through because `variables::resolve` already rejects it.
@@ -64,18 +76,6 @@ pub fn text_paint_source<'a>(
         }
         _ => own,
     }
-}
-
-/// Whether Figma states no paint at all for this text, which it draws as nothing; authored text is black instead.
-///
-/// An unresolved fill style still counts as a stated paint.
-pub(crate) fn is_unfilled_stored_text(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
-    matches!(node.kind, NodeKind::Text | NodeKind::TextPath)
-        && node.is_complete_wire_record(doc)
-        && !FILL_STYLE_SLOTS
-            .iter()
-            .any(|slot| node.style_refs.contains_key(*slot))
-        && text_paint_source(doc, node) == TextPaintSource::DefaultBlack
 }
 
 /// Rejects a text node whose explicit `fill=` and `color=` disagree; only the first paint counts, as in `.fig` import.
@@ -386,12 +386,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::ir::wire_render_only::RetainedMessageBuilder;
-    use crate::ir::{
-        NodeId, PreservedFigData, SourceId, TextData, Transform2D, VariableCollection, VariableDef,
-        WireGuid,
-    };
-    use crate::limits::RequestMemoryBudget;
+    use crate::ir::{NodeId, TextData, Transform2D, VariableCollection, VariableDef};
 
     const RED: ColorRgba = rgba(1.0, 0.0, 0.0, 1.0);
     const BLUE: ColorRgba = rgba(0.0, 0.0, 1.0, 1.0);
@@ -548,46 +543,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stored_text_that_states_no_paint_is_unfilled() {
-        let message = RetainedMessageBuilder::new(&RequestMemoryBudget::default())
-            .and_then(RetainedMessageBuilder::finish)
-            .expect("message")
-            .message;
-        let mut preserved = PreservedFigData::default();
-        preserved.wire_store.render_only = Some(message);
-        let authored = doc_with(vec![("brand-paint", paint_style(vec![solid(BLUE)]))]);
-        let stored = AkDesignDocument {
-            preserved: Some(preserved.into()),
-            ..authored.clone()
+    fn no_fill_gives_way_to_every_stated_paint() {
+        let unfilled = |mut node: NodeRecord| {
+            node.text.get_or_insert_default().no_fill = true;
+            node
         };
-        let text = |color, token, fills| NodeRecord {
-            wire_guid: Some(WireGuid::new(1, 2)),
-            ..text_node(color, token, fills)
-        };
-        let bare = text(None, None, Vec::new());
-        assert!(is_unfilled_stored_text(&stored, &bare));
-        assert!(!is_unfilled_stored_text(&authored, &bare));
-
-        let exported = NodeRecord {
-            source_id: Some(SourceId::new("label").expect("source id")),
-            ..bare.clone()
-        };
-        let rectangle = NodeRecord {
-            kind: NodeKind::Rectangle,
-            ..bare.clone()
-        };
+        let bare = unfilled(text_node(None, None, Vec::new()));
+        assert_eq!(node_text_paint_source(&bare), TextPaintSource::NoFill);
         for painted in [
-            exported,
-            rectangle,
-            text_node(None, None, Vec::new()),
-            text(Some(RED), None, Vec::new()),
-            text(None, Some("brand"), Vec::new()),
-            text(None, None, vec![solid(RED)]),
-            with_binding(bare.clone(), "fill", "brand"),
-            with_style(bare.clone(), "text", "brand-paint"),
-            with_style(bare, "fill", "missing"),
+            text_node(Some(RED), None, Vec::new()),
+            text_node(None, Some("brand"), Vec::new()),
+            text_node(None, None, vec![solid(RED)]),
+            with_binding(bare, "fill", "brand"),
         ] {
-            assert!(!is_unfilled_stored_text(&stored, &painted), "{painted:?}");
+            let painted = unfilled(painted);
+            assert_ne!(node_text_paint_source(&painted), TextPaintSource::NoFill);
         }
     }
 

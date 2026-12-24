@@ -489,6 +489,7 @@ impl<'a> PaintedText<'a> {
             TextPaintSource::FillToken(token) | TextPaintSource::ColorToken(token) => {
                 Some(self.color_with_token(None, Some(token)).unwrap_or_default())
             }
+            TextPaintSource::NoFill => None,
             TextPaintSource::StyleRef(_) | TextPaintSource::DefaultBlack => {
                 Some(ColorRgba::default())
             }

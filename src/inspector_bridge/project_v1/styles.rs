@@ -343,7 +343,7 @@ impl<'a> Projector<'a> {
                     .and_then(|style| style.text_style.as_ref())?;
                 self.project_text_color(style.color, style.color_token.as_deref(), id)
             }
-            TextPaintSource::DefaultBlack => None,
+            TextPaintSource::NoFill | TextPaintSource::DefaultBlack => None,
         }
     }
 

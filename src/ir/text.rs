@@ -329,6 +329,9 @@ pub struct TextData {
     pub paragraph_indent: f32,
     pub list_style: ListStyle,
     pub max_lines: Option<u32>,
+    /// `fill=none`; without it a text that states no paint is black.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_fill: bool,
 }
 
 impl TextData {

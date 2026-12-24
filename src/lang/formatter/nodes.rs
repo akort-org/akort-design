@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::ir::{NodeKind, NodeRecord, PaintKind, SlotFill, normalize_f32};
+use crate::ir::{
+    NodeKind, NodeRecord, PaintKind, SlotFill, TextPaintSource, node_text_paint_source,
+    normalize_f32,
+};
 
 use super::attrs::{format_node_body_directives, format_node_geometry_attrs, inline_solid_paint};
 use super::module::{FormatCtx, format_radius_attrs, format_vector_attrs};
@@ -201,6 +204,10 @@ fn format_node_once<'a>(
         {
             emitted_bindings.insert("fill");
         }
+    }
+
+    if node_text_paint_source(node) == TextPaintSource::NoFill {
+        out.push_str(" fill=none");
     }
 
     format_radius_attrs(out, node, &mut emitted_bindings);

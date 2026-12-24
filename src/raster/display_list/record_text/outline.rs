@@ -6,11 +6,11 @@ use tiny_skia::{Path, PathBuilder, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    NodeId, NodeRecord, OccurrenceId, TextPaintSource, Transform2D, node_text_paint_source,
+    NodeId, NodeRecord, OccurrenceId, TextPaintSource, Transform2D, has_visible_stroke,
+    node_text_paint_source,
 };
 
 use super::super::record_ctx::RecordContext;
-use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::emit_single_stroke;
 use super::super::{PathFillRule, PathId};
 use super::glyphs::glyph_path_data;
@@ -39,19 +39,14 @@ impl TextOutline {
     }
 }
 
-fn shows_strokes(node: &NodeRecord) -> bool {
-    let mut strokes = node.strokes.iter();
-    strokes.any(|stroke| is_visible_paint(&stroke.paint) && stroke.weight > 0.0)
-}
-
 /// `None` when no stroke of the text shows.
 pub(super) fn stroked_outline(node: &NodeRecord) -> Option<TextOutline> {
-    shows_strokes(node).then(TextOutline::default)
+    has_visible_stroke(node).then(TextOutline::default)
 }
 
 /// A text that states a stroke and no fill is hollow; without either it is black.
 pub(super) fn is_only_stroked(node: &NodeRecord) -> bool {
-    shows_strokes(node) && node_text_paint_source(node) == TextPaintSource::DefaultBlack
+    has_visible_stroke(node) && node_text_paint_source(node) == TextPaintSource::DefaultBlack
 }
 
 /// The strokes lie over the fills and run along the whole text, so an outside one stays out of all letters.

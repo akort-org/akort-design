@@ -375,3 +375,33 @@ fn a_run_says_which_look_of_the_text_it_leaves_out() {
     assert_eq!(rows[1]["textDecorationStyle"], json!("DOTTED"));
     assert_eq!(rows[1]["textUnderlineOffset"], auto);
 }
+
+/// Figma draws a text without a paint as nothing, so the black that such a text has here is stated.
+#[test]
+fn a_text_without_a_fill_is_black_and_one_that_says_none_stays_without() {
+    let stroke = "stroke #ff0000 weight=2 align=center";
+    for (attrs, body, is_black) in [
+        ("", "", true),
+        ("fill=none", "", false),
+        ("", stroke, false),
+        ("fill=none", stroke, false),
+    ] {
+        let source = format!(
+            "design \"T\" version=1 {{\n  artboard \"Board\" id=\"board\" w=400 h=300 {{\n    text \"abcd\" id=\"t\" name=\"T\" w=100 h=40 font=\"Inter\" size=20 {attrs} {{ {body} }}\n  }}\n}}\n"
+        );
+        let fig = compile(&parse(&source)).expect("compile");
+        let paints = wire(&fig)["fillPaints"].clone();
+        let color = json!({"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0});
+        let wanted = if is_black { color } else { Value::Null };
+        assert_eq!(paints[0]["color"], wanted, "{attrs} {body}: {paints}");
+
+        let imported = import(&fig);
+        assert_eq!(text_of(&imported).no_fill, !is_black, "{attrs} {body}");
+        let source = AkDesignFormatter::new().format(&imported);
+        assert_eq!(source.contains("fill=none"), !is_black, "{source}");
+        assert_eq!(text_of(&parse(&source)), text_of(&imported), "{source}");
+        assert_eq!(compile(&imported).expect("compile again"), fig);
+        let again = wire(&compile(&parse(&source)).expect("compile its source"));
+        assert_eq!(again["fillPaints"], paints, "{source}");
+    }
+}

@@ -766,6 +766,35 @@ fn authored_text_exports_upright_glyphs() {
     }
 }
 
+#[test]
+fn texts_without_a_fill_look_the_same_from_a_fig_file() {
+    let ws = Workspace::single(
+        r##"design "Fills" version=1 {
+  artboard "Screen" id="screen" w=200 h=160 fill=#ffffff {
+    text "MMM" id="black" y=0 w=200 h=40 font="Inter" size=32
+    text "MMM" id="none" y=40 w=200 h=40 font="Inter" size=32 fill=none
+    text "MMM" id="hollow" y=80 w=200 h=40 font="Inter" size=32 {
+      stroke #ff0000 weight=1 align=inside
+    }
+    text "MMM" id="stated" y=120 w=200 h=40 font="Inter" size=32 fill=none {
+      stroke #ff0000 weight=1 align=inside
+    }
+  }
+}
+"##,
+    );
+    ws.assert_parity("doc.akdesign", "screen", &["MMM"]);
+    let image = ws.render("doc.akdesign", "screen", None);
+    let has = |color: [u8; 3], text: usize| {
+        let row = 4 * image.width as usize;
+        let rows = &image.pixels[40 * text * row..40 * (text + 1) * row];
+        rows.chunks_exact(4).any(|px| px[..3] == color)
+    };
+    let shown = [0, 1, 2, 3].map(|text| (has([0; 3], text), has([255, 0, 0], text)));
+    let hollow = (false, true);
+    assert_eq!(shown, [(true, false), (false, false), hollow, hollow]);
+}
+
 /// A hugging row follows the trimmed boxes, and the lines keep their place, thickness and color.
 #[test]
 fn trimmed_and_underlined_texts_look_the_same_from_a_fig_file() {

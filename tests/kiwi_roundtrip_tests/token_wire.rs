@@ -306,7 +306,8 @@ fn token_only_text_exports_resolved_colour_and_survives_reimport() {
             "{name}"
         );
     }
-    assert_eq!(wire.first_paint(wire.named("text.plain")), None);
+    let black = Some((ColorRgba::default(), None));
+    assert_eq!(wire.first_paint(wire.named("text.plain")), black);
 
     let imported = import(&fig);
     let record = &imported.nodes[&NodeId::new("text.token")];
@@ -397,7 +398,8 @@ fn spans_override_only_when_they_differ_from_the_default_paint() {
     );
     assert_eq!(
         wire.spans("no.default"),
-        vec![Some((ColorRgba::default(), None))]
+        vec![None],
+        "the text itself is black"
     );
 
     let imported = import(&fig);

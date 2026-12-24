@@ -4,8 +4,8 @@ use tiny_skia::{
 };
 
 use super::{
-    FillTarget, color_to_skia, composite_custom_blend, crop_to_rows, is_custom_blend_mode,
-    map_blend_mode,
+    FillTarget, color_to_skia, composite_custom_blend, crop_to_rows, fill_mask,
+    is_custom_blend_mode, map_blend_mode, placed,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -264,7 +264,7 @@ fn fill_with_texels(
     if top >= bottom {
         return Ok(());
     }
-    let Some(device_path) = target.path.clone().transform(target.transform) else {
+    let Some(device_path) = placed(target.path, target.transform, target.placement) else {
         return Ok(());
     };
     let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, rw, bottom - top)?;
@@ -281,6 +281,7 @@ fn fill_with_texels(
         path: &device_path,
         fill_rule: target.fill_rule,
         transform: Transform::identity(),
+        placement: target.placement,
         node_w: target.node_w,
         node_h: target.node_h,
         clip_mask: target.clip_mask,
@@ -320,25 +321,20 @@ fn fill_path_with_shader(
             anti_alias: true,
             ..SkiaPaint::default()
         };
-        let cropped = target
-            .rows
-            .and_then(|(top, bottom)| crop_to_rows(target.path, target.transform, top..bottom));
-        if let Some(device_path) = cropped {
-            paint.shader.transform(target.transform);
-            target.pixmap.fill_path(
-                &device_path,
-                &paint,
-                target.fill_rule,
-                Transform::identity(),
-                target.clip_mask,
-            );
+        let cropped = target.rows.and_then(|(top, bottom)| {
+            crop_to_rows(target.path, target.transform, target.placement, top..bottom)
+        });
+        let Some(path) =
+            cropped.or_else(|| placed(target.path, target.transform, target.placement))
+        else {
             return Ok(());
-        }
+        };
+        paint.shader.transform(target.transform);
         target.pixmap.fill_path(
-            target.path,
+            &path,
             &paint,
             target.fill_rule,
-            target.transform,
+            Transform::identity(),
             target.clip_mask,
         );
         return Ok(());
@@ -354,13 +350,17 @@ fn fill_path_with_shader(
     };
     let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, rw, rh)?;
     let local_ts = target.transform.post_translate(-(rx as f32), -(ry as f32));
-    let paint = SkiaPaint {
+    let Some(path) = placed(target.path, local_ts, target.placement) else {
+        return Ok(());
+    };
+    let mut paint = SkiaPaint {
         shader,
         blend_mode: SkiaBlendMode::SourceOver,
         anti_alias: true,
         ..SkiaPaint::default()
     };
-    scratch.fill_path(target.path, &paint, target.fill_rule, local_ts, None);
+    paint.shader.transform(local_ts);
+    scratch.fill_path(&path, &paint, target.fill_rule, Transform::identity(), None);
     composite_custom_blend(
         target.pixmap,
         &scratch,
@@ -413,12 +413,12 @@ fn fill_with_gradient(
         opacity,
         noise,
     };
-    let (budget, fill_rule) = (target.budget, target.fill_rule);
+    let (budget, fill_rule, placement) = (target.budget, target.fill_rule, target.placement);
     fill_with_texels(target, blend_mode, |out, [left, top], path| {
         let (width, height) = (out.width(), out.height());
         let (mut covered, _reservation) = alloc_budgeted_mask(budget, width, height)?;
         let to_part = Transform::from_translate(-(left as f32), -(top as f32));
-        covered.fill_path(path, fill_rule, true, to_part);
+        fill_mask(&mut covered, path, fill_rule, to_part, placement);
         let texels = out.data_mut().as_chunks_mut::<4>().0.iter_mut();
         for (index, (texel, cover)) in (0_u32..).zip(texels.zip(covered.data())) {
             if *cover > 0 {

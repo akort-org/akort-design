@@ -2,6 +2,9 @@ use std::ops::Range;
 
 use tiny_skia::{Path, PathBuilder, PathSegment, Point, Transform};
 
+use super::placed;
+use crate::raster::display_list::Placement;
+
 const MAX_COORD: f32 = 1_000_000.0;
 const MIN_SAVED_ROWS: f32 = 8.0;
 const MAX_SIDES: usize = 8;
@@ -9,7 +12,12 @@ const MAX_SIDES: usize = 8;
 /// Device-space path that covers the pixels of `rows` exactly as `path` under `ts` does.
 ///
 /// Only vertical sides may cross the rows: tiny-skia gives such a side the same x on every row.
-pub(crate) fn crop_to_rows(path: &Path, ts: Transform, rows: Range<u32>) -> Option<Path> {
+pub(crate) fn crop_to_rows(
+    path: &Path,
+    ts: Transform,
+    placement: Placement,
+    rows: Range<u32>,
+) -> Option<Path> {
     let (top, bottom) = (rows.start as f32, rows.end as f32);
     let b = path.bounds();
     let mut corners = [
@@ -37,7 +45,7 @@ pub(crate) fn crop_to_rows(path: &Path, ts: Transform, rows: Range<u32>) -> Opti
         return None;
     }
 
-    let device = path.clone().transform(ts)?;
+    let device = placed(path, ts, placement)?;
     let (mut ups, mut downs): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let mut add = |points: &[Point]| -> bool {
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);

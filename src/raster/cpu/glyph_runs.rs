@@ -4,7 +4,7 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Point, Rect, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
-use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd};
+use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd, Placement};
 use crate::raster::masks::intersect_mask_in_place;
 
 use super::CpuTinySkiaBackend;
@@ -151,9 +151,17 @@ impl CpuTinySkiaBackend<'_> {
             else {
                 return Err(malformed(at, "a glyph run holds more than fills"));
             };
-            if let Some(path) = path_data(dl, *path)?.to_tiny_skia_path() {
+            let data = path_data(dl, *path)?;
+            if let Some(path) = data.to_tiny_skia_path() {
                 let ts = view.canvas_ts(*transform);
-                fill_mask_rows(&mut glyph, &path, fill_rule.to_skia(), ts, rows);
+                fill_mask_rows(
+                    &mut glyph,
+                    &path,
+                    fill_rule.to_skia(),
+                    ts,
+                    data.placement,
+                    rows,
+                );
                 any_shared |= add_glyph(&mut glyph, &mut sum, &mut shared, found);
             }
         }
@@ -212,6 +220,7 @@ impl CpuTinySkiaBackend<'_> {
             path: &PathBuilder::from_rect(area),
             fill_rule: FillRule::Winding,
             transform: Transform::identity(),
+            placement: Placement::Grid,
             node_size: *node_size,
             rows: None,
             // Runs are solid, see `shows_overlaps`.

@@ -4,6 +4,7 @@ use tiny_skia::{FillRule, PathBuilder, PremultipliedColorU8, Rect};
 use super::*;
 use crate::ir::ImageScaleMode;
 use crate::limits::RequestMemoryBudget;
+use crate::raster::display_list::Placement;
 use crate::raster::exact::image_levels::ImageLevels;
 use crate::raster::exact::image_levels::ImagePlacement::{self, Crop, Fill, Fit, Tile};
 
@@ -48,6 +49,7 @@ fn draw(
         path: &PathBuilder::from_rect(area),
         fill_rule: FillRule::Winding,
         transform: Transform::identity(),
+        placement: Placement::Grid,
         node_w,
         node_h,
         clip_mask: None,

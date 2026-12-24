@@ -271,7 +271,7 @@ pub(super) fn release_freed(
 mod tests {
     use super::super::{
         DisplayList, DisplayListBuilder, GlyphRun, InlineImage, PackedGradientStop, PathFillRule,
-        PathId, PathVerb, RoundedOutline, StrokeSpec,
+        PathId, PathVerb, Placement, RoundedOutline, StrokeSpec,
     };
     use super::*;
     use crate::ir::{
@@ -503,6 +503,7 @@ mod tests {
             verbs: slack_vec([PathVerb::MoveTo, PathVerb::LineTo]),
             points: slack_vec([[0.0, 0.0], [1.0, 1.0]]),
             bounds: [0.0, 0.0, 1.0, 1.0],
+            placement: Placement::Grid,
         })
         .unwrap();
         assert_builder_covers_live(&b);

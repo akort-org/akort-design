@@ -20,7 +20,7 @@ mod rounded_rects;
 
 pub(crate) use constant_paint::straight_color;
 pub use path_data::{
-    BooleanId, PathData, PathFillRule, PathId, PathVerb,
+    BooleanId, PathData, PathFillRule, PathId, PathVerb, Placement,
     inset_fill_path_data_for_opaque_inside_stroke, inset_fill_path_for_opaque_inside_stroke,
 };
 pub(crate) use record_ctx::{RecordContext, RecordInputs};

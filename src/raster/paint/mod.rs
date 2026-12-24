@@ -3,6 +3,7 @@ mod caps;
 mod dashes;
 mod filters;
 mod gradients;
+mod grid;
 mod row_crop;
 mod strokes;
 pub(crate) mod undrawn;
@@ -23,11 +24,13 @@ pub(crate) use gradients::{GradientSource, PaintImage, paint_fill};
 #[cfg(feature = "gpu")]
 pub(crate) use gradients::{has_no_gradient_space, unplaced_gradient_diagnostic};
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
+pub(crate) use grid::{fill_mask, placed};
 pub(crate) use row_crop::crop_to_rows;
 pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba};
+use crate::raster::display_list::Placement;
 use crate::raster::exact::store;
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
@@ -99,6 +102,7 @@ pub(crate) struct FillTarget<'a> {
     pub(crate) path: &'a Path,
     pub(crate) fill_rule: FillRule,
     pub(crate) transform: Transform,
+    pub(crate) placement: Placement,
     pub(crate) node_w: f32,
     pub(crate) node_h: f32,
     pub(crate) clip_mask: Option<&'a Mask>,

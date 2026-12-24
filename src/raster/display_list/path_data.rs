@@ -41,11 +41,22 @@ pub enum PathVerb {
     Close,
 }
 
+/// Where the CPU puts the points of a path; the GPU path always takes the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Placement {
+    /// The nearest 1/256 pixel, as in Figma.
+    #[default]
+    Grid,
+    /// As resvg does, for icons that must look the same with and without it.
+    Resvg,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathData {
     pub verbs: Vec<PathVerb>,
     pub points: Vec<[f32; 2]>,
     pub bounds: [f32; 4],
+    pub placement: Placement,
 }
 
 impl PathData {
@@ -54,6 +65,7 @@ impl PathData {
             verbs: Vec::new(),
             points: Vec::new(),
             bounds: [0.0; 4],
+            placement: Placement::Grid,
         }
     }
 
@@ -69,6 +81,7 @@ impl PathData {
                 .collect(),
             points: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
             bounds,
+            placement: Placement::Grid,
         }
     }
 
@@ -156,6 +169,7 @@ impl PathData {
             verbs,
             points,
             bounds,
+            placement: Placement::Grid,
         }
     }
 
@@ -350,6 +364,7 @@ mod tests {
             verbs: vec![PathVerb::MoveTo, PathVerb::CubicTo],
             points: vec![[0.0, 0.0], [1.0, 1.0]],
             bounds: [0.0, 0.0, 1.0, 1.0],
+            placement: Placement::Grid,
         };
         assert!(truncated.to_tiny_skia_path().is_none());
     }

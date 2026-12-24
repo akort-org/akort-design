@@ -11,7 +11,7 @@ use akort_design::ir::{
 };
 use akort_design::raster::display_list::{
     BgBlurSpec, BooleanExpr, DisplayList, DisplayListBuilder, PackedGradientStop, PaintCmd,
-    PathData, PathFillRule, PathVerb,
+    PathData, PathFillRule, PathVerb, Placement,
 };
 use akort_design::raster::{
     RasterOptions, RasterOutput, Rasterizer, RenderBackend, RequestMemoryBudget,
@@ -755,6 +755,7 @@ fn display_list_reservation_covers_allocated_capacity() {
         verbs: with_slack([PathVerb::MoveTo, PathVerb::LineTo]),
         points: with_slack([[0.0, 0.0], [8.0, 8.0]]),
         bounds: [0.0, 0.0, 8.0, 8.0],
+        placement: Placement::Grid,
     };
     let path = builder.push_path(line).expect("path");
     let stops = [0.0, 1.0].map(|position| PackedGradientStop { position, color });

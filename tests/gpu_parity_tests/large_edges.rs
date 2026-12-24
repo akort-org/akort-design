@@ -136,12 +136,23 @@ fn frames_up_to_the_render_edge_match_the_cpu() {
 /// Needs no GPU: tiny-skia splits longer surfaces into tiles, which must not move or drop anything.
 #[test]
 fn the_cpu_draws_the_same_shapes_above_the_old_edge_as_near_the_origin() {
+    assert_same_shapes_above_the_old_edge(RenderBackend::Cpu);
+}
+
+#[test]
+fn the_gpu_draws_the_same_shapes_above_the_old_edge_as_near_the_origin() {
+    if large_textures_or_skip("the_gpu_draws_the_same_shapes_above_the_old_edge") {
+        assert_same_shapes_above_the_old_edge(RenderBackend::Gpu);
+    }
+}
+
+fn assert_same_shapes_above_the_old_edge(backend: RenderBackend) {
     for (scale, samples) in [(1.0_f32, 2.0_f32), (4.0, 1.0)] {
         for tall in [false, true] {
             let rows = |length: f32, seam: f32| {
                 let mut scene = strip(length, seam, tall);
                 scene.scale = scale;
-                (scene.render(RenderBackend::Cpu).image, seam * scale)
+                (scene.render(backend).image, seam * scale)
             };
             let seam = OLD_EDGE as f32 / (scale * samples);
             // One noise tile from the origin, so that the dither of the shapes is the same at both places.
@@ -163,7 +174,7 @@ fn the_cpu_draws_the_same_shapes_above_the_old_edge_as_near_the_origin() {
                 let delta = got.into_iter().zip(want).map(|(a, b)| a.abs_diff(b)).max();
                 assert!(
                     delta <= Some(1),
-                    "scale {scale}, tall {tall}, ({offset},{side}): {got:?}, not {want:?}"
+                    "{backend:?}, scale {scale}, tall {tall}, ({offset},{side}): {got:?}, not {want:?}"
                 );
             }
         }

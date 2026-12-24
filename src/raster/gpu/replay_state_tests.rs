@@ -18,7 +18,7 @@ use crate::ir::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{
-    PackedGradientStop, PathData, PathFillRule, PathVerb, StrokeSpec,
+    PackedGradientStop, PathData, PathFillRule, PathVerb, Placement, StrokeSpec,
 };
 use crate::raster::exact::gradient::GradientShape;
 use crate::raster::exact::paint_space::PaintSpace;
@@ -104,6 +104,7 @@ fn polygon(points: &[[f32; 2]]) -> PathData {
         verbs,
         points: points.to_vec(),
         bounds: [0.0, 0.0, 20.0, 20.0],
+        placement: Placement::Grid,
     }
 }
 

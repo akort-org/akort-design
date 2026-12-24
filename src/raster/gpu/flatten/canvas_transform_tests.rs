@@ -1,6 +1,6 @@
 use super::*;
 use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::{PathData, PathFillRule, PathVerb};
+use crate::raster::display_list::{PathData, PathFillRule, PathVerb, Placement};
 use crate::raster::exact::curve::CurveRow;
 use crate::raster::gpu::flatten::{FlattenedPath, FrameFlattenTracker, flatten_path};
 
@@ -100,6 +100,7 @@ fn curved() -> PathData {
         ],
         bounds: PathData::compute_bounds(&points),
         points,
+        placement: Placement::Grid,
     }
 }
 

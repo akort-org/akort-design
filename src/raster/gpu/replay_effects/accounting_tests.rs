@@ -20,7 +20,8 @@ use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Trans
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
-    DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, PathVerb, ResolvedPaint,
+    DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, PathVerb, Placement,
+    ResolvedPaint,
 };
 use crate::raster::effects::clamp_effect_sigma;
 use crate::raster::exact::lattice::{CanvasAxis, Lattice};
@@ -124,6 +125,7 @@ fn stacked_rects(copies: usize) -> PathData {
         verbs: [MoveTo, LineTo, LineTo, LineTo, Close].repeat(copies),
         points: [[6.0, 5.0], [14.0, 5.0], [14.0, 9.0], [6.0, 9.0]].repeat(copies),
         bounds: [6.0, 5.0, 14.0, 9.0],
+        placement: Placement::Grid,
     }
 }
 

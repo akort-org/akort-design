@@ -4,11 +4,11 @@ use tiny_skia::{FillRule, Mask, Path, Point, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
-use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
+use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, Placement, ResolvedPaint};
 use crate::raster::effects::tent_reach_px;
 use crate::raster::effects::{lattice_blur_px, layer_blur_px};
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
-use crate::raster::paint::crop_to_rows;
+use crate::raster::paint::{crop_to_rows, fill_mask};
 use crate::raster::raster_shadow::lattice_reach_px;
 
 use super::compositing::blur_pad_px;
@@ -202,11 +202,12 @@ pub(super) fn fill_mask_rows(
     path: &Path,
     fill_rule: FillRule,
     ts: Transform,
+    placement: Placement,
     rows: Option<(u32, u32)>,
 ) {
-    match rows.and_then(|(top, bottom)| crop_to_rows(path, ts, top..bottom)) {
+    match rows.and_then(|(top, bottom)| crop_to_rows(path, ts, placement, top..bottom)) {
         Some(cropped) => mask.fill_path(&cropped, fill_rule, true, Transform::identity()),
-        None => mask.fill_path(path, fill_rule, true, ts),
+        None => fill_mask(mask, path, fill_rule, ts, placement),
     }
 }
 

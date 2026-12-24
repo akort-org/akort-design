@@ -16,7 +16,8 @@ use crate::raster::{first_solid_fill_color, tint_svg_current_color};
 
 use super::record_ctx::{RecordContext, constant_color};
 use super::{
-    PackedGradientStop, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint, StrokeSpec,
+    PackedGradientStop, PaintCmd, PathData, PathFillRule, PathId, Placement, ResolvedPaint,
+    StrokeSpec,
 };
 
 const SANS_FAMILY: &str = "Inter";
@@ -584,7 +585,10 @@ fn map_fill_rule(rule: usvg::FillRule) -> PathFillRule {
 }
 
 fn push_svg_path(ctx: &mut RecordContext<'_>, path: &usvg::Path) -> DesignResult<PathId> {
-    ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(path.data()))
+    ctx.dedup_or_push_glyph_path(PathData {
+        placement: Placement::Resvg,
+        ..PathData::from_tiny_skia_path(path.data())
+    })
 }
 
 fn push_paint(

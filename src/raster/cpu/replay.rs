@@ -5,9 +5,9 @@ use tiny_skia::{FillRule, Mask, Paint as SkiaPaint, PathStroker, Pixmap, Shader,
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, StrokeAlign, Transform2D};
 use crate::raster::display_list::{
-    BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, ResolvedPaint,
-    StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
-    straight_color,
+    BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, Placement,
+    ResolvedPaint, StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec,
+    expand_stroke_path_for_scale, straight_color,
 };
 use crate::raster::effects::{RoundRectCaster, tent_fallback_diagnostic};
 use crate::raster::exact::tent::TentKind;
@@ -162,10 +162,10 @@ impl CpuTinySkiaBackend<'_> {
                     transform,
                     inverted,
                 } => {
-                    let clip_path = path_data(dl, *path)?.to_tiny_skia_path();
+                    let data = path_data(dl, *path)?;
                     self.push_clip(
                         &mut surfaces,
-                        clip_path.as_ref(),
+                        (data.to_tiny_skia_path().as_ref(), data.placement),
                         fill_rule.to_skia(),
                         view.canvas_ts(*transform),
                         *inverted,
@@ -369,13 +369,15 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Err(malformed(idx, "expected a fill"));
         };
-        let Some(path) = path_data(dl, *path)?.to_tiny_skia_path() else {
+        let data = path_data(dl, *path)?;
+        let Some(path) = data.to_tiny_skia_path() else {
             return Ok(());
         };
         let geom = PaintGeometry {
             path: &path,
             fill_rule: fill_rule.to_skia(),
             transform: view.canvas_ts(*transform),
+            placement: data.placement,
             node_size: *node_size,
             rows: self.surface_rows(view, target.height()),
             origin: CanvasFrame::new(view, dl.crop_bounds).texel(),
@@ -424,6 +426,7 @@ impl CpuTinySkiaBackend<'_> {
             path: &expanded.stroke_path,
             fill_rule: expanded.fill_rule,
             transform: ts,
+            placement: base.placement,
             node_size: cmd.node_size,
             rows: self.surface_rows(surfaces.view(), surfaces.size().1),
             origin: CanvasFrame::new(surfaces.view(), dl.crop_bounds).texel(),
@@ -447,7 +450,14 @@ impl CpuTinySkiaBackend<'_> {
                 };
                 let (cw, ch) = surfaces.size();
                 let (mut align_mask, _res) = self.alloc_mask_evicting(cw, ch)?;
-                fill_mask_rows(&mut align_mask, &base_path, base_rule, ts, geom.rows);
+                fill_mask_rows(
+                    &mut align_mask,
+                    &base_path,
+                    base_rule,
+                    ts,
+                    base.placement,
+                    geom.rows,
+                );
                 if expanded.align_clip == StrokeAlignClip::Outside {
                     align_mask.invert();
                 }
@@ -749,6 +759,7 @@ impl CpuTinySkiaBackend<'_> {
             path: &rect_path,
             fill_rule: FillRule::Winding,
             transform: ts,
+            placement: Placement::Grid,
             node_size: cmd.node_size,
             rows: self.surface_rows(view, ch),
             origin: CanvasFrame::new(view, dl.crop_bounds).texel(),

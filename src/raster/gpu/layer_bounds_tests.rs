@@ -13,7 +13,8 @@ use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, DisplayListBuilder, EffectSource, PaintCmd,
-    PathData, PathFillRule, PathId, ResolvedPaint, StrokeSpec, expand_stroke_path_for_scale,
+    PathData, PathFillRule, PathId, Placement, ResolvedPaint, StrokeSpec,
+    expand_stroke_path_for_scale,
 };
 use crate::raster::paint::color_to_skia;
 
@@ -501,6 +502,7 @@ mod pass {
             ],
             bounds: PathData::compute_bounds(&points),
             points,
+            placement: Placement::Grid,
         };
         assert_eq!(path.bounds, [100.0, 100.0, 120.0, 120.0]);
         let dl = list(|b| {

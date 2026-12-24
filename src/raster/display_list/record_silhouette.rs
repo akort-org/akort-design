@@ -10,7 +10,7 @@ use super::record_scene::blurred_rect_outline;
 use super::record_strokes::{StrokeAlignClip, expand_stroke_path_for_scale};
 use super::{
     BooleanExpr, DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
-    PathVerb, ResolvedPaint, StrokeSpec,
+    PathVerb, Placement, ResolvedPaint, StrokeSpec,
 };
 
 /// Strokes that cast a shadow are outlined for this many pixels per unit.
@@ -715,6 +715,7 @@ fn rect_path(w: f32, h: f32) -> PathData {
         ],
         points: vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
         bounds: [w.min(0.0), h.min(0.0), w.max(0.0), h.max(0.0)],
+        placement: Placement::Grid,
     }
 }
 

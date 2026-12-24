@@ -25,7 +25,7 @@ use crate::limits::{
 };
 use crate::raster::display_list::record_icons::icon_usvg_options;
 use crate::raster::display_list::{
-    DisplayList, InlineImage, ResolvedPaint, StopRange, straight_color,
+    DisplayList, InlineImage, Placement, ResolvedPaint, StopRange, straight_color,
 };
 use crate::raster::exact::gradient::{GradientShape, GradientTable};
 use crate::raster::exact::image_levels::ImageLevels;
@@ -52,6 +52,7 @@ pub(super) struct PaintGeometry<'p> {
     pub(super) path: &'p Path,
     pub(super) fill_rule: FillRule,
     pub(super) transform: Transform,
+    pub(super) placement: Placement,
     pub(super) node_size: [f32; 2],
     pub(super) rows: Option<(u32, u32)>,
     /// Canvas texel at the first pixel of the target, where gradients take their dither from.
@@ -444,6 +445,7 @@ impl CpuTinySkiaBackend<'_> {
             path: geom.path,
             fill_rule: geom.fill_rule,
             transform: geom.transform,
+            placement: geom.placement,
             node_w: geom.node_size[0],
             node_h: geom.node_size[1],
             clip_mask: clip,
@@ -577,6 +579,7 @@ impl CpuTinySkiaBackend<'_> {
             path: &PathBuilder::from_rect(area),
             fill_rule: FillRule::Winding,
             transform,
+            placement: Placement::Grid,
             node_w,
             node_h,
             clip_mask: clip,

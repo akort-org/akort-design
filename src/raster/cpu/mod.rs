@@ -190,7 +190,7 @@ mod tests {
     };
     use crate::raster::display_list::{
         BooleanExpr, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, PathVerb,
-        ResolvedPaint, StrokeSpec,
+        Placement, ResolvedPaint, StrokeSpec,
     };
     use tiny_skia::{PathBuilder, Rect};
 
@@ -433,6 +433,7 @@ mod tests {
                 verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
                 points: vec![[0.0, 8.0], [50_000.0, 8.0]],
                 bounds: [0.0, 8.0, 50_000.0, 8.0],
+                placement: Placement::Grid,
             })
             .expect("path");
         builder
@@ -472,6 +473,7 @@ mod tests {
                     verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
                     points: vec![[1.0, 4.0], [5.0, 4.0]],
                     bounds: [1.0, 4.0, 5.0, 4.0],
+                    placement: Placement::Grid,
                 })
                 .expect("gap_line");
             cmd(
@@ -580,6 +582,7 @@ mod tests {
                 verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
                 points: vec![[0.0, 8.0], [2_200_000.0, 8.0]],
                 bounds: [0.0, 8.0, 2_200_000.0, 8.0],
+                placement: Placement::Grid,
             })
             .expect("long_line");
         cmd(
@@ -629,6 +632,7 @@ mod tests {
                 verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
                 points: vec![[0.0, 8.0], [1.0e20, 8.0]],
                 bounds: [0.0, 8.0, 1.0e20, 8.0],
+                placement: Placement::Grid,
             })
             .expect("huge_line");
         cmd(
@@ -676,6 +680,7 @@ mod tests {
                 verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
                 points: vec![[0.0, 8.0], [1000.0, 8.0]],
                 bounds: [0.0, 8.0, 1000.0, 8.0],
+                placement: Placement::Grid,
             })
             .expect("normal_line");
         cmd(
@@ -740,6 +745,7 @@ mod tests {
                 verbs,
                 points,
                 bounds: [0.0, 8.0, 16_777_216.0, 9.125],
+                placement: Placement::Grid,
             })
             .expect("path");
         cmd(
@@ -787,6 +793,7 @@ mod tests {
                     verbs: vec![PathVerb::MoveTo, PathVerb::QuadTo],
                     points: vec![[4.0, 4.0], [4.3, 4.3], [4.0, 4.0]],
                     bounds: [4.0, 4.0, 4.3, 4.3],
+                    placement: Placement::Grid,
                 })
                 .expect("subpixel_quad");
             cmd(

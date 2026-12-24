@@ -60,7 +60,8 @@ fn cropped_paths_cover_the_kept_rows_exactly() {
             for rule in [FillRule::Winding, FillRule::EvenOdd] {
                 let full = coverage(&path, rule, ts);
                 for (top, bottom) in [(0, 20), (17, 41), (48, 96), (90, 120), (60, 61)] {
-                    let Some(cropped) = crop_to_rows(&path, ts, top..bottom) else {
+                    let Some(cropped) = crop_to_rows(&path, ts, Placement::Grid, top..bottom)
+                    else {
                         continue;
                     };
                     cropped_cases += 1;
@@ -91,11 +92,19 @@ fn paths_that_bend_or_slant_inside_the_rows_are_not_cropped() {
     rounded(5.0, 5.0, 60.0, 100.0, 12.0, &mut card);
     let card = card.finish().unwrap();
     let id = Transform::identity();
-    assert!(crop_to_rows(&card, id, 40..60).is_some());
-    assert!(crop_to_rows(&card, id, 10..60).is_none());
-    assert!(crop_to_rows(&card, id, 40..102).is_none());
-    assert!(crop_to_rows(&card, Transform::from_rotate(3.0), 40..60).is_none());
-    assert!(crop_to_rows(&card, Transform::from_translate(2.0e6, 0.0), 40..60).is_none());
+    assert!(crop_to_rows(&card, id, Placement::Grid, 40..60).is_some());
+    assert!(crop_to_rows(&card, id, Placement::Grid, 10..60).is_none());
+    assert!(crop_to_rows(&card, id, Placement::Grid, 40..102).is_none());
+    assert!(crop_to_rows(&card, Transform::from_rotate(3.0), Placement::Grid, 40..60).is_none());
+    assert!(
+        crop_to_rows(
+            &card,
+            Transform::from_translate(2.0e6, 0.0),
+            Placement::Grid,
+            40..60
+        )
+        .is_none()
+    );
     let circle = PathBuilder::from_circle(40.0, 60.0, 50.0).unwrap();
-    assert!(crop_to_rows(&circle, id, 50..70).is_none());
+    assert!(crop_to_rows(&circle, id, Placement::Grid, 50..70).is_none());
 }

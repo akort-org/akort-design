@@ -6,7 +6,7 @@ use tiny_skia::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
-use crate::raster::display_list::DisplayList;
+use crate::raster::display_list::{DisplayList, Placement};
 use crate::raster::effects::{
     clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
 };
@@ -99,7 +99,7 @@ impl ShadowSource<'_> {
                     ),
                     None => region.localize(transform),
                 };
-                dst.fill_path(path, fill_rule, true, local_ts);
+                paint::fill_mask(dst, path, fill_rule, local_ts, Placement::Grid);
             }
             Self::Boolean(coverage) => {
                 let (ox, oy) = offset.unwrap_or((0.0, 0.0));
@@ -400,7 +400,13 @@ impl CpuTinySkiaBackend<'_> {
     ) -> DesignResult<()> {
         let (mut shape_mask, _mask_res) = self.alloc_region_mask(region)?;
         let local_ts = region.localize(blur.transform);
-        shape_mask.fill_path(&blur.path, blur.fill_rule, true, local_ts);
+        paint::fill_mask(
+            &mut shape_mask,
+            &blur.path,
+            blur.fill_rule,
+            local_ts,
+            Placement::Grid,
+        );
 
         let dst_stride = target.width() as usize;
         let src_stride = region.width() as usize;

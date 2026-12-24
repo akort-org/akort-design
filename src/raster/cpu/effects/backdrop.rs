@@ -9,7 +9,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::limits::MemoryReservation;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
-use crate::raster::display_list::DisplayList;
+use crate::raster::display_list::{DisplayList, Placement};
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::lattice::{BlurredCanvas, CanvasAxis, Lattice};
 use crate::raster::exact::noise::NoiseTile;
@@ -55,7 +55,13 @@ impl CpuTinySkiaBackend<'_> {
             let (mut mask, res) = self.alloc_mask_evicting(size[0], size[1])?;
             let own_box = PathBuilder::from_rect(blur.path.bounds());
             let transform = region.localize(blur.transform);
-            mask.fill_path(&own_box, FillRule::Winding, true, transform);
+            paint::fill_mask(
+                &mut mask,
+                &own_box,
+                FillRule::Winding,
+                transform,
+                Placement::Grid,
+            );
             Some((mask, res))
         };
         if let Some((mask, _)) = &turned {

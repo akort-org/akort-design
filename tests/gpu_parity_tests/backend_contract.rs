@@ -11,7 +11,8 @@ use akort_design::ir::{
     BlendMode, ColorRgba, DiffOptions, NodeKind, RgbaImage, Transform2D, gpu_fallback_diag,
 };
 use akort_design::raster::display_list::{
-    DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathVerb, ResolvedPaint,
+    DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathVerb, Placement,
+    ResolvedPaint,
 };
 use akort_design::raster::exact::curve::MAX_COORDINATE_TEXELS;
 use akort_design::raster::gpu::flatten::{FrameFlattenTracker, flatten_path};
@@ -88,6 +89,7 @@ fn pathological_cubic() -> PathData {
         verbs: vec![PathVerb::MoveTo, PathVerb::CubicTo, PathVerb::Close],
         bounds: PathData::compute_bounds(&points),
         points,
+        placement: Placement::Grid,
     }
 }
 
@@ -104,6 +106,7 @@ fn whole_canvas_rect() -> PathData {
         ],
         bounds: PathData::compute_bounds(&points),
         points,
+        placement: Placement::Grid,
     }
 }
 

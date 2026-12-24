@@ -737,6 +737,7 @@ fn hash_path_data_fnv1a(path: &PathData) -> u64 {
 mod tests {
     use super::*;
     use crate::ir::{ImageFilters, ShapedText, TextData, TextMetrics};
+    use crate::raster::display_list::Placement;
 
     struct NoopServices;
     impl TextShaper for NoopServices {
@@ -970,11 +971,13 @@ mod tests {
             verbs: vec![PathVerb::MoveTo, PathVerb::LineTo, PathVerb::Close],
             points: vec![[0.0, 0.0], [10.0, 5.0]],
             bounds: [0.0, 0.0, 10.0, 5.0],
+            placement: Placement::Grid,
         };
         let path_b = PathData {
             verbs: vec![PathVerb::MoveTo, PathVerb::LineTo, PathVerb::Close],
             points: vec![[0.0, 0.0], [12.0, 5.0]],
             bounds: [0.0, 0.0, 12.0, 5.0],
+            placement: Placement::Grid,
         };
         let id1 = ctx.dedup_or_push_glyph_path(path_a.clone()).unwrap();
         let id2 = ctx.dedup_or_push_glyph_path(path_a).unwrap();

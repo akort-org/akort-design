@@ -8,7 +8,7 @@ use tiny_skia::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
-use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList};
+use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList, Placement};
 use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::{luminance, masked};
 use crate::raster::masks::{intersect_mask_in_place, mask_nonzero_bounds};
@@ -220,7 +220,7 @@ impl CpuTinySkiaBackend<'_> {
     pub(super) fn push_clip(
         &mut self,
         s: &mut SurfaceStack<'_>,
-        path: Option<&Path>,
+        (path, placement): (Option<&Path>, Placement),
         fill_rule: FillRule,
         transform: Transform,
         inverted: bool,
@@ -229,7 +229,7 @@ impl CpuTinySkiaBackend<'_> {
         let rows = self.surface_rows(s.view(), height);
         let (mut mask, res) = self.alloc_mask_evicting(width, height)?;
         if let Some(path) = path {
-            fill_mask_rows(&mut mask, path, fill_rule, transform, rows);
+            fill_mask_rows(&mut mask, path, fill_rule, transform, placement, rows);
         }
         if inverted {
             mask.invert();
@@ -577,7 +577,7 @@ impl CpuTinySkiaBackend<'_> {
             MaskKind::Vector => {
                 let (mut mask, mask_res) = self.alloc_mask_evicting(width, height)?;
                 if let Some((path, fill_rule, transform)) = vector_mask {
-                    mask.fill_path(path, fill_rule, true, transform);
+                    paint::fill_mask(&mut mask, path, fill_rule, transform, Placement::Grid);
                 }
                 return self.push_mask_content(s, mask, mask_res, true);
             }
@@ -741,11 +741,13 @@ impl CpuTinySkiaBackend<'_> {
                     return Ok(None);
                 };
                 let (mut mask, res) = self.alloc_mask_evicting(size.0, size.1)?;
-                mask.fill_path(
+                let ts = view.canvas_ts(*transform);
+                paint::fill_mask(
+                    &mut mask,
                     &leaf_path,
                     fill_rule.to_skia(),
-                    true,
-                    view.canvas_ts(*transform),
+                    ts,
+                    data.placement,
                 );
                 Ok(Some((mask, res)))
             }

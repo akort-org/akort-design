@@ -5,7 +5,7 @@ use super::super::PaintGeometry;
 use super::super::tests::assets::{OneAsset, Served, encode, oversized_png, small_jpeg, small_png};
 use super::*;
 use crate::ir::BlendMode;
-use crate::raster::display_list::{DisplayListBuilder, InlineImage};
+use crate::raster::display_list::{DisplayListBuilder, InlineImage, Placement};
 use crate::raster::exact::image_levels::{LevelBuilder, premultiplied};
 use crate::raster::paint::filter_texels;
 use crate::traits::AssetLookup;
@@ -93,6 +93,7 @@ fn draw(
         path: &PathBuilder::from_rect(area),
         fill_rule: FillRule::Winding,
         transform: Transform::from_scale(scale as f32, scale as f32),
+        placement: Placement::Grid,
         node_size: [side, side],
         rows: None,
         origin: [0; 2],

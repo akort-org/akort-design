@@ -358,7 +358,8 @@ fn board(size: [f32; 2], cards: usize, sections: usize) -> DisplayList {
         color: ColorRgba::new(0.0, 0.0, 0.0, 0.4),
         offset: [0.0, 6.0],
         radius,
-        spread: 0.0,
+        // Keeps the Gaussian, which without a spread gives way to the lattice.
+        spread: 1.0,
         show_behind_node: false,
         blend_mode: BlendMode::Normal,
     };

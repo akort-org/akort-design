@@ -2,15 +2,16 @@
 
 use std::ops::Range;
 
-use super::SampleLine;
 use crate::ir::BooleanOp;
-use crate::raster::exact::curve::GridPoint;
 
-/// A shape on the canvas: lines between grid points that close by themselves, or a Boolean of such shapes.
+/// Parts of a texel to which a rasteriser rounds the ends of a line, halves to the even one.
+const SNAP_PARTS: i64 = 256;
+
+/// A shape on the canvas: lines that close by themselves, or a Boolean of such shapes.
 #[derive(Debug, Clone)]
 pub enum Silhouette {
     Outline {
-        /// Upwards or downwards, never level; sorted by the upper end.
+        /// Never level, sorted by the upper end.
         lines: Vec<Line>,
         even_odd: bool,
     },
@@ -18,19 +19,20 @@ pub enum Silhouette {
     Combined { op: BooleanOp, parts: Vec<Self> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// In canvas texels.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Line {
-    top: [i64; 2],
-    bottom: [i64; 2],
+    top: [f64; 2],
+    bottom: [f64; 2],
     winding: i32,
 }
 
 impl Silhouette {
-    pub fn outline(lines: &[[GridPoint; 2]], even_odd: bool) -> Self {
+    /// The ends of `lines` are finite.
+    pub fn outline(lines: &[[[f64; 2]; 2]], even_odd: bool) -> Self {
         let slanted = lines.iter().filter(|[from, to]| from[1] != to[1]);
         let mut lines: Vec<Line> = slanted
-            .map(|line| {
-                let [from, to] = line.map(|point| point.map(i64::from));
+            .map(|&[from, to]| {
                 let (top, bottom, winding) = if from[1] < to[1] {
                     (from, to, 1)
                 } else {
@@ -43,25 +45,29 @@ impl Silhouette {
                 }
             })
             .collect();
-        lines.sort_unstable_by_key(|line| line.top[1]);
+        lines.sort_unstable_by(|a, b| a.top[1].total_cmp(&b.top[1]));
         Self::Outline { lines, even_odd }
     }
 }
 
-/// Walks down the rows of samples of a shape.
-pub(super) struct RowScan<'s> {
-    across: SampleLine,
-    /// Rows are given in these parts of a grid unit.
-    parts: i64,
-    shape: ScanShape<'s>,
+/// A line on the picture that is sampled, in [`SNAP_PARTS`].
+#[derive(Debug, Clone, Copy)]
+struct SnappedLine {
+    top: [i64; 2],
+    bottom: [i64; 2],
+    winding: i32,
 }
 
-enum ScanShape<'s> {
+/// Walks down the rows of texels of a picture of a shape, which has one sample in the middle of each.
+pub(super) struct RowScan(ScanShape);
+
+enum ScanShape {
     Outline {
-        lines: &'s [Line],
+        /// Sorted by the upper end.
+        lines: Vec<SnappedLine>,
         even_odd: bool,
         /// Lines that ended above the last row may still be here.
-        open: Vec<Line>,
+        open: Vec<SnappedLine>,
         next: usize,
     },
     Combined {
@@ -72,38 +78,57 @@ enum ScanShape<'s> {
 
 type Spans = Vec<Range<i64>>;
 
-impl<'s> RowScan<'s> {
-    pub(super) fn new(shape: &'s Silhouette, across: SampleLine, parts: i64) -> Self {
-        Self {
-            across,
-            parts,
-            shape: ScanShape::of(shape),
-        }
+impl RowScan {
+    /// `places` holds scale and shift from the canvas to the picture along both axes; only `rows` will be asked for.
+    pub(super) fn new(shape: &Silhouette, places: [[f64; 2]; 2], rows: Range<i64>) -> Self {
+        Self(ScanShape::of(shape, places, &rows))
     }
 
-    /// Samples inside the shape in the row at `row / parts` grid units, which must not lie above the one before.
+    /// Texels inside the shape in this row, which must not lie above the one before.
     pub(super) fn spans(&mut self, row: i64) -> Spans {
-        self.shape.spans(row, self.parts, self.across)
+        self.0.spans(row * SNAP_PARTS + SNAP_PARTS / 2)
     }
 }
 
-impl<'s> ScanShape<'s> {
-    fn of(shape: &'s Silhouette) -> Self {
+impl ScanShape {
+    fn of(shape: &Silhouette, places: [[f64; 2]; 2], rows: &Range<i64>) -> Self {
         match shape {
-            Silhouette::Outline { lines, even_odd } => Self::Outline {
-                lines,
-                even_odd: *even_odd,
-                open: Vec::new(),
-                next: 0,
-            },
+            Silhouette::Outline { lines, even_odd } => {
+                let snap = |at: [f64; 2]| {
+                    [0, 1].map(|axis: usize| {
+                        let [scale, shift] = places[axis];
+                        let parts = (at[axis] * scale + shift) * SNAP_PARTS as f64;
+                        // No outline within the limits of a canvas comes near.
+                        parts.round_ties_even().clamp(-1e12, 1e12) as i64
+                    })
+                };
+                let snapped = lines.iter().map(|line| SnappedLine {
+                    top: snap(line.top),
+                    bottom: snap(line.bottom),
+                    winding: line.winding,
+                });
+                let (first, end) = (rows.start * SNAP_PARTS, rows.end * SNAP_PARTS);
+                Self::Outline {
+                    lines: snapped
+                        .take_while(|line| line.top[1] <= end)
+                        .filter(|line| line.bottom[1] >= first)
+                        .collect(),
+                    even_odd: *even_odd,
+                    open: Vec::new(),
+                    next: 0,
+                }
+            }
             Silhouette::Combined { op, parts } => Self::Combined {
                 op: *op,
-                parts: parts.iter().map(Self::of).collect(),
+                parts: parts
+                    .iter()
+                    .map(|part| Self::of(part, places, rows))
+                    .collect(),
             },
         }
     }
 
-    fn spans(&mut self, row: i64, parts: i64, across: SampleLine) -> Spans {
+    fn spans(&mut self, row: i64) -> Spans {
         match self {
             Self::Outline {
                 lines,
@@ -111,14 +136,14 @@ impl<'s> ScanShape<'s> {
                 open,
                 next,
             } => {
-                while let Some(line) = lines.get(*next).filter(|line| line.top[1] * parts <= row) {
+                while let Some(line) = lines.get(*next).filter(|line| line.top[1] <= row) {
                     open.push(*line);
                     *next += 1;
                 }
-                open.retain(|line| row < line.bottom[1] * parts);
+                open.retain(|line| row < line.bottom[1]);
                 let mut crossings: Vec<(i64, i32)> = open
                     .iter()
-                    .map(|line| (first_right_of(line, row, parts, across), line.winding))
+                    .map(|line| (first_right_of(line, row), line.winding))
                     .collect();
                 crossings.sort_unstable();
                 let is_even_odd = *even_odd;
@@ -130,30 +155,25 @@ impl<'s> ScanShape<'s> {
                     }
                 })
             }
-            Self::Combined { op, parts: shapes } => {
+            Self::Combined { op, parts } => {
                 let op = *op;
-                let mut shapes = shapes.iter_mut();
-                let first = shapes.next().map(|shape| shape.spans(row, parts, across));
-                shapes.fold(first.unwrap_or_default(), |found, shape| {
-                    combined(op, &found, &shape.spans(row, parts, across))
+                let mut parts = parts.iter_mut();
+                let first = parts.next().map(|part| part.spans(row));
+                parts.fold(first.unwrap_or_default(), |found, part| {
+                    combined(op, &found, &part.spans(row))
                 })
             }
         }
     }
 }
 
-/// The first sample that does not lie to the left of the line.
-fn first_right_of(line: &Line, row: i64, parts: i64, across: SampleLine) -> i64 {
+/// The first texel whose middle does not lie to the left of the line.
+fn first_right_of(line: &SnappedLine, row: i64) -> i64 {
     let wide = i128::from;
-    let height = line.bottom[1] - line.top[1];
-    // The crossing in parts of a unit: `at / (height * parts)`.
-    let down = wide(row) - wide(line.top[1]) * wide(parts);
-    let at =
-        wide(line.top[0]) * wide(height) * wide(parts) + down * wide(line.bottom[0] - line.top[0]);
-    let whole = wide(height) * wide(parts);
-    let past = at * wide(across.parts) - wide(across.first) * whole;
-    let step = wide(across.step) * whole;
-    (-(-past).div_euclid(step)) as i64
+    let height = wide(line.bottom[1] - line.top[1]);
+    let across = wide(row - line.top[1]) * wide(line.bottom[0] - line.top[0]);
+    let past = wide(line.top[0] - SNAP_PARTS / 2) * height + across;
+    (-(-past).div_euclid(height * wide(SNAP_PARTS))) as i64
 }
 
 /// Ranges between sorted `steps` in which `is_inside` holds for their sum.

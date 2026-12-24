@@ -6,7 +6,6 @@ use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
 };
 use super::effects::{CanvasScale, tent_reach_px};
-use super::exact::curve::{GridPoint, UNITS_PER_TEXEL, snap_point};
 use super::exact::lattice::{LatticeShadow, Silhouette};
 use super::exact::store;
 use super::transforms::transform2d_to_affine;
@@ -152,12 +151,7 @@ impl Outlines<'_> {
         if lines.is_empty() {
             return Ok(None);
         }
-        let unit = f64::from(UNITS_PER_TEXEL);
-        for [x, y] in lines
-            .iter()
-            .flatten()
-            .map(|p| p.map(|v| f64::from(v) / unit))
-        {
+        for [x, y] in lines.iter().flatten().copied() {
             let [x0, y0, x1, y1] = self.bounds;
             self.bounds = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
         }
@@ -206,20 +200,20 @@ fn path_elements(path: &PathData, to_canvas: Affine) -> Vec<PathEl> {
     elements.collect()
 }
 
-fn canvas_lines(path: &PathData, to_canvas: Affine) -> DesignResult<Vec<[GridPoint; 2]>> {
+fn canvas_lines(path: &PathData, to_canvas: Affine) -> DesignResult<Vec<[[f64; 2]; 2]>> {
     let mut lines = Vec::new();
-    let (mut start, mut last) = ([0; 2], [0; 2]);
+    let (mut start, mut last) = ([0.0; 2], [0.0; 2]);
     let mut outcome: DesignResult<()> = Ok(());
     kurbo::flatten(path_elements(path, to_canvas), TOLERANCE, |element| {
         let mut accept = || {
             match element {
                 PathEl::MoveTo(p) => {
                     lines.push([last, start]);
-                    start = snap_point([p.x, p.y])?;
+                    start = grid_point(p)?;
                     last = start;
                 }
                 PathEl::LineTo(p) => {
-                    let next = snap_point([p.x, p.y])?;
+                    let next = grid_point(p)?;
                     lines.push([last, next]);
                     last = next;
                 }
@@ -238,4 +232,16 @@ fn canvas_lines(path: &PathData, to_canvas: Affine) -> DesignResult<Vec<[GridPoi
     lines.push([last, start]);
     lines.retain(|[from, to]| from != to);
     Ok(lines)
+}
+
+/// Keeps f32 noise from deciding on which side of a tie a point is rounded later.
+fn grid_point(point: Point) -> DesignResult<[f64; 2]> {
+    const PARTS: f64 = 65_536.0;
+    let at = [point.x, point.y];
+    if at.iter().any(|v| !v.is_finite()) {
+        return Err(DesignError::InvalidParams(format!(
+            "outline of a shadow has the point {at:?}, which is not finite"
+        )));
+    }
+    Ok(at.map(|v| (v * PARTS).round() / PARTS))
 }

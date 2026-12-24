@@ -105,7 +105,7 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
     let [dx, dy] = OFFSET.map(|v| v as i32 * 2);
     let [first, second] = cards.map(|[x0, y0, x1, y1]| {
         let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-        let corners = corners.map(|[x, y]| [x + dx, y + dy].map(|v| v * 256));
+        let corners = corners.map(|[x, y]| [x + dx, y + dy].map(f64::from));
         let lines: Vec<_> = (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect();
         Silhouette::outline(&lines, false)
     });

@@ -192,14 +192,14 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
     for limit in ["MAX_GPU_VRAM_BYTES", "MAX_GPU_DRAW_CALLS"] {
         assert_eq!(DoubleExact.after_limit(limit, &large, &canvas(1.0)), Single);
     }
-    // A closed form runs no blur that a pyramid could replace.
-    let shadow = |source, blend_mode| {
+    // Neither a closed form nor the lattice runs a blur that a pyramid could replace.
+    let shadow = |source, spread, blend_mode| {
         list_of(vec![PaintCmd::DropShadow {
             source,
             color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
             offset: [0.0; 2],
             radius: 108.0,
-            spread: 0.0,
+            spread,
             show_behind_node: true,
             blend_mode,
         }])
@@ -217,12 +217,16 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
         fill_rule,
         transform: identity,
     };
-    assert_eq!(
-        next(&shadow(outline, BlendMode::Normal), 1.0),
-        DoublePyramid
-    );
-    assert_eq!(next(&shadow(rect, BlendMode::Normal), 1.0), Single);
-    assert_eq!(next(&shadow(rect, BlendMode::Multiply), 1.0), DoublePyramid);
+    for (source, spread, blend_mode, expected) in [
+        (outline, 0.0, BlendMode::Normal, Single),
+        (outline, 1.0, BlendMode::Normal, DoublePyramid),
+        (rect, 1.0, BlendMode::Normal, Single),
+        (rect, 0.0, BlendMode::Multiply, Single),
+        (rect, 1.0, BlendMode::Multiply, DoublePyramid),
+    ] {
+        let scene = shadow(source, spread, blend_mode);
+        assert_eq!(next(&scene, 1.0), expected, "{source:?}, {spread}");
+    }
 
     let factors = [DoubleExact, DoublePyramid, Single].map(ReplayAttempt::factor);
     assert_eq!(factors, [2, 2, 1]);

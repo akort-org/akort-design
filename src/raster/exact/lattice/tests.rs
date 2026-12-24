@@ -14,7 +14,7 @@ fn card([x0, y0, x1, y1]: [f64; 4], radius: f64) -> Silhouette {
         .flat_map(|(x, y, from)| {
             (0..=90).map(move |step| {
                 let (sin, cos) = (from + f64::from(step)).to_radians().sin_cos();
-                [x + radius * cos, y + radius * sin].map(|v| (v * 256.0).round() as i32)
+                [x + radius * cos, y + radius * sin]
             })
         })
         .collect();
@@ -156,47 +156,98 @@ fn equal_columns_blur_like_all_of_them() {
     assert!(tent.blur_columns(&flat, width).iter().all(|v| *v == 13));
 }
 
+fn square(corner: f64, side: f64) -> Silhouette {
+    let [near, far] = [corner, corner + side];
+    let corners = [[near, 0.0], [far, 0.0], [far, side], [near, side]];
+    let lines: Vec<_> = (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect();
+    Silhouette::outline(&lines, false)
+}
+
+fn spans(shape: &Silhouette, shift: [f64; 2], row: i64) -> Vec<(i64, i64)> {
+    let places = shift.map(|shift| [1.0, shift]);
+    let found = RowScan::new(shape, places, row..row + 1).spans(row);
+    found.iter().map(|span| (span.start, span.end)).collect()
+}
+
 #[test]
 fn samples_on_an_edge_belong_to_the_shape_on_the_right_and_below() {
-    let square = [[0, 0], [2560, 0], [2560, 2560], [0, 2560]];
-    let lines: Vec<_> = (0..4).map(|i| [square[i], square[(i + 1) % 4]]).collect();
-    let square = Silhouette::outline(&lines, true);
-    // One sample per texel, at its corner.
-    let line = SampleLine {
-        first: 0,
-        step: 256,
-        parts: 1,
-    };
-    let mut scan = RowScan::new(&square, line, 1);
-    assert!(scan.spans(-1).is_empty());
-    for row in [0, 100, 2559] {
-        assert_eq!(scan.spans(row), std::slice::from_ref(&(0..10)), "{row}");
+    let shape = square(0.0, 10.0);
+    // The edges run through the middles of texels.
+    let through = [0.5; 2];
+    assert!(spans(&shape, through, -1).is_empty());
+    for row in [0, 9] {
+        assert_eq!(spans(&shape, through, row), [(0, 10)], "{row}");
     }
-    assert!(scan.spans(2560).is_empty());
+    assert!(spans(&shape, through, 10).is_empty());
+}
+
+#[test]
+fn ends_of_lines_snap_to_a_256th_of_a_texel_and_halves_to_the_even_one() {
+    let part = 1.0 / 256.0;
+    for (shift, expected) in [
+        (0.5 + 0.5 * part, (0, 10)),
+        (0.5 + 0.51 * part, (1, 11)),
+        (0.5 - 0.5 * part, (0, 10)),
+        (0.5 + 1.5 * part, (1, 11)),
+        (0.5 - 0.51 * part, (0, 10)),
+        (0.5 - 1.5 * part, (0, 10)),
+    ] {
+        assert_eq!(
+            spans(&square(0.0, 10.0), [shift, 0.0], 3),
+            [expected],
+            "{shift}"
+        );
+    }
 }
 
 #[test]
 fn booleans_combine_samples() {
-    let square = |x: i32| {
-        let corners = [[x, 0], [x + 1024, 0], [x + 1024, 1024], [x, 1024]];
-        let lines: Vec<_> = (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect();
-        Silhouette::outline(&lines, false)
-    };
-    let line = SampleLine {
-        first: 128,
-        step: 256,
-        parts: 1,
-    };
     for (op, expected) in [
         (BooleanOp::Union, &[(0, 6)][..]),
         (BooleanOp::Intersect, &[(2, 4)]),
         (BooleanOp::Subtract, &[(0, 2)]),
         (BooleanOp::Exclude, &[(0, 2), (4, 6)]),
     ] {
-        let parts = vec![square(0), square(512)];
+        let parts = vec![square(0.0, 4.0), square(2.0, 4.0)];
         let shape = Silhouette::Combined { op, parts };
-        let found = RowScan::new(&shape, line, 1).spans(128);
-        let found: Vec<_> = found.iter().map(|span| (span.start, span.end)).collect();
-        assert_eq!(found, expected, "{op:?}");
+        assert_eq!(spans(&shape, [0.0; 2], 1), expected, "{op:?}");
+    }
+}
+
+/// Step 3 of the measured rule: cell `k` of large-1 has its middle at `256 + (k + 1/2 - n/2) h`.
+#[test]
+fn a_position_finds_its_cell_in_the_picture_of_a_tile() {
+    let lattice = Lattice::new(108.0);
+    let (cell, cells) = (70.0, lattice.cells() as f64);
+    let at = 512.0 + 256.0 + (cell + 0.5 - cells / 2.0) * (512.0 / 152.0) - 2.0 / 16.0;
+    for per_cell in [1, 2] {
+        let [scale, shift] = lattice.placement(1, 6, per_cell);
+        let found = (at * scale + shift) / per_cell as f64;
+        assert!((found - cell - 0.5).abs() < 1e-9, "{found}");
+    }
+}
+
+#[test]
+fn the_estimate_covers_the_tables_and_not_much_more() {
+    let color = [5, 9, 5, 40];
+    for radius in [8.0, 32.0, 432.0] {
+        let shadow = LatticeShadow::new(card([84.0, 36.0, 1668.0, 1040.0], 56.0), color, radius);
+        for (columns, rows) in [
+            (0..1400, 0..1000),
+            (511..513, 1023..1025),
+            (700..1100, 0..90),
+        ] {
+            let tables = shadow.tables(columns.clone(), rows.clone());
+            let returned = tables.cells.len() * PASS_COUNT
+                + (columns.len() + rows.len()) * size_of::<LatticeStep>();
+            let estimate = shadow.table_bytes(columns.len() as u32, rows.len() as u32);
+            assert!(returned < estimate, "{radius}: {returned} of {estimate}");
+            if columns.len() == 1400 {
+                assert!(
+                    estimate < 2 * returned + 2_000_000,
+                    "{returned} of {estimate}"
+                );
+            }
+        }
     }
 }

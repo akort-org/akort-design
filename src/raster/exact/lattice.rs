@@ -18,6 +18,8 @@ const MAX_CELLS: i64 = 256;
 const RADIUS_PARTS: i64 = 16;
 /// Two shares and a byte fill 32 bits, so that every card interpolates without rounding.
 pub const SHARE_ONE: u32 = 1 << 12;
+/// Samples along each side of a cell.
+const SAMPLES_PER_CELL: i64 = 2;
 /// The plane of a channel that is 0 everywhere.
 pub const NO_PLANE: u32 = u32::MAX;
 
@@ -95,37 +97,23 @@ impl Lattice {
         self.step(texels.start).0..self.step(texels.end - 1).0 + 2
     }
 
-    /// Where the silhouette is sampled for a tile in a pass that moves its samples by `jitter` sixteenths of a canvas texel, two samples per cell.
-    fn samples(self, tile: i64, jitter: i64) -> SampleLine {
-        let (units, inside) = (UNITS_PER_SIXTEENTH, self.inside);
-        let middle = (16 * tile + 8) * TILE_TEXELS + jitter;
-        let first = middle * inside + 4 * (1 - 2 * self.cells) * TILE_TEXELS;
-        SampleLine {
-            first: first * units,
-            step: 8 * TILE_TEXELS * units,
-            parts: inside,
-        }
+    /// Cells of the lattice with those beyond the tile.
+    pub fn cells(self) -> i64 {
+        self.cells
+    }
+
+    /// Scale and shift that take a canvas position to the picture of a tile with `per_cell` texels to a cell, in a pass that samples `sixteenths` into a canvas texel.
+    pub fn placement(self, tile: i64, sixteenths: u8, per_cell: i64) -> [f64; 2] {
+        let scale = (self.inside * per_cell) as f64 / TILE_TEXELS as f64;
+        let middle = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
+        let jitter = (f64::from(sixteenths) - 8.0) / 16.0;
+        let half = (self.cells * per_cell) as f64 / 2.0;
+        [scale, half - (middle + jitter) * scale]
     }
 }
 
 /// Parts of a texel in which a texture unit places a bilinear tap.
 const TAP_PARTS: i64 = 256;
-const UNITS_PER_SIXTEENTH: i64 = super::curve::UNITS_PER_TEXEL as i64 / 16;
-
-/// Sample `k` lies at `(first + step * k) / parts` grid units.
-#[derive(Debug, Clone, Copy)]
-struct SampleLine {
-    first: i64,
-    step: i64,
-    parts: i64,
-}
-
-impl SampleLine {
-    fn at(self, sample: i64) -> i64 {
-        self.first + self.step * sample
-    }
-}
-
 /// Weights from the middle cell outwards to both sides, whole numbers whose sums with bytes are exact.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tent {
@@ -134,6 +122,11 @@ pub struct Tent {
 }
 
 impl Tent {
+    /// Shares of the middle cell and of those after it to either side; all of them with both sides make 1.
+    pub fn shares(&self) -> impl Iterator<Item = f64> {
+        self.weights.iter().map(|weight| weight / self.sum)
+    }
+
     /// Cells beside the middle one.
     pub fn reach(&self) -> usize {
         self.weights.len() - 1
@@ -337,17 +330,18 @@ impl LatticeShadow {
 
     /// Bytes that [`Self::tables`] returns and works in, at most.
     pub fn table_bytes(&self, columns: u32, rows: u32) -> usize {
-        // A cell is never narrower than a texel but by rounding, and mostly wider than two.
+        let (inks, inside) = (self.inks().len(), self.lattice.inside as usize);
         let tiles = |texels: u32| texels as usize / TILE_TEXELS as usize + 2;
-        let cells = |texels: u32| {
-            let most = tiles(texels) * MAX_CELLS as usize;
-            most.min(texels as usize + 4 * tiles(texels))
-        };
-        let inks = self.inks().len();
-        let side = MAX_CELLS as usize + 2 * self.tent.reach();
-        let tile = side * side * (1 + inks);
+        // Rounding and the second cell of a step add up to three per tile.
+        let cells =
+            |texels: u32| texels as usize * inside / TILE_TEXELS as usize + 3 * tiles(texels);
+        let read = inside + 3;
+        let around = (read + 2 * self.tent.reach()).pow(2);
+        // One row of tiles is kept, and a blur turns its cells around twice.
+        let kept = (tiles(columns) + 1) * (around + inks * read * read);
         inks * cells(columns) * cells(rows) * PASS_COUNT
-            + (tiles(columns) + 4) * tile
+            + kept
+            + 5 * around
             + (columns as usize + rows as usize) * size_of::<LatticeStep>()
     }
 
@@ -420,19 +414,21 @@ impl LatticeShadow {
         let reach = self.tent.reach() as i64;
         let reached = |part: &TilePart| part.read.start - reach..part.read.end + reach;
         let (cells_x, cells_y) = (reached(x), reached(y));
-        let jitter = |axis: usize| i64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][axis]) - 8;
-        let (across, down) = (
-            self.lattice.samples(x.tile, jitter(0)),
-            self.lattice.samples(y.tile, jitter(1)),
-        );
+        let place = |axis: usize, tile| {
+            self.lattice.placement(
+                tile,
+                SAMPLE_OFFSETS_SIXTEENTHS[pass][axis],
+                SAMPLES_PER_CELL,
+            )
+        };
+        let places = [place(0, x.tile), place(1, y.tile)];
         let width = (cells_x.end - cells_x.start) as usize;
         let mut covered = vec![0_u8; width * (cells_y.end - cells_y.start) as usize];
         let samples = 2 * cells_x.start..2 * cells_x.end;
-        let mut scan = RowScan::new(&self.silhouette, across, down.parts);
+        let mut scan = RowScan::new(&self.silhouette, places, 2 * cells_y.start..2 * cells_y.end);
         for (row, counts) in covered.chunks_exact_mut(width).enumerate() {
             for sample in 0..2 {
-                let at = down.at(2 * (cells_y.start + row as i64) + sample);
-                for span in scan.spans(at) {
+                for span in scan.spans(2 * (cells_y.start + row as i64) + sample) {
                     let from = span.start.max(samples.start) - samples.start;
                     let to = span.end.min(samples.end) - samples.start;
                     if from >= to {

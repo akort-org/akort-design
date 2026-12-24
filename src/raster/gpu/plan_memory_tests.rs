@@ -65,7 +65,7 @@ fn plain() -> PaintCmd {
 fn lattice_shadow(source: EffectSource) -> PaintCmd {
     PaintCmd::DropShadow {
         source,
-        color: ColorRgba::new(0.1, 0.2, 0.3, 0.5),
+        color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
         offset: [3.0, 4.0],
         radius: 6.0,
         spread: 0.0,

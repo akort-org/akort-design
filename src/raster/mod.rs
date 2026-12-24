@@ -39,8 +39,8 @@ pub(crate) use surface::{alloc_budgeted_mask, alloc_budgeted_pixmap};
 pub use svg_export::{SvgExportOutput, export_svg, export_svg_with_assets, export_svg_with_budget};
 use transforms::StandaloneTarget;
 pub(crate) use transforms::{
-    build_node_local_transform, compute_page_crop_bounds, covers_masked_siblings, resolve_occurrence_box,
-    resolve_standalone_target, transform2d_to_skia,
+    build_node_local_transform, compute_page_crop_bounds, covers_masked_siblings,
+    resolve_occurrence_box, resolve_standalone_target, transform2d_to_skia,
 };
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]

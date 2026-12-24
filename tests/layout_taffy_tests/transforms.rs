@@ -410,19 +410,16 @@ fn f58_render_bounds_cover_inside_stroked_line_and_blurred_overflowing_child() {
     );
 
     let b_arrow = map[&OccurrenceId::new("line-arrow")];
-    assert!(
-        b_arrow.render_x <= -24.0,
-        "line-arrow render_x should cover arrow length: got {}",
-        b_arrow.render_x
+    // The tips lie on the ends of the line; the heads are five weights long with equal sides.
+    assert_approx(b_arrow.render_x, 0.0, "line-arrow.rx");
+    assert_approx(
+        b_arrow.render_x + b_arrow.render_width,
+        100.0,
+        "line-arrow.right",
     );
     assert!(
-        b_arrow.render_x + b_arrow.render_width >= 124.0,
-        "line-arrow right bound should cover arrow length: got {}",
-        b_arrow.render_x + b_arrow.render_width
-    );
-    assert!(
-        b_arrow.render_height >= 24.0,
-        "line-arrow render_height should cover arrow head width: got {}",
+        (46.0..47.0).contains(&b_arrow.render_height),
+        "line-arrow render_height should cover the width of the heads: got {}",
         b_arrow.render_height
     );
 

@@ -76,7 +76,9 @@ impl Canvas {
             _ => return None,
         };
         let from_lattice = match cmd {
-            PaintCmd::DropShadow { spread, .. } => has_lattice(*source, radius, *spread),
+            PaintCmd::DropShadow { spread, .. } | PaintCmd::InnerShadow { spread, .. } => {
+                has_lattice(*source, radius, *spread)
+            }
             _ => false,
         };
         let path_radius =

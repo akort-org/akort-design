@@ -649,12 +649,12 @@ impl CpuTinySkiaBackend<'_> {
         spec: ShadowSpec,
         kind: ShadowKind,
     ) -> DesignResult<bool> {
-        let ShadowKind::Drop { show_behind_node } = kind else {
-            return Ok(false);
+        let own = match kind {
+            ShadowKind::Drop { show_behind_node } => ((!show_behind_node).then_some(own), false),
+            ShadowKind::Inner => (Some(own), true),
         };
         let view = surfaces.view();
         let place = (view, self.surface_rows(view, surfaces.size().1));
-        let own = (!show_behind_node).then_some(own);
         let surface = surfaces.target_and_clip();
         self.apply_raster_shadow(dl, surface, source, own, spec, place)
     }

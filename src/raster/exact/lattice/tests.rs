@@ -321,3 +321,22 @@ fn the_estimate_covers_the_tables_and_not_much_more() {
         }
     }
 }
+
+#[test]
+fn an_inner_shadow_is_what_the_light_of_its_hole_leaves() {
+    let ink = [0.0, 0.0, 0.0, 1.0];
+    let hole = || LatticeShadow::new(card([20.0, 20.0, 90.0, 80.0], 9.0), ink, 16.0, MODE);
+    let light = hole().tables(0..120, 0..110);
+    let shadow = hole().around_hole().tables(0..120, 0..110);
+    let mut cells = light
+        .cells
+        .iter()
+        .flatten()
+        .zip(shadow.cells.iter().flatten());
+    assert!(cells.all(|(light, shadow)| light + shadow == 255));
+    let far = shadow.evaluate(119, 109, 3)[3];
+    assert!(
+        (far - 1.0).abs() < 1e-6,
+        "all dark far from the hole: {far}"
+    );
+}

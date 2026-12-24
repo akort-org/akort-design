@@ -18,7 +18,7 @@ const TIED_RADIUS: f32 = 3.0;
 /// Canvas texels between a curve and its lines.
 const TOLERANCE: f64 = 0.002;
 
-/// Is a drop shadow with this blur and spread drawn from the lattice, unless it has a closed form?
+/// Is a shadow with this blur and spread drawn from the lattice, unless it has a closed form?
 pub(super) fn has_lattice(source: EffectSource, radius: f32, spread: f32) -> bool {
     radius.is_finite() && radius > 0.0 && source.kernel_spread(spread) == 0.0
 }
@@ -41,23 +41,27 @@ pub(super) fn lattice_reach_px(
     lattice_blur_px(radius, eff_scale)
 }
 
-/// A drop shadow of the display list.
+/// A shadow of the display list.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Caster {
-    /// What throws the shadow.
+    /// What throws the shadow, or the node and the hole of an inner one.
     pub(super) source: EffectSource,
     /// In canvas texels.
     pub(super) offset: [f64; 2],
     pub(super) radius: f32,
     pub(super) spread: f32,
     pub(super) color: ColorRgba,
+    /// Whether the shadow lies in the node, around the moved hole.
+    pub(super) is_inner: bool,
 }
 
-/// A shadow on the lattice and the box it can reach, in canvas texels.
+/// A shadow on the lattice and the box it can reach, in canvas texels; the box of the node for an inner one.
 #[derive(Debug)]
 pub(super) struct RasterShadow {
     pub(super) lattice: LatticeShadow,
     pub(super) reach: [f64; 4],
+    /// Premultiplied; tints the cells of an inner shadow, which are alphas.
+    pub(super) color: [f32; 4],
 }
 
 /// `None` for a shadow that keeps the Gaussian.
@@ -73,49 +77,17 @@ pub(super) fn raster_shadow(
     let [shift_x, shift_y] = scale.shift;
     let [offset_x, offset_y] = caster.offset;
     let viewport = scale.viewport;
-    let to_canvas = Affine::new([
+    let at_rest = Affine::new([
         f64::from(viewport.sx),
         f64::from(viewport.ky),
         f64::from(viewport.kx),
         f64::from(viewport.sy),
-        shift_x + offset_x,
-        shift_y + offset_y,
+        shift_x,
+        shift_y,
     ]);
-    let mut outlines = Outlines {
-        dl,
-        to_canvas,
-        bounds: [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ],
-    };
-    let silhouette = match caster.source {
-        EffectSource::Path {
-            path,
-            fill_rule,
-            transform,
-        }
-        | EffectSource::RoundRect {
-            path,
-            fill_rule,
-            transform,
-            ..
-        } => outlines.outline(path, fill_rule, transform)?,
-        EffectSource::SpreadPath {
-            spread_path,
-            fill_rule,
-            transform,
-            ..
-        } => outlines.outline(spread_path, fill_rule, transform)?,
-        EffectSource::Boolean(id) => {
-            let expr = dl.boolean(id).ok_or_else(|| {
-                DesignError::Internal(format!("display list has no boolean expression {}", id.0))
-            })?;
-            outlines.boolean(expr, 0)?
-        }
-    };
+    let to_canvas = Affine::translate((offset_x, offset_y)) * at_rest;
+    let mut outlines = Outlines::new(dl, to_canvas);
+    let silhouette = outlines.source(caster.source, true)?;
     let ColorRgba { r, g, b, a } = caster.color;
     let [r, g, b, a] = [r, g, b, a].map(|v| v.clamp(0.0, 1.0));
     let color = [r * a, g * a, b * a, a];
@@ -123,13 +95,36 @@ pub(super) fn raster_shadow(
     let silhouette = silhouette.unwrap_or_else(|| Silhouette::outline(&[], false));
     let [x0, y0, x1, y1] = outlines.bounds;
     let grow = lattice_reach_px(caster.source, caster.radius, caster.spread, scale.eff_scale);
-    let reach = if x0 <= x1 && y0 <= y1 {
-        [x0 - grow, y0 - grow, x1 + grow, y1 + grow]
-    } else {
-        [0.0; 4]
+    let grown = |[x0, y0, x1, y1]: [f64; 4], by: f64| {
+        if x0 <= x1 && y0 <= y1 {
+            [x0 - by, y0 - by, x1 + by, y1 + by]
+        } else {
+            [0.0; 4]
+        }
     };
-    let lattice = LatticeShadow::new(silhouette, color, radius, rounding);
-    Ok(Some(RasterShadow { lattice, reach }))
+    // The light in the hole of an inner shadow is blurred alone and tinted at the end.
+    let ink = if caster.is_inner {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        color
+    };
+    let lattice = LatticeShadow::new(silhouette, ink, radius, rounding);
+    if caster.is_inner {
+        let mut own = Outlines::new(dl, at_rest);
+        own.source(caster.source, false)?;
+        let (lattice, reach) = (lattice.around_hole(), grown(own.bounds, 1.0));
+        return Ok(Some(RasterShadow {
+            lattice,
+            reach,
+            color,
+        }));
+    }
+    let reach = grown([x0, y0, x1, y1], grow);
+    Ok(Some(RasterShadow {
+        lattice,
+        reach,
+        color,
+    }))
 }
 
 /// Brings outlines of the display list to the canvas and keeps the box around all of them.
@@ -139,7 +134,51 @@ struct Outlines<'d> {
     bounds: [f64; 4],
 }
 
-impl Outlines<'_> {
+impl<'d> Outlines<'d> {
+    fn new(dl: &'d DisplayList, to_canvas: Affine) -> Self {
+        Self {
+            dl,
+            to_canvas,
+            bounds: [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+        }
+    }
+
+    /// What casts a shadow, or the node itself.
+    fn source(&mut self, source: EffectSource, casts: bool) -> DesignResult<Option<Silhouette>> {
+        let (path, fill_rule, transform) = match source {
+            EffectSource::Path {
+                path,
+                fill_rule,
+                transform,
+            }
+            | EffectSource::RoundRect {
+                path,
+                fill_rule,
+                transform,
+                ..
+            } => (path, fill_rule, transform),
+            EffectSource::SpreadPath {
+                path,
+                spread_path,
+                fill_rule,
+                transform,
+            } => (if casts { spread_path } else { path }, fill_rule, transform),
+            EffectSource::Boolean(id) => {
+                let expr = self.dl.boolean(id).ok_or_else(|| {
+                    let message = format!("display list has no boolean expression {}", id.0);
+                    DesignError::Internal(message)
+                })?;
+                return self.boolean(expr, 0);
+            }
+        };
+        self.outline(path, fill_rule, transform)
+    }
+
     /// `None` without a path.
     fn outline(
         &mut self,

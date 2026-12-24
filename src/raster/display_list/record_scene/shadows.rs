@@ -12,7 +12,7 @@ use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{BooleanExpr, EffectSource, PaintCmd, PathData, PathFillRule, PathId};
-use super::closed_form::{Content, ShadowShape, ShadowSide, closed_form_rect, visible_strokes};
+use super::closed_form::{Content, ShadowShape, closed_form_rect, visible_strokes};
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
 
@@ -358,9 +358,7 @@ pub(super) fn settle_shadows(
         let spread = painted_spread(node, shadow.spread);
         let new = spread_source(ctx, node, source, size, shadow.side.outset(spread))?;
         ctx.builder.set_shadow_source(command, new)?;
-        let is_exact = shadow.side == ShadowSide::Drop
-            && has_lattice(new, shadow.radius, spread)
-            && is_exact_radius(shadow.radius);
+        let is_exact = has_lattice(new, shadow.radius, spread) && is_exact_radius(shadow.radius);
         if shadow.is_blurred() && !is_exact {
             report_gaussian(ctx, node, effect)?;
         }

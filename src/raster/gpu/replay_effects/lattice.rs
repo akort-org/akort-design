@@ -1,4 +1,4 @@
-//! Drop shadows without a closed form: one cover per shadow that interpolates the cells of `exact::lattice`.
+//! Shadows without a closed form: one cover per shadow that interpolates the cells of `exact::lattice`.
 
 use std::sync::Arc;
 
@@ -17,11 +17,11 @@ use crate::error::DesignResult;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::CanvasScale;
 use crate::raster::exact::PASS_COUNT;
-use crate::raster::exact::lattice::{LatticeShadow, LatticeTables};
-use crate::raster::raster_shadow::{Caster, raster_shadow};
+use crate::raster::exact::lattice::LatticeTables;
+use crate::raster::raster_shadow::{Caster, RasterShadow, raster_shadow};
 use crate::raster::transform2d_to_skia;
 
-const UNIFORM_BYTES: usize = 64;
+const UNIFORM_BYTES: usize = 80;
 const STEP_BYTES: usize = 12;
 const CELL_BYTES: usize = 4;
 /// Per sample: two steps, the noise, the backdrop, the own shape and four cells for each of at most four planes.
@@ -64,14 +64,23 @@ impl LatticePipelines {
     }
 }
 
-/// Draws a drop shadow, hidden by the node itself unless `behind_node`; `false` asks for the Gaussian.
+/// Which samples of a node its shadow covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnSamples {
+    /// The shadow shows behind the node as well.
+    All,
+    Outside,
+    Inside,
+}
+
+/// Draws a drop shadow, or an inner one if it covers the samples `Inside`; `false` asks for the Gaussian.
 pub(super) fn draw_raster_shadow(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
     dl: &DisplayList,
     shadow: &Shadow,
     offset: [f64; 2],
-    behind_node: bool,
+    shown: OwnSamples,
 ) -> DesignResult<bool> {
     let viewport = transform2d_to_skia(session.viewport_ts);
     let scale = CanvasScale {
@@ -85,6 +94,7 @@ pub(super) fn draw_raster_shadow(
         radius: shadow.radius,
         spread: shadow.spread,
         color: shadow.color,
+        is_inner: shown == OwnSamples::Inside,
     };
     let Some(found) = raster_shadow(dl, caster, scale, session.rounding)? else {
         return Ok(false);
@@ -94,8 +104,14 @@ pub(super) fn draw_raster_shadow(
         return Ok(true);
     };
     let own = match shadow.source {
-        _ if behind_node => None,
-        EffectSource::Boolean(id) => boolean_samples(session, draw, dl, id, Region::of(seen))?,
+        _ if shown == OwnSamples::All => None,
+        EffectSource::Boolean(id) => {
+            let own = boolean_samples(session, draw, dl, id, Region::of(seen))?;
+            if own.is_none() && shown == OwnSamples::Inside {
+                return Ok(true);
+            }
+            own
+        }
         EffectSource::Path {
             path,
             fill_rule,
@@ -115,23 +131,23 @@ pub(super) fn draw_raster_shadow(
         } => {
             let canvas_ts = session.canvas_ts(transform)?;
             let outline = session.flatten(path_data(dl, path)?, fill_rule, &canvas_ts)?;
-            session.push_clip(Arc::new(outline), true)?;
-            cover(session, &found.lattice, region, shadow, None)?;
+            session.push_clip(Arc::new(outline), shown == OwnSamples::Outside)?;
+            cover(session, &found, region, shadow, (None, shown))?;
             session.pop_clip()?;
             return Ok(true);
         }
     };
-    cover(session, &found.lattice, region, shadow, own)?;
+    cover(session, &found, region, shadow, (own, shown))?;
     Ok(true)
 }
 
-/// `own` hides the shadow sample by sample and starts at the given pixel of the frame.
+/// `own` bounds the shadow sample by sample as `shown` says and starts at the given pixel of the frame.
 fn cover(
     session: &mut GpuReplaySession<'_>,
-    lattice: &LatticeShadow,
+    found: &RasterShadow,
     region: Region,
     shadow: &Shadow,
-    own: Option<(wgpu::TextureView, [i32; 2])>,
+    (own, shown): (Option<(wgpu::TextureView, [i32; 2])>, OwnSamples),
 ) -> DesignResult<()> {
     let Some(visible) = session.visible_area(region.min, region.max)? else {
         return Ok(());
@@ -139,10 +155,10 @@ fn cover(
     session.charge(covers_cost(1, SAMPLE_LOADS, visible.size()))?;
     let origin = session.current_frame()?.origin;
     let [width, height] = visible.size();
-    let bytes = lattice.table_bytes(width, height);
+    let bytes = found.lattice.table_bytes(width, height);
     let host = session.with_reclaim(|s| s.budget.try_reserve(bytes))?;
     let first = [0, 1].map(|axis: usize| origin[axis] + visible.min[axis] as i32);
-    let tables = lattice.tables(
+    let tables = found.lattice.tables(
         first[0]..first[0] + width as i32,
         first[1]..first[1] + height as i32,
     );
@@ -161,9 +177,15 @@ fn cover(
         out.write_vec4_u32([
             tables.height,
             blend_mode_id(shadow.blend_mode),
-            u32::from(own.is_some()),
-            0,
-        ])
+            match shown {
+                _ if own.is_none() => 0,
+                OwnSamples::All => 0,
+                OwnSamples::Outside => 1,
+                OwnSamples::Inside => 2,
+            },
+            u32::from(shown == OwnSamples::Inside),
+        ])?;
+        out.write_vec4_f32(found.color)
     })?;
     drop((tables, host));
     let backdrop = session.copy_backdrop_msaa(visible)?;

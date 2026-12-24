@@ -8,7 +8,7 @@ use super::super::replay_state::GpuReplaySession;
 use super::blur::{MIN_SIGMA, blur_reach, blur_seen, blur_support, is_large_blur};
 use super::cells::{composite_inside, sample_cells};
 use super::composite::composite_image;
-use super::lattice::draw_raster_shadow;
+use super::lattice::{OwnSamples, draw_raster_shadow};
 use super::passes::{
     HoleSpread, Region, composite_pass, inner_shadow_region, inverted_mask, region_uniform,
     spread_mask, spread_mask_in, view_of,
@@ -112,7 +112,12 @@ pub fn draw_drop_shadow(
         let ink = (shadow.color, shadow.blend_mode);
         return draw_hard_shadow(session, dl, outlines, offset, kind, ink);
     }
-    if draw_raster_shadow(session, draw, dl, &shadow, offset, show_behind_node)? {
+    let shown = if show_behind_node {
+        OwnSamples::All
+    } else {
+        OwnSamples::Outside
+    };
+    if draw_raster_shadow(session, draw, dl, &shadow, offset, shown)? {
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();
@@ -177,6 +182,9 @@ pub fn draw_inner_shadow(
     if let Some(outlines) = hard_outlines(shadow.source, kernel.0, kernel.1) {
         let ink = (shadow.color, shadow.blend_mode);
         return draw_hard_shadow(session, dl, outlines, kernel.2, HardShadow::Inner, ink);
+    }
+    if draw_raster_shadow(session, draw, dl, &shadow, kernel.2, OwnSamples::Inside)? {
+        return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, dl, &own)? else {

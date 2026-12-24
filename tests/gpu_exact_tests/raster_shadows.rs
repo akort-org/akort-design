@@ -7,7 +7,7 @@ use akort_design::raster::display_list::{
 use akort_design::raster::exact::lattice::{LatticeShadow, Silhouette};
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
-use akort_design::raster::exact::{dithered, over, store};
+use akort_design::raster::exact::{dithered, dithered_rest, over, store};
 use akort_design::raster::gpu::ForcedSlices;
 
 use super::harness::{Canvas, Gpu, MODES, View, assert_exact, fill, four_passes, list, rect_path};
@@ -32,38 +32,57 @@ struct Case {
     op: Option<BooleanOp>,
     radius: f32,
     behind: bool,
+    inner: bool,
 }
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 8] = [
     Case {
         op: None,
         radius: 2.0,
         behind: false,
+        inner: false,
     },
     Case {
         op: None,
         radius: 108.0,
         behind: true,
+        inner: false,
     },
     Case {
         op: None,
         radius: 6.0,
         behind: false,
+        inner: false,
     },
     Case {
         op: Some(BooleanOp::Union),
         radius: 4.0,
         behind: false,
+        inner: false,
     },
     Case {
         op: Some(BooleanOp::Exclude),
         radius: 12.5,
         behind: false,
+        inner: false,
     },
     Case {
         op: Some(BooleanOp::Subtract),
         radius: 40.0,
         behind: true,
+        inner: false,
+    },
+    Case {
+        op: None,
+        radius: 9.0,
+        behind: false,
+        inner: true,
+    },
+    Case {
+        op: Some(BooleanOp::Subtract),
+        radius: 5.0,
+        behind: false,
+        inner: true,
     },
 ];
 
@@ -93,14 +112,26 @@ fn scene(case: Case) -> DisplayList {
                 EffectSource::Boolean(builder.push_boolean(expr).unwrap())
             }
         };
-        let shadow = PaintCmd::DropShadow {
-            source,
-            color: ColorRgba::new(r, g, b, a),
-            offset: OFFSET,
-            radius: case.radius,
-            spread: 0.0,
-            show_behind_node: case.behind,
-            blend_mode: BlendMode::Normal,
+        let (color, radius) = (ColorRgba::new(r, g, b, a), case.radius);
+        let shadow = if case.inner {
+            PaintCmd::InnerShadow {
+                source,
+                color,
+                offset: OFFSET,
+                radius,
+                spread: 0.0,
+                blend_mode: BlendMode::Normal,
+            }
+        } else {
+            PaintCmd::DropShadow {
+                source,
+                color,
+                offset: OFFSET,
+                radius,
+                spread: 0.0,
+                show_behind_node: case.behind,
+                blend_mode: BlendMode::Normal,
+            }
         };
         builder.push_cmd(shadow).unwrap();
     })
@@ -123,9 +154,18 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
         },
     };
     let [r, g, b, a] = INK;
-    let color = [r * a, g * a, b * a, a];
+    let color = if case.inner {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [r * a, g * a, b * a, a]
+    };
     let radius = f64::from(case.radius) * 2.0;
     let shadow = LatticeShadow::new(silhouette, color, radius, VIEW.rounding);
+    let shadow = if case.inner {
+        shadow.around_hole()
+    } else {
+        shadow
+    };
     let size = VIEW.size.map(|side| side as i32 * 2);
     let tables = shadow.tables(0..size[0], 0..size[1]);
     let noise = NoiseTile::get().unwrap();
@@ -141,11 +181,21 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
             Some(BooleanOp::Exclude) => in_a != in_b,
         };
         let seen = tables.evaluate(x as usize, y as usize, pass);
-        if seen[3] <= 0.0 || (is_own && !case.behind) {
+        let is_cut = if case.inner {
+            !is_own
+        } else {
+            is_own && !case.behind
+        };
+        if seen[3] <= 0.0 || is_cut {
             return PAPER;
         }
         let offset = noise.at(x as u32, y as u32);
-        over(dithered(seen, offset).map(store), PAPER)
+        let source = if case.inner {
+            dithered_rest([r * a, g * a, b * a, a], seen[3], offset)
+        } else {
+            dithered(seen, offset)
+        };
+        over(source.map(store), PAPER)
     })
 }
 

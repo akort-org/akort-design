@@ -578,7 +578,8 @@ fn gpu_inner_shadows_report_booleans_over_the_sample_clip_caps() {
     ] {
         let expr = combine(op, (0..count as u32).map(leaf).collect());
         let source = EffectSource::Boolean(BooleanId(0));
-        let commands = vec![fill(PathId(0), RED), inner_shadow(source, [1.0, 2.0], 0.0)];
+        // A spread keeps the Gaussian; the lattice needs no clips.
+        let commands = vec![fill(PathId(0), RED), inner_shadow(source, [1.0, 2.0], 1.0)];
         let dl = boolean_list(&strips, expr, commands);
         let (pixels, found) = rig.render(&dl);
         let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();

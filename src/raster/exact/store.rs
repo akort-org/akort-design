@@ -36,6 +36,16 @@ pub fn dithered(color: [f32; 4], offset: f32) -> [f32; 4] {
     [red, green, blue, if is_opaque { 1.0 } else { alpha }]
 }
 
+/// S9 for an inner shadow blurred as a picture: `rest` is the part of the light that is missing, and the noise lies on that light.
+pub fn dithered_rest(ink: [f32; 4], rest: f32, offset: f32) -> [f32; 4] {
+    let shown = if rest >= FULL_ALPHA {
+        1.0
+    } else {
+        (rest - offset).abs()
+    };
+    ink.map(|channel| channel * shown)
+}
+
 /// S2: a stored premultiplied source over a premultiplied destination.
 pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
     let transparency = 255 - u32::from(source[3]);

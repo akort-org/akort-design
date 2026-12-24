@@ -291,7 +291,7 @@ pub fn blurred(values: &[u8], width: usize, tent: &Tent, gain: f64) -> Vec<u8> {
     tent.blur_down(&transposed(&half, height), half.len() / height, 1.0)
 }
 
-/// A drop shadow drawn this way.
+/// A shadow drawn this way.
 #[derive(Debug, Clone)]
 pub struct LatticeShadow {
     silhouette: Silhouette,
@@ -301,6 +301,8 @@ pub struct LatticeShadow {
     rounding: FigmaRounding,
     lattice: Lattice,
     tent: Tent,
+    /// Whether the silhouette lets light in and the ink is what is left of it.
+    is_hole: bool,
 }
 
 /// The blurred cells of the tiles under a part of the canvas, and where each of its columns and rows reads them.
@@ -395,6 +397,15 @@ impl LatticeShadow {
             rounding,
             lattice,
             tent: lattice.tent(),
+            is_hole: false,
+        }
+    }
+
+    /// The inner shadow of a node, whose `silhouette` is the hole that lets the light in.
+    pub fn around_hole(self) -> Self {
+        Self {
+            is_hole: true,
+            ..self
         }
     }
 
@@ -487,6 +498,15 @@ impl LatticeShadow {
                     above[at] = tile;
                 }
                 upper = Some(y);
+            }
+        }
+        if self.is_hole {
+            let size = stride * height;
+            for (plane, ink) in inks.iter().enumerate() {
+                let ink = store(*ink);
+                for cell in &mut tables.cells[plane * size..(plane + 1) * size] {
+                    *cell = cell.map(|light| ink.saturating_sub(light));
+                }
             }
         }
         tables

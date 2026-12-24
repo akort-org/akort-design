@@ -1,4 +1,4 @@
-// Drop shadows without a closed form: reads the blurred cells of raster/exact/lattice.rs with the steps of `LatticeTables::evaluate`.
+// Shadows without a closed form: reads the blurred cells of raster/exact/lattice.rs with the steps of `LatticeTables::evaluate`.
 
 struct LatticeUniform {
     origin: vec2<i32>, // root texel of the frame's first pixel
@@ -9,7 +9,9 @@ struct LatticeUniform {
     planes: vec4<u32>, // of each channel, or NO_PLANE
     height: u32,       // rows per plane
     blend_mode: u32,   // `pack.rs::blend_mode_id`
-    has_own: u32,
+    own_use: u32, // 0 without `own`, 1 to stay out of it, 2 to stay in it
+    is_inner: u32,
+    color: vec4<f32>, // premultiplied; tints an inner shadow, whose cells are alphas
 }
 
 // Byte layout frozen by `upload_tables` in replay_effects/lattice.rs.
@@ -77,10 +79,11 @@ fn evaluate(texel: vec2<i32>, s: u32) -> vec4<f32> {
     return unfused(vec4<f32>(sum) * PART_TO_UNIT);
 }
 
-fn is_in_own(pixel: vec2<i32>, s: u32) -> bool {
+fn is_cut(pixel: vec2<i32>, s: u32) -> bool {
     let at = pixel - u.own_corner;
     let inside = all(at >= vec2<i32>(0)) && all(at < vec2<i32>(textureDimensions(own)));
-    return u.has_own != 0u && inside && textureLoad(own, at, s).r >= 0.5;
+    let is_own = u.own_use != 0u && inside && textureLoad(own, at, s).r >= 0.5;
+    return select(is_own, !is_own, u.own_use == 2u);
 }
 
 @fragment
@@ -90,9 +93,15 @@ fn fs_lattice(
 ) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(floor(pos.xy)) + u.origin;
     let color = evaluate(texel, s);
-    if color.a <= 0.0 || is_in_own(vec2<i32>(pos.xy), s) {
+    if color.a <= 0.0 || is_cut(vec2<i32>(pos.xy), s) {
         discard;
     }
-    let source = dithered(color, noise_at(noise_tile, texel));
+    let noise = noise_at(noise_tile, texel);
+    var source = dithered(color, noise);
+    if u.is_inner != 0u {
+        // `dithered_rest` in store.rs: the noise is on the light that the hole lets in.
+        let shown = select(abs(color.a - noise.offset), 1.0, color.a >= FULL_ALPHA);
+        source = unfused(u.color * shown);
+    }
     return blend_over_texel(u.blend_mode, source, textureLoad(backdrop, vec2<i32>(pos.xy), s));
 }

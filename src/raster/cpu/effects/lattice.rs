@@ -1,4 +1,4 @@
-//! Drop shadows without a closed form, read from the blurred cells of `exact::lattice`.
+//! Shadows without a closed form, read from the blurred cells of `exact::lattice`.
 
 use tiny_skia::{Mask, Pixmap};
 
@@ -6,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{PASS_COUNT, dithered, store};
+use crate::raster::exact::{PASS_COUNT, dithered, dithered_rest, store};
 use crate::raster::raster_shadow::{Caster, raster_shadow};
 
 use super::tent::blend_samples;
@@ -16,13 +16,13 @@ use super::{
 };
 
 impl CpuTinySkiaBackend<'_> {
-    /// `false` asks for the Gaussian; `own` hides the shadow unless it is `None`.
+    /// `false` asks for the Gaussian; `own` hides a drop shadow unless it is `None`, and bounds one that `is_inner`.
     pub(in crate::raster::cpu) fn apply_raster_shadow(
         &mut self,
         dl: &DisplayList,
         (target, clip): (&mut Pixmap, Option<&Mask>),
         source: EffectSource,
-        own: Option<ShadowSource<'_>>,
+        (own, is_inner): (Option<ShadowSource<'_>>, bool),
         spec: ShadowSpec,
         (view, rows): (ReplayView, Option<(u32, u32)>),
     ) -> DesignResult<bool> {
@@ -34,6 +34,7 @@ impl CpuTinySkiaBackend<'_> {
             radius: spec.radius,
             spread: spec.spread,
             color: spec.color,
+            is_inner,
         };
         let (width, height) = (target.width(), target.height());
         let frame = CanvasFrame::new(view, dl.crop_bounds);
@@ -76,7 +77,8 @@ impl CpuTinySkiaBackend<'_> {
                 let to = (region.min_y as usize + row) * stride + region.min_x as usize + column;
                 let covered = own.map_or(0, |own| own[row * columns as usize + column]);
                 let seen = clip.map_or(255, |mask| mask[to]);
-                let cover = f32::from(255 - covered) / 255.0 * (f32::from(seen) / 255.0);
+                let shown = if is_inner { covered } else { 255 - covered };
+                let cover = f32::from(shown) / 255.0 * (f32::from(seen) / 255.0);
                 if cover <= 0.0 {
                     continue;
                 }
@@ -93,7 +95,12 @@ impl CpuTinySkiaBackend<'_> {
                     if color[3] <= 0.0 {
                         return [0; 4];
                     }
-                    dithered(color, offset).map(|channel| store(channel * cover))
+                    let shown = if is_inner {
+                        dithered_rest(found.color, color[3], offset)
+                    } else {
+                        dithered(color, offset)
+                    };
+                    shown.map(|channel| store(channel * cover))
                 });
                 pixels[to] = blend_samples(spec.blend_mode, sources, pixels[to]);
             }

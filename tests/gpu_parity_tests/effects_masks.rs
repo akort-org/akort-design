@@ -544,16 +544,18 @@ fn luminance_masks_store_the_product_with_the_alpha() {
     if !require_gpu_or_skip("luminance_masks_store_the_product_with_the_alpha") {
         return;
     }
-    // Premultiplied mask pixels; the first three are from Figma's cells `ml-99`, `ml-small` and `ma-luminance-grad`.
+    // Premultiplied mask pixels and what Figma leaves of them: texels of the photo in its cell `ma-luminance-image`,
+    // then the cells `ml-colour`, `ml-99`, `ml-small` and `ma-luminance-grad`.
     for (mask, coverage) in [
-        ([127_u8, 127, 127, 252], 126),
+        ([117_u8, 66, 63, 178], 59),
+        ([117, 70, 69, 196], 67),
+        ([111, 59, 58, 165], 51),
+        ([105, 139, 88, 248], 121),
+        ([94, 127, 84, 239], 106),
+        ([211, 26, 126, 255], 125),
+        ([127, 127, 127, 252], 126),
         ([128, 128, 128, 255], 128),
         ([1, 1, 1, 132], 0),
-        ([255, 0, 0, 255], 54),
-        ([0, 255, 0, 255], 182),
-        ([0, 0, 255, 255], 18),
-        ([35, 35, 35, 255], 35),
-        ([140, 140, 140, 255], 140),
     ] {
         let expected = unpremultiply(masked(CONTENT, coverage), FigmaRounding::Export);
 

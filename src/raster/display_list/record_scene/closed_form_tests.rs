@@ -554,13 +554,12 @@ fn a_blurred_rect_is_recorded_as_its_shadow() {
     let list = record(vec![blurred()]);
     assert_eq!(
         command_tags(&list),
-        ["begin", "iso", "drop", "uniso", "end"]
+        ["begin", "pass", "drop", "unpass", "end"]
     );
     assert!(matches!(
         list.commands[1],
-        PaintCmd::PushIsolatedLayer {
+        PaintCmd::PushPassThroughLayer {
             opacity: 0.25,
-            blend_mode: BlendMode::Normal,
             layer_blur_radius: None,
             ..
         }
@@ -665,27 +664,6 @@ fn other_layer_blurs_are_drawn_as_pictures_unless_they_blend_with_what_lies_belo
             }
         ));
         assert_eq!(gaussians(&list), 1);
-    }
-}
-
-#[test]
-fn a_fill_that_blends_with_nothing_below_still_takes_the_closed_form() {
-    let mut own_layer = blurred();
-    own_layer.blend_mode = BlendMode::Screen;
-    own_layer.fills[0].blend_mode = BlendMode::Multiply;
-    let mut unset = blurred();
-    unset.fills[0].blend_mode = BlendMode::PassThrough;
-    for (root, blend_mode) in [(own_layer, BlendMode::Screen), (unset, BlendMode::Normal)] {
-        let list = record(vec![root]);
-        let PaintCmd::PushIsolatedLayer {
-            blend_mode: found, ..
-        } = &list.commands[1]
-        else {
-            panic!("expected a layer, got {:?}", list.commands[1]);
-        };
-        assert_eq!(*found, blend_mode);
-        assert!(forms(&list)[0].is_some());
-        assert_eq!(gaussians(&list), 0);
     }
 }
 

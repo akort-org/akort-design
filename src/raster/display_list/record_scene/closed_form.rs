@@ -366,7 +366,7 @@ pub(super) fn blurred_rect(
     let PaintKind::Solid { color, .. } = &fill.kind else {
         return Ok(None);
     };
-    // The lowest fill of a pass-through node blends with what lies below the node, which a shadow in a layer cannot.
+    // The lowest fill of a pass-through node blends with what lies below the node, which a plain shadow cannot.
     if node.blend_mode == BlendMode::PassThrough && !is_plain(fill.blend_mode) {
         return Ok(None);
     }
@@ -472,7 +472,15 @@ pub(in crate::raster::display_list) fn blurred_rect_outline(
         return None;
     };
     let opens = commands.get(at.checked_sub(1)?)?;
-    let is_alone = matches!(opens, PaintCmd::PushIsolatedLayer { .. })
-        && matches!(commands.get(at + 1)?, PaintCmd::PopIsolatedLayer);
+    let is_alone = matches!(
+        (opens, commands.get(at + 1)?),
+        (
+            PaintCmd::PushIsolatedLayer { .. },
+            PaintCmd::PopIsolatedLayer
+        ) | (
+            PaintCmd::PushPassThroughLayer { .. },
+            PaintCmd::PopPassThroughLayer
+        )
+    );
     (is_alone && color.a > 0.0).then_some((*path, *fill_rule, *transform))
 }

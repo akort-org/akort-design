@@ -434,11 +434,11 @@ fn subtree_cull_bounds(
 }
 
 fn pass_through_roi_bounds(
-    doc: &AkDesignDocument,
-    resolved: &ResolvedView,
+    ctx: &RecordContext<'_>,
     occ: &ResolvedOccurrence<'_>,
     frame: NodeFrame,
 ) -> Option<[f32; 4]> {
+    let (doc, resolved) = (ctx.doc, ctx.resolved);
     if subtree_has_unbounded_ink(doc, resolved, occ, &mut BTreeSet::new()) {
         return None;
     }
@@ -502,6 +502,9 @@ fn record_layers_and_content(
     let mut bg_blurs = collect_background_blurs(ctx, node, &mut shape, frame.world_ts)?;
     let has_layer_compositing = layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4;
     let opacity = node.opacity.clamp(0.0, 1.0);
+    // Children are stored in page space; `move_page_bounds` moves the bounds of a layer to the scene.
+    let mut on_page = frame;
+    on_page.world_ts = ctx.to_page_space(frame.world_ts);
 
     if let Some((effect, radius)) = layer_blur {
         let content = shown_content(ctx, occ, frame, true);
@@ -510,18 +513,29 @@ fn record_layers_and_content(
             blurred => blurred,
         };
         if let Some(blurred) = blurred {
-            ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
-                opacity,
-                blend_mode: match node.blend_mode {
-                    BlendMode::PassThrough => BlendMode::Normal,
-                    other => other,
-                },
-                layer_blur_radius: None,
-                bg_blurs,
-                bounds_hint: None,
-            })?;
+            // The node has no other effect.
+            debug_assert!(bg_blurs.is_empty());
+            let (open, close) = if node.blend_mode == BlendMode::PassThrough {
+                let open = PaintCmd::PushPassThroughLayer {
+                    opacity,
+                    layer_blur_radius: None,
+                    max_bg_blur_radius: 0.0,
+                    roi_scene_bounds: pass_through_roi_bounds(ctx, occ, on_page),
+                };
+                (open, PaintCmd::PopPassThroughLayer)
+            } else {
+                let open = PaintCmd::PushIsolatedLayer {
+                    opacity,
+                    blend_mode: node.blend_mode,
+                    layer_blur_radius: None,
+                    bg_blurs,
+                    bounds_hint: None,
+                };
+                (open, PaintCmd::PopIsolatedLayer)
+            };
+            ctx.builder.push_cmd(open)?;
             ctx.builder.push_cmd(blurred)?;
-            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+            ctx.builder.push_cmd(close)?;
             return Ok(());
         }
         if node.blend_mode != BlendMode::PassThrough && !is_exact_radius(radius) {
@@ -534,10 +548,7 @@ fn record_layers_and_content(
         return record_node_content(ctx, occ, frame, shape);
     }
     let (open, close) = if node.blend_mode == BlendMode::PassThrough {
-        // Children are stored in page space; `move_page_bounds` moves the result to the scene.
-        let mut on_page = frame;
-        on_page.world_ts = ctx.to_page_space(frame.world_ts);
-        let roi_scene_bounds = pass_through_roi_bounds(ctx.doc, ctx.resolved, occ, on_page);
+        let roi_scene_bounds = pass_through_roi_bounds(ctx, occ, on_page);
         if let Some((effect, radius)) = layer_blur {
             let layer = BlurredGroup {
                 opacity,

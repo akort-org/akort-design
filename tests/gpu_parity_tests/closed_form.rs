@@ -102,6 +102,26 @@ fn a_blurred_fill_keeps_its_blend_mode_on_both_backends() {
     assert_eq!(plain, [(covered, false); 2]);
 }
 
+/// Figma's cell `lb-fade` in `BL2-layer-blur`: alpha 91, where a layer that starts empty gives 92.
+#[test]
+fn a_faded_blurred_rect_fades_the_pixels_below_it_on_both_backends() {
+    if !require_gpu_or_skip("a_faded_blurred_rect_fades_the_pixels_below_it") {
+        return;
+    }
+    let mut rect = filled("rect", NodeKind::Rectangle, [20.0, 20.0, 60.0, 60.0], BLUE);
+    rect.effects = vec![effect(EffectKind::LayerBlur { radius: 8.0 })];
+    rect.opacity = 0.5;
+    let mut scene = clipped_board([100.0, 100.0], rect);
+    for background in [None, Some(ColorRgba::new(1.0, 0.8, 0.0, 1.0))] {
+        scene.background = background;
+        for scale in [1.0, 2.0] {
+            scene.scale = scale;
+            let name = format!("a faded blurred rect over {background:?} at {scale}x");
+            assert_parity(&name, &scene);
+        }
+    }
+}
+
 #[test]
 fn no_shadow_of_any_size_fails_a_render() {
     if !require_gpu_or_skip("no_shadow_of_any_size_fails_a_render") {

@@ -331,7 +331,7 @@ fn a_vector_mask_cuts_with_its_drop_shadow_and_its_blur() {
     let blur = effect(EffectKind::LayerBlur { radius: 6.0 });
     let (alpha, vector) = (MaskKind::Alpha, MaskKind::Vector);
     assert_eq!(tags_of(vec![shadow(true)]), (alpha, vec!["drop", "fill"]));
-    assert_eq!(tags_of(vec![blur]), (alpha, vec!["iso", "drop", "uniso"]));
+    assert_eq!(tags_of(vec![blur]), (alpha, vec!["pass", "drop", "unpass"]));
     assert_eq!(tags_of(vec![shadow(false)]), (vector, vec![]));
 }
 

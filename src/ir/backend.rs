@@ -153,14 +153,12 @@ pub fn gpu_fallback_diag(reason: &str) -> CapabilityDiagnostic {
     }
 }
 
-/// Said once by every render that the CPU draws, whether it was asked for or stepped in for the GPU.
-///
-/// It names the rules that only the GPU backend has, and shrinks as the CPU gets them.
+/// Said once by a render that the CPU draws if it holds something that only the GPU backend draws by Figma's rules.
 pub fn cpu_approximation_diag() -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: "CpuRenderApproximation".to_owned(),
         node_id: None,
-        message: "the CPU backend only comes close to Figma's pixels in glass: its blur reads the finished canvas, where Figma draws once more what lies behind it; the GPU backend has this rule".to_owned(),
+        message: "the CPU backend only comes close to Figma's pixels in icons that are drawn as SVG pictures, whose edges it antialiases in its own way and not in four passes".to_owned(),
     }
 }
 

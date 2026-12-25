@@ -164,6 +164,7 @@ pub(super) fn resolve_bg_blur(
         rounded: dl.rounded_rect(spec.path),
         fill_rule: spec.fill_rule,
         place: view.place(spec.transform),
+        transform: spec.transform,
         radius: spec.radius,
         is_rect: spec.is_rect,
         is_upright: is_upright_glass(spec.transform),

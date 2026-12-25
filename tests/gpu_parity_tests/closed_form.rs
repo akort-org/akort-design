@@ -7,9 +7,7 @@ use akort_design::raster::RenderBackend;
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::{FigmaRounding, dithered, over, pass_store, store};
 
-use crate::{
-    ANTIALIASED, Scene, assert_parity, effect, filled, has_diag, pixel_at, require_gpu_or_skip,
-};
+use crate::{Scene, assert_parity, effect, filled, has_diag, pixel_at, require_gpu_or_skip};
 
 const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const GAUSSIAN: &str = "BlurKernelApproximation";
@@ -63,7 +61,7 @@ fn corners_that_hardly_exceed_half_the_side_render_on_both_backends() {
         let name = format!("nearly full corners of {}", node.id);
         let mut scene = clipped_board([160.0, 100.0], node);
         scene.scale = 2.0;
-        let (gpu, _) = assert_parity(&name, &scene, ANTIALIASED);
+        let (gpu, _) = assert_parity(&name, &scene);
         assert!(gpu.diagnostics.is_empty(), "{:?}", gpu.diagnostics);
     }
 }

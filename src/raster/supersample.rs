@@ -9,7 +9,7 @@ use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 
 use super::coverage::Passes;
 use super::cpu::{CpuReplayParams, CpuTinySkiaBackend};
-use super::display_list::DisplayList;
+use super::display_list::{DisplayList, PaintCmd};
 use super::exact::image_levels::ImageSampling;
 use super::exact::{PASS_BLEND_STEPS, PASS_COUNT, blend_pass, pass_store_table};
 use super::halo::compute_supersample_halo_pad;
@@ -419,6 +419,10 @@ impl<'a> Rasterizer<'a> {
             }
         }
         let replay_diagnostics = scene.diagnostics;
+        let has_picture = |cmd: &PaintCmd| matches!(cmd, PaintCmd::DrawSvgIcon { .. });
+        let approximation = (display_list.commands.iter())
+            .any(has_picture)
+            .then(cpu_approximation_diag);
 
         // Release IR and decoded-image reservations before PNG encoding charges the same budget.
         drop(scene.backend);
@@ -426,7 +430,7 @@ impl<'a> Rasterizer<'a> {
 
         let mut diagnostics = recorded_diagnostics;
         let replayed = fallback_diags.into_iter().chain(replay_diagnostics);
-        let about_backend = backend_diag.into_iter().chain([cpu_approximation_diag()]);
+        let about_backend = backend_diag.into_iter().chain(approximation);
         extend_diagnostics_dedup(&mut diagnostics, replayed.chain(about_backend));
 
         finalize_raster_output(

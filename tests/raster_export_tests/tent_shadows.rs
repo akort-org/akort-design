@@ -11,9 +11,6 @@ use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
 use akort_design::raster::exact::{FigmaRounding, blend_passes, dithered, over, pass_store, store};
 use akort_design::raster::{RasterOptions, RasterOutput, Rasterizer};
 
-/// What every render of the CPU says.
-const CPU_ONLY: &str = "CpuRenderApproximation";
-
 /// Reaches 696 texels at @2x, like the largest shadow of the dashstack suite.
 const BLUR: f32 = 174.0;
 const OFFSET_Y: f32 = 9.0;
@@ -197,8 +194,7 @@ fn corners_that_hardly_exceed_half_the_side_render() {
     }));
     for node in [pill, circle] {
         let out = render_plain(node, [1.0; 4], 2.0);
-        let codes = out.diagnostics.iter().map(|d| d.code.as_str());
-        assert!(codes.eq([CPU_ONLY]), "{:?}", out.diagnostics);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
     }
 }
 
@@ -276,18 +272,13 @@ fn a_blurred_fill_with_a_mode_of_its_own_blends_with_the_page() {
     let (blended, codes) = center(BlendMode::PassThrough, BlendMode::Multiply);
     assert_eq!(
         (blended, codes),
-        (
-            [0; 3],
-            ["BlurKernelApproximation", CPU_ONLY]
-                .map(str::to_owned)
-                .to_vec()
-        )
+        ([0; 3], vec!["BlurKernelApproximation".to_owned()])
     );
     let [r, g, b, _] = blurred_fill_over([0.0, 0.0, 1.0, 1.0], [255, 204, 0, 255], [50, 40]);
     for (node, fill) in [
         (BlendMode::Normal, BlendMode::Multiply),
         (BlendMode::PassThrough, BlendMode::Normal),
     ] {
-        assert_eq!(center(node, fill), ([r, g, b], vec![CPU_ONLY.to_owned()]));
+        assert_eq!(center(node, fill), ([r, g, b], Vec::new()));
     }
 }

@@ -22,8 +22,7 @@ use kurbo::Affine;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ALIGNED, ANTIALIASED, Scene, assert_parity, filled, node, pixel_at, pixel_diff,
-    require_gpu_or_skip,
+    MIN_CHANGE, Scene, assert_parity, filled, node, pixel_at, pixel_diff, require_gpu_or_skip,
 };
 
 type Rgb8 = [u8; 3];
@@ -146,13 +145,13 @@ fn separable_modes_match_the_cpu_on_flat_patches() {
         let mut painted: Vec<(BlendMode, RgbaImage)> = Vec::new();
         for &mode in &modes {
             let scene = patches(&backdrops, &sources, route, mode);
-            let (_, cpu) = assert_parity(&format!("{mode:?} {route:?} patches"), &scene, ALIGNED);
+            let (_, cpu) = assert_parity(&format!("{mode:?} {route:?} patches"), &scene);
             if mode == BlendMode::PassThrough {
                 continue;
             }
             for (other, image) in &painted {
                 let delta = pixel_diff(&cpu.image, image).max_delta;
-                let clear = delta > 2 * ALIGNED.edge;
+                let clear = delta > MIN_CHANGE;
                 assert!(clear, "{route:?}: {mode:?} and {other:?} differ by {delta}");
             }
             painted.push((mode, cpu.image));
@@ -334,7 +333,7 @@ fn unclipped_hsl_colors_match_the_cpu_and_the_w3c_formulas() {
             for route in ROUTES {
                 let name = format!("{mode:?} {route:?} of {source:?} over {backdrop:?}");
                 let scene = hsl_scene(mode, source, backdrop, route);
-                let (gpu, _) = assert_parity(&name, &scene, ALIGNED);
+                let (gpu, _) = assert_parity(&name, &scene);
                 assert_matches_w3c(&name, &gpu, mode, source, backdrop);
             }
         }
@@ -370,7 +369,7 @@ fn blends_match_the_cpu_where_antialiased_edges_cross() {
             blended(curved, Route::Layer, mode),
         ];
         let scene = Scene::board(base[2], base[3], nodes);
-        let (gpu, _) = assert_parity(&format!("{mode:?} edges"), &scene, ANTIALIASED);
+        let (gpu, _) = assert_parity(&format!("{mode:?} edges"), &scene);
 
         // These columns lie beside the backdrop ellipse, so only one edge is mixed there.
         for (columns, [x, y]) in [(0..17, [12, 18]), (39..56, [44, 17])] {
@@ -693,10 +692,10 @@ fn image_placements_match_the_cpu() {
             scaling_factor,
             filters: None,
         });
-        let (_, cpu) = assert_parity(&format!("{name} image"), &scene, ALIGNED);
+        let (_, cpu) = assert_parity(&format!("{name} image"), &scene);
         for (other, image) in &painted {
             let delta = pixel_diff(&cpu.image, image).max_delta;
-            assert!(delta > 2 * ALIGNED.edge, "{name} looks like {other}");
+            assert!(delta > MIN_CHANGE, "{name} looks like {other}");
         }
         painted.push((name, cpu.image));
     }
@@ -748,9 +747,9 @@ fn image_filters_match_the_cpu() {
         let plain = scene(None).render(RenderBackend::Cpu);
         for (name, filters) in &cases {
             let name = format!("{placed} image with {name}");
-            let (_, cpu) = assert_parity(&name, &scene(Some(*filters)), ALIGNED);
+            let (_, cpu) = assert_parity(&name, &scene(Some(*filters)));
             let change = pixel_diff(&cpu.image, &plain.image).max_delta;
-            assert!(change > 2 * ALIGNED.edge, "{name} changes only {change}");
+            assert!(change > MIN_CHANGE, "{name} changes only {change}");
         }
     }
 }

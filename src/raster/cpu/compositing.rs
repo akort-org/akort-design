@@ -6,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::coverage::Shape;
-use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList};
+use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule};
 use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::{fade_seeded, luminance, masked, over, store};
 use crate::raster::masks::{MaskBounds, covered_bounds, intersect_mask_in_place};
@@ -22,6 +22,8 @@ enum LayerKind {
         blend_mode: BlendMode,
         bg_blurs: Vec<ResolvedBgBlur>,
         roi_origin: (i32, i32),
+        /// The command that opened it.
+        push: usize,
     },
     PassThrough {
         opacity: f32,
@@ -34,28 +36,35 @@ enum LayerKind {
     MaskContent {
         mask: Mask,
         _mask_res: MemoryReservation,
-        /// Such a mask is a clip of the surface below.
-        is_vector: bool,
+    },
+    /// Such a mask is the innermost clip of the surface below, onto which its content is drawn.
+    VectorMask {
         awaiting_begin: bool,
     },
 }
 
 struct LayerFrame {
     kind: LayerKind,
-    pixmap: Pixmap,
-    _res: MemoryReservation,
+    /// `None` for one that draws onto the surface below it.
+    surface: Option<(Pixmap, MemoryReservation)>,
     view: ReplayView,
+    /// Clips below this one belong to other surfaces.
     clip_base: usize,
+    /// Clips that were open before it.
+    open_clips: usize,
 }
 
 /// What a background blur sees of one open surface; origins are pixels of the root.
 pub(super) struct SeenSurface<'s> {
     pub(super) pixels: &'s Pixmap,
     pub(super) origin: [i64; 2],
-    /// What the open clips leave of it, with an origin of its own.
-    pub(super) clip: Option<(&'s Mask, [i64; 2])>,
-    /// Whether the next one holds these pixels already.
-    pub(super) is_repeated: bool,
+}
+
+/// The box of an open clip on the canvas; `None` if it has none.
+#[derive(Debug, Clone, Copy)]
+struct ClipBox {
+    bounds: Option<[f64; 4]>,
+    is_inverted: bool,
 }
 
 pub(super) struct SurfaceStack<'t> {
@@ -63,6 +72,10 @@ pub(super) struct SurfaceStack<'t> {
     root_view: ReplayView,
     frames: Vec<LayerFrame>,
     clips: Vec<(Mask, MemoryReservation)>,
+    /// Of the same clips.
+    boxes: Vec<ClipBox>,
+    /// Clips that were open before the first command.
+    outer_clips: usize,
     /// Whether all of it is the content of a layer that is blurred.
     is_in_blur: bool,
 }
@@ -74,6 +87,8 @@ impl<'t> SurfaceStack<'t> {
             root_view: view,
             frames: Vec::new(),
             clips: Vec::new(),
+            boxes: Vec::new(),
+            outer_clips: 0,
             is_in_blur,
         }
     }
@@ -83,11 +98,32 @@ impl<'t> SurfaceStack<'t> {
     }
 
     pub(super) fn size(&self) -> (u32, u32) {
-        self.frames
-            .last()
-            .map_or((self.root.width(), self.root.height()), |f| {
-                (f.pixmap.width(), f.pixmap.height())
-            })
+        let surfaces = self.frames.iter().rev();
+        let innermost = surfaces.filter_map(|frame| frame.surface.as_ref()).next();
+        let pixmap = innermost.map_or(&*self.root, |(pixmap, _)| pixmap);
+        (pixmap.width(), pixmap.height())
+    }
+
+    /// Counts the clips that are open now as those of whoever replays a list under them.
+    pub(super) fn close_outer_clips(&mut self) {
+        self.outer_clips = self.clips.len();
+    }
+
+    /// Whether all of it is the content of a layer that is blurred.
+    pub(super) fn is_in_blur(&self) -> bool {
+        self.is_in_blur
+    }
+
+    /// What the boxes of all open clips leave of a box on the canvas: round corners cut neither what a glass blurs nor how it is weighed.
+    pub(super) fn within_clips(&self, bounds: [f64; 4]) -> Option<[f64; 4]> {
+        let clips = self.boxes.iter().filter(|clip| !clip.is_inverted);
+        let left = clips
+            .map(|clip| clip.bounds)
+            .try_fold(bounds, |seen, clip| {
+                let ([x0, y0, x1, y1], [left, top, right, bottom]) = (seen, clip?);
+                Some([x0.max(left), y0.max(top), x1.min(right), y1.min(bottom)])
+            });
+        left.filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1)
     }
 
     pub(super) fn has_active_clip(&self) -> bool {
@@ -97,63 +133,57 @@ impl<'t> SurfaceStack<'t> {
     pub(super) fn target_and_clip(&mut self) -> (&mut Pixmap, Option<&Mask>) {
         let clip_base = self.clip_base();
         let clip = active_clip_above(&self.clips, clip_base);
-        let target = match self.frames.last_mut() {
-            Some(frame) => &mut frame.pixmap,
+        let surfaces = self.frames.iter_mut().rev();
+        let innermost = surfaces.filter_map(|frame| frame.surface.as_mut()).next();
+        let target = match innermost {
+            Some((pixmap, _)) => pixmap,
             None => &mut *self.root,
         };
         (target, clip)
     }
 
-    /// From the root inwards.
+    /// From the root inwards, without those whose pixels the next one holds already.
     pub(super) fn seen_surfaces(&self) -> Vec<SeenSurface<'_>> {
         let origin = |view: ReplayView| {
             let (x, y) = view.roi_offset;
             [x as i64, y as i64]
         };
-        let root = (&*self.root, self.root_view, 0);
-        let frames = self.frames.iter().map(|f| (&f.pixmap, f.view, f.clip_base));
-        let surfaces = std::iter::once(root).chain(frames).enumerate();
-        let seen = surfaces.map(|(at, (pixels, view, clip_base))| {
-            let inner = self.frames.get(at).map(|f| (&f.kind, f.clip_base));
-            let clip = match inner {
-                // Holds the clips of this surface, too.
-                Some((
-                    LayerKind::MaskContent {
-                        mask,
-                        is_vector: true,
-                        ..
-                    },
-                    _,
-                )) => Some(mask),
-                Some((_, end)) => active_clip_above(&self.clips[..end], clip_base),
-                None => active_clip_above(&self.clips, clip_base),
+        let mut seen = vec![SeenSurface {
+            pixels: &*self.root,
+            origin: origin(self.root_view),
+        }];
+        for frame in &self.frames {
+            let Some((pixels, _)) = &frame.surface else {
+                continue;
             };
-            SeenSurface {
-                pixels,
-                origin: origin(view),
-                clip: clip.map(|mask| (mask, origin(view))),
-                is_repeated: matches!(inner, Some((LayerKind::PassThrough { .. }, _))),
+            if matches!(frame.kind, LayerKind::PassThrough { .. }) {
+                seen.pop();
             }
-        });
-        seen.collect()
+            seen.push(SeenSurface {
+                pixels,
+                origin: origin(frame.view),
+            });
+        }
+        seen
     }
 
     pub(super) fn pop_clip(&mut self) -> DesignResult<()> {
-        if self.clips.len() <= self.clip_base() {
+        if self.clips.len() <= self.open_clips() {
             return Err(unbalanced("PopClip"));
         }
         self.clips.pop();
+        self.boxes.pop();
         Ok(())
     }
 
     pub(super) fn finish(self) -> DesignResult<()> {
-        if self.frames.is_empty() && self.clips.is_empty() {
+        if self.frames.is_empty() && self.clips.len() == self.outer_clips {
             return Ok(());
         }
         Err(DesignError::Internal(format!(
             "display list ended with {} open layers and {} open clips",
             self.frames.len(),
-            self.clips.len()
+            self.clips.len().saturating_sub(self.outer_clips)
         )))
     }
 
@@ -175,6 +205,12 @@ impl<'t> SurfaceStack<'t> {
         self.frames.last().map_or(0, |f| f.clip_base)
     }
 
+    fn open_clips(&self) -> usize {
+        self.frames
+            .last()
+            .map_or(self.outer_clips, |f| f.open_clips)
+    }
+
     fn active_clip(&self) -> Option<&Mask> {
         active_clip_above(&self.clips, self.clip_base())
     }
@@ -182,23 +218,34 @@ impl<'t> SurfaceStack<'t> {
     fn push_frame(
         &mut self,
         kind: LayerKind,
-        (pixmap, res): (Pixmap, MemoryReservation),
+        surface: (Pixmap, MemoryReservation),
         view: ReplayView,
     ) {
         self.frames.push(LayerFrame {
             kind,
-            pixmap,
-            _res: res,
+            surface: Some(surface),
             view,
             clip_base: self.clips.len(),
+            open_clips: self.clips.len(),
         });
     }
 
+    /// The innermost layer, all clips of which are closed.
     fn pop_frame(&mut self, command: &str) -> DesignResult<LayerFrame> {
-        if self.clips.len() != self.clip_base() {
+        if self.clips.len() != self.open_clips() {
             return Err(unbalanced(command));
         }
         self.frames.pop().ok_or_else(|| unbalanced(command))
+    }
+
+    /// The same for one with a surface of its own.
+    fn pop_surface(
+        &mut self,
+        command: &str,
+    ) -> DesignResult<(LayerKind, Pixmap, MemoryReservation)> {
+        let LayerFrame { kind, surface, .. } = self.pop_frame(command)?;
+        let (pixmap, res) = surface.ok_or_else(|| unbalanced(command))?;
+        Ok((kind, pixmap, res))
     }
 }
 
@@ -233,13 +280,19 @@ impl CpuTinySkiaBackend<'_> {
             intersect_mask_in_place(&mut mask, active);
         }
         s.clips.push((mask, res));
+        let [left, top] = shape.place.origin().map(f64::from);
+        let bounds = shape.place.bounds_of(&shape.outline);
+        s.boxes.push(ClipBox {
+            bounds: bounds.map(|[x0, y0, x1, y1]| [x0 + left, y0 + top, x1 + left, y1 + top]),
+            is_inverted: inverted,
+        });
         Ok(())
     }
 
     pub(super) fn push_isolated_layer(
         &mut self,
         s: &mut SurfaceStack<'_>,
-        opacity: f32,
+        (push, opacity): (usize, f32),
         blend_mode: BlendMode,
         layer_blur_radius: Option<f32>,
         bg_blurs: Vec<ResolvedBgBlur>,
@@ -260,6 +313,7 @@ impl CpuTinySkiaBackend<'_> {
             blend_mode,
             bg_blurs,
             roi_origin: (roi_x, roi_y),
+            push,
         };
         s.push_frame(kind, layer, view.shifted(roi_x, roi_y));
         Ok(true)
@@ -270,17 +324,13 @@ impl CpuTinySkiaBackend<'_> {
         dl: &DisplayList,
         s: &mut SurfaceStack<'_>,
     ) -> DesignResult<()> {
-        let LayerFrame {
-            kind,
-            pixmap: layer,
-            _res,
-            ..
-        } = s.pop_frame("PopIsolatedLayer")?;
+        let (kind, layer, _res) = s.pop_surface("PopIsolatedLayer")?;
         let LayerKind::Isolated {
             opacity,
             blend_mode,
             bg_blurs,
             roi_origin: (roi_x, roi_y),
+            push: below,
         } = kind
         else {
             return Err(unbalanced("PopIsolatedLayer"));
@@ -290,11 +340,12 @@ impl CpuTinySkiaBackend<'_> {
             .iter()
             .any(|b| b.radius.is_finite() && b.radius > 0.0);
         if has_bg_blur && blend_mode == BlendMode::Normal {
-            return self.composite_isolated_normal_with_bg_blur(dl, s, &layer, &bg_blurs, opacity);
+            let glass = (bg_blurs.as_slice(), below);
+            return self.composite_layer_over_glass(dl, s, &layer, glass, opacity);
         }
         if has_bg_blur {
             for blur in &bg_blurs {
-                self.apply_background_blur(dl, s, blur, opacity, true)?;
+                self.apply_background_blur(dl, s, blur, opacity, (below, true))?;
             }
         }
         let (target, clip) = s.target_and_clip();
@@ -346,12 +397,7 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     pub(super) fn pop_pass_through_layer(&mut self, s: &mut SurfaceStack<'_>) -> DesignResult<()> {
-        let LayerFrame {
-            kind,
-            pixmap: blended,
-            _res,
-            ..
-        } = s.pop_frame("PopPassThroughLayer")?;
+        let (kind, blended, _res) = s.pop_surface("PopPassThroughLayer")?;
         let LayerKind::PassThrough {
             opacity: alpha,
             layer_blur_radius,
@@ -539,11 +585,23 @@ impl CpuTinySkiaBackend<'_> {
         let (width, height) = s.size();
         let mask_type = match kind {
             MaskKind::Vector => {
-                let (mut mask, mask_res) = self.alloc_mask_evicting(width, height)?;
-                if let Some(shape) = vector_mask {
-                    shape.fill_mask(&mut mask, self.passes, None)?;
-                }
-                return self.push_mask_content(s, mask, mask_res, true);
+                let nothing = PathData::empty();
+                let shape = vector_mask.unwrap_or_else(|| Shape {
+                    outline: (&nothing).into(),
+                    fill_rule: PathFillRule::NonZero,
+                    place: s.view().place(Transform2D::identity()),
+                });
+                self.push_clip(s, shape, false)?;
+                s.frames.push(LayerFrame {
+                    kind: LayerKind::VectorMask {
+                        awaiting_begin: true,
+                    },
+                    surface: None,
+                    view: s.view(),
+                    clip_base: s.clip_base(),
+                    open_clips: s.clips.len(),
+                });
+                return Ok(());
             }
             MaskKind::Alpha => MaskType::Alpha,
             MaskKind::Luminance => MaskType::Luminance,
@@ -559,25 +617,21 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     pub(super) fn begin_mask_content(&mut self, s: &mut SurfaceStack<'_>) -> DesignResult<()> {
+        let open_clips = s.clips.len();
         if let Some(LayerFrame {
-            kind: LayerKind::MaskContent { awaiting_begin, .. },
-            clip_base,
+            kind: LayerKind::VectorMask { awaiting_begin },
+            open_clips: own,
             ..
         }) = s.frames.last_mut()
         {
-            if !*awaiting_begin || s.clips.len() != *clip_base {
+            if !*awaiting_begin || open_clips != *own {
                 return Err(unbalanced("BeginMaskContent"));
             }
             *awaiting_begin = false;
             return Ok(());
         }
 
-        let LayerFrame {
-            kind,
-            pixmap: source,
-            _res: source_res,
-            ..
-        } = s.pop_frame("BeginMaskContent")?;
+        let (kind, source, source_res) = s.pop_surface("BeginMaskContent")?;
         let LayerKind::MaskSource { mask_type } = kind else {
             return Err(unbalanced("BeginMaskContent"));
         };
@@ -592,16 +646,6 @@ impl CpuTinySkiaBackend<'_> {
         }
         drop(source);
         drop(source_res);
-        self.push_mask_content(s, mask, mask_res, false)
-    }
-
-    fn push_mask_content(
-        &mut self,
-        s: &mut SurfaceStack<'_>,
-        mut mask: Mask,
-        mask_res: MemoryReservation,
-        is_vector: bool,
-    ) -> DesignResult<()> {
         if let Some(parent_clip) = s.active_clip() {
             intersect_mask_in_place(&mut mask, parent_clip);
         }
@@ -609,27 +653,25 @@ impl CpuTinySkiaBackend<'_> {
         let kind = LayerKind::MaskContent {
             mask,
             _mask_res: mask_res,
-            is_vector,
-            awaiting_begin: is_vector,
         };
         s.push_frame(kind, group, s.view());
         Ok(())
     }
 
     pub(super) fn pop_mask_group(&mut self, s: &mut SurfaceStack<'_>) -> DesignResult<()> {
-        let LayerFrame {
-            kind,
-            pixmap: group,
-            _res,
+        if let Some(LayerFrame {
+            kind: LayerKind::VectorMask { awaiting_begin },
             ..
-        } = s.pop_frame("PopMaskGroup")?;
-        let LayerKind::MaskContent {
-            mask,
-            _mask_res,
-            awaiting_begin: false,
-            ..
-        } = kind
-        else {
+        }) = s.frames.last()
+        {
+            if *awaiting_begin {
+                return Err(unbalanced("PopMaskGroup"));
+            }
+            s.pop_frame("PopMaskGroup")?;
+            return s.pop_clip();
+        }
+        let (kind, group, _res) = s.pop_surface("PopMaskGroup")?;
+        let LayerKind::MaskContent { mask, _mask_res } = kind else {
             return Err(unbalanced("PopMaskGroup"));
         };
         let (target, _) = s.target_and_clip();

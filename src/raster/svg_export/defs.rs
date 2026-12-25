@@ -851,9 +851,8 @@ mod tests {
             .iter()
             .map(|(x, y)| png.image.pixels[(y * width + x) * 4 + 3])
             .collect();
-        let mut codes = [png.diagnostics, svg.diagnostics]
+        let codes = [png.diagnostics, svg.diagnostics]
             .map(|diags| diags.into_iter().map(|d| d.code).collect::<Vec<_>>());
-        assert_eq!(codes[0].pop().as_deref(), Some("CpuRenderApproximation"));
         (alphas, svg.svg, codes)
     }
 

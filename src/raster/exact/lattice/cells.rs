@@ -3,7 +3,10 @@
 use std::ops::Range;
 
 use super::canvas::divided;
-use super::{CanvasStep, FigmaRounding, Lattice, PictureAxis, PicturePart, SHARE_ONE};
+use super::picture::FAR;
+use super::{
+    CanvasStep, FigmaRounding, Lattice, PASS_COUNT, PictureAxis, PicturePart, SHARE_ONE, Tent,
+};
 use crate::raster::exact::sampler::{half_float, linear_read, sampled};
 use crate::raster::exact::store::{STORE_LEVELS, store_level};
 
@@ -129,6 +132,37 @@ impl PictureCells {
         self
     }
 
+    /// The same for cells that the box of a glass cuts as a whole: `places` says how the columns and the rows lie to it, and the first ones beside it hold what is `beyond`, or nothing.
+    pub fn boxed(
+        self,
+        lattice: Lattice,
+        beyond: Option<&Self>,
+        places: &[Vec<[i32; PASS_COUNT]>; 2],
+        pass: usize,
+        mode: FigmaRounding,
+    ) -> Self {
+        let tent = lattice.tent();
+        let [columns, rows] = places;
+        let along_rows = BoxedPass {
+            source: &self,
+            beside: beyond,
+            axis: 0,
+            lines: columns,
+            others: rows,
+            pass,
+        };
+        let across = along_rows.blurred(&tent, mode);
+        let along_columns = BoxedPass {
+            source: &across,
+            beside: Some(&across),
+            axis: 1,
+            lines: rows,
+            others: columns,
+            pass,
+        };
+        along_columns.blurred(&tent, mode)
+    }
+
     /// What a canvas texel interpolates between its cells, premultiplied and in units.
     pub fn evaluate(&self, [x, y]: [&CanvasStep; 2], pass: usize, mode: FigmaRounding) -> [f32; 4] {
         let at = y.low as usize * self.size[0] + x.low as usize;
@@ -140,6 +174,124 @@ impl PictureCells {
                 left * (SHARE_ONE - right) + next * right
             };
             sampled(line(above) * (SHARE_ONE - down) + line(below) * down, mode)
+        })
+    }
+}
+
+/// A pixel in parts of a byte.
+type Parts = [u32; 4];
+
+/// The nearer cell for so many parts out of [`SHARE_ONE`], the other one for the rest.
+fn between(near: Parts, other: Parts, share: u32) -> Parts {
+    std::array::from_fn(|channel| near[channel] * share + other[channel] * (SHARE_ONE - share))
+}
+
+/// One pass of the tent over cells that the box of a glass cuts as a whole; `boxed` in glass.wgsl is the same.
+struct BoxedPass<'c> {
+    source: &'c PictureCells,
+    /// What the cells beside the box hold: before the first pass what lies beyond it.
+    beside: Option<&'c PictureCells>,
+    /// Along which it blurs.
+    axis: usize,
+    /// Places along this axis and along the other one.
+    lines: &'c [[i32; PASS_COUNT]],
+    others: &'c [[i32; PASS_COUNT]],
+    pass: usize,
+}
+
+impl BoxedPass<'_> {
+    fn blurred(&self, tent: &Tent, mode: FigmaRounding) -> PictureCells {
+        let mut out = PictureCells {
+            size: self.source.size,
+            cells: vec![[0; 4]; self.source.cells.len()],
+        };
+        for (line, place) in self.lines.iter().map(|place| place[self.pass]).enumerate() {
+            for (other, across) in self.others.iter().map(|place| place[self.pass]).enumerate() {
+                if place != FAR && across != FAR {
+                    let at = self.index(line, other);
+                    out.cells[at] = self.cell(line, (other, across), tent, mode);
+                }
+            }
+        }
+        out
+    }
+
+    fn index(&self, line: usize, other: usize) -> usize {
+        let [x, y] = if self.axis == 0 {
+            [line, other]
+        } else {
+            [other, line]
+        };
+        y * self.source.size[0] + x
+    }
+
+    /// The tent around a cell; what it finds beside the box does not weigh.
+    fn cell(&self, line: usize, other: (usize, i32), tent: &Tent, mode: FigmaRounding) -> Pixel {
+        let mut weight = tent.middle as f32;
+        let middle = self.edge_read(line, other);
+        let mut sums = middle.map(|parts| sampled(parts, mode) * weight);
+        for (near, tap) in (1..).step_by(2).zip(&tent.taps) {
+            for side in [-1, 1] {
+                let mut held = 0;
+                let mut parts = [0; 4];
+                for (away, share) in [(near, SHARE_ONE - tap.share), (near + 1, tap.share)] {
+                    let Some(line) = line.checked_add_signed(side * away) else {
+                        continue;
+                    };
+                    let place = self.lines.get(line).map(|place| place[self.pass]);
+                    if share == 0 || place != Some(0) {
+                        continue;
+                    }
+                    held += share;
+                    let read = self.inner_read(line, other);
+                    for (parts, read) in parts.iter_mut().zip(read) {
+                        *parts += read * share;
+                    }
+                }
+                if held > 0 {
+                    let tap_weight = tap.weight as f32;
+                    for (sum, parts) in sums.iter_mut().zip(parts) {
+                        *sum += sampled(parts, mode) * tap_weight;
+                    }
+                    weight += tap_weight * (held as f32 / SHARE_ONE as f32);
+                }
+            }
+        }
+        divided(&sums, weight)
+    }
+
+    /// The look-up in the middle of the tent, in 65,536 parts of a byte. That of the first cell beside the box is moved to the edge, so that it mixes its neighbour in the box with what lies beyond.
+    fn edge_read(&self, line: usize, (other, across): (usize, i32)) -> Parts {
+        let place = self.lines[line][self.pass];
+        let nearest = line.saturating_add_signed(place.signum() as isize);
+        let inner = self.inner_read(nearest, (other, across));
+        if place == 0 {
+            return inner.map(|parts| parts * SHARE_ONE);
+        }
+        let own = self.held(line, other);
+        let own = if self.axis == 0 || across == 0 {
+            own.map(|byte| byte * SHARE_ONE)
+        } else {
+            let nearest = other.saturating_add_signed(across.signum() as isize);
+            between(own, self.held(line, nearest), across.unsigned_abs() - 1)
+        };
+        between(own, inner, place.unsigned_abs() - 1)
+    }
+
+    /// A cell in the box along this axis, in 256 parts of a byte; along the other one it may be the first beside it.
+    fn inner_read(&self, line: usize, (other, across): (usize, i32)) -> Parts {
+        let source = |other: usize| self.source.cells[self.index(line, other)].map(u32::from);
+        if across == 0 {
+            return source(other).map(|byte| byte * SHARE_ONE);
+        }
+        let nearest = other.saturating_add_signed(across.signum() as isize);
+        let share = across.unsigned_abs() - 1;
+        between(self.held(line, other), source(nearest), share)
+    }
+
+    fn held(&self, line: usize, other: usize) -> Parts {
+        self.beside.map_or([0; 4], |cells| {
+            cells.cells[self.index(line, other)].map(u32::from)
         })
     }
 }
@@ -156,7 +308,7 @@ mod tests {
         mode: FigmaRounding,
         texel: impl Fn(i32, i32) -> Pixel,
     ) -> ([PictureAxis; 2], PictureCells) {
-        let axes = [0, 1].map(|axis| PictureAxis::new(lattice, axis, 0..700));
+        let axes = [0, 1].map(|axis| PictureAxis::new(lattice, axis, 420..600));
         let mut cells = PictureCells::empty(&axes);
         for down in &axes[1].parts {
             for across in &axes[0].parts {
@@ -173,7 +325,7 @@ mod tests {
                 let lattice = Lattice::new(16.0);
                 let (axes, cells) = drawn(lattice, mode, |_, _| color);
                 let blurred = cells.blurred(lattice, false, mode);
-                for at in [100, 511, 512, 640] {
+                for at in [20, 91, 92, 150] {
                     let steps = axes.each_ref().map(|axis| &axis.steps[at]);
                     let found = blurred.evaluate(steps, 1, mode);
                     for (unit, byte) in found.iter().zip(color) {
@@ -213,5 +365,40 @@ mod tests {
         let written = (cells.cells.iter().enumerate()).filter(|(_, cell)| **cell != [0; 4]);
         let expected: Vec<usize> = (5..9).map(|x| 7 * cells.size[0] + x).collect();
         assert_eq!(written.map(|(at, _)| at).collect::<Vec<_>>(), expected);
+    }
+
+    /// The picture of a glass over 101..187 on both axes, whose box holds `inside`, blurred with what lies `beyond`.
+    fn blurred_box(inside: Pixel, beyond: Pixel) -> ([PictureAxis; 2], PictureCells) {
+        const EDGES: [f64; 2] = [101.0, 187.0];
+        let (lattice, mode, pass) = (Lattice::of_glass(8.0, true, false), MODES[0], 2);
+        let axes = [0, 1].map(|axis| PictureAxis::new(lattice, axis, 101..187));
+        let part = [&axes[0].parts[0], &axes[1].parts[0]];
+        let kept = [0, 1].map(|axis: usize| axes[axis].cells_between(part[axis], pass, EDGES));
+        let mut cells = PictureCells::empty(&axes);
+        cells.reduce(&axes, (part, pass), Some(kept), None, mode, |_, _| inside);
+        let mut around = PictureCells::empty(&axes);
+        around.reduce(&axes, (part, pass), None, None, mode, |_, _| beyond);
+        let places = axes.each_ref().map(|axis| axis.places(EDGES));
+        let blurred = cells.boxed(lattice, Some(&around), &places, pass, mode);
+        (axes, blurred)
+    }
+
+    #[test]
+    fn a_boxed_picture_shows_what_lies_beyond_in_its_outermost_texels_alone() {
+        let (inside, beyond) = ([200, 40, 0, 255], [0, 40, 200, 255]);
+        let at = |cells: &([PictureAxis; 2], PictureCells), x: usize| {
+            let (axes, cells) = cells;
+            let color = cells.evaluate([&axes[0].steps[x], &axes[1].steps[40]], 2, MODES[0]);
+            color.map(|unit| (unit * 255.0).round() as u8)
+        };
+        let same = blurred_box(inside, inside);
+        let other = blurred_box(inside, beyond);
+        for x in 0..86 {
+            assert_eq!(at(&same, x), inside, "{x}");
+        }
+        assert_ne!([0, 85].map(|x| at(&other, x)), [inside; 2]);
+        for x in 2..84 {
+            assert_eq!(at(&other, x), inside, "{x}");
+        }
     }
 }

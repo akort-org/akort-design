@@ -70,15 +70,43 @@ impl CpuTinySkiaBackend<'_> {
         view: ReplayView,
         is_in_blur: bool,
     ) -> DesignResult<()> {
-        let params = CpuReplayParams {
+        let params = self.params_at(view);
+        let surfaces = SurfaceStack::new(target, view, is_in_blur);
+        self.replay_onto(dl, range, surfaces, params)
+    }
+
+    /// Draws all of a list into a picture, cut by some boxes.
+    pub(super) fn replay_under_boxes(
+        &mut self,
+        list: &DisplayList,
+        boxes: &[&(PathData, Transform2D)],
+        picture: &mut Pixmap,
+        view: ReplayView,
+    ) -> DesignResult<()> {
+        let height = picture.height();
+        self.show_rows_of(list, view, height);
+        let mut surfaces = SurfaceStack::new(picture, view, false);
+        for (path, transform) in boxes {
+            let shape = Shape {
+                outline: path.into(),
+                fill_rule: PathFillRule::NonZero,
+                place: view.place(*transform),
+            };
+            self.push_clip(&mut surfaces, shape, false)?;
+        }
+        surfaces.close_outer_clips();
+        let params = self.params_at(view);
+        self.replay_onto(list, 0..list.commands.len(), surfaces, params)
+    }
+
+    fn params_at(&self, view: ReplayView) -> CpuReplayParams {
+        CpuReplayParams {
             viewport_ts: view.viewport_ts,
             eff_scale: self.eff_scale,
             passes: self.passes,
             band_cull_active: false,
             band_cull_pad_px: 0.0,
-        };
-        let surfaces = SurfaceStack::new(target, view, is_in_blur);
-        self.replay_onto(dl, range, surfaces, params)
+        }
     }
 
     /// Draws an underlay over `target`, which lies at `view`.
@@ -188,7 +216,7 @@ impl CpuTinySkiaBackend<'_> {
                     }
                     let pushed = self.push_isolated_layer(
                         &mut surfaces,
-                        *opacity,
+                        (idx, *opacity),
                         *blend_mode,
                         *layer_blur_radius,
                         resolved,
@@ -237,7 +265,13 @@ impl CpuTinySkiaBackend<'_> {
                 PaintCmd::BackgroundBlur { spec, opacity } => {
                     if let Some(blur) = resolve_bg_blur(dl, view, spec)? {
                         let in_layer = surfaces.has_altering_layer();
-                        self.apply_background_blur(dl, &mut surfaces, &blur, *opacity, in_layer)?;
+                        self.apply_background_blur(
+                            dl,
+                            &mut surfaces,
+                            &blur,
+                            *opacity,
+                            (idx, in_layer),
+                        )?;
                     }
                 }
                 PaintCmd::DropShadow {

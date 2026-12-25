@@ -22,7 +22,7 @@ pub struct PicturePart {
 }
 
 /// A cell that is neither in a box nor the first one beside it.
-const FAR: i32 = 1 << 16;
+pub(super) const FAR: i32 = 1 << 16;
 
 /// Along one axis, for the canvas texels that show what is blurred.
 #[derive(Debug, Clone, PartialEq)]

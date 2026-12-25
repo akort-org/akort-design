@@ -19,7 +19,7 @@ use akort_design::raster::gpu::flatten::{FrameFlattenTracker, flatten_path};
 use akort_design::raster::{RenderBackend, RequestMemoryBudget, ResolvedRenderBackend};
 use tempfile::TempDir;
 
-use crate::{ALIGNED, Scene, assert_parity, filled, pixel_at, render_list, require_gpu_or_skip};
+use crate::{Scene, assert_parity, filled, pixel_at, render_list, require_gpu_or_skip};
 
 /// 37 pixels are 148 bytes, which readback must pad to 256 and strip again.
 const SIZE: [u32; 2] = [37, 21];
@@ -64,7 +64,7 @@ fn unaligned_rows_are_read_back_without_shear() {
     }
     let scene = Scene::board(width as f32, height as f32, nodes);
 
-    let (gpu, _) = assert_parity("unaligned-readback", &scene, ALIGNED);
+    let (gpu, _) = assert_parity("unaligned-readback", &scene);
     let image = &gpu.image;
     assert_eq!([image.width, image.height], SIZE);
     assert_eq!(image.pixels.len(), 37 * 21 * 4);

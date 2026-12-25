@@ -19,8 +19,8 @@ use akort_design::raster::{RenderBackend, RequestMemoryBudget};
 use tiny_skia::{Path, PathBuilder, Rect};
 
 use crate::{
-    ALIGNED, ANTIALIASED, Scene, assert_parity, effect, filled, has_diag, node, pixel_at,
-    render_list, require_gpu_or_skip, solid,
+    Scene, assert_parity, effect, filled, has_diag, node, pixel_at, render_list,
+    require_gpu_or_skip, solid,
 };
 
 use PathFillRule::{EvenOdd, NonZero};
@@ -172,7 +172,7 @@ fn rounded_nested_clips_and_aligned_strokes_match_the_cpu() {
             let scene = Scene::board(72.0, 60.0, vec![outer])
                 .with_nodes(children)
                 .with_nodes(grandchildren);
-            assert_parity(&format!("{name}, {blend_mode:?}"), &scene, ANTIALIASED);
+            assert_parity(&format!("{name}, {blend_mode:?}"), &scene);
         };
 
         let inside = vec![
@@ -523,7 +523,7 @@ fn masks_of_every_kind_match_the_cpu() {
             [0.9, 0.6, 0.2, 0.8],
         );
         let scene = board(as_mask(ellipse, kind));
-        assert_parity(&format!("{kind:?} ellipse mask"), &scene, ANTIALIASED);
+        assert_parity(&format!("{kind:?} ellipse mask"), &scene);
 
         let parts = vec![
             rect("part-a", [0.0, 0.0, 18.0, 30.0], [0.2, 0.5, 0.9, 1.0]),
@@ -534,7 +534,7 @@ fn masks_of_every_kind_match_the_cpu() {
             &parts,
         );
         let scene = board(as_mask(group, kind)).with_nodes(parts);
-        assert_parity(&format!("{kind:?} group mask"), &scene, ALIGNED);
+        assert_parity(&format!("{kind:?} group mask"), &scene);
     }
 }
 
@@ -638,7 +638,7 @@ fn whole_pixel_booleans_match_the_cpu() {
             let rgba = [0.95, 0.4, 0.15, 1.0];
             let look_of = (effects.as_slice(), strokes.as_slice());
             let scene = boolean_scene(op, NodeKind::Rectangle, &OPERANDS, rgba, look_of);
-            assert_parity(&format!("{op:?} of rects, {look}"), &scene, ALIGNED);
+            assert_parity(&format!("{op:?} of rects, {look}"), &scene);
         }
     }
 }
@@ -659,7 +659,7 @@ fn ellipse_booleans_match_the_cpu() {
     for op in BOOLEAN_OPS {
         for (look, effects) in [("fill", &shadows[..0]), ("shadows", &shadows[..])] {
             let scene = boolean_scene(op, NodeKind::Ellipse, &OPERANDS, rgba, (effects, &[]));
-            assert_parity(&format!("{op:?} of ellipses, {look}"), &scene, ANTIALIASED);
+            assert_parity(&format!("{op:?} of ellipses, {look}"), &scene);
         }
     }
 }
@@ -675,7 +675,7 @@ fn shadows_match_the_cpu() {
         let mut card = rect("card", [20.0, 18.0, 32.0, 28.0], [0.9, 0.4, 0.2, 0.6]);
         card.effects = vec![shadow];
         let scene = Scene::board(72.0, 64.0, vec![card]);
-        assert_parity(&name, &scene, ALIGNED)
+        assert_parity(&name, &scene)
     };
     for (offset, radius, spread) in [
         ([5.0, 4.0], 0.0, 3.0),
@@ -718,7 +718,7 @@ fn background_and_layer_blurs_match_the_cpu() {
             nodes.push(blurred);
             let scene = Scene::board(60.0, 52.0, nodes).with_nodes(parts);
             let name = format!("{name} blur, {blend_mode:?} at {opacity}");
-            assert_parity(&name, &scene, ALIGNED);
+            assert_parity(&name, &scene);
         };
         let radius = 6.0;
         let glass = [1.0, 1.0, 1.0, 0.2];
@@ -790,7 +790,7 @@ fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
             root_children: vec![scene.root.clone()],
         }];
         (scene.root, scene.background) = (NodeId::new("holder"), None);
-        let (gpu, _) = assert_parity(&format!("glass on a {name}"), &scene, ANTIALIASED);
+        let (gpu, _) = assert_parity(&format!("glass on a {name}"), &scene);
         assert!(!has_diag(&gpu, "BlurBackdropIncomplete"), "{name}");
     }
 }
@@ -813,7 +813,7 @@ fn blurs_up_to_sigma_24_are_exact() {
             card.effects = vec![blur];
             let mut scene = Scene::board(80.0, 80.0, vec![card]);
             scene.scale = 4.0;
-            let (gpu, _) = assert_parity(&format!("{name} of radius {radius}"), &scene, ALIGNED);
+            let (gpu, _) = assert_parity(&format!("{name} of radius {radius}"), &scene);
             assert!(!has_diag(&gpu, "GpuBlurApproximation"), "{name}, {radius}");
         }
     }

@@ -15,7 +15,6 @@ mod effects;
 mod geometry;
 mod hairline;
 pub(crate) mod halo;
-#[cfg(feature = "gpu")]
 mod layer_bounds;
 mod masks;
 mod outline;
@@ -716,7 +715,7 @@ mod tests {
         let output = render_rect(RenderBackend::Cpu).unwrap();
         assert_eq!(output.backend_used, ResolvedRenderBackend::Cpu);
         assert_eq!(count(&output, "GpuFallbackToCpu"), 0);
-        assert_eq!(count(&output, "CpuRenderApproximation"), 1);
+        assert_eq!(count(&output, "CpuRenderApproximation"), 0);
     }
 
     #[test]
@@ -727,7 +726,6 @@ mod tests {
             ResolvedRenderBackend::Cpu => 1,
         };
         assert_eq!(count(&output, "GpuFallbackToCpu"), expected);
-        assert_eq!(count(&output, "CpuRenderApproximation"), expected);
         assert_eq!((output.image.width, output.image.height), (16, 8));
     }
 

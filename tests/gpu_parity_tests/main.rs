@@ -261,27 +261,10 @@ mod harness {
         diff
     }
 
-    #[derive(Debug, Clone, Copy)]
-    pub(crate) struct Bounds {
-        pub(crate) flat: u8,
-        pub(crate) edge: u8,
-    }
-
-    /// Whole-pixel geometry, gradients, images and blurs.
-    pub(crate) const ALIGNED: Bounds = Bounds { flat: 3, edge: 3 };
-    /// 16 GPU samples against 64 CPU samples, which differ by at most 11/64 on a straight edge.
-    pub(crate) const ANTIALIASED: Bounds = Bounds { flat: 3, edge: 48 };
-    /// Two edges in one pixel, as in small text, differ by at most 17/64 and a rounding step. That
-    /// includes edges through samples: the GPU fills them by the top-left rule, as Figma does, and
-    /// tiny-skia by the opposite one.
-    pub(crate) const THIN: Bounds = Bounds { flat: 3, edge: 69 };
-
-    /// Plain 1x has 4 samples, so one edge is off by up to a quarter pixel, and tiny-skia's chords of a
-    /// curve lie up to another quarter pixel off the outline that the GPU follows exactly.
-    pub(crate) const PLAIN_1X: Bounds = Bounds { flat: 3, edge: 128 };
-
-    /// What every render of the CPU says, and none of the GPU.
-    pub(crate) const CPU_ONLY: &str = "CpuRenderApproximation";
+    /// Two pictures that show something different are more than this many levels apart somewhere.
+    pub(crate) const MIN_CHANGE: u8 = 6;
+    /// Icons that resvg draws are only close to Figma's, which the CPU says of itself.
+    const APPROXIMATE: &str = "CpuRenderApproximation";
 
     fn sorted_codes(out: &RasterOutput) -> Vec<&str> {
         let mut codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
@@ -301,12 +284,8 @@ mod harness {
         })
     }
 
-    /// Returns `(gpu, cpu)`.
-    pub(crate) fn assert_parity(
-        name: &str,
-        scene: &Scene,
-        bounds: Bounds,
-    ) -> (RasterOutput, RasterOutput) {
+    /// Both backends must draw the same pixels. Returns `(gpu, cpu)`.
+    pub(crate) fn assert_parity(name: &str, scene: &Scene) -> (RasterOutput, RasterOutput) {
         let cpu = scene.render(RenderBackend::Cpu);
         let gpu = scene.render(RenderBackend::Gpu);
         let diff = pixel_diff(&gpu.image, &cpu.image);
@@ -315,13 +294,9 @@ mod harness {
             paints_something(&cpu.image, scene.background),
             "{name}: the CPU painted nothing but the background"
         );
-        assert!(
-            diff.flat_max_delta <= bounds.flat && diff.max_delta <= bounds.edge,
-            "{name}: {diff} exceeds {bounds:?}"
-        );
+        assert_eq!(diff.changed_px, 0, "{name}: {diff}");
         let mut of_cpu = sorted_codes(&cpu);
-        let approximate = of_cpu.iter().position(|code| *code == CPU_ONLY);
-        of_cpu.remove(approximate.expect("the CPU says that it is approximate"));
+        of_cpu.retain(|code| *code != APPROXIMATE);
         assert_eq!(
             sorted_codes(&gpu),
             of_cpu,

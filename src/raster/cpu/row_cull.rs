@@ -76,6 +76,13 @@ impl VisibleRows {
 }
 
 impl CpuTinySkiaBackend<'_> {
+    /// Leaves out what a list draws above and below a picture of `height` rows at `view`.
+    pub(super) fn show_rows_of(&mut self, dl: &DisplayList, view: ReplayView, height: u32) {
+        let top = view.roi_offset.1 as u32;
+        let rows = top..top.saturating_add(height);
+        self.visible_rows = Some(VisibleRows::for_band(dl, rows, self.eff_scale));
+    }
+
     pub(super) fn draws_no_visible_row(
         &self,
         view: ReplayView,

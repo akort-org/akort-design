@@ -14,10 +14,7 @@ use akort_design::traits::IconResolver;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
-use crate::{
-    ALIGNED, ANTIALIASED, Bounds, PLAIN_1X, Scene, THIN, assert_parity, filled, has_diag, node,
-    pixel_at, require_gpu_or_skip, solid,
-};
+use crate::{Scene, assert_parity, filled, has_diag, node, pixel_at, require_gpu_or_skip, solid};
 
 const WHITE: [u8; 4] = [255; 4];
 const INK: [f32; 4] = [0.0, 0.2, 0.8, 1.0];
@@ -44,12 +41,7 @@ fn assert_probes(label: &str, image: &RgbaImage, probes: &[(u32, u32, [u8; 4])])
 }
 
 /// Lays `nodes` out in square cells, checks parity, and requires ink in every cell.
-fn grid(
-    name: &str,
-    [cell, cols]: [u32; 2],
-    (scale, bounds): (u32, Bounds),
-    nodes: Vec<NodeRecord>,
-) -> RasterOutput {
+fn grid(name: &str, [cell, cols]: [u32; 2], scale: u32, nodes: Vec<NodeRecord>) -> RasterOutput {
     let count = nodes.len() as u32;
     let rows = count.div_ceil(cols);
     let origin = |i: u32| [i % cols * cell, i / cols * cell];
@@ -65,7 +57,7 @@ fn grid(
         .collect();
     let mut scene = Scene::board((cols * cell) as f32, (rows * cell) as f32, placed);
     scene.scale = scale as f32;
-    let (gpu, _) = assert_parity(name, &scene, bounds);
+    let (gpu, _) = assert_parity(name, &scene);
     let px = cell * scale;
     let size = (gpu.image.width, gpu.image.height);
     assert_eq!(size, (cols * px, rows * px), "{name}: the crop moved");
@@ -143,7 +135,7 @@ fn shapes_match_cpu() {
             n.star_inner_radius = Some(0.5);
         }),
     ];
-    let gpu = grid("shapes", [CELL, 4], (1, ANTIALIASED), nodes);
+    let gpu = grid("shapes", [CELL, 4], 1, nodes);
     let donut_hole = (2 * CELL + 32, CELL + 30, WHITE);
     let donut_ring = (2 * CELL + 32, CELL + 13, INK_PX);
     assert_probes("donut", &gpu.image, &[donut_hole, donut_ring]);
@@ -170,7 +162,7 @@ fn vector_fills_match_cpu() {
         filled_path(&pentagram, "nonzero"),
         filled_path(&pentagram, "evenodd"),
     ];
-    let gpu = grid("vector fills", [CELL, 5], (1, ANTIALIASED), nodes);
+    let gpu = grid("vector fills", [CELL, 5], 1, nodes);
     let probes = [
         (3 * CELL + 32, 32, INK_PX),
         (4 * CELL + 32, 32, WHITE),
@@ -255,7 +247,7 @@ fn high_winding_spiral_matches_cpu() {
         let svg = format!("M{}Z", coords.join("L"));
         let name = format!("spiral of {segments} segments");
         let nodes = vec![filled_path(&svg, "nonzero")];
-        let gpu = grid(&name, [CELL, 1], (1, ANTIALIASED), nodes);
+        let gpu = grid(&name, [CELL, 1], 1, nodes);
         assert_probes(&name, &gpu.image, &[(32, 32, INK_PX), (2, 2, WHITE)]);
     }
 }
@@ -340,9 +332,9 @@ fn strokes_match_cpu_at_2x_and_plain_1x() {
     if !require_gpu_or_skip("strokes_match_cpu_at_2x_and_plain_1x") {
         return;
     }
-    for (scale, bounds) in [(1, ANTIALIASED), (4, PLAIN_1X)] {
+    for scale in [1, 4] {
         let name = format!("strokes at scale {scale}");
-        let gpu = grid(&name, [CELL, 5], (scale, bounds), stroke_nodes());
+        let gpu = grid(&name, [CELL, 5], scale, stroke_nodes());
         // Rows are Inside, Center, Outside; the solid rect in column 0 starts at y = 16.
         for (row, top) in [(0, 16), (1, 14), (2, 12)] {
             for y in 11..22 {
@@ -389,9 +381,9 @@ fn sheared_strokes_match_cpu() {
         })
         .into()
     };
-    for (scale, bounds) in [(1, ANTIALIASED), (4, PLAIN_1X)] {
+    for scale in [1, 4] {
         let name = format!("sheared strokes at scale {scale}");
-        let gpu = grid(&name, [SHEAR_CELL, 4], (scale, bounds), nodes());
+        let gpu = grid(&name, [SHEAR_CELL, 4], scale, nodes());
         // Local (4, 28) and (28, 28) move 28px right; the unsheared bottom left corner is vacated.
         let probes = [(48, 44, RED_PX), (72, 44, RED_PX), (20, 44, WHITE)];
         let scaled = probes.map(|(x, y, want)| (x * scale, y * scale, want));
@@ -446,7 +438,7 @@ fn shaped_text_matches_cpu() {
     let mono = text_node("mono", [8.0, 68.0, 240.0, 44.0], "mono lines", underlined);
 
     let scene = Scene::board(256.0, 128.0, vec![runs, mono]);
-    let (gpu, _) = assert_parity("shaped text", &scene, ANTIALIASED);
+    let (gpu, _) = assert_parity("shaped text", &scene);
     for code in ["FontFamilyFallback", "TextFontUnavailable"] {
         assert!(!has_diag(&gpu, code), "{code}: {:?}", gpu.diagnostics);
     }
@@ -518,7 +510,7 @@ fn preserved_glyph_outlines_match_cpu() {
     text.wire_guid = Some(guid);
     let mut scene = Scene::board(96.0, 64.0, vec![text]);
     scene.doc.preserved = Some(preserved.into());
-    let (gpu, _) = assert_parity("preserved glyphs", &scene, ANTIALIASED);
+    let (gpu, _) = assert_parity("preserved glyphs", &scene);
     assert!(!has_diag(&gpu, "PreservedGlyphDecodeFallback"));
     // The preserved outline is a solid 20px square; a shaped "O" is hollow and round.
     let probes = [
@@ -625,7 +617,7 @@ fn lucide_icons_match_cpu() {
             icon
         })
         .collect();
-    let gpu = grid("lucide icons", [CELL, 3], (1, ANTIALIASED), nodes);
+    let gpu = grid("lucide icons", [CELL, 3], 1, nodes);
     for code in ["UnknownIconName", "IconRenderFallback"] {
         assert!(!has_diag(&gpu, code), "{code}: {:?}", gpu.diagnostics);
     }
@@ -648,7 +640,7 @@ fn svg_icon_text_reports_font_misses_on_both_backends() {
         ("cjk", "SvgIconMissingGlyph", "\u{6f22}"),
     ];
     let scene = svg_icon_scene(&expected.map(|(name, ..)| name));
-    let (gpu, cpu) = assert_parity("svg icon text", &scene, THIN);
+    let (gpu, cpu) = assert_parity("svg icon text", &scene);
     for (backend, out) in [("gpu", &gpu), ("cpu", &cpu)] {
         for (row, (name, code, needle)) in (0..).zip(expected) {
             let hits = out.diagnostics.iter().filter(|d| {
@@ -673,7 +665,7 @@ fn svg_icon_gradients_outside_the_ir_match_cpu() {
         ("focal", &[13], &[62]),
     ];
     let scene = svg_icon_scene(&probes.map(|(name, ..)| name));
-    let (gpu, cpu) = assert_parity("svg icon gradients", &scene, ALIGNED);
+    let (gpu, cpu) = assert_parity("svg icon gradients", &scene);
     for (backend, out) in [("gpu", &gpu), ("cpu", &cpu)] {
         for (row, (name, reds, blues)) in (0..).zip(probes) {
             let red_minus_blue = |x: u32| {

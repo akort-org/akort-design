@@ -82,7 +82,7 @@ fn text_and_mcp_group_equal_warnings_and_json_lists_each() {
 }
 
 #[test]
-fn a_cpu_render_says_once_that_it_is_approximate() {
+fn a_cpu_render_of_shapes_does_not_call_itself_approximate() {
     const CPU: &str = "CpuRenderApproximation";
     let dir = workspace();
     let root = dir.path().to_str().expect("UTF-8 root");
@@ -92,9 +92,9 @@ fn a_cpu_render_says_once_that_it_is_approximate() {
     let parity = ["parity", "parity.toml", "--backend", "cpu"];
     for command in [&render[..], &parity[..]] {
         let text = run_akort_ok(&[&["--root", root], command].concat());
-        assert_eq!(text.stderr.matches(CPU).count(), 1, "{}", text.stderr);
+        assert_eq!(text.stderr.matches(CPU).count(), 0, "{}", text.stderr);
         let full = run_akort_ok(&[&["--root", root, "--json"], command].concat());
-        assert_eq!(full.stdout.matches(CPU).count(), 1, "{}", full.stdout);
+        assert_eq!(full.stdout.matches(CPU).count(), 0, "{}", full.stdout);
     }
 
     let mut client = McpClient::spawn(dir.path());
@@ -105,7 +105,7 @@ fn a_cpu_render_says_once_that_it_is_approximate() {
         json!({ "file": "dots.akdesign", "nodeId": "a" }),
     );
     let found = shot["result"]["structuredContent"]["diagnostics"].to_string();
-    assert_eq!(found.matches(CPU).count(), 1, "{found}");
+    assert_eq!(found.matches(CPU).count(), 0, "{found}");
     client.finish_ok();
 }
 

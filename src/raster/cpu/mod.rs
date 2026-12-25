@@ -64,10 +64,14 @@ impl ReplayView {
         }
     }
 
+    /// The viewport of the whole canvas, without the shift of a band.
+    fn canvas_viewport(&self) -> Transform2D {
+        skia_to_transform2d(self.frame.viewport(self.viewport_ts))
+    }
+
     /// Where a shape lies on the canvas, on the same grid for every band and layer.
     fn place(&self, scene_ts: Transform2D) -> CanvasTransform {
-        let viewport = skia_to_transform2d(self.frame.viewport(self.viewport_ts));
-        CanvasTransform::new(viewport, scene_ts, self.frame.texel())
+        CanvasTransform::new(self.canvas_viewport(), scene_ts, self.frame.texel())
     }
 
     fn canvas_ts(&self, scene_ts: Transform2D) -> Transform {

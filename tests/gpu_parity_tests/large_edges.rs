@@ -8,10 +8,7 @@ use akort_design::raster::gpu::device::GpuContext;
 use akort_design::raster::{RenderBackend, encode_rgba_png_deterministic};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    ALIGNED, ANTIALIASED, CPU_ONLY, PLAIN_1X, Scene, assert_parity, effect, filled, node, pixel_at,
-    require_gpu_or_skip,
-};
+use crate::{Scene, assert_parity, effect, filled, node, pixel_at, require_gpu_or_skip};
 
 const OLD_EDGE: u32 = 8192;
 const THICKNESS: f32 = 24.0;
@@ -114,7 +111,7 @@ fn frames_up_to_the_render_edge_match_the_cpu() {
         return;
     }
     // Up to scale 2 the replayed frame is twice as long as the finished one.
-    for (scale, samples, bounds) in [(1.0_f32, 2.0_f32, ANTIALIASED), (4.0, 1.0, PLAIN_1X)] {
+    for (scale, samples) in [(1.0_f32, 2.0_f32), (4.0, 1.0)] {
         let device_px = scale * samples;
         for edge in [OLD_EDGE + 200, MAX_RENDER_EDGE] {
             for tall in [false, true] {
@@ -125,7 +122,7 @@ fn frames_up_to_the_render_edge_match_the_cpu() {
                 );
                 scene.scale = scale;
                 let name = format!("{edge} px at scale {scale}, tall {tall}");
-                let (gpu, _) = assert_parity(&name, &scene, bounds);
+                let (gpu, _) = assert_parity(&name, &scene);
                 let longest = gpu.image.width.max(gpu.image.height);
                 assert_eq!(longest, (edge as f32 / samples) as u32, "{name}");
             }
@@ -232,7 +229,7 @@ fn image_fills_up_to_the_image_edge_match_the_cpu() {
             });
             let scene = image_board(&image, size.map(|side| side as f32 / 4.0), 4.0);
             let name = format!("{edge} px image, tall {tall}");
-            let (gpu, _) = assert_parity(&name, &scene, ALIGNED);
+            let (gpu, _) = assert_parity(&name, &scene);
             let [x, y] = size.map(|side| side - 1);
             assert_eq!(pixel_at(&gpu.image, x, y), pixel_at(&image, x, y), "{name}");
         }
@@ -254,9 +251,7 @@ fn a_small_frame_draws_an_image_above_the_old_edge_undiminished() {
     let scene = image_board(&image, [40.0, 8.0], 1.0);
     for backend in [RenderBackend::Cpu, RenderBackend::Gpu] {
         let out = scene.render(backend);
-        let codes = out.diagnostics.iter().map(|d| d.code.as_str());
-        let expected = (backend == RenderBackend::Cpu).then_some(CPU_ONLY);
-        assert!(codes.eq(expected), "{:?}", out.diagnostics);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
         assert_eq!(pixel_at(&out.image, 10, 4), [200, 30, 40, 255], "{backend}");
         assert_eq!(pixel_at(&out.image, 30, 4), [20, 60, 210, 255], "{backend}");
     }

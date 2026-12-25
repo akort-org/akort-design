@@ -75,6 +75,7 @@ impl CpuTinySkiaBackend<'_> {
                 extent,
                 Kept::default(),
                 &mut |backend, picture, view| {
+                    backend.show_rows_of(dl, view, picture.height());
                     backend.replay_part(dl, range.clone(), picture, view, true)
                 },
             )?;

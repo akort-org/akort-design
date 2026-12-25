@@ -667,6 +667,9 @@ pub async fn render_display_list_to_texture_async(
     };
     let (kept, mut steps) = (diagnostics.len(), Vec::new());
     loop {
+        if let Some(inexact) = plan.inexact_diagnostic() {
+            push_diagnostic_dedup_into(diagnostics, inexact);
+        }
         let canvas = Canvas::of(&target, attempt.factor());
         let (pool_limit, budget) = (planner.pool_limit(&plan), resources.budget);
         let mut derived = None;

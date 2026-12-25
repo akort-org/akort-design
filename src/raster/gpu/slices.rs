@@ -109,6 +109,18 @@ impl SlicePlan {
             splits_work: false,
         }
     }
+
+    /// Says that a canvas is drawn in one piece although it is longer than the shaders place samples exactly on.
+    pub(super) fn inexact_diagnostic(&self) -> Option<CapabilityDiagnostic> {
+        let [width, height] = self.root;
+        (width.max(height) > MAX_SLICE_SIDE).then(|| CapabilityDiagnostic {
+            code: "GpuInexactSamples".to_owned(),
+            node_id: None,
+            message: format!(
+                "a canvas of {width}x{height} texels is drawn in one piece, but the places of samples are exact only up to {MAX_SLICE_SIDE} texels a side, so edges may be slightly off"
+            ),
+        })
+    }
 }
 
 /// What a plan has to keep to.

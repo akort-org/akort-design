@@ -6,7 +6,7 @@ use super::super::readback::readback_texture_rgba_blocking;
 use super::tests::{MIB, Rig, fill, list};
 use super::*;
 use crate::ir::{BlendMode, BlurLook, FigmaRounding};
-use crate::raster::display_list::{EffectSource, PathFillRule, ResolvedPaint};
+use crate::raster::display_list::{BgBlurSpec, EffectSource, PathFillRule, ResolvedPaint};
 
 /// Premultiplied pixels and the codes of what the frame tells.
 fn render(rig: &mut Rig, dl: &DisplayList, target_size: [u32; 2]) -> (Vec<u8>, Vec<String>) {
@@ -153,4 +153,46 @@ fn draws_that_share_a_pass_are_submitted_in_parts() {
     // Three draws each: 4,500 are more than one recording takes.
     let few = submitted(1);
     assert_eq!(submitted(1500), few + 1);
+}
+
+#[test]
+fn a_canvas_too_long_for_exact_samples_that_no_cut_shortens_is_reported() {
+    let Some(mut rig) = Rig::new("a_canvas_too_long_for_exact_samples") else {
+        return;
+    };
+    let glass = |[width, height]: [u32; 2], radius| {
+        list(|b| {
+            let rect = Rect::from_xywh(0.0, 0.0, width as f32, height as f32).unwrap();
+            let path = b
+                .push_tiny_skia_path(&PathBuilder::from_rect(rect))
+                .unwrap();
+            b.push_cmd(fill(path)).unwrap();
+            let spec = BgBlurSpec {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                radius,
+                is_rect: true,
+                is_in_round_clip: false,
+                cut: None,
+                ink: None,
+            };
+            b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
+                .unwrap();
+        })
+    };
+    // The canvas has 8,192 texels, or two more, and the glass reads all of them or few.
+    for (size, radius, expected) in [
+        ([4096, 24], 4000.0, vec![]),
+        ([4097, 24], 4.0, vec![]),
+        ([4097, 24], 4000.0, vec!["GpuInexactSamples"]),
+        ([24, 4097], 4000.0, vec!["GpuInexactSamples"]),
+    ] {
+        let (_, codes) = render(&mut rig, &glass(size, radius), size);
+        assert_eq!(codes, expected, "{size:?} with a blur of {radius}");
+    }
+    // The canvas at 1x is short enough again, so the step down is all there is to tell.
+    rig.ctx.single_texel = true;
+    let (_, codes) = render(&mut rig, &glass([4097, 24], 4000.0), [4097, 24]);
+    assert!(codes.is_empty(), "{codes:?}");
 }

@@ -1,10 +1,12 @@
 //! Cuts a 2x frame that does not fit the graphics memory into slices that do.
 
+mod boxes;
 mod canvas;
 mod cuts;
 mod frames;
 mod needs;
 
+pub(super) use boxes::{CommandBoxes, is_draw};
 pub(super) use canvas::Canvas;
 use canvas::texels;
 use cuts::{Cut, Side};

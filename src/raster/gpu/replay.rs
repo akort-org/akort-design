@@ -1,7 +1,5 @@
 //! Replays a [`DisplayList`] on the GPU by dispatching every command to its lane.
 
-use std::ops::Range;
-
 use super::device::{GpuContext, PoolTextureFormat, PooledTexture, TexturePool, VRAM_LIMIT};
 use super::final_resolve::resolve_root;
 use super::images::GpuImageCache;
@@ -17,7 +15,7 @@ use super::replay_supersample::{
     ReplayAttempt, SlicePlanner, Step, SupersamplePlan, limit_reason, out_of_memory_reason,
     sliced_pyramids, step_diagnostic,
 };
-use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan};
+use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan, is_draw};
 use super::{GpuWorkTracker, LargeBlurs, WORK_LIMIT};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -33,9 +31,12 @@ use crate::traits::AssetLookup;
 
 #[path = "replay_helpers.rs"]
 mod replay_helpers;
+#[path = "replay_windows.rs"]
+mod replay_windows;
 
 use replay_helpers::{blurs_canvas, check_source, index_after_layer, malformed, subtree_end};
 pub(super) use replay_helpers::{boolean_expr, path_data};
+use replay_windows::{Drawn, ListWindow};
 
 /// What to render: `viewport_ts` maps scene units to target pixels and `eff_scale` scales effects.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,8 +65,9 @@ struct ListReplay<'s, 'a, 'd> {
     draw: DrawState,
     layers: LayerStack,
     dl: &'d DisplayList,
-    frames: Frames,
+    frames: &'d Frames,
     needs: Needs,
+    drawn: &'d mut Drawn,
     open_subtrees: Vec<usize>,
     /// Commands whose large blurs are approximated, in order, while all others run exactly; `None` leaves the choice as it is.
     pyramids: Option<&'d [usize]>,
@@ -76,8 +78,16 @@ pub(super) fn replay_commands(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
 ) -> DesignResult<()> {
-    let core = current_core(session)?;
-    replay_list(session, dl, 0..dl.commands.len(), core, None, false)
+    let window = ListWindow {
+        commands: 0..dl.commands.len(),
+        core: current_core(session)?,
+        frames: None,
+        pyramids: None,
+        is_blurred: false,
+    };
+    let mut drawn = Drawn::nothing(dl, session.budget)?;
+    replay_list(session, dl, window, &mut drawn)?;
+    drawn.report_rest(session, dl)
 }
 
 /// The canvas texels of the current frame.
@@ -91,25 +101,38 @@ fn current_core(session: &GpuReplaySession<'_>) -> DesignResult<FrameArea> {
     })
 }
 
-/// Replays `commands`, which must be balanced, into the current frame; `is_blurred` if they are the content of a layer blur.
+/// Replays one window of a list into the current frame and marks what of it is `drawn`.
 fn replay_list(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
-    commands: Range<usize>,
-    core: FrameArea,
-    pyramids: Option<&[usize]>,
-    is_blurred: bool,
+    window: ListWindow<'_>,
+    drawn: &mut Drawn,
 ) -> DesignResult<()> {
-    let canvas = Canvas {
-        viewport_ts: session.viewport_ts,
-        eff_scale: session.eff_scale,
-        size: session.target_size,
+    let ListWindow {
+        commands,
+        core,
+        frames,
+        pyramids,
+        is_blurred,
+    } = window;
+    let derived;
+    let frames = match frames {
+        Some(frames) => frames,
+        None => {
+            let canvas = Canvas {
+                viewport_ts: session.viewport_ts,
+                eff_scale: session.eff_scale,
+                size: session.target_size,
+            };
+            derived = Frames::derive_for(dl, commands.clone(), &canvas, session.budget)?;
+            &derived
+        }
     };
     let end = commands.end;
-    let frames = Frames::derive_for(dl, commands.clone(), &canvas, session.budget)?;
     let mut replay = ListReplay {
-        needs: Needs::of(&frames, core, session.budget)?,
+        needs: Needs::of(frames, core, session.budget)?,
         frames,
+        drawn,
         layers: LayerStack::above(session.target_stack.len(), is_blurred),
         session,
         draw: DrawState::default(),
@@ -130,12 +153,19 @@ fn replay_list(
             Some(Need::Skip) => index_after_layer(dl, idx)?,
             _ => {
                 replay.before(need)?;
-                let next = replay.dispatch(idx, cmd, need)?;
-                // A layer that was not opened leaves the frame as it was.
-                if next == idx + 1 {
-                    replay.after(need)?;
+                if let Some(next) = replay.passed_over(idx, cmd)? {
+                    next
+                } else {
+                    let next = replay.dispatch(idx, cmd, need)?;
+                    if is_draw(cmd) {
+                        replay.drawn.mark(idx..next);
+                    }
+                    // A layer that was not opened leaves the frame as it was.
+                    if next == idx + 1 {
+                        replay.after(need)?;
+                    }
+                    next
                 }
-                next
             }
         };
     }
@@ -164,8 +194,6 @@ impl ListReplay<'_, '_, '_> {
     }
 
     /// Leaves only `area` of the canvas to draw in the open frame that lies so far `below` the current one.
-    ///
-    /// The single pixel of a hidden layer stays, for the sake of its diagnostics.
     fn narrow(&mut self, below: usize, area: FrameArea) -> DesignResult<()> {
         let frames = &mut self.session.target_stack;
         let index = frames.len().checked_sub(1 + below);
@@ -204,7 +232,9 @@ impl ListReplay<'_, '_, '_> {
                 opacity,
             } => {
                 path_data(dl, *path)?;
-                if let Some(next) = replay_draw::draw_glyph_run(session, draw, dl, idx)? {
+                if let Some(next) =
+                    replay_draw::draw_glyph_run(session, draw, dl, &self.frames.boxes, idx)?
+                {
                     return Ok(next);
                 }
                 let paint = DrawPaint {
@@ -268,8 +298,6 @@ impl ListReplay<'_, '_, '_> {
                     blur_radius: layer_blur_radius.unwrap_or(0.0),
                     bg_blurs,
                     bounds_hint: bounds_hint.or_else(|| self.frames.bounds.get(idx)),
-                    // Like the CPU, which has no derived bounds and so reports what such layers lack.
-                    skip_off_canvas: bounds_hint.is_some(),
                     needed,
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
@@ -279,10 +307,16 @@ impl ListReplay<'_, '_, '_> {
                     layer_blur_radius.filter(|r| layer_blur_px(*r, session.eff_scale) > 0)
                 {
                     let pop = index_after_layer(dl, idx)? - 1;
-                    let pyramids = self.pyramids;
+                    let (pyramids, drawn) = (self.pyramids, &mut *self.drawn);
                     let content = |session: &mut GpuReplaySession<'_>| {
-                        let core = current_core(session)?;
-                        replay_list(session, dl, idx + 1..pop, core, pyramids, true)
+                        let window = ListWindow {
+                            commands: idx + 1..pop,
+                            core: current_core(session)?,
+                            frames: None,
+                            pyramids,
+                            is_blurred: true,
+                        };
+                        replay_list(session, dl, window, drawn)
                     };
                     let reads_canvas = dl.commands[idx + 1..pop].iter().any(blurs_canvas);
                     replay_effects::draw_blurred_layer(session, radius, reads_canvas, content)?;
@@ -339,47 +373,19 @@ impl ListReplay<'_, '_, '_> {
                     (idx, in_layer),
                 )?;
             }
-            PaintCmd::DropShadow {
-                source,
-                color,
-                offset,
-                radius,
-                spread,
-                show_behind_node,
-                blend_mode,
-                is_layered,
-            } => {
+            PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } => {
                 check_source(dl, source)?;
-                let shadow = Shadow {
-                    source: *source,
-                    color: *color,
-                    offset: *offset,
-                    radius: *radius,
-                    spread: *spread,
-                    blend_mode: *blend_mode,
-                    is_layered: *is_layered,
+                let Some((shadow, _)) = Shadow::of(cmd) else {
+                    return Err(internal("a shadow command without a shadow"));
                 };
-                replay_effects::draw_drop_shadow(session, draw, dl, shadow, *show_behind_node)?;
-            }
-            PaintCmd::InnerShadow {
-                source,
-                color,
-                offset,
-                radius,
-                spread,
-                blend_mode,
-            } => {
-                check_source(dl, source)?;
-                let shadow = Shadow {
-                    source: *source,
-                    color: *color,
-                    offset: *offset,
-                    radius: *radius,
-                    spread: *spread,
-                    blend_mode: *blend_mode,
-                    is_layered: false,
-                };
-                replay_effects::draw_inner_shadow(session, draw, dl, shadow)?;
+                if let PaintCmd::DropShadow {
+                    show_behind_node, ..
+                } = cmd
+                {
+                    replay_effects::draw_drop_shadow(session, draw, dl, shadow, *show_behind_node)?;
+                } else {
+                    replay_effects::draw_inner_shadow(session, draw, dl, shadow)?;
+                }
             }
             PaintCmd::FillBoolean {
                 bool_id,
@@ -462,20 +468,29 @@ struct Frame<'f> {
     attempt: ReplayAttempt,
     canvas: Canvas,
     plan: &'f SlicePlan,
+    /// Of the whole list on `canvas`.
+    frames: &'f Frames,
     /// As in [`ListReplay`]; the same for all slices, or a blur could show where they meet.
     pyramids: Option<&'f [usize]>,
     /// As in [`GpuReplaySession`].
     pool_limit: u64,
 }
 
-/// Replays `slice` into a root of its own and resolves that into `output`, which the first slice of several creates.
+/// What the slices of one attempt leave to each other.
+struct Progress {
+    /// Created by the first slice of several.
+    output: Option<PooledTexture>,
+    work: GpuWorkTracker,
+    drawn: Drawn,
+}
+
+/// Replays `slice` into a root of its own and resolves that into the output; the last one reports what no slice drew.
 fn replay_slice(
     resources: &mut GpuReplayResources<'_>,
     dl: &DisplayList,
     frame: Frame<'_>,
     slice: Slice,
-    output: &mut Option<PooledTexture>,
-    work: &mut GpuWorkTracker,
+    progress: &mut Progress,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<()> {
     let Frame {
@@ -483,9 +498,15 @@ fn replay_slice(
         attempt,
         canvas,
         plan,
+        frames,
         pyramids,
         pool_limit,
     } = frame;
+    let Progress {
+        output,
+        work,
+        drawn,
+    } = progress;
     let factor = attempt.factor();
     let inputs = GpuReplayInputs {
         ctx: resources.ctx,
@@ -513,8 +534,17 @@ fn replay_slice(
     session.push_target_frame(plan.root, origin, background)?;
     let root = session.current_frame_mut()?;
     root.whole = Region::full(canvas.size).seen_from(slice.origin.map(i64::from));
-    let commands = 0..dl.commands.len();
-    replay_list(&mut session, dl, commands, slice.core, pyramids, false)?;
+    let window = ListWindow {
+        commands: 0..dl.commands.len(),
+        core: slice.core,
+        frames: Some(frames),
+        pyramids,
+        is_blurred: false,
+    };
+    replay_list(&mut session, dl, window, drawn)?;
+    if plan.slices.last() == Some(&slice) {
+        drawn.report_rest(&mut session, dl)?;
+    }
     let root = session.pop_target_frame()?;
     let size = plan.root.map(|side| side / factor);
     let resolved = resolve_root(&mut session, root, size, target.rounding)?;
@@ -566,22 +596,27 @@ async fn replay_frame(
     resources: &mut GpuReplayResources<'_>,
     dl: &DisplayList,
     frame: Frame<'_>,
-    mut work: GpuWorkTracker,
+    work: GpuWorkTracker,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<PooledTexture> {
-    let mut output = None;
+    let mut progress = Progress {
+        output: None,
+        work,
+        drawn: Drawn::nothing(dl, resources.budget)?,
+    };
     for (index, &slice) in frame.plan.slices.iter().enumerate() {
         if index > 0 {
             // Only what the GPU is done with can make room for layers of another size.
             wait_for_submitted_work_async(resources.ctx).await?;
             if frame.plan.splits_work {
-                work.restart_texel_ops();
+                progress.work.restart_texel_ops();
             }
         }
-        let (output, work) = (&mut output, &mut work);
-        replay_slice(resources, dl, frame, slice, output, work, diagnostics)?;
+        replay_slice(resources, dl, frame, slice, &mut progress, diagnostics)?;
     }
-    output.ok_or_else(|| internal("a frame without slices"))
+    progress
+        .output
+        .ok_or_else(|| internal("a frame without slices"))
 }
 
 /// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the
@@ -619,16 +654,30 @@ pub async fn render_display_list_to_texture_async(
     let (kept, mut steps) = (diagnostics.len(), Vec::new());
     loop {
         let pyramids = sliced_pyramids(attempt, &plan);
-        let frame = Frame {
-            target,
-            attempt,
-            canvas: Canvas::of(&target, attempt.factor()),
-            plan: &plan,
-            pyramids: pyramids.as_deref(),
-            pool_limit: planner.pool_limit(&plan),
+        let canvas = Canvas::of(&target, attempt.factor());
+        let (pool_limit, budget) = (planner.pool_limit(&plan), resources.budget);
+        let mut derived = None;
+        let frames = if attempt == ReplayAttempt::Single {
+            Frames::derive(dl, &canvas, budget).map(|frames| &*derived.insert(frames))
+        } else {
+            planner.frames()
         };
-        let work = attempt.work();
-        let failed = match replay_frame(&mut resources, dl, frame, work, diagnostics).await {
+        let drawn = match frames {
+            Ok(frames) => {
+                let frame = Frame {
+                    target,
+                    attempt,
+                    canvas,
+                    plan: &plan,
+                    frames,
+                    pyramids: pyramids.as_deref(),
+                    pool_limit,
+                };
+                replay_frame(&mut resources, dl, frame, attempt.work(), diagnostics).await
+            }
+            Err(error) => Err(error),
+        };
+        let failed = match drawn {
             Err(error) if attempt != ReplayAttempt::Single => error,
             result => return result,
         };
@@ -653,7 +702,7 @@ pub async fn render_display_list_to_texture_async(
             plan = smaller;
             Step::Slices(plan.slices.len())
         } else {
-            attempt = attempt.after_limit(limit, dl, &frame.canvas);
+            attempt = attempt.after_limit(limit, dl, &canvas);
             if attempt == ReplayAttempt::Single {
                 plan = single.clone();
                 Step::Single
@@ -730,3 +779,7 @@ pub fn render_display_list_to_rgba_blocking(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "replay_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "replay_windows_tests.rs"]
+mod window_tests;

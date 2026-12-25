@@ -54,6 +54,7 @@ mod hard_shadow;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod origin_tests;
 mod paint;
+mod report;
 mod runs;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -160,7 +161,8 @@ pub struct MaskRegion {
     pub size: [u32; 2],
 }
 
-pub use self::runs::draw_glyph_run;
+pub use self::report::{report_undrawn, reports_undrawn};
+pub(super) use self::runs::draw_glyph_run;
 
 /// What a paint fills, in frame pixels.
 #[derive(Clone, Copy)]
@@ -730,18 +732,17 @@ impl ImageQuad {
     }
 }
 
-/// Draws an icon of `svg_size` user units scaled to `node_size`; `transform` maps into the scene.
-pub fn draw_svg_icon(
+/// Rasterizes an icon at its size on the canvas; `None` when it collapses there.
+fn svg_icon_image(
     session: &mut GpuReplaySession<'_>,
-    _draw: &mut DrawState,
     tinted_svg: &str,
     transform: Transform2D,
     svg_size: [f32; 2],
     node_size: [f32; 2],
-) -> DesignResult<()> {
+) -> DesignResult<Option<(ImageQuad, Arc<GpuImage>)>> {
     let node_size = node_size.map(|side| side.max(1.0));
     let Some(quad) = ImageQuad::new(session, transform, node_size)? else {
-        return Ok(());
+        return Ok(None);
     };
     // One texel per frame pixel; the slack absorbs rounding above a whole number.
     let canvas = quad.canvas;
@@ -770,7 +771,22 @@ pub fn draw_svg_icon(
             s.diagnostics,
         )
     })?;
+    Ok(Some((quad, image)))
+}
 
+/// Draws an icon of `svg_size` user units scaled to `node_size`; `transform` maps into the scene.
+pub fn draw_svg_icon(
+    session: &mut GpuReplaySession<'_>,
+    _draw: &mut DrawState,
+    tinted_svg: &str,
+    transform: Transform2D,
+    svg_size: [f32; 2],
+    node_size: [f32; 2],
+) -> DesignResult<()> {
+    let icon = svg_icon_image(session, tinted_svg, transform, svg_size, node_size)?;
+    let Some((quad, image)) = icon else {
+        return Ok(());
+    };
     // Fractional offsets stay bilinear, which is how the CPU's vector edges fall on the pixel grid.
     let to_canvas = quad.image_to_canvas(&image);
     let aligned = !to_canvas.has_scale()

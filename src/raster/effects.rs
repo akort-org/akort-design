@@ -83,7 +83,7 @@ pub(super) struct CanvasScale {
 }
 
 /// The closed form (`None` if it draws nothing) and the box it can reach, in canvas texels.
-type Tent = (Option<TentShadow>, [f64; 4]);
+pub(super) type Tent = (Option<TentShadow>, [f64; 4]);
 
 /// Reports a shadow that [`tent_shadow`] refused.
 pub(super) fn tent_fallback_diagnostic(reason: &str) -> CapabilityDiagnostic {

@@ -282,6 +282,26 @@ impl GpuReplaySession<'_> {
         Ok(visible.filter(|visible| !visible.is_empty()))
     }
 
+    /// Whether anything of `area`, which lies on the canvas, is a [`Self::visible_area`]; an unknown one may be.
+    pub(in crate::raster::gpu) fn shows(&self, area: Option<FrameArea>) -> DesignResult<bool> {
+        let Some(area) = area else {
+            return Ok(true);
+        };
+        let frame = self.current_frame()?;
+        let origin = frame.origin.map(i64::from);
+        let ends_on_canvas = |axis: usize| {
+            let end = origin[axis] + i64::from(frame.size[axis]);
+            origin[axis] >= 0 && end <= i64::from(self.target_size[axis])
+        };
+        // Boxes are cut at the canvas, so they tell nothing of a frame that reaches beyond it.
+        if !(ends_on_canvas(0) && ends_on_canvas(1)) {
+            return Ok(true);
+        }
+        let [min, max] = [area.min, area.max]
+            .map(|corner| [0, 1].map(|axis: usize| i64::from(corner[axis]) - origin[axis]));
+        Ok(self.visible_area(min, max)?.is_some())
+    }
+
     /// [`Self::visible_area`] that disregards the clips.
     pub(in crate::raster::gpu) fn needed_area(
         &self,

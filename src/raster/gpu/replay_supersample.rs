@@ -205,14 +205,18 @@ impl<'d> SlicePlanner<'d> {
     }
 
     fn slicer(&mut self) -> DesignResult<Slicer<'_>> {
+        let budget = self.budget;
+        let frames = self.frames()?;
+        Ok(Slicer { frames, budget })
+    }
+
+    /// Those of the list on the 2x canvas, which all slices of an attempt share.
+    pub(super) fn frames(&mut self) -> DesignResult<&Frames> {
         let frames = match self.frames.take() {
             Some(frames) => frames,
             None => Frames::derive(self.dl, &self.canvas, self.budget)?,
         };
-        Ok(Slicer {
-            frames: self.frames.insert(frames),
-            budget: self.budget,
-        })
+        Ok(self.frames.insert(frames))
     }
 }
 

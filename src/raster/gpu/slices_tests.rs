@@ -404,12 +404,9 @@ fn a_layer_keeps_what_its_window_needs_and_is_skipped_where_another_shows_it() {
     assert_eq!(near.at(2), Some(Need::Below(rows(1024, 1200))));
     let far = cutter.needs(rows(2048, 4000));
     assert_eq!(far.at(0), Some(Need::Skip));
-    // A clip hides this one from every window, so each replays it for its diagnostics.
+    // A clip hides this one from every window.
     for needs in [near, far] {
-        let Some(Need::Layer(area)) = needs.at(4) else {
-            panic!("{:?}", needs.at(4));
-        };
-        assert!(area.is_empty());
+        assert_eq!(needs.at(4), Some(Need::Skip));
         assert_eq!([needs.at(1), needs.at(3), needs.at(7)], [None; 3]);
     }
 }

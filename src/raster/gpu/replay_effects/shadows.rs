@@ -13,7 +13,7 @@ use super::passes::{
     HoleSpread, Region, composite_pass, inner_shadow_region, inverted_mask, region_uniform,
     spread_mask, spread_mask_in, view_of,
 };
-use super::tent::draw_tent_shadow;
+use super::tent::{draw_tent_shadow, report_tent_shadow};
 use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ColorRgba};
@@ -43,6 +43,12 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
         | EffectSource::SpreadPath { .. } => exact_offset(session, shadow),
     };
     (sigma, spread, offset)
+}
+
+/// Adds what drawing a shadow that no window shows would say about it.
+pub fn report_undrawn_shadow(session: &mut GpuReplaySession<'_>, shadow: &Shadow, kind: TentKind) {
+    let (_, _, offset) = shadow_pixels(session, shadow);
+    report_tent_shadow(session, shadow, kind, offset);
 }
 
 fn exact_offset(session: &GpuReplaySession<'_>, shadow: &Shadow) -> [f64; 2] {

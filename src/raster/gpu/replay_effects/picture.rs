@@ -222,13 +222,12 @@ pub fn draw_blurred_layer<'a>(
     session: &mut GpuReplaySession<'a>,
     radius: f32,
     reads_canvas: bool,
-    mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
+    draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
 ) -> DesignResult<()> {
     let frame = session.current_frame()?;
     let (origin, full) = (frame.origin, Region::full(frame.size));
     let Some(seen) = session.visible_area(full.min, full.max)? else {
-        // For the sake of its diagnostics.
-        return draw(session);
+        return Ok(());
     };
     let lattice = Lattice::new(f64::from(radius) * f64::from(session.eff_scale));
     let axes = [0, 1].map(|axis: usize| {

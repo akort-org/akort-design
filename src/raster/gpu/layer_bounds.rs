@@ -24,7 +24,7 @@ const REGION_PAD_PX: f64 = 2.0;
 
 /// Scene-space box of everything some commands touch.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Extent {
+pub(super) enum Extent {
     /// Nothing is touched at all.
     Empty,
     /// Finite `[min_x, min_y, max_x, max_y]`.
@@ -281,7 +281,7 @@ impl<'d> Toucher<'d> {
 }
 
 /// Turns single commands into extents for one viewport.
-struct Scene<'d> {
+pub(super) struct Scene<'d> {
     dl: &'d DisplayList,
     eff_scale: f32,
     /// Growth of a scene box on all sides that moves its pixel bounds by at least one pixel.
@@ -295,7 +295,7 @@ struct Scene<'d> {
 
 impl<'d> Scene<'d> {
     /// `None` when pixels cannot be converted into scene units.
-    fn new(
+    pub(super) fn new(
         dl: &'d DisplayList,
         viewport: Transform2D,
         eff_scale: f32,
@@ -412,7 +412,7 @@ impl<'d> Scene<'d> {
     }
 
     /// What a command that opens and closes nothing touches; `Empty` for the others.
-    fn touched(&mut self, cmd: &PaintCmd) -> Extent {
+    pub(super) fn touched(&mut self, cmd: &PaintCmd) -> Extent {
         match cmd {
             PaintCmd::FillPath {
                 path, transform, ..

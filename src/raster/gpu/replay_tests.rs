@@ -511,6 +511,7 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
             attempt,
             canvas,
             plan,
+            frames: &frames,
             pyramids: pyramids.as_deref(),
         };
         let (mut resources, mut found) = (rig.resources(), Vec::new());

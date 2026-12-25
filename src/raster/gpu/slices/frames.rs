@@ -7,6 +7,7 @@ use super::super::layer_bounds::LayerBounds;
 use super::super::pipelines::MSAA_SAMPLES;
 use super::super::replay_effects::{MASK_GROUP_PAD, blur_reach};
 use super::super::replay_state::FrameArea;
+use super::boxes::CommandBoxes;
 use super::canvas::{Blur, Canvas, clip_box, overlap, texels};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
@@ -151,8 +152,6 @@ pub(super) struct Layer {
     pub(super) region: FrameArea,
     /// What the clips around it leave of `region`.
     pub(super) visible: FrameArea,
-    /// Whether a texel of it is visible when the whole canvas is drawn.
-    pub(super) is_shown: bool,
     pub(super) blur: Option<Blur>,
     pub(super) below: Below,
 }
@@ -226,6 +225,7 @@ impl OpenFrame {
 #[derive(Debug)]
 pub(in crate::raster::gpu) struct Frames {
     pub(in crate::raster::gpu) bounds: LayerBounds,
+    pub(in crate::raster::gpu) boxes: CommandBoxes,
     pub(super) canvas: FrameArea,
     pub(super) layers: Vec<Layer>,
     /// In the order of their commands; empty for a list whose layers and clips do not nest.
@@ -266,6 +266,7 @@ impl Frames {
         let reservation = budget.try_reserve(bytes)?;
         let mut found = Self {
             bounds,
+            boxes: CommandBoxes::derive(dl, commands.clone(), canvas, budget)?,
             canvas: FrameArea::full(canvas.size),
             layers: Vec::with_capacity(layers),
             steps: Vec::with_capacity(steps),
@@ -281,6 +282,7 @@ impl Frames {
             // Only a full replay reports what is malformed, so nothing of it may be cropped or skipped.
             found.steps.clear();
             found.layers.clear();
+            found.boxes.clear();
         }
         Ok(found)
     }
@@ -415,12 +417,10 @@ impl Frames {
         opened.region = overlap(opened.region, frame.region);
         opened.layer = Some(self.layers.len());
         let visible = overlap(opened.region, frame.visible());
-        let below_is_shown = frame.layer.is_none_or(|below| self.layers[below].is_shown);
         self.steps.push((command, Step::Open(self.layers.len())));
         self.layers.push(Layer {
             region: opened.region,
             visible,
-            is_shown: below_is_shown && !visible.is_empty(),
             blur,
             below,
         });

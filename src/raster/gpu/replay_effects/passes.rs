@@ -179,8 +179,6 @@ pub(super) fn layer_region(
 }
 
 /// Part of a layer's `region` that `needed` names on the canvas, or that lies in the frame without it; one pixel of the frame when nothing is left.
-///
-/// A hidden layer is still replayed, for the sake of its diagnostics.
 pub(super) fn needed_region(
     session: &GpuReplaySession<'_>,
     region: Region,

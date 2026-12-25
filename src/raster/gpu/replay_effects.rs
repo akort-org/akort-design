@@ -32,7 +32,7 @@ pub(super) use passes::Region;
 use passes::{copy_region, layer_region, needed_region, view_of};
 pub(super) use picture::PicturePipelines;
 pub use picture::draw_blurred_layer;
-pub use shadows::{draw_drop_shadow, draw_inner_shadow};
+pub use shadows::{draw_drop_shadow, draw_inner_shadow, report_undrawn_shadow};
 pub(super) use tent::TentPipelines;
 
 use super::device::PoolTextureFormat;
@@ -40,8 +40,11 @@ use super::replay_draw::DrawState;
 use super::replay_state::{FrameArea, GpuReplaySession, TargetFrame, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
-use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
+use crate::raster::display_list::{
+    BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
+};
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma, layer_blur_px};
+use crate::raster::exact::tent::TentKind;
 
 /// Pixels that the frame of a mask group keeps around its source and content.
 pub(super) const MASK_GROUP_PAD: u32 = 2;
@@ -167,8 +170,6 @@ pub struct IsolatedLayer<'c> {
     pub blur_radius: f32,
     pub bg_blurs: &'c [BgBlurSpec],
     pub bounds_hint: Option<[f32; 4]>,
-    /// Otherwise an off-canvas layer is replayed into one pixel, for the sake of its diagnostics.
-    pub skip_off_canvas: bool,
     /// Texels of the canvas that the layer has to hold; `None` keeps all that lie in the frame below.
     pub needed: Option<FrameArea>,
 }
@@ -203,6 +204,46 @@ pub struct Shadow {
     pub spread: f32,
     pub blend_mode: BlendMode,
     pub is_layered: bool,
+}
+
+impl Shadow {
+    /// The shadow that `cmd` draws and on which side of its shape; `None` for other commands.
+    pub fn of(cmd: &PaintCmd) -> Option<(Self, TentKind)> {
+        let (kind, is_layered) = match cmd {
+            PaintCmd::DropShadow { is_layered, .. } => (TentKind::Drop, *is_layered),
+            _ => (TentKind::Inner, false),
+        };
+        let (PaintCmd::DropShadow {
+            source,
+            color,
+            offset,
+            radius,
+            spread,
+            blend_mode,
+            ..
+        }
+        | PaintCmd::InnerShadow {
+            source,
+            color,
+            offset,
+            radius,
+            spread,
+            blend_mode,
+        }) = cmd
+        else {
+            return None;
+        };
+        let shadow = Self {
+            source: *source,
+            color: *color,
+            offset: *offset,
+            radius: *radius,
+            spread: *spread,
+            blend_mode: *blend_mode,
+            is_layered,
+        };
+        Some((shadow, kind))
+    }
 }
 
 /// Opens a transparent frame over `region` of the current one.
@@ -266,10 +307,8 @@ pub fn push_isolated_layer(
 ) -> DesignResult<bool> {
     let (region, whole) = if layer.bg_blurs.is_empty() {
         let reach = layer_blur_px(layer.blur_radius, session.eff_scale);
-        let whole = match layer_region(session, layer.bounds_hint, 2 + reach)? {
-            Some(whole) => whole,
-            None if layer.skip_off_canvas => return Ok(false),
-            None => Region::full([1; 2]),
+        let Some(whole) = layer_region(session, layer.bounds_hint, 2 + reach)? else {
+            return Ok(false);
         };
         let region = needed_region(session, whole, layer.needed)?;
         (region, whole)

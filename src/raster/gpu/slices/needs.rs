@@ -11,9 +11,9 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 /// What a command means for the texels that are still needed; boxes are on the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::raster::gpu) enum Need {
-    /// The layer that opens here lies outside of the window, although another one shows it.
+    /// Nothing of the layer that opens here shows in the window.
     Skip,
-    /// The layer that opens here needs these texels of its own; none when clips hide all of it.
+    /// The layer that opens here needs these texels of its own.
     Layer(FrameArea),
     /// The masked content that starts here needs these.
     MaskContent(FrameArea),
@@ -202,7 +202,7 @@ impl Needs {
             self.longest = self.longest.max(longest_side(area));
             below.held.add(closed.held.with(texels(area), per_texel));
         }
-        let need = if area.is_empty() && layer.is_shown {
+        let need = if area.is_empty() {
             Need::Skip
         } else {
             Need::Layer(area)

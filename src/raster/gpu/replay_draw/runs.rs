@@ -20,6 +20,7 @@ use crate::raster::gpu::replay_effects::Region;
 use crate::raster::gpu::replay_state::{
     FrameArea, GpuCost, GpuReplaySession, UploadSlice, internal, scissored_fan_cost,
 };
+use crate::raster::gpu::slices::CommandBoxes;
 
 /// Glyphs wound together, because no two of them share a pixel box.
 #[derive(Debug)]
@@ -222,10 +223,11 @@ impl ReadyRun {
 }
 
 /// Draws the run that starts at `idx` as one shape and returns the command after it; `None` if its glyphs may be drawn one by one.
-pub fn draw_glyph_run(
+pub(in crate::raster::gpu) fn draw_glyph_run(
     session: &mut GpuReplaySession<'_>,
     _draw: &mut DrawState,
     dl: &DisplayList,
+    boxes: &CommandBoxes,
     idx: usize,
 ) -> DesignResult<Option<usize>> {
     let Some(run) = dl.glyph_run_at(idx).map(GlyphRun::commands) else {
@@ -258,7 +260,10 @@ pub fn draw_glyph_run(
     let bytes = run.len() * (size_of::<FlattenedPath>() + size_of::<[usize; 4]>());
     let reservation = session.with_reclaim(|s| s.budget.try_reserve(bytes))?;
     let mut flats = Vec::with_capacity(run.len());
-    for cmd in &dl.commands[run.clone()] {
+    for (at, cmd) in run.clone().zip(&dl.commands[run.clone()]) {
+        if !session.shows(boxes.around(at..at + 1))? {
+            continue;
+        }
         let PaintCmd::FillPath {
             path,
             fill_rule,

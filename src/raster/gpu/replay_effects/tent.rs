@@ -15,7 +15,9 @@ use super::Shadow;
 use super::passes::{Region, bind_group, covers_cost, frame_region, upload_uniform, view_of};
 use crate::error::DesignResult;
 use crate::raster::display_list::{DisplayList, EffectSource};
-use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_fallback_diagnostic, tent_shadow};
+use crate::raster::effects::{
+    CanvasScale, RoundRectCaster, Tent, tent_fallback_diagnostic, tent_shadow,
+};
 use crate::raster::exact::PASS_COUNT;
 use crate::raster::exact::tent::{TentKind, TentLine, TentShadow, TentTables, TurnedTent};
 use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
@@ -60,29 +62,23 @@ impl TentPipelines {
     }
 }
 
-/// Draws a round rect's shadow, hidden by the node's outline unless `behind_node`, or kept inside it; `false`, which is reported for a round rect, asks for a mask.
-pub(super) fn draw_tent_shadow(
+/// The shadow of a visible round rect in closed form; `None`, which is reported for a round rect, asks for a mask.
+fn closed_form(
     session: &mut GpuReplaySession<'_>,
-    dl: &DisplayList,
     shadow: &Shadow,
     kind: TentKind,
     offset: [f64; 2],
-    behind_node: bool,
-) -> DesignResult<bool> {
+) -> Option<Tent> {
     let EffectSource::RoundRect {
-        path,
         rect,
         radius,
-        fill_rule,
         transform,
         is_circle,
+        ..
     } = shadow.source
     else {
-        return Ok(false);
+        return None;
     };
-    if shadow.color.a <= 0.0 {
-        return Ok(true);
-    }
     let viewport = transform2d_to_skia(session.viewport_ts);
     let scale = CanvasScale {
         viewport,
@@ -95,12 +91,48 @@ pub(super) fn draw_tent_shadow(
         transform,
         is_circle,
     };
-    let (tent, reached) = match tent_shadow(kind, caster, scale, offset, shadow.radius) {
-        Ok(tent) => tent,
-        Err(reason) => {
+    tent_shadow(kind, caster, scale, offset, shadow.radius)
+        .map_err(|reason| {
             push_diagnostic_dedup_into(session.diagnostics, tent_fallback_diagnostic(reason));
-            return Ok(false);
-        }
+        })
+        .ok()
+}
+
+/// Adds what [`draw_tent_shadow`] says of a shadow that no window shows.
+pub(super) fn report_tent_shadow(
+    session: &mut GpuReplaySession<'_>,
+    shadow: &Shadow,
+    kind: TentKind,
+    offset: [f64; 2],
+) {
+    if shadow.color.a > 0.0 {
+        closed_form(session, shadow, kind, offset);
+    }
+}
+
+/// Draws a round rect's shadow, hidden by the node's outline unless `behind_node`, or kept inside it; `false`, which is reported for a round rect, asks for a mask.
+pub(super) fn draw_tent_shadow(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    shadow: &Shadow,
+    kind: TentKind,
+    offset: [f64; 2],
+    behind_node: bool,
+) -> DesignResult<bool> {
+    let EffectSource::RoundRect {
+        path,
+        fill_rule,
+        transform,
+        ..
+    } = shadow.source
+    else {
+        return Ok(false);
+    };
+    if shadow.color.a <= 0.0 {
+        return Ok(true);
+    }
+    let Some((tent, reached)) = closed_form(session, shadow, kind, offset) else {
+        return Ok(false);
     };
     let Some(tent) = tent else {
         return Ok(true);

@@ -8,7 +8,6 @@ use crate::ir::{BlendMode, FigmaRounding, Transform2D};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, PathData, PathFillRule};
 use crate::raster::exact::image_levels::{LevelBuilder, Premultiply};
-use crate::raster::paint::filter_texels;
 use crate::raster::transforms::skia_to_transform2d;
 use crate::traits::AssetLookup;
 
@@ -257,7 +256,7 @@ fn every_way_to_decode_a_level_gives_the_texels_of_the_level_builder() {
         }
         let texels = expected.as_chunks_mut::<4>().0;
         if let Some(filters) = filters {
-            filter_texels(texels, filters);
+            filters.adjust(texels);
         }
         for texel in texels {
             *texel = Premultiply::Stored(FigmaRounding::Plugin).texel(*texel);

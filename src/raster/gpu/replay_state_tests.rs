@@ -134,6 +134,7 @@ pub(super) fn paint(opacity: f32) -> PaintUniform {
         image_axes: Default::default(),
         cubic: None,
         cubic_texel: 0,
+        adjustments: None,
         cell_texels: None,
         card: None,
     }

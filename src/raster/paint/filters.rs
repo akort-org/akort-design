@@ -4,7 +4,7 @@ use tiny_skia::{Mask, Pixmap};
 
 use super::fill::mixed;
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, FigmaRounding, ImageFilters};
+use crate::ir::{BlendMode, FigmaRounding};
 use crate::raster::RequestMemoryBudget;
 use crate::raster::exact::{blend, blend_layer, over, store};
 
@@ -227,67 +227,4 @@ pub fn dilate_or_erode_alpha(
         );
     }
     Ok(())
-}
-
-/// The settings of image filters that change something, as part of a cache key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct FilterKey([u32; 7]);
-
-impl FilterKey {
-    /// `None` for filters that leave every texel as it is.
-    pub(crate) fn new(filters: ImageFilters) -> Option<Self> {
-        let values = [
-            filters.exposure,
-            filters.contrast,
-            filters.saturation,
-            filters.temperature,
-            filters.tint,
-            filters.highlights,
-            filters.shadows,
-        ];
-        let changes = values.iter().any(|&value| value != 0.0);
-        changes.then(|| Self(values.map(f32::to_bits)))
-    }
-}
-
-/// Applies filters to straight texels; clear ones stay as they are.
-pub(crate) fn filter_texels(texels: &mut [[u8; 4]], filters: FilterKey) {
-    let [
-        exposure,
-        contrast,
-        saturation,
-        temperature,
-        tint,
-        highlights,
-        shadows,
-    ] = filters.0.map(f32::from_bits);
-    let exposure_mul = 2.0_f32.powf(exposure.clamp(-4.0, 4.0));
-    let contrast_mul = (1.0 + contrast.clamp(-1.0, 1.0)).max(0.0);
-    let sat_mul = (1.0 + saturation.clamp(-1.0, 1.0)).max(0.0);
-    let temp = temperature.clamp(-1.0, 1.0) * 0.15;
-    let tint = tint.clamp(-1.0, 1.0) * 0.15;
-    let highlights = highlights.clamp(-1.0, 1.0) * 0.25;
-    let shadows = shadows.clamp(-1.0, 1.0) * 0.25;
-
-    for [red, green, blue, alpha] in texels {
-        if *alpha == 0 {
-            continue;
-        }
-        let exposed = |channel: u8| f32::from(channel) / 255.0 * exposure_mul;
-        let contrasted = |channel: u8| (exposed(channel) - 0.5) * contrast_mul + 0.5;
-        let [r, g, b] = [*red, *green, *blue].map(contrasted);
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let light = if luma > 0.5 {
-            highlights * ((luma - 0.5) * 2.0)
-        } else {
-            shadows * ((0.5 - luma) * 2.0)
-        };
-        let finished = |value: f32, shift: f32| {
-            let value = luma + (value - luma) * sat_mul + shift + light;
-            (value.clamp(0.0, 1.0) * 255.0).round() as u8
-        };
-        *red = finished(r, temp);
-        *green = finished(g, tint);
-        *blue = finished(b, -temp);
-    }
 }

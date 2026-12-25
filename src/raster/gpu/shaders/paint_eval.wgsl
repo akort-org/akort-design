@@ -30,6 +30,7 @@ const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512u;
 const PAINT_FLAG_CUBIC: u32 = 1024u;
 const PAINT_FLAG_CARD: u32 = 2048u;
 const PAINT_FLAG_CELLS: u32 = 4096u;
+const PAINT_FLAG_ADJUSTED: u32 = 8192u;
 const PAINT_FLAG_PREMULTIPLIED: u32 = 32768u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
@@ -429,12 +430,19 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
         }
     }
     let part = clamp(sum, vec4<f32>(0.0), vec4<f32>(weight));
-    let mean = vec4<f32>(
+    var mean = vec4<f32>(
         div_exact(part.r, weight),
         div_exact(part.g, weight),
         div_exact(part.b, weight),
         div_exact(part.a, weight),
     );
+    if (has_flag(PAINT_FLAG_ADJUSTED)) {
+        let light = bitcast<vec2<f32>>(u.image_x.zw);
+        let first = u.color;
+        let last = bitcast<f32>(u.image_to.x);
+        let by = Adjustments(first.x, first.y, first.z, first.w, light.x, light.y, last);
+        mean = vec4<f32>(adjusted(mean.rgb, by), mean.a);
+    }
     // `Premultiply::Halves` of the stored mean, before its own store.
     let straight = read_units(store(mean), true);
     return vec4<f32>(straight.rgb * straight.a, straight.a) * paint_opacity();

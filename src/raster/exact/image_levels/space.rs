@@ -8,7 +8,7 @@
 use kurbo::Affine;
 
 use super::card::{CardQuad, TILE_TEXELS, TileStarts};
-use super::{CubicKernel, ImageLevels, ImageSampling, QuarterTurns};
+use super::{Adjustments, CubicKernel, ImageLevels, ImageSampling, QuarterTurns};
 use crate::raster::exact::blend::read_unit;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::{NodeBox, PaintSpace};
@@ -59,6 +59,8 @@ pub struct ImageSpace {
     pub is_empty_outside: bool,
     /// Filters the image instead of reading single texels; its position is then [`ImagePosition::Turned`].
     pub cubic: Option<CubicKernel>,
+    /// Changes the mean of `cubic`; an image that is not filtered has them in its texels.
+    pub adjustments: Option<Adjustments>,
     /// Where the samples of an upright image begin in each tile of the canvas, in place of [`AxisMap::start`].
     pub card: Option<CardQuad>,
     /// Canvas texel that the texels of [`Self::texel`] count from.
@@ -201,6 +203,7 @@ impl ImageSpace {
             repeats: matches!(placement, ImagePlacement::Tile(_)),
             is_empty_outside: placement == ImagePlacement::Fit,
             cubic: None,
+            adjustments: None,
             card,
             origin: [0; 2],
         })
@@ -288,7 +291,10 @@ impl ImageSpace {
             return Some([0.0; 4]);
         }
         // Figma stores the mean, and the next draw reads it like an image that nothing filtered.
-        let mean = sums.map(|sum| store(sum.clamp(0.0, weight) / weight));
+        let [red, green, blue, alpha] = sums.map(|sum| sum.clamp(0.0, weight) / weight);
+        let color = [red, green, blue];
+        let color = self.adjustments.map_or(color, |adjust| adjust.color(color));
+        let mean = [color[0], color[1], color[2], alpha].map(store);
         let [red, green, blue, alpha] = mean.map(|byte| read_unit(byte, FigmaRounding::Export));
         Some([red * alpha, green * alpha, blue * alpha, alpha])
     }

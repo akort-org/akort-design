@@ -3,7 +3,7 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, FigmaRounding};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::exact::image_levels::{AxisMap, CubicKernel};
+use crate::raster::exact::image_levels::{Adjustments, AxisMap, CubicKernel};
 use crate::raster::exact::paint_space::PaintSpace;
 
 const VEC4_SIZE: usize = 16;
@@ -37,6 +37,8 @@ pub const PAINT_FLAG_PREMULTIPLIED: u32 = 1 << 15;
 pub const PAINT_FLAG_CARD: u32 = 1 << 11;
 /// Repeats the picture of a pattern's cell, read by a linear sampler.
 pub const PAINT_FLAG_CELLS: u32 = 1 << 12;
+/// The mean of a filtered image is adjusted.
+pub const PAINT_FLAG_ADJUSTED: u32 = 1 << 13;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 
@@ -264,6 +266,8 @@ pub struct PaintUniform {
     pub cubic: Option<CubicKernel>,
     /// With `cubic`, the only texel of each output pixel that is painted: 1, 2 in the upper row, 3, 4 in the lower one; 0 for all.
     pub cubic_texel: i32,
+    /// With `cubic` and [`PAINT_FLAG_ADJUSTED`]; the first four lie in the place of the colour.
+    pub adjustments: Option<Adjustments>,
     /// In the place of the axes, with [`PAINT_FLAG_CELLS`]: texels that a cell is wide and high.
     pub cell_texels: Option<[f32; 2]>,
     /// With [`PAINT_FLAG_CARD`]: sides of the node in 1/256 texel and the first tile of the table.
@@ -283,7 +287,10 @@ impl PaintUniform {
 
     pub fn write(&self, out: &mut ByteWriter) -> DesignResult<()> {
         out.reserve(Self::SIZE)?;
-        out.write_vec4_f32(self.color)?;
+        let adjustments = self.adjustments.map(|own| own.values());
+        let color = adjustments.map_or(self.color, |[a, b, c, d, ..]| [a, b, c, d]);
+        let [.., tint, highlights, shadows] = adjustments.unwrap_or_default();
+        out.write_vec4_f32(color)?;
         let PaintSpace { corner, rows } = self.space;
         if let Some(CardPlace { sides, first_tile }) = self.card {
             let is_forward = f32::from(u8::from(sides[0] > 0));
@@ -304,7 +311,7 @@ impl PaintUniform {
         let [viewport_w, viewport_h] = self.viewport_size;
         out.write_vec4_f32([image_w, image_h, viewport_w, viewport_h])?;
         if let Some(kernel) = &self.cubic {
-            out.write_vec4_f32([kernel.width.recip(), kernel.parameter, 0.0, 0.0])?;
+            out.write_vec4_f32([kernel.width.recip(), kernel.parameter, tint, highlights])?;
             let [reach, texels_per_px] = [kernel.reach, kernel.texels_per_px];
             let node = kernel.node.filter(|_| kernel.is_cut);
             let is_cut = i32::from(node.is_some());
@@ -312,7 +319,7 @@ impl PaintUniform {
             for values in [
                 [reach, texels_per_px, self.cubic_texel, is_cut],
                 [left, top, right, bottom],
-                [0; 4],
+                [shadows.to_bits().cast_signed(), 0, 0, 0],
             ] {
                 out.write_vec4_u32(values.map(i32::cast_unsigned))?;
             }
@@ -562,6 +569,7 @@ mod tests {
             ],
             cubic: None,
             cubic_texel: 0,
+            adjustments: None,
             cell_texels: None,
             card: None,
         };

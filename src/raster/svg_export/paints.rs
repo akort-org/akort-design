@@ -9,7 +9,7 @@ use crate::ir::{
     PaintKind, Transform2D,
 };
 use crate::layout::compose_transform2d;
-use crate::raster::paint::undrawn::{TurnedImages, paint_approximations};
+use crate::raster::paint::undrawn::{Output, paint_approximations};
 use crate::raster::paint::{
     close_angular_stops, sample_sorted_gradient_stops, sort_gradient_stops,
 };
@@ -504,7 +504,7 @@ impl<'a> SvgExportContext<'a> {
     }
 
     pub(super) fn report_approximation(&mut self, paint: &Paint, node_id: &str) {
-        for missing in paint_approximations(paint, node_id, TurnedImages::Svg) {
+        for missing in paint_approximations(paint, node_id, Output::Svg) {
             self.extend_diagnostics_dedup(&[missing], None);
         }
     }

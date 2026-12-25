@@ -3,12 +3,14 @@
 pub const STENCIL_WGSL: &str = include_str!("stencil.wgsl");
 pub const PAINT_WGSL: &str = concat!(
     include_str!("exact.wgsl"),
+    include_str!("adjust.wgsl"),
     include_str!("paint_eval.wgsl"),
     include_str!("paint.wgsl"),
 );
 pub const BLEND_WGSL: &str = concat!(
     include_str!("exact.wgsl"),
     include_str!("blend_modes.wgsl"),
+    include_str!("adjust.wgsl"),
     include_str!("paint_eval.wgsl"),
     include_str!("blend.wgsl"),
 );

@@ -16,9 +16,8 @@ use crate::limits::{
 use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::ResolvedPaint;
 use crate::raster::exact::image_levels::{
-    ImageLevels, ImagePlacement, ImageSpace, Premultiply, QuarterTurns,
+    Adjustments, ImageLevels, ImagePlacement, ImageSpace, Premultiply, QuarterTurns,
 };
-use crate::raster::paint::FilterKey;
 use crate::raster::transforms::transform2d_to_affine;
 use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
@@ -27,6 +26,26 @@ const HEADER_PREFIX_LENS: [usize; 4] = [32, 4 * 1024, 128 * 1024, 2 * 1024 * 102
 
 /// The smallest node side that an image is placed in.
 const MIN_NODE_SIDE: f32 = 1e-4;
+
+/// The settings of adjustments that change something, as part of a cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FilterKey([u32; 7]);
+
+impl FilterKey {
+    /// `None` for settings that leave every texel as it is.
+    pub(crate) fn new(filters: ImageFilters) -> Option<Self> {
+        let adjustments = Adjustments::new(filters)?;
+        Some(Self(adjustments.values().map(f32::to_bits)))
+    }
+
+    /// Adjusts straight texels.
+    pub(super) fn adjust(self, texels: &mut [[u8; 4]]) {
+        let adjustments = Adjustments::of_values(self.0.map(f32::from_bits));
+        for texel in texels {
+            *texel = adjustments.texel(*texel);
+        }
+    }
+}
 
 /// The texels that a paint reads: one level of an asset, with its filters applied.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,6 +110,14 @@ impl<'p> ImagePaint<'p> {
             filters,
             is_direct: *is_direct,
         })
+    }
+}
+
+fn unmeasured_adjustments(node_id: &str) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "PaintApproximated".to_owned(),
+        node_id: Some(node_id.to_owned()),
+        message: "the strength or the order of the adjustments of an image is assumed; Figma's exports show them alone, at half of their range and on filtered images".to_owned(),
     }
 }
 
@@ -223,7 +250,23 @@ impl CpuTinySkiaBackend<'_> {
             let diagnostic = reduction.diagnostic(&asset_hash, Some(paint.node_id));
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
-        let filters = paint.filters.and_then(FilterKey::new);
+        let adjustments = paint.filters.and_then(Adjustments::new);
+        if let Some(own) = &adjustments
+            && !(own.is_measured() && space.cubic.is_some())
+        {
+            let diagnostic = unmeasured_adjustments(paint.node_id);
+            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+        }
+        // The mean of a filtered image is adjusted, not its texels.
+        let (space, filters) = if space.cubic.is_some() {
+            let space = ImageSpace {
+                adjustments,
+                ..space
+            };
+            (space, None)
+        } else {
+            (space, paint.filters.and_then(FilterKey::new))
+        };
         let premultiply = match space.cubic {
             Some(_) => Premultiply::Later,
             None => Premultiply::Stored(self.rounding),

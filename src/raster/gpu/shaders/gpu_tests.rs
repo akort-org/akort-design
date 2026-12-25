@@ -67,6 +67,7 @@ fn paints() -> [PaintUniform; 4] {
         image_axes: Default::default(),
         cubic: None,
         cubic_texel: 0,
+        adjustments: None,
         cell_texels: None,
         card: None,
     };
@@ -634,6 +635,7 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
     assert_eq!(bytes, composite);
 }
 
+mod adjust;
 mod blend;
 mod exact;
 mod passes;

@@ -7,11 +7,13 @@
 //!
 //! Levels are measured in Figma's plugin exports only.
 
+mod adjust;
 mod card;
 mod cubic;
 mod space;
 mod turns;
 
+pub use adjust::Adjustments;
 pub use card::{CardQuad, TILE_TEXELS, TileStarts};
 pub use cubic::{CubicKernel, ImageSampling};
 pub use space::{AxisMap, ImagePlacement, ImagePosition, ImageReader, ImageSpace};

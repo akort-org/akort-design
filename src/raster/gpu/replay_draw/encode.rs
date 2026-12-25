@@ -230,6 +230,7 @@ pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
         image_axes: Default::default(),
         cubic: None,
         cubic_texel: 0,
+        adjustments: None,
         cell_texels: None,
         card: None,
     }

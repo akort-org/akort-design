@@ -2,12 +2,12 @@
 
 use tiny_skia::{IntSize, Pixmap};
 
+use super::source::FilterKey;
 use super::source::level_bytes;
 use super::{DecodedAsset, DecodedImage, rgba_bytes};
 use crate::error::{DesignError, DesignResult};
 use crate::limits::{MAX_IMAGE_DECODED_BYTES, MemoryReservation, RequestMemoryBudget};
 use crate::raster::exact::image_levels::{ImageLevels, LevelBuilder, Premultiply};
-use crate::raster::paint::{FilterKey, filter_texels};
 
 /// Decoded pixels before anything is lost to their alpha.
 pub(super) struct StraightImage {
@@ -99,7 +99,7 @@ pub(super) fn finished_asset(
     premultiply: Premultiply,
 ) -> DesignResult<DecodedAsset> {
     if let Some(filters) = filters {
-        filter_texels(image.texels.as_chunks_mut::<4>().0, filters);
+        filters.adjust(image.texels.as_chunks_mut::<4>().0);
     }
     let (pixmap, reservation) = image.into_premultiplied(premultiply)?;
     Ok(DecodedAsset {

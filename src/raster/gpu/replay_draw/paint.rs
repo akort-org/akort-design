@@ -18,10 +18,10 @@ use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::images::alpha::ImageAlpha;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_CELLS, PAINT_FLAG_CUBIC, PAINT_FLAG_EMPTY_OUTSIDE, PAINT_FLAG_HALF_FLOAT,
-    PAINT_FLAG_NEAREST, PAINT_FLAG_PREMULTIPLIED, PAINT_FLAG_REPEAT, PAINT_FLAG_TEXELS,
-    PAINT_FLAG_UPRIGHT, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE,
-    PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PAINT_KIND_SOLID, PaintUniform,
+    PAINT_FLAG_ADJUSTED, PAINT_FLAG_CELLS, PAINT_FLAG_CUBIC, PAINT_FLAG_EMPTY_OUTSIDE,
+    PAINT_FLAG_HALF_FLOAT, PAINT_FLAG_NEAREST, PAINT_FLAG_PREMULTIPLIED, PAINT_FLAG_REPEAT,
+    PAINT_FLAG_TEXELS, PAINT_FLAG_UPRIGHT, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND,
+    PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PAINT_KIND_SOLID, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::paint::{has_no_gradient_space, unplaced_gradient_diagnostic};
@@ -273,6 +273,10 @@ fn set_image_space(uniform: &mut PaintUniform, space: ImageSpace) {
     if space.cubic.is_some() {
         uniform.flags |= PAINT_FLAG_CUBIC;
         uniform.cubic = space.cubic;
+        uniform.adjustments = space.adjustments;
+        if space.adjustments.is_some() {
+            uniform.flags |= PAINT_FLAG_ADJUSTED;
+        }
     }
 }
 

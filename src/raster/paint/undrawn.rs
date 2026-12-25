@@ -6,12 +6,10 @@ use crate::ir::{
 };
 use crate::raster::exact::image_levels::QuarterTurns;
 
-/// What a turned image looks like.
+/// What draws the paint. An SVG draws images upright and adjusts them with the filters of its viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TurnedImages {
-    /// Turned by quarters.
+pub(crate) enum Output {
     Pixels,
-    /// Upright.
     Svg,
 }
 
@@ -19,22 +17,22 @@ pub(crate) enum TurnedImages {
 pub(crate) fn paint_approximations(
     paint: &Paint,
     node_id: &str,
-    turned: TurnedImages,
+    output: Output,
 ) -> impl Iterator<Item = CapabilityDiagnostic> {
     let instead = match &paint.kind {
         PaintKind::Image {
             rotation,
             scale_mode,
             ..
-        } => match (QuarterTurns::of_degrees(*rotation), turned) {
+        } => match (QuarterTurns::of_degrees(*rotation), output) {
             (Some(turns), _) if turns.is_none() => None,
-            (None, _) | (_, TurnedImages::Svg) => Some(format!(
+            (None, _) | (_, Output::Svg) => Some(format!(
                 "an image that is turned by {rotation} degrees is drawn upright"
             )),
-            (Some(_), TurnedImages::Pixels) if *scale_mode != ImageScaleMode::Fill => Some(format!(
+            (Some(_), Output::Pixels) if *scale_mode != ImageScaleMode::Fill => Some(format!(
                 "an image that is turned by {rotation} degrees and does not fill its box may lie elsewhere in Figma"
             )),
-            (Some(_), TurnedImages::Pixels) => None,
+            (Some(_), Output::Pixels) => None,
         },
         kind => kind
             .interpolation()
@@ -50,7 +48,7 @@ pub(crate) fn paint_approximations(
         PaintKind::Image {
             filters: Some(filters),
             ..
-        } if *filters != ImageFilters::default() => {
+        } if output == Output::Svg && *filters != ImageFilters::default() => {
             Some("the adjustments of an image only come close to Figma's".to_owned())
         }
         _ => None,
@@ -86,7 +84,7 @@ mod tests {
             paint_approximations(&paint, "n", turned).count()
         };
         use ImageScaleMode::{Fill, Tile};
-        use TurnedImages::{Pixels, Svg};
+        use Output::{Pixels, Svg};
         let found = [90.0, 360.0, 45.0].map(|turn| {
             [(Fill, Pixels), (Tile, Pixels), (Fill, Svg)].map(|(mode, to)| count(turn, mode, to))
         });

@@ -706,7 +706,7 @@ type FilterField = fn(&mut ImageFilters) -> &mut f32;
 /// Name, field and strength of every image filter.
 const FILTERS: [(&str, FilterField, f32); 7] = [
     ("exposure", |f| &mut f.exposure, 1.0),
-    ("contrast", |f| &mut f.contrast, 0.5),
+    ("contrast", |f| &mut f.contrast, 1.0),
     ("saturation", |f| &mut f.saturation, 0.6),
     ("temperature", |f| &mut f.temperature, 0.8),
     ("tint", |f| &mut f.tint, 0.8),

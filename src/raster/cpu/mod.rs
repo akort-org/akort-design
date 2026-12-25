@@ -53,15 +53,19 @@ struct ReplayView {
     viewport_ts: Transform,
     roi_offset: (f32, f32),
     frame: CanvasFrame,
+    /// Where the origin of the scene lies on the page; `None` in a picture of its own.
+    page_origin: Option<[f32; 2]>,
 }
 
 impl ReplayView {
-    /// A surface at `roi_offset` of the root of a list with these `crop_bounds`.
-    fn new(viewport_ts: Transform, roi_offset: (f32, f32), crop_bounds: [f32; 4]) -> Self {
+    /// The root surface of a list.
+    fn new(viewport_ts: Transform, dl: &DisplayList) -> Self {
+        let roi_offset = (0.0, 0.0);
         Self {
             viewport_ts,
             roi_offset,
-            frame: CanvasFrame::new(viewport_ts, roi_offset, crop_bounds),
+            frame: CanvasFrame::new(viewport_ts, roi_offset, dl.crop_bounds),
+            page_origin: dl.page_origin,
         }
     }
 
@@ -72,7 +76,9 @@ impl ReplayView {
 
     /// Where a shape lies on the canvas, on the same grid for every band and layer.
     fn place(&self, scene_ts: Transform2D) -> CanvasTransform {
-        CanvasTransform::new(self.canvas_viewport(), scene_ts, self.frame.texel())
+        let viewport = self.canvas_viewport();
+        let canvas_ts = CanvasTransform::new(viewport, scene_ts, self.frame.texel());
+        canvas_ts.on_page(viewport, self.page_origin)
     }
 
     fn canvas_ts(&self, scene_ts: Transform2D) -> Transform {

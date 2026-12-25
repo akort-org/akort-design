@@ -287,7 +287,7 @@ fn round_rect_sources_are_culled_like_their_path() {
         top: 0.0,
         bottom: 24.0,
     });
-    let view = ReplayView::new(Transform::identity(), (0.0, 0.0), [0.0; 4]);
+    let view = ReplayView::new(Transform::identity(), &paths);
     let next = |dl, idx| backend.index_after_hidden(dl, idx, view).unwrap();
     let shadows = (0..paths.commands.len()).filter(|&idx| {
         matches!(

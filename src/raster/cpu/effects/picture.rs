@@ -173,6 +173,7 @@ impl ReplayView {
             viewport_ts,
             roi_offset: (corner[0] as f32, corner[1] as f32),
             frame: CanvasFrame::of_whole(viewport_ts, corner),
+            page_origin: None,
         }
     }
 }

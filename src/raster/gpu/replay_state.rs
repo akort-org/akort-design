@@ -360,6 +360,8 @@ pub struct GpuReplaySession<'a> {
     pub(super) pool_limit: u64,
     pub(super) rounding: FigmaRounding,
     pub(super) sampling: ImageSampling,
+    /// Where the origin of the scene lies on the page; `None` in a picture of its own.
+    pub(super) page_origin: Option<[f32; 2]>,
     /// Any allocating method may submit and replace it, so never cache it across calls.
     pub encoder: FrameEncoder,
     pub target_stack: Vec<TargetFrame>,
@@ -397,6 +399,7 @@ impl<'a> GpuReplaySession<'a> {
             pool_limit: inputs.vram.limit_bytes(),
             rounding: inputs.rounding,
             sampling: ImageSampling::Nearest,
+            page_origin: None,
             target_stack: Vec::new(),
             retained_buffers: Vec::new(),
             retained_host_res: Vec::new(),
@@ -565,7 +568,8 @@ impl<'a> GpuReplaySession<'a> {
     /// Where `scene_ts` puts a shape on the canvas and in the current frame.
     pub fn canvas_ts(&self, scene_ts: Transform2D) -> DesignResult<CanvasTransform> {
         let origin = self.current_frame()?.origin;
-        Ok(CanvasTransform::new(self.viewport_ts, scene_ts, origin))
+        let canvas_ts = CanvasTransform::new(self.viewport_ts, scene_ts, origin);
+        Ok(canvas_ts.on_page(self.viewport_ts, self.page_origin))
     }
 
     /// Flattens `path` for the current frame, charging the host budget and the vertex caps.

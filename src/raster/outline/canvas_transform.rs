@@ -8,7 +8,7 @@ use crate::ir::Transform2D;
 use crate::raster::display_list::{PathData, RoundedOutline};
 use crate::raster::effects::UPRIGHT_SLACK;
 use crate::raster::exact::curve::{
-    GridPoint, RectUse, RoundedRect, Segment, UNITS_PER_TEXEL, nearest_unit,
+    GridPoint, RectUse, RoundedRect, Segment, TILE_TEXELS, UNITS_PER_TEXEL, nearest_unit,
 };
 use crate::raster::transforms::transform2d_to_affine;
 
@@ -18,6 +18,19 @@ pub struct CanvasTransform {
     to_canvas: Affine,
     /// First texel of the frame on the canvas.
     origin: [i32; 2],
+    page: Option<PageStart>,
+}
+
+/// Texels from the origin of the page to the canvas; Figma keeps the middle of every tile in f32.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageStart([f64; 2]);
+
+impl PageStart {
+    /// How far f32 moves the picture of the tile that a texel is in.
+    fn shift(self, axis: usize, texel: f64) -> f64 {
+        let middle = ((texel / TILE_TEXELS).floor() + 0.5) * TILE_TEXELS + self.0[axis];
+        middle - f64::from(middle as f32)
+    }
 }
 
 impl CanvasTransform {
@@ -25,7 +38,21 @@ impl CanvasTransform {
         Self {
             to_canvas: transform2d_to_affine(viewport) * transform2d_to_affine(scene),
             origin,
+            page: None,
         }
+    }
+
+    /// For a scene that has its origin at `scene` on the page; `None` for a picture of its own.
+    pub fn on_page(self, viewport: Transform2D, scene: Option<[f32; 2]>) -> Self {
+        let axes = [(viewport.m00, viewport.m02), (viewport.m11, viewport.m12)];
+        let start = |scene: [f32; 2]| {
+            [0, 1].map(|axis: usize| {
+                let (scale, shift) = axes[axis];
+                f64::from(scene[axis]) * f64::from(scale) - f64::from(shift)
+            })
+        };
+        let page = scene.map(start).map(PageStart);
+        Self { page, ..self }
     }
 
     pub fn to_canvas(&self) -> Affine {
@@ -85,16 +112,21 @@ impl CanvasTransform {
 
     /// The frame texel of a vertex, on the grid of 1/256 texel that cards snap to.
     pub(in crate::raster) fn vertex(&self, point: Point) -> [f32; 2] {
-        let point = self.to_canvas * point;
-        to_frame([point.x, point.y].map(nearest_unit), self.origin)
+        to_frame(self.place(point).map(nearest_unit), self.origin)
+    }
+
+    /// The canvas texels of a point, moved with the picture of its tile.
+    fn place(&self, point: Point) -> [f64; 2] {
+        let Point { x, y } = self.to_canvas * point;
+        let Some(page) = self.page else {
+            return [x, y];
+        };
+        [x + page.shift(0, x), y + page.shift(1, y)]
     }
 
     /// The curve on the canvas; fails far outside of any canvas.
     pub(in crate::raster) fn cubic(&self, points: [[f64; 2]; 4]) -> DesignResult<Segment> {
-        let texels = points.map(|[x, y]| {
-            let point = self.to_canvas * Point::new(x, y);
-            [point.x, point.y]
-        });
+        let texels = points.map(|[x, y]| self.place(Point::new(x, y)));
         Segment::of_cubic(texels, points.map(|point| point.map(|v| v as f32)))
     }
 
@@ -105,13 +137,15 @@ impl CanvasTransform {
 
     /// The rounded rect on the canvas; `None` if it is turned or stretched, which leaves its corners cubic.
     pub(in crate::raster) fn rounded(&self, outline: &RoundedOutline) -> Option<RoundedRect> {
-        let [sx, ky, kx, sy, tx, ty] = self.to_canvas.as_coeffs();
+        let [sx, ky, kx, sy, ..] = self.to_canvas.as_coeffs();
         let (across, down) = (sx.abs(), sy.abs());
         let slack = across.min(down) * UPRIGHT_SLACK;
         let is_upright = kx.abs().max(ky.abs()) <= slack && (across - down).abs() <= slack;
         let [x0, y0, x1, y1] = outline.rect.map(f64::from);
+        let [[left, top], [right, bottom]] =
+            [Point::new(x0, y0), Point::new(x1, y1)].map(|corner| self.place(corner));
         is_upright.then(|| RoundedRect {
-            edges: [x0 * sx + tx, y0 * sy + ty, x1 * sx + tx, y1 * sy + ty],
+            edges: [left, top, right, bottom],
             radii: outline.radii.map(|radius| f64::from(radius) * across),
             radii_down: outline.radii_down.map(|radius| f64::from(radius) * across),
             is_smoothed: outline.has_cubic_corners,

@@ -549,6 +549,7 @@ fn replay_slice(
     session.work = work.clone();
     session.pool_limit = pool_limit;
     session.sampling = ImageSampling::of_export(dl.is_bicubic, target.rounding, factor as u8);
+    session.page_origin = dl.page_origin;
     if plan.slices.len() > 1 && output.is_none() {
         *output = Some(session.acquire_1x(PoolTextureFormat::Rgba8Unorm, target.target_size)?);
     }

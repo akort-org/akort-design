@@ -47,7 +47,7 @@ const COORDINATE_LIMIT: &str = "MAX_CURVE_COORDINATE_TEXELS";
 const QUANTA_PER_UNIT: f64 = 1024.0;
 
 /// Figma draws the canvas in tiles of this many texels, each with clip coordinates of its own.
-const TILE_TEXELS: f64 = 512.0;
+pub const TILE_TEXELS: f64 = 512.0;
 
 /// A point in 1/256 texel of the canvas.
 pub type GridPoint = [i32; 2];

@@ -90,6 +90,7 @@ fn a_node_far_out_on_the_page_records_like_one_at_the_origin() {
     ] {
         let (far, expected) = (record_scene_at(at), record_scene_at(near));
         assert_eq!(far.crop_bounds, [near[0], near[1], 40.0, 20.0]);
+        assert_eq!(far.page_origin, Some(at.map(f32::trunc)));
         assert_eq!(far.commands, expected.commands);
 
         let fills = far.commands.iter().filter_map(|cmd| match cmd {

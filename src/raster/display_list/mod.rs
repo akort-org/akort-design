@@ -366,6 +366,8 @@ pub enum PaintCmd {
 #[derive(Debug)]
 pub struct DisplayList {
     pub crop_bounds: [f32; 4],
+    /// Where the origin of the scene lies on the page; `None` if the list is a picture of its own.
+    pub page_origin: Option<[f32; 2]>,
     pub background: Option<ColorRgba>,
     /// The page behind an exported node with a background blur, which only such blurs see.
     ///
@@ -417,6 +419,7 @@ impl DisplayList {
 #[derive(Debug)]
 pub struct DisplayListBuilder {
     crop_bounds: [f32; 4],
+    page_origin: Option<[f32; 2]>,
     background: Option<ColorRgba>,
     underlay: Option<Box<DisplayList>>,
     is_bicubic: bool,
@@ -445,6 +448,7 @@ impl DisplayListBuilder {
         let reservation = budget.try_reserve(0)?;
         Ok(Self {
             crop_bounds,
+            page_origin: None,
             background,
             underlay: None,
             is_bicubic: false,
@@ -737,6 +741,7 @@ impl DisplayListBuilder {
         }
         DisplayList {
             crop_bounds: self.crop_bounds,
+            page_origin: self.page_origin,
             background: self.background,
             underlay: self.underlay,
             is_bicubic: self.is_bicubic,
@@ -833,6 +838,7 @@ pub(crate) fn record_page_display_list(
 ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
     let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
     ctx.builder.is_bicubic = true;
+    ctx.builder.page_origin = Some([0.0; 2]);
     record_scene::record_children_with_masks(&mut ctx, roots, Transform2D::identity(), None)?;
     Ok(ctx.finish_with_diagnostics())
 }

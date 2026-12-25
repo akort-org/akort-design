@@ -57,6 +57,7 @@ struct SceneView {
     viewport_ts: Transform2D,
     eff_scale: f32,
     target_size: [u32; 2],
+    page_origin: Option<[f32; 2]>,
 }
 
 impl SceneView {
@@ -65,6 +66,7 @@ impl SceneView {
             viewport_ts: session.viewport_ts,
             eff_scale: session.eff_scale,
             target_size: session.target_size,
+            page_origin: session.page_origin,
         }
     }
 
@@ -72,6 +74,7 @@ impl SceneView {
         session.viewport_ts = self.viewport_ts;
         session.eff_scale = self.eff_scale;
         session.target_size = self.target_size;
+        session.page_origin = self.page_origin;
     }
 
     /// The same scene in a picture; both axes of a lattice have one scale.
@@ -89,6 +92,7 @@ impl SceneView {
             },
             eff_scale: scaled(self.eff_scale, 0.0),
             target_size: [side; 2],
+            page_origin: None,
         }
     }
 }

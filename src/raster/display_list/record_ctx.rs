@@ -195,6 +195,7 @@ impl<'a> RecordContext<'a> {
     pub(super) fn set_scene_origin(&mut self, origin: [f32; 2]) {
         self.page_remap = (origin != [0.0; 2]).then(|| SceneRemap::with_origin(origin));
         self.scene_remap = self.page_remap;
+        self.builder.page_origin = Some(origin);
     }
 
     /// Where `scene_ts` lies on the page, whose stored transforms and boxes are absolute.

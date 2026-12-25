@@ -5,7 +5,8 @@ use super::*;
 use crate::ir::Transform2D;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb, Placement};
-use crate::raster::exact::curve::CurveRow;
+use crate::raster::exact::curve::reference::{outline_winding, sample_point};
+use crate::raster::exact::curve::{CurveRow, Segment, UNITS_PER_TEXEL};
 use crate::raster::gpu::flatten::{FlattenedPath, FrameFlattenTracker, flatten_path};
 
 const STEP: f32 = 1.0 / 256.0;
@@ -79,10 +80,64 @@ fn letters_beside_a_tie_go_where_figma_has_them() {
         });
         let [from, handle, to] = placed;
         let raised = [from, to].map(|end| end.lerp(handle, 2.0 / 3.0));
-        let canvas_ts = CanvasTransform::from(ts([2.0, 0.0, left, 0.0, 2.0, top]));
+        let (viewport, node) = (
+            [2.0, 0.0, 0.0, 0.0, 2.0, 0.0],
+            [1.0, 0.0, left / 2.0, 0.0, 1.0, top / 2.0],
+        );
+        let canvas_ts = CanvasTransform::new(ts(viewport), ts(node), [0; 2]);
         let curve = [from, raised[0], raised[1], to].map(|p| [p.x, p.y]);
         let curve = canvas_ts.cubic(curve).unwrap();
         assert_eq!(curve.points()[2][axis], expected, "{points:?} at {x}");
+    }
+}
+
+/// Edges of letters in two frames whose place on the page has a fraction (material3 51964:63037 and 53198:27851).
+#[test]
+fn a_tile_drops_the_fraction_of_the_page_that_f32_cannot_hold_in_its_middle() {
+    type Case = ([f32; 2], f32, [f32; 2], [[f32; 2]; 4], [i32; 2], [usize; 2]);
+    #[rustfmt::skip]
+    let cases: [Case; 2] = [
+        (
+            [0.0, 1338.0], 0.000_122_070_31, [452.0, 764.0],
+            [[131.697_27, 32.104_492], [132.143_88, 32.104_492], [132.522_14, 32.013_348], [132.832_03, 31.831_055]],
+            [584, 796], [15, 16],
+        ),
+        (
+            [0.0, 501.0], 0.000_030_517_578, [44.0, 44.0],
+            [[23.375, 22.214_844], [22.888_021, 22.214_844], [22.440_43, 22.118_164], [22.032_227, 21.924_805]],
+            [66, 66], [14, 15],
+        ),
+    ];
+    for (page, fraction, [x, y], edge, [column, row], [shown, exact]) in cases {
+        let viewport = ts([2.0, 0.0, 0.0, 0.0, 2.0, -2.0 * fraction]);
+        let node = ts([1.0, 0.0, x, 0.0, 1.0, y]);
+        let below = |page: Option<[f32; 2]>| {
+            let canvas_ts = CanvasTransform::new(viewport, node, [0; 2]).on_page(viewport, page);
+            let curve = canvas_ts.cubic(edge.map(|p| p.map(f64::from))).unwrap();
+            let [from, to] = [curve.start(), curve.end()];
+            // Down from both ends, a pixel or more beside the curve.
+            let [before, after] = [from[0] - to[0], to[0] - from[0]].map(|v| 2_000 * v.signum());
+            let floor = 2_000 * UNITS_PER_TEXEL;
+            let around = [
+                to,
+                [to[0] + after, to[1]],
+                [to[0] + after, floor],
+                [from[0] + before, floor],
+                [from[0] + before, from[1]],
+                from,
+            ];
+            let sides = around
+                .windows(2)
+                .map(|side| Segment::Line([side[0], side[1]]));
+            let outline: Vec<_> = [curve].into_iter().chain(sides).collect();
+            let samples = (0..16).filter(|index| {
+                let texel = [2 * column + index / 4 % 2, 2 * row + index / 8];
+                let point = sample_point(texel[0], texel[1], (index % 4) as usize);
+                outline_winding(&[&outline], point).unwrap() != 0
+            });
+            samples.count()
+        };
+        assert_eq!([below(Some(page)), below(None)], [shown, exact], "{page:?}");
     }
 }
 

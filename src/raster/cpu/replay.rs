@@ -58,7 +58,7 @@ impl CpuTinySkiaBackend<'_> {
         target: &mut Pixmap,
         params: CpuReplayParams,
     ) -> DesignResult<()> {
-        let root_view = ReplayView::new(params.viewport_ts, (0.0, 0.0), dl.crop_bounds);
+        let root_view = ReplayView::new(params.viewport_ts, dl);
         let surfaces = SurfaceStack::new(target, root_view, false);
         self.replay_onto(dl, 0..dl.commands.len(), surfaces, params)
     }

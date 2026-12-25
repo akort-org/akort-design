@@ -524,7 +524,7 @@ fn record_composited_node(
         }
     }
 
-    report_undrawn(ctx, node)?;
+    report_undrawn(ctx, node, [frame.w, frame.h])?;
 
     let mut shape = ShapePath::build(ctx, node, frame.w, frame.h)?;
     let mut bg_blurs = collect_background_blurs(ctx, node, &mut shape, frame.world_ts)?;

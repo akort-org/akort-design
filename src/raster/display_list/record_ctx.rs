@@ -17,7 +17,7 @@ use crate::raster::geometry::{
     DecodedGlyphBlob, build_node_path_checked, build_vector_path_checked, decode_glyph_blob_path,
     resized_radius_problem,
 };
-use crate::raster::paint::undrawn::paint_approximation;
+use crate::raster::paint::undrawn::paint_approximations;
 use crate::raster::transforms::{derive_local_origin_2d, transform2d_to_skia};
 use crate::traits::{IconResolver, TextShaper};
 
@@ -567,7 +567,7 @@ impl<'a> RecordContext<'a> {
         if !paint.visible || paint.opacity.is_nan() || paint.opacity <= 0.0 {
             return Ok(None);
         }
-        if let Some(missing) = paint_approximation(paint, node_id) {
+        for missing in paint_approximations(paint, node_id) {
             self.push_diagnostic_dedup(missing)?;
         }
         let opacity = paint.opacity.clamp(0.0, 1.0);

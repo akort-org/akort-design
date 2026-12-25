@@ -1,10 +1,16 @@
-//! Reports what a node asks for and no replay draws.
+//! Reports what a node asks for and no replay draws, or not as Figma does.
 
 use crate::error::DesignResult;
-use crate::ir::{Effect, EffectKind, NodeKind, NodeRecord, StrokeLook};
+use crate::ir::{BlendMode, Effect, EffectKind, NodeKind, NodeRecord, StrokeLook};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
+use super::super::record_strokes::is_rect_like_kind;
+use super::closed_form::visible_strokes;
+use super::has_visible_fill;
+use super::shadows::is_container;
+use crate::raster::corner_radii::{radii_arr, stays_smooth};
+use crate::raster::geometry::is_whole_ellipse;
 
 /// The name of an effect in messages; `None` for those reported on their own.
 pub(super) fn effect_name(kind: &EffectKind) -> Option<&'static str> {
@@ -54,15 +60,79 @@ pub(crate) fn undrawn_strokes(
     })
 }
 
-pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<()> {
+/// The code and a message for each effect of a shape or a frame that is left out or drawn otherwise than by Figma.
+fn differing_effects(node: &NodeRecord) -> impl Iterator<Item = (&'static str, String)> + '_ {
+    let has_fill = has_visible_fill(node);
+    let has_strokes = visible_strokes(node).next().is_some();
+    let is_part = node.kind == NodeKind::Ellipse && !is_whole_ellipse(node);
+    let shown = node.effects.iter().enumerate().filter(|(_, e)| e.visible);
+    shown.filter_map(move |(at, effect)| {
+        let at = at + 1;
+        match effect.kind {
+            EffectKind::BackgroundBlur { radius } if radius > 0.0 && !has_fill => {
+                let shows_something = has_strokes || !node.children.is_empty();
+                let message = format!(
+                    "effect {at} (background blur) of this layer without a fill is not drawn under its strokes and children"
+                );
+                shows_something.then_some(("UndrawnEffect", message))
+            }
+            EffectKind::BackgroundBlur { radius } if radius > 0.0 => {
+                let is_plain = matches!(node.blend_mode, BlendMode::Normal | BlendMode::PassThrough);
+                let message = format!(
+                    "effect {at} (background blur) of a layer with a blend mode is blended otherwise than in Figma"
+                );
+                (!is_plain).then_some(("BackgroundBlurModeApproximated", message))
+            }
+            EffectKind::InnerShadow { .. }
+                if !has_fill && has_strokes && !is_container(node) =>
+            {
+                let message = format!(
+                    "effect {at} (inner shadow) falls into the outline of this layer, not into its strokes"
+                );
+                Some(("InnerShadowApproximated", message))
+            }
+            EffectKind::DropShadow { spread, .. } | EffectKind::InnerShadow { spread, .. }
+                if spread != 0.0 && is_part =>
+            {
+                let message = format!(
+                    "the spread of effect {at} on a part of an ellipse is drawn otherwise than in Figma"
+                );
+                Some(("ShadowSpreadApproximated", message))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Figma lets neighbours of other radii share a side otherwise when they are smooth.
+fn has_uneven_smooth_corners(node: &NodeRecord, size: [f32; 2]) -> bool {
+    let [first, others @ ..] = radii_arr(node.corner_radii);
+    others.iter().any(|radius| *radius != first)
+        && stays_smooth(size, node.corner_radii, node.corner_smoothing)
+}
+
+pub(super) fn report_undrawn(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    size: [f32; 2],
+) -> DesignResult<()> {
     let id = node.id.as_str();
+    if is_rect_like_kind(node.kind) && has_uneven_smooth_corners(node, size) {
+        let message = "smooth corners of different radii only come close to Figma's".to_owned();
+        ctx.emit_diag("CornerSmoothingApproximated", id, message)?;
+    }
     for message in undrawn_stroke_look(node) {
         ctx.emit_diag("StrokeLookNotDrawn", id, message)?;
     }
     let what = match node.kind {
         NodeKind::Text | NodeKind::TextPath => "text",
         NodeKind::Icon => "icon",
-        _ => return Ok(()),
+        _ => {
+            for (code, message) in differing_effects(node) {
+                ctx.emit_diag(code, id, message)?;
+            }
+            return Ok(());
+        }
     };
     if node.kind == NodeKind::Icon {
         for (code, message) in undrawn_strokes(node, what) {
@@ -82,8 +152,8 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
 mod tests {
     use super::super::super::record_boolean::test_support::{node, record_root, solid};
     use crate::ir::{
-        BlendMode, ColorRgba, Effect, EffectKind, NodeId, NodeKind, NodeRecord, ResolvedView,
-        Stroke, TextData,
+        BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, EllipseArc, NodeId, NodeKind,
+        NodeRecord, ResolvedView, Stroke, TextData,
     };
 
     const BOX: [f32; 4] = [0.0, 0.0, 40.0, 30.0];
@@ -142,6 +212,85 @@ mod tests {
         let found = reported(vec![with_every_effect(NodeKind::Text)]);
         let effect = line("UndrawnEffect", "root");
         assert_eq!(found, [effect], "its shadows are drawn");
+    }
+
+    fn codes(root: NodeRecord) -> Vec<String> {
+        let child = node("child", NodeKind::Rectangle, BOX, &[]);
+        let found = reported(vec![root, child])
+            .into_iter()
+            .map(|(code, _)| code);
+        // About the kernel of any blur of this radius.
+        found
+            .filter(|code| code != "BlurKernelApproximation")
+            .collect()
+    }
+
+    #[test]
+    fn effects_that_differ_from_figma_are_reported() {
+        let effect = |kind| Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind,
+        };
+        let blur = || vec![effect(EffectKind::BackgroundBlur { radius: 4.0 })];
+        let inner = |spread| {
+            vec![effect(EffectKind::InnerShadow {
+                color: ColorRgba::default(),
+                offset_x: 1.0,
+                offset_y: 1.0,
+                radius: 0.0,
+                spread,
+            })]
+        };
+        let stroke = Stroke {
+            paint: solid(1.0),
+            weight: 2.0,
+            ..Stroke::default()
+        };
+
+        let mut frame = node("root", NodeKind::Frame, BOX, &[]);
+        frame.effects = blur();
+        assert!(codes(frame.clone()).is_empty(), "nothing shows");
+        frame.children = vec![NodeId::new("child")];
+        assert_eq!(codes(frame.clone()), ["UndrawnEffect"]);
+        frame.children.clear();
+        frame.strokes = vec![stroke.clone()];
+        assert_eq!(codes(frame.clone()), ["UndrawnEffect"]);
+        frame.fills = vec![solid(0.5)];
+        assert!(codes(frame.clone()).is_empty());
+        frame.blend_mode = BlendMode::Overlay;
+        assert_eq!(codes(frame), ["BackgroundBlurModeApproximated"]);
+
+        let mut ring = node("root", NodeKind::Rectangle, BOX, &[]);
+        ring.strokes = vec![stroke];
+        ring.effects = inner(0.0);
+        assert_eq!(codes(ring.clone()), ["InnerShadowApproximated"]);
+        ring.fills = vec![solid(0.5)];
+        assert!(codes(ring).is_empty());
+
+        let mut arc = node("root", NodeKind::Ellipse, BOX, &[]);
+        arc.fills = vec![solid(0.5)];
+        arc.effects = inner(3.0);
+        assert!(codes(arc.clone()).is_empty());
+        arc.ellipse_arc = Some(EllipseArc {
+            start_angle: 0.0,
+            end_angle: 2.0,
+            inner_radius: 0.5,
+        });
+        assert_eq!(codes(arc), ["ShadowSpreadApproximated"]);
+    }
+
+    #[test]
+    fn uneven_smooth_corners_are_reported() {
+        let mut root = node("root", NodeKind::Rectangle, BOX, &[]);
+        root.fills = vec![solid(0.5)];
+        root.corner_smoothing = 0.6;
+        root.corner_radii = CornerRadii::uniform(6.0);
+        assert!(codes(root.clone()).is_empty());
+        root.corner_radii.top_left = 2.0;
+        assert_eq!(codes(root.clone()), ["CornerSmoothingApproximated"]);
+        root.corner_smoothing = 0.0;
+        assert!(codes(root).is_empty());
     }
 
     #[test]

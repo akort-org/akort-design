@@ -324,8 +324,10 @@ fn fs_glass(
 ) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(floor(pos.xy)) + u.origin;
     let sum = interpolated(texel, s);
+    let behind = to_bytes(textureLoad(backdrop, vec2<i32>(pos.xy), s));
     if sum.a == 0u {
-        discard;
+        // A discarded sample would keep its winding in the stencil for the next shape.
+        return target_color(behind);
     }
     var color = sampled(sum, u.is_export);
     if u.is_opaque != 0u && sum.a < 255u * SHARE_ONE * SHARE_ONE {
@@ -338,6 +340,5 @@ fn fs_glass(
         );
     }
     let glass = store(dithered(color, noise_at(noise_tile, texel)));
-    let behind = to_bytes(textureLoad(backdrop, vec2<i32>(pos.xy), s));
     return target_color(fade_seeded(glass, behind, store(vec4<f32>(u.opacity)).x));
 }

@@ -83,12 +83,13 @@ impl CpuTinySkiaBackend<'_> {
                 if cover <= 0.0 {
                     continue;
                 }
-                let offset = noise.at(
-                    (first_column + column as i32) as u32,
-                    (first_row + row as i32) as u32,
-                );
+                let texel = [first_column + column as i32, first_row + row as i32];
+                let offset = noise.at(texel[0] as u32, texel[1] as u32);
                 let below = pixels[to];
                 pixels[to] = self.passes.mean(|pass| {
+                    if !found.samples.holds(texel, pass) {
+                        return below;
+                    }
                     let color = tables.evaluate(column, row, pass, self.rounding);
                     if color[3] <= 0.0 {
                         return below;

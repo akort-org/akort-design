@@ -9,8 +9,8 @@ use super::display_list::{
     RoundedOutline,
 };
 use super::effects::{CanvasScale, lattice_blur_px};
-use super::exact::FigmaRounding;
 use super::exact::lattice::{LatticeShadow, Silhouette};
+use super::exact::{FigmaRounding, SampleBox};
 use super::transforms::transform2d_to_affine;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BooleanOp, ColorRgba, Transform2D};
@@ -65,6 +65,8 @@ pub(super) struct Caster {
 pub(super) struct RasterShadow {
     pub(super) lattice: LatticeShadow,
     pub(super) reach: [f64; 4],
+    /// Those in which it shows.
+    pub(super) samples: SampleBox,
     /// Premultiplied; tints the cells of an inner shadow, which are alphas.
     pub(super) color: [f32; 4],
 }
@@ -121,14 +123,16 @@ pub(super) fn raster_shadow(
         return Ok(Some(RasterShadow {
             lattice,
             reach,
+            samples: SampleBox::ALL,
             color,
         }));
     }
-    // The cells reach a little further, but Figma draws no more than this (material3 58966:3975).
+    // The cells reach a little further, but Figma draws no more than this box (material3 58966:3975 and 3972).
     let reach = grown([x0, y0, x1, y1], radius);
     Ok(Some(RasterShadow {
         lattice,
         reach,
+        samples: SampleBox::new(reach),
         color,
     }))
 }

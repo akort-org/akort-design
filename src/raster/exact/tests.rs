@@ -377,3 +377,20 @@ fn a_sampler_reads_16_bits_and_an_export_keeps_half_floats_of_them() {
     let halfway = sampled(125 * 65_536 + 32_768, FigmaRounding::Plugin);
     assert_eq!(halfway, 32_254.0 / 65_535.0);
 }
+
+/// The right end of the shadow of material3 58966:3972, blur 3, whose caster ends at 1212.75 output pixels.
+#[test]
+fn a_box_holds_the_samples_right_of_its_left_edge_and_left_of_its_right_one() {
+    let ends = SampleBox::new([10.0, 0.0, 2431.5, 7.375]);
+    let held = |texel| [0, 1, 2, 3].map(|pass| ends.holds(texel, pass));
+    assert_eq!(held([2430, 3]), [true; 4]);
+    assert_eq!(held([2431, 3]), [true, false, true, false]);
+    assert_eq!(held([2432, 3]), [false; 4]);
+    // The second sample lies on the lower edge.
+    assert_eq!(held([20, 7]), [true, false, false, false]);
+    assert_eq!(held([9, 3]), [false; 4]);
+    assert_eq!(held([10, 0]), [true; 4]);
+    let on_sample = SampleBox::new([0.375, 0.0, 5.0, 5.0]);
+    assert!(on_sample.holds([0, 0], 0) && !on_sample.holds([0, 0], 2));
+    assert!(SampleBox::ALL.holds([-1 << 20, 1 << 20], 3));
+}

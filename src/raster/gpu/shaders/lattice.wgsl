@@ -12,6 +12,7 @@ struct LatticeUniform {
     own_use: u32, // 0 without `own`, 1 to stay out of it, 2 to stay in it
     is_inner: u32,
     color: vec4<f32>, // premultiplied; tints an inner shadow, whose cells are alphas
+    shown: vec4<i32>, // `SampleBox` in raster/exact/resolve.rs
     is_export: u32,
 }
 
@@ -91,6 +92,10 @@ fn fs_lattice(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(floor(pos.xy)) + u.origin;
+    let at = texel * 16 + vec2<i32>(sample_offset(s) * 16.0);
+    if any(at < u.shown.xy) || any(at >= u.shown.zw) {
+        discard;
+    }
     let color = evaluate(texel, s);
     if color.a <= 0.0 || is_cut(vec2<i32>(pos.xy), s) {
         discard;

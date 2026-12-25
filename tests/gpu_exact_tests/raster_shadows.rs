@@ -7,7 +7,9 @@ use akort_design::raster::display_list::{
 use akort_design::raster::exact::lattice::{LatticeShadow, Silhouette};
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
-use akort_design::raster::exact::{dithered, dithered_rest, over, store};
+use akort_design::raster::exact::{
+    SAMPLE_OFFSETS_SIXTEENTHS, dithered, dithered_rest, over, store,
+};
 use akort_design::raster::gpu::ForcedSlices;
 
 use super::harness::{Canvas, Gpu, MODES, View, assert_exact, fill, four_passes, list, rect_path};
@@ -33,56 +35,81 @@ struct Case {
     radius: f32,
     behind: bool,
     inner: bool,
+    /// Output pixels.
+    offset: [f32; 2],
 }
 
-const CASES: [Case; 8] = [
+const CASES: [Case; 10] = [
     Case {
         op: None,
         radius: 2.0,
         behind: false,
         inner: false,
+        offset: OFFSET,
     },
     Case {
         op: None,
         radius: 108.0,
         behind: true,
         inner: false,
+        offset: OFFSET,
     },
     Case {
         op: None,
         radius: 6.0,
         behind: false,
         inner: false,
+        offset: OFFSET,
     },
     Case {
         op: Some(BooleanOp::Union),
         radius: 4.0,
         behind: false,
         inner: false,
+        offset: OFFSET,
     },
     Case {
         op: Some(BooleanOp::Exclude),
         radius: 12.5,
         behind: false,
         inner: false,
+        offset: OFFSET,
     },
     Case {
         op: Some(BooleanOp::Subtract),
         radius: 40.0,
         behind: true,
         inner: false,
+        offset: OFFSET,
     },
     Case {
         op: None,
         radius: 9.0,
         behind: false,
         inner: true,
+        offset: OFFSET,
     },
     Case {
         op: Some(BooleanOp::Subtract),
         radius: 5.0,
         behind: false,
         inner: true,
+        offset: OFFSET,
+    },
+    // The shadow ends between the samples of a texel (material3 58966:3972).
+    Case {
+        op: None,
+        radius: 3.5,
+        behind: false,
+        inner: false,
+        offset: [6.125, -8.8125],
+    },
+    Case {
+        op: Some(BooleanOp::Union),
+        radius: 12.3,
+        behind: true,
+        inner: false,
+        offset: OFFSET,
     },
 ];
 
@@ -117,7 +144,7 @@ fn scene(case: Case) -> DisplayList {
             PaintCmd::InnerShadow {
                 source,
                 color,
-                offset: OFFSET,
+                offset: case.offset,
                 radius,
                 spread: 0.0,
                 blend_mode: BlendMode::Normal,
@@ -126,7 +153,7 @@ fn scene(case: Case) -> DisplayList {
             PaintCmd::DropShadow {
                 source,
                 color,
-                offset: OFFSET,
+                offset: case.offset,
                 radius,
                 spread: 0.0,
                 show_behind_node: case.behind,
@@ -140,10 +167,10 @@ fn scene(case: Case) -> DisplayList {
 
 fn expected(case: Case) -> Vec<[u8; 4]> {
     let cards = CARDS.map(|card| card.map(|v| v as i32 * 2));
-    let [dx, dy] = OFFSET.map(|v| v as i32 * 2);
+    let [dx, dy] = case.offset.map(|v| f64::from(v) * 2.0);
     let [first, second] = cards.map(|[x0, y0, x1, y1]| {
         let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-        let corners = corners.map(|[x, y]| [x + dx, y + dy].map(f64::from));
+        let corners = corners.map(|[x, y]| [f64::from(x) + dx, f64::from(y) + dy]);
         let lines: Vec<_> = (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect();
         Silhouette::outline(&lines, false)
     });
@@ -172,11 +199,12 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
     let noise = NoiseTile::get().unwrap();
     // A shadow ends at its radius from the box of the casters, whatever its cells hold beyond.
     let casters = if case.op.is_some() { 2 } else { 1 };
-    let grow = radius as i32;
-    let reached = |x: i32, y: i32| {
+    let reached = |x: i32, y: i32, pass: usize| {
+        let [right, down] = SAMPLE_OFFSETS_SIXTEENTHS[pass].map(|part| f64::from(part) / 16.0);
+        let (x, y) = (f64::from(x) + right, f64::from(y) + down);
         let ends = |at: usize| cards[..casters].iter().map(move |card| card[at]);
-        let first = |at: usize| ends(at).min().unwrap() - grow;
-        let last = |at: usize| ends(at).max().unwrap() + grow;
+        let first = |at: usize| f64::from(ends(at).min().unwrap()) - radius;
+        let last = |at: usize| f64::from(ends(at).max().unwrap()) + radius;
         (first(0) + dx..last(2) + dx).contains(&x) && (first(1) + dy..last(3) + dy).contains(&y)
     };
     four_passes(VIEW, |at| {
@@ -194,7 +222,7 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
         let is_cut = if case.inner {
             !is_own
         } else {
-            (is_own && !case.behind) || !reached(x, y)
+            (is_own && !case.behind) || !reached(x, y, pass)
         };
         if seen[3] <= 0.0 || is_cut {
             return PAPER;

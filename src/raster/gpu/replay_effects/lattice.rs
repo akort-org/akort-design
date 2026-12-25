@@ -21,7 +21,7 @@ use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 use crate::raster::raster_shadow::{Caster, RasterShadow, raster_shadow};
 use crate::raster::transform2d_to_skia;
 
-const UNIFORM_BYTES: usize = 96;
+const UNIFORM_BYTES: usize = 112;
 const STEP_BYTES: usize = 12;
 const CELL_BYTES: usize = 4;
 /// Per sample: two steps, the noise, the backdrop, the own shape and four cells for each of at most four planes.
@@ -189,6 +189,9 @@ fn cover(
             u32::from(shown == OwnSamples::Inside),
         ])?;
         out.write_vec4_f32(found.color)?;
+        for edge in found.samples.0 {
+            out.write_i32(edge)?;
+        }
         out.write_vec4_u32([u32::from(is_export), 0, 0, 0])
     })?;
     drop((tables, host));

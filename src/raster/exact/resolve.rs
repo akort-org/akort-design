@@ -8,6 +8,30 @@ pub const PASS_COUNT: usize = 4;
 /// S8: position of each pass's sample inside a texel, in 1/16 texel.
 pub const SAMPLE_OFFSETS_SIXTEENTHS: [[u8; 2]; PASS_COUNT] = [[6, 2], [14, 6], [2, 10], [10, 14]];
 
+/// The samples of the canvas that a box holds, a side on its left and upper edge included, in 1/16 texel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleBox(pub [i32; 4]);
+
+impl SampleBox {
+    /// Far beyond any canvas, whose texels count in sixteenths as well.
+    const FAR: i32 = 1 << 30;
+    pub const ALL: Self = Self([-Self::FAR, -Self::FAR, Self::FAR, Self::FAR]);
+
+    /// Of a box in canvas texels.
+    pub fn new(edges: [f64; 4]) -> Self {
+        let far = f64::from(Self::FAR);
+        Self(edges.map(|edge| (edge * 16.0).ceil().clamp(-far, far) as i32))
+    }
+
+    /// Whether it holds the sample of `pass` in a texel.
+    pub fn holds(self, texel: [i32; 2], pass: usize) -> bool {
+        let Self([x0, y0, x1, y1]) = self;
+        let parts = SAMPLE_OFFSETS_SIXTEENTHS[pass].map(i32::from);
+        let [x, y] = [0, 1].map(|axis: usize| 16 * texel[axis] + parts[axis]);
+        (x0..x1).contains(&x) && (y0..y1).contains(&y)
+    }
+}
+
 /// Number of possible sums of four bytes.
 pub const PASS_SUM_COUNT: usize = 4 * 255 + 1;
 

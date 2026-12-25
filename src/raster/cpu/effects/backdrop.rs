@@ -12,16 +12,14 @@ use crate::limits::MemoryReservation;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{Backdrop, DisplayList, PaintCmd, PathData, Reach};
-use crate::raster::effects::{CanvasPage, blur_reach, clamp_effect_sigma};
+use crate::raster::effects::CanvasPage;
 use crate::raster::exact::lattice::{
     BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells, Wanted,
 };
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{dithered, over, store};
-use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::layer_bounds::Toucher;
 use crate::raster::paint;
-use crate::raster::surface::source_over_premul;
 
 /// Pixels that stand in for a part of the innermost surface, and where they lie in it.
 pub(super) type Scratch<'p> = (&'p Pixmap, PixelRegion);
@@ -107,8 +105,7 @@ impl CpuTinySkiaBackend<'_> {
                     let edges = [glass[axis], glass[axis + 2]];
                     CanvasAxis::new(inside, axis, seen[axis].clone(), edges, held[axis].clone())
                 });
-                let whole = self.background_blur_region(blur, (width, height));
-                match self.blur_canvas(dl, surfaces, scratch, inside, axes, whole)? {
+                match self.blur_canvas(dl, surfaces, scratch, inside, axes)? {
                     Some(cells) => cells,
                     None => return Ok(None),
                 }
@@ -278,8 +275,6 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     /// The blurred canvas as it is; `None` if the glass sees nothing of it.
-    ///
-    /// `whole` is the box of the glass in the innermost surface.
     fn blur_canvas(
         &mut self,
         dl: &DisplayList,
@@ -287,20 +282,18 @@ impl CpuTinySkiaBackend<'_> {
         scratch: Option<Scratch<'_>>,
         lattice: Lattice,
         axes: [CanvasAxis; 2],
-        whole: Option<PixelRegion>,
     ) -> DesignResult<Option<BlurredCells>> {
         if axes.iter().any(|axis| axis.read.is_empty()) {
             return Ok(None);
         }
         let view = surfaces.view();
         let corner = view.frame.texel();
-        let (width, height) = surfaces.size();
         let along = |axis: usize| {
             [axes[axis].read.start, axes[axis].read.end]
                 .map(|at| i64::from(at) - i64::from(corner[axis]))
         };
         let ([min_x, max_x], [min_y, max_y]) = (along(0), along(1));
-        let mut region = PixelRegion {
+        let region = PixelRegion {
             min_x,
             min_y,
             max_x,
@@ -312,19 +305,6 @@ impl CpuTinySkiaBackend<'_> {
             let underlay = dl.underlay.as_deref();
             (underlay, CanvasPage::of(underlay))
         };
-        if page == CanvasPage::Unknown {
-            // The holes in it are closed from around.
-            let fill = clamp_effect_sigma(BACKDROP_FILL_RADIUS, self.eff_scale);
-            let reach = i64::from(blur_reach(fill));
-            let wider = PixelRegion {
-                min_x: (min_x - reach).max(0),
-                min_y: (min_y - reach).max(0),
-                max_x: (max_x + reach).min(width.into()),
-                max_y: (max_y + reach).min(height.into()),
-            };
-            let wider = whole.and_then(|whole| wider.intersect(whole));
-            region = wider.map_or(region, |wider| wider.union(region));
-        }
         let (left, top) = region.origin();
         let view = view.shifted(left, top);
         let (x, y) = view.roi_offset;
@@ -340,14 +320,11 @@ impl CpuTinySkiaBackend<'_> {
         for (y, row) in rows(&mut pixels, size[0] as usize) {
             layers.lay_over(row, y);
         }
-        if page == CanvasPage::Unknown {
-            self.close_gaps(&mut pixels, underlay, view, &layers)?;
-        }
         let _cells_res = self.try_reserve_evicting(BlurredCanvas::bytes(axes.each_ref()))?;
         let corner = view.frame.texel();
         let data = pixels.data().as_chunks::<4>().0;
         let samples = (self.passes.range(), self.rounding);
-        let is_opaque = page == CanvasPage::Opaque;
+        let is_opaque = page.is_weighed_by_alpha();
         let blurred = BlurredCanvas::new(lattice, axes.each_ref(), is_opaque, samples, |x, y| {
             let [x, y] = [x - corner[0], y - corner[1]].map(|at| at as usize);
             data[y * size[0] as usize + x]
@@ -393,44 +370,6 @@ impl CpuTinySkiaBackend<'_> {
                     }
                     dithered(color, offset).map(store)
                 });
-            }
-        }
-        Ok(())
-    }
-
-    /// Lays a wider blur of `canvas`, itself laid over itself until it is opaque, below it; the GPU runs the same steps.
-    fn close_gaps(
-        &mut self,
-        canvas: &mut Pixmap,
-        underlay: Option<&DisplayList>,
-        view: ReplayView,
-        layers: &Layers<'_>,
-    ) -> DesignResult<()> {
-        if canvas.pixels().iter().all(|px| px.alpha() == 255) {
-            return Ok(());
-        }
-        let size = [canvas.width(), canvas.height()];
-        let width = size[0] as usize;
-        let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, self.eff_scale);
-        self.run_with_eviction_retry(|budget| paint::gaussian_blur_pixmap(canvas, sigma, budget))?;
-        let ground = match underlay {
-            Some(_) => Some(self.ground(underlay, view, size)?),
-            None => None,
-        };
-        // Joined once more, because a copy of the canvas would take as much memory again.
-        let mut own = vec![PremultipliedColorU8::TRANSPARENT; width];
-        for (y, row) in rows(canvas, width) {
-            match &ground {
-                Some((ground, _)) => own.copy_from_slice(&ground.pixels()[y * width..][..width]),
-                None => own.fill(PremultipliedColorU8::TRANSPARENT),
-            }
-            layers.lay_over(&mut own, y);
-            for (px, &own) in row.iter_mut().zip(&own) {
-                let mut fill = *px;
-                for _ in 0..BACKDROP_FILL_DOUBLINGS {
-                    fill = source_over_premul(fill, fill);
-                }
-                *px = source_over_premul(own, fill);
             }
         }
         Ok(())

@@ -173,16 +173,6 @@ impl PixelRegion {
         self.non_empty()
     }
 
-    fn intersect(self, other: Self) -> Option<Self> {
-        let both = Self {
-            min_x: self.min_x.max(other.min_x),
-            min_y: self.min_y.max(other.min_y),
-            max_x: self.max_x.min(other.max_x),
-            max_y: self.max_y.min(other.max_y),
-        };
-        both.non_empty()
-    }
-
     fn union(self, other: Self) -> Self {
         Self {
             min_x: self.min_x.min(other.min_x),

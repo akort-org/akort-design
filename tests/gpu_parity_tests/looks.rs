@@ -262,9 +262,12 @@ fn a_gaussian_is_a_look_of_its_own_and_the_same_on_both_backends() {
     if !require_gpu_or_skip("a_gaussian_is_a_look_of_its_own") {
         return;
     }
-    let glasses = [1.0, 0.5].map(|alpha| {
-        let page = Some(ColorRgba::new(0.9, 0.8, 0.7, alpha));
-        (format!("glass on a page of {alpha}"), exported_glass(page))
+    let glasses = [Some(1.0), Some(0.5), None].map(|alpha| {
+        let page = alpha.map(|alpha| ColorRgba::new(0.9, 0.8, 0.7, alpha));
+        (
+            format!("glass on a page of {alpha:?}"),
+            exported_glass(page),
+        )
     });
     for (name, mut scene) in scenes().into_iter().chain(glasses) {
         let tent = scene.render(RenderBackend::Cpu);
@@ -300,7 +303,6 @@ fn blurs_of_finished_pixels_are_close_on_both_backends_and_say_where_the_gaussia
         return;
     }
     for (name, mut scene, is_cut) in [
-        ("glass without a page", exported_glass(None), false),
         ("pass-through layer", pass_through_layer(6.0), false),
         ("large pass-through layer", pass_through_layer(100.0), true),
     ] {

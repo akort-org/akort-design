@@ -25,19 +25,18 @@ const POP: PaintCmd = PaintCmd::PopIsolatedLayer;
 const POP_THROUGH: PaintCmd = PaintCmd::PopPassThroughLayer;
 /// Bytes per texel of a frame, whose draws may all read its backdrop, and of the canvas behind a background blur.
 const FRAME: u64 = 4 * 4 + 4 * 8 + 4 * 4;
-const BACKDROP: u64 = 3 * 4 * 4 + 4;
+const BACKDROP: u64 = 3 * 4 * 4;
 /// A layer is averaged before it closes, and one that starts with the pixels below it keeps them.
 const LAYER: u64 = FRAME + 4;
 const THROUGH: u64 = LAYER + 4;
 /// Coverage of a shape: 4x samples, their depth-stencil, their average and two more masks.
 const MASK: u64 = 4 + 4 * 8 + 3;
-/// Texels that every reach keeps for regions rounded outwards, and that the fill behind a glass reads.
+/// Texels that every reach keeps for regions rounded outwards,.
 const EDGE: u32 = 2;
-const FILL: u32 = 3 * 8;
 
 /// Texels that a glass whose radius is `sigma` at scale 1, and so twice that on the canvas, reads around those it shows.
 fn glass_reach(sigma: f32) -> u32 {
-    lattice_blur_px(BlurKernel::Tent, sigma, 2.0).ceil() as u32 + FILL + EDGE
+    lattice_blur_px(BlurKernel::Tent, sigma, 2.0).ceil() as u32 + EDGE
 }
 
 fn canvas(output: [u32; 2]) -> Canvas {

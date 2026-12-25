@@ -310,33 +310,6 @@ pub(super) fn finalize_raster_output(
     })
 }
 
-pub(super) fn source_over_premul(
-    fg: PremultipliedColorU8,
-    bg: PremultipliedColorU8,
-) -> PremultipliedColorU8 {
-    let fa = fg.alpha();
-    if fa == 255 {
-        return fg;
-    }
-    if fa == 0 {
-        return bg;
-    }
-    let inv_a = 1.0 - f32::from(fa) / 255.0;
-    let na = (f32::from(fa) + f32::from(bg.alpha()) * inv_a)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let nr = (f32::from(fg.red()) + f32::from(bg.red()) * inv_a)
-        .round()
-        .clamp(0.0, f32::from(na)) as u8;
-    let ng = (f32::from(fg.green()) + f32::from(bg.green()) * inv_a)
-        .round()
-        .clamp(0.0, f32::from(na)) as u8;
-    let nb = (f32::from(fg.blue()) + f32::from(bg.blue()) * inv_a)
-        .round()
-        .clamp(0.0, f32::from(na)) as u8;
-    PremultipliedColorU8::from_rgba(nr, ng, nb, na).unwrap_or(PremultipliedColorU8::TRANSPARENT)
-}
-
 pub(super) fn lerp_premul_pixel(
     dst: PremultipliedColorU8,
     src: PremultipliedColorU8,

@@ -14,7 +14,7 @@ use super::super::replay_draw::{DrawState, boolean_over_frame, source_canvas_bou
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::GLASS_WGSL;
 use super::LayerStack;
-use super::blur::{MIN_SIGMA, blur_support};
+use super::blur::MIN_SIGMA;
 use super::canvas::{Canvas, canvas_area, canvas_behind};
 use super::composite::{Inside, draw_into_path};
 use super::passes::{
@@ -24,10 +24,9 @@ use super::passes::{
 use super::redrawn::Redrawn;
 use crate::error::DesignResult;
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule};
-use crate::raster::effects::{CanvasPage, clamp_effect_sigma, is_upright_glass};
+use crate::raster::effects::{clamp_effect_sigma, is_upright_glass};
 use crate::raster::exact::lattice::{CanvasAxis, CanvasStep, Lattice, PictureAxis};
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
-use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 const UNIFORM_BYTES: usize = 32;
 const TAP_BYTES: usize = 8;
@@ -62,7 +61,6 @@ impl GlassPipelines {
             storage_type(RECORD_BYTES),
             storage_type(TAP_BYTES),
             texture_type(float, true),
-            texture_type(float, false),
             texture_type(float, true),
         ];
         let show_types = [
@@ -209,24 +207,13 @@ pub fn apply_background_blur(
             on_root([held.min[axis], held.max[axis]]),
         )
     });
-    let read = Region {
+    let region = Region {
         min: [0, 1].map(|axis: usize| i64::from(axes[axis].read.start - origin[axis])),
         max: [0, 1].map(|axis: usize| i64::from(axes[axis].read.end - origin[axis])),
     };
     if axes.iter().any(|axis| axis.read.is_empty()) {
         return Ok(());
     }
-    let region = if layers.page(dl).1 == CanvasPage::Unknown {
-        // The holes in it are closed from around.
-        let fill = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
-        let wider = read.widened([i64::from(blur_support(fill)); 2]);
-        let wider = wider
-            .intersect(held)
-            .and_then(|wider| wider.intersect(whole));
-        wider.map_or(read, |wider| wider.union(read))
-    } else {
-        read
-    };
     let turned = if is_upright_glass(spec.transform) {
         None
     } else {
@@ -371,12 +358,10 @@ fn blur_cells(
         weights.try_for_each(|weight| out.write_f32(*weight as f32))
     })?;
     let glass = &session.pipes.glass;
-    let average = canvas.average.as_ref().map(view_of);
     CellPasses {
         size: [across, down].map(|axis| axis.samples.len() as u32),
         samples: Some(&samples),
         weights: &weights,
-        average: average.as_ref(),
         is_opaque: canvas.is_opaque,
         beyond: None,
     }
@@ -406,7 +391,6 @@ pub(super) fn blur_picture(
         size,
         samples: None,
         weights: &weights,
-        average: None,
         is_opaque,
         beyond: None,
     }
@@ -431,7 +415,6 @@ pub(super) fn blur_boxed(
         size: size_of_texture(&cells),
         samples: None,
         weights: &weights,
-        average: None,
         is_opaque: false,
         beyond,
     }
@@ -449,7 +432,6 @@ struct CellPasses<'c> {
     /// For the pass that samples a canvas.
     samples: Option<&'c UploadSlice>,
     weights: &'c UploadSlice,
-    average: Option<&'c wgpu::TextureView>,
     is_opaque: bool,
     /// What the cells beside the box of a glass hold.
     beyond: Option<&'c PooledTexture>,
@@ -482,7 +464,6 @@ impl CellPasses<'_> {
         let size = self.size;
         let is_export = session.rounding == FigmaRounding::Export;
         let pipes = session.pipes;
-        let average = self.average.unwrap_or(&pipes.dummies.dummy_rgba_1x);
         let samples = match self.samples {
             Some(samples) => samples.binding(),
             None => pipes.dummies.dummy_storage.as_entire_binding(),
@@ -499,9 +480,8 @@ impl CellPasses<'_> {
             };
             session.charge(covers_cost(1, loads, size))?;
             let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
-                let has_average = u32::from(self.average.is_some());
                 let has_beyond = u32::from(self.beyond.is_some());
-                out.write_vec4_u32([size[0], size[1], pairs, has_average])?;
+                out.write_vec4_u32([size[0], size[1], pairs, 0])?;
                 out.write_vec4_u32([
                     u32::from(self.is_opaque),
                     u32::from(is_export),
@@ -517,7 +497,6 @@ impl CellPasses<'_> {
                 self.weights.binding(),
                 tent.binding(),
                 View(&from),
-                View(average),
                 View(&beyond),
             ];
             let inputs = bind_group(session, &pipes.glass.blur_layout, &inputs);

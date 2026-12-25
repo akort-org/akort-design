@@ -130,7 +130,7 @@ pub(super) fn tent_fallback_diagnostic(reason: &str) -> CapabilityDiagnostic {
 pub(super) enum CanvasPage {
     Opaque,
     Translucent,
-    /// A list that knows no page; gaps in what it draws are closed with the colours around them.
+    /// A list that knows no page: what it leaves open weighs nothing in a blur, so that a gap takes the colours around it as far as the blur reaches.
     Unknown,
 }
 
@@ -142,6 +142,11 @@ impl CanvasPage {
             Some(255) => Self::Opaque,
             Some(_) => Self::Translucent,
         }
+    }
+
+    /// Whether the alpha of the canvas says what its colours weigh, and the blur is opaque where anything does.
+    pub(super) fn is_weighed_by_alpha(self) -> bool {
+        self != Self::Translucent
     }
 }
 

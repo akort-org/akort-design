@@ -4,9 +4,8 @@ use wgpu::BindingResource::{Sampler, TextureView as View};
 
 use super::super::device::{PoolTextureFormat, PooledTexture};
 use super::super::pack::{
-    ByteWriter, COMPOSITE_MODE_BOOLEAN_COMBINE, COMPOSITE_MODE_LAYER_LERP,
-    COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE,
-    MorphUniform,
+    ByteWriter, COMPOSITE_MODE_BOOLEAN_COMBINE, COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT,
+    CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform,
 };
 use super::super::pipelines::MSAA_SAMPLES;
 use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
@@ -318,35 +317,6 @@ pub(super) fn copy_resolved(
         .encoder
         .copy_texture_to_texture(source, target.as_image_copy(), target.size());
     Ok(copy)
-}
-
-/// Copies a whole 1x texture.
-pub(super) fn duplicate(
-    session: &mut GpuReplaySession<'_>,
-    source: &PooledTexture,
-) -> DesignResult<PooledTexture> {
-    let (format, size) = (source.key().format, size_of_texture(source));
-    session.charge(GpuCost::new(0, texel_count(size)))?;
-    let copy = session.acquire_1x(format, size)?;
-    let (from, to) = (source.texture(), copy.texture());
-    session
-        .encoder
-        .copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), to.size());
-    Ok(copy)
-}
-
-/// Source-over of two premultiplied 1x textures of one size, with the CPU's byte rounding.
-pub(super) fn layer_over(
-    session: &mut GpuReplaySession<'_>,
-    layer: &PooledTexture,
-    backdrop: &PooledTexture,
-) -> DesignResult<PooledTexture> {
-    let (pipeline, size) = (&session.pipes.layer_over_1x, size_of_texture(layer));
-    let uniform = region_uniform(COMPOSITE_MODE_LAYER_LERP, [0; 2], size, size);
-    let (layer, backdrop) = (view_of(layer), view_of(backdrop));
-    let textures = [Some(&layer), Some(&backdrop), None];
-    let format = PoolTextureFormat::Rgba8Unorm;
-    composite_pass(session, pipeline, format, size, uniform, textures)
 }
 
 pub(super) fn begin_cleared_pass<'e>(

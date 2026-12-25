@@ -7,7 +7,6 @@ use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
 use crate::raster::effects::rect_shadow_px;
 use crate::raster::effects::{lattice_blur_px, layer_blur_px};
-use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::raster_shadow::lattice_reach_px;
 
 use super::compositing::blur_pad_px;
@@ -32,9 +31,7 @@ impl VisibleRows {
         kernel: BlurKernel,
     ) -> Self {
         let pad = |radius: f32| blur_pad_px(radius, eff_scale) + 1;
-        let behind = |radius: f32| {
-            lattice_blur_px(kernel, radius, eff_scale).ceil() as i64 + 1 + pad(BACKDROP_FILL_RADIUS)
-        };
+        let behind = |radius: f32| lattice_blur_px(kernel, radius, eff_scale).ceil() as i64 + 1;
         let reach: i64 = dl
             .commands
             .iter()

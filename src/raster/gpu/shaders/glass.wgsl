@@ -9,7 +9,7 @@ struct Tap {
 struct BlurUniform {
     cells: vec2<u32>,
     pairs: u32,       // of cells on each side of the middle one that the tent weighs
-    has_average: u32, // whether `average` stands in for every sample of `source`
+    pad: u32,
     is_opaque: u32,   // whether the alpha of the canvas is what weighs
     is_export: u32,
     has_beyond: u32,  // whether `beyond` holds cells
@@ -23,9 +23,8 @@ struct BlurUniform {
 @group(0) @binding(3) var<storage, read> taps: array<Tap>;
 // The canvas or the cells of the pass before.
 @group(0) @binding(4) var source: texture_multisampled_2d<f32>;
-@group(0) @binding(5) var average: texture_2d<f32>;
 // What cells beside the box of a glass hold.
-@group(0) @binding(6) var beyond: texture_multisampled_2d<f32>;
+@group(0) @binding(5) var beyond: texture_multisampled_2d<f32>;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -58,9 +57,6 @@ fn fs_sample(
 fn canvas_at(at: vec2<i32>, s: u32) -> vec4<f32> {
     if any(at < vec2<i32>(0)) {
         return vec4<f32>(0.0);
-    }
-    if b.has_average != 0u {
-        return textureLoad(average, at, 0);
     }
     return textureLoad(source, at, s);
 }

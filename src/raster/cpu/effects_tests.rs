@@ -200,16 +200,19 @@ fn a_boolean_cuts_what_a_background_blur_shows() {
 }
 
 #[test]
-fn a_background_blur_closes_the_gaps_behind_it() {
-    let image = render(&list(|b| {
-        fill(b, [0.0, 0.0, 60.0, 12.0], RED);
-        fill(b, [0.0, 28.0, 60.0, 12.0], RED);
-        glass(b, [0.0, 0.0, 60.0, 40.0]);
-    }));
-    for y in [0, 12, 19, 20, 27, 39] {
-        let alpha = rgba(&image, 30, y)[3];
-        assert!(alpha > 150, "row {y} has alpha {alpha}");
-    }
+fn a_background_blur_closes_the_gaps_behind_it_as_far_as_it_reaches() {
+    let over_gap = |gap: f32| {
+        render(&list(|b| {
+            fill(b, [0.0, 0.0, 60.0, 8.0], RED);
+            fill(b, [0.0, 8.0 + gap, 60.0, 32.0 - gap], RED);
+            glass(b, [0.0, 0.0, 60.0, 40.0]);
+        }))
+    };
+    let narrow = over_gap(12.0);
+    assert!((0..40).all(|y| rgba(&narrow, 30, y)[3] == 255));
+    let wide = over_gap(24.0);
+    assert_eq!(rgba(&wide, 30, 10)[3], 255);
+    assert_eq!(rgba(&wide, 30, 20), [0; 4]);
     let nothing = render(&list(|b| glass(b, [0.0, 0.0, 60.0, 40.0])));
     assert!(nothing.data().iter().all(|byte| *byte == 0));
 }

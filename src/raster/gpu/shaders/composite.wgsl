@@ -109,14 +109,6 @@ fn fs_overwrite_changed(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<
     return from_bytes(bytes);
 }
 
-// tex_a: layer; tex_b: what lies below it, of the same size.
-@fragment
-fn fs_layer_over(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = target_texel(pos);
-    let layer = to_bytes(textureLoad(tex_a, at, 0));
-    return from_bytes(over(layer, to_bytes(textureLoad(tex_b, at, 0))));
-}
-
 // tex_a: R8 coverage; tex_b: R8 coverage to take away from it.
 @fragment
 fn fs_mask_subtract(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {

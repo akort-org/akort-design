@@ -45,7 +45,7 @@ fn backdrop_bytes(dl: &DisplayList) -> u64 {
     let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
     let page = dl.underlay.as_deref();
     let page = page.map_or(0, |page| (1 + deepest_layer(page)) * layer_bytes(false));
-    page.max(3 * samples + pixel_bytes())
+    page.max(3 * samples)
 }
 
 /// Bytes per texel of a layer, which is averaged before it closes and keeps the pixels it starts with.

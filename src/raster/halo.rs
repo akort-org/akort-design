@@ -12,13 +12,6 @@ use super::is_active_sibling_mask;
 const MAX_HALO_WALK_DEPTH: usize = 512;
 /// Reach in pixels at which every Gaussian kernel is cut off.
 const MAX_BLUR_REACH: f64 = 256.0;
-/// Blur radius in scene units with which the holes behind a background blur are filled.
-///
-/// Its reach has to close the 16 unit gaps that Figma's exports show opaque under glass.
-pub(crate) const BACKDROP_FILL_RADIUS: f32 = 8.0;
-/// The fill is laid over itself this many times, which turns an alpha of 2 % opaque.
-pub(crate) const BACKDROP_FILL_DOUBLINGS: u32 = 8;
-
 fn blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
     let sigma = clamp_effect_sigma(radius, eff_scale);
     if sigma > 0.05 {
@@ -28,13 +21,11 @@ fn blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
     }
 }
 
-/// A background blur also reads what fills the holes in its backdrop.
 fn background_blur_reach_2x(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
     if blur_reach_2x(radius, eff_scale) <= 0.0 {
         return 0.0;
     }
     lattice_blur_px(kernel, radius, eff_scale).ceil()
-        + blur_reach_2x(BACKDROP_FILL_RADIUS, eff_scale)
 }
 
 fn shadow_reach_2x(offset_y: f32, radius: f32, spread: f32, eff_scale: f32) -> f64 {
@@ -348,17 +339,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn background_blurs_reach_as_far_as_their_blur_and_the_fill_together() {
+    fn background_blurs_reach_as_far_as_the_cells_that_they_read() {
         assert_eq!(background_blur_reach_2x(BlurKernel::Tent, 0.0, 2.0), 0.0);
         assert_eq!(
             background_blur_reach_2x(BlurKernel::Tent, f32::NAN, 2.0),
             0.0
         );
-        // Sigma 4 reaches 12 px and the fill's sigma 8 another 24.
-        assert_eq!(background_blur_reach_2x(BlurKernel::Tent, 4.0, 2.0), 41.0);
+        assert_eq!(background_blur_reach_2x(BlurKernel::Tent, 4.0, 2.0), 17.0);
         assert_eq!(
             background_blur_reach_2x(BlurKernel::Tent, 128.0, 2.0),
-            312.0
+            288.0
         );
     }
 }

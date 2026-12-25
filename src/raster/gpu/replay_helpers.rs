@@ -168,7 +168,7 @@ mod tests {
         };
         let over_gap = list(|b| {
             solid(b, [0.0, 0.0, 12.0, 21.0], red);
-            let right = solid(b, [22.0, 3.0, 15.0, 15.0], blue);
+            let right = solid(b, [17.0, 0.0, 20.0, 21.0], blue);
             b.push_cmd(clip(right)).unwrap();
             b.push_cmd(PaintCmd::PopClip).unwrap();
             let all = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 37.0, 21.0).unwrap());

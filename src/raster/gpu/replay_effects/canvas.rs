@@ -6,7 +6,7 @@ use wgpu::BindingResource::TextureView as View;
 
 use super::super::device::PooledTexture;
 use super::super::flatten::FlattenedPath;
-use super::super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT};
+use super::super::pack::COMPOSITE_MODE_BG_BLUR_LERP;
 use super::super::pipelines::{
     COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
 };
@@ -14,18 +14,16 @@ use super::super::replay::{path_data, replay_commands};
 use super::super::replay_draw::DrawState;
 use super::super::replay_state::{FrameArea, GpuReplaySession, clear_color, fills_area, internal};
 use super::super::shaders::CANVAS_WGSL;
-use super::blur::run_exact_or_pyramid_blur;
 use super::passes::{
-    Region, begin_cleared_pass, bind_group, composite_groups, composite_pass, covers_cost,
-    duplicate, layer_over, region_uniform, upload_uniform, view_of,
+    Region, begin_cleared_pass, bind_group, composite_groups, covers_cost, region_uniform,
+    upload_uniform, view_of,
 };
-use super::{LayerStack, RGBA8, pop_layer_samples, push_layer_frame};
+use super::{LayerStack, pop_layer_samples, push_layer_frame};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, ColorRgba};
 use crate::raster::display_list::{DisplayList, PaintCmd, ResolvedPaint};
-use crate::raster::effects::{CanvasPage, clamp_effect_sigma};
+use crate::raster::effects::CanvasPage;
 use crate::raster::exact::over;
-use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::paint::background_bytes;
 
 const UNIFORM_BYTES: usize = 32;
@@ -66,9 +64,7 @@ enum Ground {
 /// What a background blur sees, over a region of the current frame.
 pub(super) struct Canvas {
     pub(super) samples: PooledTexture,
-    /// Stands in for all samples where the holes in them had to be closed.
-    pub(super) average: Option<PooledTexture>,
-    /// Whether all samples are opaque but for those that a clip hides, so that their alpha is what weighs.
+    /// Whether the alpha of the samples is what weighs: they are opaque but for those that a clip hides or, without a page, that nothing covers.
     pub(super) is_opaque: bool,
 }
 
@@ -99,29 +95,14 @@ pub(super) fn canvas_behind(
     let Ground::Samples(samples) = canvas else {
         return Err(internal("a background blur outside of every frame"));
     };
-    if page == CanvasPage::Opaque {
-        let cuts = clip_samples(session, draw, dl, &samples, region, turned)?;
-        return Ok(Canvas {
-            is_opaque: true,
-            samples: cuts.unwrap_or(samples),
-            average: None,
-        });
-    }
-    let average = if page == CanvasPage::Unknown {
-        let size = region.size();
-        let uniform = region_uniform(COMPOSITE_MODE_PRESENT, [0; 2], size, size);
-        let resolve = &session.pipes.resolve_msaa_rgba_1x;
-        let view = view_of(&samples);
-        let textures = [None, None, Some(&view)];
-        let average = composite_pass(session, resolve, RGBA8, size, uniform, textures)?;
-        Some(fill_holes(session, average)?)
+    let cuts = if page == CanvasPage::Opaque {
+        clip_samples(session, draw, dl, &samples, region, turned)?
     } else {
         None
     };
     Ok(Canvas {
-        samples,
-        average,
-        is_opaque: false,
+        samples: cuts.unwrap_or(samples),
+        is_opaque: page.is_weighed_by_alpha(),
     })
 }
 
@@ -316,18 +297,4 @@ pub(super) fn flat_bytes(
         }
     }
     Ok(Some(bytes))
-}
-
-/// Closes the holes in a canvas from their surroundings, in the same steps as the CPU.
-fn fill_holes(
-    session: &mut GpuReplaySession<'_>,
-    canvas: PooledTexture,
-) -> DesignResult<PooledTexture> {
-    let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
-    let wide = duplicate(session, &canvas)?;
-    let mut fill = run_exact_or_pyramid_blur(session, wide, sigma)?;
-    for _ in 0..BACKDROP_FILL_DOUBLINGS {
-        fill = layer_over(session, &fill, &fill)?;
-    }
-    layer_over(session, &canvas, &fill)
 }

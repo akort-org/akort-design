@@ -285,9 +285,9 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     let resolved = ResolvedView::default();
     assert_eq!(
         compute_supersample_halo_pad(&doc, &resolved, None, (1.0, BlurKernel::Tent)),
-        312
+        288
     );
-    assert_chained_halo_plans(&doc, &resolved, 312);
+    assert_chained_halo_plans(&doc, &resolved, 288);
 
     let mut rev_doc = AkDesignDocument::default();
     let mut rev_root = make_rect("rev-root", Vec::new());
@@ -300,7 +300,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     rev_doc.nodes.insert(lb.id.clone(), lb);
     assert_eq!(
         compute_supersample_halo_pad(&rev_doc, &resolved, None, (1.0, BlurKernel::Tent)),
-        156
+        144
     );
     rev_doc
         .nodes
@@ -312,7 +312,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     });
     assert_eq!(
         compute_supersample_halo_pad(&rev_doc, &resolved, None, (1.0, BlurKernel::Tent)),
-        300
+        288
     );
 }
 
@@ -367,7 +367,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
     }
     assert_eq!(
         compute_supersample_halo_pad(&iso_doc, &resolved, None, (1.0, BlurKernel::Tent)),
-        300
+        288
     );
     iso_doc
         .nodes
@@ -376,7 +376,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         .blend_mode = BlendMode::Normal;
     assert_eq!(
         compute_supersample_halo_pad(&iso_doc, &resolved, None, (1.0, BlurKernel::Tent)),
-        300
+        288
     );
 
     let multi_roots = [
@@ -397,7 +397,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
             Some(&multi_roots),
             (1.0, BlurKernel::Tent)
         ),
-        312
+        288
     );
 }
 

@@ -18,7 +18,6 @@ fn single_sample_passes_run_on_fallback_bindings() {
             (MORPH, &p.morph_dilate_v, COVERAGE_FORMAT),
             (MORPH, &p.morph_erode_h, COVERAGE_FORMAT),
             (MORPH, &p.morph_erode_v, COVERAGE_FORMAT),
-            (COMPOSITE, &p.layer_over_1x, COLOR_FORMAT),
             (COMPOSITE, &p.mask_subtract_r8_1x, COVERAGE_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_1x, COLOR_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_replace_1x, COLOR_FORMAT),

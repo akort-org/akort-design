@@ -455,9 +455,11 @@ fn a_circle_is_filled_as_one_and_stroked_between_two_cubic_outlines() {
         let radius = side * 0.5;
         // At this inset a circle has the same cubics as the recorded outline of an ellipse.
         let edge = |inset: f32| {
-            let near = inset + (radius - inset) * (1.0 - 0.552_284_8);
             let [low, middle, high] = [inset, radius, side - inset];
-            let far = side - near;
+            // Rounded once, like the recorded handles.
+            let reach = f64::from(radius - inset) * (1.0 - 0.552_284_749_8);
+            let near = (f64::from(low) + reach) as f32;
+            let far = (f64::from(high) - reach) as f32;
             free(NonZero, |p| {
                 p.move_to(high, middle);
                 p.cubic_to(high, far, far, high, middle, high);

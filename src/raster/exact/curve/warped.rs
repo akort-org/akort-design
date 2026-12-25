@@ -27,13 +27,16 @@ fn turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 }
 
 /// The control point that each part leaves out of its triangle, and where the parts meet; `None` for points on a line.
-fn triangles(points: &FreeCubic) -> Option<([usize; 2], f64)> {
+///
+/// The diagonals of a quarter circle are equal but for rounding, so which one is shorter hangs on `own`,
+/// the points as the node has them in f32.
+fn triangles(points: &FreeCubic, own: &[[f32; 2]; 4]) -> Option<([usize; 2], f64)> {
     let area = |a: usize, b: usize, c: usize| turn(points[a], points[b], points[c]);
     let crosses = |[a, b]: [usize; 2], [c, d]: [usize; 2]| {
         area(a, b, c) * area(a, b, d) < 0.0 && area(c, d, a) * area(c, d, b) < 0.0
     };
     let length = |[a, b]: [usize; 2]| {
-        let [x, y] = minus(points[a], points[b]);
+        let [x, y] = [0, 1].map(|axis: usize| own[a][axis] - own[b][axis]);
         x * x + y * y
     };
     let sides = area(0, 3, 1) * area(0, 3, 2);
@@ -96,8 +99,8 @@ fn warp(points: &FreeCubic, grid: &FreeCubic, free: usize) -> Option<FreeCubic> 
 }
 
 impl Segment {
-    /// The cubic through control points in canvas texels, as Figma draws it.
-    pub fn of_cubic(texels: [[f64; 2]; 4]) -> DesignResult<Self> {
+    /// The cubic through control points in canvas texels, as Figma draws it; `own` are the same points in the space of their node.
+    pub fn of_cubic(texels: [[f64; 2]; 4], own: [[f32; 2]; 4]) -> DesignResult<Self> {
         let [a, b, c, d] = texels;
         let points = [
             snap_point(a)?,
@@ -118,7 +121,7 @@ impl Segment {
             return Ok(Self::Cubic(points));
         }
         // Points on a line and triangles that rounding turns over have no such map.
-        let warped = triangles(&exact).and_then(|([first, last], joint)| {
+        let warped = triangles(&exact, &own).and_then(|([first, last], joint)| {
             let parts = [warp(&exact, &grid, first)?, warp(&exact, &grid, last)?];
             Some((parts, joint))
         });

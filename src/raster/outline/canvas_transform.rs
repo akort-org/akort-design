@@ -79,10 +79,11 @@ impl CanvasTransform {
 
     /// The curve on the canvas; fails far outside of any canvas.
     pub(in crate::raster) fn cubic(&self, points: [[f64; 2]; 4]) -> DesignResult<Segment> {
-        Segment::of_cubic(points.map(|[x, y]| {
+        let texels = points.map(|[x, y]| {
             let point = self.to_canvas * Point::new(x, y);
             [point.x, point.y]
-        }))
+        });
+        Segment::of_cubic(texels, points.map(|point| point.map(|v| v as f32)))
     }
 
     /// A point of the canvas grid in texels of the frame.

@@ -350,10 +350,12 @@ fn is_circle(w: f32, h: f32, arc: Option<EllipseArc>) -> bool {
 /// Four cubics, clockwise from the right, as Figma stores them; dashes fit each of them.
 pub(crate) fn build_oval_path(w: f32, h: f32) -> Option<Path> {
     /// How far the handles are from the corners of the box, as a share of the radius.
-    const NEAR: f32 = 1.0 - 0.552_284_8;
+    const NEAR: f64 = 1.0 - 0.552_284_749_8;
     let (middle_x, middle_y) = (w * 0.5, h * 0.5);
-    let (near_x, near_y) = (middle_x * NEAR, middle_y * NEAR);
-    let (far_x, far_y) = (w - near_x, h - near_y);
+    let near = |middle: f32| f64::from(middle) * NEAR;
+    let (near_x, near_y) = (near(middle_x) as f32, near(middle_y) as f32);
+    let far = |side: f32, middle: f32| (f64::from(side) - near(middle)) as f32;
+    let (far_x, far_y) = (far(w, middle_x), far(h, middle_y));
     let mut pb = PathBuilder::new();
     pb.move_to(w, middle_y);
     pb.cubic_to(w, far_y, far_x, h, middle_x, h);

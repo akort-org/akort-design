@@ -9,7 +9,7 @@ pub(crate) const MIN_RADIUS: f32 = 1e-4;
 /// Smoothing up to this draws a plain arc.
 const MIN_SMOOTHING: f32 = 1e-4;
 /// Handle length of the cubic for a quarter circle of radius 1.
-const ARC_KAPPA: f32 = 0.552_284_8;
+const ARC_KAPPA: f64 = 0.552_284_749_8;
 
 /// The radii in the order TL, TR, BR, BL.
 pub(crate) fn radii_arr(r: CornerRadii) -> [f32; 4] {
@@ -162,7 +162,11 @@ impl Corner {
         }
         if self.smoothing <= 0.0 {
             let handle = |side: [f32; 2]| {
-                [0, 1].map(|axis| self.vertex[axis] + side[axis] - side[axis] * ARC_KAPPA)
+                // Rounded once, as Figma does; the last bit decides how a corner is split into triangles.
+                [0, 1].map(|axis| {
+                    (f64::from(self.vertex[axis]) + f64::from(side[axis]) * (1.0 - ARC_KAPPA))
+                        as f32
+                })
             };
             cubic([handle(self.back), handle(self.ahead), self.end()]);
             return;

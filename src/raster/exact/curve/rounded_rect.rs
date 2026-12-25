@@ -168,12 +168,15 @@ fn cubics(
             let [across, down] = radii.map(|radius| radius * share);
             [x + dx * across, y + dy * down]
         };
-        segments[index] = Segment::of_cubic([
+        let points = [
             place(to_start, 1.0),
             place(to_start, handle),
             place(to_end, handle),
             place(to_end, 1.0),
-        ])?;
+        ];
+        // Whole powers of 2 between texels and the units of the node change no comparison of lengths in f32.
+        let own = points.map(|[x, y]| [(x - left) as f32, (y - top) as f32]);
+        segments[index] = Segment::of_cubic(points, own)?;
     }
     Ok(segments)
 }

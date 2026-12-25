@@ -74,8 +74,9 @@ impl Region {
                         } else {
                             part_of(&whole, [ends[0], ends[1]])
                         };
-                        let part = part.map(|point| placed.texels(point));
-                        contour.push(Segment::of_cubic(part).unwrap());
+                        let texels = part.map(|point| placed.texels(point));
+                        let own = part.map(|point| point.map(|v| v as f32));
+                        contour.push(Segment::of_cubic(texels, own).unwrap());
                     }
                 }
                 _ => unreachable!("lines have two points and curves four"),

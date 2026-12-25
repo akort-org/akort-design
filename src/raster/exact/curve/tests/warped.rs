@@ -8,9 +8,13 @@ fn random_points(random: &mut Random, size: i32) -> [[f64; 2]; 4] {
     whole.map(|p| p.map(|v| (f64::from(v) + f64::from(random.within(-500, 500)) / 1000.0) / 256.0))
 }
 
+fn of_cubic(texels: [[f64; 2]; 4]) -> DesignResult<Segment> {
+    Segment::of_cubic(texels, texels.map(|point| point.map(|v| v as f32)))
+}
+
 /// Whether the outline of a curve and its chord covers a sample, given in units.
 fn covers(texels: [[f64; 2]; 4], [column, row]: [i32; 2], pass: usize) -> bool {
-    let segment = Segment::of_cubic(texels).unwrap();
+    let segment = of_cubic(texels).unwrap();
     Grid::of(&segment, &window_around(segment.points())).at([column, row], pass) != 0
 }
 
@@ -20,7 +24,7 @@ fn warped_cubics_match_the_reference() {
     let mut warped = 0;
     for size in [200, 700, 2600] {
         for _ in 0..400 {
-            let segment = Segment::of_cubic(random_points(&mut random, size)).unwrap();
+            let segment = of_cubic(random_points(&mut random, size)).unwrap();
             warped += usize::from(matches!(segment, Segment::Warped(_)));
             assert_matches_reference(&segment);
         }
@@ -34,7 +38,7 @@ fn points_on_the_grid_leave_the_cubic_alone() {
     for _ in 0..200 {
         let points: [GridPoint; 4] = random.points(2600);
         let texels = points.map(|p| p.map(|v| f64::from(v) / 256.0));
-        assert_eq!(Segment::of_cubic(texels).unwrap(), Segment::Cubic(points));
+        assert_eq!(of_cubic(texels).unwrap(), Segment::Cubic(points));
     }
 }
 
@@ -43,8 +47,7 @@ fn the_parts_agree_with_the_corners_and_meet_on_the_diagonal() {
     let mut random = Random(31);
     let mut joints = 0;
     for _ in 0..2_000 {
-        let Segment::Warped(warped) = Segment::of_cubic(random_points(&mut random, 2600)).unwrap()
-        else {
+        let Segment::Warped(warped) = of_cubic(random_points(&mut random, 2600)).unwrap() else {
             continue;
         };
         let origin = warped.points[0].map(f64::from);
@@ -115,4 +118,37 @@ fn a_cubic_is_cut_where_it_meets_itself() {
     assert!(covers(rest, [44, 3], 1));
     let arch = [[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]];
     assert_eq!(double_points(&arch).count(), 0);
+}
+
+/// The outlined buttons of an export (material3) show the corners of 16 px at the lower left of nodes with these heights.
+#[test]
+fn a_quarter_circle_is_split_as_f32_has_its_diagonals() {
+    let near = 16.0 * (1.0 - 0.552_284_749_8);
+    for (height, from_second) in [
+        (32.0, true),
+        (40.0, true),
+        (56.0, true),
+        (96.0, true),
+        (136.0, false),
+    ] {
+        let corner = [
+            [16.0, height],
+            [near, height],
+            [0.0, height - near],
+            [0.0, height - 16.0],
+        ];
+        let own = corner.map(|point| point.map(|v| v as f32));
+        let texels = corner.map(|point| point.map(|v| 2.0 * v));
+        let Segment::Warped(warped) = Segment::of_cubic(texels, own).unwrap() else {
+            panic!("the handles are not on the grid")
+        };
+        // The point that the first triangle leaves out is the only one that is not on the grid.
+        let left_out = if from_second { 2 } else { 3 };
+        let on_grid = |index: usize| warped.parts[0][index].iter().all(|v| v.fract() == 0.0);
+        assert_eq!(
+            [0, 1, 2, 3].map(on_grid),
+            [0, 1, 2, 3].map(|index| index != left_out),
+            "{height}"
+        );
+    }
 }

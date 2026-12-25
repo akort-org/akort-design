@@ -540,7 +540,8 @@ fn fans_and_rows_add_up_to_the_exact_winding() {
                 } else {
                     part_of(&whole, [from, to])
                 };
-                Segment::of_cubic(points).unwrap()
+                let texels = points.map(|p| p.map(|v| v as f32));
+                Segment::of_cubic(points, texels).unwrap()
             });
             parts.collect::<Vec<_>>()
         };

@@ -3,6 +3,7 @@ mod charge;
 mod constant_paint;
 #[cfg(test)]
 mod effect_source_tests;
+mod fading_fills;
 #[cfg(test)]
 mod origin_tests;
 pub mod path_data;
@@ -19,6 +20,7 @@ mod rounded_rects;
 
 pub(in crate::raster) use backdrop::{Backdrop, Reach};
 pub(crate) use constant_paint::straight_color;
+pub(in crate::raster) use fading_fills::FadingFill;
 pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb, Placement,
     inset_fill_path_data_for_opaque_inside_stroke, inset_fill_path_for_opaque_inside_stroke,
@@ -381,6 +383,8 @@ pub struct DisplayList {
     pub commands: Vec<PaintCmd>,
     glyph_runs: Vec<GlyphRun>,
     rounded_rects: Vec<(PathId, RoundedOutline)>,
+    /// In the order of the paths.
+    fading_fills: Vec<(PathId, FadingFill)>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
     pub budget_guard: ReservationHandle,
 }
@@ -431,6 +435,7 @@ pub struct DisplayListBuilder {
     /// Glyphs of the text being recorded that several fills cover.
     fill_stack: Option<record_text::FillStack>,
     rounded_rects: Vec<(PathId, RoundedOutline)>,
+    fading_fills: Vec<(PathId, FadingFill)>,
     diagnostics: Vec<CapabilityDiagnostic>,
     known_diagnostics: DiagnosticIndex,
     open_clips: usize,
@@ -459,6 +464,7 @@ impl DisplayListBuilder {
             glyph_runs: Vec::new(),
             fill_stack: None,
             rounded_rects: Vec::new(),
+            fading_fills: Vec::new(),
             diagnostics: Vec::new(),
             known_diagnostics: DiagnosticIndex::default(),
             open_clips: 0,
@@ -729,6 +735,7 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.commands),
             shrink_arena(&mut self.glyph_runs),
             shrink_arena(&mut self.rounded_rects),
+            shrink_arena(&mut self.fading_fills),
             shrink_arena(&mut self.diagnostics),
         ];
         // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
@@ -751,6 +758,7 @@ impl DisplayListBuilder {
             commands: self.commands,
             glyph_runs: self.glyph_runs,
             rounded_rects: self.rounded_rects,
+            fading_fills: self.fading_fills,
             diagnostics: self.diagnostics,
             budget_guard: ReservationHandle::from_reservation(self.reservation),
         }

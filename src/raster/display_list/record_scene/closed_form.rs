@@ -191,7 +191,7 @@ fn is_turned(ts: Transform2D) -> bool {
 }
 
 /// Figma blurs the picture of a shape whose gradient has a translucent stop, unless the shadow is spread.
-fn fades_without_spread(node: &NodeRecord, spread: f32) -> bool {
+pub(super) fn fades_without_spread(node: &NodeRecord, spread: f32) -> bool {
     let fades = |fill: &Paint| {
         let (PaintKind::GradientLinear { stops, .. }
         | PaintKind::GradientRadial { stops, .. }

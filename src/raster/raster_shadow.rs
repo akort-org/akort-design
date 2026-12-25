@@ -6,10 +6,12 @@ use kurbo::{Affine, Arc, Ellipse, PathEl, Point, Rect, Shape, Vec2};
 
 use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
-    RoundedOutline,
+    ResolvedPaint, RoundedOutline,
 };
 use super::effects::{CanvasScale, lattice_blur_px};
-use super::exact::lattice::{LatticeShadow, RoundedBox, Silhouette};
+use super::exact::gradient::{GradientShape, GradientTable};
+use super::exact::lattice::{FadingGradient, LatticeShadow, RoundedBox, Silhouette};
+use super::exact::noise::NoiseTile;
 use super::exact::{FigmaRounding, SampleBox};
 use super::transforms::transform2d_to_affine;
 use crate::error::{DesignError, DesignResult};
@@ -127,6 +129,10 @@ pub(super) fn raster_shadow(
             color,
         }));
     }
+    let lattice = match fading_gradient(dl, caster.source, to_canvas)? {
+        Some(fade) => lattice.faded_by(fade),
+        None => lattice,
+    };
     // The cells reach a little further, but Figma draws no more than this box (material3 58966:3975 and 3972).
     let reach = grown([x0, y0, x1, y1], radius);
     Ok(Some(RasterShadow {
@@ -134,6 +140,58 @@ pub(super) fn raster_shadow(
         reach,
         samples: SampleBox::new(reach),
         color,
+    }))
+}
+
+/// The gradient of a caster that does not cast from all of its outline.
+fn fading_gradient(
+    dl: &DisplayList,
+    source: EffectSource,
+    to_canvas: Affine,
+) -> DesignResult<Option<FadingGradient>> {
+    let EffectSource::Path {
+        path, transform, ..
+    } = source
+    else {
+        return Ok(None);
+    };
+    let Some(fill) = dl.fading_fill(path) else {
+        return Ok(None);
+    };
+    let (shape, stops, paint) = match fill.gradient {
+        ResolvedPaint::LinearGradient { stops, transform } => {
+            (GradientShape::Linear, stops, transform)
+        }
+        ResolvedPaint::RadialGradient { stops, transform } => {
+            (GradientShape::Radial, stops, transform)
+        }
+        ResolvedPaint::AngularGradient { stops, transform } => {
+            (GradientShape::Angular, stops, transform)
+        }
+        ResolvedPaint::DiamondGradient { stops, transform } => {
+            (GradientShape::Diamond, stops, transform)
+        }
+        ResolvedPaint::Solid(_)
+        | ResolvedPaint::Constant(_)
+        | ResolvedPaint::Image { .. }
+        | ResolvedPaint::Pattern { .. } => {
+            let message = "a fill that is no gradient was noted as a fading one";
+            return Err(DesignError::Internal(message.to_owned()));
+        }
+    };
+    let stops = dl.stops(stops).iter();
+    let table = GradientTable::new(shape, stops.map(|stop| (stop.position, stop.color)));
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    Ok(Some(FadingGradient {
+        table,
+        shape,
+        node_to_canvas: to_canvas * transform2d_to_affine(transform),
+        node_size: fill.node_size,
+        paint: transform2d_to_affine(paint),
+        opacity: fill.opacity,
+        noise: NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?,
     }))
 }
 

@@ -1,7 +1,8 @@
 //! Shadows and blurs around the borders of the closed form, on both backends.
 
 use akort_design::ir::{
-    BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, NodeKind, NodeRecord,
+    BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, GradientStop, NodeKind, NodeRecord,
+    PaintKind, Transform2D,
 };
 use akort_design::raster::RenderBackend;
 use akort_design::raster::exact::noise::NoiseTile;
@@ -119,6 +120,40 @@ fn a_faded_blurred_rect_fades_the_pixels_below_it_on_both_backends() {
             let name = format!("a faded blurred rect over {background:?} at {scale}x");
             assert_parity(&name, &scene);
         }
+    }
+}
+
+/// Figma's cells `gradient-alpha` in `SH7-casters` and `fade-*` in `SH9-behind`.
+#[test]
+fn a_gradient_casts_no_shadow_where_it_shows_nothing_on_both_backends() {
+    if !require_gpu_or_skip("a_gradient_casts_no_shadow_where_it_shows_nothing") {
+        return;
+    }
+    let stop = |position, a| GradientStop {
+        position,
+        color: ColorRgba::new(0.0, 0.0, 1.0, a),
+        token_ref: None,
+    };
+    let mut rect = filled("rect", NodeKind::Rectangle, [20.0, 20.0, 60.0, 60.0], BLUE);
+    rect.fills[0].kind = PaintKind::GradientLinear {
+        stops: vec![stop(0.0, 1.0), stop(0.5, 0.0)],
+        transform: Transform2D::identity(),
+        interpolation: Default::default(),
+    };
+    rect.effects = vec![shadow(false, 8.0, 0.0)];
+    let mut scene = clipped_board([100.0, 100.0], rect);
+    scene.background = None;
+    for (rounding, scale) in [
+        (FigmaRounding::Export, 1.0),
+        (FigmaRounding::Plugin, 1.0),
+        (FigmaRounding::Export, 2.0),
+    ] {
+        (scene.rounding, scene.scale) = (rounding, scale);
+        let name = format!("the shadow of a fading gradient at {scale}x, {rounding:?}");
+        let (gpu, _) = assert_parity(&name, &scene);
+        let at = |x: f32| pixel_at(&gpu.image, (x * scale) as u32, (54.0 * scale) as u32)[3];
+        assert!(at(18.0) > 30, "{name}: {}", at(18.0));
+        assert_eq!(at(82.0), 0, "{name}");
     }
 }
 

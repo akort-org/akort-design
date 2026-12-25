@@ -44,6 +44,7 @@ pub enum NoiseError {
     MissingPhase { phase: u32 },
 }
 
+#[derive(Debug)]
 pub struct NoiseTile {
     offsets: Vec<f32>,
     units: Vec<u32>,

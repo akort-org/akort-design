@@ -372,6 +372,10 @@ impl<'l, 'b> Copier<'l, 'b> {
             .builder
             .push_rounded_path(path, self.list.rounded_rect(id))?;
         self.paths.insert(id.0, new);
+        if let Some(mut fill) = self.list.fading_fill(id).cloned() {
+            self.paint(&mut fill.gradient)?;
+            self.builder.set_fading_fill(new, fill)?;
+        }
         Ok(new)
     }
 

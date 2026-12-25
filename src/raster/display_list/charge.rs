@@ -272,8 +272,8 @@ pub(super) fn release_freed(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        DisplayList, DisplayListBuilder, GlyphRun, InlineImage, PackedGradientStop, PathFillRule,
-        PathId, PathVerb, Placement, RoundedOutline, StrokeSpec,
+        DisplayList, DisplayListBuilder, FadingFill, GlyphRun, InlineImage, PackedGradientStop,
+        PathFillRule, PathId, PathVerb, Placement, RoundedOutline, StrokeSpec,
     };
     use super::*;
     use crate::ir::{
@@ -341,13 +341,15 @@ mod tests {
         }
     }
 
+    type ByPath<T> = Vec<(PathId, T)>;
+
     fn arena_capacity_bytes(
         paths: &Vec<PathData>,
         stops: &Vec<PackedGradientStop>,
         booleans: &Vec<BooleanExpr>,
         commands: &Vec<PaintCmd>,
         glyph_runs: &Vec<GlyphRun>,
-        rounded_rects: &Vec<(PathId, RoundedOutline)>,
+        (rounded_rects, fading_fills): (&ByPath<RoundedOutline>, &ByPath<FadingFill>),
         diagnostics: &Vec<CapabilityDiagnostic>,
     ) -> usize {
         let path_heap: usize = paths
@@ -367,6 +369,7 @@ mod tests {
             + vec_bytes(commands)
             + vec_bytes(glyph_runs)
             + vec_bytes(rounded_rects)
+            + vec_bytes(fading_fills)
             + vec_bytes(diagnostics)
             + path_heap
             + diag_heap
@@ -381,7 +384,7 @@ mod tests {
             &dl.booleans,
             &dl.commands,
             &dl.glyph_runs,
-            &dl.rounded_rects,
+            (&dl.rounded_rects, &dl.fading_fills),
             &dl.diagnostics,
         )
     }
@@ -394,7 +397,7 @@ mod tests {
                 &b.booleans,
                 &b.commands,
                 &b.glyph_runs,
-                &b.rounded_rects,
+                (&b.rounded_rects, &b.fading_fills),
                 &b.diagnostics,
             );
         let reserved = b.reserved_bytes();

@@ -1,4 +1,4 @@
-//! Layer blurs of frames that show nothing but one child.
+//! Layer blurs, and the shadows of fills that fade.
 
 use super::*;
 
@@ -52,4 +52,39 @@ fn a_fill_that_blends_with_nothing_below_still_takes_the_closed_form() {
         assert!(forms(&list)[0].is_some());
         assert_eq!(gaussians(&list), 0);
     }
+}
+
+#[test]
+fn a_shadow_without_a_spread_knows_the_one_gradient_that_casts_it() {
+    let fading = |root: &NodeRecord| {
+        let list = record(vec![root.clone()]);
+        let EffectSource::Path { path, .. } = sources(&list)[0].0 else {
+            panic!("expected an outline");
+        };
+        let notes = list.diagnostics.iter();
+        let notes = notes.filter(|d| d.code == "ShadowContentApproximated");
+        (list.fading_fill(path).cloned(), notes.count())
+    };
+    let mut root = shadowed(NodeKind::Rectangle, &[]);
+    let mut fill = gradient(2);
+    if let PaintKind::GradientLinear { stops, .. } = &mut fill.kind {
+        stops[1].color.a = 0.0;
+    }
+    fill.opacity = 0.5;
+    root.fills = vec![fill.clone()];
+    root.effects = vec![drop_shadow(16.0, 0.0)];
+    let (found, notes) = fading(&root);
+    let found = found.unwrap();
+    assert!(matches!(
+        found.gradient,
+        ResolvedPaint::LinearGradient { .. }
+    ));
+    assert_eq!((found.node_size, found.opacity, notes), (SIZE, 0.5, 0));
+
+    // Without a blur the outline casts, and several fills are not known.
+    root.effects = vec![drop_shadow(0.0, 0.0)];
+    assert_eq!(fading(&root), (None, 0));
+    root.effects = vec![drop_shadow(16.0, 0.0)];
+    root.fills.push(fill);
+    assert_eq!(fading(&root), (None, 1));
 }

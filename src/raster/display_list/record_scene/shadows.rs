@@ -12,10 +12,12 @@ use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{
-    BooleanExpr, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+    BooleanExpr, EffectSource, FadingFill, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
 };
 use super::child_boxes::is_rect;
-use super::closed_form::{Content, ShadowShape, closed_form_rect, visible_strokes};
+use super::closed_form::{
+    Content, ShadowShape, ShadowSide, closed_form_rect, fades_without_spread, visible_strokes,
+};
 use super::cutouts::Cutout;
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
@@ -406,6 +408,9 @@ pub(super) fn settle_shadows(
             ctx.builder.set_shadow_source(command, new)?;
             continue;
         }
+        if shadow.side == ShadowSide::Drop && shadow.is_blurred() {
+            note_fading_fill(ctx, node, source, size, (effect, shadow.spread))?;
+        }
         let spread = painted_spread(node, shadow.spread);
         let new = spread_source(ctx, node, source, size, shadow.side.outset(spread))?;
         ctx.builder.set_shadow_source(command, new)?;
@@ -415,6 +420,46 @@ pub(super) fn settle_shadows(
         }
     }
     Ok(())
+}
+
+/// Lets a drop shadow without a spread fall only from where the gradient of the node shows; reports one for which that is not known.
+///
+/// Read from Figma's cells `gradient-alpha` in `SH7-casters` and `fade-*` in `SH9-behind`. Open, no golden: several such fills, and a fading fill with strokes or children around it.
+fn note_fading_fill(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    source: EffectSource,
+    node_size: [f32; 2],
+    (effect, spread): (usize, f32),
+) -> DesignResult<()> {
+    if !fades_without_spread(node, spread) {
+        return Ok(());
+    }
+    let mut fills = node.fills.iter().filter(|fill| is_visible_paint(fill));
+    if let (EffectSource::Path { path, .. }, Some(fill), None) =
+        (source, fills.next(), fills.next())
+    {
+        if ctx.builder.has_fading_fill(path) {
+            return Ok(());
+        }
+        // A gradient of one colour shows everywhere.
+        if let Some(found) = ctx.resolve_paint(fill, node.id.as_str())?
+            && found.paint.constant_color().is_none()
+        {
+            let fill = FadingFill {
+                gradient: found.paint,
+                node_size,
+                opacity: found.opacity,
+            };
+            ctx.builder.set_fading_fill(path, fill)?;
+        }
+        return Ok(());
+    }
+    let message = format!(
+        "effect {} (drop shadow) is cast by the whole outline of this layer, also where its gradients show nothing",
+        effect + 1
+    );
+    ctx.emit_diag("ShadowContentApproximated", node.id.as_str(), message)
 }
 
 /// Names what casts the drop shadows of a node with strokes that count: `silhouette` is what they and its fill cover.
@@ -452,6 +497,9 @@ pub(super) fn settle_stroked_shadows(
             ctx.emit_diag("ShadowSpreadApproximated", node.id.as_str(), message)?;
         }
         let source = grown.unwrap_or(silhouette);
+        if shadow.is_blurred() && matches!(caster, PaintedCaster::ShapeAndStrokes(_)) {
+            note_fading_fill(ctx, node, source, size, (effect, shadow.spread))?;
+        }
         // The outlines hold the spread already; next to one it only sizes regions.
         let spread = match source {
             EffectSource::SpreadPath { .. } => spread,

@@ -56,12 +56,37 @@ fn object<const N: usize>(fields: [(&str, KiwiValue); N]) -> KiwiValue {
     KiwiValue::Object(fields.map(|(name, value)| (name.to_owned(), value)).into())
 }
 
+const SIDE_WEIGHTS: [&str; 4] = [
+    "borderTopWeight",
+    "borderRightWeight",
+    "borderBottomWeight",
+    "borderLeftWeight",
+];
+
+/// The stored widths of the sides of `nc`, if they do not apply; the layer then has one width.
+fn resting_weights(nc: &KiwiValue) -> impl Iterator<Item = (&'static str, f32)> {
+    let applies = nc.field("borderStrokeWeightsIndependent");
+    let rests = applies.and_then(KiwiValue::as_bool) != Some(true);
+    let sides = SIDE_WEIGHTS.into_iter().filter(move |_| rests);
+    sides.filter_map(|side| Some((side, nc.field(side)?.as_f32()?)))
+}
+
+/// Whether the text loses widths that rest: Figma mostly repeats the width of the stroke there.
+pub(super) fn has_own_resting_weights(nc: &KiwiValue) -> bool {
+    let weight = nc.field("strokeWeight").and_then(KiwiValue::as_f32);
+    resting_weights(nc).any(|(_, side)| side != weight.unwrap_or(1.0))
+}
+
 pub(super) fn write(
     nc: &mut BTreeMap<String, KiwiValue>,
     node: &NodeRecord,
     raw: Option<&KiwiValue>,
     schema: &KiwiSchema,
 ) -> DesignResult<()> {
+    if let Some(raw) = raw.filter(|_| node.stroke_weights.is_none()) {
+        let resting = resting_weights(raw);
+        nc.extend(resting.map(|(side, weight)| (side.to_owned(), KiwiValue::Float(weight))));
+    }
     let own = node.stroke_look.as_deref();
     let widths = own.map_or(&[][..], |own| own.width_points.as_slice());
     let point = |point: &WidthPoint| {

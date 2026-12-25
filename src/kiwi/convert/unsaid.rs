@@ -7,6 +7,7 @@ use super::blob_table::rows_of;
 use super::component_props::parse_wire_guid_str;
 use super::guides;
 use super::instance_root::is_root_row;
+use super::stroke_looks::has_own_resting_weights;
 use super::utf::guid_from_kiwi;
 
 struct Kind {
@@ -54,6 +55,9 @@ const KINDS: [Kind; 4] = [
 const GUIDES: &str = "GuidesNotInText";
 const GUIDES_MESSAGE: &str = "the guides of a page, or those that an instance gives to a layer in it, cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone";
 
+const RESTING_WEIGHTS: &str = "RestingSideWeightsNotInText";
+const RESTING_WEIGHTS_MESSAGE: &str = "stroke widths of single sides that are stored and do not apply cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone, which looks the same";
+
 /// Whether a node with this value differs from one without the field.
 fn says_something(value: &KiwiValue) -> bool {
     match value {
@@ -87,6 +91,10 @@ pub(super) fn report(nc: &KiwiValue, guid: WireGuid, diagnostics: &mut ImportDia
     let is_inner = |row: &&KiwiValue| symbol.is_none_or(|symbol| !is_root_row(row, symbol));
     if is_page && has_guides(nc) || rows.iter().filter(is_inner).any(has_guides) {
         diagnostics.record(GUIDES, GUIDES_MESSAGE, Some(&guid.to_string()));
+    }
+    if has_own_resting_weights(nc) {
+        let node = guid.to_string();
+        diagnostics.record(RESTING_WEIGHTS, RESTING_WEIGHTS_MESSAGE, Some(&node));
     }
     for kind in &KINDS {
         let on_node = kind.fields.iter().any(|name| {

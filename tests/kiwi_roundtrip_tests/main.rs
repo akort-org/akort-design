@@ -26,6 +26,7 @@ mod proportions;
 mod regressions_a;
 mod regressions_b;
 mod render_memory;
+mod side_weights;
 mod streaming_zip;
 mod stroke_outlines;
 mod text_layout;

@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use super::{CanvasStep, LEAN_ONE, Lattice, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, TilePart};
+use super::{
+    CanvasStep, LEAN_ONE, Lattice, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, TilePart,
+};
 
 /// Parts of a cell that its two texels along an axis weigh together.
 pub const HALVES_ONE: u32 = LEAN_ONE;
@@ -15,7 +17,12 @@ pub struct PicturePart {
     pub texels: Range<i32>,
     /// What leads from a cell of the lattice to its place in the table.
     pub offset: i32,
+    /// Its cells in the table.
+    table: Range<i32>,
 }
+
+/// A cell that is neither in a box nor the first one beside it.
+const FAR: i32 = 1 << 16;
 
 /// Along one axis, for the canvas texels that show what is blurred.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +56,7 @@ impl PictureAxis {
                 tile: part.tile,
                 texels: held(cells.start)..held(cells.end),
                 offset: offset as i32,
+                table: (cells.start + offset) as i32..(cells.end + offset) as i32,
             });
             found.steps.extend(part.seen.clone().map(|texel| {
                 let (cell, share) = lattice.step(texel);
@@ -83,15 +91,56 @@ impl PictureAxis {
 
     /// The cells of the table that have their one sample between two edges on the canvas in `pass`.
     pub fn cells_between(&self, part: &PicturePart, pass: usize, edges: [f64; 2]) -> Range<i32> {
+        let [start, end] = self
+            .on_cells(part, pass, edges)
+            .map(|edge| (edge - 0.5).ceil() as i32 + part.offset);
+        start..end.max(start)
+    }
+
+    /// Edges on the canvas in cells of the lattice, on the grid of 1/256 cell on which vertices lie.
+    fn on_cells(&self, part: &PicturePart, pass: usize, edges: [f64; 2]) -> [f64; 2] {
         let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][self.axis];
         let [scale, shift] = self.lattice.placement(part.tile, sixteenths, 1);
-        // Vertices lie on this grid of a cell.
-        let parts = 256.0;
-        let [start, end] = edges.map(|edge| {
-            let snapped = ((edge * scale + shift) * parts).round_ties_even();
-            (snapped / parts - 0.5).ceil() as i32 + part.offset
-        });
-        start..end.max(start)
+        let parts = f64::from(SHARE_ONE);
+        edges.map(|edge| ((edge * scale + shift) * parts).round_ties_even() / parts)
+    }
+
+    /// Where each cell of the table lies in each pass to a box with these edges on the canvas.
+    ///
+    /// 0 stands for a cell in the box. The first one beside it reads the picture at the edge, so partly the neighbour in the box: that lies after it if the number is positive and before it if it is negative, and the number is 1 more than the share of the cell itself out of [`SHARE_ONE`]. All others are [`FAR`].
+    pub fn places(&self, edges: [f64; 2]) -> Vec<[i32; PASS_COUNT]> {
+        let mut places = vec![[FAR; PASS_COUNT]; self.cells as usize];
+        for part in &self.parts {
+            for pass in 0..PASS_COUNT {
+                let inside = self.cells_between(part, pass, edges);
+                if inside.is_empty() {
+                    continue;
+                }
+                let mut put = |cell: i32, place: i32| {
+                    if part.table.contains(&cell) {
+                        let passes: &mut [i32; PASS_COUNT] = &mut places[cell as usize];
+                        passes[pass] = place;
+                    }
+                };
+                let [low, high] = self
+                    .on_cells(part, pass, edges)
+                    .map(|edge| edge + f64::from(part.offset));
+                let own = |away: f64| ((1.0 - away) * f64::from(SHARE_ONE)).round() as i32 + 1;
+                let (before, after) = (inside.start - 1, inside.end);
+                put(before, own(low - f64::from(before) - 0.5));
+                put(after, -own(f64::from(after) + 0.5 - high));
+                for cell in inside.start.max(part.table.start)..inside.end.min(part.table.end) {
+                    put(cell, 0);
+                }
+            }
+        }
+        places
+    }
+
+    /// Whether one of the [`Self::places`] is that of a cell beside the box.
+    pub fn has_edge(places: &[[i32; PASS_COUNT]]) -> bool {
+        let mut places = places.iter().flatten();
+        places.any(|place| !matches!(*place, 0 | FAR))
     }
 
     /// Weights of the texels of a cell in `pass`, out of [`HALVES_ONE`].
@@ -155,6 +204,29 @@ mod tests {
             let same = halved.cells_between(&halved.parts[0], pass, [left, right]);
             assert_eq!(same, kept);
             assert!(axis.cells_between(part, pass, [right, left]).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_first_cell_beside_a_box_reads_its_edge() {
+        // Two canvas texels and a bit make a cell.
+        let axis = PictureAxis::new(Lattice::of_glass(8.0, true, false), 0, 0..512);
+        let edges = [101.0, 187.0];
+        let places = axis.places(edges);
+        let part = &axis.parts[0];
+        for (pass, offset) in SAMPLE_OFFSETS_SIXTEENTHS.iter().enumerate() {
+            let kept = axis.cells_between(part, pass, edges);
+            let [scale, shift] = axis.placement(part, pass);
+            let shift = shift + 0.5 - f64::from(offset[0]) / 16.0;
+            let sample = |cell: i32| (f64::from(cell - part.offset) + 0.5 - shift) / scale;
+            let place = |cell: i32| places[cell as usize][pass];
+            let own = |away: f64| 256.0 * (1.0 - away * scale) + 1.0;
+            let before = own(edges[0] - sample(kept.start - 1));
+            assert!((f64::from(place(kept.start - 1)) - before).abs() <= 1.0);
+            let after = own(sample(kept.end) - edges[1]);
+            assert!((f64::from(-place(kept.end)) - after).abs() <= 1.0);
+            assert!(kept.clone().all(|cell| place(cell) == 0));
+            assert_eq!([kept.start - 2, kept.end + 1].map(place), [FAR; 2]);
         }
     }
 }

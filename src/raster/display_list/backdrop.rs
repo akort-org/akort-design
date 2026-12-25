@@ -20,10 +20,21 @@ pub(in crate::raster) struct Backdrop {
     pub(in crate::raster) below: DisplayList,
     /// The content of the outermost frame around the glass that clips to round corners, a layer over the rest; its fill belongs to that.
     pub(in crate::raster) inside: Option<DisplayList>,
+    /// The same without the page and in one list, as the cells beside the box of the glass show it: only what lies in the box in part, but not cut by it.
+    pub(in crate::raster) beyond: DisplayList,
+}
+
+/// Where a command has to draw to count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::raster) enum Reach {
+    /// Around a glass.
+    Area,
+    /// Within its box; Figma leaves out what only touches that.
+    Box,
 }
 
 impl DisplayList {
-    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw there, and `splits` whether the content of a round clip is wanted apart.
+    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw there or in the box of the glass, and `splits` whether the content of a round clip is wanted apart.
     ///
     /// Layers that are still open count as plain ones, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
     pub(in crate::raster) fn backdrop(
@@ -33,7 +44,7 @@ impl DisplayList {
         page: ColorRgba,
         splits: bool,
         budget: &RequestMemoryBudget,
-        mut touches: impl FnMut(&Self, &PaintCmd) -> bool,
+        mut touches: impl FnMut(&Self, &PaintCmd, Reach) -> bool,
     ) -> DesignResult<Backdrop> {
         let builder = || DisplayListBuilder::new(self.crop_bounds, None, budget.clone());
         let mut below = builder()?;
@@ -50,19 +61,69 @@ impl DisplayList {
         if let Some(underlay) = self.underlay.as_deref() {
             let all = underlay.commands.len();
             Copier::new(underlay, &mut below)
-                .copy(0..all, all, &mut |cmd| touches(underlay, cmd))?;
+                .copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Area))?;
         }
         let split = self.commands.get(..end).filter(|_| splits);
         let split = split.and_then(|commands| self.outermost_round_clip(commands));
         let start = split.unwrap_or(end);
-        Copier::new(self, &mut below).copy(0..start, end, &mut |cmd| touches(self, cmd))?;
+        Copier::new(self, &mut below)
+            .copy(0..start, end, &mut |cmd| touches(self, cmd, Reach::Area))?;
         let mut inside = builder()?;
-        Copier::new(self, &mut inside).copy(start..end, end, &mut |cmd| touches(self, cmd))?;
+        Copier::new(self, &mut inside)
+            .copy(start..end, end, &mut |cmd| touches(self, cmd, Reach::Area))?;
         let inside = inside.finish();
+        let mut beyond = builder()?;
+        self.fill_endlessly(&mut beyond, end, area)?;
+        if let Some(underlay) = self.underlay.as_deref() {
+            let all = underlay.commands.len();
+            Copier::new(underlay, &mut beyond)
+                .copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Box))?;
+        }
+        let mut copier = Copier::new(self, &mut beyond);
+        copier.endless = Some(area);
+        copier.copy(0..end, end, &mut |cmd| touches(self, cmd, Reach::Box))?;
         Ok(Backdrop {
             below: below.finish(),
             inside: (!inside.commands.is_empty()).then_some(inside),
+            beyond: beyond.finish(),
         })
+    }
+
+    /// The solid fills of the exported node, if the glass is not that itself: they go on beside it.
+    fn fill_endlessly(
+        &self,
+        builder: &mut DisplayListBuilder,
+        end: usize,
+        area: [f32; 4],
+    ) -> DesignResult<()> {
+        let commands = self.commands.get(..end).unwrap_or_default();
+        let Some((PaintCmd::BeginSubtree { .. }, own)) = commands.split_first() else {
+            return Ok(());
+        };
+        let is_own = |cmd: &&PaintCmd| {
+            !matches!(
+                cmd,
+                PaintCmd::BeginSubtree { .. } | PaintCmd::PushClip { .. }
+            )
+        };
+        for cmd in own.iter().take_while(is_own) {
+            if let PaintCmd::FillPath {
+                paint: ResolvedPaint::Solid(_),
+                ..
+            } = cmd
+            {
+                let mut new = cmd.clone();
+                if let PaintCmd::FillPath {
+                    path, transform, ..
+                } = &mut new
+                {
+                    *path = builder.push_path(PathData::rect(area))?;
+                    *transform = Transform2D::identity();
+                }
+                builder.push_cmd(new)?;
+            }
+        }
+        Ok(())
     }
 
     /// The first clip to round corners that `commands` leave open.
@@ -101,6 +162,8 @@ struct Copier<'l, 'b> {
     builder: &'b mut DisplayListBuilder,
     paths: BTreeMap<u32, PathId>,
     booleans: BTreeMap<u32, BooleanId>,
+    /// What the fills of the frames whose clips are still open fill instead of their boxes.
+    endless: Option<[f32; 4]>,
 }
 
 impl<'l, 'b> Copier<'l, 'b> {
@@ -110,6 +173,7 @@ impl<'l, 'b> Copier<'l, 'b> {
             builder,
             paths: BTreeMap::new(),
             booleans: BTreeMap::new(),
+            endless: None,
         }
     }
 
@@ -180,7 +244,9 @@ impl<'l, 'b> Copier<'l, 'b> {
                 _ => {
                     if is_blurred || commands[at..next].iter().any(&mut *touches) {
                         for cmd in &commands[at..next] {
-                            match squared(list, commands, &open, cmd) {
+                            let square = squared(list, commands, &open, cmd);
+                            let square = square.map(|square| self.endless.unwrap_or(square));
+                            match square {
                                 Some(square) => self.push_square(cmd, square)?,
                                 None => self.push(cmd)?,
                             }
@@ -203,7 +269,16 @@ impl<'l, 'b> Copier<'l, 'b> {
     /// Copies a fill with `square` for its path.
     fn push_square(&mut self, cmd: &PaintCmd, square: [f32; 4]) -> DesignResult<()> {
         let mut new = cmd.clone();
-        if let PaintCmd::FillPath { path, paint, .. } = &mut new {
+        if let PaintCmd::FillPath {
+            path,
+            paint,
+            transform,
+            ..
+        } = &mut new
+        {
+            if self.endless.is_some() {
+                *transform = Transform2D::identity();
+            }
             *path = self.builder.push_path(PathData::rect(square))?;
             self.paint(paint)?;
         }

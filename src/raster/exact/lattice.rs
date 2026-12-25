@@ -97,6 +97,16 @@ impl Lattice {
         }
     }
 
+    /// Texels of the picture along each side of a cell.
+    pub fn per_cell(self) -> i64 {
+        self.per_cell
+    }
+
+    /// Side of a cell in canvas texels.
+    pub fn cell_texels(self) -> f64 {
+        TILE_TEXELS as f64 / self.inside as f64
+    }
+
     /// The same cells for a picture with one texel for each.
     pub fn straight(self) -> Self {
         Self {

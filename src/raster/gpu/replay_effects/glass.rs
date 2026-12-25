@@ -43,6 +43,8 @@ pub struct GlassPipelines {
     sample: wgpu::RenderPipeline,
     across: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
+    box_across: wgpu::RenderPipeline,
+    box_down: wgpu::RenderPipeline,
     show_layout: wgpu::BindGroupLayout,
     /// Inside the stencil.
     show: ClipPair<wgpu::RenderPipeline>,
@@ -61,6 +63,7 @@ impl GlassPipelines {
             storage_type(TAP_BYTES),
             texture_type(float, true),
             texture_type(float, false),
+            texture_type(float, true),
         ];
         let show_types = [
             uniform,
@@ -104,6 +107,8 @@ impl GlassPipelines {
             sample: cells("glass_sample_4x", "fs_sample"),
             across: cells("glass_across_4x", "fs_across"),
             down: cells("glass_down_4x", "fs_down"),
+            box_across: cells("glass_box_across_4x", "fs_box_across"),
+            box_down: cells("glass_box_down_4x", "fs_box_down"),
             blur_layout,
             show_layout,
             show,
@@ -174,16 +179,17 @@ pub fn apply_background_blur(
     let is_straight = spec.is_rect && !in_layer;
     let lattice = Lattice::of_glass(radius, is_straight, spec.is_in_round_clip);
     let ground = Lattice::of_glass(radius, is_straight, false);
-    let splits = ground != lattice;
-    if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, splits, below, (glass, whole))? {
-        let (axes, cells) = redrawn.blurred(session, [ground, lattice], seen)?;
+    let lattices = [ground, lattice];
+    if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, lattices, below, (glass, whole))?
+    {
+        let (axes, cells, has_holes) = redrawn.blurred(session, lattices, seen)?;
         let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
         return show(
             session,
             inside.samples(),
             seen,
             steps,
-            (&cells, true),
+            (&cells, has_holes),
             opacity,
         );
     }
@@ -367,6 +373,7 @@ fn blur_cells(
         weights: &weights,
         average: average.as_ref(),
         is_opaque: canvas.is_opaque,
+        beyond: None,
     }
     .run(
         session,
@@ -396,8 +403,39 @@ pub(super) fn blur_picture(
         weights: &weights,
         average: None,
         is_opaque,
+        beyond: None,
     }
     .run(session, lattice, cells, &[&glass.across, &glass.down])
+}
+
+/// Blurs the cells of a picture of which the box of a glass leaves whole ones: `places` says how the columns and the rows lie to it, and the first ones beside it hold what is in `beyond`, or nothing.
+pub(super) fn blur_boxed(
+    session: &mut GpuReplaySession<'_>,
+    lattice: Lattice,
+    cells: PooledTexture,
+    beyond: Option<&PooledTexture>,
+    places: &[Vec<[i32; PASS_COUNT]>; 2],
+) -> DesignResult<PooledTexture> {
+    let places = places.each_ref().map(Vec::as_slice);
+    let weights = upload_axes(session, places, RECORD_BYTES, |out, places| {
+        let mut places = places.iter();
+        places.try_for_each(|place| out.write_f32(*place as f32))
+    })?;
+    let glass = &session.pipes.glass;
+    CellPasses {
+        size: size_of_texture(&cells),
+        samples: None,
+        weights: &weights,
+        average: None,
+        is_opaque: false,
+        beyond,
+    }
+    .run(
+        session,
+        lattice,
+        cells,
+        &[&glass.box_across, &glass.box_down],
+    )
 }
 
 /// What the passes over the cells read beside their source.
@@ -408,6 +446,8 @@ struct CellPasses<'c> {
     weights: &'c UploadSlice,
     average: Option<&'c wgpu::TextureView>,
     is_opaque: bool,
+    /// What the cells beside the box of a glass hold.
+    beyond: Option<&'c PooledTexture>,
 }
 
 impl CellPasses<'_> {
@@ -442,6 +482,9 @@ impl CellPasses<'_> {
             Some(samples) => samples.binding(),
             None => pipes.dummies.dummy_storage.as_entire_binding(),
         };
+        let beyond = self
+            .beyond
+            .map_or_else(|| pipes.dummies.dummy_msaa_4x_rgba.clone(), view_of);
         for pipeline in pipelines {
             let is_sampling = std::ptr::eq(*pipeline, &pipes.glass.sample);
             let loads = if is_sampling {
@@ -452,8 +495,14 @@ impl CellPasses<'_> {
             session.charge(covers_cost(1, loads, size))?;
             let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
                 let has_average = u32::from(self.average.is_some());
+                let has_beyond = u32::from(self.beyond.is_some());
                 out.write_vec4_u32([size[0], size[1], pairs, has_average])?;
-                out.write_vec4_u32([u32::from(self.is_opaque), u32::from(is_export), 0, 0])
+                out.write_vec4_u32([
+                    u32::from(self.is_opaque),
+                    u32::from(is_export),
+                    has_beyond,
+                    0,
+                ])
             })?;
             let target = session.acquire_frame_color(size)?;
             let from = view_of(&source);
@@ -464,6 +513,7 @@ impl CellPasses<'_> {
                 tent.binding(),
                 View(&from),
                 View(average),
+                View(&beyond),
             ];
             let inputs = bind_group(session, &pipes.glass.blur_layout, &inputs);
             let clear = wgpu::Color::TRANSPARENT;

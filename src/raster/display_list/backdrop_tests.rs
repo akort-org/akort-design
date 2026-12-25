@@ -71,8 +71,10 @@ fn is_in_area(list: &DisplayList, cmd: &PaintCmd) -> bool {
 /// The commands of a backdrop behind the page, and the box of each fill.
 fn backdrop(list: &DisplayList, end: usize) -> Vec<(&'static str, Option<[f32; 4]>)> {
     let budget = RequestMemoryBudget::new(1024 * 1024);
-    let found = list.backdrop(end, AREA, PAGE, false, &budget, is_in_area);
-    let Backdrop { below, inside } = found.unwrap();
+    let found = list.backdrop(end, AREA, PAGE, false, &budget, |list, cmd, _| {
+        is_in_area(list, cmd)
+    });
+    let Backdrop { below, inside, .. } = found.unwrap();
     assert!(inside.is_none());
     let [page, commands @ ..] = below.commands.as_slice() else {
         panic!("nothing was copied");
@@ -201,7 +203,7 @@ fn the_fill_of_a_frame_whose_round_clip_is_open_gets_square_corners() {
     });
     let budget = RequestMemoryBudget::new(1024 * 1024);
     let first = |end| {
-        let found = list.backdrop(end, AREA, PAGE, false, &budget, |_, _| true);
+        let found = list.backdrop(end, AREA, PAGE, false, &budget, |_, _, _| true);
         let below = found.unwrap().below;
         corners(&below, &below.commands[1])
     };
@@ -229,8 +231,8 @@ fn only_the_content_of_the_outermost_round_clip_is_apart() {
     });
     let budget = RequestMemoryBudget::new(1024 * 1024);
     let split = |end, splits| {
-        let found = list.backdrop(end, AREA, PAGE, splits, &budget, |_, _| true);
-        let Backdrop { below, inside } = found.unwrap();
+        let found = list.backdrop(end, AREA, PAGE, splits, &budget, |_, _, _| true);
+        let Backdrop { below, inside, .. } = found.unwrap();
         let fills = |list: &DisplayList| {
             let fills = list.commands.iter().map(|cmd| corners(list, cmd));
             fills.collect::<Vec<_>>()
@@ -247,4 +249,32 @@ fn only_the_content_of_the_outermost_round_clip_is_apart() {
     assert_eq!(split(4, true), (below, None));
     assert_eq!(split(3, true).1, None);
     assert_eq!(split(8, false).1, None);
+}
+
+#[test]
+fn beyond_the_box_lies_all_that_reaches_into_it_without_the_page() {
+    let list = list(|b| {
+        let near = b.push_path(PathData::rect(NEAR)).unwrap();
+        let far = b.push_path(PathData::rect(FAR)).unwrap();
+        let round = push_round(b);
+        for cmd in [fill(round), clip(round), fill(near), fill(far), fill(near)] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let fills = |splits, reaches: fn(&DisplayList, &PaintCmd, Reach) -> bool| {
+        let found = list.backdrop(4, AREA, PAGE, splits, &budget, reaches);
+        let beyond = found.unwrap().beyond;
+        let fills = beyond.commands.iter().map(|cmd| corners(&beyond, cmd));
+        fills.collect::<Vec<_>>()
+    };
+    // The fill of a frame that clips goes on without end.
+    let (round, near) = ((false, AREA), (false, NEAR));
+    for splits in [false, true] {
+        assert_eq!(
+            fills(splits, |list, cmd, _| is_in_area(list, cmd)),
+            [round, near]
+        );
+        assert!(fills(splits, |_, _, reach| reach == Reach::Area).is_empty());
+    }
 }

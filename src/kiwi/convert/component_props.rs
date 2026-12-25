@@ -15,6 +15,7 @@ use super::blob_table::{GuidAllocator, push_budgeted_vec};
 pub(super) use super::component_props_merge::export_component_props_and_overrides;
 use super::import_pass::ImportPurpose;
 use super::node_import::NodeProjectionCtx;
+use super::older_text::RelatedProps;
 use super::paints::paint_from_kiwi;
 use super::stroke_looks;
 use super::text::lists::list_from_wire;
@@ -92,6 +93,8 @@ pub(super) struct PreservedPropDefs {
     pub(super) def_to_canonical: BTreeMap<String, String>,
     pub(super) owner_name_to_guid: OMap,
     pub(super) owner_name_to_parent_guid: OMap,
+    /// Filled for texts without a level only.
+    pub(super) related: RelatedProps,
 }
 
 pub(super) fn collect_prop_def_canonical_map(
@@ -139,6 +142,24 @@ pub(super) fn collect_prop_def_canonical_map(
                 reserve_additional(b, res, eb)?;
                 out.owner_name_to_parent_guid.insert((owner, nm.into()), pg);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Relates each property that `nc` defines to the one of the set that it stands for.
+pub(super) fn relate_props(
+    nc: &K,
+    related: &mut RelatedProps,
+    b: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let defs = arr(nc, "componentPropDefs").unwrap_or(&[]).iter();
+    for d in defs.filter(|d| live(d)) {
+        let id = |field| d.field(field).and_then(vguid).map(|id| id.to_string());
+        if let Some((own, parent)) = id("id").zip(id("parentPropDefId")) {
+            reserve_additional(b, res, STR_ENTRY + own.len() + parent.len())?;
+            related.relate(&own, &parent);
         }
     }
     Ok(())

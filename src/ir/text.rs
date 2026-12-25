@@ -187,7 +187,7 @@ pub struct DecorationLook {
 }
 
 impl DecorationLook {
-    fn is_default(&self) -> bool {
+    pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
 

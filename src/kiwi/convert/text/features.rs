@@ -61,6 +61,12 @@ const VARIANTS: [(&str, &str, &[Variant]); 5] = [
 
 type Features = BTreeMap<String, u32>;
 
+/// Whether a field of its own states the feature, beside the lists of tags.
+pub(in crate::kiwi::convert) fn is_variant_feature(tag: &str) -> bool {
+    let mut values = VARIANTS.iter().flat_map(|variant| variant.2);
+    FLAGS.iter().any(|flag| flag.0 == tag) || values.any(|value| value.1.contains(&tag))
+}
+
 /// The features that one field states, or `None` where it is absent. A default is stated as such.
 fn stated_by(nc: &KiwiValue, field: &str) -> Option<Features> {
     let value = nc.field(field)?;

@@ -17,7 +17,7 @@ use crate::ir::{
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
-    compile_fig_with_budget_and_limits, lost_thumbnails, missing_envelope,
+    compile_fig_with_budget_and_limits, lost_thumbnails, missing_envelope, moved_components,
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -879,6 +879,7 @@ impl DesignEngine {
             budget,
             limits,
         )?);
+        diagnostics.extend(moved_components(&doc, budget, limits)?);
         let texts = doc.nodes.values();
         diagnostics.extend(texts.filter_map(|node| stored_paint_conflict(&doc, node)));
         diagnostics.extend(assumed_ratios(&doc));

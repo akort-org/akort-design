@@ -3,23 +3,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BindingField, BindingKeyTarget, NodeId, NodeRecord, PreservedFigData,
-    SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration, Transform2D, VariableMode, VariableType,
-    VariableValue, WireGuid, binding_key, effective_binding, expand_shorthand_fields,
+    SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration, TextStyle, Transform2D, VariableMode,
+    VariableType, VariableValue, WireGuid, binding_key, effective_binding, expand_shorthand_fields,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
-use super::blob_table::{GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields};
+use super::blob_table::{
+    GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields, rows_of,
+};
 use super::compile_pass::{
     PendingNodeEmissions, splice_all_records_for_guid, splice_primary_with_companions,
 };
 use super::component_props::export_component_props_and_overrides;
-use super::paints::{effect_to_kiwi, paint_to_kiwi, text_color_paint};
+use super::older_text::{self, StoredStyle};
+use super::paints::{
+    effect_from_kiwi, effect_to_kiwi, paint_from_kiwi, paint_to_kiwi, text_color_paint,
+};
 use super::raw_match::{collection_matches_raw_nc, style_matches_raw_nc, variable_matches_raw_nc};
 use super::text::{
     FontFaces, emit_decoration, emit_font_axes, emit_ot_features, font_name_to_kiwi,
     letter_spacing_to_kiwi, line_height_to_kiwi, text_case_to_wire, text_decoration_to_wire,
+    text_style_from_nc,
 };
 use super::utf::{
     color_from_kiwi, color_to_kiwi, emit_plugin_and_shared_data, fractional_position,
@@ -27,7 +33,7 @@ use super::utf::{
 };
 use super::wire_images::WireImages;
 use super::wire_names::wire_name;
-use super::{documentation, guides, older_text};
+use super::{documentation, guides};
 
 pub(super) fn variable_field_to_ir(vf: &str) -> String {
     match vf {
@@ -690,7 +696,20 @@ pub(super) fn emit_internal_canvas_resources(
         let sg = ctx.style_name_to_guid[style_name];
         let raw_entry = decode_raw_primary(schema, preserved, wire_reader, sg, budget, limits)?;
         let raw = raw_entry.as_ref().map(|(raw, _)| raw);
-        let style = &*older_text::completed_style(style, raw, ctx.var_guid_to_token, text_level);
+        let read = |raw: &KiwiValue| {
+            let (names, images) = (ctx.var_guid_to_token, ctx.wire_to_sha256);
+            let paints = rows_of(Some(raw), "fillPaints").iter();
+            let effects = rows_of(Some(raw), "effects").iter();
+            StoredStyle {
+                text: text_style_from_nc(raw, &TextStyle::default(), schema, names, images),
+                paints: paints
+                    .map(|paint| paint_from_kiwi(paint, schema, names, images))
+                    .collect(),
+                effects: effects.map(|own| effect_from_kiwi(own, schema)).collect(),
+            }
+        };
+        let names = ctx.var_guid_to_token;
+        let style = &*older_text::completed_style(style, raw, read, names, text_level);
         let style_matches = raw_entry.as_ref().is_some_and(|(raw_style, _)| {
             style_matches_raw_nc(
                 style,

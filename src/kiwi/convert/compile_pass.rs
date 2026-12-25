@@ -802,6 +802,7 @@ fn compile_message(
         raw_grid_parent_col_guids: &grid_cols,
         raw_grid_parent_row_guids: &grid_rows,
         proj_ctx: &proj_ctx,
+        related_props: &preserved_prop_defs.related,
         resolve_var_guid: &resolve_var_guid,
     };
     let mut state = NodeExportState {

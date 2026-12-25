@@ -28,8 +28,8 @@ use super::import_media::{
 use super::import_resources::{ImportResources, ResourceCtx, ResourceSink};
 use super::internal_components::{HiddenAliases, SceneCandidates, ScenePlan, SceneWire};
 use super::layout::extract_grid_track_guids;
-use super::lost_thumbnails::thumbnail_names;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
+use super::older_import::thumbnail_names;
 use super::override_paths::OverridePathIndex;
 use super::paints::resolve_imported_image_hash;
 use super::render_facts;

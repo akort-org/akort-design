@@ -18,7 +18,7 @@ use super::AKORT_SEMANTIC_ID_KEY;
 use super::blob_table::{GuidAllocator, push_budgeted_vec};
 use super::compile_pass::{PendingNodeEmissions, WireCtx, splice_all_records_for_guid};
 use super::component_props::{
-    PreservedPropDefs, collect_prop_def_canonical_map, parse_wire_guid_str,
+    PreservedPropDefs, collect_prop_def_canonical_map, parse_wire_guid_str, relate_props,
     resolve_prop_def_canonical_chains,
 };
 use super::import_pass::ImportPurpose;
@@ -302,6 +302,9 @@ pub(super) fn collect_preserved_prop_defs(
             c.budget,
             &mut res,
         )?;
+        if p.text_level == 0 {
+            relate_props(&nc, &mut out.related, c.budget, &mut res)?;
+        }
         drop((nc, nc_res));
     }
     resolve_prop_def_canonical_chains(&mut out.def_to_canonical);

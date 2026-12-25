@@ -4,30 +4,30 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    END_RADIUS, EffectKind, EffectValue, EffectWord, InstanceOverride, LayerOverride, LineList,
-    NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData, VariableDef,
-    WireGuid, canonical_list,
+    END_RADIUS, Effect, EffectKind, EffectValue, EffectWord, InstanceOverride, LayerOverride,
+    LineList, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData,
+    TextStyle, VariableDef, WireGuid, canonical_list,
 };
 use crate::kiwi::schema_table::KiwiValue;
 
 use super::{documentation, guides};
 
+mod unlevelled;
+
+pub(super) use unlevelled::RelatedProps;
+
 /// `node` with what its text had no words for when it was written; `None` if that is nothing.
 ///
 /// `level` is that of the text, see `PreservedFigData::text_level`. Each new word of the language adds a level.
-pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> Option<NodeRecord> {
+pub(super) fn completed(
+    node: &NodeRecord,
+    stored: &NodeRecord,
+    level: u32,
+    props: &RelatedProps,
+) -> Option<NodeRecord> {
     let mut own = node.clone();
     if level < 1 {
-        if own.export_presets.is_empty() {
-            own.export_presets.clone_from(&stored.export_presets);
-        }
-        if let (Some(own), Some(stored)) = (&mut own.vector, &stored.vector)
-            && own.outline.is_empty()
-            && stored.vertex_styles.is_empty()
-            && stored.lacks_its_line()
-        {
-            own.outline.clone_from(&stored.outline);
-        }
+        unlevelled::complete(&mut own, stored, props);
     }
     for (own, stored) in paints(&mut own).zip(paints(&mut stored.clone())) {
         complete_paint(own, stored, level);
@@ -35,10 +35,8 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
     if level < 6 && own.stroke_look.is_none() {
         own.stroke_look.clone_from(&stored.stroke_look);
     }
-    for (own, stored) in own.effects.iter_mut().zip(&stored.effects) {
-        if level < 5 && says_less(&own.kind, &stored.kind) {
-            own.kind.clone_from(&stored.kind);
-        }
+    if level < 5 {
+        complete_effects(&mut own.effects, &stored.effects);
     }
     if level < 7
         && let (Some(own), Some(stored)) = (&mut own.text, &stored.text)
@@ -86,10 +84,18 @@ pub(super) fn completed_variable<'v>(
     }
 }
 
-/// `own` with the description and the guides that its text had no words for.
+/// What the record of a style says, as the import of today reads it.
+pub(super) struct StoredStyle {
+    pub(super) text: TextStyle,
+    pub(super) paints: Vec<Paint>,
+    pub(super) effects: Vec<Effect>,
+}
+
+/// `own` with what its text had no words for; `read` gives what the record says.
 pub(super) fn completed_style<'s>(
     own: &'s SharedStyle,
     raw: Option<&KiwiValue>,
+    read: impl FnOnce(&KiwiValue) -> StoredStyle,
     names: &BTreeMap<WireGuid, String>,
     level: u32,
 ) -> Cow<'s, SharedStyle> {
@@ -103,7 +109,25 @@ pub(super) fn completed_style<'s>(
     if own.guides.is_empty() {
         all.guides = guides::layout_guides(raw, names).unwrap_or_default();
     }
+    if level < 5 {
+        let stored = read(raw);
+        for (own, stored) in all.paints.iter_mut().zip(&stored.paints) {
+            complete_paint(own, stored, level);
+        }
+        complete_effects(&mut all.effects, &stored.effects);
+        if let Some(own) = all.text_style.as_mut().filter(|_| level < 1) {
+            unlevelled::complete_style(own, &stored.text);
+        }
+    }
     Cow::Owned(all)
+}
+
+fn complete_effects(own: &mut [Effect], stored: &[Effect]) {
+    for (own, stored) in own.iter_mut().zip(stored) {
+        if says_less(&own.kind, &stored.kind) {
+            own.kind.clone_from(&stored.kind);
+        }
+    }
 }
 
 /// Adds the list of each line and the links.
@@ -116,17 +140,25 @@ fn complete_text(own: &mut TextData, stored: &TextData) {
     if own.list == canonical_list(vec![first]) {
         own.list.clone_from(&stored.list);
     }
-    let same_runs = own.runs.len() == stored.runs.len();
-    let runs = own.runs.iter_mut().zip(&stored.runs);
-    let runs = runs
-        .filter(|(own, stored)| same_runs && (own.start, own.end) == (stored.start, stored.end));
-    let runs = runs.map(|(own, stored)| (&mut own.style, &stored.style));
-    let whole = std::iter::once((&mut own.default_style, &stored.default_style));
-    for (own, stored) in whole.chain(runs) {
+    for (own, stored) in matching_styles(own, stored) {
         if own.link.is_none() {
             own.link.clone_from(&stored.link);
         }
     }
+}
+
+/// The style of the whole text and those of the parts that both have.
+fn matching_styles<'t>(
+    own: &'t mut TextData,
+    stored: &'t TextData,
+) -> impl Iterator<Item = (&'t mut TextStyle, &'t TextStyle)> {
+    let same_runs = own.content == stored.content && own.runs.len() == stored.runs.len();
+    let runs = own.runs.iter_mut().zip(&stored.runs);
+    let runs = runs.filter(move |(own, stored)| {
+        same_runs && (own.start, own.end) == (stored.start, stored.end)
+    });
+    let runs = runs.map(|(own, stored)| (&mut own.style, &stored.style));
+    std::iter::once((&mut own.default_style, &stored.default_style)).chain(runs)
 }
 
 /// What a layer override of a text of this level says of `layer`; `None` if it could not say any of it.
@@ -144,17 +176,55 @@ fn older_layer(layer: &LayerOverride, level: u32) -> Option<LayerOverride> {
     (!older.is_empty()).then_some(older)
 }
 
+/// Adds what a text of this level had no words for to an override that it still has.
+fn complete_layer(own: &mut LayerOverride, stored: &LayerOverride, level: u32) {
+    own.proportions = own.proportions.or(stored.proportions);
+    own.clears_guides |= stored.clears_guides;
+    own.exports = own.exports.take().or_else(|| stored.exports.clone());
+    if level < 7 {
+        own.name = own.name.take().or_else(|| stored.name.clone());
+        own.locked = own.locked.or(stored.locked);
+        own.text_box = own.text_box.take().or_else(|| stored.text_box.clone());
+        own.link = own.link.take().or_else(|| stored.link.clone());
+    }
+}
+
+/// The overrides in the order of the record, if the text has all that it could say and nothing else.
+fn in_stored_order(
+    own: &[InstanceOverride],
+    stored: &[InstanceOverride],
+    level: u32,
+) -> Option<Vec<InstanceOverride>> {
+    let mut rest = own.iter();
+    let mut all = Vec::with_capacity(stored.len());
+    for item in stored {
+        let OverrideValue::Layer(layer) = &item.value else {
+            let own = rest.next().filter(|own| is_same_kind(own, item))?;
+            all.push(own.clone());
+            continue;
+        };
+        if older_layer(layer, level).is_none() {
+            all.push(item.clone());
+            continue;
+        }
+        let mut own = rest.next().filter(|own| is_same_kind(own, item))?.clone();
+        if let OverrideValue::Layer(own) = &mut own.value {
+            complete_layer(own, layer, level);
+        }
+        all.push(own);
+    }
+    rest.next().is_none().then_some(all)
+}
+
+fn is_same_kind(own: &InstanceOverride, stored: &InstanceOverride) -> bool {
+    own.target_path == stored.target_path
+        && std::mem::discriminant(&own.value) == std::mem::discriminant(&stored.value)
+}
+
 /// Adds what the text had no words for to the overrides of layers that it still has.
 fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverride], level: u32) {
-    let older = stored.iter().filter_map(|item| match &item.value {
-        OverrideValue::Layer(layer) => Some(InstanceOverride {
-            target_path: item.target_path.clone(),
-            value: OverrideValue::Layer(Box::new(older_layer(layer, level)?)),
-        }),
-        _ => Some(item.clone()),
-    });
-    if older.eq(own.iter().cloned()) {
-        *own = stored.to_vec();
+    if let Some(all) = in_stored_order(own, stored, level) {
+        *own = all;
         return;
     }
     for item in stored {
@@ -168,17 +238,7 @@ fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverrid
             _ => None,
         });
         match known {
-            Some(own) => {
-                own.proportions = own.proportions.or(layer.proportions);
-                own.clears_guides |= layer.clears_guides;
-                own.exports = own.exports.take().or_else(|| layer.exports.clone());
-                if level < 7 {
-                    own.name = own.name.take().or_else(|| layer.name.clone());
-                    own.locked = own.locked.or(layer.locked);
-                    own.text_box = own.text_box.take().or_else(|| layer.text_box.clone());
-                    own.link = own.link.take().or_else(|| layer.link.clone());
-                }
-            }
+            Some(own) => complete_layer(own, layer, level),
             None if older_layer(layer, level).is_none() => own.push(item.clone()),
             // The text could say this override, so it was taken away.
             None => {}
@@ -210,6 +270,9 @@ fn paints(node: &mut NodeRecord) -> impl Iterator<Item = &mut Paint> {
 
 /// A paint of the same place in the list, if it still is the same one.
 fn complete_paint(own: &mut Paint, stored: &Paint, level: u32) {
+    if level < 1 {
+        unlevelled::complete_image(own, stored);
+    }
     if level < 3
         && let (Some(own), Some(stored)) =
             (own.kind.interpolation_mut(), stored.kind.interpolation())

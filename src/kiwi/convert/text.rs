@@ -37,8 +37,8 @@ pub(super) mod text_box;
 
 use decoration::read_decoration;
 pub(super) use decoration::{emit_decoration, report_decoration_paints};
-pub(super) use features::emit_ot_features;
 use features::features_over;
+pub(super) use features::{emit_ot_features, is_variant_feature};
 pub(super) use font_axes::emit_font_axes;
 use font_axes::{FONT_VARIATIONS, read_font_axes};
 pub(crate) use font_names::font_style_name;

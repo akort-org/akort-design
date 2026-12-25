@@ -38,7 +38,7 @@ use super::layout::{
     emit_grid_child_align, extract_grid_track_guids, reconcile_grid_anchors_on_nc, stack_fields,
 };
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
-use super::older_text;
+use super::older_text::{self, RelatedProps};
 use super::paints::export_node_fills_strokes_effects;
 use super::pattern_sources;
 use super::proportions;
@@ -87,6 +87,7 @@ pub(super) struct NodeExportCtx<'a> {
     pub(super) raw_grid_parent_col_guids: &'a BTreeMap<WireGuid, Vec<WireGuid>>,
     pub(super) raw_grid_parent_row_guids: &'a BTreeMap<WireGuid, Vec<WireGuid>>,
     pub(super) proj_ctx: &'a NodeProjectionCtx<'a>,
+    pub(super) related_props: &'a RelatedProps,
     pub(super) resolve_var_guid: &'a dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
 }
 
@@ -581,7 +582,8 @@ fn export_one_node(
     let text_level = preserved.map_or(TEXT_LEVEL, |p| p.text_level);
     let older = match &raw_pair {
         Some((raw_nc, _)) if text_level < TEXT_LEVEL => {
-            older_text::completed(node, &project(raw_nc, s.blobs)?, text_level)
+            let stored = project(raw_nc, s.blobs)?;
+            older_text::completed(node, &stored, text_level, c.related_props)
         }
         _ => None,
     };

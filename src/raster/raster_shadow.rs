@@ -69,7 +69,7 @@ pub(super) struct RasterShadow {
     pub(super) reach: [f64; 4],
     /// Those in which it shows.
     pub(super) samples: SampleBox,
-    /// Premultiplied; tints the cells of an inner shadow, which are alphas.
+    /// Premultiplied; the ink of an inner shadow, whose cells hold the light that falls into the node.
     pub(super) color: [f32; 4],
 }
 
@@ -110,7 +110,7 @@ pub(super) fn raster_shadow(
             [0.0; 4]
         }
     };
-    // The light in the hole of an inner shadow is blurred alone and tinted at the end.
+    // The light in the hole of an inner shadow is blurred alone, and the ink shows where it is missing.
     let lattice = if caster.is_inner {
         LatticeShadow::new(silhouette, [0.0, 0.0, 0.0, 1.0], radius, rounding)
     } else if caster.is_layered {
@@ -121,7 +121,7 @@ pub(super) fn raster_shadow(
     if caster.is_inner {
         let mut own = Outlines::new(dl, at_rest);
         own.source(caster.source, false)?;
-        let (lattice, reach) = (lattice.around_hole(), grown(own.bounds, 1.0));
+        let reach = grown(own.bounds, 1.0);
         return Ok(Some(RasterShadow {
             lattice,
             reach,

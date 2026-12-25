@@ -6,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{blend, dithered, dithered_rest, store};
+use crate::raster::exact::{blend, dithered, is_shaded, store, under_light};
 use crate::raster::raster_shadow::{Caster, raster_shadow};
 
 use super::{
@@ -91,11 +91,17 @@ impl CpuTinySkiaBackend<'_> {
                         return below;
                     }
                     let color = tables.evaluate(column, row, pass, self.rounding);
-                    if color[3] <= 0.0 {
+                    // The cells of an inner shadow hold the light in the node.
+                    let shows = if is_inner {
+                        is_shaded(color[3])
+                    } else {
+                        color[3] > 0.0
+                    };
+                    if !shows {
                         return below;
                     }
                     let shown = if is_inner {
-                        dithered_rest(found.color, color[3], offset)
+                        under_light(found.color, color[3], offset)
                     } else {
                         dithered(color, offset)
                     };

@@ -55,14 +55,9 @@ pub fn under_light(ink: [f32; 4], light: f32, offset: f32) -> [f32; 4] {
     ink.map(|channel| channel * shown)
 }
 
-/// The same for a shadow from the lattice: `rest` is the part of the light that is missing.
-pub fn dithered_rest(ink: [f32; 4], rest: f32, offset: f32) -> [f32; 4] {
-    let shown = if rest >= FULL_ALPHA {
-        1.0
-    } else {
-        (rest - offset).abs()
-    };
-    ink.map(|channel| channel * shown)
+/// Whether an inner shadow shows under this much light.
+pub fn is_shaded(light: f32) -> bool {
+    light < FULL_ALPHA
 }
 
 /// S2: a stored premultiplied source over a premultiplied destination.

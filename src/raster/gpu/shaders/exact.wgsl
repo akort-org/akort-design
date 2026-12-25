@@ -38,11 +38,6 @@ fn under_light(ink: vec4<f32>, light: f32, noise: Noise) -> vec4<f32> {
     return unfused(ink * units(vec4<u32>(255u - stored)));
 }
 
-// `dithered_rest` in store.rs: the noise lies on the light whose `rest` is the shadow.
-fn dithered_rest(ink: vec4<f32>, rest: f32, noise: Noise) -> vec4<f32> {
-    return unfused(ink * select(unfused1(abs(rest - noise.offset)), 1.0, rest >= FULL_ALPHA));
-}
-
 // `f16(f32(sampled / 65535))` in 1/65536.
 fn half_float(sampled: vec4<u32>) -> vec4<u32> {
     let is_tie = sampled == vec4<u32>(65455u) | sampled == vec4<u32>(65519u);

@@ -11,7 +11,7 @@ struct LatticeUniform {
     blend_mode: u32,   // `pack.rs::blend_id`
     own_use: u32, // 0 without `own`, 1 to stay out of it, 2 to stay in it
     is_inner: u32,
-    color: vec4<f32>, // premultiplied; tints an inner shadow, whose cells are alphas
+    color: vec4<f32>, // premultiplied; the ink of an inner shadow, whose cells are its light
     shown: vec4<i32>, // `SampleBox` in raster/exact/resolve.rs
     is_export: u32,
 }
@@ -97,13 +97,15 @@ fn fs_lattice(
         discard;
     }
     let color = evaluate(texel, s);
-    if color.a <= 0.0 || is_cut(vec2<i32>(pos.xy), s) {
+    // The cells of an inner shadow hold the light in the node.
+    let shows = select(color.a > 0.0, color.a < FULL_ALPHA, u.is_inner != 0u);
+    if !shows || is_cut(vec2<i32>(pos.xy), s) {
         discard;
     }
     let noise = noise_at(noise_tile, texel);
     var source = dithered(color, noise);
     if u.is_inner != 0u {
-        source = dithered_rest(u.color, color.a, noise);
+        source = under_light(u.color, color.a, noise);
     }
     return blend_over_texel(u.blend_mode, source, textureLoad(backdrop, vec2<i32>(pos.xy), s));
 }

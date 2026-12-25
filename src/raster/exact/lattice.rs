@@ -366,8 +366,6 @@ pub struct LatticeShadow {
     rounding: FigmaRounding,
     lattice: Lattice,
     tent: Tent,
-    /// Whether the silhouette lets light in and the ink is what is left of it.
-    is_hole: bool,
 }
 
 /// The blurred cells of the tiles under a part of the canvas, and where each of its columns and rows reads them.
@@ -488,7 +486,6 @@ impl LatticeShadow {
             rounding,
             lattice,
             tent: lattice.tent(),
-            is_hole: false,
         }
     }
 
@@ -496,14 +493,6 @@ impl LatticeShadow {
     pub fn faded_by(self, fade: FadingGradient) -> Self {
         Self {
             fade: Some(fade),
-            ..self
-        }
-    }
-
-    /// The inner shadow of a node, whose `silhouette` is the hole that lets the light in.
-    pub fn around_hole(self) -> Self {
-        Self {
-            is_hole: true,
             ..self
         }
     }
@@ -607,15 +596,6 @@ impl LatticeShadow {
                     above[at] = tile;
                 }
                 upper = Some(y);
-            }
-        }
-        if self.is_hole {
-            let size = stride * height;
-            for (plane, ink) in inks.iter().enumerate() {
-                let ink = store(*ink as f32);
-                for cell in &mut tables.cells[plane * size..(plane + 1) * size] {
-                    *cell = cell.map(|light| ink.saturating_sub(light));
-                }
             }
         }
         tables

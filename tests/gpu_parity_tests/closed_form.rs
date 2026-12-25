@@ -123,30 +123,40 @@ fn a_faded_blurred_rect_fades_the_pixels_below_it_on_both_backends() {
     }
 }
 
-/// Figma's cell `in-ell` in `SHA-inner`, at its place on the page, as the noise counts.
+/// Figma's cells `in-ell` in `SHA-inner` and `ci-ell72x30-b6` in `N10-casters`, at their places on the page, as the noise counts.
 #[test]
-fn the_noise_of_an_inner_shadow_in_a_circle_lies_on_the_stored_light() {
-    if !require_gpu_or_skip("the_noise_of_an_inner_shadow_in_a_circle") {
+fn the_noise_of_an_inner_shadow_lies_on_the_stored_light() {
+    if !require_gpu_or_skip("the_noise_of_an_inner_shadow") {
         return;
     }
-    let white = [1.0; 4];
-    let mut circle = filled(
-        "circle",
-        NodeKind::Ellipse,
-        [912.0, 406.0, 96.0, 96.0],
-        white,
-    );
-    circle.effects = vec![effect(EffectKind::InnerShadow {
-        color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-        offset_x: 0.0,
-        offset_y: 0.0,
-        radius: 8.0,
-        spread: 0.0,
-    })];
-    let mut scene = clipped_board([1024.0, 512.0], circle);
-    (scene.rounding, scene.scale) = (FigmaRounding::Export, 1.0);
-    let (gpu, _) = assert_parity("an inner shadow in a circle", &scene);
-    assert_eq!(pixel_at(&gpu.image, 1004, 456), [211, 211, 211, 255]);
+    // The first has a closed form, the second is read from the lattice.
+    let (circle, ellipse) = ([912.0, 406.0, 96.0, 96.0], [796.0, 802.0, 72.0, 30.0]);
+    let read = [
+        (circle, 8.0, [0.0, 0.0], vec![([1004, 456], 211)]),
+        (
+            ellipse,
+            6.0,
+            [6.0, 4.0],
+            vec![([831, 803], 37), ([840, 804], 69), ([840, 805], 104)],
+        ),
+    ];
+    for (xywh, radius, [offset_x, offset_y], pixels) in read {
+        let mut node = filled("node", NodeKind::Ellipse, xywh, [1.0; 4]);
+        node.effects = vec![effect(EffectKind::InnerShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            offset_x,
+            offset_y,
+            radius,
+            spread: 0.0,
+        })];
+        let mut scene = clipped_board([1024.0, 840.0], node);
+        (scene.rounding, scene.scale) = (FigmaRounding::Export, 1.0);
+        let (gpu, _) = assert_parity("an inner shadow", &scene);
+        for ([x, y], level) in pixels {
+            let expected = [level, level, level, 255];
+            assert_eq!(pixel_at(&gpu.image, x, y), expected, "{x}, {y}");
+        }
+    }
 }
 
 /// Figma's cells `gradient-alpha` in `SH7-casters` and `fade-*` in `SH9-behind`.

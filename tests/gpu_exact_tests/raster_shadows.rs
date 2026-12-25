@@ -8,7 +8,7 @@ use akort_design::raster::exact::lattice::{LatticeShadow, Silhouette};
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
 use akort_design::raster::exact::{
-    SAMPLE_OFFSETS_SIXTEENTHS, dithered, dithered_rest, over, store, under_light,
+    SAMPLE_OFFSETS_SIXTEENTHS, dithered, is_shaded, over, store, under_light,
 };
 use akort_design::raster::gpu::ForcedSlices;
 
@@ -189,11 +189,6 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
     };
     let radius = f64::from(case.radius) * 2.0;
     let shadow = LatticeShadow::new(silhouette, color, radius, VIEW.rounding);
-    let shadow = if case.inner {
-        shadow.around_hole()
-    } else {
-        shadow
-    };
     let size = VIEW.size.map(|side| side as i32 * 2);
     let tables = shadow.tables(0..size[0], 0..size[1]);
     let noise = NoiseTile::get().unwrap();
@@ -224,12 +219,17 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
         } else {
             (is_own && !case.behind) || !reached(x, y, pass)
         };
-        if seen[3] <= 0.0 || is_cut {
+        let shows = if case.inner {
+            is_shaded(seen[3])
+        } else {
+            seen[3] > 0.0
+        };
+        if !shows || is_cut {
             return PAPER;
         }
         let offset = noise.at(x as u32, y as u32);
         let source = if case.inner {
-            dithered_rest([r * a, g * a, b * a, a], seen[3], offset)
+            under_light([r * a, g * a, b * a, a], seen[3], offset)
         } else {
             dithered(seen, offset)
         };

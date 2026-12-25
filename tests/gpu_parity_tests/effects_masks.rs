@@ -801,6 +801,9 @@ fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
         );
         pane.effects = vec![effect(EffectKind::BackgroundBlur { radius: 5.0 })];
         pane.opacity = if is_faded { 0.7 } else { 1.0 };
+        if name.contains("multiplied") {
+            pane.blend_mode = BlendMode::Multiply;
+        }
         let holder = clip_frame(
             "holder",
             [30.0, 20.0, 44.0, 32.0],

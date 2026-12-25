@@ -19,7 +19,7 @@ use crate::raster::{
 
 use super::record_boolean::{record_boolean_expr, record_boolean_operation};
 use super::record_ctx::RecordContext;
-use super::record_fills::{push_fills, record_path_fills};
+use super::record_fills::{is_plain, push_fills, record_path_fills};
 use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
 use super::record_silhouette::{SilhouetteUse, record_silhouette};
@@ -566,11 +566,17 @@ fn record_layers_and_content(
         };
         (open, PaintCmd::PopPassThroughLayer)
     } else {
+        // With a mode the blur is part of the layer, which blends with the canvas as it is. Open: no golden shows that under a layer blur.
+        let stays_below = is_plain(node.blend_mode) || layer_blur_radius.is_some();
         let open = PaintCmd::PushIsolatedLayer {
             opacity,
             blend_mode: node.blend_mode,
             layer_blur_radius,
-            bg_blurs: std::mem::take(&mut bg_blurs),
+            bg_blurs: if stays_below {
+                std::mem::take(&mut bg_blurs)
+            } else {
+                Vec::new()
+            },
             bounds_hint: None,
         };
         (open, PaintCmd::PopIsolatedLayer)

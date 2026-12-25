@@ -1,4 +1,4 @@
-use super::super::super::record_boolean::test_support::{node, record_root, solid};
+use super::super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
 use super::*;
 use crate::ir::{BlendMode, Effect, ResolvedView, Stroke, StrokeAlign};
 use crate::raster::display_list::DisplayList;
@@ -83,4 +83,21 @@ fn a_blur_shows_nowhere_if_nothing_is_painted() {
         let (list, blur) = record(nodes);
         assert!(list.path(blur.path).unwrap().is_empty());
     }
+}
+
+/// Read from the cells `bb-mode` of `BL3-glass` and `gm-*` of `N4-glass`.
+#[test]
+fn a_mode_blends_the_blur_and_what_lies_on_it_as_one_layer() {
+    let glass = |mode, opacity| {
+        let mut root = blurred(&[]);
+        root.fills = vec![solid(0.5)];
+        (root.blend_mode, root.opacity) = (mode, opacity);
+        command_tags(&record(vec![root]).0)
+    };
+    let one = ["begin", "iso", "bgblur", "fill", "uniso", "end"];
+    assert_eq!(glass(BlendMode::Multiply, 1.0), one);
+    assert_eq!(glass(BlendMode::Screen, 0.5), one);
+    // Such a layer fades over the blurred canvas.
+    let faded = ["begin", "iso", "fill", "uniso", "end"];
+    assert_eq!(glass(BlendMode::Normal, 0.5), faded);
 }

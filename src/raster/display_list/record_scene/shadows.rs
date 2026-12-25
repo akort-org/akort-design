@@ -4,7 +4,7 @@ use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D,
+    BlendMode, BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D,
 };
 use crate::raster::raster_shadow::{has_lattice, is_exact_radius};
 
@@ -598,6 +598,21 @@ pub(in crate::raster::display_list) fn record_drop_shadows(
 ) -> DesignResult<()> {
     let shadows = push_drop_shadows(ctx, node, source, &[])?;
     settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
+}
+
+/// Whether a filled frame that does not clip its children has several drop shadows, which Figma blends with each other before it lays them over the page.
+///
+/// Read from material3 57998:42914 and the dialogs of sds; sds 319:33026 has no children, and its shadows go to the page one by one like those of a plain shape.
+///
+/// Open, no golden: a frame without a fill or with a clip to round corners, which count as no such frame here, and one whose children cast nothing, which does.
+pub(super) fn blends_shadows(node: &NodeRecord) -> bool {
+    let mut blend_modes = node.effects.iter().filter_map(|effect| {
+        let is_shadow = matches!(effect.kind, EffectKind::DropShadow { .. });
+        (effect.visible && is_shadow).then_some(effect.blend_mode)
+    });
+    // Another mode needs the page.
+    let is_plain = |mode| matches!(mode, BlendMode::Normal | BlendMode::PassThrough);
+    blend_modes.clone().count() > 1 && blend_modes.all(is_plain)
 }
 
 /// Records the drop shadows for [`settle_shadows`].

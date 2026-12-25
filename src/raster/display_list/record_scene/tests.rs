@@ -509,3 +509,34 @@ fn a_glass_turned_by_half_is_as_upright_as_figma_stores_it() {
     }
     assert!(!straight(0.1) && !straight(45.0));
 }
+
+#[test]
+fn several_shadows_of_an_unclipped_frame_with_children_are_blended_first() {
+    let blends = |edit: &dyn Fn(&mut NodeRecord)| {
+        let mut card = node("card", NodeKind::Frame, BOX, &["a"]);
+        card.fills = vec![solid(0.25)];
+        card.effects = vec![drop_shadow(), drop_shadow()];
+        edit(&mut card);
+        let nodes = vec![card, filled("a", 0.5)];
+        let list = record_root(nodes, &ResolvedView::default(), "card");
+        let (mut is_open, mut inside, mut outside) = (false, 0, 0);
+        for cmd in &list.commands {
+            match cmd {
+                PaintCmd::PushIsolatedLayer { .. } => is_open = true,
+                PaintCmd::PopIsolatedLayer => is_open = false,
+                PaintCmd::DropShadow { .. } if is_open => inside += 1,
+                PaintCmd::DropShadow { .. } => outside += 1,
+                PaintCmd::FillPath { .. } => assert!(!is_open),
+                _ => {}
+            }
+        }
+        (inside, outside)
+    };
+    assert_eq!(blends(&|_| {}), (2, 0));
+    assert_eq!(blends(&|card| card.effects.truncate(1)), (0, 1));
+    assert_eq!(blends(&|card| card.effects[1].visible = false), (0, 1));
+    assert_eq!(blends(&|card| card.children.clear()), (0, 2));
+    assert_eq!(blends(&|card| card.clips_content = true), (0, 2));
+    let multiplied = |card: &mut NodeRecord| card.effects[0].blend_mode = BlendMode::Multiply;
+    assert_eq!(blends(&multiplied), (0, 2));
+}

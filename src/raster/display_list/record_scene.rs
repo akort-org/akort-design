@@ -52,9 +52,9 @@ use cutouts::{Cutout, child_cutouts};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
-    PaintedCaster, ShadowBody, empty_source, has_visible_effect, has_visible_fill, is_container,
-    is_unclipped_frame, mark_layered, painted_caster, push_drop_shadows, push_inner_shadows,
-    record_node_strokes, report_gaussian, settle_lone_shadows, settle_shadows,
+    PaintedCaster, ShadowBody, blends_shadows, empty_source, has_visible_effect, has_visible_fill,
+    is_container, is_unclipped_frame, mark_layered, painted_caster, push_drop_shadows,
+    push_inner_shadows, record_node_strokes, report_gaussian, settle_lone_shadows, settle_shadows,
     settle_stroked_shadows, shadow_body, shadow_source, stroked_cutout,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
@@ -682,7 +682,15 @@ fn record_node_content(
         });
         let mut cutouts = child_cutouts(ctx, occ, frame, body, &mut shape)?;
         cutouts.extend(own);
+        let blends =
+            body == ShadowBody::ShapeAndContent && blends_shadows(node) && shows_children(ctx, occ);
+        if blends {
+            ctx.builder.push_cmd(plain_layer())?;
+        }
         shadows = push_drop_shadows(ctx, node, source, &cutouts)?;
+        if blends {
+            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+        }
     }
     let drop_shadows = shadows.len();
 

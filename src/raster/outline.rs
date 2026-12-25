@@ -9,6 +9,7 @@ use crate::raster::display_list::{PathData, PathVerb, RoundedOutline};
 use crate::raster::exact::curve::{Segment, double_points, part_of};
 
 pub use self::canvas_transform::CanvasTransform;
+#[cfg(feature = "gpu")]
 pub(in crate::raster) use self::canvas_transform::to_frame;
 
 mod canvas_transform;
@@ -28,11 +29,13 @@ impl<'p> Outline<'p> {
     }
 
     /// The path alone, whose corners are the cubics of a stroke.
+    #[cfg(feature = "gpu")]
     pub fn cubic(self) -> &'p PathData {
         self.path
     }
 
     /// Upper bound on the edges of the fan, closing edges included.
+    #[cfg(feature = "gpu")]
     pub(in crate::raster) fn edges(&self) -> u64 {
         // A rounded rect has as many corners and sides as its path or more.
         let drawn = self.path.verbs.iter().filter(|verb| draws(**verb)).count();
@@ -40,10 +43,12 @@ impl<'p> Outline<'p> {
     }
 
     /// Upper bound on the edges of all control polygons.
+    #[cfg(feature = "gpu")]
     pub(in crate::raster) fn control_edges(&self) -> usize {
         self.path.points.len() + 3 * self.cuts() + self.contours()
     }
 
+    #[cfg(feature = "gpu")]
     pub(in crate::raster) fn curves(&self) -> usize {
         let is_curve = |verb: &&PathVerb| matches!(verb, PathVerb::QuadTo | PathVerb::CubicTo);
         let curves = self.path.verbs.iter().filter(is_curve).count() + self.cuts();
@@ -51,6 +56,7 @@ impl<'p> Outline<'p> {
     }
 
     /// Where [`Self::walk`] cuts cubics that meet themselves.
+    #[cfg(feature = "gpu")]
     fn cuts(&self) -> usize {
         let mut last = Point::ZERO;
         let mut cuts = 0;
@@ -64,6 +70,7 @@ impl<'p> Outline<'p> {
     }
 
     /// Upper bound on the contours that get a fan.
+    #[cfg(feature = "gpu")]
     pub(in crate::raster) fn contours(&self) -> usize {
         let (mut contours, mut starts) = (0, true);
         for verb in &self.path.verbs {

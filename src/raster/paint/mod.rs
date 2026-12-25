@@ -1,21 +1,21 @@
 mod blur;
 mod caps;
 mod dashes;
+mod fill;
 mod filters;
 mod gradients;
-mod grid;
-mod row_crop;
 mod strokes;
 pub(crate) mod undrawn;
 
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, Color, ColorU8, FillRule, Mask, Path, PathSegment, Pixmap, Point,
-    PremultipliedColorU8, Stroke as SkiaStroke, StrokeDash, Transform,
+    BlendMode as SkiaBlendMode, Color, ColorU8, Path, PathSegment, Pixmap, Point,
+    PremultipliedColorU8, Stroke as SkiaStroke, StrokeDash,
 };
 
 pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
 pub(crate) use caps::{CapShape, line_between_heads, line_ends, push_cap, trim_ends};
 pub(crate) use dashes::{dashes_of, fit_and_stroke_budgeted};
+pub(crate) use fill::FillTarget;
 pub(crate) use filters::composite_layer;
 pub(crate) use filters::{FilterKey, filter_texels};
 pub use filters::{composite_custom_blend, dilate_or_erode_alpha};
@@ -24,13 +24,11 @@ pub(crate) use gradients::{GradientSource, PaintImage, paint_fill};
 #[cfg(feature = "gpu")]
 pub(crate) use gradients::{has_no_gradient_space, unplaced_gradient_diagnostic};
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
-pub(crate) use grid::{fill_mask, placed};
-pub(crate) use row_crop::crop_to_rows;
 pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba};
-use crate::raster::display_list::Placement;
+use crate::raster::display_list::ResolvedPaint;
 use crate::raster::exact::store;
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
@@ -77,11 +75,27 @@ pub fn color_to_skia(color: ColorRgba, opacity: f32) -> Color {
     Color::from_rgba(r, g, b, a).unwrap_or(Color::TRANSPARENT)
 }
 
-/// The premultiplied bytes that both backends start from: S1 of each channel.
-pub(crate) fn background_bytes(background: Option<ColorRgba>) -> [u8; 4] {
-    let color = background.map_or(Color::TRANSPARENT, |bg| color_to_skia(bg, 1.0));
-    let c = color.premultiply();
+/// S1 of a straight colour under an opacity, as premultiplied bytes.
+pub(crate) fn straight_bytes(color: ColorRgba, opacity: f32) -> [u8; 4] {
+    let c = color_to_skia(color, opacity).premultiply();
     [c.red(), c.green(), c.blue(), c.alpha()].map(store)
+}
+
+/// What a paint of one colour stores everywhere; `None` for the others.
+pub(crate) fn solid_bytes(paint: &ResolvedPaint, opacity: f32) -> Option<[u8; 4]> {
+    match *paint {
+        ResolvedPaint::Solid(color) => Some(straight_bytes(color, opacity)),
+        // Premultiplied already, and a detour by the straight colour would round it.
+        ResolvedPaint::Constant(color) => {
+            Some(color.map(|channel| store(channel.clamp(0.0, 1.0) * opacity)))
+        }
+        _ => None,
+    }
+}
+
+/// The premultiplied bytes that both backends start from.
+pub(crate) fn background_bytes(background: Option<ColorRgba>) -> [u8; 4] {
+    background.map_or([0; 4], |color| straight_bytes(color, 1.0))
 }
 
 pub(crate) fn fill_background(target: &mut Pixmap, background: Option<ColorRgba>) {
@@ -95,22 +109,6 @@ pub fn color_to_premul_u8(color: ColorRgba, opacity: f32) -> PremultipliedColorU
     let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
     let a = ((color.a * opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
     ColorU8::from_rgba(r, g, b, a).premultiply()
-}
-
-pub(crate) struct FillTarget<'a> {
-    pub(crate) pixmap: &'a mut Pixmap,
-    pub(crate) path: &'a Path,
-    pub(crate) fill_rule: FillRule,
-    pub(crate) transform: Transform,
-    pub(crate) placement: Placement,
-    pub(crate) node_w: f32,
-    pub(crate) node_h: f32,
-    pub(crate) clip_mask: Option<&'a Mask>,
-    /// The only target rows that must be exact; `None` means every row.
-    pub(crate) rows: Option<(u32, u32)>,
-    /// Required by gradients alone.
-    pub(crate) gradient: Option<GradientSource<'a>>,
-    pub(crate) budget: &'a RequestMemoryBudget,
 }
 
 const MAX_STROKE_DASH_REPEATS: f64 = 1_000_000.0;

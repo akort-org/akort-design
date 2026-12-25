@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use tiny_skia::{FillRule, Mask, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
+use tiny_skia::{Mask, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, StrokeAlign, Transform2D};
+use crate::raster::coverage::Shape;
 use crate::raster::display_list::{
-    BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, Placement,
+    BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathFillRule,
     ResolvedPaint, StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec,
     expand_stroke_path_for_scale, straight_color,
 };
@@ -19,9 +20,9 @@ use crate::raster::paint::{
 use crate::raster::push_diagnostic_dedup_into;
 
 use super::compositing::SurfaceStack;
-use super::effects::{CanvasFrame, ShadowSource, ShadowSpec, TentEffect};
+use super::effects::{ShadowSource, ShadowSpec, TentEffect};
 use super::images::PaintGeometry;
-use super::row_cull::{fill_mask_rows, index_after_group};
+use super::row_cull::index_after_group;
 use super::{CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 
 #[path = "replay_helpers.rs"]
@@ -29,9 +30,9 @@ mod replay_helpers;
 
 use replay_helpers::{
     is_outside_band, is_tiny_skia_hairline, max_boolean_stroke_weight, resolve_bg_blur,
-    spread_path_data, subtree_end, with_tent_reach,
+    subtree_end, with_tent_reach,
 };
-pub(super) use replay_helpers::{malformed, path_data};
+pub(super) use replay_helpers::{malformed, path_data, shape};
 
 const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
@@ -57,10 +58,7 @@ impl CpuTinySkiaBackend<'_> {
         target: &mut Pixmap,
         params: CpuReplayParams,
     ) -> DesignResult<()> {
-        let root_view = ReplayView {
-            viewport_ts: params.viewport_ts,
-            roi_offset: (0.0, 0.0),
-        };
+        let root_view = ReplayView::new(params.viewport_ts, (0.0, 0.0), dl.crop_bounds);
         self.replay_onto(dl, target, root_view, params)
     }
 
@@ -78,6 +76,7 @@ impl CpuTinySkiaBackend<'_> {
         let params = CpuReplayParams {
             viewport_ts: view.viewport_ts,
             eff_scale: self.eff_scale,
+            passes: self.passes,
             band_cull_active: false,
             band_cull_pad_px: 0.0,
         };
@@ -153,7 +152,7 @@ impl CpuTinySkiaBackend<'_> {
                         opacity: *opacity,
                     };
                     let cache_key = (idx, params.band_cull_active);
-                    let base = (base, fill_rule.to_skia());
+                    let base = (base, *fill_rule);
                     self.replay_stroke(dl, &mut surfaces, cache_key, base, stroke, cmd_paint)?;
                 }
                 PaintCmd::PushClip {
@@ -162,14 +161,8 @@ impl CpuTinySkiaBackend<'_> {
                     transform,
                     inverted,
                 } => {
-                    let data = path_data(dl, *path)?;
-                    self.push_clip(
-                        &mut surfaces,
-                        (data.to_tiny_skia_path().as_ref(), data.placement),
-                        fill_rule.to_skia(),
-                        view.canvas_ts(*transform),
-                        *inverted,
-                    )?;
+                    let clip = shape(dl, view, *path, *fill_rule, *transform)?;
+                    self.push_clip(&mut surfaces, clip, *inverted)?;
                 }
                 PaintCmd::PopClip => surfaces.pop_clip()?,
                 PaintCmd::PushIsolatedLayer {
@@ -216,13 +209,10 @@ impl CpuTinySkiaBackend<'_> {
                 PaintCmd::PopPassThroughLayer => self.pop_pass_through_layer(&mut surfaces)?,
                 PaintCmd::PushMaskGroup { kind, vector_mask } => {
                     let vector = match vector_mask {
-                        Some((path, rule, ts)) => path_data(dl, *path)?
-                            .to_tiny_skia_path()
-                            .map(|p| (p, rule.to_skia(), view.canvas_ts(*ts))),
+                        Some((path, rule, ts)) => Some(shape(dl, view, *path, *rule, *ts)?),
                         None => None,
                     };
-                    let vector_ref = vector.as_ref().map(|(p, rule, ts)| (p, *rule, *ts));
-                    self.push_mask_group(&mut surfaces, *kind, vector_ref)?;
+                    self.push_mask_group(&mut surfaces, *kind, vector)?;
                 }
                 PaintCmd::BeginMaskContent => self.begin_mask_content(&mut surfaces)?,
                 PaintCmd::PopMaskGroup => self.pop_mask_group(&mut surfaces)?,
@@ -333,7 +323,7 @@ impl CpuTinySkiaBackend<'_> {
                         target,
                         clip,
                         image,
-                        ts,
+                        (view.place(*transform), ts),
                         *node_size,
                         *blend_mode,
                         *opacity,
@@ -369,18 +359,12 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Err(malformed(idx, "expected a fill"));
         };
-        let data = path_data(dl, *path)?;
-        let Some(path) = data.to_tiny_skia_path() else {
-            return Ok(());
-        };
         let geom = PaintGeometry {
-            path: &path,
-            fill_rule: fill_rule.to_skia(),
+            shape: shape(dl, view, *path, *fill_rule, *transform)?,
+            is_sharp_rect: dl.is_sharp_rect(*path),
             transform: view.canvas_ts(*transform),
-            placement: data.placement,
             node_size: *node_size,
             rows: self.surface_rows(view, target.height()),
-            origin: CanvasFrame::new(view, dl.crop_bounds).texel(),
         };
         self.dispatch_paint_fill(dl, target, clip, geom, paint, *blend_mode, *opacity)
     }
@@ -390,7 +374,7 @@ impl CpuTinySkiaBackend<'_> {
         dl: &DisplayList,
         surfaces: &mut SurfaceStack<'_>,
         (idx, retain): (usize, bool),
-        (base, base_rule): (&PathData, FillRule),
+        (base, base_rule): (&PathData, PathFillRule),
         stroke: &StrokeSpec,
         cmd: CmdPaint<'_>,
     ) -> DesignResult<()> {
@@ -414,22 +398,24 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Ok(());
         };
-        let b = expanded.stroke_path.bounds();
-        let ink = [b.left(), b.top(), b.right(), b.bottom()];
+        let ink = expanded.stroke_path.bounds;
         if expanded.arrow_caps_path.is_none()
             && !matches!(cmd.paint, ResolvedPaint::Image { .. })
             && self.draws_no_visible_row(surfaces.view(), ink, ts, 0.0)
         {
             return Ok(());
         }
+        let place = surfaces.view().place(cmd.transform);
         let geom = PaintGeometry {
-            path: &expanded.stroke_path,
-            fill_rule: expanded.fill_rule,
+            shape: Shape {
+                outline: (&expanded.stroke_path).into(),
+                fill_rule: expanded.fill_rule,
+                place,
+            },
+            is_sharp_rect: false,
             transform: ts,
-            placement: base.placement,
             node_size: cmd.node_size,
             rows: self.surface_rows(surfaces.view(), surfaces.size().1),
-            origin: CanvasFrame::new(surfaces.view(), dl.crop_bounds).texel(),
         };
         match expanded.align_clip {
             StrokeAlignClip::None => {
@@ -445,19 +431,14 @@ impl CpuTinySkiaBackend<'_> {
                 )?;
             }
             StrokeAlignClip::Inside | StrokeAlignClip::Outside => {
-                let Some(base_path) = base.to_tiny_skia_path() else {
-                    return Ok(());
-                };
                 let (cw, ch) = surfaces.size();
                 let (mut align_mask, _res) = self.alloc_mask_evicting(cw, ch)?;
-                fill_mask_rows(
-                    &mut align_mask,
-                    &base_path,
-                    base_rule,
-                    ts,
-                    base.placement,
-                    geom.rows,
-                );
+                let base = Shape {
+                    outline: base.into(),
+                    fill_rule: base_rule,
+                    place,
+                };
+                base.fill_mask(&mut align_mask, self.passes, geom.rows)?;
                 if expanded.align_clip == StrokeAlignClip::Outside {
                     align_mask.invert();
                 }
@@ -478,8 +459,11 @@ impl CpuTinySkiaBackend<'_> {
         }
         if let Some(arrow_path) = expanded.arrow_caps_path.as_ref() {
             let arrow_geom = PaintGeometry {
-                path: arrow_path,
-                fill_rule: FillRule::Winding,
+                shape: Shape {
+                    outline: arrow_path.into(),
+                    fill_rule: PathFillRule::NonZero,
+                    place,
+                },
                 ..geom
             };
             let (target, clip) = surfaces.target_and_clip();
@@ -561,15 +545,14 @@ impl CpuTinySkiaBackend<'_> {
         })?;
         let bytes = expanded.as_ref().map_or(0, ExpandedStroke::estimated_bytes);
         let res = self.try_reserve_evicting(bytes)?;
-        let entry = expanded.and_then(|exp| {
-            let arrow_caps_path = exp.arrow_caps_path.as_ref();
-            Some(Arc::new(CachedStroke {
-                stroke_path: exp.stroke_path.to_tiny_skia_path()?,
-                fill_rule: exp.fill_rule.to_skia(),
+        let entry = expanded.map(|exp| {
+            Arc::new(CachedStroke {
+                stroke_path: exp.stroke_path,
+                fill_rule: exp.fill_rule,
                 align_clip: exp.align_clip,
-                arrow_caps_path: arrow_caps_path.and_then(PathData::to_tiny_skia_path),
+                arrow_caps_path: exp.arrow_caps_path,
                 _res: res,
-            }))
+            })
         });
         if retain && bytes <= STROKE_CACHE_CAP_BYTES {
             if self.stroke_cache_bytes.saturating_add(bytes) > STROKE_CACHE_CAP_BYTES {
@@ -620,22 +603,23 @@ impl CpuTinySkiaBackend<'_> {
                 return self.apply_shadow(surfaces, [src; 2], spec, kind);
             }
         };
-        let Some(own) = path_data(dl, path)?.to_tiny_skia_path() else {
+        let own = shape(dl, view, path, fill_rule, transform)?;
+        if own.outline.is_empty() {
             return Ok(());
-        };
-        let spread_path = match spread_path {
-            Some(id) => Some(spread_path_data(dl, id)?),
-            None => None,
+        }
+        let cast = match spread_path {
+            Some(id) if path_data(dl, id)?.is_empty() => {
+                let message = format!("spread path {} is empty", id.0);
+                return Err(DesignError::Internal(message));
+            }
+            Some(id) => shape(dl, view, id, fill_rule, transform)?,
+            None => own,
         };
         let spec = ShadowSpec {
             spread: source.kernel_spread(spec.spread),
             ..spec
         };
-        let sources = [spread_path.as_ref().unwrap_or(&own), &own].map(|path| ShadowSource::Path {
-            path,
-            fill_rule: fill_rule.to_skia(),
-            transform: view.canvas_ts(transform),
-        });
+        let sources = [cast, own].map(ShadowSource::Path);
         if let EffectSource::RoundRect {
             rect,
             radius,
@@ -649,7 +633,7 @@ impl CpuTinySkiaBackend<'_> {
                 transform,
                 is_circle,
             };
-            if self.replay_tent_shadow(dl, surfaces, caster, sources[1], spec, kind)? {
+            if self.replay_tent_shadow(surfaces, caster, sources[1], spec, kind)? {
                 return Ok(());
             }
         }
@@ -682,7 +666,6 @@ impl CpuTinySkiaBackend<'_> {
     /// False if the shadow has no closed form after all and must be drawn from its path.
     fn replay_tent_shadow(
         &mut self,
-        dl: &DisplayList,
         surfaces: &mut SurfaceStack<'_>,
         caster: RoundRectCaster,
         own: ShadowSource<'_>,
@@ -690,7 +673,7 @@ impl CpuTinySkiaBackend<'_> {
         kind: ShadowKind,
     ) -> DesignResult<bool> {
         let view = surfaces.view();
-        let frame = CanvasFrame::new(view, dl.crop_bounds);
+        let frame = view.frame;
         let (tent_kind, own) = match kind {
             ShadowKind::Drop { show_behind_node } => {
                 (TentKind::Drop, (!show_behind_node).then_some(own))
@@ -755,14 +738,17 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Ok(());
         };
+        let rect_path = PathData::from_tiny_skia_path(&rect_path);
         let geom = PaintGeometry {
-            path: &rect_path,
-            fill_rule: FillRule::Winding,
+            shape: Shape {
+                outline: (&rect_path).into(),
+                fill_rule: PathFillRule::NonZero,
+                place: view.place(cmd.transform),
+            },
+            is_sharp_rect: false,
             transform: ts,
-            placement: Placement::Grid,
             node_size: cmd.node_size,
             rows: self.surface_rows(view, ch),
-            origin: CanvasFrame::new(view, dl.crop_bounds).texel(),
         };
         let owned_mask = match stroke {
             Some((weight, align)) => {

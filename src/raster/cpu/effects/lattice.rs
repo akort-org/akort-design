@@ -6,13 +6,12 @@ use crate::error::{DesignError, DesignResult};
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{PASS_COUNT, dithered, dithered_rest, store};
+use crate::raster::exact::{blend, dithered, dithered_rest, store};
 use crate::raster::raster_shadow::{Caster, raster_shadow};
 
-use super::tent::blend_samples;
 use super::{
-    CanvasFrame, CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec,
-    fractional_effect_offset, matching_clip,
+    CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec, fractional_effect_offset,
+    matching_clip,
 };
 
 impl CpuTinySkiaBackend<'_> {
@@ -38,7 +37,7 @@ impl CpuTinySkiaBackend<'_> {
             is_layered: spec.is_layered,
         };
         let (width, height) = (target.width(), target.height());
-        let frame = CanvasFrame::new(view, dl.crop_bounds);
+        let frame = view.frame;
         let scale = frame.scale(view, self.eff_scale);
         let Some(found) = raster_shadow(dl, caster, scale, self.rounding)? else {
             return Ok(false);
@@ -55,7 +54,7 @@ impl CpuTinySkiaBackend<'_> {
         let own = match own {
             Some(own) => {
                 let (mut mask, reserved) = self.alloc_region_mask(region)?;
-                own.rasterize_into(&mut mask, region, None);
+                own.rasterize_into(&mut mask, region, None, self.passes)?;
                 Some((mask, reserved))
             }
             None => None,
@@ -83,27 +82,24 @@ impl CpuTinySkiaBackend<'_> {
                 if cover <= 0.0 {
                     continue;
                 }
-                let colors: [[f32; 4]; PASS_COUNT] =
-                    std::array::from_fn(|pass| tables.evaluate(column, row, pass, self.rounding));
-                if colors.iter().all(|color| color[3] <= 0.0) {
-                    continue;
-                }
                 let offset = noise.at(
                     (first_column + column as i32) as u32,
                     (first_row + row as i32) as u32,
                 );
-                let sources = colors.map(|color| {
+                let below = pixels[to];
+                pixels[to] = self.passes.mean(|pass| {
+                    let color = tables.evaluate(column, row, pass, self.rounding);
                     if color[3] <= 0.0 {
-                        return [0; 4];
+                        return below;
                     }
                     let shown = if is_inner {
                         dithered_rest(found.color, color[3], offset)
                     } else {
                         dithered(color, offset)
                     };
-                    shown.map(|channel| store(channel * cover))
+                    let source = shown.map(|channel| store(channel * cover));
+                    blend(spec.blend_mode, source, below)
                 });
-                pixels[to] = blend_samples(spec.blend_mode, sources, pixels[to]);
             }
         }
         Ok(true)

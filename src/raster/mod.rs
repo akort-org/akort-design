@@ -10,11 +10,11 @@ pub mod paint;
 pub mod pixel_diff;
 pub mod svg_export;
 
+mod coverage;
 mod effects;
 mod geometry;
 pub(crate) mod halo;
 mod masks;
-#[cfg(feature = "gpu")]
 mod outline;
 mod polygons;
 mod raster_shadow;

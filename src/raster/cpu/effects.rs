@@ -1,17 +1,22 @@
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, FillRule, FilterQuality, IntRect, Mask, Path, Pixmap, PixmapPaint,
+    BlendMode as SkiaBlendMode, FilterQuality, IntRect, Mask, Pixmap, PixmapPaint,
     PremultipliedColorU8, Transform,
 };
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
+use crate::raster::coverage::{Passes, Shape};
 use crate::raster::cpu::ReplayView;
-use crate::raster::display_list::{DisplayList, EffectSource, Placement};
+use crate::raster::cpu::replay::shape;
+use crate::raster::display_list::{
+    DisplayList, EffectSource, PathData, PathFillRule, RoundedOutline,
+};
 use crate::raster::effects::{
     clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
 };
 use crate::raster::masks::intersect_mask_in_place;
+use crate::raster::outline::{CanvasTransform, Outline};
 use crate::raster::paint;
 use crate::raster::push_diagnostic_dedup_into;
 use crate::raster::surface::{lerp_premul_pixel, source_over_premul};
@@ -40,11 +45,7 @@ pub(super) struct ShadowSpec {
 
 #[derive(Clone, Copy)]
 pub(super) enum ShadowSource<'s> {
-    Path {
-        path: &'s Path,
-        fill_rule: FillRule,
-        transform: Transform,
-    },
+    Path(Shape<'s>),
     Boolean(&'s BooleanCoverage),
 }
 
@@ -64,7 +65,7 @@ impl ShadowSource<'_> {
     // Paths keep fractional offsets; boolean coverage moves by whole pixels.
     fn pixel_offset(self, offset: [f32; 2], scale: f32) -> (f64, f64) {
         let to_px = |v: f32| match self {
-            Self::Path { .. } => fractional_effect_offset(v, scale),
+            Self::Path(_) => fractional_effect_offset(v, scale),
             Self::Boolean(_) => scaled_effect_i64(v, scale, MAX_EFFECT_COORD_I64) as f64,
         };
         (to_px(offset[0]), to_px(offset[1]))
@@ -72,9 +73,7 @@ impl ShadowSource<'_> {
 
     fn bounds(self) -> Option<[f64; 4]> {
         match self {
-            Self::Path {
-                path, transform, ..
-            } => canvas_path_bounds(path, transform),
+            Self::Path(shape) => shape.place.bounds_of(&shape.outline),
             Self::Boolean(coverage) => {
                 let (x0, y0, x1, y1) = coverage.bounds?;
                 Some([x0, y0, x1, y1].map(f64::from))
@@ -86,40 +85,51 @@ impl ShadowSource<'_> {
         PixelRegion::around(self.bounds()?, offset, pad, cw, ch)
     }
 
-    fn rasterize_into(self, dst: &mut Mask, region: PixelRegion, offset: Option<(f64, f64)>) {
+    fn rasterize_into(
+        self,
+        dst: &mut Mask,
+        region: PixelRegion,
+        offset: Option<(f64, f64)>,
+        passes: Passes,
+    ) -> DesignResult<()> {
         match self {
-            Self::Path {
-                path,
-                fill_rule,
-                transform,
-            } => {
-                let local_ts = match offset {
-                    Some((ox, oy)) => transform.post_translate(
-                        (ox - region.min_x as f64) as f32,
-                        (oy - region.min_y as f64) as f32,
-                    ),
-                    None => region.localize(transform),
-                };
-                paint::fill_mask(dst, path, fill_rule, local_ts, Placement::Grid);
+            Self::Path(shape) => {
+                let moved = offset.map_or(shape, |(x, y)| Shape {
+                    place: shape.place.moved([x, y]),
+                    ..shape
+                });
+                region.localize(moved).fill_mask(dst, passes, None)?;
             }
             Self::Boolean(coverage) => {
                 let (ox, oy) = offset.unwrap_or((0.0, 0.0));
                 copy_shifted_coverage(&coverage.mask, dst, region, (ox as i64, oy as i64));
             }
         }
+        Ok(())
     }
 }
 
 pub(super) struct ResolvedBgBlur {
-    pub(super) path: Path,
-    pub(super) fill_rule: FillRule,
-    pub(super) transform: Transform,
+    pub(super) path: PathData,
+    pub(super) rounded: Option<RoundedOutline>,
+    pub(super) fill_rule: PathFillRule,
+    pub(super) place: CanvasTransform,
     pub(super) radius: f32,
     pub(super) is_rect: bool,
     pub(super) is_upright: bool,
     pub(super) is_in_round_clip: bool,
     /// See `BgBlurSpec::cut`.
     pub(super) cut: Option<EffectSource>,
+}
+
+impl ResolvedBgBlur {
+    fn shape(&self) -> Shape<'_> {
+        Shape {
+            outline: Outline::new(&self.path, self.rounded),
+            fill_rule: self.fill_rule,
+            place: self.place,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,8 +201,9 @@ impl PixelRegion {
         (self.min_x as i32, self.min_y as i32)
     }
 
-    fn localize(self, ts: Transform) -> Transform {
-        ts.post_translate(-(self.min_x as f32), -(self.min_y as f32))
+    /// The shape as a surface sees it that has only this region.
+    fn localize(self, shape: Shape<'_>) -> Shape<'_> {
+        shape.cropped_at(self.origin().into())
     }
 
     fn int_rect(self) -> Option<IntRect> {
@@ -230,14 +241,14 @@ impl CpuTinySkiaBackend<'_> {
         };
 
         let (mut shadow_mask, _sm_res) = self.alloc_region_mask(region)?;
-        cast.rasterize_into(&mut shadow_mask, region, Some(offset));
+        cast.rasterize_into(&mut shadow_mask, region, Some(offset), self.passes)?;
         self.spread_and_blur(&mut shadow_mask, spread_i64 as i32, sigma)?;
 
         if !show_behind_node {
             match own {
-                ShadowSource::Path { .. } => {
+                ShadowSource::Path(_) => {
                     let (mut node_mask, _nm_res) = self.alloc_region_mask(region)?;
-                    own.rasterize_into(&mut node_mask, region, None);
+                    own.rasterize_into(&mut node_mask, region, None, self.passes)?;
                     knock_out_coverage(&mut shadow_mask, &node_mask, (0, 0));
                 }
                 ShadowSource::Boolean(coverage) => {
@@ -293,14 +304,14 @@ impl CpuTinySkiaBackend<'_> {
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
         let (mut inv_mask, inv_res) = self.alloc_region_mask(work)?;
-        cast.rasterize_into(&mut inv_mask, work, Some(offset));
+        cast.rasterize_into(&mut inv_mask, work, Some(offset), self.passes)?;
         inv_mask.invert();
         self.spread_and_blur(&mut inv_mask, spread_px, sigma)?;
         let (mut strength, _st_res) = self.alloc_region_mask(region)?;
         copy_shifted_coverage(&inv_mask, &mut strength, region, (work.min_x, work.min_y));
         drop((inv_mask, inv_res));
         let (mut shape_mask, _sm_res) = self.alloc_region_mask(region)?;
-        own.rasterize_into(&mut shape_mask, region, None);
+        own.rasterize_into(&mut shape_mask, region, None, self.passes)?;
         if spec.blend_mode == BlendMode::Normal {
             shade_lone_edges(target, clip, &shape_mask, &mut strength, region, spec, rows);
         }
@@ -406,18 +417,8 @@ impl CpuTinySkiaBackend<'_> {
         let (mut mask, res) = self.alloc_region_mask(region)?;
         let (left, top) = region.origin();
         let view = view.shifted(left, top);
-        let (path, fill_rule, transform) = match blur.cut {
-            None => {
-                let transform = region.localize(blur.transform);
-                paint::fill_mask(
-                    &mut mask,
-                    &blur.path,
-                    blur.fill_rule,
-                    transform,
-                    Placement::Grid,
-                );
-                return Ok(Some((mask, res)));
-            }
+        let shown = match blur.cut {
+            None => region.localize(blur.shape()),
             Some(EffectSource::Boolean(id)) => {
                 let size = (mask.width(), mask.height());
                 let Some(coverage) = self.boolean_coverage(dl, id, view, size)? else {
@@ -444,22 +445,9 @@ impl CpuTinySkiaBackend<'_> {
                     transform,
                     ..
                 },
-            ) => (path, fill_rule, transform),
+            ) => shape(dl, view, path, fill_rule, transform)?,
         };
-        let data = dl
-            .path(path)
-            .ok_or_else(|| DesignError::Internal(format!("display list has no path {}", path.0)))?;
-        let Some(outline) = data.to_tiny_skia_path() else {
-            return Ok(None);
-        };
-        let transform = view.canvas_ts(transform);
-        paint::fill_mask(
-            &mut mask,
-            &outline,
-            fill_rule.to_skia(),
-            transform,
-            data.placement,
-        );
+        shown.fill_mask(&mut mask, self.passes, None)?;
         Ok(Some((mask, res)))
     }
 
@@ -509,7 +497,7 @@ impl CpuTinySkiaBackend<'_> {
         if clamp_effect_sigma(blur.radius, self.eff_scale) <= 0.05 {
             return None;
         }
-        let bounds = canvas_path_bounds(&blur.path, blur.transform)?;
+        let bounds = blur.place.bounds_of(&blur.path)?;
         PixelRegion::around(bounds, (0.0, 0.0), 0, cw, ch)
     }
 
@@ -600,11 +588,6 @@ fn fractional_effect_offset(value: f32, scale: f32) -> f64 {
 
 fn matching_clip<'m>(clip: Option<&'m Mask>, target: &Pixmap) -> Option<&'m Mask> {
     clip.filter(|m| (m.width(), m.height()) == (target.width(), target.height()))
-}
-
-fn canvas_path_bounds(path: &Path, transform: Transform) -> Option<[f64; 4]> {
-    let b = path.clone().transform(transform)?.bounds();
-    Some([b.left(), b.top(), b.right(), b.bottom()].map(f64::from))
 }
 
 /// Where hole, spread and blur are computed so that the node's box `o` comes out exact.

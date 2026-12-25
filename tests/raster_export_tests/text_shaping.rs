@@ -472,15 +472,15 @@ fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
     let icons = MockIcons;
     let resolved = ResolvedView::default();
 
-    // Halves go up in Plugin and up or down in Export, by their place in the half float grid, so two rows that
-    // both average to a half may lie one step further apart there; neither rule ever turns the order of two rows.
-    let roundings = [(FigmaRounding::Plugin, 2), (FigmaRounding::Export, 3)];
+    // Each pass is rounded on its own before the four are blended, so two rows may lie one step further apart than the blur.
+    let largest_step = 3;
+    let roundings = [FigmaRounding::Plugin, FigmaRounding::Export];
     // At 1920 px even the smallest band for this halo is larger than 6 MiB.
     let sizes = [(1280_u32, 800_u32), (1920, 1080)];
     let cases = sizes
         .into_iter()
         .flat_map(|size| roundings.map(|rule| (size, rule)));
-    for ((w, h), (rounding, largest_step)) in cases {
+    for ((w, h), rounding) in cases {
         let mut doc = AkDesignDocument::default();
         let mut root = make_node("blur-frame", NodeKind::Frame, 0.0, 0.0, w as f32, h as f32);
         root.is_artboard = true;

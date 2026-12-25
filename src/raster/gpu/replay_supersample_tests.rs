@@ -1,3 +1,4 @@
+use crate::raster::coverage::Passes;
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
 use super::super::WASM_VRAM_BUDGET_BYTES;
@@ -278,6 +279,7 @@ fn cpu_replay(dl: &DisplayList, scale: u16) -> Pixmap {
     let eff_scale = f32::from(scale);
     let params = CpuReplayParams {
         viewport_ts: Transform::from_scale(eff_scale, eff_scale),
+        passes: Passes::Mean,
         eff_scale,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
@@ -332,7 +334,7 @@ fn boolean_strokes_match_the_supersampled_cpu_replay() {
         });
         let mut expected = Pixmap::new(SIZE[0], SIZE[1]).unwrap();
         let (double, rounding) = (cpu_replay(&dl, 2), FigmaRounding::DEFAULT);
-        downsample_2x_band_into_canvas(&double, &mut expected, 0, 0, SIZE[1], rounding);
+        downsample_2x_band_into_canvas(&double, &mut expected, [0, 0, SIZE[1]], rounding, 255);
         let view = target([1.0, 0.0, 0.0], 1.0, SIZE);
         let actual = render(&mut rig, &dl, view, &mut Vec::new());
         let diff = max_diff(&actual, expected.data());

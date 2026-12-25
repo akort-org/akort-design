@@ -50,6 +50,14 @@ impl GradientSpace {
         space.is_finite().then_some(Self { shape, space })
     }
 
+    /// The same gradient for texels that are counted from `origin`.
+    pub fn seen_from(self, origin: [i32; 2]) -> Self {
+        Self {
+            space: self.space.seen_from(origin),
+            ..self
+        }
+    }
+
     /// `floor(t * POSITION_ONE + 1/2)` at a point in canvas texels, with `t` clamped to 0..1.
     pub fn position(&self, point: [f32; 2]) -> u32 {
         let [x, y] = self.space.at(point);

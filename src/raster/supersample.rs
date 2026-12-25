@@ -7,10 +7,11 @@ use crate::ir::{
 };
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 
+use super::coverage::Passes;
 use super::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use super::display_list::DisplayList;
 use super::exact::image_levels::ImageSampling;
-use super::exact::pass_store_table;
+use super::exact::{PASS_BLEND_STEPS, PASS_COUNT, blend_pass, pass_store_table};
 use super::halo::compute_supersample_halo_pad;
 use super::paint::fill_background;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
@@ -117,14 +118,24 @@ pub(super) fn plan_banded_supersample(
     }
 }
 
-/// Stores each 2x2 block as one pass (S3); the CPU has one antialiased pass, so nothing is blended.
+/// The passes in the order in which S4 blends them, each with its weight.
+const PASSES_IN_ORDER: [(usize, u8); PASS_COUNT] = {
+    let mut order = [(PASS_COUNT - 1, 255); PASS_COUNT];
+    let mut at = 0;
+    while at < PASS_BLEND_STEPS.len() {
+        order[at + 1] = (PASS_BLEND_STEPS[at].pass, PASS_BLEND_STEPS[at].weight);
+        at += 1;
+    }
+    order
+};
+
+/// Stores each 2x2 block as one pass (S3) and blends it with this weight onto those before it (S4).
 pub(super) fn downsample_2x_band_into_canvas(
     band: &Pixmap,
     canvas: &mut Pixmap,
-    src_y_offset_px: u32,
-    dst_y0: u32,
-    out_rows: u32,
+    [src_y_offset_px, dst_y0, out_rows]: [u32; 3],
     rounding: FigmaRounding,
+    weight: u8,
 ) {
     let dst_w = canvas.width() as usize;
     let src_w = band.width() as usize;
@@ -148,9 +159,11 @@ pub(super) fn downsample_2x_band_into_canvas(
             let sx = dx * 2;
             let (p00, p10) = (src_pixels[s_row0 + sx], src_pixels[s_row0 + sx + 1]);
             let (p01, p11) = (src_pixels[s_row1 + sx], src_pixels[s_row1 + sx + 1]);
+            let below = dst_pixels[d_row + dx];
             dst_pixels[d_row + dx] = std::array::from_fn(|c| {
                 let sum = [p00, p10, p01, p11].map(|texel| usize::from(texel[c]));
-                table[sum.into_iter().sum::<usize>()]
+                let pass = table[sum.into_iter().sum::<usize>()];
+                blend_pass(pass, below[c], weight)
             });
         }
     }
@@ -219,43 +232,45 @@ impl<'a> Rasterizer<'a> {
 
                     let mut y0: u32 = 0;
                     let mut pass_limit_err: Option<(&'static str, u64, u64)> = None;
-                    while y0 < px_h {
+                    'bands: while y0 < px_h {
                         let y1 = y0.saturating_add(band_h).min(px_h);
                         let pad_top = if y0 == 0 { 0 } else { pad.min(y0) };
                         let src_y0 = y0 - pad_top;
-                        fill_background(&mut band_pixmap, background);
                         let band_viewport_ts =
                             Transform::from_translate(0.0, -(src_y0 as f32) * 2.0)
                                 .pre_concat(ss_base_ts);
-                        let params = CpuReplayParams {
-                            viewport_ts: band_viewport_ts,
-                            eff_scale,
-                            band_cull_active: multi_band,
-                            band_cull_pad_px,
-                        };
                         let kept_rows = pad_top * 2..(pad_top + y1 - y0) * 2;
-                        match cpu_backend.replay_band_into_pixmap(
-                            &display_list,
-                            &mut band_pixmap,
-                            params,
-                            kept_rows,
-                            &mut replay_diagnostics,
-                        ) {
-                            Ok(()) => {}
-                            Err(DesignError::LimitExceeded { limit, actual, max }) => {
-                                pass_limit_err = Some((limit, actual, max));
-                                break;
+                        for (pass, weight) in PASSES_IN_ORDER {
+                            fill_background(&mut band_pixmap, background);
+                            let params = CpuReplayParams {
+                                viewport_ts: band_viewport_ts,
+                                eff_scale,
+                                passes: Passes::One(pass),
+                                band_cull_active: multi_band,
+                                band_cull_pad_px,
+                            };
+                            match cpu_backend.replay_band_into_pixmap(
+                                &display_list,
+                                &mut band_pixmap,
+                                params,
+                                kept_rows.clone(),
+                                &mut replay_diagnostics,
+                            ) {
+                                Ok(()) => {}
+                                Err(DesignError::LimitExceeded { limit, actual, max }) => {
+                                    pass_limit_err = Some((limit, actual, max));
+                                    break 'bands;
+                                }
+                                Err(err) => return Err(err),
                             }
-                            Err(err) => return Err(err),
+                            downsample_2x_band_into_canvas(
+                                &band_pixmap,
+                                &mut canvas,
+                                [pad_top, y0, y1 - y0],
+                                opts.rounding,
+                                weight,
+                            );
                         }
-                        downsample_2x_band_into_canvas(
-                            &band_pixmap,
-                            &mut canvas,
-                            pad_top,
-                            y0,
-                            y1 - y0,
-                            opts.rounding,
-                        );
                         y0 = y1;
                     }
 
@@ -321,6 +336,7 @@ impl<'a> Rasterizer<'a> {
             let params = CpuReplayParams {
                 viewport_ts: base_viewport_ts,
                 eff_scale: scale,
+                passes: Passes::Mean,
                 band_cull_active: false,
                 band_cull_pad_px: 0.0,
             };

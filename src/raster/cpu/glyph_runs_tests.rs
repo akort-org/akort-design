@@ -1,3 +1,4 @@
+use crate::raster::coverage::Passes;
 use tiny_skia::{Path, PathBuilder, Pixmap, Transform};
 
 use super::*;
@@ -85,7 +86,8 @@ fn scene(glyphs: &[Path], style: Style, is_run: bool) -> DisplayList {
         })
         .unwrap();
     }
-    let color = ColorRgba::new(0.1, 0.3, 0.8, style.alpha);
+    // Over the backdrop a linear burn stays above black, so that a second one shows.
+    let color = ColorRgba::new(0.2, 0.5, 0.8, style.alpha);
     for glyph in glyphs {
         fill(&mut b, glyph, color, style.mode, style.opacity);
         if is_run {
@@ -104,6 +106,7 @@ fn params(scale: f32) -> CpuReplayParams {
     CpuReplayParams {
         viewport_ts: Transform::from_scale(scale, scale),
         eff_scale: scale,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     }
@@ -143,7 +146,9 @@ fn styles() -> impl Iterator<Item = Style> {
 
 /// Whether two blends differ from one by enough to show in eight bits.
 fn shows_twice(style: Style) -> bool {
-    style.alpha * style.opacity < 1.0 || style.mode != BlendMode::Normal
+    // An opaque colour gives its luminosity once and for all.
+    let is_repeatable = matches!(style.mode, BlendMode::Normal | BlendMode::Luminosity);
+    style.alpha * style.opacity < 1.0 || !is_repeatable
 }
 
 #[test]

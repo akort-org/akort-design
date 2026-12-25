@@ -1,6 +1,7 @@
 use super::*;
 use crate::ir::{BooleanOp, Transform2D};
 use crate::limits::RequestMemoryBudget;
+use crate::raster::coverage::Passes;
 use crate::raster::cpu::CpuReplayParams;
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule,
@@ -95,6 +96,7 @@ fn render(dl: &DisplayList) -> Pixmap {
     let params = CpuReplayParams {
         viewport_ts: Transform::identity(),
         eff_scale: 1.0,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };
@@ -431,6 +433,7 @@ fn glass_over_bars(x: f32, veil: f32, fade: Option<f32>) -> Vec<u8> {
     let params = CpuReplayParams {
         viewport_ts: Transform::from_scale(2.0, 2.0),
         eff_scale: 2.0,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };

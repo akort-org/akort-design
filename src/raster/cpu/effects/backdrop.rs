@@ -2,18 +2,19 @@
 
 use std::ops::Range;
 
-use tiny_skia::{FillRule, PathBuilder, Pixmap, PremultipliedColorU8};
+use tiny_skia::{Pixmap, PremultipliedColorU8};
 
-use super::{CanvasFrame, PixelRegion, ResolvedBgBlur, canvas_path_bounds};
+use super::{PixelRegion, ResolvedBgBlur};
 use crate::error::{DesignError, DesignResult};
 use crate::limits::MemoryReservation;
+use crate::raster::coverage::Shape;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
-use crate::raster::display_list::{DisplayList, Placement};
+use crate::raster::display_list::{DisplayList, PathData, PathFillRule};
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::lattice::{BlurredCanvas, CanvasAxis, Lattice};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{PASS_COUNT, dithered, over, store};
+use crate::raster::exact::{dithered, over, store};
 use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::paint;
 use crate::raster::surface::source_over_premul;
@@ -53,15 +54,14 @@ impl CpuTinySkiaBackend<'_> {
             None
         } else {
             let (mut mask, res) = self.alloc_mask_evicting(size[0], size[1])?;
-            let own_box = PathBuilder::from_rect(blur.path.bounds());
-            let transform = region.localize(blur.transform);
-            paint::fill_mask(
-                &mut mask,
-                &own_box,
-                FillRule::Winding,
-                transform,
-                Placement::Grid,
-            );
+            let own_box = PathData::rect(blur.path.bounds);
+            let own_box = Shape {
+                outline: (&own_box).into(),
+                fill_rule: PathFillRule::NonZero,
+                place: blur.place,
+            };
+            let own_box = region.localize(own_box);
+            own_box.fill_mask(&mut mask, self.passes, None)?;
             Some((mask, res))
         };
         if let Some((mask, _)) = &turned {
@@ -85,9 +85,9 @@ impl CpuTinySkiaBackend<'_> {
         let Some(open) = layers.clip_box(size) else {
             return Ok((pixels, res));
         };
-        let corner = CanvasFrame::new(view, dl.crop_bounds).texel();
-        let transform = region.localize(blur.transform);
-        let Some(glass) = canvas_path_bounds(&blur.path, transform) else {
+        let corner = view.frame.texel();
+        let place = blur.place.cropped_at(region.origin().into());
+        let Some(glass) = place.bounds_of(&blur.path) else {
             return Ok((pixels, res));
         };
         let radius = f64::from(blur.radius) * f64::from(self.eff_scale);
@@ -110,7 +110,6 @@ impl CpuTinySkiaBackend<'_> {
     /// Blurs the picture of a layer at `view`, whose texels stand in for what Figma draws of it again.
     pub(in crate::raster::cpu) fn blur_layer(
         &mut self,
-        dl: &DisplayList,
         layer: &mut Pixmap,
         view: ReplayView,
         radius: f32,
@@ -118,7 +117,7 @@ impl CpuTinySkiaBackend<'_> {
         if layer_blur_px(radius, self.eff_scale) == 0 {
             return Ok(());
         }
-        let corner = CanvasFrame::new(view, dl.crop_bounds).texel();
+        let corner = view.frame.texel();
         let lattice = Lattice::new(f64::from(radius) * f64::from(self.eff_scale));
         let size = [layer.width(), layer.height()];
         let axes = [0, 1].map(|axis: usize| {
@@ -128,7 +127,7 @@ impl CpuTinySkiaBackend<'_> {
         self.blur_in_place(layer, (lattice, false), &axes, corner)
     }
 
-    /// Replaces the texels of `axes` by the average of the four blurred passes; `corner` is the canvas texel of the first pixel.
+    /// Replaces the texels of `axes` by the blurred ones; `corner` is the canvas texel of the first pixel.
     fn blur_in_place(
         &mut self,
         pixels: &mut Pixmap,
@@ -158,18 +157,13 @@ impl CpuTinySkiaBackend<'_> {
             let row = blurred.row(step);
             for (x, right) in (across.seen.start..).zip(&across.steps) {
                 let offset = noise.at(x as u32, y as u32);
-                let mut sums = [0_u32; 4];
-                for pass in 0..PASS_COUNT {
+                let [r, g, b, a] = self.passes.mean(|pass| {
                     let color = row.evaluate(right, pass, self.rounding);
                     if color[3] <= 0.0 {
-                        continue;
+                        return [0; 4];
                     }
-                    let color = dithered(color, offset);
-                    for (sum, channel) in sums.iter_mut().zip(color) {
-                        *sum += u32::from(store(channel));
-                    }
-                }
-                let [r, g, b, a] = sums.map(|sum| ((sum + 2) / 4) as u8);
+                    dithered(color, offset).map(store)
+                });
                 // tiny-skia refuses the rgb above alpha that dither gives.
                 data[at(x, y)] = [r.min(a), g.min(a), b.min(a), a];
             }

@@ -1,5 +1,6 @@
 //! Every effect pass must charge at least the texels its shader loads.
 
+use crate::raster::coverage::Passes;
 use std::sync::Arc;
 
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
@@ -145,6 +146,7 @@ fn cpu_render(size: u32, commands: Vec<PaintCmd>) -> Pixmap {
     let params = CpuReplayParams {
         viewport_ts: Transform::identity(),
         eff_scale: 1.0,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };

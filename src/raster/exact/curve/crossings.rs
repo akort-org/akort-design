@@ -100,12 +100,18 @@ impl RowSpans {
     }
 }
 
+/// Where a line crosses the samples `pass` of a texel row: the first texel on or right of it, and its winding.
+pub fn line_crossing(line: [GridPoint; 2], row: i32, pass: usize) -> Option<(i64, i32)> {
+    let y = i64::from(row) * i64::from(UNITS_PER_TEXEL)
+        + i64::from(FIRST_LINE + pass as i32 * LINE_SPACING);
+    let (texel, _, winding) = cross_line(line, y, pass)?;
+    Some((texel, winding))
+}
+
 impl CurveArea {
     /// Where the chord from start to end crosses the samples `pass` of a texel row: the first texel on or right of it, and its winding.
     pub fn chord_crossing(&self, row: i32, pass: usize) -> Option<(i32, i32)> {
-        let y = i64::from(row) * i64::from(UNITS_PER_TEXEL)
-            + i64::from(FIRST_LINE + pass as i32 * LINE_SPACING);
-        let (texel, _, winding) = cross_line([self.start, self.end], y, pass)?;
+        let (texel, winding) = line_crossing([self.start, self.end], row, pass)?;
         Some((texel as i32, winding))
     }
 

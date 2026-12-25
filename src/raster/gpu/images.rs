@@ -14,6 +14,7 @@ use super::readback::{RowLayout, StagingCharge, ensure_buffer_size, ensure_healt
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::coverage::Passes;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedAsset, ImageVariant};
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, PaintCmd};
 use crate::raster::{alloc_budgeted_pixmap, push_diagnostic_dedup_into};
@@ -441,6 +442,7 @@ fn rasterize_svg(
     let params = CpuReplayParams {
         viewport_ts: Transform::identity(),
         eff_scale: 1.0,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };

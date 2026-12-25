@@ -1,6 +1,9 @@
+use tiny_skia::{PathBuilder, Rect};
+
 use super::*;
 use crate::assets::png_budget::IMAGE_DECODE_REDUCED_CODE;
 use crate::ir::{ImageScaleMode, Transform2D};
+use crate::raster::coverage::Passes;
 use crate::raster::cpu::CpuReplayParams;
 use crate::raster::cpu::ImageVariant;
 use crate::raster::display_list::{DisplayListBuilder, PaintCmd, PathFillRule};
@@ -128,6 +131,7 @@ fn render(
     let params = CpuReplayParams {
         viewport_ts: Transform::identity(),
         eff_scale: 1.0,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };

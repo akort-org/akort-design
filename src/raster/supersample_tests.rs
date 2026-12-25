@@ -353,7 +353,7 @@ fn blocks_and_png_pixels_follow_the_rounding_setting() {
     let modes = [FigmaRounding::Export, FigmaRounding::Plugin];
     for (mode, rounding) in modes.into_iter().enumerate() {
         let mut halved = Pixmap::new(2, 1).unwrap();
-        downsample_2x_band_into_canvas(&band, &mut halved, 0, 0, 1, rounding);
+        downsample_2x_band_into_canvas(&band, &mut halved, [0, 0, 1], rounding, 255);
         assert_eq!(halved.data(), SUMS.map(|(_, stored)| stored[mode]));
 
         let budget = RequestMemoryBudget::default();

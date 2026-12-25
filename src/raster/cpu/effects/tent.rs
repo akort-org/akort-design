@@ -4,6 +4,7 @@ use tiny_skia::{Mask, Pixmap, PremultipliedColorU8, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::BlendMode;
+use crate::raster::coverage::Passes;
 use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_shadow};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::tent::{TentKind, TentLine, TentShadow, TentTables};
@@ -29,8 +30,11 @@ pub(in crate::raster::cpu) struct CanvasFrame {
 
 impl CanvasFrame {
     /// Bands move the viewport up by whole rows in f32; taking them out again gives every band the same edges.
-    pub(in crate::raster::cpu) fn new(view: ReplayView, crop_bounds: [f32; 4]) -> Self {
-        let viewport = view.viewport_ts;
+    pub(in crate::raster::cpu) fn new(
+        viewport: Transform,
+        roi_offset: (f32, f32),
+        crop_bounds: [f32; 4],
+    ) -> Self {
         let [crop_x, crop_y, ..] = crop_bounds;
         let whole = Transform::from_scale(viewport.sx, viewport.sy).pre_translate(-crop_x, -crop_y);
         let axis = |whole: f32, shifted: f32, roi: f32| {
@@ -42,11 +46,27 @@ impl CanvasFrame {
                 (f64::from(shifted), roi as i64)
             }
         };
-        let (x, left) = axis(whole.tx, viewport.tx, view.roi_offset.0);
-        let (y, top) = axis(whole.ty, viewport.ty, view.roi_offset.1);
+        let (x, left) = axis(whole.tx, viewport.tx, roi_offset.0);
+        let (y, top) = axis(whole.ty, viewport.ty, roi_offset.1);
         Self {
             shift: [x, y],
             origin: [left, top],
+        }
+    }
+
+    /// The viewport of the whole canvas, for that of a band.
+    pub(in crate::raster::cpu) fn viewport(self, band: Transform) -> Transform {
+        // Both are f32 that were widened.
+        let [tx, ty] = self.shift.map(|v| v as f32);
+        Transform { tx, ty, ..band }
+    }
+
+    /// The frame of a surface that starts at this pixel of this one.
+    pub(in crate::raster::cpu) fn shifted(self, dx: i32, dy: i32) -> Self {
+        let [left, top] = self.origin;
+        Self {
+            origin: [left + i64::from(dx), top + i64::from(dy)],
+            ..self
         }
     }
 
@@ -133,7 +153,7 @@ impl CpuTinySkiaBackend<'_> {
         let own_mask = match own.zip(own_region) {
             Some((own, region)) => {
                 let (mut mask, reserved) = self.alloc_region_mask(region)?;
-                own.rasterize_into(&mut mask, region, None);
+                own.rasterize_into(&mut mask, region, None, self.passes)?;
                 Some((mask, region, reserved))
             }
             None => None,
@@ -148,7 +168,8 @@ impl CpuTinySkiaBackend<'_> {
             texels(region.min_y, region.max_y, top),
         );
         let own_mask = own_mask.as_ref().map(|(mask, region, _)| (mask, *region));
-        blend_tent(target, clip, own_mask, (&tables, noise), region, spec);
+        let samples = (&tables, noise, self.passes);
+        blend_tent(target, clip, own_mask, samples, region, spec);
         Ok(())
     }
 }
@@ -182,24 +203,11 @@ impl Clearance {
     }
 }
 
-/// Blends each sample as the GPU does and keeps their mean, which this one antialiased pass stands for.
-pub(super) fn blend_samples(
-    mode: BlendMode,
-    sources: [[u8; 4]; PASS_COUNT],
-    below: [u8; 4],
-) -> [u8; 4] {
-    let blended = sources.map(|source| blend(mode, source, below));
-    std::array::from_fn(|channel| {
-        let sum: usize = blended.iter().map(|px| usize::from(px[channel])).sum();
-        ((sum + PASS_COUNT / 2) / PASS_COUNT) as u8
-    })
-}
-
 fn blend_tent(
     target: &mut Pixmap,
     clip: Option<&Mask>,
     own: Option<(&Mask, PixelRegion)>,
-    (tables, noise): (&TentTables, &NoiseTile),
+    (tables, noise, passes): (&TentTables, &NoiseTile, Passes),
     region: PixelRegion,
     spec: ShadowSpec,
 ) {
@@ -239,9 +247,10 @@ fn blend_tent(
                 continue;
             }
             let column = tables.first_column + x as i32;
-            let strengths: [f32; PASS_COUNT] =
-                std::array::from_fn(|pass| tables.evaluate(column, row, pass));
-            let mean = strengths.iter().sum::<f32>() / PASS_COUNT as f32 * part(seen);
+            let strengths = passes
+                .range()
+                .map(|pass| tables.evaluate(column, row, pass));
+            let mean = strengths.sum::<f32>() / passes.range().len() as f32 * part(seen);
             let [pr, pg, pb, pa] = pixels[to];
             if is_inner
                 && spec.blend_mode == BlendMode::Normal
@@ -253,14 +262,19 @@ fn blend_tent(
             }
             let offset = noise.at(column as u32, row as u32);
             let cover = part(seen) * part(shown);
-            let sources = strengths.map(|strength| {
+            let below = pixels[to];
+            pixels[to] = passes.mean(|pass| {
+                let strength = tables.evaluate(column, row, pass);
                 if strength <= 0.0 {
-                    return [0; 4];
+                    return below;
                 }
                 let sample = tables.dithered(color, strength, offset);
-                sample.map(|channel| store(channel * cover))
+                blend(
+                    spec.blend_mode,
+                    sample.map(|channel| store(channel * cover)),
+                    below,
+                )
             });
-            pixels[to] = blend_samples(spec.blend_mode, sources, pixels[to]);
         }
     }
 }

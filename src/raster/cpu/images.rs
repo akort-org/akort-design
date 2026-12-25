@@ -7,10 +7,7 @@ use std::io::{self, Cursor, Read};
 use std::sync::Arc;
 
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
-use tiny_skia::{
-    BlendMode as SkiaBlendMode, FillRule, FilterQuality, Mask, Path, PathBuilder, Pixmap,
-    PixmapPaint, Rect, Transform,
-};
+use tiny_skia::{BlendMode as SkiaBlendMode, FilterQuality, Mask, Pixmap, PixmapPaint, Transform};
 
 use crate::assets::png_budget::stream_png_rows;
 use crate::error::{DesignError, DesignResult};
@@ -23,14 +20,15 @@ use crate::limits::{
     MAX_IMAGE_ENCODED_BYTES, MemoryReservation, RequestMemoryBudget,
     estimate_image_decode_scratch_bytes, estimate_image_decode_total_bytes,
 };
+use crate::raster::coverage::Shape;
 use crate::raster::display_list::record_icons::icon_usvg_options;
 use crate::raster::display_list::{
-    DisplayList, InlineImage, Placement, ResolvedPaint, StopRange, straight_color,
+    DisplayList, InlineImage, PathData, PathFillRule, ResolvedPaint, StopRange, straight_color,
 };
 use crate::raster::exact::gradient::{GradientShape, GradientTable};
 use crate::raster::exact::image_levels::{ImageLevels, Premultiply};
+use crate::raster::outline::CanvasTransform;
 use crate::raster::paint::PaintImage;
-use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
 use crate::raster::{
     alloc_budgeted_mask, alloc_budgeted_pixmap, paint, push_diagnostic_dedup_into,
 };
@@ -47,16 +45,14 @@ const PNG_HEADER_LEN: usize = 29;
 /// Two MiB of tables.
 const MAX_GRADIENT_TABLES: usize = 256;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct PaintGeometry<'p> {
-    pub(super) path: &'p Path,
-    pub(super) fill_rule: FillRule,
+    pub(super) shape: Shape<'p>,
+    /// Whether the shape is a rect with four sharp corners.
+    pub(super) is_sharp_rect: bool,
     pub(super) transform: Transform,
-    pub(super) placement: Placement,
     pub(super) node_size: [f32; 2],
     pub(super) rows: Option<(u32, u32)>,
-    /// Canvas texel at the first pixel of the target, where gradients take their dither from.
-    pub(super) origin: [i32; 2],
 }
 
 pub(crate) type DecodedImage = (Pixmap, MemoryReservation);
@@ -410,27 +406,17 @@ impl CpuTinySkiaBackend<'_> {
         let node_id = image_paint.map_or("", |image| image.node_id);
         let mut placed = None;
         if let Some(image) = &image_paint {
-            let node_to_canvas = transform2d_to_affine(skia_to_transform2d(geom.transform));
-            placed = self.place_image(image, node_to_canvas, geom.node_size, geom.origin)?;
+            let place = geom.shape.place;
+            placed = self.place_image(image, place.to_canvas(), geom.node_size, [0; 2])?;
+            if let Some(placed) = &mut placed {
+                placed.space = placed.space.seen_from(place.origin());
+            }
         }
         if let Some(PlacedImage { variant, space }) = &placed
             && !self.ensure_image_decoded(variant, space.size, node_id)?
         {
             placed = None;
         }
-        let canvas_pixels = (target.width() as usize).saturating_mul(target.height() as usize);
-        let paint_scratch = match &ir_paint.kind {
-            PaintKind::GradientLinear { .. }
-            | PaintKind::GradientRadial { .. }
-            | PaintKind::GradientAngular { .. }
-            | PaintKind::GradientDiamond { .. } => canvas_pixels.saturating_mul(5),
-            _ if placed.is_some() => canvas_pixels.saturating_mul(4),
-            _ => 0,
-        };
-        let blend_scratch = blend_scratch_bytes(blend_mode, target);
-        let variant = placed.as_ref().map(|placed| &placed.variant);
-        self.make_room(paint_scratch.saturating_add(blend_scratch), variant);
-
         let table = self.gradient_table(&ir_paint.kind)?;
         let image = placed.as_ref().and_then(|PlacedImage { variant, space }| {
             let decoded = self.decoded_images.get(variant)?;
@@ -443,21 +429,22 @@ impl CpuTinySkiaBackend<'_> {
         }
         let mut fill_target = paint::FillTarget {
             pixmap: target,
-            path: geom.path,
-            fill_rule: geom.fill_rule,
+            shape: geom.shape,
+            passes: self.passes,
+            is_sharp_rect: geom.is_sharp_rect,
             transform: geom.transform,
-            placement: geom.placement,
-            node_w: geom.node_size[0],
-            node_h: geom.node_size[1],
+            node_size: geom.node_size,
             clip_mask: clip,
             rows: geom.rows,
             gradient: table.as_deref().map(|table| paint::GradientSource {
                 table,
-                origin: geom.origin,
                 rounding: self.rounding,
             }),
             budget: &self.budget,
         };
+        if let Some(color) = paint::solid_bytes(paint, opacity.min(1.0)) {
+            return fill_target.fill_solid(blend_mode, color);
+        }
         paint::paint_fill(
             &mut fill_target,
             &ir_paint,
@@ -544,7 +531,7 @@ impl CpuTinySkiaBackend<'_> {
         target: &mut Pixmap,
         clip: Option<&Mask>,
         image: &InlineImage,
-        transform: Transform,
+        (place, transform): (CanvasTransform, Transform),
         node_size: [f32; 2],
         blend_mode: BlendMode,
         opacity: f32,
@@ -554,12 +541,9 @@ impl CpuTinySkiaBackend<'_> {
         if opacity <= 0.0 || node_w <= 0.0 || node_h <= 0.0 || !invertible {
             return Ok(());
         }
-        let Some(area) = Rect::from_xywh(0.0, 0.0, node_w, node_h) else {
-            return Ok(());
-        };
         let (mut pixmap, _res) = self.alloc_pixmap_evicting(image.width(), image.height())?;
         pixmap.data_mut().copy_from_slice(image.rgba());
-        self.make_room(blend_scratch_bytes(blend_mode, target), None);
+        self.make_room(target.data().len(), None);
 
         // A crop without a transform stretches the whole image over the node box.
         let ir_paint = Paint {
@@ -575,14 +559,18 @@ impl CpuTinySkiaBackend<'_> {
                 rotation: 0.0,
             },
         };
+        let area = PathData::rect([0.0, 0.0, node_w, node_h]);
         let mut fill_target = paint::FillTarget {
             pixmap: target,
-            path: &PathBuilder::from_rect(area),
-            fill_rule: FillRule::Winding,
+            shape: Shape {
+                outline: (&area).into(),
+                fill_rule: PathFillRule::NonZero,
+                place,
+            },
+            passes: self.passes,
+            is_sharp_rect: false,
             transform,
-            placement: Placement::Grid,
-            node_w,
-            node_h,
+            node_size,
             clip_mask: clip,
             rows: None,
             gradient: None,
@@ -596,10 +584,6 @@ impl CpuTinySkiaBackend<'_> {
             &mut self.diagnostics,
         )
     }
-}
-
-fn blend_scratch_bytes(blend_mode: BlendMode, target: &Pixmap) -> usize {
-    usize::from(paint::is_custom_blend_mode(blend_mode)) * target.data().len()
 }
 
 fn missing_asset(asset_hash: &str, node_id: &str) -> CapabilityDiagnostic {

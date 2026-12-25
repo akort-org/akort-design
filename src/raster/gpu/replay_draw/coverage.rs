@@ -183,9 +183,7 @@ fn eval_boolean(
 
 /// Bounds of the control points in frame pixels, as the CPU sizes its effects; `None` without a drawable path.
 pub(super) fn canvas_path_bounds(path: &PathData, canvas_ts: &CanvasTransform) -> Option<[f64; 4]> {
-    let path = path.to_tiny_skia_path()?;
-    let bounds = path.transform(canvas_ts.to_skia())?.bounds();
-    Some(canvas_ts.in_frame([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]))
+    canvas_ts.bounds_of(path)
 }
 
 /// Pixels of a mask of `size` that [`rasterize_path`] fills with 255; encodes nothing.

@@ -1,17 +1,19 @@
 //! Lookups, checks and the Boolean stroke mask behind the command loop.
 
-use tiny_skia::{Mask, Path, Point, Transform};
+use tiny_skia::{Mask, Point, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{StrokeAlign, Transform2D};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
+use crate::raster::coverage::Shape;
 use crate::raster::cpu::effects::ResolvedBgBlur;
 use crate::raster::cpu::{BooleanCoverage, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
+    BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
 };
 use crate::raster::effects::is_upright_glass;
 use crate::raster::effects::tent_reach_px;
+use crate::raster::outline::Outline;
 use crate::raster::paint::dilate_or_erode_alpha;
 use crate::raster::raster_shadow::lattice_reach_px;
 
@@ -136,11 +138,19 @@ pub(in crate::raster::cpu) fn path_data(dl: &DisplayList, id: PathId) -> DesignR
         .ok_or_else(|| DesignError::Internal(format!("display list has no path {}", id.0)))
 }
 
-/// The outline of a shadow's spread, which a recorder leaves out rather than empty.
-pub(super) fn spread_path_data(dl: &DisplayList, id: PathId) -> DesignResult<Path> {
-    path_data(dl, id)?
-        .to_tiny_skia_path()
-        .ok_or_else(|| DesignError::Internal(format!("spread path {} is empty", id.0)))
+/// The path with the rounded rect it was built from, where `view` sees it.
+pub(in crate::raster::cpu) fn shape(
+    dl: &DisplayList,
+    view: ReplayView,
+    path: PathId,
+    fill_rule: PathFillRule,
+    transform: Transform2D,
+) -> DesignResult<Shape<'_>> {
+    Ok(Shape {
+        outline: Outline::new(path_data(dl, path)?, dl.rounded_rect(path)),
+        fill_rule,
+        place: view.place(transform),
+    })
 }
 
 pub(super) fn resolve_bg_blur(
@@ -148,11 +158,12 @@ pub(super) fn resolve_bg_blur(
     view: ReplayView,
     spec: &BgBlurSpec,
 ) -> DesignResult<Option<ResolvedBgBlur>> {
-    let path = path_data(dl, spec.path)?.to_tiny_skia_path();
-    Ok(path.map(|path| ResolvedBgBlur {
-        path,
-        fill_rule: spec.fill_rule.to_skia(),
-        transform: view.canvas_ts(spec.transform),
+    let path = path_data(dl, spec.path)?;
+    Ok((!path.is_empty()).then(|| ResolvedBgBlur {
+        path: path.clone(),
+        rounded: dl.rounded_rect(spec.path),
+        fill_rule: spec.fill_rule,
+        place: view.place(spec.transform),
         radius: spec.radius,
         is_rect: spec.is_rect,
         is_upright: is_upright_glass(spec.transform),

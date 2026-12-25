@@ -1,13 +1,15 @@
 use image::{ImageFormat, Rgba, RgbaImage};
-use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
+use tiny_skia::{Pixmap, Transform};
 
 use super::super::PaintGeometry;
 use super::super::tests::assets::{OneAsset, Served, encode, oversized_png, small_jpeg, small_png};
 use super::*;
-use crate::ir::BlendMode;
-use crate::raster::display_list::{DisplayListBuilder, InlineImage, Placement};
+use crate::ir::{BlendMode, Transform2D};
+use crate::raster::coverage::Shape;
+use crate::raster::display_list::{DisplayListBuilder, InlineImage, PathData, PathFillRule};
 use crate::raster::exact::image_levels::{LevelBuilder, Premultiply};
 use crate::raster::paint::filter_texels;
+use crate::raster::transforms::skia_to_transform2d;
 use crate::traits::AssetLookup;
 
 const RED: [u8; 4] = [255, 0, 0, 255];
@@ -89,15 +91,18 @@ fn draw(
     let mut backend = CpuTinySkiaBackend::new(assets, budget.clone());
     let mut target = Pixmap::new(node * scale, node * scale).unwrap();
     let side = node as f32;
-    let area = Rect::from_xywh(0.0, 0.0, side, side).unwrap();
+    let area = PathData::rect([0.0, 0.0, side, side]);
+    let transform = Transform::from_scale(scale as f32, scale as f32);
     let geom = PaintGeometry {
-        path: &PathBuilder::from_rect(area),
-        fill_rule: FillRule::Winding,
-        transform: Transform::from_scale(scale as f32, scale as f32),
-        placement: Placement::Grid,
+        shape: Shape {
+            outline: (&area).into(),
+            fill_rule: PathFillRule::NonZero,
+            place: skia_to_transform2d(transform).into(),
+        },
+        is_sharp_rect: true,
+        transform,
         node_size: [side, side],
         rows: None,
-        origin: [0; 2],
     };
     let normal = BlendMode::Normal;
     let result = backend.dispatch_paint_fill(&dl, &mut target, None, geom, paint, normal, 1.0);
@@ -344,7 +349,8 @@ fn reduced_images_are_tapped_but_inline_images_stay_bilinear() {
 
     let mut backend = CpuTinySkiaBackend::new(&assets, RequestMemoryBudget::default());
     let mut target = Pixmap::new(1, 1).unwrap();
-    let (identity, normal) = (Transform::identity(), BlendMode::Normal);
+    let identity = (Transform2D::identity().into(), Transform::identity());
+    let normal = BlendMode::Normal;
     backend
         .draw_inline_image(&mut target, None, &inline, identity, [1.0; 2], normal, 1.0)
         .unwrap();

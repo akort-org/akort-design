@@ -1,10 +1,11 @@
 use kurbo::Affine;
-use tiny_skia::{FillRule, PathBuilder, PremultipliedColorU8, Rect};
+use tiny_skia::PremultipliedColorU8;
 
 use super::*;
 use crate::ir::ImageScaleMode;
 use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::Placement;
+use crate::raster::coverage::{Passes, Shape};
+use crate::raster::display_list::{PathData, PathFillRule};
 use crate::raster::exact::image_levels::ImageLevels;
 use crate::raster::exact::image_levels::ImagePlacement::{self, Crop, Fill, Fit, Tile};
 
@@ -43,15 +44,18 @@ fn draw(
     let budget = RequestMemoryBudget::default();
     let (node_w, node_h) = (width as f32, height as f32);
     let mut pixmap = Pixmap::new(width, height).unwrap();
-    let area = Rect::from_xywh(0.0, 0.0, node_w, node_h).unwrap();
+    let area = PathData::rect([0.0, 0.0, node_w, node_h]);
     let mut target = FillTarget {
         pixmap: &mut pixmap,
-        path: &PathBuilder::from_rect(area),
-        fill_rule: FillRule::Winding,
+        shape: Shape {
+            outline: (&area).into(),
+            fill_rule: PathFillRule::NonZero,
+            place: Transform2D::identity().into(),
+        },
+        passes: Passes::Mean,
+        is_sharp_rect: true,
         transform: Transform::identity(),
-        placement: Placement::Grid,
-        node_w,
-        node_h,
+        node_size: [node_w, node_h],
         clip_mask: None,
         rows,
         gradient: None,

@@ -1,3 +1,4 @@
+use crate::raster::coverage::Passes;
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
 use super::layer_bounds::LayerBounds;
@@ -568,6 +569,7 @@ fn many_small_isolated_layers_fit_the_work_cap_and_match_the_cpu() {
         let params = CpuReplayParams {
             viewport_ts: Transform::identity(),
             eff_scale: PLAIN_SCALE,
+            passes: Passes::Mean,
             band_cull_active: false,
             band_cull_pad_px: 0.0,
         };

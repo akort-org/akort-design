@@ -5,7 +5,7 @@ use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
-use crate::raster::display_list::RoundedOutline;
+use crate::raster::display_list::{PathData, RoundedOutline};
 use crate::raster::effects::UPRIGHT_SLACK;
 use crate::raster::exact::curve::{
     GridPoint, RectUse, RoundedRect, Segment, UNITS_PER_TEXEL, nearest_unit,
@@ -39,6 +39,7 @@ impl CanvasTransform {
     }
 
     /// For the same frame and paths that are in canvas texels already.
+    #[cfg(feature = "gpu")]
     pub fn of_canvas_paths(self) -> Self {
         Self {
             to_canvas: Affine::IDENTITY,
@@ -58,6 +59,13 @@ impl CanvasTransform {
     pub fn cropped_at(self, corner: [i32; 2]) -> Self {
         let origin = [0, 1].map(|axis: usize| self.origin[axis].saturating_add(corner[axis]));
         Self { origin, ..self }
+    }
+
+    /// The box of a path in texels of the frame; `None` for one without points or beyond f32.
+    pub fn bounds_of(&self, path: &PathData) -> Option<[f64; 4]> {
+        let path = path.to_tiny_skia_path()?;
+        let bounds = path.transform(self.to_skia())?.bounds();
+        Some(self.in_frame([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]))
     }
 
     /// `[x0, y0, x1, y1]` of the canvas in texels of the frame.
@@ -117,6 +125,7 @@ impl CanvasTransform {
         (0.5 * (a + b + spread)).sqrt()
     }
 
+    #[cfg(feature = "gpu")]
     pub(in crate::raster) fn is_finite(&self) -> bool {
         self.to_canvas.is_finite()
     }

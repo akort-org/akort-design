@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, FillRule, FilterQuality, Mask, MaskType, Path, Pixmap, PixmapPaint,
-    Point, PremultipliedColorU8, Transform,
+    BlendMode as SkiaBlendMode, FilterQuality, Mask, MaskType, Pixmap, PixmapPaint, Point,
+    PremultipliedColorU8, Transform,
 };
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
-use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList, Placement};
+use crate::raster::coverage::Shape;
+use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList};
 use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::{luminance, masked};
 use crate::raster::masks::{intersect_mask_in_place, mask_nonzero_bounds};
@@ -16,7 +17,7 @@ use crate::raster::paint;
 use crate::raster::surface::lerp_premul_pixel;
 
 use super::effects::ResolvedBgBlur;
-use super::row_cull::fill_mask_rows;
+use super::replay::shape;
 use super::{BooleanCacheEntry, BooleanCoverage, CpuTinySkiaBackend, ReplayView};
 
 enum LayerKind {
@@ -220,17 +221,13 @@ impl CpuTinySkiaBackend<'_> {
     pub(super) fn push_clip(
         &mut self,
         s: &mut SurfaceStack<'_>,
-        (path, placement): (Option<&Path>, Placement),
-        fill_rule: FillRule,
-        transform: Transform,
+        shape: Shape<'_>,
         inverted: bool,
     ) -> DesignResult<()> {
         let (width, height) = s.size();
         let rows = self.surface_rows(s.view(), height);
         let (mut mask, res) = self.alloc_mask_evicting(width, height)?;
-        if let Some(path) = path {
-            fill_mask_rows(&mut mask, path, fill_rule, transform, placement, rows);
-        }
+        shape.fill_mask(&mut mask, self.passes, rows)?;
         if inverted {
             mask.invert();
         }
@@ -295,7 +292,7 @@ impl CpuTinySkiaBackend<'_> {
         };
 
         if let Some(radius) = layer_blur_radius {
-            self.blur_layer(dl, &mut layer, view, radius)?;
+            self.blur_layer(&mut layer, view, radius)?;
         }
 
         let has_bg_blur = bg_blurs
@@ -570,14 +567,14 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         s: &mut SurfaceStack<'_>,
         kind: MaskKind,
-        vector_mask: Option<(&Path, FillRule, Transform)>,
+        vector_mask: Option<Shape<'_>>,
     ) -> DesignResult<()> {
         let (width, height) = s.size();
         let mask_type = match kind {
             MaskKind::Vector => {
                 let (mut mask, mask_res) = self.alloc_mask_evicting(width, height)?;
-                if let Some((path, fill_rule, transform)) = vector_mask {
-                    paint::fill_mask(&mut mask, path, fill_rule, transform, Placement::Grid);
+                if let Some(shape) = vector_mask {
+                    shape.fill_mask(&mut mask, self.passes, None)?;
                 }
                 return self.push_mask_content(s, mask, mask_res, true);
             }
@@ -734,21 +731,12 @@ impl CpuTinySkiaBackend<'_> {
                 fill_rule,
                 transform,
             } => {
-                let data = dl.path(*path).ok_or_else(|| {
-                    DesignError::Internal(format!("display list has no path {}", path.0))
-                })?;
-                let Some(leaf_path) = data.to_tiny_skia_path() else {
+                let leaf = shape(dl, view, *path, *fill_rule, *transform)?;
+                if leaf.outline.is_empty() {
                     return Ok(None);
-                };
+                }
                 let (mut mask, res) = self.alloc_mask_evicting(size.0, size.1)?;
-                let ts = view.canvas_ts(*transform);
-                paint::fill_mask(
-                    &mut mask,
-                    &leaf_path,
-                    fill_rule.to_skia(),
-                    ts,
-                    data.placement,
-                );
+                leaf.fill_mask(&mut mask, self.passes, None)?;
                 Ok(Some((mask, res)))
             }
             BooleanExpr::Combine { op, children } => {

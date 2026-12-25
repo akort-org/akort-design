@@ -1,12 +1,9 @@
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, FilterQuality, Paint as SkiaPaint, Path, Pixmap, Shader,
+    BlendMode as SkiaBlendMode, FilterQuality, Paint as SkiaPaint, Pixmap, Rect, Shader,
     SpreadMode, Transform,
 };
 
-use super::{
-    FillTarget, color_to_skia, composite_custom_blend, crop_to_rows, fill_mask,
-    is_custom_blend_mode, map_blend_mode, placed,
-};
+use super::{FillTarget, straight_bytes};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, GradientStop, Paint, PaintKind,
@@ -15,11 +12,9 @@ use crate::ir::{
 use crate::raster::exact::gradient::{GradientShape, GradientSpace, GradientTable, dithered_texel};
 use crate::raster::exact::image_levels::{ImageSpace, stored};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{PASS_COUNT, store};
-use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
-use crate::raster::{
-    alloc_budgeted_mask, alloc_budgeted_pixmap, push_diagnostic_dedup_into, transform2d_to_skia,
-};
+use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, store};
+use crate::raster::transforms::transform2d_to_affine;
+use crate::raster::{alloc_budgeted_pixmap, push_diagnostic_dedup_into, transform2d_to_skia};
 
 pub fn sort_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, ColorRgba)> {
     let mut sorted: Vec<(f32, ColorRgba)> = stops
@@ -110,8 +105,6 @@ pub(crate) fn has_no_gradient_space(
 #[derive(Clone, Copy)]
 pub(crate) struct GradientSource<'a> {
     pub(crate) table: &'a GradientTable,
-    /// Canvas texel at the first pixel of the target.
-    pub(crate) origin: [i32; 2],
     pub(crate) rounding: FigmaRounding,
 }
 
@@ -119,46 +112,24 @@ pub(crate) struct GradientSource<'a> {
 struct PlacedGradient<'a> {
     source: GradientSource<'a>,
     space: GradientSpace,
+    /// Canvas texel at the first pixel of the target.
+    origin: [i32; 2],
     opacity: f32,
     noise: &'static NoiseTile,
 }
 
 impl PlacedGradient<'_> {
-    /// The stored colour at the centre of a pixel.
-    fn texel(&self, [x, y]: [u32; 2]) -> [u8; 4] {
-        let GradientSource {
-            table,
-            origin,
-            rounding,
-        } = self.source;
-        let position = self.space.position([x as f32 + 0.5, y as f32 + 0.5]);
+    /// The stored colour at the sample of a pass.
+    fn texel(&self, [x, y]: [u32; 2], pass: usize) -> [u8; 4] {
+        let GradientSource { table, rounding } = self.source;
+        let [across, down] = SAMPLE_OFFSETS_SIXTEENTHS[pass].map(|part| f32::from(part) / 16.0);
+        let position = self.space.position([x as f32 + across, y as f32 + down]);
         // The tile wraps at a power of two, so the cast keeps the phase of negative texels.
-        let texel = |axis: usize, at: u32| origin[axis].wrapping_add_unsigned(at).cast_unsigned();
+        let texel =
+            |axis: usize, at: u32| self.origin[axis].wrapping_add_unsigned(at).cast_unsigned();
         let noise = self.noise.units_at(texel(0, x), texel(1, y));
         dithered_texel(table.sample(position), self.opacity, noise, rounding)
     }
-}
-
-pub(super) fn transformed_path_clamped_rect(
-    path: &Path,
-    transform: Transform,
-    canvas_w: u32,
-    canvas_h: u32,
-) -> Option<(i32, i32, u32, u32)> {
-    let transformed = path.clone().transform(transform)?;
-    let b = transformed.bounds();
-    let min_x = (b.left().floor() as i32).saturating_sub(1).max(0);
-    let min_y = (b.top().floor() as i32).saturating_sub(1).max(0);
-    let max_x = (b.right().ceil() as i32)
-        .saturating_add(1)
-        .min(canvas_w as i32);
-    let max_y = (b.bottom().ceil() as i32)
-        .saturating_add(1)
-        .min(canvas_h as i32);
-    if min_x >= max_x || min_y >= max_y {
-        return None;
-    }
-    Some((min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32))
 }
 
 /// Lengths of the shortest and longest axis of a unit circle under `ts`.
@@ -198,45 +169,20 @@ pub(crate) enum PaintImage<'i> {
     Inline(&'i Pixmap),
 }
 
-/// Averages what the four passes store in each pixel of `out`, whose top left corner is canvas pixel `origin`.
-fn sample_passes(
-    out: &mut Pixmap,
-    origin: [i32; 2],
-    level: &Pixmap,
+/// What an image stores for the sample of a pass in a pixel; `None` beside the image.
+fn image_texel(
+    texels: &[[u8; 4]],
     space: &ImageSpace,
     opacity: f32,
-) {
-    let texels = level.data().as_chunks::<4>().0;
-    let (width, out_width) = (level.width() as usize, out.width() as usize);
-    for (index, pixel) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let at = [
-            origin[0] + (index % out_width) as i32,
-            origin[1] + (index / out_width) as i32,
-        ];
-        if let Some(kernel) = &space.cubic {
-            let load = |x: u32, y: u32| texels[y as usize * width + x as usize];
-            let mut sums = [2_u16; 4];
-            for pass in 0..PASS_COUNT {
-                let Some(color) = space.filtered(kernel, (at, pass), load) else {
-                    continue;
-                };
-                for (sum, channel) in sums.iter_mut().zip(color) {
-                    *sum += u16::from(store(channel * opacity));
-                }
-            }
-            *pixel = sums.map(|sum| (sum / 4) as u8);
-            continue;
-        }
-        let mut sums = [2_u16; 4];
-        let read = (0..PASS_COUNT).filter_map(|pass| space.texel(at, pass));
-        for [x, y] in read {
-            let source = stored(texels[y as usize * width + x as usize], opacity);
-            for (sum, channel) in sums.iter_mut().zip(source) {
-                *sum += u16::from(channel);
-            }
-        }
-        *pixel = sums.map(|sum| (sum / 4) as u8);
+    (at, pass): ([i32; 2], usize),
+) -> Option<[u8; 4]> {
+    let load = |x: u32, y: u32| texels[y as usize * space.size[0] as usize + x as usize];
+    if let Some(kernel) = &space.cubic {
+        let color = space.filtered(kernel, (at, pass), load)?;
+        return Some(color.map(|channel| store(channel * opacity)));
     }
+    let [x, y] = space.texel(at, pass)?;
+    Some(stored(load(x, y), opacity))
 }
 
 fn fill_with_placed_image(
@@ -246,64 +192,55 @@ fn fill_with_placed_image(
     opacity: f32,
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
-    fill_with_texels(target, blend_mode, |out, [left, top], _| {
-        let origin = [left, top].map(u32::cast_signed);
-        sample_passes(out, origin, level, space, opacity);
-        Ok(())
-    })
+    let texels = level.data().as_chunks::<4>().0;
+    let passes = target.passes;
+    let texel = |at: [u32; 2]| {
+        let at = at.map(u32::cast_signed);
+        passes.mean(|pass| image_texel(texels, space, opacity, (at, pass)).unwrap_or_default())
+    };
+    let has_wide_pixels = (space.cubic.as_ref()).is_some_and(|kernel| kernel.texels_per_px == 2);
+    if !(target.is_sharp_rect && has_wide_pixels) {
+        return target.fill_with(blend_mode, |at| Some(texel(at)));
+    }
+    // Figma takes the coverage where it takes the colour: once per pass and output pixel. That point lies half a texel beside the sample of each of its four texels.
+    let place = target.shape.place;
+    for part in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+        target.shape.place = place.moved(part.map(|half| f64::from(half) - 0.5));
+        target.fill_with(blend_mode, |at| {
+            let is_in_part = (0..2).all(|axis: usize| {
+                let canvas = place.origin()[axis].wrapping_add_unsigned(at[axis]);
+                canvas & 1 == part[axis]
+            });
+            is_in_part.then(|| texel(at))
+        })?;
+    }
+    target.shape.place = place;
+    Ok(())
 }
 
-/// Fills with one colour per canvas pixel, which `paint` writes for a part of the canvas.
-///
-/// `paint` also gets the corner of that part and the path in canvas pixels.
-fn fill_with_texels(
+/// Stretches pixels of the scene itself over the node, with one filtered colour per canvas pixel.
+fn fill_with_inline_image(
     target: &mut FillTarget<'_>,
+    pixels: &Pixmap,
+    opacity: f32,
     blend_mode: BlendMode,
-    paint: impl FnOnce(&mut Pixmap, [u32; 2], &Path) -> DesignResult<()>,
 ) -> DesignResult<()> {
-    let Some((rx, ry, rw, rh)) = transformed_path_clamped_rect(
-        target.path,
-        target.transform,
-        target.pixmap.width(),
-        target.pixmap.height(),
-    ) else {
-        return Ok(());
+    let [width, height] = target.size();
+    let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, width, height)?;
+    let mut paint = SkiaPaint {
+        shader: build_inline_shader(pixels, target.node_size, target.transform, opacity),
+        blend_mode: SkiaBlendMode::Source,
+        anti_alias: false,
+        ..SkiaPaint::default()
     };
-    let (left, mut top) = (rx as u32, ry as u32);
-    let mut bottom = top + rh;
-    if let Some((first, end)) = target.rows {
-        top = top.max(first);
-        bottom = bottom.min(end);
+    paint.shader.transform(target.transform);
+    if let Some(all) = Rect::from_xywh(0.0, 0.0, width as f32, height as f32) {
+        scratch.fill_rect(all, &paint, Transform::identity(), None);
     }
-    if top >= bottom {
-        return Ok(());
-    }
-    let Some(device_path) = placed(target.path, target.transform, target.placement) else {
-        return Ok(());
-    };
-    let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, rw, bottom - top)?;
-    paint(&mut scratch, [left, top], &device_path)?;
-    let shader = tiny_skia::Pattern::new(
-        scratch.as_ref(),
-        SpreadMode::Pad,
-        FilterQuality::Nearest,
-        1.0,
-        Transform::from_translate(left as f32, top as f32),
-    );
-    let mut device_target = FillTarget {
-        pixmap: target.pixmap,
-        path: &device_path,
-        fill_rule: target.fill_rule,
-        transform: Transform::identity(),
-        placement: target.placement,
-        node_w: target.node_w,
-        node_h: target.node_h,
-        clip_mask: target.clip_mask,
-        rows: target.rows,
-        gradient: None,
-        budget: target.budget,
-    };
-    fill_path_with_shader(&mut device_target, shader, blend_mode)
+    let texels = scratch.data().as_chunks::<4>().0;
+    target.fill_with(blend_mode, |[x, y]| {
+        Some(texels[y as usize * width as usize + x as usize])
+    })
 }
 
 fn fill_with_image(
@@ -312,79 +249,14 @@ fn fill_with_image(
     paint: &Paint,
     opacity: f32,
 ) -> DesignResult<()> {
-    let pixels = match image {
+    match image {
         PaintImage::Placed(level, space) => {
-            return fill_with_placed_image(target, level, space, opacity, paint.blend_mode);
+            fill_with_placed_image(target, level, space, opacity, paint.blend_mode)
         }
-        PaintImage::Inline(pixels) => pixels,
-    };
-    let node_size = [target.node_w, target.node_h];
-    let shader = build_inline_shader(pixels, node_size, target.transform, opacity);
-    fill_path_with_shader(target, shader, paint.blend_mode)
-}
-
-fn fill_path_with_shader(
-    target: &mut FillTarget<'_>,
-    shader: Shader<'_>,
-    blend_mode: BlendMode,
-) -> DesignResult<()> {
-    if !is_custom_blend_mode(blend_mode) {
-        let mut paint = SkiaPaint {
-            shader,
-            blend_mode: map_blend_mode(blend_mode),
-            anti_alias: true,
-            ..SkiaPaint::default()
-        };
-        let cropped = target.rows.and_then(|(top, bottom)| {
-            crop_to_rows(target.path, target.transform, target.placement, top..bottom)
-        });
-        let Some(path) =
-            cropped.or_else(|| placed(target.path, target.transform, target.placement))
-        else {
-            return Ok(());
-        };
-        paint.shader.transform(target.transform);
-        target.pixmap.fill_path(
-            &path,
-            &paint,
-            target.fill_rule,
-            Transform::identity(),
-            target.clip_mask,
-        );
-        return Ok(());
+        PaintImage::Inline(pixels) => {
+            fill_with_inline_image(target, pixels, opacity, paint.blend_mode)
+        }
     }
-
-    let Some((rx, ry, rw, rh)) = transformed_path_clamped_rect(
-        target.path,
-        target.transform,
-        target.pixmap.width(),
-        target.pixmap.height(),
-    ) else {
-        return Ok(());
-    };
-    let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, rw, rh)?;
-    let local_ts = target.transform.post_translate(-(rx as f32), -(ry as f32));
-    let Some(path) = placed(target.path, local_ts, target.placement) else {
-        return Ok(());
-    };
-    let mut paint = SkiaPaint {
-        shader,
-        blend_mode: SkiaBlendMode::SourceOver,
-        anti_alias: true,
-        ..SkiaPaint::default()
-    };
-    paint.shader.transform(local_ts);
-    scratch.fill_path(&path, &paint, target.fill_rule, Transform::identity(), None);
-    composite_custom_blend(
-        target.pixmap,
-        &scratch,
-        rx,
-        ry,
-        1.0,
-        blend_mode,
-        target.clip_mask,
-    );
-    Ok(())
 }
 
 /// Reported by both renderers, which then leave the paint out.
@@ -397,7 +269,7 @@ pub(crate) fn unplaced_gradient_diagnostic() -> CapabilityDiagnostic {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Fills with a gradient whose colour is evaluated once per canvas pixel, at its centre.
+/// Fills with a gradient whose colour is evaluated at every sample.
 fn fill_with_gradient(
     target: &mut FillTarget<'_>,
     shape: GradientShape,
@@ -413,33 +285,21 @@ fn fill_with_gradient(
     let source = target.gradient.ok_or_else(|| {
         DesignError::Internal("a gradient fill came without its colour table".to_owned())
     })?;
-    let node_to_canvas = transform2d_to_affine(skia_to_transform2d(target.transform));
-    let node_size = [target.node_w, target.node_h];
-    let paint = transform2d_to_affine(paint);
-    let Some(space) = GradientSpace::new(shape, node_to_canvas, node_size, paint) else {
+    let (place, paint) = (target.shape.place, transform2d_to_affine(paint));
+    let Some(space) = GradientSpace::new(shape, place.to_canvas(), target.node_size, paint) else {
         push_diagnostic_dedup_into(diagnostics, unplaced_gradient_diagnostic());
         return Ok(());
     };
-    let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
     let gradient = PlacedGradient {
         source,
-        space,
+        space: space.seen_from(place.origin()),
+        origin: place.origin(),
         opacity,
-        noise,
+        noise: NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?,
     };
-    let (budget, fill_rule, placement) = (target.budget, target.fill_rule, target.placement);
-    fill_with_texels(target, blend_mode, |out, [left, top], path| {
-        let (width, height) = (out.width(), out.height());
-        let (mut covered, _reservation) = alloc_budgeted_mask(budget, width, height)?;
-        let to_part = Transform::from_translate(-(left as f32), -(top as f32));
-        fill_mask(&mut covered, path, fill_rule, to_part, placement);
-        let texels = out.data_mut().as_chunks_mut::<4>().0.iter_mut();
-        for (index, (texel, cover)) in (0_u32..).zip(texels.zip(covered.data())) {
-            if *cover > 0 {
-                *texel = gradient.texel([left + index % width, top + index / width]);
-            }
-        }
-        Ok(())
+    let passes = target.passes;
+    target.fill_with(blend_mode, |at| {
+        Some(passes.mean(|pass| gradient.texel(at, pass)))
     })
 }
 
@@ -469,8 +329,7 @@ pub(crate) fn paint_fill(
         };
     match &paint.kind {
         PaintKind::Solid { color, .. } => {
-            let shader = Shader::SolidColor(color_to_skia(*color, opacity));
-            fill_path_with_shader(target, shader, paint.blend_mode)
+            target.fill_solid(paint.blend_mode, straight_bytes(*color, opacity))
         }
         PaintKind::GradientLinear {
             stops, transform, ..

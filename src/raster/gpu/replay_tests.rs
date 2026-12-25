@@ -1,3 +1,4 @@
+use crate::raster::coverage::Passes;
 use std::collections::HashSet;
 
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
@@ -108,6 +109,7 @@ pub(in crate::raster::gpu) fn cpu_render(
     let params = CpuReplayParams {
         viewport_ts: Transform::identity(),
         eff_scale: 1.0,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };

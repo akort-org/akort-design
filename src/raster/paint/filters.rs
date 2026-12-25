@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use tiny_skia::{Mask, Pixmap};
 
+use super::fill::mixed;
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, FigmaRounding, ImageFilters};
 use crate::raster::RequestMemoryBudget;
@@ -70,21 +71,13 @@ fn composite_pixels(
         let from = ((y - offset_y) * src_w + (left - offset_x)) as usize;
         let to = (y * dst_w + left) as usize..(y * dst_w + right) as usize;
         for (at, source) in to.zip(&sources[from..]) {
-            let covered = coverage.map_or(255, |data| u32::from(data[at]));
+            let covered = coverage.map_or(255, |data| data[at]);
             if covered == 0 || *source == [0; 4] {
                 continue;
             }
             let below = targets[at];
             let result = blended(*source, below);
-            targets[at] = if covered == 255 {
-                result
-            } else {
-                std::array::from_fn(|c| {
-                    let sum =
-                        u32::from(result[c]) * covered + u32::from(below[c]) * (255 - covered);
-                    ((sum + 127) / 255) as u8
-                })
-            };
+            targets[at] = mixed(result, below, covered);
         }
     }
 }

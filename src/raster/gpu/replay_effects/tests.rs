@@ -1,3 +1,4 @@
+use crate::raster::coverage::Passes;
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
 use super::super::GpuWorkTracker;
@@ -146,6 +147,7 @@ fn cpu_render_at(dl: &DisplayList, factor: u32) -> Vec<u8> {
     let params = CpuReplayParams {
         viewport_ts: Transform::from_scale(factor as f32, factor as f32),
         eff_scale: factor as f32,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };

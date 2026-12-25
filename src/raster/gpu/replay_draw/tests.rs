@@ -1,5 +1,6 @@
 //! Shapes on whole pixels, where 4x MSAA and the CPU's analytic coverage must agree.
 
+use crate::raster::coverage::Passes;
 use std::io::Cursor;
 
 use tiny_skia::{PathBuilder, Pixmap};
@@ -101,6 +102,7 @@ pub(super) fn assert_parity(
     let params = CpuReplayParams {
         viewport_ts: Transform::from_scale(2.0, 2.0),
         eff_scale: 2.0,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };

@@ -18,23 +18,30 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use tiny_skia::{FillRule, Mask, Path, Pixmap, Transform};
+use tiny_skia::{Mask, Pixmap, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, FigmaRounding, Transform2D, extend_diagnostics_dedup};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::{BooleanId, DisplayList, StrokeAlignClip};
+use crate::raster::coverage::Passes;
+use crate::raster::display_list::{
+    BooleanId, DisplayList, PathData, PathFillRule, StrokeAlignClip,
+};
 use crate::raster::exact::gradient::GradientTable;
 use crate::raster::exact::image_levels::ImageSampling;
+use crate::raster::outline::CanvasTransform;
 use crate::raster::transform2d_to_skia;
+use crate::raster::transforms::skia_to_transform2d;
 use crate::traits::AssetLookup;
 
+use effects::CanvasFrame;
 use row_cull::VisibleRows;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CpuReplayParams {
     pub(crate) viewport_ts: Transform,
     pub(crate) eff_scale: f32,
+    pub(crate) passes: Passes,
     pub(crate) band_cull_active: bool,
     pub(crate) band_cull_pad_px: f32,
 }
@@ -44,9 +51,25 @@ pub(crate) struct CpuReplayParams {
 struct ReplayView {
     viewport_ts: Transform,
     roi_offset: (f32, f32),
+    frame: CanvasFrame,
 }
 
 impl ReplayView {
+    /// A surface at `roi_offset` of the root of a list with these `crop_bounds`.
+    fn new(viewport_ts: Transform, roi_offset: (f32, f32), crop_bounds: [f32; 4]) -> Self {
+        Self {
+            viewport_ts,
+            roi_offset,
+            frame: CanvasFrame::new(viewport_ts, roi_offset, crop_bounds),
+        }
+    }
+
+    /// Where a shape lies on the canvas, on the same grid for every band and layer.
+    fn place(&self, scene_ts: Transform2D) -> CanvasTransform {
+        let viewport = skia_to_transform2d(self.frame.viewport(self.viewport_ts));
+        CanvasTransform::new(viewport, scene_ts, self.frame.texel())
+    }
+
     fn canvas_ts(&self, scene_ts: Transform2D) -> Transform {
         let ts = self.viewport_ts.pre_concat(transform2d_to_skia(scene_ts));
         let (ox, oy) = self.roi_offset;
@@ -60,17 +83,18 @@ impl ReplayView {
     fn shifted(&self, dx: i32, dy: i32) -> Self {
         let (ox, oy) = self.roi_offset;
         Self {
-            viewport_ts: self.viewport_ts,
             roi_offset: (ox + dx as f32, oy + dy as f32),
+            frame: self.frame.shifted(dx, dy),
+            ..*self
         }
     }
 }
 
 struct CachedStroke {
-    stroke_path: Path,
-    fill_rule: FillRule,
+    stroke_path: PathData,
+    fill_rule: PathFillRule,
     align_clip: StrokeAlignClip,
-    arrow_caps_path: Option<Path>,
+    arrow_caps_path: Option<PathData>,
     _res: MemoryReservation,
 }
 
@@ -92,6 +116,7 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     assets: &'a dyn AssetLookup,
     budget: RequestMemoryBudget,
     eff_scale: f32,
+    passes: Passes,
     pub(super) rounding: FigmaRounding,
     pub(super) sampling: ImageSampling,
     gradient_tables: HashMap<[u8; 32], (Arc<GradientTable>, MemoryReservation)>,
@@ -112,6 +137,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             assets,
             budget,
             eff_scale: 1.0,
+            passes: Passes::Mean,
             rounding: FigmaRounding::DEFAULT,
             sampling: ImageSampling::Nearest,
             gradient_tables: HashMap::new(),
@@ -168,6 +194,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<()> {
         self.eff_scale = params.eff_scale;
+        self.passes = params.passes;
         self.boolean_cache = None;
         let identity = (
             display_list.commands.as_ptr() as usize,
@@ -260,6 +287,7 @@ mod tests {
         let eff_scale = f32::from(scale);
         let params = CpuReplayParams {
             viewport_ts: Transform::from_scale(eff_scale, eff_scale),
+            passes: Passes::Mean,
             eff_scale,
             band_cull_active,
             band_cull_pad_px: 0.0,

@@ -1,3 +1,4 @@
+use crate::raster::coverage::Passes;
 use std::ops::Range;
 
 use tiny_skia::Path;
@@ -193,6 +194,7 @@ fn replay(
     let params = CpuReplayParams {
         viewport_ts: Transform::from_translate(0.0, -(top as f32)).pre_concat(whole),
         eff_scale: SCALE,
+        passes: Passes::Mean,
         band_cull_active: band.is_some(),
         band_cull_pad_px: 0.0,
     };
@@ -599,11 +601,7 @@ fn every_band_reads_the_formula_at_the_same_canvas_rows() {
     let whole = Transform::from_scale(SCALE, SCALE).pre_translate(-crop[0], -crop[1]);
     let frame = |rows: f32, roi_offset| {
         let viewport_ts = Transform::from_translate(0.0, -rows).pre_concat(whole);
-        let view = ReplayView {
-            viewport_ts,
-            roi_offset,
-        };
-        CanvasFrame::new(view, [crop[0], crop[1], 90.0, 70.0])
+        CanvasFrame::new(viewport_ts, roi_offset, [crop[0], crop[1], 90.0, 70.0])
     };
     let first = frame(0.0, (0.0, 0.0));
     assert_eq!(first.origin, [0, 0]);

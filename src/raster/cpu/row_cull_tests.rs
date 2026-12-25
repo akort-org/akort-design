@@ -1,3 +1,4 @@
+use crate::raster::coverage::Passes;
 use tiny_skia::{Path, PathBuilder, Pixmap, Rect, Transform};
 
 use super::*;
@@ -211,6 +212,7 @@ fn replay(dl: &DisplayList, scale: f32, ty: f32, rows: Option<Range<u32>>) -> Pi
     let params = CpuReplayParams {
         viewport_ts: Transform::from_row(scale, 0.0, 0.0, scale, 0.0, ty),
         eff_scale: scale,
+        passes: Passes::Mean,
         band_cull_active: false,
         band_cull_pad_px: 0.0,
     };
@@ -284,10 +286,7 @@ fn round_rect_sources_are_culled_like_their_path() {
         top: 0.0,
         bottom: 24.0,
     });
-    let view = ReplayView {
-        viewport_ts: Transform::identity(),
-        roi_offset: (0.0, 0.0),
-    };
+    let view = ReplayView::new(Transform::identity(), (0.0, 0.0), [0.0; 4]);
     let next = |dl, idx| backend.index_after_hidden(dl, idx, view).unwrap();
     let shadows = (0..paths.commands.len()).filter(|&idx| {
         matches!(

@@ -626,6 +626,30 @@ fn assert_same_pixels(label: &str, got: &RgbaImage, want: &RgbaImage) {
     }
 }
 
+/// Coverage counted in samples, sixteen for a pixel at 2x, lies this far from the exact area that resvg takes.
+const SAMPLED_EDGE: u8 = 35;
+
+/// An icon drawn as shapes of the scene, against resvg: only edges differ, by what sampling does to them.
+fn assert_same_shapes(label: &str, got: &RgbaImage, want: &RgbaImage) {
+    assert_eq!(
+        (got.width, got.height),
+        (want.width, want.height),
+        "{label}"
+    );
+    let premultiplied = |[r, g, b, a]: [u8; 4]| {
+        let under = |channel: u8| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;
+        [under(r), under(g), under(b), a]
+    };
+    let pixels = |image: &RgbaImage| image.pixels.as_chunks::<4>().0.to_vec();
+    let (got, want) = (pixels(got), pixels(want));
+    let differences = got.iter().zip(&want).map(|(got, want)| {
+        let (got, want) = (premultiplied(*got), premultiplied(*want));
+        (0..4).map(|c| got[c].abs_diff(want[c])).max().unwrap_or(0)
+    });
+    let largest = differences.max().unwrap_or(0);
+    assert!(largest <= SAMPLED_EDGE, "{label}: off by {largest}");
+}
+
 /// Independent of the crate under test: resvg at 2x plus the export rounding of `figma_bytes`.
 fn direct_resvg_2x(svg: &str, background: tiny_skia::Color) -> RgbaImage {
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("valid usvg tree");
@@ -873,7 +897,7 @@ fn clipped_icon_shapes_match_resvg() {
     for filled in [false, true] {
         let native = render_shapes("shapes", true, filled);
         let verbatim = render_shapes("shapes-verbatim", true, filled);
-        assert_same_pixels(&format!("clipped, filled {filled}"), &native, &verbatim);
+        assert_same_shapes(&format!("clipped, filled {filled}"), &native, &verbatim);
     }
 
     // The circle hides the rect all along this corner, so any red there is conflated clip coverage.
@@ -892,10 +916,10 @@ fn clipped_icon_shapes_match_resvg() {
 fn unclipped_icon_shapes_over_an_opaque_frame_match_resvg() {
     let native = render_shapes("shapes", false, true);
     let verbatim = render_shapes("shapes-verbatim", false, true);
-    assert_same_pixels("unclipped vs resvg route", &native, &verbatim);
+    assert_same_shapes("unclipped vs resvg route", &native, &verbatim);
     let svg = SvgIcons.resolve_svg("shapes").expect("shapes icon");
     let direct = direct_resvg_2x(svg, tiny_skia::Color::WHITE);
-    assert_same_pixels("unclipped vs direct resvg", &native, &direct);
+    assert_same_shapes("unclipped vs direct resvg", &native, &direct);
 }
 
 #[test]
@@ -906,9 +930,9 @@ fn thin_icon_strokes_match_resvg() {
         let svg = SvgIcons.resolve_svg(name).expect("small thin icon");
         let at_2x = render_icon_scene(name, small_bounds, None, memory_ceiling_budget());
         let routed = render_icon_scene(&verbatim, small_bounds, None, memory_ceiling_budget());
-        assert_same_pixels(&format!("{name} 2x route"), &at_2x.image, &routed.image);
+        assert_same_shapes(&format!("{name} 2x route"), &at_2x.image, &routed.image);
         let direct = direct_resvg_2x(svg, tiny_skia::Color::TRANSPARENT);
-        assert_same_pixels(&format!("{name} 2x direct"), &at_2x.image, &direct);
+        assert_same_shapes(&format!("{name} 2x direct"), &at_2x.image, &direct);
     }
 
     let bounds = [0.0, 0.0, STROKE_W as f32, STROKE_H as f32];
@@ -928,7 +952,7 @@ fn thin_icon_strokes_match_resvg() {
             .filter(|p| p[3] > 0);
         assert!(inked.count() > 1_000, "{name}: the lines are missing");
         let routed = render_icon_scene(&verbatim, bounds, None, ample());
-        assert_same_pixels(&format!("{name} 2x route"), &at_2x.image, &routed.image);
+        assert_same_shapes(&format!("{name} 2x route"), &at_2x.image, &routed.image);
 
         let tight = || forced_1x_budget(&at_2x.image);
         let at_1x = render_icon_scene(name, bounds, None, tight());

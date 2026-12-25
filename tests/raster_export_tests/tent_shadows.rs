@@ -8,7 +8,7 @@ use akort_design::ir::{
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
-use akort_design::raster::exact::{FigmaRounding, PASS_COUNT, dithered, over, pass_store, store};
+use akort_design::raster::exact::{FigmaRounding, blend_passes, dithered, over, pass_store, store};
 use akort_design::raster::{RasterOptions, RasterOutput, Rasterizer};
 
 /// What every render of the CPU says.
@@ -93,19 +93,14 @@ fn assert_formula_in_every_band(rounding: FigmaRounding) {
     let tables = shadow.tables(0..2 * width as i32, 0..2 * height as i32);
     let color = [INK.r * INK.a, INK.g * INK.a, INK.b * INK.a, INK.a];
     let noise = NoiseTile::get().unwrap();
-    let texel = |column: i32, row: i32, channel: usize| {
-        let sum: usize = (0..PASS_COUNT)
-            .map(|pass| {
-                let strength = tables.evaluate(column, row, pass);
-                if strength <= 0.0 {
-                    return 255;
-                }
-                let offset = noise.at(column as u32, row as u32);
-                let source = dithered(color.map(|c| c * strength), offset).map(store);
-                usize::from(over(source, [255; 4])[channel])
-            })
-            .sum();
-        ((sum + PASS_COUNT / 2) / PASS_COUNT) as u8
+    let texel = |column: i32, row: i32, channel: usize, pass: usize| {
+        let strength = tables.evaluate(column, row, pass);
+        if strength <= 0.0 {
+            return 255;
+        }
+        let offset = noise.at(column as u32, row as u32);
+        let source = dithered(color.map(|c| c * strength), offset).map(store);
+        over(source, [255; 4])[channel]
     };
     // Columns beside the card, from the first to the last row, so every band and seam is seen.
     let mut darkest = 255;
@@ -115,8 +110,10 @@ fn assert_formula_in_every_band(rounding: FigmaRounding) {
             for channel in 0..3 {
                 let (left, top) = (2 * px as i32, 2 * py as i32);
                 let texels = [(0, 0), (1, 0), (0, 1), (1, 1)];
-                let want = texels.map(|(dx, dy)| texel(left + dx, top + dy, channel));
-                let want = pass_store(want, rounding);
+                let want = blend_passes(std::array::from_fn(|pass| {
+                    let stored = texels.map(|(dx, dy)| texel(left + dx, top + dy, channel, pass));
+                    pass_store(stored, rounding)
+                }));
                 let got = out.image.pixels[at + channel];
                 assert_eq!(got, want, "{rounding:?}: channel {channel} at {px}, {py}");
                 darkest = darkest.min(got);

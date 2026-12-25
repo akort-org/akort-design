@@ -1,17 +1,17 @@
 //! Text whose glyphs overlap, blended once where they do.
 
-use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Point, Rect, Transform};
+use tiny_skia::{Mask, Pixmap, Point, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::BlendMode;
-use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd, Placement};
+use crate::ir::{BlendMode, Transform2D};
+use crate::raster::coverage::Shape;
+use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd, PathData, PathFillRule};
 use crate::raster::masks::intersect_mask_in_place;
 
 use super::CpuTinySkiaBackend;
 use super::compositing::SurfaceStack;
 use super::images::PaintGeometry;
-use super::replay::{malformed, path_data};
-use super::row_cull::fill_mask_rows;
+use super::replay::{malformed, path_data, shape};
 
 /// Whole pixels `[left, top, right, bottom]` of the canvas.
 type PixelBox = [u32; 4];
@@ -151,19 +151,9 @@ impl CpuTinySkiaBackend<'_> {
             else {
                 return Err(malformed(at, "a glyph run holds more than fills"));
             };
-            let data = path_data(dl, *path)?;
-            if let Some(path) = data.to_tiny_skia_path() {
-                let ts = view.canvas_ts(*transform);
-                fill_mask_rows(
-                    &mut glyph,
-                    &path,
-                    fill_rule.to_skia(),
-                    ts,
-                    data.placement,
-                    rows,
-                );
-                any_shared |= add_glyph(&mut glyph, &mut sum, &mut shared, found);
-            }
+            let own = shape(dl, view, *path, *fill_rule, *transform)?;
+            own.fill_mask(&mut glyph, self.passes, rows)?;
+            any_shared |= add_glyph(&mut glyph, &mut sum, &mut shared, found);
         }
         if !any_shared {
             return Ok(false);
@@ -214,17 +204,17 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Err(malformed(at, "a glyph run holds more than fills"));
         };
-        let area = Rect::from_ltrb(left as f32, top as f32, right as f32, bottom as f32)
-            .ok_or_else(|| malformed(at, "a glyph run covers no area"))?;
+        let area = PathData::rect([left, top, right, bottom].map(|edge| edge as f32));
         let geom = PaintGeometry {
-            path: &PathBuilder::from_rect(area),
-            fill_rule: FillRule::Winding,
+            shape: Shape {
+                outline: (&area).into(),
+                fill_rule: PathFillRule::NonZero,
+                place: Transform2D::identity().into(),
+            },
+            is_sharp_rect: false,
             transform: Transform::identity(),
-            placement: Placement::Grid,
             node_size: *node_size,
             rows: None,
-            // Runs are solid, see `shows_overlaps`.
-            origin: [0; 2],
         };
         self.dispatch_paint_fill(dl, target, Some(mask), geom, paint, *blend_mode, *opacity)
     }

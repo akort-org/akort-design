@@ -28,6 +28,7 @@ mod rounded_rect;
 mod warped;
 
 pub use arc::Arc;
+pub use crossings::line_crossing;
 pub use prepare::CurveArea;
 pub use rounded_rect::{RectUse, RoundedRect};
 pub use warped::{Warped, double_points, part_of};

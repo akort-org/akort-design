@@ -504,7 +504,6 @@ fn reference(
     stops: &[GradientStop],
     paint: Transform2D,
     opacity: f32,
-    offsets: &[[u8; 2]],
 ) -> RgbaImage {
     let [left, top, width, height] = GRADIENT_BOX;
     let columns = [
@@ -528,17 +527,12 @@ fn reference(
         over(source, [255; 4])
     };
     let pixel = |[px, py]: [u32; 2]| -> [u8; 4] {
-        let passes = offsets.iter().map(|&offset| {
+        let [a, b, c, d]: [[u8; 4]; 4] = SAMPLE_OFFSETS_SIXTEENTHS.map(|offset| {
             let quad = [[0, 0], [1, 0], [0, 1], [1, 1]];
             let quad = quad.map(|[x, y]| texel([2 * px + x, 2 * py + y], offset));
             from_fn(|c| pass_store(quad.map(|bytes: [u8; 4]| bytes[c]), rounding))
         });
-        let passes: Vec<[u8; 4]> = passes.collect();
-        match passes[..] {
-            [only] => only,
-            [a, b, c, d] => from_fn(|i| blend_passes([a[i], b[i], c[i], d[i]])),
-            _ => panic!("one pass or four, not {}", passes.len()),
-        }
+        from_fn(|i| blend_passes([a[i], b[i], c[i], d[i]]))
     };
     let [columns, rows] = [2.0 * left + width, 2.0 * top + height].map(|side| side as u32);
     let pixels = (0..rows).flat_map(|y| (0..columns).map(move |x| [x, y]));
@@ -584,10 +578,9 @@ fn fill_scene(xywh: [f32; 4], kind: PaintKind, opacity: f32) -> Scene {
     Scene::board(w + 2.0 * x, h + 2.0 * y, vec![target])
 }
 
-/// The GPU takes four samples of a texel and the CPU its centre, so steep ramps differ between them.
 #[test]
-fn gradients_match_the_rule_where_each_backend_samples_it() {
-    if !require_gpu_or_skip("gradients_match_the_rule_where_each_backend_samples_it") {
+fn gradients_match_the_rule_at_every_sample() {
+    if !require_gpu_or_skip("gradients_match_the_rule_at_every_sample") {
         return;
     }
     let translucent = [
@@ -615,11 +608,8 @@ fn gradients_match_the_rule_where_each_backend_samples_it() {
                     let paint = (gradient.paint)(stops.clone(), transform);
                     let name = format!("{placed} {kind} with {listed} at opacity {opacity}");
                     let scene = fill_scene(GRADIENT_BOX, paint, opacity);
-                    for (backend, offsets) in [
-                        (RenderBackend::Gpu, &SAMPLE_OFFSETS_SIXTEENTHS[..]),
-                        (RenderBackend::Cpu, &[[8, 8]]),
-                    ] {
-                        let want = reference(gradient.shape, &stops, transform, opacity, offsets);
+                    for backend in [RenderBackend::Gpu, RenderBackend::Cpu] {
+                        let want = reference(gradient.shape, &stops, transform, opacity);
                         let diff = pixel_diff(&scene.render(backend).image, &want);
                         let crossed = u64::from(may_jump && backend == RenderBackend::Gpu) * 4;
                         let is_exact = diff.max_delta <= 1 || diff.changed_px <= crossed;

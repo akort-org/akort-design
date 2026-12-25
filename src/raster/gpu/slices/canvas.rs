@@ -7,10 +7,11 @@ use super::super::replay::GpuReplayTarget;
 use super::super::replay_state::FrameArea;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{
-    BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
+    BooleanId, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
 };
 use crate::raster::effects::lattice_blur_px;
-use crate::raster::raster_shadow::{has_lattice, lattice_reach_px};
+use crate::raster::layer_bounds::{Extent, Scene};
+use crate::raster::raster_shadow::has_lattice;
 
 /// The canvas that one attempt draws the whole frame on: its size in texels and how the scene lies on it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,6 +24,8 @@ pub(in crate::raster::gpu) struct Canvas {
 
 /// Texels by which the edges of regions and masks are rounded outwards.
 const EDGE_SLACK: u32 = 2;
+/// Texels around a box, because some draws lie half a texel beside their outline and others round outwards.
+const MARGIN: u32 = 2;
 
 impl Canvas {
     /// `factor` canvas texels for each output pixel along both axes.
@@ -67,22 +70,34 @@ impl Canvas {
         if has_lattice(*radius) && !matches!(source, EffectSource::Boolean(_)) {
             return None;
         }
-        let blur = lattice_reach_px(self.kernel, *radius, self.eff_scale).ceil() as u32;
-        let around = blur.saturating_add(self.shadow_shift(*offset, *spread));
         let read = EDGE_SLACK.saturating_add(self.length(*spread));
-        Some((grown(source_box(dl, self, source), around), read))
+        let drawn = |scene: &mut Scene<'_>| scene.drop_shadow(source, *offset, *radius, *spread);
+        Some((self.area_of(dl, drawn), read))
     }
 
     /// The box of a Boolean, or of its stroke of `weight`.
     pub(super) fn boolean_box(&self, dl: &DisplayList, id: BooleanId, weight: f32) -> FrameArea {
-        let shape = source_box(dl, self, &EffectSource::Boolean(id));
-        grown(shape, self.length(weight))
+        grown(
+            self.area_of(dl, |scene| scene.boolean(id)),
+            self.length(weight),
+        )
     }
 
-    /// Texels by which offset and spread may move the edge of a shadow.
-    fn shadow_shift(&self, offset: [f32; 2], spread: f32) -> u32 {
-        let moved = self.length(offset[0]).max(self.length(offset[1]));
-        moved.saturating_add(self.length(spread))
+    fn area_of(&self, dl: &DisplayList, found: impl FnOnce(&mut Scene<'_>) -> Extent) -> FrameArea {
+        let scale = (self.eff_scale, self.kernel);
+        let scene = Scene::new(dl, self.viewport_ts, scale, self.size);
+        self.area(scene.map_or(Extent::Unknown, |mut scene| found(&mut scene)))
+    }
+
+    /// The texels that lie in a box of the scene.
+    pub(super) fn area(&self, extent: Extent) -> FrameArea {
+        match extent {
+            Extent::Empty => FrameArea::full([0; 2]),
+            Extent::Unknown => FrameArea::full(self.size),
+            Extent::Known(bounds) => {
+                self.touched(Transform2D::identity(), bounds.map(|v| v as f32), MARGIN)
+            }
+        }
     }
 
     /// Whole texels of a scene length in either direction, and one for effects that round it themselves.
@@ -169,41 +184,5 @@ pub(super) fn clip_box(
             canvas.touched(transform, path.bounds, 0)
         }
         _ => FrameArea::full(canvas.size),
-    }
-}
-
-/// The box of what casts a shadow and of the node itself; subtracting and intersecting operands count in full.
-pub(super) fn source_box(dl: &DisplayList, canvas: &Canvas, source: &EffectSource) -> FrameArea {
-    let boxed =
-        |path: PathId, transform: Transform2D| clip_box(dl, canvas, Some((path, transform)));
-    match *source {
-        EffectSource::Path {
-            path, transform, ..
-        }
-        | EffectSource::RoundRect {
-            path, transform, ..
-        } => boxed(path, transform),
-        EffectSource::SpreadPath {
-            path,
-            spread_path,
-            transform,
-            ..
-        } => hull(boxed(path, transform), boxed(spread_path, transform)),
-        EffectSource::Boolean(id) => {
-            let mut left: Vec<_> = dl.boolean(id).into_iter().collect();
-            let mut all: Option<FrameArea> = None;
-            while let Some(expr) = left.pop() {
-                match expr {
-                    BooleanExpr::Leaf {
-                        path, transform, ..
-                    } => {
-                        let leaf = boxed(*path, *transform);
-                        all = Some(all.map_or(leaf, |all| hull(all, leaf)));
-                    }
-                    BooleanExpr::Combine { children, .. } => left.extend(children),
-                }
-            }
-            all.unwrap_or(FrameArea::full([0; 2]))
-        }
     }
 }

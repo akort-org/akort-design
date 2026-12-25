@@ -4,10 +4,10 @@ use tiny_skia::{Point, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::{BlurKernel, Transform2D};
+use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
-use crate::raster::effects::rect_shadow_px;
 use crate::raster::effects::{lattice_blur_px, layer_blur_px};
-use crate::raster::raster_shadow::lattice_reach_px;
+use crate::raster::layer_bounds::{Extent, Scene};
 
 use super::compositing::blur_pad_px;
 use super::replay::malformed;
@@ -129,45 +129,18 @@ impl CpuTinySkiaBackend<'_> {
                 let hidden = !may_emit_diagnostics(cmd) && path_missed(*path, transform, 0.0);
                 return Ok(hidden.then_some(idx + 1));
             }
-            PaintCmd::DropShadow {
-                source,
-                offset,
-                radius,
-                spread,
-                ..
-            }
-            | PaintCmd::InnerShadow {
-                source,
-                offset,
-                radius,
-                spread,
-                ..
-            } => {
-                let (EffectSource::Path {
-                    path, transform, ..
-                }
-                | EffectSource::RoundRect {
-                    path, transform, ..
-                }
-                | EffectSource::SpreadPath {
-                    path, transform, ..
-                }) = source
-                else {
-                    return Ok(None);
-                };
-                let px = |v: f32| (f64::from(v) * f64::from(self.eff_scale)).abs().ceil();
-                let blur = blur_pad_px(*radius, self.eff_scale) as f64;
-                let blur = blur.max(lattice_reach_px(self.look.kernel, *radius, self.eff_scale));
-                let grow = blur + px(offset[1]) + px(*spread) + AA_MARGIN_PX;
-                let mut missed = path_missed(*path, transform, grow);
-                if let (PaintCmd::DropShadow { .. }, EffectSource::RoundRect { rect, .. }) =
-                    (cmd, source)
-                {
-                    let grow =
-                        rect_shadow_px(self.look.kernel, *radius, self.eff_scale) + px(offset[1]);
-                    let ts = view.canvas_ts(*transform);
-                    missed &= self.draws_no_visible_row(view, *rect, ts, grow);
-                }
+            PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } => {
+                let scale = (self.eff_scale, self.look.kernel);
+                let scene = Scene::new(dl, view.canvas_viewport(), scale, [MAX_RENDER_EDGE; 2]);
+                let drawn = scene.map(|mut scene| scene.touched(cmd));
+                let missed = !matches!(source, EffectSource::Boolean(_))
+                    && drawn.is_some_and(|drawn| match drawn {
+                        Extent::Empty | Extent::Unknown => false,
+                        Extent::Known(bounds) => {
+                            let bounds = bounds.map(|v| v as f32);
+                            self.draws_no_visible_row(view, bounds, scene_ts, AA_MARGIN_PX)
+                        }
+                    });
                 return Ok(missed.then_some(idx + 1));
             }
             PaintCmd::PushClip {

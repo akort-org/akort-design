@@ -17,11 +17,10 @@ use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ColorRgba};
 use crate::raster::display_list::{DisplayList, EffectSource};
-use crate::raster::effects::{LEAST_SIGMA, clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::effects::{LEAST_SIGMA, MAX_OFFSET_PX, clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
 
-const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
 /// Flags of `fs_shadow_tint_knockout`.
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1;
 const SHADOW_KEEP_INSIDE_SHAPE: u32 = 2;
@@ -36,7 +35,7 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
     let offset = match shadow.source {
         EffectSource::Boolean(_) => shadow
             .offset
-            .map(|v| scaled_effect_i64(v, scale, MAX_EFFECT_OFFSET_PX) as f64),
+            .map(|v| scaled_effect_i64(v, scale, MAX_OFFSET_PX) as f64),
         EffectSource::Path { .. }
         | EffectSource::RoundRect { .. }
         | EffectSource::SpreadPath { .. } => exact_offset(session, shadow),
@@ -51,7 +50,7 @@ pub fn report_undrawn_shadow(session: &mut GpuReplaySession<'_>, shadow: &Shadow
 }
 
 fn exact_offset(session: &GpuReplaySession<'_>, shadow: &Shadow) -> [f64; 2] {
-    let (scale, limit) = (session.eff_scale, MAX_EFFECT_OFFSET_PX as f64);
+    let (scale, limit) = (session.eff_scale, MAX_OFFSET_PX as f64);
     shadow.offset.map(|v| {
         if v.is_finite() && scale.is_finite() {
             (f64::from(v) * f64::from(scale)).clamp(-limit, limit)

@@ -360,11 +360,76 @@ pub(crate) fn compute_ink_render_bounds(
     ink: [f32; 4],
     child_render_bounds: &[(f32, f32, f32, f32)],
 ) -> (f32, f32, f32, f32) {
+    let acute_miter = may_have_acute_miter_joins(node.kind);
+    let [left, top, right, bottom] = stroked_box(node, ink, acute_miter);
+    let (base_min_x, base_min_y, base_max_x, base_max_y) =
+        transformed_rect_aabb(world_transform, left, top, right, bottom);
+
+    let mut r_min_x = base_min_x;
+    let mut r_min_y = base_min_y;
+    let mut r_max_x = base_max_x;
+    let mut r_max_y = base_max_y;
+
+    let mut max_layer_blur = 0.0_f32;
+    for effect in node.effects.iter().filter(|e| e.visible) {
+        match &effect.kind {
+            EffectKind::DropShadow {
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+                ..
+            } => {
+                let ox = if offset_x.is_finite() { *offset_x } else { 0.0 };
+                let oy = if offset_y.is_finite() { *offset_y } else { 0.0 };
+                let sp = if spread.is_finite() { *spread } else { 0.0 };
+                let pad = (sanitize_non_neg(*radius) + sp).max(0.0);
+                r_min_x = r_min_x.min(base_min_x + ox - pad);
+                r_min_y = r_min_y.min(base_min_y + oy - pad);
+                r_max_x = r_max_x.max(base_max_x + ox + pad);
+                r_max_y = r_max_y.max(base_max_y + oy + pad);
+            }
+            EffectKind::LayerBlur { radius } => {
+                max_layer_blur = max_layer_blur.max(sanitize_non_neg(*radius));
+            }
+            EffectKind::InnerShadow { .. }
+            | EffectKind::BackgroundBlur { .. }
+            | EffectKind::Exotic { .. } => {}
+        }
+    }
+
+    if !node.clips_content {
+        for &(cx, cy, cw, ch) in child_render_bounds {
+            if cx.is_finite() && cy.is_finite() && cw.is_finite() && ch.is_finite() {
+                r_min_x = r_min_x.min(cx);
+                r_min_y = r_min_y.min(cy);
+                r_max_x = r_max_x.max(cx + cw.max(0.0));
+                r_max_y = r_max_y.max(cy + ch.max(0.0));
+            }
+        }
+    }
+
+    if max_layer_blur > 0.0 {
+        r_min_x -= max_layer_blur;
+        r_min_y -= max_layer_blur;
+        r_max_x += max_layer_blur;
+        r_max_y += max_layer_blur;
+    }
+
+    (
+        normalize_f32(r_min_x),
+        normalize_f32(r_min_y),
+        normalize_f32((r_max_x - r_min_x).max(0.0)),
+        normalize_f32((r_max_y - r_min_y).max(0.0)),
+    )
+}
+
+/// `ink` (left, top, right, bottom in node space) and what the strokes add around it, with or without the tips of their corners.
+pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -> [f32; 4] {
     let [left, top, right, bottom] = ink;
     let w = sanitize_non_neg(right - left);
     let h = sanitize_non_neg(bottom - top);
     let is_open_path = is_open_stroked_path(node, w, h);
-    let acute_miter = may_have_acute_miter_joins(node.kind);
 
     let mut expand_top = 0.0_f32;
     let mut expand_right = 0.0_f32;
@@ -454,71 +519,12 @@ pub(crate) fn compute_ink_render_bounds(
         }
     }
 
-    let (base_min_x, base_min_y, base_max_x, base_max_y) = transformed_rect_aabb(
-        world_transform,
+    [
         left - expand_left,
         top - expand_top,
         right + expand_right,
         bottom + expand_bottom,
-    );
-
-    let mut r_min_x = base_min_x;
-    let mut r_min_y = base_min_y;
-    let mut r_max_x = base_max_x;
-    let mut r_max_y = base_max_y;
-
-    let mut max_layer_blur = 0.0_f32;
-    for effect in node.effects.iter().filter(|e| e.visible) {
-        match &effect.kind {
-            EffectKind::DropShadow {
-                offset_x,
-                offset_y,
-                radius,
-                spread,
-                ..
-            } => {
-                let ox = if offset_x.is_finite() { *offset_x } else { 0.0 };
-                let oy = if offset_y.is_finite() { *offset_y } else { 0.0 };
-                let sp = if spread.is_finite() { *spread } else { 0.0 };
-                let pad = (sanitize_non_neg(*radius) + sp).max(0.0);
-                r_min_x = r_min_x.min(base_min_x + ox - pad);
-                r_min_y = r_min_y.min(base_min_y + oy - pad);
-                r_max_x = r_max_x.max(base_max_x + ox + pad);
-                r_max_y = r_max_y.max(base_max_y + oy + pad);
-            }
-            EffectKind::LayerBlur { radius } => {
-                max_layer_blur = max_layer_blur.max(sanitize_non_neg(*radius));
-            }
-            EffectKind::InnerShadow { .. }
-            | EffectKind::BackgroundBlur { .. }
-            | EffectKind::Exotic { .. } => {}
-        }
-    }
-
-    if !node.clips_content {
-        for &(cx, cy, cw, ch) in child_render_bounds {
-            if cx.is_finite() && cy.is_finite() && cw.is_finite() && ch.is_finite() {
-                r_min_x = r_min_x.min(cx);
-                r_min_y = r_min_y.min(cy);
-                r_max_x = r_max_x.max(cx + cw.max(0.0));
-                r_max_y = r_max_y.max(cy + ch.max(0.0));
-            }
-        }
-    }
-
-    if max_layer_blur > 0.0 {
-        r_min_x -= max_layer_blur;
-        r_min_y -= max_layer_blur;
-        r_max_x += max_layer_blur;
-        r_max_y += max_layer_blur;
-    }
-
-    (
-        normalize_f32(r_min_x),
-        normalize_f32(r_min_y),
-        normalize_f32((r_max_x - r_min_x).max(0.0)),
-        normalize_f32((r_max_y - r_min_y).max(0.0)),
-    )
+    ]
 }
 
 /// Bounds of a group, which draws nothing itself: those of its children, and `None` without any.

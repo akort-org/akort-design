@@ -1,11 +1,14 @@
 //! Whether a clip cuts anything of what was recorded under it.
 
-use crate::ir::{ColorRgba, Transform2D};
+use crate::ir::{BlurKernel, ColorRgba, Transform2D};
+use crate::raster::shadow_box::{self, Extent, Throw};
 
-use super::super::record_silhouette::{Convex, SceneBox, expr_bounds, to_scene};
+use super::super::record_silhouette::{Convex, SceneBox, to_scene};
 use super::super::{
     DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
 };
+
+const EVERYTHING: SceneBox = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
 
 fn mapped(ts: &Transform2D, [x0, y0, x1, y1]: SceneBox) -> SceneBox {
     let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
@@ -29,20 +32,15 @@ fn path_box(builder: &DisplayListBuilder, path: PathId, ts: &Transform2D) -> Opt
 }
 
 fn source_box(builder: &DisplayListBuilder, source: &EffectSource) -> Option<SceneBox> {
-    match source {
-        EffectSource::Path {
-            path, transform, ..
-        }
-        | EffectSource::RoundRect {
-            path, transform, ..
-        }
-        | EffectSource::SpreadPath {
-            path, transform, ..
-        } => path_box(builder, *path, transform),
-        EffectSource::Boolean(id) => {
-            let expr = builder.booleans.get(usize::try_from(id.0).ok()?)?;
-            expr_bounds(builder, expr)
-        }
+    known(shadow_box::source_box(builder, source))
+}
+
+/// `None` for a box that holds nothing.
+fn known(extent: Extent) -> Option<SceneBox> {
+    match extent {
+        Extent::Empty => None,
+        Extent::Known(bounds) => Some(bounds.map(|v| v as f32)),
+        Extent::Unknown => Some(EVERYTHING),
     }
 }
 
@@ -97,14 +95,19 @@ fn drawn_box(builder: &DisplayListBuilder, cmd: &PaintCmd) -> Option<SceneBox> {
         PaintCmd::DropShadow {
             source,
             color,
-            offset: [dx, dy],
+            offset,
             radius,
             spread,
             ..
-        } if color.a > 0.0 => source_box(builder, source).map(|found| {
-            let [x0, y0, x1, y1] = grown(found, radius.max(0.0) + spread.max(0.0));
-            [x0 + dx, y0 + dy, x1 + dx, y1 + dy]
-        }),
+        } if color.a > 0.0 => {
+            let throw = Throw {
+                offset: offset.map(f64::from),
+                // What the clip does to a layer is a rule of Figma, which blurs with this kernel.
+                blur: f64::from(BlurKernel::Tent.reach(radius.max(0.0))),
+                spread: f64::from(*spread),
+            };
+            known(shadow_box::shadow_box(builder, source, throw))
+        }
         PaintCmd::DrawSvgIcon {
             transform,
             node_size: [w, h],
@@ -129,9 +132,8 @@ pub(super) fn cuts_content(
     let Some(outline) = outline.and_then(|data| Convex::of(data, rule, &transform)) else {
         return true;
     };
-    let everything = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
     // What the clips opened since `start` leave; `None` where they leave nothing.
-    let mut open: Vec<Option<SceneBox>> = vec![Some(everything)];
+    let mut open: Vec<Option<SceneBox>> = vec![Some(EVERYTHING)];
     for cmd in builder.commands.iter().skip(start) {
         let around = open.last().copied().flatten();
         match cmd {

@@ -14,6 +14,7 @@ use crate::layout::{
 };
 
 use super::display_list::record_text::ink_bounds::text_ink_bounds;
+use super::drawn_bounds::{drawn_bounds, drawn_ink};
 use super::geometry::build_vector_path;
 use super::masks::is_active_sibling_mask;
 
@@ -525,7 +526,7 @@ pub(crate) fn resolve_standalone_target<'a>(
 enum BoundsBasis {
     /// Its layout box, which leaves room around the ink of a text.
     LayoutBox,
-    /// All that it may draw: of a text its box and its ink, which may leave the box.
+    /// All that it may draw in any look, see [`drawn_bounds`].
     Drawn,
     /// What Figma exports: the ink of a stored text, and for a stored group only its children.
     ExportedInk,
@@ -556,29 +557,6 @@ pub(super) fn compute_drawn_bounds(
 ) -> (f32, f32, f32, f32) {
     let root = (root_world_ts, abs_origin, w, h);
     compute_root_bounds(doc, resolved, occ, root, BoundsBasis::Drawn)
-}
-
-/// The box of a text joined with its stored ink, or grown by its font size where the ink is unknown.
-fn drawn_text_box(
-    doc: &AkDesignDocument,
-    resolved: &ResolvedView,
-    occ: &ResolvedOccurrence<'_>,
-    w: f32,
-    h: f32,
-) -> [f32; 4] {
-    if let Some(ink) = text_ink_bounds(doc, resolved, occ, w, h) {
-        return [
-            ink.left().min(0.0),
-            ink.top().min(0.0),
-            ink.right().max(w),
-            ink.bottom().max(h),
-        ];
-    }
-    let reach = occ.node.text.as_ref().map_or(0.0, |text| {
-        let runs = text.runs.iter().map(|run| run.style.font_size);
-        runs.fold(text.default_style.font_size, f32::max)
-    });
-    [-reach, -reach, w + reach, h + reach]
 }
 
 /// The rectangle an export of `occ` shows: always its own box, grown by whatever is drawn outside of it.
@@ -631,9 +609,9 @@ fn compute_root_bounds(
             }
         }
     }
-    if basis == BoundsBasis::Drawn && node.kind == NodeKind::Text {
-        let ink = drawn_text_box(doc, resolved, occ, w, h);
-        return compute_ink_render_bounds(node, root_world_ts, ink, &child_bounds);
+    if basis == BoundsBasis::Drawn {
+        let ink = drawn_ink(doc, resolved, occ, w, h);
+        return drawn_bounds(node, root_world_ts, ink, &child_bounds);
     }
     compute_transformed_render_bounds(node, root_world_ts, w, h, &child_bounds)
 }
@@ -811,10 +789,9 @@ fn compute_subtree_render_bounds(
         }
     }
     visited.remove(occ_id);
-    if basis == BoundsBasis::Drawn && node.kind == NodeKind::Text {
-        let ink = drawn_text_box(doc, resolved, &occ, w, h);
-        let bounds = compute_ink_render_bounds(node, world_ts, ink, &child_bounds);
-        return Some(bounds);
+    if basis == BoundsBasis::Drawn {
+        let ink = drawn_ink(doc, resolved, &occ, w, h);
+        return Some(drawn_bounds(node, world_ts, ink, &child_bounds));
     }
     if basis == BoundsBasis::ExportedInk {
         let is_stored = resolved.stored_geometry.contains(&occ.occ_id);
@@ -936,12 +913,16 @@ mod tests {
             let world = Transform2D::identity();
             compute_drawn_bounds(&doc, view, &group, world, (0.0, 0.0), 2.0, 2.0)
         };
+        let assert_near = |(x, y, w, h), wanted: [f32; 4]| {
+            let found: [f32; 4] = [x, y, w, h];
+            let off = |(a, b): (&f32, f32)| (a - b).abs() > 1e-4;
+            assert!(!found.iter().zip(wanted).any(off), "{found:?}");
+        };
         // The triangle is 0.5 em wide and stands on the snapped baseline at 12.
-        assert_eq!(bounds(&view(&IDS)), (0.0, 0.0, 5.0, 12.0));
+        assert_near(bounds(&view(&IDS)), [0.0, 0.0, 5.0, 12.0]);
         let size = doc.nodes[&NodeId::new("t1")].text.as_ref().unwrap();
         let size = size.default_style.font_size;
-        let (x, y, w, h) = bounds(&view(&[]));
-        assert_eq!((x, y), (-size, -size));
-        assert_eq!((w, h), (3.0 + 2.0 * size, 9.0 + 2.0 * size));
+        let grown = [-size, -size, 3.0 + 2.0 * size, 9.0 + 2.0 * size];
+        assert_near(bounds(&view(&[])), grown);
     }
 }

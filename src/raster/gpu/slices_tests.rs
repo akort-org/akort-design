@@ -480,9 +480,9 @@ fn masks_of_shadows_and_booleans_count_where_they_are_drawn() {
         blend_mode: BlendMode::Normal,
         opacity: 1.0,
     };
-    // The shape spans 600..800, with one texel that boxes are rounded by and one for a stroke.
-    assert_eq!(bytes(boolean(), rows(0, 2000)), 200 * 204 * MASK);
-    assert_eq!(bytes(boolean(), rows(0, 700)), 200 * 102 * MASK);
+    // The shape spans 600..800, with four texels that boxes are rounded by and one for a stroke.
+    assert_eq!(bytes(boolean(), rows(0, 2000)), 200 * 210 * MASK);
+    assert_eq!(bytes(boolean(), rows(0, 700)), 200 * 105 * MASK);
     assert_eq!(bytes(boolean(), rows(900, 1000)), 0);
     let cast = |blur| {
         let mut cast = shadow(OUTLINE, BlendMode::Multiply);
@@ -491,11 +491,10 @@ fn masks_of_shadows_and_booleans_count_where_they_are_drawn() {
         }
         cast
     };
-    // Offset and spread, both rounded up by one more.
-    let around = (20 + 1) + (6 + 1);
+    // From the node to the shadow, which is moved by 20 and spread by 6, with seven texels for rounding on both sides.
     assert_eq!(
         bytes(cast(0.0), rows(0, 2000)),
-        200 * (202 + 2 * around) * MASK
+        200 * (200 + 20 + 6 + 2 * 7) * MASK
     );
     assert_eq!(bytes(cast(0.0), rows(1200, 1300)), 0);
     // A blurred one takes no mask of its own.

@@ -10,7 +10,7 @@ use crate::raster::display_list::{
     DisplayList, EffectSource, PathData, PathFillRule, RoundedOutline,
 };
 use crate::raster::effects::{
-    LEAST_SIGMA, clamp_effect_sigma, scaled_effect_i64, tint_alpha_mask_into_pixmap,
+    LEAST_SIGMA, MAX_OFFSET_PX, clamp_effect_sigma, scaled_effect_i64, tint_alpha_mask_into_pixmap,
 };
 use crate::raster::exact::{fade_seeded, over, store};
 use crate::raster::masks::intersect_mask_in_place;
@@ -29,8 +29,6 @@ mod tent;
 
 use backdrop::scale_premul;
 pub(super) use tent::{CanvasFrame, TentEffect};
-
-const MAX_EFFECT_COORD_I64: i64 = 1_000_000;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ShadowSpec {
@@ -65,7 +63,7 @@ impl ShadowSource<'_> {
     fn pixel_offset(self, offset: [f32; 2], scale: f32) -> (f64, f64) {
         let to_px = |v: f32| match self {
             Self::Path(_) => fractional_effect_offset(v, scale),
-            Self::Boolean(_) => scaled_effect_i64(v, scale, MAX_EFFECT_COORD_I64) as f64,
+            Self::Boolean(_) => scaled_effect_i64(v, scale, MAX_OFFSET_PX) as f64,
         };
         (to_px(offset[0]), to_px(offset[1]))
     }
@@ -567,13 +565,12 @@ fn max_spread(target: &Pixmap) -> i64 {
 /// Whether a shadow is the shape itself, moved.
 pub(super) fn is_unblurred(spec: ShadowSpec, eff_scale: f32) -> bool {
     clamp_effect_sigma(spec.radius, eff_scale) <= LEAST_SIGMA
-        && scaled_effect_i64(spec.spread, eff_scale, MAX_EFFECT_COORD_I64) == 0
+        && scaled_effect_i64(spec.spread, eff_scale, MAX_OFFSET_PX) == 0
 }
 
 pub(super) fn fractional_effect_offset(value: f32, scale: f32) -> f64 {
     if value.is_finite() && scale.is_finite() {
-        (f64::from(value) * f64::from(scale))
-            .clamp(-(MAX_EFFECT_COORD_I64 as f64), MAX_EFFECT_COORD_I64 as f64)
+        (f64::from(value) * f64::from(scale)).clamp(-(MAX_OFFSET_PX as f64), MAX_OFFSET_PX as f64)
     } else {
         0.0
     }

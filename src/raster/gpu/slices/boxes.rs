@@ -5,13 +5,9 @@ use std::ops::Range;
 use super::super::replay_state::FrameArea;
 use super::canvas::{Canvas, clip_box, hull};
 use crate::error::DesignResult;
-use crate::ir::Transform2D;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::layer_bounds::{Extent, Scene};
-
-/// Texels around a box, because some draws lie half a texel beside their outline and others round outwards.
-const MARGIN: u32 = 2;
+use crate::raster::layer_bounds::Scene;
 
 /// Boxes on the canvas; stays charged until drop.
 #[derive(Debug)]
@@ -69,19 +65,12 @@ fn command_box(
     scene: &mut Scene<'_>,
     cmd: &PaintCmd,
 ) -> FrameArea {
-    let whole = FrameArea::full(canvas.size);
     match cmd {
-        PaintCmd::PushClip { inverted: true, .. } => whole,
+        PaintCmd::PushClip { inverted: true, .. } => FrameArea::full(canvas.size),
         PaintCmd::PushClip {
             path, transform, ..
         } => clip_box(dl, canvas, Some((*path, *transform))),
-        cmd => match scene.touched(cmd) {
-            Extent::Empty => FrameArea::full([0; 2]),
-            Extent::Unknown => whole,
-            Extent::Known(bounds) => {
-                canvas.touched(Transform2D::identity(), bounds.map(|v| v as f32), MARGIN)
-            }
-        },
+        cmd => canvas.area(scene.touched(cmd)),
     }
 }
 

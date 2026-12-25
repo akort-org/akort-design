@@ -304,16 +304,19 @@ mod pass {
     #[test]
     fn shadows_reach_by_offset_spread_and_blur_in_target_pixels() {
         let shadow = || vec![drop_shadow(path_source(1), [20.0, -10.0], 4.0, 3.0)];
-        // 12.375 px of blur, 3 of spread and 3 of padding around the source and its shadow.
+        // 3 px of padding around the source, and 12.375 px of blur besides around its shadow; no outline holds a spread.
         let bounds = around(shadow(), IDENTITY, 1.0);
-        assert_near(bounds, [81.625, 21.625, 148.375, 78.375]);
+        assert_near(bounds, [97.0, 24.625, 145.375, 65.375]);
         let double = ts([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
         let bounds = around(shadow(), double, 2.0);
-        assert_near(bounds, [87.125, 27.125, 142.875, 72.875]);
+        assert_near(bounds, [98.5, 30.125, 139.875, 61.5]);
         // The offset does not turn with the viewport, so it does turn in the scene.
+        // Hard edges spread in the directions of the canvas.
+        let spread = vec![drop_shadow(path_source(1), [20.0, -10.0], 0.0, 3.0)];
+        assert_near(around(spread, IDENTITY, 1.0), [97.0, 34.0, 136.0, 63.0]);
         let quarter_turn = ts([0.0, -1.0, 0.0, 1.0, 0.0, 0.0]);
         let bounds = around(shadow(), quarter_turn, 1.0);
-        assert_near(bounds, [71.625, 11.625, 128.375, 78.375]);
+        assert_near(bounds, [74.625, 14.625, 115.375, 63.0]);
     }
 
     #[test]

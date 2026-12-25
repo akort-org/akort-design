@@ -12,10 +12,11 @@ use crate::raster::display_list::{
     BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
 };
 use crate::raster::effects::is_upright_glass;
-use crate::raster::effects::rect_shadow_px;
+use crate::raster::layer_bounds::{Extent, Scene};
 use crate::raster::outline::Outline;
 use crate::raster::paint::dilate_or_erode_alpha;
-use crate::raster::raster_shadow::lattice_reach_px;
+use crate::raster::shadow_box::source_box;
+use crate::raster::transforms::skia_to_transform2d;
 
 impl CpuTinySkiaBackend<'_> {
     pub(super) fn boolean_stroke_mask(
@@ -181,14 +182,16 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
         .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
 }
 
-/// Band culling knows the boxes of the nodes only, so its margin must span the longest shadow that no kernel limit cuts.
-pub(super) fn with_tent_reach(
+/// Band culling knows the boxes of the nodes only, so its margin must span the shadow that leaves its node the farthest.
+pub(super) fn with_shadow_reach(
     dl: &DisplayList,
     params: CpuReplayParams,
     kernel: BlurKernel,
 ) -> CpuReplayParams {
-    let px = |v: f32| (v * params.eff_scale).abs();
-    let reach = dl.commands.iter().filter_map(|cmd| {
+    let viewport = skia_to_transform2d(params.viewport_ts);
+    let scale = (params.eff_scale, kernel);
+    let scene = Scene::new(dl, viewport, scale, [MAX_RENDER_EDGE; 2]);
+    let reach = dl.commands.iter().map(|cmd| {
         let PaintCmd::DropShadow {
             source,
             offset,
@@ -197,30 +200,27 @@ pub(super) fn with_tent_reach(
             ..
         } = cmd
         else {
-            return None;
+            return 0.0;
         };
-        // The path stands in if a closed form is refused.
-        let lattice = lattice_reach_px(kernel, *radius, params.eff_scale);
-        let (blur, overhang) = if let EffectSource::RoundRect {
-            path,
-            rect: [_, top, _, bottom],
-            transform,
-            ..
-        } = source
-        {
-            let [_, own_top, _, own_bottom] = dl.path(*path)?.bounds;
-            // The spread is scaled with the shape, which in a pattern has a scale of its own.
-            let overhang = (own_top - top).max(bottom - own_bottom).max(0.0) * transform.m11;
-            (
-                lattice.max(rect_shadow_px(kernel, *radius, params.eff_scale)),
-                overhang,
-            )
-        } else if lattice > 0.0 {
-            (lattice, 0.0)
-        } else {
-            return None;
+        let rows = |extent| match extent {
+            Extent::Empty => Some(None),
+            Extent::Known(found) => match Extent::mapped(&viewport, found) {
+                Extent::Known([_, top, _, bottom]) => Some(Some([top, bottom])),
+                Extent::Empty | Extent::Unknown => None,
+            },
+            Extent::Unknown => None,
         };
-        Some(blur as f32 + px(offset[1]) + px(*spread).max(px(overhang)) + 1.0)
+        let shadow = (scene.as_ref()).map_or(Extent::Unknown, |scene| {
+            scene.shadow(source, *offset, *radius, *spread)
+        });
+        match (rows(source_box(dl, source)), rows(shadow)) {
+            (Some(Some([own_top, own_bottom])), Some(Some([top, bottom]))) => {
+                (own_top - top).max(bottom - own_bottom).max(0.0) as f32 + 1.0
+            }
+            (Some(_), Some(_)) => 0.0,
+            // Then nothing is left out.
+            _ => f32::INFINITY,
+        }
     });
     CpuReplayParams {
         band_cull_pad_px: reach.fold(params.band_cull_pad_px, f32::max),

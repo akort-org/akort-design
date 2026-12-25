@@ -37,6 +37,9 @@ pub(super) fn clamp_effect_sigma(radius: f32, scale: f32) -> f32 {
     (f64::from(radius) * f64::from(scale) * 0.5).clamp(0.0, 4096.0) as f32
 }
 
+/// Most canvas texels by which an effect is moved along either axis.
+pub(super) const MAX_OFFSET_PX: i64 = 1_000_000;
+
 /// Most texels that [`blur_reach`] keeps.
 const MAX_KERNEL_RADIUS: u32 = 256;
 
@@ -60,14 +63,6 @@ pub(super) fn tent_reach_px(radius: f32, eff_scale: f32) -> f64 {
 pub(super) fn lattice_blur_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
     // Two cells more, which are a 32nd of the reach or up to about three texels wide.
     tent_reach_px(kernel.reach(radius), eff_scale) * (1.0 + 3.0 / 32.0) + 8.0
-}
-
-/// How far the shadow of a `RoundRect` reaches beyond its rect, in canvas texels.
-pub(super) fn rect_shadow_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
-    match kernel {
-        BlurKernel::Tent => tent_reach_px(radius, eff_scale),
-        BlurKernel::Gaussian => lattice_blur_px(kernel, radius, eff_scale),
-    }
 }
 
 /// Blurs of a sigma up to this many canvas texels change nothing.

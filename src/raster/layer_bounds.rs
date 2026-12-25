@@ -3,14 +3,15 @@
 use std::f64::consts::SQRT_2;
 
 use crate::ir::{BlurKernel, StrokeAlign, StrokeJoin, Transform2D};
-use crate::limits::MAX_AST_DEPTH;
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
-    PathVerb, StrokeSpec,
+    BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, StrokeSpec,
 };
-use crate::raster::effects::{blur_reach, clamp_effect_sigma, rect_shadow_px, scaled_effect_i64};
+use crate::raster::effects::{MAX_OFFSET_PX, blur_reach, clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::paint::CapShape;
 use crate::raster::raster_shadow::lattice_reach_px;
+use crate::raster::shadow_box::{
+    Throw, boolean_box, join, path_box, path_local_bounds, shadow_box, source_box,
+};
 
 #[cfg(feature = "gpu")]
 mod layers;
@@ -18,93 +19,12 @@ mod layers;
 #[cfg(feature = "gpu")]
 pub(super) use layers::LayerBounds;
 
-/// Eight f32 rounding errors, relative to the largest term of a mapped coordinate.
-const F32_SLACK: f64 = 1.0 / 2_097_152.0;
+pub(super) use super::shadow_box::Extent;
+
 /// Pixels around a stroke for the stroker's tolerance and for hairlines, which are one pixel wide at any scale.
 const STROKE_PAD_PX: f64 = 2.0;
 /// Pixels that every isolated layer and blur region keeps around its content besides the blur reach.
 const REGION_PAD_PX: f64 = 2.0;
-
-/// Scene-space box of everything some commands touch.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Extent {
-    /// Nothing is touched at all.
-    Empty,
-    /// Finite `[min_x, min_y, max_x, max_y]`.
-    Known([f64; 4]),
-    /// Contagious: a union with it is unknown too.
-    Unknown,
-}
-
-fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
-}
-
-/// Directly constructed paths that start without `MoveTo` draw from the implicit `(0, 0)` origin,
-/// which is not present in `path.points` / `path.bounds`.
-fn path_local_bounds(path: &PathData) -> [f64; 4] {
-    let mut bounds = path.bounds.map(f64::from);
-    if !matches!(path.verbs.first(), Some(PathVerb::MoveTo)) {
-        bounds = join(bounds, [0.0; 4]);
-    }
-    bounds
-}
-
-impl Extent {
-    fn known(bounds: [f64; 4]) -> Self {
-        if bounds.iter().all(|v| v.is_finite()) {
-            Self::Known(bounds)
-        } else {
-            Self::Unknown
-        }
-    }
-
-    /// Box of a node-local rectangle in the scene, widened by what the replay's f32 math may be off.
-    fn mapped(ts: &Transform2D, local: [f64; 4]) -> Self {
-        if !local.iter().all(|v| v.is_finite()) {
-            return Self::Unknown;
-        }
-        let [x0, y0, x1, y1] = local;
-        let axis = |along_x: f32, along_y: f32, shift: f32| {
-            let [along_x, along_y, shift] = [along_x, along_y, shift].map(f64::from);
-            let ([a, b], [c, d]) = ([along_x * x0, along_x * x1], [along_y * y0, along_y * y1]);
-            let largest = a.abs().max(b.abs()) + c.abs().max(d.abs()) + shift.abs();
-            let slack = largest * F32_SLACK;
-            let low = a.min(b) + c.min(d) + shift - slack;
-            [low, a.max(b) + c.max(d) + shift + slack]
-        };
-        let [left, right] = axis(ts.m00, ts.m01, ts.m02);
-        let [top, bottom] = axis(ts.m10, ts.m11, ts.m12);
-        Self::known([left, top, right, bottom])
-    }
-
-    fn union(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
-            (Self::Empty, extent) | (extent, Self::Empty) => extent,
-            (Self::Known(a), Self::Known(b)) => Self::Known(join(a, b)),
-        }
-    }
-
-    fn grown(self, by: f64) -> Self {
-        match self {
-            Self::Known([x0, y0, x1, y1]) => Self::known([x0 - by, y0 - by, x1 + by, y1 + by]),
-            Self::Empty | Self::Unknown => self,
-        }
-    }
-
-    fn shifted(self, [x, y]: [f64; 2]) -> Self {
-        match self {
-            Self::Known([x0, y0, x1, y1]) => Self::known([x0 + x, y0 + y, x1 + x, y1 + y]),
-            Self::Empty | Self::Unknown => self,
-        }
-    }
-}
 
 /// Whether single commands may draw in an area of the scene, at one viewport.
 pub(super) struct Toucher<'d> {
@@ -254,11 +174,7 @@ impl<'d> Scene<'d> {
     }
 
     fn path(&self, id: PathId, transform: &Transform2D) -> Extent {
-        match self.dl.path(id) {
-            None => Extent::Unknown,
-            Some(path) if path.is_empty() => Extent::Empty,
-            Some(path) => Extent::mapped(transform, path_local_bounds(path)),
-        }
+        path_box(self.dl, id, transform)
     }
 
     /// Over-estimates `expand_stroke_path_for_scale` and hairlines for every align, join, cap and dash.
@@ -311,51 +227,20 @@ impl<'d> Scene<'d> {
 
     fn source(&mut self, source: &EffectSource) -> Extent {
         match source {
-            EffectSource::Path {
-                path, transform, ..
-            }
-            | EffectSource::RoundRect {
-                path, transform, ..
-            } => self.path(*path, transform),
             EffectSource::Boolean(id) => self.boolean(*id),
-            // The spread outline lies within the command's `spread` of the shape.
-            EffectSource::SpreadPath {
-                path,
-                spread_path,
-                transform,
-                ..
-            } => self
-                .known_path(*spread_path)
-                .union(self.path(*path, transform)),
+            source => source_box(self.dl, source),
         }
     }
 
-    /// Union of all operands, although subtracting and intersecting cover less.
-    fn boolean(&mut self, id: BooleanId) -> Extent {
+    pub(super) fn boolean(&mut self, id: BooleanId) -> Extent {
         if let Some((cached, extent)) = self.boolean
             && cached == id
         {
             return extent;
         }
-        let expr = self.dl.boolean(id);
-        let extent = expr.map_or(Extent::Unknown, |expr| self.operand(expr, 0));
+        let extent = boolean_box(self.dl, id);
         self.boolean = Some((id, extent));
         extent
-    }
-
-    fn operand(&self, expr: &BooleanExpr, depth: usize) -> Extent {
-        match expr {
-            BooleanExpr::Leaf {
-                path, transform, ..
-            } => self.path(*path, transform),
-            // The replay rejects deeper expressions.
-            BooleanExpr::Combine { .. } if depth > MAX_AST_DEPTH => Extent::Unknown,
-            BooleanExpr::Combine { children, .. } => {
-                children.iter().fold(Extent::Empty, |all, child| {
-                    all.union(self.operand(child, depth + 1))
-                })
-            }
-        }
     }
 
     /// The radius rounds to whole pixels, at least one, and its region keeps one more.
@@ -365,38 +250,40 @@ impl<'d> Scene<'d> {
     }
 
     /// Covers the source too, because the mask of a Boolean is cut at the frame before it is moved.
-    fn drop_shadow(
+    pub(super) fn drop_shadow(
         &mut self,
         source: &EffectSource,
         offset: [f32; 2],
         radius: f32,
         spread: f32,
     ) -> Extent {
-        let shape = self.source(source);
-        let [x, y] = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
-        // The replay clamps each axis of the offset, which stays between these corners.
-        let corners = [[x, 0.0], [0.0, y], [x, y]];
-        let moved = |shape: Extent| {
-            corners.into_iter().fold(shape, |all, corner| {
-                all.union(shape.shifted(self.scene_vector(corner)))
-            })
+        // Masks move and grow by whole pixels, which rounds up to half a pixel each.
+        let pad = self.px(REGION_PAD_PX + 1.0);
+        let node = self.source(source);
+        node.union(self.shadow(source, offset, radius, spread))
+            .grown(pad)
+    }
+
+    /// The shadow alone, without the pixels by which its replay may round.
+    pub(super) fn shadow(
+        &self,
+        source: &EffectSource,
+        offset: [f32; 2],
+        radius: f32,
+        spread: f32,
+    ) -> Extent {
+        // As far as the replays move one.
+        let offset = offset.map(|v| {
+            let limit = MAX_OFFSET_PX as f64;
+            (f64::from(v) * f64::from(self.eff_scale)).clamp(-limit, limit)
+        });
+        let spread = scaled_effect_i64(spread, self.eff_scale, MAX_OFFSET_PX);
+        let throw = Throw {
+            offset: self.scene_vector(offset),
+            blur: self.px(lattice_reach_px(self.kernel, radius, self.eff_scale)),
+            spread: self.px(spread as f64),
         };
-        let lattice = lattice_reach_px(self.kernel, radius, self.eff_scale);
-        let spread = scaled_effect_i64(spread, self.eff_scale, self.max_side).unsigned_abs();
-        // Boolean masks move by whole pixels, which rounds the offset by up to half a pixel.
-        let blur = self.blur_px(radius).max(lattice);
-        let pad = blur + spread as f64 + REGION_PAD_PX + 1.0;
-        let masked = moved(shape).grown(self.px(pad));
-        let EffectSource::RoundRect {
-            rect, transform, ..
-        } = source
-        else {
-            return masked;
-        };
-        // The closed form starts from its own rect, spread included, and no kernel limit cuts its radius.
-        let caster = Extent::mapped(transform, rect.map(f64::from));
-        let reach = rect_shadow_px(self.kernel, radius, self.eff_scale) + REGION_PAD_PX;
-        masked.union(moved(caster).grown(self.px(reach)))
+        shadow_box(self.dl, source, throw)
     }
 
     /// Scene vector that the viewport turns into this pixel offset.

@@ -30,7 +30,7 @@ use super::{CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 mod replay_helpers;
 
 use replay_helpers::{
-    is_outside_band, max_boolean_stroke_weight, resolve_bg_blur, subtree_end, with_tent_reach,
+    is_outside_band, max_boolean_stroke_weight, resolve_bg_blur, subtree_end, with_shadow_reach,
 };
 pub(super) use replay_helpers::{malformed, path_data, shape};
 
@@ -135,7 +135,7 @@ impl CpuTinySkiaBackend<'_> {
         mut surfaces: SurfaceStack<'_>,
         params: CpuReplayParams,
     ) -> DesignResult<()> {
-        let params = with_tent_reach(dl, params, self.look.kernel);
+        let params = with_shadow_reach(dl, params, self.look.kernel);
         let mut open_subtrees: Vec<usize> = Vec::new();
         let mut idx = range.start;
         while let Some(cmd) = dl.commands.get(idx).filter(|_| idx < range.end) {

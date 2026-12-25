@@ -6,7 +6,7 @@ use super::source::level_bytes;
 use super::{DecodedAsset, DecodedImage, rgba_bytes};
 use crate::error::{DesignError, DesignResult};
 use crate::limits::{MAX_IMAGE_DECODED_BYTES, MemoryReservation, RequestMemoryBudget};
-use crate::raster::exact::image_levels::{ImageLevels, LevelBuilder, premultiplied};
+use crate::raster::exact::image_levels::{ImageLevels, LevelBuilder, Premultiply};
 use crate::raster::paint::{FilterKey, filter_texels};
 
 /// Decoded pixels before anything is lost to their alpha.
@@ -17,9 +17,12 @@ pub(super) struct StraightImage {
 }
 
 impl StraightImage {
-    pub(super) fn into_premultiplied(mut self) -> DesignResult<DecodedImage> {
+    pub(super) fn into_premultiplied(
+        mut self,
+        premultiply: Premultiply,
+    ) -> DesignResult<DecodedImage> {
         for texel in self.texels.as_chunks_mut::<4>().0 {
-            *texel = premultiplied(*texel);
+            *texel = premultiply.texel(*texel);
         }
         let [width, height] = self.size;
         let pixmap = IntSize::from_wh(width, height)
@@ -93,11 +96,12 @@ impl LevelWriter {
 pub(super) fn finished_asset(
     mut image: StraightImage,
     filters: Option<FilterKey>,
+    premultiply: Premultiply,
 ) -> DesignResult<DecodedAsset> {
     if let Some(filters) = filters {
         filter_texels(image.texels.as_chunks_mut::<4>().0, filters);
     }
-    let (pixmap, reservation) = image.into_premultiplied()?;
+    let (pixmap, reservation) = image.into_premultiplied(premultiply)?;
     Ok(DecodedAsset {
         pixmap,
         reservation,

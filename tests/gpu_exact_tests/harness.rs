@@ -6,7 +6,7 @@ use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
 };
-use akort_design::raster::exact::image_levels;
+use akort_design::raster::exact::image_levels::Premultiply;
 use akort_design::raster::exact::{
     PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, blend_passes, pass_store, unpremultiply,
 };
@@ -62,10 +62,10 @@ impl Sprite {
         [(x * 36) as u8, (y * 33) as u8, 90, alpha]
     }
 
-    /// The bytes of a texel as they are uploaded.
+    /// The bytes of a texel as they are uploaded for the Export button.
     pub fn premultiplied(self, at: [u32; 2]) -> [u8; 4] {
         let [r, g, b, a] = self.straight(at);
-        image_levels::premultiplied([r, g, b, a])
+        Premultiply::Rounded.texel([r, g, b, a])
     }
 }
 

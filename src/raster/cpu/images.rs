@@ -28,7 +28,7 @@ use crate::raster::display_list::{
     DisplayList, InlineImage, Placement, ResolvedPaint, StopRange, straight_color,
 };
 use crate::raster::exact::gradient::{GradientShape, GradientTable};
-use crate::raster::exact::image_levels::ImageLevels;
+use crate::raster::exact::image_levels::{ImageLevels, Premultiply};
 use crate::raster::paint::PaintImage;
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
 use crate::raster::{
@@ -219,7 +219,7 @@ impl CpuTinySkiaBackend<'_> {
         bytes: &[u8],
     ) -> DesignResult<Result<DecodedImage, ImageRejection>> {
         match self.decode_straight(bytes)? {
-            Ok(image) => image.into_premultiplied().map(Ok),
+            Ok(image) => image.into_premultiplied(Premultiply::Rounded).map(Ok),
             Err(rejection) => Ok(Err(rejection)),
         }
     }
@@ -298,6 +298,7 @@ impl CpuTinySkiaBackend<'_> {
             asset_hash,
             level,
             filters,
+            premultiply,
         } = variant;
         let in_memory = assets.get_asset(asset_hash);
         let decoded = match in_memory.filter(|bytes| !Self::is_streamed(bytes, *level)) {
@@ -321,7 +322,7 @@ impl CpuTinySkiaBackend<'_> {
             }
         };
         match decoded {
-            Ok(image) => finished_asset(image, *filters).map(Ok),
+            Ok(image) => finished_asset(image, *filters, *premultiply).map(Ok),
             Err(rejection) => Ok(Err(rejection.diagnostic(asset_hash, node_id))),
         }
     }

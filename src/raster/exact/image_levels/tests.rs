@@ -2,6 +2,7 @@ use std::fmt::Debug;
 use std::str::FromStr;
 
 use kurbo::Affine;
+use tiny_skia::ColorU8;
 
 use super::*;
 use crate::raster::exact::{FigmaRounding, PASS_COUNT, blend_passes, pass_store};
@@ -95,12 +96,16 @@ fn an_opaque_paint_stores_texels_unchanged() {
 }
 
 #[test]
-fn premultiplied_texels_are_the_stored_products() {
+fn a_plugin_stores_the_products_and_the_export_button_rounds_them() {
     for alpha in 0..=255 {
         for colour in 0..=255 {
             let product = f32::from(colour) / 255.0 * (f32::from(alpha) / 255.0);
-            let expected = [store(product), 0, alpha, alpha];
-            assert_eq!(premultiplied([colour, 0, 255, alpha]), expected);
+            let texel = [colour, 0, 255, alpha];
+            let plugin = Premultiply::of(FigmaRounding::Plugin).texel(texel);
+            assert_eq!(plugin, [store(product), 0, alpha, alpha]);
+            let decoded = ColorU8::from_rgba(colour, 0, 255, alpha).premultiply();
+            let button = Premultiply::of(FigmaRounding::Export).texel(texel);
+            assert_eq!(button, [decoded.red(), 0, decoded.blue(), alpha]);
         }
     }
 }
@@ -129,7 +134,7 @@ fn pattern_images_give_the_pixels_of_the_reference_script() {
             let [x, y] = space.texel(canvas_texel, pass).unwrap();
             let at = (y * space.size[0] + x) as usize * TEXEL_BYTES;
             let texel = [0, 1, 2, 3].map(|channel| texels[at + channel]);
-            stored(premultiplied(texel), 1.0)
+            stored(Premultiply::Stored.texel(texel), 1.0)
         };
         for pixel in pixels.split(" , ") {
             let words: Vec<&str> = pixel.split(' ').collect();

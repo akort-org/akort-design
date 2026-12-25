@@ -15,7 +15,7 @@ use crate::limits::{
 };
 use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::ResolvedPaint;
-use crate::raster::exact::image_levels::{ImageLevels, ImagePlacement, ImageSpace};
+use crate::raster::exact::image_levels::{ImageLevels, ImagePlacement, ImageSpace, Premultiply};
 use crate::raster::paint::FilterKey;
 use crate::raster::transforms::transform2d_to_affine;
 use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
@@ -32,6 +32,7 @@ pub(crate) struct ImageVariant {
     pub(crate) asset_hash: String,
     pub(crate) level: u32,
     pub(crate) filters: Option<FilterKey>,
+    pub(crate) premultiply: Premultiply,
 }
 
 impl ImageVariant {
@@ -41,6 +42,7 @@ impl ImageVariant {
             asset_hash: asset_hash.to_owned(),
             level: 0,
             filters: None,
+            premultiply: Premultiply::Rounded,
         }
     }
 }
@@ -216,16 +218,19 @@ impl CpuTinySkiaBackend<'_> {
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
         let filters = paint.filters.and_then(FilterKey::new);
+        let premultiply = Premultiply::of(self.rounding);
         let stored = self.stored_level(&asset_hash, &levels, &space, paint.node_id)?;
         let variant = match stored {
             Some(thumbnail) => ImageVariant {
                 filters,
+                premultiply,
                 ..ImageVariant::full(&thumbnail)
             },
             None => ImageVariant {
                 asset_hash,
                 level: space.level,
                 filters,
+                premultiply,
             },
         };
         Ok(Some(PlacedImage { variant, space }))

@@ -3,7 +3,7 @@
 use akort_design::ir::{BlendMode, ImageScaleMode, Transform2D};
 use akort_design::raster::display_list::{DisplayList, PaintCmd, PathFillRule, ResolvedPaint};
 use akort_design::raster::exact::image_levels::{
-    ImageLevels, ImagePlacement, ImageSampling, ImageSpace, LevelBuilder, premultiplied, stored,
+    ImageLevels, ImagePlacement, ImageSampling, ImageSpace, LevelBuilder, Premultiply, stored,
 };
 use akort_design::raster::exact::{FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS, over, store};
 use akort_design::raster::gpu::ForcedSlices;
@@ -176,7 +176,13 @@ fn level_of(picture: Picture, level: u32) -> Vec<[u8; 4]> {
     for y in 0..height {
         let row: Vec<u8> = (0..width).flat_map(|x| picture.straight([x, y])).collect();
         let mut keep = |row: &[u8]| {
-            texels.extend(row.as_chunks::<4>().0.iter().copied().map(premultiplied));
+            texels.extend(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(|texel| Premultiply::Rounded.texel(texel)),
+            );
             Ok(())
         };
         builder.push_row(&row, &mut keep).unwrap();

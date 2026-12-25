@@ -182,9 +182,10 @@ fn resolve_image(
     mut paint: ReadyPaint,
 ) -> DesignResult<Option<ReadyPaint>> {
     let to_canvas = paint.canvas_ts.to_canvas();
-    let sampling = session.sampling;
+    let (sampling, rounding) = (session.sampling, session.rounding);
     let placed = with_cpu(session, |cpu| {
         cpu.sampling = sampling;
+        cpu.rounding = rounding;
         cpu.place_image(image, to_canvas, node_size, [0; 2])
     })?;
     let Some(PlacedImage { variant, space }) = placed else {

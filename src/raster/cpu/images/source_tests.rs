@@ -6,7 +6,7 @@ use super::super::tests::assets::{OneAsset, Served, encode, oversized_png, small
 use super::*;
 use crate::ir::BlendMode;
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, Placement};
-use crate::raster::exact::image_levels::{LevelBuilder, premultiplied};
+use crate::raster::exact::image_levels::{LevelBuilder, Premultiply};
 use crate::raster::paint::filter_texels;
 use crate::traits::AssetLookup;
 
@@ -252,12 +252,13 @@ fn every_way_to_decode_a_level_gives_the_texels_of_the_level_builder() {
             filter_texels(texels, filters);
         }
         for texel in texels {
-            *texel = premultiplied(*texel);
+            *texel = Premultiply::Stored.texel(*texel);
         }
         let variant = ImageVariant {
             asset_hash: "asset".to_owned(),
             level,
             filters,
+            premultiply: Premultiply::Stored,
         };
         // WebP keeps every pixel but cannot be read row by row.
         for (format, served) in [

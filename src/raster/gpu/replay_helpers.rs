@@ -55,10 +55,13 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
         .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
 }
 
-/// Whether a command brings a background blur.
-pub(super) fn blurs_canvas(cmd: &PaintCmd) -> bool {
+/// Whether what `cmd` draws depends on pixels around it that are drawn already.
+pub(in crate::raster::gpu) fn reads_around(cmd: &PaintCmd) -> bool {
     match cmd {
         PaintCmd::BackgroundBlur { .. } => true,
+        PaintCmd::PushPassThroughLayer {
+            layer_blur_radius, ..
+        } => layer_blur_radius.is_some_and(|radius| radius > 0.0),
         PaintCmd::PushIsolatedLayer { bg_blurs, .. } => !bg_blurs.is_empty(),
         _ => false,
     }

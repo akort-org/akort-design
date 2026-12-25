@@ -217,11 +217,11 @@ fn reduce(
     Ok(())
 }
 
-/// Draws the content of a layer blurred into its frame, which is the current one and empty; `draw` draws it as it is, and `reads_canvas` if it has background blurs.
+/// Draws the content of a layer blurred into its frame, which is the current one and empty; `draw` draws it as it is, and `is_whole` as in [`draw_pictures`].
 pub fn draw_blurred_layer<'a>(
     session: &mut GpuReplaySession<'a>,
     radius: f32,
-    reads_canvas: bool,
+    is_whole: bool,
     draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
 ) -> DesignResult<()> {
     let frame = session.current_frame()?;
@@ -238,7 +238,7 @@ pub fn draw_blurred_layer<'a>(
             on_root(seen.min[axis])..on_root(seen.max[axis]),
         )
     });
-    let cells = draw_pictures(session, &axes, reads_canvas, None, None, draw)?;
+    let cells = draw_pictures(session, &axes, is_whole, None, None, draw)?;
     let cells = blur_picture(session, lattice, cells, false)?;
     show_layer(session, seen, &axes, &cells)
 }

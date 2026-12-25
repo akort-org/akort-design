@@ -34,8 +34,8 @@ mod replay_helpers;
 #[path = "replay_windows.rs"]
 mod replay_windows;
 
-use replay_helpers::{blurs_canvas, check_source, index_after_layer, malformed, subtree_end};
-pub(super) use replay_helpers::{boolean_expr, path_data};
+pub(super) use replay_helpers::{boolean_expr, path_data, reads_around};
+use replay_helpers::{check_source, index_after_layer, malformed, subtree_end};
 use replay_windows::{Drawn, ListWindow};
 
 /// What to render: `viewport_ts` maps scene units to target pixels and `eff_scale` scales effects.
@@ -318,8 +318,8 @@ impl ListReplay<'_, '_, '_> {
                         };
                         replay_list(session, dl, window, drawn)
                     };
-                    let reads_canvas = dl.commands[idx + 1..pop].iter().any(blurs_canvas);
-                    replay_effects::draw_blurred_layer(session, radius, reads_canvas, content)?;
+                    let is_whole = dl.commands[idx + 1..pop].iter().any(reads_around);
+                    replay_effects::draw_blurred_layer(session, radius, is_whole, content)?;
                     return Ok(pop);
                 }
             }

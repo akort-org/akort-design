@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::super::device::PooledTexture;
-use super::super::replay::{path_data, replay_commands};
+use super::super::replay::{path_data, reads_around, replay_commands};
 use super::super::replay_state::GpuReplaySession;
 use super::LayerStack;
 use super::canvas::flat_bytes;
@@ -13,7 +13,7 @@ use super::picture::draw_pictures;
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{
-    Backdrop, BgBlurSpec, DisplayList, PaintCmd, PathData, PathFillRule, Reach,
+    Backdrop, BgBlurSpec, DisplayList, PathData, PathFillRule, Reach,
 };
 use crate::raster::effects::{CanvasPage, is_upright_glass};
 use crate::raster::exact::lattice::{Lattice, PictureAxis};
@@ -205,7 +205,8 @@ impl Redrawn {
         axes: &[PictureAxis; 2],
         list: &DisplayList,
     ) -> DesignResult<PooledTexture> {
-        draw_pictures(session, axes, reads_around(list), None, None, |session| {
+        let is_whole = list.commands.iter().any(reads_around);
+        draw_pictures(session, axes, is_whole, None, None, |session| {
             replay_commands(session, list)
         })
     }
@@ -219,7 +220,8 @@ impl Redrawn {
         edges: Option<[[f64; 2]; 2]>,
         below: Option<&PooledTexture>,
     ) -> DesignResult<PooledTexture> {
-        draw_pictures(session, axes, reads_around(list), edges, below, |session| {
+        let is_whole = list.commands.iter().any(reads_around);
+        draw_pictures(session, axes, is_whole, edges, below, |session| {
             self.draw(session, list, edges.is_none())
         })
     }
@@ -244,16 +246,6 @@ impl Redrawn {
         }
         Ok(())
     }
-}
-
-/// Whether a layer in the list blurs what lies around it, too.
-fn reads_around(list: &DisplayList) -> bool {
-    list.commands.iter().any(|cmd| match cmd {
-        PaintCmd::PushPassThroughLayer {
-            layer_blur_radius, ..
-        } => layer_blur_radius.is_some_and(|radius| radius > 0.0),
-        _ => false,
-    })
 }
 
 /// Cells of one colour, those beside the box of a glass included.

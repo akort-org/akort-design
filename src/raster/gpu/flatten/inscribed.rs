@@ -2,10 +2,10 @@
 
 use std::f64::consts::FRAC_PI_2;
 
-use super::outline::{Outline, Step};
 use super::{CanvasTransform, to_frame};
 use crate::error::DesignResult;
 use crate::raster::exact::curve::{GridPoint, Segment};
+use crate::raster::outline::{Outline, Step};
 
 /// Straight pieces that stand in for a curve.
 pub(super) const PIECES: usize = 8;

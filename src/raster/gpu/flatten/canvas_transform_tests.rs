@@ -1,4 +1,8 @@
+use kurbo::Point;
+use tiny_skia::Transform;
+
 use super::*;
+use crate::ir::Transform2D;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb, Placement};
 use crate::raster::exact::curve::CurveRow;

@@ -3,12 +3,12 @@
 use std::cmp::Ordering;
 
 use super::cost::{MSAA_SAMPLES, triangle_sample_ops};
-use super::outline::Step;
 use super::overlap::ContourBox;
 use super::{CanvasTransform, VERTICES_PER_TRIANGLE, internal};
 use crate::error::DesignResult;
 use crate::raster::exact::curve::{CurveArea, Segment};
 use crate::raster::gpu::pack::PosVertex;
+use crate::raster::outline::Step;
 
 /// Counts maximal rising and falling runs around one closed contour.
 #[derive(Debug, Default)]

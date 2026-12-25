@@ -1,6 +1,5 @@
 use kurbo::{PathEl, Point};
 
-use super::outline::PathElements;
 use super::*;
 use crate::ir::{CornerRadii, Transform2D};
 use crate::raster::display_list::{Placement, RoundedOutline};
@@ -9,6 +8,7 @@ use crate::raster::exact::curve::{
     RectUse, RoundedRect, Segment, double_points, part_of, snap_point,
 };
 use crate::raster::geometry::build_rounded_rect_path;
+use crate::raster::outline::PathElements;
 use PathVerb::{Close, CubicTo, LineTo, MoveTo, QuadTo};
 use tiny_skia::PathBuilder;
 

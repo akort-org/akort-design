@@ -67,18 +67,18 @@ impl CanvasTransform {
         [x0 - x, y0 - y, x1 - x, y1 - y]
     }
 
-    pub(super) fn origin(&self) -> [i32; 2] {
+    pub(in crate::raster) fn origin(&self) -> [i32; 2] {
         self.origin
     }
 
     /// The frame texel of a vertex, on the grid of 1/256 texel that cards snap to.
-    pub(super) fn vertex(&self, point: Point) -> [f32; 2] {
+    pub(in crate::raster) fn vertex(&self, point: Point) -> [f32; 2] {
         let point = self.to_canvas * point;
         to_frame([point.x, point.y].map(nearest_unit), self.origin)
     }
 
     /// The curve on the canvas; fails far outside of any canvas.
-    pub(super) fn cubic(&self, points: [[f64; 2]; 4]) -> DesignResult<Segment> {
+    pub(in crate::raster) fn cubic(&self, points: [[f64; 2]; 4]) -> DesignResult<Segment> {
         Segment::of_cubic(points.map(|[x, y]| {
             let point = self.to_canvas * Point::new(x, y);
             [point.x, point.y]
@@ -86,12 +86,12 @@ impl CanvasTransform {
     }
 
     /// A point of the canvas grid in texels of the frame.
-    pub(super) fn in_frame_texels(&self, point: GridPoint) -> [f32; 2] {
+    pub(in crate::raster) fn in_frame_texels(&self, point: GridPoint) -> [f32; 2] {
         to_frame(point.map(f64::from), self.origin)
     }
 
     /// The rounded rect on the canvas; `None` if it is turned or stretched, which leaves its corners cubic.
-    pub(super) fn rounded(&self, outline: &RoundedOutline) -> Option<RoundedRect> {
+    pub(in crate::raster) fn rounded(&self, outline: &RoundedOutline) -> Option<RoundedRect> {
         let [sx, ky, kx, sy, tx, ty] = self.to_canvas.as_coeffs();
         let (across, down) = (sx.abs(), sy.abs());
         let slack = across.min(down) * UPRIGHT_SLACK;
@@ -116,13 +116,13 @@ impl CanvasTransform {
         (0.5 * (a + b + spread)).sqrt()
     }
 
-    pub(super) fn is_finite(&self) -> bool {
+    pub(in crate::raster) fn is_finite(&self) -> bool {
         self.to_canvas.is_finite()
     }
 }
 
 /// Units of the canvas in texels of a frame at `origin`.
-pub(super) fn to_frame(units: [f64; 2], origin: [i32; 2]) -> [f32; 2] {
+pub(in crate::raster) fn to_frame(units: [f64; 2], origin: [i32; 2]) -> [f32; 2] {
     let unit = f64::from(UNITS_PER_TEXEL);
     [0, 1].map(|axis: usize| (units[axis] / unit - f64::from(origin[axis])) as f32)
 }
@@ -133,7 +133,3 @@ impl From<Transform2D> for CanvasTransform {
         Self::new(Transform2D::identity(), to_canvas, [0; 2])
     }
 }
-
-#[cfg(test)]
-#[path = "canvas_transform_tests.rs"]
-mod tests;

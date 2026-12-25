@@ -14,6 +14,8 @@ mod effects;
 mod geometry;
 pub(crate) mod halo;
 mod masks;
+#[cfg(feature = "gpu")]
+mod outline;
 mod polygons;
 mod raster_shadow;
 pub(crate) mod side_strokes;

@@ -8,9 +8,9 @@ use crate::error::{DesignError, DesignResult};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb};
 use crate::raster::exact::curve::{CurveArea, CurveRow, TexelWindow};
+pub use crate::raster::outline::{CanvasTransform, Outline};
+use crate::raster::outline::{NON_FINITE_LIMIT, check_limit, reject_non_finite, to_frame};
 
-pub use self::canvas_transform::CanvasTransform;
-use self::canvas_transform::to_frame;
 use self::cost::{
     MSAA_SAMPLES, clipped_row_sample_ops, clipped_triangle_sample_ops, cover_sample_ops,
     row_sample_ops,
@@ -18,15 +18,14 @@ use self::cost::{
 use self::fan::FanBuilder;
 pub(super) use self::inscribed::doubled_area;
 use self::inscribed::{PIECES, inscribed};
-pub use self::outline::Outline;
 pub(super) use self::overlap::SNAP_PX;
 use self::overlap::{ContourBox, max_overlap};
 
-mod canvas_transform;
+#[cfg(test)]
+mod canvas_transform_tests;
 mod cost;
 mod fan;
 mod inscribed;
-mod outline;
 mod overlap;
 #[cfg(test)]
 mod tests;
@@ -40,7 +39,6 @@ pub const MAX_R16_FLOAT_FAN_TRIANGLES: usize = 2048;
 /// Triangles or rows per accumulation chunk on the base-1024 `Rg16Float` route.
 pub const RG16_FLOAT_CHUNK_TRIANGLES: usize = 1024;
 
-const NON_FINITE_LIMIT: &str = "MAX_FLATTEN_NON_FINITE_COORDINATES";
 const VERTICES_PER_TRIANGLE: usize = 3;
 /// What a row counts toward the vertex caps.
 const VERTICES_PER_ROW: usize = 3;
@@ -324,21 +322,9 @@ fn curve_rows(
     Ok((rows, reservation))
 }
 
-fn check_limit(limit: &'static str, actual: u64, max: u64) -> DesignResult<()> {
-    if actual > max {
-        return Err(DesignError::LimitExceeded { limit, actual, max });
-    }
-    Ok(())
-}
-
 fn check_path_vertices(vertices: u64) -> DesignResult<()> {
     let max = MAX_FLATTEN_VERTICES_PER_PATH as u64;
     check_limit("MAX_FLATTEN_VERTICES_PER_PATH", vertices, max)
-}
-
-fn reject_non_finite(values: impl IntoIterator<Item = f32>) -> DesignResult<()> {
-    let count = values.into_iter().filter(|v| !v.is_finite()).count();
-    check_limit(NON_FINITE_LIMIT, count as u64, 0)
 }
 
 fn validate_path(path: &PathData) -> DesignResult<()> {

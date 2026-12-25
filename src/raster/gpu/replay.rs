@@ -148,6 +148,7 @@ fn replay_list(
                 Err(_) => LargeBlurs::Exact,
             };
         }
+        replay.session.submit_full()?;
         let need = replay.needs.at(idx);
         idx = match need {
             Some(Need::Skip) => index_after_layer(dl, idx)?,

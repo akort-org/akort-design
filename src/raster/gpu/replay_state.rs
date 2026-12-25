@@ -217,6 +217,9 @@ impl MsaaReadGroups {
     }
 }
 
+/// The driver and wgpu keep the memory of every recording for the next one, about 90 KiB for each pass, so none may grow without bound.
+const MAX_RECORDED_PASSES: u32 = 512;
+
 /// Encoder that keeps one render pass open for successive draws into the current frame.
 ///
 /// Any other use goes through `DerefMut`, which ends that pass, so commands stay in order.
@@ -225,6 +228,8 @@ pub struct FrameEncoder {
     // Declared first, because a pass must end before its encoder is dropped.
     frame_pass: Option<wgpu::RenderPass<'static>>,
     commands: wgpu::CommandEncoder,
+    /// Passes and copies recorded since the last submission, or a few more.
+    recorded: u32,
 }
 
 impl FrameEncoder {
@@ -232,6 +237,7 @@ impl FrameEncoder {
         Self {
             frame_pass: None,
             commands,
+            recorded: 0,
         }
     }
 
@@ -239,8 +245,21 @@ impl FrameEncoder {
         self.frame_pass = None;
     }
 
+    /// Hands out what was recorded and starts over with `next`.
+    pub(super) fn replaced(&mut self, next: wgpu::CommandEncoder) -> wgpu::CommandEncoder {
+        self.end_frame_pass();
+        self.recorded = 0;
+        std::mem::replace(&mut self.commands, next)
+    }
+
+    /// Whether so much is recorded that it had better be submitted.
+    pub(super) fn is_full(&self) -> bool {
+        self.recorded >= MAX_RECORDED_PASSES
+    }
+
     fn frame_pass(&mut self, frame: &TargetFrame) -> &mut wgpu::RenderPass<'static> {
         self.frame_pass.get_or_insert_with(|| {
+            self.recorded += 1;
             let pass = self
                 .commands
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -265,6 +284,7 @@ impl Deref for FrameEncoder {
 impl DerefMut for FrameEncoder {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.end_frame_pass();
+        self.recorded += 1;
         &mut self.commands
     }
 }
@@ -349,6 +369,9 @@ pub struct GpuReplaySession<'a> {
     pub(super) stroke_cache: StrokeCache,
     pub(super) gradient_tables: GradientTables,
     pub(super) arenas: UploadArenas,
+    /// Of the last submission that [`Self::submit_full`] made.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) in_flight: Option<wgpu::SubmissionIndex>,
 }
 
 impl<'a> GpuReplaySession<'a> {
@@ -381,6 +404,8 @@ impl<'a> GpuReplaySession<'a> {
             stroke_cache: StrokeCache::default(),
             gradient_tables: GradientTables::default(),
             arenas: UploadArenas::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            in_flight: None,
         })
     }
 

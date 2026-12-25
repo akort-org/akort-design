@@ -360,9 +360,24 @@ impl GpuReplaySession<'_> {
         self.submit().map(|_| ())
     }
 
+    /// Submits a long recording early; on native targets at most one such submission is still in flight afterwards.
+    pub(super) fn submit_full(&mut self) -> DesignResult<()> {
+        if !self.encoder.is_full() {
+            return Ok(());
+        }
+        let submission = self.submit()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(earlier) = std::mem::replace(&mut self.in_flight, submission) {
+            wait_for_submission(self.ctx, Some(earlier))?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        drop(submission);
+        Ok(())
+    }
+
     fn submit(&mut self) -> DesignResult<Option<wgpu::SubmissionIndex>> {
         ensure_healthy(self.ctx)?;
-        let recorded = std::mem::replace(&mut *self.encoder, new_encoder(self.ctx));
+        let recorded = self.encoder.replaced(new_encoder(self.ctx));
         let submission = self.ctx.submit([recorded.finish()]);
         self.pool.recording_submitted();
         self.hold_retained();

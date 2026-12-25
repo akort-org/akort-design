@@ -9,7 +9,7 @@ use super::display_list::{
     RoundedOutline,
 };
 use super::effects::{CanvasScale, lattice_blur_px};
-use super::exact::lattice::{LatticeShadow, Silhouette};
+use super::exact::lattice::{LatticeShadow, RoundedBox, Silhouette};
 use super::exact::{FigmaRounding, SampleBox};
 use super::transforms::transform2d_to_affine;
 use crate::error::{DesignError, DesignResult};
@@ -211,8 +211,13 @@ impl<'d> Outlines<'d> {
         let to_canvas = self.to_canvas * transform2d_to_affine(transform);
         match self.dl.rounded_rect(path) {
             Some(rounded) if rounded.is_ellipse() => self.ellipse(path, transform),
-            // A box whose ends are rounded like all others, and corners that are not.
+            // A box that is drawn, from which a shader cuts the corners.
             Some(rounded) if rounded.is_primitive() => {
+                if let Some(found) =
+                    self.rounded_box(rounded.rect, Some(&rounded), to_canvas, true)?
+                {
+                    return Ok(Some(found));
+                }
                 let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
                 let sides = Rect::new(x0, y0, x1, y1).path_elements(TOLERANCE);
                 let sides = sides.map(|element| to_canvas * element).collect();
@@ -227,12 +232,61 @@ impl<'d> Outlines<'d> {
         }
     }
 
+    /// A box with the corners of an outline, or the ellipse in it, if its sides run along the canvas.
+    fn rounded_box(
+        &mut self,
+        rect: [f32; 4],
+        corners: Option<&RoundedOutline>,
+        to_canvas: Affine,
+        snaps: bool,
+    ) -> DesignResult<Option<Silhouette>> {
+        let [across, skew_y, skew_x, down, ..] = to_canvas.as_coeffs();
+        if skew_y != 0.0 || skew_x != 0.0 || across == 0.0 || down == 0.0 {
+            return Ok(None);
+        }
+        let [x0, y0, x1, y1] = rect.map(f64::from);
+        let ends = [
+            grid_point(to_canvas * Point::new(x0, y0))?,
+            grid_point(to_canvas * Point::new(x1, y1))?,
+        ];
+        let [low, high] = [f64::min, f64::max]
+            .map(|pick| [0, 1].map(|axis: usize| pick(ends[0][axis], ends[1][axis])));
+        self.hold([low, high]);
+        let radii = corners.map(|outline| {
+            // A mirrored box swaps its corners: TL, TR, BR, BL.
+            [0_usize, 1, 2, 3].map(|at| {
+                let at = if across < 0.0 { [1, 0, 3, 2][at] } else { at };
+                let at = if down < 0.0 { [3, 2, 1, 0][at] } else { at };
+                [
+                    f64::from(outline.radii[at]) * across.abs(),
+                    f64::from(outline.radii_down[at]) * down.abs(),
+                ]
+            })
+        });
+        Ok(Some(Silhouette::Rounded(RoundedBox {
+            rect: [low[0], low[1], high[0], high[1]],
+            radii,
+            snaps,
+        })))
+    }
+
+    /// Widens the box to hold some points.
+    fn hold(&mut self, points: impl IntoIterator<Item = [f64; 2]>) {
+        for [x, y] in points {
+            let [x0, y0, x1, y1] = self.bounds;
+            self.bounds = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
+        }
+    }
+
     /// The outline with true corners, in which nothing is rounded to a grid.
     fn round(
         &mut self,
         rounded: &RoundedOutline,
         to_canvas: Affine,
     ) -> DesignResult<Option<Silhouette>> {
+        if let Some(found) = self.rounded_box(rounded.rect, Some(rounded), to_canvas, false)? {
+            return Ok(Some(found));
+        }
         let elements = round_elements(rounded, to_canvas);
         let silhouette = self.silhouette(elements, PathFillRule::NonZero)?;
         Ok(silhouette.map(Silhouette::exact))
@@ -245,7 +299,11 @@ impl<'d> Outlines<'d> {
         transform: Transform2D,
     ) -> DesignResult<Option<Silhouette>> {
         let to_canvas = self.to_canvas * transform2d_to_affine(transform);
-        let elements = ellipse_elements(self.path(path)?.bounds, to_canvas);
+        let rect = self.path(path)?.bounds;
+        if let Some(found) = self.rounded_box(rect, None, to_canvas, true)? {
+            return Ok(Some(found));
+        }
+        let elements = ellipse_elements(rect, to_canvas);
         self.silhouette(elements, PathFillRule::NonZero)
     }
 
@@ -258,10 +316,7 @@ impl<'d> Outlines<'d> {
         if lines.is_empty() {
             return Ok(None);
         }
-        for [x, y] in lines.iter().flatten().copied() {
-            let [x0, y0, x1, y1] = self.bounds;
-            self.bounds = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
-        }
+        self.hold(lines.iter().flatten().copied());
         let even_odd = fill_rule == PathFillRule::EvenOdd;
         Ok(Some(Silhouette::outline(&lines, even_odd)))
     }
@@ -447,8 +502,119 @@ mod tests {
             let mut outlines = Outlines::new(&dl, Affine::IDENTITY);
             let found = outlines.outline(path, PathFillRule::NonZero, Transform2D::identity());
             let found = found.unwrap().unwrap();
-            assert_eq!(matches!(found, Silhouette::Combined { .. }), is_cut);
+            assert_eq!(matches!(found, Silhouette::Rounded(_)), is_cut);
             assert_eq!(outlines.bounds, [0.0, 0.0, 40.0, 30.0]);
+        }
+    }
+
+    /// Read from the buttons of material3 57998:43095, the circles of 57998:42888 and the clips of 58650:9294: Figma's card rounds the sides of a shape to its grid, and those of a clip are not.
+    #[test]
+    fn round_corners_hold_the_samples_of_true_circles() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Kind {
+            Rect,
+            Ellipse,
+            Clip,
+        }
+        for (kind, size, radius) in [
+            (Kind::Rect, [167.0_f32, 96.0], 28.0_f32),
+            (Kind::Rect, [240.0, 130.0], 65.0),
+            (Kind::Ellipse, [56.0, 56.0], 28.0),
+            (Kind::Ellipse, [133.0, 64.0], 0.0),
+            (Kind::Clip, [262.0, 136.0], 28.0),
+            (Kind::Clip, [130.0, 130.0], 65.0),
+        ] {
+            let [w, h] = size;
+            let (across, along) = match kind {
+                Kind::Ellipse => (w / 2.0, h / 2.0),
+                Kind::Rect | Kind::Clip => (radius, radius),
+            };
+            let rounded = RoundedOutline {
+                rect: [0.0, 0.0, w, h],
+                radii: [across; 4],
+                radii_down: [along; 4],
+                has_cubic_corners: false,
+                is_stroked: false,
+            };
+            let budget = RequestMemoryBudget::default();
+            let mut builder = DisplayListBuilder::new([0.0, 0.0, w, h], None, budget).unwrap();
+            let path = PathData::from_tiny_skia_path(&rounded.path().unwrap());
+            let path = builder.push_rounded_path(path, Some(rounded)).unwrap();
+            let all = builder
+                .push_path(PathData::rect([-9.0, -9.0, w + 9.0, h + 9.0]))
+                .unwrap();
+            let dl = builder.finish();
+            let leaf = |path| BooleanExpr::Leaf {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+            };
+            // Of the canvas and of the picture, whose texels are larger.
+            for (at, place) in [
+                // 16, 63 and 65 are the sides of a right triangle, so some samples lie on the circle.
+                ([8.0, 5.0], [1.0, 2.5]),
+                // Sides halfway to a sample, as in the menus of 54061:36963, and nearer to it, as in 53977:34279.
+                ([8.0, 5.0], [1.0, 2.5 + 0.5 / 256.0]),
+                ([8.0, 5.0], [1.0, 2.5 - 0.5 / 256.0]),
+                ([8.0, 5.0], [1.0, 2.5 + 0.375 / 256.0]),
+                ([8.0, 5.0], [1.0, 2.5 - 0.375 / 256.0]),
+                ([4.375, 6.8125], [0.75, 2.303]),
+                ([9.0, 7.5], [0.484375, 1.1015625]),
+            ] {
+                let mut outlines = Outlines::new(&dl, Affine::translate((at[0], at[1])));
+                let found = if kind == Kind::Clip {
+                    let children = vec![leaf(path), leaf(all)];
+                    let op = BooleanOp::Intersect;
+                    outlines.boolean(&BooleanExpr::Combine { op, children }, 0)
+                } else {
+                    outlines.outline(path, PathFillRule::NonZero, Transform2D::identity())
+                };
+                let found = found.unwrap().unwrap().rows([place; 2], 0..280);
+                let [scale, shift] = place;
+                let true_side = |axis: usize, length: f32| {
+                    let ends = [at[axis], at[axis] + f64::from(length)];
+                    ends.map(|v| v * scale + shift)
+                };
+                let side = |axis: usize, length: f32| {
+                    let nearest = |v: f64| (v * 256.0).round_ties_even() / 256.0;
+                    let ends = true_side(axis, length);
+                    if kind == Kind::Clip {
+                        ends
+                    } else {
+                        ends.map(nearest)
+                    }
+                };
+                // Of the straight sides alone those halfway between two places move inwards.
+                let is_in_sides = |axis: usize, length: f32, v: f64| {
+                    let [low, high] = true_side(axis, length).map(|v| v * 256.0);
+                    let inner = [(low + 0.5).floor(), (high - 0.5).ceil()];
+                    kind != Kind::Rect || (inner[0] <= v * 256.0 && v * 256.0 < inner[1])
+                };
+                let ([x0, x1], [y0, y1]) = (side(0, w), side(1, h));
+                let [rx, ry] = match kind {
+                    Kind::Ellipse => [(x1 - x0) / 2.0, (y1 - y0) / 2.0],
+                    Kind::Rect | Kind::Clip => [f64::from(radius) * scale; 2],
+                };
+                let holds = |x: f64, y: f64| {
+                    let (dx, dy) = (
+                        (x0 + rx - x).max(x - x1 + rx),
+                        (y0 + ry - y).max(y - y1 + ry),
+                    );
+                    let is_cut = dx > 0.0
+                        && dy > 0.0
+                        && (dx * ry).powi(2) + (dy * rx).powi(2) > (rx * ry).powi(2);
+                    let is_in_box = x0 <= x && x < x1 && y0 <= y && y < y1;
+                    is_in_box && !is_cut && is_in_sides(0, w, x) && is_in_sides(1, h, y)
+                };
+                let mut wrong = 0;
+                for (row, spans) in found.iter().enumerate() {
+                    for column in 0..280 {
+                        let expected = holds(column as f64 + 0.5, row as f64 + 0.5);
+                        wrong += i32::from(spans.iter().any(|s| s.contains(&column)) != expected);
+                    }
+                }
+                assert_eq!(wrong, 0, "{kind:?} {size:?} at {at:?} in {place:?}");
+            }
         }
     }
 }

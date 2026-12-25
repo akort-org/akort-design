@@ -19,8 +19,23 @@ pub enum Silhouette {
         /// See [`Silhouette::exact`].
         is_exact: bool,
     },
+    Rounded(RoundedBox),
     /// Folded from the first to the last.
-    Combined { op: BooleanOp, parts: Vec<Self> },
+    Combined {
+        op: BooleanOp,
+        parts: Vec<Self>,
+    },
+}
+
+/// An upright box with true arcs for corners, which a shader cuts from it sample by sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundedBox {
+    /// In canvas texels, like all lengths here.
+    pub rect: [f64; 4],
+    /// Across and down, in the order TL, TR, BR, BL; `None` for the ellipse in the box.
+    pub radii: Option<[[f64; 2]; 4]>,
+    /// Whether the box is drawn, so that a rasteriser rounds its corners to its grid, or only computed with, like a clip. If it is halfway between two places of the grid, that is the even one for the arcs, but a straight side moves inwards (material3 54061:36963 and 52350:28281).
+    pub snaps: bool,
 }
 
 /// In canvas texels.
@@ -72,6 +87,19 @@ impl Silhouette {
     }
 }
 
+#[cfg(test)]
+impl Silhouette {
+    /// The texels inside in each of some rows of a picture, for `places` as in [`RowScan::new`].
+    pub(in crate::raster) fn rows(
+        &self,
+        places: [[f64; 2]; 2],
+        rows: Range<i64>,
+    ) -> Vec<Vec<Range<i64>>> {
+        let mut scan = RowScan::new(self, places, rows.clone());
+        rows.map(|row| scan.spans(row)).collect()
+    }
+}
+
 /// A line on the picture that is sampled, in [`UNITS`].
 #[derive(Debug, Clone, Copy)]
 struct SnappedLine {
@@ -91,6 +119,12 @@ enum ScanShape {
         /// Lines that ended above the last row may still be here.
         open: Vec<SnappedLine>,
         next: usize,
+    },
+    Rounded {
+        rect: [f64; 4],
+        radii: [[f64; 2]; 4],
+        /// What the straight sides leave.
+        sides: [f64; 4],
     },
     Combined {
         op: BooleanOp,
@@ -150,6 +184,32 @@ impl ScanShape {
                     next: 0,
                 }
             }
+            Silhouette::Rounded(shape) => {
+                let grid = SNAP_PARTS as f64;
+                let placed: [f64; 4] = std::array::from_fn(|at| {
+                    let [scale, shift] = places[at % 2];
+                    shape.rect[at] * scale + shift
+                });
+                let rect = if shape.snaps {
+                    placed.map(|at| (at * grid).round_ties_even() / grid)
+                } else {
+                    placed
+                };
+                let sides = if shape.snaps && shape.radii.is_some() {
+                    let [x0, y0, x1, y1] = placed.map(|at| at * grid);
+                    let up = [x0, y0].map(|low| (low + 0.5).floor() / grid);
+                    let down = [x1, y1].map(|high| (high - 0.5).ceil() / grid);
+                    [up[0], up[1], down[0], down[1]]
+                } else {
+                    rect
+                };
+                let [x0, y0, x1, y1] = rect;
+                let halves = [[(x1 - x0) / 2.0, (y1 - y0) / 2.0]; 4];
+                let radii = shape.radii.map_or(halves, |radii| {
+                    radii.map(|[across, down]| [across * places[0][0], down * places[1][0]])
+                });
+                Self::Rounded { rect, radii, sides }
+            }
             Silhouette::Combined { op, parts } => Self::Combined {
                 op: *op,
                 parts: parts
@@ -187,6 +247,11 @@ impl ScanShape {
                     }
                 })
             }
+            Self::Rounded { rect, radii, sides } => {
+                rounded_span(*rect, *radii, *sides, row as f64 / UNITS as f64)
+                    .into_iter()
+                    .collect()
+            }
             Self::Combined { op, parts } => {
                 let op = *op;
                 let mut parts = parts.iter_mut();
@@ -197,6 +262,48 @@ impl ScanShape {
             }
         }
     }
+}
+
+/// The texels of the row with its middle at `y` whose middles lie in a rounded box and between its straight `sides`; those on an arc do.
+fn rounded_span(
+    [x0, y0, x1, y1]: [f64; 4],
+    [tl, tr, br, bl]: [[f64; 2]; 4],
+    [left_side, top, right_side, bottom]: [f64; 4],
+    y: f64,
+) -> Option<Range<i64>> {
+    // No outline within the limits of a canvas comes near.
+    let is_held = [x0, x1].iter().all(|x| x.abs() < 1e9) && y0.max(top) <= y && y < y1.min(bottom);
+    if !is_held {
+        return None;
+    }
+    let middle = |texel: i64| texel as f64 + 0.5;
+    let side = |x: f64| (x - 0.5).ceil() as i64;
+    // Texels that the arc of a corner takes from an end of the row, counted from `side`; `x` leads into the box.
+    let past = |[across, down]: [f64; 2], above: f64, x: &dyn Fn(i64) -> f64| {
+        let up = down - above;
+        if across <= 0.0 || up <= 0.0 {
+            return 0;
+        }
+        let is_cut = |texel: i64| {
+            let left = across - x(texel);
+            left > 0.0 && (left * down).powi(2) + (up * across).powi(2) > (across * down).powi(2)
+        };
+        let arc = across - across * (1.0 - (up / down).powi(2)).max(0.0).sqrt();
+        // The root is only near, the inequality decides.
+        let mut texel = ((arc - x(0)).ceil() as i64 - 1).max(0);
+        while is_cut(texel) {
+            texel += 1;
+        }
+        texel
+    };
+    let (start, end) = (side(x0), side(x1));
+    let from_left = |texel: i64| middle(start + texel) - x0;
+    let from_right = |texel: i64| x1 - middle(end - 1 - texel);
+    let left = past(tl, y - y0, &from_left).max(past(bl, y1 - y, &from_left));
+    let right = past(tr, y - y0, &from_right).max(past(br, y1 - y, &from_right));
+    let start = (start + left).max(side(left_side));
+    let end = (end - right).min(side(right_side));
+    (start < end).then_some(start..end)
 }
 
 /// The first texel whose middle does not lie to the left of the line.

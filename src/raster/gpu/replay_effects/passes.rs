@@ -15,6 +15,12 @@ use crate::ir::{BlendMode, Transform2D};
 /// Larger spreads are split so that no single pass runs for too long.
 const MAX_MORPH_PASS_RADIUS: u32 = 256;
 
+/// The radii of the passes along one axis that spread by `total`: flat windows compose, so passes whose radii add up equal one wide pass.
+pub(in crate::raster::gpu) fn pass_radii(total: u32) -> impl Iterator<Item = u32> {
+    let starts = (0..total).step_by(MAX_MORPH_PASS_RADIUS as usize);
+    starts.map(move |start| (total - start).min(MAX_MORPH_PASS_RADIUS))
+}
+
 /// Half-open pixel rectangle in coordinates of the current frame, which it may leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::raster::gpu) struct Region {
@@ -470,13 +476,11 @@ pub(super) fn spread_mask_in(
     };
     let layouts = [&pipes.layouts.morph_bg0_bgl, &pipes.layouts.morph_bg1_bgl];
     for (axis, pipeline) in pipelines.into_iter().enumerate() {
-        // Flat windows compose, so passes whose radii add up equal one wide pass.
         let total = spread.unsigned_abs().min(size[axis] - 1);
-        let mut left = total;
-        while left > 0 {
-            let radius = left.min(MAX_MORPH_PASS_RADIUS);
-            left -= radius;
-            let areas = areas(axis, total - left);
+        let mut reached = 0;
+        for radius in pass_radii(total) {
+            reached += radius;
+            let areas = areas(axis, reached);
             let uniform = MorphUniform {
                 dir: [u32::from(axis == 0), u32::from(axis == 1)],
                 radius,

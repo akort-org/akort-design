@@ -23,7 +23,7 @@ use glass::glass_region;
 pub(super) use lattice::LatticePipelines;
 pub(super) use layers::LayerPipelines;
 use layers::{LayerBlend, LayerPixels, draw_layer, extract_mask, seed_frame};
-pub(super) use passes::Region;
+pub(super) use passes::{Region, pass_radii};
 use passes::{layer_region, needed_region};
 pub(super) use picture::PicturePipelines;
 pub use picture::draw_blurred_layer;

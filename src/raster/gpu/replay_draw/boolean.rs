@@ -11,6 +11,7 @@ use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture};
 use crate::raster::gpu::pipelines::{
     COVERAGE_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
 };
+use crate::raster::gpu::replay_effects::pass_radii;
 use crate::raster::gpu::replay_state::{GpuCost, GpuReplaySession, UploadKind};
 use crate::raster::gpu::shaders::BOOLEAN_WGSL;
 
@@ -191,18 +192,23 @@ pub(super) fn morph(
     };
     let mut result: Option<PooledTexture> = None;
     for (side, axis) in size.into_iter().zip([[1, 0], [0, 1]]) {
-        let radius = radius.min(side);
-        let window = u64::from((2 * radius + 1).min(side));
-        session.charge(GpuCost::new(1, msaa_texels(size).saturating_mul(window)))?;
-        let target = acquire_msaa(session, PoolTextureFormat::R8Unorm, size)?;
-        let step = Step {
-            axis,
-            radius,
-            ..Step::default()
-        };
-        let input = result.as_ref().unwrap_or(source);
-        run(session, pipeline, step, [Some(input), None], &target)?;
-        result = Some(target);
+        for radius in pass_radii(radius.min(side)) {
+            let window = u64::from((2 * radius + 1).min(side));
+            session.charge(GpuCost::new(1, msaa_texels(size).saturating_mul(window)))?;
+            let target = acquire_msaa(session, PoolTextureFormat::R8Unorm, size)?;
+            let step = Step {
+                axis,
+                radius,
+                ..Step::default()
+            };
+            let input = result.as_ref().unwrap_or(source);
+            run(session, pipeline, step, [Some(input), None], &target)?;
+            result = Some(target);
+        }
     }
     Ok(result)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "boolean_tests.rs"]
+mod tests;

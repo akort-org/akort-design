@@ -39,13 +39,13 @@ fn assert_chained_halo_plans(doc: &AkDesignDocument, resolved: &ResolvedView, ha
     };
     assert_eq!(
         plan(RequestMemoryBudget::default()),
-        SupersamplePlan::Active {
+        SupersamplePlan::Active(Bands {
             ss_w: 2560,
             scratch_h: 1600,
             band_h: 800,
             pad: 0,
             multi_band: false,
-        }
+        })
     );
     assert_eq!(
         plan(RequestMemoryBudget::new(20 * 1024 * 1024)),
@@ -66,12 +66,14 @@ fn wide_screen_with_large_halo_gets_twice_the_minimum_band_within_the_budget() {
         let budget = RequestMemoryBudget::new(budget_bytes);
         plan_banded_supersample(&doc, &resolved, None, &budget, 1920, 1080, 1.0)
     };
-    let banded = |scratch_h: u32, band_h: u32| SupersamplePlan::Active {
-        ss_w: 3840,
-        scratch_h,
-        band_h,
-        pad: 144,
-        multi_band: true,
+    let banded = |scratch_h: u32, band_h: u32| {
+        SupersamplePlan::Active(Bands {
+            ss_w: 3840,
+            scratch_h,
+            band_h,
+            pad: 144,
+            multi_band: true,
+        })
     };
 
     let min_band_bytes = 3840 * 4 * (2 * 144 + 16) * 2;
@@ -102,9 +104,9 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
         144
     );
     match plan_banded_supersample(&doc, &resolved, None, &budget, 1280, 800, 1.0) {
-        SupersamplePlan::Active {
+        SupersamplePlan::Active(Bands {
             pad, multi_band, ..
-        } => {
+        }) => {
             assert_eq!(pad, 144);
             assert!(multi_band);
         }
@@ -123,11 +125,11 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
     assert_chained_halo_plans(&doc, &resolved, 288);
     assert!(matches!(
         plan_banded_supersample(&doc, &resolved, None, &budget, 128, 128, 1.0),
-        SupersamplePlan::Active {
+        SupersamplePlan::Active(Bands {
             pad: 0,
             multi_band: false,
             ..
-        }
+        })
     ));
 }
 
@@ -194,7 +196,7 @@ fn f194_edge_limit_fallback_when_doubled_width_exceeds_max_render_edge() {
     let exact_w = MAX_RENDER_EDGE / 2;
     assert!(matches!(
         plan_banded_supersample(&doc, &resolved, None, &budget, exact_w, 128, 1.0),
-        SupersamplePlan::Active { .. }
+        SupersamplePlan::Active(Bands { .. })
     ));
 
     assert_eq!(
@@ -271,11 +273,11 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
     );
     assert!(matches!(
         plan_banded_supersample(&sib_lb_doc, &resolved, None, &budget, 1280, 800, 1.0),
-        SupersamplePlan::Active {
+        SupersamplePlan::Active(Bands {
             pad: 144,
             multi_band: true,
             ..
-        }
+        })
     ));
 
     let mut iso_doc = AkDesignDocument::default();

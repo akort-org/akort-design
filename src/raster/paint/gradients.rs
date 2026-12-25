@@ -210,7 +210,7 @@ fn fill_with_inline_image(
     opacity: f32,
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
-    let place = target.shape.place;
+    let place = target.place;
     let [width, height] = [pixels.width(), pixels.height()];
     let [node_w, node_h] = target.node_size;
     let image_ts = place
@@ -285,7 +285,7 @@ fn fill_with_gradient(
     let table = target.gradient.ok_or_else(|| {
         DesignError::Internal("a gradient fill came without its colour table".to_owned())
     })?;
-    let (place, paint) = (target.shape.place, transform2d_to_affine(paint));
+    let (place, paint) = (target.place, transform2d_to_affine(paint));
     let Some(space) = GradientSpace::new(shape, place.to_canvas(), target.node_size, paint) else {
         push_diagnostic_dedup_into(diagnostics, unplaced_gradient_diagnostic());
         return Ok(());

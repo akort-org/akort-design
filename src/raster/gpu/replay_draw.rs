@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use kurbo::Affine;
-use tiny_skia::{LineJoin, PathStroker, Rect, Transform};
+use tiny_skia::{Rect, Transform};
 use wgpu::BindingResource as Binding;
 
 pub use self::boolean::BooleanPipelines;
@@ -32,15 +32,13 @@ use super::replay_state::{
 };
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, StrokeAlign, Transform2D};
-use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, InlineImage, PathData, PathFillRule, PathId,
-    ResolvedPaint, StrokeSpec, build_skia_stroke_from_spec,
+    ResolvedPaint, StrokeSpec,
 };
 use crate::raster::exact::paint_space::NodeBox;
-use crate::raster::paint::{
-    dash_and_stroke_budgeted, dash_path_budgeted, is_custom_blend_mode, samples_nearest,
-};
+use crate::raster::hairline::{hairline_coverage, hairline_opacity, hairline_outline};
+use crate::raster::paint::{is_custom_blend_mode, samples_nearest};
 use crate::raster::push_diagnostic_dedup_into;
 
 mod boolean;
@@ -520,22 +518,6 @@ pub fn draw_stroke_path(
     }
 }
 
-/// Opacity of the 1px line tiny-skia draws for a stroke of at most one pixel; `None` for wider ones.
-fn hairline_coverage(width: f32, canvas: Transform) -> Option<f32> {
-    if !width.is_finite() || width < 0.0 {
-        return None;
-    }
-    if width == 0.0 {
-        return Some(1.0);
-    }
-    let length = |x: f32, y: f32| {
-        let (x, y) = ((x * width).abs(), (y * width).abs());
-        x.max(y) + x.min(y) * 0.5
-    };
-    let (across, down) = (length(canvas.sx, canvas.ky), length(canvas.kx, canvas.sy));
-    (across <= 1.0 && down <= 1.0).then_some((across + down) * 0.5)
-}
-
 fn draw_hairline(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
@@ -547,11 +529,7 @@ fn draw_hairline(
     let Some(mut ready) = resolve_paint(session, dl, paint)? else {
         return Ok(());
     };
-    // tiny-skia fades only source-over hairlines, in steps of 1/256; other blend modes stay opaque.
-    if coverage < 1.0 && matches!(paint.blend_mode, BlendMode::PassThrough | BlendMode::Normal) {
-        let alpha = (255 * (coverage * 256.0) as i32) >> 8;
-        ready.uniform.opacity *= alpha as f32 / 255.0;
-    }
+    ready.uniform.opacity *= hairline_opacity(coverage, paint.blend_mode);
     let canvas = ready.canvas_ts.to_skia();
     let outline = session.with_reclaim(|s| hairline_outline(base, spec, canvas, s.budget))?;
     let Some((outline, _res)) = outline else {
@@ -563,37 +541,6 @@ fn draw_hairline(
         &ready.canvas_ts.of_canvas_paths(),
     )?;
     paint_shape(session, Shape::Path(&flat), &ready, paint.blend_mode)
-}
-
-/// Outline of a line one pixel wide, already in canvas pixels and dashed like the CPU's.
-fn hairline_outline(
-    base: &PathData,
-    spec: &StrokeSpec,
-    canvas: Transform,
-    budget: &RequestMemoryBudget,
-) -> DesignResult<Option<(PathData, MemoryReservation)>> {
-    let Some(path) = base.to_tiny_skia_path() else {
-        return Ok(None);
-    };
-    let mut stroke = build_skia_stroke_from_spec(spec, 1.0);
-    // Hairlines have no joins, and a miter would add spikes.
-    stroke.line_join = LineJoin::Bevel;
-    let (path, _dash_res) = match stroke.dash.take() {
-        Some(dash) => {
-            let scale = PathStroker::compute_resolution_scale(&canvas);
-            let dashed = dash_path_budgeted(&path, &spec.dash_pattern, &dash, scale, budget)?;
-            let Some((dashed, res, _)) = dashed else {
-                return Ok(None);
-            };
-            (dashed, Some(res))
-        }
-        None => (path, None),
-    };
-    let Some(path) = path.transform(canvas) else {
-        return Ok(None);
-    };
-    let outline = dash_and_stroke_budgeted(&path, &[], &mut stroke, 1.0, budget)?;
-    Ok(outline.map(|(outline, res)| (PathData::from_tiny_skia_path(&outline), res)))
 }
 
 /// Only the root expression is checked to exist; the CPU's paint rect always contains the coverage, so `_cmd_idx` is not needed to size it.

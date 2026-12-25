@@ -39,7 +39,6 @@ impl CanvasTransform {
     }
 
     /// For the same frame and paths that are in canvas texels already.
-    #[cfg(feature = "gpu")]
     pub fn of_canvas_paths(self) -> Self {
         Self {
             to_canvas: Affine::IDENTITY,

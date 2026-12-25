@@ -8,8 +8,8 @@ mod strokes;
 pub(crate) mod undrawn;
 
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, Color, ColorU8, Path, PathSegment, Pixmap, Point,
-    PremultipliedColorU8, Stroke as SkiaStroke, StrokeDash,
+    Color, ColorU8, Path, PathSegment, Pixmap, Point, PremultipliedColorU8, Stroke as SkiaStroke,
+    StrokeDash,
 };
 
 pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
@@ -32,7 +32,7 @@ use crate::raster::display_list::ResolvedPaint;
 use crate::raster::exact::store;
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
-/// Modes that tiny-skia lacks or blends unlike Figma.
+/// Modes that tiny-skia lacks or blends unlike Figma, in which an icon keeps its thin lines as outlines.
 pub fn is_custom_blend_mode(mode: BlendMode) -> bool {
     matches!(
         mode,
@@ -42,29 +42,6 @@ pub fn is_custom_blend_mode(mode: BlendMode) -> bool {
             | BlendMode::Screen
             | BlendMode::Exclusion
     )
-}
-
-pub fn map_blend_mode(mode: BlendMode) -> SkiaBlendMode {
-    match mode {
-        BlendMode::PassThrough | BlendMode::Normal => SkiaBlendMode::SourceOver,
-        BlendMode::Darken => SkiaBlendMode::Darken,
-        BlendMode::Multiply => SkiaBlendMode::Multiply,
-        BlendMode::LinearBurn => SkiaBlendMode::Multiply,
-        BlendMode::ColorBurn => SkiaBlendMode::ColorBurn,
-        BlendMode::Lighten => SkiaBlendMode::Lighten,
-        BlendMode::Screen => SkiaBlendMode::Screen,
-        BlendMode::LinearDodge => SkiaBlendMode::Plus,
-        BlendMode::ColorDodge => SkiaBlendMode::ColorDodge,
-        BlendMode::Overlay => SkiaBlendMode::Overlay,
-        BlendMode::SoftLight => SkiaBlendMode::SoftLight,
-        BlendMode::HardLight => SkiaBlendMode::HardLight,
-        BlendMode::Difference => SkiaBlendMode::Difference,
-        BlendMode::Exclusion => SkiaBlendMode::Exclusion,
-        BlendMode::Hue => SkiaBlendMode::Hue,
-        BlendMode::Saturation => SkiaBlendMode::Saturation,
-        BlendMode::Color => SkiaBlendMode::Color,
-        BlendMode::Luminosity => SkiaBlendMode::Luminosity,
-    }
 }
 
 pub fn color_to_skia(color: ColorRgba, opacity: f32) -> Color {

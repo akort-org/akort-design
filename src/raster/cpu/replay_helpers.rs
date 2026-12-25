@@ -1,6 +1,6 @@
 //! Lookups, checks and the Boolean stroke mask behind the command loop.
 
-use tiny_skia::{Mask, Point, Transform};
+use tiny_skia::{Mask, Point};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{StrokeAlign, Transform2D};
@@ -285,26 +285,4 @@ pub(super) fn max_boolean_stroke_weight(commands: &[PaintCmd], idx: usize, id: B
             _ => None,
         })
         .fold(0.0_f32, f32::max)
-}
-
-/// Exact match to `tiny_skia::PixmapMut::stroke_path` hairline switch (`painter.rs:544-579`).
-pub(super) fn is_tiny_skia_hairline(width: f32, mut ts: Transform) -> bool {
-    if !width.is_finite() || width < 0.0 {
-        return false;
-    }
-    if width == 0.0 {
-        return true;
-    }
-    let fast_len = |p: Point| {
-        let (mut x, mut y) = (p.x.abs(), p.y.abs());
-        if x < y {
-            std::mem::swap(&mut x, &mut y);
-        }
-        x + y * 0.5
-    };
-    ts.tx = 0.0;
-    ts.ty = 0.0;
-    let mut pts = [Point::from_xy(width, 0.0), Point::from_xy(0.0, width)];
-    ts.map_points(&mut pts);
-    fast_len(pts[0]) <= 1.0 && fast_len(pts[1]) <= 1.0
 }

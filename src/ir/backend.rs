@@ -160,7 +160,7 @@ pub fn cpu_approximation_diag() -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: "CpuRenderApproximation".to_owned(),
         node_id: None,
-        message: "the CPU backend only comes close to Figma's pixels in glass, whose blur reads the finished canvas where Figma draws once more what lies behind it, and in scales above 2 and renders that fell back to 1x, where it averages the samples of a texel before it blends them; the GPU backend has these rules".to_owned(),
+        message: "the CPU backend only comes close to Figma's pixels in glass: its blur reads the finished canvas, where Figma draws once more what lies behind it; the GPU backend has this rule".to_owned(),
     }
 }
 

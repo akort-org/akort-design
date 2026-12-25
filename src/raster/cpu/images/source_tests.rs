@@ -100,6 +100,7 @@ fn draw(
             place: skia_to_transform2d(transform).into(),
         },
         is_sharp_rect: true,
+        place: skia_to_transform2d(transform).into(),
         transform,
         node_size: [side, side],
         rows: None,

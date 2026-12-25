@@ -610,10 +610,15 @@ fn f183_chained_bg_blur_siblings_render_at_2x_and_fall_back_to_1x_on_a_tight_bud
         );
     }
     assert!(pixel_at(&tight.image, 640, 204)[3] > 0);
-    assert!(
-        tight.image.pixels == ref_1x.image.pixels,
-        "both tight budgets must give the same 1x render"
-    );
+    // The tighter one has no room for passes of their own, which rounds each pixel once instead of four times.
+    let has_merged = |out: &akort_design::raster::RasterOutput| {
+        let mut codes = out.diagnostics.iter().map(|d| d.code.as_str());
+        codes.any(|code| code == "CpuPassesMerged")
+    };
+    assert_eq!([&tight, &ref_1x].map(has_merged), [false, true]);
+    let pixels = tight.image.pixels.iter().zip(&ref_1x.image.pixels);
+    let largest = pixels.map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(largest <= Some(2), "{largest:?}");
 }
 
 #[test]

@@ -4,6 +4,7 @@ use super::tests::{FRAME, Gpu, HIGH_WINDINGS, MIB, push_boolean, push_rects, rgb
 use super::*;
 use crate::error::DesignError;
 use crate::ir::{BooleanOp, ColorRgba, FigmaRounding};
+use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{DisplayListBuilder, PackedGradientStop, StopRange};
 use crate::raster::exact::gradient::GradientTable;
 use crate::raster::gpu::pack::{

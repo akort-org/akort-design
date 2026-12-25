@@ -2,6 +2,7 @@
 
 use super::tests::{Gpu, MIB};
 use super::*;
+use crate::limits::RequestMemoryBudget;
 use crate::raster::exact::store;
 use crate::raster::gpu::pack::{
     PAINT_FLAG_TEXELS, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_LINEAR,

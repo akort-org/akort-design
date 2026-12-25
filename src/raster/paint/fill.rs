@@ -7,6 +7,7 @@ use crate::ir::{BlendMode, FigmaRounding};
 use crate::raster::coverage::{Passes, Shape};
 use crate::raster::exact::blend;
 use crate::raster::exact::gradient::GradientTable;
+use crate::raster::outline::CanvasTransform;
 
 pub(crate) struct FillTarget<'a> {
     pub(crate) pixmap: &'a mut Pixmap,
@@ -14,7 +15,9 @@ pub(crate) struct FillTarget<'a> {
     pub(crate) passes: Passes,
     /// Whether the shape is a rect with four sharp corners.
     pub(crate) is_sharp_rect: bool,
-    /// From the node to the pixels of the target.
+    /// Where the node of the paint lies.
+    pub(crate) place: CanvasTransform,
+    /// The same as tiny-skia has it, from the node to the pixels of the target.
     pub(crate) transform: Transform,
     pub(crate) node_size: [f32; 2],
     pub(crate) clip_mask: Option<&'a Mask>,

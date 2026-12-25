@@ -9,6 +9,7 @@ use super::*;
 use crate::ir::{
     BooleanOp, ColorRgba, FigmaRounding, ImageScaleMode, MaskKind, StrokeCap, StrokeJoin,
 };
+use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{
     BooleanExpr, DisplayListBuilder, EffectSource, InlineImage, PackedGradientStop, PaintCmd,
     StopRange,

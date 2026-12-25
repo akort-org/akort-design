@@ -50,6 +50,8 @@ pub(super) struct PaintGeometry<'p> {
     pub(super) shape: Shape<'p>,
     /// Whether the shape is a rect with four sharp corners.
     pub(super) is_sharp_rect: bool,
+    /// Where the node of the paint lies, and the same as tiny-skia has it.
+    pub(super) place: CanvasTransform,
     pub(super) transform: Transform,
     pub(super) node_size: [f32; 2],
     pub(super) rows: Option<(u32, u32)>,
@@ -406,7 +408,7 @@ impl CpuTinySkiaBackend<'_> {
         let node_id = image_paint.map_or("", |image| image.node_id);
         let mut placed = None;
         if let Some(image) = &image_paint {
-            let place = geom.shape.place;
+            let place = geom.place;
             placed = self.place_image(image, place.to_canvas(), geom.node_size, [0; 2])?;
             if let Some(placed) = &mut placed {
                 placed.space = placed.space.seen_from(place.origin());
@@ -432,6 +434,7 @@ impl CpuTinySkiaBackend<'_> {
             shape: geom.shape,
             passes: self.passes,
             is_sharp_rect: geom.is_sharp_rect,
+            place: geom.place,
             transform: geom.transform,
             node_size: geom.node_size,
             clip_mask: clip,
@@ -565,6 +568,7 @@ impl CpuTinySkiaBackend<'_> {
             },
             passes: self.passes,
             is_sharp_rect: false,
+            place,
             transform,
             node_size,
             clip_mask: clip,

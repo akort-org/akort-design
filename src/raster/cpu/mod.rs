@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn dashed_svg_hairline_downscaled_cubic_matches_direct_tiny_skia_stroke() {
+    fn dashed_svg_hairline_downscaled_cubic_lies_where_tiny_skia_draws_it() {
         let mut pb = PathBuilder::new();
         pb.move_to(4.0, 8.0);
         pb.cubic_to(24.0, 68.0, 56.0, 4.0, 76.0, 72.0);
@@ -601,7 +601,10 @@ mod tests {
             Transform::from_scale(0.25, 0.25),
             None,
         );
-        assert_eq!(replayed.data(), direct.data());
+        // Four samples of a pixel against the exact area.
+        let pairs = replayed.data().iter().zip(direct.data());
+        let largest = pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(largest <= 72, "off by {largest}");
     }
 
     #[test]

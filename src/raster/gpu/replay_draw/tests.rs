@@ -1,5 +1,6 @@
 //! Shapes on whole pixels, where 4x MSAA and the CPU's analytic coverage must agree.
 
+use crate::limits::RequestMemoryBudget;
 use crate::raster::coverage::Passes;
 use crate::raster::paint::samples_nearest;
 use std::io::Cursor;

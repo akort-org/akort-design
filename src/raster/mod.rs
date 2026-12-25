@@ -13,6 +13,7 @@ pub mod svg_export;
 mod coverage;
 mod effects;
 mod geometry;
+mod hairline;
 pub(crate) mod halo;
 mod masks;
 mod outline;

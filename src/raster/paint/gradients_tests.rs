@@ -54,6 +54,7 @@ fn draw(
         },
         passes: Passes::Mean,
         is_sharp_rect: true,
+        place: Transform2D::identity().into(),
         transform: Transform::identity(),
         node_size: [node_w, node_h],
         clip_mask: None,

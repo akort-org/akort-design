@@ -1,23 +1,21 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use tiny_skia::{Mask, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
+use tiny_skia::{Mask, Pixmap};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, StrokeAlign, Transform2D};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathFillRule,
-    ResolvedPaint, StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec,
-    expand_stroke_path_for_scale, straight_color,
+    ResolvedPaint, StrokeAlignClip, StrokeSpec, expand_stroke_path_for_scale,
 };
 use crate::raster::effects::{RoundRectCaster, layer_blur_px, tent_fallback_diagnostic};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::geometry::build_boolean_paint_rect_path;
+use crate::raster::hairline::{hairline_coverage, hairline_opacity, hairline_outline};
 use crate::raster::masks::intersect_mask_in_place;
-use crate::raster::paint::{
-    color_to_skia, dash_path_budgeted, is_custom_blend_mode, map_blend_mode,
-};
+use crate::raster::paint::is_custom_blend_mode;
 use crate::raster::push_diagnostic_dedup_into;
 
 use super::compositing::SurfaceStack;
@@ -30,8 +28,7 @@ use super::{CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 mod replay_helpers;
 
 use replay_helpers::{
-    is_outside_band, is_tiny_skia_hairline, max_boolean_stroke_weight, resolve_bg_blur,
-    subtree_end, with_tent_reach,
+    is_outside_band, max_boolean_stroke_weight, resolve_bg_blur, subtree_end, with_tent_reach,
 };
 pub(super) use replay_helpers::{malformed, path_data, shape};
 
@@ -383,6 +380,7 @@ impl CpuTinySkiaBackend<'_> {
         let geom = PaintGeometry {
             shape: shape(dl, view, *path, *fill_rule, *transform)?,
             is_sharp_rect: dl.is_sharp_rect(*path),
+            place: view.place(*transform),
             transform: view.canvas_ts(*transform),
             node_size: *node_size,
             rows: self.surface_rows(view, target.height()),
@@ -405,12 +403,19 @@ impl CpuTinySkiaBackend<'_> {
         // An image that cannot be drawn is reported even when the stroke has no outline.
         self.report_unusable_image(cmd.paint)?;
         let ts = surfaces.view().canvas_ts(cmd.transform);
+        let is_shaded = matches!(
+            cmd.paint,
+            ResolvedPaint::Solid(_)
+                | ResolvedPaint::Constant(_)
+                | ResolvedPaint::LinearGradient { .. }
+                | ResolvedPaint::RadialGradient { .. }
+        );
         if stroke.svg_hairline_compat
-            && is_tiny_skia_hairline(stroke.weight, ts)
+            && is_shaded
             && !is_custom_blend_mode(cmd.blend_mode)
-            && self.try_replay_svg_hairline_stroke(surfaces, base, stroke, cmd, ts)?
+            && let Some(coverage) = hairline_coverage(stroke.weight, ts)
         {
-            return Ok(());
+            return self.replay_hairline(dl, surfaces, base, (stroke, coverage), cmd);
         }
         let (sx, sy) = ts.get_scale();
         let res_scale = sx.max(sy).max(1.0);
@@ -433,6 +438,7 @@ impl CpuTinySkiaBackend<'_> {
                 place,
             },
             is_sharp_rect: false,
+            place,
             transform: ts,
             node_size: cmd.node_size,
             rows: self.surface_rows(surfaces.view(), surfaces.size().1),
@@ -500,52 +506,38 @@ impl CpuTinySkiaBackend<'_> {
         Ok(())
     }
 
-    fn try_replay_svg_hairline_stroke(
+    /// Draws a line of an SVG icon that is at most one pixel wide.
+    fn replay_hairline(
         &mut self,
+        dl: &DisplayList,
         surfaces: &mut SurfaceStack<'_>,
         base: &PathData,
-        stroke: &StrokeSpec,
+        (stroke, coverage): (&StrokeSpec, f32),
         cmd: CmdPaint<'_>,
-        ts: Transform,
-    ) -> DesignResult<bool> {
-        let shader = match cmd.paint {
-            ResolvedPaint::Solid(color) => Shader::SolidColor(color_to_skia(*color, cmd.opacity)),
-            ResolvedPaint::Constant(color) => {
-                Shader::SolidColor(color_to_skia(straight_color(*color), cmd.opacity))
-            }
-            _ => return Ok(false),
+    ) -> DesignResult<()> {
+        let view = surfaces.view();
+        let place = view.place(cmd.transform);
+        let outline = self.run_with_eviction_retry(|budget| {
+            hairline_outline(base, stroke, place.to_skia(), budget)
+        })?;
+        let Some((outline, _res)) = outline else {
+            return Ok(());
         };
-        let Some(skia_path) = base.to_tiny_skia_path() else {
-            return Ok(true);
+        let geom = PaintGeometry {
+            shape: Shape {
+                outline: (&outline).into(),
+                fill_rule: PathFillRule::NonZero,
+                place: place.of_canvas_paths(),
+            },
+            is_sharp_rect: false,
+            place,
+            transform: view.canvas_ts(cmd.transform),
+            node_size: cmd.node_size,
+            rows: self.surface_rows(view, surfaces.size().1),
         };
-        let mut skia_stroke = build_skia_stroke_from_spec(stroke, stroke.weight);
-        let dashed_guard = if let Some(dash) = skia_stroke.dash.take() {
-            let res_scale = PathStroker::compute_resolution_scale(&ts);
-            let Some((dashed_path, dash_res, _)) = self.run_with_eviction_retry(|budget| {
-                dash_path_budgeted(&skia_path, &stroke.dash_pattern, &dash, res_scale, budget)
-            })?
-            else {
-                return Ok(true);
-            };
-            Some((dashed_path, dash_res))
-        } else {
-            None
-        };
-        let draw_path = dashed_guard
-            .as_ref()
-            .map_or(&skia_path, |(dashed_path, _)| dashed_path);
-        skia_stroke.width = stroke.weight.max(0.0);
-        let paint = SkiaPaint {
-            shader,
-            blend_mode: map_blend_mode(cmd.blend_mode),
-            anti_alias: true,
-            force_hq_pipeline: false,
-            ..SkiaPaint::default()
-        };
+        let opacity = cmd.opacity.min(1.0) * hairline_opacity(coverage, cmd.blend_mode);
         let (target, clip) = surfaces.target_and_clip();
-        target.stroke_path(draw_path, &paint, &skia_stroke, ts, clip);
-        drop(dashed_guard);
-        Ok(true)
+        self.dispatch_paint_fill(dl, target, clip, geom, cmd.paint, cmd.blend_mode, opacity)
     }
 
     fn expanded_stroke(
@@ -766,6 +758,7 @@ impl CpuTinySkiaBackend<'_> {
                 place: view.place(cmd.transform),
             },
             is_sharp_rect: false,
+            place: view.place(cmd.transform),
             transform: ts,
             node_size: cmd.node_size,
             rows: self.surface_rows(view, ch),

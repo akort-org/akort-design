@@ -324,6 +324,27 @@ impl PaintKind {
         }
     }
 
+    /// The stops of a gradient; none for another paint.
+    pub(crate) fn stops(&self) -> &[GradientStop] {
+        match self {
+            Self::GradientLinear { stops, .. }
+            | Self::GradientRadial { stops, .. }
+            | Self::GradientAngular { stops, .. }
+            | Self::GradientDiamond { stops, .. } => stops,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn stops_mut(&mut self) -> &mut [GradientStop] {
+        match self {
+            Self::GradientLinear { stops, .. }
+            | Self::GradientRadial { stops, .. }
+            | Self::GradientAngular { stops, .. }
+            | Self::GradientDiamond { stops, .. } => stops,
+            _ => &mut [],
+        }
+    }
+
     pub fn interpolation_mut(&mut self) -> Option<&mut GradientInterpolation> {
         match self {
             Self::GradientLinear { interpolation, .. }

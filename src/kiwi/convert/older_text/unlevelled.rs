@@ -172,19 +172,11 @@ fn complete_override(
             continue;
         }
         own.target_path.clone_from(&item.target_path);
-        match (&mut own.value, &item.value) {
-            (OverrideValue::Fills(own), OverrideValue::Fills(stored))
-            | (OverrideValue::StrokePaints(own), OverrideValue::StrokePaints(stored)) => {
-                for (own, stored) in own.iter_mut().zip(stored) {
-                    complete_image(own, stored);
-                }
-            }
-            (OverrideValue::Layer(own), OverrideValue::Layer(stored)) => {
-                if let (Some(own), Some(stored)) = (&mut own.font, &stored.font) {
-                    complete_font(own, stored);
-                }
-            }
-            _ => {}
+        if let (OverrideValue::Layer(own), OverrideValue::Layer(stored)) =
+            (&mut own.value, &item.value)
+            && let (Some(own), Some(stored)) = (&mut own.font, &stored.font)
+        {
+            complete_font(own, stored);
         }
     }
 }

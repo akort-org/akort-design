@@ -62,6 +62,11 @@ pub(super) fn completed(
             level,
         );
     }
+    complete_override_paints(
+        &mut own.instance_overrides,
+        &stored.instance_overrides,
+        level,
+    );
     if level < 9 && own.kind == NodeKind::Frame && stored.kind == NodeKind::Slice {
         own.kind = NodeKind::Slice;
     }
@@ -99,25 +104,25 @@ pub(super) fn completed_style<'s>(
     names: &BTreeMap<WireGuid, String>,
     level: u32,
 ) -> Cow<'s, SharedStyle> {
-    let Some(raw) = raw.filter(|_| level < 8) else {
+    let Some(raw) = raw.filter(|_| level < 10) else {
         return Cow::Borrowed(own);
     };
     let mut all = own.clone();
-    if own.documentation.is_none() {
+    if level < 8 && own.documentation.is_none() {
         all.documentation = documentation::from_style(raw);
     }
-    if own.guides.is_empty() {
+    if level < 8 && own.guides.is_empty() {
         all.guides = guides::layout_guides(raw, names).unwrap_or_default();
     }
+    let stored = read(raw);
+    for (own, stored) in all.paints.iter_mut().zip(&stored.paints) {
+        complete_paint(own, stored, level);
+    }
     if level < 5 {
-        let stored = read(raw);
-        for (own, stored) in all.paints.iter_mut().zip(&stored.paints) {
-            complete_paint(own, stored, level);
-        }
         complete_effects(&mut all.effects, &stored.effects);
-        if let Some(own) = all.text_style.as_mut().filter(|_| level < 1) {
-            unlevelled::complete_style(own, &stored.text);
-        }
+    }
+    if let Some(own) = all.text_style.as_mut().filter(|_| level < 1) {
+        unlevelled::complete_style(own, &stored.text);
     }
     Cow::Owned(all)
 }
@@ -246,6 +251,24 @@ fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverrid
     }
 }
 
+fn complete_override_paints(own: &mut [InstanceOverride], stored: &[InstanceOverride], level: u32) {
+    for own in own {
+        let mut same = stored.iter().filter(|stored| is_same_kind(own, stored));
+        let Some(stored) = same.next_back() else {
+            continue;
+        };
+        if let (
+            OverrideValue::Fills(own) | OverrideValue::StrokePaints(own),
+            OverrideValue::Fills(stored) | OverrideValue::StrokePaints(stored),
+        ) = (&mut own.value, &stored.value)
+        {
+            for (own, stored) in own.iter_mut().zip(stored) {
+                complete_paint(own, stored, level);
+            }
+        }
+    }
+}
+
 /// Whether `own` is what an import made of the effect `stored` before it had words for it: its bytes, or a plain blur.
 fn says_less(own: &EffectKind, stored: &EffectKind) -> bool {
     let EffectKind::Exotic { kind, raw } = stored else {
@@ -279,6 +302,15 @@ fn complete_paint(own: &mut Paint, stored: &Paint, level: u32) {
         && own.is_default()
     {
         *own = stored;
+    }
+    if level < 10 {
+        let stops = own.kind.stops_mut().iter_mut().zip(stored.kind.stops());
+        for (own, stored) in stops {
+            let is_same = own.position == stored.position && own.color == stored.color;
+            if is_same && own.token_ref.is_none() {
+                own.token_ref.clone_from(&stored.token_ref);
+            }
+        }
     }
     match (&mut own.kind, &stored.kind) {
         // The bytes that stood here before the words.

@@ -441,6 +441,9 @@ fn format_gradient_paint(
             }
         } else {
             out.push_str(&format_color(stop.color));
+            if let Some(tok) = &stop.token_ref {
+                let _ = write!(out, " token=\"{}\"", escape_str(tok));
+            }
         }
         let _ = write!(out, " {}", fmt_f32(stop.position));
     }

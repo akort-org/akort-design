@@ -493,6 +493,15 @@ impl<'a> Parser<'a> {
 
             if self.is_color_start() {
                 color = self.expect_color()?;
+                if self.is_attr_start() {
+                    let key = self.advance().clone();
+                    if self.expect_ident_str(&key)? != "token" {
+                        let message = "a gradient stop has a color, `token=\"..\"` and a position";
+                        return Err(self.error_at(&key, message, None));
+                    }
+                    self.expect_token(TokenKind::Eq, "`=`")?;
+                    token_ref = Some(self.expect_string("gradient stop token")?);
+                }
             } else if let TokenKind::TokenRef(t) = &self.peek().kind {
                 token_ref = Some(t.clone());
                 self.advance();

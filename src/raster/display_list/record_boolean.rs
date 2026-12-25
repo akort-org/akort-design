@@ -311,7 +311,7 @@ fn record_vector_fallback(
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::super::record_scene::record_children_with_masks;
     use super::*;
     use crate::ir::{

@@ -797,7 +797,7 @@ pub fn render_display_list_to_rgba_blocking(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "replay_tests.rs"]
-pub(super) mod tests;
+pub(in crate::raster) mod tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "replay_windows_tests.rs"]

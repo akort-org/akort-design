@@ -38,7 +38,7 @@ impl AssetLookup for NoAssets {
 
 pub(in crate::raster::gpu) type Rendered = DesignResult<(Vec<u8>, Vec<CapabilityDiagnostic>)>;
 
-pub(in crate::raster::gpu) struct Rig {
+pub(in crate::raster) struct Rig {
     pub ctx: GpuContext,
     pipes: GpuPipelines,
     pool: TexturePool,
@@ -47,7 +47,7 @@ pub(in crate::raster::gpu) struct Rig {
 }
 
 impl Rig {
-    pub(in crate::raster::gpu) fn new(test: &str) -> Option<Self> {
+    pub(in crate::raster) fn new(test: &str) -> Option<Self> {
         let ctx = gpu_or_skip(test)?;
         Some(Self {
             pipes: GpuPipelines::new(&ctx.device),
@@ -68,7 +68,7 @@ impl Rig {
         self.images = GpuImageCache::new(&self.ctx);
     }
 
-    pub(in crate::raster::gpu) fn resources(&mut self) -> GpuReplayResources<'_> {
+    pub(in crate::raster) fn resources(&mut self) -> GpuReplayResources<'_> {
         GpuReplayResources {
             ctx: &self.ctx,
             pipes: &self.pipes,

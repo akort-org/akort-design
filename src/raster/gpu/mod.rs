@@ -24,7 +24,7 @@ pub mod replay_upload;
 pub mod shaders;
 #[cfg(not(target_arch = "wasm32"))]
 mod shutdown;
-mod slices;
+pub(in crate::raster) mod slices;
 mod texture_pool;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm_canvas;

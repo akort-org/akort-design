@@ -21,6 +21,8 @@ mod outline;
 pub(crate) mod pattern_picture;
 mod polygons;
 mod raster_shadow;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shadow_box_tests;
 pub(crate) mod side_strokes;
 mod supersample;
 mod surface;

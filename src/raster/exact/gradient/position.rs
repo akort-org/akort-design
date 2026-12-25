@@ -64,7 +64,8 @@ impl GradientSpace {
         let half_steps = match self.shape {
             GradientShape::Linear => half_steps(x),
             GradientShape::Radial => root_in_half_steps(x * x + y * y),
-            GradientShape::Angular => half_steps(y.atan2(x).rem_euclid(TAU) / TAU),
+            // The driver multiplies by the inverse, too: of 7 pixels of the oracle that differed, 3 are right with it.
+            GradientShape::Angular => half_steps(y.atan2(x).rem_euclid(TAU) * (1.0 / TAU)),
             GradientShape::Diamond => half_steps(x.abs() + y.abs()),
         };
         half_steps.div_ceil(2)

@@ -1,7 +1,5 @@
-use tiny_skia::{
-    BlendMode as SkiaBlendMode, FilterQuality, Paint as SkiaPaint, Pixmap, Rect, Shader,
-    SpreadMode, Transform,
-};
+use kurbo::Affine;
+use tiny_skia::{Pixmap, Transform};
 
 use super::{FillTarget, straight_bytes};
 use crate::error::{DesignError, DesignResult};
@@ -12,9 +10,10 @@ use crate::ir::{
 use crate::raster::exact::gradient::{GradientShape, GradientSpace, GradientTable, dithered_texel};
 use crate::raster::exact::image_levels::{ImageSpace, stored};
 use crate::raster::exact::noise::NoiseTile;
+use crate::raster::exact::paint_space::NodeBox;
 use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, store};
 use crate::raster::transforms::transform2d_to_affine;
-use crate::raster::{alloc_budgeted_pixmap, push_diagnostic_dedup_into, transform2d_to_skia};
+use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 pub fn sort_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, ColorRgba)> {
     let mut sorted: Vec<(f32, ColorRgba)> = stops
@@ -140,22 +139,10 @@ fn singular_values(ts: Transform) -> [f32; 2] {
     [shortest, longest]
 }
 
-/// Stretches `img` over the node.
-fn build_inline_shader(
-    img: &Pixmap,
-    [node_w, node_h]: [f32; 2],
-    world_ts: Transform,
-    opacity: f32,
-) -> Shader<'_> {
-    let [across, down] = [(node_w, img.width()), (node_h, img.height())]
-        .map(|(side, texels)| side.max(1e-4) / texels as f32);
-    let ts = Transform::from_scale(across, down);
-    let quality = if singular_values(world_ts.pre_concat(ts))[0] > 1.000_001 {
-        FilterQuality::Nearest
-    } else {
-        FilterQuality::Bilinear
-    };
-    tiny_skia::Pattern::new(img.as_ref(), SpreadMode::Pad, quality, opacity, ts)
+/// Whether a picture of the scene that lies on the canvas like this is read texel by texel: enlarged or in its own size.
+pub(crate) fn samples_nearest(image_to_canvas: Transform) -> bool {
+    let ts = image_to_canvas;
+    singular_values(ts)[0] > 1.000_001 || ts.is_identity() || ts.is_translate()
 }
 
 /// The pixels behind an image paint.
@@ -216,28 +203,43 @@ fn fill_with_placed_image(
     Ok(())
 }
 
-/// Stretches pixels of the scene itself over the node, with one filtered colour per canvas pixel.
+/// Stretches pixels of the scene itself over the node, with one colour per canvas pixel.
 fn fill_with_inline_image(
     target: &mut FillTarget<'_>,
     pixels: &Pixmap,
     opacity: f32,
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
-    let [width, height] = target.size();
-    let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, width, height)?;
-    let mut paint = SkiaPaint {
-        shader: build_inline_shader(pixels, target.node_size, target.transform, opacity),
-        blend_mode: SkiaBlendMode::Source,
-        anti_alias: false,
-        ..SkiaPaint::default()
+    let place = target.shape.place;
+    let [width, height] = [pixels.width(), pixels.height()];
+    let [node_w, node_h] = target.node_size;
+    let image_ts = place
+        .to_skia()
+        .pre_scale(node_w / width as f32, node_h / height as f32);
+    let keeps_texels = samples_nearest(image_ts);
+    let node = NodeBox::new(place.to_canvas(), target.node_size);
+    let space = node.paint_space(Affine::IDENTITY).seen_from(place.origin());
+    let texels = pixels.data().as_chunks::<4>().0;
+    let size = [width as f32, height as f32];
+    let load = |x: f32, y: f32| {
+        let at = |v: f32, side: u32| (v as i32).clamp(0, side as i32 - 1) as usize;
+        texels[at(y, height) * width as usize + at(x, width)].map(|byte| f32::from(byte) / 255.0)
     };
-    paint.shader.transform(target.transform);
-    if let Some(all) = Rect::from_xywh(0.0, 0.0, width as f32, height as f32) {
-        scratch.fill_rect(all, &paint, Transform::identity(), None);
-    }
-    let texels = scratch.data().as_chunks::<4>().0;
-    target.fill_with(blend_mode, |[x, y]| {
-        Some(texels[y as usize * width as usize + x as usize])
+    let mix = |a: [f32; 4], b: [f32; 4], share: f32| -> [f32; 4] {
+        std::array::from_fn(|channel| a[channel] * (1.0 - share) + b[channel] * share)
+    };
+    target.fill_with(blend_mode, |at| {
+        let place = space.at(at.map(|texel| texel as f32 + 0.5));
+        let [x, y] =
+            [0, 1].map(|axis: usize| (place[axis] * size[axis]).clamp(-1.0, size[axis] + 1.0));
+        let color = if keeps_texels {
+            load(x.floor(), y.floor())
+        } else {
+            let (left, top) = ((x - 0.5).floor(), (y - 0.5).floor());
+            let row = |y: f32| mix(load(left, y), load(left + 1.0, y), x - 0.5 - left);
+            mix(row(top), row(top + 1.0), y - 0.5 - top)
+        };
+        Some(color.map(|channel| store(channel * opacity)))
     })
 }
 

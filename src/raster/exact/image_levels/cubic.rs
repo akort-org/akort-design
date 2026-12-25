@@ -99,16 +99,14 @@ impl CubicKernel {
         }
     }
 
-    /// The weights around `place` of one axis with `size` texels, which add up to 1; texels beyond the image are left out.
+    /// The weights around `place` of one axis with `size` texels, still to be divided by their sum; texels beyond the image are left out.
     pub fn weights(&self, place: f32, size: u32) -> impl Iterator<Item = (u32, f32)> + Clone {
         let kernel = *self;
         let base = (place - 0.5).floor() as i32;
-        let taps = (1 - self.reach..=self.reach).filter_map(move |step| {
+        (1 - self.reach..=self.reach).filter_map(move |step| {
             let texel = u32::try_from(base + step).ok().filter(|at| *at < size)?;
             Some((texel, kernel.weight(texel as f32 + 0.5 - place)))
-        });
-        let sum: f32 = taps.clone().map(|(_, weight)| weight).sum();
-        taps.map(move |(texel, weight)| (texel, weight / sum))
+        })
     }
 }
 
@@ -117,7 +115,9 @@ mod tests {
     use super::*;
 
     fn weights(kernel: CubicKernel, place: f32, size: u32) -> Vec<(u32, f32)> {
-        kernel.weights(place, size).collect()
+        let found = kernel.weights(place, size);
+        let sum: f32 = found.clone().map(|(_, weight)| weight).sum();
+        found.map(|(texel, weight)| (texel, weight / sum)).collect()
     }
 
     #[test]

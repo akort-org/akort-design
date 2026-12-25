@@ -223,15 +223,22 @@ impl ImageSpace {
             };
             kernel.weights(at * self.size[axis] as f32, self.size[axis])
         });
-        let mut sums = [0.0_f32; 4];
+        // Added in the order of the shader and divided once, because single floats round at every step.
+        let (mut sums, mut weight) = ([0.0_f32; 4], 0.0_f32);
         for (y, down) in down {
             for (x, across) in across.clone() {
+                let both = across * down;
                 for (sum, byte) in sums.iter_mut().zip(texel(x, y)) {
-                    *sum += f32::from(byte) * (across * down);
+                    *sum += f32::from(byte) / 255.0 * both;
                 }
+                weight += both;
             }
         }
-        let [red, green, blue, alpha] = sums.map(|sum| (sum / 255.0).clamp(0.0, 1.0));
+        // Beside an image the farther texels can weigh less than nothing.
+        if weight <= 0.0 {
+            return Some([0.0; 4]);
+        }
+        let [red, green, blue, alpha] = sums.map(|sum| sum.clamp(0.0, weight) / weight);
         Some([red * alpha, green * alpha, blue * alpha, alpha])
     }
 

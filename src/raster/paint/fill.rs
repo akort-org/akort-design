@@ -4,7 +4,6 @@ use tiny_skia::{Mask, Pixmap, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, FigmaRounding};
-use crate::raster::RequestMemoryBudget;
 use crate::raster::coverage::{Passes, Shape};
 use crate::raster::exact::blend;
 use crate::raster::exact::gradient::GradientTable;
@@ -24,7 +23,6 @@ pub(crate) struct FillTarget<'a> {
     /// Required by gradients alone.
     pub(crate) gradient: Option<&'a GradientTable>,
     pub(crate) rounding: FigmaRounding,
-    pub(crate) budget: &'a RequestMemoryBudget,
 }
 
 /// Coverage under another one.

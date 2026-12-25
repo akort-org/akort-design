@@ -1,12 +1,12 @@
 //! Shapes on whole pixels, where 4x MSAA and the CPU's analytic coverage must agree.
 
 use crate::raster::coverage::Passes;
+use crate::raster::paint::samples_nearest;
 use std::io::Cursor;
 
 use tiny_skia::{PathBuilder, Pixmap};
 
 use super::coverage::{stroke_area, stroke_radii};
-use super::paint::samples_nearest;
 use super::*;
 use crate::ir::{
     BooleanOp, ColorRgba, FigmaRounding, ImageFilters, ImageScaleMode, StrokeCap, StrokeJoin,

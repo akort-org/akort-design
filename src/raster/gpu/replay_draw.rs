@@ -16,9 +16,7 @@ pub(super) use self::encode::{Fan, FanTarget};
 pub use self::hard_shadow::{
     HardShadow, ShadowOutline, draw_hard_boolean_shadow, draw_hard_shadow,
 };
-use self::paint::{
-    GRADIENT_READS, ReadyPaint, rect_path, report_unusable_image, resolve_paint, samples_nearest,
-};
+use self::paint::{GRADIENT_READS, ReadyPaint, rect_path, report_unusable_image, resolve_paint};
 use self::runs::RunShape;
 use super::device::PooledTexture;
 use super::flatten::{CanvasTransform, FlattenedPath, Outline, WindingRoute};
@@ -40,7 +38,9 @@ use crate::raster::display_list::{
     ResolvedPaint, StrokeSpec, build_skia_stroke_from_spec,
 };
 use crate::raster::exact::paint_space::NodeBox;
-use crate::raster::paint::{dash_and_stroke_budgeted, dash_path_budgeted, is_custom_blend_mode};
+use crate::raster::paint::{
+    dash_and_stroke_budgeted, dash_path_budgeted, is_custom_blend_mode, samples_nearest,
+};
 use crate::raster::push_diagnostic_dedup_into;
 
 mod boolean;

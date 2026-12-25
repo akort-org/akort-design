@@ -438,7 +438,6 @@ impl CpuTinySkiaBackend<'_> {
             rows: geom.rows,
             gradient: table.as_deref(),
             rounding: self.rounding,
-            budget: &self.budget,
         };
         if let Some(color) = paint::solid_bytes(paint, opacity.min(1.0)) {
             return fill_target.fill_solid(blend_mode, color);
@@ -541,7 +540,6 @@ impl CpuTinySkiaBackend<'_> {
         }
         let (mut pixmap, _res) = self.alloc_pixmap_evicting(image.width(), image.height())?;
         pixmap.data_mut().copy_from_slice(image.rgba());
-        self.make_room(target.data().len(), None);
 
         // A crop without a transform stretches the whole image over the node box.
         let ir_paint = Paint {
@@ -573,7 +571,6 @@ impl CpuTinySkiaBackend<'_> {
             rows: None,
             gradient: None,
             rounding: self.rounding,
-            budget: &self.budget,
         };
         paint::paint_fill(
             &mut fill_target,

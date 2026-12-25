@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tiny_skia::{PathBuilder, Rect, Transform};
+use tiny_skia::{PathBuilder, Rect};
 
 use super::DrawPaint;
 use super::encode::white_uniform;
@@ -244,23 +244,6 @@ fn report_video_poster(session: &mut GpuReplaySession<'_>, node_id: &str, has_po
         message: message.to_owned(),
     };
     push_diagnostic_dedup_into(session.diagnostics, diagnostic);
-}
-
-/// Canvas pixels per texel along the most and the least reduced direction.
-fn singular_values(ts: Transform) -> [f32; 2] {
-    let squares = ts.sx * ts.sx + ts.kx * ts.kx + ts.ky * ts.ky + ts.sy * ts.sy;
-    let det = (ts.sx * ts.sy - ts.kx * ts.ky).abs();
-    let spread = (squares * squares - 4.0 * det * det).max(0.0).sqrt();
-    let longest = ((squares + spread) * 0.5).sqrt();
-    let shortest = if longest > 0.0 { det / longest } else { 0.0 };
-    [shortest, longest]
-}
-
-/// The CPU samples inline images nearest when it magnifies along every axis or only translates.
-pub(super) fn samples_nearest(image_to_canvas: Transform) -> bool {
-    let ts = image_to_canvas;
-    let [shortest, _] = singular_values(ts);
-    shortest > 1.000_001 || ts.is_identity() || ts.is_translate()
 }
 
 pub(super) fn rect_path(rect: Rect) -> PathData {

@@ -48,6 +48,8 @@ mod coverage;
 mod direct_tests;
 mod encode;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod filtered_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod gradient_tests;
 mod hard_shadow;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -253,7 +255,12 @@ fn cover_read_cost(
         } else {
             4
         };
-        fragments.saturating_mul(taps)
+        // The draw of one texel of each output pixel reads nothing for the other three.
+        let reading = match uniform.cubic_texel {
+            0 => fragments,
+            _ => msaa_texels(size.map(|side| side.div_ceil(2))),
+        };
+        reading.saturating_mul(taps)
     } else {
         0
     };

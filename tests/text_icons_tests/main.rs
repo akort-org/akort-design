@@ -2,6 +2,7 @@
 
 mod color_emoji;
 mod fallback;
+mod figma_inter;
 mod shaping;
 mod truncation;
 

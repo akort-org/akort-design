@@ -459,7 +459,7 @@ fn image_fallback_and_cull_bounds() {
 }
 
 #[test]
-fn a_glass_needs_a_fill_and_says_how_it_is_drawn() {
+fn a_glass_says_how_it_is_drawn() {
     let blur = || vec![effect(EffectKind::BackgroundBlur { radius: 6.0 })];
     let specs = |nodes: Vec<NodeRecord>, root: &str| {
         let list = record_root(nodes, &ResolvedView::default(), root);
@@ -473,9 +473,6 @@ fn a_glass_needs_a_fill_and_says_how_it_is_drawn() {
     let mut glass = filled("n", 0.5);
     glass.effects = blur();
     assert_eq!(specs(vec![glass.clone()], "n"), [(true, false)]);
-    let mut bare = glass.clone();
-    bare.fills.clear();
-    assert!(specs(vec![bare], "n").is_empty());
     let mut oval = glass.clone();
     oval.kind = NodeKind::Ellipse;
     assert_eq!(specs(vec![oval], "n"), [(false, false)]);

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::Transform2D;
+use crate::ir::{BooleanOp, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::CpuReplayParams;
 use crate::raster::display_list::{
@@ -64,6 +64,7 @@ fn glass(b: &mut DisplayListBuilder, xywh: [f32; 4]) {
         radius: 8.0,
         is_rect: true,
         is_in_round_clip: false,
+        cut: None,
     };
     b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
         .unwrap();
@@ -153,6 +154,45 @@ fn a_background_blur_sees_nothing_beside_its_shape_or_outside_the_clip() {
         glass(b, [10.0, 0.0, 40.0, 40.0]);
     }));
     assert!(rgba(&inside, 29, 20)[2] > 40);
+}
+
+#[test]
+fn a_boolean_cuts_what_a_background_blur_shows() {
+    let shown = |is_cut: bool| {
+        render(&list(|b| {
+            fill(b, [0.0, 0.0, 30.0, 40.0], RED);
+            fill(b, [30.0, 0.0, 30.0, 40.0], BLUE);
+            let leaves =
+                [[0.0, 0.0, 28.0, 40.0], [32.0, 0.0, 28.0, 40.0]].map(|xywh| BooleanExpr::Leaf {
+                    path: rect(b, xywh),
+                    fill_rule: RULE,
+                    transform: Transform2D::identity(),
+                });
+            let expr = BooleanExpr::Combine {
+                op: BooleanOp::Union,
+                children: leaves.into(),
+            };
+            let cut = b.push_boolean(expr).unwrap();
+            let spec = BgBlurSpec {
+                path: rect(b, [0.0, 0.0, 60.0, 40.0]),
+                fill_rule: RULE,
+                transform: Transform2D::identity(),
+                radius: 8.0,
+                is_rect: true,
+                is_in_round_clip: false,
+                cut: is_cut.then_some(EffectSource::Boolean(cut)),
+            };
+            b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
+                .unwrap();
+        }))
+    };
+    let (cut, whole) = (shown(true), shown(false));
+    assert_eq!(rgba(&cut, 29, 20), [255, 0, 0, 255]);
+    assert_eq!(rgba(&cut, 30, 20), [0, 0, 255, 255]);
+    for x in [26, 33] {
+        assert_eq!(rgba(&cut, x, 20), rgba(&whole, x, 20));
+        assert!(rgba(&cut, x, 20)[2] > 40 && rgba(&cut, x, 20)[0] > 40);
+    }
 }
 
 #[test]

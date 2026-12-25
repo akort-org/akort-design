@@ -7,8 +7,8 @@ use akort_design::ir::{
 };
 use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
-    BgBlurSpec, BooleanExpr, DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule,
-    PathId, ResolvedPaint,
+    BgBlurSpec, BooleanExpr, BooleanId, DisplayList, DisplayListBuilder, EffectSource, PaintCmd,
+    PathFillRule, PathId, ResolvedPaint,
 };
 use akort_design::raster::gpu::ForcedSlices;
 use tiny_skia::{PathBuilder, Rect};
@@ -144,6 +144,19 @@ impl Scene<'_> {
     }
 
     fn boolean(&mut self) {
+        let bool_id = self.shapes();
+        let cmd = PaintCmd::FillBoolean {
+            bool_id,
+            transform: Transform2D::identity(),
+            node_size: SIZE.map(|side| side as f32),
+            paint: self.paint(),
+            blend_mode: self.random.mode(),
+            opacity: 1.0,
+        };
+        self.push(cmd);
+    }
+
+    fn shapes(&mut self) -> BooleanId {
         let leaves = [0; 2].map(|_| {
             let (path, transform, _) = self.shape();
             BooleanExpr::Leaf {
@@ -156,15 +169,7 @@ impl Scene<'_> {
             op: BooleanOp::Exclude,
             children: leaves.to_vec(),
         };
-        let cmd = PaintCmd::FillBoolean {
-            bool_id: self.list.push_boolean(expr).unwrap(),
-            transform: Transform2D::identity(),
-            node_size: SIZE.map(|side| side as f32),
-            paint: self.paint(),
-            blend_mode: self.random.mode(),
-            opacity: 1.0,
-        };
-        self.push(cmd);
+        self.list.push_boolean(expr).unwrap()
     }
 
     fn shadow(&mut self) {
@@ -226,6 +231,11 @@ impl Scene<'_> {
             radius: self.random.between(2.0, 12.0),
             is_rect: true,
             is_in_round_clip: false,
+            cut: if self.random.chance(30) {
+                Some(EffectSource::Boolean(self.shapes()))
+            } else {
+                None
+            },
         }
     }
 

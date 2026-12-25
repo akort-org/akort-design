@@ -210,6 +210,7 @@ pub(in crate::raster::gpu) fn every_variant() -> DisplayList {
             radius: 3.0,
             is_rect: true,
             is_in_round_clip: false,
+            cut: None,
         };
         let begin = b.begin_subtree(Some([500.0, 500.0, 501.0, 501.0])).unwrap();
         for cmd in [

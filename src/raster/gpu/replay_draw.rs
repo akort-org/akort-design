@@ -9,7 +9,7 @@ use wgpu::BindingResource as Binding;
 pub use self::boolean::BooleanPipelines;
 use self::coverage::{
     CachedBoolean, average_coverage, boolean_coverage, boolean_extent, canvas_path_bounds,
-    opaque_core, rasterize_path, stroke_coverage,
+    moved_boolean, opaque_core, rasterize_path, stroke_coverage,
 };
 use self::encode::{Cover, CoverInputs, PixelRect, bind, msaa_texels, view, white_uniform};
 pub(super) use self::encode::{Fan, FanTarget};
@@ -884,6 +884,16 @@ pub(in crate::raster::gpu) fn boolean_samples(
 ) -> DesignResult<Option<(wgpu::TextureView, [i32; 2])>> {
     let coverage = boolean_coverage(session, draw, dl, id, PixelRect::of(region))?;
     Ok(coverage.map(|found| (view(&found.mask), found.area.min)))
+}
+
+/// The unclipped samples of a Boolean, 0 or 1 in each, over the whole current frame; `None` when it covers none.
+pub fn boolean_over_frame(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    id: BooleanId,
+) -> DesignResult<Option<PooledTexture>> {
+    let frame = PixelRect::of(Region::full(session.current_frame()?.size));
+    moved_boolean(session, dl, id, frame, [0.0; 2])
 }
 
 /// Pixels of `region` that [`rasterize_source_alpha_mask`] fills with 255 for `source` moved by `offset`, as far as is cheap to know.

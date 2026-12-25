@@ -40,6 +40,7 @@ fn glass(path: PathId) -> BgBlurSpec {
         radius: 3.0,
         is_rect: true,
         is_in_round_clip: false,
+        cut: None,
     }
 }
 

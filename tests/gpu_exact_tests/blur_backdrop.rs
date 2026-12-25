@@ -49,6 +49,7 @@ fn glass(path: PathId) -> [PaintCmd; 2] {
         radius: 4.0,
         is_rect: true,
         is_in_round_clip: false,
+        cut: None,
     };
     [
         PaintCmd::BackgroundBlur { spec, opacity: 1.0 },

@@ -229,6 +229,7 @@ fn blur_spec(path: PathId, transform: Transform2D, radius: f32) -> BgBlurSpec {
         radius,
         is_rect: true,
         is_in_round_clip: false,
+        cut: None,
     }
 }
 

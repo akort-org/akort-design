@@ -39,6 +39,7 @@ fn spec() -> BgBlurSpec {
         radius: 5.0,
         is_rect: true,
         is_in_round_clip: false,
+        cut: None,
     }
 }
 

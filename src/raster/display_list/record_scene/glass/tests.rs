@@ -1,0 +1,86 @@
+use super::super::super::record_boolean::test_support::{node, record_root, solid};
+use super::*;
+use crate::ir::{BlendMode, Effect, ResolvedView, Stroke, StrokeAlign};
+use crate::raster::display_list::DisplayList;
+
+const BOX: [f32; 4] = [10.0, 20.0, 40.0, 30.0];
+
+fn blurred(children: &[&str]) -> NodeRecord {
+    let mut root = node("root", NodeKind::Frame, BOX, children);
+    root.effects = vec![Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::BackgroundBlur { radius: 8.0 },
+    }];
+    root
+}
+
+fn rect(id: &str, xywh: [f32; 4], opacity: f32) -> NodeRecord {
+    let mut n = node(id, NodeKind::Rectangle, xywh, &[]);
+    n.fills = vec![solid(0.5)];
+    n.fills[0].opacity = opacity;
+    n
+}
+
+fn record(nodes: Vec<NodeRecord>) -> (DisplayList, BgBlurSpec) {
+    let mut list = record_root(nodes, &ResolvedView::default(), "root");
+    let found: Vec<_> = (list.commands.iter_mut())
+        .flat_map(|command| blurs_of(command).to_vec())
+        .collect();
+    let [blur] = found[..] else {
+        panic!("expected one blur, got {found:?}");
+    };
+    (list, blur)
+}
+
+fn bounds(list: &DisplayList, blur: &BgBlurSpec) -> [f32; 4] {
+    list.path(blur.path).unwrap().bounds
+}
+
+#[test]
+fn a_blur_shows_in_the_outline_of_a_filled_node() {
+    let mut root = blurred(&["a"]);
+    root.fills = vec![solid(0.01)];
+    let (list, blur) = record(vec![root, rect("a", [1.0, 2.0, 10.0, 12.0], 1.0)]);
+    assert_eq!(bounds(&list, &blur), [0.0, 0.0, 40.0, 30.0]);
+    assert!(blur.is_rect && blur.cut.is_none());
+}
+
+#[test]
+fn without_a_fill_a_blur_shows_in_the_children_and_reads_only_their_box() {
+    let faint = rect("a", [1.0, 2.0, 10.0, 12.0], 0.25);
+    let (list, blur) = record(vec![blurred(&["a"]), faint.clone()]);
+    assert_eq!(bounds(&list, &blur), [11.0, 22.0, 21.0, 34.0]);
+    assert!(blur.is_rect);
+    assert!(matches!(blur.cut, Some(EffectSource::Path { .. })));
+
+    let other = rect("b", [21.0, 5.0, 10.0, 20.0], 1.0);
+    let (list, blur) = record(vec![blurred(&["a", "b"]), faint, other]);
+    assert_eq!(bounds(&list, &blur), [11.0, 22.0, 41.0, 45.0]);
+    assert!(!blur.is_rect && blur.cut.is_some());
+}
+
+#[test]
+fn without_a_fill_a_blur_shows_in_the_stroke() {
+    let mut root = blurred(&[]);
+    root.strokes = vec![Stroke {
+        paint: solid(1.0),
+        weight: 2.0,
+        align: StrokeAlign::Inside,
+        ..Stroke::default()
+    }];
+    let (list, blur) = record(vec![root]);
+    assert_eq!(bounds(&list, &blur), [10.0, 20.0, 50.0, 50.0]);
+    assert!(!blur.is_rect);
+    assert!(matches!(blur.cut, Some(EffectSource::Boolean(_))));
+}
+
+#[test]
+fn a_blur_shows_nowhere_if_nothing_is_painted() {
+    for children in [vec![], vec![rect("a", [1.0, 2.0, 10.0, 12.0], 0.0)]] {
+        let mut nodes = vec![blurred(&["a"])];
+        nodes.extend(children);
+        let (list, blur) = record(nodes);
+        assert!(list.path(blur.path).unwrap().is_empty());
+    }
+}

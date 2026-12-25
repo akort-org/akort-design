@@ -9,7 +9,6 @@ use crate::ir::{
     NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Transform2D, exotic_effect_name,
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
-use crate::raster::effects::is_upright_glass;
 use crate::raster::geometry::scale_vector_path_for_node;
 use crate::raster::raster_shadow::is_exact_radius;
 use crate::raster::transforms::{compute_drawn_bounds, subtree_has_unbounded_ink};
@@ -23,8 +22,8 @@ use super::record_ctx::RecordContext;
 use super::record_fills::{push_fills, record_path_fills};
 use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
-use super::record_silhouette::record_silhouette;
-use super::record_strokes::{all_subpaths_closed, is_rect_like_kind, prepare_node_strokes};
+use super::record_silhouette::{SilhouetteUse, record_silhouette};
+use super::record_strokes::{all_subpaths_closed, prepare_node_strokes};
 use super::record_text::{record_text_node, text_outline};
 use super::{
     BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
@@ -36,6 +35,7 @@ mod child_boxes;
 mod clip_reach;
 mod closed_form;
 mod cutouts;
+mod glass;
 mod isolation;
 mod masks;
 mod shadows;
@@ -49,6 +49,7 @@ use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{Content, blurred_rect, lone_child_shape, lone_shape, visible_strokes};
 use cutouts::{Cutout, child_cutouts};
+use glass::{collect_background_blurs, settle_content_blurs, visible_background_blurs};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
@@ -453,49 +454,17 @@ fn pass_through_roi_bounds(
         .then_some([x, y, x + w, y + h])
 }
 
-/// The radius of each background blur that shows, with the index of its effect; Figma draws none without a fill over it.
-fn visible_background_blurs(node: &NodeRecord) -> impl Iterator<Item = (usize, f32)> + '_ {
-    let effects = node.effects.iter().enumerate();
-    effects
-        .filter(|_| has_visible_fill(node))
-        .filter(|(_, e)| e.visible)
-        .filter_map(|(at, e)| match e.kind {
-            EffectKind::BackgroundBlur { radius } if radius.is_finite() && radius > 0.0 => {
-                Some((at, radius))
-            }
-            _ => None,
-        })
-}
-
-fn collect_background_blurs(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    shape: &mut ShapePath,
-    transform: Transform2D,
-) -> DesignResult<Vec<BgBlurSpec>> {
-    if visible_background_blurs(node).next().is_none() {
-        return Ok(Vec::new());
-    }
-    let Some((path, fill_rule)) = shape.recorded(ctx)? else {
-        return Ok(Vec::new());
-    };
-    let is_in_round_clip = ctx.builder.has_open_round_clip();
-    for (effect, _) in visible_background_blurs(node) {
-        report_gaussian(ctx, node, effect)?;
-    }
-    Ok(visible_background_blurs(node)
-        .map(|(_, radius)| BgBlurSpec {
-            path,
-            fill_rule,
-            transform,
-            radius,
-            is_rect: is_rect_like_kind(node.kind) && is_upright_glass(transform),
-            is_in_round_clip,
-        })
-        .collect())
-}
-
 fn record_composited_node(
+    ctx: &mut RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+    frame: NodeFrame,
+) -> DesignResult<()> {
+    let start = ctx.builder.commands.len();
+    record_layers_and_content(ctx, occ, frame)?;
+    settle_content_blurs(ctx, occ.node.as_ref(), start)
+}
+
+fn record_layers_and_content(
     ctx: &mut RecordContext<'_>,
     occ: &ResolvedOccurrence<'_>,
     frame: NodeFrame,
@@ -761,10 +730,11 @@ fn record_node_content(
             PaintedCaster::Strokes(_) => None,
         };
         let strokes = strokes_start..ctx.builder.commands.len();
-        let source = match record_silhouette(ctx, node, fill, strokes.clone())? {
-            Some(source) => source,
-            None => empty_source(ctx, world_ts)?,
-        };
+        let source =
+            match record_silhouette(ctx, node, fill, strokes.clone(), SilhouetteUse::Shadow)? {
+                Some(source) => source,
+                None => empty_source(ctx, world_ts)?,
+            };
         let fills = usize::from(fill.is_some());
         mark_layered(ctx, strokes, fills, &shadows[..drop_shadows]);
         let inner = shadows.split_off(drop_shadows);
@@ -775,7 +745,8 @@ fn record_node_content(
         (own_shape, Content::NoneShown)
     } else {
         let content = content_start..ctx.builder.commands.len();
-        let source = record_silhouette(ctx, node, own_shape, content.clone())?;
+        let source =
+            record_silhouette(ctx, node, own_shape, content.clone(), SilhouetteUse::Shadow)?;
         if let (None, Some(found)) = (own_shape, source)
             && is_container(node)
             // Open: no golden shows a frame that clips.

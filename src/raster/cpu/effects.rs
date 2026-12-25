@@ -6,7 +6,8 @@ use tiny_skia::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
-use crate::raster::display_list::{DisplayList, Placement};
+use crate::raster::cpu::ReplayView;
+use crate::raster::display_list::{DisplayList, EffectSource, Placement};
 use crate::raster::effects::{
     clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
 };
@@ -117,6 +118,8 @@ pub(super) struct ResolvedBgBlur {
     pub(super) is_rect: bool,
     pub(super) is_upright: bool,
     pub(super) is_in_round_clip: bool,
+    /// See `BgBlurSpec::cut`.
+    pub(super) cut: Option<EffectSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,71 +387,80 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(());
         };
         let (blurred, _res) = self.blurred_canvas(dl, surfaces, None, blur, region, in_layer)?;
+        let Some((shape, _shape_res)) = self.glass_mask(dl, surfaces.view(), blur, region)? else {
+            return Ok(());
+        };
         let (target, clip) = surfaces.target_and_clip();
-        self.lerp_into_shape(target, clip, blur, region, &blurred, opacity)
+        lerp_into_mask(target, clip, &shape, region, &blurred, opacity);
+        Ok(())
     }
 
-    /// Moves the pixels of `region` that lie in the shape towards `blurred`.
-    fn lerp_into_shape(
+    /// Coverage of what the blur shows in, over `region` of the surface that `view` is of; `None` without any.
+    fn glass_mask(
         &mut self,
-        target: &mut Pixmap,
-        clip: Option<&Mask>,
+        dl: &DisplayList,
+        view: ReplayView,
         blur: &ResolvedBgBlur,
         region: PixelRegion,
-        blurred: &Pixmap,
-        opacity: f32,
-    ) -> DesignResult<()> {
-        let (mut shape_mask, _mask_res) = self.alloc_region_mask(region)?;
-        let local_ts = region.localize(blur.transform);
-        paint::fill_mask(
-            &mut shape_mask,
-            &blur.path,
-            blur.fill_rule,
-            local_ts,
-            Placement::Grid,
-        );
-
-        let dst_stride = target.width() as usize;
-        let src_stride = region.width() as usize;
-        let min_x = region.min_x as usize;
-        let min_y = region.min_y as usize;
-        let mask_data = shape_mask.data();
-        let clip_data = matching_clip(clip, target).map(Mask::data);
-        let src_pixels = blurred.pixels();
-        let dst_pixels = target.pixels_mut();
-
-        for ly in 0..region.height() as usize {
-            let dst_row = (min_y + ly) * dst_stride;
-            let src_row = ly * src_stride;
-            for lx in 0..src_stride {
-                let mut cov = mask_data[src_row + lx];
-                if cov == 0 {
-                    continue;
-                }
-                let dst_idx = dst_row + min_x + lx;
-                if let Some(cd) = clip_data {
-                    cov = ((u16::from(cov) * u16::from(cd[dst_idx]) + 127) / 255) as u8;
-                    if cov == 0 {
-                        continue;
-                    }
-                }
-                let t = (f32::from(cov) / 255.0) * opacity;
-                let sp = src_pixels[src_row + lx];
-                let dp = dst_pixels[dst_idx];
-                let lerp_u8 = |d: u8, s: u8| -> u8 {
-                    (f32::from(d) * (1.0 - t) + f32::from(s) * t)
-                        .round()
-                        .clamp(0.0, 255.0) as u8
-                };
-                let na = lerp_u8(dp.alpha(), sp.alpha());
-                let nr = lerp_u8(dp.red(), sp.red()).min(na);
-                let ng = lerp_u8(dp.green(), sp.green()).min(na);
-                let nb = lerp_u8(dp.blue(), sp.blue()).min(na);
-                dst_pixels[dst_idx] = PremultipliedColorU8::from_rgba(nr, ng, nb, na)
-                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    ) -> DesignResult<Option<(Mask, MemoryReservation)>> {
+        let (mut mask, res) = self.alloc_region_mask(region)?;
+        let (left, top) = region.origin();
+        let view = view.shifted(left, top);
+        let (path, fill_rule, transform) = match blur.cut {
+            None => {
+                let transform = region.localize(blur.transform);
+                paint::fill_mask(
+                    &mut mask,
+                    &blur.path,
+                    blur.fill_rule,
+                    transform,
+                    Placement::Grid,
+                );
+                return Ok(Some((mask, res)));
             }
-        }
-        Ok(())
+            Some(EffectSource::Boolean(id)) => {
+                let size = (mask.width(), mask.height());
+                let Some(coverage) = self.boolean_coverage(dl, id, view, size)? else {
+                    return Ok(None);
+                };
+                mask.data_mut().copy_from_slice(coverage.mask.data());
+                return Ok(Some((mask, res)));
+            }
+            Some(
+                EffectSource::Path {
+                    path,
+                    fill_rule,
+                    transform,
+                }
+                | EffectSource::RoundRect {
+                    path,
+                    fill_rule,
+                    transform,
+                    ..
+                }
+                | EffectSource::SpreadPath {
+                    path,
+                    fill_rule,
+                    transform,
+                    ..
+                },
+            ) => (path, fill_rule, transform),
+        };
+        let data = dl
+            .path(path)
+            .ok_or_else(|| DesignError::Internal(format!("display list has no path {}", path.0)))?;
+        let Some(outline) = data.to_tiny_skia_path() else {
+            return Ok(None);
+        };
+        let transform = view.canvas_ts(transform);
+        paint::fill_mask(
+            &mut mask,
+            &outline,
+            fill_rule.to_skia(),
+            transform,
+            data.placement,
+        );
+        Ok(Some((mask, res)))
     }
 
     /// The innermost surface with every blur applied, over the union of their regions; `None` without an effect.
@@ -478,13 +490,12 @@ impl CpuTinySkiaBackend<'_> {
         for (blur, region) in regions {
             let scratch = Some((&pixmap, whole));
             let (blurred, _res) = self.blurred_canvas(dl, surfaces, scratch, blur, region, true)?;
-            let local = ResolvedBgBlur {
-                path: blur.path.clone(),
-                transform: whole.localize(blur.transform),
-                ..*blur
+            let Some((shape, _shape_res)) = self.glass_mask(dl, surfaces.view(), blur, region)?
+            else {
+                continue;
             };
             let region = region.relative_to(whole);
-            self.lerp_into_shape(&mut pixmap, None, &local, region, &blurred, 1.0)?;
+            lerp_into_mask(&mut pixmap, None, &shape, region, &blurred, 1.0);
         }
         Ok(Some((whole, pixmap, res)))
     }
@@ -690,6 +701,57 @@ fn copy_shifted_coverage(src: &Mask, dst: &mut Mask, region: PixelRegion, offset
         let src_at = (shift_y + dy) as usize * src_stride + (shift_x + x_start) as usize;
         let dst_at = dy as usize * dst_stride + x_start as usize;
         dst_data[dst_at..dst_at + len].copy_from_slice(&src_data[src_at..src_at + len]);
+    }
+}
+
+/// Moves the pixels of `region` towards `blurred` as far as `shape`, a mask of that region, covers them.
+fn lerp_into_mask(
+    target: &mut Pixmap,
+    clip: Option<&Mask>,
+    shape: &Mask,
+    region: PixelRegion,
+    blurred: &Pixmap,
+    opacity: f32,
+) {
+    let dst_stride = target.width() as usize;
+    let src_stride = region.width() as usize;
+    let min_x = region.min_x as usize;
+    let min_y = region.min_y as usize;
+    let mask_data = shape.data();
+    let clip_data = matching_clip(clip, target).map(Mask::data);
+    let src_pixels = blurred.pixels();
+    let dst_pixels = target.pixels_mut();
+
+    for ly in 0..region.height() as usize {
+        let dst_row = (min_y + ly) * dst_stride;
+        let src_row = ly * src_stride;
+        for lx in 0..src_stride {
+            let mut cov = mask_data[src_row + lx];
+            if cov == 0 {
+                continue;
+            }
+            let dst_idx = dst_row + min_x + lx;
+            if let Some(cd) = clip_data {
+                cov = ((u16::from(cov) * u16::from(cd[dst_idx]) + 127) / 255) as u8;
+                if cov == 0 {
+                    continue;
+                }
+            }
+            let t = (f32::from(cov) / 255.0) * opacity;
+            let sp = src_pixels[src_row + lx];
+            let dp = dst_pixels[dst_idx];
+            let lerp_u8 = |d: u8, s: u8| -> u8 {
+                (f32::from(d) * (1.0 - t) + f32::from(s) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            let na = lerp_u8(dp.alpha(), sp.alpha());
+            let nr = lerp_u8(dp.red(), sp.red()).min(na);
+            let ng = lerp_u8(dp.green(), sp.green()).min(na);
+            let nb = lerp_u8(dp.blue(), sp.blue()).min(na);
+            dst_pixels[dst_idx] = PremultipliedColorU8::from_rgba(nr, ng, nb, na)
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
     }
 }
 

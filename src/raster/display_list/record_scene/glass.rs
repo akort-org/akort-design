@@ -1,0 +1,137 @@
+//! Background blurs, which show wherever their node paints anything: in its outline if it has a fill, else under its strokes, its children or its letters.
+
+use crate::error::DesignResult;
+use crate::ir::{EffectKind, NodeKind, NodeRecord, Transform2D};
+use crate::raster::effects::is_upright_glass;
+
+use super::super::record_ctx::RecordContext;
+use super::super::record_silhouette::{SilhouetteUse, box_of_silhouette, record_silhouette};
+use super::super::record_strokes::is_rect_like_kind;
+use super::super::{BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId};
+use super::shadows::{has_visible_fill, report_gaussian};
+use super::{ShapePath, is_rect};
+
+/// The radius of each background blur that shows, with the index of its effect.
+pub(super) fn visible_background_blurs(
+    node: &NodeRecord,
+) -> impl Iterator<Item = (usize, f32)> + '_ {
+    let effects = node.effects.iter().enumerate();
+    effects
+        .filter(|(_, e)| e.visible)
+        .filter_map(|(at, e)| match e.kind {
+            EffectKind::BackgroundBlur { radius } if radius.is_finite() && radius > 0.0 => {
+                Some((at, radius))
+            }
+            _ => None,
+        })
+}
+
+/// Whether a blur shows in what the node paints rather than in its outline.
+fn shows_in_content(node: &NodeRecord) -> bool {
+    let is_outline = !matches!(
+        node.kind,
+        NodeKind::Text | NodeKind::TextPath | NodeKind::Icon
+    );
+    !(is_outline && has_visible_fill(node))
+}
+
+/// The blurs of a node, before its content is known; [`settle_content_blurs`] completes those that show in it, whose path is empty.
+pub(super) fn collect_background_blurs(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    shape: &mut ShapePath,
+    transform: Transform2D,
+) -> DesignResult<Vec<BgBlurSpec>> {
+    if visible_background_blurs(node).next().is_none() {
+        return Ok(Vec::new());
+    }
+    let outline = if shows_in_content(node) {
+        let nothing = ctx.builder.push_path(PathData::empty())?;
+        Some((nothing, PathFillRule::NonZero))
+    } else {
+        shape.recorded(ctx)?
+    };
+    let Some((path, fill_rule)) = outline else {
+        return Ok(Vec::new());
+    };
+    let is_in_round_clip = ctx.builder.has_open_round_clip();
+    for (effect, _) in visible_background_blurs(node) {
+        report_gaussian(ctx, node, effect)?;
+    }
+    Ok(visible_background_blurs(node)
+        .map(|(_, radius)| BgBlurSpec {
+            path,
+            fill_rule,
+            transform,
+            radius,
+            is_rect: is_rect_like_kind(node.kind) && is_upright_glass(transform),
+            is_in_round_clip,
+            cut: None,
+        })
+        .collect())
+}
+
+/// Whether a silhouette is a single upright rectangle, behind which Figma blurs as behind a filled one.
+fn is_one_rect(ctx: &RecordContext<'_>, silhouette: EffectSource) -> bool {
+    match silhouette {
+        EffectSource::Path {
+            path, transform, ..
+        } => is_upright_glass(transform) && ctx.builder.path(path).is_some_and(is_rect),
+        _ => false,
+    }
+}
+
+/// The blurs that a command shows below what follows it.
+fn blurs_of(command: &mut PaintCmd) -> &mut [BgBlurSpec] {
+    match command {
+        PaintCmd::BackgroundBlur { spec, .. } => std::slice::from_mut(spec),
+        PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs,
+        _ => &mut [],
+    }
+}
+
+/// Lets the blurs of a node, whose commands begin at `start`, show in what these paint, and read only the box of that.
+pub(super) fn settle_content_blurs(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    start: usize,
+) -> DesignResult<()> {
+    if visible_background_blurs(node).next().is_none() || !shows_in_content(node) {
+        return Ok(());
+    }
+    let own: Option<PathId> = ctx
+        .builder
+        .commands
+        .iter_mut()
+        .skip(start)
+        .find_map(|command| blurs_of(command).first().map(|blur| blur.path));
+    let content = start..ctx.builder.commands.len();
+    let Some(cut) = record_silhouette(ctx, node, None, content, SilhouetteUse::Blur)? else {
+        // Its path stays empty, and so nothing shows.
+        return Ok(());
+    };
+    let Some(shown) = box_of_silhouette(&ctx.builder, cut) else {
+        return Ok(());
+    };
+    let is_rect = is_one_rect(ctx, cut);
+    let path = ctx.builder.push_path(PathData::rect(shown))?;
+    for command in ctx.builder.commands.iter_mut().skip(start) {
+        for blur in blurs_of(command)
+            .iter_mut()
+            .filter(|blur| Some(blur.path) == own)
+        {
+            *blur = BgBlurSpec {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                is_rect,
+                cut: Some(cut),
+                ..*blur
+            };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

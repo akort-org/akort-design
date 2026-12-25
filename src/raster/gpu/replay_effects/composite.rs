@@ -131,10 +131,18 @@ pub(super) fn composite_image(
     Ok(())
 }
 
-/// Draws over the samples of `region` inside `flat`, under the active clips; `bind` gets a snapshot of the frame, and every sample loads `loads` texels beside it.
+/// The samples that a draw reaches.
+#[derive(Clone, Copy)]
+pub(super) enum Inside<'i> {
+    Path(&'i FlattenedPath),
+    /// Those with a 1 in a mask of the frame's size; the path is only the box around them.
+    Samples(&'i PooledTexture, &'i FlattenedPath),
+}
+
+/// Draws over the samples of `region` that are `inside`, under the active clips; `bind` gets a snapshot of the frame, and every sample loads `loads` texels beside it.
 pub(super) fn draw_into_path(
     session: &mut GpuReplaySession<'_>,
-    flat: &FlattenedPath,
+    inside: Inside<'_>,
     region: Region,
     loads: u64,
     pipelines: &ClipPair<wgpu::RenderPipeline>,
@@ -144,7 +152,11 @@ pub(super) fn draw_into_path(
     let Some(visible) = session.visible_area(region.min, region.max)? else {
         return Ok(());
     };
-    let converts = flat.route != WindingRoute::Stencil8;
+    let (flat, samples) = match inside {
+        Inside::Path(flat) => (flat, None),
+        Inside::Samples(samples, flat) => (flat, Some(samples)),
+    };
+    let converts = samples.is_some() || flat.route != WindingRoute::Stencil8;
     session.charge_flattened_draw(flat, 0)?;
     // The conversion loads the winding.
     let conversion = u64::from(converts);
@@ -162,8 +174,12 @@ pub(super) fn draw_into_path(
     let fan = Fan::new(session, flat, Some(mesh), paint)?;
     let inputs = bind(session, &view_of(&backdrop));
     let clipped = session.sync_clips(visible)?;
-    let winding = fan.winding(session, target, FrameArea::full(target))?;
-    let winding = winding.as_ref().map(|total| {
+    // A sample of a mask counts as one turn.
+    let winding = match samples {
+        Some(_) => None,
+        None => fan.winding(session, target, FrameArea::full(target))?,
+    };
+    let winding = samples.or(winding.as_ref()).map(|total| {
         let total = view_of(total);
         let views = [View(&total), View(&pipes.dummies.dummy_msaa_4x_rg16f)];
         bind_group(session, &pipes.layouts.stencil_bg1_winding_bgl, &views)

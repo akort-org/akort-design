@@ -12,7 +12,7 @@ use super::super::pipelines::GpuPipelines;
 use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
 use super::super::replay_state::{FrameArea, GpuReplayInputs, GpuReplaySession, fan_cost};
 use super::blur::add_blurred_delta;
-use super::composite::{composite_image, overwrite_region};
+use super::composite::{Inside, composite_image, overwrite_region};
 use super::glass::{SHOW_LOADS, show};
 use super::passes::{Region, composite_pass, region_uniform, view_of};
 use crate::error::DesignError;
@@ -274,7 +274,7 @@ fn gpu_composites_charge_every_load_of_every_sample() {
         let fan = fan_cost(&flat, FRAME);
         let shown = charged(&mut session, |s| {
             let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
-            show(s, &flat, REGION, steps, (&cells, false), 0.5).unwrap();
+            show(s, Inside::Path(&flat), REGION, steps, (&cells, false), 0.5).unwrap();
         });
         let texels = fan.texels + (draws + 1 + SHOW_LOADS) * REGION_SAMPLES;
         assert_eq!(shown, (fan.draws + draws + 1, texels), "{route:?}");

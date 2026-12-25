@@ -200,6 +200,8 @@ pub struct BgBlurSpec {
     pub is_rect: bool,
     /// Whether one of the open clips has round corners.
     pub is_in_round_clip: bool,
+    /// What the blur shows in, if that is not the path, which then is only its box.
+    pub cut: Option<EffectSource>,
 }
 
 /// Premultiplied sRGB RGBA8 pixels, row-major without padding.

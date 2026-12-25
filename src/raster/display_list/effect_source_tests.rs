@@ -3,7 +3,7 @@ use std::ops::Range;
 use super::record_boolean::test_support::{node, record_with, solid};
 use super::record_ctx::RecordContext;
 use super::record_scene::{record_drop_shadows, record_inner_shadows};
-use super::record_silhouette::record_silhouette;
+use super::record_silhouette::{SilhouetteUse, record_silhouette};
 use super::*;
 use crate::ir::{CornerRadii, Effect, EffectKind, NodeKind, NodeRecord, ResolvedView};
 
@@ -109,9 +109,18 @@ fn a_round_rect_belongs_to_the_silhouette_like_its_path() {
     record_with(nodes, &ResolvedView::default(), |ctx| {
         let [path, rect] = sources(ctx, &card)?;
         let nothing: Range<usize> = 0..0;
-        let alone = record_silhouette(ctx, &card, Some(rect), nothing.clone())?;
+        let alone = record_silhouette(
+            ctx,
+            &card,
+            Some(rect),
+            nothing.clone(),
+            SilhouetteUse::Shadow,
+        )?;
         assert_eq!(alone, Some(path));
-        assert_eq!(record_silhouette(ctx, &card, None, nothing)?, None);
+        assert_eq!(
+            record_silhouette(ctx, &card, None, nothing, SilhouetteUse::Shadow)?,
+            None
+        );
         Ok(())
     });
 }

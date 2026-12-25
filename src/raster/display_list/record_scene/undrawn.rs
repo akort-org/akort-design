@@ -30,8 +30,9 @@ fn lacks_outline(node: &NodeRecord, effect: &Effect) -> bool {
             EffectKind::DropShadow { .. } | EffectKind::InnerShadow { .. } => {
                 node.kind == NodeKind::Icon
             }
-            EffectKind::BackgroundBlur { radius } => radius > 0.0,
-            EffectKind::LayerBlur { .. } | EffectKind::Exotic { .. } => false,
+            EffectKind::BackgroundBlur { .. }
+            | EffectKind::LayerBlur { .. }
+            | EffectKind::Exotic { .. } => false,
         }
 }
 
@@ -69,13 +70,6 @@ fn differing_effects(node: &NodeRecord) -> impl Iterator<Item = (&'static str, S
     shown.filter_map(move |(at, effect)| {
         let at = at + 1;
         match effect.kind {
-            EffectKind::BackgroundBlur { radius } if radius > 0.0 && !has_fill => {
-                let shows_something = has_strokes || !node.children.is_empty();
-                let message = format!(
-                    "effect {at} (background blur) of this layer without a fill is not drawn under its strokes and children"
-                );
-                shows_something.then_some(("UndrawnEffect", message))
-            }
             EffectKind::BackgroundBlur { radius } if radius > 0.0 => {
                 let is_plain = matches!(node.blend_mode, BlendMode::Normal | BlendMode::PassThrough);
                 let message = format!(
@@ -208,10 +202,11 @@ mod tests {
     }
 
     #[test]
-    fn effects_of_a_text_are_reported() {
-        let found = reported(vec![with_every_effect(NodeKind::Text)]);
+    fn shadows_of_an_icon_are_reported_but_no_effect_of_a_text() {
+        let found = reported(vec![with_every_effect(NodeKind::Icon)]);
         let effect = line("UndrawnEffect", "root");
-        assert_eq!(found, [effect], "its shadows are drawn");
+        assert!(found.contains(&effect));
+        assert!(!reported(vec![with_every_effect(NodeKind::Text)]).contains(&effect));
     }
 
     fn codes(root: NodeRecord) -> Vec<String> {
@@ -250,12 +245,7 @@ mod tests {
 
         let mut frame = node("root", NodeKind::Frame, BOX, &[]);
         frame.effects = blur();
-        assert!(codes(frame.clone()).is_empty(), "nothing shows");
-        frame.children = vec![NodeId::new("child")];
-        assert_eq!(codes(frame.clone()), ["UndrawnEffect"]);
-        frame.children.clear();
-        frame.strokes = vec![stroke.clone()];
-        assert_eq!(codes(frame.clone()), ["UndrawnEffect"]);
+        assert!(codes(frame.clone()).is_empty());
         frame.fills = vec![solid(0.5)];
         assert!(codes(frame.clone()).is_empty());
         frame.blend_mode = BlendMode::Overlay;

@@ -10,13 +10,13 @@ use super::super::pipelines::{
     storage_type, texture_type, uniform_type,
 };
 use super::super::replay::path_data;
-use super::super::replay_draw::{DrawState, source_canvas_bounds};
+use super::super::replay_draw::{DrawState, boolean_over_frame, source_canvas_bounds};
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::GLASS_WGSL;
 use super::LayerStack;
 use super::blur::{MIN_SIGMA, blur_support};
 use super::canvas::{Canvas, canvas_area, canvas_behind};
-use super::composite::draw_into_path;
+use super::composite::{Inside, draw_into_path};
 use super::passes::{
     Region, begin_cleared_pass, bind_group, covers_cost, frame_region, size_of_texture,
     upload_uniform, view_of,
@@ -165,10 +165,9 @@ pub fn apply_background_blur(
         return Ok(());
     };
     let canvas_ts = session.canvas_ts(spec.transform)?;
-    let flat = session.flatten(path_data(dl, spec.path)?, spec.fill_rule, &canvas_ts)?;
-    if flat.is_empty() {
+    let Some(inside) = Shown::new(session, dl, spec)? else {
         return Ok(());
-    }
+    };
 
     let origin = session.current_frame()?.origin;
     let radius = f64::from(spec.radius) * f64::from(session.eff_scale);
@@ -179,7 +178,14 @@ pub fn apply_background_blur(
     if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, splits, below, (glass, whole))? {
         let (axes, cells) = redrawn.blurred(session, [ground, lattice], seen)?;
         let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
-        return show(session, &flat, seen, steps, (&cells, true), opacity);
+        return show(
+            session,
+            inside.samples(),
+            seen,
+            steps,
+            (&cells, true),
+            opacity,
+        );
     }
     let axes = [0, 1].map(|axis: usize| {
         let from = f64::from(origin[axis]);
@@ -223,7 +229,70 @@ pub fn apply_background_blur(
     let is_opaque = canvas.is_opaque;
     drop(canvas);
     let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
-    show(session, &flat, seen, steps, (&cells, is_opaque), opacity)
+    show(
+        session,
+        inside.samples(),
+        seen,
+        steps,
+        (&cells, is_opaque),
+        opacity,
+    )
+}
+
+/// What a glass shows its blur in.
+struct Shown {
+    outline: FlattenedPath,
+    /// The samples of a Boolean, whose box the outline then is.
+    mask: Option<PooledTexture>,
+}
+
+impl Shown {
+    /// `None` if nothing is covered.
+    fn new(
+        session: &mut GpuReplaySession<'_>,
+        dl: &DisplayList,
+        spec: &BgBlurSpec,
+    ) -> DesignResult<Option<Self>> {
+        let (path, fill_rule, transform) = match spec.cut {
+            None | Some(EffectSource::Boolean(_)) => (spec.path, spec.fill_rule, spec.transform),
+            Some(
+                EffectSource::Path {
+                    path,
+                    fill_rule,
+                    transform,
+                }
+                | EffectSource::RoundRect {
+                    path,
+                    fill_rule,
+                    transform,
+                    ..
+                }
+                | EffectSource::SpreadPath {
+                    path,
+                    fill_rule,
+                    transform,
+                    ..
+                },
+            ) => (path, fill_rule, transform),
+        };
+        let canvas_ts = session.canvas_ts(transform)?;
+        let outline = session.flatten(path_data(dl, path)?, fill_rule, &canvas_ts)?;
+        let mask = match spec.cut {
+            Some(EffectSource::Boolean(id)) => match boolean_over_frame(session, dl, id)? {
+                Some(mask) => Some(mask),
+                None => return Ok(None),
+            },
+            _ => None,
+        };
+        Ok((!outline.is_empty()).then_some(Self { outline, mask }))
+    }
+
+    fn samples(&self) -> Inside<'_> {
+        match &self.mask {
+            Some(mask) => Inside::Samples(mask, &self.outline),
+            None => Inside::Path(&self.outline),
+        }
+    }
 }
 
 /// The box of the glass in pixels of the current frame, as far as the boxes of the open clips leave it: round corners cut neither what is blurred nor how it is weighed.
@@ -409,10 +478,10 @@ impl CellPasses<'_> {
     }
 }
 
-/// Fades the samples of `seen` inside `flat` towards the blurred cells.
+/// Fades the samples of `seen` that are `inside` towards the blurred cells.
 pub(super) fn show(
     session: &mut GpuReplaySession<'_>,
-    flat: &FlattenedPath,
+    inside: Inside<'_>,
     seen: Region,
     steps: [&[CanvasStep]; 2],
     (cells, is_opaque): (&PooledTexture, bool),
@@ -422,7 +491,7 @@ pub(super) fn show(
     let glass = &session.pipes.glass;
     draw_into_path(
         session,
-        flat,
+        inside,
         seen,
         SHOW_LOADS,
         &glass.show,

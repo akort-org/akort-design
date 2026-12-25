@@ -233,6 +233,7 @@ fn blur_spec(path: PathId, radius: f32) -> BgBlurSpec {
         radius,
         is_rect: true,
         is_in_round_clip: false,
+        cut: None,
     }
 }
 
@@ -953,4 +954,41 @@ fn a_glass_sees_the_fill_of_a_lower_one_but_not_its_blur() {
     let upper = shown(vec![fill(ALL, veil), glass(RIGHT)]);
     assert!(both == upper);
     assert!(both != shown(vec![glass(RIGHT)]));
+}
+
+/// A glass that a Boolean cuts reads the box around it, and shows nothing beside the shapes.
+#[test]
+fn a_boolean_cuts_what_a_glass_shows_sample_by_sample() {
+    let Some(mut rig) = Rig::new("a_boolean_cuts_what_a_glass_shows") else {
+        return;
+    };
+    let rects = [
+        [4.0, 4.0, 36.0, 30.0],
+        [4.0, 4.0, 12.3, 30.0],
+        [22.6, 4.0, 17.4, 30.0],
+        [0.0, 0.0, 21.0, 40.0],
+    ];
+    let both = combine(BooleanOp::Union, vec![leaf(1), leaf(2)]);
+    let mut shown = |cut: Option<EffectSource>, is_blurred: bool| {
+        let spec = BgBlurSpec {
+            cut,
+            ..blur_spec(PathId(0), 5.0)
+        };
+        let mut commands = vec![fill(PathId(3), RED)];
+        commands.extend(is_blurred.then_some(PaintCmd::BackgroundBlur { spec, opacity: 1.0 }));
+        rig.render(&boolean_list(&rects, both.clone(), commands)).0
+    };
+    let cut = shown(Some(EffectSource::Boolean(BooleanId(0))), true);
+    let (whole, none) = (shown(None, true), shown(None, false));
+    assert!(whole != none);
+    for (at, px) in cut.as_chunks::<4>().0.iter().enumerate() {
+        let x = at % SIZE[0] as usize;
+        // Columns 16 and 22 are cut within the pixel.
+        let expected = match x {
+            16 | 22 => continue,
+            17..22 => &none,
+            _ => &whole,
+        };
+        assert_eq!(px[..], expected[4 * at..4 * at + 4], "pixel {at}");
+    }
 }

@@ -18,7 +18,7 @@ use super::replay_supersample::{
     step_diagnostic,
 };
 use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan, is_draw};
-use super::{GpuWorkTracker, WORK_LIMIT};
+use super::{FLATTEN_LIMIT, GpuWorkTracker, WORK_LIMIT};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D, extend_diagnostics_dedup,
@@ -632,7 +632,7 @@ async fn replay_frame(
 /// texels along each side of an output pixel at every scale, and adds the recorded and the replay diagnostics without duplicates.
 ///
 /// A 2x frame that needs too much memory is drawn in slices. One that still runs out of it is retried
-/// in smaller slices, and one over the texel cap in slices with a cap of their own; only then does 1x replace them.
+/// in smaller slices, and one over the texel or the vertex cap in slices with caps of their own; only then does 1x replace them.
 pub async fn render_display_list_to_texture_async(
     mut resources: GpuReplayResources<'_>,
     dl: &DisplayList,
@@ -715,6 +715,8 @@ pub async fn render_display_list_to_texture_async(
         let smaller = match limit {
             VRAM_LIMIT => planner.smaller(&plan)?,
             WORK_LIMIT => planner.lighter(&plan)?,
+            // Every slice counts its own vertices already.
+            FLATTEN_LIMIT => planner.finer(&plan)?,
             _ => None,
         };
         let step = if let Some(smaller) = smaller {
@@ -797,3 +799,7 @@ pub(super) mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "replay_windows_tests.rs"]
 mod window_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "replay_limits_tests.rs"]
+mod limits_tests;

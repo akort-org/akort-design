@@ -101,6 +101,35 @@ impl FrameArea {
         self.intersect(other) == other
     }
 
+    /// Its parts in blocks of `side` canvas texels, row by row, if the frame begins at the canvas texel `origin`.
+    pub(in crate::raster::gpu) fn blocks(
+        self,
+        origin: [i32; 2],
+        side: i32,
+    ) -> impl Iterator<Item = Self> {
+        let block = i64::from(side);
+        let cuts = [0, 1].map(|axis: usize| {
+            let start = i64::from(origin[axis]);
+            let (from, to) = (self.min[axis], self.max[axis]);
+            let first = (start + i64::from(from)).div_euclid(block);
+            (first..)
+                .map(move |index| {
+                    let edge = |index: i64| {
+                        (index * block - start).clamp(i64::from(from), i64::from(to)) as u32
+                    };
+                    [edge(index), edge(index + 1)]
+                })
+                .take_while(move |[from, _]| *from < to)
+        });
+        let [columns, rows] = cuts;
+        rows.flat_map(move |[top, bottom]| {
+            columns.clone().map(move |[left, right]| Self {
+                min: [left, top],
+                max: [right, bottom],
+            })
+        })
+    }
+
     /// Up to four disjoint boxes that cover this area except `core`, which lies inside it.
     pub(in crate::raster::gpu) fn around(self, core: Self) -> Vec<Self> {
         let ([x0, y0], [x1, y1]) = (self.min, self.max);

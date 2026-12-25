@@ -2,7 +2,8 @@
 
 use super::pack::PosVertex;
 use super::{
-    MAX_FLATTEN_TRIANGLES_PER_PATH, MAX_FLATTEN_VERTICES_PER_FRAME, MAX_FLATTEN_VERTICES_PER_PATH,
+    FLATTEN_LIMIT, MAX_FLATTEN_TRIANGLES_PER_PATH, MAX_FLATTEN_VERTICES_PER_FRAME,
+    MAX_FLATTEN_VERTICES_PER_PATH,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -98,11 +99,7 @@ impl FrameFlattenTracker {
     /// Returns the total `vertices` more would reach, or fails when it exceeds the cap.
     pub fn check(&self, vertices: usize) -> DesignResult<usize> {
         let total = self.vertices.saturating_add(vertices);
-        check_limit(
-            "MAX_FLATTEN_VERTICES_PER_FRAME",
-            total as u64,
-            self.max_vertices as u64,
-        )?;
+        check_limit(FLATTEN_LIMIT, total as u64, self.max_vertices as u64)?;
         Ok(total)
     }
 

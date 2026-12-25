@@ -11,27 +11,7 @@ const TILES: i32 = 8;
 
 /// The parts of `area`, texels of a frame that begins at the canvas texel `origin`, whose tiles have room in one table.
 pub(super) fn parts(area: FrameArea, origin: [i32; 2]) -> impl Iterator<Item = FrameArea> {
-    let block = i64::from(TILES * TILE_TEXELS);
-    let cuts = [0, 1].map(|axis: usize| {
-        let start = i64::from(origin[axis]);
-        let (from, to) = (area.min[axis], area.max[axis]);
-        let first = (start + i64::from(from)).div_euclid(block);
-        (first..)
-            .map(move |index| {
-                let edge = |index: i64| {
-                    (index * block - start).clamp(i64::from(from), i64::from(to)) as u32
-                };
-                [edge(index), edge(index + 1)]
-            })
-            .take_while(move |[from, _]| *from < to)
-    });
-    let [columns, rows] = cuts;
-    rows.flat_map(move |[top, bottom]| {
-        columns.clone().map(move |[left, right]| FrameArea {
-            min: [left, top],
-            max: [right, bottom],
-        })
-    })
+    area.blocks(origin, TILES * TILE_TEXELS)
 }
 
 /// The first tile of a part, and the places in the order of `card_start` in paint_eval.wgsl.

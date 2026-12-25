@@ -22,7 +22,8 @@ pub use fading::FadingGradient;
 pub use picture::{CellArea, HALVES_ONE, PictureAxis, PicturePart, Wanted};
 pub use silhouette::{RoundedBox, Silhouette};
 
-const TILE_TEXELS: i64 = 512;
+/// Texels along each side of a tile, whose cells hang on no other tile.
+pub const TILE_TEXELS: i64 = 512;
 /// Most lattice cells along the radius of the tent.
 const CELLS_PER_RADIUS: i64 = 32;
 /// Texels of the picture that a tile and its surroundings are drawn into.
@@ -558,18 +559,28 @@ impl LatticeShadow {
         inks
     }
 
+    /// Bytes of the cells in what [`Self::tables`] returns, at most.
+    pub fn cell_bytes(&self, columns: u32, rows: u32) -> usize {
+        let inside = self.lattice.inside as usize;
+        // Rounding and the second cell of a step add up to three per tile.
+        let cells =
+            |texels: u32| texels as usize * inside / TILE_TEXELS as usize + 3 * Self::tiles(texels);
+        self.inks().len() * cells(columns) * cells(rows) * PASS_COUNT
+    }
+
+    /// Most tiles that so many texels lie in.
+    fn tiles(texels: u32) -> usize {
+        texels as usize / TILE_TEXELS as usize + 2
+    }
+
     /// Bytes that [`Self::tables`] returns and works in, at most.
     pub fn table_bytes(&self, columns: u32, rows: u32) -> usize {
         let (inks, inside) = (self.inks().len(), self.lattice.inside as usize);
-        let tiles = |texels: u32| texels as usize / TILE_TEXELS as usize + 2;
-        // Rounding and the second cell of a step add up to three per tile.
-        let cells =
-            |texels: u32| texels as usize * inside / TILE_TEXELS as usize + 3 * tiles(texels);
         let read = inside + 3;
         let around = (read + 2 * self.tent.reach()).pow(2);
         // One row of tiles is kept, and a blur turns its cells around twice.
-        let kept = (tiles(columns) + 1) * (around + inks * read * read);
-        inks * cells(columns) * cells(rows) * PASS_COUNT
+        let kept = (Self::tiles(columns) + 1) * (around + inks * read * read);
+        self.cell_bytes(columns, rows)
             + kept
             + 5 * around
             + (columns as usize + rows as usize) * size_of::<LatticeStep>()

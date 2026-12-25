@@ -44,14 +44,16 @@ pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;
 pub const MAX_GPU_TEXEL_OPS: u64 = 8_000_000_000;
 /// Name of [`MAX_GPU_TEXEL_OPS`] in errors.
 const WORK_LIMIT: &str = "MAX_GPU_TEXEL_OPS";
-/// Most slices into which a frame is cut because of its texel work alone.
+/// Most slices into which a frame is cut because of its texel work or its vertices alone.
 const MAX_WORK_SLICES: usize = 16;
 /// Hard cap on vertices produced by flattening one path.
 pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 500_000;
 /// Hard cap on triangles produced by flattening one path.
 pub const MAX_FLATTEN_TRIANGLES_PER_PATH: usize = 166_666;
-/// Hard cap on flattened vertices across one frame, or one slice of it.
+/// Hard cap on flattened vertices across one frame, or one slice of it; one that exceeds it is cut into at most [`MAX_WORK_SLICES`] slices.
 pub const MAX_FLATTEN_VERTICES_PER_FRAME: usize = 8_000_000;
+/// Name of [`MAX_FLATTEN_VERTICES_PER_FRAME`] in errors.
+const FLATTEN_LIMIT: &str = "MAX_FLATTEN_VERTICES_PER_FRAME";
 /// Default VRAM budget for native targets (4 GiB); an adapter with less free memory gets smaller slices when it refuses an allocation.
 pub const NATIVE_VRAM_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Most memory that the plan of a 2x frame gives to one slice (3.5 GiB), counting its frames and all that effects draw beside them; the rest of the native budget is for images and uploads.

@@ -148,6 +148,12 @@ impl<'d> SlicePlanner<'d> {
                 ..failed.clone()
             }));
         }
+        self.finer(failed)
+    }
+
+    /// Twice as many slices as `failed` has, each with caps of its own; `None` as for [`Self::lighter`].
+    pub(super) fn finer(&mut self, failed: &SlicePlan) -> DesignResult<Option<SlicePlan>> {
+        let count = failed.slices.len();
         let wanted = (2 * count).min(MAX_WORK_SLICES);
         if wanted <= count {
             return Ok(None);

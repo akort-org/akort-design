@@ -9,14 +9,14 @@ use super::super::pipelines::{
 };
 use super::super::replay::path_data;
 use super::super::replay_draw::{DrawState, boolean_samples};
-use super::super::replay_state::{GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::LATTICE_WGSL;
 use super::Shadow;
 use super::passes::{Region, bind_group, covers_cost, frame_region, upload_uniform, view_of};
 use crate::error::DesignResult;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::CanvasScale;
-use crate::raster::exact::lattice::LatticeTables;
+use crate::raster::exact::lattice::{LatticeShadow, LatticeTables, TILE_TEXELS};
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 use crate::raster::push_diagnostic_dedup_into;
 use crate::raster::raster_shadow::{Caster, RasterShadow, left_out_spread, raster_shadow};
@@ -25,6 +25,8 @@ use crate::raster::transform2d_to_skia;
 const UNIFORM_BYTES: usize = 112;
 const STEP_BYTES: usize = 12;
 const CELL_BYTES: usize = 4;
+/// Most bytes of cells for one cover; its tables, the packed copy of them and that of wgpu are in host memory at the same time.
+const MAX_COVER_CELL_BYTES: usize = 32 * 1024 * 1024;
 /// Per sample: two steps, the noise, the backdrop, the own shape and four cells for each of at most four planes.
 const SAMPLE_LOADS: u64 = 21;
 
@@ -152,11 +154,41 @@ fn cover(
     found: &RasterShadow,
     region: Region,
     shadow: &Shadow,
-    (own, shown): (Option<(wgpu::TextureView, [i32; 2])>, OwnSamples),
+    own: (Option<(wgpu::TextureView, [i32; 2])>, OwnSamples),
 ) -> DesignResult<()> {
     let Some(visible) = session.visible_area(region.min, region.max)? else {
         return Ok(());
     };
+    let binding = session.ctx.limits.max_storage_buffer_binding_size;
+    let most = MAX_COVER_CELL_BYTES.min(usize::try_from(binding).unwrap_or(usize::MAX));
+    let [width, height] = visible.size();
+    if found.lattice.cell_bytes(width, height) <= most {
+        return cover_part(session, found, visible, shadow, &own);
+    }
+    // No tile reads the cells of another, so every texel gets the same as from one cover.
+    let origin = session.current_frame()?.origin;
+    for part in visible.blocks(origin, block_texels(&found.lattice, most)) {
+        cover_part(session, found, part, shadow, &own)?;
+    }
+    Ok(())
+}
+
+/// Side of the largest block of whole tiles whose cells take at most so many bytes, or of one tile.
+fn block_texels(lattice: &LatticeShadow, most: usize) -> i32 {
+    let sides = (2..).map(|tiles| tiles * TILE_TEXELS as u32);
+    let fitting = sides.take_while(|side| lattice.cell_bytes(*side, *side) <= most);
+    fitting.last().unwrap_or(TILE_TEXELS as u32) as i32
+}
+
+/// [`cover`] of a `visible` area whose cells fit into one binding.
+fn cover_part(
+    session: &mut GpuReplaySession<'_>,
+    found: &RasterShadow,
+    visible: FrameArea,
+    shadow: &Shadow,
+    (own, shown): &(Option<(wgpu::TextureView, [i32; 2])>, OwnSamples),
+) -> DesignResult<()> {
+    let shown = *shown;
     session.charge(covers_cost(1, SAMPLE_LOADS, visible.size()))?;
     let origin = session.current_frame()?.origin;
     let [width, height] = visible.size();

@@ -82,7 +82,14 @@ fn the_corner_is_a_grid_point_and_the_paint_offset_stays_untouched_there() {
         NodeBox::new(upright, SIZE).paint_space(PAINT).rows,
         snapped.rows
     );
-    assert_eq!(NodeBox::snapped(rotated, SIZE), NodeBox::new(rotated, SIZE));
+    let turned = NodeBox::snapped(rotated, SIZE);
+    assert_eq!(turned, NodeBox::on_pixels(rotated, SIZE, 1));
+    let corners = [turned.across, turned.down].map(|side| turned.corner + side);
+    for corner in corners.into_iter().chain([turned.corner]) {
+        for v in [corner.x, corner.y] {
+            assert_eq!((v * STEPS_PER_TEXEL).fract(), 0.0, "{v}");
+        }
+    }
 }
 
 #[test]
@@ -106,7 +113,7 @@ fn upright_units_describe_the_box_that_paints_are_measured_from() {
     assert_eq!(NodeBox::new(upright, SIZE).upright_units(), None);
 }
 
-/// What gradients got before images had a rule of their own: the f32 bits of their rows.
+/// The f32 bits of the rows of gradients.
 const ROW_BITS: [[[u32; 3]; 2]; 3] = [
     [
         [985_674_908, 990_478_986, 3_184_315_597],
@@ -117,8 +124,8 @@ const ROW_BITS: [[[u32; 3]; 2]; 3] = [
         [1_001_325_375, 985_418_380, 1_047_233_823],
     ],
     [
-        [3_111_212_869, 992_417_275, 3_184_315_844],
-        [3_142_998_255, 992_625_882, 1_047_233_474],
+        [3_111_213_207, 992_417_308, 3_184_315_597],
+        [3_142_998_167, 992_625_774, 1_047_233_823],
     ],
 ];
 

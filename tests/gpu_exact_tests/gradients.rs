@@ -341,6 +341,61 @@ fn angular_gradients_equal_the_reference() {
     }
 }
 
+/// Pixels of Figma's export of the oracle's cells linear-rot and radial-rot, whose nodes are turned by 30 degrees.
+///
+/// Their places are those that f32 leaves of the sum with the frame's place on the page.
+#[test]
+fn a_turned_node_measures_its_gradient_from_snapped_corners() {
+    let Some(mut gpu) = Gpu::open("a_turned_node_measures_its_gradient") else {
+        return;
+    };
+    let linear = Ramp {
+        stops: &[(0.0, [32, 64, 96, 255]), (1.0, [224, 160, 64, 255])],
+        node: [0.866_025_4, -0.5, 687.823_24, 0.5, 0.866_025_4, 154.019_04],
+        size: [72.0, 60.0],
+        paint: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        ..PLAIN
+    };
+    let radial = Ramp {
+        shape: GradientShape::Radial,
+        node: [0.866_025_4, -0.5, 815.823_24, 0.5, 0.866_025_4, 410.019_04],
+        ..linear
+    };
+    for (what, ramp, pixels) in [
+        (
+            "linear-rot",
+            linear,
+            [
+                ([701, 162], [75, 86, 89]),
+                ([724, 176], [148, 122, 77]),
+                ([700, 192], [113, 104, 82]),
+                ([745, 195], [221, 158, 64]),
+            ],
+        ),
+        (
+            "radial-rot",
+            radial,
+            [
+                ([812, 429], [204, 149, 67]),
+                ([825, 439], [123, 109, 81]),
+                ([855, 443], [189, 142, 70]),
+                ([856, 457], [168, 132, 73]),
+            ],
+        ),
+    ] {
+        let view = View {
+            size: [860, 470],
+            ..view(Canvas::Double, MODES[0])
+        };
+        let actual = gpu.premultiplied(&list(|b| ramp.record(b)), view);
+        assert_exact(what, view, &actual, &expected(&[ramp], view, GROUND));
+        for ([x, y], [r, g, b]) in pixels {
+            let at = y * view.size[0] as usize + x;
+            assert_eq!(actual[at], [r, g, b, 255], "{what} at {x}, {y}");
+        }
+    }
+}
+
 #[test]
 fn opaque_gradients_on_nothing_have_no_translucent_pixel() {
     let Some(mut gpu) = Gpu::open("opaque_gradients_on_nothing_have_no_translucent_pixel") else {

@@ -72,13 +72,16 @@ impl NodeBox {
         }
     }
 
-    /// The box with its corners where a card draws them; a rotated node stays exact, which is not measured.
+    /// The box with its corners where a card draws them.
+    ///
+    /// The fourth corner of a turned node may lie a step beside the parallelogram of the others, and Figma leaves it out:
+    /// vesuvite 4:219 is right with these three alone, on both sides of the diagonal.
     pub fn snapped(node_to_canvas: Affine, node_size: [f32; 2]) -> Self {
-        let exact = Self::new(node_to_canvas, node_size);
         let [_, skew_y, skew_x, _, x, y] = node_to_canvas.as_coeffs();
         if skew_x.abs() + skew_y.abs() >= UNROTATED_BELOW {
-            return exact;
+            return Self::on_pixels(node_to_canvas, node_size, 1);
         }
+        let exact = Self::new(node_to_canvas, node_size);
         Self {
             corner: Point::new(snap(x), snap(y)),
             across: Vec2::new(snapped_side(x, exact.across.x), 0.0),

@@ -95,17 +95,27 @@ fn positions_follow_the_corners_snapped_to_a_256th_of_a_texel() {
 }
 
 #[test]
-fn rotated_nodes_use_the_exact_inverse_without_snapping() {
+fn rotated_nodes_lie_between_three_snapped_corners() {
     // A 3-4-5 rotation at scale 2.
     let node = affine([1.6, -1.2, 201.37, 1.2, 1.6, 20.61]);
-    assert_follows(node, SIZE, |[x, y]| {
-        let (x, y) = (x - f64::from(node.m02), y - f64::from(node.m12));
-        let [cos, sin] = [f64::from(node.m00), f64::from(node.m10)];
-        let scale = cos * cos + sin * sin;
+    let snap = |value: f64| (value * 256.0).round_ties_even() / 256.0;
+    let corner = |across: f32, down: f32| {
+        let at = |x: f32, y: f32, start: f32| {
+            f64::from(x) * f64::from(across) + f64::from(y) * f64::from(down) + f64::from(start)
+        };
         [
-            (cos * x + sin * y) / scale / f64::from(SIZE[0]),
-            (cos * y - sin * x) / scale / f64::from(SIZE[1]),
+            snap(at(node.m00, node.m01, node.m02)),
+            snap(at(node.m10, node.m11, node.m12)),
         ]
+    };
+    let [start, right, below] = [corner(0.0, 0.0), corner(SIZE[0], 0.0), corner(0.0, SIZE[1])];
+    let from_start = |[x, y]: [f64; 2]| [x - start[0], y - start[1]];
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let (across, down) = (from_start(right), from_start(below));
+    assert_follows(node, SIZE, |point| {
+        let point = from_start(point);
+        let area = cross(across, down);
+        [cross(point, down) / area, cross(across, point) / area]
     });
 }
 

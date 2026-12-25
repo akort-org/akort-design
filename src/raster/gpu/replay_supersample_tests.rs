@@ -20,9 +20,6 @@ use crate::raster::display_list::{
 };
 use crate::raster::supersample::downsample_2x_band_into_canvas;
 
-/// The first scale above the supersampled range.
-const PLAIN_SCALE: f32 = f32::from_bits(2.0_f32.to_bits() + 1);
-
 fn target(ts: [f32; 3], eff_scale: f32, target_size: [u32; 2]) -> GpuReplayTarget {
     let [scale, x, y] = ts;
     let mut viewport_ts = Transform2D::identity();
@@ -92,13 +89,13 @@ fn whole(output: [u32; 2]) -> SupersamplePlan {
 }
 
 #[test]
-fn only_scales_in_the_cpu_range_are_supersampled() {
+fn every_positive_scale_is_supersampled() {
     let plan = |scale| first_plan(scale, [64, 32], 8192, u64::MAX);
-    for scale in [f32::MIN_POSITIVE, 0.5, 1.0, 2.0] {
+    for scale in [f32::MIN_POSITIVE, 0.5, 1.0, 2.0, 2.5, 3.0, 4.0, 64.0] {
         assert_eq!(plan(scale), whole([64, 32]), "{scale}");
     }
     let infinite = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
-    for scale in [0.0, -0.0, -1.0, PLAIN_SCALE].into_iter().chain(infinite) {
+    for scale in [0.0, -0.0, -1.0].into_iter().chain(infinite) {
         assert_eq!(plan(scale), SupersamplePlan::Inactive, "{scale}");
     }
 }
@@ -388,8 +385,9 @@ fn a_target_wider_than_half_the_device_limit_stays_at_2x_in_slices() {
             sliced == render(&mut large, &dl, view, &mut Vec::new()),
             "{size:?}"
         );
-        let plain = target([1.0, 0.0, 0.0], PLAIN_SCALE, size);
-        assert!(sliced != render(&mut large, &dl, plain, &mut Vec::new()));
+        large.ctx.single_texel = true;
+        assert!(sliced != render(&mut large, &dl, view, &mut Vec::new()));
+        large.ctx.single_texel = false;
         assert_eq!(small.budget.current_bytes(), 0);
     }
 
@@ -462,7 +460,7 @@ fn a_frame_or_image_over_the_limit_of_a_small_device_is_an_error() {
         opacity: 1.0,
     };
     for (cmd, size) in [(fill(PathId(0)), [65, 5]), (image, [16, 16])] {
-        let view = target([1.0, 0.0, 0.0], PLAIN_SCALE, size);
+        let view = target([1.0, 0.0, 0.0], 3.0, size);
         let (dl, mut found) = (list_of(vec![cmd]), Vec::new());
         let rendered = render_display_list_to_texture(rig.resources(), &dl, view, &mut found);
         let Err(DesignError::LimitExceeded { limit, actual, max }) = rendered else {
@@ -593,8 +591,8 @@ fn blends_over_the_whole_frame_that_exceed_the_work_cap_stay_at_2x_in_slices() {
     assert_eq!(found[0].code, "GpuSliceRetry");
     assert!(found[0].message.contains("MAX_GPU_TEXEL_OPS"), "{found:?}");
     // They end on whole pixels, so that both scales give the same.
-    let plain = target([1.0, 0.0, 0.0], PLAIN_SCALE, SCREEN);
-    assert!(pixels == render(&mut rig, &dl, plain, &mut Vec::new()));
+    rig.ctx.single_texel = true;
+    assert!(pixels == render(&mut rig, &dl, view, &mut Vec::new()));
 }
 
 #[test]
@@ -654,7 +652,9 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
     });
     let mut found = Vec::new();
     let double = target([2.0, 0.0, 0.0], 4.0, [2000, 1400]);
+    rig.ctx.single_texel = true;
     let failed = render_display_list_to_texture(rig.resources(), &dl, double, &mut found);
+    rig.ctx.single_texel = false;
     let Err(DesignError::LimitExceeded { limit, .. }) = failed else {
         panic!("the double size did not hit a limit: {found:?}");
     };

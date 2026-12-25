@@ -620,8 +620,8 @@ async fn replay_frame(
         .ok_or_else(|| internal("a frame without slices"))
 }
 
-/// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the
-/// CPU would be, and adds the recorded and the replay diagnostics without duplicates.
+/// Renders into a premultiplied `Rgba8Unorm` texture of the target size, drawn with two
+/// texels along each side of an output pixel at every scale, and adds the recorded and the replay diagnostics without duplicates.
 ///
 /// A 2x frame that needs too much memory is drawn in slices. One that still runs out of it is retried
 /// in smaller slices, and one over the texel cap in slices with a cap of their own and then with pyramid blurs; only then does 1x replace them.
@@ -643,7 +643,12 @@ pub async fn render_display_list_to_texture_async(
     let mut planner =
         SlicePlanner::new(dl, &target, resources.budget, longest, cap).forced(ctx.forced_slices);
     let single = SlicePlan::whole(target.target_size);
-    let (mut attempt, mut plan) = match planner.first()? {
+    let first = if ctx.single_texel {
+        SupersamplePlan::Inactive
+    } else {
+        planner.first()?
+    };
+    let (mut attempt, mut plan) = match first {
         SupersamplePlan::Inactive => (ReplayAttempt::Single, single.clone()),
         SupersamplePlan::Active(plan) => (ReplayAttempt::DoubleExact, plan),
         SupersamplePlan::Refused { limit, actual, max } => {

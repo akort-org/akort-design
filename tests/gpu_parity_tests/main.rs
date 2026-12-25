@@ -17,6 +17,8 @@ mod large_edges;
 #[cfg(feature = "gpu")]
 mod primitives;
 #[cfg(feature = "gpu")]
+mod scales;
+#[cfg(feature = "gpu")]
 mod supersample_retry;
 #[cfg(feature = "gpu")]
 mod tight_work;

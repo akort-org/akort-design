@@ -21,7 +21,7 @@ const MIN_POOL_BYTES: u64 = 1024 * 1024 * 1024;
 /// Whether to render at twice the target size and average the result down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SupersamplePlan {
-    /// The scale gets no supersampling on the CPU either, so 1x is not a degradation.
+    /// The scale is no positive number, so there is nothing to draw.
     Inactive,
     Active(SlicePlan),
     Refused {
@@ -78,7 +78,7 @@ impl<'d> SlicePlanner<'d> {
     pub(super) fn first(&mut self) -> DesignResult<SupersamplePlan> {
         // Twice the scale of the target.
         let scale = self.canvas.eff_scale;
-        if !scale.is_finite() || scale <= 0.0 || scale > 4.0 {
+        if !scale.is_finite() || scale <= 0.0 {
             return Ok(SupersamplePlan::Inactive);
         }
         let size = self.canvas.size;

@@ -583,13 +583,13 @@ mod native_tests {
         builder.push_cmd(fill(PathId(1))).unwrap();
         let dl = builder.finish();
 
-        // Above scale 2 there is no 2x attempt, whose own retry would already wait.
-        let target = GpuReplayTarget {
-            eff_scale: 3.0,
-            ..TARGET
-        };
         let (slot, budget) = (RuntimeSlot::default(), RequestMemoryBudget::new(8 * MIB));
-        let failed = render_in_slot(&slot, &dl, target, &assets, &budget, &mut Vec::new());
+        prewarm_slot(&slot);
+        if let Some(runtime) = slot.lock().unwrap().as_mut() {
+            // The retry of a 2x attempt would already wait.
+            runtime.ctx.single_texel = true;
+        }
+        let failed = render_in_slot(&slot, &dl, TARGET, &assets, &budget, &mut Vec::new());
         let limited = matches!(failed, Err(DesignError::LimitExceeded { limit, .. }) if limit.contains("FLATTEN"));
         assert!(limited, "{failed:?}");
         assert!(device(&slot).is_some());

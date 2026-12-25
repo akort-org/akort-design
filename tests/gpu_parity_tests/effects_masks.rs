@@ -475,7 +475,7 @@ fn nested_clips_over_the_cap_fail_and_leave_the_runtime_usable() {
         ("skinny triangle", skinny_triangle()),
         ("ellipse", PathBuilder::from_oval(page).unwrap()),
     ] {
-        // Above scale 2 there is no supersampled attempt, whose failure would only step down to 1x.
+        // Too many even for the one texel per pixel that the last attempt has.
         let rendered = render_list(&nested(path, NESTED_CLIPS), CANVAS, 4.0);
         let Err(DesignError::LimitExceeded { limit, actual, max }) = rendered else {
             panic!("{name}: {NESTED_CLIPS} clips did not hit a limit");
@@ -800,8 +800,8 @@ fn blurs_up_to_sigma_24_are_exact() {
     if !require_gpu_or_skip("blurs_up_to_sigma_24_are_exact") {
         return;
     }
-    // At scale 4 nothing is supersampled, so sigma is twice the radius: 16 and 24.
-    for radius in [8.0, 12.0] {
+    // At scale 4 a unit has 8 texels, so sigma is four times the radius: 16 and 24.
+    for radius in [4.0, 6.0] {
         for (name, blur) in [
             ("layer blur", effect(EffectKind::LayerBlur { radius })),
             (
@@ -821,12 +821,13 @@ fn blurs_up_to_sigma_24_are_exact() {
 
 #[test]
 fn a_blur_over_the_cap_is_approximated_and_reported() {
-    const SIZE: [u32; 2] = [4096, 2048];
+    const SIZE: [u32; 2] = [2048, 1024];
+    /// Texels of the 2x canvas for each unit of an effect.
     const EFF_SCALE: f32 = 4.0;
     if !require_gpu_or_skip("a_blur_over_the_cap_is_approximated_and_reported") {
         return;
     }
-    let pixels = u64::from(SIZE[0]) * u64::from(SIZE[1]);
+    let pixels = 4 * u64::from(SIZE[0]) * u64::from(SIZE[1]);
     let two_passes = |pixels: u64, reach: u64| 2 * pixels * (2 * reach + 1);
     for (radius, approximated) in [(12.0_f32, false), (48.0, true)] {
         let sigma = radius * EFF_SCALE * 0.5;
@@ -863,21 +864,21 @@ fn a_blur_over_the_cap_is_approximated_and_reported() {
                 is_layered: false,
             },
         ];
-        let dl = list(&[rect_path(&[[512.0, 256.0, 3500.0, 1750.0]])], commands);
-        let (image, found) = render_list(&dl, SIZE, EFF_SCALE).unwrap();
+        let dl = list(&[rect_path(&[[256.0, 128.0, 1750.0, 875.0]])], commands);
+        let (image, found) = render_list(&dl, SIZE, EFF_SCALE / 2.0).unwrap();
         let reported = found.iter().any(|d| d.code == "GpuBlurApproximation");
         assert_eq!(reported, approximated, "sigma {sigma}: {found:?}");
 
         // The shape is over 5.3 sigma wide on each side of its centre, and an edge blurs to one half.
         let alpha = |x, y| pixel_at(&image, x, y)[3];
-        let (centre, edge, corner) = (alpha(2048, 1024), alpha(512, 1024), alpha(0, 0));
+        let (centre, edge, corner) = (alpha(1024, 512), alpha(256, 512), alpha(0, 0));
         assert!(centre >= 245, "sigma {sigma}: centre {centre}");
         assert!(edge.abs_diff(127) <= 8, "sigma {sigma}: edge {edge}");
         assert!(corner <= 2, "sigma {sigma}: corner {corner}");
     }
 }
 
-/// Layer byte and its result at sigma 1 and opacity 0.5; fused multiply-adds would turn the last four into 5, 8, 10 and 14.
+/// Layer byte and its result at a sigma of one texel, which is a radius of 0.25 at scale 4, and opacity 0.5; fused multiply-adds would turn the last four into 5, 8, 10 and 14.
 const DELTA_VECTORS: [(u8, u8); 6] = [(129, 65), (1, 0), (11, 6), (15, 7), (21, 11), (27, 13)];
 
 #[test]
@@ -890,7 +891,7 @@ fn delta_blur_of_a_list_is_bit_exact() {
         let paint = fill(0, unit([255, 255, 255, delta]));
         let layer = PaintCmd::PushPassThroughLayer {
             opacity: 0.5,
-            layer_blur_radius: Some(0.5),
+            layer_blur_radius: Some(0.25),
             max_bg_blur_radius: 0.0,
             roi_scene_bounds: None,
         };
@@ -916,7 +917,7 @@ fn delta_blur_of_a_node_is_bit_exact_on_both_backends() {
         blurred.kind = NodeKind::Ellipse;
         blurred.height -= 1.0;
         (blurred.blend_mode, blurred.opacity) = (BlendMode::PassThrough, 0.5);
-        blurred.effects = vec![effect(EffectKind::LayerBlur { radius: 0.5 })];
+        blurred.effects = vec![effect(EffectKind::LayerBlur { radius: 0.25 })];
         for (veil, expected) in [(plain, delta), (blurred, expected)] {
             let mut scene = Scene::board(40.0, 40.0, vec![veil]);
             (scene.scale, scene.background) = (4.0, None);

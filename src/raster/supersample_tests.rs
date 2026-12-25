@@ -199,10 +199,15 @@ fn f194_edge_limit_fallback_when_doubled_width_exceeds_max_render_edge() {
         SupersamplePlan::Active(Bands { .. })
     ));
 
-    assert_eq!(
-        plan_banded_supersample(&doc, &resolved, None, &budget, over_w, 128, 2.5),
-        SupersamplePlan::Inactive
-    );
+    for scale in [2.5, 3.0, 4.0] {
+        let plan =
+            |width| plan_banded_supersample(&doc, &resolved, None, &budget, width, 128, scale);
+        assert!(matches!(plan(exact_w), SupersamplePlan::Active(_)));
+        assert!(matches!(
+            plan(over_w),
+            SupersamplePlan::EdgeLimitFallback { .. }
+        ));
+    }
 }
 
 #[test]

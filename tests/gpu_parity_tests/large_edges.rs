@@ -8,10 +8,14 @@ use akort_design::raster::gpu::device::GpuContext;
 use akort_design::raster::{RenderBackend, encode_rgba_png_deterministic};
 use sha2::{Digest, Sha256};
 
-use crate::{Scene, assert_parity, effect, filled, node, pixel_at, require_gpu_or_skip};
+use crate::{
+    Scene, assert_parity, effect, filled, has_diag, node, pixel_at, pixel_diff, require_gpu_or_skip,
+};
 
 const OLD_EDGE: u32 = 8192;
 const THICKNESS: f32 = 24.0;
+/// Texels along each side of an output pixel.
+const TEXELS: f32 = 2.0;
 
 /// Also false on hardware whose own limit is below the largest frame, where such frames are errors.
 fn large_textures_or_skip(test: &str) -> bool {
@@ -110,9 +114,8 @@ fn frames_up_to_the_render_edge_match_the_cpu() {
     if !large_textures_or_skip("frames_up_to_the_render_edge_match_the_cpu") {
         return;
     }
-    // Up to scale 2 the replayed frame is twice as long as the finished one.
-    for (scale, samples) in [(1.0_f32, 2.0_f32), (4.0, 1.0)] {
-        let device_px = scale * samples;
+    for scale in [1.0_f32, 4.0] {
+        let device_px = scale * TEXELS;
         for edge in [OLD_EDGE + 200, MAX_RENDER_EDGE] {
             for tall in [false, true] {
                 let mut scene = strip(
@@ -124,7 +127,7 @@ fn frames_up_to_the_render_edge_match_the_cpu() {
                 let name = format!("{edge} px at scale {scale}, tall {tall}");
                 let (gpu, _) = assert_parity(&name, &scene);
                 let longest = gpu.image.width.max(gpu.image.height);
-                assert_eq!(longest, (edge as f32 / samples) as u32, "{name}");
+                assert_eq!(longest, (edge as f32 / TEXELS) as u32, "{name}");
             }
         }
     }
@@ -144,18 +147,18 @@ fn the_gpu_draws_the_same_shapes_above_the_old_edge_as_near_the_origin() {
 }
 
 fn assert_same_shapes_above_the_old_edge(backend: RenderBackend) {
-    for (scale, samples) in [(1.0_f32, 2.0_f32), (4.0, 1.0)] {
+    for scale in [1.0_f32, 4.0] {
         for tall in [false, true] {
             let rows = |length: f32, seam: f32| {
                 let mut scene = strip(length, seam, tall);
                 scene.scale = scale;
                 (scene.render(backend).image, seam * scale)
             };
-            let seam = OLD_EDGE as f32 / (scale * samples);
+            let seam = OLD_EDGE as f32 / (scale * TEXELS);
             // One noise tile from the origin, so that the dither of the shapes is the same at both places.
-            let tile = NOISE_TILE_SIZE as f32 / (scale * samples);
+            let tile = NOISE_TILE_SIZE as f32 / (scale * TEXELS);
             let (near, near_at) = rows(tile + 100.0, tile);
-            let (far, far_at) = rows(MAX_RENDER_EDGE as f32 / (scale * samples), seam);
+            let (far, far_at) = rows(MAX_RENDER_EDGE as f32 / (scale * TEXELS), seam);
             // Below the gradient band, which depends on the length, and up to its antialiased seam.
             let across = (8.0 * scale) as u32..(THICKNESS * scale) as u32;
             let around = (24.0 * scale) as i32;
@@ -229,7 +232,16 @@ fn image_fills_up_to_the_image_edge_match_the_cpu() {
             });
             let scene = image_board(&image, size.map(|side| side as f32 / 4.0), 4.0);
             let name = format!("{edge} px image, tall {tall}");
-            let (gpu, _) = assert_parity(&name, &scene);
+            let gpu = scene.render(RenderBackend::Gpu);
+            // The CPU has no canvas of twice the width, which whole texels do not need.
+            let cpu = scene.try_render(RenderBackend::Cpu).unwrap();
+            assert_eq!(
+                has_diag(&cpu, "SupersampleEdgeLimitFallback"),
+                !tall,
+                "{name}"
+            );
+            let diff = pixel_diff(&gpu.image, &cpu.image);
+            assert_eq!(diff.changed_px, 0, "{name}: {diff}");
             let [x, y] = size.map(|side| side - 1);
             assert_eq!(pixel_at(&gpu.image, x, y), pixel_at(&image, x, y), "{name}");
         }

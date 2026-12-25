@@ -161,9 +161,9 @@ impl AssetLookup for Assets {
 /// Texels per output pixel along one axis of the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Canvas {
-    /// Every export up to @2x.
+    /// Every export that fits.
     Double,
-    /// Scales above 2.
+    /// What replaces it where it is too large.
     Single,
 }
 
@@ -265,6 +265,7 @@ impl Gpu {
         view: View,
     ) -> (Vec<[u8; 4]>, Vec<CapabilityDiagnostic>) {
         let mut found: Vec<CapabilityDiagnostic> = Vec::new();
+        self.ctx.single_texel = view.canvas == Canvas::Single;
         let output =
             render_display_list_to_texture(self.resources(), dl, view.target(), &mut found)
                 .unwrap();
@@ -281,6 +282,7 @@ impl Gpu {
     /// Pixels as written to the PNG; any diagnostic is a failure.
     pub fn straight(&mut self, dl: &DisplayList, view: View) -> Vec<[u8; 4]> {
         let mut found: Vec<CapabilityDiagnostic> = Vec::new();
+        self.ctx.single_texel = view.canvas == Canvas::Single;
         let (pixels, _reservation) =
             render_display_list_to_rgba_blocking(self.resources(), dl, view.target(), &mut found)
                 .unwrap();

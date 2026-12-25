@@ -162,8 +162,15 @@ fn render(rig: &mut Rig, dl: &DisplayList, target: GpuReplayTarget) -> Vec<u8> {
     pixels
 }
 
-/// Above an effective scale of 2 nothing is supersampled.
+/// Of the frames with one texel per output pixel, whose texels are the pixels that come out.
 const PLAIN_SCALE: f32 = 3.0;
+
+/// Draws such frames.
+fn plain_rig(test: &str) -> Option<Rig> {
+    let mut rig = Rig::new(test)?;
+    rig.ctx.single_texel = true;
+    Some(rig)
+}
 
 mod pass {
     use super::*;
@@ -544,7 +551,7 @@ fn small_layers(count: u16, opacity: f32, blend_mode: BlendMode, ink: ColorRgba)
 #[test]
 fn many_small_isolated_layers_fit_the_work_cap_and_match_the_cpu() {
     const SIZE: [u32; 2] = [1440, 900];
-    let Some(mut rig) = Rig::new("many_small_isolated_layers_fit_the_work_cap") else {
+    let Some(mut rig) = plain_rig("many_small_isolated_layers_fit_the_work_cap") else {
         return;
     };
     rig.budget = RequestMemoryBudget::new(64 * MIB);
@@ -743,7 +750,7 @@ fn effect_scenes(hint: Hint) -> Vec<(&'static str, Option<f32>, Vec<PaintCmd>)> 
 #[test]
 fn derived_bounds_change_no_pixel_of_a_full_canvas_layer() {
     const SIZE: [u32; 2] = [240, 180];
-    let Some(mut rig) = Rig::new("derived_bounds_change_no_pixel") else {
+    let Some(mut rig) = plain_rig("derived_bounds_change_no_pixel") else {
         return;
     };
     let wrapped = |hint: Hint| {
@@ -812,7 +819,7 @@ fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
     const SIZE: [u32; 2] = [240, 180];
     /// Half-open pixels that the clip leaves.
     const SHOWN: [usize; 4] = [96, 66, 141, 105];
-    let Some(mut rig) = Rig::new("layers_cropped_to_a_clip") else {
+    let Some(mut rig) = plain_rig("layers_cropped_to_a_clip") else {
         return;
     };
     let target = GpuReplayTarget {
@@ -908,7 +915,7 @@ fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
 
 #[test]
 fn off_canvas_and_empty_layers_are_skipped_without_a_trace() {
-    let Some(mut rig) = Rig::new("off_canvas_and_empty_layers_are_skipped") else {
+    let Some(mut rig) = plain_rig("off_canvas_and_empty_layers_are_skipped") else {
         return;
     };
     let target = GpuReplayTarget {
@@ -935,7 +942,7 @@ fn off_canvas_and_empty_layers_are_skipped_without_a_trace() {
 
 #[test]
 fn an_off_canvas_layer_still_reports_its_missing_image() {
-    let Some(mut rig) = Rig::new("an_off_canvas_layer_still_reports_its_missing_image") else {
+    let Some(mut rig) = plain_rig("an_off_canvas_layer_still_reports_its_missing_image") else {
         return;
     };
     let mut image = fill(PathId(0));

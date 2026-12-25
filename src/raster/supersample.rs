@@ -23,6 +23,7 @@ const SS_MIN_BAND_H: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SupersamplePlan {
+    /// The size or scale is no positive number.
     Inactive,
     EdgeLimitFallback {
         ss_w: u32,
@@ -56,9 +57,6 @@ pub(super) fn plan_banded_supersample(
     px_h: u32,
     scale: f32,
 ) -> SupersamplePlan {
-    if scale > 2.0 {
-        return SupersamplePlan::Inactive;
-    }
     let pad = compute_supersample_halo_pad(doc, resolved, roots, scale);
     plan_bands(budget, [px_w, px_h], scale, 2, pad)
 }

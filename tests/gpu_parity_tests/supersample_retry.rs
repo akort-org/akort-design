@@ -148,7 +148,7 @@ fn a_frame_without_a_smaller_attempt_fails_at_the_cap() {
     if !require_gpu_or_skip("a_frame_without_a_smaller_attempt_fails_at_the_cap") {
         return;
     }
-    // Above scale 2 nothing is supersampled, and these radii give sigma 24, which is never approximated.
+    // Even the last attempt exceeds the cap: with one texel per pixel these radii give sigma 24, which is never approximated.
     let scale = 4.0;
     let stacks = 40;
     let radii = vec![SMALL * 2.0 / scale; stacks];

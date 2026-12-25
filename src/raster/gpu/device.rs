@@ -248,6 +248,8 @@ pub struct GpuContext {
     pub forced_slices: Option<ForcedSlices>,
     /// TEST HOOK, not a setting: renews a backdrop before every read, also where it is not stale.
     pub always_copy_backdrops: bool,
+    /// TEST HOOK, not a setting: one texel per output pixel at once, as for a frame that is too large for two.
+    pub single_texel: bool,
     /// The last field, because fields drop in order and it stands for all of them.
     _instance_use: Arc<()>,
 }
@@ -337,6 +339,7 @@ impl GpuContext {
             noise,
             forced_slices: ForcedSlices::from_environment()?,
             always_copy_backdrops: false,
+            single_texel: false,
             _instance_use: in_use,
         })
     }

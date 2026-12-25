@@ -219,10 +219,24 @@ pub(crate) fn has_round_outline(node: &NodeRecord) -> bool {
 fn grown_outline(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
+    size: [f32; 2],
+    outset: f32,
+) -> DesignResult<Option<PathId>> {
+    if grows_whole(node) {
+        resized_outline(ctx, node, size, outset)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Like [`grown_outline`], and a part of an ellipse stays the same part of the larger one: its angles and the share of its hole.
+fn resized_outline(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
     [w, h]: [f32; 2],
     outset: f32,
 ) -> DesignResult<Option<PathId>> {
-    if !(grows_whole(node) && outset.is_finite() && outset.abs() <= MAX_SPREAD_OUTLINE) {
+    if !(takes_spread(node) && outset.is_finite() && outset.abs() <= MAX_SPREAD_OUTLINE) {
         return Ok(None);
     }
     let radius = |r: f32| if r > 1e-4 { (r + outset).max(0.0) } else { 0.0 };
@@ -236,6 +250,7 @@ fn grown_outline(
             bottom_left: radius(radii.bottom_left),
         },
         corner_smoothing: node.corner_smoothing,
+        ellipse_arc: node.ellipse_arc,
         ..NodeRecord::default()
     };
     let (w, h) = (w + 2.0 * outset, h + 2.0 * outset);
@@ -269,7 +284,7 @@ fn spread_source(
         return Ok(source);
     }
     // Shrunk to nothing: eroding the shape itself leaves nothing either.
-    Ok(match grown_outline(ctx, node, size, outset)? {
+    Ok(match resized_outline(ctx, node, size, outset)? {
         Some(spread_path) => EffectSource::SpreadPath {
             path,
             spread_path,

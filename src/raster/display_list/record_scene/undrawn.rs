@@ -85,8 +85,7 @@ fn differing_effects(node: &NodeRecord) -> impl Iterator<Item = (&'static str, S
                 );
                 Some(("InnerShadowApproximated", message))
             }
-            EffectKind::DropShadow { spread, .. } | EffectKind::InnerShadow { spread, .. }
-                if spread != 0.0 && is_part =>
+            EffectKind::InnerShadow { spread, .. } if spread != 0.0 && is_part =>
             {
                 let message = format!(
                     "the spread of effect {at} on a part of an ellipse is drawn otherwise than in Figma"

@@ -1,7 +1,8 @@
 use super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
 use super::*;
 use crate::ir::{
-    BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, NodeKind, ResolvedView, Stroke,
+    BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, EllipseArc, NodeKind, ResolvedView,
+    Stroke,
 };
 use crate::raster::display_list::DisplayList;
 
@@ -175,6 +176,33 @@ fn strokes_of_an_unfilled_frame_cast_its_shadow() {
     assert!(matches!(shadows(&list)[0].0, EffectSource::Boolean(_)));
     let codes: Vec<_> = list.diagnostics.iter().map(|d| d.code.as_str()).collect();
     assert!(codes.is_empty(), "both come from the lattice: {codes:?}");
+}
+
+#[test]
+fn spread_keeps_the_angles_and_the_share_of_the_hole_of_an_arc() {
+    let mut root = shadowed(NodeKind::Ellipse, &[], 4.0);
+    root.fills = vec![solid(1.0)];
+    root.ellipse_arc = Some(EllipseArc {
+        start_angle: 0.0,
+        end_angle: std::f32::consts::PI,
+        inner_radius: 0.5,
+    });
+    let list = record(vec![root]);
+    let [(drop, _), _] = shadows(&list);
+    let EffectSource::SpreadPath { spread_path, .. } = drop else {
+        panic!("expected an outline of its own, got {drop:?}");
+    };
+    let outline = list.path(spread_path).unwrap();
+    // The lower half of an ellipse of 48 by 38, whose cut stays in the middle.
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    assert!(
+        near(&outline.bounds, &[-4.0, 15.0, 44.0, 34.0]),
+        "{:?}",
+        outline.bounds
+    );
+    for end in [[8.0, 15.0], [32.0, 15.0]] {
+        assert!(outline.points.iter().any(|p| near(p, &end)), "{end:?}");
+    }
 }
 
 #[test]

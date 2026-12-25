@@ -85,7 +85,7 @@ fn assert_follows(node: Transform2D, size: [f32; 2], unit_point: impl Fn([f64; 2
 
 #[test]
 fn positions_follow_the_corners_snapped_to_a_256th_of_a_texel() {
-    let snap = |value: f64| (value * 256.0 + 0.5).floor() / 256.0;
+    let snap = |value: f64| (value * 256.0).round_ties_even() / 256.0;
     let end = |start: f32, side: f32| snap(f64::from(start) + 2.0 * f64::from(side));
     let (left, top) = (snap(NODE.m02.into()), snap(NODE.m12.into()));
     let (right, bottom) = (end(NODE.m02, SIZE[0]), end(NODE.m12, SIZE[1]));
@@ -117,7 +117,9 @@ fn corners_that_snap_together_give_the_same_space() {
     };
     let step = 1.0 / 256.0;
     assert_eq!(space(10.0), space(10.0 + 0.49 * step));
-    assert_eq!(space(10.0 + step), space(10.0 + 0.5 * step));
+    // Halves go to the even step.
+    assert_eq!(space(10.0), space(10.0 + 0.5 * step));
+    assert_eq!(space(10.0 + 2.0 * step), space(10.0 + 1.5 * step));
     assert_ne!(space(10.0), space(10.0 + step));
 }
 

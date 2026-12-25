@@ -134,8 +134,11 @@ impl NodeBox {
     }
 }
 
+/// To the grid of a card, halves to the even step like the points of an outline.
+///
+/// Behind a glass every corner of an image may be such a half: sds 227:20283, 319:33056 and 227:20344.
 fn snap(coordinate: f64) -> f64 {
-    (coordinate * STEPS_PER_TEXEL + 0.5).floor() / STEPS_PER_TEXEL
+    (coordinate * STEPS_PER_TEXEL).round_ties_even() / STEPS_PER_TEXEL
 }
 
 /// A side between snapped ends; one that would vanish, such as the height of a line, stays as it is.

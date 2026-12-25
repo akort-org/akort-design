@@ -131,3 +131,14 @@ fn gradient_rows_keep_their_bits() {
     });
     assert_eq!(bits, ROW_BITS);
 }
+
+#[test]
+fn halves_of_a_grid_step_go_to_the_even_one() {
+    let step = 1.0 / STEPS_PER_TEXEL;
+    let corner = |steps: f64| {
+        let node = Affine::translate((steps * step, 0.0));
+        let units = NodeBox::snapped(node, SIZE).upright_units();
+        units.unwrap()[0][0]
+    };
+    assert_eq!([10.5, 11.5, 12.4, -10.5].map(corner), [10, 12, 12, -10]);
+}

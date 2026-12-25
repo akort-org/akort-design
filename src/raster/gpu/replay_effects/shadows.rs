@@ -1,8 +1,7 @@
 use super::super::device::PooledTexture;
 use super::super::pack::{COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform};
-use super::super::replay::boolean_expr;
 use super::super::replay_draw::{
-    DrawState, HardShadow, MaskRegion, ShadowOutline, draw_hard_shadow,
+    DrawState, HardShadow, MaskRegion, ShadowOutline, draw_hard_boolean_shadow, draw_hard_shadow,
     rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
 };
 use super::super::replay_state::GpuReplaySession;
@@ -17,8 +16,8 @@ use super::passes::{
 use super::tent::draw_tent_shadow;
 use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
-use crate::ir::{BooleanOp, CapabilityDiagnostic, ColorRgba};
-use crate::raster::display_list::{BooleanExpr, DisplayList, EffectSource};
+use crate::ir::{CapabilityDiagnostic, ColorRgba};
+use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
@@ -28,7 +27,7 @@ const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1;
 const SHADOW_KEEP_INSIDE_SHAPE: u32 = 2;
 
-/// Blur sigma, spread and offset of a shadow in pixels; the coverage of a Boolean moves by whole pixels, as on the CPU.
+/// Blur sigma, spread and offset of a shadow in pixels; Booleans move by whole pixels, as on the CPU.
 fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, [f64; 2]) {
     // Not the frame's size, because a cropped layer may be smaller than the spread.
     let (scale, [width, height]) = (session.eff_scale, session.target_size);
@@ -41,30 +40,49 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
             .map(|v| scaled_effect_i64(v, scale, MAX_EFFECT_OFFSET_PX) as f64),
         EffectSource::Path { .. }
         | EffectSource::RoundRect { .. }
-        | EffectSource::SpreadPath { .. } => outline_offset(session, shadow),
+        | EffectSource::SpreadPath { .. } => exact_offset(session, shadow),
     };
     (sigma, spread, offset)
 }
 
-/// How many pixels the outlines of a shadow move.
-fn outline_offset(session: &GpuReplaySession<'_>, shadow: &Shadow) -> [f64; 2] {
-    let limit = MAX_EFFECT_OFFSET_PX as f64;
+fn exact_offset(session: &GpuReplaySession<'_>, shadow: &Shadow) -> [f64; 2] {
+    let (scale, limit) = (session.eff_scale, MAX_EFFECT_OFFSET_PX as f64);
     shadow.offset.map(|v| {
-        let pixels = f64::from(v) * f64::from(session.eff_scale);
-        if pixels.is_finite() {
-            pixels.clamp(-limit, limit)
+        if v.is_finite() && scale.is_finite() {
+            (f64::from(v) * f64::from(scale)).clamp(-limit, limit)
         } else {
             0.0
         }
     })
 }
 
-/// The most outlines whose common part casts a shadow under clips: the content of a frame, its clip and that of a frame around it.
-const MAX_SHARED_OUTLINES: usize = 3;
+/// Draws a shadow that is neither blurred nor spread by its coverage; false for any other.
+fn draw_unblurred_shadow(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    shadow: &Shadow,
+    (sigma, spread): (f32, i64),
+    kind: HardShadow,
+) -> DesignResult<bool> {
+    if sigma > MIN_SIGMA || spread != 0 {
+        return Ok(false);
+    }
+    let offset = exact_offset(session, shadow);
+    let ink = (shadow.color, shadow.blend_mode);
+    if let EffectSource::Boolean(id) = shadow.source {
+        draw_hard_boolean_shadow(session, dl, id, offset, kind, ink)?;
+        return Ok(true);
+    }
+    let Some(outlines) = hard_outlines(shadow.source) else {
+        return Ok(false);
+    };
+    draw_hard_shadow(session, dl, outlines, offset, kind, ink)?;
+    Ok(true)
+}
 
-/// The outlines that share exactly the shape of the source; `None` for other Booleans, which have no outline.
-fn shared_outlines(dl: &DisplayList, source: EffectSource) -> Option<Vec<ShadowOutline>> {
-    let id = match source {
+/// The casting and the own outline of a shadow; `None` for Booleans, which have none.
+fn hard_outlines(source: EffectSource) -> Option<[ShadowOutline; 2]> {
+    let outline = |source| match source {
         EffectSource::Path {
             path,
             fill_rule,
@@ -76,44 +94,11 @@ fn shared_outlines(dl: &DisplayList, source: EffectSource) -> Option<Vec<ShadowO
             fill_rule,
             transform,
             ..
-        } => return Some(vec![(path, fill_rule, transform)]),
-        EffectSource::SpreadPath { .. } => return None,
-        EffectSource::Boolean(id) => id,
+        } => Some((path, fill_rule, transform)),
+        EffectSource::SpreadPath { .. } | EffectSource::Boolean(_) => None,
     };
-    let mut left = vec![boolean_expr(dl, id).ok()?];
-    let mut outlines = Vec::new();
-    while let Some(expr) = left.pop() {
-        match expr {
-            BooleanExpr::Leaf {
-                path,
-                fill_rule,
-                transform,
-            } => outlines.push((*path, *fill_rule, *transform)),
-            BooleanExpr::Combine {
-                op: BooleanOp::Intersect,
-                children,
-            } => left.extend(children),
-            BooleanExpr::Combine { .. } => return None,
-        }
-        if outlines.len() > MAX_SHARED_OUTLINES {
-            return None;
-        }
-    }
-    Some(outlines)
-}
-
-/// The casting and the own outlines of a shadow that is neither blurred nor spread by its coverage.
-fn hard_outlines(
-    dl: &DisplayList,
-    source: EffectSource,
-    sigma: f32,
-    spread: i64,
-) -> Option<[Vec<ShadowOutline>; 2]> {
-    if sigma > MIN_SIGMA || spread != 0 {
-        return None;
-    }
     let (cast, own) = source.cast_and_own();
-    Some([shared_outlines(dl, cast)?, shared_outlines(dl, own)?])
+    Some([outline(cast)?, outline(own)?])
 }
 
 fn source_mask(
@@ -150,13 +135,11 @@ pub fn draw_drop_shadow(
     )? {
         return Ok(());
     }
-    if let Some([cast, own]) = hard_outlines(dl, shadow.source, sigma, spread) {
-        let kind = HardShadow::Drop {
-            shows_behind: show_behind_node,
-        };
-        let ink = (shadow.color, shadow.blend_mode);
-        let offset = outline_offset(session, &shadow);
-        return draw_hard_shadow(session, dl, [&cast, &own], offset, kind, ink);
+    let kind = HardShadow::Drop {
+        shows_behind: show_behind_node,
+    };
+    if draw_unblurred_shadow(session, dl, &shadow, (sigma, spread), kind)? {
+        return Ok(());
     }
     let shown = if show_behind_node {
         OwnSamples::All
@@ -225,11 +208,14 @@ pub fn draw_inner_shadow(
     if draw_tent_shadow(session, dl, &shadow, TentKind::Inner, kernel.2, false)? {
         return Ok(());
     }
-    if let Some([cast, own]) = hard_outlines(dl, shadow.source, kernel.0, kernel.1) {
-        let ink = (shadow.color, shadow.blend_mode);
-        let outlines = [&cast[..], &own[..]];
-        let offset = outline_offset(session, &shadow);
-        return draw_hard_shadow(session, dl, outlines, offset, HardShadow::Inner, ink);
+    if draw_unblurred_shadow(
+        session,
+        dl,
+        &shadow,
+        (kernel.0, kernel.1),
+        HardShadow::Inner,
+    )? {
+        return Ok(());
     }
     if draw_raster_shadow(session, draw, dl, &shadow, kernel.2, OwnSamples::Inside)? {
         return Ok(());

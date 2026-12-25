@@ -76,7 +76,7 @@ pub(super) fn boolean_coverage<'d>(
         // Dropped before evaluating, so that its texture can be reused.
         draw.boolean = None;
         let area = wanted.snapped_within(limit);
-        let mask = eval_boolean(session, dl, boolean_expr(dl, id)?, area)?.flatten();
+        let mask = moved_boolean(session, dl, id, area, [0.0; 2])?;
         let coverage = mask.map(|mask| Coverage { mask, area, bounds });
         draw.boolean = Some(CachedBoolean {
             key,
@@ -88,8 +88,19 @@ pub(super) fn boolean_coverage<'d>(
     Ok(cached.and_then(|cached| cached.coverage.as_ref()))
 }
 
+/// The samples in `area` that a Boolean covers when it is moved by `offset` pixels; `None` without any.
+pub(super) fn moved_boolean(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    id: BooleanId,
+    area: PixelRect,
+    offset: [f64; 2],
+) -> DesignResult<Option<PooledTexture>> {
+    Ok(eval_boolean(session, dl, boolean_expr(dl, id)?, (area, offset))?.flatten())
+}
+
 /// Pixels that `expr` can cover, or `None` when no operand has a path; also enforces the depth limit.
-fn boolean_bounds(
+pub(super) fn boolean_bounds(
     session: &GpuReplaySession<'_>,
     dl: &DisplayList,
     expr: &BooleanExpr,
@@ -127,12 +138,12 @@ fn boolean_bounds(
     Ok(total)
 }
 
-/// Folds left to right; outer `None` skips an operand without a path, inner `None` is one that covers nothing.
+/// The operands moved by `offset` pixels and folded left to right; outer `None` skips an operand without a path, inner `None` is one that covers nothing.
 fn eval_boolean(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
     expr: &BooleanExpr,
-    area: PixelRect,
+    (area, offset): (PixelRect, [f64; 2]),
 ) -> DesignResult<Option<Option<PooledTexture>>> {
     let (op, children) = match expr {
         BooleanExpr::Leaf {
@@ -144,7 +155,8 @@ fn eval_boolean(
             if path.to_tiny_skia_path().is_none() {
                 return Ok(None);
             }
-            let mask_ts = session.canvas_ts(*transform)?.cropped_at(area.min);
+            let mask_ts = session.canvas_ts(*transform)?.moved(offset);
+            let mask_ts = mask_ts.cropped_at(area.min);
             let mask = rasterize_samples(session, path, *fill_rule, &mask_ts, area.size())?;
             return Ok(Some(mask));
         }
@@ -152,7 +164,7 @@ fn eval_boolean(
     };
     let mut total: Option<Option<PooledTexture>> = None;
     for child in children {
-        let Some(next) = eval_boolean(session, dl, child, area)? else {
+        let Some(next) = eval_boolean(session, dl, child, (area, offset))? else {
             continue;
         };
         total = Some(match (total, next, op) {

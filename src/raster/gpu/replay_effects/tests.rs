@@ -489,6 +489,81 @@ fn boolean_list(rects: &[[f32; 4]], expr: BooleanExpr, commands: Vec<PaintCmd>) 
     builder.finish()
 }
 
+/// Two overlapping shapes cast the unblurred shadow of the one outline around both, sample by sample.
+#[test]
+fn gpu_unblurred_shadows_of_a_boolean_are_those_of_its_outline() {
+    let Some(mut rig) = Rig::new("gpu_unblurred_shadows_of_a_boolean") else {
+        return;
+    };
+    let mut outline = PathBuilder::new();
+    outline.move_to(10.4, 10.0);
+    for (x, y) in [
+        (30.4, 10.0),
+        (30.4, 14.6),
+        (40.3, 14.6),
+        (40.3, 34.6),
+        (20.3, 34.6),
+        (20.3, 30.0),
+        (10.4, 30.0),
+    ] {
+        outline.line_to(x, y);
+    }
+    outline.close();
+    let outline = outline.finish().unwrap();
+    let mut render = |is_boolean: bool, is_inner: bool, behind: bool, offset: [f32; 2]| {
+        let budget = RequestMemoryBudget::new(MIB);
+        let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
+        builder.push_tiny_skia_path(&outline).unwrap();
+        for [x, y, w, h] in [[10.4, 10.0, 20.0, 20.0], [20.3, 14.6, 20.0, 20.0]] {
+            let rect = PathBuilder::from_rect(Rect::from_xywh(x, y, w, h).unwrap());
+            builder.push_tiny_skia_path(&rect).unwrap();
+        }
+        let both = combine(BooleanOp::Union, vec![leaf(1), leaf(2)]);
+        let source = if is_boolean {
+            EffectSource::Boolean(builder.push_boolean(both).unwrap())
+        } else {
+            EffectSource::Path {
+                path: PathId(0),
+                fill_rule: RULE,
+                transform: Transform2D::identity(),
+            }
+        };
+        let ink = ColorRgba { a: 0.25, ..RED };
+        let shadow = if is_inner {
+            let mut shadow = inner_shadow(source, offset, 0.0);
+            if let PaintCmd::InnerShadow { radius, .. } = &mut shadow {
+                *radius = 0.0;
+            }
+            shadow
+        } else {
+            let mut shadow = drop_shadow(source, 0.0, behind, BlendMode::Normal);
+            if let PaintCmd::DropShadow {
+                radius, offset: at, ..
+            } = &mut shadow
+            {
+                (*radius, *at) = (0.0, offset);
+            }
+            shadow
+        };
+        for cmd in [fill(PathId(0), ink), shadow] {
+            builder.push_cmd(cmd).unwrap();
+        }
+        rig.render(&builder.finish())
+    };
+    for offset in [[0.0, -1.0], [1.3, -2.6], [-60.0, 0.0], [0.0, 0.0]] {
+        for (is_inner, behind) in [(true, false), (false, false), (false, true)] {
+            let (found, notes) = render(true, is_inner, behind, offset);
+            let (expected, _) = render(false, is_inner, behind, offset);
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(
+                found == expected,
+                "{offset:?}, inner {is_inner}, behind {behind}"
+            );
+        }
+    }
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
 /// Per sample every operation shades exactly what the same shapes leave of content that they clip.
 #[test]
 fn gpu_inner_shadows_of_booleans_hide_the_content_at_soft_edges() {

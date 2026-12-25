@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -118,7 +118,18 @@ pub(super) fn collect_prop_def_canonical_map(
         let pid = d.field("parentPropDefId").and_then(vguid);
         let (dk, ck) = (did.to_string(), pid.unwrap_or(did).to_string());
         reserve_additional(b, res, STR_ENTRY + dk.len() + ck.len())?;
-        out.def_to_canonical.insert(dk, ck);
+        // Copies share ids: the choice must not follow the order in which a caller visits the owners.
+        match out.def_to_canonical.entry(dk) {
+            Entry::Vacant(slot) => {
+                slot.insert(ck);
+            }
+            Entry::Occupied(mut slot) => {
+                let is_alone = slot.get() == slot.key();
+                if pid.is_some() && (is_alone || ck < *slot.get()) {
+                    slot.insert(ck);
+                }
+            }
+        }
         let nm = d.field("name").and_then(K::as_str).unwrap_or("");
         if !nm.is_empty() {
             let eb = OWNER_ENTRY + nm.len();
@@ -644,9 +655,7 @@ impl ComponentPropIdMap {
                     for k in [pn.as_str(), b1, &pd.name, b2, &ds] {
                         if !k.is_empty() {
                             let lk = (nid.clone(), k.to_owned());
-                            if let std::collections::btree_map::Entry::Vacant(slot) =
-                                m.owner_lookup.entry(lk)
-                            {
+                            if let Entry::Vacant(slot) = m.owner_lookup.entry(lk) {
                                 reserve_additional(
                                     budget,
                                     &mut res,

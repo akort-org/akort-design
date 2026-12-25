@@ -211,6 +211,36 @@ fn edited_component_and_instance_native_kiwi_export_without_raw_or_plugin_data()
     });
 }
 
+/// Copies of a component share its property ids, and the import and the build read them in another order.
+#[test]
+fn the_canonical_property_does_not_depend_on_the_order_of_the_owners() {
+    let budget = RequestMemoryBudget::default();
+    let id = |local| g2k(WireGuid::new(57, local));
+    let alone = kobj!("id" => id(1));
+    let with_parent = |parent| kobj!("id" => id(1), "parentPropDefId" => id(parent));
+    let owners = [alone, with_parent(9), with_parent(0)]
+        .map(|def| kobj!("componentPropDefs" => K::Array(vec![def])));
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let (mut found, mut seen) = (PreservedPropDefs::default(), 0);
+        let mut res = budget.try_reserve(0).unwrap();
+        for i in order {
+            let owner = WireGuid::new(1, i as u32);
+            collect_prop_def_canonical_map(
+                &owners[i], owner, &mut found, &mut seen, 9, &budget, &mut res,
+            )
+            .unwrap();
+        }
+        assert_eq!(found.def_to_canonical["57:1"], "57:0", "{order:?}");
+    }
+}
+
 #[test]
 fn component_prop_assignment_var_value_fallback_and_parent_prop_def_canonicalization() {
     let sc = try_default_fig_schema().unwrap();

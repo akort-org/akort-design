@@ -101,9 +101,11 @@ fn lattices_have_the_measured_sizes() {
         (12, 256, 245, 2),
         (32, 256, 228, 2),
         (64, 256, 205, 2),
-        (96, 238, 171, 2),
-        (108, 220, 152, 2),
-        (216, 144, 76, 2),
+        (96, 256, 171, 2),
+        (108, 256, 152, 2),
+        (170, 256, 96, 2),
+        (216, 256, 76, 2),
+        (16_384, 256, 1, 2),
     ] {
         let lattice = Lattice::new(f64::from(radius));
         let found = (lattice.cells, lattice.inside, lattice.per_cell);

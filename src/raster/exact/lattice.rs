@@ -126,8 +126,8 @@ impl Lattice {
         let cells = if is_full {
             most
         } else {
-            // A cell more than the tent reads beyond the tile.
-            2 * ceil_div(inside * (texels + 2 * radius) + 2 * texels, 2 * texels)
+            // The picture keeps its size, on which its noise hangs, if that holds a cell more than the tent reads beyond the tile.
+            most.max(2 * ceil_div(inside * (texels + 2 * radius) + 2 * texels, 2 * texels))
         };
         Self {
             cells,

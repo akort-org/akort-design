@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BlendMode, CompactWireStore, DocumentColorProfile, Effect, EffectKind,
-    ImageScaleMode, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind,
-    PreservedFigData, SharedStyle, SharedStyleKind, TextData, TextStyle, VariableCollection,
-    VariableDef, VariableType, WireGuid,
+    ImageScaleMode, LayoutGuide, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint,
+    PaintKind, PreservedFigData, SharedStyle, SharedStyleKind, TextData, TextStyle,
+    VariableCollection, VariableDef, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, encode_message, property_to_kiwi_for_type,
@@ -314,6 +314,19 @@ pub(super) fn normalize_token_ref_for_match(
         .to_owned()
 }
 
+fn normalize_guides_for_match(
+    guides: &mut [LayoutGuide],
+    resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+) {
+    let tokens = guides
+        .iter_mut()
+        .flat_map(|guide| guide.tokens.values_mut());
+    for token in tokens {
+        *token = normalize_token_ref_for_match(token, resolve_var_guid, var_guid_to_token);
+    }
+}
+
 fn normalize_effect_for_raw_match(effect: &mut Effect, schema: &KiwiSchema) {
     if let EffectKind::Exotic { raw, .. } = &mut effect.kind
         && raw.kiwi_bytes.is_empty()
@@ -389,6 +402,9 @@ pub(super) fn canonicalize_node_for_raw_match(
     rec.children.clear();
     rec.is_artboard = false;
 
+    if let Some(guides) = &mut rec.guides {
+        normalize_guides_for_match(&mut guides.layout, resolve_var_guid, var_guid_to_token);
+    }
     let canon_node_ref = |raw: &str| -> String {
         if let Some(g) = node_id_to_guid.get(&NodeId::new(raw)) {
             return g.to_string();
@@ -833,6 +849,7 @@ pub(super) fn style_matches_raw_nc(
     {
         *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
     }
+    normalize_guides_for_match(&mut projected.guides, resolve_var_guid, var_guid_to_token);
     projected.normalize();
 
     let mut current = style.clone();
@@ -856,6 +873,7 @@ pub(super) fn style_matches_raw_nc(
     {
         *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
     }
+    normalize_guides_for_match(&mut current.guides, resolve_var_guid, var_guid_to_token);
     current.normalize();
     projected == current
 }

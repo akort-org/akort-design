@@ -1,4 +1,5 @@
 //! Placement, emission, and deduplication of components on the Internal Only Canvas (IC).
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -207,6 +208,28 @@ pub(super) fn internal_canvas_guid(
     }
     alloc.reserve(cand);
     cand
+}
+
+/// No text says the order of components on no page, so they go where the file has them, if it has all of them there.
+pub(super) fn in_stored_order<'r>(
+    roots: &'r [NodeId],
+    parent_guid: WireGuid,
+    ctx: &NodeExportCtx<'_>,
+) -> Cow<'r, [NodeId]> {
+    let Some((preserved, reader)) = ctx.preserved.zip(ctx.wire_reader) else {
+        return Cow::Borrowed(roots);
+    };
+    let place = |id: &NodeId| {
+        let guid = *ctx.node_id_to_guid.get(id)?;
+        let store = &preserved.wire_store;
+        let (parent, position) = scan_primary_parent_index(ctx.schema, reader, store, guid)?;
+        (parent == parent_guid).then(|| (position, id.clone()))
+    };
+    let Some(mut placed) = roots.iter().map(place).collect::<Option<Vec<_>>>() else {
+        return Cow::Borrowed(roots);
+    };
+    placed.sort_unstable();
+    Cow::Owned(placed.into_iter().map(|(_, id)| id).collect())
 }
 
 pub(super) fn export_root_subtrees(

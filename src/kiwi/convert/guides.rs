@@ -158,7 +158,22 @@ pub(super) fn write_layout(
     names: &TokenNames,
     guids: TokenGuids<'_>,
 ) -> Result<(), String> {
-    let stored = raw.filter(|raw| layout_guides(raw, names).is_none_or(|stored| stored == own));
+    // The names of tokens in a split project are not those of the file.
+    let same_token = |a: &str, b: &str| a == b || guids(a).is_some_and(|a| Some(a) == guids(b));
+    let same = |a: &LayoutGuide, b: &LayoutGuide| {
+        let mut tokens = a.tokens.iter().zip(&b.tokens);
+        let same_tokens = a.tokens.len() == b.tokens.len()
+            && tokens.all(|((at, a), (bt, b))| at == bt && same_token(a, b));
+        let own = LayoutGuide {
+            tokens: b.tokens.clone(),
+            ..a.clone()
+        };
+        same_tokens && own == *b
+    };
+    let same = |stored: Vec<LayoutGuide>| {
+        stored.len() == own.len() && stored.iter().zip(own).all(|(a, b)| same(a, b))
+    };
+    let stored = raw.filter(|raw| layout_guides(raw, names).is_none_or(same));
     let stored = stored.and_then(|raw| raw.field(LAYOUT));
     if let Some(stored) = stored.cloned() {
         nc.insert(LAYOUT.to_owned(), stored);

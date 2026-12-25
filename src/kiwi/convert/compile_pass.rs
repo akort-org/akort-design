@@ -25,7 +25,8 @@ use super::component_props::{ComponentPropIdMap, ScopedPropIdMapGuard};
 use super::import_pass::ImportPurpose;
 use super::internal_components::{
     collect_preserved_prop_defs, estimate_export_aux_maps_bytes, export_root_subtrees,
-    internal_canvas_guid, page_roots, place_components, splice_remaining, visible_export_pages,
+    in_stored_order, internal_canvas_guid, page_roots, place_components, splice_remaining,
+    visible_export_pages,
 };
 use super::layout::extract_grid_track_guids;
 use super::node_export::{NodeExportCtx, NodeExportState};
@@ -855,8 +856,8 @@ fn compile_message(
             budget,
             limits,
         )?;
-        let roots = &placement.unplaced_roots;
-        export_root_subtrees(roots, ic_guid, next_idx, &export_ctx, &mut state)?;
+        let roots = in_stored_order(&placement.unplaced_roots, ic_guid, &export_ctx);
+        export_root_subtrees(&roots, ic_guid, next_idx, &export_ctx, &mut state)?;
     }
     splice_remaining(&wctx, &placement, &mut pending, &mut emitted_guids)?;
     drop(placement);

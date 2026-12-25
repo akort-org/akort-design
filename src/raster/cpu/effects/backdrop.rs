@@ -11,7 +11,7 @@ use crate::raster::coverage::Shape;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{DisplayList, PathData, PathFillRule};
-use crate::raster::effects::{CanvasPage, clamp_effect_sigma, layer_blur_px};
+use crate::raster::effects::{CanvasPage, clamp_effect_sigma};
 use crate::raster::exact::lattice::{BlurredCanvas, CanvasAxis, Lattice};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{dithered, over, store};
@@ -105,26 +105,6 @@ impl CpuTinySkiaBackend<'_> {
             corner,
         )?;
         Ok((pixels, res))
-    }
-
-    /// Blurs the picture of a layer at `view`, whose texels stand in for what Figma draws of it again.
-    pub(in crate::raster::cpu) fn blur_layer(
-        &mut self,
-        layer: &mut Pixmap,
-        view: ReplayView,
-        radius: f32,
-    ) -> DesignResult<()> {
-        if layer_blur_px(radius, self.eff_scale) == 0 {
-            return Ok(());
-        }
-        let corner = view.frame.texel();
-        let lattice = Lattice::new(f64::from(radius) * f64::from(self.eff_scale));
-        let size = [layer.width(), layer.height()];
-        let axes = [0, 1].map(|axis: usize| {
-            let from = corner[axis];
-            CanvasAxis::of_layer(lattice, axis, from..from + size[axis] as i32)
-        });
-        self.blur_in_place(layer, (lattice, false), &axes, corner)
     }
 
     /// Replaces the texels of `axes` by the blurred ones; `corner` is the canvas texel of the first pixel.

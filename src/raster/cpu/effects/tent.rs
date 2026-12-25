@@ -54,6 +54,14 @@ impl CanvasFrame {
         }
     }
 
+    /// A surface at `corner` of the canvas, whose viewport is that of the canvas itself.
+    pub(super) fn of_whole(viewport: Transform, corner: [i32; 2]) -> Self {
+        Self {
+            shift: [viewport.tx, viewport.ty].map(f64::from),
+            origin: corner.map(i64::from),
+        }
+    }
+
     /// The viewport of the whole canvas, for that of a band.
     pub(in crate::raster::cpu) fn viewport(self, band: Transform) -> Transform {
         // Both are f32 that were widened.

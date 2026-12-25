@@ -10,10 +10,12 @@ use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use silhouette::RowScan;
 
 mod canvas;
+mod cells;
 mod picture;
 mod silhouette;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep};
+pub use cells::PictureCells;
 pub use picture::{HALVES_ONE, PictureAxis, PicturePart};
 pub use silhouette::Silhouette;
 

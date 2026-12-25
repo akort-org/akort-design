@@ -20,7 +20,6 @@ enum LayerKind {
     Isolated {
         opacity: f32,
         blend_mode: BlendMode,
-        layer_blur_radius: Option<f32>,
         bg_blurs: Vec<ResolvedBgBlur>,
         roi_origin: (i32, i32),
     },
@@ -64,15 +63,18 @@ pub(super) struct SurfaceStack<'t> {
     root_view: ReplayView,
     frames: Vec<LayerFrame>,
     clips: Vec<(Mask, MemoryReservation)>,
+    /// Whether all of it is the content of a layer that is blurred.
+    is_in_blur: bool,
 }
 
 impl<'t> SurfaceStack<'t> {
-    pub(super) fn new(root: &'t mut Pixmap, view: ReplayView) -> Self {
+    pub(super) fn new(root: &'t mut Pixmap, view: ReplayView, is_in_blur: bool) -> Self {
         Self {
             root,
             root_view: view,
             frames: Vec::new(),
             clips: Vec::new(),
+            is_in_blur,
         }
     }
 
@@ -157,16 +159,16 @@ impl<'t> SurfaceStack<'t> {
 
     /// Whether what is drawn now goes through a layer that does more to it than to hold it.
     pub(super) fn has_altering_layer(&self) -> bool {
-        !self.frames.iter().all(|frame| match &frame.kind {
-            LayerKind::Isolated {
-                opacity,
-                blend_mode: BlendMode::Normal,
-                layer_blur_radius: None,
-                bg_blurs,
-                ..
-            } => *opacity >= 1.0 && bg_blurs.is_empty(),
-            _ => false,
-        })
+        self.is_in_blur
+            || !self.frames.iter().all(|frame| match &frame.kind {
+                LayerKind::Isolated {
+                    opacity,
+                    blend_mode: BlendMode::Normal,
+                    bg_blurs,
+                    ..
+                } => *opacity >= 1.0 && bg_blurs.is_empty(),
+                _ => false,
+            })
     }
 
     fn clip_base(&self) -> usize {
@@ -256,7 +258,6 @@ impl CpuTinySkiaBackend<'_> {
         let kind = LayerKind::Isolated {
             opacity: opacity.clamp(0.0, 1.0),
             blend_mode,
-            layer_blur_radius,
             bg_blurs,
             roi_origin: (roi_x, roi_y),
         };
@@ -271,25 +272,19 @@ impl CpuTinySkiaBackend<'_> {
     ) -> DesignResult<()> {
         let LayerFrame {
             kind,
-            pixmap: mut layer,
+            pixmap: layer,
             _res,
-            view,
             ..
         } = s.pop_frame("PopIsolatedLayer")?;
         let LayerKind::Isolated {
             opacity,
             blend_mode,
-            layer_blur_radius,
             bg_blurs,
             roi_origin: (roi_x, roi_y),
         } = kind
         else {
             return Err(unbalanced("PopIsolatedLayer"));
         };
-
-        if let Some(radius) = layer_blur_radius {
-            self.blur_layer(&mut layer, view, radius)?;
-        }
 
         let has_bg_blur = bg_blurs
             .iter()

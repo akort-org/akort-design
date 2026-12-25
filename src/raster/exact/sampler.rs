@@ -5,11 +5,14 @@ use super::FigmaRounding;
 /// The unit of half floats and of dithered colours.
 pub(super) const STEP: f32 = 1.0 / 65_536.0;
 
-/// What a linear sampler reads for `parts`, bytes that are weighed by 65,536 parts in all, in units.
-///
-/// The texture unit rounds to 16 bits, halves up; an export then keeps a half float of that.
+/// What a linear sampler reads for `parts`, bytes that are weighed by 65,536 parts in all, in 1/65535: the texture unit rounds halves up.
+pub(super) fn linear_read(parts: u32) -> u32 {
+    (parts * 257 + 0x8000) >> 16
+}
+
+/// The same in units; an export keeps a half float of it.
 pub fn sampled(parts: u32, mode: FigmaRounding) -> f32 {
-    unit_color((parts * 257 + 0x8000) >> 16, mode)
+    unit_color(linear_read(parts), mode)
 }
 
 /// A colour in 1/65535 that a texture unit read, in units.

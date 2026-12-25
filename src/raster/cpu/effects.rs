@@ -22,6 +22,7 @@ use super::{BooleanCoverage, CpuTinySkiaBackend};
 
 mod backdrop;
 mod lattice;
+mod picture;
 mod tent;
 
 use backdrop::scale_premul;

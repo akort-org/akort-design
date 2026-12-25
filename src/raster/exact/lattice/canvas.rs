@@ -6,14 +6,14 @@ use super::{
     FigmaRounding, Lattice, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, Tent, TilePart,
 };
 use crate::raster::exact::sampler::sampled;
-use crate::raster::exact::store::{STORE_LEVELS, store_level};
+use crate::raster::exact::store::{STORE_LEVELS, store, store_level};
 
 /// Beyond this no canvas has a texel.
 const FARTHEST: f64 = 1e9;
 /// Vertices lie on this grid of a cell.
 const VERTEX_PARTS: f64 = 256.0;
 /// More than what single floats round away, so that whole levels stay whole on every backend.
-pub const LEVEL_SLACK: f64 = 1.000_002;
+pub const LEVEL_SLACK: f32 = 1.000_002;
 
 /// The first of the two neighbouring cells that a texel reads, and of each pass the share of the second one out of [`SHARE_ONE`]; one without weight has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,12 +122,6 @@ impl CanvasAxis {
         }
         found
     }
-
-    /// Of a finished layer, beside whose texels there is nothing.
-    pub fn of_layer(lattice: Lattice, axis: usize, seen: Range<i32>) -> Self {
-        let everywhere = [f64::NEG_INFINITY, f64::INFINITY];
-        Self::new(lattice, axis, seen, everywhere, i32::MIN..i32::MAX)
-    }
 }
 
 type Pixel = [u8; 4];
@@ -192,7 +186,11 @@ impl BlurredCanvas {
                 }
                 for (cell, weights) in across.weights.iter().enumerate() {
                     let sums = tent.sum(cell, |at| hard.get(at).copied(), false, mode);
-                    let weight = if is_opaque { sums[3] } else { weights[pass] };
+                    let weight = if is_opaque {
+                        sums[3]
+                    } else {
+                        weights[pass] as f32
+                    };
                     let [r, g, b, mut a] = divided(&sums, weight);
                     if is_opaque {
                         // The other pass weighs the colour by the alpha that is kept.
@@ -208,7 +206,11 @@ impl BlurredCanvas {
                 for (x, out) in cells[y * stride..][..stride].iter_mut().enumerate() {
                     let cell = |at: usize| half.get(at * stride + x).copied();
                     let sums = tent.sum(y, cell, is_opaque, mode);
-                    let weight = if is_opaque { sums[3] } else { weights[pass] };
+                    let weight = if is_opaque {
+                        sums[3]
+                    } else {
+                        weights[pass] as f32
+                    };
                     out[pass] = divided(&sums, weight);
                 }
             }
@@ -267,13 +269,13 @@ impl BlurredRow {
 
 impl Tent {
     /// What the pixels of a line, which has nothing beside its ends, weigh together around `middle`, in units; if they are `weighed`, the alpha of each says what its colour weighs.
-    fn sum(
+    pub(super) fn sum(
         &self,
         middle: usize,
         pixel: impl Fn(usize) -> Option<Pixel>,
         weighed: bool,
         mode: FigmaRounding,
-    ) -> [f64; 4] {
+    ) -> [f32; 4] {
         let read = |near: Option<usize>, far: Option<usize>, share: u32| {
             let [near, far] = [near, far].map(|at| at.and_then(&pixel).unwrap_or([0; 4]));
             std::array::from_fn(|channel| {
@@ -284,20 +286,21 @@ impl Tent {
                 };
                 let sum = (value(near) * (SHARE_ONE - share) + value(far) * share) * SHARE_ONE;
                 let parts = if is_weighed { (sum + 127) / 255 } else { sum };
-                f64::from(sampled(parts, mode))
+                sampled(parts, mode)
             })
         };
-        let centre: [f64; 4] = read(Some(middle), None, 0);
-        let mut sums = centre.map(|value| value * self.middle);
+        let centre: [f32; 4] = read(Some(middle), None, 0);
+        // Single floats added in this order, as a shader does it.
+        let mut sums = centre.map(|value| value * self.middle as f32);
         for (near, tap) in (1..).step_by(2).zip(&self.taps) {
             let sides = [
                 [near, near + 1].map(|away| middle.checked_sub(away)),
                 [near, near + 1].map(|away| Some(middle + away)),
             ];
             for [near, far] in sides {
-                let values: [f64; 4] = read(near, far, tap.share);
+                let values: [f32; 4] = read(near, far, tap.share);
                 for (sum, value) in sums.iter_mut().zip(values) {
-                    *sum += value * tap.weight;
+                    *sum += value * tap.weight as f32;
                 }
             }
         }
@@ -306,12 +309,11 @@ impl Tent {
 }
 
 /// Each pass divides by what it weighs and then stores, so that a flat colour stays the same up to the edge of a glass.
-fn divided(sums: &[f64; 4], weight: f64) -> Pixel {
+pub(super) fn divided(sums: &[f32; 4], weight: f32) -> Pixel {
     if weight <= 0.0 {
         return [0; 4];
     }
-    let to_level = f64::from(STORE_LEVELS) * LEVEL_SLACK / weight;
-    sums.map(|sum| store_level((sum * to_level) as u32))
+    sums.map(|sum| store((sum * LEVEL_SLACK).min(weight) / weight))
 }
 
 #[cfg(test)]

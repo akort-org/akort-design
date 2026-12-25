@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use tiny_skia::{Mask, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
@@ -10,7 +11,7 @@ use crate::raster::display_list::{
     ResolvedPaint, StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec,
     expand_stroke_path_for_scale, straight_color,
 };
-use crate::raster::effects::{RoundRectCaster, tent_fallback_diagnostic};
+use crate::raster::effects::{RoundRectCaster, layer_blur_px, tent_fallback_diagnostic};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::masks::intersect_mask_in_place;
@@ -59,7 +60,28 @@ impl CpuTinySkiaBackend<'_> {
         params: CpuReplayParams,
     ) -> DesignResult<()> {
         let root_view = ReplayView::new(params.viewport_ts, (0.0, 0.0), dl.crop_bounds);
-        self.replay_onto(dl, target, root_view, params)
+        let surfaces = SurfaceStack::new(target, root_view, false);
+        self.replay_onto(dl, 0..dl.commands.len(), surfaces, params)
+    }
+
+    /// Draws the commands `range`, which close all that they open, over `target`, which lies at `view`; `is_in_blur` if they are the content of a blurred layer.
+    pub(super) fn replay_part(
+        &mut self,
+        dl: &DisplayList,
+        range: Range<usize>,
+        target: &mut Pixmap,
+        view: ReplayView,
+        is_in_blur: bool,
+    ) -> DesignResult<()> {
+        let params = CpuReplayParams {
+            viewport_ts: view.viewport_ts,
+            eff_scale: self.eff_scale,
+            passes: self.passes,
+            band_cull_active: false,
+            band_cull_pad_px: 0.0,
+        };
+        let surfaces = SurfaceStack::new(target, view, is_in_blur);
+        self.replay_onto(dl, range, surfaces, params)
     }
 
     /// Draws an underlay over `target`, which lies at `view`.
@@ -73,14 +95,7 @@ impl CpuTinySkiaBackend<'_> {
         let strokes = std::mem::take(&mut self.stroke_cache);
         let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
         let boolean = self.boolean_cache.take();
-        let params = CpuReplayParams {
-            viewport_ts: view.viewport_ts,
-            eff_scale: self.eff_scale,
-            passes: self.passes,
-            band_cull_active: false,
-            band_cull_pad_px: 0.0,
-        };
-        let result = self.replay_onto(underlay, target, view, params);
+        let result = self.replay_part(underlay, 0..underlay.commands.len(), target, view, false);
         (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
         self.boolean_cache = boolean;
         result
@@ -89,15 +104,14 @@ impl CpuTinySkiaBackend<'_> {
     fn replay_onto(
         &mut self,
         dl: &DisplayList,
-        target: &mut Pixmap,
-        root_view: ReplayView,
+        range: Range<usize>,
+        mut surfaces: SurfaceStack<'_>,
         params: CpuReplayParams,
     ) -> DesignResult<()> {
         let params = with_tent_reach(dl, params);
-        let mut surfaces = SurfaceStack::new(target, root_view);
         let mut open_subtrees: Vec<usize> = Vec::new();
-        let mut idx = 0_usize;
-        while let Some(cmd) = dl.commands.get(idx) {
+        let mut idx = range.start;
+        while let Some(cmd) = dl.commands.get(idx).filter(|_| idx < range.end) {
             let mut next = idx + 1;
             let view = surfaces.view();
             if let Some(after) = self.replay_glyph_run(dl, &mut surfaces, idx)? {
@@ -151,9 +165,8 @@ impl CpuTinySkiaBackend<'_> {
                         blend_mode: *blend_mode,
                         opacity: *opacity,
                     };
-                    let cache_key = (idx, params.band_cull_active);
                     let base = (base, *fill_rule);
-                    self.replay_stroke(dl, &mut surfaces, cache_key, base, stroke, cmd_paint)?;
+                    self.replay_stroke(dl, &mut surfaces, idx, base, stroke, cmd_paint)?;
                 }
                 PaintCmd::PushClip {
                     path,
@@ -186,6 +199,14 @@ impl CpuTinySkiaBackend<'_> {
                     )?;
                     if !pushed {
                         next = index_after_group(dl, idx)?;
+                    } else if let Some(radius) =
+                        layer_blur_radius.filter(|r| layer_blur_px(*r, self.eff_scale) > 0)
+                    {
+                        // The command that closes the layer.
+                        next = index_after_group(dl, idx)? - 1;
+                        let layer_view = surfaces.view();
+                        let (layer, _) = surfaces.target_and_clip();
+                        self.draw_blurred_layer(dl, idx + 1..next, layer, layer_view, radius)?;
                     }
                 }
                 PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(dl, &mut surfaces)?,
@@ -373,7 +394,7 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         dl: &DisplayList,
         surfaces: &mut SurfaceStack<'_>,
-        (idx, retain): (usize, bool),
+        idx: usize,
         (base, base_rule): (&PathData, PathFillRule),
         stroke: &StrokeSpec,
         cmd: CmdPaint<'_>,
@@ -393,8 +414,7 @@ impl CpuTinySkiaBackend<'_> {
         }
         let (sx, sy) = ts.get_scale();
         let res_scale = sx.max(sy).max(1.0);
-        let Some(expanded) =
-            self.expanded_stroke((idx, retain), base, cmd.node_size, stroke, res_scale)?
+        let Some(expanded) = self.expanded_stroke(idx, base, cmd.node_size, stroke, res_scale)?
         else {
             return Ok(());
         };
@@ -530,7 +550,7 @@ impl CpuTinySkiaBackend<'_> {
 
     fn expanded_stroke(
         &mut self,
-        (idx, retain): (usize, bool),
+        idx: usize,
         base: &PathData,
         node_size: [f32; 2],
         stroke: &StrokeSpec,
@@ -554,7 +574,7 @@ impl CpuTinySkiaBackend<'_> {
                 _res: res,
             })
         });
-        if retain && bytes <= STROKE_CACHE_CAP_BYTES {
+        if bytes <= STROKE_CACHE_CAP_BYTES {
             if self.stroke_cache_bytes.saturating_add(bytes) > STROKE_CACHE_CAP_BYTES {
                 self.clear_stroke_cache();
             }

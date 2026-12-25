@@ -8,6 +8,7 @@ use crate::error::DesignResult;
 use crate::raster::display_list::PathFillRule;
 use crate::raster::exact::PASS_COUNT;
 use crate::raster::exact::curve::{CurveArea, TexelWindow, UNITS_PER_TEXEL, line_crossing};
+use crate::raster::masks::MaskBounds;
 use crate::raster::outline::{CanvasTransform, Outline, Step};
 
 /// Transforms whose largest stretch is at or below this collapse every path to nothing.
@@ -197,19 +198,24 @@ impl Shape<'_> {
         }
     }
 
-    /// Writes the coverage into an empty mask; rows outside `rows` stay as they are.
+    /// Writes the coverage into an empty mask and returns its box; rows outside `rows` stay as they are.
     pub(crate) fn fill_mask(
         &self,
         mask: &mut Mask,
         passes: Passes,
         rows: Option<(u32, u32)>,
-    ) -> DesignResult<()> {
+    ) -> DesignResult<Option<MaskBounds>> {
         let size = [mask.width(), mask.height()];
         let data = mask.data_mut();
+        let mut bounds: Option<MaskBounds> = None;
         self.spans(passes, size, rows, |row, columns, coverage| {
             let first = row as usize * size[0] as usize;
             data[first + columns.start as usize..first + columns.end as usize].fill(coverage);
-        })
+            let (y, x0, x1) = (row as i32, columns.start as i32, columns.end as i32);
+            let (left, top, right, _) = bounds.unwrap_or((x0, y, x1, y));
+            bounds = Some((left.min(x0), top, right.max(x1), y + 1));
+        })?;
+        Ok(bounds)
     }
 
     /// The same shape in a surface whose corner lies at `corner` of this one.

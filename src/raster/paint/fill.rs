@@ -27,14 +27,17 @@ pub(crate) struct FillTarget<'a> {
 }
 
 /// Coverage under another one.
-pub(super) fn covered_by(coverage: u8, other: u8) -> u8 {
+pub(crate) fn covered_by(coverage: u8, other: u8) -> u8 {
     ((u16::from(coverage) * u16::from(other) + 127) / 255) as u8
 }
 
 /// What a pixel becomes that is covered so far with `result`.
-pub(super) fn mixed(result: [u8; 4], below: [u8; 4], covered: u8) -> [u8; 4] {
-    if covered == 255 {
-        return result;
+#[inline]
+pub(crate) fn mixed(result: [u8; 4], below: [u8; 4], covered: u8) -> [u8; 4] {
+    match covered {
+        0 => return below,
+        255 => return result,
+        _ => {}
     }
     let covered = u32::from(covered);
     std::array::from_fn(|c| {
@@ -78,21 +81,28 @@ impl FillTarget<'_> {
     /// Fills with a stored colour that is the same everywhere.
     pub(crate) fn fill_solid(&mut self, mode: BlendMode, color: [u8; 4]) -> DesignResult<()> {
         let is_plain = matches!(mode, BlendMode::Normal | BlendMode::PassThrough);
-        if !is_plain || color[3] < 255 || self.clip_mask.is_some() {
+        if !is_plain || color[3] < 255 {
             return self.fill_with(mode, |_| Some(color));
         }
         let size = self.size();
+        let clip = matching(self.clip_mask, size);
         let pixels = self.pixmap.data_mut().as_chunks_mut::<4>().0;
         let (passes, rows) = (self.passes, self.rows);
         self.shape
             .spans(passes, size, rows, |row, columns, coverage| {
                 let first = row as usize * size[0] as usize;
-                let run = &mut pixels[first + columns.start as usize..first + columns.end as usize];
-                if coverage == 255 {
-                    run.fill(color);
-                } else {
-                    for pixel in run {
-                        *pixel = mixed(color, *pixel, coverage);
+                let run = first + columns.start as usize..first + columns.end as usize;
+                match clip {
+                    None if coverage == 255 => pixels[run].fill(color),
+                    None => {
+                        for pixel in &mut pixels[run] {
+                            *pixel = mixed(color, *pixel, coverage);
+                        }
+                    }
+                    Some(clip) => {
+                        for (pixel, clip) in pixels[run.clone()].iter_mut().zip(&clip[run]) {
+                            *pixel = mixed(color, *pixel, covered_by(coverage, *clip));
+                        }
                     }
                 }
             })

@@ -1,9 +1,6 @@
 use std::sync::Arc;
 
-use tiny_skia::{
-    BlendMode as SkiaBlendMode, FilterQuality, Mask, MaskType, Pixmap, PixmapPaint, Point,
-    PremultipliedColorU8, Transform,
-};
+use tiny_skia::{Mask, MaskType, Pixmap, Point, PremultipliedColorU8};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
@@ -11,10 +8,9 @@ use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList};
 use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
-use crate::raster::exact::{luminance, masked};
-use crate::raster::masks::{intersect_mask_in_place, mask_nonzero_bounds};
+use crate::raster::exact::{fade_seeded, luminance, masked, over, store};
+use crate::raster::masks::{MaskBounds, covered_bounds, intersect_mask_in_place};
 use crate::raster::paint;
-use crate::raster::surface::lerp_premul_pixel;
 
 use super::effects::ResolvedBgBlur;
 use super::replay::shape;
@@ -380,39 +376,15 @@ impl CpuTinySkiaBackend<'_> {
             }
         }
 
-        let cw_usize = target.width() as usize;
-        let rw_usize = blended.width() as usize;
-        let rx_usize = roi_origin.0 as usize;
-        let ry_usize = roi_origin.1 as usize;
-        let clip_data = clip_data_for(target, clip);
-        let blended_pixels = blended.pixels();
-        let target_pixels = target.pixels_mut();
-        for ly in 0..blended.height() as usize {
-            let dst_row = (ry_usize + ly) * cw_usize;
-            let src_row = ly * rw_usize;
-            for lx in 0..rw_usize {
-                let dst_idx = dst_row + rx_usize + lx;
-                let eff_alpha = match clip_data {
-                    Some(cd) => {
-                        let cov = cd[dst_idx];
-                        if cov == 0 {
-                            continue;
-                        }
-                        alpha * (f32::from(cov) / 255.0)
-                    }
-                    None => alpha,
-                };
-                if eff_alpha <= 0.0 {
-                    continue;
-                }
-                let dst = &mut target_pixels[dst_idx];
-                let src = blended_pixels[src_row + lx];
-                if *dst == src {
-                    continue;
-                }
-                *dst = lerp_premul_pixel(*dst, src, eff_alpha);
-            }
-        }
+        let opacity = store(alpha);
+        paint::composite_pixels(
+            target,
+            &blended,
+            roi_origin.into(),
+            clip,
+            paint::Empty::Blended,
+            |layer, parent| fade_seeded(layer, parent, opacity),
+        );
         Ok(())
     }
 
@@ -652,7 +624,7 @@ impl CpuTinySkiaBackend<'_> {
     pub(super) fn pop_mask_group(&mut self, s: &mut SurfaceStack<'_>) -> DesignResult<()> {
         let LayerFrame {
             kind,
-            pixmap: mut group,
+            pixmap: group,
             _res,
             ..
         } = s.pop_frame("PopMaskGroup")?;
@@ -665,17 +637,14 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Err(unbalanced("PopMaskGroup"));
         };
-        let pixels = group.data_mut().as_chunks_mut::<4>().0;
-        for (pixel, &mask) in pixels.iter_mut().zip(mask.data()) {
-            *pixel = masked(*pixel, mask);
-        }
-        let pp = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: SkiaBlendMode::SourceOver,
-            quality: FilterQuality::Nearest,
-        };
         let (target, _) = s.target_and_clip();
-        target.draw_pixmap(0, 0, group.as_ref(), &pp, Transform::identity(), None);
+        let below = target.data_mut().as_chunks_mut::<4>().0.iter_mut();
+        let shown = group.data().as_chunks::<4>().0.iter().zip(mask.data());
+        for (below, (pixel, &mask)) in below.zip(shown) {
+            if mask > 0 && *pixel != [0; 4] {
+                *below = over(masked(*pixel, mask), *below);
+            }
+        }
         Ok(())
     }
 
@@ -698,16 +667,15 @@ impl CpuTinySkiaBackend<'_> {
         let expr = dl.boolean(id).ok_or_else(|| {
             DesignError::Internal(format!("display list has no boolean expression {}", id.0))
         })?;
-        let coverage = self
-            .eval_boolean_expr(dl, expr, view, size, 0)?
-            .map(|(mask, res)| {
-                let bounds = mask_nonzero_bounds(&mask);
+        let coverage = self.eval_boolean_expr(dl, expr, view, size, 0)?.map(
+            |BooleanPart { mask, bounds, res }| {
                 Arc::new(BooleanCoverage {
+                    bounds: covered_bounds(&mask, bounds),
                     mask,
-                    bounds,
                     _res: res,
                 })
-            });
+            },
+        );
         self.boolean_cache = Some(BooleanCacheEntry {
             id,
             view,
@@ -724,7 +692,7 @@ impl CpuTinySkiaBackend<'_> {
         view: ReplayView,
         size: (u32, u32),
         bool_depth: usize,
-    ) -> DesignResult<Option<(Mask, MemoryReservation)>> {
+    ) -> DesignResult<Option<BooleanPart>> {
         match expr {
             BooleanExpr::Leaf {
                 path,
@@ -736,8 +704,12 @@ impl CpuTinySkiaBackend<'_> {
                     return Ok(None);
                 }
                 let (mut mask, res) = self.alloc_mask_evicting(size.0, size.1)?;
-                leaf.fill_mask(&mut mask, self.passes, None)?;
-                Ok(Some((mask, res)))
+                let covered = leaf.fill_mask(&mut mask, self.passes, None)?;
+                Ok(Some(BooleanPart {
+                    mask,
+                    bounds: covered.unwrap_or_default(),
+                    res,
+                }))
             }
             BooleanExpr::Combine { op, children } => {
                 if bool_depth > MAX_AST_DEPTH {
@@ -747,7 +719,7 @@ impl CpuTinySkiaBackend<'_> {
                         max: MAX_AST_DEPTH as u64,
                     });
                 }
-                let mut acc: Option<(Mask, MemoryReservation)> = None;
+                let mut acc: Option<BooleanPart> = None;
                 for child in children {
                     let Some(rhs) =
                         self.eval_boolean_expr(dl, child, view, size, bool_depth + 1)?
@@ -756,9 +728,7 @@ impl CpuTinySkiaBackend<'_> {
                     };
                     match &mut acc {
                         None => acc = Some(rhs),
-                        Some((mask, _)) => {
-                            combine_boolean_masks_in_place(mask.data_mut(), rhs.0.data(), *op);
-                        }
+                        Some(acc) => acc.combine(&rhs, *op),
                     }
                 }
                 Ok(acc)
@@ -839,7 +809,41 @@ fn layer_roi(
     ))
 }
 
-fn combine_boolean_masks_in_place(acc: &mut [u8], rhs: &[u8], op: BooleanOp) {
+/// A mask that covers nothing outside of its bounds.
+struct BooleanPart {
+    mask: Mask,
+    bounds: MaskBounds,
+    res: MemoryReservation,
+}
+
+impl BooleanPart {
+    fn combine(&mut self, other: &Self, op: BooleanOp) {
+        // Beside these texels this part stays as it is.
+        let (left, top, right, bottom) = match op {
+            BooleanOp::Union | BooleanOp::Exclude => other.bounds,
+            BooleanOp::Subtract | BooleanOp::Intersect => self.bounds,
+        };
+        if left >= right {
+            return;
+        }
+        let width = self.mask.width() as usize;
+        for y in top as usize..bottom as usize {
+            let row = y * width + left as usize..y * width + right as usize;
+            let own = &mut self.mask.data_mut()[row.clone()];
+            combine_coverage(own, &other.mask.data()[row], op);
+        }
+        if matches!(op, BooleanOp::Union | BooleanOp::Exclude) {
+            let (l, t, r, b) = self.bounds;
+            self.bounds = if l < r {
+                (l.min(left), t.min(top), r.max(right), b.max(bottom))
+            } else {
+                other.bounds
+            };
+        }
+    }
+}
+
+fn combine_coverage(acc: &mut [u8], rhs: &[u8], op: BooleanOp) {
     for (a, &b) in acc.iter_mut().zip(rhs.iter()) {
         let av = u16::from(*a);
         let bv = u16::from(b);

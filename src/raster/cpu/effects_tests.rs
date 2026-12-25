@@ -8,7 +8,7 @@ use crate::raster::display_list::{
     PathId, ResolvedPaint,
 };
 use crate::traits::AssetLookup;
-use tiny_skia::{PathBuilder, Rect};
+use tiny_skia::{PathBuilder, Rect, Transform};
 
 const RULE: PathFillRule = PathFillRule::NonZero;
 const RED: ColorRgba = ColorRgba {

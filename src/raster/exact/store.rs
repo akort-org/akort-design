@@ -12,6 +12,7 @@ pub(super) const fn store_level(level: u32) -> u8 {
 }
 
 /// S1: the byte an RGBA8 target keeps for a shader value.
+#[inline]
 pub fn store(value: f32) -> u8 {
     let level = value * STORE_LEVELS as f32;
     store_level(level.clamp(0.0, STORE_LEVELS as f32) as u32)
@@ -30,6 +31,7 @@ const FULL_ALPHA: f32 = 1.0 - 1.0 / 4_194_304.0;
 /// S9: a premultiplied colour under the dither offset `e` of its texel, which all four channels share; still to be stored.
 ///
 /// An alpha of 1 stays: gold has no alpha of 254 in opaque gradients or shadows, while their colours and every lower alpha are dithered.
+#[inline]
 pub fn dithered(color: [f32; 4], offset: f32) -> [f32; 4] {
     let [red, green, blue, alpha] = color.map(|channel| (channel + offset).abs());
     let is_opaque = color[3] >= FULL_ALPHA;
@@ -47,6 +49,7 @@ pub fn dithered_rest(ink: [f32; 4], rest: f32, offset: f32) -> [f32; 4] {
 }
 
 /// S2: a stored premultiplied source over a premultiplied destination.
+#[inline]
 pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
     let transparency = 255 - u32::from(source[3]);
     std::array::from_fn(|channel| {

@@ -146,9 +146,7 @@ fn styles() -> impl Iterator<Item = Style> {
 
 /// Whether two blends differ from one by enough to show in eight bits.
 fn shows_twice(style: Style) -> bool {
-    // An opaque colour gives its luminosity once and for all.
-    let is_repeatable = matches!(style.mode, BlendMode::Normal | BlendMode::Luminosity);
-    style.alpha * style.opacity < 1.0 || !is_repeatable
+    style.alpha * style.opacity < 1.0 || style.mode != BlendMode::Normal
 }
 
 #[test]
@@ -170,7 +168,10 @@ fn glyphs_of_opposite_direction_equal_their_union() {
         let once = draw(&[clockwise.clone(), other.clone()], style, true);
         let whole = draw(std::slice::from_ref(&union), style, false);
         assert!(once == whole, "{:?} {}", style.mode, style.alpha);
-        assert_eq!(apart != whole, shows_twice(style), "{:?}", style.mode);
+        // An opaque colour gives its luminosity to a whole pixel once and for all.
+        let is_done = style.mode == BlendMode::Luminosity && style.alpha * style.opacity == 1.0;
+        let expected = shows_twice(style) && !is_done;
+        assert_eq!(apart != whole, expected, "{:?}", style.mode);
     }
 }
 

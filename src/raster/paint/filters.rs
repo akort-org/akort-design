@@ -20,9 +20,14 @@ pub fn composite_custom_blend(
 ) {
     let stored: [u8; 256] =
         std::array::from_fn(|byte| store(byte as f32 / 255.0 * opacity.clamp(0.0, 1.0)));
-    composite_pixels(dst, src, [offset_x, offset_y], mask, |source, below| {
-        blend(mode, source.map(|byte| stored[usize::from(byte)]), below)
-    });
+    composite_pixels(
+        dst,
+        src,
+        [offset_x, offset_y],
+        mask,
+        Empty::Skipped,
+        |source, below| blend(mode, source.map(|byte| stored[usize::from(byte)]), below),
+    );
 }
 
 /// Draws a closed layer at `corner` of the canvas below it.
@@ -38,22 +43,33 @@ pub(crate) fn composite_layer(
         let stored: [u8; 256] = std::array::from_fn(|byte| {
             blend_layer(mode, [byte as u8; 4], opacity, nothing, rounding)[0]
         });
-        composite_pixels(dst, layer, corner, mask, |source, below| {
+        composite_pixels(dst, layer, corner, mask, Empty::Skipped, |source, below| {
             over(source.map(|byte| stored[usize::from(byte)]), below)
         });
         return;
     }
-    composite_pixels(dst, layer, corner, mask, |source, below| {
+    composite_pixels(dst, layer, corner, mask, Empty::Skipped, |source, below| {
         blend_layer(mode, source, opacity, below, rounding)
     });
 }
 
-/// Replaces every pixel under a pixel of `src` that is not transparent, as far as `mask` covers it.
-fn composite_pixels(
+/// What an empty pixel does to the one below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Empty {
+    Skipped,
+    Blended,
+}
+
+/// Empty pixels are left out in runs of this length, because most of a layer is empty.
+const EMPTY_RUN: usize = 16;
+
+/// Replaces every pixel under one of `src` with what `blended` gives for both, as far as `mask` covers it.
+pub(crate) fn composite_pixels(
     dst: &mut Pixmap,
     src: &Pixmap,
     [offset_x, offset_y]: [i32; 2],
     mask: Option<&Mask>,
+    empty: Empty,
     blended: impl Fn([u8; 4], [u8; 4]) -> [u8; 4],
 ) {
     let size = |pixmap: &Pixmap| [pixmap.width() as i32, pixmap.height() as i32];
@@ -70,14 +86,20 @@ fn composite_pixels(
     for y in top..bottom {
         let from = ((y - offset_y) * src_w + (left - offset_x)) as usize;
         let to = (y * dst_w + left) as usize..(y * dst_w + right) as usize;
-        for (at, source) in to.zip(&sources[from..]) {
-            let covered = coverage.map_or(255, |data| data[at]);
-            if covered == 0 || *source == [0; 4] {
+        let row = &sources[from..from + to.len()];
+        for (first, run) in to.step_by(EMPTY_RUN).zip(row.chunks(EMPTY_RUN)) {
+            let skips = empty == Empty::Skipped;
+            if skips && run == &[[0; 4]; EMPTY_RUN][..run.len()] {
                 continue;
             }
-            let below = targets[at];
-            let result = blended(*source, below);
-            targets[at] = mixed(result, below, covered);
+            for (at, source) in (first..).zip(run) {
+                let covered = coverage.map_or(255, |data| data[at]);
+                if covered == 0 || (skips && *source == [0; 4]) {
+                    continue;
+                }
+                let below = targets[at];
+                targets[at] = mixed(blended(*source, below), below, covered);
+            }
         }
     }
 }

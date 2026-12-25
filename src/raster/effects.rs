@@ -1,6 +1,6 @@
-use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Mask, Pixmap, Transform};
 
-use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
+use crate::ir::{CapabilityDiagnostic, ColorRgba, Transform2D};
 
 use super::display_list::DisplayList;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
@@ -17,33 +17,6 @@ pub(super) fn tint_alpha_mask_into_pixmap(mask: &Mask, color: ColorRgba, out: &m
     let pixels = out.data_mut().as_chunks_mut::<4>().0.iter_mut();
     for (pixel, coverage) in pixels.zip(mask.data()) {
         *pixel = texels[usize::from(*coverage)];
-    }
-}
-
-pub(super) fn composite_effect_pixmap(
-    target: &mut Pixmap,
-    effect_pix: &Pixmap,
-    x: i32,
-    y: i32,
-    blend_mode: BlendMode,
-    clip_mask: Option<&Mask>,
-) {
-    if paint::is_custom_blend_mode(blend_mode) {
-        paint::composite_custom_blend(target, effect_pix, x, y, 1.0, blend_mode, clip_mask);
-    } else {
-        let pp = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: paint::map_blend_mode(blend_mode),
-            quality: FilterQuality::Nearest,
-        };
-        target.draw_pixmap(
-            x,
-            y,
-            effect_pix.as_ref(),
-            &pp,
-            Transform::identity(),
-            clip_mask,
-        );
     }
 }
 

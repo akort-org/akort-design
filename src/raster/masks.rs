@@ -11,48 +11,30 @@ use super::{
     build_node_path, resolve_fill_rule, resolve_occurrence_box,
 };
 
-pub(super) fn mask_nonzero_bounds(mask: &Mask) -> Option<(i32, i32, i32, i32)> {
-    let w = mask.width() as usize;
-    let h = mask.height() as usize;
-    let data = mask.data();
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0_usize;
-    let mut max_y = 0_usize;
-    let mut found = false;
-    for y in 0..h {
-        let row = &data[y * w..(y + 1) * w];
-        for (x, &a) in row.iter().enumerate() {
-            if a != 0 {
-                if !found {
-                    min_x = x;
-                    max_x = x;
-                    min_y = y;
-                    max_y = y;
-                    found = true;
-                } else {
-                    if x < min_x {
-                        min_x = x;
-                    }
-                    if x > max_x {
-                        max_x = x;
-                    }
-                    if y > max_y {
-                        max_y = y;
-                    }
-                }
-            }
-        }
+/// Left, top, right and bottom of the pixels that a mask covers.
+pub(super) type MaskBounds = (i32, i32, i32, i32);
+
+/// The box of all covered pixels, which lie `within` another box; `None` if there are none.
+pub(super) fn covered_bounds(mask: &Mask, within: MaskBounds) -> Option<MaskBounds> {
+    let width = mask.width() as usize;
+    let (left, top, right, bottom) = within;
+    let mut found: Option<MaskBounds> = None;
+    for y in top..bottom {
+        let row = &mask.data()[y as usize * width..][left as usize..right as usize];
+        let Some(first) = row.iter().position(|&covered| covered > 0) else {
+            continue;
+        };
+        let last = row
+            .iter()
+            .rposition(|&covered| covered > 0)
+            .unwrap_or(first);
+        let (x0, x1) = (left + first as i32, left + last as i32 + 1);
+        found = Some(match found {
+            Some((l, t, r, _)) => (l.min(x0), t, r.max(x1), y + 1),
+            None => (x0, y, x1, y + 1),
+        });
     }
-    if !found {
-        return None;
-    }
-    Some((
-        min_x as i32,
-        min_y as i32,
-        (max_x + 1) as i32,
-        (max_y + 1) as i32,
-    ))
+    found
 }
 
 pub(super) fn intersect_mask_in_place(dst: &mut Mask, other: &Mask) {

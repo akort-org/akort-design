@@ -17,6 +17,7 @@ fn channels(value: impl Fn(usize) -> f32) -> Rgb {
 /// Both colours are premultiplied bytes; rgb may exceed alpha and stays that way.
 ///
 /// This is the rule of fills and shadows, whose source is stored in every mode. Layers follow [`blend_layer`].
+#[inline]
 pub fn blend(mode: BlendMode, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
     let unit = |bytes: [u8; 4]| bytes.map(|byte| f32::from(byte) / 255.0);
     blend_on_card(mode, source, destination)
@@ -49,6 +50,7 @@ fn layer_unit(byte: u8, rounding: FigmaRounding) -> f32 {
 }
 
 /// The modes with integer steps on stored bytes; `None` for the others.
+#[inline]
 fn blend_on_card(mode: BlendMode, source: [u8; 4], destination: [u8; 4]) -> Option<[u8; 4]> {
     let blended = |channel: fn(u32, u32) -> u32| {
         let [r, g, b, _] =

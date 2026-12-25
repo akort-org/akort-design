@@ -160,7 +160,7 @@ pub fn cpu_approximation_diag() -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: "CpuRenderApproximation".to_owned(),
         node_id: None,
-        message: "the CPU backend only comes close to Figma's pixels: it antialiases each shape once where Figma samples it in four passes, rounds solid colours in its own way, and blurs what lies behind a glass without drawing it again; the GPU backend has these rules".to_owned(),
+        message: "the CPU backend only comes close to Figma's pixels in blurs, which read the finished canvas behind a glass and the finished content of a layer where Figma draws both once more, and at 1x canvas scale, where it averages the samples before it blends them; the GPU backend has these rules".to_owned(),
     }
 }
 

@@ -1,7 +1,4 @@
-use tiny_skia::{
-    BlendMode as SkiaBlendMode, FilterQuality, IntRect, Mask, Pixmap, PixmapPaint,
-    PremultipliedColorU8, Transform,
-};
+use tiny_skia::{IntRect, Mask, Pixmap, PremultipliedColorU8};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba};
@@ -12,9 +9,8 @@ use crate::raster::cpu::replay::shape;
 use crate::raster::display_list::{
     DisplayList, EffectSource, PathData, PathFillRule, RoundedOutline,
 };
-use crate::raster::effects::{
-    clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
-};
+use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64, tint_alpha_mask_into_pixmap};
+use crate::raster::exact::{fade_seeded, store};
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::outline::{CanvasTransform, Outline};
 use crate::raster::paint;
@@ -377,7 +373,7 @@ impl CpuTinySkiaBackend<'_> {
     ) -> DesignResult<()> {
         let (mut shadow_pix, _sp_res) = self.alloc_pixmap_evicting(mask.width(), mask.height())?;
         tint_alpha_mask_into_pixmap(mask, spec.color, &mut shadow_pix);
-        composite_effect_pixmap(target, &shadow_pix, x, y, spec.blend_mode, clip);
+        paint::composite_custom_blend(target, &shadow_pix, x, y, 1.0, spec.blend_mode, clip);
         Ok(())
     }
 
@@ -512,12 +508,8 @@ impl CpuTinySkiaBackend<'_> {
         let backdrop = self.blurred_backdrop(dl, surfaces, blurs)?;
         let (target, clip) = surfaces.target_and_clip();
         let Some((region, bg_sub, _bg_res)) = backdrop else {
-            let pp = PixmapPaint {
-                opacity,
-                blend_mode: SkiaBlendMode::SourceOver,
-                quality: FilterQuality::Nearest,
-            };
-            target.draw_pixmap(0, 0, layer.as_ref(), &pp, Transform::identity(), clip);
+            let look = (opacity, BlendMode::Normal, self.rounding);
+            paint::composite_layer(target, layer, [0; 2], look, clip);
             return Ok(());
         };
 
@@ -702,38 +694,24 @@ fn lerp_into_mask(
     let min_y = region.min_y as usize;
     let mask_data = shape.data();
     let clip_data = matching_clip(clip, target).map(Mask::data);
-    let src_pixels = blurred.pixels();
-    let dst_pixels = target.pixels_mut();
+    let opacity = store(opacity);
+    let src_pixels = blurred.data().as_chunks::<4>().0;
+    let dst_pixels = target.data_mut().as_chunks_mut::<4>().0;
 
     for ly in 0..region.height() as usize {
         let dst_row = (min_y + ly) * dst_stride;
         let src_row = ly * src_stride;
         for lx in 0..src_stride {
-            let mut cov = mask_data[src_row + lx];
-            if cov == 0 {
-                continue;
+            let mut covered = mask_data[src_row + lx];
+            let at = dst_row + min_x + lx;
+            if let Some(clip) = clip_data {
+                covered = paint::covered_by(covered, clip[at]);
             }
-            let dst_idx = dst_row + min_x + lx;
-            if let Some(cd) = clip_data {
-                cov = ((u16::from(cov) * u16::from(cd[dst_idx]) + 127) / 255) as u8;
-                if cov == 0 {
-                    continue;
-                }
+            if covered > 0 {
+                let below = dst_pixels[at];
+                let glass = fade_seeded(src_pixels[src_row + lx], below, opacity);
+                dst_pixels[at] = paint::mixed(glass, below, covered);
             }
-            let t = (f32::from(cov) / 255.0) * opacity;
-            let sp = src_pixels[src_row + lx];
-            let dp = dst_pixels[dst_idx];
-            let lerp_u8 = |d: u8, s: u8| -> u8 {
-                (f32::from(d) * (1.0 - t) + f32::from(s) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
-            let na = lerp_u8(dp.alpha(), sp.alpha());
-            let nr = lerp_u8(dp.red(), sp.red()).min(na);
-            let ng = lerp_u8(dp.green(), sp.green()).min(na);
-            let nb = lerp_u8(dp.blue(), sp.blue()).min(na);
-            dst_pixels[dst_idx] = PremultipliedColorU8::from_rgba(nr, ng, nb, na)
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
 }

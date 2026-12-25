@@ -27,6 +27,7 @@ use super::geometry::{
     decode_vector_network_blob_into_reservation, decompose_wire_transform,
 };
 use super::import_pass::ImportPurpose;
+use super::layer_kinds::kind_from_wire;
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_for, paint_from_kiwi, resolve_imported_image_hash};
@@ -208,8 +209,6 @@ pub(super) fn project_node_record_from_nc(
         Some("icon") if !has_outline() => NodeKind::Icon,
         Some("image") => NodeKind::Image,
         _ => match raw_type {
-            "SECTION" => NodeKind::Section,
-            "GROUP" => NodeKind::Group,
             "FRAME" if is_state_group => NodeKind::ComponentSet,
             "FRAME"
                 if resize_to_fit
@@ -217,20 +216,8 @@ pub(super) fn project_node_record_from_nc(
             {
                 NodeKind::Group
             }
-            "FRAME" => NodeKind::Frame,
-            "RECTANGLE" => NodeKind::Rectangle,
-            "ROUNDED_RECTANGLE" => NodeKind::RoundedRectangle,
-            "ELLIPSE" => NodeKind::Ellipse,
-            "LINE" => NodeKind::Line,
-            "REGULAR_POLYGON" => NodeKind::Polygon,
-            "STAR" => NodeKind::Star,
-            "VECTOR" => NodeKind::Vector,
-            "BOOLEAN_OPERATION" => NodeKind::BooleanOperation,
-            "TEXT" => NodeKind::Text,
-            "TEXT_PATH" => NodeKind::TextPath,
-            "SYMBOL" => NodeKind::Component,
-            "INSTANCE" => NodeKind::Instance,
-            _ => NodeKind::Frame,
+            // `unsaid` reports the kinds that have no word.
+            _ => kind_from_wire(raw_type).unwrap_or(NodeKind::Frame),
         },
     };
 

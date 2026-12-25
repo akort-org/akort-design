@@ -84,10 +84,29 @@ impl<'a> Parser<'a> {
             }
 
             self.check_list(&node, &start_tok)?;
+            self.check_slice(&node, &start_tok)?;
             Ok(self.finish_node(node, start_tok))
         })();
         self.leave_depth();
         res
+    }
+
+    fn check_slice(&self, node: &NodeRecord, start: &Token) -> DesignResult<()> {
+        if node.kind != NodeKind::Slice {
+            return Ok(());
+        }
+        let has_look = !(node.fills.is_empty()
+            && node.strokes.is_empty()
+            && node.effects.is_empty()
+            && node.style_refs.is_empty());
+        let message = if has_look {
+            "a slice draws nothing, so it has no fill, stroke, effect or style"
+        } else if !node.children.is_empty() {
+            "a slice holds no layers; it marks what lies below it"
+        } else {
+            return Ok(());
+        };
+        Err(self.error_at(start, message.to_owned(), None))
     }
 
     /// A list cannot say more lines than its text has.

@@ -15,6 +15,7 @@ mod import_pass;
 mod import_resources;
 mod instance_root;
 pub(crate) mod internal_components;
+mod layer_kinds;
 mod layout;
 mod legacy_upgrade;
 mod lost_thumbnails;

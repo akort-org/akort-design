@@ -7,6 +7,7 @@ use super::blob_table::rows_of;
 use super::component_props::parse_wire_guid_str;
 use super::guides;
 use super::instance_root::is_root_row;
+use super::layer_kinds::kind_from_wire;
 use super::stroke_looks::has_own_resting_weights;
 use super::utf::guid_from_kiwi;
 
@@ -55,6 +56,8 @@ const KINDS: [Kind; 4] = [
 const GUIDES: &str = "GuidesNotInText";
 const GUIDES_MESSAGE: &str = "the guides of a page, or those that an instance gives to a layer in it, cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone";
 
+const UNKNOWN_KIND: &str = "LayerKindNotInText";
+const UNKNOWN_KIND_MESSAGE: &str = "the language has no word for layers such as widgets, tables or stickies; the text shows a frame, and once that is edited, the built file has a frame too";
 const RESTING_WEIGHTS: &str = "RestingSideWeightsNotInText";
 const RESTING_WEIGHTS_MESSAGE: &str = "stroke widths of single sides that are stored and do not apply cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone, which looks the same";
 
@@ -68,6 +71,15 @@ fn says_something(value: &KiwiValue) -> bool {
         KiwiValue::Array(items) => !items.is_empty(),
         KiwiValue::Object(fields) => !fields.is_empty(),
         _ => true,
+    }
+}
+
+/// Records the layer `guid` if the text shows it as a frame, because its kind has no word.
+pub(super) fn report_kind(nc: &KiwiValue, guid: WireGuid, diagnostics: &mut ImportDiagnostics) {
+    let kind = nc.field("type").and_then(KiwiValue::as_str);
+    if kind.is_some_and(|kind| kind_from_wire(kind).is_none()) {
+        let node = guid.to_string();
+        diagnostics.record(UNKNOWN_KIND, UNKNOWN_KIND_MESSAGE, Some(&node));
     }
 }
 

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::ir::{
     END_RADIUS, EffectKind, EffectValue, EffectWord, InstanceOverride, LayerOverride, LineList,
-    NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData, VariableDef, WireGuid,
-    canonical_list,
+    NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData, VariableDef,
+    WireGuid, canonical_list,
 };
 use crate::kiwi::schema_table::KiwiValue;
 
@@ -63,6 +63,9 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
             &stored.instance_overrides,
             level,
         );
+    }
+    if level < 9 && own.kind == NodeKind::Frame && stored.kind == NodeKind::Slice {
+        own.kind = NodeKind::Slice;
     }
     (own != *node).then_some(own)
 }

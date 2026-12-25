@@ -41,6 +41,8 @@ pub enum NodeKind {
     Icon,
     Image,
     TextPath,
+    /// A part of the page that is exported on its own; it draws nothing.
+    Slice,
 }
 
 impl NodeKind {
@@ -48,7 +50,12 @@ impl NodeKind {
     pub(crate) const fn has_single_outline(self) -> bool {
         !matches!(
             self,
-            Self::Group | Self::BooleanOperation | Self::Text | Self::TextPath | Self::Icon
+            Self::Group
+                | Self::BooleanOperation
+                | Self::Text
+                | Self::TextPath
+                | Self::Icon
+                | Self::Slice
         )
     }
 }

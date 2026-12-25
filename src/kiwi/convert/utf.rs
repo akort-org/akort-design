@@ -672,6 +672,7 @@ pub(super) fn export_node_base_props(
         NodeKind::BooleanOperation => "BOOLEAN_OPERATION",
         NodeKind::Text => "TEXT",
         NodeKind::TextPath => "TEXT_PATH",
+        NodeKind::Slice => "SLICE",
         NodeKind::Component => "SYMBOL",
         NodeKind::Instance => "INSTANCE",
     };

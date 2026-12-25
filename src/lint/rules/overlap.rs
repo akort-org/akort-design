@@ -157,7 +157,9 @@ pub fn detect_overlaps_scoped_with_limits(
             let Some(child_inst) = resolved.instances.get(child_occ) else {
                 continue;
             };
-            if !child_inst.effective_node.visible || child_inst.effective_node.is_artboard {
+            let child = &child_inst.effective_node;
+            // A slice lies over the layers that it marks.
+            if !child.visible || child.is_artboard || child.kind == NodeKind::Slice {
                 continue;
             }
             let Some(bx) = resolved.layout.get(child_occ).copied() else {

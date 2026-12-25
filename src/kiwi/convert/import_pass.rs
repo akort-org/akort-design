@@ -607,6 +607,7 @@ pub(super) fn import_fig_inner(
         )?;
         if purpose == ImportPurpose::Editable {
             unsaid::report(&nc, guid, &mut unsaid_fields);
+            unsaid::report_kind(&nc, guid, &mut unsaid_fields);
         }
         if purpose == ImportPurpose::RenderOnly {
             render_facts::capture(&nc, guid, &mut facts, budget, &mut facts_res)?;

@@ -42,8 +42,8 @@ use self::charge::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, DiagnosticIndex,
-    ExportPreset, ExportValue, ImageFilters, ImageScaleMode, MaskKind, NodeId, OccurrenceId,
-    StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
+    ExportPreset, ExportValue, ImageFilters, ImageScaleMode, MaskKind, NodeId, NodeKind,
+    OccurrenceId, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::raster::exact::image_levels::QuarterTurns;
@@ -830,6 +830,11 @@ pub(crate) fn record_node_display_list(
         target.parent_origin,
         Some(root_world_ts),
     )?;
+    let node = &target.occ.node;
+    if node.kind == NodeKind::Slice {
+        let message = "a slice draws nothing itself; an export of it in Figma shows the part of the page below it, which is not drawn here";
+        ctx.emit_diag("SliceNotDrawn", node.id.as_str(), message.to_owned())?;
+    }
     move_page_bounds(&mut ctx.builder.commands, origin);
     if let Some(underlay) = record_scene::record_underlay(&mut ctx, target, origin)? {
         ctx.builder.set_underlay(underlay);

@@ -706,6 +706,7 @@ fn node_keyword(node: &NodeRecord) -> &'static str {
         NodeKind::Icon => "icon",
         NodeKind::Image => "image",
         NodeKind::TextPath => "text-path",
+        NodeKind::Slice => "slice",
     }
 }
 

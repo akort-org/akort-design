@@ -510,6 +510,7 @@ impl<'a> Projector<'a> {
             | NodeKind::Polygon
             | NodeKind::Line
             | NodeKind::BooleanOperation
+            | NodeKind::Slice
             | NodeKind::Icon => {
                 if let Some(asset) = self.resolve_valid_fallback_asset(node, source_node_id) {
                     LayerJson::Image {

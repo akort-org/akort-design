@@ -519,6 +519,7 @@ pub(super) fn parse_node_keyword(kw: &str) -> Option<(NodeKind, bool)> {
         "vector" => Some((NodeKind::Vector, false)),
         "text" => Some((NodeKind::Text, false)),
         "text-path" => Some((NodeKind::TextPath, false)),
+        "slice" => Some((NodeKind::Slice, false)),
         "icon" => Some((NodeKind::Icon, false)),
         "image" => Some((NodeKind::Image, false)),
         "instance" => Some((NodeKind::Instance, false)),

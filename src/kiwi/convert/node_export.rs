@@ -32,6 +32,7 @@ use super::compile_pass::{
 };
 use super::component_props_merge::merge_raw_component_prop_assignments;
 use super::geometry::{compose_export_transform, find_compiled_geometry, transforms_approx_eq};
+use super::layer_kinds::strip_slice;
 use super::layout::{
     align_to_child_align_self_wire, build_grid_tracks_kiwi, constraint_to_wire,
     emit_grid_child_align, extract_grid_track_guids, reconcile_grid_anchors_on_nc, stack_fields,
@@ -779,6 +780,9 @@ fn export_one_node(
         s.alloc,
     )?;
     write_root_row(&mut nc, doc, node);
+    if node.kind == NodeKind::Slice {
+        strip_slice(&mut nc, raw_ref);
+    }
     merge_raw_component_prop_assignments(&mut nc, raw_ref, c.proj_ctx, budget, &mut nc_res)?;
     export_node_plugins(
         &mut nc,

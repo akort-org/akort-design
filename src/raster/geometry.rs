@@ -95,9 +95,11 @@ pub(super) fn build_node_path_checked(
                 truncated,
             ))
         }
-        NodeKind::BooleanOperation | NodeKind::Text | NodeKind::TextPath | NodeKind::Icon => {
-            Ok((None, false))
-        }
+        NodeKind::BooleanOperation
+        | NodeKind::Text
+        | NodeKind::TextPath
+        | NodeKind::Icon
+        | NodeKind::Slice => Ok((None, false)),
     }
 }
 

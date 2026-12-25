@@ -300,6 +300,7 @@ fn node_kind_slug(kind: NodeKind) -> &'static str {
         NodeKind::Icon => "icon",
         NodeKind::Image => "image",
         NodeKind::TextPath => "text-path",
+        NodeKind::Slice => "slice",
     }
 }
 

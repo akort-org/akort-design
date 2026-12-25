@@ -150,6 +150,17 @@ impl DisplayList {
         is_rect && self.rounded_rect(path).is_none()
     }
 
+    /// Whether no part of a path lies beside its node, which has the corners 0 and `node_size`.
+    pub fn is_in_its_node(&self, path: PathId, node_size: [f32; 2]) -> bool {
+        /// Rounding of positions, in units.
+        const SLACK: f32 = 1e-3;
+        self.paths.get(path.0 as usize).is_some_and(|path| {
+            let [x0, y0, x1, y1] = path.bounds;
+            let [width, height] = node_size;
+            x0.min(y0) >= -SLACK && x1 <= width + SLACK && y1 <= height + SLACK
+        })
+    }
+
     /// What `path` was built from, for fills, clips and masks; the ring and the clip of a `StrokePath` stay cubic.
     pub fn rounded_rect(&self, path: PathId) -> Option<RoundedOutline> {
         find(&self.rounded_rects, path)

@@ -139,6 +139,15 @@ impl NodeBox {
         ])
     }
 
+    /// The upper left and the lower right corner in 1/[`UNITS_PER_TEXEL`] texel, like [`Self::upright_units`].
+    pub(super) fn upright_corners(&self) -> Option<[[i32; 2]; 2]> {
+        let axes = self.upright_units()?;
+        let clamped = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        let first = axes.map(|[corner, side]| clamped(corner.min(corner + side)));
+        let last = axes.map(|[corner, side]| clamped(corner.max(corner + side)));
+        Some([first, last])
+    }
+
     /// Composes the box with `paint`, which maps it to the paint; not finite for a box without area.
     pub fn paint_space(&self, paint: Affine) -> PaintSpace {
         let determinant = self.across.cross(self.down);

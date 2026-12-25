@@ -446,6 +446,7 @@ pub fn draw_fill_path(
     paint: DrawPaint<'_>,
 ) -> DesignResult<()> {
     let is_sharp_rect = dl.is_sharp_rect(path);
+    let is_cut = dl.is_in_its_node(path, paint.node_size);
     let path = path_data(dl, path)?;
     if path.is_empty() {
         return Ok(());
@@ -459,7 +460,12 @@ pub fn draw_fill_path(
             paint.node_size,
             paint.blend_mode,
         ),
-        Some(ready) => fill_path(session, path, fill_rule, &ready, paint.blend_mode),
+        Some(mut ready) => {
+            if let Some(kernel) = &mut ready.uniform.cubic {
+                kernel.is_cut = is_cut;
+            }
+            fill_path(session, path, fill_rule, &ready, paint.blend_mode)
+        }
         None => Ok(()),
     }
 }

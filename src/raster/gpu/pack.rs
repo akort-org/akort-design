@@ -302,7 +302,14 @@ impl PaintUniform {
         if let Some(kernel) = &self.cubic {
             out.write_vec4_f32([kernel.width.recip(), kernel.parameter, 0.0, 0.0])?;
             let [reach, texels_per_px] = [kernel.reach, kernel.texels_per_px];
-            for values in [[reach, texels_per_px, self.cubic_texel, 0], [0; 4], [0; 4]] {
+            let node = kernel.node.filter(|_| kernel.is_cut);
+            let is_cut = i32::from(node.is_some());
+            let [[left, top], [right, bottom]] = node.unwrap_or_default();
+            for values in [
+                [reach, texels_per_px, self.cubic_texel, is_cut],
+                [left, top, right, bottom],
+                [0; 4],
+            ] {
                 out.write_vec4_u32(values.map(i32::cast_unsigned))?;
             }
             return Ok(());

@@ -147,7 +147,11 @@ impl ImageSpace {
             let kernel = CubicKernel::new(per_px, turns.size(size)[1], c.hypot(d))?;
             space.is_finite().then_some(Self {
                 position: ImagePosition::Turned(space),
-                cubic: Some(CubicKernel { origin, ..kernel }),
+                cubic: Some(CubicKernel {
+                    origin,
+                    node: node.upright_corners(),
+                    ..kernel
+                }),
                 card: None,
                 ..nearest
             })
@@ -218,6 +222,12 @@ impl ImageSpace {
         };
         let cubic = self.cubic.map(|kernel| CubicKernel {
             origin: [0, 1].map(|axis: usize| kernel.origin[axis].saturating_add(origin[axis])),
+            node: kernel.node.map(|corners| {
+                corners.map(|corner| {
+                    let moved = |axis: usize| origin[axis].saturating_mul(UNITS_PER_TEXEL);
+                    [0, 1].map(|axis: usize| corner[axis].saturating_sub(moved(axis)))
+                })
+            }),
             ..kernel
         });
         Self {
@@ -246,7 +256,11 @@ impl ImageSpace {
         let ImagePosition::Turned(space) = &self.position else {
             return None;
         };
-        let place = space.at(kernel.point(canvas_texel, pass));
+        let point = kernel.point(canvas_texel, pass);
+        if kernel.cuts(point) {
+            return None;
+        }
+        let place = space.at(point);
         if self.is_empty_outside && !place.iter().all(|at| (0.0..1.0).contains(at)) {
             return None;
         }

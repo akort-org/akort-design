@@ -391,7 +391,14 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     let first = floor(pos) - vec2<f32>(into_px);
     // Sixteenths of a texel, which f32 holds exactly.
     let offset = min((sample_offset(s) - vec2<f32>(0.5)) * half, vec2<f32>(1.0));
-    var place = paint_point(first + vec2<f32>(half) + offset);
+    let point = first + vec2<f32>(half) + offset;
+    if (u.image_y.w != 0u) {
+        let units = vec2<i32>(point * TEXEL_TO_STEPS);
+        if (any(units < u.image_from.xy) || any(units >= u.image_from.zw)) {
+            return vec4<f32>(0.0);
+        }
+    }
+    var place = paint_point(point);
     if (has_flag(PAINT_FLAG_EMPTY_OUTSIDE) && (any(place < vec2<f32>(0.0)) || any(place >= vec2<f32>(1.0)))) {
         return vec4<f32>(0.0);
     }

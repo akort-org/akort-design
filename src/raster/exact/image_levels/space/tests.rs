@@ -555,3 +555,37 @@ fn an_image_is_turned_before_it_is_placed() {
     );
     assert_eq!(QuarterTurns::of_degrees(45.0), None);
 }
+
+#[test]
+fn a_filtered_image_on_a_circle_ends_at_the_box_of_its_node() {
+    // Cell `fill-24` at 1x: pixel 408, 148 is half covered, and Figma's image reaches it in two of four passes.
+    let node_to_canvas = Affine::new([2.0, 0.0, 0.0, 2.0, 2.0 * 396.5, 2.0 * 148.5]);
+    let sampling = ImageSampling::Cubic { texels_per_px: 2 };
+    for origin in [[0; 2], [700, 290]] {
+        let placed = upright(ImagePlacement::Fill);
+        let levels = image([128, 96]);
+        let sampling = (sampling, [0; 2]);
+        let space = ImageSpace::sampled(node_to_canvas, [24.0; 2], levels, placed, sampling);
+        let space = space.unwrap().seen_from(origin);
+        let drawn = |at: [i32; 2], is_cut: bool| {
+            let kernel = space.cubic.unwrap();
+            let kernel = CubicKernel { is_cut, ..kernel };
+            let at = [at[0] - origin[0], at[1] - origin[1]];
+            let passes = [0, 1, 2, 3];
+            passes.map(|pass| {
+                space
+                    .filtered(&kernel, (at, pass), |_, _| [255; 4])
+                    .is_some()
+            })
+        };
+        // Offsets of 5, 7, 9 and 11 sixteenths of a pixel against an edge in its middle.
+        for texel in [[816, 296], [817, 297]] {
+            assert_eq!(drawn(texel, true), [false, false, true, true]);
+            assert_eq!(drawn(texel, false), [true; 4]);
+        }
+        assert_eq!(drawn([816, 344], true), [true, true, false, false]);
+        assert_eq!(drawn([792, 320], true), [false, true, false, true]);
+        assert_eq!(drawn([840, 320], true), [true, false, true, false]);
+        assert_eq!(drawn([816, 298], true), [true; 4]);
+    }
+}

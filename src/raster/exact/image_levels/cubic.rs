@@ -5,6 +5,7 @@
 //! texels per pixel: every pixel is within one level. Only an image that is drawn straight on the canvas,
 //! with nothing that cuts it and in normal mode, is filtered; the others are read texel by texel.
 
+use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::{FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS};
 
 /// Most texels that the filter reads to either side: measured at 33 and 67 texels per pixel, while at 4 it reads 5.
@@ -57,6 +58,13 @@ pub struct CubicKernel {
     pub texels_per_px: i32,
     /// Root texel of the canvas texel 0, which says where a pixel begins.
     pub origin: [i32; 2],
+    /// The first and the last corner of an upright node in 1/256 canvas texel.
+    pub node: Option<[[i32; 2]; 2]>,
+    /// Whether a pass paints nothing where its point lies beside `node`.
+    ///
+    /// A shape is covered by the samples of its canvas texels, but Figma draws the filtered image on the box of
+    /// the node, one point per output pixel. Half a pixel of a circle at its rim can so lack an image.
+    pub is_cut: bool,
 }
 
 impl CubicKernel {
@@ -78,6 +86,8 @@ impl CubicKernel {
             reach: reach as i32,
             texels_per_px: texels_per_px.into(),
             origin: [0; 2],
+            node: None,
+            is_cut: false,
         })
     }
 
@@ -90,6 +100,15 @@ impl CubicKernel {
             let offset = f32::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][axis]) / 16.0 - 0.5;
             (canvas_texel[axis] - into_px) as f32 + half + offset * half
         })
+    }
+
+    /// Whether nothing of the image is drawn at a [`Self::point`].
+    pub fn cuts(&self, point: [f32; 2]) -> bool {
+        let Some([first, end]) = self.node.filter(|_| self.is_cut) else {
+            return false;
+        };
+        let units = point.map(|v| (v * UNITS_PER_TEXEL as f32) as i32);
+        !(0..2).all(|axis: usize| (first[axis]..end[axis]).contains(&units[axis]))
     }
 
     fn weight(&self, distance: f32) -> f32 {

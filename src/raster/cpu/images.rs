@@ -50,6 +50,8 @@ pub(super) struct PaintGeometry<'p> {
     pub(super) shape: Shape<'p>,
     /// Whether the shape is a rect with four sharp corners.
     pub(super) is_sharp_rect: bool,
+    /// Whether a filtered image is left out beside the box of the node.
+    pub(super) is_cut: bool,
     /// Where the node of the paint lies, and the same as tiny-skia has it.
     pub(super) place: CanvasTransform,
     pub(super) transform: Transform,
@@ -412,6 +414,9 @@ impl CpuTinySkiaBackend<'_> {
             placed = self.place_image(image, place.to_canvas(), geom.node_size, [0; 2])?;
             if let Some(placed) = &mut placed {
                 placed.space = placed.space.seen_from(place.origin());
+                if let Some(kernel) = &mut placed.space.cubic {
+                    kernel.is_cut = geom.is_cut;
+                }
             }
         }
         if let Some(PlacedImage { variant, space }) = &placed

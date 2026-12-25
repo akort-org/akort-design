@@ -731,7 +731,11 @@ pub(super) fn emit_internal_canvas_resources(
             ctx.resolve_var_guid,
         )
         .map_err(|why| DesignError::Validation(format!("style `{style_name}`: {why}")))?;
-        if !style.paints.is_empty() {
+        let sample =
+            raw.filter(|_| matches!(style.kind, SharedStyleKind::Effect | SharedStyleKind::Grid));
+        if let Some(sample) = sample.and_then(|raw| raw.field("fillPaints")) {
+            s_nc.insert("fillPaints".to_owned(), sample.clone());
+        } else if !style.paints.is_empty() {
             let kp: Vec<KiwiValue> = style
                 .paints
                 .iter()

@@ -778,7 +778,7 @@ pub(super) fn style_matches_raw_nc(
     } else {
         raw_name.to_owned()
     };
-    let paints = if kind == SharedStyleKind::Text {
+    let paints = if kind != SharedStyleKind::Paint {
         Vec::new()
     } else {
         raw_nc
@@ -836,7 +836,7 @@ pub(super) fn style_matches_raw_nc(
     projected.normalize();
 
     let mut current = style.clone();
-    if current.kind == SharedStyleKind::Text {
+    if current.kind != SharedStyleKind::Paint {
         current.paints.clear();
     }
     for p in &mut current.paints {

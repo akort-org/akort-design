@@ -11,9 +11,9 @@ use super::envelope::{
 use super::sha256_canonical_json;
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, DocumentColorProfile, ModuleKind, NodeId, NodeRecord, OverrideValue, Paint,
-    PaintKind, PreservedFigData, SourceId, SplitProject, VariableCollection, VariableDef,
-    VariableMode, VariableValue, WireGuid,
+    AkDesignDocument, DocumentColorProfile, LayoutGuide, ModuleKind, NodeId, NodeRecord,
+    OverrideValue, Paint, PaintKind, PreservedFigData, SourceId, SplitProject, VariableCollection,
+    VariableDef, VariableMode, VariableValue, WireGuid,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(crate) use baselines_legacy::LegacyDigestMatcher;
@@ -330,6 +330,7 @@ fn compute_style_digests(
             for paint in &mut canonical_style.paints {
                 canonicalize_paint_token_refs(paint, &doc.collections);
             }
+            canonicalize_guide_token_refs(&mut canonical_style.guides, &doc.collections);
             if let Some(ts) = &mut canonical_style.text_style
                 && let Some(tok) = &mut ts.color_token
             {
@@ -411,10 +412,25 @@ fn canonicalize_paint_token_refs(
     }
 }
 
+fn canonicalize_guide_token_refs(
+    guides: &mut [LayoutGuide],
+    doc_collections: &BTreeMap<String, VariableCollection>,
+) {
+    let tokens = guides
+        .iter_mut()
+        .flat_map(|guide| guide.tokens.values_mut());
+    for token in tokens {
+        canonicalize_token_ref_str(token, doc_collections);
+    }
+}
+
 fn canonicalize_node_token_refs(
     node: &mut NodeRecord,
     doc_collections: &BTreeMap<String, VariableCollection>,
 ) {
+    if let Some(guides) = &mut node.guides {
+        canonicalize_guide_token_refs(&mut guides.layout, doc_collections);
+    }
     for paint in &mut node.fills {
         canonicalize_paint_token_refs(paint, doc_collections);
     }

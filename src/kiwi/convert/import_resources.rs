@@ -592,7 +592,8 @@ impl ImportResources {
                 "GRID" => SharedStyleKind::Grid,
                 _ => SharedStyleKind::Paint,
             };
-            let paints = if kind == SharedStyleKind::Text {
+            // Styles of other kinds have a paint only for their picture in the list of styles.
+            let paints = if kind != SharedStyleKind::Paint {
                 Vec::new()
             } else {
                 nc.field("fillPaints")

@@ -421,6 +421,7 @@ pub fn minimal_f37_project_with_owner(
             },
             spans: BTreeMap::new(),
             preservation_ref: None,
+            made_ids: Vec::new(),
         },
     );
     let mut digests = BTreeMap::new();

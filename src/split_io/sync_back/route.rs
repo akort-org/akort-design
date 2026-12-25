@@ -256,6 +256,7 @@ pub(super) fn new_empty_module(
         },
         spans: BTreeMap::new(),
         preservation_ref,
+        made_ids: Vec::new(),
     }
 }
 

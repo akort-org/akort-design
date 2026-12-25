@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+mod check_and_build;
 mod cli_mcp;
 mod git_recover;
 mod grouped_warnings;
@@ -82,11 +83,19 @@ pub(crate) fn run_bounded(mut cmd: Command, timeout: Duration, label: &str) -> C
     }
 }
 
-pub(crate) fn run_akort_ok(args: &[&str]) -> CmdOutput {
+pub(crate) fn run_akort(args: &[&str]) -> CmdOutput {
     let mut cmd = Command::new(AKORT_BIN);
     cmd.args(args);
+    run_bounded(
+        cmd,
+        CMD_TIMEOUT,
+        &format!("akort-design {}", args.join(" ")),
+    )
+}
+
+pub(crate) fn run_akort_ok(args: &[&str]) -> CmdOutput {
     let label = format!("akort-design {}", args.join(" "));
-    let out = run_bounded(cmd, CMD_TIMEOUT, &label);
+    let out = run_akort(args);
     assert!(
         out.status.success(),
         "{label} failed ({}): out={} err={}",

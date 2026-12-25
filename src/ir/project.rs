@@ -320,6 +320,9 @@ pub struct ParsedModule {
     pub document: AkDesignDocument,
     pub spans: BTreeMap<NodeId, SourceSpan>,
     pub preservation_ref: Option<String>,
+    /// The ids that the parser made from names, because the text states none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made_ids: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

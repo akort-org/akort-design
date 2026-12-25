@@ -340,6 +340,7 @@ fn f37_extract_preserves_legal_custom_token_alias_and_round_trips_strict() {
         document: brand_doc,
         spans: BTreeMap::new(),
         preservation_ref: None,
+        made_ids: Vec::new(),
     };
 
     let mut screen = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
@@ -401,6 +402,7 @@ fn f37_extract_preserves_legal_custom_token_alias_and_round_trips_strict() {
         },
         spans: BTreeMap::new(),
         preservation_ref: None,
+        made_ids: Vec::new(),
     };
 
     let page_mod = ParsedModule {
@@ -427,6 +429,7 @@ fn f37_extract_preserves_legal_custom_token_alias_and_round_trips_strict() {
         },
         spans: BTreeMap::new(),
         preservation_ref: None,
+        made_ids: Vec::new(),
     };
 
     let manifest = ProjectManifest {
@@ -610,6 +613,7 @@ fn f37_extract_rejects_cycles_and_invalid_use_aliases() {
         },
         spans: BTreeMap::new(),
         preservation_ref: None,
+        made_ids: Vec::new(),
     };
     let (trans_project, trans_digests) = minimal_f37_project_with_owner(
         "components/a.akdesign",

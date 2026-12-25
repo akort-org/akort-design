@@ -429,6 +429,7 @@ fn cold_load_preserves_unified_preserved_fig_data_fields() {
     let screen = ParsedModule {
         kind: ModuleKind::Screen,
         preservation_ref: Some("preservation/extra.json".to_owned()),
+        made_ids: Vec::new(),
         document: AkDesignDocument {
             nodes: BTreeMap::from([(
                 NodeId::new("home.board"),

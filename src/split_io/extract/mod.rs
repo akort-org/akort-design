@@ -295,6 +295,7 @@ pub fn extract_component_with_limits(
         },
         spans: BTreeMap::new(),
         preservation_ref: owner_module.preservation_ref.clone(),
+        made_ids: Vec::new(),
     };
 
     let mut updated_owner = owner_module.clone();

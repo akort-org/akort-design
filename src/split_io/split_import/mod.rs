@@ -620,5 +620,6 @@ fn new_parsed_module(
         },
         spans: BTreeMap::new(),
         preservation_ref: preservation_ref.map(ToOwned::to_owned),
+        made_ids: Vec::new(),
     }
 }

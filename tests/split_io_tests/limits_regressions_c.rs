@@ -586,6 +586,7 @@ fn f37_extract_rejects_forbidden_theme_and_non_project_token_or_style_aliases() 
         document: AkDesignDocument::default(),
         spans: BTreeMap::new(),
         preservation_ref: None,
+        made_ids: Vec::new(),
     };
 
     let mut via_binding = make_node("card.bind", "card.bind", NodeKind::Frame, "Bind");

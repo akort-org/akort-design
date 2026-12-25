@@ -20,7 +20,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, INTERNAL_COMPONENTS_PAGE_ID, ModuleKind, NodeId,
     NodeKind, PageMeta, ParseMode, ParsedModule, SlotDecl, SlotFill, SourceId, SourceSpan, UseDecl,
-    is_valid_source_id,
+    is_file_reference, is_valid_source_id,
 };
 use crate::lang::formatter::{
     IMPLICIT_PAGE_ID, IMPLICIT_PAGE_NAME, MISSING_ID_PREFIX, assign_missing_ids_for_targets,
@@ -200,6 +200,7 @@ impl<'a> Parser<'a> {
             });
         }
 
+        let mut made_ids = Vec::new();
         if !self.missing_node_ids.is_empty() || !self.missing_page_ids.is_empty() {
             let remap = assign_missing_ids_for_targets(
                 &mut self.doc,
@@ -209,6 +210,7 @@ impl<'a> Parser<'a> {
             if !remap.is_empty() {
                 self.apply_id_remap(&remap);
             }
+            made_ids = remap.into_values().collect();
         }
 
         self.doc.normalize();
@@ -223,6 +225,7 @@ impl<'a> Parser<'a> {
             document: self.doc,
             spans: self.spans,
             preservation_ref: self.preservation_ref,
+            made_ids,
         })
     }
 
@@ -494,7 +497,11 @@ impl<'a> Parser<'a> {
                             return Err(self.error_at(
                                 &id_tok,
                                 format!("invalid SourceId `{id_str}`"),
-                                Some("expected dot-kebab-case like `header.title`"),
+                                Some(if is_file_reference(&id_str) {
+                                    "this is the id of a .fig file, which `check --lossless` and `build` accept; an id of your own is dot-kebab-case like `header.title`"
+                                } else {
+                                    "expected dot-kebab-case like `header.title`"
+                                }),
                             ));
                         }
                         Ok((

@@ -40,7 +40,22 @@ pub fn dithered(color: [f32; 4], offset: f32) -> [f32; 4] {
     [red, green, blue, if is_opaque { 1.0 } else { alpha }]
 }
 
-/// S9 for an inner shadow blurred as a picture: `rest` is the part of the light that is missing, and the noise lies on that light.
+/// S9 for an inner shadow blurred as a picture of the light, which is stored with the noise on it; the shadow is what the stored light leaves.
+///
+/// Read from Figma's cells `in-ell` in `SHA-inner` and `ci-*-b6` in `N10-casters`, all in opaque black.
+pub fn under_light(ink: [f32; 4], light: f32, offset: f32) -> [f32; 4] {
+    let stored = if light <= 0.0 {
+        0
+    } else if light >= FULL_ALPHA {
+        255
+    } else {
+        store((light + offset).abs())
+    };
+    let shown = f32::from(255 - stored) / 255.0;
+    ink.map(|channel| channel * shown)
+}
+
+/// The same for a shadow from the lattice: `rest` is the part of the light that is missing.
 pub fn dithered_rest(ink: [f32; 4], rest: f32, offset: f32) -> [f32; 4] {
     let shown = if rest >= FULL_ALPHA {
         1.0

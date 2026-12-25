@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, dithered, dithered_rest};
+use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, dithered, under_light};
 
 /// Points at which the kernel is sampled along one axis.
 pub const TENT_POINTS: usize = 4;
@@ -96,7 +96,7 @@ pub struct TentTables {
     pub rows: Vec<[TentLine; PASS_COUNT]>,
     /// Of a turned shape, for which every column and row is empty.
     pub turned: Option<TurnedTent>,
-    /// See `dithered_rest`: so in the inner shadows of circles and of shapes whose sides do not run along the canvas.
+    /// See `under_light`: so in the inner shadows of circles and of shapes whose sides do not run along the canvas.
     pub is_noise_on_light: bool,
 }
 
@@ -396,7 +396,7 @@ impl TentTables {
     /// What a sample adds to the canvas before the store (S9).
     pub fn dithered(&self, ink: [f32; 4], strength: f32, offset: f32) -> [f32; 4] {
         if self.is_noise_on_light {
-            dithered_rest(ink, strength, offset)
+            under_light(ink, 1.0 - strength, offset)
         } else {
             dithered(ink.map(|channel| channel * strength), offset)
         }

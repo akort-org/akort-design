@@ -151,7 +151,7 @@ fn fs_tent(
     let noise = noise_at(noise_tile, texel);
     var source = dithered(unfused(u.color * strength), noise);
     if u.on_light != 0u {
-        source = dithered_rest(u.color, strength, noise);
+        source = under_light(u.color, unfused1(1.0 - strength), noise);
     }
     return blend_over_texel(u.blend_mode, source, textureLoad(backdrop, vec2<i32>(pos.xy), s));
 }

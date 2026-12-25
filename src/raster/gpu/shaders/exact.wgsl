@@ -26,6 +26,18 @@ fn dithered(color: vec4<f32>, noise: Noise) -> vec4<f32> {
     return vec4<f32>(shifted.rgb, select(shifted.a, 1.0, color.a >= FULL_ALPHA));
 }
 
+// `under_light` in store.rs: the shadow is what the stored light leaves.
+fn under_light(ink: vec4<f32>, light: f32, noise: Noise) -> vec4<f32> {
+    var stored = store(vec4<f32>(unfused1(abs(light + noise.offset)))).x;
+    if light <= 0.0 {
+        stored = 0u;
+    }
+    if light >= FULL_ALPHA {
+        stored = 255u;
+    }
+    return unfused(ink * units(vec4<u32>(255u - stored)));
+}
+
 // `dithered_rest` in store.rs: the noise lies on the light whose `rest` is the shadow.
 fn dithered_rest(ink: vec4<f32>, rest: f32, noise: Noise) -> vec4<f32> {
     return unfused(ink * select(unfused1(abs(rest - noise.offset)), 1.0, rest >= FULL_ALPHA));

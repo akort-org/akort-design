@@ -20,7 +20,7 @@ pub use resolve::{
 };
 pub use sampler::sampled;
 pub use store::{
-    dithered, dithered_rest, fade, fade_seeded, luminance, masked, over, store, tinted,
+    dithered, dithered_rest, fade, fade_seeded, luminance, masked, over, store, tinted, under_light,
 };
 
 #[cfg(test)]

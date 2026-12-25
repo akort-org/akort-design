@@ -8,7 +8,7 @@ use akort_design::raster::exact::lattice::{LatticeShadow, Silhouette};
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
 use akort_design::raster::exact::{
-    SAMPLE_OFFSETS_SIXTEENTHS, dithered, dithered_rest, over, store,
+    SAMPLE_OFFSETS_SIXTEENTHS, dithered, dithered_rest, over, store, under_light,
 };
 use akort_design::raster::gpu::ForcedSlices;
 
@@ -362,7 +362,7 @@ fn turned_cards_and_circles_have_the_shadows_of_the_rust_formula() {
             let offset = noise.at(x as u32, y as u32);
             let ink = [r * a, g * a, b * a, a];
             let sample = if is_inner {
-                dithered_rest(ink, strength, offset)
+                under_light(ink, 1.0 - strength, offset)
             } else {
                 dithered(ink.map(|channel| channel * strength), offset)
             };

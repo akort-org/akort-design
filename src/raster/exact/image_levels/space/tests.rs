@@ -86,13 +86,15 @@ fn places_equal_the_exact_fractions() {
     assert!(empty > 20);
 }
 
-/// The place of a sample by fractions, without the fixed point.
+/// The texel of a sample by fractions, without the fixed point; the line is moved off the edges as [`Line::settled_by`] does.
 fn exact_texel(line: Line, distance: i64, size: u32, rule: EdgeRule) -> i128 {
-    let numerator = (line.slope * i128::from(distance) + line.offset) * i128::from(size);
-    if numerator.rem_euclid(line.denominator) == 0 && takes_lower(line, rule) {
-        return numerator / line.denominator - 1;
-    }
-    numerator.div_euclid(line.denominator)
+    let Line {
+        slope,
+        offset,
+        denominator,
+    } = line.settled_by(size, rule).unwrap();
+    let place = (slope * i128::from(distance) + offset) << PLACE_BITS;
+    (place.div_euclid(denominator) * i128::from(size)) >> PLACE_BITS
 }
 
 #[test]
@@ -284,4 +286,40 @@ fn a_filtered_image_blends_its_texels_and_is_empty_beside_a_crop() {
     let nearest = nearest.unwrap();
     assert_eq!((nearest.cubic, nearest.level), (None, 0));
     assert_eq!(nearest.texel([4, 10], 0), None);
+}
+
+#[test]
+fn a_sample_just_past_an_edge_reads_the_texel_before_it() {
+    // The photo of a product card of dashstack at 2x: 824 x 656 px of an image of 1200 x 630 texels, whose
+    // samples lie 1/5248 texel past the edges at 653 and 368, and 3/5248 past those at 444, 759, 159 and 474.
+    let node_to_canvas = Affine::scale(4.0);
+    let image = ImageLevels::new([1200, 630]).unwrap();
+    let space =
+        ImageSpace::new(node_to_canvas, [412.0, 328.0], image, ImagePlacement::Fill).unwrap();
+    assert_eq!(space.level, 0);
+    let edges = |axis: usize| {
+        let mut found = Vec::new();
+        for place in 0..[1648, 1312][axis] {
+            for (pass, offset) in SAMPLE_OFFSETS_SIXTEENTHS.iter().enumerate() {
+                let steps = f64::from(place) + f64::from(offset[axis]) / 16.0;
+                let middle = [824.0, 656.0][axis];
+                let exact = (steps - middle) * 630.0 / 1312.0 + [600.0, 315.0][axis];
+                let past = exact - exact.round();
+                if (0.0..6e-4).contains(&past) {
+                    let mut at = [0; 2];
+                    at[axis] = place;
+                    let texel = space.texel(at, pass).unwrap()[axis];
+                    found.push((exact.round() as u32, f64::from(texel) < exact.round()));
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    };
+    let read =
+        |edges: &[(u32, bool)], edge: u32| edges.iter().find(|(at, _)| *at == edge).unwrap().1;
+    let (across, down) = (edges(0), edges(1));
+    assert!(read(&across, 653) && read(&down, 368));
+    assert!(!read(&across, 444) && !read(&across, 759));
+    assert!(!read(&down, 159) && !read(&down, 474));
 }

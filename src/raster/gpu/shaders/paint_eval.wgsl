@@ -32,6 +32,7 @@ const PAINT_FLAG_PREMULTIPLIED: u32 = 32768u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
 const STEP_TO_TEXELS: f32 = 0.00390625;
+const PLACE_STEPS: f32 = 2097152.0;
 
 // `raster/exact/gradient`: t = 1 in 1/256 of a table entry.
 const POSITION_ONE: u32 = 262144u;
@@ -282,6 +283,11 @@ fn mul_wide(a: u32, b: u32) -> vec2<u32> {
     return vec2<u32>((middle << 16u) | (low & 0xffffu), ah * bh + (across >> 16u) + (middle >> 16u));
 }
 
+// `sampled_texel` in raster/exact/image_levels/space.rs, for a place in 1/2^21 of the image.
+fn sampled_texel(place: u32, size: u32) -> u32 {
+    return mul_wide(place << 11u, size).y;
+}
+
 // `AxisMap::texel`: the texel at a place in 1/256 of a texel of the target, and 1 if it lies on the image.
 fn upright_texel(map: vec4<u32>, place: i32, axis: u32, size: u32) -> vec2<u32> {
     let distance = place - u.image_from[axis];
@@ -296,9 +302,7 @@ fn upright_texel(map: vec4<u32>, place: i32, axis: u32, size: u32) -> vec2<u32> 
     let moved_high = moved.y + map.y * steps - select(0u, map.x, distance < 0);
     let low = moved.x + map.z;
     let high = moved_high + map.w + select(0u, 1u, low < moved.x);
-    let carried = mul_wide(low, size).y;
-    let texel = mul_wide(high, size);
-    return vec2<u32>(texel.y + select(0u, 1u, texel.x + carried < carried), 1u);
+    return vec2<u32>(sampled_texel(high >> 11u, size), 1u);
 }
 
 // `turned_texel` in raster/exact/image_levels/space.rs.
@@ -306,8 +310,9 @@ fn turned_texel(place: f32, size: f32) -> vec2<u32> {
     let repeats = has_flag(PAINT_FLAG_REPEAT);
     let is_inside = repeats || (place >= 0.0 && place < 1.0);
     let wrapped = select(place, place - floor(place), repeats);
-    let texel = clamp(wrapped * size, 0.0, size - 1.0);
-    return vec2<u32>(u32(texel), select(0u, 1u, is_inside));
+    let steps = u32(clamp(wrapped, 0.0, 1.0) * PLACE_STEPS);
+    let texel = min(sampled_texel(min(steps, 0x1fffffu), u32(size)), u32(size) - 1u);
+    return vec2<u32>(texel, select(0u, 1u, is_inside));
 }
 
 // S12: the premultiplied texel under sample `s`, times the opacity of the paint.

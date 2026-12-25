@@ -16,7 +16,7 @@ use crate::ir::{
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
-    compile_fig_with_budget_and_limits,
+    compile_fig_with_budget_and_limits, missing_envelope,
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -852,6 +852,7 @@ impl DesignEngine {
             node_id: Some(node.as_str().to_owned()),
             message: link_target_missing(target),
         }));
+        diagnostics.extend(missing_envelope(&doc));
         let mut prepared = None;
         if let Some(resolved) = resolved_ref {
             let ctx = BakeContext {

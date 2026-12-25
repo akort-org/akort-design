@@ -17,6 +17,7 @@ use super::import_pass::{ImportPurpose, capture_thumbnails};
 use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
 use super::text::text_style_from_nc;
+use super::unsaid;
 use super::utf::guid_from_kiwi;
 use super::variables::import_variable_value;
 use super::wire_names::{NamedRecord, unique_names};
@@ -527,6 +528,9 @@ impl ImportResources {
                 continue;
             };
             let (nc, _nc_res) = decoder.whole(slice)?;
+            if self.purpose == ImportPurpose::Editable {
+                unsaid::report(&nc, guid, &mut self.diagnostics);
+            }
             let var_type = match nc.field("variableResolvedType").and_then(KiwiValue::as_str) {
                 Some("FLOAT") => VariableType::Float,
                 Some("STRING") => VariableType::String,
@@ -576,6 +580,9 @@ impl ImportResources {
             let Some(st) = nc.field("styleType").and_then(KiwiValue::as_str) else {
                 continue;
             };
+            if self.purpose == ImportPurpose::Editable {
+                unsaid::report(&nc, guid, &mut self.diagnostics);
+            }
             let kind = match st {
                 "TEXT" => SharedStyleKind::Text,
                 "EFFECT" => SharedStyleKind::Effect,

@@ -33,6 +33,7 @@ use super::paints::resolve_imported_image_hash;
 use super::render_facts;
 use super::scene_headers::{NodeDecoder, RecordSource};
 use super::text::links;
+use super::unsaid;
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
 };
@@ -306,6 +307,7 @@ pub(super) fn import_fig_inner(
     let mut guid_to_source_id: BTreeMap<WireGuid, Option<SourceId>> = BTreeMap::new();
     let mut used_node_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut used_source_ids: BTreeSet<SourceId> = BTreeSet::new();
+    let mut unsaid_fields = ImportDiagnostics::default();
     let mut canvas_entries: Vec<(String, WireGuid, NodeId, String, Option<ColorRgba>)> = Vec::new();
     let mut children_by_parent: BTreeMap<WireGuid, Vec<(String, WireGuid)>> = BTreeMap::new();
     let mut parent_stack_modes: BTreeMap<WireGuid, &'static str> = BTreeMap::new();
@@ -437,6 +439,9 @@ pub(super) fn import_fig_inner(
                 None
             };
             canvas_entries.push((order_key, guid, node_id, name, background));
+            if purpose == ImportPurpose::Editable {
+                unsaid::report(&nc, guid, &mut unsaid_fields);
+            }
             capture_preserved_fields(
                 &schema,
                 &nc,
@@ -610,6 +615,9 @@ pub(super) fn import_fig_inner(
             budget,
             &mut preserved_reservation,
         )?;
+        if purpose == ImportPurpose::Editable {
+            unsaid::report(&nc, guid, &mut unsaid_fields);
+        }
         if purpose == ImportPurpose::RenderOnly {
             render_facts::capture(&nc, guid, &mut facts, budget, &mut facts_res)?;
         }
@@ -663,6 +671,7 @@ pub(super) fn import_fig_inner(
     import_diagnostics.merge(asset_diagnostics);
     import_diagnostics.merge(absent_refs.into_diagnostics());
     import_diagnostics.merge(projection_diagnostics.into_inner());
+    import_diagnostics.merge(unsaid_fields);
     if purpose == ImportPurpose::Editable {
         let report = |code: &str, message: &str, node: Option<&str>| {
             import_diagnostics.record(code, message, node);

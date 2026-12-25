@@ -9,11 +9,11 @@ use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
 };
 use akort_design::raster::exact::{FigmaRounding, masked, unpremultiply};
-use akort_design::raster::gpu::MAX_GPU_TEXEL_OPS;
 use akort_design::raster::gpu::flatten::{
     FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
 };
 use akort_design::raster::gpu::replay_state::{FrameArea, clip_sync_cost, fan_cost};
+use akort_design::raster::gpu::{MAX_FLATTEN_VERTICES_PER_FRAME, MAX_GPU_TEXEL_OPS};
 use akort_design::raster::{RenderBackend, RequestMemoryBudget};
 use tiny_skia::{Path, PathBuilder, Rect};
 
@@ -470,20 +470,23 @@ fn nested_clips_over_the_cap_fail_and_leave_the_runtime_usable() {
     };
     let rounded = || rounded_rect([width, height], 32.0);
     let page = Rect::from_xywh(0.0, 0.0, width, height).unwrap();
-    for (name, path) in [
-        ("skinny triangle", skinny_triangle()),
-        ("ellipse", PathBuilder::from_oval(page).unwrap()),
+    let texels = ("MAX_GPU_TEXEL_OPS", MAX_GPU_TEXEL_OPS);
+    let vertices = (
+        "MAX_FLATTEN_VERTICES_PER_FRAME",
+        MAX_FLATTEN_VERTICES_PER_FRAME as u64,
+    );
+    for (name, path, cap) in [
+        ("skinny triangle", skinny_triangle(), texels),
+        // Its many rows meet the cap on vertices at 1x first.
+        ("ellipse", PathBuilder::from_oval(page).unwrap(), vertices),
     ] {
-        // Too many even for the one texel per pixel that the last attempt has.
-        let rendered = render_list(&nested(path, NESTED_CLIPS), CANVAS, 4.0);
+        // Too many for any of sixteen slices, and for the one texel per pixel that the last attempt has.
+        let clips = 2 * NESTED_CLIPS;
+        let rendered = render_list(&nested(path, clips), CANVAS, 4.0);
         let Err(DesignError::LimitExceeded { limit, actual, max }) = rendered else {
-            panic!("{name}: {NESTED_CLIPS} clips did not hit a limit");
+            panic!("{name}: {clips} clips did not hit a limit");
         };
-        assert_eq!(
-            (limit, max),
-            ("MAX_GPU_TEXEL_OPS", MAX_GPU_TEXEL_OPS),
-            "{name}"
-        );
+        assert_eq!((limit, max), cap, "{name}");
         assert!(actual > max, "{name}: {actual}");
 
         // Rounded rects are marked only next to their corners, so any number of them stays cheap.

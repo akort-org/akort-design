@@ -45,7 +45,7 @@ pub const MAX_GPU_TEXEL_OPS: u64 = 8_000_000_000;
 /// Name of [`MAX_GPU_TEXEL_OPS`] in errors.
 const WORK_LIMIT: &str = "MAX_GPU_TEXEL_OPS";
 /// Most slices into which a frame is cut because of its texel work alone.
-const MAX_WORK_SLICES: usize = 4;
+const MAX_WORK_SLICES: usize = 16;
 /// Hard cap on vertices produced by flattening one path.
 pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 500_000;
 /// Hard cap on triangles produced by flattening one path.

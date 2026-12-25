@@ -17,7 +17,7 @@ use super::harness::{Canvas, Gpu, PHOTO, View, assert_exact, fill, list, rect_pa
 /// Two tiles across and five down on the canvas, the last ones not whole.
 const SIZE: [u32; 2] = [420, 1210];
 /// Columns and rows.
-const GRIDS: [[u32; 2]; 4] = [[1, 2], [1, 5], [2, 1], [2, 3]];
+const GRIDS: [[u32; 2]; 5] = [[1, 2], [1, 5], [2, 1], [2, 3], [2, 5]];
 /// Where scenes lie, in output pixels: across each cut of 256 pixels.
 const PLACES: [[f32; 2]; 5] = [
     [150.3, 180.6],

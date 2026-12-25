@@ -163,6 +163,29 @@ fn a_frame_is_cut_smaller_at_most_twice() {
 }
 
 #[test]
+fn slices_that_share_the_work_double_up_to_sixteen_whatever_the_shape_of_the_canvas() {
+    let (dl, budget) = (list(|_| ()), RequestMemoryBudget::new(MIB));
+    for (size, expected) in [
+        ([2048, 2048], vec![1, 2, 4, 8, 16]),
+        ([256, 4096], vec![1, 2, 4, 8, 16]),
+        ([4096, 256], vec![1, 2, 4, 8, 16]),
+        // Five tiles down and three across.
+        ([700, 1200], vec![1, 2, 4, 5, 10, 12]),
+    ] {
+        let target = target([1.0, 0.0, 0.0], 1.0, size);
+        let mut planner = SlicePlanner::new(&dl, &target, &budget, 8192, u64::MAX);
+        let mut plan = SlicePlan::whole(size.map(|side| 2 * side));
+        let mut counts = vec![1];
+        while let Some(lighter) = planner.lighter(&plan).unwrap() {
+            assert!(lighter.splits_work, "{size:?}");
+            counts.push(lighter.slices.len());
+            plan = lighter;
+        }
+        assert_eq!(counts, expected, "{size:?}");
+    }
+}
+
+#[test]
 fn every_step_down_names_the_limit() {
     let factors = [ReplayAttempt::Double, ReplayAttempt::Single].map(ReplayAttempt::factor);
     assert_eq!(factors, [2, 1]);
@@ -505,8 +528,8 @@ fn blends_over_the_whole_frame_that_exceed_the_work_cap_stay_at_2x_in_slices() {
 fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
     const BLURS: usize = 4;
     const CLIPS: usize = 400;
-    // Too many even for the largest of the slices that share the work.
-    const BLENDS: usize = 170;
+    // Too many for any slice, because they all lie in one tile, but not at 1x.
+    const BLENDS: usize = 2500;
     let Some(mut rig) = Rig::new("a_failed_double_size_pass") else {
         return;
     };
@@ -554,8 +577,12 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
         for _ in 0..CLIPS {
             b.push_cmd(PaintCmd::PopClip).unwrap();
         }
+        let corner = Rect::from_xywh(0.0, 0.0, 256.0, 256.0).unwrap();
+        let corner = b
+            .push_tiny_skia_path(&PathBuilder::from_rect(corner))
+            .unwrap();
         for _ in 0..BLENDS {
-            let mut blend = fill(page);
+            let mut blend = fill(corner);
             if let PaintCmd::FillPath { blend_mode, .. } = &mut blend {
                 *blend_mode = BlendMode::Multiply;
             }

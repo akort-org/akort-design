@@ -148,15 +148,15 @@ impl<'d> SlicePlanner<'d> {
                 ..failed.clone()
             }));
         }
-        let wanted = 2 * count;
-        if wanted > MAX_WORK_SLICES {
+        let wanted = (2 * count).min(MAX_WORK_SLICES);
+        if wanted <= count {
             return Ok(None);
         }
         let (wanted, limits) = (wanted as u32, self.limits());
         let slicer = self.slicer()?;
         // Slices are cut between tiles, of which a flat canvas has too few rows.
-        for grid in [[1, wanted], [2, wanted / 2]] {
-            let plan = slicer.forced(grid, limits)?;
+        for halvings in 0..=wanted.ilog2() {
+            let plan = slicer.forced([1 << halvings, wanted >> halvings], limits)?;
             let fits = |plan: &SlicePlan| plan.bytes.is_some_and(|bytes| bytes <= limits.bytes);
             if let Some(plan) = plan.filter(|plan| fits(plan) && plan.slices.len() > count) {
                 return Ok(Some(SlicePlan {

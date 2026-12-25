@@ -91,7 +91,7 @@ impl FromStr for ResolvedRenderBackend {
 }
 
 /// Whose rounding to reproduce: Figma's Export button or a plugin's `exportAsync`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FigmaRounding {
     Export,

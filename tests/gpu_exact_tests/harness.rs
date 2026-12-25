@@ -65,7 +65,7 @@ impl Sprite {
     /// The bytes of a texel as they are uploaded for the Export button.
     pub fn premultiplied(self, at: [u32; 2]) -> [u8; 4] {
         let [r, g, b, a] = self.straight(at);
-        Premultiply::Rounded.texel([r, g, b, a])
+        Premultiply::Stored(FigmaRounding::Export).texel([r, g, b, a])
     }
 }
 

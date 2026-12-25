@@ -106,6 +106,13 @@ fn units(bytes: vec4<u32>) -> vec4<f32> {
     return bitcast<vec4<f32>>(select(vec4<u32>(0u), bits, bytes > vec4<u32>(0u)));
 }
 
+// The bytes / 255 that the next draw reads, which are half floats in export mode.
+fn read_units(bytes: vec4<u32>, is_half: bool) -> vec4<f32> {
+    let unit = units(bytes);
+    let half = (bitcast<vec4<u32>>(unit) + vec4<u32>(0x1000u)) & vec4<u32>(0xffffe000u);
+    return select(unit, bitcast<vec4<f32>>(half), is_half);
+}
+
 // Correctly rounded n / d for normal positive values with n <= d; zero n gives zero.
 fn div_exact(n: f32, d: f32) -> f32 {
     if n <= 0.0 {

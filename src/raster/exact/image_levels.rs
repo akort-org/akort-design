@@ -13,7 +13,8 @@ mod space;
 pub use cubic::{CubicKernel, ImageSampling};
 pub use space::{AxisMap, ImagePlacement, ImagePosition, ImageSpace};
 
-use super::store::{STORE_LEVELS, store, store_level};
+use super::blend::read_unit;
+use super::store::store;
 use crate::error::{DesignError, DesignResult};
 use crate::raster::exact::FigmaRounding;
 
@@ -220,28 +221,23 @@ fn mean_texel(texels: [[u8; 4]; 4]) -> [u8; 4] {
 /// How a texel is multiplied with its alpha; the two differ by one in few texels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Premultiply {
-    /// Rounded half up, like the browser under Figma's Export button; the same bytes as tiny-skia gives.
+    /// Rounded half up, for images that are no fill; the same bytes as tiny-skia gives.
     Rounded,
-    /// As a canvas stores the product, which the exports of a plugin show.
-    Stored,
+    /// In the shader, as a canvas stores it; `FigmaRounding` says how the shader reads both bytes.
+    Stored(FigmaRounding),
     /// Not yet: [`CubicKernel`] filters the colours as they are and multiplies its mean.
     Later,
 }
 
 impl Premultiply {
-    pub fn of(rounding: FigmaRounding) -> Self {
-        match rounding {
-            FigmaRounding::Export => Self::Rounded,
-            FigmaRounding::Plugin => Self::Stored,
-        }
-    }
-
     pub fn texel(self, texel: [u8; 4]) -> [u8; 4] {
-        let [red, green, blue, alpha] = texel.map(u32::from);
-        let colour = |channel: u32| match self {
-            Self::Later => channel as u8,
-            Self::Rounded => ((2 * channel * alpha + 255) / 510) as u8,
-            Self::Stored => store_level(channel * alpha * STORE_LEVELS / (255 * 255)),
+        let [red, green, blue, alpha] = texel;
+        let colour = |channel: u8| match self {
+            Self::Later => channel,
+            Self::Rounded => ((2 * u32::from(channel) * u32::from(alpha) + 255) / 510) as u8,
+            Self::Stored(rounding) => {
+                store(read_unit(channel, rounding) * read_unit(alpha, rounding))
+            }
         };
         [colour(red), colour(green), colour(blue), texel[3]]
     }

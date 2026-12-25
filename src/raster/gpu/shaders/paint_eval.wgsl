@@ -335,6 +335,11 @@ fn cubic_weight(distance: f32, scale: f32, a: f32) -> f32 {
     return unfused1(inner * t) - unfused1(4.0 * a);
 }
 
+// A straight texel of a filtered image; only an export filters, so it is read as half floats.
+fn image_units(at: vec2<i32>) -> vec4<f32> {
+    return read_units(vec4<u32>(round(textureLoad(img_tex, at, 0) * 255.0)), true);
+}
+
 // `CubicKernel` in raster/exact/image_levels/cubic.rs: one mean per output pixel and pass, times the opacity of the paint.
 fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     let kernel = bitcast<vec4<f32>>(u.image_x);
@@ -375,7 +380,7 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
             }
             let across = cubic_weight(f32(x) + 0.5 - at.x, kernel.x, kernel.y);
             let both = unfused1(across * down);
-            sum += unfused(textureLoad(img_tex, vec2<i32>(x, y), 0) * both);
+            sum += unfused(image_units(vec2<i32>(x, y)) * both);
             weight += both;
         }
     }
@@ -386,8 +391,9 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
         div_exact(part.b, weight),
         div_exact(part.a, weight),
     );
-    // The texels of a filtered image are straight.
-    return vec4<f32>(mean.rgb * mean.a, mean.a) * paint_opacity();
+    // `Premultiply::Halves` of the stored mean, before its own store.
+    let straight = read_units(store(mean), true);
+    return vec4<f32>(straight.rgb * straight.a, straight.a) * paint_opacity();
 }
 
 // An image with `PAINT_FLAG_TEXELS`, filtered or not.

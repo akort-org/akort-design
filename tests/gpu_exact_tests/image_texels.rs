@@ -207,7 +207,11 @@ fn every_sample_reads_the_texel_of_the_rust_rule() {
             if canvas == Canvas::Double {
                 assert_eq!(space.level, case.level, "{}", case.name);
             }
-            let texels = level_of(case.picture, space.level, Premultiply::Rounded);
+            let texels = level_of(
+                case.picture,
+                space.level,
+                Premultiply::Stored(FigmaRounding::Export),
+            );
             // `four_passes` counts 1/32 output pixels.
             let sixteenth = match canvas {
                 Canvas::Double => 1,

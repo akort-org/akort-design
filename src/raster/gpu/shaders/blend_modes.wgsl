@@ -222,13 +222,6 @@ fn blend_in_shader(mode: u32, s: vec4<f32>, d: vec4<f32>) -> vec4<u32> {
     return store(vec4<f32>(alone + term, s.a + unfused1(d.a * (1.0 - s.a))));
 }
 
-// The bytes / 255 that the next draw reads, which are half floats in export mode.
-fn read_units(bytes: vec4<u32>, is_half: bool) -> vec4<f32> {
-    let unit = units(bytes);
-    let half = (bitcast<vec4<u32>>(unit) + vec4<u32>(0x1000u)) & vec4<u32>(0xffffe000u);
-    return select(unit, bitcast<vec4<f32>>(half), is_half);
-}
-
 // For fills and shadows. Both colours are stored bytes; rgb may exceed alpha and stays that way.
 fn blend(id: u32, source: vec4<u32>, destination: vec4<u32>) -> vec4<u32> {
     let mode = id & (BLEND_HALF_FLOAT - 1u);

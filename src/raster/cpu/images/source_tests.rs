@@ -4,7 +4,7 @@ use tiny_skia::{Pixmap, Transform};
 use super::super::PaintGeometry;
 use super::super::tests::assets::{OneAsset, Served, encode, oversized_png, small_jpeg, small_png};
 use super::*;
-use crate::ir::{BlendMode, Transform2D};
+use crate::ir::{BlendMode, FigmaRounding, Transform2D};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, PathData, PathFillRule};
 use crate::raster::exact::image_levels::{LevelBuilder, Premultiply};
@@ -258,13 +258,13 @@ fn every_way_to_decode_a_level_gives_the_texels_of_the_level_builder() {
             filter_texels(texels, filters);
         }
         for texel in texels {
-            *texel = Premultiply::Stored.texel(*texel);
+            *texel = Premultiply::Stored(FigmaRounding::Plugin).texel(*texel);
         }
         let variant = ImageVariant {
             asset_hash: "asset".to_owned(),
             level,
             filters,
-            premultiply: Premultiply::Stored,
+            premultiply: Premultiply::Stored(FigmaRounding::Plugin),
         };
         // WebP keeps every pixel but cannot be read row by row.
         for (format, served) in [
@@ -365,15 +365,17 @@ fn images_at_or_above_their_own_size_keep_their_exact_pixels() {
         served: Served::InMemory,
     };
     let mut backend = CpuTinySkiaBackend::new(&assets, RequestMemoryBudget::default());
-    let (source, _res) = backend.decode_image(&small_png()).unwrap().unwrap();
+    let source = backend.decode_straight(&small_png()).unwrap().unwrap();
+    let texels = source.texels.as_chunks::<4>().0;
     let fill = image_paint(ImageScaleMode::Fill, false);
     for scale in [1, 2] {
         let (out, _, diagnostics) = draw(&assets, &fill, (16, scale)).unwrap();
         assert!(diagnostics.is_empty());
-        for (index, px) in (0..).zip(out.pixels()) {
+        for (index, px) in (0..).zip(out.data().as_chunks::<4>().0) {
             let (x, y) = (index % (16 * scale), index / (16 * scale));
-            let texel = source.pixel(x / scale, y / scale);
-            assert_eq!(Some(*px), texel, "{scale}: {x},{y}");
+            let texel = texels[(y / scale * 16 + x / scale) as usize];
+            let texel = Premultiply::Stored(FigmaRounding::DEFAULT).texel(texel);
+            assert_eq!(*px, texel, "{scale}: {x},{y}");
         }
     }
 }

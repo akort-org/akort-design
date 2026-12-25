@@ -96,18 +96,26 @@ fn an_opaque_paint_stores_texels_unchanged() {
 }
 
 #[test]
-fn a_plugin_stores_the_products_and_the_export_button_rounds_them() {
+fn a_product_is_stored_and_an_export_reads_both_bytes_as_half_floats() {
+    let [export, plugin] = [FigmaRounding::Export, FigmaRounding::Plugin].map(Premultiply::Stored);
+    let mut others = [0; 2];
     for alpha in 0..=255 {
         for colour in 0..=255 {
-            let product = f32::from(colour) / 255.0 * (f32::from(alpha) / 255.0);
             let texel = [colour, 0, 255, alpha];
-            let plugin = Premultiply::of(FigmaRounding::Plugin).texel(texel);
-            assert_eq!(plugin, [store(product), 0, alpha, alpha]);
+            let product = f32::from(colour) / 255.0 * (f32::from(alpha) / 255.0);
+            assert_eq!(plugin.texel(texel), [store(product), 0, alpha, alpha]);
             let decoded = ColorU8::from_rgba(colour, 0, 255, alpha).premultiply();
-            let button = Premultiply::of(FigmaRounding::Export).texel(texel);
-            assert_eq!(button, [decoded.red(), 0, decoded.blue(), alpha]);
+            let rounded = Premultiply::Rounded.texel(texel);
+            assert_eq!(rounded, [decoded.red(), 0, decoded.blue(), alpha]);
+            let [found, _, white, _] = export.texel(texel);
+            assert_eq!(white, alpha);
+            assert!(alpha < 255 || found == colour, "{colour}");
+            others[0] += u32::from(found != rounded[0]);
+            others[1] += u32::from(found != store(product));
         }
     }
+    // Counted with half floats of numpy.
+    assert_eq!(others, [2274, 922]);
 }
 
 #[test]
@@ -134,7 +142,7 @@ fn pattern_images_give_the_pixels_of_the_reference_script() {
             let [x, y] = space.texel(canvas_texel, pass).unwrap();
             let at = (y * space.size[0] + x) as usize * TEXEL_BYTES;
             let texel = [0, 1, 2, 3].map(|channel| texels[at + channel]);
-            stored(Premultiply::Stored.texel(texel), 1.0)
+            stored(Premultiply::Stored(FigmaRounding::Plugin).texel(texel), 1.0)
         };
         for pixel in pixels.split(" , ") {
             let words: Vec<&str> = pixel.split(' ').collect();

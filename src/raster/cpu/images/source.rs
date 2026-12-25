@@ -220,7 +220,7 @@ impl CpuTinySkiaBackend<'_> {
         let filters = paint.filters.and_then(FilterKey::new);
         let premultiply = match space.cubic {
             Some(_) => Premultiply::Later,
-            None => Premultiply::of(self.rounding),
+            None => Premultiply::Stored(self.rounding),
         };
         let stored = self.stored_level(&asset_hash, &levels, &space, paint.node_id)?;
         let variant = match stored {

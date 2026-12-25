@@ -8,9 +8,10 @@
 use kurbo::Affine;
 
 use super::{CubicKernel, ImageLevels, ImageSampling};
-use crate::raster::exact::SAMPLE_OFFSETS_SIXTEENTHS;
+use crate::raster::exact::blend::read_unit;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::{NodeBox, PaintSpace};
+use crate::raster::exact::{FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS, store};
 
 /// Units of a sample offset, which is given in 1/16 texel.
 const UNITS_PER_SIXTEENTH: i32 = UNITS_PER_TEXEL / 16;
@@ -229,7 +230,7 @@ impl ImageSpace {
             for (x, across) in across.clone() {
                 let both = across * down;
                 for (sum, byte) in sums.iter_mut().zip(texel(x, y)) {
-                    *sum += f32::from(byte) / 255.0 * both;
+                    *sum += read_unit(byte, FigmaRounding::Export) * both;
                 }
                 weight += both;
             }
@@ -238,7 +239,9 @@ impl ImageSpace {
         if weight <= 0.0 {
             return Some([0.0; 4]);
         }
-        let [red, green, blue, alpha] = sums.map(|sum| sum.clamp(0.0, weight) / weight);
+        // Figma stores the mean, and the next draw reads it like an image that nothing filtered.
+        let mean = sums.map(|sum| store(sum.clamp(0.0, weight) / weight));
+        let [red, green, blue, alpha] = mean.map(|byte| read_unit(byte, FigmaRounding::Export));
         Some([red * alpha, green * alpha, blue * alpha, alpha])
     }
 

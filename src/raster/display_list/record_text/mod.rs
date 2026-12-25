@@ -542,7 +542,7 @@ mod tests {
         list.diagnostics.iter().map(|d| d.code.as_str()).collect()
     }
 
-    /// The boxes of the glyphs in the coordinates of the text; lines are lower than any of them.
+    /// The boxes of the glyphs in the coordinates of the text, and of lines that are united over several rows.
     fn glyph_boxes(list: &DisplayList) -> Vec<[f32; 4]> {
         let boxes = fills(list).into_iter();
         let boxes = boxes.map(|(path, _)| list.path(path).unwrap().bounds);
@@ -843,9 +843,9 @@ mod tests {
         assert_eq!(fills(&direct).len(), 5, "four glyphs and their lines");
         let [direct, saved] =
             [direct, record(&text, saved.collect())].map(|list| glyph_boxes(&list));
-        // The saved triangles start where the letters do, on the baseline of their line.
-        assert_eq!((direct.len(), saved.len()), (4, 4));
-        for (letter, triangle) in direct.iter().zip(&saved) {
+        // Below the letters come their lines, as one last shape. The saved triangles stand on the baselines of the letters.
+        assert_eq!((direct.len(), saved.len()), (5, 5));
+        for (letter, triangle) in direct.iter().zip(&saved).take(4) {
             assert!(triangle[3].fract() == 0.0, "{triangle:?}");
             assert!(
                 (letter[3] - triangle[3]).abs() < 0.5,

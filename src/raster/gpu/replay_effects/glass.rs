@@ -30,6 +30,7 @@ use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 const UNIFORM_BYTES: usize = 32;
+const TAP_BYTES: usize = 8;
 /// Four numbers, one per pass.
 const RECORD_BYTES: usize = 4 * PASS_COUNT;
 const STEP_BYTES: usize = 2 * RECORD_BYTES;
@@ -57,7 +58,7 @@ impl GlassPipelines {
             uniform,
             storage_type(RECORD_BYTES),
             storage_type(RECORD_BYTES),
-            storage_type(size_of::<f32>()),
+            storage_type(TAP_BYTES),
             texture_type(float, true),
             texture_type(float, false),
         ];
@@ -348,15 +349,24 @@ impl CellPasses<'_> {
         mut source: PooledTexture,
         pipelines: &[&wgpu::RenderPipeline],
     ) -> DesignResult<PooledTexture> {
-        let shares: Vec<f64> = lattice.tent().shares().collect();
+        let tent = lattice.tent();
+        // The middle cell first, then a tap for each two cells beside it.
+        let taps = std::iter::once((tent.middle, 0));
+        let taps = taps.chain(tent.taps.iter().map(|tap| (tap.weight, tap.share)));
         let kind = UploadKind::Storage;
         let align = session.default_alignment(kind);
-        let tent = session.upload_records(kind, align, shares.len() * size_of::<f32>(), |out| {
-            let mut shares = shares.iter();
-            shares.try_for_each(|share| out.write_f32(*share as f32))
+        let pairs = tent.taps.len() as u32;
+        let bytes = (pairs as usize + 1) * TAP_BYTES;
+        let tent = session.upload_records(kind, align, bytes, |out| {
+            let mut taps = taps.clone();
+            taps.try_for_each(|(weight, share)| {
+                out.write_f32(weight as f32)?;
+                out.write_u32(share)
+            })
         })?;
 
-        let (size, reach) = (self.size, shares.len() as u32 - 1);
+        let size = self.size;
+        let is_export = session.rounding == FigmaRounding::Export;
         let pipes = session.pipes;
         let average = self.average.unwrap_or(&pipes.dummies.dummy_rgba_1x);
         let samples = match self.samples {
@@ -368,13 +378,13 @@ impl CellPasses<'_> {
             let loads = if is_sampling {
                 1
             } else {
-                u64::from(2 * reach + 1)
+                u64::from(4 * pairs + 1)
             };
             session.charge(covers_cost(1, loads, size))?;
             let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
                 let has_average = u32::from(self.average.is_some());
-                out.write_vec4_u32([size[0], size[1], reach, has_average])?;
-                out.write_vec4_u32([u32::from(self.is_opaque), 0, 0, 0])
+                out.write_vec4_u32([size[0], size[1], pairs, has_average])?;
+                out.write_vec4_u32([u32::from(self.is_opaque), u32::from(is_export), 0, 0])
             })?;
             let target = session.acquire_frame_color(size)?;
             let from = view_of(&source);

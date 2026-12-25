@@ -1,10 +1,17 @@
 // Background and layer blurs: the passes of raster/exact/lattice/canvas.rs over the cells, one pass of Figma in each sample, and the draws that show them.
 
+// One linear look-up on each side of the middle cell; the first one reads that cell alone.
+struct Tap {
+    weight: f32,
+    share: u32, // of the farther one of its two cells, out of SHARE_ONE
+}
+
 struct BlurUniform {
     cells: vec2<u32>,
-    reach: u32,       // cells beside the middle one that the tent weighs
+    pairs: u32,       // of cells on each side of the middle one that the tent weighs
     has_average: u32, // whether `average` stands in for every sample of `source`
     is_opaque: u32,   // whether the alpha of the canvas is what weighs
+    is_export: u32,
 }
 
 @group(0) @binding(0) var<uniform> b: BlurUniform;
@@ -12,7 +19,7 @@ struct BlurUniform {
 @group(0) @binding(1) var<storage, read> samples: array<vec4<i32>>;
 // Of the same cells what the tent finds of a box of ones.
 @group(0) @binding(2) var<storage, read> weights: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> shares: array<f32>;
+@group(0) @binding(3) var<storage, read> taps: array<Tap>;
 // The canvas or the cells of the pass before.
 @group(0) @binding(4) var source: texture_multisampled_2d<f32>;
 @group(0) @binding(5) var average: texture_2d<f32>;
@@ -62,31 +69,31 @@ fn cell_at(at: vec2<i32>, s: u32) -> vec4<f32> {
     return textureLoad(source, at, s);
 }
 
-// A cell of the pass before in an opaque canvas; its alpha is what its colour weighs.
-fn weighed_at(at: vec2<i32>, s: u32) -> vec4<f32> {
-    let cell = cell_at(at, s);
-    if b.is_opaque == 0u {
-        return cell;
-    }
-    return vec4<f32>(unfused3(cell.rgb * cell.a), cell.a);
+// The bytes of a cell; if they are `weighed`, its alpha is what its colour weighs and each byte stands for 255.
+fn bytes_at(at: vec2<i32>, weighed: u32, s: u32) -> vec4<u32> {
+    let cell = to_bytes(cell_at(at, s));
+    return vec4<u32>(cell.rgb * select(1u, cell.a, weighed != 0u), cell.a);
 }
 
-fn tent_across(middle: vec2<i32>, s: u32) -> vec4<f32> {
-    var sum = unfused(cell_at(middle, s) * shares[0]);
-    for (var away = 1; away <= i32(b.reach); away++) {
-        let along = vec2<i32>(away, 0);
-        let pair = cell_at(middle - along, s) + cell_at(middle + along, s);
-        sum += unfused(pair * shares[away]);
+// One look-up between two cells, times its weight.
+fn read_tap(near: vec2<i32>, away: vec2<i32>, tap: Tap, weighed: u32, s: u32) -> vec4<f32> {
+    var parts = bytes_at(near, weighed, s) * (SHARE_ONE - tap.share);
+    if tap.share > 0u {
+        parts += bytes_at(near + away, weighed, s) * tap.share;
     }
-    return sum;
+    parts *= SHARE_ONE;
+    if weighed != 0u {
+        parts = vec4<u32>((parts.rgb + vec3<u32>(127u)) / 255u, parts.a);
+    }
+    return unfused(sampled(parts, b.is_export) * tap.weight);
 }
 
-fn tent_down(middle: vec2<i32>, s: u32) -> vec4<f32> {
-    var sum = unfused(weighed_at(middle, s) * shares[0]);
-    for (var away = 1; away <= i32(b.reach); away++) {
-        let along = vec2<i32>(0, away);
-        let pair = weighed_at(middle - along, s) + weighed_at(middle + along, s);
-        sum += unfused(pair * shares[away]);
+fn tent(middle: vec2<i32>, along: vec2<i32>, weighed: u32, s: u32) -> vec4<f32> {
+    var sum = read_tap(middle, along, taps[0], weighed, s);
+    for (var pair = 1; pair <= i32(b.pairs); pair++) {
+        let near = along * (2 * pair - 1);
+        sum += read_tap(middle - near, -along, taps[pair], weighed, s);
+        sum += read_tap(middle + near, along, taps[pair], weighed, s);
     }
     return sum;
 }
@@ -114,7 +121,7 @@ fn fs_across(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let cell = vec2<u32>(pos.xy);
-    let sum = tent_across(vec2<i32>(cell), s);
+    let sum = tent(vec2<i32>(cell), vec2<i32>(1, 0), 0u, s);
     if b.is_opaque == 0u {
         return divided(sum, weights[cell.x][s]);
     }
@@ -128,7 +135,7 @@ fn fs_down(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let cell = vec2<u32>(pos.xy);
-    let sum = tent_down(vec2<i32>(cell), s);
+    let sum = tent(vec2<i32>(cell), vec2<i32>(0, 1), b.is_opaque, s);
     return divided(sum, select(weights[b.cells.x + cell.y][s], sum.a, b.is_opaque != 0u));
 }
 

@@ -83,10 +83,11 @@ fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
             MODE,
         );
         let found = alpha(&shadow, at);
+        // The reference has no rounding to 16 bits, half a step of which is 1/514 level.
         let near = found
             .iter()
             .zip(expected)
-            .all(|(a, b)| (a - b).abs() < 1e-3);
+            .all(|(a, b)| (a - b).abs() < 2.1e-3);
         assert!(near, "{radius} {at:?}: {found:?} for {expected:?}");
     }
 }
@@ -191,19 +192,17 @@ fn the_tent_reads_pairs_of_cells_with_rounded_taps() {
         ),
     ] {
         let tent = Lattice::new(f64::from(radius)).tent();
-        let found = tent.weights.iter().map(|weight| weight / tent.sum);
-        let ends = found.clone().rev().take(2);
+        let found: Vec<f64> = tent.shares().collect();
+        let ends = found.iter().rev().take(2);
         let expected = first.iter().chain(&last);
-        for (found, expected) in found.clone().take(4).chain(ends).zip(expected) {
+        for (found, expected) in found.iter().take(4).chain(ends).zip(expected) {
             assert!(
                 (found - expected).abs() < 2e-8,
                 "{radius}: {found} {expected}"
             );
         }
-        assert_eq!(
-            2.0 * tent.weights.iter().sum::<f64>() - tent.weights[0],
-            tent.sum
-        );
+        let sum = 2.0 * found.iter().sum::<f64>() - found[0];
+        assert!((sum - 1.0).abs() < 1e-12, "{radius}: {sum}");
     }
 }
 
@@ -214,15 +213,17 @@ fn equal_columns_blur_like_all_of_them() {
     let value = |at: usize| ((at / width) * 37 + (at % width) / 13 * 91) as u8;
     let values: Vec<u8> = (0..rows * width).map(value).collect();
     assert_eq!(
-        tent.blur_down(&values, width, 1.0),
-        tent.blur_columns(&values, width, 1.0)
+        tent.blur_down(&values, width, 1.0, PLUGIN),
+        tent.blur_columns(&values, width, 1.0, PLUGIN)
     );
-    let flat = vec![13; rows * width];
-    assert!(
-        tent.blur_columns(&flat, width, 1.0)
-            .iter()
-            .all(|v| *v == 13)
-    );
+    // One value stays what it is, also as a half float.
+    for (value, mode) in
+        (0..=255).flat_map(|value| [PLUGIN, FigmaRounding::Export].map(|mode| (value, mode)))
+    {
+        let flat = vec![value; rows * 2];
+        let blurred = tent.blur_columns(&flat, 2, 1.0, mode);
+        assert!(blurred.iter().all(|v| *v == value), "{value} {mode:?}");
+    }
 }
 
 fn square(corner: f64, side: f64) -> Silhouette {

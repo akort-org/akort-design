@@ -20,6 +20,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::FigmaRounding;
 use super::noise::{DITHER_FACTOR, NOISE_ONE};
+use super::sampler::{STEP, half_float, unit_color};
 use super::store::{dithered, store, store_level};
 use crate::ir::ColorRgba;
 
@@ -30,9 +31,6 @@ const HALF_ENTRY: u32 = POSITION_ONE / TABLE_ENTRIES as u32 / 2;
 
 /// A sampled alpha of 1.
 const OPAQUE: u32 = 65_535;
-
-/// The unit of sampled and dithered colours.
-const STEP: f32 = 1.0 / 65_536.0;
 
 /// Fraction bits of `257 * n` in units of 1/65536.
 const DITHER_FRACTION_BITS: u32 = NOISE_ONE.ilog2() - 1;
@@ -202,32 +200,9 @@ pub fn dithered_texel(sampled: [u32; 4], opacity: f32, noise: u32, mode: FigmaRo
     dithered(color, offset).map(store)
 }
 
-fn unit_color(sampled: u32, mode: FigmaRounding) -> f32 {
-    match mode {
-        FigmaRounding::Export => half_float(sampled) as f32 * STEP,
-        FigmaRounding::Plugin => unit_quotient(sampled),
-    }
-}
-
 /// `NoiseTile::at` for a texel with this noise.
 fn dither_offset(noise: u32) -> f32 {
     (2.0 * noise as f32 - NOISE_ONE as f32) * DITHER_UNIT
-}
-
-/// `f16(f32(sampled / 65535))` in 1/65536.
-fn half_float(sampled: u32) -> u32 {
-    // As an f32 these two quotients lie on a tie, which goes up.
-    let sampled = sampled + u32::from(sampled == 65_455 || sampled == 65_519);
-    let unit = 1 << (sampled.max(1024).ilog2() - 10);
-    (sampled + unit / 2) / unit * unit
-}
-
-/// `f32(sampled / 65535)` from exact products, as the first terms of the series in 1/65536.
-fn unit_quotient(sampled: u32) -> f32 {
-    let first = sampled as f32 * STEP;
-    let second = sampled as f32 * (STEP * STEP);
-    let third = sampled as f32 * (STEP * STEP * STEP);
-    first + (second + third)
 }
 
 /// `floor(4096 * |color + (2n - 1) * 257 / 65536|)` for a colour in 1/65536, without rounding.

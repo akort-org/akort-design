@@ -31,18 +31,29 @@ fn dithered_rest(ink: vec4<f32>, rest: f32, noise: Noise) -> vec4<f32> {
     return unfused(ink * select(abs(rest - noise.offset), 1.0, rest >= FULL_ALPHA));
 }
 
-// One over 255 bytes of 65,536 parts.
-const PART_TO_UNIT: f32 = 5.98383920e-8;
+// `f16(f32(sampled / 65535))` in 1/65536.
+fn half_float(sampled: vec4<u32>) -> vec4<u32> {
+    let is_tie = sampled == vec4<u32>(65455u) | sampled == vec4<u32>(65519u);
+    let value = sampled + vec4<u32>(is_tie);
+    let shift = firstLeadingBit(max(value, vec4<u32>(1024u))) - vec4<u32>(10u);
+    return ((value + ((vec4<u32>(1u) << shift) >> vec4<u32>(1u))) >> shift) << shift;
+}
 
-// `sampled` in store.rs: bytes in 65,536 parts as a linear sampler reads them, in half floats for an export.
+// `f32(sampled / 65535)`; every product is exact.
+fn unit_quotient(sampled: vec4<u32>) -> vec4<f32> {
+    let first = unfused(vec4<f32>(sampled) * 1.52587890625e-5);
+    let second = unfused(first * 1.52587890625e-5);
+    let third = unfused(second * 1.52587890625e-5);
+    return first + (second + third);
+}
+
+// `sampled` in store.rs: what a linear sampler reads for bytes in 65,536 parts.
 fn sampled(parts: vec4<u32>, is_export: u32) -> vec4<f32> {
-    let value = unfused(vec4<f32>(parts) * PART_TO_UNIT);
+    let read = (parts * 257u + vec4<u32>(0x8000u)) >> vec4<u32>(16u);
     if is_export == 0u {
-        return value;
+        return unit_quotient(read);
     }
-    let bits = bitcast<vec4<u32>>(value);
-    let odd = (bits >> vec4<u32>(13u)) & vec4<u32>(1u);
-    return bitcast<vec4<f32>>((bits + vec4<u32>(0xfffu) + odd) & vec4<u32>(0xffffe000u));
+    return vec4<f32>(half_float(read)) * 1.52587890625e-5;
 }
 
 // What an RGBA8 target has to receive so that it keeps these bytes.

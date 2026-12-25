@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use super::FigmaRounding;
 use super::resolve::store_mean;
-use super::store::{STORE_LEVELS, sampled, store, store_level};
+use super::sampler::sampled;
+use super::store::{STORE_LEVELS, store, store_level};
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use silhouette::RowScan;
 
@@ -141,18 +142,19 @@ impl Lattice {
         let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);
         let reach = (height - 1) / fall;
         let exact = |cell: i64| (height - fall * cell).max(0);
-        let mut weights = vec![exact(0) * TAP_PARTS];
-        for near in (1..=reach).step_by(2) {
-            let (near, far) = (exact(near), exact(near + 1));
+        let pairs = (1..=reach)
+            .step_by(2)
+            .map(|near| (exact(near), exact(near + 1)));
+        let sum = exact(0) + 2 * pairs.clone().map(|(near, far)| near + far).sum::<i64>();
+        let taps = pairs.map(|(near, far)| Tap {
+            weight: (near + far) as f64 / sum as f64,
             // Texture units place a tap at a 256th between two texels.
-            let share = (2 * TAP_PARTS * far + near + far) / (2 * (near + far));
-            weights.extend([TAP_PARTS - share, share].map(|share| (near + far) * share));
-        }
-        weights.truncate(reach as usize + 1);
-        let sum = 2 * weights.iter().sum::<i64>() - weights[0];
+            share: ((2 * TAP_PARTS * far + near + far) / (2 * (near + far))) as u32,
+        });
         Tent {
-            weights: weights.iter().map(|weight| *weight as f64).collect(),
-            sum: sum as f64,
+            middle: exact(0) as f64 / sum as f64,
+            taps: taps.collect(),
+            reach: reach as usize,
         }
     }
 
@@ -187,29 +189,54 @@ impl Lattice {
     }
 }
 
+/// Parts of a look-up that reads one texel alone.
+const TEXEL_PARTS: u32 = SHARE_ONE * SHARE_ONE;
 /// Parts of a texel in which a texture unit places a bilinear tap.
 const TAP_PARTS: i64 = 256;
 
-/// Weights from the middle cell outwards to both sides, whole numbers whose sums with bytes are exact.
+/// One linear look-up on each side of the middle cell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tap {
+    pub weight: f64,
+    /// Of the farther one of its two cells, out of [`SHARE_ONE`].
+    pub share: u32,
+}
+
+impl Tap {
+    fn read(self, near: u8, far: u8, mode: FigmaRounding) -> f32 {
+        let parts = u32::from(near) * (SHARE_ONE - self.share) + u32::from(far) * self.share;
+        sampled(parts * SHARE_ONE, mode)
+    }
+}
+
+/// The weights of a blur; those of the middle cell and of all taps on both sides make 1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tent {
-    weights: Vec<f64>,
-    sum: f64,
+    pub middle: f64,
+    /// The first one reads the first two cells beside the middle, and so on.
+    pub taps: Vec<Tap>,
+    reach: usize,
 }
 
 impl Tent {
     /// Shares of the middle cell and of those after it to either side; all of them with both sides make 1.
     pub fn shares(&self) -> impl Iterator<Item = f64> {
-        self.weights.iter().map(|weight| weight / self.sum)
+        let one = f64::from(SHARE_ONE);
+        let pairs = self.taps.iter().flat_map(move |tap| {
+            [SHARE_ONE - tap.share, tap.share].map(|share| tap.weight * f64::from(share) / one)
+        });
+        std::iter::once(self.middle)
+            .chain(pairs)
+            .take(self.reach + 1)
     }
 
     /// Cells beside the middle one.
     pub fn reach(&self) -> usize {
-        self.weights.len() - 1
+        self.reach
     }
 
     /// Blurs the columns of `values` and stores them; loses as many rows at the top and at the bottom as the tent reaches.
-    fn blur_down(&self, values: &[u8], width: usize, gain: f64) -> Vec<u8> {
+    fn blur_down(&self, values: &[u8], width: usize, gain: f64, mode: FigmaRounding) -> Vec<u8> {
         // Straight edges give long runs of equal columns.
         let mut is_new = vec![0_u8; width];
         for row in values.chunks_exact(width) {
@@ -221,13 +248,13 @@ impl Tent {
             .filter(|at| *at == 0 || is_new[*at] != 0)
             .collect();
         if 2 * starts.len() > width {
-            return self.blur_columns(values, width, gain);
+            return self.blur_columns(values, width, gain, mode);
         }
         let rows = values.chunks_exact(width);
         let few: Vec<u8> = rows
             .flat_map(|row| starts.iter().map(|at| row[*at]))
             .collect();
-        let blurred = self.blur_columns(&few, starts.len(), gain);
+        let blurred = self.blur_columns(&few, starts.len(), gain, mode);
         let mut out = vec![0; blurred.len() / starts.len() * width];
         let ends = starts.iter().skip(1).chain([&width]);
         let runs: Vec<_> = starts
@@ -246,23 +273,28 @@ impl Tent {
         out
     }
 
-    fn blur_columns(&self, values: &[u8], width: usize, gain: f64) -> Vec<u8> {
+    fn blur_columns(&self, values: &[u8], width: usize, gain: f64, mode: FigmaRounding) -> Vec<u8> {
         let reach = self.reach();
         let rows = values.len() / width;
         let row = |at: usize| &values[at * width..(at + 1) * width];
-        // Less than the smallest step of a sum and more than its rounding, so that whole levels stay whole.
-        let slack = 1.0 + f64::EPSILON * 8.0;
-        let to_level = f64::from(STORE_LEVELS) / (255.0 * self.sum) * slack * gain;
+        // More than the sums round away, so that whole levels stay whole.
+        let slack = 1.0 + f64::EPSILON * 64.0;
+        let to_level = f64::from(STORE_LEVELS) * slack * gain;
+        let texels: [f64; 256] =
+            std::array::from_fn(|byte| f64::from(sampled(byte as u32 * TEXEL_PARTS, mode)));
         let mut out = Vec::with_capacity(rows.saturating_sub(2 * reach) * width);
         let mut sums = vec![0.0_f64; width];
         for middle in reach..rows.saturating_sub(reach) {
             for (sum, value) in sums.iter_mut().zip(row(middle)) {
-                *sum = f64::from(*value) * self.weights[0];
+                *sum = texels[usize::from(*value)] * self.middle;
             }
-            for (away, weight) in self.weights.iter().enumerate().skip(1) {
-                let pairs = row(middle - away).iter().zip(row(middle + away));
-                for (sum, (a, b)) in sums.iter_mut().zip(pairs) {
-                    *sum += f64::from(u16::from(*a) + u16::from(*b)) * weight;
+            for (near, tap) in (1..).step_by(2).zip(&self.taps) {
+                let far = (near + 1).min(reach);
+                for (near, far) in [(middle - near, middle - far), (middle + near, middle + far)] {
+                    let pairs = row(near).iter().zip(row(far));
+                    for (sum, (near, far)) in sums.iter_mut().zip(pairs) {
+                        *sum += f64::from(tap.read(*near, *far, mode)) * tap.weight;
+                    }
                 }
             }
             out.extend(sums.iter().map(|sum| store_level((sum * to_level) as u32)));
@@ -288,10 +320,16 @@ fn transposed(values: &[u8], width: usize) -> Vec<u8> {
 }
 
 /// One channel of the cells of a pass, `width` to a row, blurred across and then down with a store after each; loses the cells that the tent reaches; `gain` scales the values and is not rounded before the first store.
-pub fn blurred(values: &[u8], width: usize, tent: &Tent, gain: f64) -> Vec<u8> {
+pub fn blurred(
+    values: &[u8],
+    width: usize,
+    tent: &Tent,
+    gain: f64,
+    mode: FigmaRounding,
+) -> Vec<u8> {
     let height = values.len() / width;
-    let half = tent.blur_down(&transposed(values, width), height, gain);
-    tent.blur_down(&transposed(&half, height), half.len() / height, 1.0)
+    let half = tent.blur_down(&transposed(values, width), height, gain, mode);
+    tent.blur_down(&transposed(&half, height), half.len() / height, 1.0, mode)
 }
 
 /// A shadow drawn this way.
@@ -632,7 +670,7 @@ impl LatticeShadow {
                 .iter()
                 .map(|part| values[usize::from(*part)])
                 .collect();
-            blurred(&hard, width, &self.tent, gain)
+            blurred(&hard, width, &self.tent, gain, self.rounding)
         };
         inks.iter().map(plane).collect()
     }

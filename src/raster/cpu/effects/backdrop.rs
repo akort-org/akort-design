@@ -143,7 +143,7 @@ impl CpuTinySkiaBackend<'_> {
         let size = [pixels.width(), pixels.height()];
         let at = |x: i32, y: i32| (y - corner[1]) as usize * stride + (x - corner[0]) as usize;
         let data = pixels.data_mut().as_chunks_mut::<4>().0;
-        let blurred = BlurredCanvas::new(lattice, axes, is_opaque, |x, y| {
+        let blurred = BlurredCanvas::new(lattice, axes, is_opaque, self.rounding, |x, y| {
             let is_inside = |at: i32, corner: i32, side: u32| {
                 (0..i64::from(side)).contains(&(i64::from(at) - i64::from(corner)))
             };

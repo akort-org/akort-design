@@ -172,22 +172,6 @@ fn sample_gradient(position: u32) -> vec4<u32> {
     return ((high + low) * 257u + 128u) >> vec4<u32>(8u);
 }
 
-// `f16(f32(sampled / 65535))` in 1/65536.
-fn half_float(sampled: vec4<u32>) -> vec4<u32> {
-    let is_tie = sampled == vec4<u32>(65455u) | sampled == vec4<u32>(65519u);
-    let value = sampled + vec4<u32>(is_tie);
-    let shift = firstLeadingBit(max(value, vec4<u32>(1024u))) - vec4<u32>(10u);
-    return ((value + ((vec4<u32>(1u) << shift) >> vec4<u32>(1u))) >> shift) << shift;
-}
-
-// `f32(sampled / 65535)`; every product is exact.
-fn unit_quotient(sampled: vec4<u32>) -> vec4<f32> {
-    let first = unfused(vec4<f32>(sampled) * 1.52587890625e-5);
-    let second = unfused(first * 1.52587890625e-5);
-    let third = unfused(second * 1.52587890625e-5);
-    return first + (second + third);
-}
-
 // The bytes of `floor(4096 * |color + (2n - 1) * 257 / 65536|)` for a colour in 1/65536.
 fn dithered_store(color: vec4<u32>, noise: u32) -> vec4<u32> {
     let dither = noise * DITHER_FACTOR;

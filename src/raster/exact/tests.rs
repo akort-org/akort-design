@@ -358,7 +358,7 @@ fn a_tint_stores_each_channel_of_the_exact_product() {
 }
 
 #[test]
-fn an_export_reads_pictures_in_half_floats() {
+fn a_sampler_reads_16_bits_and_an_export_keeps_half_floats_of_them() {
     let read = |byte: u32, mode| sampled(byte * 65_536, mode);
     for byte in 0..=255 {
         let exact = byte as f32 / 255.0;
@@ -373,4 +373,7 @@ fn an_export_reads_pictures_in_half_floats() {
     );
     // 238 of 255 are 1911.47 of 2048 parts.
     assert_eq!(read(238, FigmaRounding::Export), 1911.0 / 2048.0);
+    // Halfway between two bytes lies halfway between two of the 16 bit steps, and goes up.
+    let halfway = sampled(125 * 65_536 + 32_768, FigmaRounding::Plugin);
+    assert_eq!(halfway, 32_254.0 / 65_535.0);
 }

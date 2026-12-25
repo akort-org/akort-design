@@ -6,6 +6,7 @@ pub mod lattice;
 pub mod noise;
 pub mod paint_space;
 mod resolve;
+mod sampler;
 mod store;
 pub mod tent;
 
@@ -16,8 +17,9 @@ pub use resolve::{
     blend_pass, blend_passes, pass_store, pass_store_table, unpremultiply, unpremultiply_pixels,
     unpremultiply_table,
 };
+pub use sampler::sampled;
 pub use store::{
-    dithered, dithered_rest, fade, fade_seeded, luminance, masked, over, sampled, store, tinted,
+    dithered, dithered_rest, fade, fade_seeded, luminance, masked, over, store, tinted,
 };
 
 #[cfg(test)]

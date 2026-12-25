@@ -2,8 +2,11 @@
 
 use std::ops::Range;
 
-use super::{FigmaRounding, Lattice, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, TilePart};
-use crate::raster::exact::store::{STORE_LEVELS, sampled, store_level};
+use super::{
+    FigmaRounding, Lattice, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, Tent, TilePart,
+};
+use crate::raster::exact::sampler::sampled;
+use crate::raster::exact::store::{STORE_LEVELS, store_level};
 
 /// Beyond this no canvas has a texel.
 const FARTHEST: f64 = 1e9;
@@ -144,7 +147,7 @@ impl BlurredCanvas {
         let cells = across * down;
         cells * size_of::<[Pixel; PASS_COUNT]>()
             + cells * size_of::<Pixel>()
-            + 3 * across * size_of::<[f64; 4]>()
+            + across * size_of::<Pixel>()
     }
 
     /// `texel` is the canvas at the texel of a column and a row that the axes read; if it `is_opaque`, its alpha is what weighs.
@@ -152,25 +155,22 @@ impl BlurredCanvas {
         lattice: Lattice,
         [across, down]: [&CanvasAxis; 2],
         is_opaque: bool,
+        mode: FigmaRounding,
         texel: impl Fn(i32, i32) -> Pixel,
     ) -> Self {
-        let shares: Vec<f64> = lattice.tent().shares().collect();
-        let reach = shares.len() - 1;
+        let tent = lattice.tent();
         let stride = across.samples.len();
         let mut cells = vec![[[0; 4]; PASS_COUNT]; stride * down.samples.len()];
-        let mut half: Vec<u8> = Vec::with_capacity(4 * cells.len());
-        let pad = 4 * reach;
-        let mut hard = vec![0.0_f64; 4 * stride + 2 * pad];
-        let mut sums = vec![0.0_f64; 4 * stride];
+        let mut half: Vec<Pixel> = Vec::with_capacity(cells.len());
+        let mut hard: Vec<Pixel> = vec![[0; 4]; stride];
         for pass in 0..PASS_COUNT {
             half.clear();
             for y in down.samples.iter().map(|texels| texels[pass]) {
                 if y == [None; 2] {
-                    half.resize(half.len() + 4 * stride, 0);
+                    half.resize(half.len() + stride, [0; 4]);
                     continue;
                 }
-                let (row, _) = hard[pad..].as_chunks_mut::<4>();
-                for (cell, x) in row.iter_mut().zip(&across.samples) {
+                for (cell, x) in hard.iter_mut().zip(&across.samples) {
                     let read = |x: Option<i32>, y: Option<i32>| {
                         x.zip(y).map_or([0; 4], |(x, y)| texel(x, y))
                     };
@@ -188,54 +188,28 @@ impl BlurredCanvas {
                             store_level(sum * STORE_LEVELS / (4 * 255))
                         });
                     }
-                    *cell = color.map(f64::from);
+                    *cell = color;
                 }
-                sums.fill(0.0);
-                for (away, share) in shares.iter().enumerate() {
-                    let left = &hard[pad - 4 * away..];
-                    add(&mut sums, left, *share);
-                    if away > 0 {
-                        add(&mut sums, &hard[pad + 4 * away..], *share);
-                    }
-                }
-                for (sums, weights) in sums.as_chunks::<4>().0.iter().zip(&across.weights) {
-                    let weight = if is_opaque {
-                        sums[3]
-                    } else {
-                        255.0 * weights[pass]
-                    };
-                    let [r, g, b, mut a] = divided(sums, weight);
+                for (cell, weights) in across.weights.iter().enumerate() {
+                    let sums = tent.sum(cell, |at| hard.get(at).copied(), false, mode);
+                    let weight = if is_opaque { sums[3] } else { weights[pass] };
+                    let [r, g, b, mut a] = divided(&sums, weight);
                     if is_opaque {
                         // The other pass weighs the colour by the alpha that is kept.
-                        a = divided(&[sums[3]; 4], 255.0)[3];
+                        a = divided(&[sums[3]; 4], 1.0)[3];
                     }
-                    half.extend([r, g, b, a]);
+                    half.push([r, g, b, a]);
                 }
             }
-            let rows: Vec<&[Pixel]> = half.as_chunks::<4>().0.chunks_exact(stride).collect();
             for (y, weights) in down.weights.iter().enumerate() {
                 if weights[pass] <= 0.0 {
                     continue;
                 }
-                sums.fill(0.0);
-                for (away, share) in shares.iter().enumerate() {
-                    let below = (away > 0).then_some(y + away);
-                    for at in [y.checked_sub(away), below].into_iter().flatten() {
-                        if let Some(row) = rows.get(at) {
-                            for (sums, cell) in sums.as_chunks_mut::<4>().0.iter_mut().zip(*row) {
-                                add(sums, &weighed(*cell, is_opaque), *share);
-                            }
-                        }
-                    }
-                }
-                let out = &mut cells[y * stride..][..stride];
-                for (out, sums) in out.iter_mut().zip(sums.as_chunks::<4>().0) {
-                    let weight = if is_opaque {
-                        sums[3]
-                    } else {
-                        255.0 * weights[pass]
-                    };
-                    out[pass] = divided(sums, weight);
+                for (x, out) in cells[y * stride..][..stride].iter_mut().enumerate() {
+                    let cell = |at: usize| half.get(at * stride + x).copied();
+                    let sums = tent.sum(y, cell, is_opaque, mode);
+                    let weight = if is_opaque { sums[3] } else { weights[pass] };
+                    out[pass] = divided(&sums, weight);
                 }
             }
         }
@@ -291,6 +265,46 @@ impl BlurredRow {
     }
 }
 
+impl Tent {
+    /// What the pixels of a line, which has nothing beside its ends, weigh together around `middle`, in units; if they are `weighed`, the alpha of each says what its colour weighs.
+    fn sum(
+        &self,
+        middle: usize,
+        pixel: impl Fn(usize) -> Option<Pixel>,
+        weighed: bool,
+        mode: FigmaRounding,
+    ) -> [f64; 4] {
+        let read = |near: Option<usize>, far: Option<usize>, share: u32| {
+            let [near, far] = [near, far].map(|at| at.and_then(&pixel).unwrap_or([0; 4]));
+            std::array::from_fn(|channel| {
+                let is_weighed = weighed && channel < 3;
+                let value = |pixel: Pixel| {
+                    let alpha = if is_weighed { pixel[3] } else { 1 };
+                    u32::from(pixel[channel]) * u32::from(alpha)
+                };
+                let sum = (value(near) * (SHARE_ONE - share) + value(far) * share) * SHARE_ONE;
+                let parts = if is_weighed { (sum + 127) / 255 } else { sum };
+                f64::from(sampled(parts, mode))
+            })
+        };
+        let centre: [f64; 4] = read(Some(middle), None, 0);
+        let mut sums = centre.map(|value| value * self.middle);
+        for (near, tap) in (1..).step_by(2).zip(&self.taps) {
+            let sides = [
+                [near, near + 1].map(|away| middle.checked_sub(away)),
+                [near, near + 1].map(|away| Some(middle + away)),
+            ];
+            for [near, far] in sides {
+                let values: [f64; 4] = read(near, far, tap.share);
+                for (sum, value) in sums.iter_mut().zip(values) {
+                    *sum += value * tap.weight;
+                }
+            }
+        }
+        sums
+    }
+}
+
 /// Each pass divides by what it weighs and then stores, so that a flat colour stays the same up to the edge of a glass.
 fn divided(sums: &[f64; 4], weight: f64) -> Pixel {
     if weight <= 0.0 {
@@ -298,19 +312,6 @@ fn divided(sums: &[f64; 4], weight: f64) -> Pixel {
     }
     let to_level = f64::from(STORE_LEVELS) * LEVEL_SLACK / weight;
     sums.map(|sum| store_level((sum * to_level) as u32))
-}
-
-fn add(sums: &mut [f64], values: &[f64], share: f64) {
-    for (sum, value) in sums.iter_mut().zip(values) {
-        *sum += value * share;
-    }
-}
-
-/// A cell of the first pass; in an opaque canvas its alpha is what its colour weighs.
-fn weighed(cell: Pixel, is_opaque: bool) -> [f64; 4] {
-    let [r, g, b, a] = cell.map(f64::from);
-    let weight = if is_opaque { a / 255.0 } else { 1.0 };
-    [r * weight, g * weight, b * weight, a]
 }
 
 #[cfg(test)]
@@ -341,7 +342,8 @@ mod tests {
             let (lattice, axis) = axis(is_straight, is_in_round_clip);
             assert!(axis.read.start >= 100 && axis.read.end <= 300);
             for is_opaque in [false, true] {
-                let blurred = BlurredCanvas::new(lattice, [&axis, &axis], is_opaque, |_, _| color);
+                let blurred =
+                    BlurredCanvas::new(lattice, [&axis, &axis], is_opaque, PLUGIN, |_, _| color);
                 for at in [0, 1, 100, 199] {
                     for pass in 0..PASS_COUNT {
                         let found =
@@ -362,7 +364,7 @@ mod tests {
     fn hidden_texels_weigh_nothing_where_the_alpha_of_the_canvas_says_so() {
         let (lattice, axis) = axis(true, true);
         let texel = |x: i32, _| if x < 200 { [0; 4] } else { [9, 90, 180, 255] };
-        let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, texel);
+        let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, PLUGIN, texel);
         let color = blurred
             .row(&axis.steps[50])
             .evaluate(&axis.steps[100], 0, PLUGIN);
@@ -378,7 +380,7 @@ mod tests {
             (true, false) => [200, 200, 200, 255],
             (false, false) => [0; 4],
         };
-        let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, texel);
+        let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, PLUGIN, texel);
         let [left, right] = [40, 180].map(|x| {
             let rows = (60..140).map(|y| {
                 blurred

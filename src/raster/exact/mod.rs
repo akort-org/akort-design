@@ -5,6 +5,7 @@ pub mod image_levels;
 pub mod lattice;
 pub mod noise;
 pub mod paint_space;
+pub mod pattern;
 mod resolve;
 mod sampler;
 mod store;

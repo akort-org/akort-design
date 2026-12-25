@@ -209,6 +209,11 @@ impl<'a> RecordContext<'a> {
         self.builder.finish()
     }
 
+    /// A list that is drawn into a picture first, so none of its images lies straight on the canvas.
+    pub(super) fn finish_layered(self) -> DisplayList {
+        self.builder.finish()
+    }
+
     pub(crate) fn finish_with_diagnostics(mut self) -> (DisplayList, Vec<CapabilityDiagnostic>) {
         self.builder.mark_direct_images();
         let dl = self.builder.finish();

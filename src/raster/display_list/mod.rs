@@ -45,6 +45,7 @@ use crate::ir::{
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::raster::exact::image_levels::QuarterTurns;
+use crate::raster::pattern_picture::PatternCell;
 use crate::raster::transforms::StandaloneTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,6 +110,11 @@ pub enum ResolvedPaint {
         is_video_poster: bool,
         /// Whether nothing lies between the image and the canvas: no layer, mask or round clip, and no clip that cuts it; nor does it blend with it. Filled in once a list is complete.
         is_direct: bool,
+    },
+    /// Repeats a cell from this point of the node on, both ways. The cell is charged on its own.
+    Pattern {
+        cell: Arc<PatternCell>,
+        start: [f64; 2],
     },
 }
 

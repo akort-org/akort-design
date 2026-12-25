@@ -564,7 +564,12 @@ pub(super) fn mark_layered(
     };
     // Open: there the frame has a round clip and its child an image, and no golden tells which of them makes the picture.
     let is_picture = |cmd: &PaintCmd| match cmd {
-        PaintCmd::FillPath { paint, .. } => matches!(paint, ResolvedPaint::Image { .. }),
+        PaintCmd::FillPath { paint, .. } => {
+            matches!(
+                paint,
+                ResolvedPaint::Image { .. } | ResolvedPaint::Pattern { .. }
+            )
+        }
         PaintCmd::PushClip { path, .. } => {
             let outline = ctx.builder.path(*path);
             !outline.is_some_and(is_rect)

@@ -29,6 +29,7 @@ const PAINT_FLAG_HALF_FLOAT: u32 = 256u;
 const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512u;
 const PAINT_FLAG_CUBIC: u32 = 1024u;
 const PAINT_FLAG_CARD: u32 = 2048u;
+const PAINT_FLAG_CELLS: u32 = 4096u;
 const PAINT_FLAG_PREMULTIPLIED: u32 = 32768u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
@@ -439,8 +440,31 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     return vec4<f32>(straight.rgb * straight.a, straight.a) * paint_opacity();
 }
 
+// `CellSpace::color` in raster/exact/pattern.rs, times the opacity of the paint.
+fn cell_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
+    let place = paint_point(floor(pos) + sample_offset(s));
+    let size = image_size();
+    let at = min((place - floor(place)) * bitcast<vec2<f32>>(u.image_x.xy), size - vec2<f32>(1.0));
+    let steps = vec2<i32>(floor(at * 256.0 + vec2<f32>(0.5))) - vec2<i32>(128);
+    let share = vec2<u32>(steps & vec2<i32>(255));
+    let low = steps >> vec2<u32>(8u);
+    let last = vec2<i32>(size) - vec2<i32>(1);
+    var parts = vec4<u32>(0u);
+    for (var i = 0u; i < 4u; i++) {
+        let step = vec2<u32>(i & 1u, i >> 1u);
+        let part = select(vec2<u32>(256u) - share, share, step == vec2<u32>(1u));
+        let texel = textureLoad(img_tex, clamp(low + vec2<i32>(step), vec2<i32>(0), last), 0);
+        parts += vec4<u32>(round(texel * 255.0)) * (part.x * part.y);
+    }
+    let is_export = select(0u, 1u, has_flag(PAINT_FLAG_HALF_FLOAT));
+    return sampled(parts, is_export) * paint_opacity();
+}
+
 // An image with `PAINT_FLAG_TEXELS`, filtered or not.
 fn placed_image(pos: vec2<f32>, s: u32) -> vec4<f32> {
+    if (has_flag(PAINT_FLAG_CELLS)) {
+        return cell_paint(pos, s);
+    }
     if (has_flag(PAINT_FLAG_CUBIC)) {
         return cubic_paint(pos, s);
     }

@@ -18,6 +18,7 @@ pub(crate) mod halo;
 mod layer_bounds;
 mod masks;
 mod outline;
+pub(crate) mod pattern_picture;
 mod polygons;
 mod raster_shadow;
 pub(crate) mod side_strokes;

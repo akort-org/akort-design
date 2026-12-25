@@ -2,6 +2,7 @@ mod compositing;
 mod effects;
 mod glyph_runs;
 mod images;
+mod pattern;
 mod replay;
 mod row_cull;
 mod svg_images;

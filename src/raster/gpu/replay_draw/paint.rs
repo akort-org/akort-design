@@ -12,18 +12,20 @@ use crate::raster::cpu::{CpuTinySkiaBackend, ImagePaint, PlacedImage};
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
 use crate::raster::exact::gradient::{GradientShape, GradientSpace};
 use crate::raster::exact::image_levels::{CardQuad, ImagePosition, ImageSpace};
+use crate::raster::exact::pattern::CellSpace;
 use crate::raster::exact::store;
 use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::images::alpha::ImageAlpha;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_CUBIC, PAINT_FLAG_EMPTY_OUTSIDE, PAINT_FLAG_HALF_FLOAT, PAINT_FLAG_NEAREST,
-    PAINT_FLAG_PREMULTIPLIED, PAINT_FLAG_REPEAT, PAINT_FLAG_TEXELS, PAINT_FLAG_UPRIGHT,
-    PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL,
-    PAINT_KIND_SOLID, PaintUniform,
+    PAINT_FLAG_CELLS, PAINT_FLAG_CUBIC, PAINT_FLAG_EMPTY_OUTSIDE, PAINT_FLAG_HALF_FLOAT,
+    PAINT_FLAG_NEAREST, PAINT_FLAG_PREMULTIPLIED, PAINT_FLAG_REPEAT, PAINT_FLAG_TEXELS,
+    PAINT_FLAG_UPRIGHT, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE,
+    PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PAINT_KIND_SOLID, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::paint::{has_no_gradient_space, unplaced_gradient_diagnostic};
+use crate::raster::pattern_picture::PatternCell;
 use crate::raster::push_diagnostic_dedup_into;
 use crate::raster::transforms::transform2d_to_affine;
 
@@ -60,7 +62,9 @@ impl ReadyPaint {
             && match image.alpha() {
                 ImageAlpha::Opaque => true,
                 // A filter would mix 0 and 255.
-                ImageAlpha::Binary => one_texel && uniform.cubic.is_none(),
+                ImageAlpha::Binary => {
+                    one_texel && uniform.cubic.is_none() && uniform.cell_texels.is_none()
+                }
                 ImageAlpha::Partial => false,
             }
     }
@@ -145,6 +149,9 @@ pub(super) fn resolve_paint(
             }
             return Ok(ready);
         }
+        ResolvedPaint::Pattern { cell, start } => {
+            return resolve_pattern(session, (cell, *start), draw.node_size, paint);
+        }
     };
 
     let packed = dl.stops(*range);
@@ -206,6 +213,42 @@ fn resolve_image(
     paint.uniform.origin = origin;
     set_image_space(&mut paint.uniform, space.seen_from(origin));
     paint.card = space.card;
+    paint.image = Some(texels);
+    Ok(Some(paint))
+}
+
+/// Uploads the picture of the cell and says where each sample reads it.
+fn resolve_pattern(
+    session: &mut GpuReplaySession<'_>,
+    (cell, start): (&PatternCell, [f64; 2]),
+    node_size: [f32; 2],
+    mut paint: ReadyPaint,
+) -> DesignResult<Option<ReadyPaint>> {
+    let (scale, rounding) = (session.eff_scale, session.rounding);
+    let picture = session.with_reclaim(|s| cell.picture(scale, rounding, s.assets, s.budget))?;
+    for diagnostic in picture.diagnostics {
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
+    let node = (paint.canvas_ts.to_canvas(), node_size);
+    let size = [picture.image.width(), picture.image.height()];
+    let Some(space) = CellSpace::new(node, (start, cell.size), picture.scale, size) else {
+        return Ok(None);
+    };
+    let texels =
+        session.with_reclaim(|s| s.images.inline_image(s.ctx, s.budget, &picture.image))?;
+    session.retain_image(Arc::clone(&texels));
+    let origin = session.current_frame()?.origin;
+    let space = space.seen_from(origin);
+    let uniform = &mut paint.uniform;
+    uniform.paint_kind = PAINT_KIND_IMAGE;
+    uniform.flags |= PAINT_FLAG_TEXELS | PAINT_FLAG_CELLS;
+    if rounding == FigmaRounding::Export {
+        uniform.flags |= PAINT_FLAG_HALF_FLOAT;
+    }
+    uniform.origin = origin;
+    uniform.space = space.space;
+    uniform.image_size = size.map(|side| side as f32);
+    uniform.cell_texels = Some(space.cell_texels);
     paint.image = Some(texels);
     Ok(Some(paint))
 }

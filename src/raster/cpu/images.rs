@@ -400,6 +400,9 @@ impl CpuTinySkiaBackend<'_> {
         if opacity <= 0.0 {
             return Ok(());
         }
+        if let ResolvedPaint::Pattern { cell, start } = paint {
+            return self.fill_pattern(target, clip, geom, (cell, *start), (blend_mode, opacity));
+        }
         let ir_paint = Paint {
             visible: true,
             opacity,
@@ -776,6 +779,11 @@ fn resolved_paint_kind(dl: &DisplayList, paint: &ResolvedPaint) -> DesignResult<
             filters: *filters,
             rotation: turns.degrees(),
         },
+        ResolvedPaint::Pattern { .. } => {
+            return Err(DesignError::Internal(
+                "a pattern is filled from its picture".to_owned(),
+            ));
+        }
     })
 }
 

@@ -35,6 +35,8 @@ pub const PAINT_FLAG_CUBIC: u32 = 1024;
 pub const PAINT_FLAG_PREMULTIPLIED: u32 = 1 << 15;
 /// An upright image whose lines begin where the table in the place of a gradient's says.
 pub const PAINT_FLAG_CARD: u32 = 1 << 11;
+/// Repeats the picture of a pattern's cell, read by a linear sampler.
+pub const PAINT_FLAG_CELLS: u32 = 1 << 12;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 
@@ -262,6 +264,8 @@ pub struct PaintUniform {
     pub cubic: Option<CubicKernel>,
     /// With `cubic`, the only texel of each output pixel that is painted: 1, 2 in the upper row, 3, 4 in the lower one; 0 for all.
     pub cubic_texel: i32,
+    /// In the place of the axes, with [`PAINT_FLAG_CELLS`]: texels that a cell is wide and high.
+    pub cell_texels: Option<[f32; 2]>,
     /// With [`PAINT_FLAG_CARD`]: sides of the node in 1/256 texel and the first tile of the table.
     pub card: Option<CardPlace>,
 }
@@ -311,6 +315,13 @@ impl PaintUniform {
                 [0; 4],
             ] {
                 out.write_vec4_u32(values.map(i32::cast_unsigned))?;
+            }
+            return Ok(());
+        }
+        if let Some([width, height]) = self.cell_texels {
+            out.write_vec4_f32([width, height, 0.0, 0.0])?;
+            for _ in 0..3 {
+                out.write_vec4_u32([0; 4])?;
             }
             return Ok(());
         }
@@ -551,6 +562,7 @@ mod tests {
             ],
             cubic: None,
             cubic_texel: 0,
+            cell_texels: None,
             card: None,
         };
         let bytes = packed(|out| uniform.write(out));

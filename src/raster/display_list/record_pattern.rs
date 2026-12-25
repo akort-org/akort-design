@@ -1,25 +1,22 @@
-//! Pattern paints: the subtree of the tile's source node, recorded once per tile under a clip to the filled path.
+//! Pattern paints: the subtree of the source node, recorded once as the cell that repeats.
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BlendMode, NodeId, NodeKind, NodeRecord, Paint, PaintKind, PatternAlignment,
+    AkDesignDocument, NodeId, NodeKind, NodeRecord, Paint, PaintKind, PatternAlignment,
     PatternPaint, PatternTileType, PatternWords, ResolvedView, Transform2D,
 };
-use crate::layout::{
-    ResolvedOccurrence, compose_transform2d, resolve_occurrence, resolve_root_occurrence,
-};
-#[cfg(feature = "gpu")]
-use crate::raster::gpu::MAX_GPU_DRAW_CALLS;
+use crate::layout::{ResolvedOccurrence, resolve_occurrence, resolve_root_occurrence};
+use crate::raster::pattern_picture::PatternCell;
 use crate::raster::resolve_occurrence_box;
 
 use super::record_ctx::{RecordContext, SceneRemap};
 use super::record_scene::record_node_subtree;
-use super::{PaintCmd, PathFillRule, PathId};
+use super::{PaintCmd, PathFillRule, PathId, ResolvedPaint};
 
-/// The same cap without the GPU renderer, so that a display list does not depend on the build.
-#[cfg(not(feature = "gpu"))]
-const MAX_GPU_DRAW_CALLS: u64 = 100_000;
+/// Tiles that overlap within one cell; without a negative gap there are at most three.
+const MAX_TILES_OF_CELL: usize = 256;
 
 /// `Ok(true)`: pattern fill recorded, caller skips the plain fill; `Ok(false)`: not handled, caller records it as before.
 ///
@@ -120,18 +117,34 @@ pub(super) fn try_record_pattern_fill(
         ctx.emit_diag("PatternSourceInstanceNotExpanded", node_id, message)?;
     }
 
-    let painter = TilePainter {
+    if let Some(message) = grid.unmeasured(&pattern) {
+        ctx.emit_diag("PaintApproximated", node_id, message.to_owned())?;
+    }
+
+    let painter = CellPainter {
         source: &source,
         stored_world,
         grid,
-        world: transform,
     };
-    ctx.pattern_sources.push(source_id);
-    let recorded = targets
-        .iter()
-        .try_for_each(|&target| painter.record(ctx, node_id, fill, target));
-    ctx.pattern_sources.pop();
-    recorded.map(|()| true)
+    let Some(cell) = painter.record(ctx, node_id, &source_id)? else {
+        return Ok(true);
+    };
+    let paint = ResolvedPaint::Pattern {
+        cell: Arc::new(cell),
+        start: grid.start(),
+    };
+    for &(path, fill_rule) in targets {
+        ctx.builder.push_cmd(PaintCmd::FillPath {
+            path,
+            fill_rule,
+            transform,
+            node_size,
+            paint: paint.clone(),
+            blend_mode: fill.blend_mode,
+            opacity: fill.opacity.clamp(0.0, 1.0),
+        })?;
+    }
+    Ok(true)
 }
 
 /// Is `node` the node `root`, or one below it?
@@ -216,10 +229,6 @@ impl Axis {
     }
 }
 
-fn count(range: &std::ops::Range<i64>) -> u64 {
-    u64::try_from(range.end.saturating_sub(range.start)).unwrap_or(0)
-}
-
 /// The tiles of one pattern in the space of the filled node.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TileGrid {
@@ -245,21 +254,44 @@ impl TileGrid {
         })
     }
 
-    /// At least as many tiles as [`Self::origins`] yields; exact unless they are staggered.
-    fn max_tiles(self, [x0, y0, x1, y1]: [f32; 4]) -> u64 {
-        let widest = |axis: Axis, low, high| {
-            count(&axis.tiles(low, high)).max(count(&axis.staggered(1).tiles(low, high)))
+    /// Where the first cell begins in the node.
+    fn start(self) -> [f64; 2] {
+        [self.x.start, self.y.start]
+    }
+
+    /// The part that repeats, which has two lines if every other one is shifted.
+    fn cell(self) -> [f64; 2] {
+        let lines = |tile_type| {
+            if self.tile_type == tile_type {
+                2.0
+            } else {
+                1.0
+            }
         };
-        match self.tile_type {
-            PatternTileType::Rectangular => {
-                count(&self.x.tiles(x0, x1)).saturating_mul(count(&self.y.tiles(y0, y1)))
-            }
-            PatternTileType::HorizontalHexagonal => {
-                widest(self.x, x0, x1).saturating_mul(count(&self.y.tiles(y0, y1)))
-            }
-            PatternTileType::VerticalHexagonal => {
-                widest(self.y, y0, y1).saturating_mul(count(&self.x.tiles(x0, x1)))
-            }
+        [
+            self.x.pitch * lines(PatternTileType::VerticalHexagonal),
+            self.y.pitch * lines(PatternTileType::HorizontalHexagonal),
+        ]
+    }
+
+    /// What no export of Figma has shown yet.
+    fn unmeasured(self, pattern: &PatternPaint) -> Option<&'static str> {
+        let is_measured = self.tile_type == PatternTileType::Rectangular
+            && self.start() == [0.0; 2]
+            && self.scale == 1.0
+            && pattern.spacing.iter().all(|&gap| gap >= 0.0);
+        (!is_measured).then_some(
+            "a pattern that is scaled, shifted line by line, overlapping or not aligned to the start may lie elsewhere in Figma",
+        )
+    }
+
+    /// The same tiles counted from the corner of a cell.
+    fn within_cell(self) -> Self {
+        let at_corner = |axis: Axis| Axis { start: 0.0, ..axis };
+        Self {
+            x: at_corner(self.x),
+            y: at_corner(self.y),
+            ..self
         }
     }
 
@@ -291,74 +323,44 @@ impl TileGrid {
     }
 }
 
-struct TilePainter<'a> {
+struct CellPainter<'a> {
     source: &'a ResolvedOccurrence<'a>,
     /// Where the view places the source itself, when it lies on a resolved page.
     stored_world: Option<Transform2D>,
     grid: TileGrid,
-    /// From the filled node to the scene.
-    world: Transform2D,
 }
 
-impl TilePainter<'_> {
+impl CellPainter<'_> {
+    /// Records one cell as a list of its own; `None` after a diagnostic.
     fn record(
         &self,
         ctx: &mut RecordContext<'_>,
         node_id: &str,
-        fill: &Paint,
-        (path, fill_rule): (PathId, PathFillRule),
-    ) -> DesignResult<()> {
-        let Some(data) = ctx.builder.path(path).filter(|data| !data.is_empty()) else {
-            return Ok(());
-        };
-        let bounds = data.bounds;
-        let tiles = self.grid.max_tiles(bounds);
-        if tiles == 0 {
-            return Ok(());
+        source_id: &NodeId,
+    ) -> DesignResult<Option<PatternCell>> {
+        let size = self.grid.cell();
+        let bounds = [0.0, 0.0, size[0] as f32, size[1] as f32];
+        let tiles = self.grid.within_cell().origins(bounds);
+        let tiles: Vec<_> = tiles.take(MAX_TILES_OF_CELL + 1).collect();
+        if tiles.len() > MAX_TILES_OF_CELL {
+            let message = format!(
+                "pattern paint skipped: more than {MAX_TILES_OF_CELL} of its tiles overlap at one place"
+            );
+            ctx.emit_diag("PatternTileLimit", node_id, message)?;
+            return Ok(None);
         }
-        let before = ctx.builder.commands.len();
-        // Every tile takes at least the two commands of its subtree.
-        if !fits_draw_limit(before, tiles, 2) {
-            return emit_draw_limit(ctx, node_id, tiles);
+        let mut inner = RecordContext::new(ctx.inputs(), bounds, None)?;
+        inner.pattern_sources.clone_from(&ctx.pattern_sources);
+        inner.pattern_sources.push(source_id.clone());
+        inner.page_remap = ctx.page_remap;
+        for origin in tiles {
+            self.record_tile(&mut inner, origin)?;
         }
-
-        let blend_mode = match fill.blend_mode {
-            BlendMode::PassThrough => BlendMode::Normal,
-            other => other,
-        };
-        let needs_layer = fill.opacity < 1.0 || blend_mode != BlendMode::Normal;
-        if needs_layer {
-            ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
-                opacity: fill.opacity.clamp(0.0, 1.0),
-                blend_mode,
-                layer_blur_radius: None,
-                bg_blurs: Vec::new(),
-                bounds_hint: None,
-            })?;
-        }
-        ctx.builder.push_cmd(PaintCmd::PushClip {
-            path,
-            fill_rule,
-            transform: self.world,
-            inverted: false,
-        })?;
-        let first_tile = ctx.builder.commands.len();
-        for (index, origin) in self.grid.origins(bounds).enumerate() {
-            self.record_tile(ctx, origin)?;
-            // What one tile costs is known only now; all of them cost the same.
-            let cost = ctx.builder.commands.len() - first_tile;
-            if index == 0 && !fits_draw_limit(first_tile, tiles, cost) {
-                // The tile is balanced, so without it the clip is still the innermost open scope.
-                ctx.builder.truncate_commands(first_tile);
-                emit_draw_limit(ctx, node_id, tiles)?;
-                break;
-            }
-        }
-        ctx.builder.push_cmd(PaintCmd::PopClip)?;
-        if needs_layer {
-            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
-        }
-        Ok(())
+        let list = inner.finish_layered();
+        ctx.extend_diagnostics_dedup(&list.diagnostics, Some(node_id))?;
+        let shorter_side = self.grid.x.size.min(self.grid.y.size);
+        let cell = PatternCell::new(list, size, shorter_side, node_id.to_owned());
+        Ok(Some(cell))
     }
 
     fn record_tile(&self, ctx: &mut RecordContext<'_>, [x, y]: [f32; 2]) -> DesignResult<()> {
@@ -370,10 +372,9 @@ impl TilePainter<'_> {
             m12: y,
             ..Transform2D::identity()
         };
-        let tile_world = compose_transform2d(self.world, place);
         let remap = self
             .stored_world
-            .and_then(|stored| SceneRemap::between(stored, tile_world));
+            .and_then(|stored| SceneRemap::between(stored, place));
         let first = ctx.builder.commands.len();
         // `remap` leads from the page straight to this tile; without one the page's own still holds.
         let tile_remap = remap.or(ctx.page_remap);
@@ -384,7 +385,7 @@ impl TilePainter<'_> {
             &self.source.source_id,
             Transform2D::identity(),
             None,
-            Some(tile_world),
+            Some(place),
         );
         ctx.scene_remap = outer;
         recorded?;
@@ -408,20 +409,6 @@ fn drop_stored_bounds(commands: &mut [PaintCmd]) {
     }
 }
 
-fn fits_draw_limit(recorded: usize, tiles: u64, commands_per_tile: usize) -> bool {
-    tiles
-        .saturating_mul(commands_per_tile as u64)
-        .saturating_add(recorded as u64)
-        <= MAX_GPU_DRAW_CALLS
-}
-
-fn emit_draw_limit(ctx: &mut RecordContext<'_>, node_id: &str, tiles: u64) -> DesignResult<()> {
-    let message = format!(
-        "pattern paint skipped: {tiles} tiles exceed what is left of the limit of {MAX_GPU_DRAW_CALLS} draw commands"
-    );
-    ctx.emit_diag("PatternDrawLimit", node_id, message)
-}
-
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
@@ -433,7 +420,7 @@ mod tests {
     use super::super::record_scene::record_children_with_masks;
     use super::*;
     use crate::ir::{
-        AkDesignDocument, CornerRadii, DerivedTextData, DerivedTextGlyph, OccurrenceId,
+        AkDesignDocument, BlendMode, DerivedTextData, DerivedTextGlyph, OccurrenceId,
         PreservedFigData, PropertyValue, RawBlobRef, TextData, UnknownPaintRaw, WireGuid,
     };
     use crate::kiwi::schema_table::try_default_fig_schema;
@@ -488,9 +475,22 @@ mod tests {
         record_root(nodes, resolved, "root")
     }
 
-    /// Scale and scene position of every drawn dot.
-    fn dots(list: &DisplayList) -> Vec<(f32, f32, f32)> {
+    /// The only cell of a list and where the fill that repeats it lies.
+    fn cell(list: &DisplayList) -> (&PatternCell, [f64; 2]) {
         let fills = list.commands.iter().filter_map(|cmd| match cmd {
+            PaintCmd::FillPath { paint, .. } => Some(paint),
+            _ => None,
+        });
+        let [ResolvedPaint::Pattern { cell, start }] = fills.collect::<Vec<_>>()[..] else {
+            panic!("{:?}", list.commands);
+        };
+        (cell, *start)
+    }
+
+    /// Scale and position of every dot in the cell.
+    fn dots(list: &DisplayList) -> Vec<(f32, f32, f32)> {
+        let fills = cell(list).0.list().commands.iter();
+        let fills = fills.filter_map(|cmd| match cmd {
             PaintCmd::FillPath { transform, .. } => {
                 Some((transform.m00, transform.m02, transform.m12))
             }
@@ -545,48 +545,34 @@ mod tests {
     }
 
     #[test]
-    fn tiles_repeat_the_source_under_a_clip() {
+    fn a_fill_repeats_one_cell_with_the_source_in_its_corner() {
         let list = record(filled(pattern(2, [])), &ResolvedView::default());
         assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
-        let expected = [
-            (1.0, 101.0, 52.0),
-            (1.0, 121.0, 52.0),
-            (1.0, 101.0, 62.0),
-            (1.0, 121.0, 62.0),
-        ];
-        assert_eq!(dots(&list), expected);
-        let tags = command_tags(&list);
-        assert_eq!(tags[..5], ["begin", "clip", "begin", "begin", "fill"]);
-        assert_eq!(tags[tags.len() - 2..], ["unclip", "end"]);
-        assert!(!tags.contains(&"iso"));
-        for cmd in &list.commands {
-            if let PaintCmd::BeginSubtree { end_index, .. } = cmd {
-                let end = &list.commands[*end_index as usize];
-                assert_eq!(end, &PaintCmd::EndSubtree);
-            }
-        }
+        assert_eq!(command_tags(&list), ["begin", "fill", "end"]);
+        let (cell, start) = cell(&list);
+        assert_eq!((cell.size, start), ([20.0, 10.0], [0.0; 2]));
+        assert_eq!(dots(&list), [(1.0, 1.0, 2.0)]);
     }
 
     #[test]
-    fn opacity_and_blend_mode_apply_to_all_tiles_at_once() {
-        for (opacity, blend_mode, layered) in [
-            (0.5, BlendMode::Normal, true),
-            (1.0, BlendMode::Multiply, true),
-            (1.0, BlendMode::PassThrough, false),
-        ] {
-            let paint = Paint {
-                opacity,
-                blend_mode,
-                ..pattern(2, [])
-            };
-            let list = record(filled(paint), &ResolvedView::default());
-            let layers = list.commands.iter().filter(|cmd| {
-                matches!(cmd, PaintCmd::PushIsolatedLayer { opacity: o, blend_mode: b, .. }
-                    if (*o, *b) == (opacity, blend_mode))
-            });
-            assert_eq!(layers.count(), usize::from(layered), "{blend_mode:?}");
-            assert_eq!(dots(&list).len(), 4);
-        }
+    fn opacity_and_blend_mode_are_those_of_the_fill() {
+        let paint = Paint {
+            opacity: 0.5,
+            blend_mode: BlendMode::Multiply,
+            ..pattern(2, [])
+        };
+        let list = record(filled(paint), &ResolvedView::default());
+        let is_fill = |cmd: &PaintCmd| {
+            matches!(
+                cmd,
+                PaintCmd::FillPath {
+                    opacity: 0.5,
+                    blend_mode: BlendMode::Multiply,
+                    ..
+                }
+            )
+        };
+        assert!(list.commands.iter().any(is_fill), "{:?}", list.commands);
         let hidden = Paint {
             visible: false,
             ..pattern(2, [])
@@ -613,12 +599,14 @@ mod tests {
         };
         let scale = ("scale", PropertyValue::Float(2.0));
         let list = record(filled(pattern(2, [scale])), &resolved);
-        assert_eq!(dots(&list), [(2.0, 102.0, 54.0)]);
-        assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
+        assert_eq!(dots(&list), [(2.0, 2.0, 4.0)]);
+        assert_eq!(cell(&list).0.size, [40.0, 20.0]);
+        // No export of Figma shows a scaled pattern.
+        assert_eq!(codes(&list), ["PaintApproximated"]);
     }
 
     #[test]
-    fn tiles_of_a_node_far_out_on_the_page_match_those_at_the_origin() {
+    fn the_cell_of_a_node_far_out_on_the_page_matches_that_at_the_origin() {
         let moved = |x: f32, y: f32| Transform2D {
             m02: x,
             m12: y,
@@ -641,14 +629,17 @@ mod tests {
                 record_export(nodes, &resolved)
             };
             let far = record_at(18220.25, -9000.5);
-            assert_eq!(far.commands, record_at(0.25, -0.5).commands);
-            let expected = [
-                (1.0, 1.25, 1.5),
-                (1.0, 21.25, 1.5),
-                (1.0, 1.25, 11.5),
-                (1.0, 21.25, 11.5),
-            ];
-            assert_eq!(dots(&far), expected);
+            let near = record_at(0.25, -0.5);
+            let [there, here] = [&far, &near].map(|list| {
+                let transforms = list.commands.iter().filter_map(|cmd| match cmd {
+                    PaintCmd::FillPath { transform, .. } => Some(*transform),
+                    _ => None,
+                });
+                let (cell, start) = cell(list);
+                (transforms.collect::<Vec<_>>(), start, &cell.list().commands)
+            });
+            assert_eq!(there, here);
+            assert_eq!(dots(&far), [(1.0, 1.0, 2.0)]);
         }
     }
 
@@ -675,15 +666,17 @@ mod tests {
 
     #[test]
     fn what_cannot_be_tiled_is_reported_and_draws_nothing() {
-        let tiny = ("scale", PropertyValue::Float(0.001));
+        let gap = PropertyValue::Float(-0.999);
+        let gaps = property([("x", gap.clone()), ("y", gap)]);
+        let heaped = ("patternSpacing", gaps);
         let none = ("scale", PropertyValue::Float(0.0));
         for (paint, code) in [
             (pattern(99, []), "PatternSourceMissing"),
-            (pattern(2, [tiny]), "PatternDrawLimit"),
+            (pattern(2, [heaped]), "PatternTileLimit"),
             (pattern(2, [none]), "PatternSourceNotDrawable"),
         ] {
             let list = record(filled(paint), &ResolvedView::default());
-            assert_eq!(codes(&list), [code]);
+            assert_eq!(codes(&list).last(), Some(&code));
             assert_eq!(command_tags(&list), ["begin", "end"], "{code}");
         }
 
@@ -693,57 +686,6 @@ mod tests {
         };
         let list = record(filled(paint), &ResolvedView::default());
         assert_eq!(codes(&list), ["UnsupportedPaintDiagnostic"]);
-    }
-
-    #[test]
-    fn a_tile_that_turns_out_too_expensive_is_taken_back() {
-        // 200 x 200 tiles pass the first check with two commands each, and fail with the five of `1:2` and its dot.
-        let scale = ("scale", PropertyValue::Float(0.01));
-        let list = record(filled(pattern(2, [scale])), &ResolvedView::default());
-        assert_eq!(codes(&list), ["PatternDrawLimit"]);
-        assert_eq!(command_tags(&list), ["begin", "clip", "unclip", "end"]);
-    }
-
-    #[test]
-    fn rounded_rects_keep_their_paths_in_tiles_and_after_a_tile_is_taken_back() {
-        for (scale, codes_and_entries) in
-            [(1.0, (vec![], 6)), (0.01, (vec!["PatternDrawLimit"], 3))]
-        {
-            let mut root = node("root", NodeKind::Frame, BOX, &["a", "b"]);
-            root.fills = vec![solid(0.5)];
-            root.corner_radii = CornerRadii::uniform(4.0);
-            let round = |id, paint, radius| NodeRecord {
-                corner_radii: CornerRadii::uniform(radius),
-                fills: vec![paint],
-                ..node(id, NodeKind::Rectangle, [0.0, 0.0, 40.0, 20.0], &[])
-            };
-            let scale = ("scale", PropertyValue::Float(scale));
-            let [frame, mut dot] = tile();
-            dot.corner_radii = CornerRadii::uniform(0.5);
-            let nodes = vec![
-                root,
-                round("a", pattern(2, [scale]), 0.0),
-                round("b", solid(0.5), 6.0),
-                frame,
-                dot,
-            ];
-            let list = record_root(nodes, &ResolvedView::default(), "root");
-            let radii = list.rounded_rects().iter().map(|(_, r)| r.radii[0]);
-            let radii: Vec<_> = radii.collect();
-            assert_eq!((codes(&list), radii.len()), codes_and_entries);
-            assert_eq!((radii[0], radii[radii.len() - 1]), (4.0, 6.0));
-            assert!(radii[1..radii.len() - 1].iter().all(|r| *r == 0.5));
-            for cmd in &list.commands {
-                let PaintCmd::FillPath {
-                    path, node_size, ..
-                } = cmd
-                else {
-                    continue;
-                };
-                let [w, h] = *node_size;
-                assert_eq!(list.rounded_rect(*path).unwrap().rect, [0.0, 0.0, w, h]);
-            }
-        }
     }
 
     /// Tiles whose frame shows a text of two saved glyphs that overlap, and nothing else.
@@ -799,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn every_tile_keeps_the_glyph_run_of_its_text() {
+    fn the_cell_keeps_the_glyph_run_of_its_text() {
         let mut stored = ResolvedView::default();
         let world = Transform2D {
             m02: 500.0,
@@ -811,18 +753,14 @@ mod tests {
         for resolved in [ResolvedView::default(), stored] {
             let list = record_text_tiles(1.0, &resolved);
             assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
-            let fills = |at: &usize| matches!(list.commands[*at], PaintCmd::FillPath { .. });
-            let fills: Vec<usize> = (0..list.commands.len()).filter(fills).collect();
-            assert_eq!(fills.len(), 4 * 2, "four tiles of two glyphs");
-            let runs = list.glyph_runs().iter().map(|run| run.commands());
-            let expected = fills.chunks(2).map(|pair| pair[0]..pair[1] + 1);
-            assert!(runs.eq(expected), "{:?}", list.glyph_runs());
+            let cell = cell(&list).0.list();
+            let is_fill = |at: &usize| matches!(cell.commands[*at], PaintCmd::FillPath { .. });
+            let fills: Vec<usize> = (0..cell.commands.len()).filter(is_fill).collect();
+            let runs: Vec<_> = cell.glyph_runs().iter().map(|run| run.commands()).collect();
+            assert_eq!(fills.len(), 2);
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0], fills[0]..fills[1] + 1);
         }
-
-        let list = record_text_tiles(0.01, &ResolvedView::default());
-        assert_eq!(codes(&list), ["PatternDrawLimit"]);
-        assert_eq!(command_tags(&list), ["begin", "clip", "unclip", "end"]);
-        assert!(list.glyph_runs().is_empty(), "{:?}", list.glyph_runs());
     }
 
     fn typed(tile_type: PatternTileType, alignment: PatternAlignment) -> PatternPaint {
@@ -840,9 +778,7 @@ mod tests {
     fn origins(pattern: &PatternPaint, size: [f32; 2], tile: [f32; 2]) -> Vec<[f32; 2]> {
         let grid = TileGrid::new(pattern, size, tile).unwrap();
         let bounds = [0.0, 0.0, size[0], size[1]];
-        let origins: Vec<_> = grid.origins(bounds).collect();
-        assert!(origins.len() as u64 <= grid.max_tiles(bounds));
-        origins
+        grid.origins(bounds).collect()
     }
 
     #[test]
@@ -878,14 +814,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_of_shifted_lines_holds_two_of_them() {
+        let start = PatternAlignment::Start;
+        let tiles = |tile_type, spacing| {
+            let pattern = PatternPaint {
+                spacing,
+                ..typed(tile_type, start)
+            };
+            let grid = TileGrid::new(&pattern, [30.0; 2], [10.0; 2]).unwrap();
+            let [width, height] = grid.cell();
+            let found = grid
+                .within_cell()
+                .origins([0.0, 0.0, width as f32, height as f32]);
+            (grid.cell(), found.collect::<Vec<_>>())
+        };
+        // The lower line begins with half a tile, whose other half closes it.
+        let by_row = tiles(PatternTileType::HorizontalHexagonal, [0.0; 2]);
+        let expected = vec![[0.0, 0.0], [-5.0, 10.0], [5.0, 10.0]];
+        assert_eq!(by_row, ([10.0, 20.0], expected));
+        let by_column = tiles(PatternTileType::VerticalHexagonal, [1.0; 2]);
+        assert_eq!(by_column, ([40.0, 20.0], vec![[0.0, 0.0], [20.0, 10.0]]));
+    }
+
+    #[test]
     fn the_umcode_dots_have_a_pitch_of_22_pixels() {
         let pattern = PatternPaint {
             spacing: [6.333_333_5; 2],
             ..typed(PatternTileType::Rectangular, PatternAlignment::Start)
         };
-        let tiles = origins(&pattern, [390.0, 844.0], [3.0, 3.0]);
-        assert_eq!(tiles.len(), 18 * 39);
-        let [x, y] = tiles[tiles.len() - 1];
-        assert!((x - 374.0).abs() < 1e-3 && (y - 836.0).abs() < 1e-3);
+        let grid = TileGrid::new(&pattern, [390.0, 844.0], [3.0, 3.0]).unwrap();
+        assert!(grid.cell().iter().all(|side| (side - 22.0).abs() < 1e-5));
+        assert_eq!(grid.unmeasured(&pattern), None);
     }
 }

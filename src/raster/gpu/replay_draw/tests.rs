@@ -4,6 +4,7 @@ use crate::limits::RequestMemoryBudget;
 use crate::raster::coverage::Passes;
 use crate::raster::paint::samples_nearest;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use tiny_skia::{PathBuilder, Pixmap};
 
@@ -25,6 +26,7 @@ use crate::raster::gpu::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
 };
 use crate::raster::paint::color_to_skia;
+use crate::raster::pattern_picture::PatternCell;
 use crate::traits::AssetLookup;
 
 use PathFillRule::{EvenOdd, NonZero};
@@ -488,6 +490,29 @@ fn gradients_images_and_icons_match_the_cpu() {
         saturation: -0.4,
         ..ImageFilters::default()
     };
+    // Cells of 7 x 5 units with a gap, and some that begin inside a texel.
+    for (size, start) in [([7.0, 5.0], [0.0; 2]), ([6.3, 5.7], [-2.25, 3.5])] {
+        let budget = RequestMemoryBudget::new(8 << 20);
+        let mut inner = DisplayListBuilder::new([0.0, 0.0, 7.0, 5.0], None, budget).unwrap();
+        let path = push_rects(&mut inner, [&[0.0, 0.0, 5.0, 3.5]]);
+        let source = PaintCmd::FillPath {
+            path,
+            fill_rule: NonZero,
+            transform: Transform2D::identity(),
+            node_size: [5.0, 3.5],
+            paint: COLOR,
+            blend_mode: BlendMode::Normal,
+            opacity: 0.8,
+        };
+        push(&mut inner, [source]);
+        let cell = PatternCell::new(inner.finish(), size, 3.5, "n1".to_owned());
+        let cell = Arc::new(cell);
+        paint_node(gpu, &format!("pattern from {start:?}"), &|_| {
+            let cell = Arc::clone(&cell);
+            ResolvedPaint::Pattern { cell, start }
+        });
+    }
+
     // Letterboxing leaves whole rows empty, because the image is twice as wide as high.
     for (scale_mode, image_transform, filters) in [
         (ImageScaleMode::Fill, None, None),

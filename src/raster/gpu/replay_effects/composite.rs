@@ -66,6 +66,7 @@ fn image_paint(
         image_axes: Default::default(),
         cubic: None,
         cubic_texel: 0,
+        cell_texels: None,
         card: None,
     }
 }

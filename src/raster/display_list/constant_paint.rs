@@ -20,6 +20,7 @@ impl ResolvedPaint {
             | Self::RadialGradient { .. }
             | Self::AngularGradient { .. }
             | Self::DiamondGradient { .. }
+            | Self::Pattern { .. }
             | Self::Image { .. } => None,
         }
     }

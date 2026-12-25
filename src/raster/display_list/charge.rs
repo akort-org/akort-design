@@ -62,7 +62,8 @@ impl ArenaItem for ResolvedPaint {
             | ResolvedPaint::LinearGradient { .. }
             | ResolvedPaint::RadialGradient { .. }
             | ResolvedPaint::AngularGradient { .. }
-            | ResolvedPaint::DiamondGradient { .. } => {}
+            | ResolvedPaint::DiamondGradient { .. }
+            | ResolvedPaint::Pattern { .. } => {}
         }
     }
 
@@ -78,7 +79,8 @@ impl ArenaItem for ResolvedPaint {
             | ResolvedPaint::LinearGradient { .. }
             | ResolvedPaint::RadialGradient { .. }
             | ResolvedPaint::AngularGradient { .. }
-            | ResolvedPaint::DiamondGradient { .. } => Some(0),
+            | ResolvedPaint::DiamondGradient { .. }
+            | ResolvedPaint::Pattern { .. } => Some(0),
         }
     }
 }

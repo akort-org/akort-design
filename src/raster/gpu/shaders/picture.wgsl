@@ -81,7 +81,7 @@ fn fs_reduce(@builtin(position) pos: vec4<f32>) -> CellOutput {
         var ground = vec4<u32>(0u);
         if u.has_below != 0u {
             let texel = textureLoad(below, vec2<i32>(pos.xy), i32(u.pass_index));
-            ground = vec4<u32>(texel * 255.0 + vec4<f32>(0.5));
+            ground = vec4<u32>(round(texel * 255.0));
         }
         let alpha = mean(sum.a);
         let level = vec4<u32>(

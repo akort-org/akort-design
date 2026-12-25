@@ -525,6 +525,8 @@ pub(crate) fn resolve_standalone_target<'a>(
 enum BoundsBasis {
     /// Its layout box, which leaves room around the ink of a text.
     LayoutBox,
+    /// All that it may draw: of a text its box and its ink, which may leave the box.
+    Drawn,
     /// What Figma exports: the ink of a stored text, and for a stored group only its children.
     ExportedInk,
 }
@@ -540,6 +542,43 @@ pub(super) fn compute_crop_bounds_from_world_ts(
 ) -> (f32, f32, f32, f32) {
     let root = (root_world_ts, abs_origin, w, h);
     compute_root_bounds(doc, resolved, occ, root, BoundsBasis::LayoutBox)
+}
+
+/// The area that `occ` and all below it may draw in, for the layer that collects them.
+pub(super) fn compute_drawn_bounds(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    occ: &ResolvedOccurrence<'_>,
+    root_world_ts: Transform2D,
+    abs_origin: (f32, f32),
+    w: f32,
+    h: f32,
+) -> (f32, f32, f32, f32) {
+    let root = (root_world_ts, abs_origin, w, h);
+    compute_root_bounds(doc, resolved, occ, root, BoundsBasis::Drawn)
+}
+
+/// The box of a text joined with its stored ink, or grown by its font size where the ink is unknown.
+fn drawn_text_box(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    occ: &ResolvedOccurrence<'_>,
+    w: f32,
+    h: f32,
+) -> [f32; 4] {
+    if let Some(ink) = text_ink_bounds(doc, resolved, occ, w, h) {
+        return [
+            ink.left().min(0.0),
+            ink.top().min(0.0),
+            ink.right().max(w),
+            ink.bottom().max(h),
+        ];
+    }
+    let reach = occ.node.text.as_ref().map_or(0.0, |text| {
+        let runs = text.runs.iter().map(|run| run.style.font_size);
+        runs.fold(text.default_style.font_size, f32::max)
+    });
+    [-reach, -reach, w + reach, h + reach]
 }
 
 /// The rectangle an export of `occ` shows: always its own box, grown by whatever is drawn outside of it.
@@ -591,6 +630,10 @@ fn compute_root_bounds(
                 child_bounds.push(cb);
             }
         }
+    }
+    if basis == BoundsBasis::Drawn && node.kind == NodeKind::Text {
+        let ink = drawn_text_box(doc, resolved, occ, w, h);
+        return compute_ink_render_bounds(node, root_world_ts, ink, &child_bounds);
     }
     compute_transformed_render_bounds(node, root_world_ts, w, h, &child_bounds)
 }
@@ -768,6 +811,11 @@ fn compute_subtree_render_bounds(
         }
     }
     visited.remove(occ_id);
+    if basis == BoundsBasis::Drawn && node.kind == NodeKind::Text {
+        let ink = drawn_text_box(doc, resolved, &occ, w, h);
+        let bounds = compute_ink_render_bounds(node, world_ts, ink, &child_bounds);
+        return Some(bounds);
+    }
     if basis == BoundsBasis::ExportedInk {
         let is_stored = resolved.stored_geometry.contains(&occ.occ_id);
         if node.kind == NodeKind::Group && is_stored && !node.clips_content {
@@ -875,5 +923,25 @@ mod tests {
         let bounds =
             compute_crop_bounds_from_world_ts(&doc, &view, &root, world, (0.0, 0.0), 122.0, 40.0);
         assert_eq!(bounds, (-1.0, 0.0, 123.0, 40.0));
+    }
+
+    #[test]
+    fn the_layer_of_a_faded_group_holds_ink_that_leaves_the_box_of_its_text() {
+        let mut doc = labels(NodeKind::Group, TRIANGLE);
+        let text = doc.nodes.get_mut(&NodeId::new("t1")).unwrap();
+        (text.width, text.height) = (3.0, 9.0);
+        let bounds = |view: &ResolvedView| {
+            let group = OccurrenceId::new("g");
+            let group = resolve_occurrence(&doc, view, &group, &NodeId::new("g")).unwrap();
+            let world = Transform2D::identity();
+            compute_drawn_bounds(&doc, view, &group, world, (0.0, 0.0), 2.0, 2.0)
+        };
+        // The triangle is 0.5 em wide and stands on the snapped baseline at 12.
+        assert_eq!(bounds(&view(&IDS)), (0.0, 0.0, 5.0, 12.0));
+        let size = doc.nodes[&NodeId::new("t1")].text.as_ref().unwrap();
+        let size = size.default_style.font_size;
+        let (x, y, w, h) = bounds(&view(&[]));
+        assert_eq!((x, y), (-size, -size));
+        assert_eq!((w, h), (3.0 + 2.0 * size, 9.0 + 2.0 * size));
     }
 }

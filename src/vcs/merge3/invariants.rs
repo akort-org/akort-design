@@ -19,7 +19,7 @@ use super::variants::{
     validate_instance_overrides_with_limits,
 };
 
-pub(super) fn collect_paint_token_refs(
+pub(crate) fn collect_paint_token_refs(
     kind: &PaintKind,
     prefix: &str,
     out: &mut Vec<(String, String)>,
@@ -45,7 +45,7 @@ pub(super) fn collect_paint_token_refs(
     }
 }
 
-pub(super) fn collect_node_token_refs(node: &NodeRecord, out: &mut Vec<(String, String)>) {
+pub(crate) fn collect_node_token_refs(node: &NodeRecord, out: &mut Vec<(String, String)>) {
     for (field, tok) in &node.variable_bindings.fields {
         out.push((format!("variable_bindings.{field}"), tok.clone()));
     }

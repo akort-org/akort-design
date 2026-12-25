@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod absent_components;
 mod authored_shapes;
 mod common;
 mod documentation;

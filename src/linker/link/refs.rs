@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    TextStyle, VariableCollection,
+    TextStyle, VariableCollection, is_file_reference,
 };
 use crate::linker::graph::ProjectGraph;
 
@@ -13,6 +13,10 @@ pub(super) fn resolve_token_ref(
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<String> {
+    // A token of another library that the file lacks; no token is named like that.
+    if is_file_reference(raw_ref) {
+        return Ok(raw_ref.to_owned());
+    }
     let (col_key, var_key) = resolve_token_ref_parts(raw_ref, module_path, graph, alias_tables)?;
     Ok(format!("{col_key}.{var_key}"))
 }
@@ -232,6 +236,9 @@ fn resolve_style_ref(
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<String> {
+    if is_file_reference(raw_ref) {
+        return Ok(raw_ref.to_owned());
+    }
     let (had_sigil, body) = match raw_ref.strip_prefix('@') {
         Some(s) => (true, s),
         None => (false, raw_ref),
@@ -278,6 +285,18 @@ fn resolve_style_ref(
     Err(DesignError::Link(format!(
         "invalid style reference `{raw_ref}` in `{module_path}`: expected `@alias.style`"
     )))
+}
+
+/// Whether `raw_ref` names a component that the `.fig` file of the project does not hold.
+pub(super) fn is_absent_component(raw_ref: &str, module_path: &str, graph: &ProjectGraph) -> bool {
+    if !is_file_reference(raw_ref) {
+        return false;
+    }
+    let id = NodeId::new(raw_ref);
+    // Nearly every reference stays within its module.
+    let own = graph.modules.get(module_path).into_iter();
+    let mut modules = own.chain(graph.modules.values());
+    !modules.any(|module| module.parsed.document.nodes.contains_key(&id))
 }
 
 pub(super) fn resolve_component_target(
@@ -418,6 +437,9 @@ pub(super) fn rewrite_node_refs(
                 }
             }
             OverrideValue::ComponentSwap(comp_id) => {
+                if is_absent_component(comp_id.as_str(), module_path, graph) {
+                    continue;
+                }
                 let (comp_module_path, comp_root_id) =
                     resolve_component_target(comp_id.as_str(), module_path, graph, alias_tables)?;
                 *comp_id = comp_root_id.clone();

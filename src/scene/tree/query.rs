@@ -4,7 +4,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, binding_covers_field};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, InstanceOverride, LayerOverride, NodeId, NodeKind,
-    NodeRecord, OverrideValue, PropertyValue, SourceId, TextData,
+    NodeRecord, OverrideValue, PropertyValue, SourceId, TextData, is_absent,
 };
 use crate::limits::DesignLimits;
 
@@ -119,6 +119,7 @@ pub fn validate_tree_with_limits(
 
         if node.kind == NodeKind::Instance
             && let Some(comp_id) = &node.component_id
+            && !is_absent(doc, comp_id)
         {
             let Some(target) = doc.nodes.get(comp_id) else {
                 return Err(DesignError::Validation(format!(

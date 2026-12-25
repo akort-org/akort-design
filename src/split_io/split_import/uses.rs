@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule,
-    UseDecl,
+    UseDecl, is_file_reference,
 };
 use crate::split_io::{module_alias_from_path, node_uses_tokens_or_styles};
 
@@ -17,6 +17,10 @@ pub(crate) fn qualify_token_ref(
     let clean = raw.strip_prefix('$').unwrap_or(raw);
     if clean.is_empty() {
         return String::new();
+    }
+    // No module holds a token that the file lacks.
+    if is_file_reference(clean) {
+        return clean.to_owned();
     }
     let starts_with_collection = |candidate: &str| {
         token_collections
@@ -43,6 +47,9 @@ pub(crate) fn qualify_style_ref(
     let clean = raw.strip_prefix('@').unwrap_or(raw);
     if clean.is_empty() {
         return String::new();
+    }
+    if is_file_reference(clean) {
+        return clean.to_owned();
     }
     if known_aliases
         .iter()

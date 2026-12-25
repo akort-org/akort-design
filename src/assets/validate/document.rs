@@ -6,7 +6,7 @@ use crate::ir::{
     AkDesignDocument, AutoLayout, ColorRgba, Effect, EffectKind, GridTrack, LetterSpacing,
     LineHeight, LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OverrideValue, Paint,
     PaintKind, Stroke, TextData, TextStyle, Transform2D, VariableValue,
-    check_text_fill_color_conflict, link_target_missing, missing_link_targets,
+    check_text_fill_color_conflict, is_file_reference, link_target_missing, missing_link_targets,
 };
 use crate::limits::DesignLimits;
 
@@ -47,7 +47,11 @@ fn text_paint_conflict_issues(doc: &AkDesignDocument) -> Vec<LintIssue> {
             let message = check_text_fill_color_conflict(doc, node).err()?;
             Some(LintIssue {
                 rule: "text-paint-conflict".to_owned(),
-                severity: LintSeverity::Error,
+                severity: if is_file_reference(node.id.as_str()) {
+                    LintSeverity::Warning
+                } else {
+                    LintSeverity::Error
+                },
                 node_id: Some(node.id.as_str().to_owned()),
                 file: None,
                 line: None,

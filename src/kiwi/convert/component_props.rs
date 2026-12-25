@@ -70,12 +70,7 @@ fn lim(limit: &'static str, actual: usize, max: usize) -> DesignError {
 }
 
 pub(super) fn parse_wire_guid_str(s: &str) -> Option<WireGuid> {
-    let (a, b) = s.split_once(':')?;
-    if a.is_empty() || b.is_empty() || !a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let g = WireGuid::new(a.parse().ok()?, b.parse().ok()?);
-    (!is_unset_guid(g)).then_some(g)
+    WireGuid::parse(s)
 }
 pub(super) fn emb_guid(s: &str) -> Option<WireGuid> {
     parse_wire_guid_str(s).or_else(|| s.rsplit_once('#').and_then(|(_, x)| parse_wire_guid_str(x)))

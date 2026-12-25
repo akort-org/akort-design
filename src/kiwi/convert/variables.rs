@@ -392,7 +392,9 @@ pub(super) fn export_node_props_overrides_vars_styles(
                 .strip_prefix('@')
                 .or_else(|| sname.strip_prefix('$'))
                 .unwrap_or(sname);
-            if let Some(&sg) = style_name_to_guid.get(clean_sname) {
+            let known = style_name_to_guid.get(clean_sname).copied();
+            // A style that the file lacks is still named by its id.
+            if let Some(sg) = known.or_else(|| WireGuid::parse(clean_sname)) {
                 nc.insert(wire_field.to_owned(), kv_obj([("guid", guid_to_kiwi(sg))]));
             }
         }

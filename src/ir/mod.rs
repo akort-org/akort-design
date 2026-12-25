@@ -1,3 +1,4 @@
+mod absent;
 pub mod backend;
 pub mod binding;
 pub mod code_connect;
@@ -30,6 +31,7 @@ pub(crate) mod wire_render_only;
 pub mod wire_types;
 mod wire_types_derived;
 
+pub(crate) use absent::{absent_records, is_absent, is_file_reference};
 pub use backend::{
     FigmaRounding, RenderBackend, RenderSettings, ResolvedRenderBackend, cpu_approximation_diag,
     gpu_fallback_diag,
@@ -73,6 +75,7 @@ pub use stroke_look::*;
 pub use text::*;
 pub use text_link::*;
 pub use text_list::*;
+pub(crate) use text_paint::stored_paint_conflict;
 pub use text_paint::*;
 pub use variable::*;
 pub use wire_render_only::RenderOnlyMessage;
@@ -204,6 +207,17 @@ impl WireGuid {
             session_id,
             local_id,
         }
+    }
+
+    /// Reads `session:local`; `None` for any other text and for the id that Figma writes for "none".
+    pub fn parse(text: &str) -> Option<Self> {
+        let part = |digits: &str| {
+            let is_number = !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
+            digits.parse().ok().filter(|_| is_number)
+        };
+        let (session, local) = text.split_once(':')?;
+        let guid = Self::new(part(session)?, part(local)?);
+        (guid != Self::new(u32::MAX, u32::MAX)).then_some(guid)
     }
 }
 

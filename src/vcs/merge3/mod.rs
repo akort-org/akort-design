@@ -13,6 +13,8 @@ mod variants;
 pub use conflict_values::{MergeConflict, MergeResult};
 pub use invariants::{validate_document_invariants, validate_document_invariants_with_limits};
 
+pub(crate) use invariants::{collect_node_token_refs, collect_paint_token_refs};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;

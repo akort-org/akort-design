@@ -11,7 +11,7 @@ use crate::scene::tree::{SLOT_ANCHOR_OVERRIDE_PREFIX, slot_anchor_override};
 use crate::scene::{is_valid_order_key, order_key_between, order_key_first};
 
 use super::LinkerState;
-use super::refs::{resolve_component_target, rewrite_node_refs};
+use super::refs::{is_absent_component, resolve_component_target, rewrite_node_refs};
 
 const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
 
@@ -123,7 +123,16 @@ impl LinkerState<'_> {
         }
 
         if node.kind == NodeKind::Instance {
-            if let Some(raw_comp_id) = node.component_id.clone() {
+            let component = node.component_id.clone();
+            let is_absent = |id: &NodeId| is_absent_component(id.as_str(), module_path, self.graph);
+            if component.as_ref().is_some_and(is_absent) {
+                if module.parsed.slot_fills.contains_key(&node.id) {
+                    return Err(DesignError::Link(format!(
+                        "instance `{}` in `{module_path}` fills slots of a component that is not in the file",
+                        node.id
+                    )));
+                }
+            } else if let Some(raw_comp_id) = component {
                 let (comp_module_path, comp_root_id) = resolve_component_target(
                     raw_comp_id.as_str(),
                     module_path,

@@ -4,7 +4,7 @@ use std::rc::Rc;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, InstanceOverride, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, OverrideValue, SourceId,
+    NodeRecord, OccurrenceId, OverrideValue, SourceId, is_absent,
 };
 use crate::limits::DesignLimits;
 
@@ -353,6 +353,9 @@ impl<'a> ExpandCtx<'a> {
         };
         if node.kind == NodeKind::Instance {
             let override_flags = apply_all_but_layers(&mut effective, at, &scope.overrides);
+            // Like a file that is drawn directly: the instance shows what it states itself.
+            let component = effective.component_id.take();
+            effective.component_id = component.filter(|id| !is_absent(self.doc, id));
             if let Some(comp_ref) = effective.component_id.clone() {
                 // Figma also writes swaps to the component the record already describes.
                 let comp_swapped = effective.component_id != node.component_id
@@ -505,14 +508,19 @@ impl<'a> ExpandCtx<'a> {
         } else {
             &input.inst_node.instance_overrides
         };
-        let combined_overrides: Rc<[ScopedOverride]> = Rc::from(build_nested_overrides(
+        let mut combined_overrides = build_nested_overrides(
             local_overrides_slice,
             scope.overrides.as_ref(),
             input.rel_path.as_ref(),
             input.source_rel_path.as_ref(),
             segment,
             source_segment,
-        ));
+        );
+        // A layer keeps its component if the one that it should show is not in the file.
+        combined_overrides.retain(|own| {
+            !matches!(&own.value, OverrideValue::ComponentSwap(id) if is_absent(self.doc, id))
+        });
+        let combined_overrides: Rc<[ScopedOverride]> = Rc::from(combined_overrides);
 
         let resolved_comp = match target_node.kind {
             NodeKind::Component => target_node,

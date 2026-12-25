@@ -5,7 +5,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, ImportDiagnostics, NodeId,
     NodeRecord, PageMeta, PreservedFigData, RenderFacts, SharedPreservedFigData, SourceId,
-    WireByteRange, WireGuid, WireNodeSlice,
+    WireByteRange, WireGuid, WireNodeSlice, absent_records,
 };
 use crate::kiwi::render_scan::{RenderScope, ScopedMessage};
 use crate::kiwi::schema_table::KiwiValue;
@@ -38,6 +38,8 @@ use super::unsaid;
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
 };
+
+const ABSENT_MESSAGE: &str = "a component, style or variable is not in the file; what uses it keeps the reference and shows what it states itself, and a build names each one";
 
 /// Map slot and node overhead charged for every registered thumbnail.
 const THUMBNAIL_ENTRY_BYTES: usize = std::mem::size_of::<(String, String)>() + 48;
@@ -679,6 +681,10 @@ pub(super) fn import_fig_inner(
         };
         links::name_targets(&mut doc, &guid_to_node_id, &page_ids, report);
         documentation::leave_out_repeated(&mut doc);
+        for absent in absent_records(&doc) {
+            let node = absent.node_id.as_deref();
+            import_diagnostics.record(&absent.code, ABSENT_MESSAGE, node);
+        }
     }
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
     if let Some(target) = file

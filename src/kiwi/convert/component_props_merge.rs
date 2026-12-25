@@ -197,7 +197,11 @@ pub(super) fn export_component_props_and_overrides(
         }
     }
     let cid = (node.kind == NodeKind::Instance).then_some(node.component_id.as_ref());
-    let Some((cid, &comp_g)) = cid.flatten().and_then(|c| ids.get(c).map(|g| (c, g))) else {
+    // A component that the file lacks is still named by its id.
+    let Some((cid, comp_g)) = cid
+        .flatten()
+        .and_then(|c| Some((c, res_id(c.as_str(), ids)?)))
+    else {
         return Ok(());
     };
     let (mut sd, mut top, mut rows) = (kmap!("symbolID" => g2k(comp_g)), vec![], Vec::<Row>::new());

@@ -11,8 +11,9 @@ use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
     LINK_TARGET_MISSING, PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, ParseMode,
     PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
-    ViewportSpec, assumed_ratios, check_text_fill_color_conflict, even_blur,
-    extend_diagnostics_dedup, link_target_missing, missing_link_targets,
+    ViewportSpec, absent_records, assumed_ratios, check_text_fill_color_conflict, even_blur,
+    extend_diagnostics_dedup, is_file_reference, link_target_missing, missing_link_targets,
+    stored_paint_conflict,
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
@@ -58,7 +59,7 @@ impl Deref for DirectRenderDoc {
 impl DirectRenderDoc {
     /// A linked document with what stands for the effects that no renderer draws yet, as the import of a `.fig` has it.
     pub(super) fn linked(mut doc: AkDesignDocument) -> (Self, Vec<CapabilityDiagnostic>) {
-        let mut found = Vec::new();
+        let mut found: Vec<_> = absent_records(&doc).collect();
         let styles = doc
             .styles
             .values_mut()
@@ -616,7 +617,8 @@ impl DesignEngine {
     ) -> DesignResult<FigCompileTarget> {
         enforce_budget_ceiling(budget)?;
         let limits = limits.clamped_to_hard_ceilings();
-        for node in linked.document.nodes.values() {
+        let nodes = linked.document.nodes.values();
+        for node in nodes.filter(|node| !is_file_reference(node.id.as_str())) {
             check_text_fill_color_conflict(&linked.document, node)
                 .map_err(DesignError::Validation)?;
         }
@@ -853,6 +855,9 @@ impl DesignEngine {
             message: link_target_missing(target),
         }));
         diagnostics.extend(missing_envelope(&doc));
+        diagnostics.extend(absent_records(&doc));
+        let texts = doc.nodes.values();
+        diagnostics.extend(texts.filter_map(|node| stored_paint_conflict(&doc, node)));
         diagnostics.extend(assumed_ratios(&doc));
         let texts = doc.nodes.values().filter(|node| {
             let text = node.text.as_ref();

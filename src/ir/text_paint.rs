@@ -2,7 +2,7 @@ use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::node::{NodeKind, NodeRecord};
 use crate::ir::paint::{ColorRgba, Paint, PaintKind};
 use crate::ir::variable::{SharedStyle, SharedStyleKind};
-use crate::ir::{AkDesignDocument, TextStyle};
+use crate::ir::{AkDesignDocument, CapabilityDiagnostic, TextStyle, is_file_reference};
 use crate::scene::tree::is_stroke_style_key;
 use crate::variables::resolve::{normalize_token_key, resolve_alias_target};
 
@@ -126,6 +126,20 @@ pub fn check_text_fill_color_conflict(
     ))
 }
 
+/// The same check for texts that came from a `.fig` file, as their ids show: Figma keeps the paint of a text beside a style that has changed since, so there it is no mistake.
+pub(crate) fn stored_paint_conflict(
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
+) -> Option<CapabilityDiagnostic> {
+    let conflict = check_text_fill_color_conflict(doc, node).err();
+    let conflict = conflict.filter(|_| is_file_reference(node.id.as_str()))?;
+    Some(CapabilityDiagnostic {
+        code: "TextPaintDiffersFromStyle".to_owned(),
+        node_id: Some(node.id.as_str().to_owned()),
+        message: format!("{conflict}; the file states both, so both are kept and `fill` is drawn"),
+    })
+}
+
 struct ExplicitFill<'a> {
     style_ref: Option<&'a str>,
     paint: Option<&'a Paint>,
@@ -177,7 +191,7 @@ fn explicit_fill<'a>(
     if let Some(unknown) = FILL_STYLE_SLOTS
         .iter()
         .filter_map(|slot| node.style_refs.get(*slot))
-        .find(|style_ref| find_style(doc, style_ref).is_none())
+        .find(|style| find_style(doc, style).is_none() && !is_file_reference(style))
     {
         return Err(unknown);
     }

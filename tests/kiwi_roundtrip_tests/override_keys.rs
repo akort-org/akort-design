@@ -6,9 +6,9 @@ use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, AssetStore, EllipseArc, ExpandedInstance, InstanceOverride,
     LayerFontOverride, LayerOverride, LayerPaddingOverride, LayerSizingOverride,
-    LayerSpacingOverride, LayerTextBoxOverride, LineList, ListStyle, NodeId, NodeRecord,
-    OccurrenceId, OverrideValue, ParseMode, PreservedFigData, SizingMode, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue,
+    LayerSpacingOverride, NodeId, NodeRecord, OccurrenceId, OverrideValue, ParseMode,
+    PreservedFigData, SizingMode, VariableCollection, VariableDef, VariableMode, VariableType,
+    VariableValue,
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, KiwiValue, decode_binary_schema, decode_fig_container, decode_message,
@@ -26,7 +26,7 @@ use tempfile::TempDir;
 
 use crate::preserved_roundtrip::{encode_test_fig, kv_obj, mk_guid, mk_nc, mk_pi, mk_sz};
 
-type Extra = Vec<(&'static str, KiwiValue)>;
+pub(crate) type Extra = Vec<(&'static str, KiwiValue)>;
 
 const KEY_A: u32 = 100;
 const KEY_SLOT: u32 = 200;
@@ -37,7 +37,7 @@ fn float(value: f32) -> KiwiValue {
     KiwiValue::Float(value)
 }
 
-fn text(value: &str) -> KiwiValue {
+pub(crate) fn text(value: &str) -> KiwiValue {
     KiwiValue::String(value.to_owned())
 }
 
@@ -46,7 +46,7 @@ fn override_key(local: u32) -> (&'static str, KiwiValue) {
 }
 
 /// A node whose imported id is `id`, through the semantic id plugin entry.
-fn layer_nc(local: u32, parent: u32, ty: &str, id: &str, extra: Extra) -> KiwiValue {
+pub(crate) fn layer_nc(local: u32, parent: u32, ty: &str, id: &str, extra: Extra) -> KiwiValue {
     let entry = kv_obj([
         ("pluginID", text("akort.design")),
         ("key", text("semantic_id")),
@@ -64,7 +64,7 @@ fn layer_nc(local: u32, parent: u32, ty: &str, id: &str, extra: Extra) -> KiwiVa
     mk_nc(1, local, ty, id, fields)
 }
 
-fn fig(nodes: Vec<KiwiValue>, blobs: Vec<Vec<u8>>) -> Vec<u8> {
+pub(crate) fn fig(nodes: Vec<KiwiValue>, blobs: Vec<Vec<u8>>) -> Vec<u8> {
     let page_id = kv_obj([
         ("pluginID", text("akort.design")),
         ("key", text("semantic_id")),
@@ -87,7 +87,7 @@ fn guid_path(path: &[(u32, u32)]) -> KiwiValue {
     kv_obj([("guids", KiwiValue::Array(guids))])
 }
 
-fn row(path: &[(u32, u32)], fields: Extra) -> KiwiValue {
+pub(crate) fn row(path: &[(u32, u32)], fields: Extra) -> KiwiValue {
     let mut map: BTreeMap<String, KiwiValue> =
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
     map.insert("guidPath".to_owned(), guid_path(path));
@@ -107,7 +107,7 @@ fn symbol_data(symbol: u32, rows: Vec<KiwiValue>) -> (&'static str, KiwiValue) {
     ("symbolData", KiwiValue::Object(map))
 }
 
-fn instance_nc(local: u32, id: &str, symbol: u32, rows: Vec<KiwiValue>) -> KiwiValue {
+pub(crate) fn instance_nc(local: u32, id: &str, symbol: u32, rows: Vec<KiwiValue>) -> KiwiValue {
     layer_nc(local, 1, "INSTANCE", id, vec![symbol_data(symbol, rows)])
 }
 
@@ -137,13 +137,13 @@ fn stroked() -> Extra {
     vec![("strokePaints", paints), ("strokeWeight", float(1.0))]
 }
 
-fn import(bytes: &[u8]) -> (AkDesignDocument, AssetStore) {
+pub(crate) fn import(bytes: &[u8]) -> (AkDesignDocument, AssetStore) {
     KiwiFigCompiler::new()
         .import_fig(bytes)
         .expect("import fig")
 }
 
-fn export(doc: &AkDesignDocument, assets: &AssetStore) -> Vec<u8> {
+pub(crate) fn export(doc: &AkDesignDocument, assets: &AssetStore) -> Vec<u8> {
     KiwiFigCompiler::new()
         .compile_fig(doc, assets, None)
         .expect("compile fig")
@@ -182,17 +182,17 @@ fn wire_rows(bytes: &[u8], local: u32) -> Vec<KiwiValue> {
         .unwrap_or_default()
 }
 
-fn node<'a>(doc: &'a AkDesignDocument, id: &str) -> &'a NodeRecord {
+pub(crate) fn node<'a>(doc: &'a AkDesignDocument, id: &str) -> &'a NodeRecord {
     doc.nodes
         .get(&NodeId::new(id))
         .unwrap_or_else(|| panic!("no node `{id}`"))
 }
 
-fn rename(doc: &mut AkDesignDocument, id: &str, name: &str) {
+pub(crate) fn rename(doc: &mut AkDesignDocument, id: &str, name: &str) {
     doc.nodes.get_mut(&NodeId::new(id)).expect("node").name = name.to_owned();
 }
 
-fn ov(path: &str, value: OverrideValue) -> InstanceOverride {
+pub(crate) fn ov(path: &str, value: OverrideValue) -> InstanceOverride {
     InstanceOverride {
         target_path: path.to_owned(),
         value,
@@ -210,7 +210,7 @@ fn expanded(doc: &AkDesignDocument, root: &str) -> Vec<ExpandedInstance> {
         .collect()
 }
 
-fn shown(doc: &AkDesignDocument, root: &str, source: &str) -> NodeRecord {
+pub(crate) fn shown(doc: &AkDesignDocument, root: &str, source: &str) -> NodeRecord {
     expanded(doc, root)
         .into_iter()
         .find(|e| e.source_node_id == NodeId::new(source))
@@ -677,75 +677,6 @@ fn layer_rows_import_expand_and_round_trip() {
         expected_layers()
     );
     assert_layer_scene(&edited);
-}
-
-/// `textData` whose lines have the given types and levels.
-fn listed(characters: &str, lines: &[(&str, i32)]) -> (&'static str, KiwiValue) {
-    let lines = lines.iter().map(|(line_type, level)| {
-        kv_obj([
-            ("lineType", KiwiValue::enum_named(*line_type)),
-            ("indentationLevel", KiwiValue::Int(*level)),
-        ])
-    });
-    let data = [
-        ("characters", text(characters)),
-        ("lines", KiwiValue::Array(lines.collect())),
-    ];
-    ("textData", kv_obj(data))
-}
-
-#[test]
-fn the_list_of_an_overridden_text_round_trips_line_by_line() {
-    let bullets = [("UNORDERED_LIST", 1), ("UNORDERED_LIST", 1)];
-    let mixed = [("PLAIN", 0), ("ORDERED_LIST", 2), ("UNORDERED_LIST", 1)];
-    let plain = [("PLAIN", 0), ("PLAIN", 0)];
-    let rows = |lines: (&'static str, KiwiValue)| vec![row(&[(1, 12)], vec![lines])];
-    let bytes = fig(
-        vec![
-            layer_nc(10, 1, "SYMBOL", "m", vec![]),
-            layer_nc(12, 10, "TEXT", "m.label", vec![listed("a\nb", &bullets)]),
-            instance_nc(40, "mixed", 10, rows(listed("c\nd\ne", &mixed))),
-            instance_nc(41, "plain", 10, rows(listed("f\ng", &plain))),
-        ],
-        vec![],
-    );
-    let item = |style, level| LineList { style, level };
-    let expected = |content: &str, list: Vec<LineList>| {
-        let layer = LayerOverride {
-            text_box: Some(LayerTextBoxOverride {
-                list: Some(list),
-                ..LayerTextBoxOverride::default()
-            }),
-            ..LayerOverride::default()
-        };
-        vec![
-            ov("m.label", OverrideValue::Text(content.to_owned())),
-            ov("m.label", OverrideValue::Layer(Box::new(layer))),
-        ]
-    };
-    let mixed = vec![
-        LineList::default(),
-        item(ListStyle::Ordered, 2),
-        item(ListStyle::Unordered, 1),
-    ];
-    let (mut doc, assets) = import(&bytes);
-    let check = |doc: &AkDesignDocument| {
-        let label = node(doc, "m.label").text.as_ref().expect("text");
-        assert_eq!(label.list, [item(ListStyle::Unordered, 1)]);
-        let overrides = |id| node(doc, id).instance_overrides.clone();
-        assert_eq!(overrides("mixed"), expected("c\nd\ne", mixed.clone()));
-        assert_eq!(overrides("plain"), expected("f\ng", vec![]));
-        let shown = shown(doc, "mixed", "m.label").text.expect("text");
-        assert_eq!(
-            (shown.content.as_str(), shown.list),
-            ("c\nd\ne", mixed.clone())
-        );
-    };
-    check(&doc);
-    rename(&mut doc, "mixed", "edited");
-    rename(&mut doc, "plain", "edited too");
-    let (edited, _) = import(&export(&doc, &assets));
-    check(&edited);
 }
 
 #[test]

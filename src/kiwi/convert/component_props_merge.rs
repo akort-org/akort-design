@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    ComponentPropType as PT, LineList, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
-    PropertyValue as PV, VariableType, WireGuid,
+    ComponentPropType as PT, LayerOverride, LayerTextBoxOverride, LineList, NodeId, NodeKind,
+    NodeRecord, OverrideValue as OV, Paint, PropertyValue as PV, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
 use crate::kiwi::wire::reserve_additional;
@@ -42,11 +42,28 @@ enum ModeledAssignValue {
 }
 
 /// The value of a text property.
-fn text_value(text: &str) -> K {
+fn text_value(text: &str, list: &[LineList]) -> K {
     kobj!(
         "characters" => K::String(text.to_owned()),
-        "lines" => list_to_wire(text, &[]),
+        "lines" => list_to_wire(text, list),
     )
+}
+
+fn states_text(value: &OV) -> bool {
+    matches!(value, OV::Text(_) | OV::Property(PV::String(_)))
+}
+
+/// The list that `layer` states, if it states nothing else.
+fn only_list(layer: &LayerOverride) -> Option<&[LineList]> {
+    let list = layer.text_box.as_ref()?.list.as_ref()?;
+    let alone = LayerOverride {
+        text_box: Some(LayerTextBoxOverride {
+            list: Some(list.clone()),
+            ..LayerTextBoxOverride::default()
+        }),
+        ..LayerOverride::default()
+    };
+    (*layer == alone).then_some(list)
 }
 
 /// `varValue`, the only value of a property that Figma still reads.
@@ -61,10 +78,16 @@ fn var_value(data_type: &str, value: K, schema: &KiwiSchema) -> Option<K> {
     })
 }
 
-fn prop_assign_kiwi(dg: WireGuid, val: &OV, ids: &GMap, sc: &KiwiSchema) -> Option<K> {
+fn prop_assign_kiwi(
+    dg: WireGuid,
+    val: &OV,
+    list: &[LineList],
+    ids: &GMap,
+    sc: &KiwiSchema,
+) -> Option<K> {
     let (pv, dt, av) = match val {
         OV::Text(s) | OV::Property(PV::String(s)) => {
-            let td = text_value(s);
+            let td = text_value(s, list);
             let tv = kobj!("textValue" => td.clone());
             (tv, "TEXT_DATA", kobj!("textDataValue" => td))
         }
@@ -115,12 +138,14 @@ pub(super) fn export_component_props_and_overrides(
                     ("BOOL", value.clone(), "BOOLEAN", value, empty())
                 }
                 PT::Text => {
-                    let (iv, vv) = (text_value(s), text_value(s));
+                    let def = par.unwrap_or(pg);
+                    let list = with_map(|m| Some(m.prop_list(def).to_vec())).unwrap_or_default();
+                    let (iv, vv) = (text_value(s, &list), text_value(s, &list));
                     let (iv, vv) = (kobj!("textValue" => iv), kobj!("textDataValue" => vv));
                     ("TEXT", iv, "TEXT_DATA", vv, empty())
                 }
                 PT::Variant => {
-                    let iv = kobj!("textValue" => text_value(s));
+                    let iv = kobj!("textValue" => text_value(s, &[]));
                     let vv = kobj!("textValue" => K::String(s.into()));
                     ("VARIANT", iv, "STRING", vv, empty())
                 }
@@ -200,11 +225,28 @@ pub(super) fn export_component_props_and_overrides(
         if let Some((pfx, key)) = split_prop(&ov.target_path) {
             let ncid = with_map(|m| m.nested(pfx).cloned());
             let dg = ref_g(ncid.as_ref(), Some(cid), key, alloc);
-            let Some(a) = prop_assign_kiwi(dg, &ov.value, ids, schema) else {
-                if matches!(ov.value, OV::Layer(_)) {
-                    let why = "a component property has no layer fields";
+            let on_same = || {
+                let all = node.instance_overrides.iter();
+                all.filter(|other| other.target_path == ov.target_path)
+            };
+            if let OV::Layer(layer) = &ov.value {
+                if only_list(layer).is_none() {
+                    let why = "of the layer fields, a component property has only `list`";
                     return Err(layer_export_error(&ov.target_path, why));
                 }
+                if !on_same().any(|other| states_text(&other.value)) {
+                    let why = "the list of a component property needs its text";
+                    return Err(layer_export_error(&ov.target_path, why));
+                }
+                continue;
+            }
+            let stated = on_same().rev().find_map(|other| match &other.value {
+                OV::Layer(layer) => only_list(layer).map(<[LineList]>::to_vec),
+                _ => None,
+            });
+            let list = stated.or_else(|| with_map(|m| Some(m.prop_list(dg).to_vec())));
+            let list = list.unwrap_or_default();
+            let Some(a) = prop_assign_kiwi(dg, &ov.value, &list, ids, schema) else {
                 continue;
             };
             if pfx.is_empty() {

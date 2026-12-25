@@ -21,7 +21,7 @@ use super::blob_table::{
     push_budgeted_vec, rows_of,
 };
 use super::compile_pass::WireCtx;
-use super::component_props::{parse_wire_guid_str, swap_prop_ref, vguid};
+use super::component_props::{parse_wire_guid_str, swap_prop_ref, text_prop_ref, vguid};
 use super::text::lists::list_from_wire;
 use super::utf::{guid_from_kiwi, matrix_from_kiwi, vector_from_kiwi};
 
@@ -55,6 +55,8 @@ struct NodeFacts {
     /// Raw definition of the property that swaps this instance.
     swap_prop: Option<WireGuid>,
 }
+
+const LISTED_PROP_BYTES: usize = std::mem::size_of::<WireGuid>() + 48;
 
 #[derive(Debug, Default)]
 struct InstanceFacts {
@@ -200,6 +202,8 @@ impl InstanceFacts {
 #[derive(Debug, Default)]
 pub(super) struct OverridePathIndex {
     nodes: BTreeMap<WireGuid, NodeFacts>,
+    /// Definitions of the properties that fill a text with a list.
+    listed_props: BTreeSet<WireGuid>,
     instances: BTreeMap<WireGuid, InstanceFacts>,
     prop_defs: PropDefs,
     keyed_count: usize,
@@ -254,6 +258,12 @@ impl OverridePathIndex {
         }
         self.charge(bytes, budget)?;
 
+        if facts.has_list
+            && let Some(def) = text_prop_ref(nc)
+        {
+            self.charge(LISTED_PROP_BYTES, budget)?;
+            self.listed_props.insert(def);
+        }
         self.keyed.take();
         self.keyed_count += usize::from(facts.override_key.is_some());
         self.nodes.insert(guid, facts);
@@ -362,6 +372,11 @@ impl OverridePathIndex {
             .iter()
             .map(|guid| self.override_key(*guid).unwrap_or(*guid))
             .collect()
+    }
+
+    /// Whether the property `def` fills a text with a list.
+    pub(super) fn fills_a_list(&self, def: WireGuid) -> bool {
+        self.listed_props.contains(&def)
     }
 
     /// Whether a line of the text `guid` belongs to a list.

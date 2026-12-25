@@ -19,6 +19,7 @@ const PROP_FIELDS: [&str; 5] = [
     "SLOT_CONTENT_ID",
 ];
 const SWAP_FIELD: &str = "OVERRIDDEN_SYMBOL_ID";
+pub(in crate::kiwi::convert) const TEXT_FIELD: &str = "TEXT_DATA";
 
 const UNSUPPORTED: &str = "ComponentPropertyRefUnsupported";
 const UNSUPPORTED_MESSAGE: &str =
@@ -59,9 +60,18 @@ fn mapped_refs(nc: &K) -> impl DoubleEndedIterator<Item = (&str, WireGuid)> {
 
 /// The raw definition GUID of the property that swaps the instance `nc`, chosen as in the import.
 pub(in crate::kiwi::convert) fn swap_prop_ref(nc: &K) -> Option<WireGuid> {
+    prop_ref(nc, SWAP_FIELD)
+}
+
+/// The raw definition GUID of the property that gives the text `nc` its characters.
+pub(in crate::kiwi::convert) fn text_prop_ref(nc: &K) -> Option<WireGuid> {
+    prop_ref(nc, TEXT_FIELD)
+}
+
+fn prop_ref(nc: &K, wanted: &str) -> Option<WireGuid> {
     let mapped = mapped_refs(nc).rev();
     let mut newest_first = mapped.chain(listed_refs(nc).rev().filter_map(listed_ref));
-    let found = newest_first.find(|(field, _)| *field == SWAP_FIELD);
+    let found = newest_first.find(|(field, _)| *field == wanted);
     found.map(|(_, def)| def)
 }
 

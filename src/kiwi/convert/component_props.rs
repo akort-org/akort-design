@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ComponentPropDef, ComponentPropType as PT, InstanceOverride, LayerOverride,
-    LayerVisualOverride, NodeId, NodeKind, OverrideValue as OV, Paint, PaintKind as PK,
+    LayerVisualOverride, LineList, NodeId, NodeKind, OverrideValue as OV, Paint, PaintKind as PK,
     PropertyValue as PV, VisualField, WireGuid,
 };
 use crate::kiwi::schema_table::KiwiValue as K;
@@ -28,7 +28,8 @@ mod visual;
 
 use layer::{LayerTarget, collect_layer_targets, layer_from_row, with_list};
 pub(super) use layer::{layer_export_error, layer_to_row_fields, text_to_row};
-pub(super) use prop_refs::{import_component_prop_refs, swap_prop_ref};
+use prop_refs::TEXT_FIELD;
+pub(super) use prop_refs::{import_component_prop_refs, swap_prop_ref, text_prop_ref};
 use visual::{merge_visual, visual_from_row};
 
 const STR_ENTRY: usize = std::mem::size_of::<String>() * 2 + 48;
@@ -40,8 +41,6 @@ const NODE_PAIR_ENTRY: usize = std::mem::size_of::<(NodeId, NodeId)>() + 48;
 const GLOBAL_REF_ENTRY: usize = std::mem::size_of::<(String, WireGuid)>() + 48;
 pub(super) const SIBLING_VARIANT_PROP: &str = "SiblingVariantPropertyIgnored";
 const SIBLING_VARIANT_PROP_MESSAGE: &str = "an instance assigns a property of another variant than the one it uses; the value has no effect";
-const LIST_IGNORED: &str = "TextPropertyListIgnored";
-const LIST_IGNORED_MESSAGE: &str = "the value of a text property says which lines are a list; the original data is kept for export, but a text that is laid out again takes the list of its layer";
 const RUNS_IGNORED: &str = "InstanceTextRunStylesIgnored";
 const RUNS_IGNORED_MESSAGE: &str = "an instance gives a text character styles that an editable import does not model; the original data is kept for export, but previews show the component's styles";
 const SLOT_IGNORED: &str = "SlotContentIgnored";
@@ -270,11 +269,11 @@ fn parse_assign(e: &K) -> Option<(WireGuid, AssignValue<'_>)> {
     Some((def, val?))
 }
 
-fn visual_layer(field: VisualField) -> OV {
-    OV::Layer(Box::new(LayerOverride {
+fn visual_layer(field: VisualField) -> LayerOverride {
+    LayerOverride {
         visual: Some(Box::new(LayerVisualOverride::new(vec![field]))),
         ..LayerOverride::default()
-    }))
+    }
 }
 
 /// Bytes charged for a clone of `p` in a list, its slot included; token names of gradient stops are not counted.
@@ -328,8 +327,8 @@ impl OvSink<'_, '_, '_> {
         for e in a {
             let mut values = [None, None];
             let parsed = parse_assign(e);
-            if let Some((_, value)) = &parsed {
-                values = self.assigned(value)?;
+            if let Some((def, value)) = &parsed {
+                values = self.assigned(*def, value)?;
             }
             let Some((def, _)) = parsed.filter(|_| values.iter().any(Option::is_some)) else {
                 charge(self.ctx)?;
@@ -355,15 +354,17 @@ impl OvSink<'_, '_, '_> {
     }
 
     /// The overrides that give `value` to a property, in the order they apply.
-    fn assigned(&self, value: &AssignValue<'_>) -> DesignResult<[Option<OV>; 2]> {
+    fn assigned(&self, def: WireGuid, value: &AssignValue<'_>) -> DesignResult<[Option<OV>; 2]> {
         let (refs, ids) = (self.ctx.absent_refs, self.ctx.guid_to_node_id);
         Ok(match value {
             AssignValue::Plain(value) => [Some(value.clone()), None],
-            AssignValue::Styled(text, td) if !list_from_wire(td).is_empty() => {
-                self.note(LIST_IGNORED, LIST_IGNORED_MESSAGE);
-                [Some(OV::Text((*text).into())), self.text_runs(td)]
+            AssignValue::Styled(text, td) => {
+                let list = list_from_wire(td);
+                let list = (!list.is_empty() || self.fills_a_list(def)).then_some(list);
+                let layer = with_list(self.text_runs(td), list);
+                let layer = layer.map(|layer| OV::Layer(Box::new(layer)));
+                [Some(OV::Text((*text).into())), layer]
             }
-            AssignValue::Styled(text, td) => [Some(OV::Text((*text).into())), self.text_runs(td)],
             AssignValue::Swap(target) => {
                 let id = refs.swap_target(*target, self.instance, ids)?;
                 [id.map(OV::ComponentSwap), None]
@@ -372,8 +373,15 @@ impl OvSink<'_, '_, '_> {
         })
     }
 
+    /// Whether the text that the property `def` fills has a list, which its value then replaces.
+    fn fills_a_list(&self, def: WireGuid) -> bool {
+        let paths = self.ctx.override_paths;
+        let canonical = parse_wire_guid_str(&canon(def, self.ctx));
+        paths.fills_a_list(def) || canonical.is_some_and(|def| paths.fills_a_list(def))
+    }
+
     /// The character styles of the `TextData` value `td`, which follow its text; `None` if all is in one style.
-    fn text_runs(&self, td: &K) -> Option<OV> {
+    fn text_runs(&self, td: &K) -> Option<LayerOverride> {
         let ids = arr(td, "characterStyleIDs")?;
         if ids.iter().all(|id| id.as_u32().unwrap_or(0) == 0) {
             return None;
@@ -396,7 +404,8 @@ impl OvSink<'_, '_, '_> {
             self.note(SLOT_MISSING, SLOT_MISSING_MESSAGE);
             return None;
         };
-        Some(visual_layer(VisualField::SlotContent(id.as_str().into())))
+        let layer = visual_layer(VisualField::SlotContent(id.as_str().into()));
+        Some(OV::Layer(Box::new(layer)))
     }
 
     /// Reports something about the instance whose overrides are read.
@@ -487,6 +496,7 @@ pub(super) fn import_native_instance_overrides(
         let t = td.and_then(|td| td.field("characters")?.as_str());
         let t = t.map(|s| OV::Text(s.into()));
         let runs = td.filter(|_| t.is_some()).and_then(|td| sink.text_runs(td));
+        let runs = runs.map(|runs| OV::Layer(Box::new(runs)));
         let sz = ov.field("size").and_then(vector_from_kiwi);
         let sz = sz.filter(|(w, h)| w.is_finite() && h.is_finite());
         let op = ov.field("opacity").and_then(K::as_f32);
@@ -521,9 +531,15 @@ pub(super) struct ComponentPropIdMap {
     instance_components: BTreeMap<NodeId, NodeId>,
     global_ref_ids: BTreeMap<String, WireGuid>,
     layer_targets: BTreeMap<NodeId, LayerTarget>,
+    /// The lists of the texts that a property fills, by its definition.
+    prop_lists: BTreeMap<WireGuid, Vec<LineList>>,
 }
 
 impl ComponentPropIdMap {
+    /// The list of the text that the property `def` fills; empty if it has none.
+    pub(super) fn prop_list(&self, def: WireGuid) -> &[LineList] {
+        self.prop_lists.get(&def).map_or(&[], Vec::as_slice)
+    }
     fn on_owner(&self, o: &NodeId, k: &str) -> Option<WireGuid> {
         let get = |x: &str| self.owner_lookup.get(&(o.clone(), x.to_owned())).copied();
         get(k).or_else(|| (base_name(k) != k).then(|| get(base_name(k))).flatten())
@@ -659,6 +675,15 @@ impl ComponentPropIdMap {
                     m.global_ref_ids
                         .insert(r.clone(), alloc_det(alloc, &format!("prop-ref:{r}")));
                 }
+            }
+            let filled = n.text.as_ref().filter(|text| text.has_list());
+            if let Some(text) = filled
+                && let Some(def) = n.component_prop_refs.get(TEXT_FIELD)
+                && let Some(def) = m.resolve(Some(nid), None, def)
+            {
+                let bytes = std::mem::size_of_val(&*text.list) + GLOBAL_REF_ENTRY;
+                reserve_additional(budget, &mut res, bytes)?;
+                m.prop_lists.insert(def, text.list.clone());
             }
             for ov in &n.instance_overrides {
                 if let Some((pfx, k)) = split_prop(&ov.target_path)
@@ -817,11 +842,13 @@ mod assigned_value_tests {
             ov("@prop:1:9", OV::Text("ab".to_owned())),
             ov(
                 "@prop:1:9",
-                visual_layer(VisualField::TextRuns([run].into())),
+                OV::Layer(Box::new(visual_layer(VisualField::TextRuns([run].into())))),
             ),
             ov(
                 "@prop:1:8",
-                visual_layer(VisualField::SlotContent("fill".into())),
+                OV::Layer(Box::new(visual_layer(VisualField::SlotContent(
+                    "fill".into(),
+                )))),
             ),
         ];
         assert_eq!(out, expected);

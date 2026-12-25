@@ -1,5 +1,5 @@
-//! The paints of one node as Figma draws them: a constant gradient in one store with the flat paint below it,
-//! everything else on its own.
+//! The paints of one node as Figma draws them: a solid and a constant gradient over it in one store if they are all the paints,
+//! else each on its own.
 
 use std::borrow::Cow;
 
@@ -78,8 +78,8 @@ fn composed(below: Option<ResolvedPaintCmd>, color: ColorRgba, opacity: f32) -> 
 
 /// The visible `paints` of a node with the layer blend mode `node_mode`, bottom to top.
 ///
-/// Solids stay apart, and a constant gradient joins the flat paint below it. Not measured: a constant
-/// gradient as the lower of the two, below either kind.
+/// Only a solid and a constant gradient right above it join, and only if the node shows no other paint: of Figma's 16 cells
+/// with stacks of constant paints (`st-*`, `c-st-*`), all agree with this and with no other grouping.
 ///
 /// Unless the node passes through, its lowest paint meets an empty layer, so that the mode of this paint has no effect.
 pub(super) fn fill_layers<'n>(
@@ -87,8 +87,12 @@ pub(super) fn fill_layers<'n>(
     node_mode: BlendMode,
 ) -> Vec<FillLayer<'n>> {
     let mut layers: Vec<FillLayer<'n>> = Vec::new();
-    let visible = paints.into_iter().filter(|paint| is_visible_paint(paint));
-    for (at, paint) in visible.enumerate() {
+    let visible: Vec<&Paint> = (paints.into_iter())
+        .filter(|paint| is_visible_paint(paint))
+        .collect();
+    let is_solid = |paint: &Paint| matches!(paint.kind, PaintKind::Solid { .. });
+    let is_pair = matches!(visible[..], [low, high] if is_solid(low) && !is_solid(high));
+    for (at, paint) in visible.into_iter().enumerate() {
         let meets_nothing = at == 0 && node_mode != BlendMode::PassThrough;
         let mode = if meets_nothing || is_plain(paint.blend_mode) {
             BlendMode::Normal
@@ -104,9 +108,8 @@ pub(super) fn fill_layers<'n>(
             continue;
         };
         let opacity = paint.opacity.clamp(0.0, 1.0);
-        // Figma stores every solid on its own; an opaque one still hides the flat paints below it.
-        let is_solid = matches!(paint.kind, PaintKind::Solid { .. });
-        let folds = mode == BlendMode::Normal && (!is_solid || color.a * opacity >= 1.0);
+        // An opaque paint hides the flat ones below it.
+        let folds = mode == BlendMode::Normal && (is_pair || color.a * opacity >= 1.0);
         let joins = |layer: &mut FillLayer<'n>| {
             folds
                 && matches!(layer, FillLayer::Constant(cmd) if cmd.blend_mode == BlendMode::Normal)

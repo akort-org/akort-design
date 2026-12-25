@@ -312,15 +312,7 @@ fn thin_arc_stroke(w: f32, h: f32, arc: EllipseArc, stroke: &Stroke) -> Option<T
         sweep,
         0.0,
     );
-    if !is_dashed {
-        // Fewer joints than Figma's pieces have leave fewer rounding errors in the edges.
-        centreline.to_cubic_beziers(1e-3, |a, b, end| {
-            let [a, b, end] = [a, b, end].map(|p| (p.x as f32, p.y as f32));
-            pb.cubic_to(a.0, a.1, b.0, b.1, end.0, end.1);
-        });
-    } else {
-        push_arc(&mut pb, centreline);
-    }
+    push_arc(&mut pb, centreline);
     if is_full {
         pb.close();
     }

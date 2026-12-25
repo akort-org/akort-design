@@ -38,11 +38,16 @@ fn cubics(path: &Path) -> Vec<[[f32; 2]; 4]> {
 
 #[track_caller]
 fn assert_holds(path: &Path, want: [[f32; 2]; 4]) {
+    assert_holds_within(path, want, 2e-4);
+}
+
+#[track_caller]
+fn assert_holds_within(path: &Path, want: [[f32; 2]; 4], slack: f32) {
     let near = |a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]| {
         a.iter()
             .flatten()
             .zip(b.iter().flatten())
-            .all(|(a, b)| (a - b).abs() < 2e-4)
+            .all(|(a, b)| (a - b).abs() < slack)
     };
     let back = [want[3], want[2], want[1], want[0]];
     let found = cubics(path);
@@ -224,4 +229,53 @@ fn a_straight_curve_is_one_part_and_a_cusp_ends() {
     assert!(cubics(&straight).is_empty());
     let cusp = stroked("M 0 0 C 100 100 0 100 100 0", plain);
     assert!(cubics(&cusp).len() < 200);
+}
+
+/// The loading ring carbon 3165:28649 and the ring 3172:28690, whose edges are arcs of their own radius.
+#[test]
+fn a_ring_has_the_arcs_that_figma_stores() {
+    use crate::ir::{EllipseArc, NodeKind, NodeRecord, Stroke, StrokeAlign};
+    let ring = |side: f32, weight: f32, end_angle: f32| {
+        let node = NodeRecord {
+            kind: NodeKind::Ellipse,
+            ellipse_arc: Some(EllipseArc {
+                start_angle: std::f32::consts::PI,
+                end_angle,
+                inner_radius: 1.0,
+            }),
+            ..NodeRecord::default()
+        };
+        let stroke = Stroke {
+            weight,
+            align: StrokeAlign::Inside,
+            ..Stroke::default()
+        };
+        let thin = crate::raster::geometry::thin_shape_stroke(&node, side, side, &stroke).unwrap();
+        let budget = RequestMemoryBudget::new(BUDGET);
+        let look = look(thin.weight, LineCap::Butt, LineJoin::Miter);
+        stroke_outline(&thin.path, &look, &budget)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let loading = ring(88.0, 10.0, 8.419_468);
+    assert_eq!(cubics(&loading).len(), 16);
+    for want in [
+        [
+            [10.0, 44.0],
+            [10.0, 36.454],
+            [12.510, 29.123],
+            [17.135, 23.161],
+        ],
+        [[9.233, 17.032], [3.248, 24.748], [0.0, 34.235], [0.0, 44.0]],
+    ] {
+        assert_holds_within(&loading, want, 1e-3);
+    }
+    let whole = ring(16.0, 3.0, 9.424_778);
+    assert_eq!(cubics(&whole).len(), 16);
+    assert_holds_within(
+        &whole,
+        [[2.343, 2.343], [0.843, 3.843], [0.0, 5.878], [0.0, 8.0]],
+        1e-3,
+    );
 }

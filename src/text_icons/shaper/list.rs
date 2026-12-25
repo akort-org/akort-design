@@ -15,6 +15,53 @@ const ITEM_AT: f32 = 1.5;
 const BULLET_CENTER: f32 = 0.75;
 const NUMBER_GAP: f32 = 1.0 / 3.0;
 
+/// The mark of item `number` of an ordered list, and whether it is known to be the one of Figma.
+///
+/// Numbers and letters are read off the outlines that sds stores for its lists; roman numerals, the return to numbers
+/// on the fourth level and what follows "z" are assumed.
+pub(super) fn ordered_mark(level: u8, number: usize) -> (String, bool) {
+    match level.max(1) % 3 {
+        1 => (number.to_string(), level <= 1),
+        2 => (letters(number), level == 2 && number <= 26),
+        _ => (roman(number), false),
+    }
+}
+
+/// a, b, .. z, aa, ab, ..
+fn letters(mut number: usize) -> String {
+    let mut out = Vec::new();
+    while number > 0 {
+        number -= 1;
+        out.push(char::from(b'a' + (number % 26) as u8));
+        number /= 26;
+    }
+    out.iter().rev().collect()
+}
+
+fn roman(mut number: usize) -> String {
+    const SIGNS: [(usize, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut out = String::new();
+    for (value, sign) in SIGNS {
+        out.push_str(&sign.repeat(number / value));
+        number %= value;
+    }
+    out
+}
+
 /// How far a line is moved to the right on its level.
 pub(super) fn item_offset(line: LineList, font_size: f32) -> f32 {
     ITEM_AT * f32::from(line.level) * font_size
@@ -31,14 +78,14 @@ pub(super) struct Marker {
 pub(super) fn place_marker(
     state: &mut ShaperState,
     line: &mut KeptVisualLine<'_>,
-    list: ListStyle,
+    list: LineList,
     style: &TextStyle,
     (number, cluster): (usize, usize),
     tracker: &mut BudgetTracker<'_>,
 ) -> DesignResult<()> {
-    let text = match list {
+    let text = match list.style {
         ListStyle::None => return Ok(()),
-        ListStyle::Ordered => format!("{number}."),
+        ListStyle::Ordered => format!("{}.", ordered_mark(list.level, number).0),
         ListStyle::Unordered => "•".to_owned(),
     };
     let (mut glyphs, width) = shape_sign(state, style, &text, tracker)?;
@@ -47,7 +94,7 @@ pub(super) fn place_marker(
     };
     let item = line.glyphs.iter().map(|glyph| glyph.x).reduce(f32::min);
     let item = item.unwrap_or(line.first_line_indent);
-    let start = match list {
+    let start = match list.style {
         ListStyle::Ordered => item - NUMBER_GAP * size - width,
         _ => item - BULLET_CENTER * size - width * 0.5,
     };
@@ -62,6 +109,7 @@ pub(super) fn place_marker(
 
 #[cfg(test)]
 mod tests {
+    use super::ordered_mark;
     use crate::ir::{LineList, ListStyle, ShapedText, TextAutoResize, TextData};
     use crate::text_icons::shaper::CosmicTextShaper;
     use crate::traits::TextShaper;
@@ -120,11 +168,28 @@ mod tests {
         let shaped = CosmicTextShaper::new().shape_text(&text, None, None);
         let shaped = shaped.expect("shaped");
         let texts: Vec<_> = shaped.runs.iter().map(|run| run.text.as_str()).collect();
-        assert_eq!(texts, ["p", "1.", "a", "1.", "b", "2.", "c", "2.", "d"]);
+        assert_eq!(texts, ["p", "1.", "a", "a.", "b", "b.", "c", "2.", "d"]);
         let items = shaped.runs.iter().filter(|run| !run.is_marker);
         let items: Vec<_> = items.map(|run| run.x).collect();
         assert_eq!(items, [0.0, 30.0, 60.0, 60.0, 30.0]);
-        let codes: Vec<_> = shaped.diagnostics.iter().map(|d| d.code.as_str()).collect();
-        assert_eq!(codes, ["ListMarkAssumed"]);
+        assert!(shaped.diagnostics.is_empty(), "{:?}", shaped.diagnostics);
+    }
+
+    #[test]
+    fn marks_turn_from_numbers_to_letters_to_roman_numerals() {
+        let marks = |level, numbers: &[usize]| -> Vec<String> {
+            let mark = |number: &usize| ordered_mark(level, *number).0;
+            numbers.iter().map(mark).collect()
+        };
+        assert_eq!(marks(1, &[1, 27]), ["1", "27"]);
+        assert_eq!(marks(2, &[1, 4, 26, 27, 703]), ["a", "d", "z", "aa", "aaa"]);
+        assert_eq!(
+            marks(3, &[1, 4, 9, 14, 49]),
+            ["i", "iv", "ix", "xiv", "xlix"]
+        );
+        assert_eq!(marks(4, &[3]), ["3"]);
+        let known = [(1, 99), (2, 26), (2, 27), (3, 1), (4, 1)];
+        let known = known.map(|(level, number)| ordered_mark(level, number).1);
+        assert_eq!(known, [true, true, false, false, false]);
     }
 }

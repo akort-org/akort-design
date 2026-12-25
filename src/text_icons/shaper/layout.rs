@@ -7,7 +7,7 @@ use cosmic_text::{
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CapabilityDiagnostic, LeadingTrim, ListCounter, ListStyle, ShapedText, TextAlign,
+    CapabilityDiagnostic, LeadingTrim, LineList, ListCounter, ListStyle, ShapedText, TextAlign,
     TextAlignVertical, TextCut, TextData, TextGrowth, TextMetrics, TextStyle,
 };
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
@@ -18,7 +18,7 @@ use super::font_resolve::{
     ShaperState, ShapingDiagnostics, SliceEnd, TransformedParagraph, build_attrs, build_paragraph,
     flatten_style_runs, font_family_loaded, next_paragraph,
 };
-use super::list::{Marker, item_offset, place_marker};
+use super::list::{Marker, item_offset, ordered_mark, place_marker};
 use super::metrics::{
     BudgetTracker, KeptVisualLine, ParagraphLayoutCtx, ParagraphLayoutOpts, VisualLinePlacement,
     build_kept_visual_line, layout_line_vertical_metrics, reserve_vec_push,
@@ -143,7 +143,7 @@ pub(super) fn shape_lines(
     let mut span_cursor = 0usize;
 
     // Where the items of a list start: their line, their style, their number and their place in the text.
-    let mut items: Vec<(usize, ListStyle, (usize, usize))> = Vec::new();
+    let mut items: Vec<(usize, LineList, (usize, usize))> = Vec::new();
     let mut counter = ListCounter::default();
     let box_width = width_opt;
 
@@ -163,11 +163,11 @@ pub(super) fn shape_lines(
             && let Some(number) = counter.next(list)
         {
             reserve_vec_push(&mut items, &mut kept_tracker)?;
-            items.push((kept_before, list.style, (number, para_slice.start)));
-            if list.style == ListStyle::Ordered && list.level > 1 {
+            items.push((kept_before, list, (number, para_slice.start)));
+            if list.style == ListStyle::Ordered && !ordered_mark(list.level, number).1 {
                 diagnostics.push(
                     "ListMarkAssumed",
-                    "the items of an ordered list below its first level are marked 1, 2, 3; which marks Figma takes there is not known".to_owned(),
+                    "the items of an ordered list from its third level on, and those behind \"z\" on the second, have marks that are not known to be those of Figma".to_owned(),
                 );
             }
         }

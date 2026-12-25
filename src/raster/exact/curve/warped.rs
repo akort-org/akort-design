@@ -6,6 +6,11 @@ use crate::error::DesignResult;
 /// Control points in units, from the first grid point of the curve.
 pub(super) type FreeCubic = [[f64; 2]; 4];
 
+/// How far from its chord a control point of an S must lie for the cut, in units of the node.
+///
+/// A guess between two curves of an export: one of 0.004 stays whole, one of 0.68 is cut.
+const LEAST_S_HEIGHT: f32 = 0.05;
+
 /// Every triangle over the control points moves its part of the curve by the affine map that rounds its corners.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Warped {
@@ -41,7 +46,7 @@ fn triangles(points: &FreeCubic, own: &[[f32; 2]; 4]) -> Option<([usize; 2], f64
     };
     let sides = area(0, 3, 1) * area(0, 3, 2);
     let (diagonal, [first, last]) = if sides < 0.0 {
-        // The curve fills both sides of its chord.
+        // The curve fills both sides of its chord, which only one next to it does after [`drawn_parts`].
         ([0, 3], [1, 2])
     } else if let Some((one, other)) = [([0, 2], [1, 3]), ([0, 1], [2, 3])]
         .into_iter()
@@ -136,8 +141,42 @@ impl Segment {
     }
 }
 
-/// Where a cubic meets itself, in order: Figma cuts it there. A curve that would do so only beyond its ends has none.
-pub fn double_points(points: &[[f64; 2]; 4]) -> impl Iterator<Item = f64> + use<> {
+/// The parts of a cubic that Figma draws one by one: it cuts one that meets itself there, and an S where it crosses its chord.
+pub fn drawn_parts(points: [[f64; 2]; 4]) -> impl Iterator<Item = [[f64; 2]; 4]> + use<> {
+    let mut cuts = double_points(&points);
+    let part = |ends: [f64; 2]| Some(part_of(&points, ends));
+    let parts = match (cuts.next(), cuts.next()) {
+        (None, _) => match halves_of_s(points.map(|point| point.map(|v| v as f32))) {
+            Some([first, last]) => [Some(first), Some(last), None],
+            None => [Some(points), None, None],
+        },
+        (Some(cut), None) => [part([0.0, cut]), part([cut, 1.0]), None],
+        (Some(a), Some(b)) => [part([0.0, a]), part([a, b]), part([b, 1.0])],
+    };
+    parts.into_iter().flatten()
+}
+
+/// An S cut where it crosses its chord, in the f32 coordinates of its node; `None` if it is no S or all but straight.
+fn halves_of_s([a, b, c, d]: [[f32; 2]; 4]) -> Option<[[[f64; 2]; 4]; 2]> {
+    let [along, down] = [d[0] - a[0], d[1] - a[1]];
+    let side = |point: [f32; 2]| along * (point[1] - a[1]) - down * (point[0] - a[0]);
+    let [first, second] = [side(b), side(c)];
+    let is_high = first.abs().max(second.abs()) > LEAST_S_HEIGHT * along.hypot(down);
+    if !is_high || first * second >= 0.0 {
+        return None;
+    }
+    let t = first / (first - second);
+    let mix =
+        |a: [f32; 2], b: [f32; 2]| [0, 1].map(|axis: usize| a[axis] + (b[axis] - a[axis]) * t);
+    let [ab, bc, cd] = [mix(a, b), mix(b, c), mix(c, d)];
+    let [abc, bcd] = [mix(ab, bc), mix(bc, cd)];
+    let middle = mix(abc, bcd);
+    let halves = [[a, ab, abc, middle], [middle, bcd, cd, d]];
+    Some(halves.map(|half| half.map(|point| point.map(f64::from))))
+}
+
+/// Where a cubic meets itself, in order; one that would do so only beyond its ends has no such place.
+pub(super) fn double_points(points: &[[f64; 2]; 4]) -> impl Iterator<Item = f64> + use<> {
     let area = |a: usize, b: usize, c: usize| turn(points[a], points[b], points[c]);
     // The determinants of Loop and Blinn.
     let [a1, a2, a3] = [area(0, 3, 2), area(1, 0, 3), area(2, 1, 0)];

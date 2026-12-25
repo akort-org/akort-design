@@ -31,7 +31,7 @@ pub use arc::Arc;
 pub use crossings::line_crossing;
 pub use prepare::CurveArea;
 pub use rounded_rect::{RectUse, RoundedRect};
-pub use warped::{Warped, double_points, part_of};
+pub use warped::{Warped, drawn_parts, part_of};
 
 pub const UNITS_PER_TEXEL: i32 = 256;
 

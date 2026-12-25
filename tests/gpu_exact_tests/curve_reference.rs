@@ -3,9 +3,7 @@
 use akort_design::ir::Transform2D;
 use akort_design::raster::display_list::{PathData, PathFillRule, PathVerb, RoundedOutline};
 use akort_design::raster::exact::curve::reference::{outline_winding, sample_point};
-use akort_design::raster::exact::curve::{
-    RectUse, RoundedRect, Segment, double_points, part_of, snap_point,
-};
+use akort_design::raster::exact::curve::{RectUse, RoundedRect, Segment, drawn_parts, snap_point};
 
 /// A scene transform followed by whole canvas texels per scene unit, applied in f64.
 #[derive(Debug, Clone, Copy)]
@@ -65,15 +63,11 @@ impl Region {
                 }
                 [a, b, c, d] => {
                     let whole = [a, b, c, d];
-                    let cuts = double_points(&whole).filter(|_| *verb == PathVerb::CubicTo);
-                    let ends: Vec<_> = [0.0].into_iter().chain(cuts).chain([1.0]).collect();
-                    for ends in ends.windows(2) {
-                        let is_whole = ends == [0.0, 1.0];
-                        let part = if is_whole {
-                            whole
-                        } else {
-                            part_of(&whole, [ends[0], ends[1]])
-                        };
+                    let parts = match verb {
+                        PathVerb::CubicTo => drawn_parts(whole).collect(),
+                        _ => vec![whole],
+                    };
+                    for part in parts {
                         let texels = part.map(|point| placed.texels(point));
                         let own = part.map(|point| point.map(|v| v as f32));
                         contour.push(Segment::of_cubic(texels, own).unwrap());

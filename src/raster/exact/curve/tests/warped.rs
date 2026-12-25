@@ -1,5 +1,6 @@
 //! Cubics whose control points do not lie on the grid.
 
+use super::super::warped::double_points;
 use super::*;
 
 /// Points at a fraction of a unit, in texels.
@@ -118,6 +119,59 @@ fn a_cubic_is_cut_where_it_meets_itself() {
     assert!(covers(rest, [44, 3], 1));
     let arch = [[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]];
     assert_eq!(double_points(&arch).count(), 0);
+}
+
+/// Counts of covered samples, read from the charts of two exports (dashstack 0:20093 and 0:29397).
+#[test]
+fn an_s_is_cut_where_it_crosses_its_chord() {
+    type Case = ([[f32; 2]; 4], [f64; 2], &'static [([i32; 2], usize)]);
+    #[rustfmt::skip]
+    let cases: [Case; 2] = [
+        (
+            [[854.1929, 189.60945], [947.87524, 189.60945], [1006.319, 7.251144e-16], [1048.7788, 0.0]],
+            [227.0, 312.0],
+            &[([2516, 642], 16), ([2473, 694], 11), ([2447, 733], 11), ([2429, 761], 11), ([2410, 791], 15)],
+        ),
+        (
+            [[746.7614, 189.60945], [828.6614, 189.60945], [879.7547, 7.251144e-16], [916.8744, 0.0]],
+            [382.0, 305.8671875],
+            &[([2338, 960], 16), ([2469, 787], 13), ([2477, 772], 3), ([2511, 712], 7)],
+        ),
+    ];
+    for (own, moved, counts) in cases {
+        let mut below: Vec<Segment> = drawn_parts(own.map(|p| p.map(f64::from)))
+            .map(|part| {
+                // Two texels per pixel of an export at 2x.
+                let texels = part.map(|p| [0, 1].map(|axis: usize| (p[axis] + moved[axis]) * 4.0));
+                Segment::of_cubic(texels, part.map(|p| p.map(|v| v as f32))).unwrap()
+            })
+            .collect();
+        let [start, end] = [below[0].points()[0], below[below.len() - 1].points()[3]];
+        let floor = 4_000 * UNITS_PER_TEXEL;
+        let around = [end, [end[0], floor], [start[0], floor], start];
+        below.extend(
+            around
+                .windows(2)
+                .map(|side| Segment::Line([side[0], side[1]])),
+        );
+        for &([x, y], count) in counts {
+            let covered = (0..4 * PASS_COUNT).filter(|index| {
+                let (texel, pass) = ((index / PASS_COUNT) as i32, index % PASS_COUNT);
+                let point = sample_point(2 * x + texel % 2, 2 * y + texel / 2, pass);
+                outline_winding(&[&below], point).unwrap() != 0
+            });
+            assert_eq!(covered.count(), count, "{x}, {y}");
+        }
+    }
+
+    // The contour lines of 0:12113 show that a curve this close to its chord stays whole.
+    let flat = [
+        [74.621124, 7.703252],
+        [76.156624, 7.8658533],
+        [77.79876, 8.028455],
+        [79.5262, 8.211382],
+    ];
+    assert_eq!(drawn_parts(flat).count(), 1);
 }
 
 /// The outlined buttons of an export (material3) show the corners of 16 px at the lower left of nodes with these heights.

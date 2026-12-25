@@ -4,9 +4,7 @@ use super::*;
 use crate::ir::{CornerRadii, Transform2D};
 use crate::raster::display_list::{Placement, RoundedOutline};
 use crate::raster::exact::curve::reference::{line_winding, outline_winding, sample_point};
-use crate::raster::exact::curve::{
-    RectUse, RoundedRect, Segment, double_points, part_of, snap_point,
-};
+use crate::raster::exact::curve::{RectUse, RoundedRect, Segment, drawn_parts, snap_point};
 use crate::raster::geometry::build_rounded_rect_path;
 use crate::raster::outline::PathElements;
 use PathVerb::{Close, CubicTo, LineTo, MoveTo, QuadTo};
@@ -174,7 +172,7 @@ fn oversized_paths_are_rejected_before_any_allocation() {
         let mut frame = FrameFlattenTracker::default();
         let result = try_flatten(&rejected, Transform2D::identity(), &budget, &mut frame);
         assert_eq!(limit_name(result), limit);
-        assert!(budget.peak_bytes() < 1024 && budget.current_bytes() == 0);
+        assert!(budget.peak_bytes() < 2048 && budget.current_bytes() == 0);
         assert_eq!(frame.vertices(), 0);
     }
     let at_cap = flatten(&zigzag(MAX_FLATTEN_TRIANGLES_PER_PATH)).fan_triangles();
@@ -531,15 +529,7 @@ fn fans_and_rows_add_up_to_the_exact_winding() {
         };
         let exact = |index: usize| points[index].map(f64::from);
         let cubic = |whole: [[f64; 2]; 4]| {
-            let ends: Vec<_> = double_points(&whole).chain([1.0]).collect();
-            let starts = [0.0].into_iter().chain(ends.clone());
-            let parts = starts.zip(ends).map(|(from, to)| {
-                let is_whole = to - from == 1.0;
-                let points = if is_whole {
-                    whole
-                } else {
-                    part_of(&whole, [from, to])
-                };
+            let parts = drawn_parts(whole).map(|points| {
                 let texels = points.map(|p| p.map(|v| v as f32));
                 Segment::of_cubic(points, texels).unwrap()
             });

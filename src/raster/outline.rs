@@ -6,7 +6,7 @@ use kurbo::{PathEl, Point};
 
 use crate::error::{DesignError, DesignResult};
 use crate::raster::display_list::{PathData, PathVerb, RoundedOutline};
-use crate::raster::exact::curve::{Segment, double_points, part_of};
+use crate::raster::exact::curve::{Segment, drawn_parts};
 
 pub use self::canvas_transform::CanvasTransform;
 #[cfg(feature = "gpu")]
@@ -55,14 +55,14 @@ impl<'p> Outline<'p> {
         curves.max(self.rounded.map_or(0, |_| 4))
     }
 
-    /// Where [`Self::walk`] cuts cubics that meet themselves.
+    /// How often [`Self::walk`] cuts a cubic.
     #[cfg(feature = "gpu")]
     fn cuts(&self) -> usize {
         let mut last = Point::ZERO;
         let mut cuts = 0;
         for element in PathElements::new(self.path) {
             if let PathEl::CurveTo(a, b, p) = element {
-                cuts += double_points(&coordinates([last, a, b, p])).count();
+                cuts += drawn_parts(coordinates([last, a, b, p])).count() - 1;
             }
             last = element.end_point().unwrap_or(last);
         }
@@ -121,18 +121,11 @@ impl<'p> Outline<'p> {
                     (curve(coordinates([last, b, c, p]))?, p)
                 }
                 PathEl::CurveTo(a, b, p) => {
-                    let whole = coordinates([last, a, b, p]);
-                    let mut from = 0.0;
-                    for to in double_points(&whole) {
-                        visit(curve(part_of(&whole, [from, to]))?)?;
-                        from = to;
+                    for part in drawn_parts(coordinates([last, a, b, p])) {
+                        visit(curve(part)?)?;
                     }
-                    let rest = if from > 0.0 {
-                        part_of(&whole, [from, 1.0])
-                    } else {
-                        whole
-                    };
-                    (curve(rest)?, p)
+                    last = p;
+                    continue;
                 }
                 PathEl::ClosePath => (Step::Close, last),
             };

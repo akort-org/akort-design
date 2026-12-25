@@ -7,7 +7,7 @@ use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_
 use super::super::slices::{SliceLimits, Slicer};
 use super::*;
 use crate::ir::{
-    BlendMode, BooleanOp, FigmaRounding, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
+    BlendMode, BlurLook, BooleanOp, FigmaRounding, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
 };
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
@@ -92,6 +92,7 @@ impl Rig {
             target_size: SIZE,
             background,
             rounding: FigmaRounding::DEFAULT,
+            look: BlurLook::DEFAULT,
         };
         let mut found = Vec::new();
         let (pixels, _res) =
@@ -457,6 +458,7 @@ fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
         target_size: [300, 1000],
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let dl = list(|b| {
         let rect = PathBuilder::from_rect(Rect::from_xywh(100.0, 200.0, 100.0, 620.0).unwrap());

@@ -6,7 +6,7 @@ use super::super::flatten::CanvasTransform;
 use super::super::replay::GpuReplayTarget;
 use super::super::replay_effects::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
 use super::super::replay_state::FrameArea;
-use crate::ir::Transform2D;
+use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
 };
@@ -23,6 +23,7 @@ use crate::raster::transform2d_to_skia;
 pub(in crate::raster::gpu) struct Canvas {
     pub(in crate::raster::gpu) viewport_ts: Transform2D,
     pub(in crate::raster::gpu) eff_scale: f32,
+    pub(in crate::raster::gpu) kernel: BlurKernel,
     pub(in crate::raster::gpu) size: [u32; 2],
 }
 
@@ -52,6 +53,7 @@ impl Canvas {
                 m12: ts.m12 * scale,
             },
             eff_scale: target.eff_scale * scale,
+            kernel: target.look.kernel,
             size: target.target_size.map(|side| side.saturating_mul(factor)),
         }
     }
@@ -77,7 +79,7 @@ impl Canvas {
         };
         let from_lattice = match cmd {
             PaintCmd::DropShadow { spread, .. } | PaintCmd::InnerShadow { spread, .. } => {
-                has_lattice(*source, radius, *spread)
+                has_lattice(self.kernel, *source, radius, *spread)
             }
             _ => false,
         };
@@ -179,7 +181,7 @@ impl Canvas {
 
     /// A background blur, which first fills the holes in its backdrop.
     pub(super) fn backdrop_blur(&self, radius: f32) -> Blur {
-        let reach = lattice_blur_px(radius, self.eff_scale).ceil() as u32;
+        let reach = lattice_blur_px(self.kernel, radius, self.eff_scale).ceil() as u32;
         Blur {
             reach: reach + EDGE_SLACK + blur_support(self.sigma(BACKDROP_FILL_RADIUS)),
             large_taps: None,

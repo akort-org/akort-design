@@ -5,6 +5,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::ErrorCode;
+use crate::ir::backend::BlurKernel;
 use crate::ir::code_connect::{
     CapabilityDiagnostic, CodeConnectEntry, DiffReport, LintIssue, OverlapReport, PixelDiffReport,
 };
@@ -211,6 +212,11 @@ pub struct McpScreenshotContent {
     pub height: u32,
     pub scale_applied: f32,
     pub cache_hit: bool,
+    /// This and `dither` only for a look that is not Figma's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur_kernel: Option<BlurKernel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dither: Option<bool>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 

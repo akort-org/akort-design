@@ -88,8 +88,9 @@ impl CpuTinySkiaBackend<'_> {
 
         let radius = f64::from(blur.radius) * f64::from(self.eff_scale);
         let is_straight = blur.is_rect && !in_layer;
-        let ground = Lattice::of_glass(radius, is_straight, false);
-        let inside = Lattice::of_glass(radius, is_straight, blur.is_in_round_clip);
+        let ground = Lattice::of_glass(self.look.kernel, radius, is_straight, false);
+        let inside =
+            Lattice::of_glass(self.look.kernel, radius, is_straight, blur.is_in_round_clip);
         let redrawn = if surfaces.is_in_blur() {
             None
         } else {
@@ -169,7 +170,7 @@ impl CpuTinySkiaBackend<'_> {
         });
         let mut touchers = [underlay, dl].map(|list| {
             let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
-            boxes.map(|area| Toucher::new(list, ts, self.eff_scale, size, area))
+            boxes.map(|area| Toucher::new(list, ts, (self.eff_scale, self.look.kernel), size, area))
         });
         let backdrop = dl.backdrop(
             below,
@@ -361,7 +362,8 @@ impl CpuTinySkiaBackend<'_> {
         pixels: &mut Pixmap,
         [columns, lines]: &[Range<i32>; 2],
     ) -> DesignResult<()> {
-        let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
+        let noise = NoiseTile::of(self.look.dither)
+            .map_err(|error| DesignError::Render(error.to_string()))?;
         let (passes, rounding) = (self.passes, self.rounding);
         let width = pixels.width() as usize;
         let out = pixels.data_mut().as_chunks_mut::<4>().0;

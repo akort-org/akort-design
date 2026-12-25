@@ -5,7 +5,9 @@ use super::super::replay_draw::{
     rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
 };
 use super::super::replay_state::GpuReplaySession;
-use super::blur::{MIN_SIGMA, blur_reach, blur_seen, blur_support, is_large_blur};
+use super::blur::{
+    MIN_SIGMA, blur_reach, blur_seen, blur_support, is_large_blur, report_cut_gaussian,
+};
 use super::cells::{composite_inside, sample_cells};
 use super::composite::composite_image;
 use super::lattice::{OwnSamples, draw_raster_shadow};
@@ -21,6 +23,7 @@ use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
+use crate::raster::raster_shadow::has_lattice;
 
 const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
 /// Flags of `fs_shadow_tint_knockout`.
@@ -47,8 +50,12 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
 
 /// Adds what drawing a shadow that no window shows would say about it.
 pub fn report_undrawn_shadow(session: &mut GpuReplaySession<'_>, shadow: &Shadow, kind: TentKind) {
-    let (_, _, offset) = shadow_pixels(session, shadow);
+    let (sigma, _, offset) = shadow_pixels(session, shadow);
     report_tent_shadow(session, shadow, kind, offset);
+    let kernel = session.look.kernel;
+    if !has_lattice(kernel, shadow.source, shadow.radius, shadow.spread) {
+        report_cut_gaussian(session, sigma);
+    }
 }
 
 fn exact_offset(session: &GpuReplaySession<'_>, shadow: &Shadow) -> [f64; 2] {
@@ -156,6 +163,7 @@ pub fn draw_drop_shadow(
     if draw_raster_shadow(session, draw, dl, &shadow, exact, shown)? {
         return Ok(());
     }
+    report_cut_gaussian(session, sigma);
     let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, dl, &cast)? else {
         return Ok(());
@@ -228,6 +236,7 @@ pub fn draw_inner_shadow(
     if draw_raster_shadow(session, draw, dl, &shadow, exact, OwnSamples::Inside)? {
         return Ok(());
     }
+    report_cut_gaussian(session, kernel.0);
     let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, dl, &own)? else {
         return Ok(());

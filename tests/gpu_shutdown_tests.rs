@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use akort_design::assets::WorkspaceAssetStore;
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::ir::{FigmaRounding, Transform2D};
+use akort_design::ir::{BlurLook, FigmaRounding, Transform2D};
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::raster::display_list::DisplayListBuilder;
 use akort_design::raster::gpu::device::GpuContext;
@@ -26,6 +26,7 @@ fn render() -> DesignResult<Vec<u8>> {
         target_size: [SIZE; 2],
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let (assets, mut found) = (WorkspaceAssetStore::default(), Vec::new());
     render_display_list_blocking(&list, target, &assets, &budget, &mut found)

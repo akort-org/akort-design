@@ -1,6 +1,6 @@
 //! Drop shadows without a closed form against the tables of `exact::lattice`; the reference has the noise, the store and the knock-out of its own.
 
-use akort_design::ir::{BlendMode, BooleanOp, ColorRgba, Transform2D};
+use akort_design::ir::{BlendMode, BlurKernel, BooleanOp, ColorRgba, Transform2D};
 use akort_design::raster::display_list::{
     BooleanExpr, DisplayList, EffectSource, PaintCmd, PathFillRule,
 };
@@ -188,7 +188,7 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
         [r * a, g * a, b * a, a]
     };
     let radius = f64::from(case.radius) * 2.0;
-    let shadow = LatticeShadow::new(silhouette, color, radius, VIEW.rounding);
+    let shadow = LatticeShadow::new(silhouette, color, (BlurKernel::Tent, radius), VIEW.rounding);
     let size = VIEW.size.map(|side| side as i32 * 2);
     let tables = shadow.tables(0..size[0], 0..size[1]);
     let noise = NoiseTile::get().unwrap();

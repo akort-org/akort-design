@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::ir::{PropertyValue, VerifyDesignParams};
+use crate::ir::{BlurLook, PropertyValue, VerifyDesignParams};
 
 use super::{
     GROUPED_TOOL_NAME, GetCodeConnectMapArgs, GetDesignContextArgs, GetMetadataArgs,
@@ -354,6 +354,7 @@ fn parse_get_screenshot(
         Some(raw) => Some(parse_viewport_size(&raw)?),
         None => None,
     };
+    let look = parse_look(map)?;
     Ok(ParsedToolCall::GetScreenshot(GetScreenshotArgs {
         file: required_string(map, "file")?,
         node_id: optional_string(map, "nodeId"),
@@ -361,7 +362,28 @@ fn parse_get_screenshot(
         max_edge,
         overlay,
         viewport,
+        look,
     }))
+}
+
+fn parse_look(map: &BTreeMap<String, PropertyValue>) -> Result<BlurLook, ToolArgError> {
+    let mut look = BlurLook::DEFAULT;
+    match map.get("blurKernel") {
+        None | Some(PropertyValue::Null) => {}
+        Some(value) => {
+            let kernel = value.as_str().and_then(|name| name.parse().ok());
+            look.kernel = kernel.ok_or_else(|| {
+                ToolArgError::InvalidParams(
+                    "parameter `blurKernel` for `get_screenshot` must be `tent` or `gaussian`"
+                        .to_owned(),
+                )
+            })?;
+        }
+    }
+    if let Some(dither) = optional_bool(map, "dither") {
+        look.dither = dither;
+    }
+    Ok(look)
 }
 
 fn parse_get_code_connect_map(

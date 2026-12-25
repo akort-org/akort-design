@@ -97,7 +97,7 @@ pub(super) fn draw_raster_shadow(
         is_inner: shown == OwnSamples::Inside,
         is_layered: shadow.is_layered,
     };
-    let Some(found) = raster_shadow(dl, caster, scale, session.rounding)? else {
+    let Some(found) = raster_shadow(dl, caster, scale, (session.rounding, session.look))? else {
         return Ok(false);
     };
     let region = frame_region(found.reach, session.current_frame()?.origin);
@@ -206,7 +206,7 @@ fn cover(
         steps.binding(),
         cells.binding(),
         wgpu::BindingResource::TextureView(&backdrop),
-        session.ctx.noise.binding(),
+        session.ctx.noise.binding(session.look.dither),
         wgpu::BindingResource::TextureView(own.as_ref().map_or(unused, |(own, _)| own)),
     ];
     let inputs = bind_group(session, &pipes.layout, &inputs);

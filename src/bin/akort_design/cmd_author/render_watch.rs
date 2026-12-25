@@ -6,8 +6,8 @@ use std::time::Duration;
 use akort_design::engine::{DesignEngine, RenderRequest, RenderResult, WatchConfig};
 use akort_design::error::DesignResult;
 use akort_design::ir::{
-    DiffOptions, FigmaRounding, ParityTarget, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
-    ViewportSpec, extend_diagnostics_dedup,
+    BlurLook, DiffOptions, FigmaRounding, ParityTarget, RenderBackend, ResolvedRenderBackend,
+    ThemeOverlay, ViewportSpec, extend_diagnostics_dedup,
 };
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::parity::{SSIM_CHECK_DISABLED, compare_png_bytes_with_budget};
@@ -18,9 +18,9 @@ use crate::io_util::write_file_atomic;
 use crate::{normalize_under_root, resolve_workspace_and_file};
 
 use super::json_out::{
-    RenderMatrixCellOutput, RenderMatrixJsonOutput, RenderOneOutput, RenderPngOutput,
-    RenderSvgFileOutput, RenderSvgInlineOutput, WatchOnceJsonOutput, WatchRecompiledJsonOutput,
-    emit_diagnostics_stderr,
+    DiffJsonOutput, RenderMatrixCellOutput, RenderMatrixJsonOutput, RenderOneOutput,
+    RenderPngOutput, RenderSvgFileOutput, RenderSvgInlineOutput, WatchOnceJsonOutput,
+    WatchRecompiledJsonOutput, emit_diagnostics_stderr,
 };
 use super::render_batch::{BatchArgs, run_render_batch};
 use super::{cell_slug, matrix_opts, open_file};
@@ -62,6 +62,13 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
         ));
     }
     let rounding = explicit_rounding.unwrap_or_default();
+    let explicit_look = cmd.opt_look()?;
+    if fmt == "svg" && explicit_look.is_some() {
+        return Err(invalid_param(
+            "`--blur-kernel` and `--dither` are not supported for SVG render output",
+        ));
+    }
+    let look = explicit_look.unwrap_or_default();
     let direct = cmd.has("--direct");
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
 
@@ -86,6 +93,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             background: None,
             backend,
             rounding,
+            look,
         };
         return run_render_batch(
             &engine,
@@ -128,6 +136,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
                     max_edge,
                     backend,
                     rounding,
+                    look,
                     out_p: out_p.as_deref(),
                     direct,
                     is_fig,
@@ -171,6 +180,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             max_edge,
             backend,
             rounding,
+            look,
             out_p,
             direct,
             is_fig,
@@ -200,6 +210,7 @@ struct RenderOneArgs<'a> {
     max_edge: Option<u32>,
     backend: RenderBackend,
     rounding: FigmaRounding,
+    look: BlurLook,
     out_p: Option<&'a Path>,
     direct: bool,
     is_fig: bool,
@@ -247,20 +258,26 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         background: None,
         backend: args.backend,
         rounding: args.rounding,
+        look: args.look,
     };
     let res = if args.direct {
         engine.render_direct(args.rel, args.node, &req)?
     } else {
         engine.render(args.rel, args.node, &req)?
     };
-    let png = write_png_output(args.rel, args.direct || args.is_fig, args.out_p, res)?;
+    let png = write_png_output(
+        args.rel,
+        args.direct || args.is_fig,
+        (args.out_p, args.look),
+        res,
+    )?;
     Ok(RenderOneOutput::Png(png))
 }
 
 pub(super) fn write_png_output(
     rel: &str,
     direct: bool,
-    out_p: Option<&Path>,
+    (out_p, look): (Option<&Path>, BlurLook),
     res: RenderResult,
 ) -> DesignResult<RenderPngOutput> {
     if let Some(p) = out_p {
@@ -279,9 +296,17 @@ pub(super) fn write_png_output(
         cache_hit: res.artifact.cache_hit,
         direct,
         backend_used,
+        look: look.changed(),
         out: out_p.map(|p| p.to_string_lossy().into_owned()),
         diagnostics: res.output.diagnostics,
     })
+}
+
+fn report_look(look: BlurLook) {
+    if let Some(BlurLook { kernel, dither }) = look.changed() {
+        let dither = if dither { "on" } else { "off" };
+        println!("Rendered with blur-kernel={kernel} dither={dither}, not Figma's look");
+    }
 }
 
 pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
@@ -315,7 +340,15 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
     let (node, visual) = (cmd.opt("--node"), cmd.has("--visual"));
     let backend = cmd.opt_backend()?.unwrap_or(RenderBackend::Auto);
 
-    let mut result = if visual && cmd.theme.has_overrides() {
+    let look = cmd.opt_look()?;
+    if look.is_some() && !visual {
+        return Err(invalid_param(
+            "`--blur-kernel` and `--dither` need `--visual`",
+        ));
+    }
+    let look = look.unwrap_or_default();
+
+    let mut result = if visual && (cmd.theme.has_overrides() || look.changed().is_some()) {
         let mut res = engine.diff(&base_rel, &head_rel, node, false, opts)?;
         let req = RenderRequest {
             overlay: cmd.theme.to_overlay()?,
@@ -325,6 +358,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             background: None,
             backend,
             rounding: FigmaRounding::DEFAULT,
+            look,
         };
         let mut b_out = engine.render(&base_rel, node, &req)?.output;
         let head_backend =
@@ -386,7 +420,10 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
         .opt("--format")
         .unwrap_or(if cmd.json { "json" } else { "ansi" });
     match fmt.to_ascii_lowercase().as_str() {
-        "json" => print_json(&result)?,
+        "json" => print_json(&DiffJsonOutput {
+            diff: &result,
+            look: look.changed(),
+        })?,
         "markdown" | "md" => {
             print!("{}", format_diff_markdown(&result.semantic));
             if let Some(v) = &result.visual {
@@ -395,6 +432,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
                     v.width, v.height, v.diff_pct, v.ssim
                 );
             }
+            report_look(look);
             emit_diagnostics_stderr(&result.diagnostics);
         }
         "ansi" | "text" => {
@@ -405,6 +443,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
                     v.width, v.height, v.diff_pct, v.ssim
                 );
             }
+            report_look(look);
             emit_diagnostics_stderr(&result.diagnostics);
         }
         other => return Err(invalid_param(format!("invalid diff --format `{other}`"))),

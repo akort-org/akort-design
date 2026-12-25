@@ -8,10 +8,10 @@ use akort_design::parity::ParitySuiteReport;
 use crate::common::run_command_with_timeout;
 use crate::sessions::workspace;
 
-const MANIFEST: &str = "[[targets]]\nname = \"b0\"\nsource = \"b.akdesign\"\nnode_id = \"n0\"\ntarget_png = \"b0.png\"\nmax_diff_pct = 1.0\n";
+pub(crate) const MANIFEST: &str = "[[targets]]\nname = \"b0\"\nsource = \"b.akdesign\"\nnode_id = \"n0\"\ntarget_png = \"b0.png\"\nmax_diff_pct = 1.0\n";
 
 /// Returns the exit code, stdout and stderr.
-fn run_cli(workspace: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+pub(crate) fn run_cli(workspace: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let out = tempfile::tempdir().expect("output dir");
     let (stdout, stderr) = (out.path().join("stdout"), out.path().join("stderr"));
     let create = |path: &Path| Stdio::from(std::fs::File::create(path).expect("create output"));

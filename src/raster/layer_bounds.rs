@@ -2,13 +2,13 @@
 
 use std::f64::consts::SQRT_2;
 
-use crate::ir::{StrokeAlign, StrokeJoin, Transform2D};
+use crate::ir::{BlurKernel, StrokeAlign, StrokeJoin, Transform2D};
 use crate::limits::MAX_AST_DEPTH;
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
     PathVerb, StrokeSpec,
 };
-use crate::raster::effects::{blur_reach, clamp_effect_sigma, scaled_effect_i64, tent_reach_px};
+use crate::raster::effects::{blur_reach, clamp_effect_sigma, rect_shadow_px, scaled_effect_i64};
 use crate::raster::paint::CapShape;
 use crate::raster::raster_shadow::lattice_reach_px;
 
@@ -116,11 +116,11 @@ impl<'d> Toucher<'d> {
     pub(super) fn new(
         dl: &'d DisplayList,
         viewport_ts: Transform2D,
-        eff_scale: f32,
+        (eff_scale, kernel): (f32, BlurKernel),
         target_size: [u32; 2],
         area: [f64; 4],
     ) -> Self {
-        let scene = Scene::new(dl, viewport_ts, eff_scale, target_size);
+        let scene = Scene::new(dl, viewport_ts, (eff_scale, kernel), target_size);
         Self { scene, area }
     }
 
@@ -143,6 +143,7 @@ impl<'d> Toucher<'d> {
 pub(super) struct Scene<'d> {
     dl: &'d DisplayList,
     eff_scale: f32,
+    kernel: BlurKernel,
     /// Growth of a scene box on all sides that moves its pixel bounds by at least one pixel.
     per_px: f64,
     /// Row-major inverse of the viewport's linear part.
@@ -157,7 +158,7 @@ impl<'d> Scene<'d> {
     pub(super) fn new(
         dl: &'d DisplayList,
         viewport: Transform2D,
-        eff_scale: f32,
+        (eff_scale, kernel): (f32, BlurKernel),
         [width, height]: [u32; 2],
     ) -> Option<Self> {
         let linear = [viewport.m00, viewport.m01, viewport.m10, viewport.m11];
@@ -170,6 +171,7 @@ impl<'d> Scene<'d> {
         usable.then_some(Self {
             dl,
             eff_scale,
+            kernel,
             per_px,
             inverse,
             max_side: i64::from(width.max(height)),
@@ -379,7 +381,7 @@ impl<'d> Scene<'d> {
                 all.union(shape.shifted(self.scene_vector(corner)))
             })
         };
-        let lattice = lattice_reach_px(*source, radius, spread, self.eff_scale);
+        let lattice = lattice_reach_px(self.kernel, *source, radius, spread, self.eff_scale);
         let spread = scaled_effect_i64(spread, self.eff_scale, self.max_side).unsigned_abs();
         // Boolean masks move by whole pixels, which rounds the offset by up to half a pixel.
         let blur = self.blur_px(radius).max(lattice);
@@ -393,7 +395,7 @@ impl<'d> Scene<'d> {
         };
         // The closed form starts from its own rect, spread included, and no kernel limit cuts its radius.
         let caster = Extent::mapped(transform, rect.map(f64::from));
-        let reach = tent_reach_px(radius, self.eff_scale) + REGION_PAD_PX;
+        let reach = rect_shadow_px(self.kernel, radius, self.eff_scale) + REGION_PAD_PX;
         masked.union(moved(caster).grown(self.px(reach)))
     }
 

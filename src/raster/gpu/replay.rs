@@ -21,7 +21,7 @@ use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan, is_draw};
 use super::{GpuWorkTracker, LargeBlurs, WORK_LIMIT};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D, extend_diagnostics_dedup,
+    BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D, extend_diagnostics_dedup,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
@@ -49,6 +49,7 @@ pub struct GpuReplayTarget {
     /// Used instead of `DisplayList::background`, as on the CPU.
     pub background: Option<ColorRgba>,
     pub rounding: FigmaRounding,
+    pub look: BlurLook,
 }
 
 /// Long-lived GPU state plus the request's assets and host budget; VRAM is charged to `ctx`.
@@ -93,6 +94,7 @@ pub(super) fn frames_of(
     let canvas = Canvas {
         viewport_ts: session.viewport_ts,
         eff_scale: session.eff_scale,
+        kernel: session.look.kernel,
         size: session.target_size,
     };
     Frames::derive_for(dl, commands, &canvas, session.budget)
@@ -326,8 +328,8 @@ impl ListReplay<'_, '_, '_> {
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
                 }
-                if let Some(radius) =
-                    layer_blur_radius.filter(|r| layer_blur_px(*r, session.eff_scale) > 0)
+                if let Some(radius) = layer_blur_radius
+                    .filter(|r| layer_blur_px(session.look.kernel, *r, session.eff_scale) > 0)
                 {
                     let pop = index_after_layer(dl, idx)? - 1;
                     let (pyramids, drawn) = (self.pyramids, &mut *self.drawn);
@@ -548,6 +550,7 @@ fn replay_slice(
     let mut session = GpuReplaySession::new(inputs)?;
     session.work = work.clone();
     session.pool_limit = pool_limit;
+    session.look = target.look;
     session.sampling = ImageSampling::of_export(dl.is_bicubic, target.rounding, factor as u8);
     session.page_origin = dl.page_origin;
     if plan.slices.len() > 1 && output.is_none() {

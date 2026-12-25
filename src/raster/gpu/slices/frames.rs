@@ -255,7 +255,7 @@ impl Frames {
             dl,
             commands.clone(),
             canvas.viewport_ts,
-            canvas.eff_scale,
+            (canvas.eff_scale, canvas.kernel),
             canvas.size,
             budget,
         )?;
@@ -328,7 +328,11 @@ impl Frames {
                 ..
             } => {
                 // It is drawn from pictures of its own, so its frame holds only what shows.
-                let reach = layer_blur_px(layer_blur_radius.unwrap_or(0.0), canvas.eff_scale);
+                let reach = layer_blur_px(
+                    canvas.kernel,
+                    layer_blur_radius.unwrap_or(0.0),
+                    canvas.eff_scale,
+                );
                 let region = if bg_blurs.is_empty() {
                     let hint = bounds_hint.or_else(|| self.bounds.get(command));
                     let pad = 2 + reach;

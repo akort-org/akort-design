@@ -144,7 +144,8 @@ impl CpuTinySkiaBackend<'_> {
         let Some(shadow) = effect.shadow.filter(|_| spec.color.a > 0.0) else {
             return Ok(());
         };
-        let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
+        let noise = NoiseTile::of(self.look.dither)
+            .map_err(|error| DesignError::Render(error.to_string()))?;
         let (width, height) = (target.width(), target.height());
         let around = |bounds, pad| PixelRegion::around(bounds, (0.0, 0.0), pad, width, height);
         let own_bounds = own.and_then(ShadowSource::bounds);

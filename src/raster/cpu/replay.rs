@@ -135,7 +135,7 @@ impl CpuTinySkiaBackend<'_> {
         mut surfaces: SurfaceStack<'_>,
         params: CpuReplayParams,
     ) -> DesignResult<()> {
-        let params = with_tent_reach(dl, params);
+        let params = with_tent_reach(dl, params, self.look.kernel);
         let mut open_subtrees: Vec<usize> = Vec::new();
         let mut idx = range.start;
         while let Some(cmd) = dl.commands.get(idx).filter(|_| idx < range.end) {
@@ -226,8 +226,8 @@ impl CpuTinySkiaBackend<'_> {
                     )?;
                     if !pushed {
                         next = index_after_group(dl, idx)?;
-                    } else if let Some(radius) =
-                        layer_blur_radius.filter(|r| layer_blur_px(*r, self.eff_scale) > 0)
+                    } else if let Some(radius) = layer_blur_radius
+                        .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
                     {
                         // The command that closes the layer.
                         next = index_after_group(dl, idx)? - 1;
@@ -739,6 +739,9 @@ impl CpuTinySkiaBackend<'_> {
         spec: ShadowSpec,
         kind: ShadowKind,
     ) -> DesignResult<bool> {
+        if self.look.is_gaussian() && spec.radius > 0.0 {
+            return Ok(false);
+        }
         let view = surfaces.view();
         let frame = view.frame;
         let (tent_kind, own) = match kind {

@@ -34,8 +34,8 @@ mod wire_types_derived;
 
 pub(crate) use absent::{absent_records, is_absent, is_file_reference};
 pub use backend::{
-    FigmaRounding, RenderBackend, RenderSettings, ResolvedRenderBackend, cpu_approximation_diag,
-    gpu_fallback_diag,
+    BlurKernel, BlurLook, FigmaRounding, RenderBackend, RenderSettings, ResolvedRenderBackend,
+    cpu_approximation_diag, gpu_fallback_diag,
 };
 pub use binding::*;
 pub use code_connect::*;

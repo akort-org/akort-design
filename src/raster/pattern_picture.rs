@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use tiny_skia::Transform;
 
 use crate::error::DesignResult;
-use crate::ir::{CapabilityDiagnostic, FigmaRounding};
+use crate::ir::{BlurLook, CapabilityDiagnostic, FigmaRounding};
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
@@ -36,6 +36,7 @@ pub struct PatternCell {
 struct Request {
     canvas_scale: f32,
     rounding: FigmaRounding,
+    look: BlurLook,
 }
 
 #[derive(Debug, Clone)]
@@ -80,13 +81,14 @@ impl PatternCell {
     pub(crate) fn picture(
         &self,
         canvas_scale: f32,
-        rounding: FigmaRounding,
+        (rounding, look): (FigmaRounding, BlurLook),
         assets: &dyn AssetLookup,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<PatternPicture> {
         let request = Request {
             canvas_scale,
             rounding,
+            look,
         };
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, picture)) = drawn.as_ref().filter(|(known, _)| *known == request) {
@@ -138,6 +140,7 @@ impl PatternCell {
         };
         let mut backend = CpuTinySkiaBackend::new(assets, budget.clone());
         backend.rounding = request.rounding;
+        backend.look = request.look;
         backend.replay_into_pixmap(&self.list, &mut pixmap, params, &mut diagnostics)?;
         Ok(PatternPicture {
             image: InlineImage::new(width, height, pixmap.take())?,

@@ -32,7 +32,12 @@ impl CommandBoxes {
     ) -> DesignResult<Self> {
         let reservation = budget.try_reserve(commands.len() * size_of::<FrameArea>())?;
         let mut boxes = Vec::with_capacity(commands.len());
-        let scene = Scene::new(dl, canvas.viewport_ts, canvas.eff_scale, canvas.size);
+        let scene = Scene::new(
+            dl,
+            canvas.viewport_ts,
+            (canvas.eff_scale, canvas.kernel),
+            canvas.size,
+        );
         if let Some(mut scene) = scene {
             let found = dl.commands[commands.clone()].iter();
             boxes.extend(found.map(|cmd| command_box(dl, canvas, &mut scene, cmd)));

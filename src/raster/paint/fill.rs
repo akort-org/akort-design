@@ -26,6 +26,8 @@ pub(crate) struct FillTarget<'a> {
     /// Required by gradients alone.
     pub(crate) gradient: Option<&'a GradientTable>,
     pub(crate) rounding: FigmaRounding,
+    /// Whether gradients carry Figma's noise.
+    pub(crate) dither: bool,
 }
 
 /// Coverage under another one.

@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::{Extent, REGION_PAD_PX, Scene};
 use crate::error::DesignResult;
-use crate::ir::{MaskKind, Transform2D};
+use crate::ir::{BlurKernel, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
 use crate::raster::effects::layer_blur_px;
@@ -89,12 +89,12 @@ impl LayerBounds {
         dl: &DisplayList,
         commands: Range<usize>,
         viewport_ts: Transform2D,
-        eff_scale: f32,
+        blur_scale: (f32, BlurKernel),
         target_size: [u32; 2],
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
         let (layers, depth) = measure(&dl.commands[commands.clone()]);
-        let scene = Scene::new(dl, viewport_ts, eff_scale, target_size).filter(|_| layers > 0);
+        let scene = Scene::new(dl, viewport_ts, blur_scale, target_size).filter(|_| layers > 0);
         let Some(mut scene) = scene else {
             return Ok(Self {
                 entries: Vec::new(),
@@ -187,7 +187,11 @@ impl Scene<'_> {
                     ..
                 } => {
                     let mut layer = open_layer(entries, command, LayerKind::Isolated);
-                    let reach = layer_blur_px(layer_blur_radius.unwrap_or(0.0), self.eff_scale);
+                    let reach = layer_blur_px(
+                        self.kernel,
+                        layer_blur_radius.unwrap_or(0.0),
+                        self.eff_scale,
+                    );
                     layer.blur = self.px(f64::from(reach) + REGION_PAD_PX);
                     for spec in bg_blurs {
                         layer.outside = layer.outside.union(self.background_blur(spec));

@@ -306,7 +306,7 @@ pub fn push_isolated_layer(
     layer: IsolatedLayer<'_>,
 ) -> DesignResult<bool> {
     let (region, whole) = if layer.bg_blurs.is_empty() {
-        let reach = layer_blur_px(layer.blur_radius, session.eff_scale);
+        let reach = layer_blur_px(session.look.kernel, layer.blur_radius, session.eff_scale);
         let Some(whole) = layer_region(session, layer.bounds_hint, 2 + reach)? else {
             return Ok(false);
         };

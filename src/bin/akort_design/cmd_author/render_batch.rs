@@ -38,7 +38,7 @@ pub(super) fn run_render_batch(engine: &DesignEngine, args: &BatchArgs<'_>) -> D
             write_png_output(
                 args.rel,
                 args.direct || args.is_fig,
-                out_p.as_deref(),
+                (out_p.as_deref(), args.req.look),
                 rendered,
             )
         },

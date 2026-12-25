@@ -455,7 +455,7 @@ impl Cover {
         let paint = [
             paint_uniform_binding(uniform.buffer.buffer()),
             gradient,
-            session.ctx.noise.binding(),
+            session.ctx.noise.binding(session.look.dither),
         ];
         let image = match inputs.image {
             Some(image) => image.view(),

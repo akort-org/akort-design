@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use akort_design::engine::{CommitReport, WatchTickResult};
+use akort_design::engine::{CommitReport, DesignDiffResult, WatchTickResult};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
-    CapabilityDiagnostic, CompiledFigArtifact, LintFixPlan, LintIssue, ResolvedRenderBackend,
-    ViewportSpec, extend_diagnostics_dedup, summarize_diagnostics,
+    BlurLook, CapabilityDiagnostic, CompiledFigArtifact, LintFixPlan, LintIssue,
+    ResolvedRenderBackend, ViewportSpec, extend_diagnostics_dedup, summarize_diagnostics,
 };
 use akort_design::lint::LintReport;
 use serde::Serialize;
@@ -111,6 +111,14 @@ fn is_false(v: &bool) -> bool {
 }
 
 #[derive(Serialize)]
+pub(super) struct DiffJsonOutput<'a> {
+    #[serde(flatten)]
+    pub(super) diff: &'a DesignDiffResult,
+    #[serde(flatten)]
+    pub(super) look: Option<BlurLook>,
+}
+
+#[derive(Serialize)]
 pub(super) struct RenderPngOutput {
     pub(super) file: String,
     pub(super) format: &'static str,
@@ -124,6 +132,8 @@ pub(super) struct RenderPngOutput {
     #[serde(skip_serializing_if = "is_false")]
     pub(super) direct: bool,
     pub(super) backend_used: ResolvedRenderBackend,
+    #[serde(flatten)]
+    pub(super) look: Option<BlurLook>,
     pub(super) out: Option<String>,
     pub(super) diagnostics: Vec<CapabilityDiagnostic>,
 }

@@ -255,6 +255,7 @@ fn dispatch_parsed_call(
             args.max_edge,
             args.overlay.as_ref(),
             args.viewport.as_ref(),
+            args.look,
         ),
         ParsedToolCall::GetCodeConnectMap(args) => service
             .get_code_connect_map_with_limit(&args.file, args.node_ids.as_deref())

@@ -263,7 +263,10 @@ pub fn draw_blurred_layer<'a>(
     let Some(seen) = session.visible_area(full.min, full.max)? else {
         return Ok(());
     };
-    let lattice = Lattice::new(f64::from(radius) * f64::from(session.eff_scale));
+    let lattice = Lattice::of(
+        session.look.kernel,
+        f64::from(radius) * f64::from(session.eff_scale),
+    );
     let axes = [0, 1].map(|axis: usize| {
         let on_root = |at: u32| at as i32 + origin[axis];
         PictureAxis::new(

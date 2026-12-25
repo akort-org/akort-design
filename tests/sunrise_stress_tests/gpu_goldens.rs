@@ -7,7 +7,7 @@ use akort_design::assets::WorkspaceAssetStore;
 use akort_design::engine::compute_invalidation_closure;
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
-    AkDesignDocument, NodeId, PreparedRenderData, RenderBackend, ResolvedRenderBackend,
+    AkDesignDocument, BlurLook, NodeId, PreparedRenderData, RenderBackend, ResolvedRenderBackend,
     ResolvedView,
 };
 use akort_design::kiwi::import_fig_with_budget_and_limits;
@@ -294,6 +294,7 @@ fn time_gpu(scene: &Scene, list: &DisplayList, output: &RasterOutput) -> f64 {
         target_size: [output.image.width, output.image.height],
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let (replayed, gpu_ms) = fastest(|| {
         let (budget, mut found) = (sunrise_budget(), Vec::new());

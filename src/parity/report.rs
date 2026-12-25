@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{FigmaRounding, ParityReport};
+use crate::ir::{BlurLook, FigmaRounding, ParityReport};
 use crate::parity::manifest::SSIM_CHECK_DISABLED;
 use crate::parity::runner::ParityEngine;
 
@@ -27,6 +27,9 @@ pub struct ParitySuiteReport {
     pub engine: ParityEngine,
     #[serde(default)]
     pub rounding: FigmaRounding,
+    /// A look that Figma does not have, whose numbers are therefore no measure of parity; absent for Figma's own.
+    #[serde(flatten)]
+    pub look: Option<BlurLook>,
     pub manifest_path: Option<String>,
     pub total_targets: usize,
     pub passed_count: usize,
@@ -161,6 +164,13 @@ impl ParitySuiteReport {
             "Summary: engine={} passed={}/{} failed={} status={overall} rounding={}",
             self.engine, self.passed_count, self.total_targets, self.failed_count, self.rounding
         );
+        if let Some(BlurLook { kernel, dither }) = self.look {
+            let dither = if dither { "on" } else { "off" };
+            let _ = write!(
+                out,
+                " blur-kernel={kernel} dither={dither} (NOT A PARITY RESULT: this look does not match Figma's pixels)"
+            );
+        }
         out
     }
 }

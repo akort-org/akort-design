@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    AkDesignDocument, BlendMode, EffectKind, MaskKind, NodeId, NodeKind, OccurrenceId, ResolvedView,
+    AkDesignDocument, BlendMode, BlurKernel, EffectKind, MaskKind, NodeId, NodeKind, OccurrenceId,
+    ResolvedView,
 };
 use crate::layout::{resolve_occurrence, resolve_root_occurrence};
 
@@ -28,11 +29,12 @@ fn blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
 }
 
 /// A background blur also reads what fills the holes in its backdrop.
-fn background_blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
+fn background_blur_reach_2x(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
     if blur_reach_2x(radius, eff_scale) <= 0.0 {
         return 0.0;
     }
-    lattice_blur_px(radius, eff_scale).ceil() + blur_reach_2x(BACKDROP_FILL_RADIUS, eff_scale)
+    lattice_blur_px(kernel, radius, eff_scale).ceil()
+        + blur_reach_2x(BACKDROP_FILL_RADIUS, eff_scale)
 }
 
 fn shadow_reach_2x(offset_y: f32, radius: f32, spread: f32, eff_scale: f32) -> f64 {
@@ -55,16 +57,22 @@ struct HaloWalker<'a> {
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
     eff_scale: f32,
+    kernel: BlurKernel,
     visiting: BTreeSet<OccurrenceId>,
     max_reach_2x: f64,
 }
 
 impl<'a> HaloWalker<'a> {
-    fn new(doc: &'a AkDesignDocument, resolved: &'a ResolvedView, eff_scale: f32) -> Self {
+    fn new(
+        doc: &'a AkDesignDocument,
+        resolved: &'a ResolvedView,
+        (eff_scale, kernel): (f32, BlurKernel),
+    ) -> Self {
         Self {
             doc,
             resolved,
             eff_scale,
+            kernel,
             visiting: BTreeSet::new(),
             max_reach_2x: 0.0,
         }
@@ -167,10 +175,10 @@ impl<'a> HaloWalker<'a> {
                     }
                     own_layer_blur_2x = own_layer_blur_2x
                         .max(blur_reach_2x(radius, self.eff_scale))
-                        .max(layer_blur_px(radius, self.eff_scale).into());
+                        .max(layer_blur_px(self.kernel, radius, self.eff_scale).into());
                 }
                 EffectKind::BackgroundBlur { radius } => {
-                    own_bg_blur_2x += background_blur_reach_2x(radius, self.eff_scale);
+                    own_bg_blur_2x += background_blur_reach_2x(self.kernel, radius, self.eff_scale);
                 }
                 EffectKind::DropShadow {
                     offset_y,
@@ -308,7 +316,7 @@ pub(crate) fn compute_supersample_halo_pad(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     roots: Option<&[(OccurrenceId, NodeId)]>,
-    scale: f32,
+    (scale, kernel): (f32, BlurKernel),
 ) -> u32 {
     if !scale.is_finite() || scale <= 0.0 {
         return 0;
@@ -317,7 +325,7 @@ pub(crate) fn compute_supersample_halo_pad(
     if !eff_scale.is_finite() || eff_scale <= 0.0 {
         return 0;
     }
-    let mut walker = HaloWalker::new(doc, resolved, eff_scale);
+    let mut walker = HaloWalker::new(doc, resolved, (eff_scale, kernel));
     match roots {
         Some([(occ_id, source_id)]) => {
             walker.walk_node(occ_id, source_id, 0.0, 0);
@@ -341,10 +349,16 @@ mod tests {
 
     #[test]
     fn background_blurs_reach_as_far_as_their_blur_and_the_fill_together() {
-        assert_eq!(background_blur_reach_2x(0.0, 2.0), 0.0);
-        assert_eq!(background_blur_reach_2x(f32::NAN, 2.0), 0.0);
+        assert_eq!(background_blur_reach_2x(BlurKernel::Tent, 0.0, 2.0), 0.0);
+        assert_eq!(
+            background_blur_reach_2x(BlurKernel::Tent, f32::NAN, 2.0),
+            0.0
+        );
         // Sigma 4 reaches 12 px and the fill's sigma 8 another 24.
-        assert_eq!(background_blur_reach_2x(4.0, 2.0), 41.0);
-        assert_eq!(background_blur_reach_2x(128.0, 2.0), 312.0);
+        assert_eq!(background_blur_reach_2x(BlurKernel::Tent, 4.0, 2.0), 41.0);
+        assert_eq!(
+            background_blur_reach_2x(BlurKernel::Tent, 128.0, 2.0),
+            312.0
+        );
     }
 }

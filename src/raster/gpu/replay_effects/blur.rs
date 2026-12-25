@@ -14,8 +14,8 @@ use super::passes::{
 };
 use crate::error::DesignResult;
 use crate::ir::CapabilityDiagnostic;
-use crate::raster::effects::MAX_KERNEL_RADIUS;
 pub(in crate::raster::gpu) use crate::raster::effects::blur_reach;
+use crate::raster::effects::{MAX_KERNEL_RADIUS, cut_gaussian_diagnostic};
 use crate::raster::push_diagnostic_dedup_into;
 
 /// Blurs at or below this sigma change nothing, as on the CPU.
@@ -276,6 +276,13 @@ fn resample(
     post_pass(session, pipeline, source.key().format, size, 4, &groups)
 }
 
+/// Says so if the kernel limit cuts a Gaussian that the caller asked for, as on the CPU.
+pub(super) fn report_cut_gaussian(session: &mut GpuReplaySession<'_>, sigma: f32) {
+    if let Some(diagnostic) = cut_gaussian_diagnostic(session.look, sigma) {
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
+}
+
 /// Adds the blurred difference between `layer` and `snapshot`, scaled by `opacity`, to `snapshot`.
 pub(super) fn add_blurred_delta(
     session: &mut GpuReplaySession<'_>,
@@ -284,6 +291,7 @@ pub(super) fn add_blurred_delta(
     sigma: f32,
     opacity: f32,
 ) -> DesignResult<PooledTexture> {
+    report_cut_gaussian(session, sigma);
     let (pipes, size, radius) = (session.pipes, size_of_texture(layer), blur_reach(sigma));
     let taps = 2 * radius + 1;
     let weights = upload_weights(session, sigma, radius)?;

@@ -159,6 +159,18 @@ const GET_SCREENSHOT_PARAMS: &[ParamSpec] = &[
         required: false,
         description: "Viewport WxH",
     },
+    ParamSpec {
+        name: "blurKernel",
+        param_type: ParamType::String,
+        required: false,
+        description: "tent|gaussian",
+    },
+    ParamSpec {
+        name: "dither",
+        param_type: ParamType::Boolean,
+        required: false,
+        description: "",
+    },
 ];
 
 const GET_CODE_CONNECT_MAP_PARAMS: &[ParamSpec] = &[
@@ -311,7 +323,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     ToolSpec {
         id: ToolId::GetScreenshot,
         name: "get_screenshot",
-        description: "Render PNG (read-only; cache or in-memory)",
+        description: "Render PNG (read-only)",
         params: GET_SCREENSHOT_PARAMS,
         verify_modes: &[],
     },

@@ -4,7 +4,8 @@ use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D,
+    BlendMode, BlurKernel, BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign,
+    Transform2D,
 };
 use crate::raster::raster_shadow::{has_lattice, is_exact_radius};
 
@@ -414,7 +415,8 @@ pub(super) fn settle_shadows(
         let spread = painted_spread(node, shadow.spread);
         let new = spread_source(ctx, node, source, size, shadow.side.outset(spread))?;
         ctx.builder.set_shadow_source(command, new)?;
-        let is_exact = has_lattice(new, shadow.radius, spread) && is_exact_radius(shadow.radius);
+        let is_exact = has_lattice(BlurKernel::Tent, new, shadow.radius, spread)
+            && is_exact_radius(shadow.radius);
         if shadow.is_blurred() && !is_exact {
             report_gaussian(ctx, node, effect)?;
         }
@@ -535,8 +537,8 @@ pub(super) fn settle_shadows_in_strokes(
             );
             ctx.emit_diag("ShadowSpreadApproximated", node.id.as_str(), message)?;
         }
-        let is_exact =
-            has_lattice(silhouette, shadow.radius, spread) && is_exact_radius(shadow.radius);
+        let is_exact = has_lattice(BlurKernel::Tent, silhouette, shadow.radius, spread)
+            && is_exact_radius(shadow.radius);
         if shadow.is_blurred() && !is_exact {
             report_gaussian(ctx, node, effect)?;
         }

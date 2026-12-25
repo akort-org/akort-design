@@ -245,6 +245,7 @@ fn common(a: &CellArea, b: &CellArea) -> CellArea {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::BlurKernel;
 
     #[test]
     fn a_texel_reads_the_cells_whose_pictures_show_it() {
@@ -302,7 +303,11 @@ mod tests {
     #[test]
     fn the_first_cell_beside_a_box_reads_its_edge() {
         // Two canvas texels and a bit make a cell.
-        let axis = PictureAxis::new(Lattice::of_glass(8.0, true, false), 0, 0..512);
+        let axis = PictureAxis::new(
+            Lattice::of_glass(BlurKernel::Tent, 8.0, true, false),
+            0,
+            0..512,
+        );
         let edges = [101.0, 187.0];
         let places = axis.places(edges);
         let part = &axis.parts[0];

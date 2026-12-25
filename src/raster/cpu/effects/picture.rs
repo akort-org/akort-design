@@ -49,7 +49,10 @@ impl CpuTinySkiaBackend<'_> {
         let corner = view.frame.texel();
         let (width, height) = (layer.width(), layer.height());
         let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
-        let lattice = Lattice::new(f64::from(radius) * f64::from(self.eff_scale));
+        let lattice = Lattice::of(
+            self.look.kernel,
+            f64::from(radius) * f64::from(self.eff_scale),
+        );
         let seen = [
             corner[0]..corner[0].saturating_add_unsigned(width),
             corner[1].saturating_add_unsigned(top)..corner[1].saturating_add_unsigned(bottom),
@@ -81,7 +84,8 @@ impl CpuTinySkiaBackend<'_> {
             blurred.push(cells.blurred(lattice, false, self.rounding));
         }
 
-        let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
+        let noise = NoiseTile::of(self.look.dither)
+            .map_err(|error| DesignError::Render(error.to_string()))?;
         let (passes, rounding) = (self.passes, self.rounding);
         let pixels = layer.data_mut().as_chunks_mut::<4>().0;
         for (row, y) in (top..bottom).zip(&axes[1].steps) {

@@ -319,12 +319,13 @@ pub(super) fn divided(sums: &[f32; 4], weight: f32) -> Pixel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::BlurKernel;
 
     const PLUGIN: FigmaRounding = FigmaRounding::Plugin;
 
     /// A glass of radius 16 over 100..300 of a canvas of 0..400, read whole.
     fn axis(is_straight: bool, is_in_round_clip: bool) -> (Lattice, CanvasAxis) {
-        let lattice = Lattice::of_glass(16.0, is_straight, is_in_round_clip);
+        let lattice = Lattice::of_glass(BlurKernel::Tent, 16.0, is_straight, is_in_round_clip);
         let axis = CanvasAxis::new(lattice, 0, 100..300, [100.0, 300.0], 0..400);
         (lattice, axis)
     }

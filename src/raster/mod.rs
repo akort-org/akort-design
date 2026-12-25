@@ -27,7 +27,9 @@ mod surface;
 mod transforms;
 pub(crate) mod vector_outline;
 
-pub use crate::ir::{FigmaRounding, RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
+pub use crate::ir::{
+    BlurKernel, BlurLook, FigmaRounding, RenderBackend, ResolvedRenderBackend, gpu_fallback_diag,
+};
 pub use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(crate) use geometry::{
     build_node_path, build_rounded_rect_path, build_vector_path, path_to_svg_d,
@@ -75,6 +77,7 @@ pub struct RasterOptions {
     pub budget: RequestMemoryBudget,
     pub backend: RenderBackend,
     pub rounding: FigmaRounding,
+    pub look: BlurLook,
 }
 
 impl Default for RasterOptions {
@@ -86,6 +89,7 @@ impl Default for RasterOptions {
             budget: RequestMemoryBudget::default(),
             backend: RenderBackend::Cpu,
             rounding: FigmaRounding::DEFAULT,
+            look: BlurLook::DEFAULT,
         }
     }
 }
@@ -424,6 +428,7 @@ impl<'a> Rasterizer<'a> {
             target_size: [width, height],
             background,
             rounding: opts.rounding,
+            look: opts.look,
         };
         let mut gpu_diagnostics = Vec::new();
         let rendered = gpu::render_display_list_blocking(

@@ -15,6 +15,8 @@ mod effects_masks;
 #[cfg(feature = "gpu")]
 mod large_edges;
 #[cfg(feature = "gpu")]
+mod looks;
+#[cfg(feature = "gpu")]
 mod primitives;
 #[cfg(feature = "gpu")]
 mod scales;
@@ -52,7 +54,7 @@ mod harness {
 
     use akort_design::error::{DesignError, DesignResult};
     use akort_design::ir::{
-        AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, Effect, EffectKind,
+        AkDesignDocument, BlendMode, BlurLook, CapabilityDiagnostic, ColorRgba, Effect, EffectKind,
         FigmaRounding, NodeId, NodeKind, NodeRecord, Paint, PaintKind, ResolvedView, RgbaImage,
         Transform2D,
     };
@@ -116,6 +118,7 @@ mod harness {
         pub(crate) scale: f32,
         pub(crate) background: Option<ColorRgba>,
         pub(crate) rounding: FigmaRounding,
+        pub(crate) look: BlurLook,
     }
 
     impl Scene {
@@ -137,6 +140,7 @@ mod harness {
                 scale: 1.0,
                 background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
                 rounding: FigmaRounding::DEFAULT,
+                look: BlurLook::DEFAULT,
             };
             scene.with_nodes(nodes)
         }
@@ -158,6 +162,7 @@ mod harness {
                 background: self.background,
                 backend,
                 rounding: self.rounding,
+                look: self.look,
                 ..RasterOptions::default()
             };
             Rasterizer::new_with_cosmic_shaper(
@@ -371,6 +376,7 @@ mod harness {
             target_size: size,
             background: None,
             rounding: FigmaRounding::DEFAULT,
+            look: BlurLook::DEFAULT,
         };
         let (assets, budget) = (TestAssets::default(), RequestMemoryBudget::default());
         let mut diagnostics = Vec::new();

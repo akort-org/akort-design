@@ -6,8 +6,8 @@ use super::replay::tests::{MIB, NoAssets, Rig, clip, fill, list, list_of};
 use super::replay::{GpuReplayTarget, render_display_list_to_rgba_blocking};
 use crate::error::DesignError;
 use crate::ir::{
-    BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, FigmaRounding,
-    ImageScaleMode, MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
+    BlendMode, BlurKernel, BlurLook, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii,
+    FigmaRounding, ImageScaleMode, MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
@@ -212,7 +212,7 @@ mod pass {
             dl,
             0..dl.commands.len(),
             viewport,
-            eff_scale,
+            (eff_scale, BlurKernel::Tent),
             [200, 160],
             &budget,
         )
@@ -416,7 +416,14 @@ mod pass {
         let dl = scene(vec![plain(None), fill(PathId(0)), POP]);
         let budget = RequestMemoryBudget::new(MIB);
         let derive = |budget| {
-            LayerBounds::derive(&dl, 0..dl.commands.len(), IDENTITY, 1.0, [200, 160], budget)
+            LayerBounds::derive(
+                &dl,
+                0..dl.commands.len(),
+                IDENTITY,
+                (1.0, BlurKernel::Tent),
+                [200, 160],
+                budget,
+            )
         };
         let bounds = derive(&budget).unwrap();
         let held = budget.current_bytes();
@@ -564,6 +571,7 @@ fn many_small_isolated_layers_fit_the_work_cap_and_match_the_cpu() {
         target_size: SIZE,
         background: Some(background),
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let faded = (0.5, BlendMode::Normal, ColorRgba::new(1.0, 0.0, 1.0, 0.4));
     let multiplied = (1.0, BlendMode::Multiply, ColorRgba::new(0.6, 1.0, 0.0, 1.0));
@@ -777,6 +785,7 @@ fn derived_bounds_change_no_pixel_of_a_full_canvas_layer() {
                 target_size: SIZE,
                 background: None,
                 rounding: FigmaRounding::DEFAULT,
+                look: BlurLook::DEFAULT,
             };
             let actual = render(&mut rig, &derived, target);
             let expected = render(&mut rig, &full, target);
@@ -790,7 +799,7 @@ fn derived_bounds_change_no_pixel_of_a_full_canvas_layer() {
                 &derived,
                 0..derived.commands.len(),
                 viewport_ts,
-                PLAIN_SCALE,
+                (PLAIN_SCALE, BlurKernel::Tent),
                 SIZE,
                 &budget,
             )
@@ -829,6 +838,7 @@ fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
         target_size: SIZE,
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let wrappers: [Wrapper; 4] = [
         |blur, content| [vec![plain(blur)], content, vec![POP]].concat(),
@@ -925,6 +935,7 @@ fn off_canvas_and_empty_layers_are_skipped_without_a_trace() {
         target_size: [24, 16],
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let away = ts([1.0, 0.0, 500.0, 0.0, 1.0, 0.0]);
     let layers = list_of(vec![
@@ -972,6 +983,7 @@ fn an_off_canvas_layer_still_reports_its_missing_image() {
         target_size: [64, 64],
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let mut found = Vec::new();
     render_display_list_to_rgba_blocking(rig.resources(), &dl, target, &mut found).unwrap();

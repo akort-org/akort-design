@@ -3,9 +3,9 @@ use std::ops::Range;
 use tiny_skia::{Point, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::Transform2D;
+use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
-use crate::raster::effects::tent_reach_px;
+use crate::raster::effects::rect_shadow_px;
 use crate::raster::effects::{lattice_blur_px, layer_blur_px};
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::raster_shadow::lattice_reach_px;
@@ -25,10 +25,15 @@ pub(super) struct VisibleRows {
 
 impl VisibleRows {
     /// Blurs are the only commands that read other rows, so the kept rows grow by their total reach.
-    pub(super) fn for_band(dl: &DisplayList, kept: Range<u32>, eff_scale: f32) -> Self {
+    pub(super) fn for_band(
+        dl: &DisplayList,
+        kept: Range<u32>,
+        eff_scale: f32,
+        kernel: BlurKernel,
+    ) -> Self {
         let pad = |radius: f32| blur_pad_px(radius, eff_scale) + 1;
         let behind = |radius: f32| {
-            lattice_blur_px(radius, eff_scale).ceil() as i64 + 1 + pad(BACKDROP_FILL_RADIUS)
+            lattice_blur_px(kernel, radius, eff_scale).ceil() as i64 + 1 + pad(BACKDROP_FILL_RADIUS)
         };
         let reach: i64 = dl
             .commands
@@ -43,7 +48,7 @@ impl VisibleRows {
                     let blurs: i64 = bg_blurs.iter().map(|b| behind(b.radius)).sum();
                     blurs
                         + layer_blur_radius
-                            .map_or(0, |r| i64::from(layer_blur_px(r, eff_scale)) + 1)
+                            .map_or(0, |r| i64::from(layer_blur_px(kernel, r, eff_scale)) + 1)
                 }
                 PaintCmd::PushPassThroughLayer {
                     layer_blur_radius, ..
@@ -80,7 +85,12 @@ impl CpuTinySkiaBackend<'_> {
     pub(super) fn show_rows_of(&mut self, dl: &DisplayList, view: ReplayView, height: u32) {
         let top = view.roi_offset.1 as u32;
         let rows = top..top.saturating_add(height);
-        self.visible_rows = Some(VisibleRows::for_band(dl, rows, self.eff_scale));
+        self.visible_rows = Some(VisibleRows::for_band(
+            dl,
+            rows,
+            self.eff_scale,
+            self.look.kernel,
+        ));
     }
 
     pub(super) fn draws_no_visible_row(
@@ -154,13 +164,20 @@ impl CpuTinySkiaBackend<'_> {
                 };
                 let px = |v: f32| (f64::from(v) * f64::from(self.eff_scale)).abs().ceil();
                 let blur = blur_pad_px(*radius, self.eff_scale) as f64;
-                let blur = blur.max(lattice_reach_px(*source, *radius, *spread, self.eff_scale));
+                let blur = blur.max(lattice_reach_px(
+                    self.look.kernel,
+                    *source,
+                    *radius,
+                    *spread,
+                    self.eff_scale,
+                ));
                 let grow = blur + px(offset[1]) + px(*spread) + AA_MARGIN_PX;
                 let mut missed = path_missed(*path, transform, grow);
                 if let (PaintCmd::DropShadow { .. }, EffectSource::RoundRect { rect, .. }) =
                     (cmd, source)
                 {
-                    let grow = tent_reach_px(*radius, self.eff_scale) + px(offset[1]);
+                    let grow =
+                        rect_shadow_px(self.look.kernel, *radius, self.eff_scale) + px(offset[1]);
                     let ts = view.canvas_ts(*transform);
                     missed &= self.draws_no_visible_row(view, *rect, ts, grow);
                 }
@@ -178,7 +195,9 @@ impl CpuTinySkiaBackend<'_> {
                 bounds_hint: Some(bounds),
                 ..
             } if bg_blurs.is_empty() => {
-                let grow = layer_blur_radius.map_or(0, |r| layer_blur_px(r, self.eff_scale)) + 2;
+                let grow = layer_blur_radius
+                    .map_or(0, |r| layer_blur_px(self.look.kernel, r, self.eff_scale))
+                    + 2;
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {

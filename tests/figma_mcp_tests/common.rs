@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 
 use akort_design::error::{DesignError, DesignResult, ParseDiagnostic};
 use akort_design::ir::{
-    CodeConnectEntry, CodeConnectLabel, CompiledFigArtifact, McpContentBlock, McpMetadataContent,
-    McpScreenshotContent, McpStructuredContent, McpToolResult, PropertyValue, ThemeOverlay,
-    VerifyDesignParams, ViewportSpec,
+    BlurLook, CodeConnectEntry, CodeConnectLabel, CompiledFigArtifact, McpContentBlock,
+    McpMetadataContent, McpScreenshotContent, McpStructuredContent, McpToolResult, PropertyValue,
+    ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 use akort_design::limits::MAX_MCP_RESPONSE_BYTES;
 use akort_design::mcp::serve_stdio;
@@ -43,6 +43,7 @@ pub(crate) enum RecordedCall {
         max_edge: Option<u32>,
         overlay: Option<ThemeOverlay>,
         viewport: Option<ViewportSpec>,
+        look: BlurLook,
     },
     GetCodeConnectMap {
         file: String,
@@ -286,6 +287,7 @@ impl DesignService for MockDesignService {
         max_edge: Option<u32>,
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
+        look: BlurLook,
     ) -> DesignResult<McpToolResult> {
         self.calls
             .lock()
@@ -297,6 +299,7 @@ impl DesignService for MockDesignService {
                 max_edge,
                 overlay: overlay.cloned(),
                 viewport: viewport.cloned(),
+                look,
             });
         self.check_forced_error()?;
         let raw = synthetic_png_bytes(self.screenshot_raw_png_bytes.unwrap_or(64));
@@ -318,6 +321,8 @@ impl DesignService for MockDesignService {
                 height: 900,
                 scale_applied: scale.unwrap_or(1.0),
                 cache_hit: true,
+                blur_kernel: None,
+                dither: None,
                 diagnostics: Vec::new(),
             }),
         ))

@@ -35,7 +35,15 @@ fn bg_blur(radius: f32) -> Effect {
 /// A halo of this many pixels at 1280x800: one full 2x surface by default, 1x once the budget is too tight.
 fn assert_chained_halo_plans(doc: &AkDesignDocument, resolved: &ResolvedView, halo: usize) {
     let plan = |budget: RequestMemoryBudget| {
-        plan_banded_supersample(doc, resolved, None, &budget, 1280, 800, 1.0)
+        plan_banded_supersample(
+            doc,
+            resolved,
+            None,
+            &budget,
+            1280,
+            800,
+            (1.0, BlurKernel::Tent),
+        )
     };
     assert_eq!(
         plan(RequestMemoryBudget::default()),
@@ -64,7 +72,15 @@ fn wide_screen_with_large_halo_gets_twice_the_minimum_band_within_the_budget() {
     let resolved = ResolvedView::default();
     let plan = |budget_bytes: usize| {
         let budget = RequestMemoryBudget::new(budget_bytes);
-        plan_banded_supersample(&doc, &resolved, None, &budget, 1920, 1080, 1.0)
+        plan_banded_supersample(
+            &doc,
+            &resolved,
+            None,
+            &budget,
+            1920,
+            1080,
+            (1.0, BlurKernel::Tent),
+        )
     };
     let banded = |scratch_h: u32, band_h: u32| {
         SupersamplePlan::Active(Bands {
@@ -100,10 +116,18 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
     let budget = RequestMemoryBudget::default();
 
     assert_eq!(
-        compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&doc, &resolved, None, (1.0, BlurKernel::Tent)),
         144
     );
-    match plan_banded_supersample(&doc, &resolved, None, &budget, 1280, 800, 1.0) {
+    match plan_banded_supersample(
+        &doc,
+        &resolved,
+        None,
+        &budget,
+        1280,
+        800,
+        (1.0, BlurKernel::Tent),
+    ) {
         SupersamplePlan::Active(Bands {
             pad, multi_band, ..
         }) => {
@@ -119,12 +143,20 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
     doc.nodes.insert(parent.id.clone(), parent);
 
     assert_eq!(
-        compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&doc, &resolved, None, (1.0, BlurKernel::Tent)),
         288
     );
     assert_chained_halo_plans(&doc, &resolved, 288);
     assert!(matches!(
-        plan_banded_supersample(&doc, &resolved, None, &budget, 128, 128, 1.0),
+        plan_banded_supersample(
+            &doc,
+            &resolved,
+            None,
+            &budget,
+            128,
+            128,
+            (1.0, BlurKernel::Tent)
+        ),
         SupersamplePlan::Active(Bands {
             pad: 0,
             multi_band: false,
@@ -165,7 +197,7 @@ fn f183_halo_respects_resolved_instance_overrides_and_visibility() {
     );
     // DropShadow: blur = ceil(20*3) = 60, offset_y = 400, spread = 20 -> 480 / 2 = 240 output px.
     assert_eq!(
-        compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&doc, &resolved, None, (1.0, BlurKernel::Tent)),
         240
     );
 
@@ -175,7 +207,10 @@ fn f183_halo_respects_resolved_instance_overrides_and_visibility() {
         .get_mut(&OccurrenceId::new("inst/child"))
         .expect("instance exists")
         .effective_node = effective;
-    assert_eq!(compute_supersample_halo_pad(&doc, &resolved, None, 1.0), 0);
+    assert_eq!(
+        compute_supersample_halo_pad(&doc, &resolved, None, (1.0, BlurKernel::Tent)),
+        0
+    );
 }
 
 #[test]
@@ -186,7 +221,15 @@ fn f194_edge_limit_fallback_when_doubled_width_exceeds_max_render_edge() {
 
     let over_w = MAX_RENDER_EDGE / 2 + 1;
     assert_eq!(
-        plan_banded_supersample(&doc, &resolved, None, &budget, over_w, 128, 1.0),
+        plan_banded_supersample(
+            &doc,
+            &resolved,
+            None,
+            &budget,
+            over_w,
+            128,
+            (1.0, BlurKernel::Tent)
+        ),
         SupersamplePlan::EdgeLimitFallback {
             ss_w: over_w * 2,
             max_edge: MAX_RENDER_EDGE,
@@ -195,13 +238,30 @@ fn f194_edge_limit_fallback_when_doubled_width_exceeds_max_render_edge() {
 
     let exact_w = MAX_RENDER_EDGE / 2;
     assert!(matches!(
-        plan_banded_supersample(&doc, &resolved, None, &budget, exact_w, 128, 1.0),
+        plan_banded_supersample(
+            &doc,
+            &resolved,
+            None,
+            &budget,
+            exact_w,
+            128,
+            (1.0, BlurKernel::Tent)
+        ),
         SupersamplePlan::Active(Bands { .. })
     ));
 
     for scale in [2.5, 3.0, 4.0] {
-        let plan =
-            |width| plan_banded_supersample(&doc, &resolved, None, &budget, width, 128, scale);
+        let plan = |width| {
+            plan_banded_supersample(
+                &doc,
+                &resolved,
+                None,
+                &budget,
+                width,
+                128,
+                (scale, BlurKernel::Tent),
+            )
+        };
         assert!(matches!(plan(exact_w), SupersamplePlan::Active(_)));
         assert!(matches!(
             plan(over_w),
@@ -224,7 +284,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
 
     let resolved = ResolvedView::default();
     assert_eq!(
-        compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&doc, &resolved, None, (1.0, BlurKernel::Tent)),
         312
     );
     assert_chained_halo_plans(&doc, &resolved, 312);
@@ -239,7 +299,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     rev_doc.nodes.insert(bg.id.clone(), bg);
     rev_doc.nodes.insert(lb.id.clone(), lb);
     assert_eq!(
-        compute_supersample_halo_pad(&rev_doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&rev_doc, &resolved, None, (1.0, BlurKernel::Tent)),
         156
     );
     rev_doc
@@ -251,7 +311,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
         ..AutoLayout::default()
     });
     assert_eq!(
-        compute_supersample_halo_pad(&rev_doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&rev_doc, &resolved, None, (1.0, BlurKernel::Tent)),
         300
     );
 }
@@ -273,11 +333,19 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         sib_lb_doc.nodes.insert(n.id.clone(), n);
     }
     assert_eq!(
-        compute_supersample_halo_pad(&sib_lb_doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&sib_lb_doc, &resolved, None, (1.0, BlurKernel::Tent)),
         144
     );
     assert!(matches!(
-        plan_banded_supersample(&sib_lb_doc, &resolved, None, &budget, 1280, 800, 1.0),
+        plan_banded_supersample(
+            &sib_lb_doc,
+            &resolved,
+            None,
+            &budget,
+            1280,
+            800,
+            (1.0, BlurKernel::Tent)
+        ),
         SupersamplePlan::Active(Bands {
             pad: 144,
             multi_band: true,
@@ -298,7 +366,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         iso_doc.nodes.insert(n.id.clone(), n);
     }
     assert_eq!(
-        compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&iso_doc, &resolved, None, (1.0, BlurKernel::Tent)),
         300
     );
     iso_doc
@@ -307,7 +375,7 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         .expect("group exists")
         .blend_mode = BlendMode::Normal;
     assert_eq!(
-        compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
+        compute_supersample_halo_pad(&iso_doc, &resolved, None, (1.0, BlurKernel::Tent)),
         300
     );
 
@@ -323,7 +391,12 @@ fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
         .nodes
         .insert(NodeId::new("r2"), make_rect("r2", vec![bg_blur(128.0)]));
     assert_eq!(
-        compute_supersample_halo_pad(&root_doc, &resolved, Some(&multi_roots), 1.0),
+        compute_supersample_halo_pad(
+            &root_doc,
+            &resolved,
+            Some(&multi_roots),
+            (1.0, BlurKernel::Tent)
+        ),
         312
     );
 }

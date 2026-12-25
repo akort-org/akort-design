@@ -420,11 +420,14 @@ mod tests {
     use super::super::record_scene::record_children_with_masks;
     use super::*;
     use crate::ir::{
-        AkDesignDocument, BlendMode, DerivedTextData, DerivedTextGlyph, OccurrenceId,
-        PreservedFigData, PropertyValue, RawBlobRef, TextData, UnknownPaintRaw, WireGuid,
+        AkDesignDocument, BlendMode, BlurKernel, BlurLook, ColorRgba, DerivedTextData,
+        DerivedTextGlyph, Effect, EffectKind, FigmaRounding, OccurrenceId, PreservedFigData,
+        PropertyValue, RawBlobRef, TextData, UnknownPaintRaw, WireGuid,
     };
     use crate::kiwi::schema_table::try_default_fig_schema;
+    use crate::limits::RequestMemoryBudget;
     use crate::raster::display_list::DisplayList;
+    use crate::traits::AssetLookup;
 
     const BOX: [f32; 4] = [100.0, 50.0, 40.0, 20.0];
 
@@ -497,6 +500,44 @@ mod tests {
             _ => None,
         });
         fills.collect()
+    }
+
+    struct NoAssets;
+
+    impl AssetLookup for NoAssets {
+        fn get_asset(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_picture_of_a_cell_is_drawn_anew_for_another_look() {
+        let [mut frame, dot] = tile();
+        frame.fills = vec![solid(0.2)];
+        frame.effects = vec![Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::InnerShadow {
+                color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+                offset_x: 0.0,
+                offset_y: 0.0,
+                radius: 3.0,
+                spread: 0.0,
+            },
+        }];
+        let nodes = vec![filled(pattern(2, [])), frame, dot];
+        let list = record_root(nodes, &ResolvedView::default(), "root");
+        let budget = RequestMemoryBudget::default();
+        let drawn = |kernel, dither| {
+            let look = (FigmaRounding::Export, BlurLook { kernel, dither });
+            let picture = cell(&list).0.picture(4.0, look, &NoAssets, &budget);
+            picture.unwrap().image
+        };
+        let figma = drawn(BlurKernel::Tent, true);
+        let smooth = drawn(BlurKernel::Gaussian, true);
+        assert_ne!(figma, smooth);
+        assert_ne!(smooth, drawn(BlurKernel::Gaussian, false));
+        assert_eq!(figma, drawn(BlurKernel::Tent, true));
     }
 
     fn codes(list: &DisplayList) -> Vec<&str> {

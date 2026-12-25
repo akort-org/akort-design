@@ -362,7 +362,7 @@ impl Rig {
             winding: bind(&layouts.stencil_bg1_winding_bgl, &[winding.clone(), accum]),
             paint: bind(
                 &layouts.paint_bg0_bgl,
-                &[paint(), stops, self.ctx.noise.binding()],
+                &[paint(), stops, self.ctx.noise.binding(true)],
             ),
             paint_inputs: bind(
                 &layouts.paint_bg1_bgl,

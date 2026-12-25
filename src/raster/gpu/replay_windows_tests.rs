@@ -3,7 +3,7 @@ use tiny_skia::{PathBuilder, Rect};
 use super::super::slices::{Canvas, ForcedSlices, Frames};
 use super::tests::{MIB, Rig, clip, fill, list};
 use super::{GpuReplayTarget, render_display_list_to_rgba_blocking};
-use crate::ir::{BlendMode, ColorRgba, FigmaRounding, ImageScaleMode, Transform2D};
+use crate::ir::{BlendMode, BlurLook, ColorRgba, FigmaRounding, ImageScaleMode, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{
     DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, PathId, ResolvedPaint,
@@ -25,6 +25,7 @@ const TARGET: GpuReplayTarget = GpuReplayTarget {
     target_size: SIZE,
     background: None,
     rounding: FigmaRounding::DEFAULT,
+    look: BlurLook::DEFAULT,
 };
 
 fn rect(b: &mut DisplayListBuilder, [x, y, w, h]: [f32; 4]) -> PathId {

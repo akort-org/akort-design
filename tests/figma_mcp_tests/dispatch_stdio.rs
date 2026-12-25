@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use akort_design::ir::{ThemeOverlay, VerifyDesignParams, ViewportSpec};
+use akort_design::ir::{BlurKernel, BlurLook, ThemeOverlay, VerifyDesignParams, ViewportSpec};
 use akort_design::mcp::{
     JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
     MCP_PROTOCOL_VERSION, McpServer, STANDALONE_TOKEN_BUDGET, estimate_tokens,
@@ -95,7 +95,9 @@ fn stdio_lifecycle_and_all_six_tools_success() {
                     "scale": 1.5,
                     "maxEdge": 1024,
                     "mode": "Theme=light",
-                    "size": "1440x900"
+                    "size": "1440x900",
+                    "blurKernel": "gaussian",
+                    "dither": false
                 }
             }
         }),
@@ -298,6 +300,10 @@ fn stdio_lifecycle_and_all_six_tools_success() {
                 height: 900,
                 scale: 1.0,
             }),
+            look: BlurLook {
+                kernel: BlurKernel::Gaussian,
+                dither: false,
+            },
         }
     );
     assert_eq!(

@@ -1,7 +1,7 @@
 use akort_design::engine::render_pool::run_ordered;
 use akort_design::engine::{DesignEngine, RenderRequest, RenderResult};
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::ir::{ThemeOverlay, ViewportSpec};
+use akort_design::ir::{BlurKernel, BlurLook, ThemeOverlay, ViewportSpec};
 use akort_design::linker::sha256_hex;
 use tempfile::TempDir;
 
@@ -66,6 +66,35 @@ fn single(
     } else {
         engine.render(file, Some(node), req)
     })
+}
+
+#[test]
+fn one_engine_keeps_the_looks_apart() {
+    let (_dir, engine) = workspace();
+    let looks = [
+        BlurLook::DEFAULT,
+        BlurLook {
+            kernel: BlurKernel::Gaussian,
+            ..BlurLook::DEFAULT
+        },
+        BlurLook {
+            dither: false,
+            ..BlurLook::DEFAULT
+        },
+        BlurLook::DEFAULT,
+    ];
+    let pictures = looks.map(|look| {
+        let req = RenderRequest {
+            look,
+            ..RenderRequest::default()
+        };
+        single(&engine, "src.fig", "b.shadow", &req, false)
+            .output
+            .png_sha256
+    });
+    let [figma, smooth, plain, again] = &pictures;
+    assert_eq!(figma, again);
+    assert!(figma != smooth && figma != plain && smooth != plain);
 }
 
 #[test]

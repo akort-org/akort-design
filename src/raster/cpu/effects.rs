@@ -9,7 +9,9 @@ use crate::raster::cpu::replay::shape;
 use crate::raster::display_list::{
     DisplayList, EffectSource, PathData, PathFillRule, RoundedOutline,
 };
-use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64, tint_alpha_mask_into_pixmap};
+use crate::raster::effects::{
+    clamp_effect_sigma, cut_gaussian_diagnostic, scaled_effect_i64, tint_alpha_mask_into_pixmap,
+};
 use crate::raster::exact::{fade_seeded, over, store};
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::outline::{CanvasTransform, Outline};
@@ -333,6 +335,12 @@ impl CpuTinySkiaBackend<'_> {
         self.alloc_mask_evicting(r.width(), r.height())
     }
 
+    pub(super) fn report_cut_gaussian(&mut self, sigma: f32) {
+        if let Some(diagnostic) = cut_gaussian_diagnostic(self.look, sigma) {
+            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+        }
+    }
+
     fn spread_and_blur(&mut self, mask: &mut Mask, spread_px: i32, sigma: f32) -> DesignResult<()> {
         let (rw, rh) = (mask.width(), mask.height());
         if spread_px != 0 {
@@ -341,6 +349,7 @@ impl CpuTinySkiaBackend<'_> {
             })?;
         }
         if sigma > 0.05 {
+            self.report_cut_gaussian(sigma);
             self.run_with_eviction_retry(|budget| {
                 paint::gaussian_blur_alpha(mask.data_mut(), rw, rh, sigma, budget)
             })?;

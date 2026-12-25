@@ -193,6 +193,7 @@ impl DesignEngine {
             budget: effective_budget,
             backend: req.backend,
             rounding: req.rounding,
+            look: req.look,
         };
         let mut output = render_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts)?;
         let fonts = self.shaper.font_diagnostics().to_vec();

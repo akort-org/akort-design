@@ -3,7 +3,7 @@
 use tiny_skia::{Mask, Point};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{StrokeAlign, Transform2D};
+use crate::ir::{BlurKernel, StrokeAlign, Transform2D};
 use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, MemoryReservation};
 use crate::raster::coverage::Shape;
 use crate::raster::cpu::effects::ResolvedBgBlur;
@@ -12,7 +12,7 @@ use crate::raster::display_list::{
     BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
 };
 use crate::raster::effects::is_upright_glass;
-use crate::raster::effects::tent_reach_px;
+use crate::raster::effects::rect_shadow_px;
 use crate::raster::outline::Outline;
 use crate::raster::paint::dilate_or_erode_alpha;
 use crate::raster::raster_shadow::lattice_reach_px;
@@ -182,7 +182,11 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
 }
 
 /// Band culling knows the boxes of the nodes only, so its margin must span the longest shadow that no kernel limit cuts.
-pub(super) fn with_tent_reach(dl: &DisplayList, params: CpuReplayParams) -> CpuReplayParams {
+pub(super) fn with_tent_reach(
+    dl: &DisplayList,
+    params: CpuReplayParams,
+    kernel: BlurKernel,
+) -> CpuReplayParams {
     let px = |v: f32| (v * params.eff_scale).abs();
     let reach = dl.commands.iter().filter_map(|cmd| {
         let PaintCmd::DropShadow {
@@ -196,7 +200,7 @@ pub(super) fn with_tent_reach(dl: &DisplayList, params: CpuReplayParams) -> CpuR
             return None;
         };
         // The path stands in if a closed form is refused.
-        let lattice = lattice_reach_px(*source, *radius, *spread, params.eff_scale);
+        let lattice = lattice_reach_px(kernel, *source, *radius, *spread, params.eff_scale);
         let (blur, overhang) = if let EffectSource::RoundRect {
             path,
             rect: [_, top, _, bottom],
@@ -208,7 +212,7 @@ pub(super) fn with_tent_reach(dl: &DisplayList, params: CpuReplayParams) -> CpuR
             // The spread is scaled with the shape, which in a pattern has a scale of its own.
             let overhang = (own_top - top).max(bottom - own_bottom).max(0.0) * transform.m11;
             (
-                lattice.max(tent_reach_px(*radius, params.eff_scale)),
+                lattice.max(rect_shadow_px(kernel, *radius, params.eff_scale)),
                 overhang,
             )
         } else if lattice > 0.0 {

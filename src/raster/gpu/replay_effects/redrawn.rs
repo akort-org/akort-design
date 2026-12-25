@@ -72,8 +72,11 @@ impl Redrawn {
             seen[2] + margin,
             seen[3] + margin,
         ];
-        let (size, eff_scale) = (session.target_size, session.eff_scale);
-        let toucher = |list, area| Toucher::new(list, ts, eff_scale, size, area);
+        let (size, blur_scale) = (
+            session.target_size,
+            (session.eff_scale, session.look.kernel),
+        );
+        let toucher = |list, area| Toucher::new(list, ts, blur_scale, size, area);
         // Less than any px, so that what only touches the box is left out.
         let ink = spec.ink.map_or(seen, |ink| ink.map(f64::from));
         let box_of = [

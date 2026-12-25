@@ -9,8 +9,8 @@ use crate::engine::render_pool::{render_workers, run_ordered};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    DiffOptions, FigmaRounding, ParityManifest, ParityReport, ParityTarget, PixelDiffReport,
-    RenderBackend, RenderSettings, RgbaImage, normalize_f64,
+    BlurLook, DiffOptions, FigmaRounding, ParityManifest, ParityReport, ParityTarget,
+    PixelDiffReport, RenderBackend, RenderSettings, RgbaImage, normalize_f64,
 };
 use crate::limits::{
     DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_ENCODED_BYTES,
@@ -99,6 +99,8 @@ pub struct ParityRunOptions {
     #[serde(default)]
     pub rounding: FigmaRounding,
     #[serde(default)]
+    pub look: BlurLook,
+    #[serde(default)]
     pub fail_fast: bool,
     /// Reports a target that cannot be compared as failed instead of ending the run with its error.
     #[serde(default)]
@@ -165,6 +167,7 @@ impl<'a> ParityRunner<'a> {
         let settings = RenderSettings {
             backend: opts.backend,
             rounding: opts.rounding,
+            look: opts.look,
         };
         let mut sessions = SessionPool::new(renderer);
         let mut results = Vec::with_capacity(selected.len());
@@ -220,6 +223,7 @@ impl<'a> ParityRunner<'a> {
         Ok(ParitySuiteReport {
             engine: opts.engine,
             rounding: opts.rounding,
+            look: opts.look.changed(),
             manifest_path: manifest_path.map(str::to_owned),
             total_targets,
             passed_count,

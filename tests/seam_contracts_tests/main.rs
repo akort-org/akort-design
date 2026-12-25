@@ -9,12 +9,13 @@ use akort_design::error::{DesignError, DesignResult, ErrorCode};
 use akort_design::fixtures;
 use akort_design::fs::FileDigest;
 use akort_design::ir::{
-    AkDesignDocument, Align, AssetStore, AutoLayout, CodeConnectEntry, CompiledFigArtifact,
-    CompiledGeometry, DiffOptions, EditPlan, FilePrecondition, FontFaceData, LayoutBox, LayoutMode,
-    McpStructuredContent, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, ParityReport,
-    ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete, PlannedFileWrite,
-    PositionedGlyph, PreparedRenderData, PropertyValue, ResolvedView, RgbaImage, ShapedGlyphRun,
-    ShapedText, SourceId, TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
+    AkDesignDocument, Align, AssetStore, AutoLayout, BlurLook, CodeConnectEntry,
+    CompiledFigArtifact, CompiledGeometry, DiffOptions, EditPlan, FilePrecondition, FontFaceData,
+    LayoutBox, LayoutMode, McpStructuredContent, McpToolResult, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, ParityReport, ParityTarget, ParseMode, ParsedModule, PixelDiffReport,
+    PlannedFileDelete, PlannedFileWrite, PositionedGlyph, PreparedRenderData, PropertyValue,
+    ResolvedView, RgbaImage, ShapedGlyphRun, ShapedText, SourceId, TextData, TextMetrics,
+    ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 use akort_design::limits::{self, DesignLimits};
 use akort_design::traits::{
@@ -198,6 +199,7 @@ impl DesignService for MockWave {
         _max_edge: Option<u32>,
         _overlay: Option<&ThemeOverlay>,
         _viewport: Option<&ViewportSpec>,
+        _look: BlurLook,
     ) -> DesignResult<McpToolResult> {
         mock_ok()
     }
@@ -278,7 +280,15 @@ fn mock_wave1_and_wave2a_traits_compile() {
             .get_variable_defs("a.akdesign", None, None, None)
             .expect("vars"),
         service
-            .get_screenshot("a.akdesign", None, None, None, None, None)
+            .get_screenshot(
+                "a.akdesign",
+                None,
+                None,
+                None,
+                None,
+                None,
+                BlurLook::DEFAULT,
+            )
             .expect("screenshot"),
         service
             .verify_design(

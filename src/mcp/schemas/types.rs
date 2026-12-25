@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    ConditionalIf, ConditionalSchema, ConditionalThen, GroupedToolSchema, InputSchema,
+    BlurLook, ConditionalIf, ConditionalSchema, ConditionalThen, GroupedToolSchema, InputSchema,
     McpToolsListPayload, PropertySchema, ThemeOverlay, ToolSchema, VerifyDesignParams,
     ViewportSpec,
 };
@@ -86,6 +86,7 @@ pub struct GetScreenshotArgs {
     pub max_edge: Option<u32>,
     pub overlay: Option<ThemeOverlay>,
     pub viewport: Option<ViewportSpec>,
+    pub look: BlurLook,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

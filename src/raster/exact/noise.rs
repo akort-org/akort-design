@@ -57,6 +57,18 @@ impl NoiseTile {
         TILE.as_ref().map_err(|error| *error)
     }
 
+    /// The tile, or if it is not to dither, one that changes nothing: `n = 1/2` everywhere.
+    pub fn of(dithers: bool) -> Result<&'static Self, NoiseError> {
+        static FLAT: LazyLock<NoiseTile> = LazyLock::new(|| {
+            let texels = NOISE_TILE_SIZE * NOISE_TILE_SIZE;
+            NoiseTile {
+                offsets: vec![0.0; texels],
+                units: vec![NOISE_ONE / 2; texels],
+            }
+        });
+        if dithers { Self::get() } else { Ok(&FLAT) }
+    }
+
     /// `e = (2n - 1) * 257 / 65536` in row order, for a texture upload.
     pub fn offsets(&self) -> &[f32] {
         &self.offsets

@@ -4,7 +4,9 @@ use std::str::FromStr;
 
 use akort_design::engine::DesignEngineConfig;
 use akort_design::error::{DesignError, DesignResult, ErrorCode};
-use akort_design::ir::{FigmaRounding, RenderBackend, ThemeOverlay, ViewportSpec};
+use akort_design::ir::{
+    BlurKernel, BlurLook, FigmaRounding, RenderBackend, ThemeOverlay, ViewportSpec,
+};
 use akort_design::limits::DesignLimits;
 use akort_design::parity::parse_size_spec;
 use akort_design::variables::parse_token_override_value;
@@ -186,6 +188,26 @@ impl ParsedCmd {
             .transpose()
     }
 
+    /// The look that `--blur-kernel` and `--dither` ask for; `None` without either.
+    pub fn opt_look(&self) -> DesignResult<Option<BlurLook>> {
+        let kernel = self.opt("--blur-kernel");
+        let kernel = kernel.map(str::parse::<BlurKernel>).transpose()?;
+        let dither = match self.opt("--dither").map(str::trim) {
+            None => None,
+            Some(value) if value.eq_ignore_ascii_case("on") => Some(true),
+            Some(value) if value.eq_ignore_ascii_case("off") => Some(false),
+            Some(value) => {
+                return Err(invalid_param(format!(
+                    "invalid dither `{value}`: expected `on` or `off`"
+                )));
+            }
+        };
+        Ok((kernel.is_some() || dither.is_some()).then(|| BlurLook {
+            kernel: kernel.unwrap_or_default(),
+            dither: dither.unwrap_or(BlurLook::DEFAULT.dither),
+        }))
+    }
+
     pub fn opt_rounding(&self) -> DesignResult<Option<FigmaRounding>> {
         self.opt("--rounding")
             .map(str::parse::<FigmaRounding>)
@@ -257,7 +279,7 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding -o=--out --out",
+        "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither -o=--out --out",
         "--direct",
     ),
     (
@@ -267,7 +289,7 @@ const SPECS: &[SpecRow] = &[
         2,
         2,
         "<base> <head>",
-        "--node --threshold --ignore-aa -f=--format --format --backend",
+        "--node --threshold --ignore-aa -f=--format --format --backend --blur-kernel --dither",
         "--visual --no-ignore-aa",
     ),
     (
@@ -288,7 +310,7 @@ const SPECS: &[SpecRow] = &[
         0,
         1,
         "[manifest]",
-        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend --rounding",
+        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend --rounding --blur-kernel --dither",
         "--fail-fast --keep-going --no-ignore-aa",
     ),
     ("vcs textconv", "", false, 1, 1, "<path>", "", ""),
@@ -631,7 +653,7 @@ pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
 pub fn usage_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("render") => {
-            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--direct] [-o|--out PATH]\n\
+            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--direct] [-o|--out PATH]\n\
        akort-design render <file> --node ID --node ID... [-o|--out DIR] [options]\n\
 Repeat --node to render many nodes as PNG while loading the file and the GPU once. Each PNG is\n\
 written to DIR/<ID>.png, with `_` for characters other than letters, digits, `.`, `-` and `_`.\n\
@@ -639,10 +661,10 @@ A node that fails does not stop the others; the exit code is 1 when any node fai
 With --json, `nodes` lists one `result` or `error` per node, in the order given.\n"
         }
         Some("diff") => {
-            "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
+            "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
         }
         Some("parity") => {
-            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast] [--keep-going]\n"
+            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast] [--keep-going]\n"
         }
         Some(t) if t.starts_with("vcs") => {
             "Usage: akort-design vcs <textconv|merge|recover|install-git-drivers> [options]\n"
@@ -655,7 +677,9 @@ Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n
 about 1 GB of memory to import and up to 2.5 GB to build: MAX_PEAK_REQUEST_BYTES does not count the nodes.\n\
 Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust).\n\
 render PNG and parity --engine rust accept --rounding <export|plugin>: whose rounding to reproduce,\n\
-Figma's Export button (default) or a plugin's exportAsync.\n"
+Figma's Export button (default) or a plugin's exportAsync.\n\
+All three accept --blur-kernel <tent|gaussian> and --dither <on|off>, Figma's look being tent and on:\n\
+gaussian, a smooth blur whose sigma is half the radius, and dither off do not match Figma's pixels.\n"
         }
     }
 }

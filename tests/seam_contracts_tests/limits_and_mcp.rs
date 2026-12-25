@@ -470,6 +470,8 @@ fn mcp_screenshot_diagnostics_typed_and_empty_object_strict() {
         height: 720,
         scale_applied: 2.0,
         cache_hit: true,
+        blur_kernel: None,
+        dither: None,
         diagnostics: vec![CapabilityDiagnostic {
             code: "UNSUPPORTED_BLEND".into(),
             node_id: Some("n1".into()),

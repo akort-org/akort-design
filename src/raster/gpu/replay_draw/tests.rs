@@ -11,7 +11,8 @@ use tiny_skia::{PathBuilder, Pixmap};
 use super::coverage::{stroke_area, stroke_radii};
 use super::*;
 use crate::ir::{
-    BooleanOp, ColorRgba, FigmaRounding, ImageFilters, ImageScaleMode, StrokeCap, StrokeJoin,
+    BlurLook, BooleanOp, ColorRgba, FigmaRounding, ImageFilters, ImageScaleMode, StrokeCap,
+    StrokeJoin,
 };
 use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
@@ -159,6 +160,7 @@ pub(super) fn assert_parity(
         target_size: FRAME,
         background: Some(BACKDROP),
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     let mut found = Vec::new();
     let (pixels, _res) =

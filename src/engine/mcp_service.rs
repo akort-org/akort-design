@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::codegen::{get_code_connect_map, get_design_context_mcp};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CodeConnectEntry, CompiledFigArtifact, DiffOptions, FigmaRounding, McpDiffBounds,
+    BlurLook, CodeConnectEntry, CompiledFigArtifact, DiffOptions, FigmaRounding, McpDiffBounds,
     McpLintReport, McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis,
     McpScreenshotContent, McpStructuredContent, McpToolResult, McpVerifyDiffDesignContent,
     McpVerifyDiffPixelsContent, McpVerifyLintContent, McpVerifyLintMatrixContent,
@@ -587,6 +587,7 @@ impl DesignService for DesignEngine {
         max_edge: Option<u32>,
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
+        look: BlurLook,
     ) -> DesignResult<McpToolResult> {
         let req = RenderRequest {
             overlay: overlay.cloned(),
@@ -596,6 +597,7 @@ impl DesignService for DesignEngine {
             background: None,
             backend: RenderBackend::Cpu,
             rounding: FigmaRounding::DEFAULT,
+            look,
         };
         let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
             let peek = self.peek_manifest_under_fence()?;
@@ -644,6 +646,8 @@ impl DesignService for DesignEngine {
             height: rendered.output.image.height,
             scale_applied: rendered.output.scale_applied,
             cache_hit: rendered.artifact.cache_hit,
+            blur_kernel: look.changed().map(|look| look.kernel),
+            dither: look.changed().map(|look| look.dither),
             diagnostics: summarize_diagnostics(&rendered.output.diagnostics),
         });
         Ok(

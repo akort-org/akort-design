@@ -352,6 +352,7 @@ impl BoxedPass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::BlurKernel;
     use crate::raster::exact::lattice::Wanted;
 
     const MODES: [FigmaRounding; 2] = [FigmaRounding::Export, FigmaRounding::Plugin];
@@ -404,7 +405,7 @@ mod tests {
     #[test]
     fn a_picture_covers_the_cells_below_as_far_as_it_is_opaque() {
         for mode in MODES {
-            let lattice = Lattice::of_glass(16.0, true, false);
+            let lattice = Lattice::of_glass(BlurKernel::Tent, 16.0, true, false);
             let (axes, below) = drawn(lattice, mode, |_, _| [10, 200, 30, 255]);
             for (above, want) in [
                 ([0; 4], [10, 200, 30, 255]),
@@ -442,7 +443,11 @@ mod tests {
     /// The picture of a glass over 101..187 on both axes, whose box holds `inside`, blurred with what lies `beyond`.
     fn blurred_box(inside: Pixel, beyond: Pixel) -> ([PictureAxis; 2], PictureCells) {
         const EDGES: [f64; 2] = [101.0, 187.0];
-        let (lattice, mode, pass) = (Lattice::of_glass(8.0, true, false), MODES[0], 2);
+        let (lattice, mode, pass) = (
+            Lattice::of_glass(BlurKernel::Tent, 8.0, true, false),
+            MODES[0],
+            2,
+        );
         let axes = [0, 1].map(|axis| PictureAxis::new(lattice, axis, 101..187));
         let part = [&axes[0].parts[0], &axes[1].parts[0]];
         let kept = [0, 1].map(|axis: usize| axes[axis].cells_between(part[axis], pass, EDGES));

@@ -15,7 +15,7 @@ use super::exact::noise::NoiseTile;
 use super::exact::{FigmaRounding, SampleBox};
 use super::transforms::transform2d_to_affine;
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BooleanOp, ColorRgba, Transform2D};
+use crate::ir::{BlurKernel, BlurLook, BooleanOp, ColorRgba, Transform2D};
 use crate::limits::MAX_AST_DEPTH;
 
 /// At scale 1 the lattice of this blur interpolates exactly between two parts of a cell, and no rule for these ties is known.
@@ -24,8 +24,16 @@ const TIED_RADIUS: f32 = 3.0;
 const TOLERANCE: f64 = 0.002;
 
 /// Is a shadow with this blur and spread drawn from the lattice, unless it has a closed form?
-pub(super) fn has_lattice(source: EffectSource, radius: f32, spread: f32) -> bool {
-    radius.is_finite() && radius > 0.0 && source.kernel_spread(spread) == 0.0
+pub(super) fn has_lattice(
+    kernel: BlurKernel,
+    source: EffectSource,
+    radius: f32,
+    spread: f32,
+) -> bool {
+    // The rect of a closed form holds the spread, and the Gaussian has no such form.
+    let is_rect =
+        kernel == BlurKernel::Gaussian && matches!(source, EffectSource::RoundRect { .. });
+    radius.is_finite() && radius > 0.0 && (is_rect || source.kernel_spread(spread) == 0.0)
 }
 
 /// Whether the lattice is known to equal Figma's for this blur; shadows where it is not are reported.
@@ -33,17 +41,18 @@ pub(super) fn is_exact_radius(radius: f32) -> bool {
     radius != TIED_RADIUS
 }
 
-/// How far such a shadow reaches beyond its caster, in canvas texels; 0 for one that keeps the Gaussian.
+/// How far such a shadow reaches beyond its caster, in canvas texels; 0 for one that is blurred as a mask.
 pub(super) fn lattice_reach_px(
+    kernel: BlurKernel,
     source: EffectSource,
     radius: f32,
     spread: f32,
     eff_scale: f32,
 ) -> f64 {
-    if !has_lattice(source, radius, spread) {
+    if !has_lattice(kernel, source, radius, spread) {
         return 0.0;
     }
-    lattice_blur_px(radius, eff_scale)
+    lattice_blur_px(kernel, radius, eff_scale)
 }
 
 /// A shadow of the display list.
@@ -73,14 +82,14 @@ pub(super) struct RasterShadow {
     pub(super) color: [f32; 4],
 }
 
-/// `None` for a shadow that keeps the Gaussian.
+/// `None` for a shadow that is blurred as a mask.
 pub(super) fn raster_shadow(
     dl: &DisplayList,
     caster: Caster,
     scale: CanvasScale,
-    rounding: FigmaRounding,
+    (rounding, look): (FigmaRounding, BlurLook),
 ) -> DesignResult<Option<RasterShadow>> {
-    if !has_lattice(caster.source, caster.radius, caster.spread) {
+    if !has_lattice(look.kernel, caster.source, caster.radius, caster.spread) {
         return Ok(None);
     }
     let [shift_x, shift_y] = scale.shift;
@@ -96,11 +105,20 @@ pub(super) fn raster_shadow(
     ]);
     let to_canvas = Affine::translate((offset_x, offset_y)) * at_rest;
     let mut outlines = Outlines::new(dl, to_canvas);
-    let silhouette = outlines.source(caster.source, true)?;
+    let silhouette = match caster.source {
+        EffectSource::RoundRect {
+            rect,
+            radius,
+            transform,
+            ..
+        } if look.is_gaussian() => outlines.closed_form(rect, radius, transform)?,
+        source => outlines.source(source, true)?,
+    };
     let ColorRgba { r, g, b, a } = caster.color;
     let [r, g, b, a] = [r, g, b, a].map(|v| v.clamp(0.0, 1.0));
     let color = [r * a, g * a, b * a, a];
     let radius = f64::from(caster.radius) * f64::from(scale.eff_scale);
+    let blur = (look.kernel, radius);
     let silhouette = silhouette.unwrap_or_else(|| Silhouette::outline(&[], false));
     let [x0, y0, x1, y1] = outlines.bounds;
     let grown = |[x0, y0, x1, y1]: [f64; 4], by: f64| {
@@ -112,11 +130,11 @@ pub(super) fn raster_shadow(
     };
     // The light in the hole of an inner shadow is blurred alone, and the ink shows where it is missing.
     let lattice = if caster.is_inner {
-        LatticeShadow::new(silhouette, [0.0, 0.0, 0.0, 1.0], radius, rounding)
+        LatticeShadow::new(silhouette, [0.0, 0.0, 0.0, 1.0], blur, rounding)
     } else if caster.is_layered {
-        LatticeShadow::of_picture(silhouette, color, radius, rounding)
+        LatticeShadow::of_picture(silhouette, color, blur, rounding)
     } else {
-        LatticeShadow::new(silhouette, color, radius, rounding)
+        LatticeShadow::new(silhouette, color, blur, rounding)
     };
     if caster.is_inner {
         let mut own = Outlines::new(dl, at_rest);
@@ -129,12 +147,12 @@ pub(super) fn raster_shadow(
             color,
         }));
     }
-    let lattice = match fading_gradient(dl, caster.source, to_canvas)? {
+    let lattice = match fading_gradient(dl, caster.source, to_canvas, look.dither)? {
         Some(fade) => lattice.faded_by(fade),
         None => lattice,
     };
     // The cells reach a little further, but Figma draws no more than this box (material3 58966:3975 and 3972).
-    let reach = grown([x0, y0, x1, y1], radius);
+    let reach = grown([x0, y0, x1, y1], f64::from(look.kernel.reach(1.0)) * radius);
     Ok(Some(RasterShadow {
         lattice,
         reach,
@@ -148,6 +166,7 @@ fn fading_gradient(
     dl: &DisplayList,
     source: EffectSource,
     to_canvas: Affine,
+    dithers: bool,
 ) -> DesignResult<Option<FadingGradient>> {
     let EffectSource::Path {
         path, transform, ..
@@ -191,7 +210,7 @@ fn fading_gradient(
         node_size: fill.node_size,
         paint: transform2d_to_affine(paint),
         opacity: fill.opacity,
-        noise: NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?,
+        noise: NoiseTile::of(dithers).map_err(|error| DesignError::Render(error.to_string()))?,
     }))
 }
 
@@ -252,6 +271,31 @@ impl<'d> Outlines<'d> {
             return self.ellipse(path, transform);
         }
         self.outline(path, fill_rule, transform)
+    }
+
+    /// What casts a shadow that has a closed form with the tent: a rect with four equal corners.
+    fn closed_form(
+        &mut self,
+        rect: [f32; 4],
+        radius: f32,
+        transform: Transform2D,
+    ) -> DesignResult<Option<Silhouette>> {
+        let [x0, y0, x1, y1] = rect;
+        if !(x0 < x1 && y0 < y1) {
+            return Ok(None);
+        }
+        let to_canvas = self.to_canvas * transform2d_to_affine(transform);
+        let rounded = RoundedOutline {
+            rect,
+            radii: [radius; 4],
+            radii_down: [radius; 4],
+            has_cubic_corners: false,
+            is_stroked: false,
+        };
+        if let Some(found) = self.rounded_box(rect, Some(&rounded), to_canvas, true)? {
+            return Ok(Some(found));
+        }
+        self.silhouette(round_elements(&rounded, to_canvas), PathFillRule::NonZero)
     }
 
     fn path(&self, path: PathId) -> DesignResult<&'d PathData> {

@@ -113,7 +113,11 @@ pub(super) fn composite_image(
     let params = bind_group(
         session,
         &layouts.paint_bg0_bgl,
-        &[record, stops, session.ctx.noise.binding()],
+        &[
+            record,
+            stops,
+            session.ctx.noise.binding(session.look.dither),
+        ],
     );
     let offset = paint.dynamic_offset()?;
     let image = view_of(image);

@@ -5,7 +5,7 @@ use super::super::replay::tests::{MIB, clip, fill, list};
 use super::super::{GpuWorkTracker, WASM_VRAM_BUDGET_BYTES};
 use super::canvas::overlap;
 use super::*;
-use crate::ir::{BlendMode, ColorRgba, FigmaRounding, MaskKind, Transform2D};
+use crate::ir::{BlendMode, BlurKernel, BlurLook, ColorRgba, FigmaRounding, MaskKind, Transform2D};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
     ResolvedPaint,
@@ -37,7 +37,7 @@ const FILL: u32 = 3 * 8;
 
 /// Texels that a glass whose radius is `sigma` at scale 1, and so twice that on the canvas, reads around those it shows.
 fn glass_reach(sigma: f32) -> u32 {
-    lattice_blur_px(sigma, 2.0).ceil() as u32 + FILL + EDGE
+    lattice_blur_px(BlurKernel::Tent, sigma, 2.0).ceil() as u32 + FILL + EDGE
 }
 
 fn canvas(output: [u32; 2]) -> Canvas {
@@ -47,6 +47,7 @@ fn canvas(output: [u32; 2]) -> Canvas {
         target_size: output,
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     Canvas::of(&target, 2)
 }

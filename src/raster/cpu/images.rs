@@ -449,6 +449,7 @@ impl CpuTinySkiaBackend<'_> {
             rows: geom.rows,
             gradient: table.as_deref(),
             rounding: self.rounding,
+            dither: self.look.dither,
         };
         if let Some(color) = paint::solid_bytes(paint, opacity.min(1.0)) {
             return fill_target.fill_solid(blend_mode, color);
@@ -583,6 +584,7 @@ impl CpuTinySkiaBackend<'_> {
             rows: None,
             gradient: None,
             rounding: self.rounding,
+            dither: self.look.dither,
         };
         paint::paint_fill(
             &mut fill_target,

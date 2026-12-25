@@ -402,7 +402,16 @@ fn f160_mcp_screenshot_cold_vs_warm_cache_contract() {
     wf(d.path(), "c.akdesign", src);
     let eng = DesignEngine::new(d.path()).unwrap();
     let shot = || {
-        let r = DesignService::get_screenshot(&eng, "c.akdesign", None, None, None, None, None);
+        let r = DesignService::get_screenshot(
+            &eng,
+            "c.akdesign",
+            None,
+            None,
+            None,
+            None,
+            None,
+            BlurLook::DEFAULT,
+        );
         match r.unwrap().structured_content() {
             McpStructuredContent::Screenshot(content) => content.clone(),
             other => panic!("expected Screenshot structured content, got {other:?}"),

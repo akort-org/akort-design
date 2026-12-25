@@ -334,6 +334,7 @@ impl ParitySession for RenderSession<'_> {
             scale: target.scale,
             backend: settings.backend,
             rounding: settings.rounding,
+            look: settings.look,
             ..self.req.clone()
         };
         let budget = self.new_budget();

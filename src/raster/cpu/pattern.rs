@@ -21,7 +21,12 @@ impl CpuTinySkiaBackend<'_> {
         (cell, start): (&PatternCell, [f64; 2]),
         (blend_mode, opacity): (BlendMode, f32),
     ) -> DesignResult<()> {
-        let picture = cell.picture(self.eff_scale, self.rounding, self.assets, &self.budget)?;
+        let picture = cell.picture(
+            self.eff_scale,
+            (self.rounding, self.look),
+            self.assets,
+            &self.budget,
+        )?;
         for diagnostic in picture.diagnostics {
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
@@ -42,6 +47,7 @@ impl CpuTinySkiaBackend<'_> {
             rows: geom.rows,
             gradient: None,
             rounding: self.rounding,
+            dither: self.look.dither,
         };
         let space = space.seen_from(geom.place.origin());
         fill_with_cells(&mut target, &picture.image, &space, opacity, blend_mode)

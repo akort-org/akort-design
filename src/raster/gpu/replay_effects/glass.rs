@@ -177,8 +177,13 @@ pub fn apply_background_blur(
     let origin = session.current_frame()?.origin;
     let radius = f64::from(spec.radius) * f64::from(session.eff_scale);
     let is_straight = spec.is_rect && !in_layer;
-    let lattice = Lattice::of_glass(radius, is_straight, spec.is_in_round_clip);
-    let ground = Lattice::of_glass(radius, is_straight, false);
+    let lattice = Lattice::of_glass(
+        session.look.kernel,
+        radius,
+        is_straight,
+        spec.is_in_round_clip,
+    );
+    let ground = Lattice::of_glass(session.look.kernel, radius, is_straight, false);
     let lattices = [ground, lattice];
     if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, lattices, below, (glass, whole))?
     {
@@ -581,7 +586,7 @@ fn bind_show(
         steps.binding(),
         View(&cells),
         View(backdrop),
-        session.ctx.noise.binding(),
+        session.ctx.noise.binding(session.look.dither),
     ];
     bind_group(session, &session.pipes.glass.show_layout, &inputs)
 }

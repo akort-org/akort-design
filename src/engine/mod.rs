@@ -43,7 +43,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
 use crate::fs_section::design_from_io;
 use crate::ir::{
-    AkDesignDocument, AssetSourceHandle, AssetStore, CapabilityDiagnostic, ColorRgba,
+    AkDesignDocument, AssetSourceHandle, AssetStore, BlurLook, CapabilityDiagnostic, ColorRgba,
     CompiledFigArtifact, DiffOptions, DiffReport, FigmaRounding, ParseMode, PixelDiffReport,
     RenderBackend, ResolvedRenderBackend, ResolvedView, RgbaImage, ThemeOverlay, ViewportSpec,
 };
@@ -110,6 +110,8 @@ pub struct RenderRequest {
     pub backend: RenderBackend,
     #[serde(default)]
     pub rounding: FigmaRounding,
+    #[serde(default)]
+    pub look: BlurLook,
 }
 
 impl Default for RenderRequest {
@@ -122,6 +124,7 @@ impl Default for RenderRequest {
             background: None,
             backend: RenderBackend::Cpu,
             rounding: FigmaRounding::DEFAULT,
+            look: BlurLook::DEFAULT,
         }
     }
 }

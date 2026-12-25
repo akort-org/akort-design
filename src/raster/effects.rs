@@ -1,6 +1,6 @@
 use tiny_skia::{Mask, Pixmap, Transform};
 
-use crate::ir::{CapabilityDiagnostic, ColorRgba, Transform2D};
+use crate::ir::{BlurKernel, BlurLook, CapabilityDiagnostic, ColorRgba, Transform2D};
 
 use super::display_list::DisplayList;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
@@ -57,18 +57,38 @@ pub(super) fn tent_reach_px(radius: f32, eff_scale: f32) -> f64 {
 }
 
 /// How far a blur from `exact::lattice` reads or reaches, in canvas texels.
-pub(super) fn lattice_blur_px(radius: f32, eff_scale: f32) -> f64 {
-    // Two cells more, which are a 32nd of the radius or up to about three texels wide.
-    tent_reach_px(radius, eff_scale) * (1.0 + 3.0 / 32.0) + 8.0
+pub(super) fn lattice_blur_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
+    // Two cells more, which are a 32nd of the reach or up to about three texels wide.
+    tent_reach_px(kernel.reach(radius), eff_scale) * (1.0 + 3.0 / 32.0) + 8.0
+}
+
+/// How far the shadow of a `RoundRect` reaches beyond its rect, in canvas texels.
+pub(super) fn rect_shadow_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
+    match kernel {
+        BlurKernel::Tent => tent_reach_px(radius, eff_scale),
+        BlurKernel::Gaussian => lattice_blur_px(kernel, radius, eff_scale),
+    }
+}
+
+/// Names a Gaussian over finished pixels that ends before its three sigmas; those of `exact::lattice` never do.
+pub(super) fn cut_gaussian_diagnostic(look: BlurLook, sigma: f32) -> Option<CapabilityDiagnostic> {
+    let is_cut = f64::from(sigma) * 3.0 > f64::from(MAX_KERNEL_RADIUS);
+    (is_cut && look.is_gaussian()).then(|| CapabilityDiagnostic {
+        code: "GaussianBlurCut".to_owned(),
+        node_id: None,
+        message: format!(
+            "a Gaussian of sigma {sigma} px ends after {MAX_KERNEL_RADIUS} px instead of three sigmas"
+        ),
+    })
 }
 
 /// How far a layer blur reaches in whole canvas texels, or 0 for one that changes nothing.
-pub(super) fn layer_blur_px(radius: f32, eff_scale: f32) -> u32 {
+pub(super) fn layer_blur_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> u32 {
     const LEAST_SIGMA: f32 = 0.05;
     if clamp_effect_sigma(radius, eff_scale) <= LEAST_SIGMA {
         return 0;
     }
-    lattice_blur_px(radius, eff_scale)
+    lattice_blur_px(kernel, radius, eff_scale)
         .ceil()
         .min(f64::from(1 << 24)) as u32
 }

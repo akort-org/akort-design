@@ -99,6 +99,11 @@ fn closed_form(
         .ok()
 }
 
+/// Whether the kernel of the blur has one; hard shadows are the same with every kernel.
+fn has_closed_form(session: &GpuReplaySession<'_>, shadow: &Shadow) -> bool {
+    !session.look.is_gaussian() || shadow.radius <= 0.0
+}
+
 /// Adds what [`draw_tent_shadow`] says of a shadow that no window shows.
 pub(super) fn report_tent_shadow(
     session: &mut GpuReplaySession<'_>,
@@ -106,7 +111,7 @@ pub(super) fn report_tent_shadow(
     kind: TentKind,
     offset: [f64; 2],
 ) {
-    if shadow.color.a > 0.0 {
+    if shadow.color.a > 0.0 && has_closed_form(session, shadow) {
         closed_form(session, shadow, kind, offset);
     }
 }
@@ -120,6 +125,9 @@ pub(super) fn draw_tent_shadow(
     offset: [f64; 2],
     behind_node: bool,
 ) -> DesignResult<bool> {
+    if !has_closed_form(session, shadow) {
+        return Ok(false);
+    }
     let EffectSource::RoundRect {
         path,
         fill_rule,
@@ -201,7 +209,7 @@ fn draw(
         uniform.binding(),
         lines.binding(),
         wgpu::BindingResource::TextureView(&backdrop),
-        session.ctx.noise.binding(),
+        session.ctx.noise.binding(session.look.dither),
     ];
     let inputs = bind_group(session, &pipes.layout, &inputs);
     let pass = session.frame_pass(visible)?;

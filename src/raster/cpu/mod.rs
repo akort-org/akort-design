@@ -22,7 +22,9 @@ use std::sync::Arc;
 use tiny_skia::{Mask, Pixmap, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{CapabilityDiagnostic, FigmaRounding, Transform2D, extend_diagnostics_dedup};
+use crate::ir::{
+    BlurLook, CapabilityDiagnostic, FigmaRounding, Transform2D, extend_diagnostics_dedup,
+};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::coverage::Passes;
 use crate::raster::display_list::{
@@ -129,6 +131,7 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     eff_scale: f32,
     passes: Passes,
     pub(super) rounding: FigmaRounding,
+    pub(super) look: BlurLook,
     pub(super) sampling: ImageSampling,
     gradient_tables: HashMap<[u8; 32], (Arc<GradientTable>, MemoryReservation)>,
     visible_rows: Option<VisibleRows>,
@@ -150,6 +153,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             eff_scale: 1.0,
             passes: Passes::Mean,
             rounding: FigmaRounding::DEFAULT,
+            look: BlurLook::DEFAULT,
             sampling: ImageSampling::Nearest,
             gradient_tables: HashMap::new(),
             visible_rows: None,
@@ -193,6 +197,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             display_list,
             kept_rows,
             params.eff_scale,
+            self.look.kernel,
         ));
         self.replay_pass(display_list, target, params, diagnostics)
     }

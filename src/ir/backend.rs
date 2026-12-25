@@ -138,11 +138,94 @@ impl FromStr for FigmaRounding {
     }
 }
 
+/// The kernel that shadows, layer blurs and background blurs weigh with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlurKernel {
+    /// Figma's, in cells of its own.
+    #[default]
+    Tent,
+    /// A smooth look that does not match Figma's pixels; its sigma is half the radius, and it ends at three times that.
+    Gaussian,
+}
+
+impl BlurKernel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tent => "tent",
+            Self::Gaussian => "gaussian",
+        }
+    }
+
+    /// How far a blur of this radius spreads a point, in the unit of the radius.
+    pub fn reach(self, radius: f32) -> f32 {
+        match self {
+            Self::Tent => radius,
+            Self::Gaussian => 1.5 * radius,
+        }
+    }
+}
+
+impl fmt::Display for BlurKernel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BlurKernel {
+    type Err = DesignError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let other = s.trim();
+        if other.eq_ignore_ascii_case("tent") {
+            Ok(Self::Tent)
+        } else if other.eq_ignore_ascii_case("gaussian") {
+            Ok(Self::Gaussian)
+        } else {
+            Err(DesignError::InvalidParams(format!(
+                "invalid blur kernel `{other}`: expected `tent` or `gaussian`"
+            )))
+        }
+    }
+}
+
+/// How blurs and gradients look; only the default matches Figma's pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlurLook {
+    #[serde(rename = "blur_kernel")]
+    pub kernel: BlurKernel,
+    /// Whether gradients, shadows and blurs carry Figma's noise.
+    pub dither: bool,
+}
+
+impl BlurLook {
+    pub const DEFAULT: Self = Self {
+        kernel: BlurKernel::Tent,
+        dither: true,
+    };
+
+    /// What a result has to name: any look but the default.
+    pub fn changed(self) -> Option<Self> {
+        (self != Self::DEFAULT).then_some(self)
+    }
+
+    pub fn is_gaussian(self) -> bool {
+        self.kernel == BlurKernel::Gaussian
+    }
+}
+
+impl Default for BlurLook {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// How a comparison renders its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RenderSettings {
     pub backend: RenderBackend,
     pub rounding: FigmaRounding,
+    pub look: BlurLook,
 }
 
 pub fn gpu_fallback_diag(reason: &str) -> CapabilityDiagnostic {
@@ -234,6 +317,7 @@ mod tests {
             RenderSettings {
                 backend: RenderBackend::Cpu,
                 rounding: FigmaRounding::DEFAULT,
+                look: BlurLook::DEFAULT,
             }
         );
         for (variant, expected) in [
@@ -256,6 +340,29 @@ mod tests {
             FigmaRounding::from_str("x"),
             Err(DesignError::InvalidParams(message))
                 if message == "invalid rounding `x`: expected `export` or `plugin`"
+        ));
+    }
+
+    #[test]
+    fn a_look_defaults_to_figmas_and_is_named_only_when_it_differs() {
+        let figma = BlurLook::default();
+        assert_eq!((figma.kernel, figma.dither), (BlurKernel::Tent, true));
+        assert_eq!(figma.changed(), None);
+        let smooth = BlurLook {
+            kernel: " Gaussian ".parse().unwrap(),
+            dither: false,
+        };
+        assert_eq!(smooth.changed(), Some(smooth));
+        let json = serde_json::to_string(&smooth).unwrap();
+        assert_eq!(json, r#"{"blur_kernel":"gaussian","dither":false}"#);
+        assert_eq!(serde_json::from_str::<BlurLook>(&json).unwrap(), smooth);
+        for kernel in [BlurKernel::Tent, BlurKernel::Gaussian] {
+            assert_eq!(kernel.to_string().parse::<BlurKernel>().unwrap(), kernel);
+        }
+        assert!(matches!(
+            BlurKernel::from_str("box"),
+            Err(DesignError::InvalidParams(message))
+                if message == "invalid blur kernel `box`: expected `tent` or `gaussian`"
         ));
     }
 

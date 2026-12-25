@@ -373,7 +373,9 @@ mod native_tests {
     use super::replay::GpuReplayTarget;
     use super::replay::tests::{MIB, NoAssets, SIZE, every_variant, fill, list, list_of};
     use super::*;
-    use crate::ir::{AssetStream, FigmaRounding, ImageScaleMode, StrokeAlign, Transform2D};
+    use crate::ir::{
+        AssetStream, BlurLook, FigmaRounding, ImageScaleMode, StrokeAlign, Transform2D,
+    };
     use crate::limits::RequestMemoryBudget;
     use crate::raster::display_list::{
         BooleanId, DisplayList, DisplayListBuilder, PaintCmd, PathId, ResolvedPaint,
@@ -393,6 +395,7 @@ mod native_tests {
         target_size: SIZE,
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
 
     struct OneAsset(String, Vec<u8>);

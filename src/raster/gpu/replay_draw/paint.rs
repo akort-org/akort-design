@@ -225,7 +225,8 @@ fn resolve_pattern(
     mut paint: ReadyPaint,
 ) -> DesignResult<Option<ReadyPaint>> {
     let (scale, rounding) = (session.eff_scale, session.rounding);
-    let picture = session.with_reclaim(|s| cell.picture(scale, rounding, s.assets, s.budget))?;
+    let look = (rounding, session.look);
+    let picture = session.with_reclaim(|s| cell.picture(scale, look, s.assets, s.budget))?;
     for diagnostic in picture.diagnostics {
         push_diagnostic_dedup_into(session.diagnostics, diagnostic);
     }

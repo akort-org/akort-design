@@ -79,7 +79,7 @@ fn texels_equal_the_reference_that_was_scored_on_the_goldens() {
         let shadow = LatticeShadow::new(
             card(rect, corner),
             [0.0, 0.0, 0.0, level / 255.0],
-            radius,
+            (BlurKernel::Tent, radius),
             MODE,
         );
         let found = alpha(&shadow, at);
@@ -134,7 +134,7 @@ fn halves_lean_only_where_the_jitter_is_a_tie_in_a_full_picture() {
 
 #[test]
 fn the_mean_behind_a_glass_does_not_lean() {
-    let glass = Lattice::of_glass(8.0, false, false);
+    let glass = Lattice::of_glass(BlurKernel::Tent, 8.0, false, false);
     assert_eq!(glass.per_cell, 2);
     assert_eq!([2, 6, 10, 14].map(|at| glass.halves(at)), [[256, 256]; 4]);
     assert_ne!(Lattice::new(8.0).halves(2), [256, 256]);
@@ -146,7 +146,7 @@ fn any_part_of_the_canvas_reads_the_same_values() {
     let shadow = LatticeShadow::new(
         card([484.0, 336.0, 1668.0, 1040.0], 56.0),
         color,
-        24.0,
+        (BlurKernel::Tent, 24.0),
         MODE,
     );
     let whole = shadow.tables(300..1100, 100..1200);
@@ -170,7 +170,7 @@ fn deep_inside_a_shape_the_shadow_has_its_own_colour() {
     let shadow = LatticeShadow::new(
         card([0.0, 0.0, 900.0, 900.0], 8.0),
         color.map(|v| f32::from(v) / 255.0),
-        24.0,
+        (BlurKernel::Tent, 24.0),
         MODE,
     );
     let tables = shadow.tables(400..401, 500..501);
@@ -327,7 +327,7 @@ fn the_estimate_covers_the_tables_and_not_much_more() {
         let shadow = LatticeShadow::new(
             card([84.0, 36.0, 1668.0, 1040.0], 56.0),
             color,
-            radius,
+            (BlurKernel::Tent, radius),
             MODE,
         );
         for (columns, rows) in [
@@ -357,15 +357,60 @@ fn one_shape_is_drawn_in_a_stored_ink_and_a_picture_gets_its_colour_later() {
     for (level, stored) in [(76.5, 76), (2.9, 3), (12.75, 13)] {
         let ink = |level: f32| [0.0, 0.0, 0.0, level / 255.0];
         for (radius, rounding) in [(4.0, FigmaRounding::Plugin), (32.0, FigmaRounding::Export)] {
+            let blur = (BlurKernel::Tent, radius);
             let tables = |level| {
                 let shape = card([40.0, 40.0, 200.0, 160.0], 14.0);
-                LatticeShadow::new(shape, ink(level), radius, rounding).tables(0..260, 0..220)
+                LatticeShadow::new(shape, ink(level), blur, rounding).tables(0..260, 0..220)
             };
             assert_eq!(tables(level), tables(stored as f32), "{level}, {radius}");
             let shape = card([40.0, 40.0, 200.0, 160.0], 14.0);
-            let picture = LatticeShadow::of_picture(shape, ink(level), radius, rounding);
+            let picture = LatticeShadow::of_picture(shape, ink(level), blur, rounding);
             differ += usize::from(picture.tables(0..260, 0..220) != tables(level));
         }
     }
     assert!(differ > 0);
+}
+
+#[test]
+fn a_gaussian_has_a_sigma_of_half_the_radius_and_ends_at_three_of_them() {
+    for radius in [1.0, 6.0, 48.0, 300.0, 5000.0] {
+        let lattice = Lattice::of(BlurKernel::Gaussian, radius);
+        let cell = lattice.cell_texels();
+        let shares: Vec<f64> = lattice.tent().shares().collect();
+        let both = |at: usize| if at == 0 { 1.0 } else { 2.0 };
+        let sum: f64 = (0..).zip(&shares).map(|(at, share)| both(at) * share).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "{radius}: {sum}");
+        let variance = (0..).zip(&shares).map(|(at, share)| {
+            let away = at as f64 * cell;
+            both(at) * share * away * away
+        });
+        let sigma = variance.sum::<f64>().sqrt();
+        // The tail that is missing makes it a little smaller, and few cells are coarse.
+        assert!(
+            (sigma / (radius / 2.0) - 0.985).abs() < 0.07,
+            "{radius}: {sigma}"
+        );
+        let end = shares.len() as f64 * cell;
+        assert!(
+            end >= 1.5 * radius && end < 1.5 * radius + cell + 0.1,
+            "{radius}: {end}"
+        );
+    }
+}
+
+#[test]
+fn a_gaussian_shadow_is_the_same_flat_ink_in_the_middle_and_fades_monotonically() {
+    let blur = (BlurKernel::Gaussian, 300.0);
+    let shape = card([0.0, 0.0, 4000.0, 4000.0], 0.0);
+    let shadow = LatticeShadow::new(shape, [0.0, 0.0, 0.0, 1.0], blur, MODE);
+    let tables = shadow.tables(-512..2048, 2000..2001);
+    let alpha: Vec<f32> = (0..2560)
+        .map(|column| tables.evaluate(column, 0, 0, MODE)[3])
+        .collect();
+    assert_eq!((alpha[0], alpha[2559]), (0.0, 1.0));
+    assert!((alpha[512] - 0.5).abs() < 0.01, "{}", alpha[512]);
+    // One sigma from the edge; a kernel of 256 texels would end before two of them.
+    assert!((alpha[512 - 150] - 0.158).abs() < 0.01, "{}", alpha[362]);
+    assert!((alpha[512 - 300] - 0.022).abs() < 0.006, "{}", alpha[212]);
+    assert!(alpha.windows(2).all(|two| two[0] <= two[1] + 0.005));
 }

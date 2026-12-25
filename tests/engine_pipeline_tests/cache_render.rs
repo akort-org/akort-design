@@ -8,8 +8,9 @@ use akort_design::error::DesignError;
 use akort_design::fixtures;
 use akort_design::inspector_bridge::ProjectionOptions;
 use akort_design::ir::{
-    ColorRgba, DiffOptions, EditPlan, McpContentBlock, McpStructuredContent, ParityTarget,
-    ParseMode, PlannedFileWrite, ThemeOverlay, VariableValue, VerifyDesignParams, ViewportSpec,
+    BlurLook, ColorRgba, DiffOptions, EditPlan, McpContentBlock, McpStructuredContent,
+    ParityTarget, ParseMode, PlannedFileWrite, ThemeOverlay, VariableValue, VerifyDesignParams,
+    ViewportSpec,
 };
 use akort_design::lang::AkDesignParser;
 use akort_design::lint::LintConfig;
@@ -101,6 +102,7 @@ fn tx_mcp_read_only_isolation_and_zero_mutation() {
             None,
             None,
             None,
+            BlurLook::DEFAULT,
         )),
         expected_tx_id
     );
@@ -227,6 +229,7 @@ fn engine_design_service_and_inspector_end_to_end() {
             None,
             None,
             None,
+            BlurLook::DEFAULT,
         )
         .expect("get_screenshot");
     assert!(!shot.is_error());
@@ -605,6 +608,7 @@ fn f75_mcp_enforces_manifest_lowered_max_mcp_response_bytes() {
             None,
             None,
             None,
+            BlurLook::DEFAULT,
         )
         .expect_err("lowered max_mcp_response_bytes must reject get_screenshot");
     assert!(

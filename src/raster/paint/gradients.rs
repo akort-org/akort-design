@@ -300,7 +300,8 @@ fn fill_with_gradient(
         space: space.seen_from(place.origin()),
         origin: place.origin(),
         opacity,
-        noise: NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?,
+        noise: NoiseTile::of(target.dither)
+            .map_err(|error| DesignError::Render(error.to_string()))?,
     };
     let passes = target.passes;
     target.fill_with(blend_mode, |at| {

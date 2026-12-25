@@ -7,6 +7,7 @@ use super::resolve::store_mean;
 use super::sampler::sampled;
 use super::store::{STORE_LEVELS, store, store_level};
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
+use crate::ir::BlurKernel;
 use silhouette::RowScan;
 
 mod canvas;
@@ -36,6 +37,11 @@ pub const SHARE_ONE: u32 = 1 << 8;
 const LEAN_ONE: u32 = 2 * TAP_PARTS as u32;
 /// The plane of a channel that is 0 everywhere.
 pub const NO_PLANE: u32 = u32::MAX;
+
+/// Standard deviations of half a radius after which the Gaussian ends, as in `BlurKernel::reach`.
+const GAUSSIAN_REACH: f64 = 3.0;
+/// Its weights are kept in these parts of the largest one.
+const GAUSSIAN_PARTS: f64 = (1_u64 << 32) as f64;
 
 fn ceil_div(value: i64, by: i64) -> i64 {
     -(-value).div_euclid(by)
@@ -67,8 +73,9 @@ pub struct Lattice {
     is_full: bool,
     /// Whether the mean of a cell may lean to one side.
     leans: bool,
-    /// Of the blur, in [`RADIUS_PARTS`].
+    /// Where the kernel ends, in [`RADIUS_PARTS`]; that is the radius of the tent.
     radius: i64,
+    kernel: BlurKernel,
 }
 
 fn radius_parts(radius: f64) -> i64 {
@@ -83,14 +90,31 @@ impl Lattice {
         Self::reduced_by(radius, if is_small { 1 } else { 2 })
     }
 
+    /// The same for either kernel: a Gaussian has the cells of the tent that reaches as far.
+    pub fn of(kernel: BlurKernel, radius: f64) -> Self {
+        match kernel {
+            BlurKernel::Tent => Self::new(radius),
+            BlurKernel::Gaussian => Self {
+                kernel,
+                leans: false,
+                ..Self::new(f64::from(kernel.reach(1.0)) * radius)
+            },
+        }
+    }
+
     /// Of a background blur: Figma draws what lies behind a rectangle into the reduced picture itself, if the rectangle goes straight onto the canvas.
     ///
     /// The content of a round clip, and all that lies behind a glass that goes through a layer or a mask, is drawn into a picture that is still to be reduced.
-    pub fn of_glass(radius: f64, is_straight: bool, is_in_round_clip: bool) -> Self {
+    pub fn of_glass(
+        kernel: BlurKernel,
+        radius: f64,
+        is_straight: bool,
+        is_in_round_clip: bool,
+    ) -> Self {
         // Read from the dialogs of sds: the lean of shadows and blurred layers is not there.
         let lattice = Self {
             leans: false,
-            ..Self::new(radius)
+            ..Self::of(kernel, radius)
         };
         if is_straight && !is_in_round_clip {
             lattice.straight()
@@ -138,6 +162,7 @@ impl Lattice {
             is_full,
             leans: true,
             radius,
+            kernel: BlurKernel::Tent,
         }
     }
 
@@ -159,11 +184,18 @@ impl Lattice {
         }
     }
 
-    /// The tent over whole cells, read by the middle cell alone and one bilinear tap for each two cells beyond it.
+    /// The kernel over whole cells, read by the middle cell alone and one bilinear tap for each two cells beyond it.
     pub fn tent(self) -> Tent {
         let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);
         let reach = (height - 1) / fall;
-        let exact = |cell: i64| (height - fall * cell).max(0);
+        let exact = |cell: i64| match self.kernel {
+            BlurKernel::Tent => (height - fall * cell).max(0),
+            BlurKernel::Gaussian if cell > reach => 0,
+            BlurKernel::Gaussian => {
+                let sigmas = GAUSSIAN_REACH * (fall * cell) as f64 / height as f64;
+                ((-sigmas * sigmas / 2.0).exp() * GAUSSIAN_PARTS).round() as i64
+            }
+        };
         let pairs = (1..=reach)
             .step_by(2)
             .map(|near| (exact(near), exact(near + 1)));
@@ -446,39 +478,40 @@ struct BlurredTile {
 }
 
 impl LatticeShadow {
-    /// One shape that is drawn in the colour of the shadow, so that a picture stores this first; `color` is premultiplied, `radius` in canvas texels.
+    /// One shape that is drawn in the colour of the shadow, so that a picture stores this first; `color` is premultiplied, `blur` its kernel and its radius in canvas texels.
     pub fn new(
         silhouette: Silhouette,
         color: [f32; 4],
-        radius: f64,
+        blur: (BlurKernel, f64),
         rounding: FigmaRounding,
     ) -> Self {
         let stored = color.map(|channel| f64::from(store(channel)) / 255.0);
-        Self::with_ink(silhouette, stored, radius, rounding)
+        Self::with_ink(silhouette, stored, blur, rounding)
     }
 
     /// Several draws in a picture of their own, which gets its colour only where the blur reads it.
     pub fn of_picture(
         silhouette: Silhouette,
         color: [f32; 4],
-        radius: f64,
+        (kernel, radius): (BlurKernel, f64),
         rounding: FigmaRounding,
     ) -> Self {
-        if Lattice::new(radius).per_cell == 1 {
+        let blur = (kernel, radius);
+        if Lattice::of(kernel, radius).per_cell == 1 {
             // Without a reduction the picture is drawn in its colour at once.
-            return Self::new(silhouette, color, radius, rounding);
+            return Self::new(silhouette, color, blur, rounding);
         }
         let color = color.map(|channel| f64::from(channel.clamp(0.0, 1.0)));
-        Self::with_ink(silhouette, color, radius, rounding)
+        Self::with_ink(silhouette, color, blur, rounding)
     }
 
     fn with_ink(
         silhouette: Silhouette,
         color: [f64; 4],
-        radius: f64,
+        (kernel, radius): (BlurKernel, f64),
         rounding: FigmaRounding,
     ) -> Self {
-        let lattice = Lattice::new(radius);
+        let lattice = Lattice::of(kernel, radius);
         Self {
             silhouette,
             fade: None,

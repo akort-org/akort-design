@@ -13,7 +13,7 @@ use super::super::replay_state::{FrameArea, GpuReplayInputs};
 use super::cells::{MAX_SAMPLE_CELLS, MAX_SAMPLE_LEAVES};
 use super::passes::{HoleSpread, inner_shadow_region};
 use super::*;
-use crate::ir::{BooleanOp, CapabilityDiagnostic, FigmaRounding};
+use crate::ir::{BlurLook, BooleanOp, CapabilityDiagnostic, FigmaRounding};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
@@ -128,6 +128,7 @@ impl Rig {
             target_size: SIZE,
             background: Some(WHITE),
             rounding: FigmaRounding::DEFAULT,
+            look: BlurLook::DEFAULT,
         };
         let mut found = Vec::new();
         let pixels = render_display_list_to_rgba_blocking(resources, dl, target, &mut found);

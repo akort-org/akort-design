@@ -7,7 +7,7 @@ use super::super::replay::tests::{MIB, Rig, list};
 use super::super::replay::{GpuReplayTarget, render_display_list_to_texture};
 use super::super::replay_upload::UPLOAD_CHUNK_BYTES;
 use super::*;
-use crate::ir::{BlendMode, BooleanOp, ColorRgba, FigmaRounding, MaskKind, Transform2D};
+use crate::ir::{BlendMode, BlurLook, BooleanOp, ColorRgba, FigmaRounding, MaskKind, Transform2D};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PathFillRule, PathId,
     ResolvedPaint,
@@ -260,6 +260,7 @@ fn a_whole_frame_stays_within_the_memory_of_its_plan() {
         target_size: OUTPUT,
         background: None,
         rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
     };
     for has_page in [false, true] {
         for (name, commands) in scenes() {

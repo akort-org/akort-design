@@ -1,7 +1,9 @@
 use std::io::Cursor;
 use std::sync::OnceLock;
 
-use akort_design::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
+use akort_design::ir::{
+    BlendMode, BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D,
+};
 use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
@@ -186,6 +188,7 @@ impl View {
             target_size: self.size,
             background: self.background,
             rounding: self.rounding,
+            look: BlurLook::DEFAULT,
         }
     }
 }

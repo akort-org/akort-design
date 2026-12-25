@@ -15,7 +15,7 @@ use super::exact::{PASS_BLEND_STEPS, PASS_COUNT, blend_pass, pass_store_table};
 use super::halo::compute_supersample_halo_pad;
 use super::paint::fill_background;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
-use super::{FigmaRounding, RasterOptions, RasterOutput, Rasterizer};
+use super::{BlurKernel, BlurLook, FigmaRounding, RasterOptions, RasterOutput, Rasterizer};
 
 const SS_BASE_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
 const SS_MIN_BAND_CAP_BYTES: usize = 256 * 1024;
@@ -55,9 +55,9 @@ pub(super) fn plan_banded_supersample(
     budget: &RequestMemoryBudget,
     px_w: u32,
     px_h: u32,
-    scale: f32,
+    (scale, kernel): (f32, BlurKernel),
 ) -> SupersamplePlan {
-    let pad = compute_supersample_halo_pad(doc, resolved, roots, scale);
+    let pad = compute_supersample_halo_pad(doc, resolved, roots, (scale, kernel));
     plan_bands(budget, [px_w, px_h], scale, 2, pad)
 }
 
@@ -203,6 +203,7 @@ struct Scene<'s, 'a> {
     background: Option<ColorRgba>,
     scale: f32,
     rounding: FigmaRounding,
+    look: BlurLook,
     budget: &'s RequestMemoryBudget,
     diagnostics: Vec<CapabilityDiagnostic>,
 }
@@ -211,6 +212,7 @@ impl Scene<'_, '_> {
     /// Prepares the backend for a canvas with `factor` texels along each side of an output pixel and returns its viewport and scale.
     fn at_factor(&mut self, factor: u8) -> (Transform, f32) {
         self.backend.rounding = self.rounding;
+        self.backend.look = self.look;
         self.backend.sampling =
             ImageSampling::of_export(self.display_list.is_bicubic, self.rounding, factor);
         let scale = self.scale * f32::from(factor);
@@ -348,7 +350,7 @@ impl<'a> Rasterizer<'a> {
             &opts.budget,
             px_w,
             px_h,
-            scale,
+            (scale, opts.look.kernel),
         );
 
         let mut scene = Scene {
@@ -358,6 +360,7 @@ impl<'a> Rasterizer<'a> {
             background,
             scale,
             rounding: opts.rounding,
+            look: opts.look,
             budget: &opts.budget,
             diagnostics: Vec::new(),
         };
@@ -399,7 +402,12 @@ impl<'a> Rasterizer<'a> {
             SupersamplePlan::Inactive => false,
         };
         if !is_doubled {
-            let pad = compute_supersample_halo_pad(self.doc, self.resolved, roots, scale);
+            let pad = compute_supersample_halo_pad(
+                self.doc,
+                self.resolved,
+                roots,
+                (scale, opts.look.kernel),
+            );
             let plan = plan_bands(&opts.budget, [px_w, px_h], scale, 1, pad);
             let failed = match plan {
                 SupersamplePlan::Active(bands) => scene.replay_bands(bands, 1)?,

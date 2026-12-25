@@ -301,8 +301,9 @@ impl CpuTinySkiaBackend<'_> {
         let view = s.view();
         // The background-blur composite indexes layer and target alike, so it needs a full surface.
         let bounds = bounds_hint.filter(|_| bg_blurs.is_empty());
-        let extra_pad =
-            2 + layer_blur_radius.map_or(0, |r| layer_blur_px(r, self.eff_scale).into());
+        let extra_pad = 2 + layer_blur_radius.map_or(0, |r| {
+            layer_blur_px(self.look.kernel, r, self.eff_scale).into()
+        });
         let Some((roi_x, roi_y, roi_w, roi_h)) = layer_roi(view, s.size(), bounds, extra_pad)
         else {
             return Ok(false);
@@ -411,6 +412,7 @@ impl CpuTinySkiaBackend<'_> {
         if let Some(radius) = layer_blur_radius {
             let sigma = clamp_effect_sigma(radius, self.eff_scale);
             if sigma > 0.05 {
+                self.report_cut_gaussian(sigma);
                 return self.blur_and_blend_pass_through_roi(
                     target, &blended, roi_origin, sigma, alpha, clip,
                 );

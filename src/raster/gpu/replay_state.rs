@@ -26,7 +26,7 @@ use super::replay_effects::Region;
 use super::replay_upload::{GradientTables, UploadArenas, new_encoder};
 pub use super::replay_upload::{UPLOAD_CHUNK_BYTES, UploadKind, UploadSlice};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, CapabilityDiagnostic, FigmaRounding, Transform2D};
+use crate::ir::{BlendMode, BlurLook, CapabilityDiagnostic, FigmaRounding, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{
     ExpandedStroke, PathData, PathFillRule, StrokeAlignClip, StrokeSpec,
@@ -359,6 +359,7 @@ pub struct GpuReplaySession<'a> {
     /// Bytes above which idle textures leave the pool before it gets a new one.
     pub(super) pool_limit: u64,
     pub(super) rounding: FigmaRounding,
+    pub(super) look: BlurLook,
     pub(super) sampling: ImageSampling,
     /// Where the origin of the scene lies on the page; `None` in a picture of its own.
     pub(super) page_origin: Option<[f32; 2]>,
@@ -398,6 +399,7 @@ impl<'a> GpuReplaySession<'a> {
             target_size: inputs.target_size,
             pool_limit: inputs.vram.limit_bytes(),
             rounding: inputs.rounding,
+            look: BlurLook::DEFAULT,
             sampling: ImageSampling::Nearest,
             page_origin: None,
             target_stack: Vec::new(),

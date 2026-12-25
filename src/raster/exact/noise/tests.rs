@@ -1,6 +1,8 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::raster::exact::FigmaRounding;
+use crate::raster::exact::gradient::dithered_texel;
 
 /// SHA-256 of the card's 262,144 values of `n`, little-endian f32 in row order.
 const MEASURED_TILE_SHA256: &str =
@@ -79,4 +81,22 @@ fn an_unknown_phase_is_an_error() {
         distinct_phases(&texels),
         Err(NoiseError::PhaseCount { found })
     );
+}
+
+#[test]
+fn a_tile_that_does_not_dither_leaves_every_colour_as_it_is() {
+    let flat = NoiseTile::of(false).unwrap();
+    assert_eq!(flat.offsets().len(), NOISE_TILE_SIZE * NOISE_TILE_SIZE);
+    assert!(flat.offsets().iter().all(|offset| *offset == 0.0));
+    let noise = flat.units_at(3, 700);
+    assert!(flat.units().iter().all(|units| *units == noise));
+    for level in 0..=255_u32 {
+        let texel = [level * 257, 0, 65_535, 65_535];
+        for mode in [FigmaRounding::Export, FigmaRounding::Plugin] {
+            let stored = dithered_texel(texel, 1.0, noise, mode);
+            assert_eq!(stored, [level as u8, 0, 255, 255], "{mode}");
+        }
+    }
+    let tile = NoiseTile::of(true).unwrap();
+    assert!(std::ptr::eq(tile, NoiseTile::get().unwrap()));
 }

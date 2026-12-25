@@ -61,6 +61,7 @@ fn draw(
         rows,
         gradient: None,
         rounding: FigmaRounding::DEFAULT,
+        dither: true,
     };
     let mut diagnostics = Vec::new();
     let levels = ImageLevels::new([img.width(), img.height()]).unwrap();

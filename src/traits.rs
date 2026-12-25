@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, AssetStore, AssetStream, CodeConnectEntry, CompiledFigArtifact, DiffOptions,
-    FigmaRounding, FontFaceData, LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport,
-    ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PreparedRenderData, RenderBackend,
-    RenderSettings, ResolvedView, RgbaImage, ShapedText, TextData, TextMetrics, ThemeOverlay,
-    VerifyDesignParams, ViewportSpec,
+    AkDesignDocument, AssetStore, AssetStream, BlurLook, CodeConnectEntry, CompiledFigArtifact,
+    DiffOptions, FigmaRounding, FontFaceData, LayoutBox, McpToolResult, NodeId, OccurrenceId,
+    ParityReport, ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PreparedRenderData,
+    RenderBackend, RenderSettings, ResolvedView, RgbaImage, ShapedText, TextData, TextMetrics,
+    ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 
 pub trait DesignParser: Send + Sync {
@@ -114,6 +114,12 @@ pub trait RenderAndCompare: Send + Sync {
                     .to_owned(),
             ));
         }
+        if settings.look.changed().is_some() {
+            return Err(DesignError::UnsupportedFeature(
+                "a blur kernel or dither other than Figma's is not supported by this RenderAndCompare implementation"
+                    .to_owned(),
+            ));
+        }
         self.render_and_compare(target)
     }
 
@@ -165,6 +171,7 @@ pub trait DesignService: Send + Sync {
         overlay: Option<&ThemeOverlay>,
         format: Option<&str>,
     ) -> DesignResult<McpToolResult>;
+    #[allow(clippy::too_many_arguments)]
     fn get_screenshot(
         &self,
         file: &str,
@@ -173,6 +180,7 @@ pub trait DesignService: Send + Sync {
         max_edge: Option<u32>,
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
+        look: BlurLook,
     ) -> DesignResult<McpToolResult>;
     fn get_code_connect_map(
         &self,

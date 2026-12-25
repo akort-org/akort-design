@@ -124,3 +124,27 @@ fn too_many_dashes_are_an_error() {
     );
     assert!(is_limit, "{error:?}");
 }
+
+/// The connectors umcode 6:197 and 6:203, whose dashes Figma stores.
+#[test]
+fn dashes_on_a_curve_end_where_figma_measures_them() {
+    let curve = |[x1, y1, x2, y2, x, y]: [f32; 6]| {
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        pb.cubic_to(x1, y1, x2, y2, x, y);
+        pb.finish().unwrap()
+    };
+    let flat = ends(&curve([48.0, 0.0, 48.0, 66.0, 96.0, 66.0]), &[5.0, 4.0]);
+    assert_eq!(flat.len(), 15);
+    for (at, want) in [
+        (0, [0.0, 0.0, 2.4501, 0.0586]),
+        (1, [6.2991, 0.4022, 11.0441, 1.2958]),
+        (5, [35.7943, 17.3748, 38.9471, 21.0464]),
+        (14, [93.5499, 65.9414, 96.0, 66.0]),
+    ] {
+        let near = flat[at].iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-4);
+        assert!(near, "{at}: {:?} is not {want:?}", flat[at]);
+    }
+    let steep = ends(&curve([48.0, 0.0, 48.0, 115.0, 96.0, 115.0]), &[3.0, 4.0]);
+    assert_eq!(steep.len(), 24);
+}

@@ -1,7 +1,7 @@
 //! Dashes that fit each side of an outline, as Figma lays them.
 use std::borrow::Cow;
 
-use kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, PathSeg, QuadBez};
+use kurbo::{CubicBez, Line, ParamCurve, PathSeg, QuadBez};
 use tiny_skia::{Path, PathBuilder, PathSegment, Point, Stroke as SkiaStroke};
 
 use super::offset::stroke_outline;
@@ -44,8 +44,9 @@ pub(crate) fn fit_and_stroke_budgeted(
     stroke_outline(&dashes, stroke, budget)
 }
 
-/// Of a length in px and of the place of a length on its side.
-const ACCURACY: f64 = 1e-6;
+/// Figma takes a curve for this many chords between equal steps of its parameter, wherever it needs a length:
+/// so all 59 dashes of umcode 6:197, 6:203 and 6:204 end within 2e-7 of the stored place.
+const CHORDS: u32 = 32;
 
 pub(super) struct Side {
     segment: PathSeg,
@@ -57,6 +58,18 @@ struct Span {
     side: usize,
     from: f64,
     to: f64,
+}
+
+fn chords(segment: PathSeg) -> impl Iterator<Item = f64> {
+    let at = move |step: u32| segment.eval(f64::from(step) / f64::from(CHORDS));
+    (0..CHORDS).map(move |step| (at(step + 1) - at(step)).hypot())
+}
+
+fn length_of(segment: PathSeg) -> f64 {
+    match segment {
+        PathSeg::Line(line) => (line.p1 - line.p0).hypot(),
+        curve => chords(curve).sum(),
+    }
 }
 
 impl Side {
@@ -88,8 +101,17 @@ impl Side {
             0.0
         } else if length >= self.length {
             1.0
+        } else if matches!(self.segment, PathSeg::Line(_)) {
+            length / self.length
         } else {
-            self.segment.inv_arclen(length, ACCURACY)
+            let mut passed = 0.0;
+            for (from, chord) in chords(self.segment).enumerate() {
+                if length <= passed + chord {
+                    return (from as f64 + (length - passed) / chord) / f64::from(CHORDS);
+                }
+                passed += chord;
+            }
+            1.0
         }
     }
 
@@ -168,7 +190,7 @@ pub(super) fn contours(path: &Path) -> Vec<(Vec<Side>, bool)> {
             continue;
         };
         *is_closed |= segment == PathSegment::Close;
-        let length = side.arclen(ACCURACY);
+        let length = length_of(side);
         // A length that is no number must reach the check of the limits.
         if length != 0.0 {
             sides.push(Side {

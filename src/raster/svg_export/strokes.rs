@@ -474,7 +474,7 @@ impl<'a> SvgExportContext<'a> {
                 ..stroke.clone()
             };
             let heads = match &whole {
-                Some(path) => build_arrow_caps_path_budgeted(path, &heads, 1.0, self.budget)?,
+                Some(path) => build_arrow_caps_path_budgeted(path, &heads, self.budget)?,
                 None => None,
             };
             let is_whole = stroke.dash_pattern.is_empty() && heads.is_none();

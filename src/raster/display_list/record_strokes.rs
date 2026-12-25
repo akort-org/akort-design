@@ -568,7 +568,7 @@ pub(crate) fn expand_stroke_path_for_scale(
         miter_limit: spec.miter_limit,
         ..Stroke::default()
     };
-    let arrow_caps_path = build_arrow_caps_path_budgeted(&skia_path, &arrow, scale, budget)?
+    let arrow_caps_path = build_arrow_caps_path_budgeted(&skia_path, &arrow, budget)?
         .map(|(ap, _)| PathData::from_tiny_skia_path(&ap));
     let Some(stroke_path) = line else {
         // The heads of a short line leave nothing of it.

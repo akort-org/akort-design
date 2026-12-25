@@ -393,11 +393,12 @@ pub(crate) fn heads_bounds(node: &NodeRecord, stroke: &Stroke, w: f32, h: f32) -
     for (at, ends) in ends.filter_map(|(at, ends)| Some((at, ends?))) {
         for (cap, end) in caps(at).into_iter().zip(&ends) {
             if CapShape::is_head(cap) {
-                push_cap(&mut heads, cap, end, stroke, 1.0, &budget).ok()?;
+                push_cap(&mut heads, cap, end, stroke, &budget).ok()?;
             }
         }
     }
-    let bounds = heads.finish()?.bounds();
+    // The handles of round ends reach beyond them.
+    let bounds = heads.finish()?.compute_tight_bounds()?;
     Some([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()])
 }
 
@@ -469,7 +470,7 @@ pub(crate) fn stroke_with_vertex_styles(
             if is_end {
                 if let Some(Some(ends)) = ends.get(number) {
                     let end = &ends[usize::from(at > 0)];
-                    push_cap(&mut out, look.cap, end, stroke, 1.0, budget)?;
+                    push_cap(&mut out, look.cap, end, stroke, budget)?;
                 }
             } else if look.join != StrokeJoin::Bevel
                 && let [Some(before), Some(after)] = arms

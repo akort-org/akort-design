@@ -15,8 +15,9 @@ fn heads(length: f32, cap: StrokeCap, weight: f32) -> [f32; 4] {
         ..Stroke::default()
     };
     let budget = RequestMemoryBudget::new(1 << 20);
-    let heads = build_arrow_caps_path_budgeted(&line(length), &stroke, 8.0, &budget);
-    let bounds = heads.unwrap().unwrap().0.bounds();
+    let heads = build_arrow_caps_path_budgeted(&line(length), &stroke, &budget);
+    let heads = heads.unwrap().unwrap().0;
+    let bounds = heads.compute_tight_bounds().unwrap();
     [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
 }
 
@@ -95,7 +96,7 @@ fn every_head_covers_the_end_of_its_line_and_stays_in_its_reach() {
             cap,
             ..Stroke::default()
         };
-        push_cap(&mut out, cap, &end, &stroke, 8.0, &budget).unwrap();
+        push_cap(&mut out, cap, &end, &stroke, &budget).unwrap();
         let head = out.finish().unwrap();
         let mut mask = tiny_skia::Mask::new(120, 80).unwrap();
         let (rule, still) = (
@@ -107,7 +108,7 @@ fn every_head_covers_the_end_of_its_line_and_stays_in_its_reach() {
         for y in 36..44 {
             assert_ne!(mask.data()[y * 120 + inside], 0, "{cap:?} at {inside}, {y}");
         }
-        let bounds = head.bounds();
+        let bounds = head.compute_tight_bounds().unwrap();
         assert!(
             (bounds.bottom() - 40.0 - side * 8.0).abs() < 0.01,
             "{cap:?}"
@@ -131,4 +132,41 @@ fn a_head_points_from_the_cut_to_the_tip() {
     };
     assert!((turn(StrokeCap::TriangleFilled) - 1.05).abs() < 0.05);
     assert!(turn(StrokeCap::Diamond).abs() < 0.01);
+}
+
+#[test]
+fn a_triangle_that_points_back_narrows_to_the_width_of_its_line() {
+    // No sample of the oracle's cell lc-triangle is off, whose weight is 4.
+    let stroke = Stroke {
+        weight: 4.0,
+        cap: StrokeCap::TriangleFilled,
+        ..Stroke::default()
+    };
+    let budget = RequestMemoryBudget::new(1 << 20);
+    let heads = build_arrow_caps_path_budgeted(&line(80.0), &stroke, &budget);
+    let (heads, _res) = heads.unwrap().unwrap();
+    for [x, y] in [[0.0, 11.547], [20.0, 2.0], [60.0, -2.0], [80.0, -11.547]] {
+        let mut points = heads.points().iter();
+        let is_corner = points.any(|p| (p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3);
+        assert!(is_corner, "({x}, {y}) is not in {heads:?}");
+    }
+}
+
+#[test]
+fn a_circle_at_the_end_of_a_turned_line_is_made_of_upright_quarters() {
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    pb.line_to(30.0, 40.0);
+    let stroke = Stroke {
+        weight: 3.0,
+        cap: StrokeCap::Circle,
+        ..Stroke::default()
+    };
+    let budget = RequestMemoryBudget::new(1 << 20);
+    let heads = build_arrow_caps_path_budgeted(&pb.finish().unwrap(), &stroke, &budget);
+    let (heads, _res) = heads.unwrap().unwrap();
+    for quarter in [[8.0, 0.0], [0.0, 8.0], [-8.0, 0.0], [0.0, -8.0]] {
+        let is_near = |p: &Point| (p.x - quarter[0]).hypot(p.y - quarter[1]) < 1e-3;
+        assert!(heads.points().iter().any(is_near), "{quarter:?}");
+    }
 }

@@ -198,3 +198,19 @@ fn vertices_count_like_the_points_of_a_path() {
     );
     assert_eq!(count(""), 0);
 }
+
+#[test]
+fn the_box_of_an_open_arrow_ends_at_its_round_ends() {
+    let line = vector(data("M 0 0 L 80 0", &[]), 0.0);
+    let stroke = Stroke {
+        weight: 4.0,
+        cap: StrokeCap::LineArrow,
+        ..Stroke::default()
+    };
+    let found = heads_bounds(&line, &stroke, 80.0, 0.0).unwrap();
+    // A leg of 18 at 45 degrees, and half the weight around all of it.
+    let side = 18.0 * std::f32::consts::FRAC_1_SQRT_2 + 2.0;
+    for (a, b) in found.into_iter().zip([-2.0, -side, 82.0, side]) {
+        assert!((a - b).abs() < 0.01, "{found:?}");
+    }
+}

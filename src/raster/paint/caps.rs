@@ -4,9 +4,8 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Point, Stroke as SkiaStroke};
 
-use super::dash_and_stroke_budgeted;
 use super::dashes::{Side, contours};
-use super::offset::ends_of;
+use super::offset::{ends_of, stroke_outline};
 use crate::error::DesignResult;
 use crate::ir::{Stroke, StrokeCap};
 use crate::raster::RequestMemoryBudget;
@@ -18,9 +17,7 @@ const HEAD: f32 = 5.0;
 /// Length of a leg of the open arrow in weights, at 45 degrees, from the oracle's cells capl-line-arrow and cap-line-arrow.
 const LEG: f32 = 4.5;
 
-/// Length of the triangle that points back in weights, measured in the oracle's cell lc-triangle.
-const BACK: f32 = 6.05;
-/// Radius of the circle in weights, from the area in the oracle's cell lc-circle.
+/// Radius of the circle in weights: no pixel of the oracle's cells lc-circle and vc-circle is off.
 const RADIUS: f32 = 8.0 / 3.0;
 
 /// Sizes of a cap in weights of its stroke.
@@ -39,7 +36,7 @@ impl CapShape {
             StrokeCap::Square => (0.0, FRAC_1_SQRT_2),
             StrokeCap::LineArrow => (0.0, LEG + 0.5),
             StrokeCap::TriangleArrow => (HEAD - 0.5, HEAD * 2.0 * TAN_30),
-            StrokeCap::TriangleFilled => (HEAD - 0.5, BACK),
+            StrokeCap::TriangleFilled => (HEAD - 0.5, HEAD + 0.5),
             StrokeCap::Diamond => (0.0, HEAD * TAN_30),
             StrokeCap::Circle => (0.0, RADIUS),
         };
@@ -152,7 +149,6 @@ pub(crate) fn push_cap(
     cap: StrokeCap,
     end: &LineEnd,
     stroke: &Stroke,
-    res_scale: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<()> {
     let &LineEnd { tip, outward } = end;
@@ -191,8 +187,14 @@ pub(crate) fn push_cap(
             polygon(&[tip, at(-length, side), at(-length, -side)]);
         }
         StrokeCap::TriangleFilled => {
-            let (length, side) = (BACK * weight, HEAD * weight * TAN_30);
-            polygon(&[at(-length, 0.0), at(0.0, -side), at(0.0, side)]);
+            // It narrows to the width of the line, whose corners it meets.
+            let (length, side) = (HEAD * weight, HEAD * weight * TAN_30);
+            polygon(&[
+                at(-length, -half),
+                at(0.0, -side),
+                at(0.0, side),
+                at(-length, half),
+            ]);
         }
         StrokeCap::Diamond => {
             let side = HEAD * weight * TAN_30;
@@ -200,8 +202,9 @@ pub(crate) fn push_cap(
         }
         StrokeCap::Circle => {
             let radius = RADIUS * weight;
-            push_half_circle(out, tip, outward, radius);
-            push_half_circle(out, tip, [-dx, -dy], radius);
+            // Upright, however the line runs.
+            push_half_circle(out, tip, [1.0, 0.0], radius);
+            push_half_circle(out, tip, [-1.0, 0.0], radius);
         }
         StrokeCap::LineArrow => {
             let leg = LEG * weight * FRAC_1_SQRT_2;
@@ -213,14 +216,13 @@ pub(crate) fn push_cap(
             let Some(chevron) = chevron.finish() else {
                 return Ok(());
             };
-            let mut line = SkiaStroke {
+            let line = SkiaStroke {
                 width: weight,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..SkiaStroke::default()
             };
-            let stroked = dash_and_stroke_budgeted(&chevron, &[], &mut line, res_scale, budget)?;
-            if let Some((stroked, _res)) = stroked {
+            if let Some((stroked, _res)) = stroke_outline(&chevron, &line, budget)? {
                 out.push_path(&stroked);
             }
         }

@@ -9,7 +9,6 @@ use crate::raster::{MemoryReservation, RequestMemoryBudget};
 pub(crate) fn build_arrow_caps_path_budgeted(
     path: &Path,
     stroke: &Stroke,
-    res_scale: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<(Path, MemoryReservation)>> {
     if !CapShape::is_head(stroke.cap) || !stroke.weight.is_finite() || stroke.weight <= 0.0 {
@@ -31,7 +30,7 @@ pub(crate) fn build_arrow_caps_path_budgeted(
     let raw_res = budget.try_reserve(est_bytes)?;
     let mut pb = PathBuilder::new();
     for end in ends.iter().flatten().flatten() {
-        push_cap(&mut pb, stroke.cap, end, stroke, res_scale, budget)?;
+        push_cap(&mut pb, stroke.cap, end, stroke, budget)?;
     }
     Ok(pb.finish().map(|path| (path, raw_res)))
 }

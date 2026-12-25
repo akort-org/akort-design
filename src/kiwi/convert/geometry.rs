@@ -594,7 +594,7 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
         )?,
         None => None,
     };
-    let arrow = crate::raster::paint::build_arrow_caps_path_budgeted(&path, stroke, 1.0, budget)?;
+    let arrow = crate::raster::paint::build_arrow_caps_path_budgeted(&path, stroke, budget)?;
     let count_bytes = |p: &tiny_skia::Path| -> DesignResult<usize> {
         let mut n = 0_usize;
         for seg in p.segments() {

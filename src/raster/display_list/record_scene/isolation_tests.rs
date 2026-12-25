@@ -255,20 +255,27 @@ fn a_faded_leaf_with_one_paint_is_drawn_directly() {
     assert_eq!(tags(parent), layered);
 }
 
+/// Read from the text fields of material3 52798:24974 and the lines of 52798:24476 beside them.
 #[test]
-fn a_faded_frame_with_only_a_stroke_keeps_its_layer() {
+fn a_faded_node_with_only_a_stroke_keeps_its_layer_if_that_is_cut() {
     let faded = |kind, fills| {
         let mut n = node("n", kind, BOX, &[]);
         (n.opacity, n.fills) = (0.38, fills);
         n
     };
-    let stroked = |kind| {
+    let stroked = |kind, align| {
         let mut n = faded(kind, Vec::new());
-        n.strokes = vec![stroke(StrokeCap::None, StrokeAlign::Inside)];
-        n
+        n.strokes = vec![stroke(StrokeCap::None, align)];
+        tags(n)
     };
-    assert_eq!(tags(stroked(NodeKind::Frame)), ["pass", "stroke", "unpass"]);
-    assert_eq!(tags(stroked(NodeKind::Rectangle)), ["stroke"]);
+    let layered = ["pass", "stroke", "unpass"];
+    for kind in [NodeKind::Frame, NodeKind::Rectangle] {
+        assert_eq!(stroked(kind, StrokeAlign::Inside), layered, "{kind:?}");
+    }
+    assert_eq!(
+        stroked(NodeKind::Rectangle, StrokeAlign::Center),
+        ["stroke"]
+    );
     assert_eq!(tags(faded(NodeKind::Frame, vec![solid(1.0)])), ["fill"]);
 }
 
@@ -297,6 +304,6 @@ fn a_faded_line_keeps_its_layer_only_where_its_caps_are_apart() {
         StrokeAlign::Inside,
     );
     assert_eq!(tags(rect), layered);
-    let plain = line(NodeKind::Rectangle, StrokeCap::None, StrokeAlign::Inside);
+    let plain = line(NodeKind::Rectangle, StrokeCap::None, StrokeAlign::Center);
     assert_eq!(tags(plain), ["stroke"]);
 }

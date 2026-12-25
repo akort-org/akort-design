@@ -70,11 +70,12 @@ pub(super) fn isolates_round_clip(ctx: &RecordContext<'_>, occ: &ResolvedOccurre
 pub(super) fn may_draw_once(occ: &ResolvedOccurrence<'_>) -> bool {
     let node = occ.node.as_ref();
     let paints = node.fills.iter().filter(|fill| is_visible_paint(fill));
-    // Figma fades the stroke of a frame as a group; only other nodes multiply it into the paint.
-    let strokes_a_frame = is_frame(node) && visible_strokes(node).next().is_some();
+    // Figma fades the stroke of a frame and one that is cut to the inside of a shape as a group, and multiplies into the paint of others. Open: no golden shows a lone stroke outside of a shape.
+    let has_grouped_stroke =
+        visible_strokes(node).any(|stroke| is_frame(node) || stroke.align == StrokeAlign::Inside);
     // An icon looks at the clips around it while it is recorded.
     is_plain(node.blend_mode)
-        && !strokes_a_frame
+        && !has_grouped_stroke
         && !has_children(occ)
         && node.kind != NodeKind::Icon
         && !has_visible_effect(node, |_| true)

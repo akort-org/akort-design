@@ -27,7 +27,10 @@ pub const MAX_POLYGON_SIDES: u32 = 1_024;
 pub const MAX_EXPANDED_INSTANCES: usize = 10_000;
 pub const MAX_INSTANCE_DEPTH: usize = 32;
 pub const MAX_RENDER_EDGE: u32 = 16_384;
-pub const MAX_RENDER_PIXELS: u64 = 33_554_432;
+/// Most pixels of one picture, which only the GPU may draw.
+pub const MAX_RENDER_PIXELS: u64 = 67_108_864;
+/// Most pixels of one picture that the CPU draws.
+pub const MAX_CPU_RENDER_PIXELS: u64 = 33_554_432;
 pub const MAX_PEAK_REQUEST_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_OVERLAP_CHECKS: usize = 100_000;
 pub const MAX_OVERLAP_REPORTS: usize = 500;
@@ -57,7 +60,7 @@ pub const HARD_MAX_IMAGE_DECODED_BYTES: usize = 128 * 1024 * 1024;
 pub const HARD_MAX_EXPANDED_INSTANCES: usize = 200_000;
 pub const HARD_MAX_INSTANCE_DEPTH: usize = 64;
 pub const HARD_MAX_RENDER_EDGE: u32 = 16_384;
-pub const HARD_MAX_RENDER_PIXELS: u64 = 33_554_432;
+pub const HARD_MAX_RENDER_PIXELS: u64 = 67_108_864;
 pub const HARD_MAX_PEAK_REQUEST_BYTES: usize = 512 * 1024 * 1024;
 pub const HARD_MAX_OVERLAP_CHECKS: usize = 500_000;
 pub const HARD_MAX_OVERLAP_REPORTS: usize = 2_000;

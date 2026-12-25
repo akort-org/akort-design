@@ -10,7 +10,7 @@ use super::encode::{
 use super::{BooleanStroke, DrawState};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, StrokeAlign};
-use crate::limits::{MAX_AST_DEPTH, MAX_RENDER_EDGE, MAX_RENDER_PIXELS};
+use crate::limits::{MAX_AST_DEPTH, MAX_RENDER_EDGE};
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule, PathVerb,
 };
@@ -346,14 +346,10 @@ pub(super) fn stroke_radii(
     }
 }
 
-/// `bounds` grown by `pad`, cut one empty pixel outside the uncropped frame so that its edges erode too; the CPU drops that border for oversized buffers.
+/// `bounds` grown by `pad`, cut one empty pixel outside the uncropped frame so that its edges erode too; the CPU has no room for that border along a side of full length.
 pub(super) fn stroke_area(bounds: PixelRect, pad: u32, frame: PixelRect) -> PixelRect {
     let grown = bounds.grown(pad);
-    let (full, cut) = (grown.size(), grown.intersect(frame).size());
-    let fits = full.map(|side| side <= MAX_RENDER_EDGE);
-    let [width, height] = [0, 1].map(|axis: usize| if fits[axis] { full[axis] } else { cut[axis] });
-    let oversized = u64::from(width) * u64::from(height) > MAX_RENDER_PIXELS;
-    let border = fits.map(|fits| i32::from(fits && !oversized));
+    let border = (grown.size()).map(|side| i32::from(side <= MAX_RENDER_EDGE));
     let limit = PixelRect {
         min: [0, 1].map(|axis: usize| frame.min[axis] - border[axis]),
         max: [0, 1].map(|axis: usize| frame.max[axis] + border[axis]),

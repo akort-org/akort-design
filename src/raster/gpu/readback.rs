@@ -20,6 +20,9 @@ const HOST_COPIES_PER_STAGING_BYTE: usize = if cfg!(target_arch = "wasm32") { 2 
 
 type MapResult = Result<(), wgpu::BufferAsyncError>;
 
+/// Bytes that are copied from the GPU at a time, because a whole picture may take half of the request budget.
+const READBACK_STRIP_BYTES: u32 = 64 * 1024 * 1024;
+
 /// Sizes of an RGBA8 image in a copy buffer whose rows are padded to 256 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RowLayout {
@@ -195,13 +198,26 @@ impl Future for MapSignal {
     }
 }
 
-/// Removes the row padding and keeps the pixels premultiplied.
-pub fn strip_row_pitch_premul(
+/// The pixels of `padded` without the padding of its rows.
+#[cfg(test)]
+pub(super) fn tight_rows(
     padded: &[u8],
     width: u32,
     height: u32,
     padded_bpr: u32,
 ) -> DesignResult<Vec<u8>> {
+    let mut tight = Vec::new();
+    append_rows(padded, width, height, padded_bpr, &mut tight).map(|()| tight)
+}
+
+/// Appends the pixels of `padded` without the padding of its rows.
+fn append_rows(
+    padded: &[u8],
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    tight: &mut Vec<u8>,
+) -> DesignResult<()> {
     let layout = RowLayout::new(width, height)?;
     let pitch = to_usize(u64::from(padded_bpr))?;
     let rows = to_usize(u64::from(height))?;
@@ -212,24 +228,10 @@ pub fn strip_row_pitch_premul(
             padded.len()
         )));
     }
-    let mut tight = Vec::with_capacity(layout.tight_bytes);
     for row in padded.chunks_exact(pitch).take(rows) {
         tight.extend_from_slice(&row[..layout.row_bytes]);
     }
-    Ok(tight)
-}
-
-/// Removes the row padding and converts to straight alpha by S5, colour above alpha included.
-pub fn strip_row_pitch_and_unpremultiply(
-    padded: &[u8],
-    width: u32,
-    height: u32,
-    padded_bpr: u32,
-    rounding: FigmaRounding,
-) -> DesignResult<Vec<u8>> {
-    let mut pixels = strip_row_pitch_premul(padded, width, height, padded_bpr)?;
-    unpremultiply_pixels(&mut pixels, rounding);
-    Ok(pixels)
+    Ok(())
 }
 
 // Rejects invalid copies here because wgpu would report them as a sticky uncaptured error.
@@ -264,11 +266,48 @@ pub async fn readback_texture_rgba_async(
     height: u32,
     straight: Option<FigmaRounding>,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let padded_bpr = RowLayout::new(width, height)?.padded_bpr;
+    let strip = (READBACK_STRIP_BYTES / padded_bpr).max(1);
+    let (size, budgets) = ([width, height], (vram, budget));
+    read_in_strips(ctx, budgets, texture, size, straight, strip).await
+}
+
+/// [`readback_texture_rgba_async`] that copies so many rows at a time.
+async fn read_in_strips(
+    ctx: &GpuContext,
+    (vram, budget): (&GpuVramBudget, &RequestMemoryBudget),
+    texture: &wgpu::Texture,
+    [width, height]: [u32; 2],
+    straight: Option<FigmaRounding>,
+    strip: u32,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     ensure_healthy(ctx)?;
-    let layout = RowLayout::new(width, height)?;
     validate_source(texture, width, height)?;
+    let tight_bytes = RowLayout::new(width, height)?.tight_bytes;
+    let output_res = budget.try_reserve(tight_bytes)?;
+    let mut pixels = Vec::with_capacity(tight_bytes);
+    for first in (0..height).step_by(strip as usize) {
+        let size = [width, strip.min(height - first)];
+        append_strip(ctx, (vram, budget), texture, first, size, &mut pixels).await?;
+    }
+    if let Some(rounding) = straight {
+        // S5, colour above alpha included.
+        unpremultiply_pixels(&mut pixels, rounding);
+    }
+    Ok((pixels, output_res))
+}
+
+/// Appends the rows of `size` from `first` on, premultiplied.
+async fn append_strip(
+    ctx: &GpuContext,
+    (vram, budget): (&GpuVramBudget, &RequestMemoryBudget),
+    texture: &wgpu::Texture,
+    first: u32,
+    [width, height]: [u32; 2],
+    pixels: &mut Vec<u8>,
+) -> DesignResult<()> {
+    let layout = RowLayout::new(width, height)?;
     ensure_buffer_size(ctx, &layout)?;
-    let output_res = budget.try_reserve(layout.tight_bytes)?;
     let charge = Arc::new(StagingCharge::new(
         StagingCharge::reserve_host(budget, &layout)?,
         vram.try_reserve(layout.staging_bytes)?,
@@ -285,7 +324,14 @@ pub async fn readback_texture_rgba_async(
             label: Some("akort-readback"),
         });
     encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
+        wgpu::TexelCopyTextureInfo {
+            origin: wgpu::Origin3d {
+                x: 0,
+                y: first,
+                z: 0,
+            },
+            ..texture.as_image_copy()
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &staging,
             layout: layout.copy_layout(height),
@@ -318,16 +364,12 @@ pub async fn readback_texture_rgba_async(
         .slice(..)
         .get_mapped_range()
         .map_err(|error| DesignError::Render(format!("GPU readback range failed: {error}")))?;
-    let bpr = layout.padded_bpr;
-    let pixels = match straight {
-        Some(rounding) => strip_row_pitch_and_unpremultiply(&view, width, height, bpr, rounding),
-        None => strip_row_pitch_premul(&view, width, height, bpr),
-    };
+    let appended = append_rows(&view, width, height, layout.padded_bpr, pixels);
     drop(view);
     staging.unmap();
     drop(staging);
     drop(charge);
-    Ok((pixels?, output_res))
+    appended
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -427,22 +469,21 @@ mod tests {
         let staging = padded(&pixels);
         assert_eq!(staging.len(), 1536);
         assert_eq!(
-            strip_row_pitch_premul(&staging, WIDTH, HEIGHT, 256).unwrap(),
+            tight_rows(&staging, WIDTH, HEIGHT, 256).unwrap(),
             pixels.as_flattened()
         );
         for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
-            assert_eq!(
-                strip_row_pitch_and_unpremultiply(&staging, WIDTH, HEIGHT, 256, rounding).unwrap(),
-                straight(rounding)
-            );
+            let mut pixels = pixels.as_flattened().to_vec();
+            unpremultiply_pixels(&mut pixels, rounding);
+            assert_eq!(pixels, straight(rounding));
         }
     }
 
     #[test]
     fn colour_above_alpha_becomes_255_even_without_alpha() {
         for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
-            let padded = [65, 64, 0, 64, 1, 0, 9, 0];
-            let out = strip_row_pitch_and_unpremultiply(&padded, 2, 1, 8, rounding).unwrap();
+            let mut out = [65, 64, 0, 64, 1, 0, 9, 0];
+            unpremultiply_pixels(&mut out, rounding);
             assert_eq!(out, [255, 255, 0, 64, 255, 0, 255, 0], "{rounding}");
         }
     }
@@ -452,7 +493,7 @@ mod tests {
         for (len, width, height, pitch) in [(1535, 37, 6, 256), (1536, 37, 6, 147), (0, 1, 1, 4)] {
             let bytes = vec![0; len];
             assert!(matches!(
-                strip_row_pitch_premul(&bytes, width, height, pitch),
+                tight_rows(&bytes, width, height, pitch),
                 Err(DesignError::Internal(_))
             ));
         }
@@ -556,6 +597,22 @@ mod tests {
             assert_eq!((budget.current_bytes(), vram.current_bytes()), (888, 0));
             drop(reservation);
             assert_eq!(budget.current_bytes(), 0);
+        }
+
+        // Strips of one, four and all rows; the staging of the first two needs less memory.
+        for (strip, staging) in [(1, 256), (4, 4 * 256), (6, 1536), (9, 1536)] {
+            let budget = RequestMemoryBudget::new(888 + staging);
+            let read = |budget| {
+                let size = [WIDTH, HEIGHT];
+                let read = read_in_strips(&ctx, (vram, budget), &texture, size, None, strip);
+                futures_executor::block_on(read)
+            };
+            let (bytes, reservation) = read(&budget).unwrap();
+            assert_eq!(bytes, pixels.as_flattened(), "{strip}");
+            drop(reservation);
+            assert_eq!((budget.current_bytes(), vram.current_bytes()), (0, 0));
+            assert!(read(&RequestMemoryBudget::new(888 + staging - 1)).is_err());
+            assert_eq!(vram.current_bytes(), 0);
         }
     }
 }

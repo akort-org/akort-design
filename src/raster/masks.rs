@@ -3,7 +3,7 @@ use tiny_skia::{Mask, Transform};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{AkDesignDocument, BooleanOp, NodeKind, NodeRecord, ResolvedView};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
-use crate::limits::{MAX_AST_DEPTH, MAX_RENDER_EDGE, MAX_RENDER_PIXELS};
+use crate::limits::{MAX_AST_DEPTH, MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE};
 
 use super::boolean_operands::operand;
 use super::{
@@ -189,8 +189,8 @@ pub(crate) fn rasterize_boolean_mask_coverage(
     let mut px_w = (bw * scale).ceil().clamp(1.0, max_edge_f) as u32;
     let mut px_h = (bh * scale).ceil().clamp(1.0, max_edge_f) as u32;
     let total_px = u64::from(px_w) * u64::from(px_h);
-    if total_px > MAX_RENDER_PIXELS {
-        let down = ((MAX_RENDER_PIXELS as f64) / (total_px as f64)).sqrt() as f32;
+    if total_px > MAX_CPU_RENDER_PIXELS {
+        let down = ((MAX_CPU_RENDER_PIXELS as f64) / (total_px as f64)).sqrt() as f32;
         px_w = ((px_w as f32) * down).floor().clamp(1.0, max_edge_f) as u32;
         px_h = ((px_h as f32) * down).floor().clamp(1.0, max_edge_f) as u32;
     }

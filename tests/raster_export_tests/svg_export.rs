@@ -542,3 +542,41 @@ fn f60_svg_export_parity_and_explicit_capability_diagnostics() {
             .any(|d| d.code == "SvgBlendModeApproximation")
     );
 }
+
+#[test]
+fn a_boolean_mask_with_fewer_pixels_than_its_size_is_reported() {
+    // One mask is too long, one has too many pixels, and one fits.
+    for (size, reported) in [
+        ([20_000.0, 4.0], true),
+        ([6_000.0, 6_000.0], true),
+        ([400.0, 400.0], false),
+    ] {
+        let [w, h]: [f32; 2] = size;
+        let mut union = make_node("union", NodeKind::BooleanOperation, 0.0, 0.0, w, h);
+        union.boolean_op = Some(BooleanOp::Union);
+        union.fills.push(solid_paint(0.2, 0.5, 0.8, 1.0));
+        let mut doc = AkDesignDocument::default();
+        // More operands than the export keeps as nested masks.
+        for i in 0..20 {
+            let bar = make_node(&format!("bar{i}"), NodeKind::Rectangle, 0.0, 0.0, w, h);
+            union.children.push(bar.id.clone());
+            doc.nodes.insert(bar.id.clone(), bar);
+        }
+        doc.nodes.insert(union.id.clone(), union);
+        let svg = export_svg_with_budget(
+            &doc,
+            &NodeId::new("union"),
+            &ResolvedView::default(),
+            &MockAssets::new(),
+            &MockTextShaper::new(),
+            &MockIcons,
+            &RequestMemoryBudget::default(),
+        )
+        .unwrap();
+        let shrunk = svg
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "BooleanMaskDownscaled" && d.node_id.as_deref() == Some("union"));
+        assert_eq!(shrunk.count(), usize::from(reported), "{size:?}");
+    }
+}

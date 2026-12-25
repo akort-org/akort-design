@@ -31,11 +31,11 @@ fn budget_rejects_oversized_render_surface_before_alloc() {
     let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
     let err = r
         .render_node(&NodeId::new("big"), &RasterOptions::default())
-        .expect_err("surface > MAX_RENDER_PIXELS must fail");
+        .expect_err("surface > MAX_CPU_RENDER_PIXELS must fail");
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
-            limit: "MAX_RENDER_PIXELS",
+            limit: "MAX_CPU_RENDER_PIXELS",
             actual: 33_562_624,
             max: 33_554_432,
         }

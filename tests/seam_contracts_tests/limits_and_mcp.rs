@@ -72,7 +72,8 @@ fn limits_frozen_values() {
     assert_eq!(d.max_instance_depth, limits::MAX_INSTANCE_DEPTH);
     assert_eq!(limits::MAX_RENDER_EDGE, 16_384);
     assert_eq!(d.max_render_edge, limits::MAX_RENDER_EDGE);
-    assert_eq!(limits::MAX_RENDER_PIXELS, 33_554_432);
+    assert_eq!(limits::MAX_RENDER_PIXELS, 67_108_864);
+    assert_eq!(limits::MAX_CPU_RENDER_PIXELS, 33_554_432);
     assert_eq!(d.max_render_pixels, limits::MAX_RENDER_PIXELS);
     assert_eq!(limits::MAX_PEAK_REQUEST_BYTES, 512 * 1024 * 1024);
     assert_eq!(d.max_peak_request_bytes, limits::MAX_PEAK_REQUEST_BYTES);
@@ -102,7 +103,7 @@ fn raised_image_render_and_peak_caps_agree_across_profiles() {
         assert_eq!(l.max_image_edge, 16_384);
         assert_eq!(l.max_image_decoded_bytes, 128 * 1024 * 1024);
         assert_eq!(l.max_render_edge, 16_384);
-        assert_eq!(l.max_render_pixels, 33_554_432);
+        assert_eq!(l.max_render_pixels, 67_108_864);
         assert_eq!(l.max_peak_request_bytes, 512 * 1024 * 1024);
     }
 }

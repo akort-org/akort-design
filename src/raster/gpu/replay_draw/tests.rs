@@ -13,7 +13,7 @@ use super::*;
 use crate::ir::{
     BooleanOp, ColorRgba, FigmaRounding, ImageFilters, ImageScaleMode, StrokeCap, StrokeJoin,
 };
-use crate::limits::MAX_RENDER_PIXELS;
+use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
     BooleanExpr, DisplayListBuilder, PackedGradientStop, PaintCmd, PathVerb, Placement,
@@ -600,14 +600,15 @@ fn boolean_strokes_round_and_pad_like_the_cpu() {
     assert_eq!(stroke_area(inner, 3, frame), rect([7, 7], [23, 23]));
     let bleeding = rect([0, 2], [40, 24]);
     assert_eq!(stroke_area(bleeding, 5, frame), rect([-1, -1], [41, 25]));
-    // At the pixel limit the CPU's buffer has no room for the border.
-    let size = [8192_u32, 4096];
+    // The canvas of a large picture has more pixels than any surface of the CPU, and still its border.
+    let large = rect([0, 0], [11_520, 8_560]);
     assert_eq!(
-        size.map(u64::from).iter().product::<u64>(),
-        MAX_RENDER_PIXELS
+        stroke_area(large, 2, large),
+        rect([-1, -1], [11_521, 8_561])
     );
-    let full = rect([0, 0], [8192, 4096]);
-    assert_eq!(stroke_area(full, 2, full), full);
+    let edge = MAX_RENDER_EDGE as i32;
+    let longest = rect([0, 0], [edge, 100]);
+    assert_eq!(stroke_area(longest, 2, longest), rect([0, -1], [edge, 101]));
     // A cropped frame begins inside of what it would be, where nothing ends.
     let uncropped = rect([-30, -500], [40, 24]);
     let shape = rect([-30, -500], [4, 4]);

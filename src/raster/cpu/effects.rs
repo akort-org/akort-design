@@ -2,7 +2,7 @@ use tiny_skia::{IntRect, Mask, Pixmap, PremultipliedColorU8};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
-use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
+use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, MemoryReservation};
 use crate::raster::coverage::{Passes, Shape};
 use crate::raster::cpu::ReplayView;
 use crate::raster::cpu::replay::shape;
@@ -299,7 +299,7 @@ impl CpuTinySkiaBackend<'_> {
         if wh > MAX_RENDER_EDGE {
             (work.min_y, work.max_y) = (region.min_y, region.max_y);
         }
-        if u64::from(work.width()) * u64::from(work.height()) > MAX_RENDER_PIXELS {
+        if u64::from(work.width()) * u64::from(work.height()) > MAX_CPU_RENDER_PIXELS {
             work = region;
         }
         let (w, h) = (work.width(), work.height());
@@ -308,7 +308,7 @@ impl CpuTinySkiaBackend<'_> {
                 code: "InnerShadowRegionClipped".to_owned(),
                 node_id: None,
                 message: format!(
-                    "inner shadow needs a {ww}x{wh}px work area (limits {MAX_RENDER_EDGE}px per side, {MAX_RENDER_PIXELS}px in all); drawn from {w}x{h}px of it, so it may look wrong"
+                    "inner shadow needs a {ww}x{wh}px work area (limits {MAX_RENDER_EDGE}px per side, {MAX_CPU_RENDER_PIXELS}px in all); drawn from {w}x{h}px of it, so it may look wrong"
                 ),
             };
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);

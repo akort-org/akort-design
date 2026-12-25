@@ -471,6 +471,7 @@ impl<'a> SvgExportContext<'a> {
             else {
                 return Ok(None);
             };
+            self.report_shrunk_mask(&occ.node, [bw, bh], [px_w, px_h]);
             let cell_w = bw.max(1.0) / (px_w as f32);
             let cell_h = bh.max(1.0) / (px_h as f32);
             let row_w = px_w as usize;

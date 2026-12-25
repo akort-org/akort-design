@@ -6,15 +6,49 @@ use tiny_skia::{Mask, Pixmap, PremultipliedColorU8};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, ResolvedRenderBackend, RgbaImage};
 use crate::limits::{
-    MAX_IMAGE_DECODED_BYTES, MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation,
-    RequestMemoryBudget,
+    MAX_CPU_RENDER_PIXELS, MAX_IMAGE_DECODED_BYTES, MAX_RENDER_EDGE, MAX_RENDER_PIXELS,
+    MemoryReservation, RequestMemoryBudget,
 };
 
 use super::exact::unpremultiply_pixels;
 use super::{FigmaRounding, RasterOptions, RasterOutput};
 
-pub const MAX_SURFACE_BYTES: usize = (MAX_RENDER_PIXELS as usize) * 4;
+/// Bytes of the largest surface of the CPU.
+pub const MAX_SURFACE_BYTES: usize = (MAX_CPU_RENDER_PIXELS as usize) * 4;
 pub const MAX_DECODED_IMAGE_BUFFER_BYTES: usize = MAX_IMAGE_DECODED_BYTES;
+
+/// Most pixels of one picture, by the backend that draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PixelLimit {
+    pub(crate) name: &'static str,
+    pub(crate) max: u64,
+}
+
+impl PixelLimit {
+    pub(crate) const CPU: Self = Self {
+        name: "MAX_CPU_RENDER_PIXELS",
+        max: MAX_CPU_RENDER_PIXELS,
+    };
+    pub(crate) const GPU: Self = Self {
+        name: "MAX_RENDER_PIXELS",
+        max: MAX_RENDER_PIXELS,
+    };
+
+    /// The number of pixels, if both the sides and that are within the limits.
+    pub(crate) fn check(self, size: [u32; 2]) -> DesignResult<usize> {
+        let exceeded = |limit, actual, max| Err(DesignError::LimitExceeded { limit, actual, max });
+        let [width, height] = size.map(u64::from);
+        let longest = width.max(height);
+        if longest > u64::from(MAX_RENDER_EDGE) {
+            return exceeded("MAX_RENDER_EDGE", longest, u64::from(MAX_RENDER_EDGE));
+        }
+        let pixels = width * height;
+        match usize::try_from(pixels) {
+            Ok(fitting) if pixels <= self.max => Ok(fitting),
+            _ => exceeded(self.name, pixels, self.max),
+        }
+    }
+}
 
 pub(crate) fn alloc_budgeted_pixmap(
     budget: &RequestMemoryBudget,
@@ -26,37 +60,8 @@ pub(crate) fn alloc_budgeted_pixmap(
             "render surface dimensions must be non-zero".to_owned(),
         ));
     }
-    if width > MAX_RENDER_EDGE {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_RENDER_EDGE",
-            actual: u64::from(width),
-            max: u64::from(MAX_RENDER_EDGE),
-        });
-    }
-    if height > MAX_RENDER_EDGE {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_RENDER_EDGE",
-            actual: u64::from(height),
-            max: u64::from(MAX_RENDER_EDGE),
-        });
-    }
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels > MAX_RENDER_PIXELS {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_RENDER_PIXELS",
-            actual: pixels,
-            max: MAX_RENDER_PIXELS,
-        });
-    }
-    let bytes = usize::try_from(pixels.saturating_mul(4)).unwrap_or(usize::MAX);
-    if bytes > MAX_SURFACE_BYTES {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_SURFACE_BYTES",
-            actual: bytes as u64,
-            max: MAX_SURFACE_BYTES as u64,
-        });
-    }
-    let reservation = budget.try_reserve(bytes)?;
+    let pixels = PixelLimit::CPU.check([width, height])?;
+    let reservation = budget.try_reserve(pixels.saturating_mul(4))?;
     let pixmap = Pixmap::new(width, height).ok_or_else(|| {
         DesignError::Render(format!("failed to allocate {width}x{height} pixmap"))
     })?;
@@ -73,23 +78,8 @@ pub(crate) fn alloc_budgeted_mask(
             "mask dimensions must be non-zero".to_owned(),
         ));
     }
-    if width > MAX_RENDER_EDGE || height > MAX_RENDER_EDGE {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_RENDER_EDGE",
-            actual: u64::from(width.max(height)),
-            max: u64::from(MAX_RENDER_EDGE),
-        });
-    }
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels > MAX_RENDER_PIXELS {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_RENDER_PIXELS",
-            actual: pixels,
-            max: MAX_RENDER_PIXELS,
-        });
-    }
-    let bytes = usize::try_from(pixels).unwrap_or(usize::MAX);
-    let reservation = budget.try_reserve(bytes)?;
+    let pixels = PixelLimit::CPU.check([width, height])?;
+    let reservation = budget.try_reserve(pixels)?;
     let mask = Mask::new(width, height)
         .ok_or_else(|| DesignError::Render(format!("failed to allocate {width}x{height} mask")))?;
     Ok((mask, reservation))

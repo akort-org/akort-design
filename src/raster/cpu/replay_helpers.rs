@@ -4,7 +4,7 @@ use tiny_skia::{Mask, Point};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{StrokeAlign, Transform2D};
-use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
+use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, MemoryReservation};
 use crate::raster::coverage::Shape;
 use crate::raster::cpu::effects::ResolvedBgBlur;
 use crate::raster::cpu::{BooleanCoverage, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
@@ -61,7 +61,7 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(None);
         }
         if ((buf_max_x - buf_min_x) as u64).saturating_mul((buf_max_y - buf_min_y) as u64)
-            > MAX_RENDER_PIXELS
+            > MAX_CPU_RENDER_PIXELS
         {
             buf_min_x = (bx0_i - pad_i64).max(0);
             buf_max_x = (bx1_i + pad_i64).min(cw_i64);

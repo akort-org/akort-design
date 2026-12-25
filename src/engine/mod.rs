@@ -56,8 +56,8 @@ use crate::limits::{
 use crate::linker::sha256_hex;
 use crate::lint::{LintConfig, LintReport, OverlapAnalysis};
 use crate::raster::{
-    RasterOptions, RasterOutput, compute_page_crop_bounds, diff_rgba_with_bounds_precharged,
-    resolve_standalone_target,
+    PixelLimit, RasterOptions, RasterOutput, compute_page_crop_bounds,
+    diff_rgba_with_bounds_precharged, pixel_limit, resolve_standalone_target,
 };
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
 use crate::variables::merge_theme_overlays_for_doc;
@@ -608,14 +608,16 @@ pub(super) fn enforce_render_limits_before_raster(
             max: u64::from(limits.max_render_edge),
         });
     }
-    let pixels = u64::from(px_w) * u64::from(px_h);
-    if pixels > limits.max_render_pixels {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_RENDER_PIXELS",
-            actual: pixels,
+    let of_backend = pixel_limit(req.backend);
+    let limit = if limits.max_render_pixels < of_backend.max {
+        PixelLimit {
             max: limits.max_render_pixels,
-        });
-    }
+            ..PixelLimit::GPU
+        }
+    } else {
+        of_backend
+    };
+    limit.check([px_w, px_h])?;
     enforce_image_limits(assets, limits)
 }
 

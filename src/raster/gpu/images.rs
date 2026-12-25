@@ -464,7 +464,7 @@ mod tests {
     use super::*;
     use crate::raster::cpu::test_assets::failing_assets;
     use crate::raster::display_list::record_icons::icon_usvg_options;
-    use crate::raster::gpu::readback::strip_row_pitch_premul;
+    use crate::raster::gpu::readback::tight_rows;
 
     const MIB: usize = 1024 * 1024;
 
@@ -514,10 +514,7 @@ mod tests {
         for (offset, row) in padded_rows(&layout, &pixels) {
             staging[offset..offset + row.len()].copy_from_slice(row);
         }
-        assert_eq!(
-            strip_row_pitch_premul(&staging, 37, 3, 256).unwrap(),
-            pixels
-        );
+        assert_eq!(tight_rows(&staging, 37, 3, 256).unwrap(), pixels);
     }
 
     #[test]

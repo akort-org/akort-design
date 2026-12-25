@@ -41,7 +41,7 @@ pub use surface::{
     MAX_DECODED_IMAGE_BUFFER_BYTES, MAX_SURFACE_BYTES, encode_rgba_png_deterministic,
     encode_rgba_png_deterministic_budgeted,
 };
-pub(crate) use surface::{alloc_budgeted_mask, alloc_budgeted_pixmap};
+pub(crate) use surface::{PixelLimit, alloc_budgeted_mask, alloc_budgeted_pixmap};
 pub use svg_export::{SvgExportOutput, export_svg, export_svg_with_assets, export_svg_with_budget};
 use transforms::StandaloneTarget;
 pub(crate) use transforms::{
@@ -108,6 +108,28 @@ const GPU_UNAVAILABLE: Option<&str> = if cfg!(not(feature = "gpu")) {
 } else {
     None
 };
+
+/// What a picture for `backend` must keep to, before it is known whether a GPU fails.
+pub(crate) fn pixel_limit(backend: RenderBackend) -> PixelLimit {
+    if backend == RenderBackend::Cpu || GPU_UNAVAILABLE.is_some() {
+        PixelLimit::CPU
+    } else {
+        PixelLimit::GPU
+    }
+}
+
+/// Whether the CPU may draw a picture that the GPU failed to draw; the error names both limits.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn ensure_cpu_can_replace_gpu(size: [u32; 2], failed: &DesignError) -> DesignResult<()> {
+    if PixelLimit::CPU.check(size).is_ok() {
+        return Ok(());
+    }
+    let ([width, height], [cpu, gpu]) = (size, [PixelLimit::CPU, PixelLimit::GPU]);
+    Err(DesignError::Render(format!(
+        "the GPU failed to draw {width}x{height} px ({failed}), and that is too large for the CPU: {} is {}, {} is {}",
+        cpu.name, cpu.max, gpu.name, gpu.max
+    )))
+}
 
 fn ensure_backend_available(backend: RenderBackend) -> DesignResult<()> {
     match GPU_UNAVAILABLE {
@@ -382,8 +404,9 @@ impl<'a> Rasterizer<'a> {
         let (_, _, base_w, base_h) = crop_bounds;
         let (width, height, scale) =
             surface::compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
-        // Enforces the CPU surface limits before recording; the lazily zeroed pixels are never touched.
-        drop(alloc_budgeted_pixmap(&opts.budget, width, height)?);
+        // Refuses what cannot fit before anything is recorded.
+        let pixels = PixelLimit::GPU.check([width, height])?;
+        drop(opts.budget.try_reserve(pixels.saturating_mul(4))?);
         let (display_list, recorded) = record()?;
         // The list may be recorded relative to another origin than `crop_bounds`.
         let [crop_x, crop_y, ..] = display_list.crop_bounds;
@@ -413,6 +436,7 @@ impl<'a> Rasterizer<'a> {
         let (pixels, pixels_res) = match rendered {
             Ok(rendered) => rendered,
             Err(err) if opts.backend == RenderBackend::Auto => {
+                ensure_cpu_can_replace_gpu([width, height], &err)?;
                 return self.render_surface_with_banded_supersample(
                     crop_bounds,
                     background,
@@ -717,6 +741,45 @@ mod tests {
         assert_eq!(output.backend_used, ResolvedRenderBackend::Cpu);
         assert_eq!(count(&output, "GpuFallbackToCpu"), 0);
         assert_eq!(count(&output, "CpuRenderApproximation"), 0);
+    }
+
+    #[test]
+    fn each_backend_has_its_own_most_pixels() {
+        const {
+            assert!(PixelLimit::CPU.max < PixelLimit::GPU.max);
+        }
+        let error = |limit: PixelLimit, size| limit.check(size).unwrap_err().to_string();
+        assert_eq!(PixelLimit::CPU.check([8192, 4096]).unwrap(), 33_554_432);
+        assert_eq!(PixelLimit::GPU.check([8192, 8192]).unwrap(), 67_108_864);
+        assert!(error(PixelLimit::CPU, [8192, 4097]).contains("MAX_CPU_RENDER_PIXELS"));
+        let too_large = error(PixelLimit::GPU, [8192, 8193]);
+        assert!(too_large.contains("for MAX_RENDER_PIXELS: actual 67117056 > max 67108864"));
+        assert!(error(PixelLimit::GPU, [16_385, 1]).contains("MAX_RENDER_EDGE"));
+        assert!(error(PixelLimit::GPU, [u32::MAX; 2]).contains("MAX_RENDER_EDGE"));
+
+        assert_eq!(pixel_limit(RenderBackend::Cpu), PixelLimit::CPU);
+        let blocking_gpu = cfg!(all(feature = "gpu", not(target_arch = "wasm32")));
+        let of_gpu = [PixelLimit::CPU, PixelLimit::GPU][usize::from(blocking_gpu)];
+        for backend in [RenderBackend::Gpu, RenderBackend::Auto] {
+            assert_eq!(pixel_limit(backend), of_gpu, "{backend}");
+        }
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_failed_gpu_is_replaced_only_where_the_cpu_may_draw() {
+        let failed = DesignError::Render("GPU device lost".to_owned());
+        assert!(ensure_cpu_can_replace_gpu([8192, 4096], &failed).is_ok());
+        let error = ensure_cpu_can_replace_gpu([8192, 4097], &failed).unwrap_err();
+        let error = error.to_string();
+        for part in [
+            "8192x4097",
+            "GPU device lost",
+            "MAX_CPU_RENDER_PIXELS is 33554432",
+            ", MAX_RENDER_PIXELS is 67108864",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
     }
 
     #[test]

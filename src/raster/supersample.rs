@@ -5,7 +5,7 @@ use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ColorRgba, NodeId, OccurrenceId, ResolvedRenderBackend,
     ResolvedView, cpu_approximation_diag, extend_diagnostics_dedup,
 };
-use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
+use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, RequestMemoryBudget};
 
 use super::coverage::Passes;
 use super::cpu::{CpuReplayParams, CpuTinySkiaBackend};
@@ -95,7 +95,7 @@ fn plan_bands(
         .max(min_band_bytes.saturating_mul(2))
         .min(available);
     let max_ss_h = (cap / row_bytes)
-        .min((MAX_RENDER_PIXELS / u64::from(ss_w)) as usize)
+        .min((MAX_CPU_RENDER_PIXELS / u64::from(ss_w)) as usize)
         .min(MAX_RENDER_EDGE as usize) as u32;
 
     if let Some(full_ss_h) = px_h.checked_mul(factor)

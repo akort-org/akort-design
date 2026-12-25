@@ -453,6 +453,18 @@ impl<'a> SvgExportContext<'a> {
         self.report("BooleanStrokeApproximation", message, node);
     }
 
+    /// Reports a mask with fewer pixels than the `size` of its Boolean asks for.
+    pub(super) fn report_shrunk_mask(&mut self, node: &NodeRecord, size: [f32; 2], px: [u32; 2]) {
+        let [w, h] = size.map(|side| side.max(1.0).ceil());
+        if w > px[0] as f32 || h > px[1] as f32 {
+            let message = format!(
+                "the mask of this Boolean needs {w}x{h} px and is drawn with {}x{} px, the most that the CPU may, so its edges are coarser",
+                px[0], px[1]
+            );
+            self.report("BooleanMaskDownscaled", message, node);
+        }
+    }
+
     fn emit_boolean_operation(
         &mut self,
         node: &NodeRecord,

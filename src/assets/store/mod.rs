@@ -186,7 +186,9 @@ impl WorkspaceAssetStore {
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
         let referenced = collect_referenced_asset_hashes(doc);
-        load_from_fs_filtered(fs, Some(&referenced), limits, budget)
+        let mut store = load_from_fs_filtered(fs, Some(&referenced), limits, budget)?;
+        register_thumbnails(&mut store.inner, doc);
+        Ok(store)
     }
 
     /// Verifies every referenced image one at a time and registers it as a streamed asset, so no image bytes stay in memory.
@@ -224,6 +226,7 @@ impl WorkspaceAssetStore {
                 Ok(())
             },
         )?;
+        register_thumbnails(&mut inner, doc);
         Ok(Self::from_asset_store(inner))
     }
 
@@ -291,6 +294,16 @@ impl AssetLookup for WorkspaceAssetStore {
         self.inner
             .thumbnail_of(sha256)
             .or_else(|| normalize_asset_hash(sha256).and_then(|key| self.inner.thumbnail_of(&key)))
+    }
+}
+
+/// Pairs the loaded images with the reduced ones that their file held beside them.
+fn register_thumbnails(assets: &mut AssetStore, doc: &AkDesignDocument) {
+    let pairs = doc.preserved.iter().flat_map(|p| &p.image_thumbnails);
+    for (image, thumbnail) in pairs {
+        if assets.contains(image) && assets.contains(thumbnail) {
+            assets.register_thumbnail(image, thumbnail);
+        }
     }
 }
 

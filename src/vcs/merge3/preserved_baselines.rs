@@ -491,6 +491,7 @@ pub(super) fn remap_single_preserved(
         shared_plugin_data: remap_wire_guid_map(&src.shared_plugin_data, guid_remap),
         preserved_videos: src.preserved_videos.clone(),
         asset_wire_to_sha256: src.asset_wire_to_sha256.clone(),
+        image_thumbnails: src.image_thumbnails.clone(),
         source_to_wire,
         baseline_node_digests,
         baseline_collection_digests,

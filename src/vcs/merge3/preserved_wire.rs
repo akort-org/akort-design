@@ -952,6 +952,11 @@ pub(super) fn merge_preserved(
                     &o.asset_wire_to_sha256,
                     &t.asset_wire_to_sha256,
                 ),
+                image_thumbnails: merge_preserved_map(
+                    b_opt.map(|b| &b.image_thumbnails),
+                    &o.image_thumbnails,
+                    &t.image_thumbnails,
+                ),
                 source_to_wire: baselines.source_to_wire,
                 baseline_node_digests: baselines.baseline_node_digests,
                 baseline_collection_digests: baselines.baseline_collection_digests,

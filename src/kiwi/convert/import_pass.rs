@@ -687,6 +687,13 @@ pub(super) fn import_fig_inner(
         }
     }
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
+    let held = |(_, thumbnail): &(&String, &String)| assets.contains(thumbnail);
+    for (image, thumbnail) in assets.thumbnails.iter().filter(held) {
+        let bytes = THUMBNAIL_ENTRY_BYTES + image.len() + thumbnail.len();
+        reserve_additional(budget, &mut media_reservation, bytes)?;
+        let names = (image.clone(), thumbnail.clone());
+        preserved.image_thumbnails.extend([names]);
+    }
     if let Some(target) = file
         .as_ref()
         .and_then(|file| file.unplaced_target.as_deref())

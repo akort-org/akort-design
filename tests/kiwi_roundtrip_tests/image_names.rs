@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use akort_design::assets::figma_image_name;
+use akort_design::engine::DesignEngine;
 use akort_design::ir::{
     AkDesignDocument, AssetSnapshot, AssetStore, ImageScaleMode, NodeId, NodeKind, NodeRecord,
     PageMeta, Paint, PaintKind, PreservedFigData, Stroke,
@@ -13,6 +14,7 @@ use akort_design::kiwi::{
     read_zip_archive,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
+use tempfile::TempDir;
 
 use crate::common::sha256_hex;
 
@@ -193,4 +195,35 @@ fn an_old_file_of_ours_gets_names_that_figma_accepts() {
     imported.preserved = Some(preserved.into());
     let again = compile_fig(&imported, &images, None).unwrap();
     assert_eq!(assert_figma_accepts(&again).len(), 4);
+}
+
+/// The reduced image that Figma keeps beside a large one is named by the paint alone.
+#[test]
+fn the_reduced_image_of_a_paint_survives_a_project_as_text() {
+    let (doc, mut assets) = document();
+    let reduced = png([2, 2]);
+    let hash = sha256_hex(&reduced);
+    assets.insert(hash.clone(), reduced.clone(), AssetSnapshot::default());
+    assets.register_thumbnail(sha256_hex(&png(SIZES[1])), hash);
+    let fig = compile_fig(&doc, &assets, None).unwrap();
+    let source = assert_figma_accepts(&fig);
+    assert!(source.iter().any(|(_, bytes)| *bytes == reduced));
+    for split in [false, true] {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("in.fig"), &fig).unwrap();
+        let engine = DesignEngine::new(dir.path()).unwrap();
+        let (report, entry) = if split {
+            (engine.split_import("in.fig"), "akdesign.toml")
+        } else {
+            (engine.import("in.fig", "doc"), "doc.akdesign")
+        };
+        report.unwrap();
+        let path = engine
+            .compile_to_fig_reported(entry, None, None)
+            .unwrap()
+            .0
+            .path;
+        let built = std::fs::read(dir.path().join(path)).unwrap();
+        assert_eq!(assert_figma_accepts(&built), source, "split: {split}");
+    }
 }

@@ -118,6 +118,9 @@ pub struct PreservedFigData {
     pub preserved_videos: BTreeMap<String, String>,
     #[serde(default)]
     pub asset_wire_to_sha256: BTreeMap<String, String>,
+    /// SHA-256 of an image to that of the reduced image the file holds beside it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_thumbnails: BTreeMap<String, String>,
     #[serde(default)]
     pub source_to_wire: BTreeMap<NodeId, WireGuid>,
     #[serde(default)]
@@ -284,6 +287,7 @@ impl PreservedFigData {
 
         total = total.saturating_add(estimate_string_map_bytes(&self.preserved_videos));
         total = total.saturating_add(estimate_string_map_bytes(&self.asset_wire_to_sha256));
+        total = total.saturating_add(estimate_string_map_bytes(&self.image_thumbnails));
 
         total = total.saturating_add(btree_base(self.source_to_wire.is_empty()));
         for key in self.source_to_wire.keys() {
@@ -463,6 +467,9 @@ pub struct LegacyPreservedEnvelope {
     pub preserved_videos: BTreeMap<String, String>,
     #[serde(default)]
     pub asset_wire_to_sha256: BTreeMap<String, String>,
+    /// SHA-256 of an image to that of the reduced image the file holds beside it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_thumbnails: BTreeMap<String, String>,
     #[serde(default)]
     pub source_to_wire: BTreeMap<NodeId, WireGuid>,
     #[serde(default)]

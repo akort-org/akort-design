@@ -48,6 +48,7 @@ impl Section {
             b"shared_plugin_data" => Self::SharedPluginData,
             b"preserved_videos"
             | b"asset_wire_to_sha256"
+            | b"image_thumbnails"
             | b"baseline_node_digests"
             | b"baseline_collection_digests"
             | b"baseline_variable_digests"
@@ -808,6 +809,7 @@ mod tests {
                 &mut preserved.baseline_variable_digests,
                 &mut preserved.baseline_style_digests,
                 &mut preserved.asset_wire_to_sha256,
+                &mut preserved.image_thumbnails,
             ] {
                 map.insert(format!("name {i}"), digest.clone());
             }

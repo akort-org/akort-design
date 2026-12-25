@@ -521,6 +521,7 @@ fn merge_preserved(
         shared_plugin_data,
         preserved_videos,
         asset_wire_to_sha256,
+        image_thumbnails,
         source_to_wire,
         baseline_node_digests,
         baseline_collection_digests,
@@ -650,6 +651,7 @@ fn merge_preserved(
     }
     extend_missing(&mut dst_mut.preserved_videos, preserved_videos);
     extend_missing(&mut dst_mut.asset_wire_to_sha256, asset_wire_to_sha256);
+    extend_missing(&mut dst_mut.image_thumbnails, image_thumbnails);
     extend_missing(&mut dst_mut.source_to_wire, source_to_wire);
 
     drop(incoming_guard);

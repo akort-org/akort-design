@@ -85,6 +85,22 @@ pub fn collect_asset_references(doc: &AkDesignDocument) -> Vec<AssetReference> {
             );
         }
     }
+    if let Some(preserved) = &doc.preserved {
+        let thumbnails: Vec<_> = refs
+            .iter()
+            .filter_map(|image| {
+                let hash = image.normalized_hash.as_ref()?;
+                let thumbnail = preserved.image_thumbnails.get(hash)?;
+                Some(AssetReference {
+                    raw: thumbnail.clone(),
+                    normalized_hash: normalize_asset_hash(thumbnail),
+                    node_id: image.node_id.clone(),
+                    location: format!("{}.thumbnail", image.location),
+                })
+            })
+            .collect();
+        refs.extend(thumbnails);
+    }
     refs
 }
 

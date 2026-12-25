@@ -1,6 +1,8 @@
 use super::super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
 use super::*;
-use crate::ir::{BlendMode, Effect, ResolvedView, Stroke, StrokeAlign};
+use crate::ir::{
+    BlendMode, ColorRgba, Effect, GradientStop, PaintKind, ResolvedView, Stroke, StrokeAlign,
+};
 use crate::raster::display_list::DisplayList;
 
 const BOX: [f32; 4] = [10.0, 20.0, 40.0, 30.0];
@@ -100,4 +102,29 @@ fn a_mode_blends_the_blur_and_what_lies_on_it_as_one_layer() {
     // Such a layer fades over the blurred canvas.
     let faded = ["begin", "iso", "fill", "uniso", "end"];
     assert_eq!(glass(BlendMode::Normal, 0.5), faded);
+}
+
+/// Read from the cell `gf-clear` of `N4-glass`, whose gradient ends clear.
+#[test]
+fn a_glass_with_a_gradient_is_no_plain_rectangle() {
+    let stops = [(0.0, 0.6), (1.0, 0.0)].map(|(position, a)| GradientStop {
+        position,
+        color: ColorRgba::new(1.0, 1.0, 1.0, a),
+        token_ref: None,
+    });
+    let mut gradient = solid(0.5);
+    gradient.kind = PaintKind::GradientLinear {
+        stops: stops.into(),
+        transform: Transform2D::identity(),
+        interpolation: Default::default(),
+    };
+    for (fills, is_rect) in [
+        (vec![solid(0.5)], true),
+        (vec![gradient.clone()], false),
+        (vec![solid(0.5), gradient], false),
+    ] {
+        let mut root = blurred(&[]);
+        root.fills = fills;
+        assert_eq!(record(vec![root]).1.is_rect, is_rect);
+    }
 }

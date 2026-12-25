@@ -1,10 +1,11 @@
 //! Background blurs, which show wherever their node paints anything: in its outline if it has a fill, else under its strokes, its children or its letters.
 
 use crate::error::DesignResult;
-use crate::ir::{EffectKind, NodeKind, NodeRecord, Transform2D};
+use crate::ir::{EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D};
 use crate::raster::effects::is_upright_glass;
 
 use super::super::record_ctx::RecordContext;
+use super::super::record_fills::is_visible_paint;
 use super::super::record_silhouette::{SilhouetteUse, box_of_silhouette, record_silhouette};
 use super::super::record_strokes::is_rect_like_kind;
 use super::super::{BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId};
@@ -33,6 +34,21 @@ fn shows_in_content(node: &NodeRecord) -> bool {
         NodeKind::Text | NodeKind::TextPath | NodeKind::Icon
     );
     !(is_outline && has_visible_fill(node))
+}
+
+/// Whether Figma draws a glass of this node straight onto the canvas, as it does with a rectangle in plain colours. Open: the one gradient that is known (`gf-clear` in `N4-glass`) ends clear.
+fn is_plain_rect(node: &NodeRecord) -> bool {
+    let is_gradient = |fill: &Paint| {
+        matches!(
+            fill.kind,
+            PaintKind::GradientLinear { .. }
+                | PaintKind::GradientRadial { .. }
+                | PaintKind::GradientAngular { .. }
+                | PaintKind::GradientDiamond { .. }
+        )
+    };
+    let mut fills = node.fills.iter().filter(|fill| is_visible_paint(fill));
+    is_rect_like_kind(node.kind) && !fills.any(is_gradient)
 }
 
 /// The blurs of a node, before its content is known; [`settle_content_blurs`] completes those that show in it, whose path is empty.
@@ -64,7 +80,7 @@ pub(super) fn collect_background_blurs(
             fill_rule,
             transform,
             radius,
-            is_rect: is_rect_like_kind(node.kind) && is_upright_glass(transform),
+            is_rect: is_plain_rect(node) && is_upright_glass(transform),
             is_in_round_clip,
             cut: None,
         })

@@ -320,8 +320,8 @@ impl DisplayListBuilder {
         open.contains(&true)
     }
 
-    /// The outline `path` for the clip of a stored stroke outline, whose corners are cubic even where `path` has circles.
-    pub(super) fn stroke_clip_path(&mut self, path: PathId) -> DesignResult<PathId> {
+    /// The outline `path` with cubic corners even where it has circles: for the clip of a stored stroke outline, and for a shape filled with an image.
+    pub(super) fn cubic_path(&mut self, path: PathId) -> DesignResult<PathId> {
         if find(&self.rounded_rects, path).is_none() {
             return Ok(path);
         }

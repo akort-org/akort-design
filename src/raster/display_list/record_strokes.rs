@@ -366,7 +366,7 @@ pub(crate) fn emit_node_strokes(
             if let Some((inverted, (path, fill_rule))) = clip {
                 let path = match clip_path {
                     Some(recorded) => recorded,
-                    None => *clip_path.insert(ctx.builder.stroke_clip_path(path)?),
+                    None => *clip_path.insert(ctx.builder.cubic_path(path)?),
                 };
                 ctx.builder.push_cmd(PaintCmd::PushClip {
                     path,

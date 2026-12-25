@@ -627,6 +627,21 @@ fn with_image(mut n: NodeRecord) -> NodeRecord {
     n
 }
 
+#[test]
+fn a_picture_fills_round_corners_as_cubics_but_not_those_of_a_frame() {
+    for (kind, is_round) in [(NodeKind::RoundedRectangle, false), (NodeKind::Frame, true)] {
+        let mut solid = round("root", kind, BOX, [8.0; 4]);
+        let picture = with_image(solid.clone()).fills;
+        solid.fills.extend(picture);
+        let list = record(vec![solid]);
+        let fills = fills_and_clips(&list);
+        let found: Vec<_> = (fills.iter().take(2))
+            .map(|fill| list.rounded_rect(*fill).is_some())
+            .collect();
+        assert_eq!(found, [true, is_round], "{kind:?}");
+    }
+}
+
 /// Whether each image of a list is drawn straight on the canvas.
 fn direct_images(nodes: Vec<NodeRecord>) -> Vec<bool> {
     let list = record_export(nodes, &ResolvedView::default());

@@ -941,7 +941,16 @@ pub(super) fn record_path_fill(
     let Some(resolved) = ctx.resolve_paint(fill, node.id.as_str())? else {
         return Ok(());
     };
-    push_fills(ctx, &resolved, targets, transform, node_size)
+    // Round corners filled with a picture are cubic, but those of frames stay circles. Ellipses are not measured.
+    let is_shape = matches!(node.kind, NodeKind::Rectangle | NodeKind::RoundedRectangle);
+    if !is_shape || !matches!(resolved.paint, ResolvedPaint::Image { .. }) {
+        return push_fills(ctx, &resolved, targets, transform, node_size);
+    }
+    let mut targets = targets.to_vec();
+    for (path, _) in &mut targets {
+        *path = ctx.builder.cubic_path(*path)?;
+    }
+    push_fills(ctx, &resolved, &targets, transform, node_size)
 }
 
 #[cfg(test)]

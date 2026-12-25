@@ -429,11 +429,6 @@ pub fn draw_fill_path(
     if path.is_empty() {
         return Ok(());
     }
-    // Round corners filled with an image are cubic, those of all other paints are circles.
-    let path = match paint.paint {
-        ResolvedPaint::Image { .. } => path.cubic().into(),
-        _ => path,
-    };
     match resolve_paint(session, dl, &paint)? {
         Some(ready) if is_sharp_rect && ready.has_wide_pixels() => {
             fill_filtered_rect(session, path, fill_rule, ready, paint.blend_mode)

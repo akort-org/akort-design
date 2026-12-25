@@ -1,9 +1,7 @@
 //! Image fills against the Rust rule: one texel of one level per sample.
 
 use akort_design::ir::{BlendMode, ImageScaleMode, Transform2D};
-use akort_design::raster::display_list::{
-    DisplayList, PaintCmd, PathData, PathFillRule, ResolvedPaint, RoundedOutline,
-};
+use akort_design::raster::display_list::{DisplayList, PaintCmd, PathFillRule, ResolvedPaint};
 use akort_design::raster::exact::image_levels::{
     ImageLevels, ImagePlacement, ImageSampling, ImageSpace, LevelBuilder, premultiplied, stored,
 };
@@ -293,55 +291,4 @@ fn a_filtered_rect_takes_colour_and_coverage_once_per_pass_and_pixel() {
             assert_eq!(far, None, "{what}, slices {grid:?}");
         }
     }
-}
-
-#[test]
-fn the_round_corners_of_a_picture_are_cubic() {
-    let Some(mut gpu) = Gpu::open("the_round_corners_of_a_picture_are_cubic") else {
-        return;
-    };
-    let side = 100.0;
-    let circle = RoundedOutline {
-        rect: [0.0, 0.0, side, side],
-        radii: [side / 2.0; 4],
-        radii_down: [side / 2.0; 4],
-        has_cubic_corners: false,
-        is_stroked: false,
-    };
-    let view = View {
-        size: [100, 100],
-        canvas: Canvas::Double,
-        background: Some(unit(BACKGROUND)),
-        rounding: FigmaRounding::Export,
-    };
-    let mut drawn = |paint: ResolvedPaint, rounded: Option<RoundedOutline>| {
-        let dl = list(|b| {
-            let path = PathData::from_tiny_skia_path(&circle.ellipse_path().unwrap());
-            let command = PaintCmd::FillPath {
-                path: b.push_rounded_path(path, rounded).unwrap(),
-                fill_rule: PathFillRule::NonZero,
-                transform: Transform2D::identity(),
-                node_size: [side; 2],
-                paint,
-                blend_mode: BlendMode::Normal,
-                opacity: 1.0,
-            };
-            b.push_cmd(command).unwrap();
-        });
-        gpu.premultiplied(&dl, view)
-    };
-    let picture = || ResolvedPaint::Image {
-        asset_hash: Picture::Small.name().to_owned(),
-        node_id: "photo".to_owned(),
-        scale_mode: ImageScaleMode::Fill,
-        image_transform: None,
-        scaling_factor: 1.0,
-        filters: None,
-        is_video_poster: false,
-        is_direct: true,
-    };
-    let ink = || ResolvedPaint::Constant([0.0, 0.0, 0.0, 1.0]);
-    assert!(drawn(picture(), Some(circle)) == drawn(picture(), None));
-    // A circle and its cubics differ at some samples, so the first line does test something.
-    assert!(drawn(ink(), Some(circle)) != drawn(ink(), None));
 }

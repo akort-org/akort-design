@@ -172,6 +172,8 @@ pub struct MatrixSweepCell {
     pub artifact: Option<CompiledFigArtifact>,
     pub lint: Option<LintReport>,
     pub overlaps: Option<OverlapAnalysis>,
+    /// What the build of this cell reports; empty without `compile_fig`.
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

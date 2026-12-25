@@ -803,12 +803,12 @@ impl DesignEngine {
                     vp.as_ref(),
                     &effective_limits,
                 )?;
-                let artifact = if opts.compile_fig {
+                let (artifact, diagnostics) = if opts.compile_fig {
                     let CompiledFigBytes {
                         artifact,
                         fig_bytes,
                         guard,
-                        diagnostics: _diagnostics,
+                        diagnostics,
                     } = self.compile_linked_to_fig_bytes_with_limits(
                         linked,
                         CompileFigOptions {
@@ -822,9 +822,9 @@ impl DesignEngine {
                         &effective_limits,
                     )?;
                     drop((fig_bytes, guard));
-                    Some(artifact)
+                    (Some(artifact), diagnostics)
                 } else {
-                    None
+                    (None, Vec::new())
                 };
                 let lint = lint_config.as_ref().map(|cfg| {
                     lint_view(&linked.document, &resolved, Some(&linked.source_index), cfg)
@@ -859,6 +859,7 @@ impl DesignEngine {
                     artifact,
                     lint,
                     overlaps,
+                    diagnostics,
                 });
             }
         }

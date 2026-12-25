@@ -196,18 +196,28 @@ impl RenderOneOutput {
 pub(super) fn emit_diagnostics_stderr(
     diagnostics: &[CapabilityDiagnostic],
 ) -> Vec<CapabilityDiagnostic> {
+    emit_diagnostics_of("", diagnostics)
+}
+
+/// [`emit_diagnostics_stderr`] with `source` before every line.
+pub(super) fn emit_diagnostics_of(
+    source: &str,
+    diagnostics: &[CapabilityDiagnostic],
+) -> Vec<CapabilityDiagnostic> {
     let mut unique = Vec::new();
     extend_diagnostics_dedup(&mut unique, diagnostics.iter().cloned());
     let short = summarize_diagnostics(&unique);
     for d in &short {
         match d.node_id.as_deref() {
-            Some(node_id) => eprintln!("warning[{}] ({node_id}): {}", d.code, d.message),
-            None => eprintln!("warning[{}]: {}", d.code, d.message),
+            Some(node_id) => {
+                eprintln!("{source}warning[{}] ({node_id}): {}", d.code, d.message);
+            }
+            None => eprintln!("{source}warning[{}]: {}", d.code, d.message),
         }
     }
     if short.len() < unique.len() {
         eprintln!(
-            "note: {} warnings are grouped; --json lists each",
+            "{source}note: {} warnings are grouped; --json lists each",
             unique.len()
         );
     }

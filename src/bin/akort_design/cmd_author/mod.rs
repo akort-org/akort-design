@@ -29,7 +29,8 @@ use crate::resolve_workspace_and_file;
 
 use json_out::{
     BuildJsonOutput, CheckJsonOutput, ExtractJsonOutput, FmtCheckJsonOutput, FmtWriteJsonOutput,
-    LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput, emit_diagnostics_stderr,
+    LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput, emit_diagnostics_of,
+    emit_diagnostics_stderr,
 };
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -112,6 +113,10 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
                     export_artifact(&engine, art, &effective, &dest)?;
                 }
             }
+        }
+        for cell in &sweep.cells {
+            let name = cell_name(&cell.active_modes, cell.viewport.as_ref());
+            emit_diagnostics_of(&name, &cell.diagnostics);
         }
         if cmd.json {
             print_json(&sweep)?;
@@ -446,6 +451,18 @@ fn derive_pascal(kebab_path: &str) -> DesignResult<String> {
         )));
     }
     Ok(out)
+}
+
+/// `[theme=mode, size] ` for messages; empty for the only cell of a project without themes.
+fn cell_name(modes: &BTreeMap<String, String>, viewport: Option<&ViewportSpec>) -> String {
+    let themes = modes.iter().map(|(theme, mode)| format!("{theme}={mode}"));
+    let size = viewport.map(|v| format!("{}x{}", v.width, v.height));
+    let parts: Vec<String> = themes.chain(size).collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("[{}] ", parts.join(", "))
+    }
 }
 
 pub(super) fn cell_slug(

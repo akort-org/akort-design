@@ -126,6 +126,31 @@ fn build_reports_the_glyphs_it_bakes_with_another_face() {
     assert_eq!(full["diagnostics"].as_array().map(Vec::len), Some(2));
 }
 
+#[test]
+fn a_build_of_all_themes_reports_what_each_one_leaves_out() {
+    let dir = TempDir::new().expect("tempdir");
+    let source = "design \"D\" version=1 {\n  tokens \"T\" modes=[light, dark] {\n    color ink = #000000 dark=#ffffff\n  }\n  artboard \"A\" id=\"a\" w=120 h=40 {\n    text \"Tilt\" id=\"t\" font=\"Inter\" italic=true size=16 fill=$ink\n  }\n}\n";
+    write_file(dir.path(), "tilt.akdesign", source.as_bytes());
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let build = ["build", "tilt.akdesign", "--all-modes"];
+    // The second build comes from the cache.
+    for _ in 0..2 {
+        let text = run_akort_ok(&[&["--root", root], &build[..]].concat());
+        for theme in ["T=light", "T=dark"] {
+            let line = format!("[{theme}] warning[FontStyleFallback] (a/t)");
+            assert!(text.stderr.contains(&line), "{}", text.stderr);
+        }
+    }
+    let full = run_akort_ok(&[&["--root", root, "--json"], &build[..]].concat());
+    let full: Value = serde_json::from_str(&full.stdout).expect("build JSON");
+    let cells = full["cells"].as_array().expect("cells");
+    assert_eq!(cells.len(), 2);
+    for cell in cells {
+        assert_eq!(cell["diagnostics"][0]["code"], "FontStyleFallback");
+        assert!(cell["active_modes"]["T"].is_string(), "{cell}");
+    }
+}
+
 /// `--large-file` wins over a lower limit of the project, in every command and never without a word.
 #[test]
 fn a_raised_limit_of_the_project_is_named_in_text_and_json() {

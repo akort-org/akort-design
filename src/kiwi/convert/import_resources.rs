@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, ImportDiagnostics, PreservedFigData, SharedStyle, SharedStyleKind, TextStyle,
-    VariableCollection, VariableDef, VariableMode, VariableType, WireGuid, WireNodeSlice,
+    AkDesignDocument, AssetStore, ImportDiagnostics, PreservedFigData, SharedStyle,
+    SharedStyleKind, TextStyle, VariableCollection, VariableDef, VariableMode, VariableType,
+    WireGuid, WireNodeSlice,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -12,7 +13,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::asset_refs::{AssetIndex, AssetTarget};
 use super::blob_table::{CaptureMode, capture_preserved_fields, push_budgeted_vec};
-use super::import_pass::ImportPurpose;
+use super::import_pass::{ImportPurpose, capture_thumbnails};
 use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
 use super::text::text_style_from_nc;
@@ -181,6 +182,8 @@ pub(super) struct ResourceSink<'a> {
     pub(super) doc: &'a mut AkDesignDocument,
     pub(super) preserved: &'a mut PreservedFigData,
     pub(super) reservation: &'a mut MemoryReservation,
+    pub(super) assets: &'a mut AssetStore,
+    pub(super) media_reservation: &'a mut MemoryReservation,
 }
 
 /// Variable and style records found by pass 1, and what importing them yields.
@@ -624,6 +627,13 @@ impl ImportResources {
                         .collect()
                 })
                 .unwrap_or_default();
+            capture_thumbnails(
+                &nc,
+                ctx.wire_to_sha256,
+                sink.assets,
+                ctx.budget,
+                sink.media_reservation,
+            )?;
             styles.push((
                 guid,
                 name_rank(&nc, slice.record_order),
@@ -748,6 +758,10 @@ mod tests {
             record((STYLE, "TEXT", "Body"), Some(INTERNAL), style),
             record((LABEL, "TEXT", "Label"), Some(PAGE), label),
         ];
+        fig(records)
+    }
+
+    fn fig(records: Vec<KiwiValue>) -> Vec<u8> {
         let message = obj([
             ("type", KiwiValue::enum_named("NODE_CHANGES")),
             ("nodeChanges", KiwiValue::Array(records)),
@@ -756,6 +770,32 @@ mod tests {
         let data = encode_message(schema, "Message", &message).expect("message");
         let kind = FigContainerKind::Design;
         encode_fig_container(kind, FIG_KIWI_DEFAULT_VERSION, KIWI_SCHEMA_BIN, &data).expect("fig")
+    }
+
+    #[test]
+    fn the_thumbnail_of_a_picture_in_a_shared_fill_is_registered() {
+        let image = |hash: u8| obj([("hash", KiwiValue::Bytes(vec![hash; 20]))]);
+        let picture = obj([
+            ("type", KiwiValue::enum_named("IMAGE")),
+            ("image", image(0x11)),
+            ("imageThumbnail", image(0x22)),
+        ]);
+        let style = [
+            ("styleType", KiwiValue::enum_named("FILL")),
+            ("fillPaints", KiwiValue::Array(vec![picture])),
+        ];
+        let internal = [("internalOnly", KiwiValue::Bool(true))];
+        let bytes = fig(vec![
+            record((DOCUMENT, "DOCUMENT", "Document"), None, []),
+            record((PAGE, "CANVAS", "Page"), Some(DOCUMENT), []),
+            record((INTERNAL, "CANVAS", "Internal"), Some(DOCUMENT), internal),
+            record((STYLE, "ROUNDED_RECTANGLE", "Photo"), Some(INTERNAL), style),
+        ]);
+        let (_, assets) = import_fig(&bytes).expect("import");
+        assert_eq!(
+            assets.thumbnail_of(&"11".repeat(20)),
+            Some(&*"22".repeat(20))
+        );
     }
 
     fn body_style(doc: &AkDesignDocument) -> &TextStyle {

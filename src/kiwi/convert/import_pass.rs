@@ -96,7 +96,7 @@ fn is_reread_by_recorder(record: &NodeRecord) -> bool {
 }
 
 /// Registers the reduced image of every image paint of the nodeChange `nc` and of its override rows.
-fn capture_thumbnails(
+pub(super) fn capture_thumbnails(
     nc: &KiwiValue,
     wire_to_sha256: &BTreeMap<String, String>,
     assets: &mut AssetStore,
@@ -266,6 +266,8 @@ pub(super) fn import_fig_inner(
                     doc: &mut doc,
                     preserved: &mut preserved,
                     reservation: &mut preserved_reservation,
+                    assets: &mut assets,
+                    media_reservation: &mut media_reservation,
                 };
                 resources.add_collection((guid, slice), &nc, resource_ctx, &mut resource_sink)?;
             }
@@ -293,6 +295,8 @@ pub(super) fn import_fig_inner(
         doc: &mut doc,
         preserved: &mut preserved,
         reservation: &mut preserved_reservation,
+        assets: &mut assets,
+        media_reservation: &mut media_reservation,
     };
     resources.import_variables_and_styles(&decoder, resource_ctx, &mut resource_sink)?;
 

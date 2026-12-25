@@ -17,7 +17,7 @@ pub use resolve::{
     unpremultiply_table,
 };
 pub use store::{
-    dithered, dithered_rest, fade, fade_seeded, luminance, masked, over, store, tinted,
+    dithered, dithered_rest, fade, fade_seeded, luminance, masked, over, sampled, store, tinted,
 };
 
 #[cfg(test)]

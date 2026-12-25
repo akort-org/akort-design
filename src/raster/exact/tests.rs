@@ -356,3 +356,21 @@ fn a_tint_stores_each_channel_of_the_exact_product() {
         assert!(r.max(g).max(b) <= a, "{coverage}");
     }
 }
+
+#[test]
+fn an_export_reads_pictures_in_half_floats() {
+    let read = |byte: u32, mode| sampled(byte * 65_536, mode);
+    for byte in 0..=255 {
+        let exact = byte as f32 / 255.0;
+        assert!((read(byte, FigmaRounding::Plugin) - exact).abs() < 1e-7);
+        let half = read(byte, FigmaRounding::Export);
+        assert_eq!(half.to_bits() & 0x1fff, 0, "{byte}");
+        assert!((half - exact).abs() <= exact / 2048.0, "{byte}");
+    }
+    assert_eq!(
+        [0, 255].map(|byte| read(byte, FigmaRounding::Export)),
+        [0.0, 1.0]
+    );
+    // 238 of 255 are 1911.47 of 2048 parts.
+    assert_eq!(read(238, FigmaRounding::Export), 1911.0 / 2048.0);
+}

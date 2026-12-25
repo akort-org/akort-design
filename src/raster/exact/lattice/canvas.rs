@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use super::{Lattice, PART_TO_UNIT, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, TilePart};
-use crate::raster::exact::store::{STORE_LEVELS, store_level};
+use super::{FigmaRounding, Lattice, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, TilePart};
+use crate::raster::exact::store::{STORE_LEVELS, sampled, store_level};
 
 /// Beyond this no canvas has a texel.
 const FARTHEST: f64 = 1e9;
@@ -275,13 +275,13 @@ pub struct BlurredRow {
 
 impl BlurredRow {
     /// The premultiplied canvas at a column of the axes, in units.
-    pub fn evaluate(&self, x: &CanvasStep, pass: usize) -> [f32; 4] {
+    pub fn evaluate(&self, x: &CanvasStep, pass: usize, mode: FigmaRounding) -> [f32; 4] {
         let low = x.low as usize;
         let (left, right) = (&self.cells[low][pass], &self.cells[low + 1][pass]);
         let share = x.shares[pass];
         let color: [f32; 4] = std::array::from_fn(|channel| {
             let sum = left[channel] * (SHARE_ONE - share) + right[channel] * share;
-            sum as f32 * PART_TO_UNIT
+            sampled(sum, mode)
         });
         if self.is_opaque && color[3] > 0.0 && color[3] < 1.0 {
             // Cells without weight are left out, and all others are opaque.
@@ -317,6 +317,8 @@ fn weighed(cell: Pixel, is_opaque: bool) -> [f64; 4] {
 mod tests {
     use super::*;
 
+    const PLUGIN: FigmaRounding = FigmaRounding::Plugin;
+
     /// A glass of radius 16 over 100..300 of a canvas of 0..400, read whole.
     fn axis(is_straight: bool, is_in_round_clip: bool) -> (Lattice, CanvasAxis) {
         let lattice = Lattice::of_glass(16.0, is_straight, is_in_round_clip);
@@ -342,7 +344,10 @@ mod tests {
                 let blurred = BlurredCanvas::new(lattice, [&axis, &axis], is_opaque, |_, _| color);
                 for at in [0, 1, 100, 199] {
                     for pass in 0..PASS_COUNT {
-                        let found = blurred.row(&axis.steps[0]).evaluate(&axis.steps[at], pass);
+                        let found =
+                            blurred
+                                .row(&axis.steps[0])
+                                .evaluate(&axis.steps[at], pass, PLUGIN);
                         assert!(
                             is_near(found, color),
                             "{is_straight} {at} {pass}: {found:?}"
@@ -358,7 +363,9 @@ mod tests {
         let (lattice, axis) = axis(true, true);
         let texel = |x: i32, _| if x < 200 { [0; 4] } else { [9, 90, 180, 255] };
         let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, texel);
-        let color = blurred.row(&axis.steps[50]).evaluate(&axis.steps[100], 0);
+        let color = blurred
+            .row(&axis.steps[50])
+            .evaluate(&axis.steps[100], 0, PLUGIN);
         assert!(is_near(color, [9, 90, 180, 255]), "{color:?}");
     }
 
@@ -373,8 +380,11 @@ mod tests {
         };
         let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, texel);
         let [left, right] = [40, 180].map(|x| {
-            let rows =
-                (60..140).map(|y| blurred.row(&axis.steps[y]).evaluate(&axis.steps[x], 0)[0]);
+            let rows = (60..140).map(|y| {
+                blurred
+                    .row(&axis.steps[y])
+                    .evaluate(&axis.steps[x], 0, PLUGIN)[0]
+            });
             rows.sum::<f32>() / 80.0
         });
         // Without the weights each row would count the same, and what little is left on the right with it.

@@ -1,4 +1,5 @@
 use crate::ir::ColorRgba;
+use crate::ir::backend::FigmaRounding;
 
 pub(super) const STORE_LEVELS: u32 = 4096;
 
@@ -44,6 +45,23 @@ pub fn dithered_rest(ink: [f32; 4], rest: f32, offset: f32) -> [f32; 4] {
         (rest - offset).abs()
     };
     ink.map(|channel| channel * shown)
+}
+
+/// One over 255 bytes of 65,536 parts; the shaders have the same digits.
+const PART_TO_UNIT: f32 = 5.983_839e-8;
+
+/// What a linear sampler reads for `parts`, bytes that are weighed by 65,536 parts in all, in units.
+///
+/// An export reads its pictures in half floats, ties to even. Those below 2^-14 have fewer digits, which no store can tell.
+pub fn sampled(parts: u32, mode: FigmaRounding) -> f32 {
+    let value = parts as f32 * PART_TO_UNIT;
+    match mode {
+        FigmaRounding::Plugin => value,
+        FigmaRounding::Export => {
+            let bits = value.to_bits();
+            f32::from_bits((bits + 0xfff + (bits >> 13 & 1)) & !0x1fff)
+        }
+    }
 }
 
 /// S2: a stored premultiplied source over a premultiplied destination.

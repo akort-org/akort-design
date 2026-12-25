@@ -31,6 +31,20 @@ fn dithered_rest(ink: vec4<f32>, rest: f32, noise: Noise) -> vec4<f32> {
     return unfused(ink * select(abs(rest - noise.offset), 1.0, rest >= FULL_ALPHA));
 }
 
+// One over 255 bytes of 65,536 parts.
+const PART_TO_UNIT: f32 = 5.98383920e-8;
+
+// `sampled` in store.rs: bytes in 65,536 parts as a linear sampler reads them, in half floats for an export.
+fn sampled(parts: vec4<u32>, is_export: u32) -> vec4<f32> {
+    let value = unfused(vec4<f32>(parts) * PART_TO_UNIT);
+    if is_export == 0u {
+        return value;
+    }
+    let bits = bitcast<vec4<u32>>(value);
+    let odd = (bits >> vec4<u32>(13u)) & vec4<u32>(1u);
+    return bitcast<vec4<f32>>((bits + vec4<u32>(0xfffu) + odd) & vec4<u32>(0xffffe000u));
+}
+
 // What an RGBA8 target has to receive so that it keeps these bytes.
 fn target_color(bytes: vec4<u32>) -> vec4<f32> {
     return vec4<f32>(bytes) * BYTE_TO_UNIT;

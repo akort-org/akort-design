@@ -190,7 +190,7 @@ fn expected(case: Case) -> Vec<[u8; 4]> {
             Some(BooleanOp::Subtract) => in_a && !in_b,
             Some(BooleanOp::Exclude) => in_a != in_b,
         };
-        let seen = tables.evaluate(x as usize, y as usize, pass);
+        let seen = tables.evaluate(x as usize, y as usize, pass, VIEW.rounding);
         let is_cut = if case.inner {
             !is_own
         } else {

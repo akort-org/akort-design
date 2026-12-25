@@ -84,7 +84,7 @@ impl CpuTinySkiaBackend<'_> {
                     continue;
                 }
                 let colors: [[f32; 4]; PASS_COUNT] =
-                    std::array::from_fn(|pass| tables.evaluate(column, row, pass));
+                    std::array::from_fn(|pass| tables.evaluate(column, row, pass, self.rounding));
                 if colors.iter().all(|color| color[3] <= 0.0) {
                     continue;
                 }

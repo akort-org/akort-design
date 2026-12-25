@@ -12,6 +12,7 @@ struct LatticeUniform {
     own_use: u32, // 0 without `own`, 1 to stay out of it, 2 to stay in it
     is_inner: u32,
     color: vec4<f32>, // premultiplied; tints an inner shadow, whose cells are alphas
+    is_export: u32,
 }
 
 // Byte layout frozen by `upload_tables` in replay_effects/lattice.rs.
@@ -39,8 +40,6 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32
 }
 
 const SHARE_ONE: u32 = 256u;
-// One over 255 bytes of 65,536 parts; `LatticeTables::evaluate` has the same digits.
-const PART_TO_UNIT: f32 = 5.98383920e-8;
 
 const NO_PLANE: u32 = 0xffffffffu;
 
@@ -76,7 +75,7 @@ fn evaluate(texel: vec2<i32>, s: u32) -> vec4<f32> {
             sum[channel] = plane_at(u.planes[channel], x, y, s);
         }
     }
-    return unfused(vec4<f32>(sum) * PART_TO_UNIT);
+    return sampled(sum, u.is_export);
 }
 
 fn is_cut(pixel: vec2<i32>, s: u32) -> bool {

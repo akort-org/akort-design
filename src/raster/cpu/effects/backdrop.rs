@@ -160,7 +160,7 @@ impl CpuTinySkiaBackend<'_> {
                 let offset = noise.at(x as u32, y as u32);
                 let mut sums = [0_u32; 4];
                 for pass in 0..PASS_COUNT {
-                    let color = row.evaluate(right, pass);
+                    let color = row.evaluate(right, pass, self.rounding);
                     if color[3] <= 0.0 {
                         continue;
                     }

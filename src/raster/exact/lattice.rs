@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::FigmaRounding;
 use super::resolve::store_mean;
-use super::store::{STORE_LEVELS, store, store_level};
+use super::store::{STORE_LEVELS, sampled, store, store_level};
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use silhouette::RowScan;
 
@@ -29,8 +29,6 @@ const RADIUS_PARTS: i64 = 16;
 pub const SHARE_ONE: u32 = 1 << 8;
 /// Parts of a cell in which its halves lean, by one part of a tap.
 const LEAN_ONE: u32 = 2 * TAP_PARTS as u32;
-/// One over 255 bytes of 65,536 parts; the shaders have the same digits.
-const PART_TO_UNIT: f32 = 5.983_839e-8;
 /// The plane of a channel that is 0 everywhere.
 pub const NO_PLANE: u32 = u32::MAX;
 
@@ -642,7 +640,13 @@ impl LatticeShadow {
 
 impl LatticeTables {
     /// The premultiplied colour of a texel in a pass, counted from the first one, in units; nothing is drawn where its alpha is 0.
-    pub fn evaluate(&self, column: usize, row: usize, pass: usize) -> [f32; 4] {
+    pub fn evaluate(
+        &self,
+        column: usize,
+        row: usize,
+        pass: usize,
+        mode: FigmaRounding,
+    ) -> [f32; 4] {
         let (x, y) = (self.columns[column], self.rows[row]);
         self.planes.map(|plane| {
             if plane == NO_PLANE {
@@ -656,7 +660,7 @@ impl LatticeTables {
                 cell(down, x.low) * (SHARE_ONE - x.share) + cell(down, x.high) * x.share
             };
             let sum = across(y.low) * (SHARE_ONE - y.share) + across(y.high) * y.share;
-            sum as f32 * PART_TO_UNIT
+            sampled(sum, mode)
         })
     }
 }

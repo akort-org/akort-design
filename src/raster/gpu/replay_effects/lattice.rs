@@ -16,12 +16,12 @@ use super::passes::{Region, bind_group, covers_cost, frame_region, upload_unifor
 use crate::error::DesignResult;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::CanvasScale;
-use crate::raster::exact::PASS_COUNT;
 use crate::raster::exact::lattice::LatticeTables;
+use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 use crate::raster::raster_shadow::{Caster, RasterShadow, raster_shadow};
 use crate::raster::transform2d_to_skia;
 
-const UNIFORM_BYTES: usize = 80;
+const UNIFORM_BYTES: usize = 96;
 const STEP_BYTES: usize = 12;
 const CELL_BYTES: usize = 4;
 /// Per sample: two steps, the noise, the backdrop, the own shape and four cells for each of at most four planes.
@@ -168,6 +168,7 @@ fn cover(
     }
     let [steps, cells] = upload_tables(session, &tables)?;
     let own_corner = own.as_ref().map_or([0; 2], |(_, corner)| *corner);
+    let is_export = session.rounding == FigmaRounding::Export;
     let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
         for value in origin.into_iter().chain(first).chain(own_corner) {
             out.write_i32(value)?;
@@ -186,7 +187,8 @@ fn cover(
             },
             u32::from(shown == OwnSamples::Inside),
         ])?;
-        out.write_vec4_f32(found.color)
+        out.write_vec4_f32(found.color)?;
+        out.write_vec4_u32([u32::from(is_export), 0, 0, 0])
     })?;
     drop((tables, host));
     let backdrop = session.copy_backdrop_msaa(visible)?;

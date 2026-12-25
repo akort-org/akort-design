@@ -4,6 +4,8 @@ const MODE: FigmaRounding = FigmaRounding::Plugin;
 use crate::ir::BooleanOp;
 
 /// Box `[x0, y0, x1, y1]` with round corners, in canvas texels.
+const PLUGIN: FigmaRounding = FigmaRounding::Plugin;
+
 fn card([x0, y0, x1, y1]: [f64; 4], radius: f64) -> Silhouette {
     let corners = [
         (x1 - radius, y0 + radius, -90.0_f64),
@@ -27,7 +29,7 @@ fn card([x0, y0, x1, y1]: [f64; 4], radius: f64) -> Silhouette {
 
 fn alpha(shadow: &LatticeShadow, [x, y]: [i32; 2]) -> [f32; PASS_COUNT] {
     let tables = shadow.tables(x..x + 1, y..y + 1);
-    std::array::from_fn(|pass| tables.evaluate(0, 0, pass)[3] * 255.0)
+    std::array::from_fn(|pass| tables.evaluate(0, 0, pass, PLUGIN)[3] * 255.0)
 }
 
 /// `vectors.txt` of the measured rule: two texels per card and their level in each pass.
@@ -141,9 +143,9 @@ fn any_part_of_the_canvas_reads_the_same_values() {
     let part = shadow.tables(500..530, 300..600);
     for pass in 0..PASS_COUNT {
         for (column, row) in [(0, 0), (11, 27), (12, 28), (29, 299), (13, 211), (12, 212)] {
-            let expected = whole.evaluate(column + 200, row + 200, pass);
+            let expected = whole.evaluate(column + 200, row + 200, pass, PLUGIN);
             assert_eq!(
-                part.evaluate(column, row, pass),
+                part.evaluate(column, row, pass, PLUGIN),
                 expected,
                 "{column}, {row}"
             );
@@ -161,7 +163,9 @@ fn deep_inside_a_shape_the_shadow_has_its_own_colour() {
         MODE,
     );
     let tables = shadow.tables(400..401, 500..501);
-    let shown = tables.evaluate(0, 0, 2).map(|v| (v * 255.0).round() as u8);
+    let shown = tables
+        .evaluate(0, 0, 2, PLUGIN)
+        .map(|v| (v * 255.0).round() as u8);
     assert_eq!(shown, color);
     assert_eq!(tables.planes, [0, 1, NO_PLANE, 0]);
 }
@@ -347,7 +351,7 @@ fn an_inner_shadow_is_what_the_light_of_its_hole_leaves() {
         .flatten()
         .zip(shadow.cells.iter().flatten());
     assert!(cells.all(|(light, shadow)| light + shadow == 255));
-    let far = shadow.evaluate(119, 109, 3)[3];
+    let far = shadow.evaluate(119, 109, 3, PLUGIN)[3];
     assert!(
         (far - 1.0).abs() < 1e-6,
         "all dark far from the hole: {far}"

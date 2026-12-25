@@ -138,6 +138,7 @@ struct GlassUniform {
     columns: u32,
     opacity: f32,
     is_opaque: u32, // whether cells without weight are left out, others being opaque
+    is_export: u32,
 }
 
 // Byte layout frozen by `show` in replay_effects/glass.rs.
@@ -155,8 +156,6 @@ struct GlassStep {
 @group(0) @binding(4) var noise_tile: texture_2d<u32>;
 
 const SHARE_ONE: u32 = 256u;
-// One over 255 bytes of 65,536 parts; `PART_TO_UNIT` in lattice.rs has the same digits.
-const PART_TO_UNIT: f32 = 5.98383920e-8;
 
 fn to_bytes(texel: vec4<f32>) -> vec4<u32> {
     return vec4<u32>(texel * 255.0 + vec4<f32>(0.5));
@@ -192,7 +191,7 @@ fn fs_layer(
     if sum.a == 0u {
         discard;
     }
-    let color = unfused(vec4<f32>(sum) * PART_TO_UNIT);
+    let color = sampled(sum, u.is_export);
     return target_color(store(dithered(color, noise_at(noise_tile, texel))));
 }
 
@@ -206,10 +205,9 @@ fn fs_glass(
     if sum.a == 0u {
         discard;
     }
-    var color = unfused(vec4<f32>(sum) * PART_TO_UNIT);
+    var color = sampled(sum, u.is_export);
     if u.is_opaque != 0u && sum.a < 255u * SHARE_ONE * SHARE_ONE {
-        // Every number is below 2^24.
-        let part = vec4<f32>(min(sum, sum.aaaa));
+        let part = min(color, color.aaaa);
         color = vec4<f32>(
             div_exact(part.r, part.a),
             div_exact(part.g, part.a),

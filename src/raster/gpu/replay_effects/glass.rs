@@ -25,8 +25,8 @@ use super::redrawn::Redrawn;
 use crate::error::DesignResult;
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule};
 use crate::raster::effects::{CanvasPage, clamp_effect_sigma, is_upright_glass};
-use crate::raster::exact::PASS_COUNT;
 use crate::raster::exact::lattice::{CanvasAxis, CanvasStep, Lattice, PictureAxis};
+use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 const UNIFORM_BYTES: usize = 32;
@@ -466,6 +466,7 @@ fn upload_show(
     opacity: f32,
 ) -> DesignResult<(UploadSlice, UploadSlice)> {
     let origin = session.current_frame()?.origin;
+    let is_export = session.rounding == FigmaRounding::Export;
     let columns = steps[0].len() as u32;
     let steps = upload_axes(session, steps, STEP_BYTES, |out, step| {
         out.write_vec4_u32(step.shares)?;
@@ -480,7 +481,7 @@ fn upload_show(
         out.write_u32(columns)?;
         out.write_f32(opacity)?;
         out.write_u32(u32::from(is_opaque))?;
-        out.write_u32(0)
+        out.write_u32(u32::from(is_export))
     })?;
     Ok((uniform, steps))
 }

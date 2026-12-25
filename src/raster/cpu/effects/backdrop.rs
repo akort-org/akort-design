@@ -37,7 +37,7 @@ struct Redrawn {
     edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright.
     turned: Option<BoxClip>,
-    /// Whether the cells beside the box weigh as well; what they hold in a round clip or beside a turned box is not known, so such a glass weighs its box alone.
+    /// Whether the cells beside the box weigh as well; what they hold beside a turned box is not known, so such a glass weighs its box alone.
     shows_beyond: bool,
 }
 
@@ -169,11 +169,16 @@ impl CpuTinySkiaBackend<'_> {
             let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
             boxes.map(|area| Toucher::new(list, ts, (self.eff_scale, self.look.kernel), size, area))
         });
+        // Read from the edges of the dialogs of sds.
+        let cut = blur.is_in_round_clip.then(|| {
+            let [x, y] = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
+            [seen[0] - x, seen[1] - y, seen[2] + x, seen[3] + y].map(|v| v as f32)
+        });
         let backdrop = dl.backdrop(
             below,
             around.map(|v| v as f32),
             page,
-            ground != inside,
+            (ground != inside, cut),
             &self.budget,
             |list, cmd, reach| {
                 let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
@@ -186,7 +191,7 @@ impl CpuTinySkiaBackend<'_> {
             backdrop,
             edges: [[glass[0], glass[2]], [glass[1], glass[3]]],
             turned: (!blur.is_upright).then_some(own_box),
-            shows_beyond: blur.is_upright && !blur.is_in_round_clip,
+            shows_beyond: blur.is_upright,
         }))
     }
 
@@ -232,7 +237,7 @@ impl CpuTinySkiaBackend<'_> {
                     below: None,
                 };
                 let list = &redrawn.backdrop.beyond;
-                Some(self.backdrop_cells(None, list, &axes, (view, pass), kept)?)
+                Some(self.backdrop_cells(None, list, &axes_of(inside), (view, pass), kept)?)
             } else {
                 None
             };

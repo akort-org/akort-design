@@ -133,6 +133,11 @@ impl Lattice {
         TILE_TEXELS as f64 / self.inside as f64
     }
 
+    /// Side of a texel of the picture in canvas texels.
+    pub fn texel(self) -> f64 {
+        self.cell_texels() / self.per_cell as f64
+    }
+
     /// The same cells for a picture with one texel for each.
     pub fn straight(self) -> Self {
         Self {

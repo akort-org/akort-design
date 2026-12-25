@@ -29,7 +29,7 @@ pub(super) struct Redrawn {
     edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright, in the space of its transform.
     turned: Option<(PathData, Transform2D)>,
-    /// Whether the cells beside the box weigh as well; what they hold in a round clip or beside a turned box is not known, so such a glass weighs its box alone.
+    /// Whether the cells beside the box weigh as well; what they hold beside a turned box is not known, so such a glass weighs its box alone.
     shows_beyond: bool,
     /// The one colour of all that is below the glass and of what lies beyond its box.
     flats: [Option<[u8; 4]>; 2],
@@ -95,11 +95,16 @@ impl Redrawn {
             let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
             boxes.map(|area| toucher(list, area))
         });
+        // Read from the edges of the dialogs of sds.
+        let cut = spec.is_in_round_clip.then(|| {
+            let [x, y] = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
+            [seen[0] - x, seen[1] - y, seen[2] + x, seen[3] + y].map(|v| v as f32)
+        });
         let backdrop = dl.backdrop(
             below,
             around.map(|v| v as f32),
             page,
-            ground != inside,
+            (ground != inside, cut),
             session.budget,
             |list, cmd, reach| {
                 let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
@@ -108,7 +113,7 @@ impl Redrawn {
             },
         )?;
         let is_upright = is_upright_glass(spec.transform);
-        let shows_beyond = is_upright && !spec.is_in_round_clip;
+        let shows_beyond = is_upright;
         let of_below = match backdrop.inside {
             None => flat_bytes(session, &backdrop.below, whole)?,
             Some(_) => None,
@@ -116,7 +121,7 @@ impl Redrawn {
         if of_below.is_some() && !shows_beyond {
             return Ok(None);
         }
-        let of_beyond = if shows_beyond {
+        let of_beyond = if shows_beyond && cut.is_none() {
             flat_bytes(
                 session,
                 &backdrop.beyond,
@@ -178,7 +183,9 @@ impl Redrawn {
             beyond = match of_beyond {
                 Some([0, 0, 0, 0]) => Ok(None),
                 Some(flat) => flat_cells(session, &axes, flat).map(Some),
-                None => self.uncut(session, &axes, &self.backdrop.beyond).map(Some),
+                None => self
+                    .uncut(session, &axes_of(inside), &self.backdrop.beyond)
+                    .map(Some),
             };
         }
         session.stroke_cache = strokes;

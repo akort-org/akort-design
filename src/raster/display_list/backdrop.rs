@@ -20,7 +20,7 @@ pub(in crate::raster) struct Backdrop {
     pub(in crate::raster) below: DisplayList,
     /// The content of the outermost frame around the glass that clips to round corners, a layer over the rest; its fill belongs to that.
     pub(in crate::raster) inside: Option<DisplayList>,
-    /// The same without the page and in one list, as the cells beside the box of the glass show it: only what lies in the box in part, but not cut by it.
+    /// The same without the page and in one list, as the cells beside the box of the glass show it: only what lies in the box in part, but not cut by it. In a round clip a wider box cuts it.
     pub(in crate::raster) beyond: DisplayList,
 }
 
@@ -34,7 +34,7 @@ pub(in crate::raster) enum Reach {
 }
 
 impl DisplayList {
-    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart.
+    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart. `cut` is the box in the scene that cuts what lies beyond.
     ///
     /// Of the layers that are still open only the opacity counts, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
     pub(in crate::raster) fn backdrop(
@@ -42,22 +42,13 @@ impl DisplayList {
         end: usize,
         area: [f32; 4],
         page: ColorRgba,
-        splits: bool,
+        (splits, cut): (bool, Option<[f32; 4]>),
         budget: &RequestMemoryBudget,
         mut touches: impl FnMut(&Self, &PaintCmd, Reach) -> bool,
     ) -> DesignResult<Backdrop> {
         let builder = || DisplayListBuilder::new(self.crop_bounds, None, budget.clone());
         let mut below = builder()?;
-        let path = below.push_path(PathData::rect(area))?;
-        below.push_cmd(PaintCmd::FillPath {
-            path,
-            fill_rule: PathFillRule::NonZero,
-            transform: Transform2D::identity(),
-            node_size: [area[2] - area[0], area[3] - area[1]],
-            paint: ResolvedPaint::Solid(ColorRgba { a: 1.0, ..page }),
-            blend_mode: BlendMode::Normal,
-            opacity: 1.0,
-        })?;
+        push_ground(&mut below, area, ColorRgba { a: 1.0, ..page })?;
         if let Some(underlay) = self.underlay.as_deref() {
             let all = underlay.commands.len();
             Copier::new(underlay, &mut below)
@@ -73,14 +64,19 @@ impl DisplayList {
             .copy(start..end, end, &mut |cmd| touches(self, cmd, Reach::Box))?;
         let inside = inside.finish();
         let mut beyond = builder()?;
+        if cut.is_some() {
+            // Read from the dialogs of sds: what the cut takes is black there. Open: in some halves of a tile, and above the glasses of 522:11573 and 522:11608, it is clear.
+            push_ground(&mut beyond, area, ColorRgba::new(0.0, 0.0, 0.0, 1.0))?;
+        }
         self.fill_endlessly(&mut beyond, end, area)?;
         if let Some(underlay) = self.underlay.as_deref() {
             let all = underlay.commands.len();
-            Copier::new(underlay, &mut beyond)
-                .copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Edge))?;
+            let mut copier = Copier::new(underlay, &mut beyond);
+            copier.cut = cut;
+            copier.copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Edge))?;
         }
         let mut copier = Copier::new(self, &mut beyond);
-        copier.endless = Some(area);
+        (copier.endless, copier.cut) = (Some(area), cut);
         copier.copy(0..end, end, &mut |cmd| touches(self, cmd, Reach::Edge))?;
         Ok(Backdrop {
             below: below.finish(),
@@ -164,6 +160,9 @@ struct Copier<'l, 'b> {
     booleans: BTreeMap<u32, BooleanId>,
     /// What the fills of the frames whose clips are still open fill instead of their boxes.
     endless: Option<[f32; 4]>,
+    /// The box that cuts all but such fills.
+    cut: Option<[f32; 4]>,
+    is_cut_open: bool,
 }
 
 impl<'l, 'b> Copier<'l, 'b> {
@@ -174,6 +173,8 @@ impl<'l, 'b> Copier<'l, 'b> {
             paths: BTreeMap::new(),
             booleans: BTreeMap::new(),
             endless: None,
+            cut: None,
+            is_cut_open: false,
         }
     }
 
@@ -215,6 +216,14 @@ impl<'l, 'b> Copier<'l, 'b> {
             let run = list.glyph_run_at(at).map(|run| run.commands());
             let run = run.filter(|run| run.end <= end);
             let next = run.as_ref().map_or(at + 1, |run| run.end);
+            let square = squared(list, commands, &open, cmd);
+            match cmd {
+                PaintCmd::BeginSubtree { .. }
+                | PaintCmd::EndSubtree
+                | PaintCmd::BackgroundBlur { .. } => {}
+                _ if square.is_some() => self.close_cut()?,
+                _ => self.open_cut()?,
+            }
             let is_blurred = pushed.last().is_some_and(|(_, is_blurred)| *is_blurred);
             let start = self.builder.commands.len();
             match cmd {
@@ -254,7 +263,6 @@ impl<'l, 'b> Copier<'l, 'b> {
                 _ => {
                     if is_blurred || commands[at..next].iter().any(&mut *touches) {
                         for cmd in &commands[at..next] {
-                            let square = squared(list, commands, &open, cmd);
                             let square = square.map(|square| self.endless.unwrap_or(square));
                             match square {
                                 Some(square) => self.push_square(cmd, square)?,
@@ -272,12 +280,35 @@ impl<'l, 'b> Copier<'l, 'b> {
         if !pushed.is_empty() {
             return Err(unbalanced());
         }
+        self.close_cut()?;
         for start in faded.into_iter().rev() {
             if start + 1 == self.builder.commands.len() {
                 self.builder.truncate_commands(start);
             } else {
                 self.builder.push_cmd(PaintCmd::PopPassThroughLayer)?;
             }
+        }
+        Ok(())
+    }
+
+    fn open_cut(&mut self) -> DesignResult<()> {
+        let Some(cut) = self.cut.filter(|_| !self.is_cut_open) else {
+            return Ok(());
+        };
+        let path = self.builder.push_path(PathData::rect(cut))?;
+        self.builder.push_cmd(PaintCmd::PushClip {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D::identity(),
+            inverted: false,
+        })?;
+        self.is_cut_open = true;
+        Ok(())
+    }
+
+    fn close_cut(&mut self) -> DesignResult<()> {
+        if std::mem::take(&mut self.is_cut_open) {
+            self.builder.push_cmd(PaintCmd::PopClip)?;
         }
         Ok(())
     }
@@ -294,6 +325,7 @@ impl<'l, 'b> Copier<'l, 'b> {
             return Ok(());
         };
         if *opacity < 1.0 {
+            self.close_cut()?;
             faded.push(self.builder.commands.len());
             self.builder.push_cmd(PaintCmd::PushPassThroughLayer {
                 opacity: *opacity,
@@ -408,6 +440,25 @@ impl<'l, 'b> Copier<'l, 'b> {
         }
         Ok(())
     }
+}
+
+/// Fills `area` with one colour.
+fn push_ground(
+    builder: &mut DisplayListBuilder,
+    area: [f32; 4],
+    color: ColorRgba,
+) -> DesignResult<()> {
+    let path = builder.push_path(PathData::rect(area))?;
+    builder.push_cmd(PaintCmd::FillPath {
+        path,
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D::identity(),
+        node_size: [area[2] - area[0], area[3] - area[1]],
+        paint: ResolvedPaint::Solid(color),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })?;
+    Ok(())
 }
 
 fn unbalanced() -> DesignError {

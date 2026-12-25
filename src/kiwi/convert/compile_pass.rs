@@ -791,6 +791,7 @@ fn compile_message(
         invalidated_set: prepared.map(|p| &p.invalidated_nodes),
         font_faces: prepared.map_or(&empty_fonts, |p| &p.font_faces),
         node_id_to_guid: &id_to_g,
+        page_id_to_guid: &page_to_g,
         col_name_to_guid: &col_to_g,
         mode_key_to_guid: &mode_to_g,
         style_name_to_guid: &style_to_g,

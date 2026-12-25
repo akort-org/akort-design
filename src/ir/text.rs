@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::normalize_f32;
 use crate::ir::paint::ColorRgba;
+use crate::ir::text_link::TextLink;
 use crate::ir::text_list::LineList;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -236,6 +237,9 @@ pub struct TextStyle {
     #[serde(default, skip_serializing_if = "LeadingTrim::is_none")]
     pub leading_trim: LeadingTrim,
     pub opentype_features: BTreeMap<String, u32>,
+    /// Where the text leads when it is clicked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<TextLink>,
 }
 
 impl Default for TextStyle {
@@ -253,6 +257,7 @@ impl Default for TextStyle {
             decoration_look: DecorationLook::default(),
             leading_trim: LeadingTrim::None,
             opentype_features: BTreeMap::new(),
+            link: None,
         }
     }
 }

@@ -6,7 +6,7 @@ use crate::ir::{
     AkDesignDocument, AutoLayout, ColorRgba, Effect, EffectKind, GridTrack, LetterSpacing,
     LineHeight, LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OverrideValue, Paint,
     PaintKind, Stroke, TextData, TextStyle, Transform2D, VariableValue,
-    check_text_fill_color_conflict,
+    check_text_fill_color_conflict, link_target_missing, missing_link_targets,
 };
 use crate::limits::DesignLimits;
 
@@ -20,10 +20,24 @@ pub fn validate_document(
 
     // Runs on raw nodes in every mode: once paints are materialized the losing source is gone.
     let mut issues = text_paint_conflict_issues(doc);
+    issues.extend(missing_link_issues(doc));
     if mode != ValidationMode::LosslessImport {
         issues.extend(validate_strict_naming_issues(doc));
     }
     Ok(issues)
+}
+
+fn missing_link_issues(doc: &AkDesignDocument) -> impl Iterator<Item = LintIssue> {
+    let missing = missing_link_targets(doc).into_iter();
+    missing.map(|(target, node)| LintIssue {
+        rule: "link-target-missing".to_owned(),
+        severity: LintSeverity::Warning,
+        node_id: Some(node.as_str().to_owned()),
+        file: None,
+        line: None,
+        message: link_target_missing(target),
+        fix_hint: None,
+    })
 }
 
 fn text_paint_conflict_issues(doc: &AkDesignDocument) -> Vec<LintIssue> {

@@ -199,6 +199,12 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if let Some(link) = self.take_link(None)?
+            && let Some(text) = &mut node.text
+        {
+            text.default_style.link = link.link().cloned();
+        }
+
         let (node_id, source_id) = self.resolve_id(&kw, &start_tok, explicit_id, false)?;
         node.id = node_id;
         node.source_id = source_id;

@@ -149,7 +149,7 @@ pub(crate) fn export(doc: &AkDesignDocument, assets: &AssetStore) -> Vec<u8> {
         .expect("compile fig")
 }
 
-fn wire_nodes(bytes: &[u8]) -> BTreeMap<(u32, u32), KiwiValue> {
+pub(crate) fn wire_nodes(bytes: &[u8]) -> BTreeMap<(u32, u32), KiwiValue> {
     let canvas_owned;
     let canvas: &[u8] = if bytes.starts_with(b"PK") {
         let mut zip = read_zip_archive(bytes).expect("read fig zip");
@@ -497,7 +497,7 @@ fn root_fill_clear_passes_three_way_merge_with_an_unrelated_edit() {
     }
 }
 
-fn split_and_link(doc: &AkDesignDocument, assets: &AssetStore) -> AkDesignDocument {
+pub(crate) fn split_and_link(doc: &AkDesignDocument, assets: &AssetStore) -> AkDesignDocument {
     let plan = split_import(doc, assets, &AkDesignFormatter::new()).expect("split import");
     let temp = TempDir::new().expect("tempdir");
     for write in &plan.writes {

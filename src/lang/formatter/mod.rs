@@ -164,6 +164,11 @@ pub(crate) fn assign_missing_ids_for_targets(
         {
             *comp = mapped.clone();
         }
+        for target in node.link_nodes_mut() {
+            if let Some(mapped) = remap.get(target) {
+                target.clone_from(mapped);
+            }
+        }
         new_nodes.insert(new_key, node);
     }
     doc.nodes = new_nodes;

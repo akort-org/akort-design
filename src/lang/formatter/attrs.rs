@@ -8,16 +8,16 @@ use crate::ir::{
     BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, END_RADIUS, Effect,
     EffectKind, EffectValue, EffectWord, GradientStop, HUE_METHODS, HueMethod,
     INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride, LayerFontOverride, LayerOverride,
-    LayerTextBoxOverride, LetterSpacing, LineHeight, MaskKind, NodeRecord, OverrideValue,
-    PATTERN_ALIGNMENTS, PATTERN_TILES, Paint, PaintKind, PatternAlignment, PatternTileType,
-    PatternWords, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap, StrokeJoin,
-    TextAutoResize, TextRun, Transform2D, names_of, normalize_f32,
+    LayerTextBoxOverride, LetterSpacing, LineHeight, LinkOverride, MaskKind, NodeRecord,
+    OverrideValue, PATTERN_ALIGNMENTS, PATTERN_TILES, Paint, PaintKind, PatternAlignment,
+    PatternTileType, PatternWords, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap,
+    StrokeJoin, TextAutoResize, TextRun, Transform2D, names_of, normalize_f32,
 };
 
 use super::module::{
     format_auto_layout_attrs, format_matrix, format_size_attrs, format_transform_attrs,
 };
-use super::tokens_styles::format_text_style_attrs;
+use super::tokens_styles::{format_link, format_text_style_attrs};
 use super::{
     escape_str, fmt_align, fmt_blend_mode, fmt_constraint_axis, fmt_f32, fmt_image_scale_mode,
     fmt_list, fmt_mask_kind, fmt_stroke_align, fmt_stroke_cap, fmt_stroke_join, fmt_text_align,
@@ -711,6 +711,11 @@ fn format_layer_override(out: &mut String, layer: &LayerOverride) {
     }
     if let Some(text_box) = &layer.text_box {
         format_layer_text_box(out, text_box);
+    }
+    match &layer.link {
+        None => {}
+        Some(LinkOverride::None) => out.push_str(" link=none"),
+        Some(LinkOverride::To(link)) => format_link(out, link),
     }
     if out.len() > attrs_start {
         out.push(' ');

@@ -11,7 +11,7 @@ use crate::lang::lexer::TokenKind;
 use super::Parser;
 use super::primitives::token_desc;
 
-const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list";
+const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list, link, link-to, link-new-tab";
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
@@ -323,6 +323,9 @@ impl<'a> Parser<'a> {
                 "auto-resize" | "truncate" | "max-lines" | "align" | "align-v" | "list" => {
                     self.parse_layer_text_box(&key, layer.text_box.get_or_insert_default())?;
                 }
+                "link" | "link-to" | "link-new-tab" => {
+                    self.parse_link_word(&key, &key_tok)?;
+                }
                 _ => {
                     return Err(self.error_at(
                         &key_tok,
@@ -332,6 +335,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        layer.link = self.take_link(None)?;
         self.leave_depth();
         self.expect_token(TokenKind::RBrace, "`}`")?;
         Ok(layer)

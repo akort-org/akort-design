@@ -1,6 +1,9 @@
 //! What the text of an older import could not say yet, taken from the stored node instead of read as removed.
 
-use crate::ir::{END_RADIUS, EffectKind, EffectValue, EffectWord, NodeRecord, Paint, PaintKind};
+use crate::ir::{
+    END_RADIUS, EffectKind, EffectValue, EffectWord, InstanceOverride, LayerOverride, LineList,
+    NodeRecord, OverrideValue, Paint, PaintKind, TextData, canonical_list,
+};
 
 /// `node` with what its text had no words for when it was written; `None` if that is nothing.
 ///
@@ -30,7 +33,85 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
             own.kind.clone_from(&stored.kind);
         }
     }
+    if level < 7 {
+        if let (Some(own), Some(stored)) = (&mut own.text, &stored.text) {
+            complete_text(own, stored);
+        }
+        complete_overrides(&mut own.instance_overrides, &stored.instance_overrides);
+    }
     (own != *node).then_some(own)
+}
+
+/// Adds the list of each line and the links.
+fn complete_text(own: &mut TextData, stored: &TextData) {
+    if own.content != stored.content {
+        return;
+    }
+    // The style of the first line stood for the whole text.
+    let first = LineList::new(stored.list_of_line(0).style);
+    if own.list == canonical_list(vec![first]) {
+        own.list.clone_from(&stored.list);
+    }
+    let same_runs = own.runs.len() == stored.runs.len();
+    let runs = own.runs.iter_mut().zip(&stored.runs);
+    let runs = runs
+        .filter(|(own, stored)| same_runs && (own.start, own.end) == (stored.start, stored.end));
+    let runs = runs.map(|(own, stored)| (&mut own.style, &stored.style));
+    let whole = std::iter::once((&mut own.default_style, &stored.default_style));
+    for (own, stored) in whole.chain(runs) {
+        if own.link.is_none() {
+            own.link.clone_from(&stored.link);
+        }
+    }
+}
+
+/// What a layer override of an older text says of `layer`; `None` if it could not say any of it.
+fn older_layer(layer: &LayerOverride) -> Option<LayerOverride> {
+    let older = LayerOverride {
+        name: None,
+        locked: None,
+        text_box: None,
+        link: None,
+        ..layer.clone()
+    };
+    (!older.is_empty()).then_some(older)
+}
+
+/// Adds names, locks, text boxes, lists and links to the overrides of layers that the text still has.
+fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverride]) {
+    let older = stored.iter().filter_map(|item| match &item.value {
+        OverrideValue::Layer(layer) => Some(InstanceOverride {
+            target_path: item.target_path.clone(),
+            value: OverrideValue::Layer(Box::new(older_layer(layer)?)),
+        }),
+        _ => Some(item.clone()),
+    });
+    if older.eq(own.iter().cloned()) {
+        *own = stored.to_vec();
+        return;
+    }
+    for item in stored {
+        let OverrideValue::Layer(layer) = &item.value else {
+            continue;
+        };
+        let known = own.iter_mut().find_map(|own| match &mut own.value {
+            OverrideValue::Layer(own_layer) if own.target_path == item.target_path => {
+                Some(own_layer)
+            }
+            _ => None,
+        });
+        match known {
+            Some(own) => {
+                own.name = own.name.take().or_else(|| layer.name.clone());
+                own.locked = own.locked.or(layer.locked);
+                own.text_box = own.text_box.take().or_else(|| layer.text_box.clone());
+                own.link = own.link.take().or_else(|| layer.link.clone());
+            }
+            None if older_layer(layer).is_none() => own.push(item.clone()),
+            // The text could say this override, so it was taken away.
+            None => {}
+        }
+    }
 }
 
 /// Whether `own` is what an import made of the effect `stored` before it had words for it: its bytes, or a plain blur.

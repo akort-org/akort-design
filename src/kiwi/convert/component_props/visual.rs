@@ -10,7 +10,7 @@ use crate::kiwi::convert::asset_refs::record_absent_library_style;
 use crate::kiwi::convert::import_pass::ImportPurpose;
 use crate::kiwi::convert::node_import::NodeProjectionCtx;
 use crate::kiwi::convert::paints::effect_for;
-use crate::kiwi::convert::text::{LAYOUT_VERSIONS, lists, text_decoration_from_wire};
+use crate::kiwi::convert::text::{LAYOUT_VERSIONS, links, lists, text_decoration_from_wire};
 use crate::kiwi::convert::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_unset_guid, stroke_align_from_wire,
     stroke_cap_from_wire,
@@ -51,9 +51,9 @@ const WORDLESS: [RowCheck; 4] = [
         row.field("textData").is_some_and(lists::says_more)
     }),
     (
-        "InstanceOverrideLinkIgnored",
-        "an instance gives a nested text another link; the original data is kept for export, but the language has no word for links",
-        |row| row.field("hyperlink").is_some(),
+        links::UNREADABLE,
+        links::UNREADABLE_MESSAGE,
+        links::says_more,
     ),
     (
         "InstanceOverrideOpticalSizeIgnored",
@@ -517,8 +517,8 @@ mod tests {
             let states = WORDLESS.iter().filter(|(.., states)| states(&row));
             states.map(|(code, ..)| *code).collect()
         };
-        let link = K::Object([("url".to_owned(), K::String("https://a.b".into()))].into());
-        assert_eq!(found("hyperlink", link), ["InstanceOverrideLinkIgnored"]);
+        let site = K::Object([("cmsTarget".to_owned(), K::Object(BTreeMap::new()))].into());
+        assert_eq!(found("hyperlink", site), ["TextLinkIgnored"]);
         let detach = "detachOpticalSizeFromFontSize";
         let code = "InstanceOverrideOpticalSizeIgnored";
         assert_eq!(found(detach, K::Bool(true)), [code]);

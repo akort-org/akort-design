@@ -9,9 +9,10 @@ use crate::fs::{JailedFs, WorkspaceFs as _};
 use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, ParseMode, PixelDiffReport,
-    PreparedRenderData, RenderBackend, ResolvedRenderBackend, ThemeOverlay, ViewportSpec,
-    check_text_fill_color_conflict, even_blur, extend_diagnostics_dedup,
+    LINK_TARGET_MISSING, PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, ParseMode,
+    PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
+    ViewportSpec, check_text_fill_color_conflict, even_blur, extend_diagnostics_dedup,
+    link_target_missing, missing_link_targets,
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
@@ -845,6 +846,12 @@ impl DesignEngine {
         };
 
         let mut diagnostics = self.shaper.font_diagnostics().to_vec();
+        let missing = missing_link_targets(&doc).into_iter();
+        diagnostics.extend(missing.map(|(target, node)| CapabilityDiagnostic {
+            code: LINK_TARGET_MISSING.to_owned(),
+            node_id: Some(node.as_str().to_owned()),
+            message: link_target_missing(target),
+        }));
         let mut prepared = None;
         if let Some(resolved) = resolved_ref {
             let ctx = BakeContext {

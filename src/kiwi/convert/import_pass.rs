@@ -32,6 +32,7 @@ use super::override_paths::OverridePathIndex;
 use super::paints::resolve_imported_image_hash;
 use super::render_facts;
 use super::scene_headers::{NodeDecoder, RecordSource};
+use super::text::links;
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
 };
@@ -468,7 +469,9 @@ pub(super) fn import_fig_inner(
     }
 
     let canvas_guid_set: BTreeSet<WireGuid> = canvas_entries.iter().map(|(_, g, ..)| *g).collect();
+    let mut page_ids: BTreeMap<WireGuid, NodeId> = BTreeMap::new();
     for (_, canvas_guid, canvas_id, name, background) in canvas_entries {
+        page_ids.insert(canvas_guid, canvas_id.clone());
         let root_children = children_by_parent
             .get(&canvas_guid)
             .map(|kids| {
@@ -660,6 +663,12 @@ pub(super) fn import_fig_inner(
     import_diagnostics.merge(asset_diagnostics);
     import_diagnostics.merge(absent_refs.into_diagnostics());
     import_diagnostics.merge(projection_diagnostics.into_inner());
+    if purpose == ImportPurpose::Editable {
+        let report = |code: &str, message: &str, node: Option<&str>| {
+            import_diagnostics.record(code, message, node);
+        };
+        links::name_targets(&mut doc, &guid_to_node_id, &page_ids, report);
+    }
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
     if let Some(target) = file
         .as_ref()

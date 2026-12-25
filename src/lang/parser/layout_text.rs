@@ -480,6 +480,11 @@ impl<'a> Parser<'a> {
                 let v = self.expect_u32("max-lines")?;
                 node.text.get_or_insert_with(TextData::default).max_lines = Some(v);
             }
+            "link" | "link-to" | "link-new-tab"
+                if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) =>
+            {
+                self.parse_link_word(key, key_tok)?;
+            }
             _ => {
                 let text = node.text.get_or_insert_with(TextData::default);
                 if !self.apply_text_style_attr(&mut text.default_style, key)? {
@@ -714,7 +719,9 @@ impl<'a> Parser<'a> {
                 "start" => start_opt = Some(self.expect_u32("span start")? as usize),
                 "end" => end_opt = Some(self.expect_u32("span end")? as usize),
                 _ => {
-                    if !self.apply_text_style_attr(&mut style, &key)? {
+                    if !self.parse_link_word(&key, &key_tok)?
+                        && !self.apply_text_style_attr(&mut style, &key)?
+                    {
                         return Err(self.error_at(
                             &key_tok,
                             format!("unknown `span` attribute `{key}`"),
@@ -723,6 +730,10 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+        }
+
+        if let Some(link) = self.take_link(style.link.as_ref())? {
+            style.link = link.link().cloned();
         }
 
         let start = start_opt.ok_or_else(|| {

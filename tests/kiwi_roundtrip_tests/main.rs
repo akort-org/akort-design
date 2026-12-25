@@ -25,6 +25,7 @@ mod render_memory;
 mod streaming_zip;
 mod stroke_outlines;
 mod text_layout;
+mod text_links;
 mod text_styles;
 mod token_wire;
 mod variables_styles;

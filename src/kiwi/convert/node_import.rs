@@ -33,7 +33,7 @@ use super::override_paths::OverridePathIndex;
 use super::paints::{effect_for, paint_from_kiwi, resolve_imported_image_hash};
 use super::pattern_sources;
 use super::stroke_looks;
-use super::text::{lists, report_decoration_paints, text_data_from_nc_with_styles};
+use super::text::{links, lists, report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_known_stroke_cap, is_unset_guid, matrix_from_kiwi,
     plugin_data_from_nc, read_akort_plugin, stroke_align_from_wire, stroke_cap_from_wire,
@@ -406,6 +406,11 @@ pub(super) fn project_node_record_from_nc(
     let text =
         if matches!(kind, NodeKind::Text | NodeKind::TextPath) || nc.field("textData").is_some() {
             report_decoration_paints(nc, &node_id, ctx);
+            if links::says_more(nc) {
+                let mut diagnostics = ctx.diagnostics.borrow_mut();
+                let node = Some(node_id.as_str());
+                diagnostics.record(links::UNREADABLE, links::UNREADABLE_MESSAGE, node);
+            }
             if nc.field("textData").is_some_and(lists::says_more) {
                 let mut diagnostics = ctx.diagnostics.borrow_mut();
                 let node = Some(node_id.as_str());

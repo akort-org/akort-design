@@ -3,9 +3,10 @@ use std::fmt::Write as _;
 
 use crate::ir::{
     CodeConnectEntry, CodeConnectLabel, DecorationLength, DecorationStyle, FontSpec, LeadingTrim,
-    LetterSpacing, LineHeight, NodeKind, NodeRecord, NumberSemantic, SharedStyle, SharedStyleKind,
-    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle,
-    VariableCollection, VariableDef, VariableType, VariableValue, normalize_f32,
+    LetterSpacing, LineHeight, LinkTarget, NodeKind, NodeRecord, NumberSemantic, SharedStyle,
+    SharedStyleKind, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData,
+    TextDecoration, TextLink, TextStyle, VariableCollection, VariableDef, VariableType,
+    VariableValue, normalize_f32,
 };
 
 use super::attrs::{format_effect_directive, format_fill_directive, inline_solid_paint};
@@ -384,6 +385,17 @@ pub(super) fn format_text_attrs<'a>(
     }
 }
 
+/// The words for `link`, in front of which nothing else speaks of a link.
+pub(super) fn format_link(out: &mut String, link: &TextLink) {
+    let _ = match &link.target {
+        LinkTarget::Url(url) => write!(out, " link=\"{}\"", escape_str(url)),
+        LinkTarget::Node(id) => write!(out, " link-to=\"{}\"", escape_str(id.as_str())),
+    };
+    if link.new_tab {
+        out.push_str(" link-new-tab=true");
+    }
+}
+
 pub(super) fn format_text_style_attrs(
     out: &mut String,
     ts: &TextStyle,
@@ -475,6 +487,9 @@ pub(super) fn format_text_style_attrs(
     }
     if ts.leading_trim == LeadingTrim::CapHeight {
         out.push_str(" leading-trim=cap-height");
+    }
+    if let Some(link) = &ts.link {
+        format_link(out, link);
     }
     if !ts.opentype_features.is_empty() {
         out.push_str(" opentype={");

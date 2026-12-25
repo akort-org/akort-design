@@ -204,6 +204,7 @@ impl TextRunOverride {
             decoration_look: self.decoration_look.unwrap_or(base.decoration_look),
             leading_trim: base.leading_trim,
             opentype_features,
+            link: base.link.clone(),
         }
     }
 }

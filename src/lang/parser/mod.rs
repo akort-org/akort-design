@@ -1,6 +1,7 @@
 mod effect_words;
 mod export_presets;
 mod layout_text;
+mod links;
 mod nodes;
 mod paints_effects;
 mod primitives;
@@ -11,6 +12,7 @@ mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use self::links::LinkWords;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, INTERNAL_COMPONENTS_PAGE_ID, ModuleKind, NodeId,
@@ -64,6 +66,7 @@ pub fn parse_source_with_limits(
         depth: 0,
         node_count: 0,
         list_entries: 0,
+        link_words: LinkWords::default(),
         artboard_count: 0,
         missing_counter: 0,
         reserved_literals,
@@ -98,6 +101,8 @@ pub(super) struct Parser<'a> {
     pub(super) node_count: usize,
     /// Lines that the `list` of the node being read speaks of.
     pub(super) list_entries: usize,
+    /// What the attributes read last say about a link.
+    pub(in crate::lang::parser) link_words: LinkWords,
     pub(super) artboard_count: usize,
     pub(super) missing_counter: usize,
     pub(super) reserved_literals: BTreeSet<String>,

@@ -86,6 +86,7 @@ fn full_layer(v: f32) -> LayerOverride {
                 level: 2,
             }]),
         }),
+        link: Some(LinkOverride::None),
         visual: Some(visual(vec![VisualField::corner_radii(
             Some(true),
             None,

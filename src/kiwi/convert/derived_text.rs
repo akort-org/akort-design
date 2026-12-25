@@ -16,6 +16,7 @@ use crate::text_icons::{FontHeights, grid_advance, line_pitch};
 
 use super::blob_table::{BlobTable, push_budgeted_vec, rows_of};
 use super::text::font_name_to_kiwi;
+use super::text::link_boxes::LinkBoxes;
 use super::utf::{utf8_offset_to_utf16, vector_to_kiwi};
 
 fn kv_map<const N: usize>(entries: [(&str, KiwiValue); N]) -> BTreeMap<String, KiwiValue> {
@@ -388,6 +389,7 @@ pub(super) fn build_derived_text_from_shaped(
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut seen_fonts = BTreeSet::new();
     let mut decorations = DecorationRects::default();
+    let mut link_boxes = LinkBoxes::default();
 
     // Group shaped runs by quantized line_y so multi-run lines share one Baseline.
     let mut line_groups: BTreeMap<i64, Vec<&ShapedGlyphRun>> = BTreeMap::new();
@@ -492,6 +494,13 @@ pub(super) fn build_derived_text_from_shaped(
                     line_end = line_end.max(g.x + grid_advance(adv) * run.font_size);
                 }
                 let cluster = g.cluster as usize;
+                if !is_sign {
+                    let style = run_style_for_cluster(text, cluster);
+                    let link = style.unwrap_or(&text.default_style).link.as_ref();
+                    let top = g.y - font.ascent * run.font_size;
+                    let across = [g.x, g.x + adv * run.font_size];
+                    link_boxes.push(link, line, across, [top, top + font.line * run.font_size]);
+                }
                 if placed < shown && !run.is_marker {
                     decorations.push(
                         char_style_ids.get(u16_i).copied().unwrap_or(0),
@@ -532,6 +541,10 @@ pub(super) fn build_derived_text_from_shaped(
                 let style = run_style_for_cluster(text, at).unwrap_or(&text.default_style);
                 let end = x + grid_advance(advance) * run.font_size;
                 line_end = line_end.max(end);
+                let top = spaces.y - font.ascent * run.font_size;
+                let across = [x, x + advance * run.font_size];
+                let down = [top, top + font.line * run.font_size];
+                link_boxes.push(style.link.as_ref(), line, across, down);
                 let character = u16_at(at);
                 if let Some(offset) = logical_offsets.get_mut(character as usize) {
                     *offset = (x - line_x).max(0.0);
@@ -612,6 +625,9 @@ pub(super) fn build_derived_text_from_shaped(
         ("logicalIndexToCharacterOffsetMap", offsets),
         ("derivedLines", KiwiValue::Array(derived_lines)),
     ]);
+    if let Some(value) = link_boxes.into_kiwi()? {
+        derived.insert("hyperlinkBoxes".to_owned(), value);
+    }
     if let Some(value) = decorations.into_kiwi() {
         derived.insert("decorations".to_owned(), value);
     }

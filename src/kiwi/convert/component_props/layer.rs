@@ -14,7 +14,7 @@ use crate::kiwi::convert::layout::{
 use crate::kiwi::convert::text::{
     FontFaces, font_name_to_kiwi, font_style_name, infer_font_weight_and_italic,
     letter_spacing_from_kiwi, letter_spacing_to_kiwi, line_height_from_kiwi, line_height_to_kiwi,
-    lists, text_box,
+    links, lists, text_box,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
 use crate::kiwi::wire::reserve_additional;
@@ -81,6 +81,7 @@ pub(super) fn layer_from_row(
         sizing: stated(sizing_from_row(row, sizing_mode, mode_from_wire(parent))),
         font: stated(font_from_row(row)),
         text_box: stated(text_box::from_wire(row)),
+        link: links::from_wire(row),
         visual: None,
     };
     (!layer.is_empty()).then_some(layer)
@@ -325,7 +326,11 @@ pub(in crate::kiwi::convert) fn layer_to_row_fields(
     let target = target_id(target_path)
         .and_then(|id| with_map(|m| m.layer_targets.get(&id).cloned()))
         .unwrap_or_default();
-    let fields = row_fields(layer, &target).map_err(|why| layer_export_error(target_path, why))?;
+    let mut fields =
+        row_fields(layer, &target).map_err(|why| layer_export_error(target_path, why))?;
+    if let Some(link) = &layer.link {
+        fields.insert(links::FIELD.to_owned(), links::to_wire(link.link())?);
+    }
     let unknown = fields
         .keys()
         .find(|k| schema.field_of("NodeChange", k).is_none());

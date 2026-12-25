@@ -16,6 +16,7 @@ mod vector_geometry;
 
 use super::export_presets::write_presets;
 use super::instance_root::write_root_row;
+use super::text::links;
 use super::wire_images::{WireImages, names_refused_image};
 use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
 use vector_geometry::export_node_vector_geometry;
@@ -72,6 +73,7 @@ pub(super) struct NodeExportCtx<'a> {
     pub(super) invalidated_set: Option<&'a BTreeSet<NodeId>>,
     pub(super) font_faces: &'a BTreeMap<String, FontFaceData>,
     pub(super) node_id_to_guid: &'a BTreeMap<NodeId, WireGuid>,
+    pub(super) page_id_to_guid: &'a BTreeMap<NodeId, WireGuid>,
     pub(super) col_name_to_guid: &'a BTreeMap<String, WireGuid>,
     pub(super) mode_key_to_guid: &'a BTreeMap<(String, String), WireGuid>,
     pub(super) style_name_to_guid: &'a BTreeMap<String, WireGuid>,
@@ -577,6 +579,8 @@ fn export_one_node(
         _ => None,
     };
     let node = older.as_ref().unwrap_or(node);
+    let linked = links::with_guids(node, c.node_id_to_guid, c.page_id_to_guid);
+    let node = linked.as_ref().unwrap_or(node);
     let step = NodeStep {
         item: &item,
         node,

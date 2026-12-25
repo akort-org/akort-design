@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue,
-    VariableBindings, normalize_f32,
+    AkDesignDocument, InstanceOverride, LinkOverride, LinkTarget, NodeId, NodeKind, NodeRecord,
+    OverrideValue, TextData, VariableBindings, normalize_f32,
 };
 use crate::vcs::MergeEntityKey;
 
@@ -95,7 +96,7 @@ pub(super) fn node_semantically_equal(
         && a.min_height == b.min_height
         && a.max_height == b.max_height
         && a.grid_placement == b.grid_placement
-        && a.text == b.text
+        && text_with_link_keys(a_idx, a) == text_with_link_keys(b_idx, b)
         && a.vector == b.vector
         && a.boolean_op == b.boolean_op
         && a.ellipse_arc == b.ellipse_arc
@@ -229,8 +230,17 @@ fn remap_override_value(value: &OverrideValue, remap: &BTreeMap<NodeId, NodeId>)
         | OverrideValue::Property(_)
         | OverrideValue::StrokePaints(_)
         | OverrideValue::Opacity(_)
-        | OverrideValue::Size { .. }
-        | OverrideValue::Layer(_) => value.clone(),
+        | OverrideValue::Size { .. } => value.clone(),
+        OverrideValue::Layer(layer) => {
+            let mut layer = layer.clone();
+            if let Some(LinkOverride::To(link)) = &mut layer.link
+                && let LinkTarget::Node(id) = &mut link.target
+                && let Some(mapped) = remap.get(id)
+            {
+                id.clone_from(mapped);
+            }
+            OverrideValue::Layer(layer)
+        }
     }
 }
 
@@ -409,6 +419,35 @@ fn remap_instance_overrides_for_instance(
         .collect()
 }
 
+/// The text of `node`, whose links lead to the ids that the merged document has.
+fn text_with_links(node: &NodeRecord, remap: &BTreeMap<NodeId, NodeId>) -> Option<TextData> {
+    if node.link_nodes().next().is_none() {
+        return node.text.clone();
+    }
+    let mut own = node.clone();
+    for target in own.link_nodes_mut() {
+        if let Some(id) = remap.get(target) {
+            target.clone_from(id);
+        }
+    }
+    own.text
+}
+
+/// The text of `node`, whose links name their targets alike in all versions of the document.
+fn text_with_link_keys<'a>(
+    idx: &MergeDocIndex<'_>,
+    node: &'a NodeRecord,
+) -> Cow<'a, Option<TextData>> {
+    if node.link_nodes().next().is_none() {
+        return Cow::Borrowed(&node.text);
+    }
+    let mut own = node.clone();
+    for target in own.link_nodes_mut() {
+        *target = NodeId::new(idx.resolve_node_key(target).to_string());
+    }
+    Cow::Owned(own.text)
+}
+
 pub(super) fn clone_node_for_output(
     src_idx: &MergeDocIndex<'_>,
     node: &NodeRecord,
@@ -427,6 +466,7 @@ pub(super) fn clone_node_for_output(
             .unwrap_or_else(|| cid.clone())
     });
     rec.instance_overrides = remap_instance_overrides_for_instance(src_idx.doc, node, src_remap);
+    rec.text = text_with_links(node, src_remap);
     rec
 }
 
@@ -770,7 +810,13 @@ pub(super) fn merge_three_nodes(
             &o.grid_placement,
             &t.grid_placement,
         ),
-        text: state.merge_field(key, "text", &b.text, &o.text, &t.text),
+        text: state.merge_field(
+            key,
+            "text",
+            &text_with_links(b, base_remap),
+            &text_with_links(o, ours_remap),
+            &text_with_links(t, theirs_remap),
+        ),
         vector: state.merge_field(key, "vector", &b.vector, &o.vector, &t.vector),
         boolean_op: state.merge_field(
             key,

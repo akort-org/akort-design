@@ -27,6 +27,8 @@ mod decoration;
 mod features;
 mod font_axes;
 mod font_names;
+pub(super) mod link_boxes;
+pub(super) mod links;
 pub(super) mod lists;
 mod run_styles;
 pub(super) mod text_box;
@@ -249,6 +251,9 @@ fn text_style_from_nc_with_mode(
         }
     }
     style.opentype_features = features_over(nc, &base.opentype_features);
+    if let Some(link) = links::from_wire(nc) {
+        style.link = link.link().cloned();
+    }
     style
 }
 
@@ -492,6 +497,12 @@ pub(super) fn build_text_data_kiwi(
                 );
             }
             emit_decoration(&mut ov, style, |field| text_fields.contains_key(field));
+            if style.link != text.default_style.link {
+                ov.insert(
+                    links::FIELD.to_owned(),
+                    links::to_wire(style.link.as_ref())?,
+                );
+            }
             let span_paint =
                 text_color_paint(doc, Some(node), style.color, style.color_token.as_deref())?;
             let span_solid = solid_parts(span_paint.as_ref());
@@ -682,6 +693,11 @@ pub(super) fn export_node_text_and_derived(
             "textDecoration".to_owned(),
             KiwiValue::enum_named(text_decoration_to_wire(text.default_style.decoration)),
         );
+    }
+    let link = text.default_style.link.as_ref();
+    if link.is_some() || raw_nc.is_some_and(|raw| raw.field(links::FIELD).is_some()) {
+        let link = links::to_wire(link).map_err(|err| in_text(node, err))?;
+        nc.insert(links::FIELD.to_owned(), link);
     }
     emit_decoration(nc, &text.default_style, |field| {
         raw_nc.is_some_and(|raw| raw.field(field).is_some())

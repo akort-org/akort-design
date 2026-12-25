@@ -13,6 +13,7 @@ use crate::ir::text::{
     LetterSpacing, LineHeight, TextAlign, TextAlignVertical, TextAutoResize, TextData, TextGrowth,
     TextStyle,
 };
+use crate::ir::text_link::{LinkOverride, TextLink};
 use crate::ir::text_list::LineList;
 use crate::ir::variable::VariableBindings;
 use crate::ir::{AkDesignDocument, NodeId, SourceId, WireGuid, normalize_f32};
@@ -319,6 +320,8 @@ pub struct LayerOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_box: Option<LayerTextBoxOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual: Option<Box<LayerVisualOverride>>,
 }
 
@@ -365,6 +368,7 @@ impl LayerOverride {
             && unset(&self.sizing)
             && unset(&self.font)
             && unset(&self.text_box)
+            && self.link.is_none()
             && self.visual.as_ref().is_none_or(|v| v.is_empty())
     }
 
@@ -383,8 +387,10 @@ impl LayerOverride {
             .as_ref()
             .and_then(|text_box| text_box.list.as_ref());
         let list = list.map_or(0, |list| std::mem::size_of_val(&**list));
+        let link = self.link.as_ref().and_then(LinkOverride::link);
+        let link = link.map_or(0, TextLink::heap_bytes);
         let name = self.name.as_deref().map_or(0, str::len);
-        std::mem::size_of::<Self>() + name + strings + list + visual
+        std::mem::size_of::<Self>() + name + strings + list + link + visual
     }
 
     /// Every `f32` that is set, for finiteness checks.
@@ -457,6 +463,16 @@ impl LayerOverride {
         }
         if let (Some(text_box), Some(text)) = (&self.text_box, &mut node.text) {
             text_box.apply_to(text);
+        }
+        if let (Some(link), Some(text)) = (&self.link, &mut node.text) {
+            let link = link.link().cloned();
+            let old = std::mem::replace(&mut text.default_style.link, link.clone());
+            for run in &mut text.runs {
+                // A part with a link of its own keeps it.
+                if run.style.link == old {
+                    run.style.link.clone_from(&link);
+                }
+            }
         }
         if let Some(visual) = &self.visual {
             visual.apply_to(node);

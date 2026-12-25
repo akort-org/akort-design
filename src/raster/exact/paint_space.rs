@@ -86,6 +86,41 @@ impl NodeBox {
         }
     }
 
+    /// The box of a filtered image, whose pass has the size of the output: its corners lie on 1/256 of an output pixel of so many texels, those of a turned box too.
+    pub fn on_pixels(node_to_canvas: Affine, node_size: [f32; 2], texels_per_px: u8) -> Self {
+        let Self {
+            corner,
+            across,
+            down,
+        } = Self::new(node_to_canvas, node_size);
+        let per_px = f64::from(texels_per_px);
+        let snap = |v: f64| snap(v / per_px) * per_px;
+        let side = |side: Vec2| {
+            let end = corner + side;
+            let snapped = Vec2::new(snap(end.x) - snap(corner.x), snap(end.y) - snap(corner.y));
+            if snapped == Vec2::ZERO { side } else { snapped }
+        };
+        Self {
+            corner: Point::new(snap(corner.x), snap(corner.y)),
+            across: side(across),
+            down: side(down),
+        }
+    }
+
+    /// Where the points of a node with this size lie if its corners are those of the box.
+    pub fn node_to_canvas(&self, node_size: [f32; 2]) -> Affine {
+        let [width, height] = node_size.map(|side| f64::from(side.max(MIN_NODE_SIDE)));
+        let (across, down) = (self.across / width, self.down / height);
+        Affine::new([
+            across.x,
+            across.y,
+            down.x,
+            down.y,
+            self.corner.x,
+            self.corner.y,
+        ])
+    }
+
     /// Corner and signed side per axis in 1/[`UNITS_PER_TEXEL`] texel, if the box is upright and snapped to that grid.
     pub(super) fn upright_units(&self) -> Option<[[i64; 2]; 2]> {
         if self.across.y != 0.0 || self.down.x != 0.0 {

@@ -121,24 +121,27 @@ impl ImageSpace {
         // Such exports never read a reduced image.
         let level = image.finest();
         let whole = Self::nearest(node_to_canvas, node_size, image, placement, |_| level)?;
-        let (node, size) = (
-            NodeBox::snapped(node_to_canvas, node_size),
-            image.size(level),
-        );
-        let space = node.paint_space(unit_placement(node_size, image.size(0), placement)?);
-        let [x, y] = canvas_steps(&space, size);
+        let unit = unit_placement(node_size, image.size(0), placement)?;
+        let size = image.size(level);
         let is_empty_outside = matches!(placement, ImagePlacement::Fit | ImagePlacement::Crop(_));
         let nearest = Self {
             is_empty_outside,
             ..whole
         };
-        let kernel = texels_per_px.filter(|_| space.is_finite());
-        let kernel = kernel.and_then(|per_px| CubicKernel::new(per_px, x.min(y)));
-        Some(kernel.map_or(nearest, |kernel| Self {
-            position: ImagePosition::Turned(space),
-            cubic: Some(CubicKernel { origin, ..kernel }),
-            ..nearest
-        }))
+        let filtered = texels_per_px.and_then(|per_px| {
+            let node = NodeBox::on_pixels(node_to_canvas, node_size, per_px);
+            let space = node.paint_space(unit);
+            let image_to_canvas =
+                NodeBox::new(node_to_canvas, node_size).node_to_canvas([1.0; 2]) * unit.inverse();
+            let [.., c, d, _, _] = image_to_canvas.as_coeffs();
+            let kernel = CubicKernel::new(per_px, size[1], c.hypot(d))?;
+            space.is_finite().then_some(Self {
+                position: ImagePosition::Turned(space),
+                cubic: Some(CubicKernel { origin, ..kernel }),
+                ..nearest
+            })
+        });
+        Some(filtered.unwrap_or(nearest))
     }
 
     fn nearest(

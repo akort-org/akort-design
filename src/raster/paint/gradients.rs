@@ -189,8 +189,10 @@ fn fill_with_placed_image(
     }
     // Figma takes the coverage where it takes the colour: once per pass and output pixel. That point lies half a texel beside the sample of each of its four texels.
     let place = target.shape.place;
+    let node = NodeBox::on_pixels(place.to_canvas(), target.node_size, 2);
+    let on_pixels = place.placed(node.node_to_canvas(target.node_size));
     for part in [[0, 0], [1, 0], [0, 1], [1, 1]] {
-        target.shape.place = place.moved(part.map(|half| f64::from(half) - 0.5));
+        target.shape.place = on_pixels.moved(part.map(|half| f64::from(half) - 0.5));
         target.fill_with(blend_mode, |at| {
             let is_in_part = (0..2).all(|axis: usize| {
                 let canvas = place.origin()[axis].wrapping_add_unsigned(at[axis]);

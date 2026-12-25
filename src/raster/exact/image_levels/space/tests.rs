@@ -332,3 +332,27 @@ fn a_sample_just_past_an_edge_reads_the_texel_before_it() {
     assert!(!read(&across, 444) && !read(&across, 759));
     assert!(!read(&down, 159) && !read(&down, 474));
 }
+
+#[test]
+fn the_corners_of_a_filtered_picture_lie_on_the_grid_of_the_output() {
+    // Cell `fill-pos` at 2x: 524.3 lies at 1048.6 output pixels, which are 1048 and 154 of 256.
+    let node_to_canvas = Affine::new([4.0, 0.0, 0.0, 4.0, 4.0 * 524.3, 4.0 * 20.3]);
+    let levels = image([128, 96]);
+    let place = |sampling| {
+        let fill = ImagePlacement::Fill;
+        let space = ImageSpace::sampled(node_to_canvas, [104.0, 100.0], levels, fill, sampling);
+        space.unwrap()
+    };
+    let filtered = place((ImageSampling::Cubic { texels_per_px: 2 }, [0; 2]));
+    let ImagePosition::Turned(space) = filtered.position else {
+        panic!("{filtered:?}");
+    };
+    let corner = 2.0 * (1048.0 + 154.0 / 256.0);
+    // The picture is cut at the left, so the node begins at this part of it.
+    let left = (128.0 - 104.0 * 96.0 / 100.0) / 2.0 / 128.0;
+    let found = space.at([corner, 200.0])[0];
+    assert!((found - left as f32).abs() < 1e-6, "{found} {left}");
+    // Single texels keep the grid of the canvas.
+    let nearest = place((ImageSampling::NearestOfWhole, [0; 2]));
+    assert!(matches!(nearest.position, ImagePosition::Upright(_)));
+}

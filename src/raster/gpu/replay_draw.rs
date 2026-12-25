@@ -430,9 +430,14 @@ pub fn draw_fill_path(
         return Ok(());
     }
     match resolve_paint(session, dl, &paint)? {
-        Some(ready) if is_sharp_rect && ready.has_wide_pixels() => {
-            fill_filtered_rect(session, path, fill_rule, ready, paint.blend_mode)
-        }
+        Some(ready) if is_sharp_rect && ready.has_wide_pixels() => fill_filtered_rect(
+            session,
+            path,
+            fill_rule,
+            ready,
+            paint.node_size,
+            paint.blend_mode,
+        ),
         Some(ready) => fill_path(session, path, fill_rule, &ready, paint.blend_mode),
         None => Ok(()),
     }
@@ -446,9 +451,11 @@ fn fill_filtered_rect<'p>(
     path: impl Into<Outline<'p>> + Copy,
     fill_rule: PathFillRule,
     mut paint: ReadyPaint,
+    node_size: [f32; 2],
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
-    let canvas_ts = paint.canvas_ts;
+    let node = NodeBox::on_pixels(paint.canvas_ts.to_canvas(), node_size, 2);
+    let canvas_ts = paint.canvas_ts.placed(node.node_to_canvas(node_size));
     for (texel, shift) in (1..).zip([[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]]) {
         paint.canvas_ts = canvas_ts.moved(shift);
         paint.uniform.cubic_texel = texel;

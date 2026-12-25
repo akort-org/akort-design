@@ -46,6 +46,11 @@ impl CanvasTransform {
         }
     }
 
+    /// For the same frame, with the node elsewhere on the canvas.
+    pub(in crate::raster) fn placed(self, to_canvas: Affine) -> Self {
+        Self { to_canvas, ..self }
+    }
+
     /// Moves the shape by so many texels.
     pub fn moved(self, [x, y]: [f64; 2]) -> Self {
         Self {

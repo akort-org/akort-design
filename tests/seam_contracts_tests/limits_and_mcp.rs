@@ -112,7 +112,9 @@ fn raised_image_render_and_peak_caps_agree_across_profiles() {
 fn design_limits_large_file_hard_max_and_manifest_precedence() {
     let lf = DesignLimits::large_file();
     let hm = DesignLimits::hard_max();
-    assert_eq!(lf.max_nodes, 50_000);
+    assert_eq!(lf.max_nodes, 100_000);
+    assert_eq!(lf.max_node_changes, 100_000);
+    assert_eq!(lf.max_project_total_bytes, hm.max_project_total_bytes);
     assert_eq!(lf.max_artboards, 512);
     assert_eq!(lf.max_expanded_instances, 100_000);
     assert_eq!(lf.max_peak_request_bytes, limits::MAX_PEAK_REQUEST_BYTES);

@@ -164,13 +164,13 @@ impl DesignLimits {
             max_kiwi_decompressed_bytes: 64 * 1024 * 1024,
             max_zstd_window_bytes: 8 * 1024 * 1024,
             max_schema_defs: 4_096,
-            max_node_changes: 50_000,
+            max_node_changes: HARD_MAX_NODE_CHANGES,
             max_source_bytes: 16 * 1024 * 1024,
             max_ast_depth: 256,
-            max_nodes: 50_000,
+            max_nodes: HARD_MAX_NODES,
             max_artboards: 512,
             max_project_files: 2_048,
-            max_project_total_bytes: 128 * 1024 * 1024,
+            max_project_total_bytes: HARD_MAX_PROJECT_TOTAL_BYTES,
             max_image_edge: HARD_MAX_IMAGE_EDGE,
             max_image_decoded_bytes: HARD_MAX_IMAGE_DECODED_BYTES,
             max_expanded_instances: 100_000,
@@ -400,6 +400,9 @@ struct RequestMemoryBudgetInner {
     peak_bytes: AtomicUsize,
 }
 
+/// The nodes of a document are not charged, nor their copies in the modules of a split project: some 4 KB for each node and copy,
+/// which for 90,000 nodes is twice what is charged. The number of nodes has a limit of its own.
+///
 /// Shared, thread-safe RAII memory budget enforcing `MAX_PEAK_REQUEST_BYTES` (512 MiB) across
 /// assets, Kiwi decode/encode, text shaping, rasterization, and pixel diff within one request.
 #[derive(Debug, Clone)]
@@ -859,10 +862,16 @@ mod tests {
             assert_eq!(scan(clamped), expected);
             assert_eq!(clamped.clamped_to_hard_ceilings(), clamped);
             for allow in [false, true] {
-                for (caller, manifest) in [
-                    (&lowered, None),
-                    (&lowered, Some(&large)),
-                    (&large, Some(&lowered)),
+                // A manifest does not lower what the caller has raised above the default, as `large_file` does for nodes.
+                let from_manifest = if allow && lowered.max_node_changes < large.max_node_changes {
+                    LARGE_SCAN
+                } else {
+                    expected
+                };
+                for (caller, manifest, expected) in [
+                    (&lowered, None, expected),
+                    (&lowered, Some(&large), expected),
+                    (&large, Some(&lowered), from_manifest),
                 ] {
                     let resolved = DesignLimits::resolve_with_manifest(caller, allow, manifest);
                     assert_eq!(scan(resolved), expected, "allow={allow}");

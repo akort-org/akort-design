@@ -815,16 +815,16 @@ fn resolve_with_manifest_never_raises_explicit_lower_caller_limit() {
     let resolved_default_adopts = DesignLimits::resolve_with_manifest(&def, true, Some(&large));
     assert_eq!(resolved_default_adopts, large_file_from_manifest());
     let higher_caller = DesignLimits {
-        max_nodes: large.max_nodes + 100,
+        max_artboards: large.max_artboards + 100,
         ..def
     };
     assert_eq!(
-        DesignLimits::resolve_with_manifest(&higher_caller, true, Some(&large)).max_nodes,
-        higher_caller.max_nodes
+        DesignLimits::resolve_with_manifest(&higher_caller, true, Some(&large)).max_artboards,
+        higher_caller.max_artboards
     );
     assert_eq!(
-        DesignLimits::resolve_with_manifest(&higher_caller, false, Some(&large)).max_nodes,
-        large.max_nodes
+        DesignLimits::resolve_with_manifest(&higher_caller, false, Some(&large)).max_artboards,
+        large.max_artboards
     );
 }
 

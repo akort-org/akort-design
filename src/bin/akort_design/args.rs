@@ -651,6 +651,8 @@ With --json, `nodes` lists one `result` or `error` per node, in the order given.
             "Usage: akort-design [--root DIR] [--json] [--large-file] <command> [options]\n\
 Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n\
           render|export, diff, watch, mcp, parity, vcs\n\
+--large-file raises the limits to 100,000 nodes and a project of 256 MB. A file of 90,000 nodes takes\n\
+about 1 GB of memory to import and up to 2.5 GB to build: MAX_PEAK_REQUEST_BYTES does not count the nodes.\n\
 Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust).\n\
 render PNG and parity --engine rust accept --rounding <export|plugin>: whose rounding to reproduce,\n\
 Figma's Export button (default) or a plugin's exportAsync.\n"

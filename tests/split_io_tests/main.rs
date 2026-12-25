@@ -5,6 +5,7 @@ mod limits_regressions_a;
 mod limits_regressions_b;
 mod limits_regressions_c;
 mod limits_regressions_d;
+mod nested_components;
 mod single_file;
 mod split_import;
 mod streaming_import_commit;

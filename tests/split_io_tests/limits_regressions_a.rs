@@ -148,7 +148,7 @@ fn split_import_and_sync_back_preserve_section_nested_components() {
     );
     assert_eq!(
         linked.document.nodes[&NodeId::new("sec.flows.shared-comp")].parent,
-        None
+        Some(NodeId::new("sec.flows"))
     );
     assert!(
         linked
@@ -248,7 +248,7 @@ fn split_import_and_sync_back_preserve_section_nested_components() {
     );
     assert_eq!(
         reloaded.document.nodes[&NodeId::new("sec.flows.shared-two")].parent,
-        None
+        Some(NodeId::new("sec.flows"))
     );
     assert_eq!(
         reloaded.document.nodes[&NodeId::new("screen.home.use-shared-two")].component_id,
@@ -347,7 +347,7 @@ fn section_nested_artboard_component_promoted_without_screen_to_page_edge() {
     let linked = link_project(graph.clone()).expect("link project");
     assert_eq!(
         linked.document.nodes[&NodeId::new("sec.flows.card.pill")].parent,
-        None
+        Some(NodeId::new("sec.flows.card"))
     );
     assert_eq!(
         linked.document.nodes[&NodeId::new("screen.home.pill")].component_id,
@@ -424,7 +424,7 @@ fn section_nested_artboard_component_promoted_without_screen_to_page_edge() {
     let reloaded = link_project(reloaded_graph).expect("relink after sync");
     assert_eq!(
         reloaded.document.nodes[&NodeId::new("sec.flows.card.tag")].parent,
-        None
+        Some(NodeId::new("sec.flows.card"))
     );
     assert_eq!(
         reloaded.document.nodes[&NodeId::new("screen.home.tag")].component_id,
@@ -622,18 +622,19 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
     assert_eq!(linked_screen_a.children.len(), 3);
     assert_eq!(linked_screen_a.children[0], NodeId::new("screen.a.before"));
     assert_eq!(linked_screen_a.children[2], NodeId::new("screen.a.after"));
-    let synth_inst_id = &linked_screen_a.children[1];
-    let synth_inst = &linked.document.nodes[synth_inst_id];
-    assert_eq!(synth_inst.kind, NodeKind::Instance);
-    assert_eq!(synth_inst.component_id, Some(NodeId::new("screen.a.badge")));
-    assert_eq!(synth_inst.transform.m02, 12.0);
-    assert_eq!(synth_inst.transform.m12, 24.0);
+    let badge_id = &linked_screen_a.children[1];
+    let badge = &linked.document.nodes[badge_id];
+    // The instance that stands for it in the text gives its place back to the component.
+    assert_eq!(badge_id, &NodeId::new("screen.a.badge"));
+    assert_eq!(badge.kind, NodeKind::Component);
+    assert_eq!(badge.transform.m02, 12.0);
+    assert_eq!(badge.transform.m12, 24.0);
     assert_eq!(
-        synth_inst.style_refs.get("fill").map(String::as_str),
+        badge.style_refs.get("fill").map(String::as_str),
         Some("surface.badge")
     );
     assert_eq!(
-        synth_inst
+        badge
             .variable_bindings
             .fields
             .get("gap")
@@ -641,11 +642,11 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
         Some("spacing.sm")
     );
     let expanded = expand_scene(&linked.document, &NodeId::new("page.app")).expect("expand scene");
-    let synth_occ = expanded
-        .get(&OccurrenceId::new(format!("screen.a/{synth_inst_id}")))
-        .expect("expanded replacement instance");
+    let badge_occ = expanded
+        .get(&OccurrenceId::new(format!("screen.a/{badge_id}")))
+        .expect("expanded component");
     assert_eq!(
-        synth_occ
+        badge_occ
             .effective_node
             .style_refs
             .get("fill")
@@ -653,7 +654,7 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
         Some("surface.badge")
     );
     assert_eq!(
-        synth_occ
+        badge_occ
             .effective_node
             .variable_bindings
             .fields
@@ -667,10 +668,6 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
     );
     assert_eq!(
         linked.document.nodes[&NodeId::new("screen.a.badge")].parent,
-        None
-    );
-    assert_eq!(
-        linked.document.nodes[&NodeId::new("screen.a.badge")].transform,
-        Transform2D::identity()
+        Some(NodeId::new("screen.a"))
     );
 }

@@ -24,6 +24,7 @@ pub(super) struct SyncBackPlanState<'a> {
     pub existing_module_paths: &'a BTreeSet<String>,
     pub deleted_paths: &'a BTreeSet<String>,
     pub new_page_paths: Vec<String>,
+    pub child_order: BTreeMap<String, Vec<String>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -42,6 +43,7 @@ pub(super) fn build_sync_back_edit_plan(
         existing_module_paths,
         deleted_paths,
         mut new_page_paths,
+        child_order,
     } = state;
 
     let mut deletes = Vec::with_capacity(deleted_paths.len());
@@ -133,11 +135,13 @@ pub(super) fn build_sync_back_edit_plan(
     if project.manifest.pages != new_page_paths
         || project.manifest.color_profile != desired_color_profile
         || page_root_order_changed
+        || project.manifest.child_order != child_order
     {
         let mut updated_manifest = project.manifest.clone();
         updated_manifest.pages = new_page_paths;
         updated_manifest.color_profile = desired_color_profile;
         updated_manifest.page_root_order = new_page_root_order;
+        updated_manifest.child_order = child_order;
         let manifest_toml = toml::to_string_pretty(&updated_manifest).map_err(|err| {
             DesignError::Codec(format!("failed to serialize akdesign.toml: {err}"))
         })?;

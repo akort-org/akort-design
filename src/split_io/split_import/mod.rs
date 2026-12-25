@@ -25,7 +25,8 @@ use partition::{
 use uses::wire_module_uses;
 
 pub(crate) use assets_promote::{
-    SeenAssets, apply_promoted_components, is_streamed_asset_path, resolve_store_assets,
+    SeenAssets, apply_promoted_components, child_order_around, is_streamed_asset_path,
+    resolve_store_assets,
 };
 pub(crate) use component_places::ComponentPlaces;
 pub(crate) use partition::{is_top_level_on_page, validate_document_budgets_with_limits};
@@ -409,6 +410,7 @@ pub fn split_import_with_budget(
         color_profile: Some(doc.color_profile),
         pages: page_paths.clone(),
         page_root_order,
+        child_order: child_order_around(doc, &promoted_section_components),
         ..Default::default()
     };
     let manifest_toml = toml::to_string_pretty(&manifest)

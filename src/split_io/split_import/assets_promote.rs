@@ -11,10 +11,10 @@ use crate::fs_section::{STREAM_CHUNK_BYTES, design_from_io};
 use crate::ir::property::{PropertyValue, to_property_value};
 use crate::ir::{
     AkDesignDocument, AssetSnapshot, AssetSourceHandle, AssetStore, AssetStream, BlendMode,
-    ColorRgba, Effect, EffectKind, FilePrecondition, LimitsProfile, ModuleKind, NodeId, NodeKind,
-    NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule, PlannedFileWrite,
-    PlannedStreamSource, PreservedFigData, ProjectLimitsConfig, SharedStyleKind, SourceId,
-    Transform2D, normalize_f32,
+    ColorRgba, Effect, EffectKind, FilePrecondition, LimitsProfile, ModuleKind, NodeId, NodeRecord,
+    OverrideValue, Paint, PaintKind, ParsedModule, PlannedFileWrite, PlannedStreamSource,
+    PreservedFigData, ProjectLimitsConfig, SharedStyleKind, SourceId, clear_place, normalize_f32,
+    stand_in,
 };
 use crate::limits::{
     DesignLimits, MAX_IMAGE_ENCODED_BYTES, MemoryReservation, RequestMemoryBudget,
@@ -416,6 +416,19 @@ impl<'a> SeenAssets<'a> {
     }
 }
 
+/// The children of the layers that `promoted_components` leave, for the manifest.
+pub(crate) fn child_order_around(
+    doc: &AkDesignDocument,
+    promoted_components: &BTreeMap<NodeId, NodeId>,
+) -> BTreeMap<String, Vec<String>> {
+    let parents: BTreeSet<&NodeId> = promoted_components.values().collect();
+    let parents = parents.into_iter().filter_map(|id| doc.nodes.get(id));
+    let ids = |node: &NodeRecord| node.children.iter().map(|id| id.to_string()).collect();
+    parents
+        .map(|node| (node.id.to_string(), ids(node)))
+        .collect()
+}
+
 pub(crate) fn apply_promoted_components(
     doc: &AkDesignDocument,
     promoted_components: &BTreeMap<NodeId, NodeId>,
@@ -476,42 +489,8 @@ pub(crate) fn apply_promoted_components(
                 let inst_node = NodeRecord {
                     id: inst_id.clone(),
                     source_id: Some(inst_source_id.clone()),
-                    wire_guid: None,
                     parent: Some(former_parent_id.clone()),
-                    order_key: orig_comp.order_key.clone(),
-                    children: Vec::new(),
-                    kind: NodeKind::Instance,
-                    is_artboard: false,
-                    name: orig_comp.name.clone(),
-                    visible: orig_comp.visible,
-                    locked: orig_comp.locked,
-                    opacity: orig_comp.opacity,
-                    blend_mode: orig_comp.blend_mode,
-                    transform: orig_comp.transform,
-                    width: orig_comp.width,
-                    height: orig_comp.height,
-                    rotation: orig_comp.rotation,
-                    flip_x: orig_comp.flip_x,
-                    flip_y: orig_comp.flip_y,
-                    matrix: orig_comp.matrix,
-                    constraints: orig_comp.constraints,
-                    layout_sizing_h: orig_comp.layout_sizing_h,
-                    layout_sizing_v: orig_comp.layout_sizing_v,
-                    layout_grow: orig_comp.layout_grow,
-                    align_self: orig_comp.align_self,
-                    layout_positioning_absolute: orig_comp.layout_positioning_absolute,
-                    min_width: orig_comp.min_width,
-                    max_width: orig_comp.max_width,
-                    min_height: orig_comp.min_height,
-                    max_height: orig_comp.max_height,
-                    proportions: orig_comp.proportions,
-                    grid_placement: orig_comp.grid_placement,
-                    component_id: Some(comp_id.clone()),
-                    slot_name: orig_comp.slot_name.clone(),
-                    pinned_modes: orig_comp.pinned_modes.clone(),
-                    style_refs: orig_comp.style_refs.clone(),
-                    variable_bindings: orig_comp.variable_bindings.clone(),
-                    ..NodeRecord::default()
+                    ..stand_in(orig_comp)
                 };
                 if let Some(parent_mod) = modules.get_mut(&parent_mod_path) {
                     if let Some(former_parent) = parent_mod.document.nodes.get_mut(former_parent_id)
@@ -533,19 +512,7 @@ pub(crate) fn apply_promoted_components(
                     && let Some(comp_mod) = modules.get_mut(&comp_mod_path)
                     && let Some(comp_node) = comp_mod.document.nodes.get_mut(comp_id)
                 {
-                    comp_node.transform = Transform2D::identity();
-                    comp_node.layout_positioning_absolute = false;
-                    comp_node.grid_placement = None;
-                    comp_node.align_self = None;
-                    comp_node.layout_grow = 0.0;
-                    comp_node.slot_name = None;
-                    comp_node.visible = true;
-                    comp_node.locked = false;
-                    comp_node.opacity = 1.0;
-                    comp_node.rotation = 0.0;
-                    comp_node.flip_x = false;
-                    comp_node.flip_y = false;
-                    comp_node.matrix = None;
+                    clear_place(comp_node);
                 }
             }
             Some(ModuleKind::Page) => {

@@ -1,4 +1,5 @@
 mod merge_modules;
+mod places;
 mod refs;
 mod slots;
 
@@ -321,7 +322,7 @@ pub fn link_project_with_limits(
         DocumentColorProfile::Srgb
     };
 
-    let pages = merge_modules::assemble_pages(
+    let mut pages = merge_modules::assemble_pages(
         &graph,
         &alias_tables,
         &primary_modules,
@@ -329,6 +330,8 @@ pub fn link_project_with_limits(
         &nodes,
         &mut node_to_file,
     );
+    let child_order = &graph.manifest.manifest.child_order;
+    places::place_nested_components(child_order, &mut nodes, &mut pages);
 
     for rel_path in &graph.topo_order {
         if !packed_modules.contains(rel_path) && !primary_modules.contains(rel_path) {

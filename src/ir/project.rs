@@ -219,6 +219,9 @@ pub struct ProjectManifest {
     pub parity: Option<ParityManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub page_root_order: BTreeMap<String, Vec<String>>,
+    /// The children of each layer that has a component with a file of its own among them, by the id of the layer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_order: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<ProjectLimitsConfig>,
 }

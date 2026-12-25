@@ -46,6 +46,7 @@ fn single_float_collection(name: &str, var: &str, val: f32) -> VariableCollectio
                 values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Float(val))]),
                 description: None,
                 semantic: None,
+                usage: None,
             },
         )]),
     }
@@ -68,6 +69,7 @@ fn solid_paint_style(name: &str, color: Option<ColorRgba>) -> SharedStyle {
         paints: vec![paint],
         text_style: None,
         effects: Vec::new(),
+        documentation: None,
     }
 }
 
@@ -930,6 +932,7 @@ fn fa253fa_legacy_baseline_projects_strokes_overrides_and_shared_styles() {
                 raw: UnknownEffectRaw::from_metadata(PropertyValue::Float(4.0)),
             },
         }],
+        documentation: None,
     };
     let mut doc = AkDesignDocument::default();
     doc.nodes.insert(nid.clone(), node);

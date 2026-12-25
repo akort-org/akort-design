@@ -22,7 +22,6 @@ use super::blob_table::{
 use super::component_props::{
     component_prop_defs_from_nc, import_component_prop_refs, import_native_instance_overrides,
 };
-use super::export_presets;
 use super::geometry::{
     StatedPlacement, corner_radii_from_kiwi, decode_commands_blob_with_budget,
     decode_vector_network_blob_into_reservation, decompose_wire_transform,
@@ -31,9 +30,6 @@ use super::import_pass::ImportPurpose;
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_for, paint_from_kiwi, resolve_imported_image_hash};
-use super::pattern_sources;
-use super::proportions;
-use super::stroke_looks;
 use super::text::{links, lists, report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_known_stroke_cap, is_unset_guid, matrix_from_kiwi,
@@ -44,7 +40,8 @@ use super::variables::{extract_alias_guid, variable_field_to_ir};
 use super::vertex_styles::{self, VertexData};
 use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
-    AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
+    AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY, documentation, export_presets,
+    pattern_sources, proportions, stroke_looks,
 };
 
 /// Rounds the corners of paths that were read from the network, as the stored fill outline is rounded.
@@ -973,6 +970,7 @@ pub(super) fn project_node_record_from_nc(
         min_height: layout.min_height,
         max_height: layout.max_height,
         proportions: proportions::from_node(nc),
+        documentation: documentation::from_node(nc, ctx.purpose),
         grid_placement: layout.grid_placement,
         text,
         vector,

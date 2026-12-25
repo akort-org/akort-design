@@ -469,6 +469,9 @@ impl<'a> Parser<'a> {
             "slot" => node.slot_name = Some(self.expect_string("slot name")?),
             "visible" => node.visible = self.expect_bool("visible")?,
             "locked" => node.locked = self.expect_bool("locked")?,
+            "description" | "description-html" | "docs" => {
+                self.apply_documentation_attr(&mut node.documentation, key)?;
+            }
             "lock-ratio" => node.proportions.locked = self.expect_bool("lock-ratio")?,
             "aspect-ratio" => node.proportions.ratio = Some(self.parse_aspect_ratio()?),
             "opacity" => {

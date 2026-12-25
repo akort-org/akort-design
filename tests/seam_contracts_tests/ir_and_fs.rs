@@ -449,6 +449,7 @@ fn sha256_canonical_json_golden_matches_serde_json_to_value() {
         ]),
         description: Some("Primary surface".into()),
         semantic: None,
+        usage: None,
     };
     var_def.normalize();
     let collection = VariableCollection {
@@ -466,6 +467,7 @@ fn sha256_canonical_json_golden_matches_serde_json_to_value() {
         paints: vec![paint.clone()],
         text_style: Some(text_data.default_style.clone()),
         effects: Vec::new(),
+        documentation: None,
     };
     let mut node = NodeRecord {
         id: NodeId::new("screen.card"),

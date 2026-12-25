@@ -166,8 +166,7 @@ fn merge_tokens_styles_and_code_connect_disjoint_and_conflicting() {
                 name: "radius.lg".to_owned(),
                 var_type: VariableType::Float,
                 values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(16.0))]),
-                description: None,
-                semantic: None,
+                ..VariableDef::default()
             },
         );
     theirs
@@ -181,8 +180,7 @@ fn merge_tokens_styles_and_code_connect_disjoint_and_conflicting() {
                 name: "radius.sm".to_owned(),
                 var_type: VariableType::Float,
                 values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(4.0))]),
-                description: None,
-                semantic: None,
+                ..VariableDef::default()
             },
         );
     theirs.styles.insert(
@@ -193,6 +191,7 @@ fn merge_tokens_styles_and_code_connect_disjoint_and_conflicting() {
             paints: Vec::new(),
             text_style: Some(TextStyle::default()),
             effects: Vec::new(),
+            documentation: None,
         },
     );
     ours.code_connect

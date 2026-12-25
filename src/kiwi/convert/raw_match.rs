@@ -14,6 +14,7 @@ use crate::kiwi::stream::{WireStoreReader, scan_parent_index};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{BlobBytesLookup, push_budgeted_string_pair};
+use super::documentation::{from_style, usage_from_kiwi};
 use super::geometry::{corner_radii_from_kiwi, decode_commands_blob_with_budget};
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::text::{text_data_from_nc, text_style_from_nc};
@@ -739,6 +740,7 @@ pub(super) fn variable_matches_raw_nc(
         values_by_mode,
         description,
         semantic: None,
+        usage: usage_from_kiwi(raw_nc),
     };
     projected.normalize();
     let mut current = var_def.clone();
@@ -810,6 +812,7 @@ pub(super) fn style_matches_raw_nc(
         paints,
         text_style,
         effects,
+        documentation: from_style(raw_nc),
     };
     for p in &mut projected.paints {
         normalize_paint_for_raw_match(

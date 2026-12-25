@@ -21,6 +21,7 @@ use super::blob_table::{
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
 };
+use super::documentation;
 use super::import_media::{
     FigImportSource, ImportedMedia, ImportedMessage, read_message_and_media,
 };
@@ -677,6 +678,7 @@ pub(super) fn import_fig_inner(
             import_diagnostics.record(code, message, node);
         };
         links::name_targets(&mut doc, &guid_to_node_id, &page_ids, report);
+        documentation::leave_out_repeated(&mut doc);
     }
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
     if let Some(target) = file

@@ -94,6 +94,7 @@ fn color_var(name: &str, alpha: f32) -> (String, VariableDef) {
         values_by_mode: BTreeMap::from([("default".to_owned(), color)]),
         description: None,
         semantic: None,
+        usage: None,
     };
     (name.to_owned(), def)
 }

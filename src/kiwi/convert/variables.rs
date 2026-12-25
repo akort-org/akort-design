@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BindingField, BindingKeyTarget, NodeId, NodeRecord, PreservedFigData,
-    SharedStyleKind, TextCase, TextDecoration, Transform2D, VariableMode, VariableType,
+    SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration, Transform2D, VariableMode, VariableType,
     VariableValue, WireGuid, binding_key, effective_binding, expand_shorthand_fields,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
@@ -27,6 +27,7 @@ use super::utf::{
 };
 use super::wire_images::WireImages;
 use super::wire_names::wire_name;
+use super::{documentation, older_text};
 
 pub(super) fn variable_field_to_ir(vf: &str) -> String {
     match vf {
@@ -496,6 +497,7 @@ pub(super) fn emit_internal_canvas_resources(
     limits: &DesignLimits,
 ) -> DesignResult<usize> {
     let (preserved, schema, ic_guid) = (ctx.preserved, ctx.schema, ctx.internal_canvas_guid);
+    let text_level = preserved.map_or(TEXT_LEVEL, |p| p.text_level);
 
     if let Some((p, _)) = preserved.zip(wire_reader)
         && p.has_wire_node(ic_guid)
@@ -608,6 +610,8 @@ pub(super) fn emit_internal_canvas_resources(
         for (vidx, (var_name, var_def)) in col.variables.iter().enumerate() {
             let vg = ctx.var_pair_to_guid[&(col_name.clone(), var_name.clone())];
             let raw_entry = decode_raw_primary(schema, preserved, wire_reader, vg, budget, limits)?;
+            let raw = raw_entry.as_ref().map(|(raw, _)| raw);
+            let var_def = &*older_text::completed_variable(var_def, raw, text_level);
             let var_matches = raw_entry.as_ref().is_some_and(|(raw_var, _)| {
                 variable_matches_raw_nc(
                     var_def,
@@ -632,7 +636,11 @@ pub(super) fn emit_internal_canvas_resources(
             );
             if let Some(desc) = &var_def.description {
                 v_nc.insert("description".to_owned(), KiwiValue::String(desc.clone()));
+                // Figma stores the text twice.
+                let plain = KiwiValue::String(desc.clone());
+                v_nc.insert("symbolDescription".to_owned(), plain);
             }
+            documentation::write_usage(&mut v_nc, var_def.usage.as_deref(), raw);
             v_nc.insert(
                 "variableSetID".to_owned(),
                 kv_obj([("guid", guid_to_kiwi(cg))]),
@@ -679,6 +687,8 @@ pub(super) fn emit_internal_canvas_resources(
     for (style_name, style) in &ctx.doc.styles {
         let sg = ctx.style_name_to_guid[style_name];
         let raw_entry = decode_raw_primary(schema, preserved, wire_reader, sg, budget, limits)?;
+        let raw = raw_entry.as_ref().map(|(raw, _)| raw);
+        let style = &*older_text::completed_style(style, raw, text_level);
         let style_matches = raw_entry.as_ref().is_some_and(|(raw_style, _)| {
             style_matches_raw_nc(
                 style,
@@ -712,6 +722,7 @@ pub(super) fn emit_internal_canvas_resources(
         internal_idx += 1;
         s_nc.insert("styleType".to_owned(), KiwiValue::enum_named(style_type));
         s_nc.insert("internalOnly".to_owned(), KiwiValue::Bool(true));
+        documentation::write_style(&mut s_nc, style.documentation.as_deref(), raw);
         if !style.paints.is_empty() {
             let kp: Vec<KiwiValue> = style
                 .paints

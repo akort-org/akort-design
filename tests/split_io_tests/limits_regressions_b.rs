@@ -204,6 +204,7 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },

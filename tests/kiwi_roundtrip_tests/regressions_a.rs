@@ -251,6 +251,7 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },
@@ -271,6 +272,7 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
             }],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

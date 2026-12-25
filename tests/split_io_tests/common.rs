@@ -94,6 +94,7 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
             )]),
             description: Some("Primary brand blue".to_owned()),
             semantic: None,
+            usage: None,
         },
     );
     doc.collections.insert(
@@ -122,6 +123,7 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
             }],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

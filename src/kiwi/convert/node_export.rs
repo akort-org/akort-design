@@ -14,6 +14,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 mod container_flow;
 mod vector_geometry;
 
+use super::documentation;
 use super::export_presets::write_presets;
 use super::instance_root::write_root_row;
 use super::text::links;
@@ -449,6 +450,7 @@ fn export_node_layout_and_shapes(
     }
     let states_lock = raw_nc.is_some_and(|raw| raw.field(proportions::LOCK).is_some());
     proportions::write_node(nc, node.proportions, states_lock);
+    documentation::write_node(nc, node, raw_nc);
     if let Some(gp) = node.grid_placement {
         ins(nc, "gridRowSpan", KiwiValue::Uint(gp.row_span));
         ins(nc, "gridColumnSpan", KiwiValue::Uint(gp.col_span));
@@ -582,6 +584,8 @@ fn export_one_node(
         _ => None,
     };
     let node = older.as_ref().unwrap_or(node);
+    let documented = documentation::with_component(c.doc, node);
+    let node = documented.as_ref();
     let linked = links::with_guids(node, c.node_id_to_guid, c.page_id_to_guid);
     let node = linked.as_ref().unwrap_or(node);
     let step = NodeStep {

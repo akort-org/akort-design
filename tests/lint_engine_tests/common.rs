@@ -319,6 +319,7 @@ pub(crate) fn make_color_collection(
             values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Color(color))]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     VariableCollection {

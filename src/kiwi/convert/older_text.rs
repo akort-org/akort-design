@@ -1,9 +1,15 @@
 //! What the text of an older import could not say yet, taken from the stored node instead of read as removed.
 
+use std::borrow::Cow;
+
 use crate::ir::{
     END_RADIUS, EffectKind, EffectValue, EffectWord, InstanceOverride, LayerOverride, LineList,
-    NodeRecord, OverrideValue, Paint, PaintKind, TextData, canonical_list,
+    NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData, VariableDef,
+    canonical_list,
 };
+use crate::kiwi::schema_table::KiwiValue;
+
+use super::documentation;
 
 /// `node` with what its text had no words for when it was written; `None` if that is nothing.
 ///
@@ -42,6 +48,9 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
         if own.proportions.is_default() {
             own.proportions = stored.proportions;
         }
+        if own.documentation.is_none() {
+            own.documentation.clone_from(&stored.documentation);
+        }
         complete_overrides(
             &mut own.instance_overrides,
             &stored.instance_overrides,
@@ -49,6 +58,38 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
         );
     }
     (own != *node).then_some(own)
+}
+
+/// `own` with the scopes and code names that its text had no words for.
+pub(super) fn completed_variable<'v>(
+    own: &'v VariableDef,
+    raw: Option<&KiwiValue>,
+    level: u32,
+) -> Cow<'v, VariableDef> {
+    let usage = raw.filter(|_| level < 8 && own.usage.is_none());
+    match usage.and_then(documentation::usage_from_kiwi) {
+        Some(usage) => Cow::Owned(VariableDef {
+            usage: Some(usage),
+            ..own.clone()
+        }),
+        None => Cow::Borrowed(own),
+    }
+}
+
+/// `own` with the description that its text had no words for.
+pub(super) fn completed_style<'s>(
+    own: &'s SharedStyle,
+    raw: Option<&KiwiValue>,
+    level: u32,
+) -> Cow<'s, SharedStyle> {
+    let stored = raw.filter(|_| level < 8 && own.documentation.is_none());
+    match stored.and_then(documentation::from_style) {
+        Some(documentation) => Cow::Owned(SharedStyle {
+            documentation: Some(documentation),
+            ..own.clone()
+        }),
+        None => Cow::Borrowed(own),
+    }
 }
 
 /// Adds the list of each line and the links.

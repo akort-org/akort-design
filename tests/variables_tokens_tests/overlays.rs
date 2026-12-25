@@ -92,6 +92,7 @@ fn resolve_view_bindings_and_document_bindings_preserve_per_occurrence_modes_and
                 ..Default::default()
             }),
             effects: Vec::new(),
+            documentation: None,
         },
     );
 
@@ -325,6 +326,7 @@ fn resolve_view_bindings_applies_component_root_pinned_modes_without_clobbering_
                 ..Default::default()
             }),
             effects: Vec::new(),
+            documentation: None,
         },
     );
 
@@ -719,6 +721,7 @@ fn unknown_guid_refs_keep_stored_values_with_one_diagnostic_per_code() {
             paints: vec![solid("#445566", 0.5, "90:3")],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
     let mut card = NodeRecord {

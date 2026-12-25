@@ -202,6 +202,7 @@ fn merge_variable_def(
         // A number subtype is meaningless once the token stops being a number.
         semantic: merge_semantic(b.semantic, o.semantic, t.semantic)
             .filter(|_| var_type == VariableType::Float),
+        usage: state.merge_field(token_target, "usage", &b.usage, &o.usage, &t.usage),
     }
 }
 
@@ -456,6 +457,13 @@ pub(super) fn merge_styles(
                         ),
                         effects: state
                             .merge_field(&target, "effects", &b.effects, &o.effects, &t.effects),
+                        documentation: state.merge_field(
+                            &target,
+                            "documentation",
+                            &b.documentation,
+                            &o.documentation,
+                            &t.documentation,
+                        ),
                     },
                 );
             }

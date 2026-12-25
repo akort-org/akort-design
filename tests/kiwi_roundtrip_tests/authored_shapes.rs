@@ -636,6 +636,7 @@ fn text_span_keeps_explicit_paint_when_node_fill_is_hidden_translucent_or_layere
                             )]),
                             description: None,
                             semantic: None,
+                            usage: None,
                         },
                     )]),
                 },

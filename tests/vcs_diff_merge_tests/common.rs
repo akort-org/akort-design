@@ -74,6 +74,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
             ]),
             description: Some("Surface background".to_owned()),
             semantic: None,
+            usage: None,
         },
     );
     theme_vars.insert(
@@ -87,6 +88,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     theme_vars.insert(
@@ -97,6 +99,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
             values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(16.0))]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
 
@@ -129,6 +132,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
             paints: vec![solid_paint("#161a22", Some("$Theme.bg.surface"))],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

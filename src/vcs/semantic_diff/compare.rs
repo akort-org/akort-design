@@ -349,6 +349,13 @@ fn diff_node_pair(
     );
     push_prop_change(changes, key, "min_width", &b.min_width, &h.min_width);
     push_prop_change(changes, key, "proportions", &b.proportions, &h.proportions);
+    push_prop_change(
+        changes,
+        key,
+        "documentation",
+        &b.documentation,
+        &h.documentation,
+    );
     push_prop_change(changes, key, "max_width", &b.max_width, &h.max_width);
     push_prop_change(changes, key, "min_height", &b.min_height, &h.min_height);
     push_prop_change(changes, key, "max_height", &b.max_height, &h.max_height);
@@ -507,6 +514,18 @@ fn diff_collection_pair(
                         },
                     );
                 }
+                if bv.usage != hv.usage {
+                    push_change(
+                        changes,
+                        DiffChange {
+                            kind: DiffKind::TokenChanged,
+                            node_id: token_target.clone(),
+                            property: Some("usage".to_owned()),
+                            before: Some(DiffValue::from_serializable(&bv.usage)),
+                            after: Some(DiffValue::from_serializable(&hv.usage)),
+                        },
+                    );
+                }
                 let mode_keys: BTreeSet<&String> = bv
                     .values_by_mode
                     .keys()
@@ -642,6 +661,18 @@ pub(super) fn diff_tokens_and_styles(
                             property: Some("text_style".to_owned()),
                             before: Some(DiffValue::from_serializable(&bs.text_style)),
                             after: Some(DiffValue::from_serializable(&hs.text_style)),
+                        },
+                    );
+                }
+                if bs.documentation != hs.documentation {
+                    push_change(
+                        changes,
+                        DiffChange {
+                            kind: DiffKind::TokenChanged,
+                            node_id: target.clone(),
+                            property: Some("documentation".to_owned()),
+                            before: Some(DiffValue::from_serializable(&bs.documentation)),
+                            after: Some(DiffValue::from_serializable(&hs.documentation)),
                         },
                     );
                 }

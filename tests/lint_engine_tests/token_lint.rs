@@ -113,6 +113,7 @@ fn float_var(name: &str, value: f32, semantic: Option<NumberSemantic>) -> (Strin
             values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Float(value))]),
             description: None,
             semantic,
+            usage: None,
         },
     )
 }

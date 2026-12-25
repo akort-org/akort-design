@@ -654,6 +654,7 @@ fn extract_component_rejects_unresolved_local_component_and_local_token_deps() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },

@@ -97,6 +97,7 @@ fn color_var(name: &str, color: ColorRgba) -> (String, VariableDef) {
         values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Color(color))]),
         description: None,
         semantic: None,
+        usage: None,
     };
     (name.to_owned(), def)
 }

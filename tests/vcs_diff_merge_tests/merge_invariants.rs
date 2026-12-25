@@ -240,6 +240,7 @@ fn validate_invariants_rejects_variable_alias_cycles_and_dangling_aliases() {
                 )]),
                 description: None,
                 semantic: None,
+                usage: None,
             },
         );
     validate_document_invariants(&doc).expect("acyclic variable alias must pass");
@@ -291,6 +292,7 @@ fn validate_invariants_rejects_variable_alias_cycles_and_dangling_aliases() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },
@@ -351,6 +353,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
             paints: vec![solid_paint("#161a22", Some("$Theme.bg.surface"))],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
     doc.nodes
@@ -396,6 +399,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                         ]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -418,6 +422,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                         ]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -447,6 +452,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -463,6 +469,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -499,6 +506,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                 )]),
                 description: None,
                 semantic: None,
+                usage: None,
             },
         );
     mixed_case_cycle
@@ -520,6 +528,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                 )]),
                 description: None,
                 semantic: None,
+                usage: None,
             },
         );
     assert!(matches!(
@@ -553,6 +562,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -569,6 +579,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -598,6 +609,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                 values_by_mode: BTreeMap::from([("default".to_owned(), val)]),
                 description: None,
                 semantic: None,
+                usage: None,
             },
         );
     }
@@ -615,6 +627,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -631,6 +644,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     late_cycle.collections.insert(

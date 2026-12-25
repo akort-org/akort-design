@@ -163,6 +163,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -176,6 +177,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -189,6 +191,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -199,6 +202,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
             values_by_mode: BTreeMap::from([("light".to_owned(), VariableValue::Float(16.0))]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
 
@@ -228,6 +232,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
                 ..Default::default()
             }),
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

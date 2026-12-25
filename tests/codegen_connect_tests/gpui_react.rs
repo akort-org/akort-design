@@ -197,6 +197,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -210,6 +211,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -236,6 +238,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -249,6 +252,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -262,6 +266,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -378,6 +383,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -391,6 +397,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -404,6 +411,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -417,6 +425,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -443,6 +452,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -456,6 +466,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -469,6 +480,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -482,6 +494,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -495,6 +508,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -508,6 +522,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),

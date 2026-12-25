@@ -27,6 +27,7 @@ pub(crate) fn make_var(
             values_by_mode,
             description: description.map(str::to_owned),
             semantic: None,
+            usage: None,
         },
     )
 }

@@ -59,6 +59,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
             ]),
             description: Some("Brand primary color".to_owned()),
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -84,6 +85,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
             ]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -97,6 +99,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
             ]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -116,6 +119,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
             ]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -129,6 +133,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
             ]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     doc.collections.insert(
@@ -167,6 +172,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
             }],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
     doc.styles.insert(
@@ -188,6 +194,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
                     show_shadow_behind_node: false,
                 },
             }],
+            documentation: None,
         },
     );
 }
@@ -229,6 +236,7 @@ fn linked_collection_dot_token_bindings_and_edited_default_mode_roundtrip() {
             ]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -242,6 +250,7 @@ fn linked_collection_dot_token_bindings_and_edited_default_mode_roundtrip() {
             ]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     vars.insert(
@@ -255,6 +264,7 @@ fn linked_collection_dot_token_bindings_and_edited_default_mode_roundtrip() {
             ]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     doc.collections.insert(
@@ -506,6 +516,7 @@ fn moving_node_across_pages_reordering_siblings_and_dot_token_normalization() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },

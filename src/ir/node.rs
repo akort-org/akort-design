@@ -650,6 +650,9 @@ pub struct NodeRecord {
     pub max_height: Option<f32>,
     #[serde(default, skip_serializing_if = "crate::ir::Proportions::is_default")]
     pub proportions: crate::ir::Proportions,
+    /// Boxed to keep the record small, as few nodes have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<Box<crate::ir::Documentation>>,
     pub grid_placement: Option<GridPlacement>,
     pub text: Option<TextData>,
     pub vector: Option<VectorData>,
@@ -718,6 +721,7 @@ impl Default for NodeRecord {
             min_height: None,
             max_height: None,
             proportions: crate::ir::Proportions::default(),
+            documentation: None,
             grid_placement: None,
             text: None,
             vector: None,

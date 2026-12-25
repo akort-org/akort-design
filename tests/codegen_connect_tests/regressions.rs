@@ -47,6 +47,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                         ]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -60,6 +61,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                         ]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -73,6 +75,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                         ]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -104,6 +107,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                     ]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },

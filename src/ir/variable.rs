@@ -59,6 +59,8 @@ pub struct VariableDef {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<NumberSemantic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Box<crate::ir::VariableUsage>>,
 }
 
 impl VariableDef {
@@ -101,6 +103,8 @@ pub struct SharedStyle {
     pub paints: Vec<Paint>,
     pub text_style: Option<TextStyle>,
     pub effects: Vec<Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<Box<crate::ir::Documentation>>,
 }
 
 impl SharedStyle {

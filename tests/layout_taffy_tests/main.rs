@@ -336,6 +336,7 @@ fn layout_honors_resolved_variable_bindings() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },

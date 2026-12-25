@@ -223,6 +223,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
                         )]),
                         description: Some("Primary brand blue".to_owned()),
                         semantic: None,
+                        usage: None,
                     },
                 ),
                 (
@@ -239,6 +240,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
                         )]),
                         description: None,
                         semantic: None,
+                        usage: None,
                     },
                 ),
             ]),
@@ -258,6 +260,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
             }],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

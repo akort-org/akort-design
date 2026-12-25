@@ -13,6 +13,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::asset_refs::{AssetIndex, AssetTarget};
 use super::blob_table::{CaptureMode, capture_preserved_fields, push_budgeted_vec};
+use super::documentation::{from_style, usage_from_kiwi};
 use super::import_pass::{ImportPurpose, capture_thumbnails};
 use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
@@ -560,6 +561,7 @@ impl ImportResources {
                         values_by_mode,
                         description,
                         semantic: None,
+                        usage: usage_from_kiwi(&nc),
                     },
                 );
             }
@@ -650,6 +652,7 @@ impl ImportResources {
                     paints,
                     text_style,
                     effects,
+                    documentation: from_style(&nc),
                 },
             ));
             capture_preserved_fields(

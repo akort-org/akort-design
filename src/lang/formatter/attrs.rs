@@ -15,6 +15,7 @@ use crate::ir::{
     normalize_f32,
 };
 
+use super::documentation::format_documentation;
 use super::module::{
     format_auto_layout_attrs, format_matrix, format_size_attrs, format_transform_attrs,
 };
@@ -86,6 +87,7 @@ pub(super) fn format_node_geometry_attrs<'a>(
             format_token_shorthand(out, node, emitted_bindings, attr, stored_key);
         }
     }
+    format_documentation(out, node.documentation.as_deref());
     let Proportions { locked, ratio } = node.proportions;
     if locked {
         out.push_str(" lock-ratio=true");

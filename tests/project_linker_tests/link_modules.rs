@@ -364,6 +364,7 @@ fn sigil_free_and_sigil_prefixed_token_and_style_alias_resolution() {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     semantic_vars.insert(
@@ -380,6 +381,7 @@ fn sigil_free_and_sigil_prefixed_token_and_style_alias_resolution() {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     let semantic_tokens = ParsedModule {
@@ -627,6 +629,7 @@ fn sigil_free_and_sigil_prefixed_token_and_style_alias_resolution() {
                             )]),
                             description: None,
                             semantic: None,
+                            usage: None,
                         },
                     )]),
                 },
@@ -671,6 +674,7 @@ fn dotted_collection_name_token_resolution() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },
@@ -695,6 +699,7 @@ fn dotted_collection_name_token_resolution() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },

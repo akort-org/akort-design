@@ -474,6 +474,7 @@ fn get_variable_defs_on_instance_includes_component_and_authored_subtrees() {
                 ..Default::default()
             }),
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

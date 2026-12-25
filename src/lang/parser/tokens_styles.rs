@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    CodeConnectEntry, CodeConnectLabel, NumberSemantic, SharedStyle, SharedStyleKind, TextStyle,
-    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
+    CODE_PLATFORMS, CodeConnectEntry, CodeConnectLabel, NumberSemantic, SharedStyle,
+    SharedStyleKind, TextStyle, VariableCollection, VariableDef, VariableMode, VariableType,
+    VariableUsage, VariableValue,
 };
 use crate::lang::lexer::TokenKind;
 
@@ -16,6 +17,7 @@ struct ThemeOverrideEntry {
     name: String,
     value: VariableValue,
     description: Option<String>,
+    usage: Option<Box<VariableUsage>>,
 }
 
 impl<'a> Parser<'a> {
@@ -101,13 +103,16 @@ impl<'a> Parser<'a> {
                 values_by_mode.insert(default_mode.clone(), default_val);
             }
             let mut description = None;
+            let mut usage = None;
 
             while self.is_ident_or_string_attr_start() {
                 let mode_key = self.expect_ident_or_string("mode name")?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 if mode_key == "description" && !modes.iter().any(|m| m.name == "description") {
                     description = Some(self.expect_string("token description")?);
-                } else {
+                } else if modes.iter().any(|m| m.name == mode_key)
+                    || !self.apply_usage_attr(&mut usage, &mode_key)?
+                {
                     if !modes.iter().any(|m| m.name == mode_key) {
                         modes.push(VariableMode {
                             id: mode_key.clone(),
@@ -127,6 +132,7 @@ impl<'a> Parser<'a> {
                     values_by_mode,
                     description,
                     semantic,
+                    usage,
                 },
             );
         }
@@ -202,12 +208,14 @@ impl<'a> Parser<'a> {
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let value = self.parse_untyped_variable_value(&col_name)?;
                 let description = self.parse_optional_theme_description()?;
+                let usage = self.parse_optional_theme_usage()?;
                 entries.push(ThemeOverrideEntry {
                     var_type: None,
                     semantic: None,
                     name,
                     value,
                     description,
+                    usage,
                 });
             } else {
                 let type_tok = self.peek().clone();
@@ -223,12 +231,14 @@ impl<'a> Parser<'a> {
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let value = self.parse_variable_value(var_type, &col_name)?;
                 let description = self.parse_optional_theme_description()?;
+                let usage = self.parse_optional_theme_usage()?;
                 entries.push(ThemeOverrideEntry {
                     var_type: Some(var_type),
                     semantic,
                     name,
                     value,
                     description,
+                    usage,
                 });
             }
         }
@@ -272,6 +282,7 @@ impl<'a> Parser<'a> {
                     values_by_mode: BTreeMap::new(),
                     description: None,
                     semantic: entry.semantic,
+                    usage: None,
                 });
             if var_def.semantic.is_none() && var_def.var_type == VariableType::Float {
                 var_def.semantic = entry.semantic;
@@ -282,8 +293,34 @@ impl<'a> Parser<'a> {
             if let Some(desc) = entry.description {
                 var_def.description = Some(desc);
             }
+            if entry.usage.is_some() {
+                var_def.usage = entry.usage;
+            }
         }
         Ok(())
+    }
+
+    fn parse_optional_theme_usage(&mut self) -> DesignResult<Option<Box<VariableUsage>>> {
+        let mut usage = None;
+        while self.prev_line() == self.peek().line && self.peek_at(1).kind == TokenKind::Eq {
+            let TokenKind::Ident(key) = &self.peek().kind else {
+                break;
+            };
+            // `scopes` and the names in code are followed by a list or a text; a token by that name is not.
+            let is_usage = match self.peek_at(2).kind {
+                TokenKind::LBracket => key == "scopes",
+                TokenKind::StringLit(_) => CODE_PLATFORMS.iter().any(|(word, _)| word == key),
+                _ => false,
+            };
+            if !is_usage {
+                break;
+            }
+            let key = key.clone();
+            self.advance();
+            self.advance();
+            self.apply_usage_attr(&mut usage, &key)?;
+        }
+        Ok(usage)
     }
 
     fn parse_optional_theme_description(&mut self) -> DesignResult<Option<String>> {
@@ -392,6 +429,19 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_style_documentation(&mut self, style: &mut SharedStyle) -> DesignResult<()> {
+        while self.is_attr_start() {
+            let attr_tok = self.advance().clone();
+            let attr = self.expect_ident_str(&attr_tok)?;
+            self.expect_token(TokenKind::Eq, "`=`")?;
+            if !self.apply_documentation_attr(&mut style.documentation, &attr)? {
+                let message = format!("unknown style attribute `{attr}`");
+                return Err(self.error_at(&attr_tok, message, None));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn parse_styles_block(&mut self) -> DesignResult<()> {
         self.advance();
         self.expect_token(TokenKind::LBrace, "`{`")?;
@@ -420,6 +470,7 @@ impl<'a> Parser<'a> {
                 paints: Vec::new(),
                 text_style: None,
                 effects: Vec::new(),
+                documentation: None,
             };
 
             match kind {
@@ -430,7 +481,7 @@ impl<'a> Parser<'a> {
                         self.expect_token(TokenKind::Eq, "`=`")?;
                         if attr == "fill" {
                             style.paints.push(self.parse_inline_fill_value()?);
-                        } else {
+                        } else if !self.apply_documentation_attr(&mut style.documentation, &attr)? {
                             return Err(self.error_at(
                                 &attr_tok,
                                 format!("unknown paint style attribute `{attr}`"),
@@ -463,7 +514,9 @@ impl<'a> Parser<'a> {
                         let attr_tok = self.advance().clone();
                         let attr = self.expect_ident_str(&attr_tok)?;
                         self.expect_token(TokenKind::Eq, "`=`")?;
-                        if !self.apply_text_style_attr(&mut ts, &attr)? {
+                        if !self.apply_text_style_attr(&mut ts, &attr)?
+                            && !self.apply_documentation_attr(&mut style.documentation, &attr)?
+                        {
                             return Err(self.error_at(
                                 &attr_tok,
                                 format!("unknown text style attribute `{attr}`"),
@@ -474,6 +527,7 @@ impl<'a> Parser<'a> {
                     style.text_style = Some(ts);
                 }
                 SharedStyleKind::Effect => {
+                    self.parse_style_documentation(&mut style)?;
                     if self.peek().kind == TokenKind::LBrace {
                         self.advance();
                         self.enter_depth()?;
@@ -488,6 +542,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 SharedStyleKind::Grid => {
+                    self.parse_style_documentation(&mut style)?;
                     if self.peek().kind == TokenKind::LBrace {
                         self.advance();
                         self.expect_token(TokenKind::RBrace, "`}`")?;

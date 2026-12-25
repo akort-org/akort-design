@@ -461,6 +461,7 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
                     )]),
                     description: None,
                     semantic: None,
+                    usage: None,
                 },
             )]),
         },
@@ -479,6 +480,7 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
             }],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

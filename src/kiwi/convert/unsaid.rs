@@ -13,7 +13,7 @@ struct Kind {
 }
 
 /// Everything that a node or an instance override can state and the importer does not read.
-const KINDS: [Kind; 8] = [
+const KINDS: [Kind; 6] = [
     Kind {
         code: "PrototypeNotInText",
         message: "prototype interactions, devices or scrolling cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone",
@@ -30,21 +30,6 @@ const KINDS: [Kind; 8] = [
         code: "VariantValuesNotInText",
         message: "the values of a variant or their order are in the text only as part of names; the fields stay in the envelope and are lost in a file built from the text alone",
         fields: &["variantPropSpecs", "stateGroupPropertyValueOrders"],
-    },
-    Kind {
-        code: "DescriptionNotInText",
-        message: "descriptions or links to documentation cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone",
-        fields: &[
-            "symbolDescription",
-            "styleDescription",
-            "symbolLinks",
-            DESCRIPTION,
-        ],
-    },
-    Kind {
-        code: "TokenScopeNotInText",
-        message: "the scopes or code names of variables cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone",
-        fields: &[SCOPES, "codeSyntax"],
     },
     Kind {
         code: "AnnotationNotInText",
@@ -73,9 +58,6 @@ const KINDS: [Kind; 8] = [
     },
 ];
 
-const DESCRIPTION: &str = "description";
-const SCOPES: &str = "variableScopes";
-
 /// Whether a node with this value differs from one without the field.
 fn says_something(value: &KiwiValue) -> bool {
     match value {
@@ -89,29 +71,17 @@ fn says_something(value: &KiwiValue) -> bool {
     }
 }
 
-/// `true` for a variable that may be used everywhere, as one without the field may.
-fn is_every_scope(value: &KiwiValue) -> bool {
-    let scopes = value.as_array().unwrap_or_default();
-    matches!(scopes, [only] if only.as_str() == Some("ALL_SCOPES"))
-}
-
 /// Records each kind once for the node `guid` if the node, or an override of a layer in it, states such a field.
 pub(super) fn report(nc: &KiwiValue, guid: WireGuid, diagnostics: &mut ImportDiagnostics) {
     let is_deleted = nc.field("isSoftDeleted").and_then(KiwiValue::as_bool);
     if is_deleted == Some(true) {
         return;
     }
-    let is_variable = nc.field("type").and_then(KiwiValue::as_str) == Some("VARIABLE");
-    // The description of a variable has a word, and its plain copy says the same.
-    let is_said = |name: &str, value: &KiwiValue| {
-        is_variable && matches!(name, DESCRIPTION | "symbolDescription")
-            || name == SCOPES && is_every_scope(value)
-    };
     let rows = rows_of(nc.field("symbolData"), "symbolOverrides");
     for kind in &KINDS {
         let on_node = kind.fields.iter().any(|name| {
             let value = nc.field(name);
-            value.is_some_and(|value| says_something(value) && !is_said(name, value))
+            value.is_some_and(says_something)
         });
         // An override may state an empty value on purpose.
         let states = |row: &KiwiValue| kind.fields.iter().any(|name| row.field(name).is_some());
@@ -176,12 +146,9 @@ mod tests {
 
     #[test]
     fn a_node_counts_once_for_each_kind() {
-        let link = object(vec![("uri", KiwiValue::String("https://a.b".to_owned()))]);
-        let node = vec![
-            ("symbolDescription", KiwiValue::String("Use it".to_owned())),
-            ("symbolLinks", KiwiValue::Array(vec![link])),
-        ];
-        assert_eq!(found(node), once("DescriptionNotInText"));
+        let row = || KiwiValue::Array(vec![object(vec![("x", KiwiValue::Bool(true))])]);
+        let node = vec![("annotations", row()), ("measurements", row())];
+        assert_eq!(found(node), once("AnnotationNotInText"));
     }
 
     #[test]
@@ -191,17 +158,9 @@ mod tests {
             ("layoutGrids", KiwiValue::Array(Vec::new())),
             ("scrollDirection", word("NONE")),
             ("textTracking", KiwiValue::Float(0.0)),
-            ("description", KiwiValue::String(String::new())),
+            ("handoffStatusMap", object(Vec::new())),
         ];
         assert_eq!(found(node), []);
-        let every = KiwiValue::Array(vec![word("ALL_SCOPES")]);
-        let said = KiwiValue::String("Said".to_owned());
-        let variable = vec![
-            ("type", word("VARIABLE")),
-            (SCOPES, every),
-            (DESCRIPTION, said),
-        ];
-        assert_eq!(found(variable), []);
     }
 
     #[test]

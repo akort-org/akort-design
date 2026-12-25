@@ -131,6 +131,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
         ]),
         description: None,
         semantic: None,
+        usage: None,
     };
 
     let mut doc = AkDesignDocument {
@@ -189,6 +190,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
             }],
             text_style: None,
             effects: Vec::new(),
+            documentation: None,
         },
     );
     doc.styles.insert(
@@ -210,6 +212,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
                     show_shadow_behind_node: false,
                 },
             }],
+            documentation: None,
         },
     );
     doc.styles.insert(
@@ -231,6 +234,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
                 ..TextStyle::default()
             }),
             effects: Vec::new(),
+            documentation: None,
         },
     );
 

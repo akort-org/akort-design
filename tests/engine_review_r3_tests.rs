@@ -704,6 +704,7 @@ fn f193_size_and_opacity_overrides_win_over_component_variable_bindings() {
         values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Float(v))]),
         description: None,
         semantic: None,
+        usage: None,
     };
     let doc = AkDesignDocument {
         pages: vec![PageMeta {

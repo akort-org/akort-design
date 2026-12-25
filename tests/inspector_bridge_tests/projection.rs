@@ -134,6 +134,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             values_by_mode: surface_modes,
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     let mut primary_modes = BTreeMap::new();
@@ -152,6 +153,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             values_by_mode: primary_modes,
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     let mut accent_modes = BTreeMap::new();
@@ -167,6 +169,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             values_by_mode: accent_modes,
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     let mut gap_modes = BTreeMap::new();
@@ -179,6 +182,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             values_by_mode: gap_modes,
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     let mut fs_modes = BTreeMap::new();
@@ -191,6 +195,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             values_by_mode: fs_modes,
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     doc.collections.insert(
@@ -708,6 +713,7 @@ fn zero_alpha_literal_and_token_fills_do_not_mask_lower_fills() {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     variables.insert(
@@ -721,6 +727,7 @@ fn zero_alpha_literal_and_token_fills_do_not_mask_lower_fills() {
             )]),
             description: None,
             semantic: None,
+            usage: None,
         },
     );
     doc.collections.insert(

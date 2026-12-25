@@ -5,6 +5,7 @@ mod compile_pass;
 mod component_props;
 mod component_props_merge;
 mod derived_text;
+mod documentation;
 mod effects;
 mod export_presets;
 mod geometry;
@@ -234,6 +235,11 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "variableResolvedType",
     "variableDataValues",
     "description",
+    "symbolDescription",
+    "styleDescription",
+    "symbolLinks",
+    "variableScopes",
+    "codeSyntax",
     "documentColorProfile",
     "pluginData",
     "sharedPluginData",

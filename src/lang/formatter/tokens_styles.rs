@@ -10,6 +10,7 @@ use crate::ir::{
 };
 
 use super::attrs::{format_effect_directive, format_fill_directive, inline_solid_paint};
+use super::documentation::{format_documentation, format_usage};
 use super::{
     escape_str, fmt_f32, fmt_list, fmt_text_align, fmt_text_align_vertical, fmt_text_auto_resize,
     fmt_text_case, fmt_text_decoration, format_color, is_valid_ref_name, push_indent,
@@ -35,7 +36,7 @@ fn format_theme_override_mode<'a>(
     col: &'a VariableCollection,
     mode_name: &str,
     indent: usize,
-    emitted_descriptions: &mut BTreeSet<&'a str>,
+    [emitted_descriptions, emitted_usages]: &mut [BTreeSet<&'a str>; 2],
 ) {
     push_indent(out, indent);
     let _ = write!(out, "theme-override \"{}\" mode=", escape_str(&col.name));
@@ -55,6 +56,9 @@ fn format_theme_override_mode<'a>(
             && emitted_descriptions.insert(var.name.as_str())
         {
             let _ = write!(out, " description=\"{}\"", escape_str(desc));
+        }
+        if emitted_usages.insert(var.name.as_str()) {
+            format_usage(out, var.usage.as_deref());
         }
         out.push('\n');
     }
@@ -86,12 +90,12 @@ pub(super) fn format_theme_collection(out: &mut String, col: &VariableCollection
             mode_names.push(col.default_mode.as_str());
         }
 
-        let mut emitted_descriptions = BTreeSet::new();
+        let mut emitted = [BTreeSet::new(), BTreeSet::new()];
         for (idx, mode_name) in mode_names.iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
             }
-            format_theme_override_mode(out, col, mode_name, indent, &mut emitted_descriptions);
+            format_theme_override_mode(out, col, mode_name, indent, &mut emitted);
         }
         return;
     }
@@ -108,7 +112,7 @@ pub(super) fn format_theme_collection(out: &mut String, col: &VariableCollection
     if let Some(override_mode) = last_mode.filter(|_| can_split_last) {
         format_collection_with_filter(out, col, indent, Some(override_mode));
         out.push('\n');
-        let mut emitted_descriptions: BTreeSet<&str> = col
+        let emitted: BTreeSet<&str> = col
             .variables
             .values()
             .filter(|v| {
@@ -117,7 +121,8 @@ pub(super) fn format_theme_collection(out: &mut String, col: &VariableCollection
             })
             .map(|v| v.name.as_str())
             .collect();
-        format_theme_override_mode(out, col, override_mode, indent, &mut emitted_descriptions);
+        let mut emitted = [emitted.clone(), emitted];
+        format_theme_override_mode(out, col, override_mode, indent, &mut emitted);
     } else {
         format_collection(out, col, indent);
         out.push('\n');
@@ -204,6 +209,7 @@ fn format_collection_with_filter(
         if let Some(desc) = &var.description {
             let _ = write!(out, " description=\"{}\"", escape_str(desc));
         }
+        format_usage(out, var.usage.as_deref());
         out.push('\n');
     }
 
@@ -246,6 +252,7 @@ pub(super) fn format_styles(
         match style.kind {
             SharedStyleKind::Paint => {
                 let _ = write!(out, "paint \"{}\"", escape_str(&style.name));
+                format_documentation(out, style.documentation.as_deref());
                 if style.paints.len() == 1
                     && let Some(inline) = inline_solid_paint(&style.paints[0])
                 {
@@ -266,10 +273,12 @@ pub(super) fn format_styles(
                 if let Some(ts) = &style.text_style {
                     format_text_style_attrs(out, ts, true, true);
                 }
+                format_documentation(out, style.documentation.as_deref());
                 out.push('\n');
             }
             SharedStyleKind::Effect => {
                 let _ = write!(out, "effect \"{}\"", escape_str(&style.name));
+                format_documentation(out, style.documentation.as_deref());
                 if style.effects.is_empty() {
                     out.push('\n');
                 } else {
@@ -282,7 +291,9 @@ pub(super) fn format_styles(
                 }
             }
             SharedStyleKind::Grid => {
-                let _ = writeln!(out, "grid \"{}\"", escape_str(&style.name));
+                let _ = write!(out, "grid \"{}\"", escape_str(&style.name));
+                format_documentation(out, style.documentation.as_deref());
+                out.push('\n');
             }
         }
     }

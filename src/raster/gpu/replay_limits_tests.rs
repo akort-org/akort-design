@@ -6,7 +6,7 @@ use super::super::readback::readback_texture_rgba_blocking;
 use super::tests::{MIB, Rig, fill, list};
 use super::*;
 use crate::ir::{BlendMode, BlurLook, FigmaRounding};
-use crate::raster::display_list::{EffectSource, PathFillRule};
+use crate::raster::display_list::{EffectSource, PathFillRule, ResolvedPaint};
 
 /// Premultiplied pixels and the codes of what the frame tells.
 fn render(rig: &mut Rig, dl: &DisplayList, target_size: [u32; 2]) -> (Vec<u8>, Vec<String>) {
@@ -118,4 +118,39 @@ fn a_frame_with_too_many_vertices_is_cut_into_slices() {
     });
     let (_, codes) = render(&mut rig, &dl, SIZE);
     assert_eq!(codes, ["GpuSliceRetry"]);
+}
+
+#[test]
+fn draws_that_share_a_pass_are_submitted_in_parts() {
+    let Some(mut rig) = Rig::new("draws_that_share_a_pass_are_submitted") else {
+        return;
+    };
+    const SIZE: [u32; 2] = [400, 300];
+    let mut submitted = |count: u16| {
+        let dl = list(|b| {
+            let oval = Rect::from_xywh(0.0, 0.0, 6.0, 5.0).unwrap();
+            let oval = PathBuilder::from_oval(oval).unwrap();
+            let path = b.push_tiny_skia_path(&oval).unwrap();
+            for index in 0..count {
+                let mut cmd = fill(path);
+                if let PaintCmd::FillPath {
+                    transform, paint, ..
+                } = &mut cmd
+                {
+                    transform.m02 = f32::from(index % 50) * 7.7;
+                    transform.m12 = f32::from(index / 50) * 9.3;
+                    // An opaque colour needs no backdrop, whose copy would end the pass.
+                    *paint = ResolvedPaint::Solid(ColorRgba::new(0.2, 0.4, 0.6, 1.0));
+                }
+                b.push_cmd(cmd).unwrap();
+            }
+        });
+        let before = rig.ctx.submissions().submitted();
+        let (_, codes) = render(&mut rig, &dl, SIZE);
+        assert!(codes.is_empty(), "{codes:?}");
+        rig.ctx.submissions().submitted() - before
+    };
+    // Three draws each: 4,500 are more than one recording takes.
+    let few = submitted(1);
+    assert_eq!(submitted(1500), few + 1);
 }

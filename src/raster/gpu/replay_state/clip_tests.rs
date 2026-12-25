@@ -104,3 +104,13 @@ fn gpu_rounded_clips_mark_corners_and_outlive_the_clips_above_them() {
     assert!((marked..2 * marked).contains(&again), "{marked} {again}");
     session.flush_and_wait().unwrap();
 }
+
+#[test]
+fn fifty_thousand_curved_shapes_fit_the_cap_on_draws() {
+    let glyph = rounded([10.0, 20.0, 9.0, 12.0], 3.0, 0.0);
+    // Its fan, its rows and the cover.
+    let draws = fan_cost(&glyph, FRAME).draws + 1;
+    assert_eq!(draws, 3);
+    let mut work = GpuWorkTracker::default();
+    work.charge_draw_calls(50_000 * draws).unwrap();
+}

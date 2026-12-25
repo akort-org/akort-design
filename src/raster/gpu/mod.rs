@@ -38,8 +38,8 @@ pub(crate) use native::{GpuPrewarm, prewarm};
 pub use shutdown::shutdown_blocking;
 pub use slices::ForcedSlices;
 
-/// Hard cap on draw calls encoded for one frame, all its slices together.
-pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;
+/// Hard cap on draw calls encoded for one frame, all its slices together: 50,000 curved shapes, which take three each.
+pub const MAX_GPU_DRAW_CALLS: u64 = 150_000;
 /// Hard cap on shaded or copied texels across every pass of one frame, all its slices together; one that exceeds it is cut into at most [`MAX_WORK_SLICES`] slices, each with the whole cap.
 pub const MAX_GPU_TEXEL_OPS: u64 = 8_000_000_000;
 /// Name of [`MAX_GPU_TEXEL_OPS`] in errors.

@@ -205,6 +205,8 @@ impl MsaaReadGroups {
 
 /// The driver and wgpu keep the memory of every recording for the next one, about 90 KiB for each pass, so none may grow without bound.
 const MAX_RECORDED_PASSES: u32 = 512;
+/// The same for draws, about 12 KiB for each, because thousands of them can share one pass.
+const MAX_RECORDED_DRAWS: u64 = 4096;
 
 /// Encoder that keeps one render pass open for successive draws into the current frame.
 ///
@@ -216,6 +218,8 @@ pub struct FrameEncoder {
     commands: wgpu::CommandEncoder,
     /// Passes and copies recorded since the last submission, or a few more.
     recorded: u32,
+    /// Draws charged since the last submission.
+    draws: u64,
 }
 
 impl FrameEncoder {
@@ -224,6 +228,7 @@ impl FrameEncoder {
             frame_pass: None,
             commands,
             recorded: 0,
+            draws: 0,
         }
     }
 
@@ -234,13 +239,13 @@ impl FrameEncoder {
     /// Hands out what was recorded and starts over with `next`.
     pub(super) fn replaced(&mut self, next: wgpu::CommandEncoder) -> wgpu::CommandEncoder {
         self.end_frame_pass();
-        self.recorded = 0;
+        (self.recorded, self.draws) = (0, 0);
         std::mem::replace(&mut self.commands, next)
     }
 
     /// Whether so much is recorded that it had better be submitted.
     pub(super) fn is_full(&self) -> bool {
-        self.recorded >= MAX_RECORDED_PASSES
+        self.recorded >= MAX_RECORDED_PASSES || self.draws >= MAX_RECORDED_DRAWS
     }
 
     fn frame_pass(&mut self, frame: &TargetFrame) -> &mut wgpu::RenderPass<'static> {
@@ -544,7 +549,9 @@ impl<'a> GpuReplaySession<'a> {
 
     /// Charges both counters or neither; must run before the work is encoded.
     pub fn charge(&mut self, cost: GpuCost) -> DesignResult<()> {
-        self.work.charge(cost.draws, cost.texels)
+        self.work.charge(cost.draws, cost.texels)?;
+        self.encoder.draws = self.encoder.draws.saturating_add(cost.draws);
+        Ok(())
     }
 
     /// Charges a fan with `extra_draws` more draws over its cover; an empty path costs nothing.

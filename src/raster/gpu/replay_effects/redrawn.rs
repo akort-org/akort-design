@@ -3,20 +3,20 @@
 use std::sync::Arc;
 
 use super::super::device::PooledTexture;
-use super::super::replay::{path_data, reads_around, replay_commands};
+use super::super::replay::{path_data, replay_core};
 use super::super::replay_state::GpuReplaySession;
 use super::LayerStack;
 use super::canvas::flat_bytes;
 use super::glass::{blur_boxed, blur_picture};
 use super::passes::{Region, begin_cleared_pass, covers_cost, view_of};
-use super::picture::draw_pictures;
+use super::picture::{Held, PictureWindow, draw_pictures};
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{
     Backdrop, BgBlurSpec, DisplayList, PathData, PathFillRule, Reach,
 };
 use crate::raster::effects::{CanvasPage, is_upright_glass};
-use crate::raster::exact::lattice::{Lattice, PictureAxis};
+use crate::raster::exact::lattice::{Lattice, PictureAxis, Wanted};
 use crate::raster::layer_bounds::Toucher;
 
 /// Part of a scene unit by which shapes have to overlap.
@@ -170,10 +170,7 @@ impl Redrawn {
         }
         let mut beyond = Ok(None);
         let places = [0, 1].map(|axis: usize| axes[axis].places(self.edges[axis]));
-        if self.shows_beyond
-            && cells.is_ok()
-            && places.iter().any(|axis| PictureAxis::has_edge(axis))
-        {
+        if self.shows_beyond && cells.is_ok() && PictureAxis::shows_beside(&axes, self.edges) {
             beyond = match of_beyond {
                 Some([0, 0, 0, 0]) => Ok(None),
                 Some(flat) => flat_cells(session, &axes, flat).map(Some),
@@ -190,16 +187,17 @@ impl Redrawn {
         Ok((axes, cells, false))
     }
 
-    /// The cells of a list that no box cuts.
+    /// The cells of a list beside the box of the glass, which does not cut it.
     fn uncut(
         &self,
         session: &mut GpuReplaySession<'_>,
         axes: &[PictureAxis; 2],
         list: &DisplayList,
     ) -> DesignResult<PooledTexture> {
-        let is_whole = list.commands.iter().any(reads_around);
-        draw_pictures(session, axes, is_whole, None, None, |session| {
-            replay_commands(session, list)
+        let held = Held::Needed(list);
+        let wanted = Wanted::Beside(self.edges);
+        draw_pictures(session, axes, held, wanted, None, |session, window| {
+            replay_core(session, list, window.core, window.frames)
         })
     }
 
@@ -211,26 +209,31 @@ impl Redrawn {
         list: &DisplayList,
         below: Option<&PooledTexture>,
     ) -> DesignResult<PooledTexture> {
-        let is_whole = list.commands.iter().any(reads_around);
+        let held = Held::Needed(list);
         draw_pictures(
             session,
             axes,
-            is_whole,
-            Some(self.edges),
+            held,
+            Wanted::Within(self.edges),
             below,
-            |session| self.draw(session, list),
+            |session, window| self.draw(session, list, window),
         )
     }
 
     /// Draws a list, within the box of a glass that is turned.
-    fn draw(&self, session: &mut GpuReplaySession<'_>, list: &DisplayList) -> DesignResult<()> {
+    fn draw(
+        &self,
+        session: &mut GpuReplaySession<'_>,
+        list: &DisplayList,
+        window: PictureWindow<'_>,
+    ) -> DesignResult<()> {
         let Some((path, transform)) = &self.turned else {
-            return replay_commands(session, list);
+            return replay_core(session, list, window.core, window.frames);
         };
         let canvas_ts = session.canvas_ts(*transform)?;
         let flat = session.flatten(path, PathFillRule::NonZero, &canvas_ts)?;
         session.push_clip(Arc::new(flat), false)?;
-        replay_commands(session, list)?;
+        replay_core(session, list, window.core, window.frames)?;
         session.pop_clip()
     }
 }

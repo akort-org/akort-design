@@ -1,11 +1,10 @@
 //! The cells of the pictures into which something is drawn again, for one pass: reduced, blurred and read as picture.wgsl and glass.wgsl do.
 
-use std::ops::Range;
-
 use super::canvas::divided;
 use super::picture::FAR;
 use super::{
-    CanvasStep, FigmaRounding, Lattice, PASS_COUNT, PictureAxis, PicturePart, SHARE_ONE, Tent,
+    CanvasStep, CellArea, FigmaRounding, Lattice, PASS_COUNT, PictureAxis, PicturePart, SHARE_ONE,
+    Tent,
 };
 use crate::raster::exact::sampler::{half_float, linear_read, sampled};
 use crate::raster::exact::store::{STORE_LEVELS, store_level};
@@ -52,27 +51,17 @@ impl PictureCells {
         }
     }
 
-    /// Writes the cells of one part; `texel` is the picture of `pass` at a column and a row, empty beyond its edges.
-    ///
-    /// Only `kept` cells of the table are written, if there are any, and all are laid over those `below`.
+    /// Writes the cells of an area of one part over those `below`; `texel` is the picture of `pass` at a column and a row.
     pub fn reduce(
         &mut self,
         axes: &[PictureAxis; 2],
         (part, pass): ([&PicturePart; 2], usize),
-        kept: Option<[Range<i32>; 2]>,
+        [columns, rows]: CellArea,
         below: Option<&Self>,
         mode: FigmaRounding,
         texel: impl Fn(i32, i32) -> Pixel,
     ) {
         let per_cell = axes[0].per_cell() as i32;
-        let [columns, rows] = [0, 1].map(|axis: usize| {
-            let (texels, offset) = (&part[axis].texels, part[axis].offset);
-            let cells = texels.start / per_cell + offset..texels.end / per_cell + offset;
-            match &kept {
-                Some(kept) => cells.start.max(kept[axis].start)..cells.end.min(kept[axis].end),
-                None => cells,
-            }
-        });
         let [across, down] = axes.each_ref().map(|axis| axis.halves(pass));
         for row in rows {
             let y = (row - part[1].offset) * per_cell;
@@ -363,8 +352,13 @@ impl BoxedPass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::exact::lattice::Wanted;
 
     const MODES: [FigmaRounding; 2] = [FigmaRounding::Export, FigmaRounding::Plugin];
+
+    fn whole(axes: &[PictureAxis; 2], part: [&PicturePart; 2]) -> CellArea {
+        PictureAxis::areas(axes, part, 0, Wanted::All, false).remove(0)
+    }
 
     /// All cells of a picture that `texel` says.
     fn drawn(
@@ -376,7 +370,14 @@ mod tests {
         let mut cells = PictureCells::empty(&axes);
         for down in &axes[1].parts {
             for across in &axes[0].parts {
-                cells.reduce(&axes, ([across, down], 1), None, None, mode, &texel);
+                cells.reduce(
+                    &axes,
+                    ([across, down], 1),
+                    whole(&axes, [across, down]),
+                    None,
+                    mode,
+                    &texel,
+                );
             }
         }
         (axes, cells)
@@ -411,7 +412,14 @@ mod tests {
             ] {
                 let mut cells = PictureCells::empty(&axes);
                 let part = [&axes[0].parts[0], &axes[1].parts[0]];
-                cells.reduce(&axes, (part, 0), None, Some(&below), mode, |_, _| above);
+                cells.reduce(
+                    &axes,
+                    (part, 0),
+                    whole(&axes, part),
+                    Some(&below),
+                    mode,
+                    |_, _| above,
+                );
                 assert_eq!(cells.cells[cells.size[0] + 1], want, "{mode:?}");
             }
         }
@@ -423,7 +431,7 @@ mod tests {
         let axes = [0, 1].map(|axis| PictureAxis::new(lattice, axis, 0..512));
         let mut cells = PictureCells::empty(&axes);
         let part = [&axes[0].parts[0], &axes[1].parts[0]];
-        let kept = Some([5..9, 7..8]);
+        let kept = [5..9, 7..8];
         let mode = FigmaRounding::Plugin;
         cells.reduce(&axes, (part, 0), kept, None, mode, |_, _| [255; 4]);
         let written = (cells.cells.iter().enumerate()).filter(|(_, cell)| **cell != [0; 4]);
@@ -439,9 +447,16 @@ mod tests {
         let part = [&axes[0].parts[0], &axes[1].parts[0]];
         let kept = [0, 1].map(|axis: usize| axes[axis].cells_between(part[axis], pass, EDGES));
         let mut cells = PictureCells::empty(&axes);
-        cells.reduce(&axes, (part, pass), Some(kept), None, mode, |_, _| inside);
+        cells.reduce(&axes, (part, pass), kept, None, mode, |_, _| inside);
         let mut around = PictureCells::empty(&axes);
-        around.reduce(&axes, (part, pass), None, None, mode, |_, _| beyond);
+        around.reduce(
+            &axes,
+            (part, pass),
+            whole(&axes, part),
+            None,
+            mode,
+            |_, _| beyond,
+        );
         let places = axes.each_ref().map(|axis| axis.places(EDGES));
         let blurred = cells.boxed(lattice, Some(&around), &places, pass, mode);
         (axes, blurred)

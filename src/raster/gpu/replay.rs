@@ -1,5 +1,7 @@
 //! Replays a [`DisplayList`] on the GPU by dispatching every command to its lane.
 
+use std::ops::Range;
+
 use super::device::{GpuContext, PoolTextureFormat, PooledTexture, TexturePool, VRAM_LIMIT};
 use super::final_resolve::resolve_root;
 use super::images::GpuImageCache;
@@ -78,10 +80,35 @@ pub(super) fn replay_commands(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
 ) -> DesignResult<()> {
+    let core = current_core(session)?;
+    replay_core(session, dl, core, None)
+}
+
+/// The layers of a list at the session's viewport.
+pub(super) fn frames_of(
+    session: &GpuReplaySession<'_>,
+    dl: &DisplayList,
+    commands: Range<usize>,
+) -> DesignResult<Frames> {
+    let canvas = Canvas {
+        viewport_ts: session.viewport_ts,
+        eff_scale: session.eff_scale,
+        size: session.target_size,
+    };
+    Frames::derive_for(dl, commands, &canvas, session.budget)
+}
+
+/// [`replay_commands`] where only `core` of the canvas is needed; the current frame holds what [`Needs::root`] says for it.
+pub(super) fn replay_core(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    core: FrameArea,
+    frames: Option<&Frames>,
+) -> DesignResult<()> {
     let window = ListWindow {
         commands: 0..dl.commands.len(),
-        core: current_core(session)?,
-        frames: None,
+        core,
+        frames,
         pyramids: None,
         is_blurred: false,
     };
@@ -119,12 +146,7 @@ fn replay_list(
     let frames = match frames {
         Some(frames) => frames,
         None => {
-            let canvas = Canvas {
-                viewport_ts: session.viewport_ts,
-                eff_scale: session.eff_scale,
-                size: session.target_size,
-            };
-            derived = Frames::derive_for(dl, commands.clone(), &canvas, session.budget)?;
+            derived = frames_of(session, dl, commands.clone())?;
             &derived
         }
     };

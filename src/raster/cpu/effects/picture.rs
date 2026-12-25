@@ -9,7 +9,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::exact::lattice::{Lattice, PictureAxis, PictureCells};
+use crate::raster::exact::lattice::{Lattice, PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{dithered, store};
 
@@ -20,11 +20,10 @@ pub(super) enum Extent {
     Whole,
 }
 
-/// The cells that are kept, and those that they are laid over.
+/// The cells that are wanted, and those that they are laid over.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Kept<'c> {
-    /// Edges on the canvas along both axes, between which a cell has its sample.
-    pub(super) edges: Option<[[f64; 2]; 2]>,
+    pub(super) wanted: Wanted,
     pub(super) below: Option<&'c PictureCells>,
 }
 
@@ -127,42 +126,26 @@ impl CpuTinySkiaBackend<'_> {
                     let [[scale, x], [_, y]] =
                         [0, 1].map(|axis: usize| axes[axis].placement(part[axis], pass));
                     let side = axes[0].side();
-                    let (corner, size) = match extent {
-                        Extent::Whole => ([0; 2], [side; 2]),
-                        Extent::Read => {
-                            let texels = part.map(|part| &part.texels);
-                            (texels.map(|t| t.start), texels.map(|t| t.len() as u32))
-                        }
-                    };
-                    if size.contains(&0) {
-                        continue;
-                    }
-                    let (mut picture, _res) = self.alloc_pixmap_evicting(size[0], size[1])?;
-                    self.eff_scale = (f64::from(outside.0) * scale) as f32;
-                    draw(self, &mut picture, view.placed([scale, x, y], corner))?;
-                    let texels = picture.data().as_chunks::<4>().0;
-                    let kept_cells = kept.edges.map(|edges| {
-                        [0, 1].map(|axis: usize| {
-                            axes[axis].cells_between(part[axis], pass, edges[axis])
-                        })
-                    });
-                    let rounding = self.rounding;
-                    cells.reduce(
-                        axes,
-                        (part, pass),
-                        kept_cells,
-                        kept.below,
-                        rounding,
-                        |x, y| {
-                            let [x, y] = [x - corner[0], y - corner[1]];
-                            let is_inside = (0..size[0] as i32).contains(&x)
-                                && (0..size[1] as i32).contains(&y);
-                            if !is_inside {
-                                return [0; 4];
+                    let splits = extent == Extent::Read;
+                    for area in PictureAxis::areas(axes, part, pass, kept.wanted, splits) {
+                        let (corner, size) = match extent {
+                            Extent::Whole => ([0; 2], [side; 2]),
+                            Extent::Read => {
+                                let texels = PictureAxis::texels(axes, part, &area);
+                                let size = texels.each_ref().map(|texels| texels.len() as u32);
+                                (texels.map(|texels| texels.start), size)
                             }
-                            texels[y as usize * size[0] as usize + x as usize]
-                        },
-                    );
+                        };
+                        let (mut picture, _res) = self.alloc_pixmap_evicting(size[0], size[1])?;
+                        self.eff_scale = (f64::from(outside.0) * scale) as f32;
+                        draw(self, &mut picture, view.placed([scale, x, y], corner))?;
+                        let texels = picture.data().as_chunks::<4>().0;
+                        let rounding = self.rounding;
+                        cells.reduce(axes, (part, pass), area, kept.below, rounding, |x, y| {
+                            let [x, y] = [x - corner[0], y - corner[1]].map(|at| at as usize);
+                            texels[y * size[0] as usize + x]
+                        });
+                    }
                 }
             }
             Ok(())

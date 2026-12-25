@@ -70,7 +70,7 @@ impl Held {
 #[derive(Debug)]
 pub(in crate::raster::gpu) struct Needs {
     /// Texels of the root that reach the output of the window.
-    pub(super) root: FrameArea,
+    pub(in crate::raster::gpu) root: FrameArea,
     held: Held,
     /// Longest side of a layer or of what an effect computes.
     pub(super) longest: u32,

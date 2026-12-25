@@ -9,6 +9,20 @@ use super::{
 /// Parts of a cell that its two texels along an axis weigh together.
 pub const HALVES_ONE: u32 = LEAN_ONE;
 
+/// Which cells of a picture are wanted; the edges are those of the box of a glass on the canvas along both axes.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Wanted {
+    #[default]
+    All,
+    /// Those that have their sample in the box.
+    Within([[f64; 2]; 2]),
+    /// The first ones beside the box that the canvas shows.
+    Beside([[f64; 2]; 2]),
+}
+
+/// Columns and rows of the table.
+pub type CellArea = [Range<i32>; 2];
+
 /// The texels that the pictures of one tile hold along an axis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PicturePart {
@@ -19,6 +33,15 @@ pub struct PicturePart {
     pub offset: i32,
     /// Its cells in the table.
     table: Range<i32>,
+    /// Those of them that the canvas shows; the others are only blurred.
+    shown: Range<i32>,
+}
+
+impl PicturePart {
+    /// The cells of the table for which the picture has texels.
+    fn drawn(&self, per_cell: i32) -> Range<i32> {
+        self.texels.start / per_cell + self.offset..self.texels.end / per_cell + self.offset
+    }
 }
 
 /// A cell that is neither in a box nor the first one beside it.
@@ -57,6 +80,7 @@ impl PictureAxis {
                 texels: held(cells.start)..held(cells.end),
                 offset: offset as i32,
                 table: (cells.start + offset) as i32..(cells.end + offset) as i32,
+                shown: (part.read.start + offset) as i32..(part.read.end + offset) as i32,
             });
             found.steps.extend(part.seen.clone().map(|texel| {
                 let (cell, share) = lattice.step(texel);
@@ -137,10 +161,71 @@ impl PictureAxis {
         places
     }
 
-    /// Whether one of the [`Self::places`] is that of a cell beside the box.
-    pub fn has_edge(places: &[[i32; PASS_COUNT]]) -> bool {
-        let mut places = places.iter().flatten();
-        places.any(|place| !matches!(*place, 0 | FAR))
+    /// The areas to draw for the cells of a part that are wanted in `pass`, none of them empty; they may overlap and hold a few more cells. Each is a drawing of its own, and there is one at most unless it `splits`.
+    pub fn areas(
+        axes: &[Self; 2],
+        part: [&PicturePart; 2],
+        pass: usize,
+        wanted: Wanted,
+        splits: bool,
+    ) -> Vec<CellArea> {
+        let per_cell = axes[0].per_cell() as i32;
+        let drawn = part.map(|part| part.drawn(per_cell));
+        let is_full = |area: &CellArea| area.iter().all(|cells| !cells.is_empty());
+        let within = |edges: [[f64; 2]; 2]| {
+            [0, 1].map(|axis: usize| axes[axis].cells_between(part[axis], pass, edges[axis]))
+        };
+        let edges = match wanted {
+            Wanted::All => return Some(drawn).filter(is_full).into_iter().collect(),
+            Wanted::Within(edges) => {
+                let area = common(&within(edges), &drawn);
+                return Some(area).filter(is_full).into_iter().collect();
+            }
+            Wanted::Beside(edges) => edges,
+        };
+        let inside = within(edges);
+        if !is_full(&inside) {
+            return Vec::new();
+        }
+        let around = inside.clone().map(|cells| cells.start - 1..cells.end + 1);
+        let around = common(&around, &drawn);
+        let strips = [0, 1].into_iter().flat_map(|axis: usize| {
+            let beside = [inside[axis].start - 1, inside[axis].end];
+            let shown = beside.map(|cell| part[axis].shown.contains(&cell).then_some(cell));
+            let around = &around;
+            shown.into_iter().flatten().map(move |cell| {
+                let mut strip = around.clone();
+                strip[axis] = cell.max(strip[axis].start)..(cell + 1).min(strip[axis].end);
+                strip
+            })
+        });
+        let strips: Vec<CellArea> = strips.filter(is_full).collect();
+        // Every strip draws all again, so few of them have to be a good deal smaller.
+        let size = |area: &CellArea| area.iter().map(|cells| cells.len() as u64).product::<u64>();
+        if splits && 2 * strips.iter().map(size).sum::<u64>() < size(&around) {
+            strips
+        } else {
+            (!strips.is_empty()).then_some(around).into_iter().collect()
+        }
+    }
+
+    /// The texels of a picture under the cells of an area.
+    pub fn texels(axes: &[Self; 2], part: [&PicturePart; 2], area: &CellArea) -> [Range<i32>; 2] {
+        [0, 1].map(|axis: usize| {
+            let per_cell = axes[axis].per_cell() as i32;
+            let (cells, offset) = (&area[axis], part[axis].offset);
+            (cells.start - offset) * per_cell..(cells.end - offset) * per_cell
+        })
+    }
+
+    /// Whether the canvas shows a cell beside the box with these edges.
+    pub fn shows_beside(axes: &[Self; 2], edges: [[f64; 2]; 2]) -> bool {
+        let [across, down] = axes;
+        let mut parts = (down.parts.iter()).flat_map(|y| across.parts.iter().map(move |x| [x, y]));
+        parts.any(|part| {
+            let wanted = Wanted::Beside(edges);
+            (0..PASS_COUNT).any(|pass| !Self::areas(axes, part, pass, wanted, false).is_empty())
+        })
     }
 
     /// Weights of the texels of a cell in `pass`, out of [`HALVES_ONE`].
@@ -148,6 +233,13 @@ impl PictureAxis {
         self.lattice
             .halves(SAMPLE_OFFSETS_SIXTEENTHS[pass][self.axis])
     }
+}
+
+fn common(a: &CellArea, b: &CellArea) -> CellArea {
+    [0, 1].map(|axis: usize| {
+        let start = a[axis].start.max(b[axis].start);
+        start..a[axis].end.min(b[axis].end).max(start)
+    })
 }
 
 #[cfg(test)]
@@ -227,6 +319,60 @@ mod tests {
             assert!((f64::from(-place(kept.end)) - after).abs() <= 1.0);
             assert!(kept.clone().all(|cell| place(cell) == 0));
             assert_eq!([kept.start - 2, kept.end + 1].map(place), [FAR; 2]);
+        }
+    }
+
+    #[test]
+    fn only_the_shown_ring_of_a_box_is_drawn_beside_it() {
+        // The last one ends in the box, so that only its left and upper edge show.
+        for (radius, seen, edges) in [
+            (4.0, [100..300, 140..260], [[100.0, 300.0], [140.0, 260.0]]),
+            (16.0, [20..900, 500..620], [[20.3, 899.6], [500.0, 620.0]]),
+            (40.0, [30..90, 40..100], [[30.0, 400.0], [40.0, 300.0]]),
+        ] {
+            let [across, down] = seen;
+            let axes = [
+                PictureAxis::new(Lattice::new(radius), 0, across),
+                PictureAxis::new(Lattice::new(radius), 1, down),
+            ];
+            let places = [0, 1].map(|axis: usize| axes[axis].places(edges[axis]));
+            for y in &axes[1].parts {
+                for x in &axes[0].parts {
+                    let part = [x, y];
+                    for pass in 0..PASS_COUNT {
+                        let areas = |wanted| PictureAxis::areas(&axes, part, pass, wanted, true);
+                        let (ring, inner) = (Wanted::Beside(edges), Wanted::Within(edges));
+                        let (ring, inner, all) = (areas(ring), areas(inner), areas(Wanted::All));
+                        let holds = |areas: &[CellArea], cell: [i32; 2]| {
+                            let mut areas = areas.iter();
+                            areas.any(|area| (0..2).all(|axis| area[axis].contains(&cell[axis])))
+                        };
+                        for row in y.table.clone() {
+                            for column in x.table.clone() {
+                                let cell = [column, row];
+                                let at = [0, 1].map(|axis: usize| {
+                                    let passes: &[i32; PASS_COUNT] =
+                                        &places[axis][cell[axis] as usize];
+                                    passes[pass]
+                                });
+                                let is_in = at == [0, 0];
+                                assert_eq!(holds(&inner, cell), is_in && holds(&all, cell));
+                                let is_shown = |axis: usize| part[axis].shown.contains(&cell[axis]);
+                                let is_beside = |axis: usize| !matches!(at[axis], 0 | FAR);
+                                let is_read = !at.contains(&FAR)
+                                    && (0..2).any(|axis| is_beside(axis) && is_shown(axis));
+                                assert!(!is_read || !holds(&all, cell) || holds(&ring, cell));
+                            }
+                        }
+                        let size = |areas: &[CellArea]| -> usize {
+                            let size = |area: &CellArea| area[0].len() * area[1].len();
+                            areas.iter().map(size).sum()
+                        };
+                        assert!(size(&inner) < size(&all));
+                        assert!(size(&ring) <= size(&inner) + 2 * (x.table.len() + y.table.len()));
+                    }
+                }
+            }
         }
     }
 }

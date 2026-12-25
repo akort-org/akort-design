@@ -14,7 +14,7 @@ use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{Backdrop, DisplayList, PaintCmd, PathData, Reach};
 use crate::raster::effects::{CanvasPage, blur_reach, clamp_effect_sigma};
 use crate::raster::exact::lattice::{
-    BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells,
+    BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells, Wanted,
 };
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{dithered, over, store};
@@ -198,17 +198,22 @@ impl CpuTinySkiaBackend<'_> {
             [0, 1].map(|axis: usize| PictureAxis::new(lattice, axis, seen[axis].clone()))
         };
         let axes = axes_of(ground);
-        let edges = Some(redrawn.edges);
+        let edges = redrawn.edges;
+        let wanted = Wanted::Within(edges);
         let places = [0, 1].map(|axis: usize| axes[axis].places(redrawn.edges[axis]));
         let clip = redrawn.turned.as_ref();
+        let is_beside_shown = redrawn.shows_beyond && PictureAxis::shows_beside(&axes, edges);
         let mut blurred = Vec::with_capacity(self.passes.range().len());
         for pass in self.passes.range() {
-            let kept = Kept { edges, below: None };
+            let kept = Kept {
+                wanted,
+                below: None,
+            };
             let below = &redrawn.backdrop.below;
             let mut cells = self.backdrop_cells(clip, below, &axes, (view, pass), kept)?;
             if let Some(list) = &redrawn.backdrop.inside {
                 let kept = Kept {
-                    edges,
+                    wanted,
                     below: Some(&cells),
                 };
                 cells = self.backdrop_cells(clip, list, &axes_of(inside), (view, pass), kept)?;
@@ -217,9 +222,11 @@ impl CpuTinySkiaBackend<'_> {
                 blurred.push(cells.blurred(ground, true, self.rounding));
                 continue;
             }
-            let has_edge = places.iter().any(|axis| PictureAxis::has_edge(axis));
-            let beyond = if has_edge && !redrawn.backdrop.beyond.commands.is_empty() {
-                let kept = Kept::default();
+            let beyond = if is_beside_shown && !redrawn.backdrop.beyond.commands.is_empty() {
+                let kept = Kept {
+                    wanted: Wanted::Beside(edges),
+                    below: None,
+                };
                 let list = &redrawn.backdrop.beyond;
                 Some(self.backdrop_cells(None, list, &axes, (view, pass), kept)?)
             } else {
@@ -230,7 +237,7 @@ impl CpuTinySkiaBackend<'_> {
         Ok(BlurredCells::Redrawn(axes, blurred, !redrawn.shows_beyond))
     }
 
-    /// The cells of one list, of which those between the edges are kept, drawn within the box of a glass that is turned.
+    /// The cells of one list that are wanted, drawn within the box of a glass that is turned.
     fn backdrop_cells(
         &mut self,
         clip: Option<&BoxClip>,

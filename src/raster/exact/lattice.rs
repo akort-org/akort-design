@@ -16,7 +16,7 @@ mod silhouette;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep};
 pub use cells::PictureCells;
-pub use picture::{HALVES_ONE, PictureAxis, PicturePart};
+pub use picture::{CellArea, HALVES_ONE, PictureAxis, PicturePart, Wanted};
 pub use silhouette::Silhouette;
 
 const TILE_TEXELS: i64 = 512;

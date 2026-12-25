@@ -1,21 +1,22 @@
 //! Draws something once more in the pictures of `exact::lattice`, which Figma blurs: a layer with its blur, and what else is not simply on the canvas.
 
-use std::ops::Range;
-
 use wgpu::BindingResource::TextureView as View;
 
 use super::super::device::PooledTexture;
 use super::super::pipelines::{
     COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
 };
-use super::super::replay_state::GpuReplaySession;
+use super::super::replay::{frames_of, reads_around};
+use super::super::replay_state::{FrameArea, GpuReplaySession};
 use super::super::shaders::PICTURE_WGSL;
+use super::super::slices::{Frames, Needs};
 use super::glass::{blur_picture, show_layer};
 use super::passes::{Region, begin_cleared_pass, bind_group, covers_cost, upload_uniform, view_of};
 use crate::error::DesignResult;
 use crate::ir::{FigmaRounding, Transform2D};
+use crate::raster::display_list::DisplayList;
 use crate::raster::exact::PASS_COUNT;
-use crate::raster::exact::lattice::{Lattice, PictureAxis, PicturePart};
+use crate::raster::exact::lattice::{CellArea, Lattice, PictureAxis, PicturePart, Wanted};
 
 const UNIFORM_BYTES: usize = 48;
 
@@ -92,16 +93,47 @@ impl SceneView {
     }
 }
 
+/// What the frame over a picture holds.
+#[derive(Clone, Copy)]
+pub(super) enum Held<'l> {
+    /// The texels of the cells that are wanted.
+    Wanted,
+    /// Those that drawing this list for them needs, which its blurred groups may read around them.
+    Needed(&'l DisplayList),
+    /// All of it, because something that is drawn reads the canvas.
+    Whole,
+}
+
+impl Held<'_> {
+    /// Whether several small frames hold less than a large one.
+    fn splits(self) -> bool {
+        match self {
+            Self::Wanted => true,
+            Self::Needed(list) => !list.commands.iter().any(reads_around),
+            Self::Whole => false,
+        }
+    }
+}
+
+/// What a drawing into a frame is for.
+#[derive(Clone, Copy)]
+pub(super) struct PictureWindow<'f> {
+    /// Texels of the picture that are read.
+    pub(super) core: FrameArea,
+    /// Of the list that is drawn, if the frame holds what that needs.
+    pub(super) frames: Option<&'f Frames>,
+}
+
 /// Calls `draw` with an empty frame over every picture of `axes` and returns the cells that these make, each sample those of one pass.
 ///
-/// Only cells whose sample lies between the edges of `kept` on the canvas are written, if there are any. `below` are cells of the same lattice that all is laid over. `draw` finds the scene where the session says it is, and must close all that it opens. The frame holds the texels that the cells read, or all of the picture if `is_whole`, because something that is drawn reads others.
+/// Only the cells that are `wanted` are sure to be there. `below` are cells of the same lattice that all is laid over. `draw` finds the scene where the session says it is, and must close all that it opens. `held` says what of a picture its frame holds.
 pub(super) fn draw_pictures<'a>(
     session: &mut GpuReplaySession<'a>,
     axes: &[PictureAxis; 2],
-    is_whole: bool,
-    kept: Option<[[f64; 2]; 2]>,
+    held: Held<'_>,
+    wanted: Wanted,
     below: Option<&PooledTexture>,
-    mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
+    mut draw: impl FnMut(&mut GpuReplaySession<'a>, PictureWindow<'_>) -> DesignResult<()>,
 ) -> DesignResult<PooledTexture> {
     let cells = session.acquire_frame_color(axes.each_ref().map(|axis| axis.cells))?;
     let clear = wgpu::Color::TRANSPARENT;
@@ -119,23 +151,35 @@ pub(super) fn draw_pictures<'a>(
                 let side = across.side();
                 let placement = [0, 1].map(|axis: usize| axes[axis].placement(part[axis], pass));
                 canvas.placed(placement, side).set(session);
-                let (corner, size) = if is_whole {
-                    ([0; 2], [side; 2])
-                } else {
-                    let texels = part.map(|part| &part.texels);
-                    (texels.map(|t| t.start), texels.map(|t| t.len() as u32))
+                let frames = match held {
+                    Held::Needed(list) => Some(frames_of(session, list, 0..list.commands.len())?),
+                    Held::Wanted | Held::Whole => None,
                 };
-                session.push_target_frame(size, corner, clear)?;
-                let whole = Region::full(session.target_size).seen_from(corner.map(i64::from));
-                session.current_frame_mut()?.whole = whole;
-                draw(session)?;
-                let picture = session.pop_target_frame()?;
-                let picture = (picture.samples(), corner);
-                let kept = kept.map(|edges| {
-                    [0, 1]
-                        .map(|axis: usize| axes[axis].cells_between(part[axis], pass, edges[axis]))
-                });
-                reduce(session, axes, (part, kept), pass, (picture, below), &cells)?;
+                for area in PictureAxis::areas(axes, part, pass, wanted, held.splits()) {
+                    let texels = PictureAxis::texels(axes, part, &area);
+                    // A picture starts at 0.
+                    let core = FrameArea {
+                        min: texels.each_ref().map(|texels| texels.start as u32),
+                        max: texels.each_ref().map(|texels| texels.end as u32),
+                    };
+                    let root = match &frames {
+                        Some(frames) => Needs::of(frames, core, session.budget)?.root,
+                        None if matches!(held, Held::Whole) => FrameArea::full([side; 2]),
+                        None => core,
+                    };
+                    let window = PictureWindow {
+                        core,
+                        frames: frames.as_ref(),
+                    };
+                    let (corner, size) = (root.min.map(u32::cast_signed), root.size());
+                    session.push_target_frame(size, corner, clear)?;
+                    let whole = Region::full(session.target_size).seen_from(corner.map(i64::from));
+                    session.current_frame_mut()?.whole = whole;
+                    draw(session, window)?;
+                    let picture = session.pop_target_frame()?;
+                    let picture = (picture.samples(), corner);
+                    reduce(session, axes, (part, area), pass, (picture, below), &cells)?;
+                }
             }
         }
         Ok(())
@@ -145,18 +189,17 @@ pub(super) fn draw_pictures<'a>(
     drawn.map(|()| cells)
 }
 
-/// Writes the cells of one part and pass into its sample of `cells`; `corner` is the first texel that `picture` holds.
+/// Writes the cells of an area of one part into the sample of `pass` of `cells`; `corner` is the first texel that `picture` holds.
 fn reduce(
     session: &mut GpuReplaySession<'_>,
     axes: &[PictureAxis; 2],
-    (part, kept): ([&PicturePart; 2], Option<[Range<i32>; 2]>),
+    (part, area): ([&PicturePart; 2], CellArea),
     pass: usize,
     ((picture, corner), below): ((&wgpu::TextureView, [i32; 2]), Option<&PooledTexture>),
     cells: &PooledTexture,
 ) -> DesignResult<()> {
     let per_cell = axes[0].per_cell();
-    // The texels of a part fill whole cells.
-    let size = part.map(|part| part.texels.len() as u32 / per_cell);
+    let size = area.each_ref().map(|cells| cells.len() as u32);
     session.charge(covers_cost(1, u64::from(per_cell * per_cell), size))?;
     let is_export = session.rounding == FigmaRounding::Export;
     let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
@@ -179,7 +222,6 @@ fn reduce(
     let below = below.map_or_else(|| session.pipes.dummies.dummy_msaa_4x_rgba.clone(), view_of);
     let inputs = [uniform.binding(), View(picture), View(&below)];
     let inputs = bind_group(session, &pipes.layout, &inputs);
-    let first = part.map(|part| (part.texels.start / per_cell as i32 + part.offset) as u32);
     let target = view_of(cells);
     let ops = wgpu::Operations {
         load: wgpu::LoadOp::Load,
@@ -197,19 +239,7 @@ fn reduce(
             })],
             ..Default::default()
         });
-    let written = [0, 1].map(|axis: usize| {
-        let (start, end) = (first[axis], first[axis] + size[axis]);
-        let Some(kept) = &kept else {
-            return [start, end - start];
-        };
-        let within = |at: i32| (at.max(0) as u32).clamp(start, end);
-        let from = within(kept[axis].start);
-        [from, within(kept[axis].end).max(from) - from]
-    });
-    let [[x, width], [y, height]] = written;
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
+    let [[x, y], [width, height]] = [area.map(|cells| cells.start as u32), size];
     target.set_scissor_rect(x, y, width, height);
     target.set_pipeline(&pipes.reduce);
     target.set_bind_group(0, &inputs, &[]);
@@ -222,7 +252,7 @@ pub fn draw_blurred_layer<'a>(
     session: &mut GpuReplaySession<'a>,
     radius: f32,
     is_whole: bool,
-    draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
+    mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
 ) -> DesignResult<()> {
     let frame = session.current_frame()?;
     let (origin, full) = (frame.origin, Region::full(frame.size));
@@ -238,7 +268,9 @@ pub fn draw_blurred_layer<'a>(
             on_root(seen.min[axis])..on_root(seen.max[axis]),
         )
     });
-    let cells = draw_pictures(session, &axes, is_whole, None, None, draw)?;
+    let held = if is_whole { Held::Whole } else { Held::Wanted };
+    let draw = |session: &mut GpuReplaySession<'a>, _: PictureWindow<'_>| draw(session);
+    let cells = draw_pictures(session, &axes, held, Wanted::All, None, draw)?;
     let cells = blur_picture(session, lattice, cells, false)?;
     show_layer(session, seen, &axes, &cells)
 }

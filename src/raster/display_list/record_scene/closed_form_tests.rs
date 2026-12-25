@@ -991,3 +991,6 @@ fn letters_cast_the_shadow_of_a_text() {
     assert_eq!(list.commands.iter().filter(fills).count(), 2);
     assert_eq!((spread, gaussians(&list)), (0.0, 0));
 }
+
+#[path = "closed_form_blur_tests.rs"]
+mod blurs;

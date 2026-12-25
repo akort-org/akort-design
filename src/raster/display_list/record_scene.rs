@@ -47,7 +47,9 @@ pub(super) use child_boxes::is_rect;
 use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
-use closed_form::{Content, blurred_rect, lone_child_shape, lone_shape, visible_strokes};
+use closed_form::{
+    Content, blurred_child, blurred_rect, lone_child_shape, lone_shape, visible_strokes,
+};
 use cutouts::{Cutout, child_cutouts};
 use glass::{collect_background_blurs, settle_content_blurs, visible_background_blurs};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
@@ -503,7 +505,11 @@ fn record_layers_and_content(
 
     if let Some((effect, radius)) = layer_blur {
         let content = shown_content(ctx, occ, frame, true);
-        if let Some(blurred) = blurred_rect(ctx, node, frame, &mut shape, content, radius)? {
+        let blurred = match blurred_rect(ctx, node, frame, &mut shape, content, radius)? {
+            None => blurred_child(ctx, occ, frame, radius)?,
+            blurred => blurred,
+        };
+        if let Some(blurred) = blurred {
             ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
                 opacity,
                 blend_mode: match node.blend_mode {

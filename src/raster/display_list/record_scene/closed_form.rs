@@ -389,26 +389,63 @@ pub(super) fn blurred_rect(
     let Some((path, fill_rule)) = shape.recorded(ctx)? else {
         return Ok(None);
     };
-    Ok(Some(PaintCmd::DropShadow {
-        source: EffectSource::RoundRect {
-            path,
-            rect: form.rect,
-            radius: form.radius,
-            fill_rule,
-            transform,
-            is_circle: form.is_circle,
-        },
+    let source = EffectSource::RoundRect {
+        path,
+        rect: form.rect,
+        radius: form.radius,
+        fill_rule,
+        transform,
+        is_circle: form.is_circle,
+    };
+    Ok(Some(as_shadow(source, *color, fill.opacity, radius)))
+}
+
+/// The same for a frame without a fill that shows nothing but one such child.
+pub(super) fn blurred_child(
+    ctx: &mut RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+    frame: NodeFrame,
+    radius: f32,
+) -> DesignResult<Option<PaintCmd>> {
+    let node = occ.node.as_ref();
+    let is_bare = is_unclipped_frame(node)
+        && !node.fills.iter().any(is_visible_paint)
+        && node.effects.iter().filter(|e| e.visible).count() == 1;
+    let lone = lone_child(ctx, occ, frame).filter(|_| is_bare);
+    let Some((child, ..)) = lone else {
+        return Ok(None);
+    };
+    let child = child.node.as_ref();
+    let mut fills = child.fills.iter().filter(|fill| is_visible_paint(fill));
+    let (Some(fill), None) = (fills.next(), fills.next()) else {
+        return Ok(None);
+    };
+    let PaintKind::Solid { color, .. } = fill.kind else {
+        return Ok(None);
+    };
+    // Open: no golden shows a child that is faded or has a stroke.
+    if child.opacity < 1.0 || visible_strokes(child).next().is_some() {
+        return Ok(None);
+    }
+    let opacity = fill.opacity;
+    let source = lone_child_shape(ctx, occ, frame)?;
+    Ok(source.map(|source| as_shadow(source, color, opacity, radius)))
+}
+
+fn as_shadow(source: EffectSource, color: ColorRgba, opacity: f32, radius: f32) -> PaintCmd {
+    PaintCmd::DropShadow {
+        source,
         color: ColorRgba {
-            a: color.a * fill.opacity.min(1.0),
-            ..*color
+            a: color.a * opacity.min(1.0),
+            ..color
         },
         offset: [0.0; 2],
         radius,
-        spread: form.spread,
+        spread: 0.0,
         show_behind_node: true,
         blend_mode: BlendMode::Normal,
         is_layered: false,
-    }))
+    }
 }
 
 /// The outline that [`blurred_rect`] recorded at `at`; a real shadow is never alone in its layer, as its node records a fill.

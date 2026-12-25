@@ -104,29 +104,30 @@ impl PictureCells {
     pub fn blurred(mut self, lattice: Lattice, is_opaque: bool, mode: FigmaRounding) -> Self {
         let tent = lattice.tent();
         let [columns, rows] = self.size;
-        let mut half = Vec::with_capacity(self.cells.len());
-        for row in self.cells.chunks_exact(columns.max(1)) {
-            if row.iter().all(|cell| *cell == [0; 4]) {
-                half.resize(half.len() + columns, [0; 4]);
-                continue;
-            }
-            for cell in 0..columns {
+        let mut across = vec![[0; 4]; self.cells.len()];
+        let lines = self.cells.chunks_exact(columns.max(1));
+        for (row, out) in lines.zip(across.chunks_exact_mut(columns.max(1))) {
+            blur_line(&tent, row, out, |cell| {
                 let sums = tent.sum(cell, |at| row.get(at).copied(), false, mode);
-                half.push(if is_opaque {
-                    let [r, g, b, _] = divided(&sums, sums[3]);
-                    // The other pass weighs the colour by the alpha that is kept.
-                    [r, g, b, divided(&[sums[3]; 4], 1.0)[3]]
-                } else {
-                    divided(&sums, 1.0)
-                });
-            }
+                if !is_opaque {
+                    return divided(&sums, 1.0);
+                }
+                let [r, g, b, _] = divided(&sums, sums[3]);
+                // The other pass weighs the colour by the alpha that is kept.
+                [r, g, b, divided(&[sums[3]; 4], 1.0)[3]]
+            });
         }
-        for y in 0..rows {
-            for x in 0..columns {
-                let cell = |at: usize| half.get(at * columns + x).copied();
-                let sums = tent.sum(y, cell, is_opaque, mode);
-                let weight = if is_opaque { sums[3] } else { 1.0 };
-                self.cells[y * columns + x] = divided(&sums, weight);
+        let (mut line, mut out) = (vec![[0; 4]; rows], vec![[0; 4]; rows]);
+        for x in 0..columns {
+            for (y, cell) in line.iter_mut().enumerate() {
+                *cell = across[y * columns + x];
+            }
+            blur_line(&tent, &line, &mut out, |cell| {
+                let sums = tent.sum(cell, |at| line.get(at).copied(), is_opaque, mode);
+                divided(&sums, if is_opaque { sums[3] } else { 1.0 })
+            });
+            for (y, cell) in out.iter().enumerate() {
+                self.cells[y * columns + x] = *cell;
             }
         }
         self
@@ -178,6 +179,38 @@ impl PictureCells {
     }
 }
 
+/// Of each value of a line, how many equal ones end with it.
+fn runs<T: PartialEq>(line: &[T]) -> Vec<usize> {
+    let mut runs = Vec::with_capacity(line.len());
+    for (at, value) in line.iter().enumerate() {
+        let is_equal = at > 0 && line[at - 1] == *value;
+        runs.push(if is_equal { runs[at - 1] + 1 } else { 1 });
+    }
+    runs
+}
+
+/// Whether all that the tent reads around a value of a line is equal to it.
+fn is_flat(runs: &[usize], at: usize, reach: usize) -> bool {
+    runs.get(at + reach).is_some_and(|run| *run > 2 * reach)
+}
+
+/// Writes what `blurred` gives for each cell of a line, once for all that lie in the same flat colour.
+fn blur_line(tent: &Tent, line: &[Pixel], out: &mut [Pixel], blurred: impl Fn(usize) -> Pixel) {
+    let (runs, reach) = (runs(line), 2 * tent.taps.len());
+    let mut known: Option<(Pixel, Pixel)> = None;
+    for (at, out) in out.iter_mut().enumerate() {
+        if !is_flat(&runs, at, reach) {
+            *out = blurred(at);
+            continue;
+        }
+        *out = match known {
+            Some((color, found)) if color == line[at] => found,
+            _ => blurred(at),
+        };
+        known = Some((line[at], *out));
+    }
+}
+
 /// A pixel in parts of a byte.
 type Parts = [u32; 4];
 
@@ -205,12 +238,31 @@ impl BoxedPass<'_> {
             size: self.source.size,
             cells: vec![[0; 4]; self.source.cells.len()],
         };
-        for (line, place) in self.lines.iter().map(|place| place[self.pass]).enumerate() {
-            for (other, across) in self.others.iter().map(|place| place[self.pass]).enumerate() {
-                if place != FAR && across != FAR {
-                    let at = self.index(line, other);
-                    out.cells[at] = self.cell(line, (other, across), tent, mode);
+        let reach = 2 * tent.taps.len();
+        for (other, across) in self.others.iter().map(|place| place[self.pass]).enumerate() {
+            if across == FAR {
+                continue;
+            }
+            // `None` beside the box.
+            let inner = self.lines.iter().enumerate().map(|(line, place)| {
+                (place[self.pass] == 0).then(|| self.inner_read(line, (other, across)))
+            });
+            let inner: Vec<Option<Parts>> = inner.collect();
+            let runs = runs(&inner);
+            let mut known: Option<(Parts, Pixel)> = None;
+            for (line, place) in self.lines.iter().map(|place| place[self.pass]).enumerate() {
+                if place == FAR {
+                    continue;
                 }
+                let flat = inner[line].filter(|_| is_flat(&runs, line, reach));
+                let cell = match (flat, known) {
+                    (Some(color), Some((same, found))) if same == color => found,
+                    _ => self.cell(&inner, line, (other, across), tent, mode),
+                };
+                if let Some(color) = flat {
+                    known = Some((color, cell));
+                }
+                out.cells[self.index(line, other)] = cell;
             }
         }
         out
@@ -226,9 +278,16 @@ impl BoxedPass<'_> {
     }
 
     /// The tent around a cell; what it finds beside the box does not weigh.
-    fn cell(&self, line: usize, other: (usize, i32), tent: &Tent, mode: FigmaRounding) -> Pixel {
+    fn cell(
+        &self,
+        inner: &[Option<Parts>],
+        line: usize,
+        other: (usize, i32),
+        tent: &Tent,
+        mode: FigmaRounding,
+    ) -> Pixel {
         let mut weight = tent.middle as f32;
-        let middle = self.edge_read(line, other);
+        let middle = self.edge_read(inner, line, other);
         let mut sums = middle.map(|parts| sampled(parts, mode) * weight);
         for (near, tap) in (1..).step_by(2).zip(&tent.taps) {
             for side in [-1, 1] {
@@ -238,12 +297,11 @@ impl BoxedPass<'_> {
                     let Some(line) = line.checked_add_signed(side * away) else {
                         continue;
                     };
-                    let place = self.lines.get(line).map(|place| place[self.pass]);
-                    if share == 0 || place != Some(0) {
+                    let read = inner.get(line).copied().flatten();
+                    let Some(read) = read.filter(|_| share > 0) else {
                         continue;
-                    }
+                    };
                     held += share;
-                    let read = self.inner_read(line, other);
                     for (parts, read) in parts.iter_mut().zip(read) {
                         *parts += read * share;
                     }
@@ -261,10 +319,16 @@ impl BoxedPass<'_> {
     }
 
     /// The look-up in the middle of the tent, in 65,536 parts of a byte. That of the first cell beside the box is moved to the edge, so that it mixes its neighbour in the box with what lies beyond.
-    fn edge_read(&self, line: usize, (other, across): (usize, i32)) -> Parts {
+    fn edge_read(
+        &self,
+        inner: &[Option<Parts>],
+        line: usize,
+        (other, across): (usize, i32),
+    ) -> Parts {
         let place = self.lines[line][self.pass];
         let nearest = line.saturating_add_signed(place.signum() as isize);
-        let inner = self.inner_read(nearest, (other, across));
+        let inner = (inner.get(nearest).copied().flatten())
+            .unwrap_or_else(|| self.inner_read(nearest, (other, across)));
         if place == 0 {
             return inner.map(|parts| parts * SHARE_ONE);
         }

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta,
-    PaintKind, VariableValue,
+    PaintKind, VariableValue, absent_style, absent_token, is_absent,
 };
 use crate::limits::DesignLimits;
 
@@ -534,6 +534,11 @@ fn check_variable_alias_cycles(doc: &AkDesignDocument) -> DesignResult<()> {
     Ok(())
 }
 
+/// A token that the `.fig` file of the project lacks too is no mistake.
+fn is_missing_token(doc: &AkDesignDocument, raw_ref: &str) -> bool {
+    !token_ref_exists_in(&doc.collections, raw_ref) && absent_token(doc, raw_ref).is_none()
+}
+
 pub fn validate_document_invariants(doc: &AkDesignDocument) -> DesignResult<()> {
     validate_document_invariants_with_limits(doc, &DesignLimits::default())
 }
@@ -669,6 +674,9 @@ pub fn validate_document_invariants_with_limits(
                 )));
             }
             let Some(target) = doc.nodes.get(comp_id) else {
+                if is_absent(doc, comp_id) {
+                    continue;
+                }
                 return Err(DesignError::Validation(format!(
                     "node `{}` references missing component_id `{comp_id}`",
                     node.id
@@ -696,7 +704,8 @@ pub fn validate_document_invariants_with_limits(
 
     for node in doc.nodes.values() {
         for (slot, style_name) in &node.style_refs {
-            if find_style_in(&doc.styles, style_name).is_none() {
+            let is_missing = find_style_in(&doc.styles, style_name).is_none();
+            if is_missing && absent_style(doc, style_name).is_none() {
                 return Err(DesignError::Validation(format!(
                     "node `{}` style_refs.{slot} references missing style `{style_name}`",
                     node.id
@@ -722,7 +731,7 @@ pub fn validate_document_invariants_with_limits(
         let mut token_refs = Vec::new();
         collect_node_token_refs(node, &mut token_refs);
         for (prop, raw_ref) in token_refs {
-            if !token_ref_exists_in(&doc.collections, &raw_ref) {
+            if is_missing_token(doc, &raw_ref) {
                 return Err(DesignError::Validation(format!(
                     "node `{}` property `{prop}` references missing token `{raw_ref}`",
                     node.id
@@ -742,7 +751,7 @@ pub fn validate_document_invariants_with_limits(
             style_refs.push(("text_style.color_token".to_owned(), tok.clone()));
         }
         for (prop, raw_ref) in style_refs {
-            if !token_ref_exists_in(&doc.collections, &raw_ref) {
+            if is_missing_token(doc, &raw_ref) {
                 return Err(DesignError::Validation(format!(
                     "style `{style_name}` property `{prop}` references missing token `{raw_ref}`"
                 )));

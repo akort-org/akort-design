@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, McpResolvedSharedStyle, McpStructuredContent, McpToolResult,
-    McpVariableCollectionSummary, McpVariableDefsContent, NodeId, NodeKind, OccurrenceId,
-    ResolvedTokens, SourceId, ThemeOverlay, VariableCollection, VariableMode, VariableValue,
+    AkDesignDocument, CapabilityDiagnostic, McpResolvedSharedStyle, McpStructuredContent,
+    McpToolResult, McpVariableCollectionSummary, McpVariableDefsContent, NodeId, NodeKind,
+    OccurrenceId, ResolvedTokens, SourceId, ThemeOverlay, VariableCollection, VariableMode,
+    VariableValue,
 };
 use crate::limits::{DEFAULT_MAX_MATRIX, DesignLimits};
 use crate::variables::export::{TokenExportFormat, export_tokens_scoped};
@@ -18,6 +19,7 @@ use super::overlay::{
     apply_mode_map, collection_mode_ids, find_collection, lookup_effective_raw_value,
     parse_token_ref_target, resolve_alias_target,
 };
+use super::unresolved::UnresolvedRefs;
 use super::{ResolveCtx, ResolvedSharedStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -41,6 +43,8 @@ pub struct VariableDefsReport {
     pub format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formatted: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 pub fn enumerate_mode_matrices(
@@ -97,6 +101,7 @@ fn collect_expanded_node_defs(
     max_expanded_instances: usize,
     instance_depth: usize,
     max_instance_depth: usize,
+    absent: &mut UnresolvedRefs,
 ) -> DesignResult<()> {
     if !visiting.insert(node_id.clone()) {
         return Ok(());
@@ -129,11 +134,12 @@ fn collect_expanded_node_defs(
 
     let mut node_used_tokens = BTreeSet::new();
     let mut node_used_styles = BTreeSet::new();
-    let (props, _) = ctx.resolve_node_bindings(
+    let props = ctx.resolve_node_or_stored(
         node,
         &node_modes,
         &mut node_used_tokens,
         &mut node_used_styles,
+        absent,
     )?;
     if !props.is_empty() {
         let entry = bindings.entry(occ_id.clone()).or_default();
@@ -178,6 +184,7 @@ fn collect_expanded_node_defs(
             max_expanded_instances,
             next_depth,
             max_instance_depth,
+            absent,
         ) {
             visiting.remove(node_id);
             return Err(err);
@@ -200,6 +207,7 @@ fn collect_expanded_node_defs(
             max_expanded_instances,
             instance_depth,
             max_instance_depth,
+            absent,
         ) {
             visiting.remove(node_id);
             return Err(err);
@@ -231,6 +239,7 @@ pub fn get_variable_defs_with_limits(
     let max_instance_depth = clamped.max_instance_depth;
     let ctx = ResolveCtx::new(doc, overlay)?;
     let parent_map = build_parent_map(doc);
+    let mut absent = UnresolvedRefs::default();
 
     let (report_node_id, active_modes, values, styles, bindings, collections, allowed_cols) =
         match node_id {
@@ -253,7 +262,13 @@ pub fn get_variable_defs_with_limits(
                 for (style_key, style) in &doc.styles {
                     styles.insert(
                         style_key.clone(),
-                        ctx.resolve_style(style_key, style, &active_modes, &mut ignored_tokens)?,
+                        ctx.resolve_style(
+                            style_key,
+                            style,
+                            &active_modes,
+                            &mut ignored_tokens,
+                            &mut absent,
+                        )?,
                     );
                 }
                 let mut bindings = BTreeMap::new();
@@ -261,11 +276,12 @@ pub fn get_variable_defs_with_limits(
                 for (nid, node) in &doc.nodes {
                     let node_modes =
                         effective_modes_with_parent_map(doc, nid, overlay, &parent_map)?;
-                    let (props, _) = ctx.resolve_node_bindings(
+                    let props = ctx.resolve_node_or_stored(
                         node,
                         &node_modes,
                         &mut ignored_tokens,
                         &mut ignored_styles,
+                        &mut absent,
                     )?;
                     if !props.is_empty() {
                         bindings.insert(OccurrenceId::new(nid.as_str()), props);
@@ -315,11 +331,12 @@ pub fn get_variable_defs_with_limits(
                     let occ_id = OccurrenceId::new(nid.as_str());
                     let mut node_used_tokens = BTreeSet::new();
                     let mut node_used_styles = BTreeSet::new();
-                    let (props, _) = ctx.resolve_node_bindings(
+                    let props = ctx.resolve_node_or_stored(
                         node,
                         &node_modes,
                         &mut node_used_tokens,
                         &mut node_used_styles,
+                        &mut absent,
                     )?;
                     if !props.is_empty() {
                         bindings.insert(occ_id.clone(), props);
@@ -351,6 +368,7 @@ pub fn get_variable_defs_with_limits(
                             max_expanded_instances,
                             1,
                             max_instance_depth,
+                            &mut absent,
                         );
                         visiting.remove(nid);
                         res?;
@@ -418,7 +436,13 @@ pub fn get_variable_defs_with_limits(
                     if let Some(style) = doc.styles.get(style_key) {
                         styles.insert(
                             style_key.clone(),
-                            ctx.resolve_style(style_key, style, style_modes, &mut style_tokens)?,
+                            ctx.resolve_style(
+                                style_key,
+                                style,
+                                style_modes,
+                                &mut style_tokens,
+                                &mut absent,
+                            )?,
                         );
                     }
                 }
@@ -458,6 +482,7 @@ pub fn get_variable_defs_with_limits(
         bindings,
         format: resolved_format,
         formatted,
+        diagnostics: absent.diagnostics().collect(),
     })
 }
 
@@ -525,6 +550,7 @@ pub fn get_variable_defs_mcp_with_limits(
         bindings: report.bindings,
         format: report.format,
         formatted: report.formatted,
+        diagnostics: report.diagnostics,
     }));
     Ok(McpToolResult::ok(text, structured))
 }

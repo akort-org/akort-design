@@ -1,8 +1,10 @@
 //! Instances of components, and paints with tokens, that a `.fig` file names but does not hold.
 
 use akort_design::engine::DesignEngine;
-use akort_design::ir::CapabilityDiagnostic;
-use akort_design::kiwi::KiwiValue;
+use akort_design::ir::{AkDesignDocument, CapabilityDiagnostic, NodeId};
+use akort_design::kiwi::{KiwiValue, import_fig};
+use akort_design::variables::get_variable_defs;
+use akort_design::vcs::merge_scenes;
 use tempfile::TempDir;
 
 use crate::override_keys::{fig, instance_nc, layer_nc, row, text, wire_nodes};
@@ -155,4 +157,123 @@ fn a_reference_that_no_file_wrote_is_still_an_error() {
     let error = engine.compile_to_fig_reported("doc.akdesign", None, None);
     let error = error.expect_err("no such component").to_string();
     assert!(error.contains("unresolved component `crad`"), "{error}");
+}
+
+/// Edits the layer whose paint and style name absent records, and drops the envelope or not.
+fn edited_layer(target: &str, has_envelope: bool) -> (TempDir, DesignEngine, String) {
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(dir.path().join("in.fig"), source()).expect("write");
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let (entry, envelope) = if target == "split" {
+        engine.split_import("in.fig").expect("import");
+        ("akdesign.toml", "preservation/fig-envelope.json")
+    } else {
+        engine.import("in.fig", "doc").expect("import");
+        ("doc.akdesign", "doc.akdesign.fig-envelope.json")
+    };
+    let texts = walk(dir.path());
+    let edited = texts.iter().filter(|path| {
+        let body = std::fs::read_to_string(path).expect("read");
+        let edited = body.replacen("id=\"1:20\"", "id=\"1:20\" opacity=0.5", 1);
+        std::fs::write(path, &edited).expect("write");
+        edited != body
+    });
+    assert_eq!(edited.count(), 1);
+    if !has_envelope {
+        std::fs::remove_file(dir.path().join(envelope)).expect("remove");
+        for path in texts {
+            let body = std::fs::read_to_string(&path).expect("read");
+            let line = format!("  preservation \"{envelope}\"\n");
+            std::fs::write(&path, body.replace(&line, "")).expect("write");
+        }
+    }
+    (dir, engine, entry.to_owned())
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| entry.expect("entry").path());
+    let found = entries.flat_map(|path| {
+        if path.is_dir() {
+            walk(&path)
+        } else {
+            vec![path]
+        }
+    });
+    found
+        .filter(|path| path.extension().is_some_and(|ext| ext == "akdesign"))
+        .collect()
+}
+
+#[test]
+fn an_edited_layer_keeps_an_absent_token_and_style() {
+    let stored = wire_nodes(&source());
+    for target in ["single", "split"] {
+        let (dir, engine, entry) = edited_layer(target, true);
+        let built = engine.compile_to_fig_reported(&entry, None, None);
+        let (artifact, found) = built.expect("build");
+        for code in ["TokenNotInFile", "StyleNotInFile"] {
+            let of_code = found.iter().filter(|found| found.code == code);
+            assert_eq!(of_code.count(), 1, "{code}: {found:?}");
+        }
+        let bytes = std::fs::read(dir.path().join(&artifact.path)).expect("read .fig");
+        let own = &wire_nodes(&bytes)[&(1, 20)];
+        assert_eq!(own.field("opacity"), Some(&KiwiValue::Float(0.5)));
+        let of = |record: &KiwiValue| {
+            let paint = record.field("fillPaints")?.as_array()?.first()?;
+            Some((
+                paint.field("colorVar")?.clone(),
+                paint.field("color")?.clone(),
+            ))
+        };
+        assert!(of(own).is_some());
+        assert_eq!(of(own), of(&stored[&(1, 20)]), "{target}");
+        let style = |record: &KiwiValue| record.field("styleIdForFill").cloned();
+        assert_eq!(style(own), style(&stored[&(1, 20)]), "{target}");
+    }
+}
+
+#[test]
+fn a_project_without_its_envelope_builds_with_absent_references() {
+    for target in ["single", "split"] {
+        let (_dir, engine, entry) = edited_layer(target, false);
+        let built = engine.compile_to_fig_reported(&entry, None, None);
+        let found = built.expect("build").1;
+        for code in ["EnvelopeMissing", "TokenNotInFile", "StyleNotInFile", CODE] {
+            assert!(
+                found.iter().any(|found| found.code == code),
+                "{code}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_variables_of_a_file_are_listed_beside_absent_ones() {
+    let (doc, _) = import_fig(&source()).expect("import");
+    for node in [None, Some("1:20")] {
+        let report = get_variable_defs(&doc, node, None, None).expect("variables");
+        let codes = report.diagnostics.iter().map(|found| found.code.as_str());
+        let codes: Vec<_> = codes.collect();
+        assert_eq!(
+            codes,
+            ["UnresolvedVariableBinding", "UnresolvedStyleReference"]
+        );
+    }
+}
+
+#[test]
+fn a_merge_keeps_absent_references() {
+    let (base, _) = import_fig(&source()).expect("import");
+    let (mut ours, mut theirs) = (base.clone(), base.clone());
+    let set = |doc: &mut AkDesignDocument, id: &str, opacity| {
+        doc.nodes.get_mut(&NodeId::new(id)).expect("layer").opacity = opacity;
+    };
+    set(&mut ours, "1:20", 0.5);
+    set(&mut theirs, "1:40", 0.25);
+    let merged = merge_scenes(&base, &ours, &theirs).expect("merge");
+    assert!(merged.conflicts.is_empty());
+    set(&mut ours, "1:40", 0.25);
+    assert_eq!(merged.document.nodes, ours.nodes);
 }

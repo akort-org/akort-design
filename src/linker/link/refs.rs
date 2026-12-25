@@ -7,15 +7,31 @@ use crate::ir::{
 };
 use crate::linker::graph::ProjectGraph;
 
+/// The id of a record that `raw_ref` names, which the file may lack; no token or style is named like that.
+///
+/// The first version put the alias of the tokens in front, as if they were there.
+fn file_reference<'r>(
+    raw_ref: &'r str,
+    module_path: &str,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<&'r str> {
+    let body = raw_ref.strip_prefix(['$', '@']).unwrap_or(raw_ref);
+    let in_module = body.split_once('.').filter(|(alias, _)| {
+        let table = alias_tables.get(module_path);
+        table.is_some_and(|table| table.contains_key(*alias))
+    });
+    let id = in_module.map_or(body, |(_, id)| id);
+    is_file_reference(id).then_some(id)
+}
+
 pub(super) fn resolve_token_ref(
     raw_ref: &str,
     module_path: &str,
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<String> {
-    // A token of another library that the file lacks; no token is named like that.
-    if is_file_reference(raw_ref) {
-        return Ok(raw_ref.to_owned());
+    if let Some(id) = file_reference(raw_ref, module_path, alias_tables) {
+        return Ok(id.to_owned());
     }
     let (col_key, var_key) = resolve_token_ref_parts(raw_ref, module_path, graph, alias_tables)?;
     Ok(format!("{col_key}.{var_key}"))
@@ -236,8 +252,8 @@ fn resolve_style_ref(
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<String> {
-    if is_file_reference(raw_ref) {
-        return Ok(raw_ref.to_owned());
+    if let Some(id) = file_reference(raw_ref, module_path, alias_tables) {
+        return Ok(id.to_owned());
     }
     let (had_sigil, body) = match raw_ref.strip_prefix('@') {
         Some(s) => (true, s),

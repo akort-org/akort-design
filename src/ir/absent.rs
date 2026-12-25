@@ -14,6 +14,26 @@ pub(crate) fn is_file_reference(reference: &str) -> bool {
     WireGuid::parse(reference).is_some()
 }
 
+/// The id in a token or style reference that names a record of a `.fig` file, without its `$` or `@`.
+pub(crate) fn file_id(reference: &str) -> Option<&str> {
+    let reference = reference.trim();
+    let id = reference.strip_prefix(['$', '@']).unwrap_or(reference);
+    let id = id.trim_start();
+    is_file_reference(id).then_some(id)
+}
+
+/// The id of a variable of the file that `doc` does not have. What is stored beside it holds.
+pub(crate) fn absent_token<'r>(doc: &AkDesignDocument, reference: &'r str) -> Option<&'r str> {
+    let id = file_id(reference)?;
+    let mut collections = doc.collections.values();
+    (!collections.any(|own| own.variables.contains_key(id))).then_some(id)
+}
+
+/// The id of a style of the file that `doc` does not have. What is stored beside it holds.
+pub(crate) fn absent_style<'r>(doc: &AkDesignDocument, reference: &'r str) -> Option<&'r str> {
+    file_id(reference).filter(|id| !doc.styles.contains_key(*id))
+}
+
 /// The components of the file that `node` asks for, itself or for a layer in it.
 fn asked_components(node: &crate::ir::NodeRecord) -> impl Iterator<Item = &NodeId> {
     let own = node.component_id.iter();
@@ -57,7 +77,7 @@ pub(crate) fn is_absent(doc: &AkDesignDocument, id: &NodeId) -> bool {
 fn absent_tokens(doc: &AkDesignDocument) -> impl Iterator<Item = CapabilityDiagnostic> {
     let mut absent: BTreeMap<String, (u32, Option<&NodeId>)> = BTreeMap::new();
     let mut count = |mut tokens: Vec<(String, String)>, node| {
-        tokens.retain(|(_, token)| is_file_reference(token));
+        tokens.retain(|(_, token)| absent_token(doc, token).is_some());
         tokens.sort_by(|a, b| a.1.cmp(&b.1));
         tokens.dedup_by(|a, b| a.1 == b.1);
         for (_, token) in tokens {
@@ -91,7 +111,7 @@ fn absent_styles(doc: &AkDesignDocument) -> impl Iterator<Item = CapabilityDiagn
     for node in doc.nodes.values() {
         let mut last = None;
         for style in node.style_refs.values().map(String::as_str) {
-            if last == Some(style) || !is_file_reference(style) || doc.styles.contains_key(style) {
+            if last == Some(style) || absent_style(doc, style).is_none() {
                 continue;
             }
             last = Some(style);
@@ -113,4 +133,36 @@ pub(crate) fn absent_records(doc: &AkDesignDocument) -> impl Iterator<Item = Cap
     components
         .chain(absent_tokens(doc))
         .chain(absent_styles(doc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_id;
+
+    #[test]
+    fn only_numeric_pairs_are_ids_of_a_file() {
+        for id in ["1:2", "0:0", "4294967295:4294967294"] {
+            assert_eq!(file_id(id), Some(id));
+        }
+        for other in [
+            "",
+            ":",
+            "1:",
+            ":2",
+            "1:2:3",
+            "+1:2",
+            "-1:2",
+            "1.2",
+            "a:2",
+            "1:b",
+            "4294967296:1",
+            "VariableID:1:2",
+            "$color.brand",
+            "$$1:2",
+        ] {
+            assert_eq!(file_id(other), None, "`{other}`");
+        }
+        assert_eq!(file_id("$1:2"), Some("1:2"));
+        assert_eq!(file_id(" @1:2 "), Some("1:2"));
+    }
 }

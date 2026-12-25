@@ -98,10 +98,10 @@ impl DiagSink<'_> {
             .is_some_and(|refs| refs.record_token(doc, raw_ref))
     }
 
-    fn skips_missing_style(&mut self, style_ref: &str) -> bool {
+    fn skips_missing_style(&mut self, doc: &AkDesignDocument, style_ref: &str) -> bool {
         self.unresolved
             .as_deref_mut()
-            .is_some_and(|refs| refs.record_missing_style(style_ref))
+            .is_some_and(|refs| refs.record_style(doc, style_ref))
     }
 }
 
@@ -357,15 +357,23 @@ impl<'a> ResolveCtx<'a> {
         ))
     }
 
+    /// Absent ids go to `absent` and keep the value stored beside them.
     pub(super) fn resolve_style(
         &self,
         style_key: &str,
         style: &SharedStyle,
         active_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
+        absent: &mut UnresolvedRefs,
     ) -> DesignResult<ResolvedSharedStyle> {
+        let mut sink = DiagSink {
+            node_id: None,
+            out: &mut Vec::new(),
+            unresolved: Some(absent),
+        };
+        let sink = Some(&mut sink);
         let (resolved, _) =
-            self.resolve_style_with_tokens(style_key, style, active_modes, used_tokens, None)?;
+            self.resolve_style_with_tokens(style_key, style, active_modes, used_tokens, sink)?;
         Ok(resolved)
     }
 
@@ -451,6 +459,26 @@ impl<'a> ResolveCtx<'a> {
         self.resolve_node_bindings_with_diag(node, node_modes, used_tokens, used_styles, None)
     }
 
+    /// Like [`Self::resolve_node_bindings`], but absent ids go to `absent` and keep what is stored beside them.
+    pub(super) fn resolve_node_or_stored(
+        &self,
+        node: &NodeRecord,
+        node_modes: &BTreeMap<String, String>,
+        used_tokens: &mut BTreeSet<String>,
+        used_styles: &mut BTreeSet<String>,
+        absent: &mut UnresolvedRefs,
+    ) -> DesignResult<BTreeMap<String, VariableValue>> {
+        let mut sink = DiagSink {
+            node_id: Some(node.id.as_str()),
+            out: &mut Vec::new(),
+            unresolved: Some(absent),
+        };
+        let sink = Some(&mut sink);
+        let (props, _) =
+            self.resolve_node_bindings_with_diag(node, node_modes, used_tokens, used_styles, sink)?;
+        Ok(props)
+    }
+
     pub(super) fn resolve_node_bindings_with_diag(
         &self,
         node: &NodeRecord,
@@ -522,7 +550,7 @@ impl<'a> ResolveCtx<'a> {
         for (slot_key, style_ref) in &node.style_refs {
             let Some((style_key, style)) = find_style(self.doc, style_ref) else {
                 if let Some(sink) = diag.as_deref_mut()
-                    && sink.skips_missing_style(style_ref)
+                    && sink.skips_missing_style(self.doc, style_ref)
                 {
                     continue;
                 }

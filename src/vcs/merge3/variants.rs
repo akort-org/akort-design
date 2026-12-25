@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PropertyValue,
+    is_absent,
 };
 use crate::limits::DesignLimits;
 use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
@@ -751,6 +752,12 @@ fn override_target_exists_in_component(
     false
 }
 
+/// Whether `path` leads through a layer that the `.fig` file lacks, such as one in an absent component.
+fn names_absent_layer(doc: &AkDesignDocument, path: &str) -> bool {
+    let mut layers = path.split('/').map(NodeId::new);
+    layers.any(|layer| is_absent(doc, &layer))
+}
+
 pub(super) fn validate_instance_overrides_with_limits(
     doc: &AkDesignDocument,
     limits: &DesignLimits,
@@ -772,6 +779,9 @@ pub(super) fn validate_instance_overrides_with_limits(
             )));
         };
         let Some(comp_node) = doc.nodes.get(comp_id) else {
+            if is_absent(doc, comp_id) {
+                continue;
+            }
             return Err(DesignError::Validation(format!(
                 "instance `{}` references missing component_id `{comp_id}`",
                 node.id
@@ -797,6 +807,9 @@ pub(super) fn validate_instance_overrides_with_limits(
                 | OverrideValue::Size { .. }
                 | OverrideValue::Layer(_) => false,
             };
+            if names_absent_layer(doc, &ov.target_path) {
+                continue;
+            }
             if ov.target_path.is_empty() {
                 if matches!(ov.value, OverrideValue::Property(PropertyValue::Object(_))) {
                     continue;

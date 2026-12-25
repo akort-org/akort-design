@@ -4,7 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::ir::{AkDesignDocument, CapabilityDiagnostic, Paint, PaintKind};
+use crate::ir::{
+    AkDesignDocument, CapabilityDiagnostic, Paint, PaintKind, absent_style, absent_token, file_id,
+};
 
 const MAX_SAMPLE_REFS: usize = 5;
 
@@ -55,27 +57,17 @@ pub(in crate::variables) struct UnresolvedRefs {
 impl UnresolvedRefs {
     /// Records `raw_ref` and returns `true` when it is a GUID that names no variable of `doc`.
     pub(super) fn record_token(&mut self, doc: &AkDesignDocument, raw_ref: &str) -> bool {
-        let Some(id) = token_guid(raw_ref) else {
+        let Some(id) = absent_token(doc, raw_ref) else {
             return false;
         };
-        if doc
-            .collections
-            .values()
-            .any(|col| col.variables.contains_key(id))
-        {
-            return false;
-        }
         self.tokens.record(id);
         true
     }
 
-    /// Records `style_ref`, which the caller did not find, and returns `true` when it is a GUID.
-    pub(super) fn record_missing_style(&mut self, style_ref: &str) -> bool {
-        let is_guid = is_guid_ref(style_ref);
-        if is_guid {
-            self.styles.record(style_ref);
-        }
-        is_guid
+    /// Records `style_ref` and returns `true` when it is a GUID that names no style of `doc`.
+    pub(super) fn record_style(&mut self, doc: &AkDesignDocument, style_ref: &str) -> bool {
+        let absent = absent_style(doc, style_ref);
+        absent.inspect(|id| self.styles.record(id)).is_some()
     }
 
     /// Whether `paint` is a solid whose recorded token left its stored colour and opacity in place.
@@ -83,7 +75,7 @@ impl UnresolvedRefs {
         matches!(
             &paint.kind,
             PaintKind::Solid { token_ref: Some(raw_ref), .. }
-                if token_guid(raw_ref).is_some_and(|id| self.tokens.ids.contains(id))
+                if file_id(raw_ref).is_some_and(|id| self.tokens.ids.contains(id))
         )
     }
 
@@ -96,58 +88,5 @@ impl UnresolvedRefs {
         ]
         .into_iter()
         .flatten()
-    }
-}
-
-/// The GUID in a token reference, without its optional `$` or `@` sigil.
-fn token_guid(raw_ref: &str) -> Option<&str> {
-    let trimmed = raw_ref.trim();
-    let id = trimmed
-        .strip_prefix(['$', '@'])
-        .unwrap_or(trimmed)
-        .trim_start();
-    is_guid_ref(id).then_some(id)
-}
-
-/// Whether `raw` is exactly `session:local` with two decimal `u32` parts, as `WireGuid` prints it.
-fn is_guid_ref(raw: &str) -> bool {
-    // `u32::from_str` alone would also accept a leading `+`.
-    let is_part =
-        |part: &str| part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok();
-    raw.split_once(':')
-        .is_some_and(|(session, local)| is_part(session) && is_part(local))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{is_guid_ref, token_guid};
-
-    #[test]
-    fn only_numeric_session_local_pairs_are_guids() {
-        for guid in ["1:2", "0:0", "4294967295:4294967295"] {
-            assert!(is_guid_ref(guid), "`{guid}`");
-        }
-        for other in [
-            "",
-            ":",
-            "1:",
-            ":2",
-            "1:2:3",
-            "+1:2",
-            "-1:2",
-            "1.2",
-            "a:2",
-            "1:b",
-            " 1:2",
-            "4294967296:1",
-            "VariableID:1:2",
-            "color.brand",
-        ] {
-            assert!(!is_guid_ref(other), "`{other}`");
-        }
-        assert_eq!(token_guid("$1:2"), Some("1:2"));
-        assert_eq!(token_guid(" @1:2 "), Some("1:2"));
-        assert_eq!(token_guid("$color.brand"), None);
-        assert_eq!(token_guid("$$1:2"), None);
     }
 }

@@ -13,7 +13,8 @@ use crate::ir::{
 };
 use crate::layout::materialize_node_bindings;
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
-use crate::variables::{resolve_shared_style, resolve_view_bindings};
+use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
+use crate::variables::resolve_shared_style;
 
 use super::{
     InvalidationReport, find_style, is_auto_layout, is_container, is_internal_page, is_master,
@@ -103,7 +104,8 @@ fn bake_nodes(
             push_flat_occurrences(node, component, &mut flat);
         }
     }
-    let (_, mut bindings) = resolve_view_bindings(doc, &flat, ctx.overlay)?;
+    // The view reports what is absent; a layer that was edited keeps the values stored beside it.
+    let (_, mut bindings, _) = resolve_view_bindings_with_diagnostics(doc, &flat, ctx.overlay)?;
 
     let mut out = Vec::new();
     for id in &ctx.invalidation.invalidated_nodes {

@@ -105,7 +105,9 @@ pub fn resolve_shared_style(
         }
     };
     let mut used = BTreeSet::new();
-    ctx.resolve_style(style_key, style, modes, &mut used)
+    // The build names each absent token once; here it keeps the value stored beside it.
+    let mut absent = UnresolvedRefs::default();
+    ctx.resolve_style(style_key, style, modes, &mut used, &mut absent)
 }
 
 #[allow(clippy::too_many_arguments)]

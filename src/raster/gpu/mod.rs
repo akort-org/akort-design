@@ -3,7 +3,6 @@ pub mod device;
 mod final_resolve;
 pub mod flatten;
 pub mod images;
-mod layer_bounds;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod layer_bounds_tests;
 mod noise;

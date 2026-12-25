@@ -14,23 +14,17 @@ use super::passes::{
 };
 use crate::error::DesignResult;
 use crate::ir::CapabilityDiagnostic;
+use crate::raster::effects::MAX_KERNEL_RADIUS;
+pub(in crate::raster::gpu) use crate::raster::effects::blur_reach;
 use crate::raster::push_diagnostic_dedup_into;
 
 /// Blurs at or below this sigma change nothing, as on the CPU.
 pub(in crate::raster::gpu) const MIN_SIGMA: f32 = 0.05;
-/// Reach at which the CPU truncates every Gaussian kernel.
-const MAX_KERNEL_RADIUS: u32 = 256;
 const MAX_PYRAMID_LEVELS: u32 = 4;
 /// Pixels between the corners of two textures from which every pyramid of the same picture takes the same samples.
 pub(super) const PYRAMID_STEP: u32 = 1 << MAX_PYRAMID_LEVELS;
 /// Pixels by which the filters of the deepest pyramid read beyond its kernel, and those that moving a corner to its step may cost.
 const PYRAMID_SLACK: u32 = 64 + PYRAMID_STEP;
-
-/// Kernel reach in pixels, rounded in f64 like the CPU's paddings and its pass-through kernel.
-pub(in crate::raster::gpu) fn blur_reach(sigma: f32) -> u32 {
-    let reach = (f64::from(sigma) * 3.0).ceil();
-    reach.clamp(0.0, f64::from(MAX_KERNEL_RADIUS)) as u32
-}
 
 pub(in crate::raster::gpu) fn is_large_blur(sigma: f32) -> bool {
     sigma > EXACT_BLUR_SIGMA

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use super::super::device::PooledTexture;
-use super::super::layer_bounds::Toucher;
 use super::super::replay::{path_data, replay_commands};
 use super::super::replay_state::GpuReplaySession;
 use super::LayerStack;
@@ -18,6 +17,7 @@ use crate::raster::display_list::{
 };
 use crate::raster::effects::{CanvasPage, is_upright_glass};
 use crate::raster::exact::lattice::{Lattice, PictureAxis};
+use crate::raster::layer_bounds::Toucher;
 
 /// Part of a scene unit by which shapes have to overlap.
 const SLIVER: f64 = 1e-3;

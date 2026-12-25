@@ -15,6 +15,8 @@ mod effects;
 mod geometry;
 mod hairline;
 pub(crate) mod halo;
+#[cfg(feature = "gpu")]
+mod layer_bounds;
 mod masks;
 mod outline;
 mod polygons;

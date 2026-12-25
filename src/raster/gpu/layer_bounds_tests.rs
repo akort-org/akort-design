@@ -1,7 +1,6 @@
 use crate::raster::coverage::Passes;
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
-use super::layer_bounds::LayerBounds;
 use super::readback::ensure_healthy;
 use super::replay::tests::{MIB, NoAssets, Rig, clip, fill, list, list_of};
 use super::replay::{GpuReplayTarget, render_display_list_to_rgba_blocking};
@@ -17,6 +16,7 @@ use crate::raster::display_list::{
     PathData, PathFillRule, PathId, Placement, ResolvedPaint, StrokeSpec,
     expand_stroke_path_for_scale,
 };
+use crate::raster::layer_bounds::LayerBounds;
 use crate::raster::paint::color_to_skia;
 
 const RULE: PathFillRule = PathFillRule::NonZero;

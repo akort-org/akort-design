@@ -1,0 +1,251 @@
+//! The bounds of the layers of a list, for frames that hold no more than they need.
+
+use std::ops::Range;
+
+use super::{Extent, REGION_PAD_PX, Scene};
+use crate::error::DesignResult;
+use crate::ir::{MaskKind, Transform2D};
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::display_list::{DisplayList, PaintCmd};
+use crate::raster::effects::layer_blur_px;
+
+impl Extent {
+    fn hint(self) -> Option<[f32; 4]> {
+        match self {
+            // A transparent layer changes nothing wherever it lies, so any single point will do.
+            Self::Empty => Some([0.0; 4]),
+            Self::Known(bounds) => Some(bounds.map(|v| v as f32)),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerKind {
+    Isolated,
+    PassThrough,
+    /// Still waiting for its `BeginMaskContent`.
+    MaskSource,
+    MaskContent,
+}
+
+#[derive(Debug)]
+struct OpenLayer {
+    kind: LayerKind,
+    /// Table entry that receives what is known when the layer closes.
+    entry: usize,
+    /// What the layer's own frame shows or reads.
+    inside: Extent,
+    /// What closing the layer touches in its parent besides the layer itself.
+    outside: Extent,
+    /// Scene units by which a layer blur spreads and reads around the layer.
+    blur: f64,
+    clips: usize,
+}
+
+impl OpenLayer {
+    fn new(kind: LayerKind, entry: usize) -> Self {
+        Self {
+            kind,
+            entry,
+            inside: Extent::Empty,
+            outside: Extent::Empty,
+            blur: 0.0,
+            clips: 0,
+        }
+    }
+}
+
+/// Adds the table entry of the layer that `command` opens; an entry without bounds needs the whole frame.
+fn open_layer(entries: &mut Vec<Entry>, command: usize, kind: LayerKind) -> OpenLayer {
+    entries.push(Entry {
+        command,
+        bounds: None,
+    });
+    OpenLayer::new(kind, entries.len() - 1)
+}
+
+fn close(stack: &mut Vec<OpenLayer>, kind: LayerKind) -> Option<OpenLayer> {
+    stack.pop_if(|layer| layer.kind == kind && layer.clips == 0)
+}
+
+#[derive(Debug)]
+struct Entry {
+    command: usize,
+    bounds: Option<[f32; 4]>,
+}
+
+/// Derived bounds by the index of the push command they belong to; stays charged until drop.
+#[derive(Debug)]
+pub(in crate::raster) struct LayerBounds {
+    /// Sorted by command.
+    entries: Vec<Entry>,
+    _reservation: MemoryReservation,
+}
+
+impl LayerBounds {
+    /// For the layers that `commands` open; takes the values of one replay attempt; offsets of effects are in its target pixels.
+    pub(in crate::raster) fn derive(
+        dl: &DisplayList,
+        commands: Range<usize>,
+        viewport_ts: Transform2D,
+        eff_scale: f32,
+        target_size: [u32; 2],
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        let (layers, depth) = measure(&dl.commands[commands.clone()]);
+        let scene = Scene::new(dl, viewport_ts, eff_scale, target_size).filter(|_| layers > 0);
+        let Some(mut scene) = scene else {
+            return Ok(Self {
+                entries: Vec::new(),
+                _reservation: budget.try_reserve(0)?,
+            });
+        };
+        let table_bytes = layers.saturating_mul(size_of::<Entry>());
+        let stack_bytes = depth.saturating_mul(size_of::<OpenLayer>());
+        let mut reservation = budget.try_reserve(table_bytes.saturating_add(stack_bytes))?;
+        let (mut entries, mut stack) = (Vec::with_capacity(layers), Vec::with_capacity(depth));
+        if scene.walk(commands, &mut entries, &mut stack).is_none() {
+            // Only a full replay reports what is malformed, so none of its layers may be skipped or cropped.
+            entries.clear();
+        }
+        drop(stack);
+        reservation.resize(table_bytes)?;
+        Ok(Self {
+            entries,
+            _reservation: reservation,
+        })
+    }
+
+    /// `None` when the layer needs the whole frame or already has a hint.
+    pub(in crate::raster) fn get(&self, command: usize) -> Option<[f32; 4]> {
+        let found = self
+            .entries
+            .binary_search_by_key(&command, |entry| entry.command);
+        self.entries.get(found.ok()?)?.bounds
+    }
+}
+
+/// Layers over background blurs always take the whole frame, whatever their bounds.
+fn needs_bounds(cmd: &PaintCmd) -> bool {
+    matches!(
+        cmd,
+        PaintCmd::PushIsolatedLayer { bg_blurs, bounds_hint: None, .. } if bg_blurs.is_empty()
+    )
+}
+
+/// Number of layers of any kind and their deepest nesting.
+fn measure(commands: &[PaintCmd]) -> (usize, usize) {
+    let (mut layers, mut open, mut deepest) = (0_usize, 0_usize, 0_usize);
+    for cmd in commands {
+        match cmd {
+            PaintCmd::PushIsolatedLayer { .. }
+            | PaintCmd::PushPassThroughLayer { .. }
+            | PaintCmd::PushMaskGroup { .. } => {
+                layers += 1;
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            PaintCmd::PopIsolatedLayer | PaintCmd::PopPassThroughLayer | PaintCmd::PopMaskGroup => {
+                open = open.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    (layers, deepest)
+}
+
+impl Scene<'_> {
+    /// Fills `entries` in command order; `None` when layers and clips do not nest.
+    fn walk(
+        &mut self,
+        commands: Range<usize>,
+        entries: &mut Vec<Entry>,
+        stack: &mut Vec<OpenLayer>,
+    ) -> Option<()> {
+        let dl = self.dl;
+        for (command, cmd) in commands.clone().zip(&dl.commands[commands]) {
+            let touched = match cmd {
+                // The GPU replay never culls by `cull_bounds`.
+                PaintCmd::BeginSubtree { .. } | PaintCmd::EndSubtree => continue,
+                // Clips only remove ink, but a missing path must still be reported.
+                PaintCmd::PushClip { path, .. } => {
+                    if let Some(layer) = stack.last_mut() {
+                        layer.clips += 1;
+                    }
+                    self.known_path(*path)
+                }
+                PaintCmd::PopClip => {
+                    if let Some(layer) = stack.last_mut() {
+                        layer.clips = layer.clips.checked_sub(1)?;
+                    }
+                    continue;
+                }
+                PaintCmd::PushIsolatedLayer {
+                    layer_blur_radius,
+                    bg_blurs,
+                    ..
+                } => {
+                    let mut layer = open_layer(entries, command, LayerKind::Isolated);
+                    let reach = layer_blur_px(layer_blur_radius.unwrap_or(0.0), self.eff_scale);
+                    layer.blur = self.px(f64::from(reach) + REGION_PAD_PX);
+                    for spec in bg_blurs {
+                        layer.outside = layer.outside.union(self.background_blur(spec));
+                    }
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::PopIsolatedLayer => {
+                    let layer = close(stack, LayerKind::Isolated)?;
+                    let entry = entries.get_mut(layer.entry)?;
+                    if needs_bounds(dl.commands.get(entry.command)?) {
+                        entry.bounds = layer.inside.hint();
+                    }
+                    layer.inside.grown(layer.blur).union(layer.outside)
+                }
+                // The region only cuts the content; outside of the content the layer equals its snapshot.
+                PaintCmd::PushPassThroughLayer {
+                    layer_blur_radius, ..
+                } => {
+                    let mut layer = open_layer(entries, command, LayerKind::PassThrough);
+                    let radius = layer_blur_radius.unwrap_or(0.0);
+                    layer.blur = self.blur_pad(radius);
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::PopPassThroughLayer => {
+                    let layer = close(stack, LayerKind::PassThrough)?;
+                    layer.inside.grown(layer.blur)
+                }
+                // Sources count like content, because cropping their effects would change the mask.
+                PaintCmd::PushMaskGroup { kind, vector_mask } => {
+                    let mut layer = open_layer(entries, command, LayerKind::MaskSource);
+                    if let Some((path, ..)) = vector_mask {
+                        layer.inside = match kind {
+                            MaskKind::Vector => self.known_path(*path),
+                            MaskKind::Alpha | MaskKind::Luminance => Extent::Unknown,
+                        };
+                    }
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::BeginMaskContent => {
+                    let mut layer = close(stack, LayerKind::MaskSource)?;
+                    layer.kind = LayerKind::MaskContent;
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::PopMaskGroup => {
+                    let layer = close(stack, LayerKind::MaskContent)?;
+                    entries.get_mut(layer.entry)?.bounds = layer.inside.hint();
+                    layer.inside
+                }
+                drawn => self.touched(drawn),
+            };
+            if let Some(layer) = stack.last_mut() {
+                layer.inside = layer.inside.union(touched);
+            }
+        }
+        stack.is_empty().then_some(())
+    }
+}

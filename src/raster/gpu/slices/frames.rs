@@ -3,7 +3,6 @@
 use std::ops::Range;
 
 use super::super::device::PoolTextureFormat;
-use super::super::layer_bounds::LayerBounds;
 use super::super::pipelines::MSAA_SAMPLES;
 use super::super::replay_effects::{MASK_GROUP_PAD, blur_reach};
 use super::super::replay_state::FrameArea;
@@ -14,6 +13,7 @@ use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
 use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
+use crate::raster::layer_bounds::LayerBounds;
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
 fn drawn_bytes() -> u64 {

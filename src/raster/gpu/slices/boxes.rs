@@ -2,13 +2,13 @@
 
 use std::ops::Range;
 
-use super::super::layer_bounds::{Extent, Scene};
 use super::super::replay_state::FrameArea;
 use super::canvas::{Canvas, clip_box, hull};
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
+use crate::raster::layer_bounds::{Extent, Scene};
 
 /// Texels around a box, because some draws lie half a texel beside their outline and others round outwards.
 const MARGIN: u32 = 2;

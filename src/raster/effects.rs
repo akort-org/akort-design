@@ -37,6 +37,15 @@ pub(super) fn clamp_effect_sigma(radius: f32, scale: f32) -> f32 {
     (f64::from(radius) * f64::from(scale) * 0.5).clamp(0.0, 4096.0) as f32
 }
 
+/// Reach at which every Gaussian kernel ends.
+pub(super) const MAX_KERNEL_RADIUS: u32 = 256;
+
+/// How far a Gaussian of this sigma reads, in pixels.
+pub(super) fn blur_reach(sigma: f32) -> u32 {
+    let reach = (f64::from(sigma) * 3.0).ceil();
+    reach.clamp(0.0, f64::from(MAX_KERNEL_RADIUS)) as u32
+}
+
 /// How far a closed-form shadow reaches beyond its caster, in canvas texels.
 pub(super) fn tent_reach_px(radius: f32, eff_scale: f32) -> f64 {
     let reach = f64::from(radius) * f64::from(eff_scale);

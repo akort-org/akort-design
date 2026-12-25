@@ -216,7 +216,10 @@ fn a_pattern_names_the_node_that_is_its_tile() {
 
     let row = r#"fill pattern "tile" tile=horizontal-hexagonal scale=0.5 spacing=[0.25, 0] align-x=center align-y=end opacity=0.5"#;
     round_trip(row, &none);
-    assert_eq!(reported(row, &[]), []);
+    let message = "a pattern that is scaled, shifted line by line, overlapping or not aligned to the start may lie elsewhere in Figma";
+    let expected = ("PaintApproximated".to_owned(), message.to_owned());
+    assert_eq!(reported(row, &[]), [expected]);
+    assert_eq!(reported(r#"fill pattern "tile" spacing=[4, 4]"#, &[]), []);
     let error = compile_fig(&document(r#"fill pattern "nowhere""#), &none, None).unwrap_err();
     assert!(
         error.to_string().contains("the source `nowhere`"),

@@ -8,7 +8,9 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
-use crate::layout::{box_turn, build_local_transform2d, to_transform2d};
+use crate::layout::{
+    box_turn, build_local_transform2d, normalize_angle_deg, to_transform2d, turn_of,
+};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::transform2d_to_affine;
 
@@ -645,14 +647,6 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
     Ok(Some(out))
 }
 
-pub(super) fn normalize_angle_deg(deg: f32) -> f32 {
-    if !deg.is_finite() {
-        return 0.0;
-    }
-    let r = normalize_f32(deg);
-    if (r + 180.0).abs() < 1e-4 { 180.0 } else { r }
-}
-
 /// A stored placement as the text says it.
 pub(super) struct StatedPlacement {
     pub(super) transform: Transform2D,
@@ -668,12 +662,7 @@ pub(super) fn decompose_wire_transform(
     height: f32,
     force_flip_xy: bool,
 ) -> StatedPlacement {
-    let col0_len2 = t.m00 * t.m00 + t.m10 * t.m10;
-    let col1_len2 = t.m01 * t.m01 + t.m11 * t.m11;
-    let dot = t.m00 * t.m01 + t.m10 * t.m11;
-    let is_orthogonal =
-        (col0_len2 - 1.0).abs() < 1e-3 && (col1_len2 - 1.0).abs() < 1e-3 && dot.abs() < 1e-3;
-    if !is_orthogonal {
+    let Some((mut rotation, mut flips)) = turn_of(t) else {
         let mut transform = t;
         transform.normalize();
         return StatedPlacement {
@@ -682,32 +671,11 @@ pub(super) fn decompose_wire_transform(
             flips: [false; 2],
             matrix: None,
         };
+    };
+    if force_flip_xy && flips == [false; 2] {
+        let half_turn = if rotation > 0.0 { -180.0 } else { 180.0 };
+        (rotation, flips) = (normalize_angle_deg(rotation + half_turn), [true, true]);
     }
-
-    let angle = |y: f32, x: f32| {
-        let degrees = f64::from(y).atan2(f64::from(x)).to_degrees();
-        normalize_angle_deg(degrees as f32)
-    };
-    let det = t.m00 * t.m11 - t.m01 * t.m10;
-    let (rotation, flips) = if det < 0.0 {
-        let rot_fx = angle(-t.m10, -t.m00);
-        let rot_fy = angle(t.m10, t.m00);
-        if rot_fy.abs() < rot_fx.abs() {
-            (rot_fy, [false, true])
-        } else {
-            (rot_fx, [true, false])
-        }
-    } else if force_flip_xy {
-        let base_rot = angle(t.m10, t.m00);
-        let shifted = normalize_angle_deg(if base_rot > 0.0 {
-            base_rot - 180.0
-        } else {
-            base_rot + 180.0
-        });
-        (shifted, [true, true])
-    } else {
-        (angle(t.m10, t.m00), [false, false])
-    };
 
     let size = [width, height].map(|side| if side.is_finite() { side.max(0.0) } else { 0.0 });
     let turn = box_turn(size, rotation, flips);
@@ -777,7 +745,35 @@ pub(super) fn find_compiled_geometry<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_vector_network_blob;
+    use super::{decode_vector_network_blob, decompose_wire_transform};
+    use crate::ir::{NodeRecord, Transform2D};
+
+    #[test]
+    fn a_turn_that_the_link_would_refuse_stays_a_matrix() {
+        // Turned by 30 degrees with the second axis off by this much; carbon has 1.0e-4 to 1.4e-4.
+        for (shear, is_turn) in [(0.0, true), (6.0e-5, true), (1.2e-4, false), (2e-3, false)] {
+            let stored = Transform2D {
+                m00: 0.8660254,
+                m01: 0.5 + shear,
+                m02: 20.3,
+                m10: -0.5,
+                m11: 0.8660254,
+                m12: 31.7,
+            };
+            let stated = decompose_wire_transform(stored, 596.0, 40.0, false);
+            assert_eq!(stated.rotation != 0.0, is_turn, "{shear}");
+            assert!(is_turn || stated.transform == stored, "{shear}");
+            let node = NodeRecord {
+                width: 596.0,
+                height: 40.0,
+                transform: stated.transform,
+                rotation: stated.rotation,
+                matrix: stated.matrix,
+                ..NodeRecord::default()
+            };
+            assert!(crate::layout::check_stated_matrix(&node).is_ok(), "{shear}");
+        }
+    }
 
     fn region_path(verts: &[(f32, f32)], segs: &[(u32, u32)], lp: &[u32]) -> String {
         let mut b = Vec::new();

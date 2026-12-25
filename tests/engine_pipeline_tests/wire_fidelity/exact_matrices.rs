@@ -22,6 +22,7 @@ fn a_stated_transform_keeps_every_digit() {
             "steep",
             [0.17364822, 0.98480767, 41.0, -0.98480767, 0.17364822, 77.77],
         ),
+        ("sheared", [0.8660254, 0.50012, 20.3, -0.5, 0.8660254, 31.7]),
     ] {
         let children = format!(
             r##"rect "{name}" id="{name}" transform=[{m00}, {m01}, {m02}, {m10}, {m11}, {m12}] w=33.3 h=17.1 fill=#ff0000"##

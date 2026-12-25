@@ -18,7 +18,7 @@ use crate::traits::TextShaper;
 
 use super::bounds::{
     build_local_transform2d, compose_transform2d, compute_transformed_render_bounds,
-    transform_point_2d,
+    transform_point_2d, unrotated_origin,
 };
 use super::taffy_adapter::{
     compute_layout_of_roots, compute_world_transforms_of_roots, resolve_occurrence,
@@ -656,7 +656,7 @@ impl Placer<'_> {
                 let (size, local) =
                     self.geometry
                         .box_of(&self.trail, entered, &occ.source_id, node);
-                stored_place(at.parent_world, size, local)
+                stored_place(node, at.parent_world, size, local)
             }
         };
         let Placed { width, height, .. } = placed;
@@ -718,8 +718,13 @@ impl Placer<'_> {
     }
 }
 
-fn stored_place(parent: Transform2D, (width, height): (f32, f32), local: Transform2D) -> Placed {
-    let (local_x, local_y) = unrotated_origin(local, width, height);
+fn stored_place(
+    node: &NodeRecord,
+    parent: Transform2D,
+    (width, height): (f32, f32),
+    local: Transform2D,
+) -> Placed {
+    let (local_x, local_y) = unrotated_origin(node, local, width, height);
     let (x, y) = transform_point_2d(parent, local_x, local_y);
     Placed {
         x,
@@ -728,24 +733,6 @@ fn stored_place(parent: Transform2D, (width, height): (f32, f32), local: Transfo
         height,
         world: compose_transform2d(parent, local),
     }
-}
-
-/// Top left corner before rotating and flipping around the centre, which is what a `LayoutBox` states.
-///
-/// Splits a matrix like the import of a node does: one that scales or skews keeps its own offset.
-fn unrotated_origin(t: Transform2D, width: f32, height: f32) -> (f32, f32) {
-    const EPSILON: f32 = 1e-3;
-    let near = |a: f32, b: f32| (a - b).abs() < EPSILON;
-    let is_orthogonal = near(t.m00 * t.m00 + t.m10 * t.m10, 1.0)
-        && near(t.m01 * t.m01 + t.m11 * t.m11, 1.0)
-        && near(t.m00 * t.m01 + t.m10 * t.m11, 0.0);
-    let is_plain = t.m00 == 1.0 && t.m01 == 0.0 && t.m10 == 0.0 && t.m11 == 1.0;
-    if is_plain || !is_orthogonal {
-        return (t.m02, t.m12);
-    }
-    let (half_w, half_h) = (width * 0.5, height * 0.5);
-    let (center_x, center_y) = transform_point_2d(t, half_w, half_h);
-    (center_x - half_w, center_y - half_h)
 }
 
 #[cfg(test)]
@@ -976,21 +963,5 @@ mod tests {
             m11,
             m12,
         }
-    }
-
-    #[test]
-    fn the_origin_ignores_rotation_and_flips() {
-        // 40 x 20 at 10, 30: a quarter turn, a horizontal flip, a vertical flip, and none.
-        for values in [
-            [0.0, -1.0, 40.0, 1.0, 0.0, 20.0],
-            [-1.0, 0.0, 50.0, 0.0, 1.0, 30.0],
-            [1.0, 0.0, 10.0, 0.0, -1.0, 50.0],
-            [1.0, 0.0, 10.0, 0.0, 1.0, 30.0],
-        ] {
-            let origin = unrotated_origin(matrix(values), 40.0, 20.0);
-            assert_eq!(origin, (10.0, 30.0), "{values:?}");
-        }
-        let scaled = matrix([2.0, 0.0, 7.0, 0.0, 2.0, 8.0]);
-        assert_eq!(unrotated_origin(scaled, 40.0, 20.0), (7.0, 8.0));
     }
 }

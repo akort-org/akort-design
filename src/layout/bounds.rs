@@ -122,6 +122,54 @@ fn is_same_turn(a: Transform2D, b: Transform2D) -> bool {
     .all(|(a, b)| (a - b).abs() < 1e-4)
 }
 
+pub(crate) fn normalize_angle_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let r = normalize_f32(deg);
+    if (r + 180.0).abs() < 1e-4 { 180.0 } else { r }
+}
+
+/// The angle and the flips that give the linear part of a placement back; `None` for one that scales or skews.
+pub(crate) fn turn_of(t: Transform2D) -> Option<(f32, [bool; 2])> {
+    let angle = |y: f32, x: f32| {
+        let degrees = f64::from(y).atan2(f64::from(x)).to_degrees();
+        normalize_angle_deg(degrees as f32)
+    };
+    let upright = angle(t.m10, t.m00);
+    let (rotation, flips) = if t.m00 * t.m11 - t.m01 * t.m10 < 0.0 {
+        let mirrored = angle(-t.m10, -t.m00);
+        if upright.abs() < mirrored.abs() {
+            (upright, [false, true])
+        } else {
+            (mirrored, [true, false])
+        }
+    } else {
+        (upright, [false, false])
+    };
+    let turned = to_transform2d(box_turn([0.0; 2], rotation, flips));
+    is_same_turn(turned, t).then_some((rotation, flips))
+}
+
+/// Top left corner before rotating and flipping around the centre, which is what a `LayoutBox` states.
+///
+/// Splits a matrix like the import does with the node: without an angle or a flip, one that scales or skews keeps its own offset.
+pub(super) fn unrotated_origin(
+    node: &NodeRecord,
+    t: Transform2D,
+    width: f32,
+    height: f32,
+) -> (f32, f32) {
+    let states_turn = node.rotation != 0.0 || node.flip_x || node.flip_y;
+    let is_plain = t.m00 == 1.0 && t.m01 == 0.0 && t.m10 == 0.0 && t.m11 == 1.0;
+    if is_plain || (!states_turn && turn_of(t).is_none()) {
+        return (t.m02, t.m12);
+    }
+    let (half_w, half_h) = (width * 0.5, height * 0.5);
+    let (center_x, center_y) = transform_point_2d(t, half_w, half_h);
+    (center_x - half_w, center_y - half_h)
+}
+
 /// The stated digits for a computed placement; a node that was moved keeps those of its turn alone.
 fn settled(turned: Transform2D, stated: Transform2D) -> Transform2D {
     if !is_same_turn(turned, stated) {
@@ -626,5 +674,47 @@ mod tests {
         assert_eq!(hugged, Some((-0.25, 3.0, 100.0, 25.0)));
         let shadowed = compute_group_render_bounds(&with_shadow(group), &children);
         assert_eq!(shadowed, Some((-2.25, 3.0, 104.0, 31.0)));
+    }
+
+    fn matrix(values: [f32; 6]) -> Transform2D {
+        let [m00, m01, m02, m10, m11, m12] = values;
+        Transform2D {
+            m00,
+            m01,
+            m02,
+            m10,
+            m11,
+            m12,
+        }
+    }
+
+    #[test]
+    fn the_origin_ignores_rotation_and_flips() {
+        let plain = NodeRecord::default();
+        // 40 x 20 at 10, 30: a quarter turn, a horizontal flip, a vertical flip, and none.
+        for values in [
+            [0.0, -1.0, 40.0, 1.0, 0.0, 20.0],
+            [-1.0, 0.0, 50.0, 0.0, 1.0, 30.0],
+            [1.0, 0.0, 10.0, 0.0, -1.0, 50.0],
+            [1.0, 0.0, 10.0, 0.0, 1.0, 30.0],
+        ] {
+            let origin = unrotated_origin(&plain, matrix(values), 40.0, 20.0);
+            assert_eq!(origin, (10.0, 30.0), "{values:?}");
+        }
+        let scaled = matrix([2.0, 0.0, 7.0, 0.0, 2.0, 8.0]);
+        assert_eq!(unrotated_origin(&plain, scaled, 40.0, 20.0), (7.0, 8.0));
+
+        // An instance can skew a layer by a little that is itself a clean quarter turn.
+        let skewed = matrix([0.0, -1.0, 40.0, 1.0, 1.2e-4, 20.0]);
+        assert_eq!(unrotated_origin(&plain, skewed, 40.0, 20.0), (40.0, 20.0));
+        let turned = NodeRecord {
+            rotation: 90.0,
+            ..NodeRecord::default()
+        };
+        let (x, y) = unrotated_origin(&turned, skewed, 40.0, 20.0);
+        assert!(
+            (x - 10.0).abs() < 0.01 && (y - 30.0).abs() < 0.01,
+            "{x} {y}"
+        );
     }
 }

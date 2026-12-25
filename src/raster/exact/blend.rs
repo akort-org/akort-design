@@ -44,8 +44,8 @@ pub fn blend_layer(
     })
 }
 
-/// A stored byte as a draw that blends reads it: `byte / 255`, which is a half float in export mode.
-fn read_unit(byte: u8, rounding: FigmaRounding) -> f32 {
+/// A stored byte as the next draw reads it: `byte / 255`, which is a half float in export mode.
+pub(super) fn read_unit(byte: u8, rounding: FigmaRounding) -> f32 {
     let unit = f32::from(byte) / 255.0;
     match rounding {
         // None of these quotients is a tie or below the normal half floats.

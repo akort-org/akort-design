@@ -9,6 +9,7 @@ use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
     ResolvedPaint,
 };
+use akort_design::raster::exact::{FigmaRounding, masked, unpremultiply};
 use akort_design::raster::gpu::flatten::{
     FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
 };
@@ -537,36 +538,24 @@ fn masks_of_every_kind_match_the_cpu() {
     }
 }
 
-/// What a luminance mask leaves of one premultiplied pixel, in f32 order and before the `ceil`.
-fn luminance(pixel: [u8; 4]) -> f32 {
-    let [r, g, b, a] = unit(pixel);
-    let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
-    (luma * a) * 255.0
-}
-
 #[test]
-fn luminance_masks_round_up_to_the_exact_byte() {
+fn luminance_masks_store_the_product_with_the_alpha() {
     const CONTENT: [u8; 4] = [255, 128, 40, 255];
-    if !require_gpu_or_skip("luminance_masks_round_up_to_the_exact_byte") {
+    if !require_gpu_or_skip("luminance_masks_store_the_product_with_the_alpha") {
         return;
     }
-    // Premultiplied mask pixels; the greys exceed a whole number only by f32 rounding.
-    // The straight colours come from the Python references of the mask store and the export rounding.
-    for (mask, coverage, [r, g, b]) in [
-        ([255, 0, 0, 255], 55, [255, 130, 42]),
-        ([0, 255, 0, 255], 183, [255, 128, 40]),
-        ([0, 0, 255, 255], 19, [255, 134, 40]),
-        ([105, 0, 0, 128], 12, [255, 127, 42]),
-        ([0, 0, 115, 128], 5, [255, 102, 51]),
-        ([12, 200, 34, 255], 149, [255, 128, 39]),
-        ([255, 128, 64, 255], 151, [255, 128, 40]),
-        ([35, 35, 35, 255], 36, [255, 127, 42]),
-        ([140, 140, 140, 255], 141, [255, 128, 40]),
+    // Premultiplied mask pixels; the first three are from Figma's cells `ml-99`, `ml-small` and `ma-luminance-grad`.
+    for (mask, coverage) in [
+        ([127_u8, 127, 127, 252], 126),
+        ([128, 128, 128, 255], 128),
+        ([1, 1, 1, 132], 0),
+        ([255, 0, 0, 255], 54),
+        ([0, 255, 0, 255], 182),
+        ([0, 0, 255, 255], 18),
+        ([35, 35, 35, 255], 35),
+        ([140, 140, 140, 255], 140),
     ] {
-        let expected = [r, g, b, coverage];
-        let exact = luminance(mask);
-        assert_eq!(exact.ceil() as u8, coverage, "{mask:?}");
-        assert_ne!(exact.round() as u8, coverage, "{mask:?}");
+        let expected = unpremultiply(masked(CONTENT, coverage), FigmaRounding::Export);
 
         let [r, g, b, a] = mask.map(f32::from);
         let straight = [r / a, g / a, b / a, a / 255.0];

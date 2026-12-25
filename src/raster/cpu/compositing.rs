@@ -587,7 +587,7 @@ impl CpuTinySkiaBackend<'_> {
         if mask_type == MaskType::Luminance {
             let pixels = source.data().as_chunks::<4>().0;
             for (value, pixel) in mask.data_mut().iter_mut().zip(pixels) {
-                *value = luminance(*pixel);
+                *value = luminance(*pixel, self.rounding);
             }
         }
         drop(source);

@@ -1,3 +1,5 @@
+use super::FigmaRounding;
+use super::blend::read_unit;
 use crate::ir::ColorRgba;
 
 pub(super) const STORE_LEVELS: u32 = 4096;
@@ -59,10 +61,10 @@ pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
 }
 
 /// What a pixel of a luminance mask leaves: the luminance of the premultiplied colour, times the alpha once more.
-pub fn luminance(pixel: [u8; 4]) -> u8 {
-    let [r, g, b, a] = pixel.map(|channel| f32::from(channel) / 255.0);
+pub fn luminance(pixel: [u8; 4], rounding: FigmaRounding) -> u8 {
+    let [r, g, b, a] = pixel.map(|channel| read_unit(channel, rounding));
     let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
-    (luma * a * 255.0).clamp(0.0, 255.0).ceil() as u8
+    store(luma * a)
 }
 
 /// A premultiplied layer under a mask value: S1 of the exact product.

@@ -19,6 +19,7 @@ fn ready(paint_kind: u32, alpha: f32, opacity: f32) -> ReadyPaint {
         },
         canvas_ts: Transform2D::identity().into(),
         gradient: None,
+        card: None,
         image: None,
     }
 }

@@ -22,8 +22,8 @@ use super::device::PooledTexture;
 use super::flatten::{CanvasTransform, FlattenedPath, Outline, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
-    PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST, PAINT_FLAG_TEXELS,
-    PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_id,
+    CardPlace, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_CARD, PAINT_FLAG_NEAREST,
+    PAINT_FLAG_TEXELS, PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_id,
 };
 use super::replay::path_data;
 use super::replay_effects::Region;
@@ -42,6 +42,7 @@ use crate::raster::paint::{is_custom_blend_mode, samples_nearest};
 use crate::raster::push_diagnostic_dedup_into;
 
 mod boolean;
+mod card;
 mod coverage;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod direct_tests;
@@ -205,10 +206,20 @@ fn paint_shape(
         Shape::Run(run) => run.area,
         Shape::Mask { area, .. } => area,
     };
-    if visible(session, area)?.is_none() {
+    let Some(seen) = visible(session, area)? else {
         return Ok(());
+    };
+    if paint.card.is_none() {
+        return cover_shape(session, shape, area, paint, blend_mode);
     }
-    cover_shape(session, shape, area, paint, blend_mode)
+    for part in card::parts(seen, session.current_frame()?.origin) {
+        let part = PixelRect {
+            min: part.min.map(|v| v as i32),
+            max: part.max.map(|v| v as i32),
+        };
+        cover_shape(session, shape, part, paint, blend_mode)?;
+    }
+    Ok(())
 }
 
 /// Reads of a cover of `size`: gradient table and noise, image taps, backdrop and high-winding loads.
@@ -300,6 +311,16 @@ fn cover_shape(
     let clipped = session.sync_clips(visible)?;
 
     let reads_texels = uniform.flags & PAINT_FLAG_TEXELS != 0;
+    let mut table = paint.gradient.clone();
+    if let Some(card) = &paint.card {
+        let (first_tile, places) = card::table(session, card, visible, uniform.origin)?;
+        uniform.flags |= PAINT_FLAG_CARD;
+        uniform.card = Some(CardPlace {
+            sides: card.sides(),
+            first_tile,
+        });
+        table = Some(places);
+    }
     let uniform = session.upload_paint_uniform(&uniform)?;
     let quad = PixelRect {
         min: visible.min.map(|v| v as i32),
@@ -325,7 +346,7 @@ fn cover_shape(
         bind(session, &pipes.layouts.blend_bg2_bgl, &resources)
     });
     let inputs = CoverInputs {
-        gradient: paint.gradient.as_ref(),
+        gradient: table.as_ref(),
         image: paint.image.as_deref(),
         winding: mask.or(winding.as_ref()),
     };
@@ -679,6 +700,7 @@ impl ImageQuad {
             },
             canvas_ts: self.canvas_ts,
             gradient: None,
+            card: None,
             image: Some(image),
         };
         let rule = PathFillRule::NonZero;

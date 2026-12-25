@@ -67,6 +67,7 @@ fn paints() -> [PaintUniform; 4] {
         image_axes: Default::default(),
         cubic: None,
         cubic_texel: 0,
+        card: None,
     };
     let multiply = blend_mode_id(BlendMode::Multiply) << PAINT_BLEND_SHIFT;
     [

@@ -28,6 +28,7 @@ const PAINT_FLAG_TEXELS: u32 = 64u;
 const PAINT_FLAG_HALF_FLOAT: u32 = 256u;
 const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512u;
 const PAINT_FLAG_CUBIC: u32 = 1024u;
+const PAINT_FLAG_CARD: u32 = 2048u;
 const PAINT_FLAG_PREMULTIPLIED: u32 = 32768u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
@@ -272,9 +273,26 @@ fn sampled_texel(place: u32, size: u32) -> u32 {
     return mul_wide(place << 11u, size).y;
 }
 
-// `AxisMap::texel`: the texel at a place in 1/256 of a texel of the target, and 1 if it lies on the image.
-fn upright_texel(map: vec4<u32>, place: i32, axis: u32, size: u32) -> vec2<u32> {
-    let distance = place - u.image_from[axis];
+// `CardQuad::triangle` in raster/exact/image_levels/card.rs, for a distance from the corner of the node in 1/256 texel.
+fn card_triangle(distance: vec2<i32>) -> u32 {
+    let sides = vec2<u32>(u.paint_ts_row0.xy);
+    let part = vec2<u32>(abs(distance));
+    let across = mul_wide(part.x, sides.y);
+    let down = mul_wide(part.y, sides.x);
+    if (all(across == down)) {
+        return select(1u, 0u, u.paint_ts_row0.z > 0.0);
+    }
+    return select(1u, 0u, across.y > down.y || (across.y == down.y && across.x > down.x));
+}
+
+// The entry of `gradient_table` with the start of the x axis for sample `s`; that of the y axis lies two further on. `CardQuad::starts`.
+fn card_start(pos: vec2<f32>, distance: vec2<i32>, s: u32) -> u32 {
+    let tile = vec2<u32>((canvas_texel(pos) >> vec2<u32>(9u)) - vec2<i32>(u.paint_ts_row1.xy));
+    return (tile.y * 8u + tile.x) * 16u + s * 4u + card_triangle(distance);
+}
+
+// `AxisMap::texel`: the texel at a distance from the corner in 1/256 texel, and 1 if it lies on the image.
+fn upright_texel(map: vec4<u32>, distance: i32, axis: u32, size: u32) -> vec2<u32> {
     let is_before = distance < u.image_from[axis + 2u];
     if (!has_flag(PAINT_FLAG_REPEAT) && (is_before || distance >= u.image_to[axis])) {
         let is_low = is_before != (u.image_to[axis + 2u] != 0);
@@ -286,7 +304,17 @@ fn upright_texel(map: vec4<u32>, place: i32, axis: u32, size: u32) -> vec2<u32> 
     let moved_high = moved.y + map.y * steps - select(0u, map.x, distance < 0);
     let low = moved.x + map.z;
     let high = moved_high + map.w + select(0u, 1u, low < moved.x);
-    return vec2<u32>(sampled_texel(high >> 11u, size), 1u);
+    let texel = sampled_texel(high >> 11u, size);
+    if (has_flag(PAINT_FLAG_REPEAT)) {
+        return vec2<u32>(texel, 1u);
+    }
+    let from_first = (distance >> 1u) - (u.image_from[axis + 2u] >> 1u);
+    let to_end = (u.image_to[axis] >> 1u) - (distance >> 1u);
+    let is_low = (from_first < to_end) != (u.image_to[axis + 2u] != 0);
+    if (is_low && high >= 0xc0000000u) {
+        return vec2<u32>(0u, 1u);
+    }
+    return vec2<u32>(select(texel, size - 1u, !is_low && high < 0x40000000u), 1u);
 }
 
 // `turned_texel` in raster/exact/image_levels/space.rs.
@@ -307,8 +335,16 @@ fn texel_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     var y = vec2<u32>(0u);
     if (has_flag(PAINT_FLAG_UPRIGHT)) {
         let place = vec2<i32>(point * TEXEL_TO_STEPS);
-        x = upright_texel(u.image_x, place.x, 0u, u32(size.x));
-        y = upright_texel(u.image_y, place.y, 1u, u32(size.y));
+        let distance = place - u.image_from.xy;
+        var across = u.image_x;
+        var down = u.image_y;
+        if (has_flag(PAINT_FLAG_CARD)) {
+            let start = card_start(pos, distance, s);
+            across = vec4<u32>(across.xy, gradient_table[start]);
+            down = vec4<u32>(down.xy, gradient_table[start + 2u]);
+        }
+        x = upright_texel(across, distance.x, 0u, u32(size.x));
+        y = upright_texel(down, distance.y, 1u, u32(size.y));
     } else {
         let place = paint_point(point);
         x = turned_texel(place.x, size.x);

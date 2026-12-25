@@ -11,7 +11,7 @@ use crate::ir::{CapabilityDiagnostic, FigmaRounding};
 use crate::raster::cpu::{CpuTinySkiaBackend, ImagePaint, PlacedImage};
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
 use crate::raster::exact::gradient::{GradientShape, GradientSpace};
-use crate::raster::exact::image_levels::{ImagePosition, ImageSpace};
+use crate::raster::exact::image_levels::{CardQuad, ImagePosition, ImageSpace};
 use crate::raster::exact::store;
 use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
@@ -33,6 +33,8 @@ pub(super) struct ReadyPaint {
     pub(super) canvas_ts: CanvasTransform,
     pub(super) gradient: Option<UploadSlice>,
     pub(super) image: Option<Arc<GpuImage>>,
+    /// For an upright image that is read texel by texel.
+    pub(super) card: Option<CardQuad>,
 }
 
 impl ReadyPaint {
@@ -107,6 +109,7 @@ pub(super) fn resolve_paint(
         canvas_ts: session.canvas_ts(draw.transform)?,
         gradient: None,
         image: None,
+        card: None,
     };
     let (kind, shape, range, transform) = match draw.paint {
         ResolvedPaint::Solid(color) => {
@@ -202,6 +205,7 @@ fn resolve_image(
     let origin = session.current_frame()?.origin;
     paint.uniform.origin = origin;
     set_image_space(&mut paint.uniform, space.seen_from(origin));
+    paint.card = space.card;
     paint.image = Some(texels);
     Ok(Some(paint))
 }

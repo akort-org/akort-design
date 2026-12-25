@@ -123,7 +123,7 @@ fn the_fixed_point_is_exact_across_the_largest_nodes_and_images() {
             for step in (0..=side.unsigned_abs() + 2).step_by(stride) {
                 let distance = side.signum() * (step as i64 - 1);
                 let exact = exact_texel(line, distance, size, rule);
-                let found = map.texel(distance as i32, size, false);
+                let found = map.texel(map.start, distance as i32, size, false);
                 assert_eq!(found.is_inside, (0..size.into()).contains(&exact));
                 let nearest = exact.clamp(0, i128::from(size) - 1);
                 assert_eq!(i128::from(found.texel), nearest, "{side} {size} {distance}");
@@ -355,4 +355,116 @@ fn the_corners_of_a_filtered_picture_lie_on_the_grid_of_the_output() {
     // Single texels keep the grid of the canvas.
     let nearest = place((ImageSampling::NearestOfWhole, [0; 2]));
     assert!(matches!(nearest.position, ImagePosition::Upright(_)));
+}
+
+/// Rows of canvas texels in which a sample lies on the edge of a texel, by the pass, and whether Figma reads the upper one.
+type TieRows = &'static [(i32, usize, bool)];
+
+/// Avatars of sds, photos of 512 texels, that cross the border of a tile of 512 canvas texels: corner, side, column and rows below the border.
+///
+/// Pixels of the exports decide each of them.
+const AVATARS: [([f64; 2], f32, i32, TieRows); 4] = [
+    // 348:13347 at (1288, 743), below row 1536.
+    (
+        [2576.0, 1486.0],
+        40.0,
+        2616,
+        &[
+            (1536, 2, false),
+            (1537, 3, false),
+            (1539, 0, true),
+            (1540, 1, true),
+            (1541, 2, false),
+            (1542, 3, false),
+            (1544, 0, true),
+            (1545, 1, true),
+            (1549, 0, true),
+            (1550, 1, true),
+            (1554, 0, false),
+            (1555, 1, true),
+            (1559, 0, false),
+            (1560, 1, true),
+            (1561, 2, false),
+        ],
+    ),
+    // The same screen at (1288, 230), below row 512.
+    (
+        [2576.0, 460.0],
+        40.0,
+        2616,
+        &[
+            (513, 0, false),
+            (514, 1, false),
+            (515, 2, true),
+            (516, 3, true),
+            (520, 2, true),
+            (521, 3, true),
+            (525, 2, true),
+            (526, 3, true),
+            (530, 2, false),
+            (531, 3, true),
+            (535, 2, false),
+        ],
+    ),
+    // 4317:11295 at (16, 760), below row 1536, in the upper triangle.
+    (
+        [32.0, 1520.0],
+        24.0,
+        78,
+        &[
+            (1536, 3, false),
+            (1537, 2, false),
+            (1539, 3, false),
+            (1542, 0, false),
+            (1542, 3, false),
+            (1543, 2, false),
+            (1550, 1, false),
+        ],
+    ),
+    // In its lower triangle.
+    (
+        [32.0, 1520.0],
+        24.0,
+        34,
+        &[
+            (1536, 3, true),
+            (1537, 2, true),
+            (1538, 1, false),
+            (1542, 0, false),
+            (1542, 3, true),
+            (1543, 2, true),
+            (1557, 3, true),
+            (1561, 2, false),
+            (1563, 3, true),
+        ],
+    ),
+];
+
+#[test]
+fn a_sample_on_an_edge_reads_what_the_card_interpolates_in_its_tile() {
+    for (corner, side, column, rows) in AVATARS {
+        let space = space(corner, [side; 2], [512; 2], ImagePlacement::Fill);
+        for &(row, pass, is_upper) in rows {
+            let sixteenths =
+                16 * (row - corner[1] as i32) + i32::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][1]);
+            let edge = sixteenths * 512 / (32 * side as i32);
+            assert_eq!(edge * 32 * side as i32, sixteenths * 512, "{row} is no tie");
+            let found = space.texel([column, row], pass).unwrap()[1] as i32;
+            assert_eq!(
+                found,
+                edge - i32::from(!is_upper),
+                "{corner:?} {column} {row} {pass}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fitted_image_reads_the_lower_texel_on_an_edge() {
+    let node = [2576.0, 1486.0];
+    let fitted = space(node, [40.0; 2], [512; 2], ImagePlacement::Fit);
+    let filled = space(node, [40.0; 2], [512; 2], ImagePlacement::Fill);
+    assert!(fitted.card.is_none() && filled.card.is_some());
+    let row = |space: ImageSpace| space.texel([2616, 1539], 0).unwrap()[1];
+    assert_eq!((row(fitted), row(filled)), (339, 340));
 }

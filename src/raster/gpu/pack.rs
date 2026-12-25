@@ -33,6 +33,8 @@ pub const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512;
 pub const PAINT_FLAG_CUBIC: u32 = 1024;
 /// The colour of a [`PAINT_KIND_SOLID`] is premultiplied.
 pub const PAINT_FLAG_PREMULTIPLIED: u32 = 1 << 15;
+/// An upright image whose lines begin where the table in the place of a gradient's says.
+pub const PAINT_FLAG_CARD: u32 = 1 << 11;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 
@@ -260,6 +262,16 @@ pub struct PaintUniform {
     pub cubic: Option<CubicKernel>,
     /// With `cubic`, the only texel of each output pixel that is painted: 1, 2 in the upper row, 3, 4 in the lower one; 0 for all.
     pub cubic_texel: i32,
+    /// With [`PAINT_FLAG_CARD`]: sides of the node in 1/256 texel and the first tile of the table.
+    pub card: Option<CardPlace>,
+}
+
+/// What an upright image has in the place of a [`PaintSpace`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardPlace {
+    /// Below 2^24, so that f32 holds them.
+    pub sides: [i64; 2],
+    pub first_tile: [i32; 2],
 }
 
 impl PaintUniform {
@@ -269,6 +281,14 @@ impl PaintUniform {
         out.reserve(Self::SIZE)?;
         out.write_vec4_f32(self.color)?;
         let PaintSpace { corner, rows } = self.space;
+        if let Some(CardPlace { sides, first_tile }) = self.card {
+            let is_forward = f32::from(u8::from(sides[0] > 0));
+            let [width, height] = sides.map(|side| side.unsigned_abs() as f32);
+            out.write_vec4_f32([width, height, is_forward, 0.0])?;
+            let [column, row] = first_tile.map(|index| index as f32);
+            out.write_vec4_f32([column, row, 0.0, 0.0])?;
+        }
+        let rows = rows.into_iter().filter(|_| self.card.is_none());
         for (corner, [x, y, offset]) in corner.into_iter().zip(rows) {
             out.write_vec4_f32([x, y, offset, corner as f32])?;
         }
@@ -524,6 +544,7 @@ mod tests {
             ],
             cubic: None,
             cubic_texel: 0,
+            card: None,
         };
         let bytes = packed(|out| uniform.write(out));
         assert_eq!(PaintUniform::SIZE, 160);

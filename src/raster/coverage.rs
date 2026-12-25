@@ -42,7 +42,7 @@ impl Passes {
     }
 
     /// What the passes leave together of a pixel that `of_pass` gives for each.
-    pub(crate) fn mean(self, of_pass: impl Fn(usize) -> [u8; 4]) -> [u8; 4] {
+    pub(crate) fn mean(self, mut of_pass: impl FnMut(usize) -> [u8; 4]) -> [u8; 4] {
         if let Self::One(pass) = self {
             return of_pass(pass);
         }

@@ -7,11 +7,13 @@
 //!
 //! Levels are measured in Figma's plugin exports only.
 
+mod card;
 mod cubic;
 mod space;
 
+pub use card::{CardQuad, TILE_TEXELS, TileStarts};
 pub use cubic::{CubicKernel, ImageSampling};
-pub use space::{AxisMap, ImagePlacement, ImagePosition, ImageSpace};
+pub use space::{AxisMap, ImagePlacement, ImagePosition, ImageReader, ImageSpace};
 
 use super::blend::read_unit;
 use super::store::store;

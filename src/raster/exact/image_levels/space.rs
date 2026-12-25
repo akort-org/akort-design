@@ -7,6 +7,7 @@
 
 use kurbo::Affine;
 
+use super::card::{CardQuad, TILE_TEXELS, TileStarts};
 use super::{CubicKernel, ImageLevels, ImageSampling};
 use crate::raster::exact::blend::read_unit;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
@@ -58,6 +59,10 @@ pub struct ImageSpace {
     pub is_empty_outside: bool,
     /// Filters the image instead of reading single texels; its position is then [`ImagePosition::Turned`].
     pub cubic: Option<CubicKernel>,
+    /// Where the samples of an upright image begin in each tile of the canvas, in place of [`AxisMap::start`].
+    pub card: Option<CardQuad>,
+    /// Canvas texel that the texels of [`Self::texel`] count from.
+    pub origin: [i32; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +143,7 @@ impl ImageSpace {
             space.is_finite().then_some(Self {
                 position: ImagePosition::Turned(space),
                 cubic: Some(CubicKernel { origin, ..kernel }),
+                card: None,
                 ..nearest
             })
         });
@@ -155,19 +161,26 @@ impl ImageSpace {
         let full = image.size(0);
         let is_turned_crop = matches!(placement, ImagePlacement::Crop(crop) if is_turned(crop));
         let upright = node.upright_units().filter(|_| !is_turned_crop);
-        let (level, position) = match upright {
+        let (level, position, card) = match upright {
             Some(axes) => {
                 let lines = lines(axes.map(|[_, side]| side), node_size, full, placement)?;
                 let reduction = [0, 1].map(|axis: usize| lines[axis].texels_per_texel(full[axis]));
                 let level = level_for(reduction[0].max(reduction[1]));
                 let size = image.size(level);
                 let map = |axis: usize| AxisMap::new(axes[axis][0], lines[axis], size[axis]);
-                (level, ImagePosition::Upright([map(0)?, map(1)?]))
+                let mut maps = [map(0)?, map(1)?];
+                let ends = [0, 1].map(|axis: usize| lines[axis].ends(axes[axis][1]));
+                // On which quad Figma draws a fitted image is not known: neither the node nor the image in it fits all exports.
+                let card = CardQuad::new(axes, ends).filter(|_| placement != ImagePlacement::Fit);
+                for (map, step) in maps.iter_mut().zip(card.iter().flat_map(CardQuad::steps)) {
+                    map.step = step;
+                }
+                (level, ImagePosition::Upright(maps), card)
             }
             None => {
                 let space = node.paint_space(unit_placement(node_size, full, placement)?);
                 let level = level_for(turned_reduction(&space, full)?);
-                (level, ImagePosition::Turned(space))
+                (level, ImagePosition::Turned(space), None)
             }
         };
         Some(Self {
@@ -177,6 +190,8 @@ impl ImageSpace {
             repeats: matches!(placement, ImagePlacement::Tile(_)),
             is_empty_outside: placement == ImagePlacement::Fit,
             cubic: None,
+            card,
+            origin: [0; 2],
         })
     }
 
@@ -201,8 +216,17 @@ impl ImageSpace {
         Self {
             position,
             cubic,
+            origin: [0, 1].map(|axis: usize| self.origin[axis].saturating_add(origin[axis])),
             ..self
         }
+    }
+
+    /// The tile of the canvas that a texel lies in.
+    pub fn tile(&self, texel: [i32; 2]) -> [i32; 2] {
+        [0, 1].map(|axis: usize| {
+            let root = texel[axis].saturating_add(self.origin[axis]);
+            root.div_euclid(TILE_TEXELS)
+        })
     }
 
     /// The filtered colour that a pass takes for a canvas texel, premultiplied and in units; `texel` gives the straight bytes of one. `None` paints nothing.
@@ -248,17 +272,38 @@ impl ImageSpace {
         Some([red * alpha, green * alpha, blue * alpha, alpha])
     }
 
-    /// The texel of the level that a pass reads for a canvas texel; `None` paints nothing.
+    /// The texel of the level that a pass reads for a canvas texel; `None` paints nothing. [`ImageReader`] is faster for many.
     pub fn texel(&self, canvas_texel: [i32; 2], pass: usize) -> Option<[u32; 2]> {
+        let starts = self.card.map(|card| card.starts(self.tile(canvas_texel)));
+        self.texel_from(starts.as_ref(), canvas_texel, pass)
+    }
+
+    /// [`Self::texel`] with the starts of its tile.
+    fn texel_from(
+        &self,
+        starts: Option<&TileStarts>,
+        canvas_texel: [i32; 2],
+        pass: usize,
+    ) -> Option<[u32; 2]> {
         let offset = SAMPLE_OFFSETS_SIXTEENTHS[pass];
         let found = match &self.position {
-            ImagePosition::Upright(maps) => [0, 1].map(|axis: usize| {
-                let units = i32::from(offset[axis]) * UNITS_PER_SIXTEENTH;
-                let place = canvas_texel[axis]
-                    .saturating_mul(UNITS_PER_TEXEL)
-                    .saturating_add(units);
-                maps[axis].texel(place, self.size[axis], self.repeats)
-            }),
+            ImagePosition::Upright(maps) => {
+                let distance = [0, 1].map(|axis: usize| {
+                    let units = i32::from(offset[axis]) * UNITS_PER_SIXTEENTH;
+                    let place = canvas_texel[axis]
+                        .saturating_mul(UNITS_PER_TEXEL)
+                        .saturating_add(units);
+                    place.saturating_sub(maps[axis].corner)
+                });
+                let card = self.card.as_ref().zip(starts).map(|(card, starts)| {
+                    let triangle = card.triangle(distance.map(i64::from));
+                    starts[pass].map(|axis| axis[triangle])
+                });
+                [0, 1].map(|axis: usize| {
+                    let start = card.map_or(maps[axis].start, |starts| starts[axis]);
+                    maps[axis].texel(start, distance[axis], self.size[axis], self.repeats)
+                })
+            }
             ImagePosition::Turned(space) => {
                 let point = [0, 1].map(|axis: usize| {
                     canvas_texel[axis] as f32 + f32::from(offset[axis]) * (1.0 / 16.0)
@@ -270,6 +315,39 @@ impl ImageSpace {
         let [x, y] = found;
         let is_outside = self.is_empty_outside && !(x.is_inside && y.is_inside);
         (!is_outside).then_some([x.texel, y.texel])
+    }
+}
+
+/// Reads an image for canvas texels one after the other, and keeps what the tile of the last one needs.
+#[derive(Debug)]
+pub struct ImageReader<'s> {
+    space: &'s ImageSpace,
+    /// By column of tiles, for one row of them.
+    tiles: Vec<([i32; 2], TileStarts)>,
+}
+
+impl<'s> ImageReader<'s> {
+    pub fn new(space: &'s ImageSpace) -> Self {
+        Self {
+            space,
+            tiles: Vec::new(),
+        }
+    }
+
+    /// [`ImageSpace::texel`]
+    pub fn texel(&mut self, canvas_texel: [i32; 2], pass: usize) -> Option<[u32; 2]> {
+        let Some(card) = &self.space.card else {
+            return self.space.texel_from(None, canvas_texel, pass);
+        };
+        let tile = self.space.tile(canvas_texel);
+        let known = self.tiles.iter().position(|(known, _)| *known == tile);
+        let index = known.unwrap_or_else(|| {
+            self.tiles.retain(|(known, _)| known[1] == tile[1]);
+            self.tiles.push((tile, card.starts(tile)));
+            self.tiles.len() - 1
+        });
+        let starts = &self.tiles[index].1;
+        self.space.texel_from(Some(starts), canvas_texel, pass)
     }
 }
 
@@ -293,8 +371,8 @@ impl AxisMap {
         })
     }
 
-    fn texel(&self, place: i32, size: u32, repeats: bool) -> Found {
-        let distance = place.saturating_sub(self.corner);
+    /// The texel at a distance from the corner, on a line that has the place `start` there.
+    fn texel(&self, start: u64, distance: i32, size: u32, repeats: bool) -> Found {
         let [first, end] = self.inside;
         if !repeats && (distance < first || distance >= end) {
             let is_low = (distance < first) != self.is_mirrored;
@@ -303,10 +381,21 @@ impl AxisMap {
                 is_inside: false,
             };
         }
-        let distance = i64::from(distance).cast_unsigned();
-        let fraction = self.start.wrapping_add(self.step.wrapping_mul(distance));
+        let steps = i64::from(distance).cast_unsigned();
+        let fraction = start.wrapping_add(self.step.wrapping_mul(steps));
+        let texel = sampled_texel((fraction >> (u64::BITS - PLACE_BITS)) as u32, size);
+        // Rounding can put a place at an end of the image a hair beside it, which reads the texel there.
+        let is_low = (i64::from(distance) - i64::from(first)
+            < i64::from(end) - i64::from(distance))
+            != self.is_mirrored;
+        let quarter = fraction >> (u64::BITS - 2);
+        let texel = match (repeats, is_low, quarter) {
+            (false, true, 3) => 0,
+            (false, false, 0) => size - 1,
+            _ => texel,
+        };
         Found {
-            texel: sampled_texel((fraction >> (u64::BITS - PLACE_BITS)) as u32, size),
+            texel,
             is_inside: true,
         }
     }
@@ -372,6 +461,14 @@ impl Line {
             slope: scaled(self.slope)?,
             offset: scaled(self.offset)? + nudge,
             denominator: scaled(self.denominator)?,
+        })
+    }
+
+    /// The places at the distances 0 and `side`, as fractions with a positive denominator.
+    fn ends(self, side: i64) -> [(i128, i128); 2] {
+        [0, side].map(|distance| {
+            let place = self.slope * i128::from(distance) + self.offset;
+            (place, self.denominator)
         })
     }
 

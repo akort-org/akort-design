@@ -8,7 +8,7 @@ use crate::ir::{
     Transform2D,
 };
 use crate::raster::exact::gradient::{GradientShape, GradientSpace, GradientTable, dithered_texel};
-use crate::raster::exact::image_levels::{ImageSpace, stored};
+use crate::raster::exact::image_levels::{ImageReader, ImageSpace, stored};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::paint_space::NodeBox;
 use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, store};
@@ -157,7 +157,7 @@ pub(crate) enum PaintImage<'i> {
 /// What an image stores for the sample of a pass in a pixel; `None` beside the image.
 fn image_texel(
     texels: &[[u8; 4]],
-    space: &ImageSpace,
+    (space, reader): (&ImageSpace, &mut ImageReader<'_>),
     opacity: f32,
     (at, pass): ([i32; 2], usize),
 ) -> Option<[u8; 4]> {
@@ -166,7 +166,7 @@ fn image_texel(
         let color = space.filtered(kernel, (at, pass), load)?;
         return Some(color.map(|channel| store(channel * opacity)));
     }
-    let [x, y] = space.texel(at, pass)?;
+    let [x, y] = reader.texel(at, pass)?;
     Some(stored(load(x, y), opacity))
 }
 
@@ -179,9 +179,11 @@ fn fill_with_placed_image(
 ) -> DesignResult<()> {
     let texels = level.data().as_chunks::<4>().0;
     let passes = target.passes;
-    let texel = |at: [u32; 2]| {
+    let mut reader = ImageReader::new(space);
+    let mut texel = |at: [u32; 2]| {
         let at = at.map(u32::cast_signed);
-        passes.mean(|pass| image_texel(texels, space, opacity, (at, pass)).unwrap_or_default())
+        let mut of_pass = |pass| image_texel(texels, (space, &mut reader), opacity, (at, pass));
+        passes.mean(|pass| of_pass(pass).unwrap_or_default())
     };
     let has_wide_pixels = (space.cubic.as_ref()).is_some_and(|kernel| kernel.texels_per_px == 2);
     if !(target.is_sharp_rect && has_wide_pixels) {

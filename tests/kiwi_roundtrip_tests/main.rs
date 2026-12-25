@@ -7,6 +7,7 @@ mod documentation;
 mod export_presets;
 mod figma_export_paint_text;
 mod figma_export_vectors;
+mod first_version_project;
 mod geometry_vectors;
 mod guides;
 mod image_names;

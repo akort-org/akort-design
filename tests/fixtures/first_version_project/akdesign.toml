@@ -1,0 +1,22 @@
+name = "small"
+color_profile = "Srgb"
+pages = ["pages/page.akdesign"]
+
+[rules]
+strict_ids = true
+forbid_placeholder_names = true
+min_duplicate_nodes = 4
+allow_orphan_assets = false
+max_matrix = 16
+max_artboards_per_screen = 1
+require_tokens = false
+
+[viewports]
+
+[page_root_order]
+"pages/page.akdesign" = [
+    "card",
+    "parts",
+    "uses",
+    "chip",
+]

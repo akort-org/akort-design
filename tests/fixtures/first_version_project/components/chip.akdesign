@@ -1,0 +1,7 @@
+design "small" version=1 {
+  preservation "preservation/fig-envelope.json"
+
+  component "Chip" id="chip" x=20 y=20 w=80 h=24 fill=#eeeeee {
+    text "Label" id="label" x=4 y=2 w=36 h=17 fill=#101010 font="Inter" color=#101010 auto-resize=width-and-height
+  }
+}

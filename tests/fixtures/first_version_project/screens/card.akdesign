@@ -1,0 +1,24 @@
+design "small" version=1 {
+  preservation "preservation/fig-envelope.json"
+
+  artboard "Card" id="card" w=320 h=900 fill=#ffffff {
+    text "No paint" id="unpainted" x=10 y=10 w=64 h=19 font="Inter" size=16 auto-resize=width-and-height
+    text "Trimmed" id="trimmed" x=10 y=40 w=67 h=12 fill=#101010 font="Inter" size=16 color=#101010 auto-resize=width-and-height
+    text "012 345" id="numbers" x=10 y=70 w=67 h=19 fill=#101010 font="Inter" size=16 color=#101010 opentype={SS02=1} auto-resize=width-and-height
+    text "Six hundred" id="weight" x=10 y=100 w=92 h=19 fill=#101010 font="Inter" font-style="Bold" weight=700 size=16 color=#101010 auto-resize=width-and-height
+    text "A text that is cut off at the end of its second line because it is too long" id="cut" x=10 y=130 w=120 h=38 fill=#101010 font="Inter" size=16 color=#101010 auto-resize=truncate max-lines=2
+    text "Dots" id="dots" x=10 y=190 w=35 h=19 fill=#101010 font="Inter" size=16 color=#101010 decoration=underline auto-resize=width-and-height
+    text "One\nTwo\nThree" id="list" x=10 y=220 w=80 h=57 fill=#101010 font="Inter" size=16 color=#101010 auto-resize=width-and-height list=unordered
+    text "Plain" id="plain" x=10 y=300 w=37 h=19 fill=#101010 font="Inter" size=16 color=#101010 auto-resize=width-and-height
+    line "Diamond" id="diamond" x=10 y=340 w=80 {
+      stroke #101010 weight=2
+    }
+    line "Circle" id="circle" x=10 y=360 w=80 {
+      stroke #101010 weight=2
+    }
+    rect "Turned" id="turned" x=40 y=400 w=37 h=23 rotation=33.299995 fill=#3366ff
+    vector "Ends" id="ends" baked-stroke-path="M 0 0 L 0 -1 L 60 -1 L 60 0 L 60 1 L 0 1 Z M 60 0 L 61 0 L 61 30 L 60 30 L 59 30 L 59 0 Z M 60 0 L 60 -1 L 61 0 Z M 0 1 C -0.5522848 1 -1 0.5522848 -1 0 C -1 -0.5522848 -0.5522848 -1 0 -1 Z M 60 0 L 60 -1 L 61 -1 L 61 0 Z M 61 30 L 61 31 L 59 31 L 59 30 Z" vector-network-blob=44 stroke-geometry-blobs=[43] x=10 y=460 w=60 h=30 {
+      stroke #101010 weight=2
+    }
+  }
+}

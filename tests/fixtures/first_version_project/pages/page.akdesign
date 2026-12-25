@@ -1,0 +1,11 @@
+use "screens/card.akdesign" as card
+use "components/chip.akdesign" as chip
+use "screens/uses.akdesign" as uses
+
+design "small" version=1 {
+  preservation "preservation/fig-envelope.json"
+
+  page "Page" id="page" {
+    section "Parts" id="parts" x=400 w=300 h=200
+  }
+}

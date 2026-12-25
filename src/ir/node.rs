@@ -646,6 +646,7 @@ pub struct NodeRecord {
     pub flip_x: bool,
     pub flip_y: bool,
     /// The whole placement in the parent as the file states it, where the angle and the flips do not give its last digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix: Option<Transform2D>,
     pub constraints: Constraints,
     pub corner_radii: CornerRadii,

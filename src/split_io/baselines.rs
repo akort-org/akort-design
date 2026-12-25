@@ -12,12 +12,15 @@ use super::sha256_canonical_json;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, LayoutGuide, ModuleKind, NodeId, NodeRecord,
-    OverrideValue, Paint, PaintKind, PreservedFigData, SourceId, SplitProject, VariableCollection,
-    VariableDef, VariableMode, VariableValue, WireGuid,
+    OverrideValue, Paint, PaintKind, PreservedFigData, SharedStyle, SharedStyleKind, SourceId,
+    SplitProject, VariableCollection, VariableDef, VariableMode, VariableValue, WireGuid,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(crate) use baselines_legacy::LegacyDigestMatcher;
-use baselines_legacy::{LegacyRawSchema, hash_node_legacy_raw, hash_style_legacy_raw};
+use baselines_legacy::{
+    LegacyRawSchema, hash_node_legacy_raw, hash_node_one_list, hash_style_capital_features,
+    hash_style_legacy_raw,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BaselineDigests {
@@ -129,11 +132,14 @@ pub(super) struct ReconciledBaselines<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DigestMode {
     Current,
+    /// Before a text had a list for each line: one style for all, always written.
+    LegacyOneListV3,
     LegacyPreHardeningV2,
     LegacyPreTokenCanonV1,
 }
 
-const LEGACY_DIGEST_MODES: [DigestMode; 2] = [
+const LEGACY_DIGEST_MODES: [DigestMode; 3] = [
+    DigestMode::LegacyOneListV3,
     DigestMode::LegacyPreHardeningV2,
     DigestMode::LegacyPreTokenCanonV1,
 ];
@@ -166,11 +172,10 @@ pub fn compute_legacy_baseline_digests(doc: &AkDesignDocument) -> BaselineDigest
 
 pub fn compute_legacy_baseline_digest_candidates(doc: &AkDesignDocument) -> LegacyBaselineDigests {
     let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
-    let [nodes_v2, nodes_v1] =
-        LEGACY_DIGEST_MODES.map(|mode| compute_node_digests(doc, mode, &mut schema));
+    let nodes = LEGACY_DIGEST_MODES.map(|mode| compute_node_digests(doc, mode, &mut schema));
     let (collections_v1, variables_v1) = compute_collection_and_variable_digests(doc);
     LegacyBaselineDigests {
-        nodes: merge_digest_candidates(nodes_v2, nodes_v1),
+        nodes: merge_digest_candidates(nodes),
         collections: collections_v1
             .into_iter()
             .map(|(k, d)| (k, vec![d]))
@@ -183,13 +188,9 @@ pub fn compute_legacy_baseline_digest_candidates(doc: &AkDesignDocument) -> Lega
     }
 }
 
-fn merge_digest_candidates<K: Ord>(
-    primary: BTreeMap<K, String>,
-    secondary: BTreeMap<K, String>,
-) -> BTreeMap<K, Vec<String>> {
-    let mut out: BTreeMap<K, Vec<String>> =
-        primary.into_iter().map(|(k, d)| (k, vec![d])).collect();
-    for (k, d) in secondary {
+fn merge_digest_candidates<K: Ord>(of_modes: [BTreeMap<K, String>; 3]) -> BTreeMap<K, Vec<String>> {
+    let mut out: BTreeMap<K, Vec<String>> = BTreeMap::new();
+    for (k, d) in of_modes.into_iter().flatten() {
         let entry = out.entry(k).or_default();
         if !entry.contains(&d) {
             entry.push(d);
@@ -238,10 +239,13 @@ fn node_digest(
 ) -> Option<String> {
     let canonicalize_refs = !matches!(mode, DigestMode::LegacyPreTokenCanonV1);
     let canonical = canonical_node(doc, node, canonicalize_refs);
-    if matches!(mode, DigestMode::Current) {
-        return Some(sha256_canonical_json(&canonical));
+    match mode {
+        DigestMode::Current => Some(sha256_canonical_json(&canonical)),
+        DigestMode::LegacyOneListV3 => hash_node_one_list(&canonical),
+        DigestMode::LegacyPreHardeningV2 | DigestMode::LegacyPreTokenCanonV1 => {
+            hash_node_legacy_raw(&canonical, schema)
+        }
     }
-    hash_node_legacy_raw(&canonical, schema)
 }
 
 fn compute_node_digests(
@@ -259,8 +263,9 @@ fn legacy_style_candidates(
     doc: &AkDesignDocument,
     schema: &mut LegacyRawSchema<'_>,
 ) -> BTreeMap<String, Vec<String>> {
-    let [v2, v1] = LEGACY_DIGEST_MODES.map(|mode| compute_style_digests(doc, mode, schema));
-    merge_digest_candidates(v2, v1)
+    merge_digest_candidates(
+        LEGACY_DIGEST_MODES.map(|mode| compute_style_digests(doc, mode, schema)),
+    )
 }
 
 fn compute_collection_and_variable_digests(
@@ -308,23 +313,36 @@ fn compute_style_digests(
     schema: &mut LegacyRawSchema<'_>,
 ) -> BTreeMap<String, String> {
     let canonicalize_refs = !matches!(mode, DigestMode::LegacyPreTokenCanonV1);
-    let project_legacy_raw = !matches!(mode, DigestMode::Current);
     let mut styles = BTreeMap::new();
-    let raw_style_paints = (!canonicalize_refs
-        && doc
-            .styles
-            .values()
-            .any(|s| s.kind == crate::ir::SharedStyleKind::Text && s.paints.is_empty()))
-    .then(|| {
-        doc.preserved
-            .as_deref()
-            .map(crate::kiwi::convert::RawStylePaintDecoder::new)
-    })
-    .flatten();
+    // The text never showed the paint of the sample layer that the file keeps for these.
+    let is_sampled = |style: &SharedStyle| {
+        !matches!(mode, DigestMode::Current)
+            && style.paints.is_empty()
+            && matches!(style.kind, SharedStyleKind::Effect | SharedStyleKind::Grid)
+    };
+    let lacks_text_paint = |style: &SharedStyle| {
+        !canonicalize_refs && style.kind == SharedStyleKind::Text && style.paints.is_empty()
+    };
+    let mut styles_of_doc = doc.styles.values();
+    let raw_style_paints = styles_of_doc
+        .any(|style| is_sampled(style) || lacks_text_paint(style))
+        .then(|| {
+            doc.preserved
+                .as_deref()
+                .map(crate::kiwi::convert::RawStylePaintDecoder::new)
+        })
+        .flatten();
     for (style_name, style) in &doc.styles {
         let mut canonical_style = style.clone();
+        if is_sampled(style)
+            && let Some(sample) = raw_style_paints
+                .as_ref()
+                .and_then(|raw| raw.decode_fill_paints(style_name))
+        {
+            canonical_style.paints = sample;
+        }
         if canonicalize_refs {
-            if canonical_style.kind == crate::ir::SharedStyleKind::Text {
+            if canonical_style.kind == SharedStyleKind::Text {
                 canonical_style.paints.clear();
             }
             for paint in &mut canonical_style.paints {
@@ -336,9 +354,7 @@ fn compute_style_digests(
             {
                 canonicalize_token_ref_str(tok, &doc.collections);
             }
-        } else if canonical_style.kind == crate::ir::SharedStyleKind::Text
-            && canonical_style.paints.is_empty()
-        {
+        } else if lacks_text_paint(style) {
             if let Some(raw_paints) = raw_style_paints
                 .as_ref()
                 .and_then(|d| d.decode_fill_paints(style_name))
@@ -359,10 +375,12 @@ fn compute_style_digests(
             }
         }
         canonical_style.normalize();
-        let digest = if project_legacy_raw {
-            hash_style_legacy_raw(&canonical_style, schema)
-        } else {
-            Some(sha256_canonical_json(&canonical_style))
+        let digest = match mode {
+            DigestMode::Current => Some(sha256_canonical_json(&canonical_style)),
+            DigestMode::LegacyOneListV3 => hash_style_capital_features(&canonical_style),
+            DigestMode::LegacyPreHardeningV2 | DigestMode::LegacyPreTokenCanonV1 => {
+                hash_style_legacy_raw(&canonical_style, schema)
+            }
         };
         if let Some(digest) = digest {
             styles.insert(style_name.clone(), digest);

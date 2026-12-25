@@ -1,0 +1,18 @@
+use "components/chip.akdesign" as chip
+use "tokens/tokens.akdesign" as tokens
+
+design "small" version=1 {
+  preservation "preservation/fig-envelope.json"
+
+  artboard "Uses" id="uses" y=1000 w=300 h=100 {
+    instance "Chip" id="chip-1" component="chip.chip" x=10 y=10 w=80 h=24 {
+      override "label" text="Other"
+      override "label" layer {}
+    }
+    rect "Shadow" id="shadow" x=120 y=10 w=40 h=40 effect=@tokens.Soft fill=@tokens.Picture {
+      fill image "7cb78957faaa62b71d5817708932e11535e1d9d5c824dfc0496b214567aa576f" transform=[1, 0, 0, 0, 1, 0]
+      shadow x=0 y=2 blur=4 spread=0 color=rgba(0, 0, 0, 0.25)
+    }
+    text "12" id="styled" x=200 y=10 w=16 h=9 fill=#101010 font="Inter" font-style="Bold" weight=700 size=12 color=#101010 auto-resize=width-and-height text-style=@tokens.numbers.small
+  }
+}

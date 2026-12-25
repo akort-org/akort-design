@@ -12,7 +12,7 @@ use crate::split_io::sha256_canonical_json;
 
 use super::{LEGACY_DIGEST_MODES, legacy_style_candidates, node_digest};
 
-/// Matches baselines written by older versions, which costs two more digests per node that is asked for.
+/// Matches baselines written by older versions, which costs three more digests per node that is asked for.
 pub(crate) struct LegacyDigestMatcher<'a> {
     doc: &'a AkDesignDocument,
     schema: LegacyRawSchema<'a>,
@@ -175,14 +175,58 @@ fn rewrite_effect_raw(
     Some(())
 }
 
+/// The tags of features stood as in the `.fig` file, in capitals.
+fn with_capital_features(style: &mut PropertyValue) {
+    let features = style
+        .as_object_mut()
+        .and_then(|style| style.get_mut("opentype_features"));
+    if let Some(features) = features.and_then(PropertyValue::as_object_mut) {
+        let own = std::mem::take(features).into_iter();
+        features.extend(own.map(|(tag, value)| (tag.to_ascii_uppercase(), value)));
+    }
+}
+
+/// `canonical` as it was written while a text had one list style for all its lines.
+fn with_one_list(canonical: &NodeRecord) -> Option<PropertyValue> {
+    let mut root = to_property_value(canonical).ok()?;
+    let own = root
+        .as_object_mut()
+        .and_then(|root| root.get_mut("text"))
+        .and_then(PropertyValue::as_object_mut);
+    if let (Some(own), Some(text)) = (own, &canonical.text) {
+        let style = text.list.first().map(|line| line.style);
+        own.remove("list");
+        let style = to_property_value(&style.unwrap_or_default()).ok()?;
+        own.insert("list_style".to_owned(), style);
+        if let Some(style) = own.get_mut("default_style") {
+            with_capital_features(style);
+        }
+        let runs = own.get_mut("runs").and_then(PropertyValue::as_array_mut);
+        for run in runs.into_iter().flatten() {
+            let run = run.as_object_mut();
+            if let Some(style) = run.and_then(|run| run.get_mut("style")) {
+                with_capital_features(style);
+            }
+        }
+    }
+    Some(root)
+}
+
+pub(super) fn hash_node_one_list(canonical: &NodeRecord) -> Option<String> {
+    if canonical.text.is_none() {
+        return Some(sha256_canonical_json(canonical));
+    }
+    Some(sha256_canonical_json(&with_one_list(canonical)?))
+}
+
 pub(super) fn hash_node_legacy_raw(
     canonical: &NodeRecord,
     schema: &mut LegacyRawSchema<'_>,
 ) -> Option<String> {
     if !node_has_legacy_raw(canonical) {
-        return Some(sha256_canonical_json(canonical));
+        return hash_node_one_list(canonical);
     }
-    let mut root = to_property_value(canonical).ok()?;
+    let mut root = with_one_list(canonical)?;
     if let Some(root_obj) = root.as_object_mut() {
         if let Some(fills) = root_obj
             .get_mut("fills")
@@ -240,12 +284,21 @@ pub(super) fn hash_node_legacy_raw(
     Some(sha256_canonical_json(&root))
 }
 
+pub(super) fn hash_style_capital_features(canonical: &SharedStyle) -> Option<String> {
+    let mut root = to_property_value(canonical).ok()?;
+    let own = root.as_object_mut();
+    if let Some(style) = own.and_then(|own| own.get_mut("text_style")) {
+        with_capital_features(style);
+    }
+    Some(sha256_canonical_json(&root))
+}
+
 pub(super) fn hash_style_legacy_raw(
     canonical: &SharedStyle,
     schema: &mut LegacyRawSchema<'_>,
 ) -> Option<String> {
     if !style_has_legacy_raw(canonical) {
-        return Some(sha256_canonical_json(canonical));
+        return hash_style_capital_features(canonical);
     }
     let mut root = to_property_value(canonical).ok()?;
     if let Some(root_obj) = root.as_object_mut() {

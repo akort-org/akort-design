@@ -1,0 +1,13 @@
+design "small" version=1 {
+  preservation "preservation/fig-envelope.json"
+
+  styles {
+    paint "Picture" {
+      fill image "7cb78957faaa62b71d5817708932e11535e1d9d5c824dfc0496b214567aa576f" transform=[1, 0, 0, 0, 1, 0]
+    }
+    effect "Soft" {
+      shadow x=0 y=2 blur=4 spread=0 color=rgba(0, 0, 0, 0.25)
+    }
+    text "numbers.small" font="Inter" font-style="Bold" weight=700 size=12
+  }
+}

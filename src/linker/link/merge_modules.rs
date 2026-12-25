@@ -10,7 +10,7 @@ use crate::linker::graph::{LoadedModule, ProjectGraph, is_synthetic_default_page
 use crate::linker::manifest::MANIFEST_FILE;
 
 use super::refs::{
-    resolve_token_ref_parts, rewrite_paint_tokens, rewrite_text_style_tokens,
+    resolve_token_ref_parts, rewrite_guide_tokens, rewrite_paint_tokens, rewrite_text_style_tokens,
     try_find_component_in_module,
 };
 
@@ -108,6 +108,7 @@ pub(super) fn merge_module_styles(
         for paint in &mut resolved_style.paints {
             rewrite_paint_tokens(paint, module_path, graph, alias_tables)?;
         }
+        rewrite_guide_tokens(&mut resolved_style.guides, module_path, graph, alias_tables)?;
         if let Some(ts) = &mut resolved_style.text_style {
             rewrite_text_style_tokens(ts, module_path, graph, alias_tables)?;
         }

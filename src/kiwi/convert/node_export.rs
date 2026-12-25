@@ -16,6 +16,7 @@ mod vector_geometry;
 
 use super::documentation;
 use super::export_presets::write_presets;
+use super::guides;
 use super::instance_root::write_root_row;
 use super::text::links;
 use super::wire_images::{WireImages, names_refused_image};
@@ -722,6 +723,14 @@ fn export_one_node(
         c.sha256_to_wire,
     )?;
     write_presets(&mut nc, node, raw_ref, schema)?;
+    guides::write_node(
+        &mut nc,
+        node,
+        raw_ref,
+        c.var_guid_to_token,
+        c.resolve_var_guid,
+        s.alloc,
+    )?;
     stroke_looks::write(&mut nc, node, raw_ref, schema)?;
     if node.strokes.is_empty() {
         for field in ["strokeAlign", "strokeJoin"] {

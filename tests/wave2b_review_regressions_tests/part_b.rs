@@ -241,6 +241,7 @@ fn f190_legacy_sidecar_baseline_digests_no_spurious_invalidation() {
             text_style: Some(TextStyle::default()),
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     let (n1, n2) = (NodeId::new("n1"), NodeId::new("n2"));

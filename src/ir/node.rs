@@ -307,6 +307,12 @@ pub struct LayerOverride {
     pub locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proportions: Option<crate::ir::ProportionsOverride>,
+    /// Whether the instance takes the layout guides of the layer away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clears_guides: bool,
+    /// All presets of the layer; an empty list takes them away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exports: Option<Vec<crate::ir::ExportPreset>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc_data: Option<EllipseArc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +341,8 @@ impl LayerOverride {
         if let Some(proportions) = &mut self.proportions {
             proportions.normalize();
         }
+        let exports = self.exports.iter_mut().flatten();
+        exports.for_each(crate::ir::ExportPreset::normalize);
         let mut floats = vec![&mut self.stroke_weight];
         if let Some(p) = &mut self.padding {
             floats.extend([&mut p.top, &mut p.right, &mut p.bottom, &mut p.left]);
@@ -367,6 +375,8 @@ impl LayerOverride {
         self.name.is_none()
             && self.locked.is_none()
             && unset(&self.proportions)
+            && !self.clears_guides
+            && self.exports.is_none()
             && self.arc_data.is_none()
             && self.stroke_weight.is_none()
             && unset(&self.padding)
@@ -396,7 +406,8 @@ impl LayerOverride {
         let link = self.link.as_ref().and_then(LinkOverride::link);
         let link = link.map_or(0, TextLink::heap_bytes);
         let name = self.name.as_deref().map_or(0, str::len);
-        std::mem::size_of::<Self>() + name + strings + list + link + visual
+        let exports = self.exports.as_deref().map_or(0, std::mem::size_of_val);
+        std::mem::size_of::<Self>() + name + exports + strings + list + link + visual
     }
 
     /// Every `f32` that is set, for finiteness checks.
@@ -437,6 +448,14 @@ impl LayerOverride {
         set_if_some(&mut node.locked, self.locked);
         if let Some(proportions) = self.proportions {
             proportions.apply_to(&mut node.proportions);
+        }
+        if self.clears_guides
+            && let Some(guides) = &mut node.guides
+        {
+            guides.layout.clear();
+        }
+        if let Some(exports) = &self.exports {
+            node.export_presets.clone_from(exports);
         }
         if let Some(arc) = self.arc_data {
             node.ellipse_arc = Some(arc);
@@ -653,6 +672,9 @@ pub struct NodeRecord {
     /// Boxed to keep the record small, as few nodes have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation: Option<Box<crate::ir::Documentation>>,
+    /// Boxed to keep the record small, as few nodes have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guides: Option<Box<crate::ir::Guides>>,
     pub grid_placement: Option<GridPlacement>,
     pub text: Option<TextData>,
     pub vector: Option<VectorData>,
@@ -722,6 +744,7 @@ impl Default for NodeRecord {
             max_height: None,
             proportions: crate::ir::Proportions::default(),
             documentation: None,
+            guides: None,
             grid_placement: None,
             text: None,
             vector: None,
@@ -816,6 +839,9 @@ impl NodeRecord {
         }
         self.layout_grow = normalize_f32(self.layout_grow);
         self.proportions.normalize();
+        if let Some(guides) = &mut self.guides {
+            guides.normalize();
+        }
         if let Some(v) = &mut self.min_width {
             *v = normalize_f32(*v);
         }

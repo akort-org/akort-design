@@ -354,6 +354,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     doc.nodes

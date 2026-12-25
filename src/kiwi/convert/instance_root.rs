@@ -10,8 +10,8 @@ use crate::scene::with_component_properties;
 
 use super::blob_table::rows_of;
 use super::layout::stack_fields;
-use super::proportions;
 use super::utf::{guid_from_kiwi, guid_to_kiwi};
+use super::{export_presets, guides, proportions};
 
 const SIZE_TOLERANCE: f32 = 1e-4;
 const RADIUS_FIELDS: &[&str] = &[
@@ -67,6 +67,23 @@ pub(super) fn write_root_row(
     if node.proportions.locked != component.proportions.locked {
         let locked = KiwiValue::Bool(node.proportions.locked);
         changed.insert(proportions::LOCK.to_owned(), locked);
+    }
+    // What the instance takes away is an empty list in the row, and in the row alone.
+    let layout = |node: &NodeRecord| {
+        let guides = node.guides.as_ref();
+        guides
+            .map(|guides| guides.layout.clone())
+            .unwrap_or_default()
+    };
+    let empty = |field: &str| (field.to_owned(), KiwiValue::Array(Vec::new()));
+    let own_guides = layout(node);
+    if own_guides != layout(component) {
+        let row = nc.get(guides::LAYOUT).cloned();
+        let row = row.map(|own| (guides::LAYOUT.to_owned(), own));
+        changed.extend(row.or_else(|| own_guides.is_empty().then(|| empty(guides::LAYOUT))));
+    }
+    if node.export_presets.is_empty() && !component.export_presets.is_empty() {
+        changed.extend([empty(export_presets::FIELD)]);
     }
     let Some(KiwiValue::Object(symbol_data)) = nc.get_mut("symbolData") else {
         return;

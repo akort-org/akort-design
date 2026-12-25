@@ -12,8 +12,6 @@ use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 pub(super) const FIELD: &str = "exportSettings";
 pub(super) const UNREADABLE: &str = "ExportPresetUnreadable";
 pub(super) const UNREADABLE_MESSAGE: &str = "an export preset has a value that this version does not know; the presets of the node are not in the text, but stay in the .fig file";
-pub(super) const OVERRIDE_IGNORED: &str = "ExportPresetOverrideIgnored";
-pub(super) const OVERRIDE_IGNORED_MESSAGE: &str = "the export presets that this instance gives to a layer inside it cannot be said in the language; they stay in the file only while the instance is unchanged";
 
 /// The presets of a node; none if one of them says something that the language cannot.
 pub(super) fn presets_from_kiwi(nc: &KiwiValue) -> Option<Vec<ExportPreset>> {
@@ -91,11 +89,22 @@ pub(super) fn write_presets(
         }
         return Ok(());
     }
-    let presets = node.export_presets.iter();
-    let rows = presets.map(|preset| preset_to_kiwi(preset, node, schema));
-    let rows = rows.collect::<DesignResult<_>>()?;
-    nc.insert(FIELD.to_owned(), KiwiValue::Array(rows));
+    let owner = format!("`{}` ({})", node.name, node.id);
+    let rows = presets_to_kiwi(&node.export_presets, &owner, schema)?;
+    nc.insert(FIELD.to_owned(), rows);
     Ok(())
+}
+
+/// `owner` names the layer in an error.
+pub(super) fn presets_to_kiwi(
+    presets: &[ExportPreset],
+    owner: &str,
+    schema: &KiwiSchema,
+) -> DesignResult<KiwiValue> {
+    let rows = presets
+        .iter()
+        .map(|preset| preset_to_kiwi(preset, owner, schema));
+    Ok(KiwiValue::Array(rows.collect::<DesignResult<_>>()?))
 }
 
 fn object<const N: usize>(fields: [(&str, KiwiValue); N]) -> KiwiValue {
@@ -104,7 +113,7 @@ fn object<const N: usize>(fields: [(&str, KiwiValue); N]) -> KiwiValue {
 
 fn preset_to_kiwi(
     preset: &ExportPreset,
-    node: &NodeRecord,
+    owner: &str,
     schema: &KiwiSchema,
 ) -> DesignResult<KiwiValue> {
     let format = KiwiValue::enum_named(preset.format.as_str());
@@ -126,8 +135,8 @@ fn preset_to_kiwi(
         if schema.field_of("ExportSettings", option.wire).is_none() {
             if preset.options.contains_key(option.wire) {
                 return Err(DesignError::Codec(format!(
-                    "node `{}` ({}): the .fig version of this file has no export setting `{}`",
-                    node.name, node.id, option.name
+                    "node {owner}: the .fig version of this file has no export setting `{}`",
+                    option.name
                 )));
             }
             continue;

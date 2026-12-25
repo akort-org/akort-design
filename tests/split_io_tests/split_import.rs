@@ -261,6 +261,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
 

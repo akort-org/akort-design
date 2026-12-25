@@ -11,7 +11,7 @@ use crate::lang::lexer::TokenKind;
 use super::Parser;
 use super::primitives::token_desc;
 
-const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, lock-ratio, aspect-ratio, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list, link, link-to, link-new-tab";
+const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, lock-ratio, aspect-ratio, layout-guides, export, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list, link, link-to, link-new-tab";
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
@@ -205,6 +205,13 @@ impl<'a> Parser<'a> {
         let mut layer = LayerOverride::default();
         while self.peek().kind != TokenKind::RBrace {
             let key_tok = self.peek().clone();
+            let is_export = matches!(&key_tok.kind, TokenKind::Ident(word) if word == "export");
+            if is_export && !self.is_attr_start() {
+                self.advance();
+                let preset = self.parse_export_preset()?;
+                layer.exports.get_or_insert_default().push(preset);
+                continue;
+            }
             if !self.is_attr_start() {
                 return Err(self.error_at(
                     &key_tok,
@@ -221,6 +228,18 @@ impl<'a> Parser<'a> {
             match key.as_str() {
                 "name" => layer.name = Some(self.expect_string("layer name")?.into()),
                 "locked" => layer.locked = Some(self.expect_bool("locked")?),
+                "layout-guides" | "export" => {
+                    let tok = self.peek().clone();
+                    if self.expect_ident("`none`")? != "none" {
+                        let message = format!("`{key}` can only be `none` in an override");
+                        return Err(self.error_at(&tok, message, None));
+                    }
+                    if key == "export" {
+                        layer.exports = Some(Vec::new());
+                    } else {
+                        layer.clears_guides = true;
+                    }
+                }
                 "lock-ratio" => {
                     layer.proportions.get_or_insert_default().locked =
                         Some(self.expect_bool("lock-ratio")?);

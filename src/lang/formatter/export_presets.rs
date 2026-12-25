@@ -6,6 +6,11 @@ use super::{escape_str, fmt_f32, push_indent};
 
 pub(super) fn format_export_preset(out: &mut String, preset: &ExportPreset, indent: usize) {
     push_indent(out, indent);
+    write_export_preset(out, preset);
+    out.push('\n');
+}
+
+pub(super) fn write_export_preset(out: &mut String, preset: &ExportPreset) {
     let _ = write!(out, "export {}", export_word(&preset.format));
     let _ = match preset.size.map(ExportSize::parts) {
         Some((_, size, value)) => write!(out, " {size}={}", fmt_f32(value)),
@@ -32,5 +37,4 @@ pub(super) fn format_export_preset(out: &mut String, preset: &ExportPreset, inde
             ExportValue::Unset => write!(out, "{EXPORT_UNSET}"),
         };
     }
-    out.push('\n');
 }

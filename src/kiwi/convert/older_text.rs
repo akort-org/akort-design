@@ -1,15 +1,16 @@
 //! What the text of an older import could not say yet, taken from the stored node instead of read as removed.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use crate::ir::{
     END_RADIUS, EffectKind, EffectValue, EffectWord, InstanceOverride, LayerOverride, LineList,
-    NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData, VariableDef,
+    NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData, VariableDef, WireGuid,
     canonical_list,
 };
 use crate::kiwi::schema_table::KiwiValue;
 
-use super::documentation;
+use super::{documentation, guides};
 
 /// `node` with what its text had no words for when it was written; `None` if that is nothing.
 ///
@@ -39,14 +40,20 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
             own.kind.clone_from(&stored.kind);
         }
     }
-    if level < 7 {
-        if let (Some(own), Some(stored)) = (&mut own.text, &stored.text) {
-            complete_text(own, stored);
-        }
+    if level < 7
+        && let (Some(own), Some(stored)) = (&mut own.text, &stored.text)
+    {
+        complete_text(own, stored);
     }
     if level < 8 {
         if own.proportions.is_default() {
             own.proportions = stored.proportions;
+        }
+        if own.guides.is_none() {
+            own.guides.clone_from(&stored.guides);
+        }
+        if let (Some(own), Some(stored)) = (&mut own.text, &stored.text) {
+            own.hanging_punctuation |= stored.hanging_punctuation;
         }
         if own.documentation.is_none() {
             own.documentation.clone_from(&stored.documentation);
@@ -76,20 +83,24 @@ pub(super) fn completed_variable<'v>(
     }
 }
 
-/// `own` with the description that its text had no words for.
+/// `own` with the description and the guides that its text had no words for.
 pub(super) fn completed_style<'s>(
     own: &'s SharedStyle,
     raw: Option<&KiwiValue>,
+    names: &BTreeMap<WireGuid, String>,
     level: u32,
 ) -> Cow<'s, SharedStyle> {
-    let stored = raw.filter(|_| level < 8 && own.documentation.is_none());
-    match stored.and_then(documentation::from_style) {
-        Some(documentation) => Cow::Owned(SharedStyle {
-            documentation: Some(documentation),
-            ..own.clone()
-        }),
-        None => Cow::Borrowed(own),
+    let Some(raw) = raw.filter(|_| level < 8) else {
+        return Cow::Borrowed(own);
+    };
+    let mut all = own.clone();
+    if own.documentation.is_none() {
+        all.documentation = documentation::from_style(raw);
     }
+    if own.guides.is_empty() {
+        all.guides = guides::layout_guides(raw, names).unwrap_or_default();
+    }
+    Cow::Owned(all)
 }
 
 /// Adds the list of each line and the links.
@@ -119,6 +130,8 @@ fn complete_text(own: &mut TextData, stored: &TextData) {
 fn older_layer(layer: &LayerOverride, level: u32) -> Option<LayerOverride> {
     let mut older = LayerOverride {
         proportions: None,
+        clears_guides: false,
+        exports: None,
         ..layer.clone()
     };
     if level < 7 {
@@ -154,6 +167,8 @@ fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverrid
         match known {
             Some(own) => {
                 own.proportions = own.proportions.or(layer.proportions);
+                own.clears_guides |= layer.clears_guides;
+                own.exports = own.exports.take().or_else(|| layer.exports.clone());
                 if level < 7 {
                     own.name = own.name.take().or_else(|| layer.name.clone());
                     own.locked = own.locked.or(layer.locked);

@@ -118,6 +118,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                 auto_resize: TextAutoResize::Height,
                 paragraph_spacing: 8.0,
                 paragraph_indent: 4.0,
+                hanging_punctuation: true,
                 list: vec![LineList::new(ListStyle::Unordered)],
                 max_lines: Some(3),
                 no_fill: false,

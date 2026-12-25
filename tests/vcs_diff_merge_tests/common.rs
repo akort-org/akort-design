@@ -133,6 +133,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
 

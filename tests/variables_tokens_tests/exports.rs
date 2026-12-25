@@ -43,6 +43,7 @@ fn shared_styles_and_get_variable_defs_subtree_and_mcp() {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     doc.styles.insert(
@@ -60,6 +61,7 @@ fn shared_styles_and_get_variable_defs_subtree_and_mcp() {
             }),
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     doc.styles.insert(
@@ -82,6 +84,7 @@ fn shared_styles_and_get_variable_defs_subtree_and_mcp() {
                 },
             }],
             documentation: None,
+            guides: Vec::new(),
         },
     );
 

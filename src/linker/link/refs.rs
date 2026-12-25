@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, TextStyle,
-    VariableCollection,
+    LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
+    TextStyle, VariableCollection,
 };
 use crate::linker::graph::ProjectGraph;
 
@@ -406,6 +406,9 @@ pub(super) fn rewrite_node_refs(
             rewrite_text_style_tokens(&mut run.style, module_path, graph, alias_tables)?;
         }
     }
+    if let Some(guides) = &mut node.guides {
+        rewrite_guide_tokens(&mut guides.layout, module_path, graph, alias_tables)?;
+    }
     let mut swapped_components = Vec::new();
     for ov in &mut node.instance_overrides {
         match &mut ov.value {
@@ -434,6 +437,21 @@ pub(super) fn rewrite_node_refs(
         *style_val = resolve_style_ref(style_val, module_path, graph, alias_tables)?;
     }
     Ok(swapped_components)
+}
+
+pub(super) fn rewrite_guide_tokens(
+    guides: &mut [LayoutGuide],
+    module_path: &str,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> DesignResult<()> {
+    let tokens = guides
+        .iter_mut()
+        .flat_map(|guide| guide.tokens.values_mut());
+    for token in tokens {
+        *token = resolve_token_ref(token, module_path, graph, alias_tables)?;
+    }
+    Ok(())
 }
 
 pub(super) fn rewrite_paint_tokens(

@@ -471,6 +471,7 @@ impl<'a> Parser<'a> {
                 text_style: None,
                 effects: Vec::new(),
                 documentation: None,
+                guides: Vec::new(),
             };
 
             match kind {
@@ -545,6 +546,15 @@ impl<'a> Parser<'a> {
                     self.parse_style_documentation(&mut style)?;
                     if self.peek().kind == TokenKind::LBrace {
                         self.advance();
+                        while self.peek().kind != TokenKind::RBrace {
+                            let tok = self.peek().clone();
+                            let word = self.expect_ident("`layout-guide`")?;
+                            if word != "layout-guide" {
+                                let message = format!("expected `layout-guide`, found `{word}`");
+                                return Err(self.error_at(&tok, message, None));
+                            }
+                            style.guides.push(self.parse_layout_guide()?);
+                        }
                         self.expect_token(TokenKind::RBrace, "`}`")?;
                     }
                 }

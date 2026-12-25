@@ -11,12 +11,12 @@ use crate::ir::{
 use crate::kiwi::convert::layout::{
     align_to_child_align_self_wire, sizing_from_wire, sizing_to_wire,
 };
-use crate::kiwi::convert::proportions;
 use crate::kiwi::convert::text::{
     FontFaces, font_name_to_kiwi, font_style_name, infer_font_weight_and_italic,
     letter_spacing_from_kiwi, letter_spacing_to_kiwi, line_height_from_kiwi, line_height_to_kiwi,
     links, lists, text_box,
 };
+use crate::kiwi::convert::{export_presets, guides, proportions};
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -76,6 +76,8 @@ pub(super) fn layer_from_row(
         name: label(row, "name").map(Into::into),
         locked: row.field("locked").and_then(K::as_bool),
         proportions: stated(proportions::from_row(row)),
+        clears_guides: false,
+        exports: None,
         arc_data: arc_from_row(row),
         stroke_weight: float(row, "strokeWeight"),
         padding: stated(padding_from_row(row)),
@@ -330,6 +332,13 @@ pub(in crate::kiwi::convert) fn layer_to_row_fields(
         .unwrap_or_default();
     let mut fields =
         row_fields(layer, &target).map_err(|why| layer_export_error(target_path, why))?;
+    if layer.clears_guides {
+        fields.insert(guides::LAYOUT.to_owned(), K::Array(Vec::new()));
+    }
+    if let Some(exports) = &layer.exports {
+        let presets = export_presets::presets_to_kiwi(exports, target_path, schema)?;
+        fields.insert(export_presets::FIELD.to_owned(), presets);
+    }
     if let Some(link) = &layer.link {
         fields.insert(links::FIELD.to_owned(), links::to_wire(link.link())?);
     }

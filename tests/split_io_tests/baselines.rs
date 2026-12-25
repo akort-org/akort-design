@@ -70,6 +70,7 @@ fn solid_paint_style(name: &str, color: Option<ColorRgba>) -> SharedStyle {
         text_style: None,
         effects: Vec::new(),
         documentation: None,
+        guides: Vec::new(),
     }
 }
 
@@ -933,6 +934,7 @@ fn fa253fa_legacy_baseline_projects_strokes_overrides_and_shared_styles() {
             },
         }],
         documentation: None,
+        guides: Vec::new(),
     };
     let mut doc = AkDesignDocument::default();
     doc.nodes.insert(nid.clone(), node);

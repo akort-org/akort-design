@@ -466,6 +466,11 @@ impl<'a> Parser<'a> {
                     .get_or_insert_with(TextData::default)
                     .paragraph_spacing = v;
             }
+            "hanging-punctuation" => {
+                let hangs = self.expect_bool("hanging-punctuation")?;
+                let text = node.text.get_or_insert_with(TextData::default);
+                text.hanging_punctuation = hangs;
+            }
             "paragraph-indent" => {
                 let v = self.expect_f32("paragraph-indent")?;
                 node.text

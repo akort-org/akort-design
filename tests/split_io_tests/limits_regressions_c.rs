@@ -123,6 +123,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     doc.styles.insert(
@@ -140,6 +141,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
 

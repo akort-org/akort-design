@@ -50,6 +50,8 @@ fn full_layer(v: f32) -> LayerOverride {
             locked: Some(true),
             ratio: None,
         }),
+        clears_guides: true,
+        exports: Some(Vec::new()),
         arc_data: Some(EllipseArc {
             start_angle: v,
             end_angle: v,

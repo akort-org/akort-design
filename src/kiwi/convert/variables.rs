@@ -27,7 +27,7 @@ use super::utf::{
 };
 use super::wire_images::WireImages;
 use super::wire_names::wire_name;
-use super::{documentation, older_text};
+use super::{documentation, guides, older_text};
 
 pub(super) fn variable_field_to_ir(vf: &str) -> String {
     match vf {
@@ -688,7 +688,7 @@ pub(super) fn emit_internal_canvas_resources(
         let sg = ctx.style_name_to_guid[style_name];
         let raw_entry = decode_raw_primary(schema, preserved, wire_reader, sg, budget, limits)?;
         let raw = raw_entry.as_ref().map(|(raw, _)| raw);
-        let style = &*older_text::completed_style(style, raw, text_level);
+        let style = &*older_text::completed_style(style, raw, ctx.var_guid_to_token, text_level);
         let style_matches = raw_entry.as_ref().is_some_and(|(raw_style, _)| {
             style_matches_raw_nc(
                 style,
@@ -723,6 +723,14 @@ pub(super) fn emit_internal_canvas_resources(
         s_nc.insert("styleType".to_owned(), KiwiValue::enum_named(style_type));
         s_nc.insert("internalOnly".to_owned(), KiwiValue::Bool(true));
         documentation::write_style(&mut s_nc, style.documentation.as_deref(), raw);
+        guides::write_layout(
+            &mut s_nc,
+            &style.guides,
+            raw,
+            ctx.var_guid_to_token,
+            ctx.resolve_var_guid,
+        )
+        .map_err(|why| DesignError::Validation(format!("style `{style_name}`: {why}")))?;
         if !style.paints.is_empty() {
             let kp: Vec<KiwiValue> = style
                 .paints

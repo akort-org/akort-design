@@ -1,6 +1,7 @@
 mod attrs;
 mod documentation;
 mod export_presets;
+mod guides;
 mod module;
 mod nodes;
 mod stroke_looks;

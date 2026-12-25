@@ -5,6 +5,9 @@ use crate::kiwi::schema_table::KiwiValue;
 
 use super::blob_table::rows_of;
 use super::component_props::parse_wire_guid_str;
+use super::guides;
+use super::instance_root::is_root_row;
+use super::utf::guid_from_kiwi;
 
 struct Kind {
     code: &'static str,
@@ -13,7 +16,7 @@ struct Kind {
 }
 
 /// Everything that a node or an instance override can state and the importer does not read.
-const KINDS: [Kind; 6] = [
+const KINDS: [Kind; 4] = [
     Kind {
         code: "PrototypeNotInText",
         message: "prototype interactions, devices or scrolling cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone",
@@ -42,21 +45,14 @@ const KINDS: [Kind; 6] = [
         ],
     },
     Kind {
-        code: "GuidesNotInText",
-        message: "layout guides or ruler guides cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone",
-        fields: &["layoutGrids", "guides"],
-    },
-    Kind {
-        code: "HangingPunctuationNotInText",
-        message: "hanging punctuation cannot be said in the language; it stays in the envelope and is lost in a file built from the text alone",
-        fields: &["hangingPunctuation"],
-    },
-    Kind {
         code: "OtherFieldsNotInText",
         message: "`lockMode`, `textTracking` or `exportBackgroundDisabled` have no words in the language; they stay in the envelope and are lost in a file built from the text alone",
         fields: &["lockMode", "textTracking", "exportBackgroundDisabled"],
     },
 ];
+
+const GUIDES: &str = "GuidesNotInText";
+const GUIDES_MESSAGE: &str = "the guides of a page, or those that an instance gives to a layer in it, cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone";
 
 /// Whether a node with this value differs from one without the field.
 fn says_something(value: &KiwiValue) -> bool {
@@ -78,6 +74,20 @@ pub(super) fn report(nc: &KiwiValue, guid: WireGuid, diagnostics: &mut ImportDia
         return;
     }
     let rows = rows_of(nc.field("symbolData"), "symbolOverrides");
+    // Frames have words for their guides, and an override for taking them away.
+    let is_page = nc.field("type").and_then(KiwiValue::as_str) == Some("CANVAS");
+    let has_guides = |nc: &KiwiValue| {
+        let mut lists = [guides::LAYOUT, guides::RULERS].into_iter();
+        lists.any(|field| !rows_of(Some(nc), field).is_empty())
+    };
+    let symbol = nc
+        .field("symbolData")
+        .and_then(|data| data.field("symbolID"));
+    let symbol = symbol.and_then(guid_from_kiwi);
+    let is_inner = |row: &&KiwiValue| symbol.is_none_or(|symbol| !is_root_row(row, symbol));
+    if is_page && has_guides(nc) || rows.iter().filter(is_inner).any(has_guides) {
+        diagnostics.record(GUIDES, GUIDES_MESSAGE, Some(&guid.to_string()));
+    }
     for kind in &KINDS {
         let on_node = kind.fields.iter().any(|name| {
             let value = nc.field(name);
@@ -165,9 +175,23 @@ mod tests {
 
     #[test]
     fn an_override_counts_even_if_it_empties_the_field() {
-        let row = object(vec![("layoutGrids", KiwiValue::Array(Vec::new()))]);
-        let data = object(vec![("symbolOverrides", KiwiValue::Array(vec![row]))]);
-        assert_eq!(found(vec![("symbolData", data)]), once("GuidesNotInText"));
+        let row = |field, value| {
+            let row = object(vec![(field, KiwiValue::Array(value))]);
+            let data = object(vec![("symbolOverrides", KiwiValue::Array(vec![row]))]);
+            found(vec![("symbolData", data)])
+        };
+        assert_eq!(row("annotations", Vec::new()), once("AnnotationNotInText"));
+        assert_eq!(row(guides::LAYOUT, Vec::new()), []);
+        let guide = vec![object(vec![("axis", word("X"))])];
+        assert_eq!(row(guides::LAYOUT, guide.clone()), once(GUIDES));
+        let frame = |ty| {
+            vec![
+                ("type", word(ty)),
+                (guides::RULERS, KiwiValue::Array(guide.clone())),
+            ]
+        };
+        assert_eq!(found(frame("CANVAS")), once(GUIDES));
+        assert_eq!(found(frame("FRAME")), []);
     }
 
     #[test]

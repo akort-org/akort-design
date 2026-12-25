@@ -233,6 +233,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
             }),
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
 

@@ -133,6 +133,7 @@ fn text_layout_inputs_differ(
         || cur.align_vertical != orig.align_vertical
         || cur.auto_resize != orig.auto_resize
         || (cur.paragraph_spacing - orig.paragraph_spacing).abs() > 1e-3
+        || cur.hanging_punctuation != orig.hanging_punctuation
         || (cur.paragraph_indent - orig.paragraph_indent).abs() > 1e-3
         || cur.list != orig.list
         || cur.max_lines != orig.max_lines

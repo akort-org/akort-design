@@ -191,6 +191,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     doc.styles.insert(
@@ -213,6 +214,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
                 },
             }],
             documentation: None,
+            guides: Vec::new(),
         },
     );
     doc.styles.insert(
@@ -235,6 +237,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
             }),
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
 

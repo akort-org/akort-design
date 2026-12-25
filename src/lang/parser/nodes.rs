@@ -327,6 +327,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_dynamic_stroke(node)?;
             }
+            "layout-guide" | "ruler" => self.parse_guide_line(&mut node.guides)?,
             "export" => {
                 self.advance();
                 node.export_presets.push(self.parse_export_preset()?);

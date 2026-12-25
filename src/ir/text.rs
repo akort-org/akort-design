@@ -336,6 +336,8 @@ pub struct TextData {
     pub auto_resize: TextAutoResize,
     pub paragraph_spacing: f32,
     pub paragraph_indent: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hanging_punctuation: bool,
     /// The list of each line; the last entry holds for the lines behind it, and a plain text has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub list: Vec<LineList>,

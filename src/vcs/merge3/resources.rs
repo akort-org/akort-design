@@ -464,6 +464,8 @@ pub(super) fn merge_styles(
                             &o.documentation,
                             &t.documentation,
                         ),
+                        guides: state
+                            .merge_field(&target, "guides", &b.guides, &o.guides, &t.guides),
                     },
                 );
             }

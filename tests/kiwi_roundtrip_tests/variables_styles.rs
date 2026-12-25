@@ -173,6 +173,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     doc.styles.insert(
@@ -195,6 +196,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
                 },
             }],
             documentation: None,
+            guides: Vec::new(),
         },
     );
 }

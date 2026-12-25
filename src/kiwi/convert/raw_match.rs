@@ -16,6 +16,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use super::blob_table::{BlobBytesLookup, push_budgeted_string_pair};
 use super::documentation::{from_style, usage_from_kiwi};
 use super::geometry::{corner_radii_from_kiwi, decode_commands_blob_with_budget};
+use super::guides::layout_guides;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::text::{text_data_from_nc, text_style_from_nc};
 use super::utf::{
@@ -813,6 +814,7 @@ pub(super) fn style_matches_raw_nc(
         text_style,
         effects,
         documentation: from_style(raw_nc),
+        guides: layout_guides(raw_nc, var_guid_to_token).unwrap_or_default(),
     };
     for p in &mut projected.paints {
         normalize_paint_for_raw_match(

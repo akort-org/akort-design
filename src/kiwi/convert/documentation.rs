@@ -203,7 +203,7 @@ pub(super) fn write_usage(nc: &mut Fields, own: Option<&VariableUsage>, raw: Opt
     let states = |field: &str| raw.is_some_and(|raw| raw.field(field).is_some());
     let scopes = own.and_then(|own| own.scopes.clone());
     if let Some(scopes) = scopes.or_else(|| states(SCOPES).then(everywhere)) {
-        let names = scopes.iter().map(|name| KiwiValue::enum_named(name));
+        let names = scopes.iter().map(KiwiValue::enum_named);
         nc.insert(SCOPES.to_owned(), KiwiValue::Array(names.collect()));
     }
     let code = own.map(|own| &own.code).filter(|code| !code.is_empty());

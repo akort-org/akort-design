@@ -16,6 +16,8 @@ use crate::ir::{
 };
 
 use super::documentation::format_documentation;
+use super::export_presets::write_export_preset;
+use super::guides::{format_layout_guide, format_ruler};
 use super::module::{
     format_auto_layout_attrs, format_matrix, format_size_attrs, format_transform_attrs,
 };
@@ -176,6 +178,14 @@ pub(super) fn format_node_body_directives(
     }
     for effect in &node.effects {
         format_effect_directive(out, effect, child_indent);
+    }
+    if let Some(guides) = &node.guides {
+        for guide in &guides.layout {
+            format_layout_guide(out, guide, child_indent);
+        }
+        for &ruler in &guides.rulers {
+            format_ruler(out, ruler, child_indent);
+        }
     }
     for preset in &node.export_presets {
         super::export_presets::format_export_preset(out, preset, child_indent);
@@ -694,6 +704,9 @@ fn format_layer_override(out: &mut String, layer: &LayerOverride) {
     if let Some(locked) = layer.locked {
         let _ = write!(out, " locked={locked}");
     }
+    if layer.clears_guides {
+        out.push_str(" layout-guides=none");
+    }
     if let Some(own) = layer.proportions {
         if let Some(locked) = own.locked {
             let _ = write!(out, " lock-ratio={locked}");
@@ -741,6 +754,14 @@ fn format_layer_override(out: &mut String, layer: &LayerOverride) {
         None => {}
         Some(LinkOverride::None) => out.push_str(" link=none"),
         Some(LinkOverride::To(link)) => format_link(out, link),
+    }
+    // A preset takes all attributes behind it, so the presets come last.
+    if layer.exports.as_ref().is_some_and(Vec::is_empty) {
+        out.push_str(" export=none");
+    }
+    for preset in layer.exports.iter().flatten() {
+        out.push(' ');
+        write_export_preset(out, preset);
     }
     if out.len() > attrs_start {
         out.push(' ');

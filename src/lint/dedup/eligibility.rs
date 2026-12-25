@@ -63,6 +63,7 @@ fn check_text_override(
                 || t.align_vertical != c.align_vertical
                 || t.auto_resize != c.auto_resize
                 || (t.paragraph_spacing - c.paragraph_spacing).abs() > 1e-4
+                || t.hanging_punctuation != c.hanging_punctuation
                 || (t.paragraph_indent - c.paragraph_indent).abs() > 1e-4
                 || t.list != c.list
                 || t.max_lines != c.max_lines
@@ -183,6 +184,7 @@ fn check_arena_pair(
         || t.min_width != c.min_width
         || t.proportions != c.proportions
         || t.documentation != c.documentation
+        || t.guides != c.guides
         || t.max_width != c.max_width
         || t.min_height != c.min_height
         || t.max_height != c.max_height

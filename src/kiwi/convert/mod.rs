@@ -9,6 +9,7 @@ mod documentation;
 mod effects;
 mod export_presets;
 mod geometry;
+mod guides;
 mod import_media;
 mod import_pass;
 mod import_resources;
@@ -123,6 +124,8 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "borderStrokeWeightsIndependent",
     "effects",
     "exportSettings",
+    guides::LAYOUT,
+    guides::RULERS,
     "variableWidthPoints",
     "dynamicStrokeSettings",
     "mask",
@@ -195,6 +198,7 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "letterSpacing",
     "paragraphSpacing",
     "paragraphIndent",
+    "hangingPunctuation",
     "maxLines",
     "fontVariantCommonLigatures",
     "fontVariantContextualLigatures",
@@ -256,6 +260,7 @@ const TEXT_STYLE_FIELDS: &[&str] = &[
     "textDecorationSkipInk",
     "hyperlink",
     "leadingTrim",
+    "hangingPunctuation",
     "fontVariantCommonLigatures",
     "fontVariantContextualLigatures",
     "fontVariantDiscretionaryLigatures",

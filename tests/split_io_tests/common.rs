@@ -124,6 +124,7 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
 

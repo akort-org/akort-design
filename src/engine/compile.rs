@@ -854,6 +854,15 @@ impl DesignEngine {
         }));
         diagnostics.extend(missing_envelope(&doc));
         diagnostics.extend(assumed_ratios(&doc));
+        let texts = doc.nodes.values().filter(|node| {
+            let text = node.text.as_ref();
+            text.is_some_and(|text| text.hanging_punctuation)
+        });
+        diagnostics.extend(texts.map(|node| CapabilityDiagnostic {
+            code: "HangingPunctuationNotLaidOut".to_owned(),
+            node_id: Some(node.id.as_str().to_owned()),
+            message: "hanging punctuation is kept, but a text that is laid out again keeps its marks inside the box".to_owned(),
+        }));
         let mut prepared = None;
         if let Some(resolved) = resolved_ref {
             let ctx = BakeContext {

@@ -94,6 +94,7 @@ pub(super) fn node_semantically_equal(
         && a.min_width == b.min_width
         && a.proportions == b.proportions
         && a.documentation == b.documentation
+        && a.guides == b.guides
         && a.max_width == b.max_width
         && a.min_height == b.min_height
         && a.max_height == b.max_height
@@ -796,6 +797,7 @@ pub(super) fn merge_three_nodes(
             &o.proportions,
             &t.proportions,
         ),
+        guides: state.merge_field(key, "guides", &b.guides, &o.guides, &t.guides),
         documentation: state.merge_field(
             key,
             "documentation",

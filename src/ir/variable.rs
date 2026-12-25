@@ -105,6 +105,9 @@ pub struct SharedStyle {
     pub effects: Vec<Effect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation: Option<Box<crate::ir::Documentation>>,
+    /// Of a grid style.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<crate::ir::LayoutGuide>,
 }
 
 impl SharedStyle {

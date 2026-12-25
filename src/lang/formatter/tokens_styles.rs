@@ -11,6 +11,7 @@ use crate::ir::{
 
 use super::attrs::{format_effect_directive, format_fill_directive, inline_solid_paint};
 use super::documentation::{format_documentation, format_usage};
+use super::guides::format_layout_guide;
 use super::{
     escape_str, fmt_f32, fmt_list, fmt_text_align, fmt_text_align_vertical, fmt_text_auto_resize,
     fmt_text_case, fmt_text_decoration, format_color, is_valid_ref_name, push_indent,
@@ -293,7 +294,16 @@ pub(super) fn format_styles(
             SharedStyleKind::Grid => {
                 let _ = write!(out, "grid \"{}\"", escape_str(&style.name));
                 format_documentation(out, style.documentation.as_deref());
-                out.push('\n');
+                if style.guides.is_empty() {
+                    out.push('\n');
+                } else {
+                    out.push_str(" {\n");
+                    for guide in &style.guides {
+                        format_layout_guide(out, guide, indent + 2);
+                    }
+                    push_indent(out, indent + 1);
+                    out.push_str("}\n");
+                }
             }
         }
     }
@@ -383,6 +393,9 @@ pub(super) fn format_text_attrs<'a>(
             " paragraph-spacing={}",
             fmt_f32(text.paragraph_spacing)
         );
+    }
+    if text.hanging_punctuation {
+        out.push_str(" hanging-punctuation=true");
     }
     if normalize_f32(text.paragraph_indent) != 0.0 {
         let _ = write!(out, " paragraph-indent={}", fmt_f32(text.paragraph_indent));

@@ -41,7 +41,7 @@ use super::vertex_styles::{self, VertexData};
 use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
     AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY, documentation, export_presets,
-    pattern_sources, proportions, stroke_looks,
+    guides, pattern_sources, proportions, stroke_looks,
 };
 
 /// Rounds the corners of paths that were read from the network, as the stored fill outline is rounded.
@@ -971,6 +971,7 @@ pub(super) fn project_node_record_from_nc(
         max_height: layout.max_height,
         proportions: proportions::from_node(nc),
         documentation: documentation::from_node(nc, ctx.purpose),
+        guides: guides::from_node(nc, ctx),
         grid_placement: layout.grid_placement,
         text,
         vector,

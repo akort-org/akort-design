@@ -13,7 +13,6 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{GuidAllocator, push_budgeted_vec};
 pub(super) use super::component_props_merge::export_component_props_and_overrides;
-use super::export_presets;
 use super::import_pass::ImportPurpose;
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_from_kiwi;
@@ -23,11 +22,13 @@ use super::text::stated_text_runs;
 use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
 mod layer;
+mod presets_and_guides;
 mod prop_refs;
 mod visual;
 
 use layer::{LayerTarget, collect_layer_targets, layer_from_row, with_list};
 pub(super) use layer::{layer_export_error, layer_to_row_fields, text_to_row};
+use presets_and_guides::with_exports_and_guides;
 use prop_refs::TEXT_FIELD;
 pub(super) use prop_refs::{import_component_prop_refs, swap_prop_ref, text_prop_ref};
 use visual::{merge_visual, visual_from_row};
@@ -470,12 +471,6 @@ pub(super) fn import_native_instance_overrides(
             }
             continue;
         }
-        if ctx.purpose == ImportPurpose::Editable
-            && arr(ov, export_presets::FIELD).is_some_and(|rows| !rows.is_empty())
-        {
-            let message = export_presets::OVERRIDE_IGNORED_MESSAGE;
-            sink.note(export_presets::OVERRIDE_IGNORED, message);
-        }
         let (look, says_more) = stroke_looks::from_kiwi(ov);
         if ctx.purpose == ImportPurpose::Editable && (look.is_some() || says_more) {
             sink.note(stroke_looks::UNREADABLE, stroke_looks::UNREADABLE_MESSAGE);
@@ -502,10 +497,11 @@ pub(super) fn import_native_instance_overrides(
         let op = ov.field("opacity").and_then(K::as_f32);
         let list = td.map(list_from_wire);
         let list = list.filter(|list| !list.is_empty() || paths.has_list(target));
-        let layer = merge_visual(
-            with_list(layer_from_row(ov, own, parent), list),
-            visual_from_row(ov, target, ctx),
-        );
+        let mut layer = with_list(layer_from_row(ov, own, parent), list);
+        if ctx.purpose == ImportPurpose::Editable {
+            layer = with_exports_and_guides(layer, ov, &|code, message| sink.note(code, message));
+        }
+        let layer = merge_visual(layer, visual_from_row(ov, target, ctx));
         let vals = [
             t,
             runs,
@@ -747,6 +743,7 @@ mod tests;
 
 #[cfg(test)]
 mod assigned_value_tests {
+    use crate::kiwi::convert::export_presets;
     use std::cell::Cell;
 
     use super::*;
@@ -867,9 +864,9 @@ mod assigned_value_tests {
     }
 
     #[test]
-    fn presets_for_a_layer_inside_an_instance_are_reported() {
+    fn presets_for_a_layer_inside_an_instance_that_say_more_are_reported() {
         let path = obj(vec![("guids", K::Array(vec![guid(50)]))]);
-        let presets = K::Array(vec![obj(vec![("imageType", K::enum_named("PNG"))])]);
+        let presets = K::Array(vec![obj(vec![("imageType", K::enum_named("LATER"))])]);
         let row = obj(vec![("guidPath", path), (export_presets::FIELD, presets)]);
         let symbol = vec![
             ("symbolID", guid(2)),
@@ -878,7 +875,7 @@ mod assigned_value_tests {
         let nc = obj(vec![("guid", guid(1)), ("symbolData", obj(symbol))]);
         let (_, found) = import(&nc, ImportPurpose::Editable);
         let codes: Vec<_> = found.entries().keys().cloned().collect();
-        assert_eq!(codes, [export_presets::OVERRIDE_IGNORED]);
+        assert_eq!(codes, [export_presets::UNREADABLE]);
         assert!(import(&nc, ImportPurpose::RenderOnly).1.is_empty());
     }
 }

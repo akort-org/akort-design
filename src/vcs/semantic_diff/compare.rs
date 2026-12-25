@@ -349,6 +349,7 @@ fn diff_node_pair(
     );
     push_prop_change(changes, key, "min_width", &b.min_width, &h.min_width);
     push_prop_change(changes, key, "proportions", &b.proportions, &h.proportions);
+    push_prop_change(changes, key, "guides", &b.guides, &h.guides);
     push_prop_change(
         changes,
         key,
@@ -661,6 +662,18 @@ pub(super) fn diff_tokens_and_styles(
                             property: Some("text_style".to_owned()),
                             before: Some(DiffValue::from_serializable(&bs.text_style)),
                             after: Some(DiffValue::from_serializable(&hs.text_style)),
+                        },
+                    );
+                }
+                if bs.guides != hs.guides {
+                    push_change(
+                        changes,
+                        DiffChange {
+                            kind: DiffKind::TokenChanged,
+                            node_id: target.clone(),
+                            property: Some("guides".to_owned()),
+                            before: Some(DiffValue::from_serializable(&bs.guides)),
+                            after: Some(DiffValue::from_serializable(&hs.guides)),
                         },
                     );
                 }

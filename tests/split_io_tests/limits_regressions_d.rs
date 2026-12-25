@@ -328,6 +328,7 @@ fn f37_extract_preserves_legal_custom_token_alias_and_round_trips_strict() {
             text_style: None,
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     let brand_mod = ParsedModule {

@@ -398,6 +398,7 @@ fn f211_legacy_text_style_digest_matches_on_disk_reload() {
             text_style: Some(ts),
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     let formatted = format!(

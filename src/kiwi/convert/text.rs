@@ -23,6 +23,8 @@ use super::utf::{
 };
 use super::variables::make_variable_alias_data;
 
+const HANGING: &str = "hangingPunctuation";
+
 mod decoration;
 mod features;
 mod font_axes;
@@ -317,6 +319,7 @@ pub(super) fn text_data_from_nc_with_styles(
             .and_then(KiwiValue::as_f32)
             .filter(|v| v.is_finite())
             .unwrap_or(0.0),
+        hanging_punctuation: nc.field(HANGING).and_then(KiwiValue::as_bool) == Some(true),
         paragraph_indent: nc
             .field("paragraphIndent")
             .and_then(KiwiValue::as_f32)
@@ -707,6 +710,11 @@ pub(super) fn export_node_text_and_derived(
             "paragraphSpacing".to_owned(),
             KiwiValue::Float(text.paragraph_spacing),
         );
+    }
+    let states_hanging = raw_nc.is_some_and(|raw| raw.field(HANGING).is_some());
+    if text.hanging_punctuation || states_hanging {
+        let hangs = KiwiValue::Bool(text.hanging_punctuation);
+        nc.insert(HANGING.to_owned(), hangs);
     }
     if text.paragraph_indent != 0.0 {
         nc.insert(

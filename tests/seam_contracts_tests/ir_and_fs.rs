@@ -468,6 +468,7 @@ fn sha256_canonical_json_golden_matches_serde_json_to_value() {
         text_style: Some(text_data.default_style.clone()),
         effects: Vec::new(),
         documentation: None,
+        guides: Vec::new(),
     };
     let mut node = NodeRecord {
         id: NodeId::new("screen.card"),

@@ -192,6 +192,7 @@ fn merge_tokens_styles_and_code_connect_disjoint_and_conflicting() {
             text_style: Some(TextStyle::default()),
             effects: Vec::new(),
             documentation: None,
+            guides: Vec::new(),
         },
     );
     ours.code_connect

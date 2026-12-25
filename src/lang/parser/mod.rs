@@ -1,6 +1,7 @@
 mod documentation;
 mod effect_words;
 mod export_presets;
+mod guides;
 mod layout_text;
 mod links;
 mod nodes;

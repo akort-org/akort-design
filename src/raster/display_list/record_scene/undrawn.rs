@@ -5,10 +5,8 @@ use crate::ir::{BlendMode, Effect, EffectKind, NodeKind, NodeRecord, StrokeLook}
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
-use super::super::record_strokes::is_rect_like_kind;
 use super::closed_form::visible_strokes;
 use super::has_visible_fill;
-use crate::raster::corner_radii::{radii_arr, stays_smooth};
 use crate::raster::geometry::is_whole_ellipse;
 
 /// The name of an effect in messages; `None` for those reported on their own.
@@ -96,23 +94,8 @@ fn differing_effects(node: &NodeRecord) -> impl Iterator<Item = (&'static str, S
     })
 }
 
-/// Figma lets neighbours of other radii share a side otherwise when they are smooth.
-fn has_uneven_smooth_corners(node: &NodeRecord, size: [f32; 2]) -> bool {
-    let [first, others @ ..] = radii_arr(node.corner_radii);
-    others.iter().any(|radius| *radius != first)
-        && stays_smooth(size, node.corner_radii, node.corner_smoothing)
-}
-
-pub(super) fn report_undrawn(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    size: [f32; 2],
-) -> DesignResult<()> {
+pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<()> {
     let id = node.id.as_str();
-    if is_rect_like_kind(node.kind) && has_uneven_smooth_corners(node, size) {
-        let message = "smooth corners of different radii only come close to Figma's".to_owned();
-        ctx.emit_diag("CornerSmoothingApproximated", id, message)?;
-    }
     for message in undrawn_stroke_look(node) {
         ctx.emit_diag("StrokeLookNotDrawn", id, message)?;
     }
@@ -144,8 +127,8 @@ pub(super) fn report_undrawn(
 mod tests {
     use super::super::super::record_boolean::test_support::{node, record_root, solid};
     use crate::ir::{
-        BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, EllipseArc, NodeId, NodeKind,
-        NodeRecord, ResolvedView, Stroke, TextData,
+        BlendMode, ColorRgba, Effect, EffectKind, EllipseArc, NodeId, NodeKind, NodeRecord,
+        ResolvedView, Stroke, TextData,
     };
 
     const BOX: [f32; 4] = [0.0, 0.0, 40.0, 30.0];
@@ -268,19 +251,6 @@ mod tests {
             inner_radius: 0.5,
         });
         assert_eq!(codes(arc), ["ShadowSpreadApproximated"]);
-    }
-
-    #[test]
-    fn uneven_smooth_corners_are_reported() {
-        let mut root = node("root", NodeKind::Rectangle, BOX, &[]);
-        root.fills = vec![solid(0.5)];
-        root.corner_smoothing = 0.6;
-        root.corner_radii = CornerRadii::uniform(6.0);
-        assert!(codes(root.clone()).is_empty());
-        root.corner_radii.top_left = 2.0;
-        assert_eq!(codes(root.clone()), ["CornerSmoothingApproximated"]);
-        root.corner_smoothing = 0.0;
-        assert!(codes(root).is_empty());
     }
 
     #[test]

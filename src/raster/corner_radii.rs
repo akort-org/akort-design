@@ -44,22 +44,39 @@ pub(crate) fn corner_fit_factors(w: f32, h: f32, rx: [f32; 4], ry: [f32; 4]) -> 
     ]
 }
 
-/// Limits `smoothing` at each corner, which starts within half the short side and short of its neighbour's arc.
+/// Limits `smoothing` at each corner to its part of both sides, as Figma publishes it.
+///
+/// The larger radius chooses first: it gets what its neighbour left of a side, or else a part of the side in proportion to the two radii.
 pub(crate) fn fit_smoothing(
     [w, h]: [f32; 2],
     rx: [f32; 4],
     ry: [f32; 4],
     smoothing: [f32; 4],
 ) -> [f32; 4] {
-    let half = w.min(h) * 0.5;
-    let room = |radius: f32, side: f32, neighbour: f32| half.min(side - neighbour) / radius - 1.0;
+    let is_round = |i: usize| rx[i] > MIN_RADIUS && ry[i] > MIN_RADIUS;
+    let mut order = [0, 1, 2, 3];
+    order.sort_by(|a, b| rx[*b].total_cmp(&rx[*a]));
+    // Parts of the sides in radii of the corner.
+    let mut parts = [None::<f32>; 4];
+    for i in order.into_iter().filter(|i| is_round(*i)) {
+        let part = |side: f32, radii: [f32; 4], neighbour: usize| {
+            let left = match parts[neighbour] {
+                Some(taken) => side - taken * radii[neighbour],
+                None if is_round(neighbour) => side * radii[i] / (radii[i] + radii[neighbour]),
+                None => side,
+            };
+            left / radii[i]
+        };
+        parts[i] = Some(part(w, rx, i ^ 1).min(part(h, ry, 3 - i)));
+    }
     [0, 1, 2, 3].map(|i| {
-        if rx[i] <= MIN_RADIUS || ry[i] <= MIN_RADIUS || !smoothing[i].is_finite() {
-            return 0.0;
-        }
-        let room = room(rx[i], w, rx[i ^ 1]).min(room(ry[i], h, ry[3 - i]));
+        let room = parts[i].map_or(0.0, |part| part - 1.0);
         let fitted = smoothing[i].min(1.0).min(room);
-        if fitted > MIN_SMOOTHING { fitted } else { 0.0 }
+        if smoothing[i].is_finite() && fitted > MIN_SMOOTHING {
+            fitted
+        } else {
+            0.0
+        }
     })
 }
 

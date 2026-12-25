@@ -16,7 +16,7 @@ struct Stored {
     corners: &'static [&'static [Point]],
 }
 
-const STORED: [Stored; 6] = [
+const STORED: [Stored; 7] = [
     Stored {
         node: "52069:23913",
         size: [80.0, 426.0],
@@ -87,6 +87,25 @@ const STORED: [Stored; 6] = [
                 [81.0, 2.34315],
                 [81.0, 4.22876],
                 [81.0, 8.0],
+            ],
+        ],
+    },
+    // As before, with twice the radius on the right.
+    Stored {
+        node: "57994:16793",
+        size: [81.0, 32.0],
+        radii: [16.0, 8.0, 8.0, 16.0],
+        smoothing: 1.0,
+        corners: &[
+            &[[0.0, 16.0], [0.0, 7.16344], [7.16344, 0.0], [16.0, 0.0]],
+            &[
+                [65.0, 0.0],
+                [72.54247, 0.0],
+                [76.31371, 0.0],
+                [78.65685, 2.34315],
+                [81.0, 4.68629],
+                [81.0, 8.45753],
+                [81.0, 16.0],
             ],
         ],
     },
@@ -181,7 +200,7 @@ fn an_outline_has_the_control_points_that_figma_stores() {
 }
 
 #[test]
-fn smoothing_keeps_to_its_own_half_of_the_short_side() {
+fn smoothing_keeps_to_the_part_that_a_corner_has_of_its_sides() {
     for (size, radii, smoothing, want) in [
         ([100.0, 60.0], [10.0; 4], 0.5, [0.5; 4]),
         ([100.0, 60.0], [20.0; 4], 0.8, [0.5; 4]),
@@ -190,20 +209,20 @@ fn smoothing_keeps_to_its_own_half_of_the_short_side() {
             [100.0, 60.0],
             [10.0, 0.0, 24.0, 30.0],
             3.0,
-            [1.0, 0.0, 0.25, 0.0],
+            [0.5, 0.0, 1.0, 0.5],
         ),
-        // An arc longer than half the side leaves its neighbours less.
+        // The sides are shared in proportion to the radii, and the larger one chooses first.
         (
             [40.0, 100.0],
             [30.0, 5.0, 8.0, 0.0],
             1.0,
-            [0.0, 1.0, 1.0, 0.0],
+            [1.0 / 7.0, 1.0 / 7.0, 1.0, 0.0],
         ),
         (
             [40.0, 100.0],
             [30.0, 8.0, 8.0, 0.0],
             1.0,
-            [0.0, 0.25, 1.0, 0.0],
+            [1.0 / 19.0, 1.0 / 19.0, 1.0, 0.0],
         ),
         ([100.0, 60.0], [10.0; 4], -1.0, [0.0; 4]),
         ([100.0, 60.0], [10.0; 4], f32::NAN, [0.0; 4]),

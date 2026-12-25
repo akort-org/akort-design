@@ -95,7 +95,7 @@ impl Redrawn {
             let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
             boxes.map(|area| toucher(list, area))
         });
-        // Read from the glasses of carbon 57561:3504, which leave nothing beyond the cut, and of the dialogs of sds. Their sides are all ties, which the card decides along the side: mostly for black, but not above those of 522:11573 and 522:11608.
+        // Read from the glasses of carbon 57561:3504, which leave nothing beyond the cut, and of the dialogs of sds. Their sides are all ties, and black is more frequent there. Open: Figma changes between black and clear along some of them, and above the glasses of 522:11573 and 522:11608 it is clear.
         let cut = spec.is_in_round_clip.then(|| {
             let [x, y] = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
             let bounds = [seen[0] - x, seen[1] - y, seen[2] + x, seen[3] + y];

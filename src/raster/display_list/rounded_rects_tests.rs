@@ -636,7 +636,7 @@ fn a_picture_fills_round_corners_as_cubics_but_not_those_of_a_frame() {
         let list = record(vec![solid]);
         let fills = fills_and_clips(&list);
         let found: Vec<_> = (fills.iter().take(2))
-            .map(|fill| list.rounded_rect(*fill).is_some())
+            .map(|fill| !list.rounded_rect(*fill).unwrap().has_cubic_corners)
             .collect();
         assert_eq!(found, [true, is_round], "{kind:?}");
     }

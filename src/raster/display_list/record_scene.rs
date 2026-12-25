@@ -948,7 +948,7 @@ pub(super) fn record_path_fill(
     }
     let mut targets = targets.to_vec();
     for (path, _) in &mut targets {
-        *path = ctx.builder.cubic_path(*path)?;
+        *path = ctx.builder.with_cubic_corners(*path)?;
     }
     push_fills(ctx, &resolved, &targets, transform, node_size)
 }

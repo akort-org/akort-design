@@ -320,7 +320,7 @@ impl DisplayListBuilder {
         open.contains(&true)
     }
 
-    /// The outline `path` with cubic corners even where it has circles: for the clip of a stored stroke outline, and for a shape filled with an image.
+    /// The outline `path` with cubic corners even where it has circles, for the clip of a stored stroke outline.
     pub(super) fn cubic_path(&mut self, path: PathId) -> DesignResult<PathId> {
         if find(&self.rounded_rects, path).is_none() {
             return Ok(path);
@@ -329,6 +329,22 @@ impl DisplayListBuilder {
             DesignError::Internal(format!("the rounded rect of path {} has no path", path.0))
         })?;
         self.push_path(outline)
+    }
+
+    /// The same rounded rect, to be drawn with cubic corners; effects still know it as one.
+    pub(super) fn with_cubic_corners(&mut self, path: PathId) -> DesignResult<PathId> {
+        let entry = find(&self.rounded_rects, path).filter(|entry| !entry.has_cubic_corners);
+        let (Some(entry), Some(outline)) = (entry, self.path(path).cloned()) else {
+            return Ok(path);
+        };
+        let has_cubic_corners = true;
+        self.push_rounded_path(
+            outline,
+            Some(RoundedOutline {
+                has_cubic_corners,
+                ..entry
+            }),
+        )
     }
 
     /// Whether the entries are in order and each belongs to its path.

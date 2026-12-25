@@ -20,7 +20,7 @@ pub(crate) use filters::{Empty, composite_layer, composite_pixels};
 pub(crate) use filters::{FilterKey, filter_texels};
 pub use filters::{composite_custom_blend, dilate_or_erode_alpha};
 pub(crate) use gradients::close_angular_stops;
-pub(crate) use gradients::{GradientSource, PaintImage, paint_fill};
+pub(crate) use gradients::{PaintImage, paint_fill};
 #[cfg(feature = "gpu")]
 pub(crate) use gradients::{has_no_gradient_space, unplaced_gradient_diagnostic};
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};

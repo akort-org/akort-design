@@ -3,7 +3,7 @@
 use tiny_skia::{Mask, Pixmap, PremultipliedColorU8, Transform};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::BlendMode;
+use crate::ir::{BlendMode, FigmaRounding};
 use crate::raster::coverage::Passes;
 use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_shadow};
 use crate::raster::exact::noise::NoiseTile;
@@ -177,7 +177,14 @@ impl CpuTinySkiaBackend<'_> {
         );
         let own_mask = own_mask.as_ref().map(|(mask, region, _)| (mask, *region));
         let samples = (&tables, noise, self.passes);
-        blend_tent(target, clip, own_mask, samples, region, spec);
+        blend_tent(
+            target,
+            clip,
+            own_mask,
+            samples,
+            region,
+            (spec, self.rounding),
+        );
         Ok(())
     }
 }
@@ -217,7 +224,7 @@ fn blend_tent(
     own: Option<(&Mask, PixelRegion)>,
     (tables, noise, passes): (&TentTables, &NoiseTile, Passes),
     region: PixelRegion,
-    spec: ShadowSpec,
+    (spec, rounding): (ShadowSpec, FigmaRounding),
 ) {
     let clip = matching_clip(clip, target).map(Mask::data);
     let [r, g, b, a] = [spec.color.r, spec.color.g, spec.color.b, spec.color.a]
@@ -281,6 +288,7 @@ fn blend_tent(
                     spec.blend_mode,
                     sample.map(|channel| store(channel * cover)),
                     below,
+                    rounding,
                 )
             });
         }

@@ -98,7 +98,7 @@ impl CpuTinySkiaBackend<'_> {
                         dithered(color, offset)
                     };
                     let source = shown.map(|channel| store(channel * cover));
-                    blend(spec.blend_mode, source, below)
+                    blend(spec.blend_mode, source, below, self.rounding)
                 });
             }
         }

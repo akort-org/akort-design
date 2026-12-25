@@ -1,8 +1,8 @@
 //! S2m: a source over its backdrop in any blend mode; blend_modes.wgsl has the same steps.
 //!
 //! Figma lets the card blend Normal, Screen, Linear dodge and Exclusion, on the stored source. A shader
-//! computes the other modes in f32, with one store. Measured on Figma's exports of 34 layers, at
-//! opacities of 100 % and 40 %; nothing is known of Linear dodge and Linear burn over a translucent backdrop.
+//! computes the other modes in f32, with one store, from bytes that an export reads as half floats. Measured on
+//! Figma's exports of 34 layers, at opacities of 100 % and 40 %, and of 38 fills of a node, at 10 % to 100 %; nothing is known of Linear dodge and Linear burn over a translucent backdrop.
 
 use super::FigmaRounding;
 use super::store::{over, saturate, store};
@@ -18,8 +18,13 @@ fn channels(value: impl Fn(usize) -> f32) -> Rgb {
 ///
 /// This is the rule of fills and shadows, whose source is stored in every mode. Layers follow [`blend_layer`].
 #[inline]
-pub fn blend(mode: BlendMode, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
-    let unit = |bytes: [u8; 4]| bytes.map(|byte| f32::from(byte) / 255.0);
+pub fn blend(
+    mode: BlendMode,
+    source: [u8; 4],
+    destination: [u8; 4],
+    rounding: FigmaRounding,
+) -> [u8; 4] {
+    let unit = |bytes: [u8; 4]| bytes.map(|byte| read_unit(byte, rounding));
     blend_on_card(mode, source, destination)
         .unwrap_or_else(|| blend_in_shader(mode, unit(source), unit(destination)))
 }
@@ -32,15 +37,15 @@ pub fn blend_layer(
     destination: [u8; 4],
     rounding: FigmaRounding,
 ) -> [u8; 4] {
-    let source = layer.map(|byte| layer_unit(byte, rounding) * opacity);
+    let source = layer.map(|byte| read_unit(byte, rounding) * opacity);
     blend_on_card(mode, source.map(store), destination).unwrap_or_else(|| {
-        let below = destination.map(|byte| layer_unit(byte, rounding));
+        let below = destination.map(|byte| read_unit(byte, rounding));
         blend_in_shader(mode, source, below)
     })
 }
 
-/// A byte as the draw of a layer reads it: `byte / 255`, which is a half float in export mode.
-fn layer_unit(byte: u8, rounding: FigmaRounding) -> f32 {
+/// A stored byte as a draw that blends reads it: `byte / 255`, which is a half float in export mode.
+fn read_unit(byte: u8, rounding: FigmaRounding) -> f32 {
     let unit = f32::from(byte) / 255.0;
     match rounding {
         // None of these quotients is a tie or below the normal half floats.

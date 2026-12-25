@@ -8,7 +8,7 @@ struct LatticeUniform {
     stride: u32,       // cells per row of `cells`
     planes: vec4<u32>, // of each channel, or NO_PLANE
     height: u32,       // rows per plane
-    blend_mode: u32,   // `pack.rs::blend_mode_id`
+    blend_mode: u32,   // `pack.rs::blend_id`
     own_use: u32, // 0 without `own`, 1 to stay out of it, 2 to stay in it
     is_inner: u32,
     color: vec4<f32>, // premultiplied; tints an inner shadow, whose cells are alphas

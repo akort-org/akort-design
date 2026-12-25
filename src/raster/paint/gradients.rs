@@ -101,16 +101,10 @@ pub(crate) fn has_no_gradient_space(
     node_to_canvas.invert().is_none() || (inverts && transform2d_to_skia(paint).invert().is_none())
 }
 
-/// What the texels of a gradient need besides its paint.
-#[derive(Clone, Copy)]
-pub(crate) struct GradientSource<'a> {
-    pub(crate) table: &'a GradientTable,
-    pub(crate) rounding: FigmaRounding,
-}
-
 /// One gradient on the pixels of a target.
 struct PlacedGradient<'a> {
-    source: GradientSource<'a>,
+    table: &'a GradientTable,
+    rounding: FigmaRounding,
     space: GradientSpace,
     /// Canvas texel at the first pixel of the target.
     origin: [i32; 2],
@@ -121,14 +115,18 @@ struct PlacedGradient<'a> {
 impl PlacedGradient<'_> {
     /// The stored colour at the sample of a pass.
     fn texel(&self, [x, y]: [u32; 2], pass: usize) -> [u8; 4] {
-        let GradientSource { table, rounding } = self.source;
         let [across, down] = SAMPLE_OFFSETS_SIXTEENTHS[pass].map(|part| f32::from(part) / 16.0);
         let position = self.space.position([x as f32 + across, y as f32 + down]);
         // The tile wraps at a power of two, so the cast keeps the phase of negative texels.
         let texel =
             |axis: usize, at: u32| self.origin[axis].wrapping_add_unsigned(at).cast_unsigned();
         let noise = self.noise.units_at(texel(0, x), texel(1, y));
-        dithered_texel(table.sample(position), self.opacity, noise, rounding)
+        dithered_texel(
+            self.table.sample(position),
+            self.opacity,
+            noise,
+            self.rounding,
+        )
     }
 }
 
@@ -282,7 +280,7 @@ fn fill_with_gradient(
     if stop_count == 0 || has_no_gradient_space(shape, stop_count, paint, target.transform) {
         return Ok(());
     }
-    let source = target.gradient.ok_or_else(|| {
+    let table = target.gradient.ok_or_else(|| {
         DesignError::Internal("a gradient fill came without its colour table".to_owned())
     })?;
     let (place, paint) = (target.shape.place, transform2d_to_affine(paint));
@@ -291,7 +289,8 @@ fn fill_with_gradient(
         return Ok(());
     };
     let gradient = PlacedGradient {
-        source,
+        table,
+        rounding: target.rounding,
         space: space.seen_from(place.origin()),
         origin: place.origin(),
         opacity,

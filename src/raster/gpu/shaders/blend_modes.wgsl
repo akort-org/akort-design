@@ -1,6 +1,8 @@
 // S2m: one source over one backdrop in any blend mode, with the steps and the evidence of raster/exact/blend.rs; needs exact.wgsl.
 
 // Ids from `pack.rs::blend_mode_id`; 0 (PassThrough) and 1 (Normal) are plain "over".
+// Added to the id of a mode in an export, whose draws read stored bytes as half floats.
+const BLEND_HALF_FLOAT: u32 = 128u;
 const BLEND_NORMAL: u32 = 1u;
 const BLEND_DARKEN: u32 = 2u;
 const BLEND_MULTIPLY: u32 = 3u;
@@ -220,19 +222,21 @@ fn blend_in_shader(mode: u32, s: vec4<f32>, d: vec4<f32>) -> vec4<u32> {
     return store(vec4<f32>(alone + term, s.a + unfused1(d.a * (1.0 - s.a))));
 }
 
-// For fills and shadows. Both colours are stored bytes; rgb may exceed alpha and stays that way.
-fn blend(mode: u32, source: vec4<u32>, destination: vec4<u32>) -> vec4<u32> {
-    if blends_on_card(mode) {
-        return blend_on_card(mode, source, destination);
-    }
-    return blend_in_shader(mode, units(source), units(destination));
-}
-
-// The bytes / 255 that the draw of a layer reads, which are half floats in export mode.
-fn layer_units(bytes: vec4<u32>, is_half: bool) -> vec4<f32> {
+// The bytes / 255 that a draw which blends reads, which are half floats in export mode.
+fn read_units(bytes: vec4<u32>, is_half: bool) -> vec4<f32> {
     let unit = units(bytes);
     let half = (bitcast<vec4<u32>>(unit) + vec4<u32>(0x1000u)) & vec4<u32>(0xffffe000u);
     return select(unit, bitcast<vec4<f32>>(half), is_half);
+}
+
+// For fills and shadows. Both colours are stored bytes; rgb may exceed alpha and stays that way.
+fn blend(id: u32, source: vec4<u32>, destination: vec4<u32>) -> vec4<u32> {
+    let mode = id & (BLEND_HALF_FLOAT - 1u);
+    if blends_on_card(mode) {
+        return blend_on_card(mode, source, destination);
+    }
+    let is_half = (id & BLEND_HALF_FLOAT) != 0u;
+    return blend_in_shader(mode, read_units(source, is_half), read_units(destination, is_half));
 }
 
 // S7 and S2m of a layer.
@@ -243,15 +247,15 @@ fn blend_layer(
     destination: vec4<u32>,
     is_half: bool,
 ) -> vec4<u32> {
-    let source = unfused(layer_units(layer, is_half) * opacity);
+    let source = unfused(read_units(layer, is_half) * opacity);
     if blends_on_card(mode) {
         return blend_on_card(mode, store(source), destination);
     }
-    return blend_in_shader(mode, source, layer_units(destination, is_half));
+    return blend_in_shader(mode, source, read_units(destination, is_half));
 }
 
 // What a target without fixed-function blending has to receive for an unstored source over a loaded backdrop texel.
-fn blend_over_texel(mode: u32, source: vec4<f32>, backdrop: vec4<f32>) -> vec4<f32> {
+fn blend_over_texel(id: u32, source: vec4<f32>, backdrop: vec4<f32>) -> vec4<f32> {
     let destination = vec4<u32>(round(backdrop * 255.0));
-    return target_color(blend(mode, store(source), destination));
+    return target_color(blend(id, store(source), destination));
 }

@@ -436,10 +436,8 @@ impl CpuTinySkiaBackend<'_> {
             node_size: geom.node_size,
             clip_mask: clip,
             rows: geom.rows,
-            gradient: table.as_deref().map(|table| paint::GradientSource {
-                table,
-                rounding: self.rounding,
-            }),
+            gradient: table.as_deref(),
+            rounding: self.rounding,
             budget: &self.budget,
         };
         if let Some(color) = paint::solid_bytes(paint, opacity.min(1.0)) {
@@ -574,6 +572,7 @@ impl CpuTinySkiaBackend<'_> {
             clip_mask: clip,
             rows: None,
             gradient: None,
+            rounding: self.rounding,
             budget: &self.budget,
         };
         paint::paint_fill(

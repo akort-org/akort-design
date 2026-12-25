@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::super::device::PooledTexture;
-use super::super::pack::{ByteWriter, blend_mode_id};
+use super::super::pack::{ByteWriter, blend_id};
 use super::super::pipelines::{
     COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, depth_stencil, storage_type,
     texture_type, uniform_type,
@@ -14,6 +14,7 @@ use super::super::shaders::TENT_WGSL;
 use super::Shadow;
 use super::passes::{Region, bind_group, covers_cost, frame_region, upload_uniform, view_of};
 use crate::error::DesignResult;
+use crate::ir::FigmaRounding;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{
     CanvasScale, RoundRectCaster, Tent, tent_fallback_diagnostic, tent_shadow,
@@ -178,8 +179,9 @@ fn cover(
     });
     let tables = tent.tables(columns, rows);
     let lines = upload_tables(session, &tables, bytes)?;
+    let rounding = session.rounding;
     let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
-        write_uniform(out, &tables, origin, shadow)
+        write_uniform(out, &tables, origin, shadow, rounding)
     })?;
     drop((tables, host));
     let backdrop = session.copy_backdrop_msaa(visible)?;
@@ -259,6 +261,7 @@ fn write_uniform(
     tables: &TentTables,
     origin: [i32; 2],
     shadow: &Shadow,
+    rounding: FigmaRounding,
 ) -> DesignResult<()> {
     let color = shadow.color;
     let [r, g, b, a] = [color.r, color.g, color.b, color.a].map(|v| v.clamp(0.0, 1.0));
@@ -276,7 +279,7 @@ fn write_uniform(
     out.write_vec4_u32([
         tables.columns.len() as u32,
         kind,
-        blend_mode_id(shadow.blend_mode),
+        blend_id(shadow.blend_mode, rounding),
         u32::from(tables.is_noise_on_light),
     ])
 }

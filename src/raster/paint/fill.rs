@@ -2,12 +2,12 @@
 
 use tiny_skia::{Mask, Pixmap, Transform};
 
-use super::GradientSource;
 use crate::error::DesignResult;
-use crate::ir::BlendMode;
+use crate::ir::{BlendMode, FigmaRounding};
 use crate::raster::RequestMemoryBudget;
 use crate::raster::coverage::{Passes, Shape};
 use crate::raster::exact::blend;
+use crate::raster::exact::gradient::GradientTable;
 
 pub(crate) struct FillTarget<'a> {
     pub(crate) pixmap: &'a mut Pixmap,
@@ -22,7 +22,8 @@ pub(crate) struct FillTarget<'a> {
     /// The only target rows that must be exact; `None` means every row.
     pub(crate) rows: Option<(u32, u32)>,
     /// Required by gradients alone.
-    pub(crate) gradient: Option<GradientSource<'a>>,
+    pub(crate) gradient: Option<&'a GradientTable>,
+    pub(crate) rounding: FigmaRounding,
     pub(crate) budget: &'a RequestMemoryBudget,
 }
 
@@ -60,7 +61,7 @@ impl FillTarget<'_> {
         let size = self.size();
         let clip = matching(self.clip_mask, size);
         let pixels = self.pixmap.data_mut().as_chunks_mut::<4>().0;
-        let (passes, rows) = (self.passes, self.rows);
+        let (passes, rows, rounding) = (self.passes, self.rows, self.rounding);
         self.shape
             .spans(passes, size, rows, |row, columns, coverage| {
                 let first = row as usize * size[0] as usize;
@@ -72,7 +73,7 @@ impl FillTarget<'_> {
                     }
                     if let Some(source) = source([column, row]) {
                         let below = pixels[at];
-                        pixels[at] = mixed(blend(mode, source, below), below, covered);
+                        pixels[at] = mixed(blend(mode, source, below, rounding), below, covered);
                     }
                 }
             })

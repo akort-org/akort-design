@@ -156,7 +156,7 @@ fn expected(ramps: &[Ramp], view: View, ground: [u8; 4]) -> Vec<[u8; 4]> {
         .collect();
     four_passes(view, |at| {
         sources.iter().fold(ground, |below, (mode, source)| {
-            blend(*mode, source(at), below)
+            blend(*mode, source(at), below, view.rounding)
         })
     })
 }

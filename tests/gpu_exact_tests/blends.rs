@@ -161,8 +161,8 @@ fn a_fill_blends_its_stored_colour_in_every_mode() {
     };
     for mode in BLEND_MODES {
         let draw = |b: &mut _, rect, ink| blended_fill(b, rect, ink, mode);
-        assert_crossed("fill", &mut gpu, mode, draw, |ink, below, _| {
-            blend(mode, tinted(ink), below)
+        assert_crossed("fill", &mut gpu, mode, draw, |ink, below, rounding| {
+            blend(mode, tinted(ink), below, rounding)
         });
     }
 }
@@ -199,7 +199,7 @@ fn a_shadow_without_blur_blends_in_every_mode() {
             &mut gpu,
             mode,
             draw,
-            |ink, below, _| blend(mode, tinted(ink), below),
+            |ink, below, rounding| blend(mode, tinted(ink), below, rounding),
         );
     }
 }
@@ -347,7 +347,7 @@ fn every_mode_gives_the_source_where_nothing_was_drawn() {
                 let blended = blend_layer(mode, color, opacity, below, view.rounding);
                 (faded(ink, view.rounding), blended)
             } else {
-                (tinted(ink), blend(mode, tinted(ink), below))
+                (tinted(ink), blend(mode, tinted(ink), below, view.rounding))
             };
             if start != Start::Coloured {
                 assert_eq!(blended, source, "{mode:?}");

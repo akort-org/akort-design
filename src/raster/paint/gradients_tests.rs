@@ -59,6 +59,7 @@ fn draw(
         clip_mask: None,
         rows,
         gradient: None,
+        rounding: FigmaRounding::DEFAULT,
         budget: &budget,
     };
     let mut diagnostics = Vec::new();

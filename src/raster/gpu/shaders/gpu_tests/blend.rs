@@ -3,7 +3,9 @@
 use super::super::super::final_resolve::tests::adapter;
 use super::exact::{PIXELS, assert_bytes, drawn};
 use super::*;
+use crate::ir::FigmaRounding;
 use crate::raster::exact::blend;
+use crate::raster::gpu::pack::blend_id;
 
 const SOURCE: &str = concat!(
     include_str!("../exact.wgsl"),
@@ -165,12 +167,16 @@ fn wgsl_blends_every_mode_like_the_rust_rule() {
     let families = families(&mut Random(0x9e37_79b9));
     for mode in MODES {
         for (family, cases) in &families {
-            let id = blend_mode_id(mode);
-            let words = |(s, d): &Case| [u32::from_le_bytes(*s), u32::from_le_bytes(*d), id, 0];
-            let inputs: Vec<u32> = cases.iter().flat_map(words).collect();
-            let [actual] = drawn(&ctx, SOURCE, &inputs, ["fs_blend"]);
-            let expected: Vec<u8> = cases.iter().flat_map(|&(s, d)| blend(mode, s, d)).collect();
-            assert_bytes(&format!("{mode:?}, {family}"), cases, &actual, &expected);
+            for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
+                let id = blend_id(mode, rounding);
+                let words = |(s, d): &Case| [u32::from_le_bytes(*s), u32::from_le_bytes(*d), id, 0];
+                let inputs: Vec<u32> = cases.iter().flat_map(words).collect();
+                let [actual] = drawn(&ctx, SOURCE, &inputs, ["fs_blend"]);
+                let blended = |&(s, d): &Case| blend(mode, s, d, rounding);
+                let expected: Vec<u8> = cases.iter().flat_map(blended).collect();
+                let what = format!("{mode:?}, {rounding:?}, {family}");
+                assert_bytes(&what, cases, &actual, &expected);
+            }
         }
     }
 }

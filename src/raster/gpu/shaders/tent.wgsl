@@ -6,7 +6,7 @@ struct TentUniform {
     first: vec2<i32>,  // root texel of the first column and the first row in `lines`
     columns: u32,
     kind: u32,
-    blend_mode: u32, // `pack.rs::blend_mode_id`
+    blend_mode: u32, // `pack.rs::blend_id`
     on_light: u32, // whether the noise lies on the light that an inner shadow leaves out
 }
 

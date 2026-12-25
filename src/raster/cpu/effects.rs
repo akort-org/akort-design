@@ -374,7 +374,15 @@ impl CpuTinySkiaBackend<'_> {
     ) -> DesignResult<()> {
         let (mut shadow_pix, _sp_res) = self.alloc_pixmap_evicting(mask.width(), mask.height())?;
         tint_alpha_mask_into_pixmap(mask, spec.color, &mut shadow_pix);
-        paint::composite_custom_blend(target, &shadow_pix, x, y, 1.0, spec.blend_mode, clip);
+        paint::composite_custom_blend(
+            target,
+            &shadow_pix,
+            x,
+            y,
+            1.0,
+            (spec.blend_mode, self.rounding),
+            clip,
+        );
         Ok(())
     }
 

@@ -25,7 +25,7 @@ use super::flatten::{CanvasTransform, FlattenedPath, Outline, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST, PAINT_FLAG_TEXELS,
-    PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_mode_id,
+    PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_id,
 };
 use super::replay::path_data;
 use super::replay_effects::Region;
@@ -268,7 +268,7 @@ fn cover_shape(
     let size = session.current_frame()?.size;
     let mut uniform = paint.uniform;
     uniform.viewport_size = size.map(|side| side as f32);
-    uniform.flags |= blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT;
+    uniform.flags |= blend_id(blend_mode, session.rounding) << PAINT_BLEND_SHIFT;
     let is_direct =
         matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal) && paint.is_direct();
     let (flat, mask, cost) = match shape {

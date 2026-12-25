@@ -6,7 +6,9 @@ use akort_design::raster::display_list::{
 };
 use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow, TentTables};
-use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, blend, dithered, store};
+use akort_design::raster::exact::{
+    FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS, blend, dithered, store,
+};
 
 use super::curve_reference::{Placed, Region};
 use super::effect_sources::outline;
@@ -158,6 +160,7 @@ pub struct ShadowSamples {
     /// Premultiplied.
     color: [f32; 4],
     blend_mode: BlendMode,
+    rounding: FigmaRounding,
 }
 
 impl ShadowSamples {
@@ -199,6 +202,7 @@ impl ShadowSamples {
             tables,
             color: [r * a, g * a, b * a, a],
             blend_mode: shadow.blend_mode,
+            rounding: view.rounding,
         }
     }
 
@@ -222,6 +226,11 @@ impl ShadowSamples {
     }
 
     pub fn over(&self, below: [u8; 4], texel: [i32; 2], pass: usize) -> [u8; 4] {
-        blend(self.blend_mode, self.source(texel, pass), below)
+        blend(
+            self.blend_mode,
+            self.source(texel, pass),
+            below,
+            self.rounding,
+        )
     }
 }

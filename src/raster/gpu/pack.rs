@@ -1,7 +1,7 @@
 //! Frozen CPU -> WGSL byte layouts. Every multi-byte value is little-endian.
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::BlendMode;
+use crate::ir::{BlendMode, FigmaRounding};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::exact::image_levels::{AxisMap, CubicKernel};
 use crate::raster::exact::paint_space::PaintSpace;
@@ -250,7 +250,7 @@ pub struct PaintUniform {
     /// Texel of the target under the first one of the mask that a cover reads as its winding.
     pub coverage_corner: [i32; 2],
     pub paint_kind: u32,
-    /// `PAINT_FLAG_*` bits, plus `blend_mode_id(..) << PAINT_BLEND_SHIFT`.
+    /// `PAINT_FLAG_*` bits, plus `blend_id(..) << PAINT_BLEND_SHIFT`.
     pub flags: u32,
     pub image_size: [f32; 2],
     pub viewport_size: [f32; 2],
@@ -327,6 +327,18 @@ pub fn blend_mode_id(mode: BlendMode) -> u32 {
         BlendMode::Color => 17,
         BlendMode::Luminosity => 18,
     }
+}
+
+/// `BLEND_HALF_FLOAT` of blend_modes.wgsl.
+const BLEND_HALF_FLOAT: u32 = 128;
+
+/// The mode of a draw that blends in the shader, with how it reads stored bytes.
+pub fn blend_id(mode: BlendMode, rounding: FigmaRounding) -> u32 {
+    let reads = match rounding {
+        FigmaRounding::Export => BLEND_HALF_FLOAT,
+        FigmaRounding::Plugin => 0,
+    };
+    blend_mode_id(mode) | reads
 }
 
 /// Separable blur pass parameters; kernel weights live in a separate storage buffer.

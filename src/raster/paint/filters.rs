@@ -15,7 +15,7 @@ pub fn composite_custom_blend(
     offset_x: i32,
     offset_y: i32,
     opacity: f32,
-    mode: BlendMode,
+    (mode, rounding): (BlendMode, FigmaRounding),
     mask: Option<&Mask>,
 ) {
     let stored: [u8; 256] =
@@ -26,7 +26,14 @@ pub fn composite_custom_blend(
         [offset_x, offset_y],
         mask,
         Empty::Skipped,
-        |source, below| blend(mode, source.map(|byte| stored[usize::from(byte)]), below),
+        |source, below| {
+            blend(
+                mode,
+                source.map(|byte| stored[usize::from(byte)]),
+                below,
+                rounding,
+            )
+        },
     );
 }
 

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::super::pack::blend_mode_id;
+use super::super::pack::blend_id;
 use super::super::pipelines::{
     COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, depth_stencil, storage_type,
     texture_type, uniform_type,
@@ -168,7 +168,8 @@ fn cover(
     }
     let [steps, cells] = upload_tables(session, &tables)?;
     let own_corner = own.as_ref().map_or([0; 2], |(_, corner)| *corner);
-    let is_export = session.rounding == FigmaRounding::Export;
+    let rounding = session.rounding;
+    let is_export = rounding == FigmaRounding::Export;
     let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
         for value in origin.into_iter().chain(first).chain(own_corner) {
             out.write_i32(value)?;
@@ -178,7 +179,7 @@ fn cover(
         out.write_vec4_u32(tables.planes)?;
         out.write_vec4_u32([
             tables.height,
-            blend_mode_id(shadow.blend_mode),
+            blend_id(shadow.blend_mode, rounding),
             match shown {
                 _ if own.is_none() => 0,
                 OwnSamples::All => 0,

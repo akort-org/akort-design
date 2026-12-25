@@ -4,7 +4,7 @@ use super::super::device::PooledTexture;
 use super::super::flatten::{FlattenedPath, WindingRoute};
 use super::super::pack::{
     COMPOSITE_MODE_BG_BLUR_LERP, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST,
-    PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
+    PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_id,
 };
 use super::super::pipelines::{ClipPair, paint_uniform_binding};
 use super::super::replay_draw::{Fan, FanTarget};
@@ -47,7 +47,7 @@ fn image_paint(
     origin: [i32; 2],
     size: [u32; 2],
     opacity: f32,
-    blend_mode: BlendMode,
+    blend_id: u32,
 ) -> PaintUniform {
     let [across, down] = size.map(|side| 1.0 / side as f32);
     PaintUniform {
@@ -60,7 +60,7 @@ fn image_paint(
         opacity,
         coverage_corner: [0; 2],
         paint_kind: PAINT_KIND_IMAGE,
-        flags: PAINT_FLAG_NEAREST | (blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT),
+        flags: PAINT_FLAG_NEAREST | (blend_id << PAINT_BLEND_SHIFT),
         image_size: to_f32(size),
         viewport_size: to_f32(target),
         image_axes: Default::default(),
@@ -87,7 +87,13 @@ pub(super) fn composite_image(
     // The cover loads image and backdrop per sample.
     session.charge(covers_cost(1, 2, visible.size()))?;
     let backdrop = session.backdrop_unless_blank(visible)?;
-    let mut paint = image_paint(target, origin, size, opacity, blend_mode);
+    let mut paint = image_paint(
+        target,
+        origin,
+        size,
+        opacity,
+        blend_id(blend_mode, session.rounding),
+    );
     if backdrop.is_none() {
         paint.flags |= PAINT_FLAG_BLANK_BACKDROP;
     }
@@ -166,7 +172,13 @@ pub(super) fn draw_into_path(
         visible.size(),
     ))?;
     let backdrop = session.copy_backdrop_msaa(visible)?;
-    let paint = image_paint(target, [0; 2], target, 1.0, BlendMode::Normal);
+    let paint = image_paint(
+        target,
+        [0; 2],
+        target,
+        1.0,
+        blend_id(BlendMode::Normal, session.rounding),
+    );
     let (mesh, paint) = (
         session.upload_mesh(flat)?,
         session.upload_paint_uniform(&paint)?,

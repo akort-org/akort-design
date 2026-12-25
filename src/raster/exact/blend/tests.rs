@@ -148,7 +148,10 @@ fn assert_near(mode: BlendMode, s: [u8; 4], d: [u8; 4]) {
         );
         return;
     }
-    let (actual, exact) = (blend(mode, s, d), composed(mode, s, d));
+    let (actual, exact) = (
+        blend(mode, s, d, FigmaRounding::Plugin),
+        composed(mode, s, d),
+    );
     for c in 0..4 {
         let [low, high] = [-SLACK, SLACK].map(|by| store((exact[c] + by) as f32));
         assert!(
@@ -182,14 +185,22 @@ fn a_missing_side_leaves_the_other_one_as_it_is() {
                 premultiplied([255, 90, 3], alpha),
                 [alpha.max(1), 1, 0, alpha],
             ] {
-                assert_eq!(blend(mode, color, [0; 4]), color, "{mode:?} over nothing");
-                assert_eq!(blend(mode, [0; 4], color), color, "{mode:?} of nothing");
+                assert_eq!(
+                    blend(mode, color, [0; 4], FigmaRounding::Plugin),
+                    color,
+                    "{mode:?} over nothing"
+                );
+                assert_eq!(
+                    blend(mode, [0; 4], color, FigmaRounding::Plugin),
+                    color,
+                    "{mode:?} of nothing"
+                );
             }
         }
         let opaque = [90, 200, 0, 255];
         // The card adds such colour or takes it away, as it does under Normal.
         let slack = u8::from(blend_on_card(mode, opaque, opaque).is_some());
-        let found = blend(mode, [1, 1, 0, 0], opaque);
+        let found = blend(mode, [1, 1, 0, 0], opaque, FigmaRounding::Plugin);
         let is_kept = found
             .iter()
             .zip(opaque)
@@ -205,7 +216,7 @@ fn normal_and_pass_through_are_over() {
         ([1, 0, 0, 0], [0, 0, 0, 0]),
     ] {
         for mode in [BlendMode::Normal, BlendMode::PassThrough] {
-            assert_eq!(blend(mode, s, d), over(s, d));
+            assert_eq!(blend(mode, s, d, FigmaRounding::Export), over(s, d));
         }
     }
 }
@@ -225,13 +236,16 @@ fn measured_modes_keep_their_bytes() {
         ),
     ] {
         assert_eq!(
-            blend(mode, opaque(s), opaque(d)),
+            blend(mode, opaque(s), opaque(d), FigmaRounding::Export),
             opaque(expected),
             "{mode:?}"
         );
     }
     let alone = opaque([224; 3]);
-    assert_eq!(blend(BlendMode::Multiply, alone, [0; 4]), alone);
+    assert_eq!(
+        blend(BlendMode::Multiply, alone, [0; 4], FigmaRounding::Export),
+        alone
+    );
 }
 
 /// `blend-cal` of Figma's calibration export: layers of #619ED3 over #DBC8A3, in plugin mode.
@@ -308,7 +322,7 @@ fn a_faint_linear_burn_is_clamped_once() {
     }
     // A fill of 50 %, whose source is stored.
     let faint = LAYER.map(|v| store(f32::from(v) / 255.0 * 0.5));
-    let found = blend(BlendMode::LinearBurn, faint, DARK);
+    let found = blend(BlendMode::LinearBurn, faint, DARK, FigmaRounding::Export);
     assert_eq!(found, [0, 0, 42, 255]);
 }
 
@@ -387,7 +401,10 @@ fn a_faded_normal_layer_gives_the_bytes_of_figma_in_both_roundings() {
 #[test]
 fn a_fill_of_the_mode_screen_is_blended_by_the_card() {
     let below = [120, 60, 200, 255];
-    assert_eq!(blend(BlendMode::Screen, LAYER, below), [171, 181, 246, 255]);
+    assert_eq!(
+        blend(BlendMode::Screen, LAYER, below, FigmaRounding::Export),
+        [171, 181, 246, 255]
+    );
 }
 
 #[test]
@@ -399,6 +416,35 @@ fn an_opaque_layer_keeps_its_bytes_in_both_roundings() {
                 blend_layer(BlendMode::Normal, layer, 1.0, [0; 4], rounding),
                 layer
             );
+        }
+    }
+}
+
+/// Cells `fm-multiply` and `fb-soft-light`: without half floats each is a level off.
+#[test]
+fn an_export_reads_the_stored_bytes_of_a_fill_as_half_floats() {
+    let fill = |opacity: f32| [97_u8, 158, 211, 255].map(|v| store(f32::from(v) / 255.0 * opacity));
+    let below = [219, 200, 163, 255];
+    for (mode, opacity, export, plugin) in [
+        (
+            BlendMode::Multiply,
+            0.7,
+            [124, 147, 144, 255],
+            [125, 147, 144, 255],
+        ),
+        (
+            BlendMode::SoftLight,
+            1.0,
+            [215, 210, 202, 255],
+            [215, 210, 201, 255],
+        ),
+    ] {
+        for (rounding, want) in [
+            (FigmaRounding::Export, export),
+            (FigmaRounding::Plugin, plugin),
+        ] {
+            let found = blend(mode, fill(opacity), below, rounding);
+            assert_eq!(found, want, "{mode:?}, {rounding:?}");
         }
     }
 }

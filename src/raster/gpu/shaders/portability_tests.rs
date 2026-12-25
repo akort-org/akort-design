@@ -41,43 +41,11 @@ const ALLOWED: [(&str, &str); 6] = [
 type Debts = &'static [(&'static str, &'static str)];
 
 const GRADIENT: Debts = &[("angular_param", "5c")];
-const IMAGE: Debts = &[("sample_image", "inline images and icons")];
 
 /// Entry points that may keep such operations for now; a clean function must leave the list.
-const TO_CLEAN: [(&str, &str, &[Debts]); 10] = [
-    (
-        "tent.wgsl",
-        "fs_tent",
-        &[&[("turned_along", "root and quotient of turned shadows")]],
-    ),
-    ("paint.wgsl", "fs_paint_direct", &[IMAGE]),
-    ("paint.wgsl", "fs_paint_direct_high_winding", &[IMAGE]),
-    ("blend.wgsl", "fs_paint_blend_msaa", &[GRADIENT, IMAGE]),
-    (
-        "blend.wgsl",
-        "fs_paint_blend_high_winding",
-        &[GRADIENT, IMAGE],
-    ),
-    (
-        "blur.wgsl",
-        "fs_blur_rgba",
-        &[&[("fs_blur_rgba", "8a, 8b")]],
-    ),
-    (
-        "blur.wgsl",
-        "fs_blur_alpha",
-        &[&[("fs_blur_alpha", "8a, 8b")]],
-    ),
-    (
-        "blur.wgsl",
-        "fs_passthrough_delta_v",
-        &[&[("fs_passthrough_delta_v", "8a, 8b")]],
-    ),
-    (
-        "blur.wgsl",
-        "fs_downsample_blur_2x",
-        &[&[("fs_downsample_blur_2x", "8b")]],
-    ),
+const TO_CLEAN: [(&str, &str, &[Debts]); 3] = [
+    ("blend.wgsl", "fs_paint_blend_msaa", &[GRADIENT]),
+    ("blend.wgsl", "fs_paint_blend_high_winding", &[GRADIENT]),
     (
         "blur.wgsl",
         "fs_upsample_linear",
@@ -90,6 +58,10 @@ type Offences = BTreeMap<String, BTreeSet<String>>;
 
 /// The name of a product that enters a sum without `unfused`.
 const BARE_PRODUCT: &str = "bare product in a sum";
+/// The names of chains that a driver may take in another order.
+const BARE_SUM: &str = "bare sum in a sum";
+const PRODUCTS: &str = "bare product in a product";
+const MULTIPLIED_OUT: &str = "bare sum in a product";
 
 struct Shader {
     module: Module,
@@ -123,10 +95,8 @@ impl Shader {
                                 info: &FunctionInfo,
                                 handle: Option<Handle<Function>>| {
                     let mut operations = self.unportable(function, info);
-                    let products = &self.products;
-                    if products.enter_a_sum(&self.module, info, function, handle) {
-                        operations.insert(BARE_PRODUCT.to_owned());
-                    }
+                    let chains = self.products.chains(&self.module, info, function, handle);
+                    operations.extend(chains.into_iter().map(str::to_owned));
                     if !operations.is_empty() {
                         found.insert(name.to_owned(), operations);
                     }
@@ -351,6 +321,11 @@ fn the_guard_tells_float_operations_from_integer_ones() {
         ("f.x - abs(-(f.y * f.z))", BARE_PRODUCT),
         ("2.0 * (f.x * f.y) + f.z", BARE_PRODUCT),
         ("vec2<f32>(f.x * f.y, 0.0).x + f.z", BARE_PRODUCT),
+        ("f.x + f.y - f.z", BARE_SUM),
+        ("vec2<f32>(n.xy) - f.xy + 0.5", BARE_SUM),
+        ("f.x * f.y * f.z", PRODUCTS),
+        ("f * 0.3 * 0.8", PRODUCTS),
+        ("(f.x - 20.0) * 0.3", MULTIPLIED_OUT),
     ] {
         let found = rejected(&shader_with(expression));
         let expected =
@@ -364,6 +339,11 @@ fn the_guard_tells_float_operations_from_integer_ones() {
         "min(f * f, vec4<f32>(1e30)) - f",
         "0.25 * f - f * 2.0",
         "n * n + n",
+        "min(f + f, vec4<f32>(1e30)) + f",
+        "min(f - 20.0, vec4<f32>(1e30)) * 0.3",
+        "(f + f) * 4.0",
+        "floor(f) + 0.5 - f32(n.x)",
+        "(vec4<f32>(n) + 0.25) * 3.0 * round(f)",
         "min(floor(abs(f)), vec4<f32>(1.0))",
         "f32(n.x / 2u) * 0.5",
         "firstLeadingBit(n.x)",
@@ -383,6 +363,8 @@ fn the_guard_follows_products_through_calls_and_variables() {
             fn product() -> f32 {{ return f.x * f.y; }}
             fn held() -> f32 {{ return min(f.x * f.y, 1e30); }}
             fn plus(value: f32) -> f32 {{ return value + f.z; }}
+            fn total() -> f32 {{ return f.x + f.y; }}
+            fn power() -> f32 {{ var v = 1.0; for (var i = 0; i < 3; i++) {{ v = v * f.x; }} return v; }}
             fn stored() -> f32 {{ var v = f.xy; v.x = f.x * f.y; return v.x; }}
             fn summed() -> f32 {{ var v = f.z; v += f.x * f.y; return v; }}
             @fragment
@@ -395,32 +377,41 @@ fn the_guard_follows_products_through_calls_and_variables() {
         "plus(f.x * f.y)",
         "stored() + f.z",
         "summed()",
+        "product() * f.z",
+        "total() * f.z",
+        "total() + f.z",
+        "power()",
     ] {
         assert!(offends(sum), "{sum}");
     }
-    for sum in [
-        "held() + f.z",
-        "plus(held())",
-        "product() * f.z",
-        "plus(f.x)",
-    ] {
+    for sum in ["held() + f.z", "plus(held())", "held() * f.z", "plus(f.x)"] {
         assert!(!offends(sum), "{sum}");
     }
 }
 
-/// F299: every product of a blend mode that a driver could fuse is found when it loses its `unfused`.
+/// F299: an operation of a blend mode that a driver could fuse or reorder is found when it loses its `unfused`.
 #[test]
 fn the_guard_catches_a_blend_formula_without_unfused() {
-    for bare in [
-        ("return unfused3(s * d);", "return s * d;"),
-        ("unfused3(s.rgb * (1.0 - d.a))", "s.rgb * (1.0 - d.a)"),
-        ("let sd = unfused3(s * da)", "let sd = s * da"),
+    for (held, bare, offence) in [
+        ("unfused3(blend_term(", "(blend_term(", BARE_SUM),
+        (
+            "unfused3(s.rgb * unfused1(1.0 - d.a))",
+            "s.rgb * unfused1(1.0 - d.a)",
+            BARE_PRODUCT,
+        ),
+        ("let sd = unfused3(s * da)", "let sd = s * da", BARE_PRODUCT),
+        ("unfused1(parts.r + parts.g)", "parts.r + parts.g", BARE_SUM),
+        (
+            "let room = unfused1(sa - s)",
+            "let room = sa - s",
+            MULTIPLIED_OUT,
+        ),
     ] {
-        let broken = BLEND_WGSL.replace(bare.0, bare.1);
+        let broken = BLEND_WGSL.replace(held, bare);
         assert_ne!(broken, BLEND_WGSL);
         let entry = &rejected(&broken)["fs_composite_blend_1x"];
-        let found = entry.values().flatten().all(|name| name == BARE_PRODUCT);
-        assert!(found && !entry.is_empty(), "{bare:?}: {entry:?}");
+        let is_found = entry.values().flatten().any(|name| name == offence);
+        assert!(is_found, "{bare:?}: {entry:?}");
     }
 }
 

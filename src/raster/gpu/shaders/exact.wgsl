@@ -28,7 +28,7 @@ fn dithered(color: vec4<f32>, noise: Noise) -> vec4<f32> {
 
 // `dithered_rest` in store.rs: the noise lies on the light whose `rest` is the shadow.
 fn dithered_rest(ink: vec4<f32>, rest: f32, noise: Noise) -> vec4<f32> {
-    return unfused(ink * select(abs(rest - noise.offset), 1.0, rest >= FULL_ALPHA));
+    return unfused(ink * select(unfused1(abs(rest - noise.offset)), 1.0, rest >= FULL_ALPHA));
 }
 
 // `f16(f32(sampled / 65535))` in 1/65536.
@@ -44,7 +44,7 @@ fn unit_quotient(sampled: vec4<u32>) -> vec4<f32> {
     let first = unfused(vec4<f32>(sampled) * 1.52587890625e-5);
     let second = unfused(first * 1.52587890625e-5);
     let third = unfused(second * 1.52587890625e-5);
-    return first + (second + third);
+    return unfused(first + unfused(second + third));
 }
 
 // The 65535ths of bytes in 65,536 parts, halves up.
@@ -83,13 +83,18 @@ fn sample_offset(s: u32) -> vec2<f32> {
     return SAMPLE_OFFSETS[s];
 }
 
-// The bound is never reached; it keeps drivers from fusing a product into a following add (CPU rounds both).
+// The bound is never reached; it ends a chain of sums and products. A driver may otherwise fuse a product into
+// the next sum, take the operands of a chain in another order, or multiply a sum out, and the CPU does neither.
 fn unfused(product: vec4<f32>) -> vec4<f32> {
     return min(product, vec4<f32>(1e30));
 }
 
 fn unfused3(product: vec3<f32>) -> vec3<f32> {
     return min(product, vec3<f32>(1e30));
+}
+
+fn unfused2(product: vec2<f32>) -> vec2<f32> {
+    return min(product, vec2<f32>(1e30));
 }
 
 fn unfused1(product: f32) -> f32 {

@@ -81,10 +81,12 @@ fn premultiply(color: vec4<f32>) -> vec4<f32> {
 // `PaintSpace::at`: a point of the target as unit image UV, or in the space of `GradientSpace`.
 fn paint_point(point: vec2<f32>) -> vec2<f32> {
     // Whole numbers, so every target that shows a texel of the canvas gets the same distance.
-    let steps = point * TEXEL_TO_STEPS - vec2<f32>(u.paint_ts_row0.w, u.paint_ts_row1.w);
-    let from_corner = (steps * STEP_TO_TEXELS).xyxy;
+    let corner = vec2<f32>(u.paint_ts_row0.w, u.paint_ts_row1.w);
+    let steps = unfused2(point * TEXEL_TO_STEPS) - corner;
+    let from_corner = unfused((steps * STEP_TO_TEXELS).xyxy);
     let products = unfused(vec4<f32>(u.paint_ts_row0.xy, u.paint_ts_row1.xy) * from_corner);
-    return (products.xz + products.yw) + vec2<f32>(u.paint_ts_row0.z, u.paint_ts_row1.z);
+    let offset = vec2<f32>(u.paint_ts_row0.z, u.paint_ts_row1.z);
+    return unfused2(unfused2(products.xz + products.yw) + offset);
 }
 
 // `floor(2 * POSITION_ONE * t)`.
@@ -103,9 +105,10 @@ fn root_in_half_steps(square: f32) -> u32 {
     let bits = bitcast<u32>(square);
     var inverse = bitcast<f32>(0x5f3759dfu - (bits >> 1u));
     for (var i = 0u; i < 3u; i++) {
-        inverse = inverse * (1.5 - unfused1(0.5 * square * inverse * inverse));
+        let part = unfused1(unfused1(0.5 * square * inverse) * inverse);
+        inverse = unfused1(inverse * unfused1(1.5 - part));
     }
-    let estimate = u32(square * inverse * 524288.0);
+    let estimate = u32(unfused1(square * inverse) * 524288.0);
 
     let exponent = bits >> 23u;
     let mantissa = (bits & 0x7fffffu) | 0x800000u;
@@ -143,7 +146,7 @@ fn gradient_position(point: vec2<f32>) -> u32 {
             steps = half_steps(p.x);
         }
         case PAINT_KIND_RADIAL: {
-            steps = root_in_half_steps(unfused1(p.x * p.x) + unfused1(p.y * p.y));
+            steps = root_in_half_steps(unfused1(unfused1(p.x * p.x) + unfused1(p.y * p.y)));
         }
         case PAINT_KIND_ANGULAR: {
             steps = half_steps(angular_param(p));
@@ -216,7 +219,8 @@ fn dithered_texel(pos: vec2<f32>, sampled: vec4<u32>) -> vec4<u32> {
 }
 
 fn load_image_texel(coord: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
-    return textureLoad(img_tex, clamp(coord, vec2<i32>(0), size - vec2<i32>(1)), 0);
+    let texel = textureLoad(img_tex, clamp(coord, vec2<i32>(0), size - vec2<i32>(1)), 0);
+    return units(vec4<u32>(round(texel * 255.0)));
 }
 
 fn image_size() -> vec2<f32> {
@@ -230,6 +234,11 @@ fn image_position(uv: vec2<f32>) -> vec2<f32> {
     return clamp(uv * size, vec2<f32>(-1.0), size + vec2<f32>(1.0));
 }
 
+// `mix` of `fill_with_inline_image` in raster/paint/gradients.rs.
+fn mixed_texel(a: vec4<f32>, b: vec4<f32>, share: f32) -> vec4<f32> {
+    return unfused(unfused(a * unfused1(1.0 - share)) + unfused(b * share));
+}
+
 // tiny-skia nearest/bilinear sampling with Pad, for layers, icons and inline images.
 fn sample_image(uv: vec2<f32>) -> vec4<f32> {
     let dims = vec2<i32>(image_size());
@@ -237,14 +246,15 @@ fn sample_image(uv: vec2<f32>) -> vec4<f32> {
     if (has_flag(PAINT_FLAG_NEAREST)) {
         return load_image_texel(vec2<i32>(floor(xy)), dims);
     }
-    let base = floor(xy - vec2<f32>(0.5));
-    let w = xy - vec2<f32>(0.5) - base;
+    let from_middle = unfused2(xy - vec2<f32>(0.5));
+    let base = floor(from_middle);
+    let w = unfused2(from_middle - base);
     let ij = vec2<i32>(base);
     let t00 = load_image_texel(ij, dims);
     let t10 = load_image_texel(ij + vec2<i32>(1, 0), dims);
     let t01 = load_image_texel(ij + vec2<i32>(0, 1), dims);
     let t11 = load_image_texel(ij + vec2<i32>(1, 1), dims);
-    return mix(mix(t00, t10, w.x), mix(t01, t11, w.x), w.y);
+    return mixed_texel(mixed_texel(t00, t10, w.x), mixed_texel(t01, t11, w.x), w.y);
 }
 
 fn paint_opacity() -> f32 {
@@ -356,21 +366,22 @@ fn texel_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let bytes = round(textureLoad(img_tex, vec2<i32>(vec2<u32>(x.x, y.x)), 0) * 255.0);
-    return bytes * BYTE_TO_UNIT * paint_opacity();
+    return unfused(bytes * BYTE_TO_UNIT) * paint_opacity();
 }
 
 // The free cubic of `CubicKernel` at so many texels from its middle; `scale` is one over its width.
 fn cubic_weight(distance: f32, scale: f32, a: f32) -> f32 {
-    let t = abs(distance) * scale;
+    let t = unfused1(abs(distance) * scale);
     if (t >= 2.0) {
         return 0.0;
     }
     if (t < 1.0) {
-        let inner = unfused1((a + 2.0) * t) - (a + 3.0);
+        let inner = unfused1(unfused1(unfused1(a + 2.0) * t) - unfused1(a + 3.0));
         return unfused1(unfused1(inner * t) * t) + 1.0;
     }
-    let inner = unfused1((unfused1(a * t) - unfused1(5.0 * a)) * t) + unfused1(8.0 * a);
-    return unfused1(inner * t) - unfused1(4.0 * a);
+    let first = unfused1(unfused1(a * t) - unfused1(5.0 * a));
+    let inner = unfused1(unfused1(first * t) + 8.0 * a);
+    return unfused1(inner * t) - 4.0 * a;
 }
 
 // A straight texel of a filtered image; only an export filters, so it is read as half floats.
@@ -405,7 +416,7 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     if (has_flag(PAINT_FLAG_REPEAT)) {
-        place -= floor(place);
+        place = unfused2(place - floor(place));
     }
     let size = image_size();
     let at = min(place * size, vec2<f32>(1e30));
@@ -417,16 +428,17 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
         if (y < 0 || y >= i32(size.y)) {
             continue;
         }
-        let down = cubic_weight(f32(y) + 0.5 - at.y, kernel.x, kernel.y);
+        let down = unfused1(cubic_weight(unfused1(unfused1(f32(y) + 0.5) - at.y), kernel.x, kernel.y));
         for (var column = 1 - reach; column <= reach; column++) {
             let x = base.x + column;
             if (x < 0 || x >= i32(size.x)) {
                 continue;
             }
-            let across = cubic_weight(f32(x) + 0.5 - at.x, kernel.x, kernel.y);
+            let into = unfused1(unfused1(f32(x) + 0.5) - at.x);
+            let across = unfused1(cubic_weight(into, kernel.x, kernel.y));
             let both = unfused1(across * down);
-            sum += unfused(image_units(vec2<i32>(x, y)) * both);
-            weight += both;
+            sum = unfused(sum + unfused(image_units(vec2<i32>(x, y)) * both));
+            weight = unfused1(weight + both);
         }
     }
     let part = clamp(sum, vec4<f32>(0.0), vec4<f32>(weight));
@@ -445,14 +457,15 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     }
     // `Premultiply::Halves` of the stored mean, before its own store.
     let straight = read_units(store(mean), true);
-    return vec4<f32>(straight.rgb * straight.a, straight.a) * paint_opacity();
+    return vec4<f32>(unfused3(straight.rgb * straight.a), straight.a) * paint_opacity();
 }
 
 // `CellSpace::color` in raster/exact/pattern.rs, times the opacity of the paint.
 fn cell_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     let place = paint_point(floor(pos) + sample_offset(s));
     let size = image_size();
-    let at = min((place - floor(place)) * bitcast<vec2<f32>>(u.image_x.xy), size - vec2<f32>(1.0));
+    let within = unfused2(place - floor(place));
+    let at = min(within * bitcast<vec2<f32>>(u.image_x.xy), size - vec2<f32>(1.0));
     let steps = vec2<i32>(floor(at * 256.0 + vec2<f32>(0.5))) - vec2<i32>(128);
     let share = vec2<u32>(steps & vec2<i32>(255));
     let low = steps >> vec2<u32>(8u);

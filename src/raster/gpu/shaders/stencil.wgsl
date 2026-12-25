@@ -125,9 +125,10 @@ fn fs_high_winding_carry(
     let coord = vec2<i32>(pos.xy);
     let chunk = textureLoad(winding_msaa, coord, i32(s)).x;
     let accum = textureLoad(accum_rg16f, coord, i32(s)).xy;
-    let total = accum.x + chunk;
+    // Whole numbers, which is what `round` says here.
+    let total = round(accum.x + chunk);
     let carry = trunc(total * INV_WINDING_RADIX);
-    return vec4<f32>(total - carry * WINDING_RADIX, accum.y + carry, 0.0, 0.0);
+    return vec4<f32>(total - carry * WINDING_RADIX, round(accum.y) + carry, 0.0, 0.0);
 }
 
 // R16Float loads return y = 0, so one formula decodes both winding formats.

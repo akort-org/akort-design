@@ -143,7 +143,7 @@ fn fs_shadow_tint_knockout(@builtin(position) pos: vec4<f32>) -> @location(0) ve
     }
     let tint = clamp(u.color, vec4<f32>(0.0), vec4<f32>(1.0));
     // `tinted` of raster/exact/store.rs.
-    let color = vec4<f32>(tint.rgb * tint.a, tint.a);
+    let color = vec4<f32>(unfused3(tint.rgb * tint.a), tint.a);
     return target_color(store(color * units(vec4<u32>(shadow))));
 }
 

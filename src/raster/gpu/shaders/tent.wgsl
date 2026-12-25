@@ -41,9 +41,9 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32
 
 fn unit_integral(t: f32) -> f32 {
     let limited = clamp(t, -1.0, 1.0);
-    let rest = 1.0 - abs(limited);
+    let rest = unfused1(1.0 - abs(limited));
     let tail = unfused1(0.5 * unfused1(rest * rest));
-    return select(1.0 - tail, tail, limited < 0.0);
+    return unfused1(select(1.0 - tail, tail, limited < 0.0));
 }
 
 // `TurnedTent::along` in tent.rs; `along` and `across` hold a position and half a side.
@@ -52,22 +52,25 @@ fn turned_along(along: vec2<f32>, across: vec2<f32>, corner: f32) -> f32 {
     let last = along.y - along.x;
     let low = min(max(-1.0, first), last);
     let high = min(max(1.0, first), last);
-    let step = unfused1((high - low) * 0.25);
+    let step = unfused1(unfused1(high - low) * 0.25);
     var sum = 0.0;
     var total = 0.0;
     for (var point = 0u; point < 4u; point++) {
-        let middle = low + unfused1((f32(point) + 0.5) * step);
+        let middle = unfused1(low + unfused1(unfused1(f32(point) + 0.5) * step));
         let weight = unfused1(max(1.0 - abs(middle), 0.0) * step);
-        let into_corner = min(along.y - corner - abs(along.x + middle), 0.0);
+        let from_middle = unfused1(abs(along.x + middle));
+        let into_corner = min(unfused1(along.y - corner) - from_middle, 0.0);
         let square = unfused1(corner * corner) - unfused1(into_corner * into_corner);
-        let reach = across.y - corner + sqrt(max(square, 0.0));
-        sum += unfused1(weight * (unit_integral(across.x + reach) - unit_integral(across.x - reach)));
-        total += weight;
+        let reach = unfused1(unfused1(across.y - corner) + sqrt_exact(square));
+        let share = unfused1(unit_integral(across.x + reach) - unit_integral(across.x - reach));
+        sum = unfused1(sum + unfused1(weight * share));
+        total = unfused1(total + weight);
     }
     if total <= 0.0 {
         return 0.0;
     }
-    return unfused1(unfused1(sum / total) * (unit_integral(-low) - unit_integral(-high)));
+    let whole = unfused1(unit_integral(-low) - unit_integral(-high));
+    return unfused1(div_exact(sum, total) * whole);
 }
 
 // `TurnedTent::coverage` in tent.rs.
@@ -79,14 +82,15 @@ fn turned_coverage(at: vec2<i32>, s: u32) -> f32 {
         vec2<f32>(10.0, 14.0),
     );
     let line = lines[0];
-    let from_middle = vec2<f32>(at) + offsets[s] * 0.0625 - vec2<f32>(line.centre_distance, line.near_edge);
+    let middle = vec2<f32>(line.centre_distance, line.near_edge);
+    let from_middle = unfused2(unfused2(vec2<f32>(at) + offsets[s] * 0.0625) - middle);
     let axis = vec2<f32>(line.far_edge, line.gain);
     let across = vec2<f32>(
-        unfused1(from_middle.x * axis.x) + unfused1(from_middle.y * axis.y),
+        unfused1(unfused1(from_middle.x * axis.x) + unfused1(from_middle.y * axis.y)),
         line.weights.x,
     );
     let down = vec2<f32>(
-        unfused1(from_middle.y * axis.x) - unfused1(from_middle.x * axis.y),
+        unfused1(unfused1(from_middle.y * axis.x) - unfused1(from_middle.x * axis.y)),
         line.weights.y,
     );
     let corner = line.weights.z;
@@ -102,7 +106,7 @@ fn evaluate(texel: vec2<i32>, s: u32) -> f32 {
         return turned_coverage(texel - u.first, s);
     }
     if u.kind == KIND_TURNED_INNER {
-        return 1.0 - turned_coverage(texel - u.first, s);
+        return unfused1(1.0 - turned_coverage(texel - u.first, s));
     }
     let at = vec2<u32>(texel - u.first);
     let column = at.x * SAMPLES + s;
@@ -114,24 +118,24 @@ fn evaluate(texel: vec2<i32>, s: u32) -> f32 {
 
     let reach = lines[along].reach;
     let near = clamp(reach + vec4<f32>(lines[across].near_edge), vec4<f32>(0.0), vec4<f32>(2.0));
-    let rest = vec4<f32>(2.0) - near;
-    let area = select(
-        vec4<f32>(1.0) - unfused(0.5 * unfused(rest * rest)),
-        unfused(0.5 * unfused(near * near)),
+    let rest = unfused(vec4<f32>(2.0) - near);
+    let area = unfused(select(
+        vec4<f32>(1.0) - 0.5 * unfused(rest * rest),
+        0.5 * unfused(near * near),
         near < vec4<f32>(1.0),
-    );
-    let far_reach = select(vec4<f32>(2.0) - reach, reach, is_inner);
+    ));
+    let far_reach = unfused(select(vec4<f32>(2.0) - reach, reach, is_inner));
     let far = max(far_reach - vec4<f32>(lines[across].far_edge), vec4<f32>(0.0));
     let beyond = unfused(0.5 * unfused(far * far));
-    let value = select(max(area - beyond, vec4<f32>(0.0)), area + beyond, is_inner);
+    let value = unfused(select(max(area - beyond, vec4<f32>(0.0)), area + beyond, is_inner));
     let parts = unfused(lines[along].weights * value);
-    let sum = ((parts.x + parts.y) + parts.z) + parts.w;
+    let sum = unfused1(unfused1(unfused1(parts.x + parts.y) + parts.z) + parts.w);
 
     let gain = lines[along].gain;
     if is_inner {
-        return gain + unfused(vec4<f32>((1.0 - gain) * sum)).x;
+        return unfused1(gain + unfused1(unfused1(1.0 - gain) * sum));
     }
-    return unfused(vec4<f32>(gain * sum)).x;
+    return unfused1(gain * sum);
 }
 
 @fragment

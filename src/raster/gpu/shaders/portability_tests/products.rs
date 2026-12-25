@@ -1,4 +1,8 @@
-//! Finds float products that enter a sum without `unfused`; a driver may round product and sum once, or twice.
+//! Finds float operations that a driver may put into another order or round once instead of twice.
+//!
+//! WGSL lets a compiler fuse `a * b + c`, and take the operands of a chain of products or sums in any order.
+//! NVIDIA's multiplies `(a + b) * c` out as well. `unfused`, which is `min` with a bound that is never
+//! reached, ends such a chain.
 
 use std::collections::BTreeSet;
 
@@ -10,12 +14,37 @@ use wgpu::naga::{
 
 use super::{is_matrix, scalar_kind, visit};
 
-/// Where products hide behind a name, so that inlining may bring them into a sum.
+/// What a driver can see that a value is, also through a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Product,
+    Sum,
+    /// Not known to lie on a grid, such as whole numbers, on which sums and products are exact in any order.
+    Rounded,
+}
+
+const KINDS: [Kind; 3] = [Kind::Product, Kind::Sum, Kind::Rounded];
+
+/// An operand of a sum or a product that belongs to a chain, and the name of the offence.
+const CHAINS: [(Operation, Kind, &str); 4] = [
+    (Operation::Sum, Kind::Product, super::BARE_PRODUCT),
+    (Operation::Sum, Kind::Sum, super::BARE_SUM),
+    (Operation::Product, Kind::Product, super::PRODUCTS),
+    (Operation::Product, Kind::Sum, super::MULTIPLIED_OUT),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Sum,
+    Product,
+}
+
+/// Where the kinds hide behind a name, so that inlining may bring them into a chain.
 #[derive(Default, PartialEq, Clone)]
 pub(super) struct Products {
-    returned_by: BTreeSet<usize>,
+    returned_by: BTreeSet<(usize, Kind)>,
     /// Function and argument.
-    passed_to: BTreeSet<(usize, u32)>,
+    passed_to: BTreeSet<(usize, u32, Kind)>,
 }
 
 impl Products {
@@ -44,25 +73,31 @@ impl Products {
         }
     }
 
-    pub(super) fn enter_a_sum(
+    /// The names of the chains in a function.
+    pub(super) fn chains(
         &self,
         module: &Module,
         info: &FunctionInfo,
         function: &Function,
         handle: Option<Handle<Function>>,
-    ) -> bool {
+    ) -> BTreeSet<&'static str> {
         let scope = Scope::new(module, info, function, handle, self);
-        function.expressions.iter().any(|(_, expression)| {
-            let Expression::Binary {
-                op: BinaryOperator::Add | BinaryOperator::Subtract,
-                left,
-                right,
-            } = *expression
-            else {
-                return false;
+        let mut found = BTreeSet::new();
+        for (_, expression) in function.expressions.iter() {
+            let Some((operation, [left, right])) = scope.operation(expression) else {
+                continue;
             };
-            scope.is_float(left) && (scope.is_product(left) || scope.is_product(right))
-        })
+            let is_rounded = [left, right]
+                .iter()
+                .any(|side| scope.is(*side, Kind::Rounded));
+            for (of, kind, name) in CHAINS {
+                let is_in_chain = scope.is(left, kind) || scope.is(right, kind);
+                if of == operation && is_in_chain && (is_rounded || name == super::BARE_PRODUCT) {
+                    found.insert(name);
+                }
+            }
+        }
+        found
     }
 }
 
@@ -72,7 +107,7 @@ struct Scope<'a> {
     function: &'a Function,
     handle: Option<Handle<Function>>,
     known: &'a Products,
-    locals: BTreeSet<Handle<LocalVariable>>,
+    locals: BTreeSet<(Handle<LocalVariable>, Kind)>,
 }
 
 impl<'a> Scope<'a> {
@@ -94,15 +129,15 @@ impl<'a> Scope<'a> {
         loop {
             let mut locals = scope.locals.clone();
             for (local, variable) in function.local_variables.iter() {
-                if variable.init.is_some_and(|init| scope.is_product(init)) {
-                    locals.insert(local);
+                if let Some(init) = variable.init {
+                    locals.extend(scope.kinds(init).map(|kind| (local, kind)));
                 }
             }
             visit(&function.body, &mut |statement| {
                 if let Statement::Store { pointer, value } = *statement
-                    && scope.is_product(value)
+                    && let Some(local) = scope.local_behind(pointer)
                 {
-                    locals.extend(scope.local_behind(pointer));
+                    locals.extend(scope.kinds(value).map(|kind| (local, kind)));
                 }
             });
             if locals == scope.locals {
@@ -119,20 +154,26 @@ impl<'a> Scope<'a> {
                 arguments,
                 ..
             } => {
-                let products = (0..)
-                    .zip(arguments)
-                    .filter(|(_, value)| self.is_product(**value));
-                found
-                    .passed_to
-                    .extend(products.map(|(at, _)| (function.index(), at)));
+                for (at, value) in (0..).zip(arguments) {
+                    let kinds = self.kinds(*value);
+                    let passed = kinds.map(|kind| (function.index(), at, kind));
+                    found.passed_to.extend(passed);
+                }
             }
-            Statement::Return { value: Some(value) } if self.is_product(*value) => {
-                found
-                    .returned_by
-                    .extend(self.handle.map(|handle| handle.index()));
+            Statement::Return { value: Some(value) } => {
+                if let Some(handle) = self.handle {
+                    let kinds = self.kinds(*value);
+                    found
+                        .returned_by
+                        .extend(kinds.map(|kind| (handle.index(), kind)));
+                }
             }
             _ => {}
         });
+    }
+
+    fn kinds(&self, handle: Handle<Expression>) -> impl Iterator<Item = Kind> {
+        KINDS.into_iter().filter(move |kind| self.is(handle, *kind))
     }
 
     fn is_float(&self, handle: Handle<Expression>) -> bool {
@@ -151,21 +192,42 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// Whether a driver can see through `handle` to a product; one with a power of two is exact.
-    fn is_product(&self, handle: Handle<Expression>) -> bool {
-        match &self.function.expressions[handle] {
-            Expression::Binary {
-                op: BinaryOperator::Multiply,
-                left,
-                right,
-            } => {
-                let is_rounded = self.is_float(*left)
-                    && ![left, right].into_iter().any(|side| {
-                        is_matrix(self.module, self.info, *side)
-                            || is_power_of_two(self.module, &self.function.expressions, *side)
-                    });
-                is_rounded || self.is_product(*left) || self.is_product(*right)
+    /// A float sum or product and its operands; a product with a power of two is none, because it is exact.
+    fn operation(&self, expression: &Expression) -> Option<(Operation, [Handle<Expression>; 2])> {
+        let Expression::Binary { op, left, right } = *expression else {
+            return None;
+        };
+        let sides = [left, right];
+        if !self.is_float(left) {
+            return None;
+        }
+        match op {
+            BinaryOperator::Add | BinaryOperator::Subtract => Some((Operation::Sum, sides)),
+            BinaryOperator::Multiply => {
+                let is_plain = !sides.iter().any(|side| {
+                    is_matrix(self.module, self.info, *side)
+                        || is_power_of_two(self.module, &self.function.expressions, *side)
+                });
+                is_plain.then_some((Operation::Product, sides))
             }
+            _ => None,
+        }
+    }
+
+    /// Whether a driver can see through `handle` to a value of this kind.
+    fn is(&self, handle: Handle<Expression>, kind: Kind) -> bool {
+        let expressions = &self.function.expressions;
+        let expression = &expressions[handle];
+        if let Some((operation, _)) = self.operation(expression) {
+            match kind {
+                Kind::Product if operation == Operation::Product => return true,
+                Kind::Sum if operation == Operation::Sum => return true,
+                Kind::Product | Kind::Sum => return false,
+                Kind::Rounded => {}
+            }
+        }
+        match expression {
+            Expression::Binary { left, right, .. } => self.is(*left, kind) || self.is(*right, kind),
             Expression::Unary {
                 op: UnaryOperator::Negate,
                 expr: inner,
@@ -178,22 +240,86 @@ impl<'a> Scope<'a> {
             | Expression::Access { base: inner, .. }
             | Expression::AccessIndex { base: inner, .. }
             | Expression::Splat { value: inner, .. }
-            | Expression::Swizzle { vector: inner, .. } => self.is_product(*inner),
+            | Expression::Swizzle { vector: inner, .. } => self.is(*inner, kind),
             Expression::Select { accept, reject, .. } => {
-                self.is_product(*accept) || self.is_product(*reject)
+                self.is(*accept, kind) || self.is(*reject, kind)
             }
             Expression::Compose { components, .. } => {
-                components.iter().any(|part| self.is_product(*part))
+                components.iter().any(|part| self.is(*part, kind))
             }
-            Expression::Load { pointer } => self
-                .local_behind(*pointer)
-                .is_some_and(|local| self.locals.contains(&local)),
-            Expression::CallResult(function) => self.known.returned_by.contains(&function.index()),
-            Expression::FunctionArgument(at) => self
-                .handle
-                .is_some_and(|handle| self.known.passed_to.contains(&(handle.index(), *at))),
-            _ => false,
+            Expression::Load { pointer } => match self.local_behind(*pointer) {
+                Some(local) => self.locals.contains(&(local, kind)),
+                None => kind == Kind::Rounded,
+            },
+            Expression::CallResult(function) => {
+                self.known.returned_by.contains(&(function.index(), kind))
+            }
+            Expression::FunctionArgument(at) => match self.handle {
+                Some(handle) => self.known.passed_to.contains(&(handle.index(), *at, kind)),
+                None => kind == Kind::Rounded,
+            },
+            _ => kind == Kind::Rounded && self.is_rounded(expression),
         }
+    }
+
+    /// [`Kind::Rounded`] for what hides the other kinds.
+    fn is_rounded(&self, expression: &Expression) -> bool {
+        match expression {
+            Expression::Literal(literal) => !is_on_grid(literal),
+            Expression::Constant(constant) => {
+                let init = self.module.constants[*constant].init;
+                has_rounded_literal(self.module, init)
+            }
+            Expression::ZeroValue(_) => false,
+            Expression::Math {
+                fun:
+                    MathFunction::Floor
+                    | MathFunction::Ceil
+                    | MathFunction::Round
+                    | MathFunction::Trunc
+                    | MathFunction::Sign,
+                ..
+            } => false,
+            Expression::Math {
+                fun: MathFunction::Min | MathFunction::Max | MathFunction::Clamp,
+                arg,
+                arg1,
+                arg2,
+                ..
+            } => {
+                let sides = [Some(*arg), *arg1, *arg2];
+                sides
+                    .into_iter()
+                    .flatten()
+                    .any(|side| self.is(side, Kind::Rounded))
+            }
+            // Whole numbers.
+            Expression::As { expr, .. } => self.is_float(*expr) && self.is(*expr, Kind::Rounded),
+            _ => true,
+        }
+    }
+}
+
+/// Whether a number is a multiple of 1/65,536 that leaves room for its products.
+fn is_on_grid(literal: &Literal) -> bool {
+    match literal {
+        Literal::F32(value) => (value * 65_536.0).fract() == 0.0 && value.abs() <= 4096.0,
+        _ => true,
+    }
+}
+
+fn has_rounded_literal(module: &Module, handle: Handle<Expression>) -> bool {
+    match &module.global_expressions[handle] {
+        Expression::Literal(literal) => !is_on_grid(literal),
+        Expression::Constant(constant) => {
+            has_rounded_literal(module, module.constants[*constant].init)
+        }
+        Expression::Splat { value, .. } => has_rounded_literal(module, *value),
+        Expression::Compose { components, .. } => components
+            .iter()
+            .any(|part| has_rounded_literal(module, *part)),
+        Expression::ZeroValue(_) => false,
+        _ => true,
     }
 }
 

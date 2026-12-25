@@ -107,7 +107,7 @@ fn mask_byte(p: vec4<u32>) -> u32 {
     let premultiplied = read_units(p, (u.flags & LAYER_FLAG_HALF_FLOAT) != 0u);
     // The square of a half float is exact.
     let weighted = unfused(unfused(premultiplied * premultiplied) * vec4<f32>(0.299, 0.587, 0.114, 0.0));
-    let root = sqrt_exact((weighted.r + weighted.g) + weighted.b);
+    let root = sqrt_exact(unfused1(weighted.r + weighted.g) + weighted.b);
     return store(vec4<f32>(root * premultiplied.a)).r;
 }
 

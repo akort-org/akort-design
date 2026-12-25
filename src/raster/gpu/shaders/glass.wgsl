@@ -95,8 +95,8 @@ fn tent(middle: vec2<i32>, along: vec2<i32>, weighed: u32, s: u32) -> vec4<f32> 
     var sum = read_tap(middle, along, taps[0], weighed, s);
     for (var pair = 1; pair <= i32(b.pairs); pair++) {
         let near = along * (2 * pair - 1);
-        sum += read_tap(middle - near, -along, taps[pair], weighed, s);
-        sum += read_tap(middle + near, along, taps[pair], weighed, s);
+        sum = unfused(sum + read_tap(middle - near, -along, taps[pair], weighed, s));
+        sum = unfused(sum + read_tap(middle + near, along, taps[pair], weighed, s));
     }
     return sum;
 }
@@ -204,8 +204,8 @@ fn boxed(at: vec2<i32>, along: vec2<i32>, lines: u32, others: u32, is_first: boo
                 parts += parts_at(at + along * away, across, other, is_first, s) * share;
             }
             if held > 0u {
-                sum += unfused(sampled(parts, b.is_export) * tap.weight);
-                weight += unfused1(tap.weight * (f32(held) * 0.00390625));
+                sum = unfused(sum + unfused(sampled(parts, b.is_export) * tap.weight));
+                weight = unfused1(weight + unfused1(tap.weight * (f32(held) * 0.00390625)));
             }
         }
     }

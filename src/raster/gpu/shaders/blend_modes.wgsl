@@ -28,11 +28,11 @@ fn color_burn(s: f32, d: f32, sa: f32, da: f32) -> f32 {
     if d >= da {
         return unfused1(sa * da);
     }
-    let distance = unfused1((da - d) * sa);
+    let distance = unfused1(unfused1(da - d) * sa);
     if distance >= unfused1(s * da) {
         return 0.0;
     }
-    return unfused1(sa * (da - div_exact(distance, s)));
+    return unfused1(sa * unfused1(da - div_exact(distance, s)));
 }
 
 fn color_dodge(s: f32, d: f32, sa: f32, da: f32) -> f32 {
@@ -40,7 +40,7 @@ fn color_dodge(s: f32, d: f32, sa: f32, da: f32) -> f32 {
         return 0.0;
     }
     let light = unfused1(d * sa);
-    let room = sa - s;
+    let room = unfused1(sa - s);
     if light >= unfused1(room * da) {
         return unfused1(sa * da);
     }
@@ -49,7 +49,7 @@ fn color_dodge(s: f32, d: f32, sa: f32, da: f32) -> f32 {
 
 fn hard_light(s: vec3<f32>, d: vec3<f32>, sa: f32, da: f32) -> vec3<f32> {
     let dark = 2.0 * unfused3(s * d);
-    let rest = unfused3((vec3<f32>(da) - d) * (vec3<f32>(sa) - s));
+    let rest = unfused3(unfused3(vec3<f32>(da) - d) * unfused3(vec3<f32>(sa) - s));
     let light = vec3<f32>(unfused1(sa * da)) - 2.0 * rest;
     return select(light, dark, 2.0 * s <= vec3<f32>(sa));
 }
@@ -60,17 +60,17 @@ fn soft_light(s: f32, d: f32, sa: f32, da: f32) -> f32 {
     if d < da {
         m = div_exact(d, da);
     }
-    let bias = 2.0 * s - sa;
+    let bias = unfused1(2.0 * s - sa);
     if bias > 0.0 {
-        return unfused1(d * (sa + unfused1(bias * (1.0 - m))));
+        return unfused1(d * unfused1(sa + unfused1(bias * unfused1(1.0 - m))));
     }
-    let root = unfused1(unfused1(da * bias) * (sqrt_exact(m) - m));
+    let root = unfused1(unfused1(da * bias) * unfused1(sqrt_exact(m) - m));
     return max(unfused1(d * sa) + root, 0.0);
 }
 
 fn lum(c: vec3<f32>) -> f32 {
     let parts = unfused3(c * vec3<f32>(0.3, 0.59, 0.11));
-    return (parts.r + parts.g) + parts.b;
+    return unfused1(unfused1(parts.r + parts.g) + parts.b);
 }
 
 fn min_channel(c: vec3<f32>) -> f32 {
@@ -82,7 +82,7 @@ fn max_channel(c: vec3<f32>) -> f32 {
 }
 
 fn sat(c: vec3<f32>) -> f32 {
-    return max_channel(c) - min_channel(c);
+    return unfused1(max_channel(c) - min_channel(c));
 }
 
 // W3C ClipColor for colours up to `limit = sa * da`.
@@ -92,16 +92,18 @@ fn clip_color(c: vec3<f32>, limit: f32) -> vec3<f32> {
     let hi = max_channel(c);
     var clipped = c;
     if lo < 0.0 && l > lo {
-        clipped = vec3<f32>(l) + unfused3((clipped - vec3<f32>(l)) * div_exact(l, l - lo));
+        let rest = unfused3(clipped - vec3<f32>(l));
+        clipped = unfused3(vec3<f32>(l) + unfused3(rest * div_exact(l, l - lo)));
     }
     if hi > limit && hi > l {
-        clipped = vec3<f32>(l) + unfused3((clipped - vec3<f32>(l)) * div_exact(limit - l, hi - l));
+        let rest = unfused3(clipped - vec3<f32>(l));
+        clipped = unfused3(vec3<f32>(l) + unfused3(rest * div_exact(limit - l, hi - l)));
     }
     return clamp(clipped, vec3<f32>(0.0), vec3<f32>(limit));
 }
 
 fn set_lum(c: vec3<f32>, l: f32, limit: f32) -> vec3<f32> {
-    return clip_color(c + vec3<f32>(l - lum(c)), limit);
+    return clip_color(unfused3(c + vec3<f32>(unfused1(l - lum(c)))), limit);
 }
 
 // The scale of `c` does not matter.
@@ -133,7 +135,7 @@ fn blend_term(mode: u32, s: vec3<f32>, d: vec3<f32>, sa: f32, da: f32) -> vec3<f
         }
         case BLEND_LINEAR_BURN: {
             // Below 0 where the mix of both sides is not: only the store ends the sum at 0.
-            return (sd + ds) - vec3<f32>(both);
+            return unfused3(sd + ds) - vec3<f32>(both);
         }
         case BLEND_COLOR_BURN: {
             return vec3<f32>(
@@ -216,10 +218,11 @@ fn blend_on_card(mode: u32, s: vec4<u32>, d: vec4<u32>) -> vec4<u32> {
 fn blend_in_shader(mode: u32, s: vec4<f32>, d: vec4<f32>) -> vec4<u32> {
     var term = vec3<f32>(0.0);
     if s.a > 0.0 && d.a > 0.0 {
-        term = blend_term(mode, s.rgb, d.rgb, s.a, d.a);
+        term = unfused3(blend_term(mode, s.rgb, d.rgb, s.a, d.a));
     }
-    let alone = unfused3(s.rgb * (1.0 - d.a)) + unfused3(d.rgb * (1.0 - s.a));
-    return store(vec4<f32>(alone + term, s.a + unfused1(d.a * (1.0 - s.a))));
+    let clear = unfused1(1.0 - s.a);
+    let alone = unfused3(unfused3(s.rgb * unfused1(1.0 - d.a)) + unfused3(d.rgb * clear));
+    return store(vec4<f32>(alone + term, s.a + unfused1(d.a * clear)));
 }
 
 // For fills and shadows. Both colours are stored bytes; rgb may exceed alpha and stays that way.

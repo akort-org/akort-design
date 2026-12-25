@@ -24,6 +24,15 @@ pub(in crate::raster) struct Backdrop {
     pub(in crate::raster) beyond: DisplayList,
 }
 
+/// The box that cuts what lies beside a glass in a round clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::raster) struct Cut {
+    /// In the scene.
+    pub(in crate::raster) bounds: [f32; 4],
+    /// Whether black lies beyond its left, upper, right and lower side; else nothing does.
+    pub(in crate::raster) is_black: [bool; 4],
+}
+
 /// Where a command has to draw to count; Figma leaves out what only touches the box of a glass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::raster) enum Reach {
@@ -34,7 +43,7 @@ pub(in crate::raster) enum Reach {
 }
 
 impl DisplayList {
-    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart. `cut` is the box in the scene that cuts what lies beyond.
+    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart. `cut` is for what lies beyond.
     ///
     /// Of the layers that are still open only the opacity counts, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
     pub(in crate::raster) fn backdrop(
@@ -42,7 +51,7 @@ impl DisplayList {
         end: usize,
         area: [f32; 4],
         page: ColorRgba,
-        (splits, cut): (bool, Option<[f32; 4]>),
+        (splits, cut): (bool, Option<Cut>),
         budget: &RequestMemoryBudget,
         mut touches: impl FnMut(&Self, &PaintCmd, Reach) -> bool,
     ) -> DesignResult<Backdrop> {
@@ -64,10 +73,14 @@ impl DisplayList {
             .copy(start..end, end, &mut |cmd| touches(self, cmd, Reach::Box))?;
         let inside = inside.finish();
         let mut beyond = builder()?;
-        if cut.is_some() {
-            // Read from the dialogs of sds: what the cut takes is black there. Open: in some halves of a tile, and above the glasses of 522:11573 and 522:11608, it is clear.
-            push_ground(&mut beyond, area, ColorRgba::new(0.0, 0.0, 0.0, 1.0))?;
+        for side in 0..4 {
+            if let Some(cut) = cut.filter(|cut| cut.is_black[side]) {
+                let mut strip = area;
+                strip[(side + 2) % 4] = cut.bounds[side];
+                push_ground(&mut beyond, strip, ColorRgba::new(0.0, 0.0, 0.0, 1.0))?;
+            }
         }
+        let cut = cut.map(|cut| cut.bounds);
         self.fill_endlessly(&mut beyond, end, area)?;
         if let Some(underlay) = self.underlay.as_deref() {
             let all = underlay.commands.len();

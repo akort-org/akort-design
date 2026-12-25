@@ -414,3 +414,14 @@ fn a_gaussian_shadow_is_the_same_flat_ink_in_the_middle_and_fades_monotonically(
     assert!((alpha[512 - 300] - 0.022).abs() < 0.006, "{}", alpha[212]);
     assert!(alpha.windows(2).all(|two| two[0] <= two[1] + 0.005));
 }
+
+/// The glasses of sds and of carbon 57561:3504 @1x.
+#[test]
+fn whole_edges_tie_at_a_blur_of_8_texels_but_not_at_170() {
+    let glass = |radius| Lattice::of_glass(BlurKernel::Tent, radius, true, true);
+    for edge in [24.0, 806.0, 1093.0, 1648.0] {
+        assert!(glass(8.0).ties_at(edge), "{edge}");
+        assert!(!glass(8.0).ties_at(edge + 0.3), "{edge}");
+        assert!(!glass(170.0).ties_at(edge), "{edge}");
+    }
+}

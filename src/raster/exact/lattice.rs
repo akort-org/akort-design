@@ -138,6 +138,18 @@ impl Lattice {
         self.cell_texels() / self.per_cell as f64
     }
 
+    /// Whether a side of a box at this place on the canvas lies halfway between two places of the grid of 1/256 cell in every pass.
+    pub fn ties_at(self, edge: f64) -> bool {
+        const SLACK: f64 = 1e-3;
+        // The middle of a tile lies on the grid.
+        let parts = f64::from(SHARE_ONE) / self.cell_texels();
+        let offsets = SAMPLE_OFFSETS_SIXTEENTHS.map(|at| (f64::from(at[0]) - 8.0) / 16.0);
+        offsets.iter().all(|offset| {
+            let place = (edge - offset) * parts;
+            (place - place.floor() - 0.5).abs() < SLACK
+        })
+    }
+
     /// The same cells for a picture with one texel for each.
     pub fn straight(self) -> Self {
         Self {

@@ -18,7 +18,7 @@ pub(crate) mod record_strokes;
 pub(crate) mod record_text;
 mod rounded_rects;
 
-pub(in crate::raster) use backdrop::{Backdrop, Reach};
+pub(in crate::raster) use backdrop::{Backdrop, Cut, Reach};
 pub(crate) use constant_paint::straight_color;
 pub(in crate::raster) use fading_fills::FadingFill;
 pub use path_data::{

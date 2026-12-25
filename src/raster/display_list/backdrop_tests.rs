@@ -351,8 +351,18 @@ fn beyond_a_glass_in_a_round_clip_a_wider_box_cuts_all_but_the_fill_of_the_frame
     });
     let budget = RequestMemoryBudget::new(1024 * 1024);
     let cut = [5.0, 5.0, 45.0, 45.0];
-    let found = list.backdrop(4, AREA, PAGE, (true, Some(cut)), &budget, |_, _, _| true);
-    let beyond = found.unwrap().beyond;
+    let beyond = |is_black| {
+        let bounds = cut;
+        let cut = Some(Cut { bounds, is_black });
+        let found = list.backdrop(4, AREA, PAGE, (true, cut), &budget, |_, _, _| true);
+        found.unwrap().beyond
+    };
+    let clear = beyond([false; 4]);
+    assert_eq!(
+        command_tags(&clear),
+        ["clip", "fill", "unclip", "fill", "clip", "fill", "unclip"]
+    );
+    let beyond = beyond([false, true, false, false]);
     assert_eq!(
         command_tags(&beyond),
         [
@@ -371,6 +381,6 @@ fn beyond_a_glass_in_a_round_clip_a_wider_box_cuts_all_but_the_fill_of_the_frame
     };
     assert_eq!(
         [0, 1, 2, 4, 5, 6].map(bounds),
-        [AREA, cut, NEAR, AREA, cut, NEAR]
+        [[0.0, 0.0, 50.0, 5.0], cut, NEAR, AREA, cut, NEAR]
     );
 }

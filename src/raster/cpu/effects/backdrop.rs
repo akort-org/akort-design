@@ -11,7 +11,7 @@ use crate::ir::Transform2D;
 use crate::limits::MemoryReservation;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
-use crate::raster::display_list::{Backdrop, DisplayList, PathData, Reach};
+use crate::raster::display_list::{Backdrop, Cut, DisplayList, PathData, Reach};
 use crate::raster::effects::CanvasPage;
 use crate::raster::exact::lattice::{
     BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells, Wanted,
@@ -169,10 +169,14 @@ impl CpuTinySkiaBackend<'_> {
             let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
             boxes.map(|area| Toucher::new(list, ts, (self.eff_scale, self.look.kernel), size, area))
         });
-        // Read from the edges of the dialogs of sds.
+        // Read from the glasses of carbon 57561:3504, which leave nothing beyond the cut, and of the dialogs of sds. Their sides are all ties, which the card decides along the side: mostly for black, but not above those of 522:11573 and 522:11608.
         let cut = blur.is_in_round_clip.then(|| {
             let [x, y] = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
-            [seen[0] - x, seen[1] - y, seen[2] + x, seen[3] + y].map(|v| v as f32)
+            let bounds = [seen[0] - x, seen[1] - y, seen[2] + x, seen[3] + y];
+            Cut {
+                bounds: bounds.map(|v| v as f32),
+                is_black: glass.map(|edge| inside.ties_at(edge)),
+            }
         });
         let backdrop = dl.backdrop(
             below,

@@ -16,7 +16,7 @@ use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
 use crate::split_io::disambiguate_filename;
 use crate::split_io::split_import::{
-    BudgetedEditPlan, apply_promoted_components, is_top_level_on_page,
+    BudgetedEditPlan, ComponentPlaces, apply_promoted_components, is_top_level_on_page,
     validate_document_budgets_with_limits,
 };
 use crate::traits::DesignFormatter;
@@ -223,6 +223,7 @@ pub fn sync_back_with_budget(
             used_component_names,
             used_page_names,
             preservation_ref: preservation_ref.clone(),
+            places: ComponentPlaces::new(edited_doc, limits.max_ast_depth),
             max_ast_depth: limits.max_ast_depth,
         };
 

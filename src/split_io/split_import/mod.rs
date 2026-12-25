@@ -13,6 +13,7 @@ use crate::split_io::{
 use crate::traits::DesignFormatter;
 
 mod assets_promote;
+mod component_places;
 mod partition;
 mod uses;
 
@@ -26,10 +27,8 @@ use uses::wire_module_uses;
 pub(crate) use assets_promote::{
     SeenAssets, apply_promoted_components, is_streamed_asset_path, resolve_store_assets,
 };
-pub(crate) use partition::{
-    has_extracted_ancestor_checked, has_extracted_component_ancestor_checked, is_top_level_on_page,
-    should_extract_component_checked, validate_document_budgets_with_limits,
-};
+pub(crate) use component_places::ComponentPlaces;
+pub(crate) use partition::{is_top_level_on_page, validate_document_budgets_with_limits};
 pub(crate) use uses::{
     build_component_name_index, disambiguate_alias, merge_page_uses_preserving_ownership,
     merge_uses_preserving_aliases, page_uses_need_alias_update, resolve_component_target_module,
@@ -201,6 +200,7 @@ pub fn split_import_with_budget(
         modules.insert(tokens_path, module);
     }
 
+    let places = ComponentPlaces::new(doc, max_ast_depth);
     let ordered_node_ids = discover_traversal_order(doc, max_ast_depth)?;
     let mut component_roots = Vec::new();
     let mut artboard_roots = Vec::new();
@@ -209,9 +209,7 @@ pub fn split_import_with_budget(
         let Some(node) = doc.nodes.get(node_id) else {
             continue;
         };
-        if !has_extracted_component_ancestor_checked(doc, node_id, max_ast_depth)?
-            && should_extract_component_checked(doc, node_id, max_ast_depth)?
-        {
+        if !places.has_extracted_component_above(node_id)? && places.should_extract(node_id)? {
             if !is_top_level_on_page(doc, node_id)
                 && let Some(parent_id) = &node.parent
                 && doc.nodes.contains_key(parent_id)
@@ -219,7 +217,7 @@ pub fn split_import_with_budget(
                 promoted_section_components.insert(node_id.clone(), parent_id.clone());
             }
             component_roots.push(node_id.clone());
-        } else if !has_extracted_ancestor_checked(doc, node_id, max_ast_depth)?
+        } else if !places.has_extracted_above(node_id)?
             && node.is_artboard
             && is_top_level_on_page(doc, node_id)
         {

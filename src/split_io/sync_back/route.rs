@@ -9,10 +9,7 @@ use crate::ir::{
 };
 use crate::linker::strip_collection_prefix;
 use crate::split_io::disambiguate_filename;
-use crate::split_io::split_import::{
-    has_extracted_ancestor_checked, has_extracted_component_ancestor_checked,
-    should_extract_component_checked,
-};
+use crate::split_io::split_import::ComponentPlaces;
 
 pub(super) struct ProjectIndex {
     pub node_id_to_module: BTreeMap<NodeId, String>,
@@ -35,20 +32,21 @@ pub(super) struct SyncRouter<'a> {
     pub used_component_names: BTreeSet<String>,
     pub used_page_names: BTreeSet<String>,
     pub preservation_ref: Option<String>,
+    pub places: ComponentPlaces<'a>,
     pub max_ast_depth: usize,
 }
 
 impl SyncRouter<'_> {
     pub(super) fn should_extract_component(&self, node_id: &NodeId) -> DesignResult<bool> {
-        should_extract_component_checked(self.edited_doc, node_id, self.max_ast_depth)
+        self.places.should_extract(node_id)
     }
 
     pub(super) fn has_extracted_component_ancestor(&self, node_id: &NodeId) -> DesignResult<bool> {
-        has_extracted_component_ancestor_checked(self.edited_doc, node_id, self.max_ast_depth)
+        self.places.has_extracted_component_above(node_id)
     }
 
     pub(super) fn has_extracted_ancestor(&self, node_id: &NodeId) -> DesignResult<bool> {
-        has_extracted_ancestor_checked(self.edited_doc, node_id, self.max_ast_depth)
+        self.places.has_extracted_above(node_id)
     }
 
     pub(super) fn ensure_default_page_module(&mut self) -> String {

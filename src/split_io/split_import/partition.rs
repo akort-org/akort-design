@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{AkDesignDocument, NodeId, NodeKind, OverrideValue};
+use crate::ir::{AkDesignDocument, NodeId, NodeKind};
 use crate::limits::DesignLimits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,7 +10,7 @@ pub(crate) struct DocumentBudgetSummary {
     pub max_ast_depth: usize,
 }
 
-fn max_ast_depth_error(actual: usize, max_ast_depth: usize) -> DesignError {
+pub(super) fn max_ast_depth_error(actual: usize, max_ast_depth: usize) -> DesignError {
     DesignError::LimitExceeded {
         limit: "MAX_AST_DEPTH",
         actual: actual as u64,
@@ -194,167 +194,6 @@ pub(crate) fn is_top_level_on_page(doc: &AkDesignDocument, node_id: &NodeId) -> 
     }
 }
 
-fn is_instanced_outside_page_container_checked(
-    doc: &AkDesignDocument,
-    comp_root_id: &NodeId,
-    max_ast_depth: usize,
-) -> DesignResult<bool> {
-    let Some(comp_root) = doc.nodes.get(comp_root_id) else {
-        return Ok(false);
-    };
-    let mut target_ids: BTreeSet<&NodeId> = BTreeSet::from([comp_root_id]);
-    if comp_root.kind == NodeKind::ComponentSet {
-        let mut stack: Vec<(&NodeId, usize)> =
-            comp_root.children.iter().map(|id| (id, 1)).collect();
-        let mut seen: BTreeSet<&NodeId> = BTreeSet::from([comp_root_id]);
-        while let Some((desc_id, depth)) = stack.pop() {
-            let Some(desc) = doc.nodes.get(desc_id) else {
-                continue;
-            };
-            if depth > max_ast_depth {
-                return Err(max_ast_depth_error(depth, max_ast_depth));
-            }
-            if !seen.insert(desc_id) {
-                continue;
-            }
-            if desc.kind == NodeKind::Component {
-                target_ids.insert(desc_id);
-            }
-            let next_depth = depth.saturating_add(1);
-            for child_id in &desc.children {
-                stack.push((child_id, next_depth));
-            }
-        }
-    }
-
-    let mut target_keys: BTreeSet<&str> = BTreeSet::new();
-    for &tid in &target_ids {
-        target_keys.insert(tid.as_str());
-        if let Some(node) = doc.nodes.get(tid) {
-            if let Some(sid) = &node.source_id {
-                target_keys.insert(sid.as_str());
-            }
-            if !node.name.is_empty() {
-                target_keys.insert(node.name.as_str());
-            }
-        }
-    }
-
-    let mut comp_ancestors: BTreeSet<&NodeId> = BTreeSet::new();
-    let mut owner_top_level_artboard: Option<&NodeId> = None;
-    {
-        let mut cur = comp_root.parent.as_ref();
-        let mut depth = 0usize;
-        while let Some(anc_id) = cur {
-            if anc_id == comp_root_id || !comp_ancestors.insert(anc_id) {
-                break;
-            }
-            let Some(anc) = doc.nodes.get(anc_id) else {
-                break;
-            };
-            depth = depth.saturating_add(1);
-            if depth > max_ast_depth {
-                return Err(max_ast_depth_error(depth, max_ast_depth));
-            }
-            if owner_top_level_artboard.is_none()
-                && anc.is_artboard
-                && is_top_level_on_page(doc, anc_id)
-            {
-                owner_top_level_artboard = Some(anc_id);
-            }
-            cur = anc.parent.as_ref();
-        }
-    }
-
-    for (inst_id, inst) in &doc.nodes {
-        if inst.kind != NodeKind::Instance {
-            continue;
-        }
-        let matches_ref = |comp_ref: &NodeId| {
-            let raw = comp_ref.as_str();
-            target_keys.contains(raw)
-                || raw
-                    .split_once("::")
-                    .or_else(|| raw.split_once('.'))
-                    .is_some_and(|(_, sym)| target_keys.contains(sym))
-        };
-        let matches_target = inst.component_id.as_ref().is_some_and(matches_ref)
-            || inst.instance_overrides.iter().any(|ov| {
-                matches!(&ov.value, OverrideValue::ComponentSwap(comp_ref) if matches_ref(comp_ref))
-            });
-        if !matches_target {
-            continue;
-        }
-
-        let mut ancestors: Vec<&NodeId> = Vec::new();
-        let mut visited: BTreeSet<&NodeId> = BTreeSet::from([inst_id]);
-        let mut cur = inst.parent.as_ref();
-        let mut depth = 0usize;
-        let mut inside_self = false;
-        while let Some(anc_id) = cur {
-            if anc_id == comp_root_id {
-                inside_self = true;
-                break;
-            }
-            if !visited.insert(anc_id) {
-                break;
-            }
-            let Some(anc) = doc.nodes.get(anc_id) else {
-                break;
-            };
-            depth = depth.saturating_add(1);
-            if depth > max_ast_depth {
-                return Err(max_ast_depth_error(depth, max_ast_depth));
-            }
-            ancestors.push(anc_id);
-            cur = anc.parent.as_ref();
-        }
-        if inside_self {
-            continue;
-        }
-
-        let external_container = if let Some(owner_artboard) = owner_top_level_artboard {
-            !ancestors.contains(&owner_artboard)
-                || ancestors.iter().any(|&anc_id| {
-                    anc_id != owner_artboard
-                        && doc.nodes.get(anc_id).is_some_and(|anc| {
-                            matches!(anc.kind, NodeKind::Component | NodeKind::ComponentSet)
-                                && !comp_ancestors.contains(&anc_id)
-                        })
-                })
-        } else {
-            ancestors.iter().any(|&anc_id| {
-                doc.nodes.get(anc_id).is_some_and(|anc| {
-                    (anc.is_artboard && is_top_level_on_page(doc, anc_id))
-                        || matches!(anc.kind, NodeKind::Component | NodeKind::ComponentSet)
-                })
-            })
-        };
-        if external_container {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
-}
-
-pub(crate) fn should_extract_component_checked(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    max_ast_depth: usize,
-) -> DesignResult<bool> {
-    let Some(node) = doc.nodes.get(node_id) else {
-        return Ok(false);
-    };
-    if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
-        return Ok(false);
-    }
-    if is_top_level_on_page(doc, node_id) {
-        return Ok(true);
-    }
-    is_instanced_outside_page_container_checked(doc, node_id, max_ast_depth)
-}
-
 pub(super) fn discover_traversal_order(
     doc: &AkDesignDocument,
     max_ast_depth: usize,
@@ -397,54 +236,6 @@ fn dfs_order_iterative(
         }
     }
     Ok(())
-}
-
-fn has_matching_ancestor_checked(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    include_top_level_artboards: bool,
-    max_ast_depth: usize,
-) -> DesignResult<bool> {
-    let mut visited = BTreeSet::new();
-    let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
-    let mut depth = 0usize;
-    while let Some(parent_id) = current {
-        if !visited.insert(parent_id.clone()) {
-            break;
-        }
-        let Some(parent_node) = doc.nodes.get(parent_id) else {
-            break;
-        };
-        depth = depth.saturating_add(1);
-        if depth > max_ast_depth {
-            return Err(max_ast_depth_error(depth, max_ast_depth));
-        }
-        if (include_top_level_artboards
-            && parent_node.is_artboard
-            && is_top_level_on_page(doc, parent_id))
-            || should_extract_component_checked(doc, parent_id, max_ast_depth)?
-        {
-            return Ok(true);
-        }
-        current = parent_node.parent.as_ref();
-    }
-    Ok(false)
-}
-
-pub(crate) fn has_extracted_component_ancestor_checked(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    max_ast_depth: usize,
-) -> DesignResult<bool> {
-    has_matching_ancestor_checked(doc, node_id, false, max_ast_depth)
-}
-
-pub(crate) fn has_extracted_ancestor_checked(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    max_ast_depth: usize,
-) -> DesignResult<bool> {
-    has_matching_ancestor_checked(doc, node_id, true, max_ast_depth)
 }
 
 pub(super) fn collect_subtree_ids(

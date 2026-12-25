@@ -113,6 +113,14 @@ pub(super) fn settle_content_blurs(
     let Some(shown) = box_of_silhouette(&ctx.builder, cut) else {
         return Ok(());
     };
+    if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+        let message = "the background blur of a text is approximate towards its edges: it reads the box of the letters, and Figma one a little larger";
+        ctx.emit_diag(
+            "BlurContentApproximated",
+            node.id.as_str(),
+            message.to_owned(),
+        )?;
+    }
     let is_rect = is_one_rect(ctx, cut);
     let path = ctx.builder.push_path(PathData::rect(shown))?;
     for command in ctx.builder.commands.iter_mut().skip(start) {

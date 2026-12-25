@@ -29,7 +29,7 @@ pub const LATTICE_WGSL: &str = concat!(
     include_str!("blend_modes.wgsl"),
     include_str!("lattice.wgsl")
 );
-pub const PICTURE_WGSL: &str = include_str!("picture.wgsl");
+pub const PICTURE_WGSL: &str = concat!(include_str!("exact.wgsl"), include_str!("picture.wgsl"));
 pub const GLASS_WGSL: &str = concat!(include_str!("exact.wgsl"), include_str!("glass.wgsl"));
 pub const TENT_WGSL: &str = concat!(
     include_str!("exact.wgsl"),

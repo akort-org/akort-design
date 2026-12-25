@@ -47,9 +47,14 @@ fn unit_quotient(sampled: vec4<u32>) -> vec4<f32> {
     return first + (second + third);
 }
 
+// The 65535ths of bytes in 65,536 parts, halves up.
+fn linear_read(parts: vec4<u32>) -> vec4<u32> {
+    return (parts * 257u + vec4<u32>(0x8000u)) >> vec4<u32>(16u);
+}
+
 // `sampled` in store.rs: what a linear sampler reads for bytes in 65,536 parts.
 fn sampled(parts: vec4<u32>, is_export: u32) -> vec4<f32> {
-    let read = (parts * 257u + vec4<u32>(0x8000u)) >> vec4<u32>(16u);
+    let read = linear_read(parts);
     if is_export == 0u {
         return unit_quotient(read);
     }

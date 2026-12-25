@@ -61,6 +61,8 @@ pub struct Lattice {
     per_cell: i64,
     /// Whether the picture has as many texels as it may.
     is_full: bool,
+    /// Whether the mean of a cell may lean to one side.
+    leans: bool,
     /// Of the blur, in [`RADIUS_PARTS`].
     radius: i64,
 }
@@ -81,7 +83,11 @@ impl Lattice {
     ///
     /// The content of a round clip, and all that lies behind a glass that goes through a layer or a mask, is drawn into a picture that is still to be reduced.
     pub fn of_glass(radius: f64, is_straight: bool, is_in_round_clip: bool) -> Self {
-        let lattice = Self::new(radius);
+        // Read from the dialogs of sds: the lean of shadows and blurred layers is not there.
+        let lattice = Self {
+            leans: false,
+            ..Self::new(radius)
+        };
         if is_straight && !is_in_round_clip {
             lattice.straight()
         } else {
@@ -116,6 +122,7 @@ impl Lattice {
             inside,
             per_cell,
             is_full,
+            leans: true,
             radius,
         }
     }
@@ -125,7 +132,8 @@ impl Lattice {
     /// Where the jitter ends halfway between two places of a tap, the mean of a cell leans to one side, which decides the ties.
     fn halves(self, sixteenths: u8) -> [u32; 2] {
         let jitter = (i64::from(sixteenths) - 8) * self.inside;
-        let is_tie = self.is_full && self.per_cell == 2 && jitter.rem_euclid(32) == 16;
+        let is_tie =
+            self.leans && self.is_full && self.per_cell == 2 && jitter.rem_euclid(32) == 16;
         if !is_tie {
             return [LEAN_ONE / 2; 2];
         }

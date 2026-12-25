@@ -36,37 +36,19 @@ fn sample_bytes(at: vec2<i32>) -> vec4<u32> {
     return vec4<u32>(textureLoad(picture, at, i32(u.pass_index)) * 255.0 + vec4<f32>(0.5));
 }
 
-// 255 bytes of HALVES_ONE squared.
-const SUM_ONE: u32 = 66846720u;
-
-// What the texture unit makes of a mean that is a sum of weighted bytes, like `store_mean`.
-fn mean(sum: u32) -> u32 {
-    // 2^-17 more.
-    let raised = sum + 510u;
-    if u.is_export == 0u {
-        return raised;
+// The 4096ths of a colour in 1/65535 that was read, or of one over a byte below it: Figma blends it before it is stored.
+fn level_over(read: vec4<u32>, ground: vec4<u32>) -> vec4<u32> {
+    if u.is_export != 0u {
+        // In 1/65536.
+        let half = half_float(read);
+        let sum = half * 255u + (65536u - half.a) * ground;
+        return sum / 4080u;
     }
-    // A half float has 11 digits: whole parts of 2^-(10 + shift).
-    var shift = 0u;
-    while shift < 14u && (raised << shift) < SUM_ONE {
-        shift += 1u;
-    }
-    let one = SUM_ONE / 1024u;
-    let digits = (raised << shift) / one;
-    let twice_rest = 2u * ((raised << shift) % one);
-    let up = twice_rest > one || (twice_rest == one && (digits & 1u) == 1u);
-    return ((digits + u32(up)) * one) >> shift;
-}
-
-// The 4096ths of a mean, or of one over a byte below it: Figma blends the mean before it is stored.
-fn level_over(mean: u32, mean_alpha: u32, byte: u32) -> u32 {
-    if u.has_below == 0u {
-        return mean / (SUM_ONE / 4096u);
-    }
-    // Weights are even, so nothing is lost here, and 255 times the sum fits.
-    let one = SUM_ONE / 4u;
-    let sum = min(mean / 4u, one) * 255u + (one - min(mean_alpha / 4u, one)) * byte;
-    return (sum + 32640u) / (one / 4096u * 255u);
+    let sum = read * 255u + (65535u - read.a) * ground;
+    // `sum * 4096 / (255 * 65535)` in two steps that fit.
+    let one = vec4<u32>(16711425u);
+    let first = sum * 128u;
+    return (first / one) * 32u + (first % one) * 32u / one;
 }
 
 @fragment
@@ -83,13 +65,8 @@ fn fs_reduce(@builtin(position) pos: vec4<f32>) -> CellOutput {
             let texel = textureLoad(below, vec2<i32>(pos.xy), i32(u.pass_index));
             ground = vec4<u32>(round(texel * 255.0));
         }
-        let alpha = mean(sum.a);
-        let level = vec4<u32>(
-            level_over(mean(sum.r), alpha, ground.r),
-            level_over(mean(sum.g), alpha, ground.g),
-            level_over(mean(sum.b), alpha, ground.b),
-            level_over(alpha, alpha, ground.a),
-        );
+        // The four weights make 2^18, and each is a multiple of 4.
+        let level = level_over(linear_read(sum / 4u), ground);
         bytes = (min(level, vec4<u32>(4096u)) * 255u + vec4<u32>(2047u)) >> vec4<u32>(12u);
     }
     return CellOutput(vec4<f32>(bytes) * 0.003921568627451, 1u << u.pass_index);

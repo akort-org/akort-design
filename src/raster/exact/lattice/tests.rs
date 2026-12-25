@@ -131,6 +131,14 @@ fn halves_lean_only_where_the_jitter_is_a_tie_in_a_full_picture() {
 }
 
 #[test]
+fn the_mean_behind_a_glass_does_not_lean() {
+    let glass = Lattice::of_glass(8.0, false, false);
+    assert_eq!(glass.per_cell, 2);
+    assert_eq!([2, 6, 10, 14].map(|at| glass.halves(at)), [[256, 256]; 4]);
+    assert_ne!(Lattice::new(8.0).halves(2), [256, 256]);
+}
+
+#[test]
 fn any_part_of_the_canvas_reads_the_same_values() {
     let color = [5.0, 9.0, 5.0, 40.0].map(|v: f32| v / 255.0);
     let shadow = LatticeShadow::new(

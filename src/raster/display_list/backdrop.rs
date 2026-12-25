@@ -223,12 +223,13 @@ impl<'l, 'b> Copier<'l, 'b> {
                 | PaintCmd::BackgroundBlur { .. } => {}
                 PaintCmd::PushIsolatedLayer {
                     layer_blur_radius, ..
-                }
-                | PaintCmd::PushPassThroughLayer {
-                    layer_blur_radius, ..
                 } => {
                     let blurs = layer_blur_radius.is_some_and(|radius| radius > 0.0);
                     pushed.push((start, is_blurred || blurs));
+                    self.push(cmd)?;
+                }
+                PaintCmd::PushPassThroughLayer { .. } => {
+                    pushed.push((start, is_blurred));
                     self.push(cmd)?;
                 }
                 PaintCmd::PushClip { .. } | PaintCmd::PushMaskGroup { .. } => {
@@ -296,7 +297,6 @@ impl<'l, 'b> Copier<'l, 'b> {
             faded.push(self.builder.commands.len());
             self.builder.push_cmd(PaintCmd::PushPassThroughLayer {
                 opacity: *opacity,
-                layer_blur_radius: None,
                 max_bg_blur_radius: 0.0,
                 roi_scene_bounds: None,
             })?;

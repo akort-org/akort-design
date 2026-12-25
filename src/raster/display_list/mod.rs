@@ -297,7 +297,6 @@ pub enum PaintCmd {
     PopIsolatedLayer,
     PushPassThroughLayer {
         opacity: f32,
-        layer_blur_radius: Option<f32>,
         max_bg_blur_radius: f32,
         roi_scene_bounds: Option<[f32; 4]>,
     },

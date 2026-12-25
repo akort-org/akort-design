@@ -208,12 +208,9 @@ impl Scene<'_> {
                     layer.inside.grown(layer.blur).union(layer.outside)
                 }
                 // The region only cuts the content; outside of the content the layer equals its snapshot.
-                PaintCmd::PushPassThroughLayer {
-                    layer_blur_radius, ..
-                } => {
+                PaintCmd::PushPassThroughLayer { .. } => {
                     let mut layer = open_layer(entries, command, LayerKind::PassThrough);
-                    let radius = layer_blur_radius.unwrap_or(0.0);
-                    layer.blur = self.blur_pad(radius);
+                    layer.blur = self.px(REGION_PAD_PX);
                     stack.push(layer);
                     continue;
                 }

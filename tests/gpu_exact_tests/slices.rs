@@ -197,10 +197,9 @@ fn over_glass(
     }
 }
 
-fn pass_through(opacity: f32, blur: Option<f32>) -> PaintCmd {
+fn pass_through(opacity: f32) -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity,
-        layer_blur_radius: blur,
         max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }
@@ -430,7 +429,7 @@ const FLAT: &[(&str, Scene)] = &[
             paint(s.bars, s.turned(p), solid(INK)),
             POP,
             POP,
-            pass_through(0.5, None),
+            pass_through(0.5),
             paint(s.letter, at(p), solid(INK)),
             isolated(1.0, BlendMode::Luminosity, None),
             paint(s.bars, at(p), solid(INK)),
@@ -527,7 +526,7 @@ const BLURRED: &[(&str, Scene)] = &[
     }),
     ("pass-through blur", |_, s, p| {
         vec![
-            pass_through(0.8, Some(12.0)),
+            pass_through(0.8),
             paint(s.bars, s.turned(p), solid(INK)),
             POP_THROUGH,
         ]
@@ -555,7 +554,7 @@ const BLURRED: &[(&str, Scene)] = &[
             clip(s.round, at(p), false),
             isolated(0.9, BlendMode::Normal, None),
             paint(s.bars, s.turned(p), solid(INK)),
-            pass_through(0.7, None),
+            pass_through(0.7),
             glass(s.square, at(p), 11.0),
             POP_THROUGH,
             isolated(1.0, BlendMode::Normal, Some(5.0)),

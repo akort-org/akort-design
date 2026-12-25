@@ -2,9 +2,7 @@
 
 use super::super::replay_state::FrameArea;
 use super::canvas::{Blur, grown, hull, overlap, texels};
-use super::frames::{
-    Below, Frames, Layer, Spill, Step, frame_bytes, layer_bytes, mask_bytes, pixel_bytes,
-};
+use super::frames::{Below, Frames, Layer, Spill, Step, frame_bytes, mask_bytes, pixel_bytes};
 use crate::error::DesignResult;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -28,9 +26,6 @@ pub(in crate::raster::gpu) enum Need {
 struct Open {
     /// All of its texels that anything reads or shows from here on.
     need: FrameArea,
-    /// Those that show once `closing` is done, the command that closes it.
-    seen: FrameArea,
-    closing: usize,
     held: Held,
 }
 
@@ -40,8 +35,6 @@ struct Held {
     bytes: u64,
     /// The same for layers as large as the frame itself, whose size is not known yet: bytes per texel, and what these hold.
     same_size: Option<[u64; 2]>,
-    /// Whether something reads the average of the frame itself, which then stays.
-    averaged: bool,
 }
 
 impl Held {
@@ -58,8 +51,7 @@ impl Held {
 
     /// Together with a frame of so many texels.
     fn with(self, texels: u64, per_texel: u64) -> u64 {
-        let average = if self.averaged { pixel_bytes() } else { 0 };
-        let own = texels.saturating_mul(per_texel + average);
+        let own = texels.saturating_mul(per_texel);
         let [same, held] = self.same_size.unwrap_or_default();
         let same = texels.saturating_mul(same).saturating_add(held);
         own.saturating_add(self.bytes.max(same))
@@ -116,8 +108,6 @@ impl Needs {
         };
         let mut open = vec![Open {
             need: core,
-            seen: core,
-            closing: usize::MAX,
             held: Held::default(),
         }];
         for &(command, step) in frames.steps.iter().rev() {
@@ -163,16 +153,11 @@ impl Needs {
             Step::Close(layer) => {
                 let need = top.need;
                 let Layer {
-                    visible,
-                    region,
-                    blur,
-                    ..
+                    visible, region, ..
                 } = frames.layers[layer];
                 let seen = overlap(need, visible);
                 open.push(Open {
-                    need: read_for(seen, region, blur),
-                    seen,
-                    closing: command,
+                    need: read_for(seen, region, None),
                     held: Held::default(),
                 });
                 self.note(command, Need::Below(need));
@@ -187,17 +172,13 @@ impl Needs {
 
     fn open(&mut self, layer: Layer, closed: Open, below: &mut Open, command: usize) {
         let area = closed.need;
-        if let Some(blur) = layer.blur {
-            self.charge(closed.closing, blur, closed.seen, area);
-        }
-        let per_texel = layer_bytes(layer.below == Below::Pixels);
+        let per_texel = frame_bytes();
         if layer.below == Below::SameFrame {
             below.need = joined(below.need, area);
             below.held.add_same_size(per_texel, closed.held);
         } else {
             if layer.below == Below::Pixels {
                 below.need = joined(below.need, area);
-                below.held.averaged = true;
             }
             self.longest = self.longest.max(longest_side(area));
             below.held.add(closed.held.with(texels(area), per_texel));
@@ -222,7 +203,6 @@ impl Needs {
             let copied = texels(overlap(joined(top.need, read), spill.region));
             let layer = texels(top.need).saturating_mul(pixel_bytes());
             bytes = bytes.saturating_add(copied.saturating_mul(spill.copy) + layer);
-            top.held.averaged = true;
         }
         top.held.add(bytes);
         for frame in open {

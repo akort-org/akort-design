@@ -152,10 +152,6 @@ pub(super) fn cuts_content(
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius: Some(_),
                 ..
-            }
-            | PaintCmd::PushPassThroughLayer {
-                layer_blur_radius: Some(_),
-                ..
             } => return true,
             _ => {
                 let shown = around

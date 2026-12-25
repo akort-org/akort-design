@@ -562,11 +562,7 @@ fn a_blurred_rect_is_recorded_as_its_shadow() {
     );
     assert!(matches!(
         list.commands[1],
-        PaintCmd::PushPassThroughLayer {
-            opacity: 0.25,
-            layer_blur_radius: None,
-            ..
-        }
+        PaintCmd::PushPassThroughLayer { opacity: 0.25, .. }
     ));
     let PaintCmd::DropShadow {
         source,
@@ -660,14 +656,12 @@ fn other_layer_blurs_are_drawn_as_pictures_unless_they_blend_with_what_lies_belo
     blending.blend_mode = BlendMode::Multiply;
     for nodes in [vec![multiplied], vec![group, blending]] {
         let list = record(nodes);
-        assert!(matches!(
-            list.commands[1],
-            PaintCmd::PushPassThroughLayer {
-                layer_blur_radius: Some(6.0),
-                ..
-            }
-        ));
-        assert_eq!(gaussians(&list), 1);
+        assert_eq!((layer_blurs(&list), gaussians(&list)), (vec![6.0], 0));
+        let notes = list.diagnostics.iter();
+        assert_eq!(
+            notes.filter(|d| d.code == "BlurredGroupIsolated").count(),
+            1
+        );
     }
 }
 

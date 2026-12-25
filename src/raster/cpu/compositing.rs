@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tiny_skia::{Mask, MaskType, Pixmap, Point, PremultipliedColorU8};
+use tiny_skia::{Mask, MaskType, Pixmap, Point};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
@@ -27,7 +27,6 @@ enum LayerKind {
     },
     PassThrough {
         opacity: f32,
-        layer_blur_radius: Option<f32>,
         roi_origin: (i32, i32),
     },
     MaskSource {
@@ -360,13 +359,11 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         s: &mut SurfaceStack<'_>,
         opacity: f32,
-        layer_blur_radius: Option<f32>,
         max_bg_blur_radius: f32,
         roi_scene_bounds: Option<[f32; 4]>,
     ) -> DesignResult<bool> {
         let view = s.view();
-        let layer_pad = layer_blur_radius.map_or(0, |r| blur_pad_px(r, self.eff_scale));
-        let extra_pad = layer_pad.max(blur_pad_px(max_bg_blur_radius, self.eff_scale)) + 4;
+        let extra_pad = blur_pad_px(max_bg_blur_radius, self.eff_scale) + 4;
         let Some((roi_x, roi_y, roi_w, roi_h)) =
             layer_roi(view, s.size(), roi_scene_bounds, extra_pad)
         else {
@@ -390,7 +387,6 @@ impl CpuTinySkiaBackend<'_> {
         }
         let kind = LayerKind::PassThrough {
             opacity: opacity.clamp(0.0, 1.0),
-            layer_blur_radius,
             roi_origin: (roi_x, roi_y),
         };
         s.push_frame(kind, (blended, blended_res), view.shifted(roi_x, roi_y));
@@ -401,23 +397,12 @@ impl CpuTinySkiaBackend<'_> {
         let (kind, blended, _res) = s.pop_surface("PopPassThroughLayer")?;
         let LayerKind::PassThrough {
             opacity: alpha,
-            layer_blur_radius,
             roi_origin,
         } = kind
         else {
             return Err(unbalanced("PopPassThroughLayer"));
         };
         let (target, clip) = s.target_and_clip();
-
-        if let Some(radius) = layer_blur_radius {
-            let sigma = clamp_effect_sigma(radius, self.eff_scale);
-            if sigma > 0.05 {
-                self.report_cut_gaussian(sigma);
-                return self.blur_and_blend_pass_through_roi(
-                    target, &blended, roi_origin, sigma, alpha, clip,
-                );
-            }
-        }
 
         let opacity = store(alpha);
         paint::composite_pixels(
@@ -428,153 +413,6 @@ impl CpuTinySkiaBackend<'_> {
             paint::Empty::Blended,
             |layer, parent| fade_seeded(layer, parent, opacity),
         );
-        Ok(())
-    }
-
-    fn blur_and_blend_pass_through_roi(
-        &mut self,
-        target: &mut Pixmap,
-        blended: &Pixmap,
-        (roi_x, roi_y): (i32, i32),
-        sigma: f32,
-        alpha: f32,
-        clip_mask: Option<&Mask>,
-    ) -> DesignResult<()> {
-        let rw = blended.width() as usize;
-        let rh = blended.height() as usize;
-        if rw == 0 || rh == 0 {
-            return Ok(());
-        }
-        let radius = (f64::from(sigma) * 3.0).ceil().clamp(0.0, 256.0) as usize;
-        let size = radius * 2 + 1;
-        let mut kernel = Vec::with_capacity(size);
-        let denom = 2.0 * sigma * sigma;
-        let mut sum = 0.0_f32;
-        for i in 0..size {
-            let d = i as f32 - radius as f32;
-            let weight = (-(d * d) / denom).exp();
-            kernel.push(weight);
-            sum += weight;
-        }
-        if sum > 0.0 {
-            for weight in &mut kernel {
-                *weight /= sum;
-            }
-        }
-
-        let ring_len = size.min(rh);
-        let max = self.budget.limit_bytes() as u64;
-        let overflow = || DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: u64::MAX,
-            max,
-        };
-        let ring_elems = ring_len.checked_mul(rw).ok_or_else(overflow)?;
-        let ring_bytes = ring_elems
-            .checked_mul(std::mem::size_of::<[i16; 4]>())
-            .and_then(|b| b.checked_add(rw.saturating_mul(std::mem::size_of::<[f32; 4]>())))
-            .ok_or_else(overflow)?;
-        let _ring_res = self.try_reserve_evicting(ring_bytes)?;
-
-        const Q_SCALE: f32 = 64.0;
-        const INV_Q_SCALE: f32 = 1.0 / 64.0;
-        let mut ring: Vec<[i16; 4]> = vec![[0_i16; 4]; ring_elems];
-        let mut row_delta: Vec<[f32; 4]> = vec![[0.0_f32; 4]; rw];
-        let cw_usize = target.width() as usize;
-        let rx_usize = roi_x as usize;
-        let ry_usize = roi_y as usize;
-        let r_isize = radius as isize;
-        let rw_isize = rw as isize;
-        let rh_isize = rh as isize;
-        let blended_pixels = blended.pixels();
-        let clip_data = clip_data_for(target, clip_mask);
-
-        let fill_horiz_row = |src_y: usize,
-                              target_pixels: &[PremultipliedColorU8],
-                              row_delta: &mut [[f32; 4]],
-                              ring: &mut [[i16; 4]]| {
-            let t_row = (ry_usize + src_y) * cw_usize + rx_usize;
-            let b_row = src_y * rw;
-            for (x, slot) in row_delta.iter_mut().enumerate() {
-                let bp = blended_pixels[b_row + x];
-                let tp = target_pixels[t_row + x];
-                *slot = [
-                    f32::from(bp.red()) - f32::from(tp.red()),
-                    f32::from(bp.green()) - f32::from(tp.green()),
-                    f32::from(bp.blue()) - f32::from(tp.blue()),
-                    f32::from(bp.alpha()) - f32::from(tp.alpha()),
-                ];
-            }
-            let ring_row = (src_y % ring_len) * rw;
-            for x in 0..rw {
-                let mut acc = [0.0_f32; 4];
-                for (ki, &weight) in kernel.iter().enumerate() {
-                    let sx = (x as isize + ki as isize - r_isize).clamp(0, rw_isize - 1) as usize;
-                    let px = row_delta[sx];
-                    acc[0] += px[0] * weight;
-                    acc[1] += px[1] * weight;
-                    acc[2] += px[2] * weight;
-                    acc[3] += px[3] * weight;
-                }
-                ring[ring_row + x] =
-                    acc.map(|a| (a * Q_SCALE).round().clamp(-32767.0, 32767.0) as i16);
-            }
-        };
-
-        let target_pixels = target.pixels_mut();
-        let prefill_end = radius.min(rh - 1);
-        for sy in 0..=prefill_end {
-            fill_horiz_row(sy, target_pixels, &mut row_delta, &mut ring);
-        }
-
-        for y in 0..rh {
-            if y > 0 && y + radius < rh {
-                fill_horiz_row(y + radius, target_pixels, &mut row_delta, &mut ring);
-            }
-            let dst_row = (ry_usize + y) * cw_usize;
-            for x in 0..rw {
-                let dst_idx = dst_row + rx_usize + x;
-                let eff_alpha = match clip_data {
-                    Some(cd) => {
-                        let cov = cd[dst_idx];
-                        if cov == 0 {
-                            continue;
-                        }
-                        alpha * (f32::from(cov) / 255.0)
-                    }
-                    None => alpha,
-                };
-                if eff_alpha <= 0.0 {
-                    continue;
-                }
-                let mut acc = [0.0_f32; 4];
-                for (ki, &weight) in kernel.iter().enumerate() {
-                    let sy = (y as isize + ki as isize - r_isize).clamp(0, rh_isize - 1) as usize;
-                    let q = ring[(sy % ring_len) * rw + x];
-                    acc[0] += f32::from(q[0]) * weight;
-                    acc[1] += f32::from(q[1]) * weight;
-                    acc[2] += f32::from(q[2]) * weight;
-                    acc[3] += f32::from(q[3]) * weight;
-                }
-                let [d0, d1, d2, d3] = acc.map(|a| a * INV_Q_SCALE);
-                let dst = &mut target_pixels[dst_idx];
-                let na = (f32::from(dst.alpha()) + eff_alpha * d3)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                let max_c = f32::from(na);
-                let nr = (f32::from(dst.red()) + eff_alpha * d0)
-                    .round()
-                    .clamp(0.0, max_c) as u8;
-                let ng = (f32::from(dst.green()) + eff_alpha * d1)
-                    .round()
-                    .clamp(0.0, max_c) as u8;
-                let nb = (f32::from(dst.blue()) + eff_alpha * d2)
-                    .round()
-                    .clamp(0.0, max_c) as u8;
-                *dst = PremultipliedColorU8::from_rgba(nr, ng, nb, na)
-                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
-            }
-        }
         Ok(())
     }
 
@@ -789,16 +627,6 @@ impl CpuTinySkiaBackend<'_> {
             }
         }
     }
-}
-
-fn clip_data_for<'m>(target: &Pixmap, clip_mask: Option<&'m Mask>) -> Option<&'m [u8]> {
-    clip_mask.and_then(|m| {
-        if m.width() == target.width() && m.height() == target.height() {
-            Some(m.data())
-        } else {
-            None
-        }
-    })
 }
 
 pub(super) fn blur_pad_px(radius: f32, eff_scale: f32) -> i64 {

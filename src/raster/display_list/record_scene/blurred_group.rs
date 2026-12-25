@@ -1,7 +1,7 @@
 //! The layer of a pass-through node with a layer blur, which Figma draws apart from what lies below the node.
 
 use crate::error::DesignResult;
-use crate::ir::BlendMode;
+use crate::ir::{BlendMode, NodeRecord};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_plain;
@@ -18,38 +18,38 @@ pub(super) struct BlurredGroup {
 }
 
 impl BlurredGroup {
-    /// Returns where the layer opens.
-    pub(super) fn open(&self, ctx: &mut RecordContext<'_>) -> DesignResult<usize> {
-        let start = ctx.builder.commands.len();
+    /// Returns the index of the first command in the layer.
+    pub(super) fn open(self, ctx: &mut RecordContext<'_>) -> DesignResult<usize> {
         let [x, y] = self.page_shift;
         ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
             opacity: self.opacity,
             blend_mode: BlendMode::Normal,
             layer_blur_radius: Some(self.radius),
-            bg_blurs: self.bg_blurs.clone(),
+            bg_blurs: self.bg_blurs,
             bounds_hint: (self.page_bounds)
                 .map(|[x0, y0, x1, y1]| [x0 - x, y0 - y, x1 - x, y1 - y]),
         })?;
-        Ok(start)
+        Ok(ctx.builder.commands.len())
     }
+}
 
-    /// `false` if the content needs what lies below the node, which only comes close: unless the node has a background blur, the layer starts with that instead, and what it changes is blurred.
-    pub(super) fn close(self, ctx: &mut RecordContext<'_>, start: usize) -> DesignResult<bool> {
-        let commands = &mut ctx.builder.commands;
-        let is_apart = !needs_backdrop(&commands[start + 1..]);
-        if is_apart || !self.bg_blurs.is_empty() {
-            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
-            return Ok(is_apart);
-        }
-        commands[start] = PaintCmd::PushPassThroughLayer {
-            opacity: self.opacity,
-            layer_blur_radius: Some(self.radius),
-            max_bg_blur_radius: 0.0,
-            roi_scene_bounds: self.page_bounds,
-        };
-        ctx.builder.push_cmd(PaintCmd::PopPassThroughLayer)?;
-        Ok(false)
+/// Closes the layer whose content starts at `start` and reports content that would blend with what lies below the node: the layer starts empty like every other blurred one, so that finds nothing.
+///
+/// Read from groups with plain content (`lb8-group`); no golden shows any other.
+pub(super) fn close_blurred_group(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    (start, effect): (usize, usize),
+) -> DesignResult<()> {
+    if needs_backdrop(&ctx.builder.commands[start..]) {
+        let message = format!(
+            "effect {} (layer blur) is on a pass-through layer with content that blends with what lies below it; that content is blended within the layer alone",
+            effect + 1
+        );
+        ctx.emit_diag("BlurredGroupIsolated", node.id.as_str(), message)?;
     }
+    ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+    Ok(())
 }
 
 /// Whether a command blends with what lies below the first one, or blurs it.

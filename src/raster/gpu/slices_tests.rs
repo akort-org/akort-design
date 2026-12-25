@@ -26,9 +26,6 @@ const POP_THROUGH: PaintCmd = PaintCmd::PopPassThroughLayer;
 /// Bytes per texel of a frame, whose draws may all read its backdrop, and of the canvas behind a background blur.
 const FRAME: u64 = 4 * 4 + 4 * 8 + 4 * 4;
 const BACKDROP: u64 = 3 * 4 * 4;
-/// A layer is averaged before it closes, and one that starts with the pixels below it keeps them.
-const LAYER: u64 = FRAME + 4;
-const THROUGH: u64 = LAYER + 4;
 /// Coverage of a shape: 4x samples, their depth-stencil, their average and two more masks.
 const MASK: u64 = 4 + 4 * 8 + 3;
 /// Texels that every reach keeps for regions rounded outwards,.
@@ -113,10 +110,9 @@ fn blurred(radius: f32) -> PaintCmd {
     layer(BlendMode::Normal, Some(radius), None)
 }
 
-fn pass_through(blur: Option<f32>) -> PaintCmd {
+fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.5,
-        layer_blur_radius: blur,
         max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }
@@ -330,19 +326,14 @@ fn only_what_effects_read_of_the_canvas_widens_a_root() {
     // Shadows and isolated layers are computed beside the root, whatever they read of themselves.
     assert_eq!(root(vec![shadow(OUTLINE, BlendMode::Normal)]), 0);
     assert_eq!(root(vec![blurred(10.0), fill(PathId(0)), POP]), 0);
-    // Every glass sees the one before it, and fills holes with a blur of radius 8 first.
+    // Every glass sees the one before it.
     let first = glass_reach(10.0);
     assert_eq!(root(vec![glass(10.0)]), first);
     assert_eq!(
         root(vec![glass(10.0), glass(4.0)]),
         first + glass_reach(4.0)
     );
-    let large = 256 + 64 + 16;
     assert_eq!(root(vec![glass(60.0)]), glass_reach(60.0));
-    assert_eq!(
-        root(vec![pass_through(Some(100.0)), POP_THROUGH]),
-        large + EDGE
-    );
     // Inside a layer, too, which is drawn from pictures of its own if it is blurred.
     assert_eq!(root(vec![plain_or_full(None), glass(10.0), POP]), first);
     let within = vec![plain_or_full(Some(4.0)), glass(10.0), POP];
@@ -441,13 +432,13 @@ fn layers_that_are_open_together_count_together() {
     assert_eq!(peak(vec![fill()]), area * FRAME);
     assert_eq!(peak(vec![multiplied()]), area * FRAME);
     let nested = vec![plain_layer(), plain_layer(), fill(), POP, POP];
-    assert_eq!(peak(nested), area * (FRAME + 2 * LAYER));
+    assert_eq!(peak(nested), area * 3 * FRAME);
     let one_by_one = vec![plain_layer(), fill(), POP, plain_layer(), fill(), POP];
-    assert_eq!(peak(one_by_one), area * (FRAME + LAYER));
+    assert_eq!(peak(one_by_one), area * 2 * FRAME);
     let blended = layer(BlendMode::Multiply, None, Some([0.0, 0.0, 50.0, 50.0]));
     let blended = peak(vec![blended, fill(), POP]);
     let half = 2 + 100 + 1;
-    assert_eq!(blended, area * FRAME + half * 100 * LAYER);
+    assert_eq!(blended, area * FRAME + half * 100 * FRAME);
     let masked = vec![
         mask(),
         fill(),
@@ -455,10 +446,9 @@ fn layers_that_are_open_together_count_together() {
         fill(),
         PaintCmd::PopMaskGroup,
     ];
-    assert_eq!(peak(masked), area * (FRAME + LAYER));
-    // The frame below keeps the average that the layer started with.
-    let through = vec![pass_through(None), fill(), POP_THROUGH];
-    assert_eq!(peak(through), area * (FRAME + 4 + THROUGH));
+    assert_eq!(peak(masked), area * 2 * FRAME);
+    let through = vec![pass_through(), fill(), POP_THROUGH];
+    assert_eq!(peak(through), area * 2 * FRAME);
 }
 
 #[test]
@@ -517,7 +507,7 @@ fn the_canvas_behind_a_background_blur_counts_too() {
     assert_eq!(peak(vec![glass(10.0)], all), root + blur);
     // Only one of them is open at a time, but both need the layer around them.
     let in_layer = vec![plain_or_full(None), glass(10.0), glass(10.0), POP];
-    assert_eq!(peak(in_layer, all), root + 200 * 2000 * LAYER + blur);
+    assert_eq!(peak(in_layer, all), root + 200 * 2000 * FRAME + blur);
     // A window that ends in the glass opens only the part it reads.
     let read = 100 + 1 + glass_reach(10.0);
     let part = 200 * u64::from(read) * BACKDROP;
@@ -537,11 +527,11 @@ fn the_canvas_behind_a_background_blur_counts_too() {
     let window = 700 + glass_reach(10.0);
     assert_eq!(needs.root, rows(0, window));
     let window = 200 * u64::from(window);
-    // The blur is drawn over a copy of the frame below, whose average stays, beside the pixels of the layer.
-    let glasses = part + part / BACKDROP * LAYER + 200 * 700 * 4;
+    // The blur is drawn over a copy of the frame below, beside the pixels of the layer.
+    let glasses = part + part / BACKDROP * FRAME + 200 * 700 * 4;
     assert_eq!(
         needs.bytes(needs.root.max),
-        window * (FRAME + 4) + (window * LAYER).max(glasses)
+        window * FRAME + (window * FRAME).max(glasses)
     );
 }
 
@@ -560,7 +550,7 @@ fn a_layer_counts_only_where_the_window_and_the_open_clips_show_it() {
     let cutter = Cutter::new(&scene([0.0, 600.0, 100.0, 100.0], commands), &canvas);
     let layer_rows = |y0, y1| {
         let bytes = cutter.needs(rows(y0, y1)).bytes([200, y1 - y0]);
-        (bytes - 200 * FRAME * u64::from(y1 - y0)) / (200 * LAYER)
+        (bytes - 200 * FRAME * u64::from(y1 - y0)) / (200 * FRAME)
     };
     // The clip spans 1200..1400 and gets a texel of slack at both ends.
     assert_eq!(layer_rows(1100, 1500), 202);

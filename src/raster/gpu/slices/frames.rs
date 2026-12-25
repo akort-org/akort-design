@@ -28,7 +28,7 @@ pub(super) fn frame_bytes() -> u64 {
     drawn_bytes() + color * u64::from(MSAA_SAMPLES)
 }
 
-/// Bytes per texel of finished pixels: the average of a frame, or a copy of one.
+/// Bytes per texel of finished pixels.
 pub(super) fn pixel_bytes() -> u64 {
     PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
 }
@@ -44,13 +44,8 @@ pub(super) fn mask_bytes() -> u64 {
 fn backdrop_bytes(dl: &DisplayList) -> u64 {
     let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
     let page = dl.underlay.as_deref();
-    let page = page.map_or(0, |page| (1 + deepest_layer(page)) * layer_bytes(false));
+    let page = page.map_or(0, |page| (1 + deepest_layer(page)) * frame_bytes());
     page.max(3 * samples)
-}
-
-/// Bytes per texel of a layer, which is averaged before it closes and keeps the pixels it starts with.
-pub(super) fn layer_bytes(starts_with_pixels: bool) -> u64 {
-    frame_bytes() + pixel_bytes() * (1 + u64::from(starts_with_pixels))
 }
 
 /// Most layers that are open at a time.
@@ -84,7 +79,7 @@ pub(in crate::raster::gpu) fn bare_frame_bytes(size: [u32; 2]) -> u64 {
 pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]) -> u64 {
     let effects = dl.commands.iter().map(|cmd| match cmd {
         // Those of a layer draw into a frame of their own, beside its pixels.
-        _ if most_background_blurs(cmd) > 0 => layer_bytes(true) + backdrop_bytes(dl),
+        _ if most_background_blurs(cmd) > 0 => frame_bytes() + backdrop_bytes(dl),
         PaintCmd::DropShadow { .. }
         | PaintCmd::InnerShadow { .. }
         | PaintCmd::FillBoolean { .. }
@@ -92,7 +87,7 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
         _ => 0,
     });
     let effects = effects.max().unwrap_or(0);
-    let layers = layer_bytes(true).saturating_mul(1 + deepest_layer(dl));
+    let layers = frame_bytes().saturating_mul(1 + deepest_layer(dl));
     let texels = texels(FrameArea::full(size));
     texels
         .saturating_mul(layers.saturating_add(effects))
@@ -152,7 +147,6 @@ pub(super) struct Layer {
     pub(super) region: FrameArea,
     /// What the clips around it leave of `region`.
     pub(super) visible: FrameArea,
-    pub(super) blur: Option<Blur>,
     pub(super) below: Below,
 }
 
@@ -306,7 +300,7 @@ impl Frames {
             let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
             frame.spill(shape, canvas.backdrop_blur(spec.radius))
         };
-        let (mut below, mut blur) = (Below::Nothing, None);
+        let mut below = Below::Nothing;
         let mut opened = match cmd {
             PaintCmd::PushClip {
                 path,
@@ -343,7 +337,7 @@ impl Frames {
                 };
                 // Any other mode blends with the blurs where they are.
                 let copy = if *blend_mode == BlendMode::Normal {
-                    layer_bytes(false)
+                    frame_bytes()
                 } else {
                     0
                 };
@@ -357,19 +351,12 @@ impl Frames {
                 }
             }
             PaintCmd::PushPassThroughLayer {
-                layer_blur_radius,
                 max_bg_blur_radius,
                 roi_scene_bounds,
                 ..
             } => {
-                let radius = layer_blur_radius.unwrap_or(0.0);
-                // The difference it makes is always blurred exactly.
-                let exact = canvas.blur(radius).map(|blur| Blur {
-                    large_taps: None,
-                    ..blur
-                });
-                (below, blur) = (Below::Pixels, exact);
-                let pad = 4 + sigma_reach(radius).max(sigma_reach(*max_bg_blur_radius));
+                below = Below::Pixels;
+                let pad = 4 + sigma_reach(*max_bg_blur_radius);
                 let region =
                     roi_scene_bounds.map_or(whole, |roi| canvas.touched(identity, roi, pad));
                 OpenFrame::over(region)
@@ -425,7 +412,6 @@ impl Frames {
         self.layers.push(Layer {
             region: opened.region,
             visible,
-            blur,
             below,
         });
         open.push(opened);

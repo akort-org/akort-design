@@ -11,7 +11,7 @@ use crate::ir::Transform2D;
 use crate::limits::MemoryReservation;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
-use crate::raster::display_list::{Backdrop, DisplayList, PaintCmd, PathData, Reach};
+use crate::raster::display_list::{Backdrop, DisplayList, PathData, Reach};
 use crate::raster::effects::CanvasPage;
 use crate::raster::exact::lattice::{
     BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells, Wanted,
@@ -250,25 +250,17 @@ impl CpuTinySkiaBackend<'_> {
         at: (ReplayView, usize),
         kept: Kept<'_>,
     ) -> DesignResult<PictureCells> {
-        // Such a layer blurs what lies around it, too.
-        let reads_around = list.commands.iter().any(|cmd| match cmd {
-            PaintCmd::PushPassThroughLayer {
-                layer_blur_radius, ..
-            } => layer_blur_radius.is_some_and(|radius| radius > 0.0),
-            _ => false,
-        });
-        let extent = if reads_around {
-            Extent::Whole
-        } else {
-            Extent::Read
-        };
         // The keys of these are the indices of the commands and Booleans of one list.
         let strokes = std::mem::take(&mut self.stroke_cache);
         let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
         let boolean = self.boolean_cache.take();
-        let cells = self.draw_pictures(axes, at, extent, kept, &mut |backend, picture, view| {
-            backend.replay_in_box(list, clip, picture, view)
-        });
+        let cells = self.draw_pictures(
+            axes,
+            at,
+            Extent::Read,
+            kept,
+            &mut |backend, picture, view| backend.replay_in_box(list, clip, picture, view),
+        );
         (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
         self.boolean_cache = boolean;
         cells

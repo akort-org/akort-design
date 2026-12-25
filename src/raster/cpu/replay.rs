@@ -239,14 +239,12 @@ impl CpuTinySkiaBackend<'_> {
                 PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(dl, &mut surfaces)?,
                 PaintCmd::PushPassThroughLayer {
                     opacity,
-                    layer_blur_radius,
                     max_bg_blur_radius,
                     roi_scene_bounds,
                 } => {
                     let pushed = self.push_pass_through_layer(
                         &mut surfaces,
                         *opacity,
-                        *layer_blur_radius,
                         *max_bg_blur_radius,
                         *roi_scene_bounds,
                     )?;

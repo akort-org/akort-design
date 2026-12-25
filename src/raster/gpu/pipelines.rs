@@ -241,8 +241,6 @@ pub struct GpuPipelines {
 
     pub blur_rgba_1x: wgpu::RenderPipeline,
     pub blur_alpha_1x: wgpu::RenderPipeline,
-    pub blur_passthrough_delta_h_1x: wgpu::RenderPipeline,
-    pub blur_passthrough_delta_v_1x: wgpu::RenderPipeline,
     pub blur_downsample_2x_rgba: wgpu::RenderPipeline,
     pub blur_downsample_2x_alpha: wgpu::RenderPipeline,
     pub blur_upsample_linear_rgba: wgpu::RenderPipeline,
@@ -256,7 +254,6 @@ pub struct GpuPipelines {
     /// Lerps over the whole target without a stencil test.
     pub bg_blur_lerp_full_4x: ClipPair<wgpu::RenderPipeline>,
     /// Writes 1x pixels to the samples of the texels that a blurred pass-through layer changed.
-    pub overwrite_changed_4x: ClipPair<wgpu::RenderPipeline>,
     pub mask_subtract_r8_1x: wgpu::RenderPipeline,
     pub shadow_tint_knockout_1x: wgpu::RenderPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
@@ -515,16 +512,6 @@ impl GpuPipelines {
 
             blur_rgba_1x: blur_1x("blur_rgba_1x", "fs_blur_rgba", COLOR_FORMAT),
             blur_alpha_1x: blur_1x("blur_alpha_1x", "fs_blur_alpha", COVERAGE_FORMAT),
-            blur_passthrough_delta_h_1x: blur_1x(
-                "blur_passthrough_delta_h_1x",
-                "fs_passthrough_delta_h",
-                DELTA_FORMAT,
-            ),
-            blur_passthrough_delta_v_1x: blur_1x(
-                "blur_passthrough_delta_v_1x",
-                "fs_passthrough_delta_v",
-                COLOR_FORMAT,
-            ),
             blur_downsample_2x_rgba: blur_1x(
                 "blur_downsample_2x_rgba",
                 "fs_downsample_blur_2x",
@@ -555,13 +542,6 @@ impl GpuPipelines {
                 "bg_blur_lerp_full_4x",
                 &composite,
                 "fs_bg_blur_lerp_msaa",
-                None,
-                &ignore_stencil,
-            ),
-            overwrite_changed_4x: cover(
-                "overwrite_changed_4x",
-                &composite,
-                "fs_overwrite_changed",
                 None,
                 &ignore_stencil,
             ),

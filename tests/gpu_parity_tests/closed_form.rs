@@ -11,7 +11,7 @@ use akort_design::raster::exact::{FigmaRounding, dithered, over, pass_store, sto
 use crate::{Scene, assert_parity, effect, filled, has_diag, pixel_at, require_gpu_or_skip};
 
 const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-const GAUSSIAN: &str = "BlurKernelApproximation";
+const ISOLATED: &str = "BlurredGroupIsolated";
 
 fn shadow(inner: bool, length: f32, spread: f32) -> Effect {
     let (color, offset_x, offset_y) = (ColorRgba::new(0.0, 0.0, 0.0, 0.5), 0.0, 4.0);
@@ -78,8 +78,8 @@ fn blurred_fill_over(fill: [f32; 4], page: [u8; 4], [x, y]: [u32; 2]) -> [u8; 4]
 }
 
 #[test]
-fn a_blurred_fill_keeps_its_blend_mode_on_both_backends() {
-    if !require_gpu_or_skip("a_blurred_fill_keeps_its_blend_mode") {
+fn a_blurred_fill_blends_within_its_layer_alone_on_both_backends() {
+    if !require_gpu_or_skip("a_blurred_fill_blends_within_its_layer_alone") {
         return;
     }
     let center = |node_mode, fill_mode| {
@@ -90,17 +90,17 @@ fn a_blurred_fill_keeps_its_blend_mode_on_both_backends() {
         scene.background = Some(ColorRgba::new(1.0, 0.8, 0.0, 1.0));
         [RenderBackend::Cpu, RenderBackend::Gpu].map(|backend| {
             let out = scene.render(backend);
-            (pixel_at(&out.image, 50, 50), has_diag(&out, GAUSSIAN))
+            (pixel_at(&out.image, 50, 50), has_diag(&out, ISOLATED))
         })
     };
-    let blended = center(BlendMode::PassThrough, BlendMode::Multiply);
-    assert_eq!(blended, [([0, 0, 0, 255], true); 2]);
     // The page is opaque (1, 0.8, 0).
     let covered = blurred_fill_over(BLUE, [255, 204, 0, 255], [50, 50]);
     let isolated = center(BlendMode::Normal, BlendMode::Multiply);
     assert_eq!(isolated, [(covered, false); 2]);
     let plain = center(BlendMode::PassThrough, BlendMode::Normal);
     assert_eq!(plain, [(covered, false); 2]);
+    let blending = center(BlendMode::PassThrough, BlendMode::Multiply);
+    assert_eq!(blending, [(covered, true); 2]);
 }
 
 /// Figma's cell `lb-fade` in `BL2-layer-blur`: alpha 91, where a layer that starts empty gives 92.

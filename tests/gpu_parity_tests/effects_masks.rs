@@ -914,60 +914,6 @@ fn a_blur_over_the_cap_is_approximated_and_reported() {
     }
 }
 
-/// Layer byte and its result at a sigma of one texel, which is a radius of 0.25 at scale 4, and opacity 0.5; fused multiply-adds would turn the last four into 5, 8, 10 and 14.
-const DELTA_VECTORS: [(u8, u8); 6] = [(129, 65), (1, 0), (11, 6), (15, 7), (21, 11), (27, 13)];
-
-#[test]
-fn delta_blur_of_a_list_is_bit_exact() {
-    if !require_gpu_or_skip("delta_blur_of_a_list_is_bit_exact") {
-        return;
-    }
-    let paths = [rect_path(&[[4.0, 4.0, 32.0, 32.0]])];
-    for (delta, expected) in DELTA_VECTORS {
-        let paint = fill(0, unit([255, 255, 255, delta]));
-        let layer = PaintCmd::PushPassThroughLayer {
-            opacity: 0.5,
-            layer_blur_radius: Some(0.25),
-            max_bg_blur_radius: 0.0,
-            roi_scene_bounds: None,
-        };
-        let blurred = vec![layer, paint.clone(), PaintCmd::PopPassThroughLayer];
-        for (commands, expected) in [(vec![paint], delta), (blurred, expected)] {
-            let (image, _) = render_list(&list(&paths, commands), [40, 40], 4.0).unwrap();
-            // 16 pixels from every edge, far beyond the kernel's reach of 3.
-            assert_eq!(pixel_at(&image, 20, 20)[3], expected, "delta {delta}");
-        }
-    }
-}
-
-#[test]
-fn delta_blur_of_a_node_is_bit_exact_on_both_backends() {
-    if !require_gpu_or_skip("delta_blur_of_a_node_is_bit_exact_on_both_backends") {
-        return;
-    }
-    for (delta, expected) in DELTA_VECTORS {
-        let plain = rect("veil", [8.0, 8.0, 24.0, 24.0], unit([255, 255, 255, delta]));
-        let mut blurred = plain.clone();
-        // Only what blends with the page is still blurred as the difference that it makes.
-        blurred.fills[0].blend_mode = BlendMode::Multiply;
-        blurred.kind = NodeKind::Ellipse;
-        blurred.height -= 1.0;
-        (blurred.blend_mode, blurred.opacity) = (BlendMode::PassThrough, 0.5);
-        blurred.effects = vec![effect(EffectKind::LayerBlur { radius: 0.25 })];
-        for (veil, expected) in [(plain, delta), (blurred, expected)] {
-            let mut scene = Scene::board(40.0, 40.0, vec![veil]);
-            (scene.scale, scene.background) = (4.0, None);
-            for backend in BACKENDS {
-                // `assert_parity` would reject the vector that rightly paints nothing.
-                let out = scene.render(backend);
-                assert_eq!((out.image.width, out.image.height), (160, 160));
-                let alpha = pixel_at(&out.image, 80, 80)[3];
-                assert_eq!(alpha, expected, "delta {delta} on {backend}");
-            }
-        }
-    }
-}
-
 #[test]
 fn a_faded_blurred_rect_is_stored_before_and_after_its_opacity() {
     if !require_gpu_or_skip("a_faded_blurred_rect_is_stored_before_and_after_its_opacity") {

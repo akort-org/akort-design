@@ -284,10 +284,9 @@ fn isolated(blend_mode: BlendMode, blur: Option<f32>, bg_blurs: Vec<BgBlurSpec>)
     }
 }
 
-fn pass_through(blur: Option<f32>) -> PaintCmd {
+fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.6,
-        layer_blur_radius: blur,
         max_bg_blur_radius: 3.0,
         roi_scene_bounds: Some([20.0, 14.0, 48.0, 40.0]),
     }
@@ -319,10 +318,10 @@ fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
     };
     let layer = |push, pop| vec![push, fill(RIGHT, BLUE), pop];
     let iso = |mode, blur, bg| layer(isolated(mode, blur, bg), PaintCmd::PopIsolatedLayer);
-    let pass = |blur| layer(pass_through(blur), PaintCmd::PopPassThroughLayer);
+    let pass = || layer(pass_through(), PaintCmd::PopPassThroughLayer);
     let bg = || vec![blur_spec(RIGHT, 6.0)];
     let mut clipped = vec![clip];
-    clipped.extend(pass(Some(4.0)));
+    clipped.extend(pass());
     clipped.extend(iso(normal, None, bg()));
     clipped.push(PaintCmd::PopClip);
     let scenes = [
@@ -346,8 +345,8 @@ fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
         ("isolated", iso(normal, Some(4.0), Vec::new())),
         ("multiply over blur", iso(multiply, None, bg())),
         ("normal over blur", iso(normal, None, bg())),
-        ("pass-through", pass(None)),
-        ("blurred pass-through", pass(Some(4.0))),
+        ("pass-through", pass()),
+        ("blurred pass-through", pass()),
         ("clipped layers", clipped),
         ("alpha mask", masked(MaskKind::Alpha, None)),
         ("luminance mask", masked(MaskKind::Luminance, None)),

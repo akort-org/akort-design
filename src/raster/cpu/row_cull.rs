@@ -30,7 +30,6 @@ impl VisibleRows {
         eff_scale: f32,
         kernel: BlurKernel,
     ) -> Self {
-        let pad = |radius: f32| blur_pad_px(radius, eff_scale) + 1;
         let behind = |radius: f32| lattice_blur_px(kernel, radius, eff_scale).ceil() as i64 + 1;
         let reach: i64 = dl
             .commands
@@ -47,9 +46,6 @@ impl VisibleRows {
                         + layer_blur_radius
                             .map_or(0, |r| i64::from(layer_blur_px(kernel, r, eff_scale)) + 1)
                 }
-                PaintCmd::PushPassThroughLayer {
-                    layer_blur_radius, ..
-                } => layer_blur_radius.map_or(0, pad),
                 _ => 0,
             })
             .sum();
@@ -198,14 +194,11 @@ impl CpuTinySkiaBackend<'_> {
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {
-                layer_blur_radius,
                 max_bg_blur_radius,
                 roi_scene_bounds: Some(bounds),
                 ..
             } => {
-                let grow = blur_pad_px(layer_blur_radius.unwrap_or(0.0), self.eff_scale)
-                    .max(blur_pad_px(*max_bg_blur_radius, self.eff_scale))
-                    + 4;
+                let grow = blur_pad_px(*max_bg_blur_radius, self.eff_scale) + 4;
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             _ => false,

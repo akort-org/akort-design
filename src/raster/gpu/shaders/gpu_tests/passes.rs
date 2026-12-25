@@ -1,4 +1,3 @@
-use super::super::super::pipelines::DELTA_FORMAT;
 use super::*;
 use crate::error::DesignError;
 
@@ -8,8 +7,6 @@ fn single_sample_passes_run_on_fallback_bindings() {
         for (family, pipeline, format) in [
             (BLUR, &p.blur_rgba_1x, COLOR_FORMAT),
             (BLUR, &p.blur_alpha_1x, COVERAGE_FORMAT),
-            (BLUR, &p.blur_passthrough_delta_h_1x, DELTA_FORMAT),
-            (BLUR, &p.blur_passthrough_delta_v_1x, COLOR_FORMAT),
             (BLUR, &p.blur_downsample_2x_rgba, COLOR_FORMAT),
             (BLUR, &p.blur_downsample_2x_alpha, COVERAGE_FORMAT),
             (BLUR, &p.blur_upsample_linear_rgba, COLOR_FORMAT),
@@ -244,8 +241,8 @@ fn leaves_give_masks_that_a_cover_reads_like_a_winding() {
 }
 
 #[test]
-fn background_and_passthrough_blurs_reach_their_targets() {
-    on_gpu("background_and_passthrough_blurs", |rig, p| {
+fn background_blurs_reach_their_targets() {
+    on_gpu("background_blurs", |rig, p| {
         let green = rig.solid(1, [0.0, 1.0, 0.0, 1.0]);
         let backdrop = rig.solid(MSAA_SAMPLES, [1.0, 0.0, 0.0, 1.0]);
         let winding = rig.winding(&[(BIG, 256)]);
@@ -255,19 +252,5 @@ fn background_and_passthrough_blurs_reach_their_targets() {
             draws.post(COMPOSITE, &p.bg_blur_lerp_full_4x.clipped);
         });
         assert_eq!(clip_only.probes(), [CLEAR, GREEN, GREEN, GREEN]);
-
-        // With a unit kernel, destination + (layer - destination) must return the layer exactly.
-        let layer = rig.solid(1, [0.2, 0.0, 0.4, 0.8]);
-        let destination = rig.solid(1, [0.6, 0.8, 0.0, 1.0]);
-        let inputs = &[TexA(&layer), TexB(&destination)];
-        let delta = rig.pass(DELTA_FORMAT, 1, inputs, |draws| {
-            draws.post(BLUR, &p.blur_passthrough_delta_h_1x);
-        });
-        let inputs = &[Delta(&delta), TexB(&destination)];
-        let restored = rig.pass(COLOR_FORMAT, 1, inputs, |draws| {
-            draws.post(BLUR, &p.blur_passthrough_delta_v_1x);
-        });
-        assert_eq!(rig.read(&restored), rig.read(&layer));
-        assert_eq!(rig.read(&layer).at(8, 8), [51, 0, 102, 204]);
     });
 }

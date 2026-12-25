@@ -3,9 +3,7 @@
 use wgpu::BindingResource::{Sampler, TextureView as View};
 
 use super::super::device::{PoolTextureFormat, PooledTexture};
-use super::super::pack::{
-    BLUR_MODE_DELTA_EXACT, BLUR_MODE_DOWNSAMPLE, BLUR_MODE_EXACT, BLUR_MODE_UPSAMPLE, BlurUniform,
-};
+use super::super::pack::{BLUR_MODE_DOWNSAMPLE, BLUR_MODE_EXACT, BLUR_MODE_UPSAMPLE, BlurUniform};
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice, internal};
 use super::super::{EXACT_BLUR_SIGMA, LargeBlurs};
 use super::passes::{
@@ -281,50 +279,6 @@ pub(super) fn report_cut_gaussian(session: &mut GpuReplaySession<'_>, sigma: f32
     if let Some(diagnostic) = cut_gaussian_diagnostic(session.look, sigma) {
         push_diagnostic_dedup_into(session.diagnostics, diagnostic);
     }
-}
-
-/// Adds the blurred difference between `layer` and `snapshot`, scaled by `opacity`, to `snapshot`.
-pub(super) fn add_blurred_delta(
-    session: &mut GpuReplaySession<'_>,
-    layer: &PooledTexture,
-    snapshot: &PooledTexture,
-    sigma: f32,
-    opacity: f32,
-) -> DesignResult<PooledTexture> {
-    report_cut_gaussian(session, sigma);
-    let (pipes, size, radius) = (session.pipes, size_of_texture(layer), blur_reach(sigma));
-    let taps = 2 * radius + 1;
-    let weights = upload_weights(session, sigma, radius)?;
-    let horizontal = BlurUniform {
-        dir: [1, 0],
-        radius,
-        mode: BLUR_MODE_DELTA_EXACT,
-        src_size: to_f32(size),
-        sigma,
-        scale: 1.0,
-    };
-    let textures = [Some(layer), Some(snapshot), None];
-    let groups = blur_groups(session, horizontal, Some(&weights), textures)?;
-    let (pipeline, format) = (
-        &pipes.blur_passthrough_delta_h_1x,
-        PoolTextureFormat::Rgba16Sint,
-    );
-    // Every horizontal tap reads both the layer and the snapshot.
-    let delta = post_pass(session, pipeline, format, size, 2 * taps, &groups)?;
-
-    // The vertical entry point reads the effective opacity from the scale slot.
-    let vertical = BlurUniform {
-        dir: [0, 1],
-        scale: opacity,
-        ..horizontal
-    };
-    let textures = [None, Some(snapshot), Some(&delta)];
-    let groups = blur_groups(session, vertical, Some(&weights), textures)?;
-    let (pipeline, format) = (
-        &pipes.blur_passthrough_delta_v_1x,
-        PoolTextureFormat::Rgba8Unorm,
-    );
-    post_pass(session, pipeline, format, size, taps + 1, &groups)
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use std::io::Cursor;
 
 use tiny_skia::PathBuilder;
 
+use super::super::final_resolve::resolve_root;
 use super::tests::{Gpu, MIB, push_rects, rgba};
 use super::*;
 use crate::ir::{
@@ -118,11 +119,11 @@ fn render(gpu: &mut Gpu, dl: &DisplayList, origin: [i32; 2], size: [u32; 2]) -> 
     let clear = wgpu::Color::TRANSPARENT;
     session.push_target_frame(size, origin, clear).unwrap();
     replay_commands(&mut session, dl).unwrap();
-    session.resolve_current_frame().unwrap();
     let frame = session.pop_target_frame().unwrap();
+    let resolved = resolve_root(&mut session, frame, size, FigmaRounding::DEFAULT).unwrap();
     session.finish().unwrap();
     assert!(found.is_empty(), "{found:?}");
-    let texture = frame.resolved().unwrap().0.texture();
+    let texture = resolved.texture();
     let (ctx, [width, height]) = (&gpu.ctx, size);
     let vram = ctx.vram_budget();
     let read = readback_texture_rgba_blocking(ctx, vram, &budget, texture, width, height, None);

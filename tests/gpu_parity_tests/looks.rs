@@ -185,12 +185,13 @@ fn uncommon_scenes() -> Vec<(String, Scene)> {
             found.push((format!("{given:?}"), edited(given, &|_| ())));
         }
     }
+    found.push(("pass-through layer".to_owned(), pass_through_layer()));
     found
 }
 
-/// A layer whose content needs what lies below it, so that finished pixels are blurred.
-fn pass_through_layer(radius: f32) -> Scene {
-    let blur = EffectKind::LayerBlur { radius };
+/// A blurred layer whose content blends with what lies below it.
+fn pass_through_layer() -> Scene {
+    let blur = EffectKind::LayerBlur { radius: 6.0 };
     let mut layer = scene(NodeKind::Frame, BlendMode::PassThrough, 1.0, blur);
     let node = layer.doc.nodes.get_mut(&NodeId::new("node")).unwrap();
     node.children = vec![NodeId::new("shade")];
@@ -292,32 +293,6 @@ fn every_path_of_a_blur_is_the_same_on_both_backends_in_every_look() {
                 scene.look = look(kernel, dither);
                 assert_parity(&format!("{name}, {kernel}, dither {dither}"), &scene);
             }
-        }
-    }
-}
-
-/// Open: here the GPU averages the samples before it blurs and the CPU afterwards, also in Figma's look.
-#[test]
-fn blurs_of_finished_pixels_are_close_on_both_backends_and_say_where_the_gaussian_is_cut() {
-    if !require_gpu_or_skip("blurs_of_finished_pixels") {
-        return;
-    }
-    for (name, mut scene, is_cut) in [
-        ("pass-through layer", pass_through_layer(6.0), false),
-        ("large pass-through layer", pass_through_layer(100.0), true),
-    ] {
-        for kernel in [BlurKernel::Tent, BlurKernel::Gaussian] {
-            scene.look = look(kernel, true);
-            let [cpu, gpu] = [RenderBackend::Cpu, RenderBackend::Gpu].map(|on| scene.render(on));
-            let diff = pixel_diff(&gpu.image, &cpu.image);
-            assert!(diff.max_delta <= 2, "{name}, {kernel}: {diff}");
-            assert_eq!(codes(&cpu), codes(&gpu), "{name}, {kernel}");
-            let says_so = codes(&cpu).contains("GaussianBlurCut");
-            assert_eq!(
-                says_so,
-                is_cut && kernel == BlurKernel::Gaussian,
-                "{name}, {kernel}"
-            );
         }
     }
 }

@@ -17,11 +17,9 @@ mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-use blur::add_blurred_delta;
 pub use blur::run_exact_or_pyramid_blur;
-pub(super) use blur::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
+pub(super) use blur::{blur_reach, blur_support, is_large_blur};
 pub(super) use canvas::CanvasPipelines;
-use composite::overwrite_region;
 pub(super) use glass::GlassPipelines;
 pub use glass::apply_background_blur;
 use glass::glass_region;
@@ -29,7 +27,7 @@ pub(super) use lattice::LatticePipelines;
 pub(super) use layers::LayerPipelines;
 use layers::{LayerBlend, LayerPixels, draw_layer, extract_mask, seed_frame};
 pub(super) use passes::Region;
-use passes::{copy_region, layer_region, needed_region, view_of};
+use passes::{layer_region, needed_region};
 pub(super) use picture::PicturePipelines;
 pub use picture::draw_blurred_layer;
 pub use shadows::{draw_drop_shadow, draw_inner_shadow, report_undrawn_shadow};
@@ -62,7 +60,6 @@ enum Layer {
     },
     PassThrough {
         opacity: f32,
-        sigma: f32,
     },
     /// Alpha or luminance source, drawn until `BeginMaskContent`.
     MaskSource {
@@ -177,7 +174,6 @@ pub struct IsolatedLayer<'c> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PassThroughLayer {
     pub opacity: f32,
-    pub layer_blur_radius: Option<f32>,
     pub max_bg_blur_radius: f32,
     pub roi_scene_bounds: Option<[f32; 4]>,
     /// As in [`IsolatedLayer`].
@@ -290,15 +286,6 @@ fn region_in_parent(session: &GpuReplaySession<'_>, child: &TargetFrame) -> Desi
     Ok(Region { min, max })
 }
 
-/// Closes the current frame; returns the average of its samples, which only raster effects read, and where it lies in the parent frame.
-fn pop_layer_average(session: &mut GpuReplaySession<'_>) -> DesignResult<LayerPixels> {
-    session.resolve_current_frame()?;
-    let child = session.pop_target_frame()?;
-    let region = region_in_parent(session, &child)?;
-    let texture = child.into_resolved()?;
-    Ok(LayerPixels { texture, region })
-}
-
 /// Returns `false`, with nothing opened, when the layer is off-canvas; the dispatcher then jumps past its pop.
 pub fn push_isolated_layer(
     session: &mut GpuReplaySession<'_>,
@@ -394,10 +381,8 @@ pub fn push_passthrough_layer(
     layers: &mut LayerStack,
     layer: PassThroughLayer,
 ) -> DesignResult<bool> {
-    let radius = layer.layer_blur_radius.unwrap_or(0.0);
-    let sigma = clamp_effect_sigma(radius, session.eff_scale);
     let bg_sigma = clamp_effect_sigma(layer.max_bg_blur_radius, session.eff_scale);
-    let pad = blur_reach(sigma).max(blur_reach(bg_sigma)) + 4;
+    let pad = blur_reach(bg_sigma) + 4;
     let Some(whole) = layer_region(session, layer.roi_scene_bounds, pad)? else {
         return Ok(false);
     };
@@ -405,35 +390,24 @@ pub fn push_passthrough_layer(
     push_seeded_frame(session, region, whole)?;
     layers.open.push(Layer::PassThrough {
         opacity: layer.opacity.clamp(0.0, 1.0),
-        sigma,
     });
     Ok(true)
 }
 
-/// Fades the parent towards the layer; a layer blur takes the average of the difference between the two.
+/// Fades the parent towards the layer.
 pub fn pop_passthrough_layer(
     session: &mut GpuReplaySession<'_>,
     layers: &mut LayerStack,
 ) -> DesignResult<()> {
     let command = "PopPassThroughLayer";
-    let Layer::PassThrough { opacity, sigma } = layers.close(session, command)? else {
+    let Layer::PassThrough { opacity } = layers.close(session, command)? else {
         return Err(unbalanced(command));
     };
-    if sigma <= MIN_SIGMA {
-        let layer = pop_layer_samples(session)?;
-        if opacity <= 0.0 {
-            return Ok(());
-        }
-        return draw_layer(session, &layer, opacity, LayerBlend::Seeded);
-    }
-    let LayerPixels { texture, region } = pop_layer_average(session)?;
+    let layer = pop_layer_samples(session)?;
     if opacity <= 0.0 {
         return Ok(());
     }
-    // The parent has not changed since the layer started with its pixels.
-    let snapshot = copy_region(session, region)?;
-    let result = add_blurred_delta(session, &texture, &snapshot, sigma, opacity)?;
-    overwrite_region(session, region, &view_of(&snapshot), &view_of(&result))
+    draw_layer(session, &layer, opacity, LayerBlend::Seeded)
 }
 
 /// Opens the mask source, or clips the parent by a vector mask whose path the dispatcher has checked.

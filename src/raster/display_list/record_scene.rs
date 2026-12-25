@@ -42,7 +42,7 @@ mod shadows;
 mod underlay;
 mod undrawn;
 
-use blurred_group::BlurredGroup;
+use blurred_group::{BlurredGroup, close_blurred_group};
 pub(super) use child_boxes::is_rect;
 use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
@@ -518,7 +518,6 @@ fn record_layers_and_content(
             let (open, close) = if node.blend_mode == BlendMode::PassThrough {
                 let open = PaintCmd::PushPassThroughLayer {
                     opacity,
-                    layer_blur_radius: None,
                     max_bg_blur_radius: 0.0,
                     roi_scene_bounds: pass_through_roi_bounds(ctx, occ, on_page),
                 };
@@ -562,14 +561,14 @@ fn record_layers_and_content(
             };
             let start = layer.open(ctx)?;
             record_node_content(ctx, occ, frame, shape)?;
-            if !layer.close(ctx, start)? || !is_exact_radius(radius) {
+            close_blurred_group(ctx, node, (start, effect))?;
+            if !is_exact_radius(radius) {
                 report_gaussian(ctx, node, effect)?;
             }
             return Ok(());
         }
         let open = PaintCmd::PushPassThroughLayer {
             opacity,
-            layer_blur_radius: None,
             max_bg_blur_radius: visible_background_blurs(node)
                 .map(|(_, radius)| radius)
                 .fold(0.0, f32::max),

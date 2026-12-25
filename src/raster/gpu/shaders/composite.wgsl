@@ -94,21 +94,6 @@ fn fs_bg_blur_lerp_msaa(
     return from_bytes(fade_seeded(blurred, backdrop, store(vec4<f32>(opacity())).x));
 }
 
-// tex_a: pixels to write to every sample; tex_b: the other version of the same region. Where both agree, nothing was
-// drawn there and the samples keep their own values.
-@fragment
-fn fs_overwrite_changed(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = region_texel(pos);
-    if !in_region(at) {
-        discard;
-    }
-    let bytes = to_bytes(textureLoad(tex_a, at, 0));
-    if all(bytes == to_bytes(textureLoad(tex_b, at, 0))) {
-        discard;
-    }
-    return from_bytes(bytes);
-}
-
 // tex_a: R8 coverage; tex_b: R8 coverage to take away from it.
 @fragment
 fn fs_mask_subtract(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {

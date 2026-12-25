@@ -145,10 +145,9 @@ fn within(open: PaintCmd, content: Vec<PaintCmd>, close: PaintCmd) -> Vec<PaintC
     [vec![open], content, vec![close]].concat()
 }
 
-fn pass_through(blur: Option<f32>) -> PaintCmd {
+fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.6,
-        layer_blur_radius: blur,
         max_bg_blur_radius: 5.0,
         roi_scene_bounds: None,
     }
@@ -195,8 +194,8 @@ fn scenes() -> Vec<(&'static str, Vec<PaintCmd>)> {
         (
             "pass-through layers",
             within(
-                pass_through(None),
-                within(pass_through(Some(5.0)), vec![blends()], POP_THROUGH),
+                pass_through(),
+                within(pass_through(), vec![blends()], POP_THROUGH),
                 POP_THROUGH,
             ),
         ),
@@ -212,7 +211,7 @@ fn scenes() -> Vec<(&'static str, Vec<PaintCmd>)> {
             "background blur in layers",
             within(
                 plain(),
-                within(pass_through(None), vec![blends(), glass()], POP_THROUGH),
+                within(pass_through(), vec![blends(), glass()], POP_THROUGH),
                 POP,
             ),
         ),

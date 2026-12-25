@@ -81,36 +81,6 @@ fn fs_blur_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(q.r, 0.0, 255.0) * BYTE_TO_UNIT, 0.0, 0.0, 1.0);
 }
 
-// Pass 1 to Rgba16Sint: horizontal blur of (src_tex = blended layer) - (orig_tex = destination).
-@fragment
-fn fs_passthrough_delta_h(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<i32> {
-    let at = vec2<i32>(pos.xy);
-    let radius = kernel_radius();
-    var acc = vec4<f32>(0.0);
-    for (var o = -radius; o <= radius; o++) {
-        let tap = clamp_texel(at + DIR_H * o);
-        let delta = unfused(src_bytes(tap) - orig_bytes(tap));
-        acc = unfused(acc + unfused(delta * weights[u32(abs(o))]));
-    }
-    let q = round_half_away(acc * Q_SCALE);
-    return vec4<i32>(clamp(q, vec4<f32>(-32767.0), vec4<f32>(32767.0)));
-}
-
-// Pass 2: vertical blur of delta_sint_tex added to orig_tex; u.size.w is the effective opacity.
-@fragment
-fn fs_passthrough_delta_v(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = vec2<i32>(pos.xy);
-    let radius = kernel_radius();
-    var acc = vec4<f32>(0.0);
-    for (var o = -radius; o <= radius; o++) {
-        let q = vec4<f32>(textureLoad(delta_sint_tex, clamp_texel(at + DIR_V * o), 0));
-        acc = unfused(acc + unfused(q * weights[u32(abs(o))]));
-    }
-    let eff_alpha = clamp(u.size.w, 0.0, 1.0);
-    let d = acc * INV_Q_SCALE;
-    return quantize(orig_bytes(at) + unfused(d * eff_alpha)) * BYTE_TO_UNIT;
-}
-
 // Cap-fallback pyramid only: u.size.xy is the larger source, the target is ceil(source / 2).
 @fragment
 fn fs_downsample_blur_2x(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {

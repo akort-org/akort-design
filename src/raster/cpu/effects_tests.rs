@@ -421,7 +421,6 @@ fn glass_over_bars(x: f32, veil: f32, fade: Option<f32>) -> Vec<u8> {
     if let Some(opacity) = fade {
         b.push_cmd(PaintCmd::PushPassThroughLayer {
             opacity,
-            layer_blur_radius: None,
             max_bg_blur_radius: 8.0,
             roi_scene_bounds: None,
         })

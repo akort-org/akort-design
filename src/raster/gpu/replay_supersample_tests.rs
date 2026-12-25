@@ -524,7 +524,6 @@ fn work_and_memory_of_a_double_size_frame_follow_what_is_visible() {
         };
         let faded = PaintCmd::PushPassThroughLayer {
             opacity: 0.5,
-            layer_blur_radius: None,
             max_bg_blur_radius: 0.0,
             roi_scene_bounds: None,
         };

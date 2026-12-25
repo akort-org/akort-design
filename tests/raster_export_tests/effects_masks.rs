@@ -241,7 +241,7 @@ fn sibling_masks_alpha_luminance_vector_match_in_raster_and_svg() {
 }
 
 #[test]
-fn pass_through_layer_blur_blends_against_external_backdrop() {
+fn a_blurred_pass_through_layer_blends_its_content_with_nothing_below() {
     let shaper = MockTextShaper::new();
     let assets = MockAssets::new();
     let icons = MockIcons;
@@ -273,11 +273,9 @@ fn pass_through_layer_blur_blends_against_external_backdrop() {
     let out = r
         .render_node(&NodeId::new("root"), &RasterOptions::default())
         .expect("render pass-through layer blur");
-    let center = pixel_at(&out.image, 16, 16);
-    assert!(center[0] <= 5);
-    assert!(center[1] <= 5);
-    assert!(center[2] <= 5);
-    assert_eq!(center[3], 255);
+    assert_eq!(pixel_at(&out.image, 16, 16), [0, 0, 255, 255]);
+    let codes = out.diagnostics.iter().map(|d| d.code.as_str());
+    assert_eq!(codes.collect::<Vec<_>>(), ["BlurredGroupIsolated"]);
 }
 
 #[test]
@@ -317,34 +315,6 @@ fn pass_through_blur_preserves_external_edge_and_scales_bg_blur_with_opacity() {
     assert_eq!(pixel_at(&out.image, 23, 24), [0, 0, 0, 255]);
     assert_eq!(pixel_at(&out.image, 24, 24), [255, 255, 255, 255]);
     assert!(pixel_at(&out.image, 6, 6)[0] > 60);
-
-    let mut white_mul_doc = AkDesignDocument::default();
-    let mut wm_root = make_node("wm-root", NodeKind::Frame, 0.0, 0.0, 48.0, 48.0);
-    wm_root.clips_content = true;
-    let mut wm_left = make_node("wm-l", NodeKind::Rectangle, 0.0, 0.0, 24.0, 48.0);
-    wm_left.fills.push(solid_paint(0.0, 0.0, 0.0, 1.0));
-    let mut wm_right = make_node("wm-r", NodeKind::Rectangle, 24.0, 0.0, 24.0, 48.0);
-    wm_right.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
-    let mut wm_grp = make_node("wm-grp", NodeKind::Group, 8.0, 8.0, 32.0, 32.0);
-    wm_grp.blend_mode = BlendMode::PassThrough;
-    wm_grp.effects.push(Effect {
-        visible: true,
-        blend_mode: BlendMode::Normal,
-        kind: EffectKind::LayerBlur { radius: 8.0 },
-    });
-    let mut wm_child = make_node("wm-child", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
-    wm_child.blend_mode = BlendMode::Multiply;
-    wm_child.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
-    wm_grp.children = vec![wm_child.id.clone()];
-    wm_root.children = vec![wm_left.id.clone(), wm_right.id.clone(), wm_grp.id.clone()];
-    for n in [wm_root, wm_left, wm_right, wm_grp, wm_child] {
-        white_mul_doc.nodes.insert(n.id.clone(), n);
-    }
-    let wm_out = Rasterizer::new(&white_mul_doc, &resolved, &assets, &shaper, &icons)
-        .render_node(&NodeId::new("wm-root"), &RasterOptions::default())
-        .expect("render white multiply child straddling hard edge");
-    assert_eq!(pixel_at(&wm_out.image, 23, 24), [0, 0, 0, 255]);
-    assert_eq!(pixel_at(&wm_out.image, 24, 24), [255, 255, 255, 255]);
 
     let render_bg_blur = |opacity: f32| -> RgbaImage {
         let mut bg_doc = AkDesignDocument::default();

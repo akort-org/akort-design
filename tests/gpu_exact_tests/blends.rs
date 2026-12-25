@@ -306,7 +306,6 @@ fn every_mode_gives_the_source_where_nothing_was_drawn() {
                 Start::Seeded => Some((
                     PaintCmd::PushPassThroughLayer {
                         opacity: 1.0,
-                        layer_blur_radius: None,
                         max_bg_blur_radius: 0.0,
                         roi_scene_bounds: None,
                     },

@@ -140,7 +140,6 @@ fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
             Node::Group(opacity, inner) => {
                 let group = PaintCmd::PushPassThroughLayer {
                     opacity: *opacity,
-                    layer_blur_radius: None,
                     max_bg_blur_radius: 0.0,
                     roi_scene_bounds: None,
                 };

@@ -275,10 +275,9 @@ fn layers_over_a_tight_region_show_the_bytes_of_layers_over_the_canvas() {
     let (sin, cos) = 0.2_f32.sin_cos();
     (tilted.m00, tilted.m01, tilted.m10, tilted.m11) = (cos, -sin, sin, cos);
     let backdrop = [fill(0, [0.9, 0.9, 0.7, 1.0]), fill(1, [0.1, 0.4, 0.8, 1.0])];
-    let layer = |blur: Option<f32>, bounds: Option<[f32; 4]>, content: Vec<PaintCmd>| {
+    let layer = |bounds: Option<[f32; 4]>, content: Vec<PaintCmd>| {
         let mut commands = vec![PaintCmd::PushPassThroughLayer {
             opacity: 0.6,
-            layer_blur_radius: blur,
             max_bg_blur_radius: 4.0,
             roi_scene_bounds: bounds,
         }];
@@ -301,32 +300,26 @@ fn layers_over_a_tight_region_show_the_bytes_of_layers_over_the_canvas() {
     };
     let (edge, inner) = ([58.0, 20.0, 108.0, 44.0], [30.0, 26.5, 50.0, 38.5]);
     let ink = [0.8, 0.1, 0.3, 0.8];
-    for blur in [None, Some(3.0)] {
-        // `tight` picks the bounds of each layer; without them it takes the whole canvas.
-        let scene = |tight: bool| {
-            let bounds = |bounds| tight.then_some(bounds);
-            let mut commands = backdrop.to_vec();
-            commands.extend(layer(blur, bounds(edge), vec![fill(2, ink)]));
-            commands.push(clip(1, false, tilted));
-            let glass = layer(
-                None,
-                bounds(inner),
-                vec![blurred_glass.clone(), fill(3, ink)],
-            );
-            commands.extend(layer(blur, bounds([4.5, 3.25, 108.0, 53.25]), {
-                let mut nested = vec![fill(2, ink)];
-                nested.extend(glass);
-                nested
-            }));
-            commands.push(PaintCmd::PopClip);
-            commands
-        };
-        for scale in SCALES {
-            let tight = pixels(&paths, &scene(true), scale);
-            assert!(tight != pixels(&paths, &backdrop, scale));
-            let whole = pixels(&paths, &scene(false), scale);
-            assert!(tight == whole, "blur {blur:?}, scale {scale}");
-        }
+    // `tight` picks the bounds of each layer; without them it takes the whole canvas.
+    let scene = |tight: bool| {
+        let bounds = |bounds| tight.then_some(bounds);
+        let mut commands = backdrop.to_vec();
+        commands.extend(layer(bounds(edge), vec![fill(2, ink)]));
+        commands.push(clip(1, false, tilted));
+        let glass = layer(bounds(inner), vec![blurred_glass.clone(), fill(3, ink)]);
+        commands.extend(layer(bounds([4.5, 3.25, 108.0, 53.25]), {
+            let mut nested = vec![fill(2, ink)];
+            nested.extend(glass);
+            nested
+        }));
+        commands.push(PaintCmd::PopClip);
+        commands
+    };
+    for scale in SCALES {
+        let tight = pixels(&paths, &scene(true), scale);
+        assert!(tight != pixels(&paths, &backdrop, scale));
+        let whole = pixels(&paths, &scene(false), scale);
+        assert!(tight == whole, "scale {scale}");
     }
 }
 
@@ -392,7 +385,6 @@ fn board(size: [f32; 2], cards: usize, sections: usize) -> DisplayList {
         }
         commands.push(PaintCmd::PushPassThroughLayer {
             opacity: 0.5,
-            layer_blur_radius: None,
             max_bg_blur_radius: 0.0,
             roi_scene_bounds: Some([90.0, y, 270.0, y + 60.0]),
         });

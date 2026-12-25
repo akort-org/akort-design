@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::GpuWorkTracker;
 use super::device::{GpuContext, PoolTextureFormat, TextureKey, TexturePool};
+use super::final_resolve::resolve_root;
 use super::flatten::{
     CanvasTransform, FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
 };
@@ -286,16 +287,16 @@ fn gpu_frame_clear_resolves_to_exact_bytes() {
     assert_eq!(canvas.unwrap(), expected);
     let all = FrameArea::full(SIZE);
     session.frame_pass(all).unwrap();
-    session.resolve_current_frame().unwrap();
-    assert_eq!(work(&session), (2, 2 * SAMPLES));
     let frame = session.pop_target_frame().unwrap();
+    let resolved = resolve_root(&mut session, frame, SIZE, FigmaRounding::DEFAULT).unwrap();
+    assert_eq!(work(&session), (2, 2 * SAMPLES));
     session.finish().unwrap();
 
     let (pixels, _res) = readback_texture_rgba_blocking(
         &rig.ctx,
         rig.ctx.vram_budget(),
         &rig.budget,
-        frame.resolved().unwrap().0.texture(),
+        resolved.texture(),
         SIZE[0],
         SIZE[1],
         None,
@@ -303,47 +304,6 @@ fn gpu_frame_clear_resolves_to_exact_bytes() {
     .unwrap();
     assert_eq!(pixels, bytes.repeat(37 * 6));
     ensure_healthy(&rig.ctx).unwrap();
-}
-
-#[test]
-fn a_frame_gets_its_resolved_texture_with_the_first_resolve() {
-    const PIXELS: u64 = 37 * 6;
-    let Some(mut rig) = Rig::new("a_frame_gets_its_resolved_texture", MIB) else {
-        return;
-    };
-    let mut session = rig.session();
-    let before = session.vram.current_bytes();
-    let charged = |session: &GpuReplaySession<'_>| session.vram.current_bytes() - before;
-    let white = wgpu::Color::WHITE;
-    session.push_target_frame(SIZE, [0, 0], white).unwrap();
-    assert!(session.current_frame().unwrap().resolved().is_err());
-    assert_eq!(charged(&session), PIXELS * (4 * 4 + 4 * 8));
-    session.resolve_current_frame().unwrap();
-    session.resolve_current_frame().unwrap();
-    let textures = PIXELS * (4 * 4 + 4 * 8);
-    let uploads = charged(&session) - textures - PIXELS * 4;
-    assert_eq!(uploads % UPLOAD_CHUNK_BYTES, 0);
-    let first = session.pop_target_frame().unwrap().into_resolved().unwrap();
-    let stale = first.texture().clone();
-    drop(first);
-
-    // The second frame gets the texture of the first back and must not keep its pixels.
-    session.push_target_frame(SIZE, [0, 0], white).unwrap();
-    let (min, max) = ([2, 1], [9, 4]);
-    session.resolve_frame_area(FrameArea { min, max }).unwrap();
-    let second = session.pop_target_frame().unwrap().into_resolved().unwrap();
-    assert_eq!(*second.texture(), stale);
-    session.finish().unwrap();
-    let (ctx, budget, [width, height]) = (&rig.ctx, &rig.budget, SIZE);
-    let (vram, texture) = (ctx.vram_budget(), second.texture());
-    let read = readback_texture_rgba_blocking(ctx, vram, budget, texture, width, height, None);
-    let pixels = read.unwrap().0;
-    for (index, pixel) in (0..).zip(pixels.as_chunks::<4>().0) {
-        let at: [u32; 2] = [index % width, index / width];
-        let inside = (0..2).all(|axis| (min[axis]..max[axis]).contains(&at[axis]));
-        assert_eq!(*pixel, if inside { [255; 4] } else { [0; 4] }, "{at:?}");
-    }
-    ensure_healthy(ctx).unwrap();
 }
 
 #[test]

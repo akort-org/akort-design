@@ -1,32 +1,19 @@
 //! Every effect pass must charge at least the texels its shader loads.
 
-use crate::raster::coverage::Passes;
-use std::sync::Arc;
-
-use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
-
-use super::super::device::{GpuContext, PoolTextureFormat, PooledTexture, TexturePool};
+use super::super::device::{GpuContext, PoolTextureFormat, TexturePool};
 use super::super::flatten::WindingRoute;
 use super::super::images::GpuImageCache;
 use super::super::pack::{COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform};
 use super::super::pipelines::GpuPipelines;
-use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
+use super::super::readback::{ensure_healthy, gpu_or_skip};
 use super::super::replay_state::{FrameArea, GpuReplayInputs, GpuReplaySession, fan_cost};
-use super::blur::add_blurred_delta;
-use super::composite::{Inside, composite_image, overwrite_region};
+use super::composite::{Inside, composite_image};
 use super::glass::{SHOW_LOADS, show};
 use super::passes::{Region, composite_pass, region_uniform, view_of};
-use crate::error::DesignError;
-use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
+use crate::ir::{BlendMode, CapabilityDiagnostic, FigmaRounding, Transform2D};
 use crate::limits::RequestMemoryBudget;
-use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
-use crate::raster::display_list::{
-    DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, PathVerb, Placement,
-    ResolvedPaint,
-};
-use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::display_list::{PathData, PathFillRule, PathVerb, Placement};
 use crate::raster::exact::lattice::{CanvasAxis, Lattice};
-use crate::raster::paint::color_to_skia;
 use crate::traits::AssetLookup;
 
 const MIB: usize = 1024 * 1024;
@@ -105,20 +92,6 @@ pub(super) fn charged(
     (after.0 - before.0, after.1 - before.1)
 }
 
-fn uploaded(session: &mut GpuReplaySession<'_>, pixels: &Pixmap) -> PooledTexture {
-    let (width, height) = (pixels.width(), pixels.height());
-    let texture = session.acquire_1x(RGBA8, [width, height]).unwrap();
-    let layout = wgpu::TexelCopyBufferLayout {
-        offset: 0,
-        bytes_per_row: Some(4 * width),
-        rows_per_image: None,
-    };
-    let (target, extent) = (texture.texture().as_image_copy(), texture.texture().size());
-    let queue = &session.ctx.queue;
-    queue.write_texture(target, pixels.data(), layout, extent);
-    texture
-}
-
 /// `copies` equal rectangles from (6, 5) to (14, 9), all wound the same way.
 fn stacked_rects(copies: usize) -> PathData {
     use PathVerb::{Close, LineTo, MoveTo};
@@ -128,110 +101,6 @@ fn stacked_rects(copies: usize) -> PathData {
         bounds: [6.0, 5.0, 14.0, 9.0],
         placement: Placement::Grid,
     }
-}
-
-/// CPU pixels of `commands` on white; `PathId(0)` is the left and `PathId(1)` the right rectangle.
-fn cpu_render(size: u32, commands: Vec<PaintCmd>) -> Pixmap {
-    let budget = RequestMemoryBudget::new(8 * MIB);
-    let mut builder = DisplayListBuilder::new([0.0; 4], None, budget.clone()).unwrap();
-    for [x, y, w, h] in [[8.0, 6.0, 30.0, 28.0], [24.0, 20.0, 32.0, 36.0]] {
-        let rect = PathBuilder::from_rect(Rect::from_xywh(x, y, w, h).unwrap());
-        builder.push_tiny_skia_path(&rect).unwrap();
-    }
-    for command in commands {
-        builder.push_cmd(command).unwrap();
-    }
-    let mut target = Pixmap::new(size, size).unwrap();
-    target.fill(color_to_skia(ColorRgba::new(1.0, 1.0, 1.0, 1.0), 1.0));
-    let params = CpuReplayParams {
-        viewport_ts: Transform::identity(),
-        eff_scale: 1.0,
-        passes: Passes::Mean,
-        band_cull_active: false,
-        band_cull_pad_px: 0.0,
-    };
-    CpuTinySkiaBackend::new(&NoAssets, budget)
-        .replay_into_pixmap(&builder.finish(), &mut target, params, &mut Vec::new())
-        .unwrap();
-    target
-}
-
-fn fill(path: u32, color: ColorRgba) -> PaintCmd {
-    PaintCmd::FillPath {
-        path: PathId(path),
-        fill_rule: RULE,
-        transform: Transform2D::identity(),
-        node_size: [64.0, 64.0],
-        paint: ResolvedPaint::Solid(color),
-        blend_mode: BlendMode::Normal,
-        opacity: 1.0,
-    }
-}
-
-#[test]
-fn gpu_second_large_pass_through_blur_exceeds_the_texel_cap() {
-    let Some(mut rig) = Rig::new("gpu_second_large_pass_through_blur") else {
-        return;
-    };
-    let mut session = rig.session();
-    let layer = session.acquire_1x(RGBA8, [3280, 3280]).unwrap();
-    let snapshot = session.acquire_1x(RGBA8, [3280, 3280]).unwrap();
-    drop(add_blurred_delta(&mut session, &layer, &snapshot, 24.0, 1.0).unwrap());
-    assert_eq!(work(&session), (2, 4_690_662_400));
-    match add_blurred_delta(&mut session, &layer, &snapshot, 24.0, 1.0) {
-        Err(DesignError::LimitExceeded { limit, actual, max }) => {
-            assert_eq!(limit, "MAX_GPU_TEXEL_OPS");
-            assert_eq!((actual, max), (9_381_324_800, 8_000_000_000));
-        }
-        other => panic!("expected a rejected blur, got {other:?}"),
-    }
-    // Only the horizontal pass of the second blur was charged, so the vertical one was never encoded.
-    assert_eq!(work(&session), (3, 7_810_598_400));
-    // Dropped unsubmitted, so the GPU never runs this work.
-    drop(session);
-    ensure_healthy(&rig.ctx).unwrap();
-}
-
-#[test]
-fn gpu_pass_through_blur_charges_every_read_and_matches_the_cpu() {
-    const SIDE: u32 = 64;
-    const RADIUS: f32 = 8.0;
-    const OPACITY: f32 = 0.6;
-    let sigma = clamp_effect_sigma(RADIUS, 1.0);
-    assert_eq!(sigma, 4.0);
-    let Some(mut rig) = Rig::new("gpu_pass_through_blur_charges_every_read") else {
-        return;
-    };
-    let below = || fill(0, ColorRgba::new(0.9, 0.2, 0.1, 1.0));
-    let above = || fill(1, ColorRgba::new(0.1, 0.3, 0.8, 0.6));
-    let before = cpu_render(SIDE, vec![below()]);
-    let blended = cpu_render(SIDE, vec![below(), above()]);
-    let push = PaintCmd::PushPassThroughLayer {
-        opacity: OPACITY,
-        layer_blur_radius: Some(RADIUS),
-        max_bg_blur_radius: 0.0,
-        roi_scene_bounds: None,
-    };
-    let commands = vec![below(), push, above(), PaintCmd::PopPassThroughLayer];
-    let expected = cpu_render(SIDE, commands);
-    assert!(expected.data() != before.data() && expected.data() != blended.data());
-
-    let mut session = rig.session();
-    let snapshot = uploaded(&mut session, &before);
-    let layer = uploaded(&mut session, &blended);
-    let result = add_blurred_delta(&mut session, &layer, &snapshot, sigma, OPACITY).unwrap();
-    let taps = 2 * 12 + 1;
-    assert_eq!(work(&session), (2, (3 * taps + 1) * 64 * 64));
-    session.finish().unwrap();
-    let (vram, texture) = (rig.ctx.vram_budget(), result.texture());
-    let (pixels, _res) =
-        readback_texture_rgba_blocking(&rig.ctx, vram, &rig.budget, texture, SIDE, SIDE, None)
-            .unwrap();
-    assert_eq!(pixels.len(), expected.data().len());
-    let diffs = pixels.iter().zip(expected.data());
-    let diff = diffs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-    assert!(diff <= 3, "differs from the CPU by {diff}");
-    ensure_healthy(&rig.ctx).unwrap();
 }
 
 #[test]
@@ -245,7 +114,6 @@ fn gpu_composites_charge_every_load_of_every_sample() {
     // On a cleared frame the first read would copy nothing.
     session.frame_pass(FrameArea::full(FRAME)).unwrap();
     let image = session.acquire_1x(RGBA8, REGION.size()).unwrap();
-    let pixels = view_of(&image);
 
     let mut composite = |mode| {
         charged(&mut session, |s| {
@@ -282,30 +150,6 @@ fn gpu_composites_charge_every_load_of_every_sample() {
         assert_eq!(shown, (fan.draws + draws + 1, texels), "{route:?}");
     }
 
-    let plain = charged(&mut session, |s| {
-        overwrite_region(s, REGION, &pixels, &pixels).unwrap();
-    });
-    assert_eq!(plain, (1, 2 * REGION_SAMPLES));
-    let overwrite = |s: &mut GpuReplaySession<'_>| {
-        overwrite_region(s, REGION, &pixels, &pixels).unwrap();
-    };
-    // A whole-pixel rectangle only narrows the region to its own 8x4 pixels.
-    let rect = session
-        .flatten(&stacked_rects(1), RULE, &identity.into())
-        .unwrap();
-    session.push_clip(Arc::new(rect), false).unwrap();
-    assert_eq!(charged(&mut session, overwrite), (1, 2 * 4 * 8 * 4));
-    session.pop_clip().unwrap();
-    // Both contours of an inverted clip lie in the region, whose samples must then be tested.
-    let hole = session
-        .flatten(&stacked_rects(2), RULE, &identity.into())
-        .unwrap();
-    session.push_clip(Arc::new(hole), true).unwrap();
-    let visible = session.visible_area(REGION.min, REGION.max).unwrap();
-    assert!(session.sync_clips(visible.unwrap()).unwrap());
-    assert_eq!(charged(&mut session, overwrite), (1, 2 * REGION_SAMPLES));
-
-    session.pop_clip().unwrap();
     drop(session.pop_target_frame().unwrap());
     session.flush_and_wait().unwrap();
     session.finish().unwrap();

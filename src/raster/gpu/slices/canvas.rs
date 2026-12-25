@@ -4,7 +4,7 @@ use kurbo::Point;
 
 use super::super::flatten::CanvasTransform;
 use super::super::replay::GpuReplayTarget;
-use super::super::replay_effects::{MIN_SIGMA, blur_reach, blur_support, is_large_blur};
+use super::super::replay_effects::{blur_reach, blur_support, is_large_blur};
 use super::super::replay_state::FrameArea;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{
@@ -171,11 +171,6 @@ impl Canvas {
             reach: blur_support(sigma) + EDGE_SLACK,
             large_taps: is_large_blur(sigma).then_some(taps),
         }
-    }
-
-    /// The blur of a layer, unless it changes nothing.
-    pub(super) fn blur(&self, radius: f32) -> Option<Blur> {
-        (self.sigma(radius) > MIN_SIGMA).then(|| self.kernel(radius))
     }
 
     /// A background blur.

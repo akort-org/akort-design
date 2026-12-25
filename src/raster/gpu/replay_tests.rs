@@ -178,7 +178,6 @@ fn isolated(bg_blurs: Vec<BgBlurSpec>) -> PaintCmd {
 fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.5,
-        layer_blur_radius: Some(2.0),
         max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }

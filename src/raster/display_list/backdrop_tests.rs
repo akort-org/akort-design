@@ -185,7 +185,6 @@ fn of_what_is_still_open_only_the_opacity_stays() {
 fn what_lies_in_a_faded_group_that_is_still_open_fades() {
     let group = |opacity| PaintCmd::PushPassThroughLayer {
         opacity,
-        layer_blur_radius: None,
         max_bg_blur_radius: 9.0,
         roi_scene_bounds: None,
     };

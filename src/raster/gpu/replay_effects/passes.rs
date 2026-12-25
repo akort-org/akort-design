@@ -132,14 +132,6 @@ impl Region {
         }
     }
 
-    /// The same pixels as a scissor; the region must lie in the frame.
-    pub(super) fn frame_area(self) -> FrameArea {
-        FrameArea {
-            min: self.min.map(|v| v as u32),
-            max: self.max.map(|v| v as u32),
-        }
-    }
-
     pub(super) fn origin(self) -> [i32; 2] {
         self.min.map(|v| v as i32)
     }
@@ -286,37 +278,6 @@ pub(super) fn view_of(texture: &PooledTexture) -> wgpu::TextureView {
 pub(super) fn size_of_texture(texture: &PooledTexture) -> [u32; 2] {
     let key = texture.key();
     [key.width, key.height]
-}
-
-/// Resolves `region`, which lies in the current frame, and copies it out.
-pub(super) fn copy_region(
-    session: &mut GpuReplaySession<'_>,
-    region: Region,
-) -> DesignResult<PooledTexture> {
-    session.resolve_frame_area(region.frame_area())?;
-    copy_resolved(session, region)
-}
-
-/// Copies `region` out of the current frame, which must have been resolved since its last draw.
-pub(super) fn copy_resolved(
-    session: &mut GpuReplaySession<'_>,
-    region: Region,
-) -> DesignResult<PooledTexture> {
-    let size = region.size();
-    session.charge(GpuCost::new(0, texel_count(size)))?;
-    let copy = session.acquire_1x(PoolTextureFormat::Rgba8Unorm, size)?;
-    let (resolved, _) = session.current_frame()?.resolved()?;
-    let resolved = resolved.texture().clone();
-    let [x, y] = region.min.map(|v| v as u32);
-    let source = wgpu::TexelCopyTextureInfo {
-        origin: wgpu::Origin3d { x, y, z: 0 },
-        ..resolved.as_image_copy()
-    };
-    let target = copy.texture();
-    session
-        .encoder
-        .copy_texture_to_texture(source, target.as_image_copy(), target.size());
-    Ok(copy)
 }
 
 pub(super) fn begin_cleared_pass<'e>(

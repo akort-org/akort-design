@@ -142,7 +142,6 @@ enum Input<'a> {
     TexA(&'a Texture),
     TexB(&'a Texture),
     Msaa(&'a Texture),
-    Delta(&'a Texture),
     Clear(Color),
 }
 use Input::*;
@@ -314,7 +313,7 @@ impl Rig {
         let mut tex_a = dummies.dummy_rgba_1x.clone();
         let mut tex_b = dummies.dummy_r8_1x.clone();
         let mut msaa = dummies.dummy_msaa_4x_rgba.clone();
-        let mut delta = dummies.dummy_rgba16sint_1x.clone();
+        let delta = dummies.dummy_rgba16sint_1x.clone();
         for input in inputs {
             let (slot, texture) = match input {
                 Winding(texture) => (&mut winding, texture),
@@ -322,7 +321,6 @@ impl Rig {
                 TexA(texture) => (&mut tex_a, texture),
                 TexB(texture) => (&mut tex_b, texture),
                 Msaa(texture) => (&mut msaa, texture),
-                Delta(texture) => (&mut delta, texture),
                 Clear(_) => continue,
             };
             *slot = texture.create_view(&Default::default());

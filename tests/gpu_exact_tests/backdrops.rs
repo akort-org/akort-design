@@ -274,7 +274,6 @@ impl Scene<'_> {
     fn pass_through(&mut self, depth: u32) {
         let cmd = PaintCmd::PushPassThroughLayer {
             opacity: self.opacity(),
-            layer_blur_radius: self.blur(),
             max_bg_blur_radius: 12.0,
             roi_scene_bounds: None,
         };

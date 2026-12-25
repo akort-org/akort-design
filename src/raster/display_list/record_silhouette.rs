@@ -648,15 +648,15 @@ pub(super) fn record_silhouette(
             }
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius, ..
-            }
-            | PaintCmd::PushPassThroughLayer {
-                layer_blur_radius, ..
             } => {
                 let note = layer_blur_radius.map(|_| "a blurred layer counts as a sharp one");
                 found.open.push(Scope {
                     note,
                     ..Scope::new(Cut::Nothing)
                 });
+            }
+            PaintCmd::PushPassThroughLayer { .. } => {
+                found.open.push(Scope::new(Cut::Nothing));
             }
             // The scope of a drawn mask holds its source until `BeginMaskContent`.
             PaintCmd::PushMaskGroup { kind, vector_mask } => {

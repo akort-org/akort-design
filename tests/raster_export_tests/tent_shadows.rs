@@ -255,7 +255,7 @@ fn blurred_fill_over(fill: [f32; 4], page: [u8; 4], [x, y]: [u32; 2]) -> [u8; 4]
 }
 
 #[test]
-fn a_blurred_fill_with_a_mode_of_its_own_blends_with_the_page() {
+fn a_blurred_fill_with_a_mode_of_its_own_blends_with_nothing_below() {
     let center = |node_mode, fill_mode| {
         let mut rect = make_node("rect", NodeKind::Rectangle, 20.0, 10.0, 60.0, 60.0);
         let mut fill = solid_paint(0.0, 0.0, 1.0, 1.0);
@@ -269,11 +269,6 @@ fn a_blurred_fill_with_a_mode_of_its_own_blends_with_the_page() {
         let [r, g, b] = [0, 1, 2].map(|channel| out.image.pixels[at + channel]);
         ([r, g, b], codes)
     };
-    let (blended, codes) = center(BlendMode::PassThrough, BlendMode::Multiply);
-    assert_eq!(
-        (blended, codes),
-        ([0; 3], vec!["BlurKernelApproximation".to_owned()])
-    );
     let [r, g, b, _] = blurred_fill_over([0.0, 0.0, 1.0, 1.0], [255, 204, 0, 255], [50, 40]);
     for (node, fill) in [
         (BlendMode::Normal, BlendMode::Multiply),
@@ -281,4 +276,7 @@ fn a_blurred_fill_with_a_mode_of_its_own_blends_with_the_page() {
     ] {
         assert_eq!(center(node, fill), ([r, g, b], Vec::new()));
     }
+    let codes = vec!["BlurredGroupIsolated".to_owned()];
+    let blending = center(BlendMode::PassThrough, BlendMode::Multiply);
+    assert_eq!(blending, ([r, g, b], codes));
 }

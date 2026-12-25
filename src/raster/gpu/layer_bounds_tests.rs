@@ -58,10 +58,9 @@ fn plain(blur: Option<f32>) -> PaintCmd {
     isolated(1.0, BlendMode::Normal, blur, None)
 }
 
-fn pass_through(blur: Option<f32>) -> PaintCmd {
+fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.7,
-        layer_blur_radius: blur,
         max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }
@@ -281,12 +280,12 @@ mod pass {
         assert_eq!(bounds.get(1), None);
 
         let blurred = vec![
-            pass_through(Some(4.0)),
+            pass_through(),
             fill(PathId(1)),
             PaintCmd::PopPassThroughLayer,
         ];
         let bounds = around(blurred, IDENTITY, 1.0);
-        assert_near(bounds, [92.0, 42.0, 118.0, 68.0]);
+        assert_near(bounds, [98.0, 48.0, 112.0, 62.0]);
 
         let masked = vec![
             mask(MaskKind::Alpha),
@@ -733,16 +732,6 @@ fn effect_scenes(hint: Hint) -> Vec<(&'static str, Option<f32>, Vec<PaintCmd>)> 
             vec![node(), over_blur, small(), POP],
         ),
         (
-            "blurred pass-through",
-            None,
-            vec![
-                small(),
-                pass_through(Some(5.0)),
-                node(),
-                PaintCmd::PopPassThroughLayer,
-            ],
-        ),
-        (
             "luminance mask",
             None,
             vec![
@@ -842,9 +831,9 @@ fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
     };
     let wrappers: [Wrapper; 4] = [
         |blur, content| [vec![plain(blur)], content, vec![POP]].concat(),
-        |blur, content| {
+        |_, content| {
             let pop = vec![PaintCmd::PopPassThroughLayer];
-            [vec![pass_through(blur)], content, pop].concat()
+            [vec![pass_through()], content, pop].concat()
         },
         |_, content| {
             let source = fill_with(2, TURN, INK, 1.0);

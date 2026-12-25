@@ -3,43 +3,17 @@ use wgpu::BindingResource::{Sampler, TextureView as View};
 use super::super::device::PooledTexture;
 use super::super::flatten::{FlattenedPath, WindingRoute};
 use super::super::pack::{
-    COMPOSITE_MODE_BG_BLUR_LERP, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST,
-    PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_id,
+    PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE,
+    PaintUniform, PosVertex, blend_id,
 };
 use super::super::pipelines::{ClipPair, paint_uniform_binding};
 use super::super::replay_draw::{Fan, FanTarget};
 use super::super::replay_state::{FrameArea, GpuReplaySession};
-use super::passes::{
-    Region, bind_group, composite_groups, covers_cost, region_uniform, size_of_texture, to_f32,
-    view_of,
-};
+use super::passes::{Region, bind_group, covers_cost, size_of_texture, to_f32, view_of};
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::PaintSpace;
-
-/// Replaces the pixels of `region` that differ between `base`, the region as last resolved, and the 1x `image`, under the active clips.
-///
-/// Pixels that are equal in both keep their separate samples.
-pub(super) fn overwrite_region(
-    session: &mut GpuReplaySession<'_>,
-    region: Region,
-    base: &wgpu::TextureView,
-    image: &wgpu::TextureView,
-) -> DesignResult<()> {
-    let (pipes, target) = (session.pipes, session.current_frame()?.size);
-    let Some(visible) = session.visible_area(region.min, region.max)? else {
-        return Ok(());
-    };
-    let clipped = session.sync_clips(visible)?;
-    session.charge(covers_cost(1, 2, visible.size()))?;
-    let mode = COMPOSITE_MODE_BG_BLUR_LERP;
-    let uniform = region_uniform(mode, region.origin(), region.size(), target);
-    let image = composite_groups(session, uniform, [Some(image), Some(base), None])?;
-    let pipeline = pipes.overwrite_changed_4x.select(clipped);
-    image.draw(session.frame_pass(visible)?, pipeline);
-    Ok(())
-}
 
 /// Paints a premultiplied `size` image pixel for pixel at `origin` of a `target`-sized frame.
 fn image_paint(

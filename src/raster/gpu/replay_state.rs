@@ -19,14 +19,14 @@ use super::flatten::{
     CanvasTransform, FlattenedPath, FrameFlattenTracker, Outline, WindingRoute, flatten_path,
 };
 use super::images::{GpuImage, GpuImageCache};
-use super::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
+use super::pack::CompositeUniform;
 use super::pipelines::{GpuPipelines, MSAA_SAMPLES};
 use super::readback::ensure_healthy;
 use super::replay_effects::Region;
 use super::replay_upload::{GradientTables, UploadArenas, new_encoder};
 pub use super::replay_upload::{UPLOAD_CHUNK_BYTES, UploadKind, UploadSlice};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, BlurLook, CapabilityDiagnostic, FigmaRounding, Transform2D};
+use crate::ir::{BlurLook, CapabilityDiagnostic, FigmaRounding, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{
     ExpandedStroke, PathData, PathFillRule, StrokeAlignClip, StrokeSpec,
@@ -101,8 +101,6 @@ pub struct TargetFrame {
     /// Reads the color; wgpu refuses it as an attachment.
     samples: wgpu::TextureView,
     backdrop: Backdrop,
-    /// Allocated by the first resolve, because most roots never need one.
-    resolve_1x: Option<(PooledTexture, wgpu::TextureView)>,
     pub depth_stencil: PooledTexture,
     pub depth_stencil_view: wgpu::TextureView,
     pub size: [u32; 2],
@@ -129,18 +127,6 @@ impl TargetFrame {
             min: at(area.min),
             max: at(area.max),
         }
-    }
-
-    /// Pixels of the last resolve and their view.
-    pub fn resolved(&self) -> DesignResult<(&PooledTexture, &wgpu::TextureView)> {
-        let (texture, view) = self.resolve_1x.as_ref().ok_or_else(never_resolved)?;
-        Ok((texture, view))
-    }
-
-    /// Drops everything but the pixels of the last resolve.
-    pub fn into_resolved(self) -> DesignResult<PooledTexture> {
-        let (texture, _) = self.resolve_1x.ok_or_else(never_resolved)?;
-        Ok(texture)
     }
 
     /// Drops everything but the MSAA color.
@@ -321,10 +307,6 @@ fn no_open_frame() -> DesignError {
     internal("no target frame is open")
 }
 
-fn never_resolved() -> DesignError {
-    internal("the target frame was never resolved")
-}
-
 pub struct GpuReplayInputs<'a> {
     pub ctx: &'a GpuContext,
     pub pipes: &'a GpuPipelines,
@@ -451,7 +433,6 @@ impl<'a> GpuReplaySession<'a> {
             backdrop: Backdrop::cleared(clear),
             depth_stencil_view: view(&depth_stencil),
             color_msaa,
-            resolve_1x: None,
             depth_stencil,
             size,
             origin,
@@ -520,51 +501,6 @@ impl<'a> GpuReplaySession<'a> {
         let ([x, y], [width, height]) = (area.min, area.size());
         pass.set_scissor_rect(x, y, width, height);
         Ok(pass)
-    }
-
-    /// [`Self::resolve_frame_area`] of the whole frame.
-    pub fn resolve_current_frame(&mut self) -> DesignResult<()> {
-        let size = self.current_frame()?.size;
-        self.resolve_frame_area(FrameArea::full(size))
-    }
-
-    /// Averages the MSAA color of `area` alone into `resolve_1x` by shader, because hardware rounding varies.
-    pub fn resolve_frame_area(&mut self, area: FrameArea) -> DesignResult<()> {
-        let size = self.current_frame()?.size;
-        self.charge(GpuCost::new(1, msaa_samples(area.size())))?;
-        let extent = size.map(|side| side as f32);
-        let uniform = CompositeUniform {
-            color: [0.0; 4],
-            opacity: 1.0,
-            offset: [0.0; 2],
-            src_size: extent,
-            dst_size: extent,
-            mode: COMPOSITE_MODE_PRESENT,
-            blend_mode: BlendMode::Normal,
-            flags: 0,
-        };
-        // A recycled texture holds stale pixels outside of `area`.
-        let first = self.current_frame()?.resolve_1x.is_none();
-        if first {
-            let texture = self.acquire_1x(PoolTextureFormat::Rgba8Unorm, size)?;
-            let view = texture.texture().create_view(&Default::default());
-            self.current_frame_mut()?.resolve_1x = Some((texture, view));
-        }
-        let groups = self.msaa_read_groups("frame-resolve", uniform)?;
-        let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
-        let (_, resolve_view) = frame.resolved()?;
-        let load = if first || area == FrameArea::full(size) {
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-        } else {
-            wgpu::LoadOp::Load
-        };
-        let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("frame-resolve"),
-            color_attachments: &[Some(color_attachment(resolve_view, load))],
-            ..Default::default()
-        });
-        groups.draw(&mut pass, &self.pipes.resolve_msaa_rgba_1x, area);
-        Ok(())
     }
 
     /// Where `scene_ts` puts a shape on the canvas and in the current frame.

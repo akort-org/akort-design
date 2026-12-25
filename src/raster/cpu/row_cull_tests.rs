@@ -127,10 +127,9 @@ impl Scene {
         });
     }
 
-    fn push_pass_through(&mut self, blur: Option<f32>, bounds: [f32; 4]) {
+    fn push_pass_through(&mut self, bounds: [f32; 4]) {
         self.cmd(PaintCmd::PushPassThroughLayer {
             opacity: 0.5,
-            layer_blur_radius: blur,
             max_bg_blur_radius: 0.0,
             roi_scene_bounds: Some(bounds),
         });
@@ -161,7 +160,7 @@ fn plain_scene() -> DisplayList {
         let bounds = [6.3, y, 50.7, y + 30.2];
         s.push_layer(None, Some(bounds));
         s.shadows(dot);
-        s.push_pass_through(None, bounds);
+        s.push_pass_through(bounds);
         s.fill(dot, 0.7);
         s.inside_stroke(page);
         s.cmd(PaintCmd::PopPassThroughLayer);
@@ -199,7 +198,7 @@ fn blurred_scene() -> DisplayList {
             s.cmd(PaintCmd::BackgroundBlur { spec, opacity: 0.9 });
         }
         if i == 3 {
-            s.push_pass_through(Some(2.0), bounds);
+            s.push_pass_through(bounds);
             s.fill(dot, 0.8);
             s.cmd(PaintCmd::PopPassThroughLayer);
         }

@@ -9,7 +9,7 @@ use akort_design::raster::{RenderBackend, encode_rgba_png_deterministic};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ALIGNED, ANTIALIASED, PLAIN_1X, Scene, assert_parity, effect, filled, node, pixel_at,
+    ALIGNED, ANTIALIASED, CPU_ONLY, PLAIN_1X, Scene, assert_parity, effect, filled, node, pixel_at,
     require_gpu_or_skip,
 };
 
@@ -254,7 +254,9 @@ fn a_small_frame_draws_an_image_above_the_old_edge_undiminished() {
     let scene = image_board(&image, [40.0, 8.0], 1.0);
     for backend in [RenderBackend::Cpu, RenderBackend::Gpu] {
         let out = scene.render(backend);
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let codes = out.diagnostics.iter().map(|d| d.code.as_str());
+        let expected = (backend == RenderBackend::Cpu).then_some(CPU_ONLY);
+        assert!(codes.eq(expected), "{:?}", out.diagnostics);
         assert_eq!(pixel_at(&out.image, 10, 4), [200, 30, 40, 255], "{backend}");
         assert_eq!(pixel_at(&out.image, 30, 4), [20, 60, 210, 255], "{backend}");
     }

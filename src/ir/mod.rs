@@ -27,7 +27,8 @@ pub mod wire_types;
 mod wire_types_derived;
 
 pub use backend::{
-    FigmaRounding, RenderBackend, RenderSettings, ResolvedRenderBackend, gpu_fallback_diag,
+    FigmaRounding, RenderBackend, RenderSettings, ResolvedRenderBackend, cpu_approximation_diag,
+    gpu_fallback_diag,
 };
 pub use binding::*;
 pub use code_connect::*;

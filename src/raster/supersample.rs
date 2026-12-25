@@ -3,7 +3,7 @@ use tiny_skia::{Pixmap, Transform};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ColorRgba, NodeId, OccurrenceId, ResolvedRenderBackend,
-    ResolvedView, extend_diagnostics_dedup,
+    ResolvedView, cpu_approximation_diag, extend_diagnostics_dedup,
 };
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 
@@ -338,7 +338,8 @@ impl<'a> Rasterizer<'a> {
 
         let mut diagnostics = recorded_diagnostics;
         let replayed = fallback_diag.into_iter().chain(replay_diagnostics);
-        extend_diagnostics_dedup(&mut diagnostics, replayed.chain(backend_diag));
+        let about_backend = backend_diag.into_iter().chain([cpu_approximation_diag()]);
+        extend_diagnostics_dedup(&mut diagnostics, replayed.chain(about_backend));
 
         finalize_raster_output(
             canvas,

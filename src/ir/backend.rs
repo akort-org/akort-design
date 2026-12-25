@@ -153,6 +153,17 @@ pub fn gpu_fallback_diag(reason: &str) -> CapabilityDiagnostic {
     }
 }
 
+/// Said once by every render that the CPU draws, whether it was asked for or stepped in for the GPU.
+///
+/// It names the rules that only the GPU backend has, and shrinks as the CPU gets them.
+pub fn cpu_approximation_diag() -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "CpuRenderApproximation".to_owned(),
+        node_id: None,
+        message: "the CPU backend only comes close to Figma's pixels: it antialiases each shape once where Figma samples it in four passes, rounds solid colours in its own way, and blurs what lies behind a glass without drawing it again; the GPU backend has these rules".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

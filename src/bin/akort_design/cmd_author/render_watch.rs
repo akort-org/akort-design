@@ -7,7 +7,7 @@ use akort_design::engine::{DesignEngine, RenderRequest, RenderResult, WatchConfi
 use akort_design::error::DesignResult;
 use akort_design::ir::{
     DiffOptions, FigmaRounding, ParityTarget, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
-    ViewportSpec,
+    ViewportSpec, extend_diagnostics_dedup,
 };
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::parity::{SSIM_CHECK_DISABLED, compare_png_bytes_with_budget};
@@ -348,8 +348,8 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
         }
         res.backend_used = Some(b_out.backend_used);
         res.backend_used_right = Some(h_out.backend_used);
-        res.diagnostics.extend(b_out.diagnostics);
-        res.diagnostics.extend(h_out.diagnostics);
+        let rendered = b_out.diagnostics.into_iter().chain(h_out.diagnostics);
+        extend_diagnostics_dedup(&mut res.diagnostics, rendered);
         let budget = RequestMemoryBudget::new(engine.limits().max_peak_request_bytes);
         let tgt = ParityTarget {
             name: "diff".to_owned(),

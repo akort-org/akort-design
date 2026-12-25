@@ -701,19 +701,17 @@ mod tests {
         Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons).render_node(&id, &opts)
     }
 
-    fn fallback_count(output: &RasterOutput) -> usize {
-        output
-            .diagnostics
-            .iter()
-            .filter(|diag| diag.code == "GpuFallbackToCpu")
-            .count()
+    fn count(output: &RasterOutput, code: &str) -> usize {
+        let found = output.diagnostics.iter().filter(|diag| diag.code == code);
+        found.count()
     }
 
     #[test]
     fn cpu_backend_stays_on_cpu_without_a_fallback_diagnostic() {
         let output = render_rect(RenderBackend::Cpu).unwrap();
         assert_eq!(output.backend_used, ResolvedRenderBackend::Cpu);
-        assert_eq!(fallback_count(&output), 0);
+        assert_eq!(count(&output, "GpuFallbackToCpu"), 0);
+        assert_eq!(count(&output, "CpuRenderApproximation"), 1);
     }
 
     #[test]
@@ -723,7 +721,8 @@ mod tests {
             ResolvedRenderBackend::Gpu => 0,
             ResolvedRenderBackend::Cpu => 1,
         };
-        assert_eq!(fallback_count(&output), expected);
+        assert_eq!(count(&output, "GpuFallbackToCpu"), expected);
+        assert_eq!(count(&output, "CpuRenderApproximation"), expected);
         assert_eq!((output.image.width, output.image.height), (16, 8));
     }
 

@@ -82,6 +82,34 @@ fn text_and_mcp_group_equal_warnings_and_json_lists_each() {
 }
 
 #[test]
+fn a_cpu_render_says_once_that_it_is_approximate() {
+    const CPU: &str = "CpuRenderApproximation";
+    let dir = workspace();
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let png = dir.path().join("dots.png");
+    let png = png.to_str().expect("UTF-8 path");
+    let render = ["render", "dots.akdesign", "--backend", "cpu", "-o", png];
+    let parity = ["parity", "parity.toml", "--backend", "cpu"];
+    for command in [&render[..], &parity[..]] {
+        let text = run_akort_ok(&[&["--root", root], command].concat());
+        assert_eq!(text.stderr.matches(CPU).count(), 1, "{}", text.stderr);
+        let full = run_akort_ok(&[&["--root", root, "--json"], command].concat());
+        assert_eq!(full.stdout.matches(CPU).count(), 1, "{}", full.stdout);
+    }
+
+    let mut client = McpClient::spawn(dir.path());
+    client.init(1);
+    let (_, shot) = client.call(
+        2,
+        "get_screenshot",
+        json!({ "file": "dots.akdesign", "nodeId": "a" }),
+    );
+    let found = shot["result"]["structuredContent"]["diagnostics"].to_string();
+    assert_eq!(found.matches(CPU).count(), 1, "{found}");
+    client.finish_ok();
+}
+
+#[test]
 fn build_reports_the_glyphs_it_bakes_with_another_face() {
     let dir = TempDir::new().expect("tempdir");
     let source = "design \"T\" version=1 {\n  artboard \"A\" id=\"a\" w=120 h=40 {\n    text \"Tilt\" id=\"t\" font=\"Inter\" italic=true case=small-caps size=16 fill=#000000\n  }\n}\n";

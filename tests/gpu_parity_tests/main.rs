@@ -280,6 +280,9 @@ mod harness {
     /// curve lie up to another quarter pixel off the outline that the GPU follows exactly.
     pub(crate) const PLAIN_1X: Bounds = Bounds { flat: 3, edge: 128 };
 
+    /// What every render of the CPU says, and none of the GPU.
+    pub(crate) const CPU_ONLY: &str = "CpuRenderApproximation";
+
     fn sorted_codes(out: &RasterOutput) -> Vec<&str> {
         let mut codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
         codes.sort_unstable();
@@ -316,9 +319,12 @@ mod harness {
             diff.flat_max_delta <= bounds.flat && diff.max_delta <= bounds.edge,
             "{name}: {diff} exceeds {bounds:?}"
         );
+        let mut of_cpu = sorted_codes(&cpu);
+        let approximate = of_cpu.iter().position(|code| *code == CPU_ONLY);
+        of_cpu.remove(approximate.expect("the CPU says that it is approximate"));
         assert_eq!(
             sorted_codes(&gpu),
-            sorted_codes(&cpu),
+            of_cpu,
             "{name}: diagnostic codes of GPU (left) and CPU (right)"
         );
         (gpu, cpu)

@@ -96,7 +96,10 @@ fn reported(row: &str, assets: &[(String, Vec<u8>)]) -> Vec<(String, String)> {
     let engine = DesignEngine::new(dir.path()).unwrap();
     let request = RenderRequest::default();
     let drawn = engine.render_direct("doc.akdesign", Some("board"), &request);
-    let found = drawn.unwrap().output.diagnostics.into_iter();
+    let mut found = drawn.unwrap().output.diagnostics;
+    let last = found.pop().map(|found| found.code);
+    assert_eq!(last.as_deref(), Some("CpuRenderApproximation"));
+    let found = found.into_iter();
     found.map(|found| (found.code, found.message)).collect()
 }
 
@@ -425,6 +428,7 @@ fn a_progressive_blur_is_drawn_as_an_even_one_and_reported() {
                 let codes = output.diagnostics.iter().map(|found| found.code.clone());
                 codes
                     .filter(|code| code != "BlurKernelApproximation")
+                    .filter(|code| code != "CpuRenderApproximation")
                     .collect::<Vec<_>>()
             };
             assert_eq!(

@@ -1,7 +1,9 @@
 //! Shadows without blur, drawn as solid shapes under clips, so that every sample is either in the shadow or not.
 
+use std::sync::Arc;
+
 use super::paint::resolve_paint;
-use super::{DrawPaint, fill_path, with_clip};
+use super::{DrawPaint, fill_path};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, ColorRgba, Transform2D};
 use crate::raster::display_list::{DisplayList, PathFillRule, PathId, ResolvedPaint};
@@ -19,20 +21,33 @@ pub enum HardShadow {
     Inner,
 }
 
-/// Draws the shadow of `cast`, moved by `offset` canvas pixels, of a node whose own outline is `own`.
+/// Draws the shadow that all of `cast` share, moved by `offset` canvas pixels, of a node that is what all of `own` share.
 pub fn draw_hard_shadow(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
-    [cast, own]: [ShadowOutline; 2],
+    [cast, own]: [&[ShadowOutline]; 2],
     offset: [f64; 2],
     kind: HardShadow,
     (color, blend_mode): (ColorRgba, BlendMode),
 ) -> DesignResult<()> {
-    let ((cast_path, cast_rule, cast_ts), (own_path, own_rule, own_ts)) = (cast, own);
-    let (paint, transform) = match kind {
-        HardShadow::Drop { .. } => (cast, cast_ts),
-        HardShadow::Inner => (own, own_ts),
+    // Every shape as its outline and whether it is moved; the shadow is what `inside` share without what `outside` share.
+    let shapes = |outlines: &[ShadowOutline], is_moved: bool| -> Vec<(ShadowOutline, bool)> {
+        outlines
+            .iter()
+            .map(|outline| (*outline, is_moved))
+            .collect()
     };
+    let (inside, outside) = match kind {
+        HardShadow::Drop { shows_behind: true } => (shapes(cast, true), Vec::new()),
+        HardShadow::Drop {
+            shows_behind: false,
+        } => (shapes(cast, true), shapes(own, false)),
+        HardShadow::Inner => (shapes(own, false), shapes(cast, true)),
+    };
+    let Some((painted, others)) = inside.split_last() else {
+        return Ok(());
+    };
+    let ((path, rule, transform), is_moved) = *painted;
     let solid = ResolvedPaint::Solid(color);
     let solid = DrawPaint {
         transform,
@@ -44,27 +59,28 @@ pub fn draw_hard_shadow(
     let Some(mut ready) = resolve_paint(session, dl, &solid)? else {
         return Ok(());
     };
-    let clip = match kind {
-        HardShadow::Drop { shows_behind } => {
-            ready.canvas_ts = ready.canvas_ts.moved(offset);
-            if shows_behind {
-                None
-            } else {
-                let canvas_ts = session.canvas_ts(own_ts)?;
-                Some(session.flatten(path_data(dl, own_path)?, own_rule, &canvas_ts)?)
-            }
-        }
-        HardShadow::Inner => {
-            let canvas_ts = session.canvas_ts(cast_ts)?.moved(offset);
-            Some(session.flatten(path_data(dl, cast_path)?, cast_rule, &canvas_ts)?)
-        }
-    };
-    let (path, rule, _) = paint;
-    let path = path_data(dl, path)?;
-    match clip {
-        Some(clip) => with_clip(session, clip, true, |s| {
-            fill_path(s, path, rule, &ready, blend_mode)
-        }),
-        None => fill_path(session, path, rule, &ready, blend_mode),
+    if is_moved {
+        ready.canvas_ts = ready.canvas_ts.moved(offset);
     }
+    let path = path_data(dl, path)?;
+    // The first shape of `outside` that a sample is not in decides which of the draws has it, so no sample is drawn twice.
+    for left_out in 0..outside.len().max(1) {
+        let within = outside.iter().take(left_out).chain(others);
+        let mut clips: Vec<_> = within.map(|shape| (*shape, false)).collect();
+        clips.extend(outside.get(left_out).map(|shape| (*shape, true)));
+        let count = clips.len();
+        for (((path, rule, ts), is_moved), is_inverted) in clips {
+            let mut canvas_ts = session.canvas_ts(ts)?;
+            if is_moved {
+                canvas_ts = canvas_ts.moved(offset);
+            }
+            let clip = session.flatten(path_data(dl, path)?, rule, &canvas_ts)?;
+            session.push_clip(Arc::new(clip), is_inverted)?;
+        }
+        fill_path(session, path, rule, &ready, blend_mode)?;
+        for _ in 0..count {
+            session.pop_clip()?;
+        }
+    }
+    Ok(())
 }

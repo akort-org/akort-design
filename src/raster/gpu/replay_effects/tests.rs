@@ -655,6 +655,93 @@ fn hard_inner_shadows_drawn_in_parts_equal_whole_ones() {
     ensure_healthy(&rig.ctx).unwrap();
 }
 
+/// A frame that clips casts what its content and its clip share; that part has hard samples too.
+#[test]
+fn a_clipped_shape_casts_a_hard_shadow_like_a_whole_one_under_a_clip() {
+    let Some(mut rig) = Rig::new("a_clipped_shape_casts_a_hard_shadow") else {
+        return;
+    };
+    let mut letter = PathBuilder::new();
+    letter.move_to(5.3, 3.1);
+    letter.quad_to(40.2, 6.4, 30.7, 40.9);
+    letter.line_to(24.1, 39.3);
+    letter.quad_to(28.6, 12.2, 5.3, 9.8);
+    letter.close();
+    let letter = letter.finish().unwrap();
+    // Cuts the letter across, and the shadow only moves along the cut.
+    let band = PathBuilder::from_rect(Rect::from_xywh(-20.0, 0.0, 100.0, 22.3).unwrap());
+    let half = ColorRgba::new(0.0, 0.0, 1.0, 0.5);
+    for (offset, is_inner) in [(-1.0, true), (2.6, true), (-3.0, false), (4.4, false)] {
+        let mut render = |is_boolean: bool| {
+            let budget = RequestMemoryBudget::new(MIB);
+            let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
+            let [path, clip] = [&letter, &band].map(|p| builder.push_tiny_skia_path(p).unwrap());
+            let transform = Transform2D::identity();
+            let leaf = |path| BooleanExpr::Leaf {
+                path,
+                fill_rule: RULE,
+                transform,
+            };
+            let push = PaintCmd::PushClip {
+                path: clip,
+                fill_rule: RULE,
+                transform,
+                inverted: false,
+            };
+            let source = if is_boolean {
+                let expr = BooleanExpr::Combine {
+                    op: BooleanOp::Intersect,
+                    children: vec![leaf(clip), leaf(path)],
+                };
+                EffectSource::Boolean(builder.push_boolean(expr).unwrap())
+            } else {
+                EffectSource::Path {
+                    path,
+                    fill_rule: RULE,
+                    transform,
+                }
+            };
+            let offset = [offset, 0.0];
+            let shadow = if is_inner {
+                PaintCmd::InnerShadow {
+                    source,
+                    color: half,
+                    offset,
+                    radius: 0.0,
+                    spread: 0.0,
+                    blend_mode: BlendMode::Normal,
+                }
+            } else {
+                PaintCmd::DropShadow {
+                    source,
+                    color: half,
+                    offset,
+                    radius: 0.0,
+                    spread: 0.0,
+                    show_behind_node: false,
+                    is_layered: false,
+                    blend_mode: BlendMode::Normal,
+                }
+            };
+            let mut commands = vec![push.clone(), fill(path, RED), PaintCmd::PopClip];
+            if is_boolean {
+                commands.push(shadow);
+            } else {
+                commands.extend([push, shadow, PaintCmd::PopClip]);
+            }
+            for cmd in commands {
+                builder.push_cmd(cmd).unwrap();
+            }
+            rig.render(&builder.finish()).0
+        };
+        let (shared, whole) = (render(true), render(false));
+        let first = (0..shared.len()).find(|at| shared[*at] != whole[*at]);
+        let found = first.map(|at| (at, shared[at], whole[at]));
+        assert_eq!(found, None, "{offset}, inner {is_inner}");
+    }
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
 #[test]
 fn gpu_blur_is_exact_until_the_cap_and_then_reports_the_approximation() {
     let Some(mut rig) = Rig::new("gpu_blur_is_exact_until_the_cap") else {

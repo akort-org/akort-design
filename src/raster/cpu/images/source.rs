@@ -218,7 +218,10 @@ impl CpuTinySkiaBackend<'_> {
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
         let filters = paint.filters.and_then(FilterKey::new);
-        let premultiply = Premultiply::of(self.rounding);
+        let premultiply = match space.cubic {
+            Some(_) => Premultiply::Later,
+            None => Premultiply::of(self.rounding),
+        };
         let stored = self.stored_level(&asset_hash, &levels, &space, paint.node_id)?;
         let variant = match stored {
             Some(thumbnail) => ImageVariant {

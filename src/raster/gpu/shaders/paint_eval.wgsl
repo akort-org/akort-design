@@ -402,7 +402,8 @@ fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
         div_exact(part.b, weight),
         div_exact(part.a, weight),
     );
-    return mean * paint_opacity();
+    // The texels of a filtered image are straight.
+    return vec4<f32>(mean.rgb * mean.a, mean.a) * paint_opacity();
 }
 
 // An image with `PAINT_FLAG_TEXELS`, filtered or not.

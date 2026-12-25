@@ -224,6 +224,8 @@ pub enum Premultiply {
     Rounded,
     /// As a canvas stores the product, which the exports of a plugin show.
     Stored,
+    /// Not yet: [`CubicKernel`] filters the colours as they are and multiplies its mean.
+    Later,
 }
 
 impl Premultiply {
@@ -237,6 +239,7 @@ impl Premultiply {
     pub fn texel(self, texel: [u8; 4]) -> [u8; 4] {
         let [red, green, blue, alpha] = texel.map(u32::from);
         let colour = |channel: u32| match self {
+            Self::Later => channel as u8,
             Self::Rounded => ((2 * channel * alpha + 255) / 510) as u8,
             Self::Stored => store_level(channel * alpha * STORE_LEVELS / (255 * 255)),
         };

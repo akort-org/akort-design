@@ -57,8 +57,8 @@ impl ReadyPaint {
         uniform.opacity >= 1.0
             && match image.alpha() {
                 ImageAlpha::Opaque => true,
-                // A bilinear sample would mix 0 and 255.
-                ImageAlpha::Binary => one_texel,
+                // A filter would mix 0 and 255.
+                ImageAlpha::Binary => one_texel && uniform.cubic.is_none(),
                 ImageAlpha::Partial => false,
             }
     }

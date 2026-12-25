@@ -201,7 +201,7 @@ impl ImageSpace {
         }
     }
 
-    /// The filtered colour that a pass takes for a canvas texel, premultiplied and in units; `texel` gives the bytes of one. `None` paints nothing.
+    /// The filtered colour that a pass takes for a canvas texel, premultiplied and in units; `texel` gives the straight bytes of one. `None` paints nothing.
     pub fn filtered(
         &self,
         kernel: &CubicKernel,
@@ -231,7 +231,8 @@ impl ImageSpace {
                 }
             }
         }
-        Some(sums.map(|sum| (sum / 255.0).clamp(0.0, 1.0)))
+        let [red, green, blue, alpha] = sums.map(|sum| (sum / 255.0).clamp(0.0, 1.0));
+        Some([red * alpha, green * alpha, blue * alpha, alpha])
     }
 
     /// The texel of the level that a pass reads for a canvas texel; `None` paints nothing.

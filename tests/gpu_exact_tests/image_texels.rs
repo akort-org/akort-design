@@ -167,8 +167,8 @@ impl Case {
     }
 }
 
-/// The premultiplied texels of a level.
-fn level_of(picture: Picture, level: u32) -> Vec<[u8; 4]> {
+/// The texels of a level.
+fn level_of(picture: Picture, level: u32, premultiply: Premultiply) -> Vec<[u8; 4]> {
     let [width, height] = picture.size();
     let levels = ImageLevels::new([width, height]).unwrap();
     let mut builder = LevelBuilder::new(levels, level).unwrap();
@@ -181,7 +181,7 @@ fn level_of(picture: Picture, level: u32) -> Vec<[u8; 4]> {
                     .0
                     .iter()
                     .copied()
-                    .map(|texel| Premultiply::Rounded.texel(texel)),
+                    .map(|texel| premultiply.texel(texel)),
             );
             Ok(())
         };
@@ -207,7 +207,7 @@ fn every_sample_reads_the_texel_of_the_rust_rule() {
             if canvas == Canvas::Double {
                 assert_eq!(space.level, case.level, "{}", case.name);
             }
-            let texels = level_of(case.picture, space.level);
+            let texels = level_of(case.picture, space.level, Premultiply::Rounded);
             // `four_passes` counts 1/32 output pixels.
             let sixteenth = match canvas {
                 Canvas::Double => 1,
@@ -265,7 +265,7 @@ fn a_filtered_rect_takes_colour_and_coverage_once_per_pass_and_pixel() {
         };
         let space = case.sampled(view.canvas, ImageSampling::Cubic { texels_per_px: 2 });
         let kernel = space.cubic.unwrap();
-        let texels = level_of(case.picture, space.level);
+        let texels = level_of(case.picture, space.level, Premultiply::Later);
         let expected = four_passes(view, |at| {
             let offset = at.map(|v| (v % 16) as u8);
             let mut offsets = SAMPLE_OFFSETS_SIXTEENTHS.iter();

@@ -258,7 +258,7 @@ fn a_filtered_image_blends_its_texels_and_is_empty_beside_a_crop() {
     };
     let read = |space: &ImageSpace, x: i32| {
         let kernel = space.cubic.unwrap();
-        let texel = |x: u32, _: u32| [if x == 0 { 0 } else { 255 }; 4];
+        let texel = |x: u32, _: u32| [255 * x as u8, 0, 0, 255];
         space.filtered(&kernel, ([x, 10], 0), texel)
     };
     let fill = space(ImagePlacement::Fill);
@@ -268,6 +268,15 @@ fn a_filtered_image_blends_its_texels_and_is_empty_beside_a_crop() {
     assert!((0.3..0.5).contains(&across[19]), "{}", across[19]);
     // Both canvas texels of a pixel take the same mean.
     assert!(across.as_chunks::<2>().0.iter().all(|[a, b]| a == b));
+
+    // Colours are filtered as they are and take their alpha last.
+    let kernel = fill.cubic.unwrap();
+    let clear = |_: u32, _: u32| [255, 0, 0, 128];
+    let half = fill.filtered(&kernel, ([19, 10], 0), clear).unwrap();
+    assert!(
+        (half[0] - 128.0 / 255.0).abs() < 1e-5 && half[0] == half[3],
+        "{half:?}"
+    );
 
     let doubled = Affine::new([2.0, 0.0, 0.0, 1.0, -0.5, 0.0]);
     let crop = space(ImagePlacement::Crop(doubled));

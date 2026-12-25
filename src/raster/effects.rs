@@ -1,6 +1,6 @@
 use tiny_skia::{Mask, Pixmap, Transform};
 
-use crate::ir::{BlurKernel, BlurLook, CapabilityDiagnostic, ColorRgba, Transform2D};
+use crate::ir::{BlurKernel, CapabilityDiagnostic, ColorRgba, Transform2D};
 
 use super::display_list::DisplayList;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
@@ -37,10 +37,10 @@ pub(super) fn clamp_effect_sigma(radius: f32, scale: f32) -> f32 {
     (f64::from(radius) * f64::from(scale) * 0.5).clamp(0.0, 4096.0) as f32
 }
 
-/// Reach at which every Gaussian kernel ends.
-pub(super) const MAX_KERNEL_RADIUS: u32 = 256;
+/// Most texels that [`blur_reach`] keeps.
+const MAX_KERNEL_RADIUS: u32 = 256;
 
-/// How far a Gaussian of this sigma reads, in pixels.
+/// Texels that a region keeps around content with a blur of this sigma, beside what its lattice reads.
 pub(super) fn blur_reach(sigma: f32) -> u32 {
     let reach = (f64::from(sigma) * 3.0).ceil();
     reach.clamp(0.0, f64::from(MAX_KERNEL_RADIUS)) as u32
@@ -70,21 +70,11 @@ pub(super) fn rect_shadow_px(kernel: BlurKernel, radius: f32, eff_scale: f32) ->
     }
 }
 
-/// Names a Gaussian over finished pixels that ends before its three sigmas; those of `exact::lattice` never do.
-pub(super) fn cut_gaussian_diagnostic(look: BlurLook, sigma: f32) -> Option<CapabilityDiagnostic> {
-    let is_cut = f64::from(sigma) * 3.0 > f64::from(MAX_KERNEL_RADIUS);
-    (is_cut && look.is_gaussian()).then(|| CapabilityDiagnostic {
-        code: "GaussianBlurCut".to_owned(),
-        node_id: None,
-        message: format!(
-            "a Gaussian of sigma {sigma} px ends after {MAX_KERNEL_RADIUS} px instead of three sigmas"
-        ),
-    })
-}
+/// Blurs of a sigma up to this many canvas texels change nothing.
+pub(super) const LEAST_SIGMA: f32 = 0.05;
 
 /// How far a layer blur reaches in whole canvas texels, or 0 for one that changes nothing.
 pub(super) fn layer_blur_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> u32 {
-    const LEAST_SIGMA: f32 = 0.05;
     if clamp_effect_sigma(radius, eff_scale) <= LEAST_SIGMA {
         return 0;
     }

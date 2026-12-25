@@ -189,7 +189,7 @@ impl EffectSource {
         (of(spread_path), of(path))
     }
 
-    /// The part of `spread` that still has to grow the coverage of the casting shape.
+    /// The part of `spread` that the casting shape does not hold: with hard edges its coverage still has to grow by it, and a blurred shadow is drawn without it, which is reported.
     pub(crate) fn kernel_spread(self, spread: f32) -> f32 {
         match self {
             Self::Path { .. } | Self::RoundRect { .. } | Self::Boolean(_) => spread,
@@ -609,6 +609,18 @@ impl DisplayListBuilder {
         match self.commands.get_mut(idx) {
             Some(PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. }) => {
                 *source = new;
+                Ok(())
+            }
+            _ => Err(DesignError::Internal(format!(
+                "command index {idx} is not a shadow"
+            ))),
+        }
+    }
+
+    fn set_shadow_spread(&mut self, idx: usize, new: f32) -> DesignResult<()> {
+        match self.commands.get_mut(idx) {
+            Some(PaintCmd::DropShadow { spread, .. } | PaintCmd::InnerShadow { spread, .. }) => {
+                *spread = new;
                 Ok(())
             }
             _ => Err(DesignError::Internal(format!(

@@ -153,7 +153,9 @@ fn a_round_rect_without_a_closed_form_casts_the_shadows_of_its_path() {
             let empty = gpu.premultiplied(&scene(radius, &[], as_path), view);
             for shadow in &shadows {
                 let is_skewed = transform != Transform2D::identity();
-                if shadow.radius > 0.0 && !is_skewed {
+                // A path has no outline for the spread of a blurred shadow.
+                let is_left_out = shadow.radius > 0.0 && shadow.spread != 0.0;
+                if is_left_out || (shadow.radius > 0.0 && !is_skewed) {
                     continue;
                 }
                 let what = format!("radius {radius}, {shadow:?}");

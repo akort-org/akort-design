@@ -1,4 +1,3 @@
-mod blur;
 mod caps;
 mod dashes;
 mod fill;
@@ -14,7 +13,6 @@ use tiny_skia::{
     StrokeDash,
 };
 
-pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
 pub(crate) use caps::{CapShape, line_between_heads, line_ends, push_cap, trim_ends};
 pub(crate) use dashes::{dashes_of, fit_and_stroke_budgeted};
 pub(crate) use fill::{FillTarget, covered_by, mixed};

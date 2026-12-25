@@ -2,7 +2,6 @@
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod accounting_tests;
-mod blur;
 mod canvas;
 mod cells;
 mod composite;
@@ -17,8 +16,6 @@ mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-pub use blur::run_exact_or_pyramid_blur;
-pub(super) use blur::{blur_reach, blur_support, is_large_blur};
 pub(super) use canvas::CanvasPipelines;
 pub(super) use glass::GlassPipelines;
 pub use glass::apply_background_blur;
@@ -41,7 +38,7 @@ use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{
     BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
 };
-use crate::raster::effects::{CanvasPage, clamp_effect_sigma, layer_blur_px};
+use crate::raster::effects::{CanvasPage, blur_reach, clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::tent::TentKind;
 
 /// Pixels that the frame of a mask group keeps around its source and content.

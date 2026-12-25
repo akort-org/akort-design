@@ -1,17 +1,15 @@
 //! 2x supersampling of a whole replay: when it runs, in which slices, and how it steps down.
 
 use super::replay::GpuReplayTarget;
-use super::replay_effects::is_large_blur;
 use super::slices::{
     Canvas, ForcedSlices, Frames, SliceLimits, SlicePlan, Slicer, bare_frame_bytes,
     whole_frame_bound,
 };
-use super::{GpuWorkTracker, LargeBlurs, MAX_GPU_SLICE_BYTES, MAX_WORK_SLICES, WORK_LIMIT};
+use super::{MAX_GPU_SLICE_BYTES, MAX_WORK_SLICES};
 use crate::error::DesignResult;
 use crate::ir::CapabilityDiagnostic;
 use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::effects::clamp_effect_sigma;
+use crate::raster::display_list::DisplayList;
 
 /// How often a 2x frame that ran out of memory is cut into smaller slices before 1x replaces it.
 const MAX_SLICE_RETRIES: u32 = 2;
@@ -220,70 +218,21 @@ impl<'d> SlicePlanner<'d> {
     }
 }
 
-/// Commands whose large blurs every slice of `plan` approximates; `None` when nothing but the attempt decides.
-pub(super) fn sliced_pyramids(attempt: ReplayAttempt, plan: &SlicePlan) -> Option<Vec<usize>> {
-    let decides = attempt == ReplayAttempt::DoubleExact && plan.slices.len() > 1;
-    decides.then(|| {
-        let usable = (attempt.work()).usable_for_sliced_blurs(plan.drawn_and_shown());
-        let shares = if plan.splits_work {
-            plan.slices.len() as u64
-        } else {
-            1
-        };
-        plan.pyramids(usable.saturating_mul(shares))
-    })
-}
-
 /// How one replay renders the frame, in the order in which attempts step down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplayAttempt {
-    /// 2x, with blurs approximated only where the work cap leaves no room for them.
-    DoubleExact,
-    /// 2x, with every large blur approximated by a pyramid.
-    DoublePyramid,
-    /// 1x, with blurs as in `DoubleExact`.
+    Double,
     Single,
 }
 
 impl ReplayAttempt {
+    /// Canvas texels along each side of an output pixel.
     pub(super) fn factor(self) -> u32 {
         match self {
-            Self::DoubleExact | Self::DoublePyramid => 2,
+            Self::Double => 2,
             Self::Single => 1,
         }
     }
-
-    /// Counters at the start of the attempt.
-    pub(super) fn work(self) -> GpuWorkTracker {
-        GpuWorkTracker {
-            large_blurs: match self {
-                Self::DoubleExact | Self::Single => LargeBlurs::AsWorkAllows,
-                Self::DoublePyramid => LargeBlurs::Pyramid,
-            },
-            ..GpuWorkTracker::default()
-        }
-    }
-
-    /// The attempt that follows one that exceeded `limit`; pyramids save only texel operations.
-    pub(super) fn after_limit(self, limit: &str, dl: &DisplayList, canvas: &Canvas) -> Self {
-        let helps = self == Self::DoubleExact && limit == WORK_LIMIT && has_large_blur(dl, canvas);
-        if helps {
-            Self::DoublePyramid
-        } else {
-            Self::Single
-        }
-    }
-}
-
-/// Whether some blur of `dl` can take the pyramid; layers never do.
-fn has_large_blur(dl: &DisplayList, canvas: &Canvas) -> bool {
-    let large = |radius| is_large_blur(clamp_effect_sigma(radius, canvas.eff_scale));
-    dl.commands.iter().any(|cmd| match cmd {
-        PaintCmd::DropShadow { .. } | PaintCmd::InnerShadow { .. } => {
-            canvas.raster_shadow_radius(cmd).is_some_and(large)
-        }
-        _ => false,
-    })
 }
 
 /// What replaces a 2x frame that failed.
@@ -291,7 +240,6 @@ fn has_large_blur(dl: &DisplayList, canvas: &Canvas) -> bool {
 pub(super) enum Step {
     /// The same frame in so many slices.
     Slices(usize),
-    Pyramids,
     Single,
 }
 
@@ -308,10 +256,6 @@ pub(super) fn out_of_memory_reason(message: &str) -> String {
 pub(super) fn step_diagnostic(step: Step, reason: &str) -> CapabilityDiagnostic {
     let (code, action) = match step {
         Step::Slices(count) => ("GpuSliceRetry", format!("retrying at 2x in {count} slices")),
-        Step::Pyramids => (
-            "GpuSupersamplePyramidRetry",
-            "retrying at 2x with large blurs approximated by pyramids".to_owned(),
-        ),
         Step::Single => (
             "GpuSupersampleFallback",
             "falling back to 1x rendering".to_owned(),

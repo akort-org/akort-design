@@ -365,29 +365,24 @@ fn content_shadows_follow_the_union_of_its_shapes() {
 }
 
 #[test]
-fn an_inner_shadow_is_computed_as_far_as_its_hole_and_blur_reach() {
+fn an_inner_shadow_is_computed_as_far_as_its_hole_and_spread_reach() {
     let region = |sides: [f64; 4]| PixelRegion::uncut(sides, (0.0, 0.0));
-    let (card, cast) = ([0., 0., 640., 84.], [0., -160., 640., -76.]);
-    let (square, below) = ([0., 0., 80., 80.], [0., 16., 80., 96.]);
-    for (own, hole, reach, spread, work) in [
-        (card, cast, 211, -130, [-131., -211., 771., 84.]),
-        (square, below, 49, -8, [-9., 0., 89., 105.]),
-        (square, [90., -40., 110., -20.], 0, 0, square),
-        (square, square, 49, 0, [-1., -1., 81., 81.]),
+    let square = [0., 0., 80., 80.];
+    for (hole, spread, work) in [
+        ([0., 16., 80., 96.], -8, [-1., 0., 81., 88.]),
+        ([90., -40., 110., -20.], 0, square),
+        ([900., 0., 980., 80.], 6, [0., -1., 86., 81.]),
     ] {
-        let found = inner_shadow_region(region(own), region(hole), reach, spread);
+        let found = inner_shadow_region(region(square), region(hole), spread);
         assert_eq!(found, region(work));
     }
 }
 
 #[test]
 fn an_inner_shadow_sees_its_hole_beyond_the_box() {
-    let card = inner_shaded([5.0, 10.0, 50.0, 12.0], [0.0, -20.0, 16.0, -16.0]);
+    let card = inner_shaded([5.0, 10.0, 50.0, 12.0], [0.0, -14.0, 0.0, -6.0]);
     let (near, far) = (rgba(&card, 30, 10)[2], rgba(&card, 30, 21)[2]);
-    assert!(near < 90 && far > 130, "near {near}, far {far}");
-    let sides = inner_shaded([10.0, 5.0, 30.0, 30.0], [0.0, 8.0, 16.0, -4.0]);
-    let (side, middle) = (rgba(&sides, 10, 20)[2], rgba(&sides, 25, 20)[2]);
-    assert!(side > 60 && side > middle + 30, "{side}, {middle}");
+    assert_eq!((near, far), (0, 255));
 }
 
 #[test]

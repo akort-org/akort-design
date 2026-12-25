@@ -4,10 +4,9 @@ use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, BlurKernel, BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign,
-    Transform2D,
+    BlendMode, BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D,
 };
-use crate::raster::raster_shadow::{has_lattice, is_exact_radius};
+use crate::raster::raster_shadow::is_exact_radius;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
@@ -266,14 +265,15 @@ fn resized_outline(
     moved.map(|path| ctx.push_skia_path(&path)).transpose()
 }
 
-/// Gives a shape whose spread is `outset` its grown outline.
+/// Gives a shape the outline that its spread grows it to.
 fn spread_source(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
     size: [f32; 2],
-    outset: f32,
+    shadow: ShadowShape,
 ) -> DesignResult<EffectSource> {
+    let outset = shadow.side.outset(painted_spread(node, shadow.spread));
     let EffectSource::Path {
         path,
         fill_rule,
@@ -286,7 +286,18 @@ fn spread_source(
     if !(outset.is_finite() && outset != 0.0) {
         return Ok(source);
     }
-    // Shrunk to nothing: eroding the shape itself leaves nothing either.
+    let [w, h] = size;
+    if shadow.is_blurred() && (w + 2.0 * outset <= 0.0 || h + 2.0 * outset <= 0.0) {
+        // A rect without area: such a drop shadow is empty, and an inner one covers all.
+        return Ok(EffectSource::RoundRect {
+            path,
+            rect: [w / 2.0, h / 2.0, w / 2.0, h / 2.0],
+            radius: 0.0,
+            is_circle: false,
+            fill_rule,
+            transform,
+        });
+    }
     Ok(match resized_outline(ctx, node, size, outset)? {
         Some(spread_path) => EffectSource::SpreadPath {
             path,
@@ -412,12 +423,9 @@ pub(super) fn settle_shadows(
         if shadow.side == ShadowSide::Drop && shadow.is_blurred() {
             note_fading_fill(ctx, node, source, size, (effect, shadow.spread))?;
         }
-        let spread = painted_spread(node, shadow.spread);
-        let new = spread_source(ctx, node, source, size, shadow.side.outset(spread))?;
+        let new = spread_source(ctx, node, source, size, shadow)?;
         ctx.builder.set_shadow_source(command, new)?;
-        let is_exact = has_lattice(BlurKernel::Tent, new, shadow.radius, spread)
-            && is_exact_radius(shadow.radius);
-        if shadow.is_blurred() && !is_exact {
+        if shadow.is_blurred() && !is_exact_radius(shadow.radius) {
             report_gaussian(ctx, node, effect)?;
         }
     }
@@ -531,15 +539,22 @@ pub(super) fn settle_shadows_in_strokes(
         ctx.builder.set_shadow_source(command, silhouette)?;
         let spread = painted_spread(node, shadow.spread);
         if spread != 0.0 {
+            let drawn = if shadow.is_blurred() {
+                "is left out"
+            } else {
+                "only comes close to Figma's"
+            };
             let message = format!(
-                "the spread of effect {} (inner shadow) in the strokes of this layer only comes close to Figma's",
+                "the spread of effect {} (inner shadow) in the strokes of this layer {drawn}",
                 effect + 1
             );
             ctx.emit_diag("ShadowSpreadApproximated", node.id.as_str(), message)?;
         }
-        let is_exact = has_lattice(BlurKernel::Tent, silhouette, shadow.radius, spread)
-            && is_exact_radius(shadow.radius);
-        if shadow.is_blurred() && !is_exact {
+        if shadow.is_blurred() {
+            // The strokes would have to shrink, for which there is no outline.
+            ctx.builder.set_shadow_spread(command, 0.0)?;
+        }
+        if shadow.is_blurred() && !is_exact_radius(shadow.radius) {
             report_gaussian(ctx, node, effect)?;
         }
     }

@@ -90,8 +90,6 @@ pub(super) struct SlicePlan {
     pub(super) root: [u32; 2],
     /// Row by row; a single one is the whole frame.
     pub(super) slices: Vec<Slice>,
-    /// Texel reads of every large blur over all slices, by its command; empty for a whole frame, which counts them as it goes.
-    pub(super) large_blurs: Vec<(usize, u64)>,
     /// Bytes of the output and of the slice that needs most, if they were added up.
     pub(super) bytes: Option<u64>,
     /// Whether every slice has the texel cap for itself.
@@ -107,32 +105,9 @@ impl SlicePlan {
         Self {
             root: size,
             slices: vec![slice],
-            large_blurs: Vec::new(),
             bytes: None,
             splits_work: false,
         }
-    }
-
-    /// Texels of all roots together, padding included, and those of the canvas.
-    pub(super) fn drawn_and_shown(&self) -> [u64; 2] {
-        let root = texels(FrameArea::full(self.root));
-        let cores = self.slices.iter().map(|slice| texels(slice.core));
-        [root * self.slices.len() as u64, cores.sum()]
-    }
-
-    /// The commands, earlier ones being served first, whose large blurs no longer fit into `usable` texel operations.
-    pub(super) fn pyramids(&self, usable: u64) -> Vec<usize> {
-        let (mut spent, mut pyramids) = (0_u64, Vec::new());
-        for blurs in self.large_blurs.chunk_by(|a, b| a.0 == b.0) {
-            let reads = blurs.iter().map(|(_, reads)| *reads);
-            let with = reads.fold(spent, u64::saturating_add);
-            if with <= usable {
-                spent = with;
-            } else {
-                pyramids.extend(blurs.first().map(|(command, _)| *command));
-            }
-        }
-        pyramids
     }
 }
 
@@ -262,15 +237,6 @@ impl Slicer<'_> {
             core,
         });
         let slices: Vec<_> = slices.collect();
-        let mut large_blurs = needs
-            .first()
-            .map(|needs| needs.large_blurs.clone())
-            .unwrap_or_default();
-        for needs in needs.iter().skip(1) {
-            for (all, one) in large_blurs.iter_mut().zip(&needs.large_blurs) {
-                all.1 = all.1.saturating_add(one.1);
-            }
-        }
         // A slice is resolved into pixels of its own, from which its core is copied.
         let resolved = if slices.len() > 1 {
             output_bytes(texels(FrameArea::full(root)))
@@ -287,7 +253,6 @@ impl Slicer<'_> {
         let plan = SlicePlan {
             root,
             slices,
-            large_blurs,
             bytes: Some(bytes),
             splits_work: false,
         };

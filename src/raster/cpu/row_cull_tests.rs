@@ -93,7 +93,7 @@ impl Scene {
             color: ColorRgba::new(0.1, 0.2, 0.9, 0.7),
             offset: [1.5, 9.25],
             radius: 7.0,
-            spread: 2.0,
+            spread: 0.0,
             show_behind_node: false,
             blend_mode: BlendMode::Normal,
             is_layered: false,
@@ -103,7 +103,7 @@ impl Scene {
             color: ColorRgba::new(0.9, 0.2, 0.1, 0.7),
             offset: [0.0, -4.0],
             radius: 5.0,
-            spread: 1.0,
+            spread: 0.0,
             blend_mode: BlendMode::LinearBurn,
         });
     }

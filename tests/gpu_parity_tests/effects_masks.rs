@@ -6,15 +6,14 @@ use akort_design::ir::{
     NodeId, NodeKind, NodeRecord, PageMeta, PaintKind, Stroke, StrokeAlign, Transform2D,
 };
 use akort_design::raster::display_list::{
-    DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
-    ResolvedPaint,
+    DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
 };
 use akort_design::raster::exact::{FigmaRounding, masked, unpremultiply};
+use akort_design::raster::gpu::MAX_GPU_TEXEL_OPS;
 use akort_design::raster::gpu::flatten::{
     FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
 };
 use akort_design::raster::gpu::replay_state::{FrameArea, clip_sync_cost, fan_cost};
-use akort_design::raster::gpu::{MAX_GPU_TEXEL_OPS, NATIVE_VRAM_BUDGET_BYTES};
 use akort_design::raster::{RenderBackend, RequestMemoryBudget};
 use tiny_skia::{Path, PathBuilder, Rect};
 
@@ -828,89 +827,6 @@ fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
         (scene.root, scene.background) = (NodeId::new("holder"), None);
         let (gpu, _) = assert_parity(&format!("glass on a {name}"), &scene);
         assert!(!has_diag(&gpu, "BlurBackdropIncomplete"), "{name}");
-    }
-}
-
-#[test]
-fn blurs_up_to_sigma_24_are_exact() {
-    if !require_gpu_or_skip("blurs_up_to_sigma_24_are_exact") {
-        return;
-    }
-    // At scale 4 a unit has 8 texels, so sigma is four times the radius: 16 and 24.
-    for radius in [4.0, 6.0] {
-        for (name, blur) in [
-            ("layer blur", effect(EffectKind::LayerBlur { radius })),
-            (
-                "drop shadow",
-                drop_shadow([0.1, 0.1, 0.4, 0.8], [2.0, 3.0], radius, 0.0, true),
-            ),
-        ] {
-            let mut card = rect("card", [28.0, 28.0, 24.0, 20.0], [0.9, 0.3, 0.2, 1.0]);
-            card.effects = vec![blur];
-            let mut scene = Scene::board(80.0, 80.0, vec![card]);
-            scene.scale = 4.0;
-            let (gpu, _) = assert_parity(&format!("{name} of radius {radius}"), &scene);
-            assert!(!has_diag(&gpu, "GpuBlurApproximation"), "{name}, {radius}");
-        }
-    }
-}
-
-#[test]
-fn a_blur_over_the_cap_is_approximated_and_reported() {
-    const SIZE: [u32; 2] = [2048, 1024];
-    /// Texels of the 2x canvas for each unit of an effect.
-    const EFF_SCALE: f32 = 4.0;
-    if !require_gpu_or_skip("a_blur_over_the_cap_is_approximated_and_reported") {
-        return;
-    }
-    let pixels = 4 * u64::from(SIZE[0]) * u64::from(SIZE[1]);
-    let two_passes = |pixels: u64, reach: u64| 2 * pixels * (2 * reach + 1);
-    for (radius, approximated) in [(12.0_f32, false), (48.0, true)] {
-        let sigma = radius * EFF_SCALE * 0.5;
-        let reach = (sigma * 3.0).ceil().min(256.0) as u64;
-        assert_eq!(
-            two_passes(pixels, reach) > MAX_GPU_TEXEL_OPS,
-            approximated,
-            "sigma {sigma}"
-        );
-        if approximated {
-            // Sigma 96 is halved twice; every clear, fill, resolve, resample and composite takes under 64 reads per pixel.
-            let pyramid = two_passes(pixels / 16, reach.div_ceil(4)) + 64 * pixels;
-            assert!(pyramid < MAX_GPU_TEXEL_OPS / 2, "{pyramid}");
-        }
-        // Two frames of 4x colour, 1x resolve and 4x depth-stencil, and four 1x blur textures.
-        assert!(pixels * (2 * (4 * 4 + 4 + 4 * 8) + 4 * 4) < NATIVE_VRAM_BUDGET_BYTES);
-        // Staging and output copies of the finished frame.
-        assert!(2 * 4 * pixels < RequestMemoryBudget::default().limit_bytes() as u64);
-
-        let commands = vec![
-            // Its region is almost the whole frame, and the spread keeps it from the lattice.
-            PaintCmd::DropShadow {
-                source: EffectSource::Path {
-                    path: PathId(0),
-                    fill_rule: NonZero,
-                    transform: Transform2D::identity(),
-                },
-                color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                offset: [0.0; 2],
-                radius,
-                spread: 0.001,
-                show_behind_node: true,
-                blend_mode: BlendMode::Normal,
-                is_layered: false,
-            },
-        ];
-        let dl = list(&[rect_path(&[[256.0, 128.0, 1750.0, 875.0]])], commands);
-        let (image, found) = render_list(&dl, SIZE, EFF_SCALE / 2.0).unwrap();
-        let reported = found.iter().any(|d| d.code == "GpuBlurApproximation");
-        assert_eq!(reported, approximated, "sigma {sigma}: {found:?}");
-
-        // The shape is over 5.3 sigma wide on each side of its centre, and an edge blurs to one half.
-        let alpha = |x, y| pixel_at(&image, x, y)[3];
-        let (centre, edge, corner) = (alpha(1024, 512), alpha(256, 512), alpha(0, 0));
-        assert!(centre >= 245, "sigma {sigma}: centre {centre}");
-        assert!(edge.abs_diff(127) <= 8, "sigma {sigma}: edge {edge}");
-        assert!(corner <= 2, "sigma {sigma}: corner {corner}");
     }
 }
 

@@ -10,7 +10,7 @@ use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
 use super::curve_rows::ROW_LAYOUT;
 use super::final_resolve::FinalResolvePipelines;
-use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex};
+use super::pack::{CompositeUniform, MorphUniform, PaintUniform, PosVertex};
 use super::replay_draw::BooleanPipelines;
 use super::replay_effects::{
     CanvasPipelines, GlassPipelines, LatticePipelines, LayerPipelines, PicturePipelines,
@@ -26,7 +26,6 @@ pub const COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 pub const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 pub const WINDING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 pub const WINDING_CARRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
-pub const DELTA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Sint;
 
 /// Smallest stride between packed [`PaintUniform`] records; WebGPU never requires more than 256.
 pub const PAINT_UNIFORM_MIN_STRIDE: u32 = 256;
@@ -93,10 +92,6 @@ pub struct GpuBindGroupLayouts {
     pub paint_bg1_bgl: wgpu::BindGroupLayout,
     /// `(backdrop_msaa, backdrop_1x)`
     pub blend_bg2_bgl: wgpu::BindGroupLayout,
-    /// `(BlurUniform, weights)`
-    pub blur_bg0_bgl: wgpu::BindGroupLayout,
-    /// `(src_tex, orig_tex, delta_sint_tex, lin_sampler)`
-    pub blur_bg1_bgl: wgpu::BindGroupLayout,
     /// `(MorphUniform)`
     pub morph_bg0_bgl: wgpu::BindGroupLayout,
     /// `(src_alpha_tex)`
@@ -113,7 +108,6 @@ impl GpuBindGroupLayouts {
         let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let float = texture_type(wgpu::TextureSampleType::Float { filterable: true }, false);
         let msaa = texture_type(wgpu::TextureSampleType::Float { filterable: false }, true);
-        let sint = texture_type(wgpu::TextureSampleType::Sint, false);
         let uint = texture_type(wgpu::TextureSampleType::Uint, false);
         let paint_uniform = uniform_type(PaintUniform::SIZE, true);
         Self {
@@ -129,14 +123,6 @@ impl GpuBindGroupLayouts {
             ),
             paint_bg1_bgl: layout("paint_bg1", &[float, sampler, float, msaa]),
             blend_bg2_bgl: layout("blend_bg2", &[msaa, float]),
-            blur_bg0_bgl: layout(
-                "blur_bg0",
-                &[
-                    uniform_type(BlurUniform::SIZE, false),
-                    storage_type(size_of::<f32>()),
-                ],
-            ),
-            blur_bg1_bgl: layout("blur_bg1", &[float, float, sint, sampler]),
             morph_bg0_bgl: layout("morph_bg0", &[uniform_type(MorphUniform::SIZE, false)]),
             morph_bg1_bgl: layout("morph_bg1", &[float]),
             composite_bg0_bgl: layout(
@@ -153,7 +139,6 @@ impl GpuBindGroupLayouts {
 pub struct GpuDummies {
     pub dummy_rgba_1x: wgpu::TextureView,
     pub dummy_r8_1x: wgpu::TextureView,
-    pub dummy_rgba16sint_1x: wgpu::TextureView,
     pub dummy_msaa_4x_rgba: wgpu::TextureView,
     pub dummy_msaa_4x_r16f: wgpu::TextureView,
     pub dummy_msaa_4x_rg16f: wgpu::TextureView,
@@ -167,7 +152,6 @@ impl GpuDummies {
         Self {
             dummy_rgba_1x: texture("dummy_rgba_1x", COLOR_FORMAT, 1),
             dummy_r8_1x: texture("dummy_r8_1x", COVERAGE_FORMAT, 1),
-            dummy_rgba16sint_1x: texture("dummy_rgba16sint_1x", DELTA_FORMAT, 1),
             dummy_msaa_4x_rgba: texture("dummy_msaa_4x_rgba", COLOR_FORMAT, MSAA_SAMPLES),
             dummy_msaa_4x_r16f: texture("dummy_msaa_4x_r16f", WINDING_FORMAT, MSAA_SAMPLES),
             dummy_msaa_4x_rg16f: texture("dummy_msaa_4x_rg16f", WINDING_CARRY_FORMAT, MSAA_SAMPLES),
@@ -239,13 +223,6 @@ pub struct GpuPipelines {
     pub boolean_leaf_r8_4x: wgpu::RenderPipeline,
     pub boolean_leaf_hw_r8_4x: wgpu::RenderPipeline,
 
-    pub blur_rgba_1x: wgpu::RenderPipeline,
-    pub blur_alpha_1x: wgpu::RenderPipeline,
-    pub blur_downsample_2x_rgba: wgpu::RenderPipeline,
-    pub blur_downsample_2x_alpha: wgpu::RenderPipeline,
-    pub blur_upsample_linear_rgba: wgpu::RenderPipeline,
-    pub blur_upsample_linear_alpha: wgpu::RenderPipeline,
-
     pub morph_dilate_h: wgpu::RenderPipeline,
     pub morph_dilate_v: wgpu::RenderPipeline,
     pub morph_erode_h: wgpu::RenderPipeline,
@@ -287,7 +264,6 @@ impl GpuPipelines {
         let stencil_module = module("stencil.wgsl", shaders::STENCIL_WGSL);
         let paint_module = module("paint.wgsl", shaders::PAINT_WGSL);
         let blend_module = module("blend.wgsl", shaders::BLEND_WGSL);
-        let blur_module = module("blur.wgsl", shaders::BLUR_WGSL);
         let morph_module = module("morph.wgsl", shaders::MORPH_WGSL);
         let composite_module = module("composite.wgsl", shaders::COMPOSITE_WGSL);
 
@@ -307,7 +283,6 @@ impl GpuPipelines {
             "blend",
             &[&l.paint_bg0_bgl, &l.paint_bg1_bgl, &l.blend_bg2_bgl],
         );
-        let blur_layout = layout("blur", &[&l.blur_bg0_bgl, &l.blur_bg1_bgl]);
         let morph_layout = layout("morph", &[&l.morph_bg0_bgl, &l.morph_bg1_bgl]);
         let composite_layout = layout("composite", &[&l.composite_bg0_bgl, &l.composite_bg1_bgl]);
 
@@ -320,7 +295,6 @@ impl GpuPipelines {
         let winding = Program::fullscreen(&stencil_module, &winding_layout, "vs_fullscreen_depth");
         let paint = Program::vertices(&paint_module, &paint_layout, "vs_cover");
         let blend = Program::vertices(&blend_module, &blend_layout, "vs_cover");
-        let blur = Program::fullscreen(&blur_module, &blur_layout, "vs_fullscreen");
         let morph = Program::fullscreen(&morph_module, &morph_layout, "vs_fullscreen");
         let composite = Program::fullscreen(&composite_module, &composite_layout, "vs_fullscreen");
 
@@ -361,7 +335,6 @@ impl GpuPipelines {
         let pass_1x = |label, program: &Program<'_>, fragment, format| {
             program.pipeline(device, label, fragment, Target::single(format))
         };
-        let blur_1x = |label, fragment, format| pass_1x(label, &blur, fragment, format);
         let morph_1x = |label, fragment| pass_1x(label, &morph, fragment, COVERAGE_FORMAT);
         let composite_1x = |label, fragment, format| pass_1x(label, &composite, fragment, format);
         let covered = resetting_stencil(Compare::NotEqual);
@@ -508,29 +481,6 @@ impl GpuPipelines {
                     false,
                     ignore_stencil.clone(),
                 )),
-            ),
-
-            blur_rgba_1x: blur_1x("blur_rgba_1x", "fs_blur_rgba", COLOR_FORMAT),
-            blur_alpha_1x: blur_1x("blur_alpha_1x", "fs_blur_alpha", COVERAGE_FORMAT),
-            blur_downsample_2x_rgba: blur_1x(
-                "blur_downsample_2x_rgba",
-                "fs_downsample_blur_2x",
-                COLOR_FORMAT,
-            ),
-            blur_downsample_2x_alpha: blur_1x(
-                "blur_downsample_2x_alpha",
-                "fs_downsample_blur_2x",
-                COVERAGE_FORMAT,
-            ),
-            blur_upsample_linear_rgba: blur_1x(
-                "blur_upsample_linear_rgba",
-                "fs_upsample_linear",
-                COLOR_FORMAT,
-            ),
-            blur_upsample_linear_alpha: blur_1x(
-                "blur_upsample_linear_alpha",
-                "fs_upsample_linear",
-                COVERAGE_FORMAT,
             ),
 
             morph_dilate_h: morph_1x("morph_dilate_h", "fs_dilate_h"),

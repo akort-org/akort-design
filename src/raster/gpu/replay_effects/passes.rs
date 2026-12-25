@@ -9,7 +9,6 @@ use super::super::pack::{
 };
 use super::super::pipelines::MSAA_SAMPLES;
 use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
-use super::blur::{PYRAMID_STEP, is_large_blur};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, Transform2D};
 
@@ -46,19 +45,6 @@ impl Region {
             min: area.min.map(i64::from),
             max: area.max.map(i64::from),
         }
-    }
-
-    /// Cut so that it begins whole steps of a pyramid from the corner of `whole`, which contains it, if a blur of `sigma` may take one; that wide a blur never needs the pixels in between.
-    pub(super) fn on_blur_grid(self, whole: Self, sigma: f32) -> Self {
-        if !is_large_blur(sigma) {
-            return self;
-        }
-        let step = i64::from(PYRAMID_STEP);
-        let min = [0, 1].map(|axis: usize| {
-            let steps = (self.min[axis] - whole.min[axis] + step - 1).div_euclid(step);
-            whole.min[axis] + steps * step
-        });
-        self.intersect(Self { min, ..self }).unwrap_or(self)
     }
 
     /// Moved and rounded outwards, but not cut at the frame; empty when the bounds are.
@@ -182,29 +168,20 @@ pub(super) fn needed_region(
     Ok(region.intersect(kept).unwrap_or(Region::full([1; 2])))
 }
 
-/// Where hole, `spread` and a blur that reads `reach - 1` pixels far are computed, so that `own` comes out as on an endless canvas.
-///
-/// Beyond the grown hole the shadow is constant, which the clamped edges of the blur repeat.
-pub(super) fn inner_shadow_region(
-    own: Region,
-    hole: Option<Region>,
-    reach: i64,
-    spread: i64,
-) -> Region {
+/// Where hole and `spread` are computed, so that `own` comes out as on an endless canvas; beyond the grown hole the shadow is constant.
+pub(super) fn inner_shadow_region(own: Region, hole: Option<Region>, spread: i64) -> Region {
     let Some(hole) = hole else {
         return own;
     };
-    let (kernel, grow) = (spread.saturating_abs(), (-spread).max(0));
+    let spread = spread.saturating_abs();
     let mut work = own;
     for axis in 0..2 {
         let ([o0, o1], [h0, h1]) = (
             [own.min[axis], own.max[axis]],
             [hole.min[axis], hole.max[axis]],
         );
-        let seen0 = (o0 - reach).max(o0.min(h0 - grow - 1));
-        let seen1 = (o1 + reach).min(o1.max(h1 + grow + 1));
-        work.min[axis] = seen0.min((seen0 - kernel).max(h0 - 1));
-        work.max[axis] = seen1.max((seen1 + kernel).min(h1 + 1));
+        work.min[axis] = o0.min((o0 - spread).max(h0 - 1));
+        work.max[axis] = o1.max((o1 + spread).min(h1 + 1));
     }
     work
 }
@@ -368,19 +345,6 @@ impl PassGroups {
 pub(super) fn pass_texels(areas: &[FrameArea], taps: u32) -> u64 {
     let pixels = areas.iter().map(|area| texel_count(area.size()));
     pixels.sum::<u64>().saturating_mul(u64::from(taps))
-}
-
-/// Runs one fullscreen pass, charged at `taps` texel reads per pixel, into a new `size` texture.
-pub(super) fn post_pass(
-    session: &mut GpuReplaySession<'_>,
-    pipeline: &wgpu::RenderPipeline,
-    format: PoolTextureFormat,
-    size: [u32; 2],
-    taps: u32,
-    groups: &PassGroups,
-) -> DesignResult<PooledTexture> {
-    let areas = [FrameArea::full(size)];
-    post_pass_in(session, pipeline, format, size, &areas, taps, groups)
 }
 
 /// [`post_pass`] that runs only in `areas` and leaves the other pixels zero.

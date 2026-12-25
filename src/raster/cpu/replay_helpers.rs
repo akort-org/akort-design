@@ -200,7 +200,7 @@ pub(super) fn with_tent_reach(
             return None;
         };
         // The path stands in if a closed form is refused.
-        let lattice = lattice_reach_px(kernel, *source, *radius, *spread, params.eff_scale);
+        let lattice = lattice_reach_px(kernel, *radius, params.eff_scale);
         let (blur, overhang) = if let EffectSource::RoundRect {
             path,
             rect: [_, top, _, bottom],

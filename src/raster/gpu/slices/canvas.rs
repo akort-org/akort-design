@@ -4,18 +4,13 @@ use kurbo::Point;
 
 use super::super::flatten::CanvasTransform;
 use super::super::replay::GpuReplayTarget;
-use super::super::replay_effects::{blur_reach, blur_support, is_large_blur};
 use super::super::replay_state::FrameArea;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
 };
-use crate::raster::effects::{
-    CanvasScale, RoundRectCaster, clamp_effect_sigma, lattice_blur_px, tent_shadow,
-};
-use crate::raster::exact::tent::TentKind;
-use crate::raster::raster_shadow::has_lattice;
-use crate::raster::transform2d_to_skia;
+use crate::raster::effects::lattice_blur_px;
+use crate::raster::raster_shadow::{has_lattice, lattice_reach_px};
 
 /// The canvas that one attempt draws the whole frame on: its size in texels and how the scene lies on it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,15 +23,6 @@ pub(in crate::raster::gpu) struct Canvas {
 
 /// Texels by which the edges of regions and masks are rounded outwards.
 const EDGE_SLACK: u32 = 2;
-
-/// How far an effect sees and what that takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Blur {
-    /// Texels around those it shows from which it computes them.
-    pub(super) reach: u32,
-    /// Texels that one pass reads for each one it writes, if the blur is large enough for a pyramid.
-    pub(super) large_taps: Option<u64>,
-}
 
 impl Canvas {
     /// `factor` canvas texels for each output pixel along both axes.
@@ -57,90 +43,34 @@ impl Canvas {
         }
     }
 
-    /// Radius of the blur that a shadow command runs, or `None` for other commands and shadows with a closed form.
+    /// The box of a shadow command that is drawn as a mask, and what its spread reads around it.
     ///
-    /// Those from the lattice run none either; that of a Boolean is planned like one because of its mask.
-    pub(in crate::raster::gpu) fn raster_shadow_radius(&self, cmd: &PaintCmd) -> Option<f32> {
-        let (kind, source, offset, radius) = match cmd {
-            PaintCmd::DropShadow {
-                source,
-                offset,
-                radius,
-                ..
-            } => (TentKind::Drop, source, offset, *radius),
-            PaintCmd::InnerShadow {
-                source,
-                offset,
-                radius,
-                ..
-            } => (TentKind::Inner, source, offset, *radius),
-            _ => return None,
-        };
-        let from_lattice = match cmd {
-            PaintCmd::DropShadow { spread, .. } | PaintCmd::InnerShadow { spread, .. } => {
-                has_lattice(self.kernel, *source, radius, *spread)
-            }
-            _ => false,
-        };
-        let path_radius =
-            (!from_lattice || matches!(source, EffectSource::Boolean(_))).then_some(radius);
-        let EffectSource::RoundRect {
-            rect,
-            radius: corner_radius,
-            transform,
-            is_circle,
-            ..
-        } = source
-        else {
-            return path_radius;
-        };
-        let viewport = transform2d_to_skia(self.viewport_ts);
-        let scale = CanvasScale {
-            viewport,
-            shift: [viewport.tx, viewport.ty].map(f64::from),
-            eff_scale: self.eff_scale,
-        };
-        let caster = RoundRectCaster {
-            rect: *rect,
-            radius: *corner_radius,
-            transform: *transform,
-            is_circle: *is_circle,
-        };
-        let offset = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
-        let tent = tent_shadow(kind, caster, scale, offset, radius);
-        path_radius.filter(|_| tent.is_err())
-    }
-
-    /// The box of a shadow command without a closed form, and its blur.
-    pub(super) fn raster_shadow(
-        &self,
-        dl: &DisplayList,
-        cmd: &PaintCmd,
-    ) -> Option<(FrameArea, Blur)> {
-        let radius = self.raster_shadow_radius(cmd)?;
+    /// Those with hard edges are; a blurred one of a Boolean is planned like one because of the mask of the node.
+    pub(super) fn shadow_mask(&self, dl: &DisplayList, cmd: &PaintCmd) -> Option<(FrameArea, u32)> {
         let (PaintCmd::DropShadow {
             source,
             offset,
+            radius,
             spread,
             ..
         }
         | PaintCmd::InnerShadow {
             source,
             offset,
+            radius,
             spread,
             ..
         }) = cmd
         else {
             return None;
         };
-        let kernel = self.kernel(radius);
-        let around =
-            blur_reach(self.sigma(radius)).saturating_add(self.shadow_shift(*offset, *spread));
-        let blur = Blur {
-            reach: kernel.reach.saturating_add(self.length(*spread)),
-            ..kernel
-        };
-        Some((grown(source_box(dl, self, source), around), blur))
+        if has_lattice(*radius) && !matches!(source, EffectSource::Boolean(_)) {
+            return None;
+        }
+        let blur = lattice_reach_px(self.kernel, *radius, self.eff_scale).ceil() as u32;
+        let around = blur.saturating_add(self.shadow_shift(*offset, *spread));
+        let read = EDGE_SLACK.saturating_add(self.length(*spread));
+        Some((grown(source_box(dl, self, source), around), read))
     }
 
     /// The box of a Boolean, or of its stroke of `weight`.
@@ -160,26 +90,9 @@ impl Canvas {
         ((f64::from(v) * f64::from(self.eff_scale)).abs().ceil() + 1.0) as u32
     }
 
-    fn sigma(&self, radius: f32) -> f32 {
-        clamp_effect_sigma(radius, self.eff_scale)
-    }
-
-    fn kernel(&self, radius: f32) -> Blur {
-        let sigma = self.sigma(radius);
-        let taps = 2 * u64::from(blur_reach(sigma)) + 1;
-        Blur {
-            reach: blur_support(sigma) + EDGE_SLACK,
-            large_taps: is_large_blur(sigma).then_some(taps),
-        }
-    }
-
-    /// A background blur.
-    pub(super) fn backdrop_blur(&self, radius: f32) -> Blur {
-        let reach = lattice_blur_px(self.kernel, radius, self.eff_scale).ceil() as u32;
-        Blur {
-            reach: reach + EDGE_SLACK,
-            large_taps: None,
-        }
+    /// Texels around those that a background blur shows from which it computes them.
+    pub(super) fn backdrop_reach(&self, radius: f32) -> u32 {
+        lattice_blur_px(self.kernel, radius, self.eff_scale).ceil() as u32 + EDGE_SLACK
     }
 
     /// Texels of the canvas that a box in the space of `transform` touches, with one more for rounding and `pad` more on all sides; all of them when that is unknown.

@@ -9,8 +9,8 @@ use super::super::replay_upload::UPLOAD_CHUNK_BYTES;
 use super::*;
 use crate::ir::{BlendMode, BlurLook, BooleanOp, ColorRgba, FigmaRounding, MaskKind, Transform2D};
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PathFillRule, PathId,
-    ResolvedPaint,
+    BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule,
+    PathId, ResolvedPaint,
 };
 
 const OUTPUT: [u32; 2] = [700, 500];
@@ -86,7 +86,7 @@ fn shadow(source: EffectSource, is_inner: bool) -> PaintCmd {
             source,
             color,
             offset: [3.0, 4.0],
-            radius: 6.0,
+            radius: 0.0,
             spread: 2.0,
             blend_mode,
         }
@@ -95,7 +95,7 @@ fn shadow(source: EffectSource, is_inner: bool) -> PaintCmd {
             source,
             color,
             offset: [3.0, 4.0],
-            radius: 6.0,
+            radius: 0.0,
             spread: 2.0,
             show_behind_node: false,
             blend_mode,

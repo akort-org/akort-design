@@ -157,13 +157,7 @@ impl CpuTinySkiaBackend<'_> {
                 };
                 let px = |v: f32| (f64::from(v) * f64::from(self.eff_scale)).abs().ceil();
                 let blur = blur_pad_px(*radius, self.eff_scale) as f64;
-                let blur = blur.max(lattice_reach_px(
-                    self.look.kernel,
-                    *source,
-                    *radius,
-                    *spread,
-                    self.eff_scale,
-                ));
+                let blur = blur.max(lattice_reach_px(self.look.kernel, *radius, self.eff_scale));
                 let grow = blur + px(offset[1]) + px(*spread) + AA_MARGIN_PX;
                 let mut missed = path_missed(*path, transform, grow);
                 if let (PaintCmd::DropShadow { .. }, EffectSource::RoundRect { rect, .. }) =

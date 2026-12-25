@@ -5,9 +5,6 @@ use super::super::replay_draw::{
     rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
 };
 use super::super::replay_state::GpuReplaySession;
-use super::blur::{
-    MIN_SIGMA, blur_reach, blur_seen, blur_support, is_large_blur, report_cut_gaussian,
-};
 use super::cells::{composite_inside, sample_cells};
 use super::composite::composite_image;
 use super::lattice::{OwnSamples, draw_raster_shadow};
@@ -20,17 +17,16 @@ use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ColorRgba};
 use crate::raster::display_list::{DisplayList, EffectSource};
-use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::effects::{LEAST_SIGMA, clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
-use crate::raster::raster_shadow::has_lattice;
 
 const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
 /// Flags of `fs_shadow_tint_knockout`.
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1;
 const SHADOW_KEEP_INSIDE_SHAPE: u32 = 2;
 
-/// Blur sigma, spread and offset of a shadow in pixels; the coverage of a Boolean, which only a Gaussian blurs, moves by whole ones, as on the CPU.
+/// Blur sigma, spread and offset of a shadow in pixels; the coverage of a Boolean moves by whole ones, as on the CPU.
 fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, [f64; 2]) {
     // Not the frame's size, because a cropped layer may be smaller than the spread.
     let (scale, [width, height]) = (session.eff_scale, session.target_size);
@@ -50,12 +46,8 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
 
 /// Adds what drawing a shadow that no window shows would say about it.
 pub fn report_undrawn_shadow(session: &mut GpuReplaySession<'_>, shadow: &Shadow, kind: TentKind) {
-    let (sigma, _, offset) = shadow_pixels(session, shadow);
+    let (_, _, offset) = shadow_pixels(session, shadow);
     report_tent_shadow(session, shadow, kind, offset);
-    let kernel = session.look.kernel;
-    if !has_lattice(kernel, shadow.source, shadow.radius, shadow.spread) {
-        report_cut_gaussian(session, sigma);
-    }
 }
 
 fn exact_offset(session: &GpuReplaySession<'_>, shadow: &Shadow) -> [f64; 2] {
@@ -77,7 +69,7 @@ fn draw_unblurred_shadow(
     (sigma, spread): (f32, i64),
     kind: HardShadow,
 ) -> DesignResult<bool> {
-    if sigma > MIN_SIGMA || spread != 0 {
+    if sigma > LEAST_SIGMA || spread != 0 {
         return Ok(false);
     }
     let offset = exact_offset(session, shadow);
@@ -163,12 +155,11 @@ pub fn draw_drop_shadow(
     if draw_raster_shadow(session, draw, dl, &shadow, exact, shown)? {
         return Ok(());
     }
-    report_cut_gaussian(session, sigma);
     let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, dl, &cast)? else {
         return Ok(());
     };
-    let pad = i64::from(blur_reach(sigma)) + spread.saturating_abs() + 2;
+    let pad = spread.saturating_abs() + 2;
     let limit = session.current_frame()?.whole;
     let Some(whole) = Region::around(bounds, offset, pad, limit) else {
         return Ok(());
@@ -177,22 +168,11 @@ pub fn draw_drop_shadow(
         return Ok(());
     };
     let seen = Region::of(seen);
-    let work = shadow_work(whole, seen, sigma, spread);
+    let work = shadow_work(whole, seen, spread);
     let Some(moved) = source_mask(session, draw, dl, &cast, work, offset)? else {
         return Ok(());
     };
-    let hard = spread_mask(session, moved, spread as i32)?;
-    // Behind an opaque shape the knock-out removes whatever the blur leaves.
-    let hidden = if show_behind_node || sigma <= MIN_SIGMA {
-        None
-    } else {
-        let area = MaskRegion {
-            origin: work.origin(),
-            size: work.size(),
-        };
-        source_opaque_core(session, dl, &own, area, [0.0; 2])?
-    };
-    let coverage = blur_seen(session, hard, sigma, seen.within(work), hidden)?;
+    let coverage = spread_mask(session, moved, spread as i32)?;
     let shape = if show_behind_node {
         None
     } else {
@@ -204,10 +184,9 @@ pub fn draw_drop_shadow(
 }
 
 /// Part of `whole`, over which a shadow is computed if nothing is cropped, that gives the same pixels in `seen`.
-fn shadow_work(whole: Region, seen: Region, sigma: f32, spread: i64) -> Region {
-    let reach = i64::from(blur_support(sigma)) + spread.saturating_abs();
-    let read = seen.widened([reach; 2]).intersect(whole);
-    read.unwrap_or(seen).on_blur_grid(whole, sigma)
+fn shadow_work(whole: Region, seen: Region, spread: i64) -> Region {
+    let read = seen.widened([spread.saturating_abs(); 2]).intersect(whole);
+    read.unwrap_or(seen)
 }
 
 /// Same contract as [`draw_drop_shadow`].
@@ -236,7 +215,6 @@ pub fn draw_inner_shadow(
     if draw_raster_shadow(session, draw, dl, &shadow, exact, OwnSamples::Inside)? {
         return Ok(());
     }
-    report_cut_gaussian(session, kernel.0);
     let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, dl, &own)? else {
         return Ok(());
@@ -250,8 +228,8 @@ pub fn draw_inner_shadow(
     };
     let region = Region::of(visible);
     let cells = sample_cells(session, dl, &own)?;
-    let shown = (region, whole);
-    let (coverage, work) = inner_shadow_coverage(session, draw, dl, &cast, shown, kernel)?;
+    let moved = (kernel.1, kernel.2);
+    let (coverage, work) = inner_shadow_coverage(session, draw, dl, &cast, region, moved)?;
     let coverage = (&coverage, work);
     if let Some(cells) = &cells {
         let tinted = tint_shadow(session, shadow.color, region, coverage, None)?;
@@ -265,28 +243,18 @@ pub fn draw_inner_shadow(
     composite_image(session, &tinted, region.origin(), 1.0, shadow.blend_mode)
 }
 
-/// Blurred coverage around the spread hole `cast`, right in `own`, and the region it lies over; `own` may still stick out of the shape and is all of `whole` if nothing is cropped.
+/// Coverage around the spread hole `cast`, right in `own`, and the region it lies over; `own` may still stick out of the shape.
 fn inner_shadow_coverage(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
     dl: &DisplayList,
     cast: &EffectSource,
-    (own, whole): (Region, Region),
-    (sigma, spread, offset): (f32, i64, [f64; 2]),
+    own: Region,
+    (spread, offset): (i64, [f64; 2]),
 ) -> DesignResult<(PooledTexture, Region)> {
     let bounds = source_canvas_bounds(session, dl, cast)?;
     let hole = bounds.map(|bounds| Region::moved(bounds, offset));
-    let reach = if sigma <= MIN_SIGMA {
-        0
-    } else {
-        i64::from(blur_reach(sigma)) + 1
-    };
-    let work = if is_large_blur(sigma) {
-        let work = inner_shadow_region(whole, hole, reach, spread);
-        shadow_work(work, own, sigma, spread)
-    } else {
-        inner_shadow_region(own, hole, reach, spread)
-    };
+    let work = inner_shadow_region(own, hole, spread);
     let work = cut_to_texture_limit(session, work, own);
     let hole = hole.filter(|hole| hole.intersect(work).is_some());
     let mask = match hole {
@@ -294,7 +262,7 @@ fn inner_shadow_coverage(
         None => None,
     };
     let (Some(hole), Some(mask)) = (hole, mask) else {
-        // Shadow everywhere, which neither spread nor blur changes.
+        // Shadow everywhere, which a spread does not change.
         return Ok((inverted_mask(session, own.size(), None, None)?, own));
     };
     // A core is known to stay opaque only when the hole grows.
@@ -317,8 +285,7 @@ fn inner_shadow_coverage(
     let areas = |axis, reached| hole.areas(axis, reached);
     let mask = spread_mask_in(session, mask, -(spread as i32), areas)?;
     let hard = inverted_mask(session, work.size(), Some(mask), hole.opaque())?;
-    let seen = own.within(work);
-    Ok((blur_seen(session, hard, sigma, seen, None)?, work))
+    Ok((hard, work))
 }
 
 /// `work`, cut back to `own` along each axis on which no texture is long enough, and then reported.

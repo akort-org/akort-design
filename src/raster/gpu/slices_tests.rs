@@ -1,8 +1,8 @@
 use tiny_skia::{PathBuilder, Rect};
 
+use super::super::WASM_VRAM_BUDGET_BYTES;
 use super::super::replay::GpuReplayTarget;
 use super::super::replay::tests::{MIB, clip, fill, list};
-use super::super::{GpuWorkTracker, WASM_VRAM_BUDGET_BYTES};
 use super::canvas::overlap;
 use super::*;
 use crate::ir::{BlendMode, BlurKernel, BlurLook, ColorRgba, FigmaRounding, MaskKind, Transform2D};
@@ -484,14 +484,22 @@ fn masks_of_shadows_and_booleans_count_where_they_are_drawn() {
     assert_eq!(bytes(boolean(), rows(0, 2000)), 200 * 204 * MASK);
     assert_eq!(bytes(boolean(), rows(0, 700)), 200 * 102 * MASK);
     assert_eq!(bytes(boolean(), rows(900, 1000)), 0);
-    let cast = || shadow(OUTLINE, BlendMode::Multiply);
-    // Kernel, offset and spread, the latter two rounded up by one more.
-    let around = 24 + (20 + 1) + (6 + 1);
+    let cast = |blur| {
+        let mut cast = shadow(OUTLINE, BlendMode::Multiply);
+        if let PaintCmd::DropShadow { radius, .. } = &mut cast {
+            *radius = blur;
+        }
+        cast
+    };
+    // Offset and spread, both rounded up by one more.
+    let around = (20 + 1) + (6 + 1);
     assert_eq!(
-        bytes(cast(), rows(0, 2000)),
+        bytes(cast(0.0), rows(0, 2000)),
         200 * (202 + 2 * around) * MASK
     );
-    assert_eq!(bytes(cast(), rows(1200, 1300)), 0);
+    assert_eq!(bytes(cast(0.0), rows(1200, 1300)), 0);
+    // A blurred one takes no mask of its own.
+    assert_eq!(bytes(cast(8.0), rows(0, 2000)), 0);
 }
 
 #[test]
@@ -575,78 +583,10 @@ fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() 
     assert_eq!(slices([1440, 870], vec![fill()]), 2);
     let full = layer(BlendMode::Normal, None, Some([0.0, 0.0, 1200.0, 900.0]));
     assert_eq!(slices([1200, 900], vec![full, fill(), POP]), 3);
-    // A wide shadow fills no slice with its padding, but its masks need memory beside every one.
-    let mut wide = shadow(OUTLINE, BlendMode::Normal);
-    if let PaintCmd::DropShadow { radius, .. } = &mut wide {
-        *radius = 108.0;
+    // The masks of a hard shadow need memory beside every slice.
+    let mut hard = shadow(OUTLINE, BlendMode::Normal);
+    if let PaintCmd::DropShadow { radius, .. } = &mut hard {
+        *radius = 0.0;
     }
-    assert_eq!(slices([1440, 870], vec![wide, multiplied()]), 4);
-}
-
-#[test]
-fn large_blurs_are_chosen_in_order_by_their_work_in_all_slices() {
-    let canvas = canvas([500, 1000]);
-    let mut cast = shadow(OUTLINE, BlendMode::Normal);
-    if let PaintCmd::DropShadow { radius, .. } = &mut cast {
-        *radius = 30.0;
-    }
-    // A shadow across the cut, blurs that are always exact and the same shadow again.
-    let blurs = vec![glass(24.0), blurred(30.0), POP];
-    let commands = [vec![cast.clone()], blurs, vec![cast]].concat();
-    let cutter = Cutter::new(&scene([200.0, 480.0, 40.0, 40.0], commands), &canvas);
-    let limits = SliceLimits {
-        max_texture_side: 8192,
-        bytes: u64::MAX,
-    };
-    let grid = |grid| cutter.slicer().forced(grid, limits).unwrap().unwrap();
-    let (one, halves) = (grid([1, 1]), grid([1, 2]));
-    assert_eq!([one.slices.len(), halves.slices.len()], [1, 2]);
-    let taps = 2 * 90 + 1;
-    // The box grows by the blur, the offset and the spread, each rounded up, and by one for its own rounding.
-    let side = 80 + 2 * (90 + 21 + 7 + 1);
-    let whole = 2 * side * side * taps;
-    assert_eq!(one.large_blurs, [(0, whole), (4, whole)]);
-    // The rows that both slices read for the sums across are blurred twice.
-    let [(0, both), (4, again)] = halves.large_blurs[..] else {
-        panic!("{:?}", halves.large_blurs);
-    };
-    // The glass behind the first one reads more of what it shows.
-    assert!(whole < again && again < both && both < 2 * whole, "{both}");
-    for (plan, usable, expected) in [
-        (&one, whole, &[4][..]),
-        (&one, 2 * whole, &[]),
-        (&halves, whole, &[0, 4]),
-        (&halves, both, &[4]),
-        (&halves, both + again - 1, &[4]),
-        (&halves, both + again, &[]),
-    ] {
-        assert_eq!(plan.pyramids(usable), expected, "{usable}");
-    }
-}
-
-#[test]
-fn slices_that_draw_more_leave_less_of_the_cap_to_large_blurs() {
-    let work = GpuWorkTracker::with_caps(1000, 8000);
-    let canvas = canvas([500, 1000]);
-    let usable = |commands, grid| {
-        let cutter = Cutter::new(&scene([0.0, 450.0, 500.0, 100.0], commands), &canvas);
-        let limits = SliceLimits {
-            max_texture_side: 8192,
-            bytes: u64::MAX,
-        };
-        let plan = cutter.slicer().forced(grid, limits).unwrap().unwrap();
-        let [drawn, shown] = plan.drawn_and_shown();
-        assert_eq!(shown, 1000 * 2000);
-        assert_eq!(
-            drawn,
-            plan.slices.len() as u64 * 1000 * u64::from(plan.root[1])
-        );
-        (drawn > shown, work.usable_for_sliced_blurs([drawn, shown]))
-    };
-    assert_eq!(usable(vec![], [1, 1]), (false, 6000));
-    let (padded, left) = usable(vec![glass(60.0)], [1, 2]);
-    assert!(padded && left < 6000, "{left}");
-    for (drawn, left) in [(150, 5000), (400, 0), (900, 0), (101, 5980)] {
-        assert_eq!(work.usable_for_sliced_blurs([drawn, 100]), left);
-    }
+    assert_eq!(slices([1440, 870], vec![hard, multiplied()]), 3);
 }

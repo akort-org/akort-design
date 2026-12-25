@@ -18,8 +18,6 @@ pub(super) struct ListWindow<'w> {
     pub(super) core: FrameArea,
     /// Of `commands` at the session's viewport, if the caller has them.
     pub(super) frames: Option<&'w Frames>,
-    /// As in [`ListReplay`].
-    pub(super) pyramids: Option<&'w [usize]>,
     /// Whether the commands are the content of a layer blur.
     pub(super) is_blurred: bool,
 }

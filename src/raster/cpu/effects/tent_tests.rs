@@ -404,7 +404,7 @@ fn what_has_no_closed_form_is_drawn_from_its_path_and_reported() {
     for kind in [TentKind::Drop, TentKind::Inner] {
         let shadow = Shadow {
             corner: 7.0,
-            spread: 2.0,
+            spread: 0.0,
             ..Shadow::new(kind)
         };
         for (reason, shadow) in [

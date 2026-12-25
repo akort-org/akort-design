@@ -381,7 +381,7 @@ impl<'d> Scene<'d> {
                 all.union(shape.shifted(self.scene_vector(corner)))
             })
         };
-        let lattice = lattice_reach_px(self.kernel, *source, radius, spread, self.eff_scale);
+        let lattice = lattice_reach_px(self.kernel, radius, self.eff_scale);
         let spread = scaled_effect_i64(spread, self.eff_scale, self.max_side).unsigned_abs();
         // Boolean masks move by whole pixels, which rounds the offset by up to half a pixel.
         let blur = self.blur_px(radius).max(lattice);

@@ -1,11 +1,8 @@
 use tiny_skia::{PathBuilder, Rect};
 
-use super::super::super::GpuWorkTracker;
-use super::super::super::device::PoolTextureFormat;
 use super::super::super::readback::ensure_healthy;
 use super::super::super::replay_draw::DrawState;
 use super::super::accounting_tests::{FRAME, Rig, charged};
-use super::super::blur::run_exact_or_pyramid_blur;
 use super::super::draw_drop_shadow;
 use super::*;
 use crate::ir::{BlendMode, ColorRgba, Transform2D};
@@ -78,31 +75,6 @@ fn a_drop_shadow_charges_a_copy_and_a_cover_of_what_its_blur_reaches() {
     drop(session.pop_target_frame().unwrap());
     session.finish().unwrap();
     assert!(rig.diagnostics.is_empty(), "{:?}", rig.diagnostics);
-    ensure_healthy(&rig.ctx).unwrap();
-}
-
-#[test]
-fn a_large_blur_is_exact_only_while_a_quarter_of_the_cap_stays_free() {
-    const SIDE: u32 = 64;
-    const SIGMA: f32 = 30.0;
-    let Some(mut rig) = Rig::new("a_large_blur_is_exact_only_while") else {
-        return;
-    };
-    // Two passes of 2 * 90 + 1 reads.
-    let cost = 2 * u64::from(SIDE * SIDE) * 181;
-    let cap = cost.div_ceil(3) * 4;
-    for (used, codes) in [(0, &[][..]), (cap / 100, &["GpuBlurApproximation"])] {
-        rig.diagnostics.clear();
-        let mut session = rig.session();
-        session.work = GpuWorkTracker::with_caps(100, cap);
-        session.work.charge_texel_ops(used).unwrap();
-        let format = PoolTextureFormat::Rgba8Unorm;
-        let source = session.acquire_1x(format, [SIDE; 2]).unwrap();
-        drop(run_exact_or_pyramid_blur(&mut session, source, SIGMA).unwrap());
-        session.finish().unwrap();
-        let found: Vec<_> = rig.diagnostics.iter().map(|d| d.code.as_str()).collect();
-        assert_eq!(found, codes, "{used} used");
-    }
     ensure_healthy(&rig.ctx).unwrap();
 }
 

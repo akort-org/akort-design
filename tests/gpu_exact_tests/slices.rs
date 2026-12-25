@@ -491,27 +491,27 @@ fn round_rect(s: &Shapes, transform: Transform2D) -> EffectSource {
     }
 }
 
-/// Everything whose kernel looks across a cut, with radii that are always blurred exactly and with large ones.
+/// Everything whose kernel looks across a cut, with small radii and large ones.
 const BLURRED: &[(&str, Scene)] = &[
     ("raster drop shadows", |_, s, p| {
         vec![
-            drop_shadow(outline(s.round, s.turned(p)), 11.0, 7.0, false),
-            drop_shadow(outline(s.letter, at(p)), 60.0, -3.0, true),
+            drop_shadow(outline(s.round, s.turned(p)), 11.0, 0.0, false),
+            drop_shadow(outline(s.letter, at(p)), 60.0, 0.0, true),
         ]
     }),
     ("raster inner shadows", |_, s, p| {
         let round = outline(s.round, s.turned(p));
         vec![
-            inner_shadow(round, 11.0, 7.0, BlendMode::Normal),
-            inner_shadow(round, 48.0, -6.0, BlendMode::Multiply),
+            inner_shadow(round, 11.0, 0.0, BlendMode::Normal),
+            inner_shadow(round, 48.0, 0.0, BlendMode::Multiply),
         ]
     }),
     ("shadows of Booleans", |b, s, p| {
         let expr = boolean(s, s.turned(p), at(p));
         let source = EffectSource::Boolean(b.push_boolean(expr).unwrap());
         vec![
-            drop_shadow(source, 9.0, 5.0, false),
-            inner_shadow(source, 13.0, 2.0, BlendMode::Normal),
+            drop_shadow(source, 9.0, 0.0, false),
+            inner_shadow(source, 13.0, 0.0, BlendMode::Normal),
         ]
     }),
     ("layer blur", |_, s, p| {
@@ -685,45 +685,5 @@ fn the_canvas_behind_an_export_has_the_same_bytes_in_slices() {
     {
         let dl = scene_list(&gpu, *scene, Some(canvas_behind()));
         assert_equal_bytes(&mut gpu, &format!("{name} over a page"), &dl, &GRIDS, &[]);
-    }
-}
-
-#[test]
-fn approximated_blurs_have_the_same_bytes_in_slices() {
-    let Some(mut gpu) = Gpu::open("approximated_blurs_have_the_same_bytes_in_slices") else {
-        return;
-    };
-    let turn = if gpu.is_software() { 0.0 } else { 0.1 };
-    // The whole canvas and more, so that no blur below fits beside the two that use up the work cap.
-    let everything = Transform2D {
-        m00: 2.6,
-        m11: 9.3,
-        ..at([-30.0, -70.0])
-    };
-    type Blurred = fn(&Shapes, Transform2D) -> Vec<PaintCmd>;
-    let any: &[[u32; 2]] = &[[1, 2], [2, 1], [2, 3]];
-    let blurred: [(&str, Blurred); 2] = [
-        ("drop shadow", |s, all| {
-            vec![drop_shadow(outline(s.letter, all), 200.0, 6.0, true)]
-        }),
-        ("inner shadow", |s, all| {
-            let source = outline(s.round, all);
-            vec![inner_shadow(source, 90.0, 11.0, BlendMode::Normal)]
-        }),
-    ];
-    for (name, commands) in blurred {
-        let dl = list(|b| {
-            let shapes = shapes(b, turn);
-            page(b, false);
-            for _ in 0..2 {
-                let source = outline(shapes.square, everything);
-                b.push_cmd(drop_shadow(source, 90.0, 6.0, true)).unwrap();
-            }
-            for cmd in commands(&shapes, everything) {
-                b.push_cmd(cmd).unwrap();
-            }
-        });
-        let codes = ["GpuBlurApproximation"];
-        assert_equal_bytes(&mut gpu, name, &dl, any, &codes);
     }
 }

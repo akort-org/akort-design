@@ -14,7 +14,6 @@ use super::super::replay_draw::{DrawState, boolean_over_frame, source_canvas_bou
 use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::GLASS_WGSL;
 use super::LayerStack;
-use super::blur::MIN_SIGMA;
 use super::canvas::{Canvas, canvas_area, canvas_behind};
 use super::composite::{Inside, draw_into_path};
 use super::passes::{
@@ -24,7 +23,7 @@ use super::passes::{
 use super::redrawn::Redrawn;
 use crate::error::DesignResult;
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule};
-use crate::raster::effects::{clamp_effect_sigma, is_upright_glass};
+use crate::raster::effects::{LEAST_SIGMA, clamp_effect_sigma, is_upright_glass};
 use crate::raster::exact::lattice::{CanvasAxis, CanvasStep, Lattice, PictureAxis};
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 
@@ -120,7 +119,7 @@ pub(super) fn glass_region(
     dl: &DisplayList,
     spec: &BgBlurSpec,
 ) -> DesignResult<Option<Region>> {
-    if clamp_effect_sigma(spec.radius, session.eff_scale) <= MIN_SIGMA {
+    if clamp_effect_sigma(spec.radius, session.eff_scale) <= LEAST_SIGMA {
         return Ok(None);
     }
     let bounds = source_canvas_bounds(session, dl, &outline_of(spec))?;

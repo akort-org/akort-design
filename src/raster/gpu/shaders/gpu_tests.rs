@@ -5,8 +5,8 @@ use wgpu::{BindingResource, BufferUsages, Color, RenderPipeline, Texture, Textur
 
 use super::super::device::GpuContext;
 use super::super::pack::{
-    BlurUniform, ByteWriter, CompositeUniform, MorphUniform, PAINT_BLEND_SHIFT, PAINT_KIND_SOLID,
-    PaintUniform, PosVertex, blend_mode_id,
+    ByteWriter, CompositeUniform, MorphUniform, PAINT_BLEND_SHIFT, PAINT_KIND_SOLID, PaintUniform,
+    PosVertex, blend_mode_id,
 };
 use super::super::pipelines::{
     COLOR_FORMAT, COVERAGE_FORMAT, DEPTH_STENCIL_FORMAT, GpuPipelines, MSAA_SAMPLES,
@@ -49,9 +49,8 @@ const PAINT_WHITE: u32 = 2;
 const PAINT_MULTIPLY: u32 = 3;
 
 /// Bind group families for `Draws::post`.
-const BLUR: usize = 0;
-const MORPH: usize = 1;
-const COMPOSITE: usize = 2;
+const MORPH: usize = 0;
+const COMPOSITE: usize = 1;
 
 fn paints() -> [PaintUniform; 4] {
     let solid = |color, flags| PaintUniform {
@@ -152,7 +151,6 @@ struct Rig {
     stride: u32,
     vertices: wgpu::Buffer,
     paints: wgpu::Buffer,
-    unit_weight: wgpu::Buffer,
 }
 
 impl Rig {
@@ -177,7 +175,6 @@ impl Rig {
             stride,
             vertices: buffer(&ctx, BufferUsages::VERTEX, &vertices),
             paints: buffer(&ctx, BufferUsages::UNIFORM, &paints),
-            unit_weight: buffer(&ctx, BufferUsages::STORAGE, &1.0_f32.to_le_bytes()),
             pipes,
             ctx,
         })
@@ -313,7 +310,6 @@ impl Rig {
         let mut tex_a = dummies.dummy_rgba_1x.clone();
         let mut tex_b = dummies.dummy_r8_1x.clone();
         let mut msaa = dummies.dummy_msaa_4x_rgba.clone();
-        let delta = dummies.dummy_rgba16sint_1x.clone();
         for input in inputs {
             let (slot, texture) = match input {
                 Winding(texture) => (&mut winding, texture),
@@ -325,14 +321,14 @@ impl Rig {
             };
             *slot = texture.create_view(&Default::default());
         }
-        let [winding, accum, tex_a, tex_b, msaa, delta] =
-            [&winding, &accum, &tex_a, &tex_b, &msaa, &delta].map(BindingResource::TextureView);
+        let [winding, accum, tex_a, tex_b, msaa] =
+            [&winding, &accum, &tex_a, &tex_b, &msaa].map(BindingResource::TextureView);
         let nearest = BindingResource::Sampler(&self.pipes.nearest_clamp_sampler);
         let linear = BindingResource::Sampler(&self.pipes.linear_clamp_sampler);
 
         let uniform = |bytes: Vec<u8>| buffer(&self.ctx, BufferUsages::UNIFORM, &bytes);
         let extent = SIZE as f32;
-        // Horizontal, radius 0, scale 1; BlurUniform and MorphUniform share this layout.
+        // Horizontal, radius 0.
         let kernel = uniform(packed(|out| {
             out.write_vec4_u32([1, 0, 0, 0])?;
             out.write_vec4_f32([extent, extent, 1.0, 1.0])
@@ -350,8 +346,8 @@ impl Rig {
         let composite = uniform(packed(|out| composite.write(out)));
 
         let stops = &dummies.dummy_storage;
-        let [kernel, composite, weight, stops] =
-            [&kernel, &composite, &self.unit_weight, stops].map(|b| b.as_entire_binding());
+        let [kernel, composite, stops] =
+            [&kernel, &composite, stops].map(|b| b.as_entire_binding());
         let layouts = &self.pipes.layouts;
         let bind = |layout, resources: &[BindingResource<'_>]| bind(&self.ctx, layout, resources);
         let paint = || paint_uniform_binding(&self.paints);
@@ -368,13 +364,6 @@ impl Rig {
             ),
             backdrop: bind(&layouts.blend_bg2_bgl, &[msaa.clone(), tex_b.clone()]),
             post: [
-                [
-                    bind(&layouts.blur_bg0_bgl, &[kernel.clone(), weight]),
-                    bind(
-                        &layouts.blur_bg1_bgl,
-                        &[tex_a.clone(), tex_b.clone(), delta, linear.clone()],
-                    ),
-                ],
                 [
                     bind(&layouts.morph_bg0_bgl, &[kernel]),
                     bind(&layouts.morph_bg1_bgl, std::slice::from_ref(&tex_a)),
@@ -402,8 +391,8 @@ struct Groups {
     paint: wgpu::BindGroup,
     paint_inputs: wgpu::BindGroup,
     backdrop: wgpu::BindGroup,
-    /// Indexed by `BLUR`, `MORPH` and `COMPOSITE`.
-    post: [[wgpu::BindGroup; 2]; 3],
+    /// Indexed by `MORPH` and `COMPOSITE`.
+    post: [[wgpu::BindGroup; 2]; 2],
 }
 
 struct Draws<'a> {
@@ -594,7 +583,6 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
             .flat_map(|word| ((base + word) as f32).to_le_bytes())
             .collect()
     };
-    let count = |n: u32| [n, 0, 0, 0].map(u32::to_le_bytes).concat();
     let uniform = |bytes: &[u8]| buffer(&ctx, BufferUsages::UNIFORM, bytes);
     let storage = |bytes: &[u8]| buffer(&ctx, BufferUsages::STORAGE, bytes);
 
@@ -615,13 +603,6 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
         let (first, last) = (&table[..16], &table[table.len() - 16..]);
         assert_eq!(bytes, [&paint[..], first, last].concat());
     }
-
-    let blur = pattern(BlurUniform::SIZE, 1);
-    let weights = storage(&pattern(20, 2000));
-    let fields = "u.params; u.size; vec4<f32>(weights[0], weights[1], weights[2], weights[3]); \
-         vec4<u32>(arrayLength(&weights), 0u, 0u, 0u)";
-    let bytes = probe_abi(&ctx, BLUR_WGSL, fields, &[&uniform(&blur), &weights]);
-    assert_eq!(bytes, [blur, pattern(16, 2000), count(5)].concat());
 
     let morph = pattern(MorphUniform::SIZE, 1);
     let bytes = probe_abi(&ctx, MORPH_WGSL, "u.params; u.size", &[&uniform(&morph)]);

@@ -7,7 +7,8 @@ use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{blend, dithered, is_shaded, store, under_light};
-use crate::raster::raster_shadow::{Caster, raster_shadow};
+use crate::raster::push_diagnostic_dedup_into;
+use crate::raster::raster_shadow::{Caster, left_out_spread, raster_shadow};
 
 use super::{
     CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec, fractional_effect_offset,
@@ -42,6 +43,9 @@ impl CpuTinySkiaBackend<'_> {
         let Some(found) = raster_shadow(dl, caster, scale, (self.rounding, self.look))? else {
             return Ok(false);
         };
+        if let Some(diagnostic) = left_out_spread(source, spec.spread) {
+            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+        }
         let [x0, y0, x1, y1] = found.reach;
         let [left, top] = frame.origin();
         let (x, y) = (left as f64, top as f64);

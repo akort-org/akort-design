@@ -1,15 +1,14 @@
 use crate::raster::coverage::Passes;
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
-use super::super::GpuWorkTracker;
 use super::super::device::{GpuContext, TexturePool};
 use super::super::images::GpuImageCache;
 use super::super::pipelines::GpuPipelines;
-use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
+use super::super::readback::{ensure_healthy, gpu_or_skip};
 use super::super::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
 };
-use super::super::replay_state::{FrameArea, GpuReplayInputs};
+use super::super::replay_state::FrameArea;
 use super::cells::{MAX_SAMPLE_CELLS, MAX_SAMPLE_LEAVES};
 use super::passes::{HoleSpread, inner_shadow_region};
 use super::*;
@@ -19,7 +18,7 @@ use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayListBuilder, PaintCmd, ResolvedPaint,
 };
-use crate::raster::paint::{color_to_skia, gaussian_blur_pixmap};
+use crate::raster::paint::color_to_skia;
 use crate::traits::AssetLookup;
 
 const MIB: usize = 1024 * 1024;
@@ -73,46 +72,6 @@ impl Rig {
     }
 
     /// Blurs `source` with at most `cap` texel operations.
-    fn blur(
-        &mut self,
-        source: &Pixmap,
-        sigma: f32,
-        cap: u64,
-    ) -> DesignResult<(Vec<u8>, Vec<CapabilityDiagnostic>)> {
-        let (vram, mut found) = (self.ctx.vram_budget(), Vec::new());
-        let mut session = GpuReplaySession::new(GpuReplayInputs {
-            ctx: &self.ctx,
-            pipes: &self.pipes,
-            vram,
-            pool: &mut self.pool,
-            images: &mut self.images,
-            assets: &NoAssets,
-            budget: &self.budget,
-            diagnostics: &mut found,
-            viewport_ts: Transform2D::identity(),
-            eff_scale: 1.0,
-            target_size: SIZE,
-            rounding: FigmaRounding::DEFAULT,
-        })?;
-        session.work = GpuWorkTracker::with_caps(100, cap);
-        let (width, height) = (source.width(), source.height());
-        let texture = session.acquire_1x(RGBA8, [width, height])?;
-        let layout = wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4 * width),
-            rows_per_image: None,
-        };
-        let (target, extent) = (texture.texture().as_image_copy(), texture.texture().size());
-        let queue = &session.ctx.queue;
-        queue.write_texture(target, source.data(), layout, extent);
-        let blurred = run_exact_or_pyramid_blur(&mut session, texture, sigma)?;
-        session.finish()?;
-        let (texture, budget) = (blurred.texture(), &self.budget);
-        let read =
-            readback_texture_rgba_blocking(&self.ctx, vram, budget, texture, width, height, None);
-        read.map(|(bytes, _)| (bytes, found))
-    }
-
     fn render(&mut self, dl: &DisplayList) -> (Vec<u8>, Vec<CapabilityDiagnostic>) {
         let resources = GpuReplayResources {
             ctx: &self.ctx,
@@ -181,18 +140,6 @@ fn red_at(pixels: &[u8], [x, y]: [usize; 2]) -> u8 {
     pixels[4 * (y * SIZE[0] as usize + x)]
 }
 
-/// Premultiplied noise with hard edges everywhere.
-fn noise(width: u32, height: u32) -> Pixmap {
-    let mut pixmap = Pixmap::new(width, height).unwrap();
-    let mut state = 0x9E37_79B9_u32;
-    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let [r, g, b, a] = state.to_be_bytes();
-        pixel.copy_from_slice(&[r.min(a), g.min(a), b.min(a), a]);
-    }
-    pixmap
-}
-
 fn scene(commands: Vec<PaintCmd>) -> DisplayList {
     let budget = RequestMemoryBudget::new(MIB);
     let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
@@ -250,12 +197,13 @@ fn sources() -> [EffectSource; 2] {
     [path, EffectSource::Boolean(BooleanId(0))]
 }
 
+/// Only hard edges spread their coverage.
 fn drop_shadow(source: EffectSource, spread: f32, behind: bool, mode: BlendMode) -> PaintCmd {
     PaintCmd::DropShadow {
         source,
         color: BLUE,
         offset: [-4.0, -3.0],
-        radius: 5.0,
+        radius: if spread == 0.0 { 5.0 } else { 0.0 },
         spread,
         show_behind_node: behind,
         blend_mode: mode,
@@ -268,7 +216,7 @@ fn inner_shadow(source: EffectSource, offset: [f32; 2], spread: f32) -> PaintCmd
         source,
         color: BLUE,
         offset,
-        radius: 6.0,
+        radius: if spread == 0.0 { 6.0 } else { 0.0 },
         spread,
         blend_mode: BlendMode::Normal,
     }
@@ -658,7 +606,7 @@ fn gpu_inner_shadows_report_booleans_over_the_sample_clip_caps() {
     ] {
         let expr = combine(op, (0..count as u32).map(leaf).collect());
         let source = EffectSource::Boolean(BooleanId(0));
-        // A spread keeps the Gaussian; the lattice needs no clips.
+        // The lattice needs no clips, but a spread of hard edges does.
         let commands = vec![fill(PathId(0), RED), inner_shadow(source, [1.0, 2.0], 1.0)];
         let dl = boolean_list(&strips, expr, commands);
         let (pixels, found) = rig.render(&dl);
@@ -822,73 +770,23 @@ fn a_clipped_shape_casts_a_hard_shadow_like_a_whole_one_under_a_clip() {
 }
 
 #[test]
-fn gpu_blur_is_exact_until_the_cap_and_then_reports_the_approximation() {
-    let Some(mut rig) = Rig::new("gpu_blur_is_exact_until_the_cap") else {
-        return;
-    };
-    let source = noise(64, 61);
-    let cpu = |sigma| {
-        let mut blurred = source.clone();
-        let budget = RequestMemoryBudget::new(MIB);
-        gaussian_blur_pixmap(&mut blurred, sigma, &budget).unwrap();
-        blurred.data().to_vec()
-    };
-    for sigma in [0.0, 0.3, 2.5, 24.0, 30.0, 100.0] {
-        let (pixels, found) = rig.blur(&source, sigma, 10_000_000).unwrap();
-        assert!(max_diff(&pixels, &cpu(sigma)) <= 1, "sigma {sigma}");
-        assert!(found.is_empty(), "sigma {sigma}: {found:?}");
-    }
-    let (pixels, found) = rig.blur(&source, 30.0, 1_000_000).unwrap();
-    let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
-    assert_eq!(codes, ["GpuBlurApproximation"]);
-    assert_eq!(pixels.len(), cpu(30.0).len());
-    // On a uniform-border shape (without 0-vs-255 random noise at clamped corners), the
-    // 1-level 2x pyramid stays within <= 3 of exact CPU Gaussian blur at sigma 30.
-    let mut shape = Pixmap::new(64, 61).unwrap();
-    for y in 16..45 {
-        for x in 16..48 {
-            let i = (y * 64 + x) * 4;
-            shape.data_mut()[i..i + 4].copy_from_slice(&[200, 120, 40, 255]);
-        }
-    }
-    let mut cpu_shape = shape.clone();
-    gaussian_blur_pixmap(&mut cpu_shape, 30.0, &RequestMemoryBudget::new(MIB)).unwrap();
-    let (gpu_shape, shape_found) = rig.blur(&shape, 30.0, 1_000_000).unwrap();
-    assert!(max_diff(&gpu_shape, cpu_shape.data()) <= 3);
-    let shape_codes: Vec<_> = shape_found.iter().map(|d| d.code.as_str()).collect();
-    assert_eq!(shape_codes, ["GpuBlurApproximation"]);
-    assert!(matches!(
-        rig.blur(&source, 24.0, 1_000_000),
-        Err(DesignError::LimitExceeded {
-            limit: "MAX_GPU_TEXEL_OPS",
-            ..
-        })
-    ));
-    ensure_healthy(&rig.ctx).unwrap();
-}
-
-#[test]
-fn inner_shadows_are_computed_as_far_as_hole_and_blur_reach() {
+fn inner_shadows_are_computed_as_far_as_hole_and_spread_reach() {
     // Each box is `[x0, y0, x1, y1]`.
     let region = |[x0, y0, x1, y1]: [i64; 4]| Region {
         min: [x0, y0],
         max: [x1, y1],
     };
-    let (card, square) = ([0, 0, 640, 84], [0, 0, 80, 80]);
-    for (own, hole, reach, spread, work) in [
-        // A Carbon card and an SDS square, whose holes both leave the box.
-        (card, [0, -160, 640, -76], 211, -130, [-131, -211, 771, 84]),
-        (square, [0, 16, 80, 96], 49, -8, [-9, 0, 89, 105]),
-        (square, square, 49, 0, [-1, -1, 81, 81]),
-        (square, [5, -7, 85, 73], 0, 0, square),
-        // Of a hole out of reach only the empty pixels towards it are kept.
-        (square, [900, 0, 980, 80], 49, 0, [0, -1, 129, 81]),
+    let square = [0, 0, 80, 80];
+    for (hole, spread, work) in [
+        ([0, 16, 80, 96], -8, [-1, 0, 81, 88]),
+        ([5, -7, 85, 73], 0, square),
+        ([900, 0, 980, 80], 6, [0, -1, 86, 81]),
     ] {
-        let found = inner_shadow_region(region(own), Some(region(hole)), reach, spread);
+        let found = inner_shadow_region(region(square), Some(region(hole)), spread);
         assert_eq!(found, region(work), "{hole:?}");
     }
     let own = region(square);
-    assert_eq!(inner_shadow_region(own, None, 49, -8), own);
+    assert_eq!(inner_shadow_region(own, None, -8), own);
 }
 
 #[test]

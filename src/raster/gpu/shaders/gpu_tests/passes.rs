@@ -5,12 +5,6 @@ use crate::error::DesignError;
 fn single_sample_passes_run_on_fallback_bindings() {
     on_gpu("single_sample_passes", |rig, p| {
         for (family, pipeline, format) in [
-            (BLUR, &p.blur_rgba_1x, COLOR_FORMAT),
-            (BLUR, &p.blur_alpha_1x, COVERAGE_FORMAT),
-            (BLUR, &p.blur_downsample_2x_rgba, COLOR_FORMAT),
-            (BLUR, &p.blur_downsample_2x_alpha, COVERAGE_FORMAT),
-            (BLUR, &p.blur_upsample_linear_rgba, COLOR_FORMAT),
-            (BLUR, &p.blur_upsample_linear_alpha, COVERAGE_FORMAT),
             (MORPH, &p.morph_dilate_h, COVERAGE_FORMAT),
             (MORPH, &p.morph_dilate_v, COVERAGE_FORMAT),
             (MORPH, &p.morph_erode_h, COVERAGE_FORMAT),

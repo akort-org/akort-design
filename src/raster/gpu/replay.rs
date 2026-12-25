@@ -15,10 +15,10 @@ use super::replay_state::{
 };
 use super::replay_supersample::{
     ReplayAttempt, SlicePlanner, Step, SupersamplePlan, limit_reason, out_of_memory_reason,
-    sliced_pyramids, step_diagnostic,
+    step_diagnostic,
 };
 use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan, is_draw};
-use super::{GpuWorkTracker, LargeBlurs, WORK_LIMIT};
+use super::{GpuWorkTracker, WORK_LIMIT};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D, extend_diagnostics_dedup,
@@ -72,8 +72,6 @@ struct ListReplay<'s, 'a, 'd> {
     needs: Needs,
     drawn: &'d mut Drawn,
     open_subtrees: Vec<usize>,
-    /// Commands whose large blurs are approximated, in order, while all others run exactly; `None` leaves the choice as it is.
-    pyramids: Option<&'d [usize]>,
 }
 
 /// Replays the whole list on top of what the current frame holds, all of which is needed.
@@ -111,7 +109,6 @@ pub(super) fn replay_core(
         commands: 0..dl.commands.len(),
         core,
         frames,
-        pyramids: None,
         is_blurred: false,
     };
     let mut drawn = Drawn::nothing(dl, session.budget)?;
@@ -141,7 +138,6 @@ fn replay_list(
         commands,
         core,
         frames,
-        pyramids,
         is_blurred,
     } = window;
     let derived;
@@ -162,16 +158,9 @@ fn replay_list(
         draw: DrawState::default(),
         dl,
         open_subtrees: Vec::new(),
-        pyramids,
     };
     let mut idx = commands.start;
     while let Some(cmd) = dl.commands[..end].get(idx) {
-        if let Some(pyramids) = replay.pyramids {
-            replay.session.work.large_blurs = match pyramids.binary_search(&idx) {
-                Ok(_) => LargeBlurs::Pyramid,
-                Err(_) => LargeBlurs::Exact,
-            };
-        }
         replay.session.submit_full()?;
         let need = replay.needs.at(idx);
         idx = match need {
@@ -332,13 +321,12 @@ impl ListReplay<'_, '_, '_> {
                     .filter(|r| layer_blur_px(session.look.kernel, *r, session.eff_scale) > 0)
                 {
                     let pop = index_after_layer(dl, idx)? - 1;
-                    let (pyramids, drawn) = (self.pyramids, &mut *self.drawn);
+                    let drawn = &mut *self.drawn;
                     let content = |session: &mut GpuReplaySession<'_>| {
                         let window = ListWindow {
                             commands: idx + 1..pop,
                             core: current_core(session)?,
                             frames: None,
-                            pyramids,
                             is_blurred: true,
                         };
                         replay_list(session, dl, window, drawn)
@@ -493,8 +481,6 @@ struct Frame<'f> {
     plan: &'f SlicePlan,
     /// Of the whole list on `canvas`.
     frames: &'f Frames,
-    /// As in [`ListReplay`]; the same for all slices, or a blur could show where they meet.
-    pyramids: Option<&'f [usize]>,
     /// As in [`GpuReplaySession`].
     pool_limit: u64,
 }
@@ -522,7 +508,6 @@ fn replay_slice(
         canvas,
         plan,
         frames,
-        pyramids,
         pool_limit,
     } = frame;
     let Progress {
@@ -563,7 +548,6 @@ fn replay_slice(
         commands: 0..dl.commands.len(),
         core: slice.core,
         frames: Some(frames),
-        pyramids,
         is_blurred: false,
     };
     replay_list(&mut session, dl, window, drawn)?;
@@ -648,7 +632,7 @@ async fn replay_frame(
 /// texels along each side of an output pixel at every scale, and adds the recorded and the replay diagnostics without duplicates.
 ///
 /// A 2x frame that needs too much memory is drawn in slices. One that still runs out of it is retried
-/// in smaller slices, and one over the texel cap in slices with a cap of their own and then with pyramid blurs; only then does 1x replace them.
+/// in smaller slices, and one over the texel cap in slices with a cap of their own; only then does 1x replace them.
 pub async fn render_display_list_to_texture_async(
     mut resources: GpuReplayResources<'_>,
     dl: &DisplayList,
@@ -674,7 +658,7 @@ pub async fn render_display_list_to_texture_async(
     };
     let (mut attempt, mut plan) = match first {
         SupersamplePlan::Inactive => (ReplayAttempt::Single, single.clone()),
-        SupersamplePlan::Active(plan) => (ReplayAttempt::DoubleExact, plan),
+        SupersamplePlan::Active(plan) => (ReplayAttempt::Double, plan),
         SupersamplePlan::Refused { limit, actual, max } => {
             let refused = step_diagnostic(Step::Single, &limit_reason(limit, actual, max));
             push_diagnostic_dedup_into(diagnostics, refused);
@@ -683,7 +667,6 @@ pub async fn render_display_list_to_texture_async(
     };
     let (kept, mut steps) = (diagnostics.len(), Vec::new());
     loop {
-        let pyramids = sliced_pyramids(attempt, &plan);
         let canvas = Canvas::of(&target, attempt.factor());
         let (pool_limit, budget) = (planner.pool_limit(&plan), resources.budget);
         let mut derived = None;
@@ -700,10 +683,16 @@ pub async fn render_display_list_to_texture_async(
                     canvas,
                     plan: &plan,
                     frames,
-                    pyramids: pyramids.as_deref(),
                     pool_limit,
                 };
-                replay_frame(&mut resources, dl, frame, attempt.work(), diagnostics).await
+                replay_frame(
+                    &mut resources,
+                    dl,
+                    frame,
+                    GpuWorkTracker::default(),
+                    diagnostics,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
@@ -732,13 +721,8 @@ pub async fn render_display_list_to_texture_async(
             plan = smaller;
             Step::Slices(plan.slices.len())
         } else {
-            attempt = attempt.after_limit(limit, dl, &canvas);
-            if attempt == ReplayAttempt::Single {
-                plan = single.clone();
-                Step::Single
-            } else {
-                Step::Pyramids
-            }
+            (attempt, plan) = (ReplayAttempt::Single, single.clone());
+            Step::Single
         };
         // Only what describes the frame that is finally returned may stay.
         diagnostics.truncate(kept);

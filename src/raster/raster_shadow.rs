@@ -15,7 +15,7 @@ use super::exact::noise::NoiseTile;
 use super::exact::{FigmaRounding, SampleBox};
 use super::transforms::transform2d_to_affine;
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlurKernel, BlurLook, BooleanOp, ColorRgba, Transform2D};
+use crate::ir::{BlurKernel, BlurLook, BooleanOp, CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::MAX_AST_DEPTH;
 
 /// At scale 1 the lattice of this blur interpolates exactly between two parts of a cell, and no rule for these ties is known.
@@ -23,17 +23,9 @@ const TIED_RADIUS: f32 = 3.0;
 /// Canvas texels between a curve and its lines.
 const TOLERANCE: f64 = 0.002;
 
-/// Is a shadow with this blur and spread drawn from the lattice, unless it has a closed form?
-pub(super) fn has_lattice(
-    kernel: BlurKernel,
-    source: EffectSource,
-    radius: f32,
-    spread: f32,
-) -> bool {
-    // The rect of a closed form holds the spread, and the Gaussian has no such form.
-    let is_rect =
-        kernel == BlurKernel::Gaussian && matches!(source, EffectSource::RoundRect { .. });
-    radius.is_finite() && radius > 0.0 && (is_rect || source.kernel_spread(spread) == 0.0)
+/// Is a shadow with this blur drawn from the lattice, unless it has a closed form? All others have hard edges.
+pub(super) fn has_lattice(radius: f32) -> bool {
+    radius.is_finite() && radius > 0.0
 }
 
 /// Whether the lattice is known to equal Figma's for this blur; shadows where it is not are reported.
@@ -41,15 +33,21 @@ pub(super) fn is_exact_radius(radius: f32) -> bool {
     radius != TIED_RADIUS
 }
 
-/// How far such a shadow reaches beyond its caster, in canvas texels; 0 for one that is blurred as a mask.
-pub(super) fn lattice_reach_px(
-    kernel: BlurKernel,
-    source: EffectSource,
-    radius: f32,
-    spread: f32,
-    eff_scale: f32,
-) -> f64 {
-    if !has_lattice(kernel, source, radius, spread) {
+/// Says that a blurred shadow is drawn without its spread, because its source has no outline that holds it.
+pub(super) fn left_out_spread(source: EffectSource, spread: f32) -> Option<CapabilityDiagnostic> {
+    let is_held = matches!(source, EffectSource::RoundRect { .. });
+    (!is_held && source.kernel_spread(spread) != 0.0).then(|| CapabilityDiagnostic {
+        code: "ShadowSpreadApproximated".to_owned(),
+        node_id: None,
+        message: format!(
+            "a blurred shadow with a spread of {spread} has no outline for it and is drawn without"
+        ),
+    })
+}
+
+/// How far such a shadow reaches beyond its caster, in canvas texels; 0 for one with hard edges.
+pub(super) fn lattice_reach_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
+    if !has_lattice(radius) {
         return 0.0;
     }
     lattice_blur_px(kernel, radius, eff_scale)
@@ -82,14 +80,14 @@ pub(super) struct RasterShadow {
     pub(super) color: [f32; 4],
 }
 
-/// `None` for a shadow that is blurred as a mask.
+/// `None` for a shadow with hard edges.
 pub(super) fn raster_shadow(
     dl: &DisplayList,
     caster: Caster,
     scale: CanvasScale,
     (rounding, look): (FigmaRounding, BlurLook),
 ) -> DesignResult<Option<RasterShadow>> {
-    if !has_lattice(look.kernel, caster.source, caster.radius, caster.spread) {
+    if !has_lattice(caster.radius) {
         return Ok(None);
     }
     let [shift_x, shift_y] = scale.shift;
@@ -111,7 +109,7 @@ pub(super) fn raster_shadow(
             radius,
             transform,
             ..
-        } if look.is_gaussian() => outlines.closed_form(rect, radius, transform)?,
+        } if caster.spread != 0.0 => outlines.closed_form(rect, radius, transform)?,
         source => outlines.source(source, true)?,
     };
     let ColorRgba { r, g, b, a } = caster.color;

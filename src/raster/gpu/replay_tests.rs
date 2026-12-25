@@ -3,8 +3,7 @@ use std::collections::HashSet;
 
 use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
-use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
-use super::super::slices::{SliceLimits, Slicer};
+use super::super::readback::{ensure_healthy, gpu_or_skip};
 use super::*;
 use crate::ir::{
     BlendMode, BlurLook, BooleanOp, FigmaRounding, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
@@ -440,102 +439,6 @@ fn replay_rejects_the_malformed_lists_the_cpu_rejects() {
     if let Some(rig) = &rig {
         ensure_healthy(&rig.ctx).unwrap();
     }
-}
-
-/// The cut lies in the middle of the blurred edge of a shadow whose blur can be exact only in one of the slices.
-#[test]
-fn a_blur_across_a_cut_has_one_kernel_in_all_slices() {
-    use ReplayAttempt::{DoubleExact, DoublePyramid};
-
-    let Some(mut rig) = Rig::new("a_blur_across_a_cut_has_one_kernel") else {
-        return;
-    };
-    rig.budget = RequestMemoryBudget::new(16 * MIB);
-    let target = GpuReplayTarget {
-        viewport_ts: Transform2D::identity(),
-        eff_scale: 1.0,
-        target_size: [300, 1000],
-        background: None,
-        rounding: FigmaRounding::DEFAULT,
-        look: BlurLook::DEFAULT,
-    };
-    let dl = list(|b| {
-        let rect = PathBuilder::from_rect(Rect::from_xywh(100.0, 200.0, 100.0, 620.0).unwrap());
-        let path = b.push_tiny_skia_path(&rect).unwrap();
-        let shadow = PaintCmd::DropShadow {
-            source: EffectSource::Path {
-                path,
-                fill_rule: PathFillRule::NonZero,
-                transform: Transform2D::identity(),
-            },
-            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-            offset: [0.0; 2],
-            // At 2x this is the sigma, which three taps on each side follow.
-            radius: 30.0,
-            // Keeps it from the lattice.
-            spread: 1.0,
-            show_behind_node: true,
-            blend_mode: BlendMode::Normal,
-            is_layered: false,
-        };
-        b.push_cmd(shadow).unwrap();
-    });
-    let canvas = Canvas::of(&target, 2);
-    let (budget, limits) = (
-        RequestMemoryBudget::new(MIB),
-        SliceLimits {
-            max_texture_side: 1200,
-            bytes: u64::MAX,
-        },
-    );
-    let frames = Frames::derive(&dl, &canvas, &budget).unwrap();
-    let slicer = Slicer {
-        frames: &frames,
-        budget: &budget,
-    };
-    let sliced = slicer.first(limits).unwrap().unwrap();
-    assert_eq!(sliced.slices.len(), 2);
-    // The shadow reaches beyond the cut, but nothing in the root does.
-    assert_eq!(sliced.root, [600, 1024]);
-    let whole = SlicePlan::whole(canvas.size);
-    let [(_, all)] = sliced.large_blurs[..] else {
-        panic!("{:?}", sliced.large_blurs);
-    };
-    let slice_cost = all / 2;
-    // Exact large blurs may take three quarters of the cap.
-    let enough_for_one = GpuWorkTracker::with_caps(1000, slice_cost * 5 / 3);
-    let mut draw = |attempt: ReplayAttempt, plan: &SlicePlan, work: GpuWorkTracker| {
-        let pyramids = (attempt == DoubleExact && plan.slices.len() > 1)
-            .then(|| plan.pyramids(work.usable_for_sliced_blurs(plan.drawn_and_shown())));
-        let frame = Frame {
-            pool_limit: u64::MAX,
-            target,
-            attempt,
-            canvas,
-            plan,
-            frames: &frames,
-            pyramids: pyramids.as_deref(),
-        };
-        let (mut resources, mut found) = (rig.resources(), Vec::new());
-        let drawn = replay_frame(&mut resources, &dl, frame, work, &mut found);
-        let texture = futures_executor::block_on(drawn).unwrap();
-        let ([width, height], vram) = (target.target_size, rig.ctx.vram_budget());
-        let (ctx, budget, texture) = (&rig.ctx, &rig.budget, texture.texture());
-        let read = readback_texture_rgba_blocking(ctx, vram, budget, texture, width, height, None);
-        let approximated = found.iter().any(|d| d.code == "GpuBlurApproximation");
-        (read.unwrap().0, approximated)
-    };
-    let (exact, approximated) = draw(DoubleExact, &sliced, DoubleExact.work());
-    assert!(!approximated);
-    assert!(exact == draw(DoubleExact, &whole, DoubleExact.work()).0);
-    let (pyramid, _) = draw(DoublePyramid, &sliced, DoublePyramid.work());
-
-    let (actual, approximated) = draw(DoubleExact, &sliced, enough_for_one);
-    assert!(approximated);
-    assert!(actual == pyramid);
-    // Both sides of the cut at 512 pixels show which kernel drew them.
-    let cut = 512 * 300 * 4;
-    assert!(exact[..cut] != pyramid[..cut] && exact[cut..] != pyramid[cut..]);
 }
 
 #[test]

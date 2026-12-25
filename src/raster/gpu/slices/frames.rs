@@ -4,15 +4,15 @@ use std::ops::Range;
 
 use super::super::device::PoolTextureFormat;
 use super::super::pipelines::MSAA_SAMPLES;
-use super::super::replay_effects::{MASK_GROUP_PAD, blur_reach};
+use super::super::replay_effects::MASK_GROUP_PAD;
 use super::super::replay_state::FrameArea;
 use super::boxes::CommandBoxes;
-use super::canvas::{Blur, Canvas, clip_box, overlap, texels};
+use super::canvas::{Canvas, clip_box, overlap, texels};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
-use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
+use crate::raster::effects::{blur_reach, clamp_effect_sigma, layer_blur_px};
 use crate::raster::layer_bounds::LayerBounds;
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
@@ -157,7 +157,8 @@ pub(super) struct Spill {
     pub(super) region: FrameArea,
     /// What the clips around it leave of `region`.
     pub(super) visible: FrameArea,
-    pub(super) blur: Blur,
+    /// Texels around those it shows from which it computes them.
+    pub(super) reach: u32,
     /// Bytes per texel of the frame over `region` that it is drawn into first, if it is one that a layer lies over.
     pub(super) copy: u64,
 }
@@ -204,12 +205,12 @@ impl OpenFrame {
         self.scissors.last().copied().unwrap_or(self.region)
     }
 
-    fn spill(&self, region: FrameArea, blur: Blur) -> Spill {
+    fn spill(&self, region: FrameArea, reach: u32) -> Spill {
         let region = overlap(region, self.region);
         Spill {
             region,
             visible: overlap(region, self.visible()),
-            blur,
+            reach,
             copy: 0,
         }
     }
@@ -298,7 +299,7 @@ impl Frames {
         let whole = self.canvas;
         let glass = |frame: &OpenFrame, spec: &BgBlurSpec| {
             let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
-            frame.spill(shape, canvas.backdrop_blur(spec.radius))
+            frame.spill(shape, canvas.backdrop_reach(spec.radius))
         };
         let mut below = Below::Nothing;
         let mut opened = match cmd {
@@ -396,8 +397,8 @@ impl Frames {
                         self.steps.push((command, Step::Mask(area)));
                     }
                     _ => {
-                        if let Some((area, blur)) = canvas.raster_shadow(dl, cmd) {
-                            let spill = Step::Shadow(frame.spill(area, blur));
+                        if let Some((area, reach)) = canvas.shadow_mask(dl, cmd) {
+                            let spill = Step::Shadow(frame.spill(area, reach));
                             self.steps.push((command, spill));
                         }
                     }

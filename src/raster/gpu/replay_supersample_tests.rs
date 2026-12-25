@@ -16,7 +16,7 @@ use crate::ir::{
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanExpr, EffectSource, InlineImage, PathFillRule, PathId, ResolvedPaint,
+    BooleanExpr, EffectSource, InlineImage, PaintCmd, PathFillRule, PathId, ResolvedPaint,
 };
 use crate::raster::supersample::downsample_2x_band_into_canvas;
 
@@ -163,109 +163,14 @@ fn a_frame_is_cut_smaller_at_most_twice() {
 }
 
 #[test]
-fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
-    use ReplayAttempt::{DoubleExact, DoublePyramid, Single};
-
-    const TEXELS: &str = "MAX_GPU_TEXEL_OPS";
-    let identity = Transform2D::identity();
-    let canvas = |scale| Canvas::of(&target([1.0, 0.0, 0.0], scale, SIZE), 2);
-    let next = |dl: &DisplayList, scale| DoubleExact.after_limit(TEXELS, dl, &canvas(scale));
-    let spread_shadow = |radius| {
-        list_of(vec![PaintCmd::DropShadow {
-            source: EffectSource::Path {
-                path: PathId(0),
-                fill_rule: PathFillRule::NonZero,
-                transform: identity,
-            },
-            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-            offset: [0.0; 2],
-            radius,
-            spread: 1.0,
-            show_behind_node: true,
-            blend_mode: BlendMode::Normal,
-            is_layered: false,
-        }])
-    };
-    let layer_blur = |radius| {
-        list_of(vec![PaintCmd::PushIsolatedLayer {
-            opacity: 1.0,
-            blend_mode: BlendMode::Normal,
-            layer_blur_radius: Some(radius),
-            bg_blurs: Vec::new(),
-            bounds_hint: None,
-        }])
-    };
-    assert_eq!(next(&layer_blur(100.0), 1.0), Single, "from the lattice");
-    // At scale 1 the radius is the sigma of the 2x frame.
-    let (large, small) = (spread_shadow(24.5), spread_shadow(24.0));
-    assert_eq!(next(&large, 1.0), DoublePyramid);
-    let last = DoublePyramid.after_limit(TEXELS, &large, &canvas(1.0));
-    assert_eq!(last, Single);
-    assert_eq!(next(&small, 1.0), Single);
-    assert_eq!(next(&small, 1.5), DoublePyramid);
-    for limit in ["MAX_GPU_VRAM_BYTES", "MAX_GPU_DRAW_CALLS"] {
-        assert_eq!(DoubleExact.after_limit(limit, &large, &canvas(1.0)), Single);
-    }
-    let glass = list_of(vec![PaintCmd::BackgroundBlur {
-        spec: BgBlurSpec {
-            path: PathId(0),
-            fill_rule: PathFillRule::NonZero,
-            transform: identity,
-            radius: 100.0,
-            is_rect: true,
-            is_in_round_clip: false,
-            cut: None,
-            ink: None,
-        },
-        opacity: 1.0,
-    }]);
-    assert_eq!(next(&glass, 1.0), Single);
-    // Neither a closed form nor the lattice runs a blur that a pyramid could replace.
-    let shadow = |source, spread, blend_mode| {
-        list_of(vec![PaintCmd::DropShadow {
-            source,
-            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-            offset: [0.0; 2],
-            radius: 108.0,
-            spread,
-            show_behind_node: true,
-            blend_mode,
-            is_layered: false,
-        }])
-    };
-    let (path, fill_rule) = (PathId(0), PathFillRule::NonZero);
-    let outline = EffectSource::Path {
-        path,
-        fill_rule,
-        transform: identity,
-    };
-    let rect = EffectSource::RoundRect {
-        path,
-        rect: [0.0, 0.0, 4.0, 4.0],
-        radius: 1.0,
-        fill_rule,
-        transform: identity,
-        is_circle: false,
-    };
-    for (source, spread, blend_mode, expected) in [
-        (outline, 0.0, BlendMode::Normal, Single),
-        (outline, 1.0, BlendMode::Normal, DoublePyramid),
-        (rect, 1.0, BlendMode::Normal, Single),
-        (rect, 0.0, BlendMode::Multiply, Single),
-        (rect, 1.0, BlendMode::Multiply, Single),
-    ] {
-        let scene = shadow(source, spread, blend_mode);
-        assert_eq!(next(&scene, 1.0), expected, "{source:?}, {spread}");
-    }
-
-    let factors = [DoubleExact, DoublePyramid, Single].map(ReplayAttempt::factor);
-    assert_eq!(factors, [2, 2, 1]);
+fn every_step_down_names_the_limit() {
+    let factors = [ReplayAttempt::Double, ReplayAttempt::Single].map(ReplayAttempt::factor);
+    assert_eq!(factors, [2, 1]);
     for (step, code) in [
         (Step::Slices(3), "GpuSliceRetry"),
-        (Step::Pyramids, "GpuSupersamplePyramidRetry"),
         (Step::Single, "GpuSupersampleFallback"),
     ] {
-        let found = step_diagnostic(step, &limit_reason(TEXELS, 3, 2));
+        let found = step_diagnostic(step, &limit_reason("MAX_GPU_TEXEL_OPS", 3, 2));
         assert_eq!(found.code, code);
         assert!(found.message.contains("MAX_GPU_TEXEL_OPS (3 > 2)"));
     }
@@ -606,23 +511,29 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
         return;
     };
     rig.budget = RequestMemoryBudget::new(64 * MIB);
-    // The last blur is approximated, and the clips exceed the texel cap, only at the double size.
+    // The clips exceed the texel cap only at the double size, whose abandoned frame has told of the skewed shadows by then.
     let dl = list(|b| {
         let square = Rect::from_xywh(10.0, 10.0, 980.0, 680.0).unwrap();
         let square = PathBuilder::from_rect(square);
         let path = b.push_tiny_skia_path(&square).unwrap();
+        let skewed = Transform2D {
+            m01: 0.001,
+            ..Transform2D::identity()
+        };
         for _ in 0..BLURS {
             let shadow = PaintCmd::DropShadow {
-                source: EffectSource::Path {
+                source: EffectSource::RoundRect {
                     path,
+                    rect: [10.0, 10.0, 990.0, 690.0],
+                    radius: 0.0,
+                    is_circle: false,
                     fill_rule: PathFillRule::NonZero,
-                    transform: Transform2D::identity(),
+                    transform: skewed,
                 },
                 color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
                 offset: [0.0; 2],
-                radius: 30.0,
-                // Keeps it from the lattice.
-                spread: 1.0,
+                radius: 3.0,
+                spread: 0.0,
                 show_behind_node: true,
                 blend_mode: BlendMode::Normal,
                 is_layered: false,
@@ -661,14 +572,15 @@ fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
     };
     assert_eq!(limit, "MAX_GPU_TEXEL_OPS");
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].code, "GpuBlurApproximation");
+    assert_eq!(found[0].code, "TentShadowFallback");
 
     found.clear();
     let single = target([1.0, 0.0, 0.0], 2.0, [1000, 700]);
     let pixels = render(&mut rig, &dl, single, &mut found);
     assert!(pixels.iter().any(|&byte| byte > 0));
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].code, "GpuSupersampleFallback");
+    // The frame at 1x says once more what the abandoned one had said.
+    let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["GpuSupersampleFallback", "TentShadowFallback"]);
     assert!(found[0].message.contains("MAX_GPU_TEXEL_OPS"), "{found:?}");
     assert_eq!(rig.budget.current_bytes(), 0);
 }

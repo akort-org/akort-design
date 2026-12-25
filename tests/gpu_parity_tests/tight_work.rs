@@ -179,7 +179,11 @@ fn shadows_blurred_beside_their_shape_show_the_bytes_of_shadows_blurred_everywhe
                     color: ColorRgba::new(0.2, 0.1, 0.6, 0.9),
                     offset: [quarter(random(48)), quarter(random(48))],
                     radius: blur,
-                    spread: random(9) as f32 - 4.0,
+                    spread: if blur > 0.0 {
+                        0.0
+                    } else {
+                        random(9) as f32 - 4.0
+                    },
                     show_behind_node: false,
                     blend_mode: BlendMode::Normal,
                     is_layered: false,
@@ -356,8 +360,7 @@ fn board(size: [f32; 2], cards: usize, sections: usize) -> DisplayList {
         color: ColorRgba::new(0.0, 0.0, 0.0, 0.4),
         offset: [0.0, 6.0],
         radius,
-        // Keeps the Gaussian, which without a spread gives way to the lattice.
-        spread: 1.0,
+        spread: 0.0,
         show_behind_node: false,
         blend_mode: BlendMode::Normal,
         is_layered: false,
@@ -403,28 +406,15 @@ fn a_board_of_many_small_effects_stays_at_2x() {
         return;
     }
     let size = [1720, 1240];
-    // The reserve of large blurs lets three of four cards keep exact shadows and leaves room for 28 sections, but not for 48.
-    let approximated = &["GpuBlurApproximation"][..];
-    // Every slice says it of its own part of a blur.
-    let retried = &[
-        "GpuSliceRetry",
-        "GpuBlurApproximation",
-        "GpuBlurApproximation",
-    ][..];
     // Half as many sections again must fit too, so the cap is not merely grazed.
-    for (cards, sections, expected) in [
-        (1, 8, &[][..]),
-        (1, 12, &[]),
-        (4, 28, approximated),
-        (4, 48, retried),
-    ] {
+    for (cards, sections) in [(1, 8), (1, 12), (4, 28), (4, 48)] {
         let dl = board(size.map(|side| side as f32), cards, sections);
         let (image, found) = render_list(&dl, size, 1.0).unwrap();
         assert!(image.pixels.iter().any(|byte| *byte > 0));
         let codes = found.iter().map(|d| d.code.as_str());
         let codes: Vec<_> = codes.filter(|code| *code != "GpuSoftwareAdapter").collect();
-        assert_eq!(
-            codes, expected,
+        assert!(
+            codes.is_empty(),
             "{cards} cards, {sections} sections: {found:?}"
         );
     }

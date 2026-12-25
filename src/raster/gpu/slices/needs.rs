@@ -1,7 +1,7 @@
 //! One backward walk per window: which texels of every frame reach the output there, and what drawing them takes.
 
 use super::super::replay_state::FrameArea;
-use super::canvas::{Blur, grown, hull, overlap, texels};
+use super::canvas::{grown, hull, overlap, texels};
 use super::frames::{Below, Frames, Layer, Spill, Step, frame_bytes, mask_bytes, pixel_bytes};
 use crate::error::DesignResult;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -66,8 +66,6 @@ pub(in crate::raster::gpu) struct Needs {
     held: Held,
     /// Longest side of a layer or of what an effect computes.
     pub(super) longest: u32,
-    /// Texel reads of every large blur, by its command.
-    pub(super) large_blurs: Vec<(usize, u64)>,
     /// Sorted by command.
     needs: Vec<(usize, Need)>,
     _reservation: MemoryReservation,
@@ -81,13 +79,6 @@ fn joined(a: FrameArea, b: FrameArea) -> FrameArea {
     }
 }
 
-/// Texel reads of a blur that shows `seen` and computes `read`: along the rows of both, then along its columns.
-fn blur_reads(seen: FrameArea, read: FrameArea, taps: u64) -> u64 {
-    let ([width, height], [_, rows]) = (seen.size(), read.size());
-    let pixels = u64::from(width) * (u64::from(rows) + u64::from(height));
-    pixels.saturating_mul(taps)
-}
-
 impl Needs {
     /// For drawing `core` of the canvas.
     pub(in crate::raster::gpu) fn of(
@@ -96,13 +87,11 @@ impl Needs {
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
         let count = frames.steps.len();
-        let entry = size_of::<(usize, Need)>() + size_of::<(usize, u64)>();
-        let reservation = budget.try_reserve(count * entry)?;
+        let reservation = budget.try_reserve(count * size_of::<(usize, Need)>())?;
         let mut found = Self {
             root: core,
             held: Held::default(),
             longest: 0,
-            large_blurs: Vec::with_capacity(count),
             needs: Vec::with_capacity(count),
             _reservation: reservation,
         };
@@ -117,9 +106,6 @@ impl Needs {
             (found.root, found.held) = (root.need, root.held);
         }
         found.needs.reverse();
-        // Layers are blurred where they close, but what that takes is known only where they open.
-        found.large_blurs.reverse();
-        found.large_blurs.sort_by_key(|(command, _)| *command);
         Ok(found)
     }
 
@@ -134,7 +120,7 @@ impl Needs {
         match step {
             Step::Shadow(spill) => {
                 let seen = overlap(top.need, spill.region);
-                let read = self.compute(command, spill.blur, seen, spill.region);
+                let read = self.compute(spill.reach, seen, spill.region);
                 top.held.add(texels(read).saturating_mul(mask_bytes()));
             }
             Step::Mask(area) => {
@@ -143,7 +129,7 @@ impl Needs {
             }
             Step::BackgroundBlur(spill) => {
                 let need = top.need;
-                self.read_canvas(open, command, spill, frames.backdrop);
+                self.read_canvas(open, spill, frames.backdrop);
                 self.note(command, Need::BackgroundBlur(need));
             }
             Step::MaskContent => {
@@ -157,7 +143,7 @@ impl Needs {
                 } = frames.layers[layer];
                 let seen = overlap(need, visible);
                 open.push(Open {
-                    need: read_for(seen, region, None),
+                    need: overlap(seen, region),
                     held: Held::default(),
                 });
                 self.note(command, Need::Below(need));
@@ -192,12 +178,12 @@ impl Needs {
     }
 
     /// Adds what `spill` reads to all open frames, because it sees through each of them.
-    fn read_canvas(&mut self, open: &mut [Open], command: usize, spill: Spill, per_texel: u64) {
+    fn read_canvas(&mut self, open: &mut [Open], spill: Spill, per_texel: u64) {
         let Some(top) = open.last_mut() else {
             return;
         };
         let seen = overlap(top.need, spill.visible);
-        let read = self.compute(command, spill.blur, seen, spill.region);
+        let read = self.compute(spill.reach, seen, spill.region);
         let mut bytes = texels(read).saturating_mul(per_texel);
         if spill.copy > 0 {
             let copied = texels(overlap(joined(top.need, read), spill.region));
@@ -211,24 +197,10 @@ impl Needs {
     }
 
     /// What has to be computed of `region` to show `seen`.
-    fn compute(
-        &mut self,
-        command: usize,
-        blur: Blur,
-        seen: FrameArea,
-        region: FrameArea,
-    ) -> FrameArea {
-        let read = read_for(seen, region, Some(blur));
+    fn compute(&mut self, reach: u32, seen: FrameArea, region: FrameArea) -> FrameArea {
+        let read = read_for(seen, region, reach);
         self.longest = self.longest.max(longest_side(read));
-        self.charge(command, blur, seen, read);
         read
-    }
-
-    fn charge(&mut self, command: usize, blur: Blur, seen: FrameArea, read: FrameArea) {
-        if let Some(taps) = blur.large_taps {
-            self.large_blurs
-                .push((command, blur_reads(seen, read, taps)));
-        }
     }
 
     /// Several steps of one command are told as the first of them, before which the frame needs most.
@@ -255,10 +227,10 @@ fn longest_side(area: FrameArea) -> u32 {
     width.max(height)
 }
 
-/// Texels of `region` from which a blur computes `seen`.
-fn read_for(seen: FrameArea, region: FrameArea, blur: Option<Blur>) -> FrameArea {
+/// Texels of `region` from which an effect that reads so many around each computes `seen`.
+fn read_for(seen: FrameArea, region: FrameArea, reach: u32) -> FrameArea {
     if seen.is_empty() {
         return seen;
     }
-    overlap(grown(seen, blur.map_or(0, |blur| blur.reach)), region)
+    overlap(grown(seen, reach), region)
 }

@@ -41,11 +41,7 @@ const ALLOWED: [(&str, &str); 6] = [
 type Debts = &'static [(&'static str, &'static str)];
 
 /// Entry points that may keep such operations for now; a clean function must leave the list.
-const TO_CLEAN: [(&str, &str, &[Debts]); 1] = [(
-    "blur.wgsl",
-    "fs_upsample_linear",
-    &[&[("fs_upsample_linear", "8b")]],
-)];
+const TO_CLEAN: [(&str, &str, &[Debts]); 0] = [];
 
 /// Operation names per offending function of an entry point.
 type Offences = BTreeMap<String, BTreeSet<String>>;

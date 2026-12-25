@@ -304,16 +304,16 @@ mod pass {
     #[test]
     fn shadows_reach_by_offset_spread_and_blur_in_target_pixels() {
         let shadow = || vec![drop_shadow(path_source(1), [20.0, -10.0], 4.0, 3.0)];
-        // 6 px of blur, 3 of spread and 3 of padding around the source and its shadow.
+        // 12.375 px of blur, 3 of spread and 3 of padding around the source and its shadow.
         let bounds = around(shadow(), IDENTITY, 1.0);
-        assert_near(bounds, [88.0, 28.0, 142.0, 72.0]);
+        assert_near(bounds, [81.625, 21.625, 148.375, 78.375]);
         let double = ts([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
         let bounds = around(shadow(), double, 2.0);
-        assert_near(bounds, [89.5, 29.5, 140.5, 70.5]);
+        assert_near(bounds, [87.125, 27.125, 142.875, 72.875]);
         // The offset does not turn with the viewport, so it does turn in the scene.
         let quarter_turn = ts([0.0, -1.0, 0.0, 1.0, 0.0, 0.0]);
         let bounds = around(shadow(), quarter_turn, 1.0);
-        assert_near(bounds, [78.0, 18.0, 122.0, 72.0]);
+        assert_near(bounds, [71.625, 11.625, 128.375, 78.375]);
     }
 
     #[test]
@@ -646,7 +646,7 @@ fn effect_scenes(hint: Hint) -> Vec<(&'static str, Option<f32>, Vec<PaintCmd>)> 
     let small = || fill_with(1, IDENTITY, INK, 1.0);
     let turned = || fill_with(2, TURN, INK, 1.0);
     let boolean = EffectSource::Boolean(BooleanId(0));
-    let shadow = || drop_shadow(path_source(0), [5.0, 4.0], 4.0, 2.0);
+    let shadow = || drop_shadow(path_source(0), [5.0, 4.0], 4.0, 0.0);
     let corners = stroke_spec(
         3.0,
         StrokeAlign::Outside,
@@ -693,7 +693,7 @@ fn effect_scenes(hint: Hint) -> Vec<(&'static str, Option<f32>, Vec<PaintCmd>)> 
         color: INK,
         offset: [2.0, 1.0],
         radius: 3.0,
-        spread: 1.0,
+        spread: 0.0,
         blend_mode: BlendMode::Multiply,
     };
     let blurred_child = isolated(0.8, BlendMode::Normal, Some(5.0), hint);
@@ -704,7 +704,7 @@ fn effect_scenes(hint: Hint) -> Vec<(&'static str, Option<f32>, Vec<PaintCmd>)> 
             "Boolean shadows",
             None,
             vec![
-                drop_shadow(boolean, [-6.0, -5.0], 3.0, -1.0),
+                drop_shadow(boolean, [-6.0, -5.0], 3.0, 0.0),
                 node(),
                 inner_shadow,
             ],

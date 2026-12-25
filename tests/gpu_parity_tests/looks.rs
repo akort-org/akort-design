@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use akort_design::ir::{
     BlendMode, BlurKernel, BlurLook, BooleanOp, ColorRgba, CornerRadii, EffectKind, GradientStop,
-    NodeId, NodeKind, NodeRecord, PageMeta, PaintKind, TextData, TextStyle, Transform2D,
+    NodeId, NodeKind, NodeRecord, PageMeta, PaintKind, Stroke, StrokeAlign, TextData, TextStyle,
+    Transform2D,
 };
 use akort_design::raster::{RasterOutput, RenderBackend};
 
@@ -141,6 +142,20 @@ fn uncommon_scenes() -> Vec<(String, Scene)> {
             found.push((format!("turned rect, {name}"), edited(given.clone(), &turn)));
             let uneven = |node: &mut NodeRecord| node.corner_radii.top_left = 0.0;
             found.push((format!("uneven rect, {name}"), edited(given, &uneven)));
+        }
+        // Without a fill the strokes cast it, and an inner one falls into them.
+        for align in [StrokeAlign::Inside, StrokeAlign::Center] {
+            let ring = |node: &mut NodeRecord| {
+                node.fills.clear();
+                node.strokes = vec![Stroke {
+                    weight: 9.0,
+                    align,
+                    paint: solid([0.8, 0.3, 0.2, 1.0]),
+                    ..Stroke::default()
+                }];
+            };
+            let name = format!("{align:?} strokes, inner {is_inner}");
+            found.push((name, edited(shadow(is_inner, 6.0, 3.0), &ring)));
         }
         for radius in [0.4, 1.0, 200.0] {
             let given = shadow(is_inner, radius, 0.0);

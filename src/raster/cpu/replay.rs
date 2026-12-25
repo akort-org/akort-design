@@ -708,7 +708,7 @@ impl CpuTinySkiaBackend<'_> {
         self.apply_shadow(surfaces, sources, spec, kind)
     }
 
-    /// False for a shadow that keeps the Gaussian.
+    /// False for a shadow with hard edges.
     fn replay_raster_shadow(
         &mut self,
         dl: &DisplayList,

@@ -10,7 +10,7 @@ use crate::raster::display_list::{
     DisplayList, EffectSource, PathData, PathFillRule, RoundedOutline,
 };
 use crate::raster::effects::{
-    clamp_effect_sigma, cut_gaussian_diagnostic, scaled_effect_i64, tint_alpha_mask_into_pixmap,
+    LEAST_SIGMA, clamp_effect_sigma, scaled_effect_i64, tint_alpha_mask_into_pixmap,
 };
 use crate::raster::exact::{fade_seeded, over, store};
 use crate::raster::masks::intersect_mask_in_place;
@@ -234,9 +234,8 @@ impl CpuTinySkiaBackend<'_> {
         rows: Option<(u32, u32)>,
     ) -> DesignResult<()> {
         cast.check_surface(target)?;
-        let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
         let spread_i64 = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target));
-        let pad = blur_pad_px(sigma) + spread_i64.saturating_abs() + 2;
+        let pad = spread_i64.saturating_abs() + 2;
         let offset = cast.pixel_offset(spec.offset, self.eff_scale);
         let Some(region) = cast.region(offset, pad, target.width(), target.height()) else {
             return Ok(());
@@ -244,7 +243,7 @@ impl CpuTinySkiaBackend<'_> {
 
         let (mut shadow_mask, _sm_res) = self.alloc_region_mask(region)?;
         cast.rasterize_into(&mut shadow_mask, region, Some(offset), self.passes)?;
-        self.spread_and_blur(&mut shadow_mask, spread_i64 as i32, sigma)?;
+        self.spread(&mut shadow_mask, spread_i64 as i32)?;
 
         if !show_behind_node {
             match own {
@@ -273,16 +272,14 @@ impl CpuTinySkiaBackend<'_> {
         rows: Option<(u32, u32)>,
     ) -> DesignResult<()> {
         cast.check_surface(target)?;
-        let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
         let spread_px = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target)) as i32;
         let offset = cast.pixel_offset(spec.offset, self.eff_scale);
         let Some(region) = own.region((0.0, 0.0), 0, target.width(), target.height()) else {
             return Ok(());
         };
-        let reach = i64::from(sigma > 0.05) * (blur_pad_px(sigma) + 1);
         let mut work = cast.bounds().map_or(region, |b| {
             let hole = PixelRegion::uncut(b, offset);
-            inner_shadow_region(region, hole, reach, i64::from(spread_px))
+            inner_shadow_region(region, hole, i64::from(spread_px))
         });
         let (ww, wh) = (work.width(), work.height());
         if ww > MAX_RENDER_EDGE {
@@ -308,7 +305,7 @@ impl CpuTinySkiaBackend<'_> {
         let (mut inv_mask, inv_res) = self.alloc_region_mask(work)?;
         cast.rasterize_into(&mut inv_mask, work, Some(offset), self.passes)?;
         inv_mask.invert();
-        self.spread_and_blur(&mut inv_mask, spread_px, sigma)?;
+        self.spread(&mut inv_mask, spread_px)?;
         let (mut strength, _st_res) = self.alloc_region_mask(region)?;
         copy_shifted_coverage(&inv_mask, &mut strength, region, (work.min_x, work.min_y));
         drop((inv_mask, inv_res));
@@ -325,26 +322,15 @@ impl CpuTinySkiaBackend<'_> {
         self.alloc_mask_evicting(r.width(), r.height())
     }
 
-    pub(super) fn report_cut_gaussian(&mut self, sigma: f32) {
-        if let Some(diagnostic) = cut_gaussian_diagnostic(self.look, sigma) {
-            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+    /// Grows or shrinks what a mask covers.
+    fn spread(&mut self, mask: &mut Mask, px: i32) -> DesignResult<()> {
+        if px == 0 {
+            return Ok(());
         }
-    }
-
-    fn spread_and_blur(&mut self, mask: &mut Mask, spread_px: i32, sigma: f32) -> DesignResult<()> {
-        let (rw, rh) = (mask.width(), mask.height());
-        if spread_px != 0 {
-            self.run_with_eviction_retry(|budget| {
-                paint::dilate_or_erode_alpha(mask.data_mut(), rw, rh, spread_px, budget)
-            })?;
-        }
-        if sigma > 0.05 {
-            self.report_cut_gaussian(sigma);
-            self.run_with_eviction_retry(|budget| {
-                paint::gaussian_blur_alpha(mask.data_mut(), rw, rh, sigma, budget)
-            })?;
-        }
-        Ok(())
+        let (width, height) = (mask.width(), mask.height());
+        self.run_with_eviction_retry(|budget| {
+            paint::dilate_or_erode_alpha(mask.data_mut(), width, height, px, budget)
+        })
     }
 
     fn tint_and_composite(
@@ -427,7 +413,7 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     fn blurs_backdrop(&self, blur: &ResolvedBgBlur) -> bool {
-        clamp_effect_sigma(blur.radius, self.eff_scale) > 0.05
+        clamp_effect_sigma(blur.radius, self.eff_scale) > LEAST_SIGMA
     }
 
     /// Coverage of what the blur shows in, over `region` of the surface that `view` is of; `None` without any.
@@ -578,13 +564,9 @@ fn max_spread(target: &Pixmap) -> i64 {
     i64::from(target.width().max(target.height()).max(1))
 }
 
-fn blur_pad_px(sigma: f32) -> i64 {
-    (f64::from(sigma) * 3.0).ceil().clamp(0.0, 256.0) as i64
-}
-
 /// Whether a shadow is the shape itself, moved.
 pub(super) fn is_unblurred(spec: ShadowSpec, eff_scale: f32) -> bool {
-    clamp_effect_sigma(spec.radius, eff_scale) <= 0.05
+    clamp_effect_sigma(spec.radius, eff_scale) <= LEAST_SIGMA
         && scaled_effect_i64(spec.spread, eff_scale, MAX_EFFECT_COORD_I64) == 0
 }
 
@@ -601,15 +583,12 @@ fn matching_clip<'m>(clip: Option<&'m Mask>, target: &Pixmap) -> Option<&'m Mask
     clip.filter(|m| (m.width(), m.height()) == (target.width(), target.height()))
 }
 
-/// Where hole, spread and blur are computed so that the node's box `o` comes out exact.
-/// Beyond the grown hole `h` the inverted mask is constant, which the blur's clamped edge repeats.
-fn inner_shadow_region(o: PixelRegion, h: PixelRegion, reach: i64, spread: i64) -> PixelRegion {
-    let (kernel, grow) = (spread.abs(), (-spread).max(0));
+/// Where hole and spread are computed so that the node's box `o` comes out exact; beyond the grown hole `h` the inverted mask is constant.
+fn inner_shadow_region(o: PixelRegion, h: PixelRegion, spread: i64) -> PixelRegion {
+    let spread = spread.abs();
     let axis = |o0: i64, o1: i64, h0: i64, h1: i64| {
-        let seen0 = (o0 - reach).max(o0.min(h0 - grow - 1));
-        let seen1 = (o1 + reach).min(o1.max(h1 + grow + 1));
-        let work0 = seen0.min((seen0 - kernel).max(h0 - 1));
-        (work0, seen1.max((seen1 + kernel).min(h1 + 1)))
+        let work0 = o0.min((o0 - spread).max(h0 - 1));
+        (work0, o1.max((o1 + spread).min(h1 + 1)))
     };
     let mut work = o;
     (work.min_x, work.max_x) = axis(o.min_x, o.max_x, h.min_x, h.max_x);

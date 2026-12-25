@@ -42,12 +42,6 @@ pub const PAINT_FLAG_ADJUSTED: u32 = 1 << 13;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 
-pub const BLUR_MODE_EXACT: u32 = 0;
-pub const BLUR_MODE_DOWNSAMPLE: u32 = 1;
-pub const BLUR_MODE_UPSAMPLE: u32 = 2;
-/// Exact blur over a signed `Rgba16Sint` delta source.
-pub const BLUR_MODE_DELTA_EXACT: u32 = 3;
-
 pub const MORPH_OP_DILATE: u32 = 0;
 pub const MORPH_OP_ERODE: u32 = 1;
 
@@ -385,35 +379,6 @@ pub fn blend_id(mode: BlendMode, rounding: FigmaRounding) -> u32 {
     blend_mode_id(mode) | reads
 }
 
-/// Separable blur pass parameters; kernel weights live in a separate storage buffer.
-///
-/// ```wgsl
-/// struct BlurUniform {
-///     params: vec4<u32>, // (dir_x, dir_y, radius, mode)
-///     size: vec4<f32>,   // (src_w, src_h, sigma, scale)
-/// }
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BlurUniform {
-    pub dir: [u32; 2],
-    pub radius: u32,
-    pub mode: u32,
-    pub src_size: [f32; 2],
-    pub sigma: f32,
-    pub scale: f32,
-}
-
-impl BlurUniform {
-    pub const SIZE: usize = 32;
-
-    pub fn write(&self, out: &mut ByteWriter) -> DesignResult<()> {
-        out.reserve(Self::SIZE)?;
-        out.write_vec4_u32([self.dir[0], self.dir[1], self.radius, self.mode])?;
-        let [src_w, src_h] = self.src_size;
-        out.write_vec4_f32([src_w, src_h, self.sigma, self.scale])
-    }
-}
-
 /// Separable morphology pass parameters.
 ///
 /// ```wgsl
@@ -589,23 +554,6 @@ mod tests {
     }
 
     #[test]
-    fn blur_uniform_layout() {
-        let uniform = BlurUniform {
-            dir: [1, 2],
-            radius: 9,
-            mode: BLUR_MODE_DELTA_EXACT,
-            src_size: [4.0, 5.0],
-            sigma: 6.0,
-            scale: 7.0,
-        };
-        let bytes = packed(|out| uniform.write(out));
-        assert_eq!(BlurUniform::SIZE, 32);
-        assert_eq!(bytes.len(), 32);
-        assert_eq!(vec4_u32(&bytes, 0), [1, 2, 9, 3]);
-        assert_eq!(vec4_f32(&bytes, 16), [4.0, 5.0, 6.0, 7.0]);
-    }
-
-    #[test]
     fn morph_uniform_layout() {
         let uniform = MorphUniform {
             dir: [2, 3],
@@ -674,15 +622,13 @@ mod tests {
     fn struct_write_is_atomic_when_only_a_prefix_fits() {
         let budget = RequestMemoryBudget::new(40);
         let mut out = ByteWriter::with_capacity(&budget, 16).unwrap();
-        let blur = BlurUniform {
+        let morph = MorphUniform {
             dir: [1, 0],
             radius: 1,
-            mode: BLUR_MODE_EXACT,
+            op: MORPH_OP_DILATE,
             src_size: [1.0; 2],
-            sigma: 1.0,
-            scale: 1.0,
         };
-        assert!(blur.write(&mut out).is_err());
+        assert!(morph.write(&mut out).is_err());
         assert!(out.is_empty());
         assert_eq!(budget.current_bytes(), out.reservation.bytes());
     }

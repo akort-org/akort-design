@@ -18,7 +18,8 @@ use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::CanvasScale;
 use crate::raster::exact::lattice::LatticeTables;
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
-use crate::raster::raster_shadow::{Caster, RasterShadow, raster_shadow};
+use crate::raster::push_diagnostic_dedup_into;
+use crate::raster::raster_shadow::{Caster, RasterShadow, left_out_spread, raster_shadow};
 use crate::raster::transform2d_to_skia;
 
 const UNIFORM_BYTES: usize = 112;
@@ -100,6 +101,9 @@ pub(super) fn draw_raster_shadow(
     let Some(found) = raster_shadow(dl, caster, scale, (session.rounding, session.look))? else {
         return Ok(false);
     };
+    if let Some(diagnostic) = left_out_spread(shadow.source, shadow.spread) {
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
     let region = frame_region(found.reach, session.current_frame()?.origin);
     let Some(seen) = session.visible_area(region.min, region.max)? else {
         return Ok(true);

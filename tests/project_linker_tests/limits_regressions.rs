@@ -508,6 +508,7 @@ fn parse_manifest_toml_validates_and_clamps_limits_table() {
         manifest_precondition: FilePrecondition::Absent,
         manifest_sha256: None,
         effective_limits: DesignLimits::default(),
+        raised_limits: None,
     };
     assert_eq!(snapshot.manifest_precondition, FilePrecondition::Absent);
     assert!(snapshot.manifest_sha256.is_none());

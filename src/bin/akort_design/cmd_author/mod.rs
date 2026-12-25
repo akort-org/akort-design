@@ -53,7 +53,19 @@ pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
 
 pub(super) fn open_file(cmd: &ParsedCmd) -> DesignResult<(DesignEngine, String)> {
     let (ws, rel) = resolve_workspace_and_file(cmd.root.as_deref(), cmd.pos(0))?;
-    Ok((DesignEngine::with_config(&ws, cmd.engine_config())?, rel))
+    let engine = DesignEngine::with_config(&ws, cmd.engine_config())?;
+    // These report it among their own diagnostics.
+    if !matches!(cmd.name, "build" | "render" | "import") {
+        warn_raised_limits(&engine)?;
+    }
+    Ok((engine, rel))
+}
+
+/// `--large-file` wins over lower limits of the project, for commands without diagnostics of their own.
+pub(super) fn warn_raised_limits(engine: &DesignEngine) -> DesignResult<()> {
+    let raised = engine.peek_manifest_snapshot()?.raised_limits;
+    emit_diagnostics_stderr(raised.as_slice());
+    Ok(())
 }
 
 fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
@@ -88,6 +100,7 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
         cmd.opt("--out"),
     );
     if cmd.theme.is_matrix() {
+        warn_raised_limits(&engine)?;
         let sweep = engine.sweep_matrix(&rel, &matrix_opts(&cmd.theme, ov, vp, None, true))?;
         if let Some(dir) = out {
             let effective = engine.peek_effective_limits()?;
@@ -208,6 +221,7 @@ fn run_extract(cmd: &ParsedCmd) -> DesignResult<u8> {
         .ok_or_else(|| invalid_param("`extract` requires --to <path>"))?;
     let engine =
         DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?;
+    warn_raised_limits(&engine)?;
     let pascal = match cmd.opt("--name") {
         Some(n) => n.to_owned(),
         None => derive_pascal(to)?,

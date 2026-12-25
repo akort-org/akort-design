@@ -17,7 +17,7 @@ use crate::ir::{
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
-    compile_fig_with_budget_and_limits, missing_envelope,
+    compile_fig_with_budget_and_limits, lost_thumbnails, missing_envelope,
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -239,7 +239,7 @@ impl DesignEngine {
                 )?;
                 return Ok(DirectRenderInputs {
                     doc: DirectRenderDoc::Fig(Box::new(doc)),
-                    diagnostics: Vec::new(),
+                    diagnostics: peeked.raised_limits.into_iter().collect(),
                     assets,
                     overlay: eff_overlay,
                     artifact,
@@ -267,7 +267,14 @@ impl DesignEngine {
                 &peeked.effective_limits,
                 &effective_budget,
             )?;
-            let (doc, diagnostics) = DirectRenderDoc::linked(linked.document);
+            let lost = lost_thumbnails(
+                &linked.document,
+                asset_store.as_asset_store(),
+                &effective_budget,
+                &peeked.effective_limits,
+            )?;
+            let (doc, mut diagnostics) = DirectRenderDoc::linked(linked.document);
+            diagnostics.extend(lost.into_iter().chain(peeked.raised_limits));
             Ok(DirectRenderInputs {
                 doc,
                 diagnostics,
@@ -560,7 +567,10 @@ impl DesignEngine {
             persist_cache: true,
         };
         let target = self.fig_compile_target(&linked, &opts, &budget, &peeked.effective_limits)?;
-        self.compile_document_to_fig_artifact(into_document(linked), &opts, &target)
+        let mut compiled =
+            self.compile_document_to_fig_artifact(into_document(linked), &opts, &target)?;
+        compiled.diagnostics.extend(peeked.raised_limits.clone());
+        Ok(compiled)
     }
 
     pub(super) fn compile_fig_bytes_with_peeked(
@@ -582,7 +592,10 @@ impl DesignEngine {
             persist_cache,
         };
         let target = self.fig_compile_target(&linked, &opts, &budget, &peeked.effective_limits)?;
-        self.compile_document_to_fig_bytes(into_document(linked), &opts, &target)
+        let mut compiled =
+            self.compile_document_to_fig_bytes(into_document(linked), &opts, &target)?;
+        compiled.diagnostics.extend(peeked.raised_limits.clone());
+        Ok(compiled)
     }
 
     /// Always writes the design cache; the output size is not limited by `max_fig_input_bytes`.
@@ -856,6 +869,12 @@ impl DesignEngine {
         }));
         diagnostics.extend(missing_envelope(&doc));
         diagnostics.extend(absent_records(&doc));
+        diagnostics.extend(lost_thumbnails(
+            &doc,
+            assets.as_asset_store(),
+            budget,
+            limits,
+        )?);
         let texts = doc.nodes.values();
         diagnostics.extend(texts.filter_map(|node| stored_paint_conflict(&doc, node)));
         diagnostics.extend(assumed_ratios(&doc));

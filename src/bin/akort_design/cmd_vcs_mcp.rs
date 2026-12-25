@@ -64,6 +64,10 @@ pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
         "mcp" => {
             let engine =
                 DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?;
+            // An interrupted commit blocks the read; the server must still start, and every call reports the state.
+            if let Err(err) = crate::cmd_author::warn_raised_limits(&engine) {
+                eprintln!("warning[ManifestLimitsUnknown]: {err}");
+            }
             run_stdio_server(&engine).map_err(DesignError::Io)?;
             Ok(0)
         }

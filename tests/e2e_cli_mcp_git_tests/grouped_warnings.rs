@@ -125,3 +125,45 @@ fn build_reports_the_glyphs_it_bakes_with_another_face() {
     let full: Value = serde_json::from_str(&full.stdout).expect("build JSON");
     assert_eq!(full["diagnostics"].as_array().map(Vec::len), Some(2));
 }
+
+/// `--large-file` wins over a lower limit of the project, in every command and never without a word.
+#[test]
+fn a_raised_limit_of_the_project_is_named_in_text_and_json() {
+    const RAISED: &str = "ManifestLimitsRaised";
+    const FILE: &str = "screens/dots.akdesign";
+    let dir = workspace();
+    std::fs::create_dir(dir.path().join("screens")).expect("directory");
+    std::fs::rename(dir.path().join("dots.akdesign"), dir.path().join(FILE)).expect("move");
+    let targets = MANIFEST.replace("dots.akdesign", FILE);
+    write_file(dir.path(), "parity.toml", targets.as_bytes());
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let png = dir.path().join("dots.png");
+    let png = png.to_str().expect("UTF-8 path");
+    let build = ["build", FILE];
+    let render = ["render", FILE, "--backend", "cpu", "-o", png];
+    let parity = ["parity", "parity.toml", "--backend", "cpu"];
+    let commands = [&build[..], &render, &parity, &["lint", FILE]];
+    for (limits, count) in [("", 0), ("[limits]\nmax_nodes = 70\n", 1)] {
+        let manifest = format!("name = \"limits\"\nentrypoints = [\"{FILE}\"]\n{limits}");
+        write_file(dir.path(), "akdesign.toml", manifest.as_bytes());
+        for command in commands {
+            let stderr =
+                |flags: &[&str]| run_akort_ok(&[&["--root", root], flags, command].concat()).stderr;
+            assert_eq!(stderr(&[]).matches(RAISED).count(), 0, "{command:?}");
+            let found = stderr(&["--large-file"]);
+            assert_eq!(found.matches(RAISED).count(), count, "{command:?}: {found}");
+            let named = found.contains("max_nodes: 70 -> 100000");
+            assert_eq!(named, count == 1, "{found}");
+        }
+        for command in [&build[..], &render, &parity] {
+            let full =
+                run_akort_ok(&[&["--root", root, "--large-file", "--json"], command].concat());
+            assert_eq!(
+                full.stdout.matches(RAISED).count(),
+                count,
+                "{}",
+                full.stdout
+            );
+        }
+    }
+}

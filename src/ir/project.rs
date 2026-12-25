@@ -140,6 +140,51 @@ impl ProjectLimitsConfig {
         }
         Ok(limits.clamped_to_hard_ceilings())
     }
+
+    /// The limits stated here that `caller` has raised above both this and the default, as `name: stated -> used`.
+    pub(crate) fn raised_by(&self, caller: &DesignLimits) -> Vec<String> {
+        let (caller, default) = (caller.clamped_to_hard_ceilings(), DesignLimits::default());
+        let mut raised = Vec::new();
+        macro_rules! compare {
+            ($($field:ident),+ $(,)?) => {$(
+                if let Some(stated) = self.$field
+                    && caller.$field > default.$field.max(stated)
+                {
+                    raised.push(format!("{}: {stated} -> {}", stringify!($field), caller.$field));
+                }
+            )+};
+        }
+        compare!(
+            max_fig_input_bytes,
+            max_zip_uncompressed_bytes,
+            max_zip_entries,
+            max_kiwi_decompressed_bytes,
+            max_zstd_window_bytes,
+            max_schema_defs,
+            max_node_changes,
+            max_source_bytes,
+            max_ast_depth,
+            max_nodes,
+            max_artboards,
+            max_project_files,
+            max_project_total_bytes,
+            max_image_edge,
+            max_image_decoded_bytes,
+            max_expanded_instances,
+            max_instance_depth,
+            max_render_edge,
+            max_render_pixels,
+            max_peak_request_bytes,
+            max_overlap_checks,
+            max_overlap_reports,
+            default_max_matrix,
+            max_mcp_request_bytes,
+            max_mcp_response_bytes,
+            max_inspector_json_bytes,
+            max_inspector_depth,
+        );
+        raised
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

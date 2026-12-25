@@ -8,7 +8,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::fs_section::{FileSection, STREAM_CHUNK_BYTES, design_from_io};
 use crate::ir::{
-    FilePrecondition, PreservedFigData, ProjectLimitsConfig, ProjectManifest,
+    CapabilityDiagnostic, FilePrecondition, PreservedFigData, ProjectLimitsConfig, ProjectManifest,
     SharedPreservedFigData, is_valid_spacing_grid,
 };
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget, ReservationHandle};
@@ -29,6 +29,8 @@ pub struct PeekedManifestSnapshot {
     /// Exact lowercase SHA-256 of `akdesign.toml` at peek time, or `None` when absent.
     pub manifest_sha256: Option<String>,
     pub effective_limits: DesignLimits,
+    /// Limits of the manifest that do not hold, because the caller has raised them.
+    pub raised_limits: Option<CapabilityDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

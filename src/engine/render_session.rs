@@ -8,7 +8,7 @@ use crate::ir::{
     ParityReport, ParityTarget, ParseMode, RenderSettings, ResolvedView, ThemeOverlay,
     extend_diagnostics_dedup,
 };
-use crate::kiwi::convert::{FigImportSource, import_fig_for_render};
+use crate::kiwi::convert::{FigImportSource, import_fig_for_render, lost_thumbnails};
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, MANIFEST_FILE, PeekedManifestSnapshot, ProjectGraph};
@@ -161,11 +161,12 @@ impl DesignEngine {
             validate_render_request(req)?;
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             let _gpu_prewarm = crate::raster::gpu::prewarm(req.backend);
-            let source = if is_fig_path(file) {
+            let mut source = if is_fig_path(file) {
                 self.load_fig_source(file, scope, overlay_for, &budget, &peeked)?
             } else {
                 self.load_authored_source(file, scope, req, direct, overlay_for, &budget, &peeked)?
             };
+            source.compile_diagnostics.extend(peeked.raised_limits);
             Ok((source, budget, peeked.effective_limits))
         })?;
         let retained_bytes = budget.current_bytes();
@@ -242,7 +243,9 @@ impl DesignEngine {
             let fs = self.fs_for_limits(limits)?;
             let LinkedProject { document: doc, .. } = linked;
             let assets = WorkspaceAssetStore::open_referenced_lazy(&fs, &doc, limits, budget)?;
-            let (doc, diagnostics) = DirectRenderDoc::linked(doc);
+            let lost = lost_thumbnails(&doc, assets.as_asset_store(), budget, limits)?;
+            let (doc, mut diagnostics) = DirectRenderDoc::linked(doc);
+            diagnostics.extend(lost);
             return Ok(LoadedSource {
                 doc,
                 assets: assets.into_inner(),

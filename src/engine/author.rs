@@ -87,6 +87,7 @@ impl DesignEngine {
             &effective_budget,
         )?;
         report.diagnostics = diagnostics;
+        report.diagnostics.extend(peeked.raised_limits.clone());
         Ok(report)
     }
 
@@ -127,6 +128,7 @@ impl DesignEngine {
             &effective_budget,
         )?;
         report.diagnostics = diagnostics;
+        report.diagnostics.extend(peeked.raised_limits.clone());
         Ok(report)
     }
 
@@ -181,6 +183,7 @@ impl DesignEngine {
             &effective_budget,
         )?;
         report.diagnostics = diagnostics;
+        report.diagnostics.extend(peeked.raised_limits.clone());
         Ok(report)
     }
 

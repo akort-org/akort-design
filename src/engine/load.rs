@@ -7,9 +7,9 @@ use crate::error::{DesignError, DesignResult, ParseDiagnostic};
 use crate::fs::{FileDigest, FileSection, WorkspaceFs as _};
 use crate::fs_section::design_from_io;
 use crate::ir::{
-    AkDesignDocument, AssetSourceHandle, AssetStore, AssetStream, ColorRgba, CompiledFigArtifact,
-    FilePrecondition, NodeId, OccurrenceId, Paint, PaintKind, ParseMode, RenderBackend,
-    ResolvedView, SplitProject, ThemeOverlay, VariableValue,
+    AkDesignDocument, AssetSourceHandle, AssetStore, AssetStream, CapabilityDiagnostic, ColorRgba,
+    CompiledFigArtifact, FilePrecondition, NodeId, OccurrenceId, Paint, PaintKind, ParseMode,
+    ProjectLimitsConfig, RenderBackend, ResolvedView, SplitProject, ThemeOverlay, VariableValue,
 };
 use crate::kiwi::convert::{
     FigImportSource, RenderOnlyDocument, import_fig_for_render,
@@ -95,6 +95,7 @@ impl DesignEngine {
                         self.config.allow_manifest_limits,
                         None,
                     ),
+                    raised_limits: None,
                 });
             }
             Err(DesignError::LimitExceeded { actual, max, .. }) => {
@@ -154,6 +155,20 @@ impl DesignEngine {
             manifest_precondition: FilePrecondition::from_digest(&digest),
             manifest_sha256: Some(digest.sha256),
             effective_limits,
+            raised_limits: self.raised_limits(loaded.manifest.limits.as_ref()),
+        })
+    }
+
+    fn raised_limits(&self, stated: Option<&ProjectLimitsConfig>) -> Option<CapabilityDiagnostic> {
+        let stated = stated.filter(|_| self.config.allow_manifest_limits)?;
+        let raised = stated.raised_by(&self.config.limits);
+        (!raised.is_empty()).then(|| CapabilityDiagnostic {
+            code: "ManifestLimitsRaised".to_owned(),
+            node_id: None,
+            message: format!(
+                "the limits of this run are above those that {MANIFEST_FILE} states, which do not hold: {}",
+                raised.join(", ")
+            ),
         })
     }
 

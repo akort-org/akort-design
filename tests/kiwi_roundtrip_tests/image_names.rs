@@ -227,3 +227,39 @@ fn the_reduced_image_of_a_paint_survives_a_project_as_text() {
         assert_eq!(assert_figma_accepts(&built), source, "split: {split}");
     }
 }
+
+/// The envelope of an older version does not say which image is the reduced one of which.
+#[test]
+fn a_project_imported_without_its_reduced_images_says_so() {
+    let build = |has_thumbnail: bool, is_old: bool| {
+        let (doc, mut assets) = document();
+        let reduced = png([2, 2]);
+        let hash = sha256_hex(&reduced);
+        // Without a paint that names it, the file holds an image that nothing uses.
+        assets.insert(hash.clone(), reduced, AssetSnapshot::default());
+        if has_thumbnail {
+            assets.register_thumbnail(sha256_hex(&png(SIZES[1])), hash);
+        }
+        let dir = TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("in.fig"), compile_fig(&doc, &assets, None).unwrap()).unwrap();
+        let engine = DesignEngine::new(dir.path()).unwrap();
+        engine.import("in.fig", "doc").unwrap();
+        if is_old {
+            let envelope = path("doc.akdesign.fig-envelope.json");
+            let text = std::fs::read_to_string(&envelope).unwrap();
+            let start = text.find("\"image_thumbnails\"").unwrap();
+            let end = start + text[start..].find("},").unwrap() + 2;
+            std::fs::write(&envelope, [&text[..start], &text[end..]].concat()).unwrap();
+        }
+        let found = engine.compile_to_fig_reported("doc.akdesign", None, None);
+        let found = found.unwrap().1.into_iter();
+        let mut found = found.filter(|found| found.code == "ReducedImagesNotImported");
+        found.next().map(|found| found.message)
+    };
+    let message = build(true, true).expect("a warning");
+    assert!(message.contains("without 1 reduced image(s)"), "{message}");
+    assert!(message.contains("import the .fig file again"), "{message}");
+    assert_eq!(build(true, false), None);
+    assert_eq!(build(false, true), None);
+}

@@ -16,7 +16,7 @@ use crate::split_io::populate_baseline_digests;
 use super::AKORT_SEMANTIC_ID_KEY;
 use super::absent_refs::AbsentRefs;
 use super::blob_table::{
-    BlobBytesLookup, CaptureMode, capture_preserved_fields, push_budgeted_vec, rows_of,
+    BlobBytesLookup, CaptureMode, capture_preserved_fields, push_budgeted_vec,
 };
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
@@ -28,6 +28,7 @@ use super::import_media::{
 use super::import_resources::{ImportResources, ResourceCtx, ResourceSink};
 use super::internal_components::{HiddenAliases, SceneCandidates, ScenePlan, SceneWire};
 use super::layout::extract_grid_track_guids;
+use super::lost_thumbnails::thumbnail_names;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::override_paths::OverridePathIndex;
 use super::paints::resolve_imported_image_hash;
@@ -108,29 +109,15 @@ pub(super) fn capture_thumbnails(
     budget: &RequestMemoryBudget,
     reservation: &mut MemoryReservation,
 ) -> DesignResult<()> {
-    let hash_of = |paint: &KiwiValue, field: &str| {
-        let hash = paint.field(field)?.field("hash")?.as_bytes()?;
-        (!hash.is_empty()).then(|| resolve_imported_image_hash(&hex::encode(hash), wire_to_sha256))
-    };
-    let rows = rows_of(nc.field("symbolData"), "symbolOverrides");
-    for owner in std::iter::once(nc).chain(rows) {
-        for paint in ["fillPaints", "strokePaints"]
-            .into_iter()
-            .flat_map(|list| rows_of(Some(owner), list))
-        {
-            let Some(thumbnail) = hash_of(paint, "imageThumbnail") else {
-                continue;
-            };
-            let Some(image) = hash_of(paint, "image") else {
-                continue;
-            };
-            if assets.thumbnail_of(&image).is_some() {
-                continue;
-            }
-            let bytes = THUMBNAIL_ENTRY_BYTES + image.len() + thumbnail.len();
-            reserve_additional(budget, reservation, bytes)?;
-            assets.register_thumbnail(image, thumbnail);
+    for (image, thumbnail) in thumbnail_names(nc) {
+        let [image, thumbnail] =
+            [image, thumbnail].map(|name| resolve_imported_image_hash(&name, wire_to_sha256));
+        if assets.thumbnail_of(&image).is_some() {
+            continue;
         }
+        let bytes = THUMBNAIL_ENTRY_BYTES + image.len() + thumbnail.len();
+        reserve_additional(budget, reservation, bytes)?;
+        assets.register_thumbnail(image, thumbnail);
     }
     Ok(())
 }

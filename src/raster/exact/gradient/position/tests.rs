@@ -198,3 +198,25 @@ fn the_correction_removes_an_estimate_error_of_one() {
         }
     }
 }
+
+#[test]
+fn a_turn_is_near_the_angle_and_right_on_the_axes() {
+    for (point, turn) in [
+        ([1.0, 0.0], 0.0),
+        ([0.0, 0.3], 0.25),
+        ([-2.0, 0.0], 0.5),
+        ([0.0, -1.0], 0.75),
+        ([0.0, 0.0], 0.0),
+    ] {
+        assert_eq!(turn_of(point), turn, "{point:?}");
+    }
+    for step in 0..100_000 {
+        let angle = f64::from(step) / 100_000.0 * std::f64::consts::TAU;
+        let length = 0.01 + f64::from(step % 97) / 70.0;
+        let [x, y] = [angle.cos(), angle.sin()].map(|part| (part * length) as f32);
+        let exact = f64::from(y).atan2(f64::from(x)) / std::f64::consts::TAU;
+        let error = (f64::from(turn_of([x, y])) - exact.rem_euclid(1.0)).abs();
+        // A turn a hair below the first axis is a whole one.
+        assert!(error.min(1.0 - error) < 1e-7, "{x} {y}: {error}");
+    }
+}

@@ -9,12 +9,12 @@
 //! they use integers and single f32 additions and multiplications. No product may be fused with a
 //! following addition unless it is exact, so a shader wraps the others in `unfused`.
 //!
-//! Nobody has measured the positions of angular and diamond gradients yet. Paint opacity below 1 is
+//! Paint opacity below 1 is
 //! measured for [`FigmaRounding::Plugin`] only.
 
 mod position;
 
-pub use position::{GradientShape, GradientSpace, POSITION_ONE};
+pub use position::{GradientShape, GradientSpace, POSITION_ONE, turn_of};
 
 use sha2::{Digest as _, Sha256};
 

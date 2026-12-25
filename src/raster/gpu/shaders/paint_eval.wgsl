@@ -41,7 +41,6 @@ const PLACE_STEPS: f32 = 2097152.0;
 const POSITION_ONE: u32 = 262144u;
 const TABLE_END: u32 = 1023u;
 const DITHER_FACTOR: u32 = 257u;
-const TAU: f32 = 6.2831855;
 const WINDING_RADIX: f32 = 1024.0;
 
 @group(0) @binding(0) var<uniform> u: PaintUniform;
@@ -125,18 +124,6 @@ fn root_in_half_steps(square: f32) -> u32 {
     return estimate + u32(u32(remainder) > 2u * estimate);
 }
 
-// Mirrors Rust `rem_euclid(TAU) / TAU`, which yields 1.0 when a tiny negative angle rounds to TAU.
-fn angular_param(d: vec2<f32>) -> f32 {
-    if (d.x == 0.0 && d.y == 0.0) {
-        return 0.0;
-    }
-    var angle = atan2(d.y, d.x);
-    if (angle < 0.0) {
-        angle = angle + TAU;
-    }
-    return angle / TAU;
-}
-
 // `GradientSpace::position` at a point of the target.
 fn gradient_position(point: vec2<f32>) -> u32 {
     let p = paint_point(point);
@@ -149,7 +136,7 @@ fn gradient_position(point: vec2<f32>) -> u32 {
             steps = root_in_half_steps(unfused1(unfused1(p.x * p.x) + unfused1(p.y * p.y)));
         }
         case PAINT_KIND_ANGULAR: {
-            steps = half_steps(angular_param(p));
+            steps = half_steps(turn_of(p));
         }
         default: {
             steps = half_steps(abs(p.x) + abs(p.y));

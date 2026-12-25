@@ -298,27 +298,46 @@ fn gradients_equal_the_reference_on_every_sample() {
     }
 }
 
-/// The angle comes from `atan2`, whose last bits belong to the card.
+/// The oracle's cells ang-d and ang-turn, in which a driver's `atan2` gave one pixel another level, and a ramp beside no jump.
 #[test]
-fn angular_gradients_are_within_one_step_of_the_reference() {
-    let Some(mut gpu) = Gpu::open("angular_gradients_are_within_one_step_of_the_reference") else {
+fn angular_gradients_equal_the_reference() {
+    let Some(mut gpu) = Gpu::open("angular_gradients_equal_the_reference") else {
         return;
     };
-    let ramp = Ramp {
+    let cell = Ramp {
         shape: GradientShape::Angular,
-        // The colour runs on around the circle, so that no sample sits next to a jump.
-        stops: &[(0.1, [255, 25, 0, 255]), (0.6, [0, 204, 255, 200])],
-        paint: SKEWED,
+        size: [100.0, 96.0],
+        paint: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         ..PLAIN
     };
-    let dl = list(|b| ramp.record(b));
-    for rounding in MODES {
-        let view = view(Canvas::Double, rounding);
-        let actual = gpu.premultiplied(&dl, view);
-        let pairs = actual.iter().zip(expected(&[ramp], view, GROUND));
-        let channels = pairs.flat_map(|(a, b)| a.iter().copied().zip(b).collect::<Vec<_>>());
-        let worst = channels.map(|(a, b)| a.abs_diff(b)).max().unwrap();
-        assert!(worst <= 1, "{rounding:?}: off by {worst}");
+    let ang_d = Ramp {
+        stops: &[(0.4, [255, 0, 0, 255]), (0.6, [0, 0, 255, 255])],
+        node: [1.0, 0.0, 16.0, 0.0, 1.0, 8.0],
+        ..cell
+    };
+    let ang_turn = Ramp {
+        stops: &[(0.2, [0, 0, 0, 255]), (0.7, [255, 255, 255, 255])],
+        node: [1.0, 0.0, 16.0, 0.0, 1.0, 136.0],
+        paint: [0.8, 0.6, -0.2, -0.9, 1.2, 0.35],
+        ..cell
+    };
+    let wide = Ramp {
+        stops: &[(0.1, [255, 25, 0, 255]), (0.6, [0, 204, 255, 200])],
+        size: PLAIN.size,
+        paint: SKEWED,
+        ..cell
+    };
+    for (what, ramp) in [("ang-d", ang_d), ("ang-turn", ang_turn), ("wide", wide)] {
+        let dl = list(|b| ramp.record(b));
+        for (canvas, rounding) in [
+            (Canvas::Single, MODES[0]),
+            (Canvas::Double, MODES[0]),
+            (Canvas::Double, MODES[1]),
+        ] {
+            let view = view(canvas, rounding);
+            let actual = gpu.premultiplied(&dl, view);
+            assert_exact(what, view, &actual, &expected(&[ramp], view, GROUND));
+        }
     }
 }
 

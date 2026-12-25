@@ -118,7 +118,7 @@ fn read_units(bytes: vec4<u32>, is_half: bool) -> vec4<f32> {
     return select(unit, bitcast<vec4<f32>>(half), is_half);
 }
 
-// Correctly rounded n / d for normal positive values with n <= d; zero n gives zero.
+// Correctly rounded n / d for normal positive values whose quotient is one too; zero n gives zero.
 fn div_exact(n: f32, d: f32) -> f32 {
     if n <= 0.0 {
         return 0.0;
@@ -169,6 +169,37 @@ fn sqrt_exact(value: f32) -> f32 {
     }
     let mantissa = (root >> 1u) + (root & 1u);
     return bitcast<f32>((((biased - odd + 127u) >> 1u) << 23u) + (mantissa - 0x800000u));
+}
+
+// `gradient::turn_of`: the turn of a point from the first axis, 0..1. A driver's `atan2` has bits of its own.
+fn turn_of(point: vec2<f32>) -> f32 {
+    let far = abs(point);
+    let large = max(far.x, far.y);
+    if large < 1e-30 {
+        return 0.0;
+    }
+    let ratio = unfused1(min(far.x, far.y) * div_exact(1.0, large));
+    let square = unfused1(ratio * ratio);
+    var series = -0.0017988848;
+    series = unfused1(unfused1(series * square) + 0.010939094);
+    series = unfused1(unfused1(series * square) - 0.031225577);
+    series = unfused1(unfused1(series * square) + 0.0580081);
+    series = unfused1(unfused1(series * square) - 0.084065914);
+    series = unfused1(unfused1(series * square) + 0.10953345);
+    series = unfused1(unfused1(series * square) - 0.14264485);
+    series = unfused1(unfused1(series * square) + 0.19998574);
+    series = unfused1(unfused1(series * square) - 0.33333302);
+    var angle = unfused1(ratio + unfused1(unfused1(ratio * square) * series));
+    if far.y > far.x {
+        angle = unfused1(1.5707964 - angle);
+    }
+    if point.x < 0.0 {
+        angle = unfused1(3.1415927 - angle);
+    }
+    if point.y < 0.0 {
+        angle = unfused1(6.2831855 - angle);
+    }
+    return unfused1(angle * 0.15915494);
 }
 
 // S9 of one canvas texel, the same for all its samples and channels.

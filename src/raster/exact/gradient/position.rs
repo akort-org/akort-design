@@ -3,9 +3,9 @@
 //! A radial position needs a square root, and cards round theirs differently. So the root is only
 //! estimated, with Newton's method, and then corrected by comparing its square with the squared
 //! distance in integers. The result is the exact root rounded down, whatever the estimate's last bits.
-//! Angular positions come from `atan2`, whose last bits still differ between cards.
+//! An angular position needs an arctangent, which every card computes in its own way. So it has steps of its own here.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_1_PI, FRAC_PI_2, PI, TAU};
 
 use kurbo::{Affine, Vec2};
 
@@ -64,12 +64,55 @@ impl GradientSpace {
         let half_steps = match self.shape {
             GradientShape::Linear => half_steps(x),
             GradientShape::Radial => root_in_half_steps(x * x + y * y),
-            // The driver multiplies by the inverse, too: of 7 pixels of the oracle that differed, 3 are right with it.
-            GradientShape::Angular => half_steps(y.atan2(x).rem_euclid(TAU) * (1.0 / TAU)),
+            GradientShape::Angular => half_steps(turn_of([x, y])),
             GradientShape::Diamond => half_steps(x.abs() + y.abs()),
         };
         half_steps.div_ceil(2)
     }
+}
+
+/// `(atan(sqrt(s)) / sqrt(s) - 1) / s` for `s` in 0..1 as a polynomial, from `s^0` on; the largest relative error is 3e-9.
+const ATAN: [f32; 9] = [
+    -0.333_333_02,
+    0.199_985_74,
+    -0.142_644_85,
+    0.109_533_45,
+    -0.084_065_914,
+    0.058_008_1,
+    -0.031_225_577,
+    0.010_939_094,
+    -0.001_798_884_8,
+];
+/// A point closer to the centre has no angle.
+const MIN_DISTANCE: f32 = 1e-30;
+
+/// The turn from the first axis, 0..1; `turn_of` of exact.wgsl has the same steps, each rounded on its own.
+///
+/// The steps matter, not only the angle: the rounded inverse, the fold at 45 degrees and the subtractions from the
+/// rounded constants are those that a shader's `atan2` was seen to take, and Figma's pixels show them.
+pub fn turn_of([x, y]: [f32; 2]) -> f32 {
+    let (across, down) = (x.abs(), y.abs());
+    let large = across.max(down);
+    if large < MIN_DISTANCE {
+        return 0.0;
+    }
+    let ratio = across.min(down) * (1.0 / large);
+    let square = ratio * ratio;
+    let series = ATAN.iter().rev().copied();
+    let series = series
+        .reduce(|sum, next| sum * square + next)
+        .unwrap_or(0.0);
+    let mut angle = ratio + ratio * square * series;
+    if down > across {
+        angle = FRAC_PI_2 - angle;
+    }
+    if x < 0.0 {
+        angle = PI - angle;
+    }
+    if y < 0.0 {
+        angle = TAU - angle;
+    }
+    angle * (0.5 * FRAC_1_PI)
 }
 
 /// `floor(2 * POSITION_ONE * t)` with `t` clamped to 0..1.

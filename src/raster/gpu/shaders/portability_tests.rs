@@ -40,18 +40,12 @@ const ALLOWED: [(&str, &str); 6] = [
 /// Offending functions and the lane of the exact colour work that cleans each of them.
 type Debts = &'static [(&'static str, &'static str)];
 
-const GRADIENT: Debts = &[("angular_param", "5c")];
-
 /// Entry points that may keep such operations for now; a clean function must leave the list.
-const TO_CLEAN: [(&str, &str, &[Debts]); 3] = [
-    ("blend.wgsl", "fs_paint_blend_msaa", &[GRADIENT]),
-    ("blend.wgsl", "fs_paint_blend_high_winding", &[GRADIENT]),
-    (
-        "blur.wgsl",
-        "fs_upsample_linear",
-        &[&[("fs_upsample_linear", "8b")]],
-    ),
-];
+const TO_CLEAN: [(&str, &str, &[Debts]); 1] = [(
+    "blur.wgsl",
+    "fs_upsample_linear",
+    &[&[("fs_upsample_linear", "8b")]],
+)];
 
 /// Operation names per offending function of an entry point.
 type Offences = BTreeMap<String, BTreeSet<String>>;

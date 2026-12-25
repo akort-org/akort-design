@@ -431,7 +431,6 @@ const GRADIENTS: [Gradient; 4] = [
         wraps: false,
         period: 2,
     },
-    // `atan2` is inexact on GPUs, so the ramp must be gentle.
     Gradient {
         name: "angular",
         shape: GradientShape::Angular,
@@ -442,7 +441,7 @@ const GRADIENTS: [Gradient; 4] = [
         },
         parameter: |x, y| (y.atan2(x) / TAU).rem_euclid(1.0),
         wraps: true,
-        period: 64,
+        period: 2,
     },
     Gradient {
         name: "diamond",
@@ -596,8 +595,8 @@ fn gradients_match_the_rule_at_every_sample() {
     for gradient in &GRADIENTS {
         let kind = gradient.name;
         for (placed, transform) in [("identity", Transform2D::identity()), ("turned", TURNED)] {
-            // WGSL allows `atan2` 4096 ulp, below 1.6e-4 turns, so an angle this close to a jump may cross it.
-            let may_jump = gradient.wraps && jump_clearance(gradient, transform) <= 2e-4;
+            // The angle is right to 1e-7 turns, so one this close to a jump may cross it.
+            let may_jump = gradient.wraps && jump_clearance(gradient, transform) <= 1e-6;
             for (listed, stops) in [
                 ("two translucent stops", translucent.to_vec()),
                 ("three stops at 0.5", hard.to_vec()),

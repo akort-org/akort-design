@@ -3,6 +3,7 @@
 use super::super::super::final_resolve::tests::adapter;
 use super::super::super::pipelines::{Program, Target, bind_group_layout, texture_type};
 use super::*;
+use crate::raster::exact::gradient::turn_of;
 use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, over, store};
 
 const SIDE: u32 = 256;
@@ -32,6 +33,14 @@ fn fs_store(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 fn fs_over(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let at = vec2<u32>(pos.xy);
     return vec4<f32>(over(vec4<u32>(0u, at.y / 2u, 255u, at.y), vec4<u32>(at.x))) / 255.0;
+}
+
+@fragment
+fn fs_turn(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let point = bitcast<vec4<f32>>(textureLoad(bits, vec2<i32>(pos.xy), 0)).xy;
+    let turn = bitcast<u32>(turn_of(point));
+    let bytes = (vec4<u32>(turn) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u);
+    return vec4<f32>(bytes) / 255.0;
 }
 
 @fragment
@@ -228,4 +237,46 @@ fn wgsl_store_over_and_sample_offsets_equal_the_rust_rules() {
     let cases: Vec<usize> = (0..PIXELS).map(|pixel| pixel % 4).collect();
     let expected: Vec<u8> = cases.iter().flat_map(|sample| expected[*sample]).collect();
     assert_bytes("sample offset", &cases, &offsets, &expected);
+}
+
+#[test]
+fn wgsl_turns_equal_the_rust_rule_bit_for_bit() {
+    let name = "wgsl_turns";
+    let ctx = gpu_or_skip(name);
+    if !adapter::check(name, ctx.as_ref().map(|ctx| &ctx.adapter_info)) {
+        return;
+    }
+    let ctx = ctx.unwrap();
+    let special = [
+        0.0, -0.0, 1.0, -1.0, 0.5, 1e-3, -1e-3, 3.0, 1e-20, -1e-20, 1e-31, 7e5,
+    ];
+    let mut points: Vec<[f32; 2]> = special
+        .iter()
+        .flat_map(|x| special.map(|y| [*x, y]))
+        .collect();
+    let mut state = 0x9e37_79b9_u32;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    // Points of a gradient, between eighths of a texel around the centre of 100 to 500 of them.
+    points.resize_with(PIXELS, || {
+        let side = 100 + random() % 400;
+        [(); 2].map(|()| {
+            let at = (random() % (8 * side)) as f32 + 0.5;
+            (at / (8 * side) as f32 - 0.5) * 2.0
+        })
+    });
+    let inputs: Vec<u32> = points
+        .iter()
+        .flat_map(|[x, y]| [x.to_bits(), y.to_bits(), 0, 0])
+        .collect();
+    let [actual] = drawn(&ctx, SOURCE, &inputs, ["fs_turn"]);
+    let expected: Vec<u8> = points
+        .iter()
+        .flat_map(|point| turn_of(*point).to_le_bytes())
+        .collect();
+    assert_bytes("turn", &points, &actual, &expected);
 }

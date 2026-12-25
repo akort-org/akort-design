@@ -549,7 +549,7 @@ pub(crate) fn expand_stroke_path_for_scale(
     let stroked = if spec.svg_hairline_compat {
         dash_and_stroke_budgeted(&skia_path, &spec.dash_pattern, &mut st, scale, budget)?
     } else if let Some(line) = line_between_heads(&skia_path, spec.cap, spec.weight) {
-        fit_and_stroke_budgeted(&line, &spec.dash_pattern, &mut st, scale, budget)?
+        fit_and_stroke_budgeted(&line, &spec.dash_pattern, &st, budget)?
     } else {
         None
     };

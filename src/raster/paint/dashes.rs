@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, PathSeg, QuadBez};
 use tiny_skia::{Path, PathBuilder, PathSegment, Point, Stroke as SkiaStroke};
 
-use super::{MAX_STROKE_DASH_REPEATS, STROKE_SEGMENT_EST_BYTES, dash_and_stroke_budgeted};
+use super::offset::stroke_outline;
+use super::{MAX_STROKE_DASH_REPEATS, STROKE_SEGMENT_EST_BYTES};
 use crate::error::{DesignError, DesignResult};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
@@ -30,23 +31,17 @@ pub(crate) fn dashes_of<'a>(
     Ok(dashes.map(|(path, res)| (Cow::Owned(path), Some(res))))
 }
 
-/// The edges of a stroke are fitted as if it were drawn this much larger.
-///
-/// At its own scale the edge beside a quarter circle is off by a tenth of a pixel in places.
-const STROKE_FIT: f32 = 8.0;
-
 /// The area of a stroke whose dashes fit each segment of `path`; `None` without any.
 pub(crate) fn fit_and_stroke_budgeted(
     path: &Path,
     pattern: &[f32],
-    stroke: &mut SkiaStroke,
-    res_scale: f32,
+    stroke: &SkiaStroke,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<(Path, MemoryReservation)>> {
     let Some((dashes, _res)) = dashes_of(path, pattern, budget)? else {
         return Ok(None);
     };
-    dash_and_stroke_budgeted(&dashes, &[], stroke, res_scale * STROKE_FIT, budget)
+    stroke_outline(&dashes, stroke, budget)
 }
 
 /// Of a length in px and of the place of a length on its side.
@@ -65,6 +60,10 @@ struct Span {
 }
 
 impl Side {
+    pub(super) fn segment(&self) -> PathSeg {
+        self.segment
+    }
+
     pub(super) fn length(&self) -> f64 {
         self.length
     }

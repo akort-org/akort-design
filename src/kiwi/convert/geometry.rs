@@ -583,14 +583,13 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
     let Some(path) = parse_svg_path_strict(cmd)? else {
         return Ok(None);
     };
-    let mut ts_stroke = crate::raster::paint::build_skia_stroke(stroke);
+    let ts_stroke = crate::raster::paint::build_skia_stroke(stroke);
     let line = crate::raster::paint::line_between_heads(&path, stroke.cap, stroke.weight);
     let stroked = match line {
         Some(line) => crate::raster::paint::fit_and_stroke_budgeted(
             &line,
             &stroke.dash_pattern,
-            &mut ts_stroke,
-            1.0,
+            &ts_stroke,
             budget,
         )?,
         None => None,

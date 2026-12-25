@@ -6,6 +6,7 @@ use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Point, Stroke as SkiaStrok
 
 use super::dash_and_stroke_budgeted;
 use super::dashes::{Side, contours};
+use super::offset::ends_of;
 use crate::error::DesignResult;
 use crate::ir::{Stroke, StrokeCap};
 use crate::raster::RequestMemoryBudget;
@@ -79,7 +80,14 @@ pub(crate) fn line_ends(
             let place =
                 |length: f64| point_at(&sides, if is_last { whole - length } else { length });
             let (tip, from) = (place(0.0), place(back));
-            let outward = (tip - from).normalize();
+            let side = if is_last { sides.last() } else { sides.first() };
+            let tangents = side.and_then(|side| ends_of(&side.segment().to_cubic()));
+            let outward = match tangents {
+                // The same direction as that of the line, whose corners the cap shares.
+                Some([_, end]) if cut <= 0.0 && is_last => end,
+                Some([start, _]) if cut <= 0.0 => -start,
+                _ => (tip - from).normalize(),
+            };
             LineEnd {
                 tip: Point::from_xy(tip.x as f32, tip.y as f32),
                 outward: [outward.x as f32, outward.y as f32],

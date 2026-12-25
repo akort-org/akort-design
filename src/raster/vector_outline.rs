@@ -1,6 +1,6 @@
 //! What single vertices of a vector change: rounded corners of its outline, and caps and joins of its stroke.
 
-use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, PathStroker, Point, Transform};
+use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -9,7 +9,7 @@ use crate::ir::{
 use crate::limits::RequestMemoryBudget;
 use crate::raster::geometry::{build_node_path, build_vector_path_checked, thin_shape_stroke};
 use crate::raster::paint::{
-    CapShape, build_skia_stroke, fit_and_stroke_budgeted, line_ends, push_cap, trim_ends,
+    CapShape, build_skia_stroke, fit_and_stroke_budgeted, line_ends, push_cap, push_join, trim_ends,
 };
 
 /// Handle length of a quarter circle with radius 1.
@@ -452,9 +452,7 @@ pub(crate) fn stroke_with_vertex_styles(
     let cuts = |at: usize| caps(at).map(|cap| CapShape::of(cap).line_end * stroke.weight);
     let ends = line_ends(&centre, stroke.weight, caps);
     let base = match trim_ends(&centre, cuts) {
-        Some(line) => {
-            fit_and_stroke_budgeted(&line, &stroke.dash_pattern, &mut plain, 1.0, budget)?
-        }
+        Some(line) => fit_and_stroke_budgeted(&line, &stroke.dash_pattern, &plain, budget)?,
         None => None,
     };
     let mut out = PathBuilder::new();
@@ -477,20 +475,12 @@ pub(crate) fn stroke_with_vertex_styles(
                 && let [Some(before), Some(after)] = arms
                 && (look.radius <= 0.0 || sub.handles[at].is_some())
             {
-                let mut elbow = PathBuilder::new();
-                elbow.move_to(before.x, before.y);
-                elbow.line_to(sub.points[at].x, sub.points[at].y);
-                elbow.line_to(after.x, after.y);
                 plain.line_join = match look.join {
                     StrokeJoin::Miter => LineJoin::Miter,
                     StrokeJoin::Round => LineJoin::Round,
                     StrokeJoin::Bevel => LineJoin::Bevel,
                 };
-                let elbow = elbow.finish();
-                if let Some(elbow) = elbow.and_then(|p| PathStroker::new().stroke(&p, &plain, 1.0))
-                {
-                    out.push_path(&elbow);
-                }
+                push_join(&mut out, [before, sub.points[at], after], &plain, budget)?;
             }
         }
         first_vertex += count;

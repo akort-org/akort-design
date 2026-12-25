@@ -2,7 +2,9 @@ use akort_design::ir::{
     AkDesignDocument, BlendMode, ColorRgba, Effect, EffectKind, MaskKind, NodeId, NodeKind,
     PageMeta, ResolvedView, RgbaImage,
 };
-use akort_design::raster::{RasterOptions, Rasterizer, export_svg};
+use akort_design::raster::{
+    RasterOptions, Rasterizer, RequestMemoryBudget, export_svg, export_svg_with_budget,
+};
 
 use crate::common::{
     MockAssets, MockIcons, MockTextShaper, make_node, pixel_at, render_svg_to_rgba, solid_paint,
@@ -548,4 +550,36 @@ fn f68_huge_effect_parameters_do_not_overflow_or_panic() {
         .expect("huge effect parameters must not overflow or panic");
     assert_eq!(out.image.width, 32);
     assert_eq!(out.image.height, 32);
+}
+
+#[test]
+fn svg_says_when_a_luminance_mask_is_not_opaque_grey() {
+    let codes = |[r, g, b, a]: [f32; 4]| {
+        let mut doc = AkDesignDocument::default();
+        let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+        let mut mask = make_node("mask", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+        mask.is_mask = true;
+        mask.mask_kind = Some(MaskKind::Luminance);
+        let mut ink = make_node("ink", NodeKind::Rectangle, 4.0, 4.0, 16.0, 16.0);
+        ink.fills.push(solid_paint(r, g, b, a));
+        mask.children = vec![ink.id.clone()];
+        let mut target = make_node("target", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+        target.fills.push(solid_paint(0.0, 1.0, 0.0, 1.0));
+        root.children = vec![mask.id.clone(), target.id.clone()];
+        for n in [root, mask, ink, target] {
+            doc.nodes.insert(n.id.clone(), n);
+        }
+        let shaper = MockTextShaper::new();
+        let root = NodeId::new("root");
+        let (view, assets) = (ResolvedView::default(), MockAssets::new());
+        let budget = RequestMemoryBudget::default();
+        let svg = export_svg_with_budget(&doc, &root, &view, &assets, &shaper, &MockIcons, &budget)
+            .unwrap();
+        let codes = svg.diagnostics.into_iter().map(|d| d.code);
+        codes.collect::<Vec<_>>()
+    };
+    assert!(codes([0.5, 0.5, 0.5, 1.0]).is_empty());
+    for ink in [[0.8, 0.1, 0.5, 1.0], [0.5, 0.5, 0.5, 0.4]] {
+        assert_eq!(codes(ink), ["SvgLuminanceMaskApproximated"], "{ink:?}");
+    }
 }

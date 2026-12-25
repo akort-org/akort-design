@@ -113,6 +113,7 @@ impl<'a> SvgExportContext<'a> {
                     )?;
                 }
                 if mask_kind == MaskKind::Luminance {
+                    self.report_luminance_mask((mask_occ, mask_src), mask_node);
                     "luminance"
                 } else {
                     "alpha"

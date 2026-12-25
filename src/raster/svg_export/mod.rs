@@ -1,5 +1,6 @@
 mod defs;
 mod effects;
+mod masks;
 mod nodes;
 mod paints;
 mod paths;

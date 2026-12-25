@@ -36,7 +36,7 @@ pub(in crate::raster) enum Reach {
 impl DisplayList {
     /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart.
     ///
-    /// Layers that are still open count as plain ones, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
+    /// Of the layers that are still open only the opacity counts, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
     pub(in crate::raster) fn backdrop(
         &self,
         end: usize,
@@ -191,6 +191,14 @@ impl<'l, 'b> Copier<'l, 'b> {
         })?;
         // Also what opens behind the range, because the fill of its frame comes before.
         let open = open_at_end(commands);
+        // Where the faded groups that are still open begin in the new list; what lies in one fades.
+        let mut faded: Vec<usize> = Vec::new();
+        for cmd in open.iter().filter_map(|open| match *open {
+            Open::Skipped { from, .. } if from < range.start => commands.get(from),
+            _ => None,
+        }) {
+            self.push_faded(cmd, &mut faded)?;
+        }
         // Places of the pushes in the new list, and whether what lies in them is blurred together.
         let mut pushed: Vec<(usize, bool)> = Vec::new();
         let mut at = range.start;
@@ -200,6 +208,7 @@ impl<'l, 'b> Copier<'l, 'b> {
                 Open::Skipped { from, to } => (from..=to).contains(&at).then_some(to),
             });
             if let Some(last) = skipped {
+                self.push_faded(cmd, &mut faded)?;
                 at = last + 1;
                 continue;
             }
@@ -259,11 +268,40 @@ impl<'l, 'b> Copier<'l, 'b> {
             }
             at = next;
         }
-        if pushed.is_empty() {
-            Ok(())
-        } else {
-            Err(unbalanced())
+        if !pushed.is_empty() {
+            return Err(unbalanced());
         }
+        for start in faded.into_iter().rev() {
+            if start + 1 == self.builder.commands.len() {
+                self.builder.truncate_commands(start);
+            } else {
+                self.builder.push_cmd(PaintCmd::PopPassThroughLayer)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a layer with the opacity of `cmd`, if that opens a plain one that fades.
+    fn push_faded(&mut self, cmd: &PaintCmd, faded: &mut Vec<usize>) -> DesignResult<()> {
+        let (PaintCmd::PushPassThroughLayer { opacity, .. }
+        | PaintCmd::PushIsolatedLayer {
+            opacity,
+            blend_mode: BlendMode::Normal,
+            ..
+        }) = cmd
+        else {
+            return Ok(());
+        };
+        if *opacity < 1.0 {
+            faded.push(self.builder.commands.len());
+            self.builder.push_cmd(PaintCmd::PushPassThroughLayer {
+                opacity: *opacity,
+                layer_blur_radius: None,
+                max_bg_blur_radius: 0.0,
+                roi_scene_bounds: None,
+            })?;
+        }
+        Ok(())
     }
 
     /// Copies a fill with `square` for its path.

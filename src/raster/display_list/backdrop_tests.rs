@@ -1,6 +1,7 @@
 use super::super::BgBlurSpec;
 use super::*;
 use crate::raster::display_list::RoundedOutline;
+use crate::raster::display_list::record_boolean::test_support::command_tags;
 
 const RULE: PathFillRule = PathFillRule::NonZero;
 const PAGE: ColorRgba = ColorRgba {
@@ -90,6 +91,8 @@ fn backdrop(list: &DisplayList, end: usize) -> Vec<(&'static str, Option<[f32; 4
             ("layer", None)
         }
         PaintCmd::PopIsolatedLayer => ("unlayer", None),
+        PaintCmd::PushPassThroughLayer { .. } => ("fade", None),
+        PaintCmd::PopPassThroughLayer => ("unfade", None),
         PaintCmd::PushMaskGroup { .. } => ("mask", None),
         PaintCmd::BeginMaskContent => ("content", None),
         PaintCmd::PopMaskGroup => ("unmask", None),
@@ -148,7 +151,7 @@ fn only_what_touches_the_area_is_copied_and_no_background_blur() {
 }
 
 #[test]
-fn what_is_still_open_is_left_out_with_the_source_of_its_mask() {
+fn of_what_is_still_open_only_the_opacity_stays() {
     let list = list(|b| {
         let near = b.push_path(PathData::rect(NEAR)).unwrap();
         let mask = PaintCmd::PushMaskGroup {
@@ -170,9 +173,66 @@ fn what_is_still_open_is_left_out_with_the_source_of_its_mask() {
             b.push_cmd(cmd).unwrap();
         }
     });
-    assert_eq!(names(&list, 9), ["fill", "clip", "fill", "unclip"]);
+    let drawn = ["fade", "fill", "clip", "fill", "unclip", "unfade"];
+    assert_eq!(names(&list, 9), drawn);
     // Inside of the source, that is what is drawn.
-    assert_eq!(names(&list, 4), ["fill"]);
+    assert_eq!(names(&list, 4), ["fade", "fill", "unfade"]);
+}
+
+/// Read from the cell `gg-half` of `N4-glass`; the round clip is that of a dialog in such a group.
+#[test]
+fn what_lies_in_a_faded_group_that_is_still_open_fades() {
+    let group = |opacity| PaintCmd::PushPassThroughLayer {
+        opacity,
+        layer_blur_radius: None,
+        max_bg_blur_radius: 9.0,
+        roi_scene_bounds: None,
+    };
+    let faded = list(|b| {
+        let near = b.push_path(PathData::rect(NEAR)).unwrap();
+        let round = push_round(b);
+        for cmd in [
+            fill(near),
+            group(0.5),
+            fill(near),
+            group(1.0),
+            fill(near),
+            clip(round),
+            group(0.25),
+            fill(near),
+            group(0.75),
+        ] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    let layers = |list: &DisplayList| -> Vec<f32> {
+        let opacity = |cmd: &PaintCmd| match cmd {
+            PaintCmd::PushPassThroughLayer { opacity, .. } => Some(*opacity),
+            _ => None,
+        };
+        list.commands.iter().filter_map(opacity).collect()
+    };
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let found = |splits| {
+        let found = faded.backdrop(9, AREA, PAGE, splits, &budget, |_, _, _| true);
+        found.unwrap()
+    };
+    let one = found(false);
+    assert_eq!(
+        command_tags(&one.below)[1..],
+        [
+            "fill", "pass", "fill", "fill", "pass", "fill", "unpass", "unpass"
+        ]
+    );
+    assert_eq!(layers(&one.below), [0.5, 0.25]);
+    assert_eq!(layers(&one.beyond), [0.5, 0.25]);
+    // The content of the clip lies in the group as well.
+    let two = found(true);
+    assert_eq!(layers(&two.below), [0.5]);
+    assert_eq!(
+        command_tags(two.inside.as_ref().unwrap()),
+        ["pass", "pass", "fill", "unpass", "unpass"]
+    );
 }
 
 fn push_round(b: &mut DisplayListBuilder) -> PathId {

@@ -17,7 +17,11 @@ use super::harness::{Canvas, Gpu, View, assert_exact, unit};
 
 /// Two tiles in both directions on the canvas.
 const SIZE: [u32; 2] = [290, 330];
-const SCENES: u32 = 48;
+const SEED: u32 = 0x7e57_0002;
+/// A debug build takes minutes for what a release build draws in seconds.
+const SCENES: u32 = if cfg!(debug_assertions) { 20 } else { 100 };
+/// Scenes that once failed: a layer blurred in a blurred one (two), a clip on a leftover winding, a turned shadow.
+const ONCE_WRONG: [u32; 4] = [70, 86, 233, 247];
 const MANY_SCENES: u32 = 3000;
 const RULE: PathFillRule = PathFillRule::NonZero;
 
@@ -358,14 +362,15 @@ fn scene(random: &mut Random, is_exact: bool) -> DisplayList {
 /// The kinds of approximation in the frame; how it was cut is not one.
 fn codes(found: &[CapabilityDiagnostic]) -> BTreeSet<&str> {
     let codes = found.iter().map(|d| d.code.as_str());
-    codes.filter(|code| *code != "GpuTestSlices").collect()
+    let cuts = ["GpuTestSlices", "GpuSliceRetry"];
+    codes.filter(|code| !cuts.contains(code)).collect()
 }
 
 /// Compares every scene, drawn whole and in slices with shared backdrops, with the whole one whose draws each copy their own.
-fn compare(gpu: &mut Gpu, seed: u32, scenes: u32) {
-    let mut random = Random(seed);
+fn compare(gpu: &mut Gpu, scenes: u32) {
+    let mut random = Random(SEED);
     let is_exact = !gpu.is_software();
-    for index in 0..scenes {
+    for index in 0..scenes.max(ONCE_WRONG[3] + 1) {
         let dl = scene(&mut random, is_exact);
         let background = [None, Some(unit([200, 60, 90, 180]))][random.below(2) as usize];
         let view = View {
@@ -374,6 +379,9 @@ fn compare(gpu: &mut Gpu, seed: u32, scenes: u32) {
             background,
             rounding: FigmaRounding::DEFAULT,
         };
+        if index >= scenes && !ONCE_WRONG.contains(&index) {
+            continue;
+        }
         let mut draw = |grid, always_copy| {
             gpu.force_slices(ForcedSlices::Grid(grid));
             gpu.always_copy_backdrops(always_copy);
@@ -382,7 +390,7 @@ fn compare(gpu: &mut Gpu, seed: u32, scenes: u32) {
         let (whole, found) = draw([1, 1], true);
         for grid in [[1, 1], [1, 2], [2, 2]] {
             let (actual, same) = draw(grid, false);
-            let what = format!("scene {index} of {seed:#x} in {grid:?}");
+            let what = format!("scene {index} of {SEED:#x} in {grid:?}");
             assert_exact(&what, view, &actual, &whole);
             assert_eq!(codes(&same), codes(&found), "{what}");
         }
@@ -393,16 +401,16 @@ fn compare(gpu: &mut Gpu, seed: u32, scenes: u32) {
 fn shared_backdrops_and_slices_change_no_random_scene() {
     let test = "shared_backdrops_and_slices_change_no_random_scene";
     if let Some(mut gpu) = Gpu::open(test) {
-        compare(&mut gpu, 0x1d87_2b41, SCENES);
+        compare(&mut gpu, SCENES);
     }
 }
 
 #[test]
-#[ignore = "takes minutes; run it after changes to slices, frames or backdrops"]
+#[ignore = "takes many minutes; run it in release after changes to slices, frames or backdrops"]
 fn shared_backdrops_and_slices_change_none_of_many_random_scenes() {
     let test = "shared_backdrops_and_slices_change_none_of_many_random_scenes";
     if let Some(mut gpu) = Gpu::open(test) {
-        compare(&mut gpu, 0x7e57_0002, MANY_SCENES);
+        compare(&mut gpu, MANY_SCENES);
     }
 }
 

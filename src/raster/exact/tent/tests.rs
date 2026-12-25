@@ -495,6 +495,24 @@ fn lines_depend_on_the_position_alone() {
 }
 
 #[test]
+fn a_turned_shape_is_the_same_in_every_window() {
+    let (sin, cos) = 0.4_f64.sin_cos();
+    let shape = caster([169.97, 453.7], [-25.3, 262.1], 0.0);
+    for kind in KINDS {
+        let shadow = TentShadow::new(kind, shape, 2.0, 34.1).unwrap();
+        let shadow = shadow.turned([cos, sin]);
+        let all = shadow.tables(0..580, 0..660);
+        let part = shadow.tables(255..300, 512..660);
+        for (column, row) in [(255, 512), (272, 604), (299, 659)] {
+            for pass in 0..PASS_COUNT {
+                let [all, part] = [&all, &part].map(|table| table.evaluate(column, row, pass));
+                assert_eq!(all.to_bits(), part.to_bits(), "{kind:?} at {column}, {row}");
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_input_is_refused() {
     let shape = caster([0.0, 28.0], [0.0, 60.0], 14.0);
     let refused = |shape: TentCaster, spread: f64, blur_radius: f64| {

@@ -171,6 +171,7 @@ fn image_fill(
                 scale_mode,
                 image_transform: None,
                 scaling_factor,
+                turns: Default::default(),
                 filters: None,
                 is_video_poster: false,
                 is_direct: false,

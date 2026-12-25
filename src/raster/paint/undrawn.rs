@@ -1,18 +1,41 @@
 //! Parts of paints that no renderer draws yet, or not as Figma does.
 
 use crate::ir::{
-    CapabilityDiagnostic, INTERPOLATION_SPACES, ImageFilters, Paint, PaintKind, names_of,
+    CapabilityDiagnostic, INTERPOLATION_SPACES, ImageFilters, ImageScaleMode, Paint, PaintKind,
+    names_of,
 };
+use crate::raster::exact::image_levels::QuarterTurns;
+
+/// What a turned image looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnedImages {
+    /// Turned by quarters.
+    Pixels,
+    /// Upright.
+    Svg,
+}
 
 /// Says for each part of `paint` that is missing or differs what is drawn instead.
 pub(crate) fn paint_approximations(
     paint: &Paint,
     node_id: &str,
+    turned: TurnedImages,
 ) -> impl Iterator<Item = CapabilityDiagnostic> {
     let instead = match &paint.kind {
-        PaintKind::Image { rotation, .. } if rotation.rem_euclid(360.0) != 0.0 => Some(format!(
-            "an image that is turned by {rotation} degrees is drawn upright"
-        )),
+        PaintKind::Image {
+            rotation,
+            scale_mode,
+            ..
+        } => match (QuarterTurns::of_degrees(*rotation), turned) {
+            (Some(turns), _) if turns.is_none() => None,
+            (None, _) | (_, TurnedImages::Svg) => Some(format!(
+                "an image that is turned by {rotation} degrees is drawn upright"
+            )),
+            (Some(_), TurnedImages::Pixels) if *scale_mode != ImageScaleMode::Fill => Some(format!(
+                "an image that is turned by {rotation} degrees and does not fill its box may lie elsewhere in Figma"
+            )),
+            (Some(_), TurnedImages::Pixels) => None,
+        },
         kind => kind
             .interpolation()
             .filter(|own| !own.is_default())
@@ -39,4 +62,34 @@ pub(crate) fn paint_approximations(
         node_id: Some(node_id.clone()),
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_image_is_reported_where_it_is_not_drawn_as_in_figma() {
+        let count = |rotation, scale_mode, turned| {
+            let kind = PaintKind::Image {
+                asset_hash: "photo".to_owned(),
+                scale_mode,
+                image_transform: None,
+                scaling_factor: 1.0,
+                filters: None,
+                rotation,
+            };
+            let paint = Paint {
+                kind,
+                ..Paint::default()
+            };
+            paint_approximations(&paint, "n", turned).count()
+        };
+        use ImageScaleMode::{Fill, Tile};
+        use TurnedImages::{Pixels, Svg};
+        let found = [90.0, 360.0, 45.0].map(|turn| {
+            [(Fill, Pixels), (Tile, Pixels), (Fill, Svg)].map(|(mode, to)| count(turn, mode, to))
+        });
+        assert_eq!(found, [[0, 1, 1], [0; 3], [1; 3]]);
+    }
 }

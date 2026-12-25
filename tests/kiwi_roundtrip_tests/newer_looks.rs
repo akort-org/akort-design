@@ -131,12 +131,13 @@ fn an_image_is_turned() {
 
     let expected = (
         "PaintApproximated".to_owned(),
-        "an image that is turned by 90 degrees is drawn upright".to_owned(),
+        "an image that is turned by 45 degrees is drawn upright".to_owned(),
     );
     let stored = [(hash.clone(), bytes)];
-    assert!(reported(&row, &stored).contains(&expected));
-    for upright in ["", " rotation=360"] {
-        let row = format!(r#"fill image "{hash}"{upright}"#);
+    let between = row.replace("90", "45");
+    assert!(reported(&between, &stored).contains(&expected));
+    for drawn in ["", " rotation=90", " rotation=360"] {
+        let row = format!(r#"fill image "{hash}"{drawn}"#);
         assert_eq!(reported(&row, &stored), [], "{row}");
     }
 

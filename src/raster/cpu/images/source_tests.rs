@@ -72,6 +72,7 @@ fn image_paint(scale_mode: ImageScaleMode, is_video_poster: bool) -> ResolvedPai
         scale_mode,
         image_transform: None,
         scaling_factor: 0.25,
+        turns: Default::default(),
         filters: None,
         is_video_poster,
     }

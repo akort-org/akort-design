@@ -10,10 +10,12 @@
 mod card;
 mod cubic;
 mod space;
+mod turns;
 
 pub use card::{CardQuad, TILE_TEXELS, TileStarts};
 pub use cubic::{CubicKernel, ImageSampling};
 pub use space::{AxisMap, ImagePlacement, ImagePosition, ImageReader, ImageSpace};
+pub use turns::QuarterTurns;
 
 use super::blend::read_unit;
 use super::store::store;

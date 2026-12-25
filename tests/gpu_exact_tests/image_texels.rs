@@ -3,7 +3,8 @@
 use akort_design::ir::{BlendMode, ImageScaleMode, Transform2D};
 use akort_design::raster::display_list::{DisplayList, PaintCmd, PathFillRule, ResolvedPaint};
 use akort_design::raster::exact::image_levels::{
-    ImageLevels, ImagePlacement, ImageSampling, ImageSpace, LevelBuilder, Premultiply, stored,
+    ImageLevels, ImagePlacement, ImageSampling, ImageSpace, LevelBuilder, Premultiply,
+    QuarterTurns, stored,
 };
 use akort_design::raster::exact::{FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS, over, store};
 use akort_design::raster::gpu::ForcedSlices;
@@ -25,6 +26,8 @@ struct Case {
     scale: f32,
     node_size: [f32; 2],
     transform: Transform2D,
+    /// Of the image in its box.
+    degrees: f32,
     level: u32,
 }
 
@@ -37,6 +40,7 @@ fn case(name: &'static str, picture: Picture, node_size: [f32; 2], level: u32) -
         scale: 1.0,
         node_size,
         transform: Transform2D::identity(),
+        degrees: 0.0,
         level,
     }
 }
@@ -109,6 +113,16 @@ fn cases() -> Vec<Case> {
             transform: turned(-31.0, [-150.0, 70.0]),
             ..case("rotated tiles", Small, [450.0, 450.0], 0)
         },
+        Case {
+            degrees: 90.0,
+            ..case("turned image", Large, [420.0, 420.0], 1)
+        },
+        Case {
+            mode: ImageScaleMode::Tile,
+            scale: 0.31,
+            degrees: 270.0,
+            ..case("turned tiles", Small, [450.0, 450.0], 0)
+        },
     ]
 }
 
@@ -132,6 +146,7 @@ impl Case {
                     scale_mode: self.mode,
                     image_transform: self.crop,
                     scaling_factor: self.scale,
+                    turns: QuarterTurns::of_degrees(self.degrees).unwrap(),
                     filters: None,
                     is_video_poster: false,
                     is_direct,
@@ -163,7 +178,8 @@ impl Case {
         let to_canvas = Affine::scale(texels) * affine(self.transform);
         let levels = ImageLevels::new(self.picture.size()).unwrap();
         let sampling = (sampling, [0; 2]);
-        ImageSpace::sampled(to_canvas, self.node_size, levels, placement, sampling).unwrap()
+        let placed = (placement, QuarterTurns::of_degrees(self.degrees).unwrap());
+        ImageSpace::sampled(to_canvas, self.node_size, levels, placed, sampling).unwrap()
     }
 }
 

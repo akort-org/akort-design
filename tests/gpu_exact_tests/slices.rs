@@ -141,6 +141,7 @@ fn photo(scale_mode: ImageScaleMode, scaling_factor: f32) -> ResolvedPaint {
         scale_mode,
         image_transform: None,
         scaling_factor,
+        turns: Default::default(),
         filters: None,
         is_video_poster: false,
         is_direct: false,

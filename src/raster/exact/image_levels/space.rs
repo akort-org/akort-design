@@ -8,7 +8,7 @@
 use kurbo::Affine;
 
 use super::card::{CardQuad, TILE_TEXELS, TileStarts};
-use super::{CubicKernel, ImageLevels, ImageSampling};
+use super::{CubicKernel, ImageLevels, ImageSampling, QuarterTurns};
 use crate::raster::exact::blend::read_unit;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::{NodeBox, PaintSpace};
@@ -68,7 +68,7 @@ pub struct ImageSpace {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImagePosition {
     Upright([AxisMap; 2]),
-    /// A rotated or skewed node or crop, which no golden shows: f32, and the upper texel on an edge.
+    /// A rotated or skewed node or crop, or a turned image, which no golden shows unfiltered: f32, and the upper texel on an edge.
     Turned(PaintSpace),
 }
 
@@ -105,28 +105,33 @@ impl ImageSpace {
         placement: ImagePlacement,
     ) -> Option<Self> {
         let level = |reduction| image.level_for(reduction);
-        Self::nearest(node_to_canvas, node_size, image, placement, level)
+        let placed = (placement, QuarterTurns::default());
+        Self::nearest(node_to_canvas, node_size, image, placed, level)
     }
 
     /// As an export with `sampling` reads the image; `origin` is the root texel of the canvas texel 0.
+    ///
+    /// The image is turned first and placed afterwards, like an image of the turned size.
     pub fn sampled(
         node_to_canvas: Affine,
         node_size: [f32; 2],
         image: ImageLevels,
-        placement: ImagePlacement,
+        (placement, turns): (ImagePlacement, QuarterTurns),
         (sampling, origin): (ImageSampling, [i32; 2]),
     ) -> Option<Self> {
         let texels_per_px = match sampling {
             ImageSampling::Nearest => {
-                return Self::new(node_to_canvas, node_size, image, placement);
+                let level = |reduction| image.level_for(reduction);
+                return Self::nearest(node_to_canvas, node_size, image, (placement, turns), level);
             }
             ImageSampling::NearestOfWhole => None,
             ImageSampling::Cubic { texels_per_px } => Some(texels_per_px),
         };
         // Such exports never read a reduced image.
         let level = image.finest();
-        let whole = Self::nearest(node_to_canvas, node_size, image, placement, |_| level)?;
-        let unit = unit_placement(node_size, image.size(0), placement)?;
+        let placed = (placement, turns);
+        let whole = Self::nearest(node_to_canvas, node_size, image, placed, |_| level)?;
+        let unit = unit_placement(node_size, turns.size(image.size(0)), placement)?;
         let size = image.size(level);
         let is_empty_outside = matches!(placement, ImagePlacement::Fit | ImagePlacement::Crop(_));
         let nearest = Self {
@@ -135,11 +140,11 @@ impl ImageSpace {
         };
         let filtered = texels_per_px.and_then(|per_px| {
             let node = NodeBox::on_pixels(node_to_canvas, node_size, per_px);
-            let space = node.paint_space(unit);
+            let space = node.paint_space(turns.undone() * unit);
             let image_to_canvas =
                 NodeBox::new(node_to_canvas, node_size).node_to_canvas([1.0; 2]) * unit.inverse();
             let [.., c, d, _, _] = image_to_canvas.as_coeffs();
-            let kernel = CubicKernel::new(per_px, size[1], c.hypot(d))?;
+            let kernel = CubicKernel::new(per_px, turns.size(size)[1], c.hypot(d))?;
             space.is_finite().then_some(Self {
                 position: ImagePosition::Turned(space),
                 cubic: Some(CubicKernel { origin, ..kernel }),
@@ -154,13 +159,14 @@ impl ImageSpace {
         node_to_canvas: Affine,
         node_size: [f32; 2],
         image: ImageLevels,
-        placement: ImagePlacement,
+        (placement, turns): (ImagePlacement, QuarterTurns),
         level_for: impl Fn(f64) -> u32,
     ) -> Option<Self> {
         let node = NodeBox::snapped(node_to_canvas, node_size);
         let full = image.size(0);
         let is_turned_crop = matches!(placement, ImagePlacement::Crop(crop) if is_turned(crop));
-        let upright = node.upright_units().filter(|_| !is_turned_crop);
+        let is_upright = !is_turned_crop && turns.is_none();
+        let upright = node.upright_units().filter(|_| is_upright);
         let (level, position, card) = match upright {
             Some(axes) => {
                 let lines = lines(axes.map(|[_, side]| side), node_size, full, placement)?;
@@ -178,7 +184,8 @@ impl ImageSpace {
                 (level, ImagePosition::Upright(maps), card)
             }
             None => {
-                let space = node.paint_space(unit_placement(node_size, full, placement)?);
+                let unit = unit_placement(node_size, turns.size(full), placement)?;
+                let space = node.paint_space(turns.undone() * unit);
                 let level = level_for(turned_reduction(&space, full)?);
                 (level, ImagePosition::Turned(space), None)
             }

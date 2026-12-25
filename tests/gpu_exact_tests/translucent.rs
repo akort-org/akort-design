@@ -313,6 +313,7 @@ fn images_blend_exactly_whatever_their_alpha() {
                         scale_mode: ImageScaleMode::Fill,
                         image_transform: None,
                         scaling_factor: 1.0,
+                        turns: Default::default(),
                         filters: None,
                         is_video_poster: false,
                         is_direct: false,

@@ -505,6 +505,7 @@ fn gradients_images_and_icons_match_the_cpu() {
                 scale_mode,
                 image_transform,
                 scaling_factor: 1.0,
+                turns: Default::default(),
                 filters,
                 is_video_poster,
             });
@@ -524,6 +525,7 @@ fn gradients_images_and_icons_match_the_cpu() {
                 scale_mode: ImageScaleMode::Fill,
                 image_transform: None,
                 scaling_factor: 1.0,
+                turns: Default::default(),
                 filters: None,
                 is_video_poster: false,
                 is_direct: false,

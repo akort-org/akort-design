@@ -44,6 +44,7 @@ use crate::ir::{
     StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
+use crate::raster::exact::image_levels::QuarterTurns;
 use crate::raster::transforms::StandaloneTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,6 +103,8 @@ pub enum ResolvedPaint {
         scale_mode: ImageScaleMode,
         image_transform: Option<Transform2D>,
         scaling_factor: f32,
+        /// Of the image, before it is placed.
+        turns: QuarterTurns,
         filters: Option<ImageFilters>,
         is_video_poster: bool,
         /// Whether nothing lies between the image and the canvas: no layer, mask or round clip, and no clip that cuts it; nor does it blend with it. Filled in once a list is complete.

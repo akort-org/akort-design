@@ -7,6 +7,10 @@ fn image(size: [u32; 2]) -> ImageLevels {
     ImageLevels::new(size).unwrap()
 }
 
+fn upright(placement: ImagePlacement) -> (ImagePlacement, QuarterTurns) {
+    (placement, QuarterTurns::default())
+}
+
 /// An upright node on a canvas of two texels per unit.
 fn at([x, y]: [f64; 2]) -> Affine {
     Affine::new([2.0, 0.0, 0.0, 2.0, x, y])
@@ -254,7 +258,14 @@ fn a_filtered_image_blends_its_texels_and_is_empty_beside_a_crop() {
     // Two texels over 40 canvas texels, black and white.
     let space = |placement| {
         let levels = image([2, 1]);
-        ImageSpace::sampled(Affine::IDENTITY, [40.0, 20.0], levels, placement, sampling).unwrap()
+        ImageSpace::sampled(
+            Affine::IDENTITY,
+            [40.0, 20.0],
+            levels,
+            upright(placement),
+            sampling,
+        )
+        .unwrap()
     };
     let read = |space: &ImageSpace, x: i32| {
         let kernel = space.cubic.unwrap();
@@ -289,7 +300,7 @@ fn a_filtered_image_blends_its_texels_and_is_empty_beside_a_crop() {
         Affine::IDENTITY,
         [40.0, 20.0],
         image([2, 1]),
-        ImagePlacement::Crop(doubled),
+        upright(ImagePlacement::Crop(doubled)),
         layer,
     );
     let nearest = nearest.unwrap();
@@ -339,7 +350,7 @@ fn the_corners_of_a_filtered_picture_lie_on_the_grid_of_the_output() {
     let node_to_canvas = Affine::new([4.0, 0.0, 0.0, 4.0, 4.0 * 524.3, 4.0 * 20.3]);
     let levels = image([128, 96]);
     let place = |sampling| {
-        let fill = ImagePlacement::Fill;
+        let fill = upright(ImagePlacement::Fill);
         let space = ImageSpace::sampled(node_to_canvas, [104.0, 100.0], levels, fill, sampling);
         space.unwrap()
     };
@@ -467,4 +478,80 @@ fn a_fitted_image_reads_the_lower_texel_on_an_edge() {
     assert!(fitted.card.is_none() && filled.card.is_some());
     let row = |space: ImageSpace| space.texel([2616, 1539], 0).unwrap()[1];
     assert_eq!((row(fitted), row(filled)), (339, 340));
+}
+
+#[test]
+fn an_image_is_turned_before_it_is_placed() {
+    // Red and green of Figma's cells `im-turn90`, `180` and `270` at 1x: pixels 0 to 2 of the rows 0 and 1.
+    let cells = [
+        (
+            90.0,
+            [
+                [[36, 190], [36, 188], [36, 186]],
+                [[38, 190], [38, 188], [38, 186]],
+            ],
+        ),
+        (
+            180.0,
+            [
+                [[226, 190], [224, 190], [222, 190]],
+                [[226, 188], [224, 188], [222, 188]],
+            ],
+        ),
+        (
+            270.0,
+            [
+                [[218, 0], [218, 2], [218, 4]],
+                [[216, 0], [216, 2], [216, 4]],
+            ],
+        ),
+    ];
+    let node_to_canvas = Affine::scale(2.0);
+    for (degrees, rows) in cells {
+        let placed = (
+            ImagePlacement::Fill,
+            QuarterTurns::of_degrees(degrees).unwrap(),
+        );
+        let of = |sampling| {
+            let levels = image([128, 96]);
+            let sampling = (sampling, [0; 2]);
+            ImageSpace::sampled(node_to_canvas, [100.0, 96.0], levels, placed, sampling).unwrap()
+        };
+        let filtered = of(ImageSampling::Cubic { texels_per_px: 2 });
+        let nearest = of(ImageSampling::Nearest);
+        // Both channels of the photo rise by 2 per texel here.
+        let texel = |x: u32, y: u32| [2 * x as u8, 2 * y as u8, 0, 255];
+        for (y, row) in rows.into_iter().enumerate() {
+            for (x, figma) in row.into_iter().enumerate() {
+                let canvas = [2 * x as i32, 2 * y as i32];
+                let passes = (0..4).map(|pass| {
+                    let kernel = filtered.cubic.unwrap();
+                    filtered.filtered(&kernel, (canvas, pass), texel).unwrap()
+                });
+                let sums = passes.fold([0.0; 2], |sum, one| [sum[0] + one[0], sum[1] + one[1]]);
+                for (sum, figma) in sums.into_iter().zip(figma) {
+                    let found = sum / 4.0 * 255.0;
+                    assert!(
+                        (found - figma as f32).abs() <= 1.0,
+                        "{degrees} {x} {y}: {found} {figma}"
+                    );
+                }
+                let [across, down] = nearest.texel(canvas, 0).unwrap();
+                assert!(
+                    (2 * across as i32 - figma[0]).abs() <= 2,
+                    "{degrees} {x} {y}: {across}"
+                );
+                assert!(
+                    (2 * down as i32 - figma[1]).abs() <= 2,
+                    "{degrees} {x} {y}: {down}"
+                );
+            }
+        }
+    }
+    assert!(QuarterTurns::of_degrees(360.0).unwrap().is_none());
+    assert_eq!(
+        QuarterTurns::of_degrees(-90.0),
+        QuarterTurns::of_degrees(270.0)
+    );
+    assert_eq!(QuarterTurns::of_degrees(45.0), None);
 }

@@ -15,7 +15,9 @@ use crate::limits::{
 };
 use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::ResolvedPaint;
-use crate::raster::exact::image_levels::{ImageLevels, ImagePlacement, ImageSpace, Premultiply};
+use crate::raster::exact::image_levels::{
+    ImageLevels, ImagePlacement, ImageSpace, Premultiply, QuarterTurns,
+};
 use crate::raster::paint::FilterKey;
 use crate::raster::transforms::transform2d_to_affine;
 use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
@@ -53,6 +55,7 @@ pub(crate) struct ImagePaint<'p> {
     pub(crate) asset_hash: &'p str,
     pub(crate) node_id: &'p str,
     pub(crate) placement: ImagePlacement,
+    pub(crate) turns: QuarterTurns,
     pub(crate) filters: Option<ImageFilters>,
     pub(crate) is_direct: bool,
 }
@@ -66,6 +69,7 @@ impl<'p> ImagePaint<'p> {
             scale_mode,
             image_transform,
             scaling_factor,
+            turns,
             filters,
             is_video_poster,
             is_direct,
@@ -83,6 +87,7 @@ impl<'p> ImagePaint<'p> {
             asset_hash,
             node_id,
             placement,
+            turns: *turns,
             filters,
             is_direct: *is_direct,
         })
@@ -197,7 +202,8 @@ impl CpuTinySkiaBackend<'_> {
         };
         let sampling = (sampling, origin);
         let place = |levels| {
-            ImageSpace::sampled(node_to_canvas, node_size, levels, paint.placement, sampling)
+            let placed = (paint.placement, paint.turns);
+            ImageSpace::sampled(node_to_canvas, node_size, levels, placed, sampling)
         };
         let ImageSource {
             levels,

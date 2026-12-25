@@ -760,6 +760,7 @@ fn resolved_paint_kind(dl: &DisplayList, paint: &ResolvedPaint) -> DesignResult<
             scale_mode,
             image_transform,
             scaling_factor,
+            turns,
             filters,
             ..
         } => PaintKind::Image {
@@ -768,7 +769,7 @@ fn resolved_paint_kind(dl: &DisplayList, paint: &ResolvedPaint) -> DesignResult<
             image_transform: *image_transform,
             scaling_factor: *scaling_factor,
             filters: *filters,
-            rotation: 0.0,
+            rotation: turns.degrees(),
         },
     })
 }

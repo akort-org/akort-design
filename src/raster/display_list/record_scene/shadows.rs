@@ -328,6 +328,24 @@ pub(super) fn report_gaussian(
     ctx.emit_diag("BlurKernelApproximation", node.id.as_str(), message)
 }
 
+/// Reports the inner shadows of strokes that surround no outline.
+pub(super) fn report_inner_shadows_of_lines(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    is_stroked: bool,
+) -> DesignResult<()> {
+    for (effect, drawn) in node.effects.iter().enumerate() {
+        if is_stroked && drawn.visible && matches!(drawn.kind, EffectKind::InnerShadow { .. }) {
+            let message = format!(
+                "effect {} (inner shadow) is not drawn, because this layer has strokes but no outline",
+                effect + 1
+            );
+            ctx.emit_diag("UndrawnEffect", node.id.as_str(), message)?;
+        }
+    }
+    Ok(())
+}
+
 /// Names the one shape that casts each of the drop shadows of a node without a fill, which never spread.
 pub(super) fn settle_lone_shadows(
     ctx: &mut RecordContext<'_>,
@@ -443,6 +461,35 @@ pub(super) fn settle_stroked_shadows(
         ctx.builder
             .set_drop_shadow(command, source, spread, is_cut_by_clip)?;
         if shadow.is_blurred() && !is_exact_radius(shadow.radius) {
+            report_gaussian(ctx, node, effect)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lets the inner shadows of a node without a fill fall into `silhouette`, which is what its strokes cover.
+pub(super) fn settle_shadows_in_strokes(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    silhouette: EffectSource,
+    shadows: &[RecordedShadow],
+) -> DesignResult<()> {
+    for &RecordedShadow { command, effect } in shadows {
+        let Some(shadow) = node.effects.get(effect).and_then(ShadowShape::of) else {
+            continue;
+        };
+        ctx.builder.set_shadow_source(command, silhouette)?;
+        let spread = painted_spread(node, shadow.spread);
+        if spread != 0.0 {
+            let message = format!(
+                "the spread of effect {} (inner shadow) in the strokes of this layer only comes close to Figma's",
+                effect + 1
+            );
+            ctx.emit_diag("ShadowSpreadApproximated", node.id.as_str(), message)?;
+        }
+        let is_exact =
+            has_lattice(silhouette, shadow.radius, spread) && is_exact_radius(shadow.radius);
+        if shadow.is_blurred() && !is_exact {
             report_gaussian(ctx, node, effect)?;
         }
     }

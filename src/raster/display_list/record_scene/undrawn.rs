@@ -8,7 +8,6 @@ use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::is_rect_like_kind;
 use super::closed_form::visible_strokes;
 use super::has_visible_fill;
-use super::shadows::is_container;
 use crate::raster::corner_radii::{radii_arr, stays_smooth};
 use crate::raster::geometry::is_whole_ellipse;
 
@@ -78,7 +77,7 @@ fn differing_effects(node: &NodeRecord) -> impl Iterator<Item = (&'static str, S
                 (!is_plain).then_some(("BackgroundBlurModeApproximated", message))
             }
             EffectKind::InnerShadow { .. }
-                if !has_fill && has_strokes && !is_container(node) =>
+                if node.kind == NodeKind::BooleanOperation && !has_fill && has_strokes =>
             {
                 let message = format!(
                     "effect {at} (inner shadow) falls into the outline of this layer, not into its strokes"
@@ -253,7 +252,9 @@ mod tests {
         let mut ring = node("root", NodeKind::Rectangle, BOX, &[]);
         ring.strokes = vec![stroke];
         ring.effects = inner(0.0);
-        assert_eq!(codes(ring.clone()), ["InnerShadowApproximated"]);
+        assert!(codes(ring.clone()).is_empty());
+        ring.effects = inner(3.0);
+        assert_eq!(codes(ring.clone()), ["ShadowSpreadApproximated"]);
         ring.fills = vec![solid(0.5)];
         assert!(codes(ring).is_empty());
 

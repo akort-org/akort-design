@@ -55,8 +55,9 @@ pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
     PaintedCaster, ShadowBody, blends_shadows, empty_source, has_visible_effect, has_visible_fill,
     is_container, is_unclipped_frame, mark_layered, painted_caster, push_drop_shadows,
-    push_inner_shadows, record_node_strokes, report_gaussian, settle_lone_shadows, settle_shadows,
-    settle_stroked_shadows, shadow_body, shadow_source, stroked_cutout,
+    push_inner_shadows, record_node_strokes, report_gaussian, report_inner_shadows_of_lines,
+    settle_lone_shadows, settle_shadows, settle_shadows_in_strokes, settle_stroked_shadows,
+    shadow_body, shadow_source, stroked_cutout,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -707,14 +708,25 @@ fn record_node_content(
         ctx.builder
             .enclose_commands(layer_start, plain_layer(), PaintCmd::PopIsolatedLayer)?;
     }
-    if (has_shape_body || body == ShadowBody::Content)
-        && has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }))
-        && let Some(source) = shadow_source(ctx, body, &mut shape, world_ts)?
-    {
+    let has_inner = (has_shape_body || body == ShadowBody::Content)
+        && has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }));
+    let inner_source = if has_inner {
+        shadow_source(ctx, body, &mut shape, world_ts)?
+    } else {
+        report_inner_shadows_of_lines(ctx, node, pending_strokes.is_some())?;
+        None
+    };
+    // Without a fill it falls into the strokes and thus lies on them.
+    let falls_into_strokes = matches!(caster, Some(PaintedCaster::Strokes(_)));
+    if let Some(source) = inner_source.filter(|_| !falls_into_strokes) {
         shadows.extend(push_inner_shadows(ctx, node, source)?);
     }
     let strokes_start = ctx.builder.commands.len();
     record_node_strokes(ctx, node, frame, &mut shape, pending_strokes)?;
+    let strokes = strokes_start..ctx.builder.commands.len();
+    if let Some(source) = inner_source.filter(|_| falls_into_strokes) {
+        shadows.extend(push_inner_shadows(ctx, node, source)?);
+    }
     if shadows.is_empty() {
         return Ok(());
     }
@@ -723,13 +735,12 @@ fn record_node_content(
         ShadowBody::Content => None,
     };
     if let Some(caster) = caster
-        && drop_shadows > 0
+        && (drop_shadows > 0 || falls_into_strokes)
     {
         let fill = match caster {
             PaintedCaster::ShapeAndStrokes(_) => own_shape,
             PaintedCaster::Strokes(_) => None,
         };
-        let strokes = strokes_start..ctx.builder.commands.len();
         let source =
             match record_silhouette(ctx, node, fill, strokes.clone(), SilhouetteUse::Shadow)? {
                 Some(source) => source,
@@ -739,6 +750,9 @@ fn record_node_content(
         mark_layered(ctx, strokes, fills, &shadows[..drop_shadows]);
         let inner = shadows.split_off(drop_shadows);
         settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
+        if falls_into_strokes {
+            return settle_shadows_in_strokes(ctx, node, source, &inner);
+        }
         shadows = inner;
     }
     let (source, content) = if body == ShadowBody::Shape {

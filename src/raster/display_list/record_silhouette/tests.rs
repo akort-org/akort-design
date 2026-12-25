@@ -179,6 +179,32 @@ fn strokes_of_an_unfilled_frame_cast_its_shadow() {
 }
 
 #[test]
+fn without_a_fill_an_inner_shadow_falls_into_the_strokes_and_lies_on_them() {
+    let mut root = shadowed(NodeKind::Rectangle, &[], 0.0);
+    root.strokes = vec![Stroke {
+        paint: solid(1.0),
+        weight: 2.0,
+        align: StrokeAlign::Inside,
+        ..Stroke::default()
+    }];
+    let tags = |list: &DisplayList| {
+        let mut tags = command_tags(list);
+        tags.retain(|tag| ["stroke", "inner"].contains(tag));
+        tags
+    };
+    let list = record(vec![root.clone()]);
+    let [_, (inner, _)] = shadows(&list);
+    assert!(matches!(inner, EffectSource::Boolean(_)), "{inner:?}");
+    assert_eq!(tags(&list), ["stroke", "inner"]);
+
+    root.fills = vec![solid(1.0)];
+    let list = record(vec![root]);
+    let [_, (inner, _)] = shadows(&list);
+    assert_eq!(path_box(&list, inner), [10.0, 20.0, 50.0, 50.0]);
+    assert_eq!(tags(&list), ["inner", "stroke"]);
+}
+
+#[test]
 fn spread_keeps_the_angles_and_the_share_of_the_hole_of_an_arc() {
     let mut root = shadowed(NodeKind::Ellipse, &[], 4.0);
     root.fills = vec![solid(1.0)];

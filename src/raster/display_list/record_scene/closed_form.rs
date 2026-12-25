@@ -278,12 +278,17 @@ pub(super) fn lone_child_shape(
     let node = child.node.as_ref();
     let is_solid =
         |paint: &Paint| matches!(paint.kind, PaintKind::Solid { .. }) && is_plain(paint.blend_mode);
+    // Read from Figma's cells `child-image*` in `P1-images-2`, where the frame clips nothing.
+    let is_known = |paint: &Paint| {
+        let is_picture = matches!(paint.kind, PaintKind::Image { .. });
+        is_solid(paint) || (is_picture && is_plain(paint.blend_mode))
+    };
     let mut paints = node.fills.iter().filter(|fill| is_visible_paint(fill));
     // Open: no golden shows other paints, effects or modes of such a child, nor one within another frame.
     let is_plain_shape = matches!(
         node.kind,
         NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Ellipse
-    ) && paints.all(is_solid)
+    ) && paints.all(is_known)
         && visible_strokes(node).all(|stroke| is_solid(&stroke.paint))
         && is_plain(node.blend_mode)
         && !node.is_mask

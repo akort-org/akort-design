@@ -362,6 +362,10 @@ fn a_frame_without_a_fill_takes_it_from_one_rect_or_circle_wherever_it_lies() {
     assert_eq!(form(round.clone()), Some(([0.0, 0.0, 40.0, 30.0], 4.0)));
     round.corner_radii.top_left = 9.0;
     assert_eq!(form(round), None);
+    // Read from Figma's cells `child-image*` in `P1-images-2`.
+    let mut picture = cover.clone();
+    picture.fills = vec![image()];
+    assert_eq!(form(picture), Some(([0.0, 0.0, 40.0, 30.0], 0.0)));
     let mut faint = cover.clone();
     faint.fills[0].opacity = 0.5;
     assert!(form(faint.clone()).is_some());

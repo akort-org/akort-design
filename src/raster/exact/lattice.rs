@@ -515,6 +515,16 @@ impl LatticeShadow {
 
     /// What the given canvas texels read.
     pub fn tables(&self, columns: Range<i32>, rows: Range<i32>) -> LatticeTables {
+        self.tables_of(0..PASS_COUNT, columns, rows)
+    }
+
+    /// The same for some of the passes; the cells of the others say nothing.
+    pub fn tables_of(
+        &self,
+        passes: Range<usize>,
+        columns: Range<i32>,
+        rows: Range<i32>,
+    ) -> LatticeTables {
         let across = TilePart::all(columns, self.lattice);
         let down = TilePart::all(rows, self.lattice);
         let width = |parts: &[TilePart]| parts.iter().map(TilePart::len).sum::<usize>();
@@ -536,7 +546,7 @@ impl LatticeShadow {
                 .flat_map(|part| part.steps(self.lattice))
                 .collect(),
         };
-        for pass in 0..PASS_COUNT {
+        for pass in passes {
             let shares = self.sample_shares(pass);
             // Straight edges give the same tile many times over.
             let mut above: Vec<Option<BlurredTile>> = vec![None; across.len()];

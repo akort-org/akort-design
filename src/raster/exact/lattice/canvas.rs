@@ -126,7 +126,7 @@ impl CanvasAxis {
 
 type Pixel = [u8; 4];
 
-/// The blurred and weighed canvas of every pass in the cells of two axes.
+/// The blurred and weighed canvas in the cells of two axes.
 #[derive(Debug)]
 pub struct BlurredCanvas {
     stride: usize,
@@ -144,12 +144,12 @@ impl BlurredCanvas {
             + across * size_of::<Pixel>()
     }
 
-    /// `texel` is the canvas at the texel of a column and a row that the axes read; if it `is_opaque`, its alpha is what weighs.
+    /// Of some passes; the cells of the others say nothing. `texel` is the canvas at the texel of a column and a row that the axes read; if it `is_opaque`, its alpha is what weighs.
     pub fn new(
         lattice: Lattice,
         [across, down]: [&CanvasAxis; 2],
         is_opaque: bool,
-        mode: FigmaRounding,
+        (passes, mode): (Range<usize>, FigmaRounding),
         texel: impl Fn(i32, i32) -> Pixel,
     ) -> Self {
         let tent = lattice.tent();
@@ -157,7 +157,7 @@ impl BlurredCanvas {
         let mut cells = vec![[[0; 4]; PASS_COUNT]; stride * down.samples.len()];
         let mut half: Vec<Pixel> = Vec::with_capacity(cells.len());
         let mut hard: Vec<Pixel> = vec![[0; 4]; stride];
-        for pass in 0..PASS_COUNT {
+        for pass in passes {
             half.clear();
             for y in down.samples.iter().map(|texels| texels[pass]) {
                 if y == [None; 2] {
@@ -344,8 +344,13 @@ mod tests {
             let (lattice, axis) = axis(is_straight, is_in_round_clip);
             assert!(axis.read.start >= 100 && axis.read.end <= 300);
             for is_opaque in [false, true] {
-                let blurred =
-                    BlurredCanvas::new(lattice, [&axis, &axis], is_opaque, PLUGIN, |_, _| color);
+                let blurred = BlurredCanvas::new(
+                    lattice,
+                    [&axis, &axis],
+                    is_opaque,
+                    (0..PASS_COUNT, PLUGIN),
+                    |_, _| color,
+                );
                 for at in [0, 1, 100, 199] {
                     for pass in 0..PASS_COUNT {
                         let found =
@@ -366,7 +371,13 @@ mod tests {
     fn hidden_texels_weigh_nothing_where_the_alpha_of_the_canvas_says_so() {
         let (lattice, axis) = axis(true, true);
         let texel = |x: i32, _| if x < 200 { [0; 4] } else { [9, 90, 180, 255] };
-        let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, PLUGIN, texel);
+        let blurred = BlurredCanvas::new(
+            lattice,
+            [&axis, &axis],
+            true,
+            (0..PASS_COUNT, PLUGIN),
+            texel,
+        );
         let color = blurred
             .row(&axis.steps[50])
             .evaluate(&axis.steps[100], 0, PLUGIN);
@@ -382,7 +393,13 @@ mod tests {
             (true, false) => [200, 200, 200, 255],
             (false, false) => [0; 4],
         };
-        let blurred = BlurredCanvas::new(lattice, [&axis, &axis], true, PLUGIN, texel);
+        let blurred = BlurredCanvas::new(
+            lattice,
+            [&axis, &axis],
+            true,
+            (0..PASS_COUNT, PLUGIN),
+            texel,
+        );
         let [left, right] = [40, 180].map(|x| {
             let rows = (60..140).map(|y| {
                 blurred

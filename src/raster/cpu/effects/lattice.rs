@@ -64,7 +64,8 @@ impl CpuTinySkiaBackend<'_> {
         let [first_column, first_row] =
             [region.min_x + left, region.min_y + top].map(|texel| texel as i32);
         let (columns, lines) = (region.width() as i32, region.height() as i32);
-        let tables = found.lattice.tables(
+        let tables = found.lattice.tables_of(
+            self.passes.range(),
             first_column..first_column + columns,
             first_row..first_row + lines,
         );

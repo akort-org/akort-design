@@ -224,6 +224,7 @@ fn upload_tables(
     let align = session.default_alignment(UploadKind::Storage);
     if let Some(turned) = tables.turned {
         let TurnedTent {
+            texel: _,
             middle: [x, y],
             axis: [cos, sin],
             half: [width, height],
@@ -267,6 +268,7 @@ fn write_uniform(
     let [r, g, b, a] = [color.r, color.g, color.b, color.a].map(|v| v.clamp(0.0, 1.0));
     out.write_vec4_f32([r * a, g * a, b * a, a])?;
     let first = [tables.first_column, tables.first_row];
+    let first = tables.turned.map_or(first, |turned| turned.texel);
     for value in origin.into_iter().chain(first) {
         out.write_i32(value)?;
     }

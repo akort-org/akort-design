@@ -3,7 +3,7 @@
 struct TentUniform {
     color: vec4<f32>,  // premultiplied
     origin: vec2<i32>, // root texel of the frame's first pixel
-    first: vec2<i32>,  // root texel of the first column and the first row in `lines`
+    first: vec2<i32>,  // root texel of the first column and the first row in `lines`, or `TurnedTent::texel`
     columns: u32,
     kind: u32,
     blend_mode: u32, // `pack.rs::blend_id`
@@ -71,7 +71,7 @@ fn turned_along(along: vec2<f32>, across: vec2<f32>, corner: f32) -> f32 {
 }
 
 // `TurnedTent::coverage` in tent.rs.
-fn turned_coverage(at: vec2<u32>, s: u32) -> f32 {
+fn turned_coverage(at: vec2<i32>, s: u32) -> f32 {
     var offsets = array(
         vec2<f32>(6.0, 2.0),
         vec2<f32>(14.0, 6.0),
@@ -98,13 +98,13 @@ fn turned_coverage(at: vec2<u32>, s: u32) -> f32 {
 
 // The strength of the shadow at sample `s` of a root texel.
 fn evaluate(texel: vec2<i32>, s: u32) -> f32 {
-    let at = vec2<u32>(texel - u.first);
     if u.kind == KIND_TURNED {
-        return turned_coverage(at, s);
+        return turned_coverage(texel - u.first, s);
     }
     if u.kind == KIND_TURNED_INNER {
-        return 1.0 - turned_coverage(at, s);
+        return 1.0 - turned_coverage(texel - u.first, s);
     }
+    let at = vec2<u32>(texel - u.first);
     let column = at.x * SAMPLES + s;
     let row = (u.columns + at.y) * SAMPLES + s;
     let is_beside = lines[column].centre_distance > lines[row].centre_distance;

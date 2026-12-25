@@ -61,6 +61,8 @@ impl Turn {
 /// A turned shape as the shader gets it: `middle` in texels from the first one, all else in blur radii.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnedTent {
+    /// The texel of the canvas from which `middle` counts, the same for every window.
+    pub texel: [i32; 2],
     pub middle: [f32; 2],
     pub axis: [f32; 2],
     pub half: [f32; 2],
@@ -328,7 +330,7 @@ impl TentShadow {
     /// The lines for the visible texels; both ranges are absolute canvas positions.
     pub fn tables(&self, columns: Range<i32>, rows: Range<i32>) -> TentTables {
         if let Some(turn) = self.turn {
-            let first = [columns.start, rows.start];
+            let texel = turn.middle.map(|v| v.floor() as i32);
             let unit = |v: f64| (v / self.blur_radius) as f32;
             return TentTables {
                 kind: self.kind,
@@ -337,7 +339,8 @@ impl TentShadow {
                 columns: vec![[EMPTY_LINE; PASS_COUNT]; columns.len()],
                 rows: vec![[EMPTY_LINE; PASS_COUNT]; rows.len()],
                 turned: Some(TurnedTent {
-                    middle: [0, 1].map(|at: usize| (turn.middle[at] - f64::from(first[at])) as f32),
+                    texel,
+                    middle: [0, 1].map(|at: usize| (turn.middle[at] - f64::from(texel[at])) as f32),
                     axis: turn.axis.map(unit),
                     half: [self.x.half(), self.y.half()].map(unit),
                     corner_radius: unit(self.corner_radius),
@@ -402,8 +405,7 @@ impl TentTables {
     /// The strength at one sample inside the table's ranges, in the shader's f32 steps.
     pub fn evaluate(&self, column: i32, row: i32, pass: usize) -> f32 {
         if let Some(turned) = &self.turned {
-            let at = [column - self.first_column, row - self.first_row];
-            let coverage = turned.coverage(at, SAMPLE_OFFSETS_SIXTEENTHS[pass]);
+            let coverage = turned.coverage([column, row], SAMPLE_OFFSETS_SIXTEENTHS[pass]);
             return match self.kind {
                 TentKind::Drop => coverage,
                 TentKind::Inner => 1.0 - coverage,
@@ -452,8 +454,10 @@ fn evaluate_lines(kind: TentKind, column: &TentLine, row: &TentLine) -> f32 {
 impl TurnedTent {
     /// The formula of [`TentShadow::reference`] for a sample of a texel, in the steps of `turned_coverage` in tent.wgsl; an inner shadow is what it leaves.
     fn coverage(&self, texel: [i32; 2], sixteenths: [u8; 2]) -> f32 {
-        let [dx, dy] = [0, 1]
-            .map(|at: usize| texel[at] as f32 + f32::from(sixteenths[at]) / 16.0 - self.middle[at]);
+        let [dx, dy] = [0, 1].map(|at: usize| {
+            let from = (texel[at] - self.texel[at]) as f32;
+            from + f32::from(sixteenths[at]) / 16.0 - self.middle[at]
+        });
         let [cos, sin] = self.axis;
         let across = dx * cos + dy * sin;
         let down = dy * cos - dx * sin;

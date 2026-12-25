@@ -135,6 +135,7 @@ mod tests {
             is_rect: true,
             is_in_round_clip: false,
             cut: None,
+            ink: None,
         };
         let clipped_glass = |isolated: bool| {
             list(|b| {

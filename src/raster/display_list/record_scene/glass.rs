@@ -9,8 +9,9 @@ use super::super::record_fills::is_visible_paint;
 use super::super::record_silhouette::{SilhouetteUse, box_of_silhouette, record_silhouette};
 use super::super::record_strokes::is_rect_like_kind;
 use super::super::{BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId};
+use super::child_boxes::scene_box;
 use super::shadows::{has_visible_fill, report_gaussian};
-use super::{ShapePath, is_rect};
+use super::{NodeFrame, ShapePath, is_rect};
 
 /// The radius of each background blur that shows, with the index of its effect.
 pub(super) fn visible_background_blurs(
@@ -83,6 +84,7 @@ pub(super) fn collect_background_blurs(
             is_rect: is_plain_rect(node) && is_upright_glass(transform),
             is_in_round_clip,
             cut: None,
+            ink: None,
         })
         .collect())
 }
@@ -106,10 +108,31 @@ fn blurs_of(command: &mut PaintCmd) -> &mut [BgBlurSpec] {
     }
 }
 
+/// The box that a blur reads around what a node shows in, and the box of that if it is another one.
+///
+/// A text blurs all of its layout box. Open: no golden shows letters that leave it, so the box holds them as well.
+fn blur_boxes(
+    node: &NodeRecord,
+    frame: NodeFrame,
+    shown: [f32; 4],
+) -> ([f32; 4], Option<[f32; 4]>) {
+    if !matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+        return (shown, None);
+    }
+    let [x0, y0, x1, y1] = scene_box(&frame.world_ts, frame.w, frame.h);
+    let whole = [
+        x0.min(shown[0]),
+        y0.min(shown[1]),
+        x1.max(shown[2]),
+        y1.max(shown[3]),
+    ];
+    (whole, Some(shown))
+}
+
 /// Lets the blurs of a node, whose commands begin at `start`, show in what these paint, and read only the box of that.
 pub(super) fn settle_content_blurs(
     ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
+    (node, frame): (&NodeRecord, NodeFrame),
     start: usize,
 ) -> DesignResult<()> {
     if visible_background_blurs(node).next().is_none() || !shows_in_content(node) {
@@ -129,16 +152,9 @@ pub(super) fn settle_content_blurs(
     let Some(shown) = box_of_silhouette(&ctx.builder, cut) else {
         return Ok(());
     };
-    if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
-        let message = "the background blur of a text is approximate towards its edges: it reads the box of the letters, and Figma one a little larger";
-        ctx.emit_diag(
-            "BlurContentApproximated",
-            node.id.as_str(),
-            message.to_owned(),
-        )?;
-    }
+    let (whole, ink) = blur_boxes(node, frame, shown);
     let is_rect = is_one_rect(ctx, cut);
-    let path = ctx.builder.push_path(PathData::rect(shown))?;
+    let path = ctx.builder.push_path(PathData::rect(whole))?;
     for command in ctx.builder.commands.iter_mut().skip(start) {
         for blur in blurs_of(command)
             .iter_mut()
@@ -150,6 +166,7 @@ pub(super) fn settle_content_blurs(
                 transform: Transform2D::identity(),
                 is_rect,
                 cut: Some(cut),
+                ink,
                 ..*blur
             };
         }

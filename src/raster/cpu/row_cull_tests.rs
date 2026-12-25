@@ -194,6 +194,7 @@ fn blurred_scene() -> DisplayList {
                 is_rect: true,
                 is_in_round_clip: false,
                 cut: None,
+                ink: None,
             };
             s.cmd(PaintCmd::BackgroundBlur { spec, opacity: 0.9 });
         }

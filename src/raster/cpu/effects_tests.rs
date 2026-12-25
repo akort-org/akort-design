@@ -66,6 +66,7 @@ fn glass(b: &mut DisplayListBuilder, xywh: [f32; 4]) {
         is_rect: true,
         is_in_round_clip: false,
         cut: None,
+        ink: None,
     };
     b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
         .unwrap();
@@ -183,6 +184,7 @@ fn a_boolean_cuts_what_a_background_blur_shows() {
                 is_rect: true,
                 is_in_round_clip: false,
                 cut: is_cut.then_some(EffectSource::Boolean(cut)),
+                ink: None,
             };
             b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
                 .unwrap();

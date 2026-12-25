@@ -75,11 +75,12 @@ impl Redrawn {
         let (size, eff_scale) = (session.target_size, session.eff_scale);
         let toucher = |list, area| Toucher::new(list, ts, eff_scale, size, area);
         // Less than any px, so that what only touches the box is left out.
+        let ink = spec.ink.map_or(seen, |ink| ink.map(f64::from));
         let box_of = [
-            seen[0] + SLIVER,
-            seen[1] + SLIVER,
-            seen[2] - SLIVER,
-            seen[3] - SLIVER,
+            seen[0].max(ink[0]) + SLIVER,
+            seen[1].max(ink[1]) + SLIVER,
+            seen[2].min(ink[2]) - SLIVER,
+            seen[3].min(ink[3]) - SLIVER,
         ];
         // Beside each side of the box; only what lies there and in the box, too, is ever read of what is beyond.
         let beside = [0, 1, 2, 3].map(|side: usize| {

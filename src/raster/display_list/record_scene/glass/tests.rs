@@ -128,3 +128,26 @@ fn a_glass_with_a_gradient_is_no_plain_rectangle() {
         assert_eq!(record(vec![root]).1.is_rect, is_rect);
     }
 }
+
+/// Read from the cells `bb-text` of `BL3-glass` and `P2-text-5`, whose letters end 3 and 5 before their box.
+#[test]
+fn a_text_blurs_its_box_and_sees_what_its_letters_touch() {
+    let frame = NodeFrame {
+        world_ts: Transform2D {
+            m02: 22.0,
+            m12: 62.0,
+            ..Transform2D::identity()
+        },
+        abs_origin: (22.0, 62.0),
+        w: 140.0,
+        h: 60.0,
+    };
+    let letters = [23.5, 70.0, 135.0, 110.0];
+    let of = |kind| blur_boxes(&node("n", kind, BOX, &[]), frame, letters);
+    let layout = [22.0, 62.0, 162.0, 122.0];
+    assert_eq!(of(NodeKind::Text), (layout, Some(letters)));
+    assert_eq!(of(NodeKind::Frame), (letters, None));
+    let wide = [20.0, 70.0, 135.0, 110.0];
+    let found = blur_boxes(&node("n", NodeKind::Text, BOX, &[]), frame, wide);
+    assert_eq!(found, ([20.0, 62.0, 162.0, 122.0], Some(wide)));
+}

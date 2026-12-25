@@ -154,7 +154,13 @@ impl CpuTinySkiaBackend<'_> {
         let [_, _, width, height] = dl.crop_bounds;
         let size = [width, height].map(|side| (side * self.eff_scale).ceil().max(1.0) as u32);
         // Less than any px, so that what only touches the box is left out.
-        let box_of = [x0 + SLIVER, y0 + SLIVER, x1 - SLIVER, y1 - SLIVER];
+        let ink = blur.ink.map_or(seen, |ink| ink.map(f64::from));
+        let box_of = [
+            x0.max(ink[0]) + SLIVER,
+            y0.max(ink[1]) + SLIVER,
+            x1.min(ink[2]) - SLIVER,
+            y1.min(ink[3]) - SLIVER,
+        ];
         // Beside each side of the box; only what lies there and in the box, too, is ever read of what is beyond.
         let beside = [0, 1, 2, 3].map(|side: usize| {
             let mut strip = around;

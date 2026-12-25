@@ -401,6 +401,7 @@ fn display_list_reservation_covers_allocated_capacity() {
         is_rect: true,
         is_in_round_clip: false,
         cut: None,
+        ink: None,
     };
     for _ in 0..3 {
         let layer = PaintCmd::PushIsolatedLayer {

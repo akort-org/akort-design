@@ -118,6 +118,8 @@ pub(super) struct ResolvedBgBlur {
     pub(super) is_in_round_clip: bool,
     /// See `BgBlurSpec::cut`.
     pub(super) cut: Option<EffectSource>,
+    /// See `BgBlurSpec::ink`.
+    pub(super) ink: Option<[f32; 4]>,
 }
 
 impl ResolvedBgBlur {

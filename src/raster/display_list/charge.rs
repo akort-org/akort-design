@@ -548,6 +548,7 @@ mod tests {
             is_rect: true,
             is_in_round_clip: false,
             cut: None,
+            ink: None,
         };
         let stroke = StrokeSpec {
             weight: 1.0,

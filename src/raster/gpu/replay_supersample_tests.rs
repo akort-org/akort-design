@@ -214,6 +214,7 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
             is_rect: true,
             is_in_round_clip: false,
             cut: None,
+            ink: None,
         },
         opacity: 1.0,
     }]);

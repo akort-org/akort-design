@@ -464,7 +464,7 @@ fn record_composited_node(
 ) -> DesignResult<()> {
     let start = ctx.builder.commands.len();
     record_layers_and_content(ctx, occ, frame)?;
-    settle_content_blurs(ctx, occ.node.as_ref(), start)
+    settle_content_blurs(ctx, (occ.node.as_ref(), frame), start)
 }
 
 fn record_layers_and_content(

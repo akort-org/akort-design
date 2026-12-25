@@ -240,6 +240,7 @@ impl Scene<'_> {
             } else {
                 None
             },
+            ink: None,
         }
     }
 

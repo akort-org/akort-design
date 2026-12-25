@@ -209,6 +209,8 @@ pub struct BgBlurSpec {
     pub is_in_round_clip: bool,
     /// What the blur shows in, if that is not the path, which then is only its box.
     pub cut: Option<EffectSource>,
+    /// The box in the scene that what lies behind has to touch to count, if that is not the box of the path.
+    pub ink: Option<[f32; 4]>,
 }
 
 /// Premultiplied sRGB RGBA8 pixels, row-major without padding.

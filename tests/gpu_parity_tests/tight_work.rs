@@ -295,6 +295,7 @@ fn layers_over_a_tight_region_show_the_bytes_of_layers_over_the_canvas() {
             is_rect: true,
             is_in_round_clip: false,
             cut: None,
+            ink: None,
         },
         opacity: 1.0,
     };

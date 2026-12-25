@@ -5,6 +5,7 @@ mod internal_components_syntax;
 mod lexer_parser;
 mod limits_regressions;
 mod nodes_paints;
+mod proportions;
 mod text_links;
 mod text_lists;
 mod token_semantics;

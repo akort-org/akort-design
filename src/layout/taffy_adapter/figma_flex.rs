@@ -54,7 +54,7 @@ impl Anchor {
     }
 }
 
-fn layout_error(err: TaffyError) -> DesignError {
+pub(super) fn layout_error(err: TaffyError) -> DesignError {
     DesignError::Layout(err.to_string())
 }
 

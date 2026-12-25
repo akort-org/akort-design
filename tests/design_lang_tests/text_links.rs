@@ -7,14 +7,14 @@ use akort_design::ir::{
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::traits::{DesignFormatter, DesignParser};
 
-fn try_parse(body: &str) -> DesignResult<AkDesignDocument> {
+pub(crate) fn try_parse(body: &str) -> DesignResult<AkDesignDocument> {
     let source = format!("design \"T\" version=1 {{\n  page \"P\" id=\"p\" {{\n{body}\n  }}\n}}\n");
     let module = AkDesignParser::new().parse(&source, ParseMode::Strict)?;
     Ok(module.document)
 }
 
 /// The document of `body`, which its written form gives again.
-fn parse(body: &str) -> (AkDesignDocument, String) {
+pub(crate) fn parse(body: &str) -> (AkDesignDocument, String) {
     let doc = try_parse(body).unwrap_or_else(|err| panic!("{body}: {err}"));
     let text = AkDesignFormatter::new().format(&doc);
     let again = AkDesignParser::new().parse(&text, ParseMode::Strict);

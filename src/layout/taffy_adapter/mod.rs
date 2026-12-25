@@ -1,5 +1,6 @@
 mod apply_bindings;
 mod figma_flex;
+mod ratio;
 mod resolve_occ;
 mod style_map;
 mod transforms;
@@ -18,8 +19,9 @@ use taffy::{NodeId as TaffyNodeId, TaffyTree};
 
 use self::figma_flex::{
     equalize_grow_basis, in_flow_child_positions, keep_implicit_size, keep_stored_main_size,
-    resolve_main_size, settled_axes, style_inset_sums,
+    layout_error, resolve_main_size, settled_axes, style_inset_sums,
 };
+use self::ratio::settle_growing_ratios;
 use self::resolve_occ::with_layer_font_overrides;
 use self::style_map::{
     build_node_style, effective_text_sizing_h, effective_text_sizing_v, is_auto_layout,
@@ -108,6 +110,7 @@ pub(crate) fn compute_layout_of_roots(
         layouts: BTreeMap::new(),
         ancestors: BTreeSet::new(),
         stale,
+        has_ratios: false,
     };
 
     let wanted = |id: &&NodeId| roots.is_none_or(|roots| roots.contains(*id));
@@ -237,6 +240,8 @@ struct LayoutContext<'a> {
     layouts: BTreeMap<OccurrenceId, LayoutBox>,
     ancestors: BTreeSet<OccurrenceId>,
     stale: &'a BTreeSet<NodeId>,
+    /// Whether a layer built so far keeps a ratio.
+    has_ratios: bool,
 }
 
 impl<'a> LayoutContext<'a> {
@@ -466,23 +471,35 @@ impl<'a> LayoutContext<'a> {
             AvailableSpace::Definite(sanitize_non_neg(node.height))
         };
 
-        let mut measure_error: Option<DesignError> = None;
         let shaper = self.shaper;
-        taffy
-            .compute_layout_with_measure(
-                root_meta.taffy_id,
-                Size {
-                    width: avail_w,
-                    height: avail_h,
-                },
-                |inputs, _taffy_id, node_context, style| {
-                    measure_taffy_leaf(inputs, node_context, style, shaper, &mut measure_error)
-                },
-            )
-            .map_err(|e| DesignError::Layout(e.to_string()))?;
-
-        if let Some(err) = measure_error {
-            return Err(err);
+        let space = Size {
+            width: avail_w,
+            height: avail_h,
+        };
+        // Each run settles the ratios one level deeper.
+        let mut runs = 0;
+        loop {
+            let mut measure_error: Option<DesignError> = None;
+            taffy
+                .compute_layout_with_measure(
+                    root_meta.taffy_id,
+                    space,
+                    |inputs, _taffy_id, node_context, style| {
+                        measure_taffy_leaf(inputs, node_context, style, shaper, &mut measure_error)
+                    },
+                )
+                .map_err(layout_error)?;
+            if let Some(err) = measure_error {
+                return Err(err);
+            }
+            if !self.has_ratios || !settle_growing_ratios(&mut taffy, root_meta.taffy_id)? {
+                break;
+            }
+            runs += 1;
+            if runs > self.max_ast_depth {
+                let message = format!("the ratios of the layers in `{occ_id}` never settle");
+                return Err(DesignError::Layout(message));
+            }
         }
 
         self.extract_taffy_node(
@@ -534,6 +551,7 @@ impl<'a> LayoutContext<'a> {
             let node = &resolved_occ.node;
 
             let mut style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
+            self.has_ratios |= style.aspect_ratio.is_some();
 
             if let Some(al) = node
                 .auto_layout

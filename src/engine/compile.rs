@@ -11,8 +11,8 @@ use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
     LINK_TARGET_MISSING, PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, ParseMode,
     PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
-    ViewportSpec, check_text_fill_color_conflict, even_blur, extend_diagnostics_dedup,
-    link_target_missing, missing_link_targets,
+    ViewportSpec, assumed_ratios, check_text_fill_color_conflict, even_blur,
+    extend_diagnostics_dedup, link_target_missing, missing_link_targets,
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
@@ -853,6 +853,7 @@ impl DesignEngine {
             message: link_target_missing(target),
         }));
         diagnostics.extend(missing_envelope(&doc));
+        diagnostics.extend(assumed_ratios(&doc));
         let mut prepared = None;
         if let Some(resolved) = resolved_ref {
             let ctx = BakeContext {

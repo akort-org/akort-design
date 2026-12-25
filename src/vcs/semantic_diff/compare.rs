@@ -348,6 +348,7 @@ fn diff_node_pair(
         &h.layout_positioning_absolute,
     );
     push_prop_change(changes, key, "min_width", &b.min_width, &h.min_width);
+    push_prop_change(changes, key, "proportions", &b.proportions, &h.proportions);
     push_prop_change(changes, key, "max_width", &b.max_width, &h.max_width);
     push_prop_change(changes, key, "min_height", &b.min_height, &h.min_height);
     push_prop_change(changes, key, "max_height", &b.max_height, &h.max_height);

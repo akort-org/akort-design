@@ -5,6 +5,7 @@ mod links;
 mod nodes;
 mod paints_effects;
 mod primitives;
+mod proportions;
 mod props_overrides;
 mod stroke_looks;
 mod tokens_styles;

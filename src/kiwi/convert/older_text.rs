@@ -37,7 +37,16 @@ pub(super) fn completed(node: &NodeRecord, stored: &NodeRecord, level: u32) -> O
         if let (Some(own), Some(stored)) = (&mut own.text, &stored.text) {
             complete_text(own, stored);
         }
-        complete_overrides(&mut own.instance_overrides, &stored.instance_overrides);
+    }
+    if level < 8 {
+        if own.proportions.is_default() {
+            own.proportions = stored.proportions;
+        }
+        complete_overrides(
+            &mut own.instance_overrides,
+            &stored.instance_overrides,
+            level,
+        );
     }
     (own != *node).then_some(own)
 }
@@ -65,24 +74,25 @@ fn complete_text(own: &mut TextData, stored: &TextData) {
     }
 }
 
-/// What a layer override of an older text says of `layer`; `None` if it could not say any of it.
-fn older_layer(layer: &LayerOverride) -> Option<LayerOverride> {
-    let older = LayerOverride {
-        name: None,
-        locked: None,
-        text_box: None,
-        link: None,
+/// What a layer override of a text of this level says of `layer`; `None` if it could not say any of it.
+fn older_layer(layer: &LayerOverride, level: u32) -> Option<LayerOverride> {
+    let mut older = LayerOverride {
+        proportions: None,
         ..layer.clone()
     };
+    if level < 7 {
+        (older.name, older.locked) = (None, None);
+        (older.text_box, older.link) = (None, None);
+    }
     (!older.is_empty()).then_some(older)
 }
 
-/// Adds names, locks, text boxes, lists and links to the overrides of layers that the text still has.
-fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverride]) {
+/// Adds what the text had no words for to the overrides of layers that it still has.
+fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverride], level: u32) {
     let older = stored.iter().filter_map(|item| match &item.value {
         OverrideValue::Layer(layer) => Some(InstanceOverride {
             target_path: item.target_path.clone(),
-            value: OverrideValue::Layer(Box::new(older_layer(layer)?)),
+            value: OverrideValue::Layer(Box::new(older_layer(layer, level)?)),
         }),
         _ => Some(item.clone()),
     });
@@ -102,12 +112,15 @@ fn complete_overrides(own: &mut Vec<InstanceOverride>, stored: &[InstanceOverrid
         });
         match known {
             Some(own) => {
-                own.name = own.name.take().or_else(|| layer.name.clone());
-                own.locked = own.locked.or(layer.locked);
-                own.text_box = own.text_box.take().or_else(|| layer.text_box.clone());
-                own.link = own.link.take().or_else(|| layer.link.clone());
+                own.proportions = own.proportions.or(layer.proportions);
+                if level < 7 {
+                    own.name = own.name.take().or_else(|| layer.name.clone());
+                    own.locked = own.locked.or(layer.locked);
+                    own.text_box = own.text_box.take().or_else(|| layer.text_box.clone());
+                    own.link = own.link.take().or_else(|| layer.link.clone());
+                }
             }
-            None if older_layer(layer).is_none() => own.push(item.clone()),
+            None if older_layer(layer, level).is_none() => own.push(item.clone()),
             // The text could say this override, so it was taken away.
             None => {}
         }

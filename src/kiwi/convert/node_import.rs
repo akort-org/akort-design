@@ -32,6 +32,7 @@ use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_for, paint_from_kiwi, resolve_imported_image_hash};
 use super::pattern_sources;
+use super::proportions;
 use super::stroke_looks;
 use super::text::{links, lists, report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
@@ -971,6 +972,7 @@ pub(super) fn project_node_record_from_nc(
         max_width: layout.max_width,
         min_height: layout.min_height,
         max_height: layout.max_height,
+        proportions: proportions::from_node(nc),
         grid_placement: layout.grid_placement,
         text,
         vector,

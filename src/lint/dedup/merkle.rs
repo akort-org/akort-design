@@ -643,6 +643,9 @@ pub(super) fn hash_node_merkle(
     feed_opt_f32(&mut h, node.max_width);
     feed_opt_f32(&mut h, node.min_height);
     feed_opt_f32(&mut h, node.max_height);
+    if !node.proportions.is_default() {
+        feed_str(&mut h, &format!("{:?}", node.proportions));
+    }
     feed_opt_str(
         &mut h,
         node.grid_placement.map(|g| format!("{g:?}")).as_deref(),

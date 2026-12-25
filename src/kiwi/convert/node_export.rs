@@ -38,6 +38,7 @@ use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::older_text;
 use super::paints::export_node_fills_strokes_effects;
 use super::pattern_sources;
+use super::proportions;
 use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, raw_parent_pos,
     set_parent_index_on_nc, text_shaping_matches_raw_nc,
@@ -446,6 +447,8 @@ fn export_node_layout_and_shapes(
             ins(nc, key, kv([("value", v)]));
         }
     }
+    let states_lock = raw_nc.is_some_and(|raw| raw.field(proportions::LOCK).is_some());
+    proportions::write_node(nc, node.proportions, states_lock);
     if let Some(gp) = node.grid_placement {
         ins(nc, "gridRowSpan", KiwiValue::Uint(gp.row_span));
         ins(nc, "gridColumnSpan", KiwiValue::Uint(gp.col_span));

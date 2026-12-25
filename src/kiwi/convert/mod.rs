@@ -23,6 +23,7 @@ pub(crate) mod page_layers;
 mod paints;
 mod path_encode;
 mod pattern_sources;
+mod proportions;
 mod raw_match;
 mod render_facts;
 mod render_only;
@@ -152,6 +153,8 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "bordersTakeSpace",
     "minSize",
     "maxSize",
+    proportions::LOCK,
+    proportions::RATIO,
     "gridRows",
     "gridColumns",
     "gridRowsSizing",

@@ -92,6 +92,7 @@ pub(super) fn node_semantically_equal(
         && a.align_self == b.align_self
         && a.layout_positioning_absolute == b.layout_positioning_absolute
         && a.min_width == b.min_width
+        && a.proportions == b.proportions
         && a.max_width == b.max_width
         && a.min_height == b.min_height
         && a.max_height == b.max_height
@@ -786,6 +787,13 @@ pub(super) fn merge_three_nodes(
             &b.layout_positioning_absolute,
             &o.layout_positioning_absolute,
             &t.layout_positioning_absolute,
+        ),
+        proportions: state.merge_field(
+            key,
+            "proportions",
+            &b.proportions,
+            &o.proportions,
+            &t.proportions,
         ),
         min_width: state.merge_field(key, "min_width", &b.min_width, &o.min_width, &t.min_width),
         max_width: state.merge_field(key, "max_width", &b.max_width, &o.max_width, &t.max_width),

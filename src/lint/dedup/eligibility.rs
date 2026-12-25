@@ -181,6 +181,7 @@ fn check_arena_pair(
         || t.align_self != c.align_self
         || t.layout_positioning_absolute != c.layout_positioning_absolute
         || t.min_width != c.min_width
+        || t.proportions != c.proportions
         || t.max_width != c.max_width
         || t.min_height != c.min_height
         || t.max_height != c.max_height

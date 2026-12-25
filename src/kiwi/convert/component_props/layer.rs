@@ -11,6 +11,7 @@ use crate::ir::{
 use crate::kiwi::convert::layout::{
     align_to_child_align_self_wire, sizing_from_wire, sizing_to_wire,
 };
+use crate::kiwi::convert::proportions;
 use crate::kiwi::convert::text::{
     FontFaces, font_name_to_kiwi, font_style_name, infer_font_weight_and_italic,
     letter_spacing_from_kiwi, letter_spacing_to_kiwi, line_height_from_kiwi, line_height_to_kiwi,
@@ -74,6 +75,7 @@ pub(super) fn layer_from_row(
     let layer = LayerOverride {
         name: label(row, "name").map(Into::into),
         locked: row.field("locked").and_then(K::as_bool),
+        proportions: stated(proportions::from_row(row)),
         arc_data: arc_from_row(row),
         stroke_weight: float(row, "strokeWeight"),
         padding: stated(padding_from_row(row)),
@@ -380,6 +382,9 @@ fn row_fields(
     }
     if let Some(locked) = layer.locked {
         out.insert("locked".to_owned(), K::Bool(locked));
+    }
+    if let Some(proportions) = layer.proportions {
+        proportions::write_row(&mut out, proportions);
     }
     if let Some(arc) = layer.arc_data {
         let angles = [

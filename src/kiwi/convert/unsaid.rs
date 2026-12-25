@@ -13,7 +13,7 @@ struct Kind {
 }
 
 /// Everything that a node or an instance override can state and the importer does not read.
-const KINDS: [Kind; 9] = [
+const KINDS: [Kind; 8] = [
     Kind {
         code: "PrototypeNotInText",
         message: "prototype interactions, devices or scrolling cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone",
@@ -25,11 +25,6 @@ const KINDS: [Kind; 9] = [
             "scrollDirection",
             "scrollBehavior",
         ],
-    },
-    Kind {
-        code: "ProportionsNotInText",
-        message: "locked proportions or a target ratio cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone",
-        fields: &["proportionsConstrained", "targetAspectRatio"],
     },
     Kind {
         code: "VariantValuesNotInText",
@@ -192,7 +187,7 @@ mod tests {
     #[test]
     fn values_that_say_nothing_are_quiet() {
         let node = vec![
-            ("proportionsConstrained", KiwiValue::Bool(false)),
+            ("exportBackgroundDisabled", KiwiValue::Bool(false)),
             ("layoutGrids", KiwiValue::Array(Vec::new())),
             ("scrollDirection", word("NONE")),
             ("textTracking", KiwiValue::Float(0.0)),

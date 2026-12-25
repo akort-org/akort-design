@@ -19,6 +19,7 @@ mod override_keys;
 mod plugin_data;
 mod preserved_dirty_export;
 mod preserved_roundtrip;
+mod proportions;
 mod regressions_a;
 mod regressions_b;
 mod render_memory;

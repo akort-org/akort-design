@@ -249,6 +249,7 @@ fn full_layer_override_has_fixed_attribute_order() {
     let layer = LayerOverride {
         name: Some("a \"b\"".into()),
         locked: Some(true),
+        proportions: None,
         arc_data: Some(EllipseArc {
             start_angle: 0.0,
             end_angle: 1.5,

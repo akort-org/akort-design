@@ -11,7 +11,7 @@ use crate::lang::lexer::TokenKind;
 use super::Parser;
 use super::primitives::token_desc;
 
-const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list, link, link-to, link-new-tab";
+const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, lock-ratio, aspect-ratio, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list, link, link-to, link-new-tab";
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
@@ -221,6 +221,14 @@ impl<'a> Parser<'a> {
             match key.as_str() {
                 "name" => layer.name = Some(self.expect_string("layer name")?.into()),
                 "locked" => layer.locked = Some(self.expect_bool("locked")?),
+                "lock-ratio" => {
+                    layer.proportions.get_or_insert_default().locked =
+                        Some(self.expect_bool("lock-ratio")?);
+                }
+                "aspect-ratio" => {
+                    layer.proportions.get_or_insert_default().ratio =
+                        Some(self.parse_ratio_override()?);
+                }
                 "arc" => {
                     let vals = self.parse_f32_array(3, "arc")?;
                     layer.arc_data = Some(EllipseArc {

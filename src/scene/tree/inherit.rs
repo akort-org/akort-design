@@ -137,6 +137,7 @@ pub(super) fn inherit_component_properties(
     inst.max_width = inst.max_width.or(comp.max_width);
     inst.min_height = inst.min_height.or(comp.min_height);
     inst.max_height = inst.max_height.or(comp.max_height);
+    inst.proportions.ratio = inst.proportions.ratio.or(comp.proportions.ratio);
 
     let skip_fill_refs =
         skip_fill_inheritance || inst.style_refs.keys().any(|k| is_fill_style_key(k));

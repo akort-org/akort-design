@@ -306,6 +306,8 @@ pub struct LayerOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proportions: Option<crate::ir::ProportionsOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc_data: Option<EllipseArc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke_weight: Option<f32>,
@@ -329,6 +331,9 @@ impl LayerOverride {
     pub fn normalize(&mut self) {
         if let Some(arc) = &mut self.arc_data {
             arc.normalize();
+        }
+        if let Some(proportions) = &mut self.proportions {
+            proportions.normalize();
         }
         let mut floats = vec![&mut self.stroke_weight];
         if let Some(p) = &mut self.padding {
@@ -361,6 +366,7 @@ impl LayerOverride {
         }
         self.name.is_none()
             && self.locked.is_none()
+            && unset(&self.proportions)
             && self.arc_data.is_none()
             && self.stroke_weight.is_none()
             && unset(&self.padding)
@@ -416,6 +422,7 @@ impl LayerOverride {
         arc.into_iter()
             .flatten()
             .chain(self.stroke_weight)
+            .chain(self.proportions.iter().flat_map(|own| own.float_values()))
             .chain(padding.into_iter().flatten().flatten())
             .chain(spacing.into_iter().flatten().flatten())
             .chain(font.into_iter().flatten().flatten())
@@ -428,6 +435,9 @@ impl LayerOverride {
             node.name = name.to_string();
         }
         set_if_some(&mut node.locked, self.locked);
+        if let Some(proportions) = self.proportions {
+            proportions.apply_to(&mut node.proportions);
+        }
         if let Some(arc) = self.arc_data {
             node.ellipse_arc = Some(arc);
         }
@@ -638,6 +648,8 @@ pub struct NodeRecord {
     pub max_width: Option<f32>,
     pub min_height: Option<f32>,
     pub max_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "crate::ir::Proportions::is_default")]
+    pub proportions: crate::ir::Proportions,
     pub grid_placement: Option<GridPlacement>,
     pub text: Option<TextData>,
     pub vector: Option<VectorData>,
@@ -705,6 +717,7 @@ impl Default for NodeRecord {
             max_width: None,
             min_height: None,
             max_height: None,
+            proportions: crate::ir::Proportions::default(),
             grid_placement: None,
             text: None,
             vector: None,
@@ -798,6 +811,7 @@ impl NodeRecord {
             self.explicit_layout = ExplicitLayoutFields::default();
         }
         self.layout_grow = normalize_f32(self.layout_grow);
+        self.proportions.normalize();
         if let Some(v) = &mut self.min_width {
             *v = normalize_f32(*v);
         }

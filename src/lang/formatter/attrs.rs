@@ -5,13 +5,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::ir::{
-    BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, END_RADIUS, Effect,
-    EffectKind, EffectValue, EffectWord, GradientStop, HUE_METHODS, HueMethod,
+    AspectRatio, BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis,
+    END_RADIUS, Effect, EffectKind, EffectValue, EffectWord, GradientStop, HUE_METHODS, HueMethod,
     INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride, LayerFontOverride, LayerOverride,
     LayerTextBoxOverride, LetterSpacing, LineHeight, LinkOverride, MaskKind, NodeRecord,
     OverrideValue, PATTERN_ALIGNMENTS, PATTERN_TILES, Paint, PaintKind, PatternAlignment,
-    PatternTileType, PatternWords, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap,
-    StrokeJoin, TextAutoResize, TextRun, Transform2D, names_of, normalize_f32,
+    PatternTileType, PatternWords, PropertyValue, Proportions, RatioOverride, SizingMode, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, TextAutoResize, TextRun, Transform2D, names_of,
+    normalize_f32,
 };
 
 use super::module::{
@@ -84,6 +85,13 @@ pub(super) fn format_node_geometry_attrs<'a>(
         } else {
             format_token_shorthand(out, node, emitted_bindings, attr, stored_key);
         }
+    }
+    let Proportions { locked, ratio } = node.proportions;
+    if locked {
+        out.push_str(" lock-ratio=true");
+    }
+    if let Some(ratio) = ratio {
+        write_ratio(out, ratio);
     }
     if node.constraints.horizontal != ConstraintAxis::Min {
         let _ = write!(
@@ -670,6 +678,11 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
     }
 }
 
+fn write_ratio(out: &mut String, ratio: AspectRatio) {
+    let [width, height] = [ratio.width, ratio.height].map(fmt_f32);
+    let _ = write!(out, " aspect-ratio=[{width}, {height}]");
+}
+
 fn format_layer_override(out: &mut String, layer: &LayerOverride) {
     out.push_str(" layer {");
     let attrs_start = out.len();
@@ -678,6 +691,16 @@ fn format_layer_override(out: &mut String, layer: &LayerOverride) {
     }
     if let Some(locked) = layer.locked {
         let _ = write!(out, " locked={locked}");
+    }
+    if let Some(own) = layer.proportions {
+        if let Some(locked) = own.locked {
+            let _ = write!(out, " lock-ratio={locked}");
+        }
+        match own.ratio {
+            Some(RatioOverride::To(ratio)) => write_ratio(out, ratio),
+            Some(RatioOverride::None) => out.push_str(" aspect-ratio=none"),
+            None => {}
+        }
     }
     if let Some(arc) = layer.arc_data {
         let _ = write!(

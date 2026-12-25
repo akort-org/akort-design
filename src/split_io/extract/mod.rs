@@ -360,6 +360,7 @@ pub fn extract_component_with_limits(
         max_width: root_node.max_width,
         min_height: root_node.min_height,
         max_height: root_node.max_height,
+        proportions: root_node.proportions,
         grid_placement: root_node.grid_placement,
         component_id: Some(NodeId::new(format!("{alias}.{pascal_name}"))),
         slot_name: root_node.slot_name.clone(),

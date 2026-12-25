@@ -469,6 +469,8 @@ impl<'a> Parser<'a> {
             "slot" => node.slot_name = Some(self.expect_string("slot name")?),
             "visible" => node.visible = self.expect_bool("visible")?,
             "locked" => node.locked = self.expect_bool("locked")?,
+            "lock-ratio" => node.proportions.locked = self.expect_bool("lock-ratio")?,
+            "aspect-ratio" => node.proportions.ratio = Some(self.parse_aspect_ratio()?),
             "opacity" => {
                 if !self.take_token_binding(node, "opacity") {
                     node.opacity = self.expect_f32("opacity")?;

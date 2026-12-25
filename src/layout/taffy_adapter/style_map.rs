@@ -251,6 +251,8 @@ pub(super) fn build_node_style(
         }
     }
 
+    let follows_ratio = follow_ratio(&mut style, node, parent_ctx, [fill_h, fill_v]);
+
     if !ignore_min_max {
         let empty_grow_frame =
             node.kind == NodeKind::Frame && node.children.is_empty() && node.layout_grow > 0.0;
@@ -298,6 +300,7 @@ pub(super) fn build_node_style(
     // Figma never widens a hugging parent for a filling child: the child takes only what is left.
     if let Some(parent) = parent_ctx
         && parent.main_size.is_known()
+        && !follows_ratio
     {
         match parent.layout.mode {
             LayoutMode::Horizontal if fill_h && eff_h != SizingMode::Hug => {
@@ -310,6 +313,51 @@ pub(super) fn build_node_style(
         }
     }
     Ok(style)
+}
+
+/// Lets one side of a layer with a ratio follow the side that fills the parent; if both fill, the main axis leads.
+///
+/// `false` if the ratio changes nothing here: Figma resizes nothing by it while no side fills.
+fn follow_ratio(
+    style: &mut Style,
+    node: &NodeRecord,
+    parent: Option<ParentFlexContext<'_>>,
+    [fill_h, fill_v]: [bool; 2],
+) -> bool {
+    let (Some(ratio), Some(parent)) = (node.proportions.ratio, parent) else {
+        return false;
+    };
+    if !(fill_h || fill_v) || node.kind == NodeKind::Text {
+        return false;
+    }
+    let mode = parent.layout.mode;
+    let width_leads = if mode == LayoutMode::Vertical {
+        !fill_v
+    } else {
+        fill_h
+    };
+    style.aspect_ratio = Some(ratio.width / ratio.height);
+    // What follows must not be stretched to the parent as well.
+    let follows = |own: &mut Option<AlignSelf>, fills: bool| {
+        let stretches = own.is_none() && parent.layout.align_items == Align::Stretch;
+        if fills || stretches {
+            *own = Some(AlignSelf::START);
+        }
+    };
+    if width_leads {
+        style.size.height = Dimension::AUTO;
+        if mode != LayoutMode::Vertical {
+            follows(&mut style.align_self, fill_v);
+        }
+    } else {
+        style.size.width = Dimension::AUTO;
+        match mode {
+            LayoutMode::Vertical => follows(&mut style.align_self, fill_h),
+            LayoutMode::Grid => follows(&mut style.justify_self, fill_h),
+            _ => {}
+        }
+    }
+    true
 }
 
 // Figma marks a grid child that fills its column with `stackChildPrimaryGrow`.

@@ -46,6 +46,10 @@ fn full_layer(v: f32) -> LayerOverride {
     LayerOverride {
         name: Some("layer".into()),
         locked: Some(true),
+        proportions: Some(crate::ir::ProportionsOverride {
+            locked: Some(true),
+            ratio: None,
+        }),
         arc_data: Some(EllipseArc {
             start_angle: v,
             end_angle: v,

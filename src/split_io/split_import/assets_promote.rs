@@ -504,6 +504,7 @@ pub(crate) fn apply_promoted_components(
                     max_width: orig_comp.max_width,
                     min_height: orig_comp.min_height,
                     max_height: orig_comp.max_height,
+                    proportions: orig_comp.proportions,
                     grid_placement: orig_comp.grid_placement,
                     component_id: Some(comp_id.clone()),
                     slot_name: orig_comp.slot_name.clone(),

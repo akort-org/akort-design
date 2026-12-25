@@ -10,6 +10,7 @@ use crate::scene::with_component_properties;
 
 use super::blob_table::rows_of;
 use super::layout::stack_fields;
+use super::proportions;
 use super::utf::{guid_from_kiwi, guid_to_kiwi};
 
 const SIZE_TOLERANCE: f32 = 1e-4;
@@ -61,6 +62,11 @@ pub(super) fn write_root_row(
     for (field, value) in changed_stack_fields(node, component) {
         nc.entry(field.to_owned()).or_insert_with(|| value.clone());
         changed.insert(field.to_owned(), value);
+    }
+    // Figma leaves an open lock out of the instance and states it in the row.
+    if node.proportions.locked != component.proportions.locked {
+        let locked = KiwiValue::Bool(node.proportions.locked);
+        changed.insert(proportions::LOCK.to_owned(), locked);
     }
     let Some(KiwiValue::Object(symbol_data)) = nc.get_mut("symbolData") else {
         return;
@@ -159,6 +165,9 @@ fn changed_fields(
     }
     if node.stroke_look.is_some() && node.stroke_look != component.stroke_look {
         fields.extend([super::stroke_looks::WIDTHS, super::stroke_looks::DYNAMIC]);
+    }
+    if own.proportions.ratio != component.proportions.ratio {
+        fields.push(proportions::RATIO);
     }
     fields.extend(changed_stroke_fields(&own, component));
     fields

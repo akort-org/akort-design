@@ -156,6 +156,11 @@ pub(super) fn rebase_on_variant(
         def.option(field, own, old, new);
     }
 
+    follow(
+        &mut inst.proportions.ratio,
+        &old.proportions.ratio,
+        &new.proportions.ratio,
+    );
     let (own, base) = (inst.corner_radii, old.corner_radii);
     let mut radii = new.corner_radii;
     for (field, own, base, new) in [

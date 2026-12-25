@@ -644,6 +644,30 @@ fn whole_pixel_booleans_match_the_cpu() {
 }
 
 #[test]
+fn shadows_of_booleans_move_by_parts_of_a_texel() {
+    const OPERANDS: [[f32; 4]; 2] = [[0.0, 4.0, 28.0, 20.0], [12.0, 10.0, 30.0, 16.0]];
+    const SHADE: [f32; 4] = [0.1, 0.2, 0.7, 0.5];
+    if !require_gpu_or_skip("shadows_of_booleans_move_by_parts_of_a_texel") {
+        return;
+    }
+    let offset = [3.1, -2.3];
+    for radius in [0.0, 4.0, 6.0] {
+        for effect in [
+            drop_shadow(SHADE, offset, radius, 0.0, false),
+            drop_shadow(SHADE, offset, radius, 0.0, true),
+            inner_shadow(SHADE, offset, radius, 0.0),
+        ] {
+            for op in [BooleanOp::Union, BooleanOp::Subtract] {
+                let look: (&[Effect], &[Stroke]) = (std::slice::from_ref(&effect), &[]);
+                let rgba = [0.95, 0.4, 0.15, 0.8];
+                let scene = boolean_scene(op, NodeKind::Rectangle, &OPERANDS, rgba, look);
+                assert_parity(&format!("{op:?}, {:?}", effect.kind), &scene);
+            }
+        }
+    }
+}
+
+#[test]
 fn ellipse_booleans_match_the_cpu() {
     const OPERANDS: [[f32; 4]; 2] = [[0.0, 2.0, 30.0, 30.0], [14.0, 6.0, 30.0, 24.0]];
     if !require_gpu_or_skip("ellipse_booleans_match_the_cpu") {

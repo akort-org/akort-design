@@ -701,18 +701,8 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(entry.coverage.clone());
         }
         self.boolean_cache = None;
-        let expr = dl.boolean(id).ok_or_else(|| {
-            DesignError::Internal(format!("display list has no boolean expression {}", id.0))
-        })?;
-        let coverage = self.eval_boolean_expr(dl, expr, view, size, 0)?.map(
-            |BooleanPart { mask, bounds, res }| {
-                Arc::new(BooleanCoverage {
-                    bounds: covered_bounds(&mask, bounds),
-                    mask,
-                    _res: res,
-                })
-            },
-        );
+        let coverage = self.moved_boolean_coverage(dl, id, (view, [0.0; 2]), size)?;
+        let coverage = coverage.map(Arc::new);
         self.boolean_cache = Some(BooleanCacheEntry {
             id,
             view,
@@ -722,11 +712,32 @@ impl CpuTinySkiaBackend<'_> {
         Ok(coverage)
     }
 
+    /// The coverage of a Boolean that lies an offset in canvas texels away from its place.
+    pub(super) fn moved_boolean_coverage(
+        &mut self,
+        dl: &DisplayList,
+        id: BooleanId,
+        at: (ReplayView, [f64; 2]),
+        size: (u32, u32),
+    ) -> DesignResult<Option<BooleanCoverage>> {
+        let expr = dl.boolean(id).ok_or_else(|| {
+            DesignError::Internal(format!("display list has no boolean expression {}", id.0))
+        })?;
+        let found = self.eval_boolean_expr(dl, expr, at, size, 0)?;
+        Ok(
+            found.map(|BooleanPart { mask, bounds, res }| BooleanCoverage {
+                bounds: covered_bounds(&mask, bounds),
+                mask,
+                _res: res,
+            }),
+        )
+    }
+
     fn eval_boolean_expr(
         &mut self,
         dl: &DisplayList,
         expr: &BooleanExpr,
-        view: ReplayView,
+        (view, offset): (ReplayView, [f64; 2]),
         size: (u32, u32),
         bool_depth: usize,
     ) -> DesignResult<Option<BooleanPart>> {
@@ -737,6 +748,10 @@ impl CpuTinySkiaBackend<'_> {
                 transform,
             } => {
                 let leaf = shape(dl, view, *path, *fill_rule, *transform)?;
+                let leaf = Shape {
+                    place: leaf.place.moved(offset),
+                    ..leaf
+                };
                 if leaf.outline.is_empty() {
                     return Ok(None);
                 }
@@ -759,7 +774,7 @@ impl CpuTinySkiaBackend<'_> {
                 let mut acc: Option<BooleanPart> = None;
                 for child in children {
                     let Some(rhs) =
-                        self.eval_boolean_expr(dl, child, view, size, bool_depth + 1)?
+                        self.eval_boolean_expr(dl, child, (view, offset), size, bool_depth + 1)?
                     else {
                         continue;
                     };

@@ -27,7 +27,7 @@ const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1;
 const SHADOW_KEEP_INSIDE_SHAPE: u32 = 2;
 
-/// Blur sigma, spread and offset of a shadow in pixels; Booleans move by whole pixels, as on the CPU.
+/// Blur sigma, spread and offset of a shadow in pixels; the coverage of a Boolean, which only a Gaussian blurs, moves by whole ones, as on the CPU.
 fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, [f64; 2]) {
     // Not the frame's size, because a cropped layer may be smaller than the spread.
     let (scale, [width, height]) = (session.eff_scale, session.target_size);
@@ -152,7 +152,8 @@ pub fn draw_drop_shadow(
     } else {
         OwnSamples::Outside
     };
-    if draw_raster_shadow(session, draw, dl, &shadow, offset, shown)? {
+    let exact = exact_offset(session, &shadow);
+    if draw_raster_shadow(session, draw, dl, &shadow, exact, shown)? {
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();
@@ -223,7 +224,8 @@ pub fn draw_inner_shadow(
     )? {
         return Ok(());
     }
-    if draw_raster_shadow(session, draw, dl, &shadow, kernel.2, OwnSamples::Inside)? {
+    let exact = exact_offset(session, &shadow);
+    if draw_raster_shadow(session, draw, dl, &shadow, exact, OwnSamples::Inside)? {
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();

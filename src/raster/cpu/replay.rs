@@ -19,7 +19,9 @@ use crate::raster::paint::is_custom_blend_mode;
 use crate::raster::push_diagnostic_dedup_into;
 
 use super::compositing::SurfaceStack;
-use super::effects::{ShadowSource, ShadowSpec, TentEffect};
+use super::effects::{
+    ShadowSource, ShadowSpec, TentEffect, fractional_effect_offset, is_unblurred,
+};
 use super::images::PaintGeometry;
 use super::row_cull::index_after_group;
 use super::{CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
@@ -649,7 +651,23 @@ impl CpuTinySkiaBackend<'_> {
                 if self.replay_raster_shadow(dl, surfaces, source, src, spec, kind)? {
                     return Ok(());
                 }
-                return self.apply_shadow(surfaces, [src; 2], spec, kind);
+                if !is_unblurred(spec, self.eff_scale) {
+                    return self.apply_shadow(surfaces, [src; 2], spec, kind);
+                }
+                // Nothing but its edges tells how far it moves.
+                let offset = spec
+                    .offset
+                    .map(|v| fractional_effect_offset(v, self.eff_scale));
+                let moved = self.moved_boolean_coverage(dl, id, (view, offset), size)?;
+                let Some(moved) = moved else {
+                    return Ok(());
+                };
+                let spec = ShadowSpec {
+                    offset: [0.0; 2],
+                    ..spec
+                };
+                let sources = [ShadowSource::Boolean(&moved), src];
+                return self.apply_shadow(surfaces, sources, spec, kind);
             }
         };
         let own = shape(dl, view, path, fill_rule, transform)?;

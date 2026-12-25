@@ -59,7 +59,7 @@ impl ShadowSource<'_> {
         Ok(())
     }
 
-    // Paths keep fractional offsets; boolean coverage moves by whole pixels.
+    // Paths keep fractional offsets; the coverage of a Boolean that is blurred moves by whole pixels.
     fn pixel_offset(self, offset: [f32; 2], scale: f32) -> (f64, f64) {
         let to_px = |v: f32| match self {
             Self::Path(_) => fractional_effect_offset(v, scale),
@@ -581,7 +581,13 @@ fn blur_pad_px(sigma: f32) -> i64 {
     (f64::from(sigma) * 3.0).ceil().clamp(0.0, 256.0) as i64
 }
 
-fn fractional_effect_offset(value: f32, scale: f32) -> f64 {
+/// Whether a shadow is the shape itself, moved.
+pub(super) fn is_unblurred(spec: ShadowSpec, eff_scale: f32) -> bool {
+    clamp_effect_sigma(spec.radius, eff_scale) <= 0.05
+        && scaled_effect_i64(spec.spread, eff_scale, MAX_EFFECT_COORD_I64) == 0
+}
+
+pub(super) fn fractional_effect_offset(value: f32, scale: f32) -> f64 {
     if value.is_finite() && scale.is_finite() {
         (f64::from(value) * f64::from(scale))
             .clamp(-(MAX_EFFECT_COORD_I64 as f64), MAX_EFFECT_COORD_I64 as f64)

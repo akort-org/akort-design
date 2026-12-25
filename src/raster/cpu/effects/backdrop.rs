@@ -35,13 +35,11 @@ type BoxClip = (PathData, Transform2D);
 /// What Figma draws again behind a glass, and the boxes that cut it.
 struct Redrawn {
     backdrop: Backdrop,
-    /// Of the glass, as far as the boxes of the open clips leave it, in the scene.
-    seen: BoxClip,
-    /// The same on the canvas, along each axis.
+    /// Of the glass, as far as the boxes of the open clips leave it, on the canvas along each axis.
     edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright.
     turned: Option<BoxClip>,
-    /// Whether the cells beside the box weigh as well; what they hold in a round clip is not known, so such a glass weighs its box alone.
+    /// Whether the cells beside the box weigh as well; what they hold in a round clip or beside a turned box is not known, so such a glass weighs its box alone.
     shows_beyond: bool,
 }
 
@@ -164,7 +162,7 @@ impl CpuTinySkiaBackend<'_> {
             strip
         });
         let mut touchers = [underlay, dl].map(|list| {
-            let boxes = [around, box_of, beside[0], beside[1], beside[2], beside[3]];
+            let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
             boxes.map(|area| Toucher::new(list, ts, self.eff_scale, size, area))
         });
         let backdrop = dl.backdrop(
@@ -174,25 +172,17 @@ impl CpuTinySkiaBackend<'_> {
             ground != inside,
             &self.budget,
             |list, cmd, reach| {
-                let [area, inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
-                match reach {
-                    Reach::Area => area.touches(cmd),
-                    Reach::Box => {
-                        inner.touches(cmd) && beside.iter_mut().any(|side| side.touches(cmd))
-                    }
-                }
+                let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
+                inner.touches(cmd)
+                    && (reach == Reach::Box || beside.iter_mut().any(|side| side.touches(cmd)))
             },
         )?;
         let own_box = (PathData::rect(blur.path.bounds), blur.transform);
         Ok(Some(Redrawn {
             backdrop,
-            seen: (
-                PathData::rect(seen.map(|v| v as f32)),
-                Transform2D::identity(),
-            ),
             edges: [[glass[0], glass[2]], [glass[1], glass[3]]],
             turned: (!blur.is_upright).then_some(own_box),
-            shows_beyond: ground.per_cell() == 1 && !blur.is_in_round_clip,
+            shows_beyond: blur.is_upright && !blur.is_in_round_clip,
         }))
     }
 
@@ -208,22 +198,20 @@ impl CpuTinySkiaBackend<'_> {
             [0, 1].map(|axis: usize| PictureAxis::new(lattice, axis, seen[axis].clone()))
         };
         let axes = axes_of(ground);
-        // Texels that are reduced later are cut on their own.
-        let edges = (axes[0].per_cell() == 1).then_some(redrawn.edges);
+        let edges = Some(redrawn.edges);
         let places = [0, 1].map(|axis: usize| axes[axis].places(redrawn.edges[axis]));
-        let upright = edges.is_none().then_some(&redrawn.seen);
-        let clips: Vec<&BoxClip> = upright.into_iter().chain(&redrawn.turned).collect();
+        let clip = redrawn.turned.as_ref();
         let mut blurred = Vec::with_capacity(self.passes.range().len());
         for pass in self.passes.range() {
             let kept = Kept { edges, below: None };
             let below = &redrawn.backdrop.below;
-            let mut cells = self.backdrop_cells(&clips, below, &axes, (view, pass), kept)?;
+            let mut cells = self.backdrop_cells(clip, below, &axes, (view, pass), kept)?;
             if let Some(list) = &redrawn.backdrop.inside {
                 let kept = Kept {
                     edges,
                     below: Some(&cells),
                 };
-                cells = self.backdrop_cells(&clips, list, &axes_of(inside), (view, pass), kept)?;
+                cells = self.backdrop_cells(clip, list, &axes_of(inside), (view, pass), kept)?;
             }
             if !redrawn.shows_beyond {
                 blurred.push(cells.blurred(ground, true, self.rounding));
@@ -233,7 +221,7 @@ impl CpuTinySkiaBackend<'_> {
             let beyond = if has_edge && !redrawn.backdrop.beyond.commands.is_empty() {
                 let kept = Kept::default();
                 let list = &redrawn.backdrop.beyond;
-                Some(self.backdrop_cells(&[], list, &axes, (view, pass), kept)?)
+                Some(self.backdrop_cells(None, list, &axes, (view, pass), kept)?)
             } else {
                 None
             };
@@ -242,10 +230,10 @@ impl CpuTinySkiaBackend<'_> {
         Ok(BlurredCells::Redrawn(axes, blurred, !redrawn.shows_beyond))
     }
 
-    /// The cells of one list, cut by the box of a glass: as a whole between edges, or texel by texel by `clips`.
+    /// The cells of one list, of which those between the edges are kept, drawn within the box of a glass that is turned.
     fn backdrop_cells(
         &mut self,
-        clips: &[&BoxClip],
+        clip: Option<&BoxClip>,
         list: &DisplayList,
         axes: &[PictureAxis; 2],
         at: (ReplayView, usize),
@@ -268,7 +256,7 @@ impl CpuTinySkiaBackend<'_> {
         let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
         let boolean = self.boolean_cache.take();
         let cells = self.draw_pictures(axes, at, extent, kept, &mut |backend, picture, view| {
-            backend.replay_under_boxes(list, clips, picture, view)
+            backend.replay_in_box(list, clip, picture, view)
         });
         (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
         self.boolean_cache = boolean;

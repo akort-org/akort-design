@@ -75,18 +75,18 @@ impl CpuTinySkiaBackend<'_> {
         self.replay_onto(dl, range, surfaces, params)
     }
 
-    /// Draws all of a list into a picture, cut by some boxes.
-    pub(super) fn replay_under_boxes(
+    /// Draws all of a list into a picture, cut by a box if there is one.
+    pub(super) fn replay_in_box(
         &mut self,
         list: &DisplayList,
-        boxes: &[&(PathData, Transform2D)],
+        cut: Option<&(PathData, Transform2D)>,
         picture: &mut Pixmap,
         view: ReplayView,
     ) -> DesignResult<()> {
         let height = picture.height();
         self.show_rows_of(list, view, height);
         let mut surfaces = SurfaceStack::new(picture, view, false);
-        for (path, transform) in boxes {
+        if let Some((path, transform)) = cut {
             let shape = Shape {
                 outline: path.into(),
                 fill_rule: PathFillRule::NonZero,

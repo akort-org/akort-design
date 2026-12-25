@@ -24,17 +24,17 @@ pub(in crate::raster) struct Backdrop {
     pub(in crate::raster) beyond: DisplayList,
 }
 
-/// Where a command has to draw to count.
+/// Where a command has to draw to count; Figma leaves out what only touches the box of a glass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::raster) enum Reach {
-    /// Around a glass.
-    Area,
-    /// Within its box; Figma leaves out what only touches that.
+    /// Within the box.
     Box,
+    /// Within the box and beside it as well.
+    Edge,
 }
 
 impl DisplayList {
-    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw there or in the box of the glass, and `splits` whether the content of a round clip is wanted apart.
+    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart.
     ///
     /// Layers that are still open count as plain ones, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
     pub(in crate::raster) fn backdrop(
@@ -61,27 +61,27 @@ impl DisplayList {
         if let Some(underlay) = self.underlay.as_deref() {
             let all = underlay.commands.len();
             Copier::new(underlay, &mut below)
-                .copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Area))?;
+                .copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Box))?;
         }
         let split = self.commands.get(..end).filter(|_| splits);
         let split = split.and_then(|commands| self.outermost_round_clip(commands));
         let start = split.unwrap_or(end);
         Copier::new(self, &mut below)
-            .copy(0..start, end, &mut |cmd| touches(self, cmd, Reach::Area))?;
+            .copy(0..start, end, &mut |cmd| touches(self, cmd, Reach::Box))?;
         let mut inside = builder()?;
         Copier::new(self, &mut inside)
-            .copy(start..end, end, &mut |cmd| touches(self, cmd, Reach::Area))?;
+            .copy(start..end, end, &mut |cmd| touches(self, cmd, Reach::Box))?;
         let inside = inside.finish();
         let mut beyond = builder()?;
         self.fill_endlessly(&mut beyond, end, area)?;
         if let Some(underlay) = self.underlay.as_deref() {
             let all = underlay.commands.len();
             Copier::new(underlay, &mut beyond)
-                .copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Box))?;
+                .copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Edge))?;
         }
         let mut copier = Copier::new(self, &mut beyond);
         copier.endless = Some(area);
-        copier.copy(0..end, end, &mut |cmd| touches(self, cmd, Reach::Box))?;
+        copier.copy(0..end, end, &mut |cmd| touches(self, cmd, Reach::Edge))?;
         Ok(Backdrop {
             below: below.finish(),
             inside: (!inside.commands.is_empty()).then_some(inside),

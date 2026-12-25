@@ -757,10 +757,18 @@ fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
         ("solid", page, None, None, false),
         ("clipping", page, None, None, true),
         ("turned", page, Some(turn), None, false),
-        ("gradient", page, None, Some(ramp), false),
+        ("gradient", page, None, Some(ramp.clone()), false),
         ("bare page", None, None, None, false),
         ("translucent page", veil, None, None, false),
+        (
+            "gradient, faded in a square clip",
+            page,
+            None,
+            Some(ramp),
+            false,
+        ),
     ] {
+        let is_faded = name.contains("faded");
         let mut pane = filled(
             "pane",
             NodeKind::Frame,
@@ -768,10 +776,11 @@ fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
             [0.0, 0.0, 0.0, 0.4],
         );
         pane.effects = vec![effect(EffectKind::BackgroundBlur { radius: 5.0 })];
+        pane.opacity = if is_faded { 0.7 } else { 1.0 };
         let holder = clip_frame(
             "holder",
             [30.0, 20.0, 44.0, 32.0],
-            8.0,
+            if is_faded { 0.0 } else { 8.0 },
             std::slice::from_ref(&pane),
         );
         let section = [0.0, 0.0, 52.0, 60.0];

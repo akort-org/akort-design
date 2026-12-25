@@ -275,6 +275,6 @@ fn beyond_the_box_lies_all_that_reaches_into_it_without_the_page() {
             fills(splits, |list, cmd, _| is_in_area(list, cmd)),
             [round, near]
         );
-        assert!(fills(splits, |_, _, reach| reach == Reach::Area).is_empty());
+        assert!(fills(splits, |_, _, reach| reach == Reach::Box).is_empty());
     }
 }

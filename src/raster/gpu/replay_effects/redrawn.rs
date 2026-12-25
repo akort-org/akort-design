@@ -25,13 +25,11 @@ const SLIVER: f64 = 1e-3;
 /// What Figma draws again behind a glass, and the boxes that cut it.
 pub(super) struct Redrawn {
     backdrop: Backdrop,
-    /// Of the glass, as far as the boxes of the open clips leave it, in the scene.
-    seen: PathData,
-    /// The same on the canvas, along each axis.
+    /// Of the glass, as far as the boxes of the open clips leave it, on the canvas along each axis.
     edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright, in the space of its transform.
     turned: Option<(PathData, Transform2D)>,
-    /// Whether the cells beside the box weigh as well; what they hold in a round clip is not known, so such a glass weighs its box alone.
+    /// Whether the cells beside the box weigh as well; what they hold in a round clip or beside a turned box is not known, so such a glass weighs its box alone.
     shows_beyond: bool,
     /// The one colour of all that is below the glass and of what lies beyond its box.
     flats: [Option<[u8; 4]>; 2],
@@ -90,7 +88,7 @@ impl Redrawn {
             strip
         });
         let mut touchers = [underlay, dl].map(|list| {
-            let boxes = [around, box_of, beside[0], beside[1], beside[2], beside[3]];
+            let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
             boxes.map(|area| toucher(list, area))
         });
         let backdrop = dl.backdrop(
@@ -100,16 +98,13 @@ impl Redrawn {
             ground != inside,
             session.budget,
             |list, cmd, reach| {
-                let [area, inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
-                match reach {
-                    Reach::Area => area.touches(cmd),
-                    Reach::Box => {
-                        inner.touches(cmd) && beside.iter_mut().any(|side| side.touches(cmd))
-                    }
-                }
+                let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
+                inner.touches(cmd)
+                    && (reach == Reach::Box || beside.iter_mut().any(|side| side.touches(cmd)))
             },
         )?;
-        let shows_beyond = ground.per_cell() == 1 && !spec.is_in_round_clip;
+        let is_upright = is_upright_glass(spec.transform);
+        let shows_beyond = is_upright && !spec.is_in_round_clip;
         let of_below = match backdrop.inside {
             None => flat_bytes(session, &backdrop.below, whole)?,
             Some(_) => None,
@@ -130,7 +125,7 @@ impl Redrawn {
         if of_below.is_some() && of_below == of_beyond {
             return Ok(None);
         }
-        let turned = if is_upright_glass(spec.transform) {
+        let turned = if is_upright {
             None
         } else {
             let own_box = PathData::rect(path_data(dl, spec.path)?.bounds);
@@ -138,7 +133,6 @@ impl Redrawn {
         };
         Ok(Some(Self {
             backdrop,
-            seen: PathData::rect(seen.map(|v| v as f32)),
             edges: [0, 1].map(|axis: usize| [axis, axis + 2].map(|at| glass[at] + origin[axis])),
             turned,
             shows_beyond,
@@ -166,15 +160,13 @@ impl Redrawn {
         // Its keys are the indices of the commands of one list.
         let strokes = std::mem::take(&mut session.stroke_cache);
         let axes = axes_of(ground);
-        // Texels that are reduced later are cut on their own.
-        let edges = (axes[0].per_cell() == 1).then_some(self.edges);
         let [of_below, of_beyond] = self.flats;
         let mut cells = match of_below {
             Some(flat) => flat_cells(session, &axes, flat),
-            None => self.pictures(session, &axes, &self.backdrop.below, edges, None),
+            None => self.pictures(session, &axes, &self.backdrop.below, None),
         };
         if let (Ok(below), Some(list)) = (&cells, &self.backdrop.inside) {
-            cells = self.pictures(session, &axes_of(inside), list, edges, Some(below));
+            cells = self.pictures(session, &axes_of(inside), list, Some(below));
         }
         let mut beyond = Ok(None);
         let places = [0, 1].map(|axis: usize| axes[axis].places(self.edges[axis]));
@@ -211,40 +203,35 @@ impl Redrawn {
         })
     }
 
-    /// The cells of one of the lists over those `below`, cut by the box of the glass: as a whole between `edges`, or else texel by texel.
+    /// The cells of one of the lists over those `below`, of which the box of the glass leaves whole ones.
     fn pictures(
         &self,
         session: &mut GpuReplaySession<'_>,
         axes: &[PictureAxis; 2],
         list: &DisplayList,
-        edges: Option<[[f64; 2]; 2]>,
         below: Option<&PooledTexture>,
     ) -> DesignResult<PooledTexture> {
         let is_whole = list.commands.iter().any(reads_around);
-        draw_pictures(session, axes, is_whole, edges, below, |session| {
-            self.draw(session, list, edges.is_none())
-        })
+        draw_pictures(
+            session,
+            axes,
+            is_whole,
+            Some(self.edges),
+            below,
+            |session| self.draw(session, list),
+        )
     }
 
-    fn draw(
-        &self,
-        session: &mut GpuReplaySession<'_>,
-        list: &DisplayList,
-        is_cut: bool,
-    ) -> DesignResult<()> {
-        let upright = is_cut.then(|| (&self.seen, Transform2D::identity()));
-        let turned = self.turned.as_ref().map(|(path, ts)| (path, *ts));
-        let clips = [upright, turned];
-        for (path, transform) in clips.iter().flatten() {
-            let canvas_ts = session.canvas_ts(*transform)?;
-            let flat = session.flatten(*path, PathFillRule::NonZero, &canvas_ts)?;
-            session.push_clip(Arc::new(flat), false)?;
-        }
+    /// Draws a list, within the box of a glass that is turned.
+    fn draw(&self, session: &mut GpuReplaySession<'_>, list: &DisplayList) -> DesignResult<()> {
+        let Some((path, transform)) = &self.turned else {
+            return replay_commands(session, list);
+        };
+        let canvas_ts = session.canvas_ts(*transform)?;
+        let flat = session.flatten(path, PathFillRule::NonZero, &canvas_ts)?;
+        session.push_clip(Arc::new(flat), false)?;
         replay_commands(session, list)?;
-        for _ in clips.iter().flatten() {
-            session.pop_clip()?;
-        }
-        Ok(())
+        session.pop_clip()
     }
 }
 

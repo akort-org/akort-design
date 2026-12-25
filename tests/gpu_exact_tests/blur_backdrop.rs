@@ -335,7 +335,7 @@ const WHITE: [u8; 4] = [255; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 
 /// A black bar two pixels inside the left edge of a glass on white, and `beside` up to that edge.
-fn barred_glass(beside: [u8; 4], cut: Option<[f32; 4]>) -> DisplayList {
+fn barred_glass(beside: [u8; 4], cut: Option<[f32; 4]>, is_rect: bool) -> DisplayList {
     list(|b| {
         b.set_underlay(page(Some(PAGE), &[]));
         let [left, _, right, _] = PANE;
@@ -351,7 +351,7 @@ fn barred_glass(beside: [u8; 4], cut: Option<[f32; 4]>) -> DisplayList {
         let path = rect_path(b, PANE);
         let [mut blur, _] = glass(path);
         if let PaintCmd::BackgroundBlur { spec, .. } = &mut blur {
-            spec.radius = BLUR;
+            (spec.radius, spec.is_rect) = (BLUR, is_rect);
         }
         let cut = cut.map(|cut| clip(rect_path(b, cut)));
         let closing = cut.is_some().then_some(PaintCmd::PopClip);
@@ -373,9 +373,9 @@ fn a_glass_leaves_out_what_is_cut_off_and_weighs_the_rest_anew() {
         pixels[start..start + SIZE[0] as usize].to_vec()
     };
     let [left, _, right, _] = PANE.map(|v| v as usize);
-    let own_edge = row(barred_glass(WHITE, None));
+    let own_edge = row(barred_glass(WHITE, None, true));
     // The clip ends within the bar, and the frame of the glass does not.
-    let clipped = row(barred_glass(WHITE, Some([15.0, 0.0, 64.0, 48.0])));
+    let clipped = row(barred_glass(WHITE, Some([15.0, 0.0, 64.0, 48.0]), true));
     // From the first pixel that the glass sees, by the reference model of Figma's lattice.
     let own_reference = [
         146_u8, 139, 140, 143, 152, 166, 182, 195, 206, 218, 229, 239, 247, 253, 255, 255,
@@ -395,7 +395,37 @@ fn a_glass_leaves_out_what_is_cut_off_and_weighs_the_rest_anew() {
     }
     // What touches the glass from outside does not show in it.
     for beside in [BLACK, [255, 0, 0, 255]] {
-        let row = row(barred_glass(beside, None));
+        let row = row(barred_glass(beside, None, true));
         assert_eq!(row[left..right], own_edge[left..right], "beside {beside:?}");
+    }
+}
+
+/// Read from the glasses of Figma's `BL3-glass` that are faded, masked or no rectangle, whose cells have two samples along each axis.
+#[test]
+fn a_glass_that_is_no_rectangle_keeps_whole_cells() {
+    let Some(mut gpu) = Gpu::open("a_glass_that_is_no_rectangle_keeps_whole_cells") else {
+        return;
+    };
+    let view = view(Canvas::Double, MODES[0]);
+    let mut row = |beside| {
+        let pixels = gpu.premultiplied(&barred_glass(beside, None, false), view);
+        let start = (24 * SIZE[0]) as usize;
+        pixels[start + PANE[0] as usize..start + PANE[2] as usize].to_vec()
+    };
+    let found = row(WHITE);
+    // By the reference model of Figma's lattice; with each texel cut on its own the first ones are 126, 126, 127, 132, 141.
+    for (at, expected) in [129_u8, 122, 124, 129, 139, 153, 170, 185]
+        .into_iter()
+        .enumerate()
+    {
+        let [r, g, b, a] = found[at];
+        let is_close = g.abs_diff(expected) <= 1;
+        assert!(
+            is_close && r == g && g == b && a == 255,
+            "{at}: {g} for {expected}"
+        );
+    }
+    for beside in [BLACK, [255, 0, 0, 255]] {
+        assert_eq!(row(beside), found, "beside {beside:?}");
     }
 }

@@ -39,8 +39,8 @@ use decoration::read_decoration;
 pub(super) use decoration::{emit_decoration, report_decoration_paints};
 use features::features_over;
 pub(super) use features::{emit_ot_features, is_variant_feature};
-pub(super) use font_axes::emit_font_axes;
 use font_axes::{FONT_VARIATIONS, read_font_axes};
+pub(super) use font_axes::{emit_font_axes, has_unsaid_axis};
 pub(crate) use font_names::font_style_name;
 pub(super) use run_styles::stated_text_runs;
 use run_styles::{set_solid_text_paint, text_runs};
@@ -398,7 +398,7 @@ pub(super) fn build_text_data_kiwi(
 
     td.insert(
         "lines".to_owned(),
-        lists::list_to_wire(&text.content, &text.list),
+        lists::lines_over(raw_text_data, &text.content, &text.list),
     );
 
     let raw_non_solid_paints = extract_raw_override_non_solid_paints(raw_text_data, sha256_to_wire);

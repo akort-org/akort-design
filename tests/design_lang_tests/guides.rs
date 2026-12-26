@@ -1,8 +1,9 @@
 //! Layout guides, rulers, hanging punctuation, and what an instance says about guides and presets.
 
 use akort_design::ir::{
-    ColorRgba, GuideFrom, GuideKind, LayoutGuide, NodeId, OverrideValue, Ruler,
+    ColorRgba, GuideFrom, GuideKind, LayoutGuide, NodeId, OverrideValue, ParseMode, Ruler,
 };
+use akort_design::lang::parse_source;
 
 use crate::text_links::{parse, try_parse};
 
@@ -93,4 +94,27 @@ fn guides_that_make_no_sense_are_errors() {
         let error = try_parse(&body).expect_err(line).to_string();
         assert!(error.contains(message), "{line}: {error}");
     }
+}
+
+#[test]
+fn a_count_that_no_file_can_hold_is_an_error() {
+    let source = |count: &str| {
+        format!(
+            "design \"G\" version=1 {{\n  artboard \"A\" id=\"a\" w=9 h=9 {{\n    layout-guide columns count={count}\n  }}\n}}\n"
+        )
+    };
+    let read = |count| parse_source(&source(count), None, ParseMode::Strict);
+    assert!(read("2147483647").is_ok());
+    let error = read("2147483648").unwrap_err().to_string();
+    assert!(
+        error.contains("`count` of a layout guide is too large"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_negative_radius_of_a_vertex_is_an_error() {
+    let source = "design \"V\" version=1 {\n  vector \"V\" id=\"v\" w=9 h=9 path=\"M 0 0 L 9 9\" {\n    stroke #000000\n    vertex 0 radius=-1\n  }\n}\n";
+    let error = parse_source(source, None, ParseMode::Strict).unwrap_err();
+    assert!(error.to_string().contains("cannot be negative"), "{error}");
 }

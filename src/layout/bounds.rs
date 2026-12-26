@@ -186,17 +186,22 @@ fn settled(turned: Transform2D, stated: Transform2D) -> Transform2D {
     }
 }
 
-/// A stated `matrix` that turns otherwise than the angle and the flips would be ignored, so it is an error.
-pub(crate) fn check_stated_matrix(node: &NodeRecord) -> DesignResult<()> {
-    let Some(stated) = node.matrix else {
-        return Ok(());
-    };
+/// Whether `matrix` turns like the angle and the flips of `node`, so that it may state their digits.
+pub(crate) fn is_stated_matrix(node: &NodeRecord, matrix: Transform2D) -> bool {
     let without = NodeRecord {
         matrix: None,
         ..node.clone()
     };
     let turned = build_local_transform2d(0.0, 0.0, node.width, node.height, &without);
-    if is_same_turn(turned, stated) {
+    is_same_turn(turned, matrix)
+}
+
+/// A stated `matrix` that turns otherwise than the angle and the flips would be ignored, so it is an error.
+pub(crate) fn check_stated_matrix(node: &NodeRecord) -> DesignResult<()> {
+    let Some(stated) = node.matrix else {
+        return Ok(());
+    };
+    if is_stated_matrix(node, stated) {
         return Ok(());
     }
     Err(DesignError::Validation(format!(

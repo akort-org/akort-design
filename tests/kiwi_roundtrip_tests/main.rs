@@ -20,6 +20,7 @@ mod missing_masters;
 mod named_resources;
 mod newer_looks;
 mod nodes_paints;
+mod odd_values;
 mod override_keys;
 mod plugin_data;
 mod preserved_dirty_export;

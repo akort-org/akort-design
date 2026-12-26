@@ -412,6 +412,17 @@ pub(super) fn solid_wire_alpha(
     }
 }
 
+/// The fields that name an image; the schema of an older file may lack some of them.
+fn known_image_fields(
+    asset_hash: &str,
+    schema: &KiwiSchema,
+    images: &WireImages,
+) -> DesignResult<impl Iterator<Item = (String, KiwiValue)>> {
+    let fields = images.paint_fields(asset_hash)?.into_iter();
+    let known = fields.filter(|(field, _)| schema.field_of("Paint", field).is_some());
+    Ok(known.map(|(field, value)| (field.to_owned(), value)))
+}
+
 pub(super) fn paint_to_kiwi(
     paint: &Paint,
     schema: &KiwiSchema,
@@ -520,13 +531,7 @@ pub(super) fn paint_to_kiwi(
             rotation,
         } => {
             map.insert("type".to_owned(), KiwiValue::enum_named("IMAGE"));
-            // The schema of an older file may lack some of them.
-            let known = |field: &str| schema.field_of("Paint", field).is_some();
-            for (field, value) in sha256_to_wire.paint_fields(asset_hash)? {
-                if known(field) {
-                    map.insert(field.to_owned(), value);
-                }
-            }
+            map.extend(known_image_fields(asset_hash, schema, sha256_to_wire)?);
             map.insert("rotation".to_owned(), KiwiValue::Float(*rotation));
             let mode_str = match scale_mode {
                 ImageScaleMode::Fill => "FILL",
@@ -581,9 +586,7 @@ pub(super) fn paint_to_kiwi(
             );
             map.insert("video".to_owned(), KiwiValue::Object(vid));
             if let Some(poster) = poster_hash {
-                for (field, value) in sha256_to_wire.paint_fields(poster)? {
-                    map.insert(field.to_owned(), value);
-                }
+                map.extend(known_image_fields(poster, schema, sha256_to_wire)?);
             }
         }
         PaintKind::Pattern { raw } => {

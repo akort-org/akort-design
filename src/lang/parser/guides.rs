@@ -57,7 +57,15 @@ impl Parser<'_> {
                     self.advance();
                     guide.count = None;
                 }
-                "count" => guide.count = Some(self.expect_u32("count")?),
+                "count" => {
+                    let tok = self.peek().clone();
+                    let count = self.expect_u32("count")?;
+                    if i32::try_from(count).is_err() {
+                        let message = "`count` of a layout guide is too large".to_owned();
+                        return Err(self.error_at(&tok, message, None));
+                    }
+                    guide.count = Some(count);
+                }
                 "margin" | "offset" => guide.offset = self.expect_f32(&key)?,
                 "size" => guide.size = self.expect_f32("size")?,
                 "gutter" => guide.gutter = self.expect_f32("gutter")?,

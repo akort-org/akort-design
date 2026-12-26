@@ -7,5 +7,6 @@ mod merge_order;
 mod merge_preserved;
 mod merge_preserved_wire;
 mod merge_variants;
+mod node_values;
 mod semantic_diff;
 mod token_semantics;

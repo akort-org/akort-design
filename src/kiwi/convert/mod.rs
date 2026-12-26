@@ -56,6 +56,7 @@ pub use import_pass::{
     import_fig, import_fig_source_with_budget_and_limits, import_fig_with_budget,
     import_fig_with_budget_and_limits, import_fig_with_limits,
 };
+pub(crate) use layer_kinds::unused_in_slices;
 pub use legacy_upgrade::{
     estimate_sidecar_json_parse_peak_bytes, upgrade_legacy_preserved_envelope_with_budget,
 };

@@ -8,7 +8,7 @@ pub use bounds::{
     transformed_rect_aabb,
 };
 pub(crate) use bounds::{
-    box_turn, check_stated_matrix, normalize_angle_deg, to_transform2d, turn_of,
+    box_turn, check_stated_matrix, is_stated_matrix, normalize_angle_deg, to_transform2d, turn_of,
 };
 pub use stored::{StoredLayout, resolve_stored};
 pub use taffy_adapter::{

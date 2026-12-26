@@ -14,7 +14,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use super::asset_refs::{AssetIndex, AssetTarget};
 use super::blob_table::{CaptureMode, capture_preserved_fields, push_budgeted_vec};
 use super::documentation::{from_style, usage_from_kiwi};
-use super::guides::layout_guides;
+use super::guides::{UNREADABLE, UNREADABLE_MESSAGE, layout_guides};
 use super::import_pass::{ImportPurpose, capture_thumbnails};
 use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
@@ -645,6 +645,12 @@ impl ImportResources {
                 ctx.budget,
                 sink.media_reservation,
             )?;
+            let guides = layout_guides(&nc, &self.names.tokens);
+            if guides.is_none() {
+                let style = guid.to_string();
+                self.diagnostics
+                    .record(UNREADABLE, UNREADABLE_MESSAGE, Some(&style));
+            }
             styles.push((
                 guid,
                 name_rank(&nc, slice.record_order),
@@ -655,7 +661,7 @@ impl ImportResources {
                     text_style,
                     effects,
                     documentation: from_style(&nc),
-                    guides: layout_guides(&nc, &self.names.tokens).unwrap_or_default(),
+                    guides: guides.unwrap_or_default(),
                 },
             ));
             capture_preserved_fields(

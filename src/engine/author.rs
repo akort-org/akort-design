@@ -21,11 +21,11 @@ use crate::lint::rules::detect_overlaps_scoped_with_limits;
 use crate::lint::{
     LintConfig, LintReport, apply_fix_plan, generate_fix_plan_with_config, lint_view,
 };
-use crate::split_io::extract_component_with_limits;
 use crate::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
 };
 use crate::split_io::sync_back::sync_back_with_budget;
+use crate::split_io::{extract_component_with_limits, unreadable_texts};
 use crate::traits::DesignFormatter as _;
 use crate::variables::{
     TokenExportFormat, enumerate_mode_matrices, export_tokens_with_overlay, resolve_tokens,
@@ -88,6 +88,8 @@ impl DesignEngine {
         )?;
         report.diagnostics = diagnostics;
         report.diagnostics.extend(peeked.raised_limits.clone());
+        let unread = unreadable_texts(&budgeted.plan, &peeked.effective_limits);
+        report.diagnostics.extend(unread);
         Ok(report)
     }
 
@@ -129,6 +131,8 @@ impl DesignEngine {
         )?;
         report.diagnostics = diagnostics;
         report.diagnostics.extend(peeked.raised_limits.clone());
+        let unread = unreadable_texts(&budgeted.plan, &peeked.effective_limits);
+        report.diagnostics.extend(unread);
         Ok(report)
     }
 
@@ -184,6 +188,8 @@ impl DesignEngine {
         )?;
         report.diagnostics = diagnostics;
         report.diagnostics.extend(peeked.raised_limits.clone());
+        let unread = unreadable_texts(&budgeted.plan, &peeked.effective_limits);
+        report.diagnostics.extend(unread);
         Ok(report)
     }
 

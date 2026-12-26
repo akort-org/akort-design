@@ -24,10 +24,19 @@ const NAMES: [(&str, &str); 8] = [
 /// Tag, name and value of an axis.
 fn axis_from_kiwi(axis: &KiwiValue) -> Option<(String, &str, f32)> {
     let tag = axis.field("axisTag")?.as_u32()?.to_be_bytes();
-    let tag = String::from_utf8(tag.to_vec()).ok()?;
+    // Only such a tag can stand in a text; `unsaid` reports another.
+    let is_tag = tag.iter().all(|byte| matches!(byte, b' '..=b'~'));
+    let tag = String::from_utf8(tag.to_vec()).ok().filter(|_| is_tag)?;
     let name = axis.field("axisName").and_then(KiwiValue::as_str);
     let value = axis.field("value")?.as_f32()?;
     value.is_finite().then(|| (tag, name.unwrap_or(""), value))
+}
+
+/// Whether `nc` states an axis whose tag cannot stand in a text.
+pub(in crate::kiwi::convert) fn has_unsaid_axis(nc: &KiwiValue) -> bool {
+    let axes = nc.field(FONT_VARIATIONS).and_then(KiwiValue::as_array);
+    let mut axes = axes.into_iter().flatten();
+    axes.any(|axis| axis.field("axisTag").is_some() && axis_from_kiwi(axis).is_none())
 }
 
 /// The axes that `nc` states; `None` where it states none, not even an empty list.

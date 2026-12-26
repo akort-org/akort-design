@@ -9,6 +9,7 @@ use super::guides;
 use super::instance_root::is_root_row;
 use super::layer_kinds::kind_from_wire;
 use super::stroke_looks::has_own_resting_weights;
+use super::text::has_unsaid_axis;
 use super::utf::guid_from_kiwi;
 
 struct Kind {
@@ -58,6 +59,8 @@ const GUIDES_MESSAGE: &str = "the guides of a page, or those that an instance gi
 
 const UNKNOWN_KIND: &str = "LayerKindNotInText";
 const UNKNOWN_KIND_MESSAGE: &str = "the language has no word for layers such as widgets, tables or stickies; the text shows a frame, and once that is edited, the built file has a frame too";
+const AXIS: &str = "FontAxisNotInText";
+const AXIS_MESSAGE: &str = "a font axis has no value, or a tag that is no four letters, and cannot be said in the language; it stays in the envelope and is lost in a file built from the text alone";
 const RESTING_WEIGHTS: &str = "RestingSideWeightsNotInText";
 const RESTING_WEIGHTS_MESSAGE: &str = "stroke widths of single sides that are stored and do not apply cannot be said in the language; they stay in the envelope and are lost in a file built from the text alone, which looks the same";
 
@@ -103,6 +106,13 @@ pub(super) fn report(nc: &KiwiValue, guid: WireGuid, diagnostics: &mut ImportDia
     let is_inner = |row: &&KiwiValue| symbol.is_none_or(|symbol| !is_root_row(row, symbol));
     if is_page && has_guides(nc) || rows.iter().filter(is_inner).any(has_guides) {
         diagnostics.record(GUIDES, GUIDES_MESSAGE, Some(&guid.to_string()));
+    }
+    let parts = nc.field("textData");
+    let mut texts = std::iter::once(nc)
+        .chain(rows)
+        .chain(rows_of(parts, "styleOverrideTable"));
+    if texts.any(has_unsaid_axis) {
+        diagnostics.record(AXIS, AXIS_MESSAGE, Some(&guid.to_string()));
     }
     if has_own_resting_weights(nc) {
         let node = guid.to_string();

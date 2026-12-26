@@ -54,7 +54,15 @@ impl Parser<'_> {
             match key.as_str() {
                 "cap" => style.cap = Some(self.parse_stroke_cap()?),
                 "join" => style.join = Some(self.parse_stroke_join()?),
-                "radius" => style.radius = Some(self.expect_f32("vertex radius")?.max(0.0)),
+                "radius" => {
+                    let tok = self.peek().clone();
+                    let radius = self.expect_f32("vertex radius")?;
+                    if radius < 0.0 {
+                        let message = "the radius of a vertex cannot be negative".to_owned();
+                        return Err(self.error_at(&tok, message, None));
+                    }
+                    style.radius = Some(radius);
+                }
                 _ => {
                     let message = format!("unknown `vertex` attribute `{key}`");
                     let hint = Some("expected cap, join, or radius");

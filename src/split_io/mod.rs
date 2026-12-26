@@ -1,6 +1,7 @@
 pub mod baselines;
 pub mod envelope;
 pub mod extract;
+mod readable;
 pub mod split_import;
 pub mod sync_back;
 
@@ -19,6 +20,7 @@ pub use baselines::{
 };
 pub use envelope::{serialize_fig_envelope_sidecar, serialize_sync_back_fig_envelope_sidecar};
 pub use extract::{extract_component, extract_component_with_limits};
+pub use readable::unreadable_texts;
 pub use split_import::{
     plan_single_file_import, plan_single_file_import_with_limits, split_import,
     split_import_with_digests, split_import_with_limits,

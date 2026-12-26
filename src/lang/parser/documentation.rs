@@ -57,6 +57,9 @@ impl Parser<'_> {
 
     fn parse_scope(&mut self) -> DesignResult<String> {
         let tok = self.peek().clone();
+        if matches!(tok.kind, TokenKind::StringLit(_)) {
+            return self.expect_string("scope");
+        }
         let word = self.expect_ident("scope")?;
         let scope = VARIABLE_SCOPES.iter().find(|(own, _)| *own == word);
         let scope = scope.map(|(_, name)| (*name).to_owned());

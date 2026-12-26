@@ -9,6 +9,7 @@ use crate::vcs::MergeEntityKey;
 
 use super::conflict_values::{MergeState, opt_diff_value, parent_ref_diff_value};
 use super::index::{EntityOrigin, MergeDocIndex, MergedNodeEntry};
+use super::node_values::{has_pattern, in_map, merged_matrix, renamed_paints, renamed_strokes};
 use super::variants::{
     PROP_TARGET_PREFIX, component_named_by_target, is_valid_component_property_target,
     resolve_instance_target_component, scope_overrides_for_child, split_prop_override_target,
@@ -78,8 +79,7 @@ pub(super) fn node_semantically_equal(
         && a.constraints == b.constraints
         && a.corner_radii == b.corner_radii
         && f32_eq(a.corner_smoothing, b.corner_smoothing)
-        && a.fills == b.fills
-        && a.strokes == b.strokes
+        && has_same_paints((a_idx, a), (b_idx, b))
         && a.stroke_weights == b.stroke_weights
         && a.unpainted_stroke_style == b.unpainted_stroke_style
         && a.effects == b.effects
@@ -229,11 +229,13 @@ fn remap_override_value(value: &OverrideValue, remap: &BTreeMap<NodeId, NodeId>)
         | OverrideValue::Icon(_)
         | OverrideValue::ImageAsset(_)
         | OverrideValue::Visible(_)
-        | OverrideValue::Fills(_)
         | OverrideValue::Property(_)
-        | OverrideValue::StrokePaints(_)
         | OverrideValue::Opacity(_)
         | OverrideValue::Size { .. } => value.clone(),
+        OverrideValue::Fills(paints) => OverrideValue::Fills(renamed_paints(paints, in_map(remap))),
+        OverrideValue::StrokePaints(paints) => {
+            OverrideValue::StrokePaints(renamed_paints(paints, in_map(remap)))
+        }
         OverrideValue::Layer(layer) => {
             let mut layer = layer.clone();
             if let Some(LinkOverride::To(link)) = &mut layer.link
@@ -422,6 +424,25 @@ fn remap_instance_overrides_for_instance(
         .collect()
 }
 
+/// Whether the paints are the same, with sources of patterns that are the same node in both documents.
+fn has_same_paints(
+    (a_idx, a): (&MergeDocIndex<'_>, &NodeRecord),
+    (b_idx, b): (&MergeDocIndex<'_>, &NodeRecord),
+) -> bool {
+    if !has_pattern(a) || !has_pattern(b) {
+        return a.fills == b.fills && a.strokes == b.strokes;
+    }
+    let key_in = |idx: &MergeDocIndex<'_>, id: &NodeId| {
+        Some(NodeId::new(idx.resolve_node_key(id).to_string()))
+    };
+    let (in_a, in_b) = (
+        |id: &NodeId| key_in(a_idx, id),
+        |id: &NodeId| key_in(b_idx, id),
+    );
+    renamed_paints(&a.fills, in_a) == renamed_paints(&b.fills, in_b)
+        && renamed_strokes(&a.strokes, in_a) == renamed_strokes(&b.strokes, in_b)
+}
+
 /// The text of `node`, whose links lead to the ids that the merged document has.
 fn text_with_links(node: &NodeRecord, remap: &BTreeMap<NodeId, NodeId>) -> Option<TextData> {
     if node.link_nodes().next().is_none() {
@@ -470,6 +491,8 @@ pub(super) fn clone_node_for_output(
     });
     rec.instance_overrides = remap_instance_overrides_for_instance(src_idx.doc, node, src_remap);
     rec.text = text_with_links(node, src_remap);
+    rec.fills = renamed_paints(&node.fills, in_map(src_remap));
+    rec.strokes = renamed_strokes(&node.strokes, in_map(src_remap));
     rec
 }
 
@@ -644,7 +667,7 @@ pub(super) fn merge_three_nodes(
         },
     );
 
-    let record = NodeRecord {
+    let mut record = NodeRecord {
         id: key_to_output_id
             .get(entity_key)
             .cloned()
@@ -688,7 +711,7 @@ pub(super) fn merge_three_nodes(
         rotation: state.merge_field(key, "rotation", &b.rotation, &o.rotation, &t.rotation),
         flip_x: state.merge_field(key, "flip_x", &b.flip_x, &o.flip_x, &t.flip_x),
         flip_y: state.merge_field(key, "flip_y", &b.flip_y, &o.flip_y, &t.flip_y),
-        matrix: state.merge_field(key, "matrix", &b.matrix, &o.matrix, &t.matrix),
+        matrix: None,
         constraints: state.merge_field(
             key,
             "constraints",
@@ -710,8 +733,20 @@ pub(super) fn merge_three_nodes(
             &o.corner_smoothing,
             &t.corner_smoothing,
         ),
-        fills: state.merge_field(key, "fills", &b.fills, &o.fills, &t.fills),
-        strokes: state.merge_field(key, "strokes", &b.strokes, &o.strokes, &t.strokes),
+        fills: state.merge_field(
+            key,
+            "fills",
+            &renamed_paints(&b.fills, in_map(base_remap)),
+            &renamed_paints(&o.fills, in_map(ours_remap)),
+            &renamed_paints(&t.fills, in_map(theirs_remap)),
+        ),
+        strokes: state.merge_field(
+            key,
+            "strokes",
+            &renamed_strokes(&b.strokes, in_map(base_remap)),
+            &renamed_strokes(&o.strokes, in_map(ours_remap)),
+            &renamed_strokes(&t.strokes, in_map(theirs_remap)),
+        ),
         stroke_weights: state.merge_field(
             key,
             "stroke_weights",
@@ -913,6 +948,7 @@ pub(super) fn merge_three_nodes(
             &t.style_refs,
         ),
     };
+    record.matrix = merged_matrix(&record, [o, t, b]);
 
     MergedNodeEntry {
         record,

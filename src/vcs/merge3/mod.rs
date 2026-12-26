@@ -3,6 +3,7 @@ mod guid_reconcile;
 mod index;
 mod invariants;
 mod node_fields;
+mod node_values;
 mod order;
 mod preserved_baselines;
 mod preserved_wire;

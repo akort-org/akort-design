@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    TextStyle, VariableCollection, is_file_reference,
+    TextStyle, VariableCollection, is_file_reference, was_imported,
 };
 use crate::linker::graph::ProjectGraph;
 
@@ -312,7 +312,9 @@ pub(super) fn is_absent_component(raw_ref: &str, module_path: &str, graph: &Proj
     // Nearly every reference stays within its module.
     let own = graph.modules.get(module_path).into_iter();
     let mut modules = own.chain(graph.modules.values());
-    !modules.any(|module| module.parsed.document.nodes.contains_key(&id))
+    let is_here = modules.any(|module| module.parsed.document.nodes.contains_key(&id));
+    // One that was deleted is a mistake like any other name that leads nowhere.
+    !is_here && !was_imported(graph.preservation.as_deref(), &id)
 }
 
 pub(super) fn resolve_component_target(

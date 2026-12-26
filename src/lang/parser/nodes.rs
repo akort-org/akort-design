@@ -1,7 +1,7 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BooleanOp, ColorRgba, CornerRadii, EllipseArc, MaskKind, NodeId, NodeKind, NodeRecord,
-    PageMeta, SlotDecl, SlotFill, SourceSpan, StrokeWeights, TextData, VectorData,
+    PageMeta, ParseMode, SlotDecl, SlotFill, SourceSpan, StrokeWeights, TextData, VectorData,
 };
 use crate::lang::lexer::{Token, TokenKind};
 use crate::limits::MAX_POLYGON_SIDES;
@@ -92,7 +92,8 @@ impl<'a> Parser<'a> {
     }
 
     fn check_slice(&self, node: &NodeRecord, start: &Token) -> DesignResult<()> {
-        if node.kind != NodeKind::Slice {
+        // An import keeps what a file has; the build says that it is not used.
+        if node.kind != NodeKind::Slice || self.mode == ParseMode::LosslessImport {
             return Ok(());
         }
         let has_look = !(node.fills.is_empty()

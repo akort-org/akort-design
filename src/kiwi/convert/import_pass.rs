@@ -27,6 +27,7 @@ use super::import_media::{
 };
 use super::import_resources::{ImportResources, ResourceCtx, ResourceSink};
 use super::internal_components::{HiddenAliases, SceneCandidates, ScenePlan, SceneWire};
+use super::layer_kinds::unused_in_slices;
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::older_import::thumbnail_names;
@@ -672,6 +673,10 @@ pub(super) fn import_fig_inner(
         for absent in absent_records(&doc) {
             let node = absent.node_id.as_deref();
             import_diagnostics.record(&absent.code, ABSENT_MESSAGE, node);
+        }
+        for unused in unused_in_slices(&doc) {
+            let node = unused.node_id.as_deref();
+            import_diagnostics.record(&unused.code, &unused.message, node);
         }
     }
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;

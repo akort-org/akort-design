@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::NodeKind;
+use crate::ir::{AkDesignDocument, CapabilityDiagnostic, NodeKind};
 use crate::kiwi::schema_table::KiwiValue;
 
 /// The kind of a stored layer, `None` where the language has no word for it.
@@ -25,6 +25,24 @@ pub(super) fn kind_from_wire(wire_type: &str) -> Option<NodeKind> {
         "INSTANCE" => NodeKind::Instance,
         "SLICE" => NodeKind::Slice,
         _ => return None,
+    })
+}
+
+/// Slices with a look or with layers in them: a file may have them, and neither shows.
+pub(crate) fn unused_in_slices(
+    doc: &AkDesignDocument,
+) -> impl Iterator<Item = CapabilityDiagnostic> {
+    let slices = doc.nodes.values().filter(|node| {
+        let has_look = !(node.fills.is_empty()
+            && node.strokes.is_empty()
+            && node.effects.is_empty()
+            && node.style_refs.is_empty());
+        node.kind == NodeKind::Slice && (has_look || !node.children.is_empty())
+    });
+    slices.map(|node| CapabilityDiagnostic {
+        code: "SliceContentNotUsed".to_owned(),
+        node_id: Some(node.id.as_str().to_owned()),
+        message: "a slice draws nothing and holds no layers, so its fill, stroke, effect, style or children are not used; `check` refuses them".to_owned(),
     })
 }
 

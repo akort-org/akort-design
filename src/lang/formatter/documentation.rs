@@ -32,10 +32,13 @@ pub(super) fn format_usage(out: &mut String, own: Option<&VariableUsage>) {
     if let Some(scopes) = &own.scopes {
         let words = scopes.iter().map(|name| {
             let known = VARIABLE_SCOPES.iter().find(|(_, own)| own == name);
-            // A name from a newer file reads as an error, not as another scope.
-            known.map_or(name.as_str(), |(word, _)| word)
+            // A name from a newer file has no word and stays as the file has it.
+            known.map_or_else(
+                || format!("\"{}\"", escape_str(name)),
+                |(word, _)| (*word).to_owned(),
+            )
         });
-        let words: Vec<&str> = words.collect();
+        let words: Vec<String> = words.collect();
         let _ = write!(out, " scopes=[{}]", words.join(", "));
     }
     for (key, platform) in CODE_PLATFORMS {

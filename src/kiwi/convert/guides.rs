@@ -16,8 +16,8 @@ use super::variables::{extract_alias_guid, make_variable_alias_data};
 
 pub(super) const LAYOUT: &str = "layoutGrids";
 pub(super) const RULERS: &str = "guides";
-const UNREADABLE: &str = "GuideUnreadable";
-const UNREADABLE_MESSAGE: &str = "a layout guide has a value that this version does not know, or a token of another library; the guides of the node are not in the text, but stay in the .fig file";
+pub(super) const UNREADABLE: &str = "GuideUnreadable";
+pub(super) const UNREADABLE_MESSAGE: &str = "a layout guide has a value that this version does not know, or a token of another library; the guides of the node are not in the text, but stay in the .fig file";
 
 /// A count that means "as many as fit".
 const AUTO: i32 = i32::MAX;

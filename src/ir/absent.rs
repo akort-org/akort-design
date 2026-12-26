@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, NodeId, NodeKind, OverrideValue, WireGuid,
+    AkDesignDocument, CapabilityDiagnostic, NodeId, NodeKind, OverrideValue, PreservedFigData,
+    WireGuid,
 };
 use crate::vcs::merge3::{collect_node_token_refs, collect_paint_token_refs};
 
@@ -68,9 +69,15 @@ fn absent_components(doc: &AkDesignDocument) -> impl Iterator<Item = CapabilityD
     })
 }
 
-/// Whether `id` names a record of the file that `doc` does not have.
+/// Whether `id` names a record of the file that the import did not have either; one that somebody deleted since is a mistake.
 pub(crate) fn is_absent(doc: &AkDesignDocument, id: &NodeId) -> bool {
-    is_file_reference(id.as_str()) && !doc.nodes.contains_key(id)
+    let is_gone = is_file_reference(id.as_str()) && !doc.nodes.contains_key(id);
+    is_gone && !was_imported(doc.preserved.as_deref(), id)
+}
+
+/// Whether the text had the layer `id` when it was written beside `preserved`.
+pub(crate) fn was_imported(preserved: Option<&PreservedFigData>, id: &NodeId) -> bool {
+    preserved.is_some_and(|own| own.baseline_node_digests.contains_key(id))
 }
 
 /// One line for each token that is not in the document, with the number of layers and styles that use it.

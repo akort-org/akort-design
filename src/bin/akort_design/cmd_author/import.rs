@@ -12,6 +12,7 @@ use akort_design::linker::MANIFEST_FILE;
 use akort_design::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
 };
+use akort_design::split_io::unreadable_texts;
 
 use crate::args::{ParsedCmd, invalid_param};
 use crate::{io_util, path_to_slash};
@@ -324,6 +325,8 @@ fn commit_imported_fig(
     )?;
     report.diagnostics = diagnostics;
     report.diagnostics.extend(peeked.raised_limits.clone());
+    let unread = unreadable_texts(&budgeted.plan, &peeked.effective_limits);
+    report.diagnostics.extend(unread);
     Ok(report)
 }
 

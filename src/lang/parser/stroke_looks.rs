@@ -22,9 +22,17 @@ impl Parser<'_> {
                 "descent" => point.descent = self.expect_f32("descent")?,
                 "segment" => {
                     let tok = self.peek().clone();
-                    point.segment = i32::try_from(self.expect_u32("segment")?).map_err(|_| {
-                        self.error_at(&tok, "`segment` is too large".to_owned(), None)
-                    })?;
+                    let TokenKind::Number(segment) = tok.kind else {
+                        let message = "expected a number for `segment`".to_owned();
+                        return Err(self.error_at(&tok, message, None));
+                    };
+                    self.advance();
+                    let range = f64::from(i32::MIN)..=f64::from(i32::MAX);
+                    if segment.fract() != 0.0 || !range.contains(&segment) {
+                        let message = "`segment` is a whole number of 32 bits".to_owned();
+                        return Err(self.error_at(&tok, message, None));
+                    }
+                    point.segment = segment as i32;
                 }
                 _ => {
                     let message = format!("unknown `width-point` attribute `{key}`");

@@ -161,19 +161,66 @@ mod on_gpu {
     use crate::raster::gpu::replay::{GpuReplayTarget, render_display_list_to_rgba_blocking};
     use crate::raster::gpu::slices::ForcedSlices;
 
-    pub(super) fn draw(rig: &mut Rig, dl: &DisplayList, look: BlurLook, grid: [u32; 2]) -> Vec<u8> {
+    /// Output pixels at which slices meet, 512 texels from the corner.
+    const CUT: usize = 256;
+
+    /// What of the scene a frame shows.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct Frame {
+        size: [u32; 2],
+        /// Where the origin of the scene lies.
+        shift: [f32; 2],
+    }
+
+    impl Frame {
+        /// The one of the CPU, which is smaller than a slice.
+        pub(super) const SMALL: Self = Self {
+            size: [200, 160],
+            shift: [0.0; 2],
+        };
+        /// The slices of this one meet in the middle of the scene.
+        pub(super) const CUT: Self = Self {
+            size: [380, 336],
+            shift: [180.0, 176.0],
+        };
+
+        /// Whether something is drawn without a gap across a cut in each direction.
+        pub(super) fn has_ink_across_cuts(self, pixels: &[u8]) -> bool {
+            let [width, height] = self.size.map(|side| side as usize);
+            let pixels = pixels.as_chunks::<4>().0;
+            let is_inked = |x: usize, y: usize| pixels[y * width + x][3] > 0;
+            (0..height).any(|y| is_inked(CUT - 1, y) && is_inked(CUT, y))
+                && (0..width).any(|x| is_inked(x, CUT - 1) && is_inked(x, CUT))
+        }
+    }
+
+    /// The pixels and the number of slices that the frame is planned in.
+    pub(super) fn draw(
+        rig: &mut Rig,
+        dl: &DisplayList,
+        look: BlurLook,
+        (frame, grid): (Frame, [u32; 2]),
+    ) -> (Vec<u8>, usize) {
         rig.ctx.forced_slices = Some(ForcedSlices::Grid(grid));
+        let [x, y] = frame.shift;
         let target = GpuReplayTarget {
-            viewport_ts: Transform2D::identity(),
+            viewport_ts: Transform2D {
+                m02: x,
+                m12: y,
+                ..Transform2D::identity()
+            },
             eff_scale: 1.0,
-            target_size: SIZE.map(|side| side as u32),
+            target_size: frame.size,
             background: None,
             rounding: FigmaRounding::DEFAULT,
             look,
         };
-        let drawn =
-            render_display_list_to_rgba_blocking(rig.resources(), dl, target, &mut Vec::new());
-        drawn.unwrap().0
+        let (slices, mut found) = (rig.slices_of(dl, &target), Vec::new());
+        let drawn = render_display_list_to_rgba_blocking(rig.resources(), dl, target, &mut found);
+        // Layer blurs in each other may need more slices than planned, but 1x has none.
+        let fallback = (found.iter()).find(|found| found.code == "GpuSupersampleFallback");
+        assert_eq!(fallback, None);
+        (drawn.unwrap().0, slices)
     }
 }
 
@@ -188,11 +235,16 @@ fn assert_boxes_change_nothing(
     #[cfg(not(feature = "gpu"))]
     let _ = test;
     let mut drawn = 0;
+    #[cfg(feature = "gpu")]
+    let (mut count, mut across) = (0, 0);
     for (name, mut dl, look) in scenes {
         let boxed = strip_boxes(&mut dl);
         let whole = on_cpu(&dl, look, None);
         #[cfg(feature = "gpu")]
-        let on_card = rig.as_mut().map(|rig| on_gpu::draw(rig, &dl, look, [1, 1]));
+        let on_card = rig.as_mut().map(|rig| {
+            let frames = [on_gpu::Frame::SMALL, on_gpu::Frame::CUT];
+            frames.map(|frame| (frame, on_gpu::draw(rig, &dl, look, (frame, [1, 1]))))
+        });
         dl.commands = boxed;
         drawn += usize::from(whole.iter().any(|&byte| byte != 0));
         if on_cpu(&dl, look, None) != whole {
@@ -203,15 +255,24 @@ fn assert_boxes_change_nothing(
             wrong.push(format!("{name}: CPU, rows {bands:?}"));
         }
         #[cfg(feature = "gpu")]
-        if let Some((rig, whole)) = rig.as_mut().zip(on_card) {
-            for grid in [[1, 1], [2, 2]] {
-                if on_gpu::draw(rig, &dl, look, grid) != whole {
-                    wrong.push(format!("{name}: GPU, grid {grid:?}"));
+        if let Some((rig, [small, cut])) = rig.as_mut().zip(on_card) {
+            count += 1;
+            across += usize::from(cut.0.has_ink_across_cuts(&cut.1.0));
+            for ((frame, (whole, _)), grid) in [(&small, [1, 1]), (&cut, [1, 1]), (&cut, [2, 2])] {
+                let (pixels, slices) = on_gpu::draw(rig, &dl, look, (*frame, grid));
+                assert_eq!(slices as u32, grid[0] * grid[1], "{name}: {frame:?}");
+                if pixels != *whole {
+                    wrong.push(format!("{name}: GPU, {frame:?}, grid {grid:?}"));
                 }
             }
         }
     }
     assert!(drawn > 0, "nothing is drawn");
+    #[cfg(feature = "gpu")]
+    assert!(
+        3 * across >= count,
+        "{test}: {across} of {count} scenes lie across the cuts"
+    );
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 

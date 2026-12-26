@@ -58,6 +58,19 @@ impl Rig {
         })
     }
 
+    /// How many slices a 2x frame is drawn in at first.
+    pub(in crate::raster) fn slices_of(&self, dl: &DisplayList, target: &GpuReplayTarget) -> usize {
+        let (longest, cap) = (
+            self.ctx.limits.max_texture_dimension_2d,
+            self.ctx.vram_budget().limit_bytes(),
+        );
+        let planner = SlicePlanner::new(dl, target, &self.budget, longest, cap);
+        match planner.forced(self.ctx.forced_slices).first().unwrap() {
+            SupersamplePlan::Active(plan) => plan.slices.len(),
+            other => panic!("not at 2x: {other:?}"),
+        }
+    }
+
     /// Stands in for an adapter whose textures end at `max` pixels.
     pub(in crate::raster::gpu) fn limit_texture_edge(&mut self, max: u32) {
         self.ctx.limits.max_texture_dimension_2d = max;

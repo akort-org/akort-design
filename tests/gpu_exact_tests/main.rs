@@ -33,6 +33,8 @@ mod layers;
 mod opaque_edges;
 #[cfg(feature = "gpu")]
 mod raster_shadows;
+#[path = "../support/skip.rs"]
+mod skip;
 #[cfg(feature = "gpu")]
 mod sliced_glass;
 #[cfg(feature = "gpu")]
@@ -49,6 +51,5 @@ mod untouched_edges;
 #[cfg(not(feature = "gpu"))]
 #[test]
 fn gpu_exact_needs_the_gpu_feature() {
-    let required = std::env::var("AKORT_REQUIRE_GPU").is_ok_and(|value| value == "1");
-    assert!(!required, "AKORT_REQUIRE_GPU=1 but built without `gpu`");
+    skip::without_gpu("gpu_exact_tests", "built without the `gpu` crate feature");
 }

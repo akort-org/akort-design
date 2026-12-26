@@ -1,7 +1,3 @@
-//! The process-wide GPU state is released and created again; alone in its binary, because every other GPU test uses that state.
-#![forbid(unsafe_code)]
-#![cfg(feature = "gpu")]
-
 use std::time::{Duration, Instant};
 
 use akort_design::assets::WorkspaceAssetStore;
@@ -56,9 +52,7 @@ fn a_shutdown_ends_the_drivers_threads_and_rendering_goes_on_after_it() {
     let first = match render() {
         Ok(first) => first,
         Err(DesignError::UnsupportedFeature(reason)) => {
-            let required = std::env::var("AKORT_REQUIRE_GPU").is_ok_and(|value| value == "1");
-            assert!(!required, "AKORT_REQUIRE_GPU=1 but {reason}");
-            eprintln!("SKIP gpu_shutdown_tests: {reason}");
+            crate::skip::without_gpu("gpu_shutdown_tests", &reason);
             return;
         }
         Err(error) => panic!("GPU render failed: {error}"),

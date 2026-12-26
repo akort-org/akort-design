@@ -28,7 +28,7 @@ fn large_textures_or_skip(test: &str) -> bool {
     let expected = adapter.max_texture_dimension_2d.min(MAX_RENDER_EDGE);
     assert_eq!(device.max_texture_dimension_2d, expected, "{test}");
     if expected < MAX_RENDER_EDGE {
-        crate::notice(&format!("SKIP {test}: textures end at {expected} px"));
+        crate::skip::notice(&format!("SKIP {test}: textures end at {expected} px"));
     }
     expected == MAX_RENDER_EDGE
 }

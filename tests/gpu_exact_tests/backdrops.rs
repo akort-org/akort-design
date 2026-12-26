@@ -420,7 +420,9 @@ fn an_ellipse_across_the_edge_of_a_frame_keeps_its_samples() {
         return;
     };
     if gpu.is_software() {
-        eprintln!("SKIP an_ellipse_across_the_edge_of_a_frame: the software rasteriser clips it");
+        // Even with AKORT_REQUIRE_GPU=1, because the software one is chosen on purpose.
+        let test = "an_ellipse_across_the_edge_of_a_frame";
+        super::skip::notice(&format!("SKIP {test}: the software rasteriser clips it"));
         return;
     }
     // A sample of its outline lies 0.0002 texels from a chord that ends 24 pixels below it.

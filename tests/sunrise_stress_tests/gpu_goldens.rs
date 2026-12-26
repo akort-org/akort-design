@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -21,9 +21,10 @@ use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
 
 use crate::goldens::FIGMA_GOLDEN_TOTAL_PIXELS;
 use crate::harness::{
-    SUNRISE_PEAK_CEILING_BYTES, changed_rgba_pngs, parity_target, require_sunrise_fig,
-    resolve_doc_pages, sunrise_budget, sunrise_required,
+    SUNRISE_PEAK_CEILING_BYTES, changed_rgba_pngs, figma_goldens_dir, parity_target,
+    resolve_doc_pages, sunrise_budget, sunrise_fig,
 };
+use crate::skip::without_gpu;
 
 const EXPECTED_GOLDENS: usize = 9;
 const EXPECTED_SCREENS: usize = 36;
@@ -82,42 +83,6 @@ static GPU_SUITE: Mutex<()> = Mutex::new(());
 
 fn lock_suite() -> MutexGuard<'static, ()> {
     GPU_SUITE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn strict() -> bool {
-    sunrise_required() || std::env::var("AKORT_REQUIRE_GPU").as_deref() == Ok("1")
-}
-
-/// Panics in strict mode; otherwise the caller must return after this notice.
-fn skip_or_panic(test: &str, reason: &str) {
-    assert!(
-        !strict(),
-        "{test}: {reason}, but AKORT_REQUIRE_SUNRISE=1 or AKORT_REQUIRE_GPU=1 forbids skipping"
-    );
-    eprintln!("SKIP {test}: {reason}");
-}
-
-fn sunrise_fig(test: &str) -> Option<PathBuf> {
-    let fig = require_sunrise_fig();
-    if fig.is_none() {
-        skip_or_panic(test, "Sunrise orig.fig is missing");
-    }
-    fig
-}
-
-fn goldens_dir(test: &str) -> Option<PathBuf> {
-    let raw = std::env::var("AKORT_FIGMA_GOLDENS_DIR").unwrap_or_default();
-    if raw.trim().is_empty() {
-        skip_or_panic(test, "AKORT_FIGMA_GOLDENS_DIR is unset or empty");
-        return None;
-    }
-    let dir = PathBuf::from(raw.trim());
-    assert!(
-        dir.is_dir(),
-        "AKORT_FIGMA_GOLDENS_DIR `{}` is not a directory",
-        dir.display()
-    );
-    Some(dir)
 }
 
 struct Scene {
@@ -319,13 +284,13 @@ fn hardware_gpu_ready(test: &str, rasterizer: &Rasterizer<'_>) -> bool {
     ) {
         Ok(probe) => probe,
         Err(DesignError::UnsupportedFeature(reason)) => {
-            skip_or_panic(test, &format!("no usable GPU backend ({reason})"));
+            without_gpu(test, &format!("no usable GPU backend ({reason})"));
             return false;
         }
         Err(e) => panic!("{test}: GPU probe render failed: {e}"),
     };
     if let Some(message) = probe.diag_messages(SOFTWARE_ADAPTER).first() {
-        skip_or_panic(test, &format!("no hardware GPU ({message})"));
+        without_gpu(test, &format!("no hardware GPU ({message})"));
         return false;
     }
     eprintln!("GPU_WARMUP {test}: gpu_wall_ms={:.2}", probe.wall_ms);
@@ -393,15 +358,12 @@ fn assert_no_failures(test: &str, failures: &[String]) {
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig and AKORT_FIGMA_GOLDENS_DIR"]
 fn sunrise_gpu_official_figma_1x_goldens_parity() {
     const TEST: &str = "sunrise_gpu_official_figma_1x_goldens_parity";
     let _suite = lock_suite();
-    let Some(fig) = sunrise_fig(TEST) else {
-        return;
-    };
-    let Some(dir) = goldens_dir(TEST) else {
-        return;
-    };
+    let fig = sunrise_fig();
+    let dir = figma_goldens_dir();
     let scene = Scene::load(&fig);
     let rasterizer = scene.rasterizer();
     if !hardware_gpu_ready(TEST, &rasterizer) {
@@ -488,12 +450,11 @@ fn sweep_screens(doc: &AkDesignDocument) -> Vec<NodeId> {
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig"]
 fn sunrise_gpu_vs_cpu_36_screens_sweep() {
     const TEST: &str = "sunrise_gpu_vs_cpu_36_screens_sweep";
     let _suite = lock_suite();
-    let Some(fig) = sunrise_fig(TEST) else {
-        return;
-    };
+    let fig = sunrise_fig();
     let scene = Scene::load(&fig);
     let rasterizer = scene.rasterizer();
     if !hardware_gpu_ready(TEST, &rasterizer) {

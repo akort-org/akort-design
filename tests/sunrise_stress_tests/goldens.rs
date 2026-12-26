@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use akort_design::assets::WorkspaceAssetStore;
 use akort_design::ir::{NodeId, NodeKind, OccurrenceId};
@@ -11,8 +11,8 @@ use akort_design::raster::{RasterOptions, Rasterizer};
 use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
 
 use crate::harness::{
-    assert_zero_rgba, parity_target, pstr, read_valid_png, require_sunrise_fig, resolve_doc_pages,
-    run_akort_render, sunrise_budget, sunrise_required,
+    assert_zero_rgba, figma_goldens_dir, parity_target, pstr, read_valid_png, resolve_doc_pages,
+    run_akort_render, sunrise_budget, sunrise_fig,
 };
 
 const NOTES_GEOM_MAX_ERR_PX: f32 = 0.01;
@@ -184,26 +184,9 @@ pub(crate) fn assert_notes_figma_ground_truth(
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig and AKORT_FIGMA_GOLDENS_DIR"]
 fn sunrise_official_figma_1x_goldens_parity() {
-    let Some(orig) = require_sunrise_fig() else {
-        return;
-    };
-    let raw_dir = std::env::var("AKORT_FIGMA_GOLDENS_DIR").unwrap_or_default();
-    let trimmed = raw_dir.trim();
-    if trimmed.is_empty() {
-        assert!(
-            !sunrise_required(),
-            "AKORT_REQUIRE_SUNRISE=1 set but AKORT_FIGMA_GOLDENS_DIR is unset/empty"
-        );
-        eprintln!("skipping official Figma 1x goldens test: AKORT_FIGMA_GOLDENS_DIR unset/empty");
-        return;
-    }
-    let goldens_dir = PathBuf::from(trimmed);
-    assert!(
-        goldens_dir.is_dir(),
-        "AKORT_FIGMA_GOLDENS_DIR `{}` is not a directory",
-        goldens_dir.display()
-    );
+    let (orig, goldens_dir) = (sunrise_fig(), figma_goldens_dir());
     let expected_goldens: Vec<(FigmaGolden, Vec<u8>)> = FIGMA_1X_GOLDENS
         .iter()
         .map(|&spec| {

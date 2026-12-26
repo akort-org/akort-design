@@ -3,6 +3,8 @@
 mod goldens;
 mod gpu_goldens;
 mod harness;
+#[path = "../support/skip.rs"]
+mod skip;
 
 use std::fs;
 
@@ -23,8 +25,8 @@ use crate::harness::{
     CliErrOut, ORACLE_C_MAX_DIFF, ORACLE_C_MIN_SSIM, PINNED, RenderMeta,
     SUNRISE_PEAK_CEILING_BYTES, SunriseTools, assert_oracle_a_all, assert_zero_rgba,
     changed_rgba_pngs, count_fig_files, orig_refs, parity_target, pstr, read_valid_png,
-    require_sunrise_fig, run_akort_ok, run_akort_raw, run_akort_render, sha256_file, single_rt,
-    sunrise_budget,
+    run_akort_ok, run_akort_raw, run_akort_render, sha256_file, single_rt, sunrise_budget,
+    sunrise_fig,
 };
 
 const BASELINE_AKDESIGN_SHA256: &str =
@@ -33,10 +35,9 @@ const BASELINE_REBUILT_FIG_SHA256: &str =
     "414c5d157f618c6bf428cff8cb2cbbcebc2172ed143cfc5fab2d1169da00b1ea";
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig"]
 fn sunrise_64mib_budget_import_and_compile() {
-    let Some(orig) = require_sunrise_fig() else {
-        return;
-    };
+    let orig = sunrise_fig();
     let bytes = fs::read(&orig).expect("read orig.fig");
     let limits = DesignLimits::large_file();
 
@@ -84,10 +85,9 @@ fn sunrise_64mib_budget_import_and_compile() {
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig and OpenPencil 0.18.0"]
 fn sunrise_single_file_roundtrip_oracle_a_and_oracle_b() {
-    let Some(orig) = require_sunrise_fig() else {
-        return;
-    };
+    let orig = sunrise_fig();
     let tools = SunriseTools::resolve();
     let tmp = TempDir::new().expect("tempdir");
 
@@ -108,10 +108,9 @@ fn sunrise_single_file_roundtrip_oracle_a_and_oracle_b() {
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig and OpenPencil 0.18.0"]
 fn sunrise_split_project_auto_limits_roundtrip_oracle_a() {
-    let Some(orig) = require_sunrise_fig() else {
-        return;
-    };
+    let orig = sunrise_fig();
     let tools = SunriseTools::resolve();
     let refs = orig_refs(&tools, &orig);
     let tmp = TempDir::new().expect("tempdir");
@@ -141,10 +140,9 @@ fn sunrise_split_project_auto_limits_roundtrip_oracle_a() {
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig and OpenPencil 0.18.0"]
 fn sunrise_cover_edit_selective_invalidation_and_oracle_c() {
-    let Some(orig) = require_sunrise_fig() else {
-        return;
-    };
+    let orig = sunrise_fig();
     let tools = SunriseTools::resolve();
     let refs = orig_refs(&tools, &orig);
     let tmp = TempDir::new().expect("tempdir");
@@ -257,10 +255,9 @@ fn sunrise_cover_edit_selective_invalidation_and_oracle_c() {
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig"]
 fn sunrise_vcs_textconv_and_default_limit_rejection() {
-    let Some(orig) = require_sunrise_fig() else {
-        return;
-    };
+    let orig = sunrise_fig();
     let tmp = TempDir::new().expect("tempdir");
     let os = pstr(&orig);
 
@@ -305,10 +302,9 @@ fn sunrise_vcs_textconv_and_default_limit_rejection() {
 }
 
 #[test]
+#[ignore = "needs /tmp/sunrise-stress/orig.fig"]
 fn sunrise_direct_fig_and_akdesign_cli_render() {
-    let Some(orig) = require_sunrise_fig() else {
-        return;
-    };
+    let orig = sunrise_fig();
     let tmp = TempDir::new().expect("direct render tempdir");
     let os = pstr(&orig);
     let (fig_png, fig_svg, mat_dir) = (

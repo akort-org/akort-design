@@ -1,6 +1,7 @@
 use std::io::Cursor;
 use std::sync::OnceLock;
 
+use akort_design::error::DesignError;
 use akort_design::ir::{
     BlendMode, BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D,
 };
@@ -204,13 +205,13 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// `None` after a visible notice; panics when the chosen adapter is missing.
+    /// `None` after a visible notice without an adapter; panics when the chosen one is missing or fails to start.
     pub fn open(test: &str) -> Option<Self> {
-        let ctx = GpuContext::new_headless_blocking();
-        if let Err(error) = &ctx {
-            eprintln!("{test}: {error}");
-        }
-        let ctx = ctx.ok();
+        let ctx = match GpuContext::new_headless_blocking() {
+            Ok(ctx) => Some(ctx),
+            Err(DesignError::UnsupportedFeature(_)) => None,
+            Err(error) => panic!("{test}: GPU adapter found but initialization failed: {error}"),
+        };
         if !adapter::check(test, ctx.as_ref().map(|ctx| &ctx.adapter_info)) {
             return None;
         }

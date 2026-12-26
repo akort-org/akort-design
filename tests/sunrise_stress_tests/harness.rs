@@ -122,20 +122,23 @@ impl SunriseTools {
     }
 }
 
-pub(crate) fn sunrise_required() -> bool {
-    std::env::var("AKORT_REQUIRE_SUNRISE").as_deref() == Ok("1")
+/// The outside file of every test here, all of which are ignored unless they are asked for.
+pub(crate) fn sunrise_fig() -> PathBuf {
+    let path = PathBuf::from(SUNRISE_FIG);
+    assert!(path.is_file(), "`{SUNRISE_FIG}` is missing");
+    path
 }
 
-pub(crate) fn require_sunrise_fig() -> Option<PathBuf> {
-    let path = PathBuf::from(SUNRISE_FIG);
-    if path.is_file() {
-        return Some(path);
-    }
-    if sunrise_required() {
-        panic!("AKORT_REQUIRE_SUNRISE=1 set but `{SUNRISE_FIG}` is missing");
-    }
-    eprintln!("skipping sunrise stress test: `{SUNRISE_FIG}` absent");
-    None
+/// The exports of Figma, also from outside.
+pub(crate) fn figma_goldens_dir() -> PathBuf {
+    let raw = std::env::var("AKORT_FIGMA_GOLDENS_DIR").unwrap_or_default();
+    let dir = PathBuf::from(raw.trim());
+    assert!(
+        dir.is_dir(),
+        "AKORT_FIGMA_GOLDENS_DIR `{}` is not a directory",
+        dir.display()
+    );
+    dir
 }
 
 pub(crate) fn pstr(p: &Path) -> String {

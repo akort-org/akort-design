@@ -24,28 +24,18 @@ mod looks;
 mod primitives;
 #[cfg(feature = "gpu")]
 mod scales;
+#[path = "../support/skip.rs"]
+mod skip;
 #[cfg(feature = "gpu")]
 mod tight_work;
 
 #[cfg(feature = "gpu")]
 use harness::*;
 
-/// Writes past libtest's output capture, so that the line is visible for passing tests too.
-fn notice(line: &str) {
-    let line = format!("{line}\n");
-    std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).expect("write to stderr");
-}
-
-fn gpu_is_required() -> bool {
-    std::env::var("AKORT_REQUIRE_GPU").is_ok_and(|value| value == "1")
-}
-
 #[cfg(not(feature = "gpu"))]
 #[test]
 fn gpu_parity_needs_the_gpu_feature() {
-    let reason = "built without the `gpu` crate feature";
-    assert!(!gpu_is_required(), "AKORT_REQUIRE_GPU=1 but {reason}");
-    notice(&format!("SKIP gpu_parity_tests: {reason}"));
+    skip::without_gpu("gpu_parity_tests", "built without the `gpu` crate feature");
 }
 
 #[cfg(feature = "gpu")]
@@ -72,7 +62,7 @@ mod harness {
     use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
     use akort_design::traits::{AssetLookup, IconResolver};
 
-    use super::{gpu_is_required, notice};
+    use super::skip::{notice, without_gpu};
 
     fn probe_hardware_gpu() -> Result<(), String> {
         match GpuContext::new_headless_blocking() {
@@ -92,11 +82,7 @@ mod harness {
         match PROBE.get_or_init(probe_hardware_gpu) {
             Ok(()) => true,
             Err(reason) => {
-                assert!(
-                    !gpu_is_required(),
-                    "AKORT_REQUIRE_GPU=1 but {test} has no hardware GPU: {reason}"
-                );
-                notice(&format!("SKIP {test}: {reason}"));
+                without_gpu(test, reason);
                 false
             }
         }

@@ -74,7 +74,7 @@ pub(crate) use proportions::assumed_ratios;
 pub use proportions::*;
 pub use render_facts::*;
 pub use resolved::*;
-pub(crate) use stand_in::{clear_place, may_stand_for, placed_like, stand_in};
+pub(crate) use stand_in::{clear_place, placed_like, stand_in, stands_for};
 pub use stroke_look::*;
 pub use text::*;
 pub use text_link::*;

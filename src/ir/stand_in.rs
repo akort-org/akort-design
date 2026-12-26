@@ -66,7 +66,8 @@ pub(crate) fn placed_like(component: &NodeRecord, instance: &NodeRecord) -> Opti
     (expected == *instance).then_some(placed)
 }
 
-/// Whether `node` shows `component` and nothing else can tell it from a stand-in yet.
-pub(crate) fn may_stand_for(node: &NodeRecord, component: &NodeId) -> bool {
-    node.kind == NodeKind::Instance && node.component_id.as_ref() == Some(component)
+/// The component that `node` may be a stand-in for; [`placed_like`] tells whether it is one.
+pub(crate) fn stands_for(node: &NodeRecord) -> Option<&NodeId> {
+    let component = node.component_id.as_ref();
+    component.filter(|_| node.kind == NodeKind::Instance)
 }

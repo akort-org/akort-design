@@ -137,3 +137,30 @@ fn an_edited_layer_keeps_what_its_text_could_not_say() {
     }
     assert_eq!(edited, 11);
 }
+
+/// The last digits of a turn come from the record, but never the place, however little it was moved.
+#[test]
+fn a_layer_that_was_moved_a_little_stays_where_it_was_put() {
+    const STEP: f32 = 0.0005;
+    let place = |records: &Records, name: &str| {
+        let transform = records[name].field("transform").expect("transform").clone();
+        ["m00", "m01", "m10", "m11", "m02", "m12"].map(|at| {
+            let value = transform.field(at).and_then(KiwiValue::as_f32);
+            value.expect("number")
+        })
+    };
+    let (own, _) = build(|text| {
+        let text = text.replace("id=\"plain\" x=10 ", "id=\"plain\" x=10.0005 ");
+        text.replace("id=\"turned\" x=40 ", "id=\"turned\" x=40.0005 ")
+    });
+    let stored = by_name(&fixture("source.fig"));
+    for name in ["TEXT Plain", "RECTANGLE Turned"] {
+        let (own, stored) = (place(&own, name), place(&stored, name));
+        assert_eq!(own[..4], stored[..4], "{name}: the turn");
+        assert!(
+            (own[4] - stored[4] - STEP).abs() < 1e-5,
+            "{name}: {own:?} {stored:?}"
+        );
+        assert_eq!(own[5], stored[5], "{name}");
+    }
+}

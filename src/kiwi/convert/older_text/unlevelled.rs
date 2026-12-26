@@ -8,6 +8,8 @@ use crate::ir::{
 };
 use crate::layout::build_local_transform2d;
 
+mod placement;
+
 use super::super::text::{infer_font_weight_and_italic, is_variant_feature};
 
 /// Which property ids name one property: copies of a component share ids, and the choice among them has changed.
@@ -81,18 +83,53 @@ pub(super) fn complete(own: &mut NodeRecord, stored: &NodeRecord, props: &Relate
 }
 
 /// The last digits of a turn, and a slight shear, which only the angle stood for.
+///
+/// A place that is not to the last digit the one that the import wrote is the author's, so it stays.
 fn complete_placement(own: &mut NodeRecord, stored: &NodeRecord) {
-    let place = |node: &NodeRecord| {
+    let place = |node: &NodeRecord, [width, height]: [f32; 2]| {
         let t = node.transform;
-        build_local_transform2d(t.m02, t.m12, own.width, own.height, node)
+        build_local_transform2d(t.m02, t.m12, width, height, node)
     };
-    let (is, was) = (place(own), place(stored));
-    let digits = |t: Transform2D| [t.m00, t.m01, t.m02, t.m10, t.m11, t.m12];
-    let is_near = |(a, b): (f32, f32)| (a - b).abs() <= 1e-3 + b.abs() * 1e-6;
-    if own.matrix.is_none() && digits(is).into_iter().zip(digits(was)).all(is_near) {
+    let size = [stored.width, stored.height];
+    let raw = place(stored, size);
+    let turns_by = |transform: Transform2D| Transform2D {
+        m02: 0.0,
+        m12: 0.0,
+        ..transform
+    };
+    let is_turned = turns_by(raw) != Transform2D::identity();
+    if own.matrix.is_some() || !is_turned {
+        return;
+    }
+    let written = placement::written(raw, size, stored.flip_x && stored.flip_y);
+    let own_turn = (own.rotation, [own.flip_x, own.flip_y]);
+    if own_turn != (written.rotation, written.flips)
+        || turns_by(own.transform) != turns_by(written.transform)
+    {
+        return;
+    }
+    if own.transform == written.transform && [own.width, own.height] == size {
         (own.transform, own.matrix) = (stored.transform, stored.matrix);
         own.rotation = stored.rotation;
         (own.flip_x, own.flip_y) = (stored.flip_x, stored.flip_y);
+        return;
+    }
+    let is_sheared = turns_by(stored.transform) != turns_by(own.transform);
+    if !is_sheared {
+        own.rotation = stored.rotation;
+    }
+    let at = place(own, [own.width, own.height]);
+    let moved = Transform2D {
+        m02: at.m02,
+        m12: at.m12,
+        ..raw
+    };
+    if is_sheared {
+        // A shear has no angle, so the whole matrix says it.
+        own.transform = moved;
+        (own.rotation, own.flip_x, own.flip_y) = (0.0, false, false);
+    } else if stored.matrix.is_some() {
+        own.matrix = Some(moved);
     }
 }
 

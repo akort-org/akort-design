@@ -3,13 +3,15 @@
 use std::collections::BTreeSet;
 
 use akort_design::ir::{
-    BlendMode, BlurKernel, BlurLook, BooleanOp, ColorRgba, CornerRadii, EffectKind, GradientStop,
-    NodeId, NodeKind, NodeRecord, PageMeta, PaintKind, Stroke, StrokeAlign, TextData, TextStyle,
-    Transform2D,
+    BlendMode, BlurKernel, BlurLook, BooleanOp, ColorRgba, CornerRadii, EffectKind, FigmaRounding,
+    GradientStop, NodeId, NodeKind, NodeRecord, PageMeta, PaintKind, Stroke, StrokeAlign, TextData,
+    TextStyle, Transform2D,
 };
 use akort_design::raster::{RasterOutput, RenderBackend};
 
-use super::{Scene, assert_parity, effect, filled, pixel_diff, require_gpu_or_skip, solid};
+use super::{
+    Scene, assert_parity, effect, filled, node, pixel_at, pixel_diff, require_gpu_or_skip, solid,
+};
 
 fn look(kernel: BlurKernel, dither: bool) -> BlurLook {
     BlurLook { kernel, dither }
@@ -309,5 +311,31 @@ fn every_path_of_a_blur_is_the_same_on_both_backends_in_every_look() {
                 assert_parity(&format!("{name}, {kernel}, dither {dither}"), &scene);
             }
         }
+    }
+}
+
+/// The corner cell of a blur can weigh so little that a texture unit reads nothing of it, which dither must leave clear, as in Figma; this is `lb8-group` of the oracle.
+#[test]
+fn the_faintest_corners_of_a_layer_blur_are_clear_on_both_backends() {
+    if !require_gpu_or_skip("the_faintest_corners_of_a_layer_blur") {
+        return;
+    }
+    // The blur of a single shape would be drawn as its shadow.
+    let mut group = node("group", NodeKind::Group, [56.0, 56.0, 80.0, 80.0]);
+    group.effects = vec![effect(EffectKind::LayerBlur { radius: 8.0 })];
+    group.children = ["red", "blue"].map(Into::into).into();
+    let half = |id: &str, x, ink| {
+        let place = [x, 0.0, 40.0, 80.0];
+        filled(id, NodeKind::Rectangle, place, ink)
+    };
+    let halves = vec![
+        half("red", 0.0, [1.0, 0.0, 0.0, 1.0]),
+        half("blue", 40.0, [0.0, 0.0, 1.0, 1.0]),
+    ];
+    let mut scene = Scene::board(160.0, 160.0, vec![group]).with_nodes(halves);
+    (scene.background, scene.rounding, scene.scale) = (None, FigmaRounding::Export, 2.0);
+    let (gpu, _) = assert_parity("the corners", &scene);
+    for (x, y) in [(285, 103), (103, 285)] {
+        assert_eq!(pixel_at(&gpu.image, x, y), [0; 4], "{x}, {y}");
     }
 }

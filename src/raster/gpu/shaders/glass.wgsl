@@ -305,11 +305,11 @@ fn fs_layer(
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(floor(pos.xy)) + u.origin;
-    let sum = interpolated(texel, s);
-    if sum.a == 0u {
+    let color = sampled(interpolated(texel, s), u.is_export);
+    // The least sums read as nothing, which dither must not turn into a level.
+    if color.a <= 0.0 {
         discard;
     }
-    let color = sampled(sum, u.is_export);
     return target_color(store(dithered(color, noise_at(noise_tile, texel))));
 }
 
@@ -321,11 +321,11 @@ fn fs_glass(
     let texel = vec2<i32>(floor(pos.xy)) + u.origin;
     let sum = interpolated(texel, s);
     let behind = to_bytes(textureLoad(backdrop, vec2<i32>(pos.xy), s));
-    if sum.a == 0u {
+    var color = sampled(sum, u.is_export);
+    if color.a <= 0.0 {
         // A discarded sample would keep its winding in the stencil for the next shape.
         return target_color(behind);
     }
-    var color = sampled(sum, u.is_export);
     if u.is_opaque != 0u && sum.a < 255u * SHARE_ONE * SHARE_ONE {
         let part = min(color, color.aaaa);
         color = vec4<f32>(

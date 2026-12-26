@@ -14,7 +14,7 @@ use super::{
 };
 
 /// Strokes that cast a shadow are outlined for this many pixels per unit.
-const STROKE_OUTLINE_SCALE: f32 = 4.0;
+pub(super) const STROKE_OUTLINE_SCALE: f32 = 4.0;
 /// Shapes that one silhouette may collect; merging them compares each with those before it.
 const MAX_SILHOUETTE_SHAPES: usize = 4096;
 /// Operands that one silhouette may leave to the replays, which rasterize each of them.
@@ -31,7 +31,7 @@ fn overlaps(a: SceneBox, b: SceneBox) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
-fn join(a: SceneBox, b: SceneBox) -> SceneBox {
+pub(super) fn join(a: SceneBox, b: SceneBox) -> SceneBox {
     [
         a[0].min(b[0]),
         a[1].min(b[1]),

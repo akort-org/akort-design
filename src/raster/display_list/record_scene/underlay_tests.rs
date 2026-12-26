@@ -218,6 +218,33 @@ fn layers_below_the_export_are_drawn_for_the_blurs_that_meet_them() {
     assert!(left_out(&list).is_empty(), "{:?}", list.diagnostics);
 }
 
+/// The glass ends at x = 90 of the inner section.
+#[test]
+fn a_shadow_of_a_child_beyond_its_frame_reaches_a_glass() {
+    let mut caster = node(
+        "caster",
+        NodeKind::Frame,
+        [150.0, 15.0, 10.0, 10.0],
+        &["child"],
+    );
+    caster.effects = vec![effect(EffectKind::DropShadow {
+        color: GREY,
+        offset_x: -50.0,
+        offset_y: 0.0,
+        radius: 0.0,
+        spread: 0.0,
+        show_shadow_behind_node: false,
+    })];
+    let mut child = node("child", NodeKind::Rectangle, [-30.0, 0.0, 10.0, 10.0], &[]);
+    child.fills = vec![solid(1.0)];
+    let mut nodes = nested();
+    nodes[1].children = ["caster", "glass"].map(NodeId::new).to_vec();
+    nodes.extend([caster, child]);
+    let list = export(nodes, &["outer"], Some(GREY));
+    let below = command_tags(list.underlay.as_deref().unwrap());
+    assert!(below.contains(&"drop"), "{below:?}");
+}
+
 #[test]
 fn an_opaque_frame_hides_the_page_from_a_glass_that_it_clips() {
     let table = section("table", 0.7, [900.0, 500.0, 400.0, 300.0], &[]);

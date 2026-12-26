@@ -38,7 +38,9 @@ use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{
     BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
 };
-use crate::raster::effects::{CanvasPage, blur_reach, clamp_effect_sigma, layer_blur_px};
+use crate::raster::effects::{
+    CanvasPage, FADED_LAYER_PAD, blur_reach, clamp_effect_sigma, layer_blur_px,
+};
 use crate::raster::exact::tent::TentKind;
 
 /// Pixels that the frame of a mask group keeps around its source and content.
@@ -379,7 +381,7 @@ pub fn push_passthrough_layer(
     layer: PassThroughLayer,
 ) -> DesignResult<bool> {
     let bg_sigma = clamp_effect_sigma(layer.max_bg_blur_radius, session.eff_scale);
-    let pad = blur_reach(bg_sigma) + 4;
+    let pad = blur_reach(bg_sigma) + FADED_LAYER_PAD;
     let Some(whole) = layer_region(session, layer.roi_scene_bounds, pad)? else {
         return Ok(false);
     };

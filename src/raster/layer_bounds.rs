@@ -10,7 +10,7 @@ use crate::raster::effects::{MAX_OFFSET_PX, blur_reach, clamp_effect_sigma, scal
 use crate::raster::paint::CapShape;
 use crate::raster::raster_shadow::lattice_reach_px;
 use crate::raster::shadow_box::{
-    Throw, boolean_box, join, path_box, path_local_bounds, shadow_box, source_box,
+    Shapes, Throw, boolean_box, join, path_box, path_local_bounds, shadow_box, source_box,
 };
 
 #[cfg(feature = "gpu")]
@@ -25,6 +25,48 @@ pub(super) use super::shadow_box::Extent;
 const STROKE_PAD_PX: f64 = 2.0;
 /// Pixels that every isolated layer and blur region keeps around its content besides the blur reach.
 const REGION_PAD_PX: f64 = 2.0;
+
+/// The box of a stroke, which over-estimates `expand_stroke_path_for_scale` for every align, join, cap and dash.
+pub(crate) fn stroke_box(
+    shapes: &impl Shapes,
+    path: PathId,
+    transform: &Transform2D,
+    node_size: [f32; 2],
+    spec: &StrokeSpec,
+) -> Extent {
+    let Some(base) = shapes.outline(path) else {
+        return Extent::Unknown;
+    };
+    if base.is_empty() {
+        return Extent::Empty;
+    }
+    let mut local = path_local_bounds(base);
+    if spec.ring.is_some() {
+        // This outline runs beside the node box instead of along the path.
+        let [w, h] = node_size.map(f64::from);
+        local = join(local, [w.min(0.0), h.min(0.0), w.max(0.0), h.max(0.0)]);
+    }
+    let weight = f64::from(spec.weight).max(0.0);
+    // Inside and outside strokes are centered ones of twice the weight under a clip.
+    let radius = if spec.open_shape || spec.align == StrokeAlign::Center {
+        weight * 0.5
+    } else {
+        weight
+    };
+    let miter = match spec.join {
+        StrokeJoin::Miter => f64::from(spec.miter_limit.max(1.0)),
+        StrokeJoin::Bevel | StrokeJoin::Round => 1.0,
+    };
+    let arrow = match spec.cap {
+        cap if CapShape::is_head(cap) => f64::from(CapShape::of(cap).reach) * weight,
+        _ => 0.0,
+    };
+    // A square cap reaches sqrt(2) radii from its end point.
+    let reach = (radius * miter.max(SQRT_2)).max(arrow);
+    let [x0, y0, x1, y1] = local;
+    let local = [x0 - reach, y0 - reach, x1 + reach, y1 + reach];
+    Extent::mapped(transform, local)
+}
 
 /// Whether single commands may draw in an area of the scene, at one viewport.
 pub(super) struct Toucher<'d> {
@@ -111,7 +153,8 @@ impl<'d> Scene<'d> {
                 node_size,
                 stroke,
                 ..
-            } => self.stroke(*path, transform, *node_size, stroke),
+            } => stroke_box(self.dl, *path, transform, *node_size, stroke)
+                .grown(self.px(STROKE_PAD_PX)),
             PaintCmd::BackgroundBlur { spec, .. } => self.background_blur(spec),
             PaintCmd::DropShadow {
                 source,
@@ -175,48 +218,6 @@ impl<'d> Scene<'d> {
 
     fn path(&self, id: PathId, transform: &Transform2D) -> Extent {
         path_box(self.dl, id, transform)
-    }
-
-    /// Over-estimates `expand_stroke_path_for_scale` and hairlines for every align, join, cap and dash.
-    fn stroke(
-        &self,
-        path: PathId,
-        transform: &Transform2D,
-        node_size: [f32; 2],
-        spec: &StrokeSpec,
-    ) -> Extent {
-        let Some(base) = self.dl.path(path) else {
-            return Extent::Unknown;
-        };
-        if base.is_empty() {
-            return Extent::Empty;
-        }
-        let mut local = path_local_bounds(base);
-        if spec.ring.is_some() {
-            // This outline runs beside the node box instead of along the path.
-            let [w, h] = node_size.map(f64::from);
-            local = join(local, [w.min(0.0), h.min(0.0), w.max(0.0), h.max(0.0)]);
-        }
-        let weight = f64::from(spec.weight).max(0.0);
-        // Inside and outside strokes are centered ones of twice the weight under a clip.
-        let radius = if spec.open_shape || spec.align == StrokeAlign::Center {
-            weight * 0.5
-        } else {
-            weight
-        };
-        let miter = match spec.join {
-            StrokeJoin::Miter => f64::from(spec.miter_limit.max(1.0)),
-            StrokeJoin::Bevel | StrokeJoin::Round => 1.0,
-        };
-        let arrow = match spec.cap {
-            cap if CapShape::is_head(cap) => f64::from(CapShape::of(cap).reach) * weight,
-            _ => 0.0,
-        };
-        // A square cap reaches sqrt(2) radii from its end point.
-        let reach = (radius * miter.max(SQRT_2)).max(arrow);
-        let [x0, y0, x1, y1] = local;
-        let local = [x0 - reach, y0 - reach, x1 + reach, y1 + reach];
-        Extent::mapped(transform, local).grown(self.px(STROKE_PAD_PX))
     }
 
     /// Changes only pixels inside the path, but reads up to the blur reach around it.

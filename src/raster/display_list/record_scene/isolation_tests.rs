@@ -224,6 +224,18 @@ fn a_round_clip_that_cuts_nothing_needs_no_layer() {
     // What a shadow adds counts, and what nobody sees does not.
     assert!(isolates(Vec::new(), middle, shadow));
     let hidden = |child: &mut NodeRecord| child.fills[0].visible = false;
+    // Its stroke starts at (7, 7); an acute corner of that weight would reach into the round one.
+    let edge = |child: &mut NodeRecord| {
+        child.strokes = vec![stroke(StrokeCap::None, StrokeAlign::Outside)];
+    };
+    assert!(!isolates(Vec::new(), [9.0, 9.0, 10.0, 8.0], edge));
+    // The legs of its heads end 0.5 below the frame, 3.5 weights beside the line.
+    let arrow = |child: &mut NodeRecord| {
+        child.kind = NodeKind::Line;
+        child.fills.clear();
+        child.strokes = vec![stroke(StrokeCap::LineArrow, StrokeAlign::Center)];
+    };
+    assert!(isolates(Vec::new(), [15.0, 24.5, 15.0, 0.0], arrow));
     assert!(!isolates(Vec::new(), [0.0, 0.0, 40.0, 30.0], hidden));
 }
 

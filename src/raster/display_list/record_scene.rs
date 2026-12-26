@@ -725,7 +725,12 @@ fn record_node_content(
         && let Some((path, fill_rule)) = shape.recorded(ctx)?
         // A fill of its own lies in the corners; the first command after it is the clip.
         && (has_visible_fill(node)
-            || cuts_content(&ctx.builder, (path, fill_rule, world_ts), children_start + 1))
+            || cuts_content(
+                &ctx.builder,
+                (path, fill_rule, world_ts),
+                children_start + 1,
+                &ctx.budget,
+            )?)
     {
         ctx.builder
             .enclose_commands(layer_start, plain_layer(), PaintCmd::PopIsolatedLayer)?;

@@ -65,7 +65,7 @@ pub(super) fn drawn_bounds(
         let [x, y, w, h] = [x, y, w, h].map(f64::from);
         all.union(Extent::known([x, y, x + w, y + h]))
     });
-    let mut all = Extent::mapped(&transform, own).union(content);
+    let mut all = Extent::exact(&transform, own).union(content);
     let mut layer_blur = 0.0_f64;
     for effect in node.effects.iter().filter(|effect| effect.visible) {
         match &effect.kind {

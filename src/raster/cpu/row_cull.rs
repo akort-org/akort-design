@@ -6,7 +6,7 @@ use crate::error::DesignResult;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
-use crate::raster::effects::{lattice_blur_px, layer_blur_px};
+use crate::raster::effects::{FADED_LAYER_PAD, lattice_blur_px, layer_blur_px};
 use crate::raster::layer_bounds::{Extent, Scene};
 
 use super::compositing::blur_pad_px;
@@ -165,7 +165,8 @@ impl CpuTinySkiaBackend<'_> {
                 roi_scene_bounds: Some(bounds),
                 ..
             } => {
-                let grow = blur_pad_px(*max_bg_blur_radius, self.eff_scale) + 4;
+                let grow =
+                    blur_pad_px(*max_bg_blur_radius, self.eff_scale) + i64::from(FADED_LAYER_PAD);
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             _ => false,

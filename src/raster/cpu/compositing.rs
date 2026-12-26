@@ -7,7 +7,7 @@ use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule};
-use crate::raster::effects::{clamp_effect_sigma, layer_blur_px};
+use crate::raster::effects::{FADED_LAYER_PAD, clamp_effect_sigma, layer_blur_px};
 use crate::raster::exact::{fade_seeded, luminance, masked, over, store};
 use crate::raster::masks::{MaskBounds, covered_bounds, intersect_mask_in_place};
 use crate::raster::paint;
@@ -363,7 +363,8 @@ impl CpuTinySkiaBackend<'_> {
         roi_scene_bounds: Option<[f32; 4]>,
     ) -> DesignResult<bool> {
         let view = s.view();
-        let extra_pad = blur_pad_px(max_bg_blur_radius, self.eff_scale) + 4;
+        let extra_pad =
+            blur_pad_px(max_bg_blur_radius, self.eff_scale) + i64::from(FADED_LAYER_PAD);
         let Some((roi_x, roi_y, roi_w, roi_h)) =
             layer_roi(view, s.size(), roi_scene_bounds, extra_pad)
         else {

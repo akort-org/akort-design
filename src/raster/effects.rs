@@ -65,6 +65,9 @@ pub(super) fn lattice_blur_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -
     tent_reach_px(kernel.reach(radius), eff_scale) * (1.0 + 3.0 / 32.0) + 8.0
 }
 
+/// Canvas texels around the bounds of a faded layer, because a list does not know how wide the cells of its blurs will be at least.
+pub(super) const FADED_LAYER_PAD: u32 = 8;
+
 /// Blurs of a sigma up to this many canvas texels change nothing.
 pub(super) const LEAST_SIGMA: f32 = 0.05;
 

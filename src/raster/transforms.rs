@@ -662,7 +662,7 @@ pub(crate) fn compute_page_crop_bounds(
     }
 }
 
-/// `[x0, y0, x1, y1]` on the page of all that `occ_id` shows; `None` when that is nothing.
+/// `[x0, y0, x1, y1]` on the page of all that `occ_id` may show, without end where that is unknown; `None` when it shows nothing.
 pub(super) fn shown_page_bounds(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -670,6 +670,7 @@ pub(super) fn shown_page_bounds(
     source_id: &NodeId,
     parent: Option<&PlacedOccurrence<'_>>,
 ) -> Option<[f32; 4]> {
+    let occ = resolve_occurrence(doc, resolved, occ_id, source_id)?;
     let (x, y, w, h) = compute_subtree_render_bounds(
         doc,
         resolved,
@@ -678,10 +679,16 @@ pub(super) fn shown_page_bounds(
         parent.map(|p| p.world_ts),
         parent.map(|p| p.abs_origin),
         &mut BTreeSet::new(),
-        BoundsBasis::LayoutBox,
+        BoundsBasis::Drawn,
     )?;
     let bounds = [x, y, x + w, y + h];
-    bounds.iter().all(|v| v.is_finite()).then_some(bounds)
+    let is_known = bounds.iter().all(|v| v.is_finite())
+        && !subtree_has_unbounded_ink(doc, resolved, &occ, &mut BTreeSet::new());
+    Some(if is_known {
+        bounds
+    } else {
+        [f32::MIN, f32::MIN, f32::MAX, f32::MAX]
+    })
 }
 
 /// Whether the box of the first of `siblings`, which must lie along the axes of its parent, covers all that the others show up to the next mask.

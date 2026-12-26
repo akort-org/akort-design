@@ -402,8 +402,13 @@ fn drop_stored_bounds(commands: &mut [PaintCmd]) {
         match cmd {
             PaintCmd::BeginSubtree { cull_bounds, .. } => *cull_bounds = None,
             PaintCmd::PushPassThroughLayer {
-                roi_scene_bounds, ..
-            } => *roi_scene_bounds = None,
+                roi_scene_bounds: bounds,
+                ..
+            }
+            | PaintCmd::PushIsolatedLayer {
+                bounds_hint: bounds,
+                ..
+            } => *bounds = None,
             _ => {}
         }
     }
@@ -644,6 +649,41 @@ mod tests {
         assert_eq!(cell(&list).0.size, [40.0, 20.0]);
         // No export of Figma shows a scaled pattern.
         assert_eq!(codes(&list), ["PaintApproximated"]);
+    }
+
+    /// The replays then look for the bounds themselves.
+    #[test]
+    fn no_layer_of_a_source_keeps_the_bounds_that_it_has_on_its_page() {
+        let stored = |x: f32, y: f32| Transform2D {
+            m02: x,
+            m12: y,
+            ..Transform2D::identity()
+        };
+        let resolved = ResolvedView {
+            world_transforms: [
+                (OccurrenceId::new("1:2"), stored(500.0, 600.0)),
+                (OccurrenceId::new("dot"), stored(501.0, 602.0)),
+            ]
+            .into(),
+            ..ResolvedView::default()
+        };
+        let [frame, mut dot] = tile();
+        dot.blend_mode = BlendMode::PassThrough;
+        dot.effects = vec![Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::LayerBlur { radius: 2.0 },
+        }];
+        // Two paints, so that no closed form draws them.
+        dot.fills.push(solid(0.2));
+        let nodes = vec![filled(pattern(2, [])), frame, dot];
+        let list = record_root(nodes, &resolved, "root");
+        let layers = cell(&list).0.list().commands.iter();
+        let hints = layers.filter_map(|cmd| match cmd {
+            PaintCmd::PushIsolatedLayer { bounds_hint, .. } => Some(*bounds_hint),
+            _ => None,
+        });
+        assert_eq!(hints.collect::<Vec<_>>(), [None]);
     }
 
     #[test]

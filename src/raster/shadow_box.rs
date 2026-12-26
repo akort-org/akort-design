@@ -43,6 +43,15 @@ impl Extent {
 
     /// Box of a node-local rectangle in the scene, widened by what the replay's f32 math may be off.
     pub(crate) fn mapped(ts: &Transform2D, local: [f64; 4]) -> Self {
+        Self::placed(ts, local, F32_SLACK)
+    }
+
+    /// The same without that, for bounds that are compared with each other.
+    pub(crate) fn exact(ts: &Transform2D, local: [f64; 4]) -> Self {
+        Self::placed(ts, local, 0.0)
+    }
+
+    fn placed(ts: &Transform2D, local: [f64; 4], slack: f64) -> Self {
         if !local.iter().all(|v| v.is_finite()) {
             return Self::Unknown;
         }
@@ -51,7 +60,7 @@ impl Extent {
             let [along_x, along_y, shift] = [along_x, along_y, shift].map(f64::from);
             let ([a, b], [c, d]) = ([along_x * x0, along_x * x1], [along_y * y0, along_y * y1]);
             let largest = a.abs().max(b.abs()) + c.abs().max(d.abs()) + shift.abs();
-            let slack = largest * F32_SLACK;
+            let slack = largest * slack;
             let low = a.min(b) + c.min(d) + shift - slack;
             [low, a.max(b) + c.max(d) + shift + slack]
         };
@@ -166,8 +175,8 @@ impl Throw {
     pub(crate) fn of_outline(self, transform: &Transform2D, local: [f64; 4]) -> Extent {
         let by = self.spread.max(0.0);
         let [x0, y0, x1, y1] = local;
-        let outline = Extent::mapped(transform, [x0 - by, y0 - by, x1 + by, y1 + by]);
-        let coverage = Extent::mapped(transform, local).grown(by);
+        let outline = Extent::exact(transform, [x0 - by, y0 - by, x1 + by, y1 + by]);
+        let coverage = Extent::exact(transform, local).grown(by);
         self.of(outline.union(coverage))
     }
 }

@@ -1,11 +1,15 @@
 //! Whether a clip cuts anything of what was recorded under it.
 
+use crate::error::DesignResult;
 use crate::ir::{BlurKernel, ColorRgba, Transform2D};
+use crate::limits::RequestMemoryBudget;
+use crate::raster::layer_bounds::stroke_box;
 use crate::raster::shadow_box::{self, Extent, Throw};
 
-use super::super::record_silhouette::{Convex, SceneBox, to_scene};
+use super::super::record_silhouette::{Convex, STROKE_OUTLINE_SCALE, SceneBox, join, to_scene};
 use super::super::{
     DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+    StrokeAlignClip, expand_stroke_path_for_scale,
 };
 
 const EVERYTHING: SceneBox = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
@@ -67,13 +71,13 @@ fn drawn_box(builder: &DisplayListBuilder, cmd: &PaintCmd) -> Option<SceneBox> {
         PaintCmd::StrokePath {
             path,
             transform,
+            node_size,
             stroke,
             paint,
             opacity,
             ..
         } if shows(paint, *opacity) => {
-            let reach = 1.5 * stroke.weight * stretch(transform);
-            path_box(builder, *path, transform).map(|found| grown(found, reach))
+            known(stroke_box(builder, *path, transform, *node_size, stroke))
         }
         PaintCmd::FillBoolean {
             bool_id,
@@ -122,15 +126,49 @@ fn drawn_box(builder: &DisplayListBuilder, cmd: &PaintCmd) -> Option<SceneBox> {
     }
 }
 
+/// The box of what a stroke draws, for one whose joins and heads may reach beyond the clip but need not.
+fn outlined_box(
+    builder: &DisplayListBuilder,
+    cmd: &PaintCmd,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<SceneBox>> {
+    let PaintCmd::StrokePath {
+        path,
+        transform,
+        node_size,
+        stroke,
+        ..
+    } = cmd
+    else {
+        return Ok(drawn_box(builder, cmd));
+    };
+    let Some(data) = builder.path(*path) else {
+        return Ok(None);
+    };
+    let scale = STROKE_OUTLINE_SCALE;
+    let Some(drawn) = expand_stroke_path_for_scale(data, *node_size, stroke, scale, budget)? else {
+        return Ok(None);
+    };
+    let line = match drawn.align_clip {
+        StrokeAlignClip::Inside => data,
+        StrokeAlignClip::None | StrokeAlignClip::Outside => &drawn.stroke_path,
+    };
+    let boxes = [Some(line), drawn.arrow_caps_path.as_ref()].into_iter();
+    let boxes = boxes.flatten().filter(|path| !path.is_empty());
+    let boxes = boxes.map(|path| mapped(transform, path.bounds));
+    Ok(boxes.reduce(join))
+}
+
 /// Whether the clip `(path, rule, transform)` may cut something of the commands from `start` on, which are balanced.
 pub(super) fn cuts_content(
     builder: &DisplayListBuilder,
     (path, rule, transform): (PathId, PathFillRule, Transform2D),
     start: usize,
-) -> bool {
+    budget: &RequestMemoryBudget,
+) -> DesignResult<bool> {
     let outline = builder.path(path);
     let Some(outline) = outline.and_then(|data| Convex::of(data, rule, &transform)) else {
-        return true;
+        return Ok(true);
     };
     // What the clips opened since `start` leave; `None` where they leave nothing.
     let mut open: Vec<Option<SceneBox>> = vec![Some(EVERYTHING)];
@@ -154,16 +192,17 @@ pub(super) fn cuts_content(
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius: Some(_),
                 ..
-            } => return true,
+            } => return Ok(true),
             _ => {
-                let shown = around
-                    .zip(drawn_box(builder, cmd))
-                    .and_then(|(a, b)| common(a, b));
-                if shown.is_some_and(|shown| !outline.holds(shown)) {
-                    return true;
+                let is_cut = |drawn: Option<SceneBox>| {
+                    let shown = around.zip(drawn).and_then(|(a, b)| common(a, b));
+                    shown.is_some_and(|shown| !outline.holds(shown))
+                };
+                if is_cut(drawn_box(builder, cmd)) && is_cut(outlined_box(builder, cmd, budget)?) {
+                    return Ok(true);
                 }
             }
         }
     }
-    false
+    Ok(false)
 }

@@ -277,3 +277,72 @@ fn a_merge_keeps_absent_references() {
     set(&mut ours, "1:40", 0.25);
     assert_eq!(merged.document.nodes, ours.nodes);
 }
+
+/// A shared paint style is baked with the colours of its variables, and keeps the ids of those that are absent.
+#[test]
+fn an_edited_paint_style_keeps_absent_tokens() {
+    let word = KiwiValue::enum_named;
+    let gradient = {
+        let bound = paint(Some(TOKEN));
+        let variable = bound.field("colorVar").expect("variable").clone();
+        let color = bound.field("color").expect("color").clone();
+        let stop = |position, variable: Option<KiwiValue>| {
+            let mut fields = vec![
+                ("color".to_owned(), color.clone()),
+                ("position".to_owned(), KiwiValue::Float(position)),
+            ];
+            fields.extend(variable.map(|variable| ("colorVar".to_owned(), variable)));
+            KiwiValue::Object(fields.into_iter().collect())
+        };
+        kv_obj([
+            ("type", word("GRADIENT_LINEAR")),
+            ("opacity", KiwiValue::Float(1.0)),
+            ("visible", KiwiValue::Bool(true)),
+            (
+                "stops",
+                KiwiValue::Array(vec![stop(0.0, None), stop(1.0, None)]),
+            ),
+            (
+                "stopsVar",
+                KiwiValue::Array(vec![stop(0.0, Some(variable)), stop(1.0, None)]),
+            ),
+        ])
+    };
+    let paints = KiwiValue::Array(vec![paint(Some(TOKEN)), gradient]);
+    let internal = vec![
+        ("parentIndex", mk_pi(0, 0, "#")),
+        ("internalOnly", KiwiValue::Bool(true)),
+    ];
+    let style = vec![
+        ("parentIndex", mk_pi(0, 1, "a")),
+        ("styleType", word("FILL")),
+        ("fillPaints", paints),
+    ];
+    let source = fig(
+        vec![
+            mk_nc(0, 1, "CANVAS", "Internal Only Canvas", internal),
+            mk_nc(1, 60, "RECTANGLE", "Ink", style),
+        ],
+        vec![],
+    );
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(dir.path().join("in.fig"), &source).expect("write");
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    engine.import("in.fig", "doc").expect("import");
+    let path = dir.path().join("doc.akdesign");
+    let body = std::fs::read_to_string(&path).expect("read");
+    let edited = body.replacen("paint \"Ink\"", "paint \"Ink\" description=\"Edited\"", 1);
+    assert_ne!(edited, body);
+    std::fs::write(&path, edited).expect("write");
+    let built = engine.compile_to_fig_reported("doc.akdesign", None, None);
+    let bytes = std::fs::read(dir.path().join(built.expect("build").0.path)).expect("read .fig");
+    let ids = |fig: &[u8]| {
+        let record = wire_nodes(fig)[&(1, 60)].clone();
+        let paints = record.field("fillPaints").and_then(KiwiValue::as_array);
+        let paints = paints.expect("paints").to_vec();
+        let stops = paints[1].field("stopsVar").and_then(KiwiValue::as_array);
+        let stop = stops.expect("stops")[0].field("colorVar").cloned();
+        (paints[0].field("colorVar").cloned(), stop)
+    };
+    assert_eq!(ids(&bytes), ids(&source));
+}

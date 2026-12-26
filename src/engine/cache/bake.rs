@@ -48,6 +48,25 @@ pub(in crate::engine) fn bake_document(
     Ok(())
 }
 
+/// Resolving drops the id of a variable that the document lacks; the file still names it beside the stored colour.
+fn keep_absent_tokens(own: &mut PaintKind, stated: &PaintKind) {
+    if let (
+        PaintKind::Solid { token_ref: own, .. },
+        PaintKind::Solid {
+            token_ref: stated, ..
+        },
+    ) = (&mut *own, stated)
+        && own.is_none()
+    {
+        own.clone_from(stated);
+    }
+    for (own, stated) in own.stops_mut().iter_mut().zip(stated.stops()) {
+        if own.token_ref.is_none() {
+            own.token_ref.clone_from(&stated.token_ref);
+        }
+    }
+}
+
 fn bake_styles(
     doc: &AkDesignDocument,
     ctx: &BakeContext<'_>,
@@ -80,6 +99,9 @@ fn bake_styles(
         };
         let mut baked = style.clone();
         baked.paints = resolved.paints;
+        for (own, stated) in baked.paints.iter_mut().zip(&style.paints) {
+            keep_absent_tokens(&mut own.kind, &stated.kind);
+        }
         if let (Some(own), Some(text)) = (&mut baked.text_style, resolved.text_style) {
             own.color = text.color;
         }

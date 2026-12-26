@@ -104,8 +104,7 @@ pub(super) fn composite_image(
     let inputs = bind_group(session, &layouts.paint_bg1_bgl, &inputs);
     let backdrop = backdrop.as_ref().map(view_of);
     let backdrop = backdrop.as_ref().unwrap_or(&dummies.dummy_msaa_4x_rgba);
-    let below = [View(backdrop), View(&dummies.dummy_rgba_1x)];
-    let below = bind_group(session, &layouts.blend_bg2_bgl, &below);
+    let below = bind_group(session, &layouts.blend_bg2_bgl, &[View(backdrop)]);
 
     let pass = session.frame_pass(visible)?;
     // The variant that ignores the stencil: the quad is the whole shape.

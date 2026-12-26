@@ -7,7 +7,7 @@ use super::flatten::{
     CanvasTransform, FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
 };
 use super::images::GpuImageCache;
-use super::pack::{ByteWriter, PAINT_KIND_SOLID, PaintUniform, PosVertex};
+use super::pack::{PAINT_KIND_SOLID, PaintUniform, PosVertex};
 use super::pipelines::GpuPipelines;
 use super::readback::{
     ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking, wait_for_submission,
@@ -448,10 +448,6 @@ fn gpu_backdrop_winding_and_draw_charges() {
     let copied = SAMPLES + 4 * 5 * 3;
     assert_eq!(work(&session), (2, copied));
     assert_eq!(backdrop.key().sample_count, 4);
-    let single = session.acquire_high_winding_r16f().unwrap();
-    assert_eq!(single.key().format, PoolTextureFormat::R16Float);
-    let pair = session.acquire_high_winding_rg16f_pair().unwrap();
-    assert_ne!(pair[0].texture(), pair[1].texture());
 
     let identity = Transform2D::identity();
     let mut flatten =
@@ -487,9 +483,9 @@ fn gpu_uploads_are_aligned_share_chunks_and_report_non_finite_values() {
     assert_eq!(second.first_element(PosVertex::SIZE).unwrap(), 3);
     assert_eq!(second.buffer_slice().size(), 24);
 
-    let mut writer = ByteWriter::new(session.budget).unwrap();
-    writer.write_vec4_f32([1.0; 4]).unwrap();
-    let small = session.upload_buffer_budgeted(writer, UploadKind::Uniform);
+    let uniform = UploadKind::Uniform;
+    let align = session.default_alignment(uniform);
+    let small = session.upload_records(uniform, align, 16, |out| out.write_vec4_f32([1.0; 4]));
     assert_eq!(small.unwrap().offset, 0);
     let uniform = session.upload_paint_uniform(&paint(1.0)).unwrap();
     assert!(session.diagnostics.is_empty());
@@ -517,13 +513,11 @@ fn gpu_uploads_are_aligned_share_chunks_and_report_non_finite_values() {
 
     assert!(session.upload_vertices(&[]).is_err());
     let oversized = usize::try_from(limits.max_uniform_buffer_binding_size).unwrap() + 4;
-    let mut writer = ByteWriter::new(session.budget).unwrap();
-    writer.write_u32(1).unwrap();
-    writer.pad_to(oversized).unwrap();
-    assert!(matches!(
-        session.upload_buffer_budgeted(writer, UploadKind::Uniform),
-        Err(DesignError::LimitExceeded { .. })
-    ));
+    let refused = session.upload_records(UploadKind::Uniform, align, oversized, |out| {
+        out.write_u32(1)?;
+        out.pad_to(oversized)
+    });
+    assert!(matches!(refused, Err(DesignError::LimitExceeded { .. })));
     for _ in 0..2 {
         session.upload_paint_uniform(&paint(f32::NAN)).unwrap();
     }

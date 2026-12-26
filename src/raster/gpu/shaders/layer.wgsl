@@ -10,19 +10,16 @@ struct LayerUniform {
     fade: u32, // the stored opacity
 }
 
-const LAYER_FLAG_AVERAGED: u32 = 1u;
 const LAYER_FLAG_BLANK_BELOW: u32 = 2u;
 const LAYER_FLAG_LUMINANCE: u32 = 4u;
 const LAYER_FLAG_HALF_FLOAT: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> u: LayerUniform;
-// The layer has either its samples or, after a blur, one value per texel.
 @group(0) @binding(1) var layer_samples: texture_multisampled_2d<f32>;
-@group(0) @binding(2) var layer_average: texture_2d<f32>;
 // The frame below in texels of the target.
-@group(0) @binding(3) var below: texture_multisampled_2d<f32>;
+@group(0) @binding(2) var below: texture_multisampled_2d<f32>;
 // The background blurs below the layer, or its mask in the texels of the layer.
-@group(0) @binding(4) var extra: texture_multisampled_2d<f32>;
+@group(0) @binding(3) var extra: texture_multisampled_2d<f32>;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -39,9 +36,6 @@ fn texel_at(pos: vec4<f32>) -> vec2<i32> {
 }
 
 fn layer_bytes(at: vec2<i32>, s: u32) -> vec4<u32> {
-    if (u.flags & LAYER_FLAG_AVERAGED) != 0u {
-        return to_bytes(textureLoad(layer_average, at - u.corner, 0));
-    }
     return to_bytes(textureLoad(layer_samples, at - u.corner, s));
 }
 

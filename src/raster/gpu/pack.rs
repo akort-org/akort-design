@@ -15,12 +15,10 @@ pub const PAINT_KIND_ANGULAR: u32 = 3;
 pub const PAINT_KIND_DIAMOND: u32 = 4;
 pub const PAINT_KIND_IMAGE: u32 = 5;
 
-pub const PAINT_FLAG_HIGH_WINDING: u32 = 2;
 pub const PAINT_FLAG_NEAREST: u32 = 4;
 pub const PAINT_FLAG_REPEAT: u32 = 8;
 /// Texels are found with [`PaintUniform::image_axes`] instead of [`PaintUniform::space`].
 pub const PAINT_FLAG_UPRIGHT: u32 = 16;
-pub const PAINT_FLAG_EVEN_ODD: u32 = 32;
 /// Every sample reads the one texel at its own place; without it an image is read once per pixel.
 pub const PAINT_FLAG_TEXELS: u32 = 64;
 /// The backdrop is transparent wherever the draw covers it, and none is bound.
@@ -48,7 +46,6 @@ pub const MORPH_OP_ERODE: u32 = 1;
 pub const COMPOSITE_MODE_BG_BLUR_LERP: u32 = 0;
 pub const COMPOSITE_MODE_BOOLEAN_COMBINE: u32 = 5;
 pub const COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT: u32 = 6;
-pub const COMPOSITE_MODE_DOWNSAMPLE_2X: u32 = 7;
 pub const COMPOSITE_MODE_PRESENT: u32 = 8;
 
 /// Budget-charged little-endian byte buffer; its reservation always covers the buffer's capacity.

@@ -362,7 +362,7 @@ impl Rig {
                 &layouts.paint_bg1_bgl,
                 &[tex_a.clone(), nearest, tex_b.clone(), winding],
             ),
-            backdrop: bind(&layouts.blend_bg2_bgl, &[msaa.clone(), tex_b.clone()]),
+            backdrop: bind(&layouts.blend_bg2_bgl, std::slice::from_ref(&msaa)),
             post: [
                 [
                     bind(&layouts.morph_bg0_bgl, &[kernel]),

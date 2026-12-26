@@ -77,7 +77,7 @@ impl GpuReplaySession<'_> {
             Some(known) => known,
             None => {
                 let format = PoolTextureFormat::Rgba8Unorm;
-                let copy = self.acquire_msaa(format, wgpu::TextureUsages::empty())?;
+                let copy = self.acquire_msaa(format)?;
                 let view = copy.texture().create_view(&Default::default());
                 (copy, view)
             }

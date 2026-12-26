@@ -10,11 +10,9 @@ fn single_sample_passes_run_on_fallback_bindings() {
             (MORPH, &p.morph_erode_h, COVERAGE_FORMAT),
             (MORPH, &p.morph_erode_v, COVERAGE_FORMAT),
             (COMPOSITE, &p.mask_subtract_r8_1x, COVERAGE_FORMAT),
-            (COMPOSITE, &p.shadow_tint_knockout_1x, COLOR_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_replace_1x, COLOR_FORMAT),
             (COMPOSITE, &p.resolve_msaa_rgba_1x, COLOR_FORMAT),
             (COMPOSITE, &p.resolve_msaa_r8_1x, COVERAGE_FORMAT),
-            (COMPOSITE, &p.present_rgba8_1x, COLOR_FORMAT),
         ] {
             rig.pass(format, 1, &[], |draws| draws.post(family, pipeline));
         }
@@ -182,14 +180,6 @@ fn advanced_blends_write_the_full_composite_once() {
             assert_eq!(pixels.at(0, 0), CLEAR, "{name}");
             assert_product(name, pixels.at(8, 8));
         }
-
-        let layer = rig.solid(1, [1.0, 0.6, 0.2, 1.0]);
-        let destination = rig.solid(1, backdrop);
-        let inputs = &[TexA(&layer), TexB(&destination)];
-        let layer = rig.pass(COLOR_FORMAT, 1, inputs, |draws| {
-            draws.cover(&p.composite_blend_1x, PAINT_MULTIPLY);
-        });
-        assert_product("layer", rig.read(&layer).at(8, 8));
     });
 }
 
@@ -225,9 +215,12 @@ fn leaves_give_masks_that_a_cover_reads_like_a_winding() {
         let rest = rig.pass(COVERAGE_FORMAT, 1, inputs, |draws| {
             draws.post(COMPOSITE, &p.mask_subtract_r8_1x);
         });
+        let present = p
+            .create_present_pipeline(&rig.ctx.device, COLOR_FORMAT)
+            .unwrap();
         let inputs = &[TexA(&rest), TexB(&rest)];
         let rest = rig.pass(COLOR_FORMAT, 1, inputs, |draws| {
-            draws.post(COMPOSITE, &p.present_rgba8_1x);
+            draws.post(COMPOSITE, &present);
         });
         let red = rig.read(&rest).probes().map(|[red, ..]| red);
         assert_eq!(red, [255, 0, 0, 255]);

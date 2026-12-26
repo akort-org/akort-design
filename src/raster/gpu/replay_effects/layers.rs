@@ -16,7 +16,6 @@ use crate::ir::{BlendMode, FigmaRounding, MaskKind};
 use crate::raster::exact::store;
 
 const UNIFORM_BYTES: usize = 40;
-const FLAG_AVERAGED: u32 = 1;
 const FLAG_BLANK_BELOW: u32 = 2;
 const FLAG_LUMINANCE: u32 = 4;
 const FLAG_HALF_FLOAT: u32 = 8;
@@ -35,9 +34,9 @@ pub struct LayerPipelines {
 impl LayerPipelines {
     pub(in crate::raster::gpu) fn new(device: &wgpu::Device) -> Self {
         let float = wgpu::TextureSampleType::Float { filterable: false };
-        let [samples, average] = [true, false].map(|msaa| texture_type(float, msaa));
+        let samples = texture_type(float, true);
         let uniform = uniform_type(UNIFORM_BYTES, false);
-        let types = [uniform, samples, average, samples, samples];
+        let types = [uniform, samples, samples, samples];
         let layout = bind_group_layout(device, "layer", &types);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("layer.wgsl"),
@@ -78,7 +77,7 @@ impl LayerPipelines {
     }
 }
 
-/// Pixels of a closed frame and where they lie in the current one; a blurred layer has a single value per texel.
+/// Samples of a closed frame and where they lie in the current one.
 #[derive(Debug)]
 pub(super) struct LayerPixels {
     pub(super) texture: PooledTexture,
@@ -88,7 +87,6 @@ pub(super) struct LayerPixels {
 /// One draw of `layer.wgsl`.
 struct LayerCover<'t> {
     layer: &'t wgpu::TextureView,
-    averaged: bool,
     luminance: bool,
     corner: [i32; 2],
     below: Option<&'t wgpu::TextureView>,
@@ -101,8 +99,7 @@ struct LayerCover<'t> {
 impl LayerCover<'_> {
     fn bind(&self, session: &mut GpuReplaySession<'_>) -> DesignResult<wgpu::BindGroup> {
         let flag = |set: bool, flag: u32| if set { flag } else { 0 };
-        let flags = flag(self.averaged, FLAG_AVERAGED)
-            | flag(self.below.is_none(), FLAG_BLANK_BELOW)
+        let flags = flag(self.below.is_none(), FLAG_BLANK_BELOW)
             | flag(self.luminance, FLAG_LUMINANCE)
             | flag(session.rounding == FigmaRounding::Export, FLAG_HALF_FLOAT);
         let (extra_corner, extra_size) = self.extra.map_or(([0; 2], [0; 2]), |extra| {
@@ -120,15 +117,9 @@ impl LayerCover<'_> {
         })?;
         let (pipes, dummies) = (session.pipes, &session.pipes.dummies);
         let extra = self.extra.map(|extra| view_of(&extra.texture));
-        let [samples, average] = if self.averaged {
-            [&dummies.dummy_msaa_4x_rgba, self.layer]
-        } else {
-            [self.layer, &dummies.dummy_rgba_1x]
-        };
         let inputs = [
             uniform.binding(),
-            View(samples),
-            View(average),
+            View(self.layer),
             View(self.below.unwrap_or(&dummies.dummy_msaa_4x_rgba)),
             View(extra.as_ref().unwrap_or(&dummies.dummy_msaa_4x_rgba)),
         ];
@@ -146,7 +137,6 @@ pub(super) fn seed_frame(
     session.charge(covers_cost(1, 1, size))?;
     let seed = LayerCover {
         layer: parent,
-        averaged: false,
         luminance: false,
         corner: corner.map(|texel| -texel),
         below: None,
@@ -170,7 +160,6 @@ pub(super) fn extract_mask(
     session.charge(covers_cost(1, 1, [width, height]))?;
     let extract = LayerCover {
         layer: &view_of(&source.texture),
-        averaged: false,
         luminance: kind == MaskKind::Luminance,
         corner: [0; 2],
         below: None,
@@ -233,7 +222,6 @@ pub(super) fn draw_layer(
     let below = below.as_ref().map(view_of);
     let cover = LayerCover {
         layer: &view_of(texture),
-        averaged: texture.key().sample_count == 1,
         luminance: false,
         corner: region.origin(),
         below: below.as_ref(),

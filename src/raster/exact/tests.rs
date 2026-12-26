@@ -173,30 +173,6 @@ fn a_masked_colour_never_brightens_the_same_colour_below() {
 }
 
 #[test]
-fn fade_matches_the_rational_rule() {
-    const BYTES: [u8; 17] = [
-        0, 1, 2, 3, 31, 64, 77, 85, 126, 127, 128, 129, 191, 200, 253, 254, 255,
-    ];
-    for opacity in 0..=255 {
-        for alpha in BYTES {
-            for layer in BYTES {
-                for destination in BYTES {
-                    let numerator = 255 * u32::from(layer) * u32::from(opacity)
-                        + u32::from(destination) * (65_025 - u32::from(opacity) * u32::from(alpha));
-                    let [out, _, _, _] =
-                        fade([layer, 0, 0, alpha], [destination, 0, 0, 0], opacity);
-                    let clamped = out == 255 && numerator > 255 * 65_025;
-                    assert!(
-                        clamped || is_nearest(out.into(), numerator, 65_025),
-                        "l {layer} a {alpha} d {destination} opacity {opacity} gave {out}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn fade_seeded_matches_the_rational_rule() {
     let bytes = || 0..=255_u8;
     for (opacity, layer) in bytes().flat_map(|opacity| bytes().map(move |layer| (opacity, layer))) {

@@ -53,11 +53,6 @@ impl UploadSlice {
         })
     }
 
-    /// Binds the whole shared chunk, so one bind group serves every slice of the same buffer.
-    pub fn chunk_binding(&self) -> wgpu::BindingResource<'_> {
-        self.buffer.buffer().as_entire_binding()
-    }
-
     pub fn dynamic_offset(&self) -> DesignResult<u32> {
         self.first_element(1)
     }
@@ -224,16 +219,6 @@ impl GpuReplaySession<'_> {
         })?;
         self.gradient_tables.insert(key, slice.clone());
         Ok(Some(slice))
-    }
-
-    /// Uploads packed records at an offset that is valid for binding them as `kind`.
-    pub fn upload_buffer_budgeted(
-        &mut self,
-        writer: ByteWriter,
-        kind: UploadKind,
-    ) -> DesignResult<UploadSlice> {
-        let align = self.default_alignment(kind);
-        self.upload_aligned(writer, kind, align)
     }
 
     pub(super) fn default_alignment(&self, kind: UploadKind) -> u64 {

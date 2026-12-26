@@ -8,9 +8,8 @@ const PAINT_FLAG_BLANK_BACKDROP: u32 = 128u;
 const PAINT_BLEND_SHIFT: u32 = 16u;
 const PAINT_BLEND_MASK: u32 = 255u;
 
-// Snapshots of the destination; neither may be the current render target.
+// A snapshot of the destination, which may not be the current render target.
 @group(2) @binding(0) var backdrop_msaa: texture_multisampled_2d<f32>;
-@group(2) @binding(1) var backdrop_1x: texture_2d<f32>;
 
 fn blend_mode() -> u32 {
     return (u.kind_params.w >> PAINT_BLEND_SHIFT) & PAINT_BLEND_MASK;
@@ -47,12 +46,4 @@ fn fs_paint_blend_high_winding(
         discard;
     }
     return blend_paint_msaa(pos.xy, s);
-}
-
-// `img_tex` holds a premultiplied layer aligned with the target; paint_params.x is its opacity.
-@fragment
-fn fs_composite_blend_1x(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let coord = vec2<i32>(pos.xy);
-    let src = textureLoad(img_tex, coord, 0) * clamp(u.paint_params.x, 0.0, 1.0);
-    return blend_over_texel(blend_mode(), src, textureLoad(backdrop_1x, coord, 0));
 }

@@ -84,17 +84,6 @@ pub fn masked(layer: [u8; 4], mask: u8) -> [u8; 4] {
     layer.map(|channel| store_level(u32::from(channel) * u32::from(mask) * STORE_LEVELS / 65_025))
 }
 
-/// S6: a premultiplied layer faded over its backdrop by a stored opacity.
-pub fn fade(layer: [u8; 4], destination: [u8; 4], opacity: u8) -> [u8; 4] {
-    let opacity = u32::from(opacity);
-    let transparency = 65_025 - opacity * u32::from(layer[3]);
-    std::array::from_fn(|channel| {
-        let sum = 255 * u32::from(layer[channel]) * opacity
-            + u32::from(destination[channel]) * transparency;
-        saturate((2 * sum + 65_025) / 130_050)
-    })
-}
-
 /// S6p: a layer that started with the pixels of its parent, faded over them by a stored opacity.
 pub fn fade_seeded(layer: [u8; 4], parent: [u8; 4], opacity: u8) -> [u8; 4] {
     let opacity = u32::from(opacity);

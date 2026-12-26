@@ -618,32 +618,14 @@ impl<'a> GpuReplaySession<'a> {
         })
     }
 
-    pub fn acquire_high_winding_r16f(&mut self) -> DesignResult<PooledTexture> {
-        self.acquire_msaa(PoolTextureFormat::R16Float, wgpu::TextureUsages::empty())
-    }
-
-    pub fn acquire_high_winding_rg16f_pair(&mut self) -> DesignResult<[PooledTexture; 2]> {
-        let none = wgpu::TextureUsages::empty();
-        Ok([
-            self.acquire_msaa(PoolTextureFormat::Rg16Float, none)?,
-            self.acquire_msaa(PoolTextureFormat::Rg16Float, none)?,
-        ])
-    }
-
-    fn acquire_msaa(
-        &mut self,
-        format: PoolTextureFormat,
-        extra_usage: wgpu::TextureUsages,
-    ) -> DesignResult<PooledTexture> {
+    fn acquire_msaa(&mut self, format: PoolTextureFormat) -> DesignResult<PooledTexture> {
         let [width, height] = self.current_frame()?.size;
         self.acquire_texture(TextureKey {
             width,
             height,
             format,
             sample_count: MSAA_SAMPLES,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | extra_usage,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         })
     }
 

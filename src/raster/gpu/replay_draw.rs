@@ -351,7 +351,7 @@ fn cover_shape(
     let backdrop_group = backdrop.as_ref().map(|backdrop| {
         let samples = backdrop.as_ref().map(view);
         let samples = samples.as_ref().unwrap_or(&dummies.dummy_msaa_4x_rgba);
-        let resources = [samples, &dummies.dummy_rgba_1x].map(Binding::TextureView);
+        let resources = [Binding::TextureView(samples)];
         bind(session, &pipes.layouts.blend_bg2_bgl, &resources)
     });
     let inputs = CoverInputs {

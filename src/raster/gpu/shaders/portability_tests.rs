@@ -399,7 +399,7 @@ fn the_guard_catches_a_blend_formula_without_unfused() {
     ] {
         let broken = BLEND_WGSL.replace(held, bare);
         assert_ne!(broken, BLEND_WGSL);
-        let entry = &rejected(&broken)["fs_composite_blend_1x"];
+        let entry = &rejected(&broken)["fs_paint_blend_msaa"];
         let is_found = entry.values().flatten().any(|name| name == offence);
         assert!(is_found, "{bare:?}: {entry:?}");
     }

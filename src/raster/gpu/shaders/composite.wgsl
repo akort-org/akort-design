@@ -131,22 +131,13 @@ fn fs_resolve_msaa_rgba(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<
 }
 
 // tex_a: finished premultiplied surface, copied unscaled; pixels outside the region are transparent.
-fn presented(pos: vec4<f32>) -> vec4<f32> {
+// The canvas is in premultiplied mode, where rgb above alpha has no defined look.
+@fragment
+fn fs_present_canvas(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let at = region_texel(pos);
     if !in_region(at) {
         return vec4<f32>(0.0);
     }
-    return textureLoad(tex_a, at, 0);
-}
-
-@fragment
-fn fs_present(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return presented(pos);
-}
-
-// For a canvas in premultiplied mode, where rgb above alpha has no defined look.
-@fragment
-fn fs_present_canvas(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = presented(pos);
+    let texel = textureLoad(tex_a, at, 0);
     return vec4<f32>(min(texel.rgb, vec3<f32>(texel.a)), texel.a);
 }

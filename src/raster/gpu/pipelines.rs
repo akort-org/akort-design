@@ -90,7 +90,7 @@ pub struct GpuBindGroupLayouts {
     pub paint_bg0_bgl: wgpu::BindGroupLayout,
     /// `(img_tex, img_sampler, unused, winding_msaa)`
     pub paint_bg1_bgl: wgpu::BindGroupLayout,
-    /// `(backdrop_msaa, backdrop_1x)`
+    /// `(backdrop_msaa)`
     pub blend_bg2_bgl: wgpu::BindGroupLayout,
     /// `(MorphUniform)`
     pub morph_bg0_bgl: wgpu::BindGroupLayout,
@@ -122,7 +122,7 @@ impl GpuBindGroupLayouts {
                 ],
             ),
             paint_bg1_bgl: layout("paint_bg1", &[float, sampler, float, msaa]),
-            blend_bg2_bgl: layout("blend_bg2", &[msaa, float]),
+            blend_bg2_bgl: layout("blend_bg2", &[msaa]),
             morph_bg0_bgl: layout("morph_bg0", &[uniform_type(MorphUniform::SIZE, false)]),
             morph_bg1_bgl: layout("morph_bg1", &[float]),
             composite_bg0_bgl: layout(
@@ -218,7 +218,6 @@ pub struct GpuPipelines {
     pub cover_blend_quad_4x: ClipPair<wgpu::RenderPipeline>,
     /// The samples of a Boolean's mask stand in for a winding.
     pub cover_blend_hw_4x: ClipPair<wgpu::RenderPipeline>,
-    pub composite_blend_1x: wgpu::RenderPipeline,
     /// Unclipped covers into `R8Unorm`; draw them with an opaque white solid paint.
     pub boolean_leaf_r8_4x: wgpu::RenderPipeline,
     pub boolean_leaf_hw_r8_4x: wgpu::RenderPipeline,
@@ -230,14 +229,13 @@ pub struct GpuPipelines {
 
     /// Lerps over the whole target without a stencil test.
     pub bg_blur_lerp_full_4x: ClipPair<wgpu::RenderPipeline>,
-    /// Writes 1x pixels to the samples of the texels that a blurred pass-through layer changed.
     pub mask_subtract_r8_1x: wgpu::RenderPipeline,
-    pub shadow_tint_knockout_1x: wgpu::RenderPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
     pub shadow_tint_knockout_replace_1x: wgpu::RenderPipeline,
+    /// Lets tests read the samples of a colour target.
+    #[cfg(test)]
     pub resolve_msaa_rgba_1x: wgpu::RenderPipeline,
     pub resolve_msaa_r8_1x: wgpu::RenderPipeline,
-    pub present_rgba8_1x: wgpu::RenderPipeline,
     pub final_resolve: FinalResolvePipelines,
     pub tent: TentPipelines,
     pub lattice: LatticePipelines,
@@ -456,12 +454,6 @@ impl GpuPipelines {
                 None,
                 &ignore_stencil,
             ),
-            composite_blend_1x: pass_1x(
-                "composite_blend_1x",
-                &blend,
-                "fs_composite_blend_1x",
-                COLOR_FORMAT,
-            ),
             boolean_leaf_r8_4x: paint.pipeline(
                 device,
                 "boolean_leaf_r8_4x",
@@ -500,17 +492,12 @@ impl GpuPipelines {
                 "fs_mask_subtract",
                 COVERAGE_FORMAT,
             ),
-            shadow_tint_knockout_1x: composite.pipeline(
-                device,
-                "shadow_tint_knockout_1x",
-                "fs_shadow_tint_knockout",
-                Target::single(COLOR_FORMAT).blend(src_over),
-            ),
             shadow_tint_knockout_replace_1x: composite_1x(
                 "shadow_tint_knockout_replace_1x",
                 "fs_shadow_tint_knockout",
                 COLOR_FORMAT,
             ),
+            #[cfg(test)]
             resolve_msaa_rgba_1x: composite_1x(
                 "resolve_msaa_rgba_1x",
                 "fs_resolve_msaa_rgba",
@@ -521,7 +508,6 @@ impl GpuPipelines {
                 "fs_resolve_msaa_rgba",
                 COVERAGE_FORMAT,
             ),
-            present_rgba8_1x: composite_1x("present_rgba8_1x", "fs_present", COLOR_FORMAT),
             final_resolve: FinalResolvePipelines::new(device),
             tent: TentPipelines::new(device),
             lattice: LatticePipelines::new(device),

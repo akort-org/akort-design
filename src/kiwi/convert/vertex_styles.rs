@@ -1,7 +1,11 @@
 //! `vectorData.styleOverrideTable`: what single vertices of a vector have instead of the values of their node.
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::error::DesignResult;
-use crate::ir::{ImportDiagnostics, NodeId, StrokeCap, StrokeJoin, VectorData, VertexStyle};
+use crate::ir::{
+    ImportDiagnostics, NodeId, StrokeCap, StrokeJoin, VectorData, VertexStyle, normalize_f32,
+};
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -30,18 +34,19 @@ pub(super) struct VertexData {
 /// The rows of the table with the number of each vertex's row; row ids start at 1.
 pub(super) fn to_wire(styles: &[VertexStyle]) -> (KiwiValue, Vec<(u32, u32)>) {
     let mut rows: Vec<VertexStyle> = Vec::new();
+    let mut known = HashMap::new();
     let mut ids = Vec::with_capacity(styles.len());
     for style in styles {
         let row = VertexStyle {
             vertex: 0,
             ..*style
         };
-        let known = rows.iter().position(|known| *known == row);
-        let at = known.unwrap_or_else(|| {
+        let radius = row.radius.map(|radius| normalize_f32(radius).to_bits());
+        let id = *known.entry((row.cap, row.join, radius)).or_insert_with(|| {
             rows.push(row);
-            rows.len() - 1
+            rows.len() as u32
         });
-        ids.push((style.vertex, at as u32 + 1));
+        ids.push((style.vertex, id));
     }
     let table = rows.iter().zip(1_u32..).map(|(row, id)| {
         let fields = [
@@ -66,29 +71,34 @@ pub(super) fn to_wire(styles: &[VertexStyle]) -> (KiwiValue, Vec<(u32, u32)>) {
 }
 
 struct Row {
-    id: u32,
     cap: Option<StrokeCap>,
     join: Option<StrokeJoin>,
     radius: Option<f32>,
 }
 
-fn rows(vector_data: &KiwiValue) -> Vec<Row> {
+/// The rows by their number, the first of each.
+fn rows(vector_data: &KiwiValue) -> BTreeMap<u32, Row> {
     let table = vector_data
         .field("styleOverrideTable")
         .and_then(KiwiValue::as_array);
     let row = |row: &KiwiValue| {
         let name = |field: &str| row.field(field).and_then(KiwiValue::as_str);
-        Some(Row {
-            id: row.field("styleID").and_then(KiwiValue::as_u32)?,
+        let id = row.field("styleID").and_then(KiwiValue::as_u32)?;
+        let own = Row {
             cap: name("strokeCap").map(|cap| stroke_cap_from_wire(Some(cap))),
             join: name("strokeJoin").map(|join| stroke_join_from_wire(Some(join))),
             radius: row
                 .field("cornerRadius")
                 .and_then(KiwiValue::as_f32)
                 .filter(|radius| radius.is_finite()),
-        })
+        };
+        Some((id, own))
     };
-    table.into_iter().flatten().filter_map(row).collect()
+    let mut all = BTreeMap::new();
+    for (id, own) in table.into_iter().flatten().filter_map(row) {
+        all.entry(id).or_insert(own);
+    }
+    all
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +214,15 @@ impl Network {
                 .collect();
             paths.push(chains);
         }
+        // The segments of each vertex, the last one first; those in use are taken off when they are met.
+        let mut open: Vec<Vec<usize>> = vec![Vec::new(); self.vertices.len()];
+        for (id, segment) in self.segments.iter().enumerate().rev() {
+            let [start, end] = segment.ends;
+            open[start].push(id);
+            if end != start {
+                open[end].push(id);
+            }
+        }
         for seed in 0..self.segments.len() {
             if used[seed] {
                 continue;
@@ -211,25 +230,26 @@ impl Network {
             used[seed] = true;
             let [start, end] = self.segments[seed].ends;
             let (mut chain, mut first, mut last) = (vec![seed], start, end);
-            let next_at = |vertex: usize, used: &mut Vec<bool>| {
-                let mut all = self.segments.iter().enumerate();
-                let (id, segment) =
-                    all.find(|(id, segment)| !used[*id] && segment.ends.contains(&vertex))?;
+            let mut next_at = |vertex: usize| {
+                let id = std::iter::from_fn(|| open[vertex].pop()).find(|id| !used[*id])?;
                 used[id] = true;
-                Some((id, segment.ends[usize::from(segment.ends[0] == vertex)]))
+                let ends = self.segments[id].ends;
+                Some((id, ends[usize::from(ends[0] == vertex)]))
             };
             while first != last
-                && let Some((id, vertex)) = next_at(last, &mut used)
+                && let Some((id, vertex)) = next_at(last)
             {
                 chain.push(id);
                 last = vertex;
             }
+            chain.reverse();
             while first != last
-                && let Some((id, vertex)) = next_at(first, &mut used)
+                && let Some((id, vertex)) = next_at(first)
             {
-                chain.insert(0, id);
+                chain.push(id);
                 first = vertex;
             }
+            chain.reverse();
             paths.push(vec![(first, chain, first == last)]);
         }
         paths
@@ -339,9 +359,7 @@ fn from_wire(
         return Ok(VertexData::default());
     };
     let style_of = |vertex: &NetVertex, is_end: bool| {
-        let row = rows
-            .iter()
-            .find(|row| row.id == vertex.style && vertex.style != 0);
+        let row = rows.get(&vertex.style).filter(|_| vertex.style != 0);
         VertexStyle {
             vertex: 0,
             cap: row
@@ -457,7 +475,7 @@ fn write_chain(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -524,5 +542,61 @@ mod tests {
         assert_eq!(lines(&points, size, size, true), ["M 0 6 L 5 4 L 9 0"]);
         points.push([0.0, 6.0]);
         assert!(!lines(&points, size, size, false)[0].contains('Z'));
+    }
+
+    /// A small file may hold such a vector; its import took minutes.
+    #[test]
+    fn a_long_line_with_a_style_for_each_vertex_is_read_at_once() {
+        const COUNT: u32 = 60_000;
+        let mut words = vec![COUNT, COUNT - 1, 0];
+        for vertex in 0..COUNT {
+            words.extend([vertex + 1, (vertex as f32).to_bits(), 0]);
+        }
+        // The line starts in the middle, and the rest of it lies on both sides.
+        let middle = COUNT / 2;
+        for from in (middle..COUNT - 1).chain((0..middle).rev()) {
+            words.extend([0, from, 0, 0, from + 1, 0, 0]);
+        }
+        let blob: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let row = |id: u32| {
+            object([
+                ("styleID", KiwiValue::Uint(id)),
+                ("cornerRadius", KiwiValue::Float(id as f32)),
+            ])
+        };
+        let rows = (1..=COUNT).rev().map(row).collect();
+        let data = object([("styleOverrideTable", KiwiValue::Array(rows))]);
+        let nc = object([("vectorData", data)]);
+        let budget = RequestMemoryBudget::default();
+        let mut retained = budget.try_reserve(0).unwrap();
+        let mut found = ImportDiagnostics::default();
+        let id = NodeId::new("v");
+        let start = Instant::now();
+        let read = of_node(
+            &nc,
+            &blob,
+            None,
+            true,
+            &id,
+            &budget,
+            &mut retained,
+            &mut found,
+        );
+        let read = read.unwrap();
+        let (table, ids) = to_wire(&read.styles);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(read.outline[0].starts_with("M 0 0 L 1 0 L 2 0 "));
+        assert_eq!(read.styles.len(), COUNT as usize);
+        let radii = read.styles.iter().map(|style| style.radius);
+        assert!(radii.eq((1..=COUNT).map(|id| Some(id as f32))));
+        assert_eq!(
+            table.as_array().map(<[KiwiValue]>::len),
+            Some(COUNT as usize)
+        );
+        assert_eq!(ids.last(), Some(&(COUNT - 1, COUNT)));
     }
 }

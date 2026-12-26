@@ -9,7 +9,8 @@ use akort_design::raster::{RenderBackend, encode_rgba_png_deterministic};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Scene, assert_parity, effect, filled, has_diag, node, pixel_at, pixel_diff, require_gpu_or_skip,
+    Scene, assert_parity, assert_same_bytes, effect, filled, has_diag, node, pixel_at,
+    require_gpu_or_skip,
 };
 
 const OLD_EDGE: u32 = 8192;
@@ -240,8 +241,7 @@ fn image_fills_up_to_the_image_edge_match_the_cpu() {
                 !tall,
                 "{name}"
             );
-            let diff = pixel_diff(&gpu.image, &cpu.image);
-            assert_eq!(diff.changed_px, 0, "{name}: {diff}");
+            assert_same_bytes(&name, &gpu.image, &cpu.image);
             let [x, y] = size.map(|side| side - 1);
             assert_eq!(pixel_at(&gpu.image, x, y), pixel_at(&image, x, y), "{name}");
         }

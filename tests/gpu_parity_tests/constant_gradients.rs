@@ -6,7 +6,7 @@ use akort_design::ir::{
 };
 use akort_design::raster::RenderBackend;
 
-use crate::{Scene, filled, node, pixel_diff, require_gpu_or_skip, solid};
+use crate::{Scene, assert_same_bytes, filled, node, require_gpu_or_skip, solid};
 
 /// A colour that dither would scatter, opaque and translucent.
 const INKS: [[f32; 4]; 2] = [
@@ -111,11 +111,9 @@ fn gradients_of_one_colour_equal_the_solid_on_both_backends() {
                     kind: kind(stops.to_vec(), Transform2D::identity()),
                     ..solid(ink)
                 };
-                let diff = pixel_diff(&scene(&gradient).render(backend).image, &flat);
-                assert_eq!(
-                    diff.changed_px, 0,
-                    "{backend}, kind {index}, {ink:?}: {diff}"
-                );
+                let image = scene(&gradient).render(backend).image;
+                let what = format!("{backend}, kind {index}, {ink:?}");
+                assert_same_bytes(&what, &image, &flat);
             }
         }
     }

@@ -237,7 +237,33 @@ mod harness {
         deltas.max().unwrap_or(0)
     }
 
-    /// Compares premultiplied bytes, because straight colour is noise at low alpha.
+    /// Fails unless both pictures have the same straight bytes, those of clear pixels included.
+    pub(crate) fn assert_same_bytes(name: &str, got: &RgbaImage, want: &RgbaImage) {
+        let size = (want.width, want.height);
+        assert_eq!((got.width, got.height), size, "{name}: image dimensions");
+        let pairs = got
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(want.pixels.as_chunks::<4>().0);
+        let mut wrong = (0..).zip(pairs).filter(|(_, (got, want))| got != want);
+        let Some((at, (first, wanted))) = wrong.next() else {
+            assert_eq!(got.pixels.len(), want.pixels.len(), "{name}: bytes");
+            return;
+        };
+        let (x, y) = (at % want.width, at / want.width);
+        let (mut count, mut clear) = (1_u64, u64::from(first[3] == 0 && wanted[3] == 0));
+        for (_, (got, want)) in wrong {
+            count += 1;
+            clear += u64::from(got[3] == 0 && want[3] == 0);
+        }
+        panic!(
+            "{name}: {count} pixels differ, {clear} of them clear in both; at ({x},{y}) {first:?} instead of {wanted:?}"
+        );
+    }
+
+    /// Compares premultiplied bytes, because straight colour is noise at low alpha; only for pictures that are not equal byte for byte.
     pub(crate) fn pixel_diff(got: &RgbaImage, want: &RgbaImage) -> PixelDiff {
         let (width, height) = (want.width, want.height);
         assert_eq!((got.width, got.height), (width, height), "image dimensions");
@@ -303,7 +329,7 @@ mod harness {
             paints_something(&cpu.image, scene.background),
             "{name}: the CPU painted nothing but the background"
         );
-        assert_eq!(diff.changed_px, 0, "{name}: {diff}");
+        assert_same_bytes(name, &gpu.image, &cpu.image);
         let mut of_cpu = sorted_codes(&cpu);
         of_cpu.retain(|code| *code != APPROXIMATE);
         assert_eq!(
@@ -392,5 +418,28 @@ mod harness {
             budget_guard: ReservationHandle::from_reservation(reservation),
         };
         Ok((image, diagnostics))
+    }
+}
+
+/// Needs no GPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn equal_bytes_are_told_apart_from_colours_that_look_the_same() {
+    use akort_design::limits::ReservationHandle;
+
+    let picture = |px: [u8; 4]| akort_design::ir::RgbaImage {
+        width: 2,
+        height: 1,
+        pixels: [[9, 8, 7, 255], px].concat(),
+        budget_guard: ReservationHandle::default(),
+    };
+    assert_same_bytes("same", &picture([127, 0, 0, 1]), &picture([127, 0, 0, 1]));
+    for [got, want] in [[[0, 0, 0, 1], [127, 0, 0, 1]], [[1, 0, 0, 0], [0; 4]]] {
+        let (got, want) = (picture(got), picture(want));
+        // They look the same.
+        assert_eq!(pixel_diff(&got, &want).changed_px, 0);
+        let compare = || assert_same_bytes("other", &got, &want);
+        let compared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(compare));
+        assert!(compared.is_err());
     }
 }

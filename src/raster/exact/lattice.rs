@@ -163,7 +163,8 @@ impl Lattice {
         let radius = radius_parts(radius);
         let texels = TILE_TEXELS * RADIUS_PARTS;
         let most = PICTURE_TEXELS / per_cell;
-        let full = rounded(texels * most, texels + 2 * radius);
+        // One cell for a tile at least, however far the blur reaches.
+        let full = rounded(texels * most, texels + 2 * radius).max(1);
         let wanted = rounded(texels * CELLS_PER_RADIUS, radius);
         let is_full = per_cell == 1 || full <= wanted;
         let inside = if is_full { full } else { wanted.max(1) };

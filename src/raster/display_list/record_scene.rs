@@ -172,6 +172,7 @@ pub(crate) fn record_node_subtree(
     if !node.visible || node.opacity <= 0.0 {
         return Ok(());
     }
+    report_limits(ctx, &occ)?;
     let (abs_x, abs_y, w, h) = resolve_occurrence_box(resolved, &occ.occ_id, node, parent_origin);
     let world_ts = ctx.resolve_occurrence_scene_transform(
         &occ.occ_id,
@@ -225,6 +226,7 @@ pub(crate) fn record_children_with_masks(
             continue;
         }
 
+        report_limits(ctx, &child)?;
         let kind = effective_mask_kind(&child.node, || {
             let parent_ts = Some(ctx.to_page_space(parent_world_ts));
             covers_masked_siblings(doc, resolved, &ordered[idx - 1..], parent_ts, parent_origin)
@@ -290,6 +292,14 @@ pub(crate) fn record_children_with_masks(
     Ok(())
 }
 
+pub(super) fn report_limits(
+    ctx: &mut RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+) -> DesignResult<()> {
+    let limited = occ.limit_diagnostic();
+    limited.map_or(Ok(()), |found| ctx.push_diagnostic_dedup(found))
+}
+
 /// `node` in place of the one of `occ`, without its children.
 fn alone(occ: &ResolvedOccurrence<'_>, node: NodeRecord) -> ResolvedOccurrence<'static> {
     ResolvedOccurrence {
@@ -297,6 +307,7 @@ fn alone(occ: &ResolvedOccurrence<'_>, node: NodeRecord) -> ResolvedOccurrence<'
         source_id: occ.source_id.clone(),
         node: Cow::Owned(node),
         children: Vec::new(),
+        is_limited: occ.is_limited,
     }
 }
 

@@ -158,6 +158,9 @@ impl<'a> SvgExportContext<'a> {
         );
 
         self.record_unsupported_effects(node);
+        if let Some(limited) = resolved_occ.limit_diagnostic() {
+            self.push_diagnostic_dedup(limited);
+        }
 
         let boolean_source = if node.kind == NodeKind::BooleanOperation {
             self.prepare_boolean_operation(

@@ -165,6 +165,24 @@ pub struct EllipseArc {
 }
 
 impl EllipseArc {
+    /// One turn from the same place if the arc has more than that.
+    pub(crate) fn cut_to_one_turn(self) -> Option<Self> {
+        /// More than a whole turn is rounded.
+        const SLACK: f64 = 1e-4;
+        let turn = f64::from(std::f32::consts::TAU);
+        let start = f64::from(self.start_angle);
+        let sweep = f64::from(self.end_angle) - start;
+        if sweep.abs() <= turn + SLACK || sweep.is_nan() {
+            return None;
+        }
+        let start = start % std::f64::consts::TAU;
+        Some(Self {
+            start_angle: start as f32,
+            end_angle: (start + turn.copysign(sweep)) as f32,
+            ..self
+        })
+    }
+
     pub fn normalize(&mut self) {
         self.start_angle = normalize_f32(self.start_angle);
         self.end_angle = normalize_f32(self.end_angle);

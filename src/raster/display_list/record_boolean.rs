@@ -14,7 +14,7 @@ use crate::raster::{resolve_fill_rule, resolve_occurrence_box};
 
 use super::record_ctx::RecordContext;
 use super::record_fills::{fill_layers, record_path_fills, resolve_layers};
-use super::record_scene::{record_drop_shadows, record_inner_shadows};
+use super::record_scene::{record_drop_shadows, record_inner_shadows, report_limits};
 use super::record_strokes::emit_single_stroke;
 use super::record_text::text_outline;
 use super::{BooleanExpr, BooleanId, EffectSource, PaintCmd, PathFillRule};
@@ -58,6 +58,7 @@ fn build_boolean_expr(
         if !child_node.visible || child_node.opacity <= 0.0 {
             continue;
         }
+        report_limits(ctx, &child)?;
         let (x, y, w, h) =
             resolve_occurrence_box(resolved, &child.occ_id, child_node, Some(abs_origin));
         let placed = ctx.resolve_occurrence_scene_transform(

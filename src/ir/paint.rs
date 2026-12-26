@@ -535,7 +535,35 @@ pub enum EffectKind {
     },
 }
 
+/// The largest blur radius that is drawn, in units: the longest side of a picture.
+pub const MAX_BLUR_RADIUS: f32 = 16_384.0;
+
 impl EffectKind {
+    /// Whether its blur radius is above [`MAX_BLUR_RADIUS`].
+    pub(crate) fn exceeds_blur_limit(&self) -> bool {
+        match self {
+            Self::DropShadow { radius, .. }
+            | Self::InnerShadow { radius, .. }
+            | Self::LayerBlur { radius }
+            | Self::BackgroundBlur { radius } => *radius > MAX_BLUR_RADIUS,
+            Self::Exotic { .. } => false,
+        }
+    }
+
+    pub(crate) fn limit_blur(&mut self) {
+        match self {
+            Self::DropShadow { radius, .. }
+            | Self::InnerShadow { radius, .. }
+            | Self::LayerBlur { radius }
+            | Self::BackgroundBlur { radius } => {
+                if *radius > MAX_BLUR_RADIUS {
+                    *radius = MAX_BLUR_RADIUS;
+                }
+            }
+            Self::Exotic { .. } => {}
+        }
+    }
+
     pub fn normalize(&mut self) {
         match self {
             Self::DropShadow {

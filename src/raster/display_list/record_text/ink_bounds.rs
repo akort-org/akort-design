@@ -263,6 +263,7 @@ mod tests {
             source_id: id.clone(),
             node: Cow::Borrowed(&doc.nodes[&id]),
             children: Vec::new(),
+            is_limited: false,
         };
         text_ink_bounds(doc, view, &occ, 80.0, 16.0)
             .map(|r| [r.left(), r.top(), r.right(), r.bottom()])

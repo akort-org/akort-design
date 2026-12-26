@@ -425,3 +425,16 @@ fn whole_edges_tie_at_a_blur_of_8_texels_but_not_at_170() {
         assert!(!glass(170.0).ties_at(edge), "{edge}");
     }
 }
+
+#[test]
+fn a_blur_much_wider_than_a_tile_keeps_a_cell_for_each() {
+    for radius in [100_000.0, 131_000.0, 1e6, 1e30, f64::INFINITY] {
+        for kernel in [BlurKernel::Tent, BlurKernel::Gaussian] {
+            let lattice = Lattice::of(kernel, radius);
+            assert!(lattice.cell_texels() <= 512.0, "{kernel} {radius}");
+            let sum: f64 = lattice.tent().shares().skip(1).sum();
+            let sum = 2.0 * sum + lattice.tent().middle;
+            assert!((sum - 1.0).abs() < 1e-2, "{kernel} {radius}: {sum}");
+        }
+    }
+}

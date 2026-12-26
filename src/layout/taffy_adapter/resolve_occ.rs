@@ -2,9 +2,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    AkDesignDocument, ColorRgba, LayerOverride, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    OverrideValue, Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, SizingMode, SourceId,
-    Stroke, TextAutoResize, TextData, TextStyle,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, EllipseArc, LayerOverride, MAX_BLUR_RADIUS,
+    NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, Paint, PaintKind,
+    ResolvedStyleSnapshot, ResolvedView, SizingMode, SourceId, Stroke, TextAutoResize, TextData,
+    TextStyle,
 };
 use crate::scene::tree::is_stroke_style_key;
 
@@ -16,6 +17,36 @@ pub struct ResolvedOccurrence<'a> {
     pub source_id: NodeId,
     pub node: Cow<'a, NodeRecord>,
     pub children: Vec<(OccurrenceId, NodeId)>,
+    /// Whether the node states numbers beyond what is drawn, which are cut down in `node`.
+    pub is_limited: bool,
+}
+
+impl ResolvedOccurrence<'_> {
+    /// Says that the picture is not what the node states.
+    pub(crate) fn limit_diagnostic(&self) -> Option<CapabilityDiagnostic> {
+        self.is_limited.then(|| CapabilityDiagnostic {
+            code: "ExtremeNumberLimited".to_owned(),
+            node_id: Some(self.node.id.as_str().to_owned()),
+            message: format!(
+                "a blur radius above {MAX_BLUR_RADIUS} or an arc of more than one turn is drawn as that"
+            ),
+        })
+    }
+}
+
+/// The numbers of a node as every renderer draws them, SVG included, and whether any of them was cut down.
+fn limited(mut node: Cow<'_, NodeRecord>) -> (Cow<'_, NodeRecord>, bool) {
+    let short_arc = node.ellipse_arc.and_then(EllipseArc::cut_to_one_turn);
+    let mut effects = node.effects.iter();
+    let has_wide_blur = effects.any(|effect| effect.kind.exceeds_blur_limit());
+    if short_arc.is_some() {
+        node.to_mut().ellipse_arc = short_arc;
+    }
+    if has_wide_blur {
+        let effects = node.to_mut().effects.iter_mut();
+        effects.for_each(|effect| effect.kind.limit_blur());
+    }
+    (node, short_arc.is_some() || has_wide_blur)
 }
 
 fn has_occurrence_entry(resolved: &ResolvedView, occ: &OccurrenceId) -> bool {
@@ -604,6 +635,7 @@ pub fn resolve_occurrence<'a>(
             resolved,
             mode,
         );
+        let (node, is_limited) = limited(node);
         let children = inst
             .children
             .iter()
@@ -621,10 +653,12 @@ pub fn resolve_occurrence<'a>(
             source_id: inst.source_node_id.clone(),
             node,
             children,
+            is_limited,
         });
     }
     let raw_node = lookup_raw_node(doc, occ_id, source_id)?;
     let node = materialize_with_alpha(raw_node, occ_id, Some(&raw_node.id), resolved, mode);
+    let (node, is_limited) = limited(node);
     let children = raw_node
         .children
         .iter()
@@ -638,6 +672,7 @@ pub fn resolve_occurrence<'a>(
         source_id: raw_node.id.clone(),
         node,
         children,
+        is_limited,
     })
 }
 

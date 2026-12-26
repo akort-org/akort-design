@@ -208,6 +208,12 @@ fn between(near: Parts, other: Parts, share: u32) -> Parts {
     std::array::from_fn(|channel| near[channel] * share + other[channel] * (SHARE_ONE - share))
 }
 
+/// The cell in the box beside one at this place, if the table has it.
+fn neighbour(at: usize, place: i32, lines: &[[i32; PASS_COUNT]]) -> Option<usize> {
+    let nearest = at.checked_add_signed(place.signum() as isize);
+    nearest.filter(|nearest| *nearest < lines.len())
+}
+
 /// One pass of the tent over cells that the box of a glass cuts as a whole; `boxed` in glass.wgsl is the same.
 struct BoxedPass<'c> {
     source: &'c PictureCells,
@@ -315,9 +321,11 @@ impl BoxedPass<'_> {
         (other, across): (usize, i32),
     ) -> Parts {
         let place = self.lines[line][self.pass];
-        let nearest = line.saturating_add_signed(place.signum() as isize);
-        let inner = (inner.get(nearest).copied().flatten())
-            .unwrap_or_else(|| self.inner_read(nearest, (other, across)));
+        // What lies beyond the table is empty, as in glass.wgsl.
+        let nearest = neighbour(line, place, self.lines);
+        let inner = nearest.map_or([0; 4], |nearest| {
+            inner[nearest].unwrap_or_else(|| self.inner_read(nearest, (other, across)))
+        });
         if place == 0 {
             return inner.map(|parts| parts * SHARE_ONE);
         }
@@ -325,8 +333,9 @@ impl BoxedPass<'_> {
         let own = if self.axis == 0 || across == 0 {
             own.map(|byte| byte * SHARE_ONE)
         } else {
-            let nearest = other.saturating_add_signed(across.signum() as isize);
-            between(own, self.held(line, nearest), across.unsigned_abs() - 1)
+            let nearest = neighbour(other, across, self.others);
+            let nearest = nearest.map_or([0; 4], |nearest| self.held(line, nearest));
+            between(own, nearest, across.unsigned_abs() - 1)
         };
         between(own, inner, place.unsigned_abs() - 1)
     }
@@ -337,9 +346,9 @@ impl BoxedPass<'_> {
         if across == 0 {
             return source(other).map(|byte| byte * SHARE_ONE);
         }
-        let nearest = other.saturating_add_signed(across.signum() as isize);
+        let nearest = neighbour(other, across, self.others).map_or([0; 4], source);
         let share = across.unsigned_abs() - 1;
-        between(self.held(line, other), source(nearest), share)
+        between(self.held(line, other), nearest, share)
     }
 
     fn held(&self, line: usize, other: usize) -> Parts {
@@ -465,6 +474,33 @@ mod tests {
         let places = axes.each_ref().map(|axis| axis.places(EDGES));
         let blurred = cells.boxed(lattice, Some(&around), &places, pass, mode);
         (axes, blurred)
+    }
+
+    #[test]
+    fn a_box_that_begins_in_the_last_row_has_its_first_cell_in_the_table() {
+        let (mode, edges) = (MODES[0], [[10.0, 90.0], [99.75, 180.0]]);
+        for radius in [0.1, 0.8, 1.0, 1.1, 5.0] {
+            let lattice = Lattice::of_glass(BlurKernel::Tent, radius, true, false);
+            for pass in 0..PASS_COUNT {
+                let shown = |rows| {
+                    let axes = [0..100, rows]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(axis, seen)| PictureAxis::new(lattice, axis, seen));
+                    let axes: [PictureAxis; 2] = axes.collect::<Vec<_>>().try_into().unwrap();
+                    let part = [&axes[0].parts[0], &axes[1].parts[0]];
+                    let mut cells = PictureCells::empty(&axes);
+                    for area in PictureAxis::areas(&axes, part, pass, Wanted::Within(edges), false)
+                    {
+                        cells.reduce(&axes, (part, pass), area, None, mode, |_, _| [200; 4]);
+                    }
+                    let places = [0, 1].map(|axis: usize| axes[axis].places(edges[axis]));
+                    let cells = cells.boxed(lattice, None, &places, pass, mode);
+                    cells.evaluate([&axes[0].steps[50], &axes[1].steps[0]], pass, mode)
+                };
+                assert_eq!(shown(99..100), shown(99..140), "{radius} in pass {pass}");
+            }
+        }
     }
 
     #[test]

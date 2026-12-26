@@ -146,7 +146,7 @@ fn place_at(record: u32, s: u32) -> i32 {
 const FAR: i32 = 65536;
 
 fn beyond_at(at: vec2<i32>, s: u32) -> vec4<u32> {
-    if b.has_beyond == 0u {
+    if b.has_beyond == 0u || any(at < vec2<i32>(0)) || any(at >= vec2<i32>(b.cells)) {
         return vec4<u32>(0u);
     }
     return to_bytes(textureLoad(beyond, at, s));
@@ -155,10 +155,10 @@ fn beyond_at(at: vec2<i32>, s: u32) -> vec4<u32> {
 // A cell as a look-up at the `place` of the line that it lies on reads it, in 256 parts of a byte: between the line and its neighbour in the box, if it is the first one beside that.
 fn line_parts(at: vec2<i32>, beside: vec2<i32>, place: i32, own: vec4<u32>, s: u32) -> vec4<u32> {
     if place == 0 {
-        return to_bytes(textureLoad(source, at, s)) * SHARE_ONE;
+        return to_bytes(cell_at(at, s)) * SHARE_ONE;
     }
     let share = u32(abs(place) - 1);
-    let neighbour = to_bytes(textureLoad(source, at + beside * sign(place), s));
+    let neighbour = to_bytes(cell_at(at + beside * sign(place), s));
     return neighbour * (SHARE_ONE - share) + own * share;
 }
 
@@ -231,7 +231,7 @@ fn held_at(at: vec2<i32>, is_first: bool, s: u32) -> vec4<u32> {
     if is_first {
         return beyond_at(at, s);
     }
-    return to_bytes(textureLoad(source, at, s));
+    return to_bytes(cell_at(at, s));
 }
 
 @fragment

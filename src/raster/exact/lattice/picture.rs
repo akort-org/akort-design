@@ -61,7 +61,8 @@ pub struct PictureAxis {
 
 impl PictureAxis {
     pub fn new(lattice: Lattice, axis: usize, seen: Range<i32>) -> Self {
-        let reach = lattice.tent().reach() as i64;
+        // The first cell beside the box of a glass reads its neighbour, also under a tent that reads one cell alone.
+        let reach = (lattice.tent().reach() as i64).max(1);
         let mut found = Self {
             lattice,
             axis,

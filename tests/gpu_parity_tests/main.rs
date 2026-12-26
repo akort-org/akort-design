@@ -12,6 +12,9 @@ mod closed_form;
 mod constant_gradients;
 #[cfg(feature = "gpu")]
 mod effects_masks;
+#[cfg(feature = "gpu")]
+mod extreme_numbers;
+#[cfg(feature = "gpu")]
 mod glass_edges;
 #[cfg(feature = "gpu")]
 mod large_edges;

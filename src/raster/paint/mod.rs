@@ -8,10 +8,7 @@ mod pattern;
 mod strokes;
 pub(crate) mod undrawn;
 
-use tiny_skia::{
-    Color, ColorU8, Path, PathSegment, Pixmap, Point, PremultipliedColorU8, Stroke as SkiaStroke,
-    StrokeDash,
-};
+use tiny_skia::{Color, Path, PathSegment, Pixmap, Point, Stroke as SkiaStroke, StrokeDash};
 
 pub(crate) use caps::{CapShape, line_between_heads, line_ends, push_cap, trim_ends};
 pub(crate) use dashes::{dashes_of, fit_and_stroke_budgeted};
@@ -22,7 +19,7 @@ pub(crate) use gradients::close_angular_stops;
 pub(crate) use gradients::{PaintImage, paint_fill};
 #[cfg(feature = "gpu")]
 pub(crate) use gradients::{has_no_gradient_space, samples_nearest, unplaced_gradient_diagnostic};
-pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
+pub use gradients::{sample_sorted_gradient_stops, sort_gradient_stops};
 pub(crate) use offset::push_join;
 pub(crate) use pattern::fill_with_cells;
 pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
@@ -79,14 +76,6 @@ pub(crate) fn background_bytes(background: Option<ColorRgba>) -> [u8; 4] {
 pub(crate) fn fill_background(target: &mut Pixmap, background: Option<ColorRgba>) {
     let bytes = background_bytes(background);
     target.data_mut().as_chunks_mut::<4>().0.fill(bytes);
-}
-
-pub fn color_to_premul_u8(color: ColorRgba, opacity: f32) -> PremultipliedColorU8 {
-    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = ((color.a * opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
-    ColorU8::from_rgba(r, g, b, a).premultiply()
 }
 
 const MAX_STROKE_DASH_REPEATS: f64 = 1_000_000.0;

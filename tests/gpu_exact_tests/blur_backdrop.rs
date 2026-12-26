@@ -71,7 +71,6 @@ fn isolated() -> PaintCmd {
 fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 1.0,
-        max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }
 }

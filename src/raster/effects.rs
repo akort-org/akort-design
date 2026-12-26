@@ -40,15 +40,6 @@ pub(super) fn clamp_effect_sigma(radius: f32, scale: f32) -> f32 {
 /// Most canvas texels by which an effect is moved along either axis.
 pub(super) const MAX_OFFSET_PX: i64 = 1_000_000;
 
-/// Most texels that [`blur_reach`] keeps.
-const MAX_KERNEL_RADIUS: u32 = 256;
-
-/// Texels that a region keeps around content with a blur of this sigma, beside what its lattice reads.
-pub(super) fn blur_reach(sigma: f32) -> u32 {
-    let reach = (f64::from(sigma) * 3.0).ceil();
-    reach.clamp(0.0, f64::from(MAX_KERNEL_RADIUS)) as u32
-}
-
 /// How far a closed-form shadow reaches beyond its caster, in canvas texels.
 pub(super) fn tent_reach_px(radius: f32, eff_scale: f32) -> f64 {
     let reach = f64::from(radius) * f64::from(eff_scale);

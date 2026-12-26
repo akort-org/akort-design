@@ -22,8 +22,7 @@ pub(in crate::raster) use backdrop::{Backdrop, Cut, Reach};
 pub(crate) use constant_paint::straight_color;
 pub(in crate::raster) use fading_fills::FadingFill;
 pub use path_data::{
-    BooleanId, PathData, PathFillRule, PathId, PathVerb, Placement,
-    inset_fill_path_data_for_opaque_inside_stroke, inset_fill_path_for_opaque_inside_stroke,
+    BooleanId, PathData, PathFillRule, PathId, PathVerb, inset_fill_path_for_opaque_inside_stroke,
 };
 pub(crate) use record_ctx::{RecordContext, RecordInputs};
 pub(crate) use record_strokes::{
@@ -297,7 +296,6 @@ pub enum PaintCmd {
     PopIsolatedLayer,
     PushPassThroughLayer {
         opacity: f32,
-        max_bg_blur_radius: f32,
         roi_scene_bounds: Option<[f32; 4]>,
     },
     PopPassThroughLayer,

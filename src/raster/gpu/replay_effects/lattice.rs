@@ -76,7 +76,7 @@ pub(super) enum OwnSamples {
     Inside,
 }
 
-/// Draws a drop shadow, or an inner one if it covers the samples `Inside`; `false` asks for the Gaussian.
+/// Draws a drop shadow, or an inner one if it covers the samples `Inside`; `false` for one with hard edges, which this does not draw.
 pub(super) fn draw_raster_shadow(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,

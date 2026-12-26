@@ -200,7 +200,6 @@ fn over_glass(
 fn pass_through(opacity: f32) -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity,
-        max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }
 }

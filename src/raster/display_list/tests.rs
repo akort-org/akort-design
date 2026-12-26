@@ -184,7 +184,6 @@ fn builder_enforces_budget_limit() {
             verbs: vec![PathVerb::MoveTo],
             points: vec![[1.0, 2.0]],
             bounds: [1.0, 2.0, 1.0, 2.0],
-            placement: Placement::Grid,
         })
         .unwrap_err();
     assert!(matches!(

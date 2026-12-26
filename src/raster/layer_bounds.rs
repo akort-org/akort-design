@@ -6,7 +6,7 @@ use crate::ir::{BlurKernel, StrokeAlign, StrokeJoin, Transform2D};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, StrokeSpec,
 };
-use crate::raster::effects::{MAX_OFFSET_PX, blur_reach, clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::effects::{MAX_OFFSET_PX, lattice_blur_px, scaled_effect_i64};
 use crate::raster::paint::CapShape;
 use crate::raster::raster_shadow::lattice_reach_px;
 use crate::raster::shadow_box::{
@@ -200,15 +200,6 @@ impl<'d> Scene<'d> {
         pixels * self.per_px
     }
 
-    fn blur_px(&self, radius: f32) -> f64 {
-        f64::from(blur_reach(clamp_effect_sigma(radius, self.eff_scale)))
-    }
-
-    /// Scene units between a shape and the edge of the region its blur works on.
-    fn blur_pad(&self, radius: f32) -> f64 {
-        self.px(self.blur_px(radius) + REGION_PAD_PX)
-    }
-
     fn known_path(&self, id: PathId) -> Extent {
         match self.dl.path(id) {
             Some(_) => Extent::Empty,
@@ -223,7 +214,8 @@ impl<'d> Scene<'d> {
     /// Changes only pixels inside the path, but reads up to the blur reach around it.
     fn background_blur(&self, spec: &BgBlurSpec) -> Extent {
         let shape = self.path(spec.path, &spec.transform);
-        shape.grown(self.blur_pad(spec.radius))
+        let reach = lattice_blur_px(self.kernel, spec.radius, self.eff_scale);
+        shape.grown(self.px(reach + REGION_PAD_PX))
     }
 
     fn source(&mut self, source: &EffectSource) -> Extent {

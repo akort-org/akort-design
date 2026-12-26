@@ -5,7 +5,7 @@ use akort_design::ir::{
     NodeKind, NodeRecord, PreservedFigData, RawBlobRef, RgbaImage, Stroke, StrokeAlign, StrokeCap,
     StrokeJoin, TextData, TextDecoration, TextRun, TextStyle, Transform2D, VectorData, WireGuid,
 };
-use akort_design::raster::display_list::{PathData, PathFillRule, PathVerb, Placement};
+use akort_design::raster::display_list::{PathData, PathFillRule, PathVerb};
 use akort_design::raster::gpu::MAX_FLATTEN_VERTICES_PER_PATH;
 use akort_design::raster::gpu::flatten::{FrameFlattenTracker, WindingRoute, flatten_path};
 use akort_design::raster::gpu::replay_state::stroke_res_scale;
@@ -224,7 +224,6 @@ fn high_winding_spiral_matches_cpu() {
             verbs,
             bounds: PathData::compute_bounds(&points),
             points,
-            placement: Placement::Grid,
         };
         let flat = flatten_path(
             &path,

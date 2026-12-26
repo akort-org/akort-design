@@ -21,7 +21,6 @@ fn star() -> PathData {
         verbs,
         bounds: PathData::compute_bounds(&points),
         points,
-        ..PathData::empty()
     }
 }
 

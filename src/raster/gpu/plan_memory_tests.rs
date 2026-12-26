@@ -148,7 +148,6 @@ fn within(open: PaintCmd, content: Vec<PaintCmd>, close: PaintCmd) -> Vec<PaintC
 fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.6,
-        max_bg_blur_radius: 5.0,
         roi_scene_bounds: None,
     }
 }

@@ -38,9 +38,7 @@ use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{
     BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
 };
-use crate::raster::effects::{
-    CanvasPage, FADED_LAYER_PAD, blur_reach, clamp_effect_sigma, layer_blur_px,
-};
+use crate::raster::effects::{CanvasPage, FADED_LAYER_PAD, layer_blur_px};
 use crate::raster::exact::tent::TentKind;
 
 /// Pixels that the frame of a mask group keeps around its source and content.
@@ -173,7 +171,6 @@ pub struct IsolatedLayer<'c> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PassThroughLayer {
     pub opacity: f32,
-    pub max_bg_blur_radius: f32,
     pub roi_scene_bounds: Option<[f32; 4]>,
     /// As in [`IsolatedLayer`].
     pub needed: Option<FrameArea>,
@@ -380,9 +377,7 @@ pub fn push_passthrough_layer(
     layers: &mut LayerStack,
     layer: PassThroughLayer,
 ) -> DesignResult<bool> {
-    let bg_sigma = clamp_effect_sigma(layer.max_bg_blur_radius, session.eff_scale);
-    let pad = blur_reach(bg_sigma) + FADED_LAYER_PAD;
-    let Some(whole) = layer_region(session, layer.roi_scene_bounds, pad)? else {
+    let Some(whole) = layer_region(session, layer.roi_scene_bounds, FADED_LAYER_PAD)? else {
         return Ok(false);
     };
     let region = needed_region(session, whole, layer.needed)?;

@@ -195,10 +195,10 @@ fn f183_halo_respects_resolved_instance_overrides_and_visibility() {
             effective_node: effective.clone(),
         },
     );
-    // DropShadow: blur = ceil(20*3) = 60, offset_y = 400, spread = 20 -> 480 / 2 = 240 output px.
+    // DropShadow: blur = ceil(40 * 35 / 32 + 8) = 52, offset_y = 400, spread = 20 -> 472 / 2 = 236 output px.
     assert_eq!(
         compute_supersample_halo_pad(&doc, &resolved, None, (1.0, BlurKernel::Tent)),
-        240
+        236
     );
 
     effective.visible = false;

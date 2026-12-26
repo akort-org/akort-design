@@ -13,8 +13,7 @@ use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, DisplayListBuilder, EffectSource, PaintCmd,
-    PathData, PathFillRule, PathId, Placement, ResolvedPaint, StrokeSpec,
-    expand_stroke_path_for_scale,
+    PathData, PathFillRule, PathId, ResolvedPaint, StrokeSpec, expand_stroke_path_for_scale,
 };
 use crate::raster::layer_bounds::LayerBounds;
 use crate::raster::paint::color_to_skia;
@@ -61,7 +60,6 @@ fn plain(blur: Option<f32>) -> PaintCmd {
 fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.7,
-        max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }
 }
@@ -387,8 +385,8 @@ mod pass {
         ]);
         let bounds = derive_at(&dl, IDENTITY, 1.0);
         assert_eq!((bounds.get(1), bounds.get(4)), (None, None));
-        // The blurred backdrop is read 8 px around the path.
-        assert_near(bounds.get(0), [8.0, 8.0, 118.0, 68.0]);
+        // The blurred backdrop is read 12.375 px around the path, and its region keeps 2 px more.
+        assert_near(bounds.get(0), [8.0, 8.0, 124.375, 74.375]);
     }
 
     #[test]
@@ -521,7 +519,6 @@ mod pass {
             ],
             bounds: PathData::compute_bounds(&points),
             points,
-            placement: Placement::Grid,
         };
         assert_eq!(path.bounds, [100.0, 100.0, 120.0, 120.0]);
         let dl = list(|b| {

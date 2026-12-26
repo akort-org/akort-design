@@ -9,7 +9,6 @@ use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedP
 use crate::raster::effects::{FADED_LAYER_PAD, lattice_blur_px, layer_blur_px};
 use crate::raster::layer_bounds::{Extent, Scene};
 
-use super::compositing::blur_pad_px;
 use super::replay::malformed;
 use super::{CpuTinySkiaBackend, ReplayView};
 
@@ -161,14 +160,9 @@ impl CpuTinySkiaBackend<'_> {
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {
-                max_bg_blur_radius,
                 roi_scene_bounds: Some(bounds),
                 ..
-            } => {
-                let grow =
-                    blur_pad_px(*max_bg_blur_radius, self.eff_scale) + i64::from(FADED_LAYER_PAD);
-                self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
-            }
+            } => self.draws_no_visible_row(view, *bounds, scene_ts, f64::from(FADED_LAYER_PAD)),
             _ => false,
         };
         if !opens_group {

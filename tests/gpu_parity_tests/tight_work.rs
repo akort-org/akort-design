@@ -282,7 +282,6 @@ fn layers_over_a_tight_region_show_the_bytes_of_layers_over_the_canvas() {
     let layer = |bounds: Option<[f32; 4]>, content: Vec<PaintCmd>| {
         let mut commands = vec![PaintCmd::PushPassThroughLayer {
             opacity: 0.6,
-            max_bg_blur_radius: 4.0,
             roi_scene_bounds: bounds,
         }];
         commands.extend(content);
@@ -388,7 +387,6 @@ fn board(size: [f32; 2], cards: usize, sections: usize) -> DisplayList {
         }
         commands.push(PaintCmd::PushPassThroughLayer {
             opacity: 0.5,
-            max_bg_blur_radius: 0.0,
             roi_scene_bounds: Some([90.0, y, 270.0, y + 60.0]),
         });
         commands.push(placed(chip, 90.0, y, ink));

@@ -342,7 +342,6 @@ impl<'l, 'b> Copier<'l, 'b> {
             faded.push(self.builder.commands.len());
             self.builder.push_cmd(PaintCmd::PushPassThroughLayer {
                 opacity: *opacity,
-                max_bg_blur_radius: 0.0,
                 roi_scene_bounds: None,
             })?;
         }

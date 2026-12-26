@@ -12,7 +12,7 @@ use super::glass::{SHOW_LOADS, show};
 use super::passes::{Region, composite_pass, region_uniform, view_of};
 use crate::ir::{BlendMode, CapabilityDiagnostic, FigmaRounding, Transform2D};
 use crate::limits::RequestMemoryBudget;
-use crate::raster::display_list::{PathData, PathFillRule, PathVerb, Placement};
+use crate::raster::display_list::{PathData, PathFillRule, PathVerb};
 use crate::raster::exact::lattice::{CanvasAxis, Lattice};
 use crate::traits::AssetLookup;
 
@@ -99,7 +99,6 @@ fn stacked_rects(copies: usize) -> PathData {
         verbs: [MoveTo, LineTo, LineTo, LineTo, Close].repeat(copies),
         points: [[6.0, 5.0], [14.0, 5.0], [14.0, 9.0], [6.0, 9.0]].repeat(copies),
         bounds: [6.0, 5.0, 14.0, 9.0],
-        placement: Placement::Grid,
     }
 }
 

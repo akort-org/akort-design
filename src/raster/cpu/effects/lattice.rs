@@ -16,7 +16,7 @@ use super::{
 };
 
 impl CpuTinySkiaBackend<'_> {
-    /// `false` asks for the Gaussian; `own` hides a drop shadow unless it is `None`, and bounds one that `is_inner`.
+    /// `false` for a shadow with hard edges, which this does not draw; `own` hides a drop shadow unless it is `None`, and bounds one that `is_inner`.
     pub(in crate::raster::cpu) fn apply_raster_shadow(
         &mut self,
         dl: &DisplayList,

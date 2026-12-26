@@ -7,8 +7,9 @@ use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule};
-use crate::raster::effects::{FADED_LAYER_PAD, clamp_effect_sigma, layer_blur_px};
+use crate::raster::effects::{FADED_LAYER_PAD, layer_blur_px};
 use crate::raster::exact::{fade_seeded, luminance, masked, over, store};
+use crate::raster::masks::combine_coverage;
 use crate::raster::masks::{MaskBounds, covered_bounds, intersect_mask_in_place};
 use crate::raster::paint;
 
@@ -359,12 +360,10 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         s: &mut SurfaceStack<'_>,
         opacity: f32,
-        max_bg_blur_radius: f32,
         roi_scene_bounds: Option<[f32; 4]>,
     ) -> DesignResult<bool> {
         let view = s.view();
-        let extra_pad =
-            blur_pad_px(max_bg_blur_radius, self.eff_scale) + i64::from(FADED_LAYER_PAD);
+        let extra_pad = i64::from(FADED_LAYER_PAD);
         let Some((roi_x, roi_y, roi_w, roi_h)) =
             layer_roi(view, s.size(), roi_scene_bounds, extra_pad)
         else {
@@ -630,12 +629,6 @@ impl CpuTinySkiaBackend<'_> {
     }
 }
 
-pub(super) fn blur_pad_px(radius: f32, eff_scale: f32) -> i64 {
-    (f64::from(clamp_effect_sigma(radius, eff_scale)) * 3.0)
-        .ceil()
-        .clamp(0.0, 256.0) as i64
-}
-
 fn layer_roi(
     view: ReplayView,
     (cw, ch): (u32, u32),
@@ -723,18 +716,5 @@ impl BooleanPart {
                 other.bounds
             };
         }
-    }
-}
-
-fn combine_coverage(acc: &mut [u8], rhs: &[u8], op: BooleanOp) {
-    for (a, &b) in acc.iter_mut().zip(rhs.iter()) {
-        let av = u16::from(*a);
-        let bv = u16::from(b);
-        *a = match op {
-            BooleanOp::Union => (255 - ((255 - av) * (255 - bv) + 127) / 255) as u8,
-            BooleanOp::Subtract => ((av * (255 - bv) + 127) / 255) as u8,
-            BooleanOp::Intersect => ((av * bv + 127) / 255) as u8,
-            BooleanOp::Exclude => ((av * (255 - bv) + bv * (255 - av) + 127) / 255).min(255) as u8,
-        };
     }
 }

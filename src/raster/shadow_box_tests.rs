@@ -84,7 +84,7 @@ fn turned(degrees: f32, scale: f32, [x, y]: [f32; 2]) -> Transform2D {
 }
 
 /// Texel rows that a band draws beside its own, more than any spread or layer blur below reads.
-const PAD: u32 = 130;
+const PAD: u32 = 260;
 
 /// The rows `rows` of the frame, drawn like a band, or the whole frame.
 fn on_cpu(dl: &DisplayList, look: BlurLook, rows: Option<[u32; 2]>) -> Vec<u8> {
@@ -474,6 +474,7 @@ fn random_node(random: &mut Random, depth: u32, nodes: &mut Vec<NodeRecord>) -> 
     }
     if random.chance(70) {
         made.fills = vec![red(random.between(0.2, 1.0))];
+        made.fills[0].opacity = random.between(0.3, 1.2).min(1.0);
     }
     made.clips_content = random.chance(20);
     if random.chance(30) {
@@ -487,6 +488,16 @@ fn random_node(random: &mut Random, depth: u32, nodes: &mut Vec<NodeRecord>) -> 
         let offset = [0; 2].map(|_| random.between(-20.0, 20.0));
         let effect = drop_shadow(offset, random.radius(), random.between(-4.0, 20.0));
         made.effects.push(effect);
+    }
+    if random.chance(20) {
+        let kind = EffectKind::BackgroundBlur {
+            radius: random.between(2.0, 16.0),
+        };
+        made.effects.push(Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind,
+        });
     }
     if random.chance(15) {
         let kind = EffectKind::LayerBlur {

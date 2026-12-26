@@ -113,7 +113,6 @@ fn blurred(radius: f32) -> PaintCmd {
 fn pass_through() -> PaintCmd {
     PaintCmd::PushPassThroughLayer {
         opacity: 0.5,
-        max_bg_blur_radius: 0.0,
         roi_scene_bounds: None,
     }
 }

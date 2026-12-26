@@ -341,12 +341,10 @@ impl ListReplay<'_, '_, '_> {
             }
             PaintCmd::PushPassThroughLayer {
                 opacity,
-                max_bg_blur_radius,
                 roi_scene_bounds,
             } => {
                 let layer = PassThroughLayer {
                     opacity: *opacity,
-                    max_bg_blur_radius: *max_bg_blur_radius,
                     roi_scene_bounds: *roi_scene_bounds,
                     needed,
                 };

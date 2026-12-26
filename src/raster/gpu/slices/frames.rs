@@ -12,7 +12,7 @@ use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
-use crate::raster::effects::{FADED_LAYER_PAD, blur_reach, clamp_effect_sigma, layer_blur_px};
+use crate::raster::effects::{FADED_LAYER_PAD, layer_blur_px};
 use crate::raster::layer_bounds::LayerBounds;
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
@@ -294,7 +294,6 @@ impl Frames {
             return self.close(open, command);
         }
         let frame = open.last_mut()?;
-        let sigma_reach = |radius| blur_reach(clamp_effect_sigma(radius, canvas.eff_scale));
         let identity = Transform2D::identity();
         let whole = self.canvas;
         let glass = |frame: &OpenFrame, spec: &BgBlurSpec| {
@@ -352,14 +351,11 @@ impl Frames {
                 }
             }
             PaintCmd::PushPassThroughLayer {
-                max_bg_blur_radius,
-                roi_scene_bounds,
-                ..
+                roi_scene_bounds, ..
             } => {
                 below = Below::Pixels;
-                let pad = FADED_LAYER_PAD + sigma_reach(*max_bg_blur_radius);
-                let region =
-                    roi_scene_bounds.map_or(whole, |roi| canvas.touched(identity, roi, pad));
+                let region = roi_scene_bounds
+                    .map_or(whole, |roi| canvas.touched(identity, roi, FADED_LAYER_PAD));
                 OpenFrame::over(region)
             }
             PaintCmd::PushMaskGroup { kind, vector_mask } => {

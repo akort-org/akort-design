@@ -51,7 +51,7 @@ use closed_form::{
     Content, blurred_child, blurred_rect, lone_child_shape, lone_shape, visible_strokes,
 };
 use cutouts::{Cutout, child_cutouts};
-use glass::{collect_background_blurs, settle_content_blurs, visible_background_blurs};
+use glass::{collect_background_blurs, settle_content_blurs};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
@@ -518,7 +518,6 @@ fn record_layers_and_content(
             let (open, close) = if node.blend_mode == BlendMode::PassThrough {
                 let open = PaintCmd::PushPassThroughLayer {
                     opacity,
-                    max_bg_blur_radius: 0.0,
                     roi_scene_bounds: pass_through_roi_bounds(ctx, occ, on_page),
                 };
                 (open, PaintCmd::PopPassThroughLayer)
@@ -569,9 +568,6 @@ fn record_layers_and_content(
         }
         let open = PaintCmd::PushPassThroughLayer {
             opacity,
-            max_bg_blur_radius: visible_background_blurs(node)
-                .map(|(_, radius)| radius)
-                .fold(0.0, f32::max),
             roi_scene_bounds,
         };
         (open, PaintCmd::PopPassThroughLayer)

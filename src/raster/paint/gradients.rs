@@ -83,11 +83,6 @@ pub fn sample_sorted_gradient_stops(
     c
 }
 
-pub fn sample_gradient_stops(stops: &[GradientStop], t: f32, opacity: f32) -> ColorRgba {
-    let sorted = sort_gradient_stops(stops);
-    sample_sorted_gradient_stops(&sorted, t, opacity)
-}
-
 /// Whether tiny-skia, and with it both renderers, draws nothing for this place of a gradient.
 pub(crate) fn has_no_gradient_space(
     shape: GradientShape,

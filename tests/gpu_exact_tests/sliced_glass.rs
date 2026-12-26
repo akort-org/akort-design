@@ -61,7 +61,6 @@ fn clip(path: PathId) -> PaintCmd {
 
 const PASS_THROUGH: PaintCmd = PaintCmd::PushPassThroughLayer {
     opacity: 0.7,
-    max_bg_blur_radius: 2.0,
     roi_scene_bounds: None,
 };
 const POP: PaintCmd = PaintCmd::PopIsolatedLayer;

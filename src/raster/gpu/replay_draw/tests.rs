@@ -17,7 +17,7 @@ use crate::ir::{
 use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
-    BooleanExpr, DisplayListBuilder, PackedGradientStop, PaintCmd, PathVerb, Placement,
+    BooleanExpr, DisplayListBuilder, PackedGradientStop, PaintCmd, PathVerb,
 };
 use crate::raster::gpu::device::{GpuContext, TexturePool};
 use crate::raster::gpu::images::GpuImageCache;
@@ -635,7 +635,6 @@ fn hairlines_become_one_faded_pixel() {
         verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
         bounds: PathData::compute_bounds(&points),
         points,
-        placement: Placement::Grid,
     };
     let budget = RequestMemoryBudget::new(MIB);
     let mut spec = stroke_spec(0.0, StrokeAlign::Center);

@@ -69,7 +69,7 @@ pub(crate) enum ImageRejection {
     ZeroDimensions,
 }
 
-/// The pixels of an image asset; `reduction` tells when they are fewer than those of its source.
+/// The pixels of an image asset and the memory that they are charged for.
 #[derive(Debug)]
 pub(crate) struct DecodedAsset {
     pub(crate) pixmap: Pixmap,

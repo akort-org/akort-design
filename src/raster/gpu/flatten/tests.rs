@@ -2,7 +2,7 @@ use kurbo::{PathEl, Point};
 
 use super::*;
 use crate::ir::{CornerRadii, Transform2D};
-use crate::raster::display_list::{Placement, RoundedOutline};
+use crate::raster::display_list::RoundedOutline;
 use crate::raster::exact::curve::reference::{line_winding, outline_winding, sample_point};
 use crate::raster::exact::curve::{RectUse, RoundedRect, Segment, drawn_parts, snap_point};
 use crate::raster::geometry::build_rounded_rect_path;
@@ -21,7 +21,6 @@ fn path(verbs: &[PathVerb], points: &[[f32; 2]]) -> PathData {
         verbs: verbs.to_vec(),
         points: points.to_vec(),
         bounds: PathData::compute_bounds(points),
-        placement: Placement::Grid,
     }
 }
 

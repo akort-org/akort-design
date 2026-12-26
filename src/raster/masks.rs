@@ -67,7 +67,8 @@ pub(crate) fn is_active_sibling_mask(node: &NodeRecord) -> bool {
     node.visible && node.is_mask
 }
 
-fn combine_boolean_masks_in_place(acc: &mut [u8], rhs: &[u8], op: BooleanOp) {
+/// Combines the coverage of two operands of a Boolean, texel by texel.
+pub(super) fn combine_coverage(acc: &mut [u8], rhs: &[u8], op: BooleanOp) {
     for (a, &b) in acc.iter_mut().zip(rhs.iter()) {
         let av = u16::from(*a);
         let bv = u16::from(b);
@@ -158,7 +159,7 @@ fn eval_boolean_mask_into(
             acc_mask.data_mut().copy_from_slice(rhs_mask.data());
             has_first = true;
         } else {
-            combine_boolean_masks_in_place(acc_mask.data_mut(), rhs_mask.data(), op);
+            combine_coverage(acc_mask.data_mut(), rhs_mask.data(), op);
         }
     }
 

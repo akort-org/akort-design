@@ -6,30 +6,11 @@ use crate::ir::{
 };
 use crate::layout::{resolve_occurrence, resolve_root_occurrence};
 
-use super::effects::{clamp_effect_sigma, lattice_blur_px, layer_blur_px};
+use super::effects::layer_blur_px;
 use super::is_active_sibling_mask;
 
 const MAX_HALO_WALK_DEPTH: usize = 512;
-/// Reach in pixels at which every Gaussian kernel is cut off.
-const MAX_BLUR_REACH: f64 = 256.0;
-fn blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
-    let sigma = clamp_effect_sigma(radius, eff_scale);
-    if sigma > 0.05 {
-        (f64::from(sigma) * 3.0).ceil().clamp(0.0, MAX_BLUR_REACH)
-    } else {
-        0.0
-    }
-}
-
-fn background_blur_reach_2x(kernel: BlurKernel, radius: f32, eff_scale: f32) -> f64 {
-    if blur_reach_2x(radius, eff_scale) <= 0.0 {
-        return 0.0;
-    }
-    lattice_blur_px(kernel, radius, eff_scale).ceil()
-}
-
-fn shadow_reach_2x(offset_y: f32, radius: f32, spread: f32, eff_scale: f32) -> f64 {
-    let blur = blur_reach_2x(radius, eff_scale);
+fn shadow_reach_2x(blur: u32, offset_y: f32, spread: f32, eff_scale: f32) -> f64 {
     let s = f64::from(eff_scale);
     let off = if offset_y.is_finite() {
         (f64::from(offset_y) * s).abs()
@@ -41,7 +22,7 @@ fn shadow_reach_2x(offset_y: f32, radius: f32, spread: f32, eff_scale: f32) -> f
     } else {
         0.0
     };
-    blur + off + spr
+    f64::from(blur) + off + spr
 }
 
 struct HaloWalker<'a> {
@@ -67,6 +48,10 @@ impl<'a> HaloWalker<'a> {
             visiting: BTreeSet::new(),
             max_reach_2x: 0.0,
         }
+    }
+
+    fn blur_2x(&self, radius: f32) -> u32 {
+        layer_blur_px(self.kernel, radius, self.eff_scale)
     }
 
     fn walk_children(
@@ -164,12 +149,10 @@ impl<'a> HaloWalker<'a> {
                     if radius.is_finite() && radius > 0.0 {
                         has_layer_blur = true;
                     }
-                    own_layer_blur_2x = own_layer_blur_2x
-                        .max(blur_reach_2x(radius, self.eff_scale))
-                        .max(layer_blur_px(self.kernel, radius, self.eff_scale).into());
+                    own_layer_blur_2x = own_layer_blur_2x.max(self.blur_2x(radius).into());
                 }
                 EffectKind::BackgroundBlur { radius } => {
-                    own_bg_blur_2x += background_blur_reach_2x(self.kernel, radius, self.eff_scale);
+                    own_bg_blur_2x += f64::from(self.blur_2x(radius));
                 }
                 EffectKind::DropShadow {
                     offset_y,
@@ -184,8 +167,8 @@ impl<'a> HaloWalker<'a> {
                     ..
                 } => {
                     own_shadow_2x = own_shadow_2x.max(shadow_reach_2x(
+                        self.blur_2x(radius),
                         offset_y,
-                        radius,
                         spread,
                         self.eff_scale,
                     ));
@@ -339,16 +322,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn background_blurs_reach_as_far_as_the_cells_that_they_read() {
-        assert_eq!(background_blur_reach_2x(BlurKernel::Tent, 0.0, 2.0), 0.0);
-        assert_eq!(
-            background_blur_reach_2x(BlurKernel::Tent, f32::NAN, 2.0),
-            0.0
-        );
-        assert_eq!(background_blur_reach_2x(BlurKernel::Tent, 4.0, 2.0), 17.0);
-        assert_eq!(
-            background_blur_reach_2x(BlurKernel::Tent, 128.0, 2.0),
-            288.0
-        );
+    fn blurs_reach_as_far_as_the_cells_that_they_read() {
+        let reach = |radius| layer_blur_px(BlurKernel::Tent, radius, 2.0);
+        assert_eq!([0.0, f32::NAN, 4.0, 128.0].map(reach), [0, 0, 17, 288]);
     }
 }

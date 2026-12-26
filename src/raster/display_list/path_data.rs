@@ -41,22 +41,11 @@ pub enum PathVerb {
     Close,
 }
 
-/// Where the CPU puts the points of a path; the GPU path always takes the grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Placement {
-    /// The nearest 1/256 pixel, as in Figma.
-    #[default]
-    Grid,
-    /// As resvg does, for icons that must look the same with and without it.
-    Resvg,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathData {
     pub verbs: Vec<PathVerb>,
     pub points: Vec<[f32; 2]>,
     pub bounds: [f32; 4],
-    pub placement: Placement,
 }
 
 impl PathData {
@@ -65,7 +54,6 @@ impl PathData {
             verbs: Vec::new(),
             points: Vec::new(),
             bounds: [0.0; 4],
-            placement: Placement::Grid,
         }
     }
 
@@ -81,7 +69,6 @@ impl PathData {
                 .collect(),
             points: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
             bounds,
-            placement: Placement::Grid,
         }
     }
 
@@ -169,7 +156,6 @@ impl PathData {
             verbs,
             points,
             bounds,
-            placement: Placement::Grid,
         }
     }
 
@@ -278,14 +264,6 @@ pub fn inset_fill_path_for_opaque_inside_stroke(node: &NodeRecord, w: f32, h: f3
     .and_then(|p| p.transform(Transform::from_translate(inset, inset)))
 }
 
-pub fn inset_fill_path_data_for_opaque_inside_stroke(
-    node: &NodeRecord,
-    w: f32,
-    h: f32,
-) -> Option<PathData> {
-    inset_fill_path_for_opaque_inside_stroke(node, w, h).map(|p| PathData::from_tiny_skia_path(&p))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +342,6 @@ mod tests {
             verbs: vec![PathVerb::MoveTo, PathVerb::CubicTo],
             points: vec![[0.0, 0.0], [1.0, 1.0]],
             bounds: [0.0, 0.0, 1.0, 1.0],
-            placement: Placement::Grid,
         };
         assert!(truncated.to_tiny_skia_path().is_none());
     }
@@ -394,9 +371,8 @@ mod tests {
         });
 
         let inset_path = inset_fill_path_for_opaque_inside_stroke(&node, 20.0, 10.0).unwrap();
-        let inset_data = inset_fill_path_data_for_opaque_inside_stroke(&node, 20.0, 10.0).unwrap();
-        assert_eq!(inset_data, PathData::from_tiny_skia_path(&inset_path));
-        assert_eq!(inset_data.bounds, [0.5, 0.5, 19.5, 9.5]);
+        let inset = PathData::from_tiny_skia_path(&inset_path);
+        assert_eq!(inset.bounds, [0.5, 0.5, 19.5, 9.5]);
 
         assert!(inset_fill_path_for_opaque_inside_stroke(&node, 1.0, 10.0).is_none());
 

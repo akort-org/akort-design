@@ -130,7 +130,6 @@ impl Scene {
     fn push_pass_through(&mut self, bounds: [f32; 4]) {
         self.cmd(PaintCmd::PushPassThroughLayer {
             opacity: 0.5,
-            max_bg_blur_radius: 0.0,
             roi_scene_bounds: Some(bounds),
         });
     }

@@ -325,7 +325,7 @@ pub(super) struct RecordedShadow {
     effect: usize,
 }
 
-/// Reports a blurred effect that the replays draw with their Gaussian instead of Figma's kernel.
+/// Reports a blurred effect of the one radius for which the lattice is not known to equal Figma's.
 pub(super) fn report_gaussian(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,

@@ -199,7 +199,9 @@ fn cover_part(
         first[0]..first[0] + width as i32,
         first[1]..first[1] + height as i32,
     );
-    if tables.cells.iter().all(|cell| *cell == [0; PASS_COUNT]) {
+    // The cells of an inner shadow hold the light, and without any the shadow is at its darkest.
+    let is_inner = shown == OwnSamples::Inside;
+    if !is_inner && tables.cells.iter().all(|cell| *cell == [0; PASS_COUNT]) {
         return Ok(());
     }
     let [steps, cells] = upload_tables(session, &tables)?;
@@ -222,7 +224,7 @@ fn cover_part(
                 OwnSamples::Outside => 1,
                 OwnSamples::Inside => 2,
             },
-            u32::from(shown == OwnSamples::Inside),
+            u32::from(is_inner),
         ])?;
         out.write_vec4_f32(found.color)?;
         for edge in found.samples.0 {

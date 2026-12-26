@@ -2,7 +2,7 @@
 
 use akort_design::ir::{ColorRgba, EffectKind, NodeKind, PageMeta};
 
-use crate::{Scene, assert_parity, effect, filled, require_gpu_or_skip};
+use crate::{Scene, assert_parity, effect, filled, pixel_at, require_gpu_or_skip};
 
 const BLUE: [f32; 4] = [0.1, 0.3, 0.8, 1.0];
 const RED: [f32; 4] = [0.8, 0.1, 0.2, 1.0];
@@ -32,4 +32,23 @@ fn a_glass_that_begins_in_the_last_row_of_a_band_is_blurred_by_less_than_a_texel
         }];
         assert_parity(&format!("a glass in row {row}"), &scene);
     }
+}
+
+/// Both backends draw an inner shadow that lets no light into the node.
+#[test]
+fn an_inner_shadow_much_wider_than_its_node_fills_it() {
+    if !require_gpu_or_skip("an_inner_shadow_much_wider_than_its_node") {
+        return;
+    }
+    let mut dot = filled("dot", NodeKind::Ellipse, [8.0, 8.0, 5.0, 4.0], BLUE);
+    dot.effects = vec![effect(EffectKind::InnerShadow {
+        color: ColorRgba::new(0.0, 0.0, 0.0, 0.8),
+        offset_x: 0.0,
+        offset_y: 2.0,
+        radius: 150.0,
+        spread: 0.0,
+    })];
+    let (gpu, _) = assert_parity("a dot", &Scene::board(20.0, 20.0, vec![dot]));
+    let [_, _, blue, _] = pixel_at(&gpu.image, 10, 10);
+    assert!(blue < 60, "{blue}");
 }

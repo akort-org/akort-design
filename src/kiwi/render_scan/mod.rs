@@ -590,4 +590,104 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn scoped_import_keeps_page_sibling_read_by_glass_inside_clipping_frame() {
+        let placed = |record: Record, x: f32, y: f32, w: f32, h: f32, scale: f32| {
+            let f = KiwiValue::Float;
+            record
+                .with("size", object([("x", f(w)), ("y", f(h))]))
+                .with(
+                    "transform",
+                    object([
+                        ("m00", f(scale)),
+                        ("m01", f(0.0)),
+                        ("m02", f(x)),
+                        ("m10", f(0.0)),
+                        ("m11", f(scale)),
+                        ("m12", f(y)),
+                    ]),
+                )
+        };
+        let glass_fx = object([
+            ("type", KiwiValue::enum_named("GLASS")),
+            ("visible", KiwiValue::Bool(true)),
+            ("refractionRadius", KiwiValue::Float(40.0)),
+            ("refractionIntensity", KiwiValue::Float(1.0)),
+            ("specularIntensity", KiwiValue::Float(0.0)),
+            ("specularAngle", KiwiValue::Float(45.0)),
+            ("chromaticAberration", KiwiValue::Float(0.0)),
+            ("radius", KiwiValue::Float(4.0)),
+        ]);
+        // Clipping target 1:20 at [0,0,100,100] has glass child 1:21 (reach 44px -> reads up to x=144),
+        // clipped-out plain child 1:22 at x=500..600, and clipped-out glass child 1:23 at x=500..600.
+        // Sibling 1:10 at x=120..180 is read by 1:21; sibling 1:12 at x=500..600 is not read.
+        let records = vec![
+            Record::new(0, "DOCUMENT"),
+            Record::new(1, "CANVAS").under(0, "!"),
+            placed(
+                Record::new(10, "FRAME").under(1, "!"),
+                120.0,
+                0.0,
+                60.0,
+                100.0,
+                1.0,
+            ),
+            placed(
+                Record::new(12, "FRAME").under(1, "\""),
+                500.0,
+                0.0,
+                100.0,
+                100.0,
+                1.0,
+            ),
+            placed(
+                Record::new(20, "FRAME").under(1, "#"),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+                1.0,
+            )
+            .with("frameMaskDisabled", KiwiValue::Bool(false)),
+            placed(
+                Record::new(21, "FRAME").under(20, "!"),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+                1.0,
+            )
+            .with("effects", list([glass_fx.clone()])),
+            placed(
+                Record::new(22, "RECTANGLE").under(20, "\""),
+                500.0,
+                0.0,
+                100.0,
+                100.0,
+                1.0,
+            ),
+            placed(
+                Record::new(23, "FRAME").under(20, "#"),
+                500.0,
+                0.0,
+                100.0,
+                100.0,
+                1.0,
+            )
+            .with("effects", list([glass_fx])),
+        ];
+        let budget = RequestMemoryBudget::default();
+        let scoped =
+            import_of(records, only(&["1:20"]), &DesignLimits::default(), &budget).unwrap();
+        let kept: BTreeSet<WireGuid> = scoped.store.node_slices.keys().copied().collect();
+        assert!(
+            kept.contains(&WireGuid::new(1, 10)),
+            "expected sibling 1:10 read by glass inside clipping frame to be kept; kept={kept:?}"
+        );
+        assert!(
+            !kept.contains(&WireGuid::new(1, 12)),
+            "clipped-out children must not pull in far sibling 1:12; kept={kept:?}"
+        );
+    }
 }

@@ -26,10 +26,14 @@ pub(crate) enum Part {
 pub(crate) struct Drawn {
     /// To the parent.
     transform: Transform2D,
+    /// Frame clip box in the record's own local space.
+    clip_rect: Bounds,
     /// The box with its strokes, in the space of the record.
     ink: Bounds,
-    /// How far the effects reach beyond `ink` on each side, on the page.
+    /// How far the drawn effects reach beyond `ink` on each side, on the page.
     grown: Bounds,
+    /// How far a `GLASS` effect on this record reads the backdrop in local units.
+    glass_reach: f32,
     /// How far a layer blur spreads what lies below the record.
     blur: f32,
     clips: bool,
@@ -77,7 +81,8 @@ impl Item {
         self.parent(items).is_some_and(|parent| match parent.part {
             Part::Unread => false,
             Part::Cut | Part::Unknown => true,
-            Part::Drawn(drawn) => drawn.clips,
+            // Target descendants inside clipping frames may still carry GLASS read reach beyond the clip.
+            Part::Drawn(drawn) => drawn.clips && !self.is_target,
         })
     }
 }
@@ -140,8 +145,10 @@ impl Drawn {
         let (x, y) = (node.transform.m02, node.transform.m12);
         Self {
             transform: build_local_transform2d(x, y, width, height, node),
+            clip_rect: [0.0, 0.0, width.max(0.0), height.max(0.0)],
             ink,
-            grown: [0, 1, 2, 3].map(|side| (outer[side] - ink[side]).abs() + glass_reach),
+            grown: [0, 1, 2, 3].map(|side| (outer[side] - ink[side]).abs()),
+            glass_reach,
             blur,
             clips: node.clips_content,
             has_unread_content: node.kind == NodeKind::Instance && !node.clips_content,
@@ -151,22 +158,37 @@ impl Drawn {
 
 /// Sets how far each of `layers` reaches; both lists are sorted by record.
 pub(super) fn reach_of_layers(items: &[Item], layers: &mut [(u32, UnloadedLayer)]) {
-    'items: for item in items {
+    for item in items {
+        if item.is_target
+            && let Part::Drawn(drawn) = item.part
+            && drawn.glass_reach > 0.0
+            && let Some((root_record, read_box)) = glass_read_box(item, drawn, items)
+            && let Ok(at) = layers.binary_search_by_key(&root_record, |(record, _)| *record)
+        {
+            let layer = &mut layers[at].1;
+            layer.bounds = Some(layer.bounds.map_or(read_box, |all| union(all, read_box)));
+        }
         let mut transform = match item.part {
             Part::Unread | Part::Cut => continue,
             Part::Unknown => Transform2D::identity(),
             Part::Drawn(drawn) => drawn.transform,
         };
-        let (mut top, mut blur) = (item, 0.0);
+        let (mut top, mut blur, mut cut) = (item, 0.0, false);
         while let Some(parent) = top.parent(items) {
             match parent.part {
                 Part::Drawn(drawn) if !drawn.clips => {
                     transform = compose_transform2d(drawn.transform, transform);
                     blur += drawn.blur;
                 }
-                _ => continue 'items,
+                _ => {
+                    cut = true;
+                    break;
+                }
             }
             top = parent;
+        }
+        if cut {
+            continue;
         }
         let layer = layers.binary_search_by_key(&top.record, |(record, _)| *record);
         let Ok(layer) = layer.map(|at| &mut layers[at].1) else {
@@ -183,6 +205,49 @@ pub(super) fn reach_of_layers(items: &[Item], layers: &mut [(u32, UnloadedLayer)
         let own = [x0 - left, y0 - top, x1 + right, y1 + bottom];
         layer.bounds = Some(layer.bounds.map_or(own, |all| union(all, own)));
     }
+}
+
+/// Page-space backdrop box read by a target `GLASS` record after clipping its visible ink to clipping ancestors.
+fn glass_read_box(item: &Item, drawn: Drawn, items: &[Item]) -> Option<(u32, Bounds)> {
+    let mut visible = drawn.ink;
+    let mut step_ts = drawn.transform;
+    let mut total_ts = drawn.transform;
+    let mut top = item;
+    while let Some(parent) = top.parent(items) {
+        let Part::Drawn(p) = parent.part else {
+            return None;
+        };
+        if p.clips {
+            let (x0, y0, x1, y1) =
+                transformed_rect_aabb(step_ts, visible[0], visible[1], visible[2], visible[3]);
+            visible = intersect([x0, y0, x1, y1], p.clip_rect)?;
+            step_ts = p.transform;
+        } else {
+            step_ts = compose_transform2d(p.transform, step_ts);
+        }
+        total_ts = compose_transform2d(p.transform, total_ts);
+        top = parent;
+    }
+    let (x0, y0, x1, y1) =
+        transformed_rect_aabb(step_ts, visible[0], visible[1], visible[2], visible[3]);
+    let sx = total_ts.m00.hypot(total_ts.m10);
+    let sy = total_ts.m01.hypot(total_ts.m11);
+    let scale = sx.max(sy).max(1.0);
+    let reach = drawn.glass_reach * scale;
+    if !reach.is_finite() {
+        return None;
+    }
+    Some((top.record, [x0 - reach, y0 - reach, x1 + reach, y1 + reach]))
+}
+
+fn intersect(a: Bounds, b: Bounds) -> Option<Bounds> {
+    let out = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (out[0] < out[2] && out[1] < out[3]).then_some(out)
 }
 
 pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {

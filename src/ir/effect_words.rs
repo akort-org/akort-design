@@ -496,7 +496,6 @@ impl NoiseEffect {
         })
     }
 
-    #[allow(dead_code)] // Used by bounds/halo/SVG helpers in the next commit.
     pub fn of(kind: &EffectKind) -> Option<Self> {
         let EffectKind::Exotic { kind, raw } = kind else {
             return None;
@@ -567,7 +566,6 @@ impl TextureEffect {
         })
     }
 
-    #[allow(dead_code)] // Used by bounds/halo/recorder in the next commit.
     pub fn of(kind: &EffectKind) -> Option<Self> {
         let EffectKind::Exotic { kind, raw } = kind else {
             return None;
@@ -575,6 +573,27 @@ impl TextureEffect {
         (kind == "GRAIN")
             .then(|| Self::from_metadata(raw))
             .flatten()
+    }
+
+    /// Worst-case source read reach in design units (`1.24 * radius`, capped).
+    pub fn read_reach(self) -> f64 {
+        if !self.radius.is_finite() || self.radius <= 0.0 {
+            return 0.0;
+        }
+        crate::raster::exact::noise_field::TEXTURE_REACH_FACTOR
+            * f64::from(
+                self.radius
+                    .min(crate::raster::exact::noise_field::MAX_TEXTURE_RADIUS),
+            )
+    }
+
+    /// Worst-case output spill outside the node in design units (`0` when `clip_to_shape`).
+    pub fn output_reach(self) -> f64 {
+        if self.clip_to_shape {
+            0.0
+        } else {
+            self.read_reach()
+        }
     }
 
     pub(crate) fn into_effect(self) -> EffectKind {
@@ -604,9 +623,24 @@ pub fn is_noise_effect(kind: &EffectKind) -> bool {
 }
 
 /// Whether an effect kind is Figma's `GRAIN` (`TEXTURE`) effect.
-#[allow(dead_code)] // Used by recorder/underlay in the next commit.
 pub fn is_texture_effect(kind: &EffectKind) -> bool {
     matches!(kind, EffectKind::Exotic { kind, .. } if kind == "GRAIN")
+}
+
+/// Active unclipped `TEXTURE` (`GRAIN`) reach in design units (`1.24 * radius`), or `0` when disabled or clipped.
+pub fn active_texture_output_reach(kind: &EffectKind) -> f64 {
+    if !crate::raster::exact::noise_field::noise_and_texture_enabled() {
+        return 0.0;
+    }
+    TextureEffect::of(kind).map_or(0.0, TextureEffect::output_reach)
+}
+
+/// Active `TEXTURE` (`GRAIN`) source read reach in design units (`1.24 * radius`), or `0` when disabled.
+pub fn active_texture_read_reach(kind: &EffectKind) -> f64 {
+    if !crate::raster::exact::noise_field::noise_and_texture_enabled() {
+        return 0.0;
+    }
+    TextureEffect::of(kind).map_or(0.0, TextureEffect::read_reach)
 }
 
 /// What to call an effect without a type of its own in a message.

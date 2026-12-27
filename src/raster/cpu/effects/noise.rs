@@ -1,18 +1,112 @@
-//! CPU execution of Figma `NOISE` effects (`PaintCmd::ApplyNoise`).
+//! CPU execution of Figma `NOISE` (`PaintCmd::ApplyNoise`) and `TEXTURE` (`GRAIN`) layers.
+
+use std::ops::Range;
 
 use tiny_skia::Pixmap;
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::layout::compose_transform2d;
+use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
-use crate::raster::display_list::NoiseSpec;
+use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
 use crate::raster::exact::noise_field::{
     NoiseCoordMap, NoiseEvalParams, NoiseGradientSource, canvas_sample_offset, eval_noise_sample,
+    eval_texture_sample,
 };
-use crate::raster::exact::{PASS_COUNT, pass_store_table};
+use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
 
 use super::CpuTinySkiaBackend;
+
+/// Aligns `[dest_origin, dest_origin + dest_size]` grown by `reach` to multiples of `ss` (`1` or `2`).
+pub(crate) fn aligned_texture_source_box(
+    dest_origin: [i32; 2],
+    dest_size: [u32; 2],
+    reach: u32,
+    ss: u32,
+) -> ([i32; 2], [u32; 2]) {
+    let r = i64::from(reach);
+    let align_down = |v: i64| -> i64 { if ss == 2 { v & !1 } else { v } };
+    let align_up = |v: i64| -> i64 { if ss == 2 { (v + 1) & !1 } else { v } };
+    let sx0 = align_down(i64::from(dest_origin[0]) - r);
+    let sy0 = align_down(i64::from(dest_origin[1]) - r);
+    let sx1 = align_up(i64::from(dest_origin[0]) + i64::from(dest_size[0]) + r);
+    let sy1 = align_up(i64::from(dest_origin[1]) + i64::from(dest_size[1]) + r);
+    let origin = [
+        sx0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        sy0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    ];
+    let size = [
+        (sx1 - sx0).clamp(0, i64::from(u32::MAX)) as u32,
+        (sy1 - sy0).clamp(0, i64::from(u32::MAX)) as u32,
+    ];
+    (origin, size)
+}
+
+/// Computes the 2x2 matrix mapping Perlin `(dr, dg)` to export-pixel displacement `(dx_ex, dy_ex)`.
+pub(crate) fn texture_export_disp_mat(
+    canvas_from_node: crate::ir::Transform2D,
+    radius: f32,
+    ss: u32,
+) -> [f32; 4] {
+    let scale = f64::from(radius) * if ss == 2 { 0.5 } else { 1.0 };
+    [
+        (f64::from(canvas_from_node.m00) * scale) as f32,
+        (f64::from(canvas_from_node.m01) * scale) as f32,
+        (f64::from(canvas_from_node.m10) * scale) as f32,
+        (f64::from(canvas_from_node.m11) * scale) as f32,
+    ]
+}
+
+fn resolve_passes_to_export(
+    passes: &[Pixmap; PASS_COUNT],
+    src_size: [u32; 2],
+    ss: u32,
+    rounding: crate::ir::FigmaRounding,
+) -> Vec<u8> {
+    let ew = src_size[0] / ss;
+    let eh = src_size[1] / ss;
+    let mut out = vec![0_u8; (ew as usize) * (eh as usize) * 4];
+    let sw = src_size[0] as usize;
+    let table = pass_store_table(rounding);
+    if ss == 2 {
+        for ey in 0..eh as usize {
+            let y0 = ey * 2;
+            let y1 = y0 + 1;
+            for ex in 0..ew as usize {
+                let x0 = ex * 2;
+                let x1 = x0 + 1;
+                let idx00 = (y0 * sw + x0) * 4;
+                let idx10 = (y0 * sw + x1) * 4;
+                let idx01 = (y1 * sw + x0) * 4;
+                let idx11 = (y1 * sw + x1) * 4;
+                let dst = (ey * (ew as usize) + ex) * 4;
+                for c in 0..4 {
+                    let per_pass = std::array::from_fn(|p| {
+                        let d = passes[p].data();
+                        let sum = usize::from(d[idx00 + c])
+                            + usize::from(d[idx10 + c])
+                            + usize::from(d[idx01 + c])
+                            + usize::from(d[idx11 + c]);
+                        table[sum]
+                    });
+                    out[dst + c] = blend_passes(per_pass);
+                }
+            }
+        }
+    } else {
+        for ey in 0..eh as usize {
+            for ex in 0..ew as usize {
+                let idx = (ey * sw + ex) * 4;
+                for c in 0..4 {
+                    let per_pass = std::array::from_fn(|p| passes[p].data()[idx + c]);
+                    out[idx + c] = blend_passes(per_pass);
+                }
+            }
+        }
+    }
+    out
+}
 
 impl CpuTinySkiaBackend<'_> {
     /// Applies one `NOISE` effect `SRC_ATOP` in place over the active isolated layer `target`.
@@ -83,6 +177,165 @@ impl CpuTinySkiaBackend<'_> {
                                 off,
                                 *px,
                                 rounding,
+                            );
+                            for c in 0..4 {
+                                sum[c] += usize::from(sample[c]);
+                            }
+                        }
+                        *px = sum.map(|s| table[s]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replays `range` into an export-resolution picture and displaces it into `layer` via `spec`.
+    pub(in crate::raster::cpu) fn draw_textured_layer(
+        &mut self,
+        dl: &DisplayList,
+        range: Range<usize>,
+        layer: &mut Pixmap,
+        view: ReplayView,
+        spec: TextureSpec,
+    ) -> DesignResult<()> {
+        let radius = spec.effective_radius();
+        let canvas_from_node = compose_transform2d(view.canvas_viewport(), spec.transform);
+        let Some(map) = NoiseCoordMap::new(canvas_from_node, spec.node_size, spec.noise_size)
+        else {
+            return self.replay_part(dl, range, layer, view, false);
+        };
+        if radius <= 0.0 {
+            return self.replay_part(dl, range, layer, view, false);
+        }
+        let width = layer.width();
+        let height = layer.height();
+        let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
+        if width == 0 || top >= bottom {
+            return Ok(());
+        }
+        let corner = view.frame.texel();
+        let ss = self.supersample.max(1);
+        let reach = spec.read_reach_px(self.eff_scale);
+        let (src_origin, src_size) = aligned_texture_source_box(
+            [corner[0], corner[1].wrapping_add_unsigned(top)],
+            [width, bottom - top],
+            reach,
+            ss,
+        );
+        let max_edge = src_size[0].max(src_size[1]);
+        if max_edge > MAX_RENDER_EDGE {
+            return Err(DesignError::LimitExceeded {
+                limit: "texture_source_edge",
+                actual: u64::from(max_edge),
+                max: u64::from(MAX_RENDER_EDGE),
+            });
+        }
+        let export_size = [src_size[0] / ss, src_size[1] / ss];
+        if export_size[0] == 0 || export_size[1] == 0 {
+            return Ok(());
+        }
+        let export_bytes = (export_size[0] as usize)
+            .saturating_mul(export_size[1] as usize)
+            .saturating_mul(4);
+        let _export_res = self.try_reserve_evicting(export_bytes)?;
+
+        let saved_passes = self.passes;
+        let saved_rows = self.visible_rows.take();
+        let src_view = view.shifted(src_origin[0] - corner[0], src_origin[1] - corner[1]);
+        let mut src_pixmaps: Vec<Pixmap> = Vec::with_capacity(PASS_COUNT);
+        let mut _src_guards = Vec::with_capacity(PASS_COUNT);
+        let render_res = (|| -> DesignResult<()> {
+            for pass in 0..PASS_COUNT {
+                let (mut pix, res) = self.alloc_pixmap_evicting(src_size[0], src_size[1])?;
+                self.passes = Passes::One(pass);
+                self.replay_part(dl, range.clone(), &mut pix, src_view, false)?;
+                src_pixmaps.push(pix);
+                _src_guards.push(res);
+            }
+            Ok(())
+        })();
+        self.passes = saved_passes;
+        self.visible_rows = saved_rows;
+        render_res?;
+
+        let src_arr: [Pixmap; PASS_COUNT] = src_pixmaps
+            .try_into()
+            .map_err(|_| DesignError::Internal("expected 4 texture source passes".to_owned()))?;
+        let src_export = resolve_passes_to_export(&src_arr, src_size, ss, self.rounding);
+        let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
+        let source = NoiseGradientSource::global();
+        let stride = width as usize;
+        let sw = src_size[0] as i32;
+        let sh = src_size[1] as i32;
+        let data = layer.data_mut();
+
+        let alpha_at = |pass_pix: &Pixmap, root: [i32; 2]| -> u8 {
+            let lx = root[0].wrapping_sub(src_origin[0]);
+            let ly = root[1].wrapping_sub(src_origin[1]);
+            if lx < 0 || ly < 0 || lx >= sw || ly >= sh {
+                return 0;
+            }
+            pass_pix.data()[((ly as usize) * (sw as usize) + (lx as usize)) * 4 + 3]
+        };
+
+        match self.passes {
+            Passes::One(pass) => {
+                let off = canvas_sample_offset(pass);
+                let shape_pix = &src_arr[pass];
+                for y in top..bottom {
+                    let row = &mut data[(y as usize) * stride * 4..((y as usize) + 1) * stride * 4];
+                    let ty = corner[1].wrapping_add(y as i32);
+                    for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let tx = corner[0].wrapping_add(x as i32);
+                        let shape_a = if spec.clip_to_shape {
+                            alpha_at(shape_pix, [tx, ty])
+                        } else {
+                            255
+                        };
+                        *px = eval_texture_sample(
+                            source,
+                            &map,
+                            disp_mat,
+                            &src_export,
+                            export_size,
+                            src_origin,
+                            ss,
+                            spec.clip_to_shape,
+                            [tx, ty],
+                            off,
+                            shape_a,
+                        );
+                    }
+                }
+            }
+            Passes::Mean => {
+                let table = pass_store_table(self.rounding);
+                let offs: [[f32; 2]; PASS_COUNT] = std::array::from_fn(canvas_sample_offset);
+                for y in top..bottom {
+                    let row = &mut data[(y as usize) * stride * 4..((y as usize) + 1) * stride * 4];
+                    let ty = corner[1].wrapping_add(y as i32);
+                    for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let tx = corner[0].wrapping_add(x as i32);
+                        let mut sum = [0_usize; 4];
+                        for (pass, off) in offs.into_iter().enumerate() {
+                            let shape_a = if spec.clip_to_shape {
+                                alpha_at(&src_arr[pass], [tx, ty])
+                            } else {
+                                255
+                            };
+                            let sample = eval_texture_sample(
+                                source,
+                                &map,
+                                disp_mat,
+                                &src_export,
+                                export_size,
+                                src_origin,
+                                ss,
+                                spec.clip_to_shape,
+                                [tx, ty],
+                                off,
+                                shape_a,
                             );
                             for c in 0..4 {
                                 sum[c] += usize::from(sample[c]);

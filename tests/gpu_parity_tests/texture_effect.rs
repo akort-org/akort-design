@@ -1,0 +1,350 @@
+//! GPU = CPU straight-byte parity, slicing, and rule identities for Figma TEXTURE (GRAIN) effects.
+
+use std::collections::BTreeMap;
+
+use akort_design::ir::{
+    BlendMode, BlurLook, ColorRgba, Effect, EffectKind, FigmaRounding, GradientStop, NodeKind,
+    Paint, PaintKind, PropertyValue, RgbaImage, Transform2D, UnknownEffectRaw,
+};
+use akort_design::limits::{RequestMemoryBudget, ReservationHandle};
+use akort_design::raster::RenderBackend;
+use akort_design::raster::display_list::{
+    DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, ResolvedPaint, TextureSpec,
+};
+use akort_design::raster::exact::noise_field::with_noise_and_texture_enabled;
+use akort_design::raster::gpu::ForcedSlices;
+use akort_design::raster::gpu::device::{GpuContext, TexturePool};
+use akort_design::raster::gpu::images::GpuImageCache;
+use akort_design::raster::gpu::pipelines::GpuPipelines;
+use akort_design::raster::gpu::replay::{
+    GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
+};
+
+use super::{
+    Scene, TestAssets, assert_parity, assert_same_bytes, filled, node, require_gpu_or_skip,
+};
+
+fn prop_point(x: f32, y: f32) -> PropertyValue {
+    let mut m = BTreeMap::new();
+    m.insert("x".to_owned(), PropertyValue::Float(f64::from(x)));
+    m.insert("y".to_owned(), PropertyValue::Float(f64::from(y)));
+    PropertyValue::Object(m)
+}
+
+fn prop_color(c: ColorRgba) -> PropertyValue {
+    let mut m = BTreeMap::new();
+    m.insert("r".to_owned(), PropertyValue::Float(f64::from(c.r)));
+    m.insert("g".to_owned(), PropertyValue::Float(f64::from(c.g)));
+    m.insert("b".to_owned(), PropertyValue::Float(f64::from(c.b)));
+    m.insert("a".to_owned(), PropertyValue::Float(f64::from(c.a)));
+    PropertyValue::Object(m)
+}
+
+fn texture_effect(size: [f32; 2], radius: f32, clip_to_shape: bool) -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert("noiseSize".to_owned(), prop_point(size[0], size[1]));
+    fields.insert("radius".to_owned(), PropertyValue::Float(f64::from(radius)));
+    fields.insert("clipToShape".to_owned(), PropertyValue::Bool(clip_to_shape));
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "GRAIN".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }
+}
+
+fn noise_mono(size: [f32; 2], density: f32, color: ColorRgba) -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "noiseType".to_owned(),
+        PropertyValue::String("MONOTONE".to_owned()),
+    );
+    fields.insert("noiseSize".to_owned(), prop_point(size[0], size[1]));
+    fields.insert(
+        "density".to_owned(),
+        PropertyValue::Float(f64::from(density)),
+    );
+    fields.insert("color".to_owned(), prop_color(color));
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "NOISE".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }
+}
+
+fn ramp_fill() -> Paint {
+    let stop = |position, r, g, b| GradientStop {
+        position,
+        color: ColorRgba::new(r, g, b, 1.0),
+        token_ref: None,
+    };
+    Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::GradientLinear {
+            stops: vec![stop(0.0, 0.0, 0.2, 0.8), stop(1.0, 1.0, 0.9, 0.1)],
+            transform: Transform2D::identity(),
+            interpolation: Default::default(),
+        },
+    }
+}
+
+fn crop_rect(rgba: &[u8], img_w: u32, x0: u32, y0: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in y0..y0 + h {
+        let start = ((y * img_w + x0) * 4) as usize;
+        out.extend_from_slice(&rgba[start..start + (w * 4) as usize]);
+    }
+    out
+}
+
+#[test]
+fn texture_clip_and_free_match_cpu_gpu_at_1x_to_4x() {
+    if !require_gpu_or_skip("texture_clip_and_free_match_cpu_gpu_at_1x_to_4x") {
+        return;
+    }
+    with_noise_and_texture_enabled(true, || {
+        for clip in [false, true] {
+            for scale in [1.0, 2.0, 3.0, 4.0] {
+                let mut rect = node("t", NodeKind::Rectangle, [12.0, 12.0, 32.0, 32.0]);
+                rect.fills = vec![ramp_fill()];
+                rect.effects.push(texture_effect([4.0, 2.0], 6.0, clip));
+                let mut scene = Scene::board(56.0, 56.0, vec![rect]);
+                scene.scale = scale;
+                let tag = if clip { "clip" } else { "free" };
+                assert_parity(&format!("texture-{tag}-{scale}x"), &scene);
+            }
+        }
+    });
+}
+
+#[test]
+fn texture_slices_equal_whole_for_clip_and_free() {
+    if !require_gpu_or_skip("texture_slices_equal_whole_for_clip_and_free") {
+        return;
+    }
+    let budget = RequestMemoryBudget::default();
+    let render_dl = |dl: &DisplayList, forced: Option<ForcedSlices>| -> RgbaImage {
+        let mut ctx = GpuContext::new_headless_blocking().unwrap();
+        ctx.forced_slices = forced;
+        let pipes = GpuPipelines::new(&ctx.device);
+        let mut pool = TexturePool::new(&ctx);
+        let mut images = GpuImageCache::new(&ctx);
+        let assets = TestAssets::default();
+        let mut diags = Vec::new();
+        let target = GpuReplayTarget {
+            viewport_ts: Transform2D {
+                m00: 2.0,
+                m11: 2.0,
+                ..Transform2D::identity()
+            },
+            eff_scale: 2.0,
+            target_size: [160, 160],
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            rounding: FigmaRounding::Export,
+            look: BlurLook::DEFAULT,
+        };
+        let (pixels, res) = render_display_list_to_rgba_blocking(
+            GpuReplayResources {
+                ctx: &ctx,
+                pipes: &pipes,
+                pool: &mut pool,
+                images: &mut images,
+                assets: &assets,
+                budget: &budget,
+            },
+            dl,
+            target,
+            &mut diags,
+        )
+        .unwrap();
+        RgbaImage {
+            width: 160,
+            height: 160,
+            pixels,
+            budget_guard: ReservationHandle::from_reservation(res),
+        }
+    };
+
+    for clip in [false, true] {
+        let mut b = DisplayListBuilder::new(
+            [0.0, 0.0, 80.0, 80.0],
+            Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            budget.clone(),
+        )
+        .unwrap();
+        let left = tiny_skia::PathBuilder::from_rect(
+            tiny_skia::Rect::from_xywh(0.0, 0.0, 24.0, 48.0).unwrap(),
+        );
+        let right = tiny_skia::PathBuilder::from_rect(
+            tiny_skia::Rect::from_xywh(24.0, 0.0, 24.0, 48.0).unwrap(),
+        );
+        let p_left = b.push_path(PathData::from_tiny_skia_path(&left)).unwrap();
+        let p_right = b.push_path(PathData::from_tiny_skia_path(&right)).unwrap();
+        let ts = Transform2D {
+            m02: 16.0,
+            m12: 16.0,
+            ..Transform2D::identity()
+        };
+        let push = b
+            .push_cmd(PaintCmd::PushIsolatedLayer {
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                layer_blur_radius: None,
+                bg_blurs: Vec::new(),
+                bounds_hint: None,
+            })
+            .unwrap();
+        b.mark_texture_layer(
+            push,
+            TextureSpec {
+                transform: ts,
+                node_size: [48.0, 48.0],
+                noise_size: [4.0, 4.0],
+                radius: 8.0,
+                clip_to_shape: clip,
+            },
+        )
+        .unwrap();
+        b.push_cmd(PaintCmd::FillPath {
+            path: p_left,
+            fill_rule: PathFillRule::NonZero,
+            transform: ts,
+            node_size: [48.0, 48.0],
+            paint: ResolvedPaint::Solid(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.push_cmd(PaintCmd::FillPath {
+            path: p_right,
+            fill_rule: PathFillRule::NonZero,
+            transform: ts,
+            node_size: [48.0, 48.0],
+            paint: ResolvedPaint::Solid(ColorRgba::new(0.2, 0.5, 0.9, 1.0)),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+        let dl = b.finish();
+
+        let whole = render_dl(&dl, None);
+        let sliced = render_dl(&dl, Some(ForcedSlices::Grid([2, 2])));
+        let tag = if clip { "clip" } else { "free" };
+        assert_same_bytes(&format!("texture-{tag}-2x-slice-vs-whole"), &sliced, &whole);
+    }
+}
+
+#[test]
+fn texture_hash_independent_rule_identities_hold() {
+    if !require_gpu_or_skip("texture_hash_independent_rule_identities_hold") {
+        return;
+    }
+    with_noise_and_texture_enabled(true, || {
+        // 1. tv-twin == tv-base (node-center anchoring invariant under translation; solid fill avoids screen-space gradient dither).
+        let mk_tv = |id, x, y| {
+            let mut n = filled(
+                id,
+                NodeKind::Rectangle,
+                [x, y, 48.0, 48.0],
+                [0.1, 0.3, 0.7, 1.0],
+            );
+            n.effects.push(texture_effect([8.0, 8.0], 8.0, false));
+            n
+        };
+        let scene = Scene::board(
+            200.0,
+            96.0,
+            vec![mk_tv("base", 16.0, 16.0), mk_tv("twin", 120.0, 28.0)],
+        );
+        let (gpu, _) = assert_parity("texture-twin", &scene);
+        let c_base = crop_rect(&gpu.image.pixels, gpu.image.width, 6, 6, 68, 68);
+        let c_twin = crop_rect(&gpu.image.pixels, gpu.image.width, 110, 18, 68, 68);
+        assert_eq!(c_base, c_twin, "tv-twin must equal tv-base byte-for-byte");
+
+        // 2. tx3-radius0 == tx3-control (radius 0 = identity).
+        let mut ctrl = node("ctrl", NodeKind::Rectangle, [12.0, 12.0, 48.0, 48.0]);
+        ctrl.fills = vec![ramp_fill()];
+        let mut r0 = ctrl.clone();
+        r0.effects.push(texture_effect([4.0, 4.0], 0.0, false));
+        let g_ctrl = Scene::board(72.0, 72.0, vec![ctrl]).render(RenderBackend::Gpu);
+        let g_r0 = Scene::board(72.0, 72.0, vec![r0]).render(RenderBackend::Gpu);
+        assert_same_bytes("tx3-radius0-eq-control", &g_r0.image, &g_ctrl.image);
+
+        // 3. clipToShape = true: zero pixels outside shape, interior core matches free, solid interior holds.
+        let mut solid_clip = filled(
+            "sc",
+            NodeKind::Rectangle,
+            [16.0, 16.0, 48.0, 48.0],
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        solid_clip
+            .effects
+            .push(texture_effect([4.0, 4.0], 8.0, true));
+        let (g_sc, _) = assert_parity("te-clip-solid", &Scene::board(80.0, 80.0, vec![solid_clip]));
+        for y in 0..80_u32 {
+            for x in 0..80_u32 {
+                let off = ((y * 80 + x) * 4) as usize;
+                let px = &g_sc.image.pixels[off..off + 4];
+                if !(16..64).contains(&x) || !(16..64).contains(&y) {
+                    assert_eq!(px, [255, 255, 255, 255], "clip leaked outside at ({x},{y})");
+                } else if (17..63).contains(&x) && (17..63).contains(&y) {
+                    assert_eq!(px, [0, 0, 0, 255], "clip interior broke at ({x},{y})");
+                }
+            }
+        }
+
+        // 4. Ramp clipToShape = true core == free core (> 10u from border).
+        let mut r_free = node("rf", NodeKind::Rectangle, [16.0, 16.0, 64.0, 64.0]);
+        r_free.fills = vec![ramp_fill()];
+        r_free.effects.push(texture_effect([4.0, 4.0], 6.0, false));
+        let mut r_clip = node("rc", NodeKind::Rectangle, [16.0, 16.0, 64.0, 64.0]);
+        r_clip.fills = vec![ramp_fill()];
+        r_clip.effects.push(texture_effect([4.0, 4.0], 6.0, true));
+        let (g_free, _) = assert_parity("tx-ramp-free", &Scene::board(96.0, 96.0, vec![r_free]));
+        let (g_clip, _) = assert_parity("tx-ramp-clip", &Scene::board(96.0, 96.0, vec![r_clip]));
+        let core_free = crop_rect(&g_free.image.pixels, 96, 26, 26, 44, 44);
+        let core_clip = crop_rect(&g_clip.image.pixels, 96, 26, 26, 44, 44);
+        assert_eq!(
+            core_clip, core_free,
+            "clip core must equal free core byte-for-byte"
+        );
+
+        // 5. Combined NOISE + TEXTURE + DropShadow + Ellipse.
+        let mut ell = filled(
+            "ell",
+            NodeKind::Ellipse,
+            [16.0, 16.0, 48.0, 48.0],
+            [0.3, 0.6, 0.9, 1.0],
+        );
+        ell.effects.push(Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::DropShadow {
+                color: ColorRgba::new(0.0, 0.0, 0.0, 0.4),
+                offset_x: 3.0,
+                offset_y: 3.0,
+                radius: 4.0,
+                spread: 0.0,
+                show_shadow_behind_node: true,
+            },
+        });
+        ell.effects.push(noise_mono(
+            [4.0, 4.0],
+            0.4,
+            ColorRgba::new(1.0, 0.2, 0.1, 1.0),
+        ));
+        ell.effects.push(texture_effect([4.0, 4.0], 6.0, false));
+        assert_parity(
+            "texture-noise-shadow-ellipse",
+            &Scene::board(80.0, 80.0, vec![ell]),
+        );
+    });
+}

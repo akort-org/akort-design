@@ -186,11 +186,21 @@ impl Needs {
             }
             let side = if layer.is_progressive && !area.is_empty() {
                 longest_side(area).saturating_mul(2).saturating_add(128)
+            } else if layer.texture_read_reach > 0 && !area.is_empty() {
+                longest_side(area)
+                    .saturating_add(layer.texture_read_reach.saturating_mul(2))
+                    .saturating_add(4)
             } else {
                 longest_side(area)
             };
             self.longest = self.longest.max(side);
-            below.held.add(closed.held.with(texels(area), per_texel));
+            let mut held_bytes = closed.held.with(texels(area), per_texel);
+            if layer.texture_read_reach > 0 && !area.is_empty() {
+                let src_area = grown(area, layer.texture_read_reach + 2);
+                let src_bytes = texels(src_area).saturating_mul(frame_bytes() + pixel_bytes());
+                held_bytes = held_bytes.saturating_add(src_bytes);
+            }
+            below.held.add(held_bytes);
         }
         let need = if area.is_empty() {
             Need::Skip

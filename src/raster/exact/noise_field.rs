@@ -521,23 +521,30 @@ pub fn eval_noise_sample(
     blend_atop(params.blend_mode, noise, dst, rounding)
 }
 
-/// Exact bilinear lookup into premultiplied RGBA8 `src` (`width x height`), zero outside bounds.
+/// Exact bilinear lookup into premultiplied RGBA8 `src` (`width x height`) at `base + rel` (center-shifted by -0.5).
 #[inline]
-pub fn bilinear_rgba_exact(src: &[u8], width: u32, height: u32, px: f32, py: f32) -> [f32; 4] {
-    if width == 0 || height == 0 || !px.is_finite() || !py.is_finite() {
+pub fn bilinear_rgba_rel(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    base: [i32; 2],
+    rel: [f32; 2],
+) -> [f32; 4] {
+    if width == 0 || height == 0 || !rel[0].is_finite() || !rel[1].is_finite() {
         return [0.0; 4];
     }
-    let fx = unfused1(px - 0.5);
-    let fy = unfused1(py - 0.5);
-    if fx <= -1.0 || fx >= width as f32 || fy <= -1.0 || fy >= height as f32 {
+    let fl_x = rel[0].floor();
+    let fl_y = rel[1].floor();
+    if !(-1.0e8..=1.0e8).contains(&fl_x) || !(-1.0e8..=1.0e8).contains(&fl_y) {
         return [0.0; 4];
     }
-    let fl_x = fx.floor();
-    let fl_y = fy.floor();
-    let x0 = fl_x as i32;
-    let y0 = fl_y as i32;
-    let wx = unfused1(fx - fl_x);
-    let wy = unfused1(fy - fl_y);
+    let x0 = base[0].wrapping_add(fl_x as i32);
+    let y0 = base[1].wrapping_add(fl_y as i32);
+    if x0 < -1 || x0 >= width as i32 || y0 < -1 || y0 >= height as i32 {
+        return [0.0; 4];
+    }
+    let wx = unfused1(rel[0] - fl_x);
+    let wy = unfused1(rel[1] - fl_y);
 
     let fetch = |x: i32, y: i32| -> [f32; 4] {
         if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
@@ -561,6 +568,18 @@ pub fn bilinear_rgba_exact(src: &[u8], width: u32, height: u32, px: f32, py: f32
         let bot = unfused1(c01[c] + unfused1(unfused1(c11[c] - c01[c]) * wx));
         unfused1(top + unfused1(unfused1(bot - top) * wy))
     })
+}
+
+/// Exact bilinear lookup into premultiplied RGBA8 `src` (`width x height`), zero outside bounds.
+#[inline]
+pub fn bilinear_rgba_exact(src: &[u8], width: u32, height: u32, px: f32, py: f32) -> [f32; 4] {
+    bilinear_rgba_rel(
+        src,
+        width,
+        height,
+        [0, 0],
+        [unfused1(px - 0.5), unfused1(py - 0.5)],
+    )
 }
 
 /// Evaluates one `TEXTURE` (`GRAIN`) displacement sample into premultiplied RGBA8 bytes.
@@ -587,20 +606,29 @@ pub fn eval_texture_sample(
     let dg = perlin_3oct(source, u, v, CH_G);
     let dx_ex = unfused1(unfused1(export_disp_mat[0] * dr) + unfused1(export_disp_mat[1] * dg));
     let dy_ex = unfused1(unfused1(export_disp_mat[2] * dr) + unfused1(export_disp_mat[3] * dg));
-    let inv_ss = if supersample == 2 { 0.5_f32 } else { 1.0_f32 };
-    let orig_x = unfused1(
-        unfused1((root_texel[0].wrapping_sub(src_origin_canvas[0])) as f32 + sample_offset[0])
-            * inv_ss,
-    );
-    let orig_y = unfused1(
-        unfused1((root_texel[1].wrapping_sub(src_origin_canvas[1])) as f32 + sample_offset[1])
-            * inv_ss,
-    );
-    let disp_x = unfused1(orig_x + dx_ex);
-    let disp_y = unfused1(orig_y + dy_ex);
-    let disp = bilinear_rgba_exact(src_export, src_size[0], src_size[1], disp_x, disp_y);
+    let src_x = root_texel[0].wrapping_sub(src_origin_canvas[0]);
+    let src_y = root_texel[1].wrapping_sub(src_origin_canvas[1]);
+    let (base, sub) = if supersample == 2 {
+        (
+            [src_x >> 1, src_y >> 1],
+            [
+                unfused1(unfused1(unfused1((src_x & 1) as f32 + sample_offset[0]) * 0.5) - 0.5),
+                unfused1(unfused1(unfused1((src_y & 1) as f32 + sample_offset[1]) * 0.5) - 0.5),
+            ],
+        )
+    } else {
+        (
+            [src_x, src_y],
+            [
+                unfused1(sample_offset[0] - 0.5),
+                unfused1(sample_offset[1] - 0.5),
+            ],
+        )
+    };
+    let disp_rel = [unfused1(sub[0] + dx_ex), unfused1(sub[1] + dy_ex)];
+    let disp = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, disp_rel);
     let out = if clip_to_shape {
-        let orig = bilinear_rgba_exact(src_export, src_size[0], src_size[1], orig_x, orig_y);
+        let orig = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, sub);
         let rest = unfused1(1.0 - disp[3]);
         std::array::from_fn(|c| unfused1(disp[c] + unfused1(rest * orig[c])))
     } else {

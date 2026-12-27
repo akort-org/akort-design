@@ -306,18 +306,35 @@ impl ListReplay<'_, '_, '_> {
                     path_data(dl, spec.path)?;
                 }
                 let prog = dl.progressive_layer_blur(idx);
+                let tex = dl.texture_layer(idx);
                 let layer = IsolatedLayer {
                     push: idx,
                     opacity: *opacity,
                     blend_mode: *blend_mode,
                     blur_radius: layer_blur_radius.unwrap_or(0.0),
                     progressive_blur: prog,
+                    texture_spec: tex,
                     bg_blurs,
                     bounds_hint: bounds_hint.or_else(|| self.frames.bounds.get(idx)),
                     needed,
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
+                }
+                if let Some(spec) = tex {
+                    let pop = index_after_layer(dl, idx)? - 1;
+                    let drawn = &mut *self.drawn;
+                    let content = |session: &mut GpuReplaySession<'_>| {
+                        let window = ListWindow {
+                            commands: idx + 1..pop,
+                            core: current_core(session)?,
+                            frames: None,
+                            is_blurred: false,
+                        };
+                        replay_list(session, dl, window, drawn)
+                    };
+                    replay_effects::draw_textured_layer(session, spec, content)?;
+                    return Ok(pop);
                 }
                 if let Some(spec) = prog
                     .filter(|s| progressive_blur_px(session.look.kernel, *s, session.eff_scale) > 0)
@@ -564,6 +581,7 @@ fn replay_slice(
     session.pool_limit = pool_limit;
     session.look = target.look;
     session.sampling = ImageSampling::of_export(dl.is_bicubic, target.rounding, factor as u8);
+    session.supersample = factor;
     session.page_origin = dl.page_origin;
     if plan.slices.len() > 1 && output.is_none() {
         *output = Some(session.acquire_1x(PoolTextureFormat::Rgba8Unorm, target.target_size)?);

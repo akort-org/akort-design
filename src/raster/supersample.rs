@@ -242,6 +242,7 @@ impl Scene<'_, '_> {
         };
         let (whole_ts, eff_scale) = self.at_factor(factor);
         let texels = u32::from(factor);
+        self.backend.supersample = texels;
         let px_h = self.canvas.height();
         let mut y0 = 0;
         while y0 < px_h {

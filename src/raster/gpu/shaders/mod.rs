@@ -45,11 +45,17 @@ pub const TENT_WGSL: &str = concat!(
 pub const NOISE_FIELD_WGSL: &str = concat!(
     include_str!("exact.wgsl"),
     include_str!("blend_modes.wgsl"),
+    include_str!("noise_core.wgsl"),
     include_str!("noise_field.wgsl")
+);
+pub const TEXTURE_FIELD_WGSL: &str = concat!(
+    include_str!("exact.wgsl"),
+    include_str!("noise_core.wgsl"),
+    include_str!("texture_field.wgsl")
 );
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-const MODULES: [(&str, &str); 16] = [
+const MODULES: [(&str, &str); 17] = [
     ("stencil.wgsl", STENCIL_WGSL),
     ("paint.wgsl", PAINT_WGSL),
     ("blend.wgsl", BLEND_WGSL),
@@ -66,6 +72,7 @@ const MODULES: [(&str, &str); 16] = [
     ("picture.wgsl", PICTURE_WGSL),
     ("progressive_blur.wgsl", PROGRESSIVE_BLUR_WGSL),
     ("noise_field.wgsl", NOISE_FIELD_WGSL),
+    ("texture_field.wgsl", TEXTURE_FIELD_WGSL),
 ];
 
 #[cfg(test)]

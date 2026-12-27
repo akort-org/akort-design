@@ -5,6 +5,7 @@ mod direct_images;
 #[cfg(test)]
 mod effect_source_tests;
 mod fading_fills;
+mod inline_image;
 mod noise;
 #[cfg(test)]
 mod origin_tests;
@@ -24,6 +25,7 @@ mod rounded_rects;
 pub(in crate::raster) use backdrop::{Backdrop, Cut, Reach};
 pub(crate) use constant_paint::straight_color;
 pub(in crate::raster) use fading_fills::FadingFill;
+pub use inline_image::InlineImage;
 pub use noise::{NoiseSpec, TextureSpec};
 pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb, inset_fill_path_for_opaque_inside_stroke,
@@ -229,45 +231,6 @@ pub struct GlassSpec {
     pub params: GlassParams,
 }
 
-/// Premultiplied sRGB RGBA8 pixels, row-major without padding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineImage {
-    width: u32,
-    height: u32,
-    rgba: Arc<[u8]>,
-}
-
-impl InlineImage {
-    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> DesignResult<Self> {
-        let expected = (u64::from(width) * u64::from(height))
-            .checked_mul(4)
-            .and_then(|bytes| usize::try_from(bytes).ok());
-        if width == 0 || height == 0 || expected != Some(rgba.len()) {
-            return Err(DesignError::Validation(format!(
-                "inline image of {width}x{height} px cannot hold {} RGBA bytes",
-                rgba.len()
-            )));
-        }
-        Ok(Self {
-            width,
-            height,
-            rgba: rgba.into(),
-        })
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn rgba(&self) -> &[u8] {
-        &self.rgba
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaintCmd {
     BeginSubtree {
@@ -408,6 +371,8 @@ pub struct DisplayList {
     progressive_layer_blurs: Vec<(u32, ProgressiveBlurSpec)>,
     /// Progressive background blurs keyed by `(command_index, bg_blur_slot)`.
     progressive_bg_blurs: Vec<((u32, u32), ProgressiveBlurSpec)>,
+    /// `TEXTURE` (`GRAIN`) layers keyed by `PushIsolatedLayer` command index.
+    texture_layers: Vec<(u32, TextureSpec)>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
     pub budget_guard: ReservationHandle,
 }
@@ -456,6 +421,15 @@ impl DisplayList {
         Some(self.progressive_bg_blurs[at].1)
     }
 
+    pub fn texture_layer(&self, cmd: usize) -> Option<TextureSpec> {
+        let key = u32::try_from(cmd).ok()?;
+        let at = self
+            .texture_layers
+            .binary_search_by_key(&key, |(idx, _)| *idx)
+            .ok()?;
+        Some(self.texture_layers[at].1)
+    }
+
     pub fn has_progressive_bg_blurs(&self) -> bool {
         !self.progressive_bg_blurs.is_empty()
     }
@@ -493,6 +467,7 @@ pub struct DisplayListBuilder {
     fading_fills: Vec<(PathId, FadingFill)>,
     progressive_layer_blurs: Vec<(u32, ProgressiveBlurSpec)>,
     progressive_bg_blurs: Vec<((u32, u32), ProgressiveBlurSpec)>,
+    texture_layers: Vec<(u32, TextureSpec)>,
     diagnostics: Vec<CapabilityDiagnostic>,
     known_diagnostics: DiagnosticIndex,
     open_clips: usize,
@@ -524,6 +499,7 @@ impl DisplayListBuilder {
             fading_fills: Vec::new(),
             progressive_layer_blurs: Vec::new(),
             progressive_bg_blurs: Vec::new(),
+            texture_layers: Vec::new(),
             diagnostics: Vec::new(),
             known_diagnostics: DiagnosticIndex::default(),
             open_clips: 0,
@@ -767,6 +743,21 @@ impl DisplayListBuilder {
         )
     }
 
+    /// Marks the `PushIsolatedLayer` at `cmd` as using a `TEXTURE` (`GRAIN`) displacement.
+    pub fn mark_texture_layer(&mut self, cmd: usize, spec: TextureSpec) -> DesignResult<()> {
+        let key = u32::try_from(cmd).map_err(|_| DesignError::LimitExceeded {
+            limit: "DISPLAY_LIST_MAX_COMMANDS",
+            actual: cmd as u64,
+            max: u64::from(u32::MAX),
+        })?;
+        push_charged(
+            &mut self.texture_layers,
+            (key, spec),
+            &self.budget,
+            &mut self.reservation,
+        )
+    }
+
     /// Mirrors `SurfaceStack::has_active_clip`: is a clip open on the current surface?
     pub(crate) fn has_active_clip(&self) -> bool {
         self.open_clips > 0
@@ -856,6 +847,7 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.fading_fills),
             shrink_arena(&mut self.progressive_layer_blurs),
             shrink_arena(&mut self.progressive_bg_blurs),
+            shrink_arena(&mut self.texture_layers),
             shrink_arena(&mut self.diagnostics),
         ];
         // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
@@ -881,6 +873,7 @@ impl DisplayListBuilder {
             fading_fills: self.fading_fills,
             progressive_layer_blurs: self.progressive_layer_blurs,
             progressive_bg_blurs: self.progressive_bg_blurs,
+            texture_layers: self.texture_layers,
             diagnostics: self.diagnostics,
             budget_guard: ReservationHandle::from_reservation(self.reservation),
         }

@@ -137,6 +137,9 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
                 if dl.progressive_layer_blur(at).is_some() {
                     effects = effects.max(progressive_cells_bytes());
                 }
+                if dl.texture_layer(at).is_some() {
+                    effects = effects.max(frame_bytes() + pixel_bytes());
+                }
             }
             PaintCmd::PopIsolatedLayer => {
                 isolated_blurred.pop();
@@ -226,6 +229,8 @@ pub(super) struct Layer {
     pub(super) below: Below,
     /// True when the layer uses a progressive 1024-cell-per-tile blur (2x per side, 4x cell count).
     pub(super) is_progressive: bool,
+    /// Canvas-texel read reach for a `TEXTURE` (`GRAIN`) layer (`0` for non-texture layers).
+    pub(super) texture_read_reach: u32,
 }
 
 /// An effect that computes more texels than it shows.
@@ -399,6 +404,7 @@ impl Frames {
         };
         let mut below = Below::Nothing;
         let mut is_progressive_layer = false;
+        let mut texture_read_reach = 0_u32;
         let mut opened = match cmd {
             PaintCmd::PushClip {
                 path,
@@ -422,12 +428,18 @@ impl Frames {
                 // It is drawn from pictures of its own, so its frame holds only what shows.
                 let prog_layer = dl.progressive_layer_blur(command);
                 is_progressive_layer = prog_layer.is_some();
-                let reach = isolated_layer_blur_px(
+                let tex_layer = dl.texture_layer(command);
+                texture_read_reach =
+                    tex_layer.map_or(0, |spec| spec.read_reach_px(canvas.eff_scale));
+                let blur_reach = isolated_layer_blur_px(
                     canvas.kernel,
                     *layer_blur_radius,
                     prog_layer,
                     canvas.eff_scale,
                 );
+                let tex_out_reach =
+                    tex_layer.map_or(0, |spec| spec.output_reach_px(canvas.eff_scale));
+                let reach = blur_reach.max(tex_out_reach);
                 let region = if bg_blurs.is_empty() {
                     let hint = bounds_hint.or_else(|| self.bounds.get(command));
                     let pad = 2 + reach;
@@ -550,6 +562,7 @@ impl Frames {
             visible,
             below,
             is_progressive: is_progressive_layer,
+            texture_read_reach,
         });
         open.push(opened);
         Some(())

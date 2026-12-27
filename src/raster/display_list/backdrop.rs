@@ -276,11 +276,15 @@ impl<'l, 'b> Copier<'l, 'b> {
                 PaintCmd::PushIsolatedLayer {
                     layer_blur_radius, ..
                 } => {
-                    let blurs = layer_blur_radius.is_some_and(|radius| radius > 0.0);
+                    let blurs = layer_blur_radius.is_some_and(|radius| radius > 0.0)
+                        || list.texture_layer(at).is_some();
                     pushed.push((start, is_blurred || blurs));
                     self.push(cmd)?;
                     if let Some(prog) = list.progressive_layer_blur(at) {
                         self.builder.mark_progressive_layer_blur(start, prog)?;
+                    }
+                    if let Some(tex) = list.texture_layer(at) {
+                        self.builder.mark_texture_layer(start, tex)?;
                     }
                 }
                 PaintCmd::PushPassThroughLayer { .. } => {

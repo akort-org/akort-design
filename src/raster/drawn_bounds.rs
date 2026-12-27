@@ -94,6 +94,10 @@ pub(super) fn drawn_bounds(
                     layer_blur =
                         layer_blur.max(widest_blur(pb.max_radius()) * std::f64::consts::SQRT_2);
                 }
+                let tex_reach = crate::ir::active_texture_output_reach(&effect.kind);
+                if tex_reach > 0.0 {
+                    layer_blur = layer_blur.max(tex_reach);
+                }
             }
             EffectKind::InnerShadow { .. } | EffectKind::BackgroundBlur { .. } => {}
         }

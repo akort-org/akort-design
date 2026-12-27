@@ -33,6 +33,8 @@ mod scales;
 #[path = "../support/skip.rs"]
 mod skip;
 #[cfg(feature = "gpu")]
+mod texture_effect;
+#[cfg(feature = "gpu")]
 mod tight_work;
 #[cfg(feature = "gpu")]
 mod variable_width;

@@ -1,40 +1,53 @@
-//! GPU passes for Figma `NOISE` (and later `TEXTURE`) effects using `noise_field.wgsl`.
+//! GPU passes for Figma `NOISE` and `TEXTURE` (`GRAIN`) effects using `noise_field.wgsl` and `texture_field.wgsl`.
 
 use wgpu::BindingResource::TextureView as View;
 
+use super::super::final_resolve::resolve_msaa_to_1x;
 use super::super::pack::blend_id;
 use super::super::pipelines::{
     COLOR_FORMAT, Program, Target, bind_group_layout, depth_stencil, storage_type, texture_type,
     uniform_type,
 };
 use super::super::replay_state::{FrameArea, GpuReplaySession};
-use super::super::shaders::NOISE_FIELD_WGSL;
+use super::super::shaders::{NOISE_FIELD_WGSL, TEXTURE_FIELD_WGSL};
 use super::passes::{bind_group, covers_cost, upload_uniform, view_of};
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::ColorRgba;
 use crate::layout::compose_transform2d;
-use crate::raster::display_list::NoiseSpec;
+use crate::raster::cpu::{aligned_texture_source_box, texture_export_disp_mat};
+use crate::raster::display_list::{NoiseSpec, TextureSpec};
 use crate::raster::exact::glass::unfused1;
 use crate::raster::exact::noise_field::{GRADIENT_HEADER_BYTES, NoiseCoordMap};
 
 const NOISE_UNIFORM_BYTES: usize = 96;
+const TEXTURE_UNIFORM_BYTES: usize = 96;
 
 #[derive(Debug)]
 pub struct NoisePipelines {
     noise_layout: wgpu::BindGroupLayout,
     noise_4x: wgpu::RenderPipeline,
+    texture_layout: wgpu::BindGroupLayout,
+    texture_4x: wgpu::RenderPipeline,
 }
 
 impl NoisePipelines {
     pub(in crate::raster::gpu) fn new(device: &wgpu::Device) -> Self {
         let float = wgpu::TextureSampleType::Float { filterable: false };
+        let unclipped = || {
+            depth_stencil(
+                wgpu::CompareFunction::Always,
+                false,
+                wgpu::StencilState::default(),
+            )
+        };
+
         let noise_types = [
             uniform_type(NOISE_UNIFORM_BYTES, false),
             storage_type(GRADIENT_HEADER_BYTES + 8),
             texture_type(float, true),
         ];
         let noise_layout = bind_group_layout(device, "noise_field", &noise_types);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let noise_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("noise_field.wgsl"),
             source: wgpu::ShaderSource::Wgsl(NOISE_FIELD_WGSL.into()),
         });
@@ -43,21 +56,41 @@ impl NoisePipelines {
             bind_group_layouts: &[Some(&noise_layout)],
             immediate_size: 0,
         });
-        let prog = Program::fullscreen(&module, &noise_pl, "vs_fullscreen");
-        let unclipped = depth_stencil(
-            wgpu::CompareFunction::Always,
-            false,
-            wgpu::StencilState::default(),
-        );
-        let noise_4x = prog.pipeline(
+        let noise_4x = Program::fullscreen(&noise_mod, &noise_pl, "vs_fullscreen").pipeline(
             device,
             "noise_4x",
             "fs_noise",
-            Target::msaa(COLOR_FORMAT).depth_stencil(unclipped),
+            Target::msaa(COLOR_FORMAT).depth_stencil(unclipped()),
         );
+
+        let texture_types = [
+            uniform_type(TEXTURE_UNIFORM_BYTES, false),
+            storage_type(GRADIENT_HEADER_BYTES + 8),
+            texture_type(float, true),
+            texture_type(float, false),
+        ];
+        let texture_layout = bind_group_layout(device, "texture_field", &texture_types);
+        let texture_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("texture_field.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(TEXTURE_FIELD_WGSL.into()),
+        });
+        let texture_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("texture_field"),
+            bind_group_layouts: &[Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let texture_4x = Program::fullscreen(&texture_mod, &texture_pl, "vs_fullscreen").pipeline(
+            device,
+            "texture_4x",
+            "fs_texture",
+            Target::msaa(COLOR_FORMAT).depth_stencil(unclipped()),
+        );
+
         Self {
             noise_layout,
             noise_4x,
+            texture_layout,
+            texture_4x,
         }
     }
 }
@@ -134,6 +167,113 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         ],
     );
     let pipeline = &session.pipes.noise.noise_4x;
+    let pass = session.frame_pass(area)?;
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
+    Ok(())
+}
+
+/// Replays a `TEXTURE` (`GRAIN`) layer into an export-resolution picture and displaces it into the current frame.
+pub fn draw_textured_layer(
+    session: &mut GpuReplaySession<'_>,
+    spec: TextureSpec,
+    mut content: impl FnMut(&mut GpuReplaySession<'_>) -> DesignResult<()>,
+) -> DesignResult<()> {
+    let radius = spec.effective_radius();
+    let canvas_from_node = compose_transform2d(session.viewport_ts, spec.transform);
+    let Some(map) = NoiseCoordMap::new(canvas_from_node, spec.node_size, spec.noise_size) else {
+        return content(session);
+    };
+    if radius <= 0.0 {
+        return content(session);
+    }
+    let (dest_origin, dest_size, needed) = {
+        let frame = session.current_frame()?;
+        (frame.origin, frame.size, frame.needed)
+    };
+    let area = FrameArea::full(dest_size);
+    let area = if needed.is_empty() { area } else { needed };
+    if area.is_empty() {
+        return Ok(());
+    }
+    let ss = session.supersample.max(1);
+    let reach = spec.read_reach_px(session.eff_scale);
+    let area_origin = [
+        dest_origin[0].wrapping_add_unsigned(area.min[0]),
+        dest_origin[1].wrapping_add_unsigned(area.min[1]),
+    ];
+    let (src_origin, src_size) = aligned_texture_source_box(area_origin, area.size(), reach, ss);
+    let max_side = src_size[0].max(src_size[1]);
+    let limit = session.ctx.limits.max_texture_dimension_2d;
+    if max_side > limit {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_GPU_TEXTURE_DIMENSION",
+            actual: u64::from(max_side),
+            max: u64::from(limit),
+        });
+    }
+    let export_size = [src_size[0] / ss, src_size[1] / ss];
+    if export_size[0] == 0 || export_size[1] == 0 {
+        return Ok(());
+    }
+
+    let pushed = session.push_target_frame(src_size, src_origin, wgpu::Color::TRANSPARENT);
+    let replay_res = pushed.and_then(|()| content(session));
+    let src_frame = match replay_res {
+        Ok(()) => session.pop_target_frame()?,
+        Err(err) => {
+            let _ = session.pop_target_frame();
+            return Err(err);
+        }
+    };
+    let (_src_msaa_tex, src_msaa_view) = src_frame.into_color();
+    let src_export = resolve_msaa_to_1x(
+        session,
+        &src_msaa_view,
+        src_size,
+        export_size,
+        session.rounding,
+    )?;
+    let src_export_view = view_of(&src_export);
+
+    let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
+    let uniform = upload_uniform(session, TEXTURE_UNIFORM_BYTES, |out| {
+        out.write_i32(dest_origin[0])?;
+        out.write_i32(dest_origin[1])?;
+        out.write_i32(src_origin[0])?;
+        out.write_i32(src_origin[1])?;
+        out.write_i32(export_size[0] as i32)?;
+        out.write_i32(export_size[1] as i32)?;
+        out.write_i32(map.center_i[0])?;
+        out.write_i32(map.center_i[1])?;
+        out.write_f32(map.center_f[0])?;
+        out.write_f32(map.center_f[1])?;
+        for v in map.inv_linear {
+            out.write_f32(v)?;
+        }
+        for v in disp_mat {
+            out.write_f32(v)?;
+        }
+        out.write_u32(ss)?;
+        out.write_u32(u32::from(spec.clip_to_shape))?;
+        out.write_i32(src_size[0] as i32)?;
+        out.write_i32(src_size[1] as i32)?;
+        out.write_u32(0)?;
+        out.write_u32(0)
+    })?;
+    session.charge(covers_cost(1, 5, area.size()))?;
+    let group = bind_group(
+        session,
+        &session.pipes.noise.texture_layout,
+        &[
+            uniform.binding(),
+            session.ctx.noise_field.binding(),
+            View(&src_msaa_view),
+            View(&src_export_view),
+        ],
+    );
+    let pipeline = &session.pipes.noise.texture_4x;
     let pass = session.frame_pass(area)?;
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &group, &[]);

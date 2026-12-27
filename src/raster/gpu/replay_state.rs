@@ -348,6 +348,8 @@ pub struct GpuReplaySession<'a> {
     pub(super) rounding: FigmaRounding,
     pub(super) look: BlurLook,
     pub(super) sampling: ImageSampling,
+    /// Supersampling factor of the active canvas (`2` for 2x2 supersampling, `1` for 1x).
+    pub(super) supersample: u32,
     /// Where the origin of the scene lies on the page; `None` in a picture of its own.
     pub(super) page_origin: Option<[f32; 2]>,
     /// Any allocating method may submit and replace it, so never cache it across calls.
@@ -388,6 +390,7 @@ impl<'a> GpuReplaySession<'a> {
             rounding: inputs.rounding,
             look: BlurLook::DEFAULT,
             sampling: ImageSampling::Nearest,
+            supersample: 1,
             page_origin: None,
             target_stack: Vec::new(),
             retained_buffers: Vec::new(),

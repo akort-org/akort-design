@@ -151,7 +151,6 @@ impl TextureEffect {
         }
     }
 
-    #[allow(dead_code)] // Wired for TEXTURE recording in the next commit.
     pub(crate) fn from_raw(
         schema: &KiwiSchema,
         raw: &UnknownEffectRaw,

@@ -478,7 +478,6 @@ impl<'a> RecordContext<'a> {
         crate::ir::NoiseEffect::from_raw(schema, raw)
     }
 
-    #[allow(dead_code)] // Wired for TEXTURE recording in the next commit.
     pub(crate) fn decode_texture(
         &mut self,
         raw: &crate::ir::UnknownEffectRaw,

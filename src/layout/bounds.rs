@@ -416,6 +416,10 @@ pub(crate) fn compute_ink_render_bounds(
                 {
                     max_layer_blur = max_layer_blur.max(sanitize_non_neg(pb.max_radius()));
                 }
+                let tex_reach = crate::ir::active_texture_output_reach(&effect.kind) as f32;
+                if tex_reach > 0.0 {
+                    max_layer_blur = max_layer_blur.max(tex_reach);
+                }
             }
             EffectKind::InnerShadow { .. } | EffectKind::BackgroundBlur { .. } => {}
         }

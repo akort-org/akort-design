@@ -27,7 +27,7 @@ pub(super) use lattice::LatticePipelines;
 pub(super) use layers::LayerPipelines;
 use layers::{LayerBlend, LayerPixels, draw_layer, extract_mask, seed_frame};
 pub(super) use noise::NoisePipelines;
-pub use noise::apply_noise;
+pub use noise::{apply_noise, draw_textured_layer};
 pub(super) use passes::{Region, pass_radii};
 use passes::{layer_region, needed_region};
 pub(super) use picture::PicturePipelines;
@@ -46,6 +46,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{
     BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId, ProgressiveBlurSpec,
+    TextureSpec,
 };
 use crate::raster::effects::{CanvasPage, FADED_LAYER_PAD, isolated_layer_blur_px};
 use crate::raster::exact::tent::TentKind;
@@ -178,6 +179,8 @@ pub struct IsolatedLayer<'c> {
     pub blur_radius: f32,
     /// Progressive layer blur on this layer, if any.
     pub progressive_blur: Option<ProgressiveBlurSpec>,
+    /// `TEXTURE` (`GRAIN`) displacement on this layer, if any.
+    pub texture_spec: Option<TextureSpec>,
     pub bg_blurs: &'c [BgBlurSpec],
     pub bounds_hint: Option<[f32; 4]>,
     /// Texels of the canvas that the layer has to hold; `None` keeps all that lie in the frame below.
@@ -305,12 +308,16 @@ pub fn push_isolated_layer(
     layer: IsolatedLayer<'_>,
 ) -> DesignResult<bool> {
     let (region, whole) = if layer.bg_blurs.is_empty() {
-        let reach = isolated_layer_blur_px(
+        let blur_reach = isolated_layer_blur_px(
             session.look.kernel,
             (layer.blur_radius > 0.0).then_some(layer.blur_radius),
             layer.progressive_blur,
             session.eff_scale,
         );
+        let tex_reach = layer
+            .texture_spec
+            .map_or(0, |spec| spec.output_reach_px(session.eff_scale));
+        let reach = blur_reach.max(tex_reach);
         let Some(whole) = layer_region(session, layer.bounds_hint, 2 + reach)? else {
             return Ok(false);
         };

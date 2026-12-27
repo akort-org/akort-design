@@ -131,6 +131,7 @@ impl Drawn {
         let is_blur = |effect: &&Effect| {
             matches!(effect.kind, EffectKind::LayerBlur { .. })
                 || crate::ir::ProgressiveBlur::of(&effect.kind).is_some_and(|pb| !pb.is_background)
+                || crate::ir::active_texture_output_reach(&effect.kind) > 0.0
         };
         bare.effects = node.effects.iter().filter(is_blur).cloned().collect();
         let blur = ink[0] - bounds(&bare, &[])[0];

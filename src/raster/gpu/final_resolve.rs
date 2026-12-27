@@ -85,21 +85,33 @@ pub(super) fn resolve_root(
     size: [u32; 2],
     rounding: FigmaRounding,
 ) -> DesignResult<PooledTexture> {
+    let src_size = root.size;
+    // Returns the root's other textures to the pool first, so that the output can reclaim them.
+    let (_color, color_view) = root.into_color();
+    resolve_msaa_to_1x(session, &color_view, src_size, size, rounding)
+}
+
+/// Resolves a borrowed 4x MSAA RGBA8 view (`src_size`) into a 1x `Rgba8Unorm` texture (`dst_size`) using S3 + S4.
+pub(super) fn resolve_msaa_to_1x(
+    session: &mut GpuReplaySession<'_>,
+    color_view: &wgpu::TextureView,
+    src_size: [u32; 2],
+    dst_size: [u32; 2],
+    rounding: FigmaRounding,
+) -> DesignResult<PooledTexture> {
     let pipes = &session.pipes.final_resolve;
-    let (pipeline, loads) = if root.size == size {
+    let (pipeline, loads) = if src_size == dst_size {
         (&pipes.from_1x, 4)
-    } else if root.size == size.map(|side| side.saturating_mul(2)) {
+    } else if src_size == dst_size.map(|side| side.saturating_mul(2)) {
         (&pipes.from_2x, 16)
     } else {
-        let message = format!("a root of {:?} cannot resolve into {size:?}", root.size);
+        let message = format!("a source of {src_size:?} cannot resolve into {dst_size:?}");
         return Err(internal(message));
     };
     let table = pipes.table(rounding)?;
-    let [width, height] = size;
+    let [width, height] = dst_size;
     session.charge_post_pass(width, height, loads)?;
-    // Returns the root's other textures to the pool first, so that the output can reclaim them.
-    let (_color, color_view) = root.into_color();
-    let output = session.acquire_1x(PoolTextureFormat::Rgba8Unorm, size)?;
+    let output = session.acquire_1x(PoolTextureFormat::Rgba8Unorm, dst_size)?;
     let output_view = output.texture().create_view(&Default::default());
     let inputs = session
         .ctx
@@ -114,7 +126,7 @@ pub(super) fn resolve_root(
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&color_view),
+                    resource: wgpu::BindingResource::TextureView(color_view),
                 },
             ],
         });

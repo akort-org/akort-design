@@ -478,6 +478,15 @@ fn check_effect(effect: &Effect, ctx: &str) -> DesignResult<()> {
             if let Some(pb) = crate::ir::ProgressiveBlur::of(&effect.kind) {
                 check_finite(pb.start_radius, ctx)?;
                 check_finite(pb.end_radius, ctx)?;
+            } else if let Some(noise) = crate::ir::NoiseEffect::of(&effect.kind) {
+                check_finite(noise.size[0], ctx)?;
+                check_finite(noise.size[1], ctx)?;
+                check_finite(noise.density, ctx)?;
+                check_finite(noise.opacity, ctx)?;
+            } else if let Some(tex) = crate::ir::TextureEffect::of(&effect.kind) {
+                check_finite(tex.size[0], ctx)?;
+                check_finite(tex.size[1], ctx)?;
+                check_finite(tex.radius, ctx)?;
             }
         }
     }

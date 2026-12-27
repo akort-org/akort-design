@@ -206,6 +206,12 @@ impl DisplayListBuilder {
             }
             *cmd += 1;
         }
+        for (cmd, _) in self.texture_layers.iter_mut().rev() {
+            if (*cmd as usize) < start {
+                break;
+            }
+            *cmd += 1;
+        }
         Ok(())
     }
 
@@ -232,6 +238,13 @@ impl DisplayListBuilder {
             .is_some_and(|((cmd, _), _)| *cmd as usize >= len)
         {
             self.progressive_bg_blurs.pop();
+        }
+        while self
+            .texture_layers
+            .last()
+            .is_some_and(|(cmd, _)| *cmd as usize >= len)
+        {
+            self.texture_layers.pop();
         }
     }
 

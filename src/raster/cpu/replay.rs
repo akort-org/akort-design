@@ -220,16 +220,23 @@ impl CpuTinySkiaBackend<'_> {
                         resolved.extend(resolve_bg_blur(dl, view, spec, prog)?);
                     }
                     let prog = dl.progressive_layer_blur(idx);
+                    let tex = dl.texture_layer(idx);
+                    let tex_reach = tex.map_or(0, |spec| spec.output_reach_px(self.eff_scale));
                     let pushed = self.push_isolated_layer(
                         &mut surfaces,
                         (idx, *opacity),
                         *blend_mode,
-                        (*layer_blur_radius, prog),
+                        (*layer_blur_radius, prog, tex_reach),
                         resolved,
                         *bounds_hint,
                     )?;
                     if !pushed {
                         next = index_after_group(dl, idx)?;
+                    } else if let Some(spec) = tex {
+                        next = index_after_group(dl, idx)? - 1;
+                        let layer_view = surfaces.view();
+                        let (layer, _) = surfaces.target_and_clip();
+                        self.draw_textured_layer(dl, idx + 1..next, layer, layer_view, spec)?;
                     } else if let Some(spec) = prog
                         .filter(|s| progressive_blur_px(self.look.kernel, *s, self.eff_scale) > 0)
                     {

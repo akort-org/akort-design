@@ -222,6 +222,13 @@ impl<'a> HaloWalker<'a> {
                             }
                             own_layer_blur_2x = own_layer_blur_2x.max(reach);
                         }
+                    } else {
+                        let tex_reach = crate::ir::active_texture_read_reach(&effect.kind);
+                        if tex_reach > 0.0 {
+                            has_layer_blur = true;
+                            let reach = (tex_reach * f64::from(self.eff_scale)).ceil() + 2.0;
+                            own_layer_blur_2x = own_layer_blur_2x.max(reach);
+                        }
                     }
                 }
             }

@@ -66,7 +66,11 @@ impl VisibleRows {
                         dl.progressive_layer_blur(idx),
                         eff_scale,
                     );
-                    blurs + if layer > 0 { i64::from(layer) + 1 } else { 0 }
+                    let tex = dl
+                        .texture_layer(idx)
+                        .map_or(0, |spec| spec.read_reach_px(eff_scale));
+                    let own = layer.max(tex);
+                    blurs + if own > 0 { i64::from(own) + 1 } else { 0 }
                 }
                 _ => 0,
             })
@@ -177,12 +181,16 @@ impl CpuTinySkiaBackend<'_> {
                 bounds_hint: Some(bounds),
                 ..
             } if bg_blurs.is_empty() => {
-                let grow = isolated_layer_blur_px(
+                let blur_grow = isolated_layer_blur_px(
                     self.look.kernel,
                     *layer_blur_radius,
                     dl.progressive_layer_blur(idx),
                     self.eff_scale,
-                ) + 2;
+                );
+                let tex_grow = dl
+                    .texture_layer(idx)
+                    .map_or(0, |spec| spec.output_reach_px(self.eff_scale));
+                let grow = blur_grow.max(tex_grow) + 2;
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {

@@ -513,6 +513,7 @@ fn keep_sibling(
     let is_blur = |e: &EffectKind| {
         matches!(e, EffectKind::LayerBlur { .. })
             || crate::ir::ProgressiveBlur::of(e).is_some_and(|pb| !pb.is_background)
+            || crate::ir::active_texture_output_reach(e) > 0.0
     };
     if holds_effect(ctx, &sibling, is_glass) || (sticks_out && holds_effect(ctx, &sibling, is_blur))
     {
@@ -541,6 +542,7 @@ fn report_more_than_fills(
             EffectKind::BackgroundBlur { .. } | EffectKind::LayerBlur { .. }
         ) || is_glass_effect(e)
             || crate::ir::ProgressiveBlur::of(e).is_some()
+            || crate::ir::active_texture_output_reach(e) > 0.0
     });
     let casts = has(|e| matches!(e, EffectKind::DropShadow { .. }));
     // Those of other nodes lie over the children.

@@ -297,6 +297,7 @@ impl CpuTinySkiaBackend<'_> {
         layer_blur: (
             Option<f32>,
             Option<crate::raster::display_list::ProgressiveBlurSpec>,
+            u32,
         ),
         bg_blurs: Vec<ResolvedBgBlur>,
         bounds_hint: Option<[f32; 4]>,
@@ -304,12 +305,9 @@ impl CpuTinySkiaBackend<'_> {
         let view = s.view();
         // The background-blur composite indexes layer and target alike, so it needs a full surface.
         let bounds = bounds_hint.filter(|_| bg_blurs.is_empty());
-        let extra_pad = 2 + i64::from(isolated_layer_blur_px(
-            self.look.kernel,
-            layer_blur.0,
-            layer_blur.1,
-            self.eff_scale,
-        ));
+        let blur_reach =
+            isolated_layer_blur_px(self.look.kernel, layer_blur.0, layer_blur.1, self.eff_scale);
+        let extra_pad = 2 + i64::from(blur_reach.max(layer_blur.2));
         let Some((roi_x, roi_y, roi_w, roi_h)) = layer_roi(view, s.size(), bounds, extra_pad)
         else {
             return Ok(false);

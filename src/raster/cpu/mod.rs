@@ -8,6 +8,8 @@ mod row_cull;
 mod svg_images;
 
 #[cfg(feature = "gpu")]
+pub(crate) use effects::{aligned_texture_source_box, texture_export_disp_mat};
+#[cfg(feature = "gpu")]
 pub(crate) use images::ImagePaint;
 pub(crate) use images::ImageVariant;
 #[cfg(all(test, feature = "gpu"))]
@@ -130,6 +132,7 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     budget: RequestMemoryBudget,
     eff_scale: f32,
     passes: Passes,
+    pub(crate) supersample: u32,
     pub(super) rounding: FigmaRounding,
     pub(super) look: BlurLook,
     pub(super) sampling: ImageSampling,
@@ -152,6 +155,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             budget,
             eff_scale: 1.0,
             passes: Passes::Mean,
+            supersample: 1,
             rounding: FigmaRounding::DEFAULT,
             look: BlurLook::DEFAULT,
             sampling: ImageSampling::Nearest,

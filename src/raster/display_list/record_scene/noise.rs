@@ -1,18 +1,27 @@
-//! Recording helpers for Figma `NOISE` (and later `TEXTURE` / `GRAIN`) effects.
+//! Recording helpers for Figma `NOISE` and `TEXTURE` (`GRAIN`) effects.
 
 use crate::error::DesignResult;
 use crate::ir::{EffectKind, NodeRecord, NoiseEffectKind};
 use crate::raster::exact::noise_field::{
-    MAX_NOISE_SIZE, MIN_NOISE_SIZE, NoiseKind, noise_and_texture_enabled,
+    MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MIN_NOISE_SIZE, NoiseKind, noise_and_texture_enabled,
 };
 
 use super::super::record_ctx::RecordContext;
-use super::super::{NoiseSpec, PaintCmd};
+use super::super::{NoiseSpec, PaintCmd, TextureSpec};
 use super::NodeFrame;
+use super::isolation::plain_layer;
 
-/// Whether `effect` is handled by the noise recorder when the switch is enabled.
-pub(super) fn is_handled_noise(kind: &EffectKind) -> bool {
-    noise_and_texture_enabled() && crate::ir::is_noise_effect(kind)
+/// Ordered post-body surface effect on one node (`NOISE` or `TEXTURE`).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SurfaceEffect {
+    Noise(NoiseSpec),
+    Texture(TextureSpec),
+}
+
+/// Whether `kind` is handled by the noise/texture recorder when the switch is enabled.
+pub(super) fn is_handled_surface_effect(kind: &EffectKind) -> bool {
+    noise_and_texture_enabled()
+        && (crate::ir::is_noise_effect(kind) || crate::ir::is_texture_effect(kind))
 }
 
 /// Sanitizes `noiseSize`, returning `None` if zero/negative/non-finite and emitting a diagnostic if adjusted.
@@ -50,16 +59,16 @@ pub(super) fn sanitize_noise_size(
     Ok(Some(clamped))
 }
 
-/// Collects visible `NOISE` effects on `node` in effect order when `noise_and_texture_enabled()`.
-pub(super) fn collect_noise_effects(
+/// Collects visible `NOISE` and `TEXTURE` (`GRAIN`) effects on `node` in effect order.
+pub(super) fn collect_surface_effects(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     frame: NodeFrame,
-) -> DesignResult<Vec<NoiseSpec>> {
+) -> DesignResult<Vec<SurfaceEffect>> {
     if !noise_and_texture_enabled() {
         return Ok(Vec::new());
     }
-    let mut specs = Vec::new();
+    let mut effects = Vec::new();
     for effect in &node.effects {
         if !effect.visible {
             continue;
@@ -67,80 +76,168 @@ pub(super) fn collect_noise_effects(
         let EffectKind::Exotic { kind, raw } = &effect.kind else {
             continue;
         };
-        if kind != "NOISE" {
-            continue;
-        }
-        let Some(noise) = ctx.decode_noise(raw)? else {
-            ctx.emit_diag(
-                "UnsupportedEffectDiagnostic",
-                node.id.as_str(),
-                "unsupported noise effect skipped during rasterization".to_owned(),
-            )?;
-            continue;
-        };
-        if noise.seed.is_some() {
-            ctx.emit_diag(
-                "NoiseEffectApproximated",
-                node.id.as_str(),
-                "noise effect seed is not yet proven against Figma; default gradient source used"
-                    .to_owned(),
-            )?;
-        }
-        let Some(noise_size) =
-            sanitize_noise_size(ctx, node.id.as_str(), noise.size, "noise effect")?
-        else {
-            continue;
-        };
-        let density = if !noise.density.is_finite() || !(0.0..=1.0).contains(&noise.density) {
-            let clamped = if noise.density.is_finite() {
-                noise.density.clamp(0.0, 1.0)
+        if kind == "NOISE" {
+            let Some(noise) = ctx.decode_noise(raw)? else {
+                ctx.emit_diag(
+                    "UnsupportedEffectDiagnostic",
+                    node.id.as_str(),
+                    "unsupported noise effect skipped during rasterization".to_owned(),
+                )?;
+                continue;
+            };
+            if noise.seed.is_some() {
+                ctx.emit_diag(
+                    "NoiseEffectApproximated",
+                    node.id.as_str(),
+                    "noise effect seed is not yet proven against Figma; default gradient source used"
+                        .to_owned(),
+                )?;
+            }
+            let Some(noise_size) =
+                sanitize_noise_size(ctx, node.id.as_str(), noise.size, "noise effect")?
+            else {
+                continue;
+            };
+            let density = if !noise.density.is_finite() || !(0.0..=1.0).contains(&noise.density) {
+                let clamped = if noise.density.is_finite() {
+                    noise.density.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!("noise density {} was clamped to {}", noise.density, clamped),
+                )?;
+                clamped
+            } else {
+                noise.density
+            };
+            if density <= 0.0 {
+                continue;
+            }
+            let kind = match noise.kind {
+                NoiseEffectKind::Monotone => NoiseKind::Monotone,
+                NoiseEffectKind::Duotone => NoiseKind::Duotone,
+                NoiseEffectKind::Multitone => NoiseKind::Multitone,
+            };
+            let opacity = if noise.opacity.is_finite() {
+                noise.opacity.clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            ctx.emit_diag(
-                "NoiseEffectClamped",
-                node.id.as_str(),
-                format!("noise density {} was clamped to {}", noise.density, clamped),
-            )?;
-            clamped
-        } else {
-            noise.density
-        };
-        if density <= 0.0 {
-            continue;
+            effects.push(SurfaceEffect::Noise(NoiseSpec {
+                kind,
+                transform: frame.world_ts,
+                node_size: [frame.w, frame.h],
+                noise_size,
+                density,
+                color: noise.color,
+                secondary_color: noise.secondary_color,
+                opacity,
+                blend_mode: effect.blend_mode,
+            }));
+        } else if kind == "GRAIN" {
+            let Some(tex) = ctx.decode_texture(raw)? else {
+                ctx.emit_diag(
+                    "UnsupportedEffectDiagnostic",
+                    node.id.as_str(),
+                    "unsupported texture effect skipped during rasterization".to_owned(),
+                )?;
+                continue;
+            };
+            if tex.seed.is_some() {
+                ctx.emit_diag(
+                    "NoiseEffectApproximated",
+                    node.id.as_str(),
+                    "texture effect seed is not yet proven against Figma; default gradient source used"
+                        .to_owned(),
+                )?;
+            }
+            let radius = if !tex.radius.is_finite() || tex.radius < 0.0 {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!("texture radius {} was clamped to 0", tex.radius),
+                )?;
+                0.0
+            } else if tex.radius > MAX_TEXTURE_RADIUS {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "texture radius {} was clamped to {}",
+                        tex.radius, MAX_TEXTURE_RADIUS
+                    ),
+                )?;
+                MAX_TEXTURE_RADIUS
+            } else {
+                tex.radius
+            };
+            if radius == 0.0 {
+                continue;
+            }
+            let Some(noise_size) =
+                sanitize_noise_size(ctx, node.id.as_str(), tex.size, "texture effect")?
+            else {
+                continue;
+            };
+            effects.push(SurfaceEffect::Texture(TextureSpec {
+                transform: frame.world_ts,
+                node_size: [frame.w, frame.h],
+                noise_size,
+                radius,
+                clip_to_shape: tex.clip_to_shape,
+            }));
         }
-        let kind = match noise.kind {
-            NoiseEffectKind::Monotone => NoiseKind::Monotone,
-            NoiseEffectKind::Duotone => NoiseKind::Duotone,
-            NoiseEffectKind::Multitone => NoiseKind::Multitone,
-        };
-        let opacity = if noise.opacity.is_finite() {
-            noise.opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        specs.push(NoiseSpec {
-            kind,
-            transform: frame.world_ts,
-            node_size: [frame.w, frame.h],
-            noise_size,
-            density,
-            color: noise.color,
-            secondary_color: noise.secondary_color,
-            opacity,
-            blend_mode: effect.blend_mode,
-        });
     }
-    Ok(specs)
+    Ok(effects)
 }
 
-/// Pushes recorded `ApplyNoise` commands onto the current isolated layer.
-pub(super) fn push_noise_effects(
+/// Opens the nested isolated layers required by `effects` before the node body is recorded.
+///
+/// Order: outermost-last. Trailing `NOISE` effects after the last `TEXTURE` (or a `NOISE`-only list)
+/// open one plain outer layer; each `TEXTURE` opens its own marked isolated layer around everything before it.
+pub(super) fn open_surface_effects(
     ctx: &mut RecordContext<'_>,
-    specs: Vec<NoiseSpec>,
+    effects: &[SurfaceEffect],
 ) -> DesignResult<()> {
-    for spec in specs {
-        ctx.builder.push_cmd(PaintCmd::ApplyNoise { spec })?;
+    if effects.is_empty() {
+        return Ok(());
+    }
+    let needs_outer_plain = matches!(effects.last(), Some(SurfaceEffect::Noise(_)));
+    if needs_outer_plain {
+        ctx.builder.push_cmd(plain_layer())?;
+    }
+    for effect in effects.iter().rev() {
+        if let SurfaceEffect::Texture(spec) = *effect {
+            let cmd = ctx.builder.push_cmd(plain_layer())?;
+            ctx.builder.mark_texture_layer(cmd, spec)?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits `ApplyNoise` commands and closes the layers opened by [`open_surface_effects`] in exact effect order.
+pub(super) fn close_surface_effects(
+    ctx: &mut RecordContext<'_>,
+    effects: &[SurfaceEffect],
+) -> DesignResult<()> {
+    if effects.is_empty() {
+        return Ok(());
+    }
+    for effect in effects {
+        match *effect {
+            SurfaceEffect::Noise(spec) => {
+                ctx.builder.push_cmd(PaintCmd::ApplyNoise { spec })?;
+            }
+            SurfaceEffect::Texture(_) => {
+                ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+            }
+        }
+    }
+    if matches!(effects.last(), Some(SurfaceEffect::Noise(_))) {
+        ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
     }
     Ok(())
 }

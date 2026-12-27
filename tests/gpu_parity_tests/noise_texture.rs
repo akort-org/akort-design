@@ -585,3 +585,49 @@ fn noise_switch_off_skips_with_diagnostic() {
         gpu.diagnostics
     );
 }
+
+fn texture_effect(size: [f32; 2], radius: f32, clip_to_shape: bool) -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert("noiseSize".to_owned(), prop_point(size[0], size[1]));
+    fields.insert("radius".to_owned(), PropertyValue::Float(f64::from(radius)));
+    fields.insert("clipToShape".to_owned(), PropertyValue::Bool(clip_to_shape));
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "GRAIN".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }
+}
+
+#[test]
+fn texture_displaces_and_matches_gpu_and_cpu() {
+    if !require_gpu_or_skip("texture_displaces_and_matches_gpu_and_cpu") {
+        return;
+    }
+    with_noise_and_texture_enabled(true, || {
+        let mut rect = filled(
+            "t",
+            NodeKind::Rectangle,
+            [20.0, 20.0, 40.0, 40.0],
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        rect.effects.push(texture_effect([4.0, 4.0], 8.0, false));
+        let scene = Scene::board(80.0, 80.0, vec![rect]);
+        let (gpu, _cpu) = assert_parity("texture-free-1x", &scene);
+        // Unclipped texture must displace black pixels outside the [20..60] rect onto the white margin.
+        let spilled = (0..80_u32)
+            .flat_map(|y| (0..80_u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| !(20..60).contains(&x) || !(20..60).contains(&y))
+            .filter(|&(x, y)| {
+                let off = ((y * 80 + x) * 4) as usize;
+                gpu.image.pixels[off] < 240
+            })
+            .count();
+        assert!(
+            spilled > 20,
+            "expected unclipped texture to spill outside rect, got {spilled} pixels"
+        );
+    });
+}

@@ -500,7 +500,7 @@ fn record_layers_and_content(
         if effect.visible
             && let EffectKind::Exotic { kind, raw } = &effect.kind
             && kind != "GLASS"
-            && !noise::is_handled_noise(&effect.kind)
+            && !noise::is_handled_surface_effect(&effect.kind)
             && ProgressiveBlur::of(&effect.kind).is_none()
         {
             ctx.emit_diag(
@@ -657,16 +657,11 @@ fn record_node_content(
 ) -> DesignResult<()> {
     let node = occ.node.as_ref();
     let NodeFrame { world_ts, w, h, .. } = frame;
-    let noise_specs = noise::collect_noise_effects(ctx, node, frame)?;
+    let surface_effects = noise::collect_surface_effects(ctx, node, frame)?;
     if node.kind == NodeKind::BooleanOperation {
-        if !noise_specs.is_empty() {
-            ctx.builder.push_cmd(plain_layer())?;
-        }
+        noise::open_surface_effects(ctx, &surface_effects)?;
         record_boolean_operation(ctx, node, &occ.children, world_ts, frame.abs_origin, w, h)?;
-        if !noise_specs.is_empty() {
-            noise::push_noise_effects(ctx, noise_specs)?;
-            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
-        }
+        noise::close_surface_effects(ctx, &surface_effects)?;
         return Ok(());
     }
 
@@ -701,10 +696,7 @@ fn record_node_content(
     }
     let drop_shadows = shadows.len();
 
-    let has_noise = !noise_specs.is_empty();
-    if has_noise {
-        ctx.builder.push_cmd(plain_layer())?;
-    }
+    noise::open_surface_effects(ctx, &surface_effects)?;
     let layer_start = ctx.builder.commands.len();
     let mut content_start = layer_start;
     let mut pending_strokes = None;
@@ -779,10 +771,7 @@ fn record_node_content(
         shadows.extend(push_inner_shadows(ctx, node, source)?);
     }
     if shadows.is_empty() {
-        if has_noise {
-            noise::push_noise_effects(ctx, noise_specs)?;
-            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
-        }
+        noise::close_surface_effects(ctx, &surface_effects)?;
         return Ok(());
     }
     let own_shape = match body {
@@ -807,10 +796,7 @@ fn record_node_content(
         settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
         if falls_into_strokes {
             settle_shadows_in_strokes(ctx, node, source, &inner)?;
-            if has_noise {
-                noise::push_noise_effects(ctx, noise_specs)?;
-                ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
-            }
+            noise::close_surface_effects(ctx, &surface_effects)?;
             return Ok(());
         }
         shadows = inner;
@@ -850,10 +836,7 @@ fn record_node_content(
         None => empty_source(ctx, world_ts)?,
     };
     settle_shadows(ctx, node, source, size, content, &shadows)?;
-    if has_noise {
-        noise::push_noise_effects(ctx, noise_specs)?;
-        ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
-    }
+    noise::close_surface_effects(ctx, &surface_effects)?;
     Ok(())
 }
 

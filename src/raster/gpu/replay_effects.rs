@@ -11,6 +11,7 @@ mod layers;
 mod passes;
 mod picture;
 mod redrawn;
+mod refract;
 mod shadows;
 mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -27,6 +28,8 @@ pub(super) use passes::{Region, pass_radii};
 use passes::{layer_region, needed_region};
 pub(super) use picture::PicturePipelines;
 pub use picture::draw_blurred_layer;
+pub(super) use refract::RefractPipelines;
+pub use refract::apply_glass;
 pub use shadows::{draw_drop_shadow, draw_inner_shadow, report_undrawn_shadow};
 pub(super) use tent::TentPipelines;
 
@@ -104,6 +107,11 @@ impl LayerStack {
             _ => false,
         });
         self.is_blurred || !is_plain
+    }
+
+    /// Whether all of it is the content of a layer blur.
+    pub(super) fn is_blurred(&self) -> bool {
+        self.is_blurred
     }
 
     /// The page behind the list; the content of a blurred layer sees none, and gaps in it stay.

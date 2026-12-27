@@ -1,0 +1,417 @@
+// Figma `GLASS` effect: direct `2n -> n` pair-tap tent frost blur, rounded-box SDF/normal refraction, 3-band spectral dispersion, and specular bevel lighting.
+
+const GLASS_SHARE_ONE: u32 = 256u;
+const GLASS_LEVEL_SLACK: f32 = 1.000002;
+const GLASS_MIN_NORMAL: f32 = 1.1754944e-38;
+const GLASS_TINY: f32 = 1.0e-30;
+
+struct GlassTap {
+    offset: i32,
+    share: u32,
+    weight: f32,
+    pad: u32,
+}
+
+struct GlassBlurUniform {
+    src_size: vec2<i32>,
+    src_offset: vec2<i32>,
+    dst_origin: vec2<i32>,
+    tap_count: u32,
+    pass_index: u32,
+    is_export: u32,
+    pad: u32,
+}
+
+struct SampleCanvasUniform {
+    pic_size: vec2<i32>,
+    src_size: vec2<i32>,
+}
+
+struct RefractUniform {
+    origin: vec2<i32>,
+    tile: vec2<i32>,
+    cell_origin: vec2<i32>,
+    cell_size: vec2<i32>,
+    inv_row0: vec4<f32>,
+    inv_row1: vec4<f32>,
+    fwd_linear: vec4<f32>,
+    geom: vec4<f32>,
+    optics: vec4<f32>,
+    lattice: vec4<f32>,
+    flags: vec4<u32>,
+}
+
+struct PassCellOutput {
+    @location(0) color: vec4<f32>,
+    @builtin(sample_mask) samples: u32,
+}
+
+@group(0) @binding(0) var<uniform> sc: SampleCanvasUniform;
+@group(0) @binding(1) var<storage, read> sc_coords: array<vec4<i32>>;
+@group(0) @binding(2) var sc_canvas: texture_multisampled_2d<f32>;
+
+@group(0) @binding(0) var<uniform> gb: GlassBlurUniform;
+@group(0) @binding(1) var<storage, read> gb_taps: array<GlassTap>;
+@group(0) @binding(2) var gb_source: texture_multisampled_2d<f32>;
+
+@group(0) @binding(0) var<uniform> rf: RefractUniform;
+@group(0) @binding(1) var rf_blurred: texture_multisampled_2d<f32>;
+@group(0) @binding(2) var rf_backdrop: texture_multisampled_2d<f32>;
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let corner = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+    return vec4<f32>(corner * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+
+fn to_bytes(texel: vec4<f32>) -> vec4<u32> {
+    return vec4<u32>(texel * 255.0 + vec4<f32>(0.5));
+}
+
+@fragment
+fn fs_glass_sample_canvas(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(pos.xy);
+    let rx = sc_coords[at.x][s];
+    let ry = sc_coords[sc.pic_size.x + at.y][s];
+    if rx < 0 || ry < 0 || rx >= sc.src_size.x || ry >= sc.src_size.y {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(sc_canvas, vec2<i32>(rx, ry), s);
+}
+
+fn gb_src_bytes(at: vec2<i32>, s: u32) -> vec4<u32> {
+    if any(at < vec2<i32>(0)) || any(at >= gb.src_size) {
+        return vec4<u32>(0u);
+    }
+    return to_bytes(textureLoad(gb_source, at, s));
+}
+
+fn blur_direct_h_sample(cell: vec2<i32>, s: u32) -> vec4<f32> {
+    let k = gb.dst_origin.x + cell.x;
+    let sy = gb.dst_origin.y + cell.y - gb.src_offset.y;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0u; i < gb.tap_count; i++) {
+        let tap = gb_taps[i];
+        let q0 = 2 * k + tap.offset - gb.src_offset.x;
+        let near = gb_src_bytes(vec2<i32>(q0, sy), s);
+        var far = vec4<u32>(0u);
+        if tap.share > 0u {
+            far = gb_src_bytes(vec2<i32>(q0 + 1, sy), s);
+        }
+        let parts = (near * (GLASS_SHARE_ONE - tap.share) + far * tap.share) * GLASS_SHARE_ONE;
+        let term = unfused(sampled(parts, gb.is_export) * tap.weight);
+        sum = unfused(sum + term);
+    }
+    return target_color(store(min(unfused(sum * GLASS_LEVEL_SLACK), vec4<f32>(1.0))));
+}
+
+@fragment
+fn fs_glass_blur_h_pass(@builtin(position) pos: vec4<f32>) -> PassCellOutput {
+    let color = blur_direct_h_sample(vec2<i32>(pos.xy), gb.pass_index);
+    return PassCellOutput(color, 1u << gb.pass_index);
+}
+
+@fragment
+fn fs_glass_blur_h_all(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    return blur_direct_h_sample(vec2<i32>(pos.xy), s);
+}
+
+@fragment
+fn fs_glass_blur_v(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let cell = vec2<i32>(pos.xy);
+    let k = gb.dst_origin.y + cell.y;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0u; i < gb.tap_count; i++) {
+        let tap = gb_taps[i];
+        let q0 = 2 * k + tap.offset - gb.src_offset.y;
+        let near = gb_src_bytes(vec2<i32>(cell.x, q0), s);
+        var far = vec4<u32>(0u);
+        if tap.share > 0u {
+            far = gb_src_bytes(vec2<i32>(cell.x, q0 + 1), s);
+        }
+        let parts = (near * (GLASS_SHARE_ONE - tap.share) + far * tap.share) * GLASS_SHARE_ONE;
+        let term = unfused(sampled(parts, gb.is_export) * tap.weight);
+        sum = unfused(sum + term);
+    }
+    return target_color(store(min(unfused(sum * GLASS_LEVEL_SLACK), vec4<f32>(1.0))));
+}
+
+fn ratio_exact(num: f32, den: f32) -> f32 {
+    if den <= GLASS_TINY || num <= 0.0 {
+        return 0.0;
+    }
+    if num >= den {
+        return 1.0;
+    }
+    if num < unfused1(den * 1.0e-12) || num < GLASS_MIN_NORMAL {
+        return 0.0;
+    }
+    return div_exact(num, den);
+}
+
+fn hypot_exact(x: f32, y: f32) -> f32 {
+    let ax = abs(x);
+    let ay = abs(y);
+    let hi = max(ax, ay);
+    let lo = min(ax, ay);
+    if hi <= GLASS_TINY {
+        return 0.0;
+    }
+    let r = ratio_exact(lo, hi);
+    let s = sqrt_exact(unfused1(1.0 + unfused1(r * r)));
+    return unfused1(hi * s);
+}
+
+fn sqrt_safe(v: f32) -> f32 {
+    if v < GLASS_MIN_NORMAL {
+        return 0.0;
+    }
+    return sqrt_exact(v);
+}
+
+fn refraction_mag(d: f32, depth: f32, refr: f32, bevel: f32) -> f32 {
+    if depth <= 1.0e-9 || refr == 0.0 {
+        return 0.0;
+    }
+    let scale = unfused1(depth * refr);
+    if bevel > 0.0 {
+        if d >= bevel {
+            let t_in = clamp(unfused1(1.0 - ratio_exact(unfused1(d - bevel), depth)), 0.0, 1.0);
+            let t2 = unfused1(t_in * t_in);
+            let t35 = unfused1(unfused1(t2 * t_in) * sqrt_safe(t_in));
+            return unfused1(scale * t35);
+        }
+        let db = ratio_exact(d, bevel);
+        let u_b = ratio_exact(max(unfused1(db - 0.3), 0.0), 0.7);
+        let f_out = unfused1(0.2 + unfused1(0.8 * u_b));
+        return unfused1(scale * f_out);
+    }
+    let t = clamp(unfused1(1.0 - ratio_exact(d, depth)), 0.0, 1.0);
+    let t2 = unfused1(t * t);
+    let t35 = unfused1(unfused1(t2 * t) * sqrt_safe(t));
+    return unfused1(scale * t35);
+}
+
+fn tile_coord(root: i32, tile: i32, disp_c: f32, inv_h: f32, half_n_minus_half: f32) -> vec2<i32> {
+    let local = unfused1(f32(root - tile * 512) - 255.5);
+    let shifted = unfused1(local + disp_c);
+    let u = unfused1(unfused1(shifted * inv_h) + half_n_minus_half);
+    let ii = floor(u);
+    let frac = unfused1(u - ii);
+    let share = i32(clamp(ceil(unfused1(unfused1(frac * 256.0) - 0.5)), 0.0, 256.0));
+    return vec2<i32>(i32(ii), share);
+}
+
+fn rf_cell(x: i32, y: i32, s: u32) -> vec4<u32> {
+    let lx = x - rf.cell_origin.x;
+    let ly = y - rf.cell_origin.y;
+    if lx < 0 || ly < 0 || lx >= rf.cell_size.x || ly >= rf.cell_size.y {
+        return vec4<u32>(0u);
+    }
+    return to_bytes(textureLoad(rf_blurred, vec2<i32>(lx, ly), s));
+}
+
+fn sample_tile(cx: vec2<i32>, cy: vec2<i32>, s: u32) -> vec4<f32> {
+    let sx = u32(cx.y);
+    let sy = u32(cy.y);
+    let inv_x = GLASS_SHARE_ONE - sx;
+    let inv_y = GLASS_SHARE_ONE - sy;
+    let c00 = rf_cell(cx.x, cy.x, s);
+    let c10 = rf_cell(cx.x + 1, cy.x, s);
+    let c01 = rf_cell(cx.x, cy.x + 1, s);
+    let c11 = rf_cell(cx.x + 1, cy.x + 1, s);
+    let top = c00 * inv_x + c10 * sx;
+    let bot = c01 * inv_x + c11 * sx;
+    return sampled(top * inv_y + bot * sy, rf.flags.x);
+}
+
+// 19 interior taps matching `exact::glass::DISPERSION_SPECTRUM` (factor = 0.20 * v, weights = [wR, wG, wB, wA]).
+const DISP_FACTOR: array<f32, 19> = array<f32, 19>(
+    -0.18, -0.16, -0.14, -0.12, -0.10, -0.08, -0.06, -0.04, -0.02,
+    0.0,
+    0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14, 0.16, 0.18,
+);
+
+const DISP_WEIGHTS: array<vec4<f32>, 19> = array<vec4<f32>, 19>(
+    vec4<f32>(0.0, 0.0, 0.04, 0.013333334),
+    vec4<f32>(0.0, 0.0, 0.08, 0.026666667),
+    vec4<f32>(0.0, 0.0, 0.12, 0.04),
+    vec4<f32>(0.0, 0.0, 0.16, 0.053333335),
+    vec4<f32>(0.0, 0.0, 0.20, 0.06666667),
+    vec4<f32>(0.0, 0.04, 0.16, 0.06666667),
+    vec4<f32>(0.0, 0.08, 0.12, 0.06666667),
+    vec4<f32>(0.0, 0.12, 0.08, 0.06666667),
+    vec4<f32>(0.0, 0.16, 0.04, 0.06666667),
+    vec4<f32>(0.0, 0.20, 0.0, 0.06666667),
+    vec4<f32>(0.04, 0.16, 0.0, 0.06666667),
+    vec4<f32>(0.08, 0.12, 0.0, 0.06666667),
+    vec4<f32>(0.12, 0.08, 0.0, 0.06666667),
+    vec4<f32>(0.16, 0.04, 0.0, 0.06666667),
+    vec4<f32>(0.20, 0.0, 0.0, 0.06666667),
+    vec4<f32>(0.16, 0.0, 0.0, 0.053333335),
+    vec4<f32>(0.12, 0.0, 0.0, 0.04),
+    vec4<f32>(0.08, 0.0, 0.0, 0.026666667),
+    vec4<f32>(0.04, 0.0, 0.0, 0.013333334),
+);
+
+@fragment
+fn fs_glass_refract(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(floor(pos.xy));
+    let root = pixel + rf.origin;
+    let behind = to_bytes(textureLoad(rf_backdrop, pixel, s));
+    let off = sample_offset(s);
+    let sx_c = unfused1(f32(root.x) + off.x);
+    let sy_c = unfused1(f32(root.y) + off.y);
+    let lx = unfused1(
+        unfused1(unfused1(rf.inv_row0.x * sx_c) + unfused1(rf.inv_row0.y * sy_c))
+            + rf.inv_row0.z,
+    );
+    let ly = unfused1(
+        unfused1(unfused1(rf.inv_row1.x * sx_c) + unfused1(rf.inv_row1.y * sy_c))
+            + rf.inv_row1.z,
+    );
+
+    let w = rf.inv_row0.w;
+    let h = rf.inv_row1.w;
+    let r = rf.geom.x;
+    let depth = rf.geom.y;
+    let refr = rf.geom.z;
+    let bevel = rf.geom.w;
+    let r_n = max(r, depth);
+
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let px = unfused1(lx - hw);
+    let py = unfused1(ly - hh);
+    let bx = unfused1(hw - r);
+    let by = unfused1(hh - r);
+    let qx = unfused1(abs(px) - bx);
+    let qy = unfused1(abs(py) - by);
+    let ox = max(qx, 0.0);
+    let oy = max(qy, 0.0);
+    let hq = hypot_exact(ox, oy);
+    let inner = min(max(qx, qy), 0.0);
+    let sdf = unfused1(unfused1(hq + inner) - r);
+    let d = max(-sdf, 0.0);
+
+    let bnx = unfused1(hw - r_n);
+    let bny = unfused1(hh - r_n);
+    let qnx = unfused1(abs(px) - bnx);
+    let qny = unfused1(abs(py) - bny);
+    let sgn_x = sign(px);
+    let sgn_y = sign(py);
+    var n_out = vec2<f32>(0.0);
+    if qnx > 0.0 && qny > 0.0 {
+        let lc = hypot_exact(qnx, qny);
+        if lc > 1.0e-12 {
+            n_out = vec2<f32>(
+                unfused1(sgn_x * ratio_exact(qnx, lc)),
+                unfused1(sgn_y * ratio_exact(qny, lc)),
+            );
+        }
+    } else if qnx > qny {
+        n_out = vec2<f32>(sgn_x, 0.0);
+    } else {
+        n_out = vec2<f32>(0.0, sgn_y);
+    }
+
+    var t = 0.0;
+    if depth > 1.0e-9 {
+        t = clamp(unfused1(1.0 - ratio_exact(d, depth)), 0.0, 1.0);
+    }
+    let mag = refraction_mag(d, depth, refr, bevel);
+    let n_in = -n_out;
+    let r_ref = rf.lattice.z;
+    var disp_d = vec2<f32>(unfused1(mag * n_in.x), unfused1(mag * n_in.y));
+    if r_ref > 0.0 && mag != 0.0 {
+        let plen = hypot_exact(px, py);
+        var u_in = vec2<f32>(0.0);
+        if plen > 1.0e-12 {
+            u_in = vec2<f32>(
+                -unfused1(sgn_x * ratio_exact(abs(px), plen)),
+                -unfused1(sgn_y * ratio_exact(abs(py), plen)),
+            );
+        }
+        let dir_x = unfused1(n_in.x + unfused1(r_ref * unfused1(u_in.x - n_in.x)));
+        let dir_y = unfused1(n_in.y + unfused1(r_ref * unfused1(u_in.y - n_in.y)));
+        disp_d = vec2<f32>(unfused1(mag * dir_x), unfused1(mag * dir_y));
+    }
+
+    let disp_cx = unfused1(
+        unfused1(rf.fwd_linear.x * disp_d.x) + unfused1(rf.fwd_linear.y * disp_d.y),
+    );
+    let disp_cy = unfused1(
+        unfused1(rf.fwd_linear.z * disp_d.x) + unfused1(rf.fwd_linear.w * disp_d.y),
+    );
+    let inv_h = rf.lattice.x;
+    let half = rf.lattice.y;
+    let ca = rf.optics.x;
+
+    var color = vec4<f32>(0.0);
+    if ca == 0.0 || (disp_cx == 0.0 && disp_cy == 0.0) {
+        let cx = tile_coord(root.x, rf.tile.x, disp_cx, inv_h, half);
+        let cy = tile_coord(root.y, rf.tile.y, disp_cy, inv_h, half);
+        color = sample_tile(cx, cy, s);
+    } else {
+        for (var i = 0u; i < 19u; i++) {
+            let mul = unfused1(1.0 + unfused1(DISP_FACTOR[i] * ca));
+            let dx = unfused1(disp_cx * mul);
+            let dy = unfused1(disp_cy * mul);
+            let cx = tile_coord(root.x, rf.tile.x, dx, inv_h, half);
+            let cy = tile_coord(root.y, rf.tile.y, dy, inv_h, half);
+            let c = sample_tile(cx, cy, s);
+            let wv = DISP_WEIGHTS[i];
+            if wv.r > 0.0 {
+                color.r = unfused1(color.r + unfused1(c.r * wv.r));
+            }
+            if wv.g > 0.0 {
+                color.g = unfused1(color.g + unfused1(c.g * wv.g));
+            }
+            if wv.b > 0.0 {
+                color.b = unfused1(color.b + unfused1(c.b * wv.b));
+            }
+            if wv.a > 0.0 {
+                color.a = unfused1(color.a + unfused1(c.a * wv.a));
+            }
+        }
+        color.a = min(max(color.a, max(color.r, max(color.g, color.b))), 1.0);
+    }
+
+    let light = rf.optics.y;
+    if light != 0.0 && t > 0.0 {
+        let t2 = unfused1(t * t);
+        let dot_nl = unfused1(
+            unfused1(n_out.x * rf.optics.z) + unfused1(n_out.y * rf.optics.w),
+        );
+        let gain = unfused1(0.05 * light);
+        let l_term = unfused1(unfused1(gain * t2) * dot_nl);
+        if l_term != 0.0 {
+            let a_lit = clamp(
+                unfused1(color.a + unfused1(max(l_term, 0.0) * unfused1(1.0 - color.a))),
+                0.0,
+                1.0,
+            );
+            color = vec4<f32>(
+                clamp(unfused1(color.r + l_term), 0.0, a_lit),
+                clamp(unfused1(color.g + l_term), 0.0, a_lit),
+                clamp(unfused1(color.b + l_term), 0.0, a_lit),
+                a_lit,
+            );
+        }
+    }
+
+    let glass = store(color);
+    return target_color(fade_seeded(glass, behind, store(vec4<f32>(rf.lattice.w)).x));
+}

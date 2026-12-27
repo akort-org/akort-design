@@ -361,7 +361,11 @@ impl GlassLattice {
         let middle = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
         let jitter = (f64::from(sixteenths) - 8.0) / 16.0;
         let shift = self.n_cap as f64 - (middle + jitter) * scale;
-        [scale, shift + f64::from(sixteenths) / 16.0 - 0.5]
+        // +0.5/256 aligns round-ties-even 1/256 vertex snapping with exact `sample >= edge` on even k/16 samples.
+        [
+            scale,
+            shift + f64::from(sixteenths) / 16.0 - 0.5 + 0.5 / 256.0,
+        ]
     }
 
     /// Direct `2n -> n` pair-tap tent kernel matching `verify_all.py`.

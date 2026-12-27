@@ -17,6 +17,8 @@ mod extreme_numbers;
 #[cfg(feature = "gpu")]
 mod glass_edges;
 #[cfg(feature = "gpu")]
+mod glass_effect;
+#[cfg(feature = "gpu")]
 mod large_edges;
 #[cfg(feature = "gpu")]
 mod looks;

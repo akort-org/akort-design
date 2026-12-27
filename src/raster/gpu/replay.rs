@@ -382,8 +382,9 @@ impl ListReplay<'_, '_, '_> {
                     (idx, in_layer),
                 )?;
             }
-            PaintCmd::Glass { spec, .. } => {
+            PaintCmd::Glass { spec, opacity } => {
                 path_data(dl, spec.path)?;
+                replay_effects::apply_glass(session, draw, layers, dl, spec, *opacity, idx)?;
             }
             PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } => {
                 check_source(dl, source)?;

@@ -5,21 +5,22 @@ use std::ops::Range;
 use tiny_skia::Pixmap;
 
 use super::backdrop::{Layers, rows};
-use super::{PixelRegion, lerp_into_mask};
+use super::{PixelRegion, matching_clip};
 use crate::error::DesignResult;
 use crate::raster::coverage::{Passes, Shape};
 use crate::raster::cpu::compositing::SurfaceStack;
 use crate::raster::cpu::replay::path_data;
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{DisplayList, GlassSpec};
-use crate::raster::exact::SAMPLE_OFFSETS_SIXTEENTHS;
 use crate::raster::exact::glass::{
     GlassLattice, GlassTentTap, GlassTransform, blur_direct_h, blur_direct_v,
     evaluate_glass_sample,
 };
 use crate::raster::exact::lattice::TILE_TEXELS;
+use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, fade_seeded, store};
 use crate::raster::layer_bounds::Toucher;
 use crate::raster::outline::Outline;
+use crate::raster::paint;
 
 impl CpuTinySkiaBackend<'_> {
     /// Renders `GLASS` inside the node's outline under the active clip.
@@ -162,7 +163,7 @@ impl CpuTinySkiaBackend<'_> {
         };
         region.localize(shape).fill_mask(&mut mask, passes, None)?;
         let (target, clip) = surfaces.target_and_clip();
-        lerp_into_mask(target, clip, &mask, region, &pixels, opacity);
+        composite_glass_into_mask(target, clip, &mask, region, &pixels, opacity);
         Ok(())
     }
 
@@ -342,6 +343,42 @@ impl CpuTinySkiaBackend<'_> {
         (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
         self.boolean_cache = boolean;
         result.map(|()| out)
+    }
+}
+
+/// Replaces covered target pixels with `fade_seeded(glass, below, opacity)` including transparent glass samples.
+fn composite_glass_into_mask(
+    target: &mut Pixmap,
+    clip: Option<&tiny_skia::Mask>,
+    shape: &tiny_skia::Mask,
+    region: PixelRegion,
+    glass_pix: &Pixmap,
+    opacity: f32,
+) {
+    let dst_stride = target.width() as usize;
+    let src_stride = region.width() as usize;
+    let min_x = region.min_x as usize;
+    let min_y = region.min_y as usize;
+    let mask_data = shape.data();
+    let clip_data = matching_clip(clip, target).map(tiny_skia::Mask::data);
+    let opacity = store(opacity);
+    let src_pixels = glass_pix.data().as_chunks::<4>().0;
+    let dst_pixels = target.data_mut().as_chunks_mut::<4>().0;
+    for ly in 0..region.height() as usize {
+        let dst_row = (min_y + ly) * dst_stride;
+        let src_row = ly * src_stride;
+        for lx in 0..src_stride {
+            let mut covered = mask_data[src_row + lx];
+            let at = dst_row + min_x + lx;
+            if let Some(clip) = clip_data {
+                covered = paint::covered_by(covered, clip[at]);
+            }
+            if covered > 0 {
+                let below = dst_pixels[at];
+                let glass = fade_seeded(src_pixels[src_row + lx], below, opacity);
+                dst_pixels[at] = paint::mixed(glass, below, covered);
+            }
+        }
     }
 }
 

@@ -14,7 +14,7 @@ use super::pack::{CompositeUniform, MorphUniform, PaintUniform, PosVertex};
 use super::replay_draw::BooleanPipelines;
 use super::replay_effects::{
     CanvasPipelines, GlassPipelines, LatticePipelines, LayerPipelines, PicturePipelines,
-    TentPipelines,
+    RefractPipelines, TentPipelines,
 };
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
@@ -240,6 +240,7 @@ pub struct GpuPipelines {
     pub tent: TentPipelines,
     pub lattice: LatticePipelines,
     pub glass: GlassPipelines,
+    pub refract: RefractPipelines,
     pub picture: PicturePipelines,
     pub canvas: CanvasPipelines,
     pub layer: LayerPipelines,
@@ -512,6 +513,7 @@ impl GpuPipelines {
             tent: TentPipelines::new(device),
             lattice: LatticePipelines::new(device),
             glass: GlassPipelines::new(device),
+            refract: RefractPipelines::new(device),
             picture: PicturePipelines::new(device),
             canvas: CanvasPipelines::new(device),
             layer: LayerPipelines::new(device),

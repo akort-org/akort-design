@@ -4,7 +4,7 @@ use std::f64::consts::SQRT_2;
 
 use crate::ir::{BlurKernel, StrokeAlign, StrokeJoin, Transform2D};
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, StrokeSpec,
+    BgBlurSpec, BooleanId, DisplayList, EffectSource, GlassSpec, PaintCmd, PathId, StrokeSpec,
 };
 use crate::raster::effects::{MAX_OFFSET_PX, lattice_blur_px, scaled_effect_i64};
 use crate::raster::paint::CapShape;
@@ -156,6 +156,7 @@ impl<'d> Scene<'d> {
             } => stroke_box(self.dl, *path, transform, *node_size, stroke)
                 .grown(self.px(STROKE_PAD_PX)),
             PaintCmd::BackgroundBlur { spec, .. } => self.background_blur(spec),
+            PaintCmd::Glass { spec, .. } => self.glass(spec),
             PaintCmd::DropShadow {
                 source,
                 offset,
@@ -216,6 +217,13 @@ impl<'d> Scene<'d> {
         let shape = self.path(spec.path, &spec.transform);
         let reach = lattice_blur_px(self.kernel, spec.radius, self.eff_scale);
         shape.grown(self.px(reach + REGION_PAD_PX))
+    }
+
+    /// Changes only pixels inside the path, but reads the backdrop up to `backdrop_reach_design` around it.
+    fn glass(&self, spec: &GlassSpec) -> Extent {
+        let shape = self.path(spec.path, &spec.transform);
+        let reach_px = spec.params.backdrop_reach_design() * f64::from(self.eff_scale);
+        shape.grown(self.px(reach_px + REGION_PAD_PX))
     }
 
     fn source(&mut self, source: &EffectSource) -> Extent {

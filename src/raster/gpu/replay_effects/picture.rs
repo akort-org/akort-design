@@ -53,7 +53,7 @@ impl PicturePipelines {
 
 /// How the scene lies on the canvas of a session.
 #[derive(Clone, Copy)]
-struct SceneView {
+pub(super) struct SceneView {
     viewport_ts: Transform2D,
     eff_scale: f32,
     target_size: [u32; 2],
@@ -61,7 +61,7 @@ struct SceneView {
 }
 
 impl SceneView {
-    fn of(session: &GpuReplaySession<'_>) -> Self {
+    pub(super) fn of(session: &GpuReplaySession<'_>) -> Self {
         Self {
             viewport_ts: session.viewport_ts,
             eff_scale: session.eff_scale,
@@ -70,7 +70,7 @@ impl SceneView {
         }
     }
 
-    fn set(self, session: &mut GpuReplaySession<'_>) {
+    pub(super) fn set(self, session: &mut GpuReplaySession<'_>) {
         session.viewport_ts = self.viewport_ts;
         session.eff_scale = self.eff_scale;
         session.target_size = self.target_size;
@@ -78,7 +78,7 @@ impl SceneView {
     }
 
     /// The same scene in a picture; both axes of a lattice have one scale.
-    fn placed(self, [[scale, x], [_, y]]: [[f64; 2]; 2], side: u32) -> Self {
+    pub(super) fn placed(self, [[scale, x], [_, y]]: [[f64; 2]; 2], side: u32) -> Self {
         let ts = self.viewport_ts;
         let scaled = |v: f32, shift: f64| (f64::from(v) * scale + shift) as f32;
         Self {

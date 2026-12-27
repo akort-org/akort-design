@@ -292,6 +292,26 @@ impl Shown {
     }
 }
 
+/// The box of `outline` in pixels of the current frame, intersected with the boxes of the open clips.
+pub(super) fn seen_outline_box(
+    session: &GpuReplaySession<'_>,
+    draw: &DrawState,
+    dl: &DisplayList,
+    outline: &EffectSource,
+) -> DesignResult<Option<[f64; 4]>> {
+    let mut seen = source_canvas_bounds(session, dl, outline)?;
+    for clip in draw.open_clips().iter().filter(|clip| !clip.inverted) {
+        let (Some([x0, y0, x1, y1]), Some(clip_outline)) = (seen, clip.outline()) else {
+            return Ok(None);
+        };
+        let clip = source_canvas_bounds(session, dl, &clip_outline)?;
+        seen = clip.map(|[left, top, right, bottom]| {
+            [x0.max(left), y0.max(top), x1.min(right), y1.min(bottom)]
+        });
+    }
+    Ok(seen.filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1))
+}
+
 /// The box of the glass in pixels of the current frame, as far as the boxes of the open clips leave it: round corners cut neither what is blurred nor how it is weighed.
 fn seen_box(
     session: &GpuReplaySession<'_>,
@@ -299,17 +319,7 @@ fn seen_box(
     dl: &DisplayList,
     spec: &BgBlurSpec,
 ) -> DesignResult<Option<[f64; 4]>> {
-    let mut seen = source_canvas_bounds(session, dl, &outline_of(spec))?;
-    for clip in draw.open_clips().iter().filter(|clip| !clip.inverted) {
-        let (Some([x0, y0, x1, y1]), Some(outline)) = (seen, clip.outline()) else {
-            return Ok(None);
-        };
-        let clip = source_canvas_bounds(session, dl, &outline)?;
-        seen = clip.map(|[left, top, right, bottom]| {
-            [x0.max(left), y0.max(top), x1.min(right), y1.min(bottom)]
-        });
-    }
-    Ok(seen.filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1))
+    seen_outline_box(session, draw, dl, &outline_of(spec))
 }
 
 /// One record of four numbers for every column and then for every row.

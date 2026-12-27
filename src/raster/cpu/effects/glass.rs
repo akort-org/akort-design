@@ -13,8 +13,7 @@ use crate::raster::cpu::replay::path_data;
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{DisplayList, GlassSpec};
 use crate::raster::exact::glass::{
-    GlassLattice, GlassTentTap, GlassTransform, blur_direct_h, blur_direct_v,
-    evaluate_glass_sample,
+    GlassLattice, GlassTentTap, GlassTransform, blur_direct_h, blur_direct_v, evaluate_glass_sample,
 };
 use crate::raster::exact::lattice::TILE_TEXELS;
 use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, fade_seeded, store};
@@ -195,8 +194,7 @@ impl CpuTinySkiaBackend<'_> {
         ];
         let [_, _, width, height] = dl.crop_bounds;
         let size = [width, height].map(|side| (side * self.eff_scale).ceil().max(1.0) as u32);
-        let mut dl_toucher =
-            Toucher::new(dl, ts, (self.eff_scale, self.look.kernel), size, around);
+        let mut dl_toucher = Toucher::new(dl, ts, (self.eff_scale, self.look.kernel), size, around);
         let mut ul_toucher = dl
             .underlay
             .as_deref()
@@ -440,7 +438,14 @@ mod tests {
                 ("frost", EffectValue::Float(2.0)),
             ]),
         };
-        let left_bar = rect_node("left", 0.0, 0.0, 50.0, 100.0, solid_paint(0.0, 0.0, 0.0, 1.0));
+        let left_bar = rect_node(
+            "left",
+            0.0,
+            0.0,
+            50.0,
+            100.0,
+            solid_paint(0.0, 0.0, 0.0, 1.0),
+        );
         let right_bar = rect_node(
             "right",
             50.0,

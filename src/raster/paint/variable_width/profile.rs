@@ -25,7 +25,9 @@ pub(super) struct ProfileNotes {
 }
 
 impl WidthProfile {
-    pub(super) fn build(points: &[WidthPoint]) -> Result<(Self, ProfileNotes), (&'static str, String)> {
+    pub(super) fn build(
+        points: &[WidthPoint],
+    ) -> Result<(Self, ProfileNotes), (&'static str, String)> {
         if points.len() > MAX_WIDTH_POINTS {
             return Err((
                 "StrokeWidthPointLimit",

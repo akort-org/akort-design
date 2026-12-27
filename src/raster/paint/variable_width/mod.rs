@@ -333,9 +333,8 @@ fn emit_straight_subinterval(
     let has_width = h0 > 0.0 || h1 > 0.0 || h2 > 0.0 || h3 > 0.0;
     builder.charge()?;
     if profile.is_piece_linear(piece) {
-        let pair = [-1.0, 1.0].map(|sign| {
-            Edge::Line(pa + normal * (sign * h0), pb + normal * (sign * h3))
-        });
+        let pair = [-1.0, 1.0]
+            .map(|sign| Edge::Line(pa + normal * (sign * h0), pb + normal * (sign * h3)));
         out.push(pair);
     } else if profile.is_piece_quadratic(piece) {
         let mid = pa.midpoint(pb);
@@ -394,8 +393,8 @@ fn fit_curve_subinterval(
         if ok && halvings < MAX_HALVINGS {
             let tm = 0.5 * (ta + tb);
             let (_, _, fm) = seg.offset_and_deriv(profile, piece, total_len, weight, tm, sign);
-            let cusp_flip = (fa * fb < 0.0 || fa * fm < 0.0 || fm * fb < 0.0)
-                && halvings < CUSP_MIN_HALVINGS;
+            let cusp_flip =
+                (fa * fb < 0.0 || fa * fm < 0.0 || fm * fb < 0.0) && halvings < CUSP_MIN_HALVINGS;
             if cusp_flip {
                 ok = false;
             } else {
@@ -506,12 +505,7 @@ fn build_seg_parts(
     Ok(has_width)
 }
 
-fn emit_run_ring(
-    builder: &mut Builder<'_>,
-    start_pt: Point,
-    end_pt: Point,
-    parts: &[[Edge; 2]],
-) {
+fn emit_run_ring(builder: &mut Builder<'_>, start_pt: Point, end_pt: Point, parts: &[[Edge; 2]]) {
     let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
         return;
     };
@@ -787,7 +781,13 @@ pub(crate) fn variable_width_stroke_outline(
             let h_end = effective_weight * profile.eval(1.0);
             if h_end > 0.0 {
                 builder.charge()?;
-                push_cap_with_half(&mut builder.pb, last.curve.p3, last.ends[1], h_end, line_cap);
+                push_cap_with_half(
+                    &mut builder.pb,
+                    last.curve.p3,
+                    last.ends[1],
+                    h_end,
+                    line_cap,
+                );
             }
         }
     }

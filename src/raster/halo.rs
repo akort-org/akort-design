@@ -181,8 +181,7 @@ impl<'a> HaloWalker<'a> {
                     ));
                 }
                 EffectKind::Exotic { ref kind, ref raw } if kind == "GLASS" => {
-                    if let Some(glass) =
-                        decode_glass_for_halo(self.doc, &mut self.wire_schema, raw)
+                    if let Some(glass) = decode_glass_for_halo(self.doc, &mut self.wire_schema, raw)
                     {
                         let params = GlassParams {
                             size: [node.width, node.height],

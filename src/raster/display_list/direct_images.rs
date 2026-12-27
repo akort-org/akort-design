@@ -115,7 +115,10 @@ impl DisplayListBuilder {
         // The layers around a draw, which it may need.
         self.visit_draws(|_, cmd, corners, open| {
             let blends = !is_plain(blend_mode_of(cmd))
-                || matches!(cmd, PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. });
+                || matches!(
+                    cmd,
+                    PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. }
+                );
             let mut is_cut = false;
             for open in open.iter().rev() {
                 match open {

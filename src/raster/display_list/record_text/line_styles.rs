@@ -29,7 +29,10 @@ fn dots([x, y, width, thickness]: [f32; 4]) -> Option<Path> {
 /// A stroke of two thirds of a thickness that starts at its lowest point and swings half a thickness up and down around
 /// the middle of the line, with 3.5 thicknesses from wave to wave. Each half wave is one cubic with flat ends,
 /// and the last one that fits ends the line.
-fn wave([x, y, width, thickness]: [f32; 4], budget: &RequestMemoryBudget) -> DesignResult<Option<Path>> {
+fn wave(
+    [x, y, width, thickness]: [f32; 4],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<Path>> {
     let half = 1.75 * thickness;
     let (top, bottom) = (y, y + thickness);
     let count = (width / half + (1.0 - WAVE_LAST_HALF_FIT)).max(0.0) as usize;
@@ -136,7 +139,11 @@ mod tests {
         };
         assert_eq!(halves(60.662_643, 4.0), 8, "un-wavy-3 (8.67 halves)");
         assert_eq!(halves(62.162_643, 4.0), 9, "un-wavy-4 (8.88 halves)");
-        assert_eq!(halves(140.488_63, 1.636_362), 49, "under-wavy2 (49.06 halves)");
+        assert_eq!(
+            halves(140.488_63, 1.636_362),
+            49,
+            "under-wavy2 (49.06 halves)"
+        );
         assert!(
             wave([0.0, 0.0, 4.0, 4.0], &budget).expect("ok").is_none(),
             "0.57 halves draws nothing"

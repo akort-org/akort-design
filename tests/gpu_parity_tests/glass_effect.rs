@@ -11,6 +11,7 @@ use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, GlassSpec, PaintCmd, PathData, PathFillRule, ResolvedPaint,
 };
 use akort_design::raster::exact::glass::GlassParams;
+use akort_design::raster::export_svg_with_budget;
 use akort_design::raster::gpu::ForcedSlices;
 use akort_design::raster::gpu::device::{GpuContext, TexturePool};
 use akort_design::raster::gpu::images::GpuImageCache;
@@ -18,7 +19,6 @@ use akort_design::raster::gpu::pipelines::GpuPipelines;
 use akort_design::raster::gpu::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
 };
-use akort_design::raster::export_svg_with_budget;
 use akort_design::text_icons::CosmicTextShaper;
 
 use crate::{
@@ -228,7 +228,12 @@ fn glass_in_blurred_layer_uses_canvas_fallback_with_cpu_gpu_parity() {
     if !require_gpu_or_skip("glass_in_blurred_layer_uses_canvas_fallback_with_cpu_gpu_parity") {
         return;
     }
-    let bar = filled("bar", NodeKind::Rectangle, [0.0, 0.0, 40.0, 80.0], [1.0, 0.0, 0.0, 1.0]);
+    let bar = filled(
+        "bar",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 40.0, 80.0],
+        [1.0, 0.0, 0.0, 1.0],
+    );
     let mut glass = filled(
         "glass",
         NodeKind::Rectangle,
@@ -272,7 +277,12 @@ fn glass_over_clear_page_and_canvas_overhang_match_cpu_and_gpu() {
     };
 
     // Glass over a clear page with a partial red bar behind half of it.
-    let bar = filled("bar", NodeKind::Rectangle, [0.0, 0.0, 48.0, 96.0], [0.9, 0.1, 0.1, 1.0]);
+    let bar = filled(
+        "bar",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 48.0, 96.0],
+        [0.9, 0.1, 0.1, 1.0],
+    );
     let mut clear_glass = filled(
         "glass",
         NodeKind::Frame,
@@ -288,8 +298,18 @@ fn glass_over_clear_page_and_canvas_overhang_match_cpu_and_gpu() {
     assert_same_bytes("glass over clear page", &gpu.image, &cpu.image);
 
     // Glasses overhanging top-left and bottom-right canvas edges.
-    let bg_l = filled("l", NodeKind::Rectangle, [0.0, 0.0, 50.0, 80.0], [0.1, 0.2, 0.8, 1.0]);
-    let bg_r = filled("r", NodeKind::Rectangle, [50.0, 0.0, 50.0, 80.0], [0.9, 0.8, 0.1, 1.0]);
+    let bg_l = filled(
+        "l",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 50.0, 80.0],
+        [0.1, 0.2, 0.8, 1.0],
+    );
+    let bg_r = filled(
+        "r",
+        NodeKind::Rectangle,
+        [50.0, 0.0, 50.0, 80.0],
+        [0.9, 0.8, 0.1, 1.0],
+    );
     let mut tl = filled(
         "tl",
         NodeKind::Frame,
@@ -334,9 +354,24 @@ fn stacked_glasses_and_faded_groups_match_cpu_and_gpu() {
 
     // Two overlapping glasses over striped bars.
     let mut nodes = vec![
-        filled("b0", NodeKind::Rectangle, [0.0, 0.0, 32.0, 100.0], [0.0, 0.0, 0.0, 1.0]),
-        filled("b1", NodeKind::Rectangle, [32.0, 0.0, 32.0, 100.0], [1.0, 0.2, 0.2, 1.0]),
-        filled("b2", NodeKind::Rectangle, [64.0, 0.0, 36.0, 100.0], [0.1, 0.6, 1.0, 1.0]),
+        filled(
+            "b0",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 32.0, 100.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ),
+        filled(
+            "b1",
+            NodeKind::Rectangle,
+            [32.0, 0.0, 32.0, 100.0],
+            [1.0, 0.2, 0.2, 1.0],
+        ),
+        filled(
+            "b2",
+            NodeKind::Rectangle,
+            [64.0, 0.0, 36.0, 100.0],
+            [0.1, 0.6, 1.0, 1.0],
+        ),
     ];
     let mut ga = filled(
         "ga",
@@ -415,8 +450,18 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
 
     // Zero-sized glass boxes (must not panic, must match CPU byte-for-byte).
     for (label, w, h) in [("size-0w", 0.0, 40.0), ("size-0h", 40.0, 0.0)] {
-        let bg = filled("bg", NodeKind::Rectangle, [0.0, 0.0, 32.0, 64.0], [0.2, 0.4, 0.8, 1.0]);
-        let mut g = filled("g", NodeKind::Frame, [16.0, 12.0, w, h], [1.0, 1.0, 1.0, 0.1]);
+        let bg = filled(
+            "bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 32.0, 64.0],
+            [0.2, 0.4, 0.8, 1.0],
+        );
+        let mut g = filled(
+            "g",
+            NodeKind::Frame,
+            [16.0, 12.0, w, h],
+            [1.0, 1.0, 1.0, 0.1],
+        );
         g.effects = vec![glass_effect(cfg)];
         let mut s = Scene::board(64.0, 64.0, vec![bg, g]);
         s.rounding = FigmaRounding::Export;
@@ -426,8 +471,18 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
 
     // Tiny glass boxes (subpixel and 2x2).
     for (label, w, h) in [("tiny-subpx", 0.25, 0.25), ("tiny-2x2", 2.0, 2.0)] {
-        let bg = filled("bg", NodeKind::Rectangle, [0.0, 0.0, 32.0, 64.0], [0.8, 0.1, 0.1, 1.0]);
-        let mut g = filled("g", NodeKind::Frame, [30.0, 30.0, w, h], [1.0, 1.0, 1.0, 0.2]);
+        let bg = filled(
+            "bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 32.0, 64.0],
+            [0.8, 0.1, 0.1, 1.0],
+        );
+        let mut g = filled(
+            "g",
+            NodeKind::Frame,
+            [30.0, 30.0, w, h],
+            [1.0, 1.0, 1.0, 0.2],
+        );
         g.effects = vec![glass_effect(cfg)];
         let mut s = Scene::board(64.0, 64.0, vec![bg, g]);
         s.rounding = FigmaRounding::Export;
@@ -437,9 +492,24 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
 
     // Large glass crossing 512-texel tile boundaries (600x96 -> 1200x192 canvas texels, 3 tiles wide).
     let mut big_nodes = vec![
-        filled("l", NodeKind::Rectangle, [0.0, 0.0, 260.0, 96.0], [0.0, 0.0, 0.0, 1.0]),
-        filled("m", NodeKind::Rectangle, [260.0, 0.0, 120.0, 96.0], [0.9, 0.1, 0.1, 1.0]),
-        filled("r", NodeKind::Rectangle, [380.0, 0.0, 220.0, 96.0], [0.1, 0.3, 0.9, 1.0]),
+        filled(
+            "l",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 260.0, 96.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ),
+        filled(
+            "m",
+            NodeKind::Rectangle,
+            [260.0, 0.0, 120.0, 96.0],
+            [0.9, 0.1, 0.1, 1.0],
+        ),
+        filled(
+            "r",
+            NodeKind::Rectangle,
+            [380.0, 0.0, 220.0, 96.0],
+            [0.1, 0.3, 0.9, 1.0],
+        ),
     ];
     let mut wide = filled(
         "wide",
@@ -491,7 +561,12 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
     let (gpu, _) = assert_parity("switch zone P_des=13", &switch_scene);
     assert!(has_diag(&gpu, "GlassEffectApproximated"));
 
-    let bar = filled("bar", NodeKind::Rectangle, [0.0, 0.0, 48.0, 96.0], [0.8, 0.2, 0.1, 1.0]);
+    let bar = filled(
+        "bar",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 48.0, 96.0],
+        [0.8, 0.2, 0.1, 1.0],
+    );
     let mut turned = filled(
         "turned",
         NodeKind::Frame,
@@ -535,7 +610,9 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
     )
     .unwrap();
     assert!(
-        svg.diagnostics.iter().any(|d| d.code == "SvgUnsupportedGlass"),
+        svg.diagnostics
+            .iter()
+            .any(|d| d.code == "SvgUnsupportedGlass"),
         "expected SvgUnsupportedGlass, got {:?}",
         svg.diagnostics
     );
@@ -572,7 +649,9 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
         ];
         for i in 0..16 {
             let x = i as f32 * 10.0;
-            let p = b.push_path(PathData::rect([x, 0.0, x + 10.0, 128.0])).unwrap();
+            let p = b
+                .push_path(PathData::rect([x, 0.0, x + 10.0, 128.0]))
+                .unwrap();
             b.push_cmd(PaintCmd::FillPath {
                 path: p,
                 fill_rule: PathFillRule::NonZero,
@@ -657,7 +736,10 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
         }
     };
 
-    for (label, in_blur) in [("sliced redrawn glass", false), ("sliced blurred-layer glass", true)] {
+    for (label, in_blur) in [
+        ("sliced redrawn glass", false),
+        ("sliced blurred-layer glass", true),
+    ] {
         let dl = build_list(in_blur);
         let whole = render(&dl, None);
         let sliced = render(&dl, Some(ForcedSlices::Grid([2, 2])));

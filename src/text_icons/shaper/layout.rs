@@ -173,7 +173,12 @@ pub(super) fn shape_lines(
             && let Some(number) = counter.next(list)
         {
             reserve_vec_push(&mut items, &mut kept_tracker)?;
-            items.push((kept_before, list, item_style_idx, (number, para_slice.start)));
+            items.push((
+                kept_before,
+                list,
+                item_style_idx,
+                (number, para_slice.start),
+            ));
             if let Some(slot) = used_style_indices.get_mut(item_style_idx) {
                 *slot = true;
             }

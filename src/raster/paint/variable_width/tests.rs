@@ -67,20 +67,37 @@ fn profile_matches_straight_cell_formulas() {
 fn straight_cells_emit_no_diagnostics_and_exact_bounds() {
     let st = plain_stroke(16.0);
     for (d, pts) in [
-        ("M 0 24 L 96 24", vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)]),
-        ("M 0 24 L 96 24", vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 0.0, 0)]),
         (
             "M 0 24 L 96 24",
-            vec![wp(0.0, 0.0, 0.0, 0), wp(0.5, 1.0, 1.0, 0), wp(1.0, 0.0, 0.0, 0)],
+            vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)],
         ),
-        ("M 0 24 L 96 24", vec![wp(0.25, 0.5, 0.5, 0), wp(0.75, 1.0, 1.0, 0)]),
+        (
+            "M 0 24 L 96 24",
+            vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 0.0, 0)],
+        ),
+        (
+            "M 0 24 L 96 24",
+            vec![
+                wp(0.0, 0.0, 0.0, 0),
+                wp(0.5, 1.0, 1.0, 0),
+                wp(1.0, 0.0, 0.0, 0),
+            ],
+        ),
+        (
+            "M 0 24 L 96 24",
+            vec![wp(0.25, 0.5, 0.5, 0), wp(0.75, 1.0, 1.0, 0)],
+        ),
         (
             "M 0 24 L 32 24 L 96 24",
             vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)],
         ),
     ] {
         let out = build(d, &st, true, &pts);
-        assert!(out.diagnostics.is_empty(), "unexpected diagnostics: {:?}", out.diagnostics);
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            out.diagnostics
+        );
         let VariableWidthResult::Drawn(Some(path)) = out.outline else {
             panic!("expected drawn outline");
         };
@@ -103,7 +120,11 @@ fn curve_reports_third_of_pixel_approximation() {
     );
     assert_eq!(out.diagnostics.len(), 1);
     assert_eq!(out.diagnostics[0].0, "VariableStrokeWidthApproximated");
-    assert!(out.diagnostics[0].1.contains("up to about a third of a pixel beside Figma's edge on curves"));
+    assert!(
+        out.diagnostics[0]
+            .1
+            .contains("up to about a third of a pixel beside Figma's edge on curves")
+    );
     assert!(matches!(out.outline, VariableWidthResult::Drawn(Some(_))));
 }
 
@@ -111,11 +132,24 @@ fn curve_reports_third_of_pixel_approximation() {
 fn unsettled_and_special_cases_report_diagnostics() {
     let st = plain_stroke(16.0);
     // Descent larger than ascent.
-    let out = build("M 0 24 L 96 24", &st, true, &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 0.2, 1.0, 0)]);
-    assert!(out.diagnostics.iter().any(|(_, m)| m.contains("descent larger than its ascent")));
+    let out = build(
+        "M 0 24 L 96 24",
+        &st,
+        true,
+        &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 0.2, 1.0, 0)],
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|(_, m)| m.contains("descent larger than its ascent"))
+    );
 
     // Monotonic inner point keeps rising without overshooting or going negative.
-    let pts = [wp(0.0, 0.0, 0.0, 0), wp(0.3, 0.7, 0.7, 0), wp(1.0, 1.0, 1.0, 0)];
+    let pts = [
+        wp(0.0, 0.0, 0.0, 0),
+        wp(0.3, 0.7, 0.7, 0),
+        wp(1.0, 1.0, 1.0, 0),
+    ];
     let (prof, notes) = WidthProfile::build(&pts).unwrap();
     assert!(notes.monotonic_inner);
     let mut prev = -1.0_f64;
@@ -125,28 +159,51 @@ fn unsettled_and_special_cases_report_diagnostics() {
         prev = v;
     }
     let out = build("M 0 24 L 96 24", &st, true, &pts);
-    assert!(out.diagnostics.iter().any(|(_, m)| m.contains("keeps rising or falling")));
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|(_, m)| m.contains("keeps rising or falling"))
+    );
 
     // Dashes and heads fall back to even stroke with diagnostic.
     let mut dashed = plain_stroke(8.0);
     dashed.dash_pattern = vec![4.0, 4.0];
-    let out = build("M 0 24 L 96 24", &dashed, true, &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)]);
+    let out = build(
+        "M 0 24 L 96 24",
+        &dashed,
+        true,
+        &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
     assert!(matches!(out.outline, VariableWidthResult::FallbackEven));
     assert_eq!(out.diagnostics[0].0, "StrokeLookNotDrawn");
 
     let mut headed = plain_stroke(8.0);
     headed.cap = StrokeCap::TriangleArrow;
-    let out = build("M 0 24 L 96 24", &headed, true, &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)]);
+    let out = build(
+        "M 0 24 L 96 24",
+        &headed,
+        true,
+        &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
     assert!(matches!(out.outline, VariableWidthResult::FallbackEven));
     assert_eq!(out.diagnostics[0].0, "StrokeLookNotDrawn");
 
     // Closed path with real corners and Outside alignment draws outline and reports.
     let mut outside = plain_stroke(8.0);
     outside.align = StrokeAlign::Outside;
-    let out = build("M 0 0 L 40 0 L 40 40 L 0 40 Z", &outside, false, &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)]);
+    let out = build(
+        "M 0 0 L 40 0 L 40 40 L 0 40 Z",
+        &outside,
+        false,
+        &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
     assert!(matches!(out.outline, VariableWidthResult::Drawn(Some(_))));
     assert!(out.diagnostics.iter().any(|(_, m)| m.contains("closed")));
-    assert!(out.diagnostics.iter().any(|(_, m)| m.contains("inside or outside")));
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|(_, m)| m.contains("inside or outside"))
+    );
     assert!(out.diagnostics.iter().any(|(_, m)| m.contains("corners")));
 }
 
@@ -175,7 +232,12 @@ fn extreme_values_do_not_hang_or_produce_nan() {
     assert!(matches!(out.outline, VariableWidthResult::FallbackEven));
 
     // Zero length line.
-    let out = build("M 10 10 L 10 10", &st, true, &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)]);
+    let out = build(
+        "M 10 10 L 10 10",
+        &st,
+        true,
+        &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
     assert!(matches!(out.outline, VariableWidthResult::Drawn(None)));
 
     // Thousands of points -> hits limit with diagnostic instead of hanging.

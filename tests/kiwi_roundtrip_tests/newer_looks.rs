@@ -386,7 +386,11 @@ fn strokes_have_a_changing_width_or_waver() {
             .all(|(code, _)| code == "VariableStrokeWidthApproximated"),
         "expected narrowed VariableStrokeWidthApproximated diagnostics on closed rect with segment=2, got {diags:?}"
     );
-    assert!(diags.iter().any(|(_, m)| m.contains("segment other than 0")));
+    assert!(
+        diags
+            .iter()
+            .any(|(_, m)| m.contains("segment other than 0"))
+    );
     assert!(diags.iter().any(|(_, m)| m.contains("closed")));
     assert!(diags.iter().any(|(_, m)| m.contains("corners")));
 

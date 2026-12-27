@@ -66,7 +66,11 @@ enum NodeTextPaint {
 }
 
 impl NodeTextPaint {
-    pub(super) fn flush(&self, ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> DesignResult<()> {
+    pub(super) fn flush(
+        &self,
+        ctx: &mut RecordContext<'_>,
+        draw: &TextDraw<'_>,
+    ) -> DesignResult<()> {
         let Self::Fills(fills, Some(combined)) = self else {
             return Ok(());
         };
@@ -331,7 +335,11 @@ fn record_shaped_text(
         {
             report_undrawn_line(ctx, node, style)?;
             let look = style.decoration_look;
-            layers.push(style.decoration, (look.style, look.color.or(run_color)), rect);
+            layers.push(
+                style.decoration,
+                (look.style, look.color.or(run_color)),
+                rect,
+            );
         }
     }
     layers.behind.record(ctx, draw, &paint)?;
@@ -912,9 +920,17 @@ mod tests {
                 .collect()
         };
         let stored = record_node(&doc, &stored_view("t1"), &text_node(&text), "t1");
-        assert_eq!(paint_of(&stored), [red, black, black], "stored underline first");
+        assert_eq!(
+            paint_of(&stored),
+            [red, black, black],
+            "stored underline first"
+        );
         let shaped = record_node(&doc, &ResolvedView::default(), &text_node(&text), "t1");
-        assert_eq!(paint_of(&shaped), [red, black, black], "shaped underline first");
+        assert_eq!(
+            paint_of(&shaped),
+            [red, black, black],
+            "shaped underline first"
+        );
     }
 
     #[test]
@@ -944,6 +960,9 @@ mod tests {
         let recorded = fills(&list);
         assert_eq!(recorded.len(), 1, "all glyphs combine into one image fill");
         let bounds = list.path(recorded[0].0).unwrap().bounds;
-        assert!((bounds[0] - 1.0).abs() < 1e-3 && (bounds[2] - 16.0).abs() < 1e-3, "{bounds:?}");
+        assert!(
+            (bounds[0] - 1.0).abs() < 1e-3 && (bounds[2] - 16.0).abs() < 1e-3,
+            "{bounds:?}"
+        );
     }
 }

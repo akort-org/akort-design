@@ -530,8 +530,7 @@ impl<'i, 's> RefWalker<'_, 'i, 's> {
         }
         if plan.role == Role::EffectType && has_effects {
             let kind = Some(r.read_var_uint()?);
-            self.blurs_backdrop |=
-                kind == self.plan.background_blur || kind == self.plan.glass;
+            self.blurs_backdrop |= kind == self.plan.background_blur || kind == self.plan.glass;
             return Ok(());
         }
         let kiwi = index.kiwi_field(field);

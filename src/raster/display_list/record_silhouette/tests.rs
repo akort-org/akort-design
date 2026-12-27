@@ -146,7 +146,7 @@ fn a_filled_frame_casts_what_sticks_out_of_it_too() {
     assert_eq!(
         command_tags(&list),
         [
-            "begin", "drop", "fill", "begin", "fill", "end", "inner", "end"
+            "begin", "iso", "drop", "uniso", "fill", "begin", "fill", "end", "inner", "end"
         ]
     );
     let [drop, inner] = shadows(&list);

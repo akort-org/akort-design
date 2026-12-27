@@ -38,7 +38,11 @@ fn wp(position: f32, ascent: f32, descent: f32, segment: i32) -> WidthPoint {
     }
 }
 
-fn wp_vector(path_cmd: &str, weight: f32, points: Vec<WidthPoint>) -> (AkDesignDocument, NodeRecord) {
+fn wp_vector(
+    path_cmd: &str,
+    weight: f32,
+    points: Vec<WidthPoint>,
+) -> (AkDesignDocument, NodeRecord) {
     let mut node = NodeRecord {
         id: NodeId::new("wp-node"),
         name: "wp-node".to_owned(),
@@ -93,20 +97,36 @@ fn wp_base_records_tapered_outline_reaching_full_weight_without_diagnostics() {
 
 #[test]
 fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
-    let points = vec![wp(0.0, 0.0, 0.0, 0), wp(0.5, 1.0, 1.0, 0), wp(1.0, 0.0, 0.0, 0)];
+    let points = vec![
+        wp(0.0, 0.0, 0.0, 0),
+        wp(0.5, 1.0, 1.0, 0),
+        wp(1.0, 0.0, 0.0, 0),
+    ];
     let (mut doc, node) = wp_vector("M 0 24 L 96 24", 16.0, points.clone());
     // Vector bounds: ascent=1 expands by full weight (16) on each side, not half (8).
     let box_bounds = stroked_box(&node, [0.0, 24.0, 96.0, 24.0], false);
     assert!((box_bounds[1] - 8.0).abs() < 1e-3, "top={}", box_bounds[1]);
-    assert!((box_bounds[3] - 40.0).abs() < 1e-3, "bottom={}", box_bounds[3]);
+    assert!(
+        (box_bounds[3] - 40.0).abs() < 1e-3,
+        "bottom={}",
+        box_bounds[3]
+    );
 
     // Line bounds: horizontal line at y=-8 with ascent=1 expands 24 above and 8 below.
     let mut line = node.clone();
     line.kind = NodeKind::Line;
     line.height = 0.0;
     let line_bounds = stroked_box(&line, [0.0, 0.0, 96.0, 0.0], false);
-    assert!(line_bounds[1] <= -24.0 + 1e-3, "line top={}", line_bounds[1]);
-    assert!(line_bounds[3] >= 8.0 - 1e-3, "line bottom={}", line_bounds[3]);
+    assert!(
+        line_bounds[1] <= -24.0 + 1e-3,
+        "line top={}",
+        line_bounds[1]
+    );
+    assert!(
+        line_bounds[3] >= 8.0 - 1e-3,
+        "line bottom={}",
+        line_bounds[3]
+    );
 
     // SVG export writes the filled variable-width outline without stroke diagnostics.
     let mut page = crate::ir::PageMeta {
@@ -131,10 +151,22 @@ fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
         &budget,
     )
     .unwrap();
-    assert!(svg.diagnostics.is_empty(), "svg diags={:?}", svg.diagnostics);
+    assert!(
+        svg.diagnostics.is_empty(),
+        "svg diags={:?}",
+        svg.diagnostics
+    );
     assert!(svg.svg.contains("<path"), "svg missing path: {}", svg.svg);
-    assert!(svg.svg.contains("fill=\"#000000\""), "svg missing filled variable-width stroke: {}", svg.svg);
-    assert!(!svg.svg.contains("stroke-width="), "svg fell back to even stroke: {}", svg.svg);
+    assert!(
+        svg.svg.contains("fill=\"#000000\""),
+        "svg missing filled variable-width stroke: {}",
+        svg.svg
+    );
+    assert!(
+        !svg.svg.contains("stroke-width="),
+        "svg fell back to even stroke: {}",
+        svg.svg
+    );
 
     // Curved variable-width stroke reports approximation in SVG too.
     let (mut cdoc, mut cnode) = wp_vector(
@@ -176,7 +208,8 @@ fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
         csvg.diagnostics
             .iter()
             .any(|d| d.code == "VariableStrokeWidthApproximated"
-                && d.message.contains("up to about a third of a pixel beside Figma's edge on curves")),
+                && d.message
+                    .contains("up to about a third of a pixel beside Figma's edge on curves")),
         "expected curve diagnostic in SVG export, got {:?}",
         csvg.diagnostics
     );
@@ -189,13 +222,13 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
     use crate::raster::display_list::record_node_display_list;
     use crate::raster::gpu::ForcedSlices;
     use crate::raster::gpu::device::GpuContext;
+    use crate::raster::gpu::device::TexturePool;
     use crate::raster::gpu::images::GpuImageCache;
     use crate::raster::gpu::pipelines::GpuPipelines;
     use crate::raster::gpu::readback::readback_texture_rgba_blocking;
     use crate::raster::gpu::replay::{
         GpuReplayResources, GpuReplayTarget, render_display_list_to_texture,
     };
-    use crate::raster::gpu::device::TexturePool;
     use crate::raster::transforms::resolve_standalone_target;
 
     let Ok(mut ctx) = GpuContext::new_headless_blocking() else {
@@ -207,7 +240,11 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
     let mut peak = wp_vector(
         "M 0 24 L 220 24",
         24.0,
-        vec![wp(0.0, 0.0, 0.0, 0), wp(0.5, 1.0, 1.0, 0), wp(1.0, 0.0, 0.0, 0)],
+        vec![
+            wp(0.0, 0.0, 0.0, 0),
+            wp(0.5, 1.0, 1.0, 0),
+            wp(1.0, 0.0, 0.0, 0),
+        ],
     )
     .1;
     peak.id = NodeId::new("peak");
@@ -264,9 +301,12 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
         limits: DesignLimits::default(),
         budget: budget.clone(),
     };
-    let (dl, _) =
-        record_node_display_list(inputs, &target_spec, Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)))
-            .unwrap();
+    let (dl, _) = record_node_display_list(
+        inputs,
+        &target_spec,
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+    )
+    .unwrap();
 
     let pipes = GpuPipelines::new(&ctx.device);
     let mut pool = TexturePool::new(&ctx);
@@ -312,7 +352,15 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
 
     let whole = render(&mut ctx, &mut pool, &mut images, None);
     for grid in [[2, 2], [3, 2]] {
-        let sliced = render(&mut ctx, &mut pool, &mut images, Some(ForcedSlices::Grid(grid)));
-        assert_eq!(whole, sliced, "slice grid {grid:?} differed from whole frame");
+        let sliced = render(
+            &mut ctx,
+            &mut pool,
+            &mut images,
+            Some(ForcedSlices::Grid(grid)),
+        );
+        assert_eq!(
+            whole, sliced,
+            "slice grid {grid:?} differed from whole frame"
+        );
     }
 }

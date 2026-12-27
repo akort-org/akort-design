@@ -413,7 +413,11 @@ pub(super) struct Layers<'s> {
 
 impl<'s> Layers<'s> {
     /// `at` is the corner of the canvas on the root.
-    pub(super) fn new(seen: &[SeenSurface<'s>], at: [i64; 2], size: [u32; 2]) -> DesignResult<Self> {
+    pub(super) fn new(
+        seen: &[SeenSurface<'s>],
+        at: [i64; 2],
+        size: [u32; 2],
+    ) -> DesignResult<Self> {
         let mut surfaces = Vec::new();
         for surface in seen {
             let pixels = surface.pixels;

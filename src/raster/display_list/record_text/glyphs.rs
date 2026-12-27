@@ -566,7 +566,10 @@ pub(super) fn record_preserved_glyphs(
         });
         let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
 
-        if needs_styled_glyphs && glyph.first_character.is_some() && let Some(style) = run_style {
+        if needs_styled_glyphs
+            && glyph.first_character.is_some()
+            && let Some(style) = run_style
+        {
             let look = style.decoration_look;
             styled_glyphs.push(StyledGlyph {
                 position: [px, py],
@@ -652,7 +655,11 @@ pub(super) fn record_preserved_glyphs(
             {
                 report_undrawn_line(ctx, node, style)?;
                 let look = style.decoration_look;
-                layers.push(style.decoration, (look.style, look.color.or(run_color)), rect);
+                layers.push(
+                    style.decoration,
+                    (look.style, look.color.or(run_color)),
+                    rect,
+                );
             }
         }
         drawn += 1;
@@ -783,7 +790,9 @@ fn marker_run_style<'t>(
 ) -> Option<&'t TextStyle> {
     let para_start = |fc: u32| {
         let byte_idx = utf16_offset_to_utf8(&text.content, fc as usize);
-        text.content[..byte_idx].rfind('\n').map_or(0, |pos| pos + 1)
+        text.content[..byte_idx]
+            .rfind('\n')
+            .map_or(0, |pos| pos + 1)
     };
     if let Some(fc) = glyphs.iter().find_map(|g| {
         let fc = g.first_character?;

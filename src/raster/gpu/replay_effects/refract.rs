@@ -335,7 +335,10 @@ fn glass_redrawn(
     Ok(Some(backdrop))
 }
 
-fn upload_taps(session: &mut GpuReplaySession<'_>, taps: &[GlassTentTap]) -> DesignResult<UploadSlice> {
+fn upload_taps(
+    session: &mut GpuReplaySession<'_>,
+    taps: &[GlassTentTap],
+) -> DesignResult<UploadSlice> {
     let kind = UploadKind::Storage;
     let align = session.default_alignment(kind);
     session.upload_records(kind, align, taps.len() * TAP_BYTES, |out| {
@@ -365,7 +368,11 @@ fn blur_tile(
     let [pic_w, pic_h] = pic.each_ref().map(|r| r.len() as u32);
     let half = session.acquire_frame_color([cell_w, pic_h])?;
     let clear = wgpu::Color::TRANSPARENT;
-    drop(begin_cleared_pass(&mut session.encoder, &view_of(&half), clear));
+    drop(begin_cleared_pass(
+        &mut session.encoder,
+        &view_of(&half),
+        clear,
+    ));
     let is_export = u32::from(session.rounding == FigmaRounding::Export);
 
     if let Some(list) = redrawn {
@@ -543,7 +550,11 @@ fn run_blur_h_all(
     let src_view = view_of(src);
     let inputs = [uniform.binding(), taps.binding(), View(&src_view)];
     let bg = bind_group(session, &session.pipes.refract.blur_layout, &inputs);
-    let mut pass = begin_cleared_pass(&mut session.encoder, &view_of(half), wgpu::Color::TRANSPARENT);
+    let mut pass = begin_cleared_pass(
+        &mut session.encoder,
+        &view_of(half),
+        wgpu::Color::TRANSPARENT,
+    );
     pass.set_pipeline(&session.pipes.refract.blur_h_all);
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);
@@ -572,8 +583,8 @@ fn sample_fallback_picture(
                 for pass in 0..PASS_COUNT {
                     let [scale, shift] = placements[pass];
                     let six = f64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][axis]) / 16.0;
-                    let r = ((f64::from(q) + six - shift) / scale).floor() as i32
-                        - snap_corner[axis];
+                    let r =
+                        ((f64::from(q) + six - shift) / scale).floor() as i32 - snap_corner[axis];
                     out.write_i32(r)?;
                 }
             }
@@ -590,8 +601,11 @@ fn sample_fallback_picture(
     let cv = view_of(canvas);
     let inputs = [uniform.binding(), coords.binding(), View(&cv)];
     let bg = bind_group(session, &session.pipes.refract.sample_layout, &inputs);
-    let mut pass =
-        begin_cleared_pass(&mut session.encoder, &view_of(&picture), wgpu::Color::TRANSPARENT);
+    let mut pass = begin_cleared_pass(
+        &mut session.encoder,
+        &view_of(&picture),
+        wgpu::Color::TRANSPARENT,
+    );
     pass.set_pipeline(&session.pipes.refract.sample_canvas);
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);

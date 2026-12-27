@@ -215,12 +215,7 @@ fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
                         transformed_rect_aabb(spec.transform, x0, y0, x1, y1);
                     let reach =
                         glass_scene_reach(spec.transform, spec.params.backdrop_reach_design());
-                    let local = [
-                        min_x - reach,
-                        min_y - reach,
-                        max_x + reach,
-                        max_y + reach,
-                    ];
+                    let local = [min_x - reach, min_y - reach, max_x + reach, max_y + reach];
                     boxes.push(BlurBox {
                         bounds: [local[0] + x, local[1] + y, local[2] + x, local[3] + y],
                         is_over_content,
@@ -510,9 +505,8 @@ fn keep_sibling(
     // The underlay is no larger than the export, so a layer blur would miss what lies beside it.
     let [x0, y0, x1, y1] = common(bounds, export);
     let sticks_out = [x0, y0, x1, y1] != bounds;
-    let is_glass = |e: &EffectKind| {
-        matches!(e, EffectKind::BackgroundBlur { .. }) || is_glass_effect(e)
-    };
+    let is_glass =
+        |e: &EffectKind| matches!(e, EffectKind::BackgroundBlur { .. }) || is_glass_effect(e);
     let is_blur = |e: &EffectKind| matches!(e, EffectKind::LayerBlur { .. });
     if holds_effect(ctx, &sibling, is_glass) || (sticks_out && holds_effect(ctx, &sibling, is_blur))
     {

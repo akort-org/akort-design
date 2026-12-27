@@ -163,8 +163,8 @@ fn frame_strokes_and_spread_depend_on_clipping() {
         assert_eq!(
             command_tags(&open),
             [
-                "begin", "iso", "drop", "uniso", "fill", "stroke", "begin", "fill", "end",
-                "inner", "end"
+                "begin", "iso", "drop", "uniso", "fill", "stroke", "begin", "fill", "end", "inner",
+                "end"
             ],
             "{kind:?}"
         );
@@ -551,7 +551,10 @@ fn several_shadows_of_an_unclipped_frame_with_children_are_blended_first() {
     let mut hidden_child = filled("a", 0.5);
     hidden_child.visible = false;
     let list = record_root(vec![card, hidden_child], &ResolvedView::default(), "card");
-    assert_eq!(command_tags(&list), ["begin", "iso", "drop", "uniso", "fill", "end"]);
+    assert_eq!(
+        command_tags(&list),
+        ["begin", "iso", "drop", "uniso", "fill", "end"]
+    );
 }
 
 #[test]

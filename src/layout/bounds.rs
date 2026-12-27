@@ -331,7 +331,12 @@ fn is_open_stroked_path(node: &NodeRecord, width: f32, height: f32) -> bool {
 }
 
 /// Ink of a `LINE` stroke outside its box as (top, right, bottom, left): the band lies on one side of the segment.
-fn line_stroke_expansion(stroke: &Stroke, width_scale: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+fn line_stroke_expansion(
+    stroke: &Stroke,
+    width_scale: f32,
+    w: f32,
+    h: f32,
+) -> (f32, f32, f32, f32) {
     let weight = sanitize_non_neg(stroke.weight);
     let len = w.hypot(h);
     if weight <= 0.0 || len <= 1e-6 {

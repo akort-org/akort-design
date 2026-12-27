@@ -303,8 +303,8 @@ impl GlassParams {
         let refr = f64::from(self.safe_refraction().abs());
         let ca = f64::from(self.safe_dispersion().abs());
         let r_ref = f64::from(self.safe_reflection());
-        let raw_reach = f64::from(self.effective_frost())
-            + d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca);
+        let raw_reach =
+            f64::from(self.effective_frost()) + d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca);
         if raw_reach > f64::from(limit) {
             return Some(format!(
                 "glass backdrop reach ({raw_reach:.1}px) exceeds MAX_GLASS_RADIUS ({limit}) and was clamped"
@@ -450,7 +450,8 @@ impl GlassLattice {
             .map(|(off, w)| {
                 let delta = 0.5 + 2.0 * off;
                 let mut base = delta.floor() as i32;
-                let mut share = ((delta - f64::from(base)) * f64::from(SHARE_ONE) + 0.5).floor() as u32;
+                let mut share =
+                    ((delta - f64::from(base)) * f64::from(SHARE_ONE) + 0.5).floor() as u32;
                 if share >= SHARE_ONE {
                     base += 1;
                     share = 0;
@@ -922,10 +923,8 @@ pub fn evaluate_glass_sample(
 
     let l_term = specular_light(t, n_out, params.safe_light(), params.light_dir());
     if l_term != 0.0 {
-        let a_lit = unfused1(
-            color[3] + unfused1(l_term.max(0.0) * unfused1(1.0 - color[3])),
-        )
-        .clamp(0.0, 1.0);
+        let a_lit = unfused1(color[3] + unfused1(l_term.max(0.0) * unfused1(1.0 - color[3])))
+            .clamp(0.0, 1.0);
         color[0] = unfused1(color[0] + l_term).clamp(0.0, a_lit);
         color[1] = unfused1(color[1] + l_term).clamp(0.0, a_lit);
         color[2] = unfused1(color[2] + l_term).clamp(0.0, a_lit);

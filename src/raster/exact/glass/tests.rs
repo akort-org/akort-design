@@ -44,12 +44,46 @@ fn portable_math_matches_ieee_and_handles_extremes() {
 #[test]
 fn lattice_params_match_verify_all() {
     let cases = [
-        ("gl-plain", 84.0, 72.0, 20.0, 0.0, 0.0, 0.0, 256, 508, 504, 0.992188, 1.968750),
-        ("gl3-d10", 84.0, 72.0, 10.0, 0.8, 0.0, 0.0, 256, 478, 449, 0.933594, 1.753906),
-        ("gl-refract", 84.0, 72.0, 20.0, 0.8, 0.0, 0.0, 512, 904, 809, 1.765625, 3.160156),
-        ("gl-depth60", 84.0, 72.0, 60.0, 0.8, 0.0, 0.0, 512, 831, 699, 1.623047, 2.730469),
-        ("gl-frost", 84.0, 72.0, 20.0, 0.0, 0.0, 8.0, 256, 482, 455, 7.531250, 14.218750),
-        ("gl-all", 84.0, 72.0, 20.0, 0.6, 0.3, 3.0, 512, 909, 817, 5.326172, 9.574219),
+        (
+            "gl-plain", 84.0, 72.0, 20.0, 0.0, 0.0, 0.0, 256, 508, 504, 0.992188, 1.968750,
+        ),
+        (
+            "gl3-d10", 84.0, 72.0, 10.0, 0.8, 0.0, 0.0, 256, 478, 449, 0.933594, 1.753906,
+        ),
+        (
+            "gl-refract",
+            84.0,
+            72.0,
+            20.0,
+            0.8,
+            0.0,
+            0.0,
+            512,
+            904,
+            809,
+            1.765625,
+            3.160156,
+        ),
+        (
+            "gl-depth60",
+            84.0,
+            72.0,
+            60.0,
+            0.8,
+            0.0,
+            0.0,
+            512,
+            831,
+            699,
+            1.623047,
+            2.730469,
+        ),
+        (
+            "gl-frost", 84.0, 72.0, 20.0, 0.0, 0.0, 8.0, 256, 482, 455, 7.531250, 14.218750,
+        ),
+        (
+            "gl-all", 84.0, 72.0, 20.0, 0.6, 0.3, 3.0, 512, 909, 817, 5.326172, 9.574219,
+        ),
     ];
     for (name, w, h, depth, refr, ca, frost, n_cap, m1, m2, r1, r2) in cases {
         let p = GlassParams {
@@ -64,8 +98,16 @@ fn lattice_params_match_verify_all() {
         let l2 = GlassLattice::new(p, 4.0);
         assert_eq!((l1.n_cap, l1.m_2n), (n_cap, m1), "{name} @1x");
         assert_eq!((l2.n_cap, l2.m_2n), (n_cap, m2), "{name} @2x");
-        assert!((l1.r_tent - r1).abs() < 1e-5, "{name} @1x r_tent={}", l1.r_tent);
-        assert!((l2.r_tent - r2).abs() < 1e-5, "{name} @2x r_tent={}", l2.r_tent);
+        assert!(
+            (l1.r_tent - r1).abs() < 1e-5,
+            "{name} @1x r_tent={}",
+            l1.r_tent
+        );
+        assert!(
+            (l2.r_tent - r2).abs() < 1e-5,
+            "{name} @2x r_tent={}",
+            l2.r_tent
+        );
     }
 }
 
@@ -84,7 +126,15 @@ fn sdf_normal_refraction_and_light_match_verify_all() {
         (19.5, 36.0, -19.5, 19.5, [-1.0, 0.0], 0.000_039_5, 0.000_011),
         (25.0, 36.0, -25.0, 25.0, [-1.0, 0.0], 0.0, 0.0),
         (4.0, 4.0, 4.284_271_2, 0.0, [-s2, -s2], 16.0, 0.0),
-        (10.0, 10.0, -4.201_01, 4.201_01, [-s2, -s2], 7.009_993_6, 0.0),
+        (
+            10.0,
+            10.0,
+            -4.201_01,
+            4.201_01,
+            [-s2, -s2],
+            7.009_993_6,
+            0.0,
+        ),
         (42.0, 36.0, -36.0, 36.0, [0.0, 0.0], 0.0, 0.0),
         (80.0, 68.0, 4.284_271_2, 0.0, [s2, s2], 16.0, 0.0),
     ];
@@ -291,5 +341,8 @@ fn backdrop_reach_and_limit_clamping_diagnostics() {
     huge_reach.depth = 10_000.0;
     huge_reach.refraction = 5.0;
     assert!(huge_reach.clamped_limit_reason().is_some());
-    assert_eq!(huge_reach.backdrop_reach_design(), f64::from(MAX_GLASS_RADIUS));
+    assert_eq!(
+        huge_reach.backdrop_reach_design(),
+        f64::from(MAX_GLASS_RADIUS)
+    );
 }

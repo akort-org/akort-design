@@ -4,13 +4,13 @@ use crate::ir::{
     Effect, EffectKind, GlassEffect, NodeId, NodeKind, UnloadedLayer, UnloadedLayers, WireGuid,
     is_glass_effect,
 };
-use crate::raster::exact::glass::GlassParams;
 use crate::kiwi::convert::page_layers::LayerProjector;
 use crate::kiwi::schema_table::{
     FieldSelection, KiwiSchema, SchemaIndex, alloc_exact_vec_budgeted, decode_selected_exact,
     push_budgeted,
 };
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+use crate::raster::exact::glass::GlassParams;
 
 use super::closure::KeptRecords;
 use super::layer_reach::{Item, Part, overlaps, reach_of_layers};

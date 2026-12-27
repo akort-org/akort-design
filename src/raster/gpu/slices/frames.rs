@@ -12,7 +12,7 @@ use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
-use crate::raster::effects::{FADED_LAYER_PAD, layer_blur_px};
+use crate::raster::effects::{FADED_LAYER_PAD, isolated_layer_blur_px};
 use crate::raster::layer_bounds::LayerBounds;
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
@@ -393,9 +393,10 @@ impl Frames {
                 ..
             } => {
                 // It is drawn from pictures of its own, so its frame holds only what shows.
-                let reach = layer_blur_px(
+                let reach = isolated_layer_blur_px(
                     canvas.kernel,
-                    layer_blur_radius.unwrap_or(0.0),
+                    *layer_blur_radius,
+                    dl.progressive_layer_blur(command),
                     canvas.eff_scale,
                 );
                 let region = if bg_blurs.is_empty() {

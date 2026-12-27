@@ -10,6 +10,7 @@ mod lattice;
 mod layers;
 mod passes;
 mod picture;
+mod progressive;
 mod redrawn;
 mod refract;
 mod shadows;
@@ -28,6 +29,8 @@ pub(super) use passes::{Region, pass_radii};
 use passes::{layer_region, needed_region};
 pub(super) use picture::PicturePipelines;
 pub use picture::draw_blurred_layer;
+pub(super) use progressive::ProgressivePipelines;
+pub use progressive::draw_progressive_blurred_layer;
 pub(super) use refract::RefractPipelines;
 pub use refract::apply_glass;
 pub use shadows::{draw_drop_shadow, draw_inner_shadow, report_undrawn_shadow};
@@ -39,9 +42,9 @@ use super::replay_state::{FrameArea, GpuReplaySession, TargetFrame, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{
-    BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId,
+    BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId, ProgressiveBlurSpec,
 };
-use crate::raster::effects::{CanvasPage, FADED_LAYER_PAD, layer_blur_px};
+use crate::raster::effects::{CanvasPage, FADED_LAYER_PAD, isolated_layer_blur_px};
 use crate::raster::exact::tent::TentKind;
 
 /// Pixels that the frame of a mask group keeps around its source and content.
@@ -170,6 +173,8 @@ pub struct IsolatedLayer<'c> {
     pub blend_mode: BlendMode,
     /// By which its content reaches further; [`draw_blurred_layer`] blurs it.
     pub blur_radius: f32,
+    /// Progressive layer blur on this layer, if any.
+    pub progressive_blur: Option<ProgressiveBlurSpec>,
     pub bg_blurs: &'c [BgBlurSpec],
     pub bounds_hint: Option<[f32; 4]>,
     /// Texels of the canvas that the layer has to hold; `None` keeps all that lie in the frame below.
@@ -297,7 +302,12 @@ pub fn push_isolated_layer(
     layer: IsolatedLayer<'_>,
 ) -> DesignResult<bool> {
     let (region, whole) = if layer.bg_blurs.is_empty() {
-        let reach = layer_blur_px(session.look.kernel, layer.blur_radius, session.eff_scale);
+        let reach = isolated_layer_blur_px(
+            session.look.kernel,
+            (layer.blur_radius > 0.0).then_some(layer.blur_radius),
+            layer.progressive_blur,
+            session.eff_scale,
+        );
         let Some(whole) = layer_region(session, layer.bounds_hint, 2 + reach)? else {
             return Ok(false);
         };

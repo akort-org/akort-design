@@ -25,7 +25,7 @@ use crate::ir::{
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::effects::layer_blur_px;
+use crate::raster::effects::{layer_blur_px, progressive_blur_px};
 use crate::raster::exact::image_levels::ImageSampling;
 use crate::raster::paint::background_bytes;
 use crate::raster::push_diagnostic_dedup_into;
@@ -305,17 +305,39 @@ impl ListReplay<'_, '_, '_> {
                 for spec in bg_blurs {
                     path_data(dl, spec.path)?;
                 }
+                let prog = dl.progressive_layer_blur(idx);
                 let layer = IsolatedLayer {
                     push: idx,
                     opacity: *opacity,
                     blend_mode: *blend_mode,
                     blur_radius: layer_blur_radius.unwrap_or(0.0),
+                    progressive_blur: prog,
                     bg_blurs,
                     bounds_hint: bounds_hint.or_else(|| self.frames.bounds.get(idx)),
                     needed,
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
+                }
+                if let Some(spec) = prog
+                    .filter(|s| progressive_blur_px(session.look.kernel, *s, session.eff_scale) > 0)
+                {
+                    let pop = index_after_layer(dl, idx)? - 1;
+                    let drawn = &mut *self.drawn;
+                    let content = |session: &mut GpuReplaySession<'_>| {
+                        let window = ListWindow {
+                            commands: idx + 1..pop,
+                            core: current_core(session)?,
+                            frames: None,
+                            is_blurred: true,
+                        };
+                        replay_list(session, dl, window, drawn)
+                    };
+                    let is_whole = dl.commands[idx + 1..pop].iter().any(reads_around);
+                    replay_effects::draw_progressive_blurred_layer(
+                        session, spec, is_whole, content,
+                    )?;
+                    return Ok(pop);
                 }
                 if let Some(radius) = layer_blur_radius
                     .filter(|r| layer_blur_px(session.look.kernel, *r, session.eff_scale) > 0)

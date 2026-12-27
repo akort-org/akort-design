@@ -25,6 +25,8 @@ mod looks;
 #[cfg(feature = "gpu")]
 mod primitives;
 #[cfg(feature = "gpu")]
+mod progressive_blur;
+#[cfg(feature = "gpu")]
 mod scales;
 #[path = "../support/skip.rs"]
 mod skip;

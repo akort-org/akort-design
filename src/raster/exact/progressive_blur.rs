@@ -356,6 +356,32 @@ impl ProgressiveTable {
         let r = axis.r_start_cells + axis.r_delta_cells * t;
         r.min(MAX_CELL_RADIUS)
     }
+
+    /// Estimated average texel loads per shaded cell-sample for one directional blur pass.
+    pub fn avg_loads(&self, axis: &ProgressiveAxis) -> u64 {
+        let [w, h] = self.size;
+        if w == 0 || h == 0 {
+            return 1;
+        }
+        let step_x = (w / 32).max(1);
+        let step_y = (h / 32).max(1);
+        let mut total = 0_u64;
+        let mut count = 0_u64;
+        for cy in (0..h).step_by(step_y) {
+            for cx in (0..w).step_by(step_x) {
+                let r = self.radius_at_cell(axis, cx, cy, 0);
+                let loads = if r <= 1.0 {
+                    1
+                } else {
+                    let taps = ((r.ceil() as u32).saturating_sub(1)).min(axis.max_taps);
+                    1 + 2 * u64::from(taps)
+                };
+                total += loads;
+                count += 1;
+            }
+        }
+        total.div_ceil(count).max(1)
+    }
 }
 
 /// Precomputed 1024-grid sub-steps and tile flags for sharp-enabled tiles (`m < 512` and `min r <= 1`).
@@ -554,30 +580,25 @@ pub fn blur_pass_layer(
     let is_gaussian = axis.kernel == BlurKernel::Gaussian;
     let lut: [f32; 256] = std::array::from_fn(|b| sampled(b as u32 * SHARE_ONE * SHARE_ONE, mode));
 
-    // Prefix sums of nonzero pixels per row/column to skip all-zero tap windows in O(1).
-    let mut row_nz = Vec::new();
-    let mut col_nz = Vec::new();
-    if is_horiz {
-        row_nz.resize(height * (width + 1), 0_u32);
-        for cy in 0..height {
-            let base = cy * (width + 1);
-            let mut acc = 0_u32;
-            for cx in 0..width {
-                acc += u32::from(src[cy * width + cx] != [0; 4]);
-                row_nz[base + cx + 1] = acc;
-            }
-        }
-    } else if is_vert {
-        col_nz.resize(width * (height + 1), 0_u32);
+    // 2D prefix sum of nonzero pixels to skip all-zero tap windows in O(1) for upright and slanted passes.
+    let stride_nz = width + 1;
+    let mut nz = vec![0_u32; (height + 1) * stride_nz];
+    for cy in 0..height {
+        let mut row_acc = 0_u32;
+        let prev = cy * stride_nz;
+        let curr = (cy + 1) * stride_nz;
         for cx in 0..width {
-            let base = cx * (height + 1);
-            let mut acc = 0_u32;
-            for cy in 0..height {
-                acc += u32::from(src[cy * width + cx] != [0; 4]);
-                col_nz[base + cy + 1] = acc;
-            }
+            row_acc += u32::from(src[cy * width + cx] != [0; 4]);
+            nz[curr + cx + 1] = nz[prev + cx + 1] + row_acc;
         }
     }
+    let has_any = |x0: usize, y0: usize, x1: usize, y1: usize| -> bool {
+        if x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        nz[y1 * stride_nz + x1] + nz[y0 * stride_nz + x0]
+            != nz[y0 * stride_nz + x1] + nz[y1 * stride_nz + x0]
+    };
 
     for cy in 0..height {
         let by = table.row_bounds[cy];
@@ -591,17 +612,25 @@ pub fn blur_pass_layer(
             }
             let max_j = ((r.ceil() as i32) - 1).min(MAX_TAPS as i32);
             if is_horiz {
-                let lo = (cx as i32 - max_j).max(bx[0]) as usize;
-                let hi = (cx as i32 + max_j + 1).min(bx[1]) as usize;
-                let base = cy * (width + 1);
-                if lo >= hi || row_nz[base + hi] == row_nz[base + lo] {
+                let x0 = (cx as i32 - max_j).max(bx[0]) as usize;
+                let x1 = (cx as i32 + max_j + 1).min(bx[1]) as usize;
+                if !has_any(x0, cy, x1, cy + 1) {
                     continue;
                 }
             } else if is_vert {
-                let lo = (cy as i32 - max_j).max(by[0]) as usize;
-                let hi = (cy as i32 + max_j + 1).min(by[1]) as usize;
-                let base = cx * (height + 1);
-                if lo >= hi || col_nz[base + hi] == col_nz[base + lo] {
+                let y0 = (cy as i32 - max_j).max(by[0]) as usize;
+                let y1 = (cy as i32 + max_j + 1).min(by[1]) as usize;
+                if !has_any(cx, y0, cx + 1, y1) {
+                    continue;
+                }
+            } else {
+                let pad_x = (max_j as f32 * vx.abs()).ceil() as i32 + 1;
+                let pad_y = (max_j as f32 * vy.abs()).ceil() as i32 + 1;
+                let x0 = (cx as i32 - pad_x).max(bx[0]) as usize;
+                let x1 = (cx as i32 + pad_x + 1).min(bx[1]) as usize;
+                let y0 = (cy as i32 - pad_y).max(by[0]) as usize;
+                let y1 = (cy as i32 + pad_y + 1).min(by[1]) as usize;
+                if !has_any(x0, y0, x1, y1) {
                     continue;
                 }
             }

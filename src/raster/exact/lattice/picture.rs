@@ -46,6 +46,10 @@ impl PicturePart {
         self.table.clone()
     }
 
+    pub fn shown(&self) -> Range<i32> {
+        self.shown.clone()
+    }
+
     /// The cells of the table for which the picture has texels.
     fn drawn(&self, per_cell: i32) -> Range<i32> {
         self.texels.start / per_cell + self.offset..self.texels.end / per_cell + self.offset

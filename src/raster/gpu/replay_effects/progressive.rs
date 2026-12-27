@@ -1,0 +1,485 @@
+//! GPU progressive layer and background blur passes using `progressive_blur.wgsl`.
+
+use wgpu::BindingResource::TextureView as View;
+
+use super::super::device::PooledTexture;
+use super::super::pack::ByteWriter;
+use super::super::pipelines::{
+    COLOR_FORMAT, ClipPair, MSAA_SAMPLES, Program, Target, bind_group_layout, covering_stencil,
+    depth_stencil, storage_type, texture_type, uniform_type,
+};
+use super::super::replay_state::{GpuCost, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::shaders::PROGRESSIVE_BLUR_WGSL;
+use super::composite::{Inside, draw_into_path};
+use super::passes::{
+    Region, begin_cleared_pass, bind_group, covers_cost, size_of_texture, upload_uniform, view_of,
+};
+use super::picture::{Held, PictureWindow, draw_pictures};
+use crate::error::DesignResult;
+use crate::ir::{BlurKernel, FigmaRounding};
+use crate::raster::display_list::ProgressiveBlurSpec;
+use crate::raster::effects::progressive_axis_from_spec;
+use crate::raster::exact::lattice::{
+    CanvasStep, PictureAxis, PicturePart, TILE_TEXELS, Wanted,
+};
+use crate::raster::exact::progressive_blur::{
+    ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable,
+};
+use crate::raster::exact::{PASS_COUNT, store};
+
+const BLUR_UNIFORM_BYTES: usize = 32;
+const SHOW_UNIFORM_BYTES: usize = 64;
+const RECORD_BYTES: usize = 4 * PASS_COUNT;
+const BOUNDS_BYTES: usize = 8;
+const STEP_BYTES: usize = 32;
+const SUB_STEP_BYTES: usize = 16;
+
+#[derive(Debug)]
+pub struct ProgressivePipelines {
+    blur_layout: wgpu::BindGroupLayout,
+    blur_layer: wgpu::RenderPipeline,
+    blur_bg: wgpu::RenderPipeline,
+    show_layout: wgpu::BindGroupLayout,
+    show_layer: wgpu::RenderPipeline,
+    show_bg: ClipPair<wgpu::RenderPipeline>,
+}
+
+impl ProgressivePipelines {
+    pub(in crate::raster::gpu) fn new(device: &wgpu::Device) -> Self {
+        let float = wgpu::TextureSampleType::Float { filterable: false };
+        let blur_types = [
+            uniform_type(BLUR_UNIFORM_BYTES, false),
+            storage_type(RECORD_BYTES),
+            storage_type(BOUNDS_BYTES),
+            storage_type(RECORD_BYTES),
+            texture_type(float, true),
+        ];
+        let show_types = [
+            uniform_type(SHOW_UNIFORM_BYTES, false),
+            storage_type(STEP_BYTES),
+            storage_type(SUB_STEP_BYTES),
+            storage_type(4),
+            texture_type(float, true),
+            texture_type(float, true),
+            texture_type(float, true),
+        ];
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("progressive_blur.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(PROGRESSIVE_BLUR_WGSL.into()),
+        });
+        let make_layout = |label, layout: &wgpu::BindGroupLayout| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            })
+        };
+        let blur_layout = bind_group_layout(device, "progressive_blur", &blur_types);
+        let blur_pl = make_layout("progressive_blur", &blur_layout);
+        let blur_prog = Program::fullscreen(&module, &blur_pl, "vs_fullscreen");
+        let blur_layer = blur_prog.pipeline(
+            device,
+            "prog_blur_layer_4x",
+            "fs_blur_layer",
+            Target::msaa(COLOR_FORMAT),
+        );
+        let blur_bg = blur_prog.pipeline(
+            device,
+            "prog_blur_bg_4x",
+            "fs_blur_bg",
+            Target::msaa(COLOR_FORMAT),
+        );
+
+        let show_layout = bind_group_layout(device, "progressive_show", &show_types);
+        let show_pl = make_layout("progressive_show", &show_layout);
+        let show_prog = Program::fullscreen(&module, &show_pl, "vs_fullscreen");
+        let unclipped = depth_stencil(
+            wgpu::CompareFunction::Always,
+            false,
+            wgpu::StencilState::default(),
+        );
+        let show_layer = show_prog.pipeline(
+            device,
+            "prog_show_layer_4x",
+            "fs_show_layer",
+            Target::msaa(COLOR_FORMAT).depth_stencil(unclipped),
+        );
+        let show_bg = ClipPair::new(|depth_compare| {
+            let target = Target::msaa(COLOR_FORMAT).depth_stencil(covering_stencil(depth_compare));
+            show_prog.pipeline(device, "prog_show_bg_4x", "fs_show_bg", target)
+        });
+        Self {
+            blur_layout,
+            blur_layer,
+            blur_bg,
+            show_layout,
+            show_layer,
+            show_bg,
+        }
+    }
+}
+
+fn upload_slice(
+    session: &mut GpuReplaySession<'_>,
+    count: usize,
+    stride: usize,
+    write: impl Fn(&mut ByteWriter) -> DesignResult<()>,
+) -> DesignResult<UploadSlice> {
+    let kind = UploadKind::Storage;
+    let align = session.default_alignment(kind);
+    session.upload_records(kind, align, count.max(1) * stride, write)
+}
+
+/// Runs both directional passes (perpendicular then parallel) of progressive blur on `cells`.
+pub(super) fn blur_progressive_cells(
+    session: &mut GpuReplaySession<'_>,
+    axis: &ProgressiveAxis,
+    axes: &[PictureAxis; 2],
+    table: &ProgressiveTable,
+    limits: Option<&[Vec<[[i32; 2]; PASS_COUNT]>; 2]>,
+    mut source: PooledTexture,
+) -> DesignResult<PooledTexture> {
+    let size = size_of_texture(&source);
+    let col_row_u = upload_slice(
+        session,
+        table.col_u.len() + table.row_u.len(),
+        RECORD_BYTES,
+        |out| {
+            for rec in table.col_u.iter().chain(&table.row_u) {
+                for &v in rec {
+                    out.write_f32(v)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let col_row_bounds = upload_slice(
+        session,
+        table.col_bounds.len() + table.row_bounds.len(),
+        BOUNDS_BYTES,
+        |out| {
+            for &[a, b] in table.col_bounds.iter().chain(&table.row_bounds) {
+                out.write_i32(a)?;
+                out.write_i32(b)?;
+            }
+            Ok(())
+        },
+    )?;
+    let limits_upload = match limits {
+        Some([cols, rows]) => Some(upload_slice(
+            session,
+            2 * (cols.len() + rows.len()),
+            RECORD_BYTES,
+            |out| {
+                for cell in cols.iter().chain(rows) {
+                    for side in 0..2 {
+                        for pass in 0..PASS_COUNT {
+                            out.write_i32(cell[pass][side])?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?),
+        None => None,
+    };
+
+    let flags = u32::from(session.rounding == FigmaRounding::Export)
+        | (u32::from(axis.kernel == BlurKernel::Gaussian) << 1);
+    let loads = table.avg_loads(axis);
+    let sharp_pad = i32::from(axis.inside < TILE_TEXELS);
+    let part_range = |part: &PicturePart| {
+        let shown = part.shown();
+        let bounds = part.table();
+        let lo = (shown.start - sharp_pad).max(bounds.start) as u32;
+        let hi = (shown.end + 1 + sharp_pad).min(bounds.end) as u32;
+        lo..hi.max(lo)
+    };
+    let mut pass2_rects = Vec::with_capacity(axes[0].parts.len() * axes[1].parts.len());
+    let mut pass2_texels = 0_u64;
+    for py in &axes[1].parts {
+        let ry = part_range(py);
+        if ry.is_empty() {
+            continue;
+        }
+        for px in &axes[0].parts {
+            let rx = part_range(px);
+            if rx.is_empty() {
+                continue;
+            }
+            let (w, h) = (rx.end - rx.start, ry.end - ry.start);
+            pass2_texels = pass2_texels.saturating_add(u64::from(w) * u64::from(h));
+            pass2_rects.push([rx.start, ry.start, w, h]);
+        }
+    }
+
+    for stage in 0..2 {
+        if stage == 0 {
+            session.charge(covers_cost(1, loads, size))?;
+        } else {
+            let samples = pass2_texels.saturating_mul(u64::from(MSAA_SAMPLES));
+            session.charge(GpuCost::new(
+                pass2_rects.len().max(1) as u64,
+                samples.saturating_mul(loads),
+            ))?;
+        }
+        let dir = axis.pass_direction(stage);
+        let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
+            out.write_vec4_u32([size[0], size[1], axis.max_taps, flags])?;
+            out.write_f32(dir[0])?;
+            out.write_f32(dir[1])?;
+            out.write_f32(axis.r_start_cells)?;
+            out.write_f32(axis.r_delta_cells)
+        })?;
+        let target = session.acquire_frame_color(size)?;
+        let pipes = &session.pipes.progressive;
+        let lim_bind = match &limits_upload {
+            Some(slice) => slice.binding(),
+            None => session.pipes.dummies.dummy_storage.as_entire_binding(),
+        };
+        let from = view_of(&source);
+        let inputs = [
+            uniform.binding(),
+            col_row_u.binding(),
+            col_row_bounds.binding(),
+            lim_bind,
+            View(&from),
+        ];
+        let inputs = bind_group(session, &pipes.blur_layout, &inputs);
+        let pipeline = if limits.is_some() {
+            &pipes.blur_bg
+        } else {
+            &pipes.blur_layer
+        };
+        let mut pass = begin_cleared_pass(
+            &mut session.encoder,
+            &view_of(&target),
+            wgpu::Color::TRANSPARENT,
+        );
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &inputs, &[]);
+        if stage == 0 {
+            pass.draw(0..3, 0..1);
+        } else {
+            for &[x, y, w, h] in &pass2_rects {
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        drop(pass);
+        source = target;
+    }
+    Ok(source)
+}
+
+/// Uploads the shared uniforms and lookup buffers for showing progressive blur cells.
+struct ShowBuffers {
+    uniform: UploadSlice,
+    steps: UploadSlice,
+    sub_data: Option<UploadSlice>,
+    tile_sharp: UploadSlice,
+}
+
+fn upload_show(
+    session: &mut GpuReplaySession<'_>,
+    seen: Region,
+    axis: &ProgressiveAxis,
+    steps_xy: [&[CanvasStep]; 2],
+    sharp: &ProgressiveSharpGrid,
+    is_opaque: bool,
+    opacity: f32,
+) -> DesignResult<ShowBuffers> {
+    let origin = session.current_frame()?.origin;
+    let first = seen.origin();
+    let columns = steps_xy[0].len() as u32;
+    let rows = steps_xy[1].len() as u32;
+    let flags = u32::from(session.rounding == FigmaRounding::Export)
+        | (u32::from(sharp.any_sharp) << 1)
+        | (u32::from(is_opaque) << 2);
+    let uniform = upload_uniform(session, SHOW_UNIFORM_BYTES, |out| {
+        for value in [
+            origin[0],
+            origin[1],
+            first[0] + origin[0],
+            first[1] + origin[1],
+        ] {
+            out.write_i32(value)?;
+        }
+        out.write_vec4_u32([columns, rows, flags, u32::from(store(opacity))])?;
+        out.write_i32(sharp.tile_min[0])?;
+        out.write_i32(sharp.tile_min[1])?;
+        out.write_u32(sharp.tile_count[0])?;
+        out.write_u32(sharp.tile_count[1])?;
+        out.write_f32(axis.r_start_cells)?;
+        out.write_f32(axis.r_delta_cells)?;
+        out.write_u32(0)?;
+        out.write_u32(0)
+    })?;
+    let steps = upload_slice(
+        session,
+        steps_xy[0].len() + steps_xy[1].len(),
+        STEP_BYTES,
+        |out| {
+            for step in steps_xy[0].iter().chain(steps_xy[1]) {
+                out.write_vec4_u32(step.shares)?;
+                out.write_vec4_u32([step.low, 0, 0, 0])?;
+            }
+            Ok(())
+        },
+    )?;
+    let sub_data = if sharp.any_sharp {
+        let total = 2 * (sharp.sub_steps[0].len() + sharp.sub_steps[1].len());
+        Some(upload_slice(session, total, SUB_STEP_BYTES, |out| {
+            for dim in 0..2 {
+                for (pair, u_pair) in sharp.sub_steps[dim].iter().zip(&sharp.sub_u[dim]) {
+                    for sub in 0..2 {
+                        out.write_u32(pair[sub].low)?;
+                        out.write_u32(pair[sub].shares[0])?;
+                        out.write_f32(u_pair[sub])?;
+                        out.write_u32(0)?;
+                    }
+                }
+            }
+            Ok(())
+        })?)
+    } else {
+        None
+    };
+    let tile_sharp = upload_slice(session, sharp.tile_sharp.len(), 4, |out| {
+        for &flag in &sharp.tile_sharp {
+            out.write_u32(flag)?;
+        }
+        Ok(())
+    })?;
+    Ok(ShowBuffers {
+        uniform,
+        steps,
+        sub_data,
+        tile_sharp,
+    })
+}
+
+fn bind_show(
+    session: &GpuReplaySession<'_>,
+    bufs: &ShowBuffers,
+    cells: &PooledTexture,
+    sharp_tex: Option<&PooledTexture>,
+    backdrop: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let dummies = &session.pipes.dummies;
+    let sub_bind = match &bufs.sub_data {
+        Some(slice) => slice.binding(),
+        None => dummies.dummy_storage.as_entire_binding(),
+    };
+    let cells_view = view_of(cells);
+    let sharp_view = sharp_tex.map_or_else(|| dummies.dummy_msaa_4x_rgba.clone(), view_of);
+    let inputs = [
+        bufs.uniform.binding(),
+        bufs.steps.binding(),
+        sub_bind,
+        bufs.tile_sharp.binding(),
+        View(&cells_view),
+        View(&sharp_view),
+        View(backdrop),
+    ];
+    bind_group(session, &session.pipes.progressive.show_layout, &inputs)
+}
+
+/// Draws a progressive blurred layer into the current (empty) frame.
+pub fn draw_progressive_blurred_layer<'a>(
+    session: &mut GpuReplaySession<'a>,
+    spec: ProgressiveBlurSpec,
+    is_whole: bool,
+    mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
+) -> DesignResult<()> {
+    let frame = session.current_frame()?;
+    let (origin, full) = (frame.origin, Region::full(frame.size));
+    let Some(seen) = session.visible_area(full.min, full.max)? else {
+        return Ok(());
+    };
+    let root_seen = [0, 1].map(|dim| {
+        let on_root = |at: u32| at as i32 + origin[dim];
+        on_root(seen.min[dim])..on_root(seen.max[dim])
+    });
+    let axis = progressive_axis_from_spec(
+        session.viewport_ts,
+        spec,
+        session.eff_scale,
+        session.look.kernel,
+    );
+    let axes = axis.picture_axes(&root_seen);
+    let table = ProgressiveTable::new(&axis, &axes);
+    let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &root_seen);
+
+    let held = if is_whole { Held::Whole } else { Held::Wanted };
+    let cells = draw_pictures(
+        session,
+        &axes,
+        held,
+        Wanted::All,
+        None,
+        |session, _: PictureWindow<'_>| draw(session),
+    )?;
+    let cells = blur_progressive_cells(session, &axis, &axes, &table, None, cells)?;
+
+    let sharp_tex = if sharp_grid.any_sharp {
+        let corner = [
+            root_seen[0].start - 1,
+            root_seen[1].start - 1,
+        ];
+        let size = [seen.size()[0] + 2, seen.size()[1] + 2];
+        session.push_target_frame(size, corner, wgpu::Color::TRANSPARENT)?;
+        let whole = Region::full(session.target_size).seen_from(corner.map(i64::from));
+        session.current_frame_mut()?.whole = whole;
+        draw(session)?;
+        let frame = session.pop_target_frame()?;
+        Some(frame.into_color().0)
+    } else {
+        None
+    };
+
+    let loads = if sharp_grid.any_sharp { 20 } else { 6 };
+    session.charge(covers_cost(1, loads, seen.size()))?;
+    let steps = axes.each_ref().map(|a| a.steps.as_slice());
+    let bufs = upload_show(
+        session,
+        Region::of(seen),
+        &axis,
+        steps,
+        &sharp_grid,
+        false,
+        1.0,
+    )?;
+    let blank = &session.pipes.dummies.dummy_msaa_4x_rgba;
+    let inputs = bind_show(session, &bufs, &cells, sharp_tex.as_ref(), blank);
+    let pipeline = &session.pipes.progressive.show_layer;
+    let pass = session.frame_pass(seen)?;
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &inputs, &[]);
+    pass.draw(0..3, 0..1);
+    Ok(())
+}
+
+/// Fades the samples of `seen` inside `inside` towards the progressive-blurred backdrop cells.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_progressive_bg(
+    session: &mut GpuReplaySession<'_>,
+    inside: Inside<'_>,
+    seen: Region,
+    axis: &ProgressiveAxis,
+    axes: &[PictureAxis; 2],
+    sharp: &ProgressiveSharpGrid,
+    cells: &PooledTexture,
+    sharp_tex: Option<&PooledTexture>,
+    is_opaque: bool,
+    opacity: f32,
+) -> DesignResult<()> {
+    let steps = axes.each_ref().map(|a| a.steps.as_slice());
+    let bufs = upload_show(session, seen, axis, steps, sharp, is_opaque, opacity)?;
+    let loads = if sharp.any_sharp { 22 } else { 7 };
+    let show_bg = &session.pipes.progressive.show_bg;
+    draw_into_path(session, inside, seen, loads, show_bg, |session, backdrop| {
+        bind_show(session, &bufs, cells, sharp_tex, backdrop)
+    })
+}

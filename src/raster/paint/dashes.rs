@@ -169,13 +169,22 @@ impl Side {
 /// The subpaths of `path`, each with whether it is closed.
 pub(super) fn contours(path: &Path) -> Vec<(Vec<Side>, bool)> {
     let of = |p: Point| kurbo::Point::new(f64::from(p.x), f64::from(p.y));
-    let mut out: Vec<(Vec<Side>, bool)> = Vec::new();
+    let n_contours = path
+        .segments()
+        .filter(|s| matches!(s, PathSegment::MoveTo(_)))
+        .count();
+    let mut out: Vec<(Vec<Side>, bool)> = Vec::with_capacity(n_contours);
     let (mut start, mut last) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
-    for segment in path.segments() {
+    let mut iter = path.segments();
+    while let Some(segment) = iter.next() {
         let side = match segment {
             PathSegment::MoveTo(p) => {
                 (start, last) = (of(p), of(p));
-                out.push((Vec::new(), false));
+                let cap = iter
+                    .clone()
+                    .take_while(|s| !matches!(s, PathSegment::MoveTo(_)))
+                    .count();
+                out.push((Vec::with_capacity(cap), false));
                 continue;
             }
             PathSegment::LineTo(p) => PathSeg::Line(Line::new(last, of(p))),
@@ -243,8 +252,23 @@ fn fit_dashes(
         actual: actual as u64,
         max: MAX_STROKE_DASH_REPEATS as u64,
     };
-    let mut res =
-        budget.try_reserve(path.verbs().len().saturating_mul(STROKE_SEGMENT_EST_BYTES))?;
+    let mut n_contours = 0usize;
+    let mut n_segs = 0usize;
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(_) => n_contours = n_contours.saturating_add(1),
+            _ => n_segs = n_segs.saturating_add(1),
+        }
+    }
+    let contour_bytes = n_contours
+        .saturating_mul(std::mem::size_of::<(Vec<Side>, bool)>())
+        .saturating_add(n_segs.saturating_mul(std::mem::size_of::<Side>()));
+    let initial_bytes = path
+        .verbs()
+        .len()
+        .saturating_mul(STROKE_SEGMENT_EST_BYTES)
+        .max(contour_bytes);
+    let mut res = budget.try_reserve(initial_bytes)?;
     let period: f64 = pattern.iter().copied().map(f64::from).sum();
     let contours = contours(path);
     let mut count = 0.0_f64;

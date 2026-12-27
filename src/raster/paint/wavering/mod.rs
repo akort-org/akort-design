@@ -468,6 +468,15 @@ fn build_wavering_centerline(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<CenterlineOutcome> {
     let (prepared_contours, _contour_res) = prepare_contours(base_path, budget)?;
+    let prep_bytes = prepared_contours
+        .len()
+        .checked_mul(std::mem::size_of::<(&[ContourSeg], bool, f64, usize)>())
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+    let _prep_res = budget.try_reserve(prep_bytes)?;
     let mut prepared: Vec<(&[ContourSeg], bool, f64, usize)> =
         Vec::with_capacity(prepared_contours.len());
     let mut total_verts: usize = 0;

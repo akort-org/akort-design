@@ -1,9 +1,8 @@
 //! High-precision Gauss-Legendre arc-length parameterization for stroked contours.
 
-use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, PathSeg, Point, Vec2};
+use kurbo::{CubicBez, Line, ParamCurve, ParamCurveDeriv, PathSeg, Point, QuadBez, Vec2};
 use tiny_skia::{Path, PathSegment};
 
-use super::dashes::{Side, contours};
 use super::offset::{SMOOTH, ends_of, is_line};
 use crate::error::{DesignError, DesignResult};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
@@ -219,7 +218,7 @@ pub(super) fn prepare_contours(
         max: budget.limit_bytes() as u64,
     };
     let seg_bytes = n_segs
-        .checked_mul(std::mem::size_of::<Side>() + std::mem::size_of::<ContourSeg>())
+        .checked_mul(std::mem::size_of::<ContourSeg>())
         .ok_or_else(overflow)?;
     let arc_bytes = n_curved
         .checked_mul(std::mem::size_of::<[f64; ARC_STEPS + 1]>())
@@ -233,22 +232,41 @@ pub(super) fn prepare_contours(
         .ok_or_else(overflow)?;
     let reservation = budget.try_reserve(total_bytes)?;
 
-    let raw = contours(path);
-    let mut out = Vec::with_capacity(raw.len());
-    for (sides, is_closed) in raw {
-        let mut segs = Vec::with_capacity(sides.len());
-        let mut s_acc = 0.0_f64;
-        for side in sides {
-            if let Some(cseg) = ContourSeg::new(side.segment(), s_acc) {
-                s_acc += cseg.len;
-                segs.push(cseg);
+    let of = |p: tiny_skia::Point| Point::new(f64::from(p.x), f64::from(p.y));
+    let mut out = Vec::with_capacity(n_contours);
+    let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+    let mut iter = path.segments();
+    while let Some(segment) = iter.next() {
+        let seg = match segment {
+            PathSegment::MoveTo(p) => {
+                (start, last) = (of(p), of(p));
+                let cap = iter
+                    .clone()
+                    .take_while(|s| !matches!(s, PathSegment::MoveTo(_)))
+                    .count();
+                out.push(PreparedContour {
+                    segs: Vec::with_capacity(cap),
+                    is_closed: false,
+                    total_len: 0.0,
+                });
+                continue;
             }
+            PathSegment::LineTo(p) => PathSeg::Line(Line::new(last, of(p))),
+            PathSegment::QuadTo(q, p) => PathSeg::Quad(QuadBez::new(last, of(q), of(p))),
+            PathSegment::CubicTo(a, b, p) => {
+                PathSeg::Cubic(CubicBez::new(last, of(a), of(b), of(p)))
+            }
+            PathSegment::Close => PathSeg::Line(Line::new(last, start)),
+        };
+        last = seg.end();
+        let Some(contour) = out.last_mut() else {
+            continue;
+        };
+        contour.is_closed |= segment == PathSegment::Close;
+        if let Some(cseg) = ContourSeg::new(seg, contour.total_len) {
+            contour.total_len += cseg.len;
+            contour.segs.push(cseg);
         }
-        out.push(PreparedContour {
-            segs,
-            is_closed,
-            total_len: s_acc,
-        });
     }
     Ok((out, reservation))
 }

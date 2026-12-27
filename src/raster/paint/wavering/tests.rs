@@ -423,3 +423,63 @@ fn dense_cubic_path_charges_arc_storage_and_rejects_f32_overflow() {
         );
     });
 }
+
+#[test]
+fn many_one_segment_subpaths_charge_exact_contour_and_wave_capacities() {
+    use crate::raster::paint::arclen::{ContourSeg, PreparedContour, prepare_contours};
+    use crate::raster::paint::dashes::contours;
+
+    const N: usize = 2_000;
+    let mut pb = PathBuilder::new();
+    for i in 0..N {
+        let y = (i as f32) * 2.0;
+        pb.move_to(0.0, y);
+        pb.line_to(10.0, y);
+    }
+    let path = pb.finish().unwrap();
+
+    // 1. Raw contours() must size its outer and per-contour vectors tightly (no 4-slot growth).
+    let raw = contours(&path);
+    assert_eq!(raw.len(), N);
+    assert_eq!(raw.capacity(), N, "outer contours Vec over-allocated");
+    assert!(
+        raw.iter().all(|(sides, _)| sides.capacity() == 1),
+        "1-segment subpath allocated {} slots instead of 1",
+        raw[0].0.capacity()
+    );
+
+    // 2. prepare_contours must charge >= actual allocated heap bytes without allocating intermediate Side vecs.
+    let probe = RequestMemoryBudget::new(16 * 1024 * 1024);
+    let (prepared, res) = prepare_contours(&path, &probe).unwrap();
+    let actual_bytes = prepared.capacity() * std::mem::size_of::<PreparedContour>()
+        + prepared
+            .iter()
+            .map(|c| c.segs.capacity() * std::mem::size_of::<ContourSeg>())
+            .sum::<usize>();
+    assert_eq!(prepared.capacity(), N);
+    assert!(prepared.iter().all(|c| c.segs.capacity() == 1));
+    assert!(
+        res.bytes() >= actual_bytes,
+        "prepare_contours reserved {} < actual heap {actual_bytes}",
+        res.bytes()
+    );
+    let prep_bytes = res.bytes();
+    drop((prepared, res));
+
+    // 3. Wavering's second contour vector must also be charged before allocation:
+    //    a budget that covers prepare_contours + 512 B (far below N * 40 B = 80 KB) must fail.
+    with_test_wavering_sequence(&SAMPLE_SEQ, || {
+        let tight = RequestMemoryBudget::new(prep_bytes + 512);
+        let err = wavering_stroke_outline(
+            &path,
+            &plain_stroke(2.0),
+            true,
+            dyn_stroke(10_000.0, 0.8, 0.5),
+            &tight,
+        );
+        assert!(
+            matches!(err, Err(DesignError::LimitExceeded { .. })),
+            "wavering did not charge its second contour vector under tight budget ({prep_bytes} + 512)"
+        );
+    });
+}

@@ -557,6 +557,12 @@ pub(crate) fn variable_width_stroke_outline(
     let tol2 = tol * tol;
 
     let (prepared_contours, _contour_res) = prepare_contours(path, budget)?;
+    let max_contour_segs = prepared_contours
+        .iter()
+        .map(|c| c.segs.len())
+        .max()
+        .unwrap_or(0);
+    let _corners_res = budget.try_reserve(max_contour_segs)?;
     let mut builder = Builder {
         pb: PathBuilder::new(),
         parts: 0,

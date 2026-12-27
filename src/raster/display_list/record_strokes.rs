@@ -5,17 +5,16 @@ use crate::ir::{
     AkDesignDocument, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, Stroke,
     StrokeAlign, StrokeLook, StrokeWeights, Transform2D, VectorData, WireGuid,
 };
-use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
     DecodedVectorNetwork, decode_vector_network_blob_with_budget,
-    match_preserved_stroke_geometry_with_reader, resolve_preserved_blob_payload,
-    stored_stroke_matches_wire_with_reader,
+    match_preserved_stroke_geometry_with_reader, network_centerline,
+    resolve_preserved_blob_payload, stored_stroke_matches_wire_with_reader,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::corner_radii::stays_smooth;
 use crate::raster::geometry::{
-    DecodedGlyphBlob, build_vector_path_checked, decode_glyph_blob_path, is_thin_shape,
-    scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
+    DecodedGlyphBlob, decode_glyph_blob_path, is_thin_shape, scale_vector_path_for_node,
+    thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
     StrokeLookResult, build_arrow_caps_path_budgeted, dash_and_stroke_budgeted,
@@ -841,15 +840,6 @@ fn aligned_vector_is_closed(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> D
     let msg = format!("{reason}; aligned stroke has no fill path and is drawn unclipped");
     ctx.emit_diag("StrokeAlignClosureFallback", id, msg)?;
     Ok(false)
-}
-
-// Uncovered segments land in stroke_paths, which never carry Z, so an open network stays open here.
-fn network_centerline(net: DecodedVectorNetwork) -> Vec<String> {
-    if net.stroke_paths.is_empty() {
-        net.fill_regions.into_iter().map(|(_, p)| p).collect()
-    } else {
-        net.stroke_paths
-    }
 }
 
 pub(crate) fn all_subpaths_closed(path: &Path) -> bool {

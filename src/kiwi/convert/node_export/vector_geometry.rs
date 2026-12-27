@@ -10,16 +10,17 @@ use crate::kiwi::schema_table::KiwiValue;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::record_strokes::all_subpaths_closed;
 use crate::raster::paint::{StrokeLookResult, has_wavering_sequence, stroke_look_outline};
-use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
+use crate::raster::vector_outline::straddling;
 
 use super::super::blob_table::{BlobBytesLookup, BlobTable, is_finite_vector};
-use super::super::decode_vector_network_blob_with_budget;
 use super::super::geometry::{encode_commands_blob, expand_stroke_centerline_to_commands_blob};
 use super::super::path_encode::{
     encode_vector_network_blob, parse_svg_path_strict, push_path_segments,
 };
 use super::super::raw_match::match_preserved_stroke_geometry;
-use super::super::stroke_fresh::raw_nc_matches_stored_stroke_geometry;
+use super::super::stroke_fresh::{
+    VectorStrokePlan, raw_nc_matches_stored_stroke_geometry, resolve_vector_stroke_centerline,
+};
 use super::super::utf::{vector_from_kiwi, vector_to_kiwi};
 use super::super::vertex_styles;
 use super::{ins, kv};
@@ -120,29 +121,39 @@ pub(super) fn export_node_vector_geometry(
         && ((!has_stored_vector_stroke && vd.stroke_path_commands.is_empty())
             || !vector_outline_current);
     if needs_fresh_vector_stroke && let Some(stroke) = visible_stroke(node) {
-        let centerlines =
-            vector_centerline_commands(vd, raw_data, out_sz, kept_net.is_none(), budget, blobs)?;
-        if !centerlines.is_empty() {
-            let paths = parse_paths(&centerlines)?;
-            let closed = all_closed(&paths);
-            let outlines = expand_vector_strokes(
-                node,
-                vd,
-                &centerlines,
-                &paths,
-                stroke,
-                closed,
-                budget,
-                blobs,
-            )?;
-            // An unfilled open path has no fill edge; Figma would paint fillGeometry as an area.
-            omit_fill = !outlines.is_empty()
-                && !closed
-                && node.fills.is_empty()
-                && vd.fill_geometry_blobs.is_empty();
-            if !outlines.is_empty() {
-                ins(nc, "strokeGeometry", KiwiValue::Array(outlines));
+        let net_blob = match kept_net {
+            Some(idx) => BlobBytesLookup::Table(blobs).get_payload(idx, budget)?,
+            None => None,
+        };
+        let outcome = resolve_vector_stroke_centerline(
+            node,
+            vd,
+            Some(stroke),
+            raw_nc,
+            net_blob.as_ref().map(|(b, _)| b.as_ref()),
+            out_sz,
+            (1.0, 1.0),
+            true,
+            budget,
+        )?;
+        let outlines = match outcome.plan {
+            Some(VectorStrokePlan::VertexStyledArea(area)) => {
+                let mut commands = Vec::new();
+                push_path_segments(&mut commands, &area);
+                vec![wire_geom("NONZERO", blobs.intern(commands)?)]
             }
+            Some(VectorStrokePlan::Lines { cmds, paths }) => {
+                expand_vector_strokes(node, &cmds, &paths, stroke, outcome.closed, budget, blobs)?
+            }
+            None => Vec::new(),
+        };
+        // An unfilled open path has no fill edge; Figma would paint fillGeometry as an area.
+        omit_fill = !outlines.is_empty()
+            && !outcome.closed
+            && node.fills.is_empty()
+            && vd.fill_geometry_blobs.is_empty();
+        if !outlines.is_empty() {
+            ins(nc, "strokeGeometry", KiwiValue::Array(outlines));
         }
     }
 
@@ -203,7 +214,6 @@ pub(super) fn export_node_vector_geometry(
             let paths = parse_paths(&vd.stroke_path_commands)?;
             let sg = expand_vector_strokes(
                 node,
-                vd,
                 &vd.stroke_path_commands,
                 &paths,
                 stroke,
@@ -341,55 +351,9 @@ fn all_closed(paths: &[Option<Path>]) -> bool {
             .all(|p| p.as_ref().is_some_and(all_subpaths_closed))
 }
 
-fn vector_centerline_commands(
-    vd: &VectorData,
-    raw_data: Option<&KiwiValue>,
-    out_sz: (f32, f32),
-    outline_edited: bool,
-    budget: &RequestMemoryBudget,
-    blobs: &BlobTable<'_>,
-) -> DesignResult<Vec<String>> {
-    if !vd.stroke_path_commands.is_empty() {
-        return Ok(vd.stroke_path_commands.clone());
-    }
-    if outline_edited && !vd.outline.is_empty() {
-        return Ok(vd.outline.clone());
-    }
-    if !vd.path_commands.is_empty() {
-        return Ok(vd.path_commands.clone());
-    }
-    if !vd.outline.is_empty() {
-        return Ok(vd.outline.clone());
-    }
-    let Some(net_idx) = vd.network_blob_index else {
-        return Ok(Vec::new());
-    };
-    let Some((raw_blob, _res)) = BlobBytesLookup::Table(blobs).get_payload(net_idx, budget)? else {
-        return Ok(Vec::new());
-    };
-    let (sx, sy) = raw_data
-        .and_then(|d| d.field("normalizedSize"))
-        .and_then(vector_from_kiwi)
-        .filter(is_finite_vector)
-        .filter(|(nx, ny)| *nx > 0.0 && *ny > 0.0 && out_sz.0 > 0.0 && out_sz.1 > 0.0)
-        .map(|(nx, ny)| (out_sz.0 / nx, out_sz.1 / ny))
-        .filter(is_finite_vector)
-        .unwrap_or((1.0, 1.0));
-    let Some(net) = decode_vector_network_blob_with_budget(raw_blob.as_ref(), sx, sy, budget)?
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(if net.stroke_paths.is_empty() {
-        net.fill_regions.into_iter().map(|(_, p)| p).collect()
-    } else {
-        net.stroke_paths
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn expand_vector_strokes(
     node: &NodeRecord,
-    vd: &VectorData,
     centerlines: &[String],
     paths: &[Option<Path>],
     stroke: &Stroke,
@@ -397,15 +361,6 @@ fn expand_vector_strokes(
     budget: &RequestMemoryBudget,
     blobs: &mut BlobTable<'_>,
 ) -> DesignResult<Vec<KiwiValue>> {
-    if mixes_caps_or_joins(vd, stroke) {
-        let area = stroke_with_vertex_styles(node, vd, &straddling(stroke, closed), None, budget)?;
-        let entry = |area: Path| -> DesignResult<KiwiValue> {
-            let mut commands = Vec::new();
-            push_path_segments(&mut commands, &area);
-            Ok(wire_geom("NONZERO", blobs.intern(commands)?))
-        };
-        return area.map(entry).transpose().map(|e| e.into_iter().collect());
-    }
     if let Some(look) = node.stroke_look.as_deref().filter(|look| {
         look.has_variable_width() || (has_wavering_sequence() && look.has_wavering())
     }) {

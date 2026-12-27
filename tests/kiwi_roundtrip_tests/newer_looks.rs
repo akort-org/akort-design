@@ -537,6 +537,295 @@ fn editing_width_points_on_imported_vector_invalidates_stored_stroke_in_render_a
     );
 }
 
+#[test]
+fn small_width_point_edit_invalidates_and_unrelated_edit_preserves_stroke_bytes() {
+    use akort_design::ir::{ColorRgba, ResolvedView, StrokeLook, WidthPoint};
+    use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend};
+    use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
+
+    let source = r#"design "TinyEdit" version=1 {
+  page "Page" id="page" {
+    frame "Board" id="board" x=0 y=0 w=200 h=2100 clip=true fill=#ffffff {
+      vector "v" id="v" x=20 y=1050 w=160 h=1 path="M 0 0 L 160 0" {
+        stroke #000000 weight=2048 align=center
+        width-point 0 ascent=0.5 descent=0.5
+        width-point 1 ascent=0.5 descent=0.5
+      }
+    }
+  }
+}
+"#;
+    let base_doc = parse_source(source, None, ParseMode::Strict)
+        .unwrap()
+        .document;
+    let orig_fig = compile_fig(&base_doc, &AssetStore::new(), None).unwrap();
+
+    let stroke_blob_bytes = |fig: &[u8], node_name: &str| -> Option<Vec<Vec<u8>>> {
+        let container =
+            decode_fig_container(&read_zip_archive(fig).unwrap()["canvas.fig"]).unwrap();
+        let schema = decode_binary_schema(&container.schema_raw).unwrap();
+        let msg = decode_message(&schema, "Message", &container.data_raw).unwrap();
+        let blobs = msg.field("blobs").and_then(KiwiValue::as_array)?;
+        let nc = msg
+            .field("nodeChanges")?
+            .as_array()?
+            .iter()
+            .find(|n| n.field("name").and_then(KiwiValue::as_str) == Some(node_name))?;
+        let sg = nc.field("strokeGeometry")?.as_array()?;
+        let mut out = Vec::with_capacity(sg.len());
+        for entry in sg {
+            let idx = entry.field("commandsBlob")?.as_u32()? as usize;
+            out.push(blobs.get(idx)?.field("bytes")?.as_bytes()?.to_vec());
+        }
+        Some(out)
+    };
+
+    let orig_blobs = stroke_blob_bytes(&orig_fig, "v").expect("original strokeGeometry");
+    let (imported, assets) = import_fig(&orig_fig).unwrap();
+
+    // Editing something unrelated on the node must keep the stored stroke bytes identical.
+    let mut unrelated = imported.clone();
+    let v_unrel = unrelated
+        .nodes
+        .values_mut()
+        .find(|n| n.name == "v")
+        .unwrap();
+    v_unrel.name = "v-renamed".to_owned();
+    v_unrel.opacity = 0.75;
+    v_unrel.transform.m02 += 5.0;
+    let unrel_fig = compile_fig(&unrelated, &assets, None).unwrap();
+    assert_eq!(
+        stroke_blob_bytes(&unrel_fig, "v-renamed"),
+        Some(orig_blobs.clone()),
+        "unrelated node edit altered untouched strokeGeometry bytes"
+    );
+
+    // Editing ascent/descent by 0.0005 (0.5 -> 0.5005) at weight 2048 moves edges by ~1 px.
+    let mut tiny = imported.clone();
+    let v_tiny = tiny.nodes.values_mut().find(|n| n.name == "v").unwrap();
+    v_tiny.stroke_look = Some(Box::new(StrokeLook {
+        width_points: vec![
+            WidthPoint {
+                position: 0.0,
+                ascent: 0.5005,
+                descent: 0.5005,
+                segment: 0,
+            },
+            WidthPoint {
+                position: 1.0,
+                ascent: 0.5005,
+                descent: 0.5005,
+                segment: 0,
+            },
+        ],
+        dynamic: None,
+    }));
+
+    let render = |doc: &AkDesignDocument| -> Vec<u8> {
+        let resolved = ResolvedView::default();
+        let shaper = CosmicTextShaper::new();
+        let icons = LucideIconResolver;
+        let board_id = doc
+            .nodes
+            .values()
+            .find(|n| n.name == "Board")
+            .unwrap()
+            .id
+            .clone();
+        let store = akort_design::assets::WorkspaceAssetStore::default();
+        let rast = Rasterizer::new(doc, &resolved, &store, &shaper, &icons);
+        let opts = RasterOptions {
+            scale: 1.0,
+            backend: RenderBackend::Cpu,
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            ..RasterOptions::default()
+        };
+        rast.render_node(&board_id, &opts).unwrap().image.pixels
+    };
+
+    let before_px = render(&imported);
+    let edited_px = render(&tiny);
+    assert!(
+        edited_px != before_px,
+        "0.5 -> 0.5005 width edit at weight 2048 was swallowed in render"
+    );
+
+    let tiny_fig = compile_fig(&tiny, &assets, None).unwrap();
+    assert_ne!(
+        stroke_blob_bytes(&tiny_fig, "v"),
+        Some(orig_blobs),
+        "0.5 -> 0.5005 width edit was swallowed in .fig export"
+    );
+    let (reimported, _) = import_fig(&tiny_fig).unwrap();
+    assert_eq!(render(&reimported), edited_px);
+}
+
+#[test]
+fn filled_vector_with_open_branch_keeps_branch_stroke_after_width_edit() {
+    use akort_design::ir::{ColorRgba, ResolvedView, StrokeLook, WidthPoint};
+    use akort_design::kiwi::{encode_fig_container, encode_message};
+    use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend};
+    use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
+
+    // Closed square [0..40, 0..40] + open branch (40, 20) -> (120, 20).
+    let source = r#"design "BranchVec" version=1 {
+  page "Page" id="page" {
+    frame "Board" id="board" x=0 y=0 w=160 h=80 clip=true fill=#ffffff {
+      vector "v" id="v" x=10 y=20 w=120 h=40 path="M 0 0 L 40 0 L 40 40 L 0 40 Z M 40 20 L 120 20" fill=#00ff00 {
+        stroke #000000 weight=8 align=center
+      }
+    }
+  }
+}
+"#;
+    let square_src = r#"design "Sq" version=1 {
+  page "Page" id="page" {
+    frame "Board" id="board" x=0 y=0 w=160 h=80 {
+      vector "v" id="v" x=10 y=20 w=40 h=40 path="M 0 0 L 40 0 L 40 40 L 0 40 Z" fill=#00ff00
+    }
+  }
+}
+"#;
+    let base_doc = parse_source(source, None, ParseMode::Strict)
+        .unwrap()
+        .document;
+    let compiled = compile_fig(&base_doc, &AssetStore::new(), None).unwrap();
+    let sq_fig = compile_fig(
+        &parse_source(square_src, None, ParseMode::Strict)
+            .unwrap()
+            .document,
+        &AssetStore::new(),
+        None,
+    )
+    .unwrap();
+    let sq_container =
+        decode_fig_container(&read_zip_archive(&sq_fig).unwrap()["canvas.fig"]).unwrap();
+    let sq_schema = decode_binary_schema(&sq_container.schema_raw).unwrap();
+    let sq_msg = decode_message(&sq_schema, "Message", &sq_container.data_raw).unwrap();
+    let sq_blob_idx = sq_msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .unwrap()
+        .iter()
+        .find(|n| n.field("name").and_then(KiwiValue::as_str) == Some("v"))
+        .unwrap()
+        .field("fillGeometry")
+        .and_then(KiwiValue::as_array)
+        .unwrap()[0]
+        .field("commandsBlob")
+        .and_then(KiwiValue::as_u32)
+        .unwrap() as usize;
+    let fill_only_bytes = sq_msg.field("blobs").and_then(KiwiValue::as_array).unwrap()[sq_blob_idx]
+        .field("bytes")
+        .and_then(KiwiValue::as_bytes)
+        .unwrap()
+        .to_vec();
+
+    // Rewrite fillGeometry to hold only the closed square (as Figma writes a filled vector with an open branch),
+    // while vectorNetworkBlob keeps both the closed square and the open branch.
+    let zip = read_zip_archive(&compiled).unwrap();
+    let container = decode_fig_container(&zip["canvas.fig"]).unwrap();
+    let schema = decode_binary_schema(&container.schema_raw).unwrap();
+    let mut msg = decode_message(&schema, "Message", &container.data_raw).unwrap();
+    let KiwiValue::Object(root) = &mut msg else {
+        panic!("msg object");
+    };
+    let fill_blob_idx = {
+        let Some(KiwiValue::Array(blobs)) = root.get_mut("blobs") else {
+            panic!("blobs");
+        };
+        let idx = blobs.len() as u32;
+        blobs.push(KiwiValue::Object(std::collections::BTreeMap::from([(
+            "bytes".to_owned(),
+            KiwiValue::Bytes(fill_only_bytes),
+        )])));
+        idx
+    };
+    if let Some(KiwiValue::Array(ncs)) = root.get_mut("nodeChanges") {
+        for nc in ncs {
+            if nc.field("name").and_then(KiwiValue::as_str) == Some("v")
+                && let KiwiValue::Object(fields) = nc
+                && let Some(KiwiValue::Array(fg)) = fields.get_mut("fillGeometry")
+                && let Some(KiwiValue::Object(entry)) = fg.first_mut()
+            {
+                entry.insert("commandsBlob".to_owned(), KiwiValue::Uint(fill_blob_idx));
+            }
+        }
+    }
+    let data = encode_message(&schema, "Message", &msg).unwrap();
+    let fig = encode_fig_container(
+        container.kind,
+        container.version,
+        &container.schema_raw,
+        &data,
+    )
+    .unwrap();
+
+    let (mut doc, assets) = import_fig(&fig).unwrap();
+    let v_node = doc.nodes.values_mut().find(|n| n.name == "v").unwrap();
+    v_node.stroke_look = Some(Box::new(StrokeLook {
+        width_points: vec![
+            WidthPoint {
+                position: 0.0,
+                ascent: 1.0,
+                descent: 1.0,
+                segment: 0,
+            },
+            WidthPoint {
+                position: 1.0,
+                ascent: 1.5,
+                descent: 1.5,
+                segment: 0,
+            },
+        ],
+        dynamic: None,
+    }));
+
+    let render = |doc: &AkDesignDocument| -> Vec<u8> {
+        let resolved = ResolvedView::default();
+        let shaper = CosmicTextShaper::new();
+        let icons = LucideIconResolver;
+        let board_id = doc
+            .nodes
+            .values()
+            .find(|n| n.name == "Board")
+            .unwrap()
+            .id
+            .clone();
+        let store = akort_design::assets::WorkspaceAssetStore::default();
+        let rast = Rasterizer::new(doc, &resolved, &store, &shaper, &icons);
+        let opts = RasterOptions {
+            scale: 1.0,
+            backend: RenderBackend::Cpu,
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            ..RasterOptions::default()
+        };
+        rast.render_node(&board_id, &opts).unwrap().image.pixels
+    };
+
+    let edited_px = render(&doc);
+    // Open branch passes through (x=10+80=90, y=20+20=40) on the 160x80 board.
+    let branch_idx = (40 * 160 + 90) * 4;
+    assert!(
+        edited_px[branch_idx] < 50 && edited_px[branch_idx + 1] < 50,
+        "direct render lost the open branch stroke: rgba={:?}",
+        &edited_px[branch_idx..branch_idx + 4]
+    );
+
+    let rebuilt = compile_fig(&doc, &assets, None).unwrap();
+    let (reimported, _) = import_fig(&rebuilt).unwrap();
+    let reimported_px = render(&reimported);
+    assert!(
+        reimported_px[branch_idx] < 50 && reimported_px[branch_idx + 1] < 50,
+        "exported .fig lost the open branch stroke: rgba={:?}",
+        &reimported_px[branch_idx..branch_idx + 4]
+    );
+    assert_eq!(
+        reimported_px, edited_px,
+        "re-imported filled+branch vector render diverged from direct render"
+    );
+}
+
 /// Upright progressive blurs within 64 px @ 1x render distinctly from even blurs with no approximation diagnostic, both from text and from .fig.
 #[test]
 fn a_progressive_blur_is_drawn_as_progressive_without_spurious_diagnostic() {

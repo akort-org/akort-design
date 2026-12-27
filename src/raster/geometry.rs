@@ -440,7 +440,7 @@ pub(crate) fn build_vector_path(commands: &[String]) -> Option<Path> {
     build_vector_path_inner(commands).0
 }
 
-pub(super) fn build_vector_path_checked(commands: &[String]) -> (Option<Path>, bool) {
+pub(crate) fn build_vector_path_checked(commands: &[String]) -> (Option<Path>, bool) {
     build_vector_path_inner(commands)
 }
 

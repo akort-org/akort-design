@@ -4,15 +4,15 @@ use crate::ir::{
     NodeId, NodeRecord, PreservedFigData, Stroke, StrokeAlign, StrokeCap, StrokeJoin,
     UnpaintedStrokeStyle, WireGuid,
 };
-use crate::kiwi::convert::stroke_looks_approx_eq;
+use crate::kiwi::convert::{same_f32, stroke_looks_equal};
 use crate::raster::corner_radii::radii_arr;
 
 pub(super) fn near(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-3
 }
 
-pub(super) fn all_near(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| near(a, b))
+fn all_same(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| same_f32(a, b))
 }
 
 /// What shapes a stroke outline, whatever paints it.
@@ -32,11 +32,11 @@ fn unpainted_geometry(s: &UnpaintedStrokeStyle) -> StrokeGeometry<'_> {
 pub(super) fn stored_outline_is_current(node: &NodeRecord, stored: &NodeRecord) -> bool {
     let sides = |n: &NodeRecord| n.stroke_weights.map(|s| [s.top, s.right, s.bottom, s.left]);
     let sides_match = match (sides(node), sides(stored)) {
-        (Some(a), Some(b)) => all_near(&a, &b),
+        (Some(a), Some(b)) => all_same(&a, &b),
         (a, b) => a.is_none() && b.is_none(),
     };
     let star_match = match (node.star_inner_radius, stored.star_inner_radius) {
-        (Some(a), Some(b)) => near(a, b),
+        (Some(a), Some(b)) => same_f32(a, b),
         (a, b) => a.is_none() && b.is_none(),
     };
     let arc = |n: &NodeRecord| {
@@ -61,20 +61,20 @@ pub(super) fn stored_outline_is_current(node: &NodeRecord, stored: &NodeRecord) 
         node.strokes
             .iter()
             .map(stroke_geometry)
-            .all(|(k, s, d)| k == kinds && all_near(&s, &sizes) && all_near(d, dashes))
+            .all(|(k, s, d)| k == kinds && all_same(&s, &sizes) && all_same(d, dashes))
     });
     node.kind == stored.kind
         && strokes_match
         && sides_match
         && star_match
         && node.polygon_sides == stored.polygon_sides
-        && all_near(&scalars(node), &scalars(stored))
-        && all_near(
+        && all_same(&scalars(node), &scalars(stored))
+        && all_same(
             &radii_arr(node.corner_radii),
             &radii_arr(stored.corner_radii),
         )
-        && all_near(&arc(node), &arc(stored))
-        && stroke_looks_approx_eq(node.stroke_look.as_deref(), stored.stroke_look.as_deref())
+        && all_same(&arc(node), &arc(stored))
+        && stroke_looks_equal(node.stroke_look.as_deref(), stored.stroke_look.as_deref())
         && blobs_match
 }
 

@@ -65,11 +65,13 @@ pub(crate) use older_import::{lost_thumbnails, moved_components};
 pub(crate) use paints::RawStylePaintDecoder;
 pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;
 pub(crate) use render_only::{RenderOnlyDocument, import_fig_for_render};
-pub(crate) use stroke_fresh::{stored_stroke_matches_wire_with_reader, stroke_looks_approx_eq};
+pub(crate) use stroke_fresh::{
+    VectorStrokePlan, join_centerline_paths, network_centerline, resolve_vector_stroke_centerline,
+    same_f32, stored_stroke_matches_wire_with_reader, stroke_looks_equal,
+};
 pub(crate) use text::font_style_name;
 pub(crate) use unsaid::missing_envelope;
 pub use utf::{utf8_offset_to_utf16, utf16_offset_to_utf8};
-pub(crate) use vertex_styles::vertices_at_size;
 pub use zip_pack::CompiledFigStream;
 
 const AKORT_PLUGIN_ID: &str = "akort.design";

@@ -212,7 +212,7 @@ impl CpuTinySkiaBackend<'_> {
                 place: Transform2D::identity().into(),
             },
             is_sharp_rect: false,
-            is_cut: false,
+            cut_bounds: None,
             place: Transform2D::identity().into(),
             transform: Transform::identity(),
             node_size: *node_size,

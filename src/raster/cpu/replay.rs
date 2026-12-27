@@ -407,10 +407,13 @@ impl CpuTinySkiaBackend<'_> {
             return Err(malformed(idx, "expected a fill"));
         };
         let is_sharp_rect = dl.is_sharp_rect(*path, *node_size);
+        let cut_bounds = (!is_sharp_rect && dl.is_in_its_node(*path, *node_size))
+            .then(|| dl.path(*path).map(|p| p.bounds))
+            .flatten();
         let geom = PaintGeometry {
             shape: shape(dl, view, *path, *fill_rule, *transform)?,
             is_sharp_rect,
-            is_cut: !is_sharp_rect && dl.is_in_its_node(*path, *node_size),
+            cut_bounds,
             place: view.place(*transform),
             transform: view.canvas_ts(*transform),
             node_size: *node_size,
@@ -469,7 +472,7 @@ impl CpuTinySkiaBackend<'_> {
                 place,
             },
             is_sharp_rect: false,
-            is_cut: false,
+            cut_bounds: None,
             place,
             transform: ts,
             node_size: cmd.node_size,
@@ -562,7 +565,7 @@ impl CpuTinySkiaBackend<'_> {
                 place: place.of_canvas_paths(),
             },
             is_sharp_rect: false,
-            is_cut: false,
+            cut_bounds: None,
             place,
             transform: view.canvas_ts(cmd.transform),
             node_size: cmd.node_size,
@@ -810,7 +813,7 @@ impl CpuTinySkiaBackend<'_> {
                 place: view.place(cmd.transform),
             },
             is_sharp_rect: false,
-            is_cut: false,
+            cut_bounds: None,
             place: view.place(cmd.transform),
             transform: ts,
             node_size: cmd.node_size,

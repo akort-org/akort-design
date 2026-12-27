@@ -143,7 +143,7 @@ impl NodeBox {
     }
 
     /// The upper left and the lower right corner in 1/[`UNITS_PER_TEXEL`] texel, like [`Self::upright_units`].
-    pub(super) fn upright_corners(&self) -> Option<[[i32; 2]; 2]> {
+    pub(in crate::raster::exact) fn upright_corners(&self) -> Option<[[i32; 2]; 2]> {
         let axes = self.upright_units()?;
         let clamped = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
         let first = axes.map(|[corner, side]| clamped(corner.min(corner + side)));

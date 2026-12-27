@@ -470,8 +470,10 @@ pub fn draw_fill_path(
             paint.blend_mode,
         ),
         Some(mut ready) => {
-            if let Some(kernel) = &mut ready.uniform.cubic {
-                kernel.is_cut = is_cut;
+            if is_cut
+                && let Some(kernel) = &mut ready.uniform.cubic
+            {
+                kernel.cut_to_bounds(ready.canvas_ts.to_canvas(), path.bounds);
             }
             fill_path(session, path, fill_rule, &ready, paint.blend_mode)
         }

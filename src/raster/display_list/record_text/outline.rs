@@ -34,7 +34,7 @@ impl TextOutline {
         Ok(())
     }
 
-    fn take(&self) -> Option<Path> {
+    pub(super) fn take(&self) -> Option<Path> {
         self.0.take().finish()
     }
 }

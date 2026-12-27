@@ -59,6 +59,9 @@ pub(super) fn push_placed_glyph(
     if !draw.is_painted {
         return Ok(());
     }
+    if let (None, NodeTextPaint::Fills(_, Some(combined))) = (run_color, paint) {
+        return combined.add(ctx, path, glyph_ts);
+    }
     // Figma adds up a glyph's place in the coordinates of its text, in f32, before anything else moves it.
     let baked = glyph_path_data(ctx, path)?
         .to_tiny_skia_path()
@@ -268,7 +271,7 @@ pub(super) fn glyph_path_data<'c>(
 fn emoji_opacity(run_color: Option<ColorRgba>, paint: &NodeTextPaint) -> f32 {
     let opacity = match (run_color, paint) {
         (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => color.a,
-        (None, NodeTextPaint::Fills(fills)) => {
+        (None, NodeTextPaint::Fills(fills, _)) => {
             let see_through = fills.iter().map(|fill| {
                 let alpha = fill.paint.constant_color().map_or(1.0, |color| color.a);
                 1.0 - fill.opacity * alpha
@@ -702,7 +705,9 @@ pub(super) fn record_preserved_glyphs(
             PreparedGlyph::NodePath(path) => push_node_space_path(ctx, draw, path, None, &paint)?,
         }
     }
+    paint.flush(ctx, draw)?;
     layers.above.record(ctx, draw, &paint)?;
+    paint.flush(ctx, draw)?;
     Ok(true)
 }
 

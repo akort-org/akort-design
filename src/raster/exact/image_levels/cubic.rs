@@ -5,7 +5,10 @@
 //! texels per pixel: every pixel is within one level. Only an image that is drawn straight on the canvas,
 //! with nothing that cuts it and in normal mode, is filtered; the others are read texel by texel.
 
+use kurbo::Affine;
+
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
+use crate::raster::exact::paint_space::NodeBox;
 use crate::raster::exact::{FigmaRounding, SAMPLE_OFFSETS_SIXTEENTHS};
 
 /// Most texels that the filter reads to either side: measured at 33 and 67 texels per pixel, while at 4 it reads 5.
@@ -100,6 +103,21 @@ impl CubicKernel {
             let offset = f32::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][axis]) / 16.0 - 0.5;
             (canvas_texel[axis] - into_px) as f32 + half + offset * half
         })
+    }
+
+    /// Cuts the filtered image to the upright box of `bounds` (`[x0, y0, x1, y1]`) in node space.
+    pub fn cut_to_bounds(&mut self, node_to_canvas: Affine, [x0, y0, x1, y1]: [f32; 4]) {
+        let per_px = u8::try_from(self.texels_per_px).unwrap_or(1);
+        let shifted = node_to_canvas * Affine::translate((f64::from(x0), f64::from(y0)));
+        let corners = NodeBox::on_pixels(shifted, [x1 - x0, y1 - y0], per_px).upright_corners();
+        self.node = corners.map(|corners| {
+            corners.map(|corner| {
+                [0, 1].map(|axis: usize| {
+                    corner[axis].saturating_sub(self.origin[axis].saturating_mul(UNITS_PER_TEXEL))
+                })
+            })
+        });
+        self.is_cut = true;
     }
 
     /// Whether nothing of the image is drawn at a [`Self::point`].
@@ -202,5 +220,27 @@ mod tests {
         assert_eq!(kernel.point([3, 6], 1), [4.375, 6.875]);
         let single = CubicKernel::new(1, 96, 96.0).unwrap();
         assert_eq!(single.point([3, 6], 1), [3.6875, 6.4375]);
+    }
+
+    #[test]
+    fn cut_to_bounds_clips_pass_points_outside_a_sub_box_and_keeps_slice_parity() {
+        let mut root = CubicKernel::new(2, 96, 177.0).unwrap();
+        let node_to_canvas = Affine::scale(2.0) * Affine::translate((8.0, 16.0));
+        let bounds = [1.6875, 8.4602, 119.8029, 35.3580];
+        root.cut_to_bounds(node_to_canvas, bounds);
+        assert!(root.cuts(root.point([48, 48], 0)), "above top 8.4602");
+        assert!(!root.cuts(root.point([48, 48], 2)), "below top 8.4602");
+        assert!(root.cuts(root.point([18, 60], 0)), "left of 1.6875");
+
+        let mut slice = CubicKernel::new(2, 96, 177.0).unwrap();
+        slice.origin = [10, 20];
+        slice.cut_to_bounds(node_to_canvas, bounds);
+        for pass in 0..4 {
+            assert_eq!(
+                root.cuts(root.point([48, 48], pass)),
+                slice.cuts(slice.point([38, 28], pass)),
+                "pass {pass}"
+            );
+        }
     }
 }

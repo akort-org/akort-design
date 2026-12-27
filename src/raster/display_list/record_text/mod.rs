@@ -62,7 +62,23 @@ struct TextDraw<'n> {
 enum NodeTextPaint {
     Hidden,
     Solid(ColorRgba),
-    Fills(Vec<ResolvedPaintCmd>),
+    Fills(Vec<ResolvedPaintCmd>, Option<TextOutline>),
+}
+
+impl NodeTextPaint {
+    pub(super) fn flush(&self, ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> DesignResult<()> {
+        let Self::Fills(fills, Some(combined)) = self else {
+            return Ok(());
+        };
+        let Some(outline) = combined.take() else {
+            return Ok(());
+        };
+        let path = ctx.push_skia_path(&outline)?;
+        for fill in fills {
+            push_fill(ctx, draw, path, draw.world_ts, fill.clone())?;
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -198,7 +214,10 @@ fn push_node_space_path(
         (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => {
             push_solid_fill(ctx, draw, path, draw.world_ts, color)
         }
-        (None, NodeTextPaint::Fills(fills)) => {
+        (None, NodeTextPaint::Fills(_, Some(combined))) => {
+            combined.add(ctx, path, Transform::identity())
+        }
+        (None, NodeTextPaint::Fills(fills, None)) => {
             for fill in fills {
                 push_fill(ctx, draw, path, draw.world_ts, fill.clone())?;
             }
@@ -327,7 +346,9 @@ fn record_shaped_text(
             Transform::from_translate(glyph.x, baseline).pre_scale(font_size, -font_size);
         push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
     }
+    paint.flush(ctx, draw)?;
     layers.above.record(ctx, draw, &paint)?;
+    paint.flush(ctx, draw)?;
     Ok(glyphs.iter().any(|(_, _, path)| path.is_some()))
 }
 
@@ -351,7 +372,11 @@ fn resolve_node_text_paint(
         fills.push(resolved);
         Ok(())
     })?;
-    Ok(NodeTextPaint::Fills(fills))
+    let combined = fills
+        .iter()
+        .any(|fill| matches!(fill.paint, ResolvedPaint::Image { .. }))
+        .then(TextOutline::default);
+    Ok(NodeTextPaint::Fills(fills, combined))
 }
 
 #[cfg(test)]
@@ -889,5 +914,35 @@ mod tests {
         assert_eq!(paint_of(&stored), [red, black, black], "stored underline first");
         let shaped = record_node(&doc, &ResolvedView::default(), &text_node(&text), "t1");
         assert_eq!(paint_of(&shaped), [red, black, black], "shaped underline first");
+    }
+
+    #[test]
+    fn an_image_filled_text_records_one_combined_outline_with_all_glyph_bounds() {
+        let mut text = TextData {
+            content: "ll".to_owned(),
+            ..TextData::default()
+        };
+        text.default_style.font.family = "Inter".to_owned();
+        text.default_style.font_size = 14.0;
+        let doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[])]);
+        let mut node = text_node(&text);
+        node.fills.push(crate::ir::Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: crate::ir::PaintKind::Image {
+                asset_hash: "photo".to_owned(),
+                scale_mode: crate::ir::ImageScaleMode::Fill,
+                image_transform: None,
+                scaling_factor: 1.0,
+                filters: None,
+                rotation: 0.0,
+            },
+        });
+        let list = record_node(&doc, &stored_view("t1"), &node, "t1");
+        let recorded = fills(&list);
+        assert_eq!(recorded.len(), 1, "all glyphs combine into one image fill");
+        let bounds = list.path(recorded[0].0).unwrap().bounds;
+        assert!((bounds[0] - 1.0).abs() < 1e-3 && (bounds[2] - 16.0).abs() < 1e-3, "{bounds:?}");
     }
 }

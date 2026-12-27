@@ -8,6 +8,8 @@ use crate::ir::DecorationStyle;
 const MAX_LENGTH: f32 = 32_768.0;
 /// The curves of a wave are outlined for this many pixels per unit.
 const OUTLINE_SCALE: f32 = 4.0;
+/// Fraction of a half wave that must fit inside the line width for it to be drawn (open in 0.666..=0.880).
+const WAVE_LAST_HALF_FIT: f32 = 0.75;
 
 /// Circles as wide as the line is thick, two thicknesses apart, from the left end on; none is cut and none is moved to
 /// meet the right end. Both exports also fit a last dot whose centre alone is inside.
@@ -29,7 +31,10 @@ fn dots([x, y, width, thickness]: [f32; 4]) -> Option<Path> {
 fn wave([x, y, width, thickness]: [f32; 4]) -> Option<Path> {
     let half = 1.75 * thickness;
     let (top, bottom) = (y, y + thickness);
-    let count = (width / half + 1e-3).max(0.0) as usize;
+    let count = (width / half + (1.0 - WAVE_LAST_HALF_FIT)).max(0.0) as usize;
+    if count == 0 {
+        return None;
+    }
     let mut path = PathBuilder::new();
     path.move_to(x, bottom);
     for at in 0..count {
@@ -101,5 +106,20 @@ mod tests {
         ] {
             assert!((found - expected).abs() < 0.05, "{bounds:?}");
         }
+    }
+
+    #[test]
+    fn a_wave_adds_the_last_half_when_three_quarters_of_it_fit() {
+        let halves = |width: f32, thickness: f32| {
+            let right = wave([0.0, 27.7727, width, thickness])
+                .expect("wave")
+                .bounds()
+                .right();
+            ((right - thickness / 3.0) / (1.75 * thickness)).round() as usize
+        };
+        assert_eq!(halves(60.662_643, 4.0), 8, "un-wavy-3 (8.67 halves)");
+        assert_eq!(halves(62.162_643, 4.0), 9, "un-wavy-4 (8.88 halves)");
+        assert_eq!(halves(140.488_63, 1.636_362), 49, "under-wavy2 (49.06 halves)");
+        assert!(wave([0.0, 0.0, 4.0, 4.0]).is_none(), "0.57 halves draws nothing");
     }
 }

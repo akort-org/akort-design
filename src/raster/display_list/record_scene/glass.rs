@@ -317,12 +317,12 @@ fn report_glass_approximations(
     let at = effect_idx + 1;
     let id = node.id.as_str();
     let code = "GlassEffectApproximated";
-    if glass.bevel > 0.0 {
+    if glass.bevel > 0.0 && glass.light > 0.0 {
         ctx.emit_diag(
             code,
             id,
             format!(
-                "effect {at} (glass) has bevelSize > 0; its rim profile was read from one reference cell (gv-bevel)"
+                "effect {at} (glass) has bevelSize > 0 with specular light; its bevel rim highlight was fitted on one reference cell (gl5-bevel-light)"
             ),
         )?;
     }

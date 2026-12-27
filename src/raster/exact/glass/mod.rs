@@ -505,20 +505,16 @@ pub fn sdf_and_out_normal(
     let qny = unfused1(py.abs() - bny);
     let sx = wgsl_sign(px);
     let sy = wgsl_sign(py);
-    let normal = if qnx > 0.0 && qny > 0.0 {
-        let lc = hypot_exact(qnx, qny);
-        if lc > 1.0e-12 {
-            [
-                unfused1(sx * ratio_exact(qnx, lc)),
-                unfused1(sy * ratio_exact(qny, lc)),
-            ]
-        } else {
-            [0.0, 0.0]
-        }
-    } else if qnx > qny {
-        [sx, 0.0]
+    let vx = qnx.max(0.0);
+    let vy = qny.max(0.0);
+    let lc = hypot_exact(vx, vy);
+    let normal = if lc > 1.0e-12 {
+        [
+            unfused1(sx * ratio_exact(vx, lc)),
+            unfused1(sy * ratio_exact(vy, lc)),
+        ]
     } else {
-        [0.0, sy]
+        [0.0, 0.0]
     };
     (sdf, d, normal)
 }

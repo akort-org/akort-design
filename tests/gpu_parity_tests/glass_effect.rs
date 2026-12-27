@@ -178,7 +178,7 @@ fn glass_settings_match_cpu_and_gpu_byte_for_byte() {
             },
             24.0,
             1.0,
-            true,
+            false,
         ),
         (
             "reflect",

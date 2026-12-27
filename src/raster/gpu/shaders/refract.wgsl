@@ -323,19 +323,15 @@ fn fs_glass_refract(
     let qny = unfused1(abs(py) - bny);
     let sgn_x = sign(px);
     let sgn_y = sign(py);
+    let vx = max(qnx, 0.0);
+    let vy = max(qny, 0.0);
+    let lc = hypot_exact(vx, vy);
     var n_out = vec2<f32>(0.0);
-    if qnx > 0.0 && qny > 0.0 {
-        let lc = hypot_exact(qnx, qny);
-        if lc > 1.0e-12 {
-            n_out = vec2<f32>(
-                unfused1(sgn_x * ratio_exact(qnx, lc)),
-                unfused1(sgn_y * ratio_exact(qny, lc)),
-            );
-        }
-    } else if qnx > qny {
-        n_out = vec2<f32>(sgn_x, 0.0);
-    } else {
-        n_out = vec2<f32>(0.0, sgn_y);
+    if lc > 1.0e-12 {
+        n_out = vec2<f32>(
+            unfused1(sgn_x * ratio_exact(vx, lc)),
+            unfused1(sgn_y * ratio_exact(vy, lc)),
+        );
     }
 
     var t = 0.0;

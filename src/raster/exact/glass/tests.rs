@@ -124,7 +124,7 @@ fn sdf_normal_refraction_and_light_match_verify_all() {
         (0.5, 36.0, -0.5, 0.5, [-1.0, 0.0], 14.643_205, 0.016_804_8),
         (5.0, 36.0, -5.0, 5.0, [-1.0, 0.0], 5.845_671_7, 0.009_943_7),
         (19.5, 36.0, -19.5, 19.5, [-1.0, 0.0], 0.000_039_5, 0.000_011),
-        (25.0, 36.0, -25.0, 25.0, [-1.0, 0.0], 0.0, 0.0),
+        (25.0, 36.0, -25.0, 25.0, [0.0, 0.0], 0.0, 0.0),
         (4.0, 4.0, 4.284_271_2, 0.0, [-s2, -s2], 16.0, 0.0),
         (
             10.0,
@@ -672,5 +672,34 @@ fn vertical_frost_blur_of_thin_horizontal_line_is_unimodal_without_comb() {
     assert!(
         col[peak_idx..].windows(2).all(|w| w[0] >= w[1]),
         "falling slope must be monotone without comb: {col:?}"
+    );
+}
+
+#[test]
+fn bevel_refraction_drops_to_zero_inside_flat_core() {
+    let p = GlassParams {
+        size: [80.0, 72.0],
+        corner_radius: 24.0,
+        depth: 20.0,
+        refraction: 0.8,
+        bevel: 20.0,
+        ..base_params()
+    };
+    let (disp_out, _, n_out_edge) = eval_geometry(23.5, 36.0, &p);
+    assert_eq!(n_out_edge, [-1.0, 0.0]);
+    assert!(
+        disp_out[0] > 5.0,
+        "outside inner core (d=23.5 < r_n=24) must refract: {disp_out:?}"
+    );
+    let (disp_core, _, n_out_core) = eval_geometry(24.5, 36.0, &p);
+    assert_eq!(
+        n_out_core,
+        [0.0, 0.0],
+        "inside inner core (|px|<=hw-r_n, |py|<=hh-r_n) normal must vanish"
+    );
+    assert_eq!(
+        disp_core,
+        [0.0, 0.0],
+        "inside inner core bevel displacement must vanish"
     );
 }

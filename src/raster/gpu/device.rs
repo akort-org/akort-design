@@ -322,7 +322,7 @@ impl GpuContext {
 
         let limits = device.limits();
         let noise = NoiseTexture::new(&device, &queue)?;
-        let noise_field = NoiseFieldBuffer::new(&device, &queue);
+        let noise_field = NoiseFieldBuffer::new();
         let memory = DeviceMemory {
             device: device.clone(),
             #[cfg(test)]

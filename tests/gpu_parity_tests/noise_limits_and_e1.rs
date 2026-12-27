@@ -278,10 +278,14 @@ fn lattice_extents_and_memory_limits_hold() {
     if !require_gpu_or_skip("lattice_extents_and_memory_limits_hold") {
         return;
     }
-    // GPU gradient buffer byte_len matches CPU storage bytes exactly.
+    // Fresh GPU context uploads zero gradient bytes while no NOISE/TEXTURE draw has run.
     let ctx = GpuContext::new_headless_blocking().unwrap();
     let expected_bytes = NoiseGradientSource::global().to_storage_bytes().len() as u64;
-    assert_eq!(ctx.noise_field.byte_len(), expected_bytes);
+    assert_eq!(
+        ctx.noise_field.byte_len(),
+        0,
+        "gradients must not be uploaded before any NOISE/TEXTURE draw runs"
+    );
 
     with_noise_and_texture_enabled(true, || {
         // Large node coordinates (+500_000, -500_000) stay exact and translation-invariant vs (0, 0).
@@ -333,35 +337,134 @@ fn lattice_extents_and_memory_limits_hold() {
             unclipped.image.height
         );
 
-        // Tight memory budget fails cleanly with LimitExceeded and releases all reservations.
-        let mut big = filled(
-            "big",
-            NodeKind::Rectangle,
-            [16.0, 16.0, 200.0, 200.0],
-            [0.2, 0.4, 0.6, 1.0],
-        );
-        big.effects.push(texture_fx([4.0, 4.0], 32.0, false, None));
-        let scene = Scene::board(256.0, 256.0, vec![big]);
-        let tight = RequestMemoryBudget::new(64 * 1024);
+        // Tight memory budget: plain 256x256 render must PASS under the same budget that TEXTURE exceeds.
+        let mk_budget_scene = |with_texture: bool| {
+            let mut r = filled(
+                "big",
+                NodeKind::Rectangle,
+                [16.0, 16.0, 224.0, 224.0],
+                [0.2, 0.4, 0.6, 1.0],
+            );
+            if with_texture {
+                r.effects.push(texture_fx([4.0, 4.0], 16.0, false, None));
+            }
+            Scene::board(256.0, 256.0, vec![r])
+        };
+        let tight = RequestMemoryBudget::new(1280 * 1024);
         let shaper = CosmicTextShaper::new();
-        let rast = Rasterizer::new(
-            &scene.doc,
-            &scene.resolved,
-            &scene.assets,
+        let plain_scene = mk_budget_scene(false);
+        let plain_rast = Rasterizer::new(
+            &plain_scene.doc,
+            &plain_scene.resolved,
+            &plain_scene.assets,
             &shaper,
-            scene.icons.as_ref(),
+            plain_scene.icons.as_ref(),
         );
         let opts = RasterOptions {
             backend: RenderBackend::Cpu,
             budget: tight.clone(),
             ..RasterOptions::default()
         };
-        let err = rast.render_node(&scene.root, &opts).unwrap_err();
+        let plain_out = plain_rast
+            .render_node(&plain_scene.root, &opts)
+            .expect("plain 256x256 render must fit in 1280 KiB budget");
+        drop(plain_out);
+        assert_eq!(tight.current_bytes(), 0);
+
+        let tex_scene = mk_budget_scene(true);
+        let tex_rast = Rasterizer::new(
+            &tex_scene.doc,
+            &tex_scene.resolved,
+            &tex_scene.assets,
+            &shaper,
+            tex_scene.icons.as_ref(),
+        );
+        let err = tex_rast.render_node(&tex_scene.root, &opts).unwrap_err();
         assert!(
             matches!(err, DesignError::LimitExceeded { .. }),
-            "expected LimitExceeded under 64 KiB budget, got {err:?}"
+            "expected TEXTURE to exceed 1280 KiB budget that plain render passed, got {err:?}"
         );
         assert_eq!(tight.current_bytes(), 0);
+
+        // Using ctx directly to draw a NOISE command uploads the gradient buffer lazily.
+        let mut b = akort_design::raster::display_list::DisplayListBuilder::new(
+            [0.0, 0.0, 16.0, 16.0],
+            Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            RequestMemoryBudget::default(),
+        )
+        .unwrap();
+        let rect_p = tiny_skia::PathBuilder::from_rect(
+            tiny_skia::Rect::from_xywh(0.0, 0.0, 16.0, 16.0).unwrap(),
+        );
+        let pid = b
+            .push_path(akort_design::raster::display_list::PathData::from_tiny_skia_path(&rect_p))
+            .unwrap();
+        b.push_cmd(
+            akort_design::raster::display_list::PaintCmd::PushIsolatedLayer {
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                layer_blur_radius: None,
+                bg_blurs: Vec::new(),
+                bounds_hint: None,
+            },
+        )
+        .unwrap();
+        b.push_cmd(akort_design::raster::display_list::PaintCmd::FillPath {
+            path: pid,
+            fill_rule: akort_design::raster::display_list::PathFillRule::NonZero,
+            transform: akort_design::ir::Transform2D::identity(),
+            node_size: [16.0, 16.0],
+            paint: akort_design::raster::display_list::ResolvedPaint::Solid(ColorRgba::new(
+                0.5, 0.5, 0.5, 1.0,
+            )),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.push_cmd(akort_design::raster::display_list::PaintCmd::ApplyNoise {
+            spec: akort_design::raster::display_list::NoiseSpec {
+                kind: akort_design::raster::exact::noise_field::NoiseKind::Monotone,
+                transform: akort_design::ir::Transform2D::identity(),
+                node_size: [16.0, 16.0],
+                noise_size: [2.0, 2.0],
+                density: 0.5,
+                color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                secondary_color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+            },
+        })
+        .unwrap();
+        b.push_cmd(akort_design::raster::display_list::PaintCmd::PopIsolatedLayer)
+            .unwrap();
+        let dl = b.finish();
+        let pipes = akort_design::raster::gpu::pipelines::GpuPipelines::new(&ctx.device);
+        let mut pool = akort_design::raster::gpu::device::TexturePool::new(&ctx);
+        let mut images = akort_design::raster::gpu::images::GpuImageCache::new(&ctx);
+        let assets = super::TestAssets::default();
+        let mut diags = Vec::new();
+        let _ = akort_design::raster::gpu::replay::render_display_list_to_rgba_blocking(
+            akort_design::raster::gpu::replay::GpuReplayResources {
+                ctx: &ctx,
+                pipes: &pipes,
+                pool: &mut pool,
+                images: &mut images,
+                assets: &assets,
+                budget: &RequestMemoryBudget::default(),
+            },
+            &dl,
+            akort_design::raster::gpu::replay::GpuReplayTarget {
+                viewport_ts: akort_design::ir::Transform2D::identity(),
+                eff_scale: 1.0,
+                target_size: [16, 16],
+                background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+                rounding: FigmaRounding::Export,
+                look: akort_design::ir::BlurLook::DEFAULT,
+            },
+            &mut diags,
+        )
+        .unwrap();
+        assert_eq!(ctx.noise_field.byte_len(), expected_bytes);
     });
 }
 

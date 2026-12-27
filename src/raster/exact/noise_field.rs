@@ -1,5 +1,6 @@
 //! Exact 3-octave cubic Perlin noise field shared by Figma `NOISE` and `TEXTURE` (`GRAIN`) effects.
 
+#[cfg(any(test, debug_assertions))]
 use std::cell::Cell;
 use std::sync::LazyLock;
 
@@ -14,17 +15,27 @@ use super::store::store;
 /// Production switch: while `false`, `NOISE` and `TEXTURE` stay skipped as unsupported (placeholder hash only).
 pub const DRAW_NOISE_AND_TEXTURE: bool = false;
 
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static TEST_ENABLE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether `NOISE` and `TEXTURE` effects should be recorded and drawn on the current thread.
 #[inline]
-pub fn noise_and_texture_enabled() -> bool {
-    TEST_ENABLE_OVERRIDE.with(|cell| cell.get().unwrap_or(DRAW_NOISE_AND_TEXTURE))
+pub(crate) fn noise_and_texture_enabled() -> bool {
+    #[cfg(any(test, debug_assertions))]
+    {
+        TEST_ENABLE_OVERRIDE.with(|cell| cell.get().unwrap_or(DRAW_NOISE_AND_TEXTURE))
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        DRAW_NOISE_AND_TEXTURE
+    }
 }
 
-/// Runs `f` with `NOISE` and `TEXTURE` drawing temporarily enabled or disabled on this thread (for tests).
+/// Runs `f` with `NOISE` and `TEXTURE` drawing temporarily enabled or disabled on this thread (dev/test builds only).
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
 pub fn with_noise_and_texture_enabled<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<bool>);
     impl Drop for Reset {

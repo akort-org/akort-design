@@ -176,7 +176,10 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         &session.pipes.noise.noise_layout,
         &[
             uniform.binding(),
-            session.ctx.noise_field.binding(),
+            session
+                .ctx
+                .noise_field
+                .binding(&session.ctx.device, &session.ctx.queue),
             View(&src_view),
         ],
     );
@@ -304,7 +307,10 @@ pub fn draw_textured_layer(
         &session.pipes.noise.texture_layout,
         &[
             uniform.binding(),
-            session.ctx.noise_field.binding(),
+            session
+                .ctx
+                .noise_field
+                .binding(&session.ctx.device, &session.ctx.queue),
             View(&src_msaa_view),
             View(&src_export_view),
         ],

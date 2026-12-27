@@ -210,6 +210,7 @@ pub fn inset_fill_path_for_opaque_inside_stroke(node: &NodeRecord, w: f32, h: f3
             .stroke_look
             .as_deref()
             .is_some_and(crate::ir::StrokeLook::has_variable_width)
+        || crate::raster::paint::node_has_active_wavering(node)
     {
         return None;
     }

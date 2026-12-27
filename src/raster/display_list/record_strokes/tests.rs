@@ -16,6 +16,7 @@ use crate::traits::{IconResolver, TextShaper};
 
 mod rounded;
 mod variable_width;
+mod wavering;
 
 const LEAF: WireGuid = guid(2);
 const INNER: WireGuid = guid(8);

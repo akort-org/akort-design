@@ -39,11 +39,12 @@ impl<'a> SvgExportContext<'a> {
             .stroke_look
             .as_deref()
             .map_or(1.0, crate::ir::StrokeLook::max_width_scale);
+        let wave_wiggle = crate::raster::paint::active_wave_wiggle(node.stroke_look.as_deref());
         let max_stroke_pad = node
             .strokes
             .iter()
             .filter(|s| s.paint.visible && s.paint.opacity > 0.0 && s.weight > 0.0)
-            .map(|s| stroke_outer_pad(s, width_scale))
+            .map(|s| stroke_outer_pad(s, width_scale, wave_wiggle))
             .filter(|pad| pad.is_finite())
             .fold(0.0_f32, f32::max);
         if max_stroke_pad > 0.0 {

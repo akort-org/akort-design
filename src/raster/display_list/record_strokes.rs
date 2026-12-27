@@ -20,8 +20,9 @@ use crate::raster::geometry::{
     scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
-    VariableWidthResult, build_arrow_caps_path_budgeted, dash_and_stroke_budgeted,
-    fit_and_stroke_budgeted, line_between_heads, variable_width_stroke_outline,
+    StrokeLookResult, build_arrow_caps_path_budgeted, dash_and_stroke_budgeted,
+    fit_and_stroke_budgeted, has_wavering_sequence, line_between_heads, node_has_active_wavering,
+    stroke_look_outline,
 };
 use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
@@ -315,6 +316,14 @@ fn prepare_stored_strokes(
                     .to_owned(),
             )?;
         }
+        if node_has_active_wavering(node) {
+            ctx.emit_diag(
+                "StrokeLookNotDrawn",
+                node.id.as_str(),
+                "the wavering of this stroke is ignored with per-vertex caps or joins; it is an even line"
+                    .to_owned(),
+            )?;
+        }
         let centre = ctx.build_vector_path_for_node(&vd.path_commands, node.id.as_str())?;
         let closed = centre.is_some_and(|path| all_subpaths_closed(&path));
         let stroke = straddling(stroke, closed);
@@ -483,6 +492,14 @@ pub(crate) fn emit_single_stroke(
                     .to_owned(),
             )?;
         }
+        if node_has_active_wavering(node) {
+            ctx.emit_diag(
+                "StrokeLookNotDrawn",
+                node.id.as_str(),
+                "the wavering of this stroke is ignored with per-side weights; it is an even line"
+                    .to_owned(),
+            )?;
+        }
         if let Some(sides) = sides {
             if let Some(problem) = sides.problem {
                 report_approximate_stroke(ctx, node, problem)?;
@@ -502,24 +519,16 @@ pub(crate) fn emit_single_stroke(
     }
 
     let open_shape = force_open_shape || node.kind == NodeKind::Line;
-    if let Some(look) = node
-        .stroke_look
-        .as_deref()
-        .filter(|look| look.has_variable_width())
-        && let Some(skia_path) = ctx.builder.path(path).and_then(PathData::to_tiny_skia_path)
+    if let Some(look) = node.stroke_look.as_deref().filter(|look| {
+        look.has_variable_width() || (has_wavering_sequence() && look.has_wavering())
+    }) && let Some(skia_path) = ctx.builder.path(path).and_then(PathData::to_tiny_skia_path)
     {
-        let outcome = variable_width_stroke_outline(
-            &skia_path,
-            stroke,
-            open_shape,
-            &look.width_points,
-            &budget,
-        )?;
+        let outcome = stroke_look_outline(&skia_path, stroke, open_shape, look, &budget)?;
         for (code, msg) in outcome.diagnostics {
             ctx.emit_diag(code, node.id.as_str(), msg)?;
         }
         match outcome.outline {
-            VariableWidthResult::Drawn(Some(outline)) => {
+            StrokeLookResult::Drawn(Some(outline)) => {
                 let outline_id = ctx.push_skia_path(&outline)?;
                 let inverted = match stroke.align {
                     StrokeAlign::Inside if !open_shape => Some(false),
@@ -549,8 +558,8 @@ pub(crate) fn emit_single_stroke(
                 }
                 return Ok(());
             }
-            VariableWidthResult::Drawn(None) => return Ok(()),
-            VariableWidthResult::FallbackEven => {}
+            StrokeLookResult::Drawn(None) => return Ok(()),
+            StrokeLookResult::FallbackEven => {}
         }
     }
 

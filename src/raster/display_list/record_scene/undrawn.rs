@@ -45,7 +45,11 @@ pub(crate) fn undrawn_stroke_look(node: &NodeRecord) -> impl Iterator<Item = Str
         .strokes
         .iter()
         .any(|stroke| is_visible_paint(&stroke.paint));
-    let look = node.stroke_look.as_deref().filter(|_| is_stroked);
+    let needs_wave_msg = !crate::raster::paint::has_wavering_sequence();
+    let look = node
+        .stroke_look
+        .as_deref()
+        .filter(|_| is_stroked && needs_wave_msg);
     let parts = look.into_iter().flat_map(StrokeLook::undrawn_parts);
     parts.map(|part| format!("{part} is not drawn yet; it is an even line"))
 }

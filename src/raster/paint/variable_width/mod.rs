@@ -1,14 +1,12 @@
 //! Outline builder for strokes of changing width (`variableWidthPoints`).
 
-use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, PathSeg, Point, Vec2};
+use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, Point, Vec2};
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder};
 
+use super::arclen::{ContourSeg, is_real_corner};
 use super::caps::CapShape;
 use super::dashes::contours;
-use super::offset::{
-    MAX_HALVINGS, PART_BYTES, SMOOTH, ends_of, is_line, push_cap_with_half, push_join_with_half,
-    side_of,
-};
+use super::offset::{MAX_HALVINGS, PART_BYTES, push_cap_with_half, push_join_with_half, side_of};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{Stroke, StrokeAlign, StrokeCap, StrokeJoin, WidthPoint};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
@@ -17,24 +15,8 @@ use profile::{POS_EPS, ProfileNotes, WidthProfile};
 
 mod profile;
 
-const ARC_STEPS: usize = 64;
 const CURVE_TOL_PX: f64 = 0.002;
 const CUSP_MIN_HALVINGS: u32 = 6;
-
-const GL5_X: [f64; 5] = [
-    0.046_910_077_030_668_02,
-    0.230_765_344_947_158_45,
-    0.5,
-    0.769_234_655_052_841_5,
-    0.953_089_922_969_331_9,
-];
-const GL5_W: [f64; 5] = [
-    0.118_463_442_528_094_54,
-    0.239_314_335_249_683_24,
-    0.284_444_444_444_444_44,
-    0.239_314_335_249_683_24,
-    0.118_463_442_528_094_54,
-];
 
 /// Whether the variable-width builder produced an outline or deferred to the plain stroker.
 pub(crate) enum VariableWidthResult {
@@ -79,170 +61,36 @@ impl Edge {
     }
 }
 
-fn gl5_arclen(curve: &CubicBez, a: f64, b: f64) -> f64 {
-    let dt = b - a;
-    if dt <= 0.0 {
-        return 0.0;
-    }
-    let deriv = curve.deriv();
-    let mut sum = 0.0;
-    for (&x, &w) in GL5_X.iter().zip(&GL5_W) {
-        sum += w * deriv.eval(a + x * dt).to_vec2().hypot();
-    }
-    sum * dt
-}
-
-struct ContourSeg {
-    curve: CubicBez,
-    ends: [Vec2; 2],
-    is_straight: bool,
-    s_start: f64,
-    len: f64,
-    arc_table: Option<[f64; ARC_STEPS + 1]>,
-}
-
-impl ContourSeg {
-    fn new(seg: PathSeg, s_start: f64) -> Option<Self> {
-        let curve = seg.to_cubic();
-        let ends = ends_of(&curve)?;
-        let is_straight = matches!(seg, PathSeg::Line(_)) || is_line(&curve);
-        if is_straight {
-            let len = (curve.p3 - curve.p0).hypot();
-            if len <= 0.0 || !len.is_finite() {
-                return None;
-            }
-            let straight = CubicBez::new(
-                curve.p0,
-                curve.p0.lerp(curve.p3, 1.0 / 3.0),
-                curve.p0.lerp(curve.p3, 2.0 / 3.0),
-                curve.p3,
-            );
-            return Some(Self {
-                curve: straight,
-                ends,
-                is_straight: true,
-                s_start,
-                len,
-                arc_table: None,
-            });
-        }
-        let mut table = [0.0_f64; ARC_STEPS + 1];
-        for step in 0..ARC_STEPS {
-            let a = step as f64 / ARC_STEPS as f64;
-            let b = (step + 1) as f64 / ARC_STEPS as f64;
-            table[step + 1] = table[step] + gl5_arclen(&curve, a, b);
-        }
-        let len = table[ARC_STEPS];
-        if len <= 0.0 || !len.is_finite() {
-            return None;
-        }
-        Some(Self {
-            curve,
-            ends,
-            is_straight: false,
-            s_start,
-            len,
-            arc_table: Some(table),
-        })
-    }
-
-    fn arclen_at(&self, t: f64) -> f64 {
-        if t <= 0.0 {
-            return 0.0;
-        }
-        if t >= 1.0 {
-            return self.len;
-        }
-        let Some(table) = &self.arc_table else {
-            return t * self.len;
-        };
-        let scaled = t * ARC_STEPS as f64;
-        let idx = (scaled.floor() as usize).min(ARC_STEPS - 1);
-        let t0 = idx as f64 / ARC_STEPS as f64;
-        table[idx] + gl5_arclen(&self.curve, t0, t)
-    }
-
-    fn param_at_arclen(&self, target_s: f64) -> f64 {
-        if target_s <= 0.0 {
-            return 0.0;
-        }
-        if target_s >= self.len {
-            return 1.0;
-        }
-        let Some(table) = &self.arc_table else {
-            return target_s / self.len;
-        };
-        let idx = table
-            .partition_point(|&s| s <= target_s)
-            .saturating_sub(1)
-            .min(ARC_STEPS - 1);
-        let (mut lo, mut hi) = (
-            idx as f64 / ARC_STEPS as f64,
-            (idx + 1) as f64 / ARC_STEPS as f64,
-        );
-        let span = table[idx + 1] - table[idx];
-        let mut t = if span > 0.0 {
-            lo + (hi - lo) * ((target_s - table[idx]) / span)
-        } else {
-            0.5 * (lo + hi)
-        };
-        let deriv = self.curve.deriv();
-        for _ in 0..8 {
-            let err = self.arclen_at(t) - target_s;
-            if err.abs() <= 1e-11 * self.len {
-                break;
-            }
-            if err < 0.0 {
-                lo = t;
-            } else {
-                hi = t;
-            }
-            let speed = deriv.eval(t).to_vec2().hypot();
-            let next = if speed > 1e-9 {
-                t - err / speed
-            } else {
-                0.5 * (lo + hi)
-            };
-            t = if next > lo && next < hi {
-                next
-            } else {
-                0.5 * (lo + hi)
-            };
-        }
-        t
-    }
-
-    fn offset_and_deriv(
-        &self,
-        profile: &WidthProfile,
-        piece: usize,
-        total_len: f64,
-        weight: f64,
-        t: f64,
-        sign: f64,
-    ) -> (Point, Vec2, f64) {
-        let p = self.curve.eval(t);
-        let d1_curve = self.curve.deriv();
-        let d1 = d1_curve.eval(t).to_vec2();
-        let d2 = d1_curve.deriv().eval(t).to_vec2();
-        let speed = d1.hypot();
-        let q = ((self.s_start + self.arclen_at(t)) / total_len).clamp(0.0, 1.0);
-        let (a, da_dq) = profile.eval_piece(piece, q);
-        let h = weight * a;
-        if speed > 1e-9 {
-            let tangent = d1 / speed;
-            let normal = side_of(tangent);
-            let kappa = d1.cross(d2) / (speed * speed * speed);
-            let factor = 1.0 - sign * h * kappa;
-            let dh_dt = weight * da_dq * (speed / total_len);
-            let pos = p + normal * (sign * h);
-            let deriv = d1 * factor + normal * (sign * dh_dt);
-            (pos, deriv, factor)
-        } else {
-            let tangent = if t <= 0.5 { self.ends[0] } else { self.ends[1] };
-            let normal = side_of(tangent);
-            (p + normal * (sign * h), Vec2::ZERO, 1.0)
-        }
+fn offset_and_deriv(
+    seg: &ContourSeg,
+    profile: &WidthProfile,
+    piece: usize,
+    total_len: f64,
+    weight: f64,
+    t: f64,
+    sign: f64,
+) -> (Point, Vec2, f64) {
+    let p = seg.curve.eval(t);
+    let d1_curve = seg.curve.deriv();
+    let d1 = d1_curve.eval(t).to_vec2();
+    let d2 = d1_curve.deriv().eval(t).to_vec2();
+    let speed = d1.hypot();
+    let q = ((seg.s_start + seg.arclen_at(t)) / total_len).clamp(0.0, 1.0);
+    let (a, da_dq) = profile.eval_piece(piece, q);
+    let h = weight * a;
+    if speed > 1e-9 {
+        let tangent = d1 / speed;
+        let normal = side_of(tangent);
+        let kappa = d1.cross(d2) / (speed * speed * speed);
+        let factor = 1.0 - sign * h * kappa;
+        let dh_dt = weight * da_dq * (speed / total_len);
+        let pos = p + normal * (sign * h);
+        let deriv = d1 * factor + normal * (sign * dh_dt);
+        (pos, deriv, factor)
+    } else {
+        let tangent = if t <= 0.5 { seg.ends[0] } else { seg.ends[1] };
+        let normal = side_of(tangent);
+        (p + normal * (sign * h), Vec2::ZERO, 1.0)
     }
 }
 
@@ -301,10 +149,6 @@ impl Builder<'_> {
             }
         }
     }
-}
-
-fn is_real_corner(before: Vec2, after: Vec2) -> bool {
-    before.cross(after).abs() >= SMOOTH || before.dot(after) <= 0.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,8 +224,8 @@ fn fit_curve_subinterval(
     let mut cubics = [CubicBez::new(Point::ZERO, Point::ZERO, Point::ZERO, Point::ZERO); 2];
     let mut ok = true;
     for (idx, sign) in [-1.0, 1.0].into_iter().enumerate() {
-        let (oa, oda, fa) = seg.offset_and_deriv(profile, piece, total_len, weight, ta, sign);
-        let (ob, odb, fb) = seg.offset_and_deriv(profile, piece, total_len, weight, tb, sign);
+        let (oa, oda, fa) = offset_and_deriv(seg, profile, piece, total_len, weight, ta, sign);
+        let (ob, odb, fb) = offset_and_deriv(seg, profile, piece, total_len, weight, tb, sign);
         let p1 = oa + oda * (dt / 3.0);
         let p2 = ob - odb * (dt / 3.0);
         let cubic = if [p1.x, p1.y, p2.x, p2.y].iter().all(|v| v.is_finite()) {
@@ -392,7 +236,7 @@ fn fit_curve_subinterval(
         cubics[idx] = cubic;
         if ok && halvings < MAX_HALVINGS {
             let tm = 0.5 * (ta + tb);
-            let (_, _, fm) = seg.offset_and_deriv(profile, piece, total_len, weight, tm, sign);
+            let (_, _, fm) = offset_and_deriv(seg, profile, piece, total_len, weight, tm, sign);
             let cusp_flip =
                 (fa * fb < 0.0 || fa * fm < 0.0 || fm * fb < 0.0) && halvings < CUSP_MIN_HALVINGS;
             if cusp_flip {
@@ -400,7 +244,7 @@ fn fit_curve_subinterval(
             } else {
                 for u in [0.25, 0.5, 0.75] {
                     let (ot, _, _) =
-                        seg.offset_and_deriv(profile, piece, total_len, weight, ta + u * dt, sign);
+                        offset_and_deriv(seg, profile, piece, total_len, weight, ta + u * dt, sign);
                     if (ot - cubic.eval(u)).hypot2() > tol2 {
                         ok = false;
                         break;

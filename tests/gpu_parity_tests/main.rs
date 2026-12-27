@@ -34,6 +34,8 @@ mod skip;
 mod tight_work;
 #[cfg(feature = "gpu")]
 mod variable_width;
+#[cfg(feature = "gpu")]
+mod wavering;
 
 #[cfg(feature = "gpu")]
 use harness::*;

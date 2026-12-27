@@ -8,6 +8,10 @@ use crate::ir::normalize_f32;
 pub(crate) const MAX_WIDTH_POINTS: usize = 1024;
 /// Upper bound on a single width point's ascent multiplier.
 pub(crate) const MAX_WIDTH_ASCENT: f32 = 1024.0;
+/// Upper bound on a wavering stroke's wiggle amplitude multiplier (in stroke weights).
+pub(crate) const MAX_WAVE_WIGGLE: f32 = 1024.0;
+/// Maximum wavering sample vertices across a stroke before falling back to an even stroke.
+pub(crate) const MAX_WAVE_VERTICES: usize = 65_536;
 
 /// How far the edges of a stroke are from its line at one place, as shares of half the weight.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -55,6 +59,23 @@ impl StrokeLook {
 
     pub(crate) fn has_variable_width(&self) -> bool {
         !self.width_points.is_empty()
+    }
+
+    pub(crate) fn has_wavering(&self) -> bool {
+        self.dynamic.is_some_and(|own| {
+            own.wiggle != 0.0 || !own.frequency.is_finite() || !own.smoothen.is_finite()
+        })
+    }
+
+    /// Clamped positive wiggle amplitude in stroke weights (`0.0` when not wavering).
+    pub(crate) fn max_wave_wiggle(&self) -> f32 {
+        self.dynamic.map_or(0.0, |own| {
+            if own.wiggle.is_finite() && own.wiggle > 0.0 {
+                own.wiggle.clamp(0.0, MAX_WAVE_WIGGLE)
+            } else {
+                0.0
+            }
+        })
     }
 
     /// Factor by which changing widths can exceed an even stroke's half-width (`>= 1.0`).

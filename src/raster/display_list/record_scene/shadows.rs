@@ -84,13 +84,19 @@ pub(super) fn painted_caster(node: &NodeRecord, shape: &ShapePath) -> Option<Pai
         .stroke_look
         .as_deref()
         .map_or(1.0, crate::ir::StrokeLook::max_width_scale);
+    let wave_wiggle = crate::raster::paint::active_wave_wiggle(node.stroke_look.as_deref());
     for stroke in visible_strokes(node) {
         let weights = sides.unwrap_or([stroke.weight; 4]);
         let weight = weights.into_iter().fold(0.0, f32::max) * width_scale;
+        let wave_amp = if sides.is_none() && stroke.weight.is_finite() && stroke.weight > 0.0 {
+            wave_wiggle * stroke.weight
+        } else {
+            0.0
+        };
         let (out, inside) = match stroke.align {
-            StrokeAlign::Inside => (0.0, weight),
-            StrokeAlign::Center => (weight / 2.0, weight / 2.0),
-            StrokeAlign::Outside => (weight, 0.0),
+            StrokeAlign::Inside => (0.0, weight + wave_amp),
+            StrokeAlign::Center => (weight / 2.0 + wave_amp, weight / 2.0 + wave_amp),
+            StrokeAlign::Outside => (weight + wave_amp, 0.0),
         };
         reach.out = reach.out.max(out);
         reach.inside = reach.inside.max(inside);
@@ -663,7 +669,11 @@ fn has_plain_strokes(node: &NodeRecord) -> bool {
         .stroke_look
         .as_deref()
         .is_some_and(crate::ir::StrokeLook::has_variable_width);
-    is_even && !has_var_width && visible_strokes(node).all(|stroke| stroke.dash_pattern.is_empty())
+    let has_wave = crate::raster::paint::node_has_active_wavering(node);
+    is_even
+        && !has_var_width
+        && !has_wave
+        && visible_strokes(node).all(|stroke| stroke.dash_pattern.is_empty())
 }
 
 /// What a node with strokes casts with a spread, which also narrows the hole of a ring; `None` if that is no outline.

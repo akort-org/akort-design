@@ -49,6 +49,14 @@ pub(super) fn resized_vector_stroke(
                         .to_owned(),
                 )?;
             }
+            if node_has_active_wavering(node) {
+                ctx.emit_diag(
+                    "StrokeLookNotDrawn",
+                    node.id.as_str(),
+                    "the wavering of this stroke is ignored with per-vertex caps or joins; it is an even line"
+                        .to_owned(),
+                )?;
+            }
             let stroke = straddling(stroke, all_subpaths_closed(&line));
             let area = stroke_with_vertex_styles(node, &vertices, &stroke, None, &budget);
             area.map(|area| area.map(ResizedStroke::Area))

@@ -13,8 +13,9 @@ use crate::raster::geometry::{
     is_thin_shape, path_to_svg_d, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
-    CapShape, VariableWidthResult, build_arrow_caps_path_budgeted, dashes_of, line_between_heads,
-    variable_width_stroke_outline,
+    CapShape, StrokeLookResult, active_wave_wiggle, build_arrow_caps_path_budgeted, dashes_of,
+    has_wavering_sequence, line_between_heads, node_has_active_wavering, stroke_look_outline,
+    wave_stroke_reach,
 };
 use crate::raster::vector_outline::{
     mixes_caps_or_joins, path_text, straddling, stroke_with_vertex_styles,
@@ -76,7 +77,8 @@ impl<'a> SvgExportContext<'a> {
             .stroke_look
             .as_deref()
             .map_or(1.0, StrokeLook::max_width_scale);
-        let pad = stroke_outer_pad(stroke, width_scale)
+        let wave_wiggle = active_wave_wiggle(node.stroke_look.as_deref());
+        let pad = stroke_outer_pad(stroke, width_scale, wave_wiggle)
             .max((stroke.weight * width_scale).ceil() + 2.0)
             + 2.0;
         let mx = min_x - pad;
@@ -392,6 +394,14 @@ impl<'a> SvgExportContext<'a> {
                         node,
                     );
                 }
+                if node_has_active_wavering(node) {
+                    self.report(
+                        "StrokeLookNotDrawn",
+                        "the wavering of this stroke is ignored with per-side weights; it is an even line"
+                            .to_owned(),
+                        node,
+                    );
+                }
                 if let Some(sides) = sides {
                     if let Some(problem) = sides.problem {
                         let message =
@@ -465,6 +475,14 @@ impl<'a> SvgExportContext<'a> {
                         node,
                     );
                 }
+                if node_has_active_wavering(node) {
+                    self.report(
+                        "StrokeLookNotDrawn",
+                        "the wavering of this stroke is ignored with per-vertex caps or joins; it is an even line"
+                            .to_owned(),
+                        node,
+                    );
+                }
                 let is_closed = cached_path.as_ref().is_some_and(all_subpaths_closed);
                 let wide = straddling(stroke, is_closed);
                 let resize = vector_scale_transform(node, w, h);
@@ -500,11 +518,9 @@ impl<'a> SvgExportContext<'a> {
                 None => build_node_path(node, w, h)?,
             };
             let weight = thin.as_ref().map_or(stroke.weight, |thin| thin.weight);
-            if let Some(look) = node
-                .stroke_look
-                .as_deref()
-                .filter(|look| look.has_variable_width())
-                && let Some(path) = &whole
+            if let Some(look) = node.stroke_look.as_deref().filter(|look| {
+                look.has_variable_width() || (has_wavering_sequence() && look.has_wavering())
+            }) && let Some(path) = &whole
             {
                 let open_shape = thin.is_some() || node.kind == NodeKind::Line || is_open_only;
                 let eff_stroke = Stroke {
@@ -516,18 +532,13 @@ impl<'a> SvgExportContext<'a> {
                     },
                     ..stroke.clone()
                 };
-                let outcome = variable_width_stroke_outline(
-                    path,
-                    &eff_stroke,
-                    open_shape,
-                    &look.width_points,
-                    self.budget,
-                )?;
+                let outcome =
+                    stroke_look_outline(path, &eff_stroke, open_shape, look, self.budget)?;
                 for (code, msg) in outcome.diagnostics {
                     self.report(code, msg, node);
                 }
                 match outcome.outline {
-                    VariableWidthResult::Drawn(area) => {
+                    StrokeLookResult::Drawn(area) => {
                         if let Some(area) = area {
                             attrs.remove("stroke");
                             attrs.insert("fill", paint_val.clone());
@@ -559,7 +570,7 @@ impl<'a> SvgExportContext<'a> {
                         }
                         continue;
                     }
-                    VariableWidthResult::FallbackEven => {}
+                    StrokeLookResult::FallbackEven => {}
                 }
             }
             let heads = Stroke {
@@ -792,7 +803,7 @@ impl<'a> SvgExportContext<'a> {
     }
 }
 
-pub(super) fn stroke_outer_pad(s: &Stroke, width_scale: f32) -> f32 {
+pub(super) fn stroke_outer_pad(s: &Stroke, width_scale: f32, wave_wiggle: f32) -> f32 {
     if !s.weight.is_finite() || s.weight <= 0.0 {
         return 0.0;
     }
@@ -818,7 +829,8 @@ pub(super) fn stroke_outer_pad(s: &Stroke, width_scale: f32) -> f32 {
         weight * align_mult
     };
     let cap_pad = s.weight * CapShape::of(s.cap).reach;
-    let base = join_pad.max(weight * 0.5).max(cap_pad);
+    let wave_pad = wave_stroke_reach(s.weight, scale, wave_wiggle, s.align, false);
+    let base = join_pad.max(weight * 0.5).max(cap_pad).max(wave_pad);
     if base.is_finite() {
         base.ceil() + 2.0
     } else {

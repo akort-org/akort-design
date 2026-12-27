@@ -228,6 +228,14 @@ pub(crate) fn record_boolean_operation(
                         .to_owned(),
                 )?;
             }
+            if crate::raster::paint::node_has_active_wavering(node) {
+                ctx.emit_diag(
+                    "StrokeLookNotDrawn",
+                    node.id.as_str(),
+                    "the wavering of this stroke is ignored on a Boolean without an outline; it is an even line"
+                        .to_owned(),
+                )?;
+            }
             ctx.builder.push_cmd(PaintCmd::StrokeBoolean {
                 bool_id,
                 transform: world_ts,

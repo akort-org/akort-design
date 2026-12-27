@@ -463,6 +463,7 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
         .stroke_look
         .as_deref()
         .map_or(1.0, crate::ir::StrokeLook::max_width_scale);
+    let wave_wiggle = crate::raster::paint::active_wave_wiggle(node.stroke_look.as_deref());
 
     for stroke in node.strokes.iter().filter(|s| s.paint.visible) {
         if let Some([head_left, head_top, head_right, head_bottom]) =
@@ -475,10 +476,17 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
         }
         if node.kind == NodeKind::Line {
             let (top, right, bottom, left) = line_stroke_expansion(stroke, width_scale, w, h);
-            expand_top = expand_top.max(top);
-            expand_right = expand_right.max(right);
-            expand_bottom = expand_bottom.max(bottom);
-            expand_left = expand_left.max(left);
+            let wave_pad = crate::raster::paint::wave_stroke_reach(
+                stroke.weight,
+                width_scale,
+                wave_wiggle,
+                StrokeAlign::Center,
+                true,
+            );
+            expand_top = expand_top.max(top).max(wave_pad);
+            expand_right = expand_right.max(right).max(wave_pad);
+            expand_bottom = expand_bottom.max(bottom).max(wave_pad);
+            expand_left = expand_left.max(left).max(wave_pad);
             continue;
         }
         let effective_align = if stroke.align == StrokeAlign::Inside && is_open_path {
@@ -526,6 +534,19 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
                     expand_left = expand_left.max(miter_pad);
                 }
             }
+        }
+        if wave_wiggle > 0.0 && node.stroke_weights.is_none() {
+            let wave_pad = crate::raster::paint::wave_stroke_reach(
+                stroke.weight,
+                width_scale,
+                wave_wiggle,
+                effective_align,
+                is_open_path,
+            );
+            expand_top = expand_top.max(wave_pad);
+            expand_right = expand_right.max(wave_pad);
+            expand_bottom = expand_bottom.max(wave_pad);
+            expand_left = expand_left.max(wave_pad);
         }
         if is_open_path || node.kind == NodeKind::Vector {
             let pad = |cap: StrokeCap| match cap {

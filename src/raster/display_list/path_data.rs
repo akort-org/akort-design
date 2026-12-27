@@ -206,6 +206,10 @@ pub fn inset_fill_path_for_opaque_inside_stroke(node: &NodeRecord, w: f32, h: f3
             | NodeKind::Instance
     ) || !w.is_finite()
         || !h.is_finite()
+        || node
+            .stroke_look
+            .as_deref()
+            .is_some_and(crate::ir::StrokeLook::has_variable_width)
     {
         return None;
     }

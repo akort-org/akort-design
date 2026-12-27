@@ -15,6 +15,7 @@ use crate::raster::display_list::record_scene::record_children_with_masks;
 use crate::traits::{IconResolver, TextShaper};
 
 mod rounded;
+mod variable_width;
 
 const LEAF: WireGuid = guid(2);
 const INNER: WireGuid = guid(8);

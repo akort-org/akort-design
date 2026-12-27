@@ -30,6 +30,8 @@ mod scales;
 mod skip;
 #[cfg(feature = "gpu")]
 mod tight_work;
+#[cfg(feature = "gpu")]
+mod variable_width;
 
 #[cfg(feature = "gpu")]
 use harness::*;

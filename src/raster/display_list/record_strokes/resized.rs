@@ -37,6 +37,18 @@ pub(super) fn resized_vector_stroke(
         .find(|s| s.weight > 0.0 && mixes_caps_or_joins(&vertices, s));
     let stroke = match mixed {
         Some(stroke) => {
+            if node
+                .stroke_look
+                .as_deref()
+                .is_some_and(StrokeLook::has_variable_width)
+            {
+                ctx.emit_diag(
+                    "StrokeLookNotDrawn",
+                    node.id.as_str(),
+                    "the changing width of this stroke is ignored with per-vertex caps or joins; it is an even line"
+                        .to_owned(),
+                )?;
+            }
             let stroke = straddling(stroke, all_subpaths_closed(&line));
             let area = stroke_with_vertex_styles(node, &vertices, &stroke, None, &budget);
             area.map(|area| area.map(ResizedStroke::Area))

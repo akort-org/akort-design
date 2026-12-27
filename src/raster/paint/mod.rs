@@ -7,6 +7,7 @@ mod offset;
 mod pattern;
 mod strokes;
 pub(crate) mod undrawn;
+mod variable_width;
 
 use tiny_skia::{Color, Path, PathSegment, Pixmap, Point, Stroke as SkiaStroke, StrokeDash};
 
@@ -23,6 +24,7 @@ pub use gradients::{sample_sorted_gradient_stops, sort_gradient_stops};
 pub(crate) use offset::{push_join, stroke_outline};
 pub(crate) use pattern::fill_with_cells;
 pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
+pub(crate) use variable_width::{VariableWidthResult, variable_width_stroke_outline};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba};

@@ -79,9 +79,13 @@ pub(super) fn painted_caster(node: &NodeRecord, shape: &ShapePath) -> Option<Pai
     let sides = node
         .stroke_weights
         .map(|s| [s.top, s.right, s.bottom, s.left]);
+    let width_scale = node
+        .stroke_look
+        .as_deref()
+        .map_or(1.0, crate::ir::StrokeLook::max_width_scale);
     for stroke in visible_strokes(node) {
         let weights = sides.unwrap_or([stroke.weight; 4]);
-        let weight = weights.into_iter().fold(0.0, f32::max);
+        let weight = weights.into_iter().fold(0.0, f32::max) * width_scale;
         let (out, inside) = match stroke.align {
             StrokeAlign::Inside => (0.0, weight),
             StrokeAlign::Center => (weight / 2.0, weight / 2.0),
@@ -654,7 +658,11 @@ pub(super) fn mark_layered(
 fn has_plain_strokes(node: &NodeRecord) -> bool {
     let sides = node.stroke_weights;
     let is_even = sides.is_none_or(|s| s.top == s.right && s.top == s.bottom && s.top == s.left);
-    is_even && visible_strokes(node).all(|stroke| stroke.dash_pattern.is_empty())
+    let has_var_width = node
+        .stroke_look
+        .as_deref()
+        .is_some_and(crate::ir::StrokeLook::has_variable_width);
+    is_even && !has_var_width && visible_strokes(node).all(|stroke| stroke.dash_pattern.is_empty())
 }
 
 /// What a node with strokes casts with a spread, which also narrows the hole of a ring; `None` if that is no outline.

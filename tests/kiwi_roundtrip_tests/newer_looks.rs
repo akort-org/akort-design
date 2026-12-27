@@ -379,9 +379,16 @@ fn strokes_have_a_changing_width_or_waver() {
     };
     assert_eq!(parts(points[0]), (0.0, 0.0, 0.0, Some(0)));
     assert_eq!(parts(points[1]), (1.0, 1.0, 1.0, Some(2)));
-    let message = "the changing width of this stroke is not drawn yet; it is an even line";
-    let expected = ("StrokeLookNotDrawn".to_owned(), message.to_owned());
-    assert_eq!(reported(&row, &[]), [expected]);
+    let diags = reported(&row, &[]);
+    assert!(
+        diags
+            .iter()
+            .all(|(code, _)| code == "VariableStrokeWidthApproximated"),
+        "expected narrowed VariableStrokeWidthApproximated diagnostics on closed rect with segment=2, got {diags:?}"
+    );
+    assert!(diags.iter().any(|(_, m)| m.contains("segment other than 0")));
+    assert!(diags.iter().any(|(_, m)| m.contains("closed")));
+    assert!(diags.iter().any(|(_, m)| m.contains("corners")));
 
     let row = format!("{stroke}\ndynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0.5");
     let wire = round_trip(&row, &none);

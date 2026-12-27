@@ -11,6 +11,7 @@ use super::display_list::record_strokes::{
 };
 use super::display_list::{PathData, StrokeAlignClip};
 use super::geometry::thin_shape_stroke;
+use super::paint::{VariableWidthResult, variable_width_stroke_outline};
 use super::vector_outline::path_text;
 use super::{
     build_node_local_transform, build_node_path, resolve_fill_rule, resolve_occurrence_box,
@@ -97,6 +98,36 @@ fn stroke_shape(
         return Ok(None);
     };
     let is_open = thin.is_some() || (node.kind == NodeKind::Vector && !all_subpaths_closed(&path));
+    if let Some(look) = node
+        .stroke_look
+        .as_deref()
+        .filter(|look| look.has_variable_width())
+    {
+        let mut eff_stroke = stroke.clone();
+        if let Some(thin) = &thin {
+            eff_stroke.weight = thin.weight;
+            eff_stroke.align = crate::ir::StrokeAlign::Center;
+        }
+        let outcome =
+            variable_width_stroke_outline(&path, &eff_stroke, is_open, &look.width_points, budget)?;
+        match outcome.outline {
+            VariableWidthResult::Drawn(Some(outline)) => {
+                let band = leaf(&outline, FillRule::Winding);
+                let op = match eff_stroke.align {
+                    crate::ir::StrokeAlign::Inside if !is_open => BooleanOp::Intersect,
+                    crate::ir::StrokeAlign::Outside if !is_open => BooleanOp::Subtract,
+                    _ => return Ok(Some(band)),
+                };
+                let inside = leaf(&path, resolve_fill_rule(node));
+                return Ok(Some(BooleanShape::Combine {
+                    op,
+                    parts: vec![band, inside],
+                }));
+            }
+            VariableWidthResult::Drawn(None) => return Ok(None),
+            VariableWidthResult::FallbackEven => {}
+        }
+    }
     let mut spec = stroke_spec(node, stroke, [w, h], is_open);
     if let Some(thin) = &thin {
         spec.weight = thin.weight;

@@ -5,7 +5,7 @@ use tiny_skia::{FillRule, Path};
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, CapabilityDiagnostic, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind,
-    Stroke, StrokeAlign, StrokeJoin,
+    Stroke, StrokeAlign, StrokeJoin, StrokeLook,
 };
 use crate::raster::display_list::PathFillRule;
 use crate::raster::display_list::record_strokes::{all_subpaths_closed, per_side_stroke};
@@ -13,7 +13,8 @@ use crate::raster::geometry::{
     is_thin_shape, path_to_svg_d, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
-    CapShape, build_arrow_caps_path_budgeted, dashes_of, line_between_heads,
+    CapShape, VariableWidthResult, build_arrow_caps_path_budgeted, dashes_of, line_between_heads,
+    variable_width_stroke_outline,
 };
 use crate::raster::vector_outline::{
     mixes_caps_or_joins, path_text, straddling, stroke_with_vertex_styles,
@@ -71,7 +72,13 @@ impl<'a> SvgExportContext<'a> {
                 max_y = max_y.max(b.bottom());
             }
         }
-        let pad = stroke_outer_pad(stroke).max(stroke.weight.ceil() + 2.0) + 2.0;
+        let width_scale = node
+            .stroke_look
+            .as_deref()
+            .map_or(1.0, StrokeLook::max_width_scale);
+        let pad = stroke_outer_pad(stroke, width_scale)
+            .max((stroke.weight * width_scale).ceil() + 2.0)
+            + 2.0;
         let mx = min_x - pad;
         let my = min_y - pad;
         let mw = (max_x - min_x + 2.0 * pad).max(1.0);
@@ -373,6 +380,18 @@ impl<'a> SvgExportContext<'a> {
             }
 
             if let Some(sides) = per_side_stroke(node, stroke, [w, h], self.budget)? {
+                if node
+                    .stroke_look
+                    .as_deref()
+                    .is_some_and(StrokeLook::has_variable_width)
+                {
+                    self.report(
+                        "StrokeLookNotDrawn",
+                        "the changing width of this stroke is ignored with per-side weights; it is an even line"
+                            .to_owned(),
+                        node,
+                    );
+                }
                 if let Some(sides) = sides {
                     if let Some(problem) = sides.problem {
                         let message =
@@ -434,6 +453,18 @@ impl<'a> SvgExportContext<'a> {
                 data.baked_stroke_paths.is_empty() && mixes_caps_or_joins(data, stroke)
             });
             if let Some(data) = mixed {
+                if node
+                    .stroke_look
+                    .as_deref()
+                    .is_some_and(StrokeLook::has_variable_width)
+                {
+                    self.report(
+                        "StrokeLookNotDrawn",
+                        "the changing width of this stroke is ignored with per-vertex caps or joins; it is an even line"
+                            .to_owned(),
+                        node,
+                    );
+                }
                 let is_closed = cached_path.as_ref().is_some_and(all_subpaths_closed);
                 let wide = straddling(stroke, is_closed);
                 let resize = vector_scale_transform(node, w, h);
@@ -469,6 +500,68 @@ impl<'a> SvgExportContext<'a> {
                 None => build_node_path(node, w, h)?,
             };
             let weight = thin.as_ref().map_or(stroke.weight, |thin| thin.weight);
+            if let Some(look) = node
+                .stroke_look
+                .as_deref()
+                .filter(|look| look.has_variable_width())
+                && let Some(path) = &whole
+            {
+                let open_shape = thin.is_some() || node.kind == NodeKind::Line || is_open_only;
+                let eff_stroke = Stroke {
+                    weight,
+                    align: if open_shape {
+                        StrokeAlign::Center
+                    } else {
+                        stroke.align
+                    },
+                    ..stroke.clone()
+                };
+                let outcome = variable_width_stroke_outline(
+                    path,
+                    &eff_stroke,
+                    open_shape,
+                    &look.width_points,
+                    self.budget,
+                )?;
+                for (code, msg) in outcome.diagnostics {
+                    self.report(code, msg, node);
+                }
+                match outcome.outline {
+                    VariableWidthResult::Drawn(area) => {
+                        if let Some(area) = area {
+                            attrs.remove("stroke");
+                            attrs.insert("fill", paint_val.clone());
+                            if let Some(opacity) = attrs.remove("stroke-opacity") {
+                                attrs.insert("fill-opacity", opacity);
+                            }
+                            let limit = match effective_align {
+                                StrokeAlign::Inside if !open_shape => self
+                                    .register_clip_path(node, w, h)?
+                                    .map(|id| ("clip-path", id)),
+                                StrokeAlign::Outside if !open_shape => self
+                                    .register_outside_stroke_mask(
+                                        node,
+                                        w,
+                                        h,
+                                        stroke,
+                                        cached_path.as_ref(),
+                                    )?
+                                    .map(|id| ("mask", id)),
+                                _ => None,
+                            };
+                            if let Some((kind, id)) = limit {
+                                attrs.insert(kind, format!("url(#{id})"));
+                            }
+                            attrs.insert("d", path_to_svg_d(&area));
+                            write_indent(out, depth)?;
+                            write_tag(out, "path", &attrs, true)?;
+                            out.push('\n')?;
+                        }
+                        continue;
+                    }
+                    VariableWidthResult::FallbackEven => {}
+                }
+            }
             let heads = Stroke {
                 weight,
                 ..stroke.clone()
@@ -699,10 +792,16 @@ impl<'a> SvgExportContext<'a> {
     }
 }
 
-pub(super) fn stroke_outer_pad(s: &Stroke) -> f32 {
+pub(super) fn stroke_outer_pad(s: &Stroke, width_scale: f32) -> f32 {
     if !s.weight.is_finite() || s.weight <= 0.0 {
         return 0.0;
     }
+    let scale = if width_scale.is_finite() {
+        width_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let weight = s.weight * scale;
     let align_mult = match s.align {
         StrokeAlign::Outside => 1.0,
         StrokeAlign::Center => 0.5,
@@ -714,12 +813,12 @@ pub(super) fn stroke_outer_pad(s: &Stroke) -> f32 {
         } else {
             4.0
         };
-        s.weight * align_mult * miter
+        weight * align_mult * miter
     } else {
-        s.weight * align_mult
+        weight * align_mult
     };
     let cap_pad = s.weight * CapShape::of(s.cap).reach;
-    let base = join_pad.max(s.weight * 0.5).max(cap_pad);
+    let base = join_pad.max(weight * 0.5).max(cap_pad);
     if base.is_finite() {
         base.ceil() + 2.0
     } else {

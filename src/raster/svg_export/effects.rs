@@ -35,11 +35,15 @@ impl<'a> SvgExportContext<'a> {
         let mut max_x = bx + bw;
         let mut max_y = by + bh;
 
+        let width_scale = node
+            .stroke_look
+            .as_deref()
+            .map_or(1.0, crate::ir::StrokeLook::max_width_scale);
         let max_stroke_pad = node
             .strokes
             .iter()
             .filter(|s| s.paint.visible && s.paint.opacity > 0.0 && s.weight > 0.0)
-            .map(stroke_outer_pad)
+            .map(|s| stroke_outer_pad(s, width_scale))
             .filter(|pad| pad.is_finite())
             .fold(0.0_f32, f32::max);
         if max_stroke_pad > 0.0 {

@@ -331,13 +331,21 @@ fn is_open_stroked_path(node: &NodeRecord, width: f32, height: f32) -> bool {
 }
 
 /// Ink of a `LINE` stroke outside its box as (top, right, bottom, left): the band lies on one side of the segment.
-fn line_stroke_expansion(stroke: &Stroke, w: f32, h: f32) -> (f32, f32, f32, f32) {
+fn line_stroke_expansion(stroke: &Stroke, width_scale: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
     let weight = sanitize_non_neg(stroke.weight);
     let len = w.hypot(h);
     if weight <= 0.0 || len <= 1e-6 {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    (weight * w / len, weight * h / len, 0.0, 0.0)
+    let scale = width_scale.max(1.0);
+    let upper = weight * (0.5 + 0.5 * scale);
+    let lower = weight * (0.5 * scale - 0.5).max(0.0);
+    (
+        upper * w / len,
+        upper * h / len,
+        lower * w / len,
+        lower * h / len,
+    )
 }
 
 fn may_have_acute_miter_joins(kind: NodeKind) -> bool {
@@ -441,6 +449,11 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
     let mut expand_bottom = 0.0_f32;
     let mut expand_left = 0.0_f32;
 
+    let width_scale = node
+        .stroke_look
+        .as_deref()
+        .map_or(1.0, crate::ir::StrokeLook::max_width_scale);
+
     for stroke in node.strokes.iter().filter(|s| s.paint.visible) {
         if let Some([head_left, head_top, head_right, head_bottom]) =
             heads_bounds(node, stroke, w, h)
@@ -451,7 +464,7 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
             expand_left = expand_left.max(left - head_left);
         }
         if node.kind == NodeKind::Line {
-            let (top, right, bottom, left) = line_stroke_expansion(stroke, w, h);
+            let (top, right, bottom, left) = line_stroke_expansion(stroke, width_scale, w, h);
             expand_top = expand_top.max(top);
             expand_right = expand_right.max(right);
             expand_bottom = expand_bottom.max(bottom);
@@ -476,7 +489,7 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
                 sanitize_non_neg(sw.left),
             )
         } else {
-            let sw = sanitize_non_neg(stroke.weight);
+            let sw = sanitize_non_neg(stroke.weight) * width_scale;
             (sw, sw, sw, sw)
         };
         let max_sw = wt.max(wr).max(wb).max(wl);

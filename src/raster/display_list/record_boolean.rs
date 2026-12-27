@@ -216,6 +216,18 @@ pub(crate) fn record_boolean_operation(
             continue;
         }
         if let Some(res) = ctx.resolve_paint(&stroke.paint, node.id.as_str())? {
+            if node
+                .stroke_look
+                .as_deref()
+                .is_some_and(crate::ir::StrokeLook::has_variable_width)
+            {
+                ctx.emit_diag(
+                    "StrokeLookNotDrawn",
+                    node.id.as_str(),
+                    "the changing width of this stroke is ignored on a Boolean without an outline; it is an even line"
+                        .to_owned(),
+                )?;
+            }
             ctx.builder.push_cmd(PaintCmd::StrokeBoolean {
                 bool_id,
                 transform: world_ts,

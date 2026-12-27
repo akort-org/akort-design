@@ -1,0 +1,318 @@
+use super::*;
+use crate::ir::{ColorRgba, Effect, EffectKind, StrokeLook, WidthPoint};
+use crate::layout::bounds::stroked_box;
+use crate::raster::display_list::PaintCmd;
+use crate::raster::svg_export::export_svg_with_budget;
+use crate::traits::AssetLookup;
+
+struct NoAssets;
+impl AssetLookup for NoAssets {
+    fn get_asset(&self, _: &str) -> Option<&[u8]> {
+        None
+    }
+}
+
+fn solid_black() -> Paint {
+    Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: crate::ir::BlendMode::Normal,
+        kind: PaintKind::Solid {
+            color: ColorRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            token_ref: None,
+        },
+    }
+}
+
+fn wp(position: f32, ascent: f32, descent: f32, segment: i32) -> WidthPoint {
+    WidthPoint {
+        position,
+        ascent,
+        descent,
+        segment,
+    }
+}
+
+fn wp_vector(path_cmd: &str, weight: f32, points: Vec<WidthPoint>) -> (AkDesignDocument, NodeRecord) {
+    let mut node = NodeRecord {
+        id: NodeId::new("wp-node"),
+        name: "wp-node".to_owned(),
+        kind: NodeKind::Vector,
+        width: 96.0,
+        height: 48.0,
+        strokes: vec![Stroke {
+            paint: solid_black(),
+            weight,
+            align: StrokeAlign::Center,
+            cap: StrokeCap::None,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            dash_pattern: Vec::new(),
+        }],
+        vector: Some(VectorData {
+            path_commands: vec![path_cmd.to_owned()],
+            ..VectorData::default()
+        }),
+        stroke_look: Some(Box::new(StrokeLook {
+            width_points: points,
+            dynamic: None,
+        })),
+        ..NodeRecord::default()
+    };
+    node.normalize();
+    let mut doc = AkDesignDocument::default();
+    doc.nodes.insert(node.id.clone(), node.clone());
+    (doc, node)
+}
+
+#[test]
+fn wp_base_records_tapered_outline_reaching_full_weight_without_diagnostics() {
+    let points = vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)];
+    let (doc, node) = wp_vector("M 0 24 L 96 24", 16.0, points);
+    let (dl, _) = record(&doc, &node);
+    assert!(
+        dl.diagnostics.is_empty(),
+        "straight variable-width stroke should emit no diagnostics, got {:?}",
+        dl.diagnostics
+    );
+    let outline = match dl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => dl.path(*path).expect("outline path"),
+        other => panic!("expected FillPath for variable-width stroke, got {other:?}"),
+    };
+    let [x0, y0, x1, y1] = outline.bounds;
+    assert!((x0 - 0.0).abs() < 1e-3, "x0={x0}");
+    assert!((x1 - 96.0).abs() < 1e-3, "x1={x1}");
+    assert!((y0 - 8.0).abs() < 1e-3, "y0={y0}");
+    assert!((y1 - 40.0).abs() < 1e-3, "y1={y1}");
+}
+
+#[test]
+fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
+    let points = vec![wp(0.0, 0.0, 0.0, 0), wp(0.5, 1.0, 1.0, 0), wp(1.0, 0.0, 0.0, 0)];
+    let (mut doc, node) = wp_vector("M 0 24 L 96 24", 16.0, points.clone());
+    // Vector bounds: ascent=1 expands by full weight (16) on each side, not half (8).
+    let box_bounds = stroked_box(&node, [0.0, 24.0, 96.0, 24.0], false);
+    assert!((box_bounds[1] - 8.0).abs() < 1e-3, "top={}", box_bounds[1]);
+    assert!((box_bounds[3] - 40.0).abs() < 1e-3, "bottom={}", box_bounds[3]);
+
+    // Line bounds: horizontal line at y=-8 with ascent=1 expands 24 above and 8 below.
+    let mut line = node.clone();
+    line.kind = NodeKind::Line;
+    line.height = 0.0;
+    let line_bounds = stroked_box(&line, [0.0, 0.0, 96.0, 0.0], false);
+    assert!(line_bounds[1] <= -24.0 + 1e-3, "line top={}", line_bounds[1]);
+    assert!(line_bounds[3] >= 8.0 - 1e-3, "line bottom={}", line_bounds[3]);
+
+    // SVG export writes the filled variable-width outline without stroke diagnostics.
+    let mut page = crate::ir::PageMeta {
+        id: NodeId::new("page"),
+        name: "page".to_owned(),
+        background: None,
+        root_children: vec![node.id.clone()],
+    };
+    page.root_children = vec![node.id.clone()];
+    doc.pages.push(page);
+    let noop = Noop;
+    let assets = NoAssets;
+    let budget = RequestMemoryBudget::new(4 * 1024 * 1024);
+    let page_id = NodeId::new("page");
+    let svg = export_svg_with_budget(
+        &doc,
+        &page_id,
+        &ResolvedView::default(),
+        &assets,
+        &noop,
+        &noop,
+        &budget,
+    )
+    .unwrap();
+    assert!(svg.diagnostics.is_empty(), "svg diags={:?}", svg.diagnostics);
+    assert!(svg.svg.contains("<path"), "svg missing path: {}", svg.svg);
+    assert!(svg.svg.contains("fill=\"#000000\""), "svg missing filled variable-width stroke: {}", svg.svg);
+    assert!(!svg.svg.contains("stroke-width="), "svg fell back to even stroke: {}", svg.svg);
+
+    // Curved variable-width stroke reports approximation in SVG too.
+    let (mut cdoc, mut cnode) = wp_vector(
+        "M 0 80 C 20 -20 50 -20 50 40 C 50 100 80 100 96 10",
+        12.0,
+        vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
+    cnode.height = 80.0;
+    cnode.effects.push(Effect {
+        visible: true,
+        blend_mode: crate::ir::BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
+            offset_x: 0.0,
+            offset_y: 4.0,
+            radius: 4.0,
+            spread: 0.0,
+            show_shadow_behind_node: false,
+        },
+    });
+    cdoc.nodes.insert(cnode.id.clone(), cnode.clone());
+    cdoc.pages.push(crate::ir::PageMeta {
+        id: page_id.clone(),
+        name: "page".to_owned(),
+        background: None,
+        root_children: vec![cnode.id.clone()],
+    });
+    let csvg = export_svg_with_budget(
+        &cdoc,
+        &page_id,
+        &ResolvedView::default(),
+        &assets,
+        &noop,
+        &noop,
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        csvg.diagnostics
+            .iter()
+            .any(|d| d.code == "VariableStrokeWidthApproximated"
+                && d.message.contains("up to about a third of a pixel beside Figma's edge on curves")),
+        "expected curve diagnostic in SVG export, got {:?}",
+        csvg.diagnostics
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
+    use crate::ir::{BlurLook, FigmaRounding};
+    use crate::raster::display_list::record_node_display_list;
+    use crate::raster::gpu::ForcedSlices;
+    use crate::raster::gpu::device::GpuContext;
+    use crate::raster::gpu::images::GpuImageCache;
+    use crate::raster::gpu::pipelines::GpuPipelines;
+    use crate::raster::gpu::readback::readback_texture_rgba_blocking;
+    use crate::raster::gpu::replay::{
+        GpuReplayResources, GpuReplayTarget, render_display_list_to_texture,
+    };
+    use crate::raster::gpu::device::TexturePool;
+    use crate::raster::transforms::resolve_standalone_target;
+
+    let Ok(mut ctx) = GpuContext::new_headless_blocking() else {
+        return;
+    };
+    if ctx.is_software_adapter() {
+        return;
+    }
+    let mut peak = wp_vector(
+        "M 0 24 L 220 24",
+        24.0,
+        vec![wp(0.0, 0.0, 0.0, 0), wp(0.5, 1.0, 1.0, 0), wp(1.0, 0.0, 0.0, 0)],
+    )
+    .1;
+    peak.id = NodeId::new("peak");
+    peak.width = 220.0;
+    (peak.transform.m02, peak.transform.m12) = (20.0, 96.0);
+    peak.effects.push(Effect {
+        visible: true,
+        blend_mode: crate::ir::BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.45),
+            offset_x: 3.0,
+            offset_y: 5.0,
+            radius: 6.0,
+            spread: 0.0,
+            show_shadow_behind_node: false,
+        },
+    });
+    let mut curve = wp_vector(
+        "M 0 80 C 20 -20 50 -20 50 40 C 50 100 80 100 96 10",
+        12.0,
+        vec![wp(0.0, 0.0, 0.0, 0), wp(1.0, 1.0, 1.0, 0)],
+    )
+    .1;
+    curve.id = NodeId::new("curve");
+    curve.height = 80.0;
+    (curve.transform.m02, curve.transform.m12) = (180.0, 60.0);
+
+    let board = NodeRecord {
+        id: NodeId::new("board"),
+        name: "board".to_owned(),
+        kind: NodeKind::Frame,
+        is_artboard: true,
+        width: 320.0,
+        height: 220.0,
+        children: vec![peak.id.clone(), curve.id.clone()],
+        ..NodeRecord::default()
+    };
+    let mut doc = AkDesignDocument::default();
+    doc.nodes.insert(board.id.clone(), board.clone());
+    doc.nodes.insert(peak.id.clone(), peak);
+    doc.nodes.insert(curve.id.clone(), curve);
+
+    let resolved = ResolvedView::default();
+    let noop = Noop;
+    let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
+    let target_spec = resolve_standalone_target(&doc, &resolved, &board.id).unwrap();
+    let inputs = RecordInputs {
+        doc: &doc,
+        resolved: &resolved,
+        shaper: &noop,
+        icons: &noop,
+        prepared: None,
+        cosmic_shaper: None,
+        limits: DesignLimits::default(),
+        budget: budget.clone(),
+    };
+    let (dl, _) =
+        record_node_display_list(inputs, &target_spec, Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)))
+            .unwrap();
+
+    let pipes = GpuPipelines::new(&ctx.device);
+    let mut pool = TexturePool::new(&ctx);
+    let mut images = GpuImageCache::new(&ctx);
+    let assets = NoAssets;
+    let size = [320_u32, 220];
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: size,
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
+    };
+
+    let render = |ctx: &mut GpuContext,
+                  pool: &mut _,
+                  images: &mut GpuImageCache,
+                  forced: Option<ForcedSlices>| {
+        ctx.forced_slices = forced;
+        let mut diags = Vec::new();
+        let res = GpuReplayResources {
+            ctx,
+            pipes: &pipes,
+            pool,
+            images,
+            assets: &assets,
+            budget: &budget,
+        };
+        let out = render_display_list_to_texture(res, &dl, target, &mut diags).unwrap();
+        let (bytes, _guard) = readback_texture_rgba_blocking(
+            ctx,
+            ctx.vram_budget(),
+            &budget,
+            out.texture(),
+            size[0],
+            size[1],
+            None,
+        )
+        .unwrap();
+        bytes
+    };
+
+    let whole = render(&mut ctx, &mut pool, &mut images, None);
+    for grid in [[2, 2], [3, 2]] {
+        let sliced = render(&mut ctx, &mut pool, &mut images, Some(ForcedSlices::Grid(grid)));
+        assert_eq!(whole, sliced, "slice grid {grid:?} differed from whole frame");
+    }
+}

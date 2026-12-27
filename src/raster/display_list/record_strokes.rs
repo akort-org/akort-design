@@ -3,8 +3,8 @@ use tiny_skia::{FillRule, Path, PathSegment};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, UnpaintedStrokeStyle,
-    VectorData, WireGuid,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeLook, StrokeWeights, Transform2D,
+    UnpaintedStrokeStyle, VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
@@ -20,8 +20,8 @@ use crate::raster::geometry::{
     scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
-    build_arrow_caps_path_budgeted, dash_and_stroke_budgeted, fit_and_stroke_budgeted,
-    line_between_heads,
+    VariableWidthResult, build_arrow_caps_path_budgeted, dash_and_stroke_budgeted,
+    fit_and_stroke_budgeted, line_between_heads, variable_width_stroke_outline,
 };
 use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
@@ -303,6 +303,18 @@ fn prepare_stored_strokes(
         && let Some(stroke) = node.strokes.iter().find(|s| s.weight > 0.0)
         && mixes_caps_or_joins(vd, stroke)
     {
+        if node
+            .stroke_look
+            .as_deref()
+            .is_some_and(StrokeLook::has_variable_width)
+        {
+            ctx.emit_diag(
+                "StrokeLookNotDrawn",
+                node.id.as_str(),
+                "the changing width of this stroke is ignored with per-vertex caps or joins; it is an even line"
+                    .to_owned(),
+            )?;
+        }
         let centre = ctx.build_vector_path_for_node(&vd.path_commands, node.id.as_str())?;
         let closed = centre.is_some_and(|path| all_subpaths_closed(&path));
         let stroke = straddling(stroke, closed);
@@ -459,6 +471,18 @@ pub(crate) fn emit_single_stroke(
     };
     let budget = ctx.budget.clone();
     if let Some(sides) = per_side_stroke(node, stroke, [w, h], &budget)? {
+        if node
+            .stroke_look
+            .as_deref()
+            .is_some_and(StrokeLook::has_variable_width)
+        {
+            ctx.emit_diag(
+                "StrokeLookNotDrawn",
+                node.id.as_str(),
+                "the changing width of this stroke is ignored with per-side weights; it is an even line"
+                    .to_owned(),
+            )?;
+        }
         if let Some(sides) = sides {
             if let Some(problem) = sides.problem {
                 report_approximate_stroke(ctx, node, problem)?;
@@ -475,6 +499,59 @@ pub(crate) fn emit_single_stroke(
             })?;
         }
         return Ok(());
+    }
+
+    let open_shape = force_open_shape || node.kind == NodeKind::Line;
+    if let Some(look) = node
+        .stroke_look
+        .as_deref()
+        .filter(|look| look.has_variable_width())
+        && let Some(skia_path) = ctx.builder.path(path).and_then(PathData::to_tiny_skia_path)
+    {
+        let outcome = variable_width_stroke_outline(
+            &skia_path,
+            stroke,
+            open_shape,
+            &look.width_points,
+            &budget,
+        )?;
+        for (code, msg) in outcome.diagnostics {
+            ctx.emit_diag(code, node.id.as_str(), msg)?;
+        }
+        match outcome.outline {
+            VariableWidthResult::Drawn(Some(outline)) => {
+                let outline_id = ctx.push_skia_path(&outline)?;
+                let inverted = match stroke.align {
+                    StrokeAlign::Inside if !open_shape => Some(false),
+                    StrokeAlign::Outside if !open_shape => Some(true),
+                    _ => None,
+                };
+                if let Some(inverted) = inverted {
+                    let clip_path = ctx.builder.cubic_path(path)?;
+                    ctx.builder.push_cmd(PaintCmd::PushClip {
+                        path: clip_path,
+                        fill_rule,
+                        transform: world_ts,
+                        inverted,
+                    })?;
+                }
+                ctx.builder.push_cmd(PaintCmd::FillPath {
+                    path: outline_id,
+                    fill_rule: PathFillRule::NonZero,
+                    transform: world_ts,
+                    node_size: [w, h],
+                    paint: res.paint,
+                    blend_mode: res.blend_mode,
+                    opacity: res.opacity,
+                })?;
+                if inverted.is_some() {
+                    ctx.builder.push_cmd(PaintCmd::PopClip)?;
+                }
+                return Ok(());
+            }
+            VariableWidthResult::Drawn(None) => return Ok(()),
+            VariableWidthResult::FallbackEven => {}
+        }
     }
 
     let spec = stroke_spec(node, stroke, [w, h], force_open_shape);
@@ -760,6 +837,7 @@ fn stored_outline_is_current(node: &NodeRecord, stored: &NodeRecord) -> bool {
             &radii_arr(stored.corner_radii),
         )
         && all_near(&arc(node), &arc(stored))
+        && node.stroke_look == stored.stroke_look
         && blobs_match
 }
 

@@ -15,16 +15,16 @@ use crate::raster::{MemoryReservation, RequestMemoryBudget};
 /// Figma keeps a part with 0.000971 (dashstack 0:20111) and halves one with 0.000979 (the oracle's cell cap-triangle-arrow).
 const TOLERANCE: f64 = 1.0 / 1024.0;
 /// Parts are halved this often at most; none in the real files is shorter than a 128th.
-const MAX_HALVINGS: u32 = 10;
+pub(super) const MAX_HALVINGS: u32 = 10;
 /// Directions that differ less count as parallel.
 const PARALLEL: f64 = 1e-9;
 /// A corner that turns less than this needs no join.
-const SMOOTH: f64 = 1e-6;
+pub(super) const SMOOTH: f64 = 1e-6;
 /// Most bytes that a ring of one part adds to a path.
-const PART_BYTES: usize = 128;
+pub(super) const PART_BYTES: usize = 128;
 
 /// A quarter turn from the direction of a line to its side.
-fn side_of(direction: Vec2) -> Vec2 {
+pub(super) fn side_of(direction: Vec2) -> Vec2 {
     Vec2::new(-direction.y, direction.x)
 }
 
@@ -41,7 +41,7 @@ pub(super) fn ends_of(c: &CubicBez) -> Option<[Vec2; 2]> {
 }
 
 /// Whether the curve runs straight from its start to its end.
-fn is_line(c: &CubicBez) -> bool {
+pub(super) fn is_line(c: &CubicBez) -> bool {
     let chord = c.p3 - c.p0;
     let length = chord.hypot();
     let beside = |p: Point| (chord.cross(p - c.p0) / length).abs() <= length * PARALLEL;
@@ -179,41 +179,12 @@ impl Outline<'_> {
         Ok(())
     }
 
-    /// Goes on along a circle around `centre` from the point at `from`, by `angle`; one cubic for each quarter begun.
-    fn arc(&mut self, centre: Point, from: Vec2, angle: f64) {
-        let count = (angle.abs() / FRAC_PI_2 - SMOOTH).ceil().max(1.0);
-        let step = angle / count;
-        let handle = 4.0 / 3.0 * (step / 4.0).tan();
-        let mut at = from;
-        for _ in 0..count as u32 {
-            let next = kurbo::Affine::rotate(step) * at.to_point();
-            let next = next.to_vec2();
-            self.cubic_to([
-                centre + at + side_of(at) * handle,
-                centre + next - side_of(next) * handle,
-                centre + next,
-            ]);
-            at = next;
-        }
-    }
-
     fn cap(&mut self, tip: Point, outward: Vec2, cap: LineCap) -> DesignResult<()> {
         if cap == LineCap::Butt {
             return Ok(());
         }
         self.charge()?;
-        let side = side_of(outward) * self.half;
-        self.move_to(tip - side);
-        if cap == LineCap::Round {
-            self.arc(tip, -side, PI);
-        } else {
-            let ahead = outward * self.half;
-            self.line_to(tip - side + ahead);
-            self.line_to(tip + side + ahead);
-            self.line_to(tip + side);
-        }
-        self.line_to(tip);
-        self.pb.close();
+        push_cap_with_half(&mut self.pb, tip, outward, self.half, cap);
         Ok(())
     }
 
@@ -221,36 +192,101 @@ impl Outline<'_> {
     fn join(
         &mut self,
         at: Point,
-        [before, after]: [Vec2; 2],
-        (join, miter_limit): (LineJoin, f32),
+        directions: [Vec2; 2],
+        look: (LineJoin, f32),
     ) -> DesignResult<()> {
+        let [before, after] = directions;
         let (turn, cos) = (before.cross(after), before.dot(after));
         if turn.abs() < SMOOTH && cos > 0.0 {
             return Ok(());
         }
         self.charge()?;
-        // The outer side lies away from the turn; both kinds of corner end up wound alike.
-        let sides = [before, after].map(|direction| side_of(direction) * self.half);
-        let [from, to] = if turn >= 0.0 {
-            sides.map(|side| -side)
-        } else {
-            [sides[1], sides[0]]
-        };
-        self.move_to(at);
-        self.line_to(at + from);
-        // The length of a miter in widths is 1 / cos of half the turn.
-        let has_miter = 2.0 <= f64::from(miter_limit).powi(2) * (1.0 + cos);
-        match join {
-            LineJoin::Round => self.arc(at, from, turn.abs().atan2(cos)),
-            LineJoin::Miter | LineJoin::MiterClip if has_miter && cos > -1.0 + SMOOTH => {
-                self.line_to(at + (from + to) / (1.0 + cos));
-                self.line_to(at + to);
-            }
-            _ => self.line_to(at + to),
-        }
-        self.pb.close();
+        push_join_with_half(&mut self.pb, at, directions, self.half, look);
         Ok(())
     }
+}
+
+fn push_arc(pb: &mut PathBuilder, centre: Point, from: Vec2, angle: f64) {
+    let count = (angle.abs() / FRAC_PI_2 - SMOOTH).ceil().max(1.0);
+    let step = angle / count;
+    let handle = 4.0 / 3.0 * (step / 4.0).tan();
+    let mut at = from;
+    for _ in 0..count as u32 {
+        let next = kurbo::Affine::rotate(step) * at.to_point();
+        let next = next.to_vec2();
+        let [a, b, p] = [
+            centre + at + side_of(at) * handle,
+            centre + next - side_of(next) * handle,
+            centre + next,
+        ]
+        .map(|pt| [pt.x as f32, pt.y as f32]);
+        pb.cubic_to(a[0], a[1], b[0], b[1], p[0], p[1]);
+        at = next;
+    }
+}
+
+pub(super) fn push_cap_with_half(
+    pb: &mut PathBuilder,
+    tip: Point,
+    outward: Vec2,
+    half: f64,
+    cap: LineCap,
+) {
+    if cap == LineCap::Butt || half <= 0.0 {
+        return;
+    }
+    let side = side_of(outward) * half;
+    let start = tip - side;
+    pb.move_to(start.x as f32, start.y as f32);
+    if cap == LineCap::Round {
+        push_arc(pb, tip, -side, PI);
+    } else {
+        let ahead = outward * half;
+        for pt in [tip - side + ahead, tip + side + ahead, tip + side] {
+            pb.line_to(pt.x as f32, pt.y as f32);
+        }
+    }
+    pb.line_to(tip.x as f32, tip.y as f32);
+    pb.close();
+}
+
+pub(super) fn push_join_with_half(
+    pb: &mut PathBuilder,
+    at: Point,
+    [before, after]: [Vec2; 2],
+    half: f64,
+    (join, miter_limit): (LineJoin, f32),
+) {
+    let (turn, cos) = (before.cross(after), before.dot(after));
+    if half <= 0.0 || (turn.abs() < SMOOTH && cos > 0.0) {
+        return;
+    }
+    // The outer side lies away from the turn; both kinds of corner end up wound alike.
+    let sides = [before, after].map(|direction| side_of(direction) * half);
+    let [from, to] = if turn >= 0.0 {
+        sides.map(|side| -side)
+    } else {
+        [sides[1], sides[0]]
+    };
+    pb.move_to(at.x as f32, at.y as f32);
+    let first = at + from;
+    pb.line_to(first.x as f32, first.y as f32);
+    // The length of a miter in widths is 1 / cos of half the turn.
+    let has_miter = 2.0 <= f64::from(miter_limit).powi(2) * (1.0 + cos);
+    match join {
+        LineJoin::Round => push_arc(pb, at, from, turn.abs().atan2(cos)),
+        LineJoin::Miter | LineJoin::MiterClip if has_miter && cos > -1.0 + SMOOTH => {
+            let tip = at + (from + to) / (1.0 + cos);
+            let last = at + to;
+            pb.line_to(tip.x as f32, tip.y as f32);
+            pb.line_to(last.x as f32, last.y as f32);
+        }
+        _ => {
+            let last = at + to;
+            pb.line_to(last.x as f32, last.y as f32);
+        }
+    }
+    pb.close();
 }
 
 /// Where each subpath starts that has more than its first point.

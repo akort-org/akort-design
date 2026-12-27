@@ -202,43 +202,63 @@ pub(super) fn blur_progressive_cells(
 
     let flags = u32::from(session.rounding == FigmaRounding::Export)
         | (u32::from(axis.kernel == BlurKernel::Gaussian) << 1);
-    let loads = table.avg_loads(axis);
     let sharp_pad = i32::from(axis.inside < TILE_TEXELS);
-    let part_range = |part: &PicturePart| {
+    let dir1 = axis.pass_direction(1);
+    let pad1 = [
+        if dir1[0] == 0.0 {
+            0
+        } else {
+            (axis.max_taps as f32 * dir1[0].abs()).ceil() as i32 + 1
+        },
+        if dir1[1] == 0.0 {
+            0
+        } else {
+            (axis.max_taps as f32 * dir1[1].abs()).ceil() as i32 + 1
+        },
+    ];
+    let part_range = |part: &PicturePart, extra: i32| {
         let shown = part.shown();
         let bounds = part.table();
-        let lo = (shown.start - sharp_pad).max(bounds.start) as u32;
-        let hi = (shown.end + 1 + sharp_pad).min(bounds.end) as u32;
+        let lo = (shown.start - sharp_pad - extra).max(bounds.start) as u32;
+        let hi = (shown.end + 1 + sharp_pad + extra).min(bounds.end) as u32;
         lo..hi.max(lo)
     };
-    let mut pass2_rects = Vec::with_capacity(axes[0].parts.len() * axes[1].parts.len());
-    let mut pass2_texels = 0_u64;
-    for py in &axes[1].parts {
-        let ry = part_range(py);
-        if ry.is_empty() {
-            continue;
-        }
-        for px in &axes[0].parts {
-            let rx = part_range(px);
-            if rx.is_empty() {
+    let build_rects = |pad: [i32; 2]| {
+        let mut rects = Vec::with_capacity(axes[0].parts.len() * axes[1].parts.len());
+        let mut texels = 0_u64;
+        for py in &axes[1].parts {
+            let ry = part_range(py, pad[1]);
+            if ry.is_empty() {
                 continue;
             }
-            let (w, h) = (rx.end - rx.start, ry.end - ry.start);
-            pass2_texels = pass2_texels.saturating_add(u64::from(w) * u64::from(h));
-            pass2_rects.push([rx.start, ry.start, w, h]);
+            for px in &axes[0].parts {
+                let rx = part_range(px, pad[0]);
+                if rx.is_empty() {
+                    continue;
+                }
+                let (w, h) = (rx.end - rx.start, ry.end - ry.start);
+                texels = texels.saturating_add(u64::from(w) * u64::from(h));
+                rects.push([rx.start, ry.start, w, h]);
+            }
         }
-    }
+        (rects, texels)
+    };
+    let (pass1_rects, pass1_texels) = build_rects(pad1);
+    let (pass2_rects, pass2_texels) = build_rects([0, 0]);
+    let loads1 = table.avg_loads_in(axis, &pass1_rects);
+    let loads2 = table.avg_loads_in(axis, &pass2_rects);
 
     for stage in 0..2 {
-        if stage == 0 {
-            session.charge(covers_cost(1, loads, size))?;
+        let (rects, texels, loads) = if stage == 0 {
+            (&pass1_rects, pass1_texels, loads1)
         } else {
-            let samples = pass2_texels.saturating_mul(u64::from(MSAA_SAMPLES));
-            session.charge(GpuCost::new(
-                pass2_rects.len().max(1) as u64,
-                samples.saturating_mul(loads),
-            ))?;
-        }
+            (&pass2_rects, pass2_texels, loads2)
+        };
+        let samples = texels.saturating_mul(u64::from(MSAA_SAMPLES));
+        session.charge(GpuCost::new(
+            rects.len().max(1) as u64,
+            samples.saturating_mul(loads),
+        ))?;
         let dir = axis.pass_direction(stage);
         let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
             out.write_vec4_u32([size[0], size[1], axis.max_taps, flags])?;
@@ -274,13 +294,9 @@ pub(super) fn blur_progressive_cells(
         );
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &inputs, &[]);
-        if stage == 0 {
+        for &[x, y, w, h] in rects {
+            pass.set_scissor_rect(x, y, w, h);
             pass.draw(0..3, 0..1);
-        } else {
-            for &[x, y, w, h] in &pass2_rects {
-                pass.set_scissor_rect(x, y, w, h);
-                pass.draw(0..3, 0..1);
-            }
         }
         drop(pass);
         source = target;
@@ -647,7 +663,7 @@ pub(super) fn apply_progressive_bg(
                             session,
                             &axes,
                             Held::Needed(&redrawn.backdrop.beyond),
-                            Wanted::All,
+                            Wanted::Border(redrawn.edges),
                             None,
                             |session, window| {
                                 replay_core(

@@ -159,9 +159,17 @@ impl<'d> SlicePlanner<'d> {
             return Ok(None);
         }
         let (wanted, limits) = (wanted as u32, self.limits());
+        let [cw, ch] = self.canvas.size;
         let slicer = self.slicer()?;
-        // Slices are cut between tiles, of which a flat canvas has too few rows.
-        for halvings in 0..=wanted.ilog2() {
+        // Try the most balanced 2D grid first so dense rows of effects are split along both axes.
+        let mut order: Vec<u32> = (0..=wanted.ilog2()).collect();
+        order.sort_by_key(|&h| {
+            let (cols, rows) = (1_u64 << h, u64::from(wanted >> h));
+            u64::from(cw)
+                .div_ceil(cols)
+                .max(u64::from(ch).div_ceil(rows))
+        });
+        for halvings in order {
             let plan = slicer.forced([1 << halvings, wanted >> halvings], limits)?;
             let fits = |plan: &SlicePlan| plan.bytes.is_some_and(|bytes| bytes <= limits.bytes);
             if let Some(plan) = plan.filter(|plan| fits(plan) && plan.slices.len() > count) {

@@ -18,6 +18,8 @@ pub enum Wanted {
     Within([[f64; 2]; 2]),
     /// The first ones beside the box that the canvas shows.
     Beside([[f64; 2]; 2]),
+    /// The 1-cell ring immediately outside the box within the table (used when `h <= 1` and `shown` starts at `inside.start`).
+    Border([[f64; 2]; 2]),
 }
 
 /// Columns and rows of the table.
@@ -193,13 +195,14 @@ impl PictureAxis {
         let within = |edges: [[f64; 2]; 2]| {
             [0, 1].map(|axis: usize| axes[axis].cells_between(part[axis], pass, edges[axis]))
         };
-        let edges = match wanted {
+        let (edges, any_table) = match wanted {
             Wanted::All => return Some(drawn).filter(is_full).into_iter().collect(),
             Wanted::Within(edges) => {
                 let area = common(&within(edges), &drawn);
                 return Some(area).filter(is_full).into_iter().collect();
             }
-            Wanted::Beside(edges) => edges,
+            Wanted::Beside(edges) => (edges, false),
+            Wanted::Border(edges) => (edges, true),
         };
         let inside = within(edges);
         if !is_full(&inside) {
@@ -209,7 +212,12 @@ impl PictureAxis {
         let around = common(&around, &drawn);
         let strips = [0, 1].into_iter().flat_map(|axis: usize| {
             let beside = [inside[axis].start - 1, inside[axis].end];
-            let shown = beside.map(|cell| part[axis].shown.contains(&cell).then_some(cell));
+            let range = if any_table {
+                &part[axis].table
+            } else {
+                &part[axis].shown
+            };
+            let shown = beside.map(|cell| range.contains(&cell).then_some(cell));
             let around = &around;
             shown.into_iter().flatten().map(move |cell| {
                 let mut strip = around.clone();

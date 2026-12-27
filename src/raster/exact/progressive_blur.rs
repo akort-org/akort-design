@@ -474,30 +474,33 @@ impl ProgressiveTable {
         r.min(MAX_CELL_RADIUS)
     }
 
-    /// Estimated average texel loads per shaded cell-sample for one directional blur pass.
-    pub fn avg_loads(&self, axis: &ProgressiveAxis) -> u64 {
-        let [w, h] = self.size;
-        if w == 0 || h == 0 {
-            return 1;
-        }
-        let step_x = (w / 32).max(1);
-        let step_y = (h / 32).max(1);
+    /// Estimated average texel loads per shaded cell-sample across `rects` (`[x, y, w, h]`).
+    pub fn avg_loads_in(&self, axis: &ProgressiveAxis, rects: &[[u32; 4]]) -> u64 {
         let mut total = 0_u64;
         let mut count = 0_u64;
-        for cy in (0..h).step_by(step_y) {
-            for cx in (0..w).step_by(step_x) {
-                let r = self.radius_at_cell(axis, cx, cy, 0);
-                let loads = if r <= 1.0 {
-                    1
-                } else {
-                    let taps = ((r.ceil() as u32).saturating_sub(1)).min(axis.max_taps);
-                    1 + 2 * u64::from(taps)
-                };
-                total += loads;
-                count += 1;
+        for &[rx, ry, rw, rh] in rects {
+            let (x0, y0) = (rx as usize, ry as usize);
+            let (x1, y1) = ((rx + rw) as usize, (ry + rh) as usize);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let step_x = ((x1 - x0) / 16).max(1);
+            let step_y = ((y1 - y0) / 16).max(1);
+            for cy in (y0..y1).step_by(step_y) {
+                for cx in (x0..x1).step_by(step_x) {
+                    let r = self.radius_at_cell(axis, cx, cy, 0);
+                    let loads = if r <= 1.0 {
+                        1
+                    } else {
+                        let taps = ((r.ceil() as u32).saturating_sub(1)).min(axis.max_taps);
+                        1 + 2 * u64::from(taps)
+                    };
+                    total += loads;
+                    count += 1;
+                }
             }
         }
-        total.div_ceil(count).max(1)
+        total.div_ceil(count.max(1)).max(1)
     }
 
     /// Nearest canvas texel coordinate for every cell column/row in `axes` (or `i32::MIN` outside `held`), and the bounding read range inside `held`.

@@ -169,8 +169,8 @@ fn slices_that_share_the_work_double_up_to_sixteen_whatever_the_shape_of_the_can
         ([2048, 2048], vec![1, 2, 4, 8, 16]),
         ([256, 4096], vec![1, 2, 4, 8, 16]),
         ([4096, 256], vec![1, 2, 4, 8, 16]),
-        // Five tiles down and three across.
-        ([700, 1200], vec![1, 2, 4, 5, 10, 12]),
+        // Five tiles down and three across (balanced 2D grids double cleanly up to 3x4 = 12).
+        ([700, 1200], vec![1, 2, 4, 8, 12]),
     ] {
         let target = target([1.0, 0.0, 0.0], 1.0, size);
         let mut planner = SlicePlanner::new(&dl, &target, &budget, 8192, u64::MAX);

@@ -310,7 +310,7 @@ impl CpuTinySkiaBackend<'_> {
             let mut cells = PictureCells::empty(axes);
             if redrawn.shows_beyond && !redrawn.backdrop.beyond.commands.is_empty() {
                 let kept = Kept {
-                    wanted: Wanted::All,
+                    wanted: Wanted::Border(edges),
                     below: None,
                 };
                 self.backdrop_cells_into(

@@ -125,8 +125,8 @@ fn saturated(light: vec3<f32>, amount: f32) -> vec3<f32> {
         let most = max(max(light.x, light.y), light.z);
         let to_black = div_exact(own, unfused1(own - least) + 1e-6);
         let to_white = div_exact(max(1.0 - own, 0.0), unfused1(most - own) + 1e-6);
-        let room = unfused1(min(min(to_black, to_white), 3.0) - 1.0);
-        factor = unfused1(1.0 + unfused1(amount * room));
+        let room = unfused1(min(to_black, to_white) - 1.0);
+        factor = min(1.0 + unfused1(amount * room), 2.0);
     }
     return vec3<f32>(own) + unfused3(factor * unfused3(light - vec3<f32>(own)));
 }
@@ -160,26 +160,18 @@ fn shifted(light: vec3<f32>, contrast: f32, tint: f32, temperature: f32) -> vec3
 
 // `Adjustments::color`: the straight colour from 0 to 1 for another one.
 fn adjusted(color: vec3<f32>, by: Adjustments) -> vec3<f32> {
-    var light = vec3<f32>(linear_light(color.x), linear_light(color.y), linear_light(color.z));
-    if (by.exposure != 0.0) {
-        light = unit_light(exposed(light, dot_exact(LUMINANCE_PARTS, light), by.exposure));
+    let photo = vec3<f32>(linear_light(color.x), linear_light(color.y), linear_light(color.z));
+    var light = photo;
+    if (by.contrast != 0.0 || by.temperature != 0.0 || by.tint != 0.0) {
+        light = unit_light(shifted(light, by.contrast, by.tint, by.temperature));
     }
-    if (by.contrast != 0.0) {
-        light = unit_light(shifted(light, by.contrast, 0.0, 0.0));
+    if (by.exposure != 0.0 || by.highlights != 0.0 || by.shadows != 0.0) {
+        let from_middle = unfused1(dot_exact(LUMINANCE_PARTS, photo) - MIDDLE_LIGHT);
+        let lights = unfused1(light_share(from_middle, by.highlights) + light_share(-from_middle, by.shadows));
+        light = unit_light(exposed(light, dot_exact(LUMINANCE_PARTS, light), unfused1(by.exposure + lights)));
     }
     if (by.saturation != 0.0) {
         light = unit_light(saturated(light, by.saturation));
-    }
-    if (by.temperature != 0.0 || by.tint != 0.0) {
-        light = unit_light(shifted(light, 0.0, by.tint, by.temperature));
-    }
-    if (by.highlights != 0.0) {
-        let own = dot_exact(LUMINANCE_PARTS, light);
-        light = unit_light(exposed(light, own, light_share(own - MIDDLE_LIGHT, by.highlights)));
-    }
-    if (by.shadows != 0.0) {
-        let own = dot_exact(LUMINANCE_PARTS, light);
-        light = unit_light(exposed(light, own, light_share(MIDDLE_LIGHT - own, by.shadows)));
     }
     return vec3<f32>(encoded_light(light.x), encoded_light(light.y), encoded_light(light.z));
 }

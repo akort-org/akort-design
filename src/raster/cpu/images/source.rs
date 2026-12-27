@@ -117,7 +117,7 @@ fn unmeasured_adjustments(node_id: &str) -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: "PaintApproximated".to_owned(),
         node_id: Some(node_id.to_owned()),
-        message: "the strength or the order of the adjustments of an image is assumed; Figma's exports show them alone, at half of their range and on filtered images".to_owned(),
+        message: "an image that is not filtered is adjusted texel by texel, which no export of Figma shows yet".to_owned(),
     }
 }
 
@@ -251,9 +251,7 @@ impl CpuTinySkiaBackend<'_> {
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
         let adjustments = paint.filters.and_then(Adjustments::new);
-        if let Some(own) = &adjustments
-            && !(own.is_measured() && space.cubic.is_some())
-        {
+        if adjustments.is_some() && space.cubic.is_none() {
             let diagnostic = unmeasured_adjustments(paint.node_id);
             push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }

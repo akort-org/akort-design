@@ -1,9 +1,9 @@
 //! The adjustments of an image fill, such as its exposure, on the colour that a pass reads.
 //!
-//! They work on linear light, a plain power of 2.2. Each was measured alone at half of its range to either
-//! side, on an image that the Export button filters: every pixel is within one level. In the exports the
-//! shadows seem a thousandth weaker, for no known reason. Assumed are other strengths, the order of several,
-//! and images that are read texel by texel.
+//! They work on linear light, a plain power of 2.2, in three steps: contrast, temperature and tint move the
+//! colour in Lab, then exposure, highlights and shadows add up to one exposure, and the saturation comes last.
+//! Measured on 90 flat colours with six strengths of each and six combinations, on an image that the Export
+//! button filters: every colour is within one level. Assumed for images that are read texel by texel.
 //!
 //! Powers and roots are made of sums and products only, so that the shader (`adjusted` in adjust.wgsl) gives
 //! the same bits.
@@ -69,7 +69,7 @@ impl Adjustments {
             .then_some(new)
     }
 
-    /// In the order in which they are applied; as the shader gets them.
+    /// As the shader gets them.
     pub fn values(&self) -> [f32; 7] {
         [
             self.exposure,
@@ -104,48 +104,21 @@ impl Adjustments {
         }
     }
 
-    /// Whether exports of Figma show them: one alone, at half of its range.
-    pub fn is_measured(&self) -> bool {
-        let used = self
-            .values()
-            .into_iter()
-            .enumerate()
-            .filter(|(_, value)| *value != 0.0);
-        let half = |index| {
-            if index == 1 {
-                CONTRAST_PER_UNIT / 2.0
-            } else {
-                0.5
-            }
-        };
-        let used: Vec<_> = used
-            .map(|(index, value)| value.abs() == half(index))
-            .collect();
-        used == [true]
-    }
-
     /// The straight colour from 0 to 1 that Figma draws for another one.
     pub fn color(&self, color: [f32; 3]) -> [f32; 3] {
-        let mut light = linear(color);
-        if self.exposure != 0.0 {
-            light = within(exposed(light, luminance(light), self.exposure));
+        let photo = linear(color);
+        let mut light = photo;
+        if [self.contrast, self.temperature, self.tint] != [0.0; 3] {
+            light = within(shifted(light, self.contrast, [self.tint, self.temperature]));
         }
-        if self.contrast != 0.0 {
-            light = within(shifted(light, self.contrast, [0.0; 2]));
+        if [self.exposure, self.highlights, self.shadows] != [0.0; 3] {
+            // What counts as light or as shadow is asked of the photo itself.
+            let from_middle = luminance(photo) - MIDDLE;
+            let lights = share(from_middle, self.highlights) + share(-from_middle, self.shadows);
+            light = within(exposed(light, luminance(light), self.exposure + lights));
         }
         if self.saturation != 0.0 {
             light = within(saturated(light, self.saturation));
-        }
-        if self.temperature != 0.0 || self.tint != 0.0 {
-            light = within(shifted(light, 0.0, [self.tint, self.temperature]));
-        }
-        if self.highlights != 0.0 {
-            let own = luminance(light);
-            light = within(exposed(light, own, share(own - MIDDLE, self.highlights)));
-        }
-        if self.shadows != 0.0 {
-            let own = luminance(light);
-            light = within(exposed(light, own, share(MIDDLE - own, self.shadows)));
         }
         encoded(light)
     }
@@ -263,7 +236,7 @@ fn exposed(light: [f32; 3], own: f32, exposure: f32) -> [f32; 3] {
 fn saturated(light: [f32; 3], amount: f32) -> [f32; 3] {
     /// Keeps the quotients of a grey finite.
     const GUARD: f32 = 1e-6;
-    const MOST: f32 = 3.0;
+    const MOST: f32 = 2.0;
     let own = luminance(light);
     let factor = if amount < 0.0 {
         1.0 + amount
@@ -271,7 +244,7 @@ fn saturated(light: [f32; 3], amount: f32) -> [f32; 3] {
         let [red, green, blue] = light;
         let to_black = own / (own - red.min(green).min(blue) + GUARD);
         let to_white = (1.0 - own).max(0.0) / (red.max(green).max(blue) - own + GUARD);
-        1.0 + amount * (to_black.min(to_white).min(MOST) - 1.0)
+        (1.0 + amount * (to_black.min(to_white) - 1.0)).min(MOST)
     };
     light.map(|channel| own + factor * (channel - own))
 }
@@ -429,11 +402,64 @@ mod tests {
     }
 
     #[test]
-    fn only_half_a_slider_alone_is_measured() {
-        assert!(only(|f| f.contrast = -0.5).is_measured());
-        assert!(only(|f| f.shadows = 0.5).is_measured());
-        assert!(!only(|f| f.tint = 0.25).is_measured());
-        assert!(!only(|f| (f.tint, f.shadows) = (0.5, 0.5)).is_measured());
+    fn other_strengths_and_several_at_once_give_the_colours_of_figma() {
+        // Flat squares of the cells `aj-saturation+0.25`, `aj-saturation+1`, `aj2-exp-con`, `aj2-dashstack` and `aj2-all` at 1x.
+        const PHOTO: [[u8; 3]; 3] = [[64, 64, 128], [192, 128, 192], [192, 128, 64]];
+        let saturated = |saturation| ImageFilters {
+            saturation,
+            ..ImageFilters::default()
+        };
+        let cases = [
+            (
+                saturated(0.25),
+                [[56, 56, 163], [210, 115, 210], [194, 127, 56]],
+            ),
+            (
+                saturated(1.0),
+                [[56, 56, 164], [225, 101, 225], [201, 125, 1]],
+            ),
+            (
+                ImageFilters {
+                    exposure: 0.25,
+                    contrast: 0.5,
+                    ..ImageFilters::default()
+                },
+                [[89, 91, 181], [239, 191, 238], [240, 188, 141]],
+            ),
+            (
+                ImageFilters {
+                    exposure: -0.330_508_5,
+                    contrast: 1.0,
+                    saturation: -0.703_389_8,
+                    ..ImageFilters::default()
+                },
+                [[26, 27, 38], [110, 94, 110], [103, 86, 77]],
+            ),
+            (
+                ImageFilters {
+                    exposure: 0.25,
+                    contrast: 0.25,
+                    saturation: 0.25,
+                    temperature: 0.25,
+                    tint: 0.25,
+                    highlights: 0.25,
+                    shadows: 0.25,
+                },
+                [[145, 83, 201], [252, 184, 229], [250, 182, 130]],
+            ),
+        ];
+        for (filters, figma) in cases {
+            let adjustments = Adjustments::new(filters).unwrap();
+            for (photo, figma) in PHOTO.into_iter().zip(figma) {
+                let found = adjustments.color(photo.map(|v| f32::from(v) / 255.0));
+                let is_near =
+                    |(found, figma): (f32, i32)| (found * 255.0 - figma as f32).abs() < 1.0;
+                assert!(
+                    found.into_iter().zip(figma).all(is_near),
+                    "{filters:?} {photo:?}: {found:?} {figma:?}"
+                );
+            }
+        }
         assert_eq!(Adjustments::new(ImageFilters::default()), None);
     }
 }

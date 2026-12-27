@@ -3,16 +3,11 @@
 use tiny_skia::{Path, PathBuilder};
 
 use super::charge::reserve_charged;
-use super::record_fills::is_plain;
 use super::record_scene::is_rect;
-use super::record_silhouette::to_scene;
 use super::record_strokes::is_rect_like_kind;
-use super::{
-    BooleanExpr, BooleanId, DisplayList, DisplayListBuilder, PaintCmd, PathData, PathId,
-    ResolvedPaint,
-};
+use super::{DisplayList, DisplayListBuilder, PaintCmd, PathData, PathId};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CornerRadii, NodeRecord, StrokeAlign, Transform2D};
+use crate::ir::{CornerRadii, NodeRecord};
 use crate::raster::corner_radii::{
     MIN_RADIUS, RoundedBox, clamp_corner_radii, radii_arr, stays_smooth,
 };
@@ -197,121 +192,6 @@ impl DisplayListBuilder {
         let id = self.push_path(path)?;
         self.rounded_rects.push((id, rounded));
         Ok(id)
-    }
-
-    /// Marks the images between which and the canvas nothing lies, once all commands are recorded.
-    pub(super) fn mark_direct_images(&mut self) {
-        /// Rounding of positions, in units.
-        const SLACK: f32 = 1e-3;
-        let paths = &self.paths;
-        let box_of = |path: PathId, transform: &Transform2D, grow: f32| {
-            let path = paths.get(path.0 as usize)?;
-            let [x0, y0, x1, y1] = path.bounds;
-            let (x0, y0, x1, y1) = (x0 - grow, y0 - grow, x1 + grow, y1 + grow);
-            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-            let corners = corners.map(|corner| to_scene(transform, corner));
-            Some(PathData::compute_bounds(&corners))
-        };
-        let booleans = &self.booleans;
-        let box_of_boolean = |id: BooleanId, grow: f32| {
-            let mut left: Vec<_> = booleans.get(id.0 as usize).into_iter().collect();
-            let mut points = Vec::new();
-            while let Some(expr) = left.pop() {
-                match expr {
-                    BooleanExpr::Leaf {
-                        path, transform, ..
-                    } => {
-                        let [x0, y0, x1, y1] = box_of(*path, transform, grow)?;
-                        points.extend([[x0, y0], [x1, y1]]);
-                    }
-                    BooleanExpr::Combine { children, .. } => left.extend(children),
-                }
-            }
-            (!points.is_empty()).then(|| PathData::compute_bounds(&points))
-        };
-        let mut layers = 0_usize;
-        // The box of each open clip, or `None` for one that is not simply a box.
-        let mut clips: Vec<Option<[f32; 4]>> = Vec::new();
-        for command in &mut self.commands {
-            let (paint, blend_mode, shape) = match command {
-                PaintCmd::PushClip {
-                    path,
-                    transform,
-                    inverted,
-                    ..
-                } => {
-                    let is_round = find(&self.rounded_rects, *path).is_some();
-                    let is_upright = transform.m01 == 0.0 && transform.m10 == 0.0;
-                    let is_box = paths.get(path.0 as usize).is_some_and(is_rect);
-                    let is_simple = !*inverted && !is_round && is_upright && is_box;
-                    let clip = is_simple.then(|| box_of(*path, transform, 0.0));
-                    clips.push(clip.flatten());
-                    continue;
-                }
-                PaintCmd::PopClip => {
-                    clips.pop();
-                    continue;
-                }
-                PaintCmd::PushIsolatedLayer { .. }
-                | PaintCmd::PushPassThroughLayer { .. }
-                | PaintCmd::PushMaskGroup { .. } => {
-                    layers += 1;
-                    continue;
-                }
-                PaintCmd::PopIsolatedLayer
-                | PaintCmd::PopPassThroughLayer
-                | PaintCmd::PopMaskGroup => {
-                    layers = layers.saturating_sub(1);
-                    continue;
-                }
-                PaintCmd::FillPath {
-                    paint,
-                    blend_mode,
-                    path,
-                    transform,
-                    ..
-                } => (paint, blend_mode, box_of(*path, transform, 0.0)),
-                PaintCmd::StrokePath {
-                    paint,
-                    blend_mode,
-                    path,
-                    transform,
-                    stroke,
-                    ..
-                } => {
-                    let outside = match stroke.align {
-                        StrokeAlign::Inside => 0.0,
-                        StrokeAlign::Center => stroke.weight / 2.0,
-                        StrokeAlign::Outside => stroke.weight,
-                    };
-                    (paint, blend_mode, box_of(*path, transform, outside))
-                }
-                PaintCmd::FillBoolean {
-                    paint,
-                    blend_mode,
-                    bool_id,
-                    ..
-                } => (paint, blend_mode, box_of_boolean(*bool_id, 0.0)),
-                PaintCmd::StrokeBoolean {
-                    paint,
-                    blend_mode,
-                    bool_id,
-                    weight,
-                    ..
-                } => (paint, blend_mode, box_of_boolean(*bool_id, *weight)),
-                _ => continue,
-            };
-            let ResolvedPaint::Image { is_direct, .. } = paint else {
-                continue;
-            };
-            let holds = |clip: &Option<[f32; 4]>| {
-                clip.zip(shape).is_some_and(|(clip, shape)| {
-                    let starts = (0..2).all(|side: usize| shape[side] >= clip[side] - SLACK);
-                    starts && (2..4).all(|side: usize| shape[side] <= clip[side] + SLACK)
-                })
-            };
-            *is_direct = layers == 0 && is_plain(*blend_mode) && clips.iter().all(holds);
-        }
     }
 
     /// Whether what is recorded next is cut to round corners.

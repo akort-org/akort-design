@@ -1,6 +1,7 @@
 mod backdrop;
 mod charge;
 mod constant_paint;
+mod direct_images;
 #[cfg(test)]
 mod effect_source_tests;
 mod fading_fills;

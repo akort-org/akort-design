@@ -2,9 +2,9 @@ use super::super::origin_tests::record_export;
 use super::super::record_boolean::test_support::{node, record_root, record_with, solid};
 use super::*;
 use crate::ir::{
-    BlendMode, BooleanOp, ColorRgba, Effect, EffectKind, EllipseArc, ExpandedInstance,
-    ExportPreset, ExportValue, ImageScaleMode, LayoutBox, MaskKind, NodeId, NodeKind, OccurrenceId,
-    Paint, PaintKind, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
+    BooleanOp, ColorRgba, Effect, EffectKind, EllipseArc, ExpandedInstance, ExportPreset,
+    ExportValue, ImageScaleMode, LayoutBox, MaskKind, NodeId, NodeKind, OccurrenceId, Paint,
+    PaintKind, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{BooleanExpr, EffectSource, PaintCmd};
@@ -640,54 +640,6 @@ fn a_picture_fills_round_corners_as_cubics_but_not_those_of_a_frame() {
             .collect();
         assert_eq!(found, [true, is_round], "{kind:?}");
     }
-}
-
-/// Whether each image of a list is drawn straight on the canvas.
-fn direct_images(nodes: Vec<NodeRecord>) -> Vec<bool> {
-    let list = record_export(nodes, &ResolvedView::default());
-    let is_direct = |cmd: &PaintCmd| match cmd {
-        PaintCmd::FillPath {
-            paint: ResolvedPaint::Image { is_direct, .. },
-            ..
-        } => Some(*is_direct),
-        _ => None,
-    };
-    list.commands.iter().filter_map(is_direct).collect()
-}
-
-#[test]
-fn an_image_is_direct_where_no_layer_blend_mode_or_clip_comes_between() {
-    let image = |xywh| with_image(round("a", NodeKind::Rectangle, xywh, [0.0; 4]));
-    let within = [5.0, 5.0, 20.0, 20.0];
-    let frame = |radii| NodeRecord {
-        children: vec![NodeId::new("a")],
-        clips_content: true,
-        ..round("root", NodeKind::Frame, BOX, radii)
-    };
-    let square = frame([0.0; 4]);
-    assert_eq!(
-        direct_images(vec![square.clone(), image(within)]),
-        [true],
-        "a clip that cuts nothing"
-    );
-    assert_eq!(
-        direct_images(vec![square.clone(), image(WHOLE)]),
-        [true],
-        "and one of the same size"
-    );
-    let cut = image([5.0, 5.0, 60.0, 20.0]);
-    assert_eq!(direct_images(vec![square.clone(), cut]), [false]);
-    assert_eq!(
-        direct_images(vec![frame([8.0; 4]), image(within)]),
-        [false],
-        "Figma draws round clips through a layer"
-    );
-    let mut blending = image(within);
-    blending.fills[0].blend_mode = BlendMode::Multiply;
-    assert_eq!(direct_images(vec![square.clone(), blending]), [false]);
-    let mut faded = square;
-    faded.opacity = 0.5;
-    assert_eq!(direct_images(vec![faded, image(within)]), [false]);
 }
 
 #[test]

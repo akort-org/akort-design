@@ -7,10 +7,6 @@ use crate::ir::{
 use crate::kiwi::convert::{same_f32, stroke_looks_equal};
 use crate::raster::corner_radii::radii_arr;
 
-pub(super) fn near(a: f32, b: f32) -> bool {
-    (a - b).abs() <= 1e-3
-}
-
 fn all_same(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| same_f32(a, b))
 }

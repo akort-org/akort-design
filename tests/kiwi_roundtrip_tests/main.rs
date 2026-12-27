@@ -32,6 +32,7 @@ mod render_memory;
 mod side_weights;
 mod slices;
 mod streaming_zip;
+mod stroke_fresh;
 mod stroke_outlines;
 mod text_layout;
 mod text_links;

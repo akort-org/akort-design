@@ -112,18 +112,24 @@ pub(crate) fn resized_radius_problem(node: &NodeRecord, w: f32, h: f32) -> Optio
     ))
 }
 
+/// Whether resolved `(w, h)` differs from reference `(ref_w, ref_h)` enough to count as a resize.
+pub(crate) fn size_is_resized(ref_w: f32, ref_h: f32, w: f32, h: f32) -> bool {
+    if !ref_w.is_finite() || !ref_h.is_finite() || !w.is_finite() || !h.is_finite() {
+        return true;
+    }
+    let rx = (ref_w > 0.0 || w > 0.0) && (w - ref_w).abs() > 1e-3;
+    let ry = (ref_h > 0.0 || h > 0.0) && (h - ref_h).abs() > 1e-3;
+    rx || ry
+}
+
 pub(crate) fn vector_scale_transform(node: &NodeRecord, w: f32, h: f32) -> Option<Transform> {
     if !matches!(node.kind, NodeKind::Vector | NodeKind::BooleanOperation)
         || !node.width.is_finite()
         || !node.height.is_finite()
         || !w.is_finite()
         || !h.is_finite()
+        || !size_is_resized(node.width, node.height, w, h)
     {
-        return None;
-    }
-    let scale_x = node.width > 0.0 && w > 0.0 && (w - node.width).abs() > 1e-3;
-    let scale_y = node.height > 0.0 && h > 0.0 && (h - node.height).abs() > 1e-3;
-    if !scale_x && !scale_y {
         return None;
     }
     let sx = if node.width > 0.0 && w > 0.0 {
@@ -136,7 +142,7 @@ pub(crate) fn vector_scale_transform(node: &NodeRecord, w: f32, h: f32) -> Optio
     } else {
         1.0
     };
-    Some(Transform::from_scale(sx, sy))
+    (sx != 1.0 || sy != 1.0).then(|| Transform::from_scale(sx, sy))
 }
 
 pub(crate) fn scale_vector_path_for_node(

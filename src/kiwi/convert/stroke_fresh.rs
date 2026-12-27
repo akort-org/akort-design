@@ -7,12 +7,12 @@ use crate::ir::{NodeKind, NodeRecord, PreservedFigData, Stroke, StrokeLook, Vect
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
-use crate::raster::build_vector_path_checked;
 use crate::raster::display_list::record_strokes::all_subpaths_closed;
 use crate::raster::paint::node_has_active_wavering;
 use crate::raster::vector_outline::{
     mixes_caps_or_joins, path_text, resized_outline, rounded, straddling, stroke_with_vertex_styles,
 };
+use crate::raster::{build_vector_path_checked, size_is_resized};
 
 use super::geometry::{
     DecodedVectorNetwork, corner_radii_from_kiwi, decode_vector_network_blob_with_budget,
@@ -132,7 +132,7 @@ pub(super) fn raw_nc_matches_stored_stroke_geometry(
             return false;
         }
         if let Some((raw_w, raw_h)) = raw_nc.field("size").and_then(vector_from_kiwi)
-            && (!same_f32(raw_w, w) || !same_f32(raw_h, h))
+            && size_is_resized(raw_w, raw_h, w, h)
         {
             return false;
         }
@@ -174,7 +174,7 @@ pub(super) fn raw_nc_matches_stored_stroke_geometry(
     let Some((raw_w, raw_h)) = raw_nc.field("size").and_then(vector_from_kiwi) else {
         return false;
     };
-    if !kind_matches || !same_f32(raw_w, w) || !same_f32(raw_h, h) {
+    if !kind_matches || size_is_resized(raw_w, raw_h, w, h) {
         return false;
     }
 

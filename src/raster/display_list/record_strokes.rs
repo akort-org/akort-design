@@ -14,7 +14,7 @@ use crate::limits::RequestMemoryBudget;
 use crate::raster::corner_radii::stays_smooth;
 use crate::raster::geometry::{
     DecodedGlyphBlob, decode_glyph_blob_path, is_thin_shape, scale_vector_path_for_node,
-    thin_shape_stroke, vector_scale_transform,
+    size_is_resized, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{
     StrokeLookResult, build_arrow_caps_path_budgeted, dash_and_stroke_budgeted,
@@ -29,7 +29,7 @@ use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
 use resized::{ResizedStroke, resized_vector_stroke};
 use rounded_ring::{SolidRing, has_distinct_per_side_weights};
-use stored::{near, resolve_wire_guid, stored_outline_is_current, wire_guid_of};
+use stored::{resolve_wire_guid, stored_outline_is_current, wire_guid_of};
 
 mod arrow_caps;
 mod resized;
@@ -157,7 +157,7 @@ fn prepare_derived_outlines(
         facts.boxes.scale_of(&trail[..start]) == 1.0 && size_at(&trail[start..]) == size_at(&trail)
     });
     let Some((_, outlines)) = current else {
-        let resized = !near(w, node.width) || !near(h, node.height);
+        let resized = size_is_resized(node.width, node.height, w, h);
         let is_dashed = has_visible_stroke(node, |s| !s.dash_pattern.is_empty());
         if resized && is_dashed && node.kind != NodeKind::Vector {
             let msg = "the file stores no stroke outline for this resized dashed layer; its dashes are computed";
@@ -247,8 +247,9 @@ fn prepare_stored_strokes(
         }
     }
 
-    let stored_at_own_size =
-        !is_vec && takes_stored_outline(node, w, h) && near(w, node.width) && near(h, node.height);
+    let stored_at_own_size = !is_vec
+        && takes_stored_outline(node, w, h)
+        && !size_is_resized(node.width, node.height, w, h);
 
     // Tier 2, render-only: a shape drawn from its stored outline keeps that as blobs, without path strings.
     let blobs_fit = if vd.stroke_geometry_blobs.is_empty() {

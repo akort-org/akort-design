@@ -626,6 +626,11 @@ impl WasmGpuRenderer {
                 .into());
             }
         };
+        let options = RasterOptions {
+            scale,
+            budget: budget.clone(),
+            ..RasterOptions::default()
+        };
         let page = doc.pages.iter().find(|page| page.id == target_id);
         let (crop, background, (list, _)) = if let Some(page) = page {
             let crop = compute_page_crop_bounds(&doc, &resolved, page);
@@ -640,18 +645,17 @@ impl WasmGpuRenderer {
         } else {
             let node = resolve_standalone_target(&doc, &resolved, &target_id)
                 .ok_or_else(|| DesignError::NotFound(format!("node `{target_id}` not found")))?;
-            let recorded = record_node_display_list(inputs, &node, None)?;
+            let (_, _, crop_w, crop_h) = node.crop_bounds;
+            let export_scale = compute_surface_size(crop_w.max(1.0), crop_h.max(1.0), &options)
+                .ok()
+                .map(|(_, _, s)| s);
+            let recorded = record_node_display_list(inputs, &node, None, export_scale)?;
             (node.crop_bounds, None, recorded)
         };
 
         let (_, _, crop_w, crop_h) = crop;
         // A node list is recorded relative to another origin than `crop`.
         let [crop_x, crop_y, ..] = list.crop_bounds;
-        let options = RasterOptions {
-            scale,
-            budget: budget.clone(),
-            ..RasterOptions::default()
-        };
         let (width, height, scale) =
             compute_surface_size(crop_w.max(1.0), crop_h.max(1.0), &options)?;
         let target = GpuReplayTarget {

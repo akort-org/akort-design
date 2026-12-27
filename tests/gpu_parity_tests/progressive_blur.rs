@@ -662,3 +662,120 @@ fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
         assert_same_bytes(&format!("{name}_vs_crop"), &solo_cpu.image, &expected);
     }
 }
+
+#[test]
+fn progressive_bg_blur_standalone_downscaled_matches_whole_page_crop() {
+    if !require_gpu_or_skip("progressive_bg_blur_standalone_downscaled_matches_whole_page_crop") {
+        return;
+    }
+    let crop = |img: &akort_design::ir::RgbaImage, x0: u32, y0: u32, w: u32, h: u32| {
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in y0..y0 + h {
+            let start = ((y * img.width + x0) * 4) as usize;
+            pixels.extend_from_slice(&img.pixels[start..start + (w * 4) as usize]);
+        }
+        akort_design::ir::RgbaImage {
+            width: w,
+            height: h,
+            pixels,
+            budget_guard: Default::default(),
+        }
+    };
+
+    // Case 1 (reviewer's case): scale = 1/128, radius = 7, red sibling 6..9 design px outside glass.
+    // Case 2 (thumbnail scale): scale = 0.1, radius = 0..640 (m = 256, h = 2 texels = 10 design px), red sibling 6..10 design px outside glass.
+    let cases = [
+        (
+            "scale_1_128_r7",
+            1.0_f32 / 128.0,
+            [2048.0_f32, 1024.0],
+            [1015.0_f32, 0.0, 3.0, 1024.0],
+            [1024.0_f32, 256.0, 512.0, 512.0],
+            (8_u32, 2_u32, 4_u32, 4_u32),
+            (7.0_f32, 7.0_f32),
+        ),
+        (
+            "scale_0_1_thumb",
+            0.1_f32,
+            [1000.0_f32, 800.0],
+            [390.0_f32, 0.0, 4.0, 800.0],
+            [400.0_f32, 100.0, 500.0, 600.0],
+            (40_u32, 10_u32, 50_u32, 60_u32),
+            (0.0_f32, 640.0_f32),
+        ),
+    ];
+
+    for (name, scale, [pw, ph], strip_rect, glass_rect, (cx, cy, cw, ch), (start_r, end_r)) in cases
+    {
+        let board_bg = filled(
+            "board_bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, pw, ph],
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        let strip = filled(
+            "strip",
+            NodeKind::Rectangle,
+            strip_rect,
+            [1.0, 0.0, 0.0, 1.0],
+        );
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            glass_rect,
+            [1.0, 1.0, 1.0, 0.01],
+        );
+        glass.effects.push(progressive_effect(
+            true,
+            start_r,
+            end_r,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ));
+
+        let mut whole = Scene::board(pw, ph, vec![board_bg.clone(), strip.clone(), glass.clone()]);
+        whole.scale = scale;
+        whole.background = None;
+        whole.doc.pages = vec![akort_design::ir::PageMeta {
+            id: "page".into(),
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            root_children: vec![whole.root.clone()],
+            ..akort_design::ir::PageMeta::default()
+        }];
+        let (whole_gpu, whole_cpu) = assert_parity(&format!("{name}_whole"), &whole);
+        assert_same_bytes(&format!("{name}_whole"), &whole_gpu.image, &whole_cpu.image);
+        let expected = crop(&whole_cpu.image, cx, cy, cw, ch);
+
+        let mut standalone = Scene::board(pw, ph, vec![]);
+        standalone.doc.nodes.clear();
+        standalone.doc.nodes.insert(board_bg.id.clone(), board_bg);
+        standalone.doc.nodes.insert(strip.id.clone(), strip);
+        standalone.doc.nodes.insert(glass.id.clone(), glass);
+        standalone.root = NodeId::new("glass");
+        standalone.scale = scale;
+        standalone.background = None;
+        standalone.doc.pages = vec![akort_design::ir::PageMeta {
+            id: "page".into(),
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            root_children: vec![
+                NodeId::new("board_bg"),
+                NodeId::new("strip"),
+                NodeId::new("glass"),
+            ],
+            ..akort_design::ir::PageMeta::default()
+        }];
+        let (solo_gpu, solo_cpu) = assert_parity(name, &standalone);
+        assert_same_bytes(name, &solo_gpu.image, &solo_cpu.image);
+        assert_same_bytes(&format!("{name}_vs_crop"), &solo_cpu.image, &expected);
+
+        // Verify the sibling outside the glass box actually affected the left border edge.
+        let any_red_tint = (0..ch).any(|y| {
+            let px = crate::pixel_at(&solo_cpu.image, 0, y);
+            px[0] > px[1]
+        });
+        assert!(
+            any_red_tint,
+            "{name}: expected red sibling to tint at least one left border pixel"
+        );
+    }
+}

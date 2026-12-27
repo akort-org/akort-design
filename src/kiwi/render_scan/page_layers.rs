@@ -306,6 +306,7 @@ fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 
                 crate::raster::exact::progressive_blur::progressive_bg_backdrop_reach_design(
                     pb.max_radius(),
                     std::f64::consts::SQRT_2,
+                    None,
                 ),
             );
             continue;
@@ -495,6 +496,38 @@ mod tests {
         assert!(
             overlaps(strip_box, target_box),
             "abutting sibling {strip_box:?} must overlap expanded target {target_box:?}"
+        );
+    }
+
+    #[test]
+    fn progressive_bg_blur_scoped_import_covers_downscaled_border_sibling() {
+        let schema = KiwiSchema {
+            defs: Vec::new(),
+            defs_by_name: std::collections::BTreeMap::new(),
+        };
+        let mut glass = crate::ir::NodeRecord {
+            width: 512.0,
+            height: 512.0,
+            ..crate::ir::NodeRecord::default()
+        };
+        glass.transform.m02 = 1024.0;
+        glass.transform.m12 = 256.0;
+        glass.effects.push(Effect {
+            visible: true,
+            blend_mode: crate::ir::BlendMode::Normal,
+            kind: crate::ir::ProgressiveBlur {
+                is_background: true,
+                start_radius: 0.0,
+                end_radius: 7.0,
+                start_offset: [0.5, 0.0],
+                end_offset: [0.5, 1.0],
+            }
+            .into_effect(),
+        });
+        let reach = target_glass_reach(&schema, &glass);
+        assert!(
+            reach >= 10.0,
+            "scoped import reach for r=7 must cover downscaled 6..9 px outside glass, got {reach}"
         );
     }
 }

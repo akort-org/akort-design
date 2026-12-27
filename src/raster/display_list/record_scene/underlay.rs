@@ -57,8 +57,9 @@ pub(in crate::raster::display_list) fn record_underlay(
     ctx: &mut RecordContext<'_>,
     target: &StandaloneTarget<'_>,
     origin: [f32; 2],
+    export_scale: Option<f32>,
 ) -> DesignResult<Option<DisplayList>> {
-    let blurs = blur_boxes(ctx, origin);
+    let blurs = blur_boxes(ctx, origin, export_scale);
     if blurs.is_empty() {
         return Ok(None);
     }
@@ -201,7 +202,11 @@ fn glass_scene_reach(ts: Transform2D, reach_design: f64) -> f32 {
 }
 
 /// The blurs that may see below the export.
-fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
+fn blur_boxes(
+    ctx: &RecordContext<'_>,
+    [x, y]: [f32; 2],
+    export_scale: Option<f32>,
+) -> Vec<BlurBox> {
     let (mut boxes, mut is_over_content) = (Vec::new(), false);
     let mut grounds = Grounds::default();
     for (cmd_idx, cmd) in ctx.builder.commands.iter().enumerate() {
@@ -247,6 +252,7 @@ fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
                     let design = crate::raster::exact::progressive_blur::progressive_bg_backdrop_reach_design(
                         prog.max_radius(),
                         prog.s_theta(),
+                        export_scale,
                     );
                     glass_scene_reach(spec.transform, design)
                 });

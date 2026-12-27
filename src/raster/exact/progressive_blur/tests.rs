@@ -223,3 +223,22 @@ fn gaussian_progressive_blur_keeps_flat_colour_and_blurs_step() {
     assert!(out_step[8 * 16 + 7][3] > 20 && out_step[8 * 16 + 7][3] < 200);
     assert!(out_step[8 * 16 + 8][3] > out_step[8 * 16 + 7][3]);
 }
+
+#[test]
+fn progressive_bg_backdrop_reach_grows_on_downscale_and_bounds_unknown_scale() {
+    let s = std::f64::consts::SQRT_2;
+    let at_1 = progressive_bg_backdrop_reach_design(7.0, s, Some(1.0));
+    let at_thumb = progressive_bg_backdrop_reach_design(7.0, s, Some(0.1));
+    let at_tiny = progressive_bg_backdrop_reach_design(7.0, s, Some(1.0 / 128.0));
+    let unknown = progressive_bg_backdrop_reach_design(7.0, s, None);
+    let inactive = progressive_bg_backdrop_reach_design(7.0, s, Some(1.0 / 256.0));
+
+    assert!(at_1 >= 3.0, "scale 1x: {at_1}");
+    assert!(at_thumb > at_1, "thumb {at_thumb} <= 1x {at_1}");
+    assert!(at_tiny >= 64.0, "scale 1/128: {at_tiny}");
+    assert!(
+        unknown >= at_tiny && unknown >= at_thumb && unknown >= at_1,
+        "unknown {unknown} must bound all active scales ({at_tiny}, {at_thumb}, {at_1})"
+    );
+    assert_eq!(inactive, 0.0, "inactive scale 1/256 for r=7 must return 0");
+}

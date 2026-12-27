@@ -290,8 +290,13 @@ impl<'a> Rasterizer<'a> {
         target: &StandaloneTarget<'_>,
         opts: &RasterOptions,
     ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
+        let (_, _, base_w, base_h) = target.crop_bounds;
+        let export_scale = opts
+            .surface_size(base_w.max(1.0), base_h.max(1.0))
+            .ok()
+            .map(|(_, _, scale)| scale);
         let inputs = self.record_inputs(opts.budget.clone());
-        display_list::record_node_display_list(inputs, target, opts.background)
+        display_list::record_node_display_list(inputs, target, opts.background, export_scale)
     }
 
     pub fn render_page(

@@ -85,7 +85,9 @@ fn export(nodes: Vec<NodeRecord>, on_page: &[&str], background: Option<ColorRgba
     with_doc(nodes, on_page, background, |doc, inputs| {
         let resolved = inputs.resolved;
         let target = resolve_standalone_target(doc, resolved, &NodeId::new("glass")).unwrap();
-        record_node_display_list(inputs, &target, None).unwrap().0
+        record_node_display_list(inputs, &target, None, Some(1.0))
+            .unwrap()
+            .0
     })
 }
 
@@ -453,7 +455,9 @@ fn unloaded_page_layers_are_named_in_place_and_a_doubt_is_reported() {
         };
         let target = NodeId::new("glass");
         let target = resolve_standalone_target(&doc, inputs.resolved, &target).unwrap();
-        record_node_display_list(inputs, &target, None).unwrap().0
+        record_node_display_list(inputs, &target, None, Some(1.0))
+            .unwrap()
+            .0
     });
     assert_eq!(left_out(&list), ["1:1", "1:2", "1:4", "1:5"]);
     let doubts: Vec<_> = list

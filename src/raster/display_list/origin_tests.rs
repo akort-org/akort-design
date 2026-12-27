@@ -31,7 +31,7 @@ pub(super) fn record_export(nodes: Vec<NodeRecord>, resolved: &ResolvedView) -> 
         crop_bounds: (world.m02, world.m12, 40.0, 20.0),
         ancestors: Vec::new(),
     };
-    let recorded = record_node_display_list(inputs, &target, None);
+    let recorded = record_node_display_list(inputs, &target, None, Some(1.0));
     recorded.unwrap().0
 }
 

@@ -243,8 +243,26 @@ pub fn lattice_m(rc_max: f64, s_theta: f64) -> i64 {
     m_size.min(m_cap).clamp(1, PROGRESSIVE_PICTURE_TEXELS)
 }
 
+/// Lowest `radius * eff_scale` where a progressive blur can run (`0.5 * r * eff_scale > LEAST_SIGMA = 0.05`).
+const MIN_ACTIVE_RADIUS_SCALE: f64 = 0.0998;
+
+fn reach_design_at_eff(r: f64, s: f64, eff: f64) -> f64 {
+    // Gaussian reaches 1.5x Tent, yielding <= m and >= cell width h.
+    let h = TILE_TEXELS as f64 / lattice_m(1.5 * r * eff, s) as f64;
+    // Border cell reads up to ~1.5*h + 0.5 jitter + 1 AA texel; sharp pass reads up to 3 texels.
+    let canvas_px = (2.0 * h + 2.0).max(3.0);
+    (canvas_px / eff).ceil()
+}
+
 /// Design-space margin outside a progressive background blur's box that its border cells or sharp samples read.
-pub fn progressive_bg_backdrop_reach_design(max_radius: f32, s_theta: f64) -> f64 {
+///
+/// Pass `Some(scale)` when the export scale is known; pass `None` (e.g. scoped import) for the
+/// supremum over every positive scale where the blur is active (`sigma > LEAST_SIGMA`).
+pub fn progressive_bg_backdrop_reach_design(
+    max_radius: f32,
+    s_theta: f64,
+    export_scale: Option<f32>,
+) -> f64 {
     if !max_radius.is_finite() || max_radius <= 0.0 {
         return 0.0;
     }
@@ -254,9 +272,21 @@ pub fn progressive_bg_backdrop_reach_design(max_radius: f32, s_theta: f64) -> f6
     } else {
         std::f64::consts::SQRT_2
     };
-    let cell_1x = (TILE_TEXELS as f64 / lattice_m(2.0 * r, s) as f64).ceil();
-    let cap_reach = (r / 32.0).ceil();
-    1.0 + cell_1x.max(cap_reach) + 3.0
+    match export_scale.filter(|scale| scale.is_finite() && *scale > 0.0) {
+        Some(scale) => {
+            let scale = f64::from(scale);
+            let eff_2x = 2.0 * scale;
+            if r * eff_2x <= MIN_ACTIVE_RADIUS_SCALE {
+                return 0.0;
+            }
+            let mut reach = reach_design_at_eff(r, s, eff_2x);
+            if r * scale > MIN_ACTIVE_RADIUS_SCALE {
+                reach = reach.max(reach_design_at_eff(r, s, scale));
+            }
+            reach
+        }
+        None => reach_design_at_eff(r, s, MIN_ACTIVE_RADIUS_SCALE / r),
+    }
 }
 
 fn ceil_div(value: i64, by: i64) -> i64 {

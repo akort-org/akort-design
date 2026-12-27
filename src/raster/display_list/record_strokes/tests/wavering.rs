@@ -315,6 +315,7 @@ fn wavering_strokes_with_shadow_match_between_whole_frame_and_slices() {
             inputs,
             &target_spec,
             Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            Some(1.0),
         )
         .unwrap()
         .0

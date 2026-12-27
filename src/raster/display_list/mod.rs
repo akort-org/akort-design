@@ -949,6 +949,7 @@ pub(crate) fn record_node_display_list(
     inputs: RecordInputs<'_>,
     target: &StandaloneTarget<'_>,
     background: Option<ColorRgba>,
+    export_scale: Option<f32>,
 ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
     let mut crop_bounds: [f32; 4] = target.crop_bounds.into();
     let mut root_world_ts = target.root_world_ts;
@@ -974,7 +975,7 @@ pub(crate) fn record_node_display_list(
         ctx.emit_diag("SliceNotDrawn", node.id.as_str(), message.to_owned())?;
     }
     move_page_bounds(&mut ctx.builder.commands, origin);
-    if let Some(underlay) = record_scene::record_underlay(&mut ctx, target, origin)? {
+    if let Some(underlay) = record_scene::record_underlay(&mut ctx, target, origin, export_scale)? {
         ctx.builder.set_underlay(underlay);
     }
     Ok(ctx.finish_with_diagnostics())

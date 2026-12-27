@@ -1,7 +1,8 @@
 use super::super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
 use super::*;
 use crate::ir::{
-    BlendMode, ColorRgba, Effect, GradientStop, PaintKind, ResolvedView, Stroke, StrokeAlign,
+    BlendMode, ColorRgba, CornerRadii, Effect, GradientStop, PaintKind, ResolvedView, Stroke,
+    StrokeAlign,
 };
 use crate::raster::display_list::DisplayList;
 
@@ -170,4 +171,24 @@ fn only_a_turned_blur_is_reported_as_such() {
     let turned = reports(12.0);
     assert_eq!(turned.len(), 1, "{turned:?}");
     assert!(turned[0].contains("is turned"), "{turned:?}");
+}
+
+/// Read from the cells `ga-clip-same` and `ga-clip-20` of Figma's `G1-glass-alpha`.
+#[test]
+fn a_round_clip_counts_for_a_blur_only_if_it_cuts_or_is_filled() {
+    let is_in_round_clip = |inset: f32, is_filled: bool, radius: f32| {
+        let mut root = node("root", NodeKind::Frame, BOX, &["glass"]);
+        (root.clips_content, root.corner_radii) = (true, CornerRadii::uniform(radius));
+        if is_filled {
+            root.fills = vec![solid(0.5)];
+        }
+        let size = [BOX[2] - 2.0 * inset, BOX[3] - 2.0 * inset];
+        let mut glass = rect("glass", [inset, inset, size[0], size[1]], 1.0);
+        glass.effects = blurred(&[]).effects;
+        record(vec![root, glass]).1.is_in_round_clip
+    };
+    assert!(is_in_round_clip(0.0, false, 8.0));
+    assert!(!is_in_round_clip(10.0, false, 8.0));
+    assert!(is_in_round_clip(10.0, true, 8.0));
+    assert!(!is_in_round_clip(0.0, true, 0.0));
 }

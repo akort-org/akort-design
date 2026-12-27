@@ -140,3 +140,21 @@ fn a_glass_over_nothing_but_the_page_shows_no_page() {
         }
     }
 }
+
+/// Read from the cell `ga-clip-20` of Figma's `G1-glass-alpha`, whose edges are those of a glass in no clip.
+#[test]
+fn a_round_clip_that_cuts_nothing_does_not_change_a_glass() {
+    if !require_gpu_or_skip("a_round_clip_that_cuts_nothing") {
+        return;
+    }
+    let page = [1.0; 4];
+    let what = "20 px inside a round clip";
+    let (gpu, cpu) = assert_parity(what, &glass_over_black(0.0, Some(20.0), page));
+    assert_same_bytes(what, &gpu.image, &cpu.image);
+    let (bare, _) = assert_parity("in no clip", &glass_over_black(0.0, None, page));
+    assert_same_bytes(what, &gpu.image, &bare.image);
+    for (x, alpha) in [(40, 247), (41, 255), (47, 255), (133, 255), (139, 255)] {
+        let found = pixel_at(&gpu.image, x, 130)[3];
+        assert!(found.abs_diff(alpha) <= 1, "{x}: {found}");
+    }
+}

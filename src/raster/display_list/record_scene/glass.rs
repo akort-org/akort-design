@@ -72,7 +72,6 @@ pub(super) fn collect_background_blurs(
     let Some((path, fill_rule)) = outline else {
         return Ok(Vec::new());
     };
-    let is_in_round_clip = ctx.builder.has_open_round_clip();
     for (effect, radius) in visible_background_blurs(node) {
         if !is_upright_glass(transform) {
             let message = format!(
@@ -91,7 +90,7 @@ pub(super) fn collect_background_blurs(
             transform,
             radius,
             is_rect: is_plain_rect(node) && is_upright_glass(transform),
-            is_in_round_clip,
+            is_in_round_clip: false,
             cut: None,
             ink: None,
         })
@@ -105,6 +104,17 @@ fn is_one_rect(ctx: &RecordContext<'_>, silhouette: EffectSource) -> bool {
             path, transform, ..
         } => is_upright_glass(transform) && ctx.builder.path(path).is_some_and(is_rect),
         _ => false,
+    }
+}
+
+/// Says of the blurs from the command `start` on that a clip to round corners cuts what lies there.
+///
+/// Read from Figma's cell `ga-clip-20` in `G1-glass-alpha`: a clip that cuts nothing does not count.
+pub(super) fn mark_in_round_clip(ctx: &mut RecordContext<'_>, start: usize) {
+    for command in ctx.builder.commands.iter_mut().skip(start) {
+        for blur in blurs_of(command) {
+            blur.is_in_round_clip = true;
+        }
     }
 }
 

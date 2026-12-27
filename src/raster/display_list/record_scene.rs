@@ -51,7 +51,7 @@ use closed_form::{
     Content, blurred_child, blurred_rect, lone_child_shape, lone_shape, visible_strokes,
 };
 use cutouts::{Cutout, child_cutouts};
-use glass::{collect_background_blurs, settle_content_blurs};
+use glass::{collect_background_blurs, mark_in_round_clip, settle_content_blurs};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
@@ -728,7 +728,8 @@ fn record_node_content(
     }
     let children_start = ctx.builder.commands.len();
     record_node_children(ctx, occ, frame, &mut shape)?;
-    if isolates_round_clip(ctx, occ)
+    if node.clips_content
+        && has_round_outline(node)
         && let Some((path, fill_rule)) = shape.recorded(ctx)?
         // A fill of its own lies in the corners; the first command after it is the clip.
         && (has_visible_fill(node)
@@ -739,8 +740,11 @@ fn record_node_content(
                 &ctx.budget,
             )?)
     {
-        ctx.builder
-            .enclose_commands(layer_start, plain_layer(), PaintCmd::PopIsolatedLayer)?;
+        mark_in_round_clip(ctx, children_start);
+        if isolates_round_clip(ctx, occ) {
+            ctx.builder
+                .enclose_commands(layer_start, plain_layer(), PaintCmd::PopIsolatedLayer)?;
+        }
     }
     let has_inner = (has_shape_body || body == ShadowBody::Content)
         && has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }));

@@ -5,7 +5,7 @@ use tiny_skia::{Path, PathBuilder};
 use super::charge::reserve_charged;
 use super::record_scene::is_rect;
 use super::record_strokes::is_rect_like_kind;
-use super::{DisplayList, DisplayListBuilder, PaintCmd, PathData, PathId};
+use super::{DisplayList, DisplayListBuilder, PathData, PathId};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CornerRadii, NodeRecord};
 use crate::raster::corner_radii::{
@@ -192,23 +192,6 @@ impl DisplayListBuilder {
         let id = self.push_path(path)?;
         self.rounded_rects.push((id, rounded));
         Ok(id)
-    }
-
-    /// Whether what is recorded next is cut to round corners.
-    pub(super) fn has_open_round_clip(&self) -> bool {
-        let mut open = Vec::new();
-        for command in &self.commands {
-            match command {
-                PaintCmd::PushClip { path, inverted, .. } => {
-                    open.push(!inverted && find(&self.rounded_rects, *path).is_some());
-                }
-                PaintCmd::PopClip => {
-                    open.pop();
-                }
-                _ => {}
-            }
-        }
-        open.contains(&true)
     }
 
     /// The outline `path` with cubic corners even where it has circles, for the clip of a stored stroke outline.

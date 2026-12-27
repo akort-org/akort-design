@@ -7,8 +7,8 @@ use tiny_skia::Pixmap;
 use super::backdrop::{Layers, Redrawn, Scratch, rows};
 use super::picture::{Extent, Kept, reads_around};
 use super::{CpuTinySkiaBackend, PixelRegion, ResolvedBgBlur};
-use crate::error::DesignResult;
-use crate::limits::MemoryReservation;
+use crate::error::{DesignError, DesignResult};
+use crate::limits::{MAX_RENDER_EDGE, MemoryReservation};
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::cpu::compositing::SurfaceStack;
@@ -61,6 +61,14 @@ impl CpuTinySkiaBackend<'_> {
             self.look.kernel,
         );
         let axes = axis.picture_axes(&seen);
+        let max_cells = axes[0].cells.max(axes[1].cells);
+        if max_cells > MAX_RENDER_EDGE {
+            return Err(DesignError::LimitExceeded {
+                limit: "progressive_blur_cells_edge",
+                actual: u64::from(max_cells),
+                max: u64::from(MAX_RENDER_EDGE),
+            });
+        }
         let table = ProgressiveTable::new(&axis, &axes);
         let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &seen);
         let extent = if dl.commands[range.clone()].iter().any(reads_around) {
@@ -177,6 +185,14 @@ impl CpuTinySkiaBackend<'_> {
             self.look.kernel,
         );
         let axes = axis.picture_axes(seen);
+        let max_cells = axes[0].cells.max(axes[1].cells);
+        if max_cells > MAX_RENDER_EDGE {
+            return Err(DesignError::LimitExceeded {
+                limit: "progressive_blur_cells_edge",
+                actual: u64::from(max_cells),
+                max: u64::from(MAX_RENDER_EDGE),
+            });
+        }
         let table = ProgressiveTable::new(&axis, &axes);
         let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, seen);
         let edges = [[glass[0], glass[2]], [glass[1], glass[3]]];
@@ -427,6 +443,8 @@ impl CpuTinySkiaBackend<'_> {
         }
 
         let [cw, ch] = table.size;
+        let pass_count = self.passes.range().len();
+        let _cells_res = self.try_reserve_evicting(PictureCells::bytes(axes) * (pass_count + 1))?;
         let canvas_data = canvas_pix.data().as_chunks::<4>().0;
         let [ox, oy] = [reads[0].start, reads[1].start];
         let [sw, sh] = [size[0] as i32, size[1] as i32];
@@ -453,7 +471,6 @@ impl CpuTinySkiaBackend<'_> {
             }
         }
 
-        let pass_count = self.passes.range().len();
         let mut blurred = Vec::with_capacity(pass_count);
         for pass in self.passes.range() {
             let out = if blur.is_upright {

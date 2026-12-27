@@ -16,7 +16,13 @@ pub(super) fn effect_name(kind: &EffectKind) -> Option<&'static str> {
         EffectKind::InnerShadow { .. } => Some("inner shadow"),
         EffectKind::LayerBlur { .. } => Some("layer blur"),
         EffectKind::BackgroundBlur { .. } => Some("background blur"),
-        EffectKind::Exotic { .. } => None,
+        EffectKind::Exotic { .. } => crate::ir::ProgressiveBlur::of(kind).map(|pb| {
+            if pb.is_background {
+                "progressive background blur"
+            } else {
+                "progressive layer blur"
+            }
+        }),
     }
 }
 
@@ -71,6 +77,16 @@ fn differing_effects(node: &NodeRecord) -> impl Iterator<Item = (&'static str, S
                 let is_plain = matches!(node.blend_mode, BlendMode::Normal | BlendMode::PassThrough);
                 let message = format!(
                     "effect {at} (background blur) of a layer with a blend mode is blended otherwise than in Figma"
+                );
+                (!is_plain).then_some(("BackgroundBlurModeApproximated", message))
+            }
+            EffectKind::Exotic { .. }
+                if crate::ir::ProgressiveBlur::of(&effect.kind)
+                    .is_some_and(|pb| pb.is_background && pb.max_radius() > 0.0) =>
+            {
+                let is_plain = matches!(node.blend_mode, BlendMode::Normal | BlendMode::PassThrough);
+                let message = format!(
+                    "effect {at} (progressive background blur) of a layer with a blend mode is blended otherwise than in Figma"
                 );
                 (!is_plain).then_some(("BackgroundBlurModeApproximated", message))
             }

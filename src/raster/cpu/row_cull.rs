@@ -6,7 +6,9 @@ use crate::error::DesignResult;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
-use crate::raster::effects::{FADED_LAYER_PAD, isolated_layer_blur_px, lattice_blur_px};
+use crate::raster::effects::{
+    FADED_LAYER_PAD, isolated_layer_blur_px, lattice_blur_px, progressive_blur_px,
+};
 use crate::raster::layer_bounds::{Extent, Scene};
 
 use super::replay::malformed;
@@ -29,13 +31,21 @@ impl VisibleRows {
         eff_scale: f32,
         kernel: BlurKernel,
     ) -> Self {
-        let behind = |radius: f32| lattice_blur_px(kernel, radius, eff_scale).ceil() as i64 + 1;
+        let behind = |radius: f32, prog: Option<crate::raster::display_list::ProgressiveBlurSpec>| {
+            let px = match prog {
+                Some(spec) => i64::from(progressive_blur_px(kernel, spec, eff_scale)),
+                None => lattice_blur_px(kernel, radius, eff_scale).ceil() as i64,
+            };
+            px + 1
+        };
         let reach: i64 = dl
             .commands
             .iter()
             .enumerate()
             .map(|(idx, cmd)| match cmd {
-                PaintCmd::BackgroundBlur { spec, .. } => behind(spec.radius),
+                PaintCmd::BackgroundBlur { spec, .. } => {
+                    behind(spec.radius, dl.progressive_bg_blur(idx, 0))
+                }
                 PaintCmd::Glass { spec, .. } => {
                     spec.params.backdrop_reach_canvas(eff_scale).ceil() as i64 + 1
                 }
@@ -44,7 +54,11 @@ impl VisibleRows {
                     bg_blurs,
                     ..
                 } => {
-                    let blurs: i64 = bg_blurs.iter().map(|b| behind(b.radius)).sum();
+                    let blurs: i64 = bg_blurs
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, b)| behind(b.radius, dl.progressive_bg_blur(idx, slot)))
+                        .sum();
                     let layer = isolated_layer_blur_px(
                         kernel,
                         *layer_blur_radius,

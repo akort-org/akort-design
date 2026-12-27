@@ -4,9 +4,12 @@ use std::f64::consts::SQRT_2;
 
 use crate::ir::{BlurKernel, StrokeAlign, StrokeJoin, Transform2D};
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanId, DisplayList, EffectSource, GlassSpec, PaintCmd, PathId, StrokeSpec,
+    BgBlurSpec, BooleanId, DisplayList, EffectSource, GlassSpec, PaintCmd, PathId,
+    ProgressiveBlurSpec, StrokeSpec,
 };
-use crate::raster::effects::{MAX_OFFSET_PX, lattice_blur_px, scaled_effect_i64};
+use crate::raster::effects::{
+    MAX_OFFSET_PX, lattice_blur_px, progressive_blur_px, scaled_effect_i64,
+};
 use crate::raster::paint::CapShape;
 use crate::raster::raster_shadow::lattice_reach_px;
 use crate::raster::shadow_box::{
@@ -143,6 +146,15 @@ impl<'d> Scene<'d> {
 
     /// What a command that opens and closes nothing touches; `Empty` for the others.
     pub(super) fn touched(&mut self, cmd: &PaintCmd) -> Extent {
+        self.touched_with(None, cmd)
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn touched_at(&mut self, command: usize, cmd: &PaintCmd) -> Extent {
+        self.touched_with(Some(command), cmd)
+    }
+
+    fn touched_with(&mut self, command: Option<usize>, cmd: &PaintCmd) -> Extent {
         match cmd {
             PaintCmd::FillPath {
                 path, transform, ..
@@ -155,7 +167,10 @@ impl<'d> Scene<'d> {
                 ..
             } => stroke_box(self.dl, *path, transform, *node_size, stroke)
                 .grown(self.px(STROKE_PAD_PX)),
-            PaintCmd::BackgroundBlur { spec, .. } => self.background_blur(spec),
+            PaintCmd::BackgroundBlur { spec, .. } => {
+                let prog = command.and_then(|at| self.dl.progressive_bg_blur(at, 0));
+                self.background_blur(spec, prog)
+            }
             PaintCmd::Glass { spec, .. } => self.glass(spec),
             PaintCmd::DropShadow {
                 source,
@@ -213,9 +228,16 @@ impl<'d> Scene<'d> {
     }
 
     /// Changes only pixels inside the path, but reads up to the blur reach around it.
-    fn background_blur(&self, spec: &BgBlurSpec) -> Extent {
+    pub(super) fn background_blur(
+        &self,
+        spec: &BgBlurSpec,
+        prog: Option<ProgressiveBlurSpec>,
+    ) -> Extent {
         let shape = self.path(spec.path, &spec.transform);
-        let reach = lattice_blur_px(self.kernel, spec.radius, self.eff_scale);
+        let reach = match prog {
+            Some(pspec) => f64::from(progressive_blur_px(self.kernel, pspec, self.eff_scale)),
+            None => lattice_blur_px(self.kernel, spec.radius, self.eff_scale),
+        };
         shape.grown(self.px(reach + REGION_PAD_PX))
     }
 

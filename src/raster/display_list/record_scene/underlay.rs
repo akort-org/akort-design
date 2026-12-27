@@ -505,9 +505,15 @@ fn keep_sibling(
     // The underlay is no larger than the export, so a layer blur would miss what lies beside it.
     let [x0, y0, x1, y1] = common(bounds, export);
     let sticks_out = [x0, y0, x1, y1] != bounds;
-    let is_glass =
-        |e: &EffectKind| matches!(e, EffectKind::BackgroundBlur { .. }) || is_glass_effect(e);
-    let is_blur = |e: &EffectKind| matches!(e, EffectKind::LayerBlur { .. });
+    let is_glass = |e: &EffectKind| {
+        matches!(e, EffectKind::BackgroundBlur { .. })
+            || is_glass_effect(e)
+            || crate::ir::ProgressiveBlur::of(e).is_some_and(|pb| pb.is_background)
+    };
+    let is_blur = |e: &EffectKind| {
+        matches!(e, EffectKind::LayerBlur { .. })
+            || crate::ir::ProgressiveBlur::of(e).is_some_and(|pb| !pb.is_background)
+    };
     if holds_effect(ctx, &sibling, is_glass) || (sticks_out && holds_effect(ctx, &sibling, is_blur))
     {
         return emit_left_out(ctx, &sibling.node.id, &sibling.node.name, true);
@@ -533,7 +539,7 @@ fn report_more_than_fills(
         matches!(
             e,
             EffectKind::BackgroundBlur { .. } | EffectKind::LayerBlur { .. }
-        ) || is_glass_effect(e)
+        ) || is_glass_effect(e) || crate::ir::ProgressiveBlur::of(e).is_some()
     });
     let casts = has(|e| matches!(e, EffectKind::DropShadow { .. }));
     // Those of other nodes lie over the children.

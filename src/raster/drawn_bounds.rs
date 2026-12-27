@@ -87,9 +87,15 @@ pub(super) fn drawn_bounds(
                     .union(throw.of(content));
             }
             EffectKind::LayerBlur { radius } => layer_blur = layer_blur.max(widest_blur(*radius)),
-            EffectKind::InnerShadow { .. }
-            | EffectKind::BackgroundBlur { .. }
-            | EffectKind::Exotic { .. } => {}
+            EffectKind::Exotic { .. } => {
+                if let Some(pb) = crate::ir::ProgressiveBlur::of(&effect.kind)
+                    && !pb.is_background
+                {
+                    layer_blur =
+                        layer_blur.max(widest_blur(pb.max_radius()) * std::f64::consts::SQRT_2);
+                }
+            }
+            EffectKind::InnerShadow { .. } | EffectKind::BackgroundBlur { .. } => {}
         }
     }
     match all.grown(layer_blur) {

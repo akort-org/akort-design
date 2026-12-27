@@ -128,7 +128,10 @@ impl Drawn {
             [x, y, x + w, y + h]
         };
         let ink = bounds(&bare, &[]);
-        let is_blur = |effect: &&Effect| matches!(effect.kind, EffectKind::LayerBlur { .. });
+        let is_blur = |effect: &&Effect| {
+            matches!(effect.kind, EffectKind::LayerBlur { .. })
+                || crate::ir::ProgressiveBlur::of(&effect.kind).is_some_and(|pb| !pb.is_background)
+        };
         bare.effects = node.effects.iter().filter(is_blur).cloned().collect();
         let blur = ink[0] - bounds(&bare, &[])[0];
         bare.effects.clone_from(&node.effects);

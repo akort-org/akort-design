@@ -410,9 +410,14 @@ pub(crate) fn compute_ink_render_bounds(
             EffectKind::LayerBlur { radius } => {
                 max_layer_blur = max_layer_blur.max(sanitize_non_neg(*radius));
             }
-            EffectKind::InnerShadow { .. }
-            | EffectKind::BackgroundBlur { .. }
-            | EffectKind::Exotic { .. } => {}
+            EffectKind::Exotic { .. } => {
+                if let Some(pb) = crate::ir::ProgressiveBlur::of(&effect.kind)
+                    && !pb.is_background
+                {
+                    max_layer_blur = max_layer_blur.max(sanitize_non_neg(pb.max_radius()));
+                }
+            }
+            EffectKind::InnerShadow { .. } | EffectKind::BackgroundBlur { .. } => {}
         }
     }
 

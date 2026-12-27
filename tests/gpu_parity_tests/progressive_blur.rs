@@ -228,6 +228,24 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
         assert_same_bytes("bg_clear_page", &cpu.image, &gpu.image);
     }
 
+    // Sticking out of the canvas + huge radius on progressive background blur.
+    {
+        let s1 = filled("s1", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.1, 0.3, 0.8, 1.0]);
+        let s2 = filled("s2", NodeKind::Rectangle, [48.0, 0.0, 48.0, 80.0], [0.9, 0.2, 0.1, 1.0]);
+        let mut glass = filled("glass", NodeKind::Rectangle, [-20.0, -10.0, 80.0, 70.0], [1.0, 1.0, 1.0, 0.2]);
+        glass.effects.push(progressive_effect(true, 0.0, 12.0, [0.5, 0.0], [0.5, 1.0]));
+        let s = Scene::board(96.0, 80.0, vec![s1, s2, glass]);
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes("bg_sticking_out", &cpu.image, &gpu.image);
+    }
+    {
+        let s = make_bg_scene(0.0, 120.0, [0.5, 0.0], [0.5, 1.0]);
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes("bg_huge_radius", &cpu.image, &gpu.image);
+    }
+
     // Inside a faded group.
     {
         let bg = filled("bg", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.2, 0.2, 0.9, 1.0]);
@@ -277,4 +295,47 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
         let b = off.render(RenderBackend::Gpu);
         assert_same_bytes("bg_dither_no_effect", &a.image, &b.image);
     }
+}
+
+#[test]
+fn progressive_layer_blur_with_shadows_matches_cpu_and_gpu() {
+    let mut card = filled("card", NodeKind::Rectangle, [24.0, 20.0, 64.0, 56.0], [0.2, 0.45, 0.9, 1.0]);
+    card.corner_radii = akort_design::ir::CornerRadii::uniform(10.0);
+    card.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.55),
+            offset_x: 6.0,
+            offset_y: 8.0,
+            radius: 6.0,
+            spread: 0.0,
+            show_shadow_behind_node: false,
+        },
+    });
+    card.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::InnerShadow {
+            color: ColorRgba::new(1.0, 1.0, 1.0, 0.5),
+            offset_x: 0.0,
+            offset_y: 3.0,
+            radius: 4.0,
+            spread: 0.0,
+        },
+    });
+    card.effects.push(progressive_effect(false, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
+
+    let s = Scene::board(120.0, 112.0, vec![card]);
+    let cpu = s.render(RenderBackend::Cpu);
+    let gpu = s.render(RenderBackend::Gpu);
+    assert_same_bytes("layer_with_drop_and_inner_shadow", &cpu.image, &gpu.image);
+
+    // Shadow offset (6, 8) + blur reaches below y=76; verify blurred shadow is painted there.
+    let w = cpu.image.width as usize;
+    let below_shadow = &cpu.image.pixels[(86 * w + 60) * 4..(86 * w + 60) * 4 + 4];
+    assert!(
+        below_shadow[0] < 250 || below_shadow[1] < 250 || below_shadow[2] < 250,
+        "expected drop shadow blurred below card, got {below_shadow:?}"
+    );
 }

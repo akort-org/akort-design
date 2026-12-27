@@ -451,8 +451,18 @@ impl DisplayList {
         Some(self.progressive_bg_blurs[at].1)
     }
 
+    pub fn has_progressive_bg_blurs(&self) -> bool {
+        !self.progressive_bg_blurs.is_empty()
+    }
+
     pub fn has_progressive_blurs(&self) -> bool {
         !self.progressive_layer_blurs.is_empty() || !self.progressive_bg_blurs.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_progressive_for_test(&mut self) {
+        self.progressive_layer_blurs.clear();
+        self.progressive_bg_blurs.clear();
     }
 
     pub fn reserved_bytes(&self) -> usize {

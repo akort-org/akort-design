@@ -194,8 +194,9 @@ impl Scene<'_> {
                         self.eff_scale,
                     );
                     layer.blur = self.px(f64::from(reach) + REGION_PAD_PX);
-                    for spec in bg_blurs {
-                        layer.outside = layer.outside.union(self.background_blur(spec));
+                    for (slot, spec) in bg_blurs.iter().enumerate() {
+                        let prog = dl.progressive_bg_blur(command, slot);
+                        layer.outside = layer.outside.union(self.background_blur(spec, prog));
                     }
                     stack.push(layer);
                     continue;
@@ -242,7 +243,7 @@ impl Scene<'_> {
                     entries.get_mut(layer.entry)?.bounds = layer.inside.hint();
                     layer.inside
                 }
-                drawn => self.touched(drawn),
+                drawn => self.touched_at(command, drawn),
             };
             if let Some(layer) = stack.last_mut() {
                 layer.inside = layer.inside.union(touched);

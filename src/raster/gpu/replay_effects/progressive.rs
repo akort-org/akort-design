@@ -759,3 +759,7 @@ pub(super) fn apply_progressive_bg(
         opacity,
     )
 }
+
+#[cfg(test)]
+#[path = "progressive_tests.rs"]
+mod tests;

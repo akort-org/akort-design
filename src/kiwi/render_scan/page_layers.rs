@@ -232,7 +232,9 @@ impl<'a> LayerReader<'a> {
             let is_shown = |e: &Effect| {
                 e.visible
                     && (matches!(e.kind, EffectKind::BackgroundBlur { .. })
-                        || is_glass_effect(&e.kind))
+                        || is_glass_effect(&e.kind)
+                        || crate::ir::ProgressiveBlur::of(&e.kind)
+                            .is_some_and(|pb| pb.is_background))
             };
             // The effects of an instance's content are stated in its overrides.
             self.has_glass |= node.kind == NodeKind::Instance

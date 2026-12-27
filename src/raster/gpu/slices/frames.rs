@@ -11,8 +11,8 @@ use super::canvas::{Canvas, clip_box, grown, overlap, texels};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd};
-use crate::raster::effects::{FADED_LAYER_PAD, isolated_layer_blur_px};
+use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd, ProgressiveBlurSpec};
+use crate::raster::effects::{FADED_LAYER_PAD, isolated_layer_blur_px, progressive_blur_px};
 use crate::raster::layer_bounds::LayerBounds;
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
@@ -40,12 +40,23 @@ pub(super) fn mask_bytes() -> u64 {
     (mask + depth) * u64::from(MSAA_SAMPLES) + 3 * mask
 }
 
-/// Bytes per texel of what a background blur opens for the canvas behind it: its samples and twice as many for the cells of the blur, of which there are at most as many as texels; or the frames of the page behind an export, if those take more.
+/// Bytes per canvas texel for the two 4x-density (1024-cell/tile) ping-pong textures of a progressive blur.
+pub(super) fn progressive_cells_bytes() -> u64 {
+    let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
+    8 * samples
+}
+
+/// Bytes per texel of what a background blur opens for the canvas behind it: its samples and twice as many for the cells of the blur (4x per side-squared for progressive 1024-cell tiles), or the frames of the page behind an export if those take more.
 fn backdrop_bytes(dl: &DisplayList) -> u64 {
     let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
     let page = dl.underlay.as_deref();
     let page = page.map_or(0, |page| (1 + deepest_layer(page)) * frame_bytes());
-    page.max(3 * samples)
+    let cells = if !dl.has_progressive_bg_blurs() {
+        3 * samples
+    } else {
+        samples + progressive_cells_bytes()
+    };
+    page.max(cells)
 }
 
 /// Most layers that are open at a time.
@@ -112,7 +123,7 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
     let mut effects = 0_u64;
     let mut glass_tile = 0_u64;
     let mut isolated_blurred: Vec<bool> = Vec::new();
-    for cmd in &dl.commands {
+    for (at, cmd) in dl.commands.iter().enumerate() {
         match cmd {
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius,
@@ -122,6 +133,9 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
                 isolated_blurred.push(layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0));
                 if !bg_blurs.is_empty() {
                     effects = effects.max(frame_bytes() + backdrop_bytes(dl));
+                }
+                if dl.progressive_layer_blur(at).is_some() {
+                    effects = effects.max(progressive_cells_bytes());
                 }
             }
             PaintCmd::PopIsolatedLayer => {
@@ -210,6 +224,8 @@ pub(super) struct Layer {
     /// What the clips around it leave of `region`.
     pub(super) visible: FrameArea,
     pub(super) below: Below,
+    /// True when the layer uses a progressive 1024-cell-per-tile blur (2x per side, 4x cell count).
+    pub(super) is_progressive: bool,
 }
 
 /// An effect that computes more texels than it shows.
@@ -223,6 +239,8 @@ pub(super) struct Spill {
     pub(super) reach: u32,
     /// Bytes per texel of the frame over `region` that it is drawn into first, if it is one that a layer lies over.
     pub(super) copy: u64,
+    /// True when a progressive background blur builds a 1024-cell-per-tile table (2x per side).
+    pub(super) is_progressive: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -283,6 +301,7 @@ impl OpenFrame {
             visible: overlap(region, self.visible()),
             reach,
             copy: 0,
+            is_progressive: false,
         }
     }
 }
@@ -367,11 +386,19 @@ impl Frames {
         let frame = open.last_mut()?;
         let identity = Transform2D::identity();
         let whole = self.canvas;
-        let glass = |frame: &OpenFrame, spec: &BgBlurSpec| {
+        let glass = |frame: &OpenFrame, spec: &BgBlurSpec, prog: Option<ProgressiveBlurSpec>| {
             let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
-            frame.spill(shape, canvas.backdrop_reach(spec.radius))
+            let reach = match prog {
+                Some(pspec) => progressive_blur_px(canvas.kernel, pspec, canvas.eff_scale),
+                None => canvas.backdrop_reach(spec.radius),
+            };
+            Spill {
+                is_progressive: prog.is_some(),
+                ..frame.spill(shape, reach)
+            }
         };
         let mut below = Below::Nothing;
+        let mut is_progressive_layer = false;
         let mut opened = match cmd {
             PaintCmd::PushClip {
                 path,
@@ -393,10 +420,12 @@ impl Frames {
                 ..
             } => {
                 // It is drawn from pictures of its own, so its frame holds only what shows.
+                let prog_layer = dl.progressive_layer_blur(command);
+                is_progressive_layer = prog_layer.is_some();
                 let reach = isolated_layer_blur_px(
                     canvas.kernel,
                     *layer_blur_radius,
-                    dl.progressive_layer_blur(command),
+                    prog_layer,
                     canvas.eff_scale,
                 );
                 let region = if bg_blurs.is_empty() {
@@ -413,13 +442,17 @@ impl Frames {
                 } else {
                     0
                 };
-                let glass = |spec| Spill {
-                    copy,
-                    ..glass(frame, spec)
-                };
+                let bg_spills = bg_blurs
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, spec)| Spill {
+                        copy,
+                        ..glass(frame, spec, dl.progressive_bg_blur(command, slot))
+                    })
+                    .collect();
                 OpenFrame {
                     is_blurred: frame.is_blurred || reach > 0,
-                    background_blurs: bg_blurs.iter().map(glass).collect(),
+                    background_blurs: bg_spills,
                     ..OpenFrame::over(region)
                 }
             }
@@ -454,7 +487,11 @@ impl Frames {
                 match cmd {
                     PaintCmd::BeginMaskContent => self.steps.push((command, Step::MaskContent)),
                     PaintCmd::BackgroundBlur { spec, .. } => {
-                        let spill = Step::BackgroundBlur(glass(frame, spec));
+                        let spill = Step::BackgroundBlur(glass(
+                            frame,
+                            spec,
+                            dl.progressive_bg_blur(command, 0),
+                        ));
                         self.steps.push((command, spill));
                     }
                     PaintCmd::Glass { spec, .. } => {
@@ -511,6 +548,7 @@ impl Frames {
             region: opened.region,
             visible,
             below,
+            is_progressive: is_progressive_layer,
         });
         open.push(opened);
         Some(())

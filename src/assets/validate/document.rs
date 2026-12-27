@@ -474,7 +474,12 @@ fn check_effect(effect: &Effect, ctx: &str) -> DesignResult<()> {
         EffectKind::LayerBlur { radius } | EffectKind::BackgroundBlur { radius } => {
             check_finite(*radius, ctx)?;
         }
-        EffectKind::Exotic { .. } => {}
+        EffectKind::Exotic { .. } => {
+            if let Some(pb) = crate::ir::ProgressiveBlur::of(&effect.kind) {
+                check_finite(pb.start_radius, ctx)?;
+                check_finite(pb.end_radius, ctx)?;
+            }
+        }
     }
     Ok(())
 }

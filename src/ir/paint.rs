@@ -546,7 +546,8 @@ impl EffectKind {
             | Self::InnerShadow { radius, .. }
             | Self::LayerBlur { radius }
             | Self::BackgroundBlur { radius } => *radius > MAX_BLUR_RADIUS,
-            Self::Exotic { .. } => false,
+            Self::Exotic { .. } => crate::ir::ProgressiveBlur::of(self)
+                .is_some_and(|pb| pb.max_radius() > MAX_BLUR_RADIUS),
         }
     }
 
@@ -560,7 +561,15 @@ impl EffectKind {
                     *radius = MAX_BLUR_RADIUS;
                 }
             }
-            Self::Exotic { .. } => {}
+            Self::Exotic { .. } => {
+                if let Some(mut pb) = crate::ir::ProgressiveBlur::of(self)
+                    && pb.max_radius() > MAX_BLUR_RADIUS
+                {
+                    pb.start_radius = pb.start_radius.min(MAX_BLUR_RADIUS);
+                    pb.end_radius = pb.end_radius.min(MAX_BLUR_RADIUS);
+                    *self = pb.into_effect();
+                }
+            }
         }
     }
 

@@ -59,7 +59,7 @@ pub(crate) fn drawn_mask(node: &NodeRecord) -> Option<NodeRecord> {
         matches!(
             kind,
             EffectKind::DropShadow { .. } | EffectKind::LayerBlur { .. }
-        )
+        ) || crate::ir::ProgressiveBlur::of(kind).is_some_and(|pb| !pb.is_background)
     };
     let reaches_out = visible_strokes(node).any(|stroke| stroke.align != StrokeAlign::Inside);
     let has_strokes = visible_strokes(node).next().is_some();

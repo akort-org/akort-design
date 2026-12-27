@@ -2,7 +2,10 @@
 
 use super::super::replay_state::FrameArea;
 use super::canvas::{grown, hull, overlap, texels};
-use super::frames::{Below, Frames, Layer, Spill, Step, frame_bytes, mask_bytes, pixel_bytes};
+use super::frames::{
+    Below, Frames, Layer, Spill, Step, frame_bytes, mask_bytes, pixel_bytes,
+    progressive_cells_bytes,
+};
 use crate::error::DesignResult;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -65,7 +68,7 @@ pub(in crate::raster::gpu) struct Needs {
     pub(in crate::raster::gpu) root: FrameArea,
     held: Held,
     /// Longest side of a layer or of what an effect computes.
-    pub(super) longest: u32,
+    pub(in crate::raster::gpu) longest: u32,
     /// Sorted by command.
     needs: Vec<(usize, Need)>,
     _reservation: MemoryReservation,
@@ -168,7 +171,12 @@ impl Needs {
 
     fn open(&mut self, layer: Layer, closed: Open, below: &mut Open, command: usize) {
         let area = closed.need;
-        let per_texel = frame_bytes();
+        let per_texel = frame_bytes()
+            + if layer.is_progressive {
+                progressive_cells_bytes()
+            } else {
+                0
+            };
         if layer.below == Below::SameFrame {
             below.need = joined(below.need, area);
             below.held.add_same_size(per_texel, closed.held);
@@ -176,7 +184,12 @@ impl Needs {
             if layer.below == Below::Pixels {
                 below.need = joined(below.need, area);
             }
-            self.longest = self.longest.max(longest_side(area));
+            let side = if layer.is_progressive && !area.is_empty() {
+                longest_side(area).saturating_mul(2).saturating_add(128)
+            } else {
+                longest_side(area)
+            };
+            self.longest = self.longest.max(side);
             below.held.add(closed.held.with(texels(area), per_texel));
         }
         let need = if area.is_empty() {
@@ -194,6 +207,10 @@ impl Needs {
         };
         let seen = overlap(top.need, spill.visible);
         let read = self.compute(spill.reach, seen, spill.region);
+        if spill.is_progressive && !seen.is_empty() {
+            let side = longest_side(seen).saturating_mul(2).saturating_add(128);
+            self.longest = self.longest.max(side);
+        }
         let mut bytes = texels(read).saturating_mul(per_texel);
         if spill.copy > 0 {
             let copied = texels(overlap(joined(top.need, read), spill.region));
@@ -227,7 +244,7 @@ impl Needs {
     }
 
     /// Bytes of all frames that are open at the same time, at most, over a root of `size`.
-    pub(super) fn bytes(&self, size: [u32; 2]) -> u64 {
+    pub(in crate::raster::gpu) fn bytes(&self, size: [u32; 2]) -> u64 {
         self.held.with(texels(FrameArea::full(size)), frame_bytes())
     }
 }

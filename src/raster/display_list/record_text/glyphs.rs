@@ -542,7 +542,7 @@ pub(super) fn record_preserved_glyphs(
     let active_overrides = node.text_style_overrides.as_deref().or(style_overrides);
     let (marker_colors, _marker_colors_res) =
         resolve_marker_colors(ctx, text, glyphs, active_overrides)?;
-    let mut missing_marker_styles: Vec<u32> = Vec::new();
+    let mut missing_marker_styles = MissingMarkerStyles::default();
     enum PreparedGlyph<'g> {
         Emoji(&'g [u32], [f32; 4], Transform, f32),
         Placed(PathId, Transform, Option<ColorRgba>),
@@ -571,21 +571,15 @@ pub(super) fn record_preserved_glyphs(
         });
         let run_color = match (glyph.first_character, glyph.style_id) {
             (Some(_), _) => text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style)),
-            (None, Some(id)) if id != 0 => match marker_colors
-                .binary_search_by_key(&id, |&(s, _)| s)
-            {
-                Ok(pos) => marker_colors[pos].1,
-                Err(_) => {
-                    if !missing_marker_styles.contains(&id) {
-                        missing_marker_styles.push(id);
-                        let message = format!(
-                            "text style {id} of a stored list marker is not in the override table; painted like the node"
-                        );
-                        ctx.emit_diag("StoredListMarkerStyleMissing", node.id.as_str(), message)?;
+            (None, Some(id)) if id != 0 => {
+                match marker_colors.binary_search_by_key(&id, |&(s, _)| s) {
+                    Ok(pos) => marker_colors[pos].1,
+                    Err(_) => {
+                        missing_marker_styles.record(id);
+                        None
                     }
-                    None
                 }
-            },
+            }
             _ => None,
         };
 
@@ -701,6 +695,7 @@ pub(super) fn record_preserved_glyphs(
     if drawn == 0 && unreadable {
         return Ok(false);
     }
+    missing_marker_styles.emit(ctx, node.id.as_str())?;
     let layers = if let Some(rects) = stored_decorations {
         collect_stored_decorations(ctx, draw, rects, &styled_glyphs)?
     } else {
@@ -789,6 +784,63 @@ impl OutlinePen for SkiaOutlinePen {
 }
 
 type MarkerColors = Vec<(u32, Option<ColorRgba>)>;
+
+#[derive(Default)]
+struct MissingMarkerStyles {
+    count: usize,
+    samples: [u32; 8],
+    sample_len: usize,
+    more_ids: bool,
+}
+
+impl MissingMarkerStyles {
+    fn record(&mut self, id: u32) {
+        self.count += 1;
+        if !self.samples[..self.sample_len].contains(&id) {
+            if self.sample_len < self.samples.len() {
+                self.samples[self.sample_len] = id;
+                self.sample_len += 1;
+            } else {
+                self.more_ids = true;
+            }
+        }
+    }
+
+    fn emit(&self, ctx: &mut RecordContext<'_>, node_id: &str) -> DesignResult<()> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let message = if self.sample_len == 1 && !self.more_ids {
+            let id = self.samples[0];
+            if self.count == 1 {
+                format!(
+                    "text style {id} of a stored list marker is not in the override table; painted like the node"
+                )
+            } else {
+                format!(
+                    "text style {id} of {} stored list markers is not in the override table; painted like the node",
+                    self.count
+                )
+            }
+        } else {
+            let mut ids = String::new();
+            for (i, id) in self.samples[..self.sample_len].iter().enumerate() {
+                if i > 0 {
+                    ids.push_str(", ");
+                }
+                let _ = std::fmt::Write::write_fmt(&mut ids, format_args!("{id}"));
+            }
+            if self.more_ids {
+                ids.push_str(", ...");
+            }
+            format!(
+                "{} stored list markers reference text styles not in the override table (first: {ids}); painted like the node",
+                self.count
+            )
+        };
+        ctx.emit_diag("StoredListMarkerStyleMissing", node_id, message)
+    }
+}
 
 /// Resolves `styleOverrideTable` paint overrides once per node when a stored marker uses one.
 fn resolve_marker_colors(

@@ -627,3 +627,38 @@ fn stored_list_markers_resolve_style_id_on_competing_baselines() {
         "{colors:?}"
     );
 }
+
+#[test]
+fn many_unknown_marker_style_ids_emit_one_summary_in_linear_time() {
+    const COUNT: u32 = 50_000;
+    let text = plain("a");
+    let glyphs: Vec<_> = (1..=COUNT)
+        .map(|id| DerivedTextGlyph {
+            commands_blob: 7,
+            position_x: Some(2.0),
+            position_y: Some(15.0),
+            font_size: 14.0,
+            first_character: None,
+            style_id: Some(id),
+            ..DerivedTextGlyph::default()
+        })
+        .collect();
+    let node = text_node(&text);
+    let doc = stored_doc(&text, glyphs, &[]);
+    let started = std::time::Instant::now();
+    let list = record_node(&doc, &stored_view("t1"), &node, "t1");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "took {elapsed:?}"
+    );
+    let missing: Vec<_> = list
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "StoredListMarkerStyleMissing")
+        .collect();
+    assert_eq!(missing.len(), 1, "got {} diagnostics", missing.len());
+    let msg = &missing[0].message;
+    assert!(msg.contains("50000"), "{msg}");
+    assert!(msg.contains("1, 2, 3, 4, 5, 6, 7, 8, ..."), "{msg}");
+}

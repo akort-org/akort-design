@@ -1,5 +1,6 @@
 mod blend;
 pub mod curve;
+pub mod glass;
 pub mod gradient;
 pub mod image_levels;
 pub mod lattice;

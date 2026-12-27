@@ -1,0 +1,270 @@
+use super::*;
+use crate::raster::exact::resolve::{PASS_COUNT, blend_passes, pass_store};
+use crate::raster::exact::store::over;
+
+fn base_params() -> GlassParams {
+    GlassParams {
+        size: [84.0, 72.0],
+        corner_radius: 24.0,
+        depth: 20.0,
+        refraction: 0.8,
+        dispersion: 0.0,
+        light: 0.0,
+        angle_deg: 45.0,
+        frost: 0.0,
+        bevel: 0.0,
+        reflection: 0.0,
+    }
+}
+
+#[test]
+fn portable_math_matches_ieee_and_handles_extremes() {
+    for &v in &[1.0_f32, 0.25, 0.5, 2.0, 3.0, 16.0, 1e-20, 1e20, 0.999_999] {
+        let exact = sqrt_exact(v);
+        let ieee = v.sqrt();
+        assert_eq!(exact.to_bits(), ieee.to_bits(), "sqrt({v})");
+    }
+    assert_eq!(sqrt_exact(0.0), 0.0);
+    assert_eq!(sqrt_exact(-4.0), 0.0);
+    assert_eq!(sqrt_exact(1e-40), 0.0);
+
+    for &(n, d) in &[(1.0_f32, 3.0), (5.0, 20.0), (0.3, 0.7), (1e-10, 1.0)] {
+        let r = ratio_exact(n, d);
+        assert!((r - (n / d)).abs() <= 1e-6, "ratio({n}, {d}) = {r}");
+    }
+    assert_eq!(ratio_exact(0.0, 10.0), 0.0);
+    assert_eq!(ratio_exact(20.0, 10.0), 1.0);
+    assert_eq!(ratio_exact(5.0, 0.0), 0.0);
+
+    assert!((hypot_exact(3.0, 4.0) - 5.0).abs() < 1e-6);
+    assert!((hypot_exact(3e20, 4e20) - 5e20).abs() < 1e15);
+    assert_eq!(hypot_exact(0.0, 0.0), 0.0);
+}
+
+#[test]
+fn lattice_params_match_verify_all() {
+    let cases = [
+        ("gl-plain", 84.0, 72.0, 20.0, 0.0, 0.0, 0.0, 256, 508, 504, 0.992188, 1.968750),
+        ("gl3-d10", 84.0, 72.0, 10.0, 0.8, 0.0, 0.0, 256, 478, 449, 0.933594, 1.753906),
+        ("gl-refract", 84.0, 72.0, 20.0, 0.8, 0.0, 0.0, 512, 904, 809, 1.765625, 3.160156),
+        ("gl-depth60", 84.0, 72.0, 60.0, 0.8, 0.0, 0.0, 512, 831, 699, 1.623047, 2.730469),
+        ("gl-frost", 84.0, 72.0, 20.0, 0.0, 0.0, 8.0, 256, 482, 455, 7.531250, 14.218750),
+        ("gl-all", 84.0, 72.0, 20.0, 0.6, 0.3, 3.0, 512, 909, 817, 5.326172, 9.574219),
+    ];
+    for (name, w, h, depth, refr, ca, frost, n_cap, m1, m2, r1, r2) in cases {
+        let p = GlassParams {
+            size: [w, h],
+            depth,
+            refraction: refr,
+            dispersion: ca,
+            frost,
+            ..base_params()
+        };
+        let l1 = GlassLattice::new(p, 2.0);
+        let l2 = GlassLattice::new(p, 4.0);
+        assert_eq!((l1.n_cap, l1.m_2n), (n_cap, m1), "{name} @1x");
+        assert_eq!((l2.n_cap, l2.m_2n), (n_cap, m2), "{name} @2x");
+        assert!((l1.r_tent - r1).abs() < 1e-5, "{name} @1x r_tent={}", l1.r_tent);
+        assert!((l2.r_tent - r2).abs() < 1e-5, "{name} @2x r_tent={}", l2.r_tent);
+    }
+}
+
+#[test]
+fn sdf_normal_refraction_and_light_match_verify_all() {
+    let p = GlassParams {
+        light: 0.5,
+        angle_deg: 45.0,
+        ..base_params()
+    };
+    let light_dir = p.light_dir();
+    let pts = [
+        (0.5, 36.0, -0.5, 0.5, [-1.0, 0.0], 14.6432048, 0.0168048),
+        (5.0, 36.0, -5.0, 5.0, [-1.0, 0.0], 5.8456715, 0.0099437),
+        (19.5, 36.0, -19.5, 19.5, [-1.0, 0.0], 0.0000395, 0.0000110),
+        (25.0, 36.0, -25.0, 25.0, [-1.0, 0.0], 0.0, 0.0),
+        (4.0, 4.0, 4.2842712, 0.0, [-0.7071068, -0.7071068], 16.0, 0.0),
+        (10.0, 10.0, -4.2010101, 4.2010101, [-0.7071068, -0.7071068], 7.0099936, 0.0),
+        (42.0, 36.0, -36.0, 36.0, [0.0, 0.0], 0.0, 0.0),
+        (80.0, 68.0, 4.2842712, 0.0, [0.7071068, 0.7071068], 16.0, 0.0),
+    ];
+    for (x, y, exp_sdf, exp_d, exp_n, exp_mag, exp_lt) in pts {
+        let (sdf, d, n) = sdf_and_out_normal(x, y, 84.0, 72.0, 24.0, 24.0);
+        assert!((sdf - exp_sdf).abs() < 1e-5, "({x},{y}) sdf={sdf}");
+        assert!((d - exp_d).abs() < 1e-5, "({x},{y}) d={d}");
+        assert!((n[0] - exp_n[0]).abs() < 1e-5 && (n[1] - exp_n[1]).abs() < 1e-5);
+        let mag = refraction_magnitude(d, 20.0, 0.8, 0.0);
+        assert!((mag - exp_mag).abs() < 1e-4, "({x},{y}) mag={mag}");
+        let t = (1.0 - ratio_exact(d, 20.0)).clamp(0.0, 1.0);
+        let lt = specular_light(t, n, 0.5, light_dir);
+        assert!((lt - exp_lt).abs() < 1e-5, "({x},{y}) lt={lt}");
+    }
+
+    // Sharp box (r=0) keeps rounded outward normal with R_n = D = 20.
+    let (sdf, d, n) = sdf_and_out_normal(5.0, 5.0, 84.0, 72.0, 0.0, 20.0);
+    assert!((sdf + 5.0).abs() < 1e-5 && (d - 5.0).abs() < 1e-5);
+    assert!((n[0] + 0.7071068).abs() < 1e-5 && (n[1] + 0.7071068).abs() < 1e-5);
+
+    // Bevel B=10, D=20, refr=0.8.
+    for (d_val, exp_mag) in [
+        (0.0, 3.2),
+        (2.0, 3.2),
+        (3.0, 3.2),
+        (6.5, 9.6),
+        (10.0, 16.0),
+        (15.0, 5.8456715),
+        (30.0, 0.0),
+    ] {
+        let mag = refraction_magnitude(d_val, 20.0, 0.8, 10.0);
+        assert!((mag - exp_mag).abs() < 1e-4, "bevel d={d_val}: {mag}");
+    }
+}
+
+#[test]
+fn dispersion_spectrum_sums_to_one_per_channel() {
+    let mut sums = [0.0_f64; 4];
+    for tap in &DISPERSION_SPECTRUM {
+        for c in 0..4 {
+            sums[c] += f64::from(tap.weights[c]);
+        }
+    }
+    for (c, sum) in sums.iter().enumerate() {
+        assert!((sum - 1.0).abs() < 1e-6, "channel {c} sum = {sum}");
+    }
+    assert!((DISPERSION_SPECTRUM[0].factor + 0.18).abs() < 1e-6);
+    assert!((DISPERSION_SPECTRUM[9].factor).abs() < 1e-6);
+    assert!((DISPERSION_SPECTRUM[18].factor - 0.18).abs() < 1e-6);
+}
+
+#[test]
+fn direct_blur_keeps_flat_colour_and_reproduces_step_edge() {
+    let p = GlassParams {
+        size: [80.0, 72.0],
+        corner_radius: 0.0,
+        depth: 20.0,
+        refraction: 0.0,
+        frost: 8.0,
+        ..base_params()
+    };
+    let lattice = GlassLattice::new(p, 4.0);
+    let taps = lattice.tent_taps();
+    let color = [200, 100, 37, 255];
+    let src = vec![color; 128 * 128];
+    let half = blur_direct_h(&src, [128, 128], 0, 24, 12, &taps, FigmaRounding::Export);
+    let out = blur_direct_v(&half, [12, 128], 0, 24, 12, &taps, FigmaRounding::Export);
+    assert!(out.iter().all(|&px| px == color));
+
+    // Step edge from black to white at x = 64 produces a smooth monotone ramp.
+    let mut step = vec![[0, 0, 0, 255]; 128 * 4];
+    for y in 0..4 {
+        for x in 64..128 {
+            step[y * 128 + x] = [255, 255, 255, 255];
+        }
+    }
+    let blurred = blur_direct_h(&step, [128, 4], 0, 16, 32, &taps, FigmaRounding::Export);
+    let row = &blurred[0..32];
+    assert_eq!(row[0][0], 0);
+    assert_eq!(row[31][0], 255);
+    assert!(row.windows(2).all(|w| w[0][0] <= w[1][0]));
+}
+
+#[test]
+fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
+    // Reproduces gl-refract @1x (x=276, y=834, w=84, h=72, r=24, fill=white 10%).
+    let p = base_params();
+    let lattice = GlassLattice::new(p, 2.0);
+    let taps = lattice.tent_taps();
+    let (x0, y0) = (276_i32, 834_i32);
+    let xform = GlassTransform {
+        inv_row0: [0.5, 0.0, -(x0 as f32)],
+        inv_row1: [0.0, 0.5, -(y0 as f32)],
+        fwd_linear: [2.0, 0.0, 0.0, 2.0],
+    };
+    let bar_color = |x_des: f64| -> [u8; 4] {
+        let lx = x_des - f64::from(x0);
+        if !(-6.0..90.0).contains(&lx) {
+            return [255, 255, 255, 255];
+        }
+        match ((lx - 2.0) / 8.0).floor() as i64 % 4 {
+            1 | -3 => [0, 0, 0, 255],
+            3 | -1 => [255, 0, 0, 255],
+            _ => [255, 255, 255, 255],
+        }
+    };
+    // Check mid-height x=276+2 (inside left refraction rim: should pull black bar from right).
+    let px_x = x0 + 2;
+    let px_y = y0 + 36;
+    let fill = [25, 25, 25, 25];
+    let mut pass_rgb = [[0_u8; PASS_COUNT]; 3];
+    for pass in 0..PASS_COUNT {
+        let mut sub = [[0_u8; 4]; 3];
+        for (i, (dx, dy)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+            let rx = 2 * px_x + dx;
+            let ry = 2 * px_y + dy;
+            let tx = rx.div_euclid(512);
+            let ty = ry.div_euclid(512);
+            let [scale, shift] = lattice.placement(i64::from(tx), 0, pass);
+            let side = lattice.picture_side() as usize;
+            let six = f64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][0]) / 16.0;
+            let row_src: Vec<[u8; 4]> = (0..side)
+                .map(|q| {
+                    let x_canvas = (q as f64 + six - shift) / scale;
+                    bar_color(x_canvas / 2.0)
+                })
+                .collect();
+            let h_out = blur_direct_h(
+                &row_src,
+                [side, 1],
+                0,
+                0,
+                lattice.n_cap as usize,
+                &taps,
+                FigmaRounding::Export,
+            );
+            let sample = evaluate_glass_sample(
+                [rx, ry],
+                [tx, ty],
+                pass,
+                &p,
+                lattice,
+                xform,
+                &h_out,
+                [lattice.n_cap as usize, 1],
+                [0, 0],
+                FigmaRounding::Export,
+            );
+            // Notice: tile y is constant in 1D scene, so cell_origin y = cy would sample row 0.
+            let _ = sample;
+            // Use cell_origin y so row 0 is hit at any cy.
+            let cy = tile_sample_coord(
+                ry,
+                ty,
+                0.0,
+                lattice.inv_cell_size_f32(),
+                lattice.half_n_minus_half(),
+            )
+            .0;
+            let s2 = evaluate_glass_sample(
+                [rx, ry],
+                [tx, ty],
+                pass,
+                &p,
+                lattice,
+                xform,
+                &h_out,
+                [lattice.n_cap as usize, 1],
+                [0, cy],
+                FigmaRounding::Export,
+            );
+            let comp = over(fill, s2);
+            for ch in 0..3 {
+                sub[ch][i] = comp[ch];
+            }
+        }
+        for ch in 0..3 {
+            pass_rgb[ch][pass] = pass_store(sub[ch], FigmaRounding::Export);
+        }
+    }
+    let final_rgb = pass_rgb.map(blend_passes);
+    // At x=278 (gl-refract @1x left rim), Figma has [25, 25, 25] (refracted black bar + 10% white).
+    assert_eq!(final_rgb, [25, 25, 25]);
+}

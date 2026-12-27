@@ -151,3 +151,23 @@ fn a_text_blurs_its_box_and_sees_what_its_letters_touch() {
     let found = blur_boxes(&node("n", NodeKind::Text, BOX, &[]), frame, wide);
     assert_eq!(found, ([20.0, 62.0, 162.0, 122.0], Some(wide)));
 }
+
+/// `bb-rot` in Figma's `BL3-glass` is up to two levels off.
+#[test]
+fn only_a_turned_blur_is_reported_as_such() {
+    let reports = |degrees: f32| {
+        let mut root = blurred(&["a"]);
+        root.fills = vec![solid(0.01)];
+        root.rotation = degrees;
+        let (list, _) = record(vec![root, rect("a", [0.0, 0.0, 10.0, 10.0], 1.0)]);
+        let found = list.diagnostics.iter();
+        let found = found.filter(|diag| diag.code == "BlurKernelApproximation");
+        found.map(|diag| diag.message.clone()).collect::<Vec<_>>()
+    };
+    for upright in [0.0, 90.0, 180.0] {
+        assert_eq!(reports(upright), [""; 0], "{upright}");
+    }
+    let turned = reports(12.0);
+    assert_eq!(turned.len(), 1, "{turned:?}");
+    assert!(turned[0].contains("is turned"), "{turned:?}");
+}

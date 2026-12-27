@@ -74,7 +74,13 @@ pub(super) fn collect_background_blurs(
     };
     let is_in_round_clip = ctx.builder.has_open_round_clip();
     for (effect, radius) in visible_background_blurs(node) {
-        if !is_exact_radius(radius) {
+        if !is_upright_glass(transform) {
+            let message = format!(
+                "effect {} (background blur) is turned, and the grid that Figma blurs behind a turned layer is not known",
+                effect + 1
+            );
+            ctx.emit_diag("BlurKernelApproximation", node.id.as_str(), message)?;
+        } else if !is_exact_radius(radius) {
             report_gaussian(ctx, node, effect)?;
         }
     }

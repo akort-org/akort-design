@@ -35,6 +35,9 @@ impl VisibleRows {
             .iter()
             .map(|cmd| match cmd {
                 PaintCmd::BackgroundBlur { spec, .. } => behind(spec.radius),
+                PaintCmd::Glass { spec, .. } => {
+                    spec.params.backdrop_reach_canvas(eff_scale).ceil() as i64 + 1
+                }
                 PaintCmd::PushIsolatedLayer {
                     layer_blur_radius,
                     bg_blurs,

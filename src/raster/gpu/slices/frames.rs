@@ -7,7 +7,7 @@ use super::super::pipelines::MSAA_SAMPLES;
 use super::super::replay_effects::MASK_GROUP_PAD;
 use super::super::replay_state::FrameArea;
 use super::boxes::CommandBoxes;
-use super::canvas::{Canvas, clip_box, overlap, texels};
+use super::canvas::{Canvas, clip_box, grown, overlap, texels};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -113,7 +113,7 @@ fn closes_layer(cmd: &PaintCmd) -> bool {
 fn most_background_blurs(cmd: &PaintCmd) -> usize {
     match cmd {
         PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs.len(),
-        PaintCmd::BackgroundBlur { .. } => 1,
+        PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. } => 1,
         _ => 0,
     }
 }
@@ -379,6 +379,17 @@ impl Frames {
                     PaintCmd::BackgroundBlur { spec, .. } => {
                         let spill = Step::BackgroundBlur(glass(frame, spec));
                         self.steps.push((command, spill));
+                    }
+                    PaintCmd::Glass { spec, .. } => {
+                        let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
+                        let reach = canvas.glass_reach(spec);
+                        let spill = Spill {
+                            region: overlap(grown(shape, reach), frame.region),
+                            visible: overlap(overlap(shape, frame.region), frame.visible()),
+                            reach,
+                            copy: 0,
+                        };
+                        self.steps.push((command, Step::BackgroundBlur(spill)));
                     }
                     PaintCmd::FillBoolean { bool_id, .. } => {
                         let area = canvas.boolean_box(dl, *bool_id, 0.0);

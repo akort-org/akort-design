@@ -3,7 +3,7 @@
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BlendMode, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta,
-    Paint, PaintKind, Transform2D, UnloadedLayer,
+    Paint, PaintKind, Transform2D, UnloadedLayer, is_glass_effect,
 };
 use crate::layout::{
     ResolvedOccurrence, compute_transformed_render_bounds, resolve_occurrence,
@@ -188,6 +188,18 @@ fn upright_box(path: &PathData, ts: Transform2D) -> Option<[f32; 4]> {
     })
 }
 
+fn glass_scene_reach(ts: Transform2D, reach_design: f64) -> f32 {
+    let sx = f64::from(ts.m00).hypot(f64::from(ts.m10));
+    let sy = f64::from(ts.m01).hypot(f64::from(ts.m11));
+    let scale = sx.max(sy).max(1.0);
+    let scaled = reach_design * scale;
+    if scaled.is_finite() {
+        scaled as f32
+    } else {
+        0.0
+    }
+}
+
 /// The blurs that may see below the export.
 fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
     let (mut boxes, mut is_over_content) = (Vec::new(), false);
@@ -196,6 +208,28 @@ fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
         let specs = match cmd {
             PaintCmd::BackgroundBlur { spec, .. } => std::slice::from_ref(spec),
             PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs,
+            PaintCmd::Glass { spec, .. } => {
+                if let Some(path) = ctx.builder.path(spec.path) {
+                    let [x0, y0, x1, y1] = path.bounds;
+                    let (min_x, min_y, max_x, max_y) =
+                        transformed_rect_aabb(spec.transform, x0, y0, x1, y1);
+                    let reach =
+                        glass_scene_reach(spec.transform, spec.params.backdrop_reach_design());
+                    let local = [
+                        min_x - reach,
+                        min_y - reach,
+                        max_x + reach,
+                        max_y + reach,
+                    ];
+                    boxes.push(BlurBox {
+                        bounds: [local[0] + x, local[1] + y, local[2] + x, local[3] + y],
+                        is_over_content,
+                        is_backed: grounds.hide_the_page(local),
+                    });
+                }
+                grounds.follow(cmd, &ctx.builder);
+                continue;
+            }
             PaintCmd::BeginSubtree { .. } => continue,
             PaintCmd::PushPassThroughLayer { .. } => {
                 grounds.follow(cmd, &ctx.builder);
@@ -476,7 +510,9 @@ fn keep_sibling(
     // The underlay is no larger than the export, so a layer blur would miss what lies beside it.
     let [x0, y0, x1, y1] = common(bounds, export);
     let sticks_out = [x0, y0, x1, y1] != bounds;
-    let is_glass = |e: &EffectKind| matches!(e, EffectKind::BackgroundBlur { .. });
+    let is_glass = |e: &EffectKind| {
+        matches!(e, EffectKind::BackgroundBlur { .. }) || is_glass_effect(e)
+    };
     let is_blur = |e: &EffectKind| matches!(e, EffectKind::LayerBlur { .. });
     if holds_effect(ctx, &sibling, is_glass) || (sticks_out && holds_effect(ctx, &sibling, is_blur))
     {
@@ -503,7 +539,7 @@ fn report_more_than_fills(
         matches!(
             e,
             EffectKind::BackgroundBlur { .. } | EffectKind::LayerBlur { .. }
-        )
+        ) || is_glass_effect(e)
     });
     let casts = has(|e| matches!(e, EffectKind::DropShadow { .. }));
     // Those of other nodes lie over the children.

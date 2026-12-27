@@ -224,6 +224,7 @@ pub(super) struct RecordPlan {
     styles: [Option<u32>; 4],
     plain_shapes: [Option<u32>; PLAIN_SHAPES.len()],
     background_blur: Option<u32>,
+    glass: Option<u32>,
     pub(super) removed: Option<u32>,
 }
 
@@ -319,6 +320,10 @@ impl RecordPlan {
                 .field_of("Effect", "type")
                 .and_then(type_name)
                 .and_then(|name| schema.enum_value(name, "BACKGROUND_BLUR")),
+            glass: schema
+                .field_of("Effect", "type")
+                .and_then(type_name)
+                .and_then(|name| schema.enum_value(name, "GLASS")),
             removed: enum_id("phase", "REMOVED"),
         })
     }
@@ -525,7 +530,8 @@ impl<'i, 's> RefWalker<'_, 'i, 's> {
         }
         if plan.role == Role::EffectType && has_effects {
             let kind = Some(r.read_var_uint()?);
-            self.blurs_backdrop |= kind == self.plan.background_blur;
+            self.blurs_backdrop |=
+                kind == self.plan.background_blur || kind == self.plan.glass;
             return Ok(());
         }
         let kiwi = index.kiwi_field(field);

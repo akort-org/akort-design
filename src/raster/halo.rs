@@ -1,12 +1,17 @@
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    AkDesignDocument, BlendMode, BlurKernel, EffectKind, MaskKind, NodeId, NodeKind, OccurrenceId,
-    ResolvedView,
+    AkDesignDocument, BlendMode, BlurKernel, EffectKind, GlassEffect, MaskKind, NodeId, NodeKind,
+    OccurrenceId, ResolvedView,
+};
+use crate::kiwi::schema_table::{
+    KiwiSchema, decode_binary_schema_with_limits, try_default_fig_schema,
 };
 use crate::layout::{resolve_occurrence, resolve_root_occurrence};
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 
 use super::effects::layer_blur_px;
+use super::exact::glass::GlassParams;
 use super::is_active_sibling_mask;
 
 const MAX_HALO_WALK_DEPTH: usize = 512;
@@ -32,6 +37,7 @@ struct HaloWalker<'a> {
     kernel: BlurKernel,
     visiting: BTreeSet<OccurrenceId>,
     max_reach_2x: f64,
+    wire_schema: Option<Option<KiwiSchema>>,
 }
 
 impl<'a> HaloWalker<'a> {
@@ -47,6 +53,7 @@ impl<'a> HaloWalker<'a> {
             kernel,
             visiting: BTreeSet::new(),
             max_reach_2x: 0.0,
+            wire_schema: None,
         }
     }
 
@@ -173,6 +180,25 @@ impl<'a> HaloWalker<'a> {
                         self.eff_scale,
                     ));
                 }
+                EffectKind::Exotic { ref kind, ref raw } if kind == "GLASS" => {
+                    if let Some(glass) =
+                        decode_glass_for_halo(self.doc, &mut self.wire_schema, raw)
+                    {
+                        let params = GlassParams {
+                            size: [node.width, node.height],
+                            corner_radius: 0.0,
+                            depth: glass.depth,
+                            refraction: glass.refraction,
+                            dispersion: glass.dispersion,
+                            light: glass.light,
+                            angle_deg: glass.angle_deg,
+                            frost: glass.frost,
+                            bevel: glass.bevel,
+                            reflection: glass.reflection,
+                        };
+                        own_bg_blur_2x += params.backdrop_reach_canvas(self.eff_scale);
+                    }
+                }
                 EffectKind::Exotic { .. } => {}
             }
         }
@@ -220,6 +246,35 @@ impl<'a> HaloWalker<'a> {
         self.max_reach_2x = self.max_reach_2x.max(node_out_reach_2x);
         self.visiting.remove(occ_id);
         node_out_reach_2x
+    }
+}
+
+fn decode_glass_for_halo(
+    doc: &AkDesignDocument,
+    wire_schema: &mut Option<Option<KiwiSchema>>,
+    raw: &crate::ir::UnknownEffectRaw,
+) -> Option<GlassEffect> {
+    if let Some(glass) = GlassEffect::from_metadata(raw) {
+        return Some(glass);
+    }
+    let blob = doc.preserved.as_deref().map(|p| &p.schema_blob);
+    match blob.filter(|b| !b.is_empty()) {
+        None => {
+            let schema = try_default_fig_schema().ok()?;
+            GlassEffect::from_raw(schema, raw).ok().flatten()
+        }
+        Some(blob) => {
+            let schema = wire_schema.get_or_insert_with(|| {
+                let budget = RequestMemoryBudget::default();
+                let limits = DesignLimits::default();
+                decode_binary_schema_with_limits(blob, &budget, &limits)
+                    .ok()
+                    .map(|(s, _)| s)
+            });
+            schema
+                .as_ref()
+                .and_then(|s| GlassEffect::from_raw(s, raw).ok().flatten())
+        }
     }
 }
 

@@ -240,22 +240,26 @@ pub(super) fn collect_glass_effects(
             )?;
             continue;
         };
+        let params = GlassParams {
+            size: [frame.w, frame.h],
+            corner_radius,
+            depth: glass.depth,
+            refraction: glass.refraction,
+            dispersion: glass.dispersion,
+            light: glass.light,
+            angle_deg: glass.angle_deg,
+            frost: glass.frost,
+            bevel: glass.bevel,
+            reflection: glass.reflection,
+        };
+        if let Some(reason) = params.clamped_limit_reason() {
+            ctx.emit_diag("GlassLimitClamped", node.id.as_str(), reason)?;
+        }
         specs.push(GlassSpec {
             path,
             fill_rule,
             transform: frame.world_ts,
-            params: GlassParams {
-                size: [frame.w, frame.h],
-                corner_radius,
-                depth: glass.depth,
-                refraction: glass.refraction,
-                dispersion: glass.dispersion,
-                light: glass.light,
-                angle_deg: glass.angle_deg,
-                frost: glass.frost,
-                bevel: glass.bevel,
-                reflection: glass.reflection,
-            },
+            params,
         });
     }
     Ok(specs)

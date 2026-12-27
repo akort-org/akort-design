@@ -7,7 +7,7 @@ use super::super::replay::GpuReplayTarget;
 use super::super::replay_state::FrameArea;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{
-    BooleanId, DisplayList, EffectSource, PaintCmd, PathId, PathVerb,
+    BooleanId, DisplayList, EffectSource, GlassSpec, PaintCmd, PathId, PathVerb,
 };
 use crate::raster::effects::lattice_blur_px;
 use crate::raster::layer_bounds::{Extent, Scene};
@@ -108,6 +108,16 @@ impl Canvas {
     /// Texels around those that a background blur shows from which it computes them.
     pub(super) fn backdrop_reach(&self, radius: f32) -> u32 {
         lattice_blur_px(self.kernel, radius, self.eff_scale).ceil() as u32 + EDGE_SLACK
+    }
+
+    /// Texels around those that a glass effect shows from which it reads its backdrop.
+    pub(super) fn glass_reach(&self, spec: &GlassSpec) -> u32 {
+        let reach = spec
+            .params
+            .backdrop_reach_canvas(self.eff_scale)
+            .ceil()
+            .clamp(0.0, f64::from(u32::MAX / 2)) as u32;
+        reach.saturating_add(EDGE_SLACK)
     }
 
     /// Texels of the canvas that a box in the space of `transform` touches, with one more for rounding and `pad` more on all sides; all of them when that is unknown.

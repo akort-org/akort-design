@@ -219,10 +219,10 @@ impl<'d> Scene<'d> {
         shape.grown(self.px(reach + REGION_PAD_PX))
     }
 
-    /// Changes only pixels inside the path, but reads the backdrop up to `backdrop_reach_design` around it.
+    /// Changes only pixels inside the path, but reads the backdrop up to `backdrop_reach_canvas` around it.
     fn glass(&self, spec: &GlassSpec) -> Extent {
         let shape = self.path(spec.path, &spec.transform);
-        let reach_px = spec.params.backdrop_reach_design() * f64::from(self.eff_scale);
+        let reach_px = spec.params.backdrop_reach_canvas(self.eff_scale);
         shape.grown(self.px(reach_px + REGION_PAD_PX))
     }
 

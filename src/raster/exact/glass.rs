@@ -245,18 +245,72 @@ impl GlassParams {
         (frost + d * (refr + 0.20 * ca)).min(f64::from(MAX_GLASS_RADIUS))
     }
 
-    /// Maximum backdrop reach in design px for slices, bounds, and underlay queries.
+    /// Maximum refraction + dispersion displacement magnitude in design px.
     #[inline]
-    pub fn backdrop_reach_design(self) -> f64 {
+    pub fn max_displacement_design(self) -> f64 {
         let d = f64::from(self.effective_depth());
         let refr = f64::from(self.safe_refraction().abs());
         let ca = f64::from(self.safe_dispersion().abs());
         let r_ref = f64::from(self.safe_reflection());
-        let disp = d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca);
+        (d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca)).min(f64::from(MAX_GLASS_RADIUS))
+    }
+
+    /// Maximum backdrop reach in design px for slices, bounds, and underlay queries.
+    #[inline]
+    pub fn backdrop_reach_design(self) -> f64 {
         let pad = self.padding_design();
-        (f64::from(self.effective_frost()) + disp)
+        (f64::from(self.effective_frost()) + self.max_displacement_design())
             .max(pad)
             .min(f64::from(MAX_GLASS_RADIUS))
+    }
+
+    /// Maximum backdrop reach in canvas texels (refraction + dispersion + frost + lattice margin).
+    #[inline]
+    pub fn backdrop_reach_canvas(self, eff_scale: f32) -> f64 {
+        let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
+            f64::from(eff_scale)
+        } else {
+            1.0
+        };
+        let lattice = GlassLattice::new(self, scale);
+        scale * self.backdrop_reach_design() + lattice.cell_size() * 3.0 + 4.0
+    }
+
+    /// Returns a diagnostic message if any glass parameter or derived backdrop reach was capped or non-finite.
+    pub fn clamped_limit_reason(self) -> Option<String> {
+        let limit = MAX_GLASS_RADIUS;
+        let fields = [
+            ("depth", self.depth),
+            ("refraction", self.refraction),
+            ("dispersion", self.dispersion),
+            ("light", self.light),
+            ("angle", self.angle_deg),
+            ("frost", self.frost),
+            ("bevelSize", self.bevel),
+            ("reflectionDistance", self.reflection),
+        ];
+        for (name, value) in fields {
+            if !value.is_finite() {
+                return Some(format!("glass {name} is not finite and was reset to 0"));
+            }
+            if name != "angle" && value.abs() > limit {
+                return Some(format!(
+                    "glass {name} ({value}) exceeds MAX_GLASS_RADIUS ({limit}) and was clamped"
+                ));
+            }
+        }
+        let d = f64::from(self.effective_depth());
+        let refr = f64::from(self.safe_refraction().abs());
+        let ca = f64::from(self.safe_dispersion().abs());
+        let r_ref = f64::from(self.safe_reflection());
+        let raw_reach = f64::from(self.effective_frost())
+            + d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca);
+        if raw_reach > f64::from(limit) {
+            return Some(format!(
+                "glass backdrop reach ({raw_reach:.1}px) exceeds MAX_GLASS_RADIUS ({limit}) and was clamped"
+            ));
+        }
+        None
     }
 
     /// Blurred lattice cell count `n_cap` (`256` or `512`) per 512-canvas-texel tile.

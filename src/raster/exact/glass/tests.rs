@@ -269,3 +269,27 @@ fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
     // At x=278 (gl-refract @1x left rim), Figma has [25, 25, 25] (refracted black bar + 10% white).
     assert_eq!(final_rgb, [25, 25, 25]);
 }
+
+#[test]
+fn backdrop_reach_and_limit_clamping_diagnostics() {
+    let normal = base_params();
+    assert!(normal.clamped_limit_reason().is_none());
+    assert!(normal.backdrop_reach_canvas(2.0) > normal.backdrop_reach_design() * 2.0);
+
+    let mut huge_frost = normal;
+    huge_frost.frost = MAX_GLASS_RADIUS + 1.0;
+    assert!(huge_frost.clamped_limit_reason().is_some());
+    assert_eq!(huge_frost.effective_frost(), MAX_GLASS_RADIUS);
+
+    let mut nan_depth = normal;
+    nan_depth.depth = f32::NAN;
+    assert!(nan_depth.clamped_limit_reason().is_some());
+    assert_eq!(nan_depth.effective_depth(), 0.0);
+
+    let mut huge_reach = normal;
+    huge_reach.size = [40_000.0, 40_000.0];
+    huge_reach.depth = 10_000.0;
+    huge_reach.refraction = 5.0;
+    assert!(huge_reach.clamped_limit_reason().is_some());
+    assert_eq!(huge_reach.backdrop_reach_design(), f64::from(MAX_GLASS_RADIUS));
+}

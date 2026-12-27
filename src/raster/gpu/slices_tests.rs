@@ -588,3 +588,50 @@ fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() 
     }
     assert_eq!(slices([1440, 870], vec![hard, multiplied()]), 3);
 }
+
+#[test]
+fn glass_expands_slice_root_beyond_its_box_and_charges_backdrop_memory() {
+    use crate::raster::display_list::GlassSpec;
+    use crate::raster::exact::glass::GlassParams;
+
+    let canvas = canvas([200, 200]);
+    let spec = GlassSpec {
+        path: PathId(0),
+        fill_rule: RULE,
+        transform: IDENTITY,
+        params: GlassParams {
+            size: [80.0, 80.0],
+            corner_radius: 16.0,
+            depth: 20.0,
+            refraction: 0.8,
+            dispersion: 0.5,
+            light: 0.0,
+            angle_deg: 0.0,
+            frost: 4.0,
+            bevel: 0.0,
+            reflection: 0.0,
+        },
+    };
+    let reach = canvas.glass_reach(&spec);
+    assert!(reach > 40, "expected reach > 40 canvas texels, got {reach}");
+    let dl = scene(
+        [60.0, 60.0, 80.0, 80.0],
+        vec![PaintCmd::Glass { spec, opacity: 1.0 }],
+    );
+    let cutter = Cutter::new(&dl, &canvas);
+    // Core touches only the left half of the glass box (canvas x: 120..200, y: 120..280).
+    let core = FrameArea {
+        min: [0, 0],
+        max: [200, 400],
+    };
+    let needs = cutter.needs(core);
+    // Root must extend beyond the glass box's right edge of core (200) by `reach` (capped at glass+reach).
+    assert!(
+        needs.root.max[0] >= 200 + reach.min(80),
+        "root {:?} should extend right by reach {reach}",
+        needs.root
+    );
+    // Whole-frame bound must include the backdrop cost.
+    let plain = scene([60.0, 60.0, 80.0, 80.0], vec![fill(PathId(0))]);
+    assert!(whole_frame_bound(&dl, canvas.size) > whole_frame_bound(&plain, canvas.size));
+}

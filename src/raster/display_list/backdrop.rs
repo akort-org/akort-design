@@ -112,13 +112,15 @@ impl DisplayList {
         mut touches: impl FnMut(&Self, &PaintCmd) -> bool,
     ) -> DesignResult<DisplayList> {
         let mut below = DisplayListBuilder::new(self.crop_bounds, None, budget.clone())?;
-        if let Some(ground) = ground.filter(|c| c.a > 0.0) {
-            push_ground(&mut below, area, ground)?;
-        }
         if let Some(underlay) = self.underlay.as_deref() {
+            if let Some(bg) = underlay.background.filter(|c| c.a > 0.0) {
+                push_ground(&mut below, area, bg)?;
+            }
             let all = underlay.commands.len();
             Copier::new(underlay, &mut below)
                 .copy(0..all, all, &mut |cmd| touches(underlay, cmd))?;
+        } else if let Some(bg) = ground.filter(|c| c.a > 0.0) {
+            push_ground(&mut below, area, bg)?;
         }
         Copier::new(self, &mut below).copy(0..end, end, &mut |cmd| touches(self, cmd))?;
         Ok(below.finish())

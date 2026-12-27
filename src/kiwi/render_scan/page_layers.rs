@@ -1,6 +1,10 @@
 //! Reads, of the page layers below a target that are not kept, what tells whether a background blur meets them.
 use crate::error::DesignResult;
-use crate::ir::{Effect, EffectKind, NodeId, NodeKind, UnloadedLayer, UnloadedLayers, WireGuid};
+use crate::ir::{
+    Effect, EffectKind, GlassEffect, NodeId, NodeKind, UnloadedLayer, UnloadedLayers, WireGuid,
+    is_glass_effect,
+};
+use crate::raster::exact::glass::GlassParams;
 use crate::kiwi::convert::page_layers::LayerProjector;
 use crate::kiwi::schema_table::{
     FieldSelection, KiwiSchema, SchemaIndex, alloc_exact_vec_budgeted, decode_selected_exact,
@@ -129,6 +133,7 @@ pub(super) struct FoundLayers {
 
 /// Takes the layers out of the records of the second pass.
 pub(super) struct LayerReader<'a> {
+    schema: &'a KiwiSchema,
     index: SchemaIndex<'a>,
     fields: FieldSelection,
     projector: LayerProjector<'a>,
@@ -189,6 +194,7 @@ impl<'a> LayerReader<'a> {
             layers.push((item.record, layer));
         }
         Ok(Some(Self {
+            schema,
             index: SchemaIndex::new(schema),
             fields: FieldSelection::new(schema, "NodeChange", LAYER_FIELDS)?,
             projector: LayerProjector::new(schema, limits),
@@ -223,14 +229,22 @@ impl<'a> LayerReader<'a> {
             decode_selected_exact(index, "NodeChange", fields, bytes, budget, limits)?;
         let node = self.projector.project(&nc, budget)?;
         if self.glasses.contains(&record_order) {
-            let is_shown =
-                |e: &Effect| e.visible && matches!(e.kind, EffectKind::BackgroundBlur { .. });
+            let is_shown = |e: &Effect| {
+                e.visible
+                    && (matches!(e.kind, EffectKind::BackgroundBlur { .. })
+                        || is_glass_effect(&e.kind))
+            };
             // The effects of an instance's content are stated in its overrides.
             self.has_glass |= node.kind == NodeKind::Instance
                 || (node.visible && node.effects.iter().any(is_shown));
         }
+        let glass_reach = if item.is_target {
+            target_glass_reach(self.schema, &node)
+        } else {
+            0.0
+        };
         let is_layer = item.parent.is_none();
-        self.items[self.read - 1].part = Part::of(&nc, &node, is_layer);
+        self.items[self.read - 1].part = Part::of(&nc, &node, is_layer, glass_reach);
         let at = self
             .layers
             .binary_search_by_key(&record_order, |(record, _)| *record);
@@ -278,6 +292,36 @@ impl<'a> LayerReader<'a> {
             missing: self.items.len() - self.read,
         })
     }
+}
+
+fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 {
+    let mut reach = 0.0_f64;
+    for effect in node.effects.iter().filter(|e| e.visible) {
+        let EffectKind::Exotic { kind, raw } = &effect.kind else {
+            continue;
+        };
+        if kind != "GLASS" {
+            continue;
+        }
+        let decoded = GlassEffect::from_metadata(raw)
+            .or_else(|| GlassEffect::from_raw(schema, raw).ok().flatten());
+        if let Some(glass) = decoded {
+            let params = GlassParams {
+                size: [node.width, node.height],
+                corner_radius: 0.0,
+                depth: glass.depth,
+                refraction: glass.refraction,
+                dispersion: glass.dispersion,
+                light: glass.light,
+                angle_deg: glass.angle_deg,
+                frost: glass.frost,
+                bevel: glass.bevel,
+                reflection: glass.reflection,
+            };
+            reach = reach.max(params.backdrop_reach_design());
+        }
+    }
+    reach as f32
 }
 
 #[cfg(test)]
@@ -358,6 +402,7 @@ mod tests {
             frame(11, 1, "\"").with("symbolData", object([("symbolOverrides", list([row]))]))
         };
         assert_eq!(of(vec![floor(), row("BACKGROUND_BLUR")]), [10]);
+        assert_eq!(of(vec![floor(), row("GLASS")]), [10]);
         for kind in ["FOREGROUND_BLUR", "DROP_SHADOW"] {
             assert!(of(vec![floor(), row(kind)]).is_empty(), "{kind}");
         }

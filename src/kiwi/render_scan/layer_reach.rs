@@ -83,7 +83,12 @@ impl Item {
 }
 
 impl Part {
-    pub(super) fn of(fields: &KiwiValue, node: &NodeRecord, is_layer: bool) -> Self {
+    pub(super) fn of(
+        fields: &KiwiValue,
+        node: &NodeRecord,
+        is_layer: bool,
+        glass_reach: f32,
+    ) -> Self {
         // A bound value may differ from the stored one, which is that of a single mode.
         let is_bound = |field: &str| node.variable_bindings.fields.contains_key(field);
         let is_shown = node.visible && node.opacity > 0.0;
@@ -96,12 +101,12 @@ impl Part {
         if !is_placed(fields) || !(is_shown || is_layer) {
             return Self::Unknown;
         }
-        Self::Drawn(Drawn::of(node))
+        Self::Drawn(Drawn::of(node, glass_reach))
     }
 }
 
 impl Drawn {
-    fn of(node: &NodeRecord) -> Self {
+    fn of(node: &NodeRecord, glass_reach: f32) -> Self {
         let mut bare = NodeRecord {
             kind: node.kind,
             strokes: node.strokes.clone(),
@@ -132,7 +137,7 @@ impl Drawn {
         Self {
             transform: build_local_transform2d(x, y, width, height, node),
             ink,
-            grown: [0, 1, 2, 3].map(|side| (outer[side] - ink[side]).abs()),
+            grown: [0, 1, 2, 3].map(|side| (outer[side] - ink[side]).abs() + glass_reach),
             blur,
             clips: node.clips_content,
             has_unread_content: node.kind == NodeKind::Instance && !node.clips_content,

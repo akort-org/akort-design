@@ -187,15 +187,15 @@ pub fn apply_glass(
     let lattice = GlassLattice::new(spec.params, f64::from(session.eff_scale));
     let taps = lattice.tent_taps();
     let taps_slice = upload_taps(session, &taps)?;
-    let max_disp_c = f64::from(session.eff_scale) * spec.params.backdrop_reach_design() + 2.0;
+    let max_disp_c = f64::from(session.eff_scale) * spec.params.max_displacement_design() + 2.0;
 
     let redrawn = if layers.is_blurred() {
         None
     } else {
-        glass_redrawn(session, dl, spec, glass, below, lattice)?
+        glass_redrawn(session, dl, spec, glass, below)?
     };
     let fallback_canvas = if redrawn.is_none() {
-        let pad = max_disp_c.ceil() as i64 + 4;
+        let pad = spec.params.backdrop_reach_canvas(session.eff_scale).ceil() as i64;
         let snap = seen.widened([pad; 2]).intersect(held_area);
         match snap {
             Some(snap) => {
@@ -293,7 +293,6 @@ fn glass_redrawn(
     spec: &GlassSpec,
     glass: [f64; 4],
     below: usize,
-    lattice: GlassLattice,
 ) -> DesignResult<Option<DisplayList>> {
     let ts = session.viewport_ts;
     if ts.m01 != 0.0 || ts.m10 != 0.0 || ts.m00 <= 0.0 || ts.m11 <= 0.0 {
@@ -306,8 +305,7 @@ fn glass_redrawn(
         (glass[at] + origin[axis] - f64::from(shift)) / f64::from(scale)
     });
     let min_scale = f64::from(ts.m00).min(f64::from(ts.m11));
-    let margin =
-        spec.params.backdrop_reach_design() + (lattice.cell_size() * 2.0 + 4.0) / min_scale;
+    let margin = spec.params.backdrop_reach_canvas(session.eff_scale) / min_scale;
     let around = [
         seen[0] - margin,
         seen[1] - margin,

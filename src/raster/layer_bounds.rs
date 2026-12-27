@@ -16,10 +16,8 @@ use crate::raster::shadow_box::{
     Shapes, Throw, boolean_box, join, path_box, path_local_bounds, shadow_box, source_box,
 };
 
-#[cfg(feature = "gpu")]
 mod layers;
 
-#[cfg(feature = "gpu")]
 pub(super) use layers::LayerBounds;
 
 pub(super) use super::shadow_box::Extent;
@@ -149,7 +147,6 @@ impl<'d> Scene<'d> {
         self.touched_with(None, cmd)
     }
 
-    #[cfg(feature = "gpu")]
     pub(super) fn touched_at(&mut self, command: usize, cmd: &PaintCmd) -> Extent {
         self.touched_with(Some(command), cmd)
     }

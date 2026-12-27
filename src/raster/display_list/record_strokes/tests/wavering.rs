@@ -93,7 +93,7 @@ fn wv_base_records_wiggled_outline_when_sequence_is_present() {
         };
         let [x0, y0, x1, y1] = outline.bounds;
         assert!(x0 > -1.0 && x0 < 0.0, "x0={x0}");
-        assert!(x1 >= 4.78 && x1 <= 5.8, "x1={x1}");
+        assert!((4.78..=5.8).contains(&x1), "x1={x1}");
         assert!(y0 < 22.5, "expected wave to reach above 22.5, got y0={y0}");
         assert!(y1 > 25.5, "expected wave to reach below 25.5, got y1={y1}");
     });

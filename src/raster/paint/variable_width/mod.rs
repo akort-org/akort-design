@@ -426,6 +426,25 @@ fn push_approximation_diagnostics(
     }
 }
 
+/// Half-widths `(h_start, h_end, h_max)` along a centered stroke from `WidthProfile::build`.
+pub(crate) fn variable_width_half_extents(
+    points: &[WidthPoint],
+    weight: f32,
+) -> Option<(f32, f32, f32)> {
+    if points.is_empty() || !weight.is_finite() || weight <= 0.0 {
+        return None;
+    }
+    let (profile, _) = WidthProfile::build(points).ok()?;
+    let w = f64::from(weight);
+    let (h0, h1, hmax) = (
+        w * profile.eval(0.0),
+        w * profile.eval(1.0),
+        w * profile.max_ascent,
+    );
+    let (h0, h1, hmax) = (h0 as f32, h1 as f32, hmax as f32);
+    (h0.is_finite() && h1.is_finite() && hmax.is_finite()).then_some((h0, h1, hmax))
+}
+
 /// Builds the filled outline of a stroke with `variableWidthPoints`, or reports why it fell back.
 pub(crate) fn variable_width_stroke_outline(
     path: &Path,

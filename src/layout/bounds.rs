@@ -330,26 +330,74 @@ fn is_open_stroked_path(node: &NodeRecord, width: f32, height: f32) -> bool {
     }
 }
 
-/// Ink of a `LINE` stroke outside its box as (top, right, bottom, left): the band lies on one side of the segment.
+/// Ink of a `LINE` stroke outside its box as (top, right, bottom, left), from the same centre line and width profile as the outline.
 fn line_stroke_expansion(
+    node: &NodeRecord,
     stroke: &Stroke,
-    width_scale: f32,
     w: f32,
     h: f32,
 ) -> (f32, f32, f32, f32) {
     let weight = sanitize_non_neg(stroke.weight);
     let len = w.hypot(h);
-    if weight <= 0.0 || len <= 1e-6 {
+    if weight <= 0.0 || !len.is_finite() || len <= 1e-6 {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    let scale = width_scale.max(1.0);
-    let upper = weight * (0.5 + 0.5 * scale);
-    let lower = weight * (0.5 * scale - 0.5).max(0.0);
+    let Some([p0, p1]) = crate::raster::line_stroke_ends(w, h, stroke) else {
+        return (0.0, 0.0, 0.0, 0.0);
+    };
+    let (ux, uy) = (w / len, h / len);
+    let (nx, ny) = (-uy, ux);
+    let plain_half = weight * 0.5;
+    let use_var =
+        stroke.dash_pattern.is_empty() && !crate::raster::paint::CapShape::is_head(stroke.cap);
+    let (h_start, h_end, h_max) = node
+        .stroke_look
+        .as_deref()
+        .filter(|_| use_var)
+        .and_then(|look| {
+            crate::raster::paint::variable_width_half_extents(&look.width_points, weight)
+        })
+        .unwrap_or((plain_half, plain_half, plain_half));
+
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (0.0_f32, 0.0_f32, w, h);
+    let mut include = |x: f32, y: f32| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    };
+    for p in [p0, p1] {
+        include(p.x + nx * h_max, p.y + ny * h_max);
+        include(p.x - nx * h_max, p.y - ny * h_max);
+    }
+    for (tip, ox, oy, radius) in [(p0, -ux, -uy, h_start), (p1, ux, uy, h_end)] {
+        if radius <= 0.0 {
+            continue;
+        }
+        match stroke.cap {
+            StrokeCap::Round => {
+                include(tip.x - radius, tip.y - radius);
+                include(tip.x + radius, tip.y + radius);
+            }
+            StrokeCap::Square => {
+                for s in [-1.0_f32, 1.0] {
+                    include(tip.x + nx * (s * radius), tip.y + ny * (s * radius));
+                    include(
+                        tip.x + ox * radius + nx * (s * radius),
+                        tip.y + oy * radius + ny * (s * radius),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     (
-        upper * w / len,
-        upper * h / len,
-        lower * w / len,
-        lower * h / len,
+        (-min_y).max(0.0),
+        (max_x - w).max(0.0),
+        (max_y - h).max(0.0),
+        (-min_x).max(0.0),
     )
 }
 
@@ -485,7 +533,7 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
             expand_left = expand_left.max(left - head_left);
         }
         if node.kind == NodeKind::Line {
-            let (top, right, bottom, left) = line_stroke_expansion(stroke, width_scale, w, h);
+            let (top, right, bottom, left) = line_stroke_expansion(node, stroke, w, h);
             let wave_pad = crate::raster::paint::wave_stroke_reach(
                 stroke.weight,
                 width_scale,

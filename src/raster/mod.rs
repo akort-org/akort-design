@@ -36,7 +36,7 @@ pub use crate::ir::{
 };
 pub use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(crate) use geometry::{
-    build_node_path, build_rounded_rect_path, build_vector_path, path_to_svg_d,
+    build_node_path, build_rounded_rect_path, build_vector_path, line_stroke_ends, path_to_svg_d,
 };
 pub(crate) use masks::{is_active_sibling_mask, rasterize_boolean_mask_coverage};
 pub use pixel_diff::{

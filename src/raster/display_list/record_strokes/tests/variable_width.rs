@@ -215,6 +215,112 @@ fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
     );
 }
 
+#[test]
+fn standalone_vertical_line_export_holds_widened_round_caps_matching_padded_board() {
+    use crate::raster::transforms::resolve_standalone_target;
+    use crate::raster::{RasterOptions, Rasterizer, RenderBackend};
+
+    let mut line = NodeRecord {
+        id: NodeId::new("vline"),
+        name: "vline".to_owned(),
+        kind: NodeKind::Line,
+        width: 0.0,
+        height: 40.0,
+        strokes: vec![Stroke {
+            paint: solid_black(),
+            weight: 2.0,
+            align: StrokeAlign::Center,
+            cap: StrokeCap::Round,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            dash_pattern: Vec::new(),
+        }],
+        stroke_look: Some(Box::new(StrokeLook {
+            width_points: vec![wp(0.0, 5.0, 5.0, 0), wp(1.0, 5.0, 5.0, 0)],
+            dynamic: None,
+        })),
+        ..NodeRecord::default()
+    };
+    line.normalize();
+
+    // Vertical line 0x40, weight 2, round cap (inset=1), ascent 5 (radius=10) reaches y=-9..49.
+    let bounds = stroked_box(&line, [0.0, 0.0, 0.0, 40.0], false);
+    assert!(
+        bounds[1] <= -9.0 + 1e-3,
+        "top must reach -9, got {}",
+        bounds[1]
+    );
+    assert!(
+        bounds[3] >= 49.0 - 1e-3,
+        "bottom must reach 49, got {}",
+        bounds[3]
+    );
+
+    // Compare standalone export of the line alone against the matching crop from a padded board.
+    let (ox, oy) = (30.0_f32, 30.0_f32);
+    let mut placed = line.clone();
+    placed.id = NodeId::new("placed-vline");
+    (placed.transform.m02, placed.transform.m12) = (ox, oy);
+    let board = NodeRecord {
+        id: NodeId::new("board"),
+        name: "board".to_owned(),
+        kind: NodeKind::Frame,
+        is_artboard: true,
+        width: 80.0,
+        height: 100.0,
+        children: vec![placed.id.clone()],
+        ..NodeRecord::default()
+    };
+    let mut doc = AkDesignDocument::default();
+    doc.nodes.insert(line.id.clone(), line.clone());
+    doc.nodes.insert(board.id.clone(), board.clone());
+    doc.nodes.insert(placed.id.clone(), placed);
+
+    let resolved = ResolvedView::default();
+    let noop = Noop;
+    let assets = NoAssets;
+    let rast = Rasterizer::new(&doc, &resolved, &assets, &noop, &noop);
+    let opts = RasterOptions {
+        scale: 1.0,
+        backend: RenderBackend::Cpu,
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget: RequestMemoryBudget::new(16 * 1024 * 1024),
+        ..RasterOptions::default()
+    };
+    let alone = rast.render_node(&line.id, &opts).unwrap();
+    let full = rast.render_node(&board.id, &opts).unwrap();
+    let crop = resolve_standalone_target(&doc, &resolved, &line.id)
+        .unwrap()
+        .crop_bounds;
+
+    // Verify no ink on the padded board lies outside the standalone export's crop box.
+    let (cx0, cy0) = ((ox + crop.0).floor() as i32, (oy + crop.1).floor() as i32);
+    let (cw, ch) = (alone.image.width as i32, alone.image.height as i32);
+    let bw = full.image.width as i32;
+    let bh = full.image.height as i32;
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = ((y * bw + x) * 4) as usize;
+            let px = &full.image.pixels[i..i + 4];
+            let inside = x >= cx0 && x < cx0 + cw && y >= cy0 && y < cy0 + ch;
+            if inside {
+                let ai = (((y - cy0) * cw + (x - cx0)) * 4) as usize;
+                assert_eq!(
+                    &alone.image.pixels[ai..ai + 4],
+                    px,
+                    "standalone pixel differed from padded board at ({x}, {y})"
+                );
+            } else {
+                assert_eq!(
+                    px,
+                    &[255, 255, 255, 255],
+                    "ink clipped outside standalone export box at board ({x}, {y}), crop={crop:?}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {

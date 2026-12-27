@@ -828,7 +828,12 @@ pub(super) fn stroke_outer_pad(s: &Stroke, width_scale: f32, wave_wiggle: f32) -
     } else {
         weight * align_mult
     };
-    let cap_pad = s.weight * CapShape::of(s.cap).reach;
+    let cap_weight = if CapShape::is_head(s.cap) {
+        s.weight
+    } else {
+        weight
+    };
+    let cap_pad = cap_weight * CapShape::of(s.cap).reach;
     let wave_pad = wave_stroke_reach(s.weight, scale, wave_wiggle, s.align, false);
     let base = join_pad.max(weight * 0.5).max(cap_pad).max(wave_pad);
     if base.is_finite() {

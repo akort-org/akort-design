@@ -406,3 +406,21 @@ fn beyond_a_glass_in_a_round_clip_a_wider_box_cuts_all_but_the_fill_of_the_frame
         [[0.0, 0.0, 50.0, 5.0], cut, NEAR, AREA, cut, NEAR]
     );
 }
+
+#[test]
+fn glass_backdrop_omits_underlay_page_background() {
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let underlay_b =
+        DisplayListBuilder::new([0.0, 0.0, 100.0, 100.0], Some(PAGE), budget.clone()).unwrap();
+    let underlay = underlay_b.finish();
+    let mut dl = list(|_| {});
+    dl.underlay = Some(Box::new(underlay));
+    let backdrop = dl
+        .glass_backdrop(0, AREA, None, &budget, |_, _| true)
+        .unwrap();
+    assert!(
+        backdrop.commands.is_empty(),
+        "glass over empty transparent frame must not paint page background: {:?}",
+        backdrop.commands
+    );
+}

@@ -718,13 +718,11 @@ pub fn evaluate_glass_sample(
     };
 
     let l_term = specular_light(t, n_out, params.safe_light(), params.light_dir());
-    if l_term != 0.0 {
-        let a_lit = unfused1(color[3] + unfused1(l_term.max(0.0) * unfused1(1.0 - color[3])))
-            .clamp(0.0, 1.0);
-        color[0] = unfused1(color[0] + l_term).clamp(0.0, a_lit);
-        color[1] = unfused1(color[1] + l_term).clamp(0.0, a_lit);
-        color[2] = unfused1(color[2] + l_term).clamp(0.0, a_lit);
-        color[3] = a_lit;
+    if l_term != 0.0 && color[3] > 0.0 {
+        let delta = unfused1(l_term * color[3]);
+        color[0] = unfused1(color[0] + delta).clamp(0.0, color[3]);
+        color[1] = unfused1(color[1] + delta).clamp(0.0, color[3]);
+        color[2] = unfused1(color[2] + delta).clamp(0.0, color[3]);
     }
     color.map(store)
 }

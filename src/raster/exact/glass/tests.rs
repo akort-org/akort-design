@@ -494,3 +494,87 @@ fn transformed_displacement_and_rounded_tile_cap_cover_reachable_cells() {
         "cell_range {covered:?} must include reachable cell {cell}"
     );
 }
+
+#[test]
+fn specular_light_does_not_invent_alpha_on_clear_backdrop() {
+    let p = GlassParams {
+        size: [80.0, 72.0],
+        corner_radius: 24.0,
+        depth: 20.0,
+        refraction: 0.0,
+        dispersion: 0.0,
+        light: 0.8,
+        angle_deg: 45.0,
+        frost: 0.0,
+        bevel: 0.0,
+        reflection: 0.0,
+    };
+    let lattice = GlassLattice::new(p, 2.0);
+    let vp = Transform2D {
+        m00: 2.0,
+        m11: 2.0,
+        ..Transform2D::identity()
+    };
+    let xform = GlassTransform::from_canvas_ts(vp, Transform2D::identity()).unwrap();
+    let clear = vec![[0_u8; 4]; 64 * 64];
+    // Left rim pixel (lx=2, ly=36 -> root=(4, 72)): positive specular light over empty backdrop must stay transparent.
+    let out = evaluate_glass_sample(
+        [4, 72],
+        [0, 0],
+        0,
+        &p,
+        lattice,
+        xform,
+        &clear,
+        [64, 64],
+        [0, 0],
+        FigmaRounding::Export,
+    );
+    assert_eq!(
+        out,
+        [0, 0, 0, 0],
+        "clear backdrop with specular light must remain transparent"
+    );
+    // Semi-transparent backdrop (premultiplied [100, 100, 100, 200]) keeps alpha=200 under positive specular light.
+    let semi = vec![[100_u8, 100, 100, 200]; 64 * 64];
+    let cell_origin = [
+        tile_sample_coord(
+            4,
+            0,
+            0.0,
+            lattice.inv_cell_size_f32(),
+            lattice.half_n_minus_half(),
+        )
+        .unwrap()
+        .0 - 8,
+        tile_sample_coord(
+            72,
+            0,
+            0.0,
+            lattice.inv_cell_size_f32(),
+            lattice.half_n_minus_half(),
+        )
+        .unwrap()
+        .0 - 8,
+    ];
+    let out_semi = evaluate_glass_sample(
+        [4, 72],
+        [0, 0],
+        0,
+        &p,
+        lattice,
+        xform,
+        &semi,
+        [64, 64],
+        cell_origin,
+        FigmaRounding::Export,
+    );
+    assert_eq!(
+        out_semi[3], 200,
+        "semi-transparent backdrop must preserve alpha under specular light, got {out_semi:?}"
+    );
+    assert!(
+        out_semi[0] > 100,
+        "lit rim should brighten premultiplied RGB: {out_semi:?}"
+    );
+}

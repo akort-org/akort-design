@@ -404,17 +404,13 @@ fn fs_glass_refract(
         );
         let gain = unfused1(0.05 * light);
         let l_term = unfused1(unfused1(gain * t2) * dot_nl);
-        if l_term != 0.0 {
-            let a_lit = clamp(
-                unfused1(color.a + unfused1(max(l_term, 0.0) * unfused1(1.0 - color.a))),
-                0.0,
-                1.0,
-            );
+        if l_term != 0.0 && color.a > 0.0 {
+            let delta = unfused1(l_term * color.a);
             color = vec4<f32>(
-                clamp(unfused1(color.r + l_term), 0.0, a_lit),
-                clamp(unfused1(color.g + l_term), 0.0, a_lit),
-                clamp(unfused1(color.b + l_term), 0.0, a_lit),
-                a_lit,
+                clamp(unfused1(color.r + delta), 0.0, color.a),
+                clamp(unfused1(color.g + delta), 0.0, color.a),
+                clamp(unfused1(color.b + delta), 0.0, color.a),
+                color.a,
             );
         }
     }

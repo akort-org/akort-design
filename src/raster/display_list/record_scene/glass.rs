@@ -1,7 +1,10 @@
 //! Background blurs, which show wherever their node paints anything: in its outline if it has a fill, else under its strokes, its children or its letters.
 
 use crate::error::DesignResult;
-use crate::ir::{EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D, is_glass_effect};
+use crate::ir::{
+    BlendMode, EffectKind, GlassEffect, NodeKind, NodeRecord, Paint, PaintKind, Transform2D,
+    is_glass_effect,
+};
 use crate::raster::effects::is_upright_glass;
 use crate::raster::exact::glass::GlassParams;
 use crate::raster::raster_shadow::is_exact_radius;
@@ -222,7 +225,7 @@ pub(super) fn collect_glass_effects(
             .max(radii.bottom_left)
     };
     let mut specs = Vec::new();
-    for effect in &node.effects {
+    for (effect_idx, effect) in node.effects.iter().enumerate() {
         if !effect.visible {
             continue;
         }
@@ -255,6 +258,7 @@ pub(super) fn collect_glass_effects(
         if let Some(reason) = params.clamped_limit_reason() {
             ctx.emit_diag("GlassLimitClamped", node.id.as_str(), reason)?;
         }
+        report_glass_approximations(ctx, node, frame, effect_idx, glass, params)?;
         specs.push(GlassSpec {
             path,
             fill_rule,
@@ -263,6 +267,101 @@ pub(super) fn collect_glass_effects(
         });
     }
     Ok(specs)
+}
+
+/// Emits narrowed diagnostics for GLASS cases read from a single cell or not yet proven against Figma.
+fn report_glass_approximations(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    frame: NodeFrame,
+    effect_idx: usize,
+    glass: GlassEffect,
+    params: GlassParams,
+) -> DesignResult<()> {
+    let at = effect_idx + 1;
+    let id = node.id.as_str();
+    let code = "GlassEffectApproximated";
+    if glass.bevel > 0.0 {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) has bevelSize > 0; its rim profile was read from one reference cell (gv-bevel)"
+            ),
+        )?;
+    }
+    if glass.reflection > 0.0 {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) has reflectionDistance > 0; its radial blend was read from one reference cell (gv-reflect) and out-of-tile reads remain open"
+            ),
+        )?;
+    }
+    let has_negative = [
+        glass.depth,
+        glass.refraction,
+        glass.dispersion,
+        glass.light,
+        glass.frost,
+        glass.bevel,
+        glass.reflection,
+    ]
+    .iter()
+    .any(|&v| v < 0.0);
+    if has_negative {
+        ctx.emit_diag(
+            code,
+            id,
+            format!("effect {at} (glass) has a negative intensity or radius, which is unverified against Figma"),
+        )?;
+    }
+    if !is_upright_glass(frame.world_ts) {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) is turned; its lattice and refraction frame on a rotated layer are unverified against Figma"
+            ),
+        )?;
+    }
+    let r = node.corner_radii;
+    let uniform_corners = (r.top_left - r.top_right).abs() <= 1e-4
+        && (r.top_left - r.bottom_right).abs() <= 1e-4
+        && (r.top_left - r.bottom_left).abs() <= 1e-4;
+    let is_rounded_box =
+        is_rect_like_kind(node.kind) && uniform_corners && node.corner_smoothing <= 1e-4;
+    if !is_rounded_box {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) is on a shape other than a uniform rounded box; its SDF and normal are approximated as a rounded box"
+            ),
+        )?;
+    }
+    let p_des = params.padding_design();
+    if p_des > 9.0 + 1e-4 && p_des < 16.0 - 1e-4 {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) has tile padding {p_des:.1}px inside the unverified 256/512 lattice switch range (9..16px)"
+            ),
+        )?;
+    }
+    if !matches!(node.blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) on a layer with blend mode {:?} is unverified against Figma",
+                node.blend_mode
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 /// Emits `PaintCmd::Glass` commands for each collected glass effect.

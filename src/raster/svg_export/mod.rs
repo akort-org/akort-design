@@ -358,6 +358,13 @@ impl<'a> SvgExportContext<'a> {
                                 .to_owned(),
                     });
                 }
+                EffectKind::Exotic { kind, .. } if kind == "GLASS" => {
+                    self.diagnostics.push(CapabilityDiagnostic {
+                        code: "SvgUnsupportedGlass".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message: "GLASS effect (backdrop refraction, dispersion, specular light, and frost blur) cannot be represented in SVG export and was skipped".to_owned(),
+                    });
+                }
                 EffectKind::Exotic { kind, raw } => {
                     self.diagnostics.push(CapabilityDiagnostic {
                         code: "UnsupportedEffectDiagnostic".to_owned(),

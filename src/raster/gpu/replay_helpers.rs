@@ -58,7 +58,7 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
 /// Whether what `cmd` draws depends on pixels around it that are drawn already.
 pub(in crate::raster::gpu) fn reads_around(cmd: &PaintCmd) -> bool {
     match cmd {
-        PaintCmd::BackgroundBlur { .. } => true,
+        PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. } => true,
         PaintCmd::PushIsolatedLayer { bg_blurs, .. } => !bg_blurs.is_empty(),
         _ => false,
     }

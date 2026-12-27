@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, Effect, EffectKind, EffectWord, Paint, PreservedFigData, UnknownEffectRaw, WireGuid,
+    BlendMode, Effect, EffectKind, EffectWord, GlassEffect, Paint, PreservedFigData,
+    UnknownEffectRaw, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, encode_message, kiwi_to_property,
@@ -33,6 +34,36 @@ fn decode_unknown_effect_raw(
     raw: &UnknownEffectRaw,
 ) -> DesignResult<Option<BTreeMap<String, KiwiValue>>> {
     decode_unknown_raw(schema, "Effect", &raw.kiwi_bytes, raw.metadata.as_ref())
+}
+
+impl GlassEffect {
+    /// Decodes a raw `GLASS` effect from its Kiwi wire bytes or metadata.
+    pub(crate) fn from_raw(
+        schema: &KiwiSchema,
+        raw: &UnknownEffectRaw,
+    ) -> DesignResult<Option<Self>> {
+        let Some(fields) = decode_unknown_effect_raw(schema, raw)? else {
+            return Ok(None);
+        };
+        let obj = KiwiValue::Object(fields);
+        let get = |wire: &str, default: f32| {
+            obj.field(wire)
+                .and_then(KiwiValue::as_f32)
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+        };
+        let d = Self::default();
+        Ok(Some(Self {
+            depth: get("refractionRadius", d.depth),
+            refraction: get("refractionIntensity", d.refraction),
+            light: get("specularIntensity", d.light),
+            angle_deg: get("specularAngle", d.angle_deg),
+            dispersion: get("chromaticAberration", d.dispersion),
+            frost: get("radius", d.frost),
+            bevel: get("bevelSize", d.bevel),
+            reflection: get("reflectionDistance", d.reflection),
+        }))
+    }
 }
 
 fn is_progressive(effect: &KiwiValue) -> bool {

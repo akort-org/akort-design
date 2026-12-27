@@ -74,7 +74,7 @@ fn needs_backdrop(commands: &[PaintCmd]) -> bool {
                 open = open.saturating_sub(1);
                 return false;
             }
-            PaintCmd::BackgroundBlur { .. } => return open == 0,
+            PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. } => return open == 0,
             PaintCmd::FillPath { blend_mode, .. }
             | PaintCmd::StrokePath { blend_mode, .. }
             | PaintCmd::FillBoolean { blend_mode, .. }

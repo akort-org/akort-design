@@ -80,6 +80,7 @@ pub(in crate::raster::gpu) fn is_draw(cmd: &PaintCmd) -> bool {
         PaintCmd::FillPath { .. }
         | PaintCmd::StrokePath { .. }
         | PaintCmd::BackgroundBlur { .. }
+        | PaintCmd::Glass { .. }
         | PaintCmd::DropShadow { .. }
         | PaintCmd::InnerShadow { .. }
         | PaintCmd::FillBoolean { .. }

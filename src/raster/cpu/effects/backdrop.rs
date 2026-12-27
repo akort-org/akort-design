@@ -375,7 +375,7 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     /// A surface at `view` that shows the page behind the export and nothing else.
-    fn ground(
+    pub(super) fn ground(
         &mut self,
         underlay: Option<&DisplayList>,
         view: ReplayView,
@@ -399,7 +399,7 @@ fn weighed(color: [f32; 4]) -> [f32; 4] {
     color.map(|channel| channel.min(alpha) / alpha)
 }
 
-fn rows(
+pub(super) fn rows(
     canvas: &mut Pixmap,
     width: usize,
 ) -> impl Iterator<Item = (usize, &mut [PremultipliedColorU8])> {
@@ -407,13 +407,13 @@ fn rows(
 }
 
 /// The open surfaces where a canvas lies in them.
-struct Layers<'s> {
+pub(super) struct Layers<'s> {
     surfaces: Vec<(&'s [PremultipliedColorU8], Window)>,
 }
 
 impl<'s> Layers<'s> {
     /// `at` is the corner of the canvas on the root.
-    fn new(seen: &[SeenSurface<'s>], at: [i64; 2], size: [u32; 2]) -> DesignResult<Self> {
+    pub(super) fn new(seen: &[SeenSurface<'s>], at: [i64; 2], size: [u32; 2]) -> DesignResult<Self> {
         let mut surfaces = Vec::new();
         for surface in seen {
             let pixels = surface.pixels;
@@ -425,7 +425,7 @@ impl<'s> Layers<'s> {
     }
 
     /// Joins the surfaces with row `y` of the canvas.
-    fn lay_over(&self, row: &mut [PremultipliedColorU8], y: usize) {
+    pub(super) fn lay_over(&self, row: &mut [PremultipliedColorU8], y: usize) {
         for (pixels, window) in &self.surfaces {
             for (px, above) in row.iter_mut().zip(window.row(pixels, y)) {
                 *px = joined(*above, *px);

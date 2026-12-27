@@ -449,6 +449,7 @@ pub(crate) mod test_support {
                 PaintCmd::BeginMaskContent => "masked",
                 PaintCmd::PopMaskGroup => "unmask",
                 PaintCmd::BackgroundBlur { .. } => "bgblur",
+                PaintCmd::Glass { .. } => "glass",
                 PaintCmd::DropShadow { .. } => "drop",
                 PaintCmd::InnerShadow { .. } => "inner",
                 PaintCmd::FillBoolean { .. } => "fillbool",

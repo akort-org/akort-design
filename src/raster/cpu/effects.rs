@@ -23,6 +23,7 @@ use super::compositing::SurfaceStack;
 use super::{BooleanCoverage, CpuTinySkiaBackend};
 
 mod backdrop;
+mod glass;
 mod lattice;
 mod picture;
 mod tent;

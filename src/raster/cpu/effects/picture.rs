@@ -30,7 +30,7 @@ pub(super) struct Kept<'c> {
 /// Whether a command reads the texels around those that it draws.
 fn reads_around(cmd: &PaintCmd) -> bool {
     match cmd {
-        PaintCmd::BackgroundBlur { .. } => true,
+        PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. } => true,
         PaintCmd::PushIsolatedLayer { bg_blurs, .. } => !bg_blurs.is_empty(),
         _ => false,
     }
@@ -162,7 +162,7 @@ impl CpuTinySkiaBackend<'_> {
 
 impl ReplayView {
     /// The same scene in a picture, whose texel `corner` is the first one of the surface.
-    fn placed(&self, [scale, x, y]: [f64; 3], corner: [i32; 2]) -> Self {
+    pub(super) fn placed(&self, [scale, x, y]: [f64; 3], corner: [i32; 2]) -> Self {
         let ts = self.frame.viewport(self.viewport_ts);
         let scaled = |v: f32, shift: f64| (f64::from(v) * scale + shift) as f32;
         let viewport_ts = Transform {

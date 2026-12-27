@@ -298,6 +298,69 @@ pub(crate) fn even_blur(kind: &EffectKind) -> Option<EffectKind> {
     }
 }
 
+/// Decoded fields of a Figma `GLASS` effect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassEffect {
+    pub depth: f32,
+    pub refraction: f32,
+    pub light: f32,
+    pub angle_deg: f32,
+    pub dispersion: f32,
+    pub frost: f32,
+    pub bevel: f32,
+    pub reflection: f32,
+}
+
+impl Default for GlassEffect {
+    fn default() -> Self {
+        Self {
+            depth: 20.0,
+            refraction: 0.8,
+            light: 0.5,
+            angle_deg: 45.0,
+            dispersion: 0.5,
+            frost: 0.0,
+            bevel: 0.0,
+            reflection: 0.0,
+        }
+    }
+}
+
+impl GlassEffect {
+    /// Decodes a `GLASS` effect whose fields live directly in `raw.metadata`.
+    pub(crate) fn from_metadata(raw: &UnknownEffectRaw) -> Option<Self> {
+        if !raw.kiwi_bytes.is_empty() {
+            return None;
+        }
+        let PropertyValue::Object(fields) = raw.metadata.as_ref()? else {
+            return None;
+        };
+        let get = |wire: &str, default: f32| {
+            fields
+                .get(wire)
+                .and_then(number)
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+        };
+        let d = Self::default();
+        Some(Self {
+            depth: get("refractionRadius", d.depth),
+            refraction: get("refractionIntensity", d.refraction),
+            light: get("specularIntensity", d.light),
+            angle_deg: get("specularAngle", d.angle_deg),
+            dispersion: get("chromaticAberration", d.dispersion),
+            frost: get("radius", d.frost),
+            bevel: get("bevelSize", d.bevel),
+            reflection: get("reflectionDistance", d.reflection),
+        })
+    }
+}
+
+/// Whether an effect kind is Figma's `GLASS` effect.
+pub fn is_glass_effect(kind: &EffectKind) -> bool {
+    matches!(kind, EffectKind::Exotic { kind, .. } if kind == "GLASS")
+}
+
 /// What to call an effect without a type of its own in a message.
 pub(crate) fn exotic_effect_name(kind: &str, raw: &UnknownEffectRaw) -> String {
     match EffectWord::of(kind, raw) {

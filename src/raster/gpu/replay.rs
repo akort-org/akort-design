@@ -382,6 +382,9 @@ impl ListReplay<'_, '_, '_> {
                     (idx, in_layer),
                 )?;
             }
+            PaintCmd::Glass { spec, .. } => {
+                path_data(dl, spec.path)?;
+            }
             PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } => {
                 check_source(dl, source)?;
                 let Some((shadow, _)) = Shadow::of(cmd) else {

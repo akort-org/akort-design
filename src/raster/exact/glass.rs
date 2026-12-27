@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use crate::ir::Transform2D;
+
 use super::FigmaRounding;
 use super::lattice::{LEVEL_SLACK, SHARE_ONE, TILE_TEXELS};
 use super::resolve::SAMPLE_OFFSETS_SIXTEENTHS;
@@ -437,6 +439,17 @@ impl GlassLattice {
         let end = (2 * (cells.end - 1) + max_off + 1).clamp(start, limit);
         start..end
     }
+
+    /// Range of 512-canvas-texel tile indices overlapping `seen`.
+    pub fn tile_range(seen: Range<i32>) -> Range<i32> {
+        if seen.is_empty() {
+            return 0..0;
+        }
+        let tile = TILE_TEXELS as i32;
+        let start = seen.start.div_euclid(tile);
+        let end = (seen.end - 1).div_euclid(tile) + 1;
+        start..end
+    }
 }
 
 /// One interior sample of the 3-band overlapping triangular dispersion spectrum.
@@ -749,6 +762,45 @@ pub struct GlassTransform {
     pub inv_row1: [f32; 3],
     /// Linear part of forward canvas transform: maps design displacement `(dx, dy)` to canvas texel displacement.
     pub fwd_linear: [f32; 4],
+}
+
+impl GlassTransform {
+    /// Composes `viewport` (scene -> root canvas texels) with `node` (local -> scene); `None` if singular.
+    pub fn from_canvas_ts(viewport: Transform2D, node: Transform2D) -> Option<Self> {
+        let a = f64::from(viewport.m00) * f64::from(node.m00)
+            + f64::from(viewport.m01) * f64::from(node.m10);
+        let b = f64::from(viewport.m00) * f64::from(node.m01)
+            + f64::from(viewport.m01) * f64::from(node.m11);
+        let tx = f64::from(viewport.m00) * f64::from(node.m02)
+            + f64::from(viewport.m01) * f64::from(node.m12)
+            + f64::from(viewport.m02);
+        let c = f64::from(viewport.m10) * f64::from(node.m00)
+            + f64::from(viewport.m11) * f64::from(node.m10);
+        let d = f64::from(viewport.m10) * f64::from(node.m01)
+            + f64::from(viewport.m11) * f64::from(node.m11);
+        let ty = f64::from(viewport.m10) * f64::from(node.m02)
+            + f64::from(viewport.m11) * f64::from(node.m12)
+            + f64::from(viewport.m12);
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() <= 1.0e-18 {
+            return None;
+        }
+        let ia = d / det;
+        let ib = -b / det;
+        let itx = -(ia * tx + ib * ty);
+        let ic = -c / det;
+        let id = a / det;
+        let ity = -(ic * tx + id * ty);
+        let values = [ia, ib, itx, ic, id, ity, a, b, c, d];
+        if !values.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            inv_row0: [ia as f32, ib as f32, itx as f32],
+            inv_row1: [ic as f32, id as f32, ity as f32],
+            fwd_linear: [a as f32, b as f32, c as f32, d as f32],
+        })
+    }
 }
 
 /// Evaluates one root canvas texel `(root_x, root_y)` in `pass` (`0..4`) against its own blurred tile, returning stored premultiplied RGBA8 bytes.

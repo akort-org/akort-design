@@ -108,6 +108,7 @@ impl ArenaItem for PaintCmd {
             | PaintCmd::BeginMaskContent
             | PaintCmd::PopMaskGroup
             | PaintCmd::BackgroundBlur { .. }
+            | PaintCmd::Glass { .. }
             | PaintCmd::DropShadow { .. }
             | PaintCmd::InnerShadow { .. }
             | PaintCmd::DrawInlineImage { .. } => {}
@@ -140,6 +141,7 @@ impl ArenaItem for PaintCmd {
             | PaintCmd::BeginMaskContent
             | PaintCmd::PopMaskGroup
             | PaintCmd::BackgroundBlur { .. }
+            | PaintCmd::Glass { .. }
             | PaintCmd::DropShadow { .. }
             | PaintCmd::InnerShadow { .. } => Some(0),
         }

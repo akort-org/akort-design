@@ -192,3 +192,41 @@ fn a_round_clip_counts_for_a_blur_only_if_it_cuts_or_is_filled() {
     assert!(is_in_round_clip(10.0, true, 8.0));
     assert!(!is_in_round_clip(0.0, true, 0.0));
 }
+
+#[test]
+fn glass_effect_records_before_fill_with_decoded_fields() {
+    let word = crate::ir::EFFECT_WORDS
+        .iter()
+        .find(|w| w.word == "glass")
+        .unwrap();
+    let kind = word.effect(&[
+        ("depth", crate::ir::EffectValue::Float(16.0)),
+        ("refraction", crate::ir::EffectValue::Float(0.6)),
+        ("light", crate::ir::EffectValue::Float(0.4)),
+        ("angle", crate::ir::EffectValue::Float(30.0)),
+        ("dispersion", crate::ir::EffectValue::Float(0.2)),
+        ("frost", crate::ir::EffectValue::Float(4.0)),
+    ]);
+    let mut root = node("root", NodeKind::Frame, [0.0, 0.0, 80.0, 72.0], &[]);
+    root.corner_radii = CornerRadii::uniform(12.0);
+    root.fills = vec![solid(0.1)];
+    root.effects = vec![Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind,
+    }];
+    let list = record_root(vec![root], &ResolvedView::default(), "root");
+    assert_eq!(command_tags(&list), ["begin", "glass", "fill", "end"]);
+    let PaintCmd::Glass { spec, opacity } = list.commands[1] else {
+        panic!("expected Glass command");
+    };
+    assert_eq!(opacity, 1.0);
+    assert_eq!(spec.params.size, [80.0, 72.0]);
+    assert_eq!(spec.params.corner_radius, 12.0);
+    assert_eq!(spec.params.depth, 16.0);
+    assert_eq!(spec.params.refraction, 0.6);
+    assert_eq!(spec.params.light, 0.4);
+    assert_eq!(spec.params.angle_deg, 30.0);
+    assert_eq!(spec.params.dispersion, 0.2);
+    assert_eq!(spec.params.frost, 4.0);
+}

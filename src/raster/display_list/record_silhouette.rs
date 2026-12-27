@@ -696,6 +696,7 @@ pub(super) fn record_silhouette(
             PaintCmd::BeginSubtree { .. }
             | PaintCmd::EndSubtree
             | PaintCmd::BackgroundBlur { .. }
+            | PaintCmd::Glass { .. }
             | PaintCmd::InnerShadow { .. } => {}
         }
         if found.shapes > MAX_SILHOUETTE_SHAPES {

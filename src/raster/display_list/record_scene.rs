@@ -51,7 +51,10 @@ use closed_form::{
     Content, blurred_child, blurred_rect, lone_child_shape, lone_shape, visible_strokes,
 };
 use cutouts::{Cutout, child_cutouts};
-use glass::{collect_background_blurs, mark_in_round_clip, settle_content_blurs};
+use glass::{
+    collect_background_blurs, collect_glass_effects, mark_in_round_clip, record_glass_effects,
+    settle_content_blurs,
+};
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
 pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
 use shadows::{
@@ -495,6 +498,7 @@ fn record_layers_and_content(
     for effect in &node.effects {
         if effect.visible
             && let EffectKind::Exotic { kind, raw } = &effect.kind
+            && kind != "GLASS"
         {
             ctx.emit_diag(
                 "UnsupportedEffectDiagnostic",
@@ -511,6 +515,7 @@ fn record_layers_and_content(
 
     let mut shape = ShapePath::build(ctx, node, frame.w, frame.h)?;
     let mut bg_blurs = collect_background_blurs(ctx, node, &mut shape, frame.world_ts)?;
+    let glasses = collect_glass_effects(ctx, node, &mut shape, frame)?;
     let has_layer_compositing = layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4;
     let opacity = node.opacity.clamp(0.0, 1.0);
     // Children are stored in page space; `move_page_bounds` moves the bounds of a layer to the scene.
@@ -554,6 +559,7 @@ fn record_layers_and_content(
 
     if !has_layer_compositing && !isolates_node(occ) {
         record_background_blurs(ctx, bg_blurs)?;
+        record_glass_effects(ctx, glasses)?;
         return record_node_content(ctx, occ, frame, shape);
     }
     let (open, close) = if node.blend_mode == BlendMode::PassThrough {
@@ -570,6 +576,7 @@ fn record_layers_and_content(
                 ],
             };
             let start = layer.open(ctx)?;
+            record_glass_effects(ctx, glasses)?;
             record_node_content(ctx, occ, frame, shape)?;
             close_blurred_group(ctx, node, (start, effect))?;
             if !is_exact_radius(radius) {
@@ -608,6 +615,7 @@ fn record_layers_and_content(
     }
     ctx.builder.push_cmd(open)?;
     record_background_blurs(ctx, bg_blurs)?;
+    record_glass_effects(ctx, glasses)?;
     record_node_content(ctx, occ, frame, shape)?;
     ctx.builder.push_cmd(close)?;
     Ok(())

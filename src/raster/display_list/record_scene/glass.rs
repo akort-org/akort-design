@@ -1,15 +1,16 @@
 //! Background blurs, which show wherever their node paints anything: in its outline if it has a fill, else under its strokes, its children or its letters.
 
 use crate::error::DesignResult;
-use crate::ir::{EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D};
+use crate::ir::{EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D, is_glass_effect};
 use crate::raster::effects::is_upright_glass;
+use crate::raster::exact::glass::GlassParams;
 use crate::raster::raster_shadow::is_exact_radius;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_silhouette::{SilhouetteUse, box_of_silhouette, record_silhouette};
 use super::super::record_strokes::is_rect_like_kind;
-use super::super::{BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId};
+use super::super::{BgBlurSpec, EffectSource, GlassSpec, PaintCmd, PathData, PathFillRule, PathId};
 use super::child_boxes::scene_box;
 use super::shadows::{has_visible_fill, report_gaussian};
 use super::{NodeFrame, ShapePath, is_rect};
@@ -189,6 +190,85 @@ pub(super) fn settle_content_blurs(
                 ..*blur
             };
         }
+    }
+    Ok(())
+}
+
+/// Collects Figma `GLASS` effects on `node` into [`GlassSpec`] commands.
+pub(super) fn collect_glass_effects(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    shape: &mut ShapePath,
+    frame: NodeFrame,
+) -> DesignResult<Vec<GlassSpec>> {
+    let has_glass = node
+        .effects
+        .iter()
+        .any(|e| e.visible && is_glass_effect(&e.kind));
+    if !has_glass {
+        return Ok(Vec::new());
+    }
+    let Some((path, fill_rule)) = shape.recorded(ctx)? else {
+        return Ok(Vec::new());
+    };
+    let radii = node.corner_radii;
+    let corner_radius = if node.kind == NodeKind::Ellipse {
+        frame.w.min(frame.h) * 0.5
+    } else {
+        radii
+            .top_left
+            .max(radii.top_right)
+            .max(radii.bottom_right)
+            .max(radii.bottom_left)
+    };
+    let mut specs = Vec::new();
+    for effect in &node.effects {
+        if !effect.visible {
+            continue;
+        }
+        let EffectKind::Exotic { kind, raw } = &effect.kind else {
+            continue;
+        };
+        if kind != "GLASS" {
+            continue;
+        }
+        let Some(glass) = ctx.decode_glass(raw)? else {
+            ctx.emit_diag(
+                "UnsupportedEffectDiagnostic",
+                node.id.as_str(),
+                "unsupported glass effect skipped during rasterization".to_owned(),
+            )?;
+            continue;
+        };
+        specs.push(GlassSpec {
+            path,
+            fill_rule,
+            transform: frame.world_ts,
+            params: GlassParams {
+                size: [frame.w, frame.h],
+                corner_radius,
+                depth: glass.depth,
+                refraction: glass.refraction,
+                dispersion: glass.dispersion,
+                light: glass.light,
+                angle_deg: glass.angle_deg,
+                frost: glass.frost,
+                bevel: glass.bevel,
+                reflection: glass.reflection,
+            },
+        });
+    }
+    Ok(specs)
+}
+
+/// Emits `PaintCmd::Glass` commands for each collected glass effect.
+pub(super) fn record_glass_effects(
+    ctx: &mut RecordContext<'_>,
+    glasses: Vec<GlassSpec>,
+) -> DesignResult<()> {
+    for spec in glasses {
+        ctx.builder
+            .push_cmd(PaintCmd::Glass { spec, opacity: 1.0 })?;
     }
     Ok(())
 }

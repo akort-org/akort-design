@@ -102,6 +102,28 @@ impl DisplayList {
         })
     }
 
+    /// Backdrop for a `GLASS` effect: all commands below `end` touching `area` (content outside the glass box included), without background blurs or lower glass effects.
+    pub(in crate::raster) fn glass_backdrop(
+        &self,
+        end: usize,
+        area: [f32; 4],
+        ground: Option<ColorRgba>,
+        budget: &RequestMemoryBudget,
+        mut touches: impl FnMut(&Self, &PaintCmd) -> bool,
+    ) -> DesignResult<DisplayList> {
+        let mut below = DisplayListBuilder::new(self.crop_bounds, None, budget.clone())?;
+        if let Some(ground) = ground.filter(|c| c.a > 0.0) {
+            push_ground(&mut below, area, ground)?;
+        }
+        if let Some(underlay) = self.underlay.as_deref() {
+            let all = underlay.commands.len();
+            Copier::new(underlay, &mut below)
+                .copy(0..all, all, &mut |cmd| touches(underlay, cmd))?;
+        }
+        Copier::new(self, &mut below).copy(0..end, end, &mut |cmd| touches(self, cmd))?;
+        Ok(below.finish())
+    }
+
     /// The solid fills of the exported node, if the glass is not that itself: they go on beside it.
     fn fill_endlessly(
         &self,
@@ -237,7 +259,8 @@ impl<'l, 'b> Copier<'l, 'b> {
             match cmd {
                 PaintCmd::BeginSubtree { .. }
                 | PaintCmd::EndSubtree
-                | PaintCmd::BackgroundBlur { .. } => {}
+                | PaintCmd::BackgroundBlur { .. }
+                | PaintCmd::Glass { .. } => {}
                 _ if square.is_some() => self.close_cut()?,
                 _ => self.open_cut()?,
             }
@@ -246,7 +269,8 @@ impl<'l, 'b> Copier<'l, 'b> {
             match cmd {
                 PaintCmd::BeginSubtree { .. }
                 | PaintCmd::EndSubtree
-                | PaintCmd::BackgroundBlur { .. } => {}
+                | PaintCmd::BackgroundBlur { .. }
+                | PaintCmd::Glass { .. } => {}
                 PaintCmd::PushIsolatedLayer {
                     layer_blur_radius, ..
                 } => {

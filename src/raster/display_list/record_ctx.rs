@@ -447,6 +447,20 @@ impl<'a> RecordContext<'a> {
         self.wire_reader.as_ref().map(|reader| (reader, schema))
     }
 
+    pub(crate) fn decode_glass(
+        &mut self,
+        raw: &crate::ir::UnknownEffectRaw,
+    ) -> DesignResult<Option<crate::ir::GlassEffect>> {
+        if let Some(glass) = crate::ir::GlassEffect::from_metadata(raw) {
+            return Ok(Some(glass));
+        }
+        self.ensure_wire_schema()?;
+        let Some(schema) = self.wire_schema.as_ref().map(WireSchemaHolder::as_schema) else {
+            return Ok(None);
+        };
+        crate::ir::GlassEffect::from_raw(schema, raw)
+    }
+
     pub(crate) fn ensure_font_retained(&mut self, face_id: &str) -> DesignResult<bool> {
         if self.retained_fonts.contains_key(face_id) {
             return Ok(true);

@@ -269,6 +269,9 @@ impl CpuTinySkiaBackend<'_> {
                         )?;
                     }
                 }
+                PaintCmd::Glass { spec, opacity } => {
+                    self.apply_glass(dl, &mut surfaces, spec, *opacity, idx)?;
+                }
                 PaintCmd::DropShadow {
                     source,
                     color,

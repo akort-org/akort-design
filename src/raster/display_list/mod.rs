@@ -46,6 +46,7 @@ use crate::ir::{
     OccurrenceId, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
+use crate::raster::exact::glass::GlassParams;
 use crate::raster::exact::image_levels::QuarterTurns;
 use crate::raster::pattern_picture::PatternCell;
 use crate::raster::transforms::StandaloneTarget;
@@ -215,6 +216,15 @@ pub struct BgBlurSpec {
     pub ink: Option<[f32; 4]>,
 }
 
+/// Figma's `GLASS` effect: frosted backdrop refraction, dispersion, and specular bevel lighting inside the path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassSpec {
+    pub path: PathId,
+    pub fill_rule: PathFillRule,
+    pub transform: Transform2D,
+    pub params: GlassParams,
+}
+
 /// Premultiplied sRGB RGBA8 pixels, row-major without padding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineImage {
@@ -308,6 +318,10 @@ pub enum PaintCmd {
     PopMaskGroup,
     BackgroundBlur {
         spec: BgBlurSpec,
+        opacity: f32,
+    },
+    Glass {
+        spec: GlassSpec,
         opacity: f32,
     },
     DropShadow {

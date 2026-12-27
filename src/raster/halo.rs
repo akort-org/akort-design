@@ -65,6 +65,7 @@ impl<'a> HaloWalker<'a> {
         &mut self,
         ordered: &[(OccurrenceId, NodeId)],
         mut canvas_reach_2x: f64,
+        in_layer_blur: bool,
         depth: usize,
     ) -> f64 {
         let mut produced_reach_2x: f64 = 0.0;
@@ -87,7 +88,7 @@ impl<'a> HaloWalker<'a> {
                 let mask_reach_2x = if mask_kind == MaskKind::Vector {
                     0.0
                 } else {
-                    self.walk_node(child_occ, child_src, canvas_reach_2x, depth)
+                    self.walk_node(child_occ, child_src, canvas_reach_2x, in_layer_blur, depth)
                 };
                 let mut group_canvas_reach_2x = canvas_reach_2x;
                 let mut group_produced_2x: f64 = mask_reach_2x;
@@ -100,7 +101,13 @@ impl<'a> HaloWalker<'a> {
                     if next_is_mask {
                         break;
                     }
-                    let next_out = self.walk_node(next_occ, next_src, group_canvas_reach_2x, depth);
+                    let next_out = self.walk_node(
+                        next_occ,
+                        next_src,
+                        group_canvas_reach_2x,
+                        in_layer_blur,
+                        depth,
+                    );
                     group_canvas_reach_2x = group_canvas_reach_2x.max(next_out);
                     group_produced_2x = group_produced_2x.max(next_out);
                     idx += 1;
@@ -114,7 +121,8 @@ impl<'a> HaloWalker<'a> {
                 idx += 1;
                 continue;
             }
-            let child_out = self.walk_node(child_occ, child_src, canvas_reach_2x, depth);
+            let child_out =
+                self.walk_node(child_occ, child_src, canvas_reach_2x, in_layer_blur, depth);
             canvas_reach_2x = canvas_reach_2x.max(child_out);
             produced_reach_2x = produced_reach_2x.max(child_out);
             idx += 1;
@@ -127,6 +135,7 @@ impl<'a> HaloWalker<'a> {
         occ_id: &OccurrenceId,
         source_id: &NodeId,
         canvas_reach_2x: f64,
+        in_layer_blur: bool,
         depth: usize,
     ) -> f64 {
         if depth >= MAX_HALO_WALK_DEPTH || !self.visiting.insert(occ_id.clone()) {
@@ -146,6 +155,7 @@ impl<'a> HaloWalker<'a> {
         let mut has_layer_blur = false;
         let mut own_layer_blur_2x: f64 = 0.0;
         let mut own_bg_blur_2x: f64 = 0.0;
+        let mut own_glass_2x: f64 = 0.0;
         let mut own_shadow_2x: f64 = 0.0;
         for effect in &node.effects {
             if !effect.visible {
@@ -195,11 +205,16 @@ impl<'a> HaloWalker<'a> {
                             bevel: glass.bevel,
                             reflection: glass.reflection,
                         };
-                        own_bg_blur_2x += params.backdrop_reach_canvas(self.eff_scale);
+                        own_glass_2x =
+                            own_glass_2x.max(params.backdrop_reach_canvas(self.eff_scale));
                     }
                 }
                 EffectKind::Exotic { .. } => {}
             }
+        }
+        // Redrawn glass reads from its own display list; only glass inside a blurred layer reads the band surface.
+        if in_layer_blur || has_layer_blur {
+            own_bg_blur_2x += own_glass_2x;
         }
 
         let bg_dep_2x = if own_bg_blur_2x > 0.0 {
@@ -232,7 +247,12 @@ impl<'a> HaloWalker<'a> {
             }
             // Background blurs see through isolated layers as well.
             let child_canvas_in_2x = canvas_reach_2x.max(bg_dep_2x).max(own_shadow_2x);
-            children_produced_2x = self.walk_children(&children, child_canvas_in_2x, depth + 1);
+            children_produced_2x = self.walk_children(
+                &children,
+                child_canvas_in_2x,
+                in_layer_blur || has_layer_blur,
+                depth + 1,
+            );
         }
 
         let node_out_reach_2x = if is_isolated_layer {
@@ -356,14 +376,14 @@ pub(crate) fn compute_supersample_halo_pad(
     let mut walker = HaloWalker::new(doc, resolved, (eff_scale, kernel));
     match roots {
         Some([(occ_id, source_id)]) => {
-            walker.walk_node(occ_id, source_id, 0.0, 0);
+            walker.walk_node(occ_id, source_id, 0.0, false, 0);
         }
         Some(slice) => {
-            walker.walk_children(slice, 0.0, 0);
+            walker.walk_children(slice, 0.0, false, 0);
         }
         None => {
             let discovered = discover_effective_scene_roots(doc, resolved);
-            walker.walk_children(&discovered, 0.0, 0);
+            walker.walk_children(&discovered, 0.0, false, 0);
         }
     }
     (walker.max_reach_2x / 2.0)

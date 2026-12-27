@@ -110,6 +110,12 @@ impl Canvas {
         lattice_blur_px(self.kernel, radius, self.eff_scale).ceil() as u32 + EDGE_SLACK
     }
 
+    /// Whether the viewport maps scene axes straight onto canvas axes so redrawn glasses apply.
+    pub(super) fn is_axis_aligned(&self) -> bool {
+        let ts = self.viewport_ts;
+        ts.m01 == 0.0 && ts.m10 == 0.0 && ts.m00 > 0.0 && ts.m11 > 0.0
+    }
+
     /// Texels around those that a glass effect shows from which it reads its backdrop.
     pub(super) fn glass_reach(&self, spec: &GlassSpec) -> u32 {
         let reach = spec

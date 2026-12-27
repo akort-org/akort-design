@@ -75,22 +75,82 @@ pub(in crate::raster::gpu) fn bare_frame_bytes(size: [u32; 2]) -> u64 {
         .saturating_add(output_bytes(texels))
 }
 
+/// Peak VRAM of one redrawn glass tile (`<= 2n x 2n` picture with nested backdrop layers + `n x 2n` half + `n x n` blurred).
+fn glass_tile_bytes(dl: &DisplayList, n_cap: u32) -> u64 {
+    let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
+    let n = u64::from(n_cap);
+    let side = 2 * n;
+    let underlay_depth = dl.underlay.as_deref().map_or(0, deepest_layer);
+    let backdrop_depth = deepest_layer(dl).max(underlay_depth);
+    let has_masks = |list: &DisplayList| {
+        list.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                PaintCmd::DropShadow { .. }
+                    | PaintCmd::InnerShadow { .. }
+                    | PaintCmd::FillBoolean { .. }
+                    | PaintCmd::StrokeBoolean { .. }
+            )
+        })
+    };
+    let masks = if has_masks(dl) || dl.underlay.as_deref().is_some_and(has_masks) {
+        mask_bytes()
+    } else {
+        0
+    };
+    let picture = (side * side).saturating_mul(
+        frame_bytes()
+            .saturating_mul(1 + backdrop_depth)
+            .saturating_add(masks),
+    );
+    let blur = (n * side + n * n).saturating_mul(samples);
+    picture.saturating_add(blur)
+}
+
 /// An upper bound of what the whole canvas needs that takes nothing but the nesting of the layers.
 pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]) -> u64 {
-    let effects = dl.commands.iter().map(|cmd| match cmd {
-        // Those of a layer draw into a frame of their own, beside its pixels.
-        _ if most_background_blurs(cmd) > 0 => frame_bytes() + backdrop_bytes(dl),
-        PaintCmd::DropShadow { .. }
-        | PaintCmd::InnerShadow { .. }
-        | PaintCmd::FillBoolean { .. }
-        | PaintCmd::StrokeBoolean { .. } => mask_bytes(),
-        _ => 0,
-    });
-    let effects = effects.max().unwrap_or(0);
+    let mut effects = 0_u64;
+    let mut glass_tile = 0_u64;
+    let mut isolated_blurred: Vec<bool> = Vec::new();
+    for cmd in &dl.commands {
+        match cmd {
+            PaintCmd::PushIsolatedLayer {
+                layer_blur_radius,
+                bg_blurs,
+                ..
+            } => {
+                isolated_blurred.push(layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0));
+                if !bg_blurs.is_empty() {
+                    effects = effects.max(frame_bytes() + backdrop_bytes(dl));
+                }
+            }
+            PaintCmd::PopIsolatedLayer => {
+                isolated_blurred.pop();
+            }
+            PaintCmd::BackgroundBlur { .. } => {
+                effects = effects.max(frame_bytes() + backdrop_bytes(dl));
+            }
+            PaintCmd::Glass { spec, .. } => {
+                let n = spec.params.lattice_cells() as u32;
+                glass_tile = glass_tile.max(glass_tile_bytes(dl, n));
+                if isolated_blurred.iter().any(|&b| b) {
+                    effects = effects.max(frame_bytes() + backdrop_bytes(dl));
+                }
+            }
+            PaintCmd::DropShadow { .. }
+            | PaintCmd::InnerShadow { .. }
+            | PaintCmd::FillBoolean { .. }
+            | PaintCmd::StrokeBoolean { .. } => {
+                effects = effects.max(mask_bytes());
+            }
+            _ => {}
+        }
+    }
     let layers = frame_bytes().saturating_mul(1 + deepest_layer(dl));
     let texels = texels(FrameArea::full(size));
     texels
         .saturating_mul(layers.saturating_add(effects))
+        .saturating_add(glass_tile)
         .saturating_add(output_bytes(texels))
 }
 
@@ -113,7 +173,7 @@ fn closes_layer(cmd: &PaintCmd) -> bool {
 fn most_background_blurs(cmd: &PaintCmd) -> usize {
     match cmd {
         PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs.len(),
-        PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. } => 1,
+        PaintCmd::BackgroundBlur { .. } => 1,
         _ => 0,
     }
 }
@@ -126,6 +186,8 @@ fn most_steps(cmd: &PaintCmd) -> usize {
         | PaintCmd::FillBoolean { .. }
         | PaintCmd::StrokeBoolean { .. }
         | PaintCmd::BeginMaskContent => 1,
+        // A glass inside a blurred layer emits both its tile cost and a canvas snapshot spill.
+        PaintCmd::Glass { .. } => 2,
         _ if opens_layer(cmd) => 2 + most_background_blurs(cmd),
         _ => most_background_blurs(cmd),
     }
@@ -171,6 +233,12 @@ pub(super) enum Step {
     MaskContent,
     /// Reads what is drawn already, in all open frames.
     BackgroundBlur(Spill),
+    /// Redraws one `2n x 2n` tile at a time where `visible` meets the window.
+    Glass {
+        visible: FrameArea,
+        tile_bytes: u64,
+        tile_side: u32,
+    },
     /// Reads only textures of its own.
     Shadow(Spill),
     /// A Boolean, which is drawn as a mask of this box.
@@ -186,6 +254,8 @@ struct OpenFrame {
     scissors: Vec<FrameArea>,
     /// Whether it is under a vector mask, which is a clip of the frame below.
     masked_by_clip: bool,
+    /// Whether this frame or an enclosing one applies a layer blur, forcing glass fallback snapshots.
+    is_blurred: bool,
     /// Drawn into the frame below when it closes.
     background_blurs: Vec<Spill>,
 }
@@ -197,6 +267,7 @@ impl OpenFrame {
             layer: None,
             scissors: Vec::new(),
             masked_by_clip: false,
+            is_blurred: false,
             background_blurs: Vec::new(),
         }
     }
@@ -346,6 +417,7 @@ impl Frames {
                     ..glass(frame, spec)
                 };
                 OpenFrame {
+                    is_blurred: frame.is_blurred || reach > 0,
                     background_blurs: bg_blurs.iter().map(glass).collect(),
                     ..OpenFrame::over(region)
                 }
@@ -356,7 +428,10 @@ impl Frames {
                 below = Below::Pixels;
                 let region = roi_scene_bounds
                     .map_or(whole, |roi| canvas.touched(identity, roi, FADED_LAYER_PAD));
-                OpenFrame::over(region)
+                OpenFrame {
+                    is_blurred: frame.is_blurred,
+                    ..OpenFrame::over(region)
+                }
             }
             PaintCmd::PushMaskGroup { kind, vector_mask } => {
                 let masked_by_clip = *kind == MaskKind::Vector;
@@ -370,6 +445,7 @@ impl Frames {
                     bounds.map_or(whole, |hint| canvas.touched(identity, hint, MASK_GROUP_PAD));
                 OpenFrame {
                     masked_by_clip,
+                    is_blurred: frame.is_blurred,
                     ..OpenFrame::over(region)
                 }
             }
@@ -382,14 +458,27 @@ impl Frames {
                     }
                     PaintCmd::Glass { spec, .. } => {
                         let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
-                        let reach = canvas.glass_reach(spec);
-                        let spill = Spill {
-                            region: overlap(grown(shape, reach), frame.region),
-                            visible: overlap(overlap(shape, frame.region), frame.visible()),
-                            reach,
-                            copy: 0,
-                        };
-                        self.steps.push((command, Step::BackgroundBlur(spill)));
+                        let visible = overlap(overlap(shape, frame.region), frame.visible());
+                        let n_cap = spec.params.lattice_cells() as u32;
+                        let tile_bytes = glass_tile_bytes(dl, n_cap);
+                        self.steps.push((
+                            command,
+                            Step::Glass {
+                                visible,
+                                tile_bytes,
+                                tile_side: 2 * n_cap,
+                            },
+                        ));
+                        if frame.is_blurred || !canvas.is_axis_aligned() {
+                            let reach = canvas.glass_reach(spec);
+                            let spill = Spill {
+                                region: overlap(grown(shape, reach), frame.region),
+                                visible,
+                                reach,
+                                copy: 0,
+                            };
+                            self.steps.push((command, Step::BackgroundBlur(spill)));
+                        }
                     }
                     PaintCmd::FillBoolean { bool_id, .. } => {
                         let area = canvas.boolean_box(dl, *bool_id, 0.0);

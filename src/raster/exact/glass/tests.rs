@@ -341,8 +341,11 @@ fn backdrop_reach_and_limit_clamping_diagnostics() {
     huge_reach.depth = 10_000.0;
     huge_reach.refraction = 5.0;
     assert!(huge_reach.clamped_limit_reason().is_some());
-    assert_eq!(
-        huge_reach.backdrop_reach_design(),
-        f64::from(MAX_GLASS_RADIUS)
-    );
+    assert!(huge_reach.backdrop_reach_design() <= f64::from(MAX_GLASS_RADIUS));
+
+    // High reflectionDistance (gv-reflect: r_ref = 20) stays bounded by one 512-texel tile's lattice span.
+    let mut reflect = normal;
+    reflect.reflection = 20.0;
+    assert!(reflect.backdrop_reach_canvas(6.0) < 700.0);
+    assert!(reflect.backdrop_reach_canvas(8.0) < 750.0);
 }

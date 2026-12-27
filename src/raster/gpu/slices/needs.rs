@@ -132,6 +132,16 @@ impl Needs {
                 self.read_canvas(open, spill, frames.backdrop);
                 self.note(command, Need::BackgroundBlur(need));
             }
+            Step::Glass {
+                visible,
+                tile_bytes,
+                tile_side,
+            } => {
+                if !overlap(top.need, visible).is_empty() {
+                    self.longest = self.longest.max(tile_side);
+                    top.held.add(tile_bytes);
+                }
+            }
             Step::MaskContent => {
                 let need = top.need;
                 self.note(command, Need::MaskContent(need));

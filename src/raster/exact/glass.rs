@@ -255,16 +255,30 @@ impl GlassParams {
         (d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca)).min(f64::from(MAX_GLASS_RADIUS))
     }
 
-    /// Maximum backdrop reach in design px for slices, bounds, and underlay queries.
+    /// Maximum backdrop reach in design px for scale-independent underlay and render-scan queries.
     #[inline]
     pub fn backdrop_reach_design(self) -> f64 {
         let pad = self.padding_design();
+        let tile_cap = pad + TILE_TEXELS as f64;
         (f64::from(self.effective_frost()) + self.max_displacement_design())
             .max(pad)
+            .min(tile_cap)
             .min(f64::from(MAX_GLASS_RADIUS))
     }
 
-    /// Maximum backdrop reach in canvas texels (refraction + dispersion + frost + lattice margin).
+    /// Maximum displacement magnitude in canvas texels, bounded by one 512-texel tile's lattice span.
+    #[inline]
+    pub fn max_displacement_canvas(self, eff_scale: f32) -> f64 {
+        let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
+            f64::from(eff_scale)
+        } else {
+            1.0
+        };
+        let tile_bound = TILE_TEXELS as f64 + scale * self.padding_design();
+        (scale * self.max_displacement_design()).min(tile_bound)
+    }
+
+    /// Maximum backdrop reach in canvas texels, bounded by one 512-texel tile's lattice span plus margin.
     #[inline]
     pub fn backdrop_reach_canvas(self, eff_scale: f32) -> f64 {
         let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
@@ -273,7 +287,9 @@ impl GlassParams {
             1.0
         };
         let lattice = GlassLattice::new(self, scale);
-        scale * self.backdrop_reach_design() + lattice.cell_size() * 3.0 + 4.0
+        let raw = scale * (f64::from(self.effective_frost()) + self.max_displacement_design());
+        let tile_bound = TILE_TEXELS as f64 + scale * self.padding_design();
+        raw.min(tile_bound) + lattice.cell_size() * 3.0 + 4.0
     }
 
     /// Returns a diagnostic message if any glass parameter or derived backdrop reach was capped or non-finite.

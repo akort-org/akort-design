@@ -590,7 +590,7 @@ fn frames_of_the_wasm_canvas_are_cut_only_when_they_need_more_than_its_budget() 
 }
 
 #[test]
-fn glass_expands_slice_root_beyond_its_box_and_charges_backdrop_memory() {
+fn glass_charges_one_tile_only_where_touched_and_expands_root_only_in_blurred_layer() {
     use crate::raster::display_list::GlassSpec;
     use crate::raster::exact::glass::GlassParams;
 
@@ -614,24 +614,37 @@ fn glass_expands_slice_root_beyond_its_box_and_charges_backdrop_memory() {
     };
     let reach = canvas.glass_reach(&spec);
     assert!(reach > 40, "expected reach > 40 canvas texels, got {reach}");
-    let dl = scene(
+
+    // Redrawn glass: slice root stays at core, untouched slices pay 0, touched slices pay one tile.
+    let redrawn = scene(
         [60.0, 60.0, 80.0, 80.0],
         vec![PaintCmd::Glass { spec, opacity: 1.0 }],
     );
-    let cutter = Cutter::new(&dl, &canvas);
-    // Core touches only the left half of the glass box (canvas x: 120..200, y: 120..280).
+    let cutter = Cutter::new(&redrawn, &canvas);
     let core = FrameArea {
         min: [0, 0],
         max: [200, 400],
     };
+    let touched = cutter.needs(core);
+    assert_eq!(touched.root, core);
+    let untouched = cutter.needs(FrameArea {
+        min: [0, 0],
+        max: [100, 400],
+    });
+    assert!(touched.bytes([200, 400]) > untouched.bytes([200, 400]));
+    let plain = scene([60.0, 60.0, 80.0, 80.0], vec![fill(PathId(0))]);
+    assert!(whole_frame_bound(&redrawn, canvas.size) > whole_frame_bound(&plain, canvas.size));
+
+    // Blurred-layer glass (canvas fallback): expands root by reach.
+    let fallback = scene(
+        [60.0, 60.0, 80.0, 80.0],
+        vec![blurred(4.0), PaintCmd::Glass { spec, opacity: 1.0 }, POP],
+    );
+    let cutter = Cutter::new(&fallback, &canvas);
     let needs = cutter.needs(core);
-    // Root must extend beyond the glass box's right edge of core (200) by `reach` (capped at glass+reach).
     assert!(
         needs.root.max[0] >= 200 + reach.min(80),
-        "root {:?} should extend right by reach {reach}",
+        "fallback root {:?} should extend right by reach {reach}",
         needs.root
     );
-    // Whole-frame bound must include the backdrop cost.
-    let plain = scene([60.0, 60.0, 80.0, 80.0], vec![fill(PathId(0))]);
-    assert!(whole_frame_bound(&dl, canvas.size) > whole_frame_bound(&plain, canvas.size));
 }

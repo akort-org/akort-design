@@ -11,7 +11,6 @@ use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, GlassSpec, PaintCmd, PathData, PathFillRule, ResolvedPaint,
 };
 use akort_design::raster::exact::glass::GlassParams;
-use akort_design::raster::export_svg_with_budget;
 use akort_design::raster::gpu::ForcedSlices;
 use akort_design::raster::gpu::device::{GpuContext, TexturePool};
 use akort_design::raster::gpu::images::GpuImageCache;
@@ -19,6 +18,7 @@ use akort_design::raster::gpu::pipelines::GpuPipelines;
 use akort_design::raster::gpu::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
 };
+use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend, export_svg_with_budget};
 use akort_design::text_icons::CosmicTextShaper;
 
 use crate::{
@@ -745,4 +745,242 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
         let sliced = render(&dl, Some(ForcedSlices::Grid([2, 2])));
         assert_same_bytes(label, &sliced, &whole);
     }
+}
+
+#[test]
+fn thirty_glasses_at_3x_stay_at_2x_supersampling_and_match_cpu() {
+    if !require_gpu_or_skip("thirty_glasses_at_3x_stay_at_2x_supersampling_and_match_cpu") {
+        return;
+    }
+    let mut nodes = Vec::new();
+    let presets = [
+        GlassCfg {
+            refraction: 0.8,
+            ..GlassCfg::default()
+        },
+        GlassCfg {
+            refraction: 0.8,
+            dispersion: 1.0,
+            ..GlassCfg::default()
+        },
+        GlassCfg {
+            light: 0.8,
+            angle: 45.0,
+            ..GlassCfg::default()
+        },
+        GlassCfg {
+            frost: 6.0,
+            ..GlassCfg::default()
+        },
+        GlassCfg {
+            refraction: 0.8,
+            bevel: 10.0,
+            ..GlassCfg::default()
+        },
+        GlassCfg {
+            refraction: 0.8,
+            reflection: 20.0,
+            ..GlassCfg::default()
+        },
+    ];
+    for idx in 0..30 {
+        let col = (idx % 6) as f32;
+        let row = (idx / 6) as f32;
+        let x = 40.0 + col * 256.0;
+        let y = 40.0 + row * 300.0;
+        nodes.push(filled(
+            &format!("bar-a-{idx}"),
+            NodeKind::Rectangle,
+            [x - 8.0, y - 8.0, 20.0, 44.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ));
+        nodes.push(filled(
+            &format!("bar-b-{idx}"),
+            NodeKind::Rectangle,
+            [x + 12.0, y - 8.0, 20.0, 44.0],
+            [0.95, 0.1, 0.1, 1.0],
+        ));
+        let mut g = filled(
+            &format!("glass-{idx}"),
+            NodeKind::Frame,
+            [x, y, 28.0, 28.0],
+            [1.0, 1.0, 1.0, 0.1],
+        );
+        g.clips_content = true;
+        g.corner_radii = CornerRadii::uniform(8.0);
+        g.effects = vec![glass_effect(presets[idx % presets.len()])];
+        nodes.push(g);
+    }
+    let mut scene = Scene::board(1600.0, 1600.0, nodes);
+    scene.scale = 3.0;
+    scene.rounding = FigmaRounding::Export;
+    let gpu = scene.render(RenderBackend::Gpu);
+    assert!(
+        !has_diag(&gpu, "GpuSupersampleFallback"),
+        "expected 2x supersampling without fallback, got {:?}",
+        gpu.diagnostics
+    );
+    let cpu = scene.render(RenderBackend::Cpu);
+    assert_same_bytes("30 glasses at 3x", &gpu.image, &cpu.image);
+}
+
+#[test]
+fn glass_1000x1000_at_2x_reports_bounded_vram_and_cpu_memory() {
+    if !require_gpu_or_skip("glass_1000x1000_at_2x_reports_bounded_vram_and_cpu_memory") {
+        return;
+    }
+    let budget = RequestMemoryBudget::default();
+    let mut b = DisplayListBuilder::new(
+        [0.0, 0.0, 1000.0, 1000.0],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget.clone(),
+    )
+    .unwrap();
+    let left = b
+        .push_path(PathData::rect([0.0, 0.0, 500.0, 1000.0]))
+        .unwrap();
+    b.push_cmd(PaintCmd::FillPath {
+        path: left,
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D::identity(),
+        node_size: [500.0, 1000.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(0.1, 0.2, 0.8, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    let gp = b
+        .push_path(PathData::rect([0.0, 0.0, 1000.0, 1000.0]))
+        .unwrap();
+    b.push_cmd(PaintCmd::Glass {
+        spec: GlassSpec {
+            path: gp,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D::identity(),
+            params: GlassParams {
+                size: [1000.0, 1000.0],
+                corner_radius: 24.0,
+                depth: 20.0,
+                refraction: 0.8,
+                dispersion: 0.5,
+                light: 0.6,
+                angle_deg: 45.0,
+                frost: 4.0,
+                bevel: 0.0,
+                reflection: 0.0,
+            },
+        },
+        opacity: 1.0,
+    })
+    .unwrap();
+    let dl = b.finish();
+
+    let ctx = GpuContext::new_headless_blocking().unwrap();
+    let pipes = GpuPipelines::new(&ctx.device);
+    let mut pool = TexturePool::new(&ctx);
+    let mut images = GpuImageCache::new(&ctx);
+    let assets = TestAssets::default();
+    let gpu_host_budget = RequestMemoryBudget::default();
+    let mut diags = Vec::new();
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D {
+            m00: 2.0,
+            m11: 2.0,
+            ..Transform2D::identity()
+        },
+        eff_scale: 2.0,
+        target_size: [2000, 2000],
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        rounding: FigmaRounding::Export,
+        look: BlurLook::DEFAULT,
+    };
+    let (_pixels, _res) = render_display_list_to_rgba_blocking(
+        GpuReplayResources {
+            ctx: &ctx,
+            pipes: &pipes,
+            pool: &mut pool,
+            images: &mut images,
+            assets: &assets,
+            budget: &gpu_host_budget,
+        },
+        &dl,
+        target,
+        &mut diags,
+    )
+    .unwrap();
+    let peak_vram = ctx.vram_budget().peak_bytes();
+    eprintln!(
+        "1000x1000@2x GPU peak VRAM = {} bytes ({:.1} MiB), host peak = {} bytes ({:.1} MiB), diags = {:?}",
+        peak_vram,
+        peak_vram as f64 / (1024.0 * 1024.0),
+        gpu_host_budget.peak_bytes(),
+        gpu_host_budget.peak_bytes() as f64 / (1024.0 * 1024.0),
+        diags
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == "GpuSupersampleFallback"),
+        "unexpected fallback: {diags:?}"
+    );
+    // Whole 4000x4000 2x SS frame (1024 MiB) + output (16 MiB) + 1 glass tile (~76 MiB) should stay well under 1.5 GiB.
+    assert!(
+        peak_vram < 1_600 * 1024 * 1024,
+        "1000x1000@2x peak VRAM too high: {peak_vram} bytes"
+    );
+
+    // Also measure CPU peak memory on the same 1000x1000 glass at 2x (must stay at 2x SS within budget).
+    let left_node = filled(
+        "left",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 500.0, 1000.0],
+        [0.1, 0.2, 0.8, 1.0],
+    );
+    let mut g_node = filled(
+        "glass",
+        NodeKind::Frame,
+        [0.0, 0.0, 1000.0, 1000.0],
+        [1.0, 1.0, 1.0, 0.1],
+    );
+    g_node.clips_content = true;
+    g_node.corner_radii = CornerRadii::uniform(24.0);
+    g_node.effects = vec![glass_effect(GlassCfg {
+        depth: 20.0,
+        refraction: 0.8,
+        dispersion: 0.5,
+        light: 0.6,
+        angle: 45.0,
+        frost: 4.0,
+        ..GlassCfg::default()
+    })];
+    let scene = Scene::board(1000.0, 1000.0, vec![left_node, g_node]);
+    let shaper = CosmicTextShaper::new();
+    let cpu_budget = RequestMemoryBudget::default();
+    let cpu_opts = RasterOptions {
+        scale: 2.0,
+        background: scene.background,
+        budget: cpu_budget.clone(),
+        backend: RenderBackend::Cpu,
+        rounding: FigmaRounding::Export,
+        ..RasterOptions::default()
+    };
+    let cpu = Rasterizer::new_with_cosmic_shaper(
+        &scene.doc,
+        &scene.resolved,
+        &scene.assets,
+        &shaper,
+        scene.icons.as_ref(),
+    )
+    .render_node(&scene.root, &cpu_opts)
+    .unwrap();
+    let cpu_peak = cpu_budget.peak_bytes();
+    eprintln!(
+        "1000x1000@2x CPU peak budget = {} bytes ({:.1} MiB), diags = {:?}",
+        cpu_peak,
+        cpu_peak as f64 / (1024.0 * 1024.0),
+        cpu.diagnostics
+    );
+    assert!(
+        !has_diag(&cpu, "SupersampleBudgetFallback"),
+        "unexpected CPU fallback: {:?}",
+        cpu.diagnostics
+    );
 }

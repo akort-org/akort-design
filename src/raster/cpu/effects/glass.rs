@@ -79,7 +79,7 @@ impl CpuTinySkiaBackend<'_> {
         } else {
             self.glass_redrawn(dl, view, spec, glass, below)?
         };
-        let max_disp_c = f64::from(self.eff_scale) * spec.params.max_displacement_design() + 2.0;
+        let max_disp_c = spec.params.max_displacement_canvas(self.eff_scale) + 2.0;
         let snap_pad = spec.params.backdrop_reach_canvas(self.eff_scale).ceil() as i64;
         let (mut pixels, _pix_res) = self.alloc_pixmap_evicting(region.width(), region.height())?;
         let held = if redrawn.is_none() {

@@ -9,9 +9,10 @@ use super::super::replay_upload::UPLOAD_CHUNK_BYTES;
 use super::*;
 use crate::ir::{BlendMode, BlurLook, BooleanOp, ColorRgba, FigmaRounding, MaskKind, Transform2D};
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule,
-    PathId, ResolvedPaint,
+    BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, GlassSpec, PaintCmd,
+    PathFillRule, PathId, ResolvedPaint,
 };
+use crate::raster::exact::glass::GlassParams;
 
 const OUTPUT: [u32; 2] = [700, 500];
 const RULE: PathFillRule = PathFillRule::NonZero;
@@ -48,6 +49,29 @@ fn glass() -> PaintCmd {
     PaintCmd::BackgroundBlur {
         spec: spec(),
         opacity: 0.9,
+    }
+}
+
+fn glass_effect() -> PaintCmd {
+    PaintCmd::Glass {
+        spec: GlassSpec {
+            path: SHAPE,
+            fill_rule: RULE,
+            transform: Transform2D::identity(),
+            params: GlassParams {
+                size: OUTPUT.map(|side| side as f32),
+                corner_radius: 24.0,
+                depth: 20.0,
+                refraction: 0.8,
+                dispersion: 0.5,
+                light: 0.6,
+                angle_deg: 45.0,
+                frost: 4.0,
+                bevel: 0.0,
+                reflection: 0.0,
+            },
+        },
+        opacity: 1.0,
     }
 }
 
@@ -206,6 +230,15 @@ fn scenes() -> Vec<(&'static str, Vec<PaintCmd>)> {
             ),
         ),
         ("background blur", vec![blends(), glass()]),
+        ("glass effect", vec![blends(), glass_effect()]),
+        (
+            "glass effect in blurred layer",
+            within(
+                layer(BlendMode::Normal, Some(4.0), Vec::new()),
+                vec![blends(), glass_effect()],
+                POP,
+            ),
+        ),
         (
             "background blur in layers",
             within(

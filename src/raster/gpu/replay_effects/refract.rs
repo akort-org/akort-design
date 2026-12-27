@@ -11,7 +11,7 @@ use super::super::pipelines::{
 };
 use super::super::replay::{frames_of, path_data, replay_core};
 use super::super::replay_draw::{DrawState, source_canvas_bounds};
-use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::REFRACT_WGSL;
 use super::super::slices::Needs;
 use super::LayerStack;
@@ -187,7 +187,7 @@ pub fn apply_glass(
     let lattice = GlassLattice::new(spec.params, f64::from(session.eff_scale));
     let taps = lattice.tent_taps();
     let taps_slice = upload_taps(session, &taps)?;
-    let max_disp_c = f64::from(session.eff_scale) * spec.params.max_displacement_design() + 2.0;
+    let max_disp_c = spec.params.max_displacement_canvas(session.eff_scale) + 2.0;
 
     let redrawn = if layers.is_blurred() {
         None
@@ -233,6 +233,7 @@ pub fn apply_glass(
             continue;
         }
         for tx in tiles_x.clone() {
+            session.submit_full()?;
             let x_lo = root_seen[0].start.max(tx * tile_side);
             let x_hi = root_seen[0].end.min((tx + 1) * tile_side);
             if x_lo >= x_hi {
@@ -282,9 +283,15 @@ pub fn apply_glass(
                     bind_group(session, &session.pipes.refract.refract_layout, &inputs)
                 },
             )?;
+            drop(blurred);
         }
     }
     Ok(())
+}
+
+/// Power-of-two bucket `>= side` (minimum 32), capped at `max_side`, so successive tiles reuse pooled textures immediately.
+fn tile_bucket(side: u32, max_side: u32) -> u32 {
+    side.max(32).next_power_of_two().min(max_side)
 }
 
 fn glass_redrawn(
@@ -366,7 +373,10 @@ fn blur_tile(
 ) -> DesignResult<PooledTexture> {
     let [cell_w, cell_h] = cells.each_ref().map(|r| r.len() as u32);
     let [pic_w, pic_h] = pic.each_ref().map(|r| r.len() as u32);
-    let half = session.acquire_frame_color([cell_w, pic_h])?;
+    let cell_cap = lattice.n_cap as u32;
+    let pic_cap = lattice.picture_side();
+    let half_tex_size = [tile_bucket(cell_w, cell_cap), tile_bucket(pic_h, pic_cap)];
+    let half = session.acquire_frame_color(half_tex_size)?;
     let clear = wgpu::Color::TRANSPARENT;
     drop(begin_cleared_pass(
         &mut session.encoder,
@@ -393,7 +403,8 @@ fn blur_tile(
                 };
                 let root = Needs::of(&frames, core, session.budget)?.root;
                 let (corner, size) = (root.min.map(u32::cast_signed), root.size());
-                session.push_target_frame(size, corner, clear)?;
+                let tex_size = size.map(|s| tile_bucket(s, side));
+                session.push_target_frame(tex_size, corner, clear)?;
                 let whole = Region::full(session.target_size).seen_from(corner.map(i64::from));
                 session.current_frame_mut()?.whole = whole;
                 replay_core(session, list, core, Some(&frames))?;
@@ -411,6 +422,7 @@ fn blur_tile(
                     is_export,
                     &half,
                 )?;
+                drop(picture);
             }
             Ok(())
         })();
@@ -443,9 +455,11 @@ fn blur_tile(
             is_export,
             &half,
         )?;
+        drop(picture);
     }
 
-    let blurred = session.acquire_frame_color([cell_w, cell_h])?;
+    let blurred_tex_size = [tile_bucket(cell_w, cell_cap), tile_bucket(cell_h, cell_cap)];
+    let blurred = session.acquire_frame_color(blurred_tex_size)?;
     session.charge(covers_cost(1, u64::from(2 * tap_count), [cell_w, cell_h]))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(cell_w as i32)?;
@@ -463,10 +477,13 @@ fn blur_tile(
     let inputs = [uniform.binding(), taps.binding(), View(&half_view)];
     let bg = bind_group(session, &session.pipes.refract.blur_layout, &inputs);
     let mut pass = begin_cleared_pass(&mut session.encoder, &view_of(&blurred), clear);
+    pass.set_scissor_rect(0, 0, cell_w, cell_h);
     pass.set_pipeline(&session.pipes.refract.blur_v);
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);
     drop(pass);
+    drop(half_view);
+    drop(half);
     Ok(blurred)
 }
 
@@ -484,7 +501,11 @@ fn run_blur_h_pass(
     is_export: u32,
     half: &PooledTexture,
 ) -> DesignResult<()> {
-    session.charge(covers_cost(1, u64::from(2 * tap_count), dst_size))?;
+    // Writes a single MSAA sample (`sample_mask = 1 << pass_index`), not all 4 samples.
+    let ops = u64::from(dst_size[0])
+        .saturating_mul(u64::from(dst_size[1]))
+        .saturating_mul(u64::from(2 * tap_count));
+    session.charge(GpuCost::new(1, ops))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(src_size[0])?;
         out.write_i32(src_size[1])?;
@@ -515,6 +536,7 @@ fn run_blur_h_pass(
             })],
             ..Default::default()
         });
+    pass.set_scissor_rect(0, 0, dst_size[0], dst_size[1]);
     pass.set_pipeline(&session.pipes.refract.blur_h_pass);
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);
@@ -555,6 +577,7 @@ fn run_blur_h_all(
         &view_of(half),
         wgpu::Color::TRANSPARENT,
     );
+    pass.set_scissor_rect(0, 0, dst_size[0], dst_size[1]);
     pass.set_pipeline(&session.pipes.refract.blur_h_all);
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);
@@ -597,7 +620,9 @@ fn sample_fallback_picture(
         out.write_i32(src_size[0] as i32)?;
         out.write_i32(src_size[1] as i32)
     })?;
-    let picture = session.acquire_frame_color(pic_size)?;
+    let pic_cap = lattice.picture_side();
+    let tex_size = pic_size.map(|s| tile_bucket(s, pic_cap));
+    let picture = session.acquire_frame_color(tex_size)?;
     let cv = view_of(canvas);
     let inputs = [uniform.binding(), coords.binding(), View(&cv)];
     let bg = bind_group(session, &session.pipes.refract.sample_layout, &inputs);
@@ -606,6 +631,7 @@ fn sample_fallback_picture(
         &view_of(&picture),
         wgpu::Color::TRANSPARENT,
     );
+    pass.set_scissor_rect(0, 0, pic_size[0], pic_size[1]);
     pass.set_pipeline(&session.pipes.refract.sample_canvas);
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);

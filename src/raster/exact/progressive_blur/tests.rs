@@ -1,0 +1,187 @@
+use super::*;
+
+#[test]
+fn lattice_m_matches_oracle3_eval_all_table() {
+    let check = |w: f64, h: f64, s_off: [f64; 2], e_off: [f64; 2], r_max_px: f64, want: [i64; 4]| {
+        for (i, scale) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
+            let start = [s_off[0] * w * 2.0 * scale, s_off[1] * h * 2.0 * scale];
+            let end = [e_off[0] * w * 2.0 * scale, e_off[1] * h * 2.0 * scale];
+            let axis = ProgressiveAxis::new(
+                start,
+                end,
+                0.0,
+                2.0 * r_max_px * scale,
+                BlurKernel::Tent,
+            );
+            assert_eq!(axis.inside, want[i], "scale {}x", i + 1);
+        }
+    };
+    check(112.0, 96.0, [0.5, 0.0], [0.5, 1.0], 16.0, [910, 512, 341, 256]);
+    check(112.0, 96.0, [0.5, 0.0], [0.5, 1.0], 8.0, [964, 910, 683, 512]);
+    check(112.0, 96.0, [0.0, 0.0], [1.0, 1.0], 16.0, [871, 512, 341, 256]);
+    check(72.0, 68.0, [0.0, 0.0], [1.0, 1.0], 12.0, [904, 683, 455, 341]);
+    check(96.0, 80.0, [0.0, 0.0], [1.0, 1.0], 12.0, [905, 683, 455, 341]);
+}
+
+#[test]
+fn sharp_blend_weight_matches_eval_all_values() {
+    let cases = [
+        (0.0_f32, 1.0_f32),
+        (0.5, 1.0),
+        (1.0, 1.0),
+        (1.25, 1.0 / (1.0 + 12.0 * 0.0625)),
+        (1.5, 0.25),
+        (2.0, 1.0 / 13.0),
+        (3.0, 1.0 / 49.0),
+        (6.0, 1.0 / 301.0),
+    ];
+    for (r, want) in cases {
+        let got = sharp_blend_weight(r);
+        assert!((got - want).abs() <= 1e-6, "r={r}: got {got}, want {want}");
+    }
+}
+
+#[test]
+fn tile_sharp_trigger_follows_m_below_512_and_corner_min_r() {
+    let axis_2x = ProgressiveAxis::new([0.0, 0.0], [0.0, 200.0], 0.0, 64.0, BlurKernel::Tent);
+    assert_eq!(axis_2x.inside, 512);
+    assert!(!axis_2x.tile_needs_sharp(0, 0));
+
+    let axis_4x = ProgressiveAxis::new([0.0, 100.0], [0.0, 600.0], 0.0, 128.0, BlurKernel::Tent);
+    assert_eq!(axis_4x.inside, 256);
+    assert!(axis_4x.tile_needs_sharp(0, 0));
+    assert!(!axis_4x.tile_needs_sharp(0, 1));
+
+    let axis_start8 =
+        ProgressiveAxis::new([0.0, 100.0], [0.0, 600.0], 64.0, 128.0, BlurKernel::Tent);
+    assert_eq!(axis_start8.inside, 256);
+    assert!(!axis_start8.tile_needs_sharp(0, 0));
+}
+
+#[test]
+fn zero_length_axis_and_huge_radius_stay_bounded() {
+    let zero = ProgressiveAxis::new([50.0, 50.0], [50.0, 50.0], 16.0, 32.0, BlurKernel::Tent);
+    assert!(zero.is_upright);
+    assert_eq!(zero.s_theta, 1.0);
+    assert!((zero.radius_at(100.0, 200.0) - 16.0 / zero.cell_texels()).abs() < 1e-6);
+
+    let huge = ProgressiveAxis::new([0.0, 0.0], [100.0, 100.0], 0.0, 1e6, BlurKernel::Tent);
+    assert_eq!(huge.inside, 1);
+    assert!(huge.max_taps <= MAX_TAPS as u32);
+}
+
+#[test]
+fn gaussian_lut_matches_exp_and_stays_monotonic() {
+    for i in 0..=128 {
+        let u = i as f32 / 128.0;
+        let want = (-4.5_f64 * f64::from(u) * f64::from(u)).exp() as f32;
+        assert!((gaussian_weight(u) - want).abs() < 1e-6, "i={i}");
+        if i > 0 {
+            assert!(GAUSSIAN_LUT[i] <= GAUSSIAN_LUT[i - 1]);
+        }
+    }
+}
+
+/// Builds a synthetic 16x16 table where `r(cy) = 0.5 + 4.0 * cy / 15` matches the eval_all.py probe.
+fn synthetic_table(v_perp: [f32; 2], v_par: [f32; 2]) -> (ProgressiveAxis, ProgressiveTable) {
+    let is_upright = v_par[0] == 0.0 || v_par[1] == 0.0;
+    let axis = ProgressiveAxis {
+        start: [0.0, 0.0],
+        proj: [0.0, 1.0 / 15.0],
+        v_par,
+        v_perp,
+        s_theta: (f64::from(v_par[0].abs()) + f64::from(v_par[1].abs())),
+        is_upright,
+        horiz_grad: false,
+        rc_start: 0.5,
+        rc_end: 4.5,
+        rc_max: 4.5,
+        inside: 512,
+        cells: 1024,
+        reach: 8,
+        max_taps: 4,
+        r_start_cells: 0.5,
+        r_delta_cells: 4.0,
+        kernel: BlurKernel::Tent,
+    };
+    let row_u: Vec<[f32; PASS_COUNT]> = (0..16)
+        .map(|y| [y as f32 / 15.0; PASS_COUNT])
+        .collect();
+    let table = ProgressiveTable {
+        size: [16, 16],
+        col_u: vec![[0.0; PASS_COUNT]; 16],
+        row_u,
+        col_bounds: vec![[0, 16]; 16],
+        row_bounds: vec![[0, 16]; 16],
+    };
+    (axis, table)
+}
+
+#[test]
+fn layer_blur_matches_eval_all_upright_and_slanted() {
+    let mut src = vec![[0_u8; 4]; 16 * 16];
+    for y in 0..16 {
+        for x in 8..16 {
+            src[y * 16 + x] = [255; 4];
+        }
+    }
+    let (axis, table) = synthetic_table([1.0, 0.0], [0.0, 1.0]);
+    let out = blur_layer_cells(&src, &axis, &table, 0, FigmaRounding::Plugin);
+    let row = |y: usize| -> Vec<u8> { (4..12).map(|x| out[y * 16 + x][3]).collect() };
+    assert_eq!(row(2), [0, 0, 0, 9, 246, 255, 255, 255]);
+    assert_eq!(row(8), [0, 0, 21, 80, 175, 233, 255, 255]);
+    assert_eq!(row(14), [2, 14, 39, 76, 126, 164, 188, 201]);
+
+    let (axis_s, table_s) = synthetic_table([-0.8, 0.6], [0.6, 0.8]);
+    let out_s = blur_layer_cells(&src, &axis_s, &table_s, 0, FigmaRounding::Plugin);
+    let got_s: Vec<u8> = (4..12).map(|x| out_s[8 * 16 + x][3]).collect();
+    let want_s: [u8; 8] = [0, 5, 26, 82, 169, 231, 252, 255];
+    for (i, (&g, &w)) in got_s.iter().zip(&want_s).enumerate() {
+        assert!(g.abs_diff(w) <= 1, "slanted col {}: got {g}, want {w}", i + 4);
+    }
+}
+
+#[test]
+fn bg_blur_matches_eval_all_upright_and_slanted() {
+    let mut bg = vec![[255_u8; 4]; 16 * 16];
+    for y in 0..16 {
+        for x in 0..8 {
+            bg[y * 16 + x] = [0, 0, 0, 255];
+        }
+    }
+    let limits = [
+        vec![[[(3.25 * 256.0) as i32, (12.75 * 256.0) as i32]; PASS_COUNT]; 16],
+        vec![[[(2.5 * 256.0) as i32, (13.5 * 256.0) as i32]; PASS_COUNT]; 16],
+    ];
+    let (axis, table) = synthetic_table([1.0, 0.0], [0.0, 1.0]);
+    let out = blur_bg_cells(&bg, &axis, &table, &limits, 0, FigmaRounding::Plugin);
+    let got: Vec<u8> = (3..13).map(|x| out[8 * 16 + x][0]).collect();
+    assert_eq!(got, [0, 0, 0, 21, 80, 175, 233, 255, 255, 255]);
+
+    let (axis_s, table_s) = synthetic_table([-0.8, 0.6], [0.6, 0.8]);
+    let out_s = blur_bg_cells(&bg, &axis_s, &table_s, &limits, 0, FigmaRounding::Plugin);
+    let got_s: Vec<u8> = (3..13).map(|x| out_s[8 * 16 + x][0]).collect();
+    let want_s: [u8; 10] = [0, 0, 5, 26, 82, 169, 231, 252, 255, 255];
+    for (i, (&g, &w)) in got_s.iter().zip(&want_s).enumerate() {
+        assert!(g.abs_diff(w) <= 1, "slanted bg col {}: got {g}, want {w}", i + 3);
+    }
+}
+
+#[test]
+fn gaussian_progressive_blur_keeps_flat_colour_and_blurs_step() {
+    let flat = vec![[180, 90, 30, 255]; 16 * 16];
+    let (mut axis, table) = synthetic_table([1.0, 0.0], [0.0, 1.0]);
+    axis.kernel = BlurKernel::Gaussian;
+    let out = blur_layer_cells(&flat, &axis, &table, 0, FigmaRounding::Export);
+    assert_eq!(out[8 * 16 + 8], [180, 90, 30, 255]);
+
+    let mut step = vec![[0_u8; 4]; 16 * 16];
+    for y in 0..16 {
+        for x in 8..16 {
+            step[y * 16 + x] = [255; 4];
+        }
+    }
+    let out_step = blur_layer_cells(&step, &axis, &table, 0, FigmaRounding::Export);
+    assert!(out_step[8 * 16 + 7][3] > 20 && out_step[8 * 16 + 7][3] < 200);
+    assert!(out_step[8 * 16 + 8][3] > out_step[8 * 16 + 7][3]);
+}

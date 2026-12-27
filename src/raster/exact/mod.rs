@@ -7,6 +7,7 @@ pub mod lattice;
 pub mod noise;
 pub mod paint_space;
 pub mod pattern;
+pub mod progressive_blur;
 mod resolve;
 mod sampler;
 mod store;

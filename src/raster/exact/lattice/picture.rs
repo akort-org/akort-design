@@ -38,6 +38,14 @@ pub struct PicturePart {
 }
 
 impl PicturePart {
+    pub fn tile(&self) -> i64 {
+        self.tile
+    }
+
+    pub fn table(&self) -> Range<i32> {
+        self.table.clone()
+    }
+
     /// The cells of the table for which the picture has texels.
     fn drawn(&self, per_cell: i32) -> Range<i32> {
         self.texels.start / per_cell + self.offset..self.texels.end / per_cell + self.offset
@@ -63,6 +71,11 @@ impl PictureAxis {
     pub fn new(lattice: Lattice, axis: usize, seen: Range<i32>) -> Self {
         // The first cell beside the box of a glass reads its neighbour, also under a tent that reads one cell alone.
         let reach = (lattice.tent().reach() as i64).max(1);
+        Self::with_reach(lattice, axis, seen, reach)
+    }
+
+    pub fn with_reach(lattice: Lattice, axis: usize, seen: Range<i32>, reach: i64) -> Self {
+        let reach = reach.max(1);
         let mut found = Self {
             lattice,
             axis,
@@ -123,7 +136,7 @@ impl PictureAxis {
     }
 
     /// Edges on the canvas in cells of the lattice, on the grid of 1/256 cell on which vertices lie.
-    fn on_cells(&self, part: &PicturePart, pass: usize, edges: [f64; 2]) -> [f64; 2] {
+    pub fn on_cells(&self, part: &PicturePart, pass: usize, edges: [f64; 2]) -> [f64; 2] {
         let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][self.axis];
         let [scale, shift] = self.lattice.placement(part.tile, sixteenths, 1);
         let parts = f64::from(SHARE_ONE);

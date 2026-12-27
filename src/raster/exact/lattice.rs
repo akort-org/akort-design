@@ -124,6 +124,24 @@ impl Lattice {
         }
     }
 
+    /// An unreduced lattice with `inside` cells per tile and `cells` total even cells per tile picture (used by progressive blur).
+    pub fn unreduced(inside: i64, cells: i64) -> Self {
+        Self {
+            cells,
+            inside,
+            per_cell: 1,
+            is_full: true,
+            leans: false,
+            radius: 1,
+            kernel: BlurKernel::Tent,
+        }
+    }
+
+    /// Cells that the texels of a tile hold.
+    pub fn inside(self) -> i64 {
+        self.inside
+    }
+
     /// Texels of the picture along each side of a cell.
     pub fn per_cell(self) -> i64 {
         self.per_cell

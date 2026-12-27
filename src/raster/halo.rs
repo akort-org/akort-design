@@ -233,8 +233,9 @@ impl<'a> HaloWalker<'a> {
                             m11: self.eff_scale,
                             ..Transform2D::identity()
                         };
-                        own_glass_2x = own_glass_2x
-                            .max(params.backdrop_reach_canvas_axes(self.eff_scale, vp, world_ts)[1]);
+                        own_glass_2x = own_glass_2x.max(
+                            params.backdrop_reach_canvas_axes(self.eff_scale, vp, world_ts)[1],
+                        );
                     }
                 }
                 EffectKind::Exotic { .. } => {

@@ -145,8 +145,7 @@ fn sdf_normal_refraction_and_light_match_verify_all() {
         assert!((n[0] - exp_n[0]).abs() < 1e-5 && (n[1] - exp_n[1]).abs() < 1e-5);
         let mag = refraction_magnitude(d, 20.0, 0.8, 0.0);
         assert!((mag - exp_mag).abs() < 1e-4, "({x},{y}) mag={mag}");
-        let t = (1.0 - ratio_exact(d, 20.0)).clamp(0.0, 1.0);
-        let lt = specular_light(t, n, 0.5, light_dir);
+        let lt = specular_light(d, 20.0, 0.0, n, 0.5, light_dir);
         assert!((lt - exp_lt).abs() < 1e-5, "({x},{y}) lt={lt}");
     }
 
@@ -701,5 +700,118 @@ fn bevel_refraction_drops_to_zero_inside_flat_core() {
         disp_core,
         [0.0, 0.0],
         "inside inner core bevel displacement must vanish"
+    );
+}
+
+#[test]
+fn specular_light_clamps_negative_rotates_in_canvas_space_and_highlights_bevel() {
+    let vp = Transform2D {
+        m00: 2.0,
+        m11: 2.0,
+        ..Transform2D::identity()
+    };
+    let gray = vec![[128_u8, 128, 128, 255]; 64 * 64];
+    let sample_at = |p: GlassParams, node_ts: Transform2D, root: [i32; 2]| -> u8 {
+        let lattice = GlassLattice::new(p, 2.0);
+        let xform = GlassTransform::from_canvas_ts(vp, node_ts).unwrap();
+        let origin = [
+            tile_sample_coord(
+                root[0],
+                0,
+                0.0,
+                lattice.inv_cell_size_f32(),
+                lattice.half_n_minus_half(),
+            )
+            .unwrap()
+            .0 - 8,
+            tile_sample_coord(
+                root[1],
+                0,
+                0.0,
+                lattice.inv_cell_size_f32(),
+                lattice.half_n_minus_half(),
+            )
+            .unwrap()
+            .0 - 8,
+        ];
+        evaluate_glass_sample(
+            root,
+            [0, 0],
+            0,
+            &p,
+            lattice,
+            xform,
+            &gray,
+            [64, 64],
+            origin,
+            FigmaRounding::Export,
+        )[0]
+    };
+
+    // 1. Negative light clamps to 0 (gl5-neg-light).
+    let neg_p = GlassParams {
+        size: [80.0, 72.0],
+        corner_radii: [24.0; 4],
+        depth: 20.0,
+        refraction: 0.0,
+        light: -0.5,
+        angle_deg: 45.0,
+        ..base_params()
+    };
+    assert_eq!(
+        sample_at(neg_p, Transform2D::identity(), [2, 72]),
+        128,
+        "negative specularIntensity must clamp to 0"
+    );
+
+    // 2. Rotated +45 deg glass with angle_deg=45: local +x points SE (dot with canvas SW light is 0),
+    // while local +y points SW (dot = +1, brightest!).
+    let s2 = std::f32::consts::FRAC_1_SQRT_2;
+    let rot45 = Transform2D {
+        m00: s2,
+        m01: -s2,
+        m02: 80.0,
+        m10: s2,
+        m11: s2,
+        m12: 20.0,
+    };
+    let rot_p = GlassParams {
+        size: [80.0, 72.0],
+        corner_radii: [24.0; 4],
+        depth: 20.0,
+        refraction: 0.0,
+        light: 0.8,
+        angle_deg: 45.0,
+        ..base_params()
+    };
+    // Local (40, 70) is near bottom edge (n_local=(0,+1) -> canvas SW -> dot=+1, bright).
+    let sw_x = ((rot45.m00 * 40.0 + rot45.m01 * 70.0 + rot45.m02) * 2.0) as i32;
+    let sw_y = ((rot45.m10 * 40.0 + rot45.m11 * 70.0 + rot45.m12) * 2.0) as i32;
+    let sw_val = sample_at(rot_p, rot45, [sw_x, sw_y]);
+    // Local (78, 36) is near right edge (n_local=(+1,0) -> canvas SE -> dot=0, neutral 128).
+    let se_x = ((rot45.m00 * 78.0 + rot45.m01 * 36.0 + rot45.m02) * 2.0) as i32;
+    let se_y = ((rot45.m10 * 78.0 + rot45.m11 * 36.0 + rot45.m12) * 2.0) as i32;
+    let se_val = sample_at(rot_p, rot45, [se_x, se_y]);
+    assert!(
+        sw_val >= 136 && (i32::from(se_val) - 128).abs() <= 1,
+        "45-deg rotated glass must light canvas SW ({sw_val}) and keep SE neutral ({se_val})"
+    );
+
+    // 3. Bevel light (gl5-bevel-light): B=10, D=20, I=0.8, angle=45 brightens both left (~206) and right (~238) rims.
+    let bevel_p = GlassParams {
+        size: [80.0, 72.0],
+        corner_radii: [24.0; 4],
+        depth: 20.0,
+        refraction: 0.0,
+        light: 0.8,
+        angle_deg: 45.0,
+        bevel: 10.0,
+        ..base_params()
+    };
+    let left_rim = sample_at(bevel_p, Transform2D::identity(), [2, 72]);
+    let right_rim = sample_at(bevel_p, Transform2D::identity(), [157, 72]);
+    assert!(
+        (i32::from(left_rim) - 206).abs() <= 2 && (i32::from(right_rim) - 238).abs() <= 2,
+        "bevel rim highlight expected left~206 right~238, got left={left_rim} right={right_rim}"
     );
 }

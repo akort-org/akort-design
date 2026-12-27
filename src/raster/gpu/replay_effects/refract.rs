@@ -669,7 +669,7 @@ fn upload_refract_uniform(
     opacity: f32,
 ) -> DesignResult<UploadSlice> {
     let is_export = u32::from(session.rounding == FigmaRounding::Export);
-    let light_dir = params.light_dir();
+    let light_dir = params.light_dir_local(xform.fwd_linear);
     let radii = params.effective_radii();
     upload_uniform(session, REFRACT_UNIFORM_BYTES, |out| {
         out.write_i32(origin[0])?;

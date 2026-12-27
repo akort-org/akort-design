@@ -581,7 +581,11 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
     let mut turned_scene = Scene::board(96.0, 96.0, vec![bar.clone(), turned]);
     turned_scene.rounding = FigmaRounding::Export;
     let (gpu, _) = assert_parity("turned glass", &turned_scene);
-    assert!(has_diag(&gpu, "GlassEffectApproximated"));
+    assert!(
+        !has_diag(&gpu, "GlassEffectApproximated"),
+        "rigid rotation is verified: {:?}",
+        gpu.diagnostics
+    );
 
     let mut oval = filled(
         "oval",

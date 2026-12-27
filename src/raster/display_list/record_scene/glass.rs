@@ -340,7 +340,6 @@ fn report_glass_approximations(
         glass.depth,
         glass.refraction,
         glass.dispersion,
-        glass.light,
         glass.frost,
         glass.bevel,
         glass.reflection,
@@ -354,12 +353,19 @@ fn report_glass_approximations(
             format!("effect {at} (glass) has a negative intensity or radius, which is unverified against Figma"),
         )?;
     }
-    if !is_upright_glass(frame.world_ts) {
+    let ts = frame.world_ts;
+    let [a, b, c, d] = [ts.m00, ts.m01, ts.m10, ts.m11].map(f64::from);
+    let size = a.hypot(c);
+    let slack = size * 1e-4;
+    let rigid = size > 0.0
+        && size.is_finite()
+        && ((a - d).abs().max((b + c).abs()) <= slack || (a + d).abs().max((b - c).abs()) <= slack);
+    if !rigid {
         ctx.emit_diag(
             code,
             id,
             format!(
-                "effect {at} (glass) is turned; its lattice and refraction frame on a rotated layer are unverified against Figma"
+                "effect {at} (glass) has a skewed or non-uniformly scaled transform, which is unverified against Figma"
             ),
         )?;
     }

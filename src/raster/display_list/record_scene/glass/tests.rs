@@ -268,12 +268,12 @@ fn asymmetric_corner_radii_evaluate_per_quadrant() {
         panic!("expected Glass command");
     };
     // Near TR (r=24) vs BR (r=0) at symmetric points (74, 6) and (74, 66):
-    // TR (r=24) is outside/near corner arc (d=0 -> t=1.0), BR (r=0) is 6px inside sharp corner (d=6 -> t=0.7).
-    let (disp_tr, t_tr, _) = eval_geometry(74.0, 6.0, &spec.params);
-    let (disp_br, t_br, _) = eval_geometry(74.0, 66.0, &spec.params);
+    // TR (r=24) is outside/near corner arc (d=0), BR (r=0) is 6px inside sharp corner (d=6).
+    let (disp_tr, d_tr, _) = eval_geometry(74.0, 6.0, &spec.params);
+    let (disp_br, d_br, _) = eval_geometry(74.0, 66.0, &spec.params);
     assert!(
-        (t_tr - 1.0).abs() < 1e-4 && (t_br - 0.7).abs() < 1e-4,
-        "expected TR t=1.0 (r=24) and BR t=0.7 (r=0), got t_tr={t_tr}, t_br={t_br}"
+        d_tr.abs() < 1e-4 && (d_br - 6.0).abs() < 1e-4,
+        "expected TR d=0 (r=24) and BR d=6 (r=0), got d_tr={d_tr}, d_br={d_br}"
     );
     assert!(
         (disp_tr[0] - disp_br[0]).abs() > 5.0,

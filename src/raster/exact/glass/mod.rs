@@ -235,7 +235,7 @@ impl GlassParams {
     #[inline]
     pub fn safe_light(self) -> f32 {
         if self.light.is_finite() {
-            self.light.clamp(-MAX_GLASS_RADIUS, MAX_GLASS_RADIUS)
+            self.light.clamp(0.0, MAX_GLASS_RADIUS)
         } else {
             0.0
         }
@@ -422,7 +422,7 @@ impl GlassParams {
         }
     }
 
-    /// Uniform specular light direction `(-sin(angle), cos(angle))` computed on CPU.
+    /// Uniform specular light direction `(-sin(angle), cos(angle))` in canvas space, computed on CPU.
     #[inline]
     pub fn light_dir(self) -> [f32; 2] {
         let rad = if self.angle_deg.is_finite() {
@@ -431,6 +431,22 @@ impl GlassParams {
             0.0
         };
         [(-rad.sin()) as f32, rad.cos() as f32]
+    }
+
+    /// Specular light direction mapped into node-local space so `angle_deg` acts in canvas space.
+    #[inline]
+    pub fn light_dir_local(self, fwd_linear: [f32; 4]) -> [f32; 2] {
+        let [lx_c, ly_c] = self.light_dir();
+        let lx =
+            f64::from(fwd_linear[0]) * f64::from(lx_c) + f64::from(fwd_linear[2]) * f64::from(ly_c);
+        let ly =
+            f64::from(fwd_linear[1]) * f64::from(lx_c) + f64::from(fwd_linear[3]) * f64::from(ly_c);
+        let len = lx.hypot(ly);
+        if len.is_finite() && len > 1.0e-12 {
+            [(lx / len) as f32, (ly / len) as f32]
+        } else {
+            [lx_c, ly_c]
+        }
     }
 }
 
@@ -543,15 +559,65 @@ pub fn refraction_magnitude(d: f32, depth: f32, refr: f32, bevel: f32) -> f32 {
     }
 }
 
-/// Specular bevel term `0.05 * I * t^2 * dot(n_out, L)` in `[0, 1]` units.
-pub fn specular_light(t: f32, n_out: [f32; 2], light: f32, light_dir: [f32; 2]) -> f32 {
-    if light == 0.0 || t <= 0.0 {
+/// Portable cubic Hermite `smoothstep(edge0, edge1, x)` (`edge0 < edge1`) using `ratio_exact` and `unfused1`.
+#[inline]
+pub fn smoothstep_exact(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let u = ratio_exact(unfused1(x - edge0), unfused1(edge1 - edge0));
+    let u2 = unfused1(u * u);
+    unfused1(u2 * unfused1(3.0 - unfused1(2.0 * u)))
+}
+
+/// Specular bevel term (`base + bevel rim highlight`) in `[0, 1]` units.
+pub fn specular_light(
+    d: f32,
+    depth: f32,
+    bevel: f32,
+    n_out: [f32; 2],
+    light: f32,
+    light_dir: [f32; 2],
+) -> f32 {
+    if light <= 0.0 {
         return 0.0;
     }
-    let t2 = unfused1(t * t);
     let dot_nl = unfused1(unfused1(n_out[0] * light_dir[0]) + unfused1(n_out[1] * light_dir[1]));
-    let gain = unfused1(0.05 * light);
-    unfused1(unfused1(gain * t2) * dot_nl)
+    if bevel > 0.0 {
+        let t_base = if d <= bevel {
+            1.0
+        } else if depth > bevel {
+            unfused1(1.0 - ratio_exact(unfused1(d - bevel), unfused1(depth - bevel)))
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let base = if t_base > 0.0 {
+            let t2 = unfused1(t_base * t_base);
+            let gain = unfused1(0.05 * light);
+            unfused1(unfused1(gain * t2) * dot_nl)
+        } else {
+            0.0
+        };
+        let rim = if d < bevel {
+            let db = ratio_exact(d, bevel);
+            let rad = unfused1(1.0 - smoothstep_exact(0.2, 1.0, db));
+            let ang_w = smoothstep_exact(0.35, 1.0, dot_nl.abs());
+            let side_k = if dot_nl < 0.0 { 1.0 } else { 0.6 };
+            unfused1(unfused1(unfused1(light * rad) * side_k) * ang_w)
+        } else {
+            0.0
+        };
+        unfused1(base + rim)
+    } else {
+        if depth <= 1.0e-9 {
+            return 0.0;
+        }
+        let t = unfused1(1.0 - ratio_exact(d, depth)).clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return 0.0;
+        }
+        let t2 = unfused1(t * t);
+        let gain = unfused1(0.05 * light);
+        unfused1(unfused1(gain * t2) * dot_nl)
+    }
 }
 
 /// Selects corner radius `[TL, TR, BR, BL]` for centered point `(px, py)`.
@@ -566,7 +632,7 @@ pub fn quadrant_radius(radii: [f32; 4], px: f32, py: f32) -> f32 {
     }
 }
 
-/// Per-sample refraction displacement (design px), bevel parameter `t`, and outward normal.
+/// Per-sample refraction displacement (design px), inward SDF distance `d`, and outward normal.
 pub fn eval_geometry(lx: f32, ly: f32, params: &GlassParams) -> ([f32; 2], f32, [f32; 2]) {
     let w = params.size[0];
     let h = params.size[1];
@@ -576,11 +642,6 @@ pub fn eval_geometry(lx: f32, ly: f32, params: &GlassParams) -> ([f32; 2], f32, 
     let depth = params.effective_depth();
     let r_n = r.max(depth);
     let (_, d, n_out) = sdf_and_out_normal(lx, ly, w, h, r, r_n);
-    let t = if depth <= 1.0e-9 {
-        0.0
-    } else {
-        unfused1(1.0 - ratio_exact(d, depth)).clamp(0.0, 1.0)
-    };
     let mag = refraction_magnitude(d, depth, params.safe_refraction(), params.safe_bevel());
     let n_in = [-n_out[0], -n_out[1]];
     let r_ref = params.safe_reflection();
@@ -600,7 +661,7 @@ pub fn eval_geometry(lx: f32, ly: f32, params: &GlassParams) -> ([f32; 2], f32, 
     } else {
         [unfused1(mag * n_in[0]), unfused1(mag * n_in[1])]
     };
-    (disp, t, n_out)
+    (disp, d, n_out)
 }
 
 /// Affine mapping between node-local coordinates and root canvas texels for evaluating one glass node.
@@ -677,7 +738,7 @@ pub fn evaluate_glass_sample(
         unfused1(unfused1(xform.inv_row1[0] * sx_c) + unfused1(xform.inv_row1[1] * sy_c))
             + xform.inv_row1[2],
     );
-    let (disp_d, t, n_out) = eval_geometry(lx, ly, params);
+    let (disp_d, d, n_out) = eval_geometry(lx, ly, params);
     let disp_cx = unfused1(
         unfused1(xform.fwd_linear[0] * disp_d[0]) + unfused1(xform.fwd_linear[1] * disp_d[1]),
     );
@@ -723,7 +784,14 @@ pub fn evaluate_glass_sample(
         acc
     };
 
-    let l_term = specular_light(t, n_out, params.safe_light(), params.light_dir());
+    let l_term = specular_light(
+        d,
+        params.effective_depth(),
+        params.safe_bevel(),
+        n_out,
+        params.safe_light(),
+        params.light_dir_local(xform.fwd_linear),
+    );
     if l_term != 0.0 && color[3] > 0.0 {
         let delta = unfused1(l_term * color[3]);
         color[0] = unfused1(color[0] + delta).clamp(0.0, color[3]);

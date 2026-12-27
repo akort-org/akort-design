@@ -183,6 +183,12 @@ fn sqrt_safe(v: f32) -> f32 {
     return sqrt_exact(v);
 }
 
+fn smoothstep_exact(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let u = ratio_exact(unfused1(x - edge0), unfused1(edge1 - edge0));
+    let u2 = unfused1(u * u);
+    return unfused1(u2 * unfused1(3.0 - unfused1(2.0 * u)));
+}
+
 fn refraction_mag(d: f32, depth: f32, refr: f32, bevel: f32) -> f32 {
     if depth <= 1.0e-9 || refr == 0.0 {
         return 0.0;
@@ -340,10 +346,6 @@ fn fs_glass_refract(
         );
     }
 
-    var t = 0.0;
-    if depth > 1.0e-9 {
-        t = clamp(unfused1(1.0 - ratio_exact(d, depth)), 0.0, 1.0);
-    }
     let mag = refraction_mag(d, depth, refr, bevel);
     let n_in = -n_out;
     let r_ref = rf.lattice.z;
@@ -403,14 +405,46 @@ fn fs_glass_refract(
     }
 
     let light = rf.optics.y;
-    if light != 0.0 && t > 0.0 {
-        let t2 = unfused1(t * t);
+    if light > 0.0 && color.a > 0.0 {
         let dot_nl = unfused1(
             unfused1(n_out.x * rf.optics.z) + unfused1(n_out.y * rf.optics.w),
         );
-        let gain = unfused1(0.05 * light);
-        let l_term = unfused1(unfused1(gain * t2) * dot_nl);
-        if l_term != 0.0 && color.a > 0.0 {
+        var l_term = 0.0;
+        if bevel > 0.0 {
+            var t_base = 0.0;
+            if d <= bevel {
+                t_base = 1.0;
+            } else if depth > bevel {
+                t_base = clamp(
+                    unfused1(1.0 - ratio_exact(unfused1(d - bevel), unfused1(depth - bevel))),
+                    0.0,
+                    1.0,
+                );
+            }
+            var base = 0.0;
+            if t_base > 0.0 {
+                let t2 = unfused1(t_base * t_base);
+                let gain = unfused1(0.05 * light);
+                base = unfused1(unfused1(gain * t2) * dot_nl);
+            }
+            var rim = 0.0;
+            if d < bevel {
+                let db = ratio_exact(d, bevel);
+                let rad = unfused1(1.0 - smoothstep_exact(0.2, 1.0, db));
+                let ang_w = smoothstep_exact(0.35, 1.0, abs(dot_nl));
+                let side_k = select(0.6, 1.0, dot_nl < 0.0);
+                rim = unfused1(unfused1(unfused1(light * rad) * side_k) * ang_w);
+            }
+            l_term = unfused1(base + rim);
+        } else if depth > 1.0e-9 {
+            let t = clamp(unfused1(1.0 - ratio_exact(d, depth)), 0.0, 1.0);
+            if t > 0.0 {
+                let t2 = unfused1(t * t);
+                let gain = unfused1(0.05 * light);
+                l_term = unfused1(unfused1(gain * t2) * dot_nl);
+            }
+        }
+        if l_term != 0.0 {
             let delta = unfused1(l_term * color.a);
             color = vec4<f32>(
                 clamp(unfused1(color.r + delta), 0.0, color.a),

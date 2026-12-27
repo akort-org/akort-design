@@ -119,7 +119,7 @@ pub(super) fn replay_core(
 }
 
 /// The canvas texels of the current frame.
-fn current_core(session: &GpuReplaySession<'_>) -> DesignResult<FrameArea> {
+pub(super) fn current_core(session: &GpuReplaySession<'_>) -> DesignResult<FrameArea> {
     let frame = session.current_frame()?;
     let (origin, size) = (frame.origin.map(i64::from), frame.size.map(i64::from));
     let on_canvas = |v: i64| v.clamp(0, u32::MAX.into()) as u32;

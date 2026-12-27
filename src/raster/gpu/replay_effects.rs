@@ -15,6 +15,8 @@ mod progressive;
 mod redrawn;
 mod refract;
 mod shadows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod slice_parity_tests;
 mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

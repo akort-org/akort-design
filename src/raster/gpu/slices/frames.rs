@@ -21,6 +21,7 @@ use crate::raster::effects::{
     FADED_LAYER_PAD, SharpDrawnBounds, isolated_layer_blur_px, progressive_blur_px,
     sharp_command_read_pad_px, sharp_drawn_bounds,
 };
+use crate::raster::exact::progressive_blur::progressive_bg_border_pad_canvas_px;
 use crate::raster::layer_bounds::LayerBounds;
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
@@ -482,13 +483,26 @@ impl Frames {
         let whole = self.canvas;
         let glass = |frame: &OpenFrame, spec: &BgBlurSpec, prog: Option<ProgressiveBlurSpec>| {
             let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
-            let reach = match prog {
-                Some(pspec) => progressive_blur_px(canvas.kernel, pspec, canvas.eff_scale),
-                None => canvas.backdrop_reach(spec.radius),
-            };
-            Spill {
-                is_progressive: prog.is_some(),
-                ..frame.spill(shape, reach)
+            match prog {
+                Some(pspec) => {
+                    let rc_max = f64::from(canvas.kernel.reach(pspec.max_radius()))
+                        * f64::from(canvas.eff_scale);
+                    let border = progressive_bg_border_pad_canvas_px(rc_max, pspec.s_theta())
+                        .ceil()
+                        .clamp(0.0, f64::from(1 << 24)) as u32;
+                    let reach =
+                        progressive_blur_px(canvas.kernel, pspec, canvas.eff_scale).max(border);
+                    let region = overlap(grown(shape, border), frame.region);
+                    let visible = overlap(overlap(shape, frame.region), frame.visible());
+                    Spill {
+                        region,
+                        visible,
+                        reach,
+                        copy: 0,
+                        is_progressive: true,
+                    }
+                }
+                None => frame.spill(shape, canvas.backdrop_reach(spec.radius)),
             }
         };
         let mut below = Below::Nothing;

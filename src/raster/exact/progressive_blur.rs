@@ -246,11 +246,16 @@ pub fn lattice_m(rc_max: f64, s_theta: f64) -> i64 {
 /// Lowest `radius * eff_scale` where a progressive blur can run (`0.5 * r * eff_scale > LEAST_SIGMA = 0.05`).
 const MIN_ACTIVE_RADIUS_SCALE: f64 = 0.0998;
 
+/// Canvas-texel margin outside a progressive background blur's box that border cells or sharp samples read.
+pub fn progressive_bg_border_pad_canvas_px(rc_max: f64, s_theta: f64) -> f64 {
+    let h = TILE_TEXELS as f64 / lattice_m(rc_max, s_theta) as f64;
+    // Border cell reads up to ~1.5*h + 0.5 jitter + 1 AA texel; sharp pass reads up to 3 texels.
+    (2.0 * h + 2.0).max(3.0)
+}
+
 fn reach_design_at_eff(r: f64, s: f64, eff: f64) -> f64 {
     // Gaussian reaches 1.5x Tent, yielding <= m and >= cell width h.
-    let h = TILE_TEXELS as f64 / lattice_m(1.5 * r * eff, s) as f64;
-    // Border cell reads up to ~1.5*h + 0.5 jitter + 1 AA texel; sharp pass reads up to 3 texels.
-    let canvas_px = (2.0 * h + 2.0).max(3.0);
+    let canvas_px = progressive_bg_border_pad_canvas_px(1.5 * r * eff, s);
     (canvas_px / eff).ceil()
 }
 

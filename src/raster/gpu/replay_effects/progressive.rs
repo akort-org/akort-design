@@ -8,9 +8,9 @@ use super::super::pipelines::{
     COLOR_FORMAT, ClipPair, MSAA_SAMPLES, Program, Target, bind_group_layout, covering_stencil,
     depth_stencil, storage_type, texture_type, uniform_type,
 };
-use super::super::replay::{path_data, replay_core};
+use super::super::replay::{current_core, path_data, replay_core};
 use super::super::replay_draw::DrawState;
-use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{GpuCost, GpuReplaySession, UploadKind, UploadSlice};
 use super::super::shaders::PROGRESSIVE_BLUR_WGSL;
 use super::LayerStack;
 use super::canvas::canvas_behind;
@@ -789,7 +789,7 @@ pub(super) fn apply_progressive_bg(
                 let w = Region::full(session.target_size).seen_from(sharp_origin.map(i64::from));
                 session.current_frame_mut()?.whole = w;
                 let window = PictureWindow {
-                    core: FrameArea::full(size),
+                    core: current_core(session)?,
                     frames: None,
                 };
                 redrawn.draw(session, &redrawn.backdrop.below, window)?;

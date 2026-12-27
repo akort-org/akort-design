@@ -2,8 +2,8 @@ use kurbo::Affine;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    ConstraintAxis, Constraints, EffectKind, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap,
-    StrokeJoin, Transform2D, normalize_f32,
+    ConstraintAxis, Constraints, EffectKind, LayoutBox, NodeKind, NodeRecord, Stroke, StrokeAlign,
+    StrokeCap, StrokeJoin, Transform2D, normalize_f32,
 };
 use crate::raster::transform2d_to_affine;
 use crate::raster::vector_outline::heads_bounds;
@@ -38,6 +38,91 @@ pub fn transform_point_2d(t: Transform2D, x: f32, y: f32) -> (f32, f32) {
         normalize_f32(t.m00 * x + t.m01 * y + t.m02),
         normalize_f32(t.m10 * x + t.m11 * y + t.m12),
     )
+}
+
+pub fn invert_transform2d(t: Transform2D) -> Option<Transform2D> {
+    let m00 = f64::from(t.m00);
+    let m01 = f64::from(t.m01);
+    let m02 = f64::from(t.m02);
+    let m10 = f64::from(t.m10);
+    let m11 = f64::from(t.m11);
+    let m12 = f64::from(t.m12);
+    let det = m00 * m11 - m01 * m10;
+    if !det.is_finite() || det.abs() <= 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let i00 = m11 * inv_det;
+    let i01 = -m01 * inv_det;
+    let i10 = -m10 * inv_det;
+    let i11 = m00 * inv_det;
+    let i02 = -(i00 * m02 + i01 * m12);
+    let i12 = -(i10 * m02 + i11 * m12);
+    let mut out = Transform2D {
+        m00: i00 as f32,
+        m01: i01 as f32,
+        m02: i02 as f32,
+        m10: i10 as f32,
+        m11: i11 as f32,
+        m12: i12 as f32,
+    };
+    if !(out.m00.is_finite()
+        && out.m01.is_finite()
+        && out.m02.is_finite()
+        && out.m10.is_finite()
+        && out.m11.is_finite()
+        && out.m12.is_finite())
+    {
+        return None;
+    }
+    out.normalize();
+    Some(out)
+}
+
+/// Resolve a node's world transform (including rotation, flips, and matrix) and world origin.
+pub fn resolve_node_world_transform(
+    node: &NodeRecord,
+    cached_world_ts: Option<Transform2D>,
+    layout_box: Option<LayoutBox>,
+    parent_world_ts: Transform2D,
+    parent_origin: Option<(f32, f32)>,
+) -> (Transform2D, (f32, f32)) {
+    let origin = if let Some(bx) = layout_box {
+        (sanitize_coord(bx.x), sanitize_coord(bx.y))
+    } else {
+        transform_point_2d(
+            parent_world_ts,
+            sanitize_coord(node.transform.m02),
+            sanitize_coord(node.transform.m12),
+        )
+    };
+    if let Some(world_ts) = cached_world_ts {
+        return (world_ts, origin);
+    }
+    let (local_x, local_y, w, h) = if let Some(bx) = layout_box {
+        let (ox, oy) = origin;
+        let (lx, ly) = match parent_origin {
+            Some((px, py)) => invert_transform2d(parent_world_ts)
+                .map(|inv| transform_point_2d(inv, ox, oy))
+                .unwrap_or((ox - px, oy - py)),
+            None => (ox, oy),
+        };
+        (
+            lx,
+            ly,
+            sanitize_non_neg(bx.width),
+            sanitize_non_neg(bx.height),
+        )
+    } else {
+        (
+            sanitize_coord(node.transform.m02),
+            sanitize_coord(node.transform.m12),
+            sanitize_non_neg(node.width),
+            sanitize_non_neg(node.height),
+        )
+    };
+    let local_ts = build_local_transform2d(local_x, local_y, w, h, node);
+    (compose_transform2d(parent_world_ts, local_ts), origin)
 }
 
 pub fn build_local_transform2d(

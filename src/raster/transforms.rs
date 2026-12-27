@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use tiny_skia::{Point, Transform};
+use tiny_skia::Transform;
 
 use crate::ir::{
     AkDesignDocument, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta,
@@ -8,8 +8,8 @@ use crate::ir::{
 };
 use crate::layout::bounds::{compute_group_render_bounds, compute_ink_render_bounds};
 use crate::layout::{
-    ResolvedOccurrence, build_local_transform2d, compose_transform2d,
-    compute_transformed_render_bounds, resolve_occurrence, resolve_root_occurrence,
+    ResolvedOccurrence, build_local_transform2d, compute_transformed_render_bounds,
+    resolve_node_world_transform, resolve_occurrence, resolve_root_occurrence,
     transformed_rect_aabb,
 };
 
@@ -27,29 +27,6 @@ pub(super) fn skia_to_transform2d(t: Transform) -> Transform2D {
         m11: t.sy,
         m12: t.ty,
     }
-}
-
-pub(super) fn derive_local_origin_2d(
-    abs_x: f32,
-    abs_y: f32,
-    has_layout_box: bool,
-    parent_world_ts: Option<Transform2D>,
-    parent_origin: Option<(f32, f32)>,
-) -> (f32, f32) {
-    let Some((px, py)) = parent_origin else {
-        return (abs_x, abs_y);
-    };
-    if has_layout_box
-        && let Some(p_ts) = parent_world_ts
-        && let Some(inv) = transform2d_to_skia(p_ts).invert()
-    {
-        let mut pt = Point::from_xy(abs_x, abs_y);
-        inv.map_point(&mut pt);
-        if pt.x.is_finite() && pt.y.is_finite() {
-            return (pt.x, pt.y);
-        }
-    }
-    (abs_x - px, abs_y - py)
 }
 
 pub(super) fn subtree_has_unbounded_ink(
@@ -116,7 +93,7 @@ pub(crate) fn build_node_local_transform(
     transform2d_to_skia(build_local_transform2d(local_x, local_y, w, h, node))
 }
 
-fn lookup_layout_box(
+pub(crate) fn lookup_layout_box(
     resolved: &ResolvedView,
     occ_id: &OccurrenceId,
     node: &NodeRecord,
@@ -222,11 +199,13 @@ impl<'a> PlacedOccurrence<'a> {
     /// An occurrence that no other encloses.
     pub(super) fn on_page(resolved: &ResolvedView, occ: ResolvedOccurrence<'a>) -> Self {
         let (x, y, width, height) = resolve_occurrence_box(resolved, &occ.occ_id, &occ.node, None);
-        let world_ts = resolved
-            .world_transforms
-            .get(&occ.occ_id)
-            .copied()
-            .unwrap_or_else(|| build_local_transform2d(x, y, width, height, &occ.node));
+        let (world_ts, _) = resolve_node_world_transform(
+            &occ.node,
+            resolved.world_transforms.get(&occ.occ_id).copied(),
+            lookup_layout_box(resolved, &occ.occ_id, &occ.node),
+            Transform2D::identity(),
+            None,
+        );
         Self {
             occ,
             world_ts,
@@ -328,19 +307,13 @@ fn step_standalone_occurrence<'a>(
     let next = resolve_occurrence(doc, resolved, next_occ_id, next_src_id)?;
     let (nx, ny, nw, nh) =
         resolve_occurrence_box(resolved, &next.occ_id, &next.node, Some(cur_abs));
-    let has_layout_box = lookup_layout_box(resolved, &next.occ_id, &next.node).is_some();
-    let (local_x, local_y) =
-        derive_local_origin_2d(nx, ny, has_layout_box, Some(cur_world_ts), Some(cur_abs));
-    let next_world_ts = resolved
-        .world_transforms
-        .get(&next.occ_id)
-        .copied()
-        .unwrap_or_else(|| {
-            compose_transform2d(
-                cur_world_ts,
-                build_local_transform2d(local_x, local_y, nw, nh, &next.node),
-            )
-        });
+    let (next_world_ts, _) = resolve_node_world_transform(
+        &next.node,
+        resolved.world_transforms.get(&next.occ_id).copied(),
+        lookup_layout_box(resolved, &next.occ_id, &next.node),
+        cur_world_ts,
+        Some(cur_abs),
+    );
     Some(PlacedOccurrence {
         occ: next,
         world_ts: next_world_ts,
@@ -632,11 +605,13 @@ pub(crate) fn compute_page_crop_bounds(
         };
         if occ.node.visible && occ.node.opacity > 0.0 {
             let (ax, ay, w, h) = resolve_occurrence_box(resolved, &occ.occ_id, &occ.node, None);
-            let root_world_ts = resolved
-                .world_transforms
-                .get(&occ.occ_id)
-                .copied()
-                .unwrap_or_else(|| build_local_transform2d(ax, ay, w, h, &occ.node));
+            let (root_world_ts, _) = resolve_node_world_transform(
+                &occ.node,
+                resolved.world_transforms.get(&occ.occ_id).copied(),
+                lookup_layout_box(resolved, &occ.occ_id, &occ.node),
+                Transform2D::identity(),
+                None,
+            );
             let (rx, ry, rw, rh) = compute_crop_bounds_from_world_ts(
                 doc,
                 resolved,
@@ -765,18 +740,13 @@ fn compute_subtree_render_bounds(
         return None;
     }
     let (abs_x, abs_y, w, h) = resolve_occurrence_box(resolved, &occ.occ_id, node, parent_origin);
-    let has_layout_box = lookup_layout_box(resolved, &occ.occ_id, node).is_some();
-    let (local_x, local_y) =
-        derive_local_origin_2d(abs_x, abs_y, has_layout_box, parent_world_ts, parent_origin);
-    let world_ts = if let Some(wt) = resolved.world_transforms.get(&occ.occ_id) {
-        *wt
-    } else {
-        let local_ts = build_local_transform2d(local_x, local_y, w, h, node);
-        match parent_world_ts {
-            Some(p_ts) => compose_transform2d(p_ts, local_ts),
-            None => local_ts,
-        }
-    };
+    let (world_ts, _) = resolve_node_world_transform(
+        node,
+        resolved.world_transforms.get(&occ.occ_id).copied(),
+        lookup_layout_box(resolved, &occ.occ_id, node),
+        parent_world_ts.unwrap_or_else(Transform2D::identity),
+        parent_origin,
+    );
 
     let mut child_bounds = Vec::new();
     if !node.clips_content {

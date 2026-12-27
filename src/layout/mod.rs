@@ -4,8 +4,8 @@ pub mod taffy_adapter;
 
 pub use bounds::{
     apply_constraints, build_local_transform2d, compose_transform2d, compute_render_bounds,
-    compute_transformed_render_bounds, layout_border_weights, rotated_aabb, transform_point_2d,
-    transformed_rect_aabb,
+    compute_transformed_render_bounds, invert_transform2d, layout_border_weights,
+    resolve_node_world_transform, rotated_aabb, transform_point_2d, transformed_rect_aabb,
 };
 pub(crate) use bounds::{
     box_turn, check_stated_matrix, is_stated_matrix, normalize_angle_deg, to_transform2d, turn_of,

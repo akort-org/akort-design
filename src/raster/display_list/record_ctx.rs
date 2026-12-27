@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::kiwi::{
     KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema,
 };
-use crate::layout::{build_local_transform2d, compose_transform2d};
+use crate::layout::{compose_transform2d, resolve_node_world_transform};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::raster::exact::image_levels::QuarterTurns;
 use crate::raster::geometry::{
@@ -19,7 +19,7 @@ use crate::raster::geometry::{
     resized_radius_problem,
 };
 use crate::raster::paint::undrawn::{Output, paint_approximations};
-use crate::raster::transforms::{derive_local_origin_2d, transform2d_to_skia};
+use crate::raster::transforms::{lookup_layout_box, transform2d_to_skia};
 use crate::traits::{IconResolver, TextShaper};
 
 use super::{
@@ -297,7 +297,6 @@ impl<'a> RecordContext<'a> {
         self.builder.push_tiny_skia_path(path)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_occurrence_scene_transform(
         &self,
         occ_id: &OccurrenceId,
@@ -305,10 +304,6 @@ impl<'a> RecordContext<'a> {
         parent_world_ts: Transform2D,
         parent_origin: Option<(f32, f32)>,
         override_world_ts: Option<Transform2D>,
-        abs_x: f32,
-        abs_y: f32,
-        w: f32,
-        h: f32,
     ) -> Transform2D {
         if let Some(forced) = override_world_ts {
             return forced;
@@ -317,35 +312,19 @@ impl<'a> RecordContext<'a> {
             Some(remap) => compose_transform2d(remap.to_tile, transform),
             None => transform,
         };
-        if let Some(&stored) = self.resolved.world_transforms.get(occ_id) {
-            return to_scene(stored);
-        }
         // Layout boxes are absolute where the source lies, so the parent has to be there too.
         let parent_world_ts = match self.scene_remap {
             Some(remap) => compose_transform2d(remap.to_stored, parent_world_ts),
             None => parent_world_ts,
         };
-        let has_layout_box = self.resolved.layout.contains_key(occ_id)
-            || self
-                .resolved
-                .layout
-                .contains_key(&OccurrenceId::new(node.id.as_str()))
-            || node.source_id.as_ref().is_some_and(|src| {
-                self.resolved
-                    .layout
-                    .contains_key(&OccurrenceId::from_source(src))
-            });
-        let (local_x, local_y) = derive_local_origin_2d(
-            abs_x,
-            abs_y,
-            has_layout_box,
-            Some(parent_world_ts),
+        let (world_ts, _) = resolve_node_world_transform(
+            node,
+            self.resolved.world_transforms.get(occ_id).copied(),
+            lookup_layout_box(self.resolved, occ_id, node),
+            parent_world_ts,
             parent_origin,
         );
-        to_scene(compose_transform2d(
-            parent_world_ts,
-            build_local_transform2d(local_x, local_y, w, h, node),
-        ))
+        to_scene(world_ts)
     }
 
     /// The node that a full record of `guid` became; `None` when the import left it out.

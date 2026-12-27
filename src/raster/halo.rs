@@ -7,12 +7,13 @@ use crate::ir::{
 use crate::kiwi::schema_table::{
     KiwiSchema, decode_binary_schema_with_limits, try_default_fig_schema,
 };
-use crate::layout::{compose_transform2d, resolve_occurrence, resolve_root_occurrence};
+use crate::layout::{resolve_node_world_transform, resolve_occurrence, resolve_root_occurrence};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 
 use super::effects::{layer_blur_px, progressive_max_reach_px};
 use super::exact::glass::GlassParams;
 use super::is_active_sibling_mask;
+use super::transforms::lookup_layout_box;
 
 const MAX_HALO_WALK_DEPTH: usize = 512;
 fn shadow_reach_2x(blur: u32, offset_y: f32, spread: f32, eff_scale: f32) -> f64 {
@@ -65,6 +66,7 @@ impl<'a> HaloWalker<'a> {
         &mut self,
         ordered: &[(OccurrenceId, NodeId)],
         parent_ts: Transform2D,
+        parent_origin: Option<(f32, f32)>,
         mut canvas_reach_2x: f64,
         in_layer_blur: bool,
         depth: usize,
@@ -93,6 +95,7 @@ impl<'a> HaloWalker<'a> {
                         child_occ,
                         child_src,
                         parent_ts,
+                        parent_origin,
                         canvas_reach_2x,
                         in_layer_blur,
                         depth,
@@ -113,6 +116,7 @@ impl<'a> HaloWalker<'a> {
                         next_occ,
                         next_src,
                         parent_ts,
+                        parent_origin,
                         group_canvas_reach_2x,
                         in_layer_blur,
                         depth,
@@ -134,6 +138,7 @@ impl<'a> HaloWalker<'a> {
                 child_occ,
                 child_src,
                 parent_ts,
+                parent_origin,
                 canvas_reach_2x,
                 in_layer_blur,
                 depth,
@@ -145,11 +150,13 @@ impl<'a> HaloWalker<'a> {
         produced_reach_2x
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_node(
         &mut self,
         occ_id: &OccurrenceId,
         source_id: &NodeId,
         parent_ts: Transform2D,
+        parent_origin: Option<(f32, f32)>,
         canvas_reach_2x: f64,
         in_layer_blur: bool,
         depth: usize,
@@ -167,12 +174,13 @@ impl<'a> HaloWalker<'a> {
             self.visiting.remove(occ_id);
             return 0.0;
         }
-        let world_ts = self
-            .resolved
-            .world_transforms
-            .get(occ_id)
-            .copied()
-            .unwrap_or_else(|| compose_transform2d(parent_ts, node.transform));
+        let (world_ts, abs_origin) = resolve_node_world_transform(
+            node,
+            self.resolved.world_transforms.get(occ_id).copied(),
+            lookup_layout_box(self.resolved, occ_id, node),
+            parent_ts,
+            parent_origin,
+        );
 
         let mut has_layer_blur = false;
         let mut own_layer_blur_2x: f64 = 0.0;
@@ -302,6 +310,7 @@ impl<'a> HaloWalker<'a> {
             children_produced_2x = self.walk_children(
                 &children,
                 world_ts,
+                Some(abs_origin),
                 child_canvas_in_2x,
                 in_layer_blur || has_layer_blur,
                 depth + 1,
@@ -429,14 +438,22 @@ pub(crate) fn compute_supersample_halo_pad(
     let mut walker = HaloWalker::new(doc, resolved, (eff_scale, kernel));
     match roots {
         Some([(occ_id, source_id)]) => {
-            walker.walk_node(occ_id, source_id, Transform2D::identity(), 0.0, false, 0);
+            walker.walk_node(
+                occ_id,
+                source_id,
+                Transform2D::identity(),
+                None,
+                0.0,
+                false,
+                0,
+            );
         }
         Some(slice) => {
-            walker.walk_children(slice, Transform2D::identity(), 0.0, false, 0);
+            walker.walk_children(slice, Transform2D::identity(), None, 0.0, false, 0);
         }
         None => {
             let discovered = discover_effective_scene_roots(doc, resolved);
-            walker.walk_children(&discovered, Transform2D::identity(), 0.0, false, 0);
+            walker.walk_children(&discovered, Transform2D::identity(), None, 0.0, false, 0);
         }
     }
     (walker.max_reach_2x / 2.0)
@@ -447,10 +464,137 @@ pub(crate) fn compute_supersample_halo_pad(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{Effect, PropertyValue, UnknownEffectRaw};
+    use crate::raster::exact::noise_field::with_noise_and_texture_enabled;
+    use std::collections::BTreeMap;
 
     #[test]
     fn blurs_reach_as_far_as_the_cells_that_they_read() {
         let reach = |radius| layer_blur_px(BlurKernel::Tent, radius, 2.0);
         assert_eq!([0.0, f32::NAN, 4.0, 128.0].map(reach), [0, 0, 17, 288]);
+    }
+
+    #[test]
+    fn texture_halo_pad_includes_node_rotation_without_cached_world_transforms() {
+        let mut size_map = BTreeMap::new();
+        size_map.insert("x".to_owned(), PropertyValue::Float(4.0));
+        size_map.insert("y".to_owned(), PropertyValue::Float(4.0));
+        let mut fields = BTreeMap::new();
+        fields.insert("noiseSize".to_owned(), PropertyValue::Object(size_map));
+        fields.insert("radius".to_owned(), PropertyValue::Float(10.0));
+        fields.insert("clipToShape".to_owned(), PropertyValue::Bool(false));
+        let tex = Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::Exotic {
+                kind: "GRAIN".to_owned(),
+                raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+            },
+        };
+
+        let mut node = crate::ir::NodeRecord {
+            id: NodeId::new("rot"),
+            kind: NodeKind::Rectangle,
+            name: "rot".to_owned(),
+            width: 40.0,
+            height: 40.0,
+            rotation: 45.0,
+            ..crate::ir::NodeRecord::default()
+        };
+        node.effects.push(tex);
+        let mut doc = AkDesignDocument::default();
+        doc.nodes.insert(node.id.clone(), node);
+        let resolved = ResolvedView::default();
+        let root = [(OccurrenceId::new("rot"), NodeId::new("rot"))];
+
+        with_noise_and_texture_enabled(true, || {
+            let pad =
+                compute_supersample_halo_pad(&doc, &resolved, Some(&root), (1.0, BlurKernel::Tent));
+            // Under 45 deg rotation: |cos|+|sin| = sqrt(2), so 1.24*10*sqrt(2)*2 = 35.07 -> ceil+2 = 38 -> /2 = 19.
+            assert!(
+                pad >= 19,
+                "expected rotated texture halo pad >= 19 (accounting for 45 deg rotation), got {pad}"
+            );
+        });
+    }
+
+    #[test]
+    fn halo_pad_matches_cached_and_uncached_world_transforms_under_nested_rotation() {
+        let mut size_map = BTreeMap::new();
+        size_map.insert("x".to_owned(), PropertyValue::Float(4.0));
+        size_map.insert("y".to_owned(), PropertyValue::Float(4.0));
+        let mut fields = BTreeMap::new();
+        fields.insert("noiseSize".to_owned(), PropertyValue::Object(size_map));
+        fields.insert("radius".to_owned(), PropertyValue::Float(10.0));
+        fields.insert("clipToShape".to_owned(), PropertyValue::Bool(false));
+        let tex = Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::Exotic {
+                kind: "GRAIN".to_owned(),
+                raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+            },
+        };
+
+        let mut child = crate::ir::NodeRecord {
+            id: NodeId::new("child"),
+            parent: Some(NodeId::new("parent")),
+            kind: NodeKind::Rectangle,
+            name: "child".to_owned(),
+            width: 30.0,
+            height: 20.0,
+            rotation: 15.0,
+            ..crate::ir::NodeRecord::default()
+        };
+        child.effects.push(tex);
+        let parent = crate::ir::NodeRecord {
+            id: NodeId::new("parent"),
+            kind: NodeKind::Frame,
+            name: "parent".to_owned(),
+            width: 100.0,
+            height: 100.0,
+            rotation: 30.0,
+            transform: Transform2D {
+                m00: 1.5,
+                m11: 1.5,
+                ..Transform2D::identity()
+            },
+            children: vec![NodeId::new("child")],
+            ..crate::ir::NodeRecord::default()
+        };
+        let mut doc = AkDesignDocument::default();
+        doc.pages.push(crate::ir::PageMeta {
+            id: NodeId::new("page"),
+            name: "page".to_owned(),
+            root_children: vec![NodeId::new("parent")],
+            ..crate::ir::PageMeta::default()
+        });
+        doc.nodes.insert(parent.id.clone(), parent);
+        doc.nodes.insert(child.id.clone(), child);
+
+        let uncached = ResolvedView::default();
+        let cached = ResolvedView {
+            world_transforms: crate::layout::compute_world_transforms(
+                &doc,
+                &NodeId::new("page"),
+                &uncached,
+                &BTreeMap::new(),
+            )
+            .expect("compute_world_transforms"),
+            ..ResolvedView::default()
+        };
+
+        let root = [(OccurrenceId::new("parent"), NodeId::new("parent"))];
+        with_noise_and_texture_enabled(true, || {
+            let pad_uncached =
+                compute_supersample_halo_pad(&doc, &uncached, Some(&root), (1.0, BlurKernel::Tent));
+            let pad_cached =
+                compute_supersample_halo_pad(&doc, &cached, Some(&root), (1.0, BlurKernel::Tent));
+            assert_eq!(pad_uncached, pad_cached);
+            assert!(
+                pad_uncached >= 28,
+                "expected scaled+rotated pad >= 28, got {pad_uncached}"
+            );
+        });
     }
 }

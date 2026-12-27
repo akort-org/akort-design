@@ -82,10 +82,6 @@ fn build_boolean_expr(
             world_ts,
             Some(abs_origin),
             None,
-            x,
-            y,
-            w,
-            h,
         );
         let child_ts = operand_transform(ctx, child_node, world_ts, placed, [w, h]);
         if child_node.kind == NodeKind::BooleanOperation {

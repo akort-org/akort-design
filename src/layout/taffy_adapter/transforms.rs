@@ -19,7 +19,7 @@ use crate::ir::{
 };
 use crate::layout::bounds::{
     apply_constraints, build_local_transform2d, compose_transform2d,
-    compute_transformed_render_bounds, transform_point_2d,
+    compute_transformed_render_bounds, resolve_node_world_transform, transform_point_2d,
 };
 use crate::limits::DesignLimits;
 use crate::traits::TextShaper;
@@ -83,45 +83,6 @@ pub(crate) fn compute_world_transforms_of_roots(
     Ok(ctx.transforms)
 }
 
-fn invert_transform2d(t: Transform2D) -> Option<Transform2D> {
-    let m00 = f64::from(t.m00);
-    let m01 = f64::from(t.m01);
-    let m02 = f64::from(t.m02);
-    let m10 = f64::from(t.m10);
-    let m11 = f64::from(t.m11);
-    let m12 = f64::from(t.m12);
-    let det = m00 * m11 - m01 * m10;
-    if !det.is_finite() || det.abs() <= 1e-6 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let i00 = m11 * inv_det;
-    let i01 = -m01 * inv_det;
-    let i10 = -m10 * inv_det;
-    let i11 = m00 * inv_det;
-    let i02 = -(i00 * m02 + i01 * m12);
-    let i12 = -(i10 * m02 + i11 * m12);
-    let mut out = Transform2D {
-        m00: i00 as f32,
-        m01: i01 as f32,
-        m02: i02 as f32,
-        m10: i10 as f32,
-        m11: i11 as f32,
-        m12: i12 as f32,
-    };
-    if !(out.m00.is_finite()
-        && out.m01.is_finite()
-        && out.m02.is_finite()
-        && out.m10.is_finite()
-        && out.m11.is_finite()
-        && out.m12.is_finite())
-    {
-        return None;
-    }
-    out.normalize();
-    Some(out)
-}
-
 struct WorldTransformCtx<'a> {
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
@@ -161,37 +122,13 @@ impl WorldTransformCtx<'_> {
             )));
         }
 
-        let (world_origin_x, world_origin_y, local_x, local_y, w, h) =
-            if let Some(bx) = self.layouts.get(occ_id) {
-                let ox = sanitize_coord(bx.x);
-                let oy = sanitize_coord(bx.y);
-                let (lx, ly) = invert_transform2d(parent_world_ts)
-                    .map(|inv| transform_point_2d(inv, ox, oy))
-                    .unwrap_or((ox - parent_origin.0, oy - parent_origin.1));
-                (
-                    ox,
-                    oy,
-                    lx,
-                    ly,
-                    sanitize_non_neg(bx.width),
-                    sanitize_non_neg(bx.height),
-                )
-            } else {
-                let lx = sanitize_coord(node.transform.m02);
-                let ly = sanitize_coord(node.transform.m12);
-                let (ox, oy) = transform_point_2d(parent_world_ts, lx, ly);
-                (
-                    ox,
-                    oy,
-                    lx,
-                    ly,
-                    sanitize_non_neg(node.width),
-                    sanitize_non_neg(node.height),
-                )
-            };
-
-        let local_ts = build_local_transform2d(local_x, local_y, w, h, node);
-        let world_ts = compose_transform2d(parent_world_ts, local_ts);
+        let (world_ts, (world_origin_x, world_origin_y)) = resolve_node_world_transform(
+            node,
+            None,
+            self.layouts.get(occ_id).copied(),
+            parent_world_ts,
+            Some(parent_origin),
+        );
         self.transforms.insert(occ_id.clone(), world_ts);
 
         let mut walk_result = Ok(());

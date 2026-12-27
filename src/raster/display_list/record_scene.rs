@@ -186,10 +186,6 @@ pub(crate) fn record_node_subtree(
         parent_world_ts,
         parent_origin,
         override_world_ts,
-        abs_x,
-        abs_y,
-        w,
-        h,
     );
     let frame = NodeFrame {
         world_ts,
@@ -331,10 +327,6 @@ fn mask_frame(
         parent_world_ts,
         parent_origin,
         None,
-        x,
-        y,
-        w,
-        h,
     );
     NodeFrame {
         world_ts,

@@ -53,8 +53,8 @@ fn placed(
 ) -> ([f32; 2], Transform2D) {
     let (node, origin) = (child.node.as_ref(), Some(frame.abs_origin));
     let (id, parent) = (&child.occ_id, frame.world_ts);
-    let (x, y, w, h) = resolve_occurrence_box(ctx.resolved, id, node, origin);
-    let ts = ctx.resolve_occurrence_scene_transform(id, node, parent, origin, None, x, y, w, h);
+    let (_, _, w, h) = resolve_occurrence_box(ctx.resolved, id, node, origin);
+    let ts = ctx.resolve_occurrence_scene_transform(id, node, parent, origin, None);
     ([w, h], ts)
 }
 

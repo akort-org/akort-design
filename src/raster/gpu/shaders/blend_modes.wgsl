@@ -255,3 +255,37 @@ fn blend_over_texel(id: u32, source: vec4<f32>, backdrop: vec4<f32>) -> vec4<f32
     let destination = vec4<u32>(round(backdrop * 255.0));
     return target_color(blend(id, store(source), destination));
 }
+
+// `exact::blend_atop`: premultiplied `source` blended SRC_ATOP over stored premultiplied `destination`.
+fn blend_atop(id: u32, source: vec4<f32>, destination: vec4<u32>) -> vec4<u32> {
+    if destination.a == 0u {
+        return vec4<u32>(0u);
+    }
+    let sa = source.a;
+    if sa <= 0.0 {
+        return destination;
+    }
+    let mode = id & (BLEND_HALF_FLOAT - 1u);
+    let is_half = (id & BLEND_HALF_FLOAT) != 0u;
+    let d = read_units(destination, is_half);
+    let s = source.rgb;
+    var term = vec3<f32>(0.0);
+    if mode <= BLEND_NORMAL {
+        term = unfused3(s * d.a);
+    } else if mode == BLEND_SCREEN {
+        let sum = unfused3(unfused3(s * d.a) + unfused3(d.rgb * sa));
+        term = unfused3(sum - unfused3(s * d.rgb));
+    } else if mode == BLEND_LINEAR_DODGE {
+        let sum = unfused3(unfused3(s * d.a) + unfused3(d.rgb * sa));
+        term = min(sum, vec3<f32>(unfused1(sa * d.a)));
+    } else if mode == BLEND_EXCLUSION {
+        let sum = unfused3(unfused3(s * d.a) + unfused3(d.rgb * sa));
+        term = unfused3(sum - 2.0 * unfused3(s * d.rgb));
+    } else {
+        term = unfused3(blend_term(mode, s, d.rgb, sa, d.a));
+    }
+    let clear = unfused1(1.0 - sa);
+    let rgb = unfused3(unfused3(d.rgb * clear) + term);
+    let out = store(vec4<f32>(rgb, 0.0));
+    return vec4<u32>(out.rgb, destination.a);
+}

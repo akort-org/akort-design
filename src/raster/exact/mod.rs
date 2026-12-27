@@ -5,6 +5,7 @@ pub mod gradient;
 pub mod image_levels;
 pub mod lattice;
 pub mod noise;
+pub mod noise_field;
 pub mod paint_space;
 pub mod pattern;
 pub mod progressive_blur;
@@ -14,7 +15,7 @@ mod store;
 pub mod tent;
 
 pub use crate::ir::backend::FigmaRounding;
-pub use blend::{blend, blend_layer};
+pub use blend::{blend, blend_atop, blend_layer};
 pub use resolve::{
     PASS_BLEND_STEPS, PASS_COUNT, PASS_SUM_COUNT, PassBlendStep, SAMPLE_OFFSETS_SIXTEENTHS,
     SampleBox, blend_pass, blend_passes, pass_store, pass_store_table, unpremultiply,

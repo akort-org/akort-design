@@ -44,6 +44,41 @@ pub fn blend_layer(
     })
 }
 
+/// Premultiplied `source` blended `SRC_ATOP` over stored premultiplied `destination` (preserving `destination[3]`).
+pub fn blend_atop(
+    mode: BlendMode,
+    source: [f32; 4],
+    destination: [u8; 4],
+    rounding: FigmaRounding,
+) -> [u8; 4] {
+    if destination[3] == 0 {
+        return [0; 4];
+    }
+    let sa = source[3];
+    if sa <= 0.0 {
+        return destination;
+    }
+    let [dr, dg, db, da] = destination.map(|byte| read_unit(byte, rounding));
+    let (s, d) = ([source[0], source[1], source[2]], [dr, dg, db]);
+    let term = atop_term(mode, s, d, sa, da);
+    let clear = 1.0 - sa;
+    let [r, g, b] = channels(|c| d[c] * clear + term[c]).map(store);
+    [r, g, b, destination[3]]
+}
+
+fn atop_term(mode: BlendMode, s: Rgb, d: Rgb, sa: f32, da: f32) -> Rgb {
+    match mode {
+        BlendMode::PassThrough | BlendMode::Normal => s.map(|v| v * da),
+        BlendMode::Screen => channels(|c| (s[c] * da + d[c] * sa) - s[c] * d[c]),
+        BlendMode::LinearDodge => {
+            let both = sa * da;
+            channels(|c| (s[c] * da + d[c] * sa).min(both))
+        }
+        BlendMode::Exclusion => channels(|c| (s[c] * da + d[c] * sa) - 2.0 * (s[c] * d[c])),
+        other => blend_term(other, s, d, sa, da),
+    }
+}
+
 /// A stored byte as the next draw reads it: `byte / 255`, which is a half float in export mode.
 pub(super) fn read_unit(byte: u8, rounding: FigmaRounding) -> f32 {
     let unit = f32::from(byte) / 255.0;

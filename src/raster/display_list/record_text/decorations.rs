@@ -147,6 +147,22 @@ impl DecorationLayers {
             self.behind.push(look, rect);
         }
     }
+
+    /// Records underlines, then `glyphs`, then strikethroughs, flushing each combined batch in order.
+    pub(super) fn record_around(
+        self,
+        ctx: &mut RecordContext<'_>,
+        draw: &TextDraw<'_>,
+        paint: &NodeTextPaint,
+        glyphs: impl FnOnce(&mut RecordContext<'_>) -> DesignResult<()>,
+    ) -> DesignResult<()> {
+        self.behind.record(ctx, draw, paint)?;
+        paint.flush(ctx, draw)?;
+        glyphs(ctx)?;
+        paint.flush(ctx, draw)?;
+        self.above.record(ctx, draw, paint)?;
+        paint.flush(ctx, draw)
+    }
 }
 
 /// The pieces of the lines of a text by look. Drawn one by one, they would show a seam between any two letters.
@@ -319,5 +335,143 @@ mod tests {
         );
 
         assert_eq!(decoration_metrics(&lined(TextDecoration::None), 16.0), None);
+    }
+
+    #[test]
+    fn an_image_filled_text_draws_underlines_then_letters_then_strikethroughs() {
+        use super::super::tests::{
+            GUID, glyph, record_node, stored_doc, stored_view, text_node, underlined,
+        };
+        use crate::ir::{BlendMode, ImageScaleMode, Paint, PaintKind, ResolvedView, TextRun};
+        use crate::raster::display_list::{DisplayList, PaintCmd, ResolvedPaint};
+
+        let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+        let mut text = underlined("abc", 14.0);
+        text.default_style.color = None;
+        text.runs.push(TextRun {
+            start: 0,
+            end: 1,
+            style: TextStyle {
+                color: Some(red),
+                ..text.default_style.clone()
+            },
+        });
+        text.runs.push(TextRun {
+            start: 2,
+            end: 3,
+            style: TextStyle {
+                decoration: TextDecoration::Strikethrough,
+                ..text.default_style.clone()
+            },
+        });
+
+        let mut node = text_node(&text);
+        node.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Image {
+                asset_hash: "photo".to_owned(),
+                scale_mode: ImageScaleMode::Fill,
+                image_transform: None,
+                scaling_factor: 1.0,
+                filters: None,
+                rotation: 0.0,
+            },
+        });
+
+        let glyphs = vec![
+            glyph(1.0, 15.4, 14.0, 0),
+            glyph(9.0, 15.4, 14.0, 1),
+            glyph(17.0, 15.4, 14.0, 2),
+        ];
+        let stored_rects = [
+            DecorationRect {
+                style_id: 0,
+                rect: [1.0, 18.0, 15.0, 1.0],
+            },
+            DecorationRect {
+                style_id: 2,
+                rect: [17.0, 10.0, 7.0, 1.0],
+            },
+        ];
+        let doc = stored_doc(&text, glyphs, &[(&[GUID], &stored_rects)]);
+
+        let inspect = |list: &DisplayList| -> Vec<(&'static str, [f32; 4])> {
+            list.commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    PaintCmd::FillPath { path, paint, .. } => {
+                        let kind = match paint {
+                            ResolvedPaint::Solid(_) => "solid",
+                            ResolvedPaint::Image { .. } => "image",
+                            _ => "other",
+                        };
+                        Some((kind, list.path(*path).unwrap().bounds))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let stored = inspect(&record_node(&doc, &stored_view("t1"), &node, "t1"));
+        assert_eq!(
+            stored.len(),
+            4,
+            "underline, red glyph, image glyphs, strike: {stored:?}"
+        );
+        assert_eq!(
+            stored[0].0, "image",
+            "default underline comes first: {stored:?}"
+        );
+        assert!(
+            (stored[0].1[1] - 18.0).abs() < 1e-3,
+            "underline y: {stored:?}"
+        );
+        assert_eq!(
+            stored[1].0, "solid",
+            "red letter after underline: {stored:?}"
+        );
+        assert_eq!(
+            stored[2].0, "image",
+            "image letters after underline: {stored:?}"
+        );
+        assert!(
+            (stored[2].1[3] - 15.0).abs() < 1e-3,
+            "letters bottom: {stored:?}"
+        );
+        assert_eq!(stored[3].0, "image", "strikethrough last: {stored:?}");
+        assert!((stored[3].1[1] - 10.0).abs() < 1e-3, "strike y: {stored:?}");
+
+        let shaped = inspect(&record_node(&doc, &ResolvedView::default(), &node, "t1"));
+        assert_eq!(
+            shaped.len(),
+            5,
+            "red underline, image underline, red letter, image letters, image strike: {shaped:?}"
+        );
+        let first_letter = shaped
+            .iter()
+            .position(|(kind, b)| *kind == "solid" && b[3] - b[1] > 3.0)
+            .expect("red letter");
+        let last_underline = shaped
+            .iter()
+            .rposition(|(_, b)| b[3] - b[1] < 2.0 && b[1] > 14.0)
+            .expect("underline");
+        let first_strike = shaped
+            .iter()
+            .position(|(_, b)| b[3] - b[1] < 2.0 && b[1] < 14.0)
+            .expect("strike");
+        let last_letter = shaped
+            .iter()
+            .rposition(|(_, b)| b[3] - b[1] > 3.0)
+            .expect("last letter");
+        assert!(
+            last_underline < first_letter,
+            "all underlines before all letters: {shaped:?}"
+        );
+        assert!(
+            last_letter < first_strike,
+            "all letters before strikethroughs: {shaped:?}"
+        );
     }
 }

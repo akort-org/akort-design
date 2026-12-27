@@ -525,17 +525,8 @@ pub(super) fn record_preserved_glyphs(
         truncation_start_index.is_some() || text.is_some_and(|t| t.auto_resize.truncates());
     let glyphs = shown_glyphs(glyphs, truncated, truncation_start_index);
     enum PreparedGlyph<'g> {
-        Emoji {
-            code_points: &'g [u32],
-            quad: [f32; 4],
-            placed: Transform,
-            opacity: f32,
-        },
-        Placed {
-            path: PathId,
-            glyph_ts: Transform,
-            run_color: Option<ColorRgba>,
-        },
+        Emoji(&'g [u32], [f32; 4], Transform, f32),
+        Placed(PathId, Transform, Option<ColorRgba>),
         NodePath(PathId),
     }
 
@@ -618,23 +609,19 @@ pub(super) fn record_preserved_glyphs(
                 [x0, y0, x1 - x0, y1 - y0]
             };
             let opacity = emoji_opacity(run_color, &paint);
-            draws.push(PreparedGlyph::Emoji {
-                code_points: glyph.emoji_code_points.as_slice(),
+            draws.push(PreparedGlyph::Emoji(
+                glyph.emoji_code_points.as_slice(),
                 quad,
                 placed,
                 opacity,
-            });
+            ));
         } else if let Some(path) = path {
             let glyph_ts = if is_em_normalized {
                 placed.pre_scale(font_size, -font_size)
             } else {
                 placed
             };
-            draws.push(PreparedGlyph::Placed {
-                path,
-                glyph_ts,
-                run_color,
-            });
+            draws.push(PreparedGlyph::Placed(path, glyph_ts, run_color));
         }
 
         if stored_decorations.is_none()
@@ -694,34 +681,22 @@ pub(super) fn record_preserved_glyphs(
         }
         layers
     };
-    layers.behind.record(ctx, draw, &paint)?;
-    for item in draws {
-        match item {
-            PreparedGlyph::Emoji {
-                code_points,
-                quad,
-                placed,
-                opacity,
-            } => push_emoji(
-                ctx,
-                draw,
-                &mut emoji_cache,
-                code_points,
-                quad,
-                placed,
-                opacity,
-            )?,
-            PreparedGlyph::Placed {
-                path,
-                glyph_ts,
-                run_color,
-            } => push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?,
-            PreparedGlyph::NodePath(path) => push_node_space_path(ctx, draw, path, None, &paint)?,
+    layers.record_around(ctx, draw, &paint, |ctx| {
+        for item in draws {
+            match item {
+                PreparedGlyph::Emoji(cp, quad, placed, opacity) => {
+                    push_emoji(ctx, draw, &mut emoji_cache, cp, quad, placed, opacity)?;
+                }
+                PreparedGlyph::Placed(path, glyph_ts, run_color) => {
+                    push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
+                }
+                PreparedGlyph::NodePath(path) => {
+                    push_node_space_path(ctx, draw, path, None, &paint)?;
+                }
+            }
         }
-    }
-    paint.flush(ctx, draw)?;
-    layers.above.record(ctx, draw, &paint)?;
-    paint.flush(ctx, draw)?;
+        Ok(())
+    })?;
     Ok(true)
 }
 

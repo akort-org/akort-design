@@ -342,21 +342,20 @@ fn record_shaped_text(
             );
         }
     }
-    layers.behind.record(ctx, draw, &paint)?;
-    for &(glyph, font_size, path) in &glyphs {
-        let Some(path) = path else {
-            continue;
-        };
-        let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
-        let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
-        let baseline = snap_baseline(glyph.y);
-        let glyph_ts =
-            Transform::from_translate(glyph.x, baseline).pre_scale(font_size, -font_size);
-        push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
-    }
-    paint.flush(ctx, draw)?;
-    layers.above.record(ctx, draw, &paint)?;
-    paint.flush(ctx, draw)?;
+    layers.record_around(ctx, draw, &paint, |ctx| {
+        for &(glyph, font_size, path) in &glyphs {
+            let Some(path) = path else {
+                continue;
+            };
+            let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
+            let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
+            let baseline = snap_baseline(glyph.y);
+            let glyph_ts =
+                Transform::from_translate(glyph.x, baseline).pre_scale(font_size, -font_size);
+            push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
+        }
+        Ok(())
+    })?;
     Ok(glyphs.iter().any(|(_, _, path)| path.is_some()))
 }
 

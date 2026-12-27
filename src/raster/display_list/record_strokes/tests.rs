@@ -5,7 +5,8 @@ use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
 use crate::ir::{
     CompactWireStore, CornerRadii, DerivedStrokeOutline, EllipseArc, ExpandedInstance,
     FontFaceData, Paint, PaintKind, RawBlobRef, RenderFacts, ResolvedView, ShapedText,
-    SharedPreservedFigData, StrokeWeights, TextData, TextMetrics,
+    SharedPreservedFigData, StrokeCap, StrokeJoin, StrokeWeights, TextData, TextMetrics,
+    UnpaintedStrokeStyle,
 };
 use crate::limits::{DesignLimits, MemoryReservation};
 use crate::raster::build_rounded_rect_path;

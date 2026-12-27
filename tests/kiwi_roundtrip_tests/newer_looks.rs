@@ -407,6 +407,136 @@ fn strokes_have_a_changing_width_or_waver() {
     assert_eq!(reported(&still, &[]), []);
 }
 
+#[test]
+fn editing_width_points_on_imported_vector_invalidates_stored_stroke_in_render_and_export() {
+    use akort_design::ir::{ColorRgba, ResolvedView, StrokeLook, WidthPoint};
+    use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend};
+    use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
+
+    let source = r#"design "VecEdit" version=1 {
+  page "Page" id="page" {
+    frame "Board" id="board" x=0 y=0 w=200 h=100 fill=#ffffff {
+      vector "v" id="v" x=10 y=10 w=160 h=80 path="M 0 40 L 160 40" {
+        stroke #000000 weight=10
+      }
+    }
+  }
+}
+"#;
+    let base_doc = parse_source(source, None, ParseMode::Strict)
+        .unwrap()
+        .document;
+    let empty_assets = AssetStore::new();
+    let orig_fig = compile_fig(&base_doc, &empty_assets, None).unwrap();
+
+    // Extract raw strokeGeometry command blob bytes of vector "v" from a compiled .fig.
+    let stroke_blob_bytes = |fig: &[u8]| -> Option<Vec<Vec<u8>>> {
+        let container =
+            decode_fig_container(&read_zip_archive(fig).unwrap()["canvas.fig"]).unwrap();
+        let schema = decode_binary_schema(&container.schema_raw).unwrap();
+        let msg = decode_message(&schema, "Message", &container.data_raw).unwrap();
+        let blobs = msg.field("blobs").and_then(KiwiValue::as_array)?;
+        let nc = msg
+            .field("nodeChanges")?
+            .as_array()?
+            .iter()
+            .find(|n| n.field("name").and_then(KiwiValue::as_str) == Some("v"))?;
+        let sg = nc.field("strokeGeometry")?.as_array()?;
+        let mut out = Vec::with_capacity(sg.len());
+        for entry in sg {
+            let idx = entry.field("commandsBlob")?.as_u32()? as usize;
+            let bytes = blobs.get(idx)?.field("bytes")?.as_bytes()?.to_vec();
+            out.push(bytes);
+        }
+        Some(out)
+    };
+
+    let orig_blobs = stroke_blob_bytes(&orig_fig).expect("original .fig has baked strokeGeometry");
+    let (unedited_doc, assets) = import_fig(&orig_fig).unwrap();
+
+    // 1. Unedited vector must preserve its stored strokeGeometry blob byte for byte.
+    let roundtripped_fig = compile_fig(&unedited_doc, &assets, None).unwrap();
+    assert_eq!(
+        stroke_blob_bytes(&roundtripped_fig),
+        Some(orig_blobs.clone()),
+        "unedited vector lost its stored strokeGeometry bytes"
+    );
+
+    let render_board = |doc: &AkDesignDocument| -> Vec<u8> {
+        let resolved = ResolvedView::default();
+        let shaper = CosmicTextShaper::new();
+        let icons = LucideIconResolver;
+        let board_id = doc
+            .nodes
+            .values()
+            .find(|n| n.name == "Board")
+            .unwrap()
+            .id
+            .clone();
+        let store = akort_design::assets::WorkspaceAssetStore::default();
+        let rast = Rasterizer::new(doc, &resolved, &store, &shaper, &icons);
+        let opts = RasterOptions {
+            scale: 1.0,
+            backend: RenderBackend::Cpu,
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            ..RasterOptions::default()
+        };
+        rast.render_node(&board_id, &opts).unwrap().image.pixels
+    };
+
+    let before_px = render_board(&unedited_doc);
+
+    // 2. Edit ONLY width_points on the imported vector.
+    let mut edited_doc = unedited_doc.clone();
+    let v_node = edited_doc
+        .nodes
+        .values_mut()
+        .find(|n| n.name == "v")
+        .unwrap();
+    v_node.stroke_look = Some(Box::new(StrokeLook {
+        width_points: vec![
+            WidthPoint {
+                position: 0.0,
+                ascent: 0.0,
+                descent: 0.0,
+                segment: 0,
+            },
+            WidthPoint {
+                position: 1.0,
+                ascent: 2.0,
+                descent: 2.0,
+                segment: 0,
+            },
+        ],
+        dynamic: None,
+    }));
+
+    // 3. Direct render of the edited doc must reflect the new width_points (not stale strokeGeometry).
+    let edited_px = render_board(&edited_doc);
+    assert!(
+        edited_px != before_px,
+        "editing width_points on imported vector did not change rendered pixels"
+    );
+
+    // 4. Rebuild .fig and re-import: exported strokeGeometry must update and re-imported render must match edited_px.
+    let rebuilt_fig = compile_fig(&edited_doc, &assets, None).unwrap();
+    assert_ne!(
+        stroke_blob_bytes(&rebuilt_fig),
+        Some(orig_blobs),
+        "exported .fig kept stale strokeGeometry after width_points edit"
+    );
+    let (reimported_doc, _) = import_fig(&rebuilt_fig).unwrap();
+    let reimported_px = render_board(&reimported_doc);
+    assert!(
+        reimported_px != before_px,
+        "re-imported .fig still rendered stale even stroke"
+    );
+    assert!(
+        reimported_px == edited_px,
+        "re-imported .fig render must match edited render"
+    );
+}
+
 /// Upright progressive blurs within 64 px @ 1x render distinctly from even blurs with no approximation diagnostic, both from text and from .fig.
 #[test]
 fn a_progressive_blur_is_drawn_as_progressive_without_spurious_diagnostic() {

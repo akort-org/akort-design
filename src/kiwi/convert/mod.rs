@@ -32,6 +32,7 @@ mod raw_match;
 mod render_facts;
 mod render_only;
 mod scene_headers;
+mod stroke_fresh;
 mod stroke_looks;
 mod text;
 mod unsaid;
@@ -62,10 +63,9 @@ pub use legacy_upgrade::{
 };
 pub(crate) use older_import::{lost_thumbnails, moved_components};
 pub(crate) use paints::RawStylePaintDecoder;
-pub(crate) use raw_match::{
-    match_preserved_stroke_geometry_with_reader, non_vector_baked_stroke_matches_wire_with_reader,
-};
+pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;
 pub(crate) use render_only::{RenderOnlyDocument, import_fig_for_render};
+pub(crate) use stroke_fresh::{stored_stroke_matches_wire_with_reader, stroke_looks_approx_eq};
 pub(crate) use text::font_style_name;
 pub(crate) use unsaid::missing_envelope;
 pub use utf::{utf8_offset_to_utf16, utf16_offset_to_utf8};

@@ -3,17 +3,15 @@ use tiny_skia::{FillRule, Path, PathSegment};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, StrokeLook, StrokeWeights, Transform2D,
-    UnpaintedStrokeStyle, VectorData, WireGuid,
+    StrokeAlign, StrokeLook, StrokeWeights, Transform2D, VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
     DecodedVectorNetwork, decode_vector_network_blob_with_budget,
-    match_preserved_stroke_geometry_with_reader, non_vector_baked_stroke_matches_wire_with_reader,
-    resolve_preserved_blob_payload,
+    match_preserved_stroke_geometry_with_reader, resolve_preserved_blob_payload,
+    stored_stroke_matches_wire_with_reader,
 };
 use crate::limits::RequestMemoryBudget;
-use crate::raster::corner_radii::radii_arr;
 use crate::raster::corner_radii::stays_smooth;
 use crate::raster::geometry::{
     DecodedGlyphBlob, build_vector_path_checked, decode_glyph_blob_path, is_thin_shape,
@@ -32,11 +30,13 @@ use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
 use resized::{ResizedStroke, resized_vector_stroke};
 use rounded_ring::{SolidRing, has_distinct_per_side_weights};
+use stored::{near, resolve_wire_guid, stored_outline_is_current, wire_guid_of};
 
 mod arrow_caps;
 mod resized;
 mod rounded_ring;
 mod spec;
+mod stored;
 
 pub(crate) use spec::{build_skia_stroke_from_spec, per_side_stroke, stroke_spec};
 
@@ -202,13 +202,40 @@ fn prepare_stored_strokes(
 ) -> DesignResult<PreparedNodeStrokes> {
     let fill_rule = resolve_fill_rule(node);
     let is_vec = node.kind == NodeKind::Vector;
+    let doc = ctx.doc;
+    let vec_stored_current = if !is_vec {
+        false
+    } else if let Some(p) = doc.preserved.as_deref() {
+        if p.wire_store.is_render_only() {
+            doc.nodes
+                .get(source_id)
+                .is_none_or(|s| stored_outline_is_current(node, s))
+        } else if let Some(g) = resolve_wire_guid(p, node, Some(source_id))
+            && let (budget, limits) = (ctx.budget.clone(), ctx.limits)
+            && let Some((r, s)) = ctx.ensure_wire_reader()?
+        {
+            stored_stroke_matches_wire_with_reader(r, s, p, g, node, w, h, &budget, &limits)?
+        } else {
+            true
+        }
+    } else {
+        true
+    };
 
-    // Tier 1: Re-stroke resized vectors from vectorNetworkBlob centerline so stroke.weight stays unscaled.
+    // Tier 1: Re-stroke resized or edited vectors from vectorNetworkBlob centerline.
+    let resize_ts = is_vec.then(|| vector_scale_transform(node, w, h)).flatten();
     if is_vec
-        && let Some(ts) = vector_scale_transform(node, w, h)
+        && (resize_ts.is_some() || !vec_stored_current)
         && has_visible_stroke(node, |s| s.weight > 0.0)
         && let Some(idx) = vd.network_blob_index
-        && let Some(stroke) = resized_vector_stroke(ctx, node, source_id, idx, (w, h), ts)?
+        && let Some(stroke) = resized_vector_stroke(
+            ctx,
+            node,
+            source_id,
+            idx,
+            (w, h),
+            resize_ts.unwrap_or_else(tiny_skia::Transform::identity),
+        )?
     {
         match stroke {
             ResizedStroke::Line(line) => return push_vector_stroke(ctx, &line),
@@ -221,7 +248,6 @@ fn prepare_stored_strokes(
         }
     }
 
-    let doc = ctx.doc;
     let stored_at_own_size =
         !is_vec && takes_stored_outline(node, w, h) && near(w, node.width) && near(h, node.height);
 
@@ -229,7 +255,7 @@ fn prepare_stored_strokes(
     let blobs_fit = if vd.stroke_geometry_blobs.is_empty() {
         false
     } else if is_vec {
-        vd.baked_stroke_paths.is_empty() && has_visible_stroke(node, |_| true)
+        vec_stored_current && vd.baked_stroke_paths.is_empty() && has_visible_stroke(node, |_| true)
     } else {
         let stored = doc.nodes.get(source_id);
         stored_at_own_size && stored.is_some_and(|s| stored_outline_is_current(node, s))
@@ -249,13 +275,13 @@ fn prepare_stored_strokes(
         && let (budget, limits) = (ctx.budget.clone(), ctx.limits)
         && let Some((r, s)) = ctx.ensure_wire_reader()?
     {
-        non_vector_baked_stroke_matches_wire_with_reader(r, s, p, g, node, w, h, &budget, &limits)?
+        stored_stroke_matches_wire_with_reader(r, s, p, g, node, w, h, &budget, &limits)?
     } else {
         false
     };
 
     // Tier 2: Pre-baked stroke outlines from vector or verified non-vector wire geometry.
-    if (is_vec || non_vec_baked_ok) && !vd.baked_stroke_paths.is_empty() {
+    if ((is_vec && vec_stored_current) || non_vec_baked_ok) && !vd.baked_stroke_paths.is_empty() {
         let items = vd.baked_stroke_paths.iter().enumerate().map(|(i, cmd)| {
             (
                 cmd,
@@ -271,6 +297,7 @@ fn prepare_stored_strokes(
 
     // Tier 3: Legacy Vector stroke_path_commands matching preserved wire strokeGeometry.
     if is_vec
+        && vec_stored_current
         && !vd.stroke_path_commands.is_empty()
         && let Some(p) = doc.preserved.as_deref()
         && let Some(g) = resolve_wire_guid(p, node, None)
@@ -299,8 +326,8 @@ fn prepare_stored_strokes(
     }
 
     if is_vec
-        && vd.baked_stroke_paths.is_empty()
-        && vd.stroke_geometry_blobs.is_empty()
+        && (!vec_stored_current
+            || (vd.baked_stroke_paths.is_empty() && vd.stroke_geometry_blobs.is_empty()))
         && let Some(stroke) = node.strokes.iter().find(|s| s.weight > 0.0)
         && mixes_caps_or_joins(vd, stroke)
     {
@@ -337,11 +364,18 @@ fn prepare_stored_strokes(
         }
     }
 
-    // Tier 4: Unbaked Vector stroke centerline fallback.
+    // Tier 4: Unbaked Vector stroke centerline fallback (or editable outline when stored stroke is stale).
+    let fallback_cmds = if !vd.stroke_path_commands.is_empty() {
+        Some(&vd.stroke_path_commands)
+    } else if !vec_stored_current && vd.path_commands.is_empty() && !vd.outline.is_empty() {
+        Some(&vd.outline)
+    } else {
+        None
+    };
     if is_vec
-        && !vd.stroke_path_commands.is_empty()
+        && let Some(cmds) = fallback_cmds
         && let Some(p) = ctx
-            .build_vector_path_for_node(&vd.stroke_path_commands, node.id.as_str())?
+            .build_vector_path_for_node(cmds, node.id.as_str())?
             .and_then(|p| scale_vector_path_for_node(node, p, w, h))
     {
         return push_vector_stroke(ctx, &p);
@@ -779,77 +813,6 @@ fn decode_outline_blob(
     Ok(decoded)
 }
 
-fn near(a: f32, b: f32) -> bool {
-    (a - b).abs() <= 1e-3
-}
-
-fn all_near(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| near(a, b))
-}
-
-/// What shapes a stroke outline, whatever paints it.
-type StrokeGeometry<'a> = ((StrokeAlign, StrokeCap, StrokeJoin), [f32; 2], &'a [f32]);
-
-fn stroke_geometry(s: &Stroke) -> StrokeGeometry<'_> {
-    let sizes = [s.weight, s.miter_limit];
-    ((s.align, s.cap, s.join), sizes, s.dash_pattern.as_slice())
-}
-
-fn unpainted_geometry(s: &UnpaintedStrokeStyle) -> StrokeGeometry<'_> {
-    let sizes = [s.weight, s.miter_limit];
-    ((s.align, s.cap, s.join), sizes, s.dash_pattern.as_slice())
-}
-
-/// Whether the outline in the file, made for `stored`, fits `node`; see `raw_nc_matches_non_vector_stroke_geometry`.
-fn stored_outline_is_current(node: &NodeRecord, stored: &NodeRecord) -> bool {
-    let sides = |n: &NodeRecord| n.stroke_weights.map(|s| [s.top, s.right, s.bottom, s.left]);
-    let sides_match = match (sides(node), sides(stored)) {
-        (Some(a), Some(b)) => all_near(&a, &b),
-        (a, b) => a.is_none() && b.is_none(),
-    };
-    let star_match = match (node.star_inner_radius, stored.star_inner_radius) {
-        (Some(a), Some(b)) => near(a, b),
-        (a, b) => a.is_none() && b.is_none(),
-    };
-    let arc = |n: &NodeRecord| {
-        n.ellipse_arc
-            .map_or([0.0, std::f32::consts::TAU, 0.0], |a| {
-                [a.start_angle, a.end_angle, a.inner_radius]
-            })
-    };
-    let scalars = |n: &NodeRecord| [n.width, n.height, n.corner_smoothing];
-    let blobs_match = match (&node.vector, &stored.vector) {
-        (Some(a), Some(b)) => a.stroke_geometry_blobs == b.stroke_geometry_blobs,
-        _ => false,
-    };
-    let unpainted = stored.unpainted_stroke_style.as_deref();
-    let stored_stroke = stored
-        .strokes
-        .first()
-        .map(stroke_geometry)
-        .or_else(|| unpainted.map(unpainted_geometry));
-    // The file has one stroke geometry per node, so an override may change the number of paints.
-    let strokes_match = stored_stroke.is_some_and(|(kinds, sizes, dashes)| {
-        node.strokes
-            .iter()
-            .map(stroke_geometry)
-            .all(|(k, s, d)| k == kinds && all_near(&s, &sizes) && all_near(d, dashes))
-    });
-    node.kind == stored.kind
-        && strokes_match
-        && sides_match
-        && star_match
-        && node.polygon_sides == stored.polygon_sides
-        && all_near(&scalars(node), &scalars(stored))
-        && all_near(
-            &radii_arr(node.corner_radii),
-            &radii_arr(stored.corner_radii),
-        )
-        && all_near(&arc(node), &arc(stored))
-        && node.stroke_look == stored.stroke_look
-        && blobs_match
-}
-
 // Only for the diagnostic of a stroke that has no fill geometry to be clipped to.
 fn aligned_vector_is_closed(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<bool> {
     let aligned = |s: &Stroke| s.paint.visible && s.weight > 0.0 && s.align != StrokeAlign::Center;
@@ -931,25 +894,6 @@ fn decode_preserved_network(
         return Ok(None);
     };
     decode_vector_network_blob_with_budget(raw.as_ref(), sx, sy, &ctx.budget)
-}
-
-/// The GUID of the record `node` was made from, which a render-only import may have dropped.
-fn wire_guid_of(
-    preserved: &PreservedFigData,
-    node: &NodeRecord,
-    source_id: Option<&NodeId>,
-) -> Option<WireGuid> {
-    node.wire_guid
-        .or_else(|| preserved.source_to_wire.get(&node.id).copied())
-        .or_else(|| source_id.and_then(|sid| preserved.source_to_wire.get(sid).copied()))
-}
-
-fn resolve_wire_guid(
-    preserved: &PreservedFigData,
-    node: &NodeRecord,
-    source_id: Option<&NodeId>,
-) -> Option<WireGuid> {
-    wire_guid_of(preserved, node, source_id).filter(|g| preserved.has_wire_node(*g))
 }
 
 pub(super) fn is_rect_like_kind(kind: NodeKind) -> bool {

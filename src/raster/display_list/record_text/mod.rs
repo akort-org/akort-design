@@ -30,7 +30,7 @@ use super::record_ctx::{RecordContext, ResolvedPaintCmd};
 use super::record_fills::{fill_layers, resolve_layers};
 use super::{PaintCmd, PathFillRule, PathId, ResolvedPaint};
 
-use decorations::{DecorationLines, decoration_rect, decoration_span, report_undrawn_line};
+use decorations::{DecorationLayers, decoration_rect, decoration_span, report_undrawn_line};
 use glyphs::{
     outline_run_glyphs, push_placed_glyph, record_prepared_glyphs, record_preserved_glyphs,
 };
@@ -293,8 +293,30 @@ fn record_shaped_text(
         }
     }
 
-    let mut lines = DecorationLines::default();
+    let mut layers = DecorationLayers::default();
     for (idx, &(glyph, font_size, path)) in glyphs.iter().enumerate() {
+        if path.is_none() || list_marks.contains(&idx) {
+            continue;
+        }
+        let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
+        let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
+        let baseline = snap_baseline(glyph.y);
+        let line_style = run_style.or_else(|| text.map(|t| &t.default_style));
+        // On a right-to-left line the glyph to the right is the previous one.
+        let neighbours = [Some(idx + 1), idx.checked_sub(1)]
+            .into_iter()
+            .filter_map(|i| glyphs.get(i?).map(|(g, ..)| [g.x, g.y]));
+        let span = decoration_span([glyph.x, glyph.y], neighbours, glyph.x_advance);
+        if let Some(style) = line_style
+            && let Some(rect) = decoration_rect(style, font_size, [glyph.x, baseline], span)
+        {
+            report_undrawn_line(ctx, node, style)?;
+            let look = style.decoration_look;
+            layers.push(style.decoration, (look.style, look.color.or(run_color)), rect);
+        }
+    }
+    layers.behind.record(ctx, draw, &paint)?;
+    for &(glyph, font_size, path) in &glyphs {
         let Some(path) = path else {
             continue;
         };
@@ -304,23 +326,8 @@ fn record_shaped_text(
         let glyph_ts =
             Transform::from_translate(glyph.x, baseline).pre_scale(font_size, -font_size);
         push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
-
-        let line_style = run_style.or_else(|| text.map(|t| &t.default_style));
-        // On a right-to-left line the glyph to the right is the previous one.
-        let neighbours = [Some(idx + 1), idx.checked_sub(1)]
-            .into_iter()
-            .filter_map(|i| glyphs.get(i?).map(|(g, ..)| [g.x, g.y]));
-        let span = decoration_span([glyph.x, glyph.y], neighbours, glyph.x_advance);
-        if let Some(style) = line_style
-            && !list_marks.contains(&idx)
-            && let Some(rect) = decoration_rect(style, font_size, [glyph.x, baseline], span)
-        {
-            report_undrawn_line(ctx, node, style)?;
-            let look = style.decoration_look;
-            lines.push((look.style, look.color.or(run_color)), rect);
-        }
     }
-    lines.record(ctx, draw, &paint)?;
+    layers.above.record(ctx, draw, &paint)?;
     Ok(glyphs.iter().any(|(_, _, path)| path.is_some()))
 }
 
@@ -578,8 +585,8 @@ mod tests {
         let doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &rects)]);
         let list = record_node(&doc, &stored_view("t1"), &text_node(&text), "t1");
         let fills = fills(&list);
-        assert_eq!(fills.len(), 3, "two glyphs and one line: {fills:?}");
-        let (path, transform) = fills[2];
+        assert_eq!(fills.len(), 3, "one underline and two glyphs: {fills:?}");
+        let (path, transform) = fills[0];
         assert_eq!((transform.m02, transform.m12), (10.0, 20.0));
         let path = list.path(path).unwrap();
         assert_eq!(path.points.len(), 4);
@@ -743,8 +750,8 @@ mod tests {
             &node,
             "t1",
         );
-        assert_eq!(fills(&list).len(), 4, "three letters and their line");
-        let line = list.path(fills(&list).last().unwrap().0).unwrap();
+        assert_eq!(fills(&list).len(), 4, "one underline and three letters");
+        let line = list.path(fills(&list)[0].0).unwrap();
         let [x0, y0, x1, y1] = line.bounds;
         assert!((y1 - y0 - 1.0).abs() < 1e-3, "{:?}", line.bounds);
         let dots = (x1 - x0 - 1.0) / 2.0;
@@ -762,9 +769,9 @@ mod tests {
             let found = list.diagnostics.iter().filter(|d| d.code == MISSING_GLYPH);
             found.map(|d| d.message.clone()).collect()
         };
-        // All letters come first, and the line of the text is the last fill.
+        // Underlines come first, before the letters.
         let line = |list: &DisplayList| {
-            let path = list.path(fills(list).last().unwrap().0).unwrap();
+            let path = list.path(fills(list)[0].0).unwrap();
             (path.bounds, path.points.len() / 4)
         };
 
@@ -843,14 +850,44 @@ mod tests {
         assert_eq!(fills(&direct).len(), 5, "four glyphs and their lines");
         let [direct, saved] =
             [direct, record(&text, saved.collect())].map(|list| glyph_boxes(&list));
-        // Below the letters come their lines, as one last shape. The saved triangles stand on the baselines of the letters.
+        // Underlines come first as one shape; the saved triangles stand on the baselines of the letters.
         assert_eq!((direct.len(), saved.len()), (5, 5));
-        for (letter, triangle) in direct.iter().zip(&saved).take(4) {
+        for (letter, triangle) in direct.iter().zip(&saved).skip(1) {
             assert!(triangle[3].fract() == 0.0, "{triangle:?}");
             assert!(
                 (letter[3] - triangle[3]).abs() < 0.5,
                 "{letter:?} {triangle:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_underline_is_drawn_behind_its_glyphs() {
+        let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+        let black = ColorRgba::new(0.0, 0.0, 0.0, 1.0);
+        let mut text = underlined("gy", 24.0);
+        text.default_style.color = Some(black);
+        text.default_style.decoration_look.color = Some(red);
+        let stored_rect = DecorationRect {
+            style_id: 0,
+            rect: [0.0, 27.77, 25.0, 1.64],
+        };
+        let doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[stored_rect])]);
+        let paint_of = |list: &DisplayList| -> Vec<ColorRgba> {
+            list.commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    PaintCmd::FillPath {
+                        paint: ResolvedPaint::Solid(c),
+                        ..
+                    } => Some(*c),
+                    _ => None,
+                })
+                .collect()
+        };
+        let stored = record_node(&doc, &stored_view("t1"), &text_node(&text), "t1");
+        assert_eq!(paint_of(&stored), [red, black, black], "stored underline first");
+        let shaped = record_node(&doc, &ResolvedView::default(), &text_node(&text), "t1");
+        assert_eq!(paint_of(&shaped), [red, black, black], "shaped underline first");
     }
 }

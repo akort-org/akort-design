@@ -23,7 +23,7 @@ use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
 use super::super::record_ctx::{CachedGlyphBlob, RecordContext};
 use super::super::{PaintCmd, PathData, PathId};
 use super::decorations::{
-    DecorationLines, StyledGlyph, decoration_rect, decoration_span, record_stored_decorations,
+    DecorationLayers, StyledGlyph, collect_stored_decorations, decoration_rect, decoration_span,
     report_undrawn_line, snap_baseline,
 };
 use super::{
@@ -521,11 +521,31 @@ pub(super) fn record_preserved_glyphs(
     let truncated =
         truncation_start_index.is_some() || text.is_some_and(|t| t.auto_resize.truncates());
     let glyphs = shown_glyphs(glyphs, truncated, truncation_start_index);
+    enum PreparedGlyph<'g> {
+        Emoji {
+            code_points: &'g [u32],
+            quad: [f32; 4],
+            placed: Transform,
+            opacity: f32,
+        },
+        Placed {
+            path: PathId,
+            glyph_ts: Transform,
+            run_color: Option<ColorRgba>,
+        },
+        NodePath(PathId),
+    }
+
+    let draw_cap = glyphs.len().max(glyph_blobs.len());
+    let _draws_res = ctx
+        .budget
+        .try_reserve(draw_cap.saturating_mul(size_of::<PreparedGlyph<'_>>()))?;
+    let mut draws = Vec::with_capacity(draw_cap);
     let mut drawn = 0_usize;
     let mut unreadable = false;
     let mut emoji_cache = EmojiCache::new();
     let mut styled_glyphs = Vec::new();
-    let mut lines = DecorationLines::default();
+    let mut layers = DecorationLayers::default();
 
     for (idx, glyph) in glyphs.iter().enumerate() {
         let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
@@ -541,6 +561,7 @@ pub(super) fn record_preserved_glyphs(
             let look = style.decoration_look;
             styled_glyphs.push(StyledGlyph {
                 position: [px, py],
+                decoration: style.decoration,
                 line: (look.style, look.color.or(run_color)),
             });
         }
@@ -585,23 +606,23 @@ pub(super) fn record_preserved_glyphs(
                 [x0, y0, x1 - x0, y1 - y0]
             };
             let opacity = emoji_opacity(run_color, &paint);
-            let code_points = glyph.emoji_code_points.as_slice();
-            push_emoji(
-                ctx,
-                draw,
-                &mut emoji_cache,
-                code_points,
+            draws.push(PreparedGlyph::Emoji {
+                code_points: glyph.emoji_code_points.as_slice(),
                 quad,
                 placed,
                 opacity,
-            )?;
+            });
         } else if let Some(path) = path {
             let glyph_ts = if is_em_normalized {
                 placed.pre_scale(font_size, -font_size)
             } else {
                 placed
             };
-            push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
+            draws.push(PreparedGlyph::Placed {
+                path,
+                glyph_ts,
+                run_color,
+            });
         }
 
         if stored_decorations.is_none()
@@ -621,7 +642,7 @@ pub(super) fn record_preserved_glyphs(
             {
                 report_undrawn_line(ctx, node, style)?;
                 let look = style.decoration_look;
-                lines.push((look.style, look.color.or(run_color)), rect);
+                layers.push(style.decoration, (look.style, look.color.or(run_color)), rect);
             }
         }
         drawn += 1;
@@ -632,7 +653,7 @@ pub(super) fn record_preserved_glyphs(
         for &blob_idx in glyph_blobs {
             match decode_glyph_blob(ctx, preserved, node, blob_idx)? {
                 Some(StoredOutline::Ink(path)) => {
-                    push_node_space_path(ctx, draw, path, None, &paint)?;
+                    draws.push(PreparedGlyph::NodePath(path));
                     drawn += 1;
                 }
                 Some(StoredOutline::Blank) => {}
@@ -644,18 +665,44 @@ pub(super) fn record_preserved_glyphs(
     if drawn == 0 && unreadable {
         return Ok(false);
     }
-    if let Some(rects) = stored_decorations {
-        record_stored_decorations(ctx, draw, rects, &styled_glyphs, &paint)?;
-    } else if !lines.is_empty() {
-        lines.record(ctx, draw, &paint)?;
-        if draw.uses_stored {
+    let layers = if let Some(rects) = stored_decorations {
+        collect_stored_decorations(ctx, draw, rects, &styled_glyphs)?
+    } else {
+        if !layers.is_empty() && draw.uses_stored {
             ctx.emit_diag(
                 "StoredDecorationsMissing",
                 node.id.as_str(),
                 "the file stores no decoration boxes for this text; they were computed".to_owned(),
             )?;
         }
+        layers
+    };
+    layers.behind.record(ctx, draw, &paint)?;
+    for item in draws {
+        match item {
+            PreparedGlyph::Emoji {
+                code_points,
+                quad,
+                placed,
+                opacity,
+            } => push_emoji(
+                ctx,
+                draw,
+                &mut emoji_cache,
+                code_points,
+                quad,
+                placed,
+                opacity,
+            )?,
+            PreparedGlyph::Placed {
+                path,
+                glyph_ts,
+                run_color,
+            } => push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?,
+            PreparedGlyph::NodePath(path) => push_node_space_path(ctx, draw, path, None, &paint)?,
+        }
     }
+    layers.above.record(ctx, draw, &paint)?;
     Ok(true)
 }
 

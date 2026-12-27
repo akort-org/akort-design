@@ -21,6 +21,7 @@ pub(super) type LineLook = (DecorationStyle, Option<ColorRgba>);
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StyledGlyph {
     pub(super) position: [f32; 2],
+    pub(super) decoration: TextDecoration,
     pub(super) line: LineLook,
 }
 
@@ -88,19 +89,19 @@ pub(super) fn report_undrawn_line(
     )
 }
 
-/// Fills the rectangles a file stores, neither snapped nor clamped; overlaps of one color are painted once.
-pub(super) fn record_stored_decorations(
+/// Collects the rectangles a file stores into behind-glyph (underline) and above-glyph (strikethrough) layers.
+pub(super) fn collect_stored_decorations(
     ctx: &mut RecordContext<'_>,
     draw: &TextDraw<'_>,
     stored: &[DecorationRect],
     styled: &[StyledGlyph],
-    paint: &NodeTextPaint,
-) -> DesignResult<()> {
+) -> DesignResult<DecorationLayers> {
     let node_id = draw.node.id.as_str();
     let text = draw.node.text.as_ref();
+    let own_dec = text.map_or(TextDecoration::Underline, |t| t.default_style.decoration);
     let own = text.map(|text| text.default_style.decoration_look);
     let own = own.map_or_else(Default::default, |look| (look.style, look.color));
-    let mut lines = DecorationLines::default();
+    let mut layers = DecorationLayers::default();
     for item in stored {
         let [x, y, w, h] = item.rect;
         if Rect::from_xywh(x, y, w, h).is_none() {
@@ -111,20 +112,41 @@ pub(super) fn record_stored_decorations(
             ctx.emit_diag("InvalidStoredDecoration", node_id, message)?;
             continue;
         }
-        let line = match (item.style_id, line_at(styled, item.rect)) {
-            (0, _) => own,
-            (_, Some(line)) => line,
+        let (decoration, line) = match (item.style_id, line_at(styled, item.rect)) {
+            (0, _) => (own_dec, own),
+            (_, Some((decoration, line))) => (decoration, line),
             (style_id, None) => {
                 let message = format!(
                     "no glyph has text style {style_id} of a stored decoration; painted like the node"
                 );
                 ctx.emit_diag("StoredDecorationColorFallback", node_id, message)?;
-                (own.0, None)
+                (own_dec, (own.0, None))
             }
         };
-        lines.push(line, item.rect);
+        layers.push(decoration, line, item.rect);
     }
-    lines.record(ctx, draw, paint)
+    Ok(layers)
+}
+
+/// Underlines draw behind glyphs; strikethroughs draw on top of them.
+#[derive(Debug, Default)]
+pub(super) struct DecorationLayers {
+    pub(super) behind: DecorationLines,
+    pub(super) above: DecorationLines,
+}
+
+impl DecorationLayers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.behind.is_empty() && self.above.is_empty()
+    }
+
+    pub(super) fn push(&mut self, decoration: TextDecoration, look: LineLook, rect: [f32; 4]) {
+        if decoration == TextDecoration::Strikethrough {
+            self.above.push(look, rect);
+        } else {
+            self.behind.push(look, rect);
+        }
+    }
 }
 
 /// The pieces of the lines of a text by look. Drawn one by one, they would show a seam between any two letters.
@@ -171,7 +193,7 @@ impl DecorationLines {
 }
 
 /// The look of the styled glyph on the line of a rectangle that is nearest to it.
-fn line_at(styled: &[StyledGlyph], [x, y, w, _]: [f32; 4]) -> Option<LineLook> {
+fn line_at(styled: &[StyledGlyph], [x, y, w, _]: [f32; 4]) -> Option<(TextDecoration, LineLook)> {
     let distance = |glyph: &StyledGlyph| {
         let [glyph_x, glyph_y] = glyph.position;
         let beside = (x - glyph_x).max(glyph_x - (x + w)).max(0.0);
@@ -184,7 +206,7 @@ fn line_at(styled: &[StyledGlyph], [x, y, w, _]: [f32; 4]) -> Option<LineLook> {
             .then(beside_a.total_cmp(&beside_b))
             .then(x_a.total_cmp(&x_b))
     });
-    nearest.map(|glyph| glyph.line)
+    nearest.map(|glyph| (glyph.decoration, glyph.line))
 }
 
 /// Joins rectangles of equal top and height that overlap or touch.
@@ -254,6 +276,7 @@ mod tests {
     fn a_rect_takes_the_color_of_the_nearest_glyph_on_its_own_line() {
         let glyph = |x, y, r| StyledGlyph {
             position: [x, y],
+            decoration: TextDecoration::Underline,
             line: (
                 DecorationStyle::Solid,
                 Some(ColorRgba::new(r, 0.0, 0.0, 1.0)),
@@ -265,7 +288,7 @@ mod tests {
             glyph(12.0, 40.0, 0.3),
             glyph(20.0, 40.0, 0.4),
         ];
-        let red = |rect| line_at(&styled, rect).and_then(|(_, color)| Some(color?.r));
+        let red = |rect| line_at(&styled, rect).and_then(|(_, (_, color))| Some(color?.r));
         assert_eq!(red([0.0, 22.0, 12.0, 1.0]), Some(0.1));
         assert_eq!(red([12.0, 22.0, 30.0, 1.0]), Some(0.2));
         assert_eq!(red([22.0, 42.0, 3.0, 1.0]), Some(0.4));

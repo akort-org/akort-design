@@ -23,8 +23,10 @@ pub struct GlassTentTap {
 /// Per-tile lattice for a `GLASS` effect at a given canvas scale (`eff_scale = 2 * s` when 2x SS).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassLattice {
-    /// Blurred cells per tile (`256` or `512`); the backdrop render picture is `2 * n_cap` wide.
+    /// Nominal lattice cap (`256` or `512`) selected by `params.lattice_cells()`.
     pub n_cap: i64,
+    /// Actual even blurred cell count per tile (`n_cap` or `n_cap + 2` when rounded `m_2n` exceeds `n_cap` over `512 + 2*P_c`).
+    pub n_cells: i64,
     /// Backdrop `2n` texels spanning one 512-canvas-texel tile.
     pub m_2n: i64,
     /// Tent radius in blurred `h`-cells (`Rc / h_cell`).
@@ -43,10 +45,13 @@ impl GlassLattice {
         let r_c = scale * f64::from(params.effective_frost());
         let raw_m = (512.0 * (2 * n_cap) as f64) / (512.0 + 2.0 * p_c);
         let m_2n = (raw_m + 0.5).floor().clamp(1.0, (2 * n_cap) as f64) as i64;
+        let half_cells = (((512.0 + 2.0 * p_c) * m_2n as f64) / 2048.0).ceil() as i64;
+        let n_cells = (2 * half_cells).clamp(n_cap, n_cap + 2);
         let h_cell = 1024.0 / m_2n as f64;
-        let r_tent = (r_c / h_cell).clamp(0.0, n_cap as f64);
+        let r_tent = (r_c / h_cell).clamp(0.0, n_cells as f64);
         Self {
             n_cap,
+            n_cells,
             m_2n,
             r_tent,
         }
@@ -64,10 +69,10 @@ impl GlassLattice {
         (2 * TILE_TEXELS) as f64 / self.m_2n as f64
     }
 
-    /// Largest canvas displacement from any root texel in a tile that can still hit `u in [-1, n_cap)`.
+    /// Largest canvas displacement from any root texel in a tile that can still hit `u in [-1, n_cells)`.
     #[inline]
     pub fn max_tile_displacement(self) -> f64 {
-        TILE_TEXELS as f64 * 0.5 + (self.n_cap as f64 * 0.5 + 0.5) * self.cell_size()
+        TILE_TEXELS as f64 * 0.5 + (self.n_cells as f64 * 0.5 + 0.5) * self.cell_size()
     }
 
     /// Exact `1 / h_cell = m_2n / 1024` in `f32` (zero rounding error since `1024 = 2^10`).
@@ -76,16 +81,16 @@ impl GlassLattice {
         (self.m_2n as f32) * (1.0 / 1024.0)
     }
 
-    /// Exact `n_cap * 0.5 - 0.5` in `f32`.
+    /// Exact `n_cells * 0.5 - 0.5` in `f32`.
     #[inline]
     pub fn half_n_minus_half(self) -> f32 {
-        (self.n_cap as f32) * 0.5 - 0.5
+        (self.n_cells as f32) * 0.5 - 0.5
     }
 
     /// Full `2n` picture side length in texels.
     #[inline]
     pub fn picture_side(self) -> u32 {
-        (2 * self.n_cap) as u32
+        (2 * self.n_cells) as u32
     }
 
     /// Scale and shift mapping canvas texels to the `2n` picture of `tile` in `pass` (`0..4`, axis `0` or `1`).
@@ -94,7 +99,7 @@ impl GlassLattice {
         let scale = self.m_2n as f64 / TILE_TEXELS as f64;
         let middle = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
         let jitter = (f64::from(sixteenths) - 8.0) / 16.0;
-        let shift = self.n_cap as f64 - (middle + jitter) * scale;
+        let shift = self.n_cells as f64 - (middle + jitter) * scale;
         // +0.5/256 aligns round-ties-even 1/256 vertex snapping with exact `sample >= edge` on even k/16 samples.
         [
             scale,
@@ -168,26 +173,26 @@ impl GlassLattice {
             .collect()
     }
 
-    /// Range of blurred cells in `0..n_cap` reachable from `tile_seen` canvas texels with displacement up to `max_disp_canvas`.
+    /// Range of blurred cells in `0..n_cells` reachable from `tile_seen` canvas texels with displacement up to `max_disp_canvas`.
     pub fn cell_range(self, tile: i64, tile_seen: Range<i32>, max_disp_canvas: f64) -> Range<i32> {
         if tile_seen.is_empty() {
             return 0..0;
         }
         let mid = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
         let inv_h = self.m_2n as f64 / (2 * TILE_TEXELS) as f64;
-        let half = self.n_cap as f64 * 0.5 - 0.5;
+        let half = self.n_cells as f64 * 0.5 - 0.5;
         let lo_src = f64::from(tile_seen.start) + 0.5 - max_disp_canvas;
         let hi_src = f64::from(tile_seen.end - 1) + 0.5 + max_disp_canvas;
         let u_lo = (lo_src - mid) * inv_h + half;
         let u_hi = (hi_src - mid) * inv_h + half;
-        let lo_cell = u_lo.floor().clamp(-1.0, self.n_cap as f64) as i64;
-        let hi_cell = u_hi.floor().clamp(-2.0, self.n_cap as f64) as i64;
-        let start = (lo_cell - 1).clamp(0, self.n_cap) as i32;
-        let end = (hi_cell + 3).clamp(start as i64, self.n_cap) as i32;
+        let lo_cell = u_lo.floor().clamp(-1.0, self.n_cells as f64) as i64;
+        let hi_cell = u_hi.floor().clamp(-2.0, self.n_cells as f64) as i64;
+        let start = (lo_cell - 1).clamp(0, self.n_cells) as i32;
+        let end = (hi_cell + 3).clamp(start as i64, self.n_cells) as i32;
         start..end
     }
 
-    /// Range of `2n` picture X-texels in `0..2*n_cap` read when horizontally blurring `cells`.
+    /// Range of `2n` picture X-texels in `0..2*n_cells` read when horizontally blurring `cells`.
     pub fn picture_range(self, cells: Range<i32>, taps: &[GlassTentTap]) -> Range<i32> {
         if cells.is_empty() {
             return 0..0;
@@ -198,13 +203,13 @@ impl GlassLattice {
             .map(|t| t.offset + i32::from(t.share > 0))
             .max()
             .unwrap_or(1);
-        let limit = (2 * self.n_cap) as i32;
+        let limit = (2 * self.n_cells) as i32;
         let start = (2 * cells.start + min_off).clamp(0, limit);
         let end = (2 * (cells.end - 1) + max_off + 1).clamp(start, limit);
         start..end
     }
 
-    /// Range of intermediate `n`-cell rows in `0..n_cap` read by the vertical `n -> n` pass for `cells_y`.
+    /// Range of intermediate `n`-cell rows in `0..n_cells` read by the vertical `n -> n` pass for `cells_y`.
     pub fn half_y_range(self, cells_y: Range<i32>, taps_v: &[GlassTentTap]) -> Range<i32> {
         if cells_y.is_empty() {
             return 0..0;
@@ -215,18 +220,18 @@ impl GlassLattice {
             .map(|t| t.offset + i32::from(t.share > 0))
             .max()
             .unwrap_or(0);
-        let limit = self.n_cap as i32;
+        let limit = self.n_cells as i32;
         let start = (cells_y.start + min_off).clamp(0, limit);
         let end = (cells_y.end - 1 + max_off + 1).clamp(start, limit);
         start..end
     }
 
-    /// Range of `2n` picture Y-texels in `0..2*n_cap` reduced by the horizontal `2n × 2n -> n × n` pass.
+    /// Range of `2n` picture Y-texels in `0..2*n_cells` reduced by the horizontal `2n × 2n -> n × n` pass.
     pub fn picture_y_range(self, half_y: Range<i32>) -> Range<i32> {
         if half_y.is_empty() {
             return 0..0;
         }
-        let limit = (2 * self.n_cap) as i32;
+        let limit = (2 * self.n_cells) as i32;
         let start = (2 * half_y.start).clamp(0, limit);
         let end = (2 * half_y.end).clamp(start, limit);
         start..end
@@ -269,10 +274,12 @@ pub fn tile_sample_coord(
 }
 
 /// Direct `2n × 2n -> n × n` horizontal blur + 2-row vertical reduction pass matching `refract.wgsl::blur_direct_h_sample` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
 pub fn blur_direct_h(
     src: &[[u8; 4]],
     src_size: [usize; 2],
     src_origin: [i32; 2],
+    full_limit: [i32; 2],
     dst_origin: [i32; 2],
     dst_size: [usize; 2],
     taps: &[GlassTentTap],
@@ -281,7 +288,11 @@ pub fn blur_direct_h(
     let [sw, sh] = src_size;
     let [dw, dh] = dst_size;
     let mut dst = vec![[0; 4]; dw * dh];
-    let read = |qx: i32, qy: i32| -> [u8; 4] {
+    let max_x = full_limit[0] - 1;
+    let max_y = full_limit[1] - 1;
+    let read = |fx: i32, fy: i32| -> [u8; 4] {
+        let qx = fx.clamp(0, max_x) - src_origin[0];
+        let qy = fy.clamp(0, max_y) - src_origin[1];
         if qx >= 0 && qy >= 0 && (qx as usize) < sw && (qy as usize) < sh {
             src[qy as usize * sw + qx as usize]
         } else {
@@ -290,19 +301,19 @@ pub fn blur_direct_h(
     };
     for dy in 0..dh {
         let ky = dst_origin[1] + dy as i32;
-        let qy0 = 2 * ky - src_origin[1];
-        let qy1 = qy0 + 1;
+        let fy0 = 2 * ky;
+        let fy1 = fy0 + 1;
         let out_row = &mut dst[dy * dw..(dy + 1) * dw];
         for (dx, out) in out_row.iter_mut().enumerate() {
             let kx = dst_origin[0] + dx as i32;
             let mut sum = [0.0_f32; 4];
             for tap in taps {
-                let qx0 = 2 * kx + tap.offset - src_origin[0];
+                let fx0 = 2 * kx + tap.offset;
                 let inv_x = SHARE_ONE - tap.share;
-                let t00 = read(qx0, qy0);
-                let t01 = read(qx0, qy1);
+                let t00 = read(fx0, fy0);
+                let t01 = read(fx0, fy1);
                 let (t10, t11) = if tap.share > 0 {
-                    (read(qx0 + 1, qy0), read(qx0 + 1, qy1))
+                    (read(fx0 + 1, fy0), read(fx0 + 1, fy1))
                 } else {
                     ([0; 4], [0; 4])
                 };
@@ -321,10 +332,12 @@ pub fn blur_direct_h(
 }
 
 /// Direct `n × n -> n × n` vertical blur pass matching `refract.wgsl::fs_glass_blur_v` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
 pub fn blur_direct_v(
     src: &[[u8; 4]],
     src_size: [usize; 2],
     src_origin_y: i32,
+    full_limit_y: i32,
     dst_origin_y: i32,
     dst_height: usize,
     taps: &[GlassTentTap],
@@ -332,20 +345,25 @@ pub fn blur_direct_v(
 ) -> Vec<[u8; 4]> {
     let [sw, sh] = src_size;
     let mut dst = vec![[0; 4]; sw * dst_height];
+    let max_y = full_limit_y - 1;
+    let read = |x: usize, fy: i32| -> [u8; 4] {
+        let qy = fy.clamp(0, max_y) - src_origin_y;
+        if qy >= 0 && (qy as usize) < sh {
+            src[qy as usize * sw + x]
+        } else {
+            [0; 4]
+        }
+    };
     for dy in 0..dst_height {
         let k = dst_origin_y + dy as i32;
         let out_row = &mut dst[dy * sw..(dy + 1) * sw];
         for (x, out) in out_row.iter_mut().enumerate() {
             let mut sum = [0.0_f32; 4];
             for tap in taps {
-                let q0 = k + tap.offset - src_origin_y;
-                let near = if q0 >= 0 && (q0 as usize) < sh {
-                    src[q0 as usize * sw + x]
-                } else {
-                    [0; 4]
-                };
-                let far = if tap.share > 0 && q0 + 1 >= 0 && ((q0 + 1) as usize) < sh {
-                    src[(q0 + 1) as usize * sw + x]
+                let fy0 = k + tap.offset;
+                let near = read(x, fy0);
+                let far = if tap.share > 0 {
+                    read(x, fy0 + 1)
                 } else {
                     [0; 4]
                 };

@@ -204,12 +204,22 @@ fn direct_blur_keeps_flat_colour_and_reproduces_step_edge() {
         &src,
         [128, 128],
         [0, 0],
+        [128, 128],
         [24, 0],
         [12, 64],
         &taps_h,
         FigmaRounding::Export,
     );
-    let out = blur_direct_v(&half, [12, 64], 0, 24, 12, &taps_v, FigmaRounding::Export);
+    let out = blur_direct_v(
+        &half,
+        [12, 64],
+        0,
+        64,
+        24,
+        12,
+        &taps_v,
+        FigmaRounding::Export,
+    );
     assert!(out.iter().all(|&px| px == color));
 
     // Step edge from black to white at x = 64 produces a smooth monotone ramp.
@@ -223,6 +233,7 @@ fn direct_blur_keeps_flat_colour_and_reproduces_step_edge() {
         &step,
         [128, 4],
         [0, 0],
+        [128, 4],
         [16, 0],
         [32, 2],
         &taps_h,
@@ -283,8 +294,9 @@ fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
                 &row_src,
                 [side, 2],
                 [0, 0],
+                [side as i32, 2],
                 [0, 0],
-                [lattice.n_cap as usize, 1],
+                [lattice.n_cells as usize, 1],
                 &taps,
                 FigmaRounding::Export,
             );
@@ -296,7 +308,7 @@ fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
                 lattice,
                 xform,
                 &h_out,
-                [lattice.n_cap as usize, 1],
+                [lattice.n_cells as usize, 1],
                 [0, 0],
                 FigmaRounding::Export,
             );
@@ -320,7 +332,7 @@ fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
                 lattice,
                 xform,
                 &h_out,
-                [lattice.n_cap as usize, 1],
+                [lattice.n_cells as usize, 1],
                 [0, cy],
                 FigmaRounding::Export,
             );
@@ -650,12 +662,22 @@ fn vertical_frost_blur_of_thin_horizontal_line_is_unimodal_without_comb() {
         &src,
         [128, 128],
         [0, 0],
+        [128, 128],
         [24, 0],
         [16, 64],
         &taps_h,
         FigmaRounding::Export,
     );
-    let out = blur_direct_v(&half, [16, 64], 0, 16, 32, &taps_v, FigmaRounding::Export);
+    let out = blur_direct_v(
+        &half,
+        [16, 64],
+        0,
+        64,
+        16,
+        32,
+        &taps_v,
+        FigmaRounding::Export,
+    );
     let col: Vec<u8> = (0..32).map(|y| out[y * 16 + 8][0]).collect();
     let peak_idx = col
         .iter()
@@ -813,5 +835,36 @@ fn specular_light_clamps_negative_rotates_in_canvas_space_and_highlights_bevel()
     assert!(
         (i32::from(left_rim) - 206).abs() <= 2 && (i32::from(right_rim) - 238).abs() <= 2,
         "bevel rim highlight expected left~206 right~238, got left={left_rim} right={right_rim}"
+    );
+}
+
+#[test]
+fn tile_edge_blur_clamps_2n_and_covers_rounded_padding() {
+    let p = base_params(); // D=20, refr=0.8, frost=0 -> P_des=17, P_c=34, m_2n=904
+    let lattice = GlassLattice::new(p, 2.0);
+    assert_eq!(lattice.m_2n, 904);
+    // 580 * 904 / 2048 = 256.0156 -> requires 514 cells (picture_side = 1028), not 512 (1024).
+    assert_eq!(
+        lattice.picture_side(),
+        1028,
+        "rounded-up m_2n=904 must expand tile cells to 514 (picture_side 1028)"
+    );
+    // Blurring an all-opaque 2n tile at k=0 must clamp to edge (alpha=255), not fade to ~195.
+    let taps_h = lattice.tent_taps();
+    let opaque = vec![[128_u8, 64, 32, 255]; 32 * 4];
+    let half = blur_direct_h(
+        &opaque,
+        [32, 4],
+        [0, 0],
+        [32, 4],
+        [0, 0],
+        [16, 2],
+        &taps_h,
+        FigmaRounding::Export,
+    );
+    assert_eq!(
+        half[0][3], 255,
+        "blur_direct_h at tile edge k=0 must clamp to edge instead of zero-padding, got {:?}",
+        half[0]
     );
 }

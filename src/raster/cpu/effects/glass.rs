@@ -327,10 +327,12 @@ impl CpuTinySkiaBackend<'_> {
                     }
                 }
                 let src = picture.data().as_chunks::<4>().0;
+                let pic_limit = lattice.picture_side() as i32;
                 let half = blur_direct_h(
                     src,
                     [pic_w as usize, pic_h as usize],
                     [pic[0].start, pic[1].start],
+                    [pic_limit, pic_limit],
                     [cells[0].start, half_y.start],
                     [cell_w, half_h],
                     taps_h,
@@ -340,6 +342,7 @@ impl CpuTinySkiaBackend<'_> {
                     &half,
                     [cell_w, half_h],
                     half_y.start,
+                    lattice.n_cells as i32,
                     cells[1].start,
                     cell_h,
                     taps_v,

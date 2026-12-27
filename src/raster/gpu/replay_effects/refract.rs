@@ -31,7 +31,7 @@ use crate::raster::exact::{FigmaRounding, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS}
 use crate::raster::layer_bounds::Toucher;
 
 const SAMPLE_CANVAS_UNIFORM_BYTES: usize = 16;
-const BLUR_UNIFORM_BYTES: usize = 40;
+const BLUR_UNIFORM_BYTES: usize = 48;
 const TAP_BYTES: usize = 16;
 const REFRACT_UNIFORM_BYTES: usize = 160;
 const COORD_RECORD_BYTES: usize = 4 * PASS_COUNT;
@@ -391,7 +391,8 @@ fn blur_tile(
     let [cell_w, cell_h] = cells.each_ref().map(|r| r.len() as u32);
     let half_h = half_y.len() as u32;
     let [pic_w, pic_h] = pic.each_ref().map(|r| r.len() as u32);
-    let cell_cap = lattice.n_cap as u32;
+    let cell_cap = lattice.n_cells as u32;
+    let pic_limit = lattice.picture_side() as i32;
     let half_tex_size = [tile_bucket(cell_w, cell_cap), tile_bucket(half_h, cell_cap)];
     let half = session.acquire_frame_color(half_tex_size)?;
     let clear = wgpu::Color::TRANSPARENT;
@@ -431,6 +432,7 @@ fn blur_tile(
                     picture.samples(),
                     size.map(|s| s as i32),
                     corner,
+                    [pic_limit, pic_limit],
                     [cells[0].start, half_y.start],
                     [cell_w, half_h],
                     taps_h,
@@ -465,6 +467,7 @@ fn blur_tile(
             &picture,
             [pic_w as i32, pic_h as i32],
             [pic[0].start, pic[1].start],
+            [pic_limit, pic_limit],
             [cells[0].start, half_y.start],
             [cell_w, half_h],
             taps_h,
@@ -485,6 +488,8 @@ fn blur_tile(
         out.write_i32(half_y.start)?;
         out.write_i32(cells[0].start)?;
         out.write_i32(cells[1].start)?;
+        out.write_i32(cell_cap as i32)?;
+        out.write_i32(cell_cap as i32)?;
         out.write_u32(tap_v_count)?;
         out.write_u32(0)?;
         out.write_u32(is_export)?;
@@ -510,6 +515,7 @@ fn run_blur_h_pass(
     src_view: &wgpu::TextureView,
     src_size: [i32; 2],
     src_offset: [i32; 2],
+    full_limit: [i32; 2],
     dst_origin: [i32; 2],
     dst_size: [u32; 2],
     taps: &UploadSlice,
@@ -530,6 +536,8 @@ fn run_blur_h_pass(
         out.write_i32(src_offset[1])?;
         out.write_i32(dst_origin[0])?;
         out.write_i32(dst_origin[1])?;
+        out.write_i32(full_limit[0])?;
+        out.write_i32(full_limit[1])?;
         out.write_u32(tap_count)?;
         out.write_u32(pass_index)?;
         out.write_u32(is_export)?;
@@ -566,6 +574,7 @@ fn run_blur_h_all(
     src: &PooledTexture,
     src_size: [i32; 2],
     src_offset: [i32; 2],
+    full_limit: [i32; 2],
     dst_origin: [i32; 2],
     dst_size: [u32; 2],
     taps: &UploadSlice,
@@ -581,6 +590,8 @@ fn run_blur_h_all(
         out.write_i32(src_offset[1])?;
         out.write_i32(dst_origin[0])?;
         out.write_i32(dst_origin[1])?;
+        out.write_i32(full_limit[0])?;
+        out.write_i32(full_limit[1])?;
         out.write_u32(tap_count)?;
         out.write_u32(0)?;
         out.write_u32(is_export)?;

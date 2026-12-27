@@ -163,7 +163,8 @@ fn frame_strokes_and_spread_depend_on_clipping() {
         assert_eq!(
             command_tags(&open),
             [
-                "begin", "drop", "fill", "stroke", "begin", "fill", "end", "inner", "end"
+                "begin", "iso", "drop", "uniso", "fill", "stroke", "begin", "fill", "end",
+                "inner", "end"
             ],
             "{kind:?}"
         );
@@ -534,10 +535,21 @@ fn several_shadows_of_an_unclipped_frame_with_children_are_blended_first() {
         (inside, outside)
     };
     assert_eq!(blends(&|_| {}), (2, 0));
-    assert_eq!(blends(&|card| card.effects.truncate(1)), (0, 1));
-    assert_eq!(blends(&|card| card.effects[1].visible = false), (0, 1));
+    assert_eq!(blends(&|card| card.effects.truncate(1)), (1, 0));
+    assert_eq!(blends(&|card| card.effects[1].visible = false), (1, 0));
+    assert_eq!(blends(&|card| card.fills.clear()), (2, 0));
+    assert_eq!(blends(&|card| card.kind = NodeKind::Group), (2, 0));
     assert_eq!(blends(&|card| card.children.clear()), (0, 2));
     assert_eq!(blends(&|card| card.clips_content = true), (0, 2));
     let multiplied = |card: &mut NodeRecord| card.effects[0].blend_mode = BlendMode::Multiply;
     assert_eq!(blends(&multiplied), (0, 2));
+
+    // Even a hidden child still triggers drop shadow isolation on an unclipped container.
+    let mut card = node("card", NodeKind::Frame, BOX, &["a"]);
+    card.fills = vec![solid(0.25)];
+    card.effects = vec![drop_shadow()];
+    let mut hidden_child = filled("a", 0.5);
+    hidden_child.visible = false;
+    let list = record_root(vec![card, hidden_child], &ResolvedView::default(), "card");
+    assert_eq!(command_tags(&list), ["begin", "iso", "drop", "uniso", "fill", "end"]);
 }

@@ -673,7 +673,6 @@ fn record_node_content(
     let caster = painted_caster(node, &shape);
     // Shadows are recorded before what may cast them, so they name their source only at the end.
     let mut shadows = Vec::new();
-    let mut content_start = ctx.builder.commands.len();
     if has_visible_effect(node, |k| matches!(k, EffectKind::DropShadow { .. }))
         && let Some(source) = shadow_source(ctx, body, &mut shape, world_ts)?
     {
@@ -689,8 +688,7 @@ fn record_node_content(
         });
         let mut cutouts = child_cutouts(ctx, occ, frame, body, &mut shape)?;
         cutouts.extend(own);
-        let blends =
-            body == ShadowBody::ShapeAndContent && blends_shadows(node) && shows_children(ctx, occ);
+        let blends = !node.clips_content && !occ.children.is_empty() && blends_shadows(node);
         if blends {
             ctx.builder.push_cmd(plain_layer())?;
         }
@@ -702,6 +700,7 @@ fn record_node_content(
     let drop_shadows = shadows.len();
 
     let layer_start = ctx.builder.commands.len();
+    let mut content_start = layer_start;
     let mut pending_strokes = None;
     let mut has_shape_body = false;
     match node.kind {

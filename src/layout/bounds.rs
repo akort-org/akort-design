@@ -40,6 +40,9 @@ pub fn transform_point_2d(t: Transform2D, x: f32, y: f32) -> (f32, f32) {
     )
 }
 
+/// Matches `tiny_skia::Transform::invert` (`SCALAR_NEARLY_ZERO^3`) so small-scale parent transforms still invert.
+const INVERT_DET_LIMIT: f64 = (1.0 / 4096.0) * (1.0 / 4096.0) * (1.0 / 4096.0);
+
 pub fn invert_transform2d(t: Transform2D) -> Option<Transform2D> {
     let m00 = f64::from(t.m00);
     let m01 = f64::from(t.m01);
@@ -48,7 +51,7 @@ pub fn invert_transform2d(t: Transform2D) -> Option<Transform2D> {
     let m11 = f64::from(t.m11);
     let m12 = f64::from(t.m12);
     let det = m00 * m11 - m01 * m10;
-    if !det.is_finite() || det.abs() <= 1e-6 {
+    if !det.is_finite() || det.abs() <= INVERT_DET_LIMIT {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -913,6 +916,45 @@ mod tests {
         assert!(
             (x - 10.0).abs() < 0.01 && (y - 30.0).abs() < 0.01,
             "{x} {y}"
+        );
+    }
+
+    #[test]
+    fn invert_and_resolve_small_scale_parent_without_cached_world_transform() {
+        let parent_world = matrix([0.0005, 0.0, 0.0, 0.0, 0.0005, 0.0]);
+        let inv = invert_transform2d(parent_world)
+            .expect("det 2.5e-7 exceeds tiny_skia (1/4096)^3 limit");
+        assert!((inv.m00 - 2000.0).abs() < 1e-2, "{inv:?}");
+        assert!((inv.m11 - 2000.0).abs() < 1e-2, "{inv:?}");
+
+        let child = node(NodeKind::Rectangle);
+        let bx = LayoutBox {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+            ..LayoutBox::default()
+        };
+        let (world, origin) =
+            resolve_node_world_transform(&child, None, Some(bx), parent_world, Some((0.0, 0.0)));
+        assert_eq!(origin, (10.0, 20.0));
+        assert!(
+            (world.m02 - 10.0).abs() < 1e-3 && (world.m12 - 20.0).abs() < 1e-3,
+            "child landed at ({}, {}) instead of (10, 20)",
+            world.m02,
+            world.m12
+        );
+
+        // Singular and below-(1/4096)^3 determinants are still refused.
+        assert_eq!(invert_transform2d(matrix([0.0; 6])), None);
+        assert_eq!(
+            invert_transform2d(matrix([1e-6, 0.0, 0.0, 0.0, 1e-6, 0.0])),
+            None
+        );
+        // Finite check still rejects overflowing inverse translation.
+        assert_eq!(
+            invert_transform2d(matrix([1e-4, 0.0, 1e35, 0.0, 1e-4, 0.0])),
+            None
         );
     }
 }

@@ -120,7 +120,7 @@ impl Canvas {
     pub(super) fn glass_reach(&self, spec: &GlassSpec) -> u32 {
         let reach = spec
             .params
-            .backdrop_reach_canvas(self.eff_scale)
+            .backdrop_reach_canvas_max(self.eff_scale, self.viewport_ts, spec.transform)
             .ceil()
             .clamp(0.0, f64::from(u32::MAX / 2)) as u32;
         reach.saturating_add(EDGE_SLACK)

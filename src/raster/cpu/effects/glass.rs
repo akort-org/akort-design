@@ -79,8 +79,13 @@ impl CpuTinySkiaBackend<'_> {
         } else {
             self.glass_redrawn(dl, view, spec, glass, below)?
         };
-        let max_disp_c = spec.params.max_displacement_canvas(self.eff_scale) + 2.0;
-        let snap_pad = spec.params.backdrop_reach_canvas(self.eff_scale).ceil() as i64;
+        let max_disp = spec
+            .params
+            .max_displacement_canvas_axes(lattice, xform.fwd_linear);
+        let snap_pad = spec
+            .params
+            .backdrop_reach_canvas_axes(self.eff_scale, viewport, spec.transform)
+            .map(|r| r.ceil() as i64);
         let (mut pixels, _pix_res) = self.alloc_pixmap_evicting(region.width(), region.height())?;
         let held = if redrawn.is_none() {
             Some(self.glass_canvas_snapshot(dl, surfaces, region, snap_pad)?)
@@ -102,7 +107,7 @@ impl CpuTinySkiaBackend<'_> {
             if y_lo >= y_hi {
                 continue;
             }
-            let cell_y = lattice.cell_range(i64::from(ty), y_lo..y_hi, max_disp_c);
+            let cell_y = lattice.cell_range(i64::from(ty), y_lo..y_hi, max_disp[1] + 2.0);
             let pic_y = lattice.picture_range(cell_y.clone(), &taps);
             if cell_y.is_empty() || pic_y.is_empty() {
                 continue;
@@ -113,7 +118,7 @@ impl CpuTinySkiaBackend<'_> {
                 if x_lo >= x_hi {
                     continue;
                 }
-                let cell_x = lattice.cell_range(i64::from(tx), x_lo..x_hi, max_disp_c);
+                let cell_x = lattice.cell_range(i64::from(tx), x_lo..x_hi, max_disp[0] + 2.0);
                 let pic_x = lattice.picture_range(cell_x.clone(), &taps);
                 if cell_x.is_empty() || pic_x.is_empty() {
                     continue;
@@ -184,13 +189,16 @@ impl CpuTinySkiaBackend<'_> {
             let (scale, shift) = [(ts.m00, ts.m02), (ts.m11, ts.m12)][at % 2];
             (glass[at] - f64::from(shift)) / f64::from(scale)
         });
-        let min_scale = f64::from(ts.m00).min(f64::from(ts.m11));
-        let margin = spec.params.backdrop_reach_canvas(self.eff_scale) / min_scale;
+        let reach = spec
+            .params
+            .backdrop_reach_canvas_axes(self.eff_scale, ts, spec.transform);
+        let margin_x = reach[0] / f64::from(ts.m00);
+        let margin_y = reach[1] / f64::from(ts.m11);
         let around = [
-            seen[0] - margin,
-            seen[1] - margin,
-            seen[2] + margin,
-            seen[3] + margin,
+            seen[0] - margin_x,
+            seen[1] - margin_y,
+            seen[2] + margin_x,
+            seen[3] + margin_y,
         ];
         let [_, _, width, height] = dl.crop_bounds;
         let size = [width, height].map(|side| (side * self.eff_scale).ceil().max(1.0) as u32);
@@ -221,15 +229,15 @@ impl CpuTinySkiaBackend<'_> {
         dl: &DisplayList,
         surfaces: &SurfaceStack<'_>,
         region: PixelRegion,
-        pad: i64,
+        pad: [i64; 2],
     ) -> DesignResult<([i32; 2], Pixmap, crate::limits::MemoryReservation)> {
         let view = surfaces.view();
         let (cw, ch) = surfaces.size();
         let snap = PixelRegion {
-            min_x: (region.min_x - pad).max(0),
-            min_y: (region.min_y - pad).max(0),
-            max_x: (region.max_x + pad).min(i64::from(cw)),
-            max_y: (region.max_y + pad).min(i64::from(ch)),
+            min_x: (region.min_x - pad[0]).max(0),
+            min_y: (region.min_y - pad[1]).max(0),
+            max_x: (region.max_x + pad[0]).min(i64::from(cw)),
+            max_y: (region.max_y + pad[1]).min(i64::from(ch)),
         };
         let (left, top) = snap.origin();
         let snap_view = view.shifted(left, top);

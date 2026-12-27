@@ -1,13 +1,17 @@
 //! Exact Figma `GLASS` effect math: rounded-box SDF, outward normal, refraction, dispersion, specular light, and 512-tile direct `2n -> n` tent lattice.
 
-use std::ops::Range;
+mod lattice;
+
+pub use lattice::{
+    GlassLattice, GlassTentTap, blur_direct_h, blur_direct_v, sample_tile_bilinear,
+    tile_sample_coord,
+};
 
 use crate::ir::Transform2D;
 
 use super::FigmaRounding;
-use super::lattice::{LEVEL_SLACK, SHARE_ONE, TILE_TEXELS};
+use super::lattice::TILE_TEXELS;
 use super::resolve::SAMPLE_OFFSETS_SIXTEENTHS;
-use super::sampler::sampled;
 use super::store::store;
 
 /// Interior spectral samples (`N = 21` endpoints dropped) for 3-band triangular chromatic aberration.
@@ -134,6 +138,28 @@ fn wgsl_sign(x: f32) -> f32 {
     }
 }
 
+/// Row-wise Euclidean norms `[sx, sy]` of the linear part of `viewport * node` (canvas texels per local unit).
+pub fn canvas_axis_scales(viewport: Transform2D, node: Transform2D, fallback: f32) -> [f64; 2] {
+    let fb = if fallback.is_finite() && fallback > 0.0 {
+        f64::from(fallback)
+    } else {
+        1.0
+    };
+    let a = f64::from(viewport.m00) * f64::from(node.m00)
+        + f64::from(viewport.m01) * f64::from(node.m10);
+    let b = f64::from(viewport.m00) * f64::from(node.m01)
+        + f64::from(viewport.m01) * f64::from(node.m11);
+    let c = f64::from(viewport.m10) * f64::from(node.m00)
+        + f64::from(viewport.m11) * f64::from(node.m10);
+    let d = f64::from(viewport.m10) * f64::from(node.m01)
+        + f64::from(viewport.m11) * f64::from(node.m11);
+    let norm = |x: f64, y: f64| {
+        let n = x.hypot(y);
+        if n.is_finite() { n } else { fb }
+    };
+    [norm(a, b), norm(c, d)]
+}
+
 /// Parameters of a `GLASS` effect on one node, in node-local design units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassParams {
@@ -245,14 +271,21 @@ impl GlassParams {
         (frost + d * (refr + 0.20 * ca)).min(f64::from(MAX_GLASS_RADIUS))
     }
 
-    /// Maximum refraction + dispersion displacement magnitude in design px.
+    /// Uncapped refraction + dispersion displacement magnitude in node-local design units.
     #[inline]
-    pub fn max_displacement_design(self) -> f64 {
+    pub fn raw_max_displacement_design(self) -> f64 {
         let d = f64::from(self.effective_depth());
         let refr = f64::from(self.safe_refraction().abs());
         let ca = f64::from(self.safe_dispersion().abs());
         let r_ref = f64::from(self.safe_reflection());
-        (d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca)).min(f64::from(MAX_GLASS_RADIUS))
+        d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca)
+    }
+
+    /// Maximum refraction + dispersion displacement magnitude in design px, capped at `MAX_GLASS_RADIUS`.
+    #[inline]
+    pub fn max_displacement_design(self) -> f64 {
+        self.raw_max_displacement_design()
+            .min(f64::from(MAX_GLASS_RADIUS))
     }
 
     /// Maximum backdrop reach in design px for scale-independent underlay and render-scan queries.
@@ -266,7 +299,30 @@ impl GlassParams {
             .min(f64::from(MAX_GLASS_RADIUS))
     }
 
-    /// Maximum displacement magnitude in canvas texels, bounded by one 512-texel tile's lattice span.
+    /// Per-axis maximum canvas-texel displacement from `fwd_linear`, bounded by the rounded lattice span.
+    #[inline]
+    pub fn max_displacement_canvas_axes(
+        self,
+        lattice: GlassLattice,
+        fwd_linear: [f32; 4],
+    ) -> [f64; 2] {
+        let raw = self.raw_max_displacement_design();
+        let cap = lattice.max_tile_displacement();
+        let axis = |a: f32, b: f32| {
+            let s = f64::from(a).hypot(f64::from(b));
+            if s.is_finite() {
+                (s * raw).min(cap)
+            } else {
+                cap
+            }
+        };
+        [
+            axis(fwd_linear[0], fwd_linear[1]),
+            axis(fwd_linear[2], fwd_linear[3]),
+        ]
+    }
+
+    /// Maximum displacement magnitude in canvas texels for an unscaled node, bounded by the rounded lattice.
     #[inline]
     pub fn max_displacement_canvas(self, eff_scale: f32) -> f64 {
         let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
@@ -274,22 +330,56 @@ impl GlassParams {
         } else {
             1.0
         };
-        let tile_bound = TILE_TEXELS as f64 + scale * self.padding_design();
-        (scale * self.max_displacement_design()).min(tile_bound)
+        let lattice = GlassLattice::new(self, scale);
+        (scale * self.raw_max_displacement_design()).min(lattice.max_tile_displacement())
     }
 
-    /// Maximum backdrop reach in canvas texels, bounded by one 512-texel tile's lattice span plus margin.
+    /// Per-axis backdrop reach in canvas texels for a node under `viewport * node`, bounded by the rounded lattice.
     #[inline]
-    pub fn backdrop_reach_canvas(self, eff_scale: f32) -> f64 {
+    pub fn backdrop_reach_canvas_axes(
+        self,
+        eff_scale: f32,
+        viewport: Transform2D,
+        node: Transform2D,
+    ) -> [f64; 2] {
         let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
             f64::from(eff_scale)
         } else {
             1.0
         };
         let lattice = GlassLattice::new(self, scale);
-        let raw = scale * (f64::from(self.effective_frost()) + self.max_displacement_design());
-        let tile_bound = TILE_TEXELS as f64 + scale * self.padding_design();
-        raw.min(tile_bound) + lattice.cell_size() * 3.0 + 4.0
+        let frost_c = scale * f64::from(self.effective_frost());
+        let raw_disp = self.raw_max_displacement_design();
+        let cap = lattice.max_tile_displacement();
+        let margin = lattice.cell_size() * 3.0 + 4.0;
+        let [sx, sy] = canvas_axis_scales(viewport, node, eff_scale);
+        [
+            (frost_c + sx * raw_disp).min(cap) + margin,
+            (frost_c + sy * raw_disp).min(cap) + margin,
+        ]
+    }
+
+    /// Scalar maximum backdrop reach in canvas texels across both axes for a node under `viewport * node`.
+    #[inline]
+    pub fn backdrop_reach_canvas_max(
+        self,
+        eff_scale: f32,
+        viewport: Transform2D,
+        node: Transform2D,
+    ) -> f64 {
+        let [rx, ry] = self.backdrop_reach_canvas_axes(eff_scale, viewport, node);
+        rx.max(ry)
+    }
+
+    /// Maximum backdrop reach in canvas texels for an unscaled node, bounded by the rounded lattice plus margin.
+    #[inline]
+    pub fn backdrop_reach_canvas(self, eff_scale: f32) -> f64 {
+        let vp = Transform2D {
+            m00: eff_scale,
+            m11: eff_scale,
+            ..Transform2D::identity()
+        };
+        self.backdrop_reach_canvas_max(eff_scale, vp, Transform2D::identity())
     }
 
     /// Returns a diagnostic message if any glass parameter or derived backdrop reach was capped or non-finite.
@@ -315,12 +405,7 @@ impl GlassParams {
                 ));
             }
         }
-        let d = f64::from(self.effective_depth());
-        let refr = f64::from(self.safe_refraction().abs());
-        let ca = f64::from(self.safe_dispersion().abs());
-        let r_ref = f64::from(self.safe_reflection());
-        let raw_reach =
-            f64::from(self.effective_frost()) + d * refr * (1.0 + 2.0 * r_ref) * (1.0 + 0.20 * ca);
+        let raw_reach = f64::from(self.effective_frost()) + self.raw_max_displacement_design();
         if raw_reach > f64::from(limit) {
             return Some(format!(
                 "glass backdrop reach ({raw_reach:.1}px) exceeds MAX_GLASS_RADIUS ({limit}) and was clamped"
@@ -348,184 +433,6 @@ impl GlassParams {
             0.0
         };
         [(-rad.sin()) as f32, rad.cos() as f32]
-    }
-}
-
-/// One bilinear tap of the direct `2n -> n` pair-tap tent blur.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlassTentTap {
-    /// Base `2n` texel offset from `2 * k`.
-    pub offset: i32,
-    /// Bilinear weight of `2 * k + offset + 1`, out of `SHARE_ONE` (`256`).
-    pub share: u32,
-    /// Normalized tap weight.
-    pub weight: f32,
-}
-
-/// Per-tile lattice for a `GLASS` effect at a given canvas scale (`eff_scale = 2 * s` when 2x SS).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlassLattice {
-    /// Blurred cells per tile (`256` or `512`); the backdrop render picture is `2 * n_cap` wide.
-    pub n_cap: i64,
-    /// Backdrop `2n` texels spanning one 512-canvas-texel tile.
-    pub m_2n: i64,
-    /// Tent radius in blurred `h`-cells (`Rc / h_cell`).
-    pub r_tent: f64,
-}
-
-impl GlassLattice {
-    pub fn new(params: GlassParams, eff_scale: f64) -> Self {
-        let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
-            eff_scale
-        } else {
-            1.0
-        };
-        let n_cap = params.lattice_cells();
-        let p_c = scale * params.padding_design();
-        let r_c = scale * f64::from(params.effective_frost());
-        let raw_m = (512.0 * (2 * n_cap) as f64) / (512.0 + 2.0 * p_c);
-        let m_2n = (raw_m + 0.5).floor().clamp(1.0, (2 * n_cap) as f64) as i64;
-        let h_cell = 1024.0 / m_2n as f64;
-        let r_tent = (r_c / h_cell).clamp(0.0, n_cap as f64);
-        Self {
-            n_cap,
-            m_2n,
-            r_tent,
-        }
-    }
-
-    /// Backdrop render texel size `g = 512 / m_2n` in canvas texels.
-    #[inline]
-    pub fn texel_size(self) -> f64 {
-        TILE_TEXELS as f64 / self.m_2n as f64
-    }
-
-    /// Blurred cell size `h = 2 * g = 1024 / m_2n` in canvas texels.
-    #[inline]
-    pub fn cell_size(self) -> f64 {
-        (2 * TILE_TEXELS) as f64 / self.m_2n as f64
-    }
-
-    /// Exact `1 / h_cell = m_2n / 1024` in `f32` (zero rounding error since `1024 = 2^10`).
-    #[inline]
-    pub fn inv_cell_size_f32(self) -> f32 {
-        (self.m_2n as f32) * (1.0 / 1024.0)
-    }
-
-    /// Exact `n_cap * 0.5 - 0.5` in `f32`.
-    #[inline]
-    pub fn half_n_minus_half(self) -> f32 {
-        (self.n_cap as f32) * 0.5 - 0.5
-    }
-
-    /// Full `2n` picture side length in texels.
-    #[inline]
-    pub fn picture_side(self) -> u32 {
-        (2 * self.n_cap) as u32
-    }
-
-    /// Scale and shift mapping canvas texels to the `2n` picture of `tile` in `pass` (`0..4`, axis `0` or `1`).
-    pub fn placement(self, tile: i64, axis: usize, pass: usize) -> [f64; 2] {
-        let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][axis];
-        let scale = self.m_2n as f64 / TILE_TEXELS as f64;
-        let middle = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
-        let jitter = (f64::from(sixteenths) - 8.0) / 16.0;
-        let shift = self.n_cap as f64 - (middle + jitter) * scale;
-        // +0.5/256 aligns round-ties-even 1/256 vertex snapping with exact `sample >= edge` on even k/16 samples.
-        [
-            scale,
-            shift + f64::from(sixteenths) / 16.0 - 0.5 + 0.5 / 256.0,
-        ]
-    }
-
-    /// Direct `2n -> n` pair-tap tent kernel matching `verify_all.py`.
-    pub fn tent_taps(self) -> Vec<GlassTentTap> {
-        let r = self.r_tent;
-        let wf = |i: i64| (r - i as f64).max(0.0);
-        let center = wf(0);
-        if center <= 0.0 {
-            return vec![GlassTentTap {
-                offset: 0,
-                share: SHARE_ONE / 2,
-                weight: 1.0,
-            }];
-        }
-        let mut raw = vec![(0.0_f64, center)];
-        let mut i = 1_i64;
-        while wf(i) > 0.0 {
-            let a = wf(i);
-            let b = wf(i + 1);
-            let sum = a + b;
-            let f = b / sum;
-            raw.push((i as f64 + f, sum));
-            raw.push((-(i as f64 + f), sum));
-            i += 2;
-        }
-        let wsum: f64 = raw.iter().map(|(_, w)| *w).sum();
-        raw.into_iter()
-            .map(|(off, w)| {
-                let delta = 0.5 + 2.0 * off;
-                let mut base = delta.floor() as i32;
-                let mut share =
-                    ((delta - f64::from(base)) * f64::from(SHARE_ONE) + 0.5).floor() as u32;
-                if share >= SHARE_ONE {
-                    base += 1;
-                    share = 0;
-                }
-                GlassTentTap {
-                    offset: base,
-                    share,
-                    weight: (w / wsum) as f32,
-                }
-            })
-            .collect()
-    }
-
-    /// Range of blurred cells in `0..n_cap` reachable from `tile_seen` canvas texels with displacement up to `max_disp_canvas`.
-    pub fn cell_range(self, tile: i64, tile_seen: Range<i32>, max_disp_canvas: f64) -> Range<i32> {
-        if tile_seen.is_empty() {
-            return 0..0;
-        }
-        let mid = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
-        let inv_h = self.m_2n as f64 / (2 * TILE_TEXELS) as f64;
-        let half = self.n_cap as f64 * 0.5 - 0.5;
-        let lo_src = f64::from(tile_seen.start) + 0.5 - max_disp_canvas;
-        let hi_src = f64::from(tile_seen.end - 1) + 0.5 + max_disp_canvas;
-        let u_lo = (lo_src - mid) * inv_h + half;
-        let u_hi = (hi_src - mid) * inv_h + half;
-        let lo_cell = u_lo.floor().clamp(-1.0, self.n_cap as f64) as i64;
-        let hi_cell = u_hi.floor().clamp(-2.0, self.n_cap as f64) as i64;
-        let start = (lo_cell - 1).clamp(0, self.n_cap) as i32;
-        let end = (hi_cell + 3).clamp(start as i64, self.n_cap) as i32;
-        start..end
-    }
-
-    /// Range of `2n` picture texels in `0..2*n_cap` read when blurring `cells`.
-    pub fn picture_range(self, cells: Range<i32>, taps: &[GlassTentTap]) -> Range<i32> {
-        if cells.is_empty() {
-            return 0..0;
-        }
-        let min_off = taps.iter().map(|t| t.offset).min().unwrap_or(0);
-        let max_off = taps
-            .iter()
-            .map(|t| t.offset + i32::from(t.share > 0))
-            .max()
-            .unwrap_or(1);
-        let limit = (2 * self.n_cap) as i32;
-        let start = (2 * cells.start + min_off).clamp(0, limit);
-        let end = (2 * (cells.end - 1) + max_off + 1).clamp(start, limit);
-        start..end
-    }
-
-    /// Range of 512-canvas-texel tile indices overlapping `seen`.
-    pub fn tile_range(seen: Range<i32>) -> Range<i32> {
-        if seen.is_empty() {
-            return 0..0;
-        }
-        let tile = TILE_TEXELS as i32;
-        let start = seen.start.div_euclid(tile);
-        let end = (seen.end - 1).div_euclid(tile) + 1;
-        start..end
     }
 }
 
@@ -569,7 +476,6 @@ const fn build_dispersion_spectrum() -> [DispersionTap; DISPERSION_TAPS] {
 }
 
 /// Rounded-box SDF (corner radius `r`) and outward normal (corner radius `r_n = max(r, D)`).
-/// Returns `(sdf, d, [gx, gy])` in exact WGSL-portable `f32` steps.
 pub fn sdf_and_out_normal(
     lx: f32,
     ly: f32,
@@ -689,150 +595,6 @@ pub fn eval_geometry(lx: f32, ly: f32, params: &GlassParams) -> ([f32; 2], f32, 
         [unfused1(mag * n_in[0]), unfused1(mag * n_in[1])]
     };
     (disp, t, n_out)
-}
-
-/// Exact bilinear coordinate `(cell, share)` in tile `tile` for canvas texel `root`, or `None` outside the lattice.
-#[inline]
-pub fn tile_sample_coord(
-    root: i32,
-    tile: i32,
-    disp_c: f32,
-    inv_h: f32,
-    half_n_minus_half: f32,
-) -> Option<(i32, u32)> {
-    let local = (root - tile * TILE_TEXELS as i32) as f32 - 255.5;
-    let shifted = unfused1(local + disp_c);
-    let u = unfused1(unfused1(shifted * inv_h) + half_n_minus_half);
-    let n_cap = unfused1(unfused1(half_n_minus_half * 2.0) + 1.0);
-    if !(u >= -1.0 && u < n_cap) {
-        return None;
-    }
-    let ii = u.floor();
-    let frac = unfused1(u - ii);
-    let share = unfused1(unfused1(frac * 256.0) - 0.5)
-        .ceil()
-        .clamp(0.0, 256.0) as u32;
-    Some((ii as i32, share))
-}
-
-/// Direct `2n -> n` horizontal blur pass matching `refract.wgsl::fs_glass_blur_h` bit-for-bit.
-pub fn blur_direct_h(
-    src: &[[u8; 4]],
-    src_size: [usize; 2],
-    src_origin_x: i32,
-    dst_origin_x: i32,
-    dst_width: usize,
-    taps: &[GlassTentTap],
-    rounding: FigmaRounding,
-) -> Vec<[u8; 4]> {
-    let [sw, sh] = src_size;
-    let mut dst = vec![[0; 4]; dst_width * sh];
-    for y in 0..sh {
-        let row = &src[y * sw..(y + 1) * sw];
-        let out_row = &mut dst[y * dst_width..(y + 1) * dst_width];
-        for (dx, out) in out_row.iter_mut().enumerate() {
-            let k = dst_origin_x + dx as i32;
-            let mut sum = [0.0_f32; 4];
-            for tap in taps {
-                let q0 = 2 * k + tap.offset - src_origin_x;
-                let near = if q0 >= 0 && (q0 as usize) < sw {
-                    row[q0 as usize]
-                } else {
-                    [0; 4]
-                };
-                let far = if tap.share > 0 && q0 + 1 >= 0 && ((q0 + 1) as usize) < sw {
-                    row[(q0 + 1) as usize]
-                } else {
-                    [0; 4]
-                };
-                for c in 0..4 {
-                    let parts = (u32::from(near[c]) * (SHARE_ONE - tap.share)
-                        + u32::from(far[c]) * tap.share)
-                        * SHARE_ONE;
-                    let term = unfused1(sampled(parts, rounding) * tap.weight);
-                    sum[c] = unfused1(sum[c] + term);
-                }
-            }
-            *out = sum.map(|v| store(unfused1(v * LEVEL_SLACK).min(1.0)));
-        }
-    }
-    dst
-}
-
-/// Direct `2n -> n` vertical blur pass matching `refract.wgsl::fs_glass_blur_v` bit-for-bit.
-pub fn blur_direct_v(
-    src: &[[u8; 4]],
-    src_size: [usize; 2],
-    src_origin_y: i32,
-    dst_origin_y: i32,
-    dst_height: usize,
-    taps: &[GlassTentTap],
-    rounding: FigmaRounding,
-) -> Vec<[u8; 4]> {
-    let [sw, sh] = src_size;
-    let mut dst = vec![[0; 4]; sw * dst_height];
-    for dy in 0..dst_height {
-        let k = dst_origin_y + dy as i32;
-        let out_row = &mut dst[dy * sw..(dy + 1) * sw];
-        for (x, out) in out_row.iter_mut().enumerate() {
-            let mut sum = [0.0_f32; 4];
-            for tap in taps {
-                let q0 = 2 * k + tap.offset - src_origin_y;
-                let near = if q0 >= 0 && (q0 as usize) < sh {
-                    src[q0 as usize * sw + x]
-                } else {
-                    [0; 4]
-                };
-                let far = if tap.share > 0 && q0 + 1 >= 0 && ((q0 + 1) as usize) < sh {
-                    src[(q0 + 1) as usize * sw + x]
-                } else {
-                    [0; 4]
-                };
-                for c in 0..4 {
-                    let parts = (u32::from(near[c]) * (SHARE_ONE - tap.share)
-                        + u32::from(far[c]) * tap.share)
-                        * SHARE_ONE;
-                    let term = unfused1(sampled(parts, rounding) * tap.weight);
-                    sum[c] = unfused1(sum[c] + term);
-                }
-            }
-            *out = sum.map(|v| store(unfused1(v * LEVEL_SLACK).min(1.0)));
-        }
-    }
-    dst
-}
-
-/// Bilinear lookup in a cropped tile `cells` of size `cell_size` starting at `cell_origin`, matching `refract.wgsl`.
-#[inline]
-pub fn sample_tile_bilinear(
-    cells: &[[u8; 4]],
-    cell_size: [usize; 2],
-    cell_origin: [i32; 2],
-    (cx, sx): (i32, u32),
-    (cy, sy): (i32, u32),
-    rounding: FigmaRounding,
-) -> [f32; 4] {
-    let [cw, ch] = cell_size;
-    let read = |x: i32, y: i32| -> [u32; 4] {
-        let lx = x - cell_origin[0];
-        let ly = y - cell_origin[1];
-        if lx >= 0 && ly >= 0 && (lx as usize) < cw && (ly as usize) < ch {
-            cells[ly as usize * cw + lx as usize].map(u32::from)
-        } else {
-            [0; 4]
-        }
-    };
-    let c00 = read(cx, cy);
-    let c10 = read(cx + 1, cy);
-    let c01 = read(cx, cy + 1);
-    let c11 = read(cx + 1, cy + 1);
-    let inv_x = SHARE_ONE - sx;
-    let inv_y = SHARE_ONE - sy;
-    std::array::from_fn(|ch| {
-        let top = c00[ch] * inv_x + c10[ch] * sx;
-        let bot = c01[ch] * inv_x + c11[ch] * sx;
-        sampled(top * inv_y + bot * sy, rounding)
-    })
 }
 
 /// Affine mapping between node-local coordinates and root canvas texels for evaluating one glass node.

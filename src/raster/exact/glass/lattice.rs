@@ -1,0 +1,338 @@
+//! Per-tile 512-texel `2n -> n` tent lattice, direct separable blur, and bilinear cell lookup for `GLASS`.
+
+use std::ops::Range;
+
+use super::{GlassParams, unfused1};
+use crate::raster::exact::FigmaRounding;
+use crate::raster::exact::lattice::{LEVEL_SLACK, SHARE_ONE, TILE_TEXELS};
+use crate::raster::exact::resolve::SAMPLE_OFFSETS_SIXTEENTHS;
+use crate::raster::exact::sampler::sampled;
+use crate::raster::exact::store::store;
+
+/// One bilinear tap of the direct `2n -> n` pair-tap tent blur.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassTentTap {
+    /// Base `2n` texel offset from `2 * k`.
+    pub offset: i32,
+    /// Bilinear weight of `2 * k + offset + 1`, out of `SHARE_ONE` (`256`).
+    pub share: u32,
+    /// Normalized tap weight.
+    pub weight: f32,
+}
+
+/// Per-tile lattice for a `GLASS` effect at a given canvas scale (`eff_scale = 2 * s` when 2x SS).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassLattice {
+    /// Blurred cells per tile (`256` or `512`); the backdrop render picture is `2 * n_cap` wide.
+    pub n_cap: i64,
+    /// Backdrop `2n` texels spanning one 512-canvas-texel tile.
+    pub m_2n: i64,
+    /// Tent radius in blurred `h`-cells (`Rc / h_cell`).
+    pub r_tent: f64,
+}
+
+impl GlassLattice {
+    pub fn new(params: GlassParams, eff_scale: f64) -> Self {
+        let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
+            eff_scale
+        } else {
+            1.0
+        };
+        let n_cap = params.lattice_cells();
+        let p_c = scale * params.padding_design();
+        let r_c = scale * f64::from(params.effective_frost());
+        let raw_m = (512.0 * (2 * n_cap) as f64) / (512.0 + 2.0 * p_c);
+        let m_2n = (raw_m + 0.5).floor().clamp(1.0, (2 * n_cap) as f64) as i64;
+        let h_cell = 1024.0 / m_2n as f64;
+        let r_tent = (r_c / h_cell).clamp(0.0, n_cap as f64);
+        Self {
+            n_cap,
+            m_2n,
+            r_tent,
+        }
+    }
+
+    /// Backdrop render texel size `g = 512 / m_2n` in canvas texels.
+    #[inline]
+    pub fn texel_size(self) -> f64 {
+        TILE_TEXELS as f64 / self.m_2n as f64
+    }
+
+    /// Blurred cell size `h = 2 * g = 1024 / m_2n` in canvas texels.
+    #[inline]
+    pub fn cell_size(self) -> f64 {
+        (2 * TILE_TEXELS) as f64 / self.m_2n as f64
+    }
+
+    /// Largest canvas displacement from any root texel in a tile that can still hit `u in [-1, n_cap)`.
+    #[inline]
+    pub fn max_tile_displacement(self) -> f64 {
+        TILE_TEXELS as f64 * 0.5 + (self.n_cap as f64 * 0.5 + 0.5) * self.cell_size()
+    }
+
+    /// Exact `1 / h_cell = m_2n / 1024` in `f32` (zero rounding error since `1024 = 2^10`).
+    #[inline]
+    pub fn inv_cell_size_f32(self) -> f32 {
+        (self.m_2n as f32) * (1.0 / 1024.0)
+    }
+
+    /// Exact `n_cap * 0.5 - 0.5` in `f32`.
+    #[inline]
+    pub fn half_n_minus_half(self) -> f32 {
+        (self.n_cap as f32) * 0.5 - 0.5
+    }
+
+    /// Full `2n` picture side length in texels.
+    #[inline]
+    pub fn picture_side(self) -> u32 {
+        (2 * self.n_cap) as u32
+    }
+
+    /// Scale and shift mapping canvas texels to the `2n` picture of `tile` in `pass` (`0..4`, axis `0` or `1`).
+    pub fn placement(self, tile: i64, axis: usize, pass: usize) -> [f64; 2] {
+        let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][axis];
+        let scale = self.m_2n as f64 / TILE_TEXELS as f64;
+        let middle = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
+        let jitter = (f64::from(sixteenths) - 8.0) / 16.0;
+        let shift = self.n_cap as f64 - (middle + jitter) * scale;
+        // +0.5/256 aligns round-ties-even 1/256 vertex snapping with exact `sample >= edge` on even k/16 samples.
+        [
+            scale,
+            shift + f64::from(sixteenths) / 16.0 - 0.5 + 0.5 / 256.0,
+        ]
+    }
+
+    /// Direct `2n -> n` pair-tap tent kernel matching `verify_all.py`.
+    pub fn tent_taps(self) -> Vec<GlassTentTap> {
+        let r = self.r_tent;
+        let wf = |i: i64| (r - i as f64).max(0.0);
+        let center = wf(0);
+        if center <= 0.0 {
+            return vec![GlassTentTap {
+                offset: 0,
+                share: SHARE_ONE / 2,
+                weight: 1.0,
+            }];
+        }
+        let mut raw = vec![(0.0_f64, center)];
+        let mut i = 1_i64;
+        while wf(i) > 0.0 {
+            let a = wf(i);
+            let b = wf(i + 1);
+            let sum = a + b;
+            let f = b / sum;
+            raw.push((i as f64 + f, sum));
+            raw.push((-(i as f64 + f), sum));
+            i += 2;
+        }
+        let wsum: f64 = raw.iter().map(|(_, w)| *w).sum();
+        raw.into_iter()
+            .map(|(off, w)| {
+                let delta = 0.5 + 2.0 * off;
+                let mut base = delta.floor() as i32;
+                let mut share =
+                    ((delta - f64::from(base)) * f64::from(SHARE_ONE) + 0.5).floor() as u32;
+                if share >= SHARE_ONE {
+                    base += 1;
+                    share = 0;
+                }
+                GlassTentTap {
+                    offset: base,
+                    share,
+                    weight: (w / wsum) as f32,
+                }
+            })
+            .collect()
+    }
+
+    /// Range of blurred cells in `0..n_cap` reachable from `tile_seen` canvas texels with displacement up to `max_disp_canvas`.
+    pub fn cell_range(self, tile: i64, tile_seen: Range<i32>, max_disp_canvas: f64) -> Range<i32> {
+        if tile_seen.is_empty() {
+            return 0..0;
+        }
+        let mid = (tile * TILE_TEXELS + TILE_TEXELS / 2) as f64;
+        let inv_h = self.m_2n as f64 / (2 * TILE_TEXELS) as f64;
+        let half = self.n_cap as f64 * 0.5 - 0.5;
+        let lo_src = f64::from(tile_seen.start) + 0.5 - max_disp_canvas;
+        let hi_src = f64::from(tile_seen.end - 1) + 0.5 + max_disp_canvas;
+        let u_lo = (lo_src - mid) * inv_h + half;
+        let u_hi = (hi_src - mid) * inv_h + half;
+        let lo_cell = u_lo.floor().clamp(-1.0, self.n_cap as f64) as i64;
+        let hi_cell = u_hi.floor().clamp(-2.0, self.n_cap as f64) as i64;
+        let start = (lo_cell - 1).clamp(0, self.n_cap) as i32;
+        let end = (hi_cell + 3).clamp(start as i64, self.n_cap) as i32;
+        start..end
+    }
+
+    /// Range of `2n` picture texels in `0..2*n_cap` read when blurring `cells`.
+    pub fn picture_range(self, cells: Range<i32>, taps: &[GlassTentTap]) -> Range<i32> {
+        if cells.is_empty() {
+            return 0..0;
+        }
+        let min_off = taps.iter().map(|t| t.offset).min().unwrap_or(0);
+        let max_off = taps
+            .iter()
+            .map(|t| t.offset + i32::from(t.share > 0))
+            .max()
+            .unwrap_or(1);
+        let limit = (2 * self.n_cap) as i32;
+        let start = (2 * cells.start + min_off).clamp(0, limit);
+        let end = (2 * (cells.end - 1) + max_off + 1).clamp(start, limit);
+        start..end
+    }
+
+    /// Range of 512-canvas-texel tile indices overlapping `seen`.
+    pub fn tile_range(seen: Range<i32>) -> Range<i32> {
+        if seen.is_empty() {
+            return 0..0;
+        }
+        let tile = TILE_TEXELS as i32;
+        let start = seen.start.div_euclid(tile);
+        let end = (seen.end - 1).div_euclid(tile) + 1;
+        start..end
+    }
+}
+
+/// Exact bilinear coordinate `(cell, share)` in tile `tile` for canvas texel `root`, or `None` outside the lattice.
+#[inline]
+pub fn tile_sample_coord(
+    root: i32,
+    tile: i32,
+    disp_c: f32,
+    inv_h: f32,
+    half_n_minus_half: f32,
+) -> Option<(i32, u32)> {
+    let local = (root - tile * TILE_TEXELS as i32) as f32 - 255.5;
+    let shifted = unfused1(local + disp_c);
+    let u = unfused1(unfused1(shifted * inv_h) + half_n_minus_half);
+    let n_cap = unfused1(unfused1(half_n_minus_half * 2.0) + 1.0);
+    if !(u >= -1.0 && u < n_cap) {
+        return None;
+    }
+    let ii = u.floor();
+    let frac = unfused1(u - ii);
+    let share = unfused1(unfused1(frac * 256.0) - 0.5)
+        .ceil()
+        .clamp(0.0, 256.0) as u32;
+    Some((ii as i32, share))
+}
+
+/// Direct `2n -> n` horizontal blur pass matching `refract.wgsl::fs_glass_blur_h` bit-for-bit.
+pub fn blur_direct_h(
+    src: &[[u8; 4]],
+    src_size: [usize; 2],
+    src_origin_x: i32,
+    dst_origin_x: i32,
+    dst_width: usize,
+    taps: &[GlassTentTap],
+    rounding: FigmaRounding,
+) -> Vec<[u8; 4]> {
+    let [sw, sh] = src_size;
+    let mut dst = vec![[0; 4]; dst_width * sh];
+    for y in 0..sh {
+        let row = &src[y * sw..(y + 1) * sw];
+        let out_row = &mut dst[y * dst_width..(y + 1) * dst_width];
+        for (dx, out) in out_row.iter_mut().enumerate() {
+            let k = dst_origin_x + dx as i32;
+            let mut sum = [0.0_f32; 4];
+            for tap in taps {
+                let q0 = 2 * k + tap.offset - src_origin_x;
+                let near = if q0 >= 0 && (q0 as usize) < sw {
+                    row[q0 as usize]
+                } else {
+                    [0; 4]
+                };
+                let far = if tap.share > 0 && q0 + 1 >= 0 && ((q0 + 1) as usize) < sw {
+                    row[(q0 + 1) as usize]
+                } else {
+                    [0; 4]
+                };
+                for c in 0..4 {
+                    let parts = (u32::from(near[c]) * (SHARE_ONE - tap.share)
+                        + u32::from(far[c]) * tap.share)
+                        * SHARE_ONE;
+                    let term = unfused1(sampled(parts, rounding) * tap.weight);
+                    sum[c] = unfused1(sum[c] + term);
+                }
+            }
+            *out = sum.map(|v| store(unfused1(v * LEVEL_SLACK).min(1.0)));
+        }
+    }
+    dst
+}
+
+/// Direct `2n -> n` vertical blur pass matching `refract.wgsl::fs_glass_blur_v` bit-for-bit.
+pub fn blur_direct_v(
+    src: &[[u8; 4]],
+    src_size: [usize; 2],
+    src_origin_y: i32,
+    dst_origin_y: i32,
+    dst_height: usize,
+    taps: &[GlassTentTap],
+    rounding: FigmaRounding,
+) -> Vec<[u8; 4]> {
+    let [sw, sh] = src_size;
+    let mut dst = vec![[0; 4]; sw * dst_height];
+    for dy in 0..dst_height {
+        let k = dst_origin_y + dy as i32;
+        let out_row = &mut dst[dy * sw..(dy + 1) * sw];
+        for (x, out) in out_row.iter_mut().enumerate() {
+            let mut sum = [0.0_f32; 4];
+            for tap in taps {
+                let q0 = 2 * k + tap.offset - src_origin_y;
+                let near = if q0 >= 0 && (q0 as usize) < sh {
+                    src[q0 as usize * sw + x]
+                } else {
+                    [0; 4]
+                };
+                let far = if tap.share > 0 && q0 + 1 >= 0 && ((q0 + 1) as usize) < sh {
+                    src[(q0 + 1) as usize * sw + x]
+                } else {
+                    [0; 4]
+                };
+                for c in 0..4 {
+                    let parts = (u32::from(near[c]) * (SHARE_ONE - tap.share)
+                        + u32::from(far[c]) * tap.share)
+                        * SHARE_ONE;
+                    let term = unfused1(sampled(parts, rounding) * tap.weight);
+                    sum[c] = unfused1(sum[c] + term);
+                }
+            }
+            *out = sum.map(|v| store(unfused1(v * LEVEL_SLACK).min(1.0)));
+        }
+    }
+    dst
+}
+
+/// Bilinear lookup in a cropped tile `cells` of size `cell_size` starting at `cell_origin`, matching `refract.wgsl`.
+#[inline]
+pub fn sample_tile_bilinear(
+    cells: &[[u8; 4]],
+    cell_size: [usize; 2],
+    cell_origin: [i32; 2],
+    (cx, sx): (i32, u32),
+    (cy, sy): (i32, u32),
+    rounding: FigmaRounding,
+) -> [f32; 4] {
+    let [cw, ch] = cell_size;
+    let read = |x: i32, y: i32| -> [u32; 4] {
+        let lx = x - cell_origin[0];
+        let ly = y - cell_origin[1];
+        if lx >= 0 && ly >= 0 && (lx as usize) < cw && (ly as usize) < ch {
+            cells[ly as usize * cw + lx as usize].map(u32::from)
+        } else {
+            [0; 4]
+        }
+    };
+    let c00 = read(cx, cy);
+    let c10 = read(cx + 1, cy);
+    let c01 = read(cx, cy + 1);
+    let c11 = read(cx + 1, cy + 1);
+    let inv_x = SHARE_ONE - sx;
+    let inv_y = SHARE_ONE - sy;
+    std::array::from_fn(|ch| {
+        let top = c00[ch] * inv_x + c10[ch] * sx;
+        let bot = c01[ch] * inv_x + c11[ch] * sx;
+        sampled(top * inv_y + bot * sy, rounding)
+    })
+}

@@ -49,7 +49,15 @@ impl VisibleRows {
                     behind(spec.radius, dl.progressive_bg_blur(idx, 0))
                 }
                 PaintCmd::Glass { spec, .. } => {
-                    spec.params.backdrop_reach_canvas(eff_scale).ceil() as i64 + 1
+                    let vp = Transform2D {
+                        m00: eff_scale,
+                        m11: eff_scale,
+                        ..Transform2D::identity()
+                    };
+                    spec.params
+                        .backdrop_reach_canvas_axes(eff_scale, vp, spec.transform)[1]
+                        .ceil() as i64
+                        + 1
                 }
                 PaintCmd::PushIsolatedLayer {
                     layer_blur_radius,

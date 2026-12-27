@@ -187,7 +187,9 @@ pub fn apply_glass(
     let lattice = GlassLattice::new(spec.params, f64::from(session.eff_scale));
     let taps = lattice.tent_taps();
     let taps_slice = upload_taps(session, &taps)?;
-    let max_disp_c = spec.params.max_displacement_canvas(session.eff_scale) + 2.0;
+    let max_disp = spec
+        .params
+        .max_displacement_canvas_axes(lattice, xform.fwd_linear);
 
     let redrawn = if layers.is_blurred() {
         None
@@ -195,8 +197,11 @@ pub fn apply_glass(
         glass_redrawn(session, dl, spec, glass, below)?
     };
     let fallback_canvas = if redrawn.is_none() {
-        let pad = spec.params.backdrop_reach_canvas(session.eff_scale).ceil() as i64;
-        let snap = seen.widened([pad; 2]).intersect(held_area);
+        let pad = spec
+            .params
+            .backdrop_reach_canvas_axes(session.eff_scale, session.viewport_ts, spec.transform)
+            .map(|r| r.ceil() as i64);
+        let snap = seen.widened(pad).intersect(held_area);
         match snap {
             Some(snap) => {
                 let c = canvas_behind(session, draw, layers, dl, snap, whole, None)?;
@@ -227,7 +232,7 @@ pub fn apply_glass(
         if y_lo >= y_hi {
             continue;
         }
-        let cell_y = lattice.cell_range(i64::from(ty), y_lo..y_hi, max_disp_c);
+        let cell_y = lattice.cell_range(i64::from(ty), y_lo..y_hi, max_disp[1] + 2.0);
         let pic_y = lattice.picture_range(cell_y.clone(), &taps);
         if cell_y.is_empty() || pic_y.is_empty() {
             continue;
@@ -239,7 +244,7 @@ pub fn apply_glass(
             if x_lo >= x_hi {
                 continue;
             }
-            let cell_x = lattice.cell_range(i64::from(tx), x_lo..x_hi, max_disp_c);
+            let cell_x = lattice.cell_range(i64::from(tx), x_lo..x_hi, max_disp[0] + 2.0);
             let pic_x = lattice.picture_range(cell_x.clone(), &taps);
             if cell_x.is_empty() || pic_x.is_empty() {
                 continue;
@@ -311,13 +316,16 @@ fn glass_redrawn(
         let (scale, shift) = [(ts.m00, ts.m02), (ts.m11, ts.m12)][axis];
         (glass[at] + origin[axis] - f64::from(shift)) / f64::from(scale)
     });
-    let min_scale = f64::from(ts.m00).min(f64::from(ts.m11));
-    let margin = spec.params.backdrop_reach_canvas(session.eff_scale) / min_scale;
+    let reach = spec
+        .params
+        .backdrop_reach_canvas_axes(session.eff_scale, ts, spec.transform);
+    let margin_x = reach[0] / f64::from(ts.m00);
+    let margin_y = reach[1] / f64::from(ts.m11);
     let around = [
-        seen[0] - margin,
-        seen[1] - margin,
-        seen[2] + margin,
-        seen[3] + margin,
+        seen[0] - margin_x,
+        seen[1] - margin_y,
+        seen[2] + margin_x,
+        seen[3] + margin_y,
     ];
     let size = session.target_size;
     let scale = (session.eff_scale, session.look.kernel);

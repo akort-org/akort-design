@@ -411,3 +411,86 @@ fn huge_finite_glass_optics_do_not_overflow_cell_coord() {
         );
     }
 }
+
+#[test]
+fn transformed_displacement_and_rounded_tile_cap_cover_reachable_cells() {
+    let p = GlassParams {
+        size: [56.0, 24.0],
+        corner_radius: 4.0,
+        depth: 12.0,
+        refraction: 1.5,
+        dispersion: 0.5,
+        light: 0.0,
+        angle_deg: 45.0,
+        frost: 2.0,
+        bevel: 0.0,
+        reflection: 0.0,
+    };
+    let vp = Transform2D {
+        m00: 2.0,
+        m11: 2.0,
+        ..Transform2D::identity()
+    };
+    let scaled_node = Transform2D {
+        m00: 4.0,
+        m11: 4.0,
+        ..Transform2D::identity()
+    };
+    let xform = GlassTransform::from_canvas_ts(vp, scaled_node).unwrap();
+    let lattice = GlassLattice::new(p, 2.0);
+    let disp = p.max_displacement_canvas_axes(lattice, xform.fwd_linear);
+    let unscaled = p.max_displacement_canvas(2.0);
+    assert!(
+        disp[0] >= unscaled * 3.9 && disp[1] >= unscaled * 3.9,
+        "4x scaled node should expand displacement ~4x: disp={disp:?}, unscaled={unscaled}"
+    );
+    let reach_scaled = p.backdrop_reach_canvas_axes(2.0, vp, scaled_node);
+    let reach_unscaled = p.backdrop_reach_canvas(2.0);
+    assert!(
+        reach_scaled[0] > reach_unscaled * 3.0,
+        "scaled backdrop reach should reflect 4x node transform: {reach_scaled:?} vs {reach_unscaled}"
+    );
+
+    // When raw_m rounds down (p_c = 1000, n_cap = 256 -> raw_m = 104.356 -> m_2n = 104),
+    // the rounded lattice spans more than the nominal TILE_TEXELS + p_c.
+    let rounded = GlassParams {
+        size: [200.0, 200.0],
+        corner_radius: 0.0,
+        depth: 10.0,
+        refraction: 0.5,
+        dispersion: 0.0,
+        light: 0.0,
+        angle_deg: 0.0,
+        frost: 995.0,
+        bevel: 0.0,
+        reflection: 200.0,
+    };
+    let r_lattice = GlassLattice::new(rounded, 1.0);
+    assert_eq!(r_lattice.n_cap, 256);
+    assert_eq!(r_lattice.m_2n, 104);
+    let nominal_cap = 512.0 + rounded.padding_design();
+    assert!(
+        r_lattice.max_tile_displacement() > nominal_cap,
+        "rounded lattice span {} must exceed nominal {}",
+        r_lattice.max_tile_displacement(),
+        nominal_cap
+    );
+    let far = (r_lattice.max_tile_displacement() - 1.0) as f32;
+    let coord = tile_sample_coord(
+        0,
+        0,
+        far,
+        r_lattice.inv_cell_size_f32(),
+        r_lattice.half_n_minus_half(),
+    );
+    assert!(
+        coord.is_some(),
+        "far={far} should still land inside lattice"
+    );
+    let cell = coord.unwrap().0;
+    let covered = r_lattice.cell_range(0, 0..1, r_lattice.max_tile_displacement());
+    assert!(
+        covered.contains(&cell),
+        "cell_range {covered:?} must include reachable cell {cell}"
+    );
+}

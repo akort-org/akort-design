@@ -167,7 +167,12 @@ impl<'a> HaloWalker<'a> {
             self.visiting.remove(occ_id);
             return 0.0;
         }
-        let world_ts = compose_transform2d(parent_ts, node.transform);
+        let world_ts = self
+            .resolved
+            .world_transforms
+            .get(occ_id)
+            .copied()
+            .unwrap_or_else(|| compose_transform2d(parent_ts, node.transform));
 
         let mut has_layer_blur = false;
         let mut own_layer_blur_2x: f64 = 0.0;
@@ -223,8 +228,13 @@ impl<'a> HaloWalker<'a> {
                             bevel: glass.bevel,
                             reflection: glass.reflection,
                         };
-                        own_glass_2x =
-                            own_glass_2x.max(params.backdrop_reach_canvas(self.eff_scale));
+                        let vp = Transform2D {
+                            m00: self.eff_scale,
+                            m11: self.eff_scale,
+                            ..Transform2D::identity()
+                        };
+                        own_glass_2x = own_glass_2x
+                            .max(params.backdrop_reach_canvas_axes(self.eff_scale, vp, world_ts)[1]);
                     }
                 }
                 EffectKind::Exotic { .. } => {

@@ -1,6 +1,6 @@
 //! CPU progressive layer and background blur using `exact::progressive_blur`.
 
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 
 use tiny_skia::Pixmap;
 
@@ -18,11 +18,43 @@ use crate::raster::effects::{
 };
 use crate::raster::exact::lattice::{PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::progressive_blur::{
-    MAX_PROVEN_RADIUS_TEXELS, ProgressiveSharpGrid, ProgressiveTable, blur_bg_cells,
-    blur_layer_cells, div_exact, evaluate_texel,
+    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable, axes_bytes,
+    blur_pass_bg_into, blur_pass_layer_into, div_exact, evaluate_texel, prefix_sum_bytes,
 };
-use crate::raster::exact::store;
+use crate::raster::exact::{PASS_COUNT, store};
 use crate::raster::push_diagnostic_dedup_into;
+
+struct GuardedVec<T> {
+    data: Vec<T>,
+    _guard: MemoryReservation,
+}
+
+impl<T> Deref for GuardedVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.data
+    }
+}
+
+impl<T> DerefMut for GuardedVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+}
+
+struct GuardedCells {
+    cells: PictureCells,
+    guard: MemoryReservation,
+}
+
+impl GuardedCells {
+    fn into_guarded_vec(self) -> GuardedVec<[u8; 4]> {
+        GuardedVec {
+            data: self.cells.into_cells(),
+            _guard: self.guard,
+        }
+    }
+}
 
 fn weighed_exact(color: [f32; 4]) -> [f32; 4] {
     let alpha = color[3];
@@ -37,7 +69,52 @@ fn weighed_exact(color: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+fn checked_add_all(parts: &[Option<usize>]) -> Option<usize> {
+    parts
+        .iter()
+        .try_fold(0_usize, |acc, &part| acc.checked_add(part?))
+}
+
+fn finish_pass_means(sums: &[[u16; 4]], dst: &mut [[u8; 4]]) {
+    for (pixel, sum) in dst.iter_mut().zip(sums) {
+        *pixel = sum.map(|v| (v / PASS_COUNT as u16) as u8);
+    }
+}
+
 impl CpuTinySkiaBackend<'_> {
+    fn budget_overflow_err(&self) -> DesignError {
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: self.budget.limit_bytes() as u64,
+        }
+    }
+
+    fn alloc_guarded_vec<T: Clone>(&mut self, len: usize, fill: T) -> DesignResult<GuardedVec<T>> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let guard = self.try_reserve_evicting(bytes)?;
+        Ok(GuardedVec {
+            data: vec![fill; len],
+            _guard: guard,
+        })
+    }
+
+    fn alloc_guarded_cells(&mut self, axes: &[PictureAxis; 2]) -> DesignResult<GuardedCells> {
+        let bytes = PictureCells::cell_bytes(axes).ok_or_else(|| self.budget_overflow_err())?;
+        let guard = self.try_reserve_evicting(bytes)?;
+        Ok(GuardedCells {
+            cells: PictureCells::empty(axes),
+            guard,
+        })
+    }
+
+    fn reserve_checked(&mut self, bytes: Option<usize>) -> DesignResult<MemoryReservation> {
+        let bytes = bytes.ok_or_else(|| self.budget_overflow_err())?;
+        self.try_reserve_evicting(bytes)
+    }
+
     /// Fills an empty layer at `view` with `range` of `dl` blurred progressively in its own 1024-texel pictures.
     pub(in crate::raster::cpu) fn draw_progressive_blurred_layer(
         &mut self,
@@ -75,6 +152,11 @@ impl CpuTinySkiaBackend<'_> {
                 max: u64::from(MAX_RENDER_EDGE),
             });
         }
+        let _meta_res = self.reserve_checked(checked_add_all(&[
+            axes_bytes(&axes),
+            ProgressiveTable::estimate_bytes(&axes),
+            ProgressiveSharpGrid::estimate_bytes(&axis, &seen),
+        ]))?;
         let table = ProgressiveTable::new(&axis, &axes);
         let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &seen);
         let extent = if dl.commands[range.clone()].iter().any(reads_around) {
@@ -82,12 +164,33 @@ impl CpuTinySkiaBackend<'_> {
         } else {
             Extent::Read
         };
-        let pass_count = self.passes.range().len();
-        let _cells_res = self.try_reserve_evicting(PictureCells::bytes(&axes) * pass_count)?;
 
-        let mut blurred = Vec::with_capacity(pass_count);
-        for pass in self.passes.range() {
-            let cells = self.draw_pictures(
+        let pass_range = self.passes.range();
+        let multi_pass = pass_range.len() > 1;
+        let rows_count = (bottom - top) as usize;
+        let pixel_count = (width as usize)
+            .checked_mul(rows_count)
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let mut sums = if multi_pass {
+            Some(self.alloc_guarded_vec(pixel_count, [PASS_COUNT as u16 / 2; 4])?)
+        } else {
+            None
+        };
+        let cell_count = table.size[0]
+            .checked_mul(table.size[1])
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let nz_len = prefix_sum_bytes(table.size)
+            .map(|b| b / size_of::<u32>())
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let sharp_w = width + 2;
+        let sharp_h = (bottom - top) + 2;
+        let stride = table.size[0];
+        let rounding = self.rounding;
+
+        for pass in pass_range {
+            let mut cells = self.alloc_guarded_cells(&axes)?;
+            self.draw_pictures_into(
+                &mut cells.cells,
                 &axes,
                 (view, pass),
                 extent,
@@ -97,57 +200,51 @@ impl CpuTinySkiaBackend<'_> {
                     backend.replay_part(dl, range.clone(), picture, view, true)
                 },
             )?;
-            blurred.push(blur_layer_cells(
-                cells.cells(),
-                &axis,
-                &table,
-                pass,
-                self.rounding,
-            ));
-        }
+            let mut cells = cells.into_guarded_vec();
+            let mut p1 = self.alloc_guarded_vec(cell_count, [0_u8; 4])?;
+            let mut nz = self.alloc_guarded_vec(nz_len, 0_u32)?;
+            blur_pass_layer_into(&cells, &mut p1, &mut nz, &axis, &table, 0, pass, rounding);
+            blur_pass_layer_into(&p1, &mut cells, &mut nz, &axis, &table, 1, pass, rounding);
+            drop(nz);
+            drop(p1);
 
-        let sharp_w = width + 2;
-        let sharp_h = (bottom - top) + 2;
-        let mut sharp_passes = Vec::new();
-        let mut _sharp_guards = Vec::new();
-        if sharp_grid.any_sharp {
-            let saved = (self.passes, self.visible_rows.take());
-            let sharp_view = view.shifted(-1, top as i32 - 1);
-            let mut draw_sharp = || -> DesignResult<()> {
-                for pass in saved.0.range() {
-                    let (mut pix, res) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
+            let sharp_pass = if sharp_grid.any_sharp {
+                let saved = (self.passes, self.visible_rows.take());
+                let sharp_view = view.shifted(-1, top as i32 - 1);
+                let res = (|| -> DesignResult<(Pixmap, MemoryReservation)> {
+                    let (mut pix, guard) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
                     self.passes = Passes::One(pass);
                     self.show_rows_of(dl, sharp_view, sharp_h);
                     self.replay_part(dl, range.clone(), &mut pix, sharp_view, true)?;
-                    sharp_passes.push(pix);
-                    _sharp_guards.push(res);
-                }
-                Ok(())
+                    Ok((pix, guard))
+                })();
+                (self.passes, self.visible_rows) = saved;
+                Some(res?)
+            } else {
+                None
             };
-            let result = draw_sharp();
-            (self.passes, self.visible_rows) = saved;
-            result?;
-        }
 
-        let stride = table.size[0];
-        let (passes, rounding) = (self.passes, self.rounding);
-        let start_pass = passes.range().start;
-        let pixels = layer.data_mut().as_chunks_mut::<4>().0;
-        for row in top..bottom {
-            let local_row = (row - top) as usize;
-            let line = &mut pixels[(row * width) as usize..][..width as usize];
-            let cy = corner[1].wrapping_add_unsigned(row);
-            for (col, pixel) in line.iter_mut().enumerate() {
-                let cx = corner[0].wrapping_add_unsigned(col as u32);
-                *pixel = passes.mean(|pass| {
-                    let p_idx = pass - start_pass;
+            let sharp_slice = sharp_pass
+                .as_ref()
+                .map(|(pix, _)| pix.data().as_chunks::<4>().0);
+            let pixels = layer.data_mut().as_chunks_mut::<4>().0;
+            for row in top..bottom {
+                let local_row = (row - top) as usize;
+                let cy = corner[1].wrapping_add_unsigned(row);
+                let out_line = &mut pixels[(row * width) as usize..][..width as usize];
+                let sum_offset = local_row * width as usize;
+                for col in 0..width as usize {
+                    let cx = corner[0].wrapping_add_unsigned(col as u32);
                     let sharp_at = |dx: i32, dy: i32| -> [u8; 4] {
+                        let Some(sharp_slice) = sharp_slice else {
+                            return [0; 4];
+                        };
                         let sx = (col as i32 + 1 + dx) as usize;
                         let sy = (local_row as i32 + 1 + dy) as usize;
-                        sharp_passes[p_idx].data().as_chunks::<4>().0[sy * sharp_w as usize + sx]
+                        sharp_slice[sy * sharp_w as usize + sx]
                     };
                     let color = evaluate_texel(
-                        &blurred[p_idx],
+                        &cells,
                         stride,
                         &axis,
                         &axes,
@@ -159,12 +256,27 @@ impl CpuTinySkiaBackend<'_> {
                         rounding,
                         sharp_at,
                     );
-                    if color[3] <= 0.0 {
-                        return [0; 4];
+                    let stored = if color[3] <= 0.0 {
+                        [0; 4]
+                    } else {
+                        color.map(store)
+                    };
+                    if let Some(sums) = sums.as_deref_mut() {
+                        let slot = &mut sums[sum_offset + col];
+                        for (acc, byte) in slot.iter_mut().zip(stored) {
+                            *acc += u16::from(byte);
+                        }
+                    } else {
+                        out_line[col] = stored;
                     }
-                    color.map(store)
-                });
+                }
             }
+        }
+
+        if let Some(sums) = sums {
+            let pixels = layer.data_mut().as_chunks_mut::<4>().0;
+            let dst = &mut pixels[(top * width) as usize..][..pixel_count];
+            finish_pass_means(&sums, dst);
         }
         Ok(())
     }
@@ -202,6 +314,12 @@ impl CpuTinySkiaBackend<'_> {
                 max: u64::from(MAX_RENDER_EDGE),
             });
         }
+        let _meta_res = self.reserve_checked(checked_add_all(&[
+            axes_bytes(&axes),
+            ProgressiveTable::estimate_bytes(&axes),
+            ProgressiveSharpGrid::estimate_bytes(&axis, seen),
+            ProgressiveTable::box_limits_bytes(&axes),
+        ]))?;
         let table = ProgressiveTable::new(&axis, &axes);
         let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, seen);
         let edges = [[glass[0], glass[2]], [glass[1], glass[3]]];
@@ -213,71 +331,94 @@ impl CpuTinySkiaBackend<'_> {
         } else {
             self.redrawn(dl, view, blur, glass, below, [lattice, lattice])?
         };
-        let (blurred, sharp_origin, sharp_passes, _sharp_guards, is_opaque) = match redrawn {
-            Some(redrawn) => self.progressive_bg_redrawn(
+        let rendered = match redrawn {
+            Some(redrawn) => Some(self.progressive_bg_redrawn(
                 &redrawn,
                 view,
                 (&axis, &axes, &table, &limits, &sharp_grid),
                 region,
                 seen,
+            )?),
+            None => self.progressive_bg_canvas(
+                dl,
+                surfaces,
+                scratch,
+                blur,
+                (&axis, &axes, &table, &limits, &sharp_grid),
+                region,
+                seen,
             )?,
-            None => {
-                let Some(canvas) = self.progressive_bg_canvas(
-                    dl,
-                    surfaces,
-                    scratch,
-                    blur,
-                    (&axis, &axes, &table, &limits, &sharp_grid),
-                    seen,
-                )?
-                else {
-                    return Ok(None);
-                };
-                canvas
-            }
         };
+        Ok(rendered.map(|(pixels, res)| (region, pixels, res)))
+    }
 
-        let (mut pixels, res) = self.alloc_pixmap_evicting(region.width(), region.height())?;
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn accumulate_bg_pass(
+        cells: &[[u8; 4]],
+        axis: &ProgressiveAxis,
+        axes: &[PictureAxis; 2],
+        table: &ProgressiveTable,
+        sharp_grid: &ProgressiveSharpGrid,
+        sharp_origin: [i32; 2],
+        sharp_pix: Option<&Pixmap>,
+        seen: &[Range<i32>; 2],
+        pass: usize,
+        rounding: crate::ir::FigmaRounding,
+        is_opaque: bool,
+        mut sums: Option<&mut [[u16; 4]]>,
+        out: &mut [[u8; 4]],
+    ) {
         let stride = table.size[0];
-        let (passes, rounding) = (self.passes, self.rounding);
-        let start_pass = passes.range().start;
-        let width = pixels.width() as usize;
-        let out = pixels.data_mut().as_chunks_mut::<4>().0;
-        for ((row, y), out_row) in (0..).zip(seen[1].clone()).zip(out.chunks_exact_mut(width)) {
-            for ((col, x), pixel) in (0..).zip(seen[0].clone()).zip(out_row) {
-                *pixel = passes.mean(|pass| {
-                    let p_idx = pass - start_pass;
-                    let sharp_at = |dx: i32, dy: i32| -> [u8; 4] {
-                        let pix = &sharp_passes[p_idx];
-                        let (sw, sh) = (pix.width() as i32, pix.height() as i32);
-                        let sx = (x + dx - sharp_origin[0]).clamp(0, sw - 1) as usize;
-                        let sy = (y + dy - sharp_origin[1]).clamp(0, sh - 1) as usize;
-                        pix.data().as_chunks::<4>().0[sy * sw as usize + sx]
-                    };
-                    let mut color = evaluate_texel(
-                        &blurred[p_idx],
-                        stride,
-                        &axis,
-                        &axes,
-                        &sharp_grid,
-                        col,
-                        row,
-                        [x, y],
-                        pass,
-                        rounding,
-                        sharp_at,
-                    );
-                    if color[3] <= 0.0 {
+        let width = seen[0].len();
+        let sharp_info = sharp_pix.map(|pix| {
+            (
+                pix.data().as_chunks::<4>().0,
+                pix.width() as i32,
+                pix.height() as i32,
+            )
+        });
+        for (row, y) in seen[1].clone().enumerate() {
+            let row_base = row * width;
+            for (col, x) in seen[0].clone().enumerate() {
+                let sharp_at = |dx: i32, dy: i32| -> [u8; 4] {
+                    let Some((data, sw, sh)) = sharp_info else {
                         return [0; 4];
-                    }
+                    };
+                    let sx = (x + dx - sharp_origin[0]).clamp(0, sw - 1) as usize;
+                    let sy = (y + dy - sharp_origin[1]).clamp(0, sh - 1) as usize;
+                    data[sy * sw as usize + sx]
+                };
+                let mut color = evaluate_texel(
+                    cells,
+                    stride,
+                    axis,
+                    axes,
+                    sharp_grid,
+                    col,
+                    row,
+                    [x, y],
+                    pass,
+                    rounding,
+                    sharp_at,
+                );
+                let stored = if color[3] <= 0.0 {
+                    [0; 4]
+                } else {
                     if is_opaque {
                         color = weighed_exact(color);
                     }
                     color.map(store)
-                });
+                };
+                let idx = row_base + col;
+                if let Some(sums) = sums.as_deref_mut() {
+                    for (acc, byte) in sums[idx].iter_mut().zip(stored) {
+                        *acc += u16::from(byte);
+                    }
+                } else {
+                    out[idx] = stored;
+                }
             }
         }
-        Ok(Some((region, pixels, res)))
     }
 
     #[allow(clippy::type_complexity)]
@@ -286,35 +427,51 @@ impl CpuTinySkiaBackend<'_> {
         redrawn: &Redrawn,
         view: ReplayView,
         (axis, axes, table, limits, sharp_grid): (
-            &crate::raster::exact::progressive_blur::ProgressiveAxis,
+            &ProgressiveAxis,
             &[PictureAxis; 2],
             &ProgressiveTable,
-            &[Vec<[[i32; 2]; crate::raster::exact::PASS_COUNT]>; 2],
+            &[Vec<[[i32; 2]; PASS_COUNT]>; 2],
             &ProgressiveSharpGrid,
         ),
         region: PixelRegion,
         seen: &[Range<i32>; 2],
-    ) -> DesignResult<(
-        Vec<Vec<[u8; 4]>>,
-        [i32; 2],
-        Vec<Pixmap>,
-        Vec<MemoryReservation>,
-        bool,
-    )> {
+    ) -> DesignResult<(Pixmap, MemoryReservation)> {
         let edges = redrawn.edges;
         let clip = redrawn.turned.as_ref();
-        let pass_count = self.passes.range().len();
-        let _cells_res = self.try_reserve_evicting(PictureCells::bytes(axes) * pass_count)?;
-        let mut blurred = Vec::with_capacity(pass_count);
-        for pass in self.passes.range() {
-            let mut cells = PictureCells::empty(axes);
+        let pass_range = self.passes.range();
+        let multi_pass = pass_range.len() > 1;
+        let (mut pixels, res) = self.alloc_pixmap_evicting(region.width(), region.height())?;
+        let pixel_count = (region.width() as usize)
+            .checked_mul(region.height() as usize)
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let mut sums = if multi_pass {
+            Some(self.alloc_guarded_vec(pixel_count, [PASS_COUNT as u16 / 2; 4])?)
+        } else {
+            None
+        };
+        let cell_bytes =
+            PictureCells::cell_bytes(axes).ok_or_else(|| self.budget_overflow_err())?;
+        let cell_count = table.size[0]
+            .checked_mul(table.size[1])
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let nz_len = prefix_sum_bytes(table.size)
+            .map(|b| b / size_of::<u32>())
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let sharp_origin = [seen[0].start - 1, seen[1].start - 1];
+        let sharp_w = region.width() + 2;
+        let sharp_h = region.height() + 2;
+        let rounding = self.rounding;
+        let is_opaque = !redrawn.shows_beyond;
+
+        for pass in pass_range {
+            let mut cells = self.alloc_guarded_cells(axes)?;
             if redrawn.shows_beyond && !redrawn.backdrop.beyond.commands.is_empty() {
                 let kept = Kept {
                     wanted: Wanted::Border(edges),
                     below: None,
                 };
                 self.backdrop_cells_into(
-                    &mut cells,
+                    &mut cells.cells,
                     None,
                     &redrawn.backdrop.beyond,
                     axes,
@@ -327,7 +484,7 @@ impl CpuTinySkiaBackend<'_> {
                 below: None,
             };
             self.backdrop_cells_into(
-                &mut cells,
+                &mut cells.cells,
                 clip,
                 &redrawn.backdrop.below,
                 axes,
@@ -335,62 +492,79 @@ impl CpuTinySkiaBackend<'_> {
                 kept,
             )?;
             if let Some(list) = &redrawn.backdrop.inside {
-                let below_snap = cells.clone();
+                let snap_guard = self.try_reserve_evicting(cell_bytes)?;
+                let below_snap = cells.cells.clone();
                 let kept = Kept {
                     wanted: Wanted::Within(edges),
                     below: Some(&below_snap),
                 };
-                self.backdrop_cells_into(&mut cells, clip, list, axes, (view, pass), kept)?;
+                self.backdrop_cells_into(&mut cells.cells, clip, list, axes, (view, pass), kept)?;
+                drop(below_snap);
+                drop(snap_guard);
             }
-            let out = if redrawn.shows_beyond {
-                blur_bg_cells(cells.cells(), axis, table, limits, pass, self.rounding)
-            } else {
-                blur_layer_cells(cells.cells(), axis, table, pass, self.rounding)
-            };
-            blurred.push(out);
-        }
 
-        let sharp_origin = [seen[0].start - 1, seen[1].start - 1];
-        let mut sharp_passes = Vec::new();
-        let mut sharp_guards = Vec::new();
-        if sharp_grid.any_sharp {
-            let sharp_w = region.width() + 2;
-            let sharp_h = region.height() + 2;
-            let saved = (self.passes, self.visible_rows.take());
-            let strokes = std::mem::take(&mut self.stroke_cache);
-            let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
-            let boolean = self.boolean_cache.take();
-            let (left, top) = region.origin();
-            let sharp_view = view.shifted(left - 1, top - 1);
-            let mut draw_sharp = || -> DesignResult<()> {
-                for pass in saved.0.range() {
-                    let (mut pix, res) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
+            let mut cells = cells.into_guarded_vec();
+            let mut p1 = self.alloc_guarded_vec(cell_count, [0_u8; 4])?;
+            if redrawn.shows_beyond {
+                blur_pass_bg_into(&cells, &mut p1, axis, table, limits, 0, pass, rounding);
+                blur_pass_bg_into(&p1, &mut cells, axis, table, limits, 1, pass, rounding);
+            } else {
+                let mut nz = self.alloc_guarded_vec(nz_len, 0_u32)?;
+                blur_pass_layer_into(&cells, &mut p1, &mut nz, axis, table, 0, pass, rounding);
+                blur_pass_layer_into(&p1, &mut cells, &mut nz, axis, table, 1, pass, rounding);
+                drop(nz);
+            }
+            drop(p1);
+
+            let sharp_pass = if sharp_grid.any_sharp {
+                let saved = (self.passes, self.visible_rows.take());
+                let strokes = std::mem::take(&mut self.stroke_cache);
+                let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
+                let boolean = self.boolean_cache.take();
+                let (left, top) = region.origin();
+                let sharp_view = view.shifted(left - 1, top - 1);
+                let draw_res = (|| -> DesignResult<(Pixmap, MemoryReservation)> {
+                    let (mut pix, guard) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
                     self.passes = Passes::One(pass);
                     self.replay_in_box(&redrawn.backdrop.below, clip, &mut pix, sharp_view)?;
                     if let Some(list) = &redrawn.backdrop.inside {
                         self.replay_in_box(list, clip, &mut pix, sharp_view)?;
                     }
-                    sharp_passes.push(pix);
-                    sharp_guards.push(res);
-                }
-                Ok(())
+                    Ok((pix, guard))
+                })();
+                (self.passes, self.visible_rows) = saved;
+                (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
+                self.boolean_cache = boolean;
+                Some(draw_res?)
+            } else {
+                None
             };
-            let result = draw_sharp();
-            (self.passes, self.visible_rows) = saved;
-            (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
-            self.boolean_cache = boolean;
-            result?;
+
+            let out = pixels.data_mut().as_chunks_mut::<4>().0;
+            Self::accumulate_bg_pass(
+                &cells,
+                axis,
+                axes,
+                table,
+                sharp_grid,
+                sharp_origin,
+                sharp_pass.as_ref().map(|(pix, _)| pix),
+                seen,
+                pass,
+                rounding,
+                is_opaque,
+                sums.as_deref_mut(),
+                out,
+            );
         }
-        Ok((
-            blurred,
-            sharp_origin,
-            sharp_passes,
-            sharp_guards,
-            !redrawn.shows_beyond,
-        ))
+
+        if let Some(sums) = sums {
+            finish_pass_means(&sums, pixels.data_mut().as_chunks_mut::<4>().0);
+        }
+        Ok((pixels, res))
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn progressive_bg_canvas(
         &mut self,
         dl: &DisplayList,
@@ -398,22 +572,15 @@ impl CpuTinySkiaBackend<'_> {
         scratch: Option<Scratch<'_>>,
         blur: &ResolvedBgBlur,
         (axis, axes, table, limits, sharp_grid): (
-            &crate::raster::exact::progressive_blur::ProgressiveAxis,
+            &ProgressiveAxis,
             &[PictureAxis; 2],
             &ProgressiveTable,
-            &[Vec<[[i32; 2]; crate::raster::exact::PASS_COUNT]>; 2],
+            &[Vec<[[i32; 2]; PASS_COUNT]>; 2],
             &ProgressiveSharpGrid,
         ),
+        out_region: PixelRegion,
         seen: &[Range<i32>; 2],
-    ) -> DesignResult<
-        Option<(
-            Vec<Vec<[u8; 4]>>,
-            [i32; 2],
-            Vec<Pixmap>,
-            Vec<MemoryReservation>,
-            bool,
-        )>,
-    > {
+    ) -> DesignResult<Option<(Pixmap, MemoryReservation)>> {
         let view = surfaces.view();
         let corner = view.frame.texel();
         let (width, height) = surfaces.size();
@@ -421,6 +588,7 @@ impl CpuTinySkiaBackend<'_> {
             corner[0]..corner[0].saturating_add_unsigned(width),
             corner[1]..corner[1].saturating_add_unsigned(height),
         ];
+        let _coords_res = self.reserve_checked(ProgressiveTable::canvas_samples_bytes(axes))?;
         let (coords, mut reads) = ProgressiveTable::canvas_samples(axis, axes, &held);
         if sharp_grid.any_sharp {
             for dim in 0..2 {
@@ -465,12 +633,13 @@ impl CpuTinySkiaBackend<'_> {
         }
 
         let [cw, ch] = table.size;
-        let pass_count = self.passes.range().len();
-        let _cells_res = self.try_reserve_evicting(PictureCells::bytes(axes) * (pass_count + 1))?;
+        let cell_count = cw
+            .checked_mul(ch)
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let mut src = self.alloc_guarded_vec(cell_count, [0_u8; 4])?;
         let canvas_data = canvas_pix.data().as_chunks::<4>().0;
         let [ox, oy] = [reads[0].start, reads[1].start];
         let [sw, sh] = [size[0] as i32, size[1] as i32];
-        let mut src = vec![[0_u8; 4]; cw * ch];
         for cy in 0..ch {
             let ty = coords[1][cy];
             if ty == i32::MIN {
@@ -492,35 +661,93 @@ impl CpuTinySkiaBackend<'_> {
                 }
             }
         }
+        let sharp_canvas = if sharp_grid.any_sharp {
+            Some((canvas_pix, canvas_res))
+        } else {
+            drop(canvas_pix);
+            drop(canvas_res);
+            None
+        };
 
-        let mut blurred = Vec::with_capacity(pass_count);
-        for pass in self.passes.range() {
-            let out = if blur.is_upright {
-                blur_bg_cells(&src, axis, table, limits, pass, self.rounding)
-            } else {
-                blur_layer_cells(&src, axis, table, pass, self.rounding)
-            };
-            blurred.push(out);
-        }
+        let pass_range = self.passes.range();
+        let multi_pass = pass_range.len() > 1;
+        let (mut pixels, res) =
+            self.alloc_pixmap_evicting(out_region.width(), out_region.height())?;
+        let pixel_count = (out_region.width() as usize)
+            .checked_mul(out_region.height() as usize)
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let mut sums = if multi_pass {
+            Some(self.alloc_guarded_vec(pixel_count, [PASS_COUNT as u16 / 2; 4])?)
+        } else {
+            None
+        };
+        let mut p1 = self.alloc_guarded_vec(cell_count, [0_u8; 4])?;
+        let mut out_buf = if multi_pass {
+            Some(self.alloc_guarded_vec(cell_count, [0_u8; 4])?)
+        } else {
+            None
+        };
+        let mut nz = if !blur.is_upright {
+            let nz_len = prefix_sum_bytes(table.size)
+                .map(|b| b / size_of::<u32>())
+                .ok_or_else(|| self.budget_overflow_err())?;
+            Some(self.alloc_guarded_vec(nz_len, 0_u32)?)
+        } else {
+            None
+        };
+        let rounding = self.rounding;
+        let is_opaque = page.is_weighed_by_alpha();
 
-        let mut sharp_passes = Vec::new();
-        let mut sharp_guards = Vec::new();
-        if sharp_grid.any_sharp {
-            for idx in 0..pass_count {
-                if idx + 1 == pass_count {
-                    sharp_passes.push(canvas_pix);
-                    sharp_guards.push(canvas_res);
-                    break;
+        for pass in pass_range {
+            let blurred: &[[u8; 4]] = if let Some(out_cells) = out_buf.as_deref_mut() {
+                if let Some(nz) = nz.as_deref_mut() {
+                    blur_pass_layer_into(&src, &mut p1, nz, axis, table, 0, pass, rounding);
+                    blur_pass_layer_into(&p1, out_cells, nz, axis, table, 1, pass, rounding);
+                } else {
+                    blur_pass_bg_into(&src, &mut p1, axis, table, limits, 0, pass, rounding);
+                    blur_pass_bg_into(&p1, out_cells, axis, table, limits, 1, pass, rounding);
                 }
-                sharp_passes.push(canvas_pix.clone());
-            }
+                out_cells
+            } else {
+                if let Some(nz) = nz.as_deref_mut() {
+                    blur_pass_layer_into(&src, &mut p1, nz, axis, table, 0, pass, rounding);
+                    blur_pass_layer_into(&p1, &mut src, nz, axis, table, 1, pass, rounding);
+                } else {
+                    blur_pass_bg_into(&src, &mut p1, axis, table, limits, 0, pass, rounding);
+                    blur_pass_bg_into(&p1, &mut src, axis, table, limits, 1, pass, rounding);
+                }
+                &src
+            };
+            let out_pixels = pixels.data_mut().as_chunks_mut::<4>().0;
+            Self::accumulate_bg_pass(
+                blurred,
+                axis,
+                axes,
+                table,
+                sharp_grid,
+                [ox, oy],
+                sharp_canvas.as_ref().map(|(pix, _)| pix),
+                seen,
+                pass,
+                rounding,
+                is_opaque,
+                sums.as_deref_mut(),
+                out_pixels,
+            );
         }
-        Ok(Some((
-            blurred,
-            [ox, oy],
-            sharp_passes,
-            sharp_guards,
-            page.is_weighed_by_alpha(),
-        )))
+
+        drop(nz);
+        drop(out_buf);
+        drop(p1);
+        drop(src);
+        drop(sharp_canvas);
+        if let Some(sums) = sums {
+            finish_pass_means(&sums, pixels.data_mut().as_chunks_mut::<4>().0);
+        }
+        Ok(Some((pixels, res)))
     }
 }
+
+#[cfg(test)]
+#[path = "progressive_tests.rs"]
+mod tests;

@@ -337,3 +337,99 @@ fn progressive_blur_narrowed_diagnostics_and_svg_export() {
         );
     }
 }
+
+#[test]
+fn progressive_layer_blur_enforces_peak_memory_budget() {
+    let mut board = NodeRecord {
+        id: NodeId::new("board"),
+        kind: NodeKind::Frame,
+        name: "board".to_owned(),
+        is_artboard: true,
+        clips_content: true,
+        blend_mode: BlendMode::PassThrough,
+        width: 512.0,
+        height: 512.0,
+        children: vec![NodeId::new("outer")],
+        ..NodeRecord::default()
+    };
+    board.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+            token_ref: None,
+        },
+    });
+    let mut outer = NodeRecord {
+        id: NodeId::new("outer"),
+        kind: NodeKind::Frame,
+        name: "outer".to_owned(),
+        blend_mode: BlendMode::PassThrough,
+        width: 512.0,
+        height: 512.0,
+        children: vec![NodeId::new("pf")],
+        ..NodeRecord::default()
+    };
+    outer.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 0.25 },
+    });
+    let mut pf = NodeRecord {
+        id: NodeId::new("pf"),
+        kind: NodeKind::Rectangle,
+        name: "pf".to_owned(),
+        blend_mode: BlendMode::PassThrough,
+        width: 512.0,
+        height: 512.0,
+        ..NodeRecord::default()
+    };
+    pf.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(0.2, 0.4, 0.8, 1.0),
+            token_ref: None,
+        },
+    });
+    pf.effects
+        .push(progressive_effect(false, 0.0, 1.0, [0.5, 0.0], [0.5, 1.0]));
+
+    let mut doc = AkDesignDocument::default();
+    doc.nodes.insert(board.id.clone(), board);
+    doc.nodes.insert(outer.id.clone(), outer);
+    doc.nodes.insert(pf.id.clone(), pf);
+    let assets = EmptyAssetStore;
+    let shaper = CosmicTextShaper::new();
+    let icons = LucideIconResolver::new();
+    // Inside outer blur's 256x256 picture, single-pass progressive table is ~1.1 MiB; real peak (cells+p1+nz) exceeds 7.6 MB while old 2x charge stayed under 7.2 MB.
+    let tight_budget = akort_design::limits::RequestMemoryBudget::new(7_600_000);
+    let opts = RasterOptions {
+        scale: 1.0,
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget: tight_budget,
+        backend: RenderBackend::Cpu,
+        ..RasterOptions::default()
+    };
+    let res = Rasterizer::new_with_cosmic_shaper(
+        &doc,
+        &ResolvedView::default(),
+        &assets,
+        &shaper,
+        &icons,
+    )
+    .render_node(&NodeId::new("board"), &opts);
+    assert!(
+        matches!(
+            res,
+            Err(akort_design::error::DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            })
+        ),
+        "expected MAX_PEAK_REQUEST_BYTES LimitExceeded under 7.6 MB budget, got: {:?}",
+        res.map(|o| (o.image.width, o.image.height, opts.budget.peak_bytes()))
+    );
+}

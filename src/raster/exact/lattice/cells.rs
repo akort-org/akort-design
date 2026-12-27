@@ -35,6 +35,12 @@ fn level_over(read: Pixel16, ground: Pixel, mode: FigmaRounding) -> [u32; 4] {
 type Pixel16 = [u32; 4];
 
 impl PictureCells {
+    /// Exact byte size of one pass's cell table for `axes`, or `None` on overflow.
+    pub fn cell_bytes(axes: &[PictureAxis; 2]) -> Option<usize> {
+        let [across, down] = axes.each_ref().map(|axis| axis.cells as usize);
+        across.checked_mul(down)?.checked_mul(size_of::<Pixel>())
+    }
+
     /// Bytes that the cells of two axes take, with those that a blur works in.
     pub fn bytes(axes: &[PictureAxis; 2]) -> usize {
         let [across, down] = axes.each_ref().map(|axis| axis.cells as usize);
@@ -57,6 +63,10 @@ impl PictureCells {
 
     pub fn cells_mut(&mut self) -> &mut [[u8; 4]] {
         &mut self.cells
+    }
+
+    pub fn into_cells(self) -> Vec<[u8; 4]> {
+        self.cells
     }
 
     /// Writes the cells of an area of one part over those `below`; `texel` is the picture of `pass` at a column and a row.

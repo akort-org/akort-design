@@ -80,17 +80,24 @@ fn divided_store(acc: [f32; 4], wsum: f32) -> [u8; 4] {
     })
 }
 
-/// One directional pass of variable-radius progressive layer blur (premul RGBA, zero outside tile).
-pub fn blur_pass_layer(
+/// One directional pass of variable-radius progressive layer blur into caller-owned `dst` and prefix-sum `nz`.
+#[allow(clippy::too_many_arguments)]
+pub fn blur_pass_layer_into(
     src: &[[u8; 4]],
+    dst: &mut [[u8; 4]],
+    nz: &mut [u32],
     axis: &ProgressiveAxis,
     table: &ProgressiveTable,
     pass_stage: usize,
     pass: usize,
     mode: FigmaRounding,
-) -> Vec<[u8; 4]> {
+) {
     let [width, height] = table.size;
-    let mut out = vec![[0_u8; 4]; width * height];
+    let total = width * height;
+    let stride_nz = width + 1;
+    assert_eq!(src.len(), total);
+    assert_eq!(dst.len(), total);
+    assert_eq!(nz.len(), (height + 1) * stride_nz);
     let [vx, vy] = axis.pass_direction(pass_stage);
     let is_horiz = vy == 0.0;
     let is_vert = vx == 0.0;
@@ -98,12 +105,12 @@ pub fn blur_pass_layer(
     let lut: [f32; 256] = std::array::from_fn(|b| sampled(b as u32 * SHARE_ONE * SHARE_ONE, mode));
 
     // 2D prefix sum of nonzero pixels to skip all-zero tap windows in O(1) for upright and slanted passes.
-    let stride_nz = width + 1;
-    let mut nz = vec![0_u32; (height + 1) * stride_nz];
+    nz[..stride_nz].fill(0);
     for cy in 0..height {
         let mut row_acc = 0_u32;
         let prev = cy * stride_nz;
         let curr = (cy + 1) * stride_nz;
+        nz[curr] = 0;
         for cx in 0..width {
             row_acc += u32::from(src[cy * width + cx] != [0; 4]);
             nz[curr + cx + 1] = nz[prev + cx + 1] + row_acc;
@@ -124,7 +131,7 @@ pub fn blur_pass_layer(
             let r = table.radius_at_cell(axis, cx, cy, pass);
             let dst_idx = cy * width + cx;
             if r <= 1.0 {
-                out[dst_idx] = src[dst_idx];
+                dst[dst_idx] = src[dst_idx];
                 continue;
             }
             let max_j = ((r.ceil() as i32) - 1).min(MAX_TAPS as i32);
@@ -132,12 +139,14 @@ pub fn blur_pass_layer(
                 let x0 = (cx as i32 - max_j).max(bx[0]) as usize;
                 let x1 = (cx as i32 + max_j + 1).min(bx[1]) as usize;
                 if !has_any(x0, cy, x1, cy + 1) {
+                    dst[dst_idx] = [0; 4];
                     continue;
                 }
             } else if is_vert {
                 let y0 = (cy as i32 - max_j).max(by[0]) as usize;
                 let y1 = (cy as i32 + max_j + 1).min(by[1]) as usize;
                 if !has_any(cx, y0, cx + 1, y1) {
+                    dst[dst_idx] = [0; 4];
                     continue;
                 }
             } else {
@@ -148,6 +157,7 @@ pub fn blur_pass_layer(
                 let y0 = (cy as i32 - pad_y).max(by[0]) as usize;
                 let y1 = (cy as i32 + pad_y + 1).min(by[1]) as usize;
                 if !has_any(x0, y0, x1, y1) {
+                    dst[dst_idx] = [0; 4];
                     continue;
                 }
             }
@@ -204,9 +214,24 @@ pub fn blur_pass_layer(
                 }
                 wsum += 2.0 * wj;
             }
-            out[dst_idx] = divided_store(acc, wsum);
+            dst[dst_idx] = divided_store(acc, wsum);
         }
     }
+}
+
+/// One directional pass of variable-radius progressive layer blur (premul RGBA, zero outside tile).
+pub fn blur_pass_layer(
+    src: &[[u8; 4]],
+    axis: &ProgressiveAxis,
+    table: &ProgressiveTable,
+    pass_stage: usize,
+    pass: usize,
+    mode: FigmaRounding,
+) -> Vec<[u8; 4]> {
+    let [width, height] = table.size;
+    let mut out = vec![[0_u8; 4]; width * height];
+    let mut nz = vec![0_u32; (height + 1) * (width + 1)];
+    blur_pass_layer_into(src, &mut out, &mut nz, axis, table, pass_stage, pass, mode);
     out
 }
 
@@ -218,22 +243,31 @@ pub fn blur_layer_cells(
     pass: usize,
     mode: FigmaRounding,
 ) -> Vec<[u8; 4]> {
-    let p1 = blur_pass_layer(src, axis, table, 0, pass, mode);
-    blur_pass_layer(&p1, axis, table, 1, pass, mode)
+    let [width, height] = table.size;
+    let mut p1 = vec![[0_u8; 4]; width * height];
+    let mut out = vec![[0_u8; 4]; width * height];
+    let mut nz = vec![0_u32; (height + 1) * (width + 1)];
+    blur_pass_layer_into(src, &mut p1, &mut nz, axis, table, 0, pass, mode);
+    blur_pass_layer_into(&p1, &mut out, &mut nz, axis, table, 1, pass, mode);
+    out
 }
 
-/// One directional pass of variable-radius boxed progressive background blur.
-pub fn blur_pass_bg(
+/// One directional pass of variable-radius boxed progressive background blur into caller-owned `dst`.
+#[allow(clippy::too_many_arguments)]
+pub fn blur_pass_bg_into(
     src: &[[u8; 4]],
+    dst: &mut [[u8; 4]],
     axis: &ProgressiveAxis,
     table: &ProgressiveTable,
     limits: &[Vec<[[i32; 2]; PASS_COUNT]>; 2],
     pass_stage: usize,
     pass: usize,
     mode: FigmaRounding,
-) -> Vec<[u8; 4]> {
+) {
     let [width, height] = table.size;
-    let mut out = vec![[0_u8; 4]; width * height];
+    let total = width * height;
+    assert_eq!(src.len(), total);
+    assert_eq!(dst.len(), total);
     let [vx, vy] = axis.pass_direction(pass_stage);
     let is_horiz = vy == 0.0;
     let is_vert = vx == 0.0;
@@ -264,7 +298,7 @@ pub fn blur_pass_bg(
             let r = table.radius_at_cell(axis, cx, cy, pass);
             let dst_idx = cy * width + cx;
             if r <= 1.0 {
-                out[dst_idx] = divided_store(center, 1.0);
+                dst[dst_idx] = divided_store(center, 1.0);
                 continue;
             }
             let max_j = ((r.ceil() as i32) - 1).min(MAX_TAPS as i32);
@@ -342,9 +376,24 @@ pub fn blur_pass_bg(
                     }
                 }
             }
-            out[dst_idx] = divided_store(acc, wsum);
+            dst[dst_idx] = divided_store(acc, wsum);
         }
     }
+}
+
+/// One directional pass of variable-radius boxed progressive background blur.
+pub fn blur_pass_bg(
+    src: &[[u8; 4]],
+    axis: &ProgressiveAxis,
+    table: &ProgressiveTable,
+    limits: &[Vec<[[i32; 2]; PASS_COUNT]>; 2],
+    pass_stage: usize,
+    pass: usize,
+    mode: FigmaRounding,
+) -> Vec<[u8; 4]> {
+    let [width, height] = table.size;
+    let mut out = vec![[0_u8; 4]; width * height];
+    blur_pass_bg_into(src, &mut out, axis, table, limits, pass_stage, pass, mode);
     out
 }
 
@@ -357,8 +406,12 @@ pub fn blur_bg_cells(
     pass: usize,
     mode: FigmaRounding,
 ) -> Vec<[u8; 4]> {
-    let p1 = blur_pass_bg(src, axis, table, limits, 0, pass, mode);
-    blur_pass_bg(&p1, axis, table, limits, 1, pass, mode)
+    let [width, height] = table.size;
+    let mut p1 = vec![[0_u8; 4]; width * height];
+    let mut out = vec![[0_u8; 4]; width * height];
+    blur_pass_bg_into(src, &mut p1, axis, table, limits, 0, pass, mode);
+    blur_pass_bg_into(&p1, &mut out, axis, table, limits, 1, pass, mode);
+    out
 }
 
 /// Evaluates one blurred cell step (identical to `PictureCells::evaluate`).

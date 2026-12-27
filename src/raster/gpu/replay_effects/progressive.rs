@@ -20,8 +20,9 @@ use super::passes::{
 };
 use super::picture::{Held, PictureWindow, draw_pictures, draw_pictures_into};
 use super::redrawn::{Redrawn, flat_cells};
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlurKernel, FigmaRounding};
+use crate::limits::{MAX_RENDER_EDGE, MemoryReservation};
 use crate::raster::display_list::{
     BgBlurSpec, DisplayList, PathData, PathFillRule, ProgressiveBlurSpec,
 };
@@ -30,7 +31,7 @@ use crate::raster::effects::{
 };
 use crate::raster::exact::lattice::{CanvasStep, PictureAxis, PicturePart, TILE_TEXELS, Wanted};
 use crate::raster::exact::progressive_blur::{
-    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable,
+    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable, axes_bytes,
 };
 use crate::raster::exact::{PASS_COUNT, store};
 use crate::raster::push_diagnostic_dedup_into;
@@ -133,6 +134,33 @@ impl ProgressivePipelines {
             show_bg,
         }
     }
+}
+
+fn check_progressive_cells_edge(axes: &[PictureAxis; 2]) -> DesignResult<()> {
+    let max_cells = axes[0].cells.max(axes[1].cells);
+    if max_cells > MAX_RENDER_EDGE {
+        return Err(DesignError::LimitExceeded {
+            limit: "progressive_blur_cells_edge",
+            actual: u64::from(max_cells),
+            max: u64::from(MAX_RENDER_EDGE),
+        });
+    }
+    Ok(())
+}
+
+fn reserve_host_checked(
+    session: &GpuReplaySession<'_>,
+    parts: &[Option<usize>],
+) -> DesignResult<MemoryReservation> {
+    let bytes = parts
+        .iter()
+        .try_fold(0_usize, |acc, &part| acc.checked_add(part?))
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: session.budget.limit_bytes() as u64,
+        })?;
+    session.budget.try_reserve(bytes)
 }
 
 fn upload_slice(
@@ -243,6 +271,12 @@ pub(super) fn blur_progressive_cells(
         }
         (rects, texels)
     };
+    let rect_slots = axes[0]
+        .parts
+        .len()
+        .checked_mul(axes[1].parts.len())
+        .and_then(|n| n.checked_mul(2 * size_of::<[u32; 4]>()));
+    let _rects_res = reserve_host_checked(session, &[rect_slots])?;
     let (pass1_rects, pass1_texels) = build_rects(pad1);
     let (pass2_rects, pass2_texels) = build_rects([0, 0]);
     let loads1 = table.avg_loads_in(axis, &pass1_rects);
@@ -445,6 +479,15 @@ pub fn draw_progressive_blurred_layer<'a>(
         push_diagnostic_dedup_into(session.diagnostics, progressive_radius_cap_diagnostic());
     }
     let axes = axis.picture_axes(&root_seen);
+    check_progressive_cells_edge(&axes)?;
+    let _meta_res = reserve_host_checked(
+        session,
+        &[
+            axes_bytes(&axes),
+            ProgressiveTable::estimate_bytes(&axes),
+            ProgressiveSharpGrid::estimate_bytes(&axis, &root_seen),
+        ],
+    )?;
     let table = ProgressiveTable::new(&axis, &axes);
     let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &root_seen);
 
@@ -622,6 +665,16 @@ pub(super) fn apply_progressive_bg(
         push_diagnostic_dedup_into(session.diagnostics, progressive_radius_cap_diagnostic());
     }
     let axes = axis.picture_axes(&root_seen);
+    check_progressive_cells_edge(&axes)?;
+    let _meta_res = reserve_host_checked(
+        session,
+        &[
+            axes_bytes(&axes),
+            ProgressiveTable::estimate_bytes(&axes),
+            ProgressiveSharpGrid::estimate_bytes(&axis, &root_seen),
+            ProgressiveTable::box_limits_bytes(&axes),
+        ],
+    )?;
     let table = ProgressiveTable::new(&axis, &axes);
     let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &root_seen);
     let edges = [0, 1].map(|dim| [dim, dim + 2].map(|at| glass[at] + f64::from(origin[dim])));
@@ -744,6 +797,8 @@ pub(super) fn apply_progressive_bg(
         let on_root = |at: i64| at as i32 + origin[dim];
         on_root(held.min[dim])..on_root(held.max[dim])
     });
+    let _coords_res =
+        reserve_host_checked(session, &[ProgressiveTable::canvas_samples_bytes(&axes)])?;
     let (coords, mut reads) = ProgressiveTable::canvas_samples(&axis, &axes, &held_root);
     if sharp_grid.any_sharp {
         for dim in 0..2 {

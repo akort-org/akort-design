@@ -2,14 +2,38 @@
 
 use std::ops::Range;
 
-use super::lattice::{CanvasStep, Lattice, PictureAxis, SHARE_ONE, TILE_TEXELS};
+use super::lattice::{CanvasStep, Lattice, PictureAxis, PicturePart, SHARE_ONE, TILE_TEXELS};
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use crate::ir::BlurKernel;
 
 mod blur;
 pub use blur::{
-    blur_bg_cells, blur_layer_cells, blur_pass_bg, blur_pass_layer, evaluate_texel, sample_cells,
+    blur_bg_cells, blur_layer_cells, blur_pass_bg, blur_pass_bg_into, blur_pass_layer,
+    blur_pass_layer_into, evaluate_texel, sample_cells,
 };
+
+/// Exact byte size of the 2D nonzero prefix-sum scratch table used by `blur_pass_layer_into`.
+pub fn prefix_sum_bytes(size: [usize; 2]) -> Option<usize> {
+    size[0]
+        .checked_add(1)?
+        .checked_mul(size[1].checked_add(1)?)?
+        .checked_mul(size_of::<u32>())
+}
+
+/// Exact heap byte size of two `PictureAxis` step and part vectors.
+pub fn axes_bytes(axes: &[PictureAxis; 2]) -> Option<usize> {
+    let steps = axes[0]
+        .steps
+        .len()
+        .checked_add(axes[1].steps.len())?
+        .checked_mul(size_of::<CanvasStep>())?;
+    let parts = axes[0]
+        .parts
+        .len()
+        .checked_add(axes[1].parts.len())?
+        .checked_mul(size_of::<PicturePart>())?;
+    steps.checked_add(parts)
+}
 
 /// Unreduced lattice picture side in texels.
 pub const PROGRESSIVE_PICTURE_TEXELS: i64 = 1024;
@@ -407,6 +431,25 @@ pub struct ProgressiveTable {
 }
 
 impl ProgressiveTable {
+    /// Exact heap byte size of a `ProgressiveTable` for `axes`, or `None` on overflow.
+    pub fn estimate_bytes(axes: &[PictureAxis; 2]) -> Option<usize> {
+        let total = (axes[0].cells as usize).checked_add(axes[1].cells as usize)?;
+        let per_cell = size_of::<[f32; PASS_COUNT]>() + size_of::<[i32; 2]>();
+        total.checked_mul(per_cell)
+    }
+
+    /// Exact heap byte size of `box_limits(axes, _)` vectors, or `None` on overflow.
+    pub fn box_limits_bytes(axes: &[PictureAxis; 2]) -> Option<usize> {
+        let total = (axes[0].cells as usize).checked_add(axes[1].cells as usize)?;
+        total.checked_mul(size_of::<[[i32; 2]; PASS_COUNT]>())
+    }
+
+    /// Exact heap byte size of `canvas_samples(axis, axes, _)` coordinate vectors, or `None` on overflow.
+    pub fn canvas_samples_bytes(axes: &[PictureAxis; 2]) -> Option<usize> {
+        let total = (axes[0].cells as usize).checked_add(axes[1].cells as usize)?;
+        total.checked_mul(size_of::<i32>())
+    }
+
     pub fn new(axis: &ProgressiveAxis, axes: &[PictureAxis; 2]) -> Self {
         let h = axis.cell_texels();
         let half = axis.cells as f64 / 2.0;
@@ -556,6 +599,25 @@ pub struct ProgressiveSharpGrid {
 }
 
 impl ProgressiveSharpGrid {
+    /// Upper-bound heap byte size of `ProgressiveSharpGrid::new(axis, _, seen)`, or `None` on overflow.
+    pub fn estimate_bytes(axis: &ProgressiveAxis, seen: &[Range<i32>; 2]) -> Option<usize> {
+        if seen[0].is_empty() || seen[1].is_empty() || axis.inside >= TILE_TEXELS {
+            return Some(size_of::<u32>());
+        }
+        let tile_span = |dim: usize| -> usize {
+            let t0 = i64::from(seen[dim].start).div_euclid(TILE_TEXELS);
+            let t1 = ceil_div(i64::from(seen[dim].end), TILE_TEXELS);
+            (t1 - t0).max(1) as usize
+        };
+        let tile_bytes = tile_span(0)
+            .checked_mul(tile_span(1))?
+            .checked_mul(size_of::<u32>())?;
+        let seen_len = seen[0].len().checked_add(seen[1].len())?;
+        let sub_bytes =
+            seen_len.checked_mul(size_of::<[CanvasStep; 2]>() + size_of::<[f32; 2]>())?;
+        tile_bytes.checked_add(sub_bytes)
+    }
+
     pub fn new(axis: &ProgressiveAxis, axes: &[PictureAxis; 2], seen: &[Range<i32>; 2]) -> Self {
         if seen[0].is_empty() || seen[1].is_empty() || axis.inside >= TILE_TEXELS {
             return Self {

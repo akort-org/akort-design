@@ -263,11 +263,9 @@ fn wavering_strokes_match_between_cpu_and_gpu_by_straight_bytes() {
 }
 
 #[test]
+#[ignore = "needs Figma's export in /tmp/figma-oracle/exact-color/oracle/oracle-export-3"]
 fn oracle3_e1_effects_wavering_cells_match_research_table_at_1x_to_4x() {
     let fig_path = Path::new("/tmp/figma-oracle/exact-color/oracle/oracle-export-3/source.fig");
-    if !fig_path.exists() {
-        return;
-    }
     let bytes = std::fs::read(fig_path).expect("read oracle3 source.fig");
     let (doc, _assets) = import_fig(&bytes).expect("import oracle3 source.fig");
     let assets = TestAssets::default();

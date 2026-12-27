@@ -348,3 +348,206 @@ fn texture_hash_independent_rule_identities_hold() {
         );
     });
 }
+
+#[test]
+fn texture_negative_scene_coords_moved_onto_canvas_renders_and_matches() {
+    if !require_gpu_or_skip("texture_negative_scene_coords_moved_onto_canvas_renders_and_matches") {
+        return;
+    }
+    // 1. Direct DisplayList: textured source at [-40, -40, -10, -10] moved onto canvas by viewport_ts (+60, +60).
+    let budget = RequestMemoryBudget::default();
+    let mut b = DisplayListBuilder::new(
+        [-60.0, -60.0, 80.0, 80.0],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget.clone(),
+    )
+    .unwrap();
+    let rect_path = tiny_skia::PathBuilder::from_rect(
+        tiny_skia::Rect::from_xywh(0.0, 0.0, 30.0, 30.0).unwrap(),
+    );
+    let pid = b
+        .push_path(PathData::from_tiny_skia_path(&rect_path))
+        .unwrap();
+    let ts = Transform2D {
+        m02: -40.0,
+        m12: -40.0,
+        ..Transform2D::identity()
+    };
+    let push = b
+        .push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: None,
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    b.mark_texture_layer(
+        push,
+        TextureSpec {
+            transform: ts,
+            node_size: [30.0, 30.0],
+            noise_size: [4.0, 4.0],
+            radius: 4.0,
+            clip_to_shape: false,
+        },
+    )
+    .unwrap();
+    b.push_cmd(PaintCmd::FillPath {
+        path: pid,
+        fill_rule: PathFillRule::NonZero,
+        transform: ts,
+        node_size: [30.0, 30.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(0.9, 0.1, 0.2, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    let dl = b.finish();
+
+    let viewport_ts = Transform2D {
+        m02: 60.0,
+        m12: 60.0,
+        ..Transform2D::identity()
+    };
+    let ctx = GpuContext::new_headless_blocking().unwrap();
+    let pipes = GpuPipelines::new(&ctx.device);
+    let mut pool = TexturePool::new(&ctx);
+    let mut images = GpuImageCache::new(&ctx);
+    let assets = TestAssets::default();
+    let mut gpu_diags = Vec::new();
+    let target = GpuReplayTarget {
+        viewport_ts,
+        eff_scale: 1.0,
+        target_size: [80, 80],
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        rounding: FigmaRounding::Export,
+        look: BlurLook::DEFAULT,
+    };
+    let (gpu_px, gpu_res) = render_display_list_to_rgba_blocking(
+        GpuReplayResources {
+            ctx: &ctx,
+            pipes: &pipes,
+            pool: &mut pool,
+            images: &mut images,
+            assets: &assets,
+            budget: &budget,
+        },
+        &dl,
+        target,
+        &mut gpu_diags,
+    )
+    .unwrap();
+    let gpu_img = RgbaImage {
+        width: 80,
+        height: 80,
+        pixels: gpu_px,
+        budget_guard: ReservationHandle::from_reservation(gpu_res),
+    };
+    let non_white_gpu = gpu_img
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| **px != [255, 255, 255, 255])
+        .count();
+    assert!(
+        non_white_gpu > 500,
+        "GPU drew blank ({non_white_gpu} non-white px) for negative-coord texture source"
+    );
+
+    // 2. Real Scene: clipped artboard [0,0,80,80] with textured child at [-45,-45,40,40] spilling inside.
+    with_noise_and_texture_enabled(true, || {
+        let mut rect = filled(
+            "neg",
+            NodeKind::Rectangle,
+            [-45.0, -45.0, 40.0, 40.0],
+            [0.9, 0.1, 0.2, 1.0],
+        );
+        rect.effects.push(texture_effect([4.0, 4.0], 12.0, false));
+        let scene = Scene::board(80.0, 80.0, vec![rect]);
+        let (gpu, _cpu) = assert_parity("texture-negative-spill", &scene);
+        let spilled = gpu
+            .image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != [255, 255, 255, 255])
+            .count();
+        assert!(
+            spilled > 10,
+            "expected off-canvas negative-coord texture to spill into [0..80]^2, got {spilled} px"
+        );
+    });
+
+    // 3. Refused canvas mapping (noise_size = [0, 0] injected directly into DisplayList) emits diagnostic on GPU.
+    let mut b2 = DisplayListBuilder::new(
+        [0.0, 0.0, 40.0, 40.0],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget.clone(),
+    )
+    .unwrap();
+    let p2 = b2
+        .push_path(PathData::from_tiny_skia_path(&rect_path))
+        .unwrap();
+    let push2 = b2
+        .push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: None,
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    b2.mark_texture_layer(
+        push2,
+        TextureSpec {
+            transform: Transform2D::identity(),
+            node_size: [30.0, 30.0],
+            noise_size: [0.0, 0.0],
+            radius: 4.0,
+            clip_to_shape: false,
+        },
+    )
+    .unwrap();
+    b2.push_cmd(PaintCmd::FillPath {
+        path: p2,
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D::identity(),
+        node_size: [30.0, 30.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(0.2, 0.5, 0.9, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b2.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    let dl2 = b2.finish();
+    let mut refused_diags = Vec::new();
+    let _ = render_display_list_to_rgba_blocking(
+        GpuReplayResources {
+            ctx: &ctx,
+            pipes: &pipes,
+            pool: &mut pool,
+            images: &mut images,
+            assets: &assets,
+            budget: &budget,
+        },
+        &dl2,
+        GpuReplayTarget {
+            viewport_ts: Transform2D::identity(),
+            eff_scale: 1.0,
+            target_size: [40, 40],
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            rounding: FigmaRounding::Export,
+            look: BlurLook::DEFAULT,
+        },
+        &mut refused_diags,
+    )
+    .unwrap();
+    assert!(
+        refused_diags.iter().any(|d| d.code == "NoiseEffectClamped"),
+        "expected NoiseEffectClamped diagnostic when GPU canvas mapping refused, got {refused_diags:?}"
+    );
+}

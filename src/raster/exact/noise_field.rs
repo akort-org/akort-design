@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::sync::LazyLock;
 
-use crate::ir::{BlendMode, ColorRgba, Transform2D};
+use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 
 use super::FigmaRounding;
 use super::blend::blend_atop;
@@ -506,6 +506,15 @@ pub fn eval_noise_color(
                 [0.0; 4]
             }
         }
+    }
+}
+
+/// Diagnostic emitted when a `NOISE` or `TEXTURE` replay rejects a singular or out-of-range canvas mapping.
+pub(crate) fn noise_mapping_refused_diag(effect: &str) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "NoiseEffectClamped".to_owned(),
+        node_id: None,
+        message: format!("{effect} canvas mapping is singular or out of range; effect was skipped"),
     }
 }
 

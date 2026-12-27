@@ -12,14 +12,47 @@ use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
 use crate::raster::exact::noise_field::{
     NoiseCoordMap, NoiseEvalParams, NoiseGradientSource, canvas_sample_offset, eval_noise_sample,
-    eval_texture_sample,
+    eval_texture_sample, noise_mapping_refused_diag,
 };
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
+use crate::raster::push_diagnostic_dedup_into;
 
 use super::CpuTinySkiaBackend;
 
+/// Scene-space `[left, top, right, bottom]` rectangle matching `LayerBounds` / `PushIsolatedLayer::bounds_hint`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SceneBoundsLtrb {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl SceneBoundsLtrb {
+    pub(crate) fn from_ltrb([left, top, right, bottom]: [f32; 4]) -> Option<Self> {
+        if [left, top, right, bottom].iter().all(|v| v.is_finite()) {
+            Some(Self {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+}
+
+fn clamp_f64_to_i64(value: f64) -> i64 {
+    value.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64
+}
+
 /// Aligns `[dest_origin, dest_origin + dest_size]` grown by `reach` (optionally intersected with
-/// `content_hint` mapped by `viewport_ts`) to multiples of `ss` (`1` or `2`).
+/// `[left, top, right, bottom]` `content_hint` mapped by `viewport_ts`) to multiples of `ss` (`1` or `2`).
 pub(crate) fn aligned_texture_source_box(
     dest_origin: [i32; 2],
     dest_size: [u32; 2],
@@ -30,25 +63,24 @@ pub(crate) fn aligned_texture_source_box(
 ) -> ([i32; 2], [u32; 2]) {
     let r = i64::from(reach);
     let align_down = |v: i64| -> i64 { if ss == 2 { v & !1 } else { v } };
-    let align_up = |v: i64| -> i64 { if ss == 2 { (v + 1) & !1 } else { v } };
-    let mut sx0 = i64::from(dest_origin[0]) - r;
-    let mut sy0 = i64::from(dest_origin[1]) - r;
-    let mut sx1 = i64::from(dest_origin[0]) + i64::from(dest_size[0]) + r;
-    let mut sy1 = i64::from(dest_origin[1]) + i64::from(dest_size[1]) + r;
-    if let Some([hx, hy, hw, hh]) = content_hint
-        && hx.is_finite()
-        && hy.is_finite()
-        && hw.is_finite()
-        && hh.is_finite()
-    {
-        if hw <= 0.0 || hh <= 0.0 {
+    let align_up = |v: i64| -> i64 { if ss == 2 { v.saturating_add(1) & !1 } else { v } };
+    let mut sx0 = i64::from(dest_origin[0]).saturating_sub(r);
+    let mut sy0 = i64::from(dest_origin[1]).saturating_sub(r);
+    let mut sx1 = i64::from(dest_origin[0])
+        .saturating_add(i64::from(dest_size[0]))
+        .saturating_add(r);
+    let mut sy1 = i64::from(dest_origin[1])
+        .saturating_add(i64::from(dest_size[1]))
+        .saturating_add(r);
+    if let Some(hint) = content_hint.and_then(SceneBoundsLtrb::from_ltrb) {
+        if hint.is_empty() {
             return ([0, 0], [0, 0]);
         }
         let corners = [
-            (f64::from(hx), f64::from(hy)),
-            (f64::from(hx) + f64::from(hw), f64::from(hy)),
-            (f64::from(hx), f64::from(hy) + f64::from(hh)),
-            (f64::from(hx) + f64::from(hw), f64::from(hy) + f64::from(hh)),
+            (f64::from(hint.left), f64::from(hint.top)),
+            (f64::from(hint.right), f64::from(hint.top)),
+            (f64::from(hint.left), f64::from(hint.bottom)),
+            (f64::from(hint.right), f64::from(hint.bottom)),
         ];
         let mut cx0 = f64::INFINITY;
         let mut cy0 = f64::INFINITY;
@@ -68,10 +100,10 @@ pub(crate) fn aligned_texture_source_box(
         }
         if cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite() {
             const PAD: i64 = 4;
-            sx0 = sx0.max(cx0.floor() as i64 - PAD);
-            sy0 = sy0.max(cy0.floor() as i64 - PAD);
-            sx1 = sx1.min(cx1.ceil() as i64 + PAD);
-            sy1 = sy1.min(cy1.ceil() as i64 + PAD);
+            sx0 = sx0.max(clamp_f64_to_i64(cx0.floor()).saturating_sub(PAD));
+            sy0 = sy0.max(clamp_f64_to_i64(cy0.floor()).saturating_sub(PAD));
+            sx1 = sx1.min(clamp_f64_to_i64(cx1.ceil()).saturating_add(PAD));
+            sy1 = sy1.min(clamp_f64_to_i64(cy1.ceil()).saturating_add(PAD));
             if sx1 <= sx0 || sy1 <= sy0 {
                 return ([0, 0], [0, 0]);
             }
@@ -86,8 +118,8 @@ pub(crate) fn aligned_texture_source_box(
         sy0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
     ];
     let size = [
-        (sx1 - sx0).clamp(0, i64::from(u32::MAX)) as u32,
-        (sy1 - sy0).clamp(0, i64::from(u32::MAX)) as u32,
+        sx1.saturating_sub(sx0).clamp(0, i64::from(u32::MAX)) as u32,
+        sy1.saturating_sub(sy0).clamp(0, i64::from(u32::MAX)) as u32,
     ];
     (origin, size)
 }
@@ -168,6 +200,10 @@ impl CpuTinySkiaBackend<'_> {
         let canvas_from_node = compose_transform2d(view.canvas_viewport(), spec.transform);
         let Some(map) = NoiseCoordMap::new(canvas_from_node, spec.node_size, spec.noise_size)
         else {
+            push_diagnostic_dedup_into(
+                &mut self.diagnostics,
+                noise_mapping_refused_diag("noise effect"),
+            );
             return Ok(());
         };
         let params = NoiseEvalParams {
@@ -255,6 +291,10 @@ impl CpuTinySkiaBackend<'_> {
         let canvas_from_node = compose_transform2d(view.canvas_viewport(), spec.transform);
         let Some(map) = NoiseCoordMap::new(canvas_from_node, spec.node_size, spec.noise_size)
         else {
+            push_diagnostic_dedup_into(
+                &mut self.diagnostics,
+                noise_mapping_refused_diag("texture effect"),
+            );
             return self.replay_part(dl, range, layer, view, false);
         };
         if radius <= 0.0 {
@@ -421,5 +461,53 @@ impl CpuTinySkiaBackend<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Transform2D;
+
+    #[test]
+    fn aligned_texture_source_box_reads_ltrb_and_avoids_i64_overflow() {
+        let vp = Transform2D {
+            m02: 60.0,
+            m12: 60.0,
+            ..Transform2D::identity()
+        };
+        let (origin, size) = aligned_texture_source_box(
+            [0, 0],
+            [80, 80],
+            8,
+            2,
+            vp,
+            Some([-40.0, -40.0, -10.0, -10.0]),
+        );
+        assert_eq!(origin, [16, 16]);
+        assert_eq!(size, [38, 38]);
+
+        // Positive coords [50, 50, 70, 70] must be 20x20 (+ pad), not 70x70.
+        let (pos_origin, pos_size) = aligned_texture_source_box(
+            [0, 0],
+            [200, 200],
+            8,
+            1,
+            Transform2D::identity(),
+            Some([50.0, 50.0, 70.0, 70.0]),
+        );
+        assert_eq!(pos_origin, [46, 46]);
+        assert_eq!(pos_size, [28, 28]);
+
+        // Extreme coordinates must not overflow i64 padding.
+        let (_, huge_size) = aligned_texture_source_box(
+            [i32::MIN, i32::MIN],
+            [16, 16],
+            100,
+            2,
+            Transform2D::identity(),
+            Some([-1.0e30, -1.0e30, 1.0e30, 1.0e30]),
+        );
+        assert!(huge_size[0] > 0 && huge_size[1] > 0);
     }
 }

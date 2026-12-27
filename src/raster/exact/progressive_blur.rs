@@ -552,6 +552,32 @@ pub fn blur_pass_layer(
     let is_horiz = vy == 0.0;
     let is_vert = vx == 0.0;
     let is_gaussian = axis.kernel == BlurKernel::Gaussian;
+    let lut: [f32; 256] = std::array::from_fn(|b| sampled(b as u32 * SHARE_ONE * SHARE_ONE, mode));
+
+    // Prefix sums of nonzero pixels per row/column to skip all-zero tap windows in O(1).
+    let mut row_nz = Vec::new();
+    let mut col_nz = Vec::new();
+    if is_horiz {
+        row_nz.resize(height * (width + 1), 0_u32);
+        for cy in 0..height {
+            let base = cy * (width + 1);
+            let mut acc = 0_u32;
+            for cx in 0..width {
+                acc += u32::from(src[cy * width + cx] != [0; 4]);
+                row_nz[base + cx + 1] = acc;
+            }
+        }
+    } else if is_vert {
+        col_nz.resize(width * (height + 1), 0_u32);
+        for cx in 0..width {
+            let base = cx * (height + 1);
+            let mut acc = 0_u32;
+            for cy in 0..height {
+                acc += u32::from(src[cy * width + cx] != [0; 4]);
+                col_nz[base + cy + 1] = acc;
+            }
+        }
+    }
 
     for cy in 0..height {
         let by = table.row_bounds[cy];
@@ -564,7 +590,22 @@ pub fn blur_pass_layer(
                 continue;
             }
             let max_j = ((r.ceil() as i32) - 1).min(MAX_TAPS as i32);
-            let center = sample_bilinear_256(src, width, (cx as i32, 0), (cy as i32, 0), bx, by, mode);
+            if is_horiz {
+                let lo = (cx as i32 - max_j).max(bx[0]) as usize;
+                let hi = (cx as i32 + max_j + 1).min(bx[1]) as usize;
+                let base = cy * (width + 1);
+                if lo >= hi || row_nz[base + hi] == row_nz[base + lo] {
+                    continue;
+                }
+            } else if is_vert {
+                let lo = (cy as i32 - max_j).max(by[0]) as usize;
+                let hi = (cy as i32 + max_j + 1).min(by[1]) as usize;
+                let base = cx * (height + 1);
+                if lo >= hi || col_nz[base + hi] == col_nz[base + lo] {
+                    continue;
+                }
+            }
+            let center = src[dst_idx].map(|b| lut[usize::from(b)]);
             let (w0, inv_r) = if is_gaussian {
                 (1.0_f32, div_exact(1.0, r))
             } else {
@@ -583,15 +624,23 @@ pub fn blur_pass_layer(
                     break;
                 }
                 let (s_neg, s_pos) = if is_horiz {
-                    (
-                        sample_bilinear_256(src, width, (cx as i32 - j, 0), (cy as i32, 0), bx, by, mode),
-                        sample_bilinear_256(src, width, (cx as i32 + j, 0), (cy as i32, 0), bx, by, mode),
-                    )
+                    let read = |x: i32| {
+                        if x < bx[0] || x >= bx[1] {
+                            [0.0; 4]
+                        } else {
+                            src[cy * width + x as usize].map(|b| lut[usize::from(b)])
+                        }
+                    };
+                    (read(cx as i32 - j), read(cx as i32 + j))
                 } else if is_vert {
-                    (
-                        sample_bilinear_256(src, width, (cx as i32, 0), (cy as i32 - j, 0), bx, by, mode),
-                        sample_bilinear_256(src, width, (cx as i32, 0), (cy as i32 + j, 0), bx, by, mode),
-                    )
+                    let read = |y: i32| {
+                        if y < by[0] || y >= by[1] {
+                            [0.0; 4]
+                        } else {
+                            src[y as usize * width + cx].map(|b| lut[usize::from(b)])
+                        }
+                    };
+                    (read(cy as i32 - j), read(cy as i32 + j))
                 } else {
                     let dx = jf * vx;
                     let dy = jf * vy;

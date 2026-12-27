@@ -51,6 +51,10 @@ impl PictureCells {
         }
     }
 
+    pub fn cells(&self) -> &[[u8; 4]] {
+        &self.cells
+    }
+
     /// Writes the cells of an area of one part over those `below`; `texel` is the picture of `pass` at a column and a row.
     pub fn reduce(
         &mut self,

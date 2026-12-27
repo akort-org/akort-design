@@ -277,6 +277,61 @@ impl EffectWord {
     }
 }
 
+/// Decoded view of a progressive layer or background blur stored in [`EffectKind::Exotic`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgressiveBlur {
+    pub is_background: bool,
+    pub start_radius: f32,
+    pub end_radius: f32,
+    pub start_offset: [f32; 2],
+    pub end_offset: [f32; 2],
+}
+
+impl ProgressiveBlur {
+    /// Reads a progressive blur from its raw effect metadata; `None` for any other effect.
+    pub fn of(kind: &EffectKind) -> Option<Self> {
+        let EffectKind::Exotic { kind, raw } = kind else {
+            return None;
+        };
+        let (word, values) = EffectWord::of(kind, raw)?;
+        let is_background = match word.word {
+            "blur" => false,
+            "backdrop-blur" => true,
+            _ => return None,
+        };
+        let float_of = |name: &str, default: f32| match values.iter().find(|(n, _)| *n == name) {
+            Some((_, EffectValue::Float(v))) => *v,
+            _ => default,
+        };
+        let point_of = |name: &str, default: [f32; 2]| match values.iter().find(|(n, _)| *n == name) {
+            Some((_, EffectValue::Point(p))) => *p,
+            _ => default,
+        };
+        Some(Self {
+            is_background,
+            start_radius: float_of("start-radius", 0.0),
+            end_radius: float_of(END_RADIUS, 0.0),
+            start_offset: point_of("start", [0.5, 0.0]),
+            end_offset: point_of("end", [0.5, 1.0]),
+        })
+    }
+
+    pub fn max_radius(self) -> f32 {
+        let clean = |r: f32| if r.is_finite() { r.max(0.0) } else { 0.0 };
+        clean(self.start_radius).max(clean(self.end_radius))
+    }
+
+    pub fn into_effect(self) -> EffectKind {
+        let word = &EFFECT_WORDS[usize::from(self.is_background)];
+        word.effect(&[
+            (END_RADIUS, EffectValue::Float(self.end_radius)),
+            ("start-radius", EffectValue::Float(self.start_radius)),
+            ("start", EffectValue::Point(self.start_offset)),
+            ("end", EffectValue::Point(self.end_offset)),
+        ])
+    }
+}
+
 pub(crate) const PROGRESSIVE_APPROXIMATED: &str = "ProgressiveBlurApproximated";
 pub(crate) const PROGRESSIVE_APPROXIMATED_MESSAGE: &str =
     "a progressive blur is approximated by an even blur with the radius of its end";

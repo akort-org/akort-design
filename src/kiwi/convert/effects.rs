@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, Effect, EffectKind, EffectWord, GlassEffect, Paint, PreservedFigData,
+    ProgressiveBlur,
     UnknownEffectRaw, WireGuid,
 };
 use crate::kiwi::schema_table::{
@@ -88,7 +89,7 @@ fn raw_effect(kind: &str, effect: &KiwiValue, schema: &KiwiSchema) -> EffectKind
     }
 }
 
-/// [`effect_from_kiwi`] for this import. A render-only one takes an even blur for a progressive one, which it cannot draw yet.
+/// [`effect_from_kiwi`] for this import. A render-only one decodes progressive blur metadata so renderers can draw it directly.
 ///
 /// The flag tells whether that changes what the effect shows.
 pub(super) fn effect_for(
@@ -100,15 +101,43 @@ pub(super) fn effect_for(
     if purpose != ImportPurpose::RenderOnly || !is_progressive(effect) {
         return (read, false);
     }
-    let radius = effect.field("radius").and_then(KiwiValue::as_f32);
-    let radius = radius.unwrap_or(0.0);
-    let kind = match effect.field("type").and_then(KiwiValue::as_str) {
-        Some("FOREGROUND_BLUR") => EffectKind::LayerBlur { radius },
-        Some("BACKGROUND_BLUR") => EffectKind::BackgroundBlur { radius },
-        _ => return (read, false),
-    };
-    let is_shown = read.visible;
-    (Effect { kind, ..read }, is_shown)
+    let radius = effect.field("radius").and_then(KiwiValue::as_f32).unwrap_or(0.0);
+    let start_radius = effect
+        .field("startRadius")
+        .and_then(KiwiValue::as_f32)
+        .unwrap_or(0.0);
+    let start_offset = effect
+        .field("startOffset")
+        .and_then(vector_from_kiwi)
+        .map_or([0.5, 0.0], |(x, y)| [x, y]);
+    let end_offset = effect
+        .field("endOffset")
+        .and_then(vector_from_kiwi)
+        .map_or([0.5, 1.0], |(x, y)| [x, y]);
+    match effect.field("type").and_then(KiwiValue::as_str) {
+        Some("FOREGROUND_BLUR") => {
+            let kind = ProgressiveBlur {
+                is_background: false,
+                start_radius,
+                end_radius: radius,
+                start_offset,
+                end_offset,
+            }
+            .into_effect();
+            (Effect { kind, ..read }, false)
+        }
+        Some("BACKGROUND_BLUR") => {
+            let is_shown = read.visible;
+            (
+                Effect {
+                    kind: EffectKind::BackgroundBlur { radius },
+                    ..read
+                },
+                is_shown,
+            )
+        }
+        _ => (read, false),
+    }
 }
 
 pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {

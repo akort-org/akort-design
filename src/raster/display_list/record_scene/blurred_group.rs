@@ -5,11 +5,12 @@ use crate::ir::{BlendMode, NodeRecord};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_plain;
-use super::super::{BgBlurSpec, PaintCmd};
+use super::super::{BgBlurSpec, PaintCmd, ProgressiveBlurSpec};
 
 pub(super) struct BlurredGroup {
     pub(super) opacity: f32,
     pub(super) radius: f32,
+    pub(super) progressive: Option<ProgressiveBlurSpec>,
     pub(super) bg_blurs: Vec<BgBlurSpec>,
     /// Of all that the node draws, before the blur.
     pub(super) page_bounds: Option<[f32; 4]>,
@@ -21,7 +22,7 @@ impl BlurredGroup {
     /// Returns the index of the first command in the layer.
     pub(super) fn open(self, ctx: &mut RecordContext<'_>) -> DesignResult<usize> {
         let [x, y] = self.page_shift;
-        ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
+        let cmd = ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
             opacity: self.opacity,
             blend_mode: BlendMode::Normal,
             layer_blur_radius: Some(self.radius),
@@ -29,6 +30,9 @@ impl BlurredGroup {
             bounds_hint: (self.page_bounds)
                 .map(|[x0, y0, x1, y1]| [x0 - x, y0 - y, x1 - x, y1 - y]),
         })?;
+        if let Some(prog) = self.progressive {
+            ctx.builder.mark_progressive_layer_blur(cmd, prog)?;
+        }
         Ok(ctx.builder.commands.len())
     }
 }

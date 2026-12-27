@@ -8,6 +8,7 @@ mod fading_fills;
 #[cfg(test)]
 mod origin_tests;
 pub mod path_data;
+mod progressive;
 pub(crate) mod record_boolean;
 pub(crate) mod record_ctx;
 pub(crate) mod record_fills;
@@ -25,6 +26,7 @@ pub(in crate::raster) use fading_fills::FadingFill;
 pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb, inset_fill_path_for_opaque_inside_stroke,
 };
+pub use progressive::ProgressiveBlurSpec;
 pub(crate) use record_ctx::{RecordContext, RecordInputs};
 pub(crate) use record_strokes::{
     ExpandedStroke, StrokeAlignClip, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
@@ -397,6 +399,10 @@ pub struct DisplayList {
     rounded_rects: Vec<(PathId, RoundedOutline)>,
     /// In the order of the paths.
     fading_fills: Vec<(PathId, FadingFill)>,
+    /// Progressive layer blurs keyed by `PushIsolatedLayer` command index.
+    progressive_layer_blurs: Vec<(u32, ProgressiveBlurSpec)>,
+    /// Progressive background blurs keyed by `(command_index, bg_blur_slot)`.
+    progressive_bg_blurs: Vec<((u32, u32), ProgressiveBlurSpec)>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
     pub budget_guard: ReservationHandle,
 }
@@ -427,6 +433,28 @@ impl DisplayList {
             .and_then(|idx| self.booleans.get(idx))
     }
 
+    pub fn progressive_layer_blur(&self, cmd: usize) -> Option<ProgressiveBlurSpec> {
+        let key = u32::try_from(cmd).ok()?;
+        let at = self
+            .progressive_layer_blurs
+            .binary_search_by_key(&key, |(idx, _)| *idx)
+            .ok()?;
+        Some(self.progressive_layer_blurs[at].1)
+    }
+
+    pub fn progressive_bg_blur(&self, cmd: usize, slot: usize) -> Option<ProgressiveBlurSpec> {
+        let key = (u32::try_from(cmd).ok()?, u32::try_from(slot).ok()?);
+        let at = self
+            .progressive_bg_blurs
+            .binary_search_by_key(&key, |(k, _)| *k)
+            .ok()?;
+        Some(self.progressive_bg_blurs[at].1)
+    }
+
+    pub fn has_progressive_blurs(&self) -> bool {
+        !self.progressive_layer_blurs.is_empty() || !self.progressive_bg_blurs.is_empty()
+    }
+
     pub fn reserved_bytes(&self) -> usize {
         self.budget_guard.reserved_bytes()
     }
@@ -448,6 +476,8 @@ pub struct DisplayListBuilder {
     fill_stack: Option<record_text::FillStack>,
     rounded_rects: Vec<(PathId, RoundedOutline)>,
     fading_fills: Vec<(PathId, FadingFill)>,
+    progressive_layer_blurs: Vec<(u32, ProgressiveBlurSpec)>,
+    progressive_bg_blurs: Vec<((u32, u32), ProgressiveBlurSpec)>,
     diagnostics: Vec<CapabilityDiagnostic>,
     known_diagnostics: DiagnosticIndex,
     open_clips: usize,
@@ -477,6 +507,8 @@ impl DisplayListBuilder {
             fill_stack: None,
             rounded_rects: Vec::new(),
             fading_fills: Vec::new(),
+            progressive_layer_blurs: Vec::new(),
+            progressive_bg_blurs: Vec::new(),
             diagnostics: Vec::new(),
             known_diagnostics: DiagnosticIndex::default(),
             open_clips: 0,
@@ -673,6 +705,53 @@ impl DisplayListBuilder {
         Ok(())
     }
 
+    /// Marks the `PushIsolatedLayer` at `cmd` as using a progressive layer blur.
+    pub(crate) fn mark_progressive_layer_blur(
+        &mut self,
+        cmd: usize,
+        spec: ProgressiveBlurSpec,
+    ) -> DesignResult<()> {
+        let key = u32::try_from(cmd).map_err(|_| DesignError::LimitExceeded {
+            limit: "DISPLAY_LIST_MAX_COMMANDS",
+            actual: cmd as u64,
+            max: u64::from(u32::MAX),
+        })?;
+        push_charged(
+            &mut self.progressive_layer_blurs,
+            (key, spec),
+            &self.budget,
+            &mut self.reservation,
+        )
+    }
+
+    /// Marks background blur `(cmd, slot)` as progressive.
+    #[allow(dead_code)]
+    pub(crate) fn mark_progressive_bg_blur(
+        &mut self,
+        cmd: usize,
+        slot: usize,
+        spec: ProgressiveBlurSpec,
+    ) -> DesignResult<()> {
+        let key = (
+            u32::try_from(cmd).map_err(|_| DesignError::LimitExceeded {
+                limit: "DISPLAY_LIST_MAX_COMMANDS",
+                actual: cmd as u64,
+                max: u64::from(u32::MAX),
+            })?,
+            u32::try_from(slot).map_err(|_| DesignError::LimitExceeded {
+                limit: "DISPLAY_LIST_MAX_COMMANDS",
+                actual: slot as u64,
+                max: u64::from(u32::MAX),
+            })?,
+        );
+        push_charged(
+            &mut self.progressive_bg_blurs,
+            (key, spec),
+            &self.budget,
+            &mut self.reservation,
+        )
+    }
+
     /// Mirrors `SurfaceStack::has_active_clip`: is a clip open on the current surface?
     pub(crate) fn has_active_clip(&self) -> bool {
         self.open_clips > 0
@@ -760,6 +839,8 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.glyph_runs),
             shrink_arena(&mut self.rounded_rects),
             shrink_arena(&mut self.fading_fills),
+            shrink_arena(&mut self.progressive_layer_blurs),
+            shrink_arena(&mut self.progressive_bg_blurs),
             shrink_arena(&mut self.diagnostics),
         ];
         // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
@@ -783,6 +864,8 @@ impl DisplayListBuilder {
             glyph_runs: self.glyph_runs,
             rounded_rects: self.rounded_rects,
             fading_fills: self.fading_fills,
+            progressive_layer_blurs: self.progressive_layer_blurs,
+            progressive_bg_blurs: self.progressive_bg_blurs,
             diagnostics: self.diagnostics,
             budget_guard: ReservationHandle::from_reservation(self.reservation),
         }

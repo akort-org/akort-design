@@ -26,6 +26,7 @@ mod backdrop;
 mod glass;
 mod lattice;
 mod picture;
+mod progressive;
 mod tent;
 
 use backdrop::scale_premul;

@@ -6,7 +6,8 @@ use tiny_skia::Path;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BlendMode, EffectKind, ImageScaleMode, MaskKind, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Transform2D, exotic_effect_name,
+    NodeRecord, OccurrenceId, Paint, PaintKind, ProgressiveBlur, ResolvedView, Transform2D,
+    exotic_effect_name,
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::raster::geometry::scale_vector_path_for_node;
@@ -38,6 +39,7 @@ mod cutouts;
 mod glass;
 mod isolation;
 mod masks;
+mod progressive;
 mod shadows;
 mod underlay;
 mod undrawn;
@@ -487,18 +489,14 @@ fn record_layers_and_content(
     frame: NodeFrame,
 ) -> DesignResult<()> {
     let node = occ.node.as_ref();
-    let mut effects = node.effects.iter().enumerate().filter(|(_, e)| e.visible);
-    let layer_blur = effects.find_map(|(at, e)| match e.kind {
-        EffectKind::LayerBlur { radius } if radius.is_finite() && radius > 0.0 => {
-            Some((at, radius))
-        }
-        _ => None,
-    });
-    let layer_blur_radius = layer_blur.map(|(_, radius)| radius);
+    let layer_blur = progressive::find_layer_blur(node, frame);
+    let layer_blur_radius = layer_blur.map(|(_, radius, _)| radius);
+    let layer_blur_progressive = layer_blur.and_then(|(_, _, prog)| prog);
     for effect in &node.effects {
         if effect.visible
             && let EffectKind::Exotic { kind, raw } = &effect.kind
             && kind != "GLASS"
+            && ProgressiveBlur::of(&effect.kind).is_none()
         {
             ctx.emit_diag(
                 "UnsupportedEffectDiagnostic",
@@ -522,7 +520,7 @@ fn record_layers_and_content(
     let mut on_page = frame;
     on_page.world_ts = ctx.to_page_space(frame.world_ts);
 
-    if let Some((effect, radius)) = layer_blur {
+    if let Some((effect, radius, None)) = layer_blur {
         let content = shown_content(ctx, occ, frame, true);
         let blurred = match blurred_rect(ctx, node, frame, &mut shape, content, radius)? {
             None => blurred_child(ctx, occ, frame, radius)?,
@@ -564,10 +562,11 @@ fn record_layers_and_content(
     }
     let (open, close) = if node.blend_mode == BlendMode::PassThrough {
         let roi_scene_bounds = pass_through_roi_bounds(ctx, occ, on_page);
-        if let Some((effect, radius)) = layer_blur {
+        if let Some((effect, radius, progressive)) = layer_blur {
             let layer = BlurredGroup {
                 opacity,
                 radius,
+                progressive,
                 bg_blurs,
                 page_bounds: roi_scene_bounds,
                 page_shift: [
@@ -579,7 +578,7 @@ fn record_layers_and_content(
             record_glass_effects(ctx, glasses)?;
             record_node_content(ctx, occ, frame, shape)?;
             close_blurred_group(ctx, node, (start, effect))?;
-            if !is_exact_radius(radius) {
+            if progressive.is_none() && !is_exact_radius(radius) {
                 report_gaussian(ctx, node, effect)?;
             }
             return Ok(());
@@ -605,7 +604,7 @@ fn record_layers_and_content(
         };
         (open, PaintCmd::PopIsolatedLayer)
     };
-    if may_draw_once(occ) {
+    if may_draw_once(occ) && layer_blur_progressive.is_none() {
         let start = ctx.builder.commands.len();
         record_node_content(ctx, occ, frame, shape)?;
         if fade_single_draw(&mut ctx.builder, start, opacity, node.blend_mode) {
@@ -613,7 +612,10 @@ fn record_layers_and_content(
         }
         return ctx.builder.enclose_commands(start, open, close);
     }
-    ctx.builder.push_cmd(open)?;
+    let open_idx = ctx.builder.push_cmd(open)?;
+    if let Some(prog) = layer_blur_progressive {
+        ctx.builder.mark_progressive_layer_blur(open_idx, prog)?;
+    }
     record_background_blurs(ctx, bg_blurs)?;
     record_glass_effects(ctx, glasses)?;
     record_node_content(ctx, occ, frame, shape)?;

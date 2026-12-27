@@ -279,6 +279,9 @@ impl<'l, 'b> Copier<'l, 'b> {
                     let blurs = layer_blur_radius.is_some_and(|radius| radius > 0.0);
                     pushed.push((start, is_blurred || blurs));
                     self.push(cmd)?;
+                    if let Some(prog) = list.progressive_layer_blur(at) {
+                        self.builder.mark_progressive_layer_blur(start, prog)?;
+                    }
                 }
                 PaintCmd::PushPassThroughLayer { .. } => {
                     pushed.push((start, is_blurred));

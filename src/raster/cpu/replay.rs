@@ -10,7 +10,9 @@ use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathFillRule,
     ResolvedPaint, StrokeAlignClip, StrokeSpec, expand_stroke_path_for_scale,
 };
-use crate::raster::effects::{RoundRectCaster, layer_blur_px, tent_fallback_diagnostic};
+use crate::raster::effects::{
+    RoundRectCaster, layer_blur_px, progressive_blur_px, tent_fallback_diagnostic,
+};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::hairline::{hairline_coverage, hairline_opacity, hairline_outline};
@@ -216,16 +218,30 @@ impl CpuTinySkiaBackend<'_> {
                     for spec in bg_blurs {
                         resolved.extend(resolve_bg_blur(dl, view, spec)?);
                     }
+                    let prog = dl.progressive_layer_blur(idx);
                     let pushed = self.push_isolated_layer(
                         &mut surfaces,
                         (idx, *opacity),
                         *blend_mode,
-                        *layer_blur_radius,
+                        (*layer_blur_radius, prog),
                         resolved,
                         *bounds_hint,
                     )?;
                     if !pushed {
                         next = index_after_group(dl, idx)?;
+                    } else if let Some(spec) = prog
+                        .filter(|s| progressive_blur_px(self.look.kernel, *s, self.eff_scale) > 0)
+                    {
+                        next = index_after_group(dl, idx)? - 1;
+                        let layer_view = surfaces.view();
+                        let (layer, _) = surfaces.target_and_clip();
+                        self.draw_progressive_blurred_layer(
+                            dl,
+                            idx + 1..next,
+                            layer,
+                            layer_view,
+                            spec,
+                        )?;
                     } else if let Some(radius) = layer_blur_radius
                         .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
                     {

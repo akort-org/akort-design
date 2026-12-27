@@ -6,7 +6,7 @@ use crate::error::DesignResult;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
-use crate::raster::effects::{FADED_LAYER_PAD, lattice_blur_px, layer_blur_px};
+use crate::raster::effects::{FADED_LAYER_PAD, isolated_layer_blur_px, lattice_blur_px};
 use crate::raster::layer_bounds::{Extent, Scene};
 
 use super::replay::malformed;
@@ -33,7 +33,8 @@ impl VisibleRows {
         let reach: i64 = dl
             .commands
             .iter()
-            .map(|cmd| match cmd {
+            .enumerate()
+            .map(|(idx, cmd)| match cmd {
                 PaintCmd::BackgroundBlur { spec, .. } => behind(spec.radius),
                 PaintCmd::Glass { spec, .. } => {
                     spec.params.backdrop_reach_canvas(eff_scale).ceil() as i64 + 1
@@ -44,9 +45,13 @@ impl VisibleRows {
                     ..
                 } => {
                     let blurs: i64 = bg_blurs.iter().map(|b| behind(b.radius)).sum();
-                    blurs
-                        + layer_blur_radius
-                            .map_or(0, |r| i64::from(layer_blur_px(kernel, r, eff_scale)) + 1)
+                    let layer = isolated_layer_blur_px(
+                        kernel,
+                        *layer_blur_radius,
+                        dl.progressive_layer_blur(idx),
+                        eff_scale,
+                    );
+                    blurs + if layer > 0 { i64::from(layer) + 1 } else { 0 }
                 }
                 _ => 0,
             })
@@ -157,9 +162,12 @@ impl CpuTinySkiaBackend<'_> {
                 bounds_hint: Some(bounds),
                 ..
             } if bg_blurs.is_empty() => {
-                let grow = layer_blur_radius
-                    .map_or(0, |r| layer_blur_px(self.look.kernel, r, self.eff_scale))
-                    + 2;
+                let grow = isolated_layer_blur_px(
+                    self.look.kernel,
+                    *layer_blur_radius,
+                    dl.progressive_layer_blur(idx),
+                    self.eff_scale,
+                ) + 2;
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {

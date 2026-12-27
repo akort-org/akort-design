@@ -194,6 +194,18 @@ impl DisplayListBuilder {
             run.start += 1;
             run.end += 1;
         }
+        for (cmd, _) in self.progressive_layer_blurs.iter_mut().rev() {
+            if (*cmd as usize) < start {
+                break;
+            }
+            *cmd += 1;
+        }
+        for ((cmd, _), _) in self.progressive_bg_blurs.iter_mut().rev() {
+            if (*cmd as usize) < start {
+                break;
+            }
+            *cmd += 1;
+        }
         Ok(())
     }
 
@@ -206,6 +218,20 @@ impl DisplayListBuilder {
                 break;
             }
             self.glyph_runs.pop();
+        }
+        while self
+            .progressive_layer_blurs
+            .last()
+            .is_some_and(|(cmd, _)| *cmd as usize >= len)
+        {
+            self.progressive_layer_blurs.pop();
+        }
+        while self
+            .progressive_bg_blurs
+            .last()
+            .is_some_and(|((cmd, _), _)| *cmd as usize >= len)
+        {
+            self.progressive_bg_blurs.pop();
         }
     }
 

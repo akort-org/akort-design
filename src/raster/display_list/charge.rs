@@ -1,4 +1,4 @@
-use super::{BgBlurSpec, BooleanExpr, PaintCmd, PathData, ResolvedPaint};
+use super::{BgBlurSpec, BooleanExpr, PaintCmd, PathData, ProgressiveBlurSpec, ResolvedPaint};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -9,6 +9,22 @@ const MIN_ARENA_CAPACITY: usize = 16;
 pub(super) trait ArenaItem {
     fn compact(&mut self);
     fn owned_heap_bytes(&self) -> Option<usize>;
+}
+
+impl ArenaItem for (u32, ProgressiveBlurSpec) {
+    fn compact(&mut self) {}
+
+    fn owned_heap_bytes(&self) -> Option<usize> {
+        Some(0)
+    }
+}
+
+impl ArenaItem for ((u32, u32), ProgressiveBlurSpec) {
+    fn compact(&mut self) {}
+
+    fn owned_heap_bytes(&self) -> Option<usize> {
+        Some(0)
+    }
 }
 
 impl ArenaItem for PathData {

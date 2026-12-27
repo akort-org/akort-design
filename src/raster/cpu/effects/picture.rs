@@ -28,7 +28,7 @@ pub(super) struct Kept<'c> {
 }
 
 /// Whether a command reads the texels around those that it draws.
-fn reads_around(cmd: &PaintCmd) -> bool {
+pub(super) fn reads_around(cmd: &PaintCmd) -> bool {
     match cmd {
         PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. } => true,
         PaintCmd::PushIsolatedLayer { bg_blurs, .. } => !bg_blurs.is_empty(),

@@ -7,7 +7,7 @@ use crate::error::DesignResult;
 use crate::ir::{BlurKernel, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::effects::layer_blur_px;
+use crate::raster::effects::isolated_layer_blur_px;
 
 impl Extent {
     fn hint(self) -> Option<[f32; 4]> {
@@ -187,9 +187,10 @@ impl Scene<'_> {
                     ..
                 } => {
                     let mut layer = open_layer(entries, command, LayerKind::Isolated);
-                    let reach = layer_blur_px(
+                    let reach = isolated_layer_blur_px(
                         self.kernel,
-                        layer_blur_radius.unwrap_or(0.0),
+                        *layer_blur_radius,
+                        dl.progressive_layer_blur(command),
                         self.eff_scale,
                     );
                     layer.blur = self.px(f64::from(reach) + REGION_PAD_PX);

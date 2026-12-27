@@ -69,7 +69,7 @@ impl DirectRenderDoc {
         let nodes = nodes.map(|(id, node)| (Some(id), &mut node.effects));
         for (id, effects) in styles.chain(nodes) {
             for effect in effects {
-                let Some(even) = even_blur(&effect.kind) else {
+                let Some(even @ crate::ir::EffectKind::BackgroundBlur { .. }) = even_blur(&effect.kind) else {
                     continue;
                 };
                 effect.kind = even;

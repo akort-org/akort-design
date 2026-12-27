@@ -2,7 +2,8 @@ use tiny_skia::{Mask, Pixmap, Transform};
 
 use crate::ir::{BlurKernel, CapabilityDiagnostic, ColorRgba, Transform2D};
 
-use super::display_list::DisplayList;
+use super::display_list::{DisplayList, ProgressiveBlurSpec};
+use super::exact::progressive_blur::ProgressiveAxis;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::exact::tinted;
 use super::paint;
@@ -70,6 +71,64 @@ pub(super) fn layer_blur_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> 
     lattice_blur_px(kernel, radius, eff_scale)
         .ceil()
         .min(f64::from(1 << 24)) as u32
+}
+
+/// How far a progressive blur reaches in whole canvas texels, or 0 when both radii vanish.
+pub(super) fn progressive_blur_px(
+    kernel: BlurKernel,
+    spec: ProgressiveBlurSpec,
+    eff_scale: f32,
+) -> u32 {
+    let max_r = spec.max_radius();
+    if clamp_effect_sigma(max_r, eff_scale) <= LEAST_SIGMA {
+        return 0;
+    }
+    let reach = tent_reach_px(kernel.reach(max_r), eff_scale) * spec.s_theta();
+    (reach * (1.0 + 3.0 / 64.0) + 8.0)
+        .ceil()
+        .min(f64::from(1 << 24)) as u32
+}
+
+/// Reach in canvas texels for an isolated layer's blur (even or progressive).
+pub(super) fn isolated_layer_blur_px(
+    kernel: BlurKernel,
+    even: Option<f32>,
+    progressive: Option<ProgressiveBlurSpec>,
+    eff_scale: f32,
+) -> u32 {
+    if let Some(spec) = progressive {
+        progressive_blur_px(kernel, spec, eff_scale)
+    } else {
+        even.map_or(0, |r| layer_blur_px(kernel, r, eff_scale))
+    }
+}
+
+/// Maps a scene point to root canvas texel coordinates through `vp`.
+pub(super) fn map_scene_point(vp: Transform2D, p: [f32; 2]) -> [f64; 2] {
+    let (x, y) = (f64::from(p[0]), f64::from(p[1]));
+    [
+        f64::from(vp.m00) * x + f64::from(vp.m01) * y + f64::from(vp.m02),
+        f64::from(vp.m10) * x + f64::from(vp.m11) * y + f64::from(vp.m12),
+    ]
+}
+
+/// Builds a canvas-space [`ProgressiveAxis`] from a scene-space spec and viewport.
+pub(super) fn progressive_axis_from_spec(
+    vp: Transform2D,
+    spec: ProgressiveBlurSpec,
+    eff_scale: f32,
+    kernel: BlurKernel,
+) -> ProgressiveAxis {
+    let start = map_scene_point(vp, spec.start);
+    let end = map_scene_point(vp, spec.end);
+    let s = f64::from(eff_scale);
+    ProgressiveAxis::new(
+        start,
+        end,
+        f64::from(spec.start_radius.max(0.0)) * s,
+        f64::from(spec.end_radius.max(0.0)) * s,
+        kernel,
+    )
 }
 
 /// `rect` and `radius` of an `EffectSource::RoundRect`, which hold the spread already.

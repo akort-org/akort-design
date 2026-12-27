@@ -7,7 +7,7 @@ use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{BooleanExpr, BooleanId, DisplayList, PathData, PathFillRule};
-use crate::raster::effects::{FADED_LAYER_PAD, layer_blur_px};
+use crate::raster::effects::{FADED_LAYER_PAD, isolated_layer_blur_px};
 use crate::raster::exact::{fade_seeded, luminance, masked, over, store};
 use crate::raster::masks::combine_coverage;
 use crate::raster::masks::{MaskBounds, covered_bounds, intersect_mask_in_place};
@@ -294,16 +294,20 @@ impl CpuTinySkiaBackend<'_> {
         s: &mut SurfaceStack<'_>,
         (push, opacity): (usize, f32),
         blend_mode: BlendMode,
-        layer_blur_radius: Option<f32>,
+        layer_blur: (Option<f32>, Option<crate::raster::display_list::ProgressiveBlurSpec>),
         bg_blurs: Vec<ResolvedBgBlur>,
         bounds_hint: Option<[f32; 4]>,
     ) -> DesignResult<bool> {
         let view = s.view();
         // The background-blur composite indexes layer and target alike, so it needs a full surface.
         let bounds = bounds_hint.filter(|_| bg_blurs.is_empty());
-        let extra_pad = 2 + layer_blur_radius.map_or(0, |r| {
-            layer_blur_px(self.look.kernel, r, self.eff_scale).into()
-        });
+        let extra_pad = 2
+            + i64::from(isolated_layer_blur_px(
+                self.look.kernel,
+                layer_blur.0,
+                layer_blur.1,
+                self.eff_scale,
+            ));
         let Some((roi_x, roi_y, roi_w, roi_h)) = layer_roi(view, s.size(), bounds, extra_pad)
         else {
             return Ok(false);

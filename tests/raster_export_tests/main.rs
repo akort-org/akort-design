@@ -10,6 +10,7 @@ mod gradients_blends;
 mod line_and_crop;
 mod paint_order;
 mod pixel_diff;
+mod progressive_blur;
 mod regressions_a;
 mod regressions_b;
 mod shapes_paints;

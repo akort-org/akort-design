@@ -365,6 +365,9 @@ fn apply_text_override(node: &mut NodeRecord, content: &str, complete_record: bo
             ..TextData::default()
         });
     }
+    if complete_record {
+        node.text_style_overrides = Some(Box::default());
+    }
 }
 
 /// `override fill=` replaces the whole text paint, so the component's `color=` must not survive beside it.

@@ -607,6 +607,25 @@ pub(crate) fn plan_text_paint<'n>(
     plain_solid.map_or(TextPaintPlan::Layers(visible), TextPaintPlan::Solid)
 }
 
+/// Colour a style override paints itself with; `None` when it inherits the node paint.
+pub(crate) fn own_text_style_color(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    text: &TextData,
+    color: Option<ColorRgba>,
+    color_token: Option<&str>,
+) -> Option<ColorRgba> {
+    let own = color.or_else(|| text_token_color(doc, resolved, color_token?))?;
+    let matches_default = text_style_color(doc, resolved, &text.default_style).is_some_and(|def| {
+        crate::ir::same_text_color_source(
+            doc,
+            (own, color_token),
+            (def, text.default_style.color_token.as_deref()),
+        )
+    });
+    (!matches_default).then_some(own)
+}
+
 /// Colour a span paints itself with; `None` when it inherits the node paint, which includes a
 /// span whose paint source matches the node's default style.
 pub(crate) fn run_own_color(
@@ -616,15 +635,13 @@ pub(crate) fn run_own_color(
     run_style: Option<&TextStyle>,
 ) -> Option<ColorRgba> {
     let run_style = run_style?;
-    let own = text_style_color(doc, resolved, run_style)?;
-    let matches_default = text_style_color(doc, resolved, &text.default_style).is_some_and(|def| {
-        crate::ir::same_text_color_source(
-            doc,
-            (own, run_style.color_token.as_deref()),
-            (def, text.default_style.color_token.as_deref()),
-        )
-    });
-    (!matches_default).then_some(own)
+    own_text_style_color(
+        doc,
+        resolved,
+        text,
+        run_style.color,
+        run_style.color_token.as_deref(),
+    )
 }
 
 /// Reports every text colour token that neither the bindings nor the token table resolved.

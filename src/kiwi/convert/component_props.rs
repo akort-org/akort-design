@@ -19,7 +19,7 @@ use super::older_text::RelatedProps;
 use super::paints::paint_from_kiwi;
 use super::stroke_looks;
 use super::text::lists::list_from_wire;
-use super::text::stated_text_runs;
+use super::text::{stated_style_overrides, stated_text_runs};
 use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
 mod layer;
@@ -388,8 +388,9 @@ impl OvSink<'_, '_, '_> {
             AssignValue::Plain(value) => [Some(value.clone()), None],
             AssignValue::Styled(text, td) => {
                 let list = list_from_wire(td);
-                let list = (!list.is_empty() || self.fills_a_list(def)).then_some(list);
-                let layer = with_list(self.text_runs(td), list);
+                let has_list = !list.is_empty() || self.fills_a_list(def);
+                let list = has_list.then_some(list);
+                let layer = with_list(self.text_runs(td, has_list), list);
                 let layer = layer.map(|layer| OV::Layer(Box::new(layer)));
                 [Some(OV::Text((*text).into())), layer]
             }
@@ -409,18 +410,38 @@ impl OvSink<'_, '_, '_> {
     }
 
     /// The character styles of the `TextData` value `td`, which follow its text; `None` if all is in one style.
-    fn text_runs(&self, td: &K) -> Option<LayerOverride> {
-        let ids = arr(td, "characterStyleIDs")?;
-        if ids.iter().all(|id| id.as_u32().unwrap_or(0) == 0) {
+    fn text_runs(&self, td: &K, has_list: bool) -> Option<LayerOverride> {
+        let has_runs = arr(td, "characterStyleIDs")
+            .is_some_and(|ids| ids.iter().any(|id| id.as_u32().unwrap_or(0) != 0));
+        let has_styles =
+            has_list && arr(td, "styleOverrideTable").is_some_and(|rows| !rows.is_empty());
+        if !has_runs && !has_styles {
             return None;
         }
         if self.ctx.purpose == ImportPurpose::Editable {
-            self.note(RUNS_IGNORED, RUNS_IGNORED_MESSAGE);
+            if has_runs {
+                self.note(RUNS_IGNORED, RUNS_IGNORED_MESSAGE);
+            }
             return None;
         }
         let node = self.instance.map(|guid| gnid(guid, self.ctx));
-        let runs = stated_text_runs(td, node.as_ref().map(NodeId::as_str), self.ctx);
-        (!runs.is_empty()).then(|| visual_layer(VisualField::TextRuns(runs.into())))
+        let mut fields = Vec::new();
+        if has_runs {
+            let runs = stated_text_runs(td, node.as_ref().map(NodeId::as_str), self.ctx);
+            if !runs.is_empty() {
+                fields.push(VisualField::TextRuns(runs.into()));
+            }
+        }
+        if has_styles {
+            let styles = stated_style_overrides(td, self.ctx);
+            if !styles.is_empty() {
+                fields.push(VisualField::TextStyleOverrides(styles.into()));
+            }
+        }
+        (!fields.is_empty()).then(|| LayerOverride {
+            visual: Some(Box::new(LayerVisualOverride::new(fields))),
+            ..LayerOverride::default()
+        })
     }
 
     fn slot_content(&self, content: WireGuid) -> Option<OV> {
@@ -517,13 +538,15 @@ pub(super) fn import_native_instance_overrides(
         let td = ov.field("textData");
         let t = td.and_then(|td| td.field("characters")?.as_str());
         let t = t.map(|s| OV::Text(s.into()));
-        let runs = td.filter(|_| t.is_some()).and_then(|td| sink.text_runs(td));
+        let list = td.map(list_from_wire);
+        let list = list.filter(|list| !list.is_empty() || paths.has_list(target));
+        let runs = td
+            .filter(|_| t.is_some())
+            .and_then(|td| sink.text_runs(td, list.is_some()));
         let runs = runs.map(|runs| OV::Layer(Box::new(runs)));
         let sz = ov.field("size").and_then(vector_from_kiwi);
         let sz = sz.filter(|(w, h)| w.is_finite() && h.is_finite());
         let op = ov.field("opacity").and_then(K::as_f32);
-        let list = td.map(list_from_wire);
-        let list = list.filter(|list| !list.is_empty() || paths.has_list(target));
         let mut layer = with_list(layer_from_row(ov, own, parent), list);
         if ctx.purpose == ImportPurpose::Editable {
             layer = with_exports_and_guides(layer, ov, &|code, message| sink.note(code, message));

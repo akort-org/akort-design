@@ -3,8 +3,8 @@ use std::mem::{size_of, take};
 
 use crate::ir::{
     DerivedSymbolText, DerivedTextData, DerivedTextGlyph, FieldPresenceMask,
-    LegacyDerivedTextEntry, PluginDataRecord, RawBlobRef, SavedLayoutGeometry, WireBlobSlice,
-    WireGuid, WireNodeSlice,
+    LegacyDerivedTextEntry, PluginDataRecord, RawBlobRef, SavedLayoutGeometry, StoredStyleColor,
+    WireBlobSlice, WireGuid, WireNodeSlice,
 };
 
 const MAX_TRACKED_DEPTH: usize = 128;
@@ -89,6 +89,7 @@ fn object_container(section: Section, level: usize) -> Container {
         (Section::FieldPresence, 1) => entry_bytes::<WireGuid, FieldPresenceMask>(),
         (Section::DerivedText, 1) => entry_bytes::<WireGuid, DerivedTextData>()
             .max(entry_bytes::<WireGuid, LegacyDerivedTextEntry>()),
+        (Section::DerivedText, 3) => entry_bytes::<u32, StoredStyleColor>(),
         (Section::DerivedSymbolText, 1) => entry_bytes::<String, DerivedSymbolText>(),
         (Section::SavedGeometry, 1) => entry_bytes::<WireGuid, SavedLayoutGeometry>(),
         (Section::BlobRefs, 1) => entry_bytes::<u32, RawBlobRef>(),
@@ -527,7 +528,7 @@ impl SidecarScanner {
             }
             (Section::DerivedText, 3) => match key {
                 b"raw_json" => self.facts.derived_text_raw_json = true,
-                b"truncation_start_index" | b"is_blank_layout" => {
+                b"truncation_start_index" | b"is_blank_layout" | b"style_overrides" => {
                     self.facts.derived_text_modern_key = true;
                 }
                 _ => {}

@@ -4,8 +4,39 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::CapabilityDiagnostic;
 use crate::ir::diagnostics::grouped_message;
+use crate::ir::paint::ColorRgba;
 
 pub const IMPORT_DIAGNOSTIC_MAX_SAMPLES: usize = 8;
+
+/// Paint stated by one `styleOverrideTable` row; absent fields inherit the text's default paint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StoredStyleColor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorRgba>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_token: Option<String>,
+}
+
+impl StoredStyleColor {
+    pub fn normalize(&mut self) {
+        if let Some(color) = &mut self.color {
+            color.normalize();
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.color_token.as_ref().map_or(0, String::capacity)
+    }
+}
+
+pub(crate) fn style_overrides_heap_bytes(overrides: &BTreeMap<u32, StoredStyleColor>) -> usize {
+    if overrides.is_empty() {
+        return 0;
+    }
+    overrides.values().fold(640_usize, |total, style| {
+        total.saturating_add(96).saturating_add(style.heap_bytes())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DerivedTextGlyph {
@@ -58,11 +89,17 @@ pub struct DerivedTextData {
     /// Figma laid this text out and it has no ink, so nothing is drawn or shaped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_blank_layout: bool,
+    /// Paint overrides of `textData.styleOverrideTable` by `styleID`, for stored list markers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub style_overrides: BTreeMap<u32, StoredStyleColor>,
 }
 
 impl DerivedTextData {
     pub fn is_empty(&self) -> bool {
-        self.glyphs.is_empty() && self.glyph_blobs.is_empty() && self.raw_kiwi_bytes.is_empty()
+        self.glyphs.is_empty()
+            && self.glyph_blobs.is_empty()
+            && self.raw_kiwi_bytes.is_empty()
+            && self.style_overrides.is_empty()
     }
 
     pub fn estimated_heap_bytes(&self) -> usize {
@@ -73,6 +110,7 @@ impl DerivedTextData {
                     .saturating_mul(std::mem::size_of::<u32>()),
             )
             .saturating_add(self.raw_kiwi_bytes.capacity())
+            .saturating_add(style_overrides_heap_bytes(&self.style_overrides))
     }
 }
 
@@ -242,6 +280,7 @@ mod tests {
         let json = serde_json::to_string(&base).unwrap();
         assert!(!json.contains("emoji_code_points"));
         assert!(!json.contains("style_id"));
+        assert!(!json.contains("style_overrides"));
 
         let legacy = r#"{"commands_blob":3,"font_size":16.0}"#;
         let parsed: DerivedTextGlyph = serde_json::from_str(legacy).unwrap();
@@ -253,6 +292,20 @@ mod tests {
         assert_eq!(
             with_emoji.estimated_heap_bytes(),
             base.estimated_heap_bytes() + extra
+        );
+
+        let mut with_override = base.clone();
+        with_override.style_overrides.insert(
+            1,
+            StoredStyleColor {
+                color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+                color_token: Some("Theme/red".to_owned()),
+            },
+        );
+        let extra_ov = 640 + 96 + with_override.style_overrides[&1].heap_bytes();
+        assert_eq!(
+            with_override.estimated_heap_bytes(),
+            base.estimated_heap_bytes() + extra_ov
         );
     }
 }

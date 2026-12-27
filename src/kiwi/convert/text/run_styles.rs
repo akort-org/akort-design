@@ -2,7 +2,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    BlendMode, Paint, PaintKind, TextRun, TextRunColor, TextRunOverride, TextStyle, WireGuid,
+    BlendMode, Paint, PaintKind, StoredStyleColor, TextRun, TextRunColor, TextRunOverride,
+    TextStyle, WireGuid,
 };
 use crate::kiwi::convert::node_import::NodeProjectionCtx;
 use crate::kiwi::convert::paints::paint_from_kiwi;
@@ -18,16 +19,27 @@ const UNRESOLVED_MESSAGE: &str = "a text given to an instance uses a character s
 const UNSUPPORTED: &str = "TextPropertyRunPaintUnsupported";
 const UNSUPPORTED_MESSAGE: &str = "a text given to an instance paints characters with something other than one plain solid paint; only the color of a first solid paint is used";
 
+fn solid_style_color(paint: &Paint) -> StoredStyleColor {
+    let PaintKind::Solid { color, token_ref } = &paint.kind else {
+        return StoredStyleColor::default();
+    };
+    let mut color = *color;
+    // `TextStyle` has no opacity, so its colour alpha carries the paint's.
+    if paint.opacity != 1.0 {
+        color.a = (color.a * paint.opacity).clamp(0.0, 1.0);
+    }
+    StoredStyleColor {
+        color: Some(color),
+        color_token: token_ref.clone(),
+    }
+}
+
 /// Colours `style` with a solid paint; `TextStyle` cannot hold any other kind.
 pub(super) fn set_solid_text_paint(style: &mut TextStyle, paint: &Paint) {
-    if let PaintKind::Solid { color, token_ref } = &paint.kind {
-        let mut color = *color;
-        // `TextStyle` has no opacity, so its colour alpha carries the paint's.
-        if paint.opacity != 1.0 {
-            color.a = (color.a * paint.opacity).clamp(0.0, 1.0);
-        }
-        style.color = Some(color);
-        style.color_token.clone_from(token_ref);
+    let solid = solid_style_color(paint);
+    if solid.color.is_some() {
+        style.color = solid.color;
+        style.color_token = solid.color_token;
     }
 }
 
@@ -60,7 +72,9 @@ fn run_style_paints<'a>(
 }
 
 /// The rows of `styleOverrideTable` by style id; 0 is the style of the whole text.
-fn style_rows(td: &KiwiValue) -> impl Iterator<Item = (u32, &KiwiValue)> {
+pub(in crate::kiwi::convert) fn style_rows(
+    td: &KiwiValue,
+) -> impl Iterator<Item = (u32, &KiwiValue)> {
     let table = td
         .field("styleOverrideTable")
         .and_then(KiwiValue::as_array)
@@ -69,6 +83,46 @@ fn style_rows(td: &KiwiValue) -> impl Iterator<Item = (u32, &KiwiValue)> {
         let id = entry.field("styleID").and_then(KiwiValue::as_u32)?;
         (id != 0).then_some((id, entry))
     })
+}
+
+/// Paint override stated by one `styleOverrideTable` row (inline `fillPaints` or shared fill style).
+pub(in crate::kiwi::convert) fn row_style_color(
+    entry: &KiwiValue,
+    schema: &KiwiSchema,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+    style_paints: Option<&BTreeMap<WireGuid, Vec<Paint>>>,
+) -> StoredStyleColor {
+    if let Some(first) = inline_paints(entry).and_then(<[KiwiValue]>::first) {
+        let converted = paint_from_kiwi(first, schema, var_guid_to_token, wire_to_sha256);
+        return solid_style_color(&converted);
+    }
+    if let Some(first) = style_paints
+        .and_then(|paints| run_style_paints(entry, paints))
+        .and_then(<[Paint]>::first)
+    {
+        return solid_style_color(first);
+    }
+    StoredStyleColor::default()
+}
+
+/// Paint overrides of every non-zero `styleOverrideTable` row in an instance text override.
+pub(in crate::kiwi::convert) fn stated_style_overrides(
+    td: &KiwiValue,
+    ctx: &NodeProjectionCtx<'_>,
+) -> Vec<(u32, StoredStyleColor)> {
+    style_rows(td)
+        .map(|(id, entry)| {
+            let color = row_style_color(
+                entry,
+                ctx.schema,
+                ctx.var_guid_to_token,
+                ctx.wire_to_sha256,
+                Some(ctx.style_paints),
+            );
+            (id, color)
+        })
+        .collect()
 }
 
 /// Byte ranges of the text in `td` that have a style of their own, with its id.

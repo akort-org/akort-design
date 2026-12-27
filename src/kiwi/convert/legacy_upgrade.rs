@@ -531,6 +531,7 @@ fn upgrade_derived_text_entry(
             raw_kiwi_bytes: entry.raw_kiwi_bytes,
             truncation_start_index,
             is_blank_layout: false,
+            style_overrides: BTreeMap::new(),
         });
     }
     let Some(raw_prop) = entry.raw_json else {

@@ -460,6 +460,7 @@ mod tests {
                     raw_kiwi_bytes: vec![0xab; 512],
                     truncation_start_index: None,
                     is_blank_layout: false,
+                    ..DerivedTextData::default()
                 },
             );
         }

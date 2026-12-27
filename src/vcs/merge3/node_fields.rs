@@ -870,6 +870,7 @@ pub(super) fn merge_three_nodes(
             &text_with_links(o, ours_remap),
             &text_with_links(t, theirs_remap),
         ),
+        text_style_overrides: None,
         vector: state.merge_field(key, "vector", &b.vector, &o.vector, &t.vector),
         boolean_op: state.merge_field(
             key,

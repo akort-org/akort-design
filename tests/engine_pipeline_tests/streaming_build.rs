@@ -294,6 +294,7 @@ fn enlarge_to_umcode_scale(preserved: &mut PreservedFigData) {
                 raw_kiwi_bytes: vec![0xab; 1_090],
                 truncation_start_index: None,
                 is_blank_layout: false,
+                ..DerivedTextData::default()
             },
         );
     }

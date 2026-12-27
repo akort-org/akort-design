@@ -264,7 +264,7 @@ impl RawWireField {
     }
 }
 
-pub use crate::ir::wire_types_derived::{DerivedTextData, DerivedTextGlyph};
+pub use crate::ir::wire_types_derived::{DerivedTextData, DerivedTextGlyph, StoredStyleColor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct FigThumbnailSize {

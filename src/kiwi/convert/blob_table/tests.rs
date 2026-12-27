@@ -185,3 +185,135 @@ fn saved_geometry_is_always_finite() {
     assert_eq!((saved.size_x, saved.size_y), (0.0, 24.0));
     assert_eq!(saved.transform, moved_to(0.0, 9.0));
 }
+
+#[test]
+fn attach_derived_text_style_overrides_reads_inline_shared_and_empty_rows() {
+    use std::cell::{Cell, RefCell};
+
+    use crate::ir::{ColorRgba, ImportDiagnostics, Paint, PaintKind, StoredStyleColor};
+    use crate::kiwi::convert::absent_refs::AbsentRefs;
+    use crate::kiwi::convert::override_paths::OverridePathIndex;
+
+    let schema = try_default_fig_schema().expect("schema");
+    let link_guid = WireGuid::new(5, 9);
+    let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+    let blue = ColorRgba::new(0.0, 0.0, 1.0, 1.0);
+    let solid_kiwi = obj([
+        ("type", KiwiValue::enum_named("SOLID")),
+        (
+            "color",
+            obj([
+                ("r", KiwiValue::Float(1.0)),
+                ("g", KiwiValue::Float(0.0)),
+                ("b", KiwiValue::Float(0.0)),
+                ("a", KiwiValue::Float(1.0)),
+            ]),
+        ),
+        ("opacity", KiwiValue::Float(1.0)),
+        ("visible", KiwiValue::Bool(true)),
+    ]);
+    let td = obj([
+        ("characters", KiwiValue::String("a\nb".to_owned())),
+        (
+            "styleOverrideTable",
+            KiwiValue::Array(vec![
+                obj([
+                    ("styleID", KiwiValue::Uint(1)),
+                    ("fillPaints", KiwiValue::Array(vec![solid_kiwi])),
+                ]),
+                obj([
+                    ("styleID", KiwiValue::Uint(2)),
+                    ("styleIdForFill", obj([("guid", guid_to_kiwi(link_guid))])),
+                ]),
+                obj([
+                    ("styleID", KiwiValue::Uint(3)),
+                    ("fontSize", KiwiValue::Float(24.0)),
+                ]),
+            ]),
+        ),
+    ]);
+    let dt = obj([(
+        "glyphs",
+        KiwiValue::Array(vec![obj([
+            ("commandsBlob", KiwiValue::Uint(0)),
+            ("styleID", KiwiValue::Uint(1)),
+        ])]),
+    )]);
+    let nc = obj([("textData", td), ("derivedTextData", dt)]);
+    let guid = WireGuid::new(1, 20);
+    let budget = RequestMemoryBudget::default();
+    let mut res = budget.try_reserve(0).unwrap();
+    let mut preserved = PreservedFigData::default();
+    capture_preserved_fields(
+        schema,
+        &nc,
+        guid,
+        CaptureMode::RenderOnly,
+        &mut preserved,
+        &budget,
+        &mut res,
+    )
+    .unwrap();
+    let empty_nodes = BTreeMap::new();
+    let empty_names = BTreeMap::new();
+    let empty_modes = BTreeMap::new();
+    let empty_strings = BTreeMap::new();
+    let empty_grid = BTreeMap::new();
+    let style_paints = BTreeMap::from([(
+        link_guid,
+        vec![Paint {
+            kind: PaintKind::Solid {
+                color: blue,
+                token_ref: Some("Theme/link".to_owned()),
+            },
+            ..Paint::default()
+        }],
+    )]);
+    let override_paths = OverridePathIndex::default();
+    let absent_refs = AbsentRefs::new(ImportPurpose::RenderOnly, None);
+    let diagnostics = RefCell::new(ImportDiagnostics::default());
+    let ctx = NodeProjectionCtx {
+        schema,
+        guid_to_node_id: &empty_nodes,
+        col_guid_to_name: &empty_names,
+        mode_guid_to_id: &empty_modes,
+        var_guid_to_token: &empty_names,
+        style_guid_to_name: &empty_names,
+        wire_to_sha256: &empty_strings,
+        grid_parent_row_index: &empty_grid,
+        grid_parent_col_index: &empty_grid,
+        prop_def_to_canonical: &empty_strings,
+        max_prop_entries: 64,
+        max_nesting_depth: 16,
+        cumulative_prop_entries: Cell::new(0),
+        override_paths: &override_paths,
+        absent_refs: &absent_refs,
+        purpose: ImportPurpose::RenderOnly,
+        style_paints: &style_paints,
+        diagnostics: &diagnostics,
+    };
+    attach_derived_text_style_overrides(&nc, guid, &ctx, &mut preserved, &budget, &mut res)
+        .unwrap();
+    let got = &preserved.derived_text[&guid].style_overrides;
+    assert_eq!(
+        got,
+        &BTreeMap::from([
+            (
+                1,
+                StoredStyleColor {
+                    color: Some(red),
+                    color_token: None,
+                },
+            ),
+            (
+                2,
+                StoredStyleColor {
+                    color: Some(blue),
+                    color_token: Some("Theme/link".to_owned()),
+                },
+            ),
+            (3, StoredStyleColor::default()),
+        ])
+    );
+    assert_eq!(res.bytes(), budget.current_bytes());
+}

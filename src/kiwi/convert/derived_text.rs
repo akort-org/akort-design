@@ -114,6 +114,7 @@ pub(super) fn extract_derived_text_data(
         raw_kiwi_bytes,
         truncation_start_index: extracted.truncation_start_index,
         is_blank_layout: extracted.is_blank_layout,
+        style_overrides: BTreeMap::new(),
     };
     Ok((dt, res))
 }

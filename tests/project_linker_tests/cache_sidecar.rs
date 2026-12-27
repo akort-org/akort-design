@@ -383,6 +383,7 @@ fn cold_load_preserves_unified_preserved_fig_data_fields() {
                 raw_kiwi_bytes: dt_bytes,
                 truncation_start_index: None,
                 is_blank_layout: false,
+                ..DerivedTextData::default()
             },
         )]),
         extra_blobs: BTreeMap::from([(

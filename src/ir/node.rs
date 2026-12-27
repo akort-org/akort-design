@@ -703,6 +703,9 @@ pub struct NodeRecord {
     pub guides: Option<Box<crate::ir::Guides>>,
     pub grid_placement: Option<GridPlacement>,
     pub text: Option<TextData>,
+    /// Instance-overridden `styleOverrideTable` paints; absent means inherit the node's stored table.
+    #[serde(skip)]
+    pub text_style_overrides: Option<Box<BTreeMap<u32, crate::ir::StoredStyleColor>>>,
     pub vector: Option<VectorData>,
     pub boolean_op: Option<BooleanOp>,
     pub ellipse_arc: Option<EllipseArc>,
@@ -773,6 +776,7 @@ impl Default for NodeRecord {
             guides: None,
             grid_placement: None,
             text: None,
+            text_style_overrides: None,
             vector: None,
             boolean_op: None,
             ellipse_arc: None,

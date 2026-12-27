@@ -12,11 +12,13 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData,
     DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
-    ResolvedView, ShapedGlyphRun, TextData, TextStyle, WireGuid,
+    ResolvedView, ShapedGlyphRun, StoredStyleColor, TextData, WireGuid,
 };
+use crate::limits::MemoryReservation;
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
-    estimate_shaped_text_bytes, run_own_color, run_style_for_cluster, utf16_offset_to_utf8,
+    estimate_shaped_text_bytes, own_text_style_color, run_own_color, run_style_for_cluster,
+    utf16_offset_to_utf8,
 };
 use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
 
@@ -350,6 +352,7 @@ pub(super) struct SavedGlyphs<'a> {
     pub(super) glyph_blobs: &'a [u32],
     pub(super) truncation_start_index: Option<u32>,
     pub(super) decorations: Option<&'a [DecorationRect]>,
+    pub(super) style_overrides: Option<&'a BTreeMap<u32, StoredStyleColor>>,
     /// Figma laid the text out and drew nothing, so having no glyphs is complete.
     pub(super) is_blank_layout: bool,
 }
@@ -370,6 +373,7 @@ impl<'a> SavedGlyphs<'a> {
             glyph_blobs: &text.glyph_blobs,
             truncation_start_index: text.truncation_start_index,
             decorations: None,
+            style_overrides: Some(&text.style_overrides),
             is_blank_layout: text.is_blank_layout,
         }
     }
@@ -436,6 +440,10 @@ pub(super) fn stored_glyphs<'a>(
         // An entry without glyphs means none are stored for this instance, so the master's do not apply.
         return Some(SavedGlyphs {
             decorations: in_instance,
+            style_overrides: preserved
+                .derived_text
+                .get(&leaf)
+                .map(|dt| &dt.style_overrides),
             ..symbol.map(SavedGlyphs::of_symbol).unwrap_or_default()
         });
     }
@@ -467,7 +475,13 @@ fn matching_glyphs<'a>(
                     })
             });
         if let Some(symbol) = symbol {
-            return Some(SavedGlyphs::of_symbol(symbol));
+            let style_overrides = text_guid(preserved, draw)
+                .and_then(|guid| preserved.derived_text.get(&guid))
+                .map(|dt| &dt.style_overrides);
+            return Some(SavedGlyphs {
+                style_overrides,
+                ..SavedGlyphs::of_symbol(symbol)
+            });
         }
     }
     let guid = text_guid(preserved, draw)?;
@@ -510,6 +524,7 @@ pub(super) fn record_preserved_glyphs(
         glyph_blobs,
         truncation_start_index,
         decorations: stored_decorations,
+        style_overrides,
         is_blank_layout: _,
     } = saved;
     let needs_styled_glyphs =
@@ -524,6 +539,10 @@ pub(super) fn record_preserved_glyphs(
     let truncated =
         truncation_start_index.is_some() || text.is_some_and(|t| t.auto_resize.truncates());
     let glyphs = shown_glyphs(glyphs, truncated, truncation_start_index);
+    let active_overrides = node.text_style_overrides.as_deref().or(style_overrides);
+    let (marker_colors, _marker_colors_res) =
+        resolve_marker_colors(ctx, text, glyphs, active_overrides)?;
+    let mut missing_marker_styles: Vec<u32> = Vec::new();
     enum PreparedGlyph<'g> {
         Emoji(&'g [u32], [f32; 4], Transform, f32),
         Placed(PathId, Transform, Option<ColorRgba>),
@@ -546,16 +565,29 @@ pub(super) fn record_preserved_glyphs(
         let px = glyph.position_x.filter(|v| v.is_finite()).unwrap_or(0.0);
         let py = glyph.position_y.filter(|v| v.is_finite()).unwrap_or(0.0);
         let run_style = text.and_then(|t| {
-            if let Some(fc) = glyph.first_character {
-                let byte_idx = utf16_offset_to_utf8(&t.content, fc as usize);
-                run_style_for_cluster(t, byte_idx)
-            } else if glyph.style_id.is_some_and(|id| id != 0) {
-                marker_run_style(t, glyphs, idx, py)
-            } else {
-                None
-            }
+            let fc = glyph.first_character?;
+            let byte_idx = utf16_offset_to_utf8(&t.content, fc as usize);
+            run_style_for_cluster(t, byte_idx)
         });
-        let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
+        let run_color = match (glyph.first_character, glyph.style_id) {
+            (Some(_), _) => text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style)),
+            (None, Some(id)) if id != 0 => match marker_colors
+                .binary_search_by_key(&id, |&(s, _)| s)
+            {
+                Ok(pos) => marker_colors[pos].1,
+                Err(_) => {
+                    if !missing_marker_styles.contains(&id) {
+                        missing_marker_styles.push(id);
+                        let message = format!(
+                            "text style {id} of a stored list marker is not in the override table; painted like the node"
+                        );
+                        ctx.emit_diag("StoredListMarkerStyleMissing", node.id.as_str(), message)?;
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
 
         if needs_styled_glyphs
             && glyph.first_character.is_some()
@@ -756,219 +788,41 @@ impl OutlinePen for SkiaOutlinePen {
     }
 }
 
-/// Style of the first character on a stored list marker's line.
-fn marker_run_style<'t>(
-    text: &'t TextData,
+type MarkerColors = Vec<(u32, Option<ColorRgba>)>;
+
+/// Resolves `styleOverrideTable` paint overrides once per node when a stored marker uses one.
+fn resolve_marker_colors(
+    ctx: &RecordContext<'_>,
+    text: Option<&TextData>,
     glyphs: &[DerivedTextGlyph],
-    idx: usize,
-    py: f32,
-) -> Option<&'t TextStyle> {
-    let para_start = |fc: u32| {
-        let byte_idx = utf16_offset_to_utf8(&text.content, fc as usize);
-        text.content[..byte_idx]
-            .rfind('\n')
-            .map_or(0, |pos| pos + 1)
+    overrides: Option<&BTreeMap<u32, StoredStyleColor>>,
+) -> DesignResult<(MarkerColors, MemoryReservation)> {
+    let has_styled_marker = glyphs
+        .iter()
+        .any(|g| g.first_character.is_none() && g.style_id.is_some_and(|id| id != 0));
+    let (Some(overrides), true) = (overrides, has_styled_marker) else {
+        return Ok((Vec::new(), ctx.budget.try_reserve(0)?));
     };
-    if let Some(fc) = glyphs.iter().find_map(|g| {
-        let fc = g.first_character?;
-        let gy = g.position_y.filter(|v| v.is_finite())?;
-        ((gy - py).abs() <= 1e-2).then_some(fc)
-    }) {
-        return run_style_for_cluster(text, para_start(fc));
+    let bytes = overrides
+        .len()
+        .saturating_mul(size_of::<(u32, Option<ColorRgba>)>());
+    let res = ctx.budget.try_reserve(bytes)?;
+    let mut resolved = Vec::with_capacity(overrides.len());
+    for (&id, style) in overrides {
+        let color = text.and_then(|t| {
+            own_text_style_color(
+                ctx.doc,
+                ctx.resolved,
+                t,
+                style.color,
+                style.color_token.as_deref(),
+            )
+        });
+        resolved.push((id, color));
     }
-    let (mut skipped_blank, mut last_y, mut prev_fc) = (0_usize, None::<f32>, None);
-    for prev in glyphs[..idx].iter().rev() {
-        if let Some(fc) = prev.first_character {
-            prev_fc = Some(fc);
-            break;
-        }
-        if let Some(gy) = prev.position_y.filter(|v| v.is_finite())
-            && (gy - py).abs() > 1e-2
-            && last_y.is_none_or(|ly| (gy - ly).abs() > 1e-2)
-        {
-            skipped_blank += 1;
-            last_y = Some(gy);
-        }
-    }
-    let mut start = match prev_fc {
-        Some(fc) => {
-            let byte_idx = utf16_offset_to_utf8(&text.content, fc as usize);
-            text.content[byte_idx..]
-                .find('\n')
-                .map(|off| byte_idx + off + 1)?
-        }
-        None => 0,
-    };
-    for _ in 0..skipped_blank {
-        start += text.content[start..].find('\n')? + 1;
-    }
-    run_style_for_cluster(text, start)
+    Ok((resolved, res))
 }
 
 #[cfg(test)]
-mod tests {
-    use base64::Engine as _;
-
-    use super::super::record_text_node;
-    use super::*;
-    use crate::ir::{NodeId, RawBlobRef, TextData, Transform2D};
-    use crate::limits::{DesignLimits, RequestMemoryBudget};
-    use crate::raster::display_list::DisplayList;
-    use crate::raster::display_list::record_ctx::RecordInputs;
-    use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
-
-    const GUID: WireGuid = WireGuid {
-        session_id: 1,
-        local_id: 2,
-    };
-    const INK: u32 = 7;
-    const BLANK: u32 = 8;
-    const MISSING: u32 = 9;
-
-    fn glyph(commands_blob: u32, x: f32, first_character: Option<u32>) -> DerivedTextGlyph {
-        DerivedTextGlyph {
-            commands_blob,
-            position_x: Some(x),
-            position_y: Some(15.0),
-            font_size: 14.0,
-            first_character,
-            ..DerivedTextGlyph::default()
-        }
-    }
-
-    fn triangle() -> String {
-        let mut blob = Vec::new();
-        for (cmd, x, y) in [(1_u8, 0.0_f32, 0.0_f32), (2, 0.5, 0.0), (2, 0.5, 0.7)] {
-            blob.push(cmd);
-            blob.extend_from_slice(&x.to_le_bytes());
-            blob.extend_from_slice(&y.to_le_bytes());
-        }
-        blob.push(0);
-        base64::engine::general_purpose::STANDARD.encode(&blob)
-    }
-
-    /// Records the authored text "..." with these saved glyphs, with or without a box from the file.
-    fn record(derived: DerivedTextData, uses_stored: bool) -> DisplayList {
-        let mut preserved = PreservedFigData::default();
-        for (index, bytes_b64) in [(INK, triangle()), (BLANK, String::new())] {
-            let blob = RawBlobRef {
-                index,
-                bytes_b64,
-                ..RawBlobRef::default()
-            };
-            preserved.extra_blobs.insert(index, blob);
-        }
-        preserved.derived_text.insert(GUID, derived);
-        let doc = AkDesignDocument {
-            preserved: Some(preserved.into()),
-            ..AkDesignDocument::default()
-        };
-        let mut text = TextData {
-            content: "...".to_owned(),
-            ..TextData::default()
-        };
-        text.default_style.font.family = "Inter".to_owned();
-        text.default_style.font_size = 14.0;
-        let node = NodeRecord {
-            id: NodeId::new("t1"),
-            kind: NodeKind::Text,
-            wire_guid: Some(GUID),
-            text: Some(text),
-            ..NodeRecord::default()
-        };
-        let occ = OccurrenceId::new("t1");
-        let mut resolved = ResolvedView::default();
-        if uses_stored {
-            resolved.stored_geometry.insert(occ.clone());
-        }
-        let shaper = CosmicTextShaper::new();
-        let inputs = RecordInputs {
-            doc: &doc,
-            resolved: &resolved,
-            shaper: &shaper,
-            icons: &LucideIconResolver,
-            prepared: None,
-            cosmic_shaper: Some(&shaper),
-            limits: DesignLimits::default(),
-            budget: RequestMemoryBudget::new(64 * 1024 * 1024),
-        };
-        let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap();
-        let world = Transform2D::identity();
-        record_text_node(&mut ctx, &occ, &node.id, &node, 80.0, 60.0, world).unwrap();
-        ctx.finish()
-    }
-
-    fn glyph_xs(list: &DisplayList) -> Vec<f32> {
-        let x = |cmd: &PaintCmd| match cmd {
-            // The triangle starts at the glyph's origin.
-            PaintCmd::FillPath { path, .. } => Some(list.path(*path)?.points[0][0]),
-            _ => None,
-        };
-        list.commands.iter().filter_map(x).collect()
-    }
-
-    fn has_code(list: &DisplayList, code: &str) -> bool {
-        list.diagnostics.iter().any(|d| d.code == code)
-    }
-
-    #[test]
-    fn blank_stored_glyphs_are_complete_and_unreadable_ones_are_shaped_again() {
-        for uses_stored in [true, false] {
-            let saved = |blobs: [u32; 2]| DerivedTextData {
-                glyphs: vec![glyph(blobs[0], 1.0, Some(0)), glyph(blobs[1], 9.0, Some(1))],
-                glyph_blobs: blobs.to_vec(),
-                ..DerivedTextData::default()
-            };
-            let blank = record(saved([BLANK, BLANK]), uses_stored);
-            assert!(blank.commands.is_empty(), "{:?}", blank.commands);
-            assert!(blank.diagnostics.is_empty(), "{:?}", blank.diagnostics);
-
-            let mixed = record(saved([BLANK, INK]), uses_stored);
-            assert_eq!(glyph_xs(&mixed), [9.0]);
-
-            let broken = record(saved([BLANK, MISSING]), uses_stored);
-            assert!(!glyph_xs(&broken).is_empty(), "the dots are shaped again");
-            assert!(has_code(&broken, "PreservedGlyphDecodeFallback"));
-            assert_eq!(has_code(&broken, "StoredGlyphsNotUsed"), uses_stored);
-        }
-    }
-
-    #[test]
-    fn a_blank_layout_draws_nothing_and_is_never_shaped_again() {
-        let empty = |is_blank_layout| DerivedTextData {
-            is_blank_layout,
-            ..DerivedTextData::default()
-        };
-        for uses_stored in [true, false] {
-            let blank = record(empty(true), uses_stored);
-            assert!(blank.commands.is_empty(), "{:?}", blank.commands);
-            assert!(blank.diagnostics.is_empty(), "{:?}", blank.diagnostics);
-        }
-        let unknown = record(empty(false), true);
-        assert!(!glyph_xs(&unknown).is_empty(), "the dots are shaped again");
-        assert!(has_code(&unknown, "StoredGlyphsNotUsed"));
-    }
-
-    #[test]
-    fn a_truncated_text_draws_every_stored_glyph_up_to_its_ellipsis() {
-        let glyphs = |ellipsis_blob| {
-            vec![
-                glyph(INK, 1.0, Some(0)),
-                glyph(INK, 9.0, Some(1)),
-                glyph(ellipsis_blob, 17.0, None),
-                glyph(INK, 25.0, Some(2)),
-            ]
-        };
-        let shown = |glyphs, truncation_start_index| {
-            let derived = DerivedTextData {
-                glyphs,
-                truncation_start_index,
-                ..DerivedTextData::default()
-            };
-            glyph_xs(&record(derived, true))
-        };
-        assert_eq!(shown(glyphs(INK), Some(1)), [1.0, 9.0, 17.0]);
-        assert_eq!(shown(glyphs(BLANK), Some(1)), [1.0, 9.0]);
-        assert_eq!(shown(glyphs(INK), None), [1.0, 9.0, 17.0, 25.0]);
-    }
-}
+#[path = "glyphs_tests.rs"]
+mod tests;

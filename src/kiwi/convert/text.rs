@@ -42,7 +42,9 @@ pub(super) use features::{emit_ot_features, is_variant_feature};
 use font_axes::{FONT_VARIATIONS, read_font_axes};
 pub(super) use font_axes::{emit_font_axes, has_unsaid_axis};
 pub(crate) use font_names::font_style_name;
-pub(super) use run_styles::stated_text_runs;
+pub(super) use run_styles::{
+    row_style_color, stated_style_overrides, stated_text_runs, style_rows,
+};
 use run_styles::{set_solid_text_paint, text_runs};
 
 pub(super) fn infer_font_weight_and_italic(style: &str) -> (u16, bool) {

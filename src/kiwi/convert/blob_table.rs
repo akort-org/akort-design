@@ -20,6 +20,8 @@ use super::component_props::parse_wire_guid_str;
 pub(super) use super::derived_text::extract_derived_text_data;
 use super::derived_text::{ExtractedDerivedText, extract_derived_glyphs_and_truncation};
 use super::import_pass::ImportPurpose;
+use super::node_import::NodeProjectionCtx;
+use super::text::{row_style_color, style_rows};
 use super::utf::{
     extract_plugin_and_shared_data, guid_from_kiwi, matrix_from_kiwi, sha256_hex, vector_from_kiwi,
 };
@@ -357,6 +359,7 @@ pub(super) fn capture_preserved_fields(
                 raw_kiwi_bytes: Vec::new(),
                 truncation_start_index: extracted.truncation_start_index,
                 is_blank_layout: extracted.is_blank_layout,
+                style_overrides: BTreeMap::new(),
             };
             (dt_data, dt_res)
         };
@@ -406,6 +409,54 @@ pub(super) fn capture_preserved_fields(
         reserve_additional(budget, res, est)?;
         preserved.shared_plugin_data.insert(guid, shared);
     }
+    Ok(())
+}
+
+/// Saves `textData.styleOverrideTable` paint overrides on `derived_text[guid]` for list markers.
+pub(super) fn attach_derived_text_style_overrides(
+    nc: &KiwiValue,
+    guid: WireGuid,
+    ctx: &NodeProjectionCtx<'_>,
+    preserved: &mut PreservedFigData,
+    budget: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let Some(dt_data) = preserved.derived_text.get_mut(&guid) else {
+        return Ok(());
+    };
+    let Some(td) = nc.field("textData") else {
+        return Ok(());
+    };
+    let has_styled_marker = dt_data
+        .glyphs
+        .iter()
+        .any(|g| g.first_character.is_none() && g.style_id.is_some());
+    let has_list = rows_of(Some(td), "lines").iter().any(|line| {
+        !matches!(
+            line.field("lineType").and_then(KiwiValue::as_str),
+            None | Some("PLAIN")
+        )
+    });
+    if !has_styled_marker && !has_list {
+        return Ok(());
+    }
+    let mut overrides = BTreeMap::new();
+    let mut overrides_res = budget.try_reserve(0)?;
+    for (id, entry) in style_rows(td) {
+        let color = row_style_color(
+            entry,
+            ctx.schema,
+            ctx.var_guid_to_token,
+            ctx.wire_to_sha256,
+            Some(ctx.style_paints),
+        );
+        let first_leaf = if overrides.is_empty() { 640 } else { 0 };
+        let entry_bytes = first_leaf + 96 + color.heap_bytes();
+        reserve_additional(budget, &mut overrides_res, entry_bytes)?;
+        overrides.insert(id, color);
+    }
+    res.absorb(overrides_res);
+    dt_data.style_overrides = overrides;
     Ok(())
 }
 

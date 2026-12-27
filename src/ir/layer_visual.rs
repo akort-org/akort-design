@@ -13,6 +13,7 @@ use crate::ir::text::{
     DecorationLook, FontSpec, LetterSpacing, LineHeight, TextCase, TextData, TextDecoration,
     TextRun, TextStyle, set_opentype_feature,
 };
+use crate::ir::wire_types::StoredStyleColor;
 use crate::scene::tree::{is_effect_style_key, is_fill_style_key, is_stroke_style_key};
 
 const _: () = assert!(size_of::<VisualField>() <= 24);
@@ -81,6 +82,8 @@ pub enum VisualField {
     PinnedModes(StatedEntries),
     /// Character styles of the text stated just before; they replace those of the layer.
     TextRuns(Box<[TextRunOverride]>),
+    /// Style-id paint overrides of an instance's `textData.styleOverrideTable`.
+    TextStyleOverrides(Box<[(u32, StoredStyleColor)]>),
     /// Id of the frame whose children fill the slot; only scene expansion acts on it.
     SlotContent(Box<str>),
 }
@@ -276,6 +279,11 @@ impl VisualField {
                 }
             }
             Self::TextRuns(runs) => runs.iter_mut().for_each(TextRunOverride::normalize),
+            Self::TextStyleOverrides(entries) => {
+                for (_, style) in entries {
+                    style.normalize();
+                }
+            }
             Self::FillStyle(_)
             | Self::StrokeStyle(_)
             | Self::TextStyle(_)
@@ -313,6 +321,10 @@ impl VisualField {
                 let nested = runs.iter().map(TextRunOverride::heap_bytes);
                 size_of_val(&**runs) + nested.sum::<usize>()
             }
+            Self::TextStyleOverrides(entries) => {
+                let nested = entries.iter().map(|(_, style)| style.heap_bytes());
+                size_of_val(&**entries) + nested.sum::<usize>()
+            }
             Self::SlotContent(id) => id.len(),
             Self::CornerRadii { .. }
             | Self::BorderWeights { .. }
@@ -346,6 +358,11 @@ impl VisualField {
             Self::TextRuns(runs) => runs
                 .iter()
                 .flat_map(TextRunOverride::float_values)
+                .collect(),
+            Self::TextStyleOverrides(entries) => entries
+                .iter()
+                .filter_map(|(_, style)| style.color)
+                .flat_map(|c| [c.r, c.g, c.b, c.a])
                 .collect(),
             Self::FillStyle(_)
             | Self::StrokeStyle(_)
@@ -399,6 +416,7 @@ impl VisualField {
             | Self::TextDecoration(_)
             | Self::PinnedModes(_)
             | Self::TextRuns(_)
+            | Self::TextStyleOverrides(_)
             | Self::SlotContent(_) => false,
         }
     }
@@ -490,6 +508,9 @@ impl VisualField {
                 if let Some(text) = &mut node.text {
                     replace_runs(text, runs);
                 }
+            }
+            Self::TextStyleOverrides(entries) => {
+                node.text_style_overrides = Some(Box::new(entries.iter().cloned().collect()));
             }
             // The content belongs to the children of the layer, not to its record.
             Self::SlotContent(_) => {}

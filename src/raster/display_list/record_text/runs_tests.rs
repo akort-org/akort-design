@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
+
 use super::super::tests::{
     glyph, record_node, stored_doc, stored_view, text_node, two_glyphs, underlined,
 };
 use super::*;
 use crate::ir::{
     AkDesignDocument, ColorRgba, DecorationRect, DerivedTextGlyph, GradientStop, NodeId,
-    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, TextData, TextDecoration, TextRun,
-    TextStyle, Transform2D, WireGuid,
+    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, StoredStyleColor, TextData,
+    TextDecoration, TextRun, TextStyle, Transform2D, WireGuid,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::record_boolean::test_support::{command_tags, record_doc, solid};
@@ -433,7 +435,29 @@ fn stored_list_marker_takes_color_from_its_lines_first_character() {
         glyph(24.0, 75.0, 14.0, 8),
     ];
     let node = text_node(&text);
-    let doc = stored_doc(&text, glyphs, &[]);
+    let mut doc = stored_doc(&text, glyphs, &[]);
+    let overrides = BTreeMap::from([
+        (
+            1,
+            StoredStyleColor {
+                color: Some(RED),
+                color_token: None,
+            },
+        ),
+        (
+            2,
+            StoredStyleColor {
+                color: Some(blue),
+                color_token: None,
+            },
+        ),
+    ]);
+    let preserved = doc.preserved.as_mut().unwrap();
+    preserved
+        .derived_text
+        .get_mut(&GUID)
+        .unwrap()
+        .style_overrides = overrides;
     let list = record_node(&doc, &stored_view("t1"), &node, "t1");
     let colors: Vec<_> = list
         .commands
@@ -455,6 +479,151 @@ fn stored_list_marker_takes_color_from_its_lines_first_character() {
     assert_eq!(
         colors,
         [RED, RED, black, blue, black, RED, black, black],
+        "{colors:?}"
+    );
+    assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
+}
+
+#[test]
+fn stored_list_markers_resolve_style_id_on_competing_baselines() {
+    let blue = ColorRgba {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    let green = ColorRgba {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let black = ColorRgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let mut text = plain("a\nb");
+    text.runs.push(TextRun {
+        start: 0,
+        end: 1,
+        style: TextStyle {
+            color: Some(RED),
+            ..text.default_style.clone()
+        },
+    });
+    text.runs.push(TextRun {
+        start: 2,
+        end: 3,
+        style: TextStyle {
+            color: Some(blue),
+            ..text.default_style.clone()
+        },
+    });
+    let marker = |x: f32, y: f32, style_id: Option<u32>| DerivedTextGlyph {
+        commands_blob: 7,
+        position_x: Some(x),
+        position_y: Some(y),
+        font_size: 14.0,
+        first_character: None,
+        style_id,
+        ..DerivedTextGlyph::default()
+    };
+    // Two markers with different style ids share baseline y=15.0, plus one old marker without an id.
+    let glyphs = vec![
+        marker(2.0, 15.0, Some(1)),
+        glyph(24.0, 15.0, 14.0, 0),
+        marker(50.0, 15.0, Some(2)),
+        glyph(72.0, 15.0, 14.0, 2),
+        marker(2.0, 35.0, None),
+        marker(50.0, 35.0, Some(3)),
+        marker(90.0, 35.0, Some(99)),
+        marker(110.0, 35.0, Some(99)),
+    ];
+    let mut node = text_node(&text);
+    let mut doc = stored_doc(&text, glyphs, &[]);
+    let overrides = BTreeMap::from([
+        (
+            1,
+            StoredStyleColor {
+                color: Some(RED),
+                color_token: None,
+            },
+        ),
+        (
+            2,
+            StoredStyleColor {
+                color: Some(blue),
+                color_token: None,
+            },
+        ),
+        // Row 3 states no paint override, so it inherits the node's paint without a diagnostic.
+        (3, StoredStyleColor::default()),
+    ]);
+    let preserved = doc.preserved.as_mut().unwrap();
+    preserved
+        .derived_text
+        .get_mut(&GUID)
+        .unwrap()
+        .style_overrides = overrides;
+    let list = record_node(&doc, &stored_view("t1"), &node, "t1");
+    let colors: Vec<_> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCmd::FillPath {
+                paint: ResolvedPaint::Solid(c),
+                ..
+            } => Some(*c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        [RED, RED, blue, blue, black, black, black, black],
+        "{colors:?}"
+    );
+    let missing: Vec<_> = list
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "StoredListMarkerStyleMissing")
+        .collect();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+
+    // An instance-overridden table shadows the master's stored override table.
+    node.text_style_overrides = Some(Box::new(BTreeMap::from([
+        (
+            1,
+            StoredStyleColor {
+                color: Some(green),
+                color_token: None,
+            },
+        ),
+        (
+            2,
+            StoredStyleColor {
+                color: Some(RED),
+                color_token: None,
+            },
+        ),
+        (3, StoredStyleColor::default()),
+    ])));
+    let overridden = record_node(&doc, &stored_view("t1"), &node, "t1");
+    let colors: Vec<_> = overridden
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCmd::FillPath {
+                paint: ResolvedPaint::Solid(c),
+                ..
+            } => Some(*c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        [green, RED, RED, blue, black, black, black, black],
         "{colors:?}"
     );
 }

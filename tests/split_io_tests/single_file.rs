@@ -43,6 +43,7 @@ fn single_file_import_emits_source_sidecar_and_assets() {
                 raw_kiwi_bytes: vec![0],
                 truncation_start_index: None,
                 is_blank_layout: false,
+                ..DerivedTextData::default()
             },
         );
     }

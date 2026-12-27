@@ -734,6 +734,7 @@ fn compose_preserved_adopts_empty_dst_and_remaps_extra_blobs_and_derived_text() 
         raw_kiwi_bytes: raw_dt,
         truncation_start_index: None,
         is_blank_layout: false,
+        ..DerivedTextData::default()
     };
     assert!(
         remap_derived_text_blobs(schema, &mut dt, &r2.blob_index_remap, &budget, &limits).unwrap()
@@ -901,6 +902,7 @@ fn transcode_and_remap_overlays_across_mixed_schemas() {
         raw_kiwi_bytes: dt_bytes,
         truncation_start_index: None,
         is_blank_layout: false,
+        ..DerivedTextData::default()
     };
     assert!(transcode_and_remap_derived_text(&ss, &ds, false, &mut dt, &remap, &b, &l).unwrap());
     assert_eq!(

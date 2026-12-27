@@ -952,6 +952,7 @@ pub(super) fn project_node_record_from_nc(
         guides: guides::from_node(nc, ctx),
         grid_placement: layout.grid_placement,
         text,
+        text_style_overrides: None,
         vector,
         boolean_op,
         ellipse_arc,

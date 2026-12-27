@@ -16,7 +16,8 @@ use crate::split_io::populate_baseline_digests;
 use super::AKORT_SEMANTIC_ID_KEY;
 use super::absent_refs::AbsentRefs;
 use super::blob_table::{
-    BlobBytesLookup, CaptureMode, capture_preserved_fields, push_budgeted_vec,
+    BlobBytesLookup, CaptureMode, attach_derived_text_style_overrides, capture_preserved_fields,
+    push_budgeted_vec,
 };
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
@@ -635,6 +636,14 @@ pub(super) fn import_fig_inner(
             &nc,
             guid,
             capture,
+            &mut preserved,
+            budget,
+            &mut preserved_reservation,
+        )?;
+        attach_derived_text_style_overrides(
+            &nc,
+            guid,
+            &proj_ctx,
             &mut preserved,
             budget,
             &mut preserved_reservation,

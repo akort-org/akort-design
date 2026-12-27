@@ -863,6 +863,7 @@ mod tests {
                     raw_kiwi_bytes: vec![9; 2_000],
                     truncation_start_index: Some(3),
                     is_blank_layout: false,
+                    style_overrides: BTreeMap::new(),
                 },
             ),
             derived_symbol_text: one(text("1:1/2:2"), DerivedSymbolText::default()),

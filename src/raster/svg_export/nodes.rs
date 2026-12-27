@@ -19,6 +19,7 @@ use crate::raster::{
     resolve_fill_rule, resolve_occurrence_box,
 };
 
+use super::defs::BooleanMaskOutcome;
 use super::effects::{DropShadowParams, append_drop_shadow_primitives};
 use super::xml_util::{
     BudgetedStringBuf, build_svg_node_transform, emit_boolean_silhouette, fmt_f32,
@@ -399,19 +400,21 @@ impl<'a> SvgExportContext<'a> {
         h: f32,
     ) -> DesignResult<Option<BooleanRenderSource>> {
         self.report_missing_operands(occ, 0);
-        if let Some((final_mask, bounds)) =
-            self.register_boolean_mask(occ, abs_origin, parent_world_ts, crop_shift, w, h, 0)?
-        {
-            let outline = if occ.node.strokes.is_empty() {
-                Ok(None)
-            } else {
-                self.boolean_outline(occ, abs_origin)?
-            };
-            return Ok(Some(BooleanRenderSource::Mask {
-                final_mask,
-                bounds,
-                outline,
-            }));
+        match self.register_boolean_mask(occ, abs_origin, parent_world_ts, crop_shift, w, h, 0)? {
+            BooleanMaskOutcome::Mask((final_mask, bounds)) => {
+                let outline = if occ.node.strokes.is_empty() {
+                    Ok(None)
+                } else {
+                    self.boolean_outline(occ, abs_origin)?
+                };
+                return Ok(Some(BooleanRenderSource::Mask {
+                    final_mask,
+                    bounds,
+                    outline,
+                }));
+            }
+            BooleanMaskOutcome::Empty => return Ok(None),
+            BooleanMaskOutcome::NoChildren => {}
         }
         let Some(path) = occ
             .node

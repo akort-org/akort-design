@@ -453,15 +453,15 @@ impl<'a> RecordContext<'a> {
     pub(crate) fn decode_glass(
         &mut self,
         raw: &crate::ir::UnknownEffectRaw,
-    ) -> DesignResult<Option<crate::ir::GlassEffect>> {
-        if let Some(glass) = crate::ir::GlassEffect::from_metadata(raw) {
-            return Ok(Some(glass));
+    ) -> DesignResult<Option<crate::ir::DecodedGlass>> {
+        if let Some(decoded) = crate::ir::GlassEffect::from_metadata_checked(raw) {
+            return Ok(Some(decoded));
         }
         self.ensure_wire_schema()?;
         let Some(schema) = self.wire_schema.as_ref().map(WireSchemaHolder::as_schema) else {
             return Ok(None);
         };
-        crate::ir::GlassEffect::from_raw(schema, raw)
+        crate::ir::GlassEffect::from_raw_checked(schema, raw)
     }
 
     pub(crate) fn decode_noise(

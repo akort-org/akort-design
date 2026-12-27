@@ -250,7 +250,7 @@ pub(super) fn collect_glass_effects(
         if kind != "GLASS" {
             continue;
         }
-        let Some(glass) = ctx.decode_glass(raw)? else {
+        let Some(decoded) = ctx.decode_glass(raw)? else {
             ctx.emit_diag(
                 "UnsupportedEffectDiagnostic",
                 node.id.as_str(),
@@ -258,6 +258,17 @@ pub(super) fn collect_glass_effects(
             )?;
             continue;
         };
+        for field in decoded.defaulted_fields {
+            ctx.emit_diag(
+                "GlassFieldDefaulted",
+                node.id.as_str(),
+                format!(
+                    "effect {} (glass) had malformed field `{field}`; replaced with default",
+                    effect_idx + 1
+                ),
+            )?;
+        }
+        let glass = decoded.effect;
         let params = GlassParams {
             size: [frame.w, frame.h],
             corner_radius,
@@ -273,7 +284,15 @@ pub(super) fn collect_glass_effects(
         if let Some(reason) = params.clamped_limit_reason() {
             ctx.emit_diag("GlassLimitClamped", node.id.as_str(), reason)?;
         }
-        report_glass_approximations(ctx, node, frame, effect_idx, glass, params)?;
+        report_glass_approximations(
+            ctx,
+            node,
+            frame,
+            effect_idx,
+            effect.blend_mode,
+            glass,
+            params,
+        )?;
         specs.push(GlassSpec {
             path,
             fill_rule,
@@ -285,11 +304,13 @@ pub(super) fn collect_glass_effects(
 }
 
 /// Emits narrowed diagnostics for GLASS cases read from a single cell or not yet proven against Figma.
+#[allow(clippy::too_many_arguments)]
 fn report_glass_approximations(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     frame: NodeFrame,
     effect_idx: usize,
+    effect_blend_mode: BlendMode,
     glass: GlassEffect,
     params: GlassParams,
 ) -> DesignResult<()> {
@@ -373,6 +394,16 @@ fn report_glass_approximations(
             format!(
                 "effect {at} (glass) on a layer with blend mode {:?} is unverified against Figma",
                 node.blend_mode
+            ),
+        )?;
+    }
+    if effect_blend_mode != BlendMode::Normal {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) has blend mode {:?}; non-normal glass effect blend modes are drawn as Normal",
+                effect_blend_mode
             ),
         )?;
     }

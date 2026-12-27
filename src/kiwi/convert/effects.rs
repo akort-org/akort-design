@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, ColorRgba, Effect, EffectKind, EffectWord, GlassEffect, NoiseEffect,
+    BlendMode, ColorRgba, DecodedGlass, Effect, EffectKind, EffectWord, GlassEffect, NoiseEffect,
     NoiseEffectKind, Paint, PreservedFigData, ProgressiveBlur, TextureEffect, UnknownEffectRaw,
     WireGuid,
 };
@@ -38,32 +38,48 @@ fn decode_unknown_effect_raw(
 }
 
 impl GlassEffect {
+    /// Decodes a raw `GLASS` effect from Kiwi wire bytes or metadata, recording any malformed defaulted fields.
+    pub(crate) fn from_raw_checked(
+        schema: &KiwiSchema,
+        raw: &UnknownEffectRaw,
+    ) -> DesignResult<Option<DecodedGlass>> {
+        let Some(fields) = decode_unknown_effect_raw(schema, raw)? else {
+            return Ok(None);
+        };
+        let obj = KiwiValue::Object(fields);
+        let mut defaulted_fields = Vec::new();
+        let mut get = |wire: &'static str, default: f32| match obj.field(wire) {
+            None => default,
+            Some(val) => match val.as_f32().filter(|v| v.is_finite()) {
+                Some(v) => v,
+                None => {
+                    defaulted_fields.push(wire);
+                    default
+                }
+            },
+        };
+        let d = Self::default();
+        Ok(Some(DecodedGlass {
+            effect: Self {
+                depth: get("refractionRadius", d.depth),
+                refraction: get("refractionIntensity", d.refraction),
+                light: get("specularIntensity", d.light),
+                angle_deg: get("specularAngle", d.angle_deg),
+                dispersion: get("chromaticAberration", d.dispersion),
+                frost: get("radius", d.frost),
+                bevel: get("bevelSize", d.bevel),
+                reflection: get("reflectionDistance", d.reflection),
+            },
+            defaulted_fields,
+        }))
+    }
+
     /// Decodes a raw `GLASS` effect from its Kiwi wire bytes or metadata.
     pub(crate) fn from_raw(
         schema: &KiwiSchema,
         raw: &UnknownEffectRaw,
     ) -> DesignResult<Option<Self>> {
-        let Some(fields) = decode_unknown_effect_raw(schema, raw)? else {
-            return Ok(None);
-        };
-        let obj = KiwiValue::Object(fields);
-        let get = |wire: &str, default: f32| {
-            obj.field(wire)
-                .and_then(KiwiValue::as_f32)
-                .filter(|v| v.is_finite())
-                .unwrap_or(default)
-        };
-        let d = Self::default();
-        Ok(Some(Self {
-            depth: get("refractionRadius", d.depth),
-            refraction: get("refractionIntensity", d.refraction),
-            light: get("specularIntensity", d.light),
-            angle_deg: get("specularAngle", d.angle_deg),
-            dispersion: get("chromaticAberration", d.dispersion),
-            frost: get("radius", d.frost),
-            bevel: get("bevelSize", d.bevel),
-            reflection: get("reflectionDistance", d.reflection),
-        }))
+        Ok(Self::from_raw_checked(schema, raw)?.map(|decoded| decoded.effect))
     }
 }
 

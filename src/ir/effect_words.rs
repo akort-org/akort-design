@@ -363,33 +363,52 @@ impl Default for GlassEffect {
     }
 }
 
+/// Decoded `GLASS` effect together with any present wire fields whose malformed value fell back to a default.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecodedGlass {
+    pub(crate) effect: GlassEffect,
+    pub(crate) defaulted_fields: Vec<&'static str>,
+}
+
 impl GlassEffect {
-    /// Decodes a `GLASS` effect whose fields live directly in `raw.metadata`.
-    pub(crate) fn from_metadata(raw: &UnknownEffectRaw) -> Option<Self> {
+    /// Decodes a `GLASS` effect from `raw.metadata`, recording any present field that was malformed and defaulted.
+    pub(crate) fn from_metadata_checked(raw: &UnknownEffectRaw) -> Option<DecodedGlass> {
         if !raw.kiwi_bytes.is_empty() {
             return None;
         }
         let PropertyValue::Object(fields) = raw.metadata.as_ref()? else {
             return None;
         };
-        let get = |wire: &str, default: f32| {
-            fields
-                .get(wire)
-                .and_then(number)
-                .filter(|v| v.is_finite())
-                .unwrap_or(default)
+        let mut defaulted_fields = Vec::new();
+        let mut get = |wire: &'static str, default: f32| match fields.get(wire) {
+            None => default,
+            Some(val) => match number(val).filter(|v| v.is_finite()) {
+                Some(v) => v,
+                None => {
+                    defaulted_fields.push(wire);
+                    default
+                }
+            },
         };
         let d = Self::default();
-        Some(Self {
-            depth: get("refractionRadius", d.depth),
-            refraction: get("refractionIntensity", d.refraction),
-            light: get("specularIntensity", d.light),
-            angle_deg: get("specularAngle", d.angle_deg),
-            dispersion: get("chromaticAberration", d.dispersion),
-            frost: get("radius", d.frost),
-            bevel: get("bevelSize", d.bevel),
-            reflection: get("reflectionDistance", d.reflection),
+        Some(DecodedGlass {
+            effect: Self {
+                depth: get("refractionRadius", d.depth),
+                refraction: get("refractionIntensity", d.refraction),
+                light: get("specularIntensity", d.light),
+                angle_deg: get("specularAngle", d.angle_deg),
+                dispersion: get("chromaticAberration", d.dispersion),
+                frost: get("radius", d.frost),
+                bevel: get("bevelSize", d.bevel),
+                reflection: get("reflectionDistance", d.reflection),
+            },
+            defaulted_fields,
         })
+    }
+
+    /// Decodes a `GLASS` effect whose fields live directly in `raw.metadata`.
+    pub(crate) fn from_metadata(raw: &UnknownEffectRaw) -> Option<Self> {
+        Self::from_metadata_checked(raw).map(|decoded| decoded.effect)
     }
 }
 

@@ -229,4 +229,110 @@ fn glass_effect_records_before_fill_with_decoded_fields() {
     assert_eq!(spec.params.angle_deg, 30.0);
     assert_eq!(spec.params.dispersion, 0.2);
     assert_eq!(spec.params.frost, 4.0);
+    assert!(
+        !list.diagnostics.iter().any(|d| {
+            d.code == "GlassFieldDefaulted"
+                || (d.code == "GlassEffectApproximated" && d.message.contains("blend mode"))
+        }),
+        "valid normal glass should not emit field-default or blend-mode diagnostics: {:?}",
+        list.diagnostics
+    );
+}
+
+#[test]
+fn malformed_glass_fields_and_non_normal_effect_blend_mode_emit_diagnostics() {
+    use std::collections::BTreeMap;
+
+    use crate::ir::{PropertyValue, UnknownEffectRaw};
+
+    let fields = BTreeMap::from([
+        (
+            "refractionRadius".to_owned(),
+            PropertyValue::String("not-a-number".to_owned()),
+        ),
+        (
+            "refractionIntensity".to_owned(),
+            PropertyValue::Float(f64::NAN),
+        ),
+        ("specularIntensity".to_owned(), PropertyValue::Float(0.4)),
+        ("specularAngle".to_owned(), PropertyValue::Float(45.0)),
+        ("chromaticAberration".to_owned(), PropertyValue::Float(0.0)),
+        ("radius".to_owned(), PropertyValue::Float(2.0)),
+    ]);
+    let mut root = node("root", NodeKind::Frame, [0.0, 0.0, 80.0, 72.0], &[]);
+    root.corner_radii = CornerRadii::uniform(12.0);
+    root.fills = vec![solid(0.1)];
+    root.effects = vec![Effect {
+        visible: true,
+        blend_mode: BlendMode::Multiply,
+        kind: EffectKind::Exotic {
+            kind: "GLASS".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }];
+    let list = record_root(vec![root], &ResolvedView::default(), "root");
+    let defaulted: Vec<_> = list
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "GlassFieldDefaulted")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        defaulted.len(),
+        2,
+        "expected 2 GlassFieldDefaulted diagnostics, got {:?}",
+        list.diagnostics
+    );
+    assert!(
+        defaulted.iter().any(|m| m.contains("refractionRadius")),
+        "{defaulted:?}"
+    );
+    assert!(
+        defaulted.iter().any(|m| m.contains("refractionIntensity")),
+        "{defaulted:?}"
+    );
+    assert!(
+        list.diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated" && d.message.contains("Multiply")),
+        "expected GlassEffectApproximated for non-normal effect blend mode, got {:?}",
+        list.diagnostics
+    );
+
+    // Also verify the Kiwi binary wire path reports non-finite fields instead of defaulting silently.
+    let schema = crate::kiwi::try_default_fig_schema().unwrap();
+    let kiwi_effect = crate::kiwi::KiwiValue::Object(BTreeMap::from([
+        (
+            "type".to_owned(),
+            crate::kiwi::KiwiValue::enum_named("GLASS"),
+        ),
+        (
+            "radius".to_owned(),
+            crate::kiwi::KiwiValue::Float(f32::INFINITY),
+        ),
+        (
+            "refractionRadius".to_owned(),
+            crate::kiwi::KiwiValue::Float(16.0),
+        ),
+    ]));
+    let kiwi_bytes = crate::kiwi::encode_message(schema, "Effect", &kiwi_effect).unwrap();
+    let mut kiwi_root = node("kiwi_root", NodeKind::Frame, [0.0, 0.0, 80.0, 72.0], &[]);
+    kiwi_root.fills = vec![solid(0.1)];
+    kiwi_root.effects = vec![Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "GLASS".to_owned(),
+            raw: UnknownEffectRaw::from_kiwi_bytes(kiwi_bytes),
+        },
+    }];
+    let kiwi_list = record_root(vec![kiwi_root], &ResolvedView::default(), "kiwi_root");
+    assert!(
+        kiwi_list
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GlassFieldDefaulted" && d.message.contains("radius")),
+        "expected GlassFieldDefaulted on Kiwi wire path, got {:?}",
+        kiwi_list.diagnostics
+    );
 }

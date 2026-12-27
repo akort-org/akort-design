@@ -157,7 +157,7 @@ impl DecorationLines {
                     let node_id = draw.node.id.as_str();
                     ctx.emit_diag("TextDecorationApproximated", node_id, message.to_owned())?;
                 }
-                if let Some(line) = line_path(style, rect) {
+                if let Some(line) = line_path(style, rect, &ctx.budget)? {
                     path.push_path(&line);
                 }
             }

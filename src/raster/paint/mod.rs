@@ -20,7 +20,7 @@ pub(crate) use gradients::{PaintImage, paint_fill};
 #[cfg(feature = "gpu")]
 pub(crate) use gradients::{has_no_gradient_space, samples_nearest, unplaced_gradient_diagnostic};
 pub use gradients::{sample_sorted_gradient_stops, sort_gradient_stops};
-pub(crate) use offset::push_join;
+pub(crate) use offset::{push_join, stroke_outline};
 pub(crate) use pattern::fill_with_cells;
 pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
 

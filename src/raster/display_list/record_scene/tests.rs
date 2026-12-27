@@ -553,3 +553,47 @@ fn several_shadows_of_an_unclipped_frame_with_children_are_blended_first() {
     let list = record_root(vec![card, hidden_child], &ResolvedView::default(), "card");
     assert_eq!(command_tags(&list), ["begin", "iso", "drop", "uniso", "fill", "end"]);
 }
+
+#[test]
+fn hard_shadow_with_spread_clamps_corner_radii_before_adding_spread() {
+    let mut rect = node("r", NodeKind::RoundedRectangle, [0.0, 0.0, 80.0, 48.0], &[]);
+    rect.fills = vec![solid(1.0)];
+    rect.corner_radii = crate::ir::CornerRadii {
+        top_left: 60.0,
+        top_right: 0.0,
+        bottom_right: 0.0,
+        bottom_left: 0.0,
+    };
+    rect.effects = vec![effect(EffectKind::DropShadow {
+        color: ColorRgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        },
+        offset_x: 0.0,
+        offset_y: 0.0,
+        radius: 0.0,
+        spread: 4.0,
+        show_shadow_behind_node: false,
+    })];
+    let list = record_root(vec![rect], &ResolvedView::default(), "r");
+    let source_path = list
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            PaintCmd::DropShadow {
+                source: EffectSource::SpreadPath { spread_path, .. },
+                ..
+            } => Some(*spread_path),
+            _ => None,
+        })
+        .expect("hard drop shadow spread path");
+    let data = list.path(source_path).expect("path data");
+    // Clamping TL=60 to h=48 before adding spread=4 gives radius 52 on [-4..84, -4..52], so MoveTo is at x=-4+52=48.
+    let first_x = data.points[0][0];
+    assert!(
+        (first_x - 48.0).abs() < 1e-3,
+        "expected top-left arc start at x=48.0 (r=48+4), got {first_x}"
+    );
+}

@@ -6,6 +6,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, BooleanOp, CornerRadii, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D,
 };
+use crate::raster::corner_radii::clamp_corner_radii;
 use crate::raster::raster_shadow::is_exact_radius;
 
 use super::super::record_ctx::RecordContext;
@@ -246,7 +247,7 @@ fn resized_outline(
         return Ok(None);
     }
     let radius = |r: f32| if r > 1e-4 { (r + outset).max(0.0) } else { 0.0 };
-    let radii = node.corner_radii;
+    let radii = clamp_corner_radii(w, h, node.corner_radii);
     let grown = NodeRecord {
         kind: node.kind,
         corner_radii: CornerRadii {

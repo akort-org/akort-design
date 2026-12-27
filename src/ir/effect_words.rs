@@ -303,7 +303,8 @@ impl ProgressiveBlur {
             Some((_, EffectValue::Float(v))) => *v,
             _ => default,
         };
-        let point_of = |name: &str, default: [f32; 2]| match values.iter().find(|(n, _)| *n == name) {
+        let point_of = |name: &str, default: [f32; 2]| match values.iter().find(|(n, _)| *n == name)
+        {
             Some((_, EffectValue::Point(p))) => *p,
             _ => default,
         };
@@ -333,25 +334,6 @@ impl ProgressiveBlur {
 }
 
 pub(crate) const PROGRESSIVE_APPROXIMATED: &str = "ProgressiveBlurApproximated";
-pub(crate) const PROGRESSIVE_APPROXIMATED_MESSAGE: &str =
-    "a progressive blur is approximated by an even blur with the radius of its end";
-
-/// The even blur that stands for a progressive one until renderers draw it; `None` for any other effect.
-pub(crate) fn even_blur(kind: &EffectKind) -> Option<EffectKind> {
-    let EffectKind::Exotic { kind, raw } = kind else {
-        return None;
-    };
-    let (word, values) = EffectWord::of(kind, raw)?;
-    let radius = match values.iter().find(|(name, _)| *name == END_RADIUS) {
-        Some((_, EffectValue::Float(radius))) => *radius,
-        _ => 0.0,
-    };
-    match word.word {
-        "blur" => Some(EffectKind::LayerBlur { radius }),
-        "backdrop-blur" => Some(EffectKind::BackgroundBlur { radius }),
-        _ => None,
-    }
-}
 
 /// Decoded fields of a Figma `GLASS` effect.
 #[derive(Debug, Clone, Copy, PartialEq)]

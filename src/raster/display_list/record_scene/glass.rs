@@ -18,7 +18,7 @@ use super::super::{
     ProgressiveBlurSpec,
 };
 use super::child_boxes::scene_box;
-use super::progressive::progressive_spec;
+use super::progressive::{progressive_spec, report_unproven_progressive};
 use super::shadows::{has_visible_fill, report_gaussian};
 use super::{NodeFrame, ShapePath, is_rect};
 
@@ -85,6 +85,7 @@ pub(super) fn collect_background_blurs(
     };
     for (effect, radius, prog) in visible_background_blurs(node) {
         if prog.is_some() {
+            report_unproven_progressive(ctx, node, frame, true)?;
             continue;
         }
         if !is_upright_glass(transform) {

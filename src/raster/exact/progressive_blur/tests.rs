@@ -1,26 +1,58 @@
 use super::*;
+use crate::ir::FigmaRounding;
 
 #[test]
 fn lattice_m_matches_oracle3_eval_all_table() {
-    let check = |w: f64, h: f64, s_off: [f64; 2], e_off: [f64; 2], r_max_px: f64, want: [i64; 4]| {
-        for (i, scale) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
-            let start = [s_off[0] * w * 2.0 * scale, s_off[1] * h * 2.0 * scale];
-            let end = [e_off[0] * w * 2.0 * scale, e_off[1] * h * 2.0 * scale];
-            let axis = ProgressiveAxis::new(
-                start,
-                end,
-                0.0,
-                2.0 * r_max_px * scale,
-                BlurKernel::Tent,
-            );
-            assert_eq!(axis.inside, want[i], "scale {}x", i + 1);
-        }
-    };
-    check(112.0, 96.0, [0.5, 0.0], [0.5, 1.0], 16.0, [910, 512, 341, 256]);
-    check(112.0, 96.0, [0.5, 0.0], [0.5, 1.0], 8.0, [964, 910, 683, 512]);
-    check(112.0, 96.0, [0.0, 0.0], [1.0, 1.0], 16.0, [871, 512, 341, 256]);
-    check(72.0, 68.0, [0.0, 0.0], [1.0, 1.0], 12.0, [904, 683, 455, 341]);
-    check(96.0, 80.0, [0.0, 0.0], [1.0, 1.0], 12.0, [905, 683, 455, 341]);
+    let check =
+        |w: f64, h: f64, s_off: [f64; 2], e_off: [f64; 2], r_max_px: f64, want: [i64; 4]| {
+            for (i, scale) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
+                let start = [s_off[0] * w * 2.0 * scale, s_off[1] * h * 2.0 * scale];
+                let end = [e_off[0] * w * 2.0 * scale, e_off[1] * h * 2.0 * scale];
+                let axis =
+                    ProgressiveAxis::new(start, end, 0.0, 2.0 * r_max_px * scale, BlurKernel::Tent);
+                assert_eq!(axis.inside, want[i], "scale {}x", i + 1);
+            }
+        };
+    check(
+        112.0,
+        96.0,
+        [0.5, 0.0],
+        [0.5, 1.0],
+        16.0,
+        [910, 512, 341, 256],
+    );
+    check(
+        112.0,
+        96.0,
+        [0.5, 0.0],
+        [0.5, 1.0],
+        8.0,
+        [964, 910, 683, 512],
+    );
+    check(
+        112.0,
+        96.0,
+        [0.0, 0.0],
+        [1.0, 1.0],
+        16.0,
+        [871, 512, 341, 256],
+    );
+    check(
+        72.0,
+        68.0,
+        [0.0, 0.0],
+        [1.0, 1.0],
+        12.0,
+        [904, 683, 455, 341],
+    );
+    check(
+        96.0,
+        80.0,
+        [0.0, 0.0],
+        [1.0, 1.0],
+        12.0,
+        [905, 683, 455, 341],
+    );
 }
 
 #[test]
@@ -104,9 +136,7 @@ fn synthetic_table(v_perp: [f32; 2], v_par: [f32; 2]) -> (ProgressiveAxis, Progr
         r_delta_cells: 4.0,
         kernel: BlurKernel::Tent,
     };
-    let row_u: Vec<[f32; PASS_COUNT]> = (0..16)
-        .map(|y| [y as f32 / 15.0; PASS_COUNT])
-        .collect();
+    let row_u: Vec<[f32; PASS_COUNT]> = (0..16).map(|y| [y as f32 / 15.0; PASS_COUNT]).collect();
     let table = ProgressiveTable {
         size: [16, 16],
         col_u: vec![[0.0; PASS_COUNT]; 16],
@@ -137,7 +167,11 @@ fn layer_blur_matches_eval_all_upright_and_slanted() {
     let got_s: Vec<u8> = (4..12).map(|x| out_s[8 * 16 + x][3]).collect();
     let want_s: [u8; 8] = [0, 5, 26, 82, 169, 231, 252, 255];
     for (i, (&g, &w)) in got_s.iter().zip(&want_s).enumerate() {
-        assert!(g.abs_diff(w) <= 1, "slanted col {}: got {g}, want {w}", i + 4);
+        assert!(
+            g.abs_diff(w) <= 1,
+            "slanted col {}: got {g}, want {w}",
+            i + 4
+        );
     }
 }
 
@@ -163,7 +197,11 @@ fn bg_blur_matches_eval_all_upright_and_slanted() {
     let got_s: Vec<u8> = (3..13).map(|x| out_s[8 * 16 + x][0]).collect();
     let want_s: [u8; 10] = [0, 0, 5, 26, 82, 169, 231, 252, 255, 255];
     for (i, (&g, &w)) in got_s.iter().zip(&want_s).enumerate() {
-        assert!(g.abs_diff(w) <= 1, "slanted bg col {}: got {g}, want {w}", i + 3);
+        assert!(
+            g.abs_diff(w) <= 1,
+            "slanted bg col {}: got {g}, want {w}",
+            i + 3
+        );
     }
 }
 

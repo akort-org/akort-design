@@ -163,6 +163,15 @@ pub(super) struct CanvasScale {
 /// The closed form (`None` if it draws nothing) and the box it can reach, in canvas texels.
 pub(super) type Tent = (Option<TentShadow>, [f64; 4]);
 
+/// Reports a progressive blur whose canvas-texel radius exceeds the proven 128-texel (64 px @ 1x) limit.
+pub(super) fn progressive_radius_cap_diagnostic() -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: crate::ir::PROGRESSIVE_APPROXIMATED.to_owned(),
+        node_id: None,
+        message: "progressive blur radius exceeds 128 canvas texels (64 px at 1x); taps are capped at 64 per side and not proven against Figma".to_owned(),
+    }
+}
+
 /// Reports a shadow that [`tent_shadow`] refused.
 pub(super) fn tent_fallback_diagnostic(reason: &str) -> CapabilityDiagnostic {
     CapabilityDiagnostic {

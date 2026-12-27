@@ -212,11 +212,8 @@ impl<'a> HaloWalker<'a> {
                 EffectKind::Exotic { .. } => {
                     if let Some(pb) = ProgressiveBlur::of(&effect.kind) {
                         let max_r = pb.max_radius();
-                        let reach = f64::from(progressive_max_reach_px(
-                            self.kernel,
-                            max_r,
-                            self.eff_scale,
-                        ));
+                        let reach =
+                            f64::from(progressive_max_reach_px(self.kernel, max_r, self.eff_scale));
                         if pb.is_background {
                             own_bg_blur_2x += reach;
                         } else {

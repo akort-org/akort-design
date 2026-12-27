@@ -294,20 +294,22 @@ impl CpuTinySkiaBackend<'_> {
         s: &mut SurfaceStack<'_>,
         (push, opacity): (usize, f32),
         blend_mode: BlendMode,
-        layer_blur: (Option<f32>, Option<crate::raster::display_list::ProgressiveBlurSpec>),
+        layer_blur: (
+            Option<f32>,
+            Option<crate::raster::display_list::ProgressiveBlurSpec>,
+        ),
         bg_blurs: Vec<ResolvedBgBlur>,
         bounds_hint: Option<[f32; 4]>,
     ) -> DesignResult<bool> {
         let view = s.view();
         // The background-blur composite indexes layer and target alike, so it needs a full surface.
         let bounds = bounds_hint.filter(|_| bg_blurs.is_empty());
-        let extra_pad = 2
-            + i64::from(isolated_layer_blur_px(
-                self.look.kernel,
-                layer_blur.0,
-                layer_blur.1,
-                self.eff_scale,
-            ));
+        let extra_pad = 2 + i64::from(isolated_layer_blur_px(
+            self.look.kernel,
+            layer_blur.0,
+            layer_blur.1,
+            self.eff_scale,
+        ));
         let Some((roi_x, roi_y, roi_w, roi_h)) = layer_roi(view, s.size(), bounds, extra_pad)
         else {
             return Ok(false);

@@ -33,7 +33,10 @@ fn progressive_effect(
         "blurOpType".to_owned(),
         PropertyValue::String("PROGRESSIVE".to_owned()),
     );
-    fields.insert("radius".to_owned(), PropertyValue::Float(f64::from(end_radius)));
+    fields.insert(
+        "radius".to_owned(),
+        PropertyValue::Float(f64::from(end_radius)),
+    );
     fields.insert(
         "startRadius".to_owned(),
         PropertyValue::Float(f64::from(start_radius)),
@@ -133,24 +136,204 @@ fn progressive_layer_blur_varies_sharpness_along_axis() {
         backend: RenderBackend::Cpu,
         ..RasterOptions::default()
     };
-    let out = Rasterizer::new_with_cosmic_shaper(&doc, &ResolvedView::default(), &assets, &shaper, &icons)
+    let out = Rasterizer::new_with_cosmic_shaper(
+        &doc,
+        &ResolvedView::default(),
+        &assets,
+        &shaper,
+        &icons,
+    )
+    .render_node(&NodeId::new("board"), &opts)
+    .unwrap();
+    let px = |x: u32, y: u32| -> u8 { out.image.pixels[((y * out.image.width + x) * 4) as usize] };
+    // Unclipped board expands by 8 px on each side (pf at 8..120 + blur 16 -> -8..136, -8..120).
+    assert_eq!((out.image.width, out.image.height), (144, 128));
+    // Edge is at scene x = 64 -> image x = 72. Near top (scene y = 12 -> image y = 20, r ≈ 0.67) the edge stays crisp.
+    assert!(
+        px(69, 20) < 10 && px(74, 20) > 245,
+        "top edge not sharp: left={}, right={}",
+        px(69, 20),
+        px(74, 20)
+    );
+    // Near bottom (scene y = 92 -> image y = 100, r ≈ 14) the edge must be strongly blurred.
+    assert!(
+        px(69, 100) > 40 && px(69, 100) < 150 && px(74, 100) > 100 && px(74, 100) < 220,
+        "bottom edge not blurred: left={}, right={}",
+        px(69, 100),
+        px(74, 100)
+    );
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.code == "ProgressiveBlurApproximated"),
+        "proven progressive blur emitted unexpected diagnostic: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn progressive_blur_narrowed_diagnostics_and_svg_export() {
+    let make_doc = |is_bg: bool, r_end: f32, turned: bool, ellipse_clip: bool| {
+        let mut board = NodeRecord {
+            id: NodeId::new("board"),
+            kind: NodeKind::Frame,
+            name: "board".to_owned(),
+            is_artboard: true,
+            blend_mode: BlendMode::PassThrough,
+            width: 100.0,
+            height: 100.0,
+            children: vec![if ellipse_clip {
+                NodeId::new("clip")
+            } else {
+                NodeId::new("target")
+            }],
+            ..NodeRecord::default()
+        };
+        board.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                token_ref: None,
+            },
+        });
+        let mut target = NodeRecord {
+            id: NodeId::new("target"),
+            kind: NodeKind::Rectangle,
+            name: "target".to_owned(),
+            blend_mode: BlendMode::PassThrough,
+            width: 60.0,
+            height: 60.0,
+            ..NodeRecord::default()
+        };
+        target.transform = if turned {
+            let c = 0.866_025_4_f32;
+            let s = 0.5_f32;
+            Transform2D {
+                m00: c,
+                m01: -s,
+                m02: 20.0,
+                m10: s,
+                m11: c,
+                m12: 20.0,
+            }
+        } else {
+            Transform2D {
+                m02: 20.0,
+                m12: 20.0,
+                ..Transform2D::identity()
+            }
+        };
+        target.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(0.2, 0.4, 0.8, 1.0),
+                token_ref: None,
+            },
+        });
+        target.effects.push(progressive_effect(
+            is_bg,
+            0.0,
+            r_end,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ));
+
+        let mut doc = AkDesignDocument::default();
+        doc.nodes.insert(board.id.clone(), board);
+        if ellipse_clip {
+            let clip = NodeRecord {
+                id: NodeId::new("clip"),
+                kind: NodeKind::Ellipse,
+                name: "clip".to_owned(),
+                clips_content: true,
+                width: 90.0,
+                height: 90.0,
+                children: vec![NodeId::new("target")],
+                ..NodeRecord::default()
+            };
+            doc.nodes.insert(clip.id.clone(), clip);
+        }
+        doc.nodes.insert(target.id.clone(), target);
+        doc
+    };
+
+    let assets = EmptyAssetStore;
+    let shaper = CosmicTextShaper::new();
+    let icons = LucideIconResolver::new();
+    let opts = RasterOptions {
+        scale: 1.0,
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        backend: RenderBackend::Cpu,
+        ..RasterOptions::default()
+    };
+    let diag_msgs = |doc: &AkDesignDocument| -> Vec<String> {
+        let out = Rasterizer::new_with_cosmic_shaper(
+            doc,
+            &ResolvedView::default(),
+            &assets,
+            &shaper,
+            &icons,
+        )
         .render_node(&NodeId::new("board"), &opts)
         .unwrap();
-    let px = |x: u32, y: u32| -> u8 {
-        out.image.pixels[((y * out.image.width + x) * 4) as usize]
+        out.diagnostics
+            .into_iter()
+            .filter(|d| d.code == "ProgressiveBlurApproximated")
+            .map(|d| d.message)
+            .collect()
     };
-    // Edge is at x = 8 + 56 = 64. Near top (y = 12, r ≈ 0.67) the edge must stay crisp.
-    assert!(
-        px(61, 12) < 10 && px(66, 12) > 245,
-        "top edge not sharp: left={}, right={}",
-        px(61, 12),
-        px(66, 12)
-    );
-    // Near bottom (y = 92, r ≈ 14) the edge must be strongly blurred.
-    assert!(
-        px(61, 92) > 40 && px(61, 92) < 150 && px(66, 92) > 100 && px(66, 92) < 220,
-        "bottom edge not blurred: left={}, right={}",
-        px(61, 92),
-        px(66, 92)
-    );
+
+    for is_bg in [false, true] {
+        // Proven upright rect at r <= 64 px @ 1x -> silent.
+        assert!(diag_msgs(&make_doc(is_bg, 64.0, false, false)).is_empty());
+        // Turned node -> narrowed diagnostic.
+        let turned = diag_msgs(&make_doc(is_bg, 12.0, true, false));
+        assert!(
+            turned.iter().any(|m| m.contains("turned or sheared")),
+            "expected turned diagnostic for is_bg={is_bg}, got {turned:?}"
+        );
+        // Non-box clip -> narrowed diagnostic.
+        let clipped = diag_msgs(&make_doc(is_bg, 12.0, false, true));
+        assert!(
+            clipped.iter().any(|m| m.contains("non-rectangular clip")),
+            "expected non-box clip diagnostic for is_bg={is_bg}, got {clipped:?}"
+        );
+        // Radius > 64 px @ 1x (R > 128 canvas texels) -> narrowed diagnostic.
+        let huge = diag_msgs(&make_doc(is_bg, 65.0, false, false));
+        assert!(
+            huge.iter().any(|m| m.contains("128 canvas texels")),
+            "expected >128-texel diagnostic for is_bg={is_bg}, got {huge:?}"
+        );
+
+        // SVG export explicitly reports that progressive blur cannot be held.
+        let doc = make_doc(is_bg, 12.0, false, false);
+        let budget = akort_design::limits::RequestMemoryBudget::default();
+        let svg = akort_design::raster::export_svg_with_budget(
+            &doc,
+            &NodeId::new("board"),
+            &ResolvedView::default(),
+            &assets,
+            &shaper,
+            &icons,
+            &budget,
+        )
+        .unwrap();
+        let expected_word = if is_bg {
+            "progressive background blur"
+        } else {
+            "progressive layer blur"
+        };
+        assert!(
+            svg.diagnostics
+                .iter()
+                .any(|d| d.code == "UnsupportedEffectDiagnostic"
+                    && d.message.contains(expected_word)),
+            "expected SVG diagnostic mentioning {expected_word}, got {:?}",
+            svg.diagnostics
+        );
+    }
 }

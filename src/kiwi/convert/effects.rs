@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, Effect, EffectKind, EffectWord, GlassEffect, Paint, PreservedFigData,
-    ProgressiveBlur,
-    UnknownEffectRaw, WireGuid,
+    ProgressiveBlur, UnknownEffectRaw, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, encode_message, kiwi_to_property,
@@ -90,18 +89,19 @@ fn raw_effect(kind: &str, effect: &KiwiValue, schema: &KiwiSchema) -> EffectKind
 }
 
 /// [`effect_from_kiwi`] for this import. A render-only one decodes progressive blur metadata so renderers can draw it directly.
-///
-/// The flag tells whether that changes what the effect shows.
 pub(super) fn effect_for(
     effect: &KiwiValue,
     schema: &KiwiSchema,
     purpose: ImportPurpose,
-) -> (Effect, bool) {
+) -> Effect {
     let read = effect_from_kiwi(effect, schema);
     if purpose != ImportPurpose::RenderOnly || !is_progressive(effect) {
-        return (read, false);
+        return read;
     }
-    let radius = effect.field("radius").and_then(KiwiValue::as_f32).unwrap_or(0.0);
+    let radius = effect
+        .field("radius")
+        .and_then(KiwiValue::as_f32)
+        .unwrap_or(0.0);
     let start_radius = effect
         .field("startRadius")
         .and_then(KiwiValue::as_f32)
@@ -116,7 +116,8 @@ pub(super) fn effect_for(
         .map_or([0.5, 1.0], |(x, y)| [x, y]);
     match effect.field("type").and_then(KiwiValue::as_str) {
         Some("FOREGROUND_BLUR" | "BACKGROUND_BLUR") => {
-            let is_background = effect.field("type").and_then(KiwiValue::as_str) == Some("BACKGROUND_BLUR");
+            let is_background =
+                effect.field("type").and_then(KiwiValue::as_str) == Some("BACKGROUND_BLUR");
             let kind = ProgressiveBlur {
                 is_background,
                 start_radius,
@@ -125,9 +126,9 @@ pub(super) fn effect_for(
                 end_offset,
             }
             .into_effect();
-            (Effect { kind, ..read }, false)
+            Effect { kind, ..read }
         }
-        _ => (read, false),
+        _ => read,
     }
 }
 

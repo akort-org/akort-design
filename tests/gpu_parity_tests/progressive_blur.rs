@@ -76,13 +76,7 @@ fn split_fill() -> Paint {
     }
 }
 
-fn layer_scene(
-    rect: [f32; 4],
-    start_r: f32,
-    end_r: f32,
-    start: [f32; 2],
-    end: [f32; 2],
-) -> Scene {
+fn layer_scene(rect: [f32; 4], start_r: f32, end_r: f32, start: [f32; 2], end: [f32; 2]) -> Scene {
     let mut item = node("item", NodeKind::Rectangle, rect);
     item.blend_mode = BlendMode::PassThrough;
     item.fills.push(split_fill());
@@ -97,16 +91,86 @@ fn progressive_layer_blur_directions_and_edge_cases_match_cpu_and_gpu() {
         return;
     }
     let cases = [
-        ("vertical", [12.0, 8.0, 72.0, 64.0], 0.0, 12.0, [0.5, 0.0], [0.5, 1.0]),
-        ("horizontal", [12.0, 8.0, 72.0, 64.0], 0.0, 12.0, [0.0, 0.5], [1.0, 0.5]),
-        ("slanted", [12.0, 8.0, 72.0, 64.0], 2.0, 12.0, [0.0, 0.0], [1.0, 1.0]),
-        ("reversed", [12.0, 8.0, 72.0, 64.0], 14.0, 0.0, [0.5, 0.0], [0.5, 1.0]),
-        ("equal_radii", [12.0, 8.0, 72.0, 64.0], 8.0, 8.0, [0.5, 0.0], [0.5, 1.0]),
-        ("zero_axis", [12.0, 8.0, 72.0, 64.0], 6.0, 14.0, [0.5, 0.5], [0.5, 0.5]),
-        ("outside_offsets", [12.0, 8.0, 72.0, 64.0], 0.0, 10.0, [-0.5, 0.2], [1.5, 0.8]),
-        ("zero_radius", [12.0, 8.0, 72.0, 64.0], 0.0, 0.0, [0.5, 0.0], [0.5, 1.0]),
-        ("huge_radius", [12.0, 8.0, 72.0, 64.0], 0.0, 200.0, [0.5, 0.0], [0.5, 1.0]),
-        ("sticking_out", [-20.0, -10.0, 80.0, 70.0], 0.0, 12.0, [0.5, 0.0], [0.5, 1.0]),
+        (
+            "vertical",
+            [12.0, 8.0, 72.0, 64.0],
+            0.0,
+            12.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ),
+        (
+            "horizontal",
+            [12.0, 8.0, 72.0, 64.0],
+            0.0,
+            12.0,
+            [0.0, 0.5],
+            [1.0, 0.5],
+        ),
+        (
+            "slanted",
+            [12.0, 8.0, 72.0, 64.0],
+            2.0,
+            12.0,
+            [0.0, 0.0],
+            [1.0, 1.0],
+        ),
+        (
+            "reversed",
+            [12.0, 8.0, 72.0, 64.0],
+            14.0,
+            0.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ),
+        (
+            "equal_radii",
+            [12.0, 8.0, 72.0, 64.0],
+            8.0,
+            8.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ),
+        (
+            "zero_axis",
+            [12.0, 8.0, 72.0, 64.0],
+            6.0,
+            14.0,
+            [0.5, 0.5],
+            [0.5, 0.5],
+        ),
+        (
+            "outside_offsets",
+            [12.0, 8.0, 72.0, 64.0],
+            0.0,
+            10.0,
+            [-0.5, 0.2],
+            [1.5, 0.8],
+        ),
+        (
+            "zero_radius",
+            [12.0, 8.0, 72.0, 64.0],
+            0.0,
+            0.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ),
+        (
+            "huge_radius",
+            [12.0, 8.0, 72.0, 64.0],
+            0.0,
+            200.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ),
+        (
+            "sticking_out",
+            [-20.0, -10.0, 80.0, 70.0],
+            0.0,
+            12.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ),
     ];
     for (name, rect, sr, er, s, e) in cases {
         let scene = layer_scene(rect, sr, er, s, e);
@@ -124,17 +188,18 @@ fn progressive_layer_blur_directions_and_edge_cases_match_cpu_and_gpu() {
     assert_parity("layer_clear_page", &clear);
 
     // Faded group.
-    let child = filled("child", NodeKind::Rectangle, [8.0, 8.0, 40.0, 36.0], [0.1, 0.3, 0.8, 1.0]);
+    let child = filled(
+        "child",
+        NodeKind::Rectangle,
+        [8.0, 8.0, 40.0, 36.0],
+        [0.1, 0.3, 0.8, 1.0],
+    );
     let mut group = node("group", NodeKind::Frame, [16.0, 12.0, 64.0, 56.0]);
     group.opacity = 0.6;
     group.children = vec![NodeId::new("child")];
-    group.effects.push(progressive_effect(
-        false,
-        0.0,
-        10.0,
-        [0.0, 0.0],
-        [1.0, 1.0],
-    ));
+    group
+        .effects
+        .push(progressive_effect(false, 0.0, 10.0, [0.0, 0.0], [1.0, 1.0]));
     let faded = Scene::board(96.0, 80.0, vec![group]).with_nodes(vec![child]);
     assert_parity("layer_faded_group", &faded);
 
@@ -148,8 +213,14 @@ fn progressive_layer_blur_directions_and_edge_cases_match_cpu_and_gpu() {
 
     // Dither=on vs dither=off changes nothing on the progressive blur itself (use solid fill, which has no gradient dither).
     let solid_scene = |dither: bool| {
-        let mut r = filled("item", NodeKind::Rectangle, [12.0, 8.0, 72.0, 64.0], [0.2, 0.4, 0.7, 1.0]);
-        r.effects.push(progressive_effect(false, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
+        let mut r = filled(
+            "item",
+            NodeKind::Rectangle,
+            [12.0, 8.0, 72.0, 64.0],
+            [0.2, 0.4, 0.7, 1.0],
+        );
+        r.effects
+            .push(progressive_effect(false, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
         let mut s = Scene::board(96.0, 80.0, vec![r]);
         s.look.dither = dither;
         s
@@ -161,8 +232,14 @@ fn progressive_layer_blur_directions_and_edge_cases_match_cpu_and_gpu() {
 
 #[test]
 fn progressive_layer_sharp_tile_gpu_matches_cpu() {
-    let mut r = filled("item", NodeKind::Rectangle, [6.0, 6.0, 28.0, 24.0], [0.0, 0.0, 0.0, 1.0]);
-    r.effects.push(progressive_effect(false, 0.0, 16.0, [0.0, 0.0], [1.0, 1.0]));
+    let mut r = filled(
+        "item",
+        NodeKind::Rectangle,
+        [6.0, 6.0, 28.0, 24.0],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    r.effects
+        .push(progressive_effect(false, 0.0, 16.0, [0.0, 0.0], [1.0, 1.0]));
     let mut s = Scene::board(40.0, 36.0, vec![r]);
     s.scale = 4.0;
     s.rounding = akort_design::ir::FigmaRounding::Export;
@@ -174,18 +251,40 @@ fn progressive_layer_sharp_tile_gpu_matches_cpu() {
 #[test]
 fn progressive_background_blur_matches_cpu_and_gpu() {
     let make_bg_scene = |start_r: f32, end_r: f32, s_off: [f32; 2], e_off: [f32; 2]| {
-        let mut stripe1 = filled("s1", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.1, 0.2, 0.8, 1.0]);
-        let mut stripe2 = filled("s2", NodeKind::Rectangle, [48.0, 0.0, 48.0, 80.0], [0.9, 0.25, 0.15, 1.0]);
-        let mut bar = filled("bar", NodeKind::Rectangle, [0.0, 34.0, 96.0, 12.0], [0.95, 0.85, 0.1, 1.0]);
+        let mut stripe1 = filled(
+            "s1",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 48.0, 80.0],
+            [0.1, 0.2, 0.8, 1.0],
+        );
+        let mut stripe2 = filled(
+            "s2",
+            NodeKind::Rectangle,
+            [48.0, 0.0, 48.0, 80.0],
+            [0.9, 0.25, 0.15, 1.0],
+        );
+        let mut bar = filled(
+            "bar",
+            NodeKind::Rectangle,
+            [0.0, 34.0, 96.0, 12.0],
+            [0.95, 0.85, 0.1, 1.0],
+        );
         stripe1.opacity = 1.0;
         stripe2.opacity = 1.0;
         bar.opacity = 1.0;
-        let mut glass = filled("glass", NodeKind::Rectangle, [12.0, 10.0, 72.0, 60.0], [1.0, 1.0, 1.0, 0.2]);
-        glass.effects.push(progressive_effect(true, start_r, end_r, s_off, e_off));
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            [12.0, 10.0, 72.0, 60.0],
+            [1.0, 1.0, 1.0, 0.2],
+        );
+        glass
+            .effects
+            .push(progressive_effect(true, start_r, end_r, s_off, e_off));
         Scene::board(96.0, 80.0, vec![stripe1, stripe2, bar, glass])
     };
 
-    let cases: &[(&str, f32, f32, [f32; 2], [f32; 2])] = &[
+    let cases = [
         ("bg_vertical", 0.0, 12.0, [0.5, 0.0], [0.5, 1.0]),
         ("bg_horizontal", 0.0, 12.0, [0.0, 0.5], [1.0, 0.5]),
         ("bg_slanted", 2.0, 12.0, [0.0, 0.0], [1.0, 1.0]),
@@ -195,7 +294,7 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
         ("bg_outside_offsets", 0.0, 12.0, [0.5, -0.25], [0.5, 1.25]),
         ("bg_zero_radius", 0.0, 0.0, [0.5, 0.0], [0.5, 1.0]),
     ];
-    for &(name, sr, er, so, eo) in cases {
+    for (name, sr, er, so, eo) in cases {
         let s = make_bg_scene(sr, er, so, eo);
         let cpu = s.render(RenderBackend::Cpu);
         let gpu = s.render(RenderBackend::Gpu);
@@ -204,9 +303,21 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
 
     // Round clip around progressive background blur.
     {
-        let bg = filled("bg", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.15, 0.6, 0.25, 1.0]);
-        let mut glass = filled("glass", NodeKind::Rectangle, [10.0, 10.0, 60.0, 60.0], [1.0, 1.0, 1.0, 0.2]);
-        glass.effects.push(progressive_effect(true, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
+        let bg = filled(
+            "bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 48.0, 80.0],
+            [0.15, 0.6, 0.25, 1.0],
+        );
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            [10.0, 10.0, 60.0, 60.0],
+            [1.0, 1.0, 1.0, 0.2],
+        );
+        glass
+            .effects
+            .push(progressive_effect(true, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
         let mut clip = node("clip", NodeKind::Frame, [8.0, 8.0, 64.0, 64.0]);
         clip.clips_content = true;
         clip.corner_radii = akort_design::ir::CornerRadii::uniform(12.0);
@@ -230,10 +341,27 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
 
     // Sticking out of the canvas + huge radius on progressive background blur.
     {
-        let s1 = filled("s1", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.1, 0.3, 0.8, 1.0]);
-        let s2 = filled("s2", NodeKind::Rectangle, [48.0, 0.0, 48.0, 80.0], [0.9, 0.2, 0.1, 1.0]);
-        let mut glass = filled("glass", NodeKind::Rectangle, [-20.0, -10.0, 80.0, 70.0], [1.0, 1.0, 1.0, 0.2]);
-        glass.effects.push(progressive_effect(true, 0.0, 12.0, [0.5, 0.0], [0.5, 1.0]));
+        let s1 = filled(
+            "s1",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 48.0, 80.0],
+            [0.1, 0.3, 0.8, 1.0],
+        );
+        let s2 = filled(
+            "s2",
+            NodeKind::Rectangle,
+            [48.0, 0.0, 48.0, 80.0],
+            [0.9, 0.2, 0.1, 1.0],
+        );
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            [-20.0, -10.0, 80.0, 70.0],
+            [1.0, 1.0, 1.0, 0.2],
+        );
+        glass
+            .effects
+            .push(progressive_effect(true, 0.0, 12.0, [0.5, 0.0], [0.5, 1.0]));
         let s = Scene::board(96.0, 80.0, vec![s1, s2, glass]);
         let cpu = s.render(RenderBackend::Cpu);
         let gpu = s.render(RenderBackend::Gpu);
@@ -248,9 +376,21 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
 
     // Inside a faded group.
     {
-        let bg = filled("bg", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.2, 0.2, 0.9, 1.0]);
-        let mut glass = filled("glass", NodeKind::Rectangle, [12.0, 10.0, 72.0, 60.0], [1.0, 1.0, 1.0, 0.25]);
-        glass.effects.push(progressive_effect(true, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
+        let bg = filled(
+            "bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 48.0, 80.0],
+            [0.2, 0.2, 0.9, 1.0],
+        );
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            [12.0, 10.0, 72.0, 60.0],
+            [1.0, 1.0, 1.0, 0.25],
+        );
+        glass
+            .effects
+            .push(progressive_effect(true, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
         let mut group = node("faded", NodeKind::Group, [0.0, 0.0, 96.0, 80.0]);
         group.opacity = 0.6;
         group.children = vec![NodeId::new("glass")];
@@ -267,10 +407,27 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
         ("bg_sharp_tile_4x_r2", 0.0, 2.0, 4.0),
         ("bg_even_4x", 8.0, 8.0, 4.0),
     ] {
-        let bg1 = filled("b1", NodeKind::Rectangle, [0.0, 0.0, 20.0, 36.0], [0.0, 0.0, 0.0, 1.0]);
-        let bg2 = filled("b2", NodeKind::Rectangle, [20.0, 0.0, 20.0, 36.0], [1.0, 1.0, 1.0, 1.0]);
-        let mut glass = filled("glass", NodeKind::Rectangle, [6.0, 6.0, 28.0, 24.0], [1.0, 1.0, 1.0, 0.15]);
-        glass.effects.push(progressive_effect(true, sr, er, [0.5, 0.0], [0.5, 1.0]));
+        let bg1 = filled(
+            "b1",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 20.0, 36.0],
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        let bg2 = filled(
+            "b2",
+            NodeKind::Rectangle,
+            [20.0, 0.0, 20.0, 36.0],
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            [6.0, 6.0, 28.0, 24.0],
+            [1.0, 1.0, 1.0, 0.15],
+        );
+        glass
+            .effects
+            .push(progressive_effect(true, sr, er, [0.5, 0.0], [0.5, 1.0]));
         let mut s = Scene::board(40.0, 36.0, vec![bg1, bg2, glass]);
         s.scale = scale;
         let cpu = s.render(RenderBackend::Cpu);
@@ -299,7 +456,12 @@ fn progressive_background_blur_matches_cpu_and_gpu() {
 
 #[test]
 fn progressive_layer_blur_with_shadows_matches_cpu_and_gpu() {
-    let mut card = filled("card", NodeKind::Rectangle, [24.0, 20.0, 64.0, 56.0], [0.2, 0.45, 0.9, 1.0]);
+    let mut card = filled(
+        "card",
+        NodeKind::Rectangle,
+        [24.0, 20.0, 64.0, 56.0],
+        [0.2, 0.45, 0.9, 1.0],
+    );
     card.corner_radii = akort_design::ir::CornerRadii::uniform(10.0);
     card.effects.push(Effect {
         visible: true,
@@ -324,7 +486,8 @@ fn progressive_layer_blur_with_shadows_matches_cpu_and_gpu() {
             spread: 0.0,
         },
     });
-    card.effects.push(progressive_effect(false, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
+    card.effects
+        .push(progressive_effect(false, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
 
     let s = Scene::board(120.0, 112.0, vec![card]);
     let cpu = s.render(RenderBackend::Cpu);

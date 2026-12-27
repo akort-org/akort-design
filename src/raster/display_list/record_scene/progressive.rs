@@ -1,11 +1,65 @@
 //! Progressive blur recording helpers (scene-space axis extraction and diagnostics).
 
 use crate::error::DesignResult;
-use crate::ir::{EffectKind, NodeRecord, ProgressiveBlur};
+use crate::ir::{EffectKind, NodeRecord, PROGRESSIVE_APPROXIMATED, ProgressiveBlur, Transform2D};
 
 use super::super::record_ctx::RecordContext;
+use super::super::record_strokes::is_rect_like_kind;
 use super::super::{BgBlurSpec, PaintCmd, ProgressiveBlurSpec};
 use super::NodeFrame;
+
+fn is_upright_transform(ts: Transform2D) -> bool {
+    ts.m01.abs() <= 1e-4 && ts.m10.abs() <= 1e-4
+}
+
+/// Whether a clipping node is an upright rectangle or rounded box (the proven clip geometry).
+pub(super) fn is_proven_box_clip(node: &NodeRecord, ts: Transform2D) -> bool {
+    is_rect_like_kind(node.kind) && is_upright_transform(ts)
+}
+
+/// Runs `f` with `non_box_clip_depth` incremented when `node` clips to a non-rectangular shape.
+pub(super) fn with_clip_scope<T>(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    ts: Transform2D,
+    f: impl FnOnce(&mut RecordContext<'_>) -> DesignResult<T>,
+) -> DesignResult<T> {
+    let non_box = node.clips_content && !is_proven_box_clip(node, ts);
+    if non_box {
+        ctx.non_box_clip_depth += 1;
+    }
+    let res = f(ctx);
+    if non_box {
+        ctx.non_box_clip_depth -= 1;
+    }
+    res
+}
+
+/// Reports narrowed `ProgressiveBlurApproximated` diagnostics for cases not proven against Figma.
+pub(super) fn report_unproven_progressive(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    frame: NodeFrame,
+    is_background: bool,
+) -> DesignResult<()> {
+    let kind = if is_background { "background" } else { "layer" };
+    if !is_upright_transform(frame.world_ts) {
+        let msg = format!(
+            "progressive {kind} blur on a turned or sheared node is not proven against Figma"
+        );
+        ctx.emit_diag(PROGRESSIVE_APPROXIMATED, node.id.as_str(), msg)?;
+    }
+    if ctx.non_box_clip_depth > 0 {
+        let msg = format!(
+            "progressive {kind} blur under a non-rectangular clip is not proven against Figma"
+        );
+        ctx.emit_diag(PROGRESSIVE_APPROXIMATED, node.id.as_str(), msg)?;
+    } else if is_background && !is_rect_like_kind(node.kind) {
+        let msg = "progressive background blur with a non-rectangular outline is not proven against Figma".to_owned();
+        ctx.emit_diag(PROGRESSIVE_APPROXIMATED, node.id.as_str(), msg)?;
+    }
+    Ok(())
+}
 
 /// Builds a scene-space [`ProgressiveBlurSpec`] from a node's progressive blur and frame.
 pub(super) fn progressive_spec(pb: ProgressiveBlur, frame: NodeFrame) -> ProgressiveBlurSpec {

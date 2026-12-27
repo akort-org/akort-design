@@ -356,7 +356,16 @@ pub fn pop_isolated_layer(
     } else {
         for (slot, spec) in bg_blurs.iter().enumerate() {
             let prog = dl.progressive_bg_blur(below, slot);
-            apply_background_blur(session, draw, layers, dl, spec, prog, opacity, (below, true))?;
+            apply_background_blur(
+                session,
+                draw,
+                layers,
+                dl,
+                spec,
+                prog,
+                opacity,
+                (below, true),
+            )?;
         }
     }
     draw_layer(session, &layer, opacity, LayerBlend::Isolated(blend_mode))

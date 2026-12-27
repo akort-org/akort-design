@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, Constraints, CornerRadii, Effect, EllipseArc, ImportDiagnostics,
-    InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue,
-    PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, Paint, PaintKind, PluginDataRecord,
-    SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings, VectorData, WireGuid,
+    InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
+    PluginDataRecord, SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings,
+    VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -365,16 +365,7 @@ pub(super) fn project_node_record_from_nc(
         .and_then(KiwiValue::as_array)
         .map(|arr| {
             arr.iter()
-                .map(|e| {
-                    let (effect, is_approximated) = effect_for(e, ctx.schema, ctx.purpose);
-                    if is_approximated {
-                        let (code, message) =
-                            (PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE);
-                        let mut diagnostics = ctx.diagnostics.borrow_mut();
-                        diagnostics.record(code, message, Some(node_id.as_str()));
-                    }
-                    effect
-                })
+                .map(|e| effect_for(e, ctx.schema, ctx.purpose))
                 .collect()
         })
         .unwrap_or_default();

@@ -514,6 +514,7 @@ impl Frames {
                                 visible,
                                 reach,
                                 copy: 0,
+                                is_progressive: false,
                             };
                             self.steps.push((command, Step::BackgroundBlur(spill)));
                         }

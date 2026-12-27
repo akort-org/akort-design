@@ -141,7 +141,10 @@ fn progressive_blur_slices_match_whole_frame() {
         };
         let whole = render(None);
         let sliced = render(Some(ForcedSlices::Grid([2, 2])));
-        assert_eq!(whole, sliced, "{name}: 2x2 slices differed from whole frame");
+        assert_eq!(
+            whole, sliced,
+            "{name}: 2x2 slices differed from whole frame"
+        );
     }
 }
 

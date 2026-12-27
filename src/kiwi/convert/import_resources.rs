@@ -634,7 +634,7 @@ impl ImportResources {
                 .and_then(KiwiValue::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .map(|e| effect_for(e, ctx.schema, self.purpose).0)
+                        .map(|e| effect_for(e, ctx.schema, self.purpose))
                         .collect()
                 })
                 .unwrap_or_default();

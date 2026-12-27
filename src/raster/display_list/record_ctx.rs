@@ -134,6 +134,8 @@ pub(crate) struct RecordContext<'a> {
     pub(super) scene_remap: Option<SceneRemap>,
     /// Set when the origin of the scene is not that of the page.
     pub(super) page_remap: Option<SceneRemap>,
+    /// Number of open clips around the current node that are not upright rects or rounded boxes.
+    pub(super) non_box_clip_depth: usize,
     nodes_by_guid: BTreeMap<WireGuid, Option<NodeId>>,
     wire_schema: Option<WireSchemaHolder>,
     wire_reader: Option<WireStoreReader>,
@@ -164,6 +166,7 @@ impl<'a> RecordContext<'a> {
             pattern_sources: Vec::new(),
             scene_remap: None,
             page_remap: None,
+            non_box_clip_depth: 0,
             nodes_by_guid: BTreeMap::new(),
             wire_schema: None,
             wire_reader: None,

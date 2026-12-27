@@ -407,9 +407,9 @@ fn strokes_have_a_changing_width_or_waver() {
     assert_eq!(reported(&still, &[]), []);
 }
 
-/// Until they are drawn as they are, both from the text and from a file, whichever way it is drawn.
+/// Upright progressive blurs within 64 px @ 1x render distinctly from even blurs with no approximation diagnostic, both from text and from .fig.
 #[test]
-fn a_progressive_blur_is_drawn_as_an_even_one_and_reported() {
+fn a_progressive_blur_is_drawn_as_progressive_without_spurious_diagnostic() {
     let dir = TempDir::new().unwrap();
     let engine = DesignEngine::new(dir.path()).unwrap();
     let drawn = |row: &str| {
@@ -429,25 +429,50 @@ fn a_progressive_blur_is_drawn_as_an_even_one_and_reported() {
     };
     for word in ["blur", "backdrop-blur"] {
         let even = drawn(&format!("{word} 8"));
-        let progressive = drawn(&format!("{word} 8 start-radius=2 start=[0, 0.5] end=1"));
+        let progressive = drawn(&format!(
+            "{word} 8 start-radius=2 start=[0, 0.5] end=[1, 0.5]"
+        ));
         let none = drawn(&format!("{word} 0"));
+        // All three paths (render, render_direct .akdesign, render_direct .fig) must produce equal bytes.
+        assert!(
+            progressive[0].image == progressive[1].image,
+            "{word} text vs direct"
+        );
+        assert!(
+            progressive[0].image == progressive[2].image,
+            "{word} text vs fig"
+        );
+        let codes = |output: &akort_design::raster::RasterOutput| {
+            let codes = output.diagnostics.iter().map(|found| found.code.clone());
+            codes
+                .filter(|code| code != "BlurKernelApproximation")
+                .collect::<Vec<_>>()
+        };
         for ((even, progressive), none) in even.iter().zip(&progressive).zip(&none) {
-            assert!(progressive.image == even.image, "{word}");
             if word == "blur" {
+                assert!(
+                    progressive.image != even.image,
+                    "{word} should differ from even blur"
+                );
                 assert!(progressive.image != none.image, "no blur at all");
             }
-            let codes = |output: &akort_design::raster::RasterOutput| {
-                let codes = output.diagnostics.iter().map(|found| found.code.clone());
-                codes
-                    .filter(|code| code != "BlurKernelApproximation")
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                codes(progressive),
-                ["ProgressiveBlurApproximated"],
-                "{word}"
-            );
+            assert_eq!(codes(progressive), [""; 0], "{word}");
             assert_eq!(codes(even), [""; 0], "{word}");
         }
+        // Radius > 64 px @ 1x emits the narrowed ProgressiveBlurApproximated diagnostic.
+        let huge_doc = document(&format!(
+            "fill #ff000080\n{word} 65 start-radius=0 start=[0, 0.5] end=[1, 0.5]"
+        ));
+        let huge_fig = compile_fig(&huge_doc, &AssetStore::new(), None).unwrap();
+        std::fs::write(dir.path().join("huge.fig"), huge_fig).unwrap();
+        let huge = engine
+            .render_direct("huge.fig", Some("board"), &RenderRequest::default())
+            .unwrap()
+            .output;
+        assert_eq!(
+            codes(&huge),
+            ["ProgressiveBlurApproximated"],
+            "{word} >64px"
+        );
     }
 }

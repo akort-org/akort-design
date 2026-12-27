@@ -25,14 +25,15 @@ use crate::ir::{BlurKernel, FigmaRounding};
 use crate::raster::display_list::{
     BgBlurSpec, DisplayList, PathData, PathFillRule, ProgressiveBlurSpec,
 };
-use crate::raster::effects::{is_upright_glass, progressive_axis_from_spec};
-use crate::raster::exact::lattice::{
-    CanvasStep, PictureAxis, PicturePart, TILE_TEXELS, Wanted,
+use crate::raster::effects::{
+    is_upright_glass, progressive_axis_from_spec, progressive_radius_cap_diagnostic,
 };
+use crate::raster::exact::lattice::{CanvasStep, PictureAxis, PicturePart, TILE_TEXELS, Wanted};
 use crate::raster::exact::progressive_blur::{
-    ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable,
+    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable,
 };
 use crate::raster::exact::{PASS_COUNT, store};
+use crate::raster::push_diagnostic_dedup_into;
 
 const BLUR_UNIFORM_BYTES: usize = 32;
 const SHOW_UNIFORM_BYTES: usize = 64;
@@ -187,9 +188,9 @@ pub(super) fn blur_progressive_cells(
             RECORD_BYTES,
             |out| {
                 for cell in cols.iter().chain(rows) {
-                    for side in 0..2 {
-                        for pass in 0..PASS_COUNT {
-                            out.write_i32(cell[pass][side])?;
+                    for side in [0, 1] {
+                        for pass in cell {
+                            out.write_i32(pass[side])?;
                         }
                     }
                 }
@@ -424,6 +425,9 @@ pub fn draw_progressive_blurred_layer<'a>(
         session.eff_scale,
         session.look.kernel,
     );
+    if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
+        push_diagnostic_dedup_into(session.diagnostics, progressive_radius_cap_diagnostic());
+    }
     let axes = axis.picture_axes(&root_seen);
     let table = ProgressiveTable::new(&axis, &axes);
     let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &root_seen);
@@ -563,9 +567,14 @@ fn show_progressive_bg(
     )?;
     let loads = if sharp.any_sharp { 22 } else { 7 };
     let show_bg = &session.pipes.progressive.show_bg;
-    draw_into_path(session, inside, seen, loads, show_bg, |session, backdrop| {
-        bind_show(session, &bufs, cells, sharp_tex, backdrop)
-    })
+    draw_into_path(
+        session,
+        inside,
+        seen,
+        loads,
+        show_bg,
+        |session, backdrop| bind_show(session, &bufs, cells, sharp_tex, backdrop),
+    )
 }
 
 /// Draws progressive background blur over `seen` inside `inside`, matching CPU straight bytes.
@@ -593,6 +602,9 @@ pub(super) fn apply_progressive_bg(
         session.eff_scale,
         session.look.kernel,
     );
+    if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
+        push_diagnostic_dedup_into(session.diagnostics, progressive_radius_cap_diagnostic());
+    }
     let axes = axis.picture_axes(&root_seen);
     let table = ProgressiveTable::new(&axis, &axes);
     let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &root_seen);
@@ -600,20 +612,29 @@ pub(super) fn apply_progressive_bg(
     let limits = ProgressiveTable::box_limits(&axes, edges);
     let lattice = axis.lattice();
 
-    if let Some(redrawn) =
-        Redrawn::new(session, layers, dl, spec, [lattice, lattice], below, (glass, whole))?
-    {
+    if let Some(redrawn) = Redrawn::new(
+        session,
+        layers,
+        dl,
+        spec,
+        [lattice, lattice],
+        below,
+        (glass, whole),
+    )? {
         debug_assert!(redrawn.backdrop.inside.is_none());
         let strokes = std::mem::take(&mut session.stroke_cache);
         let res = (|| -> DesignResult<()> {
             let [of_below, of_beyond] = redrawn.flats;
-            let cells = if !redrawn.shows_beyond && let Some(flat) = of_below {
+            let cells = if !redrawn.shows_beyond
+                && let Some(flat) = of_below
+            {
                 flat_cells(session, &axes, flat)?
             } else {
                 let base = if redrawn.shows_beyond {
                     match of_beyond {
                         Some([0, 0, 0, 0]) => {
-                            let c = session.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
+                            let c =
+                                session.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
                             drop(begin_cleared_pass(
                                 &mut session.encoder,
                                 &view_of(&c),
@@ -638,7 +659,8 @@ pub(super) fn apply_progressive_bg(
                             },
                         )?,
                         None => {
-                            let c = session.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
+                            let c =
+                                session.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
                             drop(begin_cleared_pass(
                                 &mut session.encoder,
                                 &view_of(&c),
@@ -735,7 +757,14 @@ pub(super) fn apply_progressive_bg(
     };
     let canvas = canvas_behind(session, draw, layers, dl, region, whole, turned)?;
     let corner = [reads[0].start, reads[1].start];
-    let cells = sample_canvas_cells(session, &axes, &coords, corner, region.size(), &canvas.samples)?;
+    let cells = sample_canvas_cells(
+        session,
+        &axes,
+        &coords,
+        corner,
+        region.size(),
+        &canvas.samples,
+    )?;
     let is_opaque = canvas.is_opaque;
     let sharp_tex = if sharp_grid.any_sharp {
         Some(canvas.samples)

@@ -27,8 +27,8 @@ use super::record_silhouette::{SilhouetteUse, record_silhouette};
 use super::record_strokes::{all_subpaths_closed, prepare_node_strokes};
 use super::record_text::{record_text_node, text_outline};
 use super::{
-    EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
-    RoundedOutline, inset_fill_path_for_opaque_inside_stroke,
+    EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint, RoundedOutline,
+    inset_fill_path_for_opaque_inside_stroke,
 };
 
 mod blurred_group;
@@ -492,6 +492,9 @@ fn record_layers_and_content(
     let layer_blur = progressive::find_layer_blur(node, frame);
     let layer_blur_radius = layer_blur.map(|(_, radius, _)| radius);
     let layer_blur_progressive = layer_blur.and_then(|(_, _, prog)| prog);
+    if layer_blur_progressive.is_some() {
+        progressive::report_unproven_progressive(ctx, node, frame, false)?;
+    }
     for effect in &node.effects {
         if effect.visible
             && let EffectKind::Exotic { kind, raw } = &effect.kind
@@ -856,17 +859,19 @@ fn record_node_children(
         })?;
     }
     let origin = Some(frame.abs_origin);
-    if node
-        .auto_layout
-        .as_ref()
-        .is_some_and(|al| al.reverse_z_index)
-    {
-        let mut ordered = occ.children.clone();
-        ordered.reverse();
-        record_children_with_masks(ctx, &ordered, frame.world_ts, origin)?;
-    } else {
-        record_children_with_masks(ctx, &occ.children, frame.world_ts, origin)?;
-    }
+    progressive::with_clip_scope(ctx, node, frame.world_ts, |ctx| {
+        if node
+            .auto_layout
+            .as_ref()
+            .is_some_and(|al| al.reverse_z_index)
+        {
+            let mut ordered = occ.children.clone();
+            ordered.reverse();
+            record_children_with_masks(ctx, &ordered, frame.world_ts, origin)
+        } else {
+            record_children_with_masks(ctx, &occ.children, frame.world_ts, origin)
+        }
+    })?;
     if node.clips_content {
         ctx.builder.push_cmd(PaintCmd::PopClip)?;
     }

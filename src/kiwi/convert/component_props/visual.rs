@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    Effect, LayerOverride, LayerVisualOverride, MaskKind, PROGRESSIVE_APPROXIMATED,
-    PROGRESSIVE_APPROXIMATED_MESSAGE, StatedEntries, VisualField, WireGuid, binding_key,
+    Effect, LayerOverride, LayerVisualOverride, MaskKind, StatedEntries, VisualField, WireGuid,
+    binding_key,
 };
 use crate::kiwi::convert::asset_refs::record_absent_library_style;
 use crate::kiwi::convert::import_pass::ImportPurpose;
@@ -167,16 +167,7 @@ fn stated_visual(row: &K, target: WireGuid, ctx: &NodeProjectionCtx<'_>) -> Vec<
     let effects = arr(row, "effects").map(|list| {
         let effects: Box<[Effect]> = list
             .iter()
-            .map(|effect| {
-                let (effect, is_approximated) = effect_for(effect, ctx.schema, ctx.purpose);
-                if is_approximated {
-                    let (code, message) =
-                        (PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE);
-                    let mut diagnostics = ctx.diagnostics.borrow_mut();
-                    diagnostics.record(code, message, Some(&target.to_string()));
-                }
-                effect
-            })
+            .map(|effect| effect_for(effect, ctx.schema, ctx.purpose))
             .collect();
         VisualField::Effects(effects)
     });

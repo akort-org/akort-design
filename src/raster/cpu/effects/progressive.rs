@@ -13,13 +13,16 @@ use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::cpu::compositing::SurfaceStack;
 use crate::raster::display_list::{DisplayList, ProgressiveBlurSpec};
-use crate::raster::effects::{CanvasPage, progressive_axis_from_spec};
+use crate::raster::effects::{
+    CanvasPage, progressive_axis_from_spec, progressive_radius_cap_diagnostic,
+};
 use crate::raster::exact::lattice::{PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::progressive_blur::{
-    ProgressiveSharpGrid, ProgressiveTable, blur_bg_cells, blur_layer_cells, div_exact,
-    evaluate_texel,
+    MAX_PROVEN_RADIUS_TEXELS, ProgressiveSharpGrid, ProgressiveTable, blur_bg_cells,
+    blur_layer_cells, div_exact, evaluate_texel,
 };
 use crate::raster::exact::store;
+use crate::raster::push_diagnostic_dedup_into;
 
 fn weighed_exact(color: [f32; 4]) -> [f32; 4] {
     let alpha = color[3];
@@ -60,6 +63,9 @@ impl CpuTinySkiaBackend<'_> {
             self.eff_scale,
             self.look.kernel,
         );
+        if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
+            push_diagnostic_dedup_into(&mut self.diagnostics, progressive_radius_cap_diagnostic());
+        }
         let axes = axis.picture_axes(&seen);
         let max_cells = axes[0].cells.max(axes[1].cells);
         if max_cells > MAX_RENDER_EDGE {
@@ -184,6 +190,9 @@ impl CpuTinySkiaBackend<'_> {
             self.eff_scale,
             self.look.kernel,
         );
+        if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
+            push_diagnostic_dedup_into(&mut self.diagnostics, progressive_radius_cap_diagnostic());
+        }
         let axes = axis.picture_axes(seen);
         let max_cells = axes[0].cells.max(axes[1].cells);
         if max_cells > MAX_RENDER_EDGE {
@@ -285,7 +294,13 @@ impl CpuTinySkiaBackend<'_> {
         ),
         region: PixelRegion,
         seen: &[Range<i32>; 2],
-    ) -> DesignResult<(Vec<Vec<[u8; 4]>>, [i32; 2], Vec<Pixmap>, Vec<MemoryReservation>, bool)> {
+    ) -> DesignResult<(
+        Vec<Vec<[u8; 4]>>,
+        [i32; 2],
+        Vec<Pixmap>,
+        Vec<MemoryReservation>,
+        bool,
+    )> {
         let edges = redrawn.edges;
         let clip = redrawn.turned.as_ref();
         let pass_count = self.passes.range().len();
@@ -390,8 +405,15 @@ impl CpuTinySkiaBackend<'_> {
             &ProgressiveSharpGrid,
         ),
         seen: &[Range<i32>; 2],
-    ) -> DesignResult<Option<(Vec<Vec<[u8; 4]>>, [i32; 2], Vec<Pixmap>, Vec<MemoryReservation>, bool)>>
-    {
+    ) -> DesignResult<
+        Option<(
+            Vec<Vec<[u8; 4]>>,
+            [i32; 2],
+            Vec<Pixmap>,
+            Vec<MemoryReservation>,
+            bool,
+        )>,
+    > {
         let view = surfaces.view();
         let corner = view.frame.texel();
         let (width, height) = surfaces.size();

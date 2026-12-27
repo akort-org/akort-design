@@ -539,7 +539,8 @@ fn report_more_than_fills(
         matches!(
             e,
             EffectKind::BackgroundBlur { .. } | EffectKind::LayerBlur { .. }
-        ) || is_glass_effect(e) || crate::ir::ProgressiveBlur::of(e).is_some()
+        ) || is_glass_effect(e)
+            || crate::ir::ProgressiveBlur::of(e).is_some()
     });
     let casts = has(|e| matches!(e, EffectKind::DropShadow { .. }));
     // Those of other nodes lie over the children.

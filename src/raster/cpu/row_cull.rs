@@ -31,13 +31,14 @@ impl VisibleRows {
         eff_scale: f32,
         kernel: BlurKernel,
     ) -> Self {
-        let behind = |radius: f32, prog: Option<crate::raster::display_list::ProgressiveBlurSpec>| {
-            let px = match prog {
-                Some(spec) => i64::from(progressive_blur_px(kernel, spec, eff_scale)),
-                None => lattice_blur_px(kernel, radius, eff_scale).ceil() as i64,
+        let behind =
+            |radius: f32, prog: Option<crate::raster::display_list::ProgressiveBlurSpec>| {
+                let px = match prog {
+                    Some(spec) => i64::from(progressive_blur_px(kernel, spec, eff_scale)),
+                    None => lattice_blur_px(kernel, radius, eff_scale).ceil() as i64,
+                };
+                px + 1
             };
-            px + 1
-        };
         let reach: i64 = dl
             .commands
             .iter()

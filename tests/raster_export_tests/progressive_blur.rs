@@ -433,3 +433,154 @@ fn progressive_layer_blur_enforces_peak_memory_budget() {
         res.map(|o| (o.image.width, o.image.height, opts.budget.peak_bytes()))
     );
 }
+
+#[test]
+fn progressive_blur_reports_invalid_radii_axes_and_extra_layer_blurs() {
+    let render_diags = |effects: Vec<Effect>| -> Vec<(String, String)> {
+        let mut board = NodeRecord {
+            id: NodeId::new("board"),
+            kind: NodeKind::Frame,
+            name: "board".to_owned(),
+            is_artboard: true,
+            blend_mode: BlendMode::PassThrough,
+            width: 80.0,
+            height: 80.0,
+            children: vec![NodeId::new("target")],
+            ..NodeRecord::default()
+        };
+        board.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                token_ref: None,
+            },
+        });
+        let mut target = NodeRecord {
+            id: NodeId::new("target"),
+            kind: NodeKind::Rectangle,
+            name: "target".to_owned(),
+            blend_mode: BlendMode::PassThrough,
+            width: 48.0,
+            height: 48.0,
+            effects,
+            ..NodeRecord::default()
+        };
+        (target.transform.m02, target.transform.m12) = (16.0, 16.0);
+        target.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(0.2, 0.4, 0.8, 1.0),
+                token_ref: None,
+            },
+        });
+        let mut doc = AkDesignDocument::default();
+        doc.nodes.insert(board.id.clone(), board);
+        doc.nodes.insert(target.id.clone(), target);
+        let assets = EmptyAssetStore;
+        let shaper = CosmicTextShaper::new();
+        let icons = LucideIconResolver::new();
+        let opts = RasterOptions {
+            scale: 1.0,
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            backend: RenderBackend::Cpu,
+            ..RasterOptions::default()
+        };
+        Rasterizer::new_with_cosmic_shaper(&doc, &ResolvedView::default(), &assets, &shaper, &icons)
+            .render_node(&NodeId::new("board"), &opts)
+            .unwrap()
+            .diagnostics
+            .into_iter()
+            .map(|d| (d.code, d.message))
+            .collect()
+    };
+
+    for is_bg in [false, true] {
+        // Negative radius (partially negative and all-negative) must emit ProgressiveBlurInvalid.
+        let neg_one = render_diags(vec![progressive_effect(
+            is_bg,
+            -4.0,
+            8.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        )]);
+        assert!(
+            neg_one
+                .iter()
+                .any(|(c, m)| c == "ProgressiveBlurInvalid" && m.contains("radius")),
+            "expected invalid radius diagnostic for is_bg={is_bg}, got {neg_one:?}"
+        );
+        let neg_both = render_diags(vec![progressive_effect(
+            is_bg,
+            -2.0,
+            -6.0,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        )]);
+        assert!(
+            neg_both
+                .iter()
+                .any(|(c, m)| c == "ProgressiveBlurInvalid" && m.contains("radius")),
+            "expected invalid radius diagnostic for all-negative is_bg={is_bg}, got {neg_both:?}"
+        );
+        // Non-finite axis offset must emit ProgressiveBlurInvalid.
+        let nan_axis = render_diags(vec![progressive_effect(
+            is_bg,
+            0.0,
+            8.0,
+            [f32::NAN, 0.0],
+            [0.5, 1.0],
+        )]);
+        assert!(
+            nan_axis
+                .iter()
+                .any(|(c, m)| c == "ProgressiveBlurInvalid" && m.contains("axis")),
+            "expected non-finite axis diagnostic for is_bg={is_bg}, got {nan_axis:?}"
+        );
+        // Zero-length axis must emit ProgressiveBlurInvalid.
+        let zero_axis = render_diags(vec![progressive_effect(
+            is_bg,
+            2.0,
+            8.0,
+            [0.5, 0.5],
+            [0.5, 0.5],
+        )]);
+        assert!(
+            zero_axis
+                .iter()
+                .any(|(c, m)| c == "ProgressiveBlurInvalid" && m.contains("zero-length")),
+            "expected zero-length axis diagnostic for is_bg={is_bg}, got {zero_axis:?}"
+        );
+    }
+
+    // Second progressive layer blur beside a first progressive layer blur must emit UndrawnEffect.
+    let two_progs = render_diags(vec![
+        progressive_effect(false, 0.0, 6.0, [0.5, 0.0], [0.5, 1.0]),
+        progressive_effect(false, 0.0, 10.0, [0.0, 0.5], [1.0, 0.5]),
+    ]);
+    assert!(
+        two_progs.iter().any(|(c, m)| c == "UndrawnEffect"
+            && m.contains("effect 2")
+            && m.contains("progressive layer blur")),
+        "expected UndrawnEffect for second progressive layer blur, got {two_progs:?}"
+    );
+
+    // Progressive layer blur after an even layer blur must also emit UndrawnEffect.
+    let even_then_prog = render_diags(vec![
+        Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::LayerBlur { radius: 4.0 },
+        },
+        progressive_effect(false, 0.0, 8.0, [0.5, 0.0], [0.5, 1.0]),
+    ]);
+    assert!(
+        even_then_prog.iter().any(|(c, m)| c == "UndrawnEffect"
+            && m.contains("effect 2")
+            && m.contains("progressive layer blur")),
+        "expected UndrawnEffect for progressive layer blur after even blur, got {even_then_prog:?}"
+    );
+}

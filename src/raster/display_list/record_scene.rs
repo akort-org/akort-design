@@ -490,7 +490,7 @@ fn record_layers_and_content(
     frame: NodeFrame,
 ) -> DesignResult<()> {
     let node = occ.node.as_ref();
-    let layer_blur = progressive::find_layer_blur(node, frame);
+    let layer_blur = progressive::find_layer_blur(ctx, node, frame)?;
     let layer_blur_radius = layer_blur.map(|(_, radius, _)| radius);
     let layer_blur_progressive = layer_blur.and_then(|(_, _, prog)| prog);
     if layer_blur_progressive.is_some() {

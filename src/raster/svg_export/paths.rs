@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use tiny_skia::{Path, PathSegment, Point};
@@ -7,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{BooleanOp, NodeKind, NodeRecord, Stroke, Transform2D};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence, transformed_rect_aabb};
 use crate::limits::MAX_AST_DEPTH;
-use crate::raster::boolean_operands::operand;
+use crate::raster::boolean_operands::{OperandShape, operand};
 use crate::raster::geometry::{ThinStroke, line_stroke_ends};
 use crate::raster::{build_node_path, path_to_svg_d, resolve_occurrence_box};
 
@@ -77,10 +76,11 @@ impl<'a> SvgExportContext<'a> {
                     bool_depth + 1,
                 )?
             } else {
-                let (operand, _) = operand(child_node, [cw, ch], self.budget)?;
-                match operand {
-                    Cow::Borrowed(_) => (0.0, 0.0, cw, ch),
-                    Cow::Owned(area) => {
+                let outcome = operand(child_node, [cw, ch], self.budget)?;
+                match outcome.shape {
+                    OperandShape::Empty => continue,
+                    OperandShape::Borrowed(_) => (0.0, 0.0, cw, ch),
+                    OperandShape::Owned(area) => {
                         let Some(path) = build_node_path(&area, cw, ch)? else {
                             continue;
                         };

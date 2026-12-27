@@ -143,13 +143,18 @@ fn eval_boolean_mask_into(
                 bool_depth + 1,
             )?
         } else {
-            let (operand, _) = operand(child_node, [cw_node, ch_node], budget)?;
-            let Some(child_path) = build_node_path(&operand, cw_node, ch_node)? else {
-                continue;
-            };
-            let (mut m, r) = alloc_budgeted_mask(budget, cw, ch)?;
-            m.fill_path(&child_path, resolve_fill_rule(&operand), true, child_ts);
-            Some((m, r))
+            let outcome = operand(child_node, [cw_node, ch_node], budget)?;
+            match outcome.shape.as_node() {
+                None => Some(alloc_budgeted_mask(budget, cw, ch)?),
+                Some(operand) => {
+                    let Some(child_path) = build_node_path(operand, cw_node, ch_node)? else {
+                        continue;
+                    };
+                    let (mut m, r) = alloc_budgeted_mask(budget, cw, ch)?;
+                    m.fill_path(&child_path, resolve_fill_rule(operand), true, child_ts);
+                    Some((m, r))
+                }
+            }
         };
         let Some((rhs_mask, _rhs_res)) = rhs_opt else {
             continue;

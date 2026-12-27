@@ -10,7 +10,7 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::limits::MAX_AST_DEPTH;
-use crate::raster::boolean_operands::operand;
+use crate::raster::boolean_operands::{OperandShape, as_vector, operand};
 use crate::raster::display_list::record_boolean::{lacks_outline, missing_operand};
 use crate::raster::display_list::record_scene::{
     EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK, STROKED_MASK_IGNORED,
@@ -549,13 +549,17 @@ impl<'a> SvgExportContext<'a> {
                 crop_shift,
                 None,
             );
-            let (operand, problem) = operand(child_node, [cw, ch], self.budget)?;
-            if let Some(problem) = problem {
+            let outcome = operand(child_node, [cw, ch], self.budget)?;
+            for (code, msg) in outcome.diagnostics {
+                self.report(code, msg, child_node);
+            }
+            if let Some(problem) = outcome.problem {
                 self.note_approximate_boolean(child_node, problem);
             }
-            let area = match operand {
-                Cow::Owned(area) => Some(area),
-                Cow::Borrowed(_) => None,
+            let area = match outcome.shape {
+                OperandShape::Owned(area) => Some(*area),
+                OperandShape::Borrowed(_) => None,
+                OperandShape::Empty => Some(as_vector(child_node, None, [cw, ch])),
             };
             if let Some(area) = area {
                 child_occ.node = Cow::Owned(area);
@@ -697,26 +701,8 @@ impl<'a> SvgExportContext<'a> {
                 Ok(Some((acc_mask, bounds)))
             }
             BooleanOp::Exclude => {
-                let (ref first_occ, first_abs, first_wt, ref first_svg_ts, fcw, fch) = operands[0];
-                let Some(mut acc_mask) = self.register_operand_mask(
-                    first_occ,
-                    first_abs,
-                    first_wt,
-                    first_svg_ts.as_deref(),
-                    crop_shift,
-                    fcw,
-                    fch,
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    bool_depth,
-                )?
-                else {
-                    return Ok(None);
-                };
-
-                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands[1..] {
+                let mut acc_mask: Option<String> = None;
+                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands {
                     let Some(rhs_mask_id) = self.register_operand_mask(
                         child_occ,
                         *child_abs,
@@ -734,7 +720,10 @@ impl<'a> SvgExportContext<'a> {
                     else {
                         continue;
                     };
-
+                    let Some(lhs_mask) = acc_mask else {
+                        acc_mask = Some(rhs_mask_id);
+                        continue;
+                    };
                     let mut a_minus_b_inner = BudgetedStringBuf::new(self.budget)?;
                     emit_masked_rect(
                         &mut a_minus_b_inner,
@@ -744,7 +733,7 @@ impl<'a> SvgExportContext<'a> {
                         bw,
                         bh,
                         "#ffffff",
-                        &acc_mask,
+                        &lhs_mask,
                     )?;
                     emit_masked_rect(
                         &mut a_minus_b_inner,
@@ -758,7 +747,6 @@ impl<'a> SvgExportContext<'a> {
                     )?;
                     let a_minus_b =
                         self.push_luminance_mask(bx, by, bw, bh, a_minus_b_inner.as_str())?;
-
                     let mut b_minus_a_inner = BudgetedStringBuf::new(self.budget)?;
                     emit_masked_rect(
                         &mut b_minus_a_inner,
@@ -778,17 +766,17 @@ impl<'a> SvgExportContext<'a> {
                         bw,
                         bh,
                         "#000000",
-                        &acc_mask,
+                        &lhs_mask,
                     )?;
                     let b_minus_a =
                         self.push_luminance_mask(bx, by, bw, bh, b_minus_a_inner.as_str())?;
-
                     let mut next_inner = BudgetedStringBuf::new(self.budget)?;
                     emit_masked_rect(&mut next_inner, 3, bx, by, bw, bh, "#ffffff", &a_minus_b)?;
                     emit_masked_rect(&mut next_inner, 3, bx, by, bw, bh, "#ffffff", &b_minus_a)?;
-                    acc_mask = self.push_luminance_mask(bx, by, bw, bh, next_inner.as_str())?;
+                    acc_mask =
+                        Some(self.push_luminance_mask(bx, by, bw, bh, next_inner.as_str())?);
                 }
-                Ok(Some((acc_mask, bounds)))
+                Ok(acc_mask.map(|mask| (mask, bounds)))
             }
         }
     }

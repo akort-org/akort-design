@@ -19,6 +19,12 @@ use super::record_strokes::emit_single_stroke;
 use super::record_text::text_outline;
 use super::{BooleanExpr, BooleanId, EffectSource, PaintCmd, PathFillRule};
 
+enum BuiltExpr {
+    Expr(BooleanExpr),
+    Empty,
+    NoChildren,
+}
+
 pub(crate) fn record_boolean_expr(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
@@ -27,8 +33,8 @@ pub(crate) fn record_boolean_expr(
     abs_origin: (f32, f32),
 ) -> DesignResult<Option<BooleanId>> {
     match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
-        Some(expr) => ctx.builder.push_boolean(expr).map(Some),
-        None => Ok(None),
+        BuiltExpr::Expr(expr) => ctx.builder.push_boolean(expr).map(Some),
+        BuiltExpr::Empty | BuiltExpr::NoChildren => Ok(None),
     }
 }
 
@@ -39,7 +45,7 @@ fn build_boolean_expr(
     world_ts: Transform2D,
     abs_origin: (f32, f32),
     depth: usize,
-) -> DesignResult<Option<BooleanExpr>> {
+) -> DesignResult<BuiltExpr> {
     let max_depth = ctx.limits.max_ast_depth;
     if depth > max_depth {
         return Err(DesignError::LimitExceeded {
@@ -48,8 +54,17 @@ fn build_boolean_expr(
             max: max_depth as u64,
         });
     }
+    let op = node.boolean_op.unwrap_or(BooleanOp::Union);
     let (doc, resolved) = (ctx.doc, ctx.resolved);
     let mut operands = Vec::with_capacity(children.len());
+    let mut saw_operand = false;
+    let mut result_empty = false;
+    let note_empty = |op: BooleanOp, saw_operand: &mut bool, result_empty: &mut bool| {
+        if op == BooleanOp::Intersect || (op == BooleanOp::Subtract && !*saw_operand) {
+            *result_empty = true;
+        }
+        *saw_operand = true;
+    };
     for (child_occ, child_src) in children {
         let Some(child) = resolve_occurrence(doc, resolved, child_occ, child_src) else {
             continue;
@@ -74,38 +89,56 @@ fn build_boolean_expr(
         );
         let child_ts = operand_transform(ctx, child_node, world_ts, placed, [w, h]);
         if child_node.kind == NodeKind::BooleanOperation {
-            let nested = build_boolean_expr(
+            match build_boolean_expr(
                 ctx,
                 child_node,
                 &child.children,
                 child_ts,
                 (x, y),
                 depth + 1,
-            )?;
-            operands.extend(nested);
+            )? {
+                BuiltExpr::Expr(expr) => {
+                    operands.push(expr);
+                    saw_operand = true;
+                }
+                BuiltExpr::Empty => note_empty(op, &mut saw_operand, &mut result_empty),
+                BuiltExpr::NoChildren => {}
+            }
             continue;
         }
         let budget = ctx.budget.clone();
-        let (operand, problem) = operand(child_node, [w, h], &budget)?;
-        if let Some(problem) = problem {
+        let outcome = operand(child_node, [w, h], &budget)?;
+        for (code, msg) in outcome.diagnostics {
+            ctx.emit_diag(code, child_node.id.as_str(), msg)?;
+        }
+        if let Some(problem) = outcome.problem {
             report_approximate(ctx, child_node, problem)?;
         }
-        if let Some(path) = operand_path(ctx, &child, &operand, w, h)? {
-            operands.push(BooleanExpr::Leaf {
-                path: ctx.push_skia_path(&path)?,
-                fill_rule: PathFillRule::from_skia(resolve_fill_rule(&operand)),
-                transform: child_ts,
-            });
-        } else if lacks_outline(child_node) {
-            let (code, message) = missing_operand(node);
-            ctx.emit_diag(code, child_node.id.as_str(), message)?;
+        match outcome.shape.as_node() {
+            None => note_empty(op, &mut saw_operand, &mut result_empty),
+            Some(operand) => {
+                if let Some(path) = operand_path(ctx, &child, operand, w, h)? {
+                    operands.push(BooleanExpr::Leaf {
+                        path: ctx.push_skia_path(&path)?,
+                        fill_rule: PathFillRule::from_skia(resolve_fill_rule(operand)),
+                        transform: child_ts,
+                    });
+                    saw_operand = true;
+                } else if lacks_outline(child_node) {
+                    let (code, message) = missing_operand(node);
+                    ctx.emit_diag(code, child_node.id.as_str(), message)?;
+                }
+            }
         }
     }
-    if operands.is_empty() {
-        return Ok(None);
+    if !saw_operand {
+        return Ok(BuiltExpr::NoChildren);
     }
-    Ok(Some(BooleanExpr::Combine {
-        op: node.boolean_op.unwrap_or(BooleanOp::Union),
+    if result_empty || operands.is_empty() {
+        return Ok(BuiltExpr::Empty);
+    }
+    Ok(BuiltExpr::Expr(BooleanExpr::Combine {
+        op,
         children: operands,
     }))
 }
@@ -174,8 +207,10 @@ pub(crate) fn record_boolean_operation(
     w: f32,
     h: f32,
 ) -> DesignResult<()> {
-    let Some(bool_id) = record_boolean_expr(ctx, node, children, world_ts, abs_origin)? else {
-        return record_vector_fallback(ctx, node, world_ts, w, h);
+    let bool_id = match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
+        BuiltExpr::Expr(expr) => ctx.builder.push_boolean(expr)?,
+        BuiltExpr::Empty => return ctx.collect_node_paint_diagnostics(node, true, true),
+        BuiltExpr::NoChildren => return record_vector_fallback(ctx, node, world_ts, w, h),
     };
     let node_size = [w, h];
     let source = EffectSource::Boolean(bool_id);

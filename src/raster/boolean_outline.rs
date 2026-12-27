@@ -33,6 +33,14 @@ pub(crate) enum BooleanShape {
 }
 
 impl BooleanShape {
+    /// An explicitly empty shape covering no points.
+    pub(crate) fn empty() -> Self {
+        Self::Leaf {
+            outline: BezPath::new(),
+            even_odd: false,
+        }
+    }
+
     /// Every subpath of a leaf counts as closed, like a filled one.
     pub(crate) fn leaf(path: &Path, to_space: kurbo::Affine, even_odd: bool) -> Self {
         use tiny_skia::PathSegment as S;

@@ -81,6 +81,16 @@ pub(super) fn combine_coverage(acc: &mut [u8], rhs: &[u8], op: BooleanOp) {
     }
 }
 
+enum MaskEval {
+    Evaluated {
+        mask: Mask,
+        res: MemoryReservation,
+        incomplete: bool,
+    },
+    Unevaluable,
+    NoChildren,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_boolean_mask_into(
     doc: &AkDesignDocument,
@@ -92,7 +102,7 @@ fn eval_boolean_mask_into(
     ch: u32,
     budget: &RequestMemoryBudget,
     bool_depth: usize,
-) -> DesignResult<Option<(Mask, MemoryReservation)>> {
+) -> DesignResult<MaskEval> {
     if bool_depth > MAX_AST_DEPTH {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_AST_DEPTH",
@@ -101,11 +111,13 @@ fn eval_boolean_mask_into(
         });
     }
     if occ.children.is_empty() {
-        return Ok(None);
+        return Ok(MaskEval::NoChildren);
     }
     let op = occ.node.boolean_op.unwrap_or(BooleanOp::Union);
     let (mut acc_mask, acc_res) = alloc_budgeted_mask(budget, cw, ch)?;
+    let mut saw_visible = false;
     let mut has_first = false;
+    let mut skipped_any = false;
 
     for (child_occ, child_src) in &occ.children {
         let Some(child_resolved) = resolve_occurrence(doc, resolved, child_occ, child_src) else {
@@ -115,6 +127,7 @@ fn eval_boolean_mask_into(
         if !child_node.visible || child_node.opacity <= 0.0 {
             continue;
         }
+        saw_visible = true;
         let (cx, cy, cw_node, ch_node) = resolve_occurrence_box(
             resolved,
             &child_resolved.occ_id,
@@ -131,7 +144,7 @@ fn eval_boolean_mask_into(
         let child_ts = world_ts.pre_concat(local_ts);
 
         let rhs_opt = if child_node.kind == NodeKind::BooleanOperation {
-            eval_boolean_mask_into(
+            match eval_boolean_mask_into(
                 doc,
                 resolved,
                 &child_resolved,
@@ -141,13 +154,37 @@ fn eval_boolean_mask_into(
                 ch,
                 budget,
                 bool_depth + 1,
-            )?
+            )? {
+                MaskEval::Evaluated {
+                    mask,
+                    res,
+                    incomplete,
+                } => {
+                    skipped_any |= incomplete;
+                    Some((mask, res))
+                }
+                MaskEval::Unevaluable => {
+                    skipped_any = true;
+                    None
+                }
+                MaskEval::NoChildren => {
+                    if let Some(child_path) = build_node_path(child_node, cw_node, ch_node)? {
+                        let (mut m, r) = alloc_budgeted_mask(budget, cw, ch)?;
+                        m.fill_path(&child_path, resolve_fill_rule(child_node), true, child_ts);
+                        Some((m, r))
+                    } else {
+                        skipped_any = true;
+                        None
+                    }
+                }
+            }
         } else {
             let outcome = operand(child_node, [cw_node, ch_node], budget)?;
             match outcome.shape.as_node() {
                 None => Some(alloc_budgeted_mask(budget, cw, ch)?),
                 Some(operand) => {
                     let Some(child_path) = build_node_path(operand, cw_node, ch_node)? else {
+                        skipped_any = true;
                         continue;
                     };
                     let (mut m, r) = alloc_budgeted_mask(budget, cw, ch)?;
@@ -168,13 +205,29 @@ fn eval_boolean_mask_into(
         }
     }
 
-    if !has_first {
-        return Ok(None);
+    if !saw_visible {
+        return Ok(MaskEval::NoChildren);
     }
-    Ok(Some((acc_mask, acc_res)))
+    if !has_first {
+        return Ok(MaskEval::Unevaluable);
+    }
+    Ok(MaskEval::Evaluated {
+        mask: acc_mask,
+        res: acc_res,
+        incomplete: skipped_any,
+    })
 }
 
 pub(crate) type BooleanMaskCoverage = (u32, u32, Vec<u8>, MemoryReservation);
+
+pub(crate) enum BooleanMaskEval {
+    Evaluated {
+        coverage: BooleanMaskCoverage,
+        incomplete: bool,
+    },
+    Unevaluable,
+    NoChildren,
+}
 
 pub(crate) fn rasterize_boolean_mask_coverage(
     doc: &AkDesignDocument,
@@ -183,7 +236,7 @@ pub(crate) fn rasterize_boolean_mask_coverage(
     abs_origin: (f32, f32),
     bounds: (f32, f32, f32, f32),
     budget: &RequestMemoryBudget,
-) -> DesignResult<Option<BooleanMaskCoverage>> {
+) -> DesignResult<BooleanMaskEval> {
     let (bx, by, raw_bw, raw_bh) = bounds;
     let bw = raw_bw.max(1.0);
     let bh = raw_bh.max(1.0);
@@ -204,14 +257,20 @@ pub(crate) fn rasterize_boolean_mask_coverage(
     let sx = (px_w as f32) / bw;
     let sy = (px_h as f32) / bh;
     let world_ts = Transform::from_scale(sx, sy).pre_translate(-bx, -by);
-    let Some((mask, mask_res)) = eval_boolean_mask_into(
+    match eval_boolean_mask_into(
         doc, resolved, occ, world_ts, abs_origin, px_w, px_h, budget, 0,
-    )?
-    else {
-        return Ok(None);
-    };
-    let data = mask.take();
-    Ok(Some((px_w, px_h, data, mask_res)))
+    )? {
+        MaskEval::Evaluated {
+            mask,
+            res,
+            incomplete,
+        } => Ok(BooleanMaskEval::Evaluated {
+            coverage: (px_w, px_h, mask.take(), res),
+            incomplete,
+        }),
+        MaskEval::Unevaluable => Ok(BooleanMaskEval::Unevaluable),
+        MaskEval::NoChildren => Ok(BooleanMaskEval::NoChildren),
+    }
 }
 
 #[cfg(test)]

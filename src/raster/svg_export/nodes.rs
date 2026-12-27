@@ -414,7 +414,7 @@ impl<'a> SvgExportContext<'a> {
                 }));
             }
             BooleanMaskOutcome::Empty => return Ok(None),
-            BooleanMaskOutcome::NoChildren => {}
+            BooleanMaskOutcome::FallbackStored | BooleanMaskOutcome::NoChildren => {}
         }
         let Some(path) = occ
             .node

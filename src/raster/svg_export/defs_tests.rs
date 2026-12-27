@@ -297,3 +297,130 @@ fn empty_boolean_with_stored_vector_path_exports_nothing_in_svg() {
         "childless Boolean must keep its stored path"
     );
 }
+
+#[test]
+fn raster_boolean_distinguishes_unevaluable_and_incomplete_from_empty() {
+    let size = [0.0, 0.0, 40.0, 40.0];
+    let stored_vec = Some(VectorData {
+        path_commands: vec!["M 0 0 L 40 0 L 40 40 L 0 40 Z".to_owned()],
+        ..VectorData::default()
+    });
+    let run = |children: Vec<NodeRecord>| -> (usize, Vec<String>) {
+        let child_ids: Vec<NodeId> = children.iter().map(|n| n.id.clone()).collect();
+        let mut boolean = node("bool", NodeKind::BooleanOperation, size, &[]);
+        boolean.children = child_ids;
+        boolean.boolean_op = Some(BooleanOp::Union);
+        boolean.fills = vec![red()];
+        boolean.vector = stored_vec.clone();
+        let root = node("root", NodeKind::Frame, size, &["bool"]);
+        let mut nodes = vec![root, boolean];
+        nodes.extend(children);
+        let doc = AkDesignDocument {
+            nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
+            ..AkDesignDocument::default()
+        };
+        let out = export_svg_with_budget(
+            &doc,
+            &NodeId::new("root"),
+            &ResolvedView::default(),
+            &EmptyAssets,
+            &CosmicTextShaper::new(),
+            &LucideIconResolver::new(),
+            &RequestMemoryBudget::default(),
+        )
+        .unwrap();
+        let tree = usvg::Tree::from_str(&out.svg, &usvg::Options::default()).unwrap();
+        let mut pixmap = tiny_skia::Pixmap::new(40, 40).unwrap();
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::identity(),
+            &mut pixmap.as_mut(),
+        );
+        let alpha = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+        let codes = out.diagnostics.into_iter().map(|d| d.code).collect();
+        (alpha, codes)
+    };
+    let make_zero_stroke = |id: String| {
+        let mut r = node(&id, NodeKind::Rectangle, size, &[]);
+        r.strokes = vec![Stroke {
+            paint: red(),
+            weight: 4.0,
+            ..Stroke::default()
+        }];
+        r.stroke_look = Some(Box::new(StrokeLook {
+            width_points: vec![
+                WidthPoint {
+                    position: 0.0,
+                    ascent: 0.0,
+                    descent: 0.0,
+                    segment: 0,
+                },
+                WidthPoint {
+                    position: 1.0,
+                    ascent: 0.0,
+                    descent: 0.0,
+                    segment: 0,
+                },
+            ],
+            dynamic: None,
+        }));
+        r
+    };
+
+    // 1. 17 visible unstroked text operands -> unevaluable: must use stored path + emit diagnostic.
+    let all_text: Vec<_> = (0..17)
+        .map(|i| node(&format!("t{i}"), NodeKind::Text, size, &[]))
+        .collect();
+    let (px, codes) = run(all_text);
+    assert_eq!(px, 1600, "17 text operands dropped stored Boolean path");
+    assert!(
+        codes.iter().any(|c| c == "BooleanMaskUnevaluable"),
+        "expected BooleanMaskUnevaluable diagnostic, got {codes:?}"
+    );
+
+    // 2. 16 filled rects + 1 visible unstroked text -> incomplete: must NOT pass silently.
+    let mut partial: Vec<_> = (0..16)
+        .map(|i| {
+            let mut r = node(
+                &format!("r{i}"),
+                NodeKind::Rectangle,
+                [0.0, 0.0, 10.0, 10.0],
+                &[],
+            );
+            r.fills = vec![red()];
+            r
+        })
+        .collect();
+    partial.push(node("t0", NodeKind::Text, size, &[]));
+    let (px, codes) = run(partial);
+    assert!(px > 0, "partial mask should still render evaluated rects");
+    assert!(
+        codes.iter().any(|c| c == "BooleanMaskIncomplete"),
+        "partial raster mask passed silently without BooleanMaskIncomplete: {codes:?}"
+    );
+
+    // 3. 16 zero-width strokes + 1 visible unstroked text -> incomplete with zero coverage:
+    //    must emit BooleanMaskIncomplete and fall back to stored path rather than silently Empty.
+    let mut partial_zero: Vec<_> = (0..16).map(|i| make_zero_stroke(format!("z{i}"))).collect();
+    partial_zero.push(node("t0", NodeKind::Text, size, &[]));
+    let (px, codes) = run(partial_zero);
+    assert_eq!(
+        px, 1600,
+        "incomplete empty raster mask dropped stored Boolean path"
+    );
+    assert!(
+        codes.iter().any(|c| c == "BooleanMaskIncomplete"),
+        "expected BooleanMaskIncomplete diagnostic, got {codes:?}"
+    );
+
+    // 4. 17 zero-width stroked rects -> evaluated cleanly and empty: draws nothing, no fallback.
+    let all_zero: Vec<_> = (0..17).map(|i| make_zero_stroke(format!("z{i}"))).collect();
+    let (px, codes) = run(all_zero);
+    assert_eq!(px, 0, "17 empty stroke operands must evaluate to empty");
+    assert!(
+        !codes
+            .iter()
+            .any(|c| c == "BooleanMaskUnevaluable" || c == "BooleanMaskIncomplete"),
+        "unexpected unevaluable/incomplete diagnostic on clean empty Boolean: {codes:?}"
+    );
+}

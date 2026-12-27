@@ -17,18 +17,19 @@ use crate::raster::display_list::record_scene::{
     drawn_mask, effective_mask_kind, is_blank_mask,
 };
 use crate::raster::{
-    build_node_path, covers_masked_siblings, rasterize_boolean_mask_coverage, resolve_fill_rule,
-    resolve_occurrence_box,
+    BooleanMaskEval, build_node_path, covers_masked_siblings, rasterize_boolean_mask_coverage,
+    resolve_fill_rule, resolve_occurrence_box,
 };
 
 use super::paths::emit_geometry_element;
 use super::xml_util::{BudgetedStringBuf, emit_masked_rect, fmt_f32, write_indent, write_tag};
 use super::{BooleanMaskResult, BooleanOperand, SvgExportContext};
 
-/// Whether a Boolean mask resolved to a mask, evaluated to empty geometry, or had no visible children.
+/// Whether a Boolean mask resolved to a mask, evaluated empty, could not be evaluated, or had no children.
 pub(super) enum BooleanMaskOutcome {
     Mask(BooleanMaskResult),
     Empty,
+    FallbackStored,
     NoChildren,
 }
 
@@ -381,7 +382,7 @@ impl<'a> SvgExportContext<'a> {
                     return Ok(true);
                 }
                 BooleanMaskOutcome::Empty => return Ok(false),
-                BooleanMaskOutcome::NoChildren => {}
+                BooleanMaskOutcome::FallbackStored | BooleanMaskOutcome::NoChildren => {}
             }
         }
 
@@ -470,16 +471,44 @@ impl<'a> SvgExportContext<'a> {
                 bool_depth,
             )?;
             let (bx, by, bw, bh) = bounds;
-            let Some((px_w, px_h, cov, mask_res)) = rasterize_boolean_mask_coverage(
+            let (px_w, px_h, cov, mask_res) = match rasterize_boolean_mask_coverage(
                 self.doc,
                 self.resolved,
                 occ,
                 abs_origin,
                 bounds,
                 self.budget,
-            )?
-            else {
-                return Ok(BooleanMaskOutcome::Empty);
+            )? {
+                BooleanMaskEval::NoChildren => return Ok(BooleanMaskOutcome::NoChildren),
+                BooleanMaskEval::Unevaluable => {
+                    self.report(
+                        "BooleanMaskUnevaluable",
+                        "none of the operands of this Boolean could be evaluated; using its stored outline if present"
+                            .to_owned(),
+                        &occ.node,
+                    );
+                    return Ok(BooleanMaskOutcome::FallbackStored);
+                }
+                BooleanMaskEval::Evaluated {
+                    coverage,
+                    incomplete,
+                } => {
+                    let is_empty = coverage.2.iter().all(|&c| c == 0);
+                    if incomplete {
+                        self.report(
+                            "BooleanMaskIncomplete",
+                            "some operands of this Boolean could not be evaluated; the SVG Boolean result is incomplete"
+                                .to_owned(),
+                            &occ.node,
+                        );
+                        if is_empty {
+                            return Ok(BooleanMaskOutcome::FallbackStored);
+                        }
+                    } else if is_empty {
+                        return Ok(BooleanMaskOutcome::Empty);
+                    }
+                    coverage
+                }
             };
             self.report_shrunk_mask(&occ.node, [bw, bh], [px_w, px_h]);
             let cell_w = bw.max(1.0) / (px_w as f32);
@@ -528,7 +557,7 @@ impl<'a> SvgExportContext<'a> {
             let mask_id = self.push_luminance_mask(bx, by, bw, bh, inner.as_str())?;
             return Ok(BooleanMaskOutcome::Mask((mask_id, bounds)));
         }
-        let mut operands: Vec<BooleanOperand<'a>> = Vec::new();
+        let mut operands: Vec<(BooleanOperand<'a>, bool)> = Vec::new();
         for (child_occ_id, child_src_id) in &occ.children {
             let Some(mut child_occ) =
                 resolve_occurrence(self.doc, self.resolved, child_occ_id, child_src_id)
@@ -565,6 +594,7 @@ impl<'a> SvgExportContext<'a> {
             if let Some(problem) = outcome.problem {
                 self.note_approximate_boolean(child_node, problem);
             }
+            let explicit_empty = matches!(outcome.shape, OperandShape::Empty);
             let area = match outcome.shape {
                 OperandShape::Owned(area) => Some(*area),
                 OperandShape::Borrowed(_) => None,
@@ -574,12 +604,15 @@ impl<'a> SvgExportContext<'a> {
                 child_occ.node = Cow::Owned(area);
             }
             operands.push((
-                child_occ,
-                (cx, cy),
-                child_ts.world_ts,
-                child_ts.svg_transform,
-                cw,
-                ch,
+                (
+                    child_occ,
+                    (cx, cy),
+                    child_ts.world_ts,
+                    child_ts.svg_transform,
+                    cw,
+                    ch,
+                ),
+                explicit_empty,
             ));
         }
         if operands.is_empty() {
@@ -602,7 +635,10 @@ impl<'a> SvgExportContext<'a> {
             BooleanOp::Union => {
                 let mut inner = BudgetedStringBuf::new(self.budget)?;
                 let mut emitted = false;
-                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands {
+                let mut skipped_any = false;
+                for ((child_occ, child_abs, child_wt, child_svg_ts, cw, ch), explicit_empty) in
+                    &operands
+                {
                     if self.emit_boolean_operand_in_color(
                         child_occ,
                         *child_abs,
@@ -617,9 +653,20 @@ impl<'a> SvgExportContext<'a> {
                         bool_depth,
                     )? {
                         emitted = true;
+                    } else if !explicit_empty {
+                        skipped_any = true;
                     }
                 }
                 if !emitted {
+                    if skipped_any {
+                        self.report(
+                            "BooleanMaskUnevaluable",
+                            "none of the operands of this Boolean could be evaluated; using its stored outline if present"
+                                .to_owned(),
+                            &occ.node,
+                        );
+                        return Ok(BooleanMaskOutcome::FallbackStored);
+                    }
                     return Ok(BooleanMaskOutcome::Empty);
                 }
                 Ok(BooleanMaskOutcome::Mask((
@@ -630,7 +677,8 @@ impl<'a> SvgExportContext<'a> {
             BooleanOp::Subtract => {
                 let mut inner = BudgetedStringBuf::new(self.budget)?;
                 let mut has_base = false;
-                for (i, (child_occ, child_abs, child_wt, child_svg_ts, cw, ch)) in
+                let mut base_skipped = false;
+                for (i, ((child_occ, child_abs, child_wt, child_svg_ts, cw, ch), explicit_empty)) in
                     operands.iter().enumerate()
                 {
                     let color = if i == 0 { "#ffffff" } else { "#000000" };
@@ -646,12 +694,24 @@ impl<'a> SvgExportContext<'a> {
                         &mut inner,
                         3,
                         bool_depth,
-                    )? && i == 0
-                    {
-                        has_base = true;
+                    )? {
+                        if i == 0 {
+                            has_base = true;
+                        }
+                    } else if i == 0 && !explicit_empty {
+                        base_skipped = true;
                     }
                 }
                 if !has_base {
+                    if base_skipped {
+                        self.report(
+                            "BooleanMaskUnevaluable",
+                            "the base operand of this Boolean could not be evaluated; using its stored outline if present"
+                                .to_owned(),
+                            &occ.node,
+                        );
+                        return Ok(BooleanMaskOutcome::FallbackStored);
+                    }
                     return Ok(BooleanMaskOutcome::Empty);
                 }
                 Ok(BooleanMaskOutcome::Mask((
@@ -660,7 +720,8 @@ impl<'a> SvgExportContext<'a> {
                 )))
             }
             BooleanOp::Intersect => {
-                let (ref first_occ, first_abs, first_wt, ref first_svg_ts, fcw, fch) = operands[0];
+                let ((ref first_occ, first_abs, first_wt, ref first_svg_ts, fcw, fch), first_empty) =
+                    operands[0];
                 let Some(mut acc_mask) = self.register_operand_mask(
                     first_occ,
                     first_abs,
@@ -676,10 +737,21 @@ impl<'a> SvgExportContext<'a> {
                     bool_depth,
                 )?
                 else {
+                    if !first_empty {
+                        self.report(
+                            "BooleanMaskUnevaluable",
+                            "an operand of this Intersect Boolean could not be evaluated; using its stored outline if present"
+                                .to_owned(),
+                            &occ.node,
+                        );
+                        return Ok(BooleanMaskOutcome::FallbackStored);
+                    }
                     return Ok(BooleanMaskOutcome::Empty);
                 };
 
-                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands[1..] {
+                for ((child_occ, child_abs, child_wt, child_svg_ts, cw, ch), explicit_empty) in
+                    &operands[1..]
+                {
                     let mut op_inner = BudgetedStringBuf::new(self.budget)?;
                     if !self.emit_boolean_operand_in_color(
                         child_occ,
@@ -694,6 +766,15 @@ impl<'a> SvgExportContext<'a> {
                         4,
                         bool_depth,
                     )? {
+                        if !explicit_empty {
+                            self.report(
+                                "BooleanMaskUnevaluable",
+                                "an operand of this Intersect Boolean could not be evaluated; using its stored outline if present"
+                                    .to_owned(),
+                                &occ.node,
+                            );
+                            return Ok(BooleanMaskOutcome::FallbackStored);
+                        }
                         return Ok(BooleanMaskOutcome::Empty);
                     }
                     let mut inner = BudgetedStringBuf::new(self.budget)?;
@@ -711,7 +792,10 @@ impl<'a> SvgExportContext<'a> {
             }
             BooleanOp::Exclude => {
                 let mut acc_mask: Option<String> = None;
-                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands {
+                let mut skipped_any = false;
+                for ((child_occ, child_abs, child_wt, child_svg_ts, cw, ch), explicit_empty) in
+                    &operands
+                {
                     let Some(rhs_mask_id) = self.register_operand_mask(
                         child_occ,
                         *child_abs,
@@ -727,6 +811,9 @@ impl<'a> SvgExportContext<'a> {
                         bool_depth,
                     )?
                     else {
+                        if !explicit_empty {
+                            skipped_any = true;
+                        }
                         continue;
                     };
                     let Some(lhs_mask) = acc_mask else {
@@ -787,6 +874,15 @@ impl<'a> SvgExportContext<'a> {
                 }
                 Ok(match acc_mask {
                     Some(mask) => BooleanMaskOutcome::Mask((mask, bounds)),
+                    None if skipped_any => {
+                        self.report(
+                            "BooleanMaskUnevaluable",
+                            "none of the operands of this Boolean could be evaluated; using its stored outline if present"
+                                .to_owned(),
+                            &occ.node,
+                        );
+                        BooleanMaskOutcome::FallbackStored
+                    }
                     None => BooleanMaskOutcome::Empty,
                 })
             }

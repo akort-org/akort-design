@@ -39,7 +39,7 @@ pub(crate) use geometry::{
     build_node_path, build_rounded_rect_path, build_vector_path, build_vector_path_checked,
     line_stroke_ends, path_to_svg_d, size_is_resized,
 };
-pub(crate) use masks::{is_active_sibling_mask, rasterize_boolean_mask_coverage};
+pub(crate) use masks::{BooleanMaskEval, is_active_sibling_mask, rasterize_boolean_mask_coverage};
 pub use pixel_diff::{
     DefaultPixelComparator, DiffBounds, diff_rgba_with_bounds, diff_rgba_with_bounds_precharged,
     diff_rgba_with_budget,

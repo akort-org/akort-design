@@ -127,13 +127,13 @@ fn a_glass_in_nested_sections_sees_the_page_and_both_sections() {
 }
 
 #[test]
-fn a_page_shows_its_colour_only_when_it_has_one() {
+fn a_page_keeps_its_colour_even_if_that_is_clear() {
     let clear = ColorRgba { a: 0.0, ..GREY };
     let veil = ColorRgba { a: 0.5, ..GREY };
-    for (color, shown) in [(None, None), (Some(clear), None), (Some(veil), Some(veil))] {
+    for color in [None, Some(clear), Some(veil)] {
         let list = export(nested(), &["outer"], color);
         let below = list.underlay.as_deref().unwrap();
-        assert_eq!(below.background, shown);
+        assert_eq!(below.background, color);
         assert_eq!(below.commands.len(), 2);
     }
 }

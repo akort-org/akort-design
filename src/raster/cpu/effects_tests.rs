@@ -228,7 +228,7 @@ fn page(color: Option<ColorRgba>) -> DisplayList {
 }
 
 #[test]
-fn a_background_blur_sees_the_page_and_every_open_surface() {
+fn a_background_blur_sees_every_open_surface_but_no_page() {
     let white = ColorRgba::new(1.0, 1.0, 1.0, 1.0);
     let tint = ColorRgba::new(0.0, 0.0, 0.0, 0.8);
     let pane = [10.0, 5.0, 40.0, 30.0];
@@ -257,7 +257,7 @@ fn a_background_blur_sees_the_page_and_every_open_surface() {
             }
         }));
         assert_near(rgba(&image, 11, 20), [6, 6, 6, 255]);
-        assert_near(rgba(&image, 48, 20), [51, 51, 51, 255]);
+        assert_near(rgba(&image, 48, 20), [0, 0, 0, 204]);
         assert_eq!(rgba(&image, 5, 20), [0; 4]);
         assert_eq!(rgba(&image, 55, 20), [0; 4]);
     }
@@ -283,7 +283,8 @@ fn a_background_blur_sees_the_page_and_every_open_surface() {
         b.set_underlay(page(Some(veil)));
         glass(b, pane);
     }));
-    assert_near(rgba(&thin, 48, 20), [102; 4]);
+    assert_near(rgba(&thin, 11, 20), [30, 30, 30, 255]);
+    assert_eq!(rgba(&thin, 48, 20), [0; 4]);
 }
 
 #[test]

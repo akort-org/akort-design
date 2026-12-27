@@ -116,7 +116,7 @@ impl CpuTinySkiaBackend<'_> {
         Ok(Some((region, pixels, res)))
     }
 
-    /// What Figma draws again; `None` over a page that is not known to be opaque, where the canvas is all there is.
+    /// What Figma draws again; `None` over a page that is not known, and for a turned glass over one that is not opaque, where the canvas is all there is.
     ///
     /// `glass` is the box of what is seen on the canvas. The lattices are for all but the content of a round clip and for that, which is wanted apart if they differ.
     fn redrawn(
@@ -131,9 +131,7 @@ impl CpuTinySkiaBackend<'_> {
         let Some(underlay) = dl.underlay.as_deref() else {
             return Ok(None);
         };
-        let (Some(page), CanvasPage::Opaque) =
-            (underlay.background, CanvasPage::of(Some(underlay)))
-        else {
+        let Some(behind) = CanvasPage::behind_glass(underlay, blur.is_upright) else {
             return Ok(None);
         };
         let ts = view.canvas_viewport();
@@ -181,7 +179,7 @@ impl CpuTinySkiaBackend<'_> {
         let backdrop = dl.backdrop(
             below,
             around.map(|v| v as f32),
-            page,
+            behind,
             (ground != inside, cut),
             &self.budget,
             |list, cmd, reach| {

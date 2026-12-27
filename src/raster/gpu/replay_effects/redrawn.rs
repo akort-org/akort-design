@@ -36,7 +36,7 @@ pub(super) struct Redrawn {
 }
 
 impl Redrawn {
-    /// `None` where reading the finished canvas is as good or all there is: over one flat colour, and over a page that is not known to be opaque.
+    /// `None` where reading the finished canvas is as good or all there is: over one flat opaque colour, over a page that is not known, and for a turned glass over one that is not opaque.
     ///
     /// The lattices are for the content of a round clip, which is wanted apart if its own is another one, and for all else; `below` is the command that starts the node of the glass, `glass` its box in pixels of the current frame and `whole` all that its blur reads there.
     pub(super) fn new(
@@ -48,12 +48,14 @@ impl Redrawn {
         below: usize,
         (glass, whole): ([f64; 4], Region),
     ) -> DesignResult<Option<Self>> {
-        let (Some(underlay), CanvasPage::Opaque) = layers.page(dl) else {
+        let (Some(underlay), _) = layers.page(dl) else {
             return Ok(None);
         };
-        let (Some(page), ts) = (underlay.background, session.viewport_ts) else {
+        let is_upright = is_upright_glass(spec.transform);
+        let Some(behind) = CanvasPage::behind_glass(underlay, is_upright) else {
             return Ok(None);
         };
+        let ts = session.viewport_ts;
         if ts.m01 != 0.0 || ts.m10 != 0.0 || ts.m00 <= 0.0 || ts.m11 <= 0.0 {
             return Ok(None);
         }
@@ -109,7 +111,7 @@ impl Redrawn {
         let backdrop = dl.backdrop(
             below,
             around.map(|v| v as f32),
-            page,
+            behind,
             (ground != inside, cut),
             session.budget,
             |list, cmd, reach| {
@@ -118,7 +120,6 @@ impl Redrawn {
                     && (reach == Reach::Box || beside.iter_mut().any(|side| side.touches(cmd)))
             },
         )?;
-        let is_upright = is_upright_glass(spec.transform);
         let shows_beyond = is_upright;
         let of_below = match backdrop.inside {
             None => flat_bytes(session, &backdrop.below, whole)?,
@@ -136,8 +137,8 @@ impl Redrawn {
         } else {
             None
         };
-        // Else the outermost px show what lies beyond.
-        if of_below.is_some() && of_below == of_beyond {
+        // Else the outermost px show what lies beyond, or the page shines through the canvas and not here.
+        if of_below == of_beyond && of_below.is_some_and(|color| color[3] == 255) {
             return Ok(None);
         }
         let turned = if is_upright {

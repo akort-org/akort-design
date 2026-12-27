@@ -1,4 +1,4 @@
-//! A background blur sees the page behind the export, then every open frame from the root inwards.
+//! A background blur sees the layers behind the export but not the page, then every open frame from the root inwards.
 
 use akort_design::ir::{BlendMode, ColorRgba, FigmaRounding, Transform2D};
 use akort_design::raster::RequestMemoryBudget;
@@ -183,11 +183,11 @@ fn a_glass_sees_each_layer_of_the_canvas_where_it_lies() {
         return;
     };
     let view = view(Canvas::Double, FigmaRounding::Export);
-    // The section ends in the middle of the glass, so the page shows beside it.
+    // The section ends in the middle of the glass, and the page beside it does not show.
     let split = page(Some(PAGE), &[([-20.0, -20.0, 32.0, 90.0], SECTION)]);
     let pixels = gpu.premultiplied(&export(split, |_| Vec::new()), view);
     assert_eq!(at(&pixels, [14, 24]), over(TINT, SECTION));
-    assert_eq!(at(&pixels, [50, 24]), over(TINT, PAGE));
+    assert_eq!(at(&pixels, [50, 24]), TINT);
     assert_eq!(at(&pixels, [5, 24]), [0; 4]);
 
     // What the root has drawn covers the section, also below isolated groups.
@@ -202,12 +202,12 @@ fn a_glass_sees_each_layer_of_the_canvas_where_it_lies() {
     assert_eq!(at(&pixels, [50, 24]), over(TINT, card));
     assert_eq!(at(&pixels, [58, 24]), card);
 
-    // A translucent page stays translucent, and only without one the holes are closed.
+    // A translucent page does not show either.
     let veil = ColorRgba::new(1.0, 1.0, 1.0, 0.4);
     let mut below = page(None, &[]);
     below.background = Some(veil);
     let pixels = gpu.premultiplied(&export(below, |_| Vec::new()), view);
-    assert_eq!(at(&pixels, [32, 24]), over(TINT, [102; 4]));
+    assert_eq!(at(&pixels, [32, 24]), TINT);
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn a_clipping_ancestor_cuts_the_canvas_but_not_what_the_glass_reads() {
     }
     let pixels = gpu.premultiplied(&export(below.finish(), |_| Vec::new()), view);
     assert_eq!(at(&pixels, [14, 24]), over(TINT, SECTION));
-    assert_eq!(at(&pixels, [50, 24]), over(TINT, PAGE));
+    assert_eq!(at(&pixels, [50, 24]), TINT);
 }
 
 /// A wide glass over all of `below`, cut along the diagonal of the frame.
@@ -296,17 +296,16 @@ fn on_the_glass(pixels: Vec<[u8; 4]>) -> impl Iterator<Item = [u8; 4]> {
 }
 
 #[test]
-fn a_clip_leaves_no_transparency_in_a_glass_over_an_opaque_page() {
+fn a_clip_leaves_no_transparency_in_a_glass_over_an_opaque_section() {
     let Some(mut gpu) = Gpu::open("a_clip_leaves_no_transparency_in_a_glass") else {
         return;
     };
     // The hole beside the diagonal is too deep for the fill, and the blur reads far into it.
-    let dl = half_glass(page(Some(PAGE), &[]));
+    let dl = half_glass(page(Some(PAGE), &[(EVERYWHERE, SECTION)]));
     let actual = gpu.premultiplied(&dl, view(Canvas::Double, MODES[0]));
-    let expected = over([0, 0, 0, TINT[3]], PAGE);
+    let expected = over([0, 0, 0, TINT[3]], SECTION);
     for pixel in on_the_glass(actual) {
         let is_close = pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
-        // Beside its box a glass reads what is drawn there, and the page is not.
         assert!(pixel[3] >= 253 && is_close, "{pixel:?}");
     }
 }
@@ -318,9 +317,9 @@ fn a_glass_over_a_translucent_backdrop_stays_translucent() {
     };
     let view = view(Canvas::Double, MODES[0]);
     let highest = over([0, 0, 0, TINT[3]], [123, 123, 123, 128])[3];
-    let thin = half_glass(page(Some([245, 245, 245, 128]), &[]));
+    let thin = half_glass(page(Some(PAGE), &[(EVERYWHERE, [245, 245, 245, 128])]));
     let (thin, _) = gpu.premultiplied_with_diagnostics(&thin, view);
-    assert!(on_the_glass(thin).all(|pixel| pixel[3] <= highest));
+    assert!(on_the_glass(thin).all(|pixel| (TINT[3] + 1..=highest).contains(&pixel[3])));
     // Without a page only what the fill makes of a far section gives the glass a backdrop.
     let none = half_glass(page(None, &[([-400.0, -400.0, -380.0, -380.0], SECTION)]));
     let none = gpu.premultiplied(&none, view);

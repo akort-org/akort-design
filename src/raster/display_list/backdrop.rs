@@ -16,11 +16,11 @@ const FILL_INSET: f32 = 0.51;
 
 /// What Figma draws behind a glass.
 pub(in crate::raster) struct Backdrop {
-    /// The page and all that is drawn straight over it.
+    /// All that is drawn straight on the canvas.
     pub(in crate::raster) below: DisplayList,
     /// The content of the outermost frame around the glass that clips to round corners, a layer over the rest; its fill belongs to that.
     pub(in crate::raster) inside: Option<DisplayList>,
-    /// The same without the page and in one list, as the cells beside the box of the glass show it: only what lies in the box in part, but not cut by it. In a round clip a wider box cuts it.
+    /// The same without a ground and in one list, as the cells beside the box of the glass show it: only what lies in the box in part, but not cut by it. In a round clip a wider box cuts it.
     pub(in crate::raster) beyond: DisplayList,
 }
 
@@ -43,21 +43,25 @@ pub(in crate::raster) enum Reach {
 }
 
 impl DisplayList {
-    /// The canvas below the command `end` in `area` of the scene over `page`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart. `cut` is for what lies beyond.
+    /// The canvas below the command `end` in `area` of the scene over the colour `ground`; `touches` says whether a command of a list may draw in the box of the glass or across its edge, and `splits` whether the content of a round clip is wanted apart. `cut` is for what lies beyond.
+    ///
+    /// The page of an export is no ground for an upright glass: read from the cells `ga-clip-same`, `ga-shorter4` and `ce2-child-same`, where Figma keeps the alpha of the glass beside its content.
     ///
     /// Of the layers that are still open only the opacity counts, and their clips are left to the caller: Figma does not cut what it blurs to round corners, so the fill of such a frame has square ones here. Background blurs are left out, because Figma sees the fill of a lower glass but not its blur.
     pub(in crate::raster) fn backdrop(
         &self,
         end: usize,
         area: [f32; 4],
-        page: ColorRgba,
+        ground: Option<ColorRgba>,
         (splits, cut): (bool, Option<Cut>),
         budget: &RequestMemoryBudget,
         mut touches: impl FnMut(&Self, &PaintCmd, Reach) -> bool,
     ) -> DesignResult<Backdrop> {
         let builder = || DisplayListBuilder::new(self.crop_bounds, None, budget.clone());
         let mut below = builder()?;
-        push_ground(&mut below, area, ColorRgba { a: 1.0, ..page })?;
+        if let Some(ground) = ground {
+            push_ground(&mut below, area, ground)?;
+        }
         if let Some(underlay) = self.underlay.as_deref() {
             let all = underlay.commands.len();
             Copier::new(underlay, &mut below)

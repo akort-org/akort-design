@@ -123,6 +123,21 @@ impl CanvasPage {
         }
     }
 
+    /// What fills the backdrop of a glass over the page of `underlay`; `None` if that is not drawn again.
+    ///
+    /// An upright glass does not see the page: read from Figma's cells `ga-clip-same`, `ga-shorter4` and `ce2-child-same`. No cell shows a turned one, whose weights need an opaque ground.
+    pub(super) fn behind_glass(
+        underlay: &DisplayList,
+        is_upright: bool,
+    ) -> Option<Option<ColorRgba>> {
+        let page = underlay.background?;
+        match Self::of(Some(underlay)) {
+            _ if is_upright => Some(None),
+            Self::Opaque => Some(Some(ColorRgba { a: 1.0, ..page })),
+            Self::Translucent | Self::Unknown => None,
+        }
+    }
+
     /// Whether the alpha of the canvas says what its colours weigh, and the blur is opaque where anything does.
     pub(super) fn is_weighed_by_alpha(self) -> bool {
         self != Self::Translucent

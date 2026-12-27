@@ -67,7 +67,7 @@ pub(in crate::raster::display_list) fn record_underlay(
     let color = page.and_then(|page| page.background);
 
     let crop_bounds = ctx.builder.crop_bounds;
-    let mut below = RecordContext::new(ctx.inputs(), crop_bounds, color.filter(|c| c.a > 0.0))?;
+    let mut below = RecordContext::new(ctx.inputs(), crop_bounds, color)?;
     below.set_scene_origin(origin);
     let layers = layers_below(ctx, target, page, blurs)?;
     let to_scene = Transform2D {

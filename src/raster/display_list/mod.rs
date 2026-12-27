@@ -371,7 +371,7 @@ pub struct DisplayList {
     pub background: Option<ColorRgba>,
     /// The page behind an exported node with a background blur, which only such blurs see.
     ///
-    /// Its `background` is the colour of the page, `None` where the page shows none.
+    /// Its `background` is the colour of the page, also a clear one; `None` where the document states none.
     pub underlay: Option<Box<DisplayList>>,
     /// Whether the export presets of the root ask for `useBicubicSampler`, which only Figma's Export button follows.
     pub is_bicubic: bool,

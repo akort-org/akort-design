@@ -117,7 +117,7 @@ pub(super) fn try_record_pattern_fill(
         ctx.emit_diag("PatternSourceInstanceNotExpanded", node_id, message)?;
     }
 
-    if let Some(message) = grid.unmeasured(&pattern) {
+    if let Some(message) = grid.difference(&pattern) {
         ctx.emit_diag("PaintApproximated", node_id, message.to_owned())?;
     }
 
@@ -274,14 +274,17 @@ impl TileGrid {
         ]
     }
 
-    /// What no export of Figma has shown yet.
-    fn unmeasured(self, pattern: &PatternPaint) -> Option<&'static str> {
-        let is_measured = self.tile_type == PatternTileType::Rectangular
-            && self.start() == [0.0; 2]
-            && self.scale == 1.0
+    /// What an export of Figma draws otherwise, or has not shown yet: a gap below nothing.
+    fn difference(self, pattern: &PatternPaint) -> Option<&'static str> {
+        /// Of a size that was scaled in f32.
+        const SLACK: f64 = 1e-4;
+        let is_whole = |side: f64| (side - side.round()).abs() < SLACK;
+        let has_whole_tiles = self.scale == 1.0 || is_whole(self.x.size) && is_whole(self.y.size);
+        let is_right = self.tile_type == PatternTileType::Rectangular
+            && has_whole_tiles
             && pattern.spacing.iter().all(|&gap| gap >= 0.0);
-        (!is_measured).then_some(
-            "a pattern that is scaled, shifted line by line, overlapping or not aligned to the start may lie elsewhere in Figma",
+        (!is_right).then_some(
+            "a pattern that is shifted line by line, overlaps or has tiles of broken size differs from Figma at its edges",
         )
     }
 
@@ -647,8 +650,7 @@ mod tests {
         let list = record(filled(pattern(2, [scale])), &resolved);
         assert_eq!(dots(&list), [(2.0, 2.0, 4.0)]);
         assert_eq!(cell(&list).0.size, [40.0, 20.0]);
-        // No export of Figma shows a scaled pattern.
-        assert_eq!(codes(&list), ["PaintApproximated"]);
+        assert_eq!(codes(&list), [""; 0]);
     }
 
     /// The replays then look for the bounds themselves.
@@ -917,6 +919,42 @@ mod tests {
         assert_eq!(by_column, ([40.0, 20.0], vec![[0.0, 0.0], [20.0, 10.0]]));
     }
 
+    /// Cells `pt-*` and `pv-*` of Figma's third export.
+    #[test]
+    fn only_patterns_that_differ_from_figma_are_reported() {
+        let start = typed(PatternTileType::Rectangular, PatternAlignment::Start);
+        let scaled = |scaling_factor| PatternPaint {
+            scaling_factor,
+            ..start
+        };
+        let is_reported = |pattern: PatternPaint| {
+            let grid = TileGrid::new(&pattern, [96.0; 2], [12.0, 14.0]).unwrap();
+            grid.difference(&pattern).is_some()
+        };
+        for right in [
+            scaled(1.0),
+            scaled(1.5),
+            typed(PatternTileType::Rectangular, PatternAlignment::Center),
+            typed(PatternTileType::Rectangular, PatternAlignment::End),
+        ] {
+            assert!(!is_reported(right), "{right:?}");
+        }
+        for wrong in [
+            scaled(1.7),
+            typed(
+                PatternTileType::HorizontalHexagonal,
+                PatternAlignment::Start,
+            ),
+            typed(PatternTileType::VerticalHexagonal, PatternAlignment::Start),
+            PatternPaint {
+                spacing: [-0.5, 0.0],
+                ..start
+            },
+        ] {
+            assert!(is_reported(wrong), "{wrong:?}");
+        }
+    }
+
     #[test]
     fn the_umcode_dots_have_a_pitch_of_22_pixels() {
         let pattern = PatternPaint {
@@ -925,6 +963,6 @@ mod tests {
         };
         let grid = TileGrid::new(&pattern, [390.0, 844.0], [3.0, 3.0]).unwrap();
         assert!(grid.cell().iter().all(|side| (side - 22.0).abs() < 1e-5));
-        assert_eq!(grid.unmeasured(&pattern), None);
+        assert_eq!(grid.difference(&pattern), None);
     }
 }

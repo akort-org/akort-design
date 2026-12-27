@@ -3,6 +3,7 @@
 use crate::error::DesignResult;
 use crate::ir::{EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D};
 use crate::raster::effects::is_upright_glass;
+use crate::raster::raster_shadow::is_exact_radius;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
@@ -72,8 +73,10 @@ pub(super) fn collect_background_blurs(
         return Ok(Vec::new());
     };
     let is_in_round_clip = ctx.builder.has_open_round_clip();
-    for (effect, _) in visible_background_blurs(node) {
-        report_gaussian(ctx, node, effect)?;
+    for (effect, radius) in visible_background_blurs(node) {
+        if !is_exact_radius(radius) {
+            report_gaussian(ctx, node, effect)?;
+        }
     }
     Ok(visible_background_blurs(node)
         .map(|(_, radius)| BgBlurSpec {

@@ -672,7 +672,7 @@ fn every_gaussian_is_reported_once_per_effect() {
         drop_shadow(SMALL_BLUR, 0.0),
         drop_shadow(SMALL_BLUR, 0.0),
         drop_shadow(0.0, 0.0),
-        effect(EffectKind::BackgroundBlur { radius: 5.0 }),
+        effect(EffectKind::BackgroundBlur { radius: SMALL_BLUR }),
         effect(EffectKind::BackgroundBlur { radius: 0.0 }),
         effect(EffectKind::LayerBlur { radius: 5.0 }),
     ];
@@ -688,7 +688,7 @@ fn every_gaussian_is_reported_once_per_effect() {
     glass.effects.push(background);
     let list = record(vec![glass]);
     assert!(forms(&list).iter().all(Option::is_some));
-    assert_eq!(gaussians(&list), 1);
+    assert_eq!(gaussians(&list), 0, "right in Figma's exports");
 }
 
 const SHARP_NOTE: &str = "a blurred layer counts as a sharp one";

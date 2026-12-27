@@ -1,9 +1,6 @@
 //! Parts of paints that no renderer draws yet, or not as Figma does.
 
-use crate::ir::{
-    CapabilityDiagnostic, INTERPOLATION_SPACES, ImageFilters, ImageScaleMode, Paint, PaintKind,
-    names_of,
-};
+use crate::ir::{CapabilityDiagnostic, ImageFilters, ImageScaleMode, Paint, PaintKind};
 use crate::raster::exact::image_levels::QuarterTurns;
 
 /// What draws the paint. An SVG draws images upright and adjusts them with the filters of its viewer.
@@ -34,15 +31,7 @@ pub(crate) fn paint_approximations(
             )),
             (Some(_), Output::Pixels) => None,
         },
-        kind => kind
-            .interpolation()
-            .filter(|own| !own.is_default())
-            .map(|own| {
-                let (_, space) = names_of(own.space, &INTERPOLATION_SPACES);
-                format!(
-                    "a gradient that mixes its colors in {space} is drawn in the space of the document"
-                )
-            }),
+        _ => None,
     };
     let adjusted = match &paint.kind {
         PaintKind::Image {

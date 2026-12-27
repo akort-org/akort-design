@@ -171,9 +171,8 @@ fn a_gradient_mixes_in_a_space_of_its_own() {
     let word = |field: &str| only_paint(&wire).field(field).and_then(KiwiValue::as_str);
     assert_eq!(word("interpolationColorSpace"), Some("OKLAB"));
     assert_eq!(word("interpolationHueMethod"), Some("SHORTER"));
-    let message = "a gradient that mixes its colors in oklab is drawn in the space of the document";
-    let expected = ("PaintApproximated".to_owned(), message.to_owned());
-    assert_eq!(reported(row, &[]), [expected]);
+    // Figma's exports mix in the space of the document, whatever the paint says.
+    assert_eq!(reported(row, &[]), []);
 
     for (space, hue) in [
         ("oklch", "longer"),
@@ -216,7 +215,7 @@ fn a_pattern_names_the_node_that_is_its_tile() {
 
     let row = r#"fill pattern "tile" tile=horizontal-hexagonal scale=0.5 spacing=[0.25, 0] align-x=center align-y=end opacity=0.5"#;
     round_trip(row, &none);
-    let message = "a pattern that is scaled, shifted line by line, overlapping or not aligned to the start may lie elsewhere in Figma";
+    let message = "a pattern that is shifted line by line, overlaps or has tiles of broken size differs from Figma at its edges";
     let expected = ("PaintApproximated".to_owned(), message.to_owned());
     assert_eq!(reported(row, &[]), [expected]);
     assert_eq!(reported(r#"fill pattern "tile" spacing=[4, 4]"#, &[]), []);

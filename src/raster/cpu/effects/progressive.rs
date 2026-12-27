@@ -15,6 +15,7 @@ use crate::raster::cpu::compositing::SurfaceStack;
 use crate::raster::display_list::{DisplayList, ProgressiveBlurSpec};
 use crate::raster::effects::{
     CanvasPage, progressive_axis_from_spec, progressive_radius_cap_diagnostic,
+    sharp_children_read_pad_px,
 };
 use crate::raster::exact::lattice::{PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::progressive_blur::{
@@ -160,7 +161,14 @@ impl CpuTinySkiaBackend<'_> {
         ]))?;
         let table = ProgressiveTable::new(&axis, &axes);
         let sharp_grid = ProgressiveSharpGrid::new(&axis, &axes, &seen);
-        let extent = if dl.commands[range.clone()].iter().any(reads_around) {
+        let sharp_pad = sharp_children_read_pad_px(
+            dl,
+            range.clone(),
+            view.canvas_viewport(),
+            self.eff_scale,
+            self.look.kernel,
+        );
+        let extent = if sharp_pad != [0, 0] || dl.commands[range.clone()].iter().any(reads_around) {
             Extent::Whole
         } else {
             Extent::Read
@@ -183,8 +191,19 @@ impl CpuTinySkiaBackend<'_> {
         let nz_len = prefix_sum_bytes(table.size)
             .map(|b| b / size_of::<u32>())
             .ok_or_else(|| self.budget_overflow_err())?;
-        let sharp_w = width + 2;
-        let sharp_h = (bottom - top) + 2;
+        let extra = [
+            1_u32.saturating_add(sharp_pad[0]),
+            1_u32.saturating_add(sharp_pad[1]),
+        ];
+        let sharp_w = width.saturating_add(extra[0].saturating_mul(2));
+        let sharp_h = (bottom - top).saturating_add(extra[1].saturating_mul(2));
+        if sharp_grid.any_sharp && sharp_w.max(sharp_h) > MAX_RENDER_EDGE {
+            return Err(DesignError::LimitExceeded {
+                limit: "progressive_sharp_edge",
+                actual: u64::from(sharp_w.max(sharp_h)),
+                max: u64::from(MAX_RENDER_EDGE),
+            });
+        }
         let stride = table.size[0];
         let rounding = self.rounding;
 
@@ -211,7 +230,10 @@ impl CpuTinySkiaBackend<'_> {
 
             let sharp_pass = if sharp_grid.any_sharp {
                 let saved = (self.passes, self.visible_rows.take());
-                let sharp_view = view.shifted(-1, top as i32 - 1);
+                let sharp_view = view.shifted(
+                    -(extra[0] as i32),
+                    (top as i32).saturating_sub_unsigned(extra[1]),
+                );
                 let res = (|| -> DesignResult<(Pixmap, MemoryReservation)> {
                     let (mut pix, guard) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
                     self.passes = Passes::One(pass);
@@ -240,8 +262,8 @@ impl CpuTinySkiaBackend<'_> {
                         let Some(sharp_slice) = sharp_slice else {
                             return [0; 4];
                         };
-                        let sx = (col as i32 + 1 + dx) as usize;
-                        let sy = (local_row as i32 + 1 + dy) as usize;
+                        let sx = (col as i32 + extra[0] as i32 + dx) as usize;
+                        let sy = (local_row as i32 + extra[1] as i32 + dy) as usize;
                         sharp_slice[sy * sharp_w as usize + sx]
                     };
                     let color = evaluate_texel(

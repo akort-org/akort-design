@@ -458,6 +458,7 @@ pub fn draw_progressive_blurred_layer<'a>(
     session: &mut GpuReplaySession<'a>,
     spec: ProgressiveBlurSpec,
     is_whole: bool,
+    sharp_pad: [u32; 2],
     mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
 ) -> DesignResult<()> {
     let frame = session.current_frame()?;
@@ -502,12 +503,27 @@ pub fn draw_progressive_blurred_layer<'a>(
     )?;
     let cells = blur_progressive_cells(session, &axis, &axes, &table, None, cells)?;
 
-    let sharp_origin = [root_seen[0].start - 1, root_seen[1].start - 1];
+    let extra = [
+        1_u32.saturating_add(sharp_pad[0]),
+        1_u32.saturating_add(sharp_pad[1]),
+    ];
+    let sharp_origin = [
+        root_seen[0].start.saturating_sub_unsigned(extra[0]),
+        root_seen[1].start.saturating_sub_unsigned(extra[1]),
+    ];
     let sharp_tex = if sharp_grid.any_sharp {
-        let size = [seen.size()[0] + 2, seen.size()[1] + 2];
+        let size = [
+            seen.size()[0].saturating_add(extra[0].saturating_mul(2)),
+            seen.size()[1].saturating_add(extra[1].saturating_mul(2)),
+        ];
+        if size[0].max(size[1]) > MAX_RENDER_EDGE {
+            return Err(DesignError::LimitExceeded {
+                limit: "progressive_sharp_edge",
+                actual: u64::from(size[0].max(size[1])),
+                max: u64::from(MAX_RENDER_EDGE),
+            });
+        }
         session.push_target_frame(size, sharp_origin, wgpu::Color::TRANSPARENT)?;
-        let whole = Region::full(session.target_size).seen_from(sharp_origin.map(i64::from));
-        session.current_frame_mut()?.whole = whole;
         draw(session)?;
         let frame = session.pop_target_frame()?;
         Some(frame.into_color().0)

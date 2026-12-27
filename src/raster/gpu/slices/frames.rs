@@ -17,7 +17,9 @@ use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd, ProgressiveBlurSpec};
-use crate::raster::effects::{FADED_LAYER_PAD, isolated_layer_blur_px, progressive_blur_px};
+use crate::raster::effects::{
+    FADED_LAYER_PAD, isolated_layer_blur_px, progressive_blur_px, sharp_command_read_pad_px,
+};
 use crate::raster::layer_bounds::LayerBounds;
 
 /// Bytes per texel of the samples of a frame and of its depth-stencil.
@@ -155,7 +157,8 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
                 bg_blurs,
                 ..
             } => {
-                let is_blurred = layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0);
+                let is_blurred = layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0)
+                    || dl.progressive_layer_blur(at).is_some();
                 isolated_blurred.push(is_blurred);
                 blurred_depth += usize::from(is_blurred);
                 if !bg_blurs.is_empty() {
@@ -258,6 +261,8 @@ pub(super) struct Layer {
     pub(super) below: Below,
     /// True when the layer uses a progressive 1024-cell-per-tile blur (2x per side, 4x cell count).
     pub(super) is_progressive: bool,
+    /// Extra canvas-texel border needed by children of a sharp progressive surface.
+    pub(super) sharp_read_pad: u32,
     /// Canvas-texel read reach for a `TEXTURE` (`GRAIN`) layer (`0` for non-texture layers).
     pub(super) texture_read_reach: u32,
 }
@@ -310,6 +315,8 @@ struct OpenFrame {
     is_blurred: bool,
     /// Drawn into the frame below when it closes.
     background_blurs: Vec<Spill>,
+    /// Accumulated child read padding for a sharp progressive surface.
+    sharp_read_pad: [u32; 2],
 }
 
 impl OpenFrame {
@@ -321,6 +328,7 @@ impl OpenFrame {
             masked_by_clip: false,
             is_blurred: false,
             background_blurs: Vec::new(),
+            sharp_read_pad: [0, 0],
         }
     }
 
@@ -361,6 +369,32 @@ impl Frames {
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
         Self::derive_for(dl, 0..dl.commands.len(), canvas, budget)
+    }
+
+    /// Bounds-only view with empty steps/boxes for frames extending outside `[0..canvas.size]`.
+    pub(in crate::raster::gpu) fn derive_bounds_only(
+        dl: &DisplayList,
+        commands: Range<usize>,
+        canvas: &Canvas,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        let bounds = LayerBounds::derive(
+            dl,
+            commands.clone(),
+            canvas.viewport_ts,
+            (canvas.eff_scale, canvas.kernel),
+            canvas.size,
+            budget,
+        )?;
+        Ok(Self {
+            bounds,
+            boxes: CommandBoxes::empty(commands.start, budget)?,
+            canvas: FrameArea::full(canvas.size),
+            layers: Vec::new(),
+            steps: Vec::new(),
+            backdrop: 0,
+            _reservation: budget.try_reserve(0)?,
+        })
     }
 
     /// What `commands`, which must be balanced, open on `canvas`.
@@ -420,6 +454,15 @@ impl Frames {
             return self.close(open, command);
         }
         let frame = open.last_mut()?;
+        let [pad_x, pad_y] = sharp_command_read_pad_px(
+            dl,
+            command,
+            canvas.viewport_ts,
+            canvas.eff_scale,
+            canvas.kernel,
+        );
+        frame.sharp_read_pad[0] = frame.sharp_read_pad[0].saturating_add(pad_x);
+        frame.sharp_read_pad[1] = frame.sharp_read_pad[1].saturating_add(pad_y);
         let identity = Transform2D::identity();
         let whole = self.canvas;
         let glass = |frame: &OpenFrame, spec: &BgBlurSpec, prog: Option<ProgressiveBlurSpec>| {
@@ -593,6 +636,7 @@ impl Frames {
             visible,
             below,
             is_progressive: is_progressive_layer,
+            sharp_read_pad: 0,
             texture_read_reach,
         });
         open.push(opened);
@@ -602,7 +646,12 @@ impl Frames {
     fn close(&mut self, open: &mut Vec<OpenFrame>, command: usize) -> Option<()> {
         let closed = open.pop()?;
         let below = open.last_mut()?;
-        self.steps.push((command, Step::Close(closed.layer?)));
+        let layer_idx = closed.layer?;
+        self.layers[layer_idx].sharp_read_pad =
+            closed.sharp_read_pad[0].max(closed.sharp_read_pad[1]);
+        below.sharp_read_pad[0] = below.sharp_read_pad[0].saturating_add(closed.sharp_read_pad[0]);
+        below.sharp_read_pad[1] = below.sharp_read_pad[1].saturating_add(closed.sharp_read_pad[1]);
+        self.steps.push((command, Step::Close(layer_idx)));
         let blurs = closed.background_blurs.into_iter();
         self.steps
             .extend(blurs.map(|spill| (command, Step::BackgroundBlur(spill))));

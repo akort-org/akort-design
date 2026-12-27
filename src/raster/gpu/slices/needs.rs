@@ -185,7 +185,11 @@ impl Needs {
                 below.need = joined(below.need, area);
             }
             let side = if layer.is_progressive && !area.is_empty() {
-                longest_side(area).saturating_mul(2).saturating_add(128)
+                let cells_side = longest_side(area).saturating_mul(2).saturating_add(128);
+                let sharp_side = longest_side(area)
+                    .saturating_add(layer.sharp_read_pad.saturating_mul(2))
+                    .saturating_add(2);
+                cells_side.max(sharp_side)
             } else if layer.texture_read_reach > 0 && !area.is_empty() {
                 longest_side(area)
                     .saturating_add(layer.texture_read_reach.saturating_mul(2))
@@ -195,6 +199,11 @@ impl Needs {
             };
             self.longest = self.longest.max(side);
             let mut held_bytes = closed.held.with(texels(area), per_texel);
+            if layer.is_progressive && layer.sharp_read_pad > 0 && !area.is_empty() {
+                let sharp_area = grown(area, layer.sharp_read_pad.saturating_add(1));
+                let sharp_bytes = texels(sharp_area).saturating_mul(frame_bytes());
+                held_bytes = held_bytes.saturating_add(sharp_bytes);
+            }
             if layer.texture_read_reach > 0 && !area.is_empty() {
                 let src_area = grown(area, layer.texture_read_reach + 2);
                 let src_bytes = texels(src_area).saturating_mul(frame_bytes() + pixel_bytes());

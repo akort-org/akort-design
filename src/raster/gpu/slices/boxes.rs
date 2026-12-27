@@ -50,6 +50,14 @@ impl CommandBoxes {
         self.boxes.clear();
     }
 
+    pub(super) fn empty(first: usize, budget: &RequestMemoryBudget) -> DesignResult<Self> {
+        Ok(Self {
+            first,
+            boxes: Vec::new(),
+            _reservation: budget.try_reserve(0)?,
+        })
+    }
+
     /// Around all that `commands` may draw or leave visible; `None` when that is not known.
     pub(in crate::raster::gpu) fn around(&self, commands: Range<usize>) -> Option<FrameArea> {
         let first = commands.start.checked_sub(self.first)?;

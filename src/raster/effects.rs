@@ -2,7 +2,7 @@ use tiny_skia::{Mask, Pixmap, Transform};
 
 use crate::ir::{BlurKernel, CapabilityDiagnostic, ColorRgba, Transform2D};
 
-use super::display_list::{DisplayList, ProgressiveBlurSpec};
+use super::display_list::{DisplayList, PaintCmd, ProgressiveBlurSpec};
 use super::exact::progressive_blur::ProgressiveAxis;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::exact::tinted;
@@ -112,6 +112,81 @@ pub(super) fn isolated_layer_blur_px(
     } else {
         even.map_or(0, |r| layer_blur_px(kernel, r, eff_scale))
     }
+}
+
+/// Extra canvas-texel border one child command reads around itself inside a sharp progressive surface.
+pub(super) fn sharp_command_read_pad_px(
+    dl: &DisplayList,
+    idx: usize,
+    viewport_ts: Transform2D,
+    eff_scale: f32,
+    kernel: BlurKernel,
+) -> [u32; 2] {
+    let bg_reach = |slot: usize, radius: f32| -> u32 {
+        if let Some(pspec) = dl.progressive_bg_blur(idx, slot) {
+            progressive_blur_px(kernel, pspec, eff_scale).saturating_add(1)
+        } else if clamp_effect_sigma(radius, eff_scale) > LEAST_SIGMA {
+            (lattice_blur_px(kernel, radius, eff_scale)
+                .ceil()
+                .clamp(0.0, f64::from(1 << 24)) as u32)
+                .saturating_add(1)
+        } else {
+            0
+        }
+    };
+    match &dl.commands[idx] {
+        PaintCmd::Glass { spec, .. } => spec
+            .params
+            .backdrop_reach_canvas_axes(eff_scale, viewport_ts, spec.transform)
+            .map(|r| (r.ceil().clamp(0.0, f64::from(1 << 24)) as u32).saturating_add(1)),
+        PaintCmd::BackgroundBlur { spec, .. } => {
+            let r = bg_reach(0, spec.radius);
+            [r, r]
+        }
+        PaintCmd::PushIsolatedLayer {
+            layer_blur_radius,
+            bg_blurs,
+            ..
+        } => {
+            let bg = bg_blurs
+                .iter()
+                .enumerate()
+                .map(|(slot, spec)| bg_reach(slot, spec.radius))
+                .max()
+                .unwrap_or(0);
+            let tex = dl.texture_layer(idx).map_or([0, 0], |spec| {
+                spec.read_reach_xy_px(viewport_ts)
+                    .map(|r| r.saturating_add(2))
+            });
+            let blur = isolated_layer_blur_px(
+                kernel,
+                *layer_blur_radius,
+                dl.progressive_layer_blur(idx),
+                eff_scale,
+            );
+            let blur = if blur > 0 { blur.saturating_add(1) } else { 0 };
+            let extra = bg.saturating_add(blur);
+            [tex[0].saturating_add(extra), tex[1].saturating_add(extra)]
+        }
+        _ => [0, 0],
+    }
+}
+
+/// Extra canvas-texel border around a sharp progressive surface needed by children in `range`.
+pub(super) fn sharp_children_read_pad_px(
+    dl: &DisplayList,
+    range: std::ops::Range<usize>,
+    viewport_ts: Transform2D,
+    eff_scale: f32,
+    kernel: BlurKernel,
+) -> [u32; 2] {
+    let mut pad = [0_u32; 2];
+    for idx in range {
+        let [rx, ry] = sharp_command_read_pad_px(dl, idx, viewport_ts, eff_scale, kernel);
+        pad[0] = pad[0].saturating_add(rx);
+        pad[1] = pad[1].saturating_add(ry);
+    }
+    pad
 }
 
 /// Maps a scene point to root canvas texel coordinates through `vp`.

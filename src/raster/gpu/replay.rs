@@ -25,7 +25,7 @@ use crate::ir::{
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::effects::{layer_blur_px, progressive_blur_px};
+use crate::raster::effects::{layer_blur_px, progressive_blur_px, sharp_children_read_pad_px};
 use crate::raster::exact::image_levels::ImageSampling;
 use crate::raster::paint::background_bytes;
 use crate::raster::push_diagnostic_dedup_into;
@@ -127,6 +127,16 @@ fn current_core(session: &GpuReplaySession<'_>) -> DesignResult<FrameArea> {
     })
 }
 
+/// Whether the current target frame extends outside `[0..session.target_size]`.
+fn current_frame_outside_canvas(session: &GpuReplaySession<'_>) -> DesignResult<bool> {
+    let frame = session.current_frame()?;
+    Ok((0..2).any(|axis| {
+        let start = i64::from(frame.origin[axis]);
+        let end = start + i64::from(frame.size[axis]);
+        start < 0 || end > i64::from(session.target_size[axis])
+    }))
+}
+
 /// Replays one window of a list into the current frame and marks what of it is `drawn`.
 fn replay_list(
     session: &mut GpuReplaySession<'_>,
@@ -144,7 +154,17 @@ fn replay_list(
     let frames = match frames {
         Some(frames) => frames,
         None => {
-            derived = frames_of(session, dl, commands.clone())?;
+            derived = if current_frame_outside_canvas(session)? {
+                let canvas = Canvas {
+                    viewport_ts: session.viewport_ts,
+                    eff_scale: session.eff_scale,
+                    kernel: session.look.kernel,
+                    size: session.target_size,
+                };
+                Frames::derive_bounds_only(dl, commands.clone(), &canvas, session.budget)?
+            } else {
+                frames_of(session, dl, commands.clone())?
+            };
             &derived
         }
     };
@@ -351,9 +371,17 @@ impl ListReplay<'_, '_, '_> {
                         };
                         replay_list(session, dl, window, drawn)
                     };
-                    let is_whole = dl.commands[idx + 1..pop].iter().any(reads_around);
+                    let sharp_pad = sharp_children_read_pad_px(
+                        dl,
+                        idx + 1..pop,
+                        session.viewport_ts,
+                        session.eff_scale,
+                        session.look.kernel,
+                    );
+                    let is_whole =
+                        sharp_pad != [0, 0] || dl.commands[idx + 1..pop].iter().any(reads_around);
                     replay_effects::draw_progressive_blurred_layer(
-                        session, spec, is_whole, content,
+                        session, spec, is_whole, sharp_pad, content,
                     )?;
                     return Ok(pop);
                 }

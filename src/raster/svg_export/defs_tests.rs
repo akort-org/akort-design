@@ -424,3 +424,90 @@ fn raster_boolean_distinguishes_unevaluable_and_incomplete_from_empty() {
         "unexpected unevaluable/incomplete diagnostic on clean empty Boolean: {codes:?}"
     );
 }
+
+/// Alpha pixels and diagnostic codes of a Boolean with a stored 40 x 40 outline over `parts`.
+fn stored_boolean(op: BooleanOp, top: &[&str], parts: Vec<NodeRecord>) -> (usize, Vec<String>) {
+    let size = [0.0, 0.0, 40.0, 40.0];
+    let mut boolean = node("bool", NodeKind::BooleanOperation, size, top);
+    boolean.boolean_op = Some(op);
+    boolean.fills = vec![red()];
+    boolean.vector = Some(VectorData {
+        path_commands: vec!["M 0 0 L 40 0 L 40 40 L 0 40 Z".to_owned()],
+        ..VectorData::default()
+    });
+    let mut nodes = vec![node("root", NodeKind::Frame, size, &["bool"]), boolean];
+    nodes.extend(parts);
+    let doc = AkDesignDocument {
+        nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
+        ..AkDesignDocument::default()
+    };
+    let out = export_svg_with_budget(
+        &doc,
+        &NodeId::new("root"),
+        &ResolvedView::default(),
+        &EmptyAssets,
+        &CosmicTextShaper::new(),
+        &LucideIconResolver::new(),
+        &RequestMemoryBudget::default(),
+    )
+    .unwrap();
+    let tree = usvg::Tree::from_str(&out.svg, &usvg::Options::default()).unwrap();
+    let mut pixmap = tiny_skia::Pixmap::new(40, 40).unwrap();
+    let ts = tiny_skia::Transform::identity();
+    resvg::render(&tree, ts, &mut pixmap.as_mut());
+    let alpha = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+    (alpha, out.diagnostics.into_iter().map(|d| d.code).collect())
+}
+
+#[test]
+fn a_small_boolean_says_which_operands_it_left_out() {
+    let box_at = |id: &str, bx: [f32; 4]| {
+        let mut r = node(id, NodeKind::Rectangle, bx, &[]);
+        r.fills = vec![red()];
+        r
+    };
+    for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Exclude] {
+        let parts = vec![
+            box_at("r", [0.0, 0.0, 10.0, 10.0]),
+            node("t", NodeKind::Text, [0.0, 0.0, 40.0, 40.0], &[]),
+        ];
+        let (px, codes) = stored_boolean(op, &["r", "t"], parts);
+        assert_eq!(px, 100, "{op:?}");
+        let said = codes.iter().any(|c| c == "MissingBooleanOperand");
+        assert!(said, "{op:?} left a text out silently: {codes:?}");
+    }
+}
+
+#[test]
+fn an_empty_boolean_inside_a_boolean_is_empty_and_not_unknown() {
+    let size = [0.0, 0.0, 40.0, 40.0];
+    for op in [
+        BooleanOp::Union,
+        BooleanOp::Subtract,
+        BooleanOp::Intersect,
+        BooleanOp::Exclude,
+    ] {
+        let mut stroked = node("z", NodeKind::Rectangle, size, &[]);
+        stroked.strokes = vec![Stroke {
+            paint: red(),
+            weight: 4.0,
+            ..Stroke::default()
+        }];
+        let end = |position| WidthPoint {
+            position,
+            ascent: 0.0,
+            descent: 0.0,
+            segment: 0,
+        };
+        stroked.stroke_look = Some(Box::new(StrokeLook {
+            width_points: vec![end(0.0), end(1.0)],
+            dynamic: None,
+        }));
+        let mut inner = node("inner", NodeKind::BooleanOperation, size, &["z"]);
+        inner.boolean_op = Some(BooleanOp::Union);
+        let (px, codes) = stored_boolean(op, &["inner"], vec![inner, stroked]);
+        assert_eq!(px, 0, "{op:?} brought the stored outline back: {codes:?}");
+        let unknown = codes.iter().any(|c| c.starts_with("BooleanMask"));
+        assert!(!unknown, "{op:?}: {codes:?}");
+    }
+}

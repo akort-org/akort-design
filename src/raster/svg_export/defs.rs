@@ -33,6 +33,16 @@ pub(super) enum BooleanMaskOutcome {
     NoChildren,
 }
 
+/// What became of one operand of a Boolean.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OperandDraw {
+    Drawn,
+    /// Evaluated, and it covers nothing.
+    Empty,
+    /// It has no outline that could be evaluated.
+    Unknown,
+}
+
 impl<'a> SvgExportContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn register_sibling_mask(
@@ -216,7 +226,7 @@ impl<'a> SvgExportContext<'a> {
             if node.kind == NodeKind::BooleanOperation {
                 self.report_missing_operands(occ, 0);
             }
-            let has_outline = self.emit_boolean_operand_in_color(
+            let draw = self.emit_boolean_operand_in_color(
                 occ,
                 (x, y),
                 transforms.world_ts,
@@ -229,6 +239,7 @@ impl<'a> SvgExportContext<'a> {
                 depth,
                 0,
             )?;
+            let has_outline = draw == OperandDraw::Drawn;
             if !has_outline {
                 self.note_mask_outline(MISSING_MASK_OUTLINE, node);
             }
@@ -349,7 +360,7 @@ impl<'a> SvgExportContext<'a> {
         out: &mut BudgetedStringBuf<'a>,
         indent_depth: usize,
         bool_depth: usize,
-    ) -> DesignResult<bool> {
+    ) -> DesignResult<OperandDraw> {
         let op_node = operand.node.as_ref();
         if op_node.kind == NodeKind::BooleanOperation {
             match self.register_boolean_mask(
@@ -379,9 +390,9 @@ impl<'a> SvgExportContext<'a> {
                         write_indent(out, indent_depth)?;
                         out.push_str("</g>\n")?;
                     }
-                    return Ok(true);
+                    return Ok(OperandDraw::Drawn);
                 }
-                BooleanMaskOutcome::Empty => return Ok(false),
+                BooleanMaskOutcome::Empty => return Ok(OperandDraw::Empty),
                 BooleanMaskOutcome::FallbackStored | BooleanMaskOutcome::NoChildren => {}
             }
         }
@@ -394,7 +405,12 @@ impl<'a> SvgExportContext<'a> {
         if let Some(ts) = svg_transform {
             shape_attrs.insert("transform", ts.to_owned());
         }
-        emit_geometry_element(op_node, cw, ch, shape_attrs, out, indent_depth)
+        let drawn = emit_geometry_element(op_node, cw, ch, shape_attrs, out, indent_depth)?;
+        Ok(if drawn {
+            OperandDraw::Drawn
+        } else {
+            OperandDraw::Unknown
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -412,9 +428,9 @@ impl<'a> SvgExportContext<'a> {
         bw: f32,
         bh: f32,
         bool_depth: usize,
-    ) -> DesignResult<Option<String>> {
+    ) -> DesignResult<Result<String, OperandDraw>> {
         let mut inner = BudgetedStringBuf::new(self.budget)?;
-        if !self.emit_boolean_operand_in_color(
+        let draw = self.emit_boolean_operand_in_color(
             operand,
             abs_origin,
             operand_world_ts,
@@ -426,10 +442,11 @@ impl<'a> SvgExportContext<'a> {
             &mut inner,
             3,
             bool_depth,
-        )? {
-            return Ok(None);
+        )?;
+        if draw != OperandDraw::Drawn {
+            return Ok(Err(draw));
         }
-        Ok(Some(self.push_luminance_mask(
+        Ok(Ok(self.push_luminance_mask(
             bx,
             by,
             bw,
@@ -639,7 +656,7 @@ impl<'a> SvgExportContext<'a> {
                 for ((child_occ, child_abs, child_wt, child_svg_ts, cw, ch), explicit_empty) in
                     &operands
                 {
-                    if self.emit_boolean_operand_in_color(
+                    let draw = self.emit_boolean_operand_in_color(
                         child_occ,
                         *child_abs,
                         *child_wt,
@@ -651,11 +668,9 @@ impl<'a> SvgExportContext<'a> {
                         &mut inner,
                         3,
                         bool_depth,
-                    )? {
-                        emitted = true;
-                    } else if !explicit_empty {
-                        skipped_any = true;
-                    }
+                    )?;
+                    emitted |= draw == OperandDraw::Drawn;
+                    skipped_any |= draw == OperandDraw::Unknown && !explicit_empty;
                 }
                 if !emitted {
                     if skipped_any {
@@ -682,7 +697,7 @@ impl<'a> SvgExportContext<'a> {
                     operands.iter().enumerate()
                 {
                     let color = if i == 0 { "#ffffff" } else { "#000000" };
-                    if self.emit_boolean_operand_in_color(
+                    let draw = self.emit_boolean_operand_in_color(
                         child_occ,
                         *child_abs,
                         *child_wt,
@@ -694,12 +709,10 @@ impl<'a> SvgExportContext<'a> {
                         &mut inner,
                         3,
                         bool_depth,
-                    )? {
-                        if i == 0 {
-                            has_base = true;
-                        }
-                    } else if i == 0 && !explicit_empty {
-                        base_skipped = true;
+                    )?;
+                    if i == 0 {
+                        has_base = draw == OperandDraw::Drawn;
+                        base_skipped = draw == OperandDraw::Unknown && !explicit_empty;
                     }
                 }
                 if !has_base {
@@ -722,7 +735,7 @@ impl<'a> SvgExportContext<'a> {
             BooleanOp::Intersect => {
                 let ((ref first_occ, first_abs, first_wt, ref first_svg_ts, fcw, fch), first_empty) =
                     operands[0];
-                let Some(mut acc_mask) = self.register_operand_mask(
+                let first = self.register_operand_mask(
                     first_occ,
                     first_abs,
                     first_wt,
@@ -735,9 +748,13 @@ impl<'a> SvgExportContext<'a> {
                     bw,
                     bh,
                     bool_depth,
-                )?
-                else {
-                    if !first_empty {
+                )?;
+                let mut acc_mask = match first {
+                    Ok(mask) => mask,
+                    Err(draw) if draw == OperandDraw::Empty || first_empty => {
+                        return Ok(BooleanMaskOutcome::Empty);
+                    }
+                    Err(_) => {
                         self.report(
                             "BooleanMaskUnevaluable",
                             "an operand of this Intersect Boolean could not be evaluated; using its stored outline if present"
@@ -746,14 +763,13 @@ impl<'a> SvgExportContext<'a> {
                         );
                         return Ok(BooleanMaskOutcome::FallbackStored);
                     }
-                    return Ok(BooleanMaskOutcome::Empty);
                 };
 
                 for ((child_occ, child_abs, child_wt, child_svg_ts, cw, ch), explicit_empty) in
                     &operands[1..]
                 {
                     let mut op_inner = BudgetedStringBuf::new(self.budget)?;
-                    if !self.emit_boolean_operand_in_color(
+                    let draw = self.emit_boolean_operand_in_color(
                         child_occ,
                         *child_abs,
                         *child_wt,
@@ -765,8 +781,9 @@ impl<'a> SvgExportContext<'a> {
                         &mut op_inner,
                         4,
                         bool_depth,
-                    )? {
-                        if !explicit_empty {
+                    )?;
+                    if draw != OperandDraw::Drawn {
+                        if draw == OperandDraw::Unknown && !explicit_empty {
                             self.report(
                                 "BooleanMaskUnevaluable",
                                 "an operand of this Intersect Boolean could not be evaluated; using its stored outline if present"
@@ -796,7 +813,7 @@ impl<'a> SvgExportContext<'a> {
                 for ((child_occ, child_abs, child_wt, child_svg_ts, cw, ch), explicit_empty) in
                     &operands
                 {
-                    let Some(rhs_mask_id) = self.register_operand_mask(
+                    let rhs = self.register_operand_mask(
                         child_occ,
                         *child_abs,
                         *child_wt,
@@ -809,12 +826,13 @@ impl<'a> SvgExportContext<'a> {
                         bw,
                         bh,
                         bool_depth,
-                    )?
-                    else {
-                        if !explicit_empty {
-                            skipped_any = true;
+                    )?;
+                    let rhs_mask_id = match rhs {
+                        Ok(mask) => mask,
+                        Err(draw) => {
+                            skipped_any |= draw == OperandDraw::Unknown && !explicit_empty;
+                            continue;
                         }
-                        continue;
                     };
                     let Some(lhs_mask) = acc_mask else {
                         acc_mask = Some(rhs_mask_id);

@@ -37,11 +37,13 @@ pub struct StrokeLook {
     pub width_points: Vec<WidthPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<DynamicStroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_seed: Option<u64>,
 }
 
 impl StrokeLook {
     pub fn is_empty(&self) -> bool {
-        self.width_points.is_empty() && self.dynamic.is_none()
+        self.width_points.is_empty() && self.dynamic.is_none() && self.stroke_seed.is_none()
     }
 
     pub fn normalize(&mut self) {

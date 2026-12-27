@@ -134,6 +134,7 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     guides::RULERS,
     "variableWidthPoints",
     "dynamicStrokeSettings",
+    "strokeSeed",
     "mask",
     "maskType",
     "frameMaskDisabled",

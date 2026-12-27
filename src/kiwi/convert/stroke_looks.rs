@@ -11,6 +11,7 @@ use super::utf::{guid_from_kiwi, is_unset_guid};
 
 pub(super) const WIDTHS: &str = "variableWidthPoints";
 pub(super) const DYNAMIC: &str = "dynamicStrokeSettings";
+pub(super) const SEED: &str = "strokeSeed";
 /// What makes a stroke follow a brush, which is a node that the language cannot say.
 const BRUSH: &str = "strokeBrushGuid";
 
@@ -40,14 +41,16 @@ pub(super) fn from_kiwi(nc: &KiwiValue) -> (Option<Box<StrokeLook>>, bool) {
             smoothen: number(own, "smoothen")?,
         })
     });
+    let seed = nc.field(SEED).map(|v| v.to_u64_strict().ok());
     let has_brush = nc
         .field(BRUSH)
         .and_then(guid_from_kiwi)
         .is_some_and(|brush| !is_unset_guid(brush));
-    let says_more = has_brush || points.is_none() || dynamic == Some(None);
+    let says_more = has_brush || points.is_none() || dynamic == Some(None) || seed == Some(None);
     let look = StrokeLook {
         width_points: points.unwrap_or_default(),
         dynamic: dynamic.flatten(),
+        stroke_seed: seed.flatten(),
     };
     ((!look.is_empty()).then(|| Box::new(look)), says_more)
 }
@@ -104,6 +107,7 @@ pub(super) fn write(
             ("smoothen", KiwiValue::Float(own.smoothen)),
         ])
     });
+    let seed = own.and_then(|own| own.stroke_seed).map(KiwiValue::Uint64);
     let widths = (!widths.is_empty()).then(|| KiwiValue::Array(widths.iter().map(point).collect()));
     let stored = raw.map(|raw| (raw, from_kiwi(raw).0.unwrap_or_default()));
     for (field, value, is_read) in [
@@ -120,6 +124,13 @@ pub(super) fn write(
             stored
                 .as_ref()
                 .is_none_or(|(_, look)| look.dynamic.is_some()),
+        ),
+        (
+            SEED,
+            seed,
+            stored
+                .as_ref()
+                .is_none_or(|(_, look)| look.stroke_seed.is_some()),
         ),
     ] {
         if let Some(value) = value {

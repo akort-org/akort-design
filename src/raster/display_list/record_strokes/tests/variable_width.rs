@@ -65,6 +65,7 @@ fn wp_vector(
         stroke_look: Some(Box::new(StrokeLook {
             width_points: points,
             dynamic: None,
+            stroke_seed: None,
         })),
         ..NodeRecord::default()
     };
@@ -238,6 +239,7 @@ fn standalone_vertical_line_export_holds_widened_round_caps_matching_padded_boar
         stroke_look: Some(Box::new(StrokeLook {
             width_points: vec![wp(0.0, 5.0, 5.0, 0), wp(1.0, 5.0, 5.0, 0)],
             dynamic: None,
+            stroke_seed: None,
         })),
         ..NodeRecord::default()
     };

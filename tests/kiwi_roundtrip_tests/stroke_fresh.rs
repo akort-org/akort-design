@@ -223,3 +223,101 @@ fn untouched_vector_with_one_ulp_layout_width_keeps_stored_stroke() {
         "real resize failed to regenerate strokeGeometry on rebuild"
     );
 }
+
+#[test]
+fn stroke_seed_roundtrips_distinguishing_absent_zero_and_nonzero() {
+    use akort_design::lang::AkDesignFormatter;
+    use akort_design::traits::DesignFormatter;
+
+    let src = r#"design "StrokeSeeds" version=1 {
+  page "Page" id="page" {
+    frame "Board" id="board" x=0 y=0 w=200 h=100 {
+      vector "absent" id="absent" x=0 y=0 w=96 h=20 path="M 0 10 L 96 10" {
+        stroke #000000 weight=2 align=center
+        dynamic-stroke frequency=1 wiggle=1 smoothen=0
+      }
+      vector "zero" id="zero" x=0 y=20 w=96 h=20 path="M 0 10 L 96 10" {
+        stroke #000000 weight=2 align=center
+        dynamic-stroke frequency=1 wiggle=1 smoothen=0 seed=0
+      }
+      vector "one" id="one" x=0 y=40 w=96 h=20 path="M 0 10 L 96 10" {
+        stroke #000000 weight=2 align=center
+        dynamic-stroke frequency=1 wiggle=1 smoothen=0 seed=1
+      }
+      vector "wide" id="wide" x=0 y=60 w=96 h=20 path="M 0 10 L 96 10" {
+        stroke #000000 weight=2 align=center
+        stroke-seed 4294967297
+      }
+    }
+  }
+}
+"#;
+    let doc = parse_source(src, None, ParseMode::Strict).unwrap().document;
+    let seed_of = |d: &akort_design::ir::AkDesignDocument, name: &str| {
+        d.nodes
+            .values()
+            .find(|n| n.name == name)
+            .and_then(|n| n.stroke_look.as_deref())
+            .and_then(|l| l.stroke_seed)
+    };
+    assert_eq!(seed_of(&doc, "absent"), None);
+    assert_eq!(seed_of(&doc, "zero"), Some(0));
+    assert_eq!(seed_of(&doc, "one"), Some(1));
+    assert_eq!(seed_of(&doc, "wide"), Some(4_294_967_297));
+
+    // Format -> re-parse preserves absent vs 0 vs 1 vs 64-bit seed.
+    let formatted = AkDesignFormatter::new().format(&doc);
+    assert!(formatted.contains("dynamic-stroke frequency=1 wiggle=1 smoothen=0\n"));
+    assert!(formatted.contains("dynamic-stroke frequency=1 wiggle=1 smoothen=0 seed=0\n"));
+    assert!(formatted.contains("dynamic-stroke frequency=1 wiggle=1 smoothen=0 seed=1\n"));
+    assert!(formatted.contains("stroke-seed 4294967297\n"));
+    let reparsed = parse_source(&formatted, None, ParseMode::Strict)
+        .unwrap()
+        .document;
+    for (name, want) in [
+        ("absent", None),
+        ("zero", Some(0)),
+        ("one", Some(1)),
+        ("wide", Some(4_294_967_297)),
+    ] {
+        assert_eq!(seed_of(&reparsed, name), want, "format roundtrip {name}");
+    }
+
+    // Compile .fig -> check raw wire field presence/value -> re-import -> rebuild.
+    let fig = compile_fig(&reparsed, &AssetStore::new(), None).unwrap();
+    let container = decode_fig_container(&read_zip_archive(&fig).unwrap()["canvas.fig"]).unwrap();
+    let schema = decode_binary_schema(&container.schema_raw).unwrap();
+    let msg = decode_message(&schema, "Message", &container.data_raw).unwrap();
+    let wire_seed = |name: &str| {
+        msg.field("nodeChanges")
+            .and_then(KiwiValue::as_array)
+            .unwrap()
+            .iter()
+            .find(|n| n.field("name").and_then(KiwiValue::as_str) == Some(name))
+            .unwrap()
+            .field("strokeSeed")
+            .cloned()
+    };
+    assert_eq!(
+        wire_seed("absent"),
+        None,
+        "absent strokeSeed must stay absent on wire"
+    );
+    assert_eq!(
+        wire_seed("zero"),
+        Some(KiwiValue::Uint64(0)),
+        "explicit 0 strokeSeed must stay 0 on wire"
+    );
+    assert_eq!(wire_seed("one"), Some(KiwiValue::Uint64(1)));
+    assert_eq!(wire_seed("wide"), Some(KiwiValue::Uint64(4_294_967_297)));
+
+    let (imported, _assets) = import_fig(&fig).unwrap();
+    for (name, want) in [
+        ("absent", None),
+        ("zero", Some(0)),
+        ("one", Some(1)),
+        ("wide", Some(4_294_967_297)),
+    ] {
+        assert_eq!(seed_of(&imported, name), want, "fig import {name}");
+    }
+}

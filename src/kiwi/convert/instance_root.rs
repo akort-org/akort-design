@@ -181,7 +181,11 @@ fn changed_fields(
         fields.push("exportSettings");
     }
     if node.stroke_look.is_some() && node.stroke_look != component.stroke_look {
-        fields.extend([super::stroke_looks::WIDTHS, super::stroke_looks::DYNAMIC]);
+        fields.extend([
+            super::stroke_looks::WIDTHS,
+            super::stroke_looks::DYNAMIC,
+            super::stroke_looks::SEED,
+        ]);
     }
     if own.proportions.ratio != component.proportions.ratio {
         fields.push(proportions::RATIO);

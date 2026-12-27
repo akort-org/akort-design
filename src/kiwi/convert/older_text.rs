@@ -35,6 +35,18 @@ pub(super) fn completed(
     if level < 6 && own.stroke_look.is_none() {
         own.stroke_look.clone_from(&stored.stroke_look);
     }
+    if level < 11
+        && own
+            .stroke_look
+            .as_ref()
+            .is_none_or(|look| look.stroke_seed.is_none())
+        && let Some(seed) = stored
+            .stroke_look
+            .as_ref()
+            .and_then(|look| look.stroke_seed)
+    {
+        own.stroke_look.get_or_insert_default().stroke_seed = Some(seed);
+    }
     if level < 5 {
         complete_effects(&mut own.effects, &stored.effects);
     }

@@ -226,6 +226,7 @@ fn empty_boolean_with_stored_vector_path_exports_nothing_in_svg() {
             },
         ],
         dynamic: None,
+        stroke_seed: None,
     }));
     let mut solid_rect = node("solid", NodeKind::Rectangle, size, &[]);
     solid_rect.fills = vec![red()];
@@ -363,6 +364,7 @@ fn raster_boolean_distinguishes_unevaluable_and_incomplete_from_empty() {
                 },
             ],
             dynamic: None,
+            stroke_seed: None,
         }));
         r
     };
@@ -502,6 +504,7 @@ fn an_empty_boolean_inside_a_boolean_is_empty_and_not_unknown() {
         stroked.stroke_look = Some(Box::new(StrokeLook {
             width_points: vec![end(0.0), end(1.0)],
             dynamic: None,
+            stroke_seed: None,
         }));
         let mut inner = node("inner", NodeKind::BooleanOperation, size, &["z"]);
         inner.boolean_op = Some(BooleanOp::Union);

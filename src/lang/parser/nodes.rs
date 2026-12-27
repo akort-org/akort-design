@@ -347,6 +347,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_dynamic_stroke(node)?;
             }
+            "stroke-seed" => {
+                self.advance();
+                self.parse_stroke_seed(node)?;
+            }
             "layout-guide" | "ruler" => self.parse_guide_line(&mut node.guides)?,
             "export" => {
                 self.advance();

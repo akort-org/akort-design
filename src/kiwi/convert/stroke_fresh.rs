@@ -61,7 +61,7 @@ fn looks_equal(a: &StrokeLook, b: &StrokeLook) -> bool {
         }
         _ => false,
     };
-    widths_ok && dyn_ok
+    widths_ok && dyn_ok && a.stroke_seed == b.stroke_seed
 }
 
 fn strokes_match_wire(raw_nc: &KiwiValue, node: &NodeRecord) -> (bool, bool) {

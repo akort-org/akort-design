@@ -107,6 +107,7 @@ fn zero_width_stroked_rect_is_empty_in_union_and_subtract_and_forwards_diagnosti
             },
         ],
         dynamic: None,
+        stroke_seed: None,
     }));
 
     let mut small = node("small", NodeKind::Rectangle, [5.0, 5.0, 10.0, 10.0], &[]);

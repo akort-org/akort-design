@@ -41,6 +41,7 @@ fn wp_vector(
     rec.stroke_look = Some(Box::new(StrokeLook {
         width_points: points,
         dynamic: None,
+        stroke_seed: None,
     }));
     rec
 }
@@ -100,6 +101,7 @@ fn variable_width_scene() -> Scene {
     rect.stroke_look = Some(Box::new(StrokeLook {
         width_points: vec![wp(0.0, 0.3, 0.3), wp(0.5, 1.0, 1.0), wp(1.0, 0.3, 0.3)],
         dynamic: None,
+        stroke_seed: None,
     }));
 
     Scene::board(400.0, 260.0, vec![base, peak, late, curve, rect])

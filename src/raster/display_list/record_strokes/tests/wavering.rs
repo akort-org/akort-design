@@ -68,6 +68,7 @@ fn wv_vector(
                 wiggle,
                 smoothen,
             }),
+            stroke_seed: None,
         })),
         ..NodeRecord::default()
     };

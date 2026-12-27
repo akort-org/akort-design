@@ -264,6 +264,7 @@ fn dashes_heads_caps_alignment_and_variable_width_combine_with_diagnostics() {
                 },
             ],
             dynamic: Some(dyn_stroke(0.5, 0.8, 0.5)),
+            stroke_seed: None,
         };
         let budget = RequestMemoryBudget::new(4 * 1024 * 1024);
         let combo = stroke_look_outline(&path, &plain_stroke(4.0), true, &look, &budget).unwrap();

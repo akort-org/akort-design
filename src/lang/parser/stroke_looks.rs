@@ -45,29 +45,59 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// `dynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0.5`, after the keyword.
+    fn expect_seed_u64(&mut self) -> DesignResult<u64> {
+        let tok = self.peek().clone();
+        if let TokenKind::Number(_) = tok.kind {
+            let raw = &self.source[tok.start_byte..tok.end_byte];
+            if !raw.contains(['.', 'e', 'E', '-'])
+                && let Ok(seed) = raw.parse::<u64>()
+            {
+                self.advance();
+                return Ok(seed);
+            }
+        }
+        Err(self.error_at(
+            &tok,
+            "expected non-negative 64-bit integer for `seed`".to_owned(),
+            None,
+        ))
+    }
+
+    /// `stroke-seed 1`, after the keyword.
+    pub(super) fn parse_stroke_seed(&mut self, node: &mut NodeRecord) -> DesignResult<()> {
+        let seed = self.expect_seed_u64()?;
+        node.stroke_look.get_or_insert_default().stroke_seed = Some(seed);
+        Ok(())
+    }
+
+    /// `dynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0.5 [seed=1]`, after the keyword.
     pub(super) fn parse_dynamic_stroke(&mut self, node: &mut NodeRecord) -> DesignResult<()> {
         let mut own = DynamicStroke {
             frequency: 1.0,
             wiggle: 0.0,
             smoothen: 0.0,
         };
+        let mut seed = None;
         while self.is_attr_start() {
             let key_tok = self.advance().clone();
             let key = self.expect_ident_str(&key_tok)?;
             self.expect_token(TokenKind::Eq, "`=`")?;
-            let value = match key.as_str() {
-                "frequency" => &mut own.frequency,
-                "wiggle" => &mut own.wiggle,
-                "smoothen" => &mut own.smoothen,
+            match key.as_str() {
+                "frequency" => own.frequency = self.expect_f32(&key)?,
+                "wiggle" => own.wiggle = self.expect_f32(&key)?,
+                "smoothen" => own.smoothen = self.expect_f32(&key)?,
+                "seed" => seed = Some(self.expect_seed_u64()?),
                 _ => {
                     let message = format!("unknown `dynamic-stroke` attribute `{key}`");
                     return Err(self.error_at(&key_tok, message, None));
                 }
-            };
-            *value = self.expect_f32(&key)?;
+            }
         }
-        node.stroke_look.get_or_insert_default().dynamic = Some(own);
+        let look = node.stroke_look.get_or_insert_default();
+        look.dynamic = Some(own);
+        if let Some(seed) = seed {
+            look.stroke_seed = Some(seed);
+        }
         Ok(())
     }
 }

@@ -509,6 +509,7 @@ fn editing_width_points_on_imported_vector_invalidates_stored_stroke_in_render_a
             },
         ],
         dynamic: None,
+        stroke_seed: None,
     }));
 
     // 3. Direct render of the edited doc must reflect the new width_points (not stale strokeGeometry).
@@ -619,6 +620,7 @@ fn small_width_point_edit_invalidates_and_unrelated_edit_preserves_stroke_bytes(
             },
         ],
         dynamic: None,
+        stroke_seed: None,
     }));
 
     let render = |doc: &AkDesignDocument| -> Vec<u8> {
@@ -779,6 +781,7 @@ fn filled_vector_with_open_branch_keeps_branch_stroke_after_width_edit() {
             },
         ],
         dynamic: None,
+        stroke_seed: None,
     }));
 
     let render = |doc: &AkDesignDocument| -> Vec<u8> {

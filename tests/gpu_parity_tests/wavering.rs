@@ -124,6 +124,7 @@ fn wv_vector(
     rec.stroke_look = Some(Box::new(StrokeLook {
         width_points: Vec::new(),
         dynamic: Some(dynamic),
+        stroke_seed: None,
     }));
     rec
 }
@@ -234,6 +235,7 @@ fn wavering_scene() -> Scene {
             wiggle: 0.8,
             smoothen: 0.5,
         }),
+        stroke_seed: None,
     }));
 
     Scene::board(

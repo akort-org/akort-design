@@ -1,6 +1,11 @@
 //! One forward walk over a display list: its layers, and the effects that read or compute texels beside those they show, as boxes on the whole canvas.
 
 use std::ops::Range;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(test)]
+pub(in crate::raster::gpu) static GLASS_PLAN_SCAN_VISITS: AtomicUsize = AtomicUsize::new(0);
 
 use super::super::device::PoolTextureFormat;
 use super::super::pipelines::MSAA_SAMPLES;
@@ -46,31 +51,80 @@ pub(super) fn progressive_cells_bytes() -> u64 {
     8 * samples
 }
 
-/// Bytes per texel of what a background blur opens for the canvas behind it: its samples and twice as many for the cells of the blur (4x per side-squared for progressive 1024-cell tiles), or the frames of the page behind an export if those take more.
-fn backdrop_bytes(dl: &DisplayList) -> u64 {
-    let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
-    let page = dl.underlay.as_deref();
-    let page = page.map_or(0, |page| (1 + deepest_layer(page)) * frame_bytes());
-    let cells = if !dl.has_progressive_bg_blurs() {
-        3 * samples
-    } else {
-        samples + progressive_cells_bytes()
-    };
-    page.max(cells)
+/// Layer depth and mask presence of a display list and its underlay, computed once in O(N).
+#[derive(Debug, Clone, Copy)]
+struct BackdropSummary {
+    dl_depth: u64,
+    underlay_depth: u64,
+    has_masks: bool,
 }
 
-/// Most layers that are open at a time.
-fn deepest_layer(dl: &DisplayList) -> u64 {
-    let (mut open, mut deepest) = (0_u64, 0);
+impl BackdropSummary {
+    fn of(dl: &DisplayList) -> Self {
+        let (dl_depth, dl_masks) = scan_list(dl);
+        let (underlay_depth, ul_masks) = dl.underlay.as_deref().map_or((0, false), scan_list);
+        Self {
+            dl_depth,
+            underlay_depth,
+            has_masks: dl_masks || ul_masks,
+        }
+    }
+
+    /// Bytes per texel of what a background blur opens for the canvas behind it, or the frames of the page behind an export if those take more.
+    fn backdrop_bytes(self, dl: &DisplayList) -> u64 {
+        let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
+        let page = if dl.underlay.is_some() {
+            (1 + self.underlay_depth) * frame_bytes()
+        } else {
+            0
+        };
+        let cells = if !dl.has_progressive_bg_blurs() {
+            3 * samples
+        } else {
+            samples + progressive_cells_bytes()
+        };
+        page.max(cells)
+    }
+
+    /// Peak VRAM of one redrawn glass tile (`<= 2n x 2n` picture with nested backdrop layers + `n x 2n` half + `n x n` blurred).
+    fn glass_tile_bytes(self, n_cap: u32) -> u64 {
+        let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
+        let n = u64::from(n_cap);
+        let side = 2 * n;
+        let backdrop_depth = self.dl_depth.max(self.underlay_depth);
+        let masks = if self.has_masks { mask_bytes() } else { 0 };
+        let picture = (side * side).saturating_mul(
+            frame_bytes()
+                .saturating_mul(1 + backdrop_depth)
+                .saturating_add(masks),
+        );
+        let blur = (n * side + n * n).saturating_mul(samples);
+        picture.saturating_add(blur)
+    }
+}
+
+/// Computes deepest layer nesting and mask presence in a single linear pass over `dl`.
+fn scan_list(dl: &DisplayList) -> (u64, bool) {
+    #[cfg(test)]
+    GLASS_PLAN_SCAN_VISITS.fetch_add(dl.commands.len(), Ordering::Relaxed);
+    let (mut open, mut deepest, mut has_masks) = (0_u64, 0_u64, false);
     for cmd in &dl.commands {
         if opens_layer(cmd) {
             open += 1;
             deepest = deepest.max(open);
         } else if closes_layer(cmd) {
             open = open.saturating_sub(1);
+        } else if matches!(
+            cmd,
+            PaintCmd::DropShadow { .. }
+                | PaintCmd::InnerShadow { .. }
+                | PaintCmd::FillBoolean { .. }
+                | PaintCmd::StrokeBoolean { .. }
+        ) {
+            has_masks = true;
         }
     }
-    deepest
+    (deepest, has_masks)
 }
 
 /// Bytes of the finished pixels behind so many canvas texels of a 2x frame.
@@ -86,43 +140,14 @@ pub(in crate::raster::gpu) fn bare_frame_bytes(size: [u32; 2]) -> u64 {
         .saturating_add(output_bytes(texels))
 }
 
-/// Peak VRAM of one redrawn glass tile (`<= 2n x 2n` picture with nested backdrop layers + `n x 2n` half + `n x n` blurred).
-fn glass_tile_bytes(dl: &DisplayList, n_cap: u32) -> u64 {
-    let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
-    let n = u64::from(n_cap);
-    let side = 2 * n;
-    let underlay_depth = dl.underlay.as_deref().map_or(0, deepest_layer);
-    let backdrop_depth = deepest_layer(dl).max(underlay_depth);
-    let has_masks = |list: &DisplayList| {
-        list.commands.iter().any(|cmd| {
-            matches!(
-                cmd,
-                PaintCmd::DropShadow { .. }
-                    | PaintCmd::InnerShadow { .. }
-                    | PaintCmd::FillBoolean { .. }
-                    | PaintCmd::StrokeBoolean { .. }
-            )
-        })
-    };
-    let masks = if has_masks(dl) || dl.underlay.as_deref().is_some_and(has_masks) {
-        mask_bytes()
-    } else {
-        0
-    };
-    let picture = (side * side).saturating_mul(
-        frame_bytes()
-            .saturating_mul(1 + backdrop_depth)
-            .saturating_add(masks),
-    );
-    let blur = (n * side + n * n).saturating_mul(samples);
-    picture.saturating_add(blur)
-}
-
 /// An upper bound of what the whole canvas needs that takes nothing but the nesting of the layers.
 pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]) -> u64 {
+    let summary = BackdropSummary::of(dl);
+    let backdrop = summary.backdrop_bytes(dl);
     let mut effects = 0_u64;
     let mut glass_tile = 0_u64;
     let mut isolated_blurred: Vec<bool> = Vec::new();
+    let mut blurred_depth = 0_usize;
     for (at, cmd) in dl.commands.iter().enumerate() {
         match cmd {
             PaintCmd::PushIsolatedLayer {
@@ -130,9 +155,11 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
                 bg_blurs,
                 ..
             } => {
-                isolated_blurred.push(layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0));
+                let is_blurred = layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0);
+                isolated_blurred.push(is_blurred);
+                blurred_depth += usize::from(is_blurred);
                 if !bg_blurs.is_empty() {
-                    effects = effects.max(frame_bytes() + backdrop_bytes(dl));
+                    effects = effects.max(frame_bytes() + backdrop);
                 }
                 if dl.progressive_layer_blur(at).is_some() {
                     effects = effects.max(progressive_cells_bytes());
@@ -142,16 +169,18 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
                 }
             }
             PaintCmd::PopIsolatedLayer => {
-                isolated_blurred.pop();
+                if isolated_blurred.pop().unwrap_or(false) {
+                    blurred_depth = blurred_depth.saturating_sub(1);
+                }
             }
             PaintCmd::BackgroundBlur { .. } => {
-                effects = effects.max(frame_bytes() + backdrop_bytes(dl));
+                effects = effects.max(frame_bytes() + backdrop);
             }
             PaintCmd::Glass { spec, .. } => {
                 let n = spec.params.lattice_cells() as u32;
-                glass_tile = glass_tile.max(glass_tile_bytes(dl, n));
-                if isolated_blurred.iter().any(|&b| b) {
-                    effects = effects.max(frame_bytes() + backdrop_bytes(dl));
+                glass_tile = glass_tile.max(summary.glass_tile_bytes(n));
+                if blurred_depth > 0 {
+                    effects = effects.max(frame_bytes() + backdrop);
                 }
             }
             PaintCmd::DropShadow { .. }
@@ -163,7 +192,7 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
             _ => {}
         }
     }
-    let layers = frame_bytes().saturating_mul(1 + deepest_layer(dl));
+    let layers = frame_bytes().saturating_mul(1 + summary.dl_depth);
     let texels = texels(FrameArea::full(size));
     texels
         .saturating_mul(layers.saturating_add(effects))
@@ -354,19 +383,20 @@ impl Frames {
         let steps: usize = walked.iter().map(most_steps).sum();
         let bytes = layers * size_of::<Layer>() + steps * size_of::<(usize, Step)>();
         let reservation = budget.try_reserve(bytes)?;
+        let summary = BackdropSummary::of(dl);
         let mut found = Self {
             bounds,
             boxes: CommandBoxes::derive(dl, commands.clone(), canvas, budget)?,
             canvas: FrameArea::full(canvas.size),
             layers: Vec::with_capacity(layers),
             steps: Vec::with_capacity(steps),
-            backdrop: backdrop_bytes(dl),
+            backdrop: summary.backdrop_bytes(dl),
             _reservation: reservation,
         };
         let mut open = vec![OpenFrame::over(found.canvas)];
         let nests = commands.zip(walked);
         let nests = nests
-            .map(|command| found.step(dl, canvas, &mut open, command))
+            .map(|command| found.step(dl, canvas, summary, &mut open, command))
             .all(|step| step.is_some());
         if !nests || open.len() != 1 {
             // Only a full replay reports what is malformed, so nothing of it may be cropped or skipped.
@@ -382,6 +412,7 @@ impl Frames {
         &mut self,
         dl: &DisplayList,
         canvas: &Canvas,
+        summary: BackdropSummary,
         open: &mut Vec<OpenFrame>,
         (command, cmd): (usize, &PaintCmd),
     ) -> Option<()> {
@@ -510,7 +541,7 @@ impl Frames {
                         let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
                         let visible = overlap(overlap(shape, frame.region), frame.visible());
                         let n_cap = spec.params.lattice_cells() as u32;
-                        let tile_bytes = glass_tile_bytes(dl, n_cap);
+                        let tile_bytes = summary.glass_tile_bytes(n_cap);
                         self.steps.push((
                             command,
                             Step::Glass {

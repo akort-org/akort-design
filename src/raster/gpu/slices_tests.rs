@@ -648,3 +648,82 @@ fn glass_charges_one_tile_only_where_touched_and_expands_root_only_in_blurred_la
         needs.root
     );
 }
+
+#[test]
+fn glass_planning_is_linear_for_5k_and_10k_off_canvas_glasses() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    use super::frames::GLASS_PLAN_SCAN_VISITS;
+    use crate::raster::display_list::{DisplayListBuilder, GlassSpec, PathData};
+    use crate::raster::exact::glass::GlassParams;
+
+    let canvas = canvas([200, 200]);
+    let spec = GlassSpec {
+        path: PathId(0),
+        fill_rule: RULE,
+        transform: Transform2D {
+            m02: 10_000.0,
+            m12: 10_000.0,
+            ..IDENTITY
+        },
+        params: GlassParams {
+            size: [80.0, 80.0],
+            corner_radius: 16.0,
+            depth: 20.0,
+            refraction: 0.8,
+            dispersion: 0.5,
+            light: 0.0,
+            angle_deg: 0.0,
+            frost: 4.0,
+            bevel: 0.0,
+            reflection: 0.0,
+        },
+    };
+
+    let measure = |n: usize| {
+        let budget = RequestMemoryBudget::default();
+        let mut builder =
+            DisplayListBuilder::new([0.0, 0.0, 200.0, 200.0], None, budget.clone()).unwrap();
+        let path = builder
+            .push_path(PathData::rect([0.0, 0.0, 80.0, 80.0]))
+            .unwrap();
+        let glass_spec = GlassSpec { path, ..spec };
+        for _ in 0..n {
+            builder
+                .push_cmd(PaintCmd::Glass {
+                    spec: glass_spec,
+                    opacity: 1.0,
+                })
+                .unwrap();
+        }
+        let dl = builder.finish();
+        GLASS_PLAN_SCAN_VISITS.store(0, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let bound = whole_frame_bound(&dl, canvas.size);
+        let frames = Frames::derive(&dl, &canvas, &budget).unwrap();
+        let elapsed = t0.elapsed();
+        let visits = GLASS_PLAN_SCAN_VISITS.load(Ordering::Relaxed);
+        assert!(bound > 0 && frames.steps.len() == n);
+        (visits, elapsed)
+    };
+
+    let (visits_5k, time_5k) = measure(5_000);
+    let (visits_10k, time_10k) = measure(10_000);
+    eprintln!(
+        "glass planning: 5k -> visits={visits_5k} ({:?}), 10k -> visits={visits_10k} ({:?})",
+        time_5k, time_10k
+    );
+    assert!(
+        visits_5k <= 50_000,
+        "expected O(N) visits at 5k glasses, got {visits_5k}"
+    );
+    assert!(
+        visits_10k <= 100_000,
+        "expected O(N) visits at 10k glasses, got {visits_10k}"
+    );
+    assert!(
+        visits_10k <= visits_5k * 3,
+        "visits scaled super-linearly: 5k={visits_5k}, 10k={visits_10k}"
+    );
+}

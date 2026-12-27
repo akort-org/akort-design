@@ -95,10 +95,4 @@ impl StrokeLook {
         }
         if any_valid { 2.0 * max_ascent } else { 1.0 }
     }
-
-    /// What to call each part in a message that says it is not drawn.
-    pub(crate) fn undrawn_parts(&self) -> impl Iterator<Item = &'static str> {
-        let wavers = self.dynamic.is_some_and(|own| own.wiggle != 0.0);
-        wavers.then_some("the wavering of this stroke").into_iter()
-    }
 }

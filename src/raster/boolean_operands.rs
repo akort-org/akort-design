@@ -9,9 +9,7 @@ use super::display_list::record_strokes::{
 };
 use super::display_list::{PathData, StrokeAlignClip};
 use super::geometry::thin_shape_stroke;
-use super::paint::{
-    StrokeLookResult, has_wavering_sequence, node_has_active_wavering, stroke_look_outline,
-};
+use super::paint::{StrokeLookResult, node_has_active_wavering, stroke_look_outline};
 use super::vector_outline::path_text;
 use super::{
     build_node_local_transform, build_node_path, resolve_fill_rule, resolve_occurrence_box,
@@ -174,9 +172,11 @@ fn stroke_shape(
         return Ok(None);
     };
     let is_open = thin.is_some() || (node.kind == NodeKind::Vector && !all_subpaths_closed(&path));
-    if let Some(look) = node.stroke_look.as_deref().filter(|look| {
-        look.has_variable_width() || (has_wavering_sequence() && look.has_wavering())
-    }) {
+    if let Some(look) = node
+        .stroke_look
+        .as_deref()
+        .filter(|look| look.has_variable_width() || look.has_wavering())
+    {
         let mut eff_stroke = stroke.clone();
         if let Some(thin) = &thin {
             eff_stroke.weight = thin.weight;

@@ -1,7 +1,7 @@
 //! Reports what a node asks for and no replay draws, or not as Figma does.
 
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, Effect, EffectKind, NodeKind, NodeRecord, StrokeLook};
+use crate::ir::{BlendMode, Effect, EffectKind, NodeKind, NodeRecord};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
@@ -37,21 +37,6 @@ fn lacks_outline(node: &NodeRecord, effect: &Effect) -> bool {
             | EffectKind::LayerBlur { .. }
             | EffectKind::Exotic { .. } => false,
         }
-}
-
-/// A message for each part of the look of the strokes that is left out; they are drawn as even lines.
-pub(crate) fn undrawn_stroke_look(node: &NodeRecord) -> impl Iterator<Item = String> {
-    let is_stroked = node
-        .strokes
-        .iter()
-        .any(|stroke| is_visible_paint(&stroke.paint));
-    let needs_wave_msg = !crate::raster::paint::has_wavering_sequence();
-    let look = node
-        .stroke_look
-        .as_deref()
-        .filter(|_| is_stroked && needs_wave_msg);
-    let parts = look.into_iter().flat_map(StrokeLook::undrawn_parts);
-    parts.map(|part| format!("{part} is not drawn yet; it is an even line"))
 }
 
 /// The code of each stroke that shows but that `what` is drawn without, and a message.
@@ -116,9 +101,6 @@ fn differing_effects(node: &NodeRecord) -> impl Iterator<Item = (&'static str, S
 
 pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<()> {
     let id = node.id.as_str();
-    for message in undrawn_stroke_look(node) {
-        ctx.emit_diag("StrokeLookNotDrawn", id, message)?;
-    }
     let what = match node.kind {
         NodeKind::Text | NodeKind::TextPath => "text",
         NodeKind::Icon => "icon",

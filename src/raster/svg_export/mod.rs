@@ -25,7 +25,6 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, resolve_root_occurrence};
 use crate::limits::MemoryReservation;
-use crate::raster::display_list::record_scene::undrawn_stroke_look;
 use crate::raster::surface::ceil_surface_edge;
 use crate::raster::{RequestMemoryBudget, compute_page_crop_bounds, resolve_standalone_target};
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
@@ -337,13 +336,6 @@ impl<'a> SvgExportContext<'a> {
     }
 
     fn record_unsupported_effects(&mut self, node: &NodeRecord) {
-        for message in undrawn_stroke_look(node) {
-            self.diagnostics.push(CapabilityDiagnostic {
-                code: "StrokeLookNotDrawn".to_owned(),
-                node_id: Some(node.id.as_str().to_owned()),
-                message,
-            });
-        }
         for effect in &node.effects {
             if !effect.visible {
                 continue;

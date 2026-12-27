@@ -168,24 +168,6 @@ impl ContourSeg {
         }
         t
     }
-
-    pub(super) fn point_and_tangent_at(&self, local_s: f64) -> (Point, Vec2) {
-        let t = self.param_at_arclen(local_s);
-        let pos = self.curve.eval(t);
-        if self.is_straight {
-            return (pos, self.ends[0]);
-        }
-        let deriv = self.curve.deriv().eval(t).to_vec2();
-        let speed = deriv.hypot();
-        let tangent = if speed > 1e-9 {
-            deriv / speed
-        } else if t <= 0.5 {
-            self.ends[0]
-        } else {
-            self.ends[1]
-        };
-        (pos, tangent)
-    }
 }
 
 pub(super) struct PreparedContour {
@@ -273,38 +255,4 @@ pub(super) fn prepare_contours(
 
 pub(super) fn is_real_corner(before: Vec2, after: Vec2) -> bool {
     before.cross(after).abs() >= SMOOTH || before.dot(after) <= 0.0
-}
-
-/// Evaluates `(point, unit_tangent)` at arc length `s` along a sequence of contour segments.
-pub(super) fn sample_contour(segs: &[ContourSeg], is_closed: bool, s: f64) -> (Point, Vec2) {
-    let count = segs.len();
-    let idx = segs
-        .partition_point(|seg| seg.s_start + seg.len < s)
-        .min(count - 1);
-    let seg = &segs[idx];
-    let local_s = (s - seg.s_start).clamp(0.0, seg.len);
-    let (pt, tan) = seg.point_and_tangent_at(local_s);
-
-    // At a sharp corner between two segments, average incoming and outgoing tangents symmetrically.
-    let eps = 1e-6;
-    if local_s <= eps && (idx > 0 || is_closed) {
-        let prev = &segs[(idx + count - 1) % count];
-        if is_real_corner(prev.ends[1], seg.ends[0]) {
-            let sum = prev.ends[1] + seg.ends[0];
-            if sum.hypot() > 1e-9 {
-                return (seg.curve.p0, sum.normalize());
-            }
-            return (seg.curve.p0, seg.ends[0]);
-        }
-    } else if seg.len - local_s <= eps && (idx + 1 < count || is_closed) {
-        let next = &segs[(idx + 1) % count];
-        if is_real_corner(seg.ends[1], next.ends[0]) {
-            let sum = seg.ends[1] + next.ends[0];
-            if sum.hypot() > 1e-9 {
-                return (seg.curve.p3, sum.normalize());
-            }
-            return (seg.curve.p3, seg.ends[1]);
-        }
-    }
-    (pt, tan)
 }

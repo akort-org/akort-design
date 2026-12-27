@@ -18,8 +18,7 @@ use crate::raster::geometry::{
 };
 use crate::raster::paint::{
     StrokeLookResult, build_arrow_caps_path_budgeted, dash_and_stroke_budgeted,
-    fit_and_stroke_budgeted, has_wavering_sequence, line_between_heads, node_has_active_wavering,
-    stroke_look_outline,
+    fit_and_stroke_budgeted, line_between_heads, node_has_active_wavering, stroke_look_outline,
 };
 use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
@@ -553,9 +552,11 @@ pub(crate) fn emit_single_stroke(
     }
 
     let open_shape = force_open_shape || node.kind == NodeKind::Line;
-    if let Some(look) = node.stroke_look.as_deref().filter(|look| {
-        look.has_variable_width() || (has_wavering_sequence() && look.has_wavering())
-    }) && let Some(skia_path) = ctx.builder.path(path).and_then(PathData::to_tiny_skia_path)
+    if let Some(look) = node
+        .stroke_look
+        .as_deref()
+        .filter(|look| look.has_variable_width() || look.has_wavering())
+        && let Some(skia_path) = ctx.builder.path(path).and_then(PathData::to_tiny_skia_path)
     {
         let outcome = stroke_look_outline(&skia_path, stroke, open_shape, look, &budget)?;
         for (code, msg) in outcome.diagnostics {

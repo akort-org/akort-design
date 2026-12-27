@@ -399,9 +399,7 @@ fn strokes_have_a_changing_width_or_waver() {
     let own = &wire["dynamicStrokeSettings"];
     let values = ["frequency", "wiggle", "smoothen"].map(|name| float(own, name));
     assert_eq!(values, [0.3, 0.8, 0.5]);
-    let message = "the wavering of this stroke is not drawn yet; it is an even line";
-    let expected = ("StrokeLookNotDrawn".to_owned(), message.to_owned());
-    assert_eq!(reported(&row, &[]), [expected]);
+    assert_eq!(reported(&row, &[]), []);
     let still = format!("{stroke}\ndynamic-stroke frequency=1 wiggle=0 smoothen=0");
     round_trip(&still, &none);
     assert_eq!(reported(&still, &[]), []);

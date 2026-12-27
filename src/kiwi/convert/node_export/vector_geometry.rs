@@ -9,7 +9,7 @@ use crate::ir::{ImportDiagnostics, NodeKind, NodeRecord, Stroke, VectorData};
 use crate::kiwi::schema_table::KiwiValue;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::record_strokes::all_subpaths_closed;
-use crate::raster::paint::{StrokeLookResult, has_wavering_sequence, stroke_look_outline};
+use crate::raster::paint::{StrokeLookResult, stroke_look_outline};
 use crate::raster::vector_outline::straddling;
 
 use super::super::blob_table::{BlobBytesLookup, BlobTable, is_finite_vector};
@@ -361,9 +361,11 @@ fn expand_vector_strokes(
     budget: &RequestMemoryBudget,
     blobs: &mut BlobTable<'_>,
 ) -> DesignResult<Vec<KiwiValue>> {
-    if let Some(look) = node.stroke_look.as_deref().filter(|look| {
-        look.has_variable_width() || (has_wavering_sequence() && look.has_wavering())
-    }) {
+    if let Some(look) = node
+        .stroke_look
+        .as_deref()
+        .filter(|look| look.has_variable_width() || look.has_wavering())
+    {
         let mut entries = Vec::with_capacity(paths.len());
         for (cmd, path_opt) in centerlines.iter().zip(paths.iter()) {
             let Some(path) = path_opt.as_ref() else {

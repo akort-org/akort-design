@@ -5,13 +5,10 @@ use std::borrow::Cow;
 use kurbo::Point;
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Stroke as SkiaStroke};
 
-use super::arclen::{
-    ContourSeg, is_finite_f32, is_finite_f32_point, is_real_corner, prepare_contours,
-    sample_contour,
-};
+use super::arclen::{is_finite_f32, is_finite_f32_point};
 use super::caps::{CapShape, line_between_heads};
 use super::dashes::dashes_of;
-use super::offset::{side_of, stroke_outline};
+use super::offset::stroke_outline;
 use super::strokes::build_arrow_caps_path_budgeted;
 use super::variable_width::{VariableWidthResult, variable_width_stroke_outline};
 use crate::error::{DesignError, DesignResult};
@@ -21,14 +18,18 @@ use crate::ir::{
 };
 use crate::raster::RequestMemoryBudget;
 
-pub(crate) mod sequence;
+use sampler::{WaveSeg, prepare_wave_contours, sample_wave_contour};
+use sequence::WaveSequence;
 
-#[doc(hidden)]
-pub use sequence::with_test_wavering_sequence;
+mod sampler;
+mod sequence;
 
-/// Miter limit used on the wiggled centreline (matches Figma's `wv-sharp`).
-pub(crate) const WAVERING_MITER_LIMIT: f32 = 4.0;
-const START_STUB_RATIO: f64 = 0.05;
+/// Figma's 28.96 deg default miter limit: `1 / sin(14.48 deg) = 3.9993274`.
+pub(crate) const WAVERING_MITER_LIMIT: f32 = 3.999_327_4;
+/// Constant open-path start stub (and smoothed end stub) length in local px.
+const STUB_LEN: f64 = 0.10;
+/// Smallest step `frequency * strokeWeight` proven against Figma without a floor rule.
+const MIN_PROVEN_STEP: f64 = 0.40;
 const WAVE_VERTEX_EST_BYTES: usize = 256;
 const POS_EPS: f64 = 1e-7;
 const DEG_EPS: f64 = 1e-9;
@@ -45,27 +46,16 @@ pub(crate) struct StrokeLookOutcome {
     pub(crate) diagnostics: Vec<(&'static str, String)>,
 }
 
-/// Whether `sequence::u(1)` currently provides a wavering sequence.
-pub(crate) fn has_wavering_sequence() -> bool {
-    sequence::has_sequence()
-}
-
-/// Whether `node` has active wavering strokes (dynamic settings with non-zero wiggle and a sequence).
+/// Whether `node` has active wavering strokes (dynamic settings with non-zero wiggle).
 pub(crate) fn node_has_active_wavering(node: &NodeRecord) -> bool {
-    has_wavering_sequence()
-        && node
-            .stroke_look
-            .as_deref()
-            .is_some_and(StrokeLook::has_wavering)
+    node.stroke_look
+        .as_deref()
+        .is_some_and(StrokeLook::has_wavering)
 }
 
-/// Active clamped wiggle factor in stroke weights (`0.0` when no sequence is loaded or not wavering).
+/// Active clamped wiggle factor in stroke weights (`0.0` when not wavering).
 pub(crate) fn active_wave_wiggle(look: Option<&StrokeLook>) -> f32 {
-    if has_wavering_sequence() {
-        look.map_or(0.0, StrokeLook::max_wave_wiggle)
-    } else {
-        0.0
-    }
+    look.map_or(0.0, StrokeLook::max_wave_wiggle)
 }
 
 /// Outward perpendicular reach of an active wavering stroke in local coordinates (`0.0` if inactive).
@@ -98,12 +88,10 @@ pub(crate) fn wave_stroke_reach(
 
 #[derive(Default)]
 struct WaveNotes {
-    had_curve: bool,
-    had_closed: bool,
-    had_corner: bool,
-    past_sequence: bool,
+    small_step: bool,
     clamped_wiggle: bool,
     clamped_smoothen: bool,
+    truncated_seed: bool,
     has_dashes: bool,
     has_heads: bool,
     has_caps: bool,
@@ -116,20 +104,8 @@ impl WaveNotes {
     fn push_diagnostics(&self, diagnostics: &mut Vec<(&'static str, String)>) {
         let items = [
             (
-                self.past_sequence,
-                "this wavering stroke is longer than the known wave sequence; the rest runs straight",
-            ),
-            (
-                self.had_curve,
-                "the wavering of this stroke on curves is approximated",
-            ),
-            (
-                self.had_closed,
-                "the wavering of a closed stroke is approximated",
-            ),
-            (
-                self.had_corner,
-                "the wavering of this stroke is approximated at its corners",
+                self.small_step,
+                "this wavering stroke has a very small step (frequency * weight < 0.40); Figma's small-step floor is not known yet",
             ),
             (
                 self.has_dashes,
@@ -149,7 +125,7 @@ impl WaveNotes {
             ),
             (
                 self.custom_join_or_miter,
-                "the wavering of this stroke uses miter joins with limit 4",
+                "the wavering of this stroke uses miter joins with Figma's 28.96 deg limit",
             ),
             (
                 self.multi_subpath,
@@ -163,6 +139,10 @@ impl WaveNotes {
                 self.clamped_smoothen,
                 "the smoothen value of this wavering stroke was out of range and was clamped",
             ),
+            (
+                self.truncated_seed,
+                "the stroke seed exceeds 32 bits and was truncated to its low 32 bits for mt19937",
+            ),
         ];
         for (flag, msg) in items {
             if flag {
@@ -173,10 +153,11 @@ impl WaveNotes {
 }
 
 struct ValidWaveParams {
+    d_f32: f32,
     d: f64,
     amp: f64,
     sm: f64,
-    w: f64,
+    seed: u32,
     stroke_width: f64,
     line_cap: LineCap,
 }
@@ -190,6 +171,7 @@ fn validate_params(
     stroke: &Stroke,
     open_shape: bool,
     dynamic: DynamicStroke,
+    stroke_seed: Option<u64>,
     notes: &mut WaveNotes,
     diagnostics: &mut Vec<(&'static str, String)>,
 ) -> Option<ValidWaveParams> {
@@ -244,10 +226,11 @@ fn validate_params(
     } else {
         w * 2.0
     };
-    let d = f64::from(dynamic.frequency) * w;
+    let d_f32 = dynamic.frequency * stroke.weight;
+    let d = f64::from(d_f32);
     let amp = wig * w;
     let miter_reach = stroke_width * 0.5 * f64::from(WAVERING_MITER_LIMIT);
-    if !d.is_finite()
+    if !d_f32.is_finite()
         || d <= 0.0
         || !is_finite_f32(amp)
         || !is_finite_f32(stroke_width)
@@ -260,6 +243,15 @@ fn validate_params(
         ));
         return None;
     }
+    if d < MIN_PROVEN_STEP {
+        notes.small_step = true;
+    }
+
+    let raw_seed = stroke_seed.unwrap_or(0);
+    if raw_seed > u64::from(u32::MAX) {
+        notes.truncated_seed = true;
+    }
+    let seed = raw_seed as u32;
 
     let line_cap = match stroke.cap {
         StrokeCap::Round => LineCap::Round,
@@ -269,55 +261,18 @@ fn validate_params(
     if effective_align != StrokeAlign::Center {
         notes.non_center_align = true;
     }
-    if stroke.join != StrokeJoin::Miter || (stroke.miter_limit - WAVERING_MITER_LIMIT).abs() > 1e-3
-    {
+    if stroke.join != StrokeJoin::Miter || (stroke.miter_limit - 4.0).abs() > 1e-3 {
         notes.custom_join_or_miter = true;
     }
     Some(ValidWaveParams {
+        d_f32,
         d,
         amp,
         sm,
-        w,
+        seed,
         stroke_width,
         line_cap,
     })
-}
-
-fn next_u(k: usize, notes: &mut WaveNotes) -> f64 {
-    match sequence::u(k) {
-        Some(v) => v,
-        None => match sequence::past_end(k) {
-            Some(v) => v,
-            None => {
-                notes.past_sequence = true;
-                0.0
-            }
-        },
-    }
-}
-
-fn emit_original_contour(pb: &mut PathBuilder, segs: &[ContourSeg], is_closed: bool) {
-    let Some(first) = segs.first() else {
-        return;
-    };
-    pb.move_to(first.curve.p0.x as f32, first.curve.p0.y as f32);
-    for seg in segs {
-        if seg.is_straight {
-            pb.line_to(seg.curve.p3.x as f32, seg.curve.p3.y as f32);
-        } else {
-            pb.cubic_to(
-                seg.curve.p1.x as f32,
-                seg.curve.p1.y as f32,
-                seg.curve.p2.x as f32,
-                seg.curve.p2.y as f32,
-                seg.curve.p3.x as f32,
-                seg.curve.p3.y as f32,
-            );
-        }
-    }
-    if is_closed {
-        pb.close();
-    }
 }
 
 fn push_line_if_moved(pb: &mut PathBuilder, cur: &mut Point, to: Point) {
@@ -344,34 +299,26 @@ fn push_corner_quad(pb: &mut PathBuilder, cur: &mut Point, a: Point, ctrl: Point
 
 fn build_open_contour(
     pb: &mut PathBuilder,
-    segs: &[ContourSeg],
+    segs: &[WaveSeg],
     total_len: f64,
     params: &ValidWaveParams,
     n: usize,
-    notes: &mut WaveNotes,
 ) -> bool {
-    if n == 0 {
-        emit_original_contour(pb, segs, false);
-        return true;
-    }
-    let eps = (START_STUB_RATIO * params.w)
-        .min(0.5 * params.d)
-        .min(0.25 * total_len);
-    let (p_start, _) = sample_contour(segs, false, 0.0);
-    let (p_stub, _) = sample_contour(segs, false, eps);
-    let (p_end, _) = sample_contour(segs, false, total_len);
+    let stub_len = STUB_LEN.min(0.5 * total_len);
+    let (p_start, _) = sample_wave_contour(segs, 0.0, true);
+    let (p_stub, _) = sample_wave_contour(segs, stub_len, true);
+    let (p_end, _) = sample_wave_contour(segs, total_len, false);
     if !is_finite_f32_point(p_start) || !is_finite_f32_point(p_stub) || !is_finite_f32_point(p_end)
     {
         return false;
     }
 
-    let mut pts = Vec::with_capacity(n + 2);
-    pts.push(p_stub);
+    let mut seq = WaveSequence::new(params.seed);
+    let mut pts = Vec::with_capacity(n);
     for k in 1..=n {
         let s = (k as f64 * params.d).min(total_len);
-        let (pt, tan) = sample_contour(segs, false, s);
-        let uk = next_u(k, notes);
-        let displaced = pt + side_of(tan) * (params.amp * uk);
+        let (pt, normal) = sample_wave_contour(segs, s, true);
+        let displaced = pt + normal * (params.amp * seq.next_u());
         if !is_finite_f32_point(displaced) {
             return false;
         }
@@ -383,27 +330,25 @@ fn build_open_contour(
     push_line_if_moved(pb, &mut cur, p_stub);
 
     if params.sm <= 0.0 {
-        for &p in &pts[1..] {
+        for &p in &pts {
             push_line_if_moved(pb, &mut cur, p);
-        }
-        if params.line_cap != LineCap::Butt {
-            let (p_end_stub, _) = sample_contour(segs, false, total_len - eps);
-            push_line_if_moved(pb, &mut cur, p_end_stub);
         }
         push_line_if_moved(pb, &mut cur, p_end);
         return true;
     }
 
-    let (p_end_stub, _) = sample_contour(segs, false, total_len - eps);
-    pts.push(p_end_stub);
-    let r = params.sm * 0.5;
-    let last_interior = pts.len() - 2;
-    for i in 1..=last_interior {
-        let r_prev = if i == 1 { params.sm } else { r };
-        let r_next = if i == last_interior { params.sm } else { r };
-        let a = pts[i] + (pts[i - 1] - pts[i]) * r_prev;
-        let b = pts[i] + (pts[i + 1] - pts[i]) * r_next;
-        push_corner_quad(pb, &mut cur, a, pts[i], b);
+    let (p_end_stub, _) = sample_wave_contour(segs, (total_len - stub_len).max(0.0), false);
+    if !is_finite_f32_point(p_end_stub) {
+        return false;
+    }
+    for i in 0..n {
+        let pi = pts[i];
+        let qi = if i + 1 < n { pts[i + 1] } else { p_end };
+        let mid = pi.midpoint(qi);
+        let a = pi + (cur - pi) * params.sm;
+        let b = pi + (mid - pi) * params.sm;
+        push_corner_quad(pb, &mut cur, a, pi, b);
+        push_line_if_moved(pb, &mut cur, mid);
     }
     push_line_if_moved(pb, &mut cur, p_end_stub);
     push_line_if_moved(pb, &mut cur, p_end);
@@ -412,49 +357,49 @@ fn build_open_contour(
 
 fn build_closed_contour(
     pb: &mut PathBuilder,
-    segs: &[ContourSeg],
+    segs: &[WaveSeg],
     total_len: f64,
     params: &ValidWaveParams,
     n: usize,
-    notes: &mut WaveNotes,
 ) -> bool {
-    if n < 3 {
-        emit_original_contour(pb, segs, true);
-        return true;
+    let (p0, _) = sample_wave_contour(segs, 0.0, true);
+    if !is_finite_f32_point(p0) {
+        return false;
     }
-    let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        let s = (i as f64 * params.d).min(total_len);
-        let (pt, tan) = sample_contour(segs, true, s);
-        let uk = next_u(i + 1, notes);
-        let displaced = pt + side_of(tan) * (params.amp * uk);
+    let mut seq = WaveSequence::new(params.seed);
+    let mut verts = Vec::with_capacity(n + 1);
+    verts.push(p0);
+    for k in 1..=n {
+        let s = (k as f64 * params.d).min(total_len);
+        let (pt, normal) = sample_wave_contour(segs, s, true);
+        let displaced = pt + normal * (params.amp * seq.next_u());
         if !is_finite_f32_point(displaced) {
             return false;
         }
-        pts.push(displaced);
+        verts.push(displaced);
     }
 
     if params.sm <= 0.0 {
-        pb.move_to(pts[0].x as f32, pts[0].y as f32);
-        let mut cur = pts[0];
-        for &p in &pts[1..] {
+        pb.move_to(verts[0].x as f32, verts[0].y as f32);
+        let mut cur = verts[0];
+        for &p in &verts[1..] {
             push_line_if_moved(pb, &mut cur, p);
         }
         pb.close();
         return true;
     }
 
-    let r = params.sm * 0.5;
-    let start = pts[0] + (pts[n - 1] - pts[0]) * r;
-    pb.move_to(start.x as f32, start.y as f32);
-    let mut cur = start;
-    for i in 0..n {
-        let prev = pts[(i + n - 1) % n];
-        let curr = pts[i];
-        let next = pts[(i + 1) % n];
-        let a = curr + (prev - curr) * r;
-        let b = curr + (next - curr) * r;
-        push_corner_quad(pb, &mut cur, a, curr, b);
+    let count = verts.len();
+    let mut cur = verts[count - 1].midpoint(verts[0]);
+    pb.move_to(cur.x as f32, cur.y as f32);
+    for i in 0..count {
+        let pi = verts[i];
+        let next = verts[(i + 1) % count];
+        let mid = pi.midpoint(next);
+        let a = pi + (cur - pi) * params.sm;
+        let b = pi + (mid - pi) * params.sm;
+        push_corner_quad(pb, &mut cur, a, pi, b);
+        push_line_if_moved(pb, &mut cur, mid);
     }
     pb.close();
     true
@@ -467,17 +412,17 @@ fn build_wavering_centerline(
     diagnostics: &mut Vec<(&'static str, String)>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<CenterlineOutcome> {
-    let (prepared_contours, _contour_res) = prepare_contours(base_path, budget)?;
+    let (prepared_contours, _contour_res) = prepare_wave_contours(base_path, budget)?;
     let prep_bytes = prepared_contours
         .len()
-        .checked_mul(std::mem::size_of::<(&[ContourSeg], bool, f64, usize)>())
+        .checked_mul(std::mem::size_of::<(&[WaveSeg], bool, f64, usize)>())
         .ok_or(DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,
             max: budget.limit_bytes() as u64,
         })?;
     let _prep_res = budget.try_reserve(prep_bytes)?;
-    let mut prepared: Vec<(&[ContourSeg], bool, f64, usize)> =
+    let mut prepared: Vec<(&[WaveSeg], bool, f64, usize)> =
         Vec::with_capacity(prepared_contours.len());
     let mut total_verts: usize = 0;
 
@@ -485,11 +430,8 @@ fn build_wavering_centerline(
         if contour.segs.is_empty() || contour.total_len <= POS_EPS {
             continue;
         }
-        let n_f = if contour.is_closed {
-            (contour.total_len / params.d).floor()
-        } else {
-            (contour.total_len / params.d + 1e-5).floor()
-        };
+        let ratio = f64::from(contour.total_len as f32) / f64::from(params.d_f32);
+        let n_f = ratio.round_ties_even().max(1.0);
         if !n_f.is_finite() || n_f > MAX_WAVE_VERTICES as f64 {
             diagnostics.push((
                 "StrokeLookNotDrawn",
@@ -543,21 +485,10 @@ fn build_wavering_centerline(
 
     let mut pb = PathBuilder::new();
     for (segs, is_closed, total_len, n) in &prepared {
-        notes.had_closed |= *is_closed;
-        notes.had_curve |= segs.iter().any(|seg| !seg.is_straight);
-        let count = segs.len();
-        for i in 0..count {
-            let next = (i + 1) % count;
-            if (*is_closed || i + 1 < count) && is_real_corner(segs[i].ends[1], segs[next].ends[0])
-            {
-                notes.had_corner = true;
-                break;
-            }
-        }
         let ok = if *is_closed {
-            build_closed_contour(&mut pb, segs, *total_len, params, *n, notes)
+            build_closed_contour(&mut pb, segs, *total_len, params, *n)
         } else {
-            build_open_contour(&mut pb, segs, *total_len, params, *n, notes)
+            build_open_contour(&mut pb, segs, *total_len, params, *n)
         };
         if !ok {
             diagnostics.push((
@@ -608,6 +539,7 @@ pub(crate) fn wavering_stroke_outline(
     stroke: &Stroke,
     open_shape: bool,
     dynamic: DynamicStroke,
+    stroke_seed: Option<u64>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<StrokeLookOutcome> {
     let mut diagnostics = Vec::new();
@@ -617,15 +549,15 @@ pub(crate) fn wavering_stroke_outline(
             diagnostics,
         });
     }
-    if !sequence::has_sequence() {
-        return Ok(StrokeLookOutcome {
-            outline: StrokeLookResult::FallbackEven,
-            diagnostics,
-        });
-    }
     let mut notes = WaveNotes::default();
-    let Some(params) = validate_params(stroke, open_shape, dynamic, &mut notes, &mut diagnostics)
-    else {
+    let Some(params) = validate_params(
+        stroke,
+        open_shape,
+        dynamic,
+        stroke_seed,
+        &mut notes,
+        &mut diagnostics,
+    ) else {
         return Ok(StrokeLookOutcome {
             outline: StrokeLookResult::FallbackEven,
             diagnostics,
@@ -701,9 +633,7 @@ pub(crate) fn stroke_look_outline(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<StrokeLookOutcome> {
     let has_var = look.has_variable_width();
-    let active_dynamic = look
-        .dynamic
-        .filter(|_| has_wavering_sequence() && look.has_wavering());
+    let active_dynamic = look.dynamic.filter(|_| look.has_wavering());
 
     match (has_var, active_dynamic) {
         (false, None) => Ok(StrokeLookOutcome {
@@ -727,7 +657,7 @@ pub(crate) fn stroke_look_outline(
             })
         }
         (false, Some(dynamic)) => {
-            wavering_stroke_outline(path, stroke, open_shape, dynamic, budget)
+            wavering_stroke_outline(path, stroke, open_shape, dynamic, look.stroke_seed, budget)
         }
         (true, Some(dynamic)) => {
             if !stroke.weight.is_finite() || stroke.weight <= 0.0 {
@@ -738,8 +668,14 @@ pub(crate) fn stroke_look_outline(
             }
             // Variable width ignores dashes and heads; let wavering draw them while reporting the ignored width.
             if !stroke.dash_pattern.is_empty() || CapShape::is_head(stroke.cap) {
-                let mut outcome =
-                    wavering_stroke_outline(path, stroke, open_shape, dynamic, budget)?;
+                let mut outcome = wavering_stroke_outline(
+                    path,
+                    stroke,
+                    open_shape,
+                    dynamic,
+                    look.stroke_seed,
+                    budget,
+                )?;
                 let reason = if !stroke.dash_pattern.is_empty() {
                     "the changing width of this stroke is ignored on dashed strokes; it is an even line"
                 } else {
@@ -753,9 +689,14 @@ pub(crate) fn stroke_look_outline(
 
             let mut diagnostics = Vec::new();
             let mut notes = WaveNotes::default();
-            let Some(params) =
-                validate_params(stroke, open_shape, dynamic, &mut notes, &mut diagnostics)
-            else {
+            let Some(params) = validate_params(
+                stroke,
+                open_shape,
+                dynamic,
+                look.stroke_seed,
+                &mut notes,
+                &mut diagnostics,
+            ) else {
                 let var = variable_width_stroke_outline(
                     path,
                     stroke,

@@ -2,7 +2,6 @@ use super::*;
 use crate::ir::{ColorRgba, CornerRadii, DynamicStroke, Effect, EffectKind, StrokeLook};
 use crate::layout::bounds::stroked_box;
 use crate::raster::display_list::PaintCmd;
-use crate::raster::paint::with_test_wavering_sequence;
 use crate::raster::svg_export::export_svg_with_budget;
 use crate::traits::AssetLookup;
 
@@ -12,11 +11,6 @@ impl AssetLookup for NoAssets {
         None
     }
 }
-
-const SAMPLE_SEQ: [f64; 16] = [
-    -0.405, 0.625, -0.325, -0.72, 0.04, 0.075, -0.63, -0.355, 0.805, -0.8, -0.285, -0.925, 0.27,
-    -0.05, -0.385, -0.98,
-];
 
 fn solid_black() -> Paint {
     Paint {
@@ -79,36 +73,88 @@ fn wv_vector(
 }
 
 #[test]
-fn wv_base_records_wiggled_outline_when_sequence_is_present() {
-    let (doc, node) = wv_vector("M 0 24 L 4.8 24", 2.0, 0.3, 0.8, 0.5);
-    with_test_wavering_sequence(&SAMPLE_SEQ, || {
-        let (dl, _) = record(&doc, &node);
-        assert!(
-            dl.diagnostics.is_empty(),
-            "straight wavering stroke within sequence should emit no diagnostics, got {:?}",
-            dl.diagnostics
-        );
-        let outline = match dl.commands.as_slice() {
-            [PaintCmd::FillPath { path, .. }] => dl.path(*path).expect("outline path"),
-            other => panic!("expected FillPath for wavering stroke, got {other:?}"),
-        };
-        let [x0, y0, x1, y1] = outline.bounds;
-        assert!(x0 > -1.0 && x0 < 0.0, "x0={x0}");
-        assert!((4.78..=5.8).contains(&x1), "x1={x1}");
-        assert!(y0 < 22.5, "expected wave to reach above 22.5, got y0={y0}");
-        assert!(y1 > 25.5, "expected wave to reach below 25.5, got y1={y1}");
-    });
+fn wv_base_records_wiggled_outline_with_no_diagnostics() {
+    let (doc, node) = wv_vector("M 0 24 L 96 24", 2.0, 0.3, 0.8, 0.5);
+    let (dl, _) = record(&doc, &node);
+    assert!(
+        dl.diagnostics.is_empty(),
+        "straight wavering stroke should emit no diagnostics, got {:?}",
+        dl.diagnostics
+    );
+    let outline = match dl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => dl.path(*path).expect("outline path"),
+        other => panic!("expected FillPath for wavering stroke, got {other:?}"),
+    };
+    let [x0, y0, x1, y1] = outline.bounds;
+    assert!(x0 > -1.0 && x0 < 0.0, "x0={x0}");
+    assert!((95.9..=97.5).contains(&x1), "x1={x1}");
+    assert!(y0 < 22.5, "expected wave to reach above 22.5, got y0={y0}");
+    assert!(y1 > 25.5, "expected wave to reach below 25.5, got y1={y1}");
 }
 
 #[test]
-fn without_sequence_keeps_even_stroke_and_existing_message() {
-    let (mut doc, node) = wv_vector("M 0 24 L 96 24", 2.0, 0.3, 0.8, 0.5);
+fn zero_wiggle_keeps_even_stroke_with_no_diagnostics() {
+    let (mut doc, node) = wv_vector("M 0 24 L 96 24", 2.0, 0.3, 0.0, 0.5);
     let (dl, _) = record(&doc, &node);
     assert!(
         matches!(dl.commands.as_slice(), [PaintCmd::StrokePath { .. }]),
-        "without sequence should emit even StrokePath, got {:?}",
+        "zero wiggle should emit even StrokePath, got {:?}",
         dl.commands
     );
+    assert!(dl.diagnostics.is_empty(), "diags={:?}", dl.diagnostics);
+    let page_id = NodeId::new("page");
+    doc.pages.push(crate::ir::PageMeta {
+        id: page_id.clone(),
+        name: "page".to_owned(),
+        background: None,
+        root_children: vec![node.id.clone()],
+    });
+    let svg = export_svg_with_budget(
+        &doc,
+        &page_id,
+        &ResolvedView::default(),
+        &NoAssets,
+        &Noop,
+        &Noop,
+        &RequestMemoryBudget::new(4 * 1024 * 1024),
+    )
+    .unwrap();
+    assert!(svg.diagnostics.is_empty(), "svg={:?}", svg.diagnostics);
+}
+
+#[test]
+fn layout_bounds_and_svg_export_hold_wavering_strokes() {
+    let (mut doc, node) = wv_vector("M 0 24 L 9.6 24", 2.0, 0.3, 4.0, 0.5);
+    let mut line = node.clone();
+    line.kind = NodeKind::Line;
+    line.height = 0.0;
+
+    // Zero wiggle keeps plain stroke bounds.
+    let mut still_line = line.clone();
+    still_line
+        .stroke_look
+        .as_mut()
+        .unwrap()
+        .dynamic
+        .as_mut()
+        .unwrap()
+        .wiggle = 0.0;
+    let even_line = stroked_box(&still_line, [0.0, 0.0, 9.6, 0.0], false);
+    assert!(
+        (even_line[1] - (-2.0)).abs() < 1e-3,
+        "even_line={even_line:?}"
+    );
+
+    // Active wavering expands bounds by wave amplitude + miter reach on all sides.
+    let wv_vec = stroked_box(&node, [0.0, 24.0, 9.6, 24.0], false);
+    assert!(wv_vec[1] <= 24.0 - 12.0 + 1e-3, "top={}", wv_vec[1]);
+    assert!(wv_vec[3] >= 24.0 + 12.0 - 1e-3, "bottom={}", wv_vec[3]);
+
+    let wv_line = stroked_box(&line, [0.0, 0.0, 9.6, 0.0], false);
+    assert!(wv_line[1] <= -12.0 + 1e-3, "line top={}", wv_line[1]);
+    assert!(wv_line[3] >= 12.0 - 1e-3, "line bottom={}", wv_line[3]);
+
+    // SVG export writes the filled wavering outline with zero diagnostics.
     let page_id = NodeId::new("page");
     doc.pages.push(crate::ir::PageMeta {
         id: page_id.clone(),
@@ -127,65 +173,12 @@ fn without_sequence_keeps_even_stroke_and_existing_message() {
     )
     .unwrap();
     assert!(
-        svg.diagnostics
-            .iter()
-            .any(|d| d.code == "StrokeLookNotDrawn"
-                && d.message == "the wavering of this stroke is not drawn yet; it is an even line"),
-        "expected existing undrawn message without sequence, got {:?}",
+        svg.diagnostics.is_empty(),
+        "svg diags={:?}",
         svg.diagnostics
     );
-}
-
-#[test]
-fn layout_bounds_and_svg_export_hold_wavering_strokes() {
-    let (mut doc, node) = wv_vector("M 0 24 L 9.6 24", 2.0, 0.3, 4.0, 0.5);
-    let mut line = node.clone();
-    line.kind = NodeKind::Line;
-    line.height = 0.0;
-
-    // Without sequence, bounds match the even stroke (no change to production layout bounds).
-    let even_line = stroked_box(&line, [0.0, 0.0, 9.6, 0.0], false);
-    assert!(
-        (even_line[1] - (-2.0)).abs() < 1e-3,
-        "even_line={even_line:?}"
-    );
-
-    with_test_wavering_sequence(&SAMPLE_SEQ, || {
-        // Active wavering expands bounds by wave amplitude + miter reach on all sides.
-        let wv_vec = stroked_box(&node, [0.0, 24.0, 9.6, 24.0], false);
-        assert!(wv_vec[1] <= 24.0 - 12.0 + 1e-3, "top={}", wv_vec[1]);
-        assert!(wv_vec[3] >= 24.0 + 12.0 - 1e-3, "bottom={}", wv_vec[3]);
-
-        let wv_line = stroked_box(&line, [0.0, 0.0, 9.6, 0.0], false);
-        assert!(wv_line[1] <= -12.0 + 1e-3, "line top={}", wv_line[1]);
-        assert!(wv_line[3] >= 12.0 - 1e-3, "line bottom={}", wv_line[3]);
-
-        // SVG export writes the filled wavering outline with zero diagnostics.
-        let page_id = NodeId::new("page");
-        doc.pages.push(crate::ir::PageMeta {
-            id: page_id.clone(),
-            name: "page".to_owned(),
-            background: None,
-            root_children: vec![node.id.clone()],
-        });
-        let svg = export_svg_with_budget(
-            &doc,
-            &page_id,
-            &ResolvedView::default(),
-            &NoAssets,
-            &Noop,
-            &Noop,
-            &RequestMemoryBudget::new(4 * 1024 * 1024),
-        )
-        .unwrap();
-        assert!(
-            svg.diagnostics.is_empty(),
-            "svg diags={:?}",
-            svg.diagnostics
-        );
-        assert!(svg.svg.contains("fill=\"#000000\""), "svg={}", svg.svg);
-        assert!(!svg.svg.contains("stroke-width="), "svg={}", svg.svg);
-    });
+    assert!(svg.svg.contains("fill=\"#000000\""), "svg={}", svg.svg);
+    assert!(!svg.svg.contains("stroke-width="), "svg={}", svg.svg);
 }
 
 #[test]
@@ -209,28 +202,26 @@ fn clip_reach_detects_wave_crossing_round_clip_frame() {
     doc.nodes.insert(frame.id.clone(), frame.clone());
     doc.nodes.insert(wave.id.clone(), wave);
 
-    with_test_wavering_sequence(&SAMPLE_SEQ, || {
-        let resolved = ResolvedView::default();
-        let noop = Noop;
-        let mut ctx = make_ctx(&doc, &resolved, &noop);
-        let roots = [(OccurrenceId::new("clip-frame"), NodeId::new("clip-frame"))];
-        record_children_with_masks(&mut ctx, &roots, Transform2D::identity(), None).unwrap();
-        let dl = ctx.finish();
-        // Wave reaches above y = 0 (out of clip-frame's [0..20]), so PushClip is retained and recorded.
-        assert!(
-            dl.commands
-                .iter()
-                .any(|c| matches!(c, PaintCmd::PushClip { .. })),
-            "expected PushClip when wave crosses rounded clip edge: {:?}",
-            dl.commands
-        );
-        assert!(
-            dl.commands
-                .iter()
-                .any(|c| matches!(c, PaintCmd::FillPath { .. })),
-            "expected FillPath for wavering stroke inside clip frame"
-        );
-    });
+    let resolved = ResolvedView::default();
+    let noop = Noop;
+    let mut ctx = make_ctx(&doc, &resolved, &noop);
+    let roots = [(OccurrenceId::new("clip-frame"), NodeId::new("clip-frame"))];
+    record_children_with_masks(&mut ctx, &roots, Transform2D::identity(), None).unwrap();
+    let dl = ctx.finish();
+    // Wave reaches above y = 0 (out of clip-frame's [0..20]), so PushClip is retained and recorded.
+    assert!(
+        dl.commands
+            .iter()
+            .any(|c| matches!(c, PaintCmd::PushClip { .. })),
+        "expected PushClip when wave crosses rounded clip edge: {:?}",
+        dl.commands
+    );
+    assert!(
+        dl.commands
+            .iter()
+            .any(|c| matches!(c, PaintCmd::FillPath { .. })),
+        "expected FillPath for wavering stroke inside clip frame"
+    );
 }
 
 #[cfg(feature = "gpu")]
@@ -297,30 +288,28 @@ fn wavering_strokes_with_shadow_match_between_whole_frame_and_slices() {
     doc.nodes.insert(straight.id.clone(), straight);
     doc.nodes.insert(curve.id.clone(), curve);
 
-    let dl = with_test_wavering_sequence(&SAMPLE_SEQ, || {
-        let resolved = ResolvedView::default();
-        let noop = Noop;
-        let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
-        let target_spec = resolve_standalone_target(&doc, &resolved, &board.id).unwrap();
-        let inputs = RecordInputs {
-            doc: &doc,
-            resolved: &resolved,
-            shaper: &noop,
-            icons: &noop,
-            prepared: None,
-            cosmic_shaper: None,
-            limits: DesignLimits::default(),
-            budget,
-        };
-        record_node_display_list(
-            inputs,
-            &target_spec,
-            Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
-            Some(1.0),
-        )
-        .unwrap()
-        .0
-    });
+    let resolved = ResolvedView::default();
+    let noop = Noop;
+    let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
+    let target_spec = resolve_standalone_target(&doc, &resolved, &board.id).unwrap();
+    let inputs = RecordInputs {
+        doc: &doc,
+        resolved: &resolved,
+        shaper: &noop,
+        icons: &noop,
+        prepared: None,
+        cosmic_shaper: None,
+        limits: DesignLimits::default(),
+        budget,
+    };
+    let dl = record_node_display_list(
+        inputs,
+        &target_spec,
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        Some(1.0),
+    )
+    .unwrap()
+    .0;
 
     let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     let pipes = GpuPipelines::new(&ctx.device);

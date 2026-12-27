@@ -14,8 +14,7 @@ use crate::raster::geometry::{
 };
 use crate::raster::paint::{
     CapShape, StrokeLookResult, active_wave_wiggle, build_arrow_caps_path_budgeted, dashes_of,
-    has_wavering_sequence, line_between_heads, node_has_active_wavering, stroke_look_outline,
-    wave_stroke_reach,
+    line_between_heads, node_has_active_wavering, stroke_look_outline, wave_stroke_reach,
 };
 use crate::raster::vector_outline::{
     mixes_caps_or_joins, path_text, straddling, stroke_with_vertex_styles,
@@ -518,9 +517,11 @@ impl<'a> SvgExportContext<'a> {
                 None => build_node_path(node, w, h)?,
             };
             let weight = thin.as_ref().map_or(stroke.weight, |thin| thin.weight);
-            if let Some(look) = node.stroke_look.as_deref().filter(|look| {
-                look.has_variable_width() || (has_wavering_sequence() && look.has_wavering())
-            }) && let Some(path) = &whole
+            if let Some(look) = node
+                .stroke_look
+                .as_deref()
+                .filter(|look| look.has_variable_width() || look.has_wavering())
+                && let Some(path) = &whole
             {
                 let open_shape = thin.is_some() || node.kind == NodeKind::Line || is_open_only;
                 let eff_stroke = Stroke {

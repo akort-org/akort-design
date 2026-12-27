@@ -105,6 +105,7 @@ impl<'d> Toucher<'d> {
 /// Turns single commands into extents for one viewport.
 pub(super) struct Scene<'d> {
     dl: &'d DisplayList,
+    viewport: Transform2D,
     eff_scale: f32,
     kernel: BlurKernel,
     /// Growth of a scene box on all sides that moves its pixel bounds by at least one pixel.
@@ -133,6 +134,7 @@ impl<'d> Scene<'d> {
             eff_scale.is_finite() && per_px.is_finite() && inverse.iter().all(|v| v.is_finite());
         usable.then_some(Self {
             dl,
+            viewport,
             eff_scale,
             kernel,
             per_px,

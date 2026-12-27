@@ -430,7 +430,7 @@ impl Frames {
                 is_progressive_layer = prog_layer.is_some();
                 let tex_layer = dl.texture_layer(command);
                 texture_read_reach =
-                    tex_layer.map_or(0, |spec| spec.read_reach_px(canvas.eff_scale));
+                    tex_layer.map_or(0, |spec| spec.read_reach_px(canvas.viewport_ts));
                 let blur_reach = isolated_layer_blur_px(
                     canvas.kernel,
                     *layer_blur_radius,
@@ -438,8 +438,8 @@ impl Frames {
                     canvas.eff_scale,
                 );
                 let tex_out_reach =
-                    tex_layer.map_or(0, |spec| spec.output_reach_px(canvas.eff_scale));
-                let reach = blur_reach.max(tex_out_reach);
+                    tex_layer.map_or(0, |spec| spec.output_reach_px(canvas.viewport_ts));
+                let reach = blur_reach.saturating_add(tex_out_reach);
                 let region = if bg_blurs.is_empty() {
                     let hint = bounds_hint.or_else(|| self.bounds.get(command));
                     let pad = 2 + reach;

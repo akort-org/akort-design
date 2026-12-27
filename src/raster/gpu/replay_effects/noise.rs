@@ -217,7 +217,7 @@ pub fn draw_textured_layer(
         return Ok(());
     }
     let ss = session.supersample.max(1);
-    let reach = spec.read_reach_px(session.eff_scale);
+    let reach = spec.read_reach_xy_px(session.viewport_ts);
     let area_origin = [
         dest_origin[0].wrapping_add_unsigned(area.min[0]),
         dest_origin[1].wrapping_add_unsigned(area.min[1]),

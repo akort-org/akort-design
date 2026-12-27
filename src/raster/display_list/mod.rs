@@ -758,6 +758,16 @@ impl DisplayListBuilder {
         )
     }
 
+    /// `TEXTURE` (`GRAIN`) specification attached to `cmd`, if any.
+    pub(crate) fn texture_layer(&self, cmd: usize) -> Option<TextureSpec> {
+        let key = u32::try_from(cmd).ok()?;
+        let at = self
+            .texture_layers
+            .binary_search_by_key(&key, |(idx, _)| *idx)
+            .ok()?;
+        Some(self.texture_layers[at].1)
+    }
+
     /// Mirrors `SurfaceStack::has_active_clip`: is a clip open on the current surface?
     pub(crate) fn has_active_clip(&self) -> bool {
         self.open_clips > 0

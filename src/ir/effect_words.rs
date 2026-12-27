@@ -584,8 +584,8 @@ impl TextureEffect {
         None
     }
 
-    /// Worst-case source read reach in design units (`1.24 * radius`, capped); `0` for invalid size or radius.
-    pub fn read_reach(self) -> f64 {
+    /// Worst-case `[dx, dy]` source read reach under `ts`; `[0, 0]` for invalid size or radius.
+    pub fn read_reach_xy(self, ts: crate::ir::Transform2D) -> [f64; 2] {
         if !self.radius.is_finite()
             || self.radius <= 0.0
             || !self.size[0].is_finite()
@@ -593,21 +593,17 @@ impl TextureEffect {
             || self.size[0] <= 0.0
             || self.size[1] <= 0.0
         {
-            return 0.0;
+            return [0.0, 0.0];
         }
-        crate::raster::exact::noise_field::TEXTURE_REACH_FACTOR
-            * f64::from(
-                self.radius
-                    .min(crate::raster::exact::noise_field::MAX_TEXTURE_RADIUS),
-            )
+        crate::raster::exact::noise_field::texture_reach_xy(ts, self.radius)
     }
 
-    /// Worst-case output spill outside the node in design units (`0` when `clip_to_shape`).
-    pub fn output_reach(self) -> f64 {
+    /// Worst-case `[dx, dy]` output spill outside the node under `ts` (`[0, 0]` when `clip_to_shape`).
+    pub fn output_reach_xy(self, ts: crate::ir::Transform2D) -> [f64; 2] {
         if self.clip_to_shape {
-            0.0
+            [0.0, 0.0]
         } else {
-            self.read_reach()
+            self.read_reach_xy(ts)
         }
     }
 
@@ -642,20 +638,26 @@ pub fn is_texture_effect(kind: &EffectKind) -> bool {
     matches!(kind, EffectKind::Exotic { kind, .. } if kind == "GRAIN")
 }
 
-/// Active unclipped `TEXTURE` (`GRAIN`) reach in design units (`1.24 * radius`), or `0` when disabled or clipped.
-pub fn active_texture_output_reach(kind: &EffectKind) -> f64 {
+/// Active unclipped `TEXTURE` (`GRAIN`) `[dx, dy]` reach under `ts`, or `[0, 0]` when disabled or clipped.
+pub fn active_texture_output_reach_xy(kind: &EffectKind, ts: crate::ir::Transform2D) -> [f64; 2] {
     if !crate::raster::exact::noise_field::noise_and_texture_enabled() {
-        return 0.0;
+        return [0.0, 0.0];
     }
-    TextureEffect::of(kind).map_or(0.0, TextureEffect::output_reach)
+    TextureEffect::of(kind).map_or([0.0, 0.0], |t| t.output_reach_xy(ts))
 }
 
-/// Active `TEXTURE` (`GRAIN`) source read reach in design units (`1.24 * radius`), or `0` when disabled.
-pub fn active_texture_read_reach(kind: &EffectKind) -> f64 {
+/// Active `TEXTURE` (`GRAIN`) `[dx, dy]` source read reach under `ts`, or `[0, 0]` when disabled.
+pub fn active_texture_read_reach_xy(kind: &EffectKind, ts: crate::ir::Transform2D) -> [f64; 2] {
     if !crate::raster::exact::noise_field::noise_and_texture_enabled() {
-        return 0.0;
+        return [0.0, 0.0];
     }
-    TextureEffect::of(kind).map_or(0.0, TextureEffect::read_reach)
+    TextureEffect::of(kind).map_or([0.0, 0.0], |t| t.read_reach_xy(ts))
+}
+
+/// Active unclipped `TEXTURE` (`GRAIN`) reach in design units (`1.24 * radius`), or `0` when disabled or clipped.
+pub fn active_texture_output_reach(kind: &EffectKind) -> f64 {
+    let [rx, ry] = active_texture_output_reach_xy(kind, crate::ir::Transform2D::identity());
+    rx.max(ry)
 }
 
 /// What to call an effect without a type of its own in a message.

@@ -67,6 +67,8 @@ pub(super) fn drawn_bounds(
     });
     let mut all = Extent::exact(&transform, own).union(content);
     let mut layer_blur = 0.0_f64;
+    let mut tex_reach_x = 0.0_f64;
+    let mut tex_reach_y = 0.0_f64;
     for effect in node.effects.iter().filter(|effect| effect.visible) {
         match &effect.kind {
             EffectKind::DropShadow {
@@ -94,16 +96,18 @@ pub(super) fn drawn_bounds(
                     layer_blur =
                         layer_blur.max(widest_blur(pb.max_radius()) * std::f64::consts::SQRT_2);
                 }
-                let tex_reach = crate::ir::active_texture_output_reach(&effect.kind);
-                if tex_reach > 0.0 {
-                    layer_blur = layer_blur.max(tex_reach);
-                }
+                let [tx, ty] = crate::ir::active_texture_output_reach_xy(&effect.kind, transform);
+                tex_reach_x += tx;
+                tex_reach_y += ty;
             }
             EffectKind::InnerShadow { .. } | EffectKind::BackgroundBlur { .. } => {}
         }
     }
-    match all.grown(layer_blur) {
+    let gx = layer_blur + tex_reach_x;
+    let gy = layer_blur + tex_reach_y;
+    match all {
         Extent::Known([x0, y0, x1, y1]) => {
+            let [x0, y0, x1, y1] = [x0 - gx, y0 - gy, x1 + gx, y1 + gy];
             let [x, y, w, h] = [x0, y0, x1 - x0, y1 - y0].map(|v| v as f32);
             (x, y, w, h)
         }

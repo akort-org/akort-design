@@ -195,8 +195,9 @@ impl Scene<'_> {
                     );
                     let tex_reach = dl
                         .texture_layer(command)
-                        .map_or(0, |tex| tex.output_reach_px(self.eff_scale));
-                    layer.blur = self.px(f64::from(blur_reach.max(tex_reach)) + REGION_PAD_PX);
+                        .map_or(0, |tex| tex.output_reach_px(self.viewport));
+                    layer.blur =
+                        self.px(f64::from(blur_reach.saturating_add(tex_reach)) + REGION_PAD_PX);
                     for (slot, spec) in bg_blurs.iter().enumerate() {
                         let prog = dl.progressive_bg_blur(command, slot);
                         layer.outside = layer.outside.union(self.background_blur(spec, prog));

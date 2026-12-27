@@ -56,22 +56,23 @@ fn clamp_f64_to_i64(value: f64) -> i64 {
 pub(crate) fn aligned_texture_source_box(
     dest_origin: [i32; 2],
     dest_size: [u32; 2],
-    reach: u32,
+    reach: [u32; 2],
     ss: u32,
     viewport_ts: crate::ir::Transform2D,
     content_hint: Option<[f32; 4]>,
 ) -> ([i32; 2], [u32; 2]) {
-    let r = i64::from(reach);
+    let rx = i64::from(reach[0]);
+    let ry = i64::from(reach[1]);
     let align_down = |v: i64| -> i64 { if ss == 2 { v & !1 } else { v } };
     let align_up = |v: i64| -> i64 { if ss == 2 { v.saturating_add(1) & !1 } else { v } };
-    let mut sx0 = i64::from(dest_origin[0]).saturating_sub(r);
-    let mut sy0 = i64::from(dest_origin[1]).saturating_sub(r);
+    let mut sx0 = i64::from(dest_origin[0]).saturating_sub(rx);
+    let mut sy0 = i64::from(dest_origin[1]).saturating_sub(ry);
     let mut sx1 = i64::from(dest_origin[0])
         .saturating_add(i64::from(dest_size[0]))
-        .saturating_add(r);
+        .saturating_add(rx);
     let mut sy1 = i64::from(dest_origin[1])
         .saturating_add(i64::from(dest_size[1]))
-        .saturating_add(r);
+        .saturating_add(ry);
     if let Some(hint) = content_hint.and_then(SceneBoundsLtrb::from_ltrb) {
         if hint.is_empty() {
             return ([0, 0], [0, 0]);
@@ -320,7 +321,7 @@ impl CpuTinySkiaBackend<'_> {
         };
         let corner = view.frame.texel();
         let ss = self.supersample.max(1);
-        let reach = spec.read_reach_px(self.eff_scale);
+        let reach = spec.read_reach_xy_px(view.canvas_viewport());
         let (src_origin, src_size) = aligned_texture_source_box(
             [corner[0], corner[1].wrapping_add_unsigned(top)],
             [width, bottom - top],
@@ -479,7 +480,7 @@ mod tests {
         let (origin, size) = aligned_texture_source_box(
             [0, 0],
             [80, 80],
-            8,
+            [8, 8],
             2,
             vp,
             Some([-40.0, -40.0, -10.0, -10.0]),
@@ -491,7 +492,7 @@ mod tests {
         let (pos_origin, pos_size) = aligned_texture_source_box(
             [0, 0],
             [200, 200],
-            8,
+            [8, 8],
             1,
             Transform2D::identity(),
             Some([50.0, 50.0, 70.0, 70.0]),
@@ -503,7 +504,7 @@ mod tests {
         let (_, huge_size) = aligned_texture_source_box(
             [i32::MIN, i32::MIN],
             [16, 16],
-            100,
+            [100, 100],
             2,
             Transform2D::identity(),
             Some([-1.0e30, -1.0e30, 1.0e30, 1.0e30]),

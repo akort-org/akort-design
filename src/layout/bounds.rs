@@ -389,6 +389,8 @@ pub(crate) fn compute_ink_render_bounds(
     let mut r_max_y = base_max_y;
 
     let mut max_layer_blur = 0.0_f32;
+    let mut tex_reach_x = 0.0_f64;
+    let mut tex_reach_y = 0.0_f64;
     for effect in node.effects.iter().filter(|e| e.visible) {
         match &effect.kind {
             EffectKind::DropShadow {
@@ -416,10 +418,10 @@ pub(crate) fn compute_ink_render_bounds(
                 {
                     max_layer_blur = max_layer_blur.max(sanitize_non_neg(pb.max_radius()));
                 }
-                let tex_reach = crate::ir::active_texture_output_reach(&effect.kind) as f32;
-                if tex_reach > 0.0 {
-                    max_layer_blur = max_layer_blur.max(tex_reach);
-                }
+                let [tx, ty] =
+                    crate::ir::active_texture_output_reach_xy(&effect.kind, world_transform);
+                tex_reach_x += tx;
+                tex_reach_y += ty;
             }
             EffectKind::InnerShadow { .. } | EffectKind::BackgroundBlur { .. } => {}
         }
@@ -436,11 +438,15 @@ pub(crate) fn compute_ink_render_bounds(
         }
     }
 
-    if max_layer_blur > 0.0 {
-        r_min_x -= max_layer_blur;
-        r_min_y -= max_layer_blur;
-        r_max_x += max_layer_blur;
-        r_max_y += max_layer_blur;
+    let pad_x = max_layer_blur + tex_reach_x as f32;
+    let pad_y = max_layer_blur + tex_reach_y as f32;
+    if pad_x > 0.0 {
+        r_min_x -= pad_x;
+        r_max_x += pad_x;
+    }
+    if pad_y > 0.0 {
+        r_min_y -= pad_y;
+        r_max_y += pad_y;
     }
 
     (

@@ -197,9 +197,18 @@ impl<'a> CpuTinySkiaBackend<'a> {
         kept_rows: Range<u32>,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<()> {
+        let vp = Transform2D {
+            m00: params.viewport_ts.sx,
+            m01: params.viewport_ts.kx,
+            m02: params.viewport_ts.tx,
+            m10: params.viewport_ts.ky,
+            m11: params.viewport_ts.sy,
+            m12: params.viewport_ts.ty,
+        };
         self.visible_rows = Some(VisibleRows::for_band(
             display_list,
             kept_rows,
+            vp,
             params.eff_scale,
             self.look.kernel,
         ));

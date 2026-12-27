@@ -49,6 +49,20 @@ pub const CH_A: u32 = 3;
 /// Worst-case displacement reach of 3-octave Perlin `(N - 0.5)` is `1.24 * radius` design units.
 pub const TEXTURE_REACH_FACTOR: f64 = 1.24;
 
+/// Worst-case `[dx, dy]` displacement reach of a `TEXTURE` effect under transform `ts`.
+pub fn texture_reach_xy(ts: Transform2D, radius: f32) -> [f64; 2] {
+    if !radius.is_finite() || radius <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let r = TEXTURE_REACH_FACTOR * f64::from(radius.min(MAX_TEXTURE_RADIUS));
+    let rx = r * (f64::from(ts.m00).abs() + f64::from(ts.m01).abs());
+    let ry = r * (f64::from(ts.m10).abs() + f64::from(ts.m11).abs());
+    [
+        if rx.is_finite() { rx } else { 0.0 },
+        if ry.is_finite() { ry } else { 0.0 },
+    ]
+}
+
 /// Maximum magnitude of `(u, v)` before octave scaling (`4 * MAX_LATTICE_COORD == 2^23`, exact in both `f32` and `i32`).
 pub const MAX_LATTICE_COORD: f32 = 2_097_152.0;
 

@@ -316,8 +316,8 @@ pub fn push_isolated_layer(
         );
         let tex_reach = layer
             .texture_spec
-            .map_or(0, |spec| spec.output_reach_px(session.eff_scale));
-        let reach = blur_reach.max(tex_reach);
+            .map_or(0, |spec| spec.output_reach_px(session.viewport_ts));
+        let reach = blur_reach.saturating_add(tex_reach);
         let Some(whole) = layer_region(session, layer.bounds_hint, 2 + reach)? else {
             return Ok(false);
         };

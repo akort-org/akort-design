@@ -28,6 +28,7 @@ impl VisibleRows {
     pub(super) fn for_band(
         dl: &DisplayList,
         kept: Range<u32>,
+        viewport_ts: Transform2D,
         eff_scale: f32,
         kernel: BlurKernel,
     ) -> Self {
@@ -68,8 +69,8 @@ impl VisibleRows {
                     );
                     let tex = dl
                         .texture_layer(idx)
-                        .map_or(0, |spec| spec.read_reach_px(eff_scale));
-                    let own = layer.max(tex);
+                        .map_or(0, |spec| spec.read_reach_xy_px(viewport_ts)[1]);
+                    let own = layer.saturating_add(tex);
                     blurs + if own > 0 { i64::from(own) + 1 } else { 0 }
                 }
                 _ => 0,
@@ -107,6 +108,7 @@ impl CpuTinySkiaBackend<'_> {
         self.visible_rows = Some(VisibleRows::for_band(
             dl,
             rows,
+            view.canvas_viewport(),
             self.eff_scale,
             self.look.kernel,
         ));
@@ -189,8 +191,8 @@ impl CpuTinySkiaBackend<'_> {
                 );
                 let tex_grow = dl
                     .texture_layer(idx)
-                    .map_or(0, |spec| spec.output_reach_px(self.eff_scale));
-                let grow = blur_grow.max(tex_grow) + 2;
+                    .map_or(0, |spec| spec.output_reach_xy_px(view.canvas_viewport())[1]);
+                let grow = blur_grow.saturating_add(tex_grow) + 2;
                 self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {

@@ -1,7 +1,8 @@
 //! Display-list specifications for Figma `NOISE` and `TEXTURE` (`GRAIN`) effects.
 
 use crate::ir::{BlendMode, ColorRgba, Transform2D};
-use crate::raster::exact::noise_field::{MAX_TEXTURE_RADIUS, NoiseKind, TEXTURE_REACH_FACTOR};
+use crate::layout::compose_transform2d;
+use crate::raster::exact::noise_field::{MAX_TEXTURE_RADIUS, NoiseKind, texture_reach_xy};
 
 /// One `NOISE` pass applied `SRC_ATOP` over the current isolated layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,22 +38,42 @@ impl TextureSpec {
         }
     }
 
-    /// Maximum canvas-texel distance from which displacement may pull source pixels.
-    pub fn read_reach_px(self, eff_scale: f32) -> u32 {
+    /// Maximum `[dx, dy]` canvas-texel distance from which displacement may pull source pixels under `viewport_ts`.
+    pub fn read_reach_xy_px(self, viewport_ts: Transform2D) -> [u32; 2] {
         let r = self.effective_radius();
-        if r <= 0.0 || !eff_scale.is_finite() || eff_scale <= 0.0 {
-            return 0;
+        if r <= 0.0 {
+            return [0, 0];
         }
-        let reach = TEXTURE_REACH_FACTOR * f64::from(r) * f64::from(eff_scale);
-        (reach.ceil() as u64).min(1 << 24) as u32 + 2
+        let canvas_from_node = compose_transform2d(viewport_ts, self.transform);
+        let [rx, ry] = texture_reach_xy(canvas_from_node, r);
+        let to_px = |v: f64| {
+            if !v.is_finite() || v <= 0.0 {
+                0
+            } else {
+                (v.ceil() as u64).min(1 << 24) as u32 + 2
+            }
+        };
+        [to_px(rx), to_px(ry)]
     }
 
-    /// Maximum canvas-texel expansion outside the undisplaced shape (`0` when `clip_to_shape`).
-    pub fn output_reach_px(self, eff_scale: f32) -> u32 {
+    /// Scalar canvas-texel read reach (`max(dx, dy)`) under `viewport_ts`.
+    pub fn read_reach_px(self, viewport_ts: Transform2D) -> u32 {
+        let [rx, ry] = self.read_reach_xy_px(viewport_ts);
+        rx.max(ry)
+    }
+
+    /// Maximum `[dx, dy]` canvas-texel expansion outside the undisplaced shape (`[0, 0]` when `clip_to_shape`).
+    pub fn output_reach_xy_px(self, viewport_ts: Transform2D) -> [u32; 2] {
         if self.clip_to_shape {
-            0
+            [0, 0]
         } else {
-            self.read_reach_px(eff_scale)
+            self.read_reach_xy_px(viewport_ts)
         }
+    }
+
+    /// Scalar canvas-texel expansion outside the undisplaced shape (`0` when `clip_to_shape`).
+    pub fn output_reach_px(self, viewport_ts: Transform2D) -> u32 {
+        let [rx, ry] = self.output_reach_xy_px(viewport_ts);
+        rx.max(ry)
     }
 }

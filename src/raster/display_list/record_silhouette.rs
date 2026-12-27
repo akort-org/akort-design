@@ -649,7 +649,13 @@ pub(super) fn record_silhouette(
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius, ..
             } => {
-                let note = layer_blur_radius.map(|_| "a blurred layer counts as a sharp one");
+                let note = if layer_blur_radius.is_some() {
+                    Some("a blurred layer counts as a sharp one")
+                } else if builder.texture_layer(idx).is_some() {
+                    Some("a textured layer counts as its undisplaced outline")
+                } else {
+                    None
+                };
                 found.open.push(Scope {
                     note,
                     ..Scope::new(Cut::Nothing)

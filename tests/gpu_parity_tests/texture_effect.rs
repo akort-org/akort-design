@@ -551,3 +551,97 @@ fn texture_negative_scene_coords_moved_onto_canvas_renders_and_matches() {
         "expected NoiseEffectClamped diagnostic when GPU canvas mapping refused, got {refused_diags:?}"
     );
 }
+
+#[test]
+fn texture_scaled_stacked_unclipped_matches_padded_board_and_reports_ancestor_shadow() {
+    if !require_gpu_or_skip(
+        "texture_scaled_stacked_unclipped_matches_padded_board_and_reports_ancestor_shadow",
+    ) {
+        return;
+    }
+    with_noise_and_texture_enabled(true, || {
+        // Two stacked unclipped textures (radius 6.25 each -> sum 12.5, reach 1.24*12.5 = 15.5) under scale(4, 2)
+        // give exact integer crop reach (62, 31) so standalone export matches the padded board crop byte-for-byte.
+        let mk_scaled_rect = |x: f32, y: f32| {
+            let mut r = filled(
+                "scaled_tex",
+                NodeKind::Rectangle,
+                [0.0, 0.0, 20.0, 20.0],
+                [0.1, 0.2, 0.85, 1.0],
+            );
+            r.transform = Transform2D {
+                m00: 4.0,
+                m11: 2.0,
+                m02: x,
+                m12: y,
+                ..Transform2D::identity()
+            };
+            r.effects.push(texture_effect([4.0, 4.0], 6.25, false));
+            r.effects.push(texture_effect([4.0, 4.0], 6.25, false));
+            r
+        };
+
+        // 1. Standalone export vs padded board: exact byte-for-byte crop equality and zero clipped pixels.
+        let standalone_rect = mk_scaled_rect(0.0, 0.0);
+        let standalone_id = standalone_rect.id.clone();
+        let mut solo_scene = Scene::board(240.0, 200.0, vec![standalone_rect]);
+        solo_scene.root = standalone_id;
+        let (solo_gpu, _solo_cpu) = assert_parity("texture-scaled-stacked-solo", &solo_scene);
+        assert_eq!(
+            (solo_gpu.image.width, solo_gpu.image.height),
+            (20 * 4 + 2 * 62, 20 * 2 + 2 * 31),
+            "expected standalone crop 204x102"
+        );
+
+        let board_rect = mk_scaled_rect(80.0, 50.0);
+        let board_scene = Scene::board(240.0, 140.0, vec![board_rect]);
+        let (board_gpu, _board_cpu) = assert_parity("texture-scaled-stacked-board", &board_scene);
+
+        let board_crop = crop_rect(
+            &board_gpu.image.pixels,
+            board_gpu.image.width,
+            80 - 62,
+            50 - 31,
+            solo_gpu.image.width,
+            solo_gpu.image.height,
+        );
+        assert_eq!(
+            solo_gpu.image.pixels, board_crop,
+            "standalone scaled stacked texture export must match padded board crop byte-for-byte"
+        );
+
+        // 2. Ancestor DropShadow over a textured child must report the undisplaced-outline approximation diagnostic.
+        let mut child = filled(
+            "child",
+            NodeKind::Rectangle,
+            [16.0, 16.0, 32.0, 32.0],
+            [0.2, 0.4, 0.8, 1.0],
+        );
+        child.effects.push(texture_effect([4.0, 4.0], 6.0, false));
+        let mut parent = node("parent", NodeKind::Frame, [8.0, 8.0, 64.0, 64.0]);
+        parent.children = vec![child.id.clone()];
+        parent.effects.push(Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::DropShadow {
+                color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
+                offset_x: 4.0,
+                offset_y: 4.0,
+                radius: 4.0,
+                spread: 0.0,
+                show_shadow_behind_node: true,
+            },
+        });
+        let mut sh_scene = Scene::board(96.0, 96.0, vec![parent]);
+        sh_scene.doc.nodes.insert(child.id.clone(), child);
+        let sh_out = sh_scene.render(RenderBackend::Gpu);
+        assert!(
+            sh_out
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("textured layer")),
+            "expected ancestor shadow approximation diagnostic for textured child, got {:?}",
+            sh_out.diagnostics
+        );
+    });
+}

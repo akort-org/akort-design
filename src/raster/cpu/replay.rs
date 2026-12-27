@@ -221,7 +221,8 @@ impl CpuTinySkiaBackend<'_> {
                     }
                     let prog = dl.progressive_layer_blur(idx);
                     let tex = dl.texture_layer(idx);
-                    let tex_reach = tex.map_or(0, |spec| spec.output_reach_px(self.eff_scale));
+                    let tex_reach =
+                        tex.map_or(0, |spec| spec.output_reach_px(view.canvas_viewport()));
                     let pushed = self.push_isolated_layer(
                         &mut surfaces,
                         (idx, *opacity),

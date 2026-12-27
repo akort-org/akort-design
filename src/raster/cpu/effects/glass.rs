@@ -66,7 +66,8 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(());
         };
         let lattice = GlassLattice::new(spec.params, f64::from(self.eff_scale));
-        let taps = lattice.tent_taps();
+        let taps_h = lattice.tent_taps();
+        let taps_v = lattice.tent_taps_v();
         let on_root = |axis: usize, [lo, hi]: [i64; 2]| {
             corner[axis].saturating_add(lo as i32)..corner[axis].saturating_add(hi as i32)
         };
@@ -108,8 +109,9 @@ impl CpuTinySkiaBackend<'_> {
                 continue;
             }
             let cell_y = lattice.cell_range(i64::from(ty), y_lo..y_hi, max_disp[1] + 2.0);
-            let pic_y = lattice.picture_range(cell_y.clone(), &taps);
-            if cell_y.is_empty() || pic_y.is_empty() {
+            let half_y = lattice.half_y_range(cell_y.clone(), &taps_v);
+            let pic_y = lattice.picture_y_range(half_y.clone());
+            if cell_y.is_empty() || half_y.is_empty() || pic_y.is_empty() {
                 continue;
             }
             for tx in tiles_x.clone() {
@@ -119,7 +121,7 @@ impl CpuTinySkiaBackend<'_> {
                     continue;
                 }
                 let cell_x = lattice.cell_range(i64::from(tx), x_lo..x_hi, max_disp[0] + 2.0);
-                let pic_x = lattice.picture_range(cell_x.clone(), &taps);
+                let pic_x = lattice.picture_range(cell_x.clone(), &taps_h);
                 if cell_x.is_empty() || pic_x.is_empty() {
                     continue;
                 }
@@ -129,9 +131,11 @@ impl CpuTinySkiaBackend<'_> {
                     view,
                     [tx, ty],
                     [cell_x.clone(), cell_y.clone()],
+                    half_y.clone(),
                     [pic_x, pic_y.clone()],
                     lattice,
-                    &taps,
+                    &taps_h,
+                    &taps_v,
                 )?;
                 let cell_size = [cell_x.len(), cell_y.len()];
                 let cell_origin = [cell_x.start, cell_y.start];
@@ -266,18 +270,21 @@ impl CpuTinySkiaBackend<'_> {
         view: ReplayView,
         tile: [i32; 2],
         cells: [Range<i32>; 2],
+        half_y: Range<i32>,
         pic: [Range<i32>; 2],
         lattice: GlassLattice,
-        taps: &[GlassTentTap],
+        taps_h: &[GlassTentTap],
+        taps_v: &[GlassTentTap],
     ) -> DesignResult<Vec<Vec<[u8; 4]>>> {
         let [pic_w, pic_h] = pic.each_ref().map(|r| r.len() as u32);
         let [cell_w, cell_h] = cells.each_ref().map(|r| r.len());
+        let half_h = half_y.len();
         let pass_count = self.passes.range().len();
         let cell_bytes = cell_w
             .saturating_mul(cell_h)
             .saturating_mul(pass_count)
             .saturating_mul(4);
-        let half_bytes = cell_w.saturating_mul(pic_h as usize).saturating_mul(4);
+        let half_bytes = cell_w.saturating_mul(half_h).saturating_mul(4);
         let _work_res = self.try_reserve_evicting(cell_bytes.saturating_add(half_bytes))?;
         let mut out = Vec::with_capacity(pass_count);
         let outside = (self.eff_scale, self.passes, self.visible_rows.take());
@@ -323,19 +330,19 @@ impl CpuTinySkiaBackend<'_> {
                 let half = blur_direct_h(
                     src,
                     [pic_w as usize, pic_h as usize],
-                    pic[0].start,
-                    cells[0].start,
-                    cell_w,
-                    taps,
+                    [pic[0].start, pic[1].start],
+                    [cells[0].start, half_y.start],
+                    [cell_w, half_h],
+                    taps_h,
                     self.rounding,
                 );
                 let blurred = blur_direct_v(
                     &half,
-                    [cell_w, pic_h as usize],
-                    pic[1].start,
+                    [cell_w, half_h],
+                    half_y.start,
                     cells[1].start,
                     cell_h,
-                    taps,
+                    taps_v,
                     self.rounding,
                 );
                 out.push(blurred);

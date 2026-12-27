@@ -90,18 +90,22 @@ fn gb_src_bytes(at: vec2<i32>, s: u32) -> vec4<u32> {
 }
 
 fn blur_direct_h_sample(cell: vec2<i32>, s: u32) -> vec4<f32> {
-    let k = gb.dst_origin.x + cell.x;
-    let sy = gb.dst_origin.y + cell.y - gb.src_offset.y;
+    let kx = gb.dst_origin.x + cell.x;
+    let ky = gb.dst_origin.y + cell.y;
+    let qy0 = 2 * ky - gb.src_offset.y;
+    let qy1 = qy0 + 1;
     var sum = vec4<f32>(0.0);
     for (var i = 0u; i < gb.tap_count; i++) {
         let tap = gb_taps[i];
-        let q0 = 2 * k + tap.offset - gb.src_offset.x;
-        let near = gb_src_bytes(vec2<i32>(q0, sy), s);
-        var far = vec4<u32>(0u);
+        let qx0 = 2 * kx + tap.offset - gb.src_offset.x;
+        let inv_x = GLASS_SHARE_ONE - tap.share;
+        var top = gb_src_bytes(vec2<i32>(qx0, qy0), s) * inv_x;
+        var bot = gb_src_bytes(vec2<i32>(qx0, qy1), s) * inv_x;
         if tap.share > 0u {
-            far = gb_src_bytes(vec2<i32>(q0 + 1, sy), s);
+            top += gb_src_bytes(vec2<i32>(qx0 + 1, qy0), s) * tap.share;
+            bot += gb_src_bytes(vec2<i32>(qx0 + 1, qy1), s) * tap.share;
         }
-        let parts = (near * (GLASS_SHARE_ONE - tap.share) + far * tap.share) * GLASS_SHARE_ONE;
+        let parts = (top + bot) * (GLASS_SHARE_ONE / 2u);
         let term = unfused(sampled(parts, gb.is_export) * tap.weight);
         sum = unfused(sum + term);
     }
@@ -132,7 +136,7 @@ fn fs_glass_blur_v(
     var sum = vec4<f32>(0.0);
     for (var i = 0u; i < gb.tap_count; i++) {
         let tap = gb_taps[i];
-        let q0 = 2 * k + tap.offset - gb.src_offset.y;
+        let q0 = k + tap.offset - gb.src_offset.y;
         let near = gb_src_bytes(vec2<i32>(cell.x, q0), s);
         var far = vec4<u32>(0u);
         if tap.share > 0u {

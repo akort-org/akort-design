@@ -102,17 +102,13 @@ impl GlassLattice {
         ]
     }
 
-    /// Direct `2n -> n` pair-tap tent kernel matching `verify_all.py`.
-    pub fn tent_taps(self) -> Vec<GlassTentTap> {
+    /// Raw `(offset_in_cells, normalized_weight)` pairs of the pair-tap tent kernel.
+    fn raw_tent_taps(self) -> Vec<(f64, f64)> {
         let r = self.r_tent;
         let wf = |i: i64| (r - i as f64).max(0.0);
         let center = wf(0);
         if center <= 0.0 {
-            return vec![GlassTentTap {
-                offset: 0,
-                share: SHARE_ONE / 2,
-                weight: 1.0,
-            }];
+            return vec![(0.0, 1.0)];
         }
         let mut raw = vec![(0.0_f64, center)];
         let mut i = 1_i64;
@@ -126,7 +122,13 @@ impl GlassLattice {
             i += 2;
         }
         let wsum: f64 = raw.iter().map(|(_, w)| *w).sum();
-        raw.into_iter()
+        raw.into_iter().map(|(off, w)| (off, w / wsum)).collect()
+    }
+
+    /// Direct `2n -> n` horizontal pair-tap tent kernel matching `verify_all.py`.
+    pub fn tent_taps(self) -> Vec<GlassTentTap> {
+        self.raw_tent_taps()
+            .into_iter()
             .map(|(off, w)| {
                 let delta = 0.5 + 2.0 * off;
                 let mut base = delta.floor() as i32;
@@ -139,7 +141,28 @@ impl GlassLattice {
                 GlassTentTap {
                     offset: base,
                     share,
-                    weight: (w / wsum) as f32,
+                    weight: w as f32,
+                }
+            })
+            .collect()
+    }
+
+    /// Direct `n -> n` vertical pair-tap tent kernel read after the horizontal pass reduces `2n × 2n -> n × n`.
+    pub fn tent_taps_v(self) -> Vec<GlassTentTap> {
+        self.raw_tent_taps()
+            .into_iter()
+            .map(|(off, w)| {
+                let mut base = off.floor() as i32;
+                let mut share =
+                    ((off - f64::from(base)) * f64::from(SHARE_ONE) + 0.5).floor() as u32;
+                if share >= SHARE_ONE {
+                    base += 1;
+                    share = 0;
+                }
+                GlassTentTap {
+                    offset: base,
+                    share,
+                    weight: w as f32,
                 }
             })
             .collect()
@@ -164,7 +187,7 @@ impl GlassLattice {
         start..end
     }
 
-    /// Range of `2n` picture texels in `0..2*n_cap` read when blurring `cells`.
+    /// Range of `2n` picture X-texels in `0..2*n_cap` read when horizontally blurring `cells`.
     pub fn picture_range(self, cells: Range<i32>, taps: &[GlassTentTap]) -> Range<i32> {
         if cells.is_empty() {
             return 0..0;
@@ -178,6 +201,34 @@ impl GlassLattice {
         let limit = (2 * self.n_cap) as i32;
         let start = (2 * cells.start + min_off).clamp(0, limit);
         let end = (2 * (cells.end - 1) + max_off + 1).clamp(start, limit);
+        start..end
+    }
+
+    /// Range of intermediate `n`-cell rows in `0..n_cap` read by the vertical `n -> n` pass for `cells_y`.
+    pub fn half_y_range(self, cells_y: Range<i32>, taps_v: &[GlassTentTap]) -> Range<i32> {
+        if cells_y.is_empty() {
+            return 0..0;
+        }
+        let min_off = taps_v.iter().map(|t| t.offset).min().unwrap_or(0);
+        let max_off = taps_v
+            .iter()
+            .map(|t| t.offset + i32::from(t.share > 0))
+            .max()
+            .unwrap_or(0);
+        let limit = self.n_cap as i32;
+        let start = (cells_y.start + min_off).clamp(0, limit);
+        let end = (cells_y.end - 1 + max_off + 1).clamp(start, limit);
+        start..end
+    }
+
+    /// Range of `2n` picture Y-texels in `0..2*n_cap` reduced by the horizontal `2n × 2n -> n × n` pass.
+    pub fn picture_y_range(self, half_y: Range<i32>) -> Range<i32> {
+        if half_y.is_empty() {
+            return 0..0;
+        }
+        let limit = (2 * self.n_cap) as i32;
+        let start = (2 * half_y.start).clamp(0, limit);
+        let end = (2 * half_y.end).clamp(start, limit);
         start..end
     }
 
@@ -217,40 +268,48 @@ pub fn tile_sample_coord(
     Some((ii as i32, share))
 }
 
-/// Direct `2n -> n` horizontal blur pass matching `refract.wgsl::fs_glass_blur_h` bit-for-bit.
+/// Direct `2n × 2n -> n × n` horizontal blur + 2-row vertical reduction pass matching `refract.wgsl::blur_direct_h_sample` bit-for-bit.
 pub fn blur_direct_h(
     src: &[[u8; 4]],
     src_size: [usize; 2],
-    src_origin_x: i32,
-    dst_origin_x: i32,
-    dst_width: usize,
+    src_origin: [i32; 2],
+    dst_origin: [i32; 2],
+    dst_size: [usize; 2],
     taps: &[GlassTentTap],
     rounding: FigmaRounding,
 ) -> Vec<[u8; 4]> {
     let [sw, sh] = src_size;
-    let mut dst = vec![[0; 4]; dst_width * sh];
-    for y in 0..sh {
-        let row = &src[y * sw..(y + 1) * sw];
-        let out_row = &mut dst[y * dst_width..(y + 1) * dst_width];
+    let [dw, dh] = dst_size;
+    let mut dst = vec![[0; 4]; dw * dh];
+    let read = |qx: i32, qy: i32| -> [u8; 4] {
+        if qx >= 0 && qy >= 0 && (qx as usize) < sw && (qy as usize) < sh {
+            src[qy as usize * sw + qx as usize]
+        } else {
+            [0; 4]
+        }
+    };
+    for dy in 0..dh {
+        let ky = dst_origin[1] + dy as i32;
+        let qy0 = 2 * ky - src_origin[1];
+        let qy1 = qy0 + 1;
+        let out_row = &mut dst[dy * dw..(dy + 1) * dw];
         for (dx, out) in out_row.iter_mut().enumerate() {
-            let k = dst_origin_x + dx as i32;
+            let kx = dst_origin[0] + dx as i32;
             let mut sum = [0.0_f32; 4];
             for tap in taps {
-                let q0 = 2 * k + tap.offset - src_origin_x;
-                let near = if q0 >= 0 && (q0 as usize) < sw {
-                    row[q0 as usize]
+                let qx0 = 2 * kx + tap.offset - src_origin[0];
+                let inv_x = SHARE_ONE - tap.share;
+                let t00 = read(qx0, qy0);
+                let t01 = read(qx0, qy1);
+                let (t10, t11) = if tap.share > 0 {
+                    (read(qx0 + 1, qy0), read(qx0 + 1, qy1))
                 } else {
-                    [0; 4]
-                };
-                let far = if tap.share > 0 && q0 + 1 >= 0 && ((q0 + 1) as usize) < sw {
-                    row[(q0 + 1) as usize]
-                } else {
-                    [0; 4]
+                    ([0; 4], [0; 4])
                 };
                 for c in 0..4 {
-                    let parts = (u32::from(near[c]) * (SHARE_ONE - tap.share)
-                        + u32::from(far[c]) * tap.share)
-                        * SHARE_ONE;
+                    let top = u32::from(t00[c]) * inv_x + u32::from(t10[c]) * tap.share;
+                    let bot = u32::from(t01[c]) * inv_x + u32::from(t11[c]) * tap.share;
+                    let parts = (top + bot) * (SHARE_ONE / 2);
                     let term = unfused1(sampled(parts, rounding) * tap.weight);
                     sum[c] = unfused1(sum[c] + term);
                 }
@@ -261,7 +320,7 @@ pub fn blur_direct_h(
     dst
 }
 
-/// Direct `2n -> n` vertical blur pass matching `refract.wgsl::fs_glass_blur_v` bit-for-bit.
+/// Direct `n × n -> n × n` vertical blur pass matching `refract.wgsl::fs_glass_blur_v` bit-for-bit.
 pub fn blur_direct_v(
     src: &[[u8; 4]],
     src_size: [usize; 2],
@@ -279,7 +338,7 @@ pub fn blur_direct_v(
         for (x, out) in out_row.iter_mut().enumerate() {
             let mut sum = [0.0_f32; 4];
             for tap in taps {
-                let q0 = 2 * k + tap.offset - src_origin_y;
+                let q0 = k + tap.offset - src_origin_y;
                 let near = if q0 >= 0 && (q0 as usize) < sh {
                     src[q0 as usize * sw + x]
                 } else {

@@ -185,8 +185,10 @@ pub fn apply_glass(
 
     let origin = session.current_frame()?.origin;
     let lattice = GlassLattice::new(spec.params, f64::from(session.eff_scale));
-    let taps = lattice.tent_taps();
-    let taps_slice = upload_taps(session, &taps)?;
+    let taps_h = lattice.tent_taps();
+    let taps_v = lattice.tent_taps_v();
+    let taps_h_slice = upload_taps(session, &taps_h)?;
+    let taps_v_slice = upload_taps(session, &taps_v)?;
     let max_disp = spec
         .params
         .max_displacement_canvas_axes(lattice, xform.fwd_linear);
@@ -233,8 +235,9 @@ pub fn apply_glass(
             continue;
         }
         let cell_y = lattice.cell_range(i64::from(ty), y_lo..y_hi, max_disp[1] + 2.0);
-        let pic_y = lattice.picture_range(cell_y.clone(), &taps);
-        if cell_y.is_empty() || pic_y.is_empty() {
+        let half_y = lattice.half_y_range(cell_y.clone(), &taps_v);
+        let pic_y = lattice.picture_y_range(half_y.clone());
+        if cell_y.is_empty() || half_y.is_empty() || pic_y.is_empty() {
             continue;
         }
         for tx in tiles_x.clone() {
@@ -245,7 +248,7 @@ pub fn apply_glass(
                 continue;
             }
             let cell_x = lattice.cell_range(i64::from(tx), x_lo..x_hi, max_disp[0] + 2.0);
-            let pic_x = lattice.picture_range(cell_x.clone(), &taps);
+            let pic_x = lattice.picture_range(cell_x.clone(), &taps_h);
             if cell_x.is_empty() || pic_x.is_empty() {
                 continue;
             }
@@ -255,10 +258,13 @@ pub fn apply_glass(
                 fallback_canvas.as_ref(),
                 [tx, ty],
                 [cell_x.clone(), cell_y.clone()],
+                half_y.clone(),
                 [pic_x, pic_y.clone()],
                 lattice,
-                &taps_slice,
-                taps.len() as u32,
+                &taps_h_slice,
+                taps_h.len() as u32,
+                &taps_v_slice,
+                taps_v.len() as u32,
             )?;
             let tile_seen = Region {
                 min: [i64::from(x_lo - origin[0]), i64::from(y_lo - origin[1])],
@@ -374,16 +380,19 @@ fn blur_tile(
     fallback: Option<&(Region, Canvas)>,
     tile: [i32; 2],
     cells: [Range<i32>; 2],
+    half_y: Range<i32>,
     pic: [Range<i32>; 2],
     lattice: GlassLattice,
-    taps: &UploadSlice,
-    tap_count: u32,
+    taps_h: &UploadSlice,
+    tap_h_count: u32,
+    taps_v: &UploadSlice,
+    tap_v_count: u32,
 ) -> DesignResult<PooledTexture> {
     let [cell_w, cell_h] = cells.each_ref().map(|r| r.len() as u32);
+    let half_h = half_y.len() as u32;
     let [pic_w, pic_h] = pic.each_ref().map(|r| r.len() as u32);
     let cell_cap = lattice.n_cap as u32;
-    let pic_cap = lattice.picture_side();
-    let half_tex_size = [tile_bucket(cell_w, cell_cap), tile_bucket(pic_h, pic_cap)];
+    let half_tex_size = [tile_bucket(cell_w, cell_cap), tile_bucket(half_h, cell_cap)];
     let half = session.acquire_frame_color(half_tex_size)?;
     let clear = wgpu::Color::TRANSPARENT;
     drop(begin_cleared_pass(
@@ -422,10 +431,10 @@ fn blur_tile(
                     picture.samples(),
                     size.map(|s| s as i32),
                     corner,
-                    [cells[0].start, pic[1].start],
-                    [cell_w, pic_h],
-                    taps,
-                    tap_count,
+                    [cells[0].start, half_y.start],
+                    [cell_w, half_h],
+                    taps_h,
+                    tap_h_count,
                     pass as u32,
                     is_export,
                     &half,
@@ -456,10 +465,10 @@ fn blur_tile(
             &picture,
             [pic_w as i32, pic_h as i32],
             [pic[0].start, pic[1].start],
-            [cells[0].start, pic[1].start],
-            [cell_w, pic_h],
-            taps,
-            tap_count,
+            [cells[0].start, half_y.start],
+            [cell_w, half_h],
+            taps_h,
+            tap_h_count,
             is_export,
             &half,
         )?;
@@ -468,21 +477,21 @@ fn blur_tile(
 
     let blurred_tex_size = [tile_bucket(cell_w, cell_cap), tile_bucket(cell_h, cell_cap)];
     let blurred = session.acquire_frame_color(blurred_tex_size)?;
-    session.charge(covers_cost(1, u64::from(2 * tap_count), [cell_w, cell_h]))?;
+    session.charge(covers_cost(1, u64::from(2 * tap_v_count), [cell_w, cell_h]))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(cell_w as i32)?;
-        out.write_i32(pic_h as i32)?;
+        out.write_i32(half_h as i32)?;
         out.write_i32(cells[0].start)?;
-        out.write_i32(pic[1].start)?;
+        out.write_i32(half_y.start)?;
         out.write_i32(cells[0].start)?;
         out.write_i32(cells[1].start)?;
-        out.write_u32(tap_count)?;
+        out.write_u32(tap_v_count)?;
         out.write_u32(0)?;
         out.write_u32(is_export)?;
         out.write_u32(0)
     })?;
     let half_view = view_of(&half);
-    let inputs = [uniform.binding(), taps.binding(), View(&half_view)];
+    let inputs = [uniform.binding(), taps_v.binding(), View(&half_view)];
     let bg = bind_group(session, &session.pipes.refract.blur_layout, &inputs);
     let mut pass = begin_cleared_pass(&mut session.encoder, &view_of(&blurred), clear);
     pass.set_scissor_rect(0, 0, cell_w, cell_h);
@@ -512,7 +521,7 @@ fn run_blur_h_pass(
     // Writes a single MSAA sample (`sample_mask = 1 << pass_index`), not all 4 samples.
     let ops = u64::from(dst_size[0])
         .saturating_mul(u64::from(dst_size[1]))
-        .saturating_mul(u64::from(2 * tap_count));
+        .saturating_mul(u64::from(4 * tap_count));
     session.charge(GpuCost::new(1, ops))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(src_size[0])?;
@@ -564,7 +573,7 @@ fn run_blur_h_all(
     is_export: u32,
     half: &PooledTexture,
 ) -> DesignResult<()> {
-    session.charge(covers_cost(1, u64::from(2 * tap_count), dst_size))?;
+    session.charge(covers_cost(1, u64::from(4 * tap_count), dst_size))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(src_size[0])?;
         out.write_i32(src_size[1])?;

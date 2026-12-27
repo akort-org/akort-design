@@ -197,11 +197,20 @@ fn direct_blur_keeps_flat_colour_and_reproduces_step_edge() {
         ..base_params()
     };
     let lattice = GlassLattice::new(p, 4.0);
-    let taps = lattice.tent_taps();
+    let taps_h = lattice.tent_taps();
+    let taps_v = lattice.tent_taps_v();
     let color = [200, 100, 37, 255];
     let src = vec![color; 128 * 128];
-    let half = blur_direct_h(&src, [128, 128], 0, 24, 12, &taps, FigmaRounding::Export);
-    let out = blur_direct_v(&half, [12, 128], 0, 24, 12, &taps, FigmaRounding::Export);
+    let half = blur_direct_h(
+        &src,
+        [128, 128],
+        [0, 0],
+        [24, 0],
+        [12, 64],
+        &taps_h,
+        FigmaRounding::Export,
+    );
+    let out = blur_direct_v(&half, [12, 64], 0, 24, 12, &taps_v, FigmaRounding::Export);
     assert!(out.iter().all(|&px| px == color));
 
     // Step edge from black to white at x = 64 produces a smooth monotone ramp.
@@ -211,7 +220,15 @@ fn direct_blur_keeps_flat_colour_and_reproduces_step_edge() {
             step[y * 128 + x] = [255, 255, 255, 255];
         }
     }
-    let blurred = blur_direct_h(&step, [128, 4], 0, 16, 32, &taps, FigmaRounding::Export);
+    let blurred = blur_direct_h(
+        &step,
+        [128, 4],
+        [0, 0],
+        [16, 0],
+        [32, 2],
+        &taps_h,
+        FigmaRounding::Export,
+    );
     let row = &blurred[0..32];
     assert_eq!(row[0][0], 0);
     assert_eq!(row[31][0], 255);
@@ -256,18 +273,19 @@ fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
             let [scale, shift] = lattice.placement(i64::from(tx), 0, pass);
             let side = lattice.picture_side() as usize;
             let six = f64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][0]) / 16.0;
-            let row_src: Vec<[u8; 4]> = (0..side)
-                .map(|q| {
+            let mut row_src = Vec::with_capacity(side * 2);
+            for _ in 0..2 {
+                for q in 0..side {
                     let x_canvas = (q as f64 + six - shift) / scale;
-                    bar_color(x_canvas / 2.0)
-                })
-                .collect();
+                    row_src.push(bar_color(x_canvas / 2.0));
+                }
+            }
             let h_out = blur_direct_h(
                 &row_src,
-                [side, 1],
-                0,
-                0,
-                lattice.n_cap as usize,
+                [side, 2],
+                [0, 0],
+                [0, 0],
+                [lattice.n_cap as usize, 1],
                 &taps,
                 FigmaRounding::Export,
             );
@@ -609,4 +627,50 @@ fn lattice_switches_at_inclusive_refraction_reach_ten() {
     assert_eq!(p11.lattice_cells(), GLASS_LARGE_CELLS);
     assert_eq!(p12.lattice_cells(), GLASS_LARGE_CELLS);
     assert_eq!(frost16.lattice_cells(), GLASS_SMALL_CELLS);
+}
+
+#[test]
+fn vertical_frost_blur_of_thin_horizontal_line_is_unimodal_without_comb() {
+    let p = GlassParams {
+        size: [80.0, 72.0],
+        corner_radius: 0.0,
+        depth: 20.0,
+        refraction: 0.0,
+        frost: 8.0,
+        ..base_params()
+    };
+    let lattice = GlassLattice::new(p, 2.0);
+    let taps_h = lattice.tent_taps();
+    let taps_v = lattice.tent_taps_v();
+    // 1-texel-tall horizontal white line (as in gl5-vfrost8 passes where 1 design px hits 1-2 2n texels).
+    let mut src = vec![[0_u8, 0, 0, 255]; 128 * 128];
+    for x in 0..128 {
+        src[64 * 128 + x] = [255, 255, 255, 255];
+    }
+    let half = blur_direct_h(
+        &src,
+        [128, 128],
+        [0, 0],
+        [24, 0],
+        [16, 64],
+        &taps_h,
+        FigmaRounding::Export,
+    );
+    let out = blur_direct_v(&half, [16, 64], 0, 16, 32, &taps_v, FigmaRounding::Export);
+    let col: Vec<u8> = (0..32).map(|y| out[y * 16 + 8][0]).collect();
+    let peak_idx = col
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, v)| v)
+        .map(|(i, _)| i)
+        .unwrap();
+    assert!(col[peak_idx] > 10, "expected visible blurred peak: {col:?}");
+    assert!(
+        col[..=peak_idx].windows(2).all(|w| w[0] <= w[1]),
+        "rising slope must be monotone without comb: {col:?}"
+    );
+    assert!(
+        col[peak_idx..].windows(2).all(|w| w[0] >= w[1]),
+        "falling slope must be monotone without comb: {col:?}"
+    );
 }

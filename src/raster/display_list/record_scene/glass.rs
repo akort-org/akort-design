@@ -2,8 +2,8 @@
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, EffectKind, GlassEffect, NodeKind, NodeRecord, Paint, PaintKind, Transform2D,
-    is_glass_effect,
+    BlendMode, EffectKind, GlassEffect, NodeKind, NodeRecord, Paint, PaintKind, ProgressiveBlur,
+    Transform2D, is_glass_effect,
 };
 use crate::raster::effects::is_upright_glass;
 use crate::raster::exact::glass::GlassParams;
@@ -13,23 +13,29 @@ use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_silhouette::{SilhouetteUse, box_of_silhouette, record_silhouette};
 use super::super::record_strokes::is_rect_like_kind;
-use super::super::{BgBlurSpec, EffectSource, GlassSpec, PaintCmd, PathData, PathFillRule, PathId};
+use super::super::{
+    BgBlurSpec, EffectSource, GlassSpec, PaintCmd, PathData, PathFillRule, PathId,
+    ProgressiveBlurSpec,
+};
 use super::child_boxes::scene_box;
+use super::progressive::progressive_spec;
 use super::shadows::{has_visible_fill, report_gaussian};
 use super::{NodeFrame, ShapePath, is_rect};
 
-/// The radius of each background blur that shows, with the index of its effect.
+/// Each background blur (even or progressive) that shows, with its effect index and max radius.
 pub(super) fn visible_background_blurs(
     node: &NodeRecord,
-) -> impl Iterator<Item = (usize, f32)> + '_ {
+) -> impl Iterator<Item = (usize, f32, Option<ProgressiveBlur>)> + '_ {
     let effects = node.effects.iter().enumerate();
     effects
         .filter(|(_, e)| e.visible)
-        .filter_map(|(at, e)| match e.kind {
-            EffectKind::BackgroundBlur { radius } if radius.is_finite() && radius > 0.0 => {
-                Some((at, radius))
+        .filter_map(|(at, e)| match &e.kind {
+            EffectKind::BackgroundBlur { radius } if radius.is_finite() && *radius > 0.0 => {
+                Some((at, *radius, None))
             }
-            _ => None,
+            kind => ProgressiveBlur::of(kind)
+                .filter(|pb| pb.is_background && pb.max_radius() > 0.0)
+                .map(|pb| (at, pb.max_radius(), Some(pb))),
         })
 }
 
@@ -62,11 +68,12 @@ pub(super) fn collect_background_blurs(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     shape: &mut ShapePath,
-    transform: Transform2D,
-) -> DesignResult<Vec<BgBlurSpec>> {
+    frame: NodeFrame,
+) -> DesignResult<(Vec<BgBlurSpec>, Vec<Option<ProgressiveBlurSpec>>)> {
     if visible_background_blurs(node).next().is_none() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
+    let transform = frame.world_ts;
     let outline = if shows_in_content(node) {
         let nothing = ctx.builder.push_path(PathData::empty())?;
         Some((nothing, PathFillRule::NonZero))
@@ -74,9 +81,12 @@ pub(super) fn collect_background_blurs(
         shape.recorded(ctx)?
     };
     let Some((path, fill_rule)) = outline else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
-    for (effect, radius) in visible_background_blurs(node) {
+    for (effect, radius, prog) in visible_background_blurs(node) {
+        if prog.is_some() {
+            continue;
+        }
         if !is_upright_glass(transform) {
             let message = format!(
                 "effect {} (background blur) is turned, and the grid that Figma blurs behind a turned layer is not known",
@@ -87,8 +97,10 @@ pub(super) fn collect_background_blurs(
             report_gaussian(ctx, node, effect)?;
         }
     }
-    Ok(visible_background_blurs(node)
-        .map(|(_, radius)| BgBlurSpec {
+    let mut specs = Vec::new();
+    let mut progs = Vec::new();
+    for (_, radius, prog) in visible_background_blurs(node) {
+        specs.push(BgBlurSpec {
             path,
             fill_rule,
             transform,
@@ -97,8 +109,10 @@ pub(super) fn collect_background_blurs(
             is_in_round_clip: false,
             cut: None,
             ink: None,
-        })
-        .collect())
+        });
+        progs.push(prog.map(|pb| progressive_spec(pb, frame)));
+    }
+    Ok((specs, progs))
 }
 
 /// Whether a silhouette is a single upright rectangle, behind which Figma blurs as behind a filled one.

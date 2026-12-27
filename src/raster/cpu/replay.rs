@@ -215,8 +215,9 @@ impl CpuTinySkiaBackend<'_> {
                     bounds_hint,
                 } => {
                     let mut resolved = Vec::with_capacity(bg_blurs.len());
-                    for spec in bg_blurs {
-                        resolved.extend(resolve_bg_blur(dl, view, spec)?);
+                    for (slot, spec) in bg_blurs.iter().enumerate() {
+                        let prog = dl.progressive_bg_blur(idx, slot);
+                        resolved.extend(resolve_bg_blur(dl, view, spec, prog)?);
                     }
                     let prog = dl.progressive_layer_blur(idx);
                     let pushed = self.push_isolated_layer(
@@ -274,7 +275,8 @@ impl CpuTinySkiaBackend<'_> {
                 PaintCmd::BeginMaskContent => self.begin_mask_content(&mut surfaces)?,
                 PaintCmd::PopMaskGroup => self.pop_mask_group(&mut surfaces)?,
                 PaintCmd::BackgroundBlur { spec, opacity } => {
-                    if let Some(blur) = resolve_bg_blur(dl, view, spec)? {
+                    let prog = dl.progressive_bg_blur(idx, 0);
+                    if let Some(blur) = resolve_bg_blur(dl, view, spec, prog)? {
                         let in_layer = surfaces.has_altering_layer();
                         self.apply_background_blur(
                             dl,

@@ -170,3 +170,111 @@ fn progressive_layer_sharp_tile_gpu_matches_cpu() {
     let gpu = s.render(RenderBackend::Gpu);
     assert_same_bytes("layer_sharp_tile_slanted_4x", &cpu.image, &gpu.image);
 }
+
+#[test]
+fn progressive_background_blur_matches_cpu_and_gpu() {
+    let make_bg_scene = |start_r: f32, end_r: f32, s_off: [f32; 2], e_off: [f32; 2]| {
+        let mut stripe1 = filled("s1", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.1, 0.2, 0.8, 1.0]);
+        let mut stripe2 = filled("s2", NodeKind::Rectangle, [48.0, 0.0, 48.0, 80.0], [0.9, 0.25, 0.15, 1.0]);
+        let mut bar = filled("bar", NodeKind::Rectangle, [0.0, 34.0, 96.0, 12.0], [0.95, 0.85, 0.1, 1.0]);
+        stripe1.opacity = 1.0;
+        stripe2.opacity = 1.0;
+        bar.opacity = 1.0;
+        let mut glass = filled("glass", NodeKind::Rectangle, [12.0, 10.0, 72.0, 60.0], [1.0, 1.0, 1.0, 0.2]);
+        glass.effects.push(progressive_effect(true, start_r, end_r, s_off, e_off));
+        Scene::board(96.0, 80.0, vec![stripe1, stripe2, bar, glass])
+    };
+
+    let cases: &[(&str, f32, f32, [f32; 2], [f32; 2])] = &[
+        ("bg_vertical", 0.0, 12.0, [0.5, 0.0], [0.5, 1.0]),
+        ("bg_horizontal", 0.0, 12.0, [0.0, 0.5], [1.0, 0.5]),
+        ("bg_slanted", 2.0, 12.0, [0.0, 0.0], [1.0, 1.0]),
+        ("bg_reversed", 12.0, 0.0, [0.5, 0.0], [0.5, 1.0]),
+        ("bg_equal", 8.0, 8.0, [0.5, 0.0], [0.5, 1.0]),
+        ("bg_zero_axis", 6.0, 12.0, [0.5, 0.5], [0.5, 0.5]),
+        ("bg_outside_offsets", 0.0, 12.0, [0.5, -0.25], [0.5, 1.25]),
+        ("bg_zero_radius", 0.0, 0.0, [0.5, 0.0], [0.5, 1.0]),
+    ];
+    for &(name, sr, er, so, eo) in cases {
+        let s = make_bg_scene(sr, er, so, eo);
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes(name, &cpu.image, &gpu.image);
+    }
+
+    // Round clip around progressive background blur.
+    {
+        let bg = filled("bg", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.15, 0.6, 0.25, 1.0]);
+        let mut glass = filled("glass", NodeKind::Rectangle, [10.0, 10.0, 60.0, 60.0], [1.0, 1.0, 1.0, 0.2]);
+        glass.effects.push(progressive_effect(true, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
+        let mut clip = node("clip", NodeKind::Frame, [8.0, 8.0, 64.0, 64.0]);
+        clip.clips_content = true;
+        clip.corner_radii = akort_design::ir::CornerRadii::uniform(12.0);
+        clip.children = vec![NodeId::new("bg"), NodeId::new("glass")];
+        let mut s = Scene::board(80.0, 80.0, vec![clip]);
+        s.doc.nodes.insert(NodeId::new("bg"), bg);
+        s.doc.nodes.insert(NodeId::new("glass"), glass);
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes("bg_round_clip", &cpu.image, &gpu.image);
+    }
+
+    // Over a clear page (canvas fallback path).
+    {
+        let mut s = make_bg_scene(0.0, 10.0, [0.5, 0.0], [0.5, 1.0]);
+        s.background = None;
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes("bg_clear_page", &cpu.image, &gpu.image);
+    }
+
+    // Inside a faded group.
+    {
+        let bg = filled("bg", NodeKind::Rectangle, [0.0, 0.0, 48.0, 80.0], [0.2, 0.2, 0.9, 1.0]);
+        let mut glass = filled("glass", NodeKind::Rectangle, [12.0, 10.0, 72.0, 60.0], [1.0, 1.0, 1.0, 0.25]);
+        glass.effects.push(progressive_effect(true, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
+        let mut group = node("faded", NodeKind::Group, [0.0, 0.0, 96.0, 80.0]);
+        group.opacity = 0.6;
+        group.children = vec![NodeId::new("glass")];
+        let mut s = Scene::board(96.0, 80.0, vec![bg, group]);
+        s.doc.nodes.insert(NodeId::new("glass"), glass);
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes("bg_faded_group", &cpu.image, &gpu.image);
+    }
+
+    // Sharp-tile 4x progressive background blur (banded CPU vs GPU).
+    for (label, sr, er, scale) in [
+        ("bg_sharp_tile_4x", 0.0, 8.0, 4.0),
+        ("bg_sharp_tile_4x_r2", 0.0, 2.0, 4.0),
+        ("bg_even_4x", 8.0, 8.0, 4.0),
+    ] {
+        let bg1 = filled("b1", NodeKind::Rectangle, [0.0, 0.0, 20.0, 36.0], [0.0, 0.0, 0.0, 1.0]);
+        let bg2 = filled("b2", NodeKind::Rectangle, [20.0, 0.0, 20.0, 36.0], [1.0, 1.0, 1.0, 1.0]);
+        let mut glass = filled("glass", NodeKind::Rectangle, [6.0, 6.0, 28.0, 24.0], [1.0, 1.0, 1.0, 0.15]);
+        glass.effects.push(progressive_effect(true, sr, er, [0.5, 0.0], [0.5, 1.0]));
+        let mut s = Scene::board(40.0, 36.0, vec![bg1, bg2, glass]);
+        s.scale = scale;
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes(label, &cpu.image, &gpu.image);
+    }
+
+    // Gaussian kernel & dither no-op on progressive background blur.
+    {
+        let mut s = make_bg_scene(0.0, 10.0, [0.5, 0.0], [0.5, 1.0]);
+        s.look.kernel = BlurKernel::Gaussian;
+        let cpu = s.render(RenderBackend::Cpu);
+        let gpu = s.render(RenderBackend::Gpu);
+        assert_same_bytes("bg_gaussian", &cpu.image, &gpu.image);
+    }
+    {
+        let mut on = make_bg_scene(0.0, 10.0, [0.5, 0.0], [0.5, 1.0]);
+        on.look.dither = true;
+        let mut off = make_bg_scene(0.0, 10.0, [0.5, 0.0], [0.5, 1.0]);
+        off.look.dither = false;
+        let a = on.render(RenderBackend::Gpu);
+        let b = off.render(RenderBackend::Gpu);
+        assert_same_bytes("bg_dither_no_effect", &a.image, &b.image);
+    }
+}

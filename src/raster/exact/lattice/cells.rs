@@ -55,6 +55,10 @@ impl PictureCells {
         &self.cells
     }
 
+    pub fn cells_mut(&mut self) -> &mut [[u8; 4]] {
+        &mut self.cells
+    }
+
     /// Writes the cells of an area of one part over those `below`; `texel` is the picture of `pass` at a column and a row.
     pub fn reduce(
         &mut self,
@@ -72,8 +76,12 @@ impl PictureCells {
             for column in columns.clone() {
                 let x = (column - part[0].offset) * per_cell;
                 let at = row as usize * self.size[0] + column as usize;
-                if per_cell == 1 && below.is_none() {
-                    self.cells[at] = texel(x, y);
+                if per_cell == 1 {
+                    let top = texel(x, y);
+                    self.cells[at] = match below {
+                        Some(ground) => crate::raster::exact::over(top, ground.cells[at]),
+                        None => top,
+                    };
                     continue;
                 }
                 let all = [

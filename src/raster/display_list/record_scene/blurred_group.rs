@@ -6,12 +6,14 @@ use crate::ir::{BlendMode, NodeRecord};
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_plain;
 use super::super::{BgBlurSpec, PaintCmd, ProgressiveBlurSpec};
+use super::progressive::mark_layer_bg_blurs;
 
 pub(super) struct BlurredGroup {
     pub(super) opacity: f32,
     pub(super) radius: f32,
     pub(super) progressive: Option<ProgressiveBlurSpec>,
     pub(super) bg_blurs: Vec<BgBlurSpec>,
+    pub(super) bg_blur_progs: Vec<Option<ProgressiveBlurSpec>>,
     /// Of all that the node draws, before the blur.
     pub(super) page_bounds: Option<[f32; 4]>,
     /// What leads from the scene to the page.
@@ -33,6 +35,7 @@ impl BlurredGroup {
         if let Some(prog) = self.progressive {
             ctx.builder.mark_progressive_layer_blur(cmd, prog)?;
         }
+        mark_layer_bg_blurs(ctx, cmd, &self.bg_blur_progs)?;
         Ok(ctx.builder.commands.len())
     }
 }

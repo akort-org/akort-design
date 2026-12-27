@@ -115,12 +115,26 @@ impl CpuTinySkiaBackend<'_> {
     pub(super) fn draw_pictures(
         &mut self,
         axes: &[PictureAxis; 2],
-        (view, pass): (ReplayView, usize),
+        at: (ReplayView, usize),
         extent: Extent,
         kept: Kept<'_>,
         draw: &mut dyn FnMut(&mut Self, &mut Pixmap, ReplayView) -> DesignResult<()>,
     ) -> DesignResult<PictureCells> {
         let mut cells = PictureCells::empty(axes);
+        self.draw_pictures_into(&mut cells, axes, at, extent, kept, draw)?;
+        Ok(cells)
+    }
+
+    /// Like [`Self::draw_pictures`], writing into existing `cells` without clearing untouched entries.
+    pub(super) fn draw_pictures_into(
+        &mut self,
+        cells: &mut PictureCells,
+        axes: &[PictureAxis; 2],
+        (view, pass): (ReplayView, usize),
+        extent: Extent,
+        kept: Kept<'_>,
+        draw: &mut dyn FnMut(&mut Self, &mut Pixmap, ReplayView) -> DesignResult<()>,
+    ) -> DesignResult<()> {
         let outside = (self.eff_scale, self.passes, self.visible_rows.take());
         self.passes = Passes::One(pass);
         let mut draw_all = || -> DesignResult<()> {
@@ -156,7 +170,7 @@ impl CpuTinySkiaBackend<'_> {
         };
         let drawn = draw_all();
         (self.eff_scale, self.passes, self.visible_rows) = outside;
-        drawn.map(|()| cells)
+        drawn
     }
 }
 

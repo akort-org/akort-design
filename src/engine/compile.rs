@@ -9,11 +9,10 @@ use crate::fs::{JailedFs, WorkspaceFs as _};
 use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    LINK_TARGET_MISSING, PROGRESSIVE_APPROXIMATED, PROGRESSIVE_APPROXIMATED_MESSAGE, ParseMode,
-    PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
-    ViewportSpec, absent_records, assumed_ratios, check_text_fill_color_conflict, even_blur,
-    extend_diagnostics_dedup, is_file_reference, link_target_missing, missing_link_targets,
-    stored_paint_conflict,
+    LINK_TARGET_MISSING, ParseMode, PixelDiffReport, PreparedRenderData, RenderBackend,
+    ResolvedRenderBackend, ThemeOverlay, ViewportSpec, absent_records, assumed_ratios,
+    check_text_fill_color_conflict, extend_diagnostics_dedup, is_file_reference,
+    link_target_missing, missing_link_targets, stored_paint_conflict,
 };
 use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
@@ -59,29 +58,8 @@ impl Deref for DirectRenderDoc {
 
 impl DirectRenderDoc {
     /// A linked document with what stands for the effects that no renderer draws yet, as the import of a `.fig` has it.
-    pub(super) fn linked(mut doc: AkDesignDocument) -> (Self, Vec<CapabilityDiagnostic>) {
-        let mut found: Vec<_> = absent_records(&doc).collect();
-        let styles = doc
-            .styles
-            .values_mut()
-            .map(|style| (None, &mut style.effects));
-        let nodes = doc.nodes.iter_mut();
-        let nodes = nodes.map(|(id, node)| (Some(id), &mut node.effects));
-        for (id, effects) in styles.chain(nodes) {
-            for effect in effects {
-                let Some(even @ crate::ir::EffectKind::BackgroundBlur { .. }) = even_blur(&effect.kind) else {
-                    continue;
-                };
-                effect.kind = even;
-                if effect.visible {
-                    found.push(CapabilityDiagnostic {
-                        code: PROGRESSIVE_APPROXIMATED.to_owned(),
-                        node_id: id.map(|id| id.as_str().to_owned()),
-                        message: PROGRESSIVE_APPROXIMATED_MESSAGE.to_owned(),
-                    });
-                }
-            }
-        }
+    pub(super) fn linked(doc: AkDesignDocument) -> (Self, Vec<CapabilityDiagnostic>) {
+        let found: Vec<_> = absent_records(&doc).collect();
         (Self::Linked(Box::new(doc)), found)
     }
 }

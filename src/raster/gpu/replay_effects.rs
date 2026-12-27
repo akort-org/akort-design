@@ -354,8 +354,9 @@ pub fn pop_isolated_layer(
             return draw_layer(session, &layer, opacity, LayerBlend::OverGlass(&glass));
         }
     } else {
-        for spec in &bg_blurs {
-            apply_background_blur(session, draw, layers, dl, spec, opacity, (below, true))?;
+        for (slot, spec) in bg_blurs.iter().enumerate() {
+            let prog = dl.progressive_bg_blur(below, slot);
+            apply_background_blur(session, draw, layers, dl, spec, prog, opacity, (below, true))?;
         }
     }
     draw_layer(session, &layer, opacity, LayerBlend::Isolated(blend_mode))
@@ -371,8 +372,9 @@ fn blurred_backdrop(
     below: usize,
 ) -> DesignResult<Option<LayerPixels>> {
     let mut covered: Option<Region> = None;
-    for spec in blurs {
-        if let Some(region) = glass_region(session, dl, spec)? {
+    for (slot, spec) in blurs.iter().enumerate() {
+        let prog = dl.progressive_bg_blur(below, slot);
+        if let Some(region) = glass_region(session, dl, spec, prog)? {
             covered = Some(covered.map_or(region, |all| all.union(region)));
         }
     }
@@ -383,8 +385,9 @@ fn blurred_backdrop(
     let frame = Region::full(session.current_frame()?.size);
     let region = whole.intersect(frame).unwrap_or(Region::full([1; 2]));
     push_seeded_frame(session, region, whole)?;
-    for spec in blurs {
-        apply_background_blur(session, draw, layers, dl, spec, 1.0, (below, true))?;
+    for (slot, spec) in blurs.iter().enumerate() {
+        let prog = dl.progressive_bg_blur(below, slot);
+        apply_background_blur(session, draw, layers, dl, spec, prog, 1.0, (below, true))?;
     }
     pop_layer_samples(session).map(Some)
 }

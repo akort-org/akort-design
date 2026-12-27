@@ -22,8 +22,12 @@ use super::passes::{
 };
 use super::redrawn::Redrawn;
 use crate::error::DesignResult;
-use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule};
-use crate::raster::effects::{LEAST_SIGMA, clamp_effect_sigma, is_upright_glass};
+use crate::raster::display_list::{
+    BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule, ProgressiveBlurSpec,
+};
+use crate::raster::effects::{
+    LEAST_SIGMA, clamp_effect_sigma, is_upright_glass, progressive_blur_px,
+};
 use crate::raster::exact::lattice::{CanvasAxis, CanvasStep, Lattice, PictureAxis};
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 
@@ -118,8 +122,13 @@ pub(super) fn glass_region(
     session: &GpuReplaySession<'_>,
     dl: &DisplayList,
     spec: &BgBlurSpec,
+    progressive: Option<ProgressiveBlurSpec>,
 ) -> DesignResult<Option<Region>> {
-    if clamp_effect_sigma(spec.radius, session.eff_scale) <= LEAST_SIGMA {
+    let active = match progressive {
+        Some(pspec) => progressive_blur_px(session.look.kernel, pspec, session.eff_scale) > 0,
+        None => clamp_effect_sigma(spec.radius, session.eff_scale) > LEAST_SIGMA,
+    };
+    if !active {
         return Ok(None);
     }
     let bounds = source_canvas_bounds(session, dl, &outline_of(spec))?;
@@ -136,12 +145,14 @@ fn outline_of(spec: &BgBlurSpec) -> EffectSource {
 }
 
 /// Shows the blurred canvas behind the current frame inside the path, under the active clips; `below` is the command that starts its node, and it is `in_layer` if it belongs to a layer, open or not.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_background_blur(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
     layers: &LayerStack,
     dl: &DisplayList,
     spec: &BgBlurSpec,
+    progressive: Option<ProgressiveBlurSpec>,
     opacity: f32,
     (below, in_layer): (usize, bool),
 ) -> DesignResult<()> {
@@ -149,7 +160,7 @@ pub fn apply_background_blur(
     if opacity <= 0.0 {
         return Ok(());
     }
-    let Some(whole) = glass_region(session, dl, spec)? else {
+    let Some(whole) = glass_region(session, dl, spec, progressive)? else {
         return Ok(());
     };
     // The plan has every frame hold all that the pixels which matter read, so the others need no blur.
@@ -170,6 +181,20 @@ pub fn apply_background_blur(
     let Some(inside) = Shown::new(session, dl, spec)? else {
         return Ok(());
     };
+    if let Some(pspec) = progressive {
+        return super::progressive::apply_progressive_bg(
+            session,
+            draw,
+            layers,
+            dl,
+            spec,
+            pspec,
+            opacity,
+            below,
+            (glass, whole, held, seen),
+            inside.samples(),
+        );
+    }
 
     let origin = session.current_frame()?.origin;
     let radius = f64::from(spec.radius) * f64::from(session.eff_scale);

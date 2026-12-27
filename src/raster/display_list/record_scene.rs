@@ -27,7 +27,7 @@ use super::record_silhouette::{SilhouetteUse, record_silhouette};
 use super::record_strokes::{all_subpaths_closed, prepare_node_strokes};
 use super::record_text::{record_text_node, text_outline};
 use super::{
-    BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+    EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
     RoundedOutline, inset_fill_path_for_opaque_inside_stroke,
 };
 
@@ -512,7 +512,7 @@ fn record_layers_and_content(
     report_undrawn(ctx, node)?;
 
     let mut shape = ShapePath::build(ctx, node, frame.w, frame.h)?;
-    let mut bg_blurs = collect_background_blurs(ctx, node, &mut shape, frame.world_ts)?;
+    let (mut bg_blurs, mut bg_progs) = collect_background_blurs(ctx, node, &mut shape, frame)?;
     let glasses = collect_glass_effects(ctx, node, &mut shape, frame)?;
     let has_layer_compositing = layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4;
     let opacity = node.opacity.clamp(0.0, 1.0);
@@ -556,10 +556,11 @@ fn record_layers_and_content(
     }
 
     if !has_layer_compositing && !isolates_node(occ) {
-        record_background_blurs(ctx, bg_blurs)?;
+        progressive::record_bg_blurs(ctx, bg_blurs, bg_progs)?;
         record_glass_effects(ctx, glasses)?;
         return record_node_content(ctx, occ, frame, shape);
     }
+    let mut layer_bg_progs = Vec::new();
     let (open, close) = if node.blend_mode == BlendMode::PassThrough {
         let roi_scene_bounds = pass_through_roi_bounds(ctx, occ, on_page);
         if let Some((effect, radius, progressive)) = layer_blur {
@@ -568,6 +569,7 @@ fn record_layers_and_content(
                 radius,
                 progressive,
                 bg_blurs,
+                bg_blur_progs: bg_progs,
                 page_bounds: roi_scene_bounds,
                 page_shift: [
                     on_page.world_ts.m02 - frame.world_ts.m02,
@@ -591,20 +593,22 @@ fn record_layers_and_content(
     } else {
         // With a mode the blur is part of the layer, which blends with the canvas as it is. Open: no golden shows that under a layer blur.
         let stays_below = is_plain(node.blend_mode) || layer_blur_radius.is_some();
+        let layer_blurs = if stays_below {
+            layer_bg_progs = std::mem::take(&mut bg_progs);
+            std::mem::take(&mut bg_blurs)
+        } else {
+            Vec::new()
+        };
         let open = PaintCmd::PushIsolatedLayer {
             opacity,
             blend_mode: node.blend_mode,
             layer_blur_radius,
-            bg_blurs: if stays_below {
-                std::mem::take(&mut bg_blurs)
-            } else {
-                Vec::new()
-            },
+            bg_blurs: layer_blurs,
             bounds_hint: None,
         };
         (open, PaintCmd::PopIsolatedLayer)
     };
-    if may_draw_once(occ) && layer_blur_progressive.is_none() {
+    if may_draw_once(occ) && layer_blur_progressive.is_none() && layer_bg_progs.is_empty() {
         let start = ctx.builder.commands.len();
         record_node_content(ctx, occ, frame, shape)?;
         if fade_single_draw(&mut ctx.builder, start, opacity, node.blend_mode) {
@@ -616,7 +620,8 @@ fn record_layers_and_content(
     if let Some(prog) = layer_blur_progressive {
         ctx.builder.mark_progressive_layer_blur(open_idx, prog)?;
     }
-    record_background_blurs(ctx, bg_blurs)?;
+    progressive::mark_layer_bg_blurs(ctx, open_idx, &layer_bg_progs)?;
+    progressive::record_bg_blurs(ctx, bg_blurs, bg_progs)?;
     record_glass_effects(ctx, glasses)?;
     record_node_content(ctx, occ, frame, shape)?;
     ctx.builder.push_cmd(close)?;
@@ -637,17 +642,6 @@ fn shown_content(
     } else {
         Content::BeyondOutline
     }
-}
-
-fn record_background_blurs(
-    ctx: &mut RecordContext<'_>,
-    bg_blurs: Vec<BgBlurSpec>,
-) -> DesignResult<()> {
-    for spec in bg_blurs {
-        ctx.builder
-            .push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })?;
-    }
-    Ok(())
 }
 
 fn record_node_content(

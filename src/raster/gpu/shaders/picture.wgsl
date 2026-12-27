@@ -55,6 +55,14 @@ fn level_over(read: vec4<u32>, ground: vec4<u32>) -> vec4<u32> {
 fn fs_reduce(@builtin(position) pos: vec4<f32>) -> CellOutput {
     let first = (vec2<i32>(pos.xy) - u.offset) * u.per_cell - u.corner;
     var bytes = sample_bytes(first);
+    if u.per_cell == 1 {
+        if u.has_below != 0u {
+            let texel = textureLoad(below, vec2<i32>(pos.xy), i32(u.pass_index));
+            let ground = vec4<u32>(round(texel * 255.0));
+            bytes = over(bytes, ground);
+        }
+        return CellOutput(vec4<f32>(bytes) * 0.003921568627451, 1u << u.pass_index);
+    }
     if u.per_cell == 2 || u.has_below != 0u {
         let top = bytes * u.across.x + sample_bytes(first + vec2<i32>(1, 0)) * u.across.y;
         let bottom = sample_bytes(first + vec2<i32>(0, 1)) * u.across.x

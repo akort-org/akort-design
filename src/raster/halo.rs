@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::ir::{
     AkDesignDocument, BlendMode, BlurKernel, EffectKind, GlassEffect, MaskKind, NodeId, NodeKind,
-    OccurrenceId, ResolvedView,
+    OccurrenceId, ProgressiveBlur, ResolvedView,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, decode_binary_schema_with_limits, try_default_fig_schema,
@@ -10,7 +10,7 @@ use crate::kiwi::schema_table::{
 use crate::layout::{resolve_occurrence, resolve_root_occurrence};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 
-use super::effects::layer_blur_px;
+use super::effects::{layer_blur_px, progressive_max_reach_px};
 use super::exact::glass::GlassParams;
 use super::is_active_sibling_mask;
 
@@ -209,7 +209,24 @@ impl<'a> HaloWalker<'a> {
                             own_glass_2x.max(params.backdrop_reach_canvas(self.eff_scale));
                     }
                 }
-                EffectKind::Exotic { .. } => {}
+                EffectKind::Exotic { .. } => {
+                    if let Some(pb) = ProgressiveBlur::of(&effect.kind) {
+                        let max_r = pb.max_radius();
+                        let reach = f64::from(progressive_max_reach_px(
+                            self.kernel,
+                            max_r,
+                            self.eff_scale,
+                        ));
+                        if pb.is_background {
+                            own_bg_blur_2x += reach;
+                        } else {
+                            if max_r.is_finite() && max_r > 0.0 {
+                                has_layer_blur = true;
+                            }
+                            own_layer_blur_2x = own_layer_blur_2x.max(reach);
+                        }
+                    }
+                }
             }
         }
         // Redrawn glass reads from its own display list; only glass inside a blurred layer reads the band surface.

@@ -285,6 +285,20 @@ fn fs_blur_bg(
     return divided_store(acc, wsum);
 }
 
+@fragment
+fn fs_sample_canvas(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    let cell = vec2<u32>(pos.xy);
+    let sx = col_row_bounds[cell.x].x;
+    let sy = col_row_bounds[b.cells.x + cell.y].x;
+    if sx < 0 || sy < 0 {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(source, vec2<i32>(sx, sy), i32(s));
+}
+
 // --- Show / upsample passes (normal and sharp-enabled tiles, no dither) ---
 
 struct ProgShowUniform {
@@ -298,8 +312,7 @@ struct ProgShowUniform {
     tile_count: vec2<u32>,
     r_start_cells: f32,
     r_delta_cells: f32,
-    pad0: u32,
-    pad1: u32,
+    sharp_origin: vec2<i32>,
 }
 
 struct ProgStep {
@@ -348,7 +361,9 @@ fn is_tile_sharp_at(texel: vec2<i32>) -> bool {
 }
 
 fn sharp_bytes(local: vec2<i32>, s: u32) -> vec4<u32> {
-    return to_bytes(textureLoad(sharp_tex, local, i32(s)));
+    let dim = vec2<i32>(textureDimensions(sharp_tex));
+    let clamped = clamp(local, vec2<i32>(0), dim - vec2<i32>(1));
+    return to_bytes(textureLoad(sharp_tex, clamped, i32(s)));
 }
 
 fn evaluate_color(texel: vec2<i32>, s: u32) -> vec4<f32> {
@@ -360,7 +375,7 @@ fn evaluate_color(texel: vec2<i32>, s: u32) -> vec4<f32> {
         let parts = interp_blurred(sx.low, sx.shares[s], sy.low, sy.shares[s], s);
         return sampled(parts, is_export);
     }
-    let base_local = vec2<i32>(at) + vec2<i32>(1, 1);
+    let base_local = texel - u.sharp_origin;
     let x_base = 2u * at.x;
     let y_base = 2u * (u.columns + at.y);
     var sum = vec4<f32>(0.0);

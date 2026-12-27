@@ -115,6 +115,7 @@ pub(super) struct ResolvedBgBlur {
     pub(super) place: CanvasTransform,
     pub(super) transform: Transform2D,
     pub(super) radius: f32,
+    pub(super) progressive: Option<crate::raster::display_list::ProgressiveBlurSpec>,
     pub(super) is_rect: bool,
     pub(super) is_upright: bool,
     pub(super) is_in_round_clip: bool,
@@ -413,6 +414,13 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     fn blurs_backdrop(&self, blur: &ResolvedBgBlur) -> bool {
+        if let Some(spec) = blur.progressive {
+            return crate::raster::effects::progressive_blur_px(
+                self.look.kernel,
+                spec,
+                self.eff_scale,
+            ) > 0;
+        }
         clamp_effect_sigma(blur.radius, self.eff_scale) > LEAST_SIGMA
     }
 

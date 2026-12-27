@@ -28,17 +28,17 @@ pub(super) type Scratch<'p> = (&'p Pixmap, PixelRegion);
 const SLIVER: f64 = 1e-3;
 
 /// A box that cuts what is drawn, and where it lies.
-type BoxClip = (PathData, Transform2D);
+pub(super) type BoxClip = (PathData, Transform2D);
 
 /// What Figma draws again behind a glass, and the boxes that cut it.
-struct Redrawn {
-    backdrop: Backdrop,
+pub(super) struct Redrawn {
+    pub(super) backdrop: Backdrop,
     /// Of the glass, as far as the boxes of the open clips leave it, on the canvas along each axis.
-    edges: [[f64; 2]; 2],
+    pub(super) edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright.
-    turned: Option<BoxClip>,
+    pub(super) turned: Option<BoxClip>,
     /// Whether the cells beside the box weigh as well; what they hold beside a turned box is not known, so such a glass weighs its box alone.
-    shows_beyond: bool,
+    pub(super) shows_beyond: bool,
 }
 
 /// The blurred backdrop in the cells of a lattice, for each pass that is drawn.
@@ -84,6 +84,20 @@ impl CpuTinySkiaBackend<'_> {
             on_root(1, [region.min_y, region.max_y]),
         ];
 
+        if let Some(spec) = blur.progressive {
+            return self.progressive_blurred_backdrop(
+                dl,
+                surfaces,
+                scratch,
+                blur,
+                spec,
+                (below, in_layer),
+                glass,
+                region,
+                &seen,
+            );
+        }
+
         let radius = f64::from(blur.radius) * f64::from(self.eff_scale);
         let is_straight = blur.is_rect && !in_layer;
         let ground = Lattice::of_glass(self.look.kernel, radius, is_straight, false);
@@ -119,7 +133,7 @@ impl CpuTinySkiaBackend<'_> {
     /// What Figma draws again; `None` over a page that is not known, and for a turned glass over one that is not opaque, where the canvas is all there is.
     ///
     /// `glass` is the box of what is seen on the canvas. The lattices are for all but the content of a round clip and for that, which is wanted apart if they differ.
-    fn redrawn(
+    pub(super) fn redrawn(
         &self,
         dl: &DisplayList,
         view: ReplayView,
@@ -257,11 +271,26 @@ impl CpuTinySkiaBackend<'_> {
         at: (ReplayView, usize),
         kept: Kept<'_>,
     ) -> DesignResult<PictureCells> {
+        let mut cells = PictureCells::empty(axes);
+        self.backdrop_cells_into(&mut cells, clip, list, axes, at, kept)?;
+        Ok(cells)
+    }
+
+    pub(super) fn backdrop_cells_into(
+        &mut self,
+        cells: &mut PictureCells,
+        clip: Option<&BoxClip>,
+        list: &DisplayList,
+        axes: &[PictureAxis; 2],
+        at: (ReplayView, usize),
+        kept: Kept<'_>,
+    ) -> DesignResult<()> {
         // The keys of these are the indices of the commands and Booleans of one list.
         let strokes = std::mem::take(&mut self.stroke_cache);
         let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
         let boolean = self.boolean_cache.take();
-        let cells = self.draw_pictures(
+        let res = self.draw_pictures_into(
+            cells,
             axes,
             at,
             Extent::Read,
@@ -270,7 +299,7 @@ impl CpuTinySkiaBackend<'_> {
         );
         (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
         self.boolean_cache = boolean;
-        cells
+        res
     }
 
     /// The blurred canvas as it is; `None` if the glass sees nothing of it.
@@ -391,7 +420,7 @@ impl CpuTinySkiaBackend<'_> {
 }
 
 /// A colour of cells whose alpha says what they weigh: those without weight are left out, and all others are opaque.
-fn weighed(color: [f32; 4]) -> [f32; 4] {
+pub(super) fn weighed(color: [f32; 4]) -> [f32; 4] {
     let alpha = color[3];
     if alpha <= 0.0 || alpha >= 1.0 {
         return color;

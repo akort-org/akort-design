@@ -158,6 +158,7 @@ pub(super) fn resolve_bg_blur(
     dl: &DisplayList,
     view: ReplayView,
     spec: &BgBlurSpec,
+    progressive: Option<crate::raster::display_list::ProgressiveBlurSpec>,
 ) -> DesignResult<Option<ResolvedBgBlur>> {
     let path = path_data(dl, spec.path)?;
     Ok((!path.is_empty()).then(|| ResolvedBgBlur {
@@ -167,6 +168,7 @@ pub(super) fn resolve_bg_blur(
         place: view.place(spec.transform),
         transform: spec.transform,
         radius: spec.radius,
+        progressive,
         is_rect: spec.is_rect,
         is_upright: is_upright_glass(spec.transform),
         is_in_round_clip: spec.is_in_round_clip,

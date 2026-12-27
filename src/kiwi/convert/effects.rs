@@ -115,9 +115,10 @@ pub(super) fn effect_for(
         .and_then(vector_from_kiwi)
         .map_or([0.5, 1.0], |(x, y)| [x, y]);
     match effect.field("type").and_then(KiwiValue::as_str) {
-        Some("FOREGROUND_BLUR") => {
+        Some("FOREGROUND_BLUR" | "BACKGROUND_BLUR") => {
+            let is_background = effect.field("type").and_then(KiwiValue::as_str) == Some("BACKGROUND_BLUR");
             let kind = ProgressiveBlur {
-                is_background: false,
+                is_background,
                 start_radius,
                 end_radius: radius,
                 start_offset,
@@ -125,16 +126,6 @@ pub(super) fn effect_for(
             }
             .into_effect();
             (Effect { kind, ..read }, false)
-        }
-        Some("BACKGROUND_BLUR") => {
-            let is_shown = read.visible;
-            (
-                Effect {
-                    kind: EffectKind::BackgroundBlur { radius },
-                    ..read
-                },
-                is_shown,
-            )
         }
         _ => (read, false),
     }

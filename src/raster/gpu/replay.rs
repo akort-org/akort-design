@@ -394,12 +394,14 @@ impl ListReplay<'_, '_, '_> {
             PaintCmd::BackgroundBlur { spec, opacity } => {
                 path_data(dl, spec.path)?;
                 let in_layer = layers.alters();
+                let prog = dl.progressive_bg_blur(idx, 0);
                 replay_effects::apply_background_blur(
                     session,
                     draw,
                     layers,
                     dl,
                     spec,
+                    prog,
                     *opacity,
                     (idx, in_layer),
                 )?;

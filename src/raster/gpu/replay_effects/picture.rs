@@ -137,7 +137,7 @@ pub(super) fn draw_pictures<'a>(
     held: Held<'_>,
     wanted: Wanted,
     below: Option<&PooledTexture>,
-    mut draw: impl FnMut(&mut GpuReplaySession<'a>, PictureWindow<'_>) -> DesignResult<()>,
+    draw: impl FnMut(&mut GpuReplaySession<'a>, PictureWindow<'_>) -> DesignResult<()>,
 ) -> DesignResult<PooledTexture> {
     let cells = session.acquire_frame_color(axes.each_ref().map(|axis| axis.cells))?;
     let clear = wgpu::Color::TRANSPARENT;
@@ -146,6 +146,20 @@ pub(super) fn draw_pictures<'a>(
         &view_of(&cells),
         clear,
     ));
+    draw_pictures_into(session, cells, axes, held, wanted, below, draw)
+}
+
+/// Like [`draw_pictures`], writing into existing `cells` without clearing untouched entries.
+pub(super) fn draw_pictures_into<'a>(
+    session: &mut GpuReplaySession<'a>,
+    cells: PooledTexture,
+    axes: &[PictureAxis; 2],
+    held: Held<'_>,
+    wanted: Wanted,
+    below: Option<&PooledTexture>,
+    mut draw: impl FnMut(&mut GpuReplaySession<'a>, PictureWindow<'_>) -> DesignResult<()>,
+) -> DesignResult<PooledTexture> {
+    let clear = wgpu::Color::TRANSPARENT;
     let canvas = SceneView::of(session);
     let [across, down] = axes;
     let parts = (down.parts.iter()).flat_map(|y| across.parts.iter().map(move |x| [x, y]));

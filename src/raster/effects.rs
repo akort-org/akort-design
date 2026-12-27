@@ -73,6 +73,17 @@ pub(super) fn layer_blur_px(kernel: BlurKernel, radius: f32, eff_scale: f32) -> 
         .min(f64::from(1 << 24)) as u32
 }
 
+/// Worst-case reach of a progressive blur with maximum radius `max_r` (including 45-degree slant).
+pub(super) fn progressive_max_reach_px(kernel: BlurKernel, max_r: f32, eff_scale: f32) -> u32 {
+    if clamp_effect_sigma(max_r, eff_scale) <= LEAST_SIGMA {
+        return 0;
+    }
+    let reach = tent_reach_px(kernel.reach(max_r), eff_scale) * std::f64::consts::SQRT_2;
+    (reach * (1.0 + 3.0 / 64.0) + 8.0)
+        .ceil()
+        .min(f64::from(1 << 24)) as u32
+}
+
 /// How far a progressive blur reaches in whole canvas texels, or 0 when both radii vanish.
 pub(super) fn progressive_blur_px(
     kernel: BlurKernel,

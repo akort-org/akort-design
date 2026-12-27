@@ -24,15 +24,15 @@ const SLIVER: f64 = 1e-3;
 
 /// What Figma draws again behind a glass, and the boxes that cut it.
 pub(super) struct Redrawn {
-    backdrop: Backdrop,
+    pub(super) backdrop: Backdrop,
     /// Of the glass, as far as the boxes of the open clips leave it, on the canvas along each axis.
-    edges: [[f64; 2]; 2],
+    pub(super) edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright, in the space of its transform.
-    turned: Option<(PathData, Transform2D)>,
+    pub(super) turned: Option<(PathData, Transform2D)>,
     /// Whether the cells beside the box weigh as well; what they hold beside a turned box is not known, so such a glass weighs its box alone.
-    shows_beyond: bool,
+    pub(super) shows_beyond: bool,
     /// The one colour of all that is below the glass and of what lies beyond its box.
-    flats: [Option<[u8; 4]>; 2],
+    pub(super) flats: [Option<[u8; 4]>; 2],
 }
 
 impl Redrawn {
@@ -239,7 +239,7 @@ impl Redrawn {
     }
 
     /// Draws a list, within the box of a glass that is turned.
-    fn draw(
+    pub(super) fn draw(
         &self,
         session: &mut GpuReplaySession<'_>,
         list: &DisplayList,
@@ -257,7 +257,7 @@ impl Redrawn {
 }
 
 /// Cells of one colour, those beside the box of a glass included.
-fn flat_cells(
+pub(super) fn flat_cells(
     session: &mut GpuReplaySession<'_>,
     axes: &[PictureAxis; 2],
     flat: [u8; 4],

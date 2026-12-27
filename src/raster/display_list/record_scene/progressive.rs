@@ -1,8 +1,10 @@
 //! Progressive blur recording helpers (scene-space axis extraction and diagnostics).
 
+use crate::error::DesignResult;
 use crate::ir::{EffectKind, NodeRecord, ProgressiveBlur};
 
-use super::super::ProgressiveBlurSpec;
+use super::super::record_ctx::RecordContext;
+use super::super::{BgBlurSpec, PaintCmd, ProgressiveBlurSpec};
 use super::NodeFrame;
 
 /// Builds a scene-space [`ProgressiveBlurSpec`] from a node's progressive blur and frame.
@@ -41,4 +43,35 @@ pub(super) fn find_layer_blur(
                 .filter(|pb| !pb.is_background && pb.max_radius() > 0.0)
                 .map(|pb| (at, pb.max_radius(), Some(progressive_spec(pb, frame)))),
         })
+}
+
+/// Records standalone `PaintCmd::BackgroundBlur` commands together with any progressive side-table entries.
+pub(super) fn record_bg_blurs(
+    ctx: &mut RecordContext<'_>,
+    specs: Vec<BgBlurSpec>,
+    progs: Vec<Option<ProgressiveBlurSpec>>,
+) -> DesignResult<()> {
+    for (spec, prog) in specs.into_iter().zip(progs) {
+        let cmd = ctx
+            .builder
+            .push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })?;
+        if let Some(prog) = prog {
+            ctx.builder.mark_progressive_bg_blur(cmd, 0, prog)?;
+        }
+    }
+    Ok(())
+}
+
+/// Attaches progressive side-table entries to the `bg_blurs` slots of an isolated layer command.
+pub(super) fn mark_layer_bg_blurs(
+    ctx: &mut RecordContext<'_>,
+    cmd: usize,
+    progs: &[Option<ProgressiveBlurSpec>],
+) -> DesignResult<()> {
+    for (slot, prog) in progs.iter().enumerate() {
+        if let Some(prog) = *prog {
+            ctx.builder.mark_progressive_bg_blur(cmd, slot, prog)?;
+        }
+    }
+    Ok(())
 }

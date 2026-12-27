@@ -382,6 +382,39 @@ impl ProgressiveTable {
         }
         total.div_ceil(count).max(1)
     }
+
+    /// Nearest canvas texel coordinate for every cell column/row in `axes` (or `i32::MIN` outside `held`), and the bounding read range inside `held`.
+    pub fn canvas_samples(
+        axis: &ProgressiveAxis,
+        axes: &[PictureAxis; 2],
+        held: &[Range<i32>; 2],
+    ) -> ([Vec<i32>; 2], [Range<i32>; 2]) {
+        let h = axis.cell_texels();
+        let half = axis.cells as f64 / 2.0;
+        let mut coords = [Vec::new(), Vec::new()];
+        let mut reads = [0..0, 0..0];
+        for dim in 0..2 {
+            let count = axes[dim].cells as usize;
+            let mut list = vec![i32::MIN; count];
+            let mut lo = i32::MAX;
+            let mut hi = i32::MIN;
+            for part in &axes[dim].parts {
+                let mid = (part.tile() * TILE_TEXELS + TILE_TEXELS / 2) as f64;
+                for cell in part.table() {
+                    let k = f64::from(cell - part.offset) - half + 0.5;
+                    let tx = (mid + k * h).floor() as i32;
+                    if held[dim].contains(&tx) {
+                        list[cell as usize] = tx;
+                        lo = lo.min(tx);
+                        hi = hi.max(tx + 1);
+                    }
+                }
+            }
+            coords[dim] = list;
+            reads[dim] = if lo < hi { lo..hi } else { held[dim].start..held[dim].start };
+        }
+        (coords, reads)
+    }
 }
 
 /// Precomputed 1024-grid sub-steps and tile flags for sharp-enabled tiles (`m < 512` and `min r <= 1`).
@@ -721,6 +754,7 @@ pub fn blur_pass_bg(
     let is_horiz = vy == 0.0;
     let is_vert = vx == 0.0;
     let is_gaussian = axis.kernel == BlurKernel::Gaussian;
+    let lut: [f32; 256] = std::array::from_fn(|b| sampled(b as u32 * SHARE_ONE * SHARE_ONE, mode));
 
     for cy in 0..height {
         let by = table.row_bounds[cy];
@@ -734,7 +768,15 @@ pub fn blur_pass_bg(
             let [kx_min, kx_max] = limits[0][cx][pass];
             let cx_clamped = (cx as i32 * 256).clamp(kx_min, kx_max);
             let (cix, cqx) = (cx_clamped >> 8, (cx_clamped & 255) as u32);
-            let center = sample_bilinear_256(src, width, (cix, cqx), (ciy, cqy), bx, by, mode);
+            let center = if cqx == 0 && cqy == 0 {
+                if cix < bx[0] || cix >= bx[1] || ciy < by[0] || ciy >= by[1] {
+                    [0.0; 4]
+                } else {
+                    src[ciy as usize * width + cix as usize].map(|b| lut[usize::from(b)])
+                }
+            } else {
+                sample_bilinear_256(src, width, (cix, cqx), (ciy, cqy), bx, by, mode)
+            };
             let r = table.radius_at_cell(axis, cx, cy, pass);
             let dst_idx = cy * width + cx;
             if r <= 1.0 {
@@ -766,7 +808,16 @@ pub fn blur_pass_bg(
                         let tx = cx as i32 + sgn * j;
                         let tx_256 = tx * 256;
                         if tx_256 >= kx_min && tx_256 <= kx_max {
-                            let s = sample_bilinear_256(src, width, (tx, 0), (ciy, cqy), bx, by, mode);
+                            let s = if cqy == 0 {
+                                if tx < bx[0] || tx >= bx[1] || ciy < by[0] || ciy >= by[1] {
+                                    [0.0; 4]
+                                } else {
+                                    src[ciy as usize * width + tx as usize]
+                                        .map(|b| lut[usize::from(b)])
+                                }
+                            } else {
+                                sample_bilinear_256(src, width, (tx, 0), (ciy, cqy), bx, by, mode)
+                            };
                             for ch in 0..4 {
                                 acc[ch] += s[ch] * wj;
                             }
@@ -776,7 +827,16 @@ pub fn blur_pass_bg(
                         let ty = cy as i32 + sgn * j;
                         let ty_256 = ty * 256;
                         if ty_256 >= ky_min && ty_256 <= ky_max {
-                            let s = sample_bilinear_256(src, width, (cix, cqx), (ty, 0), bx, by, mode);
+                            let s = if cqx == 0 {
+                                if cix < bx[0] || cix >= bx[1] || ty < by[0] || ty >= by[1] {
+                                    [0.0; 4]
+                                } else {
+                                    src[ty as usize * width + cix as usize]
+                                        .map(|b| lut[usize::from(b)])
+                                }
+                            } else {
+                                sample_bilinear_256(src, width, (cix, cqx), (ty, 0), bx, by, mode)
+                            };
                             for ch in 0..4 {
                                 acc[ch] += s[ch] * wj;
                             }

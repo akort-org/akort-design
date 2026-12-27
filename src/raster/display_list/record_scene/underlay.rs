@@ -204,7 +204,7 @@ fn glass_scene_reach(ts: Transform2D, reach_design: f64) -> f32 {
 fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
     let (mut boxes, mut is_over_content) = (Vec::new(), false);
     let mut grounds = Grounds::default();
-    for cmd in &ctx.builder.commands {
+    for (cmd_idx, cmd) in ctx.builder.commands.iter().enumerate() {
         let specs = match cmd {
             PaintCmd::BackgroundBlur { spec, .. } => std::slice::from_ref(spec),
             PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs,
@@ -236,14 +236,25 @@ fn blur_boxes(ctx: &RecordContext<'_>, [x, y]: [f32; 2]) -> Vec<BlurBox> {
                 continue;
             }
         };
-        boxes.extend(specs.iter().filter_map(|spec| {
+        boxes.extend(specs.iter().enumerate().filter_map(|(slot, spec)| {
             let [x0, y0, x1, y1] = ctx.builder.path(spec.path)?.bounds;
             let (min_x, min_y, max_x, max_y) =
                 transformed_rect_aabb(spec.transform, x0, y0, x1, y1);
+            let reach = ctx
+                .builder
+                .progressive_bg_blur(cmd_idx, slot)
+                .map_or(0.0, |prog| {
+                    let design = crate::raster::exact::progressive_blur::progressive_bg_backdrop_reach_design(
+                        prog.max_radius(),
+                        prog.s_theta(),
+                    );
+                    glass_scene_reach(spec.transform, design)
+                });
+            let local = [min_x - reach, min_y - reach, max_x + reach, max_y + reach];
             Some(BlurBox {
-                bounds: [min_x + x, min_y + y, max_x + x, max_y + y],
+                bounds: [local[0] + x, local[1] + y, local[2] + x, local[3] + y],
                 is_over_content,
-                is_backed: grounds.hide_the_page([min_x, min_y, max_x, max_y]),
+                is_backed: grounds.hide_the_page(local),
             })
         }));
         grounds.follow(cmd, &ctx.builder);

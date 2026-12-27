@@ -243,6 +243,22 @@ pub fn lattice_m(rc_max: f64, s_theta: f64) -> i64 {
     m_size.min(m_cap).clamp(1, PROGRESSIVE_PICTURE_TEXELS)
 }
 
+/// Design-space margin outside a progressive background blur's box that its border cells or sharp samples read.
+pub fn progressive_bg_backdrop_reach_design(max_radius: f32, s_theta: f64) -> f64 {
+    if !max_radius.is_finite() || max_radius <= 0.0 {
+        return 0.0;
+    }
+    let r = f64::from(max_radius);
+    let s = if s_theta.is_finite() {
+        s_theta.clamp(1.0, std::f64::consts::SQRT_2)
+    } else {
+        std::f64::consts::SQRT_2
+    };
+    let cell_1x = (TILE_TEXELS as f64 / lattice_m(2.0 * r, s) as f64).ceil();
+    let cap_reach = (r / 32.0).ceil();
+    1.0 + cell_1x.max(cap_reach) + 3.0
+}
+
 fn ceil_div(value: i64, by: i64) -> i64 {
     -(-value).div_euclid(by)
 }

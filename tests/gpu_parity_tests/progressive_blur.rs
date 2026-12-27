@@ -571,3 +571,94 @@ fn progressive_bg_blur_includes_shapes_touching_glass_box() {
         "4x blurred border edge at (160, 56) missed abutting red shape: {px4_blur:?}"
     );
 }
+
+#[test]
+fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
+    if !require_gpu_or_skip("progressive_bg_blur_standalone_export_matches_whole_page_crop") {
+        return;
+    }
+    let make_nodes = |start_r: f32, end_r: f32| {
+        let board_bg = filled(
+            "board_bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 100.0, 80.0],
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        let abutting = filled(
+            "abutting",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 40.0, 80.0],
+            [1.0, 0.0, 0.0, 1.0],
+        );
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            [40.0, 10.0, 50.0, 60.0],
+            [1.0, 1.0, 1.0, 0.01],
+        );
+        glass.effects.push(progressive_effect(
+            true,
+            start_r,
+            end_r,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ));
+        (board_bg, abutting, glass)
+    };
+    let crop = |img: &akort_design::ir::RgbaImage, x0: u32, y0: u32, w: u32, h: u32| {
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in y0..y0 + h {
+            let start = ((y * img.width + x0) * 4) as usize;
+            pixels.extend_from_slice(&img.pixels[start..start + (w * 4) as usize]);
+        }
+        akort_design::ir::RgbaImage {
+            width: w,
+            height: h,
+            pixels,
+            budget_guard: Default::default(),
+        }
+    };
+
+    for (name, scale, start_r, end_r) in [
+        ("standalone_border_1x", 1.0_f32, 1.1_f32, 64.0_f32),
+        ("standalone_sharp_4x", 4.0_f32, 0.0_f32, 16.0_f32),
+    ] {
+        let (bg, strip, glass) = make_nodes(start_r, end_r);
+        let mut whole = Scene::board(100.0, 80.0, vec![bg.clone(), strip.clone(), glass.clone()]);
+        whole.scale = scale;
+        whole.background = None;
+        whole.doc.pages = vec![akort_design::ir::PageMeta {
+            id: "page".into(),
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            root_children: vec![whole.root.clone()],
+            ..akort_design::ir::PageMeta::default()
+        }];
+        let (whole_gpu, whole_cpu) = assert_parity(&format!("{name}_whole"), &whole);
+        assert_same_bytes(&format!("{name}_whole"), &whole_gpu.image, &whole_cpu.image);
+
+        let s = scale as u32;
+        let expected = crop(&whole_cpu.image, 40 * s, 10 * s, 50 * s, 60 * s);
+
+        let mut standalone = Scene::board(100.0, 80.0, vec![]);
+        standalone.doc.nodes.clear();
+        standalone.doc.nodes.insert(bg.id.clone(), bg);
+        standalone.doc.nodes.insert(strip.id.clone(), strip);
+        standalone.doc.nodes.insert(glass.id.clone(), glass);
+        standalone.root = NodeId::new("glass");
+        standalone.scale = scale;
+        standalone.background = None;
+        standalone.doc.pages = vec![akort_design::ir::PageMeta {
+            id: "page".into(),
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            root_children: vec![
+                NodeId::new("board_bg"),
+                NodeId::new("abutting"),
+                NodeId::new("glass"),
+            ],
+            ..akort_design::ir::PageMeta::default()
+        }];
+        let (solo_gpu, solo_cpu) = assert_parity(name, &standalone);
+        assert_same_bytes(name, &solo_gpu.image, &solo_cpu.image);
+        assert_same_bytes(&format!("{name}_vs_crop"), &solo_cpu.image, &expected);
+    }
+}

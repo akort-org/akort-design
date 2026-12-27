@@ -299,6 +299,17 @@ impl<'a> LayerReader<'a> {
 fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 {
     let mut reach = 0.0_f64;
     for effect in node.effects.iter().filter(|e| e.visible) {
+        if let Some(pb) = crate::ir::ProgressiveBlur::of(&effect.kind)
+            .filter(|pb| pb.is_background && pb.max_radius() > 0.0)
+        {
+            reach = reach.max(
+                crate::raster::exact::progressive_blur::progressive_bg_backdrop_reach_design(
+                    pb.max_radius(),
+                    std::f64::consts::SQRT_2,
+                ),
+            );
+            continue;
+        }
         let EffectKind::Exotic { kind, raw } = &effect.kind else {
             continue;
         };
@@ -408,5 +419,82 @@ mod tests {
         for kind in ["FOREGROUND_BLUR", "DROP_SHADOW"] {
             assert!(of(vec![floor(), row(kind)]).is_empty(), "{kind}");
         }
+    }
+
+    #[test]
+    fn progressive_bg_blur_target_reach_expands_to_touching_page_sibling() {
+        let schema = KiwiSchema {
+            defs: Vec::new(),
+            defs_by_name: std::collections::BTreeMap::new(),
+        };
+        let mut glass = crate::ir::NodeRecord {
+            width: 50.0,
+            height: 60.0,
+            ..crate::ir::NodeRecord::default()
+        };
+        glass.transform.m02 = 40.0;
+        glass.transform.m12 = 10.0;
+        glass.effects.push(Effect {
+            visible: true,
+            blend_mode: crate::ir::BlendMode::Normal,
+            kind: crate::ir::ProgressiveBlur {
+                is_background: true,
+                start_radius: 0.0,
+                end_radius: 16.0,
+                start_offset: [0.5, 0.0],
+                end_offset: [0.5, 1.0],
+            }
+            .into_effect(),
+        });
+        let reach = target_glass_reach(&schema, &glass);
+        assert!(
+            reach >= 4.0,
+            "expected progressive bg reach >= 4, got {reach}"
+        );
+        let placed = object([
+            (
+                "size",
+                object([("x", KiwiValue::Float(40.0)), ("y", KiwiValue::Float(80.0))]),
+            ),
+            (
+                "transform",
+                object([
+                    ("m00", KiwiValue::Float(1.0)),
+                    ("m01", KiwiValue::Float(0.0)),
+                    ("m02", KiwiValue::Float(0.0)),
+                    ("m10", KiwiValue::Float(0.0)),
+                    ("m11", KiwiValue::Float(1.0)),
+                    ("m12", KiwiValue::Float(0.0)),
+                ]),
+            ),
+        ]);
+        let mut sibling = crate::ir::NodeRecord {
+            width: 40.0,
+            height: 80.0,
+            ..crate::ir::NodeRecord::default()
+        };
+        sibling.transform.m02 = 0.0;
+        sibling.transform.m12 = 0.0;
+        let mut items = vec![Item::layer(1, false), Item::layer(2, true)];
+        items[0].part = Part::of(&placed, &sibling, true, 0.0);
+        items[1].part = Part::of(&placed, &glass, true, reach);
+        let blank = |id: u32| UnloadedLayer {
+            page: NodeId::new("page"),
+            order_key: format!("{id}"),
+            guid: WireGuid::default(),
+            id: NodeId::new(format!("n{id}")),
+            name: String::new(),
+            bounds: None,
+            may_be_hidden: false,
+            may_reach_further: false,
+        };
+        let mut layers = vec![(1, blank(1)), (2, blank(2))];
+        reach_of_layers(&items, &mut layers);
+        let strip_box = layers[0].1.bounds.expect("sibling bounds");
+        let target_box = layers[1].1.bounds.expect("target bounds");
+        assert!(
+            overlaps(strip_box, target_box),
+            "abutting sibling {strip_box:?} must overlap expanded target {target_box:?}"
+        );
     }
 }

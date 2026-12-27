@@ -32,6 +32,24 @@ impl VisibleRows {
         eff_scale: f32,
         kernel: BlurKernel,
     ) -> Self {
+        Self::for_rows(
+            dl,
+            f64::from(kept.start),
+            f64::from(kept.end),
+            viewport_ts,
+            eff_scale,
+            kernel,
+        )
+    }
+
+    fn for_rows(
+        dl: &DisplayList,
+        top: f64,
+        bottom: f64,
+        viewport_ts: Transform2D,
+        eff_scale: f32,
+        kernel: BlurKernel,
+    ) -> Self {
         let behind =
             |radius: f32, prog: Option<crate::raster::display_list::ProgressiveBlurSpec>| {
                 let px = match prog {
@@ -85,8 +103,8 @@ impl VisibleRows {
             })
             .sum();
         Self {
-            top: f64::from(kept.start) - reach as f64,
-            bottom: f64::from(kept.end) + reach as f64,
+            top: top - reach as f64,
+            bottom: bottom + reach as f64,
         }
     }
 
@@ -111,11 +129,11 @@ impl VisibleRows {
 impl CpuTinySkiaBackend<'_> {
     /// Leaves out what a list draws above and below a picture of `height` rows at `view`.
     pub(super) fn show_rows_of(&mut self, dl: &DisplayList, view: ReplayView, height: u32) {
-        let top = view.roi_offset.1 as u32;
-        let rows = top..top.saturating_add(height);
-        self.visible_rows = Some(VisibleRows::for_band(
+        let top = f64::from(view.roi_offset.1);
+        self.visible_rows = Some(VisibleRows::for_rows(
             dl,
-            rows,
+            top,
+            top + f64::from(height),
             view.canvas_viewport(),
             self.eff_scale,
             self.look.kernel,

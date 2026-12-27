@@ -743,6 +743,19 @@ impl DisplayListBuilder {
         )
     }
 
+    pub(crate) fn progressive_bg_blur(
+        &self,
+        cmd: usize,
+        slot: usize,
+    ) -> Option<ProgressiveBlurSpec> {
+        let key = (u32::try_from(cmd).ok()?, u32::try_from(slot).ok()?);
+        let at = self
+            .progressive_bg_blurs
+            .binary_search_by_key(&key, |&(k, _)| k)
+            .ok()?;
+        Some(self.progressive_bg_blurs[at].1)
+    }
+
     /// Marks the `PushIsolatedLayer` at `cmd` as using a `TEXTURE` (`GRAIN`) displacement.
     pub fn mark_texture_layer(&mut self, cmd: usize, spec: TextureSpec) -> DesignResult<()> {
         let key = u32::try_from(cmd).map_err(|_| DesignError::LimitExceeded {

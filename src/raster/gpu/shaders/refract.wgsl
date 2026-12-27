@@ -205,6 +205,10 @@ fn tile_coord(root: i32, tile: i32, disp_c: f32, inv_h: f32, half_n_minus_half: 
     let local = unfused1(f32(root - tile * 512) - 255.5);
     let shifted = unfused1(local + disp_c);
     let u = unfused1(unfused1(shifted * inv_h) + half_n_minus_half);
+    let n_cap = unfused1(unfused1(half_n_minus_half * 2.0) + 1.0);
+    if !(u >= -1.0 && u < n_cap) {
+        return vec2<i32>(-2, 0);
+    }
     let ii = floor(u);
     let frac = unfused1(u - ii);
     let share = i32(clamp(ceil(unfused1(unfused1(frac * 256.0) - 0.5)), 0.0, 256.0));
@@ -221,6 +225,9 @@ fn rf_cell(x: i32, y: i32, s: u32) -> vec4<u32> {
 }
 
 fn sample_tile(cx: vec2<i32>, cy: vec2<i32>, s: u32) -> vec4<f32> {
+    if cx.x < -1 || cy.x < -1 {
+        return vec4<f32>(0.0);
+    }
     let sx = u32(cx.y);
     let sy = u32(cy.y);
     let inv_x = GLASS_SHARE_ONE - sx;

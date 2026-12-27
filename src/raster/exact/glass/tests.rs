@@ -293,6 +293,7 @@ fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
                 lattice.inv_cell_size_f32(),
                 lattice.half_n_minus_half(),
             )
+            .unwrap()
             .0;
             let s2 = evaluate_glass_sample(
                 [rx, ry],
@@ -348,4 +349,65 @@ fn backdrop_reach_and_limit_clamping_diagnostics() {
     reflect.reflection = 20.0;
     assert!(reflect.backdrop_reach_canvas(6.0) < 700.0);
     assert!(reflect.backdrop_reach_canvas(8.0) < 750.0);
+}
+
+#[test]
+fn huge_finite_glass_optics_do_not_overflow_cell_coord() {
+    let p = GlassParams {
+        size: [10_000.0, 10_000.0],
+        corner_radius: 16.0,
+        depth: 4_096.0,
+        refraction: 16_384.0,
+        dispersion: 16_384.0,
+        light: 0.0,
+        angle_deg: 45.0,
+        frost: 2.0,
+        bevel: 0.0,
+        reflection: 0.0,
+    };
+    let lattice = GlassLattice::new(p, 4.0);
+    let vp = Transform2D {
+        m00: 4.0,
+        m11: 4.0,
+        ..Transform2D::identity()
+    };
+    let node_ts = Transform2D {
+        m02: 16.0,
+        m12: 16.0,
+        ..Transform2D::identity()
+    };
+    let xform = GlassTransform::from_canvas_ts(vp, node_ts).unwrap();
+    let cells = vec![[200, 100, 50, 255]; 16 * 16];
+    // Rim at local (2, 50) -> root (72, 264) in tile (0, 0), where u exceeds i32::MAX.
+    let out = evaluate_glass_sample(
+        [72, 264],
+        [0, 0],
+        0,
+        &p,
+        lattice,
+        xform,
+        &cells,
+        [16, 16],
+        [0, 0],
+        FigmaRounding::Export,
+    );
+    assert_eq!(out, [0, 0, 0, 0]);
+    for disp in [
+        1.0e12_f32,
+        -1.0e12,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ] {
+        assert_eq!(
+            tile_sample_coord(
+                256,
+                0,
+                disp,
+                lattice.inv_cell_size_f32(),
+                lattice.half_n_minus_half()
+            ),
+            None
+        );
+    }
 }

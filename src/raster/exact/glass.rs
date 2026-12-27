@@ -493,8 +493,10 @@ impl GlassLattice {
         let hi_src = f64::from(tile_seen.end - 1) + 0.5 + max_disp_canvas;
         let u_lo = (lo_src - mid) * inv_h + half;
         let u_hi = (hi_src - mid) * inv_h + half;
-        let start = (u_lo.floor() as i64 - 1).clamp(0, self.n_cap) as i32;
-        let end = (u_hi.floor() as i64 + 3).clamp(start as i64, self.n_cap) as i32;
+        let lo_cell = u_lo.floor().clamp(-1.0, self.n_cap as f64) as i64;
+        let hi_cell = u_hi.floor().clamp(-2.0, self.n_cap as f64) as i64;
+        let start = (lo_cell - 1).clamp(0, self.n_cap) as i32;
+        let end = (hi_cell + 3).clamp(start as i64, self.n_cap) as i32;
         start..end
     }
 
@@ -689,7 +691,7 @@ pub fn eval_geometry(lx: f32, ly: f32, params: &GlassParams) -> ([f32; 2], f32, 
     (disp, t, n_out)
 }
 
-/// Exact bilinear coordinate `(cell, share)` in tile `tile` for canvas texel `root` with canvas displacement `disp_c`.
+/// Exact bilinear coordinate `(cell, share)` in tile `tile` for canvas texel `root`, or `None` outside the lattice.
 #[inline]
 pub fn tile_sample_coord(
     root: i32,
@@ -697,16 +699,20 @@ pub fn tile_sample_coord(
     disp_c: f32,
     inv_h: f32,
     half_n_minus_half: f32,
-) -> (i32, u32) {
+) -> Option<(i32, u32)> {
     let local = (root - tile * TILE_TEXELS as i32) as f32 - 255.5;
     let shifted = unfused1(local + disp_c);
     let u = unfused1(unfused1(shifted * inv_h) + half_n_minus_half);
+    let n_cap = unfused1(unfused1(half_n_minus_half * 2.0) + 1.0);
+    if !(u >= -1.0 && u < n_cap) {
+        return None;
+    }
     let ii = u.floor();
     let frac = unfused1(u - ii);
     let share = unfused1(unfused1(frac * 256.0) - 0.5)
         .ceil()
         .clamp(0.0, 256.0) as u32;
-    (ii as i32, share)
+    Some((ii as i32, share))
 }
 
 /// Direct `2n -> n` horizontal blur pass matching `refract.wgsl::fs_glass_blur_h` bit-for-bit.
@@ -914,18 +920,30 @@ pub fn evaluate_glass_sample(
     let half = lattice.half_n_minus_half();
     let ca = params.safe_dispersion();
     let mut color = if ca == 0.0 || (disp_cx == 0.0 && disp_cy == 0.0) {
-        let cx = tile_sample_coord(root[0], tile[0], disp_cx, inv_h, half);
-        let cy = tile_sample_coord(root[1], tile[1], disp_cy, inv_h, half);
-        sample_tile_bilinear(cells, cell_size, cell_origin, cx, cy, rounding)
+        match (
+            tile_sample_coord(root[0], tile[0], disp_cx, inv_h, half),
+            tile_sample_coord(root[1], tile[1], disp_cy, inv_h, half),
+        ) {
+            (Some(cx), Some(cy)) => {
+                sample_tile_bilinear(cells, cell_size, cell_origin, cx, cy, rounding)
+            }
+            _ => [0.0; 4],
+        }
     } else {
         let mut acc = [0.0_f32; 4];
         for tap in &DISPERSION_SPECTRUM {
             let mul = unfused1(1.0 + unfused1(tap.factor * ca));
             let dx = unfused1(disp_cx * mul);
             let dy = unfused1(disp_cy * mul);
-            let cx = tile_sample_coord(root[0], tile[0], dx, inv_h, half);
-            let cy = tile_sample_coord(root[1], tile[1], dy, inv_h, half);
-            let c = sample_tile_bilinear(cells, cell_size, cell_origin, cx, cy, rounding);
+            let c = match (
+                tile_sample_coord(root[0], tile[0], dx, inv_h, half),
+                tile_sample_coord(root[1], tile[1], dy, inv_h, half),
+            ) {
+                (Some(cx), Some(cy)) => {
+                    sample_tile_bilinear(cells, cell_size, cell_origin, cx, cy, rounding)
+                }
+                _ => [0.0; 4],
+            };
             for ch in 0..4 {
                 let w = tap.weights[ch];
                 if w > 0.0 {

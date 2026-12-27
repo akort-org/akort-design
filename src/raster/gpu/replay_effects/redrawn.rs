@@ -22,6 +22,13 @@ use crate::raster::layer_bounds::Toucher;
 /// Part of a scene unit by which shapes have to overlap.
 const SLIVER: f64 = 1e-3;
 
+/// How backdrop commands are selected behind a glass.
+#[derive(Debug, Clone, Copy)]
+enum BackdropSelection {
+    Even,
+    Progressive { any_sharp: bool },
+}
+
 /// What Figma draws again behind a glass, and the boxes that cut it.
 pub(super) struct Redrawn {
     pub(super) backdrop: Backdrop,
@@ -44,9 +51,56 @@ impl Redrawn {
         layers: &LayerStack,
         dl: &DisplayList,
         spec: &BgBlurSpec,
+        lattices: [Lattice; 2],
+        below: usize,
+        bounds: ([f64; 4], Region),
+    ) -> DesignResult<Option<Self>> {
+        Self::build(
+            session,
+            layers,
+            dl,
+            spec,
+            lattices,
+            below,
+            bounds,
+            BackdropSelection::Even,
+        )
+    }
+
+    /// Backdrop selection for progressive background blur, including shapes touching border cells or sharp-tile samples.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_progressive(
+        session: &mut GpuReplaySession<'_>,
+        layers: &LayerStack,
+        dl: &DisplayList,
+        spec: &BgBlurSpec,
+        lattices: [Lattice; 2],
+        below: usize,
+        bounds: ([f64; 4], Region),
+        any_sharp: bool,
+    ) -> DesignResult<Option<Self>> {
+        Self::build(
+            session,
+            layers,
+            dl,
+            spec,
+            lattices,
+            below,
+            bounds,
+            BackdropSelection::Progressive { any_sharp },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        session: &mut GpuReplaySession<'_>,
+        layers: &LayerStack,
+        dl: &DisplayList,
+        spec: &BgBlurSpec,
         [ground, inside]: [Lattice; 2],
         below: usize,
         (glass, whole): ([f64; 4], Region),
+        selection: BackdropSelection,
     ) -> DesignResult<Option<Self>> {
         let (Some(underlay), _) = layers.page(dl) else {
             return Ok(None);
@@ -79,15 +133,32 @@ impl Redrawn {
             (session.eff_scale, session.look.kernel),
         );
         let toucher = |list, area| Toucher::new(list, ts, blur_scale, size, area);
-        // Less than any px, so that what only touches the box is left out.
         let ink = spec.ink.map_or(seen, |ink| ink.map(f64::from));
-        let box_of = [
-            seen[0].max(ink[0]) + SLIVER,
-            seen[1].max(ink[1]) + SLIVER,
-            seen[2].min(ink[2]) - SLIVER,
-            seen[3].min(ink[3]) - SLIVER,
-        ];
-        // Beside each side of the box; only what lies there and in the box, too, is ever read of what is beyond.
+        let is_progressive = matches!(selection, BackdropSelection::Progressive { .. });
+        let has_sharp = matches!(
+            selection,
+            BackdropSelection::Progressive { any_sharp: true }
+        );
+        let box_of = match selection {
+            // Less than any px, so that what only touches the box is left out for even background blur.
+            BackdropSelection::Even => [
+                seen[0].max(ink[0]) + SLIVER,
+                seen[1].max(ink[1]) + SLIVER,
+                seen[2].min(ink[2]) - SLIVER,
+                seen[3].min(ink[3]) - SLIVER,
+            ],
+            BackdropSelection::Progressive { any_sharp: true } => {
+                let [px, py] = [2.0 / f64::from(ts.m00), 2.0 / f64::from(ts.m11)];
+                [seen[0] - px, seen[1] - py, seen[2] + px, seen[3] + py]
+            }
+            BackdropSelection::Progressive { any_sharp: false } => [
+                seen[0].max(ink[0]),
+                seen[1].max(ink[1]),
+                seen[2].min(ink[2]),
+                seen[3].min(ink[3]),
+            ],
+        };
+        // Beside each side of the box; for progressive blur any shape touching these strips supplies border cells.
         let beside = [0, 1, 2, 3].map(|side: usize| {
             let mut strip = around;
             strip[(side + 2) % 4] = seen[side];
@@ -116,13 +187,25 @@ impl Redrawn {
             session.budget,
             |list, cmd, reach| {
                 let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
-                inner.touches(cmd)
-                    && (reach == Reach::Box || beside.iter_mut().any(|side| side.touches(cmd)))
+                if is_progressive {
+                    match reach {
+                        Reach::Box => inner.touches(cmd),
+                        Reach::Edge => beside.iter_mut().any(|side| side.touches(cmd)),
+                    }
+                } else {
+                    inner.touches(cmd)
+                        && (reach == Reach::Box || beside.iter_mut().any(|side| side.touches(cmd)))
+                }
             },
         )?;
         let shows_beyond = is_upright;
+        let below_region = if has_sharp {
+            whole.widened([1, 1])
+        } else {
+            whole
+        };
         let of_below = match backdrop.inside {
-            None => flat_bytes(session, &backdrop.below, whole)?,
+            None => flat_bytes(session, &backdrop.below, below_region)?,
             Some(_) => None,
         };
         if of_below.is_some() && !shows_beyond {

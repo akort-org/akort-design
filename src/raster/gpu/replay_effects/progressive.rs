@@ -681,7 +681,7 @@ pub(super) fn apply_progressive_bg(
     let limits = ProgressiveTable::box_limits(&axes, edges);
     let lattice = axis.lattice();
 
-    if let Some(redrawn) = Redrawn::new(
+    if let Some(redrawn) = Redrawn::new_progressive(
         session,
         layers,
         dl,
@@ -689,6 +689,7 @@ pub(super) fn apply_progressive_bg(
         [lattice, lattice],
         below,
         (glass, whole),
+        sharp_grid.any_sharp,
     )? {
         debug_assert!(redrawn.backdrop.inside.is_none());
         let strokes = std::mem::take(&mut session.stroke_cache);

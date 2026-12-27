@@ -502,3 +502,72 @@ fn progressive_layer_blur_with_shadows_matches_cpu_and_gpu() {
         "expected drop shadow blurred below card, got {below_shadow:?}"
     );
 }
+
+#[test]
+fn progressive_bg_blur_includes_shapes_touching_glass_box() {
+    if !require_gpu_or_skip("progressive_bg_blur_includes_shapes_touching_glass_box") {
+        return;
+    }
+    let make_scene = |scale: f32, start_r: f32, end_r: f32| {
+        let board_bg = filled(
+            "board_bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 100.0, 80.0],
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        let abutting = filled(
+            "abutting",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 40.0, 80.0],
+            [1.0, 0.0, 0.0, 1.0],
+        );
+        let mut glass = filled(
+            "glass",
+            NodeKind::Rectangle,
+            [40.0, 10.0, 50.0, 60.0],
+            [1.0, 1.0, 1.0, 0.01],
+        );
+        glass.effects.push(progressive_effect(
+            true,
+            start_r,
+            end_r,
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ));
+        let mut s = Scene::board(100.0, 80.0, vec![board_bg, abutting, glass]);
+        s.scale = scale;
+        s.background = None;
+        s.doc.pages = vec![akort_design::ir::PageMeta {
+            id: "page".into(),
+            background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            root_children: vec![s.root.clone()],
+            ..akort_design::ir::PageMeta::default()
+        }];
+        s
+    };
+
+    // 1x with start_r=1.1, end_r=64 (m=256, h=2, any_sharp=false): pure Wanted::Border cell read at (40, 10).
+    let s1 = make_scene(1.0, 1.1, 64.0);
+    let (gpu1, cpu1) = assert_parity("bg_touching_border_1x", &s1);
+    assert_same_bytes("bg_touching_border_1x", &gpu1.image, &cpu1.image);
+    let px1 = crate::pixel_at(&cpu1.image, 40, 10);
+    assert!(
+        px1[0] >= px1[1].saturating_add(5),
+        "1x blurred border edge at (40, 10) missed abutting red shape: {px1:?}"
+    );
+
+    // 4x with start_r=0, end_r=16 (m=256, h=2, any_sharp=true): tests sharp_at(-1, 0) at y=42 and border cell at y=56.
+    let s4 = make_scene(4.0, 0.0, 16.0);
+    let (gpu4, cpu4) = assert_parity("bg_touching_sharp_4x", &s4);
+    assert_same_bytes("bg_touching_sharp_4x", &gpu4.image, &cpu4.image);
+    let px4_top = crate::pixel_at(&cpu4.image, 160, 42);
+    assert!(
+        px4_top[0] >= px4_top[1].saturating_add(12),
+        "4x sharp edge at (160, 42) missed abutting red shape: {px4_top:?}"
+    );
+    let px4_blur = crate::pixel_at(&cpu4.image, 160, 56);
+    assert!(
+        px4_blur[0] >= px4_blur[1].saturating_add(3),
+        "4x blurred border edge at (160, 56) missed abutting red shape: {px4_blur:?}"
+    );
+}

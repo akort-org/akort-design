@@ -4,7 +4,7 @@ use std::ops::{Deref, DerefMut, Range};
 
 use tiny_skia::Pixmap;
 
-use super::backdrop::{Layers, Redrawn, Scratch, rows};
+use super::backdrop::{BackdropSelection, Layers, Redrawn, Scratch, rows};
 use super::picture::{Extent, Kept, reads_around};
 use super::{CpuTinySkiaBackend, PixelRegion, ResolvedBgBlur};
 use crate::error::{DesignError, DesignResult};
@@ -329,7 +329,10 @@ impl CpuTinySkiaBackend<'_> {
         let redrawn = if surfaces.is_in_blur() {
             None
         } else {
-            self.redrawn(dl, view, blur, glass, below, [lattice, lattice])?
+            let selection = BackdropSelection::Progressive {
+                any_sharp: sharp_grid.any_sharp,
+            };
+            self.redrawn(dl, view, blur, glass, below, [lattice, lattice], selection)?
         };
         let rendered = match redrawn {
             Some(redrawn) => Some(self.progressive_bg_redrawn(

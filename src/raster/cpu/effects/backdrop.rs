@@ -30,6 +30,15 @@ const SLIVER: f64 = 1e-3;
 /// A box that cuts what is drawn, and where it lies.
 pub(super) type BoxClip = (PathData, Transform2D);
 
+/// How backdrop commands are selected behind a glass.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BackdropSelection {
+    /// Even background blur: only shapes overlapping the glass interior count.
+    Even,
+    /// Progressive background blur: shapes touching the 1-cell border ring or sharp-tile neighborhood count too.
+    Progressive { any_sharp: bool },
+}
+
 /// What Figma draws again behind a glass, and the boxes that cut it.
 pub(super) struct Redrawn {
     pub(super) backdrop: Backdrop,
@@ -106,7 +115,15 @@ impl CpuTinySkiaBackend<'_> {
         let redrawn = if surfaces.is_in_blur() {
             None
         } else {
-            self.redrawn(dl, view, blur, glass, below, [ground, inside])?
+            self.redrawn(
+                dl,
+                view,
+                blur,
+                glass,
+                below,
+                [ground, inside],
+                BackdropSelection::Even,
+            )?
         };
         let cells = match redrawn {
             Some(redrawn) => self.blur_redrawn(&redrawn, view, [ground, inside], &seen)?,
@@ -133,6 +150,7 @@ impl CpuTinySkiaBackend<'_> {
     /// What Figma draws again; `None` over a page that is not known, and for a turned glass over one that is not opaque, where the canvas is all there is.
     ///
     /// `glass` is the box of what is seen on the canvas. The lattices are for all but the content of a round clip and for that, which is wanted apart if they differ.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn redrawn(
         &self,
         dl: &DisplayList,
@@ -141,6 +159,7 @@ impl CpuTinySkiaBackend<'_> {
         glass: [f64; 4],
         below: usize,
         [ground, inside]: [Lattice; 2],
+        selection: BackdropSelection,
     ) -> DesignResult<Option<Redrawn>> {
         let Some(underlay) = dl.underlay.as_deref() else {
             return Ok(None);
@@ -163,15 +182,28 @@ impl CpuTinySkiaBackend<'_> {
         let around = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
         let [_, _, width, height] = dl.crop_bounds;
         let size = [width, height].map(|side| (side * self.eff_scale).ceil().max(1.0) as u32);
-        // Less than any px, so that what only touches the box is left out.
         let ink = blur.ink.map_or(seen, |ink| ink.map(f64::from));
-        let box_of = [
-            x0.max(ink[0]) + SLIVER,
-            y0.max(ink[1]) + SLIVER,
-            x1.min(ink[2]) - SLIVER,
-            y1.min(ink[3]) - SLIVER,
-        ];
-        // Beside each side of the box; only what lies there and in the box, too, is ever read of what is beyond.
+        let is_progressive = matches!(selection, BackdropSelection::Progressive { .. });
+        let box_of = match selection {
+            // Less than any px, so that what only touches the box is left out for even background blur.
+            BackdropSelection::Even => [
+                x0.max(ink[0]) + SLIVER,
+                y0.max(ink[1]) + SLIVER,
+                x1.min(ink[2]) - SLIVER,
+                y1.min(ink[3]) - SLIVER,
+            ],
+            BackdropSelection::Progressive { any_sharp: true } => {
+                let [px, py] = [2.0 / f64::from(ts.m00), 2.0 / f64::from(ts.m11)];
+                [x0 - px, y0 - py, x1 + px, y1 + py]
+            }
+            BackdropSelection::Progressive { any_sharp: false } => [
+                x0.max(ink[0]),
+                y0.max(ink[1]),
+                x1.min(ink[2]),
+                y1.min(ink[3]),
+            ],
+        };
+        // Beside each side of the box; for progressive blur any shape touching these strips supplies border cells.
         let beside = [0, 1, 2, 3].map(|side: usize| {
             let mut strip = around;
             strip[(side + 2) % 4] = seen[side];
@@ -198,8 +230,15 @@ impl CpuTinySkiaBackend<'_> {
             &self.budget,
             |list, cmd, reach| {
                 let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
-                inner.touches(cmd)
-                    && (reach == Reach::Box || beside.iter_mut().any(|side| side.touches(cmd)))
+                if is_progressive {
+                    match reach {
+                        Reach::Box => inner.touches(cmd),
+                        Reach::Edge => beside.iter_mut().any(|side| side.touches(cmd)),
+                    }
+                } else {
+                    inner.touches(cmd)
+                        && (reach == Reach::Box || beside.iter_mut().any(|side| side.touches(cmd)))
+                }
             },
         )?;
         let own_box = (PathData::rect(blur.path.bounds), blur.transform);

@@ -380,3 +380,46 @@ fn extreme_values_limits_memory_budget_and_zero_length_behave_safely() {
         assert_eq!(zero_round.diagnostics[0].0, "StrokeLookNotDrawn");
     });
 }
+
+#[test]
+fn dense_cubic_path_charges_arc_storage_and_rejects_f32_overflow() {
+    with_test_wavering_sequence(&SAMPLE_SEQ, || {
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        for i in 1..=200 {
+            let x = i as f32 * 4.0;
+            pb.cubic_to(x - 3.0, 2.0, x - 1.0, -2.0, x, 0.0);
+        }
+        let dense_cubics = pb.finish().unwrap();
+        // High frequency yields 0 sample vertices, so only contour/arc storage triggers LimitExceeded.
+        let tight = RequestMemoryBudget::new(32 * 1024);
+        let err = wavering_stroke_outline(
+            &dense_cubics,
+            &plain_stroke(2.0),
+            true,
+            dyn_stroke(10_000.0, 0.8, 0.5),
+            &tight,
+        );
+        assert!(
+            matches!(err, Err(DesignError::LimitExceeded { .. })),
+            "expected LimitExceeded when wavering arc tables exceed budget"
+        );
+
+        // Coordinates finite in f64 (weight * wiggle = 1e39) that overflow f32 must fall back with a diagnostic.
+        let out = build(
+            "M 0 0 L 10 0",
+            &plain_stroke(1.0e38),
+            true,
+            dyn_stroke(0.5, 10.0, 0.5),
+        )
+        .unwrap();
+        assert!(matches!(out.outline, StrokeLookResult::FallbackEven));
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|(c, m)| *c == "StrokeLookNotDrawn" && m.contains("overflow")),
+            "expected overflow diagnostic, got {:?}",
+            out.diagnostics
+        );
+    });
+}

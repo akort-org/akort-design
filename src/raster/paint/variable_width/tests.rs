@@ -248,3 +248,71 @@ fn extreme_values_do_not_hang_or_produce_nan() {
     assert!(matches!(out.outline, VariableWidthResult::FallbackEven));
     assert_eq!(out.diagnostics[0].0, "StrokeWidthPointLimit");
 }
+
+#[test]
+fn dense_paths_charge_contour_and_arc_storage_and_reject_f32_overflow() {
+    use tiny_skia::PathBuilder;
+
+    // Dense cubic path: 200 cubics need ~104 KB of arc tables plus contour storage.
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    for i in 1..=200 {
+        let x = i as f32 * 4.0;
+        pb.cubic_to(x - 3.0, 2.0, x - 1.0, -2.0, x, 0.0);
+    }
+    let dense_cubics = pb.finish().unwrap();
+    // Budget comfortably fits the 200-cubic input path + initial PART_BYTES (~26 KB), but NOT 104 KB of arc tables.
+    let tight_cubic_budget = RequestMemoryBudget::new(40 * 1024);
+    let err = variable_width_stroke_outline(
+        &dense_cubics,
+        &plain_stroke(2.0),
+        true,
+        &[wp(0.0, 0.0, 0.0, 0), wp(1.0, 0.0, 0.0, 0)],
+        &tight_cubic_budget,
+    );
+    assert!(
+        matches!(err, Err(DesignError::LimitExceeded { .. })),
+        "expected LimitExceeded when arc tables exceed budget"
+    );
+
+    // Dense straight path under an input-only budget must also fail before allocating ContourSegs.
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    for i in 1..=500 {
+        pb.line_to(i as f32, 0.0);
+    }
+    let dense_lines = pb.finish().unwrap();
+    let input_only = RequestMemoryBudget::new(6 * 1024);
+    let err = variable_width_stroke_outline(
+        &dense_lines,
+        &plain_stroke(2.0),
+        true,
+        &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)],
+        &input_only,
+    );
+    assert!(
+        matches!(err, Err(DesignError::LimitExceeded { .. })),
+        "expected LimitExceeded for dense straight path under input-only budget"
+    );
+
+    // Coordinates finite in f64 (weight * ascent = 1e39) that overflow f32 must fall back with a diagnostic.
+    let mut overflow_stroke = plain_stroke(1.0e38);
+    overflow_stroke.align = StrokeAlign::Center;
+    let out = build(
+        "M 0 0 L 10 0",
+        &overflow_stroke,
+        true,
+        &[wp(0.0, 10.0, 10.0, 0), wp(1.0, 10.0, 10.0, 0)],
+    );
+    assert!(
+        matches!(out.outline, VariableWidthResult::FallbackEven),
+        "f32 overflow must fall back instead of producing non-finite path"
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|(c, m)| *c == "StrokeLookNotDrawn" && m.contains("overflow")),
+        "expected overflow diagnostic, got {:?}",
+        out.diagnostics
+    );
+}

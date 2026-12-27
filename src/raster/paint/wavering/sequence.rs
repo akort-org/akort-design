@@ -46,7 +46,7 @@ impl Drop for ResetGuard {
     }
 }
 
-/// Runs `f` with a thread-local test sequence supplying `u(1..=values.len())`.
+/// For tests only: runs `f` with a thread-local sequence supplying `u(1..=values.len())`.
 #[doc(hidden)]
 pub fn with_test_wavering_sequence<R>(values: &[f64], f: impl FnOnce() -> R) -> R {
     let prev = TEST_SEQUENCE.with(|slot| slot.borrow_mut().replace(Rc::from(values)));

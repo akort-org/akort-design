@@ -2,12 +2,15 @@
 
 use std::borrow::Cow;
 
-use kurbo::{PathSeg, Point};
+use kurbo::Point;
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Stroke as SkiaStroke};
 
-use super::arclen::{ContourSeg, is_real_corner, sample_contour};
+use super::arclen::{
+    ContourSeg, is_finite_f32, is_finite_f32_point, is_real_corner, prepare_contours,
+    sample_contour,
+};
 use super::caps::{CapShape, line_between_heads};
-use super::dashes::{contours, dashes_of};
+use super::dashes::dashes_of;
 use super::offset::{side_of, stroke_outline};
 use super::strokes::build_arrow_caps_path_budgeted;
 use super::variable_width::{VariableWidthResult, variable_width_stroke_outline};
@@ -20,6 +23,7 @@ use crate::raster::RequestMemoryBudget;
 
 pub(crate) mod sequence;
 
+#[doc(hidden)]
 pub use sequence::with_test_wavering_sequence;
 
 /// Miter limit used on the wiggled centreline (matches Figma's `wv-sharp`).
@@ -242,7 +246,13 @@ fn validate_params(
     };
     let d = f64::from(dynamic.frequency) * w;
     let amp = wig * w;
-    if !d.is_finite() || d <= 0.0 || !amp.is_finite() || !stroke_width.is_finite() {
+    let miter_reach = stroke_width * 0.5 * f64::from(WAVERING_MITER_LIMIT);
+    if !d.is_finite()
+        || d <= 0.0
+        || !is_finite_f32(amp)
+        || !is_finite_f32(stroke_width)
+        || !is_finite_f32(amp + miter_reach)
+    {
         diagnostics.push((
             "StrokeLookNotDrawn",
             "the wavering of this stroke overflows finite coordinates; it is an even line"
@@ -350,6 +360,10 @@ fn build_open_contour(
     let (p_start, _) = sample_contour(segs, false, 0.0);
     let (p_stub, _) = sample_contour(segs, false, eps);
     let (p_end, _) = sample_contour(segs, false, total_len);
+    if !is_finite_f32_point(p_start) || !is_finite_f32_point(p_stub) || !is_finite_f32_point(p_end)
+    {
+        return false;
+    }
 
     let mut pts = Vec::with_capacity(n + 2);
     pts.push(p_stub);
@@ -358,7 +372,7 @@ fn build_open_contour(
         let (pt, tan) = sample_contour(segs, false, s);
         let uk = next_u(k, notes);
         let displaced = pt + side_of(tan) * (params.amp * uk);
-        if !displaced.x.is_finite() || !displaced.y.is_finite() {
+        if !is_finite_f32_point(displaced) {
             return false;
         }
         pts.push(displaced);
@@ -414,7 +428,7 @@ fn build_closed_contour(
         let (pt, tan) = sample_contour(segs, true, s);
         let uk = next_u(i + 1, notes);
         let displaced = pt + side_of(tan) * (params.amp * uk);
-        if !displaced.x.is_finite() || !displaced.y.is_finite() {
+        if !is_finite_f32_point(displaced) {
             return false;
         }
         pts.push(displaced);
@@ -453,28 +467,19 @@ fn build_wavering_centerline(
     diagnostics: &mut Vec<(&'static str, String)>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<CenterlineOutcome> {
-    let raw_contours = contours(base_path);
-    let mut prepared: Vec<(Vec<ContourSeg>, bool, f64, usize)> =
-        Vec::with_capacity(raw_contours.len());
+    let (prepared_contours, _contour_res) = prepare_contours(base_path, budget)?;
+    let mut prepared: Vec<(&[ContourSeg], bool, f64, usize)> =
+        Vec::with_capacity(prepared_contours.len());
     let mut total_verts: usize = 0;
 
-    for (sides, is_closed) in &raw_contours {
-        let mut segs: Vec<ContourSeg> = Vec::with_capacity(sides.len());
-        let mut s_acc = 0.0_f64;
-        for side in sides {
-            let seg: PathSeg = side.segment();
-            if let Some(cseg) = ContourSeg::new(seg, s_acc) {
-                s_acc += cseg.len;
-                segs.push(cseg);
-            }
-        }
-        if segs.is_empty() || s_acc <= POS_EPS {
+    for contour in &prepared_contours {
+        if contour.segs.is_empty() || contour.total_len <= POS_EPS {
             continue;
         }
-        let n_f = if *is_closed {
-            (s_acc / params.d).floor()
+        let n_f = if contour.is_closed {
+            (contour.total_len / params.d).floor()
         } else {
-            (s_acc / params.d + 1e-5).floor()
+            (contour.total_len / params.d + 1e-5).floor()
         };
         if !n_f.is_finite() || n_f > MAX_WAVE_VERTICES as f64 {
             diagnostics.push((
@@ -496,7 +501,7 @@ fn build_wavering_centerline(
             ));
             return Ok(CenterlineOutcome::FallbackEven);
         }
-        prepared.push((segs, *is_closed, s_acc, n));
+        prepared.push((&contour.segs, contour.is_closed, contour.total_len, n));
     }
 
     if prepared.is_empty() {

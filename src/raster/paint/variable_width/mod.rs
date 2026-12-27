@@ -3,9 +3,10 @@
 use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, Point, Vec2};
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder};
 
-use super::arclen::{ContourSeg, is_real_corner};
+use super::arclen::{
+    ContourSeg, is_finite_f32, is_finite_f32_point, is_real_corner, prepare_contours,
+};
 use super::caps::CapShape;
-use super::dashes::contours;
 use super::offset::{MAX_HALVINGS, PART_BYTES, push_cap_with_half, push_join_with_half, side_of};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{Stroke, StrokeAlign, StrokeCap, StrokeJoin, WidthPoint};
@@ -99,6 +100,7 @@ struct Builder<'b> {
     parts: usize,
     reserved: MemoryReservation,
     budget: &'b RequestMemoryBudget,
+    overflowed: bool,
 }
 
 impl Builder<'_> {
@@ -116,11 +118,25 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn check_point(&mut self, p: Point) -> bool {
+        if is_finite_f32_point(p) {
+            true
+        } else {
+            self.overflowed = true;
+            false
+        }
+    }
+
     fn move_to(&mut self, p: Point) {
-        self.pb.move_to(p.x as f32, p.y as f32);
+        if self.check_point(p) {
+            self.pb.move_to(p.x as f32, p.y as f32);
+        }
     }
 
     fn line_to_if_moved(&mut self, prev: Point, to: Point) {
+        if !self.check_point(to) {
+            return;
+        }
         if (to.x as f32) != (prev.x as f32) || (to.y as f32) != (prev.y as f32) {
             self.pb.line_to(to.x as f32, to.y as f32);
         }
@@ -130,13 +146,16 @@ impl Builder<'_> {
         match edge {
             Edge::Line(p0, p1) => self.line_to_if_moved(p0, p1),
             Edge::Quad(_, p1, p2) => {
-                self.pb
-                    .quad_to(p1.x as f32, p1.y as f32, p2.x as f32, p2.y as f32);
+                if self.check_point(p1) && self.check_point(p2) {
+                    self.pb
+                        .quad_to(p1.x as f32, p1.y as f32, p2.x as f32, p2.y as f32);
+                }
             }
             Edge::Cubic(c) => {
                 if c.p0 == c.p1 && c.p2 == c.p3 {
                     self.line_to_if_moved(c.p0, c.p3);
-                } else {
+                } else if self.check_point(c.p1) && self.check_point(c.p2) && self.check_point(c.p3)
+                {
                     self.pb.cubic_to(
                         c.p1.x as f32,
                         c.p1.y as f32,
@@ -297,16 +316,18 @@ fn build_seg_parts(
     let q_start = (seg.s_start / total_len).clamp(0.0, 1.0);
     let q_end = ((seg.s_start + seg.len) / total_len).clamp(0.0, 1.0);
     let mut breaks: Vec<f64> = vec![0.0];
-    for knot in &profile.knots {
-        if knot.x > q_start + POS_EPS && knot.x < q_end - POS_EPS {
-            let local_s = knot.x * total_len - seg.s_start;
-            let t = seg.param_at_arclen(local_s);
-            if let Some(&prev) = breaks.last()
-                && t > prev + POS_EPS
-                && t < 1.0 - POS_EPS
-            {
-                breaks.push(t);
-            }
+    let first_knot = profile.knots.partition_point(|k| k.x <= q_start + POS_EPS);
+    for knot in &profile.knots[first_knot..] {
+        if knot.x >= q_end - POS_EPS {
+            break;
+        }
+        let local_s = knot.x * total_len - seg.s_start;
+        let t = seg.param_at_arclen(local_s);
+        if let Some(&prev) = breaks.last()
+            && t > prev + POS_EPS
+            && t < 1.0 - POS_EPS
+        {
+            breaks.push(t);
         }
     }
     breaks.push(1.0);
@@ -503,7 +524,7 @@ pub(crate) fn variable_width_stroke_outline(
     } else {
         f64::from(stroke.weight) * 2.0
     };
-    if !effective_weight.is_finite() || !(effective_weight * profile.max_ascent).is_finite() {
+    if !is_finite_f32(effective_weight) || !is_finite_f32(effective_weight * profile.max_ascent) {
         diagnostics.push((
             "StrokeLookNotDrawn",
             "the changing width of this stroke overflows finite coordinates; it is an even line"
@@ -535,12 +556,13 @@ pub(crate) fn variable_width_stroke_outline(
     let tol = CURVE_TOL_PX.min((effective_weight * profile.max_ascent * 1e-3).max(1e-4));
     let tol2 = tol * tol;
 
-    let raw_contours = contours(path);
+    let (prepared_contours, _contour_res) = prepare_contours(path, budget)?;
     let mut builder = Builder {
         pb: PathBuilder::new(),
         parts: 0,
         reserved: budget.try_reserve(path.verbs().len().saturating_mul(PART_BYTES))?,
         budget,
+        overflowed: false,
     };
 
     let mut had_curve = false;
@@ -549,16 +571,10 @@ pub(crate) fn variable_width_stroke_outline(
     let mut non_empty_contours = 0usize;
     let mut had_zero_length_with_cap = false;
 
-    for (sides, is_closed) in &raw_contours {
-        let mut segs: Vec<ContourSeg> = Vec::with_capacity(sides.len());
-        let mut s_acc = 0.0_f64;
-        for side in sides {
-            if let Some(seg) = ContourSeg::new(side.segment(), s_acc) {
-                s_acc += seg.len;
-                segs.push(seg);
-            }
-        }
-        let total_len = s_acc;
+    for contour in &prepared_contours {
+        let segs = &contour.segs;
+        let is_closed = contour.is_closed;
+        let total_len = contour.total_len;
         if segs.is_empty() || total_len <= POS_EPS {
             if line_cap != LineCap::Butt {
                 had_zero_length_with_cap = true;
@@ -566,15 +582,14 @@ pub(crate) fn variable_width_stroke_outline(
             continue;
         }
         non_empty_contours += 1;
-        had_closed |= *is_closed;
+        had_closed |= is_closed;
         had_curve |= segs.iter().any(|seg| !seg.is_straight);
 
         let count = segs.len();
         let mut corners = vec![false; count];
         for i in 0..count {
             let next = (i + 1) % count;
-            if (*is_closed || i + 1 < count) && is_real_corner(segs[i].ends[1], segs[next].ends[0])
-            {
+            if (is_closed || i + 1 < count) && is_real_corner(segs[i].ends[1], segs[next].ends[0]) {
                 corners[i] = true;
                 had_corner = true;
             }
@@ -617,42 +632,72 @@ pub(crate) fn variable_width_stroke_outline(
             };
             let half = effective_weight * profile.eval(q);
             if half > 0.0 {
-                builder.charge()?;
-                push_join_with_half(
-                    &mut builder.pb,
-                    segs[next].curve.p0,
-                    [segs[i].ends[1], segs[next].ends[0]],
-                    half,
-                    join_look,
-                );
+                let reach = half * f64::from(miter_limit);
+                let at = segs[next].curve.p0;
+                if !is_finite_f32(at.x + reach)
+                    || !is_finite_f32(at.x - reach)
+                    || !is_finite_f32(at.y + reach)
+                    || !is_finite_f32(at.y - reach)
+                {
+                    builder.overflowed = true;
+                } else {
+                    builder.charge()?;
+                    push_join_with_half(
+                        &mut builder.pb,
+                        at,
+                        [segs[i].ends[1], segs[next].ends[0]],
+                        half,
+                        join_look,
+                    );
+                }
             }
         }
 
-        if !*is_closed && line_cap != LineCap::Butt {
+        if !is_closed && line_cap != LineCap::Butt {
             let h_start = effective_weight * profile.eval(0.0);
             if h_start > 0.0 {
-                builder.charge()?;
-                push_cap_with_half(
-                    &mut builder.pb,
-                    segs[0].curve.p0,
-                    -segs[0].ends[0],
-                    h_start,
-                    line_cap,
-                );
+                let at = segs[0].curve.p0;
+                let reach = h_start * std::f64::consts::SQRT_2;
+                if !is_finite_f32(at.x + reach)
+                    || !is_finite_f32(at.x - reach)
+                    || !is_finite_f32(at.y + reach)
+                    || !is_finite_f32(at.y - reach)
+                {
+                    builder.overflowed = true;
+                } else {
+                    builder.charge()?;
+                    push_cap_with_half(&mut builder.pb, at, -segs[0].ends[0], h_start, line_cap);
+                }
             }
             let last = &segs[count - 1];
             let h_end = effective_weight * profile.eval(1.0);
             if h_end > 0.0 {
-                builder.charge()?;
-                push_cap_with_half(
-                    &mut builder.pb,
-                    last.curve.p3,
-                    last.ends[1],
-                    h_end,
-                    line_cap,
-                );
+                let at = last.curve.p3;
+                let reach = h_end * std::f64::consts::SQRT_2;
+                if !is_finite_f32(at.x + reach)
+                    || !is_finite_f32(at.x - reach)
+                    || !is_finite_f32(at.y + reach)
+                    || !is_finite_f32(at.y - reach)
+                {
+                    builder.overflowed = true;
+                } else {
+                    builder.charge()?;
+                    push_cap_with_half(&mut builder.pb, at, last.ends[1], h_end, line_cap);
+                }
             }
         }
+    }
+
+    if builder.overflowed {
+        diagnostics.push((
+            "StrokeLookNotDrawn",
+            "the changing width of this stroke overflows finite coordinates; it is an even line"
+                .to_owned(),
+        ));
+        return Ok(VariableWidthOutcome {
+            outline: VariableWidthResult::FallbackEven,
+            diagnostics,
+        });
     }
 
     if non_empty_contours == 0 && had_zero_length_with_cap {

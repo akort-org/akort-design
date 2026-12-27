@@ -1,8 +1,12 @@
 //! High-precision Gauss-Legendre arc-length parameterization for stroked contours.
 
 use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, PathSeg, Point, Vec2};
+use tiny_skia::{Path, PathSegment};
 
+use super::dashes::{Side, contours};
 use super::offset::{SMOOTH, ends_of, is_line};
+use crate::error::{DesignError, DesignResult};
+use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
 const ARC_STEPS: usize = 64;
 
@@ -20,6 +24,18 @@ const GL5_W: [f64; 5] = [
     0.239_314_335_249_683_24,
     0.118_463_442_528_094_54,
 ];
+
+/// Whether `v` stays finite after narrowing to `f32` for `tiny_skia::PathBuilder`.
+#[inline]
+pub(super) fn is_finite_f32(v: f64) -> bool {
+    (v as f32).is_finite()
+}
+
+/// Whether both coordinates of `p` stay finite after narrowing to `f32`.
+#[inline]
+pub(super) fn is_finite_f32_point(p: Point) -> bool {
+    is_finite_f32(p.x) && is_finite_f32(p.y)
+}
 
 fn gl5_arclen(curve: &CubicBez, a: f64, b: f64) -> f64 {
     let dt = b - a;
@@ -40,7 +56,7 @@ pub(super) struct ContourSeg {
     pub(super) is_straight: bool,
     pub(super) s_start: f64,
     pub(super) len: f64,
-    arc_table: Option<[f64; ARC_STEPS + 1]>,
+    arc_table: Option<Box<[f64; ARC_STEPS + 1]>>,
 }
 
 impl ContourSeg {
@@ -68,7 +84,7 @@ impl ContourSeg {
                 arc_table: None,
             });
         }
-        let mut table = [0.0_f64; ARC_STEPS + 1];
+        let mut table = Box::new([0.0_f64; ARC_STEPS + 1]);
         for step in 0..ARC_STEPS {
             let a = step as f64 / ARC_STEPS as f64;
             let b = (step + 1) as f64 / ARC_STEPS as f64;
@@ -171,6 +187,70 @@ impl ContourSeg {
         };
         (pos, tangent)
     }
+}
+
+pub(super) struct PreparedContour {
+    pub(super) segs: Vec<ContourSeg>,
+    pub(super) is_closed: bool,
+    pub(super) total_len: f64,
+}
+
+/// Reserves contour and arc-table memory up front, then builds parameterized contours.
+pub(super) fn prepare_contours(
+    path: &Path,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<PreparedContour>, MemoryReservation)> {
+    let mut n_contours = 0usize;
+    let mut n_segs = 0usize;
+    let mut n_curved = 0usize;
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(_) => n_contours = n_contours.saturating_add(1),
+            PathSegment::LineTo(_) | PathSegment::Close => n_segs = n_segs.saturating_add(1),
+            PathSegment::QuadTo(_, _) | PathSegment::CubicTo(_, _, _) => {
+                n_segs = n_segs.saturating_add(1);
+                n_curved = n_curved.saturating_add(1);
+            }
+        }
+    }
+    let overflow = || DesignError::LimitExceeded {
+        limit: "MAX_PEAK_REQUEST_BYTES",
+        actual: u64::MAX,
+        max: budget.limit_bytes() as u64,
+    };
+    let seg_bytes = n_segs
+        .checked_mul(std::mem::size_of::<Side>() + std::mem::size_of::<ContourSeg>())
+        .ok_or_else(overflow)?;
+    let arc_bytes = n_curved
+        .checked_mul(std::mem::size_of::<[f64; ARC_STEPS + 1]>())
+        .ok_or_else(overflow)?;
+    let contour_bytes = n_contours
+        .checked_mul(std::mem::size_of::<PreparedContour>())
+        .ok_or_else(overflow)?;
+    let total_bytes = seg_bytes
+        .checked_add(arc_bytes)
+        .and_then(|v| v.checked_add(contour_bytes))
+        .ok_or_else(overflow)?;
+    let reservation = budget.try_reserve(total_bytes)?;
+
+    let raw = contours(path);
+    let mut out = Vec::with_capacity(raw.len());
+    for (sides, is_closed) in raw {
+        let mut segs = Vec::with_capacity(sides.len());
+        let mut s_acc = 0.0_f64;
+        for side in sides {
+            if let Some(cseg) = ContourSeg::new(side.segment(), s_acc) {
+                s_acc += cseg.len;
+                segs.push(cseg);
+            }
+        }
+        out.push(PreparedContour {
+            segs,
+            is_closed,
+            total_len: s_acc,
+        });
+    }
+    Ok((out, reservation))
 }
 
 pub(super) fn is_real_corner(before: Vec2, after: Vec2) -> bool {

@@ -9,7 +9,7 @@ mod pattern;
 mod strokes;
 pub(crate) mod undrawn;
 mod variable_width;
-pub mod wavering;
+mod wavering;
 
 use tiny_skia::{Color, Path, PathSegment, Pixmap, Point, Stroke as SkiaStroke, StrokeDash};
 
@@ -27,6 +27,7 @@ pub(crate) use offset::{push_join, stroke_outline};
 pub(crate) use pattern::fill_with_cells;
 pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
 pub(crate) use variable_width::variable_width_half_extents;
+#[doc(hidden)]
 pub use wavering::with_test_wavering_sequence;
 pub(crate) use wavering::{
     StrokeLookResult, active_wave_wiggle, has_wavering_sequence, node_has_active_wavering,

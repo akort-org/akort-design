@@ -7,6 +7,7 @@ mod replay;
 mod row_cull;
 mod svg_images;
 
+pub(crate) use effects::TextureSourceMemo;
 #[cfg(feature = "gpu")]
 pub(crate) use effects::{aligned_texture_source_box, texture_export_disp_mat};
 #[cfg(feature = "gpu")]
@@ -143,11 +144,7 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     decoded_images_total_bytes: usize,
     stroke_cache: HashMap<(usize, u32), Option<Arc<CachedStroke>>>,
     stroke_cache_bytes: usize,
-    texture_source_cache: HashMap<effects::TextureSourceKey, Arc<effects::CachedTextureSource>>,
-    texture_source_cache_bytes: usize,
     texture_depth: usize,
-    #[cfg(test)]
-    texture_source_misses: u32,
     boolean_cache: Option<BooleanCacheEntry>,
     diagnostics: Vec<CapabilityDiagnostic>,
     last_pass: Option<(usize, usize, u32)>,
@@ -171,11 +168,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             decoded_images_total_bytes: 0,
             stroke_cache: HashMap::new(),
             stroke_cache_bytes: 0,
-            texture_source_cache: HashMap::new(),
-            texture_source_cache_bytes: 0,
             texture_depth: 0,
-            #[cfg(test)]
-            texture_source_misses: 0,
             boolean_cache: None,
             diagnostics: Vec::new(),
             last_pass: None,
@@ -187,11 +180,6 @@ impl<'a> CpuTinySkiaBackend<'a> {
         self.stroke_cache_bytes = 0;
     }
 
-    pub(crate) fn clear_texture_source_cache(&mut self) {
-        self.texture_source_cache.clear();
-        self.texture_source_cache_bytes = 0;
-    }
-
     pub(crate) fn replay_into_pixmap(
         &mut self,
         display_list: &DisplayList,
@@ -199,11 +187,24 @@ impl<'a> CpuTinySkiaBackend<'a> {
         params: CpuReplayParams,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<()> {
+        let mut memo = TextureSourceMemo::new(display_list);
+        self.replay_into_pixmap_with_memo(display_list, target, params, diagnostics, &mut memo)
+    }
+
+    pub(crate) fn replay_into_pixmap_with_memo<'d>(
+        &mut self,
+        display_list: &'d DisplayList,
+        target: &mut Pixmap,
+        params: CpuReplayParams,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        memo: &mut TextureSourceMemo<'d>,
+    ) -> DesignResult<()> {
         self.visible_rows = None;
-        self.replay_pass(display_list, target, params, diagnostics)
+        self.replay_pass(display_list, target, params, diagnostics, memo)
     }
 
     /// Only `kept_rows` of `target` are exact afterwards; other rows may miss whole commands.
+    #[cfg(test)]
     pub(crate) fn replay_band_into_pixmap(
         &mut self,
         display_list: &DisplayList,
@@ -211,6 +212,27 @@ impl<'a> CpuTinySkiaBackend<'a> {
         params: CpuReplayParams,
         kept_rows: Range<u32>,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) -> DesignResult<()> {
+        let mut memo = TextureSourceMemo::new(display_list);
+        self.replay_band_into_pixmap_with_memo(
+            display_list,
+            target,
+            params,
+            kept_rows,
+            diagnostics,
+            &mut memo,
+        )
+    }
+
+    /// Band replay sharing a caller-scoped [`TextureSourceMemo`] across the passes of one band.
+    pub(crate) fn replay_band_into_pixmap_with_memo<'d>(
+        &mut self,
+        display_list: &'d DisplayList,
+        target: &mut Pixmap,
+        params: CpuReplayParams,
+        kept_rows: Range<u32>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        memo: &mut TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
         let vp = Transform2D {
             m00: params.viewport_ts.sx,
@@ -227,15 +249,16 @@ impl<'a> CpuTinySkiaBackend<'a> {
             params.eff_scale,
             self.look.kernel,
         ));
-        self.replay_pass(display_list, target, params, diagnostics)
+        self.replay_pass(display_list, target, params, diagnostics, memo)
     }
 
-    fn replay_pass(
+    fn replay_pass<'d>(
         &mut self,
-        display_list: &DisplayList,
+        display_list: &'d DisplayList,
         target: &mut Pixmap,
         params: CpuReplayParams,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
+        memo: &mut TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
         self.eff_scale = params.eff_scale;
         self.passes = params.passes;
@@ -247,9 +270,8 @@ impl<'a> CpuTinySkiaBackend<'a> {
         );
         if self.last_pass.replace(identity) != Some(identity) {
             self.clear_stroke_cache();
-            self.clear_texture_source_cache();
         }
-        let result = self.replay_commands(display_list, target, params);
+        let result = self.replay_commands(display_list, target, params, memo);
         self.boolean_cache = None;
         extend_diagnostics_dedup(diagnostics, self.diagnostics.drain(..));
         result

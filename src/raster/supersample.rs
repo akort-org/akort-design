@@ -8,7 +8,7 @@ use crate::ir::{
 use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, RequestMemoryBudget};
 
 use super::coverage::Passes;
-use super::cpu::{CpuReplayParams, CpuTinySkiaBackend};
+use super::cpu::{CpuReplayParams, CpuTinySkiaBackend, TextureSourceMemo};
 use super::display_list::{DisplayList, PaintCmd};
 use super::exact::image_levels::ImageSampling;
 use super::exact::{PASS_BLEND_STEPS, PASS_COUNT, blend_pass, pass_store_table};
@@ -249,6 +249,7 @@ impl Scene<'_, '_> {
             let y1 = y0.saturating_add(band_h).min(px_h);
             let pad_top = pad.min(y0);
             let shift = -((y0 - pad_top) as f32) * f32::from(factor);
+            let mut memo = TextureSourceMemo::new(self.display_list);
             for (pass, weight) in PASSES_IN_ORDER {
                 fill_background(&mut band, self.background);
                 let params = CpuReplayParams {
@@ -262,12 +263,13 @@ impl Scene<'_, '_> {
                         0.0
                     },
                 };
-                let replayed = self.backend.replay_band_into_pixmap(
+                let replayed = self.backend.replay_band_into_pixmap_with_memo(
                     self.display_list,
                     &mut band,
                     params,
                     pad_top * texels..(pad_top + y1 - y0) * texels,
                     &mut self.diagnostics,
+                    &mut memo,
                 );
                 match replayed {
                     Ok(()) => {}

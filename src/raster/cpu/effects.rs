@@ -31,7 +31,7 @@ mod progressive;
 mod tent;
 
 use backdrop::scale_premul;
-pub(super) use noise::{CachedTextureSource, TextureSourceKey};
+pub(crate) use noise::TextureSourceMemo;
 #[cfg(feature = "gpu")]
 pub(crate) use noise::{aligned_texture_source_box, texture_export_disp_mat};
 pub(super) use tent::{CanvasFrame, TentEffect};

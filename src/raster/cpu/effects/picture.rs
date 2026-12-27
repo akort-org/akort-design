@@ -38,13 +38,14 @@ pub(super) fn reads_around(cmd: &PaintCmd) -> bool {
 
 impl CpuTinySkiaBackend<'_> {
     /// Fills an empty layer at `view` with the commands `range` of `dl` as Figma blurs them, in its own pictures.
-    pub(in crate::raster::cpu) fn draw_blurred_layer(
+    pub(in crate::raster::cpu) fn draw_blurred_layer<'d>(
         &mut self,
-        dl: &DisplayList,
+        dl: &'d DisplayList,
         range: Range<usize>,
         layer: &mut Pixmap,
         view: ReplayView,
         radius: f32,
+        memo: &mut super::TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
         let corner = view.frame.texel();
         let (width, height) = (layer.width(), layer.height());
@@ -78,7 +79,7 @@ impl CpuTinySkiaBackend<'_> {
                 Kept::default(),
                 &mut |backend, picture, view| {
                     backend.show_rows_of(dl, view, picture.height());
-                    backend.replay_part(dl, range.clone(), picture, view, true)
+                    backend.replay_part(dl, range.clone(), picture, view, true, memo)
                 },
             )?;
             blurred.push(cells.blurred(lattice, false, self.rounding));

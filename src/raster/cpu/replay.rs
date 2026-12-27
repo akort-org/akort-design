@@ -54,29 +54,31 @@ enum ShadowKind {
 }
 
 impl CpuTinySkiaBackend<'_> {
-    pub(super) fn replay_commands(
+    pub(super) fn replay_commands<'d>(
         &mut self,
-        dl: &DisplayList,
+        dl: &'d DisplayList,
         target: &mut Pixmap,
         params: CpuReplayParams,
+        memo: &mut super::TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
         let root_view = ReplayView::new(params.viewport_ts, dl);
         let surfaces = SurfaceStack::new(target, root_view, false);
-        self.replay_onto(dl, 0..dl.commands.len(), surfaces, params)
+        self.replay_onto(dl, 0..dl.commands.len(), surfaces, params, memo)
     }
 
     /// Draws the commands `range`, which close all that they open, over `target`, which lies at `view`; `is_in_blur` if they are the content of a blurred layer.
-    pub(super) fn replay_part(
+    pub(super) fn replay_part<'d>(
         &mut self,
-        dl: &DisplayList,
+        dl: &'d DisplayList,
         range: Range<usize>,
         target: &mut Pixmap,
         view: ReplayView,
         is_in_blur: bool,
+        memo: &mut super::TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
         let params = self.params_at(view);
         let surfaces = SurfaceStack::new(target, view, is_in_blur);
-        self.replay_onto(dl, range, surfaces, params)
+        self.replay_onto(dl, range, surfaces, params, memo)
     }
 
     /// Draws all of a list into a picture, cut by a box if there is one.
@@ -100,7 +102,8 @@ impl CpuTinySkiaBackend<'_> {
         }
         surfaces.close_outer_clips();
         let params = self.params_at(view);
-        self.replay_onto(list, 0..list.commands.len(), surfaces, params)
+        let mut memo = super::TextureSourceMemo::new(list);
+        self.replay_onto(list, 0..list.commands.len(), surfaces, params, &mut memo)
     }
 
     fn params_at(&self, view: ReplayView) -> CpuReplayParams {
@@ -124,18 +127,27 @@ impl CpuTinySkiaBackend<'_> {
         let strokes = std::mem::take(&mut self.stroke_cache);
         let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
         let boolean = self.boolean_cache.take();
-        let result = self.replay_part(underlay, 0..underlay.commands.len(), target, view, false);
+        let mut memo = super::TextureSourceMemo::new(underlay);
+        let result = self.replay_part(
+            underlay,
+            0..underlay.commands.len(),
+            target,
+            view,
+            false,
+            &mut memo,
+        );
         (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
         self.boolean_cache = boolean;
         result
     }
 
-    fn replay_onto(
+    fn replay_onto<'d>(
         &mut self,
-        dl: &DisplayList,
+        dl: &'d DisplayList,
         range: Range<usize>,
         mut surfaces: SurfaceStack<'_>,
         params: CpuReplayParams,
+        memo: &mut super::TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
         let params = with_shadow_reach(dl, params, self.look.kernel);
         let mut open_subtrees: Vec<usize> = Vec::new();
@@ -245,6 +257,7 @@ impl CpuTinySkiaBackend<'_> {
                             layer_view,
                             spec,
                             *bounds_hint,
+                            memo,
                         )?;
                     } else if let Some(spec) = prog
                         .filter(|s| progressive_blur_px(self.look.kernel, *s, self.eff_scale) > 0)
@@ -258,6 +271,7 @@ impl CpuTinySkiaBackend<'_> {
                             layer,
                             layer_view,
                             spec,
+                            memo,
                         )?;
                     } else if let Some(radius) = layer_blur_radius
                         .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
@@ -266,7 +280,14 @@ impl CpuTinySkiaBackend<'_> {
                         next = index_after_group(dl, idx)? - 1;
                         let layer_view = surfaces.view();
                         let (layer, _) = surfaces.target_and_clip();
-                        self.draw_blurred_layer(dl, idx + 1..next, layer, layer_view, radius)?;
+                        self.draw_blurred_layer(
+                            dl,
+                            idx + 1..next,
+                            layer,
+                            layer_view,
+                            radius,
+                            memo,
+                        )?;
                     }
                 }
                 PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(dl, &mut surfaces)?,

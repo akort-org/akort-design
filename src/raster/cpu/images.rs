@@ -124,9 +124,6 @@ impl CpuTinySkiaBackend<'_> {
             self.boolean_cache = None;
         }
         if self.budget.remaining_bytes() < needed_bytes {
-            self.clear_texture_source_cache();
-        }
-        if self.budget.remaining_bytes() < needed_bytes {
             self.clear_stroke_cache();
         }
         self.evict_images_while(pinned, |backend| {

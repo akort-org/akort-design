@@ -116,13 +116,14 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     /// Fills an empty layer at `view` with `range` of `dl` blurred progressively in its own 1024-texel pictures.
-    pub(in crate::raster::cpu) fn draw_progressive_blurred_layer(
+    pub(in crate::raster::cpu) fn draw_progressive_blurred_layer<'d>(
         &mut self,
-        dl: &DisplayList,
+        dl: &'d DisplayList,
         range: Range<usize>,
         layer: &mut Pixmap,
         view: ReplayView,
         spec: ProgressiveBlurSpec,
+        memo: &mut super::TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
         let corner = view.frame.texel();
         let (width, height) = (layer.width(), layer.height());
@@ -197,7 +198,7 @@ impl CpuTinySkiaBackend<'_> {
                 Kept::default(),
                 &mut |backend, picture, view| {
                     backend.show_rows_of(dl, view, picture.height());
-                    backend.replay_part(dl, range.clone(), picture, view, true)
+                    backend.replay_part(dl, range.clone(), picture, view, true, memo)
                 },
             )?;
             let mut cells = cells.into_guarded_vec();
@@ -215,7 +216,7 @@ impl CpuTinySkiaBackend<'_> {
                     let (mut pix, guard) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
                     self.passes = Passes::One(pass);
                     self.show_rows_of(dl, sharp_view, sharp_h);
-                    self.replay_part(dl, range.clone(), &mut pix, sharp_view, true)?;
+                    self.replay_part(dl, range.clone(), &mut pix, sharp_view, true, memo)?;
                     Ok((pix, guard))
                 })();
                 (self.passes, self.visible_rows) = saved;

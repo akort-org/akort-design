@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, Effect, EffectKind, EffectWord, GlassEffect, Paint, PreservedFigData,
-    ProgressiveBlur, UnknownEffectRaw, WireGuid,
+    BlendMode, ColorRgba, Effect, EffectKind, EffectWord, GlassEffect, NoiseEffect,
+    NoiseEffectKind, Paint, PreservedFigData, ProgressiveBlur, TextureEffect, UnknownEffectRaw,
+    WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, encode_message, kiwi_to_property,
@@ -66,6 +67,102 @@ impl GlassEffect {
     }
 }
 
+impl NoiseEffect {
+    fn from_kiwi(obj: &KiwiValue) -> Option<Self> {
+        let kind = match obj.field("noiseType").and_then(KiwiValue::as_str)? {
+            "MONOTONE" => NoiseEffectKind::Monotone,
+            "DUOTONE" => NoiseEffectKind::Duotone,
+            "MULTITONE" => NoiseEffectKind::Multitone,
+            _ => return None,
+        };
+        let size = obj
+            .field("noiseSize")
+            .and_then(vector_from_kiwi)
+            .map_or([1.0, 1.0], |(x, y)| [x, y]);
+        let density = obj
+            .field("density")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(0.5);
+        let color = obj
+            .field("color")
+            .and_then(color_from_kiwi)
+            .unwrap_or_else(|| ColorRgba::new(0.0, 0.0, 0.0, 1.0));
+        let secondary_color = obj
+            .field("secondaryColor")
+            .and_then(color_from_kiwi)
+            .unwrap_or_else(|| ColorRgba::new(1.0, 0.0, 0.0, 1.0));
+        let opacity = obj
+            .field("opacity")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(1.0);
+        let seed = obj.field("seed").and_then(|v| match v {
+            KiwiValue::Uint(n) => Some(*n),
+            KiwiValue::Int(n) => u32::try_from(*n).ok(),
+            KiwiValue::Float(n) if n.is_finite() && *n >= 0.0 => Some(*n as u32),
+            _ => None,
+        });
+        Some(Self {
+            kind,
+            size,
+            density,
+            color,
+            secondary_color,
+            opacity,
+            seed,
+        })
+    }
+
+    pub(crate) fn from_raw(
+        schema: &KiwiSchema,
+        raw: &UnknownEffectRaw,
+    ) -> DesignResult<Option<Self>> {
+        let Some(fields) = decode_unknown_effect_raw(schema, raw)? else {
+            return Ok(None);
+        };
+        Ok(Self::from_kiwi(&KiwiValue::Object(fields)))
+    }
+}
+
+impl TextureEffect {
+    fn from_kiwi(obj: &KiwiValue) -> Self {
+        let size = obj
+            .field("noiseSize")
+            .and_then(vector_from_kiwi)
+            .map_or([1.0, 1.0], |(x, y)| [x, y]);
+        let radius = obj
+            .field("radius")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(4.0);
+        let clip_to_shape = obj
+            .field("clipToShape")
+            .and_then(KiwiValue::as_bool)
+            .unwrap_or(true);
+        let seed = obj.field("seed").and_then(|v| match v {
+            KiwiValue::Uint(n) => Some(*n),
+            KiwiValue::Int(n) => u32::try_from(*n).ok(),
+            KiwiValue::Float(n) if n.is_finite() && *n >= 0.0 => Some(*n as u32),
+            _ => None,
+        });
+        Self {
+            size,
+            radius,
+            clip_to_shape,
+            seed,
+        }
+    }
+
+    #[allow(dead_code)] // Wired for TEXTURE recording in the next commit.
+    pub(crate) fn from_raw(
+        schema: &KiwiSchema,
+        raw: &UnknownEffectRaw,
+    ) -> DesignResult<Option<Self>> {
+        let Some(fields) = decode_unknown_effect_raw(schema, raw)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_kiwi(&KiwiValue::Object(fields))))
+    }
+}
+
 fn is_progressive(effect: &KiwiValue) -> bool {
     effect.field("blurOpType").and_then(KiwiValue::as_str) == Some("PROGRESSIVE")
 }
@@ -95,7 +192,29 @@ pub(super) fn effect_for(
     purpose: ImportPurpose,
 ) -> Effect {
     let read = effect_from_kiwi(effect, schema);
-    if purpose != ImportPurpose::RenderOnly || !is_progressive(effect) {
+    if purpose != ImportPurpose::RenderOnly {
+        return read;
+    }
+    if crate::raster::exact::noise_field::noise_and_texture_enabled() {
+        match effect.field("type").and_then(KiwiValue::as_str) {
+            Some("NOISE") => {
+                if let Some(noise) = NoiseEffect::from_kiwi(effect) {
+                    return Effect {
+                        kind: noise.into_effect(),
+                        ..read
+                    };
+                }
+            }
+            Some("GRAIN") => {
+                return Effect {
+                    kind: TextureEffect::from_kiwi(effect).into_effect(),
+                    ..read
+                };
+            }
+            _ => {}
+        }
+    }
+    if !is_progressive(effect) {
         return read;
     }
     let radius = effect

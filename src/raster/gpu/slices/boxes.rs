@@ -97,6 +97,7 @@ pub(in crate::raster::gpu) fn is_draw(cmd: &PaintCmd) -> bool {
         | PaintCmd::PopPassThroughLayer
         | PaintCmd::PushMaskGroup { .. }
         | PaintCmd::BeginMaskContent
-        | PaintCmd::PopMaskGroup => false,
+        | PaintCmd::PopMaskGroup
+        | PaintCmd::ApplyNoise { .. } => false,
     }
 }

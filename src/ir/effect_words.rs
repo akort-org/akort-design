@@ -398,6 +398,217 @@ pub fn is_glass_effect(kind: &EffectKind) -> bool {
     matches!(kind, EffectKind::Exotic { kind, .. } if kind == "GLASS")
 }
 
+/// Variant of Figma's `NOISE` effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoiseEffectKind {
+    Monotone,
+    Duotone,
+    Multitone,
+}
+
+/// Decoded fields of a Figma `NOISE` effect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseEffect {
+    pub kind: NoiseEffectKind,
+    pub size: [f32; 2],
+    pub density: f32,
+    pub color: ColorRgba,
+    pub secondary_color: ColorRgba,
+    pub opacity: f32,
+    pub seed: Option<u32>,
+}
+
+/// Decoded fields of a Figma `GRAIN` (`TEXTURE`) effect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextureEffect {
+    pub size: [f32; 2],
+    pub radius: f32,
+    pub clip_to_shape: bool,
+    pub seed: Option<u32>,
+}
+
+fn read_prop_point(
+    fields: &BTreeMap<String, PropertyValue>,
+    key: &str,
+    default: [f32; 2],
+) -> [f32; 2] {
+    let Some(PropertyValue::Object(obj)) = fields.get(key) else {
+        return default;
+    };
+    let x = obj.get("x").and_then(number).unwrap_or(default[0]);
+    let y = obj.get("y").and_then(number).unwrap_or(default[1]);
+    [x, y]
+}
+
+fn read_prop_color(
+    fields: &BTreeMap<String, PropertyValue>,
+    key: &str,
+    default: ColorRgba,
+) -> ColorRgba {
+    let Some(PropertyValue::Object(obj)) = fields.get(key) else {
+        return default;
+    };
+    ColorRgba::new(
+        obj.get("r").and_then(number).unwrap_or(default.r),
+        obj.get("g").and_then(number).unwrap_or(default.g),
+        obj.get("b").and_then(number).unwrap_or(default.b),
+        obj.get("a").and_then(number).unwrap_or(default.a),
+    )
+}
+
+fn read_prop_seed(fields: &BTreeMap<String, PropertyValue>) -> Option<u32> {
+    match fields.get("seed")? {
+        PropertyValue::Uint(v) => u32::try_from(*v).ok(),
+        PropertyValue::Int(v) => u32::try_from(*v).ok(),
+        PropertyValue::Float(v) if v.is_finite() && *v >= 0.0 => Some(*v as u32),
+        _ => None,
+    }
+}
+
+impl NoiseEffect {
+    /// Decodes a `NOISE` effect whose fields live directly in `raw.metadata`.
+    pub(crate) fn from_metadata(raw: &UnknownEffectRaw) -> Option<Self> {
+        if !raw.kiwi_bytes.is_empty() {
+            return None;
+        }
+        let PropertyValue::Object(fields) = raw.metadata.as_ref()? else {
+            return None;
+        };
+        let kind = match fields.get("noiseType") {
+            Some(PropertyValue::String(s)) => match s.as_str() {
+                "MONOTONE" => NoiseEffectKind::Monotone,
+                "DUOTONE" => NoiseEffectKind::Duotone,
+                "MULTITONE" => NoiseEffectKind::Multitone,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let density = fields.get("density").and_then(number).unwrap_or(0.5);
+        let opacity = fields.get("opacity").and_then(number).unwrap_or(1.0);
+        Some(Self {
+            kind,
+            size: read_prop_point(fields, "noiseSize", [1.0, 1.0]),
+            density,
+            color: read_prop_color(fields, "color", BLACK),
+            secondary_color: read_prop_color(fields, "secondaryColor", RED),
+            opacity,
+            seed: read_prop_seed(fields),
+        })
+    }
+
+    #[allow(dead_code)] // Used by bounds/halo/SVG helpers in the next commit.
+    pub fn of(kind: &EffectKind) -> Option<Self> {
+        let EffectKind::Exotic { kind, raw } = kind else {
+            return None;
+        };
+        (kind == "NOISE")
+            .then(|| Self::from_metadata(raw))
+            .flatten()
+    }
+
+    pub(crate) fn into_effect(self) -> EffectKind {
+        let mut fields = BTreeMap::new();
+        let variant = match self.kind {
+            NoiseEffectKind::Monotone => "MONOTONE",
+            NoiseEffectKind::Duotone => "DUOTONE",
+            NoiseEffectKind::Multitone => "MULTITONE",
+        };
+        fields.insert(
+            "noiseType".to_owned(),
+            PropertyValue::String(variant.to_owned()),
+        );
+        fields.insert(
+            "noiseSize".to_owned(),
+            EffectValue::Point(self.size).into_property(),
+        );
+        fields.insert("density".to_owned(), float(self.density));
+        fields.insert(
+            "color".to_owned(),
+            EffectValue::Color(self.color).into_property(),
+        );
+        if self.kind == NoiseEffectKind::Duotone {
+            fields.insert(
+                "secondaryColor".to_owned(),
+                EffectValue::Color(self.secondary_color).into_property(),
+            );
+        }
+        if self.kind == NoiseEffectKind::Multitone {
+            fields.insert("opacity".to_owned(), float(self.opacity));
+        }
+        if let Some(seed) = self.seed {
+            fields.insert("seed".to_owned(), PropertyValue::Uint(u64::from(seed)));
+        }
+        EffectKind::Exotic {
+            kind: "NOISE".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        }
+    }
+}
+
+impl TextureEffect {
+    /// Decodes a `GRAIN` (`TEXTURE`) effect whose fields live directly in `raw.metadata`.
+    pub(crate) fn from_metadata(raw: &UnknownEffectRaw) -> Option<Self> {
+        if !raw.kiwi_bytes.is_empty() {
+            return None;
+        }
+        let PropertyValue::Object(fields) = raw.metadata.as_ref()? else {
+            return None;
+        };
+        let radius = fields.get("radius").and_then(number).unwrap_or(4.0);
+        let clip_to_shape = match fields.get("clipToShape") {
+            Some(PropertyValue::Bool(v)) => *v,
+            _ => true,
+        };
+        Some(Self {
+            size: read_prop_point(fields, "noiseSize", [1.0, 1.0]),
+            radius,
+            clip_to_shape,
+            seed: read_prop_seed(fields),
+        })
+    }
+
+    #[allow(dead_code)] // Used by bounds/halo/recorder in the next commit.
+    pub fn of(kind: &EffectKind) -> Option<Self> {
+        let EffectKind::Exotic { kind, raw } = kind else {
+            return None;
+        };
+        (kind == "GRAIN")
+            .then(|| Self::from_metadata(raw))
+            .flatten()
+    }
+
+    pub(crate) fn into_effect(self) -> EffectKind {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "noiseSize".to_owned(),
+            EffectValue::Point(self.size).into_property(),
+        );
+        fields.insert("radius".to_owned(), float(self.radius));
+        fields.insert(
+            "clipToShape".to_owned(),
+            PropertyValue::Bool(self.clip_to_shape),
+        );
+        if let Some(seed) = self.seed {
+            fields.insert("seed".to_owned(), PropertyValue::Uint(u64::from(seed)));
+        }
+        EffectKind::Exotic {
+            kind: "GRAIN".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        }
+    }
+}
+
+/// Whether an effect kind is Figma's `NOISE` effect.
+pub fn is_noise_effect(kind: &EffectKind) -> bool {
+    matches!(kind, EffectKind::Exotic { kind, .. } if kind == "NOISE")
+}
+
+/// Whether an effect kind is Figma's `GRAIN` (`TEXTURE`) effect.
+#[allow(dead_code)] // Used by recorder/underlay in the next commit.
+pub fn is_texture_effect(kind: &EffectKind) -> bool {
+    matches!(kind, EffectKind::Exotic { kind, .. } if kind == "GRAIN")
+}
+
 /// What to call an effect without a type of its own in a message.
 pub(crate) fn exotic_effect_name(kind: &str, raw: &UnknownEffectRaw) -> String {
     match EffectWord::of(kind, raw) {
@@ -441,5 +652,31 @@ mod tests {
             EffectValue::Color(BLACK).read(&EffectValue::Color(RED).into_property()),
             Some(EffectValue::Color(RED))
         );
+    }
+
+    #[test]
+    fn noise_and_texture_metadata_roundtrip() {
+        let noise = NoiseEffect {
+            kind: NoiseEffectKind::Duotone,
+            size: [3.0, 2.0],
+            density: 0.4,
+            color: BLACK,
+            secondary_color: RED,
+            opacity: 1.0,
+            seed: Some(7),
+        };
+        let eff = noise.into_effect();
+        assert!(is_noise_effect(&eff));
+        assert_eq!(NoiseEffect::of(&eff), Some(noise));
+
+        let tex = TextureEffect {
+            size: [4.0, 2.0],
+            radius: 8.0,
+            clip_to_shape: false,
+            seed: Some(3),
+        };
+        let teff = tex.into_effect();
+        assert!(is_texture_effect(&teff));
+        assert_eq!(TextureEffect::of(&teff), Some(tex));
     }
 }

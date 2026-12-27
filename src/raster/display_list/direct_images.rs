@@ -117,7 +117,9 @@ impl DisplayListBuilder {
             let blends = !is_plain(blend_mode_of(cmd))
                 || matches!(
                     cmd,
-                    PaintCmd::BackgroundBlur { .. } | PaintCmd::Glass { .. }
+                    PaintCmd::BackgroundBlur { .. }
+                        | PaintCmd::Glass { .. }
+                        | PaintCmd::ApplyNoise { .. }
                 );
             let mut is_cut = false;
             for open in open.iter().rev() {

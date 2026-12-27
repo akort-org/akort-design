@@ -410,6 +410,9 @@ impl ListReplay<'_, '_, '_> {
                 path_data(dl, spec.path)?;
                 replay_effects::apply_glass(session, draw, layers, dl, spec, *opacity, idx)?;
             }
+            PaintCmd::ApplyNoise { spec } => {
+                replay_effects::apply_noise(session, spec)?;
+            }
             PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } => {
                 check_source(dl, source)?;
                 let Some((shadow, _)) = Shadow::of(cmd) else {

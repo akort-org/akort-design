@@ -5,30 +5,27 @@ use tiny_skia::Path;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, BlendMode, EffectKind, ImageScaleMode, MaskKind, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, Paint, PaintKind, ProgressiveBlur, ResolvedView, Transform2D,
-    exotic_effect_name,
+    AkDesignDocument, BlendMode, EffectKind, MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    ProgressiveBlur, ResolvedView, Transform2D, exotic_effect_name,
 };
+#[cfg(test)]
+use crate::ir::{ImageScaleMode, Paint, PaintKind};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
-use crate::raster::geometry::scale_vector_path_for_node;
 use crate::raster::raster_shadow::is_exact_radius;
 use crate::raster::transforms::{compute_drawn_bounds, subtree_has_unbounded_ink};
 use crate::raster::{
-    covers_masked_siblings, fill_rule_from_str, is_active_sibling_mask, resolve_fill_rule,
-    resolve_occurrence_box,
+    covers_masked_siblings, is_active_sibling_mask, resolve_fill_rule, resolve_occurrence_box,
 };
 
 use super::record_boolean::{record_boolean_expr, record_boolean_operation};
 use super::record_ctx::RecordContext;
-use super::record_fills::{is_plain, push_fills, record_path_fills};
+use super::record_fills::is_plain;
 use super::record_icons::record_icon_node;
-use super::record_pattern::try_record_pattern_fill;
 use super::record_silhouette::{SilhouetteUse, record_silhouette};
 use super::record_strokes::{all_subpaths_closed, prepare_node_strokes};
 use super::record_text::{record_text_node, text_outline};
 use super::{
     EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint, RoundedOutline,
-    inset_fill_path_for_opaque_inside_stroke,
 };
 
 mod blurred_group;
@@ -36,9 +33,11 @@ mod child_boxes;
 mod clip_reach;
 mod closed_form;
 mod cutouts;
+mod fills;
 mod glass;
 mod isolation;
 mod masks;
+mod noise;
 mod progressive;
 mod shadows;
 mod underlay;
@@ -53,6 +52,8 @@ use closed_form::{
     Content, blurred_child, blurred_rect, lone_child_shape, lone_shape, visible_strokes,
 };
 use cutouts::{Cutout, child_cutouts};
+pub(super) use fills::record_path_fill;
+use fills::record_shape_fills;
 use glass::{
     collect_background_blurs, collect_glass_effects, mark_in_round_clip, record_glass_effects,
     settle_content_blurs,
@@ -499,6 +500,7 @@ fn record_layers_and_content(
         if effect.visible
             && let EffectKind::Exotic { kind, raw } = &effect.kind
             && kind != "GLASS"
+            && !noise::is_handled_noise(&effect.kind)
             && ProgressiveBlur::of(&effect.kind).is_none()
         {
             ctx.emit_diag(
@@ -655,16 +657,17 @@ fn record_node_content(
 ) -> DesignResult<()> {
     let node = occ.node.as_ref();
     let NodeFrame { world_ts, w, h, .. } = frame;
+    let noise_specs = noise::collect_noise_effects(ctx, node, frame)?;
     if node.kind == NodeKind::BooleanOperation {
-        return record_boolean_operation(
-            ctx,
-            node,
-            &occ.children,
-            world_ts,
-            frame.abs_origin,
-            w,
-            h,
-        );
+        if !noise_specs.is_empty() {
+            ctx.builder.push_cmd(plain_layer())?;
+        }
+        record_boolean_operation(ctx, node, &occ.children, world_ts, frame.abs_origin, w, h)?;
+        if !noise_specs.is_empty() {
+            noise::push_noise_effects(ctx, noise_specs)?;
+            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+        }
+        return Ok(());
     }
 
     let size = [w, h];
@@ -698,6 +701,10 @@ fn record_node_content(
     }
     let drop_shadows = shadows.len();
 
+    let has_noise = !noise_specs.is_empty();
+    if has_noise {
+        ctx.builder.push_cmd(plain_layer())?;
+    }
     let layer_start = ctx.builder.commands.len();
     let mut content_start = layer_start;
     let mut pending_strokes = None;
@@ -772,6 +779,10 @@ fn record_node_content(
         shadows.extend(push_inner_shadows(ctx, node, source)?);
     }
     if shadows.is_empty() {
+        if has_noise {
+            noise::push_noise_effects(ctx, noise_specs)?;
+            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+        }
         return Ok(());
     }
     let own_shape = match body {
@@ -795,7 +806,12 @@ fn record_node_content(
         let inner = shadows.split_off(drop_shadows);
         settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
         if falls_into_strokes {
-            return settle_shadows_in_strokes(ctx, node, source, &inner);
+            settle_shadows_in_strokes(ctx, node, source, &inner)?;
+            if has_noise {
+                noise::push_noise_effects(ctx, noise_specs)?;
+                ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+            }
+            return Ok(());
         }
         shadows = inner;
     }
@@ -833,7 +849,12 @@ fn record_node_content(
         Some(source) => source,
         None => empty_source(ctx, world_ts)?,
     };
-    settle_shadows(ctx, node, source, size, content, &shadows)
+    settle_shadows(ctx, node, source, size, content, &shadows)?;
+    if has_noise {
+        noise::push_noise_effects(ctx, noise_specs)?;
+        ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+    }
+    Ok(())
 }
 
 fn record_node_children(
@@ -876,112 +897,6 @@ fn record_node_children(
         ctx.builder.push_cmd(PaintCmd::PopClip)?;
     }
     Ok(())
-}
-
-fn record_shape_fills(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    frame: NodeFrame,
-    shape: &mut ShapePath,
-) -> DesignResult<()> {
-    let size = [frame.w, frame.h];
-    if node.fills.iter().any(|f| f.visible && f.opacity > 0.0) {
-        let targets = record_fill_targets(ctx, node, frame, shape)?;
-        if !targets.is_empty() {
-            record_path_fills(ctx, node, &targets, frame.world_ts, size)?;
-        }
-    }
-    if node.kind != NodeKind::Image || !node.fills.is_empty() {
-        return Ok(());
-    }
-    let Some(asset_hash) = &node.image_asset else {
-        return ctx.emit_diag(
-            "MissingImageAsset",
-            node.id.as_str(),
-            "image node has no fills or image_asset".to_owned(),
-        );
-    };
-    let synthetic = Paint {
-        visible: true,
-        opacity: 1.0,
-        blend_mode: BlendMode::Normal,
-        kind: PaintKind::Image {
-            asset_hash: asset_hash.clone(),
-            scale_mode: ImageScaleMode::Fill,
-            image_transform: None,
-            scaling_factor: 1.0,
-            filters: None,
-            rotation: 0.0,
-        },
-    };
-    if let Some(target) = shape.recorded(ctx)? {
-        record_path_fill(ctx, node, &synthetic, &[target], frame.world_ts, size)?;
-    }
-    Ok(())
-}
-
-fn record_fill_targets(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    frame: NodeFrame,
-    shape: &mut ShapePath,
-) -> DesignResult<Vec<(PathId, PathFillRule)>> {
-    let NodeFrame { w, h, .. } = frame;
-    if node.kind == NodeKind::Vector
-        && let Some(vector) = node.vector.as_ref()
-        && !vector.path_winding_rules.is_empty()
-        && vector.path_winding_rules.len() == vector.path_commands.len()
-    {
-        let mut targets = Vec::with_capacity(vector.path_commands.len());
-        for (cmd, rule) in vector.path_commands.iter().zip(&vector.path_winding_rules) {
-            if let Some(path) = ctx
-                .build_vector_path_for_node(std::slice::from_ref(cmd), node.id.as_str())?
-                .and_then(|p| scale_vector_path_for_node(node, p, w, h))
-            {
-                let rule = PathFillRule::from_skia(fill_rule_from_str(rule));
-                targets.push((ctx.push_skia_path(&path)?, rule));
-            }
-        }
-        return Ok(targets);
-    }
-    let is_shape = matches!(node.kind, NodeKind::Rectangle | NodeKind::RoundedRectangle);
-    let fill = |rounded: RoundedOutline| rounded.of_fill(is_shape && rounded.is_stroked);
-    let rounded = shape.rounded.map(fill);
-    // Figma fills the whole outline and draws an opaque stroke over it.
-    let inset = inset_fill_path_for_opaque_inside_stroke(node, w, h);
-    let own = shape.path.as_ref().filter(|_| rounded != shape.rounded);
-    if let Some(path) = inset.as_ref().or(own) {
-        let path = PathData::from_tiny_skia_path(path);
-        let path = ctx.builder.push_rounded_path(path, rounded)?;
-        return Ok(vec![(path, shape.fill_rule)]);
-    }
-    Ok(shape.recorded(ctx)?.into_iter().collect())
-}
-
-pub(super) fn record_path_fill(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    fill: &Paint,
-    targets: &[(PathId, PathFillRule)],
-    transform: Transform2D,
-    node_size: [f32; 2],
-) -> DesignResult<()> {
-    if try_record_pattern_fill(ctx, node, fill, targets, transform, node_size)? {
-        return Ok(());
-    }
-    let Some(resolved) = ctx.resolve_paint(fill, node.id.as_str())? else {
-        return Ok(());
-    };
-    // Round corners filled with a picture are cubic, but those of frames stay circles. Ellipses are not measured.
-    let is_shape = matches!(node.kind, NodeKind::Rectangle | NodeKind::RoundedRectangle);
-    if !is_shape || !matches!(resolved.paint, ResolvedPaint::Image { .. }) {
-        return push_fills(ctx, &resolved, targets, transform, node_size);
-    }
-    let mut targets = targets.to_vec();
-    for (path, _) in &mut targets {
-        *path = ctx.builder.with_cubic_corners(*path)?;
-    }
-    push_fills(ctx, &resolved, &targets, transform, node_size)
 }
 
 #[cfg(test)]

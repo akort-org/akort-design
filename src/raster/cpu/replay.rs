@@ -290,6 +290,10 @@ impl CpuTinySkiaBackend<'_> {
                 PaintCmd::Glass { spec, opacity } => {
                     self.apply_glass(dl, &mut surfaces, spec, *opacity, idx)?;
                 }
+                PaintCmd::ApplyNoise { spec } => {
+                    let (target, _) = surfaces.target_and_clip();
+                    self.apply_noise(target, view, spec)?;
+                }
                 PaintCmd::DropShadow {
                     source,
                     color,

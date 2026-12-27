@@ -96,6 +96,7 @@ fn needs_backdrop(commands: &[PaintCmd]) -> bool {
             | PaintCmd::PushPassThroughLayer { .. }
             | PaintCmd::PopPassThroughLayer
             | PaintCmd::BeginMaskContent
+            | PaintCmd::ApplyNoise { .. }
             | PaintCmd::DrawSvgIcon { .. } => return false,
         };
         open == 0 && !is_plain(mode)

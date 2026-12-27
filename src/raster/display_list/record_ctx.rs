@@ -464,6 +464,35 @@ impl<'a> RecordContext<'a> {
         crate::ir::GlassEffect::from_raw(schema, raw)
     }
 
+    pub(crate) fn decode_noise(
+        &mut self,
+        raw: &crate::ir::UnknownEffectRaw,
+    ) -> DesignResult<Option<crate::ir::NoiseEffect>> {
+        if let Some(noise) = crate::ir::NoiseEffect::from_metadata(raw) {
+            return Ok(Some(noise));
+        }
+        self.ensure_wire_schema()?;
+        let Some(schema) = self.wire_schema.as_ref().map(WireSchemaHolder::as_schema) else {
+            return Ok(None);
+        };
+        crate::ir::NoiseEffect::from_raw(schema, raw)
+    }
+
+    #[allow(dead_code)] // Wired for TEXTURE recording in the next commit.
+    pub(crate) fn decode_texture(
+        &mut self,
+        raw: &crate::ir::UnknownEffectRaw,
+    ) -> DesignResult<Option<crate::ir::TextureEffect>> {
+        if let Some(tex) = crate::ir::TextureEffect::from_metadata(raw) {
+            return Ok(Some(tex));
+        }
+        self.ensure_wire_schema()?;
+        let Some(schema) = self.wire_schema.as_ref().map(WireSchemaHolder::as_schema) else {
+            return Ok(None);
+        };
+        crate::ir::TextureEffect::from_raw(schema, raw)
+    }
+
     pub(crate) fn ensure_font_retained(&mut self, face_id: &str) -> DesignResult<bool> {
         if self.retained_fonts.contains_key(face_id) {
             return Ok(true);

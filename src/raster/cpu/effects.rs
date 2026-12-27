@@ -25,6 +25,7 @@ use super::{BooleanCoverage, CpuTinySkiaBackend};
 mod backdrop;
 mod glass;
 mod lattice;
+mod noise;
 mod picture;
 mod progressive;
 mod tent;

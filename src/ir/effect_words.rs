@@ -570,14 +570,29 @@ impl TextureEffect {
         let EffectKind::Exotic { kind, raw } = kind else {
             return None;
         };
-        (kind == "GRAIN")
-            .then(|| Self::from_metadata(raw))
-            .flatten()
+        if kind != "GRAIN" {
+            return None;
+        }
+        if let Some(tex) = Self::from_metadata(raw) {
+            return Some(tex);
+        }
+        if !raw.kiwi_bytes.is_empty()
+            && let Ok(schema) = crate::kiwi::schema_table::try_default_fig_schema()
+        {
+            return Self::from_raw(schema, raw).ok().flatten();
+        }
+        None
     }
 
-    /// Worst-case source read reach in design units (`1.24 * radius`, capped).
+    /// Worst-case source read reach in design units (`1.24 * radius`, capped); `0` for invalid size or radius.
     pub fn read_reach(self) -> f64 {
-        if !self.radius.is_finite() || self.radius <= 0.0 {
+        if !self.radius.is_finite()
+            || self.radius <= 0.0
+            || !self.size[0].is_finite()
+            || !self.size[1].is_finite()
+            || self.size[0] <= 0.0
+            || self.size[1] <= 0.0
+        {
             return 0.0;
         }
         crate::raster::exact::noise_field::TEXTURE_REACH_FACTOR

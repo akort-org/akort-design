@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn switch_is_off_by_default_and_scoped_guard_restores() {
-    assert!(!DRAW_NOISE_AND_TEXTURE);
+    const { assert!(!DRAW_NOISE_AND_TEXTURE) };
     assert!(!noise_and_texture_enabled());
     let inside = with_noise_and_texture_enabled(true, || {
         assert!(noise_and_texture_enabled());
@@ -162,8 +162,8 @@ fn lattice_extents_stay_exact_and_safe_at_extremes() {
     let src = NoiseGradientSource::global();
     for coord in [
         0.0,
-        1_048_576.25,
-        -1_048_576.75,
+        1_048_576.0_f32 + 0.25,
+        -1_048_576.0_f32 - 0.75,
         MAX_LATTICE_COORD,
         -MAX_LATTICE_COORD,
         1.0e20,

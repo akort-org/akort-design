@@ -365,6 +365,26 @@ impl<'a> SvgExportContext<'a> {
                         message: "GLASS effect (backdrop refraction, dispersion, specular light, and frost blur) cannot be represented in SVG export and was skipped".to_owned(),
                     });
                 }
+                EffectKind::Exotic { kind, .. }
+                    if kind == "NOISE"
+                        && crate::raster::exact::noise_field::noise_and_texture_enabled() =>
+                {
+                    self.diagnostics.push(CapabilityDiagnostic {
+                        code: "SvgUnsupportedNoise".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message: "NOISE effect (3-octave Perlin noise overlay) cannot be represented in SVG export and was skipped".to_owned(),
+                    });
+                }
+                EffectKind::Exotic { kind, .. }
+                    if kind == "GRAIN"
+                        && crate::raster::exact::noise_field::noise_and_texture_enabled() =>
+                {
+                    self.diagnostics.push(CapabilityDiagnostic {
+                        code: "SvgUnsupportedTexture".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message: "TEXTURE (GRAIN) effect (3-octave Perlin displacement) cannot be represented in SVG export and was skipped".to_owned(),
+                    });
+                }
                 EffectKind::Exotic { kind, raw } => {
                     self.diagnostics.push(CapabilityDiagnostic {
                         code: "UnsupportedEffectDiagnostic".to_owned(),

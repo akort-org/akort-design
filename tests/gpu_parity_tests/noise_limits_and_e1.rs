@@ -1,0 +1,606 @@
+//! Diagnostics, SVG messages, limits/budget, extreme values, lattice extents, and real E1-effects identities.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use akort_design::engine::{DesignEngine, RenderRequest};
+use akort_design::error::DesignError;
+use akort_design::ir::{
+    BlendMode, ColorRgba, Effect, EffectKind, FigmaRounding, NodeId, NodeKind, PropertyValue,
+    UnknownEffectRaw,
+};
+use akort_design::kiwi::import_fig;
+use akort_design::limits::RequestMemoryBudget;
+use akort_design::raster::exact::noise_field::{
+    NoiseGradientSource, with_noise_and_texture_enabled,
+};
+use akort_design::raster::gpu::device::GpuContext;
+use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend, export_svg_with_budget};
+use akort_design::text_icons::CosmicTextShaper;
+
+use super::{Scene, assert_parity, assert_same_bytes, filled, require_gpu_or_skip};
+
+fn prop_point(x: f32, y: f32) -> PropertyValue {
+    let mut m = BTreeMap::new();
+    m.insert("x".to_owned(), PropertyValue::Float(f64::from(x)));
+    m.insert("y".to_owned(), PropertyValue::Float(f64::from(y)));
+    PropertyValue::Object(m)
+}
+
+fn prop_color(c: ColorRgba) -> PropertyValue {
+    let mut m = BTreeMap::new();
+    m.insert("r".to_owned(), PropertyValue::Float(f64::from(c.r)));
+    m.insert("g".to_owned(), PropertyValue::Float(f64::from(c.g)));
+    m.insert("b".to_owned(), PropertyValue::Float(f64::from(c.b)));
+    m.insert("a".to_owned(), PropertyValue::Float(f64::from(c.a)));
+    PropertyValue::Object(m)
+}
+
+fn noise_fx(
+    variant: &str,
+    size: [f32; 2],
+    density: f32,
+    color: ColorRgba,
+    opacity: f32,
+    seed: Option<u64>,
+) -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "noiseType".to_owned(),
+        PropertyValue::String(variant.to_owned()),
+    );
+    fields.insert("noiseSize".to_owned(), prop_point(size[0], size[1]));
+    fields.insert(
+        "density".to_owned(),
+        PropertyValue::Float(f64::from(density)),
+    );
+    fields.insert("color".to_owned(), prop_color(color));
+    if variant == "MULTITONE" {
+        fields.insert(
+            "opacity".to_owned(),
+            PropertyValue::Float(f64::from(opacity)),
+        );
+    }
+    if let Some(s) = seed {
+        fields.insert("seed".to_owned(), PropertyValue::Uint(s));
+    }
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "NOISE".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }
+}
+
+fn texture_fx(size: [f32; 2], radius: f32, clip: bool, seed: Option<u64>) -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert("noiseSize".to_owned(), prop_point(size[0], size[1]));
+    fields.insert("radius".to_owned(), PropertyValue::Float(f64::from(radius)));
+    fields.insert("clipToShape".to_owned(), PropertyValue::Bool(clip));
+    if let Some(s) = seed {
+        fields.insert("seed".to_owned(), PropertyValue::Uint(s));
+    }
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "GRAIN".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }
+}
+
+fn has_code(diags: &[akort_design::ir::CapabilityDiagnostic], code: &str) -> bool {
+    diags.iter().any(|d| d.code == code)
+}
+
+#[test]
+fn svg_export_reports_noise_and_texture_messages_for_switch_off_and_on() {
+    let mut rect = filled(
+        "r",
+        NodeKind::Rectangle,
+        [8.0, 8.0, 32.0, 32.0],
+        [0.4, 0.5, 0.6, 1.0],
+    );
+    rect.effects.push(noise_fx(
+        "MONOTONE",
+        [2.0, 2.0],
+        0.5,
+        ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+        1.0,
+        None,
+    ));
+    rect.effects.push(texture_fx([4.0, 4.0], 8.0, true, None));
+    let scene = Scene::board(48.0, 48.0, vec![rect]);
+    let shaper = CosmicTextShaper::new();
+
+    // Switch off: keeps existing UnsupportedEffectDiagnostic messages.
+    let svg_off = export_svg_with_budget(
+        &scene.doc,
+        &scene.root,
+        &scene.resolved,
+        &scene.assets,
+        &shaper,
+        scene.icons.as_ref(),
+        &RequestMemoryBudget::default(),
+    )
+    .unwrap();
+    assert!(
+        svg_off
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "UnsupportedEffectDiagnostic" && d.message.contains("noise effect")),
+        "expected noise UnsupportedEffectDiagnostic when switch off, got {:?}",
+        svg_off.diagnostics
+    );
+    assert!(
+        svg_off.diagnostics.iter().any(
+            |d| d.code == "UnsupportedEffectDiagnostic" && d.message.contains("texture effect")
+        ),
+        "expected texture UnsupportedEffectDiagnostic when switch off, got {:?}",
+        svg_off.diagnostics
+    );
+
+    // Switch on: reports dedicated SvgUnsupportedNoise and SvgUnsupportedTexture diagnostics.
+    with_noise_and_texture_enabled(true, || {
+        let svg_on = export_svg_with_budget(
+            &scene.doc,
+            &scene.root,
+            &scene.resolved,
+            &scene.assets,
+            &shaper,
+            scene.icons.as_ref(),
+            &RequestMemoryBudget::default(),
+        )
+        .unwrap();
+        assert!(
+            has_code(&svg_on.diagnostics, "SvgUnsupportedNoise"),
+            "expected SvgUnsupportedNoise, got {:?}",
+            svg_on.diagnostics
+        );
+        assert!(
+            has_code(&svg_on.diagnostics, "SvgUnsupportedTexture"),
+            "expected SvgUnsupportedTexture, got {:?}",
+            svg_on.diagnostics
+        );
+    });
+}
+
+#[test]
+fn extreme_values_emit_diagnostics_and_stay_byte_exact_cpu_gpu() {
+    if !require_gpu_or_skip("extreme_values_emit_diagnostics_and_stay_byte_exact_cpu_gpu") {
+        return;
+    }
+    let black = ColorRgba::new(0.0, 0.0, 0.0, 1.0);
+    with_noise_and_texture_enabled(true, || {
+        let cases: Vec<(&str, Effect, &str)> = vec![
+            (
+                "noise-size-zero",
+                noise_fx("MONOTONE", [0.0, 0.0], 0.5, black, 1.0, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-size-tiny",
+                noise_fx("MONOTONE", [1.0e-9, 1.0e-9], 0.5, black, 1.0, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-size-huge",
+                noise_fx("MONOTONE", [1.0e9, 1.0e9], 0.5, black, 1.0, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-size-nan",
+                noise_fx("MONOTONE", [f32::NAN, f32::INFINITY], 0.5, black, 1.0, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-density-neg",
+                noise_fx("MONOTONE", [2.0, 2.0], -0.5, black, 1.0, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-density-high",
+                noise_fx("MONOTONE", [2.0, 2.0], 2.5, black, 1.0, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-multi-opacity-oob",
+                noise_fx("MULTITONE", [2.0, 2.0], 0.5, black, 1.8, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-seed-approx",
+                noise_fx("MONOTONE", [2.0, 2.0], 0.5, black, 1.0, Some(7)),
+                "NoiseEffectApproximated",
+            ),
+            (
+                "tex-radius-neg",
+                texture_fx([4.0, 4.0], -5.0, false, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "tex-radius-nan",
+                texture_fx([4.0, 4.0], f32::NAN, false, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "tex-size-zero",
+                texture_fx([0.0, 4.0], 8.0, false, None),
+                "NoiseEffectClamped",
+            ),
+            (
+                "tex-seed-approx",
+                texture_fx([4.0, 4.0], 4.0, true, Some(99)),
+                "NoiseEffectApproximated",
+            ),
+        ];
+        for (name, fx, expected_diag) in cases {
+            let mut r = filled(
+                "n",
+                NodeKind::Rectangle,
+                [8.0, 8.0, 32.0, 32.0],
+                [0.4, 0.6, 0.8, 1.0],
+            );
+            r.effects.push(fx);
+            let scene = Scene::board(48.0, 48.0, vec![r]);
+            let (gpu, cpu) = assert_parity(name, &scene);
+            assert!(
+                has_code(&gpu.diagnostics, expected_diag),
+                "{name}: expected {expected_diag} on GPU, got {:?}",
+                gpu.diagnostics
+            );
+            assert!(
+                has_code(&cpu.diagnostics, expected_diag),
+                "{name}: expected {expected_diag} on CPU, got {:?}",
+                cpu.diagnostics
+            );
+        }
+
+        // Huge radius (1e6) clamps to MAX_TEXTURE_RADIUS (1024) on a tiny clipped layer without OOM.
+        let mut r = filled(
+            "huge",
+            NodeKind::Rectangle,
+            [8.0, 8.0, 24.0, 24.0],
+            [0.2, 0.3, 0.7, 1.0],
+        );
+        r.effects.push(texture_fx([4.0, 4.0], 1.0e6, true, None));
+        let scene = Scene::board(40.0, 40.0, vec![r]);
+        let (gpu, _) = assert_parity("tex-radius-huge-clamped", &scene);
+        assert!(has_code(&gpu.diagnostics, "NoiseEffectClamped"));
+    });
+}
+
+#[test]
+fn lattice_extents_and_memory_limits_hold() {
+    if !require_gpu_or_skip("lattice_extents_and_memory_limits_hold") {
+        return;
+    }
+    // GPU gradient buffer byte_len matches CPU storage bytes exactly.
+    let ctx = GpuContext::new_headless_blocking().unwrap();
+    let expected_bytes = NoiseGradientSource::global().to_storage_bytes().len() as u64;
+    assert_eq!(ctx.noise_field.byte_len(), expected_bytes);
+
+    with_noise_and_texture_enabled(true, || {
+        // Large node coordinates (+500_000, -500_000) stay exact and translation-invariant vs (0, 0).
+        let mk_far = |x, y| {
+            let mut r = filled(
+                "far",
+                NodeKind::Rectangle,
+                [x, y, 40.0, 40.0],
+                [0.3, 0.5, 0.8, 1.0],
+            );
+            r.effects.push(noise_fx(
+                "MONOTONE",
+                [4.0, 4.0],
+                0.5,
+                ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                1.0,
+                None,
+            ));
+            r.effects.push(texture_fx([4.0, 4.0], 6.0, true, None));
+            let mut s = Scene::board(40.0, 40.0, vec![r]);
+            s.root = NodeId::new("far");
+            s
+        };
+        let (near_gpu, _) = assert_parity("lattice-near", &mk_far(0.0, 0.0));
+        let (far_gpu, _) = assert_parity("lattice-far", &mk_far(500_000.0, -500_000.0));
+        assert_same_bytes("lattice-far-eq-near", &far_gpu.image, &near_gpu.image);
+
+        // Bounds expansion: unclipped TEXTURE (radius 12 -> ceil(1.24 * 12) = 15) expands rendered node bounds;
+        // clipToShape = true keeps exact node dimensions.
+        let mk_bounds = |clip: bool| {
+            let mut r = filled(
+                "box",
+                NodeKind::Rectangle,
+                [0.0, 0.0, 40.0, 40.0],
+                [0.1, 0.2, 0.3, 1.0],
+            );
+            r.effects.push(texture_fx([4.0, 4.0], 12.0, clip, None));
+            let mut s = Scene::board(40.0, 40.0, vec![r]);
+            s.root = NodeId::new("box");
+            s.render(RenderBackend::Gpu)
+        };
+        let clipped = mk_bounds(true);
+        let unclipped = mk_bounds(false);
+        assert_eq!((clipped.image.width, clipped.image.height), (40, 40));
+        assert!(
+            unclipped.image.width >= 40 + 2 * 15 && unclipped.image.height >= 40 + 2 * 15,
+            "expected unclipped TEXTURE bounds >= 70x70, got {}x{}",
+            unclipped.image.width,
+            unclipped.image.height
+        );
+
+        // Tight memory budget fails cleanly with LimitExceeded and releases all reservations.
+        let mut big = filled(
+            "big",
+            NodeKind::Rectangle,
+            [16.0, 16.0, 200.0, 200.0],
+            [0.2, 0.4, 0.6, 1.0],
+        );
+        big.effects.push(texture_fx([4.0, 4.0], 32.0, false, None));
+        let scene = Scene::board(256.0, 256.0, vec![big]);
+        let tight = RequestMemoryBudget::new(64 * 1024);
+        let shaper = CosmicTextShaper::new();
+        let rast = Rasterizer::new(
+            &scene.doc,
+            &scene.resolved,
+            &scene.assets,
+            &shaper,
+            scene.icons.as_ref(),
+        );
+        let opts = RasterOptions {
+            backend: RenderBackend::Cpu,
+            budget: tight.clone(),
+            ..RasterOptions::default()
+        };
+        let err = rast.render_node(&scene.root, &opts).unwrap_err();
+        assert!(
+            matches!(err, DesignError::LimitExceeded { .. }),
+            "expected LimitExceeded under 64 KiB budget, got {err:?}"
+        );
+        assert_eq!(tight.current_bytes(), 0);
+    });
+}
+
+#[test]
+#[ignore = "needs /tmp/figma-oracle/exact-color/oracle/oracle-export-3/source.fig"]
+fn e1_effects_source_fig_hash_independent_identities_hold() {
+    if !require_gpu_or_skip("e1_effects_source_fig_hash_independent_identities_hold") {
+        return;
+    }
+    let fig_path = Path::new("/tmp/figma-oracle/exact-color/oracle/oracle-export-3/source.fig");
+    assert!(
+        fig_path.exists(),
+        "missing external oracle file {}",
+        fig_path.display()
+    );
+    let fig_bytes = std::fs::read(fig_path).unwrap();
+    let (doc, _assets) = import_fig(&fig_bytes).unwrap();
+    let engine = DesignEngine::new(fig_path.parent().unwrap()).unwrap();
+
+    let e1_id = doc
+        .nodes
+        .iter()
+        .find(|(_, n)| n.name == "E1-effects")
+        .map(|(id, _)| id.clone())
+        .expect("E1-effects frame");
+    let cell_box = |name: &str| -> [f32; 4] {
+        let (mut cur, n) = doc
+            .nodes
+            .iter()
+            .find(|(_, n)| n.name == name)
+            .unwrap_or_else(|| panic!("missing cell {name}"));
+        let (mut x, mut y) = (0.0_f32, 0.0_f32);
+        while cur != &e1_id {
+            let rec = &doc.nodes[cur];
+            x += rec.transform.m02;
+            y += rec.transform.m12;
+            let Some(parent) = rec.parent.as_ref() else {
+                break;
+            };
+            cur = parent;
+        }
+        [x, y, n.width, n.height]
+    };
+
+    with_noise_and_texture_enabled(true, || {
+        // Verify CPU == GPU byte-for-byte directly on representative real Figma E1-effects cells.
+        for cell_name in [
+            "nz-base",
+            "nz-duo",
+            "nz-multi",
+            "nz-clear",
+            "no3-alpha",
+            "tv-base",
+            "te-4-12-clip",
+            "tx3-photo-free",
+            "tx3-ramp-clip",
+        ] {
+            let cell_id = doc
+                .nodes
+                .iter()
+                .find(|(_, n)| n.name == cell_name)
+                .map(|(id, _)| id.as_str())
+                .unwrap_or_else(|| panic!("missing cell {cell_name}"));
+            let req = |backend| RenderRequest {
+                scale: 1.0,
+                backend,
+                rounding: FigmaRounding::Export,
+                ..RenderRequest::default()
+            };
+            let gpu = engine
+                .render_direct("source.fig", Some(cell_id), &req(RenderBackend::Gpu))
+                .unwrap();
+            let cpu = engine
+                .render_direct("source.fig", Some(cell_id), &req(RenderBackend::Cpu))
+                .unwrap();
+            assert_same_bytes(
+                &format!("E1-cell-{cell_name}-1x-cpu-vs-gpu"),
+                &gpu.output.image,
+                &cpu.output.image,
+            );
+        }
+
+        // Verify ALL 12 verify_all.py zero-parameter full-cell identities across 1x..4x on the full E1-effects board.
+        for scale in [1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32] {
+            let s = scale as i32;
+            let req = RenderRequest {
+                scale,
+                backend: RenderBackend::Gpu,
+                rounding: FigmaRounding::Export,
+                ..RenderRequest::default()
+            };
+            let gpu = engine
+                .render_direct("source.fig", Some(e1_id.as_str()), &req)
+                .unwrap();
+
+            let crop = |name: &str, pad: i32| -> (u32, u32, Vec<u8>) {
+                let [x, y, w, h] = cell_box(name);
+                let x0 = ((x - pad as f32) * scale).round() as i32;
+                let y0 = ((y - pad as f32) * scale).round() as i32;
+                let cw = ((w + (2 * pad) as f32) * scale).round() as u32;
+                let ch = ((h + (2 * pad) as f32) * scale).round() as u32;
+                let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+                for dy in 0..ch as i32 {
+                    let row = (y0 + dy) as usize * gpu.output.image.width as usize;
+                    let start = (row + x0 as usize) * 4;
+                    out.extend_from_slice(
+                        &gpu.output.image.pixels[start..start + (cw as usize) * 4],
+                    );
+                }
+                (cw, ch, out)
+            };
+
+            let max_diff = |a: &[u8], b: &[u8]| -> u8 {
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| x.abs_diff(y))
+                    .max()
+                    .unwrap_or(0)
+            };
+
+            // 1. nz-twin == nz-base
+            assert_eq!(
+                crop("nz-twin", 0).2,
+                crop("nz-base", 0).2,
+                "nz-twin @ {scale}x"
+            );
+            // 2. tv-twin == tv-base (pad 8)
+            assert_eq!(
+                crop("tv-twin", 8).2,
+                crop("tv-base", 8).2,
+                "tv-twin @ {scale}x"
+            );
+            // 3. nz-clear == 255 - 0.5*(255 - nz-base)
+            let (_, _, nz_base) = crop("nz-base", 0);
+            let (_, _, nz_clear) = crop("nz-clear", 0);
+            let clear_max = nz_base
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(nz_clear.as_chunks::<4>().0)
+                .map(|(b, c)| (f32::from(c[0]) - (255.0 - 0.5 * (255.0 - f32::from(b[0])))).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(clear_max <= 1.5, "nz-clear @ {scale}x max={clear_max}");
+            // 4. no3-alpha == bg*(1 - cov*128/255)
+            let (_, _, mono) = crop("no-mono-2-0.5", 0);
+            let (_, _, alpha) = crop("no3-alpha", 0);
+            let bg = [102.0_f32, 153.0, 204.0];
+            let alpha_max = mono
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(alpha.as_chunks::<4>().0)
+                .map(|(m, a)| {
+                    let cov = (bg[0] - f32::from(m[0])) / bg[0];
+                    (0..3)
+                        .map(|c| (f32::from(a[c]) - bg[c] * (1.0 - cov * (128.0 / 255.0))).abs())
+                        .fold(0.0_f32, f32::max)
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(alpha_max <= 2.0, "no3-alpha @ {scale}x max={alpha_max}");
+            // 5. no3-empty == #ffffff
+            let (_, _, empty) = crop("no3-empty", 0);
+            assert!(empty.iter().all(|&b| b == 255), "no3-empty @ {scale}x");
+            // 6. no3-mode (MULTIPLY #000) == no-mono-2-0.5
+            assert_eq!(crop("no3-mode", 0).2, mono, "no3-mode @ {scale}x");
+            // 7. no3-moved (+0.5,+0.5) == no-mono-2-0.5 (exact at 2x and 4x!)
+            if s == 2 || s == 4 {
+                assert_eq!(crop("no3-moved", 0).2, mono, "no3-moved @ {scale}x");
+            }
+            // 8. nz-duo red == nz-base black (L < d/2)
+            let (_, _, nz_duo) = crop("nz-duo", 0);
+            let duo_nz_max = nz_base
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(nz_duo.as_chunks::<4>().0)
+                .map(|(b, d)| {
+                    let want = 255 - i32::from(b[0]);
+                    let got = i32::from(d[0]) - i32::from(d[1]);
+                    (want - got).abs()
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(
+                duo_nz_max <= 1,
+                "nz-duo vs nz-base @ {scale}x max={duo_nz_max}"
+            );
+            // 9. no-duo-2-0.5 red == no-mono-2-0.5
+            let (_, _, no_duo) = crop("no-duo-2-0.5", 0);
+            let duo_no_max = mono
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(no_duo.as_chunks::<4>().0)
+                .map(|(m, d)| {
+                    let cm = (153.0 - f32::from(m[1])) / 153.0;
+                    let cr = (f32::from(d[0]) - f32::from(d[1]) * (102.0 / 153.0)) / 255.0;
+                    ((cm - cr) * 255.0).abs()
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(
+                duo_no_max <= 2.5,
+                "no-duo-2-0.5 @ {scale}x max={duo_no_max}"
+            );
+            // 10. tx3-radius0 == tx3-control
+            assert_eq!(
+                max_diff(&crop("tx3-radius0", 0).2, &crop("tx3-control", 0).2),
+                0,
+                "tx3-radius0 @ {scale}x"
+            );
+            // 11. tx3-ramp-clip == disp OVER orig on left half (d >= 1)
+            let (rw, rh, hf) = crop("tx3-half-free", 0);
+            let (_, _, rf) = crop("tx3-ramp-free", 0);
+            let (_, _, rc) = crop("tx3-ramp-clip", 0);
+            let mut ramp_max = 0.0_f32;
+            let x_end = (32 * s as u32).min(rw - 1);
+            for y in 1..rh - 1 {
+                for x in 1..x_end {
+                    let idx = ((y * rw + x) * 4) as usize;
+                    let rx = 255.0 * (x as f32 + 0.5) / rw as f32;
+                    let pred = f32::from(rf[idx]) - (f32::from(hf[idx]) / 255.0) * (255.0 - rx);
+                    ramp_max = ramp_max.max((f32::from(rc[idx]) - pred).abs());
+                }
+            }
+            assert!(ramp_max <= 2.5, "tx3-ramp-clip @ {scale}x max={ramp_max}");
+            // 12. tx3-photo-clip core == tx3-photo-free core (margin 10*s)
+            let (pw, ph, pc) = crop("tx3-photo-clip", 0);
+            let (_, _, pf) = crop("tx3-photo-free", 0);
+            let m = 10 * s as u32;
+            for y in m..ph - m {
+                for x in m..pw - m {
+                    let idx = ((y * pw + x) * 4) as usize;
+                    assert_eq!(
+                        &pc[idx..idx + 4],
+                        &pf[idx..idx + 4],
+                        "tx3-photo core mismatch @ {scale}x ({x},{y})"
+                    );
+                }
+            }
+        }
+    });
+}

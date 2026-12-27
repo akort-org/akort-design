@@ -307,6 +307,7 @@ impl ListReplay<'_, '_, '_> {
                 }
                 let prog = dl.progressive_layer_blur(idx);
                 let tex = dl.texture_layer(idx);
+                let content_hint = bounds_hint.or_else(|| self.frames.bounds.get(idx));
                 let layer = IsolatedLayer {
                     push: idx,
                     opacity: *opacity,
@@ -315,7 +316,7 @@ impl ListReplay<'_, '_, '_> {
                     progressive_blur: prog,
                     texture_spec: tex,
                     bg_blurs,
-                    bounds_hint: bounds_hint.or_else(|| self.frames.bounds.get(idx)),
+                    bounds_hint: content_hint,
                     needed,
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
@@ -333,7 +334,7 @@ impl ListReplay<'_, '_, '_> {
                         };
                         replay_list(session, dl, window, drawn)
                     };
-                    replay_effects::draw_textured_layer(session, spec, content)?;
+                    replay_effects::draw_textured_layer(session, spec, content_hint, content)?;
                     return Ok(pop);
                 }
                 if let Some(spec) = prog

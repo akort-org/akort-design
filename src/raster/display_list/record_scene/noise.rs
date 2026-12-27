@@ -1,7 +1,7 @@
 //! Recording helpers for Figma `NOISE` and `TEXTURE` (`GRAIN`) effects.
 
 use crate::error::DesignResult;
-use crate::ir::{EffectKind, NodeRecord, NoiseEffectKind};
+use crate::ir::{ColorRgba, EffectKind, NodeRecord, NoiseEffectKind};
 use crate::raster::exact::noise_field::{
     MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MIN_NOISE_SIZE, NoiseKind, noise_and_texture_enabled,
 };
@@ -10,6 +10,43 @@ use super::super::record_ctx::RecordContext;
 use super::super::{NoiseSpec, PaintCmd, TextureSpec};
 use super::NodeFrame;
 use super::isolation::plain_layer;
+
+fn sanitize_color(
+    ctx: &mut RecordContext<'_>,
+    node_id: &str,
+    c: ColorRgba,
+    label: &str,
+) -> DesignResult<ColorRgba> {
+    let clamp = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let clean = ColorRgba::new(clamp(c.r), clamp(c.g), clamp(c.b), clamp(c.a));
+    let changed =
+        !c.r.is_finite() || !c.g.is_finite() || !c.b.is_finite() || !c.a.is_finite() || clean != c;
+    if changed {
+        ctx.emit_diag(
+            "NoiseEffectClamped",
+            node_id,
+            format!("{label} had out-of-range or non-finite channels and was clamped"),
+        )?;
+    }
+    Ok(clean)
+}
+
+fn has_valid_frame_mapping(frame: NodeFrame) -> bool {
+    let ts = frame.world_ts;
+    let det = f64::from(ts.m00) * f64::from(ts.m11) - f64::from(ts.m01) * f64::from(ts.m10);
+    frame.w.is_finite()
+        && frame.h.is_finite()
+        && ts.m02.is_finite()
+        && ts.m12.is_finite()
+        && det.is_finite()
+        && det.abs() >= 1.0e-18
+}
 
 /// Ordered post-body surface effect on one node (`NOISE` or `TEXTURE`).
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +122,14 @@ pub(super) fn collect_surface_effects(
                 )?;
                 continue;
             };
+            if !has_valid_frame_mapping(frame) {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    "noise effect skipped on degenerate node transform or size".to_owned(),
+                )?;
+                continue;
+            }
             if noise.seed.is_some() {
                 ctx.emit_diag(
                     "NoiseEffectApproximated",
@@ -121,10 +166,35 @@ pub(super) fn collect_surface_effects(
                 NoiseEffectKind::Duotone => NoiseKind::Duotone,
                 NoiseEffectKind::Multitone => NoiseKind::Multitone,
             };
-            let opacity = if noise.opacity.is_finite() {
+            let opacity = if kind == NoiseKind::Multitone
+                && (!noise.opacity.is_finite() || !(0.0..=1.0).contains(&noise.opacity))
+            {
+                let clamped = if noise.opacity.is_finite() {
+                    noise.opacity.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!("noise opacity {} was clamped to {}", noise.opacity, clamped),
+                )?;
+                clamped
+            } else if noise.opacity.is_finite() {
                 noise.opacity.clamp(0.0, 1.0)
             } else {
                 0.0
+            };
+            let color = sanitize_color(ctx, node.id.as_str(), noise.color, "noise color")?;
+            let secondary_color = if kind == NoiseKind::Duotone {
+                sanitize_color(
+                    ctx,
+                    node.id.as_str(),
+                    noise.secondary_color,
+                    "noise secondaryColor",
+                )?
+            } else {
+                noise.secondary_color
             };
             effects.push(SurfaceEffect::Noise(NoiseSpec {
                 kind,
@@ -132,8 +202,8 @@ pub(super) fn collect_surface_effects(
                 node_size: [frame.w, frame.h],
                 noise_size,
                 density,
-                color: noise.color,
-                secondary_color: noise.secondary_color,
+                color,
+                secondary_color,
                 opacity,
                 blend_mode: effect.blend_mode,
             }));
@@ -146,6 +216,14 @@ pub(super) fn collect_surface_effects(
                 )?;
                 continue;
             };
+            if !has_valid_frame_mapping(frame) {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    "texture effect skipped on degenerate node transform or size".to_owned(),
+                )?;
+                continue;
+            }
             if tex.seed.is_some() {
                 ctx.emit_diag(
                     "NoiseEffectApproximated",

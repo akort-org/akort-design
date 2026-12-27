@@ -236,7 +236,15 @@ impl CpuTinySkiaBackend<'_> {
                         next = index_after_group(dl, idx)? - 1;
                         let layer_view = surfaces.view();
                         let (layer, _) = surfaces.target_and_clip();
-                        self.draw_textured_layer(dl, idx + 1..next, layer, layer_view, spec)?;
+                        self.draw_textured_layer(
+                            dl,
+                            idx,
+                            idx + 1..next,
+                            layer,
+                            layer_view,
+                            spec,
+                            *bounds_hint,
+                        )?;
                     } else if let Some(spec) = prog
                         .filter(|s| progressive_blur_px(self.look.kernel, *s, self.eff_scale) > 0)
                     {

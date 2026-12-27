@@ -23,6 +23,8 @@ mod large_edges;
 #[cfg(feature = "gpu")]
 mod looks;
 #[cfg(feature = "gpu")]
+mod noise_limits_and_e1;
+#[cfg(feature = "gpu")]
 mod noise_texture;
 #[cfg(feature = "gpu")]
 mod primitives;

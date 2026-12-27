@@ -6,7 +6,7 @@ use tiny_skia::Pixmap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::layout::compose_transform2d;
-use crate::limits::MAX_RENDER_EDGE;
+use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE};
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
@@ -18,20 +18,69 @@ use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
 
 use super::CpuTinySkiaBackend;
 
-/// Aligns `[dest_origin, dest_origin + dest_size]` grown by `reach` to multiples of `ss` (`1` or `2`).
+/// Aligns `[dest_origin, dest_origin + dest_size]` grown by `reach` (optionally intersected with
+/// `content_hint` mapped by `viewport_ts`) to multiples of `ss` (`1` or `2`).
 pub(crate) fn aligned_texture_source_box(
     dest_origin: [i32; 2],
     dest_size: [u32; 2],
     reach: u32,
     ss: u32,
+    viewport_ts: crate::ir::Transform2D,
+    content_hint: Option<[f32; 4]>,
 ) -> ([i32; 2], [u32; 2]) {
     let r = i64::from(reach);
     let align_down = |v: i64| -> i64 { if ss == 2 { v & !1 } else { v } };
     let align_up = |v: i64| -> i64 { if ss == 2 { (v + 1) & !1 } else { v } };
-    let sx0 = align_down(i64::from(dest_origin[0]) - r);
-    let sy0 = align_down(i64::from(dest_origin[1]) - r);
-    let sx1 = align_up(i64::from(dest_origin[0]) + i64::from(dest_size[0]) + r);
-    let sy1 = align_up(i64::from(dest_origin[1]) + i64::from(dest_size[1]) + r);
+    let mut sx0 = i64::from(dest_origin[0]) - r;
+    let mut sy0 = i64::from(dest_origin[1]) - r;
+    let mut sx1 = i64::from(dest_origin[0]) + i64::from(dest_size[0]) + r;
+    let mut sy1 = i64::from(dest_origin[1]) + i64::from(dest_size[1]) + r;
+    if let Some([hx, hy, hw, hh]) = content_hint
+        && hx.is_finite()
+        && hy.is_finite()
+        && hw.is_finite()
+        && hh.is_finite()
+    {
+        if hw <= 0.0 || hh <= 0.0 {
+            return ([0, 0], [0, 0]);
+        }
+        let corners = [
+            (f64::from(hx), f64::from(hy)),
+            (f64::from(hx) + f64::from(hw), f64::from(hy)),
+            (f64::from(hx), f64::from(hy) + f64::from(hh)),
+            (f64::from(hx) + f64::from(hw), f64::from(hy) + f64::from(hh)),
+        ];
+        let mut cx0 = f64::INFINITY;
+        let mut cy0 = f64::INFINITY;
+        let mut cx1 = f64::NEG_INFINITY;
+        let mut cy1 = f64::NEG_INFINITY;
+        for (px, py) in corners {
+            let tx = f64::from(viewport_ts.m00) * px
+                + f64::from(viewport_ts.m01) * py
+                + f64::from(viewport_ts.m02);
+            let ty = f64::from(viewport_ts.m10) * px
+                + f64::from(viewport_ts.m11) * py
+                + f64::from(viewport_ts.m12);
+            cx0 = cx0.min(tx);
+            cy0 = cy0.min(ty);
+            cx1 = cx1.max(tx);
+            cy1 = cy1.max(ty);
+        }
+        if cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite() {
+            const PAD: i64 = 4;
+            sx0 = sx0.max(cx0.floor() as i64 - PAD);
+            sy0 = sy0.max(cy0.floor() as i64 - PAD);
+            sx1 = sx1.min(cx1.ceil() as i64 + PAD);
+            sy1 = sy1.min(cy1.ceil() as i64 + PAD);
+            if sx1 <= sx0 || sy1 <= sy0 {
+                return ([0, 0], [0, 0]);
+            }
+        }
+    }
+    sx0 = align_down(sx0);
+    sy0 = align_down(sy0);
+    sx1 = align_up(sx1);
+    sy1 = align_up(sy1);
     let origin = [
         sx0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         sy0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
@@ -191,13 +240,16 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     /// Replays `range` into an export-resolution picture and displaces it into `layer` via `spec`.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::raster::cpu) fn draw_textured_layer(
         &mut self,
         dl: &DisplayList,
+        push_idx: usize,
         range: Range<usize>,
         layer: &mut Pixmap,
         view: ReplayView,
         spec: TextureSpec,
+        bounds_hint: Option<[f32; 4]>,
     ) -> DesignResult<()> {
         let radius = spec.effective_radius();
         let canvas_from_node = compose_transform2d(view.canvas_viewport(), spec.transform);
@@ -214,6 +266,18 @@ impl CpuTinySkiaBackend<'_> {
         if width == 0 || top >= bottom {
             return Ok(());
         }
+        let content_hint = match bounds_hint {
+            Some(hint) => Some(hint),
+            None => crate::raster::layer_bounds::LayerBounds::derive(
+                dl,
+                push_idx..range.end + 1,
+                view.canvas_viewport(),
+                (self.eff_scale, self.look.kernel),
+                [width, height],
+                &self.budget,
+            )?
+            .get(push_idx),
+        };
         let corner = view.frame.texel();
         let ss = self.supersample.max(1);
         let reach = spec.read_reach_px(self.eff_scale);
@@ -222,6 +286,8 @@ impl CpuTinySkiaBackend<'_> {
             [width, bottom - top],
             reach,
             ss,
+            view.canvas_viewport(),
+            content_hint,
         );
         let max_edge = src_size[0].max(src_size[1]);
         if max_edge > MAX_RENDER_EDGE {
@@ -229,6 +295,14 @@ impl CpuTinySkiaBackend<'_> {
                 limit: "texture_source_edge",
                 actual: u64::from(max_edge),
                 max: u64::from(MAX_RENDER_EDGE),
+            });
+        }
+        let src_pixels = u64::from(src_size[0]).saturating_mul(u64::from(src_size[1]));
+        if src_pixels > MAX_CPU_RENDER_PIXELS {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_CPU_RENDER_PIXELS",
+                actual: src_pixels,
+                max: MAX_CPU_RENDER_PIXELS,
             });
         }
         let export_size = [src_size[0] / ss, src_size[1] / ss];

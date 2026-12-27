@@ -96,11 +96,18 @@ impl NoisePipelines {
 }
 
 fn premul(c: ColorRgba) -> [f32; 4] {
-    let a = c.a.clamp(0.0, 1.0);
+    let unit = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let a = unit(c.a);
     [
-        unfused1(c.r.clamp(0.0, 1.0) * a),
-        unfused1(c.g.clamp(0.0, 1.0) * a),
-        unfused1(c.b.clamp(0.0, 1.0) * a),
+        unfused1(unit(c.r) * a),
+        unfused1(unit(c.g) * a),
+        unfused1(unit(c.b) * a),
         a,
     ]
 }
@@ -178,6 +185,7 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
 pub fn draw_textured_layer(
     session: &mut GpuReplaySession<'_>,
     spec: TextureSpec,
+    content_hint: Option<[f32; 4]>,
     mut content: impl FnMut(&mut GpuReplaySession<'_>) -> DesignResult<()>,
 ) -> DesignResult<()> {
     let radius = spec.effective_radius();
@@ -203,7 +211,14 @@ pub fn draw_textured_layer(
         dest_origin[0].wrapping_add_unsigned(area.min[0]),
         dest_origin[1].wrapping_add_unsigned(area.min[1]),
     ];
-    let (src_origin, src_size) = aligned_texture_source_box(area_origin, area.size(), reach, ss);
+    let (src_origin, src_size) = aligned_texture_source_box(
+        area_origin,
+        area.size(),
+        reach,
+        ss,
+        session.viewport_ts,
+        content_hint,
+    );
     let max_side = src_size[0].max(src_size[1]);
     let limit = session.ctx.limits.max_texture_dimension_2d;
     if max_side > limit {
@@ -262,7 +277,8 @@ pub fn draw_textured_layer(
         out.write_u32(0)?;
         out.write_u32(0)
     })?;
-    session.charge(covers_cost(1, 5, area.size()))?;
+    let taps = if spec.clip_to_shape { 9 } else { 4 };
+    session.charge(covers_cost(1, taps, area.size()))?;
     let group = bind_group(
         session,
         &session.pipes.noise.texture_layout,

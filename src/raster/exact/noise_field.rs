@@ -58,8 +58,8 @@ pub const MIN_NOISE_SIZE: f32 = 1.0e-4;
 /// Maximum finite `noiseSize` component accepted before clamping.
 pub const MAX_NOISE_SIZE: f32 = 1.0e6;
 
-/// Maximum `TEXTURE` displacement radius in design units (matches blur radius cap).
-pub const MAX_TEXTURE_RADIUS: f32 = 16_384.0;
+/// Maximum `TEXTURE` displacement radius in design units (5x Figma's UI max; stays within `MAX_RENDER_EDGE` at 4x).
+pub const MAX_TEXTURE_RADIUS: f32 = 512.0;
 
 /// Default placeholder tile side (power of two): `12 * 128 * 128 * 8 = 1.5 MiB`.
 pub const PLACEHOLDER_TILE_SIDE: u32 = 128;
@@ -430,11 +430,18 @@ pub struct NoiseEvalParams {
 
 #[inline]
 fn premul_color(c: ColorRgba) -> [f32; 4] {
-    let a = c.a.clamp(0.0, 1.0);
+    let unit = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let a = unit(c.a);
     [
-        unfused1(c.r.clamp(0.0, 1.0) * a),
-        unfused1(c.g.clamp(0.0, 1.0) * a),
-        unfused1(c.b.clamp(0.0, 1.0) * a),
+        unfused1(unit(c.r) * a),
+        unfused1(unit(c.g) * a),
+        unfused1(unit(c.b) * a),
         a,
     ]
 }

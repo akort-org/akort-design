@@ -417,7 +417,7 @@ impl GlassParams {
     /// Blurred lattice cell count `n_cap` (`256` or `512`) per 512-canvas-texel tile.
     #[inline]
     pub fn lattice_cells(self) -> i64 {
-        if self.effective_depth() * self.safe_refraction().abs() > GLASS_LARGE_THRESHOLD {
+        if self.effective_depth() * self.safe_refraction().abs() >= GLASS_LARGE_THRESHOLD {
             GLASS_LARGE_CELLS
         } else {
             GLASS_SMALL_CELLS

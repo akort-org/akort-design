@@ -377,13 +377,14 @@ fn report_glass_approximations(
             ),
         )?;
     }
-    let p_des = params.padding_design();
-    if p_des > 9.0 + 1e-4 && p_des < 16.0 - 1e-4 {
+    let refr_reach =
+        f64::from(params.effective_depth()) * f64::from(params.safe_refraction().abs());
+    if refr_reach > 9.0 + 1e-4 && refr_reach < 10.0 - 1e-4 {
         ctx.emit_diag(
             code,
             id,
             format!(
-                "effect {at} (glass) has tile padding {p_des:.1}px inside the unverified 256/512 lattice switch range (9..16px)"
+                "effect {at} (glass) has refraction reach {refr_reach:.2}px inside the unverified 256/512 lattice switch interval (9..10px)"
             ),
         )?;
     }

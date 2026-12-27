@@ -551,14 +551,14 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
 
     let switch_scene = bar_backdrop_scene(
         glass_effect(GlassCfg {
-            depth: 15.0,
-            refraction: 0.8,
+            depth: 19.0,
+            refraction: 0.5,
             ..GlassCfg::default()
         }),
         16.0,
         1.0,
     );
-    let (gpu, _) = assert_parity("switch zone P_des=13", &switch_scene);
+    let (gpu, _) = assert_parity("switch zone D*refr=9.5", &switch_scene);
     assert!(has_diag(&gpu, "GlassEffectApproximated"));
 
     let bar = filled(

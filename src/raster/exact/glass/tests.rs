@@ -578,3 +578,35 @@ fn specular_light_does_not_invent_alpha_on_clear_backdrop() {
         "lit rim should brighten premultiplied RGB: {out_semi:?}"
     );
 }
+
+#[test]
+fn lattice_switches_at_inclusive_refraction_reach_ten() {
+    let p10 = GlassParams {
+        depth: 20.0,
+        refraction: 0.45,
+        frost: 0.0,
+        ..base_params()
+    };
+    let p11 = GlassParams {
+        depth: 20.0,
+        refraction: 0.50,
+        frost: 0.0,
+        ..base_params()
+    };
+    let p12 = GlassParams {
+        depth: 20.0,
+        refraction: 0.55,
+        frost: 0.0,
+        ..base_params()
+    };
+    let frost16 = GlassParams {
+        depth: 20.0,
+        refraction: 0.0,
+        frost: 16.0,
+        ..base_params()
+    };
+    assert_eq!(p10.lattice_cells(), GLASS_SMALL_CELLS);
+    assert_eq!(p11.lattice_cells(), GLASS_LARGE_CELLS);
+    assert_eq!(p12.lattice_cells(), GLASS_LARGE_CELLS);
+    assert_eq!(frost16.lattice_cells(), GLASS_SMALL_CELLS);
+}

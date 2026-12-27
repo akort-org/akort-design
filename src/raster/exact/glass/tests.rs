@@ -5,7 +5,7 @@ use crate::raster::exact::store::over;
 fn base_params() -> GlassParams {
     GlassParams {
         size: [84.0, 72.0],
-        corner_radius: 24.0,
+        corner_radii: [24.0; 4],
         depth: 20.0,
         refraction: 0.8,
         dispersion: 0.0,
@@ -190,7 +190,7 @@ fn dispersion_spectrum_sums_to_one_per_channel() {
 fn direct_blur_keeps_flat_colour_and_reproduces_step_edge() {
     let p = GlassParams {
         size: [80.0, 72.0],
-        corner_radius: 0.0,
+        corner_radii: [0.0; 4],
         depth: 20.0,
         refraction: 0.0,
         frost: 8.0,
@@ -373,7 +373,7 @@ fn backdrop_reach_and_limit_clamping_diagnostics() {
 fn huge_finite_glass_optics_do_not_overflow_cell_coord() {
     let p = GlassParams {
         size: [10_000.0, 10_000.0],
-        corner_radius: 16.0,
+        corner_radii: [16.0; 4],
         depth: 4_096.0,
         refraction: 16_384.0,
         dispersion: 16_384.0,
@@ -434,7 +434,7 @@ fn huge_finite_glass_optics_do_not_overflow_cell_coord() {
 fn transformed_displacement_and_rounded_tile_cap_cover_reachable_cells() {
     let p = GlassParams {
         size: [56.0, 24.0],
-        corner_radius: 4.0,
+        corner_radii: [4.0; 4],
         depth: 12.0,
         refraction: 1.5,
         dispersion: 0.5,
@@ -473,7 +473,7 @@ fn transformed_displacement_and_rounded_tile_cap_cover_reachable_cells() {
     // the rounded lattice spans more than the nominal TILE_TEXELS + p_c.
     let rounded = GlassParams {
         size: [200.0, 200.0],
-        corner_radius: 0.0,
+        corner_radii: [0.0; 4],
         depth: 10.0,
         refraction: 0.5,
         dispersion: 0.0,
@@ -517,7 +517,7 @@ fn transformed_displacement_and_rounded_tile_cap_cover_reachable_cells() {
 fn specular_light_does_not_invent_alpha_on_clear_backdrop() {
     let p = GlassParams {
         size: [80.0, 72.0],
-        corner_radius: 24.0,
+        corner_radii: [24.0; 4],
         depth: 20.0,
         refraction: 0.0,
         dispersion: 0.0,
@@ -633,7 +633,7 @@ fn lattice_switches_at_inclusive_refraction_reach_ten() {
 fn vertical_frost_blur_of_thin_horizontal_line_is_unimodal_without_comb() {
     let p = GlassParams {
         size: [80.0, 72.0],
-        corner_radius: 0.0,
+        corner_radii: [0.0; 4],
         depth: 20.0,
         refraction: 0.0,
         frost: 8.0,
@@ -679,7 +679,7 @@ fn vertical_frost_blur_of_thin_horizontal_line_is_unimodal_without_comb() {
 fn bevel_refraction_drops_to_zero_inside_flat_core() {
     let p = GlassParams {
         size: [80.0, 72.0],
-        corner_radius: 24.0,
+        corner_radii: [24.0; 4],
         depth: 20.0,
         refraction: 0.8,
         bevel: 20.0,

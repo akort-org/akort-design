@@ -35,6 +35,7 @@ struct RefractUniform {
     inv_row0: vec4<f32>,
     inv_row1: vec4<f32>,
     fwd_linear: vec4<f32>,
+    radii: vec4<f32>,
     geom: vec4<f32>,
     optics: vec4<f32>,
     lattice: vec4<f32>,
@@ -296,16 +297,21 @@ fn fs_glass_refract(
 
     let w = rf.inv_row0.w;
     let h = rf.inv_row1.w;
-    let r = rf.geom.x;
     let depth = rf.geom.y;
     let refr = rf.geom.z;
     let bevel = rf.geom.w;
-    let r_n = max(r, depth);
 
     let hw = w * 0.5;
     let hh = h * 0.5;
     let px = unfused1(lx - hw);
     let py = unfused1(ly - hh);
+    var r = rf.radii.z;
+    if py < 0.0 {
+        r = select(rf.radii.y, rf.radii.x, px < 0.0);
+    } else if px < 0.0 {
+        r = rf.radii.w;
+    }
+    let r_n = max(r, depth);
     let bx = unfused1(hw - r);
     let by = unfused1(hh - r);
     let qx = unfused1(abs(px) - bx);

@@ -328,7 +328,7 @@ fn progressive_layer_sharp_tile_with_glass_matches_slices_whole_and_cpu() {
                 },
                 params: crate::raster::exact::glass::GlassParams {
                     size: [gw, gh],
-                    corner_radius: 4.0,
+                    corner_radii: [4.0; 4],
                     depth: 20.0,
                     refraction: 0.8,
                     dispersion: 0.5,
@@ -398,7 +398,7 @@ fn sharp_children_read_pad_includes_glass_bg_blur_and_texture() {
             transform: Transform2D::identity(),
             params: crate::raster::exact::glass::GlassParams {
                 size: [40.0, 40.0],
-                corner_radius: 4.0,
+                corner_radii: [4.0; 4],
                 depth: 10.0,
                 refraction: 0.8,
                 dispersion: 0.2,
@@ -531,7 +531,7 @@ fn progressive_layer_sharp_frost_16000_renders_equal_on_gpu_and_cpu() {
             },
             params: crate::raster::exact::glass::GlassParams {
                 size: [36.0, 36.0],
-                corner_radius: 4.0,
+                corner_radii: [4.0; 4],
                 depth: 12.0,
                 refraction: 0.8,
                 dispersion: 0.2,
@@ -632,7 +632,7 @@ fn progressive_layer_sharp_30_glass_panels_at_4x_renders_equal_on_gpu_and_cpu() 
                 },
                 params: crate::raster::exact::glass::GlassParams {
                     size: [4.0, 4.0],
-                    corner_radius: 1.0,
+                    corner_radii: [1.0; 4],
                     depth: 20.0,
                     refraction: 0.8,
                     dispersion: 0.2,
@@ -766,7 +766,7 @@ fn progressive_layer_sharp_bounded_matches_unlimited_and_preserves_unknown_error
                 },
                 params: crate::raster::exact::glass::GlassParams {
                     size: [16.0, 16.0],
-                    corner_radius: 2.0,
+                    corner_radii: [2.0; 4],
                     depth: 8.0,
                     refraction: 0.6,
                     dispersion: 0.1,

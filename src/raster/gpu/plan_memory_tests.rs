@@ -60,7 +60,7 @@ fn glass_effect() -> PaintCmd {
             transform: Transform2D::identity(),
             params: GlassParams {
                 size: OUTPUT.map(|side| side as f32),
-                corner_radius: 24.0,
+                corner_radii: [24.0; 4],
                 depth: 20.0,
                 refraction: 0.8,
                 dispersion: 0.5,

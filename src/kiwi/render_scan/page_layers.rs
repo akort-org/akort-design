@@ -322,7 +322,7 @@ fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 
         if let Some(glass) = decoded {
             let params = GlassParams {
                 size: [node.width, node.height],
-                corner_radius: 0.0,
+                corner_radii: [0.0; 4],
                 depth: glass.depth,
                 refraction: glass.refraction,
                 dispersion: glass.dispersion,

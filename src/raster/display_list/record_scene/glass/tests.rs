@@ -222,7 +222,7 @@ fn glass_effect_records_before_fill_with_decoded_fields() {
     };
     assert_eq!(opacity, 1.0);
     assert_eq!(spec.params.size, [80.0, 72.0]);
-    assert_eq!(spec.params.corner_radius, 12.0);
+    assert_eq!(spec.params.corner_radii, [12.0; 4]);
     assert_eq!(spec.params.depth, 16.0);
     assert_eq!(spec.params.refraction, 0.6);
     assert_eq!(spec.params.light, 0.4);
@@ -236,6 +236,48 @@ fn glass_effect_records_before_fill_with_decoded_fields() {
         }),
         "valid normal glass should not emit field-default or blend-mode diagnostics: {:?}",
         list.diagnostics
+    );
+}
+
+#[test]
+fn asymmetric_corner_radii_evaluate_per_quadrant() {
+    use crate::ir::{EFFECT_WORDS, EffectValue};
+    use crate::raster::exact::glass::eval_geometry;
+
+    let word = EFFECT_WORDS.iter().find(|w| w.word == "glass").unwrap();
+    let kind = word.effect(&[
+        ("depth", EffectValue::Float(20.0)),
+        ("refraction", EffectValue::Float(0.8)),
+        ("light", EffectValue::Float(0.5)),
+    ]);
+    let mut root = node("root", NodeKind::Frame, [0.0, 0.0, 80.0, 72.0], &[]);
+    root.corner_radii = CornerRadii {
+        top_left: 4.0,
+        top_right: 24.0,
+        bottom_right: 0.0,
+        bottom_left: 12.0,
+    };
+    root.fills = vec![solid(0.1)];
+    root.effects = vec![Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind,
+    }];
+    let list = record_root(vec![root], &ResolvedView::default(), "root");
+    let PaintCmd::Glass { spec, .. } = list.commands[1] else {
+        panic!("expected Glass command");
+    };
+    // Near TR (r=24) vs BR (r=0) at symmetric points (74, 6) and (74, 66):
+    // TR (r=24) is outside/near corner arc (d=0 -> t=1.0), BR (r=0) is 6px inside sharp corner (d=6 -> t=0.7).
+    let (disp_tr, t_tr, _) = eval_geometry(74.0, 6.0, &spec.params);
+    let (disp_br, t_br, _) = eval_geometry(74.0, 66.0, &spec.params);
+    assert!(
+        (t_tr - 1.0).abs() < 1e-4 && (t_br - 0.7).abs() < 1e-4,
+        "expected TR t=1.0 (r=24) and BR t=0.7 (r=0), got t_tr={t_tr}, t_br={t_br}"
+    );
+    assert!(
+        (disp_tr[0] - disp_br[0]).abs() > 5.0,
+        "asymmetric corners must refract differently: TR={disp_tr:?} BR={disp_br:?}"
     );
 }
 

@@ -33,7 +33,7 @@ use crate::raster::layer_bounds::Toucher;
 const SAMPLE_CANVAS_UNIFORM_BYTES: usize = 16;
 const BLUR_UNIFORM_BYTES: usize = 40;
 const TAP_BYTES: usize = 16;
-const REFRACT_UNIFORM_BYTES: usize = 144;
+const REFRACT_UNIFORM_BYTES: usize = 160;
 const COORD_RECORD_BYTES: usize = 4 * PASS_COUNT;
 
 #[derive(Debug)]
@@ -670,6 +670,7 @@ fn upload_refract_uniform(
 ) -> DesignResult<UploadSlice> {
     let is_export = u32::from(session.rounding == FigmaRounding::Export);
     let light_dir = params.light_dir();
+    let radii = params.effective_radii();
     upload_uniform(session, REFRACT_UNIFORM_BYTES, |out| {
         out.write_i32(origin[0])?;
         out.write_i32(origin[1])?;
@@ -692,7 +693,11 @@ fn upload_refract_uniform(
             xform.fwd_linear[1],
             xform.fwd_linear[2],
             xform.fwd_linear[3],
-            params.effective_radius(),
+            radii[0],
+            radii[1],
+            radii[2],
+            radii[3],
+            0.0,
             params.effective_depth(),
             params.safe_refraction(),
             params.safe_bevel(),

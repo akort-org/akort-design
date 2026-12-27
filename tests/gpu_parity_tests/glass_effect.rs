@@ -677,7 +677,7 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
                 transform: ts,
                 params: GlassParams {
                     size: [88.0, 76.0],
-                    corner_radius: 18.0,
+                    corner_radii: [18.0; 4],
                     depth: 20.0,
                     refraction: 0.8,
                     dispersion: 0.5,
@@ -859,7 +859,7 @@ fn glass_1000x1000_at_2x_reports_bounded_vram_and_cpu_memory() {
             transform: Transform2D::identity(),
             params: GlassParams {
                 size: [1000.0, 1000.0],
-                corner_radius: 24.0,
+                corner_radii: [24.0; 4],
                 depth: 20.0,
                 refraction: 0.8,
                 dispersion: 0.5,

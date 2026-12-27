@@ -164,7 +164,8 @@ pub fn canvas_axis_scales(viewport: Transform2D, node: Transform2D, fallback: f3
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassParams {
     pub size: [f32; 2],
-    pub corner_radius: f32,
+    /// Corner radii `[top_left, top_right, bottom_right, bottom_left]` in design px.
+    pub corner_radii: [f32; 4],
     pub depth: f32,
     pub refraction: f32,
     pub dispersion: f32,
@@ -183,15 +184,12 @@ impl GlassParams {
         w.min(h) * 0.5
     }
 
-    /// Corner radius clamped to half the shorter side.
+    /// Corner radii `[TL, TR, BR, BL]` each clamped to half the shorter side.
     #[inline]
-    pub fn effective_radius(self) -> f32 {
-        let r = if self.corner_radius.is_finite() {
-            self.corner_radius
-        } else {
-            0.0
-        };
-        r.clamp(0.0, self.half_min())
+    pub fn effective_radii(self) -> [f32; 4] {
+        let cap = self.half_min();
+        self.corner_radii
+            .map(|r| if r.is_finite() { r } else { 0.0 }.clamp(0.0, cap))
     }
 
     /// Refraction depth `D = min(max(depth, 0), min(w, h) / 2)`.
@@ -556,11 +554,25 @@ pub fn specular_light(t: f32, n_out: [f32; 2], light: f32, light_dir: [f32; 2]) 
     unfused1(unfused1(gain * t2) * dot_nl)
 }
 
+/// Selects corner radius `[TL, TR, BR, BL]` for centered point `(px, py)`.
+#[inline]
+pub fn quadrant_radius(radii: [f32; 4], px: f32, py: f32) -> f32 {
+    if py < 0.0 {
+        if px < 0.0 { radii[0] } else { radii[1] }
+    } else if px < 0.0 {
+        radii[3]
+    } else {
+        radii[2]
+    }
+}
+
 /// Per-sample refraction displacement (design px), bevel parameter `t`, and outward normal.
 pub fn eval_geometry(lx: f32, ly: f32, params: &GlassParams) -> ([f32; 2], f32, [f32; 2]) {
     let w = params.size[0];
     let h = params.size[1];
-    let r = params.effective_radius();
+    let px = unfused1(lx - w * 0.5);
+    let py = unfused1(ly - h * 0.5);
+    let r = quadrant_radius(params.effective_radii(), px, py);
     let depth = params.effective_depth();
     let r_n = r.max(depth);
     let (_, d, n_out) = sdf_and_out_normal(lx, ly, w, h, r, r_n);
@@ -573,8 +585,6 @@ pub fn eval_geometry(lx: f32, ly: f32, params: &GlassParams) -> ([f32; 2], f32, 
     let n_in = [-n_out[0], -n_out[1]];
     let r_ref = params.safe_reflection();
     let disp = if r_ref > 0.0 && mag != 0.0 {
-        let px = unfused1(lx - w * 0.5);
-        let py = unfused1(ly - h * 0.5);
         let plen = hypot_exact(px, py);
         let (ux, uy) = if plen > 1.0e-12 {
             (

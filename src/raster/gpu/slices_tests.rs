@@ -601,7 +601,7 @@ fn glass_charges_one_tile_only_where_touched_and_expands_root_only_in_blurred_la
         transform: IDENTITY,
         params: GlassParams {
             size: [80.0, 80.0],
-            corner_radius: 16.0,
+            corner_radii: [16.0; 4],
             depth: 20.0,
             refraction: 0.8,
             dispersion: 0.5,
@@ -669,7 +669,7 @@ fn glass_planning_is_linear_for_5k_and_10k_off_canvas_glasses() {
         },
         params: GlassParams {
             size: [80.0, 80.0],
-            corner_radius: 16.0,
+            corner_radii: [16.0; 4],
             depth: 20.0,
             refraction: 0.8,
             dispersion: 0.5,

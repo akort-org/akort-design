@@ -230,14 +230,15 @@ pub(super) fn collect_glass_effects(
         return Ok(Vec::new());
     };
     let radii = node.corner_radii;
-    let corner_radius = if node.kind == NodeKind::Ellipse {
-        frame.w.min(frame.h) * 0.5
+    let corner_radii = if node.kind == NodeKind::Ellipse {
+        [frame.w.min(frame.h) * 0.5; 4]
     } else {
-        radii
-            .top_left
-            .max(radii.top_right)
-            .max(radii.bottom_right)
-            .max(radii.bottom_left)
+        [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ]
     };
     let mut specs = Vec::new();
     for (effect_idx, effect) in node.effects.iter().enumerate() {
@@ -271,7 +272,7 @@ pub(super) fn collect_glass_effects(
         let glass = decoded.effect;
         let params = GlassParams {
             size: [frame.w, frame.h],
-            corner_radius,
+            corner_radii,
             depth: glass.depth,
             refraction: glass.refraction,
             dispersion: glass.dispersion,
@@ -362,18 +363,13 @@ fn report_glass_approximations(
             ),
         )?;
     }
-    let r = node.corner_radii;
-    let uniform_corners = (r.top_left - r.top_right).abs() <= 1e-4
-        && (r.top_left - r.bottom_right).abs() <= 1e-4
-        && (r.top_left - r.bottom_left).abs() <= 1e-4;
-    let is_rounded_box =
-        is_rect_like_kind(node.kind) && uniform_corners && node.corner_smoothing <= 1e-4;
+    let is_rounded_box = is_rect_like_kind(node.kind) && node.corner_smoothing <= 1e-4;
     if !is_rounded_box {
         ctx.emit_diag(
             code,
             id,
             format!(
-                "effect {at} (glass) is on a shape other than a uniform rounded box; its SDF and normal are approximated as a rounded box"
+                "effect {at} (glass) is on a shape other than a rounded box; its SDF and normal are approximated as a rounded box"
             ),
         )?;
     }

@@ -406,10 +406,11 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Err(malformed(idx, "expected a fill"));
         };
+        let is_sharp_rect = dl.is_sharp_rect(*path, *node_size);
         let geom = PaintGeometry {
             shape: shape(dl, view, *path, *fill_rule, *transform)?,
-            is_sharp_rect: dl.is_sharp_rect(*path),
-            is_cut: !dl.is_sharp_rect(*path) && dl.is_in_its_node(*path, *node_size),
+            is_sharp_rect,
+            is_cut: !is_sharp_rect && dl.is_in_its_node(*path, *node_size),
             place: view.place(*transform),
             transform: view.canvas_ts(*transform),
             node_size: *node_size,

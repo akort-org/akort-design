@@ -660,3 +660,21 @@ fn the_first_png_preset_of_the_root_decides_about_the_filter() {
     assert!(!is_bicubic(vec![preset("PNG", false), preset("PNG", true)]));
     assert!(is_bicubic(vec![preset("SVG", false), preset("PNG", true)]));
 }
+
+#[test]
+fn a_sub_rect_inside_a_node_is_not_a_sharp_node_rect() {
+    let budget = RequestMemoryBudget::new(64 * 1024);
+    let mut builder = DisplayListBuilder::new([0.0, 0.0, 236.0, 44.0], None, budget).unwrap();
+    let full = builder
+        .push_path(PathData::rect([0.0, 0.0, 236.0, 44.0]))
+        .unwrap();
+    let glyph_i = builder
+        .push_path(PathData::rect([1.6875, 8.8182, 8.7955, 35.0]))
+        .unwrap();
+    let list = builder.finish();
+    assert!(list.is_sharp_rect(full, [236.0, 44.0]));
+    assert!(
+        !list.is_sharp_rect(glyph_i, [236.0, 44.0]),
+        "glyph I is not the node box"
+    );
+}

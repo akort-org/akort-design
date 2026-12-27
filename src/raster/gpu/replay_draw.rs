@@ -454,7 +454,7 @@ pub fn draw_fill_path(
     fill_rule: PathFillRule,
     paint: DrawPaint<'_>,
 ) -> DesignResult<()> {
-    let is_sharp_rect = dl.is_sharp_rect(path);
+    let is_sharp_rect = dl.is_sharp_rect(path, paint.node_size);
     let is_cut = dl.is_in_its_node(path, paint.node_size);
     let path = path_data(dl, path)?;
     if path.is_empty() {

@@ -139,10 +139,20 @@ fn find(entries: &[(PathId, RoundedOutline)], path: PathId) -> Option<RoundedOut
 }
 
 impl DisplayList {
-    /// Whether a path is a rect without round corners.
-    pub fn is_sharp_rect(&self, path: PathId) -> bool {
-        let is_rect = (self.paths.get(path.0 as usize)).is_some_and(is_rect);
-        is_rect && self.rounded_rect(path).is_none()
+    /// Whether `path` is a sharp rectangle covering the node box `[0, 0, w, h]`.
+    pub fn is_sharp_rect(&self, path: PathId, node_size: [f32; 2]) -> bool {
+        const SLACK: f32 = 1e-3;
+        let Some(data) = self.paths.get(path.0 as usize) else {
+            return false;
+        };
+        let [x0, y0, x1, y1] = data.bounds;
+        let [width, height] = node_size;
+        is_rect(data)
+            && self.rounded_rect(path).is_none()
+            && x0.abs() <= SLACK
+            && y0.abs() <= SLACK
+            && (x1 - width).abs() <= SLACK
+            && (y1 - height).abs() <= SLACK
     }
 
     /// Whether no part of a path lies beside its node, which has the corners 0 and `node_size`.

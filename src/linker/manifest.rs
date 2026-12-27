@@ -448,6 +448,7 @@ mod tests {
                     rotation: 0.0,
                     font_size: 16.0,
                     first_character: Some(g),
+                    style_id: None,
                     emoji_code_points: Vec::new(),
                 })
                 .collect();

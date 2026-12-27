@@ -72,6 +72,10 @@ pub(super) fn extract_derived_glyphs_and_truncation(
             rotation: finite(g.field("rotation")).unwrap_or(0.0),
             font_size: finite(g.field("fontSize")).unwrap_or(0.0),
             first_character: g.field("firstCharacter").and_then(KiwiValue::as_u32),
+            style_id: g
+                .field("styleID")
+                .and_then(KiwiValue::as_u32)
+                .filter(|&id| id != 0),
             emoji_code_points,
         };
         push_budgeted_vec(&mut glyphs, glyph, budget, res)?;
@@ -520,6 +524,9 @@ pub(super) fn build_derived_text_from_shaped(
                 if !is_sign {
                     let character = KiwiValue::Uint(u16_i as u32);
                     gm.insert("firstCharacter".to_owned(), character);
+                } else if run.is_marker {
+                    let style_id = char_style_ids.get(u16_i).copied().unwrap_or(0);
+                    gm.insert("styleID".to_owned(), KiwiValue::Uint(style_id));
                 }
                 if let Some(b) = bidx {
                     gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(b));
@@ -824,5 +831,30 @@ mod tests {
             !on_64th(coord(1)) || !on_64th(coord(5)),
             "rounded to 1/64 em"
         );
+    }
+
+    #[test]
+    fn extract_keeps_non_zero_marker_style_id_and_omits_zero() {
+        let mk = |extra: Option<(&str, u32)>| {
+            let mut g = kv_map([("commandsBlob", KiwiValue::Uint(1))]);
+            if let Some((k, v)) = extra {
+                g.insert(k.to_owned(), KiwiValue::Uint(v));
+            }
+            KiwiValue::Object(g)
+        };
+        let value = KiwiValue::Object(kv_map([(
+            "glyphs",
+            KiwiValue::Array(vec![
+                mk(Some(("styleID", 2))),
+                mk(Some(("styleID", 0))),
+                mk(Some(("firstCharacter", 0))),
+            ]),
+        )]));
+        let budget = RequestMemoryBudget::default();
+        let mut res = budget.try_reserve(0).expect("empty reservation");
+        let extracted =
+            extract_derived_glyphs_and_truncation(&value, true, &budget, &mut res).unwrap();
+        let ids: Vec<_> = extracted.glyphs.iter().map(|g| g.style_id).collect();
+        assert_eq!(ids, [Some(2), None, None]);
     }
 }

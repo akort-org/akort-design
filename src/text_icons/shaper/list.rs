@@ -16,14 +16,11 @@ const BULLET_CENTER: f32 = 0.75;
 const NUMBER_GAP: f32 = 1.0 / 3.0;
 
 /// The mark of item `number` of an ordered list, and whether it is known to be the one of Figma.
-///
-/// Numbers and letters are read off the outlines that sds stores for its lists; roman numerals, the return to numbers
-/// on the fourth level and what follows "z" are assumed.
 pub(super) fn ordered_mark(level: u8, number: usize) -> (String, bool) {
     match level.max(1) % 3 {
-        1 => (number.to_string(), level <= 1),
-        2 => (letters(number), level == 2 && number <= 26),
-        _ => (roman(number), false),
+        1 => (number.to_string(), level <= 5),
+        2 => (letters(number), level <= 5 && number <= 26),
+        _ => (roman(number), level <= 5),
     }
 }
 
@@ -80,6 +77,7 @@ pub(super) fn place_marker(
     line: &mut KeptVisualLine<'_>,
     list: LineList,
     style: &TextStyle,
+    style_idx: usize,
     (number, cluster): (usize, usize),
     tracker: &mut BudgetTracker<'_>,
 ) -> DesignResult<()> {
@@ -102,6 +100,7 @@ pub(super) fn place_marker(
         glyph.x += start;
         glyph.y += line.line_y;
         glyph.cluster = cluster as u32;
+        glyph.style_idx = style_idx;
     }
     line.marker = Marker { text, glyphs };
     Ok(())
@@ -110,7 +109,9 @@ pub(super) fn place_marker(
 #[cfg(test)]
 mod tests {
     use super::ordered_mark;
-    use crate::ir::{LineList, ListStyle, ShapedText, TextAutoResize, TextData};
+    use crate::ir::{
+        ColorRgba, LineList, ListStyle, ShapedText, TextAutoResize, TextData, TextRun, TextStyle,
+    };
     use crate::text_icons::shaper::CosmicTextShaper;
     use crate::traits::TextShaper;
 
@@ -188,8 +189,55 @@ mod tests {
             ["i", "iv", "ix", "xiv", "xlix"]
         );
         assert_eq!(marks(4, &[3]), ["3"]);
-        let known = [(1, 99), (2, 26), (2, 27), (3, 1), (4, 1)];
+        let known = [(1, 99), (2, 26), (2, 27), (3, 1), (4, 1), (5, 26), (6, 1)];
         let known = known.map(|(level, number)| ordered_mark(level, number).1);
-        assert_eq!(known, [true, true, false, false, false]);
+        assert_eq!(known, [true, true, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn marker_size_gap_and_indent_come_from_first_character_of_line() {
+        let red = ColorRgba {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut text = TextData {
+            content: "aA\nb".to_owned(),
+            list: vec![LineList::new(ListStyle::Ordered)],
+            auto_resize: TextAutoResize::WidthAndHeight,
+            ..TextData::default()
+        };
+        text.default_style.font.family = "Inter".to_owned();
+        text.default_style.font_size = 16.0;
+        let first_style = TextStyle {
+            font_size: 32.0,
+            color: Some(red),
+            ..text.default_style.clone()
+        };
+        text.runs.push(TextRun {
+            start: 0,
+            end: 1,
+            style: first_style,
+        });
+        let shaped = CosmicTextShaper::new()
+            .shape_text(&text, None, None)
+            .expect("shaped");
+        let marks: Vec<_> = shaped.runs.iter().filter(|r| r.is_marker).collect();
+        let items: Vec<_> = shaped.runs.iter().filter(|r| !r.is_marker).collect();
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].text, "1.");
+        assert_eq!(marks[0].font_size, 32.0);
+        assert_eq!(marks[0].glyphs[0].cluster, 0);
+        assert!((items[0].x - 48.0).abs() < 1e-3, "item x={}", items[0].x);
+        assert!(
+            (marks[0].x + marks[0].width - (48.0 - 32.0 / 3.0)).abs() < 1e-2,
+            "mark end={}",
+            marks[0].x + marks[0].width
+        );
+        assert_eq!(marks[1].text, "2.");
+        assert_eq!(marks[1].font_size, 16.0);
+        let second_item = items.iter().find(|r| r.text == "b").expect("second item");
+        assert!((second_item.x - 24.0).abs() < 1e-3);
     }
 }

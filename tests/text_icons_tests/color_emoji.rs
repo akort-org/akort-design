@@ -49,6 +49,7 @@ fn emoji_glyph(code_points: &[u32]) -> DerivedTextGlyph {
         rotation: 0.0,
         font_size: 18.0,
         first_character: Some(0),
+        style_id: None,
         emoji_code_points: code_points.to_vec(),
     }
 }

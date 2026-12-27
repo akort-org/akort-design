@@ -12,7 +12,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData,
     DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
-    ResolvedView, ShapedGlyphRun, WireGuid,
+    ResolvedView, ShapedGlyphRun, TextData, TextStyle, WireGuid,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
@@ -555,12 +555,18 @@ pub(super) fn record_preserved_glyphs(
         let px = glyph.position_x.filter(|v| v.is_finite()).unwrap_or(0.0);
         let py = glyph.position_y.filter(|v| v.is_finite()).unwrap_or(0.0);
         let run_style = text.and_then(|t| {
-            let byte_idx = utf16_offset_to_utf8(&t.content, glyph.first_character? as usize);
-            run_style_for_cluster(t, byte_idx)
+            if let Some(fc) = glyph.first_character {
+                let byte_idx = utf16_offset_to_utf8(&t.content, fc as usize);
+                run_style_for_cluster(t, byte_idx)
+            } else if glyph.style_id.is_some_and(|id| id != 0) {
+                marker_run_style(t, glyphs, idx, py)
+            } else {
+                None
+            }
         });
         let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
 
-        if needs_styled_glyphs && let Some(style) = run_style {
+        if needs_styled_glyphs && glyph.first_character.is_some() && let Some(style) = run_style {
             let look = style.decoration_look;
             styled_glyphs.push(StyledGlyph {
                 position: [px, py],
@@ -630,6 +636,7 @@ pub(super) fn record_preserved_glyphs(
 
         if stored_decorations.is_none()
             && node.kind == NodeKind::Text
+            && (glyph.first_character.is_some() || glyph.style_id.is_none())
             && is_em_normalized
             && snap_baselines
             && (draw.outline.is_some() || !matches!(paint, NodeTextPaint::Hidden))
@@ -765,6 +772,53 @@ impl OutlinePen for SkiaOutlinePen {
     fn close(&mut self) {
         self.0.close();
     }
+}
+
+/// Style of the first character on a stored list marker's line.
+fn marker_run_style<'t>(
+    text: &'t TextData,
+    glyphs: &[DerivedTextGlyph],
+    idx: usize,
+    py: f32,
+) -> Option<&'t TextStyle> {
+    let para_start = |fc: u32| {
+        let byte_idx = utf16_offset_to_utf8(&text.content, fc as usize);
+        text.content[..byte_idx].rfind('\n').map_or(0, |pos| pos + 1)
+    };
+    if let Some(fc) = glyphs.iter().find_map(|g| {
+        let fc = g.first_character?;
+        let gy = g.position_y.filter(|v| v.is_finite())?;
+        ((gy - py).abs() <= 1e-2).then_some(fc)
+    }) {
+        return run_style_for_cluster(text, para_start(fc));
+    }
+    let (mut skipped_blank, mut last_y, mut prev_fc) = (0_usize, None::<f32>, None);
+    for prev in glyphs[..idx].iter().rev() {
+        if let Some(fc) = prev.first_character {
+            prev_fc = Some(fc);
+            break;
+        }
+        if let Some(gy) = prev.position_y.filter(|v| v.is_finite())
+            && (gy - py).abs() > 1e-2
+            && last_y.is_none_or(|ly| (gy - ly).abs() > 1e-2)
+        {
+            skipped_blank += 1;
+            last_y = Some(gy);
+        }
+    }
+    let mut start = match prev_fc {
+        Some(fc) => {
+            let byte_idx = utf16_offset_to_utf8(&text.content, fc as usize);
+            text.content[byte_idx..]
+                .find('\n')
+                .map(|off| byte_idx + off + 1)?
+        }
+        None => 0,
+    };
+    for _ in 0..skipped_blank {
+        start += text.content[start..].find('\n')? + 1;
+    }
+    run_style_for_cluster(text, start)
 }
 
 #[cfg(test)]

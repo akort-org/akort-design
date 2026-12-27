@@ -20,6 +20,8 @@ pub struct DerivedTextGlyph {
     pub font_size: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_character: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emoji_code_points: Vec<u32>,
 }
@@ -239,6 +241,11 @@ mod tests {
         };
         let json = serde_json::to_string(&base).unwrap();
         assert!(!json.contains("emoji_code_points"));
+        assert!(!json.contains("style_id"));
+
+        let legacy = r#"{"commands_blob":3,"font_size":16.0}"#;
+        let parsed: DerivedTextGlyph = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.style_id, None);
 
         let mut with_emoji = base.clone();
         with_emoji.glyphs[0].emoji_code_points = Vec::with_capacity(16);

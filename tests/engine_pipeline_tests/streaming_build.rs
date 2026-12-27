@@ -282,6 +282,7 @@ fn enlarge_to_umcode_scale(preserved: &mut PreservedFigData) {
                 rotation: 0.0,
                 font_size: 14.0,
                 first_character: Some(g),
+                style_id: None,
                 emoji_code_points: Vec::new(),
             })
             .collect();

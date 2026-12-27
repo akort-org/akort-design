@@ -142,10 +142,12 @@ pub(super) fn shape_lines(
     let mut diagnostics = ShapingDiagnostics::default();
     let mut span_cursor = 0usize;
 
-    // Where the items of a list start: their line, their style, their number and their place in the text.
-    let mut items: Vec<(usize, LineList, (usize, usize))> = Vec::new();
+    // Where the items of a list start: their line, their style, their style index, their number and their place in the text.
+    let mut items: Vec<(usize, LineList, usize, (usize, usize))> = Vec::new();
     let mut counter = ListCounter::default();
     let box_width = width_opt;
+    let mut item_style_idx = 0usize;
+    let mut item_font_size = default_font_size;
 
     'outer: while let Some((para_slice, slice_end)) =
         next_paragraph(content_bytes, &mut para_cursor, &mut para_done)
@@ -156,18 +158,29 @@ pub(super) fn shape_lines(
             0.0
         };
         let list = text.list_of_line(para_idx);
-        let item_x = item_offset(list, default_font_size);
+        if para_slice.starts_paragraph {
+            item_style_idx = style_index_at(&disjoint_spans, para_slice.start);
+            let item_style = all_styles
+                .get(item_style_idx)
+                .copied()
+                .unwrap_or(&text.default_style);
+            item_font_size = sanitize_font_size(item_style.font_size);
+        }
+        let item_x = item_offset(list, item_font_size);
         let width_opt = box_width.map(|width| (width - item_x).max(0.0));
         let kept_before = kept_lines.len();
         if para_slice.starts_paragraph
             && let Some(number) = counter.next(list)
         {
             reserve_vec_push(&mut items, &mut kept_tracker)?;
-            items.push((kept_before, list, (number, para_slice.start)));
+            items.push((kept_before, list, item_style_idx, (number, para_slice.start)));
+            if let Some(slot) = used_style_indices.get_mut(item_style_idx) {
+                *slot = true;
+            }
             if list.style == ListStyle::Ordered && !ordered_mark(list.level, number).1 {
                 diagnostics.push(
                     "ListMarkAssumed",
-                    "the items of an ordered list from its third level on, and those behind \"z\" on the second, have marks that are not known to be those of Figma".to_owned(),
+                    "the items of an ordered list past its fifth level, and those behind \"z\" on a letter level, have marks that are not known to be those of Figma".to_owned(),
                 );
             }
         }
@@ -478,10 +491,13 @@ pub(super) fn shape_lines(
         para_idx += usize::from(slice_end == SliceEnd::Paragraph);
     }
 
-    for (at, list, item) in items {
+    for (at, list, style_idx, item) in items {
         if let Some(line) = kept_lines.get_mut(at) {
-            let style = &text.default_style;
-            place_marker(state, line, list, style, item, &mut kept_tracker)?;
+            let style = all_styles
+                .get(style_idx)
+                .copied()
+                .unwrap_or(&text.default_style);
+            place_marker(state, line, list, style, style_idx, item, &mut kept_tracker)?;
         }
     }
 
@@ -661,6 +677,14 @@ fn map_align(align: TextAlign) -> Align {
         TextAlign::Center => Align::Center,
         TextAlign::Right => Align::Right,
         TextAlign::Justified => Align::Justified,
+    }
+}
+
+fn style_index_at(disjoint_spans: &[(usize, usize, usize)], byte_offset: usize) -> usize {
+    let idx = disjoint_spans.partition_point(|&(_, end, _)| end <= byte_offset);
+    match disjoint_spans.get(idx) {
+        Some(&(start, end, style_idx)) if byte_offset >= start && byte_offset < end => style_idx,
+        _ => 0,
     }
 }
 

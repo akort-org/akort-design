@@ -376,3 +376,85 @@ fn the_check_finds_runs_that_lost_their_commands() {
         assert!(!runs_fit(&broken, &commands), "{broken:?}");
     }
 }
+
+#[test]
+fn stored_list_marker_takes_color_from_its_lines_first_character() {
+    let blue = ColorRgba {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    let mut text = plain("aA\n b\n \nc");
+    text.runs.push(TextRun {
+        start: 0,
+        end: 1,
+        style: TextStyle {
+            color: Some(RED),
+            ..text.default_style.clone()
+        },
+    });
+    text.runs.push(TextRun {
+        start: 3,
+        end: 4,
+        style: TextStyle {
+            color: Some(blue),
+            ..text.default_style.clone()
+        },
+    });
+    text.runs.push(TextRun {
+        start: 6,
+        end: 7,
+        style: TextStyle {
+            color: Some(RED),
+            ..text.default_style.clone()
+        },
+    });
+    let marker = |x: f32, y: f32, style_id: Option<u32>| DerivedTextGlyph {
+        commands_blob: 7,
+        position_x: Some(x),
+        position_y: Some(y),
+        font_size: 14.0,
+        first_character: None,
+        style_id,
+        ..DerivedTextGlyph::default()
+    };
+    let glyphs = vec![
+        marker(2.0, 15.0, Some(1)),
+        glyph(24.0, 15.0, 14.0, 0),
+        glyph(32.0, 15.0, 14.0, 1),
+        marker(2.0, 35.0, Some(2)),
+        // Leading space at index 3 has no glyph; char 4 ('b') is on the same line.
+        glyph(28.0, 35.0, 14.0, 4),
+        // Whitespace-only item at index 6 has no character glyph on y=55.0.
+        marker(2.0, 55.0, Some(1)),
+        // Absent style_id stays default black (as in older projects).
+        marker(2.0, 75.0, None),
+        glyph(24.0, 75.0, 14.0, 8),
+    ];
+    let node = text_node(&text);
+    let doc = stored_doc(&text, glyphs, &[]);
+    let list = record_node(&doc, &stored_view("t1"), &node, "t1");
+    let colors: Vec<_> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCmd::FillPath {
+                paint: ResolvedPaint::Solid(c),
+                ..
+            } => Some(*c),
+            _ => None,
+        })
+        .collect();
+    let black = ColorRgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    assert_eq!(
+        colors,
+        [RED, RED, black, blue, black, RED, black, black],
+        "{colors:?}"
+    );
+}

@@ -3,7 +3,8 @@
 use crate::error::DesignResult;
 use crate::ir::{ColorRgba, EffectKind, NodeRecord, NoiseEffectKind};
 use crate::raster::exact::noise_field::{
-    MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MIN_NOISE_SIZE, NoiseKind, noise_and_texture_enabled,
+    MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MAX_TEXTURE_STACK_DEPTH, MIN_NOISE_SIZE, NoiseKind,
+    noise_and_texture_enabled,
 };
 
 use super::super::record_ctx::RecordContext;
@@ -106,6 +107,7 @@ pub(super) fn collect_surface_effects(
         return Ok(Vec::new());
     }
     let mut effects = Vec::new();
+    let mut texture_count = 0_usize;
     for effect in &node.effects {
         if !effect.visible {
             continue;
@@ -260,6 +262,17 @@ pub(super) fn collect_surface_effects(
             else {
                 continue;
             };
+            if texture_count >= MAX_TEXTURE_STACK_DEPTH {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "more than {MAX_TEXTURE_STACK_DEPTH} stacked texture effects on one node; extra texture effects were skipped"
+                    ),
+                )?;
+                continue;
+            }
+            texture_count += 1;
             effects.push(SurfaceEffect::Texture(TextureSpec {
                 transform: frame.world_ts,
                 node_size: [frame.w, frame.h],

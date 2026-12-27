@@ -75,6 +75,9 @@ pub const MAX_NOISE_SIZE: f32 = 1.0e6;
 /// Maximum `TEXTURE` displacement radius in design units (5x Figma's UI max; stays within `MAX_RENDER_EDGE` at 4x).
 pub const MAX_TEXTURE_RADIUS: f32 = 512.0;
 
+/// Maximum nested/stacked `TEXTURE` layers evaluated simultaneously (bounds work and recursion).
+pub const MAX_TEXTURE_STACK_DEPTH: usize = 16;
+
 /// Default placeholder tile side (power of two): `12 * 128 * 128 * 8 = 1.5 MiB`.
 pub const PLACEHOLDER_TILE_SIDE: u32 = 128;
 

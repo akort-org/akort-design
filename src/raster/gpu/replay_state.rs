@@ -350,6 +350,8 @@ pub struct GpuReplaySession<'a> {
     pub(super) sampling: ImageSampling,
     /// Supersampling factor of the active canvas (`2` for 2x2 supersampling, `1` for 1x).
     pub(super) supersample: u32,
+    /// Current nesting depth of active `TEXTURE` (`GRAIN`) source renders.
+    pub(super) texture_depth: usize,
     /// Where the origin of the scene lies on the page; `None` in a picture of its own.
     pub(super) page_origin: Option<[f32; 2]>,
     /// Any allocating method may submit and replace it, so never cache it across calls.
@@ -391,6 +393,7 @@ impl<'a> GpuReplaySession<'a> {
             look: BlurLook::DEFAULT,
             sampling: ImageSampling::Nearest,
             supersample: 1,
+            texture_depth: 0,
             page_origin: None,
             target_stack: Vec::new(),
             retained_buffers: Vec::new(),

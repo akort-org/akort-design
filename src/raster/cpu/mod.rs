@@ -143,6 +143,11 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     decoded_images_total_bytes: usize,
     stroke_cache: HashMap<(usize, u32), Option<Arc<CachedStroke>>>,
     stroke_cache_bytes: usize,
+    texture_source_cache: HashMap<effects::TextureSourceKey, Arc<effects::CachedTextureSource>>,
+    texture_source_cache_bytes: usize,
+    texture_depth: usize,
+    #[cfg(test)]
+    texture_source_misses: u32,
     boolean_cache: Option<BooleanCacheEntry>,
     diagnostics: Vec<CapabilityDiagnostic>,
     last_pass: Option<(usize, usize, u32)>,
@@ -166,6 +171,11 @@ impl<'a> CpuTinySkiaBackend<'a> {
             decoded_images_total_bytes: 0,
             stroke_cache: HashMap::new(),
             stroke_cache_bytes: 0,
+            texture_source_cache: HashMap::new(),
+            texture_source_cache_bytes: 0,
+            texture_depth: 0,
+            #[cfg(test)]
+            texture_source_misses: 0,
             boolean_cache: None,
             diagnostics: Vec::new(),
             last_pass: None,
@@ -175,6 +185,11 @@ impl<'a> CpuTinySkiaBackend<'a> {
     pub(crate) fn clear_stroke_cache(&mut self) {
         self.stroke_cache.clear();
         self.stroke_cache_bytes = 0;
+    }
+
+    pub(crate) fn clear_texture_source_cache(&mut self) {
+        self.texture_source_cache.clear();
+        self.texture_source_cache_bytes = 0;
     }
 
     pub(crate) fn replay_into_pixmap(
@@ -232,6 +247,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
         );
         if self.last_pass.replace(identity) != Some(identity) {
             self.clear_stroke_cache();
+            self.clear_texture_source_cache();
         }
         let result = self.replay_commands(display_list, target, params);
         self.boolean_cache = None;

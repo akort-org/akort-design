@@ -18,7 +18,7 @@ use crate::raster::cpu::{aligned_texture_source_box, texture_export_disp_mat};
 use crate::raster::display_list::{NoiseSpec, TextureSpec};
 use crate::raster::exact::glass::unfused1;
 use crate::raster::exact::noise_field::{
-    GRADIENT_HEADER_BYTES, NoiseCoordMap, noise_mapping_refused_diag,
+    GRADIENT_HEADER_BYTES, MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, noise_mapping_refused_diag,
 };
 use crate::raster::push_diagnostic_dedup_into;
 
@@ -244,8 +244,17 @@ pub fn draw_textured_layer(
         return Ok(());
     }
 
+    if session.texture_depth >= MAX_TEXTURE_STACK_DEPTH {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_TEXTURE_STACK_DEPTH",
+            actual: (session.texture_depth + 1) as u64,
+            max: MAX_TEXTURE_STACK_DEPTH as u64,
+        });
+    }
     session.push_target_frame(src_size, src_origin, wgpu::Color::TRANSPARENT)?;
+    session.texture_depth += 1;
     let replay_res = content(session);
+    session.texture_depth -= 1;
     let src_frame = match replay_res {
         Ok(()) => session.pop_target_frame()?,
         Err(err) => {

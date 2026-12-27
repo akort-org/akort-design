@@ -645,3 +645,60 @@ fn texture_scaled_stacked_unclipped_matches_padded_board_and_reports_ancestor_sh
         );
     });
 }
+
+#[test]
+fn texture_stacked_clipped_is_linear_and_bounded() {
+    if !require_gpu_or_skip("texture_stacked_clipped_is_linear_and_bounded") {
+        return;
+    }
+    with_noise_and_texture_enabled(true, || {
+        // 8 stacked clipped textures on a tiny rect: 4^8 = 65,536 replays if uncached, 8 replays when O(n).
+        let mut rect = filled(
+            "stacked8",
+            NodeKind::Rectangle,
+            [8.0, 8.0, 16.0, 16.0],
+            [0.2, 0.5, 0.8, 1.0],
+        );
+        for i in 0..8 {
+            rect.effects
+                .push(texture_effect([3.0 + (i as f32) * 0.25, 4.0], 4.0, true));
+        }
+        let scene = Scene::board(32.0, 32.0, vec![rect]);
+        let start = std::time::Instant::now();
+        let (_gpu, _cpu) = assert_parity("texture-stacked-8-clipped", &scene);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "8 stacked clipped textures took {:?} (expected linear time < 5s)",
+            start.elapsed()
+        );
+
+        // >16 stacked textures on one node are capped with a NoiseEffectClamped diagnostic and still match CPU==GPU.
+        let mut many = filled(
+            "stacked20",
+            NodeKind::Rectangle,
+            [8.0, 8.0, 16.0, 16.0],
+            [0.8, 0.3, 0.2, 1.0],
+        );
+        for _ in 0..20 {
+            many.effects.push(texture_effect([4.0, 4.0], 3.0, true));
+        }
+        let scene_many = Scene::board(32.0, 32.0, vec![many]);
+        let (gpu_many, cpu_many) = assert_parity("texture-stacked-20-capped", &scene_many);
+        assert!(
+            gpu_many
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "NoiseEffectClamped"),
+            "expected NoiseEffectClamped when stacking >16 textures, got {:?}",
+            gpu_many.diagnostics
+        );
+        assert!(
+            cpu_many
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "NoiseEffectClamped"),
+            "expected NoiseEffectClamped on CPU when stacking >16 textures, got {:?}",
+            cpu_many.diagnostics
+        );
+    });
+}

@@ -1,23 +1,45 @@
 //! CPU execution of Figma `NOISE` (`PaintCmd::ApplyNoise`) and `TEXTURE` (`GRAIN`) layers.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use tiny_skia::Pixmap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::layout::compose_transform2d;
-use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE};
+use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, MemoryReservation};
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
 use crate::raster::exact::noise_field::{
-    NoiseCoordMap, NoiseEvalParams, NoiseGradientSource, canvas_sample_offset, eval_noise_sample,
-    eval_texture_sample, noise_mapping_refused_diag,
+    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseEvalParams, NoiseGradientSource,
+    canvas_sample_offset, eval_noise_sample, eval_texture_sample, noise_mapping_refused_diag,
 };
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
 use crate::raster::push_diagnostic_dedup_into;
 
 use super::CpuTinySkiaBackend;
+
+const TEXTURE_SOURCE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::raster::cpu) struct TextureSourceKey {
+    dl_ptr: usize,
+    push_idx: usize,
+    src_origin: [i32; 2],
+    src_size: [u32; 2],
+    ss: u32,
+    vp_bits: [u32; 6],
+    rounding: u8,
+    dither: bool,
+    clip_to_shape: bool,
+}
+
+pub(in crate::raster::cpu) struct CachedTextureSource {
+    src_export: Vec<u8>,
+    shape_alphas: Option<[Vec<u8>; PASS_COUNT]>,
+    _res: MemoryReservation,
+}
 
 /// Scene-space `[left, top, right, bottom]` rectangle matching `LayerBounds` / `PushIsolatedLayer::bounds_hint`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -350,34 +372,111 @@ impl CpuTinySkiaBackend<'_> {
         if export_size[0] == 0 || export_size[1] == 0 {
             return Ok(());
         }
-        let export_bytes = (export_size[0] as usize)
-            .saturating_mul(export_size[1] as usize)
-            .saturating_mul(4);
-        let _export_res = self.try_reserve_evicting(export_bytes)?;
-
-        let saved_passes = self.passes;
-        let saved_rows = self.visible_rows.take();
-        let src_view = view.shifted(src_origin[0] - corner[0], src_origin[1] - corner[1]);
-        let mut src_pixmaps: Vec<Pixmap> = Vec::with_capacity(PASS_COUNT);
-        let mut _src_guards = Vec::with_capacity(PASS_COUNT);
-        let render_res = (|| -> DesignResult<()> {
-            for pass in 0..PASS_COUNT {
-                let (mut pix, res) = self.alloc_pixmap_evicting(src_size[0], src_size[1])?;
-                self.passes = Passes::One(pass);
-                self.replay_part(dl, range.clone(), &mut pix, src_view, false)?;
-                src_pixmaps.push(pix);
-                _src_guards.push(res);
+        let vp = view.canvas_viewport();
+        let cache_key = TextureSourceKey {
+            dl_ptr: dl.commands.as_ptr() as usize,
+            push_idx,
+            src_origin,
+            src_size,
+            ss,
+            vp_bits: [
+                vp.m00.to_bits(),
+                vp.m01.to_bits(),
+                vp.m02.to_bits(),
+                vp.m10.to_bits(),
+                vp.m11.to_bits(),
+                vp.m12.to_bits(),
+            ],
+            rounding: self.rounding as u8,
+            dither: self.look.dither,
+            clip_to_shape: spec.clip_to_shape,
+        };
+        let cached = if let Some(hit) = self.texture_source_cache.get(&cache_key) {
+            Arc::clone(hit)
+        } else {
+            if self.texture_depth >= MAX_TEXTURE_STACK_DEPTH {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_TEXTURE_STACK_DEPTH",
+                    actual: (self.texture_depth + 1) as u64,
+                    max: MAX_TEXTURE_STACK_DEPTH as u64,
+                });
             }
-            Ok(())
-        })();
-        self.passes = saved_passes;
-        self.visible_rows = saved_rows;
-        render_res?;
+            #[cfg(test)]
+            {
+                self.texture_source_misses = self.texture_source_misses.saturating_add(1);
+            }
+            let export_bytes = (export_size[0] as usize)
+                .saturating_mul(export_size[1] as usize)
+                .saturating_mul(4);
+            let alpha_bytes = if spec.clip_to_shape {
+                (src_size[0] as usize)
+                    .saturating_mul(src_size[1] as usize)
+                    .saturating_mul(PASS_COUNT)
+            } else {
+                0
+            };
+            let entry_bytes = export_bytes.saturating_add(alpha_bytes);
 
-        let src_arr: [Pixmap; PASS_COUNT] = src_pixmaps
-            .try_into()
-            .map_err(|_| DesignError::Internal("expected 4 texture source passes".to_owned()))?;
-        let src_export = resolve_passes_to_export(&src_arr, src_size, ss, self.rounding);
+            let saved_passes = self.passes;
+            let saved_rows = self.visible_rows.take();
+            let src_view = view.shifted(src_origin[0] - corner[0], src_origin[1] - corner[1]);
+            let mut src_pixmaps: Vec<Pixmap> = Vec::with_capacity(PASS_COUNT);
+            let mut _src_guards = Vec::with_capacity(PASS_COUNT);
+            self.texture_depth += 1;
+            let render_res = (|| -> DesignResult<()> {
+                for pass in 0..PASS_COUNT {
+                    let (mut pix, res) = self.alloc_pixmap_evicting(src_size[0], src_size[1])?;
+                    self.passes = Passes::One(pass);
+                    self.replay_part(dl, range.clone(), &mut pix, src_view, false)?;
+                    src_pixmaps.push(pix);
+                    _src_guards.push(res);
+                }
+                Ok(())
+            })();
+            self.texture_depth -= 1;
+            self.passes = saved_passes;
+            self.visible_rows = saved_rows;
+            render_res?;
+
+            let src_arr: [Pixmap; PASS_COUNT] = src_pixmaps.try_into().map_err(|_| {
+                DesignError::Internal("expected 4 texture source passes".to_owned())
+            })?;
+            let entry_res = self.try_reserve_evicting(entry_bytes)?;
+            let src_export = resolve_passes_to_export(&src_arr, src_size, ss, self.rounding);
+            let shape_alphas = if spec.clip_to_shape {
+                Some(std::array::from_fn(|p| {
+                    src_arr[p]
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|px| px[3])
+                        .collect()
+                }))
+            } else {
+                None
+            };
+            drop(src_arr);
+            drop(_src_guards);
+            let entry = Arc::new(CachedTextureSource {
+                src_export,
+                shape_alphas,
+                _res: entry_res,
+            });
+            if entry_bytes <= TEXTURE_SOURCE_CACHE_CAP_BYTES {
+                if self.texture_source_cache_bytes.saturating_add(entry_bytes)
+                    > TEXTURE_SOURCE_CACHE_CAP_BYTES
+                {
+                    self.clear_texture_source_cache();
+                }
+                self.texture_source_cache
+                    .insert(cache_key, Arc::clone(&entry));
+                self.texture_source_cache_bytes =
+                    self.texture_source_cache_bytes.saturating_add(entry_bytes);
+            }
+            entry
+        };
+
         let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
         let source = NoiseGradientSource::global();
         let stride = width as usize;
@@ -385,34 +484,30 @@ impl CpuTinySkiaBackend<'_> {
         let sh = src_size[1] as i32;
         let data = layer.data_mut();
 
-        let alpha_at = |pass_pix: &Pixmap, root: [i32; 2]| -> u8 {
+        let alpha_at = |alphas: &[u8], root: [i32; 2]| -> u8 {
             let lx = root[0].wrapping_sub(src_origin[0]);
             let ly = root[1].wrapping_sub(src_origin[1]);
             if lx < 0 || ly < 0 || lx >= sw || ly >= sh {
                 return 0;
             }
-            pass_pix.data()[((ly as usize) * (sw as usize) + (lx as usize)) * 4 + 3]
+            alphas[(ly as usize) * (sw as usize) + (lx as usize)]
         };
 
         match self.passes {
             Passes::One(pass) => {
                 let off = canvas_sample_offset(pass);
-                let shape_pix = &src_arr[pass];
+                let shape_pass = cached.shape_alphas.as_ref().map(|a| a[pass].as_slice());
                 for y in top..bottom {
                     let row = &mut data[(y as usize) * stride * 4..((y as usize) + 1) * stride * 4];
                     let ty = corner[1].wrapping_add(y as i32);
                     for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let tx = corner[0].wrapping_add(x as i32);
-                        let shape_a = if spec.clip_to_shape {
-                            alpha_at(shape_pix, [tx, ty])
-                        } else {
-                            255
-                        };
+                        let shape_a = shape_pass.map_or(255, |a| alpha_at(a, [tx, ty]));
                         *px = eval_texture_sample(
                             source,
                             &map,
                             disp_mat,
-                            &src_export,
+                            &cached.src_export,
                             export_size,
                             src_origin,
                             ss,
@@ -434,16 +529,15 @@ impl CpuTinySkiaBackend<'_> {
                         let tx = corner[0].wrapping_add(x as i32);
                         let mut sum = [0_usize; 4];
                         for (pass, off) in offs.into_iter().enumerate() {
-                            let shape_a = if spec.clip_to_shape {
-                                alpha_at(&src_arr[pass], [tx, ty])
-                            } else {
-                                255
-                            };
+                            let shape_a = cached
+                                .shape_alphas
+                                .as_ref()
+                                .map_or(255, |a| alpha_at(&a[pass], [tx, ty]));
                             let sample = eval_texture_sample(
                                 source,
                                 &map,
                                 disp_mat,
-                                &src_export,
+                                &cached.src_export,
                                 export_size,
                                 src_origin,
                                 ss,
@@ -510,5 +604,123 @@ mod tests {
             Some([-1.0e30, -1.0e30, 1.0e30, 1.0e30]),
         );
         assert!(huge_size[0] > 0 && huge_size[1] > 0);
+    }
+
+    #[test]
+    fn stacked_clipped_textures_count_linear_misses_and_cap_depth() {
+        use crate::ir::{BlendMode, ColorRgba};
+        use crate::limits::RequestMemoryBudget;
+        use crate::raster::cpu::CpuReplayParams;
+        use crate::raster::display_list::{
+            DisplayListBuilder, PaintCmd, PathData, PathFillRule, ResolvedPaint,
+        };
+        use crate::traits::AssetLookup;
+
+        struct EmptyAssets;
+        impl AssetLookup for EmptyAssets {
+            fn get_asset(&self, _: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+
+        let build = |depth: usize| {
+            let budget = RequestMemoryBudget::new(32 * 1024 * 1024);
+            let mut b =
+                DisplayListBuilder::new([0.0, 0.0, 24.0, 24.0], None, budget.clone()).unwrap();
+            let rect = tiny_skia::PathBuilder::from_rect(
+                tiny_skia::Rect::from_xywh(4.0, 4.0, 16.0, 16.0).unwrap(),
+            );
+            let pid = b.push_path(PathData::from_tiny_skia_path(&rect)).unwrap();
+            for _ in 0..depth {
+                let push = b
+                    .push_cmd(PaintCmd::PushIsolatedLayer {
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        layer_blur_radius: None,
+                        bg_blurs: Vec::new(),
+                        bounds_hint: None,
+                    })
+                    .unwrap();
+                b.mark_texture_layer(
+                    push,
+                    TextureSpec {
+                        transform: Transform2D::identity(),
+                        node_size: [16.0, 16.0],
+                        noise_size: [4.0, 4.0],
+                        radius: 4.0,
+                        clip_to_shape: true,
+                    },
+                )
+                .unwrap();
+            }
+            b.push_cmd(PaintCmd::FillPath {
+                path: pid,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [16.0, 16.0],
+                paint: ResolvedPaint::Solid(ColorRgba::new(0.2, 0.5, 0.8, 1.0)),
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            })
+            .unwrap();
+            for _ in 0..depth {
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            }
+            (b.finish(), budget)
+        };
+
+        // 8 stacked clipped textures across all 4 supersample passes: exactly 8 source renders, not 4^8.
+        let (dl8, budget8) = build(8);
+        let mut backend = CpuTinySkiaBackend::new(&EmptyAssets, budget8);
+        backend.supersample = 2;
+        let mut diags = Vec::new();
+        for pass in 0..PASS_COUNT {
+            let mut target = Pixmap::new(48, 48).unwrap();
+            let params = CpuReplayParams {
+                viewport_ts: tiny_skia::Transform::from_scale(2.0, 2.0),
+                eff_scale: 2.0,
+                passes: Passes::One(pass),
+                band_cull_active: false,
+                band_cull_pad_px: 0.0,
+            };
+            backend
+                .replay_into_pixmap(&dl8, &mut target, params, &mut diags)
+                .unwrap();
+        }
+        assert_eq!(
+            backend.texture_source_misses, 8,
+            "expected exactly 8 O(n) source renders across 4 passes, got {}",
+            backend.texture_source_misses
+        );
+
+        // >MAX_TEXTURE_STACK_DEPTH raw DisplayList returns LimitExceeded cleanly.
+        let (dl17, budget17) = build(MAX_TEXTURE_STACK_DEPTH + 1);
+        let mut backend17 = CpuTinySkiaBackend::new(&EmptyAssets, budget17);
+        backend17.supersample = 1;
+        let mut target17 = Pixmap::new(24, 24).unwrap();
+        let err = backend17
+            .replay_into_pixmap(
+                &dl17,
+                &mut target17,
+                CpuReplayParams {
+                    viewport_ts: tiny_skia::Transform::identity(),
+                    eff_scale: 1.0,
+                    passes: Passes::One(0),
+                    band_cull_active: false,
+                    band_cull_pad_px: 0.0,
+                },
+                &mut diags,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DesignError::LimitExceeded {
+                    limit: "MAX_TEXTURE_STACK_DEPTH",
+                    ..
+                }
+            ),
+            "expected MAX_TEXTURE_STACK_DEPTH error, got {err:?}"
+        );
     }
 }

@@ -467,3 +467,427 @@ fn sharp_children_read_pad_includes_glass_bg_blur_and_texture() {
     assert_eq!(pad_all[0], pad_glass[0] + pad_bg[0] + pad_tex[0]);
     assert_eq!(pad_all[1], pad_glass[1] + pad_bg[1] + pad_tex[1]);
 }
+
+fn diff_pixels(a: &[u8], b: &[u8]) -> usize {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .filter(|(p, q)| p != q)
+        .count()
+}
+
+#[test]
+fn progressive_layer_sharp_frost_16000_renders_equal_on_gpu_and_cpu() {
+    let Some(mut rig) =
+        Rig::new("progressive_layer_sharp_frost_16000_renders_equal_on_gpu_and_cpu")
+    else {
+        return;
+    };
+    let budget = RequestMemoryBudget::new(128 * MIB);
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: [64, 64],
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
+    };
+    let mut b = DisplayListBuilder::new([0.0, 0.0, 64.0, 64.0], target.background, budget).unwrap();
+    let bg_left = rect(&mut b, [-12.0, 8.0, 40.0, 48.0]);
+    let bg_right = rect(&mut b, [28.0, 8.0, 28.0, 48.0]);
+    let glass = rect(&mut b, [0.0, 0.0, 36.0, 36.0]);
+    let push_idx = b
+        .push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: Some(128.0),
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    b.mark_progressive_layer_blur(
+        push_idx,
+        ProgressiveBlurSpec {
+            start_radius: 0.0,
+            end_radius: 128.0,
+            start: [32.0, 0.0],
+            end: [32.0, 64.0],
+        },
+    )
+    .unwrap();
+    b.push_cmd(fill_rgb(bg_left, ColorRgba::new(0.9, 0.15, 0.1, 1.0)))
+        .unwrap();
+    b.push_cmd(fill_rgb(bg_right, ColorRgba::new(0.1, 0.35, 0.9, 1.0)))
+        .unwrap();
+    b.push_cmd(PaintCmd::Glass {
+        spec: crate::raster::display_list::GlassSpec {
+            path: glass,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D {
+                m02: 14.0,
+                m12: 14.0,
+                ..Transform2D::identity()
+            },
+            params: crate::raster::exact::glass::GlassParams {
+                size: [36.0, 36.0],
+                corner_radius: 4.0,
+                depth: 12.0,
+                refraction: 0.8,
+                dispersion: 0.2,
+                light: 0.5,
+                angle_deg: 45.0,
+                frost: 16000.0,
+                bevel: 0.0,
+                reflection: 0.0,
+            },
+        },
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    let dl = b.finish();
+
+    let mut render_gpu = |slices: Option<ForcedSlices>| {
+        rig.ctx.forced_slices = slices;
+        let mut found = Vec::new();
+        render_display_list_to_rgba_blocking(rig.resources(), &dl, target, &mut found)
+            .expect(
+                "frost 16000 inside progressive layer must render without progressive_sharp_edge",
+            )
+            .0
+    };
+    let whole = render_gpu(None);
+    let sliced = render_gpu(Some(ForcedSlices::Grid([2, 2])));
+    let cpu_whole = cpu_2x_rgba(&dl, target, 1);
+    let cpu_banded = cpu_2x_rgba(&dl, target, 2);
+
+    assert_eq!(diff_pixels(&whole, &sliced), 0, "GPU whole vs 2x2 slices");
+    assert_eq!(diff_pixels(&whole, &cpu_whole), 0, "GPU whole vs CPU whole");
+    assert_eq!(
+        diff_pixels(&cpu_whole, &cpu_banded),
+        0,
+        "CPU whole vs 2 bands"
+    );
+}
+
+#[test]
+fn progressive_layer_sharp_30_glass_panels_at_4x_renders_equal_on_gpu_and_cpu() {
+    let Some(mut rig) =
+        Rig::new("progressive_layer_sharp_30_glass_panels_at_4x_renders_equal_on_gpu_and_cpu")
+    else {
+        return;
+    };
+    let budget = RequestMemoryBudget::new(256 * MIB);
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D {
+            m00: 4.0,
+            m11: 4.0,
+            ..Transform2D::identity()
+        },
+        eff_scale: 4.0,
+        target_size: [128, 128],
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
+    };
+    let mut b = DisplayListBuilder::new([0.0, 0.0, 32.0, 32.0], target.background, budget).unwrap();
+    let stripe1 = rect(&mut b, [-4.0, 2.0, 20.0, 28.0]);
+    let stripe2 = rect(&mut b, [16.0, 2.0, 14.0, 28.0]);
+    let panel = rect(&mut b, [0.0, 0.0, 4.0, 4.0]);
+    let push_idx = b
+        .push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: Some(16.0),
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    b.mark_progressive_layer_blur(
+        push_idx,
+        ProgressiveBlurSpec {
+            start_radius: 0.0,
+            end_radius: 16.0,
+            start: [16.0, 0.0],
+            end: [16.0, 32.0],
+        },
+    )
+    .unwrap();
+    b.push_cmd(fill_rgb(stripe1, ColorRgba::new(0.85, 0.2, 0.15, 1.0)))
+        .unwrap();
+    b.push_cmd(fill_rgb(stripe2, ColorRgba::new(0.15, 0.45, 0.9, 1.0)))
+        .unwrap();
+    for i in 0..30 {
+        let gx = 2.0 + (i % 6) as f32 * 4.5;
+        let gy = 2.0 + (i / 6) as f32 * 5.5;
+        b.push_cmd(PaintCmd::Glass {
+            spec: crate::raster::display_list::GlassSpec {
+                path: panel,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D {
+                    m02: gx,
+                    m12: gy,
+                    ..Transform2D::identity()
+                },
+                params: crate::raster::exact::glass::GlassParams {
+                    size: [4.0, 4.0],
+                    corner_radius: 1.0,
+                    depth: 20.0,
+                    refraction: 0.8,
+                    dispersion: 0.2,
+                    light: 0.5,
+                    angle_deg: 45.0,
+                    frost: 40.0,
+                    bevel: 0.0,
+                    reflection: 0.0,
+                },
+            },
+            opacity: 1.0,
+        })
+        .unwrap();
+    }
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    let dl = b.finish();
+    // Confirm the unlimited border for these 30 panels would exceed MAX_RENDER_EDGE.
+    let raw_pad = crate::raster::effects::sharp_children_read_pad_px(
+        &dl,
+        1..dl.commands.len() - 1,
+        Transform2D {
+            m00: 8.0,
+            m11: 8.0,
+            ..Transform2D::identity()
+        },
+        8.0,
+        target.look.kernel,
+    );
+    assert!(
+        256 + 2 * (1 + raw_pad[0]) > crate::limits::MAX_RENDER_EDGE,
+        "test must exceed MAX_RENDER_EDGE without bounds clamping; pad={raw_pad:?}"
+    );
+
+    let mut render_gpu = |slices: Option<ForcedSlices>| {
+        rig.ctx.forced_slices = slices;
+        let mut found = Vec::new();
+        render_display_list_to_rgba_blocking(rig.resources(), &dl, target, &mut found)
+            .expect("30 glass panels at 4x inside progressive layer must render without error")
+            .0
+    };
+    let whole = render_gpu(None);
+    let sliced = render_gpu(Some(ForcedSlices::Grid([2, 2])));
+    let cpu_whole = cpu_2x_rgba(&dl, target, 1);
+    let cpu_banded = cpu_2x_rgba(&dl, target, 2);
+
+    assert_eq!(diff_pixels(&whole, &sliced), 0, "GPU whole vs 2x2 slices");
+    assert_eq!(diff_pixels(&whole, &cpu_whole), 0, "GPU whole vs CPU whole");
+    assert_eq!(
+        diff_pixels(&cpu_whole, &cpu_banded),
+        0,
+        "CPU whole vs 2 bands"
+    );
+}
+
+#[test]
+fn progressive_layer_sharp_bounded_matches_unlimited_and_preserves_unknown_error() {
+    let Some(mut rig) =
+        Rig::new("progressive_layer_sharp_bounded_matches_unlimited_and_preserves_unknown_error")
+    else {
+        return;
+    };
+    let budget = RequestMemoryBudget::new(128 * MIB);
+    let build = |frost: f32, extra_mode: u8| {
+        let mut b = DisplayListBuilder::new(
+            [0.0, 0.0, 64.0, 64.0],
+            Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            budget.clone(),
+        )
+        .unwrap();
+        // Content strictly inside [16..48, 16..48] so sharp surface is smaller than canvas [0..64, 0..64].
+        let box_fill = rect(&mut b, [16.0, 16.0, 32.0, 32.0]);
+        let panel = rect(&mut b, [0.0, 0.0, 16.0, 16.0]);
+        let wide_invisible = rect(&mut b, [-200.0, -200.0, 464.0, 464.0]);
+        let push_idx = b
+            .push_cmd(PaintCmd::PushIsolatedLayer {
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                layer_blur_radius: Some(140.0),
+                bg_blurs: Vec::new(),
+                bounds_hint: None,
+            })
+            .unwrap();
+        b.mark_progressive_layer_blur(
+            push_idx,
+            ProgressiveBlurSpec {
+                start_radius: 0.0,
+                end_radius: 140.0,
+                start: [32.0, 0.0],
+                end: [32.0, 64.0],
+            },
+        )
+        .unwrap();
+        if extra_mode == 1 {
+            // Transparent rect wider than the read pad forces the exact unlimited sharp surface without drawing pixels.
+            b.push_cmd(PaintCmd::FillPath {
+                path: wide_invisible,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [464.0, 464.0],
+                paint: ResolvedPaint::Solid(ColorRgba::new(0.0, 0.0, 0.0, 0.0)),
+                blend_mode: BlendMode::Normal,
+                opacity: 0.0,
+            })
+            .unwrap();
+        } else if extra_mode == 2 {
+            // Non-finite transform makes drawn_extent -> Unknown, keeping today's unlimited rect and error.
+            b.push_cmd(PaintCmd::FillPath {
+                path: box_fill,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D {
+                    m02: f32::NAN,
+                    ..Transform2D::identity()
+                },
+                node_size: [32.0, 32.0],
+                paint: ResolvedPaint::Solid(ColorRgba::new(0.0, 0.0, 0.0, 0.0)),
+                blend_mode: BlendMode::Normal,
+                opacity: 0.0,
+            })
+            .unwrap();
+        }
+        b.push_cmd(fill_rgb(box_fill, ColorRgba::new(0.95, 0.1, 0.1, 1.0)))
+            .unwrap();
+        b.push_cmd(PaintCmd::Glass {
+            spec: crate::raster::display_list::GlassSpec {
+                path: panel,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D {
+                    m02: 24.0,
+                    m12: 24.0,
+                    ..Transform2D::identity()
+                },
+                params: crate::raster::exact::glass::GlassParams {
+                    size: [16.0, 16.0],
+                    corner_radius: 2.0,
+                    depth: 8.0,
+                    refraction: 0.6,
+                    dispersion: 0.1,
+                    light: 0.4,
+                    angle_deg: 45.0,
+                    frost,
+                    bevel: 0.0,
+                    reflection: 0.0,
+                },
+            },
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+        b.finish()
+    };
+
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: [64, 64],
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
+    };
+
+    // Where unlimited fits, bounded sharp surface produces identical bytes (and transparent outside content).
+    let bounded_dl = build(8.0, 0);
+    let unlimited_dl = build(8.0, 1);
+    let mut found = Vec::new();
+    rig.ctx.forced_slices = None;
+    let gpu_bounded =
+        render_display_list_to_rgba_blocking(rig.resources(), &bounded_dl, target, &mut found)
+            .unwrap()
+            .0;
+    let gpu_unlimited =
+        render_display_list_to_rgba_blocking(rig.resources(), &unlimited_dl, target, &mut found)
+            .unwrap()
+            .0;
+    let cpu_bounded = cpu_2x_rgba(&bounded_dl, target, 1);
+    let cpu_unlimited = cpu_2x_rgba(&unlimited_dl, target, 1);
+    assert_eq!(
+        diff_pixels(&gpu_bounded, &gpu_unlimited),
+        0,
+        "GPU bounded vs unlimited"
+    );
+    assert_eq!(
+        diff_pixels(&cpu_bounded, &cpu_unlimited),
+        0,
+        "CPU bounded vs unlimited"
+    );
+    assert_eq!(
+        diff_pixels(&gpu_bounded, &cpu_bounded),
+        0,
+        "GPU vs CPU bounded"
+    );
+    // Corner pixel (2, 2) far outside [16..48] must remain white background (not edge-clamped red).
+    assert_eq!(
+        &gpu_bounded[(2 * 64 + 2) * 4..(2 * 64 + 3) * 4],
+        &[255, 255, 255, 255]
+    );
+
+    // When bounds are unknown and frost 16000 overflows MAX_RENDER_EDGE, keep today's progressive_sharp_edge error.
+    let unknown_huge = build(16000.0, 2);
+    assert_eq!(
+        crate::raster::effects::sharp_drawn_bounds(
+            &unknown_huge,
+            1..unknown_huge.commands.len() - 1,
+            Transform2D {
+                m00: 2.0,
+                m11: 2.0,
+                ..Transform2D::identity()
+            },
+            (2.0, target.look.kernel),
+            &budget,
+        )
+        .unwrap(),
+        crate::raster::effects::SharpDrawnBounds::Unknown
+    );
+    let gpu_err =
+        render_display_list_to_rgba_blocking(rig.resources(), &unknown_huge, target, &mut found)
+            .unwrap_err();
+    assert!(
+        matches!(
+            gpu_err,
+            crate::error::DesignError::LimitExceeded {
+                limit: "progressive_sharp_edge",
+                ..
+            }
+        ),
+        "expected GPU progressive_sharp_edge for unknown bounds, got {gpu_err:?}"
+    );
+    let cpu_err = {
+        struct NoAssets;
+        impl crate::traits::AssetLookup for NoAssets {
+            fn get_asset(&self, _: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+        let mut backend = crate::raster::cpu::CpuTinySkiaBackend::new(&NoAssets, budget);
+        backend.supersample = 2;
+        let mut scratch = tiny_skia::Pixmap::new(128, 128).unwrap();
+        let params = crate::raster::cpu::CpuReplayParams {
+            viewport_ts: tiny_skia::Transform::from_scale(2.0, 2.0),
+            eff_scale: 2.0,
+            passes: crate::raster::coverage::Passes::One(0),
+            band_cull_active: false,
+            band_cull_pad_px: 0.0,
+        };
+        backend
+            .replay_band_into_pixmap(&unknown_huge, &mut scratch, params, 0..128, &mut Vec::new())
+            .unwrap_err()
+    };
+    assert!(
+        matches!(
+            cpu_err,
+            crate::error::DesignError::LimitExceeded {
+                limit: "progressive_sharp_edge",
+                ..
+            }
+        ),
+        "expected CPU progressive_sharp_edge for unknown bounds, got {cpu_err:?}"
+    );
+}

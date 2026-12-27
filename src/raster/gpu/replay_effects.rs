@@ -33,7 +33,7 @@ use passes::{layer_region, needed_region};
 pub(super) use picture::PicturePipelines;
 pub use picture::draw_blurred_layer;
 pub(super) use progressive::ProgressivePipelines;
-pub use progressive::draw_progressive_blurred_layer;
+pub(in crate::raster::gpu) use progressive::draw_progressive_blurred_layer;
 pub(super) use refract::RefractPipelines;
 pub use refract::apply_glass;
 pub use shadows::{draw_drop_shadow, draw_inner_shadow, report_undrawn_shadow};

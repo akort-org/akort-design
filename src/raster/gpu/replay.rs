@@ -25,7 +25,9 @@ use crate::ir::{
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::effects::{layer_blur_px, progressive_blur_px, sharp_children_read_pad_px};
+use crate::raster::effects::{
+    layer_blur_px, progressive_blur_px, sharp_children_read_pad_px, sharp_drawn_bounds,
+};
 use crate::raster::exact::image_levels::ImageSampling;
 use crate::raster::paint::background_bytes;
 use crate::raster::push_diagnostic_dedup_into;
@@ -378,10 +380,22 @@ impl ListReplay<'_, '_, '_> {
                         session.eff_scale,
                         session.look.kernel,
                     );
+                    let sharp_drawn = sharp_drawn_bounds(
+                        dl,
+                        idx + 1..pop,
+                        session.viewport_ts,
+                        (session.eff_scale, session.look.kernel),
+                        session.budget,
+                    )?;
                     let is_whole =
                         sharp_pad != [0, 0] || dl.commands[idx + 1..pop].iter().any(reads_around);
                     replay_effects::draw_progressive_blurred_layer(
-                        session, spec, is_whole, sharp_pad, content,
+                        session,
+                        spec,
+                        is_whole,
+                        sharp_pad,
+                        sharp_drawn,
+                        content,
                     )?;
                     return Ok(pop);
                 }

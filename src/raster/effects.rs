@@ -1,11 +1,14 @@
 use tiny_skia::{Mask, Pixmap, Transform};
 
+use crate::error::DesignResult;
 use crate::ir::{BlurKernel, CapabilityDiagnostic, ColorRgba, Transform2D};
+use crate::limits::{MAX_RENDER_EDGE, RequestMemoryBudget};
 
 use super::display_list::{DisplayList, PaintCmd, ProgressiveBlurSpec};
 use super::exact::progressive_blur::ProgressiveAxis;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::exact::tinted;
+use super::layer_bounds::{self, Extent};
 use super::paint;
 
 /// Skew, and difference between two scales, relative to the scale; twice what the recorder leaves in the transform of an upright node.
@@ -187,6 +190,134 @@ pub(super) fn sharp_children_read_pad_px(
         pad[1] = pad[1].saturating_add(ry);
     }
     pad
+}
+
+/// Texels around drawn bounds of a sharp progressive surface: 2 for AA/rounding plus 1 guaranteed transparent border texel.
+const SHARP_DRAWN_MARGIN_PX: f64 = 3.0;
+
+/// Root-canvas-texel bounds where commands in a sharp progressive layer can draw non-transparent pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SharpDrawnBounds {
+    /// Bounds could not be determined; keep the unlimited sharp surface rectangle.
+    Unknown,
+    /// Nothing in the layer draws any pixels; the sharp surface is entirely transparent.
+    Empty,
+    /// Inclusive-exclusive `[min_x, min_y, max_x, max_y]` in root canvas texels, including a transparent border.
+    Known([i64; 4]),
+}
+
+/// Computes canvas-texel drawn bounds for `range` inside a progressive layer, shared by CPU, GPU, and slicer.
+pub(super) fn sharp_drawn_bounds(
+    dl: &DisplayList,
+    range: std::ops::Range<usize>,
+    viewport_ts: Transform2D,
+    blur_scale: (f32, BlurKernel),
+    budget: &RequestMemoryBudget,
+) -> DesignResult<SharpDrawnBounds> {
+    let extent = layer_bounds::drawn_extent(
+        dl,
+        range,
+        viewport_ts,
+        blur_scale,
+        [MAX_RENDER_EDGE; 2],
+        budget,
+    )?;
+    let Extent::Known([x0, y0, x1, y1]) = extent else {
+        return Ok(match extent {
+            Extent::Empty => SharpDrawnBounds::Empty,
+            Extent::Unknown | Extent::Known(_) => SharpDrawnBounds::Unknown,
+        });
+    };
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(px, py)| {
+        [
+            f64::from(viewport_ts.m00) * px
+                + f64::from(viewport_ts.m01) * py
+                + f64::from(viewport_ts.m02),
+            f64::from(viewport_ts.m10) * px
+                + f64::from(viewport_ts.m11) * py
+                + f64::from(viewport_ts.m12),
+        ]
+    });
+    if !corners.iter().flatten().all(|v| v.is_finite()) {
+        return Ok(SharpDrawnBounds::Unknown);
+    }
+    let min_x = corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min);
+    let max_x = corners
+        .iter()
+        .map(|c| c[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners
+        .iter()
+        .map(|c| c[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let bx0 = min_x.floor() - SHARP_DRAWN_MARGIN_PX;
+    let by0 = min_y.floor() - SHARP_DRAWN_MARGIN_PX;
+    let bx1 = max_x.ceil() + SHARP_DRAWN_MARGIN_PX;
+    let by1 = max_y.ceil() + SHARP_DRAWN_MARGIN_PX;
+    let limit = f64::from(i32::MAX / 2);
+    if [bx0, by0, bx1, by1]
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > limit)
+    {
+        return Ok(SharpDrawnBounds::Unknown);
+    }
+    Ok(SharpDrawnBounds::Known([
+        bx0 as i64, by0 as i64, bx1 as i64, by1 as i64,
+    ]))
+}
+
+/// Origin and `[width, height]` of the sharp progressive surface for `seen`, bounded per side by `drawn`.
+///
+/// Returns `None` when nothing in the layer can draw any texel read for `seen`.
+pub(super) fn sharp_surface_rect(
+    seen: &[std::ops::Range<i32>; 2],
+    sharp_pad: [u32; 2],
+    drawn: SharpDrawnBounds,
+) -> Option<([i32; 2], [u64; 2])> {
+    if seen[0].is_empty() || seen[1].is_empty() {
+        return None;
+    }
+    let extra = [
+        1_i64 + i64::from(sharp_pad[0]),
+        1_i64 + i64::from(sharp_pad[1]),
+    ];
+    let u_min = [
+        i64::from(seen[0].start).saturating_sub(extra[0]),
+        i64::from(seen[1].start).saturating_sub(extra[1]),
+    ];
+    let u_max = [
+        i64::from(seen[0].end).saturating_add(extra[0]),
+        i64::from(seen[1].end).saturating_add(extra[1]),
+    ];
+    let (min, max) = match drawn {
+        SharpDrawnBounds::Unknown => (u_min, u_max),
+        SharpDrawnBounds::Empty => return None,
+        SharpDrawnBounds::Known([dx0, dy0, dx1, dy1]) => {
+            let read_x0 = i64::from(seen[0].start).saturating_sub(1);
+            let read_x1 = i64::from(seen[0].end).saturating_add(1);
+            let read_y0 = i64::from(seen[1].start).saturating_sub(1);
+            let read_y1 = i64::from(seen[1].end).saturating_add(1);
+            if read_x0 >= dx1 || read_x1 <= dx0 || read_y0 >= dy1 || read_y1 <= dy0 {
+                return None;
+            }
+            let min = [u_min[0].max(dx0), u_min[1].max(dy0)];
+            let max = [u_max[0].min(dx1), u_max[1].min(dy1)];
+            if min[0] >= max[0] || min[1] >= max[1] {
+                return None;
+            }
+            (min, max)
+        }
+    };
+    let origin = [
+        min[0].clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        min[1].clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    ];
+    let size = [
+        max[0].saturating_sub(min[0]).max(0) as u64,
+        max[1].saturating_sub(min[1]).max(0) as u64,
+    ];
+    Some((origin, size))
 }
 
 /// Maps a scene point to root canvas texel coordinates through `vp`.

@@ -8,6 +8,7 @@ use super::frames::{
 };
 use crate::error::DesignResult;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::effects::sharp_surface_rect;
 
 /// What a command means for the texels that are still needed; boxes are on the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,11 +185,20 @@ impl Needs {
             if layer.below == Below::Pixels {
                 below.need = joined(below.need, area);
             }
+            let sharp_size = if layer.is_progressive && !area.is_empty() {
+                let seen_ranges = [
+                    area.min[0] as i32..area.max[0] as i32,
+                    area.min[1] as i32..area.max[1] as i32,
+                ];
+                sharp_surface_rect(&seen_ranges, layer.sharp_read_pad, layer.sharp_drawn)
+                    .map(|(_, size)| size)
+            } else {
+                None
+            };
             let side = if layer.is_progressive && !area.is_empty() {
                 let cells_side = longest_side(area).saturating_mul(2).saturating_add(128);
-                let sharp_side = longest_side(area)
-                    .saturating_add(layer.sharp_read_pad.saturating_mul(2))
-                    .saturating_add(2);
+                let sharp_side =
+                    sharp_size.map_or(0, |[w, h]| w.max(h).min(u64::from(u32::MAX)) as u32);
                 cells_side.max(sharp_side)
             } else if layer.texture_read_reach > 0 && !area.is_empty() {
                 longest_side(area)
@@ -199,9 +209,11 @@ impl Needs {
             };
             self.longest = self.longest.max(side);
             let mut held_bytes = closed.held.with(texels(area), per_texel);
-            if layer.is_progressive && layer.sharp_read_pad > 0 && !area.is_empty() {
-                let sharp_area = grown(area, layer.sharp_read_pad.saturating_add(1));
-                let sharp_bytes = texels(sharp_area).saturating_mul(frame_bytes());
+            if layer.is_progressive
+                && layer.sharp_read_pad != [0, 0]
+                && let Some([sw, sh]) = sharp_size
+            {
+                let sharp_bytes = sw.saturating_mul(sh).saturating_mul(frame_bytes());
                 held_bytes = held_bytes.saturating_add(sharp_bytes);
             }
             if layer.texture_read_reach > 0 && !area.is_empty() {

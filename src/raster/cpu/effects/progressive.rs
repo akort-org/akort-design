@@ -15,7 +15,7 @@ use crate::raster::cpu::compositing::SurfaceStack;
 use crate::raster::display_list::{DisplayList, ProgressiveBlurSpec};
 use crate::raster::effects::{
     CanvasPage, progressive_axis_from_spec, progressive_radius_cap_diagnostic,
-    sharp_children_read_pad_px,
+    sharp_children_read_pad_px, sharp_drawn_bounds, sharp_surface_rect,
 };
 use crate::raster::exact::lattice::{PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::progressive_blur::{
@@ -191,19 +191,28 @@ impl CpuTinySkiaBackend<'_> {
         let nz_len = prefix_sum_bytes(table.size)
             .map(|b| b / size_of::<u32>())
             .ok_or_else(|| self.budget_overflow_err())?;
-        let extra = [
-            1_u32.saturating_add(sharp_pad[0]),
-            1_u32.saturating_add(sharp_pad[1]),
-        ];
-        let sharp_w = width.saturating_add(extra[0].saturating_mul(2));
-        let sharp_h = (bottom - top).saturating_add(extra[1].saturating_mul(2));
-        if sharp_grid.any_sharp && sharp_w.max(sharp_h) > MAX_RENDER_EDGE {
-            return Err(DesignError::LimitExceeded {
-                limit: "progressive_sharp_edge",
-                actual: u64::from(sharp_w.max(sharp_h)),
-                max: u64::from(MAX_RENDER_EDGE),
-            });
-        }
+        let sharp_rect = if sharp_grid.any_sharp {
+            let sharp_drawn = sharp_drawn_bounds(
+                dl,
+                range.clone(),
+                view.canvas_viewport(),
+                (self.eff_scale, self.look.kernel),
+                &self.budget,
+            )?;
+            let rect = sharp_surface_rect(&seen, sharp_pad, sharp_drawn);
+            if let Some((_, [sw, sh])) = rect
+                && sw.max(sh) > u64::from(MAX_RENDER_EDGE)
+            {
+                return Err(DesignError::LimitExceeded {
+                    limit: "progressive_sharp_edge",
+                    actual: sw.max(sh),
+                    max: u64::from(MAX_RENDER_EDGE),
+                });
+            }
+            rect.map(|(origin, [sw, sh])| (origin, [sw as u32, sh as u32]))
+        } else {
+            None
+        };
         let stride = table.size[0];
         let rounding = self.rounding;
 
@@ -228,12 +237,10 @@ impl CpuTinySkiaBackend<'_> {
             drop(nz);
             drop(p1);
 
-            let sharp_pass = if sharp_grid.any_sharp {
+            let sharp_pass = if let Some((sharp_origin, [sharp_w, sharp_h])) = sharp_rect {
                 let saved = (self.passes, self.visible_rows.take());
-                let sharp_view = view.shifted(
-                    -(extra[0] as i32),
-                    (top as i32).saturating_sub_unsigned(extra[1]),
-                );
+                let sharp_view =
+                    view.shifted(sharp_origin[0] - corner[0], sharp_origin[1] - corner[1]);
                 let res = (|| -> DesignResult<(Pixmap, MemoryReservation)> {
                     let (mut pix, guard) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
                     self.passes = Passes::One(pass);
@@ -242,14 +249,14 @@ impl CpuTinySkiaBackend<'_> {
                     Ok((pix, guard))
                 })();
                 (self.passes, self.visible_rows) = saved;
-                Some(res?)
+                Some((sharp_origin, [sharp_w as i32, sharp_h as i32], res?))
             } else {
                 None
             };
 
-            let sharp_slice = sharp_pass
+            let sharp_info = sharp_pass
                 .as_ref()
-                .map(|(pix, _)| pix.data().as_chunks::<4>().0);
+                .map(|(origin, size, (pix, _))| (*origin, *size, pix.data().as_chunks::<4>().0));
             let pixels = layer.data_mut().as_chunks_mut::<4>().0;
             for row in top..bottom {
                 let local_row = (row - top) as usize;
@@ -259,12 +266,15 @@ impl CpuTinySkiaBackend<'_> {
                 for col in 0..width as usize {
                     let cx = corner[0].wrapping_add_unsigned(col as u32);
                     let sharp_at = |dx: i32, dy: i32| -> [u8; 4] {
-                        let Some(sharp_slice) = sharp_slice else {
+                        let Some((sharp_origin, [sw, sh], sharp_slice)) = sharp_info else {
                             return [0; 4];
                         };
-                        let sx = (col as i32 + extra[0] as i32 + dx) as usize;
-                        let sy = (local_row as i32 + extra[1] as i32 + dy) as usize;
-                        sharp_slice[sy * sharp_w as usize + sx]
+                        let sx = cx + dx - sharp_origin[0];
+                        let sy = cy + dy - sharp_origin[1];
+                        if sx < 0 || sy < 0 || sx >= sw || sy >= sh {
+                            return [0; 4];
+                        }
+                        sharp_slice[sy as usize * sw as usize + sx as usize]
                     };
                     let color = evaluate_texel(
                         &cells,

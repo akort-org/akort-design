@@ -306,7 +306,7 @@ struct ProgShowUniform {
     first: vec2<i32>,
     columns: u32,
     rows: u32,
-    flags: u32, // bit 0: is_export, bit 1: any_sharp, bit 2: is_opaque
+    flags: u32, // bit 0: is_export, bit 1: any_sharp, bit 2: is_opaque, bit 3: sharp_transparent_outside, bit 4: sharp_empty
     opacity_u8: u32,
     tile_min: vec2<i32>,
     tile_count: vec2<u32>,
@@ -361,7 +361,16 @@ fn is_tile_sharp_at(texel: vec2<i32>) -> bool {
 }
 
 fn sharp_bytes(local: vec2<i32>, s: u32) -> vec4<u32> {
+    if (u.flags & 16u) != 0u {
+        return vec4<u32>(0u);
+    }
     let dim = vec2<i32>(textureDimensions(sharp_tex));
+    if (u.flags & 8u) != 0u {
+        if any(local < vec2<i32>(0)) || any(local >= dim) {
+            return vec4<u32>(0u);
+        }
+        return to_bytes(textureLoad(sharp_tex, local, i32(s)));
+    }
     let clamped = clamp(local, vec2<i32>(0), dim - vec2<i32>(1));
     return to_bytes(textureLoad(sharp_tex, clamped, i32(s)));
 }

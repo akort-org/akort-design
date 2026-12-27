@@ -126,6 +126,30 @@ impl LayerBounds {
     }
 }
 
+/// Scene-space extent where commands in `commands` can draw any non-transparent pixel (`Unknown` if unknown or unbalanced).
+pub(in crate::raster) fn drawn_extent(
+    dl: &DisplayList,
+    commands: Range<usize>,
+    viewport_ts: Transform2D,
+    blur_scale: (f32, BlurKernel),
+    target_size: [u32; 2],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Extent> {
+    let Some(mut scene) = Scene::new(dl, viewport_ts, blur_scale, target_size) else {
+        return Ok(Extent::Unknown);
+    };
+    let (_, depth) = measure(&dl.commands[commands.clone()]);
+    let stack_bytes = depth
+        .saturating_add(1)
+        .saturating_mul(size_of::<OpenLayer>());
+    let _reservation = budget.try_reserve(stack_bytes)?;
+    let mut stack = Vec::with_capacity(depth + 1);
+    stack.push(OpenLayer::new(LayerKind::Isolated, 0));
+    Ok(scene
+        .walk_drawn(commands, &mut stack)
+        .unwrap_or(Extent::Unknown))
+}
+
 /// Layers over background blurs always take the whole frame, whatever their bounds.
 fn needs_bounds(cmd: &PaintCmd) -> bool {
     matches!(
@@ -254,5 +278,89 @@ impl Scene<'_> {
             }
         }
         stack.is_empty().then_some(())
+    }
+
+    /// Walks `commands` accumulating only where pixels can be drawn; `None` when layers/clips are unbalanced.
+    fn walk_drawn(&mut self, commands: Range<usize>, stack: &mut Vec<OpenLayer>) -> Option<Extent> {
+        let dl = self.dl;
+        for (command, cmd) in commands.clone().zip(&dl.commands[commands]) {
+            let drawn = match cmd {
+                PaintCmd::BeginSubtree { .. } | PaintCmd::EndSubtree => continue,
+                PaintCmd::PushClip { path, .. } => {
+                    stack.last_mut()?.clips += 1;
+                    self.known_path(*path)
+                }
+                PaintCmd::PopClip => {
+                    let layer = stack.last_mut()?;
+                    layer.clips = layer.clips.checked_sub(1)?;
+                    continue;
+                }
+                PaintCmd::PushIsolatedLayer {
+                    layer_blur_radius,
+                    bg_blurs,
+                    ..
+                } => {
+                    let mut layer = OpenLayer::new(LayerKind::Isolated, 0);
+                    let blur_reach = isolated_layer_blur_px(
+                        self.kernel,
+                        *layer_blur_radius,
+                        dl.progressive_layer_blur(command),
+                        self.eff_scale,
+                    );
+                    let tex_reach = dl
+                        .texture_layer(command)
+                        .map_or(0, |tex| tex.output_reach_px(self.viewport));
+                    layer.blur =
+                        self.px(f64::from(blur_reach.saturating_add(tex_reach)) + REGION_PAD_PX);
+                    for spec in bg_blurs {
+                        let shape = self
+                            .path(spec.path, &spec.transform)
+                            .grown(self.px(REGION_PAD_PX));
+                        layer.outside = layer.outside.union(shape);
+                    }
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::PopIsolatedLayer => {
+                    if stack.len() <= 1 {
+                        return None;
+                    }
+                    let layer = close(stack, LayerKind::Isolated)?;
+                    layer.inside.grown(layer.blur).union(layer.outside)
+                }
+                PaintCmd::PushPassThroughLayer { .. } => {
+                    let mut layer = OpenLayer::new(LayerKind::PassThrough, 0);
+                    layer.blur = self.px(REGION_PAD_PX);
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::PopPassThroughLayer => {
+                    let layer = close(stack, LayerKind::PassThrough)?;
+                    layer.inside.grown(layer.blur)
+                }
+                PaintCmd::PushMaskGroup { kind, vector_mask } => {
+                    let mut layer = OpenLayer::new(LayerKind::MaskSource, 0);
+                    if let Some((path, ..)) = vector_mask {
+                        layer.inside = match kind {
+                            MaskKind::Vector => self.known_path(*path),
+                            MaskKind::Alpha | MaskKind::Luminance => Extent::Unknown,
+                        };
+                    }
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::BeginMaskContent => {
+                    let mut layer = close(stack, LayerKind::MaskSource)?;
+                    layer.kind = LayerKind::MaskContent;
+                    stack.push(layer);
+                    continue;
+                }
+                PaintCmd::PopMaskGroup => close(stack, LayerKind::MaskContent)?.inside,
+                cmd => self.drawn(cmd),
+            };
+            let top = stack.last_mut()?;
+            top.inside = top.inside.union(drawn);
+        }
+        (stack.len() == 1 && stack[0].clips == 0).then(|| stack[0].inside)
     }
 }

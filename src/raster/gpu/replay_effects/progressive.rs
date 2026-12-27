@@ -27,7 +27,8 @@ use crate::raster::display_list::{
     BgBlurSpec, DisplayList, PathData, PathFillRule, ProgressiveBlurSpec,
 };
 use crate::raster::effects::{
-    is_upright_glass, progressive_axis_from_spec, progressive_radius_cap_diagnostic,
+    SharpDrawnBounds, is_upright_glass, progressive_axis_from_spec,
+    progressive_radius_cap_diagnostic, sharp_surface_rect,
 };
 use crate::raster::exact::lattice::{CanvasStep, PictureAxis, PicturePart, TILE_TEXELS, Wanted};
 use crate::raster::exact::progressive_blur::{
@@ -354,6 +355,8 @@ fn upload_show(
     steps_xy: [&[CanvasStep]; 2],
     sharp: &ProgressiveSharpGrid,
     sharp_origin: [i32; 2],
+    sharp_transparent_outside: bool,
+    sharp_empty: bool,
     is_opaque: bool,
     opacity: f32,
 ) -> DesignResult<ShowBuffers> {
@@ -363,7 +366,9 @@ fn upload_show(
     let rows = steps_xy[1].len() as u32;
     let flags = u32::from(session.rounding == FigmaRounding::Export)
         | (u32::from(sharp.any_sharp) << 1)
-        | (u32::from(is_opaque) << 2);
+        | (u32::from(is_opaque) << 2)
+        | (u32::from(sharp_transparent_outside) << 3)
+        | (u32::from(sharp_empty) << 4);
     let uniform = upload_uniform(session, SHOW_UNIFORM_BYTES, |out| {
         for value in [
             origin[0],
@@ -454,11 +459,12 @@ fn bind_show(
 }
 
 /// Draws a progressive blurred layer into the current (empty) frame.
-pub fn draw_progressive_blurred_layer<'a>(
+pub(in crate::raster::gpu) fn draw_progressive_blurred_layer<'a>(
     session: &mut GpuReplaySession<'a>,
     spec: ProgressiveBlurSpec,
     is_whole: bool,
     sharp_pad: [u32; 2],
+    sharp_drawn: SharpDrawnBounds,
     mut draw: impl FnMut(&mut GpuReplaySession<'a>) -> DesignResult<()>,
 ) -> DesignResult<()> {
     let frame = session.current_frame()?;
@@ -503,32 +509,28 @@ pub fn draw_progressive_blurred_layer<'a>(
     )?;
     let cells = blur_progressive_cells(session, &axis, &axes, &table, None, cells)?;
 
-    let extra = [
-        1_u32.saturating_add(sharp_pad[0]),
-        1_u32.saturating_add(sharp_pad[1]),
-    ];
-    let sharp_origin = [
-        root_seen[0].start.saturating_sub_unsigned(extra[0]),
-        root_seen[1].start.saturating_sub_unsigned(extra[1]),
-    ];
-    let sharp_tex = if sharp_grid.any_sharp {
-        let size = [
-            seen.size()[0].saturating_add(extra[0].saturating_mul(2)),
-            seen.size()[1].saturating_add(extra[1].saturating_mul(2)),
-        ];
-        if size[0].max(size[1]) > MAX_RENDER_EDGE {
+    let sharp_rect = if sharp_grid.any_sharp {
+        let rect = sharp_surface_rect(&root_seen, sharp_pad, sharp_drawn);
+        if let Some((_, [sw, sh])) = rect
+            && sw.max(sh) > u64::from(MAX_RENDER_EDGE)
+        {
             return Err(DesignError::LimitExceeded {
                 limit: "progressive_sharp_edge",
-                actual: u64::from(size[0].max(size[1])),
+                actual: sw.max(sh),
                 max: u64::from(MAX_RENDER_EDGE),
             });
         }
-        session.push_target_frame(size, sharp_origin, wgpu::Color::TRANSPARENT)?;
-        draw(session)?;
-        let frame = session.pop_target_frame()?;
-        Some(frame.into_color().0)
+        rect.map(|(origin, [sw, sh])| (origin, [sw as u32, sh as u32]))
     } else {
         None
+    };
+    let (sharp_origin, sharp_tex) = if let Some((origin, size)) = sharp_rect {
+        session.push_target_frame(size, origin, wgpu::Color::TRANSPARENT)?;
+        draw(session)?;
+        let frame = session.pop_target_frame()?;
+        (origin, Some(frame.into_color().0))
+    } else {
+        ([0, 0], None)
     };
 
     let loads = if sharp_grid.any_sharp { 20 } else { 6 };
@@ -541,6 +543,8 @@ pub fn draw_progressive_blurred_layer<'a>(
         steps,
         &sharp_grid,
         sharp_origin,
+        true,
+        sharp_tex.is_none(),
         false,
         1.0,
     )?;
@@ -637,6 +641,8 @@ fn show_progressive_bg(
         steps,
         sharp,
         sharp_origin,
+        false,
+        false,
         is_opaque,
         opacity,
     )?;

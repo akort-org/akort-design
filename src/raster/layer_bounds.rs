@@ -18,7 +18,7 @@ use crate::raster::shadow_box::{
 
 mod layers;
 
-pub(super) use layers::LayerBounds;
+pub(super) use layers::{LayerBounds, drawn_extent};
 
 pub(super) use super::shadow_box::Extent;
 
@@ -151,6 +151,19 @@ impl<'d> Scene<'d> {
 
     pub(super) fn touched_at(&mut self, command: usize, cmd: &PaintCmd) -> Extent {
         self.touched_with(Some(command), cmd)
+    }
+
+    /// Where `cmd` can draw non-transparent pixels (excludes backdrop read reach of glass/background blur).
+    pub(super) fn drawn(&mut self, cmd: &PaintCmd) -> Extent {
+        match cmd {
+            PaintCmd::BackgroundBlur { spec, .. } => self
+                .path(spec.path, &spec.transform)
+                .grown(self.px(REGION_PAD_PX)),
+            PaintCmd::Glass { spec, .. } => self
+                .path(spec.path, &spec.transform)
+                .grown(self.px(REGION_PAD_PX)),
+            _ => self.touched_with(None, cmd),
+        }
     }
 
     fn touched_with(&mut self, command: Option<usize>, cmd: &PaintCmd) -> Extent {

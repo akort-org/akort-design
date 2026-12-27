@@ -18,7 +18,8 @@ use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd, ProgressiveBlurSpec};
 use crate::raster::effects::{
-    FADED_LAYER_PAD, isolated_layer_blur_px, progressive_blur_px, sharp_command_read_pad_px,
+    FADED_LAYER_PAD, SharpDrawnBounds, isolated_layer_blur_px, progressive_blur_px,
+    sharp_command_read_pad_px, sharp_drawn_bounds,
 };
 use crate::raster::layer_bounds::LayerBounds;
 
@@ -262,7 +263,9 @@ pub(super) struct Layer {
     /// True when the layer uses a progressive 1024-cell-per-tile blur (2x per side, 4x cell count).
     pub(super) is_progressive: bool,
     /// Extra canvas-texel border needed by children of a sharp progressive surface.
-    pub(super) sharp_read_pad: u32,
+    pub(super) sharp_read_pad: [u32; 2],
+    /// Drawn canvas-texel bounds of a progressive layer's commands.
+    pub(super) sharp_drawn: SharpDrawnBounds,
     /// Canvas-texel read reach for a `TEXTURE` (`GRAIN`) layer (`0` for non-texture layers).
     pub(super) texture_read_reach: u32,
 }
@@ -307,6 +310,8 @@ struct OpenFrame {
     region: FrameArea,
     /// `None` for the root.
     layer: Option<usize>,
+    /// Command index that opened this layer.
+    open_cmd: usize,
     /// What each open clip leaves of `region`, innermost last.
     scissors: Vec<FrameArea>,
     /// Whether it is under a vector mask, which is a clip of the frame below.
@@ -324,6 +329,7 @@ impl OpenFrame {
         Self {
             region,
             layer: None,
+            open_cmd: 0,
             scissors: Vec::new(),
             masked_by_clip: false,
             is_blurred: false,
@@ -428,10 +434,16 @@ impl Frames {
             _reservation: reservation,
         };
         let mut open = vec![OpenFrame::over(found.canvas)];
-        let nests = commands.zip(walked);
-        let nests = nests
-            .map(|command| found.step(dl, canvas, summary, &mut open, command))
-            .all(|step| step.is_some());
+        let mut nests = true;
+        for command in commands.zip(walked) {
+            if found
+                .step(dl, canvas, summary, budget, &mut open, command)?
+                .is_none()
+            {
+                nests = false;
+                break;
+            }
+        }
         if !nests || open.len() != 1 {
             // Only a full replay reports what is malformed, so nothing of it may be cropped or skipped.
             found.steps.clear();
@@ -447,13 +459,16 @@ impl Frames {
         dl: &DisplayList,
         canvas: &Canvas,
         summary: BackdropSummary,
+        budget: &RequestMemoryBudget,
         open: &mut Vec<OpenFrame>,
         (command, cmd): (usize, &PaintCmd),
-    ) -> Option<()> {
+    ) -> DesignResult<Option<()>> {
         if closes_layer(cmd) {
-            return self.close(open, command);
+            return self.close(dl, canvas, budget, open, command);
         }
-        let frame = open.last_mut()?;
+        let Some(frame) = open.last_mut() else {
+            return Ok(None);
+        };
         let [pad_x, pad_y] = sharp_command_read_pad_px(
             dl,
             command,
@@ -489,9 +504,9 @@ impl Frames {
                 let clip = clip_box(dl, canvas, Some((*path, *transform)));
                 let clip = if *inverted { whole } else { clip };
                 frame.scissors.push(overlap(frame.visible(), clip));
-                return Some(());
+                return Ok(Some(()));
             }
-            PaintCmd::PopClip => return frame.scissors.pop().map(|_| ()),
+            PaintCmd::PopClip => return Ok(frame.scissors.pop().map(|_| ())),
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius,
                 bg_blurs,
@@ -624,11 +639,12 @@ impl Frames {
                         }
                     }
                 }
-                return Some(());
+                return Ok(Some(()));
             }
         };
         opened.region = overlap(opened.region, frame.region);
         opened.layer = Some(self.layers.len());
+        opened.open_cmd = command;
         let visible = overlap(opened.region, frame.visible());
         self.steps.push((command, Step::Open(self.layers.len())));
         self.layers.push(Layer {
@@ -636,28 +652,50 @@ impl Frames {
             visible,
             below,
             is_progressive: is_progressive_layer,
-            sharp_read_pad: 0,
+            sharp_read_pad: [0, 0],
+            sharp_drawn: SharpDrawnBounds::Unknown,
             texture_read_reach,
         });
         open.push(opened);
-        Some(())
+        Ok(Some(()))
     }
 
-    fn close(&mut self, open: &mut Vec<OpenFrame>, command: usize) -> Option<()> {
-        let closed = open.pop()?;
-        let below = open.last_mut()?;
-        let layer_idx = closed.layer?;
-        self.layers[layer_idx].sharp_read_pad =
-            closed.sharp_read_pad[0].max(closed.sharp_read_pad[1]);
+    fn close(
+        &mut self,
+        dl: &DisplayList,
+        canvas: &Canvas,
+        budget: &RequestMemoryBudget,
+        open: &mut Vec<OpenFrame>,
+        command: usize,
+    ) -> DesignResult<Option<()>> {
+        let Some(closed) = open.pop() else {
+            return Ok(None);
+        };
+        let Some(below) = open.last_mut() else {
+            return Ok(None);
+        };
+        let Some(layer_idx) = closed.layer else {
+            return Ok(None);
+        };
+        self.layers[layer_idx].sharp_read_pad = closed.sharp_read_pad;
+        if self.layers[layer_idx].is_progressive {
+            self.layers[layer_idx].sharp_drawn = sharp_drawn_bounds(
+                dl,
+                closed.open_cmd + 1..command,
+                canvas.viewport_ts,
+                (canvas.eff_scale, canvas.kernel),
+                budget,
+            )?;
+        }
         below.sharp_read_pad[0] = below.sharp_read_pad[0].saturating_add(closed.sharp_read_pad[0]);
         below.sharp_read_pad[1] = below.sharp_read_pad[1].saturating_add(closed.sharp_read_pad[1]);
         self.steps.push((command, Step::Close(layer_idx)));
         let blurs = closed.background_blurs.into_iter();
         self.steps
             .extend(blurs.map(|spill| (command, Step::BackgroundBlur(spill))));
-        if closed.masked_by_clip {
-            below.scissors.pop()?;
+        if closed.masked_by_clip && below.scissors.pop().is_none() {
+            return Ok(None);
         }
-        closed.scissors.is_empty().then_some(())
+        Ok(closed.scissors.is_empty().then_some(()))
     }
 }

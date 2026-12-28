@@ -1,0 +1,33 @@
+# Template file for 'akort-design'
+pkgname=akort-design
+version=1.0.0
+revision=1
+build_style=cargo
+# Full suite is GPU-bound and slow; run CPU-only --lib tests with bundled fonts.
+make_check_args="--lib --no-default-features"
+# MSRV 1.100.1; optional runtime dependency for GPU rendering: vulkan-loader.
+hostmakedepends="rust>=1.100.1"
+checkdepends="noto-fonts-emoji"
+short_desc="Pure-Rust headless UI design engine, .fig codec, linter, and MCP server"
+# Replace maintainer with submitter Name <email> before submitting.
+maintainer="Orphaned <orphan@voidlinux.org>"
+license="MIT AND OFL-1.1 AND ISC"
+homepage="https://github.com/akort-org/akort-design"
+distfiles="https://github.com/akort-org/akort-design/archive/refs/tags/v${version}.tar.gz"
+checksum=ff82bdcb42eaef92980cf706ff60ade2f43b370e332c15c696087b5883f734d5
+make_check_pre="env OPENPENCIL_FONT_DIRS=assets/fonts"
+
+post_check() {
+	local out
+	out="$("target/${RUST_TARGET}/release/${pkgname}" --version)"
+	[ "$out" = "${pkgname} ${version}" ]
+}
+
+post_install() {
+	vdoc README.md
+	vlicense LICENSE
+	vlicense THIRD_PARTY_NOTICES.md
+	vlicense assets/fonts/OFL-Inter.txt
+	vlicense assets/fonts/OFL-JetBrainsMono.txt
+	vlicense assets/icons/Lucide-LICENSE.txt
+}

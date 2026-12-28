@@ -1,0 +1,41 @@
+# Maintainer: Replace With Submitter <maintainer@example.com>
+pkgname=akort-design
+pkgver=1.0.0
+pkgrel=0
+pkgdesc="Pure-Rust headless UI design engine, .fig codec, linter, and MCP server"
+url="https://github.com/akort-org/akort-design"
+arch="all"
+license="MIT AND OFL-1.1 AND ISC"
+# Optional runtime dependency for GPU rendering: vulkan-loader.
+makedepends="cargo>=1.100.1 cargo-auditable rust>=1.100.1"
+checkdepends="font-noto-emoji"
+subpackages="$pkgname-doc"
+options="net"
+source="$pkgname-$pkgver.tar.gz::https://github.com/akort-org/akort-design/archive/refs/tags/v$pkgver.tar.gz"
+
+prepare() {
+	default_prepare
+
+	cargo fetch --target="$CTARGET" --locked
+}
+
+build() {
+	cargo auditable build --release --frozen
+}
+
+check() {
+	# Full suite is GPU-bound and slow; run CPU-only --lib tests with bundled fonts.
+	OPENPENCIL_FONT_DIRS="$PWD/assets/fonts" cargo test --frozen --release --lib --no-default-features
+	[ "$("target/release/$pkgname" --version)" = "$pkgname $pkgver" ]
+}
+
+package() {
+	install -Dm755 "target/release/$pkgname" -t "$pkgdir"/usr/bin/
+	install -Dm644 README.md -t "$pkgdir"/usr/share/doc/"$pkgname"/
+	install -Dm644 LICENSE THIRD_PARTY_NOTICES.md assets/fonts/OFL-*.txt assets/icons/Lucide-LICENSE.txt \
+		-t "$pkgdir"/usr/share/licenses/"$pkgname"/
+}
+
+sha512sums="
+c9b60d53eee801d6b27fa497a06f609843b82744219a7c1834258decc3e95d09f4ee67380be501f4e623999420c4a282b04c65cf5f1161efc521bfc45c97f08d  akort-design-1.0.0.tar.gz
+"

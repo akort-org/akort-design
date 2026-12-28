@@ -25,6 +25,14 @@ impl QuarterTurns {
         self.0 == 0
     }
 
+    pub(crate) fn count(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_count(count: u8) -> Option<Self> {
+        (count < 4).then_some(Self(count))
+    }
+
     /// The size of an image after the turn.
     pub fn size(self, [width, height]: [u32; 2]) -> [u32; 2] {
         if self.0 % 2 == 1 {
@@ -42,5 +50,22 @@ impl QuarterTurns {
             2 => [-1.0, 0.0, 0.0, -1.0, 1.0, 1.0],
             _ => [0.0, 1.0, -1.0, 0.0, 1.0, 0.0],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QuarterTurns;
+
+    #[test]
+    fn quarter_turns_count_round_trips_below_four() {
+        for count in 0..4 {
+            let turns = QuarterTurns::from_count(count).expect("valid quarter turn count");
+            assert_eq!(turns.count(), count);
+            assert_eq!(turns.degrees(), f32::from(count) * 90.0);
+        }
+        for bad in 4..=u8::MAX {
+            assert_eq!(QuarterTurns::from_count(bad), None);
+        }
     }
 }

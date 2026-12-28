@@ -28,8 +28,8 @@ mod sequence;
 pub(crate) const WAVERING_MITER_LIMIT: f32 = 3.999_327_4;
 /// Constant open-path start stub (and smoothed end stub) length in local px.
 const STUB_LEN: f64 = 0.10;
-/// Smallest step `frequency * strokeWeight` proven against Figma without a floor rule.
-const MIN_PROVEN_STEP: f64 = 0.40;
+/// Below `0.20 px`, Figma ramps the raw step `frequency * weight` linearly to `0.10 + 0.5 * raw`.
+const SMALL_STEP_THRESHOLD: f32 = 0.20;
 const WAVE_VERTEX_EST_BYTES: usize = 256;
 const POS_EPS: f64 = 1e-7;
 const DEG_EPS: f64 = 1e-9;
@@ -88,7 +88,6 @@ pub(crate) fn wave_stroke_reach(
 
 #[derive(Default)]
 struct WaveNotes {
-    small_step: bool,
     open_curved_start: bool,
     clamped_wiggle: bool,
     clamped_smoothen: bool,
@@ -104,10 +103,6 @@ struct WaveNotes {
 impl WaveNotes {
     fn push_diagnostics(&self, diagnostics: &mut Vec<(&'static str, String)>) {
         let items = [
-            (
-                self.small_step,
-                "this wavering stroke has a very small step (frequency * weight < 0.40); Figma's small-step floor is not known yet",
-            ),
             (
                 self.open_curved_start,
                 "the start stub direction of a curved wavering stroke is approximated",
@@ -231,11 +226,18 @@ fn validate_params(
     } else {
         w * 2.0
     };
-    let d_f32 = dynamic.frequency * stroke.weight;
+    let raw_d_f32 = dynamic.frequency * stroke.weight;
+    let d_f32 = if raw_d_f32 < SMALL_STEP_THRESHOLD {
+        STUB_LEN as f32 + 0.5 * raw_d_f32
+    } else {
+        raw_d_f32
+    };
     let d = f64::from(d_f32);
     let amp = wig * w;
     let miter_reach = stroke_width * 0.5 * f64::from(WAVERING_MITER_LIMIT);
-    if !d_f32.is_finite()
+    if !raw_d_f32.is_finite()
+        || !d_f32.is_finite()
+        || raw_d_f32 <= 0.0
         || d <= 0.0
         || !is_finite_f32(amp)
         || !is_finite_f32(stroke_width)
@@ -247,9 +249,6 @@ fn validate_params(
                 .to_owned(),
         ));
         return None;
-    }
-    if d < MIN_PROVEN_STEP {
-        notes.small_step = true;
     }
 
     let raw_seed = stroke_seed.unwrap_or(0);
@@ -436,7 +435,15 @@ fn build_wavering_centerline(
             continue;
         }
         let ratio = f64::from(contour.total_len as f32) / f64::from(params.d_f32);
-        let n_f = ratio.round_ties_even().max(1.0);
+        let mut n_f = ratio.round_ties_even().max(1.0);
+        // Do not add a clamped final vertex when the prior vertex is already inside the 0.10 px end stub.
+        if !contour.is_closed
+            && n_f > 1.0
+            && n_f * params.d > contour.total_len
+            && contour.total_len - (n_f - 1.0) * params.d < STUB_LEN
+        {
+            n_f -= 1.0;
+        }
         if !n_f.is_finite() || n_f > MAX_WAVE_VERTICES as f64 {
             diagnostics.push((
                 "StrokeLookNotDrawn",

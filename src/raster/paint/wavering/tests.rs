@@ -199,22 +199,54 @@ fn vertex_count_rounds_f32_ratio_and_small_step_emits_diagnostic() {
         p963.verbs().len()
     );
 
-    // Step 0.25 * 0.3 = 0.075 < 0.40 emits WaveringStrokeApproximated instead of hiding a floor.
-    let small = build(
-        "M 0 24 L 24 24",
-        &plain_stroke(0.25),
+    // Small-step floor: raw_d < 0.20 maps to 0.10 + 0.5 * raw_d, proven without diagnostics.
+    let fw002 = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(0.5),
         true,
-        dyn_stroke(0.3, 0.8, 0.5),
+        dyn_stroke(0.04, 2.0, 0.0),
     )
     .unwrap();
-    assert!(matches!(small.outline, StrokeLookResult::Drawn(Some(_))));
     assert!(
-        small
-            .diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("0.40")),
-        "small={:?}",
-        small.diagnostics
+        fw002.diagnostics.is_empty(),
+        "fw002={:?}",
+        fw002.diagnostics
+    );
+    let StrokeLookResult::Drawn(Some(p002)) = fw002.outline else {
+        panic!("expected Drawn(Some) for fw002");
+    };
+    // Compare against raw_d = 0.11 (if raw_d were 0.02, N would be 4800 -> ~6x more verbs).
+    let fw005 = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(0.5),
+        true,
+        dyn_stroke(0.1, 2.0, 0.0),
+    )
+    .unwrap();
+    assert!(
+        fw005.diagnostics.is_empty(),
+        "fw005={:?}",
+        fw005.diagnostics
+    );
+    let StrokeLookResult::Drawn(Some(p005)) = fw005.outline else {
+        panic!("expected Drawn(Some) for fw005");
+    };
+    assert!(
+        p002.verbs().len() < p005.verbs().len() * 2,
+        "expected fw002 (N=872) close to fw005 (N=768), got {} vs {}",
+        p002.verbs().len(),
+        p005.verbs().len()
+    );
+    // At x = 96.0, N=872 stops at 95.92 (dropping clamped k=873 where u[872] = +0.9524).
+    let end_max_y = p002
+        .points()
+        .iter()
+        .filter(|pt| pt.x >= 95.98)
+        .map(|pt| pt.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        end_max_y < 24.8,
+        "expected clamped k=873 (y~24.95) dropped on fw002, got end_max_y={end_max_y}"
     );
 }
 
@@ -401,7 +433,7 @@ fn extreme_values_limits_memory_budget_and_zero_length_behave_safely() {
     assert_eq!(freq0.diagnostics[0].0, "StrokeLookNotDrawn");
 
     let tiny_freq = build(
-        "M 0 24 L 100 24",
+        "M 0 24 L 10000 24",
         &plain_stroke(2.0),
         true,
         dyn_stroke(1e-6, 0.8, 0.5),

@@ -328,10 +328,10 @@ fn fig_build_and_render_carry_stroke_look_outline_diagnostics() {
 
     let src = r##"design "WaveDiag" version=1 {
   page "Page" id="page" {
-    frame "Board" id="board" x=0 y=0 w=120 h=40 fill=#ffffff {
-      vector "small" id="small" x=10 y=10 w=96 h=20 stroke-path="M 0 10 L 96 10" {
-        stroke #000000 weight=0.25 align=center
-        dynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0
+    frame "Board" id="board" x=0 y=0 w=120 h=60 fill=#ffffff {
+      vector "curve" id="curve" x=10 y=10 w=40 h=40 stroke-path="M 0 40 C 0 18 18 0 40 0" {
+        stroke #000000 weight=2 align=center
+        dynamic-stroke frequency=1 wiggle=1 smoothen=0
       }
     }
   }
@@ -347,7 +347,7 @@ fn fig_build_and_render_carry_stroke_look_outline_diagnostics() {
     assert!(
         build_diags
             .iter()
-            .any(|d| d.code == "WaveringStrokeApproximated" && d.message.contains("0.40")),
+            .any(|d| d.code == "WaveringStrokeApproximated" && d.message.contains("start stub")),
         "expected WaveringStrokeApproximated in .fig build result, got {:?}",
         build_diags
     );
@@ -364,7 +364,7 @@ fn fig_build_and_render_carry_stroke_look_outline_diagnostics() {
             .output
             .diagnostics
             .iter()
-            .any(|d| d.code == "WaveringStrokeApproximated" && d.message.contains("0.40")),
+            .any(|d| d.code == "WaveringStrokeApproximated" && d.message.contains("start stub")),
         "expected WaveringStrokeApproximated in PNG render through built .fig, got {:?}",
         rendered.output.diagnostics
     );

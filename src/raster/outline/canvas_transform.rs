@@ -21,15 +21,77 @@ pub struct CanvasTransform {
     page: Option<PageStart>,
 }
 
-/// Texels from the origin of the page to the canvas; Figma keeps the middle of every tile in f32.
+/// Texels from the origin of the page to the canvas; Figma rounds the node's page place, scaled place and tile centre in f32.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct PageStart([f64; 2]);
+struct PageStart {
+    orig_page: [f64; 2],
+    orig_tex: [f32; 2],
+    scale: [f32; 2],
+    world_tex: [f32; 2],
+    exact_t: [f64; 2],
+}
 
 impl PageStart {
-    /// How far f32 moves the picture of the tile that a texel is in.
+    fn new(
+        viewport: Transform2D,
+        to_canvas: Affine,
+        scene_origin: [f32; 2],
+        anchor: Option<[f32; 2]>,
+    ) -> Option<Self> {
+        let scale = [viewport.m00, viewport.m11];
+        if viewport.m01 != 0.0
+            || viewport.m10 != 0.0
+            || !scale.iter().all(|v| v.is_finite() && *v != 0.0)
+        {
+            return None;
+        }
+        let v_shift = [viewport.m02, viewport.m12];
+        let exact_t = match anchor {
+            Some([ax, ay]) => [
+                f64::from(scale[0]) * f64::from(ax) + f64::from(v_shift[0]),
+                f64::from(scale[1]) * f64::from(ay) + f64::from(v_shift[1]),
+            ],
+            None => {
+                let [.., tx, ty] = to_canvas.as_coeffs();
+                [tx, ty]
+            }
+        };
+        let orig_page = [0, 1].map(|axis: usize| {
+            f64::from(scene_origin[axis]) - f64::from(v_shift[axis]) / f64::from(scale[axis])
+        });
+        let orig_tex = [0, 1].map(|axis: usize| (orig_page[axis] as f32) * scale[axis]);
+        let world_tex = [0, 1].map(|axis: usize| {
+            let world_page = (orig_page[axis] + exact_t[axis] / f64::from(scale[axis])) as f32;
+            world_page * scale[axis]
+        });
+        Some(Self {
+            orig_page,
+            orig_tex,
+            scale,
+            world_tex,
+            exact_t,
+        })
+    }
+
+    fn with_exact_t(self, exact_t: [f64; 2]) -> Self {
+        let world_tex = [0, 1].map(|axis: usize| {
+            let world_page =
+                (self.orig_page[axis] + exact_t[axis] / f64::from(self.scale[axis])) as f32;
+            world_page * self.scale[axis]
+        });
+        Self {
+            world_tex,
+            exact_t,
+            ..self
+        }
+    }
+
+    /// How far f32 moves the node's origin relative to the tile that a texel is in.
     fn shift(self, axis: usize, texel: f64) -> f64 {
-        let middle = ((texel / TILE_TEXELS).floor() + 0.5) * TILE_TEXELS + self.0[axis];
-        middle - f64::from(middle as f32)
+        let middle = ((texel / TILE_TEXELS).floor() + 0.5) * TILE_TEXELS;
+        let tile_center = self.orig_tex[axis] + middle as f32;
+        let rel = self.world_tex[axis] - tile_center;
+        f64::from(rel) + middle - self.exact_t[axis]
     }
 }
 
@@ -44,14 +106,18 @@ impl CanvasTransform {
 
     /// For a scene that has its origin at `scene` on the page; `None` for a picture of its own.
     pub fn on_page(self, viewport: Transform2D, scene: Option<[f32; 2]>) -> Self {
-        let axes = [(viewport.m00, viewport.m02), (viewport.m11, viewport.m12)];
-        let start = |scene: [f32; 2]| {
-            [0, 1].map(|axis: usize| {
-                let (scale, shift) = axes[axis];
-                f64::from(scene[axis]) * f64::from(scale) - f64::from(shift)
-            })
-        };
-        let page = scene.map(start).map(PageStart);
+        self.on_page_anchored(viewport, scene, None)
+    }
+
+    /// Like [`Self::on_page`], anchoring f32 page rounding at `anchor` (e.g. a Boolean node) so operand offsets stay exact.
+    pub fn on_page_anchored(
+        self,
+        viewport: Transform2D,
+        scene: Option<[f32; 2]>,
+        anchor: Option<[f32; 2]>,
+    ) -> Self {
+        let page =
+            scene.and_then(|origin| PageStart::new(viewport, self.to_canvas, origin, anchor));
         Self { page, ..self }
     }
 
@@ -75,13 +141,24 @@ impl CanvasTransform {
 
     /// For the same frame, with the node elsewhere on the canvas.
     pub(in crate::raster) fn placed(self, to_canvas: Affine) -> Self {
-        Self { to_canvas, ..self }
+        let [.., tx, ty] = to_canvas.as_coeffs();
+        let page = self.page.map(|page| page.with_exact_t([tx, ty]));
+        Self {
+            to_canvas,
+            page,
+            ..self
+        }
     }
 
     /// Moves the shape by so many texels.
     pub fn moved(self, [x, y]: [f64; 2]) -> Self {
+        let to_canvas = self.to_canvas.then_translate(Vec2::new(x, y));
+        let page = self
+            .page
+            .map(|page| page.with_exact_t([page.exact_t[0] + x, page.exact_t[1] + y]));
         Self {
-            to_canvas: self.to_canvas.then_translate(Vec2::new(x, y)),
+            to_canvas,
+            page,
             ..self
         }
     }

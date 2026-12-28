@@ -567,7 +567,7 @@ impl CpuTinySkiaBackend<'_> {
         let expr = dl.boolean(id).ok_or_else(|| {
             DesignError::Internal(format!("display list has no boolean expression {}", id.0))
         })?;
-        let found = self.eval_boolean_expr(dl, expr, at, size, 0)?;
+        let found = self.eval_boolean_expr(dl, expr, dl.boolean_anchor(id), at, size, 0)?;
         Ok(
             found.map(|BooleanPart { mask, bounds, res }| BooleanCoverage {
                 bounds: covered_bounds(&mask, bounds),
@@ -581,6 +581,7 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         dl: &DisplayList,
         expr: &BooleanExpr,
+        anchor: Option<[f32; 2]>,
         (view, offset): (ReplayView, [f64; 2]),
         size: (u32, u32),
         bool_depth: usize,
@@ -593,7 +594,7 @@ impl CpuTinySkiaBackend<'_> {
             } => {
                 let leaf = shape(dl, view, *path, *fill_rule, *transform)?;
                 let leaf = Shape {
-                    place: leaf.place.moved(offset),
+                    place: view.place_anchored(*transform, anchor).moved(offset),
                     ..leaf
                 };
                 if leaf.outline.is_empty() {
@@ -617,8 +618,14 @@ impl CpuTinySkiaBackend<'_> {
                 }
                 let mut acc: Option<BooleanPart> = None;
                 for child in children {
-                    let Some(rhs) =
-                        self.eval_boolean_expr(dl, child, (view, offset), size, bool_depth + 1)?
+                    let Some(rhs) = self.eval_boolean_expr(
+                        dl,
+                        child,
+                        anchor,
+                        (view, offset),
+                        size,
+                        bool_depth + 1,
+                    )?
                     else {
                         continue;
                     };

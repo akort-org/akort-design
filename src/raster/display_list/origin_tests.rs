@@ -1,9 +1,12 @@
 //! A node is recorded relative to the whole-pixel origin of its crop, wherever it lies on the page.
 use super::record_boolean::test_support::{node, solid};
 use super::*;
-use crate::ir::{AkDesignDocument, BooleanOp, LayoutBox, NodeKind, NodeRecord, ResolvedView};
+use crate::ir::{
+    AkDesignDocument, BooleanOp, LayoutBox, NodeKind, NodeRecord, OccurrenceId, ResolvedView,
+};
 use crate::layout::resolve_root_occurrence;
 use crate::limits::DesignLimits;
+use crate::raster::transforms::StandaloneTarget;
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
 
 /// Records the first node as an export whose crop starts at the origin of that node.

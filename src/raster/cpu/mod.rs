@@ -87,6 +87,13 @@ impl ReplayView {
         canvas_ts.on_page(viewport, self.page_origin)
     }
 
+    /// Like [`Self::place`], anchoring f32 page rounding at `anchor` for Boolean operands.
+    fn place_anchored(&self, scene_ts: Transform2D, anchor: Option<[f32; 2]>) -> CanvasTransform {
+        let viewport = self.canvas_viewport();
+        let canvas_ts = CanvasTransform::new(viewport, scene_ts, self.frame.texel());
+        canvas_ts.on_page_anchored(viewport, self.page_origin, anchor)
+    }
+
     fn canvas_ts(&self, scene_ts: Transform2D) -> Transform {
         let ts = self.viewport_ts.pre_concat(transform2d_to_skia(scene_ts));
         let (ox, oy) = self.roi_offset;

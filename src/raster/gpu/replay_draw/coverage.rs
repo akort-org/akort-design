@@ -49,7 +49,7 @@ pub(super) fn boolean_extent(
     id: BooleanId,
 ) -> DesignResult<Option<PixelRect>> {
     let limit = PixelRect::of(session.current_frame()?.whole);
-    let bounds = boolean_bounds(session, dl, boolean_expr(dl, id)?, 0)?;
+    let bounds = boolean_bounds(session, dl, boolean_expr(dl, id)?, dl.boolean_anchor(id), 0)?;
     let bounds = bounds.map(|bounds| bounds.intersect(limit));
     Ok(bounds.filter(|bounds| !bounds.is_empty()))
 }
@@ -116,7 +116,14 @@ pub(super) fn moved_boolean(
     area: PixelRect,
     offset: [f64; 2],
 ) -> DesignResult<Option<PooledTexture>> {
-    Ok(eval_boolean(session, dl, boolean_expr(dl, id)?, (area, offset))?.flatten())
+    Ok(eval_boolean(
+        session,
+        dl,
+        boolean_expr(dl, id)?,
+        dl.boolean_anchor(id),
+        (area, offset),
+    )?
+    .flatten())
 }
 
 /// Pixels that `expr` can cover, or `None` when no operand has a path; also enforces the depth limit.
@@ -124,13 +131,14 @@ pub(super) fn boolean_bounds(
     session: &GpuReplaySession<'_>,
     dl: &DisplayList,
     expr: &BooleanExpr,
+    anchor: Option<[f32; 2]>,
     depth: usize,
 ) -> DesignResult<Option<PixelRect>> {
     let (op, children) = match expr {
         BooleanExpr::Leaf {
             path, transform, ..
         } => {
-            let canvas_ts = session.canvas_ts(*transform)?;
+            let canvas_ts = session.canvas_ts_anchored(*transform, anchor)?;
             let bounds = canvas_path_bounds(path_data(dl, *path)?.cubic(), &canvas_ts);
             return Ok(bounds.map(PixelRect::touching));
         }
@@ -145,7 +153,7 @@ pub(super) fn boolean_bounds(
     }
     let mut total: Option<PixelRect> = None;
     for child in children {
-        let Some(next) = boolean_bounds(session, dl, child, depth + 1)? else {
+        let Some(next) = boolean_bounds(session, dl, child, anchor, depth + 1)? else {
             continue;
         };
         total = Some(match (total, op) {
@@ -163,6 +171,7 @@ fn eval_boolean(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
     expr: &BooleanExpr,
+    anchor: Option<[f32; 2]>,
     (area, offset): (PixelRect, [f64; 2]),
 ) -> DesignResult<Option<Option<PooledTexture>>> {
     let (op, children) = match expr {
@@ -175,7 +184,9 @@ fn eval_boolean(
             if path.to_tiny_skia_path().is_none() {
                 return Ok(None);
             }
-            let mask_ts = session.canvas_ts(*transform)?.moved(offset);
+            let mask_ts = session
+                .canvas_ts_anchored(*transform, anchor)?
+                .moved(offset);
             let mask_ts = mask_ts.cropped_at(area.min);
             let mask = rasterize_samples(session, path, *fill_rule, &mask_ts, area.size())?;
             return Ok(Some(mask));
@@ -184,7 +195,7 @@ fn eval_boolean(
     };
     let mut total: Option<Option<PooledTexture>> = None;
     for child in children {
-        let Some(next) = eval_boolean(session, dl, child, (area, offset))? else {
+        let Some(next) = eval_boolean(session, dl, child, anchor, (area, offset))? else {
             continue;
         };
         total = Some(match (total, next, op) {

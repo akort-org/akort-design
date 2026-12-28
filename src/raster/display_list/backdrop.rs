@@ -478,7 +478,10 @@ impl<'l, 'b> Copier<'l, 'b> {
                 BooleanExpr::Combine { children, .. } => left.extend(children),
             }
         }
-        let new = self.builder.push_boolean(expr)?;
+        let new = match self.list.boolean_anchor(id) {
+            Some(anchor) => self.builder.push_boolean_at(expr, anchor)?,
+            None => self.builder.push_boolean(expr)?,
+        };
         self.booleans.insert(id.0, new);
         Ok(new)
     }

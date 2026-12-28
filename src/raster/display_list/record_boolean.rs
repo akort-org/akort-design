@@ -33,7 +33,10 @@ pub(crate) fn record_boolean_expr(
     abs_origin: (f32, f32),
 ) -> DesignResult<Option<BooleanId>> {
     match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
-        BuiltExpr::Expr(expr) => ctx.builder.push_boolean(expr).map(Some),
+        BuiltExpr::Expr(expr) => ctx
+            .builder
+            .push_boolean_at(expr, [world_ts.m02, world_ts.m12])
+            .map(Some),
         BuiltExpr::Empty | BuiltExpr::NoChildren => Ok(None),
     }
 }
@@ -204,7 +207,9 @@ pub(crate) fn record_boolean_operation(
     h: f32,
 ) -> DesignResult<()> {
     let bool_id = match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
-        BuiltExpr::Expr(expr) => ctx.builder.push_boolean(expr)?,
+        BuiltExpr::Expr(expr) => ctx
+            .builder
+            .push_boolean_at(expr, [world_ts.m02, world_ts.m12])?,
         BuiltExpr::Empty => return ctx.collect_node_paint_diagnostics(node, true, true),
         BuiltExpr::NoChildren => return record_vector_fallback(ctx, node, world_ts, w, h),
     };

@@ -14,6 +14,7 @@ pub mod path_data;
 mod progressive;
 pub(crate) mod record_boolean;
 pub(crate) mod record_ctx;
+mod record_entry;
 pub(crate) mod record_fills;
 pub(crate) mod record_icons;
 pub(crate) mod record_pattern;
@@ -34,6 +35,10 @@ pub use path_data::{
 };
 pub use progressive::ProgressiveBlurSpec;
 pub(crate) use record_ctx::{RecordContext, RecordInputs};
+use record_entry::move_page_bounds;
+#[cfg(test)]
+use record_entry::whole_pixel_origin;
+pub(crate) use record_entry::{record_node_display_list, record_page_display_list};
 pub(crate) use record_strokes::{
     ExpandedStroke, StrokeAlignClip, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
 };
@@ -50,14 +55,12 @@ use self::charge::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, DiagnosticIndex,
-    ExportPreset, ExportValue, ImageFilters, ImageScaleMode, MaskKind, NodeId, NodeKind,
-    OccurrenceId, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
+    ImageFilters, ImageScaleMode, MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::raster::exact::glass::GlassParams;
 use crate::raster::exact::image_levels::QuarterTurns;
 use crate::raster::pattern_picture::PatternCell;
-use crate::raster::transforms::StandaloneTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PackedGradientStop {
@@ -300,6 +303,8 @@ pub struct DisplayList {
     pub paths: Vec<PathData>,
     pub gradient_stops: Vec<PackedGradientStop>,
     pub booleans: Vec<BooleanExpr>,
+    /// Scene-space anchor of each `BOOLEAN_OPERATION` so operands keep sub-ULP offsets relative to the Boolean.
+    boolean_anchors: Vec<(BooleanId, [f32; 2])>,
     pub commands: Vec<PaintCmd>,
     glyph_runs: Vec<GlyphRun>,
     rounded_rects: Vec<(PathId, RoundedOutline)>,
@@ -339,6 +344,14 @@ impl DisplayList {
         usize::try_from(id.0)
             .ok()
             .and_then(|idx| self.booleans.get(idx))
+    }
+
+    pub fn boolean_anchor(&self, id: BooleanId) -> Option<[f32; 2]> {
+        let at = self
+            .boolean_anchors
+            .binary_search_by_key(&id.0, |(bid, _)| bid.0)
+            .ok()?;
+        Some(self.boolean_anchors[at].1)
     }
 
     pub fn progressive_layer_blur(&self, cmd: usize) -> Option<ProgressiveBlurSpec> {
@@ -397,6 +410,7 @@ pub struct DisplayListBuilder {
     paths: Vec<PathData>,
     gradient_stops: Vec<PackedGradientStop>,
     booleans: Vec<BooleanExpr>,
+    boolean_anchors: Vec<(BooleanId, [f32; 2])>,
     commands: Vec<PaintCmd>,
     glyph_runs: Vec<GlyphRun>,
     /// Glyphs of the text being recorded that several fills cover.
@@ -430,6 +444,7 @@ impl DisplayListBuilder {
             paths: Vec::new(),
             gradient_stops: Vec::new(),
             booleans: Vec::new(),
+            boolean_anchors: Vec::new(),
             commands: Vec::new(),
             glyph_runs: Vec::new(),
             fill_stack: None,
@@ -549,6 +564,22 @@ impl DisplayListBuilder {
             &mut self.reservation,
         )?;
         Ok(BooleanId(raw_id))
+    }
+
+    /// Records a Boolean whose operands stay relative to `anchor` in scene space.
+    pub fn push_boolean_at(
+        &mut self,
+        expr: BooleanExpr,
+        anchor: [f32; 2],
+    ) -> DesignResult<BooleanId> {
+        let id = self.push_boolean(expr)?;
+        push_charged(
+            &mut self.boolean_anchors,
+            (id, anchor),
+            &self.budget,
+            &mut self.reservation,
+        )?;
+        Ok(id)
     }
 
     pub fn push_cmd(&mut self, cmd: PaintCmd) -> DesignResult<usize> {
@@ -802,6 +833,7 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.paths),
             shrink_arena(&mut self.gradient_stops),
             shrink_arena(&mut self.booleans),
+            shrink_arena(&mut self.boolean_anchors),
             shrink_arena(&mut self.commands),
             shrink_arena(&mut self.glyph_runs),
             shrink_arena(&mut self.rounded_rects),
@@ -828,6 +860,7 @@ impl DisplayListBuilder {
             paths: self.paths,
             gradient_stops: self.gradient_stops,
             booleans: self.booleans,
+            boolean_anchors: self.boolean_anchors,
             commands: self.commands,
             glyph_runs: self.glyph_runs,
             rounded_rects: self.rounded_rects,
@@ -848,89 +881,6 @@ fn opens_surface(cmd: &PaintCmd) -> bool {
             | PaintCmd::PushPassThroughLayer { .. }
             | PaintCmd::PushMaskGroup { .. }
     )
-}
-
-/// The whole pixels of the crop origin. What is left keeps its fraction and sign, so the pixel grid stays put.
-fn whole_pixel_origin([x, y, ..]: [f32; 4]) -> [f32; 2] {
-    // `+ 0.0` turns a negative zero into a positive one.
-    [x, y].map(|v| if v.is_finite() { v.trunc() + 0.0 } else { 0.0 })
-}
-
-/// Moves the bounds that were computed in page space to a scene with its origin at `[x, y]`.
-fn move_page_bounds(commands: &mut [PaintCmd], [x, y]: [f32; 2]) {
-    for cmd in commands {
-        if let PaintCmd::BeginSubtree {
-            cull_bounds: Some(bounds),
-            ..
-        }
-        | PaintCmd::PushPassThroughLayer {
-            roi_scene_bounds: Some(bounds),
-            ..
-        } = cmd
-        {
-            let [x0, y0, x1, y1] = *bounds;
-            *bounds = [x0 - x, y0 - y, x1 - x, y1 - y];
-        }
-    }
-}
-
-/// Whether the first PNG preset samples images bicubically, which is also what Figma does without a preset.
-fn asks_for_bicubic(presets: &[ExportPreset]) -> bool {
-    let png = presets.iter().find(|preset| preset.format == "PNG");
-    let option = png.and_then(|preset| preset.options.get("useBicubicSampler"));
-    !matches!(option, Some(ExportValue::Bool(false)))
-}
-
-/// Records relative to the whole-pixel crop origin, because far out on a page `f32` cannot hold the exact
-/// position of a glyph. Replay with the `crop_bounds` of the list, not with those passed in.
-pub(crate) fn record_node_display_list(
-    inputs: RecordInputs<'_>,
-    target: &StandaloneTarget<'_>,
-    background: Option<ColorRgba>,
-    export_scale: Option<f32>,
-) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
-    let mut crop_bounds: [f32; 4] = target.crop_bounds.into();
-    let mut root_world_ts = target.root_world_ts;
-    let origin = whole_pixel_origin(crop_bounds);
-    crop_bounds[0] -= origin[0];
-    crop_bounds[1] -= origin[1];
-    root_world_ts.m02 -= origin[0];
-    root_world_ts.m12 -= origin[1];
-    let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
-    ctx.set_scene_origin(origin);
-    ctx.builder.is_bicubic = asks_for_bicubic(&target.occ.node.export_presets);
-    record_scene::record_node_subtree(
-        &mut ctx,
-        &target.occ.occ_id,
-        &target.occ.source_id,
-        Transform2D::identity(),
-        target.parent_origin,
-        Some(root_world_ts),
-    )?;
-    let node = &target.occ.node;
-    if node.kind == NodeKind::Slice {
-        let message = "a slice draws nothing itself; an export of it in Figma shows the part of the page below it, which is not drawn here";
-        ctx.emit_diag("SliceNotDrawn", node.id.as_str(), message.to_owned())?;
-    }
-    move_page_bounds(&mut ctx.builder.commands, origin);
-    if let Some(underlay) = record_scene::record_underlay(&mut ctx, target, origin, export_scale)? {
-        ctx.builder.set_underlay(underlay);
-    }
-    Ok(ctx.finish_with_diagnostics())
-}
-
-/// Records in page space: the crop of a page starts at its outermost node, so no single origin is near all.
-pub(crate) fn record_page_display_list(
-    inputs: RecordInputs<'_>,
-    roots: &[(OccurrenceId, NodeId)],
-    crop_bounds: [f32; 4],
-    background: Option<ColorRgba>,
-) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
-    let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
-    ctx.builder.is_bicubic = true;
-    ctx.builder.page_origin = Some([0.0; 2]);
-    record_scene::record_children_with_masks(&mut ctx, roots, Transform2D::identity(), None)?;
-    Ok(ctx.finish_with_diagnostics())
 }
 
 #[cfg(test)]

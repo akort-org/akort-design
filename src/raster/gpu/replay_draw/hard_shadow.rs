@@ -82,7 +82,8 @@ pub fn draw_hard_boolean_shadow(
     kind: HardShadow,
     (color, blend_mode): (ColorRgba, BlendMode),
 ) -> DesignResult<()> {
-    let Some(own) = boolean_bounds(session, dl, boolean_expr(dl, id)?, 0)? else {
+    let Some(own) = boolean_bounds(session, dl, boolean_expr(dl, id)?, dl.boolean_anchor(id), 0)?
+    else {
         return Ok(());
     };
     let frame = Region::full(session.current_frame()?.size);

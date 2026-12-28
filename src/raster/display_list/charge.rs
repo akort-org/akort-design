@@ -1,5 +1,6 @@
 use super::{
-    BgBlurSpec, BooleanExpr, PaintCmd, PathData, ProgressiveBlurSpec, ResolvedPaint, TextureSpec,
+    BgBlurSpec, BooleanExpr, BooleanId, PaintCmd, PathData, ProgressiveBlurSpec, ResolvedPaint,
+    TextureSpec,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
@@ -22,6 +23,14 @@ impl ArenaItem for (u32, ProgressiveBlurSpec) {
 }
 
 impl ArenaItem for ((u32, u32), ProgressiveBlurSpec) {
+    fn compact(&mut self) {}
+
+    fn owned_heap_bytes(&self) -> Option<usize> {
+        Some(0)
+    }
+}
+
+impl ArenaItem for (BooleanId, [f32; 2]) {
     fn compact(&mut self) {}
 
     fn owned_heap_bytes(&self) -> Option<usize> {

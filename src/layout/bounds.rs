@@ -732,26 +732,29 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
             expand_left = expand_left.max(wave_pad);
         }
         if is_open_path || node.kind == NodeKind::Vector {
-            let round_var_peak = node
-                .stroke_look
-                .as_deref()
-                .filter(|look| {
-                    look.has_variable_width()
-                        && stroke.dash_pattern.is_empty()
-                        && !crate::raster::paint::CapShape::is_head(stroke.cap)
-                })
-                .and_then(|look| {
-                    crate::raster::paint::variable_width_round_cap_peak(
-                        &look.width_points,
-                        stroke.weight,
-                        w.hypot(h),
-                    )
-                })
-                .unwrap_or(0.0);
+            let var_cap_peak = |cap: StrokeCap| {
+                node.stroke_look
+                    .as_deref()
+                    .filter(|look| {
+                        look.has_variable_width()
+                            && stroke.dash_pattern.is_empty()
+                            && !crate::raster::paint::CapShape::is_head(stroke.cap)
+                    })
+                    .and_then(|look| {
+                        crate::raster::paint::variable_width_cap_radial_peak(
+                            &look.width_points,
+                            stroke.weight,
+                            w.hypot(h),
+                            cap,
+                        )
+                    })
+                    .unwrap_or(0.0)
+            };
             let pad = |cap: StrokeCap| match cap {
                 StrokeCap::None => 0.0,
-                StrokeCap::Round if is_open_path => (max_sw * 0.5).max(round_var_peak),
-                StrokeCap::Square if is_open_path => max_sw * 0.5,
+                StrokeCap::Round | StrokeCap::Square if is_open_path => {
+                    (max_sw * 0.5).max(var_cap_peak(cap))
+                }
                 StrokeCap::Round | StrokeCap::Square => 0.0,
                 // The heads of a line add their own bounds.
                 _ => 0.0,

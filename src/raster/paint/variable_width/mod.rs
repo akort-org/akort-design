@@ -13,7 +13,7 @@ use crate::ir::{Stroke, StrokeAlign, StrokeCap, StrokeJoin, WidthPoint};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
 use caps::emit_open_cap;
-pub(crate) use caps::{variable_width_line_cap_extents, variable_width_round_cap_peak};
+pub(crate) use caps::{variable_width_cap_radial_peak, variable_width_line_cap_extents};
 use edges::{Edge, EdgeList};
 use profile::{POS_EPS, ProfileNotes, WidthProfile};
 
@@ -59,7 +59,6 @@ struct Builder<'b> {
     budget: &'b RequestMemoryBudget,
     overflowed: bool,
     hit_depth_limit: bool,
-    had_curved_interior_knot: bool,
 }
 
 impl Builder<'_> {
@@ -189,9 +188,11 @@ fn subdivide_curve_side(
     let (om, hm) = eval_seg_side(seg, profile, total_len, weight, sign, qm);
     let has_width = h0 > 0.0 || ha > 0.0 || hm > 0.0 || hb > 0.0 || h3 > 0.0;
     let bm = cubic.eval(0.5);
-    let euc_mid = (bm - om).hypot();
     let ctrl_len = (p1 - p0).hypot() + (p2 - p1).hypot() + (p3 - p2).hypot();
-    if ctrl_len > 1e-9 && euc_mid > CURVE_SUBDIV_TOL_REL * ctrl_len {
+    let deriv_mid = ((p3 - p0) + (p2 - p1)) * 0.75;
+    if ctrl_len > 1e-9
+        && (bm - om).hypot2() > (CURVE_SUBDIV_TOL_REL * CURVE_SUBDIV_TOL_REL) * deriv_mid.hypot2()
+    {
         if depth < MAX_SUBDIV_DEPTH {
             let mut w = has_width;
             w |= subdivide_curve_side(
@@ -376,9 +377,6 @@ fn build_seg_edges(
     }
 
     // Curved segments split at global q = 0.05, q = 0.95, segment borders, and interior width knots.
-    if profile.knots.len() > 2 {
-        builder.had_curved_interior_knot = true;
-    }
     let first_knot = profile.knots.partition_point(|k| k.x <= q_start + POS_EPS);
     let inner_knots = profile.knots[first_knot..]
         .iter()
@@ -559,22 +557,16 @@ fn push_approximation_diagnostics(
     diagnostics: &mut Vec<(&'static str, String)>,
     notes: &ProfileNotes,
     hit_depth_limit: bool,
-    had_curved_interior_knot: bool,
     had_non_miter_corner: bool,
     effective_align: StrokeAlign,
-    had_square_cap: bool,
-    had_tapered_round_cap: bool,
-    had_zero_length_cap: bool,
+    had_curved_square_cap: bool,
+    had_curved_profile_cap: bool,
     non_empty_contours: usize,
 ) {
     let items = [
         (
             hit_depth_limit,
             "the changing width of this curve hit the subdivision depth limit",
-        ),
-        (
-            had_curved_interior_knot,
-            "the changing width of this curve has interior width points; splitting at interior knots is approximated",
         ),
         (
             notes.clamped_values,
@@ -589,16 +581,12 @@ fn push_approximation_diagnostics(
             "the changing width of this stroke is approximated at bevel or round corners",
         ),
         (
-            had_square_cap,
-            "the changing width of this stroke is approximated at its square caps",
+            had_curved_square_cap,
+            "the changing width of this stroke is approximated at square caps on curved paths",
         ),
         (
-            had_tapered_round_cap,
-            "tapered round caps on variable-width strokes are fitted from one straight-line slope; other tapers, curves, and thicker ends are unverified",
-        ),
-        (
-            had_zero_length_cap,
-            "the changing width of a zero-length subpath with round or square caps is approximated as a uniform dot",
+            had_curved_profile_cap,
+            "the changing width of this stroke is approximated at caps on a curved width profile",
         ),
         (
             non_empty_contours > 1,
@@ -711,13 +699,11 @@ pub(crate) fn variable_width_stroke_outline(
         budget,
         overflowed: false,
         hit_depth_limit: false,
-        had_curved_interior_knot: false,
     };
 
     let mut had_non_miter_corner = false;
-    let mut had_square_cap = false;
-    let mut had_tapered_round_cap = false;
-    let mut had_zero_length_cap = false;
+    let mut had_curved_square_cap = false;
+    let mut had_curved_profile_cap = false;
     let mut non_empty_contours = 0usize;
 
     for contour in &prepared_contours {
@@ -725,21 +711,6 @@ pub(crate) fn variable_width_stroke_outline(
         let is_closed = contour.is_closed;
         let total_len = contour.total_len;
         if segs.is_empty() || total_len <= POS_EPS {
-            if line_cap != LineCap::Butt
-                && let Some(dot) = contour.dot
-            {
-                let h_dot = effective_weight * 0.5 * (profile.eval(0.0) + profile.eval(1.0));
-                if h_dot > 0.0 {
-                    let axis = kurbo::Vec2::new(1.0, 0.0);
-                    for outward in [-axis, axis] {
-                        emit_open_cap(&mut builder, dot, outward, h_dot, 0.0, line_cap)?;
-                    }
-                    non_empty_contours += 1;
-                }
-                if h_dot > 0.0 || profile.max_ascent > 0.0 {
-                    had_zero_length_cap = true;
-                }
-            }
             continue;
         }
         non_empty_contours += 1;
@@ -819,13 +790,11 @@ pub(crate) fn variable_width_stroke_outline(
                     m_start,
                     line_cap,
                 )?;
-                if line_cap == LineCap::Square {
-                    had_square_cap = true;
-                } else if m_start.abs() > 1e-9
-                    || !segs[0].is_straight()
-                    || !profile.is_piece_linear(0)
-                {
-                    had_tapered_round_cap = true;
+                if !profile.is_piece_linear(0) {
+                    had_curved_profile_cap = true;
+                }
+                if line_cap == LineCap::Square && !segs[0].is_straight() {
+                    had_curved_square_cap = true;
                 }
             }
             let last = &segs[count - 1];
@@ -841,13 +810,11 @@ pub(crate) fn variable_width_stroke_outline(
                     m_end,
                     line_cap,
                 )?;
-                if line_cap == LineCap::Square {
-                    had_square_cap = true;
-                } else if m_end.abs() > 1e-9
-                    || !last.is_straight()
-                    || !profile.is_piece_linear(profile.knots.len() - 2)
-                {
-                    had_tapered_round_cap = true;
+                if !profile.is_piece_linear(profile.knots.len() - 2) {
+                    had_curved_profile_cap = true;
+                }
+                if line_cap == LineCap::Square && !last.is_straight() {
+                    had_curved_square_cap = true;
                 }
             }
         }
@@ -869,12 +836,10 @@ pub(crate) fn variable_width_stroke_outline(
         &mut diagnostics,
         &notes,
         builder.hit_depth_limit,
-        builder.had_curved_interior_knot,
         had_non_miter_corner,
         effective_align,
-        had_square_cap,
-        had_tapered_round_cap,
-        had_zero_length_cap,
+        had_curved_square_cap,
+        had_curved_profile_cap,
         non_empty_contours,
     );
 

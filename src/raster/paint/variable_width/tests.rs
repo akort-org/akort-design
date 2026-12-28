@@ -198,7 +198,7 @@ fn wp_closed_outer_miter_tilts_outward_by_abs_dh_ds() {
 fn open_and_untested_cases_emit_honest_diagnostics() {
     let st = plain_stroke(16.0);
 
-    // Tapered round cap keeps an honest diagnostic since only one straight slope was measured.
+    // Proven tapered round cap (linear profile) emits no diagnostics.
     let mut round_cap = plain_stroke(16.0);
     round_cap.cap = StrokeCap::Round;
     let out = build(
@@ -208,29 +208,29 @@ fn open_and_untested_cases_emit_honest_diagnostics() {
         &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)],
     );
     assert!(matches!(out.outline, VariableWidthResult::Drawn(Some(_))));
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "VariableStrokeWidthApproximated"
-                && m.contains("tapered round caps")),
-        "{:?}",
-        out.diagnostics
-    );
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
 
-    // Flat straight round cap (m = 0) reduces to an exact semicircle with no diagnostic.
-    let flat_round = build(
-        "M 0 24 L 96 24",
+    // Round cap on a curved width profile (wc-round-peak) remains approximated.
+    let peak_round = build(
+        "M 0 24 L 64 24",
         &round_cap,
         true,
-        &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 0.5, 0.5, 0)],
+        &[
+            wp(0.0, 0.25, 0.25, 0),
+            wp(0.5, 1.0, 1.0, 0),
+            wp(1.0, 0.25, 0.25, 0),
+        ],
     );
     assert!(
-        flat_round.diagnostics.is_empty(),
+        peak_round
+            .diagnostics
+            .iter()
+            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("width profile")),
         "{:?}",
-        flat_round.diagnostics
+        peak_round.diagnostics
     );
 
-    // Square cap remains untested and reports approximation.
+    // Proven straight linear square cap emits no diagnostics; curved-path square cap reports approximation.
     let mut square_cap = plain_stroke(16.0);
     square_cap.cap = StrokeCap::Square;
     let sq_out = build(
@@ -239,13 +239,20 @@ fn open_and_untested_cases_emit_honest_diagnostics() {
         true,
         &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)],
     );
+    assert!(sq_out.diagnostics.is_empty(), "{:?}", sq_out.diagnostics);
+    let sq_curve = build(
+        "M 0 24 C 32 0 64 0 96 24",
+        &square_cap,
+        true,
+        &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
     assert!(
-        sq_out
+        sq_curve
             .diagnostics
             .iter()
             .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("square caps")),
         "{:?}",
-        sq_out.diagnostics
+        sq_curve.diagnostics
     );
 
     // OUTSIDE alignment is untested: draws natural counterpart with diagnostic.
@@ -350,10 +357,8 @@ fn narrow_width_peak_on_curve_is_drawn_and_reported() {
         "peak height should approach 20 px, got bounds={b:?}"
     );
     assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("interior")),
-        "expected interior-knot curve diagnostic, got {:?}",
+        out.diagnostics.is_empty(),
+        "interior-knot curves are proven and should emit no diagnostics, got {:?}",
         out.diagnostics
     );
 }
@@ -532,57 +537,104 @@ fn wp_round_cap_tapers_narrow_tip_and_bulges_widening_end() {
 }
 
 #[test]
-fn zero_length_subpath_with_round_cap_draws_dot_and_emits_diagnostic() {
-    let mut round = plain_stroke(10.0);
+fn zero_length_subpath_is_skipped_on_variable_width_stroke() {
+    let mut round = plain_stroke(16.0);
     round.cap = StrokeCap::Round;
     let pts = [wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)];
 
-    // Mixed path: line plus 1-point dot subpath at (20, 20), expected dot radius = 10 * 0.75 = 7.5.
-    let mixed = build("M 0 0 L 40 0 M 20 20 L 20 20", &round, true, &pts);
+    // Matches wc-round-dot: line ends at x=56 with widening cap to x=72; dot at (72,24) draws no ink past x=72.
+    let mixed = build("M 16 24 L 56 24 M 72 24 L 72 24", &round, true, &pts);
     let VariableWidthResult::Drawn(Some(path)) = mixed.outline else {
-        panic!("expected drawn outline for mixed line + dot");
+        panic!("expected drawn outline for line subpath");
     };
     let b = path.compute_tight_bounds().unwrap();
     assert!(
-        (b.bottom() - 27.5).abs() < 1e-2,
-        "dot at (20,20) with radius 7.5 must reach y=27.5, got {}",
-        b.bottom()
+        (b.right() - 72.0).abs() < 1e-2,
+        "skipped dot must not extend past line cap at x=72, got right={}",
+        b.right()
     );
     assert!(
-        mixed
-            .diagnostics
-            .iter()
-            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("zero-length")),
-        "expected zero-length dot diagnostic, got {:?}",
+        mixed.diagnostics.is_empty(),
+        "skipped zero-length subpath is proven and emits no diagnostics, got {:?}",
         mixed.diagnostics
     );
 
-    // Standalone 1-point dot with round cap draws the dot at (20, 20) with radius 7.5.
+    // Standalone 1-point subpath draws nothing and emits no diagnostics.
     let dot_only = build("M 20 20 L 20 20", &round, true, &pts);
-    let VariableWidthResult::Drawn(Some(dot_path)) = dot_only.outline else {
-        panic!("expected drawn dot outline for standalone zero-length subpath");
-    };
-    let db = dot_path.compute_tight_bounds().unwrap();
-    assert!((db.left() - 12.5).abs() < 1e-2, "left={}", db.left());
-    assert!((db.top() - 12.5).abs() < 1e-2, "top={}", db.top());
-    assert!((db.right() - 27.5).abs() < 1e-2, "right={}", db.right());
-    assert!((db.bottom() - 27.5).abs() < 1e-2, "bottom={}", db.bottom());
+    assert!(matches!(dot_only.outline, VariableWidthResult::Drawn(None)));
     assert!(
-        dot_only
-            .diagnostics
-            .iter()
-            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("zero-length")),
-        "expected zero-length dot diagnostic, got {:?}",
+        dot_only.diagnostics.is_empty(),
+        "{:?}",
         dot_only.diagnostics
     );
+}
 
-    // Bare MoveTo without any segment draws no dot, matching offset::stroke_outline.
-    let bare = build("M 0 0 L 40 0 M 20 20", &round, true, &pts);
-    let VariableWidthResult::Drawn(Some(bare_path)) = bare.outline else {
-        panic!("expected drawn line");
-    };
-    assert!(
-        bare_path.compute_tight_bounds().unwrap().bottom() < 12.0,
-        "bare MoveTo must not draw a dot at (20, 20)"
+#[test]
+fn tapered_square_caps_extend_edges_linearly_to_cap_reach() {
+    let mut sq = plain_stroke(16.0);
+    sq.cap = StrokeCap::Square;
+
+    // wc-square-m50: L=32, h0=4, h1=16, m=0.375 -> R_L=2.7720, R_R=16, right half-width flares to 22.0.
+    let out = build(
+        "M 24 32 L 56 32",
+        &sq,
+        true,
+        &[wp(0.0, 0.25, 0.25, 0), wp(1.0, 1.0, 1.0, 0)],
     );
+    let VariableWidthResult::Drawn(Some(path)) = out.outline else {
+        panic!("expected drawn outline for tapered square cap");
+    };
+    let b = path.compute_tight_bounds().unwrap();
+    let want_rl = 4.0 / (1.0_f32.hypot(0.375) + 0.375);
+    assert!(
+        (b.left() - (24.0 - want_rl)).abs() < 1e-3,
+        "left tip expected {}, got {}",
+        24.0 - want_rl,
+        b.left()
+    );
+    assert!(
+        (b.right() - 72.0).abs() < 1e-3,
+        "right tip expected 72.0, got {}",
+        b.right()
+    );
+    assert!(
+        (b.top() - 10.0).abs() < 1e-3,
+        "widening square cap top expected 10.0 (32 - 22), got {}",
+        b.top()
+    );
+    assert!(
+        (b.bottom() - 54.0).abs() < 1e-3,
+        "widening square cap bottom expected 54.0 (32 + 22), got {}",
+        b.bottom()
+    );
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+}
+
+#[test]
+fn wc_scurve_4pt_subdivides_inner_trough_by_midpoint_derivative_length() {
+    let st = plain_stroke(12.0);
+    let out = build(
+        "M 16 72 C 16 16 64 16 64 48 C 64 80 112 80 112 24",
+        &st,
+        true,
+        &[
+            wp(0.0, 0.2, 0.2, 0),
+            wp(0.3, 1.0, 1.0, 0),
+            wp(0.7, 0.3, 0.3, 0),
+            wp(1.0, 0.9, 0.9, 0),
+        ],
+    );
+    let VariableWidthResult::Drawn(Some(path)) = out.outline else {
+        panic!("expected drawn outline for wc-scurve-4pt");
+    };
+    let cubics = path
+        .segments()
+        .filter(|s| matches!(s, tiny_skia::PathSegment::CubicTo(..)))
+        .count();
+    // 12 initial intervals x 2 sides = 12 per side; seg0 [0.3,0.5] splits both (+2) and seg1 [0.5,0.7] inner splits (+1) => >= 15 cubics.
+    assert!(
+        cubics >= 15,
+        "expected seg1 [0.5,0.7] inner side to subdivide under |B'(0.5)| tolerance, got {cubics} cubics"
+    );
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
 }

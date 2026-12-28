@@ -1,5 +1,6 @@
 mod bake;
 pub(super) mod deps;
+pub(super) mod fig_write;
 mod invalidation;
 pub(super) mod list_entry;
 pub(super) mod list_key;

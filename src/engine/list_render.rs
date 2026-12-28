@@ -6,8 +6,8 @@ use crate::assets::WorkspaceAssetStore;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileSection;
 use crate::ir::{
-    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, ResolvedRenderBackend, ThemeOverlay,
-    extend_diagnostics_dedup,
+    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, NodeId, ResolvedRenderBackend,
+    SourceSpan, ThemeOverlay, extend_diagnostics_dedup,
 };
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -27,10 +27,12 @@ use super::cache::list_store::{
     CacheHit, LookupOutcome, StoreOutcome, cache_corrupt_diag, cache_stale_diag,
     cache_unavailable_diag, lookup_list_entry, store_list_entry,
 };
+use super::compile::CompiledForRender;
 use super::filter::{enforce_frame_surface_limits, validate_render_request};
 use super::load::is_fig_path;
 use super::{
-    CompiledFig, DesignEngine, ListCacheMode, ListCacheStatus, RenderRequest, RenderResult,
+    CompiledFig, CompiledFigBytes, DesignEngine, ListCacheMode, ListCacheStatus, RenderRequest,
+    RenderResult,
 };
 
 mod capture;
@@ -84,9 +86,16 @@ struct ColdAkDesignSource {
     canonical: Option<Result<CanonicalCompile, String>>,
 }
 
+struct ColdAkDesignInMemorySource {
+    compiled: CompiledFigBytes,
+    sources: BTreeMap<NodeId, SourceSpan>,
+    fallback_reason: String,
+}
+
 enum ColdSource {
     Fig(Box<ColdFigSource>),
     AkDesign(Box<ColdAkDesignSource>),
+    AkDesignInMemory(Box<ColdAkDesignInMemorySource>),
 }
 
 struct HitRead {
@@ -116,8 +125,10 @@ struct ColdInputs {
     overlay: Option<ThemeOverlay>,
     artifact: CompiledFigArtifact,
     load_diags: Vec<CapabilityDiagnostic>,
-    section: FileSection,
+    section: Option<FileSection>,
+    sources: BTreeMap<NodeId, SourceSpan>,
     canonical: Result<CanonicalCompile, String>,
+    in_memory_fallback: Option<String>,
 }
 
 impl DesignEngine {
@@ -291,37 +302,42 @@ impl DesignEngine {
                 _gpu_prewarm: gpu_prewarm,
             }))
         } else {
-            let (compiled, origin) = if need_trace {
-                let (c, o) = self.compile_fig_artifact_traced(
-                    file,
-                    req.overlay.as_ref(),
-                    req.viewport.as_ref(),
-                    &budget,
-                    peeked,
-                )?;
-                (c, Some(o))
-            } else {
-                let c = self.compile_fig_artifact_with_peeked(
-                    file,
-                    req.overlay.as_ref(),
-                    req.viewport.as_ref(),
-                    &budget,
-                    peeked,
-                )?;
-                (c, None)
-            };
-            let section = self.open_compiled_fig_section(&compiled.artifact, &limits)?;
-            let canonical = origin.map(|origin| match origin {
-                Ok(origin) => self
-                    .canonical_compile(origin, &compiled.artifact, &budget, &limits)
-                    .map_err(|err| format!("failed to finalize canonical compile state: {err}")),
-                Err(incomplete) => Err(format!("incomplete dependency trace: {incomplete}")),
-            });
-            ColdSource::AkDesign(Box::new(ColdAkDesignSource {
-                compiled,
-                section,
-                canonical,
-            }))
+            match self.compile_fig_artifact_for_render(
+                file,
+                req.overlay.as_ref(),
+                req.viewport.as_ref(),
+                &budget,
+                peeked,
+                need_trace,
+            )? {
+                CompiledForRender::OnDisk { compiled, origin } => {
+                    let section = self.open_compiled_fig_section(&compiled.artifact, &limits)?;
+                    let canonical = origin.map(|origin| match origin {
+                        Ok(origin) => self
+                            .canonical_compile(origin, &compiled.artifact, &budget, &limits)
+                            .map_err(|err| {
+                                format!("failed to finalize canonical compile state: {err}")
+                            }),
+                        Err(incomplete) => {
+                            Err(format!("incomplete dependency trace: {incomplete}"))
+                        }
+                    });
+                    ColdSource::AkDesign(Box::new(ColdAkDesignSource {
+                        compiled,
+                        section,
+                        canonical,
+                    }))
+                }
+                CompiledForRender::InMemory {
+                    compiled,
+                    sources,
+                    fallback_reason,
+                } => ColdSource::AkDesignInMemory(Box::new(ColdAkDesignInMemorySource {
+                    compiled,
+                    sources,
+                    fallback_reason,
+                })),
+            }
         };
         Ok(ColdLoaded {
             limits,
@@ -504,16 +520,13 @@ impl DesignEngine {
         )?;
         let asset_store = WorkspaceAssetStore::from_asset_store(inputs.assets);
         let metadata = RequestMemoryBudget::new(MAX_FRAME_METADATA_BYTES);
-        let sources = inputs
-            .canonical
-            .as_ref()
-            .ok()
-            .filter(|c| !c.sources.is_empty())
-            .map(|c| &c.sources);
-        let mut tap = (plan.wants_store() || keep_entry).then(|| EntryTap {
+        let sources = (!inputs.sources.is_empty()).then_some(&inputs.sources);
+        let can_store = plan.wants_store() && inputs.in_memory_fallback.is_none();
+        let mut tap = (can_store || keep_entry).then(|| EntryTap {
             sources,
             metadata: metadata.clone(),
             assets: asset_store.as_asset_store(),
+            collect_images: can_store,
             captured: None,
         });
         let frame = self.draw_resolved_with_limits(
@@ -529,7 +542,7 @@ impl DesignEngine {
         let mut output = frame.output;
         extend_diagnostics_dedup(&mut output.diagnostics, inputs.load_diags);
 
-        if plan.wants_store() {
+        if can_store {
             #[cfg(test)]
             test_hooks::run_before_store();
         }
@@ -539,7 +552,8 @@ impl DesignEngine {
             plan,
             captured,
             inputs.canonical,
-            &inputs.section,
+            inputs.section.as_ref(),
+            inputs.in_memory_fallback,
             &inputs.artifact,
             frame.is_budget_bound,
             output.backend_used,
@@ -567,7 +581,8 @@ impl DesignEngine {
         plan: StorePlan,
         captured: Option<Result<CapturedFrame, EntryCaptureError>>,
         canonical: Result<CanonicalCompile, String>,
-        section: &FileSection,
+        section: Option<&FileSection>,
+        in_memory_fallback: Option<String>,
         artifact: &CompiledFigArtifact,
         is_budget_bound: bool,
         drawn_by: ResolvedRenderBackend,
@@ -587,8 +602,13 @@ impl DesignEngine {
             if !keep_entry {
                 return (None, None);
             }
+            let container = if artifact.path.is_empty() {
+                "<in-memory>".to_owned()
+            } else {
+                artifact.path.clone()
+            };
             let dep = Dependency {
-                path: artifact.path.clone(),
+                path: container.clone(),
                 state: DependencyState::Content {
                     len: artifact.bytes_len as u64,
                     sha256: artifact.sha256.clone(),
@@ -599,7 +619,7 @@ impl DesignEngine {
                 .and_then(|f| {
                     f.assemble(EntryMeta {
                         key: [0u8; 32],
-                        container: artifact.path.clone(),
+                        container,
                         dependencies: vec![dep],
                         drawn_by,
                         artifact: artifact.clone(),
@@ -611,6 +631,20 @@ impl DesignEngine {
                 Err(reason) => (None, Some(reason)),
             }
         };
+
+        if let Some(reason) = in_memory_fallback {
+            let mut diags = Vec::new();
+            if let StorePlan::Store {
+                prior_diag: Some(diag),
+                ..
+            } = plan
+            {
+                diags.push(diag);
+            }
+            diags.push(cache_unavailable_diag(reason));
+            let (e, err) = keep_mem(captured);
+            return (ListCacheStatus::Unavailable, diags, e, err);
+        }
 
         let (key, font_state, prior_diag, is_rebuild) = match plan {
             StorePlan::Off => {
@@ -630,6 +664,13 @@ impl DesignEngine {
         };
 
         let mut diags: Vec<CapabilityDiagnostic> = prior_diag.into_iter().collect();
+        let Some(section) = section else {
+            diags.push(cache_unavailable_diag(
+                "compiled artifact has no on-disk file section",
+            ));
+            let (e, err) = keep_mem(captured);
+            return (ListCacheStatus::Unavailable, diags, e, err);
+        };
         let canonical = match check_store_safety(
             &self.shaper,
             &font_state,
@@ -722,8 +763,10 @@ fn unpack_cold_source(
                 overlay: loaded.overlay,
                 artifact: loaded.artifact,
                 load_diags: load_diagnostics,
-                section: loaded.section,
+                section: Some(loaded.section),
+                sources: BTreeMap::new(),
                 canonical,
+                in_memory_fallback: None,
             })
         }
         ColdSource::AkDesign(ak) => {
@@ -738,15 +781,53 @@ fn unpack_cold_source(
             let (mut doc, assets) =
                 import_fig_for_render(FigImportSource::File(&section), scope, budget, limits)?;
             doc.mark_compiled_from_akdesign();
+            let canonical =
+                canonical.unwrap_or_else(|| Err("dependency trace was not requested".to_owned()));
+            let sources = canonical
+                .as_ref()
+                .map(|c| c.sources.clone())
+                .unwrap_or_default();
             Ok(ColdInputs {
                 doc,
                 assets,
                 overlay: None,
                 artifact: compiled.artifact,
                 load_diags: compiled.diagnostics,
-                section,
-                canonical: canonical
-                    .unwrap_or_else(|| Err("dependency trace was not requested".to_owned())),
+                section: Some(section),
+                sources,
+                canonical,
+                in_memory_fallback: None,
+            })
+        }
+        ColdSource::AkDesignInMemory(mem) => {
+            let ColdAkDesignInMemorySource {
+                compiled,
+                sources,
+                fallback_reason,
+            } = *mem;
+            let CompiledFigBytes {
+                artifact,
+                fig_bytes,
+                guard,
+                diagnostics,
+            } = compiled;
+            let targets = node_id.as_ref().map(std::slice::from_ref);
+            let scope =
+                RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());
+            let (mut doc, assets) =
+                import_fig_for_render(FigImportSource::Bytes(&fig_bytes), scope, budget, limits)?;
+            doc.mark_compiled_from_akdesign();
+            drop((fig_bytes, guard));
+            Ok(ColdInputs {
+                doc,
+                assets,
+                overlay: None,
+                artifact,
+                load_diags: diagnostics,
+                section: None,
+                sources,
+                canonical: Err(fallback_reason.clone()),
+                in_memory_fallback: Some(fallback_reason),
             })
         }
     }
@@ -786,6 +867,9 @@ fn fonts_unchanged(shaper: &crate::text_icons::CosmicTextShaper, expected: &Font
 
 #[cfg(test)]
 mod test_hooks;
+
+#[cfg(test)]
+mod readonly_tests;
 
 #[cfg(test)]
 #[path = "list_render_tests.rs"]

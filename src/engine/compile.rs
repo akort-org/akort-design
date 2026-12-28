@@ -1,21 +1,20 @@
 use std::borrow::Cow;
-use std::io::{BufWriter, Write as _};
+use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use crate::assets::WorkspaceAssetStore;
 use crate::assets::png_budget::enforce_budget_ceiling;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{JailedFs, WorkspaceFs as _};
-use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, LINK_TARGET_MISSING,
-    ParseMode, PreparedRenderData, ThemeOverlay, ViewportSpec, absent_records, assumed_ratios,
-    check_text_fill_color_conflict, extend_diagnostics_dedup, is_file_reference,
+    NodeId, ParseMode, PreparedRenderData, SourceSpan, ThemeOverlay, ViewportSpec, absent_records,
+    assumed_ratios, check_text_fill_color_conflict, extend_diagnostics_dedup, is_file_reference,
     link_target_missing, missing_link_targets, stored_paint_conflict,
 };
 use crate::kiwi::convert::{
-    RenderOnlyDocument, compile_fig_to_writer_with_diagnostics, compile_fig_with_diagnostics,
-    lost_thumbnails, missing_envelope, moved_components, unused_in_slices,
+    RenderOnlyDocument, compile_fig_with_diagnostics, lost_thumbnails, missing_envelope,
+    moved_components, unused_in_slices,
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -28,11 +27,13 @@ use super::cache::deps::{
     Dependency, TraceIncomplete, finalize_canonical_compile, merge_dependency,
     resolve_overlay_with_dep,
 };
+use super::cache::fig_write::{
+    CacheLookupStep, WrittenFig, lookup_cached_fig_or_fallback, write_or_compile_fig_in_memory,
+};
 use super::cache::{
-    BakeContext, artifact_bytes_len, bake_document, build_prepared_render_data, cache_rel_path,
-    compute_invalidation_closure, compute_project_cache_key, lookup_cached_fig,
-    read_cached_diagnostics, view_covers_roots, with_transient_components,
-    write_cached_diagnostics,
+    BakeContext, bake_document, build_prepared_render_data, cache_rel_path,
+    compute_invalidation_closure, compute_project_cache_key, read_cached_diagnostics,
+    view_covers_roots, with_transient_components, write_cached_diagnostics,
 };
 use super::filter::{resolve_target_node_id, validate_render_request};
 use super::load::{apply_effective_theme_to_doc, is_fig_path};
@@ -77,6 +78,18 @@ pub(super) struct DirectRenderInputs {
     pub(super) budget: RequestMemoryBudget,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     _gpu_prewarm: Option<crate::raster::gpu::GpuPrewarm>,
+}
+
+pub(super) enum CompiledForRender {
+    OnDisk {
+        compiled: CompiledFig,
+        origin: Option<Result<CompileOrigin, TraceIncomplete>>,
+    },
+    InMemory {
+        compiled: CompiledFigBytes,
+        sources: BTreeMap<NodeId, SourceSpan>,
+        fallback_reason: String,
+    },
 }
 
 /// The cache slot of one compile, with the jail, limits and budget it runs under.
@@ -414,6 +427,7 @@ impl DesignEngine {
     }
 
     /// Compiles `file` into the design cache and returns the observed inputs alongside the artifact.
+    #[cfg(test)]
     pub(super) fn compile_fig_artifact_traced(
         &self,
         file: &str,
@@ -448,6 +462,19 @@ impl DesignEngine {
         Ok(compiled)
     }
 
+    /// Compiles `file` for rendering, falling back to an in-memory `.fig` if `.akort/design-cache` cannot be written.
+    pub(super) fn compile_fig_artifact_for_render(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<CompiledForRender> {
+        self.compile_fig_artifact_impl_inner(file, overlay, viewport, budget, peeked, trace, true)
+    }
+
     fn compile_fig_artifact_impl(
         &self,
         file: &str,
@@ -457,6 +484,27 @@ impl DesignEngine {
         peeked: &PeekedManifestSnapshot,
         trace: bool,
     ) -> DesignResult<(CompiledFig, Option<Result<CompileOrigin, TraceIncomplete>>)> {
+        match self.compile_fig_artifact_impl_inner(
+            file, overlay, viewport, budget, peeked, trace, false,
+        )? {
+            CompiledForRender::OnDisk { compiled, origin } => Ok((compiled, origin)),
+            CompiledForRender::InMemory { .. } => Err(DesignError::Internal(
+                "in-memory fallback ran when persistence was required".to_owned(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_fig_artifact_impl_inner(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+        allow_in_memory_fallback: bool,
+    ) -> DesignResult<CompiledForRender> {
         let LoadedCompileSource {
             linked,
             eff_overlay,
@@ -483,18 +531,54 @@ impl DesignEngine {
         } = linked;
         // It holds every parsed module, which the compile does not need.
         drop(graph);
-        let origin = traced_deps.map(|deps| {
-            deps.map(|dependencies| CompileOrigin {
-                cache_key: target.cache_key.clone(),
-                dependencies,
-                sources: source_index.node_to_file,
-                appended: appended.clone(),
-            })
-        });
-        let mut compiled =
-            self.compile_document_to_fig_artifact(Cow::Owned(document), &opts, &target)?;
-        compiled.diagnostics.extend(appended);
-        Ok((compiled, origin))
+        let sources = source_index.node_to_file;
+        match self.compile_document_to_fig_artifact_or_memory(
+            Cow::Owned(document),
+            &opts,
+            &target,
+            allow_in_memory_fallback,
+        )? {
+            WrittenFig::OnDisk {
+                artifact,
+                mut diagnostics,
+            } => {
+                let origin = traced_deps.map(|deps| {
+                    deps.map(|dependencies| CompileOrigin {
+                        cache_key: target.cache_key.clone(),
+                        dependencies,
+                        sources,
+                        appended: appended.clone(),
+                    })
+                });
+                diagnostics.extend(appended);
+                Ok(CompiledForRender::OnDisk {
+                    compiled: CompiledFig {
+                        artifact,
+                        diagnostics,
+                    },
+                    origin,
+                })
+            }
+            WrittenFig::InMemory {
+                artifact,
+                fig_bytes,
+                guard,
+                mut diagnostics,
+                fallback_reason,
+            } => {
+                diagnostics.extend(appended);
+                Ok(CompiledForRender::InMemory {
+                    compiled: CompiledFigBytes {
+                        artifact,
+                        fig_bytes,
+                        guard,
+                        diagnostics,
+                    },
+                    sources,
+                    fallback_reason,
+                })
+            }
+        }
     }
 
     /// Under the read lock of the compile, after `open_compiled_fig_section` returned the section that will be imported.
@@ -602,6 +686,27 @@ impl DesignEngine {
         opts: &CompileFigOptions<'_>,
         target: &FigCompileTarget,
     ) -> DesignResult<CompiledFig> {
+        match self.compile_document_to_fig_artifact_or_memory(doc, opts, target, false)? {
+            WrittenFig::OnDisk {
+                artifact,
+                diagnostics,
+            } => Ok(CompiledFig {
+                artifact,
+                diagnostics,
+            }),
+            WrittenFig::InMemory { .. } => Err(DesignError::Internal(
+                "in-memory fallback ran when persistence was required".to_owned(),
+            )),
+        }
+    }
+
+    fn compile_document_to_fig_artifact_or_memory(
+        &self,
+        doc: Cow<'_, AkDesignDocument>,
+        opts: &CompileFigOptions<'_>,
+        target: &FigCompileTarget,
+        allow_in_memory_fallback: bool,
+    ) -> DesignResult<WrittenFig> {
         if !opts.persist_cache {
             return Err(DesignError::Internal(
                 "a `.fig` artifact is always written to the design cache, but the caller asked for no cache write"
@@ -615,54 +720,39 @@ impl DesignEngine {
             budget,
         } = target;
 
-        let hash_buffer = budget.try_reserve(STREAM_CHUNK_BYTES)?;
-        let cached = lookup_cached_fig(fs, cache_key)?;
-        drop(hash_buffer);
-        if let Some(artifact) = cached {
-            let diagnostics = read_cached_diagnostics(fs, cache_key, budget)?;
-            return Ok(CompiledFig {
-                artifact,
-                diagnostics,
-            });
-        }
+        let fallback_reason =
+            match lookup_cached_fig_or_fallback(fs, cache_key, budget, allow_in_memory_fallback)? {
+                CacheLookupStep::Hit {
+                    artifact,
+                    diagnostics,
+                } => {
+                    return Ok(WrittenFig::OnDisk {
+                        artifact,
+                        diagnostics,
+                    });
+                }
+                CacheLookupStep::Miss { fallback_reason } => fallback_reason,
+            };
 
         let FigEncoderInput {
             doc,
             assets,
             prepared,
-            mut diagnostics,
-        } = self.prepare_fig_encoder_input(doc, opts, target)?;
-        let cache_rel = cache_rel_path(cache_key);
-        let _write_buffer = budget.try_reserve(STREAM_CHUNK_BYTES)?;
-        let mut encoded = None;
-        fs.write_atomic_stream(&cache_rel, &mut |file| {
-            let mut out = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
-            let (stream, export_diagnostics) = compile_fig_to_writer_with_diagnostics(
-                doc.as_ref(),
-                assets.as_asset_store(),
-                prepared.as_ref(),
-                &mut out,
-                budget,
-                limits,
-            )?;
-            out.flush()?;
-            encoded = Some(stream);
-            extend_diagnostics_dedup(&mut diagnostics, export_diagnostics);
-            write_cached_diagnostics(fs, cache_key, &diagnostics)?;
-            Ok(())
-        })?;
-        let encoded = encoded.ok_or_else(|| {
-            DesignError::Internal(format!("`{cache_rel}` was written without encoding a file"))
-        })?;
-        Ok(CompiledFig {
-            artifact: CompiledFigArtifact {
-                path: cache_rel,
-                sha256: encoded.sha256,
-                bytes_len: artifact_bytes_len(encoded.bytes_len)?,
-                cache_hit: false,
-            },
             diagnostics,
-        })
+        } = self.prepare_fig_encoder_input(doc, opts, target)?;
+
+        write_or_compile_fig_in_memory(
+            fs,
+            cache_key,
+            doc,
+            assets,
+            prepared,
+            diagnostics,
+            budget,
+            limits,
+            fallback_reason,
+            allow_in_memory_fallback,
+        )
     }
 
     fn compile_document_to_fig_bytes(

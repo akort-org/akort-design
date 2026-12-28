@@ -102,6 +102,7 @@ pub(super) struct EntryTap<'a> {
     pub(super) sources: Option<&'a BTreeMap<NodeId, SourceSpan>>,
     pub(super) metadata: RequestMemoryBudget,
     pub(super) assets: &'a AssetStore,
+    pub(super) collect_images: bool,
     pub(super) captured: Option<Result<CapturedFrame, EntryCaptureError>>,
 }
 
@@ -138,11 +139,19 @@ impl FrameTap for EntryTap<'_> {
                 .metadata
                 .try_reserve(list_bytes.len().saturating_add(nodes_bytes.len()))
                 .map_err(EntryCaptureError::MetadataLimit)?;
-            let images = collect_stored_images(self.assets, image_names)?;
-            let emoji_fonts = if list.uses_emoji_fonts() {
-                Some(installed_emoji_fingerprint().map_err(EntryCaptureError::EmojiFingerprint)?)
+            let (images, emoji_fonts) = if self.collect_images {
+                let images = collect_stored_images(self.assets, image_names)?;
+                let emoji_fonts = if list.uses_emoji_fonts() {
+                    Some(
+                        installed_emoji_fingerprint()
+                            .map_err(EntryCaptureError::EmojiFingerprint)?,
+                    )
+                } else {
+                    None
+                };
+                (images, emoji_fonts)
             } else {
-                None
+                (Vec::new(), None)
             };
             Ok(CapturedFrame {
                 frame,

@@ -764,11 +764,16 @@ impl Default for McpToolResult {
     }
 }
 
+/// Metadata of the compiled or source `.fig` artifact behind a build or render.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CompiledFigArtifact {
+    /// Workspace-relative `.fig` path, or empty for direct `.akdesign` renders and in-memory fallback compiles when `.akort/design-cache` cannot be written.
     pub path: String,
+    /// Lowercase hex SHA-256 of the `.fig` bytes (empty for direct `.akdesign` renders; populated for in-memory fallback compiles).
     pub sha256: String,
+    /// Length in bytes of the `.fig` payload (`0` for direct `.akdesign` renders; populated for in-memory fallback compiles).
     pub bytes_len: usize,
+    /// `true` when an existing cached `.fig` artifact was reused from disk.
     pub cache_hit: bool,
 }
 

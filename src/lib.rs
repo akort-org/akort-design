@@ -173,7 +173,7 @@
 //! [`ErrorCode`] via [`DesignError::code`]. Resource usage is bounded by
 //! [`DesignLimits`] (with a [`DesignLimits::large_file`] profile and immutable
 //! hard ceilings via [`DesignLimits::clamped_to_hard_ceilings`]) and tracked
-//! per request with [`limits::RequestMemoryBudget`] (capped at
+//! per request with [`limits::RequestMemoryBudget`] (by default
 //! [`limits::MAX_PEAK_REQUEST_BYTES`]). Per-image surface caps enforce
 //! [`limits::MAX_RENDER_PIXELS`] on GPU and [`limits::MAX_CPU_RENDER_PIXELS`] on
 //! CPU. Workspace I/O is confined by [`JailedFs`], which rejects traversal
@@ -181,8 +181,9 @@
 //!
 //! Approximations, backend fallbacks, and unsupported Figma constructs are
 //! never swallowed silently; they are returned as structured
-//! [`ir::CapabilityDiagnostic`] records on render, compile, diff, and import
-//! outputs.
+//! [`ir::CapabilityDiagnostic`] records on render, diff, and import outputs. For
+//! compilation use [`DesignEngine::compile_to_fig_reported`], because
+//! [`DesignEngine::compile_to_fig`] returns the artifact alone.
 //!
 //! # Fonts and `OPENPENCIL_FONT_DIRS`
 //!

@@ -35,14 +35,9 @@ jobs:
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
-      ref: ${{ steps.resolve.outputs.ref }}
+      sha: ${{ steps.verify_version.outputs.sha }}
       version: ${{ steps.verify_version.outputs.version }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
-      publish_crates: ${{ steps.channels.outputs.publish_crates }}
-      publish_crates_oidc: ${{ steps.channels.outputs.publish_crates_oidc }}
-      publish_crates_token: ${{ steps.channels.outputs.publish_crates_token }}
-      publish_homebrew: ${{ steps.channels.outputs.publish_homebrew }}
-      publish_aur: ${{ steps.channels.outputs.publish_aur }}
     steps:
       - name: Resolve tag and dry-run mode
         id: resolve
@@ -98,7 +93,7 @@ jobs:
           TAG: ${{ steps.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          VERSION=$(python3 - <<'PY'
+          VERSION=$(python3 -I - <<'PY'
           import tomllib
           with open("Cargo.toml", "rb") as fh:
               data = tomllib.load(fh)
@@ -109,15 +104,45 @@ jobs:
             echo "ERROR: tag '$TAG' does not match Cargo.toml version 'v$VERSION'" >&2
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # Later jobs and reruns use this commit, even if the tag moves.
+          {
+            echo "version=$VERSION"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Detect configured publish channels
-        id: channels
+      - name: Summarize plan
         shell: bash
         env:
           TAG: ${{ steps.resolve.outputs.tag }}
           VERSION: ${{ steps.verify_version.outputs.version }}
           DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release plan"
+            echo "- Tag: \`${TAG:-none, building the selected branch}\` (Cargo.toml version \`$VERSION\`)"
+            echo "- Dry run: \`$DRY_RUN\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  channels:
+    name: Detect publish channels
+    needs: plan
+    # Reads the credentials, so it runs no repository code and never runs in a dry run.
+    if: ${{ needs.plan.outputs.dry_run == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      publish_crates: ${{ steps.channels.outputs.publish_crates }}
+      publish_crates_oidc: ${{ steps.channels.outputs.publish_crates_oidc }}
+      publish_crates_token: ${{ steps.channels.outputs.publish_crates_token }}
+      publish_homebrew: ${{ steps.channels.outputs.publish_homebrew }}
+      publish_aur: ${{ steps.channels.outputs.publish_aur }}
+    steps:
+      - name: Detect configured publish channels
+        id: channels
+        shell: bash
+        env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           CRATES_IO_TRUSTED_PUBLISHING: ${{ vars.CRATES_IO_TRUSTED_PUBLISHING }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -150,9 +175,7 @@ jobs:
             echo "publish_aur=$PUBLISH_AUR"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "## Release plan"
-            echo "- Tag: \`${TAG:-none, building the selected branch}\` (Cargo.toml version \`$VERSION\`)"
-            echo "- Dry run: \`$DRY_RUN\`"
+            echo "## Publish channels"
             echo "- crates.io: \`$PUBLISH_CRATES\` (OIDC: \`$PUBLISH_CRATES_OIDC\`, token: \`$PUBLISH_CRATES_TOKEN\`)"
             echo "- Homebrew tap: \`$PUBLISH_HOMEBREW\`"
             echo "- AUR: \`$PUBLISH_AUR\`"
@@ -206,7 +229,7 @@ jobs:
       - name: Checkout release source
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.ref }}
+          ref: ${{ needs.plan.outputs.sha }}
 
       - name: Install Rust 1.100.1 and target via rustup
         shell: bash
@@ -420,6 +443,7 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   assemble:
@@ -482,12 +506,13 @@ jobs:
           name: release-assets
           path: dist/*
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   release:
     name: Create GitHub release
     needs: [plan, assemble]
-    if: ${{ needs.plan.outputs.dry_run != 'true' }}
+    if: ${{ needs.plan.outputs.dry_run == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -501,10 +526,11 @@ jobs:
           name: release-assets
           path: dist
 
-      - name: Verify checksums and refuse existing release
+      - name: Verify checksums and tag commit
         shell: bash
         env:
           TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ needs.plan.outputs.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -513,32 +539,11 @@ jobs:
             cd dist
             sha256sum -c SHA256SUMS.txt
           )
-          set +e
-          VIEW_OUT=$(gh release view "$TAG" 2>&1)
-          VIEW_RC=$?
-          set -e
-          if [ "$VIEW_RC" -eq 0 ]; then
-            echo "ERROR: GitHub release '$TAG' already exists; refusing to overwrite." >&2
+          TAG_SHA=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+          if [ "$TAG_SHA" != "$SHA" ]; then
+            echo "ERROR: tag '$TAG' now points to $TAG_SHA, but the assets were built from $SHA" >&2
             exit 1
           fi
-          if ! printf '%s\n' "$VIEW_OUT" | grep -qi "release not found"; then
-            echo "ERROR: failed to check whether release '$TAG' exists: $VIEW_OUT" >&2
-            exit 1
-          fi
-
-      - name: Create GitHub release
-        shell: bash
-        env:
-          TAG: ${{ needs.plan.outputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh release create "$TAG" \
-            --verify-tag \
-            --title "$TAG" \
-            --generate-notes \
-            dist/*
 
       - name: Measure GitHub source tarball SHA-256
         id: source_sha
@@ -560,9 +565,44 @@ jobs:
           echo "Measured source archive SHA-256: $SOURCE_SHA256"
           echo "source_sha256=$SOURCE_SHA256" >> "$GITHUB_OUTPUT"
 
+      - name: Create or resume GitHub release
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Draft first: a failed upload never becomes public, and a rerun can continue.
+          if VIEW_OUT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
+            IS_DRAFT="$VIEW_OUT"
+          elif printf '%s\n' "$VIEW_OUT" | grep -qi "release not found"; then
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+            IS_DRAFT="true"
+          else
+            echo "ERROR: failed to check whether release '$TAG' exists: $VIEW_OUT" >&2
+            exit 1
+          fi
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh release upload "$TAG" dist/* --clobber
+          fi
+          PUBLISHED="$RUNNER_TEMP/published"
+          rm -rf "$PUBLISHED"
+          mkdir -p "$PUBLISHED"
+          gh release download "$TAG" --dir "$PUBLISHED"
+          if ! diff -r dist "$PUBLISHED"; then
+            echo "ERROR: assets of release '$TAG' differ from this run; refusing to continue." >&2
+            exit 1
+          fi
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh release edit "$TAG" --draft=false
+          else
+            echo "::notice title=Release already published::Release $TAG exists with identical assets; continuing with the publish jobs."
+          fi
+
   publish-crates:
     name: Publish to crates.io
-    needs: [plan, release]
+    needs: [plan, channels, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -570,7 +610,7 @@ jobs:
       id-token: write
     steps:
       - name: Notice skipped crates.io publish
-        if: ${{ needs.plan.outputs.publish_crates != 'true' }}
+        if: ${{ needs.channels.outputs.publish_crates != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -581,13 +621,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout release source
-        if: ${{ needs.plan.outputs.publish_crates == 'true' }}
+        if: ${{ needs.channels.outputs.publish_crates == 'true' }}
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.ref }}
+          ref: ${{ needs.plan.outputs.sha }}
 
       - name: Install Rust 1.100.1 via rustup
-        if: ${{ needs.plan.outputs.publish_crates == 'true' }}
+        if: ${{ needs.channels.outputs.publish_crates == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -597,12 +637,12 @@ jobs:
           cargo +1.100.1 --version
 
       - name: Authenticate with crates.io via OIDC
-        if: ${{ needs.plan.outputs.publish_crates_oidc == 'true' }}
+        if: ${{ needs.channels.outputs.publish_crates_oidc == 'true' }}
         id: crates_auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish crate with OIDC token
-        if: ${{ needs.plan.outputs.publish_crates_oidc == 'true' }}
+        if: ${{ needs.channels.outputs.publish_crates_oidc == 'true' }}
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
@@ -611,7 +651,7 @@ jobs:
           cargo publish --locked
 
       - name: Publish crate with registry token
-        if: ${{ needs.plan.outputs.publish_crates_token == 'true' }}
+        if: ${{ needs.channels.outputs.publish_crates_token == 'true' }}
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -621,14 +661,14 @@ jobs:
 
   publish-homebrew:
     name: Publish to Homebrew tap
-    needs: [plan, release]
+    needs: [plan, channels, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - name: Notice skipped Homebrew publish
-        if: ${{ needs.plan.outputs.publish_homebrew != 'true' }}
+        if: ${{ needs.channels.outputs.publish_homebrew != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -639,20 +679,20 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout release source
-        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        if: ${{ needs.channels.outputs.publish_homebrew == 'true' }}
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.ref }}
+          ref: ${{ needs.plan.outputs.sha }}
 
       - name: Download release checksums
-        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        if: ${{ needs.channels.outputs.publish_homebrew == 'true' }}
         uses: actions/download-artifact@v7
         with:
           name: release-assets
           path: dist
 
       - name: Refresh and verify packaging manifests
-        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        if: ${{ needs.channels.outputs.publish_homebrew == 'true' }}
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -666,7 +706,7 @@ jobs:
           python3 -B scripts/update-packaging.py --check --release --channel homebrew
 
       - name: Checkout akort-org/homebrew-tap
-        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        if: ${{ needs.channels.outputs.publish_homebrew == 'true' }}
         uses: actions/checkout@v6
         with:
           repository: akort-org/homebrew-tap
@@ -675,7 +715,7 @@ jobs:
           persist-credentials: true
 
       - name: Update Formula/akort-design.rb and push
-        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        if: ${{ needs.channels.outputs.publish_homebrew == 'true' }}
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -685,7 +725,7 @@ jobs:
           cp packaging/homebrew/akort-design.rb homebrew-tap/Formula/akort-design.rb
           cd homebrew-tap
           git config user.name "akort-design release bot"
-          git config user.email "actions@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -z "$(git status --porcelain Formula/akort-design.rb)" ]; then
             echo "::notice title=Homebrew formula unchanged::Formula/akort-design.rb is already up to date for v${VERSION}."
             exit 0
@@ -696,14 +736,14 @@ jobs:
 
   publish-aur:
     name: Publish to AUR
-    needs: [plan, release]
+    needs: [plan, channels, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - name: Notice skipped AUR publish
-        if: ${{ needs.plan.outputs.publish_aur != 'true' }}
+        if: ${{ needs.channels.outputs.publish_aur != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -714,20 +754,20 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout release source
-        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        if: ${{ needs.channels.outputs.publish_aur == 'true' }}
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.ref }}
+          ref: ${{ needs.plan.outputs.sha }}
 
       - name: Download release checksums
-        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        if: ${{ needs.channels.outputs.publish_aur == 'true' }}
         uses: actions/download-artifact@v7
         with:
           name: release-assets
           path: dist
 
       - name: Refresh and verify packaging manifests
-        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        if: ${{ needs.channels.outputs.publish_aur == 'true' }}
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -741,7 +781,7 @@ jobs:
           python3 -B scripts/update-packaging.py --check --release --channel aur-bin
 
       - name: Push PKGBUILD and .SRCINFO to AUR
-        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        if: ${{ needs.channels.outputs.publish_aur == 'true' }}
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -763,11 +803,19 @@ jobs:
           chmod 644 "$SSH_DIR/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_aur -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes"
           git clone ssh://aur@aur.archlinux.org/akort-design-bin.git "$AUR_DIR"
-          cp packaging/aur/akort-design-bin/PKGBUILD "$AUR_DIR/PKGBUILD"
+          MAINTAINERS=$(grep -E '^# (Maintainer|Contributor):' "$AUR_DIR/PKGBUILD" || true)
+          if ! printf '%s\n' "$MAINTAINERS" | grep -q '^# Maintainer:'; then
+            echo "ERROR: the AUR package has no '# Maintainer:' line; push the first version by hand (packaging/README.md)" >&2
+            exit 1
+          fi
+          {
+            printf '%s\n' "$MAINTAINERS"
+            grep -vE '^# (Maintainer|Contributor):' packaging/aur/akort-design-bin/PKGBUILD
+          } > "$AUR_DIR/PKGBUILD"
           cp packaging/aur/akort-design-bin/.SRCINFO "$AUR_DIR/.SRCINFO"
           cd "$AUR_DIR"
           git config user.name "akort-design release bot"
-          git config user.email "actions@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -z "$(git status --porcelain PKGBUILD .SRCINFO)" ]; then
             echo "::notice title=AUR package unchanged::akort-design-bin is already up to date for v${VERSION}."
             exit 0

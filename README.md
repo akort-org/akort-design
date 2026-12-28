@@ -88,7 +88,8 @@ nix profile install github:akort-org/akort-design
 Download `akort-design_<VERSION>-1_<amd64|arm64>.deb` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
 
 ```bash
-sudo apt install ./akort-design_<VERSION>-1_amd64.deb
+VERSION=1.0.0 # the release you downloaded
+sudo apt install "./akort-design_${VERSION}-1_amd64.deb"
 ```
 
 ### Fedora / RHEL / openSUSE (`.rpm`)
@@ -96,9 +97,10 @@ sudo apt install ./akort-design_<VERSION>-1_amd64.deb
 Download `akort-design-<VERSION>-1.<x86_64|aarch64>.rpm` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
 
 ```bash
-sudo dnf install ./akort-design-<VERSION>-1.x86_64.rpm
+VERSION=1.0.0 # the release you downloaded
+sudo dnf install "./akort-design-${VERSION}-1.x86_64.rpm"
 # openSUSE:
-sudo zypper install ./akort-design-<VERSION>-1.x86_64.rpm
+sudo zypper install "./akort-design-${VERSION}-1.x86_64.rpm"
 ```
 
 ### Alpine / Gentoo / Void

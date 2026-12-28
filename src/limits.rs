@@ -447,7 +447,7 @@ struct RequestMemoryBudgetInner {
 /// The nodes of a document are not charged, nor their copies in the modules of a split project: some 4 KB for each node and copy,
 /// which for 90,000 nodes is twice what is charged. The number of nodes has a limit of its own.
 ///
-/// Shared, thread-safe RAII memory budget enforcing `MAX_PEAK_REQUEST_BYTES` (512 MiB) across
+/// Shared, thread-safe RAII memory budget with a caller-chosen capacity (default `MAX_PEAK_REQUEST_BYTES`, 512 MiB) across
 /// assets, Kiwi decode/encode, text shaping, rasterization, and pixel diff within one request.
 #[derive(Debug, Clone)]
 pub struct RequestMemoryBudget {

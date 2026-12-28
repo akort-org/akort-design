@@ -155,6 +155,11 @@ def update_manifests(root: Path, version: str, sums: dict[str, str], source_sha2
     validate_version(version, "--version")
     validate_hex(source_sha256, SHA256_RE, 64, "--source-sha256")
     warnings: list[str] = []
+    pending: list[tuple[Path, str]] = []
+
+    def stage(path: Path, content: str) -> None:
+        pending.append((path, content))
+
     if source_sha512 is None:
         alpine_sha512 = ZERO_SHA512
         warnings.append("WARNING: --source-sha512 omitted; wrote 128-zero placeholder in packaging/alpine/APKBUILD")
@@ -174,7 +179,7 @@ def update_manifests(root: Path, version: str, sums: dict[str, str], source_sha2
     for target in HOMEBREW_TARGETS:
         d = sums[target_asset(version, target)]
         text = sub_once(text, hb_target_re(target), lambda m, d=d: f"{m.group(1)}{version}{m.group(3)}{version}{m.group(5)}{d}{m.group(7)}", rel, f"url+sha256[{target}]")
-    atomic_write(root / rel, text)
+    stage(root / rel, text)
 
     rel = "packaging/nix/package.nix"
     text = read_text(root, rel)
@@ -187,31 +192,29 @@ def update_manifests(root: Path, version: str, sums: dict[str, str], source_sha2
             f"WARNING: {rel}: version changed ({old_nix} -> {version}); reset hash and cargoHash to {NIX_FAKE_HASH}. "
             f"Fill with nix-prefetch-url --unpack https://github.com/akort-org/akort-design/archive/refs/tags/v{version}.tar.gz and nix build."
         )
-    atomic_write(root / rel, text)
+    stage(root / rel, text)
 
     old_eb = find_gentoo_ebuild(root)
     crates_body = "\n".join(f"\t{c}" for c in cargo_lock_crates(root))
     text = sub_once(old_eb.read_text(encoding="utf-8"), CRATES_RE, lambda m: f"{m.group(1)}{crates_body}{m.group(3)}", str(old_eb.relative_to(root)), "CRATES", re.MULTILINE | re.DOTALL)
     new_eb = root / f"packaging/gentoo/akort-design-{version}.ebuild"
-    atomic_write(new_eb, text)
-    if old_eb != new_eb:
-        old_eb.unlink()
+    stage(new_eb, text)
 
     rel = "packaging/aur/akort-design/PKGBUILD"
     text = bump(rel, rf"^(pkgver=){VER}$", r"^(pkgrel=)(\d+)$", "1", "pkgver", "pkgrel")
-    atomic_write(root / rel, sub_once(text, rf"^(sha256sums=\('){HEX64}('\))$", lambda m: f"{m.group(1)}{source_sha256}{m.group(3)}", rel, "sha256sums"))
+    stage(root / rel, sub_once(text, rf"^(sha256sums=\('){HEX64}('\))$", lambda m: f"{m.group(1)}{source_sha256}{m.group(3)}", rel, "sha256sums"))
 
     rel = "packaging/aur/akort-design/.SRCINFO"
     text = bump(rel, rf"^(\tpkgver = ){VER}$", r"^(\tpkgrel = )(\d+)$", "1", "pkgver", "pkgrel")
     text = sub_once(text, AUR_SRC_RE, lambda m: f"{m.group(1)}{(m.group(2) + version + m.group(4)) if m.group(2) else ''}{m.group(5)}{version}{m.group(7)}", rel, "source")
-    atomic_write(root / rel, sub_once(text, rf"^(\tsha256sums = ){HEX64}$", lambda m: f"{m.group(1)}{source_sha256}", rel, "sha256sums"))
+    stage(root / rel, sub_once(text, rf"^(\tsha256sums = ){HEX64}$", lambda m: f"{m.group(1)}{source_sha256}", rel, "sha256sums"))
 
     rel = "packaging/aur/akort-design-bin/PKGBUILD"
     text = bump(rel, rf"^(pkgver=){VER}$", r"^(pkgrel=)(\d+)$", "1", "pkgver", "pkgrel")
     for arch, target in AUR_BIN_ARCHES:
         d = sums[target_asset(version, target)]
         text = sub_once(text, rf"^(sha256sums_{arch}=\('){HEX64}('\))$", lambda m, d=d: f"{m.group(1)}{d}{m.group(3)}", rel, f"sha256sums_{arch}")
-    atomic_write(root / rel, text)
+    stage(root / rel, text)
 
     rel = "packaging/aur/akort-design-bin/.SRCINFO"
     text = bump(rel, rf"^(\tpkgver = ){VER}$", r"^(\tpkgrel = )(\d+)$", "1", "pkgver", "pkgrel")
@@ -219,16 +222,21 @@ def update_manifests(root: Path, version: str, sums: dict[str, str], source_sha2
         d = sums[target_asset(version, target)]
         text = sub_once(text, aur_bin_src_re(arch, target), lambda m: f"{m.group(1)}{(m.group(2) + version + m.group(4)) if m.group(2) else ''}{m.group(5)}{version}{m.group(7)}{version}{m.group(9)}", rel, f"source_{arch}")
         text = sub_once(text, rf"^(\tsha256sums_{arch} = ){HEX64}$", lambda m, d=d: f"{m.group(1)}{d}", rel, f"sha256sums_{arch}")
-    atomic_write(root / rel, text)
+    stage(root / rel, text)
 
     rel = "packaging/rpm/akort-design.spec"
-    atomic_write(root / rel, bump(rel, rf"^(Version:\s+){VER}$", r"^(Release:\s+)(\d+)(%\{\?dist\})?$", "1", "Version", "Release"))
+    stage(root / rel, bump(rel, rf"^(Version:\s+){VER}$", r"^(Release:\s+)(\d+)(%\{\?dist\})?$", "1", "Version", "Release"))
     rel = "packaging/alpine/APKBUILD"
     text = bump(rel, rf"^(pkgver=){VER}$", r"^(pkgrel=)(\d+)$", "0", "pkgver", "pkgrel")
-    atomic_write(root / rel, sub_once(text, ALPINE_SUM_RE, lambda m: f"{m.group(1)}{alpine_sha512}{m.group(3)}{version}{m.group(5)}", rel, "sha512sums"))
+    stage(root / rel, sub_once(text, ALPINE_SUM_RE, lambda m: f"{m.group(1)}{alpine_sha512}{m.group(3)}{version}{m.group(5)}", rel, "sha512sums"))
     rel = "packaging/void/template"
     text = bump(rel, rf"^(version=){VER}$", r"^(revision=)(\d+)$", "1", "version", "revision")
-    atomic_write(root / rel, sub_once(text, rf"^(checksum=){HEX64}$", lambda m: f"{m.group(1)}{source_sha256}", rel, "checksum"))
+    stage(root / rel, sub_once(text, rf"^(checksum=){HEX64}$", lambda m: f"{m.group(1)}{source_sha256}", rel, "checksum"))
+    # Every manifest is validated above before the first one is written.
+    for path, content in pending:
+        atomic_write(path, content)
+    if old_eb != new_eb:
+        old_eb.unlink()
     return warnings
 
 
@@ -237,6 +245,7 @@ def check_manifests(root: Path, release: bool = False, channels: set[str] | None
     errors, placeholders = [], []
     expected = cargo_version(root)
     src_sha256s: dict[str, str] = {}
+    pkgrels: dict[str, dict[str, str]] = {}
     bin_sums: dict[str, dict[str, str]] = {"x86_64": {}, "aarch64": {}}
 
     def expect_ver(actual: str, where: str) -> None:
@@ -286,7 +295,7 @@ def check_manifests(root: Path, release: bool = False, channels: set[str] | None
         ):
             text = read_text(root, rel)
             expect_ver(match_once(text, v_re, rel, "pkgver").group(2), f"{rel}:pkgver")
-            match_once(text, r_re, rel, "pkgrel")
+            pkgrels.setdefault(str(Path(rel).parent), {})[rel] = match_once(text, r_re, rel, "pkgrel").group(2)
             if rel.endswith(".SRCINFO"):
                 sm = match_once(text, AUR_SRC_RE, rel, "source")
                 if sm.group(3):
@@ -302,7 +311,7 @@ def check_manifests(root: Path, release: bool = False, channels: set[str] | None
         ):
             text = read_text(root, rel)
             expect_ver(match_once(text, v_re, rel, "pkgver").group(2), f"{rel}:pkgver")
-            match_once(text, r_re, rel, "pkgrel")
+            pkgrels.setdefault(str(Path(rel).parent), {})[rel] = match_once(text, r_re, rel, "pkgrel").group(2)
             for arch, target in AUR_BIN_ARCHES:
                 if rel.endswith(".SRCINFO"):
                     sm = match_once(text, aur_bin_src_re(arch, target), rel, f"source_{arch}")
@@ -332,6 +341,9 @@ def check_manifests(root: Path, release: bool = False, channels: set[str] | None
         src_sha256s[rel] = d
         check_ph(d, ZERO_SHA256, f"{rel}:checksum")
 
+    for rels in pkgrels.values():
+        if len(set(rels.values())) > 1:
+            errors.append(f"pkgrel mismatch: {rels}")
     if len(set(src_sha256s.values())) > 1:
         errors.append(f"source sha256 mismatch across manifests: {src_sha256s}")
     for arch, target in AUR_BIN_ARCHES:
@@ -416,6 +428,22 @@ def run_self_test(repo_root: Path) -> None:
         if len(check_manifests(work, release=True)[0]) != 3:
             fail("self-test [global-release-fail]: expected 3 placeholder errors (2 nix + 1 alpine)")
         expect_error(lambda: validate_channels(["bogus"]), "unknown channel", "bad-channel")
+
+        srcinfo = work / "packaging/aur/akort-design-bin/.SRCINFO"
+        good = srcinfo.read_text(encoding="utf-8")
+        srcinfo.write_text(good.replace("\tpkgrel = 1", "\tpkgrel = 2"), encoding="utf-8")
+        if not any("pkgrel mismatch" in e for e in check_manifests(work, channels={"aur-bin"})[0]):
+            fail("self-test [pkgrel-mismatch]: PKGBUILD and .SRCINFO disagreement was accepted")
+        srcinfo.write_text(good, encoding="utf-8")
+
+        void = work / "packaging/void/template"
+        good = void.read_text(encoding="utf-8")
+        void.write_text(good.replace("checksum=", "checksums="), encoding="utf-8")
+        before = snapshot_tree(work)
+        expect_error(lambda: update_manifests(work, "2.3.5", {target_asset("2.3.5", x): "a" * 64 for x in HOMEBREW_TARGETS}, src_sha256, None), "checksum", "late-failure")
+        if snapshot_tree(work) != before:
+            fail("self-test [late-failure]: a failed update changed files")
+        void.write_text(good, encoding="utf-8")
 
         update_manifests(work, new_ver, parsed, src_sha256, src_sha512)
         snap1 = snapshot_tree(work)

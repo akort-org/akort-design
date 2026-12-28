@@ -92,7 +92,10 @@ struct FigEncoderInput<'a> {
 }
 
 impl DesignEngine {
-    /// Links `file`, bakes layout and shaped text, and writes a content-addressed `.fig` to `.akort/cache/` under a workspace read lock.
+    /// Links `file`, bakes layout and shaped text, and writes a content-addressed `.fig` to `.akort/design-cache/` under a workspace read lock.
+    ///
+    /// Drops the diagnostics; use [`Self::compile_to_fig_reported`] to get them.
+    ///
     /// # Errors
     /// Returns parse, link, validation, limit, codec, or I/O errors.
     pub fn compile_to_fig(

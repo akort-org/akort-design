@@ -188,71 +188,23 @@ detect_target() {
   die "unable to detect Linux C library (expected glibc or musl); set AKORT_DESIGN_TARGET explicitly"
 }
 
-detect_downloader() {
-  if command -v curl >/dev/null 2>&1; then
-    printf '%s\n' "curl"
-    return 0
+# curl is the only downloader: it validates certificates and can refuse a redirect away from https.
+fetch() {
+  url="$1"
+  dest="$2"
+  validate_url "$url"
+  if is_loopback_http_url "$url"; then
+    eff_url=$(curl -fsSL --proto '=http,https' -o "$dest" -w '%{url_effective}' "$url") || die "failed to download $url"
+  else
+    eff_url=$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$dest" -w '%{url_effective}' "$url") || die "failed to download $url"
   fi
-  if command -v wget >/dev/null 2>&1; then
-    if wget --help 2>&1 | grep -q -- '--https-only'; then
-      printf '%s\n' "wget-gnu"
-    else
-      printf '%s\n' "wget-busybox"
-    fi
-    return 0
-  fi
-  die "neither curl nor wget was found; install one to download akort-design"
-}
-
-validate_redirect_headers() {
-  hdr_file="$1"
-  loc_file="${TMP_WORK_DIR}/redirect.locations"
-  awk 'tolower($0) ~ /^[[:space:]]*location:[[:space:]]*/ { sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, ""); sub(/\r$/, ""); print }' "$hdr_file" > "$loc_file"
-  while IFS= read -r loc; do
-    case "$loc" in
-      ''|/*) ;;
-      *) validate_url "$loc" ;;
-    esac
-  done < "$loc_file"
+  validate_url "$eff_url"
 }
 
 resolve_latest_tag() {
-  downloader="$1"
-  base_url="$2"
-  latest_url="${base_url}/releases/latest"
-  validate_url "$latest_url"
-
-  case "$downloader" in
-    curl)
-      if is_loopback_http_url "$latest_url"; then
-        final_url=$(curl -fsSL --proto '=http,https' -o /dev/null -w '%{url_effective}' "$latest_url") || die "failed to resolve latest release from $latest_url"
-      else
-        final_url=$(curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$latest_url") || die "failed to resolve latest release from $latest_url"
-      fi
-      validate_url "$final_url"
-      ;;
-    wget-gnu|wget-busybox)
-      hdr_file="${TMP_WORK_DIR}/latest.headers"
-      wget_rc=0
-      if [ "$downloader" = "wget-gnu" ] && ! is_loopback_http_url "$latest_url"; then
-        wget -S --spider --https-only "$latest_url" >"$hdr_file" 2>&1 || wget_rc=$?
-      else
-        wget -S --spider "$latest_url" >"$hdr_file" 2>&1 || wget_rc=$?
-      fi
-      validate_redirect_headers "$hdr_file"
-      if [ "$wget_rc" -ne 0 ]; then
-        die "failed to resolve latest release from $latest_url"
-      fi
-      final_url=$(awk 'tolower($0) ~ /^[[:space:]]*location:[[:space:]]*/ { sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, ""); sub(/\r$/, ""); last = $0 } END { print last }' "$hdr_file")
-      if [ -z "$final_url" ]; then
-        die "could not find redirect Location header from $latest_url"
-      fi
-      case "$final_url" in
-        /*) final_url="${base_url}${final_url}" ;;
-      esac
-      validate_url "$final_url"
-      ;;
-  esac
+  latest_url="$1/releases/latest"
+  fetch "$latest_url" /dev/null
+  final_url="$eff_url"
 
   clean_url="${final_url%%[\?#]*}"
   case "$clean_url" in
@@ -268,46 +220,6 @@ resolve_latest_tag() {
     die "resolved empty release tag from '$final_url'"
   fi
   printf '%s\n' "$tag"
-}
-
-download_file() {
-  downloader="$1"
-  url="$2"
-  dest="$3"
-  validate_url "$url"
-
-  case "$downloader" in
-    curl)
-      if is_loopback_http_url "$url"; then
-        eff_url=$(curl -fsSL --proto '=http,https' -o "$dest" -w '%{url_effective}' "$url") || die "failed to download $url"
-      else
-        eff_url=$(curl -fsSL --proto '=https' --tlsv1.2 -o "$dest" -w '%{url_effective}' "$url") || die "failed to download $url"
-      fi
-      validate_url "$eff_url"
-      ;;
-    wget-gnu)
-      if is_loopback_http_url "$url"; then
-        hdr_file="${TMP_WORK_DIR}/download.headers"
-        wget_rc=0
-        wget -q -S -O "$dest" "$url" 2>"$hdr_file" || wget_rc=$?
-        validate_redirect_headers "$hdr_file"
-        if [ "$wget_rc" -ne 0 ]; then
-          die "failed to download $url"
-        fi
-      else
-        wget -q --https-only -O "$dest" "$url" || die "failed to download $url"
-      fi
-      ;;
-    wget-busybox)
-      hdr_file="${TMP_WORK_DIR}/download.headers"
-      wget_rc=0
-      wget -q -S -O "$dest" "$url" 2>"$hdr_file" || wget_rc=$?
-      validate_redirect_headers "$hdr_file"
-      if [ "$wget_rc" -ne 0 ]; then
-        die "failed to download $url"
-      fi
-      ;;
-  esac
 }
 
 compute_sha256() {
@@ -429,7 +341,9 @@ main() {
     target=$(detect_target)
   fi
 
-  downloader=$(detect_downloader)
+  if ! command -v curl >/dev/null 2>&1; then
+    die "curl was not found; install it first (Alpine: apk add curl, Debian/Ubuntu: apt install curl)"
+  fi
   if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
     die "neither sha256sum nor shasum was found; cannot verify download integrity"
   fi
@@ -443,7 +357,7 @@ main() {
   TMP_WORK_DIR=$(mktemp -d) || die "failed to create temporary directory"
 
   if [ "$version" = "latest" ]; then
-    tag=$(resolve_latest_tag "$downloader" "$base_url")
+    tag=$(resolve_latest_tag "$base_url")
   else
     case "$version" in
       v*) tag="$version" ;;
@@ -466,8 +380,8 @@ main() {
   archive_path="${TMP_WORK_DIR}/${archive_name}"
 
   printf 'Downloading akort-design %s for %s...\n' "$tag" "$target"
-  download_file "$downloader" "$sums_url" "$sums_path"
-  download_file "$downloader" "$archive_url" "$archive_path"
+  fetch "$sums_url" "$sums_path"
+  fetch "$archive_url" "$archive_path"
 
   verify_sha256 "$archive_path" "$archive_name" "$sums_path"
 
@@ -481,6 +395,9 @@ main() {
   fi
 
   mkdir -p "$install_dir"
+  if [ -d "${install_dir}/akort-design" ]; then
+    die "'${install_dir}/akort-design' is a directory; remove it or pass another --install-dir"
+  fi
   # Stage inside the target directory so the final mv is an atomic same-filesystem rename.
   TMP_INSTALL_BIN=$(mktemp "${install_dir}/.akort-design.tmp.XXXXXX") || die "failed to create staging file in $install_dir"
   cp "$src_bin" "$TMP_INSTALL_BIN"

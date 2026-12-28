@@ -101,7 +101,7 @@ pkg-fmt = "tgz"
 
 [package.metadata.deb]
 name = "akort-design"
-maintainer = "Akort <https://github.com/akort-org>"
+maintainer = "Akort <akort-org@users.noreply.github.com>"
 copyright = "2026, Akort Contributors"
 license-file = ["LICENSE", "0"]
 extended-description = """\

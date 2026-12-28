@@ -29,7 +29,7 @@ Toolchain and build status measured `2026-12-28` (MSRV `1.100.1`):
 
 - **Existing `v1.0.0` tag:** Public tag `v1.0.0` points to commit `835fe6b2`, which does **not** contain `.github/workflows/release.yml` or `packaging/`. The release workflow cannot run from it; the owner must cut a new version tag (e.g. `v1.0.1`) or explicitly decide to move `v1.0.0`.
 - **crates.io immutability:** Published crate versions are permanent (they can only be yanked, never overwritten or deleted).
-- **Tag push vs. `dry_run`:** Pushing any `v*` tag triggers `.github/workflows/release.yml` **for real** (`dry_run=false`). `dry_run` (`default: true`) is only available via `workflow_dispatch`, for the selected branch (no tag) or an existing `vX.Y.Z` tag. The workflow refuses to overwrite an existing GitHub Release.
+- **Tag push vs. `dry_run`:** Pushing any `v*` tag triggers `.github/workflows/release.yml` **for real** (`dry_run=false`). `dry_run` (`default: true`) is only available via `workflow_dispatch`, for the selected branch (no tag) or an existing `vX.Y.Z` tag. If a release run fails part-way, use "Re-run failed jobs": it continues from an existing GitHub Release only if the tag and every asset are identical, and fails otherwise.
 - **Secrets & repository variables** checked by `.github/workflows/release.yml` (any unconfigured publish channel is skipped with a notice):
   - `CARGO_REGISTRY_TOKEN` (secret): crates.io API token fallback.
   - `CRATES_IO_TRUSTED_PUBLISHING=true` (repository variable): switches crates.io publish to OIDC via `rust-lang/crates-io-auth-action` (takes precedence over `CARGO_REGISTRY_TOKEN`). Trusted Publishing can only be configured **after** the crate already exists on crates.io ([crates.io Trusted Publishing docs](https://crates.io/docs/trusted-publishing)).
@@ -90,14 +90,18 @@ Toolchain and build status measured `2026-12-28` (MSRV `1.100.1`):
 - **Publishing:** Automated by `release.yml` (`publish-homebrew`), which runs `update-packaging.py`, validates with `--check --release --channel homebrew`, copies `packaging/homebrew/akort-design.rb` to `Formula/akort-design.rb`, and pushes.
 - **Local verification:**
   ```bash
-  brew audit --strict --online packaging/homebrew/akort-design.rb
-  brew install --formula ./packaging/homebrew/akort-design.rb
-  brew test akort-design
+  # Homebrew refuses formulae given by path, so use a throwaway local tap.
+  brew tap-new --no-git akort-org/local
+  cp packaging/homebrew/akort-design.rb "$(brew --repository akort-org/local)/Formula/"
+  brew audit --strict --online akort-org/local/akort-design
+  brew install akort-org/local/akort-design
+  brew test akort-org/local/akort-design
+  brew untap --force akort-org/local
   ```
 
 ### Arch Linux AUR (`akort-design-bin` and `akort-design`)
 
-- **Setup:** Create an AUR account, generate a dedicated key (`ssh-keygen -t ed25519 -f ~/.ssh/aur`), upload the public key under AUR Account Settings, and test `ssh -T aur@aur.archlinux.org`. Put the private key in GitHub secret `AUR_SSH_PRIVATE_KEY`.
+- **Setup:** Create an AUR account, generate a dedicated key (`ssh-keygen -t ed25519 -f ~/.ssh/aur`), upload the public key under AUR Account Settings, and test `ssh -T aur@aur.archlinux.org`. Put the private key in GitHub secret `AUR_SSH_PRIVATE_KEY`. Push the first `akort-design-bin` by hand with a real `# Maintainer:` line: the workflow keeps that line on every update and stops if there is none.
 - **Automation boundary:** `release.yml` automates **`akort-design-bin` only** (pushes `PKGBUILD` and `.SRCINFO` to `ssh://aur@aur.archlinux.org/akort-design-bin.git` branch `master`, with the `aur.archlinux.org` Ed25519 host key pinned). The source package **`akort-design` is manual**.
 - **Manual submission / update (for `akort-design`, or initial bootstrap):** Replace the placeholder `# Maintainer:` line, test locally, regenerate `.SRCINFO`, and push to `master`:
   ```bash

@@ -735,18 +735,35 @@ pub async fn render_display_list_to_texture_async(
 
 /// [`render_display_list_to_texture_async`] that notes in `outcome` when a memory limit made it retry.
 pub(super) async fn render_display_list_to_texture_reported(
-    mut resources: GpuReplayResources<'_>,
+    resources: GpuReplayResources<'_>,
     dl: &DisplayList,
     target: GpuReplayTarget,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
     outcome: &mut GpuOutcome,
 ) -> DesignResult<PooledTexture> {
+    let cap = resources.ctx.vram_budget().limit_bytes();
+    render_display_list_to_texture_reported_with_cap(
+        resources,
+        dl,
+        target,
+        cap,
+        diagnostics,
+        outcome,
+    )
+    .await
+}
+
+async fn render_display_list_to_texture_reported_with_cap(
+    mut resources: GpuReplayResources<'_>,
+    dl: &DisplayList,
+    target: GpuReplayTarget,
+    cap: u64,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    outcome: &mut GpuOutcome,
+) -> DesignResult<PooledTexture> {
     extend_diagnostics_dedup(diagnostics, dl.diagnostics.iter().cloned());
     let ctx = resources.ctx;
-    let (longest, cap) = (
-        ctx.limits.max_texture_dimension_2d,
-        ctx.vram_budget().limit_bytes(),
-    );
+    let longest = ctx.limits.max_texture_dimension_2d;
     if let Some(forced) = ctx.forced_slices {
         push_diagnostic_dedup_into(diagnostics, forced.diagnostic());
     }
@@ -762,6 +779,7 @@ pub(super) async fn render_display_list_to_texture_reported(
         SupersamplePlan::Inactive => (ReplayAttempt::Single, single.clone()),
         SupersamplePlan::Active(plan) => (ReplayAttempt::Double, plan),
         SupersamplePlan::Refused { limit, actual, max } => {
+            outcome.note_limit(limit);
             let refused = step_diagnostic(Step::Single, &limit_reason(limit, actual, max));
             push_diagnostic_dedup_into(diagnostics, refused);
             (ReplayAttempt::Single, single.clone())

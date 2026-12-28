@@ -249,3 +249,58 @@ fn a_canvas_too_long_for_exact_samples_that_no_cut_shortens_is_reported() {
     let (_, codes) = render(&mut rig, &glass([4097, 24], 4000.0), [4097, 24]);
     assert!(codes.is_empty(), "{codes:?}");
 }
+
+#[test]
+fn initial_vram_refusal_reports_memory_limited_while_edge_refusal_stays_clean() {
+    let Some(mut rig) = Rig::new("initial_vram_refusal_reports_memory_limited") else {
+        return;
+    };
+    const SIZE: [u32; 2] = [120, 90];
+    let dl = list(|b| {
+        let rect = Rect::from_xywh(10.0, 10.0, 100.0, 70.0).unwrap();
+        let path = b
+            .push_tiny_skia_path(&PathBuilder::from_rect(rect))
+            .unwrap();
+        b.push_cmd(fill(path)).unwrap();
+    });
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: SIZE,
+        background: None,
+        rounding: FigmaRounding::Export,
+        look: BlurLook::DEFAULT,
+    };
+    let bare_2x = super::super::slices::bare_frame_bytes(SIZE.map(|s| s * 2));
+    let (mut found, mut outcome) = (Vec::new(), GpuOutcome::Clean);
+    let _tex = futures_executor::block_on(render_display_list_to_texture_reported_with_cap(
+        rig.resources(),
+        &dl,
+        target,
+        bare_2x - 1,
+        &mut found,
+        &mut outcome,
+    ))
+    .unwrap();
+    wait_for_submission(&rig.ctx, None).unwrap();
+    rig.resources().pool.trim();
+    let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["GpuSupersampleFallback"]);
+    assert_eq!(outcome, GpuOutcome::MemoryLimited);
+
+    rig.limit_texture_edge(SIZE[0] * 2 - 1);
+    let (mut found, mut outcome) = (Vec::new(), GpuOutcome::Clean);
+    let _tex = futures_executor::block_on(render_display_list_to_texture_reported(
+        rig.resources(),
+        &dl,
+        target,
+        &mut found,
+        &mut outcome,
+    ))
+    .unwrap();
+    wait_for_submission(&rig.ctx, None).unwrap();
+    rig.resources().pool.trim();
+    let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["GpuSupersampleFallback"]);
+    assert_eq!(outcome, GpuOutcome::Clean);
+}

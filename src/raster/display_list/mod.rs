@@ -37,6 +37,7 @@ pub use commands::{
     StopRange, StrokeSpec,
 };
 pub(crate) use constant_paint::straight_color;
+pub(crate) use copy::{Isolated, Probe, ProbeOutcome};
 pub(in crate::raster) use fading_fills::FadingFill;
 pub use inline_image::InlineImage;
 pub use noise::{NoiseSpec, TextureSpec};

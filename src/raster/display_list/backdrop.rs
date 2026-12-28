@@ -1,12 +1,9 @@
 //! What Figma draws once more behind a glass: the commands below it that touch its box, without any background blur.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::{
-    BooleanExpr, BooleanId, DisplayList, DisplayListBuilder, EffectSource, PaintCmd, PathData,
-    PathFillRule, PathId, ResolvedPaint,
-};
+use super::copy::ResourceCopier;
+use super::{DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, ResolvedPaint};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, Transform2D};
 use crate::limits::RequestMemoryBudget;
@@ -193,10 +190,7 @@ enum Open {
 
 /// Copies commands of one list into another one, with the paths, stops and Booleans they name.
 struct Copier<'l, 'b> {
-    list: &'l DisplayList,
-    builder: &'b mut DisplayListBuilder,
-    paths: BTreeMap<u32, PathId>,
-    booleans: BTreeMap<u32, BooleanId>,
+    resources: ResourceCopier<'l, 'b>,
     /// What the fills of the frames whose clips are still open fill instead of their boxes.
     endless: Option<[f32; 4]>,
     /// The box that cuts all but such fills.
@@ -207,10 +201,7 @@ struct Copier<'l, 'b> {
 impl<'l, 'b> Copier<'l, 'b> {
     fn new(list: &'l DisplayList, builder: &'b mut DisplayListBuilder) -> Self {
         Self {
-            list,
-            builder,
-            paths: BTreeMap::new(),
-            booleans: BTreeMap::new(),
+            resources: ResourceCopier::new(list, builder),
             endless: None,
             cut: None,
             is_cut_open: false,
@@ -224,7 +215,7 @@ impl<'l, 'b> Copier<'l, 'b> {
         below: usize,
         touches: &mut impl FnMut(&PaintCmd) -> bool,
     ) -> DesignResult<()> {
-        let list = self.list;
+        let list = self.resources.list;
         let end = range.end;
         let commands = list.commands.get(..below).ok_or_else(|| {
             DesignError::Internal(format!("a backdrop ends beyond its list, at {below}"))
@@ -265,7 +256,7 @@ impl<'l, 'b> Copier<'l, 'b> {
                 _ => self.open_cut()?,
             }
             let is_blurred = pushed.last().is_some_and(|(_, is_blurred)| *is_blurred);
-            let start = self.builder.commands.len();
+            let start = self.resources.builder.commands.len();
             match cmd {
                 PaintCmd::BeginSubtree { .. }
                 | PaintCmd::EndSubtree
@@ -279,10 +270,12 @@ impl<'l, 'b> Copier<'l, 'b> {
                     pushed.push((start, is_blurred || blurs));
                     self.push(cmd)?;
                     if let Some(prog) = list.progressive_layer_blur(at) {
-                        self.builder.mark_progressive_layer_blur(start, prog)?;
+                        self.resources
+                            .builder
+                            .mark_progressive_layer_blur(start, prog)?;
                     }
                     if let Some(tex) = list.texture_layer(at) {
-                        self.builder.mark_texture_layer(start, tex)?;
+                        self.resources.builder.mark_texture_layer(start, tex)?;
                     }
                 }
                 PaintCmd::PushPassThroughLayer { .. } => {
@@ -299,11 +292,11 @@ impl<'l, 'b> Copier<'l, 'b> {
                 | PaintCmd::PopPassThroughLayer
                 | PaintCmd::PopMaskGroup => {
                     let (from, _) = pushed.pop().ok_or_else(unbalanced)?;
-                    let last = self.builder.commands.last();
+                    let last = self.resources.builder.commands.last();
                     let is_empty =
                         from + 1 == start || matches!(last, Some(PaintCmd::BeginMaskContent));
                     if is_empty {
-                        self.builder.truncate_commands(from);
+                        self.resources.builder.truncate_commands(from);
                     } else {
                         self.push(cmd)?;
                     }
@@ -317,7 +310,7 @@ impl<'l, 'b> Copier<'l, 'b> {
                                 None => self.push(cmd)?,
                             }
                             if run.is_some() {
-                                self.builder.mark_glyph(start)?;
+                                self.resources.builder.mark_glyph(start)?;
                             }
                         }
                     }
@@ -330,10 +323,12 @@ impl<'l, 'b> Copier<'l, 'b> {
         }
         self.close_cut()?;
         for start in faded.into_iter().rev() {
-            if start + 1 == self.builder.commands.len() {
-                self.builder.truncate_commands(start);
+            if start + 1 == self.resources.builder.commands.len() {
+                self.resources.builder.truncate_commands(start);
             } else {
-                self.builder.push_cmd(PaintCmd::PopPassThroughLayer)?;
+                self.resources
+                    .builder
+                    .push_cmd(PaintCmd::PopPassThroughLayer)?;
             }
         }
         Ok(())
@@ -343,8 +338,8 @@ impl<'l, 'b> Copier<'l, 'b> {
         let Some(cut) = self.cut.filter(|_| !self.is_cut_open) else {
             return Ok(());
         };
-        let path = self.builder.push_path(PathData::rect(cut))?;
-        self.builder.push_cmd(PaintCmd::PushClip {
+        let path = self.resources.builder.push_path(PathData::rect(cut))?;
+        self.resources.builder.push_cmd(PaintCmd::PushClip {
             path,
             fill_rule: PathFillRule::NonZero,
             transform: Transform2D::identity(),
@@ -356,7 +351,7 @@ impl<'l, 'b> Copier<'l, 'b> {
 
     fn close_cut(&mut self) -> DesignResult<()> {
         if std::mem::take(&mut self.is_cut_open) {
-            self.builder.push_cmd(PaintCmd::PopClip)?;
+            self.resources.builder.push_cmd(PaintCmd::PopClip)?;
         }
         Ok(())
     }
@@ -374,11 +369,13 @@ impl<'l, 'b> Copier<'l, 'b> {
         };
         if *opacity < 1.0 {
             self.close_cut()?;
-            faded.push(self.builder.commands.len());
-            self.builder.push_cmd(PaintCmd::PushPassThroughLayer {
-                opacity: *opacity,
-                roi_scene_bounds: None,
-            })?;
+            faded.push(self.resources.builder.commands.len());
+            self.resources
+                .builder
+                .push_cmd(PaintCmd::PushPassThroughLayer {
+                    opacity: *opacity,
+                    roi_scene_bounds: None,
+                })?;
         }
         Ok(())
     }
@@ -396,96 +393,36 @@ impl<'l, 'b> Copier<'l, 'b> {
             if self.endless.is_some() {
                 *transform = Transform2D::identity();
             }
-            *path = self.builder.push_path(PathData::rect(square))?;
-            self.paint(paint)?;
+            *path = self.resources.builder.push_path(PathData::rect(square))?;
+            self.resources.paint(paint)?;
         }
-        self.builder.push_cmd(new).map(|_| ())
+        self.resources.builder.push_cmd(new).map(|_| ())
     }
 
     fn push(&mut self, cmd: &PaintCmd) -> DesignResult<()> {
         let mut new = cmd.clone();
         match &mut new {
             PaintCmd::FillPath { path, paint, .. } | PaintCmd::StrokePath { path, paint, .. } => {
-                *path = self.path(*path)?;
-                self.paint(paint)?;
+                *path = self.resources.path(*path)?;
+                self.resources.paint(paint)?;
             }
-            PaintCmd::PushClip { path, .. } => *path = self.path(*path)?,
+            PaintCmd::PushClip { path, .. } => *path = self.resources.path(*path)?,
             PaintCmd::PushIsolatedLayer { bg_blurs, .. } => bg_blurs.clear(),
             PaintCmd::PushMaskGroup {
                 vector_mask: Some((path, ..)),
                 ..
-            } => *path = self.path(*path)?,
+            } => *path = self.resources.path(*path)?,
             PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } => {
-                match source {
-                    EffectSource::Path { path, .. } | EffectSource::RoundRect { path, .. } => {
-                        *path = self.path(*path)?;
-                    }
-                    EffectSource::SpreadPath {
-                        path, spread_path, ..
-                    } => {
-                        *path = self.path(*path)?;
-                        *spread_path = self.path(*spread_path)?;
-                    }
-                    EffectSource::Boolean(id) => *id = self.boolean(*id)?,
-                }
+                self.resources.effect_source(source)?;
             }
             PaintCmd::FillBoolean { bool_id, paint, .. }
             | PaintCmd::StrokeBoolean { bool_id, paint, .. } => {
-                *bool_id = self.boolean(*bool_id)?;
-                self.paint(paint)?;
+                *bool_id = self.resources.boolean(*bool_id)?;
+                self.resources.paint(paint)?;
             }
             _ => {}
         }
-        self.builder.push_cmd(new).map(|_| ())
-    }
-
-    fn path(&mut self, id: PathId) -> DesignResult<PathId> {
-        if let Some(known) = self.paths.get(&id.0) {
-            return Ok(*known);
-        }
-        let path =
-            self.list.path(id).cloned().ok_or_else(|| {
-                DesignError::Internal(format!("display list has no path {}", id.0))
-            })?;
-        let new = self
-            .builder
-            .push_rounded_path(path, self.list.rounded_rect(id))?;
-        self.paths.insert(id.0, new);
-        if let Some(mut fill) = self.list.fading_fill(id).cloned() {
-            self.paint(&mut fill.gradient)?;
-            self.builder.set_fading_fill(new, fill)?;
-        }
-        Ok(new)
-    }
-
-    fn boolean(&mut self, id: BooleanId) -> DesignResult<BooleanId> {
-        if let Some(known) = self.booleans.get(&id.0) {
-            return Ok(*known);
-        }
-        let mut expr = self.list.boolean(id).cloned().ok_or_else(|| {
-            DesignError::Internal(format!("display list has no boolean expression {}", id.0))
-        })?;
-        let mut left = vec![&mut expr];
-        while let Some(expr) = left.pop() {
-            match expr {
-                BooleanExpr::Leaf { path, .. } => *path = self.path(*path)?,
-                BooleanExpr::Combine { children, .. } => left.extend(children),
-            }
-        }
-        let new = self.builder.push_boolean(expr)?;
-        self.booleans.insert(id.0, new);
-        Ok(new)
-    }
-
-    fn paint(&mut self, paint: &mut ResolvedPaint) -> DesignResult<()> {
-        if let ResolvedPaint::LinearGradient { stops, .. }
-        | ResolvedPaint::RadialGradient { stops, .. }
-        | ResolvedPaint::AngularGradient { stops, .. }
-        | ResolvedPaint::DiamondGradient { stops, .. } = paint
-        {
-            *stops = self.builder.push_stops(self.list.stops(*stops).to_vec())?;
-        }
-        Ok(())
+        self.resources.builder.push_cmd(new).map(|_| ())
     }
 }
 

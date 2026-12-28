@@ -6,8 +6,9 @@ use akort_design::engine::DesignEngine;
 use akort_design::ir::{
     AkDesignDocument, AutoLayout, BlendMode, ColorRgba, ConstraintAxis, Constraints, CornerRadii,
     Effect, EffectKind, LayoutMode, MaskKind, NodeId, NodeKind, NodeRecord, PageMeta, Paint,
-    PaintKind, ResolvedView, SharedStyle, SharedStyleKind, Stroke, Transform2D, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue, ViewportSpec,
+    PaintKind, ResolvedView, RgbaImage, SharedStyle, SharedStyleKind, Stroke, Transform2D,
+    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue, VectorData,
+    ViewportSpec,
 };
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::raster::display_list::live::{LivePatch, RebuildReason, patch_display_list};
@@ -145,6 +146,59 @@ fn record_node_public(
     list
 }
 
+fn render_node_public(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    node_id: &str,
+    scale: f32,
+) -> RgbaImage {
+    let assets = WorkspaceAssetStore::new();
+    let shaper = CosmicTextShaper::new();
+    let icons = LucideIconResolver::new();
+    let opts = RasterOptions {
+        scale,
+        backend: RenderBackend::Cpu,
+        budget: RequestMemoryBudget::new(64 * 1024 * 1024),
+        ..RasterOptions::default()
+    };
+    let rasterizer = Rasterizer::new_with_cosmic_shaper(doc, resolved, &assets, &shaper, &icons);
+    rasterizer
+        .render_node(&NodeId::new(node_id), &opts)
+        .expect("render_node")
+        .image
+}
+
+fn assert_changed_pixels_in_dirty(
+    before: &RgbaImage,
+    after: &RgbaImage,
+    crop: [f32; 4],
+    scale: f32,
+    dirty: [f32; 4],
+    op: &EditOp,
+) {
+    assert_eq!((before.width, before.height), (after.width, after.height));
+    let [crop_x, crop_y, ..] = crop;
+    let px0 = ((dirty[0] - crop_x) * scale).floor() as i64;
+    let py0 = ((dirty[1] - crop_y) * scale).floor() as i64;
+    let px1 = ((dirty[2] - crop_x) * scale).ceil() as i64;
+    let py1 = ((dirty[3] - crop_y) * scale).ceil() as i64;
+    for y in 0..before.height {
+        for x in 0..before.width {
+            let at = ((y * before.width + x) * 4) as usize;
+            if before.pixels[at..at + 4] != after.pixels[at..at + 4] {
+                assert!(
+                    i64::from(x) >= px0
+                        && i64::from(x) < px1
+                        && i64::from(y) >= py0
+                        && i64::from(y) < py1,
+                    "changed pixel ({x}, {y}) at scale {scale} lies outside dirty {dirty:?} \
+                     (px [{px0}..{px1}, {py0}..{py1}], crop {crop:?}) for {op:?}"
+                );
+            }
+        }
+    }
+}
+
 fn check_public_oracle(
     doc: &AkDesignDocument,
     viewport: Option<&ViewportSpec>,
@@ -176,6 +230,18 @@ fn check_public_oracle(
                 PublicListSnapshot::of(&rebuilt),
                 "patched list differs from fresh record_node for {op:?}"
             );
+            for scale in [1.0_f32, 2.0_f32] {
+                let img_before = render_node_public(doc, &resolved, root_id, scale);
+                let img_after = render_node_public(&edited, &edited_resolved, root_id, scale);
+                assert_changed_pixels_in_dirty(
+                    &img_before,
+                    &img_after,
+                    list.crop_bounds,
+                    scale,
+                    dirty,
+                    op,
+                );
+            }
         }
     }
     outcome
@@ -257,6 +323,31 @@ fn live_public_applied_for_all_three_ops() {
         },
     );
     assert!(matches!(fl, LivePatch::Applied { .. }));
+
+    // Open 20x20 frame containing a 10x10 vector whose path extends to x=90.
+    let mut p = make_node("p", NodeKind::Frame, [0.0, 0.0, 256.0, 120.0]);
+    p.fills = vec![solid(0.1, 0.1, 0.1, 1.0)];
+    p.children = vec![NodeId::new("f")];
+    let mut f = make_node("f", NodeKind::Frame, [0.0, 0.0, 20.0, 20.0]);
+    f.opacity = 0.5;
+    f.children = vec![NodeId::new("t")];
+    let mut t = make_node("t", NodeKind::Vector, [5.0, 5.0, 10.0, 10.0]);
+    t.fills = vec![solid(1.0, 1.0, 1.0, 1.0)];
+    t.vector = Some(VectorData {
+        path_commands: vec!["M 0 0 L 90 0 L 90 10 L 0 10 Z".to_owned()],
+        ..VectorData::default()
+    });
+    let vec_doc = build_doc(&["p"], vec![p, f, t]);
+    let vec_op = check_public_oracle(
+        &vec_doc,
+        None,
+        "p",
+        &EditOp::SetOpacity {
+            node: NodeId::new("f"),
+            opacity: 0.7,
+        },
+    );
+    assert!(matches!(vec_op, LivePatch::Applied { .. }));
 }
 
 fn assert_rebuild(

@@ -201,24 +201,6 @@ fn decoded_list_takes_live_patch_identically_to_recorded_list() {
         .resolve_linked_view_scoped(&doc, None, None, &limits, Some(&["root"]))
         .expect("resolve view");
     let asset_store = crate::assets::WorkspaceAssetStore::from_asset_store(assets);
-    let target = crate::raster::resolve_standalone_target(&doc, &resolved, &NodeId::new("root"))
-        .expect("standalone target");
-    let rasterizer = Rasterizer::new_with_cosmic_shaper(
-        &doc,
-        &resolved,
-        &asset_store,
-        engine.shaper(),
-        engine.icons(),
-    );
-    let (mut recorded, _) = record_node_frame(
-        rasterizer.record_inputs(budget.clone()),
-        &target,
-        None,
-        Some(1.0),
-        NodeNotes::Details { sources: None },
-        &metadata,
-    )
-    .expect("record fresh list");
 
     let ops = [
         EditOp::MoveNode {
@@ -237,29 +219,123 @@ fn decoded_list_takes_live_patch_identically_to_recorded_list() {
         },
     ];
 
-    for op in &ops {
-        let p_rec = patch_display_list(&mut recorded, &doc, &resolved, op).expect("patch recorded");
-        let p_dec = patch_display_list(&mut decoded, &doc, &resolved, op).expect("patch decoded");
-        assert!(
-            matches!(p_rec, LivePatch::Applied { .. }),
-            "expected Applied for {op:?}, got {p_rec:?}"
-        );
-        assert_eq!(p_dec, p_rec, "patch outcome mismatch for {op:?}");
-    }
-
+    let peeked = engine.peek_manifest_under_fence().expect("peek manifest");
+    let linked = engine
+        .load_and_link_with_peeked(
+            "main.akdesign",
+            crate::ir::ParseMode::LosslessImport,
+            Some(&budget),
+            &peeked,
+        )
+        .expect("link main.akdesign");
     let head = entry.head().frame;
     let halo_pad = entry.head().halo_pad;
+    let record_fresh = |d: &crate::ir::AkDesignDocument, r: &crate::ir::ResolvedView| {
+        let tgt = crate::raster::resolve_standalone_target(d, r, &NodeId::new("root"))
+            .expect("standalone target");
+        let rast = Rasterizer::new_with_cosmic_shaper(
+            d,
+            r,
+            &asset_store,
+            engine.shaper(),
+            engine.icons(),
+        );
+        let (list, _) = record_node_frame(
+            rast.record_inputs(budget.clone()),
+            &tgt,
+            None,
+            Some(1.0),
+            NodeNotes::Details {
+                sources: Some(&linked.source_index.node_to_file),
+            },
+            &metadata,
+        )
+        .expect("record fresh list");
+        list
+    };
+
+    let mut cur_doc: crate::ir::AkDesignDocument = (*doc).clone();
+    let mut cur_resolved = resolved;
+    let mut applied_count = 0usize;
+    for op in &ops {
+        let p_dec =
+            patch_display_list(&mut decoded, &cur_doc, &cur_resolved, op).expect("patch decoded");
+        let LivePatch::Applied { dirty } = p_dec else {
+            panic!("expected Applied for {op:?}, got {p_dec:?}");
+        };
+        let before_doc = cur_doc.clone();
+        let before_resolved = cur_resolved;
+        crate::edit::apply_to_document(&mut cur_doc, op).expect("apply op to doc");
+        cur_resolved = engine
+            .resolve_linked_view_scoped(&cur_doc, None, None, &limits, Some(&["root"]))
+            .expect("resolve edited view");
+        let fresh = record_fresh(&cur_doc, &cur_resolved);
+
+        assert_eq!(decoded.crop_bounds, fresh.crop_bounds, "crop mismatch for {op:?}");
+        assert_eq!(decoded.commands, fresh.commands, "commands mismatch for {op:?}");
+        assert_eq!(decoded.nodes(), fresh.nodes(), "nodes mismatch for {op:?}");
+        assert_eq!(
+            decoded.node_details(),
+            fresh.node_details(),
+            "details mismatch for {op:?}"
+        );
+        assert_eq!(
+            decoded.clip_scopes(),
+            fresh.clip_scopes(),
+            "clip scopes mismatch for {op:?}"
+        );
+
+        for scale in [1.0_f32, 2.0_f32] {
+            let opts = RasterOptions {
+                scale,
+                budget: budget.clone(),
+                ..RasterOptions::default()
+            };
+            let before_list = record_fresh(&before_doc, &before_resolved);
+            let after_list = record_fresh(&cur_doc, &cur_resolved);
+            let before_frame =
+                render_frame(head, &opts, &asset_store, || Ok(before_list), &|| halo_pad)
+                    .expect("render before");
+            let after_frame =
+                render_frame(head, &opts, &asset_store, || Ok(after_list), &|| halo_pad)
+                    .expect("render after");
+            let [crop_x, crop_y, ..] = decoded.crop_bounds;
+            let px0 = ((dirty[0] - crop_x) * scale).floor() as i64;
+            let py0 = ((dirty[1] - crop_y) * scale).floor() as i64;
+            let px1 = ((dirty[2] - crop_x) * scale).ceil() as i64;
+            let py1 = ((dirty[3] - crop_y) * scale).ceil() as i64;
+            for y in 0..before_frame.image.height {
+                for x in 0..before_frame.image.width {
+                    let at = ((y * before_frame.image.width + x) * 4) as usize;
+                    if before_frame.image.pixels[at..at + 4] != after_frame.image.pixels[at..at + 4]
+                    {
+                        assert!(
+                            i64::from(x) >= px0
+                                && i64::from(x) < px1
+                                && i64::from(y) >= py0
+                                && i64::from(y) < py1,
+                            "changed pixel ({x}, {y}) at scale {scale} outside dirty {dirty:?} for {op:?}"
+                        );
+                    }
+                }
+            }
+        }
+        applied_count += 1;
+    }
+    assert_eq!(applied_count, ops.len());
+
+    let final_fresh = record_fresh(&cur_doc, &cur_resolved);
     let opts = RasterOptions {
         budget: budget.clone(),
         ..RasterOptions::default()
     };
-    let rec_frame = render_frame(head, &opts, &asset_store, || Ok(recorded), &|| halo_pad)
-        .expect("replay patched recorded");
+    let fresh_frame = render_frame(head, &opts, &asset_store, || Ok(final_fresh), &|| halo_pad)
+        .expect("replay fresh recorded");
     let dec_frame = render_frame(head, &opts, &drawn.assets, || Ok(decoded), &|| halo_pad)
         .expect("replay patched decoded");
-    assert_eq!(dec_frame.image.width, rec_frame.image.width);
-    assert_eq!(dec_frame.image.height, rec_frame.image.height);
-    assert_eq!(dec_frame.image.pixels, rec_frame.image.pixels);
+    assert_eq!(dec_frame.image.width, fresh_frame.image.width);
+    assert_eq!(dec_frame.image.height, fresh_frame.image.height);
+    assert_eq!(dec_frame.image.pixels, fresh_frame.image.pixels);
 }
 
 #[test]

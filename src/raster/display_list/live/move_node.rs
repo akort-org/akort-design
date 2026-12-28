@@ -12,6 +12,7 @@ use crate::layout::{
     transformed_rect_aabb,
 };
 use crate::raster::drawn_bounds::drawn_bounds;
+use crate::raster::shadow_box::{Extent, path_box};
 use crate::raster::transforms::subtree_has_unbounded_ink;
 
 use super::super::record_fills::is_visible_paint;
@@ -19,7 +20,7 @@ use super::super::record_scene::has_round_outline;
 use super::super::{DisplayList, NodeProvenance, PaintCmd, ProvenanceId, ResolvedPaint};
 use super::{
     PatchPlan, RebuildReason, VerifiedTarget, check_subtree_range, check_visible_plain_node,
-    is_or_inside_instance, union_bounds,
+    is_or_inside_instance, list_crop_rect, pad_and_clamp_dirty, union_bounds_f64,
 };
 
 const GRID_STEP: f32 = 256.0;
@@ -164,17 +165,30 @@ pub(super) fn plan_move(
         &mut updates.cull,
     )?;
 
-    let mut dirty = union_bounds(
-        moved_states[&ctx.target_idx].old_scene_bounds,
-        moved_states[&ctx.target_idx].new_scene_bounds,
-    );
+    let crop = list_crop_rect(list);
+    let mut dirty_ink = updates.dirty_ink;
     let mut row_updates = Vec::with_capacity(moved_rows.len());
     for &row_idx in &moved_rows {
         let st = &moved_states[&row_idx];
-        dirty = union_bounds(dirty, st.old_scene_bounds);
-        dirty = union_bounds(dirty, st.new_scene_bounds);
+        if !updates.dirty_unknown {
+            dirty_ink = Some(union_bounds_f64(
+                dirty_ink,
+                st.old_scene_bounds.map(f64::from),
+            ));
+            dirty_ink = Some(union_bounds_f64(
+                dirty_ink,
+                st.new_scene_bounds.map(f64::from),
+            ));
+        }
         row_updates.push((row_idx, st.new_ts, st.new_scene_bounds));
     }
+    let dirty = if updates.dirty_unknown {
+        crop
+    } else if let Some(ink) = dirty_ink {
+        pad_and_clamp_dirty(ink, crop)
+    } else {
+        [crop[0], crop[1], crop[0], crop[1]]
+    };
 
     Ok(PatchPlan::Move {
         row_updates,
@@ -190,6 +204,8 @@ struct MoveUpdates {
     transforms: Vec<(usize, Transform2D)>,
     cull: Vec<(usize, Option<[f32; 4]>)>,
     roi: Vec<(usize, Option<[f32; 4]>)>,
+    dirty_ink: Option<[f64; 4]>,
+    dirty_unknown: bool,
 }
 
 fn build_moved_states(
@@ -439,7 +455,10 @@ fn verify_and_plan_moved_commands(
                 }
             }
             PaintCmd::FillPath {
-                transform, paint, ..
+                path,
+                transform,
+                paint,
+                ..
             } => {
                 if !matches!(paint, ResolvedPaint::Solid(_) | ResolvedPaint::Constant(_)) {
                     return Err(RebuildReason::UnprovenNode);
@@ -448,6 +467,15 @@ fn verify_and_plan_moved_commands(
                 let st = &states[&owner_idx];
                 if !transform_bits_eq(*transform, st.old_ts) {
                     return Err(RebuildReason::UnprovenNode);
+                }
+                for ts in [&st.old_ts, &st.new_ts] {
+                    match path_box(list, *path, ts) {
+                        Extent::Known(b) => {
+                            updates.dirty_ink = Some(union_bounds_f64(updates.dirty_ink, b));
+                        }
+                        Extent::Empty => {}
+                        Extent::Unknown => updates.dirty_unknown = true,
+                    }
                 }
                 updates.transforms.push((cmd_idx, st.new_ts));
             }

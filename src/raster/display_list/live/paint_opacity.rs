@@ -7,12 +7,16 @@ use crate::ir::{
     OccurrenceId, Paint, PaintKind, PaintKindDetails, ResolvedStyleSnapshot, ResolvedView,
     binding_covers_field, binding_key, effective_binding, normalize_f32,
 };
+use crate::raster::shadow_box::{Extent, path_box};
 use crate::scene::tree::is_stroke_style_key;
 use crate::variables::resolve::bound_paint_slot;
 
 use super::super::record_fills::is_visible_paint;
 use super::super::{DisplayList, PaintCmd, ResolvedPaint};
-use super::{PatchPlan, RebuildReason, VerifiedTarget, fallback_binding_keys, union_bounds};
+use super::{
+    PatchPlan, RebuildReason, VerifiedTarget, fallback_binding_keys, list_crop_rect,
+    pad_and_clamp_dirty, proven_fill_only_bounds, union_bounds_f64,
+};
 
 const OPACITY_ONE_EPS: f32 = 1e-4;
 
@@ -75,27 +79,12 @@ pub(super) fn plan_opacity(
         return Err(RebuildReason::UnprovenNode);
     }
 
-    let mut dirty = target_row.scene_bounds;
-    if let PaintCmd::BeginSubtree {
-        cull_bounds: Some(bounds),
-        ..
-    } = list.commands[start]
-    {
-        dirty = union_bounds(dirty, bounds);
-    }
-    if let PaintCmd::PushPassThroughLayer {
-        roi_scene_bounds: Some(bounds),
-        ..
-    } = list.commands[layer_cmd]
-    {
-        dirty = union_bounds(dirty, bounds);
-    }
-    for row in list.nodes().iter().skip(ctx.target_idx + 1) {
-        if row.commands.start >= target_row.commands.end {
-            break;
-        }
-        dirty = union_bounds(dirty, row.scene_bounds);
-    }
+    let crop = list_crop_rect(list);
+    let dirty = match proven_fill_only_bounds(list, start..end) {
+        Some(Some(ink)) => pad_and_clamp_dirty(ink, crop),
+        Some(None) => [crop[0], crop[1], crop[0], crop[1]],
+        None => crop,
+    };
 
     Ok(PatchPlan::Opacity {
         row_index: ctx.target_idx,
@@ -193,12 +182,27 @@ pub(super) fn plan_fill(
         }
     }
 
+    let crop = list_crop_rect(list);
+    let dirty = match &list.commands[fill_cmd] {
+        PaintCmd::FillPath {
+            path, transform, ..
+        } => match path_box(list, *path, transform) {
+            Extent::Known(ink) => {
+                let row_box = target_row.scene_bounds.map(f64::from);
+                pad_and_clamp_dirty(union_bounds_f64(Some(ink), row_box), crop)
+            }
+            Extent::Empty => [crop[0], crop[1], crop[0], crop[1]],
+            Extent::Unknown => crop,
+        },
+        _ => crop,
+    };
+
     Ok(PatchPlan::Fill {
         row_index: ctx.target_idx,
         fill_index: index,
         fill_cmd,
         new_color,
-        dirty: target_row.scene_bounds,
+        dirty,
     })
 }
 

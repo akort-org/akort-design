@@ -4,6 +4,7 @@ mod move_node;
 mod paint_opacity;
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use crate::edit::{EditOp, FillValue};
 use crate::error::DesignResult;
@@ -12,6 +13,7 @@ use crate::ir::{
     ProgressiveBlur, ResolvedView, Transform2D,
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
+use crate::raster::shadow_box::{Extent, path_box};
 
 use super::record_scene::blurred_rect_outline;
 use super::{ClipKind, DisplayList, PaintCmd, ProvenanceId, ResolvedPaint};
@@ -541,13 +543,67 @@ pub(super) fn fallback_binding_keys(node: &NodeRecord, occ_id: &OccurrenceId) ->
     keys
 }
 
-pub(super) fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
+const DIRTY_AA_PAD: f64 = 1.0;
+
+pub(super) fn list_crop_rect(list: &DisplayList) -> [f32; 4] {
+    let [x, y, w, h] = list.crop_bounds;
+    [x, y, x + w.max(0.0), y + h.max(0.0)]
+}
+
+pub(super) fn union_bounds_f64(a: Option<[f64; 4]>, b: [f64; 4]) -> [f64; 4] {
+    match a {
+        Some(prev) => [
+            prev[0].min(b[0]),
+            prev[1].min(b[1]),
+            prev[2].max(b[2]),
+            prev[3].max(b[3]),
+        ],
+        None => b,
+    }
+}
+
+/// Expands a proven ink box by 1 scene unit for antialiased edges and clamps it to the list crop.
+pub(super) fn pad_and_clamp_dirty(bounds: [f64; 4], crop: [f32; 4]) -> [f32; 4] {
+    if !bounds.iter().all(|v| v.is_finite()) || !crop.iter().all(|v| v.is_finite()) {
+        return crop;
+    }
+    let x0 = ((bounds[0] - DIRTY_AA_PAD).floor() as f32).max(crop[0]);
+    let y0 = ((bounds[1] - DIRTY_AA_PAD).floor() as f32).max(crop[1]);
+    let x1 = ((bounds[2] + DIRTY_AA_PAD).ceil() as f32).min(crop[2]);
+    let y1 = ((bounds[3] + DIRTY_AA_PAD).ceil() as f32).min(crop[3]);
+    if x0 > x1 || y0 > y1 {
+        return [crop[0], crop[1], crop[0], crop[1]];
+    }
+    [x0, y0, x1, y1]
+}
+
+/// Returns `Some(ink)` only when every draw command in `range` is a `FillPath` with finite bounds; otherwise `None` so callers fall back to the full crop.
+pub(super) fn proven_fill_only_bounds(
+    list: &DisplayList,
+    range: Range<usize>,
+) -> Option<Option<[f64; 4]>> {
+    let mut acc: Option<[f64; 4]> = None;
+    for cmd in list.commands.get(range)? {
+        match cmd {
+            PaintCmd::BeginSubtree { .. }
+            | PaintCmd::EndSubtree
+            | PaintCmd::PushPassThroughLayer { .. }
+            | PaintCmd::PopPassThroughLayer
+            | PaintCmd::PushIsolatedLayer { .. }
+            | PaintCmd::PopIsolatedLayer
+            | PaintCmd::PushClip { .. }
+            | PaintCmd::PopClip => {}
+            PaintCmd::FillPath {
+                path, transform, ..
+            } => match path_box(list, *path, transform) {
+                Extent::Known(b) => acc = Some(union_bounds_f64(acc, b)),
+                Extent::Empty => {}
+                Extent::Unknown => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(acc)
 }
 
 #[cfg(test)]

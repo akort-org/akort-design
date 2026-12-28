@@ -162,3 +162,15 @@ fn a_number_without_a_unit_is_an_error_that_gives_both_forms() {
         }
     }
 }
+
+#[test]
+fn a_number_no_percentage_can_state_gets_the_general_hint() {
+    for value in ["1e-9", "3e38", "4e38", "1e300"] {
+        let Err(DesignError::Parse(found)) = parse(&source("node", value)) else {
+            panic!("`{value}` must be a parse error");
+        };
+        assert_eq!(found.message, "line-height needs a unit", "{value}");
+        let hint = found.hint.expect("hint");
+        assert!(hint.starts_with("expected `auto`"), "{value}: {hint}");
+    }
+}

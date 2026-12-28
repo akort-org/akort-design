@@ -66,7 +66,11 @@ fn a_component_without_a_fill_is_judged_where_it_is_placed() {
 
 #[test]
 fn fills_that_draw_nothing_leave_the_backdrop_unknown() {
-    for fill in ["fill #ffffff visible=false", "fill #ffffff00"] {
+    for fill in [
+        "fill #ffffff visible=false",
+        "fill #ffffff00",
+        "fill linear(#ffffff00 0, #ffffff00 1)",
+    ] {
         assert_none(&component("", &format!("{fill}\n{LIGHT_TEXT}")));
     }
 }
@@ -94,6 +98,22 @@ fn a_fill_from_a_token_or_a_shared_style_is_still_reported() {
     assert_one(&format!("{solid}\n{chip}"), "#eeeeee");
     let gradient = "styles {\npaint \"Surface\" {\nfill linear(#ffffff 0, #eeeeee 1)\n}\n}";
     assert_one(&format!("{gradient}\n{chip}"), "#ffffff");
+}
+
+/// The renderers take a bound colour's own alpha, so a shared fill of opacity 0 is still drawn.
+#[test]
+fn a_shared_fill_whose_token_replaces_its_opacity_is_still_reported() {
+    let shared = "tokens \"T\" {\ncolor paper = #eeeeee\n}\nstyles {\npaint \"Surface\" {\nfill $paper opacity=0\n}\n}";
+    let chip = component("fill=@Surface", LIGHT_TEXT);
+    let found = contrast(&format!("{shared}\n{chip}"));
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn a_stroke_style_is_not_a_backdrop() {
+    let styles = "styles {\npaint \"Outline\" fill=#333333\n}";
+    let chip = component("stroke=@Outline", LIGHT_TEXT);
+    assert_none(&format!("{styles}\n{chip}"));
 }
 
 #[test]

@@ -5,7 +5,7 @@ use crate::ir::{
     AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind,
     ResolvedView, TextPaintSource, TextRun, TextStyle, VariableValue, node_text_paint_source,
 };
-use crate::layout::materialize_node_bindings;
+use crate::layout::{materialize_node_bindings, resolve_occurrence};
 
 pub const WCAG_NORMAL_THRESHOLD: f64 = 4.5;
 pub const WCAG_LARGE_THRESHOLD: f64 = 3.0;
@@ -398,20 +398,36 @@ pub(crate) fn has_unknown_backdrop(
         })
         && !ancestors
             .iter()
-            .any(|(occ, node)| paints_backdrop(occ, node, resolved))
+            .any(|(occ, node)| paints_backdrop(occ, node, doc, resolved))
 }
 
-/// Unlike `resolve_node_fill_stack`, also true for gradients, images and other non-solid fills.
-fn paints_backdrop(occ_id: &OccurrenceId, node: &NodeRecord, resolved: &ResolvedView) -> bool {
-    if resolve_node_fill_stack(occ_id, node, resolved).is_some_and(|fill| fill.a > 0.0) {
+/// Whether the renderers draw any fill of this node. Unlike `resolve_node_fill_stack` this counts
+/// every kind of paint and takes the opacity they use, where a bound colour's alpha replaces it.
+fn paints_backdrop(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> bool {
+    let Some(drawn) = resolve_occurrence(doc, resolved, occ_id, &node.id) else {
         return true;
-    }
-    let painted = PaintedNode::new(occ_id, node, resolved);
-    painted.node.fills.iter().any(|paint| match &paint.kind {
-        PaintKind::Solid { .. } => {
-            solid_paint_color(paint, painted.token_view()).is_some_and(|color| color.a > 0.0)
-        }
-        _ => paint.visible && paint.opacity > 0.0,
+    };
+    let token_alpha = |token: &Option<String>| {
+        let color = token
+            .as_deref()
+            .and_then(|t| lookup_token_color(resolved, t));
+        color.map_or(0.0, |color| color.a)
+    };
+    drawn.node.fills.iter().any(|paint| {
+        let inked = match &paint.kind {
+            PaintKind::Solid { color, token_ref } => color.a > 0.0 || token_alpha(token_ref) > 0.0,
+            kind if !kind.stops().is_empty() => kind
+                .stops()
+                .iter()
+                .any(|stop| stop.color.a > 0.0 || token_alpha(&stop.token_ref) > 0.0),
+            _ => true,
+        };
+        paint.visible && paint.opacity > 0.0 && inked
     })
 }
 
@@ -471,13 +487,13 @@ pub fn resolve_effective_background(
     composite_over(bg_layer, page_bg)
 }
 
-/// Node as the renderers paint it, with occurrence bindings and shared styles applied.
-struct PaintedNode<'a> {
+/// Text node as the renderers paint it, with occurrence bindings and shared styles applied.
+struct PaintedText<'a> {
     node: Cow<'a, NodeRecord>,
     resolved: &'a ResolvedView,
 }
 
-impl<'a> PaintedNode<'a> {
+impl<'a> PaintedText<'a> {
     fn new(occ_id: &OccurrenceId, node: &'a NodeRecord, resolved: &'a ResolvedView) -> Self {
         let source_id = resolved
             .instances
@@ -569,7 +585,7 @@ pub fn resolve_text_foreground(
     node: &NodeRecord,
     resolved: &ResolvedView,
 ) -> Option<ColorRgba> {
-    let painted = PaintedNode::new(occ_id, node, resolved);
+    let painted = PaintedText::new(occ_id, node, resolved);
     painted.with_node_opacity(painted.node_color()?)
 }
 
@@ -580,7 +596,7 @@ pub fn resolve_run_foreground(
     run: &TextRun,
     resolved: &ResolvedView,
 ) -> Option<ColorRgba> {
-    let painted = PaintedNode::new(occ_id, node, resolved);
+    let painted = PaintedText::new(occ_id, node, resolved);
     painted.with_node_opacity(painted.run_color(run_idx, run)?)
 }
 

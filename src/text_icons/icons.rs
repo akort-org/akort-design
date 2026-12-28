@@ -320,6 +320,7 @@ fn close_icon_names(unknown: &str, names: Vec<&'static str>, limit: usize) -> Ve
 
 /// Close means that one name contains the other, or that at most a third of the characters differ.
 fn is_close(query: &str, name: &str) -> bool {
+    let name = &normalize_query(name);
     let (query_len, name_len) = (query.chars().count(), name.chars().count());
     let contained = query_len.min(name_len) >= MIN_CONTAINED_CHARS
         && (name.contains(query) || query.contains(name));
@@ -336,16 +337,17 @@ fn rank_icon_names(
 ) -> Vec<&'static str> {
     let mut ranked: Vec<(u8, usize, &'static str)> = names
         .map(|name| {
-            let tier = if name == query {
+            let lower = normalize_query(name);
+            let tier = if lower == query {
                 0
-            } else if name.starts_with(query) {
+            } else if lower.starts_with(query) {
                 1
-            } else if name.contains(query) {
+            } else if lower.contains(query) {
                 2
             } else {
                 3
             };
-            (tier, levenshtein(query, name), name)
+            (tier, levenshtein(query, &lower), name)
         })
         .collect();
     ranked.sort_unstable();
@@ -408,6 +410,13 @@ mod tests {
         for unknown in ["", "  ", "q", "xq", "qqqqqqqq", "does-not-exist"] {
             assert_eq!(close(unknown), Vec::<&str>::new(), "{unknown}");
         }
+    }
+
+    #[test]
+    fn capitals_in_listed_names_do_not_hide_them() {
+        let listed = vec!["Home", "Bell"];
+        assert_eq!(close_icon_names("Hom", listed.clone(), 3), ["Home"]);
+        assert_eq!(close_icon_names("home", listed, 3), ["Home"]);
     }
 
     #[test]

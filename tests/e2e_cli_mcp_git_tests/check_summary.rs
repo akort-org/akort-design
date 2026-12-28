@@ -30,14 +30,13 @@ fn check_groups_its_warnings_by_rule_and_names_the_lint_command() {
     assert_eq!(lines[0], "OK `d.akdesign`: 0 errors, 3 warnings, 0 info");
     assert_eq!(lines[1].trim(), "2  min-text-size");
     assert_eq!(lines[2].trim(), "1  no-empty-frames");
-    let command = format!("akort-design --root {root} lint d.akdesign");
-    assert!(
-        lines[3].starts_with(&format!("Run `{command}` for details")),
-        "{text}"
-    );
+    // The root is quoted when the temporary directory's path needs it.
+    let hint = lines[3];
+    assert!(hint.starts_with("Run `akort-design --root "), "{text}");
+    assert!(hint.contains(root), "{text}");
+    assert!(hint.contains(" lint d.akdesign` for details"), "{text}");
 
-    let args: Vec<&str> = command.split(' ').skip(1).collect();
-    let listed = run_akort_ok(&args).stdout;
+    let listed = run_akort_ok(&["--root", root, "lint", "d.akdesign"]).stdout;
     assert_eq!(
         listed.matches("[min-text-size] Warning").count(),
         2,

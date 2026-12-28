@@ -198,7 +198,7 @@ fn wp_closed_outer_miter_tilts_outward_by_abs_dh_ds() {
 fn open_and_untested_cases_emit_honest_diagnostics() {
     let st = plain_stroke(16.0);
 
-    // wp-round-cap: round cap remains open and reports approximation.
+    // Tapered round cap keeps an honest diagnostic since only one straight slope was measured.
     let mut round_cap = plain_stroke(16.0);
     round_cap.cap = StrokeCap::Round;
     let out = build(
@@ -212,9 +212,40 @@ fn open_and_untested_cases_emit_honest_diagnostics() {
         out.diagnostics
             .iter()
             .any(|(c, m)| *c == "VariableStrokeWidthApproximated"
-                && m.contains("round or square caps")),
+                && m.contains("tapered round caps")),
         "{:?}",
         out.diagnostics
+    );
+
+    // Flat straight round cap (m = 0) reduces to an exact semicircle with no diagnostic.
+    let flat_round = build(
+        "M 0 24 L 96 24",
+        &round_cap,
+        true,
+        &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 0.5, 0.5, 0)],
+    );
+    assert!(
+        flat_round.diagnostics.is_empty(),
+        "{:?}",
+        flat_round.diagnostics
+    );
+
+    // Square cap remains untested and reports approximation.
+    let mut square_cap = plain_stroke(16.0);
+    square_cap.cap = StrokeCap::Square;
+    let sq_out = build(
+        "M 0 24 L 96 24",
+        &square_cap,
+        true,
+        &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
+    assert!(
+        sq_out
+            .diagnostics
+            .iter()
+            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("square caps")),
+        "{:?}",
+        sq_out.diagnostics
     );
 
     // OUTSIDE alignment is untested: draws natural counterpart with diagnostic.
@@ -460,5 +491,42 @@ fn many_knots_on_one_segment_reserve_both_edge_vecs_and_path_before_growth() {
         roomy.peak_bytes() >= edge_floor + path_bytes,
         "peak_bytes={} < edge_floor({edge_floor}) + path_bytes({path_bytes})",
         roomy.peak_bytes()
+    );
+}
+
+#[test]
+fn wp_round_cap_tapers_narrow_tip_and_bulges_widening_end() {
+    let mut st = plain_stroke(16.0);
+    st.cap = StrokeCap::Round;
+    let out = build(
+        "M 16 24 L 80 24",
+        &st,
+        true,
+        &[wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)],
+    );
+    let VariableWidthResult::Drawn(Some(path)) = out.outline else {
+        panic!("expected drawn outline for wp-round-cap");
+    };
+    let b = path.compute_tight_bounds().unwrap();
+    let want_left = 16.0 - (65.0_f32.sqrt() - 1.0);
+    assert!(
+        (b.left() - want_left).abs() < 1e-3,
+        "narrowing round cap tip should sit at {want_left}, got {}",
+        b.left()
+    );
+    assert!(
+        (b.right() - 96.0).abs() < 1e-3,
+        "widening round cap tip should stay at 96.0, got {}",
+        b.right()
+    );
+    assert!(
+        b.top() < 24.0 - 16.10 && b.top() > 24.0 - 16.15,
+        "widening round cap should bulge above y=8.0 to ~7.8775, got {}",
+        b.top()
+    );
+    assert!(
+        b.bottom() > 24.0 + 16.10 && b.bottom() < 24.0 + 16.15,
+        "widening round cap should bulge below y=40.0 to ~40.1225, got {}",
+        b.bottom()
     );
 }

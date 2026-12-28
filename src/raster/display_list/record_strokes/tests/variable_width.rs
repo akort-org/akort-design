@@ -471,3 +471,46 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
         );
     }
 }
+
+#[test]
+fn widening_round_cap_bounds_hold_cap_bulge_on_line_and_vector() {
+    let points = vec![wp(0.0, 0.25, 0.25, 0), wp(1.0, 1.0, 1.0, 0)];
+    let (doc, mut node) = wp_vector("M 0 0 L 16 0", 16.0, points);
+    node.width = 16.0;
+    node.height = 0.0;
+    node.strokes[0].cap = StrokeCap::Round;
+    let mut doc = doc;
+    doc.nodes.insert(node.id.clone(), node.clone());
+
+    let (dl, _) = record(&doc, &node);
+    let outline = match dl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => dl.path(*path).expect("outline path"),
+        other => panic!("expected FillPath, got {other:?}"),
+    };
+    let [ox0, oy0, ox1, oy1] = outline.bounds;
+    let vbox = stroked_box(&node, [0.0, 0.0, 16.0, 0.0], false);
+    assert!(
+        vbox[0] <= ox0 && vbox[1] <= oy0 && vbox[2] >= ox1 && vbox[3] >= oy1,
+        "vector stroked_box {vbox:?} must enclose outline bounds {:?}",
+        outline.bounds
+    );
+
+    let mut line = node.clone();
+    line.kind = NodeKind::Line;
+    line.width = 32.0;
+    line.vector = None;
+    let mut ldoc = AkDesignDocument::default();
+    ldoc.nodes.insert(line.id.clone(), line.clone());
+    let (ldl, _) = record(&ldoc, &line);
+    let lout = match ldl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => ldl.path(*path).expect("line outline"),
+        other => panic!("expected FillPath, got {other:?}"),
+    };
+    let [lx0, ly0, lx1, ly1] = lout.bounds;
+    let lbox = stroked_box(&line, [0.0, 0.0, 32.0, 0.0], false);
+    assert!(
+        lbox[0] <= lx0 && lbox[1] <= ly0 && lbox[2] >= lx1 && lbox[3] >= ly1,
+        "line stroked_box {lbox:?} must enclose outline bounds {:?}",
+        lout.bounds
+    );
+}

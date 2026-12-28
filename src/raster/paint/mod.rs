@@ -26,7 +26,7 @@ pub use gradients::{sample_sorted_gradient_stops, sort_gradient_stops};
 pub(crate) use offset::{push_join, stroke_outline};
 pub(crate) use pattern::fill_with_cells;
 pub(crate) use strokes::{build_arrow_caps_path_budgeted, build_skia_stroke};
-pub(crate) use variable_width::variable_width_half_extents;
+pub(crate) use variable_width::{variable_width_line_cap_extents, variable_width_round_cap_peak};
 pub(crate) use wavering::{
     StrokeLookResult, active_wave_wiggle, node_has_active_wavering, stroke_look_outline,
     wave_stroke_reach,

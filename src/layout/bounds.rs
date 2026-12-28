@@ -463,14 +463,20 @@ fn line_stroke_expansion(
     let plain_half = weight * 0.5;
     let use_var =
         stroke.dash_pattern.is_empty() && !crate::raster::paint::CapShape::is_head(stroke.cap);
-    let (h_start, h_end, h_max) = node
+    let seg_len = (p1.x - p0.x).hypot(p1.y - p0.y);
+    let (h_max, r_start, p_start, r_end, p_end) = node
         .stroke_look
         .as_deref()
-        .filter(|_| use_var)
+        .filter(|_| use_var && seg_len > 1e-6)
         .and_then(|look| {
-            crate::raster::paint::variable_width_half_extents(&look.width_points, weight)
+            crate::raster::paint::variable_width_line_cap_extents(
+                &look.width_points,
+                weight,
+                seg_len,
+                stroke.cap,
+            )
         })
-        .unwrap_or((plain_half, plain_half, plain_half));
+        .unwrap_or((plain_half, plain_half, plain_half, plain_half, plain_half));
 
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (0.0_f32, 0.0_f32, w, h);
     let mut include = |x: f32, y: f32| {
@@ -485,21 +491,27 @@ fn line_stroke_expansion(
         include(p.x + nx * h_max, p.y + ny * h_max);
         include(p.x - nx * h_max, p.y - ny * h_max);
     }
-    for (tip, ox, oy, radius) in [(p0, -ux, -uy, h_start), (p1, ux, uy, h_end)] {
-        if radius <= 0.0 {
+    for (tip, ox, oy, reach, peak) in [(p0, -ux, -uy, r_start, p_start), (p1, ux, uy, r_end, p_end)]
+    {
+        if reach <= 0.0 && peak <= 0.0 {
             continue;
         }
         match stroke.cap {
             StrokeCap::Round => {
-                include(tip.x - radius, tip.y - radius);
-                include(tip.x + radius, tip.y + radius);
+                for s in [-1.0_f32, 1.0] {
+                    include(tip.x + nx * (s * peak), tip.y + ny * (s * peak));
+                    include(
+                        tip.x + ox * reach + nx * (s * peak),
+                        tip.y + oy * reach + ny * (s * peak),
+                    );
+                }
             }
             StrokeCap::Square => {
                 for s in [-1.0_f32, 1.0] {
-                    include(tip.x + nx * (s * radius), tip.y + ny * (s * radius));
+                    include(tip.x + nx * (s * peak), tip.y + ny * (s * peak));
                     include(
-                        tip.x + ox * radius + nx * (s * radius),
-                        tip.y + oy * radius + ny * (s * radius),
+                        tip.x + ox * reach + nx * (s * peak),
+                        tip.y + oy * reach + ny * (s * peak),
                     );
                 }
             }
@@ -720,9 +732,26 @@ pub(crate) fn stroked_box(node: &NodeRecord, ink: [f32; 4], acute_miter: bool) -
             expand_left = expand_left.max(wave_pad);
         }
         if is_open_path || node.kind == NodeKind::Vector {
+            let round_var_peak = node
+                .stroke_look
+                .as_deref()
+                .filter(|look| {
+                    look.has_variable_width()
+                        && stroke.dash_pattern.is_empty()
+                        && !crate::raster::paint::CapShape::is_head(stroke.cap)
+                })
+                .and_then(|look| {
+                    crate::raster::paint::variable_width_round_cap_peak(
+                        &look.width_points,
+                        stroke.weight,
+                        w.hypot(h),
+                    )
+                })
+                .unwrap_or(0.0);
             let pad = |cap: StrokeCap| match cap {
                 StrokeCap::None => 0.0,
-                StrokeCap::Round | StrokeCap::Square if is_open_path => max_sw * 0.5,
+                StrokeCap::Round if is_open_path => (max_sw * 0.5).max(round_var_peak),
+                StrokeCap::Square if is_open_path => max_sw * 0.5,
                 StrokeCap::Round | StrokeCap::Square => 0.0,
                 // The heads of a line add their own bounds.
                 _ => 0.0,

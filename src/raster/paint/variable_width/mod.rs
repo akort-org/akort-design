@@ -564,6 +564,7 @@ fn push_approximation_diagnostics(
     effective_align: StrokeAlign,
     had_square_cap: bool,
     had_tapered_round_cap: bool,
+    had_zero_length_cap: bool,
     non_empty_contours: usize,
 ) {
     let items = [
@@ -594,6 +595,10 @@ fn push_approximation_diagnostics(
         (
             had_tapered_round_cap,
             "tapered round caps on variable-width strokes are fitted from one straight-line slope; other tapers, curves, and thicker ends are unverified",
+        ),
+        (
+            had_zero_length_cap,
+            "the changing width of a zero-length subpath with round or square caps is approximated as a uniform dot",
         ),
         (
             non_empty_contours > 1,
@@ -712,16 +717,28 @@ pub(crate) fn variable_width_stroke_outline(
     let mut had_non_miter_corner = false;
     let mut had_square_cap = false;
     let mut had_tapered_round_cap = false;
+    let mut had_zero_length_cap = false;
     let mut non_empty_contours = 0usize;
-    let mut had_zero_length_with_cap = false;
 
     for contour in &prepared_contours {
         let segs = &contour.segs;
         let is_closed = contour.is_closed;
         let total_len = contour.total_len;
         if segs.is_empty() || total_len <= POS_EPS {
-            if line_cap != LineCap::Butt {
-                had_zero_length_with_cap = true;
+            if line_cap != LineCap::Butt
+                && let Some(dot) = contour.dot
+            {
+                let h_dot = effective_weight * 0.5 * (profile.eval(0.0) + profile.eval(1.0));
+                if h_dot > 0.0 {
+                    let axis = kurbo::Vec2::new(1.0, 0.0);
+                    for outward in [-axis, axis] {
+                        emit_open_cap(&mut builder, dot, outward, h_dot, 0.0, line_cap)?;
+                    }
+                    non_empty_contours += 1;
+                }
+                if h_dot > 0.0 || profile.max_ascent > 0.0 {
+                    had_zero_length_cap = true;
+                }
             }
             continue;
         }
@@ -848,18 +865,6 @@ pub(crate) fn variable_width_stroke_outline(
         });
     }
 
-    if non_empty_contours == 0 && had_zero_length_with_cap {
-        diagnostics.push((
-            "StrokeLookNotDrawn",
-            "the changing width of this zero-length stroke is ignored; it is an even line"
-                .to_owned(),
-        ));
-        return Ok(VariableWidthOutcome {
-            outline: VariableWidthResult::FallbackEven,
-            diagnostics,
-        });
-    }
-
     push_approximation_diagnostics(
         &mut diagnostics,
         &notes,
@@ -869,6 +874,7 @@ pub(crate) fn variable_width_stroke_outline(
         effective_align,
         had_square_cap,
         had_tapered_round_cap,
+        had_zero_length_cap,
         non_empty_contours,
     );
 

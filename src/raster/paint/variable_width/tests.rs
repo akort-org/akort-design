@@ -530,3 +530,59 @@ fn wp_round_cap_tapers_narrow_tip_and_bulges_widening_end() {
         b.bottom()
     );
 }
+
+#[test]
+fn zero_length_subpath_with_round_cap_draws_dot_and_emits_diagnostic() {
+    let mut round = plain_stroke(10.0);
+    round.cap = StrokeCap::Round;
+    let pts = [wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)];
+
+    // Mixed path: line plus 1-point dot subpath at (20, 20), expected dot radius = 10 * 0.75 = 7.5.
+    let mixed = build("M 0 0 L 40 0 M 20 20 L 20 20", &round, true, &pts);
+    let VariableWidthResult::Drawn(Some(path)) = mixed.outline else {
+        panic!("expected drawn outline for mixed line + dot");
+    };
+    let b = path.compute_tight_bounds().unwrap();
+    assert!(
+        (b.bottom() - 27.5).abs() < 1e-2,
+        "dot at (20,20) with radius 7.5 must reach y=27.5, got {}",
+        b.bottom()
+    );
+    assert!(
+        mixed
+            .diagnostics
+            .iter()
+            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("zero-length")),
+        "expected zero-length dot diagnostic, got {:?}",
+        mixed.diagnostics
+    );
+
+    // Standalone 1-point dot with round cap draws the dot at (20, 20) with radius 7.5.
+    let dot_only = build("M 20 20 L 20 20", &round, true, &pts);
+    let VariableWidthResult::Drawn(Some(dot_path)) = dot_only.outline else {
+        panic!("expected drawn dot outline for standalone zero-length subpath");
+    };
+    let db = dot_path.compute_tight_bounds().unwrap();
+    assert!((db.left() - 12.5).abs() < 1e-2, "left={}", db.left());
+    assert!((db.top() - 12.5).abs() < 1e-2, "top={}", db.top());
+    assert!((db.right() - 27.5).abs() < 1e-2, "right={}", db.right());
+    assert!((db.bottom() - 27.5).abs() < 1e-2, "bottom={}", db.bottom());
+    assert!(
+        dot_only
+            .diagnostics
+            .iter()
+            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("zero-length")),
+        "expected zero-length dot diagnostic, got {:?}",
+        dot_only.diagnostics
+    );
+
+    // Bare MoveTo without any segment draws no dot, matching offset::stroke_outline.
+    let bare = build("M 0 0 L 40 0 M 20 20", &round, true, &pts);
+    let VariableWidthResult::Drawn(Some(bare_path)) = bare.outline else {
+        panic!("expected drawn line");
+    };
+    assert!(
+        bare_path.compute_tight_bounds().unwrap().bottom() < 12.0,
+        "bare MoveTo must not draw a dot at (20, 20)"
+    );
+}

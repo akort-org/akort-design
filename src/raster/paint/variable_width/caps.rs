@@ -164,12 +164,7 @@ pub(crate) fn variable_width_line_cap_extents(
     line_len: f32,
     cap: StrokeCap,
 ) -> Option<(f32, f32, f32, f32, f32)> {
-    if points.is_empty()
-        || !weight.is_finite()
-        || weight <= 0.0
-        || !line_len.is_finite()
-        || line_len <= 1e-6
-    {
+    if points.is_empty() || !weight.is_finite() || weight <= 0.0 || !line_len.is_finite() {
         return None;
     }
     let (profile, _) = WidthProfile::build(points).ok()?;
@@ -178,7 +173,10 @@ pub(crate) fn variable_width_line_cap_extents(
     let (a0, da0) = profile.eval_at(0.0);
     let (a1, da1) = profile.eval_at(1.0);
     let (h0, h1, hmax) = (w * a0, w * a1, w * profile.max_ascent);
-    let (r0, p0, r1, p1) = if cap == StrokeCap::Round {
+    let (r0, p0, r1, p1) = if len <= 1e-6 {
+        let h_dot = 0.5 * (h0 + h1);
+        (h_dot, h_dot, h_dot, h_dot)
+    } else if cap == StrokeCap::Round {
         let m0 = -w * da0 / len;
         let m1 = w * da1 / len;
         (

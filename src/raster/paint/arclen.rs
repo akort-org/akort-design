@@ -132,6 +132,7 @@ pub(super) struct ChordContour {
     pub(super) segs: Vec<ChordSeg>,
     pub(super) is_closed: bool,
     pub(super) total_len: f64,
+    pub(super) dot: Option<Point>,
 }
 
 /// Reserves contour and 32-chord LUT memory up front, then builds parameterized contours.
@@ -188,6 +189,7 @@ pub(super) fn prepare_chord_contours(
                     segs: Vec::with_capacity(cap),
                     is_closed: false,
                     total_len: 0.0,
+                    dot: None,
                 });
                 continue;
             }
@@ -202,6 +204,9 @@ pub(super) fn prepare_chord_contours(
         let Some(contour) = out.last_mut() else {
             continue;
         };
+        if contour.dot.is_none() {
+            contour.dot = Some(start);
+        }
         contour.is_closed |= segment == PathSegment::Close;
         if let Some(cseg) = ChordSeg::new(seg, contour.total_len) {
             contour.total_len += cseg.len;

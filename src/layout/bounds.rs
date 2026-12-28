@@ -467,7 +467,7 @@ fn line_stroke_expansion(
     let (h_max, r_start, p_start, r_end, p_end) = node
         .stroke_look
         .as_deref()
-        .filter(|_| use_var && seg_len > 1e-6)
+        .filter(|_| use_var)
         .and_then(|look| {
             crate::raster::paint::variable_width_line_cap_extents(
                 &look.width_points,

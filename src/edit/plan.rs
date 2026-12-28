@@ -68,7 +68,16 @@ pub(super) fn plan_op(
             instance,
             target_path,
             value,
-        } => plan_override(source, file, instance, target_path, value, doc, syntax, limits),
+        } => plan_override(
+            source,
+            file,
+            instance,
+            target_path,
+            value,
+            doc,
+            syntax,
+            limits,
+        ),
         EditOp::SetToken {
             collection,
             name,
@@ -371,7 +380,11 @@ fn has_bind_directive_covering(ns: &NodeSyntax, field: BindingField) -> bool {
     })
 }
 
-fn header_fill_token_after(ns: &NodeSyntax, rec: &NodeRecord, after_index: usize) -> Option<String> {
+fn header_fill_token_after(
+    ns: &NodeSyntax,
+    rec: &NodeRecord,
+    after_index: usize,
+) -> Option<String> {
     let mut last_tok: Option<String> = None;
     for (i, fs) in ns.fills.iter().enumerate().skip(after_index + 1) {
         let Some(r) = &fs.color else {
@@ -419,8 +432,8 @@ fn plan_move_header_fill_to_body(
         ));
     }
 
-    let key_span =
-        find_attr_key_span(source, file, ns.span.start, value_range, limits).ok_or_else(|| {
+    let key_span = find_attr_key_span(source, file, ns.span.start, value_range, limits)
+        .ok_or_else(|| {
             EditRefusal::InvalidValue("cannot locate header fill attribute".to_owned())
         })?;
     let bytes = source.as_bytes();

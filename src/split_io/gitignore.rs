@@ -82,7 +82,7 @@ fn classify_work_dir_line(raw_line: &[u8]) -> Option<WorkDirRule> {
             backslashes += 1;
             i -= 1;
         }
-        if backslashes % 2 == 0 {
+        if backslashes.is_multiple_of(2) {
             &pattern[..pattern.len() - 1]
         } else {
             pattern

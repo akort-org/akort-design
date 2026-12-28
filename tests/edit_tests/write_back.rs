@@ -583,7 +583,7 @@ fn p1_token_alias_cycles_and_broken_resolution_refused_as_breaks_project() {
     for op in bad_ops {
         let (idx, reason) = expect_refused(
             engine
-                .apply_edits("main.akdesign", &[op.clone()])
+                .apply_edits("main.akdesign", std::slice::from_ref(&op))
                 .expect("apply_edits returns Ok(Refused)"),
         );
         assert_eq!(idx, 0, "op={op:?}");
@@ -621,7 +621,7 @@ fn p1_edit_growing_workspace_past_byte_limit_is_rejected() {
     .expect("engine");
     let input = r#"design "Example" version=1 { artboard id="root" w=16 h=16 { text "a" id="t" w=16 h=16 } }"#;
     write_file(dir.path(), "main.akdesign", input.as_bytes());
-    write_file(dir.path(), "notes.txt", &vec![b'x'; 160]);
+    write_file(dir.path(), "notes.txt", &[b'x'; 160]);
 
     let before_sha = engine
         .render_direct("main.akdesign", Some("root"), &RenderRequest::default())

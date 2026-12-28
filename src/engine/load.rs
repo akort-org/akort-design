@@ -4,6 +4,7 @@ use std::io::{self, Read as _};
 
 use crate::assets::{ValidationMode, WorkspaceAssetStore};
 use crate::error::{DesignError, DesignResult, ParseDiagnostic};
+use crate::fs::is_uncapped_project_file;
 use crate::fs::{FileDigest, FileSection, WorkspaceFs as _};
 use crate::fs_section::design_from_io;
 use crate::ir::{
@@ -26,7 +27,6 @@ use crate::linker::{
     LinkedProject, MANIFEST_FILE, PeekedManifestSnapshot, ProjectGraph, link_project_with_limits,
     load_project_graph_with_limits, parse_manifest_toml, sha256_hex,
 };
-use crate::fs::is_uncapped_project_file;
 
 use super::cache::artifact_bytes_len;
 use super::cache::deps::{

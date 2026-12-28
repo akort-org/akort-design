@@ -119,7 +119,9 @@ pub fn patch_source(
     }
 
     verify_changes_reconstruct(source, &text, &changes).map_err(|msg| {
-        DesignError::Internal(format!("source patch text-change verification failed: {msg}"))
+        DesignError::Internal(format!(
+            "source patch text-change verification failed: {msg}"
+        ))
     })?;
 
     Ok(SourcePatch::Patched { text, changes })

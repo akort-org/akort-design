@@ -299,11 +299,19 @@ fn p2_transactional_replacement_preserves_existing_file_mode() {
         .commit_edit_plan(&plan)
         .expect("commit replacement");
     assert_eq!(
-        fs::metadata(&secret).expect("stat secret").permissions().mode() & 0o777,
+        fs::metadata(&secret)
+            .expect("stat secret")
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
     assert_eq!(
-        fs::metadata(&script).expect("stat script").permissions().mode() & 0o777,
+        fs::metadata(&script)
+            .expect("stat script")
+            .permissions()
+            .mode()
+            & 0o777,
         0o750
     );
 }

@@ -233,13 +233,8 @@ fn decoded_list_takes_live_patch_identically_to_recorded_list() {
     let record_fresh = |d: &crate::ir::AkDesignDocument, r: &crate::ir::ResolvedView| {
         let tgt = crate::raster::resolve_standalone_target(d, r, &NodeId::new("root"))
             .expect("standalone target");
-        let rast = Rasterizer::new_with_cosmic_shaper(
-            d,
-            r,
-            &asset_store,
-            engine.shaper(),
-            engine.icons(),
-        );
+        let rast =
+            Rasterizer::new_with_cosmic_shaper(d, r, &asset_store, engine.shaper(), engine.icons());
         let (list, _) = record_node_frame(
             rast.record_inputs(budget.clone()),
             &tgt,
@@ -271,8 +266,14 @@ fn decoded_list_takes_live_patch_identically_to_recorded_list() {
             .expect("resolve edited view");
         let fresh = record_fresh(&cur_doc, &cur_resolved);
 
-        assert_eq!(decoded.crop_bounds, fresh.crop_bounds, "crop mismatch for {op:?}");
-        assert_eq!(decoded.commands, fresh.commands, "commands mismatch for {op:?}");
+        assert_eq!(
+            decoded.crop_bounds, fresh.crop_bounds,
+            "crop mismatch for {op:?}"
+        );
+        assert_eq!(
+            decoded.commands, fresh.commands,
+            "commands mismatch for {op:?}"
+        );
         assert_eq!(decoded.nodes(), fresh.nodes(), "nodes mismatch for {op:?}");
         assert_eq!(
             decoded.node_details(),

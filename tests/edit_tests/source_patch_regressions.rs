@@ -60,10 +60,7 @@ fn p0_1_comments_are_preserved_or_refused() {
             panic!("expected Patched for commented size= `{src}`, got {res:?}");
         };
         assert_reconstructs(src, &text, &changes);
-        assert!(
-            text.contains("rationale"),
-            "comment vanished from: {text}"
-        );
+        assert!(text.contains("rationale"), "comment vanished from: {text}");
     }
 
     // Narrower edit preserves comments inside override fill blocks (single fill and empty).
@@ -136,9 +133,13 @@ fn p0_1_comments_are_preserved_or_refused() {
 fn resolved_fill_colors(input: &str, node_id: &str) -> Vec<ColorRgba> {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = DesignEngine::new(dir.path()).expect("engine");
-    let module =
-        parse_source_with_limits(input, None, ParseMode::LosslessImport, &DesignLimits::default())
-            .expect("parse");
+    let module = parse_source_with_limits(
+        input,
+        None,
+        ParseMode::LosslessImport,
+        &DesignLimits::default(),
+    )
+    .expect("parse");
     let resolved = engine
         .resolve_linked_view(&module.document, None, None)
         .expect("resolve");
@@ -382,10 +383,9 @@ fn p1_text_change_composition_and_seeded_random() {
     };
     assert_reconstructs(base, &text, &changes);
 
-    let mut expected =
-        parse_source_with_limits(base, None, ParseMode::LosslessImport, &limits)
-            .expect("parse base")
-            .document;
+    let mut expected = parse_source_with_limits(base, None, ParseMode::LosslessImport, &limits)
+        .expect("parse base")
+        .document;
     for op in &seq {
         apply_to_document(&mut expected, op).expect("apply");
     }

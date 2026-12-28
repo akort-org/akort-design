@@ -109,9 +109,7 @@ impl fmt::Display for EditRefusal {
                 write!(f, "token has several declarations: {}", files.join(", "))
             }
             Self::BreaksProject(msg) => write!(f, "edit breaks project linking: {msg}"),
-            Self::CommentInsideValue => {
-                f.write_str("a comment stands inside the value to replace")
-            }
+            Self::CommentInsideValue => f.write_str("a comment stands inside the value to replace"),
         }
     }
 }

@@ -619,7 +619,10 @@ fn p0_3_dirty_encloses_overflowing_vector_stroke_shadow_and_aa() {
                 opacity: 0.7,
             },
         );
-        assert!(matches!(res, LivePatch::Applied { .. }), "{blend:?}: {res:?}");
+        assert!(
+            matches!(res, LivePatch::Applied { .. }),
+            "{blend:?}: {res:?}"
+        );
     }
 
     // Open frame with a stroked + drop-shadowed child whose ink reaches far outside frame bounds.

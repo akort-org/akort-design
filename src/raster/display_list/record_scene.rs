@@ -511,7 +511,7 @@ fn record_layers_and_content(
 
     let mut shape = ShapePath::build(ctx, node, frame.w, frame.h)?;
     let (mut bg_blurs, mut bg_progs) = collect_background_blurs(ctx, node, &mut shape, frame)?;
-    let glasses = collect_glass_effects(ctx, node, &mut shape, frame)?;
+    let glasses = collect_glass_effects(ctx, node, &occ.children, &mut shape, frame)?;
     let has_layer_compositing = layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4;
     let opacity = node.opacity.clamp(0.0, 1.0);
     // Children are stored in page space; `move_page_bounds` moves the bounds of a layer to the scene.

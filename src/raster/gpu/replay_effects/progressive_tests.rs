@@ -338,6 +338,7 @@ fn progressive_layer_sharp_tile_with_glass_matches_slices_whole_and_cpu() {
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })
@@ -408,6 +409,7 @@ fn sharp_children_read_pad_includes_glass_bg_blur_and_texture() {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -542,6 +544,7 @@ fn progressive_layer_sharp_frost_16000_renders_equal_on_gpu_and_cpu() {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -643,6 +646,7 @@ fn progressive_layer_sharp_30_glass_panels_at_4x_renders_equal_on_gpu_and_cpu() 
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })
@@ -777,6 +781,7 @@ fn progressive_layer_sharp_bounded_matches_unlimited_and_preserves_unknown_error
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })

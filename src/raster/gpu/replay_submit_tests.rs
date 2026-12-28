@@ -239,6 +239,7 @@ fn heavy_glass_dl(size: [u32; 2]) -> DisplayList {
                 bevel: 0.2,
                 reflection: 0.2,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -490,6 +491,7 @@ fn redrawn_glass_frost512_splits_within_submit_cap_and_matches_cpu() {
                 bevel: 0.0,
                 reflection: 50.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })

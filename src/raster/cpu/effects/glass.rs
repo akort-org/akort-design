@@ -7,13 +7,18 @@ use tiny_skia::Pixmap;
 use super::backdrop::{Layers, rows};
 use super::{PixelRegion, matching_clip};
 use crate::error::DesignResult;
+use crate::ir::{BlendMode, ColorRgba};
 use crate::raster::coverage::{Passes, Shape};
 use crate::raster::cpu::compositing::SurfaceStack;
 use crate::raster::cpu::replay::path_data;
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
-use crate::raster::display_list::{DisplayList, GlassSpec};
+use crate::raster::display_list::{
+    DisplayList, DisplayListBuilder, GlassSpec, PaintCmd, ResolvedPaint,
+};
 use crate::raster::exact::glass::{
-    GlassLattice, GlassTentTap, GlassTransform, blur_direct_h, blur_direct_v, evaluate_glass_sample,
+    GlassLattice, GlassTentTap, GlassTransform, OutlineMaskField, blur_direct_h, blur_direct_v,
+    blur_mask_direct_h, blur_mask_direct_v, evaluate_glass_sample_with_mask,
+    outline_step_canvas_axes,
 };
 use crate::raster::exact::lattice::TILE_TEXELS;
 use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, fade_seeded, store};
@@ -68,6 +73,27 @@ impl CpuTinySkiaBackend<'_> {
         let lattice = GlassLattice::new(spec.params, f64::from(self.eff_scale));
         let taps_h = lattice.tent_taps();
         let taps_v = lattice.tent_taps_v();
+        let use_outline_mask = !spec.is_rounded_box && spec.params.effective_depth() > 1.0e-9;
+        let mask_cfg = if use_outline_mask {
+            let ml = GlassLattice::new_outline_mask(spec.params, f64::from(self.eff_scale));
+            let mt_h = ml.tent_taps();
+            let mt_v = ml.tent_taps_v();
+            let m_step = outline_step_canvas_axes(spec.params, xform.fwd_linear);
+            let mut b = DisplayListBuilder::new(dl.crop_bounds, None, self.budget.clone())?;
+            let pid = b.push_rounded_path(path.clone(), rounded)?;
+            b.push_cmd(PaintCmd::FillPath {
+                path: pid,
+                fill_rule: spec.fill_rule,
+                transform: spec.transform,
+                node_size: spec.params.size,
+                paint: ResolvedPaint::Solid(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            })?;
+            Some((ml, mt_h, mt_v, m_step, b.finish()))
+        } else {
+            None
+        };
         let on_root = |axis: usize, [lo, hi]: [i64; 2]| {
             corner[axis].saturating_add(lo as i32)..corner[axis].saturating_add(hi as i32)
         };
@@ -137,6 +163,37 @@ impl CpuTinySkiaBackend<'_> {
                     &taps_h,
                     &taps_v,
                 )?;
+                let mask_passes = if let Some((ml, mt_h, mt_v, m_step, m_list)) = mask_cfg.as_ref()
+                {
+                    let mcy = ml.cell_range(i64::from(ty), y_lo..y_hi, m_step[1] + 2.0);
+                    let mhy = ml.half_y_range(mcy.clone(), mt_v);
+                    let mpy = ml.picture_y_range(mhy.clone());
+                    let mcx = ml.cell_range(i64::from(tx), x_lo..x_hi, m_step[0] + 2.0);
+                    let mpx = ml.picture_range(mcx.clone(), mt_h);
+                    if mcx.is_empty()
+                        || mcy.is_empty()
+                        || mhy.is_empty()
+                        || mpx.is_empty()
+                        || mpy.is_empty()
+                    {
+                        None
+                    } else {
+                        let data = self.blur_glass_mask_tile(
+                            m_list,
+                            view,
+                            [tx, ty],
+                            [mcx.clone(), mcy.clone()],
+                            mhy,
+                            [mpx, mpy],
+                            *ml,
+                            mt_h,
+                            mt_v,
+                        )?;
+                        Some((data, [mcx.len(), mcy.len()], [mcx.start, mcy.start], *ml))
+                    }
+                } else {
+                    None
+                };
                 let cell_size = [cell_x.len(), cell_y.len()];
                 let cell_origin = [cell_x.start, cell_y.start];
                 let first_pass = passes.range().start;
@@ -146,7 +203,16 @@ impl CpuTinySkiaBackend<'_> {
                         let lx = (rx - seen[0].start) as usize;
                         out_pixels[ly * out_stride + lx] = passes.mean(|pass| {
                             let cells = &blurred_passes[pass - first_pass];
-                            evaluate_glass_sample(
+                            let mask_field =
+                                mask_passes
+                                    .as_ref()
+                                    .map(|(mp, ms, mo, ml)| OutlineMaskField {
+                                        cells: &mp[pass - first_pass],
+                                        cell_size: *ms,
+                                        cell_origin: *mo,
+                                        lattice: *ml,
+                                    });
+                            evaluate_glass_sample_with_mask(
                                 [rx, ry],
                                 [tx, ty],
                                 pass,
@@ -156,6 +222,7 @@ impl CpuTinySkiaBackend<'_> {
                                 cells,
                                 cell_size,
                                 cell_origin,
+                                mask_field,
                                 rounding,
                             )
                         });
@@ -347,6 +414,76 @@ impl CpuTinySkiaBackend<'_> {
                     cell_h,
                     taps_v,
                     self.rounding,
+                );
+                out.push(blurred);
+            }
+            Ok(())
+        })();
+
+        (self.eff_scale, self.passes, self.visible_rows) = outside;
+        (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
+        self.boolean_cache = boolean;
+        result.map(|()| out)
+    }
+
+    /// Renders and tent-blurs one 512-texel tile of the shape's coverage mask into `u24` RGB height cells.
+    #[allow(clippy::too_many_arguments)]
+    fn blur_glass_mask_tile(
+        &mut self,
+        mask_list: &DisplayList,
+        view: ReplayView,
+        tile: [i32; 2],
+        cells: [Range<i32>; 2],
+        half_y: Range<i32>,
+        pic: [Range<i32>; 2],
+        lattice: GlassLattice,
+        taps_h: &[GlassTentTap],
+        taps_v: &[GlassTentTap],
+    ) -> DesignResult<Vec<Vec<[u8; 4]>>> {
+        let [pic_w, pic_h] = pic.each_ref().map(|r| r.len() as u32);
+        let [cell_w, cell_h] = cells.each_ref().map(|r| r.len());
+        let half_h = half_y.len();
+        let pass_count = self.passes.range().len();
+        let cell_bytes = cell_w
+            .saturating_mul(cell_h)
+            .saturating_mul(pass_count)
+            .saturating_mul(4);
+        let half_bytes = cell_w.saturating_mul(half_h).saturating_mul(4);
+        let _work_res = self.try_reserve_evicting(cell_bytes.saturating_add(half_bytes))?;
+        let mut out = Vec::with_capacity(pass_count);
+        let outside = (self.eff_scale, self.passes, self.visible_rows.take());
+        let strokes = std::mem::take(&mut self.stroke_cache);
+        let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
+        let boolean = self.boolean_cache.take();
+
+        let result = (|| -> DesignResult<()> {
+            for pass in outside.1.range() {
+                let [scale, shift_x] = lattice.placement(i64::from(tile[0]), 0, pass);
+                let [_, shift_y] = lattice.placement(i64::from(tile[1]), 1, pass);
+                let (mut picture, _pic_res) = self.alloc_pixmap_evicting(pic_w, pic_h)?;
+                self.passes = Passes::One(pass);
+                self.eff_scale = (f64::from(outside.0) * scale) as f32;
+                let pic_view = view.placed([scale, shift_x, shift_y], [pic[0].start, pic[1].start]);
+                self.replay_in_box(mask_list, None, &mut picture, pic_view)?;
+                let src = picture.data().as_chunks::<4>().0;
+                let pic_limit = lattice.picture_side() as i32;
+                let half = blur_mask_direct_h(
+                    src,
+                    [pic_w as usize, pic_h as usize],
+                    [pic[0].start, pic[1].start],
+                    [pic_limit, pic_limit],
+                    [cells[0].start, half_y.start],
+                    [cell_w, half_h],
+                    taps_h,
+                );
+                let blurred = blur_mask_direct_v(
+                    &half,
+                    [cell_w, half_h],
+                    half_y.start,
+                    lattice.n_cells as i32,
+                    cells[1].start,
+                    cell_h,
+                    taps_v,
                 );
                 out.push(blurred);
             }

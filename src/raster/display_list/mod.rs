@@ -170,6 +170,8 @@ pub struct GlassSpec {
     pub fill_rule: PathFillRule,
     pub transform: Transform2D,
     pub params: GlassParams,
+    /// True for rounded-rectangle SDF/normal evaluation; false for tent-blurred coverage height-field outlines.
+    pub is_rounded_box: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

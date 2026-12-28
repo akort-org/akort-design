@@ -611,6 +611,7 @@ fn glass_charges_one_tile_only_where_touched_and_expands_root_only_in_blurred_la
             bevel: 0.0,
             reflection: 0.0,
         },
+        is_rounded_box: true,
     };
     let reach = canvas.glass_reach(&spec);
     assert!(reach > 40, "expected reach > 40 canvas texels, got {reach}");
@@ -679,6 +680,7 @@ fn glass_planning_is_linear_for_5k_and_10k_off_canvas_glasses() {
             bevel: 0.0,
             reflection: 0.0,
         },
+        is_rounded_box: true,
     };
 
     let measure = |n: usize| {

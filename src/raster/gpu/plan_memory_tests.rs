@@ -70,6 +70,7 @@ fn glass_effect() -> PaintCmd {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     }

@@ -41,6 +41,49 @@ pub(crate) fn record_boolean_expr(
     }
 }
 
+/// Resolves the closed node-local outline path of a `BooleanOperation` for outline-based effects like `GLASS`.
+pub(crate) fn boolean_outline_path(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    children: &[(OccurrenceId, NodeId)],
+    world_ts: Transform2D,
+    abs_origin: (f32, f32),
+    w: f32,
+    h: f32,
+) -> DesignResult<Option<(super::PathId, PathFillRule)>> {
+    match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
+        BuiltExpr::Expr(expr) => {
+            let bool_id = ctx.builder.push_boolean(expr)?;
+            match stroke_line(ctx, bool_id, world_ts) {
+                Ok(Some(path)) => Ok(Some((ctx.push_skia_path(&path)?, PathFillRule::NonZero))),
+                Ok(None) => Ok(None),
+                Err(problem) => {
+                    ctx.emit_diag(
+                        "GlassEffectApproximated",
+                        node.id.as_str(),
+                        format!("glass effect skipped on Boolean whose outline could not be built: {problem}"),
+                    )?;
+                    Ok(None)
+                }
+            }
+        }
+        BuiltExpr::Empty => Ok(None),
+        BuiltExpr::NoChildren => {
+            let path = match node.vector.as_ref() {
+                Some(vector) => ctx
+                    .build_vector_path_for_node(&vector.path_commands, node.id.as_str())?
+                    .and_then(|p| scale_vector_path_for_node(node, p, w, h)),
+                None => None,
+            };
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let rule = PathFillRule::from_skia(resolve_fill_rule(node));
+            Ok(Some((ctx.push_skia_path(&path)?, rule)))
+        }
+    }
+}
+
 fn build_boolean_expr(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,

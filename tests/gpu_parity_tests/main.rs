@@ -21,6 +21,8 @@ mod glass_effect;
 #[cfg(feature = "gpu")]
 mod glass_review;
 #[cfg(feature = "gpu")]
+mod glass_shapes;
+#[cfg(feature = "gpu")]
 mod large_edges;
 #[cfg(feature = "gpu")]
 mod looks;

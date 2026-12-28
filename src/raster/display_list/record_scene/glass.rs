@@ -2,8 +2,8 @@
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, EffectKind, GlassEffect, NodeKind, NodeRecord, Paint, PaintKind, ProgressiveBlur,
-    Transform2D, is_glass_effect,
+    BlendMode, EffectKind, GlassEffect, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
+    PaintKind, ProgressiveBlur, Transform2D, is_glass_effect,
 };
 use crate::raster::effects::is_upright_glass;
 use crate::raster::exact::glass::GlassParams;
@@ -210,6 +210,7 @@ pub(super) fn settle_content_blurs(
 pub(super) fn collect_glass_effects(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
+    children: &[(OccurrenceId, NodeId)],
     shape: &mut ShapePath,
     frame: NodeFrame,
 ) -> DesignResult<Vec<GlassSpec>> {
@@ -220,20 +221,30 @@ pub(super) fn collect_glass_effects(
     if !has_glass {
         return Ok(Vec::new());
     }
-    let Some((path, fill_rule)) = shape.recorded(ctx)? else {
+    let outline = if node.kind == NodeKind::BooleanOperation {
+        super::super::record_boolean::boolean_outline_path(
+            ctx,
+            node,
+            children,
+            frame.world_ts,
+            frame.abs_origin,
+            frame.w,
+            frame.h,
+        )?
+    } else {
+        shape.recorded(ctx)?
+    };
+    let Some((path, fill_rule)) = outline else {
         return Ok(Vec::new());
     };
+    let is_rounded_box = is_rect_like_kind(node.kind);
     let radii = node.corner_radii;
-    let corner_radii = if node.kind == NodeKind::Ellipse {
-        [frame.w.min(frame.h) * 0.5; 4]
-    } else {
-        [
-            radii.top_left,
-            radii.top_right,
-            radii.bottom_right,
-            radii.bottom_left,
-        ]
-    };
+    let corner_radii = [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ];
     let mut specs = Vec::new();
     for (effect_idx, effect) in node.effects.iter().enumerate() {
         if !effect.visible {
@@ -293,6 +304,7 @@ pub(super) fn collect_glass_effects(
             fill_rule,
             transform: frame.world_ts,
             params,
+            is_rounded_box,
         });
     }
     Ok(specs)
@@ -363,13 +375,20 @@ fn report_glass_approximations(
             ),
         )?;
     }
-    let is_rounded_box = is_rect_like_kind(node.kind) && node.corner_smoothing <= 1e-4;
-    if !is_rounded_box {
+    if !is_rect_like_kind(node.kind) {
         ctx.emit_diag(
             code,
             id,
             format!(
-                "effect {at} (glass) is on a shape other than a rounded box; its SDF and normal are approximated as a rounded box"
+                "effect {at} (glass) is on a non-rounded-box outline; its tent-blurred height field and rim highlight were fitted on one parameter set (gl5-ellipse, gl5-star)"
+            ),
+        )?;
+    } else if node.corner_smoothing > 1e-4 {
+        ctx.emit_diag(
+            code,
+            id,
+            format!(
+                "effect {at} (glass) is on a smooth-corner box; its SDF and normal are approximated as circular corners"
             ),
         )?;
     }

@@ -91,8 +91,8 @@ impl BackdropSummary {
         page.max(cells)
     }
 
-    /// Peak VRAM of one redrawn glass tile (`<= 2n x 2n` picture with nested backdrop layers + `n x 2n` half + `n x n` blurred).
-    fn glass_tile_bytes(self, n_cap: u32) -> u64 {
+    /// Peak VRAM of one redrawn glass tile (`<= 2n x 2n` picture with nested backdrop layers + `n x 2n` half + `n x n` blurred, plus `n x n` outline mask when non-rounded-box).
+    fn glass_tile_bytes(self, n_cap: u32, with_outline_mask: bool) -> u64 {
         let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
         let n = u64::from(n_cap);
         let side = 2 * n;
@@ -104,7 +104,12 @@ impl BackdropSummary {
                 .saturating_add(masks),
         );
         let blur = (n * side + n * n).saturating_mul(samples);
-        picture.saturating_add(blur)
+        let outline_mask = if with_outline_mask {
+            (n * n).saturating_mul(samples)
+        } else {
+            0
+        };
+        picture.saturating_add(blur).saturating_add(outline_mask)
     }
 }
 
@@ -185,7 +190,8 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
             PaintCmd::Glass { spec, .. } => {
                 // Rounded `GlassLattice::n_cells` can reach `n_cap + 2` depending on scale.
                 let n = spec.params.lattice_cells() as u32 + 2;
-                glass_tile = glass_tile.max(summary.glass_tile_bytes(n));
+                let with_mask = !spec.is_rounded_box && spec.params.effective_depth() > 1.0e-9;
+                glass_tile = glass_tile.max(summary.glass_tile_bytes(n, with_mask));
                 if blurred_depth > 0 {
                     effects = effects.max(frame_bytes() + backdrop);
                 }
@@ -616,13 +622,22 @@ impl Frames {
                         let visible = overlap(overlap(shape, frame.region), frame.visible());
                         let n_cells = GlassLattice::new(spec.params, f64::from(canvas.eff_scale))
                             .n_cells as u32;
-                        let tile_bytes = summary.glass_tile_bytes(n_cells);
+                        let with_mask =
+                            !spec.is_rounded_box && spec.params.effective_depth() > 1.0e-9;
+                        let mask_n = if with_mask {
+                            GlassLattice::new_outline_mask(spec.params, f64::from(canvas.eff_scale))
+                                .n_cells as u32
+                        } else {
+                            0
+                        };
+                        let n_peak = n_cells.max(mask_n);
+                        let tile_bytes = summary.glass_tile_bytes(n_peak, with_mask);
                         self.steps.push((
                             command,
                             Step::Glass {
                                 visible,
                                 tile_bytes,
-                                tile_side: 2 * n_cells,
+                                tile_side: 2 * n_peak,
                             },
                         ));
                         if frame.is_blurred || !canvas.is_axis_aligned() {

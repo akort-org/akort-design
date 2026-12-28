@@ -57,6 +57,35 @@ impl GlassLattice {
         }
     }
 
+    /// Per-tile lattice for a non-rounded-rect outline coverage blur (`r_mask = 0.5 * D`, padded for `0.8 * D`).
+    pub fn new_outline_mask(params: GlassParams, eff_scale: f64) -> Self {
+        let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
+            eff_scale
+        } else {
+            1.0
+        };
+        let n_cap = params.lattice_cells();
+        let depth = f64::from(params.effective_depth());
+        let p_des = params
+            .padding_design()
+            .max(0.8 * depth)
+            .min(f64::from(super::MAX_GLASS_RADIUS));
+        let p_c = scale * p_des;
+        let r_c = scale * (0.5 * depth);
+        let raw_m = (512.0 * (2 * n_cap) as f64) / (512.0 + 2.0 * p_c);
+        let m_2n = (raw_m + 0.5).floor().clamp(1.0, (2 * n_cap) as f64) as i64;
+        let half_cells = (((512.0 + 2.0 * p_c) * m_2n as f64) / 2048.0).ceil() as i64;
+        let n_cells = (2 * half_cells).clamp(n_cap, n_cap + 2);
+        let h_cell = 1024.0 / m_2n as f64;
+        let r_tent = (r_c / h_cell).clamp(0.0, n_cells as f64);
+        Self {
+            n_cap,
+            n_cells,
+            m_2n,
+            r_tent,
+        }
+    }
+
     /// Backdrop render texel size `g = 512 / m_2n` in canvas texels.
     #[inline]
     pub fn texel_size(self) -> f64 {

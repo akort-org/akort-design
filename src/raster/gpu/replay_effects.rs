@@ -14,6 +14,7 @@ mod picture;
 mod progressive;
 mod redrawn;
 mod refract;
+mod refract_mask;
 mod shadows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod slice_parity_tests;

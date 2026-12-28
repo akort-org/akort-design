@@ -691,6 +691,7 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })
@@ -873,6 +874,7 @@ fn glass_1000x1000_at_2x_reports_bounded_vram_and_cpu_memory() {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })

@@ -290,3 +290,83 @@ fn emoji_source_options_do_not_fall_back_and_report_non_figma_font_once() {
         "{unavailable:?}"
     );
 }
+
+fn draw_authored_text(content: &str, options: RasterOptions, shaper: &CosmicTextShaper) -> Drawn {
+    let mut text = text_with_font(content, "Inter", 400, 18.0);
+    text.default_style.color = Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0));
+    let node = NodeRecord {
+        id: NodeId::new("authored"),
+        kind: NodeKind::Text,
+        name: "authored".to_owned(),
+        width: 140.0,
+        height: 28.0,
+        text: Some(text),
+        ..NodeRecord::default()
+    };
+    let id = node.id.clone();
+    let mut doc = AkDesignDocument::default();
+    doc.nodes.insert(id.clone(), node);
+
+    let resolved = ResolvedView::default();
+    let rasterizer =
+        Rasterizer::new_with_cosmic_shaper(&doc, &resolved, &NoAssets, shaper, &LucideIconResolver);
+    let (list, diagnostics) = rasterizer.record_node(&id, &options).expect("record");
+    let output = rasterizer.render_node(&id, &options).expect("render");
+    Drawn {
+        list,
+        diagnostics,
+        image: output.image,
+    }
+}
+
+#[test]
+fn self_shaped_text_honors_emoji_source_with_same_diagnostics() {
+    require_noto_color_emoji();
+    let shaper = CosmicTextShaper::new();
+
+    let noto = draw_authored_text(
+        "Hi \u{1F680} \u{25B6}\u{FE0F}",
+        RasterOptions {
+            emoji: EmojiSource::Noto,
+            ..RasterOptions::default()
+        },
+        &shaper,
+    );
+    assert_eq!(
+        noto.inline_images().len(),
+        2,
+        "expected both emoji to render as inline images: {:?}",
+        noto.diagnostics
+    );
+    assert!(noto.unavailable().is_empty(), "{:?}", noto.diagnostics);
+    assert!(
+        !noto
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MissingGlyphTofu"),
+        "emoji must not emit MissingGlyphTofu: {:?}",
+        noto.diagnostics
+    );
+    let non_figma: Vec<_> = noto
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "EmojiFontNotFigma")
+        .collect();
+    assert_eq!(non_figma.len(), 1, "{:?}", noto.diagnostics);
+
+    let apple = draw_authored_text(
+        "Hi \u{1F680}",
+        RasterOptions {
+            emoji: EmojiSource::Apple,
+            ..RasterOptions::default()
+        },
+        &shaper,
+    );
+    assert!(apple.inline_images().is_empty());
+    let unavailable = apple.unavailable();
+    assert_eq!(unavailable.len(), 1, "{:?}", apple.diagnostics);
+    assert!(
+        unavailable[0].contains("apple") && unavailable[0].contains("Apple Color Emoji"),
+        "{unavailable:?}"
+    );
+}

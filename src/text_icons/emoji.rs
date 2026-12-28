@@ -345,7 +345,7 @@ fn collect_color_faces(
     }
 }
 
-fn has_color_glyphs(data: &[u8], index: u32) -> bool {
+pub(crate) fn has_color_glyphs(data: &[u8], index: u32) -> bool {
     FontRef::from_index(data, index).is_ok_and(|font| {
         let has = |tag| font.table_data(Tag::new(tag)).is_some();
         has(b"sbix") || (has(b"CBDT") && has(b"CBLC")) || (has(b"COLR") && has(b"CPAL"))

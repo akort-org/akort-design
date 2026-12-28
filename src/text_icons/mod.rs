@@ -7,6 +7,7 @@
 //! capability diagnostics rather than silently discarded.
 
 pub(crate) mod emoji;
+pub(crate) mod emoji_seq;
 pub mod icons;
 pub mod shaper;
 

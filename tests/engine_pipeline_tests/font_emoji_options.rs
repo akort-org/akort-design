@@ -262,3 +262,74 @@ fn engine_emoji_choices_never_mix_across_calls_in_same_process() {
         apple_res.output.diagnostics
     );
 }
+
+#[test]
+fn authored_text_without_saved_glyphs_honors_emoji_in_direct_and_compiled_render() {
+    let _noto_path = noto_font_file().expect("Noto Color Emoji font file required");
+    let ws = TempDir::new().expect("ws");
+    let src = r#"design "AuthoredEmoji" version=1 {
+  artboard "Card" id="card" w=160 h=60 fill=#ffffff {
+    text "Go 🚀 ▶\uFE0F" id="msg" x=8 y=16 w=140 h=28 font="Inter" size=18 color=#000000
+  }
+}
+"#;
+    write_workspace_file(ws.path(), "authored.akdesign", src.as_bytes());
+    let engine = DesignEngine::new(ws.path()).expect("engine");
+
+    for direct in [true, false] {
+        let render = |emoji: EmojiSource| {
+            let req = RenderRequest {
+                backend: RenderBackend::Cpu,
+                emoji: Some(emoji),
+                ..RenderRequest::default()
+            };
+            if direct {
+                engine
+                    .render_direct("authored.akdesign", Some("card"), &req)
+                    .expect("render direct")
+            } else {
+                engine
+                    .render("authored.akdesign", Some("card"), &req)
+                    .expect("render compiled")
+            }
+        };
+
+        let noto = render(EmojiSource::Noto);
+        assert!(
+            !noto
+                .output
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "EmojiGlyphUnavailable"),
+            "direct={direct}: {:?}",
+            noto.output.diagnostics
+        );
+        let non_figma: Vec<_> = noto
+            .output
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "EmojiFontNotFigma")
+            .collect();
+        assert_eq!(
+            non_figma.len(),
+            1,
+            "direct={direct}: {:?}",
+            noto.output.diagnostics
+        );
+
+        let apple = render(EmojiSource::Apple);
+        assert_ne!(
+            apple.output.png_sha256, noto.output.png_sha256,
+            "direct={direct}: --emoji apple must differ from --emoji noto"
+        );
+        assert!(
+            apple
+                .output
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "EmojiGlyphUnavailable" && d.message.contains("apple")),
+            "direct={direct}: {:?}",
+            apple.output.diagnostics
+        );
+    }
+}

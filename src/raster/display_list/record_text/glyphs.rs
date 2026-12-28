@@ -47,7 +47,7 @@ enum StoredOutline {
 }
 
 /// Emoji of one text node by code points and target size in pixels, as float bits.
-type EmojiCache<'g> = BTreeMap<(&'g [u32], u32), EmojiRaster>;
+pub(super) type EmojiCache<'g> = BTreeMap<(&'g [u32], u32), EmojiRaster>;
 
 /// Fills one Y-up glyph path placed in node space by `glyph_ts`.
 pub(super) fn push_placed_glyph(
@@ -136,7 +136,13 @@ pub(super) fn record_prepared_glyphs(
     } else {
         None
     };
-    ctx.extend_diagnostics_dedup(&shaped.diagnostics, Some(node.id.as_str()))?;
+    let mut diagnostics = shaped.diagnostics.clone();
+    if let Some(text) = node.text.as_ref()
+        && !super::shaped::shaped_has_non_emoji_missing(shaped, text)
+    {
+        diagnostics.retain(|diag| diag.code != super::MISSING_GLYPH);
+    }
+    ctx.extend_diagnostics_dedup(&diagnostics, Some(node.id.as_str()))?;
     record_shaped_text(ctx, draw, node.text.as_ref(), shaped)
 }
 
@@ -273,7 +279,7 @@ pub(super) fn glyph_path_data<'c>(
 }
 
 /// An emoji keeps its own colors and takes only the opacity of the text paint.
-fn emoji_opacity(run_color: Option<ColorRgba>, paint: &NodeTextPaint) -> f32 {
+pub(super) fn emoji_opacity(run_color: Option<ColorRgba>, paint: &NodeTextPaint) -> f32 {
     let opacity = match (run_color, paint) {
         (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => color.a,
         (None, NodeTextPaint::Fills(fills, _)) => {
@@ -289,7 +295,7 @@ fn emoji_opacity(run_color: Option<ColorRgba>, paint: &NodeTextPaint) -> f32 {
 }
 
 /// Fits the emoji into `[x, y, w, h]`, which `placed` maps into node space.
-fn push_emoji<'g>(
+pub(super) fn push_emoji<'g>(
     ctx: &mut RecordContext<'_>,
     draw: &TextDraw<'_>,
     cache: &mut EmojiCache<'g>,

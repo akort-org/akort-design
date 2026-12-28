@@ -4,6 +4,7 @@ pub(crate) mod ink_bounds;
 mod line_styles;
 mod outline;
 mod runs;
+mod shaped;
 mod source_match;
 
 pub(crate) use decorations::{decoration_metrics, snap_baseline};
@@ -12,29 +13,23 @@ pub(super) use outline::text_outline;
 pub(super) use runs::FillStack;
 pub use runs::GlyphRun;
 
-use std::collections::BTreeSet;
-
 use tiny_skia::Transform;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, PositionedGlyph, ShapedText,
-    TextData, Transform2D,
+    BlendMode, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, TextData, Transform2D,
 };
 use crate::raster::{
-    TextPaintPlan, estimate_shaped_text_bytes, plan_text_paint, run_own_color,
-    run_style_for_cluster, text_paint_diagnostics,
+    TextPaintPlan, estimate_shaped_text_bytes, plan_text_paint, text_paint_diagnostics,
 };
 
 use super::record_ctx::{RecordContext, ResolvedPaintCmd};
 use super::record_fills::{fill_layers, resolve_layers};
 use super::{PaintCmd, PathFillRule, PathId, ResolvedPaint};
 
-use decorations::{DecorationLayers, decoration_rect, decoration_span, report_undrawn_line};
-use glyphs::{
-    outline_run_glyphs, push_placed_glyph, record_prepared_glyphs, record_preserved_glyphs,
-};
+use glyphs::{record_prepared_glyphs, record_preserved_glyphs};
 use outline::{TextOutline, is_only_stroked, record_text_strokes, stroked_outline};
+use shaped::{record_shaped_text, shaped_has_non_emoji_missing};
 use source_match::{
     content_differs_from_source, has_text_altering_binding, preserved_text_matches_baseline,
 };
@@ -247,8 +242,8 @@ fn record_live_text(
         None => ctx.shaper.shape_text(text, max_w, max_h)?,
     };
     let mut diagnostics = shaped.diagnostics.clone();
-    if draw.uses_stored {
-        // `record_shaped_text` reports the glyphs it leaves blank itself.
+    if draw.uses_stored || !shaped_has_non_emoji_missing(&shaped, text) {
+        // `record_shaped_text` reports stored blanks, and color emoji report via `push_emoji`.
         diagnostics.retain(|diag| diag.code != MISSING_GLYPH);
     }
     ctx.extend_diagnostics_dedup(&diagnostics, Some(draw.node.id.as_str()))?;
@@ -262,101 +257,6 @@ fn record_live_text(
     };
     let _ = record_shaped_text(ctx, draw, Some(text), &shaped)?;
     Ok(())
-}
-
-fn record_shaped_text(
-    ctx: &mut RecordContext<'_>,
-    draw: &TextDraw<'_>,
-    text: Option<&TextData>,
-    shaped: &ShapedText,
-) -> DesignResult<bool> {
-    let node = draw.node;
-    let (doc, resolved) = (ctx.doc, ctx.resolved);
-    let paint = resolve_node_text_paint(ctx, node)?;
-    // Figma leaves a missing glyph blank; it stays here without a path to end the line of its neighbour.
-    let left_blank = |glyph: &PositionedGlyph| draw.uses_stored && glyph.glyph_id == 0;
-    let mut glyphs: Vec<(&PositionedGlyph, f32, Option<PathId>)> = Vec::new();
-    let mut list_marks = BTreeSet::new();
-
-    for run in &shaped.runs {
-        if run.glyphs.iter().any(left_blank) {
-            let message = format!(
-                "font family '{}' (face '{}') is missing one or more glyphs; they were left blank because the box of this text came from the file",
-                run.font_family, run.face_id
-            );
-            ctx.emit_diag(MISSING_GLYPH, node.id.as_str(), message)?;
-        }
-        if run.glyphs.is_empty() || run.font_size <= 0.0 {
-            continue;
-        }
-        let outlined = match ctx.get_or_retain_font_face(&run.face_id)? {
-            Some(face) => outline_run_glyphs(face, run),
-            None => Err(format!(
-                "font face `{}` unavailable for text rendering",
-                run.face_id
-            )),
-        };
-        let outlines = match outlined {
-            Ok(outlines) => outlines,
-            Err(message) => {
-                ctx.emit_diag("TextFontUnavailable", node.id.as_str(), message)?;
-                continue;
-            }
-        };
-        for (glyph, outline) in run.glyphs.iter().zip(outlines) {
-            if run.is_marker {
-                list_marks.insert(glyphs.len());
-            }
-            if left_blank(glyph) {
-                glyphs.push((glyph, run.font_size, None));
-            } else if let Some(outline) = outline {
-                let path = ctx.dedup_or_push_glyph_path(outline)?;
-                glyphs.push((glyph, run.font_size, Some(path)));
-            }
-        }
-    }
-
-    let mut layers = DecorationLayers::default();
-    for (idx, &(glyph, font_size, path)) in glyphs.iter().enumerate() {
-        if path.is_none() || list_marks.contains(&idx) {
-            continue;
-        }
-        let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
-        let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
-        let baseline = snap_baseline(glyph.y);
-        let line_style = run_style.or_else(|| text.map(|t| &t.default_style));
-        // On a right-to-left line the glyph to the right is the previous one.
-        let neighbours = [Some(idx + 1), idx.checked_sub(1)]
-            .into_iter()
-            .filter_map(|i| glyphs.get(i?).map(|(g, ..)| [g.x, g.y]));
-        let span = decoration_span([glyph.x, glyph.y], neighbours, glyph.x_advance);
-        if let Some(style) = line_style
-            && let Some(rect) = decoration_rect(style, font_size, [glyph.x, baseline], span)
-        {
-            report_undrawn_line(ctx, node, style)?;
-            let look = style.decoration_look;
-            layers.push(
-                style.decoration,
-                (look.style, look.color.or(run_color)),
-                rect,
-            );
-        }
-    }
-    layers.record_around(ctx, draw, &paint, |ctx| {
-        for &(glyph, font_size, path) in &glyphs {
-            let Some(path) = path else {
-                continue;
-            };
-            let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
-            let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
-            let baseline = snap_baseline(glyph.y);
-            let glyph_ts =
-                Transform::from_translate(glyph.x, baseline).pre_scale(font_size, -font_size);
-            push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
-        }
-        Ok(())
-    })?;
-    Ok(glyphs.iter().any(|(_, _, path)| path.is_some()))
 }
 
 fn resolve_node_text_paint(
@@ -396,9 +296,9 @@ mod tests {
     use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
     use crate::ir::{
         AkDesignDocument, DecorationLength, DecorationRect, DecorationStyle, DerivedSymbolText,
-        DerivedTextData, DerivedTextGlyph, ExpandedInstance, PreservedFigData, RawBlobRef,
-        RenderFacts, ResolvedView, SavedLayoutGeometry, TextDecoration, TextRun, TextStyle,
-        VariableValue, WireGuid,
+        DerivedTextData, DerivedTextGlyph, ExpandedInstance, PositionedGlyph, PreservedFigData,
+        RawBlobRef, RenderFacts, ResolvedView, SavedLayoutGeometry, TextDecoration, TextRun,
+        TextStyle, VariableValue, WireGuid,
     };
     use crate::limits::{DesignLimits, RequestMemoryBudget};
     use crate::text_icons::{CosmicTextShaper, LucideIconResolver};

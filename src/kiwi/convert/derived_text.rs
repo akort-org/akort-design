@@ -395,6 +395,9 @@ pub(super) fn build_derived_text_from_shaped(
     let mut seen_fonts = BTreeSet::new();
     let mut decorations = DecorationRects::default();
     let mut link_boxes = LinkBoxes::default();
+    let emoji_spans = crate::text_icons::emoji_seq::find_emoji_sequences(&text.content);
+    let mut emitted_emoji_spans = BTreeSet::new();
+    let mut empty_emoji_blob: Option<u32> = None;
 
     // Group shaped runs by quantized line_y so multi-run lines share one Baseline.
     let mut line_groups: BTreeMap<i64, Vec<&ShapedGlyphRun>> = BTreeMap::new();
@@ -439,6 +442,8 @@ pub(super) fn build_derived_text_from_shaped(
             let fidx = face
                 .filter(|f| f.face_index != 0)
                 .map_or(run.face_index, |f| f.face_index);
+            let is_color_face =
+                face.is_some_and(|f| crate::text_icons::emoji::has_color_glyphs(&f.bytes, fidx));
             let font = face.and_then(|f| FontRef::from_index(&f.bytes, fidx).ok());
             let outlines = font
                 .as_ref()
@@ -468,26 +473,65 @@ pub(super) fn build_derived_text_from_shaped(
             }
 
             for g in &run.glyphs {
-                let u16_i = utf8_offset_to_utf16(&text.content, g.cluster as usize);
+                let cluster = g.cluster as usize;
+                let u16_i = utf8_offset_to_utf16(&text.content, cluster);
                 let is_sign = run.is_marker || dots.contains(&placed);
+                let emoji_cp = if !is_sign {
+                    if let Some(span_idx) =
+                        crate::text_icons::emoji_seq::emoji_span_at(&emoji_spans, cluster)
+                    {
+                        if !emitted_emoji_spans.insert(span_idx) {
+                            placed += 1;
+                            if placed == shown {
+                                dots_end = glyphs.len();
+                            }
+                            continue;
+                        }
+                        Some(emoji_spans[span_idx].code_points.clone())
+                    } else if is_color_face {
+                        let cp = crate::text_icons::emoji_seq::cluster_code_points(
+                            &text.content,
+                            cluster,
+                        );
+                        (!cp.is_empty()).then_some(cp)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if u16_i < logical_offsets.len() && !is_sign {
                     logical_offsets[u16_i] = (g.x - line_x).max(0.0);
                 }
-                // The optical size axis makes the outline depend on the font size too.
-                let ckey = (
-                    run.face_id.clone(),
-                    fidx,
-                    run.font_weight,
-                    run.font_size.to_bits(),
-                    g.glyph_id,
-                );
-                let (bidx, own_advance) = match glyph_cache.get(&ckey) {
-                    Some(&known) => known,
-                    None => {
-                        let outline = intern_glyph_outline(outlines.as_ref(), g.glyph_id, blobs)?;
-                        let advance = outlines.as_ref().and_then(|font| font.advance(g.glyph_id));
-                        glyph_cache.insert(ckey, (outline, advance));
-                        (outline, advance)
+                let (bidx, own_advance) = if emoji_cp.is_some() {
+                    let blob = match empty_emoji_blob {
+                        Some(b) => b,
+                        None => {
+                            let b = blobs.intern(Vec::new())?;
+                            empty_emoji_blob = Some(b);
+                            b
+                        }
+                    };
+                    (Some(blob), None)
+                } else {
+                    // The optical size axis makes the outline depend on the font size too.
+                    let ckey = (
+                        run.face_id.clone(),
+                        fidx,
+                        run.font_weight,
+                        run.font_size.to_bits(),
+                        g.glyph_id,
+                    );
+                    match glyph_cache.get(&ckey) {
+                        Some(&known) => known,
+                        None => {
+                            let outline =
+                                intern_glyph_outline(outlines.as_ref(), g.glyph_id, blobs)?;
+                            let advance =
+                                outlines.as_ref().and_then(|font| font.advance(g.glyph_id));
+                            glyph_cache.insert(ckey, (outline, advance));
+                            (outline, advance)
+                        }
                     }
                 };
                 let adv = match own_advance {
@@ -498,7 +542,6 @@ pub(super) fn build_derived_text_from_shaped(
                 if !is_sign {
                     line_end = line_end.max(g.x + grid_advance(adv) * run.font_size);
                 }
-                let cluster = g.cluster as usize;
                 if !is_sign {
                     let style = run_style_for_cluster(text, cluster);
                     let link = style.unwrap_or(&text.default_style).link.as_ref();
@@ -531,6 +574,12 @@ pub(super) fn build_derived_text_from_shaped(
                 }
                 if let Some(b) = bidx {
                     gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(b));
+                }
+                if let Some(cp) = emoji_cp {
+                    gm.insert(
+                        "emojiCodePoints".to_owned(),
+                        KiwiValue::Array(cp.into_iter().map(KiwiValue::Uint).collect()),
+                    );
                 }
                 glyphs.push(KiwiValue::Object(gm));
                 placed += 1;

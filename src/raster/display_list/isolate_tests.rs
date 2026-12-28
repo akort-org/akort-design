@@ -130,7 +130,7 @@ fn isolate_root_matches_full_picture_on_transparent_ground() {
     assert!(iso_list.underlay.is_none());
 
     let full_img = render_cpu(full_list);
-    let iso_img = render_cpu(iso_list);
+    let iso_img = render_cpu(*iso_list);
     assert_eq!(
         (full_img.width, full_img.height),
         (iso_img.width, iso_img.height)
@@ -173,7 +173,7 @@ fn isolate_keeps_ancestor_clips_and_masks_without_ancestor_opacity_blend_or_effe
     let Isolated::List(iso) = list.isolate(id_of(&list, "child"), &budget).unwrap() else {
         panic!("expected isolated list");
     };
-    let img = render_cpu(iso);
+    let img = render_cpu(*iso);
     // Inside clip [0..40] and mask [10..60]: full green, ancestor opacity 0.35 dropped.
     assert_eq!(pixel(&img, 20, 20), [0, 255, 0, 255]);
     assert_eq!(pixel(&img, 5, 5), [0, 0, 0, 0]);

@@ -170,24 +170,30 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], ListDecodeError> {
+        let at = self.pos;
+        let bytes = self.read_bytes(N)?;
+        bytes
+            .first_chunk::<N>()
+            .copied()
+            .ok_or(ListDecodeError::Truncated { at })
+    }
+
     pub(crate) fn read_u8(&mut self) -> Result<u8, ListDecodeError> {
         let bytes = self.read_bytes(1)?;
         Ok(bytes[0])
     }
 
     pub(crate) fn read_u16(&mut self) -> Result<u16, ListDecodeError> {
-        let bytes: [u8; 2] = self.read_bytes(2)?.try_into().expect("2-byte slice");
-        Ok(u16::from_le_bytes(bytes))
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
     }
 
     pub(crate) fn read_u32(&mut self) -> Result<u32, ListDecodeError> {
-        let bytes: [u8; 4] = self.read_bytes(4)?.try_into().expect("4-byte slice");
-        Ok(u32::from_le_bytes(bytes))
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
     }
 
     pub(crate) fn read_u64(&mut self) -> Result<u64, ListDecodeError> {
-        let bytes: [u8; 8] = self.read_bytes(8)?.try_into().expect("8-byte slice");
-        Ok(u64::from_le_bytes(bytes))
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
 
     pub(crate) fn read_bool(&mut self) -> Result<bool, ListDecodeError> {

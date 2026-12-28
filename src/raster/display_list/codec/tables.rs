@@ -45,13 +45,13 @@ pub(super) fn collect_tables<'a>(
         match paint {
             ResolvedPaint::Pattern { cell, start: _ } => {
                 let key = Arc::as_ptr(cell) as usize;
-                if !cell_index.contains_key(&key) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = cell_index.entry(key) {
                     let id = u32::try_from(pattern_cells.len()).map_err(|_| {
                         ListEncodeError::TooLarge {
                             limit: u32::MAX as usize,
                         }
                     })?;
-                    cell_index.insert(key, id);
+                    slot.insert(id);
                     pattern_cells.push(cell);
                 }
             }
@@ -135,13 +135,13 @@ pub(super) fn collect_tables<'a>(
                 opacity: _,
             } => {
                 let key = image.rgba().as_ptr() as usize;
-                if !inline_index.contains_key(&key) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = inline_index.entry(key) {
                     let id = u32::try_from(inline_images.len()).map_err(|_| {
                         ListEncodeError::TooLarge {
                             limit: u32::MAX as usize,
                         }
                     })?;
-                    inline_index.insert(key, id);
+                    slot.insert(id);
                     inline_images.push(image);
                 }
             }
@@ -320,8 +320,8 @@ pub(super) fn decode_pattern_cells(
     for _ in 0..count {
         let at = r.pos();
         if nesting >= MAX_LIST_NESTING {
-            return Err(ListDecodeError::Invalid {
-                what: "pattern cell nesting exceeds limit",
+            return Err(ListDecodeError::TooDeep {
+                limit: MAX_LIST_NESTING,
                 at,
             });
         }
@@ -551,8 +551,8 @@ fn decode_boolean_expr(
 ) -> Result<BooleanExpr, ListDecodeError> {
     let at = r.pos();
     let Some(rem) = left.checked_sub(1) else {
-        return Err(ListDecodeError::Invalid {
-            what: "BooleanExpr depth exceeds limit",
+        return Err(ListDecodeError::TooDeep {
+            limit: MAX_BOOLEAN_DEPTH,
             at,
         });
     };

@@ -178,12 +178,12 @@ fn absent_sidecar_that_now_exists_misses_and_so_does_an_edited_one() {
     let envelope = fs::read_to_string(&sidecar).expect("sidecar");
     fs::remove_file(&sidecar).expect("remove sidecar");
 
-    must_miss(dir.path(), "doc.akdesign", None, || {
+    must_miss(dir.path(), "doc.akdesign", Some("100:7"), || {
         fs::write(&sidecar, &envelope).expect("restore sidecar");
     });
     // Same meaning, other bytes.
     fs::write(&sidecar, format!("{envelope}\n\n")).expect("edit sidecar");
-    must_rebuild(dir.path(), "doc.akdesign", None);
+    must_rebuild(dir.path(), "doc.akdesign", Some("100:7"));
 }
 
 #[test]

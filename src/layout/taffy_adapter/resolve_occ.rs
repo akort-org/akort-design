@@ -186,7 +186,7 @@ fn resolve_child_occurrence(
     flat_id
 }
 
-fn allow_style_slot(node: &NodeRecord, slot_key: &str, is_fallback: bool) -> bool {
+pub(crate) fn allow_style_slot(node: &NodeRecord, slot_key: &str, is_fallback: bool) -> bool {
     !is_fallback || node.style_refs.contains_key(slot_key)
 }
 
@@ -564,17 +564,12 @@ pub fn materialize_node_bindings<'a>(
     materialize_with_alpha(node, occ_id, source_node_id, resolved, mode)
 }
 
-fn materialize_with_alpha<'a>(
-    node: &'a NodeRecord,
+/// Fallback lookup keys for bindings and shared styles resolved against `node` inside `occ_id`.
+pub(crate) fn binding_fallback_keys(
+    node: &NodeRecord,
     occ_id: &OccurrenceId,
     source_node_id: Option<&NodeId>,
-    resolved: &ResolvedView,
-    mode: PaintAlphaMode,
-) -> Cow<'a, NodeRecord> {
-    if resolved.bindings.node_values.is_empty() && resolved.bindings.resolved_styles.is_empty() {
-        return apply_effective_auto_resize(Cow::Borrowed(node));
-    }
-
+) -> Vec<OccurrenceId> {
     let mut fallback_keys: Vec<OccurrenceId> = Vec::with_capacity(6);
     let mut push_unique = |candidate: OccurrenceId| {
         if candidate != *occ_id && !fallback_keys.contains(&candidate) {
@@ -600,6 +595,21 @@ fn materialize_with_alpha<'a>(
             push_unique(OccurrenceId::new(format!("{prefix}/{}", src_id.as_str())));
         }
     }
+    fallback_keys
+}
+
+fn materialize_with_alpha<'a>(
+    node: &'a NodeRecord,
+    occ_id: &OccurrenceId,
+    source_node_id: Option<&NodeId>,
+    resolved: &ResolvedView,
+    mode: PaintAlphaMode,
+) -> Cow<'a, NodeRecord> {
+    if resolved.bindings.node_values.is_empty() && resolved.bindings.resolved_styles.is_empty() {
+        return apply_effective_auto_resize(Cow::Borrowed(node));
+    }
+
+    let fallback_keys = binding_fallback_keys(node, occ_id, source_node_id);
 
     // Read once from the source node: a colour written by a fallback pass is not an explicit one.
     let mut authority = StyleAuthority::of(node);

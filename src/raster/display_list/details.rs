@@ -8,7 +8,7 @@ use crate::ir::{
     PaintDetails, PaintKind, PaintKindDetails, ResolvedView, SourceSpan, StopDetails, Stroke,
     StrokeDetails, Transform2D, TypographyDetails, exotic_effect_name,
 };
-use crate::layout::ResolvedOccurrence;
+use crate::layout::{ResolvedOccurrence, allow_style_slot, binding_fallback_keys};
 use crate::raster::{TextPaintPlan, first_solid_fill_color, plan_text_paint};
 
 /// Describes the effective node as the recorder resolved it (overrides, bindings, styles, modes).
@@ -238,37 +238,13 @@ fn collect_styles(
     occ: &ResolvedOccurrence<'_>,
 ) -> BTreeMap<String, String> {
     let mut styles = occ.node.style_refs.clone();
-    let mut fallback_keys: Vec<OccurrenceId> = Vec::with_capacity(6);
-    let mut push_unique = |candidate: OccurrenceId| {
-        if candidate != occ.occ_id && !fallback_keys.contains(&candidate) {
-            fallback_keys.push(candidate);
-        }
-    };
-    push_unique(OccurrenceId::new(occ.node.id.as_str()));
-    push_unique(OccurrenceId::new(occ.source_id.as_str()));
-    if let Some(src_id) = &occ.node.source_id {
-        push_unique(OccurrenceId::from_source(src_id));
-    }
-    if let Some((prefix, _)) = occ.occ_id.as_str().rsplit_once('/') {
-        push_unique(OccurrenceId::new(format!(
-            "{prefix}/{}",
-            occ.node.id.as_str()
-        )));
-        push_unique(OccurrenceId::new(format!(
-            "{prefix}/{}",
-            occ.source_id.as_str()
-        )));
-        if let Some(src_id) = &occ.node.source_id {
-            push_unique(OccurrenceId::new(format!("{prefix}/{}", src_id.as_str())));
-        }
-    }
+    let fallback_keys = binding_fallback_keys(occ.node.as_ref(), &occ.occ_id, Some(&occ.source_id));
     let mut overlay = |key: &OccurrenceId, is_fallback: bool| {
         let Some(snaps) = resolved.bindings.resolved_styles.get(key) else {
             return;
         };
         for (slot, snap) in snaps {
-            if (!is_fallback || occ.node.style_refs.contains_key(slot))
-                && !snap.style_name.is_empty()
+            if allow_style_slot(occ.node.as_ref(), slot, is_fallback) && !snap.style_name.is_empty()
             {
                 styles.insert(slot.clone(), snap.style_name.clone());
             }

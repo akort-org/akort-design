@@ -179,7 +179,7 @@ fn probe_command_replaces_paint_opacity_and_blend_with_opaque_white() {
     let ProbeOutcome::List(p4) = list.probe(Probe::Command(4), &budget).unwrap() else {
         panic!("expected List for DrawInlineImage");
     };
-    let img4 = render_cpu(p4);
+    let img4 = render_cpu(*p4);
     assert_eq!(pixel(&img4, 8, 10), [255, 255, 255, 255]);
     assert_eq!(pixel(&img4, 1, 1), [0, 0, 0, 0]);
 
@@ -312,7 +312,7 @@ fn probe_command_closed_form_blurred_rect_and_inlined_child_give_sharp_outline()
     else {
         panic!("closed-form blur must probe as List");
     };
-    let img = render_cpu(probe_list);
+    let img = render_cpu(*probe_list);
     assert_eq!(pixel(&img, 20, 18), [255, 255, 255, 255]);
     assert_eq!(pixel(&img, 4, 4), [0, 0, 0, 0]);
 
@@ -333,7 +333,7 @@ fn probe_command_closed_form_blurred_rect_and_inlined_child_give_sharp_outline()
     else {
         panic!("closed-form inlined child must probe as List");
     };
-    let img = render_cpu(probe_list);
+    let img = render_cpu(*probe_list);
     assert_eq!(pixel(&img, 15, 15), [255, 255, 255, 255]);
     assert_eq!(pixel(&img, 7, 7), [0, 0, 0, 0]);
 }
@@ -359,7 +359,7 @@ fn probe_box_covers_node_rect_under_transform() {
     else {
         panic!("expected List for non-empty box");
     };
-    let img = render_cpu(probe);
+    let img = render_cpu(*probe);
     assert_eq!(pixel(&img, 17, 17), [255, 255, 255, 255]);
     assert_eq!(pixel(&img, 5, 5), [0, 0, 0, 0]);
     assert!(matches!(
@@ -435,7 +435,7 @@ fn probe_scope_handles_clips_inverted_clips_vector_alpha_and_luminance_masks() {
         else {
             panic!("scope {id} expected standalone List");
         };
-        p
+        *p
     };
 
     let img0 = render_cpu(probe_scope(0));
@@ -671,6 +671,6 @@ fn probe_scope_remaps_side_tables_inside_mask_source() {
     assert_eq!(probed.texture_layer(1), Some(tex));
     assert_eq!(probed.glyph_runs().len(), 1);
     assert_eq!(probed.glyph_runs()[0].commands(), 2..3);
-    let img = render_cpu(probed);
+    let img = render_cpu(*probed);
     assert_eq!(pixel(&img, 15, 15), [255, 255, 255, 255]);
 }

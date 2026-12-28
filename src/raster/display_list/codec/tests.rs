@@ -206,7 +206,7 @@ pub(super) fn every_variant_list() -> DisplayList {
         cut: Some(EffectSource::Boolean(bool_id)),
         ink: Some([0.0, 0.0, 20.0, 12.0]),
     };
-    let inline = InlineImage::new(2, 2, vec![255, 0, 128, 255].repeat(4)).unwrap();
+    let inline = InlineImage::new(2, 2, [255, 0, 128, 255].repeat(4)).unwrap();
 
     let begin = b.begin_subtree(Some([0.0, 0.0, 32.0, 24.0])).unwrap();
     let glyph_start = b.commands.len();
@@ -655,7 +655,7 @@ fn codec_preserves_shared_pattern_cells_and_inline_images() {
         4.0,
         "shared".to_owned(),
     ));
-    let shared_img = InlineImage::new(2, 2, vec![10, 20, 30, 255].repeat(4)).unwrap();
+    let shared_img = InlineImage::new(2, 2, [10, 20, 30, 255].repeat(4)).unwrap();
 
     let mut b = DisplayListBuilder::new([0.0, 0.0, 8.0, 8.0], None, budget.clone()).unwrap();
     let rect = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 8.0, 8.0).unwrap());

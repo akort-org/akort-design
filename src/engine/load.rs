@@ -30,7 +30,7 @@ use crate::split_io::PROJECT_GITIGNORE;
 
 use super::cache::artifact_bytes_len;
 use super::cache::deps::{
-    Dependency, LoadedFigForRender, TraceIncomplete, fig_render_dependencies,
+    LoadedFigForRender, TraceIncomplete, TracedDeps, fig_render_dependencies,
     load_graph_maybe_traced, resolve_overlay_with_dep,
 };
 use super::{CompileFigOptions, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng, RenderRequest};
@@ -312,7 +312,7 @@ impl DesignEngine {
         parse_mode: ParseMode,
         budget: Option<&RequestMemoryBudget>,
         peeked: &PeekedManifestSnapshot,
-    ) -> DesignResult<(LinkedProject, Result<Vec<Dependency>, TraceIncomplete>)> {
+    ) -> DesignResult<(LinkedProject, TracedDeps)> {
         let (linked, traced) = self.load_and_link_impl(file, parse_mode, budget, peeked, true)?;
         Ok((
             linked,
@@ -343,10 +343,7 @@ impl DesignEngine {
         budget: Option<&RequestMemoryBudget>,
         peeked: &PeekedManifestSnapshot,
         trace: bool,
-    ) -> DesignResult<(
-        LinkedProject,
-        Option<Result<Vec<Dependency>, TraceIncomplete>>,
-    )> {
+    ) -> DesignResult<(LinkedProject, Option<TracedDeps>)> {
         let existing_digests =
             self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
         Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;

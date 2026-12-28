@@ -25,7 +25,7 @@ const OPAQUE_WHITE: ResolvedPaint = ResolvedPaint::Solid(ColorRgba {
 #[derive(Debug)]
 pub(crate) enum Isolated {
     /// Commands of the node inside its ancestors' clips and masks, without their layers or effects.
-    List(DisplayList),
+    List(Box<DisplayList>),
     /// Drawn in closed form by its parent, so the node has no commands of its own.
     InlinedChild,
 }
@@ -48,7 +48,7 @@ pub(crate) enum Probe {
 #[derive(Debug)]
 pub(crate) enum ProbeOutcome {
     /// Standalone list that is opaque where the probed part covers and clear elsewhere.
-    List(DisplayList),
+    List(Box<DisplayList>),
     /// The probed part has no hit surface of its own.
     NoSurface,
     /// Mask source reads the backdrop (directly or via nested scopes): replay `self` over `prefix` (`0..=BeginMaskContent`, half-open) with `background` and `underlay` (surfaces/clips stay open at `prefix.end`) and capture coverage at `BeginMaskContent`.
@@ -381,7 +381,7 @@ impl DisplayList {
         for pop in pops.into_iter().rev() {
             builder.push_cmd(pop)?;
         }
-        Ok(Isolated::List(builder.finish()))
+        Ok(Isolated::List(Box::new(builder.finish())))
     }
 
     /// Standalone opaque coverage probe for a command, node box, or clip/mask scope.
@@ -541,7 +541,7 @@ impl DisplayList {
             | PaintCmd::InnerShadow { .. } => return Ok(ProbeOutcome::NoSurface),
         };
         builder.push_cmd(probed)?;
-        Ok(ProbeOutcome::List(builder.finish()))
+        Ok(ProbeOutcome::List(Box::new(builder.finish())))
     }
 
     fn probe_box(
@@ -556,7 +556,7 @@ impl DisplayList {
         }
         let mut builder = self.derived_builder(budget)?;
         push_white_rect(&mut builder, [0.0, 0.0, w, h], row.transform)?;
-        Ok(ProbeOutcome::List(builder.finish()))
+        Ok(ProbeOutcome::List(Box::new(builder.finish())))
     }
 
     fn probe_scope(
@@ -592,7 +592,7 @@ impl DisplayList {
         copier.copy_slice(open_slice)?;
         push_white_rect(&mut builder, canvas, Transform2D::identity())?;
         builder.push_cmd(pop)?;
-        Ok(ProbeOutcome::List(builder.finish()))
+        Ok(ProbeOutcome::List(Box::new(builder.finish())))
     }
 
     fn derived_builder(&self, budget: &RequestMemoryBudget) -> DesignResult<DisplayListBuilder> {

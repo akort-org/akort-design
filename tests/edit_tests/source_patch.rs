@@ -456,7 +456,8 @@ design "Refuse" version=1 {
 }
 "##;
 
-    let cases: Vec<(EditOp, fn(&EditRefusal) -> bool, &str)> = vec![
+    type RefusalCase<'a> = (EditOp, fn(&EditRefusal) -> bool, &'a str);
+    let cases: Vec<RefusalCase<'_>> = vec![
         (
             EditOp::MoveNode {
                 node: id("nope"),

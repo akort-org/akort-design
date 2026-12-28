@@ -1,7 +1,14 @@
-use super::errors::entry_error_to_limit;
+use super::errors::{decode_error_to_design, entry_error_to_design};
 use super::{context_rect, non_transparent_bounds, pixel_for_point};
+use crate::engine::cache::list_entry::{EntryBuildError, MAX_LIST_ENTRY_BYTES};
+use crate::engine::list_render::EntryCaptureError;
 use crate::error::DesignError;
 use crate::ir::RgbaImage;
+use crate::kiwi::convert::MAX_VERIFIED_IMAGE_BYTES;
+use crate::raster::display_list::NodesLost;
+use crate::raster::display_list::codec::{
+    ListDecodeError, ListEncodeError, MAX_BOOLEAN_DEPTH, MAX_LIST_NESTING, MAX_REPLAY_DEPTH,
+};
 
 #[test]
 fn pixel_for_point_rejects_non_finite_and_out_of_bounds_with_size() {
@@ -55,66 +62,114 @@ fn non_transparent_bounds_finds_tight_alpha_box() {
 }
 
 #[test]
-fn entry_error_maps_codec_and_metadata_refusals_to_limit_exceeded() {
-    let cases = [
+fn entry_error_maps_typed_refusals_without_string_parsing() {
+    let limit_cases = [
         (
-            Some("display list exceeds maximum nesting depth of 60"),
+            EntryCaptureError::Encode(ListEncodeError::TooDeep {
+                limit: MAX_REPLAY_DEPTH,
+            }),
             "MAX_REPLAY_DEPTH",
-            61,
-            60,
+            (MAX_REPLAY_DEPTH as u64) + 1,
+            MAX_REPLAY_DEPTH as u64,
         ),
         (
-            Some("display list exceeds maximum nesting depth of 32"),
+            EntryCaptureError::Encode(ListEncodeError::TooDeep {
+                limit: MAX_LIST_NESTING,
+            }),
             "MAX_LIST_NESTING",
-            33,
-            32,
+            (MAX_LIST_NESTING as u64) + 1,
+            MAX_LIST_NESTING as u64,
         ),
         (
-            Some("display list exceeds maximum nesting depth of 256"),
+            EntryCaptureError::Encode(ListEncodeError::TooDeep {
+                limit: MAX_BOOLEAN_DEPTH,
+            }),
             "MAX_BOOLEAN_DEPTH",
-            257,
-            256,
+            (MAX_BOOLEAN_DEPTH as u64) + 1,
+            MAX_BOOLEAN_DEPTH as u64,
         ),
         (
-            Some("encoded display list exceeds limit of 67108864 bytes"),
+            EntryCaptureError::Encode(ListEncodeError::TooLarge {
+                limit: MAX_LIST_ENTRY_BYTES,
+            }),
             "MAX_LIST_ENTRY_BYTES",
-            67108865,
-            67108864,
+            (MAX_LIST_ENTRY_BYTES as u64) + 1,
+            MAX_LIST_ENTRY_BYTES as u64,
         ),
         (
-            Some("cache entry is 70000000 bytes, over limit 67108864"),
+            EntryCaptureError::Build(EntryBuildError::TooLarge {
+                actual: 70_000_000,
+                limit: MAX_LIST_ENTRY_BYTES,
+            }),
             "MAX_LIST_ENTRY_BYTES",
-            70000000,
-            67108864,
+            70_000_000,
+            MAX_LIST_ENTRY_BYTES as u64,
         ),
         (
-            Some("retained image ranges are 200000000 bytes, over limit 134217728"),
+            EntryCaptureError::Build(EntryBuildError::ImagesTooLarge {
+                actual: 200_000_000,
+                limit: MAX_VERIFIED_IMAGE_BYTES,
+            }),
             "MAX_VERIFIED_IMAGE_BYTES",
-            200000000,
-            134217728,
+            200_000_000,
+            MAX_VERIFIED_IMAGE_BYTES as u64,
         ),
         (
-            Some("display list has no node table (TooMuchMemory { limit: 134217728 })"),
+            EntryCaptureError::Encode(ListEncodeError::NoNodes(NodesLost::TooMuchMemory {
+                limit: 134_217_728,
+            })),
             "MAX_FRAME_METADATA_BYTES",
-            134217729,
-            134217728,
+            134_217_729,
+            134_217_728,
         ),
         (
-            Some("limit exceeded for MAX_PEAK_REQUEST_BYTES: actual 150000000 > max 134217728"),
+            EntryCaptureError::MetadataLimit(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: 150_000_000,
+                max: 134_217_728,
+            }),
             "MAX_FRAME_METADATA_BYTES",
-            150000000,
-            134217728,
+            150_000_000,
+            134_217_728,
         ),
     ];
-    for (reason, expected_limit, expected_actual, expected_max) in cases {
-        let err = entry_error_to_limit(reason);
+    for (reason, expected_limit, expected_actual, expected_max) in limit_cases {
+        let err = entry_error_to_design(Some(reason));
         assert!(
             matches!(
                 err,
                 DesignError::LimitExceeded { limit, actual, max }
                     if limit == expected_limit && actual == expected_actual && max == expected_max
             ),
-            "unexpected error for {reason:?}: {err}"
+            "unexpected error: {err}"
         );
     }
+
+    let icon_err = entry_error_to_design(Some(EntryCaptureError::Encode(
+        ListEncodeError::ReadsFiles {
+            icon: "https://example.com/a.svg".to_owned(),
+        },
+    )));
+    assert!(matches!(icon_err, DesignError::Render(_)), "{icon_err}");
+    assert!(icon_err.to_string().contains("https://example.com/a.svg"));
+
+    let scale_err =
+        entry_error_to_design(Some(EntryCaptureError::Encode(ListEncodeError::BadScale {
+            node: "n1".to_owned(),
+        })));
+    assert!(matches!(scale_err, DesignError::Render(_)), "{scale_err}");
+    assert!(scale_err.to_string().contains("n1"));
+
+    let decode_deep = decode_error_to_design(ListDecodeError::TooDeep {
+        limit: MAX_LIST_NESTING,
+        at: 12,
+    });
+    assert!(matches!(
+        decode_deep,
+        DesignError::LimitExceeded {
+            limit: "MAX_LIST_NESTING",
+            actual,
+            max,
+        } if actual == (MAX_LIST_NESTING as u64) + 1 && max == MAX_LIST_NESTING as u64
+    ));
 }

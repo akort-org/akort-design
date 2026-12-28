@@ -288,7 +288,8 @@ fn refusals_write_nothing_and_report_original_op_index() {
     write_file(dir.path(), "app.akdesign", source.as_bytes());
     let engine = DesignEngine::new(dir.path()).expect("engine");
 
-    let cases: Vec<(EditOp, &dyn Fn(&EditRefusal) -> bool)> = vec![
+    type RefusalCheck<'a> = (EditOp, &'a dyn Fn(&EditRefusal) -> bool);
+    let cases: Vec<RefusalCheck<'_>> = vec![
         (
             EditOp::MoveNode {
                 node: id("missing"),

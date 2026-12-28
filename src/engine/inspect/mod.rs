@@ -23,7 +23,7 @@ use crate::raster::{RasterOptions, encode_rgba_png_deterministic_budgeted};
 
 use super::DesignEngine;
 use super::list_render::Drawn;
-use errors::{decode_error_to_design, entry_error_to_limit, nodes_lost_to_design};
+use errors::{decode_error_to_design, entry_error_to_design, nodes_lost_to_design};
 
 const MAX_ELEMENT_PICTURES: usize = 64;
 const DIAG_ELEMENT_UNAVAILABLE: &str = "InspectElementUnavailable";
@@ -82,7 +82,7 @@ impl DesignEngine {
         // Step 3: decode a fresh display list with node table and details from the encoded entry.
         let entry = match entry {
             Some(entry) => entry,
-            None => return Err(entry_error_to_limit(entry_error.as_deref())),
+            None => return Err(entry_error_to_design(entry_error)),
         };
         let frame_head = entry.head().frame;
         let halo_pad = entry.head().halo_pad;
@@ -169,7 +169,7 @@ impl DesignEngine {
                             element_head,
                             &element_opts,
                             &assets,
-                            || Ok(iso_list),
+                            || Ok(*iso_list),
                             &|| halo_pad,
                         )?;
                         extend_diagnostics_dedup(

@@ -18,8 +18,7 @@ pub(super) fn pattern_cell_scale_ok(size: [f64; 2], shorter_side: f64) -> bool {
     size.into_iter()
         .all(|side| side.is_finite() && side > 0.0 && side <= MAX_PATTERN_DIMENSION)
         && shorter_side.is_finite()
-        && shorter_side >= MIN_PATTERN_SHORTER_SIDE
-        && shorter_side <= MAX_PATTERN_DIMENSION
+        && (MIN_PATTERN_SHORTER_SIDE..=MAX_PATTERN_DIMENSION).contains(&shorter_side)
 }
 
 pub(super) fn crop_bounds_ok(bounds: [f32; 4]) -> bool {

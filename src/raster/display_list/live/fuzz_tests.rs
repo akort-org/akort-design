@@ -130,7 +130,7 @@ fn live_randomised_edits_over_all_test_akdesign_files() {
         rich_scene([64.0, 96.0]),
     ));
 
-    let mut rng = Rng(0x5EED_A10_2026_u64);
+    let mut rng = Rng(0x05EE_DA10_2026_u64);
     let mut applied_total = 0usize;
     let mut applied_from_files = 0usize;
     let mut applied_by_op = [0usize; 3];

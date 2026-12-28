@@ -22,29 +22,29 @@ use replay::{analyze_commands, boolean_stroke_pad_texels, scope_band_pad};
 
 /// Bit `4 * texel + pass` of the 16 samples of one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(self) struct SampleSet(u16);
+struct SampleSet(u16);
 
 impl SampleSet {
-    pub(self) const EMPTY: Self = Self(0);
-    pub(self) const ALL: Self = Self(u16::MAX);
+    const EMPTY: Self = Self(0);
+    const ALL: Self = Self(u16::MAX);
 
-    pub(self) fn is_empty(self) -> bool {
+    fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    pub(self) fn intersects(self, other: Self) -> bool {
+    fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
 
-    pub(self) fn intersect(self, other: Self) -> Self {
+    fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
 
-    pub(self) fn union(self, other: Self) -> Self {
+    fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
-    pub(self) fn set(&mut self, texel: usize, pass: usize) {
+    fn set(&mut self, texel: usize, pass: usize) {
         self.0 |= 1_u16 << (4 * texel + pass);
     }
 }
@@ -221,17 +221,17 @@ pub(crate) fn hits_at(
     Ok((hits, work))
 }
 
-pub(self) struct HitState<'a, 'b> {
-    pub(self) list: &'a DisplayList,
-    pub(self) grid: HitGrid,
-    pub(self) whole_ts: Transform,
-    pub(self) eff_scale: f32,
-    pub(self) canvas_scene: [f32; 4],
-    pub(self) budget: &'a RequestMemoryBudget,
-    pub(self) backend: &'b mut CpuTinySkiaBackend<'a>,
-    pub(self) mini_2x2: &'b mut Pixmap,
-    pub(self) scope_cache: Vec<Option<SampleSet>>,
-    pub(self) work: &'b mut HitWork,
+struct HitState<'a, 'b> {
+    list: &'a DisplayList,
+    grid: HitGrid,
+    whole_ts: Transform,
+    eff_scale: f32,
+    canvas_scene: [f32; 4],
+    budget: &'a RequestMemoryBudget,
+    backend: &'b mut CpuTinySkiaBackend<'a>,
+    mini_2x2: &'b mut Pixmap,
+    scope_cache: Vec<Option<SampleSet>>,
+    work: &'b mut HitWork,
 }
 
 impl HitState<'_, '_> {

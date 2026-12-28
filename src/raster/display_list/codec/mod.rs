@@ -41,6 +41,7 @@ pub(crate) const MAX_REPLAY_DEPTH: usize = 60;
 pub(crate) enum ListDecodeError {
     Truncated { at: usize },
     Invalid { what: &'static str, at: usize },
+    TooDeep { limit: usize, at: usize },
     Limit(DesignError),
 }
 
@@ -50,6 +51,12 @@ impl fmt::Display for ListDecodeError {
             Self::Truncated { at } => write!(f, "display list bytes truncated at offset {at}"),
             Self::Invalid { what, at } => {
                 write!(f, "invalid display list data ({what}) at offset {at}")
+            }
+            Self::TooDeep { limit, at } => {
+                write!(
+                    f,
+                    "display list exceeds maximum nesting depth of {limit} at offset {at}"
+                )
             }
             Self::Limit(err) => write!(f, "display list decode exceeded limit: {err}"),
         }
@@ -181,8 +188,8 @@ pub(crate) fn decode_list(
     let list = decode_list_at(&mut r, 0, budget)?;
     r.finish()?;
     if replay_depth(&list, MAX_REPLAY_DEPTH).is_none() {
-        return Err(ListDecodeError::Invalid {
-            what: "replay depth exceeds limit",
+        return Err(ListDecodeError::TooDeep {
+            limit: MAX_REPLAY_DEPTH,
             at: bytes.len(),
         });
     }
@@ -259,8 +266,8 @@ pub(super) fn decode_list_at(
     let underlay_at = r.pos();
     if r.read_bool()? {
         if nesting >= MAX_LIST_NESTING {
-            return Err(ListDecodeError::Invalid {
-                what: "underlay nesting exceeds limit",
+            return Err(ListDecodeError::TooDeep {
+                limit: MAX_LIST_NESTING,
                 at: underlay_at,
             });
         }

@@ -12,8 +12,7 @@ use tiny_skia::{PathBuilder, Rect};
 use super::{
     CACHE_GITIGNORE_PATH, DIAG_CACHE_CORRUPT, DIAG_CACHE_STALE, DIAG_CACHE_UNAVAILABLE,
     LIST_CACHE_DIR, LookupOutcome, StoreOutcome, list_entry_rel_path, lookup_list_entry,
-    lookup_list_entry_with, store_list_entry, store_list_entry_with, trim_list_cache,
-    trim_list_cache_with_limits,
+    lookup_list_entry_with, store_list_entry, store_list_entry_with, trim_list_cache_with_limits,
 };
 use crate::engine::cache::deps::{Dependency, DependencyState};
 use crate::engine::cache::list_entry::{EntryHead, FrameEntry, MAX_LIST_ENTRY_BYTES};
@@ -264,13 +263,23 @@ fn list_store_miss_store_gitignore_and_verified_image_hit() {
 
     // Store writes `.akort/design-cache/.gitignore` with `*` and leaves the root `.gitignore` untouched.
     match store_list_entry(&ws.jail, &ws.entry) {
-        StoreOutcome::Stored { trim, trim_warning } => {
-            assert_eq!(trim.removed_entries, 0);
+        StoreOutcome::Stored { trim_warning } => {
             assert!(trim_warning.is_none());
         }
         other => panic!("expected Stored, got {other:?}"),
     }
-    assert_eq!(trim_list_cache(&ws.jail, None).unwrap().removed_entries, 0);
+    assert_eq!(
+        trim_list_cache_with_limits(
+            &ws.jail,
+            None,
+            super::LIST_CACHE_MAX_BYTES,
+            super::LIST_CACHE_TRIM_TARGET_BYTES,
+            0,
+        )
+        .unwrap()
+        .removed_entries,
+        0
+    );
     assert_eq!(
         std::fs::read_to_string(ws.dir.path().join(CACHE_GITIGNORE_PATH)).unwrap(),
         "*\n"
@@ -290,8 +299,6 @@ fn list_store_miss_store_gitignore_and_verified_image_hit() {
     ) else {
         panic!("expected cache hit");
     };
-    assert!(hit.copied_image_bytes > 0);
-    assert!(hit.image_budget.peak_bytes() as u64 >= hit.copied_image_bytes);
     assert_eq!(read_asset_bytes(&hit.assets, "png_key"), PNG_BYTES);
     assert_eq!(read_asset_bytes(&hit.assets, "png_alias"), PNG_BYTES);
     assert_eq!(read_asset_bytes(&hit.assets, "jpg_key"), JPEG_BYTES);

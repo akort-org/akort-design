@@ -35,14 +35,15 @@ use super::{
 
 mod capture;
 
-use capture::{CapturedFrame, EntryTap};
+pub(super) use capture::EntryCaptureError;
+use capture::{CapturedFrame, EntryMeta, EntryTap};
 
 pub(super) struct Drawn {
     pub(super) result: RenderResult,
     /// What was drawn, encoded; with `keep_entry` also where the cache is off.
     pub(super) entry: Option<FrameEntry>,
     /// Why `entry` is `None` when `keep_entry` was requested.
-    pub(super) entry_error: Option<String>,
+    pub(super) entry_error: Option<EntryCaptureError>,
     pub(super) assets: WorkspaceAssetStore,
     pub(super) budget: RequestMemoryBudget,
 }
@@ -70,29 +71,35 @@ struct ColdLoaded {
     source: ColdSource,
 }
 
+struct ColdFigSource {
+    loaded: LoadedFigForRender,
+    load_diagnostics: Vec<CapabilityDiagnostic>,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    _gpu_prewarm: crate::raster::gpu::GpuPrewarm,
+}
+
+struct ColdAkDesignSource {
+    compiled: CompiledFig,
+    section: FileSection,
+    canonical: Option<Result<CanonicalCompile, String>>,
+}
+
 enum ColdSource {
-    Fig {
-        loaded: LoadedFigForRender,
-        load_diagnostics: Vec<CapabilityDiagnostic>,
-        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        _gpu_prewarm: crate::raster::gpu::GpuPrewarm,
-    },
-    AkDesign {
-        compiled: CompiledFig,
-        section: FileSection,
-        canonical: Option<Result<CanonicalCompile, String>>,
-    },
+    Fig(Box<ColdFigSource>),
+    AkDesign(Box<ColdAkDesignSource>),
+}
+
+struct HitRead {
+    hit: Box<CacheHit>,
+    limits: DesignLimits,
+    budget: RequestMemoryBudget,
+    font_state: FontState,
 }
 
 enum ReadLockOutcome {
-    Hit {
-        hit: CacheHit,
-        limits: DesignLimits,
-        budget: RequestMemoryBudget,
-        font_state: FontState,
-    },
+    Hit(Box<HitRead>),
     Cold {
-        loaded: ColdLoaded,
+        loaded: Box<ColdLoaded>,
         plan: StorePlan,
     },
 }
@@ -162,12 +169,12 @@ impl DesignEngine {
                     let metadata = RequestMemoryBudget::new(MAX_FRAME_METADATA_BYTES);
                     match lookup_list_entry(&fs, &key, &eff_budget, &metadata) {
                         LookupOutcome::Hit(hit) => {
-                            return Ok(ReadLockOutcome::Hit {
+                            return Ok(ReadLockOutcome::Hit(Box::new(HitRead {
                                 hit,
                                 limits,
                                 budget: eff_budget,
                                 font_state,
-                            });
+                            })));
                         }
                         LookupOutcome::Miss => StorePlan::Store {
                             key,
@@ -189,24 +196,36 @@ impl DesignEngine {
             let loaded = self.load_cold_under_read_lock(
                 file, node_id, req, &peeked, limits, eff_budget, need_trace,
             )?;
-            Ok(ReadLockOutcome::Cold { loaded, plan })
+            Ok(ReadLockOutcome::Cold {
+                loaded: Box::new(loaded),
+                plan,
+            })
         })?;
 
         match outcome {
-            ReadLockOutcome::Hit {
-                hit,
-                limits,
-                budget,
-                font_state,
-            } => match self.try_replay_hit(hit, req, &limits, budget, &font_state, keep_entry) {
-                Ok(drawn) => Ok(drawn),
-                Err(drop_reason) => {
-                    // Hit memory and its request budget are dropped before the cold fallback starts.
-                    self.cold_fallback_after_hit_drop(file, node_id, req, drop_reason, keep_entry)
+            ReadLockOutcome::Hit(hit_read) => {
+                let HitRead {
+                    hit,
+                    limits,
+                    budget,
+                    font_state,
+                } = *hit_read;
+                match self.try_replay_hit(*hit, req, &limits, budget, &font_state, keep_entry) {
+                    Ok(drawn) => Ok(drawn),
+                    Err(drop_reason) => {
+                        // Hit memory and its request budget are dropped before the cold fallback starts.
+                        self.cold_fallback_after_hit_drop(
+                            file,
+                            node_id,
+                            req,
+                            drop_reason,
+                            keep_entry,
+                        )
+                    }
                 }
-            },
+            }
             ReadLockOutcome::Cold { loaded, plan } => {
-                self.finish_cold_draw(loaded, node_id, req, plan, keep_entry)
+                self.finish_cold_draw(*loaded, node_id, req, plan, keep_entry)
             }
         }
     }
@@ -265,12 +284,12 @@ impl DesignEngine {
                 &budget,
                 peeked,
             )?;
-            ColdSource::Fig {
+            ColdSource::Fig(Box::new(ColdFigSource {
                 loaded,
                 load_diagnostics: peeked.raised_limits.clone().into_iter().collect(),
                 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
                 _gpu_prewarm: gpu_prewarm,
-            }
+            }))
         } else {
             let (compiled, origin) = if need_trace {
                 let (c, o) = self.compile_fig_artifact_traced(
@@ -298,11 +317,11 @@ impl DesignEngine {
                     .map_err(|err| format!("failed to finalize canonical compile state: {err}")),
                 Err(incomplete) => Err(format!("incomplete dependency trace: {incomplete}")),
             });
-            ColdSource::AkDesign {
+            ColdSource::AkDesign(Box::new(ColdAkDesignSource {
                 compiled,
                 section,
                 canonical,
-            }
+            }))
         };
         Ok(ColdLoaded {
             limits,
@@ -515,11 +534,7 @@ impl DesignEngine {
             test_hooks::run_before_store();
         }
 
-        let captured = tap.map(|t| {
-            t.captured.unwrap_or_else(|| {
-                Err("display list was not recorded for cache capture".to_owned())
-            })
-        });
+        let captured = tap.map(|t| t.captured.unwrap_or(Err(EntryCaptureError::NotRecorded)));
         let (list_cache, cache_diags, entry, entry_error) = self.finalize_cold_cache(
             plan,
             captured,
@@ -550,7 +565,7 @@ impl DesignEngine {
     fn finalize_cold_cache(
         &self,
         plan: StorePlan,
-        captured: Option<Result<CapturedFrame, String>>,
+        captured: Option<Result<CapturedFrame, EntryCaptureError>>,
         canonical: Result<CanonicalCompile, String>,
         section: &FileSection,
         artifact: &CompiledFigArtifact,
@@ -563,37 +578,39 @@ impl DesignEngine {
         ListCacheStatus,
         Vec<CapabilityDiagnostic>,
         Option<FrameEntry>,
-        Option<String>,
+        Option<EntryCaptureError>,
     ) {
-        let keep_mem =
-            |cap: Option<Result<CapturedFrame, String>>| -> (Option<FrameEntry>, Option<String>) {
-                if !keep_entry {
-                    return (None, None);
-                }
-                let dep = Dependency {
-                    path: artifact.path.clone(),
-                    state: DependencyState::Content {
-                        len: artifact.bytes_len as u64,
-                        sha256: artifact.sha256.clone(),
-                    },
-                };
-                match cap
-                    .unwrap_or_else(|| Err("display list was not captured".to_owned()))
-                    .and_then(|f| {
-                        f.assemble(
-                            [0u8; 32],
-                            artifact.path.clone(),
-                            vec![dep],
-                            drawn_by,
-                            artifact.clone(),
-                            Vec::new(),
-                            metadata,
-                        )
-                    }) {
-                    Ok(entry) => (Some(entry), None),
-                    Err(reason) => (None, Some(reason)),
-                }
+        let keep_mem = |cap: Option<Result<CapturedFrame, EntryCaptureError>>| -> (
+            Option<FrameEntry>,
+            Option<EntryCaptureError>,
+        ) {
+            if !keep_entry {
+                return (None, None);
+            }
+            let dep = Dependency {
+                path: artifact.path.clone(),
+                state: DependencyState::Content {
+                    len: artifact.bytes_len as u64,
+                    sha256: artifact.sha256.clone(),
+                },
             };
+            match cap
+                .unwrap_or(Err(EntryCaptureError::NotCaptured))
+                .and_then(|f| {
+                    f.assemble(EntryMeta {
+                        key: [0u8; 32],
+                        container: artifact.path.clone(),
+                        dependencies: vec![dep],
+                        drawn_by,
+                        artifact: artifact.clone(),
+                        load_diagnostics: Vec::new(),
+                        metadata,
+                    })
+                }) {
+                Ok(entry) => (Some(entry), None),
+                Err(reason) => (None, Some(reason)),
+            }
+        };
 
         let (key, font_state, prior_diag, is_rebuild) = match plan {
             StorePlan::Off => {
@@ -630,21 +647,21 @@ impl DesignEngine {
             }
         };
         let entry = match captured
-            .unwrap_or_else(|| Err("display list was not captured".to_owned()))
+            .unwrap_or(Err(EntryCaptureError::NotCaptured))
             .and_then(|f| {
-                f.assemble(
+                f.assemble(EntryMeta {
                     key,
-                    artifact.path.clone(),
-                    canonical.dependencies,
+                    container: artifact.path.clone(),
+                    dependencies: canonical.dependencies,
                     drawn_by,
-                    canonical.artifact,
-                    canonical.diagnostics,
+                    artifact: canonical.artifact,
+                    load_diagnostics: canonical.diagnostics,
                     metadata,
-                )
+                })
             }) {
             Ok(entry) => entry,
             Err(reason) => {
-                diags.push(cache_unavailable_diag(reason.clone()));
+                diags.push(cache_unavailable_diag(&reason));
                 return (
                     ListCacheStatus::Unavailable,
                     diags,
@@ -686,12 +703,13 @@ fn unpack_cold_source(
     limits: &DesignLimits,
 ) -> DesignResult<ColdInputs> {
     match source {
-        ColdSource::Fig {
-            loaded,
-            load_diagnostics,
-            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-                _gpu_prewarm: _prewarm,
-        } => {
+        ColdSource::Fig(fig) => {
+            let ColdFigSource {
+                loaded,
+                load_diagnostics,
+                #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                    _gpu_prewarm: _prewarm,
+            } = *fig;
             let canonical = Ok(CanonicalCompile {
                 artifact: loaded.artifact.clone(),
                 diagnostics: load_diagnostics.clone(),
@@ -708,11 +726,12 @@ fn unpack_cold_source(
                 canonical,
             })
         }
-        ColdSource::AkDesign {
-            compiled,
-            section,
-            canonical,
-        } => {
+        ColdSource::AkDesign(ak) => {
+            let ColdAkDesignSource {
+                compiled,
+                section,
+                canonical,
+            } = *ak;
             let targets = node_id.as_ref().map(std::slice::from_ref);
             let scope =
                 RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());

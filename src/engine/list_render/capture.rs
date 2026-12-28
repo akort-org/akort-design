@@ -1,20 +1,71 @@
 //! Encodes a frame while it is drawn.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 
 use crate::assets::normalize_asset_hash;
 use crate::engine::cache::deps::Dependency;
-use crate::engine::cache::list_entry::{EntryHead, FrameEntry, MAX_LIST_ENTRY_BYTES};
+use crate::engine::cache::list_entry::{
+    EntryBuildError, EntryHead, FrameEntry, MAX_LIST_ENTRY_BYTES,
+};
+use crate::error::DesignError;
 use crate::ir::{
     AssetStore, CapabilityDiagnostic, CompiledFigArtifact, NodeCrumb, NodeId,
     ResolvedRenderBackend, SourceSpan,
 };
 use crate::kiwi::convert::StoredImage;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::codec::{Writer, encode_list, encode_nodes};
+use crate::raster::display_list::codec::{ListEncodeError, Writer, encode_list, encode_nodes};
 use crate::raster::display_list::{DisplayList, NodeNotes};
 use crate::raster::frame::{FrameHead, FrameTap};
 use crate::text_icons::emoji::installed_emoji_fingerprint;
+
+#[derive(Debug)]
+pub(in crate::engine) enum EntryCaptureError {
+    NotRecorded,
+    NotCaptured,
+    Encode(ListEncodeError),
+    Build(EntryBuildError),
+    MetadataLimit(DesignError),
+    InMemoryImageBlob { key: String },
+    NonArchiveImageSource { key: String },
+    ImageArchiveEntryRead { key: String, source: DesignError },
+    EmojiFingerprint(DesignError),
+}
+
+impl fmt::Display for EntryCaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRecorded => f.write_str("display list was not recorded for cache capture"),
+            Self::NotCaptured => f.write_str("display list was not captured"),
+            Self::Encode(err) => write!(f, "{err}"),
+            Self::Build(err) => write!(f, "{err}"),
+            Self::MetadataLimit(err) => write!(f, "{err}"),
+            Self::InMemoryImageBlob { key } => {
+                write!(f, "in-memory image blob `{key}` has no archive entry")
+            }
+            Self::NonArchiveImageSource { key } => {
+                write!(f, "image `{key}` comes from a non-archive source")
+            }
+            Self::ImageArchiveEntryRead { key, source } => {
+                write!(f, "failed to read archive entry for `{key}`: {source}")
+            }
+            Self::EmojiFingerprint(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for EntryCaptureError {}
+
+pub(super) struct EntryMeta<'a> {
+    pub(super) key: [u8; 32],
+    pub(super) container: String,
+    pub(super) dependencies: Vec<Dependency>,
+    pub(super) drawn_by: ResolvedRenderBackend,
+    pub(super) artifact: CompiledFigArtifact,
+    pub(super) load_diagnostics: Vec<CapabilityDiagnostic>,
+    pub(super) metadata: &'a RequestMemoryBudget,
+}
 
 pub(super) struct CapturedFrame {
     frame: FrameHead,
@@ -28,31 +79,22 @@ pub(super) struct CapturedFrame {
 }
 
 impl CapturedFrame {
-    pub(super) fn assemble(
-        self,
-        key: [u8; 32],
-        container: String,
-        dependencies: Vec<Dependency>,
-        drawn_by: ResolvedRenderBackend,
-        artifact: CompiledFigArtifact,
-        load_diagnostics: Vec<CapabilityDiagnostic>,
-        metadata: &RequestMemoryBudget,
-    ) -> Result<FrameEntry, String> {
+    pub(super) fn assemble(self, meta: EntryMeta<'_>) -> Result<FrameEntry, EntryCaptureError> {
         let head = EntryHead {
-            key,
-            dependencies,
-            container,
+            key: meta.key,
+            dependencies: meta.dependencies,
+            container: meta.container,
             images: self.images,
             emoji_fonts: self.emoji_fonts,
             frame: self.frame,
             halo_pad: self.halo_pad,
-            drawn_by,
+            drawn_by: meta.drawn_by,
             outside: self.outside,
-            artifact,
-            load_diagnostics,
+            artifact: meta.artifact,
+            load_diagnostics: meta.load_diagnostics,
         };
-        FrameEntry::assemble(head, &self.list_bytes, &self.nodes_bytes, metadata)
-            .map_err(|err| err.to_string())
+        FrameEntry::assemble(head, &self.list_bytes, &self.nodes_bytes, meta.metadata)
+            .map_err(EntryCaptureError::Build)
     }
 }
 
@@ -60,7 +102,7 @@ pub(super) struct EntryTap<'a> {
     pub(super) sources: Option<&'a BTreeMap<NodeId, SourceSpan>>,
     pub(super) metadata: RequestMemoryBudget,
     pub(super) assets: &'a AssetStore,
-    pub(super) captured: Option<Result<CapturedFrame, String>>,
+    pub(super) captured: Option<Result<CapturedFrame, EntryCaptureError>>,
 }
 
 impl FrameTap for EntryTap<'_> {
@@ -87,18 +129,18 @@ impl FrameTap for EntryTap<'_> {
                 list,
                 &mut Writer::new(&mut list_bytes, MAX_LIST_ENTRY_BYTES),
             )
-            .map_err(|err| err.to_string())?;
+            .map_err(EntryCaptureError::Encode)?;
             let mut nodes_bytes = Vec::new();
             let remaining = MAX_LIST_ENTRY_BYTES.saturating_sub(list_bytes.len());
             encode_nodes(list, &mut Writer::new(&mut nodes_bytes, remaining))
-                .map_err(|err| err.to_string())?;
+                .map_err(EntryCaptureError::Encode)?;
             let encode_reservation = self
                 .metadata
                 .try_reserve(list_bytes.len().saturating_add(nodes_bytes.len()))
-                .map_err(|err| err.to_string())?;
+                .map_err(EntryCaptureError::MetadataLimit)?;
             let images = collect_stored_images(self.assets, image_names)?;
             let emoji_fonts = if list.uses_emoji_fonts() {
-                Some(installed_emoji_fingerprint().map_err(|err| err.to_string())?)
+                Some(installed_emoji_fingerprint().map_err(EntryCaptureError::EmojiFingerprint)?)
             } else {
                 None
             };
@@ -119,7 +161,7 @@ impl FrameTap for EntryTap<'_> {
 fn collect_stored_images(
     assets: &AssetStore,
     image_names: BTreeSet<String>,
-) -> Result<Vec<StoredImage>, String> {
+) -> Result<Vec<StoredImage>, EntryCaptureError> {
     let mut pending: VecDeque<String> = image_names.into_iter().collect();
     let mut rows: BTreeMap<String, StoredImage> = BTreeMap::new();
     while let Some(raw_key) = pending.pop_front() {
@@ -140,13 +182,15 @@ fn collect_stored_images(
             pending.push_back(thumb.clone());
         }
         if assets.blobs.contains_key(&key) {
-            return Err(format!("in-memory image blob `{key}` has no archive entry"));
+            return Err(EntryCaptureError::InMemoryImageBlob { key });
         }
         let entry = match assets.lazy_sources.get(&key) {
             Some(source) => match source.archive_entry() {
                 Ok(Some(archive)) => Some(archive),
-                Ok(None) => return Err(format!("image `{key}` comes from a non-archive source")),
-                Err(err) => return Err(format!("failed to read archive entry for `{key}`: {err}")),
+                Ok(None) => return Err(EntryCaptureError::NonArchiveImageSource { key }),
+                Err(source) => {
+                    return Err(EntryCaptureError::ImageArchiveEntryRead { key, source });
+                }
             },
             None => None,
         };

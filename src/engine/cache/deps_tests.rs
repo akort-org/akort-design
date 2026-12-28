@@ -177,7 +177,7 @@ fn traced_fs_overrides_every_workspace_fs_method_without_default_fallback() {
     graph
         .asset_digests
         .insert("stream.bin".to_owned(), sha256_hex(b"streamed"));
-    let deps = traced.finish(&graph).expect("all reads logged");
+    let deps = traced.finish_reported(&graph).expect("all reads logged");
     let jailed = JailedFs::new(dir.path()).unwrap();
     assert_eq!(first_change(&jailed, &deps).unwrap(), None);
 
@@ -194,7 +194,7 @@ fn traced_fs_overrides_every_workspace_fs_method_without_default_fallback() {
 
     // write_atomic delegates directly and marks the trace incomplete.
     let spy_write = SpyFs::new(JailedFs::new(dir.path()).unwrap());
-    let traced_write = TracedFs::new(&spy_write);
+    let traced_write = TracedFs::with_dir_cap(&spy_write, HARD_MAX_PROJECT_FILES);
     traced_write.write_atomic("written.txt", b"ok").unwrap();
     assert_eq!(spy_write.calls(), vec!["write_atomic:written.txt"]);
     let err = traced_write.finish_reported(&empty_graph()).unwrap_err();
@@ -239,10 +239,10 @@ fn traced_fs_hashes_read_bytes_once_and_rejects_unlogged_or_conflicting_reads() 
         reads: Mutex::new(0),
         payload: b"exact-bytes".to_vec(),
     };
-    let traced = TracedFs::new(&once);
+    let traced = TracedFs::with_dir_cap(&once, HARD_MAX_PROJECT_FILES);
     let got = traced.read_bytes("one.txt", 64).unwrap();
     assert_eq!(got, b"exact-bytes");
-    let deps = traced.finish(&empty_graph()).unwrap();
+    let deps = traced.finish_reported(&empty_graph()).unwrap();
     assert_eq!(
         deps,
         vec![Dependency {
@@ -258,26 +258,22 @@ fn traced_fs_hashes_read_bytes_once_and_rejects_unlogged_or_conflicting_reads() 
     write_file(dir.path(), "untracked.bin", b"secret");
     let jailed = JailedFs::new(dir.path()).unwrap();
 
-    // Unlogged open_stream -> finish() returns None with a reason.
-    let traced = TracedFs::new(&jailed);
-    assert!(traced.open_stream("untracked.bin").unwrap().is_some());
-    assert!(traced.finish(&empty_graph()).is_none());
-
-    let traced = TracedFs::new(&jailed);
+    // Unlogged open_stream -> finish_reported() returns Err with a reason.
+    let traced = TracedFs::with_dir_cap(&jailed, HARD_MAX_PROJECT_FILES);
     assert!(traced.open_stream("untracked.bin").unwrap().is_some());
     let err = traced.finish_reported(&empty_graph()).unwrap_err();
     assert!(err.reason.contains("untracked.bin"), "{err}");
 
-    // Conflicting observations on the same path -> finish() returns None with a reason.
-    let traced = TracedFs::new(&jailed);
+    // Conflicting observations on the same path -> finish_reported() returns Err with a reason.
+    let traced = TracedFs::with_dir_cap(&jailed, HARD_MAX_PROJECT_FILES);
     assert_eq!(traced.read_bytes("untracked.bin", 64).unwrap(), b"secret");
     write_file(dir.path(), "untracked.bin", b"edited");
     assert_eq!(traced.read_bytes("untracked.bin", 64).unwrap(), b"edited");
     let err = traced.finish_reported(&empty_graph()).unwrap_err();
     assert!(err.reason.contains("untracked.bin"), "{err}");
 
-    // Non-NotFound error during traced read -> finish() returns None with a reason.
-    let traced = TracedFs::new(&jailed);
+    // Non-NotFound error during traced read -> finish_reported() returns Err with a reason.
+    let traced = TracedFs::with_dir_cap(&jailed, HARD_MAX_PROJECT_FILES);
     assert!(traced.read_bytes("untracked.bin", 2).is_err());
     let err = traced.finish_reported(&empty_graph()).unwrap_err();
     assert!(err.reason.contains("untracked.bin"), "{err}");
@@ -294,13 +290,13 @@ fn first_change_checks_exists_content_and_listing_with_original_limit() {
     write_file(dir.path(), "wide/3.txt", b"3");
 
     let jailed = JailedFs::new(dir.path()).unwrap();
-    let traced = TracedFs::new(&jailed);
+    let traced = TracedFs::with_dir_cap(&jailed, HARD_MAX_PROJECT_FILES);
     assert!(!traced.exists("missing.txt").unwrap());
     assert!(traced.exists("items").unwrap());
     let _ = traced.read_bytes("data.txt", 32).unwrap();
     let _ = traced.list_dir_with_limit("items", 2).unwrap();
     let _ = traced.list_dir_with_limit("wide", 10).unwrap();
-    let deps = traced.finish(&empty_graph()).unwrap();
+    let deps = traced.finish_reported(&empty_graph()).unwrap();
 
     // A jail whose default max_project_files is 2 still passes `wide` (3 files) via its recorded cap 10.
     let tight_limits = DesignLimits {
@@ -727,27 +723,35 @@ fn canonical_compile_tracks_absent_diag_sidecar_and_fig_load_tracks_source_and_t
         ..ThemeOverlay::default()
     };
 
-    let inputs = engine
-        .load_doc_assets_for_direct_render(
-            "source.fig",
-            Some(&overlay),
-            RenderScope::for_targets(None, false, Some(1.0)),
-            None,
-            None,
-        )
+    // Verify load_fig_for_render_traced exposes container section and dependencies.
+    let loaded = engine
+        .tx
+        .with_read_lock(|| {
+            let peeked = engine.peek_manifest_under_fence()?;
+            let budget = RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            engine.load_fig_for_render_traced(
+                "source.fig",
+                Some(&overlay),
+                RenderScope::for_targets(None, false, Some(1.0)),
+                &budget,
+                &peeked,
+            )
+        })
         .unwrap();
-    let container = inputs.container.expect("fig direct inputs carry container");
-    assert_eq!(container.digest().unwrap().sha256, inputs.artifact.sha256);
-    assert_eq!(inputs.dependencies.len(), 2);
     assert_eq!(
-        first_change(engine.fs(), &inputs.dependencies).unwrap(),
+        loaded.section.digest().unwrap().sha256,
+        loaded.artifact.sha256
+    );
+    assert_eq!(loaded.dependencies.len(), 2);
+    assert_eq!(
+        first_change(engine.fs(), &loaded.dependencies).unwrap(),
         None
     );
 
     // Root .gitignore does not invalidate .fig render dependencies.
     write_file(dir.path(), ".gitignore", b".akort/\n");
     assert_eq!(
-        first_change(engine.fs(), &inputs.dependencies).unwrap(),
+        first_change(engine.fs(), &loaded.dependencies).unwrap(),
         None
     );
 
@@ -758,7 +762,7 @@ fn canonical_compile_tracks_absent_diag_sidecar_and_fig_load_tracks_source_and_t
         b"tokens \"Theme\" modes=[light] {\n  color bg = #998877\n}\n",
     );
     assert_eq!(
-        first_change(engine.fs(), &inputs.dependencies)
+        first_change(engine.fs(), &loaded.dependencies)
             .unwrap()
             .as_deref(),
         Some("dark.akdesign")
@@ -769,7 +773,7 @@ fn canonical_compile_tracks_absent_diag_sidecar_and_fig_load_tracks_source_and_t
         b"tokens \"Theme\" modes=[light] {\n  color bg = #223344\n}\n",
     );
     assert_eq!(
-        first_change(engine.fs(), &inputs.dependencies).unwrap(),
+        first_change(engine.fs(), &loaded.dependencies).unwrap(),
         None
     );
 
@@ -778,7 +782,7 @@ fn canonical_compile_tracks_absent_diag_sidecar_and_fig_load_tracks_source_and_t
     mutated_fig.push(0);
     write_file(dir.path(), "source.fig", &mutated_fig);
     assert_eq!(
-        first_change(engine.fs(), &inputs.dependencies)
+        first_change(engine.fs(), &loaded.dependencies)
             .unwrap()
             .as_deref(),
         Some("source.fig")

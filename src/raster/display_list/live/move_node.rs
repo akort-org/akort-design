@@ -413,8 +413,9 @@ fn verify_and_plan_moved_commands(
     let (start, end) = (range.start as usize, range.end as usize);
     let mut stack: Vec<usize> = Vec::new();
 
-    for cmd_idx in start..end {
-        match &list.commands[cmd_idx] {
+    for (offset, cmd) in list.commands[start..end].iter().enumerate() {
+        let cmd_idx = start + offset;
+        match cmd {
             PaintCmd::BeginSubtree { cull_bounds, .. } => {
                 let Some(&row_idx) = begin_to_row.get(&cmd_idx) else {
                     return Err(RebuildReason::UnprovenNode);
@@ -500,10 +501,10 @@ fn check_enclosing_layers(list: &DisplayList, target_start: usize) -> Result<(),
                 open_bad.push(bounds_hint.is_some());
             }
             PaintCmd::PushPassThroughLayer { .. } => open_bad.push(true),
-            PaintCmd::PopIsolatedLayer | PaintCmd::PopPassThroughLayer => {
-                if open_bad.pop().is_none() {
-                    return Err(RebuildReason::UnprovenScene);
-                }
+            PaintCmd::PopIsolatedLayer | PaintCmd::PopPassThroughLayer
+                if open_bad.pop().is_none() =>
+            {
+                return Err(RebuildReason::UnprovenScene);
             }
             _ => {}
         }

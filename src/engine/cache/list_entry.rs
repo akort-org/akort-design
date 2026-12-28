@@ -17,8 +17,10 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::DisplayList;
 use crate::raster::display_list::codec::{
     DL_CACHE_FORMAT_VERSION, ListDecodeError, ListEncodeError, Reader, Writer, decode_list,
-    decode_nodes, encode_list, encode_nodes,
+    decode_nodes,
 };
+#[cfg(test)]
+use crate::raster::display_list::codec::{encode_list, encode_nodes};
 use crate::raster::frame::FrameHead;
 
 pub(crate) const ENTRY_MAGIC: &[u8; 8] = b"AKORTDL\0";
@@ -109,7 +111,7 @@ impl FrameEntry {
                 at: 0,
             });
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4-byte version"));
+        let version = read_u32_le(&bytes, 8)?;
         if version != DL_CACHE_FORMAT_VERSION {
             return Err(ListDecodeError::Invalid {
                 what: "entry format version",
@@ -127,9 +129,9 @@ impl FrameEntry {
             });
         }
 
-        let head_len = read_u32_le(&bytes, 12) as usize;
-        let list_len = read_u32_le(&bytes, 16) as usize;
-        let nodes_len = read_u32_le(&bytes, 20) as usize;
+        let head_len = read_u32_le(&bytes, 12)? as usize;
+        let list_len = read_u32_le(&bytes, 16)? as usize;
+        let nodes_len = read_u32_le(&bytes, 20)? as usize;
         let head_end = HEADER_BYTES
             .checked_add(head_len)
             .ok_or(ListDecodeError::Invalid {
@@ -170,6 +172,7 @@ impl FrameEntry {
     }
 
     /// Encodes `list` and its node section and assembles a verified entry charged to `metadata`.
+    #[cfg(test)]
     pub(crate) fn encode(
         head: EntryHead,
         list: &DisplayList,
@@ -205,6 +208,7 @@ impl FrameEntry {
             },
             ListDecodeError::Limit(other) => EntryBuildError::Limit(other),
             ListDecodeError::Invalid { what, .. } => EntryBuildError::InvalidHead(what),
+            ListDecodeError::TooDeep { .. } => EntryBuildError::InvalidHead("nesting depth"),
             ListDecodeError::Truncated { .. } => EntryBuildError::InvalidHead("truncated head"),
         })?;
 
@@ -424,12 +428,12 @@ fn validate_entry_head(head: &EntryHead) -> Result<(), ListDecodeError> {
     Ok(())
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(
-        bytes[offset..offset + 4]
-            .try_into()
-            .expect("4-byte header slice"),
-    )
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, ListDecodeError> {
+    bytes
+        .get(offset..)
+        .and_then(|slice| slice.first_chunk::<4>())
+        .map(|&arr| u32::from_le_bytes(arr))
+        .ok_or(ListDecodeError::Truncated { at: offset })
 }
 
 fn encode_head(head: &EntryHead, out: &mut Writer<'_>) -> Result<(), ListEncodeError> {
@@ -559,7 +563,7 @@ fn encode_head(head: &EntryHead, out: &mut Writer<'_>) -> Result<(), ListEncodeE
 }
 
 fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
-    let key: [u8; 32] = r.read_bytes(32)?.try_into().expect("32-byte key");
+    let key: [u8; 32] = r.read_array::<32>()?;
 
     let dep_count = r.read_count(6)?;
     let mut dependencies = Vec::with_capacity(dep_count);

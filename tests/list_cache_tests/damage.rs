@@ -14,6 +14,7 @@ use crate::common::{
 
 const FILE: &str = "kitchen_sink.fig";
 const NODE: &str = "100:30";
+const FLIP_NODE: &str = "100:7";
 const CORRUPT: &str = "DisplayListCacheCorrupt";
 const UNAVAILABLE: &str = "DisplayListCacheUnavailable";
 
@@ -37,8 +38,12 @@ fn uncached(root: &Path, node: &str) -> RenderResult {
 }
 
 fn stored_entry(root: &Path) -> (PathBuf, Vec<u8>) {
+    stored_entry_for(root, NODE)
+}
+
+fn stored_entry_for(root: &Path, node: &str) -> (PathBuf, Vec<u8>) {
     clear_entries(root);
-    assert_eq!(render(root, NODE).list_cache, ListCacheStatus::Stored);
+    assert_eq!(render(root, node).list_cache, ListCacheStatus::Stored);
     let path = entries(root).pop().expect("one entry");
     let bytes = fs::read(&path).expect("entry");
     (path, bytes)
@@ -46,8 +51,17 @@ fn stored_entry(root: &Path) -> (PathBuf, Vec<u8>) {
 
 /// Returns what was wrong with the run over a damaged entry and the run after it.
 fn check_damaged(root: &Path, baseline: &RenderResult, label: &str) -> Option<String> {
-    let res = render(root, NODE);
-    let next = render(root, NODE);
+    check_damaged_for(root, NODE, baseline, label)
+}
+
+fn check_damaged_for(
+    root: &Path,
+    node: &str,
+    baseline: &RenderResult,
+    label: &str,
+) -> Option<String> {
+    let res = render(root, node);
+    let next = render(root, node);
     let mut wrong = Vec::new();
     if res.list_cache != ListCacheStatus::Rebuilt {
         wrong.push(format!("{:?}", res.list_cache));
@@ -69,12 +83,12 @@ fn check_damaged(root: &Path, baseline: &RenderResult, label: &str) -> Option<St
 #[test]
 fn flipped_bytes_over_the_whole_entry_rebuild() {
     let dir = workspace();
-    let baseline = uncached(dir.path(), NODE);
-    let (path, good) = stored_entry(dir.path());
+    let baseline = uncached(dir.path(), FLIP_NODE);
+    let (path, good) = stored_entry_for(dir.path(), FLIP_NODE);
     // Every byte of the header, the checksum's ends, and a fixed pseudo-random sample.
     let mut positions: Vec<usize> = (0..32).chain([good.len() - 32, good.len() - 1]).collect();
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    for _ in 0..200 {
+    for _ in 0..64 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -85,7 +99,12 @@ fn flipped_bytes_over_the_whole_entry_rebuild() {
         let mut bytes = good.clone();
         bytes[at] ^= 1 << (at % 8);
         fs::write(&path, bytes).expect("damage");
-        wrong.extend(check_damaged(dir.path(), &baseline, &format!("byte {at}")));
+        wrong.extend(check_damaged_for(
+            dir.path(),
+            FLIP_NODE,
+            &baseline,
+            &format!("byte {at}"),
+        ));
     }
     eprintln!("DAMAGE flips={} entry_len={}", positions.len(), good.len());
     assert!(

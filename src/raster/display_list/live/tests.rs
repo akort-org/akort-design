@@ -132,7 +132,6 @@ pub(super) fn build_doc(roots: &[&str], nodes: Vec<NodeRecord>) -> AkDesignDocum
         name: "Page".to_owned(),
         background: Some(ColorRgba::new(0.95, 0.95, 0.95, 1.0)),
         root_children: roots.iter().map(|s| NodeId::new(*s)).collect(),
-        ..PageMeta::default()
     };
     AkDesignDocument {
         name: "LiveTest".to_owned(),

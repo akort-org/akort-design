@@ -116,11 +116,9 @@ pub(crate) struct TracedFs<'a> {
     log: Mutex<TraceLog>,
 }
 
-impl<'a> TracedFs<'a> {
-    pub(crate) fn new(inner: &'a dyn WorkspaceFs) -> Self {
-        Self::with_dir_cap(inner, HARD_MAX_PROJECT_FILES)
-    }
+pub(in crate::engine) type TracedDeps = Result<Vec<Dependency>, TraceIncomplete>;
 
+impl<'a> TracedFs<'a> {
     pub(crate) fn with_dir_cap(inner: &'a dyn WorkspaceFs, default_dir_cap: usize) -> Self {
         Self {
             inner,
@@ -129,16 +127,8 @@ impl<'a> TracedFs<'a> {
         }
     }
 
-    /// Call it before the graph is linked; `None` if any read could not be logged.
-    pub(crate) fn finish(self, graph: &ProjectGraph) -> Option<Vec<Dependency>> {
-        self.finish_reported(graph).ok()
-    }
-
-    /// Same as [`Self::finish`], returning the reason when the trace is incomplete.
-    pub(crate) fn finish_reported(
-        self,
-        graph: &ProjectGraph,
-    ) -> Result<Vec<Dependency>, TraceIncomplete> {
+    /// Call it before the graph is linked; returns the reason when the trace is incomplete.
+    pub(crate) fn finish_reported(self, graph: &ProjectGraph) -> TracedDeps {
         let mut log = match self.log.into_inner() {
             Ok(log) => log,
             Err(_) => {
@@ -561,10 +551,7 @@ pub(in crate::engine) fn load_graph_maybe_traced(
     budget: &RequestMemoryBudget,
     peeked: &PeekedManifestSnapshot,
     trace: bool,
-) -> DesignResult<(
-    ProjectGraph,
-    Option<Result<Vec<Dependency>, TraceIncomplete>>,
-)> {
+) -> DesignResult<(ProjectGraph, Option<TracedDeps>)> {
     let parser = AkDesignParser::new();
     if !trace {
         let graph = load_project_graph_with_limits(

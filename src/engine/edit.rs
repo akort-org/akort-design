@@ -181,7 +181,7 @@ impl DesignEngine {
                 .filter(|dep| !patched_texts.contains_key(&dep.path))
                 .collect();
 
-            Ok(PrepareResult::Ready(PreparedEdits {
+            Ok(PrepareResult::Ready(Box::new(PreparedEdits {
                 plan: EditPlan {
                     description: format!("apply {} edit(s) to `{file}`", ops.len()),
                     writes,
@@ -190,22 +190,24 @@ impl DesignEngine {
                 unchanged_deps,
                 peeked,
                 budget: eff_budget,
-            }))
+            })))
         })
     }
 }
 
 enum PrepareResult {
-    Ready(PreparedEdits),
+    Ready(Box<PreparedEdits>),
     NoChanges,
     Refused { op: usize, reason: EditRefusal },
 }
 
+type GroupedOps = BTreeMap<String, Vec<(usize, EditOp)>>;
+
 fn group_ops_by_module(
     linked: &LinkedProject,
     ops: &[EditOp],
-) -> Result<BTreeMap<String, Vec<(usize, EditOp)>>, (usize, EditRefusal)> {
-    let mut grouped: BTreeMap<String, Vec<(usize, EditOp)>> = BTreeMap::new();
+) -> Result<GroupedOps, (usize, EditRefusal)> {
+    let mut grouped: GroupedOps = BTreeMap::new();
     for (idx, op) in ops.iter().enumerate() {
         let rel_path = resolve_op_module(linked, op).map_err(|reason| (idx, reason))?;
         grouped.entry(rel_path).or_default().push((idx, op.clone()));

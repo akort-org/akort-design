@@ -5,7 +5,7 @@ use std::ops::Deref;
 use crate::assets::WorkspaceAssetStore;
 use crate::assets::png_budget::enforce_budget_ceiling;
 use crate::error::{DesignError, DesignResult};
-use crate::fs::{FileSection, JailedFs, WorkspaceFs as _};
+use crate::fs::{JailedFs, WorkspaceFs as _};
 use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, LINK_TARGET_MISSING,
@@ -73,8 +73,6 @@ pub(super) struct DirectRenderInputs {
     pub(super) assets: AssetStore,
     pub(super) overlay: Option<ThemeOverlay>,
     pub(super) artifact: CompiledFigArtifact,
-    pub(super) container: Option<FileSection>,
-    pub(super) dependencies: Vec<Dependency>,
     pub(super) limits: DesignLimits,
     pub(super) budget: RequestMemoryBudget,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -257,8 +255,6 @@ impl DesignEngine {
                     assets: loaded.assets,
                     overlay: loaded.overlay,
                     artifact: loaded.artifact,
-                    container: Some(loaded.section),
-                    dependencies: loaded.dependencies,
                     limits: peeked.effective_limits,
                     budget: effective_budget,
                     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -302,8 +298,6 @@ impl DesignEngine {
                     bytes_len: 0,
                     cache_hit: false,
                 },
-                container: None,
-                dependencies: Vec::new(),
                 limits: peeked.effective_limits,
                 budget: effective_budget,
                 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]

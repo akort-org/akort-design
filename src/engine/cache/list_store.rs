@@ -36,14 +36,12 @@ const STALE_TMP_MAX_AGE_NANOS: i128 = (STALE_TMP_MAX_AGE_SECS as i128) * 1_000_0
 pub(crate) struct CacheHit {
     pub(crate) entry: FrameEntry,
     pub(crate) assets: AssetStore,
-    pub(crate) image_budget: RequestMemoryBudget,
-    pub(crate) copied_image_bytes: u64,
 }
 
 /// Outcome of looking up one display-list cache entry.
 #[derive(Debug)]
 pub(crate) enum LookupOutcome {
-    Hit(CacheHit),
+    Hit(Box<CacheHit>),
     /// Entry does not exist on disk; emits no diagnostic.
     Miss,
     /// A dependency, container, or emoji font changed.
@@ -66,7 +64,6 @@ pub(crate) struct TrimReport {
 #[derive(Debug)]
 pub(crate) enum StoreOutcome {
     Stored {
-        trim: TrimReport,
         trim_warning: Option<CapabilityDiagnostic>,
     },
     Unavailable(CapabilityDiagnostic),
@@ -232,14 +229,13 @@ pub(crate) fn lookup_list_entry_with(
         ));
     }
 
-    let (ranges, copied_image_bytes) =
-        match verified_image_ranges(&entry.head().images, expected_len) {
-            Ok(pair) => pair,
-            Err(ListDecodeError::Limit(err)) => {
-                return LookupOutcome::Unavailable(cache_unavailable_diag(err));
-            }
-            Err(err) => return LookupOutcome::Corrupt(cache_corrupt_diag(err)),
-        };
+    let (ranges, _) = match verified_image_ranges(&entry.head().images, expected_len) {
+        Ok(pair) => pair,
+        Err(ListDecodeError::Limit(err)) => {
+            return LookupOutcome::Unavailable(cache_unavailable_diag(err));
+        }
+        Err(err) => return LookupOutcome::Corrupt(cache_corrupt_diag(err)),
+    };
 
     let image_budget = RequestMemoryBudget::new(MAX_VERIFIED_IMAGE_BYTES);
     let (digest, copy) = match container.digest_and_copy(&ranges, &image_budget) {
@@ -266,12 +262,7 @@ pub(crate) fn lookup_list_entry_with(
         Err(err) => return LookupOutcome::Corrupt(cache_corrupt_diag(err)),
     };
 
-    LookupOutcome::Hit(CacheHit {
-        entry,
-        assets,
-        image_budget,
-        copied_image_bytes,
-    })
+    LookupOutcome::Hit(Box::new(CacheHit { entry, assets }))
 }
 
 /// Atomically writes `entry`, ensures `.akort/design-cache/.gitignore`, and trims the cache directory.
@@ -321,12 +312,8 @@ pub(crate) fn store_list_entry_with(
     }
 
     match trim_list_cache_with_limits(fs, Some(&rel_path), max_bytes, target_bytes, now_nanos) {
-        Ok(trim) => StoreOutcome::Stored {
-            trim,
-            trim_warning: None,
-        },
+        Ok(_trim) => StoreOutcome::Stored { trim_warning: None },
         Err(err) => StoreOutcome::Stored {
-            trim: TrimReport::default(),
             trim_warning: Some(cache_unavailable_diag(format!(
                 "stored entry but failed to trim cache: {err}"
             ))),
@@ -339,20 +326,6 @@ fn ensure_cache_gitignore(fs: &JailedFs) -> DesignResult<()> {
         fs.write_atomic(CACHE_GITIGNORE_PATH, CACHE_GITIGNORE_CONTENT)?;
     }
     Ok(())
-}
-
-/// Trims `.akort/design-cache/dl/` over 1 GiB down to 768 MiB, oldest first, never deleting `keep_rel_path`.
-pub(crate) fn trim_list_cache(
-    fs: &JailedFs,
-    keep_rel_path: Option<&str>,
-) -> DesignResult<TrimReport> {
-    trim_list_cache_with_limits(
-        fs,
-        keep_rel_path,
-        LIST_CACHE_MAX_BYTES,
-        LIST_CACHE_TRIM_TARGET_BYTES,
-        current_time_nanos(),
-    )
 }
 
 /// Trims `.akort/design-cache/dl/` using explicit byte thresholds and clock time.

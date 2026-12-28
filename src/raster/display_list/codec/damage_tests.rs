@@ -410,7 +410,13 @@ fn codec_rejects_100k_nested_blurred_layers_cells_and_booleans() {
     }
     w.write_u8(0).unwrap();
     let dec_layers = decode_list(&wire_layers, &budget).expect_err("100k blurred layers wire");
-    assert!(matches!(dec_layers, ListDecodeError::Invalid { .. }));
+    assert!(matches!(
+        dec_layers,
+        ListDecodeError::TooDeep {
+            limit: MAX_REPLAY_DEPTH,
+            ..
+        }
+    ));
 
     let mut wire_cells = Vec::new();
     for _ in 0..100_000 {
@@ -423,7 +429,13 @@ fn codec_rejects_100k_nested_blurred_layers_cells_and_booleans() {
         w.write_str("c").unwrap();
     }
     let dec_cells = decode_list(&wire_cells, &budget).expect_err("100k nested cells wire");
-    assert!(matches!(dec_cells, ListDecodeError::Invalid { .. }));
+    assert!(matches!(
+        dec_cells,
+        ListDecodeError::TooDeep {
+            limit: MAX_LIST_NESTING,
+            ..
+        }
+    ));
 
     let mut wire_bools = Vec::new();
     write_empty_list_header(&mut wire_bools);
@@ -440,7 +452,13 @@ fn codec_rejects_100k_nested_blurred_layers_cells_and_booleans() {
         }
     }
     let dec_bools = decode_list(&wire_bools, &budget).expect_err("100k nested booleans wire");
-    assert!(matches!(dec_bools, ListDecodeError::Invalid { .. }));
+    assert!(matches!(
+        dec_bools,
+        ListDecodeError::TooDeep {
+            limit: MAX_BOOLEAN_DEPTH,
+            ..
+        }
+    ));
 }
 
 #[test]

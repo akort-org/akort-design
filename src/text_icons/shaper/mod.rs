@@ -31,8 +31,8 @@ use crate::traits::TextShaper;
 #[cfg(not(target_arch = "wasm32"))]
 use self::font_dirs::{FONT_DIRS_VAR, FontDirs};
 use self::font_resolve::{
-    InitialFontSource, ShaperState, build_db_from_font_bytes, build_embedded_db,
-    embedded_font_bytes_len, initial_font_hasher, normalize_font_features,
+    ShaperState, build_db_from_font_bytes, build_embedded_db, embedded_font_bytes_len,
+    initial_font_hasher, normalize_font_features,
 };
 use self::layout::{shape_lines, shape_with_state};
 
@@ -63,7 +63,7 @@ impl CosmicTextShaper {
                 embedded_bytes,
                 None,
                 Vec::new(),
-                initial_font_hasher(InitialFontSource::Embedded),
+                initial_font_hasher(b"embedded", None),
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
@@ -80,8 +80,8 @@ impl CosmicTextShaper {
         let fonts = FontDirs::load(&dirs, &mut db);
         let bytes = embedded_font_bytes_len() + fonts.loaded_bytes;
         let hasher = match fonts.fingerprint.as_deref() {
-            Some(fingerprint) => initial_font_hasher(InitialFontSource::FontDirs(fingerprint)),
-            None => initial_font_hasher(InitialFontSource::Embedded),
+            Some(fingerprint) => initial_font_hasher(b"dirs", Some(fingerprint)),
+            None => initial_font_hasher(b"embedded", None),
         };
         Self {
             state: Mutex::new(ShaperState::from_db(db, bytes, None, Vec::new(), hasher)),
@@ -124,7 +124,7 @@ impl CosmicTextShaper {
                 embedded_bytes,
                 Some(budget),
                 vec![reservation],
-                initial_font_hasher(InitialFontSource::Embedded),
+                initial_font_hasher(b"embedded", None),
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
@@ -147,7 +147,7 @@ impl CosmicTextShaper {
                 embedded_bytes,
                 None,
                 Vec::new(),
-                initial_font_hasher(InitialFontSource::System),
+                initial_font_hasher(b"system", None),
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,

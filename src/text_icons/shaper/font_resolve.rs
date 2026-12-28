@@ -119,27 +119,15 @@ struct FaceRegistrationMeta {
 /// Styles whose line height is kept.
 const MAX_LINE_HEIGHTS: usize = 1024;
 
-pub(super) enum InitialFontSource<'a> {
-    Embedded,
-    FontDirs(&'a str),
-    System,
-}
-
-pub(super) fn initial_font_hasher(source: InitialFontSource<'_>) -> Sha256 {
+/// `source` tells kinds of shapers apart; `fingerprint` covers the font directories.
+pub(super) fn initial_font_hasher(source: &[u8], fingerprint: Option<&str>) -> Sha256 {
     let mut hasher = Sha256::new();
     hasher.update(b"font_state:v1\0");
-    match source {
-        InitialFontSource::Embedded => {
-            hasher.update(b"embedded\0");
-        }
-        InitialFontSource::FontDirs(fingerprint) => {
-            hasher.update(b"dirs\0");
-            hasher.update((fingerprint.len() as u64).to_le_bytes());
-            hasher.update(fingerprint.as_bytes());
-        }
-        InitialFontSource::System => {
-            hasher.update(b"system\0");
-        }
+    hasher.update(source);
+    hasher.update(b"\0");
+    if let Some(fingerprint) = fingerprint {
+        hasher.update((fingerprint.len() as u64).to_le_bytes());
+        hasher.update(fingerprint.as_bytes());
     }
     hasher
 }

@@ -327,6 +327,7 @@ mod native {
         if !keep_images {
             runtime.images = GpuImageCache::new(&runtime.ctx);
         }
+        runtime.images.begin_request();
         let resources = GpuReplayResources {
             ctx: &runtime.ctx,
             pipes: &runtime.pipes,
@@ -342,6 +343,9 @@ mod native {
             diagnostics,
             outcome,
         );
+        if let Some(limit) = runtime.images.take_reuse_limit() {
+            outcome.note_limit(limit);
+        }
         let (rendered, reusable) = settle_frame(&runtime.ctx, rendered);
         if reusable {
             *slot = Some(runtime);
@@ -791,6 +795,9 @@ mod native_tests {
         assert_eq!(pixels, empty.0);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod reuse_outcome_tests;
 
 #[cfg(test)]
 mod tests {

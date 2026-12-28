@@ -340,13 +340,13 @@ pub fn corner_spatial(i: i32, j: i32) -> [f32; 3] {
 pub fn grad_from_spatial(spatial: [f32; 3], params: [f32; 3]) -> [f32; 2] {
     let [u_val, xf, yf] = spatial;
     let [h1, h2, h_scalar] = params;
-    let kx_x = unfused1(DOT_X_X * h1);
-    let kx_y = unfused1(DOT_X_Y * h1);
-    let dot_x = fma_exact_f32(kx_y, yf, unfused1(kx_x * xf));
+    let px1 = unfused1(xf * h1);
+    let py1 = unfused1(yf * h1);
+    let dot_x = fma_exact_f32(DOT_X_Y, py1, unfused1(DOT_X_X * px1));
     let tx = unfused1(unfused1(dot_x * 0.25) * 0.25);
-    let ky_x = unfused1(DOT_Y_X * h2);
-    let ky_y = unfused1(DOT_Y_Y * h2);
-    let dot_y = fma_exact_f32(ky_y, yf, unfused1(ky_x * xf));
+    let px2 = unfused1(xf * h2);
+    let py2 = unfused1(yf * h2);
+    let dot_y = fma_exact_f32(DOT_Y_Y, py2, unfused1(DOT_Y_X * px2));
     let ty = unfused1(unfused1(dot_y * 0.25) * 0.25);
     let sx = mufu_sin_rtx4090(tx);
     let sy = mufu_sin_rtx4090(ty);

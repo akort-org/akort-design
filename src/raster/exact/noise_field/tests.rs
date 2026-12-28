@@ -359,3 +359,67 @@ fn closed_form_seed_law_distinct_seeds_and_channel_shift_without_hook() {
         }
     }
 }
+
+#[test]
+fn o6_noise_rules_dot_ph_luminance_and_multitone_abs_threshold() {
+    // 1. Luminance weights are 0.213, 0.715, 0.072 (proved on oracle6 N6-noise).
+    assert_eq!(noise_luminance(1.0, 0.0, 0.0), 0.213_f32);
+    assert_eq!(noise_luminance(0.0, 1.0, 0.0), 0.715_f32);
+    assert_eq!(noise_luminance(0.0, 0.0, 1.0), 0.072_f32);
+
+    // 2. Gradient dot scales lattice coords by h1/h2 before dotting with (12.42, 78.23)/(-19.98, 31.21).
+    let src = NoiseGradientSource::for_seed(2133);
+    let p = src.params[0][2];
+    let spatial = corner_spatial(192, -192);
+    let got = grad_from_spatial(spatial, p);
+    let [u_val, xf, yf] = spatial;
+    let [h1, h2, h_scalar] = p;
+    let dx = fma_exact_f32(
+        78.23,
+        unfused1(yf * h1),
+        unfused1(12.42 * unfused1(xf * h1)),
+    );
+    let dy = fma_exact_f32(
+        31.21,
+        unfused1(yf * h2),
+        unfused1(-19.98 * unfused1(xf * h2)),
+    );
+    let sx = rtx4090_sin::mufu_sin_rtx4090(unfused1(unfused1(dx * 0.25) * 0.25));
+    let sy = rtx4090_sin::mufu_sin_rtx4090(unfused1(unfused1(dy * 0.25) * 0.25));
+    let hu = unfused1(h_scalar * u_val);
+    let mx = unfused1(unfused1(unfused1(hu * 1.61803) + 18.345) + 312.0);
+    let my = unfused1(unfused1(unfused1(hu * 0.61803) + 21.543) + 312.0);
+    let hx = unfused1(unfused1(mx * sx) - unfused1(mx * sx).floor());
+    let hy = unfused1(unfused1(my * sy) - unfused1(my * sy).floor());
+    let want = normalize_exact(
+        unfused1(unfused1(2.0 * hx) - 1.0),
+        unfused1(unfused1(2.0 * hy) - 1.0),
+    );
+    assert_eq!(got, want);
+
+    // 3. MULTITONE tests |na| < 0.5 * density so samples with na < -0.5 * density do not draw.
+    let s2133 = NoiseGradientSource::for_seed(2133);
+    let mut found_neg = false;
+    let params = NoiseEvalParams {
+        kind: NoiseKind::Multitone,
+        density: 0.5,
+        color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+        secondary_color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+    };
+    for off in SAMPLE_OFFSETS_16 {
+        let uu = (41.0 - 48.0 + off[0]) / 8.0;
+        let vv = (12.0 - 48.0 + off[1]) / 8.0;
+        let na = noise_channel(&s2133, uu, vv, CH_A);
+        if na < -0.25 {
+            found_neg = true;
+            assert_eq!(
+                eval_noise_color(&s2133, uu, vv, &params),
+                [0.0; 4],
+                "na={na} < -0.25 must not trigger MULTITONE at density=0.5"
+            );
+        }
+    }
+    assert!(found_neg, "expected at least one sample with na < -0.25");
+}

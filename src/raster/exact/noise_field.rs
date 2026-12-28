@@ -293,11 +293,11 @@ pub fn noise_rgba(source: &NoiseGradientSource, u: f32, v: f32) -> [f32; 4] {
     ]
 }
 
-/// Unclamped Rec.709 luminance `0.2126*R + 0.7152*G + 0.0722*B`.
+/// Unclamped luminance `0.213*R + 0.715*G + 0.072*B` matching Figma's noise shader.
 #[inline]
 pub fn noise_luminance(r: f32, g: f32, b: f32) -> f32 {
-    let rg = unfused1(unfused1(0.2126 * r) + unfused1(0.7152 * g));
-    unfused1(rg + unfused1(0.0722 * b))
+    let rg = unfused1(unfused1(0.213 * r) + unfused1(0.715 * g));
+    unfused1(rg + unfused1(0.072 * b))
 }
 
 /// Maps root canvas sample `(texel + sample_offset)` to node-center-anchored lattice `(u, v)`.
@@ -483,7 +483,7 @@ pub fn eval_noise_color(
         }
         NoiseKind::Multitone => {
             let na = noise_channel(source, u, v, CH_A);
-            if na < threshold {
+            if na.abs() < threshold {
                 let a = if params.opacity.is_finite() {
                     params.opacity.clamp(0.0, 1.0)
                 } else {
@@ -841,7 +841,7 @@ pub fn eval_noise_sample_cached(
         NoiseKind::Multitone => {
             let [pr, pg, pb, pa] =
                 cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B, CH_A], 4);
-            if unfused1(0.5 + pa) < threshold {
+            if unfused1(0.5 + pa).abs() < threshold {
                 let a = if params.opacity.is_finite() {
                     params.opacity.clamp(0.0, 1.0)
                 } else {

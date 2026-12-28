@@ -317,14 +317,20 @@ pub(crate) fn node_location(
     source_index: Option<&ProjectSourceIndex>,
 ) -> (Option<String>, Option<u32>) {
     if let Some(span) = source_index.and_then(|idx| idx.node_to_file.get(source_id)) {
-        return (Some(span.file.clone()), Some(span.line));
+        return (
+            Some(span.file.clone()),
+            span.position().map(|(line, _)| line),
+        );
     }
     if let Some(span) = doc
         .provenance
         .as_ref()
         .and_then(|prov| prov.node_sources.get(source_id))
     {
-        return (Some(span.file.clone()), Some(span.line));
+        return (
+            Some(span.file.clone()),
+            span.position().map(|(line, _)| line),
+        );
     }
     (None, None)
 }

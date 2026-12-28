@@ -349,13 +349,7 @@ pub(super) fn assemble_pages(
                 }
                 cloned
             })
-            .unwrap_or_else(|| SourceSpan {
-                file: rel_path.clone(),
-                start_byte: 0,
-                end_byte: 0,
-                line: 1,
-                col: 1,
-            });
+            .unwrap_or_else(|| SourceSpan::file_only(rel_path.as_str()));
         node_to_file.insert(page.id.clone(), span);
     }
 

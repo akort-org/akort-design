@@ -291,6 +291,24 @@ pub struct SourceSpan {
     pub col: u32,
 }
 
+impl SourceSpan {
+    /// Creates a span that identifies only the file, with no source position.
+    pub fn file_only(file: impl Into<String>) -> Self {
+        Self {
+            file: file.into(),
+            start_byte: 0,
+            end_byte: 0,
+            line: 0,
+            col: 0,
+        }
+    }
+
+    /// Returns the 1-based `(line, col)` position, or `None` when `line` is 0.
+    pub fn position(&self) -> Option<(u32, u32)> {
+        (self.line != 0).then_some((self.line, self.col))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UseDecl {
     pub module_path: String,

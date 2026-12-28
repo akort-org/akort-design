@@ -27,6 +27,8 @@ mod looks;
 #[cfg(feature = "gpu")]
 mod noise_limits_and_e1;
 #[cfg(feature = "gpu")]
+mod noise_oracle_compare;
+#[cfg(feature = "gpu")]
 mod noise_texture;
 #[cfg(feature = "gpu")]
 mod primitives;

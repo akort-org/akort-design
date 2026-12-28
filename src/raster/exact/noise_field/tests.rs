@@ -111,7 +111,8 @@ fn portable_fma_and_sin_match_double_precision_closely() {
         max_sin_err < 2.0e-7,
         "sin_exact_f32 error too large: {max_sin_err:.3e}"
     );
-    // Exact FMA check on large lattice coordinates (N2/N3 range).
+    // Exact FMA check on large lattice coordinates (N2/N3 range) with Figma's 5-decimal pi literal.
+    #[allow(clippy::approx_constant)]
     let pi = 3.14159_f32;
     let inv_pi = 1.0_f32 / pi;
     for &(i, j) in &[(1024, 528), (-768, 1024), (528, -1024)] {

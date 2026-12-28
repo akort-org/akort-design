@@ -220,6 +220,28 @@ pub fn gaussian_weight(u: f32) -> f32 {
     a + (b - a) * frac
 }
 
+/// Relative texel offset (`-1`, `0`, or `1`) for sub-sample `sub` (`0` = `-0.25`, `1` = `+0.25`), clamped to `coord`'s 512-texel tile.
+#[inline]
+pub fn sharp_tile_clamp_offset(coord: i32, sub: usize) -> i32 {
+    let local = coord & (TILE_TEXELS as i32 - 1);
+    if sub == 0 {
+        if local == 0 { 0 } else { -1 }
+    } else if local == TILE_TEXELS as i32 - 1 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Inclusive-exclusive canvas texel range read from the sharp surface for `seen` under per-tile clamping.
+#[inline]
+pub fn sharp_read_range(seen: &Range<i32>) -> [i64; 2] {
+    let mask = TILE_TEXELS as i32 - 1;
+    let lo = i64::from(seen.start) - i64::from((seen.start & mask) != 0);
+    let hi = i64::from(seen.end) + i64::from((seen.end & mask) != 0);
+    [lo, hi]
+}
+
 /// Sharp-tile blend weight `w(r) = 1 / (1 + 4 * (r - 1/r)^2)` for `r > 1`, `1` for `r <= 1`.
 pub fn sharp_blend_weight(r: f32) -> f32 {
     if r <= 1.0 {

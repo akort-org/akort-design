@@ -577,23 +577,23 @@ fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
     if !require_gpu_or_skip("progressive_bg_blur_standalone_export_matches_whole_page_crop") {
         return;
     }
-    let make_nodes = |start_r: f32, end_r: f32| {
+    let make_nodes = |[bw, bh]: [f32; 2], [gx, gy]: [f32; 2], start_r: f32, end_r: f32| {
         let board_bg = filled(
             "board_bg",
             NodeKind::Rectangle,
-            [0.0, 0.0, 100.0, 80.0],
+            [0.0, 0.0, bw, bh],
             [1.0, 1.0, 1.0, 1.0],
         );
         let abutting = filled(
             "abutting",
             NodeKind::Rectangle,
-            [0.0, 0.0, 40.0, 80.0],
+            [0.0, 0.0, gx, bh],
             [1.0, 0.0, 0.0, 1.0],
         );
         let mut glass = filled(
             "glass",
             NodeKind::Rectangle,
-            [40.0, 10.0, 50.0, 60.0],
+            [gx, gy, 50.0, 60.0],
             [1.0, 1.0, 1.0, 0.01],
         );
         glass.effects.push(progressive_effect(
@@ -619,12 +619,31 @@ fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
         }
     };
 
-    for (name, scale, start_r, end_r) in [
-        ("standalone_border_1x", 1.0_f32, 1.1_f32, 64.0_f32),
-        ("standalone_sharp_4x", 4.0_f32, 0.0_f32, 16.0_f32),
+    // Align the 4x sharp glass to a 512-texel tile origin (64 px * 8 = 512) so whole and standalone share tile clamping.
+    for (name, scale, board, origin, start_r, end_r) in [
+        (
+            "standalone_border_1x",
+            1.0_f32,
+            [100.0, 80.0],
+            [40.0, 10.0],
+            1.1_f32,
+            64.0_f32,
+        ),
+        (
+            "standalone_sharp_4x",
+            4.0_f32,
+            [128.0, 136.0],
+            [64.0, 64.0],
+            0.0_f32,
+            16.0_f32,
+        ),
     ] {
-        let (bg, strip, glass) = make_nodes(start_r, end_r);
-        let mut whole = Scene::board(100.0, 80.0, vec![bg.clone(), strip.clone(), glass.clone()]);
+        let (bg, strip, glass) = make_nodes(board, origin, start_r, end_r);
+        let mut whole = Scene::board(
+            board[0],
+            board[1],
+            vec![bg.clone(), strip.clone(), glass.clone()],
+        );
         whole.scale = scale;
         whole.background = None;
         whole.doc.pages = vec![akort_design::ir::PageMeta {
@@ -637,9 +656,15 @@ fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
         assert_same_bytes(&format!("{name}_whole"), &whole_gpu.image, &whole_cpu.image);
 
         let s = scale as u32;
-        let expected = crop(&whole_cpu.image, 40 * s, 10 * s, 50 * s, 60 * s);
+        let expected = crop(
+            &whole_cpu.image,
+            origin[0] as u32 * s,
+            origin[1] as u32 * s,
+            50 * s,
+            60 * s,
+        );
 
-        let mut standalone = Scene::board(100.0, 80.0, vec![]);
+        let mut standalone = Scene::board(board[0], board[1], vec![]);
         standalone.doc.nodes.clear();
         standalone.doc.nodes.insert(bg.id.clone(), bg);
         standalone.doc.nodes.insert(strip.id.clone(), strip);
@@ -660,6 +685,14 @@ fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
         let (solo_gpu, solo_cpu) = assert_parity(name, &standalone);
         assert_same_bytes(name, &solo_gpu.image, &solo_cpu.image);
         assert_same_bytes(&format!("{name}_vs_crop"), &solo_cpu.image, &expected);
+        let any_red_tint = (0..60 * s).any(|y| {
+            let px = crate::pixel_at(&solo_cpu.image, 0, y);
+            px[0] >= px[1].saturating_add(3)
+        });
+        assert!(
+            any_red_tint,
+            "{name}: abutting red sibling must tint left border"
+        );
     }
 }
 

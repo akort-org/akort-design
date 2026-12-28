@@ -6,7 +6,7 @@ use super::super::store::store;
 use super::super::{FigmaRounding, PASS_COUNT};
 use super::{
     LEVEL_SLACK, MAX_CELL_RADIUS, MAX_TAPS, ProgressiveAxis, ProgressiveSharpGrid,
-    ProgressiveTable, div_exact, gaussian_weight, sharp_blend_weight,
+    ProgressiveTable, div_exact, gaussian_weight, sharp_blend_weight, sharp_tile_clamp_offset,
 };
 use crate::ir::BlurKernel;
 
@@ -492,9 +492,9 @@ pub fn evaluate_texel(
     let uy = sharp.sub_u[1][row];
     let mut sum = [0.0_f32; 4];
     for sy in 0..2 {
-        let dy = if sy == 0 { -1 } else { 1 };
+        let dy = sharp_tile_clamp_offset(canvas_xy[1], sy);
         for sx in 0..2 {
-            let dx = if sx == 0 { -1 } else { 1 };
+            let dx = sharp_tile_clamp_offset(canvas_xy[0], sx);
             let c00 = sharp_at(0, 0);
             let c10 = sharp_at(dx, 0);
             let c01 = sharp_at(0, dy);

@@ -36,6 +36,7 @@ use crate::raster::effects::{
 use crate::raster::exact::lattice::{CanvasStep, PictureAxis, PicturePart, TILE_TEXELS, Wanted};
 use crate::raster::exact::progressive_blur::{
     MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable, axes_bytes,
+    sharp_read_range,
 };
 use crate::raster::exact::{PASS_COUNT, store};
 use crate::raster::push_diagnostic_dedup_into;
@@ -845,9 +846,11 @@ pub(super) fn apply_progressive_bg(
             };
             let lim = redrawn.shows_beyond.then_some(&limits);
             let cells = blur_progressive_cells(session, &axis, &axes, &table, lim, cells)?;
-            let sharp_origin = [root_seen[0].start - 1, root_seen[1].start - 1];
+            let [rx0, rx1] = sharp_read_range(&root_seen[0]);
+            let [ry0, ry1] = sharp_read_range(&root_seen[1]);
+            let sharp_origin = [rx0 as i32, ry0 as i32];
             let sharp_tex = if sharp_grid.any_sharp {
-                let size = [seen.size()[0] + 2, seen.size()[1] + 2];
+                let size = [(rx1 - rx0) as u32, (ry1 - ry0) as u32];
                 session.push_target_frame(size, sharp_origin, wgpu::Color::TRANSPARENT)?;
                 let w = Region::full(session.target_size).seen_from(sharp_origin.map(i64::from));
                 session.current_frame_mut()?.whole = w;
@@ -888,8 +891,9 @@ pub(super) fn apply_progressive_bg(
     let (coords, mut reads) = ProgressiveTable::canvas_samples(&axis, &axes, &held_root);
     if sharp_grid.any_sharp {
         for dim in 0..2 {
-            let s_lo = (root_seen[dim].start - 1).max(held_root[dim].start);
-            let s_hi = (root_seen[dim].end + 1).min(held_root[dim].end);
+            let [r_lo, r_hi] = sharp_read_range(&root_seen[dim]);
+            let s_lo = r_lo.max(i64::from(held_root[dim].start)) as i32;
+            let s_hi = r_hi.min(i64::from(held_root[dim].end)) as i32;
             if reads[dim].is_empty() {
                 reads[dim] = s_lo..s_hi.max(s_lo);
             } else {

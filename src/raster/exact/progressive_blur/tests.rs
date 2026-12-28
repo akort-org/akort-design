@@ -244,3 +244,83 @@ fn progressive_bg_backdrop_reach_grows_on_downscale_and_bounds_unknown_scale() {
     );
     assert_eq!(inactive, 0.0, "inactive scale 1/256 for r=7 must return 0");
 }
+
+#[test]
+fn evaluate_texel_clamps_sharp_samples_to_512_tile_bounds() {
+    let check_axis = |vertical_seam: bool, seam: i32| {
+        let (start, end, seen) = if vertical_seam {
+            ([0.0, 0.0], [0.0, 2048.0], [seam - 2..seam + 2, 0..2])
+        } else {
+            ([0.0, 0.0], [2048.0, 0.0], [0..2, seam - 2..seam + 2])
+        };
+        let axis = ProgressiveAxis::new(start, end, 0.0, 128.0, BlurKernel::Tent);
+        assert_eq!(axis.inside, 256);
+        let axes = axis.picture_axes(&seen);
+        let sharp = ProgressiveSharpGrid::new(&axis, &axes, &seen);
+        assert!(sharp.any_sharp);
+        let cells = vec![[0_u8; 4]; axes[0].cells as usize * axes[1].cells as usize];
+        let stride = axes[0].cells as usize;
+        for (row, cy) in seen[1].clone().enumerate() {
+            for (col, cx) in seen[0].clone().enumerate() {
+                let tx = cx.div_euclid(512);
+                let ty = cy.div_euclid(512);
+                let got = evaluate_texel(
+                    &cells,
+                    stride,
+                    &axis,
+                    &axes,
+                    &sharp,
+                    col,
+                    row,
+                    [cx, cy],
+                    0,
+                    FigmaRounding::Export,
+                    |dx, dy| {
+                        let sx = cx + dx;
+                        let sy = cy + dy;
+                        assert_eq!(
+                            sx.div_euclid(512),
+                            tx,
+                            "sharp_at crossed x tile border at ({cx},{cy})+{dx}"
+                        );
+                        assert_eq!(
+                            sy.div_euclid(512),
+                            ty,
+                            "sharp_at crossed y tile border at ({cx},{cy})+{dy}"
+                        );
+                        let side = if vertical_seam {
+                            sx >= seam
+                        } else {
+                            sy >= seam
+                        };
+                        if side { [255; 4] } else { [0, 0, 0, 255] }
+                    },
+                );
+                let on_high = if vertical_seam {
+                    cx >= seam
+                } else {
+                    cy >= seam
+                };
+                let want_rgb = if on_high { 1.0_f32 } else { 0.0_f32 };
+                assert!(
+                    (got[0] - want_rgb).abs() < 1e-6 && (got[3] - 1.0).abs() < 1e-6,
+                    "seam={seam} vert={vertical_seam} at ({cx},{cy}): got {got:?}, want {want_rgb}"
+                );
+            }
+        }
+    };
+    check_axis(true, 512);
+    check_axis(true, 0);
+    check_axis(false, 512);
+    check_axis(false, 0);
+}
+
+#[test]
+fn sharp_read_range_respects_512_tile_edges_and_interior_seams() {
+    assert_eq!(sharp_read_range(&(0..512)), [0, 512]);
+    assert_eq!(sharp_read_range(&(512..1024)), [512, 1024]);
+    assert_eq!(sharp_read_range(&(-512..0)), [-512, 0]);
+    assert_eq!(sharp_read_range(&(0..300)), [0, 301]);
+    assert_eq!(sharp_read_range(&(300..512)), [299, 512]);
+    assert_eq!(sharp_read_range(&(511..513)), [510, 514]);
+}

@@ -388,14 +388,17 @@ fn evaluate_color(texel: vec2<i32>, s: u32) -> vec4<f32> {
         return sampled(parts, is_export);
     }
     let base_local = texel - u.sharp_origin;
+    let tile_local = texel & vec2<i32>(511);
     let x_base = 2u * at.x;
     let y_base = 2u * (u.columns + at.y);
     var sum = vec4<f32>(0.0);
     for (var sy = 0; sy < 2; sy++) {
-        let dy = select(1, -1, sy == 0);
+        let raw_dy = select(1, -1, sy == 0);
+        let dy = select(raw_dy, 0, (sy == 0 && tile_local.y == 0) || (sy == 1 && tile_local.y == 511));
         let sub_y = sub_data[y_base + u32(sy)];
         for (var sx = 0; sx < 2; sx++) {
-            let dx = select(1, -1, sx == 0);
+            let raw_dx = select(1, -1, sx == 0);
+            let dx = select(raw_dx, 0, (sx == 0 && tile_local.x == 0) || (sx == 1 && tile_local.x == 511));
             let sub_x = sub_data[x_base + u32(sx)];
             let c00 = sharp_bytes(base_local, s);
             let c10 = sharp_bytes(base_local + vec2<i32>(dx, 0), s);

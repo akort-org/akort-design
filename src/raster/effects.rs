@@ -5,7 +5,7 @@ use crate::ir::{BlurKernel, CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::{MAX_RENDER_EDGE, RequestMemoryBudget};
 
 use super::display_list::{DisplayList, PaintCmd, ProgressiveBlurSpec};
-use super::exact::progressive_blur::ProgressiveAxis;
+use super::exact::progressive_blur::{ProgressiveAxis, sharp_read_range};
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::exact::tinted;
 use super::layer_bounds::{self, Extent};
@@ -278,26 +278,20 @@ pub(super) fn sharp_surface_rect(
     if seen[0].is_empty() || seen[1].is_empty() {
         return None;
     }
-    let extra = [
-        1_i64 + i64::from(sharp_pad[0]),
-        1_i64 + i64::from(sharp_pad[1]),
-    ];
+    let [read_x0, read_x1] = sharp_read_range(&seen[0]);
+    let [read_y0, read_y1] = sharp_read_range(&seen[1]);
     let u_min = [
-        i64::from(seen[0].start).saturating_sub(extra[0]),
-        i64::from(seen[1].start).saturating_sub(extra[1]),
+        read_x0.saturating_sub(i64::from(sharp_pad[0])),
+        read_y0.saturating_sub(i64::from(sharp_pad[1])),
     ];
     let u_max = [
-        i64::from(seen[0].end).saturating_add(extra[0]),
-        i64::from(seen[1].end).saturating_add(extra[1]),
+        read_x1.saturating_add(i64::from(sharp_pad[0])),
+        read_y1.saturating_add(i64::from(sharp_pad[1])),
     ];
     let (min, max) = match drawn {
         SharpDrawnBounds::Unknown => (u_min, u_max),
         SharpDrawnBounds::Empty => return None,
         SharpDrawnBounds::Known([dx0, dy0, dx1, dy1]) => {
-            let read_x0 = i64::from(seen[0].start).saturating_sub(1);
-            let read_x1 = i64::from(seen[0].end).saturating_add(1);
-            let read_y0 = i64::from(seen[1].start).saturating_sub(1);
-            let read_y1 = i64::from(seen[1].end).saturating_add(1);
             if read_x0 >= dx1 || read_x1 <= dx0 || read_y0 >= dy1 || read_y1 <= dy0 {
                 return None;
             }

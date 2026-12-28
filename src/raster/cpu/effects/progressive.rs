@@ -21,6 +21,7 @@ use crate::raster::exact::lattice::{PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::progressive_blur::{
     MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable, axes_bytes,
     blur_pass_bg_into, blur_pass_layer_into, div_exact, evaluate_texel, prefix_sum_bytes,
+    sharp_read_range,
 };
 use crate::raster::exact::{PASS_COUNT, store};
 use crate::raster::push_diagnostic_dedup_into;
@@ -493,9 +494,13 @@ impl CpuTinySkiaBackend<'_> {
         let nz_len = prefix_sum_bytes(table.size)
             .map(|b| b / size_of::<u32>())
             .ok_or_else(|| self.budget_overflow_err())?;
-        let sharp_origin = [seen[0].start - 1, seen[1].start - 1];
-        let sharp_w = region.width() + 2;
-        let sharp_h = region.height() + 2;
+        let [rx0, rx1] = sharp_read_range(&seen[0]);
+        let [ry0, ry1] = sharp_read_range(&seen[1]);
+        let sharp_origin = [rx0 as i32, ry0 as i32];
+        let sharp_w = (rx1 - rx0) as u32;
+        let sharp_h = (ry1 - ry0) as u32;
+        let pad_x = (i64::from(seen[0].start) - rx0) as i32;
+        let pad_y = (i64::from(seen[1].start) - ry0) as i32;
         let rounding = self.rounding;
         let is_opaque = !redrawn.shows_beyond;
 
@@ -558,7 +563,7 @@ impl CpuTinySkiaBackend<'_> {
                 let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
                 let boolean = self.boolean_cache.take();
                 let (left, top) = region.origin();
-                let sharp_view = view.shifted(left - 1, top - 1);
+                let sharp_view = view.shifted(left - pad_x, top - pad_y);
                 let draw_res = (|| -> DesignResult<(Pixmap, MemoryReservation)> {
                     let (mut pix, guard) = self.alloc_pixmap_evicting(sharp_w, sharp_h)?;
                     self.passes = Passes::One(pass);
@@ -628,8 +633,9 @@ impl CpuTinySkiaBackend<'_> {
         let (coords, mut reads) = ProgressiveTable::canvas_samples(axis, axes, &held);
         if sharp_grid.any_sharp {
             for dim in 0..2 {
-                let s_lo = (seen[dim].start - 1).max(held[dim].start);
-                let s_hi = (seen[dim].end + 1).min(held[dim].end);
+                let [r_lo, r_hi] = sharp_read_range(&seen[dim]);
+                let s_lo = r_lo.max(i64::from(held[dim].start)) as i32;
+                let s_hi = r_hi.min(i64::from(held[dim].end)) as i32;
                 if reads[dim].is_empty() {
                     reads[dim] = s_lo..s_hi.max(s_lo);
                 } else {

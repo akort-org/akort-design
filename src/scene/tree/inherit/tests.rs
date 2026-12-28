@@ -462,3 +462,95 @@ fn a_complete_wire_instance_inherits_only_after_a_swap() {
     assert_eq!(shown(true, Some("card.item"), None), inherited);
     assert_eq!(shown(false, None, None), inherited);
 }
+
+#[test]
+fn instance_inherits_stroke_look_and_seed_while_override_wins() {
+    use crate::ir::{DynamicStroke, StrokeLook, WidthPoint};
+
+    let comp_look = StrokeLook {
+        width_points: vec![
+            WidthPoint {
+                position: 0.0,
+                ascent: 0.2,
+                descent: 0.2,
+                segment: 0,
+            },
+            WidthPoint {
+                position: 1.0,
+                ascent: 1.0,
+                descent: 1.0,
+                segment: 0,
+            },
+        ],
+        dynamic: Some(DynamicStroke {
+            frequency: 0.4,
+            wiggle: 0.8,
+            smoothen: 0.5,
+        }),
+        stroke_seed: Some(7),
+    };
+    let comp = NodeRecord {
+        strokes: vec![Stroke {
+            weight: 4.0,
+            ..Stroke::default()
+        }],
+        stroke_look: Some(Box::new(comp_look.clone())),
+        ..NodeRecord::default()
+    };
+
+    // Un-overridden instance inherits the full stroke_look (width_points, dynamic, seed).
+    let plain = with_component_properties(&NodeRecord::default(), &comp);
+    assert_eq!(plain.stroke_look.as_deref(), Some(&comp_look));
+
+    // Partial override (stroke_seed only) overrides seed and keeps component width/dynamic.
+    let seed_only = NodeRecord {
+        stroke_look: Some(Box::new(StrokeLook {
+            width_points: Vec::new(),
+            dynamic: None,
+            stroke_seed: Some(99),
+        })),
+        ..NodeRecord::default()
+    };
+    let merged = with_component_properties(&seed_only, &comp);
+    assert_eq!(
+        merged.stroke_look.as_deref(),
+        Some(&StrokeLook {
+            stroke_seed: Some(99),
+            ..comp_look.clone()
+        })
+    );
+
+    // Full override on instance wins completely.
+    let override_look = StrokeLook {
+        width_points: vec![WidthPoint {
+            position: 0.5,
+            ascent: 0.9,
+            descent: 0.9,
+            segment: 0,
+        }],
+        dynamic: Some(DynamicStroke {
+            frequency: 1.0,
+            wiggle: 0.3,
+            smoothen: 0.0,
+        }),
+        stroke_seed: Some(42),
+    };
+    let overridden = NodeRecord {
+        stroke_look: Some(Box::new(override_look.clone())),
+        ..NodeRecord::default()
+    };
+    let kept = with_component_properties(&overridden, &comp);
+    assert_eq!(kept.stroke_look.as_deref(), Some(&override_look));
+
+    // Component swap replaces old stroke_look with new component's stroke_look.
+    let new_comp = NodeRecord {
+        strokes: vec![Stroke {
+            weight: 2.0,
+            ..Stroke::default()
+        }],
+        stroke_look: Some(Box::new(override_look.clone())),
+        ..NodeRecord::default()
+    };
+    let swapped_inst = swapped(comp.clone(), &comp, &new_comp, OverrideFlags::default());
+    assert_eq!(swapped_inst.stroke_look.as_deref(), Some(&override_look));
+}

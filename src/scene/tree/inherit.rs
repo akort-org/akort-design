@@ -7,7 +7,7 @@ use crate::ir::binding::{
 };
 use crate::ir::{
     Align, AutoLayout, CornerRadii, Justify, LayoutMode, NodeRecord, Paint, PaintKind, SizingMode,
-    Stroke, StrokeWeights,
+    Stroke, StrokeLook, StrokeWeights,
 };
 
 use super::query::OverrideFlags;
@@ -105,6 +105,7 @@ pub(super) fn inherit_component_properties(
     if inst.stroke_weights.is_none() {
         inst.stroke_weights = comp.stroke_weights;
     }
+    inherit_stroke_look(&mut inst.stroke_look, comp.stroke_look.as_deref());
 
     if inst.effects.is_empty() {
         inst.effects = comp.effects.clone();
@@ -196,6 +197,7 @@ fn replace_swapped_out_component(
         adopt_stroke_geometry(&mut inst.strokes, &new.strokes);
     }
     inst.stroke_weights = None;
+    inst.stroke_look = None;
     inst.unpainted_stroke_style = new.unpainted_stroke_style.clone();
     if flags.render_only {
         if !flags.opacity_overridden {
@@ -233,6 +235,22 @@ fn replace_swapped_out_component(
                     *size = 0.0;
                 }
             }
+        }
+    }
+}
+
+fn inherit_stroke_look(own: &mut Option<Box<StrokeLook>>, comp: Option<&StrokeLook>) {
+    let Some(comp) = comp else {
+        return;
+    };
+    match own {
+        None => *own = Some(Box::new(comp.clone())),
+        Some(own) => {
+            if own.width_points.is_empty() {
+                own.width_points.clone_from(&comp.width_points);
+            }
+            own.dynamic = own.dynamic.or(comp.dynamic);
+            own.stroke_seed = own.stroke_seed.or(comp.stroke_seed);
         }
     }
 }

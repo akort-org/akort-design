@@ -183,3 +183,85 @@ fn components_and_instances_come_back_unchanged() {
     }
     assert_eq!(format(&back), format(&imported));
 }
+
+#[test]
+fn instance_inherits_component_stroke_look_across_fig_roundtrip() {
+    use akort_design::ir::{DynamicStroke, ResolvedView, StrokeLook};
+    use akort_design::layout::{resolve_occurrence, resolve_root_occurrence};
+    use akort_design::scene::expand_scene;
+
+    let src = r##"design "WaveInst" version=1 {
+  page "Page" id="page" {
+    frame "Board" id="board" x=0 y=0 w=400 h=200 {
+      component "WaveCard" id="comp" x=0 y=0 w=120 h=60 fill=#ffffff {
+        stroke #000000 weight=4 align=center
+        dynamic-stroke frequency=0.4 wiggle=0.8 smoothen=0.5 seed=7
+      }
+      instance "Plain" id="plain" x=140 y=0 w=120 h=60 component="comp"
+      instance "Override" id="ovr" x=280 y=0 w=120 h=60 component="comp" {
+        dynamic-stroke frequency=0.6 wiggle=0.5 smoothen=0 seed=3
+      }
+    }
+  }
+}
+"##;
+    let doc = parse_source(src, None, ParseMode::Strict).unwrap().document;
+    let comp_look = StrokeLook {
+        width_points: Vec::new(),
+        dynamic: Some(DynamicStroke {
+            frequency: 0.4,
+            wiggle: 0.8,
+            smoothen: 0.5,
+        }),
+        stroke_seed: Some(7),
+    };
+    let ovr_look = StrokeLook {
+        width_points: Vec::new(),
+        dynamic: Some(DynamicStroke {
+            frequency: 0.6,
+            wiggle: 0.5,
+            smoothen: 0.0,
+        }),
+        stroke_seed: Some(3),
+    };
+
+    let check = |doc: &AkDesignDocument, label: &str| {
+        let resolved = ResolvedView {
+            instances: expand_scene(doc, &doc.pages[0].id).unwrap(),
+            ..Default::default()
+        };
+        let board_id = doc
+            .nodes
+            .values()
+            .find(|n| n.name == "Board")
+            .unwrap()
+            .id
+            .clone();
+        let board = resolve_root_occurrence(doc, &resolved, &board_id).unwrap();
+        let find_child = |name: &str| {
+            board
+                .children
+                .iter()
+                .filter_map(|(occ, src)| resolve_occurrence(doc, &resolved, occ, src))
+                .find(|child| child.node.name == name)
+                .unwrap_or_else(|| panic!("{label}: missing child {name}"))
+        };
+        let plain_occ = find_child("Plain");
+        let ovr_occ = find_child("Override");
+        assert_eq!(
+            plain_occ.node.stroke_look.as_deref(),
+            Some(&comp_look),
+            "{label}: plain instance should inherit component stroke_look"
+        );
+        assert_eq!(
+            ovr_occ.node.stroke_look.as_deref(),
+            Some(&ovr_look),
+            "{label}: overridden instance should keep its stroke_look override"
+        );
+    };
+
+    check(&doc, "authored");
+    let fig = compile(&doc);
+    let (imported, _assets) = import_fig(&fig).unwrap();
+    check(&imported, "fig_roundtrip");
+}

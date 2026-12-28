@@ -338,6 +338,7 @@ fn rebase_strokes(
             &new.stroke_weights,
         );
     }
+    follow(&mut inst.stroke_look, &old.stroke_look, &new.stroke_look);
     let paints = |strokes: &[Stroke]| -> Vec<Paint> {
         strokes.iter().map(|stroke| stroke.paint.clone()).collect()
     };

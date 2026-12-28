@@ -9,6 +9,7 @@ use std::path::Path;
 
 use akort_design::engine::{CommitReport, DesignEngine, DesignEngineConfig, RenderRequest};
 use akort_design::error::DesignError;
+use akort_design::fs::WorkspaceFs as _;
 use akort_design::lang::AkDesignFormatter;
 use akort_design::limits::{DesignLimits, MAX_SOURCE_BYTES, RequestMemoryBudget};
 use akort_design::split_io::plan_project_gitignore;
@@ -202,4 +203,108 @@ fn single_file_import_and_render_write_no_gitignore() {
         .render("home.akdesign", None, &RenderRequest::default())
         .expect("render");
     assert!(!dir.path().join(".gitignore").exists());
+}
+
+#[test]
+fn p1_root_gitignore_does_not_consume_root_listing_slot() {
+    let dir = TempDir::new().expect("tempdir");
+    let limits = DesignLimits {
+        max_project_files: 1,
+        ..DesignLimits::default()
+    };
+    let engine = DesignEngine::with_config(
+        dir.path(),
+        DesignEngineConfig {
+            limits,
+            ..DesignEngineConfig::default()
+        },
+    )
+    .expect("engine");
+    fs::write(dir.path().join("main.akdesign"), "rect id=\"r\"").expect("write main");
+    let before = engine
+        .collect_workspace_digests_for_limits(&limits)
+        .expect("before .gitignore");
+    assert_eq!(before.len(), 1);
+
+    fs::write(dir.path().join(".gitignore"), ".akort/\n").expect("write .gitignore");
+    let after = engine
+        .collect_workspace_digests_for_limits(&limits)
+        .expect("root .gitignore must not consume a listing slot");
+    assert_eq!(after.len(), 1);
+
+    // Listing root with cap=1 still succeeds with both main.akdesign and .gitignore present.
+    let entries = engine
+        .fs()
+        .list_dir_with_limit("", 1)
+        .expect("list_dir_with_limit root at cap=1");
+    assert!(entries.iter().any(|e| e.rel_path == "main.akdesign"));
+
+    // Adding a second project file still trips the cap.
+    fs::write(dir.path().join("other.akdesign"), "rect id=\"o\"").expect("write other");
+    assert!(matches!(
+        engine.collect_workspace_digests_for_limits(&limits),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_FILES",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn p2_transactional_replacement_preserves_existing_file_mode() {
+    // 1. Existing 0600 .gitignore extended during split_import keeps mode 0600.
+    let dir = project_with_fig();
+    let ignore = dir.path().join(".gitignore");
+    fs::write(&ignore, b"node_modules\n").expect("write .gitignore");
+    fs::set_permissions(&ignore, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let report = split_import(dir.path());
+    assert_eq!(not_updated(&report), 0);
+    assert_eq!(gitignore(dir.path()), b"node_modules\n.akort/\n");
+    assert_eq!(
+        fs::metadata(&ignore).expect("stat").permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 2. Arbitrary existing files (0600, 0750) replaced via TxManager keep their exact modes.
+    let dir2 = TempDir::new().expect("tempdir2");
+    let secret = dir2.path().join("secret.akdesign");
+    let script = dir2.path().join("tool.akdesign");
+    fs::write(&secret, b"rect id=\"a\"").expect("write secret");
+    fs::write(&script, b"rect id=\"b\"").expect("write script");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).expect("chmod 0750");
+
+    let engine = DesignEngine::new(dir2.path()).expect("engine");
+    let d1 = engine.fs().stat_digest("secret.akdesign").expect("d1");
+    let d2 = engine.fs().stat_digest("tool.akdesign").expect("d2");
+    let plan = akort_design::ir::EditPlan {
+        description: "replace existing files".to_owned(),
+        writes: vec![
+            akort_design::ir::PlannedFileWrite {
+                rel_path: "secret.akdesign".to_owned(),
+                contents: b"rect id=\"a\" x=1".to_vec(),
+                precondition: akort_design::ir::FilePrecondition::from_digest(&d1),
+                stream_source: None,
+            },
+            akort_design::ir::PlannedFileWrite {
+                rel_path: "tool.akdesign".to_owned(),
+                contents: b"rect id=\"b\" x=2".to_vec(),
+                precondition: akort_design::ir::FilePrecondition::from_digest(&d2),
+                stream_source: None,
+            },
+        ],
+        deletes: Vec::new(),
+    };
+    engine
+        .tx()
+        .commit_edit_plan(&plan)
+        .expect("commit replacement");
+    assert_eq!(
+        fs::metadata(&secret).expect("stat secret").permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&script).expect("stat script").permissions().mode() & 0o777,
+        0o750
+    );
 }

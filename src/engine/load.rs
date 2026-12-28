@@ -26,7 +26,7 @@ use crate::linker::{
     LinkedProject, MANIFEST_FILE, PeekedManifestSnapshot, ProjectGraph, link_project_with_limits,
     load_project_graph_with_limits, parse_manifest_toml, sha256_hex,
 };
-use crate::split_io::PROJECT_GITIGNORE;
+use crate::fs::is_uncapped_project_file;
 
 use super::cache::artifact_bytes_len;
 use super::cache::deps::{
@@ -485,7 +485,7 @@ impl DesignEngine {
                 }
                 let p = entry.rel_path.as_str();
                 if p.rsplit_once('/').is_some_and(|(d, _)| is_ignored_dir(d))
-                    || p == PROJECT_GITIGNORE
+                    || is_uncapped_project_file(p, false)
                     || digests.contains_key(p)
                 {
                     continue;
@@ -532,7 +532,7 @@ impl DesignEngine {
         }
         for (&path, &len) in overrides.into_iter().flatten() {
             if is_ignored_digest_path(path)
-                || path == PROJECT_GITIGNORE
+                || is_uncapped_project_file(path, false)
                 || digests.contains_key(path)
             {
                 continue;

@@ -66,7 +66,7 @@ use shadows::{
     is_container, is_unclipped_frame, mark_layered, painted_caster, push_drop_shadows,
     push_inner_shadows, record_node_strokes, report_gaussian, report_inner_shadows_of_lines,
     settle_lone_shadows, settle_shadows, settle_shadows_in_strokes, settle_stroked_shadows,
-    shadow_body, shadow_source, stroked_cutout,
+    shadow_body, shadow_source, stroked_cutout, uses_parent_only_closed_form,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -681,13 +681,33 @@ fn record_node_content(
             fill_rule,
             transform: world_ts,
         });
-        let mut cutouts = child_cutouts(ctx, occ, frame, body, &mut shape)?;
+        let parent_only = (body == ShadowBody::ShapeAndContent
+            && is_clipped_with_hidden(ctx, occ, frame))
+        .then_some((size, world_ts));
+        let needs_child_cutouts = parent_only.is_none_or(|(size, ts)| {
+            node.effects.iter().any(|effect| {
+                effect.visible
+                    && matches!(
+                        effect.kind,
+                        EffectKind::DropShadow {
+                            show_shadow_behind_node: false,
+                            ..
+                        }
+                    )
+                    && !uses_parent_only_closed_form(node, size, ts, effect)
+            })
+        });
+        let mut cutouts = if needs_child_cutouts {
+            child_cutouts(ctx, occ, frame, body, &mut shape)?
+        } else {
+            Vec::new()
+        };
         cutouts.extend(own);
         let blends = !node.clips_content && !occ.children.is_empty() && blends_shadows(node);
         if blends {
             ctx.builder.push_cmd(plain_layer())?;
         }
-        shadows = push_drop_shadows(ctx, node, source, &cutouts)?;
+        shadows = push_drop_shadows(ctx, node, source, &cutouts, parent_only)?;
         if blends {
             ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
         }

@@ -831,7 +831,7 @@ pub(in crate::raster::display_list) fn record_drop_shadows(
     source: EffectSource,
     size: [f32; 2],
 ) -> DesignResult<()> {
-    let shadows = push_drop_shadows(ctx, node, source, &[])?;
+    let shadows = push_drop_shadows(ctx, node, source, &[], None)?;
     settle_shadows(
         ctx,
         node,
@@ -854,12 +854,25 @@ pub(super) fn blends_shadows(node: &NodeRecord) -> bool {
     blend_modes.clone().next().is_some() && blend_modes.all(is_plain)
 }
 
+/// Whether a drop shadow on a `ClippedWithHidden` frame takes the parent-only closed form (so child cutouts do not apply).
+pub(super) fn uses_parent_only_closed_form(
+    node: &NodeRecord,
+    size: [f32; 2],
+    transform: Transform2D,
+    effect: &crate::ir::Effect,
+) -> bool {
+    ShadowShape::of(effect).is_some_and(|shadow| {
+        closed_form_rect(node, size, transform, Content::ClippedWithHidden, shadow).is_some()
+    })
+}
+
 /// Records the drop shadows for [`settle_shadows`].
 pub(super) fn push_drop_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
     cutouts: &[Cutout],
+    parent_only: Option<([f32; 2], Transform2D)>,
 ) -> DesignResult<Vec<RecordedShadow>> {
     let mut recorded = Vec::new();
     for (effect, drawn) in node.effects.iter().enumerate().filter(|(_, e)| e.visible) {
@@ -872,13 +885,10 @@ pub(super) fn push_drop_shadows(
             show_shadow_behind_node,
         } = drawn.kind
         {
-            // A clipping unfilled frame with `show_shadow_behind_node == false` knocks out its own clip box
-            // so the shadow of its children does not bleed into transparent gaps inside the frame.
-            let cutouts = if show_shadow_behind_node {
-                &[]
-            } else {
-                cutouts
-            };
+            let skips_cutouts = show_shadow_behind_node
+                || parent_only
+                    .is_some_and(|(size, ts)| uses_parent_only_closed_form(node, size, ts, drawn));
+            let cutouts = if skips_cutouts { &[] } else { cutouts };
             for cutout in cutouts {
                 ctx.builder.push_cmd(PaintCmd::PushClip {
                     path: cutout.path,

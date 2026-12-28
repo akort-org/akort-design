@@ -361,6 +361,103 @@ fn spread_shadow_on_unequal_radii_transparent_image_emits_approximation_diagnost
 }
 
 #[test]
+fn parent_only_chip_closed_form_omits_unfilled_square_child_cutout_clip() {
+    let mut parent = node(
+        "root",
+        NodeKind::Frame,
+        [10.0, 20.0, 67.0, 32.0],
+        &["hidden", "clip_box"],
+    );
+    parent.fills = vec![solid(1.0)];
+    parent.corner_radii = CornerRadii::uniform(12.0);
+    parent.clips_content = false;
+    parent.effects = vec![drop_shadow(4.0, 0.0)];
+
+    let mut hidden = node("hidden", NodeKind::Rectangle, [-2.0, -2.0, 71.0, 36.0], &[]);
+    hidden.visible = false;
+    hidden.fills = vec![solid(1.0)];
+
+    let mut clip_box = node(
+        "clip_box",
+        NodeKind::Frame,
+        [0.0, 0.0, 67.0, 32.0],
+        &["kid"],
+    );
+    clip_box.fills.clear();
+    clip_box.clips_content = true;
+
+    let mut kid = node("kid", NodeKind::Rectangle, [20.0, 10.0, 10.0, 10.0], &[]);
+    kid.fills = vec![solid(1.0)];
+
+    let list = record(vec![parent, hidden, clip_box, kid]);
+    assert!(
+        matches!(
+            sources(&list)[0].0,
+            EffectSource::RoundRect { radius, .. } if (radius - 12.0).abs() < 1e-3
+        ),
+        "parent must take closed-form rounded rect r=12"
+    );
+    let shadow_idx = list
+        .commands
+        .iter()
+        .position(|cmd| matches!(cmd, PaintCmd::DropShadow { .. }))
+        .expect("drop shadow command");
+    let inverted_clips_before = list.commands[..shadow_idx]
+        .iter()
+        .filter(|cmd| matches!(cmd, PaintCmd::PushClip { inverted: true, .. }))
+        .count();
+    assert_eq!(
+        inverted_clips_before, 0,
+        "parent-only closed form must not be wrapped by square child inverted clip"
+    );
+
+    // Mixed blurred + unblurred drop shadows: only the unblurred shadow keeps the child cutout.
+    let mut mixed_parent = node(
+        "root",
+        NodeKind::Frame,
+        [10.0, 20.0, 67.0, 32.0],
+        &["hidden", "clip_box"],
+    );
+    mixed_parent.fills = vec![solid(1.0)];
+    mixed_parent.corner_radii = CornerRadii::uniform(12.0);
+    mixed_parent.clips_content = false;
+    mixed_parent.effects = vec![drop_shadow(4.0, 0.0), drop_shadow(0.0, 0.0)];
+    let mut hidden = node("hidden", NodeKind::Rectangle, [-2.0, -2.0, 71.0, 36.0], &[]);
+    hidden.visible = false;
+    hidden.fills = vec![solid(1.0)];
+    let mut clip_box = node(
+        "clip_box",
+        NodeKind::Frame,
+        [0.0, 0.0, 67.0, 32.0],
+        &["kid"],
+    );
+    clip_box.fills.clear();
+    clip_box.clips_content = true;
+    let mut kid = node("kid", NodeKind::Rectangle, [20.0, 10.0, 10.0, 10.0], &[]);
+    kid.fills = vec![solid(1.0)];
+    let mixed = record(vec![mixed_parent, hidden, clip_box, kid]);
+    let shadows_at: Vec<_> = mixed
+        .commands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cmd)| matches!(cmd, PaintCmd::DropShadow { .. }).then_some(i))
+        .collect();
+    assert_eq!(shadows_at.len(), 2);
+    assert!(
+        !mixed.commands[..shadows_at[0]]
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::PushClip { inverted: true, .. })),
+        "blurred closed-form shadow must not have child cutout"
+    );
+    assert!(
+        mixed.commands[shadows_at[0]..shadows_at[1]]
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::PushClip { inverted: true, .. })),
+        "unblurred raster shadow must still keep child cutout"
+    );
+}
+
+#[test]
 fn blurred_inner_shadow_spread_in_strokes_shrinks_the_ring_without_approximation() {
     let inner = |radius, spread| Effect {
         visible: true,

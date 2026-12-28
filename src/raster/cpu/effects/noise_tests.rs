@@ -327,3 +327,169 @@ fn texture_memo_reserves_entry_before_peak_allocation() {
     drop(dl);
     assert_eq!(budget.current_bytes(), 0);
 }
+
+#[test]
+fn cpu_single_band_matches_multi_band_for_noise_and_texture() {
+    use crate::ir::{AkDesignDocument, BlurKernel, NodeId, NodeKind, NodeRecord, ResolvedView};
+    use crate::raster::display_list::NoiseSpec;
+    use crate::raster::exact::noise_field::NoiseKind;
+    use crate::raster::supersample::plan_banded_supersample;
+
+    // Confirm a 160x160 board uses genuine multi-band 2x supersampling at both 1x and 3x.
+    let mut doc = AkDesignDocument::default();
+    let mut board = NodeRecord {
+        id: NodeId::new("b"),
+        kind: NodeKind::Frame,
+        width: 160.0,
+        height: 160.0,
+        ..NodeRecord::default()
+    };
+    board.is_artboard = true;
+    doc.nodes.insert(board.id.clone(), board);
+    let budget = RequestMemoryBudget::default();
+    for (side, scale) in [(160_u32, 1.0_f32), (480_u32, 3.0_f32)] {
+        let plan = plan_banded_supersample(
+            &doc,
+            &ResolvedView::default(),
+            None,
+            &budget,
+            side,
+            side,
+            (scale, BlurKernel::default()),
+        );
+        assert!(
+            plan.is_multi_band(),
+            "expected multi-band plan for {side}x{side} @ {scale}x, got {plan:?}"
+        );
+    }
+
+    // Compare CPU single-band replay against 3-band culled replay byte-for-byte on NOISE + TEXTURE.
+    let mut b = DisplayListBuilder::new(
+        [0.0, 0.0, 96.0, 96.0],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget.clone(),
+    )
+    .unwrap();
+    let r = tiny_skia::PathBuilder::from_rect(
+        tiny_skia::Rect::from_xywh(16.0, 16.0, 64.0, 64.0).unwrap(),
+    );
+    let pid = b.push_tiny_skia_path(&r).unwrap();
+    b.push_cmd(PaintCmd::PushIsolatedLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        layer_blur_radius: None,
+        bg_blurs: Vec::new(),
+        bounds_hint: None,
+    })
+    .unwrap();
+    let tex_push = b
+        .push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: None,
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    b.mark_texture_layer(
+        tex_push,
+        TextureSpec {
+            transform: Transform2D {
+                m02: 16.0,
+                m12: 16.0,
+                ..Transform2D::identity()
+            },
+            node_size: [64.0, 64.0],
+            noise_size: [6.0, 6.0],
+            radius: 4.0,
+            clip_to_shape: false,
+            seed: 0,
+        },
+    )
+    .unwrap();
+    b.push_cmd(PaintCmd::FillPath {
+        path: pid,
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D::identity(),
+        node_size: [64.0, 64.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(0.2, 0.5, 0.8, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::ApplyNoise {
+        spec: NoiseSpec {
+            kind: NoiseKind::Multitone,
+            transform: Transform2D {
+                m02: 16.0,
+                m12: 16.0,
+                ..Transform2D::identity()
+            },
+            node_size: [64.0, 64.0],
+            noise_size: [4.0, 4.0],
+            density: 0.7,
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            secondary_color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+            opacity: 0.8,
+            blend_mode: BlendMode::Normal,
+            seed: 0,
+        },
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    let dl = b.finish();
+
+    let mut whole = Pixmap::new(96, 96).unwrap();
+    let mut backend = CpuTinySkiaBackend::new(&EmptyAssets, budget.clone());
+    backend.supersample = 1;
+    backend
+        .replay_band_into_pixmap(
+            &dl,
+            &mut whole,
+            CpuReplayParams {
+                viewport_ts: tiny_skia::Transform::identity(),
+                eff_scale: 1.0,
+                passes: Passes::One(0),
+                band_cull_active: false,
+                band_cull_pad_px: 0.0,
+            },
+            0..96,
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+    let mut banded = vec![0_u8; 96 * 96 * 4];
+    let pad = 8_u32;
+    for y0 in [0_u32, 32, 64] {
+        let pad_top = pad.min(y0);
+        let pad_bot = pad.min(96 - (y0 + 32));
+        let bh = pad_top + 32 + pad_bot;
+        let mut band = Pixmap::new(96, bh).unwrap();
+        let shift = -((y0 - pad_top) as f32);
+        backend
+            .replay_band_into_pixmap(
+                &dl,
+                &mut band,
+                CpuReplayParams {
+                    viewport_ts: tiny_skia::Transform::from_translate(0.0, shift),
+                    eff_scale: 1.0,
+                    passes: Passes::One(0),
+                    band_cull_active: true,
+                    band_cull_pad_px: pad as f32,
+                },
+                pad_top..pad_top + 32,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let src_start = (pad_top as usize) * 96 * 4;
+        let dst_start = (y0 as usize) * 96 * 4;
+        banded[dst_start..dst_start + 32 * 96 * 4]
+            .copy_from_slice(&band.data()[src_start..src_start + 32 * 96 * 4]);
+    }
+    assert_eq!(
+        banded,
+        whole.data(),
+        "CPU multi-band diverged from CPU whole"
+    );
+}

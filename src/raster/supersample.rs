@@ -42,6 +42,13 @@ pub(super) enum SupersamplePlan {
     Active(Bands),
 }
 
+#[cfg(test)]
+impl SupersamplePlan {
+    pub(super) fn is_multi_band(self) -> bool {
+        matches!(self, Self::Active(bands) if bands.multi_band)
+    }
+}
+
 /// How a canvas is cut into bands of whole output rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Bands {

@@ -5,13 +5,26 @@ use std::path::Path;
 use std::time::Instant;
 
 use akort_design::engine::{DesignEngine, RenderRequest};
-use akort_design::ir::{CapabilityDiagnostic, FigmaRounding};
-use akort_design::raster::RenderBackend;
+use akort_design::ir::{
+    BlendMode, BlurLook, CapabilityDiagnostic, ColorRgba, Effect, EffectKind, FigmaRounding,
+    GradientStop, NodeKind, Paint, PaintKind, PropertyValue, RgbaImage, Transform2D,
+    UnknownEffectRaw,
+};
+use akort_design::limits::{RequestMemoryBudget, ReservationHandle};
 use akort_design::raster::exact::noise_field::{
     with_noise_and_texture_enabled, with_seed_numbers_from_file,
 };
+use akort_design::raster::gpu::ForcedSlices;
+use akort_design::raster::gpu::device::{GpuContext, TexturePool};
+use akort_design::raster::gpu::images::GpuImageCache;
+use akort_design::raster::gpu::pipelines::GpuPipelines;
+use akort_design::raster::gpu::replay::{
+    GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
+};
+use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend};
+use akort_design::text_icons::CosmicTextShaper;
 
-use super::require_gpu_or_skip;
+use super::{Scene, assert_same_bytes, has_diag, node, require_gpu_or_skip};
 
 const E_ROOT: &str = "/tmp/figma-oracle/exact-color";
 const SEED_NUMBERS_JSON: &str = "/tmp/figma-oracle/exact-color/research/N5-hash/seed_numbers.json";
@@ -40,19 +53,13 @@ struct DiffStats {
 
 impl DiffStats {
     fn pct(n: usize, total: usize) -> f64 {
-        if total == 0 {
-            100.0
-        } else {
-            (n as f64) * 100.0 / (total as f64)
-        }
+        assert!(total > 0, "DiffStats::pct called on empty region");
+        (n as f64) * 100.0 / (total as f64)
     }
 
     fn mae(self) -> f64 {
-        if self.px == 0 {
-            0.0
-        } else {
-            (self.sum_abs as f64) / (self.px as f64)
-        }
+        assert!(self.px > 0, "DiffStats::mae called on empty region");
+        (self.sum_abs as f64) / (self.px as f64)
     }
 }
 
@@ -95,6 +102,13 @@ fn compare_rect(
             stats.max_diff = stats.max_diff.max(d);
         }
     }
+    assert!(
+        stats.px > 0,
+        "compare_rect matched 0 pixels for rect {:?} inside {}x{}",
+        [x0, y0, cw, ch],
+        w,
+        h
+    );
     stats
 }
 
@@ -139,6 +153,20 @@ fn render_fig_frame(
         res.output.diagnostics,
         ms,
     )
+}
+
+#[test]
+fn compare_rect_and_pct_fail_on_empty_rectangle() {
+    let buf = vec![0_u8; 4 * 4 * 4];
+    for empty in [[0, 0, 0, 4], [0, 0, 4, 0], [4, 0, 2, 2], [0, 4, 2, 2]] {
+        let res = std::panic::catch_unwind(|| compare_rect(&buf, &buf, 4, 4, empty, true));
+        assert!(
+            res.is_err(),
+            "compare_rect must fail on empty rectangle {empty:?}"
+        );
+    }
+    let pct_res = std::panic::catch_unwind(|| DiffStats::pct(0, 0));
+    assert!(pct_res.is_err(), "DiffStats::pct must fail when total == 0");
 }
 
 #[test]
@@ -343,6 +371,10 @@ fn oracle_5_noise_texture_parity_and_n2_timing() {
                     "tv5-base" | "tv5-seed-0" | "tv5-seed-1" | "tv5-seed-2" | "tv5-seed-100" => {
                         94.0
                     }
+                    "n3-period" => 86.5,
+                    "n2-lattice" | "n2-lattice-w" => 78.0,
+                    "nz5-seed-b-2" | "nz5-seed-w-2" | "nz5-seed-b-100" | "nz5-seed-w-100" => 75.0,
+                    "n3-period-v" => 66.0,
                     _ => 0.0,
                 };
                 assert!(
@@ -357,26 +389,32 @@ fn oracle_5_noise_texture_parity_and_n2_timing() {
 
             println!("\n=== ORACLE-5 N2 & N3 DISTANCE PATCHES (exact repro_all.py regions) ===");
             let (n2w, n2h, n2o, n2g) = &rendered["N2-lattice"];
-            for (lbl, r) in [
-                ("N2-lat center (0)", [928, 928, 256, 256]),
-                ("N2-lat far-X (i~528)", [1600, 928, 512, 256]),
-                ("N2-lat far-Y (j~528)", [928, 1600, 256, 512]),
-                ("N2-lat corner(528,528)", [1856, 1856, 256, 256]),
+            for (lbl, r, min_le2, max_mae) in [
+                ("N2-lat center (0)", [928, 928, 256, 256], 95.0, 1.5),
+                ("N2-lat far-X (i~528)", [1600, 928, 512, 256], 89.5, 3.0),
+                ("N2-lat far-Y (j~528)", [928, 1600, 256, 512], 71.0, 5.2),
+                ("N2-lat corner(528,528)", [1856, 1856, 256, 256], 64.0, 6.8),
             ] {
                 let st = compare_rect(n2o, n2g, *n2w, *n2h, r, true);
+                let le2_pct = DiffStats::pct(st.le2, st.px);
+                let mae = st.mae();
                 println!(
                     "| {:24} | {:7} | <=1 {:5.2}% | <=2 {:5.2}% | MAE {:5.2} | max {:3} |",
                     lbl,
                     st.px,
                     DiffStats::pct(st.le1, st.px),
-                    DiffStats::pct(st.le2, st.px),
-                    st.mae(),
+                    le2_pct,
+                    mae,
                     st.max_diff
+                );
+                assert!(
+                    le2_pct >= min_le2 && mae <= max_mae,
+                    "{lbl}: got <=2 {le2_pct:.2}% (min {min_le2:.1}%) and MAE {mae:.2} (max {max_mae:.1})"
                 );
             }
             let (n3hw, n3hh, n3ho, n3hg) = &rendered["N3-period"];
             let (n3vw, n3vh, n3vo, n3vg) = &rendered["N3-period-v"];
-            for (lbl, o, g, w, h, r) in [
+            for (lbl, o, g, w, h, r, min_le2, max_mae) in [
                 (
                     "N3-period mid(i<256)",
                     n3ho,
@@ -384,6 +422,8 @@ fn oracle_5_noise_texture_parity_and_n2_timing() {
                     *n3hw,
                     *n3hh,
                     [1536, 0, 1024, 256],
+                    94.0,
+                    1.8,
                 ),
                 (
                     "N3-period far(i~1024)",
@@ -392,6 +432,8 @@ fn oracle_5_noise_texture_parity_and_n2_timing() {
                     *n3hw,
                     *n3hh,
                     [3584, 0, 512, 256],
+                    79.0,
+                    5.0,
                 ),
                 (
                     "N3-period-v mid",
@@ -400,6 +442,8 @@ fn oracle_5_noise_texture_parity_and_n2_timing() {
                     *n3vw,
                     *n3vh,
                     [0, 1536, 256, 1024],
+                    88.5,
+                    3.0,
                 ),
                 (
                     "N3-period-v far(1024)",
@@ -408,17 +452,25 @@ fn oracle_5_noise_texture_parity_and_n2_timing() {
                     *n3vw,
                     *n3vh,
                     [0, 3584, 256, 512],
+                    47.5,
+                    12.5,
                 ),
             ] {
                 let st = compare_rect(o, g, w, h, r, true);
+                let le2_pct = DiffStats::pct(st.le2, st.px);
+                let mae = st.mae();
                 println!(
                     "| {:24} | {:7} | <=1 {:5.2}% | <=2 {:5.2}% | MAE {:5.2} | max {:3} |",
                     lbl,
                     st.px,
                     DiffStats::pct(st.le1, st.px),
-                    DiffStats::pct(st.le2, st.px),
-                    st.mae(),
+                    le2_pct,
+                    mae,
                     st.max_diff
+                );
+                assert!(
+                    le2_pct >= min_le2 && mae <= max_mae,
+                    "{lbl}: got <=2 {le2_pct:.2}% (min {min_le2:.1}%) and MAE {mae:.2} (max {max_mae:.1})"
                 );
             }
         });
@@ -547,6 +599,281 @@ fn oracle_3_e1_effects_noise_texture_parity_1x_to_4x() {
                         DiffStats::pct(c_le2[2], px),
                         c_sum[2] as f64 / px as f64,
                     );
+                }
+            }
+        });
+    })
+    .expect("with_seed_numbers_from_file");
+}
+
+fn parity_prop_point(x: f32, y: f32) -> PropertyValue {
+    let mut m = BTreeMap::new();
+    m.insert("x".to_owned(), PropertyValue::Float(f64::from(x)));
+    m.insert("y".to_owned(), PropertyValue::Float(f64::from(y)));
+    PropertyValue::Object(m)
+}
+
+fn parity_prop_color(c: ColorRgba) -> PropertyValue {
+    let mut m = BTreeMap::new();
+    m.insert("r".to_owned(), PropertyValue::Float(f64::from(c.r)));
+    m.insert("g".to_owned(), PropertyValue::Float(f64::from(c.g)));
+    m.insert("b".to_owned(), PropertyValue::Float(f64::from(c.b)));
+    m.insert("a".to_owned(), PropertyValue::Float(f64::from(c.a)));
+    PropertyValue::Object(m)
+}
+
+fn parity_noise_effect() -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "noiseType".to_owned(),
+        PropertyValue::String("MULTITONE".to_owned()),
+    );
+    fields.insert("noiseSize".to_owned(), parity_prop_point(4.0, 4.0));
+    fields.insert("density".to_owned(), PropertyValue::Float(0.7));
+    fields.insert(
+        "color".to_owned(),
+        parity_prop_color(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+    );
+    fields.insert("opacity".to_owned(), PropertyValue::Float(0.85));
+    fields.insert("seed".to_owned(), PropertyValue::Uint(0));
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "NOISE".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }
+}
+
+fn parity_texture_effect(clip_to_shape: bool) -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert("noiseSize".to_owned(), parity_prop_point(6.0, 6.0));
+    fields.insert("radius".to_owned(), PropertyValue::Float(6.0));
+    fields.insert("clipToShape".to_owned(), PropertyValue::Bool(clip_to_shape));
+    fields.insert("seed".to_owned(), PropertyValue::Uint(0));
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "GRAIN".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+        },
+    }
+}
+
+fn diagonal_gradient_paint() -> Paint {
+    Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::GradientLinear {
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: ColorRgba::new(0.12, 0.35, 0.85, 1.0),
+                    token_ref: None,
+                },
+                GradientStop {
+                    position: 0.5,
+                    color: ColorRgba::new(0.92, 0.45, 0.14, 1.0),
+                    token_ref: None,
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: ColorRgba::new(0.18, 0.78, 0.46, 1.0),
+                    token_ref: None,
+                },
+            ],
+            transform: Transform2D {
+                m00: 0.8,
+                m01: 0.6,
+                m02: 0.0,
+                m10: -0.6,
+                m11: 0.8,
+                m12: 0.0,
+            },
+            interpolation: Default::default(),
+        },
+    }
+}
+
+fn build_parity_scene(geometry: &str, fx: Option<Effect>, scale: f32) -> Scene {
+    // 160x160 board triggers CPU multi-band 2x supersampling at both 1x (2-3 bands) and 3x (5-8 bands).
+    let make_rect = |id: &str, xywh: [f32; 4]| {
+        let mut r = node(id, NodeKind::Rectangle, xywh);
+        r.fills.push(diagonal_gradient_paint());
+        if let Some(effect) = fx.clone() {
+            r.effects.push(effect);
+        }
+        r
+    };
+    let mut scene = match geometry {
+        "plain" => Scene::board(160.0, 160.0, vec![make_rect("n", [36.0, 36.0, 88.0, 88.0])]),
+        "clipped" => {
+            let mut clip = node("clip", NodeKind::Frame, [44.0, 44.0, 72.0, 72.0]);
+            clip.clips_content = true;
+            clip.blend_mode = BlendMode::PassThrough;
+            let child = make_rect("n", [-8.0, -8.0, 88.0, 88.0]);
+            clip.children = vec![child.id.clone()];
+            Scene::board(160.0, 160.0, vec![clip]).with_nodes(vec![child])
+        }
+        "rotated" => {
+            let mut r = make_rect("n", [0.0, 0.0, 88.0, 88.0]);
+            let angle = std::f32::consts::FRAC_PI_6;
+            let (s, c) = angle.sin_cos();
+            // Place rotated 88x88 box centered at (80, 80).
+            r.transform = Transform2D {
+                m00: c,
+                m01: -s,
+                m02: 80.0 - 44.0 * c + 44.0 * s,
+                m10: s,
+                m11: c,
+                m12: 80.0 - 44.0 * s - 44.0 * c,
+            };
+            Scene::board(160.0, 160.0, vec![r])
+        }
+        "scaled" => {
+            let mut parent = node("scale-parent", NodeKind::Frame, [38.0, 38.0, 56.0, 56.0]);
+            parent.blend_mode = BlendMode::PassThrough;
+            parent.transform = Transform2D {
+                m00: 1.5,
+                m01: 0.0,
+                m02: 38.0,
+                m10: 0.0,
+                m11: 1.5,
+                m12: 38.0,
+            };
+            let child = make_rect("n", [0.0, 0.0, 56.0, 56.0]);
+            parent.children = vec![child.id.clone()];
+            Scene::board(160.0, 160.0, vec![parent]).with_nodes(vec![child])
+        }
+        other => panic!("unknown geometry {other}"),
+    };
+    scene.scale = scale;
+    scene.rounding = FigmaRounding::Export;
+    scene
+}
+
+#[test]
+#[ignore = "needs /tmp/figma-oracle/exact-color/research/N5-hash/seed_numbers.json"]
+fn noise_and_texture_parity_plain_clipped_rotated_scaled_1x_3x() {
+    if !require_gpu_or_skip("noise_and_texture_parity_plain_clipped_rotated_scaled_1x_3x") {
+        return;
+    }
+    let seed_path = Path::new(SEED_NUMBERS_JSON);
+    assert!(seed_path.exists(), "missing {}", seed_path.display());
+
+    let mut slice_ctx = GpuContext::new_headless_blocking().unwrap();
+    slice_ctx.forced_slices = Some(ForcedSlices::Grid([2, 2]));
+    let pipes = GpuPipelines::new(&slice_ctx.device);
+    let mut pool = TexturePool::new(&slice_ctx);
+    let mut images = GpuImageCache::new(&slice_ctx);
+    let shaper = CosmicTextShaper::new();
+    let budget = RequestMemoryBudget::default();
+
+    with_seed_numbers_from_file(seed_path, || {
+        with_noise_and_texture_enabled(true, || {
+            let effects: [(&str, Effect); 3] = [
+                ("noise", parity_noise_effect()),
+                ("texture-free", parity_texture_effect(false)),
+                ("texture-clip", parity_texture_effect(true)),
+            ];
+            let geometries = ["plain", "clipped", "rotated", "scaled"];
+            let scales = [1.0_f32, 3.0_f32];
+            for (fx_name, fx) in &effects {
+                for geom in geometries {
+                    for scale in scales {
+                        let tag = format!("{fx_name}/{geom}/{}x", scale as u32);
+                        let scene = build_parity_scene(geom, Some(fx.clone()), scale);
+                        let baseline = build_parity_scene(geom, None, scale)
+                            .render(RenderBackend::Gpu);
+                        let gpu_whole = scene.render(RenderBackend::Gpu);
+                        assert!(
+                            !has_diag(&gpu_whole, "GpuTestSlices"),
+                            "{tag}: whole GPU frame should not be sliced"
+                        );
+                        assert_ne!(
+                            gpu_whole.image.pixels, baseline.image.pixels,
+                            "{tag}: effect produced no pixel change"
+                        );
+
+                        let cpu_bands = scene.render(RenderBackend::Cpu);
+                        assert!(
+                            !has_diag(&cpu_bands, "CpuPassesMerged"),
+                            "{tag}: CPU unexpectedly merged passes"
+                        );
+                        assert_same_bytes(
+                            &format!("{tag} gpu-whole vs cpu-bands"),
+                            &gpu_whole.image,
+                            &cpu_bands.image,
+                        );
+
+                        let opts = RasterOptions {
+                            scale,
+                            background: scene.background,
+                            backend: RenderBackend::Gpu,
+                            rounding: scene.rounding,
+                            look: BlurLook::DEFAULT,
+                            budget: budget.clone(),
+                            ..RasterOptions::default()
+                        };
+                        let (dl, _) = Rasterizer::new_with_cosmic_shaper(
+                            &scene.doc,
+                            &scene.resolved,
+                            &scene.assets,
+                            &shaper,
+                            scene.icons.as_ref(),
+                        )
+                        .record_node(&scene.root, &opts)
+                        .unwrap();
+                        let side = (160.0 * scale) as u32;
+                        let target = GpuReplayTarget {
+                            viewport_ts: Transform2D {
+                                m00: scale,
+                                m11: scale,
+                                ..Transform2D::identity()
+                            },
+                            eff_scale: scale,
+                            target_size: [side, side],
+                            background: scene.background,
+                            rounding: scene.rounding,
+                            look: BlurLook::DEFAULT,
+                        };
+                        let mut slice_diags = Vec::new();
+                        let (pixels, res) = render_display_list_to_rgba_blocking(
+                            GpuReplayResources {
+                                ctx: &slice_ctx,
+                                pipes: &pipes,
+                                pool: &mut pool,
+                                images: &mut images,
+                                assets: &scene.assets,
+                                budget: &budget,
+                            },
+                            &dl,
+                            target,
+                            &mut slice_diags,
+                        )
+                        .unwrap();
+                        assert!(
+                            slice_diags.iter().any(|d| d.code == "GpuTestSlices"),
+                            "{tag}: forced 2x2 GPU slicing did not engage: {slice_diags:?}"
+                        );
+                        let gpu_slices = RgbaImage {
+                            width: side,
+                            height: side,
+                            pixels,
+                            budget_guard: ReservationHandle::from_reservation(res),
+                        };
+                        assert_same_bytes(
+                            &format!("{tag} gpu-slices vs gpu-whole"),
+                            &gpu_slices,
+                            &gpu_whole.image,
+                        );
+                        println!(
+                            "PARITY OK {tag:28} ({side}x{side}): gpu_whole == gpu_slices(2x2) == cpu_bands (0 diff bytes)"
+                        );
+                    }
                 }
             }
         });

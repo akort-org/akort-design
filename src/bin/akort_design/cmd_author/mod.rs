@@ -1,5 +1,6 @@
 mod check_summary;
 mod import;
+mod inspect;
 mod json_out;
 mod render_batch;
 mod render_watch;

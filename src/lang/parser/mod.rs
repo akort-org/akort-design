@@ -11,6 +11,7 @@ mod primitives;
 mod proportions;
 mod props_overrides;
 mod stroke_looks;
+pub mod syntax;
 mod tokens_styles;
 mod vectors;
 

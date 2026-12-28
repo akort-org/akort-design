@@ -232,6 +232,7 @@ pub mod traits;
 
 pub mod assets;
 pub mod codegen;
+pub mod edit;
 pub mod engine;
 pub mod inspector_bridge;
 pub mod kiwi;

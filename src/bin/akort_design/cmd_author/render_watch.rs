@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use akort_design::engine::{DesignEngine, RenderRequest, RenderResult, WatchConfig};
+use akort_design::engine::{DesignEngine, ListCacheMode, RenderRequest, RenderResult, WatchConfig};
 use akort_design::error::DesignResult;
 use akort_design::ir::{
     BlurLook, DiffOptions, FigmaRounding, ParityTarget, RenderBackend, ResolvedRenderBackend,
@@ -94,6 +94,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             backend,
             rounding,
             look,
+            list_cache: ListCacheMode::Off,
         };
         return run_render_batch(
             &engine,
@@ -259,6 +260,7 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         backend: args.backend,
         rounding: args.rounding,
         look: args.look,
+        list_cache: ListCacheMode::ReadWrite,
     };
     let res = if args.direct {
         engine.render_direct(args.rel, args.node, &req)?
@@ -359,6 +361,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             backend,
             rounding: FigmaRounding::DEFAULT,
             look,
+            list_cache: ListCacheMode::Off,
         };
         let mut b_out = engine.render(&base_rel, node, &req)?.output;
         let head_backend =

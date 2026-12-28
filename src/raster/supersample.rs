@@ -2,12 +2,13 @@ use tiny_skia::{Pixmap, Transform};
 
 use crate::error::{DesignError, DesignResult};
 #[cfg(test)]
-use crate::ir::{AkDesignDocument, ResolvedView};
+use crate::ir::{AkDesignDocument, NodeId, OccurrenceId, ResolvedView};
 use crate::ir::{
-    CapabilityDiagnostic, ColorRgba, NodeId, OccurrenceId, ResolvedRenderBackend,
-    cpu_approximation_diag, extend_diagnostics_dedup,
+    CapabilityDiagnostic, ColorRgba, ResolvedRenderBackend, cpu_approximation_diag,
+    extend_diagnostics_dedup,
 };
 use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, RequestMemoryBudget};
+use crate::traits::AssetLookup;
 
 #[cfg(test)]
 use super::BlurKernel;
@@ -16,12 +17,12 @@ use super::cpu::{CpuReplayParams, CpuTinySkiaBackend, TextureSourceMemo};
 use super::display_list::{DisplayList, PaintCmd};
 use super::exact::image_levels::ImageSampling;
 use super::exact::{PASS_BLEND_STEPS, PASS_COUNT, blend_pass, pass_store_table};
+use super::frame::{DrawnFrame, FrameHead};
 #[cfg(test)]
 use super::halo::compute_supersample_halo_pad;
-use super::halo::compute_supersample_halo_pad_seeded;
 use super::paint::fill_background;
-use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
-use super::{BlurLook, FigmaRounding, RasterOptions, RasterOutput, Rasterizer};
+use super::surface::{alloc_budgeted_pixmap, straight_image};
+use super::{BlurLook, FigmaRounding, RasterOptions};
 
 const SS_BASE_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
 const SS_MIN_BAND_CAP_BYTES: usize = 256 * 1024;
@@ -72,12 +73,42 @@ pub(super) fn plan_banded_supersample(
     (scale, kernel): (f32, BlurKernel),
 ) -> SupersamplePlan {
     let pad = compute_supersample_halo_pad(doc, resolved, roots, (scale, kernel));
-    plan_bands(budget, [px_w, px_h], scale, 2, pad)
+    plan_bands(offered_bytes(budget), [px_w, px_h], scale, 2, pad)
+}
+
+/// What a band may take of the free memory.
+fn offered_bytes(budget: &RequestMemoryBudget) -> usize {
+    budget.remaining_bytes() / 2
+}
+
+fn min_scratch_rows(factor: u32, pad: u32) -> u32 {
+    pad.saturating_mul(2)
+        .saturating_add(SS_MIN_BAND_H)
+        .saturating_mul(factor)
+}
+
+/// The size of a band for a canvas that memory does not limit.
+fn wanted_band_bytes([px_w, px_h]: [u32; 2], factor: u32, pad: u32) -> usize {
+    let row_bytes = (px_w.saturating_mul(factor) as usize).saturating_mul(4);
+    let min_band_bytes = row_bytes.saturating_mul(min_scratch_rows(factor, pad) as usize);
+    let canvas_bytes = (px_w as usize)
+        .saturating_mul(px_h as usize)
+        .saturating_mul(4);
+    // Twice the minimum band keeps a large halo from redrawing most rows many times over.
+    (canvas_bytes / 2)
+        .clamp(SS_MIN_BAND_CAP_BYTES, SS_BASE_BAND_CAP_BYTES)
+        .max(min_band_bytes.saturating_mul(2))
+}
+
+/// Whether [`plan_bands`] looks at the free memory, and finds less than the canvas asks for.
+fn is_short_of_memory(available: usize, size: [u32; 2], factor: u32, pad: u32) -> bool {
+    size[0].saturating_mul(factor) <= MAX_RENDER_EDGE
+        && available < wanted_band_bytes(size, factor, pad)
 }
 
 /// Bands of a canvas with `factor` texels along each side of an output pixel, 1 or 2; `pad` is in output pixels.
 fn plan_bands(
-    budget: &RequestMemoryBudget,
+    available: usize,
     [px_w, px_h]: [u32; 2],
     scale: f32,
     factor: u32,
@@ -94,20 +125,8 @@ fn plan_bands(
         };
     }
     let row_bytes = (ss_w as usize).saturating_mul(4);
-    let min_ss_h = pad
-        .saturating_mul(2)
-        .saturating_add(SS_MIN_BAND_H)
-        .saturating_mul(factor);
-    let canvas_bytes = (px_w as usize)
-        .saturating_mul(px_h as usize)
-        .saturating_mul(4);
-    let min_band_bytes = row_bytes.saturating_mul(min_ss_h as usize);
-    let available = budget.remaining_bytes() / 2;
-    // Twice the minimum band keeps a large halo from redrawing most rows many times over.
-    let cap = (canvas_bytes / 2)
-        .clamp(SS_MIN_BAND_CAP_BYTES, SS_BASE_BAND_CAP_BYTES)
-        .max(min_band_bytes.saturating_mul(2))
-        .min(available);
+    let min_ss_h = min_scratch_rows(factor, pad);
+    let cap = wanted_band_bytes([px_w, px_h], factor, pad).min(available);
     let max_ss_h = (cap / row_bytes)
         .min((MAX_CPU_RENDER_PIXELS / u64::from(ss_w)) as usize)
         .min(MAX_RENDER_EDGE as usize) as u32;
@@ -209,6 +228,26 @@ fn supersample_fallback_diag(code: &str, message: String) -> CapabilityDiagnosti
     }
 }
 
+/// Prepares `backend` for a canvas with `factor` texels along each side of an output pixel, and returns its viewport and scale.
+pub(super) fn set_up_replay(
+    backend: &mut CpuTinySkiaBackend<'_>,
+    list: &DisplayList,
+    scale: f32,
+    factor: u8,
+    rounding: FigmaRounding,
+    look: BlurLook,
+) -> (Transform, f32) {
+    backend.rounding = rounding;
+    backend.look = look;
+    backend.sampling = ImageSampling::of_export(list.is_bicubic, rounding, factor);
+    backend.supersample = u32::from(factor);
+    let eff_scale = scale * f32::from(factor);
+    // The list may be recorded relative to another origin than the crop of the frame.
+    let [x, y, ..] = list.crop_bounds;
+    let viewport = Transform::from_scale(eff_scale, eff_scale).pre_translate(-x, -y);
+    (viewport, eff_scale)
+}
+
 /// One frame, on its way from the display list to the canvas.
 struct Scene<'s, 'a> {
     backend: CpuTinySkiaBackend<'a>,
@@ -220,20 +259,26 @@ struct Scene<'s, 'a> {
     look: BlurLook,
     budget: &'s RequestMemoryBudget,
     diagnostics: Vec<CapabilityDiagnostic>,
+    /// Whether free memory decided anything so far.
+    is_budget_bound: bool,
 }
 
 impl Scene<'_, '_> {
-    /// Prepares the backend for a canvas with `factor` texels along each side of an output pixel and returns its viewport and scale.
     fn at_factor(&mut self, factor: u8) -> (Transform, f32) {
-        self.backend.rounding = self.rounding;
-        self.backend.look = self.look;
-        self.backend.sampling =
-            ImageSampling::of_export(self.display_list.is_bicubic, self.rounding, factor);
-        let scale = self.scale * f32::from(factor);
-        // The list may be recorded relative to another origin than the crop of the frame.
-        let [x, y, ..] = self.display_list.crop_bounds;
-        let viewport = Transform::from_scale(scale, scale).pre_translate(-x, -y);
-        (viewport, scale)
+        let (list, scale) = (self.display_list, self.scale);
+        let (rounding, look) = (self.rounding, self.look);
+        set_up_replay(&mut self.backend, list, scale, factor, rounding, look)
+    }
+
+    /// Bands for `factor`, by the memory that is free now.
+    fn plan(&mut self, factor: u8, pad: u32) -> SupersamplePlan {
+        let (size, factor) = (
+            [self.canvas.width(), self.canvas.height()],
+            u32::from(factor),
+        );
+        let available = offered_bytes(self.budget);
+        self.is_budget_bound |= is_short_of_memory(available, size, factor, pad);
+        plan_bands(available, size, self.scale, factor, pad)
     }
 
     /// Draws the four passes band by band; returns the limit that stopped it, with a canvas that must be drawn anew.
@@ -248,6 +293,7 @@ impl Scene<'_, '_> {
         let (mut band, _band_res) = match alloc_budgeted_pixmap(self.budget, ss_w, scratch_h) {
             Ok(found) => found,
             Err(DesignError::LimitExceeded { .. }) => {
+                self.is_budget_bound = true;
                 return Ok(Some(format!(
                     "insufficient memory budget for {factor}x supersample band ({ss_w}x{scratch_h})"
                 )));
@@ -256,7 +302,6 @@ impl Scene<'_, '_> {
         };
         let (whole_ts, eff_scale) = self.at_factor(factor);
         let texels = u32::from(factor);
-        self.backend.supersample = texels;
         let px_h = self.canvas.height();
         let mut y0 = 0;
         while y0 < px_h {
@@ -289,6 +334,8 @@ impl Scene<'_, '_> {
                     Ok(()) => {}
                     Err(DesignError::LimitExceeded { limit, actual, max }) => {
                         self.diagnostics.clear();
+                        // Of any name, because the replay renames some shortages, as `TEXTURE_SOURCE_MEMO_BYTES`.
+                        self.is_budget_bound = true;
                         return Ok(Some(format!(
                             "{factor}x supersample pass exceeded {limit} ({actual} > {max})"
                         )));
@@ -343,130 +390,113 @@ fn blend_1x_band_into_canvas(
     }
 }
 
-impl<'a> Rasterizer<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_surface_with_banded_supersample(
-        &self,
-        crop_bounds: (f32, f32, f32, f32),
-        background: Option<ColorRgba>,
-        opts: &RasterOptions,
-        roots: Option<&[(OccurrenceId, NodeId)]>,
-        root_seed: Option<(crate::ir::Transform2D, Option<(f32, f32)>)>,
-        backend_used: ResolvedRenderBackend,
-        backend_diag: Option<CapabilityDiagnostic>,
-        record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
-    ) -> DesignResult<RasterOutput> {
-        let (_, _, base_w, base_h) = crop_bounds;
-        let (px_w, px_h, scale) = compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
-        let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
+/// Draws the frame of [`super::frame::render_frame`] with this backend; `backend_diag` says why it is not the one asked for.
+pub(super) fn draw_on_cpu(
+    head: FrameHead,
+    opts: &RasterOptions,
+    assets: &dyn AssetLookup,
+    backend_diag: Option<CapabilityDiagnostic>,
+    record: impl FnOnce() -> DesignResult<DisplayList>,
+    halo_pad: &dyn Fn() -> u32,
+) -> DesignResult<DrawnFrame> {
+    let (px_w, px_h, scale) = head.surface_size(opts)?;
+    let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
+    let mut list = record()?;
 
-        let (display_list, recorded_diagnostics) = record()?;
-        let pad_2x = compute_supersample_halo_pad_seeded(
-            self.doc,
-            self.resolved,
-            roots,
-            root_seed,
-            (scale, opts.look.kernel),
-        );
-        let plan = plan_bands(&opts.budget, [px_w, px_h], scale, 2, pad_2x);
-
-        let mut scene = Scene {
-            backend: CpuTinySkiaBackend::new(self.assets, opts.budget.clone()),
-            display_list: &display_list,
-            canvas: &mut canvas,
-            background,
-            scale,
-            rounding: opts.rounding,
-            look: opts.look,
-            budget: &opts.budget,
-            diagnostics: Vec::new(),
-        };
-        let mut fallback_diags = Vec::new();
-        let is_doubled = match plan {
-            SupersamplePlan::Active(bands) => match scene.replay_bands(bands, 2)? {
-                None => true,
-                Some(reason) => {
-                    // A fresh backend releases the failed pass's decoded images and stroke cache.
-                    scene.backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
-                    fallback_diags.push(supersample_fallback_diag(
-                        "SupersampleBudgetFallback",
-                        format!("{reason}; falling back to 1x rendering"),
-                    ));
-                    false
-                }
-            },
-            SupersamplePlan::EdgeLimitFallback { ss_w, max_edge } => {
-                fallback_diags.push(supersample_fallback_diag(
-                    "SupersampleEdgeLimitFallback",
-                    format!(
-                        "2x supersample width ({ss_w}px) exceeds MAX_RENDER_EDGE ({max_edge}px); falling back to 1x rendering"
-                    ),
-                ));
-                false
-            }
-            SupersamplePlan::BudgetFallback {
-                available_bytes,
-                required_bytes,
-            } => {
+    let mut scene = Scene {
+        backend: CpuTinySkiaBackend::new(assets, opts.budget.clone()),
+        display_list: &list,
+        canvas: &mut canvas,
+        background: head.background,
+        scale,
+        rounding: opts.rounding,
+        look: opts.look,
+        budget: &opts.budget,
+        diagnostics: Vec::new(),
+        is_budget_bound: false,
+    };
+    let plan = scene.plan(2, halo_pad());
+    let mut fallback_diags = Vec::new();
+    let is_doubled = match plan {
+        SupersamplePlan::Active(bands) => match scene.replay_bands(bands, 2)? {
+            None => true,
+            Some(reason) => {
+                // A fresh backend releases the failed pass's decoded images and stroke cache.
+                scene.backend = CpuTinySkiaBackend::new(assets, opts.budget.clone());
                 fallback_diags.push(supersample_fallback_diag(
                     "SupersampleBudgetFallback",
-                    format!(
-                        "available supersample budget ({available_bytes} bytes) below minimum 2x band requirement ({required_bytes} bytes); falling back to 1x rendering"
-                    ),
+                    format!("{reason}; falling back to 1x rendering"),
                 ));
                 false
             }
-            SupersamplePlan::Inactive => false,
-        };
-        if !is_doubled {
-            let pad = compute_supersample_halo_pad_seeded(
-                self.doc,
-                self.resolved,
-                roots,
-                root_seed,
-                (scale, opts.look.kernel),
-            );
-            let plan = plan_bands(&opts.budget, [px_w, px_h], scale, 1, pad);
-            let failed = match plan {
-                SupersamplePlan::Active(bands) => scene.replay_bands(bands, 1)?,
-                _ => Some("too little memory for a band of its own".to_owned()),
-            };
-            if let Some(reason) = failed {
-                scene.backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
-                scene.replay_mean()?;
-                fallback_diags.push(supersample_fallback_diag(
-                    "CpuPassesMerged",
-                    format!(
-                        "a pass at 1x: {reason}; the four samples of a texel are averaged before they are blended"
-                    ),
-                ));
-            }
+        },
+        SupersamplePlan::EdgeLimitFallback { ss_w, max_edge } => {
+            fallback_diags.push(supersample_fallback_diag(
+                "SupersampleEdgeLimitFallback",
+                format!(
+                    "2x supersample width ({ss_w}px) exceeds MAX_RENDER_EDGE ({max_edge}px); falling back to 1x rendering"
+                ),
+            ));
+            false
         }
-        let replay_diagnostics = scene.diagnostics;
-        let has_picture = |cmd: &PaintCmd| matches!(cmd, PaintCmd::DrawSvgIcon { .. });
-        let approximation = (display_list.commands.iter())
-            .any(has_picture)
-            .then(cpu_approximation_diag);
-
-        // Release IR and decoded-image reservations before PNG encoding charges the same budget.
-        drop(scene.backend);
-        drop(display_list);
-
-        let mut diagnostics = recorded_diagnostics;
-        let replayed = fallback_diags.into_iter().chain(replay_diagnostics);
-        let about_backend = backend_diag.into_iter().chain(approximation);
-        extend_diagnostics_dedup(&mut diagnostics, replayed.chain(about_backend));
-
-        finalize_raster_output(
-            canvas,
-            canvas_res,
-            opts.rounding,
-            scale,
-            diagnostics,
-            backend_used,
-            &opts.budget,
-        )
+        SupersamplePlan::BudgetFallback {
+            available_bytes,
+            required_bytes,
+        } => {
+            fallback_diags.push(supersample_fallback_diag(
+                "SupersampleBudgetFallback",
+                format!(
+                    "available supersample budget ({available_bytes} bytes) below minimum 2x band requirement ({required_bytes} bytes); falling back to 1x rendering"
+                ),
+            ));
+            false
+        }
+        SupersamplePlan::Inactive => false,
+    };
+    if !is_doubled {
+        let plan = scene.plan(1, halo_pad());
+        let failed = match plan {
+            SupersamplePlan::Active(bands) => scene.replay_bands(bands, 1)?,
+            _ => Some("too little memory for a band of its own".to_owned()),
+        };
+        if let Some(reason) = failed {
+            scene.backend = CpuTinySkiaBackend::new(assets, opts.budget.clone());
+            scene.replay_mean()?;
+            fallback_diags.push(supersample_fallback_diag(
+                "CpuPassesMerged",
+                format!(
+                    "a pass at 1x: {reason}; the four samples of a texel are averaged before they are blended"
+                ),
+            ));
+        }
     }
+    let Scene {
+        backend,
+        diagnostics: replay_diagnostics,
+        is_budget_bound,
+        ..
+    } = scene;
+    let has_picture = |cmd: &PaintCmd| matches!(cmd, PaintCmd::DrawSvgIcon { .. });
+    let approximation = (list.commands.iter())
+        .any(has_picture)
+        .then(cpu_approximation_diag);
+
+    let mut diagnostics = std::mem::take(&mut list.diagnostics);
+    // Release IR and decoded-image reservations before PNG encoding charges the same budget.
+    drop(backend);
+    drop(list);
+
+    let replayed = fallback_diags.into_iter().chain(replay_diagnostics);
+    let about_backend = backend_diag.into_iter().chain(approximation);
+    extend_diagnostics_dedup(&mut diagnostics, replayed.chain(about_backend));
+
+    Ok(DrawnFrame {
+        image: straight_image(canvas, canvas_res, opts.rounding),
+        scale,
+        diagnostics,
+        backend_used: ResolvedRenderBackend::Cpu,
+        is_budget_bound,
+    })
 }
 
 #[cfg(test)]

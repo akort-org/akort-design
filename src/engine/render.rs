@@ -18,8 +18,8 @@ use super::filter::{render_target_from_rasterizer, validate_render_request};
 use super::load::is_fig_path;
 use super::render_session::validate_compared_target;
 use super::{
-    CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, RenderRequest, RenderResult,
-    RenderedPngPayload, enforce_render_limits_before_raster, into_png_payload,
+    CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, ListCacheStatus, RenderRequest,
+    RenderResult, RenderedPngPayload, enforce_render_limits_before_raster, into_png_payload,
 };
 
 impl DesignEngine {
@@ -156,6 +156,7 @@ impl DesignEngine {
         Ok(RenderResult {
             artifact: inputs.artifact,
             output,
+            list_cache: ListCacheStatus::Off,
         })
     }
 
@@ -340,6 +341,7 @@ impl DesignEngine {
         Ok(RenderResult {
             artifact: compiled.artifact,
             output,
+            list_cache: ListCacheStatus::Off,
         })
     }
 

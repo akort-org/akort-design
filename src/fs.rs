@@ -7,6 +7,8 @@
 //! fails with [`DesignError::UnsupportedPlatformJail`]. No public in-memory backend is provided;
 //! callers needing custom storage implement [`WorkspaceFs`].
 
+mod cache_files;
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};

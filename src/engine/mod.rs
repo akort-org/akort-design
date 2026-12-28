@@ -18,7 +18,11 @@ pub mod watch;
 mod author;
 mod compile;
 mod diff;
+pub mod edit;
 mod filter;
+pub mod inspect;
+mod list_cache_types;
+mod list_render;
 mod load;
 mod mcp_service;
 mod render;
@@ -38,6 +42,7 @@ pub use commit::{
     RecoveryReport, TX_ACTIVE_DIR, TX_RETIRED_DIR, TX_STAGING_DIR, TxManager, TxManifest,
     TxManifestOp, TxOpKind,
 };
+pub use list_cache_types::{ListCacheMode, ListCacheStatus};
 pub use render_session::RenderSession;
 pub use watch::{
     WatchChanges, WatchConfig, WatchTickResult, WorkspaceWatcher, scan_workspace_with_limits,
@@ -141,6 +146,9 @@ pub struct RenderRequest {
     /// Blur kernel and dithering mode ([`BlurLook::DEFAULT`] by default).
     #[serde(default)]
     pub look: BlurLook,
+    /// Whether the display-list cache may be used ([`ListCacheMode::ReadWrite`] by default).
+    #[serde(default)]
+    pub list_cache: ListCacheMode,
 }
 
 impl RenderRequest {
@@ -161,6 +169,7 @@ impl Default for RenderRequest {
             backend: RenderBackend::Cpu,
             rounding: FigmaRounding::DEFAULT,
             look: BlurLook::DEFAULT,
+            list_cache: ListCacheMode::ReadWrite,
         }
     }
 }
@@ -172,6 +181,8 @@ pub struct RenderResult {
     pub artifact: CompiledFigArtifact,
     /// Rasterized RGBA image, deterministic PNG bytes, backend used, and diagnostics.
     pub output: RasterOutput,
+    /// What the display-list cache did for this render.
+    pub list_cache: ListCacheStatus,
 }
 
 impl RenderResult {

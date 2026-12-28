@@ -23,7 +23,10 @@ use super::filter::{
     filter_lint_report, parse_lint_preset, parse_mode_string_for_doc, parse_viewport_size_str,
     resolve_metadata_root_id, validate_render_request,
 };
-use super::{DesignEngine, DiffPixelInputs, MatrixSweepCell, MatrixSweepOptions, RenderRequest};
+use super::{
+    DesignEngine, DiffPixelInputs, ListCacheMode, MatrixSweepCell, MatrixSweepOptions,
+    RenderRequest,
+};
 
 const DEFAULT_PIXEL_DIFF_THRESHOLD: f32 = 0.1;
 
@@ -598,6 +601,7 @@ impl DesignService for DesignEngine {
             backend: RenderBackend::Cpu,
             rounding: FigmaRounding::DEFAULT,
             look,
+            list_cache: ListCacheMode::Off,
         };
         let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
             let peek = self.peek_manifest_under_fence()?;

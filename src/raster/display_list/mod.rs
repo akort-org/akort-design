@@ -1,14 +1,17 @@
 mod backdrop;
 mod builder;
 mod charge;
+pub(crate) mod codec;
 mod commands;
 mod constant_paint;
+mod copy;
 mod details;
 mod direct_images;
 #[cfg(test)]
 mod effect_source_tests;
 mod fading_fills;
 mod inline_image;
+pub mod live;
 mod noise;
 #[cfg(test)]
 mod origin_tests;

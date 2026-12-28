@@ -1,5 +1,9 @@
 mod bake;
+pub(super) mod deps;
 mod invalidation;
+pub(super) mod list_entry;
+pub(super) mod list_key;
+pub(super) mod list_store;
 mod prepare;
 
 pub(super) use bake::{BakeContext, bake_document};

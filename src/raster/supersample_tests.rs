@@ -3,6 +3,7 @@ use crate::ir::{
     AutoLayout, BlendMode, Effect, EffectKind, ExpandedInstance, NodeKind, NodeRecord,
 };
 use crate::limits::MAX_PEAK_REQUEST_BYTES;
+use crate::raster::display_list::record_boolean::test_support::{record_root, solid};
 
 fn make_rect(id: &str, effects: Vec<Effect>) -> NodeRecord {
     NodeRecord {
@@ -439,19 +440,100 @@ fn blocks_and_png_pixels_follow_the_rounding_setting() {
         let budget = RequestMemoryBudget::default();
         let (mut canvas, reservation) = alloc_budgeted_pixmap(&budget, 4, 1).unwrap();
         let premultiplied = PIXELS.map(|(pixel, _)| pixel);
-        let backend = ResolvedRenderBackend::Cpu;
         let bytes = premultiplied.as_flattened();
         canvas.data_mut().copy_from_slice(bytes);
-        let png = finalize_raster_output(
-            canvas,
-            reservation,
-            rounding,
-            1.0,
-            Vec::new(),
-            backend,
-            &budget,
-        );
+        let image = straight_image(canvas, reservation, rounding);
         let straight = PIXELS.map(|(_, straight)| straight[mode]);
-        assert_eq!(png.unwrap().image.pixels, straight.as_flattened());
+        assert_eq!(image.pixels, straight.as_flattened());
+    }
+}
+
+#[test]
+fn a_plan_that_is_not_short_of_memory_is_the_plan_of_unlimited_memory() {
+    let sizes = [
+        [1, 1],
+        [90, 70],
+        [1280, 800],
+        [1920, 1080],
+        [8192, 40],
+        [8193, 40],
+    ];
+    let mut found = [0; 2];
+    for size in sizes {
+        for pad in [0, 9, 144, 4000] {
+            for factor in [1, 2] {
+                for shift in 10..30 {
+                    let available = 3 << shift;
+                    let plan = |available| plan_bands(available, size, 1.0, factor, pad);
+                    let is_short = is_short_of_memory(available, size, factor, pad);
+                    found[usize::from(is_short)] += 1;
+                    if !is_short {
+                        assert_eq!(plan(available), plan(usize::MAX), "{size:?} {factor} {pad}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(found.iter().all(|count| *count > 0), "{found:?}");
+}
+
+#[test]
+fn a_replay_that_is_set_up_apart_draws_the_texels_of_the_frame() {
+    const ROW: i32 = 10;
+    const PAD: u32 = 12;
+    let mut rect = make_rect("rect", vec![layer_blur(3.0)]);
+    (rect.transform.m02, rect.transform.m12) = (3.3, 4.7);
+    (rect.width, rect.height) = (20.0, 12.0);
+    rect.fills = vec![solid(0.7)];
+    let recorded = || {
+        let mut list = record_root(vec![rect.clone()], &ResolvedView::default(), "rect");
+        list.crop_bounds = [1.25, 2.5, 30.0, 24.0];
+        list
+    };
+    for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
+        let opts = RasterOptions {
+            scale: 1.5,
+            rounding,
+            ..RasterOptions::default()
+        };
+        let (list, assets) = (recorded(), crate::assets::WorkspaceAssetStore::new());
+        let mut backend = CpuTinySkiaBackend::new(&assets, opts.budget.clone());
+        let (whole, eff_scale) =
+            set_up_replay(&mut backend, &list, opts.scale, 2, rounding, opts.look);
+        assert_eq!((eff_scale, backend.supersample), (3.0, 2));
+
+        let mut drawn_row = Pixmap::new(45, 1).unwrap();
+        for (pass, weight) in PASSES_IN_ORDER {
+            let mut band = Pixmap::new(90, 2 * (2 * PAD + 1)).unwrap();
+            let shift = -2.0 * (ROW - PAD as i32) as f32;
+            let params = CpuReplayParams {
+                viewport_ts: Transform::from_translate(0.0, shift).pre_concat(whole),
+                eff_scale,
+                passes: Passes::One(pass),
+                band_cull_active: false,
+                band_cull_pad_px: 0.0,
+            };
+            let mut found = Vec::new();
+            let replayed = backend.replay_into_pixmap(&list, &mut band, params, &mut found);
+            replayed.unwrap();
+            let rows = [PAD, 0, 1];
+            downsample_2x_band_into_canvas(&band, &mut drawn_row, rows, rounding, weight);
+        }
+        let row = straight_image(drawn_row, opts.budget.try_reserve(0).unwrap(), rounding);
+
+        let head = FrameHead {
+            size: [30.0, 24.0],
+            background: None,
+        };
+        let frame = draw_on_cpu(head, &opts, &assets, None, || Ok(list), &|| PAD).unwrap();
+        let start = ROW as usize * 45 * 4;
+        assert_eq!(row.pixels[..], frame.image.pixels[start..start + 45 * 4]);
+        assert!(
+            row.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0)
+        );
     }
 }

@@ -23,8 +23,8 @@ const LEVEL_SLACK: f32 = 1.000002;
 @group(0) @binding(0) var<uniform> t: TurnedUniform;
 // Per-column then per-row local-axis coordinate contribution in cells (4 MSAA passes).
 @group(0) @binding(1) var<storage, read> coords: array<vec4<f32>>;
-// Per-column then per-row tile-part `[start, end)` bounds in table cells.
-@group(0) @binding(2) var<storage, read> bounds: array<vec2<i32>>;
+// Per-column then per-row tile-part `[table.start, table.end, part.offset, 0]` in table cells.
+@group(0) @binding(2) var<storage, read> bounds: array<vec4<i32>>;
 @group(0) @binding(3) var<storage, read> taps: array<TurnedTap>;
 @group(0) @binding(4) var source: texture_multisampled_2d<f32>;
 
@@ -38,7 +38,7 @@ fn to_bytes(texel: vec4<f32>) -> vec4<u32> {
     return vec4<u32>(texel * 255.0 + vec4<f32>(0.5));
 }
 
-fn read_cell(x: i32, y: i32, xb: vec2<i32>, yb: vec2<i32>, weighed: bool, s: u32) -> vec4<u32> {
+fn read_cell(x: i32, y: i32, xb: vec4<i32>, yb: vec4<i32>, weighed: bool, s: u32) -> vec4<u32> {
     if x < xb.x || x >= xb.y || y < yb.x || y >= yb.y {
         return vec4<u32>(0u);
     }
@@ -49,16 +49,16 @@ fn read_cell(x: i32, y: i32, xb: vec2<i32>, yb: vec2<i32>, weighed: bool, s: u32
 fn sample_turned(
     fx: f32,
     fy: f32,
-    xb: vec2<i32>,
-    yb: vec2<i32>,
+    xb: vec4<i32>,
+    yb: vec4<i32>,
     weighed: bool,
     is_export: u32,
     s: u32,
 ) -> vec4<f32> {
     let qx = i32(ceil(unfused1(fx * 256.0) - 0.5));
     let qy = i32(ceil(unfused1(fy * 256.0) - 0.5));
-    let ix = qx >> 8u;
-    let iy = qy >> 8u;
+    let ix = (qx >> 8u) + xb.z;
+    let iy = (qy >> 8u) + yb.z;
     let sx = u32(qx & 255);
     let sy = u32(qy & 255);
     let c00 = read_cell(ix, iy, xb, yb, weighed, s);
@@ -99,16 +99,16 @@ fn fs_turned(
     let is_second = (t.flags & TURNED_FLAG_SECOND) != 0u;
     let is_export = select(0u, 1u, (t.flags & TURNED_FLAG_EXPORT) != 0u);
     let weighed = !is_boxed && is_second;
-    let cx = f32(cell.x);
-    let cy = f32(cell.y);
+    let lx = f32(i32(cell.x) - xb.z);
+    let ly = f32(i32(cell.y) - yb.z);
     var coord = 0.0;
-    var fx0 = cx;
-    var fy0 = cy;
+    var fx0 = lx;
+    var fy0 = ly;
     if is_boxed {
         coord = unfused1(coords[cell.x][s] + coords[t.cells.x + cell.y][s]);
         let delta = unfused1(clamp(coord, 0.0, t.box_len) - coord);
-        fx0 = unfused1(cx + unfused1(delta * t.dir.x));
-        fy0 = unfused1(cy + unfused1(delta * t.dir.y));
+        fx0 = unfused1(lx + unfused1(delta * t.dir.x));
+        fy0 = unfused1(ly + unfused1(delta * t.dir.y));
     }
     let w0 = taps[0].weight;
     var sum = unfused(sample_turned(fx0, fy0, xb, yb, weighed, is_export, s) * w0);
@@ -119,13 +119,13 @@ fn fs_turned(
         let dy = unfused1(tap.dist * t.dir.y);
         let c_neg = unfused1(coord - tap.dist);
         if !is_boxed || (c_neg >= 0.0 && c_neg <= t.box_len) {
-            let v = sample_turned(unfused1(cx - dx), unfused1(cy - dy), xb, yb, weighed, is_export, s);
+            let v = sample_turned(unfused1(lx - dx), unfused1(ly - dy), xb, yb, weighed, is_export, s);
             sum = unfused(sum + unfused(v * tap.weight));
             weight = unfused1(weight + tap.weight);
         }
         let c_pos = unfused1(coord + tap.dist);
         if !is_boxed || (c_pos >= 0.0 && c_pos <= t.box_len) {
-            let v = sample_turned(unfused1(cx + dx), unfused1(cy + dy), xb, yb, weighed, is_export, s);
+            let v = sample_turned(unfused1(lx + dx), unfused1(ly + dy), xb, yb, weighed, is_export, s);
             sum = unfused(sum + unfused(v * tap.weight));
             weight = unfused1(weight + tap.weight);
         }

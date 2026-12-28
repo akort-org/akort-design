@@ -16,7 +16,7 @@ use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 
 pub(super) const TURNED_UNIFORM_BYTES: usize = 32;
 pub(super) const TURNED_COORD_BYTES: usize = 4 * PASS_COUNT;
-pub(super) const TURNED_BOUND_BYTES: usize = 8;
+pub(super) const TURNED_BOUND_BYTES: usize = 16;
 pub(super) const TURNED_TAP_BYTES: usize = 8;
 
 const FLAG_BOXED: u32 = 1;
@@ -33,9 +33,11 @@ fn upload_bounds(
     let align = session.default_alignment(kind);
     let bytes = (bx.len() + by.len()) * TURNED_BOUND_BYTES;
     session.upload_records(kind, align, bytes, |out| {
-        for &[lo, hi] in bx.iter().chain(&by) {
+        for &[lo, hi, offset, pad] in bx.iter().chain(&by) {
             out.write_i32(lo)?;
             out.write_i32(hi)?;
+            out.write_i32(offset)?;
+            out.write_i32(pad)?;
         }
         Ok(())
     })

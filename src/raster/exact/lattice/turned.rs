@@ -168,13 +168,13 @@ impl TurnedAxes {
         })
     }
 
-    /// Inclusive-exclusive table cell bounds `[start, end]` of each cell's own tile part.
-    pub fn part_bounds(axis: &PictureAxis) -> Vec<[i32; 2]> {
-        let mut bounds = vec![[0_i32; 2]; axis.cells as usize];
+    /// Per-cell `[table.start, table.end, part.offset, 0]` for tile-local snapping and bounds clipping.
+    pub fn part_bounds(axis: &PictureAxis) -> Vec<[i32; 4]> {
+        let mut bounds = vec![[0_i32; 4]; axis.cells as usize];
         for part in &axis.parts {
             let table = part.table();
             for cell in table.clone() {
-                bounds[cell as usize] = [table.start, table.end];
+                bounds[cell as usize] = [table.start, table.end, part.offset, 0];
             }
         }
         bounds
@@ -185,19 +185,19 @@ fn sample_turned(
     src: &PictureCells,
     fx: f32,
     fy: f32,
-    x_bounds: [i32; 2],
-    y_bounds: [i32; 2],
+    xb: [i32; 4],
+    yb: [i32; 4],
     weighed: bool,
     mode: FigmaRounding,
 ) -> [f32; 4] {
     let qx = (fx * 256.0 - 0.5).ceil() as i32;
     let qy = (fy * 256.0 - 0.5).ceil() as i32;
-    let (ix, sx) = (qx >> 8, (qx & 255) as u32);
-    let (iy, sy) = (qy >> 8, (qy & 255) as u32);
+    let (ix, sx) = ((qx >> 8) + xb[2], (qx & 255) as u32);
+    let (iy, sy) = ((qy >> 8) + yb[2], (qy & 255) as u32);
     let width = src.width();
     let cells = src.cells();
     let get = |x: i32, y: i32| -> [u32; 4] {
-        if x < x_bounds[0] || x >= x_bounds[1] || y < y_bounds[0] || y >= y_bounds[1] {
+        if x < xb[0] || x >= xb[1] || y < yb[0] || y >= yb[1] {
             return [0; 4];
         }
         let [r, g, b, a] = cells[y as usize * width + x as usize].map(u32::from);
@@ -230,8 +230,8 @@ fn blur_turned_pass(
     taps: &[TurnedTap],
     dir: [f32; 2],
     coords: Option<&TurnedPassCoords>,
-    x_bounds: &[[i32; 2]],
-    y_bounds: &[[i32; 2]],
+    x_bounds: &[[i32; 4]],
+    y_bounds: &[[i32; 4]],
     pass: usize,
     is_second: bool,
     mode: FigmaRounding,
@@ -245,17 +245,17 @@ fn blur_turned_pass(
     let w0 = taps[0].weight;
     for row in 0..rows {
         let yb = y_bounds[row];
-        let cy = row as f32;
+        let ly = (row as i32 - yb[2]) as f32;
         let row_coord = coords.map_or(0.0, |c| c.rows[row][pass]);
         for col in 0..cols {
             let xb = x_bounds[col];
-            let cx = col as f32;
+            let lx = (col as i32 - xb[2]) as f32;
             let coord = coords.map_or(0.0, |c| c.columns[col][pass] + row_coord);
             let (fx0, fy0) = if is_boxed {
                 let delta = coord.clamp(0.0, box_len) - coord;
-                (cx + delta * dir[0], cy + delta * dir[1])
+                (lx + delta * dir[0], ly + delta * dir[1])
             } else {
-                (cx, cy)
+                (lx, ly)
             };
             let mut sum = sample_turned(src, fx0, fy0, xb, yb, weighed, mode).map(|v| v * w0);
             let mut weight = w0;
@@ -265,7 +265,7 @@ fn blur_turned_pass(
                 let dy = dist * dir[1];
                 let c_neg = coord - dist;
                 if !is_boxed || (c_neg >= 0.0 && c_neg <= box_len) {
-                    let v = sample_turned(src, cx - dx, cy - dy, xb, yb, weighed, mode);
+                    let v = sample_turned(src, lx - dx, ly - dy, xb, yb, weighed, mode);
                     for ch in 0..4 {
                         sum[ch] += v[ch] * tap.weight;
                     }
@@ -273,7 +273,7 @@ fn blur_turned_pass(
                 }
                 let c_pos = coord + dist;
                 if !is_boxed || (c_pos >= 0.0 && c_pos <= box_len) {
-                    let v = sample_turned(src, cx + dx, cy + dy, xb, yb, weighed, mode);
+                    let v = sample_turned(src, lx + dx, ly + dy, xb, yb, weighed, mode);
                     for ch in 0..4 {
                         sum[ch] += v[ch] * tap.weight;
                     }
@@ -432,5 +432,82 @@ mod tests {
                 assert_eq!(px, flat, "flat mismatch at ({col}, {row})");
             }
         }
+    }
+
+    #[test]
+    fn turned_blur_is_invariant_to_tile_packing_and_crops() {
+        let vp = Transform2D {
+            m00: 2.0,
+            m01: 0.0,
+            m02: 0.0,
+            m10: 0.0,
+            m11: 2.0,
+            m12: 0.0,
+        };
+        let deg = 30.1297_f64;
+        let bounds = [0.0, 0.0, 260.0, 260.0];
+        let turned = TurnedAxes::from_transform(vp, rot(deg, 1.0, 120.0, 120.0), bounds).unwrap();
+        let lattice = Lattice::of_turned_glass(BlurKernel::Tent, 16.0, turned.l1);
+        let reach = turned.reach_xy(lattice);
+
+        let eval = |sx: std::ops::Range<i32>, sy: std::ops::Range<i32>| {
+            let axes = [
+                PictureAxis::with_reach(lattice, 0, sx, reach[0]),
+                PictureAxis::with_reach(lattice, 1, sy, reach[1]),
+            ];
+            let size = axes.each_ref().map(|a| a.cells as usize);
+            let mut raw = vec![[0_u8, 0, 0, 255]; size[0] * size[1]];
+            for py in &axes[1].parts {
+                for row in py.table() {
+                    let cy_lat = row - py.offset;
+                    for px in &axes[0].parts {
+                        for col in px.table() {
+                            let cx_lat = col - px.offset;
+                            if (px.tile() == 1 && cx_lat >= 28) || (py.tile() == 1 && cy_lat == 40)
+                            {
+                                raw[row as usize * size[0] + col as usize] = [255, 255, 255, 255];
+                            }
+                        }
+                    }
+                }
+            }
+            let cells = PictureCells::from_raw(size, raw);
+            let out = cells.blurred_turned(lattice, &axes, &turned, 0, FigmaRounding::Export);
+            (axes, out)
+        };
+
+        let (multi_axes, multi) = eval(300..660, 300..660);
+        let (tile1_axes, tile1) = eval(512..660, 512..660);
+        let (crop_axes, crop) = eval(540..660, 540..660);
+
+        let mx = multi_axes[0].parts.iter().find(|p| p.tile() == 1).unwrap();
+        let my = multi_axes[1].parts.iter().find(|p| p.tile() == 1).unwrap();
+        let tx = &tile1_axes[0].parts[0];
+        let ty = &tile1_axes[1].parts[0];
+        let cx_p = &crop_axes[0].parts[0];
+        let cy_p = &crop_axes[1].parts[0];
+
+        let mut checked = 0_usize;
+        for row in cy_p.shown() {
+            let lat_y = row - cy_p.offset;
+            for col in cx_p.shown() {
+                let lat_x = col - cx_p.offset;
+                let p_multi = multi.cells()
+                    [(lat_y + my.offset) as usize * multi.width() + (lat_x + mx.offset) as usize];
+                let p_tile1 = tile1.cells()
+                    [(lat_y + ty.offset) as usize * tile1.width() + (lat_x + tx.offset) as usize];
+                let p_crop = crop.cells()[row as usize * crop.width() + col as usize];
+                assert_eq!(
+                    p_multi, p_tile1,
+                    "tile packing changed cell ({lat_x}, {lat_y})"
+                );
+                assert_eq!(
+                    p_multi, p_crop,
+                    "crop packing changed cell ({lat_x}, {lat_y})"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100);
     }
 }

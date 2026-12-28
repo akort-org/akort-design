@@ -20,13 +20,13 @@ use super::source_patch::{check_bound_field, has_linear_transform};
 
 pub(super) struct OpPlan {
     pub(super) raw_edits: Vec<TextChange>,
-    pub(super) header_fill_binding: Option<(NodeId, String)>,
+    pub(super) header_fill_binding: bool,
 }
 
 fn plain_plan(raw_edits: Vec<TextChange>) -> OpPlan {
     OpPlan {
         raw_edits,
-        header_fill_binding: None,
+        header_fill_binding: false,
     }
 }
 
@@ -45,7 +45,9 @@ pub(super) fn plan_op(
             width,
             height,
         } => plan_resize(source, file, node, *width, *height, doc, syntax, limits),
-        EditOp::SetFill { node, index, value } => plan_fill(node, *index, value, doc, syntax),
+        EditOp::SetFill { node, index, value } => {
+            plan_fill(source, file, node, *index, value, doc, syntax, limits)
+        }
         EditOp::SetOpacity { node, opacity } => plan_header_attr(
             node,
             "opacity",
@@ -237,12 +239,16 @@ fn plan_resize(
     Ok(plain_plan(edits))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_fill(
+    source: &str,
+    file: Option<&str>,
     node_id: &NodeId,
     index: usize,
     value: &FillValue,
     doc: &AkDesignDocument,
     syntax: &ModuleSyntax,
+    limits: &DesignLimits,
 ) -> Result<OpPlan, EditRefusal> {
     let rec = doc.nodes.get(node_id).ok_or(EditRefusal::NodeNotFound)?;
     let ns = syntax.nodes.get(node_id).ok_or(EditRefusal::NodeNotFound)?;
@@ -274,17 +280,46 @@ fn plan_fill(
             }
             return Err(EditRefusal::NoSolidFill);
         };
-        let header_fill_binding = (range.start < ns.header_end)
-            .then(|| last_header_fill_token_after(ns, rec, index, value))
-            .flatten()
-            .map(|tok| (node_id.clone(), tok));
-        return Ok(OpPlan {
-            raw_edits: vec![TextChange {
-                range,
-                inserted: formatted,
-            }],
-            header_fill_binding,
-        });
+
+        let in_header = range.start < ns.header_end;
+        if in_header && matches!(value, FillValue::Token(_)) {
+            let first_solid = rec
+                .fills
+                .iter()
+                .position(|p| matches!(p.kind, PaintKind::Solid { .. }));
+            let later_header_token = header_fill_token_after(ns, rec, index);
+            if index == 0 && first_solid == Some(0) {
+                if let Some(tok) = later_header_token {
+                    return Err(EditRefusal::BoundToToken { token: tok });
+                }
+                return Ok(OpPlan {
+                    raw_edits: vec![TextChange {
+                        range,
+                        inserted: formatted,
+                    }],
+                    header_fill_binding: true,
+                });
+            }
+            if matches!(
+                rec.fills[index].kind,
+                PaintKind::Solid {
+                    token_ref: Some(_),
+                    ..
+                }
+            ) {
+                return Err(EditRefusal::InvalidValue(
+                    "header fill token also binds the first fill".to_owned(),
+                ));
+            }
+            return plan_move_header_fill_to_body(
+                source, file, ns, index, &range, &formatted, limits,
+            );
+        }
+
+        return Ok(plain_plan(vec![TextChange {
+            range,
+            inserted: formatted,
+        }]));
     }
 
     if rec.fills.is_empty() && index == 0 {
@@ -293,10 +328,7 @@ fn plan_fill(
                 token: tok.to_owned(),
             });
         }
-        let header_fill_binding = match value {
-            FillValue::Token(tok) => Some((node_id.clone(), tok.clone())),
-            FillValue::Color(_) => None,
-        };
+        let header_fill_binding = matches!(value, FillValue::Token(_));
         let edit = if rec.text.as_ref().is_some_and(|t| t.no_fill)
             && let Some(attr) = find_last_attr(ns, "fill")
         {
@@ -327,25 +359,16 @@ fn has_bind_directive_covering(ns: &NodeSyntax, field: BindingField) -> bool {
     })
 }
 
-fn last_header_fill_token_after(
-    ns: &NodeSyntax,
-    rec: &NodeRecord,
-    edited_index: usize,
-    value: &FillValue,
-) -> Option<String> {
+fn header_fill_token_after(ns: &NodeSyntax, rec: &NodeRecord, after_index: usize) -> Option<String> {
     let mut last_tok: Option<String> = None;
-    for (i, fs) in ns.fills.iter().enumerate() {
+    for (i, fs) in ns.fills.iter().enumerate().skip(after_index + 1) {
         let Some(r) = &fs.color else {
             continue;
         };
         if r.start >= ns.header_end {
             break;
         }
-        if i == edited_index {
-            if let FillValue::Token(tok) = value {
-                last_tok = Some(tok.clone());
-            }
-        } else if let Some(Paint {
+        if let Some(Paint {
             kind:
                 PaintKind::Solid {
                     token_ref: Some(tok),
@@ -358,6 +381,96 @@ fn last_header_fill_token_after(
         }
     }
     last_tok
+}
+
+/// Moves the last header fill into the first line of the node body so `$token` does not trigger the header's implicit fill-0 binding.
+fn plan_move_header_fill_to_body(
+    source: &str,
+    file: Option<&str>,
+    ns: &NodeSyntax,
+    index: usize,
+    value_range: &Range<usize>,
+    formatted: &str,
+    limits: &DesignLimits,
+) -> Result<OpPlan, EditRefusal> {
+    let last_header_fill = ns
+        .fills
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, fs)| fs.color.as_ref().is_some_and(|r| r.start < ns.header_end))
+        .map(|(i, _)| i);
+    if last_header_fill != Some(index) {
+        return Err(EditRefusal::InvalidValue(
+            "cannot bind a non-last header fill to a token without binding fill 0 or reordering fills"
+                .to_owned(),
+        ));
+    }
+
+    let key_span =
+        find_attr_key_span(source, file, ns.span.start, value_range, limits).ok_or_else(|| {
+            EditRefusal::InvalidValue("cannot locate header fill attribute".to_owned())
+        })?;
+    let bytes = source.as_bytes();
+    let mut remove_start = key_span.start;
+    while remove_start > ns.span.start && matches!(bytes[remove_start - 1], b' ' | b'\t') {
+        remove_start -= 1;
+    }
+
+    let nl = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let base_indent = line_indent_at(source, ns.span.start);
+    let child_indent = format!("{base_indent}  ");
+
+    if let Some(body) = &ns.body {
+        let after_brace = body.start + 1;
+        let insert = if source[after_brace..].starts_with("\r\n") {
+            let at = after_brace + 2;
+            TextChange {
+                range: at..at,
+                inserted: format!("{child_indent}fill {formatted}{nl}"),
+            }
+        } else if source[after_brace..].starts_with('\n') {
+            let at = after_brace + 1;
+            TextChange {
+                range: at..at,
+                inserted: format!("{child_indent}fill {formatted}{nl}"),
+            }
+        } else {
+            TextChange {
+                range: after_brace..after_brace,
+                inserted: format!(" fill {formatted}"),
+            }
+        };
+        return Ok(plain_plan(vec![
+            TextChange {
+                range: remove_start..value_range.end,
+                inserted: String::new(),
+            },
+            insert,
+        ]));
+    }
+
+    let body_block = format!(" {{{nl}{child_indent}fill {formatted}{nl}{base_indent}}}");
+    if value_range.end == ns.header_end {
+        return Ok(plain_plan(vec![TextChange {
+            range: remove_start..value_range.end,
+            inserted: body_block,
+        }]));
+    }
+    Ok(plain_plan(vec![
+        TextChange {
+            range: remove_start..value_range.end,
+            inserted: String::new(),
+        },
+        TextChange {
+            range: ns.header_end..ns.header_end,
+            inserted: body_block,
+        },
+    ]))
 }
 
 #[allow(clippy::too_many_arguments)]

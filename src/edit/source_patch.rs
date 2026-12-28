@@ -3,7 +3,7 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BindingField, InstanceOverride, NodeKind, NodeRecord, OverrideValue, Paint,
-    ParseMode, SizingMode, VariableMode, effective_binding, normalize_f32,
+    PaintKind, ParseMode, SizingMode, VariableMode, effective_binding, normalize_f32,
 };
 use crate::lang::parser::syntax::parse_with_syntax;
 use crate::limits::DesignLimits;
@@ -66,8 +66,18 @@ pub fn patch_source(
             });
         }
 
-        if let Some((node_id, token)) = &plan.header_fill_binding
+        if plan.header_fill_binding
+            && let EditOp::SetFill {
+                node: node_id,
+                index: 0,
+                value: FillValue::Token(token),
+            } = op
             && let Some(node) = expected.nodes.get_mut(node_id)
+            && node
+                .fills
+                .iter()
+                .position(|p| matches!(p.kind, PaintKind::Solid { .. }))
+                == Some(0)
         {
             node.variable_bindings
                 .fields

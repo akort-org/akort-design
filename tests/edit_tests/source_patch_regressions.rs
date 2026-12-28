@@ -1,7 +1,10 @@
 use akort_design::edit::{
     EditOp, EditRefusal, FillValue, OverrideEdit, SourcePatch, TextChange, patch_source,
 };
-use akort_design::ir::{ColorRgba, NodeId, VariableValue};
+use akort_design::engine::DesignEngine;
+use akort_design::ir::{ColorRgba, NodeId, PaintKind, ParseMode, VariableValue};
+use akort_design::lang::parse_source_with_limits;
+use akort_design::layout::resolve_root_occurrence;
 use akort_design::limits::DesignLimits;
 
 fn id(s: &str) -> NodeId {
@@ -127,4 +130,152 @@ fn p0_1_comments_are_preserved_or_refused() {
             "expected CommentInsideValue for `{src}`"
         );
     }
+}
+
+fn resolved_fill_colors(input: &str, node_id: &str) -> Vec<ColorRgba> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let module =
+        parse_source_with_limits(input, None, ParseMode::LosslessImport, &DesignLimits::default())
+            .expect("parse");
+    let resolved = engine
+        .resolve_linked_view(&module.document, None, None)
+        .expect("resolve");
+    let occ = resolve_root_occurrence(&module.document, &resolved, &id(node_id)).expect("occ");
+    occ.node
+        .fills
+        .iter()
+        .map(|p| match p.kind {
+            PaintKind::Solid { color, .. } => color,
+            _ => panic!("expected solid paint, got {:?}", p.kind),
+        })
+        .collect()
+}
+
+#[test]
+fn p0_2_second_fill_token_does_not_recolor_first_fill() {
+    let limits = DesignLimits::default();
+    let red = hex("#ff0000");
+    let blue = hex("#0000ff");
+    let dark = hex("#111111");
+
+    // Second header fill edited to a token must not bind fill 0.
+    let input = concat!(
+        "design \"Tokens\" version=1 {\n",
+        "  tokens Palette { color blue = #0000ff color other = #00aa00 }\n",
+        "  artboard \"Root\" id=\"root\" w=16 h=16 fill=#ff0000 fill=#00ff00\n",
+        "}\n",
+    );
+    let op = EditOp::SetFill {
+        node: id("root"),
+        index: 1,
+        value: FillValue::Token("blue".to_owned()),
+    };
+    let SourcePatch::Patched { text, changes } =
+        patch_source(input, None, &[op], &limits).expect("patch ok")
+    else {
+        panic!("expected Patched for second header fill -> token");
+    };
+    assert_reconstructs(input, &text, &changes);
+    assert_eq!(resolved_fill_colors(&text, "root"), vec![red, blue]);
+
+    // Existing body preserves exact fill ordering: header fill 0, moved fill 1, body fill 2.
+    let with_body = concat!(
+        "design \"Tokens\" version=1 {\n",
+        "  tokens Palette { color blue = #0000ff }\n",
+        "  artboard \"Root\" id=\"root\" w=16 h=16 fill=#ff0000 fill=#00ff00 {\n",
+        "    fill #111111\n",
+        "  }\n",
+        "}\n",
+    );
+    let SourcePatch::Patched { text, changes } = patch_source(
+        with_body,
+        None,
+        &[EditOp::SetFill {
+            node: id("root"),
+            index: 1,
+            value: FillValue::Token("blue".to_owned()),
+        }],
+        &limits,
+    )
+    .expect("patch ok") else {
+        panic!("expected Patched for second header fill with existing body");
+    };
+    assert_reconstructs(with_body, &text, &changes);
+    assert_eq!(resolved_fill_colors(&text, "root"), vec![red, blue, dark]);
+
+    // Non-text `color=` shorthand has the same implicit binding behavior and must also keep fill 0.
+    let color_attr = concat!(
+        "design \"Tokens\" version=1 {\n",
+        "  tokens Palette { color blue = #0000ff }\n",
+        "  artboard \"Root\" id=\"root\" w=16 h=16 color=#ff0000 color=#00ff00\n",
+        "}\n",
+    );
+    let SourcePatch::Patched { text, changes } = patch_source(
+        color_attr,
+        None,
+        &[EditOp::SetFill {
+            node: id("root"),
+            index: 1,
+            value: FillValue::Token("blue".to_owned()),
+        }],
+        &limits,
+    )
+    .expect("patch ok") else {
+        panic!("expected Patched for color= second fill -> token");
+    };
+    assert_reconstructs(color_attr, &text, &changes);
+    assert_eq!(resolved_fill_colors(&text, "root"), vec![red, blue]);
+
+    // Middle header fill cannot move to body without reordering past fill 2 -> must refuse.
+    let three_hdr = concat!(
+        "design \"Tokens\" version=1 {\n",
+        "  tokens Palette { color blue = #0000ff }\n",
+        "  artboard \"Root\" id=\"root\" w=16 h=16 fill=#ff0000 fill=#00ff00 fill=#111111\n",
+        "}\n",
+    );
+    let res = patch_source(
+        three_hdr,
+        None,
+        &[EditOp::SetFill {
+            node: id("root"),
+            index: 1,
+            value: FillValue::Token("blue".to_owned()),
+        }],
+        &limits,
+    )
+    .expect("patch ok");
+    assert!(
+        matches!(res, SourcePatch::Refused { op: 0, .. }),
+        "middle header fill -> token must be refused, got {res:?}"
+    );
+
+    // Later header token binds fill 0; editing fill 0 in place would still be overridden -> refuse.
+    let later_tok = concat!(
+        "design \"Tokens\" version=1 {\n",
+        "  tokens Palette { color blue = #0000ff color other = #00aa00 }\n",
+        "  artboard \"Root\" id=\"root\" w=16 h=16 fill=#ff0000 fill=$other\n",
+        "}\n",
+    );
+    let res = patch_source(
+        later_tok,
+        None,
+        &[EditOp::SetFill {
+            node: id("root"),
+            index: 0,
+            value: FillValue::Token("blue".to_owned()),
+        }],
+        &limits,
+    )
+    .expect("patch ok");
+    assert!(
+        matches!(
+            res,
+            SourcePatch::Refused {
+                op: 0,
+                reason: EditRefusal::BoundToToken { .. }
+            }
+        ),
+        "fill 0 shadowed by later header token must refuse, got {res:?}"
+    );
 }

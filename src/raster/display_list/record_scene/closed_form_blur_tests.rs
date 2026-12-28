@@ -228,6 +228,39 @@ fn image_filled_shape_and_lone_frame_child_record_fading_fill_for_drop_shadows()
 }
 
 #[test]
+fn fully_clear_gradient_above_fading_gradient_does_not_suppress_fading_shadow() {
+    let mut clear_grad = gradient(2);
+    if let PaintKind::GradientLinear { stops, .. } = &mut clear_grad.kind {
+        stops[0].color.a = 0.0;
+        stops[1].color.a = 0.0;
+    }
+    let mut fading_grad = gradient(2);
+    if let PaintKind::GradientLinear { stops, .. } = &mut fading_grad.kind {
+        stops[1].color.a = 0.0;
+    }
+    for fills in [
+        vec![fading_grad.clone(), clear_grad.clone()],
+        vec![clear_grad, fading_grad],
+    ] {
+        let mut root = shadowed(NodeKind::Rectangle, &[]);
+        root.fills = fills;
+        root.effects = vec![drop_shadow(16.0, 0.0)];
+        let list = record(vec![root]);
+        let EffectSource::Path { path, .. } = sources(&list)[0].0 else {
+            panic!("expected outline source");
+        };
+        let found = list
+            .fading_fill(path)
+            .expect("fading gradient must still cast when paired with a fully clear gradient");
+        assert_eq!(found.paints.len(), 1);
+        assert!(matches!(
+            found.paints[0].0,
+            ResolvedPaint::LinearGradient { .. }
+        ));
+    }
+}
+
+#[test]
 fn blurred_inner_shadow_spread_in_strokes_shrinks_the_ring_without_approximation() {
     let inner = |radius, spread| Effect {
         visible: true,

@@ -1,7 +1,7 @@
 //! Fading gradient (and later image) casters for unspread blurred drop shadows.
 
 use crate::error::DesignResult;
-use crate::ir::{EffectKind, ImageScaleMode, NodeKind, NodeRecord, PaintKind, Transform2D};
+use crate::ir::{EffectKind, ImageScaleMode, NodeKind, NodeRecord, Transform2D};
 use crate::raster::exact::image_levels::QuarterTurns;
 use crate::raster::run_own_color;
 
@@ -37,7 +37,10 @@ fn resolve_fading_gradients(
         let Some(found) = ctx.resolve_paint(fill, node.id.as_str())? else {
             return Ok(None);
         };
-        if found.paint.constant_color().is_some() {
+        if let Some(color) = found.paint.constant_color() {
+            if color.a <= 0.0 {
+                continue;
+            }
             return Ok(None);
         }
         let is_gradient = matches!(
@@ -185,12 +188,12 @@ fn resolve_fading_images(
     }
     let mut paints = Vec::new();
     for fill in visible {
-        if !matches!(fill.kind, PaintKind::Image { .. }) {
-            return Ok(None);
-        }
         let Some(found) = ctx.resolve_paint(fill, node.id.as_str())? else {
             return Ok(None);
         };
+        if found.paint.constant_color().is_some_and(|c| c.a <= 0.0) {
+            continue;
+        }
         if !matches!(found.paint, ResolvedPaint::Image { .. }) {
             return Ok(None);
         }

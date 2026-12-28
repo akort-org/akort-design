@@ -63,9 +63,10 @@ fn sharp_blend_weight(r: f32) -> f32 {
     if r <= 1.0 {
         return 1.0;
     }
-    let d = unfused1(r - 1.0);
+    let inv_r = div_exact(1.0, r);
+    let d = unfused1(r - inv_r);
     let d2 = unfused1(d * d);
-    let denom = unfused1(1.0 + unfused1(12.0 * d2));
+    let denom = unfused1(1.0 + unfused1(4.0 * d2));
     return div_exact(1.0, denom);
 }
 

@@ -56,16 +56,18 @@ fn lattice_m_matches_oracle3_eval_all_table() {
 }
 
 #[test]
-fn sharp_blend_weight_matches_eval_all_values() {
+fn sharp_blend_weight_matches_p5_rational_law() {
     let cases = [
         (0.0_f32, 1.0_f32),
         (0.5, 1.0),
         (1.0, 1.0),
-        (1.25, 1.0 / (1.0 + 12.0 * 0.0625)),
-        (1.5, 0.25),
-        (2.0, 1.0 / 13.0),
-        (3.0, 1.0 / 49.0),
-        (6.0, 1.0 / 301.0),
+        (1.25, 1.0 / 1.81),
+        (1.5, 9.0 / 34.0),
+        (2.0, 0.1),
+        (3.0, 9.0 / 265.0),
+        (4.0, 4.0 / 229.0),
+        (6.0, 9.0 / 1234.0),
+        (16.0, 256.0 / (256.0 + 4.0 * 255.0 * 255.0)),
     ];
     for (r, want) in cases {
         let got = sharp_blend_weight(r);

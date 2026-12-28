@@ -220,14 +220,15 @@ pub fn gaussian_weight(u: f32) -> f32 {
     a + (b - a) * frac
 }
 
-/// Empirical sharp-tile blend weight `w(r) = 1 / (1 + 12 * max(0, r - 1)^2)` for `m < 512` tiles.
+/// Sharp-tile blend weight `w(r) = 1 / (1 + 4 * (r - 1/r)^2)` for `r > 1`, `1` for `r <= 1`.
 pub fn sharp_blend_weight(r: f32) -> f32 {
     if r <= 1.0 {
         return 1.0;
     }
-    let d = r - 1.0;
+    let inv_r = div_exact(1.0, r);
+    let d = r - inv_r;
     let d2 = d * d;
-    let denom = 1.0 + 12.0 * d2;
+    let denom = 1.0 + 4.0 * d2;
     div_exact(1.0, denom)
 }
 

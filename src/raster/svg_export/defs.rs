@@ -13,8 +13,8 @@ use crate::limits::MAX_AST_DEPTH;
 use crate::raster::boolean_operands::{OperandShape, as_vector, operand};
 use crate::raster::display_list::record_boolean::{lacks_outline, missing_operand};
 use crate::raster::display_list::record_scene::{
-    EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK, STROKED_MASK_IGNORED,
-    drawn_mask, effective_mask_kind, is_blank_mask,
+    EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK, VECTOR_MASK_EXTRAS_IGNORED_CODE,
+    drawn_mask_extras, effective_mask_kind, is_blank_mask,
 };
 use crate::raster::{
     BooleanMaskEval, build_node_path, covers_masked_siblings, rasterize_boolean_mask_coverage,
@@ -85,8 +85,8 @@ impl<'a> SvgExportContext<'a> {
                 "alpha"
             }
             MaskKind::Vector => {
-                if drawn_mask(mask_node).is_some() {
-                    self.note_mask_outline(STROKED_MASK_IGNORED, mask_node);
+                if let Some(message) = drawn_mask_extras(mask_node).svg_ignored_message() {
+                    self.report(VECTOR_MASK_EXTRAS_IGNORED_CODE, message, mask_node);
                 }
                 let (ax, ay, w, h) =
                     resolve_occurrence_box(self.resolved, mask_occ, mask_node, parent_origin);

@@ -51,23 +51,81 @@ pub(crate) fn is_blank_mask(node: &NodeRecord, has_children: bool) -> bool {
     !may_be_seen_elsewhere && !has_visible_fill(node) && visible_strokes(node).next().is_none()
 }
 
-/// The node to draw in place of a vector mask that cuts with more than the outline of its fill: strokes, drop shadows and a
-/// layer blur count too, and without a fill they cut alone. A frame without paints cuts with its outline if it has children.
-pub(crate) fn drawn_mask(node: &NodeRecord) -> Option<NodeRecord> {
+/// Features beyond a vector mask's plain outline that [`drawn_mask`] renders and SVG export leaves out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DrawnMaskExtras {
+    pub strokes: bool,
+    pub drop_shadows: bool,
+    pub layer_blur: bool,
+    pub texture: bool,
+}
+
+impl DrawnMaskExtras {
+    pub(crate) fn any(self) -> bool {
+        self.strokes || self.drop_shadows || self.layer_blur || self.texture
+    }
+
+    /// Plain diagnostic sentence naming only the features that are actually present and omitted in SVG.
+    pub(crate) fn svg_ignored_message(self) -> Option<String> {
+        let mut parts = Vec::with_capacity(4);
+        if self.strokes {
+            parts.push("strokes");
+        }
+        if self.drop_shadows {
+            parts.push("shadows");
+        }
+        if self.layer_blur {
+            parts.push("blur");
+        }
+        if self.texture {
+            parts.push("texture");
+        }
+        let joined = match parts.as_slice() {
+            [] => return None,
+            [a] => (*a).to_owned(),
+            [a, b] => format!("{a} and {b}"),
+            [init @ .., last] => format!("{} and {last}", init.join(", ")),
+        };
+        Some(format!(
+            "this vector mask also cuts with its {joined}, which the SVG leaves out"
+        ))
+    }
+}
+
+fn effect_cuts_mask(kind: &EffectKind) -> bool {
+    matches!(
+        kind,
+        EffectKind::DropShadow { .. } | EffectKind::LayerBlur { .. }
+    ) || crate::ir::ProgressiveBlur::of(kind).is_some_and(|pb| !pb.is_background)
+        || crate::ir::active_texture_output_reach(kind) > 0.0
+}
+
+/// Which extra features beyond its plain outline make `node` a drawn vector mask.
+pub(crate) fn drawn_mask_extras(node: &NodeRecord) -> DrawnMaskExtras {
     let has_fill = has_visible_fill(node);
-    let cuts = |kind: &EffectKind| {
-        matches!(
-            kind,
-            EffectKind::DropShadow { .. } | EffectKind::LayerBlur { .. }
-        ) || crate::ir::ProgressiveBlur::of(kind).is_some_and(|pb| !pb.is_background)
-            || crate::ir::active_texture_output_reach(kind) > 0.0
-    };
     let reaches_out = visible_strokes(node).any(|stroke| stroke.align != StrokeAlign::Inside);
     let has_strokes = visible_strokes(node).next().is_some();
-    let has_effect = (has_fill || has_strokes) && has_visible_effect(node, cuts);
-    if !(reaches_out || has_strokes && !has_fill || has_effect) {
+    let has_ink = has_fill || has_strokes;
+    DrawnMaskExtras {
+        strokes: reaches_out || (has_strokes && !has_fill),
+        drop_shadows: has_ink
+            && has_visible_effect(node, |k| matches!(k, EffectKind::DropShadow { .. })),
+        layer_blur: has_ink
+            && has_visible_effect(node, |k| {
+                matches!(k, EffectKind::LayerBlur { .. })
+                    || crate::ir::ProgressiveBlur::of(k).is_some_and(|pb| !pb.is_background)
+            }),
+        texture: has_ink
+            && has_visible_effect(node, |k| crate::ir::active_texture_output_reach(k) > 0.0),
+    }
+}
+
+/// The node to draw in place of a vector mask that cuts with more than the outline of its fill: strokes, drop shadows, layer blur and unclipped texture count too, and without a fill strokes cut alone.
+pub(crate) fn drawn_mask(node: &NodeRecord) -> Option<NodeRecord> {
+    if !drawn_mask_extras(node).any() {
         return None;
     }
+    let has_fill = has_visible_fill(node);
     let opaque = Paint {
         visible: true,
         opacity: 1.0,
@@ -81,7 +139,10 @@ pub(crate) fn drawn_mask(node: &NodeRecord) -> Option<NodeRecord> {
     for stroke in &mut strokes {
         stroke.paint = opaque.clone();
     }
-    let effects = node.effects.iter().filter(|effect| cuts(&effect.kind));
+    let effects = node
+        .effects
+        .iter()
+        .filter(|effect| effect_cuts_mask(&effect.kind));
     Some(NodeRecord {
         fills: if has_fill { vec![opaque] } else { Vec::new() },
         strokes,

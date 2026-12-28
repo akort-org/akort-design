@@ -60,7 +60,7 @@ use glass::{
     settle_content_blurs,
 };
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
-pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
+pub(crate) use masks::{drawn_mask, drawn_mask_extras, effective_mask_kind, is_blank_mask};
 use shadows::{
     PaintedCaster, ShadowBody, blends_shadows, empty_source, has_visible_effect, has_visible_fill,
     is_container, is_unclipped_frame, mark_layered, painted_caster, push_drop_shadows,
@@ -74,11 +74,8 @@ pub(super) use underlay::record_underlay;
 use undrawn::report_undrawn;
 pub(crate) use undrawn::undrawn_strokes;
 
-/// Reported by the SVG export, which cuts with the outline alone.
-pub(crate) const STROKED_MASK_IGNORED: (&str, &str) = (
-    "VectorMaskStrokeIgnored",
-    "this vector mask also cuts with its strokes, shadows and blur, which the SVG leaves out",
-);
+/// Code reported by the SVG export when a vector mask cuts with extras beyond its plain outline.
+pub(crate) const VECTOR_MASK_EXTRAS_IGNORED_CODE: &str = "VectorMaskStrokeIgnored";
 /// Diagnostics of the outline masks on groups, as code and message; the SVG export emits them too.
 pub(crate) const EMPTY_OUTLINE_MASK: (&str, &str) = (
     "EmptyOutlineMask",

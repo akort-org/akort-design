@@ -105,7 +105,7 @@ pub(in crate::raster::gpu) fn path_samples(
         fill_rule,
         transform,
     };
-    Ok(eval_boolean(session, dl, &leaf, (PixelRect::of(region), [0.0; 2]))?.flatten())
+    Ok(eval_boolean(session, dl, &leaf, None, (PixelRect::of(region), [0.0; 2]))?.flatten())
 }
 
 /// The samples in `area` that a Boolean covers when it is moved by `offset` pixels; `None` without any.

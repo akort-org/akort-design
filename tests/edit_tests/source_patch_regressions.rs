@@ -1,5 +1,6 @@
 use akort_design::edit::{
-    EditOp, EditRefusal, FillValue, OverrideEdit, SourcePatch, TextChange, patch_source,
+    EditOp, EditRefusal, FillValue, OverrideEdit, SourcePatch, TextChange, apply_to_document,
+    patch_source,
 };
 use akort_design::engine::DesignEngine;
 use akort_design::ir::{ColorRgba, NodeId, PaintKind, ParseMode, VariableValue};
@@ -278,4 +279,119 @@ fn p0_2_second_fill_token_does_not_recolor_first_fill() {
         ),
         "fill 0 shadowed by later header token must refuse, got {res:?}"
     );
+}
+
+#[test]
+fn p1_text_change_composition_and_seeded_random() {
+    let limits = DesignLimits::default();
+
+    // Exact review repro: inserting huge float then shortening an earlier inserted attribute.
+    let src = r#"rect id="r""#;
+    let ops = [
+        EditOp::ResizeNode {
+            node: id("r"),
+            width: 2.0,
+            height: f32::MAX,
+        },
+        EditOp::ResizeNode {
+            node: id("r"),
+            width: 3.0,
+            height: f32::MAX,
+        },
+    ];
+    let SourcePatch::Patched { text, changes } =
+        patch_source(src, None, &ops, &limits).expect("patch ok")
+    else {
+        panic!("expected Patched");
+    };
+    assert_reconstructs(src, &text, &changes);
+
+    // Seeded randomized sequence of many ops over a few nodes to stress TextChange composition.
+    let base = concat!(
+        "design \"Rand\" version=1 {\n",
+        "  tokens T { color c1 = #112233 color c2 = #445566 }\n",
+        "  rect id=\"a\" size=10\n",
+        "  rect id=\"b\" x=1 y=2 fill=#abcdef\n",
+        "  text \"hi\" id=\"t\"\n",
+        "}\n",
+    );
+    let mut rng: u64 = 0x5EED_120C_A7E1_0001;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let mut seq = Vec::new();
+    let nodes = ["a", "b", "t"];
+    let dims = [0.0_f32, 1.0, 12.5, 999.75, 1_000_000.0, f32::MAX];
+    let colors = ["#000000", "#ffffff", "#123456", "#ff00aa80", "#010203"];
+    for step in 0..80 {
+        let target = nodes[(next_u64() as usize) % nodes.len()];
+        let kind = next_u64() % 6;
+        let op = match kind {
+            0 => EditOp::MoveNode {
+                node: id(target),
+                x: ((next_u64() % 2000) as f32) - 500.0,
+                y: ((next_u64() % 2000) as f32) - 500.0,
+            },
+            1 => {
+                let w = dims[(next_u64() as usize) % dims.len()];
+                let h = if next_u64() % 3 == 0 {
+                    w
+                } else {
+                    dims[(next_u64() as usize) % dims.len()]
+                };
+                EditOp::ResizeNode {
+                    node: id(target),
+                    width: w,
+                    height: h,
+                }
+            }
+            2 => EditOp::SetOpacity {
+                node: id(target),
+                opacity: ((next_u64() % 101) as f32) / 100.0,
+            },
+            3 => EditOp::SetFill {
+                node: id(target),
+                index: 0,
+                value: col(colors[(next_u64() as usize) % colors.len()]),
+            },
+            4 => EditOp::SetText {
+                node: id("t"),
+                content: if step % 3 == 0 {
+                    String::new()
+                } else {
+                    format!("s{step}-{}", "x".repeat((next_u64() % 24) as usize))
+                },
+            },
+            _ => EditOp::SetToken {
+                collection: "T".to_owned(),
+                name: if next_u64() % 2 == 0 { "c1" } else { "c2" }.to_owned(),
+                mode: None,
+                value: VariableValue::Color(hex(colors[(next_u64() as usize) % colors.len()])),
+            },
+        };
+        seq.push(op);
+    }
+
+    let SourcePatch::Patched { text, changes } =
+        patch_source(base, None, &seq, &limits).expect("random patch ok")
+    else {
+        panic!("expected Patched for valid random sequence");
+    };
+    assert_reconstructs(base, &text, &changes);
+
+    let mut expected =
+        parse_source_with_limits(base, None, ParseMode::LosslessImport, &limits)
+            .expect("parse base")
+            .document;
+    for op in &seq {
+        apply_to_document(&mut expected, op).expect("apply");
+    }
+    expected.normalize();
+    let actual = parse_source_with_limits(&text, None, ParseMode::LosslessImport, &limits)
+        .expect("parse patched")
+        .document;
+    assert_eq!(actual, expected);
 }

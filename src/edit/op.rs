@@ -372,6 +372,35 @@ pub(super) fn apply_raw_edits(
     Ok(out)
 }
 
+pub(super) fn verify_changes_reconstruct(
+    source: &str,
+    text: &str,
+    changes: &[TextChange],
+) -> Result<(), &'static str> {
+    for ch in changes {
+        if ch.range.start > ch.range.end
+            || ch.range.end > source.len()
+            || !source.is_char_boundary(ch.range.start)
+            || !source.is_char_boundary(ch.range.end)
+        {
+            return Err("change range out of bounds or not on UTF-8 boundary");
+        }
+    }
+    for pair in changes.windows(2) {
+        if pair[0].range.end > pair[1].range.start {
+            return Err("changes are not sorted and non-overlapping");
+        }
+    }
+    let mut rebuilt = source.to_owned();
+    for ch in changes.iter().rev() {
+        rebuilt.replace_range(ch.range.clone(), &ch.inserted);
+    }
+    if rebuilt != text {
+        return Err("applying changes to source does not reproduce patched text");
+    }
+    Ok(())
+}
+
 pub(super) fn compose_changes(changes: &mut Vec<TextChange>, raw_edits: &[TextChange]) {
     let mut sorted: Vec<&TextChange> = raw_edits.iter().collect();
     sorted.sort_by(|a, b| {
@@ -390,7 +419,7 @@ fn compose_one_change(changes: &mut Vec<TextChange>, edit: &TextChange) {
     let (t_start, t_end) = (edit.range.start, edit.range.end);
     let mut delta: isize = 0;
     let mut next: Vec<TextChange> = Vec::with_capacity(changes.len() + 1);
-    let mut merged: Option<(usize, usize, String)> = None;
+    let mut merged: Option<(usize, usize, String, bool)> = None;
     let mut flushed = false;
 
     for existing in changes.drain(..) {
@@ -398,38 +427,26 @@ fn compose_one_change(changes: &mut Vec<TextChange>, edit: &TextChange) {
         let txt_start = (orig_start as isize + delta) as usize;
         let txt_end = txt_start + existing.inserted.len();
         let step_delta = existing.inserted.len() as isize - (orig_end - orig_start) as isize;
-        let overlaps = (t_start < txt_end && txt_start < t_end)
-            || (t_start == t_end && t_start > txt_start && t_start < txt_end)
-            || (existing.range.is_empty() && t_start <= txt_end && txt_start <= t_end);
 
-        if txt_end < t_start || (txt_end == t_start && !overlaps) {
+        if txt_end < t_start {
             next.push(existing);
             delta += step_delta;
             continue;
         }
-        if txt_start > t_end || (txt_start == t_end && !overlaps) {
+        if txt_start > t_end {
             if !flushed {
-                let tail = (t_end as isize - delta) as usize;
-                let (s, e, ins) = match merged.take() {
-                    Some((ms, me, mins)) => (ms, me.max(tail), mins),
-                    None => (
-                        (t_start as isize - delta) as usize,
-                        tail,
-                        edit.inserted.clone(),
-                    ),
-                };
-                next.push(TextChange {
-                    range: s..e,
-                    inserted: ins,
-                });
+                let change = flush_change(merged.take(), t_start, t_end, delta, &edit.inserted);
+                if !(change.range.is_empty() && change.inserted.is_empty()) {
+                    next.push(change);
+                }
                 flushed = true;
             }
             next.push(existing);
             delta += step_delta;
             continue;
         }
-        let (ms, me, mut mins) = match merged.take() {
-            Some(state) => state,
+        let (ms, mut mins) = match merged.take() {
+            Some((ms, _, mins, _)) => (ms, mins),
             None => {
                 let mut buf = String::new();
                 let start = if t_start < txt_start {
@@ -439,30 +456,45 @@ fn compose_one_change(changes: &mut Vec<TextChange>, edit: &TextChange) {
                     orig_start
                 };
                 buf.push_str(&edit.inserted);
-                (start, orig_end, buf)
+                (start, buf)
             }
         };
-        if t_end < txt_end {
+        let end_inside = t_end <= txt_end;
+        if end_inside {
             mins.push_str(&existing.inserted[t_end - txt_start..]);
         }
-        merged = Some((ms, me.max(orig_end), mins));
+        merged = Some((ms, orig_end, mins, end_inside));
         delta += step_delta;
     }
 
     if !flushed {
-        let tail = (t_end as isize - delta) as usize;
-        let (s, e, ins) = match merged {
-            Some((ms, me, mins)) => (ms, me.max(tail), mins),
-            None => (
-                (t_start as isize - delta) as usize,
-                tail,
-                edit.inserted.clone(),
-            ),
-        };
-        next.push(TextChange {
-            range: s..e,
-            inserted: ins,
-        });
+        let change = flush_change(merged, t_start, t_end, delta, &edit.inserted);
+        if !(change.range.is_empty() && change.inserted.is_empty()) {
+            next.push(change);
+        }
     }
     *changes = next;
+}
+
+fn flush_change(
+    merged: Option<(usize, usize, String, bool)>,
+    t_start: usize,
+    t_end: usize,
+    delta: isize,
+    inserted: &str,
+) -> TextChange {
+    match merged {
+        Some((ms, me, mins, true)) => TextChange {
+            range: ms..me,
+            inserted: mins,
+        },
+        Some((ms, _, mins, false)) => TextChange {
+            range: ms..((t_end as isize - delta) as usize),
+            inserted: mins,
+        },
+        None => TextChange {
+            range: ((t_start as isize - delta) as usize)..((t_end as isize - delta) as usize),
+            inserted: inserted.to_owned(),
+        },
+    }
 }

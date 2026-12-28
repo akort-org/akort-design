@@ -14,6 +14,7 @@ use super::op::{
     check_override_fills, check_solid_fill_paint, compose_changes, fill_value_to_kind,
     override_edit_to_value, override_matches, validate_fill_value, validate_finite,
     validate_non_negative_finite, validate_opacity, validate_override_edit, validate_token_value,
+    verify_changes_reconstruct,
 };
 use super::plan::plan_op;
 
@@ -116,6 +117,10 @@ pub fn patch_source(
         syntax = new_syntax;
         comment_spans = new_comment_spans;
     }
+
+    verify_changes_reconstruct(source, &text, &changes).map_err(|msg| {
+        DesignError::Internal(format!("source patch text-change verification failed: {msg}"))
+    })?;
 
     Ok(SourcePatch::Patched { text, changes })
 }

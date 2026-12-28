@@ -175,6 +175,118 @@ fn curved_head_cut_uses_euclidean_distance_from_tip() {
 }
 
 #[test]
+fn narrow_quad_crossing_between_samples_is_found_at_both_ends() {
+    let mut forward = PathBuilder::new();
+    forward.move_to(0.0, 0.0);
+    forward.quad_to(36.4411, 2.0, -1.0, 0.0);
+    forward.line_to(-30.0, 0.0);
+    let forward = forward.finish().unwrap();
+
+    let ends = line_ends(&forward, 4.0, |_| {
+        [StrokeCap::TriangleArrow, StrokeCap::None]
+    });
+    let start_end = &ends[0].as_ref().unwrap()[0];
+    assert!(
+        start_end.outward[0] < -0.99,
+        "start head should point from +18 quad crossing toward tip, got {:?}",
+        start_end.outward
+    );
+    let trimmed = trim_ends(&forward, |_| [18.0, 0.0]).unwrap();
+    let first_pt = trimmed.points()[0];
+    assert!(
+        first_pt.x > 17.9 && (first_pt.x.hypot(first_pt.y) - 18.0).abs() < 1e-3,
+        "trimmed start should lie on the quad crossing at +18, got {first_pt:?}"
+    );
+
+    let mut backward = PathBuilder::new();
+    backward.move_to(-30.0, 0.0);
+    backward.line_to(-1.0, 0.0);
+    backward.quad_to(36.4411, 2.0, 0.0, 0.0);
+    let backward = backward.finish().unwrap();
+
+    let ends = line_ends(&backward, 4.0, |_| {
+        [StrokeCap::None, StrokeCap::TriangleArrow]
+    });
+    let last_end = &ends[0].as_ref().unwrap()[1];
+    assert!(
+        last_end.outward[0] < -0.99,
+        "end head should point from +18 quad crossing toward tip, got {:?}",
+        last_end.outward
+    );
+    let trimmed = trim_ends(&backward, |_| [0.0, 18.0]).unwrap();
+    let last_pt = *trimmed.points().last().unwrap();
+    assert!(
+        last_pt.x > 17.9 && (last_pt.x.hypot(last_pt.y) - 18.0).abs() < 1e-3,
+        "trimmed end should lie on the quad crossing at +18, got {last_pt:?}"
+    );
+}
+
+#[test]
+fn narrow_cubic_crossing_and_near_miss_are_exact_at_both_ends() {
+    let mut forward = PathBuilder::new();
+    forward.move_to(0.0, 0.0);
+    forward.cubic_to(38.1169, 2.0, 4.6, 1.0, -1.0, 0.0);
+    forward.line_to(-30.0, 0.0);
+    let forward = forward.finish().unwrap();
+
+    let ends = line_ends(&forward, 4.0, |_| {
+        [StrokeCap::TriangleArrow, StrokeCap::None]
+    });
+    assert!(
+        ends[0].as_ref().unwrap()[0].outward[0] < -0.99,
+        "narrow cubic crossing missed at start: {:?}",
+        ends[0].as_ref().unwrap()[0].outward
+    );
+    let trimmed = trim_ends(&forward, |_| [18.0, 0.0]).unwrap();
+    let first_pt = trimmed.points()[0];
+    assert!(
+        first_pt.x > 17.9 && (first_pt.x.hypot(first_pt.y) - 18.0).abs() < 1e-3,
+        "trimmed cubic start wrong: {first_pt:?}"
+    );
+
+    let mut backward = PathBuilder::new();
+    backward.move_to(-30.0, 0.0);
+    backward.line_to(-1.0, 0.0);
+    backward.cubic_to(4.6, 1.0, 38.1169, 2.0, 0.0, 0.0);
+    let backward = backward.finish().unwrap();
+
+    let ends = line_ends(&backward, 4.0, |_| {
+        [StrokeCap::None, StrokeCap::TriangleArrow]
+    });
+    assert!(
+        ends[0].as_ref().unwrap()[1].outward[0] < -0.99,
+        "narrow cubic crossing missed at end: {:?}",
+        ends[0].as_ref().unwrap()[1].outward
+    );
+
+    // A quadratic that peaks strictly inside r = 18 must skip to the following line at x = -18.
+    let mut near_miss = PathBuilder::new();
+    near_miss.move_to(0.0, 0.0);
+    near_miss.quad_to(35.999, 0.0, -1.0, 0.0);
+    near_miss.line_to(-30.0, 0.0);
+    let near_miss = near_miss.finish().unwrap();
+    let trimmed = trim_ends(&near_miss, |_| [18.0, 0.0]).unwrap();
+    let miss_pt = trimmed.points()[0];
+    assert!(
+        (miss_pt.x + 18.0).abs() < 1e-3 && miss_pt.y.abs() < 1e-3,
+        "near-miss quad should fall through to line at (-18, 0), got {miss_pt:?}"
+    );
+
+    // Two-hump cubic: first hump near-misses 18, second hump barely crosses 18.
+    let mut two_hump = PathBuilder::new();
+    two_hump.move_to(0.0, 0.0);
+    two_hump.cubic_to(56.9336, 14.2334, -56.9345, 14.2334, 0.0, 0.0);
+    two_hump.line_to(30.0, 0.0);
+    let two_hump = two_hump.finish().unwrap();
+    let trimmed = trim_ends(&two_hump, |_| [18.0, 0.0]).unwrap();
+    let hump_pt = trimmed.points()[0];
+    assert!(
+        hump_pt.x < -10.0 && (hump_pt.x.hypot(hump_pt.y) - 18.0).abs() < 1e-3,
+        "second hump crossing at r=18 should be found, got {hump_pt:?}"
+    );
+}
+
+#[test]
 fn a_triangle_that_points_back_narrows_to_the_width_of_its_line() {
     // No sample of the oracle's cell lc-triangle is off, whose weight is 4.
     let stroke = Stroke {

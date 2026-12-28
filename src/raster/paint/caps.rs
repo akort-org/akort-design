@@ -130,25 +130,23 @@ fn cut_from_end(sides: &[Side], cut: f64, is_last: bool) -> Option<(usize, f64)>
     } else {
         sides[0].segment().start()
     };
-    let cut_sq = cut * cut;
     for step in 0..sides.len() {
         let i = if is_last { last_side - step } else { step };
-        if let Some(u) = segment_crosses_circle(sides[i].segment(), tip, cut_sq, is_last) {
+        if let Some(u) = segment_crosses_circle(sides[i].segment(), tip, cut, is_last) {
             return Some((i, if is_last { 1.0 - u } else { u }));
         }
     }
     None
 }
 
-fn segment_crosses_circle(
-    seg: PathSeg,
-    tip: kurbo::Point,
-    cut_sq: f64,
-    reverse: bool,
-) -> Option<f64> {
-    let dist_sq = |p: kurbo::Point| (p - tip).hypot2();
-    let eval_u = |u: f64| seg.eval(if reverse { 1.0 - u } else { u });
-    if dist_sq(eval_u(0.0)) >= cut_sq {
+fn segment_crosses_circle(seg: PathSeg, tip: kurbo::Point, cut: f64, reverse: bool) -> Option<f64> {
+    let inv_cut = 1.0 / cut;
+    if !inv_cut.is_finite() {
+        return None;
+    }
+    let scaled = |p: kurbo::Point| (p - tip) * inv_cut;
+    let outside = |u: f64| scaled(seg.eval(if reverse { 1.0 - u } else { u })).hypot2() >= 1.0;
+    if outside(0.0) {
         return Some(0.0);
     }
     match seg {
@@ -158,46 +156,157 @@ fn segment_crosses_circle(
             } else {
                 (line.p0, line.p1)
             };
-            if dist_sq(b) < cut_sq {
+            let (sa, sb) = (scaled(a), scaled(b));
+            if sb.hypot2() < 1.0 {
                 return None;
             }
-            let (d, v) = (b - a, a - tip);
+            let d = sb - sa;
             let aa = d.hypot2();
-            if aa <= 0.0 {
+            if aa <= 0.0 || !aa.is_finite() {
                 return None;
             }
-            let (bb, cc) = (v.dot(d), v.hypot2() - cut_sq);
+            let (bb, cc) = (sa.dot(d), sa.hypot2() - 1.0);
             let disc = (bb * bb - aa * cc).max(0.0);
             Some(((-bb + disc.sqrt()) / aa).clamp(0.0, 1.0))
         }
-        PathSeg::Quad(q) if [q.p0, q.p1, q.p2].into_iter().all(|p| dist_sq(p) < cut_sq) => None,
-        PathSeg::Cubic(c)
-            if [c.p0, c.p1, c.p2, c.p3]
-                .into_iter()
-                .all(|p| dist_sq(p) < cut_sq) =>
-        {
-            None
-        }
-        PathSeg::Quad(_) | PathSeg::Cubic(_) => {
-            const SAMPLES: u32 = 64;
-            for k in 1..=SAMPLES {
-                let hi = f64::from(k) / f64::from(SAMPLES);
-                if dist_sq(eval_u(hi)) >= cut_sq {
-                    let (mut lo, mut hi) = (f64::from(k - 1) / f64::from(SAMPLES), hi);
-                    for _ in 0..52 {
-                        let mid = 0.5 * (lo + hi);
-                        if dist_sq(eval_u(mid)) < cut_sq {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    return Some(0.5 * (lo + hi));
-                }
+        PathSeg::Quad(q) => {
+            let pts = if reverse {
+                [q.p2, q.p1, q.p0]
+            } else {
+                [q.p0, q.p1, q.p2]
+            };
+            let qv = pts.map(scaled);
+            if qv.iter().all(|v| v.hypot2() < 1.0) {
+                return None;
             }
-            None
+            first_bernstein_crossing(bernstein_quad(qv), outside)
+        }
+        PathSeg::Cubic(c) => {
+            let pts = if reverse {
+                [c.p3, c.p2, c.p1, c.p0]
+            } else {
+                [c.p0, c.p1, c.p2, c.p3]
+            };
+            let cv = pts.map(scaled);
+            if cv.iter().all(|v| v.hypot2() < 1.0) {
+                return None;
+            }
+            first_bernstein_crossing(bernstein_cubic(cv), outside)
         }
     }
+}
+
+fn bernstein_quad(q: [kurbo::Vec2; 3]) -> [f64; 5] {
+    [
+        q[0].hypot2() - 1.0,
+        q[0].dot(q[1]) - 1.0,
+        (q[0].dot(q[2]) + 2.0 * q[1].hypot2()) / 3.0 - 1.0,
+        q[1].dot(q[2]) - 1.0,
+        q[2].hypot2() - 1.0,
+    ]
+}
+
+fn bernstein_cubic(q: [kurbo::Vec2; 4]) -> [f64; 7] {
+    [
+        q[0].hypot2() - 1.0,
+        q[0].dot(q[1]) - 1.0,
+        0.4 * q[0].dot(q[2]) + 0.6 * q[1].hypot2() - 1.0,
+        0.1 * q[0].dot(q[3]) + 0.9 * q[1].dot(q[2]) - 1.0,
+        0.4 * q[1].dot(q[3]) + 0.6 * q[2].hypot2() - 1.0,
+        q[2].dot(q[3]) - 1.0,
+        q[3].hypot2() - 1.0,
+    ]
+}
+
+fn split_bernstein<const N: usize>(mut work: [f64; N]) -> ([f64; N], [f64; N]) {
+    let mut left = [0.0; N];
+    let mut right = [0.0; N];
+    left[0] = work[0];
+    right[N - 1] = work[N - 1];
+    for k in 1..N {
+        for i in 0..N - k {
+            work[i] = 0.5 * (work[i] + work[i + 1]);
+        }
+        left[k] = work[0];
+        right[N - 1 - k] = work[N - 1 - k];
+    }
+    (left, right)
+}
+
+fn has_single_crossing(b: &[f64]) -> bool {
+    let mut changes = 0u8;
+    let mut prev_neg = b[0] < 0.0;
+    for &c in &b[1..] {
+        let neg = c < 0.0;
+        if neg != prev_neg {
+            changes += 1;
+            if changes > 1 {
+                return false;
+            }
+            prev_neg = neg;
+        }
+    }
+    changes == 1
+}
+
+/// First `u` in `[0, 1]` where `|P(u) - tip|^2 / cut^2 - 1` reaches `0`, via Bernstein subdivision.
+fn first_bernstein_crossing<const N: usize>(
+    coeffs: [f64; N],
+    outside: impl Fn(f64) -> bool,
+) -> Option<f64> {
+    const MAX_DEPTH: u8 = 52;
+    const MAX_VISITS: u32 = 2048;
+    if !coeffs.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let mut stack = Vec::with_capacity(64);
+    stack.push((coeffs, 0.0_f64, 1.0_f64, 0_u8));
+    let mut visits = 0_u32;
+    while let Some((b, lo, hi, depth)) = stack.pop() {
+        visits += 1;
+        if b.iter().all(|&c| c < 0.0) {
+            continue;
+        }
+        if b[0] >= 0.0 {
+            return Some(lo);
+        }
+        if b[N - 1] >= 0.0 && outside(hi) && has_single_crossing(&b) {
+            let (mut a, mut c) = (lo, hi);
+            for _ in 0..MAX_DEPTH {
+                let mid = 0.5 * (a + c);
+                if outside(mid) {
+                    c = mid;
+                } else {
+                    a = mid;
+                }
+            }
+            return Some(0.5 * (a + c));
+        }
+        if depth >= MAX_DEPTH || visits >= MAX_VISITS {
+            let mid = 0.5 * (lo + hi);
+            if outside(mid) {
+                return Some(mid);
+            }
+            if outside(hi) {
+                return Some(hi);
+            }
+            continue;
+        }
+        let (mut left, right) = split_bernstein(b);
+        let mid = 0.5 * (lo + hi);
+        if outside(mid) {
+            left[N - 1] = left[N - 1].max(0.0);
+            stack.push((left, lo, mid, depth + 1));
+        } else {
+            if right.iter().any(|&c| c >= 0.0) {
+                stack.push((right, mid, hi, depth + 1));
+            }
+            if left.iter().any(|&c| c >= 0.0) {
+                stack.push((left, lo, mid, depth + 1));
+            }
+        }
+    }
+    None
 }
 
 /// `path` as far as the heads of a stroke with one cap; `None` when they leave nothing of it.

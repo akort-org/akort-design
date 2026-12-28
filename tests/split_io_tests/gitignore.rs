@@ -60,14 +60,13 @@ fn not_updated(report: &CommitReport) -> usize {
 
 #[test]
 fn split_import_creates_or_extends_the_gitignore() {
-    let cases: [(Option<&[u8]>, &[u8]); 7] = [
+    let cases: [(Option<&[u8]>, &[u8]); 6] = [
         (None, b".akort/\n"),
         (Some(b"target\n"), b"target\n.akort/\n"),
         (Some(b"a\r\nb\r\n"), b"a\r\nb\r\n.akort/\r\n"),
         (Some(b"target"), b"target\n.akort/\n"),
         (Some(b"\xff\xfe caf\xe9\n"), b"\xff\xfe caf\xe9\n.akort/\n"),
         (Some(b"/.akort\nx"), b"/.akort\nx"),
-        (Some(b"!.akort/\n"), b"!.akort/\n"),
     ];
     for (existing, expected) in cases {
         let dir = project_with_fig();
@@ -307,4 +306,105 @@ fn p2_transactional_replacement_preserves_existing_file_mode() {
         fs::metadata(&script).expect("stat script").permissions().mode() & 0o777,
         0o750
     );
+}
+
+#[test]
+fn p1_gitignore_follows_git_whitespace_and_negation_semantics() {
+    // Leading spaces belong to the pattern, so `  .akort/` does NOT ignore `.akort/` -> must append.
+    for unmatching in [
+        b"  .akort/\n".as_slice(),
+        b".akort/\t\n",
+        b".akort/\\ \n",
+        b".akort\\\\\n",
+        b"/.akort//\n",
+    ] {
+        let dir = project_with_fig();
+        fs::write(dir.path().join(".gitignore"), unmatching).expect("write .gitignore");
+        let report = split_import(dir.path());
+        assert_eq!(not_updated(&report), 0, "pattern={unmatching:?}");
+        let mut expected = unmatching.to_vec();
+        expected.extend_from_slice(b".akort/\n");
+        assert_eq!(gitignore(dir.path()), expected, "pattern={unmatching:?}");
+    }
+
+    // Unescaped trailing spaces, BOM, escaped dot, and later re-ignore DO ignore `.akort/` -> leave alone, 0 diagnostics.
+    for already_ignored in [
+        b".akort/   \n".as_slice(),
+        b".akort/  \r\n",
+        b"\xef\xbb\xbf.akort/\n",
+        b"\\.akort/\n",
+        b"!.akort/\n.akort/\n",
+    ] {
+        let dir = project_with_fig();
+        fs::write(dir.path().join(".gitignore"), already_ignored).expect("write .gitignore");
+        let report = split_import(dir.path());
+        assert_eq!(not_updated(&report), 0, "pattern={already_ignored:?}");
+        assert_eq!(
+            gitignore(dir.path()),
+            already_ignored,
+            "pattern={already_ignored:?}"
+        );
+    }
+
+    // Negation that leaves `.akort/` unignored in the end: respect user decision (leave untouched) AND report ProjectGitignoreNotUpdated.
+    for negated in [b"!.akort/\n".as_slice(), b".akort/\n!.akort/\n"] {
+        let dir = project_with_fig();
+        fs::write(dir.path().join(".gitignore"), negated).expect("write .gitignore");
+        let report = split_import(dir.path());
+        assert_eq!(
+            not_updated(&report),
+            1,
+            "negation must report ProjectGitignoreNotUpdated for {negated:?}"
+        );
+        assert_eq!(gitignore(dir.path()), negated, "negated={negated:?}");
+    }
+
+    // When `git` is present, verify every result matches `git check-ignore` on `.akort/file`.
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let cases: [(&[u8], bool); 11] = [
+            (b".akort/\n", true),
+            (b".akort/   \n", true),
+            (b".akort/  \r\n", true),
+            (b"\\.akort/\n", true),
+            (b"!.akort/\n.akort/\n", true),
+            (b"  .akort/\n", true),
+            (b".akort/\t\n", true),
+            (b".akort/\\ \n", true),
+            (b"/.akort//\n", true),
+            (b"!.akort/\n", false),
+            (b".akort/\n!.akort/\n", false),
+        ];
+        for (initial, expect_git_ignores_after) in cases {
+            let dir = project_with_fig();
+            fs::write(dir.path().join(".gitignore"), initial).expect("write .gitignore");
+            let report = split_import(dir.path());
+            let diag_count = not_updated(&report);
+            assert_eq!(
+                diag_count == 0,
+                expect_git_ignores_after,
+                "initial={initial:?} diag_count={diag_count}"
+            );
+            let init = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .expect("git init");
+            assert!(init.success());
+            let check = std::process::Command::new("git")
+                .args(["check-ignore", "-q", ".akort/file"])
+                .current_dir(dir.path())
+                .status()
+                .expect("git check-ignore");
+            assert_eq!(
+                check.success(),
+                expect_git_ignores_after,
+                "git check-ignore mismatch for initial={initial:?}, final={:?}",
+                String::from_utf8_lossy(&gitignore(dir.path()))
+            );
+        }
+    }
 }

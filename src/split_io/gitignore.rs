@@ -13,18 +13,103 @@ pub(crate) const PROJECT_GITIGNORE: &str = ".gitignore";
 const IGNORE_LINE: &[u8] = b".akort/";
 const NOT_UPDATED: &str = "ProjectGitignoreNotUpdated";
 
-fn names_work_dir(line: &[u8]) -> bool {
-    let line = line.trim_ascii();
-    let pattern = line.strip_prefix(b"!").unwrap_or(line);
-    let pattern = pattern.strip_prefix(b"/").unwrap_or(pattern);
-    pattern.strip_suffix(b"/").unwrap_or(pattern) == b".akort"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkDirRule {
+    Ignore,
+    Negate,
 }
 
-/// Returns `existing` with a last line `.akort/`, or `None` if a line already ignores or re-includes it.
-fn with_work_dir_ignored(existing: &[u8]) -> Option<Vec<u8>> {
-    if existing.split(|byte| *byte == b'\n').any(names_work_dir) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkDirIgnoreState {
+    NotMatched,
+    Ignored,
+    Negated,
+}
+
+fn strip_unescaped_trailing_spaces(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    while end > 0 && line[end - 1] == b' ' {
+        let mut backslashes = 0usize;
+        let mut i = end - 1;
+        while i > 0 && line[i - 1] == b'\\' {
+            backslashes += 1;
+            i -= 1;
+        }
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &line[..end]
+}
+
+fn unescape_pattern(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            let next = *raw.get(i + 1)?;
+            out.push(next);
+            i += 2;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Classifies one `.gitignore` line under Git's whitespace, escape, and negation rules for root `.akort/`.
+fn classify_work_dir_line(raw_line: &[u8]) -> Option<WorkDirRule> {
+    let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+    if line.is_empty() || line[0] == b'#' {
         return None;
     }
+    let line = strip_unescaped_trailing_spaces(line);
+    if line.is_empty() {
+        return None;
+    }
+    let (rule, pattern) = if let Some(rest) = line.strip_prefix(b"!") {
+        (WorkDirRule::Negate, rest)
+    } else {
+        (WorkDirRule::Ignore, line)
+    };
+    let pattern = pattern.strip_prefix(b"/").unwrap_or(pattern);
+    let pattern = if pattern.ends_with(b"/") {
+        let mut backslashes = 0usize;
+        let mut i = pattern.len() - 1;
+        while i > 0 && pattern[i - 1] == b'\\' {
+            backslashes += 1;
+            i -= 1;
+        }
+        if backslashes % 2 == 0 {
+            &pattern[..pattern.len() - 1]
+        } else {
+            pattern
+        }
+    } else {
+        pattern
+    };
+    let unescaped = unescape_pattern(pattern)?;
+    (unescaped == b".akort").then_some(rule)
+}
+
+fn classify_work_dir_ignore(existing: &[u8]) -> WorkDirIgnoreState {
+    let body = existing.strip_prefix(b"\xef\xbb\xbf").unwrap_or(existing);
+    let mut last: Option<WorkDirRule> = None;
+    for line in body.split(|byte| *byte == b'\n') {
+        if let Some(rule) = classify_work_dir_line(line) {
+            last = Some(rule);
+        }
+    }
+    match last {
+        None => WorkDirIgnoreState::NotMatched,
+        Some(WorkDirRule::Ignore) => WorkDirIgnoreState::Ignored,
+        Some(WorkDirRule::Negate) => WorkDirIgnoreState::Negated,
+    }
+}
+
+fn append_work_dir_ignore(existing: &[u8]) -> Vec<u8> {
     let last_break = existing.iter().rposition(|byte| *byte == b'\n');
     let line_break: &[u8] = match last_break {
         Some(at) if existing[..at].ends_with(b"\r") => b"\r\n",
@@ -37,7 +122,7 @@ fn with_work_dir_ignored(existing: &[u8]) -> Option<Vec<u8>> {
     }
     updated.extend_from_slice(IGNORE_LINE);
     updated.extend_from_slice(line_break);
-    Some(updated)
+    updated
 }
 
 fn read_gitignore(
@@ -60,7 +145,8 @@ fn read_gitignore(
 
 /// Adds the write that makes the root `.gitignore` ignore `.akort/` to a plan that creates `akdesign.toml`.
 ///
-/// Any other plan stays as it is. A `.gitignore` that cannot be read gives a diagnostic instead of a write.
+/// Any other plan stays as it is. A `.gitignore` that cannot be read or that re-includes `.akort/`
+/// via a later negation rule gives a diagnostic instead of a write.
 ///
 /// # Errors
 /// Returns [`DesignError::Merge`] if the file changes while it is read, or [`DesignError::LimitExceeded`] on the memory budget.
@@ -89,18 +175,29 @@ pub fn plan_project_gitignore(
             }));
         }
     };
-    if let Some(contents) = with_work_dir_ignored(&existing) {
-        budgeted
-            .guard
-            .push(budget.try_reserve(contents.capacity())?);
-        budgeted.plan.writes.push(PlannedFileWrite {
-            rel_path: PROJECT_GITIGNORE.to_owned(),
-            contents,
-            precondition,
-            stream_source: None,
-        });
+    match classify_work_dir_ignore(&existing) {
+        WorkDirIgnoreState::Ignored => Ok(None),
+        WorkDirIgnoreState::Negated => Ok(Some(CapabilityDiagnostic {
+            code: NOT_UPDATED.to_owned(),
+            node_id: None,
+            message: format!(
+                "`{PROJECT_GITIGNORE}` re-includes `.akort/` via a negation rule, so it was left as it is"
+            ),
+        })),
+        WorkDirIgnoreState::NotMatched => {
+            let contents = append_work_dir_ignore(&existing);
+            budgeted
+                .guard
+                .push(budget.try_reserve(contents.capacity())?);
+            budgeted.plan.writes.push(PlannedFileWrite {
+                rel_path: PROJECT_GITIGNORE.to_owned(),
+                contents,
+                precondition,
+                stream_source: None,
+            });
+            Ok(None)
+        }
     }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -109,7 +206,7 @@ mod tests {
 
     #[test]
     fn appends_one_line_and_keeps_every_byte() {
-        let cases: [(&[u8], &[u8]); 7] = [
+        let cases: [(&[u8], &[u8]); 8] = [
             (b"", b".akort/\n"),
             (b"target\n", b"target\n.akort/\n"),
             (b"target", b"target\n.akort/\n"),
@@ -120,23 +217,66 @@ mod tests {
                 b"# .akort/\nx/.akort\n.akort/cache\n",
                 b"# .akort/\nx/.akort\n.akort/cache\n.akort/\n",
             ),
+            (b"  .akort/\n", b"  .akort/\n.akort/\n"),
         ];
         for (existing, expected) in cases {
-            assert_eq!(with_work_dir_ignored(existing).as_deref(), Some(expected));
+            assert_eq!(
+                classify_work_dir_ignore(existing),
+                WorkDirIgnoreState::NotMatched,
+                "{existing:?}"
+            );
+            assert_eq!(append_work_dir_ignore(existing), expected);
         }
     }
 
     #[test]
-    fn every_spelling_and_its_negation_is_left_alone() {
-        for spelling in [".akort", ".akort/", "/.akort", "/.akort/"] {
-            for line in [
-                spelling.to_owned(),
-                format!("  {spelling} \r"),
-                format!("!{spelling}"),
-            ] {
+    fn git_whitespace_escapes_and_last_match_rules() {
+        for spelling in [".akort", ".akort/", "/.akort", "/.akort/", "\\.akort/"] {
+            for line in [spelling.to_owned(), format!("{spelling}   \r")] {
                 let text = format!("target\n{line}\nnode_modules\n");
-                assert_eq!(with_work_dir_ignored(text.as_bytes()), None, "{line:?}");
+                assert_eq!(
+                    classify_work_dir_ignore(text.as_bytes()),
+                    WorkDirIgnoreState::Ignored,
+                    "{line:?}"
+                );
             }
+            let negated = format!("target\n!{spelling}\nnode_modules\n");
+            assert_eq!(
+                classify_work_dir_ignore(negated.as_bytes()),
+                WorkDirIgnoreState::Negated,
+                "negated {spelling:?}"
+            );
+        }
+
+        assert_eq!(
+            classify_work_dir_ignore(b".akort/\n!.akort/\n"),
+            WorkDirIgnoreState::Negated
+        );
+        assert_eq!(
+            classify_work_dir_ignore(b"!.akort/\n.akort/\n"),
+            WorkDirIgnoreState::Ignored
+        );
+        assert_eq!(
+            classify_work_dir_ignore(b"\xef\xbb\xbf.akort/\n"),
+            WorkDirIgnoreState::Ignored
+        );
+
+        for non_matching in [
+            b" .akort/\n".as_slice(),
+            b"  .akort/\n",
+            b".akort/\t\n",
+            b".akort/\\ \n",
+            b".akort/  \\ \n",
+            b".akort/   \\\n",
+            b".akort\\\\\n",
+            b"/.akort//\n",
+            b"\\!.akort/\n",
+        ] {
+            assert_eq!(
+                classify_work_dir_ignore(non_matching),
+                WorkDirIgnoreState::NotMatched,
+                "{non_matching:?}"
+            );
         }
     }
 }

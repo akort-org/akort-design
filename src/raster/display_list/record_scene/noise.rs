@@ -163,9 +163,8 @@ pub(super) fn collect_surface_effects(
             let seed = noise.seed.unwrap_or(0);
             let needed_channels = if kind == NoiseKind::Multitone { 4 } else { 3 };
             let (_, seed_res) = resolve_seed_params(seed, needed_channels);
-            if let Some(diag) = seed_res.diagnostic("noise effect", None) {
-                ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
-            }
+            let diag = seed_res.diagnostic("noise effect", None);
+            ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
             let opacity = if kind == NoiseKind::Multitone
                 && (!noise.opacity.is_finite() || !(0.0..=1.0).contains(&noise.opacity))
             {
@@ -265,9 +264,8 @@ pub(super) fn collect_surface_effects(
             }
             let seed = tex.seed.unwrap_or(0);
             let (_, seed_res) = resolve_seed_params(seed, 2);
-            if let Some(diag) = seed_res.diagnostic("texture effect", None) {
-                ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
-            }
+            let diag = seed_res.diagnostic("texture effect", None);
+            ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
             texture_count += 1;
             effects.push(SurfaceEffect::Texture(TextureSpec {
                 transform: frame.world_ts,

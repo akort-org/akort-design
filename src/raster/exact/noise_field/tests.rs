@@ -47,6 +47,13 @@ fn committed_seed_numbers_returns_none_and_hook_resolves_seed_plus_channel() {
     with_seed_numbers(&entries, || {
         let (s0, r0) = NoiseGradientSource::for_seed(0, 4);
         assert_eq!(r0, SeedResolution::Exact);
+        let d0 = r0.diagnostic("noise effect", None);
+        assert_eq!(d0.code, "NoiseEffectApproximated");
+        assert!(
+            d0.message.contains("few pixels in a hundred")
+                && d0.message.contains("64 lattice cells"),
+            "unexpected seed 0 approximation message: {d0:?}"
+        );
         let (s1, r1) = NoiseGradientSource::for_seed(1, 4);
         assert_eq!(r1, SeedResolution::Exact);
         // S = seed + ch: seed 0 channel G/B/A equals seed 1 channel R/G/B identically.
@@ -63,7 +70,7 @@ fn committed_seed_numbers_returns_none_and_hook_resolves_seed_plus_channel() {
         let (s7, r7) = NoiseGradientSource::for_seed(7, 4);
         assert_eq!(r7, SeedResolution::UnknownSeedUsingSeedZero(7));
         assert_eq!(s7, s0);
-        let diag = r7.diagnostic("noise effect", None).unwrap();
+        let diag = r7.diagnostic("noise effect", None);
         assert!(
             diag.message.contains("7"),
             "diagnostic must name seed: {diag:?}"
@@ -270,4 +277,31 @@ fn blend_atop_preserves_layer_alpha_and_handles_modes() {
         blend_atop(BlendMode::Normal, [0.0; 4], blue, FigmaRounding::Export),
         blue
     );
+}
+
+#[test]
+fn lattice_clamp_detector_flags_512_at_min_size_and_unclipped_texture_reach() {
+    assert!(noise_extent_exceeds_lattice_limit(
+        [512.0, 512.0],
+        [0.0001, 0.0001],
+        0.0
+    ));
+    assert!(!noise_extent_exceeds_lattice_limit(
+        [32.0, 32.0],
+        [0.0001, 0.0001],
+        0.0
+    ));
+    assert!(!noise_extent_exceeds_lattice_limit(
+        [400.0, 400.0],
+        [0.0001, 0.0001],
+        0.0
+    ));
+    assert!(noise_extent_exceeds_lattice_limit(
+        [400.0, 400.0],
+        [0.0001, 0.0001],
+        (TEXTURE_REACH_FACTOR * 16.0) as f32
+    ));
+    let diag = noise_lattice_clamped_diag("noise effect");
+    assert_eq!(diag.code, "NoiseEffectClamped");
+    assert!(diag.message.contains("lattice"));
 }

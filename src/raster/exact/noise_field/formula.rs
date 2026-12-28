@@ -139,21 +139,17 @@ pub enum SeedResolution {
 }
 
 impl SeedResolution {
-    /// Emits a diagnostic whenever the seed fell back to seed 0 or unconfigured placeholder triples.
-    pub fn diagnostic(self, effect: &str, node_id: Option<String>) -> Option<CapabilityDiagnostic> {
-        match self {
-            Self::Exact => None,
-            Self::UnknownSeedUsingSeedZero(seed) => Some(CapabilityDiagnostic {
-                code: "NoiseEffectApproximated".to_owned(),
-                node_id,
-                message: format!(
-                    "{effect} seed {seed} is unknown; drawing with seed 0 gradient numbers"
-                ),
-            }),
-            Self::UnconfiguredFallback { seed } => Some(CapabilityDiagnostic {
-                code: "NoiseEffectApproximated".to_owned(),
-                node_id,
-                message: if seed == 0 {
+    /// Emits a `NoiseEffectApproximated` diagnostic explaining why the effect may differ from Figma.
+    pub fn diagnostic(self, effect: &str, node_id: Option<String>) -> CapabilityDiagnostic {
+        let message = match self {
+            Self::Exact => format!(
+                "{effect} uses a portable sine instead of Figma's card-dependent sine; near the centre a few pixels in a hundred may differ, more beyond 64 lattice cells from the centre"
+            ),
+            Self::UnknownSeedUsingSeedZero(seed) => format!(
+                "{effect} seed {seed} is unknown; drawing with seed 0 gradient numbers (near the centre a few pixels in a hundred may differ, more beyond 64 lattice cells from the centre)"
+            ),
+            Self::UnconfiguredFallback { seed } => {
+                if seed == 0 {
                     format!(
                         "{effect} seed numbers are not configured; drawing with fallback gradient numbers"
                     )
@@ -161,8 +157,13 @@ impl SeedResolution {
                     format!(
                         "{effect} seed {seed} is unknown and seed numbers are not configured; drawing with fallback gradient numbers"
                     )
-                },
-            }),
+                }
+            }
+        };
+        CapabilityDiagnostic {
+            code: "NoiseEffectApproximated".to_owned(),
+            node_id,
+            message,
         }
     }
 }

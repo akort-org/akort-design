@@ -15,7 +15,8 @@ use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
 use crate::raster::exact::noise_field::{
     MAX_TEXTURE_STACK_DEPTH, NoiseCellCache, NoiseCoordMap, NoiseEvalParams, NoiseGradientSource,
-    canvas_sample_offset, eval_noise_sample_cached, eval_texture_sample_cached,
+    TEXTURE_REACH_FACTOR, canvas_sample_offset, eval_noise_sample_cached,
+    eval_texture_sample_cached, noise_extent_exceeds_lattice_limit, noise_lattice_clamped_diag,
     noise_mapping_refused_diag,
 };
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
@@ -253,6 +254,15 @@ impl CpuTinySkiaBackend<'_> {
             );
             return Ok(());
         };
+        if spec.density.is_finite()
+            && spec.density > 0.0
+            && noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, 0.0)
+        {
+            push_diagnostic_dedup_into(
+                &mut self.diagnostics,
+                noise_lattice_clamped_diag("noise effect"),
+            );
+        }
         let params = NoiseEvalParams {
             kind: spec.kind,
             density: spec.density,
@@ -364,6 +374,17 @@ impl CpuTinySkiaBackend<'_> {
         };
         if radius <= 0.0 {
             return self.replay_part(dl, range, layer, view, false, memo);
+        }
+        let extra_reach = if spec.clip_to_shape {
+            0.0
+        } else {
+            (TEXTURE_REACH_FACTOR * f64::from(radius)) as f32
+        };
+        if noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, extra_reach) {
+            push_diagnostic_dedup_into(
+                &mut self.diagnostics,
+                noise_lattice_clamped_diag("texture effect"),
+            );
         }
         let width = layer.width();
         let height = layer.height();

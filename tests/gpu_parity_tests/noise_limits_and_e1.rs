@@ -11,7 +11,7 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::import_fig;
 use akort_design::limits::RequestMemoryBudget;
-use akort_design::raster::exact::noise_field::with_noise_and_texture_enabled;
+use akort_design::raster::exact::noise_field::{with_noise_and_texture_enabled, with_seed_numbers};
 use akort_design::raster::gpu::device::GpuContext;
 use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend, export_svg_with_budget};
 use akort_design::text_icons::CosmicTextShaper;
@@ -268,6 +268,207 @@ fn extreme_values_emit_diagnostics_and_stay_byte_exact_cpu_gpu() {
         let scene = Scene::board(40.0, 40.0, vec![r]);
         let (gpu, _) = assert_parity("tex-radius-huge-clamped", &scene);
         assert!(has_code(&gpu.diagnostics, "NoiseEffectClamped"));
+    });
+}
+
+#[test]
+fn seed_zero_emits_approximation_diagnostic_once_per_effect() {
+    if !require_gpu_or_skip("seed_zero_emits_approximation_diagnostic_once_per_effect") {
+        return;
+    }
+    let synthetic_seed0: Vec<(u32, u32, [f32; 3])> = (0..4_u32)
+        .flat_map(|s| (0..3_u32).map(move |oct| (s, oct, [0.25, 0.5, 0.1 + 0.05 * oct as f32])))
+        .collect();
+    with_seed_numbers(&synthetic_seed0, || {
+        with_noise_and_texture_enabled(true, || {
+            let mut n1 = filled(
+                "n1",
+                NodeKind::Rectangle,
+                [4.0, 4.0, 24.0, 24.0],
+                [0.4, 0.5, 0.6, 1.0],
+            );
+            n1.effects.push(noise_fx(
+                "MONOTONE",
+                [2.0, 2.0],
+                0.5,
+                ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                1.0,
+                Some(0),
+            ));
+            n1.effects.push(texture_fx([4.0, 4.0], 4.0, true, Some(0)));
+            let mut n2 = filled(
+                "n2",
+                NodeKind::Rectangle,
+                [32.0, 4.0, 24.0, 24.0],
+                [0.6, 0.4, 0.3, 1.0],
+            );
+            n2.effects.push(noise_fx(
+                "MULTITONE",
+                [2.0, 2.0],
+                0.5,
+                ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                1.0,
+                None,
+            ));
+            let scene = Scene::board(64.0, 32.0, vec![n1, n2]);
+            let (gpu, cpu) = assert_parity("seed0-approx-diag", &scene);
+            let approx_gpu: Vec<_> = gpu
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "NoiseEffectApproximated")
+                .collect();
+            let approx_cpu: Vec<_> = cpu
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "NoiseEffectApproximated")
+                .collect();
+            assert_eq!(
+                approx_gpu.len(),
+                3,
+                "expected 1 NoiseEffectApproximated per effect (3 total), got {approx_gpu:?}"
+            );
+            assert_eq!(approx_cpu.len(), 3, "CPU mismatch: {approx_cpu:?}");
+            for d in approx_gpu.into_iter().chain(approx_cpu) {
+                assert!(
+                    d.message.contains("few pixels in a hundred")
+                        && d.message.contains("64 lattice cells"),
+                    "unexpected approximation message: {d:?}"
+                );
+            }
+        });
+    });
+}
+
+#[test]
+fn lattice_coord_clamp_emits_diagnostic_for_noise_and_texture_cpu_and_gpu() {
+    if !require_gpu_or_skip(
+        "lattice_coord_clamp_emits_diagnostic_for_noise_and_texture_cpu_and_gpu",
+    ) {
+        return;
+    }
+    let black = ColorRgba::new(0.0, 0.0, 0.0, 1.0);
+    with_noise_and_texture_enabled(true, || {
+        // Exact review repro: 512x512 MULTITONE with noiseSize [0.0001, 0.0001] (256/0.0001 = 2_560_000 > 2_097_152).
+        let mut big_noise = filled(
+            "big-noise",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 512.0, 512.0],
+            [0.5, 0.5, 0.5, 1.0],
+        );
+        big_noise.effects.push(noise_fx(
+            "MULTITONE",
+            [0.0001, 0.0001],
+            1.0,
+            black,
+            1.0,
+            None,
+        ));
+        let big_noise_scene = Scene::board(512.0, 512.0, vec![big_noise]);
+        let gpu_big = big_noise_scene.render(RenderBackend::Gpu);
+        assert!(
+            gpu_big
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "NoiseEffectClamped" && d.message.contains("lattice")),
+            "GPU 512x512 noise must diagnose lattice clamp, got {:?}",
+            gpu_big.diagnostics
+        );
+
+        // Same lattice extent along X (512x8) for fast CPU+GPU byte-exact parity in debug builds.
+        let mut wide_noise = filled(
+            "wide-noise",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 512.0, 8.0],
+            [0.5, 0.5, 0.5, 1.0],
+        );
+        wide_noise.effects.push(noise_fx(
+            "MULTITONE",
+            [0.0001, 0.0001],
+            1.0,
+            black,
+            1.0,
+            None,
+        ));
+        let noise_scene = Scene::board(512.0, 8.0, vec![wide_noise]);
+        let (gpu_n, cpu_n) = assert_parity("noise-512x8-min-size-clamped", &noise_scene);
+        for (tag, out) in [("GPU", &gpu_n), ("CPU", &cpu_n)] {
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.code == "NoiseEffectClamped" && d.message.contains("lattice")),
+                "{tag} 512x8 noise must diagnose lattice clamp, got {:?}",
+                out.diagnostics
+            );
+        }
+
+        // Clipped TEXTURE exceeding MAX_LATTICE_COORD along X (512x8, noiseSize [0.0001, 0.0001]).
+        let mut wide_tex = filled(
+            "wide-tex",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 512.0, 8.0],
+            [0.3, 0.6, 0.8, 1.0],
+        );
+        wide_tex
+            .effects
+            .push(texture_fx([0.0001, 0.0001], 4.0, true, None));
+        let tex_scene = Scene::board(512.0, 8.0, vec![wide_tex]);
+        let (gpu_t, cpu_t) = assert_parity("tex-512x8-min-size-clamped", &tex_scene);
+        for (tag, out) in [("GPU", &gpu_t), ("CPU", &cpu_t)] {
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.code == "NoiseEffectClamped" && d.message.contains("lattice")),
+                "{tag} clipped texture must diagnose lattice clamp, got {:?}",
+                out.diagnostics
+            );
+        }
+
+        // Unclipped TEXTURE where node half-width (200) is within limit, but 200 + 1.24*16 = 219.84 exceeds it.
+        let mut reach_tex = filled(
+            "reach-tex",
+            NodeKind::Rectangle,
+            [24.0, 24.0, 400.0, 8.0],
+            [0.3, 0.6, 0.8, 1.0],
+        );
+        reach_tex
+            .effects
+            .push(texture_fx([0.0001, 0.0001], 16.0, false, None));
+        let reach_scene = Scene::board(448.0, 56.0, vec![reach_tex]);
+        let (gpu_r, cpu_r) = assert_parity("tex-400x8-reach-clamped", &reach_scene);
+        for (tag, out) in [("GPU", &gpu_r), ("CPU", &cpu_r)] {
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.code == "NoiseEffectClamped" && d.message.contains("lattice")),
+                "{tag} unclipped texture reach must diagnose lattice clamp, got {:?}",
+                out.diagnostics
+            );
+        }
+
+        // Negative control: 32x32 with noiseSize [0.0001, 0.0001] (16 / 0.0001 = 160_000 <= 2_097_152) must NOT clamp.
+        let mut small = filled(
+            "small",
+            NodeKind::Rectangle,
+            [8.0, 8.0, 32.0, 32.0],
+            [0.5, 0.5, 0.5, 1.0],
+        );
+        small.effects.push(noise_fx(
+            "MULTITONE",
+            [0.0001, 0.0001],
+            1.0,
+            black,
+            1.0,
+            None,
+        ));
+        let small_scene = Scene::board(48.0, 48.0, vec![small]);
+        let (gpu_s, cpu_s) = assert_parity("noise-32-min-size-no-clamp", &small_scene);
+        for (tag, out) in [("GPU", &gpu_s), ("CPU", &cpu_s)] {
+            assert!(
+                !has_code(&out.diagnostics, "NoiseEffectClamped"),
+                "{tag} 32x32 noise should not emit NoiseEffectClamped, got {:?}",
+                out.diagnostics
+            );
+        }
     });
 }
 

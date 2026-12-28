@@ -17,8 +17,8 @@ use crate::raster::cpu::{aligned_texture_source_box, texture_export_disp_mat};
 use crate::raster::display_list::{NoiseSpec, TextureSpec};
 use crate::raster::exact::glass::unfused1;
 use crate::raster::exact::noise_field::{
-    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseGradientSource, NoiseKind,
-    noise_mapping_refused_diag,
+    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseGradientSource, NoiseKind, TEXTURE_REACH_FACTOR,
+    noise_extent_exceeds_lattice_limit, noise_lattice_clamped_diag, noise_mapping_refused_diag,
 };
 use crate::raster::push_diagnostic_dedup_into;
 
@@ -126,6 +126,15 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         );
         return Ok(());
     };
+    if spec.density.is_finite()
+        && spec.density > 0.0
+        && noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, 0.0)
+    {
+        push_diagnostic_dedup_into(
+            session.diagnostics,
+            noise_lattice_clamped_diag("noise effect"),
+        );
+    }
     let (origin, size, needed) = {
         let frame = session.current_frame()?;
         (frame.origin, frame.size, frame.needed)
@@ -223,6 +232,17 @@ pub fn draw_textured_layer(
     };
     if radius <= 0.0 {
         return content(session);
+    }
+    let extra_reach = if spec.clip_to_shape {
+        0.0
+    } else {
+        (TEXTURE_REACH_FACTOR * f64::from(radius)) as f32
+    };
+    if noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, extra_reach) {
+        push_diagnostic_dedup_into(
+            session.diagnostics,
+            noise_lattice_clamped_diag("texture effect"),
+        );
     }
     let (dest_origin, dest_size, needed) = {
         let frame = session.current_frame()?;

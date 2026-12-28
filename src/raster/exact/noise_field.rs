@@ -11,9 +11,12 @@ use super::resolve::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use super::store::store;
 
 pub mod formula;
+pub mod rtx4090_sin;
 pub use formula::{
-    SeedResolution, corner_spatial, fma_exact_f32, grad_from_spatial, resolve_seed_params,
-    seed_numbers, sin_exact_f32, with_seed_numbers, with_seed_numbers_from_file,
+    DEFAULT_REFERENCE_SINE, MAX_EXACT_SEED_F32, ReferenceSineVariant, SeedLayerParams,
+    corner_spatial, fma_cpu_f32, fma_exact_f32, grad_from_spatial, noise_approximated_diag,
+    reference_sine, resolve_seed_params, resolve_seed_params_with_variant, seed_layer_params,
+    sin_exact_f32,
 };
 
 /// Production switch: while `false`, `NOISE` and `TEXTURE` stay skipped as unsupported.
@@ -138,18 +141,26 @@ pub fn normalize_exact(vx: f32, vy: f32) -> [f32; 2] {
     [scale(vx), scale(vy)]
 }
 
-/// Closed-form lattice gradient parameters (`[h1/16, h2/16, w]` per channel and octave) shared by CPU and GPU.
+/// Closed-form lattice gradient parameters (`[h1, h2, H]` per channel and octave) shared by CPU and GPU.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoiseGradientSource {
-    /// Pre-scaled `[h1 / 16.0, h2 / 16.0, w]` per `[channel][octave]`.
+    /// Per-layer `[h1, h2, H]` parameters per `[channel][octave]`.
     pub params: [[[f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS],
 }
 
 impl NoiseGradientSource {
-    /// Resolves closed-form gradient parameters for `seed` across `needed_channels` via [`seed_numbers`].
-    pub fn for_seed(seed: u32, needed_channels: usize) -> (Self, SeedResolution) {
-        let (params, resolution) = resolve_seed_params(seed, needed_channels);
-        (Self { params }, resolution)
+    /// Computes closed-form gradient parameters for `seed` using [`DEFAULT_REFERENCE_SINE`].
+    pub fn for_seed(seed: u32) -> Self {
+        Self {
+            params: resolve_seed_params(seed),
+        }
+    }
+
+    /// Computes closed-form gradient parameters for `seed` using an explicit [`ReferenceSineVariant`].
+    pub fn for_seed_with_variant(seed: u32, variant: ReferenceSineVariant) -> Self {
+        Self {
+            params: resolve_seed_params_with_variant(seed, variant),
+        }
     }
 
     /// Evaluates the closed-form unit lattice gradient `(gx, gy)` matching `noise_core.wgsl::grad_from_spatial`.
@@ -159,13 +170,13 @@ impl NoiseGradientSource {
         grad_from_spatial(spatial, self.params[channel as usize][octave as usize])
     }
 
-    /// Packs `[h1/16, h2/16, w, 0.0]` for `channels` (`2` for TEXTURE, `4` for NOISE) x `3` octaves into uniform floats.
+    /// Packs `[h1, h2, H, 0.0]` for `channels` (`2` for TEXTURE, `4` for NOISE) x `3` octaves into uniform floats.
     pub fn uniform_params(&self, channels: usize) -> Vec<[f32; 4]> {
         let count = channels.min(NOISE_CHANNELS);
         let mut out = Vec::with_capacity(count * NOISE_OCTAVES);
         for ch_params in self.params.iter().take(count) {
-            for &[h1, h2, w] in ch_params {
-                out.push([h1, h2, w, 0.0]);
+            for &[h1, h2, h] in ch_params {
+                out.push([h1, h2, h, 0.0]);
             }
         }
         out

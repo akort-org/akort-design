@@ -13,27 +13,48 @@ const DOT_U_Y: f32 = 78.233;
 const PI_5DEC: f32 = 3.14159012;
 const INV_PI_5DEC: f32 = 0.318310142;
 const E_5DEC: f32 = 2.71828008;
-const SQRT3_FRAC_5DEC: f32 = 0.732050002;
+const SQRT3_5DEC: f32 = 1.73205;
 const M_U: f32 = 438.545288;
 const DOT_X_X: f32 = 12.42;
 const DOT_X_Y: f32 = 78.23;
 const DOT_Y_X: f32 = -19.98;
 const DOT_Y_Y: f32 = 31.21;
-const M0_X: f32 = 330.345795;
-const M0_Y: f32 = 333.544098;
-const ALPHA: f32 = 2.6342001;
-const INV_PIO2: f32 = 0.636619747;
-const PIO2_0: f32 = 1.57079637;
-const PIO2_1: f32 = -4.37113883e-08;
-const PIO2_2: f32 = -1.71512451e-15;
-const SIN_C3: f32 = -0.166666672;
-const SIN_C5: f32 = 0.00833333377;
-const SIN_C7: f32 = -0.000198412701;
-const SIN_C9: f32 = 2.75573188e-06;
-const COS_C2: f32 = -0.5;
-const COS_C4: f32 = 0.0416666679;
-const COS_C6: f32 = -0.00138888892;
-const COS_C8: f32 = 2.48015876e-05;
+const PHI_5DEC: f32 = 1.61803;
+const INV_PHI_5DEC: f32 = 0.61803;
+const OFFSET_X: f32 = 18.345;
+const OFFSET_Y: f32 = 21.543;
+const BASE_312: f32 = 312.0;
+
+// 64-segment fixed-point quadratic LUT (C0 @ 2^-25, C1 @ 2^-20, C2 @ 2^-22) measured on RTX 4090.
+var<private> MUFU_C0: array<u32, 64> = array<u32, 64>(
+    0u, 823463u, 1646436u, 2468414u, 3288906u, 4107418u, 4923453u, 5736526u,
+    6546141u, 7351816u, 8153060u, 8949394u, 9740335u, 10525413u, 11304145u, 12076070u,
+    12840725u, 13597643u, 14346367u, 15086452u, 15817450u, 16538916u, 17250422u, 17951542u,
+    18641840u, 19320916u, 19988350u, 20643746u, 21286703u, 21916841u, 22533776u, 23137138u,
+    23726565u, 24301698u, 24862194u, 25407711u, 25937924u, 26452518u, 26951170u, 27433593u,
+    27899488u, 28348583u, 28780594u, 29195273u, 29592364u, 29971632u, 30332846u, 30675788u,
+    31000253u, 31306042u, 31592974u, 31860879u, 32109590u, 32338961u, 32548845u, 32739132u,
+    32909694u, 33060432u, 33191257u, 33302087u, 33392857u, 33463517u, 33514014u, 33544326u,
+);
+
+var<private> MUFU_C1_C2: array<u32, 64> = array<u32, 64>(
+    (25737u << 16u) | 14u, (25730u << 16u) | 48u, (25706u << 16u) | 76u, (25668u << 16u) | 110u,
+    (25613u << 16u) | 137u, (25544u << 16u) | 171u, (25459u << 16u) | 201u, (25358u << 16u) | 229u,
+    (25243u << 16u) | 262u, (25112u << 16u) | 292u, (24966u << 16u) | 322u, (24805u << 16u) | 352u,
+    (24629u << 16u) | 381u, (24438u << 16u) | 410u, (24233u << 16u) | 441u, (24013u << 16u) | 470u,
+    (23778u << 16u) | 497u, (23529u << 16u) | 525u, (23266u << 16u) | 553u, (22989u << 16u) | 581u,
+    (22698u << 16u) | 608u, (22394u << 16u) | 637u, (22076u << 16u) | 664u, (21744u << 16u) | 688u,
+    (21400u << 16u) | 715u, (21042u << 16u) | 738u, (20672u << 16u) | 763u, (20290u << 16u) | 790u,
+    (19895u << 16u) | 812u, (19489u << 16u) | 839u, (19070u << 16u) | 859u, (18640u << 16u) | 881u,
+    (18199u << 16u) | 904u, (17747u << 16u) | 926u, (17284u << 16u) | 946u, (16811u << 16u) | 967u,
+    (16328u << 16u) | 988u, (15834u << 16u) | 1004u, (15332u << 16u) | 1025u, (14820u << 16u) | 1043u,
+    (14299u << 16u) | 1059u, (13769u << 16u) | 1074u, (13232u << 16u) | 1093u, (12686u << 16u) | 1107u,
+    (12133u << 16u) | 1123u, (11572u << 16u) | 1136u, (11004u << 16u) | 1148u, (10430u << 16u) | 1162u,
+    (9849u << 16u) | 1172u, (9263u << 16u) | 1185u, (8671u << 16u) | 1196u, (8073u << 16u) | 1203u,
+    (7471u << 16u) | 1213u, (6864u << 16u) | 1220u, (6254u << 16u) | 1230u, (5639u << 16u) | 1236u,
+    (5021u << 16u) | 1242u, (4400u << 16u) | 1247u, (3776u << 16u) | 1250u, (3151u << 16u) | 1258u,
+    (2523u << 16u) | 1260u, (1893u << 16u) | 1260u, (1263u << 16u) | 1263u, (632u << 16u) | 1265u,
+);
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -93,69 +114,139 @@ fn fract_exact(x: f32) -> f32 {
     return unfused1(x - floor(x));
 }
 
-fn fract_prod(a: f32, b: f32) -> f32 {
-    let p = two_prod(a, b);
-    return fract_exact(unfused1(fract_exact(p.x) + p.y));
+fn sfu_sq_k19(dx: u32) -> u32 {
+    var sq = 0u;
+    for (var i = 2u; i < 17u; i = i + 1u) {
+        if ((dx >> i) & 1u) != 0u {
+            if 2u * i >= 19u {
+                sq = sq + (1u << (2u * i - 19u));
+            }
+            let min_j = max(18u - i, i + 1u);
+            if min_j < 17u {
+                sq = sq + ((dx >> min_j) << (i + min_j + 1u - 19u));
+            }
+        }
+    }
+    return sq;
 }
 
-fn sin_exact(x: f32) -> f32 {
-    if bitcast<u32>(x) > 0x7f7fffffu && bitcast<u32>(-x) > 0x7f7fffffu {
-        return 0.0;
+fn mufu_sin_quadrant_rtx4090(t23: u32) -> u32 {
+    if t23 == 0u {
+        return 0u;
     }
-    if abs(x) > 1.0e8 {
-        return 0.0;
+    let seg = t23 >> 17u;
+    let dx = t23 & 0x0001ffffu;
+    let c0 = MUFU_C0[seg];
+    let c12 = MUFU_C1_C2[seg];
+    let c1 = c12 >> 16u;
+    let c2 = c12 & 0xffffu;
+    let sq = sfu_sq_k19(dx);
+    let c0_hi = c0 >> 4u;
+    let c0_lo = (c0 & 0xfu) << 12u;
+    let p1 = c1 * dx;
+    let p1_hi = p1 >> 16u;
+    let p1_lo = p1 & 0xffffu;
+    let p2 = c2 * sq;
+    let p2_hi = p2 >> 16u;
+    let p2_lo = p2 & 0xffffu;
+    let sum_lo = c0_lo + p1_lo;
+    let sum_hi = c0_hi + p1_hi + (sum_lo >> 16u);
+    let sum_lo_16 = sum_lo & 0xffffu;
+    let borrow = select(0u, 1u, sum_lo_16 < p2_lo);
+    let acc_lo = (sum_lo_16 + (borrow << 16u)) - p2_lo;
+    let acc_hi = sum_hi - p2_hi - borrow;
+    if acc_hi == 0u && acc_lo == 0u {
+        return 0u;
     }
-    let k = floor(unfused1(unfused1(x * INV_PIO2) + 0.5));
-    let p0 = two_prod(k, PIO2_0);
-    let r0 = two_sum(x, -p0.x);
-    let r1 = unfused1(r0.y - p0.y);
-    let p1 = two_prod(k, PIO2_1);
-    let r2 = two_sum(r0.x, -p1.x);
-    let r3 = unfused1(unfused1(r1 + r2.y) - p1.y);
-    let r = unfused1(unfused1(r2.x + r3) - unfused1(k * PIO2_2));
-    let r2_sq = unfused1(r * r);
-    let q = i32(k) & 3;
-    var val: f32;
-    if (q & 1) == 0 {
-        var s = SIN_C9;
-        s = unfused1(unfused1(s * r2_sq) + SIN_C7);
-        s = unfused1(unfused1(s * r2_sq) + SIN_C5);
-        s = unfused1(unfused1(s * r2_sq) + SIN_C3);
-        val = unfused1(r + unfused1(unfused1(r * r2_sq) * s));
+    let bit_len = select(16u + (32u - countLeadingZeros(acc_hi)), 32u - countLeadingZeros(acc_lo), acc_hi == 0u);
+    let exp = bit_len + 89u;
+    var mant: u32;
+    if bit_len >= 24u {
+        let sh = bit_len - 24u;
+        mant = (acc_hi << (16u - sh)) | (acc_lo >> sh);
     } else {
-        var c = COS_C8;
-        c = unfused1(unfused1(c * r2_sq) + COS_C6);
-        c = unfused1(unfused1(c * r2_sq) + COS_C4);
-        c = unfused1(unfused1(c * r2_sq) + COS_C2);
-        val = unfused1(1.0 + unfused1(r2_sq * c));
+        mant = ((acc_hi << 16u) | acc_lo) << (24u - bit_len);
     }
-    if (q & 2) != 0 {
-        return -val;
+    return (exp << 23u) | (mant & 0x007fffffu);
+}
+
+fn mufu_sin_rtx4090(theta: f32) -> f32 {
+    let raw = bitcast<u32>(theta);
+    let sign_bit = raw & 0x80000000u;
+    let ax_bits = raw & 0x7fffffffu;
+    let exp_x = ax_bits >> 23u;
+    if exp_x == 0u || exp_x == 0xffu {
+        if exp_x == 0u {
+            return bitcast<f32>(sign_bit);
+        }
+        return 0.0;
     }
-    return val;
+    let sig_x = (ax_bits & 0x007fffffu) | 0x00800000u;
+    let x_hi = sig_x >> 12u;
+    let x_lo = sig_x & 0xfffu;
+    let p0 = x_lo * 0x0983u;
+    let p1 = x_hi * 0x0983u + x_lo * 0x0a2fu + (p0 >> 12u);
+    let p2 = x_hi * 0x0a2fu + (p1 >> 12u);
+    var sig_p: u32;
+    var exp_p: i32;
+    if (p2 >> 23u) != 0u {
+        sig_p = p2;
+        exp_p = i32(exp_x) - 129;
+    } else {
+        sig_p = (p2 << 1u) | ((p1 >> 11u) & 1u);
+        exp_p = i32(exp_x) - 130;
+    }
+    if exp_p >= 23 {
+        return bitcast<f32>(sign_bit);
+    }
+    let shift = exp_p + 2;
+    var u25 = 0u;
+    if shift >= 0 {
+        u25 = (sig_p << u32(shift)) & 0x01ffffffu;
+    } else if shift > -24 {
+        u25 = (sig_p >> u32(-shift)) & 0x01ffffffu;
+    }
+    let q = u25 >> 23u;
+    let t23 = u25 & 0x007fffffu;
+    let folded = select(t23, t23 ^ 0x007fffffu, (q & 1u) != 0u);
+    let mag_bits = mufu_sin_quadrant_rtx4090(folded);
+    let out_sign = sign_bit ^ ((q & 2u) << 30u);
+    return bitcast<f32>(out_sign | mag_bits);
 }
 
 fn corner_spatial(i: i32, j: i32) -> vec3<f32> {
     let xf = f32(i);
     let yf = f32(j);
-    let dt = fma_exact(DOT_U_X, xf, unfused1(DOT_U_Y * yf));
+    let dt = fma_exact(DOT_U_Y, yf, unfused1(DOT_U_X * xf));
     let q = floor(unfused1(dt * INV_PI_5DEC));
     let sn = fma_exact(-PI_5DEC, q, dt);
-    let sv = sin_exact(unfused1(E_5DEC * sn));
-    let raw = unfused1(M_U * sv);
-    let u_val = fract_exact(unfused1(fract_exact(raw) + SQRT3_FRAC_5DEC));
-    let dx = fma_exact(DOT_X_Y, yf, unfused1(DOT_X_X * xf));
-    let dy = fma_exact(DOT_Y_Y, yf, unfused1(DOT_Y_X * xf));
-    return vec3<f32>(u_val, dx, dy);
+    let sv = mufu_sin_rtx4090(unfused1(E_5DEC * sn));
+    let u_val = fract_exact(fma_exact(M_U, sv, SQRT3_5DEC));
+    return vec3<f32>(u_val, xf, yf);
 }
 
 fn grad_from_spatial(spatial: vec3<f32>, params: vec3<f32>) -> vec2<f32> {
-    let sx = sin_exact(unfused1(params.x * spatial.y));
-    let sy = sin_exact(unfused1(params.y * spatial.z));
-    let mx = unfused1(M0_X + unfused1(unfused1(ALPHA * params.z) * spatial.x));
-    let my = unfused1(M0_Y + unfused1(params.z * spatial.x));
-    let hx = fract_prod(mx, sx);
-    let hy = fract_prod(my, sy);
+    let u_val = spatial.x;
+    let xf = spatial.y;
+    let yf = spatial.z;
+    let h1 = params.x;
+    let h2 = params.y;
+    let h_scalar = params.z;
+    let kx_x = unfused1(DOT_X_X * h1);
+    let kx_y = unfused1(DOT_X_Y * h1);
+    let dot_x = fma_exact(kx_y, yf, unfused1(kx_x * xf));
+    let tx = unfused1(unfused1(dot_x * 0.25) * 0.25);
+    let ky_x = unfused1(DOT_Y_X * h2);
+    let ky_y = unfused1(DOT_Y_Y * h2);
+    let dot_y = fma_exact(ky_y, yf, unfused1(ky_x * xf));
+    let ty = unfused1(unfused1(dot_y * 0.25) * 0.25);
+    let sx = mufu_sin_rtx4090(tx);
+    let sy = mufu_sin_rtx4090(ty);
+    let hu = unfused1(h_scalar * u_val);
+    let mx = unfused1(unfused1(unfused1(hu * PHI_5DEC) + OFFSET_X) + BASE_312);
+    let my = unfused1(unfused1(unfused1(hu * INV_PHI_5DEC) + OFFSET_Y) + BASE_312);
+    let hx = fract_exact(unfused1(mx * sx));
+    let hy = fract_exact(unfused1(my * sy));
     let vx = unfused1(unfused1(2.0 * hx) - 1.0);
     let vy = unfused1(unfused1(2.0 * hy) - 1.0);
     return normalize_exact(vx, vy);

@@ -11,7 +11,7 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::import_fig;
 use akort_design::limits::RequestMemoryBudget;
-use akort_design::raster::exact::noise_field::{with_noise_and_texture_enabled, with_seed_numbers};
+use akort_design::raster::exact::noise_field::with_noise_and_texture_enabled;
 use akort_design::raster::gpu::device::GpuContext;
 use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend, export_svg_with_budget};
 use akort_design::text_icons::CosmicTextShaper;
@@ -215,6 +215,30 @@ fn extreme_values_emit_diagnostics_and_stay_byte_exact_cpu_gpu() {
                 "NoiseEffectApproximated",
             ),
             (
+                "noise-seed-above-2-24",
+                noise_fx(
+                    "MULTITONE",
+                    [2.0, 2.0],
+                    0.5,
+                    black,
+                    1.0,
+                    Some((1_u64 << 24) + 1),
+                ),
+                "NoiseEffectClamped",
+            ),
+            (
+                "noise-seed-u32-max",
+                noise_fx(
+                    "MONOTONE",
+                    [2.0, 2.0],
+                    0.5,
+                    black,
+                    1.0,
+                    Some(u64::from(u32::MAX)),
+                ),
+                "NoiseEffectClamped",
+            ),
+            (
                 "tex-radius-neg",
                 texture_fx([4.0, 4.0], -5.0, false, None),
                 "NoiseEffectClamped",
@@ -276,66 +300,60 @@ fn seed_zero_emits_approximation_diagnostic_once_per_effect() {
     if !require_gpu_or_skip("seed_zero_emits_approximation_diagnostic_once_per_effect") {
         return;
     }
-    let synthetic_seed0: Vec<(u32, u32, [f32; 3])> = (0..4_u32)
-        .flat_map(|s| (0..3_u32).map(move |oct| (s, oct, [0.25, 0.5, 0.1 + 0.05 * oct as f32])))
-        .collect();
-    with_seed_numbers(&synthetic_seed0, || {
-        with_noise_and_texture_enabled(true, || {
-            let mut n1 = filled(
-                "n1",
-                NodeKind::Rectangle,
-                [4.0, 4.0, 24.0, 24.0],
-                [0.4, 0.5, 0.6, 1.0],
+    with_noise_and_texture_enabled(true, || {
+        let mut n1 = filled(
+            "n1",
+            NodeKind::Rectangle,
+            [4.0, 4.0, 24.0, 24.0],
+            [0.4, 0.5, 0.6, 1.0],
+        );
+        n1.effects.push(noise_fx(
+            "MONOTONE",
+            [2.0, 2.0],
+            0.5,
+            ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            1.0,
+            Some(0),
+        ));
+        n1.effects.push(texture_fx([4.0, 4.0], 4.0, true, Some(0)));
+        let mut n2 = filled(
+            "n2",
+            NodeKind::Rectangle,
+            [32.0, 4.0, 24.0, 24.0],
+            [0.6, 0.4, 0.3, 1.0],
+        );
+        n2.effects.push(noise_fx(
+            "MULTITONE",
+            [2.0, 2.0],
+            0.5,
+            ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            1.0,
+            None,
+        ));
+        let scene = Scene::board(64.0, 32.0, vec![n1, n2]);
+        let (gpu, cpu) = assert_parity("seed0-approx-diag", &scene);
+        let approx_gpu: Vec<_> = gpu
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "NoiseEffectApproximated")
+            .collect();
+        let approx_cpu: Vec<_> = cpu
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "NoiseEffectApproximated")
+            .collect();
+        assert_eq!(
+            approx_gpu.len(),
+            3,
+            "expected 1 NoiseEffectApproximated per effect (3 total), got {approx_gpu:?}"
+        );
+        assert_eq!(approx_cpu.len(), 3, "CPU mismatch: {approx_cpu:?}");
+        for d in approx_gpu.into_iter().chain(approx_cpu) {
+            assert!(
+                d.message.contains("Figma's formula") && d.message.contains("given card"),
+                "unexpected approximation message: {d:?}"
             );
-            n1.effects.push(noise_fx(
-                "MONOTONE",
-                [2.0, 2.0],
-                0.5,
-                ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-                1.0,
-                Some(0),
-            ));
-            n1.effects.push(texture_fx([4.0, 4.0], 4.0, true, Some(0)));
-            let mut n2 = filled(
-                "n2",
-                NodeKind::Rectangle,
-                [32.0, 4.0, 24.0, 24.0],
-                [0.6, 0.4, 0.3, 1.0],
-            );
-            n2.effects.push(noise_fx(
-                "MULTITONE",
-                [2.0, 2.0],
-                0.5,
-                ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-                1.0,
-                None,
-            ));
-            let scene = Scene::board(64.0, 32.0, vec![n1, n2]);
-            let (gpu, cpu) = assert_parity("seed0-approx-diag", &scene);
-            let approx_gpu: Vec<_> = gpu
-                .diagnostics
-                .iter()
-                .filter(|d| d.code == "NoiseEffectApproximated")
-                .collect();
-            let approx_cpu: Vec<_> = cpu
-                .diagnostics
-                .iter()
-                .filter(|d| d.code == "NoiseEffectApproximated")
-                .collect();
-            assert_eq!(
-                approx_gpu.len(),
-                3,
-                "expected 1 NoiseEffectApproximated per effect (3 total), got {approx_gpu:?}"
-            );
-            assert_eq!(approx_cpu.len(), 3, "CPU mismatch: {approx_cpu:?}");
-            for d in approx_gpu.into_iter().chain(approx_cpu) {
-                assert!(
-                    d.message.contains("few pixels in a hundred")
-                        && d.message.contains("64 lattice cells"),
-                    "unexpected approximation message: {d:?}"
-                );
-            }
-        });
+        }
     });
 }
 

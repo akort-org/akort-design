@@ -271,13 +271,7 @@ impl CpuTinySkiaBackend<'_> {
             opacity: spec.opacity,
             blend_mode: spec.blend_mode,
         };
-        let needed_channels =
-            if spec.kind == crate::raster::exact::noise_field::NoiseKind::Multitone {
-                4
-            } else {
-                3
-            };
-        let (source, _) = NoiseGradientSource::for_seed(spec.seed, needed_channels);
+        let source = NoiseGradientSource::for_seed(spec.seed);
         let source = &source;
         let rounding = self.rounding;
         let width = target.width();
@@ -540,7 +534,7 @@ impl CpuTinySkiaBackend<'_> {
         };
 
         let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
-        let (source, _) = NoiseGradientSource::for_seed(spec.seed, 2);
+        let source = NoiseGradientSource::for_seed(spec.seed);
         let source = &source;
         let stride = width as usize;
         let sw = src_size[0] as i32;

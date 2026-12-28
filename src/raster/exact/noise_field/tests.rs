@@ -16,75 +16,92 @@ fn switch_is_off_by_default_and_scoped_guard_restores() {
 }
 
 #[test]
-fn committed_seed_numbers_returns_none_and_hook_resolves_seed_plus_channel() {
-    for s in [0, 1, 2, 3, 4, 100] {
-        for oct in 0..NOISE_OCTAVES as u32 {
-            assert_eq!(
-                seed_numbers(s, oct),
-                None,
-                "committed code must not embed measured seed numbers"
-            );
+fn seed_law_matches_lead_check_and_handles_large_seeds_above_2_24() {
+    // Verify exact CPU FMA matches IEEE f32::mul_add bit-for-bit on SPEC values and edge cases.
+    for &(a, b, c) in &[
+        (0.0_f32, 91.3458, 12.345),
+        (1.0, 91.3458, 69.468),
+        (100.0, 91.3458, 126.591),
+        (2133.0, 91.3458, 12.345),
+        (16_777_216.0, 91.3458, 12.345),
+        (1.000_000_1, 1.000_000_1, -1.0),
+    ] {
+        assert_eq!(
+            fma_cpu_f32(a, b, c).to_bits(),
+            a.mul_add(b, c).to_bits(),
+            "fma_cpu_f32 mismatch for ({a}, {b}, {c})"
+        );
+    }
+
+    // Verify lead_check.py values for seed 2133, layer 0 on both Variant A and Variant B.
+    let a = seed_layer_params(2133, 0, ReferenceSineVariant::OneStepCycleReduction);
+    let b = seed_layer_params(2133, 0, ReferenceSineVariant::Exact);
+    assert!((a.h - 0.406).abs() < 0.001, "variant A H={}", a.h);
+    assert!((a.h1 - 0.789).abs() < 0.001, "variant A h1={}", a.h1);
+    assert!((a.h2 - 0.367).abs() < 0.001, "variant A h2={}", a.h2);
+    assert!((b.h - 0.699).abs() < 0.001, "variant B H={}", b.h);
+    assert!((b.h1 - 0.775).abs() < 0.001, "variant B h1={}", b.h1);
+    assert!((b.h2 - 0.234).abs() < 0.001, "variant B h2={}", b.h2);
+
+    // Reference sine matches f64 math within 0-1 ULP across both variants.
+    let inv_tau = f32::from_bits(0x3e22_f983);
+    for &theta in &[
+        0.0_f32, 12.345, 69.468, 126.591, 254.7, 433.2, 194_852.94, 1.0e7,
+    ] {
+        let got_b = reference_sine(theta, ReferenceSineVariant::Exact);
+        let want_b = f64::from(theta).sin() as f32;
+        assert!(
+            got_b.to_bits().abs_diff(want_b.to_bits()) <= 1,
+            "variant B mismatch at {theta}: got={got_b} want={want_b}"
+        );
+        let turns = theta * inv_tau;
+        let frac = turns - turns.floor();
+        let got_a = reference_sine(theta, ReferenceSineVariant::OneStepCycleReduction);
+        let want_a = (std::f64::consts::TAU * f64::from(frac)).sin() as f32;
+        assert!(
+            got_a.to_bits().abs_diff(want_a.to_bits()) <= 1,
+            "variant A mismatch at {theta}: got={got_a} want={want_a}"
+        );
+    }
+
+    // Above 2^24: S = seed + ch rounds in f32 (S=2^24 and S=2^24+1 collide), stays finite and deterministic.
+    let hi = NoiseGradientSource::for_seed(MAX_EXACT_SEED_F32 as u32);
+    assert_eq!(hi.params[0], hi.params[1]);
+    let max_seed = NoiseGradientSource::for_seed(u32::MAX);
+    for ch in &max_seed.params {
+        for oct in ch {
+            assert!(oct.iter().all(|v| v.is_finite()));
         }
     }
 
-    // Synthetic test triples (not measured values) verifying S = seed + ch and unknown-seed fallback.
-    let entries: Vec<(u32, u32, [f32; 3])> = (0..5_u32)
-        .flat_map(|s| {
-            (0..3_u32).map(move |oct| {
-                (
-                    s,
-                    oct,
-                    [
-                        ((s * 31 + oct * 17 + 11) % 255 + 1) as f32 / 256.0,
-                        ((s * 73 + oct * 41 + 19) % 1023 + 1) as f32 / 1024.0,
-                        0.05 + 0.03 * (s * 3 + oct) as f32,
-                    ],
-                )
-            })
-        })
-        .collect();
+    let diag = noise_approximated_diag("noise effect", None);
+    assert_eq!(diag.code, "NoiseEffectApproximated");
+    assert!(diag.message.contains("Figma's formula"));
 
-    with_seed_numbers(&entries, || {
-        let (s0, r0) = NoiseGradientSource::for_seed(0, 4);
-        assert_eq!(r0, SeedResolution::Exact);
-        let d0 = r0.diagnostic("noise effect", None);
-        assert_eq!(d0.code, "NoiseEffectApproximated");
-        assert!(
-            d0.message.contains("few pixels in a hundred")
-                && d0.message.contains("64 lattice cells"),
-            "unexpected seed 0 approximation message: {d0:?}"
-        );
-        let (s1, r1) = NoiseGradientSource::for_seed(1, 4);
-        assert_eq!(r1, SeedResolution::Exact);
-        // S = seed + ch: seed 0 channel G/B/A equals seed 1 channel R/G/B identically.
-        for oct in 0..NOISE_OCTAVES as u32 {
-            for j in [-129, -1, 0, 1, 129] {
-                for i in [-129, -1, 0, 1, 129] {
-                    assert_eq!(s0.grad(i, j, CH_G, oct), s1.grad(i, j, CH_R, oct));
-                    assert_eq!(s0.grad(i, j, CH_B, oct), s1.grad(i, j, CH_G, oct));
-                    assert_eq!(s0.grad(i, j, CH_A, oct), s1.grad(i, j, CH_B, oct));
-                }
-            }
-        }
-        // Unknown seed falls back to seed 0 and emits a diagnostic naming the seed.
-        let (s7, r7) = NoiseGradientSource::for_seed(7, 4);
-        assert_eq!(r7, SeedResolution::UnknownSeedUsingSeedZero(7));
-        assert_eq!(s7, s0);
-        let diag = r7.diagnostic("noise effect", None);
-        assert!(
-            diag.message.contains("7"),
-            "diagnostic must name seed: {diag:?}"
-        );
-        assert!(
-            diag.message.contains("seed 0"),
-            "diagnostic must note seed 0 fallback: {diag:?}"
-        );
-    });
+    // Variant C (RTX 4090 MUFU.SIN) is default, odd bit-for-bit, finite, and zero once turns >= 2^23.
+    assert_eq!(DEFAULT_REFERENCE_SINE, ReferenceSineVariant::Rtx4090Mufu);
+    assert_eq!(rtx4090_sin::mufu_sin_rtx4090(0.0).to_bits(), 0);
+    assert_eq!(
+        rtx4090_sin::mufu_sin_rtx4090(-0.0).to_bits(),
+        (-0.0_f32).to_bits()
+    );
+    for &theta in &[1.0e-7_f32, 0.5, 12.345, 69.468, 126.591, 194_852.94, 1.0e7] {
+        let pos = rtx4090_sin::mufu_sin_rtx4090(theta);
+        let neg = rtx4090_sin::mufu_sin_rtx4090(-theta);
+        assert_eq!(pos.to_bits(), (-neg).to_bits(), "odd symmetry at {theta}");
+        assert!(pos.is_finite() && pos.abs() <= 1.0);
+    }
+    // At theta = 6.0e7, turns = theta / (2*pi) > 2^23, so fract(turns) = 0 and MUFU.SIN returns 0.
+    assert_eq!(rtx4090_sin::mufu_sin_rtx4090(6.0e7_f32), 0.0);
+    let c0 = seed_layer_params(0, 0, ReferenceSineVariant::Rtx4090Mufu);
+    assert!(
+        c0.h >= 0.0 && c0.h < 1.0 && c0.h1 >= 0.0 && c0.h1 < 1.0 && c0.h2 >= 0.0 && c0.h2 < 1.0
+    );
 }
 
 #[test]
 fn formula_gradients_are_unit_origin_is_diag_and_non_periodic() {
-    let (src, _) = NoiseGradientSource::for_seed(0, 4);
+    let src = NoiseGradientSource::for_seed(0);
     assert_eq!(src.grad(0, 0, CH_R, 0), normalize_exact(-1.0, -1.0));
     // Must not wrap modulo 128 like the old placeholder table did.
     assert_ne!(src.grad(1, 0, CH_R, 0), src.grad(129, 0, CH_R, 0));
@@ -137,7 +154,7 @@ fn portable_fma_and_sin_match_double_precision_closely() {
 
 #[test]
 fn perlin_vanishes_at_integer_lattice_points_and_stays_bounded() {
-    let (src, _) = NoiseGradientSource::for_seed(0, 4);
+    let src = NoiseGradientSource::for_seed(0);
     for ch in 0..NOISE_CHANNELS as u32 {
         for j in -4..=4 {
             for i in -4..=4 {
@@ -183,7 +200,7 @@ fn coord_map_is_translation_invariant_like_nz_twin() {
 
 #[test]
 fn thresholds_obey_duo_mono_identity_and_density_monotonicity() {
-    let (src, _) = NoiseGradientSource::for_seed(0, 4);
+    let src = NoiseGradientSource::for_seed(0);
     let black = ColorRgba::new(0.0, 0.0, 0.0, 1.0);
     let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
     let mono = NoiseEvalParams {
@@ -232,7 +249,7 @@ fn thresholds_obey_duo_mono_identity_and_density_monotonicity() {
 
 #[test]
 fn lattice_extents_stay_exact_and_safe_at_extremes() {
-    let (src, _) = NoiseGradientSource::for_seed(0, 4);
+    let src = NoiseGradientSource::for_seed(0);
     for coord in [
         0.0,
         1_048_576.0_f32 + 0.25,
@@ -304,4 +321,22 @@ fn lattice_clamp_detector_flags_512_at_min_size_and_unclipped_texture_reach() {
     let diag = noise_lattice_clamped_diag("noise effect");
     assert_eq!(diag.code, "NoiseEffectClamped");
     assert!(diag.message.contains("lattice"));
+}
+
+#[test]
+fn closed_form_seed_law_distinct_seeds_and_channel_shift_without_hook() {
+    let s0 = NoiseGradientSource::for_seed(0);
+    let s1 = NoiseGradientSource::for_seed(1);
+    let s7 = NoiseGradientSource::for_seed(7);
+    assert_ne!(s0, s1, "seed 1 must not fall back to seed 0");
+    assert_ne!(s0, s7, "seed 7 must not fall back to seed 0");
+    for oct in 0..NOISE_OCTAVES as u32 {
+        for j in [-17, -1, 1, 17] {
+            for i in [-17, -1, 1, 17] {
+                assert_eq!(s0.grad(i, j, CH_G, oct), s1.grad(i, j, CH_R, oct));
+                assert_eq!(s0.grad(i, j, CH_B, oct), s1.grad(i, j, CH_G, oct));
+                assert_eq!(s0.grad(i, j, CH_A, oct), s1.grad(i, j, CH_B, oct));
+            }
+        }
+    }
 }

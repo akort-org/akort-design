@@ -155,12 +155,7 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         0.0
     };
     let blend = blend_id(spec.blend_mode, session.rounding);
-    let needed_channels = if spec.kind == NoiseKind::Multitone {
-        4
-    } else {
-        3
-    };
-    let (source, _) = NoiseGradientSource::for_seed(spec.seed, needed_channels);
+    let source = NoiseGradientSource::for_seed(spec.seed);
     let seed_params = source.uniform_params(4);
     let uniform = upload_uniform(session, NOISE_UNIFORM_BYTES, |out| {
         out.write_i32(origin[0])?;
@@ -310,7 +305,7 @@ pub fn draw_textured_layer(
     let src_export_view = view_of(&src_export);
 
     let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
-    let (source, _) = NoiseGradientSource::for_seed(spec.seed, 2);
+    let source = NoiseGradientSource::for_seed(spec.seed);
     let seed_params = source.uniform_params(2);
     let uniform = upload_uniform(session, TEXTURE_UNIFORM_BYTES, |out| {
         out.write_i32(dest_origin[0])?;

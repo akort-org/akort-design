@@ -10,6 +10,7 @@ use crate::raster::{
     TextPaintPlan, first_solid_fill_color, plan_text_paint, run_own_color, run_style_for_cluster,
     text_paint_diagnostics, tint_svg_current_color,
 };
+use crate::text_icons::unknown_icon_message;
 
 use super::SvgExportContext;
 use super::xml_util::{
@@ -191,7 +192,7 @@ impl<'a> SvgExportContext<'a> {
             self.push_diagnostic_dedup(CapabilityDiagnostic {
                 code: "UnknownIconName".to_owned(),
                 node_id: Some(node.id.as_str().to_owned()),
-                message: format!("unknown icon `{name}`"),
+                message: unknown_icon_message(name, self.icons),
             });
             return Ok(());
         };

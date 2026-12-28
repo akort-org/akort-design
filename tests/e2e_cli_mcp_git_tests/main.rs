@@ -5,6 +5,7 @@ mod check_and_build;
 mod cli_mcp;
 mod git_recover;
 mod grouped_warnings;
+mod icons;
 mod render_batch;
 
 use std::collections::BTreeMap;

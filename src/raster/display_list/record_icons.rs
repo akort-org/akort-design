@@ -13,6 +13,7 @@ use crate::ir::{
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{first_solid_fill_color, tint_svg_current_color};
+use crate::text_icons::unknown_icon_message;
 
 use super::record_ctx::{RecordContext, constant_color};
 use super::{
@@ -59,7 +60,8 @@ pub(crate) fn record_icon_node(
         );
     };
     let Some(raw_svg) = ctx.icons.resolve_svg(name) else {
-        return ctx.emit_diag("UnknownIconName", node_id, format!("unknown icon `{name}`"));
+        let message = unknown_icon_message(name, ctx.icons);
+        return ctx.emit_diag("UnknownIconName", node_id, message);
     };
     let tint = first_solid_fill_color(node).unwrap_or_default();
     let tinted_svg = tint_svg_current_color(raw_svg, tint);

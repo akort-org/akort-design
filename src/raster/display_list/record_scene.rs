@@ -792,7 +792,7 @@ fn record_node_content(
         let inner = shadows.split_off(drop_shadows);
         settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
         if falls_into_strokes {
-            settle_shadows_in_strokes(ctx, node, source, &inner)?;
+            settle_shadows_in_strokes(ctx, node, caster, source, (size, world_ts), &inner)?;
             noise::close_surface_effects(ctx, &surface_effects)?;
             return Ok(());
         }

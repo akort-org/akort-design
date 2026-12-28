@@ -28,6 +28,10 @@ pub(super) fn check_source(dl: &DisplayList, source: &EffectSource) -> DesignRes
             path_data(dl, *path).map(|_| ())
         }
         EffectSource::Boolean(id) => boolean_expr(dl, *id).map(|_| ()),
+        EffectSource::SpreadBoolean { own, cast } => {
+            boolean_expr(dl, *own)?;
+            boolean_expr(dl, *cast).map(|_| ())
+        }
         EffectSource::SpreadPath {
             path, spread_path, ..
         } => {

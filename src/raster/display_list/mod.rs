@@ -2,6 +2,7 @@ mod backdrop;
 mod charge;
 mod constant_paint;
 mod direct_images;
+mod effect_source;
 #[cfg(test)]
 mod effect_source_tests;
 mod fading_fills;
@@ -24,6 +25,7 @@ mod rounded_rects;
 
 pub(in crate::raster) use backdrop::{Backdrop, Cut, Reach};
 pub(crate) use constant_paint::straight_color;
+pub use effect_source::EffectSource;
 pub(in crate::raster) use fading_fills::FadingFill;
 pub use inline_image::InlineImage;
 pub use noise::{NoiseSpec, TextureSpec};
@@ -139,70 +141,6 @@ pub enum BooleanExpr {
         op: BooleanOp,
         children: Vec<BooleanExpr>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum EffectSource {
-    Path {
-        path: PathId,
-        fill_rule: PathFillRule,
-        transform: Transform2D,
-    },
-    /// A rectangle with four equal corners, whose shadow has a closed form.
-    ///
-    /// `rect` and `radius` cast it and already hold the command's `spread`, which then only sizes regions.
-    RoundRect {
-        /// The node's own outline without spread, which hides a drop shadow and clips an inner one.
-        path: PathId,
-        /// `[x0, y0, x1, y1]` in the space of `path`, not rounded; without area where the spread leaves nothing.
-        rect: [f32; 4],
-        /// Limited by `clamp_corner_radii` before the spread; 0 for square corners.
-        radius: f32,
-        /// Whether the node is an ellipse, whose inner shadow Figma dithers otherwise than that of a rectangle of this form.
-        is_circle: bool,
-        fill_rule: PathFillRule,
-        transform: Transform2D,
-    },
-    Boolean(BooleanId),
-    /// A round shape whose spread is a shape of its own, because growing coverage would square its corners.
-    ///
-    /// `spread_path` already holds the command's `spread`, which then only sizes regions.
-    SpreadPath {
-        path: PathId,
-        spread_path: PathId,
-        fill_rule: PathFillRule,
-        transform: Transform2D,
-    },
-}
-
-impl EffectSource {
-    /// What casts the shadow, and what the node itself covers.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn cast_and_own(self) -> (Self, Self) {
-        let Self::SpreadPath {
-            path,
-            spread_path,
-            fill_rule,
-            transform,
-        } = self
-        else {
-            return (self, self);
-        };
-        let of = |path| Self::Path {
-            path,
-            fill_rule,
-            transform,
-        };
-        (of(spread_path), of(path))
-    }
-
-    /// The part of `spread` that the casting shape does not hold: with hard edges its coverage still has to grow by it, and a blurred shadow is drawn without it, which is reported.
-    pub(crate) fn kernel_spread(self, spread: f32) -> f32 {
-        match self {
-            Self::Path { .. } | Self::RoundRect { .. } | Self::Boolean(_) => spread,
-            Self::SpreadPath { .. } => 0.0,
-        }
-    }
 }
 
 /// Blurs the canvas behind the path, and reads no pixel outside its box or the open clips of the list.

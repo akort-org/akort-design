@@ -260,6 +260,14 @@ impl<'d> Outlines<'d> {
                 })?;
                 return self.boolean(expr, 0);
             }
+            EffectSource::SpreadBoolean { own, cast } => {
+                let id = if casts { cast } else { own };
+                let expr = self.dl.boolean(id).ok_or_else(|| {
+                    let message = format!("display list has no boolean expression {}", id.0);
+                    DesignError::Internal(message)
+                })?;
+                return self.boolean(expr, 0);
+            }
         };
         // A spread grows an ellipse to another one.
         let is_ellipse = |path| self.dl.rounded_rect(path).is_some_and(|r| r.is_ellipse());

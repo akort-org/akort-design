@@ -33,7 +33,7 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
     let spread = shadow.source.kernel_spread(shadow.spread);
     let spread = scaled_effect_i64(spread, scale, i64::from(width.max(height)));
     let offset = match shadow.source {
-        EffectSource::Boolean(_) => shadow
+        EffectSource::Boolean(_) | EffectSource::SpreadBoolean { .. } => shadow
             .offset
             .map(|v| scaled_effect_i64(v, scale, MAX_OFFSET_PX) as f64),
         EffectSource::Path { .. }
@@ -99,7 +99,9 @@ fn hard_outlines(source: EffectSource) -> Option<[ShadowOutline; 2]> {
             transform,
             ..
         } => Some((path, fill_rule, transform)),
-        EffectSource::SpreadPath { .. } | EffectSource::Boolean(_) => None,
+        EffectSource::SpreadPath { .. }
+        | EffectSource::Boolean(_)
+        | EffectSource::SpreadBoolean { .. } => None,
     };
     let (cast, own) = source.cast_and_own();
     Some([outline(cast)?, outline(own)?])

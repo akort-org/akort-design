@@ -879,7 +879,7 @@ pub fn source_canvas_bounds(
             let canvas_ts = session.canvas_ts(transform)?;
             Ok(canvas_path_bounds(path_data(dl, path)?.cubic(), &canvas_ts))
         }
-        EffectSource::Boolean(id) => {
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
             let bounds = boolean_extent(session, dl, id)?;
             Ok(
                 bounds
@@ -921,7 +921,7 @@ pub fn rasterize_source_alpha_mask(
             let mask_ts = mask_ts.cropped_at(region.origin);
             rasterize_path(session, path, fill_rule, &mask_ts, region.size)
         }
-        EffectSource::Boolean(id) => {
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
             let offset = offset.map(|v| v.round() as i32);
             let target = PixelRect::of_region(region);
             let wanted = target.shifted(offset.map(i32::saturating_neg));

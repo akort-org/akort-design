@@ -505,7 +505,9 @@ pub(super) fn box_of_silhouette(
         | EffectSource::SpreadPath {
             path, transform, ..
         } => leaf(path, &transform),
-        EffectSource::Boolean(id) => of(builder.boolean(id)?, &leaf),
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
+            of(builder.boolean(id)?, &leaf)
+        }
     }
 }
 

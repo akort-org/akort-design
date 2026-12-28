@@ -441,7 +441,7 @@ impl CpuTinySkiaBackend<'_> {
         let view = view.shifted(left, top);
         let shown = match blur.cut {
             None => region.localize(blur.shape()),
-            Some(EffectSource::Boolean(id)) => {
+            Some(EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. }) => {
                 let size = (mask.width(), mask.height());
                 let Some(coverage) = self.boolean_coverage(dl, id, view, size)? else {
                     return Ok(None);

@@ -427,6 +427,10 @@ impl<'l, 'b> Copier<'l, 'b> {
                         *spread_path = self.path(*spread_path)?;
                     }
                     EffectSource::Boolean(id) => *id = self.boolean(*id)?,
+                    EffectSource::SpreadBoolean { own, cast } => {
+                        *own = self.boolean(*own)?;
+                        *cast = self.boolean(*cast)?;
+                    }
                 }
             }
             PaintCmd::FillBoolean { bool_id, paint, .. }

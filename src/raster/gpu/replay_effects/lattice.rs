@@ -114,7 +114,7 @@ pub(super) fn draw_raster_shadow(
     };
     let own = match shadow.source {
         _ if shown == OwnSamples::All => None,
-        EffectSource::Boolean(id) => {
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
             let own = boolean_samples(session, draw, dl, id, Region::of(seen))?;
             if own.is_none() && shown == OwnSamples::Inside {
                 return Ok(true);

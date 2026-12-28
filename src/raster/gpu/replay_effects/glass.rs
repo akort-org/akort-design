@@ -278,7 +278,9 @@ impl Shown {
         spec: &BgBlurSpec,
     ) -> DesignResult<Option<Self>> {
         let (path, fill_rule, transform) = match spec.cut {
-            None | Some(EffectSource::Boolean(_)) => (spec.path, spec.fill_rule, spec.transform),
+            None | Some(EffectSource::Boolean(_) | EffectSource::SpreadBoolean { .. }) => {
+                (spec.path, spec.fill_rule, spec.transform)
+            }
             Some(
                 EffectSource::Path {
                     path,
@@ -302,10 +304,12 @@ impl Shown {
         let canvas_ts = session.canvas_ts(transform)?;
         let outline = session.flatten(path_data(dl, path)?, fill_rule, &canvas_ts)?;
         let mask = match spec.cut {
-            Some(EffectSource::Boolean(id)) => match boolean_over_frame(session, dl, id)? {
-                Some(mask) => Some(mask),
-                None => return Ok(None),
-            },
+            Some(EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. }) => {
+                match boolean_over_frame(session, dl, id)? {
+                    Some(mask) => Some(mask),
+                    None => return Ok(None),
+                }
+            }
             _ => None,
         };
         Ok((!outline.is_empty()).then_some(Self { outline, mask }))

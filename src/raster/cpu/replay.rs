@@ -728,6 +728,33 @@ impl CpuTinySkiaBackend<'_> {
                 let sources = [ShadowSource::Boolean(&moved), src];
                 return self.apply_shadow(surfaces, sources, spec, kind);
             }
+            EffectSource::SpreadBoolean { own, cast } => {
+                let size = surfaces.size();
+                let Some(coverage) = self.boolean_coverage(dl, own, view, size)? else {
+                    return Ok(());
+                };
+                let own_src = ShadowSource::Boolean(&coverage);
+                let spec = ShadowSpec {
+                    spread: source.kernel_spread(spec.spread),
+                    ..spec
+                };
+                if self.replay_raster_shadow(dl, surfaces, source, own_src, spec, kind)? {
+                    return Ok(());
+                }
+                let offset = spec
+                    .offset
+                    .map(|v| fractional_effect_offset(v, self.eff_scale));
+                let moved = self.moved_boolean_coverage(dl, cast, (view, offset), size)?;
+                let Some(moved) = moved else {
+                    return Ok(());
+                };
+                let spec = ShadowSpec {
+                    offset: [0.0; 2],
+                    ..spec
+                };
+                let sources = [ShadowSource::Boolean(&moved), own_src];
+                return self.apply_shadow(surfaces, sources, spec, kind);
+            }
         };
         let own = shape(dl, view, path, fill_rule, transform)?;
         if own.outline.is_empty() {

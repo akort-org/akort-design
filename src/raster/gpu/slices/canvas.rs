@@ -67,7 +67,12 @@ impl Canvas {
         else {
             return None;
         };
-        if has_lattice(*radius) && !matches!(source, EffectSource::Boolean(_)) {
+        if has_lattice(*radius)
+            && !matches!(
+                source,
+                EffectSource::Boolean(_) | EffectSource::SpreadBoolean { .. }
+            )
+        {
             return None;
         }
         let read = EDGE_SLACK.saturating_add(self.length(*spread));

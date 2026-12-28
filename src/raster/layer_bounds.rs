@@ -264,7 +264,9 @@ impl<'d> Scene<'d> {
 
     fn source(&mut self, source: &EffectSource) -> Extent {
         match source {
-            EffectSource::Boolean(id) => self.boolean(*id),
+            EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
+                self.boolean(*id)
+            }
             source => source_box(self.dl, source),
         }
     }

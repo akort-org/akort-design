@@ -13,7 +13,8 @@ use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{
-    BooleanExpr, EffectSource, FadingFill, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+    BooleanExpr, BooleanId, EffectSource, FadingFill, PaintCmd, PathData, PathFillRule, PathId,
+    ResolvedPaint,
 };
 use super::child_boxes::is_rect;
 use super::closed_form::{
@@ -545,16 +546,25 @@ pub(super) fn settle_stroked_shadows(
 pub(super) fn settle_shadows_in_strokes(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
+    caster: PaintedCaster,
     silhouette: EffectSource,
+    (size, transform): ([f32; 2], Transform2D),
     shadows: &[RecordedShadow],
 ) -> DesignResult<()> {
     for &RecordedShadow { command, effect } in shadows {
         let Some(shadow) = node.effects.get(effect).and_then(ShadowShape::of) else {
             continue;
         };
-        ctx.builder.set_shadow_source(command, silhouette)?;
         let spread = painted_spread(node, shadow.spread);
-        if spread != 0.0 {
+        let has_spread = spread.is_finite() && spread != 0.0;
+        let shrunk = if shadow.is_blurred() && has_spread && has_plain_strokes(node) {
+            spread_strokes_inner(ctx, node, caster, silhouette, (size, transform), -spread)?
+        } else {
+            None
+        };
+        let source = shrunk.unwrap_or(silhouette);
+        ctx.builder.set_shadow_source(command, source)?;
+        if has_spread && shrunk.is_none() {
             let drawn = if shadow.is_blurred() {
                 "is left out"
             } else {
@@ -567,7 +577,6 @@ pub(super) fn settle_shadows_in_strokes(
             ctx.emit_diag("ShadowSpreadApproximated", node.id.as_str(), message)?;
         }
         if shadow.is_blurred() {
-            // The strokes would have to shrink, for which there is no outline.
             ctx.builder.set_shadow_spread(command, 0.0)?;
         }
         if shadow.is_blurred() && !is_exact_radius(shadow.radius) {
@@ -575,6 +584,85 @@ pub(super) fn settle_shadows_in_strokes(
         }
     }
     Ok(())
+}
+
+fn source_as_boolean(
+    ctx: &mut RecordContext<'_>,
+    source: EffectSource,
+) -> DesignResult<Option<BooleanId>> {
+    match source {
+        EffectSource::Boolean(id) => Ok(Some(id)),
+        EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        } => Ok(Some(ctx.builder.push_boolean(BooleanExpr::Leaf {
+            path,
+            fill_rule,
+            transform,
+        })?)),
+        _ => Ok(None),
+    }
+}
+
+/// Shrinks or grows both edges of a stroke ring by `outset` (`-spread`) for a blurred inner shadow.
+fn spread_strokes_inner(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    caster: PaintedCaster,
+    silhouette: EffectSource,
+    (size, transform): ([f32; 2], Transform2D),
+    outset: f32,
+) -> DesignResult<Option<EffectSource>> {
+    let PaintedCaster::Strokes(reach) = caster else {
+        return Ok(None);
+    };
+    let outer_outset = reach.out + outset;
+    let hole_outset = -(reach.inside + outset);
+    if !(grows_whole(node)
+        && outer_outset.is_finite()
+        && hole_outset.is_finite()
+        && outer_outset.abs() <= MAX_SPREAD_OUTLINE)
+    {
+        return Ok(None);
+    }
+    let Some(own) = source_as_boolean(ctx, silhouette)? else {
+        return Ok(None);
+    };
+    let fill_rule = PathFillRule::NonZero;
+    let empty_leaf = |ctx: &mut RecordContext<'_>| -> DesignResult<BooleanId> {
+        let path = ctx.builder.push_path(PathData::empty())?;
+        ctx.builder.push_boolean(BooleanExpr::Leaf {
+            path,
+            fill_rule,
+            transform,
+        })
+    };
+    let cast = if reach.out + reach.inside + 2.0 * outset <= 0.0 {
+        empty_leaf(ctx)?
+    } else if let Some(outer) = grown_outline(ctx, node, size, outer_outset)? {
+        match grown_outline(ctx, node, size, hole_outset)? {
+            Some(hole) => {
+                let children = [outer, hole].map(|path| BooleanExpr::Leaf {
+                    path,
+                    fill_rule,
+                    transform,
+                });
+                ctx.builder.push_boolean(BooleanExpr::Combine {
+                    op: BooleanOp::Subtract,
+                    children: children.into(),
+                })?
+            }
+            None => ctx.builder.push_boolean(BooleanExpr::Leaf {
+                path: outer,
+                fill_rule,
+                transform,
+            })?,
+        }
+    } else {
+        empty_leaf(ctx)?
+    };
+    Ok(Some(EffectSource::SpreadBoolean { own, cast }))
 }
 
 /// The closed form of a filled rectangle that solid strokes make larger, and its spread.

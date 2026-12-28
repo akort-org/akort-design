@@ -88,3 +88,54 @@ fn a_shadow_without_a_spread_knows_the_one_gradient_that_casts_it() {
     root.fills.push(fill);
     assert_eq!(fading(&root), (None, 1));
 }
+
+#[test]
+fn blurred_inner_shadow_spread_in_strokes_shrinks_the_ring_without_approximation() {
+    let inner = |radius, spread| Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::InnerShadow {
+            color: ColorRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.6,
+            },
+            offset_x: 3.0,
+            offset_y: 4.0,
+            radius,
+            spread,
+        },
+    };
+    let make = |kind, align, spread| {
+        let mut node = shadowed(kind, &[]);
+        node.fills.clear();
+        node.strokes = vec![Stroke {
+            paint: solid(1.0),
+            weight: 12.0,
+            align,
+            ..Stroke::default()
+        }];
+        node.effects = vec![inner(8.0, spread)];
+        record(vec![node])
+    };
+    for kind in [NodeKind::RoundedRectangle, NodeKind::Ellipse] {
+        for align in [StrokeAlign::Inside, StrokeAlign::Center] {
+            let base = make(kind, align, 0.0);
+            for spread in [3.0, -3.0, 6.0] {
+                let list = make(kind, align, spread);
+                let approx = list
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "ShadowSpreadApproximated")
+                    .count();
+                assert_eq!(approx, 0, "{kind:?} {align:?} spread={spread}");
+                assert_ne!(
+                    sources(&list)[0].0,
+                    sources(&base)[0].0,
+                    "{kind:?} {align:?} spread={spread} must change cast outline"
+                );
+            }
+        }
+    }
+}

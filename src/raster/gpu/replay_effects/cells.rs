@@ -121,7 +121,7 @@ pub(super) fn sample_cells(
             let flat = session.flatten(path_data(dl, path)?, fill_rule, &canvas_ts)?;
             return Ok(ShapeCells::of(flat).inside);
         }
-        EffectSource::Boolean(id) => id,
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => id,
     };
     let expr = boolean_expr(dl, id)?;
     let leaves = leaf_count(expr);

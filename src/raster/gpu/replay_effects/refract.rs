@@ -248,7 +248,13 @@ pub fn apply_glass(
     } else {
         (77_u64, 101_u64)
     };
-    let mask_extra = if mask_plan.is_some() { 16_u64 } else { 0_u64 };
+    let mask_extra = if mask_plan.is_some() {
+        let disp_taps = u64::from(spec.params.safe_refraction() != 0.0) * 4;
+        let bevel_taps = u64::from(spec.params.safe_bevel() > 0.0);
+        4_u64 * (4 + disp_taps + bevel_taps)
+    } else {
+        0_u64
+    };
     let loads = (base_loads.0 + mask_extra, base_loads.1 + mask_extra);
 
     for ty in tiles_y {

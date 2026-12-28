@@ -8,10 +8,10 @@ pub use lattice::{
     tile_sample_coord,
 };
 pub use outline::{
-    GLASS_MASK_DISP_SCALE, GLASS_MASK_MIN_GRAD, GLASS_MASK_RADIUS_RATIO, GLASS_MASK_STEP_RATIO,
-    OutlineMaskField, blur_mask_direct_h, blur_mask_direct_v, eval_outline_geometry,
-    outline_specular_light, outline_step_canvas_axes, pack_u24_bytes, sample_mask_bilinear,
-    unpack_u24_bytes,
+    GLASS_MASK_DISP_PER_STEP, GLASS_MASK_DISP_STEP_RATIO, GLASS_MASK_MIN_GRAD,
+    GLASS_MASK_RADIUS_RATIO, GLASS_MASK_STEP_DESIGN, OutlineMaskField, blur_mask_direct_h,
+    blur_mask_direct_v, eval_outline_geometry, outline_specular_light, outline_step_canvas_axes,
+    pack_u24_bytes, sample_mask_bilinear, unpack_u24_bytes,
 };
 
 use crate::ir::Transform2D;
@@ -801,9 +801,9 @@ pub fn evaluate_glass_sample_with_mask(
     let light_dir = params.light_dir_local(xform.fwd_linear);
     let (disp_d, l_term) = match mask {
         Some(mask_field) => {
-            let (disp, n_out) =
+            let (disp, n_out, light_rad) =
                 eval_outline_geometry(root, tile, lx, ly, params, xform, mask_field);
-            let light = outline_specular_light(n_out, params.safe_light(), light_dir);
+            let light = outline_specular_light(n_out, params.safe_light(), light_dir, light_rad);
             (disp, light)
         }
         None => {

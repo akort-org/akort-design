@@ -376,13 +376,15 @@ fn report_glass_approximations(
         )?;
     }
     if !is_rect_like_kind(node.kind) {
-        ctx.emit_diag(
-            code,
-            id,
-            format!(
-                "effect {at} (glass) is on a non-rounded-box outline; its tent-blurred height field and rim highlight were fitted on one parameter set (gl5-ellipse, gl5-star)"
-            ),
-        )?;
+        if glass.bevel > 0.0 && glass.light <= 0.0 {
+            ctx.emit_diag(
+                code,
+                id,
+                format!(
+                    "effect {at} (glass) on a non-rounded-box outline has bevelSize > 0; its height-field bevel profile was fitted on one reference cell (gl6-el-bevel10)"
+                ),
+            )?;
+        }
     } else if node.corner_smoothing > 1e-4 {
         ctx.emit_diag(
             code,

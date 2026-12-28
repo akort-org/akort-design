@@ -72,9 +72,9 @@ impl GlassLattice {
         } else {
             scale
         };
-        let n_cap = params.lattice_cells();
+        let n_cap = super::GLASS_LARGE_CELLS;
         let depth = f64::from(params.effective_depth());
-        let step_c = mask_scale * (f64::from(super::GLASS_MASK_STEP_RATIO) * depth);
+        let step_c = mask_scale * f64::from(super::GLASS_MASK_STEP_DESIGN);
         let r_c = mask_scale * (f64::from(super::GLASS_MASK_RADIUS_RATIO) * depth);
         let need_c = step_c + r_c;
         let base_p = (scale * params.padding_design()).max(need_c);

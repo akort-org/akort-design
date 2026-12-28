@@ -460,3 +460,68 @@ fn boolean_glass_resolves_outline_at_drawn_scale_and_reports_empty_outline() {
         empty_list.diagnostics
     );
 }
+
+#[test]
+fn non_rect_glass_drops_diagnostic_for_proven_cases_and_keeps_it_for_bevel_and_reflection() {
+    use crate::ir::{EFFECT_WORDS, EffectValue};
+
+    let word = EFFECT_WORDS.iter().find(|w| w.word == "glass").unwrap();
+    let make_ellipse = |fields: &[(&'static str, EffectValue)]| {
+        let mut el = node("el", NodeKind::Ellipse, [0.0, 0.0, 80.0, 72.0], &[]);
+        el.fills = vec![solid(0.01)];
+        el.effects = vec![Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: word.effect(fields),
+        }];
+        record_root(vec![el], &ResolvedView::default(), "el")
+    };
+
+    // Plain ellipse glass (depth, refraction, light, dispersion, frost) is proven by oracle6.
+    let plain = make_ellipse(&[
+        ("depth", EffectValue::Float(20.0)),
+        ("refraction", EffectValue::Float(0.8)),
+        ("light", EffectValue::Float(0.5)),
+        ("dispersion", EffectValue::Float(1.0)),
+        ("frost", EffectValue::Float(8.0)),
+    ]);
+    assert!(
+        !plain
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated"),
+        "proven plain ellipse glass must not emit GlassEffectApproximated: {:?}",
+        plain.diagnostics
+    );
+
+    // Non-rect bevel (even with light = 0) stays single-point fitted and must emit diagnostic.
+    let bevel_only = make_ellipse(&[
+        ("depth", EffectValue::Float(20.0)),
+        ("refraction", EffectValue::Float(0.8)),
+        ("light", EffectValue::Float(0.0)),
+        ("bevel", EffectValue::Float(10.0)),
+    ]);
+    assert!(
+        bevel_only
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated" && d.message.contains("bevel")),
+        "non-rect glass with bevel > 0 must emit GlassEffectApproximated: {:?}",
+        bevel_only.diagnostics
+    );
+
+    // Non-rect reflection stays fitted on one cell and must emit diagnostic.
+    let refl = make_ellipse(&[
+        ("depth", EffectValue::Float(20.0)),
+        ("refraction", EffectValue::Float(0.8)),
+        ("light", EffectValue::Float(0.5)),
+        ("reflection", EffectValue::Float(20.0)),
+    ]);
+    assert!(
+        refl.diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated" && d.message.contains("reflection")),
+        "non-rect glass with reflection > 0 must emit GlassEffectApproximated: {:?}",
+        refl.diagnostics
+    );
+}

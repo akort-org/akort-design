@@ -9,8 +9,9 @@ const GLASS_INV_U24: f32 = 1.0 / 16777215.0;
 const GLASS_INV_255_65536: f32 = 1.0 / (255.0 * 65536.0);
 const GLASS_INV_256: f32 = 1.0 / 256.0;
 const GLASS_INV_65536: f32 = 1.0 / 65536.0;
-const GLASS_MASK_STEP_RATIO: f32 = 0.3;
-const GLASS_MASK_DISP_SCALE: f32 = 0.21875;
+const GLASS_MASK_STEP_DESIGN: f32 = 6.0;
+const GLASS_MASK_DISP_STEP_RATIO: f32 = 0.5;
+const GLASS_MASK_DISP_PER_STEP: f32 = 0.0234375;
 const GLASS_MASK_MIN_GRAD: f32 = 1.0e-6;
 
 struct GlassTap {
@@ -457,10 +458,12 @@ fn fs_glass_refract(
     var d = 0.0;
     var n_out = vec2<f32>(0.0);
     var disp_d = vec2<f32>(0.0);
+    var light_rad = 1.0;
 
     if rf.flags.y != 0u {
+        light_rad = 0.0;
         if depth > 1.0e-9 {
-            let step_d = unfused1(depth * GLASS_MASK_STEP_RATIO);
+            let step_d = GLASS_MASK_STEP_DESIGN;
             var step_x = vec2<f32>(
                 unfused1(rf.fwd_linear.x * step_d),
                 unfused1(rf.fwd_linear.z * step_d),
@@ -493,10 +496,9 @@ fn fs_glass_refract(
                     unfused1(sign(gy) * ratio_exact(abs(gy), mag)),
                 );
             }
+            var dir = n_in;
             n_out = -n_in;
-            let k_half = unfused1(unfused1(depth * refr) * GLASS_MASK_DISP_SCALE);
-            disp_d = vec2<f32>(unfused1(k_half * gx), unfused1(k_half * gy));
-            if r_ref > 0.0 && refr != 0.0 && mag > GLASS_MASK_MIN_GRAD {
+            if r_ref > 0.0 && mag > GLASS_MASK_MIN_GRAD {
                 let plen = hypot_exact(px, py);
                 var u_in = vec2<f32>(0.0);
                 if plen > 1.0e-12 {
@@ -505,10 +507,68 @@ fn fs_glass_refract(
                         -unfused1(sgn_y * ratio_exact(abs(py), plen)),
                     );
                 }
-                let disp_mag = unfused1(k_half * mag);
                 let dir_x = unfused1(n_in.x + unfused1(r_ref * unfused1(u_in.x - n_in.x)));
                 let dir_y = unfused1(n_in.y + unfused1(r_ref * unfused1(u_in.y - n_in.y)));
-                disp_d = vec2<f32>(unfused1(disp_mag * dir_x), unfused1(disp_mag * dir_y));
+                dir = vec2<f32>(dir_x, dir_y);
+                let dlen = hypot_exact(dir_x, dir_y);
+                if dlen > 1.0e-12 {
+                    n_out = vec2<f32>(
+                        -unfused1(sign(dir_x) * ratio_exact(abs(dir_x), dlen)),
+                        -unfused1(sign(dir_y) * ratio_exact(abs(dir_y), dlen)),
+                    );
+                } else {
+                    n_out = vec2<f32>(0.0);
+                }
+            }
+
+            var disp_mult = 1.0;
+            light_rad = 1.0;
+            if bevel > 0.0 {
+                let hc = sample_mask_tile(root, vec2<f32>(0.0), s);
+                let half_ratio = unfused1(0.5 * ratio_exact(bevel, depth));
+                let edge0 = unfused1(1.0 - half_ratio);
+                let s_bev = smoothstep_exact(edge0, 1.0, hc);
+                light_rad = unfused1(1.0 - s_bev);
+                disp_mult = unfused1(1.0 + unfused1(4.0 * s_bev));
+            }
+
+            if refr != 0.0 {
+                let step_dx = vec2<f32>(
+                    unfused1(step_x.x * GLASS_MASK_DISP_STEP_RATIO),
+                    unfused1(step_x.y * GLASS_MASK_DISP_STEP_RATIO),
+                );
+                let step_dy = vec2<f32>(
+                    unfused1(step_y.x * GLASS_MASK_DISP_STEP_RATIO),
+                    unfused1(step_y.y * GLASS_MASK_DISP_STEP_RATIO),
+                );
+                let dx_p = sample_mask_tile(root, step_dx, s);
+                let dx_m = sample_mask_tile(root, -step_dx, s);
+                let dy_p = sample_mask_tile(root, step_dy, s);
+                let dy_m = sample_mask_tile(root, -step_dy, s);
+                let gx_d = unfused1(unfused1(dx_p - dx_m) * 0.5);
+                let gy_d = unfused1(unfused1(dy_p - dy_m) * 0.5);
+                let g_mag = hypot_exact(gx_d, gy_d);
+                let refr_abs = abs(refr);
+                let d2 = unfused1(depth * depth);
+                let scale_d = unfused1(
+                    unfused1(unfused1(d2 * refr_abs) * GLASS_MASK_DISP_PER_STEP) * disp_mult,
+                );
+                let max_mag = unfused1(depth * refr_abs);
+                let disp_mag = min(unfused1(scale_d * g_mag), max_mag);
+                let signed_mag = select(disp_mag, -disp_mag, refr < 0.0);
+                if r_ref > 0.0 && mag > GLASS_MASK_MIN_GRAD {
+                    disp_d = vec2<f32>(
+                        unfused1(signed_mag * dir.x),
+                        unfused1(signed_mag * dir.y),
+                    );
+                } else if g_mag > GLASS_MASK_MIN_GRAD {
+                    let gn_x = unfused1(sign(gx_d) * ratio_exact(abs(gx_d), g_mag));
+                    let gn_y = unfused1(sign(gy_d) * ratio_exact(abs(gy_d), g_mag));
+                    disp_d = vec2<f32>(
+                        unfused1(signed_mag * gn_x),
+                        unfused1(signed_mag * gn_y),
+                    );
+                }
             }
         }
     } else {
@@ -609,9 +669,11 @@ fn fs_glass_refract(
         );
         var l_term = 0.0;
         if rf.flags.y != 0u {
-            let ang_w = smoothstep_exact(0.35, 1.0, abs(dot_nl));
-            let side_k = select(0.6, 1.0, dot_nl > 0.0);
-            l_term = unfused1(unfused1(light * side_k) * ang_w);
+            if light_rad > 0.0 {
+                let ang_w = smoothstep_exact(0.35, 1.0, abs(dot_nl));
+                let side_k = select(0.6, 1.0, dot_nl > 0.0);
+                l_term = unfused1(unfused1(unfused1(light * light_rad) * side_k) * ang_w);
+            }
         } else if bevel > 0.0 {
             var t_base = 0.0;
             if d <= bevel {

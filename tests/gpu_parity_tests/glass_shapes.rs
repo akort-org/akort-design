@@ -153,8 +153,9 @@ fn glass_ellipse_and_star_rim_highlight_and_cpu_gpu_parity() {
         let cpu = scene.render(RenderBackend::Cpu);
         let gpu = scene.render(RenderBackend::Gpu);
         assert!(
-            has_diag(&cpu, "GlassEffectApproximated"),
-            "{label}: expected GlassEffectApproximated diagnostic"
+            !has_diag(&cpu, "GlassEffectApproximated"),
+            "{label}: proven plain non-rect glass must not emit GlassEffectApproximated: {:?}",
+            cpu.diagnostics
         );
         assert_same_bytes(label, &gpu.image, &cpu.image);
 
@@ -434,4 +435,88 @@ fn scaled_turned_and_downscaled_outline_glass_has_no_tile_seam_highlight() {
         &d_gpu.image,
         &d_cpu.image,
     );
+}
+
+#[test]
+fn glass_ellipse_depth_bevel_and_reflection_cpu_gpu_parity() {
+    if !require_gpu_or_skip("glass_ellipse_depth_bevel_and_reflection_cpu_gpu_parity") {
+        return;
+    }
+    let cases = [
+        (
+            "d10",
+            GlassCfg {
+                depth: 10.0,
+                ..GlassCfg::default()
+            },
+            false,
+        ),
+        (
+            "d40",
+            GlassCfg {
+                depth: 40.0,
+                ..GlassCfg::default()
+            },
+            false,
+        ),
+        (
+            "bevel10",
+            GlassCfg {
+                bevel: 10.0,
+                ..GlassCfg::default()
+            },
+            true,
+        ),
+        (
+            "refl20",
+            GlassCfg {
+                reflection: 20.0,
+                ..GlassCfg::default()
+            },
+            true,
+        ),
+    ];
+    for (label, cfg, expect_diag) in cases {
+        let mut nodes = uv_ramp_backdrop();
+        let mut shape = filled(
+            "glass",
+            NodeKind::Ellipse,
+            [16.0, 12.0, 80.0, 72.0],
+            [1.0, 1.0, 1.0, 0.01],
+        );
+        shape.effects = vec![glass_effect(cfg)];
+        nodes.push(shape);
+        let mut scene = Scene::board(112.0, 96.0, nodes);
+        scene.rounding = FigmaRounding::Export;
+        let cpu = scene.render(RenderBackend::Cpu);
+        let gpu = scene.render(RenderBackend::Gpu);
+        assert_eq!(
+            has_diag(&cpu, "GlassEffectApproximated"),
+            expect_diag,
+            "{label}: unexpected GlassEffectApproximated state: {:?}",
+            cpu.diagnostics
+        );
+        assert_same_bytes(label, &gpu.image, &cpu.image);
+
+        if label == "d10" {
+            // Fixed 6px light step keeps the left rim lit at x = 16 + 10 = 26 (d = 10 > 5 + 3).
+            let b = pixel_at(&cpu.image, 26, 48)[2];
+            assert!(b >= 60, "d10 left rim at d=10 must remain lit, got B={b}");
+        } else if label == "bevel10" {
+            // Bevel attenuates rim light via 1 - smoothstep(0.75, 1, H): bright at d=2, dark at d=10.
+            let outer = pixel_at(&cpu.image, 18, 48)[2];
+            let inner = pixel_at(&cpu.image, 26, 48)[2];
+            assert!(
+                outer >= 70 && inner <= 8,
+                "bevel10 rim must fade inside bevel: outer={outer}, inner={inner}"
+            );
+        } else if label == "refl20" {
+            // Splayed normal rotates top-left highlight bright (where base ellipse is dark).
+            let tl = pixel_at(&cpu.image, 36, 32)[2];
+            assert!(
+                tl >= 110,
+                "refl20 top-left splayed highlight expected bright (>=110), got B={tl}"
+            );
+        }
+    }
 }

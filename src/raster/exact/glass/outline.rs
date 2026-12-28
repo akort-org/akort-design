@@ -8,10 +8,12 @@ use crate::raster::exact::lattice::SHARE_ONE;
 
 /// Mask tent-blur radius as a fraction of effective depth `D` (`10.0` at `D = 20`).
 pub const GLASS_MASK_RADIUS_RATIO: f32 = 0.5;
-/// 4-tap cross finite-difference step as a fraction of effective depth `D` (`6.0` at `D = 20`).
-pub const GLASS_MASK_STEP_RATIO: f32 = 0.3;
-/// Displacement multiplier on `D * refraction * half_diff(H, step)` (`7/32`; gives `3.5` at `D = 20, refr = 0.8`).
-pub const GLASS_MASK_DISP_SCALE: f32 = 0.218_75;
+/// Fixed 4-tap cross finite-difference step in design px for outline normal and specular light.
+pub const GLASS_MASK_STEP_DESIGN: f32 = 6.0;
+/// Refraction gradient step as a fraction of the light-normal step (`3.0` design px).
+pub const GLASS_MASK_DISP_STEP_RATIO: f32 = 0.5;
+/// Displacement multiplier on `D^2 * refraction * half_diff(H, 3.0)` (`3/128 = 0.0234375`, exact dyadic `f32`).
+pub const GLASS_MASK_DISP_PER_STEP: f32 = 0.023_437_5;
 /// Minimum half-difference gradient magnitude before normalizing an outline normal (RTX 4090 fit).
 pub const GLASS_MASK_MIN_GRAD: f32 = 1.0e-6;
 
@@ -213,7 +215,7 @@ fn sample_mask_at(
     }
 }
 
-/// Evaluates displacement `(dx, dy)` in design px and outward normal `n_out` from the blurred mask height field.
+/// Evaluates displacement `(dx, dy)` in design px, outward normal `n_out`, and bevel light attenuation `light_rad`.
 pub fn eval_outline_geometry(
     root: [i32; 2],
     tile: [i32; 2],
@@ -222,12 +224,12 @@ pub fn eval_outline_geometry(
     params: &GlassParams,
     xform: GlassTransform,
     mask: OutlineMaskField<'_>,
-) -> ([f32; 2], [f32; 2]) {
+) -> ([f32; 2], [f32; 2], f32) {
     let depth = params.effective_depth();
     if depth <= 1.0e-9 {
-        return ([0.0, 0.0], [0.0, 0.0]);
+        return ([0.0, 0.0], [0.0, 0.0], 0.0);
     }
-    let step_d = unfused1(depth * GLASS_MASK_STEP_RATIO);
+    let step_d = GLASS_MASK_STEP_DESIGN;
     let mut step_x = [
         unfused1(xform.fwd_linear[0] * step_d),
         unfused1(xform.fwd_linear[2] * step_d),
@@ -261,13 +263,9 @@ pub fn eval_outline_geometry(
     } else {
         [0.0, 0.0]
     };
-    let n_out = [-n_in[0], -n_in[1]];
 
-    let refr = params.safe_refraction();
-    let k_half = unfused1(unfused1(depth * refr) * GLASS_MASK_DISP_SCALE);
-    let mut disp = [unfused1(k_half * gx), unfused1(k_half * gy)];
     let r_ref = params.safe_reflection();
-    if r_ref > 0.0 && refr != 0.0 && mag > GLASS_MASK_MIN_GRAD {
+    let (dir, n_out) = if r_ref > 0.0 && mag > GLASS_MASK_MIN_GRAD {
         let px = unfused1(lx - params.size[0] * 0.5);
         let py = unfused1(ly - params.size[1] * 0.5);
         let plen = hypot_exact(px, py);
@@ -279,24 +277,87 @@ pub fn eval_outline_geometry(
         } else {
             (0.0, 0.0)
         };
-        let disp_mag = unfused1(k_half * mag);
         let dir_x = unfused1(n_in[0] + unfused1(r_ref * unfused1(ux - n_in[0])));
         let dir_y = unfused1(n_in[1] + unfused1(r_ref * unfused1(uy - n_in[1])));
-        disp = [unfused1(disp_mag * dir_x), unfused1(disp_mag * dir_y)];
-    }
-    (disp, n_out)
+        let dlen = hypot_exact(dir_x, dir_y);
+        let n_out = if dlen > 1.0e-12 {
+            [
+                -unfused1(wgsl_sign(dir_x) * ratio_exact(dir_x.abs(), dlen)),
+                -unfused1(wgsl_sign(dir_y) * ratio_exact(dir_y.abs(), dlen)),
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        ([dir_x, dir_y], n_out)
+    } else {
+        (n_in, [-n_in[0], -n_in[1]])
+    };
+
+    let bevel = params.safe_bevel();
+    let (light_rad, disp_mult) = if bevel > 0.0 {
+        let hc = sample_mask_at(root, tile, [0.0, 0.0], mask);
+        let half_ratio = unfused1(0.5 * ratio_exact(bevel, depth));
+        let edge0 = unfused1(1.0 - half_ratio);
+        let s_bev = smoothstep_exact(edge0, 1.0, hc);
+        (unfused1(1.0 - s_bev), unfused1(1.0 + unfused1(4.0 * s_bev)))
+    } else {
+        (1.0, 1.0)
+    };
+
+    let refr = params.safe_refraction();
+    let disp = if refr != 0.0 {
+        let step_dx = [
+            unfused1(step_x[0] * GLASS_MASK_DISP_STEP_RATIO),
+            unfused1(step_x[1] * GLASS_MASK_DISP_STEP_RATIO),
+        ];
+        let step_dy = [
+            unfused1(step_y[0] * GLASS_MASK_DISP_STEP_RATIO),
+            unfused1(step_y[1] * GLASS_MASK_DISP_STEP_RATIO),
+        ];
+        let dx_p = sample_mask_at(root, tile, step_dx, mask);
+        let dx_m = sample_mask_at(root, tile, [-step_dx[0], -step_dx[1]], mask);
+        let dy_p = sample_mask_at(root, tile, step_dy, mask);
+        let dy_m = sample_mask_at(root, tile, [-step_dy[0], -step_dy[1]], mask);
+        let gx_d = unfused1(unfused1(dx_p - dx_m) * 0.5);
+        let gy_d = unfused1(unfused1(dy_p - dy_m) * 0.5);
+        let g_mag = hypot_exact(gx_d, gy_d);
+        let refr_abs = refr.abs();
+        let d2 = unfused1(depth * depth);
+        let scale_d =
+            unfused1(unfused1(unfused1(d2 * refr_abs) * GLASS_MASK_DISP_PER_STEP) * disp_mult);
+        let max_mag = unfused1(depth * refr_abs);
+        let disp_mag = unfused1(scale_d * g_mag).min(max_mag);
+        let signed_mag = if refr < 0.0 { -disp_mag } else { disp_mag };
+        if r_ref > 0.0 && mag > GLASS_MASK_MIN_GRAD {
+            [unfused1(signed_mag * dir[0]), unfused1(signed_mag * dir[1])]
+        } else if g_mag > GLASS_MASK_MIN_GRAD {
+            let gn_x = unfused1(wgsl_sign(gx_d) * ratio_exact(gx_d.abs(), g_mag));
+            let gn_y = unfused1(wgsl_sign(gy_d) * ratio_exact(gy_d.abs(), g_mag));
+            [unfused1(signed_mag * gn_x), unfused1(signed_mag * gn_y)]
+        } else {
+            [0.0, 0.0]
+        }
+    } else {
+        [0.0, 0.0]
+    };
+    (disp, n_out, light_rad)
 }
 
-/// Specular rim highlight for non-rounded-rect outlines (`light * side_k * smoothstep(0.35, 1, |dot|)`).
+/// Specular rim highlight for non-rounded-rect outlines (`light * light_rad * side_k * smoothstep(0.35, 1, |dot|)`).
 #[inline]
-pub fn outline_specular_light(n_out: [f32; 2], light: f32, light_dir: [f32; 2]) -> f32 {
-    if light <= 0.0 {
+pub fn outline_specular_light(
+    n_out: [f32; 2],
+    light: f32,
+    light_dir: [f32; 2],
+    light_rad: f32,
+) -> f32 {
+    if light <= 0.0 || light_rad <= 0.0 {
         return 0.0;
     }
     let dot_nl = unfused1(unfused1(n_out[0] * light_dir[0]) + unfused1(n_out[1] * light_dir[1]));
     let ang_w = smoothstep_exact(0.35, 1.0, dot_nl.abs());
     let side_k = if dot_nl > 0.0 { 1.0 } else { 0.6 };
-    unfused1(unfused1(light * side_k) * ang_w)
+    unfused1(unfused1(unfused1(light * light_rad) * side_k) * ang_w)
 }
 
 /// Maximum canvas-texel reach of the 4-tap cross finite difference along each canvas axis, bounded by the mask lattice.
@@ -306,7 +367,10 @@ pub fn outline_step_canvas_axes(
     fwd_linear: [f32; 4],
     lattice: GlassLattice,
 ) -> [f64; 2] {
-    let step_d = f64::from(params.effective_depth()) * f64::from(GLASS_MASK_STEP_RATIO);
+    if params.effective_depth() <= 1.0e-9 {
+        return [0.0, 0.0];
+    }
+    let step_d = f64::from(GLASS_MASK_STEP_DESIGN);
     let cap = f64::from(lattice.max_mask_step_f32());
     let sx = f64::from(fwd_linear[0]).hypot(f64::from(fwd_linear[1]));
     let sy = f64::from(fwd_linear[2]).hypot(f64::from(fwd_linear[3]));
@@ -392,11 +456,38 @@ mod tests {
             -std::f32::consts::FRAC_1_SQRT_2,
             std::f32::consts::FRAC_1_SQRT_2,
         ];
-        let bright = outline_specular_light(ldir, 0.5, ldir);
-        let dim = outline_specular_light([-ldir[0], -ldir[1]], 0.5, ldir);
-        let zero = outline_specular_light([0.0, 0.0], 0.5, ldir);
+        let bright = outline_specular_light(ldir, 0.5, ldir, 1.0);
+        let dim = outline_specular_light([-ldir[0], -ldir[1]], 0.5, ldir, 1.0);
+        let half_rad = outline_specular_light(ldir, 0.5, ldir, 0.5);
+        let zero = outline_specular_light([0.0, 0.0], 0.5, ldir, 1.0);
         assert!((bright - 0.5).abs() < 1e-6, "bright={bright}");
         assert!((dim - 0.3).abs() < 1e-6, "dim={dim}");
+        assert!((half_rad - 0.25).abs() < 1e-6, "half_rad={half_rad}");
         assert_eq!(zero, 0.0);
+    }
+
+    #[test]
+    fn outline_step_is_fixed_six_design_px_independent_of_depth() {
+        let p10 = GlassParams {
+            size: [80.0, 72.0],
+            corner_radii: [0.0; 4],
+            depth: 10.0,
+            refraction: 0.8,
+            dispersion: 0.0,
+            light: 0.5,
+            angle_deg: 45.0,
+            frost: 0.0,
+            bevel: 0.0,
+            reflection: 0.0,
+        };
+        let p40 = GlassParams { depth: 40.0, ..p10 };
+        let fwd = [2.0, 0.0, 0.0, 2.0];
+        let lat10 = GlassLattice::new_outline_mask(p10, 2.0, fwd);
+        let lat40 = GlassLattice::new_outline_mask(p40, 2.0, fwd);
+        let s10 = outline_step_canvas_axes(p10, fwd, lat10);
+        let s40 = outline_step_canvas_axes(p40, fwd, lat40);
+        // At 1x (eff_scale = 2), fixed 6 design px step equals 12 canvas texels for both D=10 and D=40.
+        assert!((s10[0] - 12.0).abs() < 1e-6, "D=10 step={s10:?}");
+        assert!((s40[0] - 12.0).abs() < 1e-6, "D=40 step={s40:?}");
     }
 }

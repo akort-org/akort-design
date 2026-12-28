@@ -5,7 +5,7 @@ use std::ops::Deref;
 use crate::assets::WorkspaceAssetStore;
 use crate::assets::png_budget::enforce_budget_ceiling;
 use crate::error::{DesignError, DesignResult};
-use crate::fs::{JailedFs, WorkspaceFs as _};
+use crate::fs::{FileSection, JailedFs, WorkspaceFs as _};
 use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, LINK_TARGET_MISSING,
@@ -23,6 +23,11 @@ use crate::linker::{LinkedProject, PeekedManifestSnapshot, ProjectGraph, sha256_
 use crate::raster::{SvgExportOutput, export_svg_with_budget};
 use crate::scene::validate_tree_with_limits;
 
+pub(super) use super::cache::deps::{CanonicalCompile, CompileOrigin};
+use super::cache::deps::{
+    Dependency, DependencyState, TraceIncomplete, finalize_canonical_compile, merge_dependency,
+    resolve_overlay_with_dep,
+};
 use super::cache::{
     BakeContext, artifact_bytes_len, bake_document, build_prepared_render_data, cache_rel_path,
     compute_invalidation_closure, compute_project_cache_key, lookup_cached_fig,
@@ -68,6 +73,8 @@ pub(super) struct DirectRenderInputs {
     pub(super) assets: AssetStore,
     pub(super) overlay: Option<ThemeOverlay>,
     pub(super) artifact: CompiledFigArtifact,
+    pub(super) container: Option<FileSection>,
+    pub(super) dependencies: Vec<Dependency>,
     pub(super) limits: DesignLimits,
     pub(super) budget: RequestMemoryBudget,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -87,6 +94,14 @@ struct FigEncoderInput<'a> {
     assets: WorkspaceAssetStore,
     prepared: Option<PreparedRenderData>,
     diagnostics: Vec<CapabilityDiagnostic>,
+}
+
+struct LoadedCompileSource {
+    linked: LinkedProject,
+    eff_overlay: Option<ThemeOverlay>,
+    theme_sha256: Option<String>,
+    budget: RequestMemoryBudget,
+    traced_deps: Option<Result<Vec<Dependency>, TraceIncomplete>>,
 }
 
 impl DesignEngine {
@@ -229,7 +244,7 @@ impl DesignEngine {
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             let gpu_prewarm = validate_req.map(|req| crate::raster::gpu::prewarm(req.backend));
             if is_fig_path(file) {
-                let (doc, assets, eff_overlay, artifact) = self.load_fig_for_render_with_peeked(
+                let loaded = self.load_fig_for_render_traced(
                     file,
                     overlay,
                     scope,
@@ -237,11 +252,13 @@ impl DesignEngine {
                     &peeked,
                 )?;
                 return Ok(DirectRenderInputs {
-                    doc: DirectRenderDoc::Fig(Box::new(doc)),
+                    doc: DirectRenderDoc::Fig(Box::new(loaded.doc)),
                     diagnostics: peeked.raised_limits.into_iter().collect(),
-                    assets,
-                    overlay: eff_overlay,
-                    artifact,
+                    assets: loaded.assets,
+                    overlay: loaded.overlay,
+                    artifact: loaded.artifact,
+                    container: Some(loaded.section),
+                    dependencies: loaded.dependencies,
                     limits: peeked.effective_limits,
                     budget: effective_budget,
                     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -285,6 +302,8 @@ impl DesignEngine {
                     bytes_len: 0,
                     cache_hit: false,
                 },
+                container: None,
+                dependencies: Vec::new(),
                 limits: peeked.effective_limits,
                 budget: effective_budget,
                 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -344,26 +363,84 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
-    ) -> DesignResult<(
-        LinkedProject,
-        Option<ThemeOverlay>,
-        Option<String>,
-        RequestMemoryBudget,
-    )> {
+    ) -> DesignResult<LoadedCompileSource> {
+        self.load_compile_source_impl(file, overlay, budget, peeked, false)
+    }
+
+    fn load_compile_source_impl(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<LoadedCompileSource> {
         enforce_budget_ceiling(budget)?;
         let effective_budget = Self::effective_budget(Some(budget), &peeked.effective_limits);
-        let linked = self.load_and_link_with_peeked(
+        if !trace {
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                peeked,
+            )?;
+            let (eff_overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay,
+                &peeked.effective_limits,
+            )?;
+            return Ok(LoadedCompileSource {
+                linked,
+                eff_overlay,
+                theme_sha256,
+                budget: effective_budget,
+                traced_deps: None,
+            });
+        }
+        let (linked, traced_deps) = self.load_and_link_traced(
             file,
             ParseMode::LosslessImport,
             Some(&effective_budget),
             peeked,
         )?;
-        let (eff_overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
-            &linked.document,
-            overlay,
-            &peeked.effective_limits,
-        )?;
-        Ok((linked, eff_overlay, theme_sha256, effective_budget))
+        let (eff_overlay, theme_dep) =
+            resolve_overlay_with_dep(self, &linked.document, overlay, &peeked.effective_limits)?;
+        let theme_sha256 = theme_dep.as_ref().and_then(|dep| match &dep.state {
+            DependencyState::Content { sha256, .. } => Some(sha256.clone()),
+            _ => None,
+        });
+        let traced_deps = match (traced_deps, theme_dep) {
+            (Ok(mut deps), Some(dep)) => merge_dependency(&mut deps, dep).map(|()| deps),
+            (other, _) => other,
+        };
+        Ok(LoadedCompileSource {
+            linked,
+            eff_overlay,
+            theme_sha256,
+            budget: effective_budget,
+            traced_deps: Some(traced_deps),
+        })
+    }
+
+    /// Compiles `file` into the design cache and returns the observed inputs alongside the artifact.
+    pub(super) fn compile_fig_artifact_traced(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<(CompiledFig, Result<CompileOrigin, TraceIncomplete>)> {
+        let (compiled, origin) =
+            self.compile_fig_artifact_impl(file, overlay, viewport, budget, peeked, true)?;
+        Ok((
+            compiled,
+            origin.unwrap_or_else(|| {
+                Err(TraceIncomplete {
+                    reason: "traced compile returned no origin".to_owned(),
+                })
+            }),
+        ))
     }
 
     /// Compiles `file` into the design cache without holding the output or its images in memory.
@@ -375,8 +452,27 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<CompiledFig> {
-        let (linked, eff_overlay, theme_sha256, budget) =
-            self.load_compile_source_with_peeked(file, overlay, budget, peeked)?;
+        let (compiled, _) =
+            self.compile_fig_artifact_impl(file, overlay, viewport, budget, peeked, false)?;
+        Ok(compiled)
+    }
+
+    fn compile_fig_artifact_impl(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<(CompiledFig, Option<Result<CompileOrigin, TraceIncomplete>>)> {
+        let LoadedCompileSource {
+            linked,
+            eff_overlay,
+            theme_sha256,
+            budget,
+            traced_deps,
+        } = self.load_compile_source_impl(file, overlay, budget, peeked, trace)?;
         let opts = CompileFigOptions {
             eff_overlay: eff_overlay.as_ref(),
             theme_sha256: theme_sha256.as_deref(),
@@ -385,12 +481,37 @@ impl DesignEngine {
             persist_cache: true,
         };
         let target = self.fig_compile_target(&linked, &opts, &budget, &peeked.effective_limits)?;
-        let missing = missing_ids(&linked.graph);
+        let appended: Vec<CapabilityDiagnostic> = missing_ids(&linked.graph)
+            .into_iter()
+            .chain(peeked.raised_limits.clone())
+            .collect();
+        let LinkedProject {
+            document,
+            source_index,
+            ..
+        } = linked;
+        let origin = traced_deps.map(|deps| {
+            deps.map(|dependencies| CompileOrigin {
+                cache_key: target.cache_key.clone(),
+                dependencies,
+                sources: source_index.node_to_file,
+                appended: appended.clone(),
+            })
+        });
         let mut compiled =
-            self.compile_document_to_fig_artifact(into_document(linked), &opts, &target)?;
-        let own = missing.into_iter().chain(peeked.raised_limits.clone());
-        compiled.diagnostics.extend(own);
-        Ok(compiled)
+            self.compile_document_to_fig_artifact(Cow::Owned(document), &opts, &target)?;
+        compiled.diagnostics.extend(appended);
+        Ok((compiled, origin))
+    }
+
+    /// Under the read lock of the compile, after `open_compiled_fig_section` returned the section that will be imported.
+    pub(super) fn canonical_compile(
+        &self,
+        origin: CompileOrigin,
+        artifact: &CompiledFigArtifact,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<CanonicalCompile> {
+        finalize_canonical_compile(self, origin, artifact, budget)
     }
 
     pub(super) fn compile_fig_bytes_with_peeked(
@@ -402,8 +523,13 @@ impl DesignEngine {
         peeked: &PeekedManifestSnapshot,
         persist_cache: bool,
     ) -> DesignResult<CompiledFigBytes> {
-        let (linked, eff_overlay, theme_sha256, budget) =
-            self.load_compile_source_with_peeked(file, overlay, budget, peeked)?;
+        let LoadedCompileSource {
+            linked,
+            eff_overlay,
+            theme_sha256,
+            budget,
+            ..
+        } = self.load_compile_source_with_peeked(file, overlay, budget, peeked)?;
         let opts = CompileFigOptions {
             eff_overlay: eff_overlay.as_ref(),
             theme_sha256: theme_sha256.as_deref(),

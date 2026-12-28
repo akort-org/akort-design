@@ -29,6 +29,10 @@ use crate::linker::{
 use crate::split_io::PROJECT_GITIGNORE;
 
 use super::cache::artifact_bytes_len;
+use super::cache::deps::{
+    Dependency, LoadedFigForRender, TraceIncomplete, fig_render_dependencies,
+    load_graph_maybe_traced, resolve_overlay_with_dep,
+};
 use super::{CompileFigOptions, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng, RenderRequest};
 
 /// Mirrors `assets::store::ALLOWED_EXTENSIONS`, which is private to that module.
@@ -253,6 +257,38 @@ impl DesignEngine {
         crate::assets::png_budget::read_bytes_budgeted(&fs, rel_path, max_bytes, budget)
     }
 
+    pub(super) fn load_fig_for_render_traced(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        scope: RenderScope<'_>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<LoadedFigForRender> {
+        let limits = &peeked.effective_limits;
+        let eff_budget = Self::effective_budget(Some(budget), limits);
+        let section = self.open_fig_section(file, limits)?;
+        let digest = section.digest()?;
+        let artifact = CompiledFigArtifact {
+            path: file.to_owned(),
+            sha256: digest.sha256.clone(),
+            bytes_len: artifact_bytes_len(digest.len)?,
+            cache_hit: false,
+        };
+        let (doc, assets) =
+            import_fig_for_render(FigImportSource::File(&section), scope, &eff_budget, limits)?;
+        let (overlay, theme_dep) = resolve_overlay_with_dep(self, &doc, overlay, limits)?;
+        let dependencies = fig_render_dependencies(file, digest, theme_dep)?;
+        Ok(LoadedFigForRender {
+            doc,
+            assets,
+            overlay,
+            artifact,
+            section,
+            dependencies,
+        })
+    }
+
     pub(super) fn load_fig_for_render_with_peeked(
         &self,
         file: &str,
@@ -266,20 +302,26 @@ impl DesignEngine {
         Option<ThemeOverlay>,
         CompiledFigArtifact,
     )> {
-        let limits = &peeked.effective_limits;
-        let eff_budget = Self::effective_budget(Some(budget), limits);
-        let section = self.open_fig_section(file, limits)?;
-        let digest = section.digest()?;
-        let artifact = CompiledFigArtifact {
-            path: file.to_owned(),
-            sha256: digest.sha256,
-            bytes_len: artifact_bytes_len(digest.len)?,
-            cache_hit: false,
-        };
-        let (doc, assets) =
-            import_fig_for_render(FigImportSource::File(&section), scope, &eff_budget, limits)?;
-        let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(&doc, overlay, limits)?;
-        Ok((doc, assets, eff_overlay, artifact))
+        let loaded = self.load_fig_for_render_traced(file, overlay, scope, budget, peeked)?;
+        Ok((loaded.doc, loaded.assets, loaded.overlay, loaded.artifact))
+    }
+
+    pub(super) fn load_and_link_traced(
+        &self,
+        file: &str,
+        parse_mode: ParseMode,
+        budget: Option<&RequestMemoryBudget>,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<(LinkedProject, Result<Vec<Dependency>, TraceIncomplete>)> {
+        let (linked, traced) = self.load_and_link_impl(file, parse_mode, budget, peeked, true)?;
+        Ok((
+            linked,
+            traced.unwrap_or_else(|| {
+                Err(TraceIncomplete {
+                    reason: "traced load returned no dependency log".to_owned(),
+                })
+            }),
+        ))
     }
 
     pub(super) fn load_and_link_with_peeked(
@@ -289,24 +331,35 @@ impl DesignEngine {
         budget: Option<&RequestMemoryBudget>,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<LinkedProject> {
+        Ok(self
+            .load_and_link_impl(file, parse_mode, budget, peeked, false)?
+            .0)
+    }
+
+    fn load_and_link_impl(
+        &self,
+        file: &str,
+        parse_mode: ParseMode,
+        budget: Option<&RequestMemoryBudget>,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<(
+        LinkedProject,
+        Option<Result<Vec<Dependency>, TraceIncomplete>>,
+    )> {
         let existing_digests =
             self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
         Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;
         let fs = self.fs_for_limits(&peeked.effective_limits)?;
-        let parser = AkDesignParser::new();
         let eff_budget = Self::effective_budget(budget, &peeked.effective_limits);
-        let graph = load_project_graph_with_limits(
-            &fs,
-            &parser,
-            file,
-            parse_mode,
-            Some(&eff_budget),
-            &peeked.effective_limits,
-            Some(peeked.manifest_sha256.as_deref()),
-        )?;
+        let (graph, traced) =
+            load_graph_maybe_traced(&fs, file, parse_mode, &eff_budget, peeked, trace)?;
         Self::verify_graph_digests_with_peeked(&graph, &existing_digests, peeked)?;
         drop(existing_digests);
-        link_project_with_limits(graph, &peeked.effective_limits)
+        Ok((
+            link_project_with_limits(graph, &peeked.effective_limits)?,
+            traced,
+        ))
     }
 
     pub(super) fn resolve_diff_subtree_root_with_limits(

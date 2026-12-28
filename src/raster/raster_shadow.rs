@@ -1,5 +1,6 @@
 //! Which drop shadows are drawn from the lattice of `exact::lattice`, on both backends.
 
+use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use kurbo::{Affine, Arc, CubicBez, Ellipse, PathEl, Point, QuadBez, Rect, Shape, Vec2};
@@ -22,9 +23,9 @@ use crate::limits::MAX_AST_DEPTH;
 const TIED_RADIUS: f32 = 3.0;
 /// Canvas texels between a curve and its lines.
 const TOLERANCE: f64 = 0.002;
-/// Of one curve, whose lines are reserved at once. A circle over the largest canvas needs about 9,000.
+/// Of one curve, whose lines or quadratic buffer are reserved at once. A circle over the largest canvas needs about 9,000.
 const MAX_CURVE_SEGMENTS: usize = 1_000_000;
-/// Of a whole outline. The estimate is high, about 50 for a curve of 5 texels, so this still allows 300,000 of those.
+/// Emitted segments of one outline: 16M lines take ~512 MiB here and ~640 MiB in `Silhouette::outline` (>2x the 512 MiB default request budget).
 const MAX_SHADOW_FLATTEN_SEGMENTS: usize = 16_000_000;
 
 /// Is a shadow with this blur drawn from the lattice, unless it has a closed form? All others have hard edges.
@@ -462,11 +463,11 @@ impl<'d> Outlines<'d> {
     }
 }
 
-fn shadow_flatten_limit(actual: u64) -> DesignError {
+fn shadow_flatten_limit(actual: u64, max: u64) -> DesignError {
     DesignError::LimitExceeded {
         limit: "SHADOW_FLATTEN_SEGMENTS",
         actual,
-        max: MAX_SHADOW_FLATTEN_SEGMENTS as u64,
+        max,
     }
 }
 
@@ -488,47 +489,66 @@ fn check_finite_point(p: Point) -> DesignResult<()> {
     Ok(())
 }
 
-fn quad_subdiv_upper_bound(q: QuadBez, tol: f64) -> DesignResult<usize> {
-    let len = (q.p1 - q.p0).hypot() + (q.p2 - q.p1).hypot();
-    if !len.is_finite() {
-        return Err(curve_limit());
-    }
-    let est = (len / tol).sqrt().ceil();
-    if !est.is_finite() || est > MAX_CURVE_SEGMENTS as f64 {
-        return Err(curve_limit());
-    }
-    Ok((est as usize).max(1))
+/// Matches `kurbo::QuadBez::approx_parabola_integral` so per-curve guards reflect what `kurbo::flatten` actually emits.
+fn approx_parabola_integral(x: f64) -> f64 {
+    const D: f64 = 0.67;
+    x / (1.0 - D + (D.powi(4) + 0.25 * x * x).sqrt().sqrt())
 }
 
-fn check_flatten_work(elements: &[PathEl]) -> DesignResult<()> {
+/// Matches `kurbo::QuadBez::estimate_subdiv(...).val`; collinear or degenerate quadratics return 0 (one segment).
+fn quad_subdiv_val(q: QuadBez, sqrt_tol: f64) -> f64 {
+    let d01 = q.p1 - q.p0;
+    let d12 = q.p2 - q.p1;
+    let dd = d01 - d12;
+    let cross = (q.p2 - q.p0).cross(dd);
+    let x0 = d01.dot(dd) * cross.recip();
+    let x2 = d12.dot(dd) * cross.recip();
+    let scale = (cross / (dd.hypot() * (x2 - x0))).abs();
+    if !scale.is_finite() {
+        return 0.0;
+    }
+    let a0 = approx_parabola_integral(x0);
+    let a2 = approx_parabola_integral(x2);
+    let da = (a2 - a0).abs();
+    let sqrt_scale = scale.sqrt();
+    if x0.signum() == x2.signum() {
+        da * sqrt_scale
+    } else {
+        let xmin = sqrt_tol / sqrt_scale;
+        sqrt_tol * da / approx_parabola_integral(xmin)
+    }
+}
+
+fn check_subdiv_count(val: f64, sqrt_tol: f64) -> DesignResult<()> {
+    if val.is_infinite() {
+        return Err(curve_limit());
+    }
+    let est = (0.5 * val / sqrt_tol).ceil();
+    if est.is_infinite() || est > MAX_CURVE_SEGMENTS as f64 {
+        return Err(curve_limit());
+    }
+    Ok(())
+}
+
+/// Bounds what `kurbo::flatten` will reserve or loop per curve before flattening starts.
+fn check_curves(elements: &[PathEl]) -> DesignResult<()> {
     const TO_QUAD_TOL: f64 = 0.1;
-    let mut total = 0_usize;
+    let sqrt_tol = TOLERANCE.sqrt();
+    let sqrt_remain_tol = sqrt_tol * (1.0 - TO_QUAD_TOL).sqrt();
     let mut last_pt: Option<Point> = None;
-    let mut add = |count: usize| -> DesignResult<()> {
-        total = total
-            .checked_add(count)
-            .ok_or_else(|| shadow_flatten_limit(u64::MAX))?;
-        if total > MAX_SHADOW_FLATTEN_SEGMENTS {
-            return Err(shadow_flatten_limit(total as u64));
-        }
-        Ok(())
-    };
 
     for &el in elements {
         match el {
             PathEl::MoveTo(p) | PathEl::LineTo(p) => {
                 check_finite_point(p)?;
-                add(1)?;
                 last_pt = Some(p);
             }
             PathEl::QuadTo(p1, p2) => {
                 check_finite_point(p1)?;
                 check_finite_point(p2)?;
                 if let Some(p0) = last_pt {
-                    add(quad_subdiv_upper_bound(
-                        QuadBez::new(p0, p1, p2),
-                        TOLERANCE,
-                    )?)?;
+                    let val = quad_subdiv_val(QuadBez::new(p0, p1, p2), sqrt_tol);
+                    check_subdiv_count(val, sqrt_tol)?;
                 }
                 last_pt = Some(p2);
             }
@@ -537,25 +557,26 @@ fn check_flatten_work(elements: &[PathEl]) -> DesignResult<()> {
                 check_finite_point(p2)?;
                 check_finite_point(p3)?;
                 if let Some(p0) = last_pt {
-                    let chord = (p1 - p0).hypot() + (p2 - p1).hypot() + (p3 - p2).hypot();
-                    if !chord.is_finite() {
-                        return Err(shadow_flatten_limit(u64::MAX));
-                    }
                     let cubic = CubicBez::new(p0, p1, p2, p3);
                     let iter = cubic.to_quads(TOLERANCE * TO_QUAD_TOL);
-                    let n_quads = iter.size_hint().0;
-                    if n_quads > MAX_CURVE_SEGMENTS {
+                    if iter.size_hint().0 > MAX_CURVE_SEGMENTS {
                         return Err(curve_limit());
                     }
-                    let remain_tol = TOLERANCE * (1.0 - TO_QUAD_TOL);
+                    let mut sum = 0.0;
                     for (_, _, q) in iter {
-                        add(quad_subdiv_upper_bound(q, remain_tol)?)?;
+                        let val = quad_subdiv_val(q, sqrt_remain_tol);
+                        if val.is_infinite() {
+                            return Err(curve_limit());
+                        }
+                        if !val.is_nan() {
+                            sum += val;
+                        }
+                        check_subdiv_count(sum, sqrt_remain_tol)?;
                     }
                 }
                 last_pt = Some(p3);
             }
             PathEl::ClosePath => {
-                add(1)?;
                 last_pt = None;
             }
         }
@@ -575,7 +596,10 @@ fn ellipse_elements(rect: [f32; 4], to_canvas: Affine) -> DesignResult<Vec<PathE
     let mut elements = Vec::new();
     for element in shape.path_elements(ARC_TOLERANCE) {
         if elements.len() >= MAX_SHADOW_FLATTEN_SEGMENTS {
-            return Err(shadow_flatten_limit((elements.len() + 1) as u64));
+            return Err(shadow_flatten_limit(
+                (elements.len() + 1) as u64,
+                MAX_SHADOW_FLATTEN_SEGMENTS as u64,
+            ));
         }
         elements.push(to_canvas * element);
     }
@@ -614,7 +638,10 @@ fn round_elements(rounded: &RoundedOutline, to_canvas: Affine) -> DesignResult<V
         if across > 0.0 && along > 0.0 {
             for seg in arc.append_iter(ARC_TOLERANCE) {
                 if elements.len() >= MAX_SHADOW_FLATTEN_SEGMENTS {
-                    return Err(shadow_flatten_limit((elements.len() + 1) as u64));
+                    return Err(shadow_flatten_limit(
+                        (elements.len() + 1) as u64,
+                        MAX_SHADOW_FLATTEN_SEGMENTS as u64,
+                    ));
                 }
                 elements.push(seg);
             }
@@ -641,37 +668,66 @@ fn path_elements(path: &PathData, to_canvas: Affine) -> Vec<PathEl> {
 }
 
 fn canvas_lines(elements: Vec<PathEl>) -> DesignResult<Vec<[[f64; 2]; 2]>> {
-    check_flatten_work(&elements)?;
+    canvas_lines_with_limit(elements, MAX_SHADOW_FLATTEN_SEGMENTS)
+}
+
+fn canvas_lines_with_limit(
+    elements: Vec<PathEl>,
+    max_segments: usize,
+) -> DesignResult<Vec<[[f64; 2]; 2]>> {
+    check_curves(&elements)?;
     let mut lines = Vec::new();
     let (mut start, mut last) = ([0.0; 2], [0.0; 2]);
+    let mut emitted = 0_usize;
     let mut outcome: DesignResult<()> = Ok(());
-    kurbo::flatten(elements, TOLERANCE, |element| {
+    let stop = Cell::new(false);
+    let fed = elements.into_iter().take_while(|_| !stop.get());
+    kurbo::flatten(fed, TOLERANCE, |element| {
+        if outcome.is_err() {
+            return;
+        }
+        let mut push_seg = |from: [f64; 2], to: [f64; 2]| -> DesignResult<()> {
+            if from != to {
+                emitted += 1;
+                if emitted > max_segments {
+                    return Err(shadow_flatten_limit(emitted as u64, max_segments as u64));
+                }
+                lines.push([from, to]);
+            }
+            Ok(())
+        };
         let mut accept = || {
             match element {
                 PathEl::MoveTo(p) => {
-                    lines.push([last, start]);
+                    push_seg(last, start)?;
                     start = grid_point(p)?;
                     last = start;
                 }
                 PathEl::LineTo(p) => {
                     let next = grid_point(p)?;
-                    lines.push([last, next]);
+                    push_seg(last, next)?;
                     last = next;
                 }
                 _ => {
-                    lines.push([last, start]);
+                    push_seg(last, start)?;
                     last = start;
                 }
             }
             Ok(())
         };
-        if outcome.is_ok() {
-            outcome = accept();
+        if let Err(err) = accept() {
+            outcome = Err(err);
+            stop.set(true);
         }
     });
     outcome?;
-    lines.push([last, start]);
-    lines.retain(|[from, to]| from != to);
+    if last != start {
+        emitted += 1;
+        if emitted > max_segments {
+            return Err(shadow_flatten_limit(emitted as u64, max_segments as u64));
+        }
+        lines.push([last, start]);
+    }
     Ok(lines)
 }
 
@@ -688,234 +744,5 @@ fn grid_point(point: Point) -> DesignResult<[f64; 2]> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::limits::RequestMemoryBudget;
-    use crate::raster::display_list::DisplayListBuilder;
-
-    #[test]
-    fn an_ellipse_is_no_four_cubics() {
-        let shift = Affine::translate((5.0, 7.0));
-        let ellipse = ellipse_elements([0.0, 0.0, 1440.0, 1280.0], shift).unwrap();
-        let lines = canvas_lines(ellipse).unwrap();
-        // Four cubics would lie up to 0.19 texels outside.
-        for [x, y] in lines.iter().flatten() {
-            let (u, v) = ((x - 725.0) / 720.0, (y - 647.0) / 640.0);
-            assert!((u.hypot(v) - 1.0).abs() * 720.0 < 1e-3, "{x}, {y}");
-        }
-        assert!(lines.windows(2).all(|two| two[0][1] == two[1][0]));
-        assert_eq!(lines[0][0], lines[lines.len() - 1][1]);
-    }
-
-    /// `ck-*` and `noclip-stroke` in Figma's oracle, and `mixed` in `SH7`.
-    #[test]
-    fn only_even_corners_without_a_stroke_are_cut_from_a_box() {
-        let budget = RequestMemoryBudget::default();
-        let mut builder = DisplayListBuilder::new([0.0, 0.0, 40.0, 30.0], None, budget).unwrap();
-        let mut push = |radii: [f32; 4], is_stroked: bool| {
-            let rounded = RoundedOutline {
-                rect: [0.0, 0.0, 40.0, 30.0],
-                radii,
-                radii_down: radii,
-                has_cubic_corners: false,
-                is_stroked,
-            };
-            let path = PathData::from_tiny_skia_path(&rounded.path().unwrap());
-            builder.push_rounded_path(path, Some(rounded)).unwrap()
-        };
-        let cases = [
-            (push([8.0; 4], false), true),
-            (push([8.0; 4], true), false),
-            (push([8.0, 8.0, 0.0, 8.0], false), false),
-        ];
-        let dl = builder.finish();
-        for (path, is_cut) in cases {
-            let mut outlines = Outlines::new(&dl, Affine::IDENTITY);
-            let found = outlines.outline(path, PathFillRule::NonZero, Transform2D::identity());
-            let found = found.unwrap().unwrap();
-            assert_eq!(matches!(found, Silhouette::Rounded(_)), is_cut);
-            assert_eq!(outlines.bounds, [0.0, 0.0, 40.0, 30.0]);
-        }
-    }
-
-    /// Read from the buttons of material3 57998:43095, the circles of 57998:42888 and the clips of 58650:9294: Figma's card rounds the sides of a shape to its grid, and those of a clip are not.
-    #[test]
-    fn round_corners_hold_the_samples_of_true_circles() {
-        #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Kind {
-            Rect,
-            Ellipse,
-            Clip,
-        }
-        for (kind, size, radius) in [
-            (Kind::Rect, [167.0_f32, 96.0], 28.0_f32),
-            (Kind::Rect, [240.0, 130.0], 65.0),
-            (Kind::Ellipse, [56.0, 56.0], 28.0),
-            (Kind::Ellipse, [133.0, 64.0], 0.0),
-            (Kind::Clip, [262.0, 136.0], 28.0),
-            (Kind::Clip, [130.0, 130.0], 65.0),
-        ] {
-            let [w, h] = size;
-            let (across, along) = match kind {
-                Kind::Ellipse => (w / 2.0, h / 2.0),
-                Kind::Rect | Kind::Clip => (radius, radius),
-            };
-            let rounded = RoundedOutline {
-                rect: [0.0, 0.0, w, h],
-                radii: [across; 4],
-                radii_down: [along; 4],
-                has_cubic_corners: false,
-                is_stroked: false,
-            };
-            let budget = RequestMemoryBudget::default();
-            let mut builder = DisplayListBuilder::new([0.0, 0.0, w, h], None, budget).unwrap();
-            let path = PathData::from_tiny_skia_path(&rounded.path().unwrap());
-            let path = builder.push_rounded_path(path, Some(rounded)).unwrap();
-            let all = builder
-                .push_path(PathData::rect([-9.0, -9.0, w + 9.0, h + 9.0]))
-                .unwrap();
-            let dl = builder.finish();
-            let leaf = |path| BooleanExpr::Leaf {
-                path,
-                fill_rule: PathFillRule::NonZero,
-                transform: Transform2D::identity(),
-            };
-            // Of the canvas and of the picture, whose texels are larger.
-            for (at, place) in [
-                // 16, 63 and 65 are the sides of a right triangle, so some samples lie on the circle.
-                ([8.0, 5.0], [1.0, 2.5]),
-                // Sides halfway to a sample, as in the menus of 54061:36963, and nearer to it, as in 53977:34279.
-                ([8.0, 5.0], [1.0, 2.5 + 0.5 / 256.0]),
-                ([8.0, 5.0], [1.0, 2.5 - 0.5 / 256.0]),
-                ([8.0, 5.0], [1.0, 2.5 + 0.375 / 256.0]),
-                ([8.0, 5.0], [1.0, 2.5 - 0.375 / 256.0]),
-                ([4.375, 6.8125], [0.75, 2.303]),
-                ([9.0, 7.5], [0.484375, 1.1015625]),
-            ] {
-                let mut outlines = Outlines::new(&dl, Affine::translate((at[0], at[1])));
-                let found = if kind == Kind::Clip {
-                    let children = vec![leaf(path), leaf(all)];
-                    let op = BooleanOp::Intersect;
-                    outlines.boolean(&BooleanExpr::Combine { op, children }, 0)
-                } else {
-                    outlines.outline(path, PathFillRule::NonZero, Transform2D::identity())
-                };
-                let found = found.unwrap().unwrap().rows([place; 2], 0..280);
-                let [scale, shift] = place;
-                let true_side = |axis: usize, length: f32| {
-                    let ends = [at[axis], at[axis] + f64::from(length)];
-                    ends.map(|v| v * scale + shift)
-                };
-                let side = |axis: usize, length: f32| {
-                    let nearest = |v: f64| (v * 256.0).round_ties_even() / 256.0;
-                    let ends = true_side(axis, length);
-                    if kind == Kind::Clip {
-                        ends
-                    } else {
-                        ends.map(nearest)
-                    }
-                };
-                // Of the straight sides alone those halfway between two places move inwards.
-                let is_in_sides = |axis: usize, length: f32, v: f64| {
-                    let [low, high] = true_side(axis, length).map(|v| v * 256.0);
-                    let inner = [(low + 0.5).floor(), (high - 0.5).ceil()];
-                    kind != Kind::Rect || (inner[0] <= v * 256.0 && v * 256.0 < inner[1])
-                };
-                let ([x0, x1], [y0, y1]) = (side(0, w), side(1, h));
-                let [rx, ry] = match kind {
-                    Kind::Ellipse => [(x1 - x0) / 2.0, (y1 - y0) / 2.0],
-                    Kind::Rect | Kind::Clip => [f64::from(radius) * scale; 2],
-                };
-                let holds = |x: f64, y: f64| {
-                    let (dx, dy) = (
-                        (x0 + rx - x).max(x - x1 + rx),
-                        (y0 + ry - y).max(y - y1 + ry),
-                    );
-                    let is_cut = dx > 0.0
-                        && dy > 0.0
-                        && (dx * ry).powi(2) + (dy * rx).powi(2) > (rx * ry).powi(2);
-                    let is_in_box = x0 <= x && x < x1 && y0 <= y && y < y1;
-                    is_in_box && !is_cut && is_in_sides(0, w, x) && is_in_sides(1, h, y)
-                };
-                let mut wrong = 0;
-                for (row, spans) in found.iter().enumerate() {
-                    for column in 0..280 {
-                        let expected = holds(column as f64 + 0.5, row as f64 + 0.5);
-                        wrong += i32::from(spans.iter().any(|s| s.contains(&column)) != expected);
-                    }
-                }
-                assert_eq!(wrong, 0, "{kind:?} {size:?} at {at:?} in {place:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn extreme_shadow_flatten_returns_limit_exceeded_instead_of_oom() {
-        let budget = RequestMemoryBudget::default();
-        let mut b = DisplayListBuilder::new([0.0, 0.0, 32.0, 32.0], None, budget).unwrap();
-        let path = b.push_path(PathData::rect([0.0, 0.0, 10.0, 10.0])).unwrap();
-        let dl = b.finish();
-        let huge_scale = Transform2D {
-            m00: 1.0e30,
-            m01: 1.0e30,
-            m02: 0.0,
-            m10: -1.0e30,
-            m11: 1.0e30,
-            m12: 0.0,
-        };
-        let caster = Caster {
-            source: EffectSource::RoundRect {
-                path,
-                rect: [0.0, 0.0, 12.0, 10.0],
-                radius: 3.0,
-                is_circle: false,
-                fill_rule: PathFillRule::NonZero,
-                transform: huge_scale,
-            },
-            offset: [0.0, 0.0],
-            radius: 3.0,
-            spread: 1.0,
-            color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
-            is_inner: false,
-            is_layered: false,
-        };
-        let scale = CanvasScale {
-            viewport: tiny_skia::Transform::identity(),
-            shift: [0.0, 0.0],
-            eff_scale: 1.0,
-        };
-        let err = raster_shadow(
-            &dl,
-            caster,
-            scale,
-            (FigmaRounding::Export, BlurLook::default()),
-        )
-        .expect_err("extreme shadow coordinates must return LimitExceeded");
-        assert!(
-            matches!(
-                err,
-                DesignError::LimitExceeded {
-                    limit: "SHADOW_CURVE_SEGMENTS",
-                    ..
-                }
-            ),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn an_outline_of_many_small_curves_is_not_refused() {
-        let mut elements = Vec::new();
-        for at in 0..100_000 {
-            let x = f64::from(at % 1000) * 8.0;
-            let y = f64::from(at / 1000) * 8.0;
-            elements.push(PathEl::MoveTo(Point::new(x, y)));
-            elements.push(PathEl::QuadTo(
-                Point::new(x + 2.5, y + 2.5),
-                Point::new(x + 5.0, y),
-            ));
-            elements.push(PathEl::ClosePath);
-        }
-        assert!(canvas_lines(elements).unwrap().len() >= 100_000);
-    }
-}
+#[path = "raster_shadow_tests.rs"]
+mod tests;

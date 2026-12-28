@@ -24,9 +24,31 @@ use crate::raster::push_diagnostic_dedup_into;
 
 const NOISE_UNIFORM_BYTES: usize = 288;
 const TEXTURE_UNIFORM_BYTES: usize = 192;
-const NOISE_MONO_DUO_SUBMIT_OPS: u64 = 48;
-const NOISE_MULTI_SUBMIT_OPS: u64 = 64;
-const TEXTURE_ALU_SUBMIT_OPS: u64 = 32;
+// Weighted texel-op equivalent per portable 15-round MUFU.SIN (calibrated to ~5 ns/sample on RTX 4090).
+const PORTABLE_SINE_SUBMIT_OPS: u64 = 6;
+const NOISE_MONO_DUO_SUBMIT_OPS: u64 = 84 * PORTABLE_SINE_SUBMIT_OPS;
+const NOISE_MULTI_SUBMIT_OPS: u64 = 120 * PORTABLE_SINE_SUBMIT_OPS;
+const TEXTURE_ALU_SUBMIT_OPS: u64 = 60 * PORTABLE_SINE_SUBMIT_OPS;
+
+/// Yields disjoint sub-rectangles of `area` each staying within `MAX_DRAW_TEXEL_OPS` while keeping strips >= 4 rows tall when possible.
+fn bounded_noise_tiles(area: FrameArea, submit_ops: u64) -> impl Iterator<Item = FrameArea> {
+    let ops_per_col = covers_weighted_cost(1, 1, submit_ops, [1, 1])
+        .submit_ops
+        .max(1);
+    let target_rows = area.size()[1].min(4).max(1);
+    let max_cols = (MAX_DRAW_TEXEL_OPS / (ops_per_col * u64::from(target_rows))).max(1) as u32;
+    let width = area.size()[0];
+    let tile_w = width.min(max_cols.max(2) & !1).max(1);
+    let ops_per_row = covers_weighted_cost(1, 1, submit_ops, [tile_w, 1]).submit_ops;
+    strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 2).flat_map(move |strip| {
+        (strip.min[0]..strip.max[0])
+            .step_by(tile_w as usize)
+            .map(move |x0| FrameArea {
+                min: [x0, strip.min[1]],
+                max: [x0.saturating_add(tile_w).min(strip.max[0]), strip.max[1]],
+            })
+    })
+}
 
 #[derive(Debug)]
 pub struct NoisePipelines {
@@ -197,11 +219,10 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
     } else {
         NOISE_MONO_DUO_SUBMIT_OPS
     };
-    let ops_per_row = covers_weighted_cost(1, 1, submit_ops, [area.size()[0], 1]).submit_ops;
-    for strip in strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
-        session.charge(covers_weighted_cost(1, 1, submit_ops, strip.size()))?;
+    for tile in bounded_noise_tiles(area, submit_ops) {
+        session.charge(covers_weighted_cost(1, 1, submit_ops, tile.size()))?;
         let pipeline = &session.pipes.noise.noise_4x;
-        let pass = session.frame_pass(strip)?;
+        let pass = session.frame_pass(tile)?;
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
@@ -349,11 +370,10 @@ pub fn draw_textured_layer(
             View(&src_export_view),
         ],
     );
-    let ops_per_row = covers_weighted_cost(1, taps, submit_ops, [area.size()[0], 1]).submit_ops;
-    for strip in strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
-        session.charge(covers_weighted_cost(1, taps, submit_ops, strip.size()))?;
+    for tile in bounded_noise_tiles(area, submit_ops) {
+        session.charge(covers_weighted_cost(1, taps, submit_ops, tile.size()))?;
         let pipeline = &session.pipes.noise.texture_4x;
-        let pass = session.frame_pass(strip)?;
+        let pass = session.frame_pass(tile)?;
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);

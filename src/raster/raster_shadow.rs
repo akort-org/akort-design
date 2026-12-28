@@ -2,7 +2,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use kurbo::{Affine, Arc, Ellipse, PathEl, Point, Rect, Shape, Vec2};
+use kurbo::{Affine, Arc, CubicBez, Ellipse, PathEl, Point, QuadBez, Rect, Shape, Vec2};
 
 use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
@@ -22,6 +22,8 @@ use crate::limits::MAX_AST_DEPTH;
 const TIED_RADIUS: f32 = 3.0;
 /// Canvas texels between a curve and its lines.
 const TOLERANCE: f64 = 0.002;
+// A full 2x MAX_RENDER_EDGE (32,768 texel) circle flattens to ~9,000 segments at TOLERANCE=0.002; 1,000,000 leaves >100x headroom while bounding flatten memory to ~48 MiB.
+const MAX_SHADOW_FLATTEN_SEGMENTS: usize = 1_000_000;
 
 /// Is a shadow with this blur drawn from the lattice, unless it has a closed form? All others have hard edges.
 pub(super) fn has_lattice(radius: f32) -> bool {
@@ -293,7 +295,7 @@ impl<'d> Outlines<'d> {
         if let Some(found) = self.rounded_box(rect, Some(&rounded), to_canvas, true)? {
             return Ok(Some(found));
         }
-        self.silhouette(round_elements(&rounded, to_canvas), PathFillRule::NonZero)
+        self.silhouette(round_elements(&rounded, to_canvas)?, PathFillRule::NonZero)
     }
 
     fn path(&self, path: PathId) -> DesignResult<&'d PathData> {
@@ -387,7 +389,7 @@ impl<'d> Outlines<'d> {
         if let Some(found) = self.rounded_box(rounded.rect, Some(rounded), to_canvas, false)? {
             return Ok(Some(found));
         }
-        let elements = round_elements(rounded, to_canvas);
+        let elements = round_elements(rounded, to_canvas)?;
         let silhouette = self.silhouette(elements, PathFillRule::NonZero)?;
         Ok(silhouette.map(Silhouette::exact))
     }
@@ -403,7 +405,7 @@ impl<'d> Outlines<'d> {
         if let Some(found) = self.rounded_box(rect, None, to_canvas, true)? {
             return Ok(Some(found));
         }
-        let elements = ellipse_elements(rect, to_canvas);
+        let elements = ellipse_elements(rect, to_canvas)?;
         self.silhouette(elements, PathFillRule::NonZero)
     }
 
@@ -458,16 +460,129 @@ impl<'d> Outlines<'d> {
     }
 }
 
-fn ellipse_elements(rect: [f32; 4], to_canvas: Affine) -> Vec<PathEl> {
-    const ARC_TOLERANCE: f64 = 1e-5;
-    let [x0, y0, x1, y1] = rect.map(f64::from);
-    let shape = Ellipse::from_rect(Rect::new(x0, y0, x1, y1));
-    let elements = shape.path_elements(ARC_TOLERANCE);
-    elements.map(|element| to_canvas * element).collect()
+fn shadow_flatten_limit(actual: u64) -> DesignError {
+    DesignError::LimitExceeded {
+        limit: "SHADOW_FLATTEN_SEGMENTS",
+        actual,
+        max: MAX_SHADOW_FLATTEN_SEGMENTS as u64,
+    }
 }
 
-fn round_elements(rounded: &RoundedOutline, to_canvas: Affine) -> Vec<PathEl> {
+fn check_finite_point(p: Point) -> DesignResult<()> {
+    if !p.x.is_finite() || !p.y.is_finite() {
+        return Err(DesignError::InvalidParams(format!(
+            "outline of a shadow has the point [{}, {}], which is not finite",
+            p.x, p.y
+        )));
+    }
+    Ok(())
+}
+
+fn quad_subdiv_upper_bound(q: QuadBez, tol: f64) -> DesignResult<usize> {
+    let len = (q.p1 - q.p0).hypot() + (q.p2 - q.p1).hypot();
+    if !len.is_finite() {
+        return Err(shadow_flatten_limit(u64::MAX));
+    }
+    let est = (len / tol).sqrt().ceil();
+    if !est.is_finite() || est > MAX_SHADOW_FLATTEN_SEGMENTS as f64 {
+        return Err(shadow_flatten_limit(u64::MAX));
+    }
+    Ok((est as usize).max(1))
+}
+
+fn check_flatten_work(elements: &[PathEl]) -> DesignResult<()> {
+    const TO_QUAD_TOL: f64 = 0.1;
+    let mut total = 0_usize;
+    let mut last_pt: Option<Point> = None;
+    let mut add = |count: usize| -> DesignResult<()> {
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| shadow_flatten_limit(u64::MAX))?;
+        if total > MAX_SHADOW_FLATTEN_SEGMENTS {
+            return Err(shadow_flatten_limit(total as u64));
+        }
+        Ok(())
+    };
+
+    for &el in elements {
+        match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                check_finite_point(p)?;
+                add(1)?;
+                last_pt = Some(p);
+            }
+            PathEl::QuadTo(p1, p2) => {
+                check_finite_point(p1)?;
+                check_finite_point(p2)?;
+                if let Some(p0) = last_pt {
+                    add(quad_subdiv_upper_bound(
+                        QuadBez::new(p0, p1, p2),
+                        TOLERANCE,
+                    )?)?;
+                }
+                last_pt = Some(p2);
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                check_finite_point(p1)?;
+                check_finite_point(p2)?;
+                check_finite_point(p3)?;
+                if let Some(p0) = last_pt {
+                    let chord = (p1 - p0).hypot() + (p2 - p1).hypot() + (p3 - p2).hypot();
+                    if !chord.is_finite() {
+                        return Err(shadow_flatten_limit(u64::MAX));
+                    }
+                    let cubic = CubicBez::new(p0, p1, p2, p3);
+                    let iter = cubic.to_quads(TOLERANCE * TO_QUAD_TOL);
+                    let n_quads = iter.size_hint().0;
+                    if n_quads > MAX_SHADOW_FLATTEN_SEGMENTS {
+                        return Err(shadow_flatten_limit(n_quads as u64));
+                    }
+                    let remain_tol = TOLERANCE * (1.0 - TO_QUAD_TOL);
+                    for (_, _, q) in iter {
+                        add(quad_subdiv_upper_bound(q, remain_tol)?)?;
+                    }
+                }
+                last_pt = Some(p3);
+            }
+            PathEl::ClosePath => {
+                add(1)?;
+                last_pt = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ellipse_elements(rect: [f32; 4], to_canvas: Affine) -> DesignResult<Vec<PathEl>> {
     const ARC_TOLERANCE: f64 = 1e-5;
+    if rect.iter().any(|v| !v.is_finite()) || to_canvas.as_coeffs().iter().any(|v| !v.is_finite()) {
+        return Err(DesignError::InvalidParams(
+            "shadow ellipse outline has non-finite geometry".to_owned(),
+        ));
+    }
+    let [x0, y0, x1, y1] = rect.map(f64::from);
+    let shape = Ellipse::from_rect(Rect::new(x0, y0, x1, y1));
+    let mut elements = Vec::new();
+    for element in shape.path_elements(ARC_TOLERANCE) {
+        if elements.len() >= MAX_SHADOW_FLATTEN_SEGMENTS {
+            return Err(shadow_flatten_limit((elements.len() + 1) as u64));
+        }
+        elements.push(to_canvas * element);
+    }
+    Ok(elements)
+}
+
+fn round_elements(rounded: &RoundedOutline, to_canvas: Affine) -> DesignResult<Vec<PathEl>> {
+    const ARC_TOLERANCE: f64 = 1e-5;
+    if rounded.rect.iter().any(|v| !v.is_finite())
+        || rounded.radii.iter().any(|v| !v.is_finite())
+        || rounded.radii_down.iter().any(|v| !v.is_finite())
+        || to_canvas.as_coeffs().iter().any(|v| !v.is_finite())
+    {
+        return Err(DesignError::InvalidParams(
+            "shadow rounded outline has non-finite geometry".to_owned(),
+        ));
+    }
     let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
     let corners = [
         ([x0, y0], [1.0, 1.0], PI),
@@ -487,11 +602,16 @@ fn round_elements(rounded: &RoundedOutline, to_canvas: Affine) -> Vec<PathEl> {
             PathEl::LineTo(start)
         });
         if across > 0.0 && along > 0.0 {
-            elements.extend(arc.append_iter(ARC_TOLERANCE));
+            for seg in arc.append_iter(ARC_TOLERANCE) {
+                if elements.len() >= MAX_SHADOW_FLATTEN_SEGMENTS {
+                    return Err(shadow_flatten_limit((elements.len() + 1) as u64));
+                }
+                elements.push(seg);
+            }
         }
     }
     elements.push(PathEl::ClosePath);
-    elements.into_iter().map(|el| to_canvas * el).collect()
+    Ok(elements.into_iter().map(|el| to_canvas * el).collect())
 }
 
 fn path_elements(path: &PathData, to_canvas: Affine) -> Vec<PathEl> {
@@ -511,6 +631,7 @@ fn path_elements(path: &PathData, to_canvas: Affine) -> Vec<PathEl> {
 }
 
 fn canvas_lines(elements: Vec<PathEl>) -> DesignResult<Vec<[[f64; 2]; 2]>> {
+    check_flatten_work(&elements)?;
     let mut lines = Vec::new();
     let (mut start, mut last) = ([0.0; 2], [0.0; 2]);
     let mut outcome: DesignResult<()> = Ok(());
@@ -565,7 +686,7 @@ mod tests {
     #[test]
     fn an_ellipse_is_no_four_cubics() {
         let shift = Affine::translate((5.0, 7.0));
-        let ellipse = ellipse_elements([0.0, 0.0, 1440.0, 1280.0], shift);
+        let ellipse = ellipse_elements([0.0, 0.0, 1440.0, 1280.0], shift).unwrap();
         let lines = canvas_lines(ellipse).unwrap();
         // Four cubics would lie up to 0.19 texels outside.
         for [x, y] in lines.iter().flatten() {
@@ -716,5 +837,59 @@ mod tests {
                 assert_eq!(wrong, 0, "{kind:?} {size:?} at {at:?} in {place:?}");
             }
         }
+    }
+
+    #[test]
+    fn extreme_shadow_flatten_returns_limit_exceeded_instead_of_oom() {
+        let budget = RequestMemoryBudget::default();
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 32.0, 32.0], None, budget).unwrap();
+        let path = b.push_path(PathData::rect([0.0, 0.0, 10.0, 10.0])).unwrap();
+        let dl = b.finish();
+        let huge_scale = Transform2D {
+            m00: 1.0e30,
+            m01: 1.0e30,
+            m02: 0.0,
+            m10: -1.0e30,
+            m11: 1.0e30,
+            m12: 0.0,
+        };
+        let caster = Caster {
+            source: EffectSource::RoundRect {
+                path,
+                rect: [0.0, 0.0, 12.0, 10.0],
+                radius: 3.0,
+                is_circle: false,
+                fill_rule: PathFillRule::NonZero,
+                transform: huge_scale,
+            },
+            offset: [0.0, 0.0],
+            radius: 3.0,
+            spread: 1.0,
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
+            is_inner: false,
+            is_layered: false,
+        };
+        let scale = CanvasScale {
+            viewport: tiny_skia::Transform::identity(),
+            shift: [0.0, 0.0],
+            eff_scale: 1.0,
+        };
+        let err = raster_shadow(
+            &dl,
+            caster,
+            scale,
+            (FigmaRounding::Export, BlurLook::default()),
+        )
+        .expect_err("extreme shadow coordinates must return LimitExceeded");
+        assert!(
+            matches!(
+                err,
+                DesignError::LimitExceeded {
+                    limit: "SHADOW_FLATTEN_SEGMENTS",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

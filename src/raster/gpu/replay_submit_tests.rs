@@ -11,10 +11,11 @@ use crate::ir::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{
-    BgBlurSpec, DisplayList, DisplayListBuilder, GlassSpec, PaintCmd, PathFillRule, PathId,
-    ProgressiveBlurSpec, ResolvedPaint,
+    BgBlurSpec, DisplayList, DisplayListBuilder, GlassSpec, NoiseSpec, PaintCmd, PathFillRule,
+    PathId, ProgressiveBlurSpec, ResolvedPaint, TextureSpec,
 };
 use crate::raster::exact::glass::GlassParams;
+use crate::raster::exact::noise_field::NoiseKind;
 use crate::traits::AssetLookup;
 
 struct OnePng {
@@ -245,6 +246,91 @@ fn heavy_glass_dl(size: [u32; 2]) -> DisplayList {
     b.finish()
 }
 
+fn heavy_noise_dl(size: [u32; 2]) -> DisplayList {
+    let budget = RequestMemoryBudget::new(64 * MIB);
+    let mut b = DisplayListBuilder::new(
+        [0.0, 0.0, size[0] as f32, size[1] as f32],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget,
+    )
+    .unwrap();
+    let panel = rect(&mut b, [0.0, 0.0, size[0] as f32, size[1] as f32]);
+    b.push_cmd(PaintCmd::PushIsolatedLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        layer_blur_radius: None,
+        bg_blurs: Vec::new(),
+        bounds_hint: None,
+    })
+    .unwrap();
+    b.push_cmd(fill_rgb(panel, ColorRgba::new(0.2, 0.4, 0.7, 1.0)))
+        .unwrap();
+    b.push_cmd(PaintCmd::ApplyNoise {
+        spec: NoiseSpec {
+            kind: NoiseKind::Multitone,
+            transform: Transform2D::identity(),
+            node_size: [size[0] as f32, size[1] as f32],
+            noise_size: [8.0, 8.0],
+            density: 1.0,
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            secondary_color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            seed: 0,
+        },
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    b.finish()
+}
+
+fn heavy_texture_dl(size: [u32; 2]) -> DisplayList {
+    let budget = RequestMemoryBudget::new(64 * MIB);
+    let mut b = DisplayListBuilder::new(
+        [0.0, 0.0, size[0] as f32, size[1] as f32],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget,
+    )
+    .unwrap();
+    let left = rect(&mut b, [0.0, 0.0, size[0] as f32 * 0.5, size[1] as f32]);
+    let right = rect(
+        &mut b,
+        [
+            size[0] as f32 * 0.5,
+            0.0,
+            size[0] as f32 * 0.5,
+            size[1] as f32,
+        ],
+    );
+    let push = b
+        .push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: None,
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    b.mark_texture_layer(
+        push,
+        TextureSpec {
+            transform: Transform2D::identity(),
+            node_size: [size[0] as f32, size[1] as f32],
+            noise_size: [8.0, 8.0],
+            radius: 8.0,
+            clip_to_shape: true,
+            seed: 0,
+        },
+    )
+    .unwrap();
+    b.push_cmd(fill_rgb(left, ColorRgba::new(0.1, 0.2, 0.8, 1.0)))
+        .unwrap();
+    b.push_cmd(fill_rgb(right, ColorRgba::new(0.9, 0.3, 0.1, 1.0)))
+        .unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    b.finish()
+}
+
 fn cpu_2x_rgba(dl: &DisplayList, tgt: GpuReplayTarget, assets: &dyn AssetLookup) -> Vec<u8> {
     let [w, h] = tgt.target_size;
     let ss_w = w * 2;
@@ -305,7 +391,7 @@ fn heavy_passes_split_into_multiple_bounded_submissions() {
     let size = [512, 512];
     let tgt = target(size, 2.0);
 
-    let cases: [(&str, DisplayList, bool); 4] = [
+    let cases: [(&str, DisplayList, bool); 6] = [
         (
             "adjusted_image",
             adjusted_image_dl(size, &assets.hash),
@@ -314,6 +400,8 @@ fn heavy_passes_split_into_multiple_bounded_submissions() {
         ("bg_blur", heavy_bg_blur_dl(size), false),
         ("progressive_layer", heavy_progressive_dl(size), false),
         ("glass_dispersion", heavy_glass_dl(size), false),
+        ("noise_multitone", heavy_noise_dl(size), false),
+        ("texture_grain", heavy_texture_dl(size), false),
     ];
 
     for (name, dl, use_assets) in cases {
@@ -336,12 +424,18 @@ fn heavy_passes_split_into_multiple_bounded_submissions() {
             max_texels <= MAX_SUBMIT_TEXEL_OPS,
             "{name}: single submission exceeded MAX_SUBMIT_TEXEL_OPS ({max_texels} > {MAX_SUBMIT_TEXEL_OPS})"
         );
-        // Also verify strip-splitting matches CPU bit-for-bit on a smaller check or directly on adjusted_image.
-        if name == "adjusted_image" {
-            assert!(diags.is_empty(), "{name}: unexpected diags {diags:?}");
+        // Also verify strip-splitting matches CPU bit-for-bit on adjusted_image and noise_multitone.
+        if name == "adjusted_image" || name == "noise_multitone" {
+            if name == "adjusted_image" {
+                assert!(diags.is_empty(), "{name}: unexpected diags {diags:?}");
+            }
             let small_size = [128, 128];
             let small_tgt = target(small_size, 2.0);
-            let small_dl = adjusted_image_dl(small_size, &assets.hash);
+            let small_dl = if name == "adjusted_image" {
+                adjusted_image_dl(small_size, &assets.hash)
+            } else {
+                heavy_noise_dl(small_size)
+            };
             let mut res = rig.resources();
             res.assets = &assets;
             let (small_gpu, _) =

@@ -7,9 +7,9 @@ use super::super::pack::blend_id;
 use super::super::pipelines::{
     COLOR_FORMAT, Program, Target, bind_group_layout, depth_stencil, texture_type, uniform_type,
 };
-use super::super::replay_state::{FrameArea, GpuReplaySession};
+use super::super::replay_state::{FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, strip_areas};
 use super::super::shaders::{NOISE_FIELD_WGSL, TEXTURE_FIELD_WGSL};
-use super::passes::{bind_group, covers_cost, upload_uniform, view_of};
+use super::passes::{bind_group, covers_weighted_cost, upload_uniform, view_of};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::ColorRgba;
 use crate::layout::compose_transform2d;
@@ -24,6 +24,9 @@ use crate::raster::push_diagnostic_dedup_into;
 
 const NOISE_UNIFORM_BYTES: usize = 288;
 const TEXTURE_UNIFORM_BYTES: usize = 192;
+const NOISE_MONO_DUO_SUBMIT_OPS: u64 = 48;
+const NOISE_MULTI_SUBMIT_OPS: u64 = 64;
+const TEXTURE_ALU_SUBMIT_OPS: u64 = 32;
 
 #[derive(Debug)]
 pub struct NoisePipelines {
@@ -179,18 +182,26 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         }
         Ok(())
     })?;
-    session.charge(covers_cost(1, 1, area.size()))?;
     let src_view = view_of(&src);
     let group = bind_group(
         session,
         &session.pipes.noise.noise_layout,
         &[uniform.binding(), View(&src_view)],
     );
-    let pipeline = &session.pipes.noise.noise_4x;
-    let pass = session.frame_pass(area)?;
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &group, &[]);
-    pass.draw(0..3, 0..1);
+    let submit_ops = if spec.kind == NoiseKind::Multitone {
+        NOISE_MULTI_SUBMIT_OPS
+    } else {
+        NOISE_MONO_DUO_SUBMIT_OPS
+    };
+    let ops_per_row = covers_weighted_cost(1, 1, submit_ops, [area.size()[0], 1]).submit_ops;
+    for strip in strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_weighted_cost(1, 1, submit_ops, strip.size()))?;
+        let pipeline = &session.pipes.noise.noise_4x;
+        let pass = session.frame_pass(strip)?;
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
     Ok(())
 }
 
@@ -312,7 +323,7 @@ pub fn draw_textured_layer(
         Ok(())
     })?;
     let taps = if spec.clip_to_shape { 9 } else { 4 };
-    session.charge(covers_cost(1, taps, area.size()))?;
+    let submit_ops = TEXTURE_ALU_SUBMIT_OPS + taps;
     let group = bind_group(
         session,
         &session.pipes.noise.texture_layout,
@@ -322,10 +333,14 @@ pub fn draw_textured_layer(
             View(&src_export_view),
         ],
     );
-    let pipeline = &session.pipes.noise.texture_4x;
-    let pass = session.frame_pass(area)?;
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &group, &[]);
-    pass.draw(0..3, 0..1);
+    let ops_per_row = covers_weighted_cost(1, taps, submit_ops, [area.size()[0], 1]).submit_ops;
+    for strip in strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_weighted_cost(1, taps, submit_ops, strip.size()))?;
+        let pipeline = &session.pipes.noise.texture_4x;
+        let pass = session.frame_pass(strip)?;
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
     Ok(())
 }

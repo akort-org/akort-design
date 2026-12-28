@@ -636,11 +636,9 @@ impl CpuTinySkiaBackend<'_> {
     ) -> DesignResult<Option<(Pixmap, MemoryReservation)>> {
         let view = surfaces.view();
         let corner = view.frame.texel();
-        let (width, height) = surfaces.size();
-        let held = [
-            corner[0]..corner[0].saturating_add_unsigned(width),
-            corner[1]..corner[1].saturating_add_unsigned(height),
-        ];
+        let Some(held) = super::backdrop::seen_surfaces_held(surfaces, scratch) else {
+            return Ok(None);
+        };
         let _coords_res = self.reserve_checked(ProgressiveTable::canvas_samples_bytes(axes))?;
         let (coords, mut reads) = ProgressiveTable::canvas_samples(axis, axes, &held);
         if sharp_grid.any_sharp {

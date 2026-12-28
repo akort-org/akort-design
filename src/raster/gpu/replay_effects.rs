@@ -52,7 +52,9 @@ use crate::raster::display_list::{
     BgBlurSpec, DisplayList, EffectSource, PaintCmd, PathFillRule, PathId, ProgressiveBlurSpec,
     TextureSpec,
 };
-use crate::raster::effects::{CanvasPage, FADED_LAYER_PAD, isolated_layer_blur_px};
+use crate::raster::effects::{
+    CanvasPage, FADED_LAYER_PAD, bg_blur_canvas_read_pad_px, isolated_layer_blur_px,
+};
 use crate::raster::exact::tent::TentKind;
 
 /// Pixels that the frame of a mask group keeps around its source and content.
@@ -390,7 +392,7 @@ pub fn pop_isolated_layer(
     draw_layer(session, &layer, opacity, blend)
 }
 
-/// Current frame's pixels with every blur applied, over the union of their regions; `None` without an effect.
+/// Current frame's pixels with every blur applied, over the union of their read regions; `None` without an effect.
 fn blurred_backdrop(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -399,10 +401,25 @@ fn blurred_backdrop(
     blurs: &[BgBlurSpec],
     below: usize,
 ) -> DesignResult<Option<LayerPixels>> {
+    let parent_whole = session.current_frame()?.whole;
     let mut covered: Option<Region> = None;
     for (slot, spec) in blurs.iter().enumerate() {
         let prog = dl.progressive_bg_blur(below, slot);
         if let Some(region) = glass_region(session, dl, spec, prog)? {
+            let bounds = super::replay::path_data(dl, spec.path)?.bounds;
+            let pad = bg_blur_canvas_read_pad_px(
+                session.look.kernel,
+                session.eff_scale,
+                session.viewport_ts,
+                spec.transform,
+                bounds,
+                spec.radius,
+                prog,
+            );
+            let region = region
+                .widened([pad; 2])
+                .intersect(parent_whole)
+                .unwrap_or(region);
             covered = Some(covered.map_or(region, |all| all.union(region)));
         }
     }
@@ -411,7 +428,9 @@ fn blurred_backdrop(
     };
     // Outside of the frame nothing is needed.
     let frame = Region::full(session.current_frame()?.size);
-    let region = whole.intersect(frame).unwrap_or(Region::full([1; 2]));
+    let Some(region) = whole.intersect(frame) else {
+        return Ok(None);
+    };
     push_seeded_frame(session, region, whole)?;
     for (slot, spec) in blurs.iter().enumerate() {
         let prog = dl.progressive_bg_blur(below, slot);

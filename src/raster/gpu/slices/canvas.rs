@@ -7,7 +7,7 @@ use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, GlassSpec, PaintCmd, PathId, PathVerb,
 };
-use crate::raster::effects::lattice_blur_px;
+use crate::raster::effects::bg_blur_read_reach_px;
 use crate::raster::layer_bounds::{Extent, Scene};
 use crate::raster::raster_shadow::has_lattice;
 
@@ -116,9 +116,7 @@ impl Canvas {
 
     /// Texels around those that a background blur shows from which it computes them.
     pub(super) fn backdrop_reach(&self, radius: f32, transform: Transform2D) -> u32 {
-        (lattice_blur_px(self.kernel, radius, self.eff_scale)
-            * crate::raster::effects::bg_blur_l1_scale(transform))
-        .ceil() as u32
+        bg_blur_read_reach_px(self.kernel, radius, self.eff_scale, transform).ceil() as u32
             + EDGE_SLACK
     }
 

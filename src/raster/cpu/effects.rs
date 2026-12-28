@@ -481,18 +481,19 @@ impl CpuTinySkiaBackend<'_> {
         Ok(Some((mask, res)))
     }
 
-    /// The box of the shape: Figma's glass shows nothing that lies beside it.
+    /// The box of the shape plus any canvas-fallback border read; `None` if inactive or off-surface.
     fn background_blur_region(
         &self,
         blur: &ResolvedBgBlur,
         (cw, ch): (u32, u32),
+        pad: i64,
     ) -> Option<PixelRegion> {
         let bounds = blur.place.bounds_of(&blur.path)?;
-        let region = PixelRegion::around(bounds, (0.0, 0.0), 0, cw, ch);
+        let region = PixelRegion::around(bounds, (0.0, 0.0), pad, cw, ch);
         region.filter(|_| self.blurs_backdrop(blur))
     }
 
-    /// The innermost surface with every blur applied, over the union of their regions; `None` without an effect.
+    /// The innermost surface with every blur applied, over the union of their read regions; `None` without an effect.
     fn surface_under_glass(
         &mut self,
         dl: &DisplayList,
@@ -501,9 +502,21 @@ impl CpuTinySkiaBackend<'_> {
         node: (usize, bool),
     ) -> DesignResult<Option<(PixelRegion, Pixmap, MemoryReservation)>> {
         let size = surfaces.size();
+        let viewport = surfaces.view().canvas_viewport();
+        let pad_of = |blur: &ResolvedBgBlur| {
+            crate::raster::effects::bg_blur_canvas_read_pad_px(
+                self.look.kernel,
+                self.eff_scale,
+                viewport,
+                blur.transform,
+                blur.path.bounds,
+                blur.radius,
+                blur.progressive,
+            )
+        };
         let regions = blurs
             .iter()
-            .filter_map(|blur| self.background_blur_region(blur, size));
+            .filter_map(|blur| self.background_blur_region(blur, size, pad_of(blur)));
         let Some(whole) = regions.reduce(PixelRegion::union) else {
             return Ok(None);
         };
@@ -515,7 +528,7 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(None);
         };
         for blur in blurs {
-            if self.background_blur_region(blur, size).is_none() {
+            if self.background_blur_region(blur, size, 0).is_none() {
                 continue;
             }
             let scratch = Some((&pixmap, whole));

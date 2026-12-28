@@ -5,7 +5,7 @@ use crate::ir::{BlurKernel, Transform2D};
 use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
 use crate::raster::effects::{
-    FADED_LAYER_PAD, isolated_layer_blur_px, lattice_blur_px, progressive_blur_px,
+    FADED_LAYER_PAD, bg_blur_read_reach_px, isolated_layer_blur_px, progressive_blur_px,
 };
 use crate::raster::layer_bounds::{Extent, Scene};
 use crate::raster::outline::CanvasTransform;
@@ -50,10 +50,14 @@ impl VisibleRows {
         kernel: BlurKernel,
     ) -> Self {
         let behind =
-            |radius: f32, prog: Option<crate::raster::display_list::ProgressiveBlurSpec>| {
+            |radius: f32,
+             transform: Transform2D,
+             prog: Option<crate::raster::display_list::ProgressiveBlurSpec>| {
                 let px = match prog {
                     Some(spec) => i64::from(progressive_blur_px(kernel, spec, eff_scale)),
-                    None => lattice_blur_px(kernel, radius, eff_scale).ceil() as i64,
+                    None => {
+                        bg_blur_read_reach_px(kernel, radius, eff_scale, transform).ceil() as i64
+                    }
                 };
                 px + 1
             };
@@ -63,7 +67,7 @@ impl VisibleRows {
             .enumerate()
             .map(|(idx, cmd)| match cmd {
                 PaintCmd::BackgroundBlur { spec, .. } => {
-                    behind(spec.radius, dl.progressive_bg_blur(idx, 0))
+                    behind(spec.radius, spec.transform, dl.progressive_bg_blur(idx, 0))
                 }
                 PaintCmd::Glass { spec, .. } => {
                     let vp = Transform2D {
@@ -84,7 +88,9 @@ impl VisibleRows {
                     let blurs: i64 = bg_blurs
                         .iter()
                         .enumerate()
-                        .map(|(slot, b)| behind(b.radius, dl.progressive_bg_blur(idx, slot)))
+                        .map(|(slot, b)| {
+                            behind(b.radius, b.transform, dl.progressive_bg_blur(idx, slot))
+                        })
                         .sum();
                     let layer = isolated_layer_blur_px(
                         kernel,

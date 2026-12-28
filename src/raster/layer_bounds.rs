@@ -8,7 +8,7 @@ use crate::raster::display_list::{
     ProgressiveBlurSpec, StrokeSpec,
 };
 use crate::raster::effects::{
-    MAX_OFFSET_PX, lattice_blur_px, progressive_blur_px, scaled_effect_i64,
+    MAX_OFFSET_PX, bg_blur_read_reach_px, progressive_blur_px, scaled_effect_i64,
 };
 use crate::raster::outline::CanvasTransform;
 use crate::raster::paint::CapShape;
@@ -300,7 +300,7 @@ impl<'d> Scene<'d> {
         let shape = self.path(spec.path, &spec.transform);
         let reach = match prog {
             Some(pspec) => f64::from(progressive_blur_px(self.kernel, pspec, self.eff_scale)),
-            None => lattice_blur_px(self.kernel, spec.radius, self.eff_scale),
+            None => bg_blur_read_reach_px(self.kernel, spec.radius, self.eff_scale, spec.transform),
         };
         shape.grown(self.px(reach + REGION_PAD_PX))
     }

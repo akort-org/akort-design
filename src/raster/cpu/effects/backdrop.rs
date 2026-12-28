@@ -146,10 +146,9 @@ impl CpuTinySkiaBackend<'_> {
         let (cells, _cells_res) = match redrawn {
             Some(redrawn) => self.blur_redrawn(&redrawn, view, [ground, inside], &seen)?,
             None => {
-                let held = [
-                    on_root(0, [0, width.into()]),
-                    on_root(1, [0, height.into()]),
-                ];
+                let Some(held) = seen_surfaces_held(surfaces, scratch) else {
+                    return Ok(None);
+                };
                 let pad = if turned_axes.is_some_and(|t| t.box_uv.is_some()) {
                     3.0 * inside.cell_texels()
                 } else {
@@ -613,6 +612,43 @@ pub(super) fn weighed(color: [f32; 4]) -> [f32; 4] {
         return color;
     }
     color.map(|channel| channel.min(alpha) / alpha)
+}
+
+/// Whole-canvas texel box held by every open surface in `seen_surfaces` (with `scratch` applied); mirrors GPU `canvas_area`.
+pub(super) fn seen_surfaces_held(
+    surfaces: &SurfaceStack<'_>,
+    scratch: Option<Scratch<'_>>,
+) -> Option<[Range<i32>; 2]> {
+    let view = surfaces.view();
+    let corner = view.frame.texel();
+    let (rx, ry) = view.roi_offset;
+    let roi = [rx as i64, ry as i64];
+    let mut seen = surfaces.seen_surfaces();
+    if let (Some(innermost), Some((pixels, part))) = (seen.last_mut(), scratch) {
+        innermost.pixels = pixels;
+        innermost.origin[0] += part.min_x;
+        innermost.origin[1] += part.min_y;
+    }
+    let mut lo = [i64::MIN; 2];
+    let mut hi = [i64::MAX; 2];
+    for surface in &seen {
+        let size = [
+            i64::from(surface.pixels.width()),
+            i64::from(surface.pixels.height()),
+        ];
+        for axis in 0..2 {
+            lo[axis] = lo[axis].max(surface.origin[axis]);
+            hi[axis] = hi[axis].min(surface.origin[axis] + size[axis]);
+        }
+    }
+    if lo[0] >= hi[0] || lo[1] >= hi[1] {
+        return None;
+    }
+    Some([0, 1].map(|axis: usize| {
+        let start = corner[axis].saturating_add((lo[axis] - roi[axis]) as i32);
+        let end = corner[axis].saturating_add((hi[axis] - roi[axis]) as i32);
+        start..end
+    }))
 }
 
 pub(super) fn rows(

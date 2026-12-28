@@ -316,12 +316,24 @@ impl CpuTinySkiaBackend<'_> {
         pad: [i64; 2],
     ) -> DesignResult<([i32; 2], Pixmap, crate::limits::MemoryReservation)> {
         let view = surfaces.view();
+        let corner = view.frame.texel();
         let (cw, ch) = surfaces.size();
+        let [h_min_x, h_min_y, h_max_x, h_max_y] = super::backdrop::seen_surfaces_held(
+            surfaces, None,
+        )
+        .map_or([0, 0, i64::from(cw), i64::from(ch)], |[hx, hy]| {
+            [
+                i64::from(hx.start) - i64::from(corner[0]),
+                i64::from(hy.start) - i64::from(corner[1]),
+                i64::from(hx.end) - i64::from(corner[0]),
+                i64::from(hy.end) - i64::from(corner[1]),
+            ]
+        });
         let snap = PixelRegion {
-            min_x: (region.min_x - pad[0]).max(0),
-            min_y: (region.min_y - pad[1]).max(0),
-            max_x: (region.max_x + pad[0]).min(i64::from(cw)),
-            max_y: (region.max_y + pad[1]).min(i64::from(ch)),
+            min_x: (region.min_x - pad[0]).max(h_min_x),
+            min_y: (region.min_y - pad[1]).max(h_min_y),
+            max_x: (region.max_x + pad[0]).min(h_max_x),
+            max_y: (region.max_y + pad[1]).min(h_max_y),
         };
         let (left, top) = snap.origin();
         let snap_view = view.shifted(left, top);

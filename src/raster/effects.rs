@@ -5,7 +5,10 @@ use crate::ir::{BlurKernel, CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::{MAX_RENDER_EDGE, RequestMemoryBudget};
 
 use super::display_list::{DisplayList, PaintCmd, ProgressiveBlurSpec};
-use super::exact::progressive_blur::{ProgressiveAxis, sharp_read_range};
+use super::exact::lattice::{Lattice, TurnedAxes};
+use super::exact::progressive_blur::{
+    ProgressiveAxis, progressive_bg_border_pad_canvas_px, sharp_read_range,
+};
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::exact::tinted;
 use super::layer_bounds::{self, Extent};
@@ -129,7 +132,7 @@ pub(super) fn sharp_command_read_pad_px(
         if let Some(pspec) = dl.progressive_bg_blur(idx, slot) {
             progressive_blur_px(kernel, pspec, eff_scale).saturating_add(1)
         } else if clamp_effect_sigma(radius, eff_scale) > LEAST_SIGMA {
-            ((lattice_blur_px(kernel, radius, eff_scale) * bg_blur_l1_scale(ts))
+            (bg_blur_read_reach_px(kernel, radius, eff_scale, ts)
                 .ceil()
                 .clamp(0.0, f64::from(1 << 24)) as u32)
                 .saturating_add(1)
@@ -484,6 +487,59 @@ pub(super) fn is_upright_glass(ts: Transform2D) -> bool {
     // Turns by whole quarters are stored with the rounding of sine and cosine.
     let slack = TURN_SLACK * (a + b + c + d);
     b.max(c) <= slack || a.max(d) <= slack
+}
+
+/// Canvas-texel read reach around a background blur, including turned-blur cell reach and halo.
+pub(super) fn bg_blur_read_reach_px(
+    kernel: BlurKernel,
+    radius: f32,
+    eff_scale: f32,
+    transform: Transform2D,
+) -> f64 {
+    let base = lattice_blur_px(kernel, radius, eff_scale);
+    if is_upright_glass(transform) {
+        return base;
+    }
+    let l1 = bg_blur_l1_scale(transform);
+    let turned_radius = f64::from(radius) * f64::from(eff_scale);
+    if !turned_radius.is_finite() || turned_radius <= 0.0 {
+        return base * l1;
+    }
+    let lat = Lattice::of_turned_glass(kernel, turned_radius, l1);
+    let cells = (lat.tent().reach() as f64 * l1).ceil() + 3.0;
+    (base * l1).max(cells * lat.cell_texels())
+}
+
+/// Extra canvas texels around a background blur's outline that its canvas-fallback path reads.
+pub(super) fn bg_blur_canvas_read_pad_px(
+    kernel: BlurKernel,
+    eff_scale: f32,
+    viewport: Transform2D,
+    transform: Transform2D,
+    path_bounds: [f32; 4],
+    radius: f32,
+    progressive: Option<ProgressiveBlurSpec>,
+) -> i64 {
+    if let Some(pspec) = progressive {
+        let rc_max = f64::from(kernel.reach(pspec.max_radius())) * f64::from(eff_scale);
+        let border = progressive_bg_border_pad_canvas_px(rc_max, pspec.s_theta()).ceil();
+        return (border.max(2.0).clamp(0.0, f64::from(1 << 24)) as i64) + 2;
+    }
+    if is_upright_glass(transform) {
+        return 0;
+    }
+    let Some(turned) = TurnedAxes::from_transform(viewport, transform, path_bounds) else {
+        return 0;
+    };
+    if turned.box_uv.is_none() {
+        return 0;
+    }
+    let lattice =
+        Lattice::of_turned_glass(kernel, f64::from(radius) * f64::from(eff_scale), turned.l1);
+    ((3.0 * lattice.cell_texels())
+        .ceil()
+        .clamp(0.0, f64::from(1 << 24)) as i64)
+        + 2
 }
 
 /// L1 axis-aligned margin factor for a turned background blur (1.0 when upright).

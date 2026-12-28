@@ -287,6 +287,190 @@ fn narrow_cubic_crossing_and_near_miss_are_exact_at_both_ends() {
 }
 
 #[test]
+fn tangent_touch_on_quad_and_cubic_is_found_at_both_ends() {
+    // Exact quad tangency at t = 0.2 -> (18, 0), before crossing (-17.987, 0.683) at t = 0.483.
+    let mut quad_fwd = PathBuilder::new();
+    quad_fwd.move_to(0.0, 0.0);
+    quad_fwd.quad_to(90.0, -0.5, -270.0, 4.0);
+    let quad_fwd = quad_fwd.finish().unwrap();
+
+    let ends = line_ends(&quad_fwd, 4.0, |_| {
+        [StrokeCap::TriangleArrow, StrokeCap::None]
+    });
+    let start_end = &ends[0].as_ref().unwrap()[0];
+    assert!(
+        start_end.outward[0] < -0.99 && start_end.outward[1].abs() < 1e-4,
+        "quad tangent touch missed at start: {:?}",
+        start_end.outward
+    );
+    let trimmed = trim_ends(&quad_fwd, |_| [18.0, 0.0]).unwrap();
+    let first_pt = trimmed.points()[0];
+    assert!(
+        (first_pt.x - 18.0).abs() < 1e-4 && first_pt.y.abs() < 1e-4,
+        "quad tangent trim start wrong: {first_pt:?}"
+    );
+
+    let mut quad_rev = PathBuilder::new();
+    quad_rev.move_to(-270.0, 4.0);
+    quad_rev.quad_to(90.0, -0.5, 0.0, 0.0);
+    let quad_rev = quad_rev.finish().unwrap();
+
+    let ends = line_ends(&quad_rev, 4.0, |_| {
+        [StrokeCap::None, StrokeCap::TriangleArrow]
+    });
+    let last_end = &ends[0].as_ref().unwrap()[1];
+    assert!(
+        last_end.outward[0] < -0.99 && last_end.outward[1].abs() < 1e-4,
+        "quad tangent touch missed at end: {:?}",
+        last_end.outward
+    );
+    let trimmed = trim_ends(&quad_rev, |_| [0.0, 18.0]).unwrap();
+    let last_pt = *trimmed.points().last().unwrap();
+    assert!(
+        (last_pt.x - 18.0).abs() < 1e-4 && last_pt.y.abs() < 1e-4,
+        "quad tangent trim end wrong: {last_pt:?}"
+    );
+
+    // Exact cubic tangency at t = 1/3 -> (18, 0), before crossing (-18, y) on the way to (-108, 0).
+    let mut cubic_fwd = PathBuilder::new();
+    cubic_fwd.move_to(0.0, 0.0);
+    cubic_fwd.cubic_to(31.5, -0.5, 36.0, 1.0, -108.0, 0.0);
+    let cubic_fwd = cubic_fwd.finish().unwrap();
+
+    let ends = line_ends(&cubic_fwd, 4.0, |_| {
+        [StrokeCap::TriangleArrow, StrokeCap::None]
+    });
+    let start_end = &ends[0].as_ref().unwrap()[0];
+    assert!(
+        start_end.outward[0] < -0.99 && start_end.outward[1].abs() < 1e-4,
+        "cubic tangent touch missed at start: {:?}",
+        start_end.outward
+    );
+    let trimmed = trim_ends(&cubic_fwd, |_| [18.0, 0.0]).unwrap();
+    let first_pt = trimmed.points()[0];
+    assert!(
+        (first_pt.x - 18.0).abs() < 1e-4 && first_pt.y.abs() < 1e-4,
+        "cubic tangent trim start wrong: {first_pt:?}"
+    );
+
+    let mut cubic_rev = PathBuilder::new();
+    cubic_rev.move_to(-108.0, 0.0);
+    cubic_rev.cubic_to(36.0, 1.0, 31.5, -0.5, 0.0, 0.0);
+    let cubic_rev = cubic_rev.finish().unwrap();
+
+    let ends = line_ends(&cubic_rev, 4.0, |_| {
+        [StrokeCap::None, StrokeCap::TriangleArrow]
+    });
+    let last_end = &ends[0].as_ref().unwrap()[1];
+    assert!(
+        last_end.outward[0] < -0.99 && last_end.outward[1].abs() < 1e-4,
+        "cubic tangent touch missed at end: {:?}",
+        last_end.outward
+    );
+    let trimmed = trim_ends(&cubic_rev, |_| [0.0, 18.0]).unwrap();
+    let last_pt = *trimmed.points().last().unwrap();
+    assert!(
+        (last_pt.x - 18.0).abs() < 1e-4 && last_pt.y.abs() < 1e-4,
+        "cubic tangent trim end wrong: {last_pt:?}"
+    );
+}
+
+#[test]
+fn f32_rounded_touch_counts_within_tolerance_for_line_quad_and_cubic() {
+    // One f32 ULP below 18.0 is within TOUCH_REL_TOL (= f32::EPSILON) and counts as a touch.
+    let touch_x = 18.0_f32.next_down();
+    let mut line_fwd = PathBuilder::new();
+    line_fwd.move_to(0.0, 0.0);
+    line_fwd.line_to(touch_x, 0.0);
+    line_fwd.line_to(-30.0, 0.0);
+    let line_fwd = line_fwd.finish().unwrap();
+
+    let ends = line_ends(&line_fwd, 4.0, |_| {
+        [StrokeCap::TriangleArrow, StrokeCap::None]
+    });
+    assert!(
+        ends[0].as_ref().unwrap()[0].outward[0] < -0.99,
+        "f32-rounded line touch missed at start: {:?}",
+        ends[0].as_ref().unwrap()[0].outward
+    );
+
+    let mut line_rev = PathBuilder::new();
+    line_rev.move_to(-30.0, 0.0);
+    line_rev.line_to(touch_x, 0.0);
+    line_rev.line_to(0.0, 0.0);
+    let line_rev = line_rev.finish().unwrap();
+
+    let ends = line_ends(&line_rev, 4.0, |_| {
+        [StrokeCap::None, StrokeCap::TriangleArrow]
+    });
+    assert!(
+        ends[0].as_ref().unwrap()[1].outward[0] < -0.99,
+        "f32-rounded line touch missed at end: {:?}",
+        ends[0].as_ref().unwrap()[1].outward
+    );
+
+    // Quad whose exact peak is 0.5 * f32::EPSILON below 18.0 counts; 10 * f32::EPSILON below misses.
+    let scale_in = 1.0_f32 - 0.5 * f32::EPSILON;
+    let mut quad_in = PathBuilder::new();
+    quad_in.move_to(0.0, 0.0);
+    quad_in.quad_to(
+        90.0 * scale_in,
+        -0.5 * scale_in,
+        -270.0 * scale_in,
+        4.0 * scale_in,
+    );
+    let quad_in = quad_in.finish().unwrap();
+    let ends = line_ends(&quad_in, 4.0, |_| {
+        [StrokeCap::TriangleArrow, StrokeCap::None]
+    });
+    assert!(
+        ends[0].as_ref().unwrap()[0].outward[0] < -0.99,
+        "f32-rounded quad touch missed: {:?}",
+        ends[0].as_ref().unwrap()[0].outward
+    );
+
+    let scale_out = 1.0_f32 - 10.0 * f32::EPSILON;
+    let mut quad_out = PathBuilder::new();
+    quad_out.move_to(0.0, 0.0);
+    quad_out.quad_to(
+        90.0 * scale_out,
+        -0.5 * scale_out,
+        -270.0 * scale_out,
+        4.0 * scale_out,
+    );
+    let quad_out = quad_out.finish().unwrap();
+    let ends = line_ends(&quad_out, 4.0, |_| {
+        [StrokeCap::TriangleArrow, StrokeCap::None]
+    });
+    assert!(
+        ends[0].as_ref().unwrap()[0].outward[0] > 0.99,
+        "quad strictly outside touch tolerance should skip to later crossing: {:?}",
+        ends[0].as_ref().unwrap()[0].outward
+    );
+
+    // Cubic whose peak is 0.5 * f32::EPSILON below 18.0 counts at both ends.
+    let mut cubic_in = PathBuilder::new();
+    cubic_in.move_to(-108.0 * scale_in, 0.0);
+    cubic_in.cubic_to(
+        36.0 * scale_in,
+        1.0 * scale_in,
+        31.5 * scale_in,
+        -0.5 * scale_in,
+        0.0,
+        0.0,
+    );
+    let cubic_in = cubic_in.finish().unwrap();
+    let ends = line_ends(&cubic_in, 4.0, |_| {
+        [StrokeCap::None, StrokeCap::TriangleArrow]
+    });
+    assert!(
+        ends[0].as_ref().unwrap()[1].outward[0] < -0.99,
+        "f32-rounded cubic touch missed at end: {:?}",
+        ends[0].as_ref().unwrap()[1].outward
+    );
+}
+
+#[test]
 fn a_triangle_that_points_back_narrows_to_the_width_of_its_line() {
     // No sample of the oracle's cell lc-triangle is off, whose weight is 4.
     let stroke = Stroke {

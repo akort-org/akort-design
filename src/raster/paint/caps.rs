@@ -20,6 +20,10 @@ const LEG: f32 = 4.5;
 
 /// Radius of the circle in weights: no pixel of the oracle's cells lc-circle and vc-circle is off.
 const RADIUS: f32 = 8.0 / 3.0;
+/// One `f32` ULP relative distance tolerance, matching `f32` path coordinates and stroke weights.
+const TOUCH_REL_TOL: f64 = f32::EPSILON as f64;
+const TOUCH_H_MIN: f64 = TOUCH_REL_TOL * (TOUCH_REL_TOL - 2.0);
+const TOUCH_MIN_SQ: f64 = 1.0 + TOUCH_H_MIN;
 
 /// Sizes of a cap in weights of its stroke.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,8 +149,8 @@ fn segment_crosses_circle(seg: PathSeg, tip: kurbo::Point, cut: f64, reverse: bo
         return None;
     }
     let scaled = |p: kurbo::Point| (p - tip) * inv_cut;
-    let outside = |u: f64| scaled(seg.eval(if reverse { 1.0 - u } else { u })).hypot2() >= 1.0;
-    if outside(0.0) {
+    let eval_h = |u: f64| scaled(seg.eval(if reverse { 1.0 - u } else { u })).hypot2() - 1.0;
+    if eval_h(0.0) >= TOUCH_H_MIN {
         return Some(0.0);
     }
     match seg {
@@ -157,8 +161,12 @@ fn segment_crosses_circle(seg: PathSeg, tip: kurbo::Point, cut: f64, reverse: bo
                 (line.p0, line.p1)
             };
             let (sa, sb) = (scaled(a), scaled(b));
-            if sb.hypot2() < 1.0 {
+            let sb_sq = sb.hypot2();
+            if sb_sq < TOUCH_MIN_SQ {
                 return None;
+            }
+            if sb_sq < 1.0 {
+                return Some(1.0);
             }
             let d = sb - sa;
             let aa = d.hypot2();
@@ -176,10 +184,10 @@ fn segment_crosses_circle(seg: PathSeg, tip: kurbo::Point, cut: f64, reverse: bo
                 [q.p0, q.p1, q.p2]
             };
             let qv = pts.map(scaled);
-            if qv.iter().all(|v| v.hypot2() < 1.0) {
+            if qv.iter().all(|v| v.hypot2() < TOUCH_MIN_SQ) {
                 return None;
             }
-            first_bernstein_crossing(bernstein_quad(qv), outside)
+            first_circle_contact(deriv_quad(qv), eval_h)
         }
         PathSeg::Cubic(c) => {
             let pts = if reverse {
@@ -188,33 +196,33 @@ fn segment_crosses_circle(seg: PathSeg, tip: kurbo::Point, cut: f64, reverse: bo
                 [c.p0, c.p1, c.p2, c.p3]
             };
             let cv = pts.map(scaled);
-            if cv.iter().all(|v| v.hypot2() < 1.0) {
+            if cv.iter().all(|v| v.hypot2() < TOUCH_MIN_SQ) {
                 return None;
             }
-            first_bernstein_crossing(bernstein_cubic(cv), outside)
+            first_circle_contact(deriv_cubic(cv), eval_h)
         }
     }
 }
 
-fn bernstein_quad(q: [kurbo::Vec2; 3]) -> [f64; 5] {
+fn deriv_quad(q: [kurbo::Vec2; 3]) -> [f64; 4] {
+    let v = [q[1] - q[0], q[2] - q[1]];
     [
-        q[0].hypot2() - 1.0,
-        q[0].dot(q[1]) - 1.0,
-        (q[0].dot(q[2]) + 2.0 * q[1].hypot2()) / 3.0 - 1.0,
-        q[1].dot(q[2]) - 1.0,
-        q[2].hypot2() - 1.0,
+        q[0].dot(v[0]),
+        (q[0].dot(v[1]) + 2.0 * q[1].dot(v[0])) / 3.0,
+        (2.0 * q[1].dot(v[1]) + q[2].dot(v[0])) / 3.0,
+        q[2].dot(v[1]),
     ]
 }
 
-fn bernstein_cubic(q: [kurbo::Vec2; 4]) -> [f64; 7] {
+fn deriv_cubic(q: [kurbo::Vec2; 4]) -> [f64; 6] {
+    let v = [q[1] - q[0], q[2] - q[1], q[3] - q[2]];
     [
-        q[0].hypot2() - 1.0,
-        q[0].dot(q[1]) - 1.0,
-        0.4 * q[0].dot(q[2]) + 0.6 * q[1].hypot2() - 1.0,
-        0.1 * q[0].dot(q[3]) + 0.9 * q[1].dot(q[2]) - 1.0,
-        0.4 * q[1].dot(q[3]) + 0.6 * q[2].hypot2() - 1.0,
-        q[2].dot(q[3]) - 1.0,
-        q[3].hypot2() - 1.0,
+        q[0].dot(v[0]),
+        0.4 * q[0].dot(v[1]) + 0.6 * q[1].dot(v[0]),
+        0.1 * q[0].dot(v[2]) + 0.6 * q[1].dot(v[1]) + 0.3 * q[2].dot(v[0]),
+        0.3 * q[1].dot(v[2]) + 0.6 * q[2].dot(v[1]) + 0.1 * q[3].dot(v[0]),
+        0.6 * q[2].dot(v[2]) + 0.4 * q[3].dot(v[1]),
+        q[3].dot(v[2]),
     ]
 }
 
@@ -233,48 +241,110 @@ fn split_bernstein<const N: usize>(mut work: [f64; N]) -> ([f64; N], [f64; N]) {
     (left, right)
 }
 
-fn has_single_crossing(b: &[f64]) -> bool {
-    let mut changes = 0u8;
-    let mut prev_neg = b[0] < 0.0;
-    for &c in &b[1..] {
-        let neg = c < 0.0;
-        if neg != prev_neg {
-            changes += 1;
-            if changes > 1 {
-                return false;
-            }
-            prev_neg = neg;
+fn eval_bernstein<const N: usize>(mut work: [f64; N], s: f64) -> f64 {
+    let t = 1.0 - s;
+    for k in 1..N {
+        for i in 0..N - k {
+            work[i] = t * work[i] + s * work[i + 1];
         }
     }
-    changes == 1
+    work[0]
 }
 
-/// First `u` in `[0, 1]` where `|P(u) - tip|^2 / cut^2 - 1` reaches `0`, via Bernstein subdivision.
-fn first_bernstein_crossing<const N: usize>(
-    coeffs: [f64; N],
-    outside: impl Fn(f64) -> bool,
-) -> Option<f64> {
+fn sign_changes(b: &[f64]) -> (u8, i8) {
+    let mut changes = 0u8;
+    let mut first = 0i8;
+    let mut prev = 0i8;
+    for &c in b {
+        let s = if c > 0.0 {
+            1
+        } else if c < 0.0 {
+            -1
+        } else {
+            0
+        };
+        if s != 0 {
+            if first == 0 {
+                first = s;
+            } else if s != prev {
+                changes += 1;
+            }
+            prev = s;
+        }
+    }
+    (changes, first)
+}
+
+fn find_deriv_roots<const M: usize>(deriv: [f64; M]) -> Vec<f64> {
     const MAX_DEPTH: u8 = 52;
     const MAX_VISITS: u32 = 2048;
-    if !coeffs.iter().all(|c| c.is_finite()) {
-        return None;
-    }
+    let mut roots = Vec::with_capacity(M);
     let mut stack = Vec::with_capacity(64);
-    stack.push((coeffs, 0.0_f64, 1.0_f64, 0_u8));
+    stack.push((deriv, 0.0_f64, 1.0_f64, 0_u8));
     let mut visits = 0_u32;
-    while let Some((b, lo, hi, depth)) = stack.pop() {
+    while let Some((d, lo, hi, depth)) = stack.pop() {
         visits += 1;
-        if b.iter().all(|&c| c < 0.0) {
+        let (changes, first_sign) = sign_changes(&d);
+        if changes == 0 {
             continue;
         }
-        if b[0] >= 0.0 {
-            return Some(lo);
-        }
-        if b[N - 1] >= 0.0 && outside(hi) && has_single_crossing(&b) {
-            let (mut a, mut c) = (lo, hi);
+        if changes == 1 {
+            let (mut a, mut c) = (0.0_f64, 1.0_f64);
             for _ in 0..MAX_DEPTH {
+                let s = 0.5 * (a + c);
+                let v = eval_bernstein(d, s);
+                if v == 0.0 {
+                    a = s;
+                    c = s;
+                    break;
+                }
+                if (v > 0.0) == (first_sign > 0) {
+                    a = s;
+                } else {
+                    c = s;
+                }
+            }
+            roots.push(lo + (hi - lo) * 0.5 * (a + c));
+            continue;
+        }
+        if depth >= MAX_DEPTH || visits >= MAX_VISITS {
+            roots.push(0.5 * (lo + hi));
+            continue;
+        }
+        let (left, right) = split_bernstein(d);
+        let mid = 0.5 * (lo + hi);
+        if left[M - 1] == 0.0 {
+            roots.push(mid);
+        }
+        stack.push((right, mid, hi, depth + 1));
+        stack.push((left, lo, mid, depth + 1));
+    }
+    roots.sort_by(f64::total_cmp);
+    roots
+}
+
+/// First `u` in `[0, 1]` where distance reaches `cut` (or touches within `TOUCH_REL_TOL`), via monotone spans between `h'` roots.
+fn first_circle_contact<const M: usize>(
+    deriv: [f64; M],
+    eval_h: impl Fn(f64) -> f64,
+) -> Option<f64> {
+    const BISECT_STEPS: u8 = 52;
+    if !deriv.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let mut stops = find_deriv_roots(deriv);
+    stops.retain(|&u| u > 0.0 && u < 1.0);
+    stops.dedup();
+    stops.push(1.0);
+    let mut prev_u = 0.0;
+    for idx in 0..stops.len() {
+        let u = stops[idx];
+        let hu = eval_h(u);
+        if hu >= 0.0 {
+            let (mut a, mut c) = (prev_u, u);
+            for _ in 0..BISECT_STEPS {
                 let mid = 0.5 * (a + c);
-                if outside(mid) {
+                if eval_h(mid) >= 0.0 {
                     c = mid;
                 } else {
                     a = mid;
@@ -282,29 +352,15 @@ fn first_bernstein_crossing<const N: usize>(
             }
             return Some(0.5 * (a + c));
         }
-        if depth >= MAX_DEPTH || visits >= MAX_VISITS {
-            let mid = 0.5 * (lo + hi);
-            if outside(mid) {
-                return Some(mid);
-            }
-            if outside(hi) {
-                return Some(hi);
-            }
-            continue;
-        }
-        let (mut left, right) = split_bernstein(b);
-        let mid = 0.5 * (lo + hi);
-        if outside(mid) {
-            left[N - 1] = left[N - 1].max(0.0);
-            stack.push((left, lo, mid, depth + 1));
-        } else {
-            if right.iter().any(|&c| c >= 0.0) {
-                stack.push((right, mid, hi, depth + 1));
-            }
-            if left.iter().any(|&c| c >= 0.0) {
-                stack.push((left, lo, mid, depth + 1));
+        if hu >= TOUCH_H_MIN {
+            let rises_next = stops
+                .get(idx + 1)
+                .is_some_and(|&next_u| eval_h(next_u) > hu);
+            if !rises_next {
+                return Some(u);
             }
         }
+        prev_u = u;
     }
     None
 }

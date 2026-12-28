@@ -31,6 +31,14 @@ use crate::limits::DesignLimits;
 
 use self::primitives::{is_node_keyword, parse_node_keyword, token_desc};
 
+/// Parses `.akdesign` source text into a normalized [`ParsedModule`] using [`DesignLimits::default`].
+///
+/// `file` is recorded on `ParsedModule::rel_path`, source spans, and parse diagnostics.
+///
+/// # Errors
+/// Returns [`crate::error::DesignError::Parse`] on syntax, duplicate-ID, or strict-ID errors,
+/// or [`crate::error::DesignError::LimitExceeded`] when source bytes, AST depth, nodes, or
+/// artboards exceed default limits.
 pub fn parse_source(
     source: &str,
     file: Option<&str>,
@@ -39,6 +47,16 @@ pub fn parse_source(
     parse_source_with_limits(source, file, mode, &DesignLimits::default())
 }
 
+/// Parses `.akdesign` source text into a normalized [`ParsedModule`] under `limits` clamped to hard ceilings.
+///
+/// In [`ParseMode::Strict`], every page and node must specify a unique dot-kebab-case `id`.
+/// In [`ParseMode::DraftAssignIds`] and [`ParseMode::LosslessImport`], omitted IDs are synthesized
+/// deterministically from node names and recorded in `ParsedModule::made_ids`.
+///
+/// # Errors
+/// Returns [`crate::error::DesignError::Parse`] on syntax or ID violations, or
+/// [`crate::error::DesignError::LimitExceeded`] when `max_source_bytes`, `max_ast_depth`,
+/// `max_nodes`, or `max_artboards` is exceeded.
 pub fn parse_source_with_limits(
     source: &str,
     file: Option<&str>,

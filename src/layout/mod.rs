@@ -1,3 +1,12 @@
+//! Auto-layout, stored-geometry resolution, and 2D world transform calculation.
+//!
+//! Implements [`TaffyLayoutEngine`] for flexbox/grid auto-layout, [`resolve_stored`] for
+//! non-auto-layout stored frames, and 2D transform/bounds math in [`bounds`]
+//! ([`compute_world_transforms`], [`compute_render_bounds`], [`apply_constraints`]).
+//! Coordinates and sizes are in logical design pixels (`f32`). Missing pages fail with
+//! [`crate::error::DesignError::NotFound`] and Taffy failures surface as
+//! [`crate::error::DesignError::Layout`].
+
 pub mod bounds;
 pub mod stored;
 pub mod taffy_adapter;

@@ -11,19 +11,29 @@ use super::order::{
     emit_merged_slot, filter_dedup, find_parent_cycle, merge_common_order, sort_key_for,
 };
 
+/// Single property or existence conflict detected during a 3-way merge (resolved in favor of `ours` in [`MergeResult::document`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergeConflict {
+    /// Target entity identifier (`"document"`, `"page:..."`, `"source:..."`, `"node:..."`, etc.).
     pub node_id: String,
+    /// Conflicting field or structural key (for example `"existence"`, `"children"`, or a property path).
     pub property: String,
+    /// Value in the common `base` revision.
     pub base: DiffValue,
+    /// Value in `ours` (kept in the merged document on conflict).
     pub ours: DiffValue,
+    /// Value in `theirs`.
     pub theirs: DiffValue,
 }
 
+/// Output of a 3-way scene merge from [`super::merge_scenes`] and its budget/limits variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergeResult {
+    /// Normalized, invariant-checked merged [`AkDesignDocument`].
     pub document: AkDesignDocument,
+    /// Sorted list of conflicting changes where both `ours` and `theirs` diverged from `base`.
     pub conflicts: Vec<MergeConflict>,
+    /// Count of non-conflicting changes automatically merged across nodes, pages, resources, and preserved data.
     pub auto_merged_count: usize,
 }
 

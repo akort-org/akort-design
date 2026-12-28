@@ -85,37 +85,57 @@ pub const ALL_RULE_IDS: &[&str] = &[
     RULE_NO_DUPLICATE_SUBTREE,
 ];
 
+/// Rule-selection and severity preset for [`LintConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum LintPreset {
+    /// Enables every rule in [`ALL_RULE_IDS`] at its default severity (default).
     #[default]
     All,
+    /// Enables all rules except [`RULE_NO_HIDDEN_LAYERS`].
     Recommended,
+    /// Enables all rules and escalates [`LintSeverity::Warning`] findings to [`LintSeverity::Error`].
     Strict,
+    /// Enables only accessibility rules: `wcag-contrast`, `min-text-size`, `touch-target-size`, and `no-zero-size`.
     Accessibility,
 }
 
 /// Grid step used when neither the caller nor the manifest sets one.
 pub const DEFAULT_SPACING_GRID: f32 = 4.0;
 
+/// Configuration controlling active lint rules, thresholds, tolerances, and overlap bounds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LintConfig {
+    /// Active rule and severity preset (default [`LintPreset::All`]).
     pub preset: LintPreset,
+    /// Minimum allowed text font size in px for `min-text-size` (default `12.0`).
     pub min_text_size: f32,
+    /// Minimum interactive target width/height in px for `touch-target-size` (default `44.0`).
     pub min_touch_target: f32,
+    /// Maximum allowed layer nesting depth for `max-nesting-depth` (default `8`).
     pub max_nesting_depth: usize,
+    /// Minimum node count for a subtree to trigger `no-duplicate-subtree` (default `4`).
     pub min_duplicate_nodes: usize,
+    /// Maximum pairwise sibling overlap checks before truncating (default [`MAX_OVERLAP_CHECKS`]).
     pub max_overlap_checks: usize,
+    /// Maximum overlap reports emitted before truncating (default [`MAX_OVERLAP_REPORTS`]).
     pub max_overlap_reports: usize,
     /// Explicit grid step; `None` inherits the manifest `[rules] spacing_grid`, else `DEFAULT_SPACING_GRID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacing_grid: Option<f32>,
+    /// Maximum per-channel normalized RGBA delta (`0.0..=1.0`) when matching hardcoded colors to tokens (default `0.01`).
     pub color_match_tolerance: f32,
+    /// Maximum corner radius delta in px when matching tokens or `radius_scale` (default `0.5`).
     pub radius_match_tolerance: f32,
+    /// Minimum intersection overlap in px required to report overlapping siblings (default `0.5`).
     pub overlap_epsilon: f32,
+    /// Allowed child overflow past an unclipped parent frame in px before reporting (default `0.5`).
     pub overflow_tolerance: f32,
+    /// Opacity below which a visible layer triggers `no-detached-opacity` (default `0.05`).
     pub min_opacity_threshold: f32,
+    /// Allowed corner radius scale values in px for `consistent-radius` (default `[0, 2, 4, 6, 8, 12, 16, 20, 24, 32, 9999]`).
     pub radius_scale: Vec<f32>,
+    /// Explicit rule IDs disabled regardless of `preset`.
     pub disabled_rules: BTreeSet<String>,
 }
 
@@ -144,6 +164,7 @@ impl Default for LintConfig {
 }
 
 impl LintConfig {
+    /// Creates a [`LintConfig`] with default thresholds and the chosen `preset`.
     pub fn for_preset(preset: LintPreset) -> Self {
         Self {
             preset,
@@ -172,6 +193,7 @@ impl LintConfig {
         })
     }
 
+    /// Returns `true` if `rule_id` is enabled by `preset` and not listed in `disabled_rules`.
     pub fn is_rule_enabled(&self, rule_id: &str) -> bool {
         if self.disabled_rules.contains(rule_id) {
             return false;
@@ -189,6 +211,7 @@ impl LintConfig {
         }
     }
 
+    /// Maps `base` severity under `preset` (upgrading `Warning` to `Error` under [`LintPreset::Strict`]).
     pub fn effective_severity(&self, base: LintSeverity) -> LintSeverity {
         if self.preset == LintPreset::Strict && base == LintSeverity::Warning {
             LintSeverity::Error

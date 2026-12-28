@@ -1,3 +1,13 @@
+//! Workspace manifest loading, module DAG discovery, project linking, and build cache keys.
+//!
+//! Parses `akdesign.toml` ([`MANIFEST_FILE`]) via [`parse_manifest_toml`] and
+//! [`load_manifest_or_fallback`], discovers and validates the `.akdesign` module DAG via
+//! [`load_project_graph_with_limits`], merges modules into a single [`LinkedProject`] via
+//! [`link_project_with_limits`], loads `.fig` preservation sidecars
+//! ([`load_preservation_sidecar_with_budget_and_limits`]), and computes cache keys
+//! ([`compute_build_cache_key`]). Rejects cyclic or disallowed folder imports with
+//! [`crate::error::DesignError::Link`] and enforces [`crate::limits::DesignLimits`].
+
 pub mod graph;
 pub mod link;
 pub mod manifest;

@@ -1,3 +1,14 @@
+//! Scene-graph validation, component instance expansion, fractional order keys, and metadata XML.
+//!
+//! Expands component instances and overrides via [`expand_scene_with_limits`] and
+//! [`expand_subtree_with_limits`], validates tree structure and depth via
+//! [`validate_tree_with_limits`], manages lexicographic fractional order keys
+//! ([`order_key_first`], [`order_key_between`], [`generate_order_keys`]), and emits sparse
+//! MCP metadata XML via [`emit_metadata_xml_with_limits`]. Enforces
+//! [`crate::limits::DesignLimits::max_ast_depth`], `max_expanded_instances`, and
+//! `max_instance_depth`, returning [`crate::error::DesignError::LimitExceeded`] or
+//! [`crate::error::DesignError::Validation`] on cycles or cap breaches.
+
 pub mod metadata_xml;
 pub mod tree;
 

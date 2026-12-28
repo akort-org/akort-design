@@ -232,7 +232,7 @@ impl CardQuad {
         usize::from(!is_first)
     }
 
-    /// The place at the corner of the node, in 1/2^64, from which the samples of a tile are counted with [`Self::steps`].
+    /// The place at the corner of the node, in 1/2^64, from which the samples of a tile are counted with `Self::steps`.
     pub fn starts(&self, tile: [i32; 2]) -> TileStarts {
         let tile = tile.map(|index| i64::from(index) * TILE_UNITS);
         SAMPLE_OFFSETS_SIXTEENTHS.map(|offset| {

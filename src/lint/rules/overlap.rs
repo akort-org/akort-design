@@ -8,10 +8,14 @@ use crate::limits::DesignLimits;
 
 use super::{LintConfig, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW};
 
+/// Sibling overlap and parent-overflow findings produced by [`detect_overlaps`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OverlapAnalysis {
+    /// Detected sibling overlaps and unclipped parent overflows.
     pub reports: Vec<OverlapReport>,
+    /// Number of pairwise intersection checks executed.
     pub checks_performed: usize,
+    /// `true` if analysis stopped early because `max_overlap_checks` or `max_overlap_reports` was reached.
     pub truncated: bool,
 }
 
@@ -76,6 +80,7 @@ fn occ_in_scope(occ_id: &OccurrenceId, keys: &BTreeSet<String>) -> bool {
     keys.contains(occ_id.as_str())
 }
 
+/// Detects overlapping siblings and unclipped parent overflows across all occurrences in `resolved` under default limits.
 pub fn detect_overlaps(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -84,6 +89,7 @@ pub fn detect_overlaps(
     detect_overlaps_scoped(doc, resolved, config, None)
 }
 
+/// Same as [`detect_overlaps`], restricting checks to occurrences listed in `scope_keys` when `Some`.
 pub fn detect_overlaps_scoped(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -93,6 +99,7 @@ pub fn detect_overlaps_scoped(
     detect_overlaps_scoped_with_limits(doc, resolved, config, scope_keys, &DesignLimits::default())
 }
 
+/// Runs sweep-line sibling overlap and parent overflow detection bounded by `config` and `limits` clamped to hard ceilings.
 pub fn detect_overlaps_scoped_with_limits(
     _doc: &AkDesignDocument,
     resolved: &ResolvedView,

@@ -1,3 +1,13 @@
+//! Static design linting, overlap analysis, WCAG contrast checks, and autofix planning.
+//!
+//! Runs rule checks and duplicate-subtree detection via [`lint_view`] using [`LintConfig`] and
+//! [`LintPreset`], returning a deterministically sorted [`LintReport`]. Also exposes standalone
+//! overlap detection ([`detect_overlaps`], [`detect_overlaps_scoped`]), WCAG contrast helpers
+//! ([`contrast_ratio`], [`required_contrast_ratio`]), and autofix planning/application
+//! ([`generate_fix_plan_with_config`], [`apply_fix_plan`]). Overlap checks are capped by
+//! [`LintConfig::max_overlap_checks`] and [`LintConfig::max_overlap_reports`], setting
+//! [`OverlapAnalysis::truncated`] when exceeded.
+
 pub mod autofix;
 pub mod contrast;
 pub mod dedup;
@@ -29,15 +39,26 @@ pub use rules::{
     detect_overlaps_scoped,
 };
 
+/// Aggregated lint findings, overlap analysis, and severity counts returned by [`lint_view`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LintReport {
+    /// Deterministically sorted lint issues (severity, rule, file, line, node ID, message).
     pub issues: Vec<LintIssue>,
+    /// Sibling overlap and parent overflow analysis collected during the lint pass.
     pub overlaps: OverlapAnalysis,
+    /// Number of issues with [`LintSeverity::Error`].
     pub error_count: usize,
+    /// Number of issues with [`LintSeverity::Warning`].
     pub warning_count: usize,
+    /// Number of issues with [`LintSeverity::Info`].
     pub info_count: usize,
 }
 
+/// Evaluates all enabled lint rules and duplicate-subtree checks against a resolved view.
+///
+/// Uses `source_index` when available to attach file paths and line numbers to reported issues.
+/// Never fails; invalid `spacing_grid` values should be validated ahead of time with
+/// [`LintConfig::with_manifest_spacing_grid`].
 pub fn lint_view(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,

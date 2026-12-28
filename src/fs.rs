@@ -1,3 +1,12 @@
+//! Workspace filesystem abstraction and Unix descriptor-jailed implementation.
+//!
+//! Defines [`WorkspaceFs`] and its concrete [`JailedFs`] backend along with [`FileDigest`],
+//! [`DirEntryMeta`], [`FileSection`], and [`SectionReader`]. All paths must be workspace-relative
+//! with `/` separators; absolute paths, `\`, drive prefixes, NUL bytes, `.`/`..` segments, and
+//! symlinks are rejected with [`DesignError::PathOutsideRoot`]. On non-Unix targets [`JailedFs`]
+//! fails with [`DesignError::UnsupportedPlatformJail`]. No public in-memory backend is provided;
+//! callers needing custom storage implement [`WorkspaceFs`].
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -28,21 +37,33 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Content digest and metadata snapshot of a workspace regular file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDigest {
+    /// File length in bytes.
     pub len: u64,
+    /// Last modification timestamp in nanoseconds since the Unix epoch.
     pub mtime_nanos: i128,
+    /// Lowercase hex SHA-256 digest of the file contents.
     pub sha256: String,
 }
 
+/// Single regular file or directory entry returned by [`WorkspaceFs::list_dir`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DirEntryMeta {
+    /// Workspace-relative POSIX path (`/`-separated) of the entry.
     pub rel_path: String,
+    /// `true` for a directory, `false` for a regular file.
     pub is_dir: bool,
 }
 
+/// Jailed workspace filesystem interface used by the linker, asset store, and engine.
 pub trait WorkspaceFs: Send + Sync {
+    /// Human-readable display path of the workspace root.
     fn root_display(&self) -> String;
+    /// Reads `rel_path` up to `max_bytes`.
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::LimitExceeded`], or [`DesignError::Io`].
     fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>>;
     /// Preflights `stat_digest(rel_path).len <= cap` before reading and enforces `bytes.len() <= cap` and `bytes.capacity() <= cap`; custom backends over untrusted or concurrently growing files MUST override this with a single pre-allocated non-growing buffer (as `JailedFs` does) so transient growth cannot exceed `cap` before `read_bytes_budgeted` accounts for `bytes.capacity()`.
     fn read_bytes_fixed_cap(&self, rel_path: &str, cap: usize) -> DesignResult<Vec<u8>> {
@@ -74,8 +95,11 @@ pub trait WorkspaceFs: Send + Sync {
         }
         Ok(bytes)
     }
+    /// Reads `rel_path` as UTF-8 up to `max_bytes`; fails with [`DesignError::Io`] on invalid UTF-8.
     fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String>;
+    /// Returns whether `rel_path` exists as a regular file or directory inside the workspace.
     fn exists(&self, rel_path: &str) -> DesignResult<bool>;
+    /// Lists direct regular-file and directory children of `rel_path` (`""` or `"."` for root), sorted lexicographically.
     fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>>;
     /// Post-operation fallback that clamps `max_entries` to `HARD_MAX_PROJECT_FILES` and checks `entries.len()` after delegating to `self.list_dir`; custom external backends over untrusted or large directories SHOULD override this with streaming/preflight enforcement (as `JailedFs` does) so memory and I/O remain bounded prior to full enumeration.
     fn list_dir_with_limit(
@@ -98,7 +122,9 @@ pub trait WorkspaceFs: Send + Sync {
     fn open_stream(&self, _rel_path: &str) -> DesignResult<Option<FileSection>> {
         Ok(None)
     }
+    /// Atomically creates or replaces regular file `rel_path`, creating missing parent directories.
     fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()>;
+    /// Computes [`FileDigest`] for `rel_path` under the backend's default project byte limit.
     fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest>;
     /// Post-operation fallback that clamps `max_bytes` to `HARD_MAX_PROJECT_TOTAL_BYTES` and checks `digest.len` after delegating to `self.stat_digest`; custom external backends over untrusted or large files SHOULD override this with streaming/preflight enforcement (as `JailedFs` does) so memory and I/O remain bounded prior to full hashing.
     fn stat_digest_with_limit(&self, rel_path: &str, max_bytes: usize) -> DesignResult<FileDigest> {
@@ -115,6 +141,9 @@ pub trait WorkspaceFs: Send + Sync {
     }
 }
 
+/// Descriptor-jailed [`WorkspaceFs`] enforcing no-symlink traversal (`O_NOFOLLOW`) and atomic writes on Unix.
+///
+/// Always rejects non-Unix platforms with [`DesignError::UnsupportedPlatformJail`].
 #[derive(Debug)]
 pub struct JailedFs {
     root_display: String,
@@ -207,16 +236,21 @@ fn map_leaf_open_err(err: Errno, rel_path: &str) -> DesignError {
 }
 
 impl JailedFs {
+    /// Wraps a verified directory `OwnedFd` with default [`DesignLimits`].
     #[cfg(unix)]
     pub fn from_root_fd(root_display: String, root_fd: OwnedFd) -> DesignResult<Self> {
         Self::from_dir_fd(root_fd, root_display)
     }
 
+    /// Duplicates the underlying root directory file descriptor.
     #[cfg(unix)]
     pub fn clone_root_fd(&self) -> DesignResult<OwnedFd> {
         self.root_fd.try_clone().map_err(DesignError::Io)
     }
 
+    /// Wraps `root_fd` after verifying via `fstat` that it refers to a directory.
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`] if `root_fd` is not a directory, or [`DesignError::Io`].
     #[cfg(unix)]
     pub fn from_dir_fd(
         root_fd: rustix::fd::OwnedFd,
@@ -237,6 +271,9 @@ impl JailedFs {
         })
     }
 
+    /// Opens `root` as a jailed workspace directory using component-wise `O_NOFOLLOW` traversal and default [`DesignLimits`].
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`] if `root` is not a directory, traverses a symlink, or changes during open, [`DesignError::Io`], or [`DesignError::UnsupportedPlatformJail`] on non-Unix.
     #[cfg(unix)]
     pub fn new(root: impl AsRef<Path>) -> DesignResult<Self> {
         let canonical = std::fs::canonicalize(root.as_ref())?;
@@ -303,15 +340,18 @@ impl JailedFs {
         Err(DesignError::UnsupportedPlatformJail)
     }
 
+    /// Replaces this jail's [`DesignLimits`], clamping every field to hard ceilings.
     pub fn with_limits(mut self, limits: DesignLimits) -> Self {
         self.limits = limits.clamped_to_hard_ceilings();
         self
     }
 
+    /// Opens `root` as a jailed workspace directory with `limits` clamped to hard ceilings.
     pub fn new_with_limits(root: impl AsRef<Path>, limits: DesignLimits) -> DesignResult<Self> {
         Self::new(root).map(|fs| fs.with_limits(limits))
     }
 
+    /// Returns a copy of the active [`DesignLimits`] applied to `list_dir` and `stat_digest`.
     pub fn limits(&self) -> DesignLimits {
         self.limits
     }

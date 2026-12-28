@@ -8,14 +8,20 @@ const LUMA_R: f64 = 0.29889531;
 const LUMA_G: f64 = 0.58662247;
 const LUMA_B: f64 = 0.11448223;
 
+/// Default [`PixelComparator`] implementation delegating to [`diff_rgba_with_bounds`] with default [`RequestMemoryBudget`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultPixelComparator;
 
+/// Inclusive pixel bounding box `(min_x..=max_x, min_y..=max_y)` enclosing all non-ignored differing pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffBounds {
+    /// Leftmost differing pixel column (0-based).
     pub min_x: u32,
+    /// Topmost differing pixel row (0-based).
     pub min_y: u32,
+    /// Rightmost differing pixel column (0-based, inclusive).
     pub max_x: u32,
+    /// Bottommost differing pixel row (0-based, inclusive).
     pub max_y: u32,
 }
 
@@ -32,6 +38,12 @@ impl PixelComparator for DefaultPixelComparator {
     }
 }
 
+/// Compares two RGBA images under `opts` and `budget`, returning the normalized [`PixelDiffReport`].
+///
+/// # Errors
+/// Returns [`DesignError::InvalidParams`] on mismatched/zero dimensions, wrong buffer lengths, or
+/// threshold outside `0.0..=1.0`, or [`DesignError::LimitExceeded`] on image edge, decoded byte,
+/// or memory budget limits.
 pub fn diff_rgba_with_budget(
     a: &RgbaImage,
     b: &RgbaImage,
@@ -42,6 +54,10 @@ pub fn diff_rgba_with_budget(
     Ok(report)
 }
 
+/// Compares two RGBA images using YIQ color delta, optional AA filtering, and 11x11 integral-image SSIM, returning the report and optional differing [`DiffBounds`].
+///
+/// # Errors
+/// Returns the same parameter and limit errors as [`diff_rgba_with_budget`].
 pub fn diff_rgba_with_bounds(
     a: &RgbaImage,
     b: &RgbaImage,
@@ -51,6 +67,14 @@ pub fn diff_rgba_with_bounds(
     diff_rgba_with_bounds_precharged(a, b, false, false, opts, budget)
 }
 
+/// Same as [`diff_rgba_with_bounds`], skipping duplicate `budget` reservations for `a` and/or `b` when already accounted for in their `budget_guard`.
+///
+/// When `opts.threshold == 0.0 && !opts.ignore_aa`, runs in exact RGBA byte comparison mode.
+/// When `opts.include_diff_image` is `true`, encodes a PNG with differing pixels in red (`#ff0000`),
+/// ignored AA pixels in amber (`#ffbf00`), and unchanged pixels as dimmed grayscale.
+///
+/// # Errors
+/// Returns [`DesignError::InvalidParams`] or [`DesignError::LimitExceeded`].
 pub fn diff_rgba_with_bounds_precharged(
     a: &RgbaImage,
     b: &RgbaImage,

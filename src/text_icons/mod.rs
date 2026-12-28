@@ -1,3 +1,11 @@
+//! Text shaping, font loading, and bundled Lucide icon SVG resolution.
+//!
+//! Provides [`CosmicTextShaper`] (backed by `cosmic-text` with bundled Inter and JetBrains
+//! Mono fonts plus optional directories from `OPENPENCIL_FONT_DIRS`) and [`LucideIconResolver`]
+//! (with fuzzy name suggestions via [`suggest_icon_names`] and `currentColor` tinting via
+//! [`tint_svg_current_color`]). Unreadable font directories or missing fonts are recorded as
+//! capability diagnostics rather than silently discarded.
+
 pub(crate) mod emoji;
 pub mod icons;
 pub mod shaper;

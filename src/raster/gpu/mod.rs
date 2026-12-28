@@ -42,7 +42,7 @@ pub use slices::ForcedSlices;
 
 /// Hard cap on draw calls encoded for one frame, all its slices together: 50,000 curved shapes, which take three each.
 pub const MAX_GPU_DRAW_CALLS: u64 = 150_000;
-/// Hard cap on shaded or copied texels across every pass of one frame, all its slices together; one that exceeds it is cut into at most [`MAX_WORK_SLICES`] slices, each with the whole cap.
+/// Hard cap on shaded or copied texels across every pass of one frame, all its slices together; one that exceeds it is cut into at most `MAX_WORK_SLICES` slices, each with the whole cap.
 pub const MAX_GPU_TEXEL_OPS: u64 = 8_000_000_000;
 /// Name of [`MAX_GPU_TEXEL_OPS`] in errors.
 const WORK_LIMIT: &str = "MAX_GPU_TEXEL_OPS";
@@ -52,7 +52,7 @@ const MAX_WORK_SLICES: usize = 16;
 pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 500_000;
 /// Hard cap on triangles produced by flattening one path.
 pub const MAX_FLATTEN_TRIANGLES_PER_PATH: usize = 166_666;
-/// Hard cap on flattened vertices across one frame, or one slice of it; one that exceeds it is cut into at most [`MAX_WORK_SLICES`] slices.
+/// Hard cap on flattened vertices across one frame, or one slice of it; one that exceeds it is cut into at most `MAX_WORK_SLICES` slices.
 pub const MAX_FLATTEN_VERTICES_PER_FRAME: usize = 8_000_000;
 /// Name of [`MAX_FLATTEN_VERTICES_PER_FRAME`] in errors.
 const FLATTEN_LIMIT: &str = "MAX_FLATTEN_VERTICES_PER_FRAME";

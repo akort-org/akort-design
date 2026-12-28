@@ -23,6 +23,18 @@ use super::{
 };
 
 impl DesignEngine {
+    /// Renders `file` (or `node_id`, defaulting to the first page) under `req`.
+    ///
+    /// For `.akdesign` inputs, compiles to the `.fig` cache first and re-imports for rasterization;
+    /// for `.fig` inputs, delegates to [`Self::render_direct`]. Under [`crate::ir::RenderBackend::Auto`],
+    /// falls back to CPU with a `"GpuFallbackToCpu"` diagnostic if GPU is unavailable or fails on a
+    /// CPU-sized surface.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::InvalidParams`] for non-positive/non-finite `scale` or `max_edge == Some(0)`,
+    /// [`DesignError::NotFound`] if the file, page, or `node_id` is missing, [`DesignError::LimitExceeded`]
+    /// on edge/pixel/image/memory caps, [`DesignError::UnsupportedFeature`] for unavailable GPU,
+    /// [`DesignError::Merge`] on concurrent cache/source mutation, or compile/render errors.
     pub fn render(
         &self,
         file: &str,
@@ -32,6 +44,11 @@ impl DesignEngine {
         self.render_inner(file, node_id, req, None)
     }
 
+    /// Same as [`Self::render`], charging allocations to caller-provided `budget`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if `budget` exceeds [`crate::limits::MAX_PEAK_REQUEST_BYTES`]
+    /// or runs out, plus all errors of [`Self::render`].
     pub fn render_with_budget(
         &self,
         file: &str,
@@ -79,6 +96,12 @@ impl DesignEngine {
         )
     }
 
+    /// Renders `file` (or `node_id`) directly from linked `.akdesign` or streamed `.fig` without writing an intermediate compiled `.fig` cache entry.
+    ///
+    /// For `.akdesign` inputs, `RenderResult::artifact` has empty `path`/`sha256` and `bytes_len == 0`.
+    ///
+    /// # Errors
+    /// Returns the same validation, lookup, limit, backend, and render errors as [`Self::render`].
     pub fn render_direct(
         &self,
         file: &str,
@@ -88,6 +111,11 @@ impl DesignEngine {
         self.render_direct_inner(file, node_id, req, None)
     }
 
+    /// Same as [`Self::render_direct`], charging allocations to caller-provided `budget`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if `budget` exceeds [`crate::limits::MAX_PEAK_REQUEST_BYTES`]
+    /// or runs out, plus all errors of [`Self::render_direct`].
     pub fn render_direct_with_budget(
         &self,
         file: &str,

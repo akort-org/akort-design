@@ -143,6 +143,10 @@ fn collect_subtree_ids(
     (page_id, visited)
 }
 
+/// Computes a deterministic property-level semantic [`DiffReport`] between normalized `base` and `head` documents.
+///
+/// Matches nodes by unambiguous [`crate::ir::SourceId`] (falling back to raw [`NodeId`]) and
+/// reports document metadata, pages, nodes, tokens, styles, and Code Connect changes.
 pub fn diff_documents(base: &AkDesignDocument, head: &AkDesignDocument) -> DiffReport {
     let mut base_norm = base.clone();
     base_norm.normalize();
@@ -201,6 +205,9 @@ pub fn diff_documents(base: &AkDesignDocument, head: &AkDesignDocument) -> DiffR
     format::finalize_report(changes)
 }
 
+/// Computes a semantic [`DiffReport`] scoped to the page or node subtrees rooted at `base_root` and `head_root`.
+///
+/// Falls back to [`diff_documents`] when both roots are `None`.
 pub fn diff_document_subtrees(
     base: &AkDesignDocument,
     head: &AkDesignDocument,

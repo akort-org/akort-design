@@ -266,7 +266,7 @@ fn reduce(
     Ok(())
 }
 
-/// Draws the content of a layer blurred into its frame, which is the current one and empty; `draw` draws it as it is, and `is_whole` as in [`draw_pictures`].
+/// Draws the content of a layer blurred into its frame, which is the current one and empty; `draw` draws it as it is, and `is_whole` as in `draw_pictures`.
 pub fn draw_blurred_layer<'a>(
     session: &mut GpuReplaySession<'a>,
     radius: f32,

@@ -1,3 +1,12 @@
+//! Resource limits, hard ceilings, and RAII per-request memory accounting.
+//!
+//! Defines default `MAX_*` limits, non-overridable `HARD_MAX_*` ceilings, [`DesignLimits`],
+//! [`RequestMemoryBudget`], [`MemoryReservation`], [`ReservationHandle`], and image decode
+//! estimators ([`estimate_image_decode_scratch_bytes`], [`estimate_image_decode_total_bytes`]).
+//! Exceeding any cap returns [`DesignError::LimitExceeded`]. Default [`MAX_PEAK_REQUEST_BYTES`]
+//! is 512 MiB; CPU renders cap at [`MAX_CPU_RENDER_PIXELS`] (33,554,432 px) and GPU renders at
+//! [`MAX_RENDER_PIXELS`] (67,108,864 px).
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -70,34 +79,65 @@ pub const HARD_MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const HARD_MAX_INSPECTOR_JSON_BYTES: usize = 1024 * 1024;
 pub const HARD_MAX_INSPECTOR_DEPTH: usize = 16;
 
+/// Per-operation resource caps enforced across parsing, linking, Kiwi I/O, rendering, and MCP.
+///
+/// Every field except `max_fig_container_bytes` is clamped to `1..=HARD_MAX_*` by
+/// [`Self::clamped_to_hard_ceilings`]. Defaults come from the `MAX_*` constants in this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignLimits {
+    /// Maximum in-memory `.fig` input buffer in bytes (default 16 MiB, hard max 64 MiB).
     pub max_fig_input_bytes: usize,
+    /// Maximum total uncompressed bytes across a ZIP archive (default 64 MiB, hard max 128 MiB).
     pub max_zip_uncompressed_bytes: usize,
+    /// Maximum entry count in a ZIP archive (default 1,024, hard max 8,192).
     pub max_zip_entries: usize,
+    /// Maximum decompressed Kiwi payload in bytes (default and hard max 64 MiB).
     pub max_kiwi_decompressed_bytes: usize,
+    /// Maximum Zstd decompression window in bytes (default 8 MiB, hard max 16 MiB).
     pub max_zstd_window_bytes: usize,
+    /// Maximum type definitions in a binary Kiwi schema (default 2,048, hard max 8,192).
     pub max_schema_defs: usize,
+    /// Maximum decoded `NodeChange` records in a `.fig` message (default 50,000, hard max 100,000).
     pub max_node_changes: usize,
+    /// Maximum byte size of a single `.akdesign` or manifest source file (default 4 MiB, hard max 32 MiB).
     pub max_source_bytes: usize,
+    /// Maximum AST or scene-tree nesting depth (default 128, hard max 256).
     pub max_ast_depth: usize,
+    /// Maximum nodes in a linked document (default 5,000, hard max 100,000).
     pub max_nodes: usize,
+    /// Maximum artboards in a document or inspector projection (default 64, hard max 2,048).
     pub max_artboards: usize,
+    /// Maximum files walked in a workspace scan (default 256, hard max 4,096).
     pub max_project_files: usize,
+    /// Maximum combined non-streamed project file bytes in a workspace scan (default 32 MiB, hard max 256 MiB).
     pub max_project_total_bytes: usize,
+    /// Maximum image width or height in pixels (default and hard max 16,384 px).
     pub max_image_edge: u32,
+    /// Maximum decoded RGBA image buffer in bytes (default and hard max 128 MiB).
     pub max_image_decoded_bytes: usize,
+    /// Maximum expanded component instance occurrences (default 10,000, hard max 200,000).
     pub max_expanded_instances: usize,
+    /// Maximum nested component instance depth (default 32, hard max 64).
     pub max_instance_depth: usize,
+    /// Maximum rendered surface width or height in pixels (default and hard max 16,384 px).
     pub max_render_edge: u32,
+    /// Maximum rendered pixels per image (default and hard max 67,108,864 px; CPU still caps at [`MAX_CPU_RENDER_PIXELS`]).
     pub max_render_pixels: u64,
+    /// Peak per-request tracked memory budget in bytes (default and hard max 512 MiB).
     pub max_peak_request_bytes: usize,
+    /// Maximum pairwise sibling overlap checks during lint (default 100,000, hard max 500,000).
     pub max_overlap_checks: usize,
+    /// Maximum overlap reports emitted during lint (default 500, hard max 2,000).
     pub max_overlap_reports: usize,
+    /// Default cell limit for mode/viewport matrix sweeps (default 16, hard max 256).
     pub default_max_matrix: usize,
+    /// Maximum JSON-RPC request line size for MCP in bytes (default 256 KiB, hard max 1 MiB).
     pub max_mcp_request_bytes: usize,
+    /// Maximum JSON-RPC response size for MCP in bytes (default 4 MiB, hard max 8 MiB).
     pub max_mcp_response_bytes: usize,
+    /// Maximum serialized inspector-v1 JSON payload in bytes (default and hard max 1 MiB).
     pub max_inspector_json_bytes: usize,
+    /// Maximum layer nesting depth emitted by inspector-v1 projection (default and hard max 16).
     pub max_inspector_depth: usize,
     /// Cap on the whole `.fig` container size; `None` means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +196,7 @@ impl Default for DesignLimits {
 }
 
 impl DesignLimits {
+    /// Preset with raised caps for large `.fig` files and big split projects (up to 100k nodes, 256 MiB scan).
     pub fn large_file() -> Self {
         Self {
             max_fig_input_bytes: 32 * 1024 * 1024,
@@ -191,6 +232,7 @@ impl DesignLimits {
         }
     }
 
+    /// Preset setting every bounded field to its `HARD_MAX_*` ceiling and `max_fig_container_bytes` to `None`.
     pub fn hard_max() -> Self {
         Self {
             max_fig_input_bytes: HARD_MAX_FIG_INPUT_BYTES,
@@ -226,6 +268,7 @@ impl DesignLimits {
         }
     }
 
+    /// Clamps every field to `1..=HARD_MAX_*` and bounds scan caps when decode caps are lowered below default.
     pub fn clamped_to_hard_ceilings(self) -> Self {
         Self {
             max_fig_input_bytes: self.max_fig_input_bytes.clamp(1, HARD_MAX_FIG_INPUT_BYTES),
@@ -284,6 +327,7 @@ impl DesignLimits {
         .with_bounded_scan_limits()
     }
 
+    /// Merges caller and optional workspace manifest limits; manifests can only tighten caps unless `allow_manifest_limits` is true and the caller left a field at or above default, and never alter scan caps.
     pub fn resolve_with_manifest(
         caller: &Self,
         allow_manifest_limits: bool,
@@ -418,6 +462,7 @@ impl Default for RequestMemoryBudget {
 }
 
 impl RequestMemoryBudget {
+    /// Creates a new budget with `limit_bytes` capacity and zero live/peak usage.
     pub fn new(limit_bytes: usize) -> Self {
         Self {
             inner: Arc::new(RequestMemoryBudgetInner {
@@ -428,6 +473,7 @@ impl RequestMemoryBudget {
         }
     }
 
+    /// Returns a view sharing the same live/peak counters with an effective ceiling of `self.limit_bytes().min(cap)`.
     pub fn with_effective_cap(&self, cap: usize) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -435,18 +481,22 @@ impl RequestMemoryBudget {
         }
     }
 
+    /// Configured maximum tracked bytes for this budget handle.
     pub fn limit_bytes(&self) -> usize {
         self.cap_bytes
     }
 
+    /// Currently reserved live bytes across all active reservations on this budget.
     pub fn current_bytes(&self) -> usize {
         self.inner.current_bytes.load(Ordering::Acquire)
     }
 
+    /// High-water mark of reserved bytes observed since creation.
     pub fn peak_bytes(&self) -> usize {
         self.inner.peak_bytes.load(Ordering::Acquire)
     }
 
+    /// Saturating difference `limit_bytes() - current_bytes()`.
     pub fn remaining_bytes(&self) -> usize {
         self.cap_bytes.saturating_sub(self.current_bytes())
     }
@@ -501,10 +551,12 @@ pub struct MemoryReservation {
 }
 
 impl MemoryReservation {
+    /// Currently reserved byte count held by this guard.
     pub fn bytes(&self) -> usize {
         self.bytes
     }
 
+    /// Adjusts this reservation to `new_bytes`, returning [`DesignError::LimitExceeded`] if growth would exceed the cap.
     pub fn resize(&mut self, new_bytes: usize) -> DesignResult<()> {
         if new_bytes == self.bytes {
             return Ok(());
@@ -543,6 +595,7 @@ impl MemoryReservation {
         }
     }
 
+    /// Transfers `other`'s reserved bytes into `self`; panics if `other` belongs to a different [`RequestMemoryBudget`].
     pub fn absorb(&mut self, mut other: Self) {
         assert!(
             Arc::ptr_eq(&self.inner, &other.inner),
@@ -555,6 +608,7 @@ impl MemoryReservation {
         }
     }
 
+    /// Releases the reserved bytes immediately rather than waiting for [`Drop`].
     pub fn release(mut self) {
         if self.bytes > 0 {
             self.inner
@@ -633,6 +687,7 @@ impl PartialEq for ReservationHandle {
 
 impl Eq for ReservationHandle {}
 
+/// Image container format hints for [`estimate_image_decode_scratch_bytes`] and [`estimate_image_decode_total_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageDecodeFormat {
     Png,

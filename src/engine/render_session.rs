@@ -110,6 +110,10 @@ pub struct RenderSession<'e> {
 
 impl DesignEngine {
     /// `nodes` lists every node that will be rendered; `None` allows any. `direct` is [`Self::render_direct`].
+    ///
+    /// # Errors
+    /// Returns [`DesignError::InvalidParams`] on invalid `req`, plus load, compile, layout,
+    /// limit, or [`DesignError::Merge`] errors if workspace files change concurrently.
     pub fn open_render_session(
         &self,
         file: &str,
@@ -298,6 +302,10 @@ impl DesignEngine {
 
 impl RenderSession<'_> {
     /// Renders like [`DesignEngine::render`] does with the request that opened this session.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Merge`] if any loaded source or manifest file changed after session open,
+    /// [`DesignError::NotFound`] if `node_id` is absent, [`DesignError::LimitExceeded`], or render errors.
     pub fn render(&self, node_id: Option<&str>) -> DesignResult<RenderResult> {
         let budget = self.new_budget();
         let output = self.rasterize(node_id, &self.req, &budget)?;

@@ -1,3 +1,16 @@
+//! Headless 2D rasterizer, SVG exporter, and pixel-diff engine.
+//!
+//! Renders resolved pages, artboards, and standalone nodes to deterministic RGBA/PNG via
+//! [`Rasterizer`] and [`RasterOptions`], exports vector SVG via [`export_svg`] /
+//! [`export_svg_with_budget`], and compares RGBA images via [`DefaultPixelComparator`] and
+//! [`diff_rgba_with_bounds`]. CPU rendering caps surfaces at
+//! [`crate::limits::MAX_CPU_RENDER_PIXELS`] (33,554,432 px); GPU rendering (enabled by the
+//! `gpu` crate feature on native targets) caps at [`crate::limits::MAX_RENDER_PIXELS`]
+//! (67,108,864 px), and both cap edges at [`crate::limits::MAX_RENDER_EDGE`] (16,384 px).
+//! Under [`RenderBackend::Auto`], GPU unavailability or runtime failure falls back to CPU
+//! only if the surface fits CPU pixel limits and records a `"GpuFallbackToCpu"` diagnostic
+//! (see [`gpu_fallback_diag`]); [`RenderBackend::Gpu`] fails loudly when unavailable.
+
 pub(crate) mod boolean_operands;
 pub(crate) mod boolean_outline;
 pub(crate) mod corner_radii;
@@ -74,14 +87,22 @@ use crate::variables::resolve::{normalize_token_key, resolve_alias_target};
 
 use display_list::DisplayList;
 
+/// Configuration for [`Rasterizer`] node, page, and artboard renders.
 #[derive(Debug, Clone)]
 pub struct RasterOptions {
+    /// Positive finite pixel scale factor (default `1.0`).
     pub scale: f32,
+    /// Optional maximum output width/height in pixels; downscales proportionally if exceeded.
     pub max_edge: Option<u32>,
+    /// Optional solid canvas background override (pages fall back to `PageMeta::background`).
     pub background: Option<ColorRgba>,
+    /// Shared per-request memory budget charged for surfaces, display lists, and PNG encoding.
     pub budget: RequestMemoryBudget,
+    /// Backend selection: [`RenderBackend::Cpu`] (default), [`RenderBackend::Auto`], or [`RenderBackend::Gpu`].
     pub backend: RenderBackend,
+    /// Surface-size rounding mode ([`FigmaRounding::Export`] by default).
     pub rounding: FigmaRounding,
+    /// Blur kernel and dither selection ([`BlurLook::DEFAULT`] by default).
     pub look: BlurLook,
 }
 
@@ -99,14 +120,22 @@ impl Default for RasterOptions {
     }
 }
 
+/// Rasterized RGBA buffer, deterministic PNG bytes, diagnostics, and budget guard.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RasterOutput {
+    /// Unpremultiplied 8-bit RGBA image buffer (`width * height * 4` bytes).
     pub image: RgbaImage,
+    /// Deterministically encoded PNG representation of `image`.
     pub png_bytes: Vec<u8>,
+    /// Lowercase hex SHA-256 digest of `png_bytes`.
     pub png_sha256: String,
+    /// Effective scale factor applied after any `max_edge` clamp.
     pub scale_applied: f32,
+    /// Deduplicated capability and backend-fallback diagnostics emitted during rendering.
     pub diagnostics: Vec<CapabilityDiagnostic>,
+    /// Concrete backend ([`ResolvedRenderBackend::Cpu`] or [`ResolvedRenderBackend::Gpu`]) that produced `image`.
     pub backend_used: ResolvedRenderBackend,
+    /// RAII reservation tracking `png_bytes` in the request memory budget.
     pub budget_guard: ReservationHandle,
 }
 
@@ -149,6 +178,7 @@ fn ensure_backend_available(backend: RenderBackend) -> DesignResult<()> {
     }
 }
 
+/// Single root artboard output yielded by [`Rasterizer::render_artboards_streaming`].
 #[derive(Debug)]
 pub struct ArtboardRender {
     node_id: NodeId,
@@ -156,10 +186,12 @@ pub struct ArtboardRender {
 }
 
 impl ArtboardRender {
+    /// Returns the rendered artboard's [`NodeId`].
     pub fn node_id(&self) -> &NodeId {
         &self.node_id
     }
 
+    /// Returns the rendered [`RasterOutput`] for this artboard.
     pub fn output(&self) -> &RasterOutput {
         &self.output
     }
@@ -169,6 +201,7 @@ impl ArtboardRender {
     }
 }
 
+/// Headless 2D renderer over a resolved [`AkDesignDocument`] and [`ResolvedView`].
 pub struct Rasterizer<'a> {
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
@@ -181,6 +214,7 @@ pub struct Rasterizer<'a> {
 }
 
 impl<'a> Rasterizer<'a> {
+    /// Creates a rasterizer using generic trait-object asset, text, and icon providers and default [`DesignLimits`].
     pub fn new(
         doc: &'a AkDesignDocument,
         resolved: &'a ResolvedView,
@@ -200,6 +234,7 @@ impl<'a> Rasterizer<'a> {
         }
     }
 
+    /// Creates a rasterizer retaining direct access to [`crate::text_icons::CosmicTextShaper`] for glyph/font resolution.
     pub fn new_with_cosmic_shaper(
         doc: &'a AkDesignDocument,
         resolved: &'a ResolvedView,
@@ -219,16 +254,19 @@ impl<'a> Rasterizer<'a> {
         }
     }
 
+    /// Attaches pre-shaped [`PreparedRenderData`] so text runs reuse cached glyph layouts.
     pub fn with_prepared(mut self, prepared: &'a PreparedRenderData) -> Self {
         self.prepared = Some(prepared);
         self
     }
 
+    /// Attaches a concrete [`crate::text_icons::CosmicTextShaper`] for font-face lookup.
     pub fn with_cosmic_shaper(mut self, shaper: &'a crate::text_icons::CosmicTextShaper) -> Self {
         self.cosmic_shaper = Some(shaper);
         self
     }
 
+    /// Sets the [`DesignLimits`] enforced when decoding embedded image assets.
     pub fn with_limits(mut self, limits: DesignLimits) -> Self {
         self.limits = limits;
         self
@@ -250,6 +288,16 @@ impl<'a> Rasterizer<'a> {
         }
     }
 
+    /// Renders a page or standalone node to RGBA and deterministic PNG under `opts`.
+    ///
+    /// Under [`RenderBackend::Auto`], falls back to CPU with a `"GpuFallbackToCpu"` diagnostic if
+    /// GPU is unavailable or fails and the surface fits [`crate::limits::MAX_CPU_RENDER_PIXELS`].
+    ///
+    /// # Errors
+    /// Returns [`DesignError::NotFound`] if `node_id` is absent, [`DesignError::UnsupportedFeature`]
+    /// if [`RenderBackend::Gpu`] is requested without GPU support, [`DesignError::InvalidParams`]
+    /// on invalid scale/bounds, [`DesignError::LimitExceeded`] on pixel/edge/budget caps, or
+    /// [`DesignError::Render`] if GPU fails on a surface too large for CPU fallback.
     pub fn render_node(
         &self,
         node_id: &NodeId,
@@ -300,6 +348,11 @@ impl<'a> Rasterizer<'a> {
         display_list::record_node_display_list(inputs, target, opts.background, export_scale)
     }
 
+    /// Renders an entire page cropped to its root children under `opts`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::NotFound`] if `page_id` is absent, or the same backend, limit, and
+    /// render errors as [`Self::render_node`].
     pub fn render_page(
         &self,
         page_id: &NodeId,
@@ -315,6 +368,10 @@ impl<'a> Rasterizer<'a> {
         self.render_page_inner(page, opts)
     }
 
+    /// Renders each root child of `page_id` in order, invoking `on_artboard` per item so callers can drop outputs as they stream.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::NotFound`] if `page_id` is missing, any render error from [`Self::render_node`], or the first error from `on_artboard`.
     pub fn render_artboards_streaming<F>(
         &self,
         page_id: &NodeId,
@@ -341,6 +398,10 @@ impl<'a> Rasterizer<'a> {
         Ok(())
     }
 
+    /// Renders all root children of `page_id` and collects them into a `Vec`.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::render_artboards_streaming`].
     pub fn render_artboards(
         &self,
         page_id: &NodeId,

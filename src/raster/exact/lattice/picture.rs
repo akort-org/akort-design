@@ -151,7 +151,7 @@ impl PictureAxis {
 
     /// Where each cell of the table lies in each pass to a box with these edges on the canvas.
     ///
-    /// 0 stands for a cell in the box. The first one beside it reads the picture at the edge, so partly the neighbour in the box: that lies after it if the number is positive and before it if it is negative, and the number is 1 more than the share of the cell itself out of [`SHARE_ONE`]. All others are [`FAR`].
+    /// 0 stands for a cell in the box. The first one beside it reads the picture at the edge, so partly the neighbour in the box: that lies after it if the number is positive and before it if it is negative, and the number is 1 more than the share of the cell itself out of `SHARE_ONE`. All others are `FAR`.
     pub fn places(&self, edges: [f64; 2]) -> Vec<[i32; PASS_COUNT]> {
         let mut places = vec![[FAR; PASS_COUNT]; self.cells as usize];
         for part in &self.parts {

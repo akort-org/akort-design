@@ -539,10 +539,19 @@ fn is_missing_token(doc: &AkDesignDocument, raw_ref: &str) -> bool {
     !token_ref_exists_in(&doc.collections, raw_ref) && absent_token(doc, raw_ref).is_none()
 }
 
+/// Validates structural, reference, override, token-alias, and order-key invariants of `doc` under [`DesignLimits::default`].
+///
+/// # Errors
+/// Returns [`DesignError::Validation`] on duplicate/missing IDs, parent-child mismatches, cycles,
+/// dangling style/token/component references, or invalid sibling order keys, or [`DesignError::LimitExceeded`].
 pub fn validate_document_invariants(doc: &AkDesignDocument) -> DesignResult<()> {
     validate_document_invariants_with_limits(doc, &DesignLimits::default())
 }
 
+/// Validates all document invariants under `limits` clamped to hard ceilings.
+///
+/// # Errors
+/// Returns [`DesignError::Validation`] or [`DesignError::LimitExceeded`].
 pub fn validate_document_invariants_with_limits(
     doc: &AkDesignDocument,
     limits: &DesignLimits,

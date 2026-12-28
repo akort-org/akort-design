@@ -1,3 +1,12 @@
+//! Canonical intermediate representation (IR) shared across all engine stages.
+//!
+//! Defines [`AkDesignDocument`], [`PageMeta`], [`NodeRecord`], identifiers ([`SourceId`],
+//! [`NodeId`], [`OccurrenceId`], [`WireGuid`]), styling/paint/text/variable/layout structs,
+//! render backend settings ([`RenderBackend`], [`ResolvedRenderBackend`], [`RenderSettings`]),
+//! opaque `.fig` wire preservation containers ([`PreservedFigData`]), and typed MCP payloads.
+//! [`SourceId::new`] validates dot-kebab-case syntax and rejects malformed IDs with
+//! [`DesignError::Validation`].
+
 mod absent;
 pub mod backend;
 pub mod binding;
@@ -92,14 +101,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
 
+/// Normalizes `-0.0` to `+0.0`, leaving all other `f32` values unchanged.
 pub fn normalize_f32(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+/// Normalizes `-0.0` to `+0.0`, leaving all other `f64` values unchanged.
 pub fn normalize_f64(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+/// Returns `true` if `s` matches dot-kebab-case (`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)*$`).
 pub fn is_valid_source_id(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -119,6 +131,7 @@ pub fn is_valid_source_id(s: &str) -> bool {
     true
 }
 
+/// Validated authored dot-kebab-case node identifier used for stable diffing and merging.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct SourceId(String);
 
@@ -133,6 +146,10 @@ impl<'de> Deserialize<'de> for SourceId {
 }
 
 impl SourceId {
+    /// Constructs a [`SourceId`] after verifying [`is_valid_source_id`].
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Validation`] if `value` is not valid dot-kebab-case.
     pub fn new(value: impl Into<String>) -> DesignResult<Self> {
         let s = value.into();
         if !is_valid_source_id(&s) {
@@ -162,6 +179,7 @@ impl fmt::Display for SourceId {
     }
 }
 
+/// Expanded scene-graph instance path identifier (`/`-delimited across nested instances).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OccurrenceId(String);
 
@@ -197,6 +215,7 @@ impl fmt::Display for OccurrenceId {
     }
 }
 
+/// Binary Figma Kiwi `(session_id, local_id)` node identifier.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
@@ -231,6 +250,7 @@ impl fmt::Display for WireGuid {
     }
 }
 
+/// Unvalidated node or page key in [`AkDesignDocument::nodes`] and [`PageMeta::id`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 pub struct NodeId(pub String);
 
@@ -272,21 +292,29 @@ impl From<String> for NodeId {
     }
 }
 
+/// Strictness mode controlling required `id` attributes and ID validation during parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ParseMode {
+    /// Requires explicit valid dot-kebab-case [`SourceId`] on every page and node.
     #[default]
     Strict,
+    /// Accepts omitted `id` attributes and assigns deterministic slug IDs; explicit IDs must be valid [`SourceId`]s.
     DraftAssignIds,
+    /// Accepts arbitrary non-empty IDs (including `.fig` wire references) and synthesizes missing IDs.
     LosslessImport,
 }
 
+/// Working color space of an [`AkDesignDocument`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum DocumentColorProfile {
+    /// Standard sRGB color profile (default).
     #[default]
     Srgb,
+    /// Display P3 wide-gamut color profile.
     DisplayP3,
 }
 
+/// Top-level page metadata and ordered root child IDs inside an [`AkDesignDocument`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PageMeta {
     pub id: NodeId,
@@ -303,6 +331,7 @@ impl PageMeta {
     }
 }
 
+/// Complete in-memory representation of a design document, its tokens, styles, and optional `.fig` preservation data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AkDesignDocument {
     pub name: String,
@@ -318,6 +347,7 @@ pub struct AkDesignDocument {
 }
 
 impl AkDesignDocument {
+    /// Canonicalizes floating-point values (`-0.0` to `+0.0`) across pages, nodes, collections, and styles while leaving `preserved` verbatim.
     pub fn normalize(&mut self) {
         for page in &mut self.pages {
             page.normalize();

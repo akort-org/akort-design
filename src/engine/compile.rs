@@ -92,6 +92,9 @@ struct FigEncoderInput<'a> {
 }
 
 impl DesignEngine {
+    /// Links `file`, bakes layout and shaped text, and writes a content-addressed `.fig` to `.akort/cache/` under a workspace read lock.
+    /// # Errors
+    /// Returns parse, link, validation, limit, codec, or I/O errors.
     pub fn compile_to_fig(
         &self,
         file: &str,
@@ -104,6 +107,8 @@ impl DesignEngine {
     }
 
     /// `compile_to_fig` with what was approximated or left out while the texts were shaped.
+    /// # Errors
+    /// Returns the same parse, link, validation, limit, codec, and I/O errors as [`Self::compile_to_fig`].
     pub fn compile_to_fig_reported(
         &self,
         file: &str,
@@ -114,6 +119,9 @@ impl DesignEngine {
         Ok((compiled.artifact, compiled.diagnostics))
     }
 
+    /// Compiles `file` to a cached `.fig` artifact while charging allocations to `budget` (must not exceed `MAX_PEAK_REQUEST_BYTES`).
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if `budget` exceeds the hard ceiling or runs out, plus [`Self::compile_to_fig`] errors.
     pub fn compile_to_fig_with_budget(
         &self,
         file: &str,
@@ -147,6 +155,9 @@ impl DesignEngine {
         })
     }
 
+    /// Exports `file` (or `node_id`, defaulting to the first page) directly to SVG without compiling an intermediate `.fig`.
+    /// # Errors
+    /// Returns [`DesignError::NotFound`] if the file, page, or `node_id` is absent, plus load, layout, limit, or export errors.
     pub fn export_svg(
         &self,
         file: &str,
@@ -157,6 +168,9 @@ impl DesignEngine {
         self.export_svg_inner(file, node_id, overlay, viewport, None)
     }
 
+    /// Same as [`Self::export_svg`], charging allocations to `budget`.
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if `budget` exceeds the hard ceiling or runs out, plus [`Self::export_svg`] errors.
     pub fn export_svg_with_budget(
         &self,
         file: &str,
@@ -169,6 +183,9 @@ impl DesignEngine {
         self.export_svg_inner(file, node_id, overlay, viewport, Some(budget))
     }
 
+    /// Exports `file` directly to SVG (identical code path to [`Self::export_svg`]).
+    /// # Errors
+    /// Returns the same errors as [`Self::export_svg`].
     pub fn export_svg_direct(
         &self,
         file: &str,
@@ -179,6 +196,9 @@ impl DesignEngine {
         self.export_svg_inner(file, node_id, overlay, viewport, None)
     }
 
+    /// Exports `file` directly to SVG under `budget` (identical code path to [`Self::export_svg_with_budget`]).
+    /// # Errors
+    /// Returns the same errors as [`Self::export_svg_with_budget`].
     pub fn export_svg_direct_with_budget(
         &self,
         file: &str,
@@ -317,6 +337,9 @@ impl DesignEngine {
         Ok(output)
     }
 
+    /// Computes a semantic diff between `base_file` and `head_file` (optionally scoped to `node_id`), plus a CPU visual pixel diff when `visual` is `true`.
+    /// # Errors
+    /// Returns [`DesignError::NotFound`] if `node_id` is missing from both files, [`DesignError::UnsupportedFeature`] for expanded instance occurrences, or load/render/diff errors.
     pub fn diff(
         &self,
         base_file: &str,
@@ -335,6 +358,9 @@ impl DesignEngine {
         )
     }
 
+    /// Same as [`Self::diff`], selecting `backend` for visual rendering (if `Auto` falls back to CPU on `base_file`, `head_file` also renders on CPU).
+    /// # Errors
+    /// Returns the same errors as [`Self::diff`], plus [`DesignError::UnsupportedFeature`] or [`DesignError::Render`] for GPU failures.
     pub fn diff_with_backend(
         &self,
         base_file: &str,
@@ -467,6 +493,9 @@ impl DesignEngine {
         ))
     }
 
+    /// Reads two workspace-relative PNG files under a read lock and compares them using `opts` and `budget`.
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::Codec`], [`DesignError::InvalidParams`], or [`DesignError::LimitExceeded`].
     pub fn diff_png_files(
         &self,
         png_a_rel: &str,

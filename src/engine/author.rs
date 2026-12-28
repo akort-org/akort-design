@@ -49,6 +49,10 @@ impl DesignEngine {
         import_fig_source_with_budget_and_limits(FigImportSource::File(&section), budget, limits)
     }
 
+    /// Imports a workspace `.fig` file into a single `.akdesign` file (`{out_stem}.akdesign`), sidecar, and assets via an atomic transaction.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::Codec`], [`DesignError::LimitExceeded`], [`DesignError::Merge`] on concurrent edits, or transaction commit errors.
     pub fn import(&self, fig_rel_path: &str, out_stem: &str) -> DesignResult<CommitReport> {
         let (budgeted, diagnostics, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
@@ -93,6 +97,10 @@ impl DesignEngine {
         Ok(report)
     }
 
+    /// Imports a workspace `.fig` file into a multi-file split project (`akdesign.toml`, modules, sidecar, and assets) via an atomic transaction.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::Codec`], [`DesignError::LimitExceeded`], [`DesignError::Merge`], or transaction commit errors.
     pub fn split_import(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
         let (budgeted, diagnostics, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
@@ -136,6 +144,12 @@ impl DesignEngine {
         Ok(report)
     }
 
+    /// Merges edits from a workspace `.fig` file back into an existing split project (`akdesign.toml` required) and commits atomically.
+    ///
+    /// Reads `fig_rel_path` into memory bounded by `max_fig_input_bytes` and `max_peak_request_bytes`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::NotFound`] if `akdesign.toml` or `fig_rel_path` is missing, [`DesignError::Codec`], [`DesignError::LimitExceeded`], [`DesignError::Merge`], or commit errors.
     pub fn sync_back(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
         let (budgeted, diagnostics, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
@@ -193,6 +207,10 @@ impl DesignEngine {
         Ok(report)
     }
 
+    /// Extracts `node_id` from a split project into a new component module at `target_kebab_path` named `pascal_name` and commits atomically.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::NotFound`] if `akdesign.toml` or `node_id` is absent, [`DesignError::Validation`] on invalid path/name, [`DesignError::Merge`], or commit errors.
     pub fn extract(
         &self,
         node_id: &str,
@@ -234,6 +252,10 @@ impl DesignEngine {
         )
     }
 
+    /// Validates project files/assets under `mode` and runs static lint rules, returning a [`CheckReport`] (`passed` may be `false`).
+    ///
+    /// # Errors
+    /// Returns parse, link, manifest, invalid `spacing_grid`, limit, or I/O errors; validation and lint issues themselves are returned inside [`CheckReport`].
     pub fn check(&self, file: &str, mode: ValidationMode) -> DesignResult<CheckReport> {
         let parse_mode = parse_mode_for_validation(mode);
         let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
@@ -283,6 +305,10 @@ impl DesignEngine {
         })
     }
 
+    /// Runs [`Self::check`] with strict failure semantics: returns `Err(DesignError::Validation)` if project validation or any lint error fails.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Validation`] on any validation or lint error, plus all parse, link, limit, and I/O errors of [`Self::check`].
     pub fn check_strict(&self, file: &str, mode: ValidationMode) -> DesignResult<CheckReport> {
         let parse_mode = parse_mode_for_validation(mode);
         let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
@@ -350,6 +376,10 @@ impl DesignEngine {
         })
     }
 
+    /// Links `file`, resolves design tokens with optional `overlay`, and exports them in `format`.
+    ///
+    /// # Errors
+    /// Returns parse, link, overlay/token resolution ([`DesignError::Validation`]), or limit errors.
     pub fn tokens(
         &self,
         file: &str,
@@ -382,6 +412,10 @@ impl DesignEngine {
         )
     }
 
+    /// Formats `file` (and all linked modules in its graph), optionally assigning missing IDs and atomically writing changes when `write` is `true`.
+    ///
+    /// # Errors
+    /// Returns parse, link, [`DesignError::Merge`] on concurrent changes, limit, or atomic commit errors.
     pub fn fmt(&self, file: &str, assign_ids: bool, write: bool) -> DesignResult<FormatReport> {
         let parse_mode = if assign_ids {
             ParseMode::DraftAssignIds
@@ -461,6 +495,10 @@ impl DesignEngine {
         })
     }
 
+    /// Links and resolves `file` under optional `overlay`/`viewport` and evaluates `config` lint rules.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::InvalidParams`] if the effective `spacing_grid` is invalid, plus parse, link, layout, or limit errors.
     pub fn lint(
         &self,
         file: &str,
@@ -501,6 +539,10 @@ impl DesignEngine {
         ))
     }
 
+    /// Plans deterministic lint autofixes for `file`, and atomically writes updated modules when `write` is `true` and fixes apply.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::InvalidParams`] on invalid `spacing_grid`, [`DesignError::Merge`] on concurrent changes, plus parse, link, layout, limit, or commit errors.
     pub fn lint_fix(
         &self,
         file: &str,
@@ -611,6 +653,10 @@ impl DesignEngine {
         Ok((plan, commit))
     }
 
+    /// Projects a `.fig` or `.akdesign` workspace file to validated inspector v1 JSON under `opts`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Validation`] if no projectable artboards exist or schema validation fails, [`DesignError::LimitExceeded`], or load/compile/layout errors.
     pub fn project_to_inspector_v1(
         &self,
         file: &str,
@@ -680,6 +726,10 @@ impl DesignEngine {
         Ok(result)
     }
 
+    /// Evaluates every requested `(mode, viewport)` combination in `opts` for `file`, running optional compile, lint, and overlap checks.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if total combinations exceed `max_matrix`, [`DesignError::InvalidParams`] on invalid `spacing_grid`, or link/layout/compile errors.
     pub fn sweep_matrix(
         &self,
         file: &str,

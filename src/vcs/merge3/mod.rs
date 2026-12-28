@@ -44,6 +44,7 @@ use resources::{
     preserve_referenced_deleted_styles, preserve_referenced_deleted_tokens,
 };
 
+/// Performs a property-level 3-way merge of `ours` and `theirs` against `base` under default budget and limits; fails with `LimitExceeded` or `Validation`.
 pub fn merge_scenes(
     base: &AkDesignDocument,
     ours: &AkDesignDocument,
@@ -58,6 +59,7 @@ pub fn merge_scenes(
     )
 }
 
+/// Same as [`merge_scenes`], charging cloned documents and preserved wire merges to `budget`.
 pub fn merge_scenes_with_budget(
     base: &AkDesignDocument,
     ours: &AkDesignDocument,
@@ -191,6 +193,7 @@ fn estimate_document_clone_bytes(doc: &AkDesignDocument) -> usize {
     t
 }
 
+/// 3-way merges `base`, `ours`, and `theirs` under `budget` and clamped `limits`, favoring `ours` on conflicts and validating output invariants (`# Errors`: `LimitExceeded`, `Codec`, `Validation`).
 pub fn merge_scenes_with_budget_and_limits(
     base: &AkDesignDocument,
     ours: &AkDesignDocument,

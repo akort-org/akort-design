@@ -71,7 +71,7 @@ impl WindingRoute {
     }
 }
 
-/// Counts flattened vertices across one frame, rows as [`VERTICES_PER_ROW`].
+/// Counts flattened vertices across one frame, rows as `VERTICES_PER_ROW`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameFlattenTracker {
     vertices: usize,

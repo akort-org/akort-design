@@ -1,3 +1,13 @@
+//! Read-only Figma-compatible Model Context Protocol (MCP) server and tool schemas.
+//!
+//! Exposes JSON-RPC 2.0 request dispatch ([`McpServer`], [`dispatch_tool_call`],
+//! [`dispatch_grouped`], [`serve_stdio`]) backed by any [`crate::traits::DesignService`],
+//! together with standalone and grouped tool schemas ([`TOOL_REGISTRY`], [`grouped_schema`],
+//! [`tools_list_payload`]) targeting [`MCP_PROTOCOL_VERSION`]. Enforces
+//! [`crate::limits::MAX_MCP_REQUEST_BYTES`] and [`crate::limits::MAX_MCP_RESPONSE_BYTES`],
+//! rejecting oversized replies with [`crate::error::DesignError::ResponseTooLarge`] and
+//! mapping errors via [`design_error_to_mcp_code`].
+
 pub mod dispatch;
 pub mod schemas;
 

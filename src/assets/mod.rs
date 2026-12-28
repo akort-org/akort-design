@@ -1,4 +1,14 @@
 //! Workspace asset storage, verification, hashing, and document validation.
+//!
+//! Manages workspace-scoped raster assets in [`WorkspaceAssetStore`], budgeted PNG
+//! decoding ([`decode_png_rgba_budgeted`], [`read_and_decode_png_budgeted`]), image
+//! integrity checks ([`verify_image_bytes`], [`verify_image_bytes_with_budget`]), and
+//! strict or lossless project/document validation ([`validate_document`],
+//! [`validate_project_strict`], [`check_project_strict`]). Decoded image buffers are
+//! bounded by [`crate::limits::DesignLimits::max_image_edge`],
+//! [`crate::limits::DesignLimits::max_image_decoded_bytes`], and the active
+//! [`crate::limits::RequestMemoryBudget`], failing with
+//! [`crate::error::DesignError::LimitExceeded`] or [`crate::error::DesignError::Validation`].
 
 pub mod png_budget;
 pub(crate) mod reduce;

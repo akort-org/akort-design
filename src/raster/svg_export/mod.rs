@@ -46,10 +46,14 @@ type BooleanOperand<'a> = (
     f32,
 );
 
+/// Serialized SVG markup, capability diagnostics, and memory reservation returned by [`export_svg_with_budget`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SvgExportOutput {
+    /// Complete standalone `<svg>` document string.
     pub svg: String,
+    /// Deduplicated diagnostics for unsupported or approximated effects, blend modes, or missing assets.
     pub diagnostics: Vec<CapabilityDiagnostic>,
+    /// RAII reservation tracking `svg` bytes against the request memory budget.
     pub budget_guard: crate::limits::ReservationHandle,
 }
 
@@ -132,6 +136,10 @@ fn read_asset_budgeted<'a>(
     Ok(Some((Cow::Owned(bytes), Some(reservation))))
 }
 
+/// Exports a page or standalone node in `doc` to an `<svg>` string without embedded raster assets, using default [`RequestMemoryBudget`].
+///
+/// # Errors
+/// Returns [`DesignError::NotFound`] if `node_id` does not match any page or node, or [`DesignError::LimitExceeded`] if the memory budget is exhausted.
 pub fn export_svg(
     doc: &AkDesignDocument,
     node_id: &NodeId,
@@ -143,6 +151,10 @@ pub fn export_svg(
     export_svg_with_assets(doc, node_id, resolved, &empty_assets, shaper, icons)
 }
 
+/// Exports a page or standalone node to an `<svg>` string, embedding raster fills from `assets` as base64 data URIs under default [`RequestMemoryBudget`].
+///
+/// # Errors
+/// Returns [`DesignError::NotFound`] if `node_id` is absent, [`DesignError::Codec`] if a streamed asset's byte length is inconsistent, [`DesignError::LimitExceeded`], or [`DesignError::Io`].
 pub fn export_svg_with_assets(
     doc: &AkDesignDocument,
     node_id: &NodeId,
@@ -156,6 +168,13 @@ pub fn export_svg_with_assets(
     Ok(out.svg)
 }
 
+/// Exports a page or standalone node to [`SvgExportOutput`], charging embedded assets, `<defs>`, and output buffers to `budget`.
+///
+/// Effects not representable in SVG (such as `BackgroundBlur`, `GLASS`, `NOISE`, `GRAIN`) and
+/// approximated blend modes (`LinearBurn`, `LinearDodge`) are recorded in `diagnostics`.
+///
+/// # Errors
+/// Returns [`DesignError::NotFound`] if `node_id` is absent, [`DesignError::LimitExceeded`] if `budget` is exceeded, [`DesignError::Codec`], or [`DesignError::Io`].
 pub fn export_svg_with_budget(
     doc: &AkDesignDocument,
     node_id: &NodeId,

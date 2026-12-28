@@ -1,3 +1,14 @@
+//! Split-project import, component extraction, preservation sidecars, and `.fig` sync-back.
+//!
+//! Converts imported `.fig` documents into single-file or multi-file `.akdesign` edit plans
+//! ([`plan_single_file_import_with_limits`], [`split_import_with_limits`]), merges edits from
+//! an external `.fig` back into split modules ([`sync_back_with_limits`]), extracts reusable
+//! components ([`extract_component_with_limits`]), and builds preservation sidecars
+//! ([`serialize_fig_envelope_sidecar`]). Naming helpers ([`is_kebab_case`], [`is_pascal_case`],
+//! [`to_kebab_case`], [`disambiguate_filename`], [`disambiguate_source_id`]) enforce project
+//! conventions; source and asset caps fail with [`crate::error::DesignError::LimitExceeded`]
+//! or [`crate::error::DesignError::Validation`].
+
 pub mod baselines;
 pub mod envelope;
 pub mod extract;
@@ -30,6 +41,7 @@ pub use sync_back::{
     sync_back, sync_back_with_assets, sync_back_with_limits, validate_merged_modules,
 };
 
+/// Returns `true` if `s` is non-empty ASCII kebab-case starting with a lowercase letter.
 pub fn is_kebab_case(s: &str) -> bool {
     let bytes = s.as_bytes();
     !bytes.is_empty()
@@ -39,6 +51,7 @@ pub fn is_kebab_case(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// Returns `true` if `s` is non-empty ASCII PascalCase starting with an uppercase letter.
 pub fn is_pascal_case(s: &str) -> bool {
     let bytes = s.as_bytes();
     !bytes.is_empty()
@@ -46,6 +59,7 @@ pub fn is_pascal_case(s: &str) -> bool {
         && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Converts `input` into ASCII kebab-case, returning `"item"` when empty or prefixing `"n-"` if it starts with a digit.
 pub fn to_kebab_case(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
@@ -86,6 +100,7 @@ pub fn to_kebab_case(input: &str) -> String {
     out
 }
 
+/// Normalizes `base` to kebab-case, appends `-2`, `-3`, ... until unique in `used`, and inserts the result.
 pub fn disambiguate_filename(base: &str, used: &mut BTreeSet<String>) -> String {
     let stem = if is_kebab_case(base) {
         base.to_owned()
@@ -105,6 +120,7 @@ pub fn disambiguate_filename(base: &str, used: &mut BTreeSet<String>) -> String 
     }
 }
 
+/// Normalizes `base` to a dot-kebab-case [`SourceId`], appends `-2`, `-3`, ... until unique in `used`, and inserts it.
 pub fn disambiguate_source_id(base: &str, used: &mut BTreeSet<String>) -> SourceId {
     let stem = if is_valid_source_id(base) {
         base.to_owned()

@@ -1,3 +1,14 @@
+//! Binary `.fig` container and Kiwi wire codec with lossless round-trip preservation.
+//!
+//! Handles ZIP and Zstd/deflate `.fig` container decoding/encoding ([`decode_fig_container`],
+//! [`encode_fig_container`]), binary Kiwi schema and message transcoding ([`KiwiSchema`],
+//! [`decode_message`], [`encode_message`]), compact binary wire preservation
+//! ([`build_compact_wire_store`], [`WireStoreReader`]), and high-level IR conversion
+//! ([`compile_fig`], [`import_fig`], [`KiwiFigCompiler`]). Enforces
+//! [`crate::limits::DesignLimits`] and [`crate::limits::RequestMemoryBudget`] caps for
+//! compressed/decompressed sizes, Zstd windows, schema defs, and `NodeChange` counts,
+//! returning [`crate::error::DesignError::Codec`] or [`crate::error::DesignError::LimitExceeded`].
+
 pub mod convert;
 pub(crate) mod render_scan;
 pub mod schema_table;
@@ -46,10 +57,12 @@ pub use wire::{
     write_zip_archive_with_budget, write_zip_archive_with_limits, zstd_decoder_peak_bytes,
 };
 
+/// Default [`FigCompiler`] implementation backed by the binary Kiwi codec in [`convert`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KiwiFigCompiler;
 
 impl KiwiFigCompiler {
+    /// Creates a new [`KiwiFigCompiler`].
     pub fn new() -> Self {
         Self
     }

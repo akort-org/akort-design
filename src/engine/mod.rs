@@ -1,3 +1,16 @@
+//! Workspace-jailed design engine coordinating compile, render, lint, diff, watch, and commit pipelines.
+//!
+//! [`DesignEngine`] is the primary entry point for operating on a workspace directory of
+//! `.akdesign` modules and `.fig` files through [`crate::fs::JailedFs`] and [`TxManager`].
+//! It exposes build/cache compilation ([`DesignEngine::compile_to_fig`]), raster/SVG rendering
+//! ([`DesignEngine::render`], [`DesignEngine::render_direct`], [`RenderSession`],
+//! [`DesignEngine::export_svg`]), authoring workflows (`import`, `split_import`, `sync_back`,
+//! `extract`, `check`, `fmt`, `lint`, `lint_fix`, `tokens`, `sweep_matrix`), semantic/visual
+//! diffs (`diff`, `diff_png_files`), and file watching ([`WorkspaceWatcher`]). All operations
+//! enforce [`DesignEngineConfig`], workspace manifest limits, and [`RequestMemoryBudget`],
+//! failing with [`DesignError::PathOutsideRoot`], [`DesignError::LimitExceeded`],
+//! [`DesignError::Merge`] on concurrent workspace edits, or stage-specific errors.
+
 pub mod cache;
 pub mod commit;
 pub mod watch;
@@ -69,10 +82,14 @@ use resolve::resolve_scoped_view;
 const DIGEST_IGNORE_DIRS: &[&str] = &[".akort", ".git", "target", "node_modules"];
 const SSIM_CHECK_DISABLED: f64 = -1.0;
 
+/// Runtime configuration for [`DesignEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignEngineConfig {
+    /// Resource limits enforced on workspace I/O, parsing, Kiwi, layout, and rendering; clamped to hard ceilings except `max_peak_request_bytes`, which fails [`DesignEngine::with_config`] if above [`MAX_PEAK_REQUEST_BYTES`].
     pub limits: DesignLimits,
+    /// Default maximum cells allowed by [`DesignEngine::sweep_matrix`] (defaults to [`DEFAULT_MAX_MATRIX`] = 16; when left at default, defers to effective `limits.default_max_matrix`).
     pub max_matrix: usize,
+    /// Whether `akdesign.toml` `[limits]` may raise limits up to hard ceilings when caller limits are at or above defaults (default `true`).
     pub allow_manifest_limits: bool,
 }
 
@@ -86,30 +103,46 @@ impl Default for DesignEngineConfig {
     }
 }
 
+/// Combined asset/document validation and lint report returned by [`DesignEngine::check`] and [`DesignEngine::check_strict`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckReport {
+    /// Document and workspace asset validation findings.
     pub validation: AssetValidationResult,
+    /// Static lint issues and overlap analysis.
     pub lint: LintReport,
+    /// `true` iff `validation` has no errors and `lint.error_count == 0`.
     pub passed: bool,
 }
 
+/// Result of [`DesignEngine::fmt`], containing canonicalized file contents and an optional commit receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FormatReport {
+    /// Map of workspace-relative `.akdesign` paths to their formatted source text.
     pub formatted_files: BTreeMap<String, String>,
+    /// Atomic transaction receipt when `write` was `true`; `None` for dry-run formatting.
     pub commit: Option<CommitReport>,
 }
 
+/// Parameters controlling [`DesignEngine::render`], [`DesignEngine::render_direct`], and [`DesignEngine::open_render_session`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderRequest {
+    /// Optional theme mode/token override applied before layout and rendering.
     pub overlay: Option<ThemeOverlay>,
+    /// Optional responsive viewport override applied during layout.
     pub viewport: Option<ViewportSpec>,
+    /// Positive finite pixel scale multiplier (default `1.0`).
     pub scale: f32,
+    /// Optional positive maximum output width/height in pixels; downscales proportionally if exceeded.
     pub max_edge: Option<u32>,
+    /// Optional canvas background override; pages default to `PageMeta::background`.
     pub background: Option<ColorRgba>,
+    /// Render backend preference: [`RenderBackend::Cpu`] (default), [`RenderBackend::Auto`], or [`RenderBackend::Gpu`].
     #[serde(default)]
     pub backend: RenderBackend,
+    /// Surface dimension rounding mode ([`FigmaRounding::Export`] by default).
     #[serde(default)]
     pub rounding: FigmaRounding,
+    /// Blur kernel and dithering mode ([`BlurLook::DEFAULT`] by default).
     #[serde(default)]
     pub look: BlurLook,
 }
@@ -136,60 +169,90 @@ impl Default for RenderRequest {
     }
 }
 
+/// Rendered output paired with the [`CompiledFigArtifact`] metadata (empty path/hash for direct `.akdesign` renders).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderResult {
+    /// Compiled or source `.fig` artifact metadata associated with this render.
     pub artifact: CompiledFigArtifact,
+    /// Rasterized RGBA image, deterministic PNG bytes, backend used, and diagnostics.
     pub output: RasterOutput,
 }
 
 impl RenderResult {
+    /// Returns the concrete backend ([`ResolvedRenderBackend::Cpu`] or [`ResolvedRenderBackend::Gpu`]) that drew `output`.
     pub fn backend_used(&self) -> ResolvedRenderBackend {
         self.output.backend_used
     }
 }
 
+/// Semantic and optional visual diff returned by [`DesignEngine::diff`] and [`DesignEngine::diff_with_backend`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesignDiffResult {
+    /// Structural property-level diff between base and head documents (or subtrees).
     pub semantic: DiffReport,
+    /// Per-pixel visual diff when `visual` was `true`; `None` otherwise.
     pub visual: Option<PixelDiffReport>,
+    /// Deduplicated capability and backend-fallback diagnostics collected during visual rendering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<CapabilityDiagnostic>,
+    /// Backend that rendered the base (left) image when `visual` was `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_used: Option<ResolvedRenderBackend>,
+    /// Backend that rendered the head (right) image when `visual` was `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_used_right: Option<ResolvedRenderBackend>,
 }
 
+/// Options controlling mode and viewport combinations evaluated by [`DesignEngine::sweep_matrix`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MatrixSweepOptions {
+    /// Enumerate every combination of collection modes in the document.
     pub all_modes: bool,
+    /// Enumerate all viewports declared in `akdesign.toml` when `viewports` is empty.
     pub all_viewports: bool,
+    /// Base theme overlay merged beneath each cell's active modes.
     pub overlay: Option<ThemeOverlay>,
+    /// Explicit viewports to sweep (takes precedence over `all_viewports`).
     pub viewports: Vec<ViewportSpec>,
+    /// Per-call ceiling on total `(mode, viewport)` cells; falls back to engine/manifest `max_matrix`.
     pub max_matrix: Option<usize>,
+    /// When `Some`, runs [`crate::lint::lint_view`] on every cell with this configuration.
     pub lint_config: Option<LintConfig>,
+    /// When `true`, runs overlap detection on every cell.
     pub check_overlaps: bool,
+    /// When `true`, compiles each cell to a cached `.fig` artifact.
     pub compile_fig: bool,
 }
 
+/// Evaluation results for one `(active_modes, viewport)` cell in a [`MatrixSweepReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatrixSweepCell {
+    /// Resolved collection-to-mode map active in this cell.
     pub active_modes: BTreeMap<String, String>,
+    /// Viewport applied in this cell, if any.
     pub viewport: Option<ViewportSpec>,
+    /// Cached `.fig` artifact when `compile_fig` was enabled.
     pub artifact: Option<CompiledFigArtifact>,
+    /// Lint findings when `lint_config` was supplied.
     pub lint: Option<LintReport>,
+    /// Overlap analysis when `check_overlaps` was enabled.
     pub overlaps: Option<OverlapAnalysis>,
     /// What the build of this cell reports; empty without `compile_fig`.
     pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
+/// Aggregate report returned by [`DesignEngine::sweep_matrix`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatrixSweepReport {
+    /// Total number of `(mode, viewport)` combinations evaluated.
     pub total_combinations: usize,
+    /// Effective matrix ceiling enforced for this sweep.
     pub max_matrix: usize,
+    /// Per-combination results in deterministic iteration order.
     pub cells: Vec<MatrixSweepCell>,
 }
 
+/// High-level workspace engine combining jailed I/O, transactional commits, compilation, layout, rasterization, linting, and MCP service methods.
 pub struct DesignEngine {
     fs: JailedFs,
     tx: TxManager,
@@ -251,10 +314,20 @@ pub(super) struct DiffPixelInputs {
 }
 
 impl DesignEngine {
+    /// Opens a workspace engine rooted at `root` with [`DesignEngineConfig::default`].
+    ///
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::UnsupportedPlatformJail`], or [`DesignError::Io`] if the jail or transaction manager cannot be initialized.
     pub fn new(root: impl AsRef<Path>) -> DesignResult<Self> {
         Self::with_config(root, DesignEngineConfig::default())
     }
 
+    /// Opens a workspace engine rooted at `root` with explicit `config`.
+    ///
+    /// Clamps all limit fields to hard ceilings except `limits.max_peak_request_bytes`, which is rejected if above [`MAX_PEAK_REQUEST_BYTES`].
+    ///
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if `max_peak_request_bytes` exceeds [`MAX_PEAK_REQUEST_BYTES`], or jail/transaction initialization errors.
     pub fn with_config(
         root: impl AsRef<Path>,
         mut config: DesignEngineConfig,
@@ -279,6 +352,10 @@ impl DesignEngine {
         })
     }
 
+    /// Constructs a workspace engine from a caller-verified Unix directory file descriptor.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if `max_peak_request_bytes` exceeds [`MAX_PEAK_REQUEST_BYTES`], [`DesignError::PathOutsideRoot`] if `root_fd` is not a directory, or [`DesignError::Io`].
     #[cfg(unix)]
     pub fn from_verified_root_fd(
         root_display: String,
@@ -318,10 +395,18 @@ impl DesignEngine {
         }
     }
 
+    /// Reads `akdesign.toml` under a workspace read lock and returns its digest precondition and resolved [`DesignLimits`].
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Parse`], [`DesignError::Validation`], [`DesignError::LimitExceeded`], [`DesignError::Merge`] if modified concurrently, or [`DesignError::Io`].
     pub fn peek_manifest_snapshot(&self) -> DesignResult<crate::linker::PeekedManifestSnapshot> {
         self.tx.with_read_lock(|| self.peek_manifest_under_fence())
     }
 
+    /// Runs `f` while holding a workspace read lock and passing the verified manifest snapshot.
+    ///
+    /// # Errors
+    /// Propagates lock, manifest-peek, or closure errors.
     pub fn with_peeked_read_fence<T>(
         &self,
         mut f: impl FnMut(&crate::linker::PeekedManifestSnapshot) -> DesignResult<T>,
@@ -332,10 +417,18 @@ impl DesignEngine {
         })
     }
 
+    /// Returns the effective [`DesignLimits`] resolved from engine config and `akdesign.toml`.
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::peek_manifest_snapshot`].
     pub fn peek_effective_limits(&self) -> DesignResult<DesignLimits> {
         Ok(self.peek_manifest_snapshot()?.effective_limits)
     }
 
+    /// Reads workspace-relative `rel_path` up to `max_bytes` using a jail configured with `limits`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::LimitExceeded`], or [`DesignError::Io`].
     pub fn read_workspace_bytes_with_limits(
         &self,
         rel_path: &str,
@@ -345,6 +438,10 @@ impl DesignEngine {
         self.fs_for_limits(limits)?.read_bytes(rel_path, max_bytes)
     }
 
+    /// Walks the workspace (skipping `.akort`, `.git`, `target`, `node_modules`) and hashes every file under `limits`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] on file count or byte total caps, [`DesignError::PathOutsideRoot`], or [`DesignError::Io`].
     pub fn collect_workspace_digests_for_limits(
         &self,
         limits: &DesignLimits,
@@ -352,6 +449,10 @@ impl DesignEngine {
         self.collect_workspace_digests_with_limits(limits)
     }
 
+    /// Collects workspace file digests under `peeked.effective_limits` and verifies `akdesign.toml` still matches `peeked`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Merge`] if `akdesign.toml` changed after `peeked`, or errors from digest collection.
     pub fn collect_and_verify_workspace_digests(
         &self,
         peeked: &crate::linker::PeekedManifestSnapshot,
@@ -361,34 +462,45 @@ impl DesignEngine {
         Ok(digests)
     }
 
+    /// Returns the engine's jailed workspace filesystem.
     pub fn fs(&self) -> &JailedFs {
         &self.fs
     }
 
+    /// Returns the engine's atomic transaction manager.
     pub fn tx(&self) -> &TxManager {
         &self.tx
     }
 
+    /// Returns the engine's clamped configuration.
     pub fn config(&self) -> &DesignEngineConfig {
         &self.config
     }
 
+    /// Returns the engine's base [`DesignLimits`] (before workspace manifest overrides).
     pub fn limits(&self) -> &DesignLimits {
         &self.config.limits
     }
 
+    /// Returns the configured default maximum matrix cell count.
     pub fn max_matrix(&self) -> usize {
         self.config.max_matrix
     }
 
+    /// Returns the engine's [`CosmicTextShaper`] loaded with bundled fonts and `OPENPENCIL_FONT_DIRS`.
     pub fn shaper(&self) -> &CosmicTextShaper {
         &self.shaper
     }
 
+    /// Returns the engine's bundled [`LucideIconResolver`].
     pub fn icons(&self) -> &LucideIconResolver {
         &self.icons
     }
 
+    /// Loads any `theme_file` referenced by `overlay` and merges it with explicit mode/token overrides against `doc`, returning `(merged_overlay, theme_file_sha256)`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Validation`], [`DesignError::Parse`], [`DesignError::PathOutsideRoot`], [`DesignError::Merge`] on concurrent edits, or [`DesignError::Io`].
     pub fn resolve_effective_overlay(
         &self,
         doc: &AkDesignDocument,
@@ -451,6 +563,10 @@ impl DesignEngine {
         Ok((Some(merged), None))
     }
 
+    /// Expands instances, resolves variable bindings, and computes layout for `doc` under base engine limits.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Validation`], [`DesignError::Layout`], or [`DesignError::LimitExceeded`].
     pub fn resolve_linked_view(
         &self,
         doc: &AkDesignDocument,
@@ -482,10 +598,18 @@ impl DesignEngine {
         resolve_scoped_view(doc, overlay, viewport, &self.shaper, limits, targets)
     }
 
+    /// Recovers or rolls back any unfinished atomic transactions left under `.akort/tx/`.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::Io`] or [`DesignError::Validation`] if transaction metadata cannot be read or replayed.
     pub fn recover_transactions(&self) -> DesignResult<RecoveryReport> {
         self.tx.recover_transactions()
     }
 
+    /// Initializes a polling [`WorkspaceWatcher`] snapshotting the workspace under a read lock.
+    ///
+    /// # Errors
+    /// Returns manifest, limit, or filesystem scan errors.
     pub fn watch(&self, config: WatchConfig) -> DesignResult<WorkspaceWatcher> {
         self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
@@ -494,6 +618,12 @@ impl DesignEngine {
         })
     }
 
+    /// Polls `watcher` for workspace changes and recompiles its entrypoint to `.fig` if needed.
+    ///
+    /// Advances `watcher` only when the tick succeeds.
+    ///
+    /// # Errors
+    /// Propagates scan, link, or `.fig` compilation errors.
     pub fn watch_tick(
         &self,
         watcher: &mut WorkspaceWatcher,

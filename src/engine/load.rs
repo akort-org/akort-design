@@ -35,6 +35,10 @@ const STREAMED_ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
 impl DesignEngine {
     /// Opens a workspace `.fig` for seekable reading after checking the container limits.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::LimitExceeded`]
+    /// if the file violates `limits`, [`DesignError::Codec`], or [`DesignError::Io`].
     pub fn open_fig_section(
         &self,
         rel_path: &str,
@@ -46,6 +50,10 @@ impl DesignEngine {
     }
 
     /// Loads every lazy asset into `blobs`, charged to `budget`, for callers that only read blobs.
+    ///
+    /// # Errors
+    /// Returns [`DesignError::LimitExceeded`] if `budget` is exceeded, [`DesignError::Codec`] if a
+    /// stream's actual byte length disagrees with its declared length, or [`DesignError::Io`].
     pub fn materialize_assets(
         mut assets: AssetStore,
         budget: &RequestMemoryBudget,

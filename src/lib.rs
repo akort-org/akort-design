@@ -1,3 +1,205 @@
+//! Standalone pure-Rust headless UI design engine, `.akdesign` DSL compiler,
+//! lossless binary `.fig` importer/exporter, deterministic GPU (`wgpu`/WGSL) and
+//! CPU rasterizer + SVG renderer, design linter, structural and pixel diff
+//! engine, Git VCS toolkit, and read-only Figma-compatible MCP server.
+//!
+//! The entire crate compiles with `#![forbid(unsafe_code)]`, zero native C
+//! `*-sys` bindings, and concrete typed IR structs throughout.
+//!
+//! # Architecture Pipeline
+//!
+//! 1. **Authoring & Import** — Parse static `.akdesign` files ([`lang`]) and link
+//!    modular projects ([`linker`], [`split_io`]), or decode binary `.fig` Kiwi
+//!    archives ([`kiwi`]) into an [`AkDesignDocument`] plus [`ir::AssetStore`].
+//! 2. **Resolution & Layout** — Resolve multi-mode design tokens and theme
+//!    overlays ([`variables`]), expand component instances ([`scene`]), shape
+//!    text and bundled Lucide icons ([`text_icons`]), and compute Taffy layout
+//!    boxes ([`layout`]) into an [`ir::ResolvedView`].
+//! 3. **Unified Rendering** — Record a shared [`raster::display_list::DisplayList`]
+//!    once and replay it through the `wgpu`/WGSL GPU backend (feature `gpu`),
+//!    the pure-Rust CPU rasterizer (`tiny-skia` + exact paint/blur/stroke math),
+//!    or the SVG exporter ([`raster::svg_export`]).
+//! 4. **Verification & Tooling** — Run design lint rules ([`lint`]), semantic
+//!    and pixel diffs or three-way merges ([`vcs`], [`raster::pixel_diff`]),
+//!    code-connect inspection ([`codegen`], [`inspector_bridge`]), and the
+//!    read-only MCP server ([`mcp`]), all orchestrated by [`DesignEngine`]
+//!    inside a root-scoped [`JailedFs`] workspace.
+//!
+//! # Cargo Features
+//!
+//! | Feature | Default | Behavior |
+//! |---|---|---|
+//! | `gpu` | Yes | Enables the `wgpu`/WGSL GPU backend (`RenderBackend::Gpu` and GPU selection under `RenderBackend::Auto`). |
+//! | `wasm` | No | Enables `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, and `js-sys` bindings for `wasm32-unknown-unknown` (adds `raster::gpu::wasm_canvas` when combined with `gpu`). |
+//! | `default-features = false` | — | Pure-Rust CPU rasterizer and SVG exporter only. `RenderBackend::Gpu` returns an error; `RenderBackend::Auto` falls back to CPU with a structured [`ir::CapabilityDiagnostic`]. |
+//!
+//! # Core Workflows
+//!
+//! Import the curated facade via [`prelude`] or top-level re-exports.
+//!
+//! ## Parse, Inspect, and Format `.akdesign`
+//!
+//! ```
+//! use akort_design::prelude::*;
+//!
+//! const SRC: &str = r#"
+//! design "Status Card" version=1 {
+//!   tokens "Theme" modes=[dark, light] {
+//!     color bg.surface = #111827 light=#ffffff
+//!     color text.main  = #f9fafb light=#111827
+//!   }
+//!   artboard "Card" id="card" w=320 h=120 fill=$bg.surface layout=column p=16 gap=8 {
+//!     text "Ready" id="card.title" font="Inter" weight=600 size=18 color=$text.main
+//!   }
+//! }
+//! "#;
+//!
+//! let parsed = parse_source(SRC, Some("card.akdesign"), ParseMode::Strict)?;
+//! let doc = &parsed.document;
+//! assert_eq!(doc.name, "Status Card");
+//! assert_eq!(doc.pages.len(), 1);
+//! assert!(doc.collections.contains_key("Theme"));
+//! assert!(doc.nodes.contains_key(&NodeId::new("card.title")));
+//!
+//! let formatted = AkDesignFormatter::new().format(doc);
+//! assert!(formatted.contains("design \"Status Card\""));
+//! # Ok::<(), DesignError>(())
+//! ```
+//!
+//! ## Compile `.akdesign` to `.fig` and Render PNG + SVG on CPU
+//!
+//! ```
+//! use akort_design::prelude::*;
+//!
+//! let dir = tempfile::tempdir()?;
+//! std::fs::write(
+//!     dir.path().join("card.akdesign"),
+//!     r#"
+//! design "Render Demo" version=1 {
+//!   artboard "Card" id="card" w=200 h=100 fill=#1e293b layout=column p=16 {
+//!     text "Hello" id="card.label" font="Inter" weight=600 size=16 color=#f8fafc
+//!   }
+//! }
+//! "#,
+//! )?;
+//!
+//! let engine = DesignEngine::new(dir.path())?;
+//! let fig = engine.compile_to_fig("card.akdesign", None, None)?;
+//! assert!(fig.bytes_len > 0);
+//! assert!(!fig.sha256.is_empty());
+//!
+//! let req = RenderRequest {
+//!     backend: RenderBackend::Cpu,
+//!     scale: 1.0,
+//!     ..RenderRequest::default()
+//! };
+//! let png = engine.render("card.akdesign", Some("card"), &req)?;
+//! assert_eq!(png.backend_used(), ResolvedRenderBackend::Cpu);
+//! assert!(png.output.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+//! assert_eq!((png.output.image.width, png.output.image.height), (200, 100));
+//!
+//! let svg = engine.export_svg("card.akdesign", Some("card"), None, None)?;
+//! assert!(svg.svg.contains("<svg"));
+//! assert!(svg.svg.contains("Hello"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Lint a Design
+//!
+//! ```
+//! use akort_design::prelude::*;
+//!
+//! let dir = tempfile::tempdir()?;
+//! std::fs::write(
+//!     dir.path().join("screen.akdesign"),
+//!     r#"
+//! design "Lint Demo" version=1 {
+//!   artboard "Screen" id="screen" w=320 h=180 fill=#ffffff {
+//!     frame "Frame 1" id="empty-box" x=10 y=10 w=80 h=40
+//!   }
+//! }
+//! "#,
+//! )?;
+//!
+//! let engine = DesignEngine::new(dir.path())?;
+//! let report = engine.lint(
+//!     "screen.akdesign",
+//!     &LintConfig::for_preset(LintPreset::All),
+//!     None,
+//!     None,
+//! )?;
+//! assert!(!report.issues.is_empty());
+//! assert!(report.issues.iter().any(|i| i.node_id.as_deref() == Some("empty-box")));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Structural and Pixel Diff
+//!
+//! ```
+//! use akort_design::prelude::*;
+//!
+//! let dir = tempfile::tempdir()?;
+//! std::fs::write(
+//!     dir.path().join("v1.akdesign"),
+//!     r#"
+//! design "Banner" version=1 {
+//!   artboard "Hero" id="hero" w=160 h=80 fill=#0f172a {
+//!     rect "Accent" id="accent" x=16 y=16 w=48 h=48 fill=#3b82f6
+//!   }
+//! }
+//! "#,
+//! )?;
+//! std::fs::write(
+//!     dir.path().join("v2.akdesign"),
+//!     r#"
+//! design "Banner" version=1 {
+//!   artboard "Hero" id="hero" w=160 h=80 fill=#0f172a {
+//!     rect "Accent" id="accent" x=16 y=16 w=48 h=48 fill=#ef4444
+//!   }
+//! }
+//! "#,
+//! )?;
+//!
+//! let engine = DesignEngine::new(dir.path())?;
+//! let diff = engine.diff("v1.akdesign", "v2.akdesign", Some("hero"), true, DiffOptions::default())?;
+//! assert!(!diff.semantic.changes.is_empty());
+//! assert!(diff.visual.as_ref().is_some_and(|v| v.changed_pixels > 0));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Errors, Limits, and Diagnostics
+//!
+//! Fallible APIs return [`DesignResult`], with [`DesignError`] carrying a stable
+//! [`ErrorCode`] via [`DesignError::code`]. Resource usage is bounded by
+//! [`DesignLimits`] (with a [`DesignLimits::large_file`] profile and immutable
+//! hard ceilings via [`DesignLimits::clamped_to_hard_ceilings`]) and tracked
+//! per request with [`limits::RequestMemoryBudget`] (capped at
+//! [`limits::MAX_PEAK_REQUEST_BYTES`]). Per-image surface caps enforce
+//! [`limits::MAX_RENDER_PIXELS`] on GPU and [`limits::MAX_CPU_RENDER_PIXELS`] on
+//! CPU. Workspace I/O is confined by [`JailedFs`], which rejects traversal
+//! outside the workspace root with [`DesignError::PathOutsideRoot`].
+//!
+//! Approximations, backend fallbacks, and unsupported Figma constructs are
+//! never swallowed silently; they are returned as structured
+//! [`ir::CapabilityDiagnostic`] records on render, compile, diff, and import
+//! outputs.
+//!
+//! # Fonts and `OPENPENCIL_FONT_DIRS`
+//!
+//! Two font families (`Inter` and `JetBrains Mono`) and 105 Lucide SVG icons
+//! are embedded in the crate so headless rendering works with zero external
+//! assets. On non-`wasm32` targets, [`DesignEngine`] initializes
+//! [`text_icons::CosmicTextShaper::with_font_dirs`], which inspects the
+//! `OPENPENCIL_FONT_DIRS` environment variable (`PATH`-separated directories,
+//! scanned recursively up to depth 16 for `.ttf`, `.otf`, `.ttc`, and `.otc`
+//! files, up to 512 MiB total, and also consulted for color emoji fonts):
+//!
+//! - A loaded font whose family matches a built-in face replaces that built-in
+//!   face and records a `BuiltInFontReplaced` diagnostic.
+//! - Byte-identical copies of embedded fonts are skipped without diagnostics.
+//! - Missing directories, unreadable files, or invalid font binaries emit
+//!   `FontDirUnusable` diagnostics while remaining valid fonts still load.
+
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -24,6 +226,7 @@ pub mod fs;
 pub(crate) mod fs_section;
 pub mod ir;
 pub mod limits;
+pub mod prelude;
 pub mod traits;
 
 pub mod assets;
@@ -43,3 +246,20 @@ pub mod split_io;
 pub mod text_icons;
 pub mod variables;
 pub mod vcs;
+
+pub use crate::engine::{
+    CheckReport, DesignDiffResult, DesignEngine, DesignEngineConfig, FormatReport, RenderRequest,
+    RenderResult,
+};
+pub use crate::error::{DesignError, DesignResult, ErrorCode};
+pub use crate::fs::JailedFs;
+pub use crate::ir::{
+    AkDesignDocument, CompiledFigArtifact, DiffOptions, DiffReport, NodeId, ParseMode,
+    ParsedModule, PixelDiffReport, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
+    ViewportSpec,
+};
+pub use crate::lang::{AkDesignFormatter, AkDesignParser, parse_source, parse_source_with_limits};
+pub use crate::limits::DesignLimits;
+pub use crate::lint::{LintConfig, LintPreset, LintReport};
+pub use crate::raster::SvgExportOutput;
+pub use crate::vcs::diff_documents;

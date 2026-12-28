@@ -67,6 +67,10 @@ pub(super) fn finalize_report(mut changes: Vec<DiffChange>) -> DiffReport {
     DiffReport { changes, summary }
 }
 
+/// Serializes `report` as pretty-printed JSON.
+///
+/// # Errors
+/// Returns [`DesignError::Codec`] if JSON serialization fails.
 pub fn format_diff_json(report: &DiffReport) -> DesignResult<String> {
     serde_json::to_string_pretty(report)
         .map_err(|e| DesignError::Codec(format!("failed to serialize diff report: {e}")))
@@ -79,6 +83,7 @@ fn format_compact_value(val: Option<&DiffValue>) -> String {
     }
 }
 
+/// Formats `report` as ANSI-colored terminal lines with `+`/`-`/`@`/`~` change sigils.
 pub fn format_diff_ansi(report: &DiffReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "\x1b[1mSummary:\x1b[0m {}", report.summary);
@@ -133,6 +138,7 @@ fn escape_markdown_cell(raw: &str) -> String {
         .replace('|', "\\|")
 }
 
+/// Formats `report` as a GitHub-flavored Markdown summary and table.
 pub fn format_diff_markdown(report: &DiffReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "### Design Diff\n");

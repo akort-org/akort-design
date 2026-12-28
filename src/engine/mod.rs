@@ -445,7 +445,7 @@ impl DesignEngine {
         self.fs_for_limits(limits)?.read_bytes(rel_path, max_bytes)
     }
 
-    /// Walks the workspace (skipping `.akort`, `.git`, `target`, `node_modules`) and hashes every file under `limits`.
+    /// Walks the workspace (skipping `.akort`, `.git`, `target`, `node_modules` and the root `.gitignore`) and hashes every file under `limits`.
     ///
     /// # Errors
     /// Returns [`DesignError::LimitExceeded`] on file count or byte total caps, [`DesignError::PathOutsideRoot`], or [`DesignError::Io`].

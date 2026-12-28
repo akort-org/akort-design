@@ -574,13 +574,14 @@ jobs:
         run: |
           set -euo pipefail
           # Draft first: a failed upload never becomes public, and a rerun can continue.
-          if VIEW_OUT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
-            IS_DRAFT="$VIEW_OUT"
-          elif printf '%s\n' "$VIEW_OUT" | grep -qi "release not found"; then
+          VIEW_ERR="$RUNNER_TEMP/release-view.err"
+          if IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$VIEW_ERR"); then
+            echo "Release $TAG exists (draft: $IS_DRAFT)"
+          elif grep -qi "release not found" "$VIEW_ERR"; then
             gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
             IS_DRAFT="true"
           else
-            echo "ERROR: failed to check whether release '$TAG' exists: $VIEW_OUT" >&2
+            echo "ERROR: failed to check whether release '$TAG' exists: $(cat "$VIEW_ERR")" >&2
             exit 1
           fi
           if [ "$IS_DRAFT" = "true" ]; then

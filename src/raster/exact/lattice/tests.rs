@@ -452,8 +452,13 @@ fn transparent_image_mask_and_cutout_follow_binary_alpha() {
     use kurbo::Affine;
 
     // Image with no alpha == 0 texel (even with partial alpha 128) keeps closed form.
+    let budget = crate::limits::RequestMemoryBudget::default();
     let translucent = [0, 0, 0, 128].repeat(16);
-    assert!(ImageAlphaMask::from_rgba([4, 4], &translucent).is_none());
+    assert!(
+        ImageAlphaMask::from_rgba([4, 4], &translucent, &budget)
+            .unwrap()
+            .is_none()
+    );
 
     // Left half alpha == 0, right half alpha == 3 (any non-zero alpha casts and cuts out).
     let mut half = vec![0_u8; 4 * 4 * 4];
@@ -462,7 +467,9 @@ fn transparent_image_mask_and_cutout_follow_binary_alpha() {
             half[(y * 4 + x) * 4 + 3] = 3;
         }
     }
-    let mask = ImageAlphaMask::from_rgba([4, 4], &half).expect("clear texels present");
+    let mask = ImageAlphaMask::from_rgba([4, 4], &half, &budget)
+        .unwrap()
+        .expect("clear texels present");
     assert!(!mask.shows(0, 0) && !mask.shows(1, 3));
     assert!(mask.shows(2, 0) && mask.shows(3, 3));
 

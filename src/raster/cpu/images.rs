@@ -361,34 +361,91 @@ impl CpuTinySkiaBackend<'_> {
         std::mem::take(&mut self.diagnostics)
     }
 
-    /// Returns the transparent-pixel `alpha > 0` mask of `asset_hash` using the decoded image cache; `None` if opaque or undecodable.
-    pub(super) fn image_alpha_mask(
+    /// Returns the transparent-pixel `alpha > 0` mask of `asset_hash`, streaming base PNG rows into a budgeted 1-bit mask; falls back with a diagnostic on memory/size limits.
+    pub(crate) fn image_alpha_mask(
+        &mut self,
+        asset_hash: &str,
+        node_id: &str,
+    ) -> DesignResult<Option<crate::raster::exact::lattice::ImageAlphaMask>> {
+        match self.read_image_alpha_mask(asset_hash, node_id) {
+            Ok(mask) => Ok(mask),
+            Err(DesignError::LimitExceeded { .. }) => {
+                push_diagnostic_dedup_into(
+                    &mut self.diagnostics,
+                    CapabilityDiagnostic {
+                        code: "ShadowContentApproximated".to_owned(),
+                        node_id: Some(node_id.to_owned()),
+                        message: format!(
+                            "effect drop shadow on image `{asset_hash}` is cast by its whole outline because its alpha mask exceeded the memory or size limit"
+                        ),
+                    },
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_image_alpha_mask(
         &mut self,
         asset_hash: &str,
         node_id: &str,
     ) -> DesignResult<Option<crate::raster::exact::lattice::ImageAlphaMask>> {
         let variant = ImageVariant::full(asset_hash);
-        if !self.decoded_images.contains_key(&variant) {
-            match self.decode_variant(&variant, node_id)? {
-                Ok(decoded) => {
-                    self.make_image_cache_room(decoded.reservation.bytes());
-                    self.decoded_images_total_bytes = self
-                        .decoded_images_total_bytes
-                        .saturating_add(decoded.reservation.bytes());
-                    self.decoded_images.insert(variant.clone(), decoded);
+        if self.decoded_images.contains_key(&variant) {
+            self.touch_decoded_image_lru(&variant);
+            let build = |this: &Self| {
+                let Some(decoded) = this.decoded_images.get(&variant) else {
+                    return Ok(None);
+                };
+                let size = [decoded.pixmap.width(), decoded.pixmap.height()];
+                crate::raster::exact::lattice::ImageAlphaMask::from_rgba(
+                    size,
+                    decoded.pixmap.data(),
+                    &this.budget,
+                )
+            };
+            return match build(self) {
+                Err(DesignError::LimitExceeded { .. }) => {
+                    self.make_room(usize::MAX, Some(&variant));
+                    build(self)
                 }
-                Err(_) => return Ok(None),
+                other => other,
+            };
+        }
+        let assets = self.assets;
+        if let Some(bytes) = assets.get_asset(asset_hash) {
+            if streamable_png_size(bytes).is_some() {
+                let found = self.run_with_eviction_retry(|budget| {
+                    levels::stream_png_alpha_mask(AssetStream::from_slice(bytes), budget)
+                })?;
+                if let Some(mask) = found {
+                    return Ok(mask);
+                }
+            }
+        } else {
+            let found = self.run_with_eviction_retry(|budget| {
+                let Some(stream) = assets.open_asset(asset_hash)? else {
+                    return Ok(None);
+                };
+                levels::stream_png_alpha_mask(stream, budget)
+            })?;
+            if let Some(mask) = found {
+                return Ok(mask);
             }
         }
-        self.touch_decoded_image_lru(&variant);
-        let Some(decoded) = self.decoded_images.get(&variant) else {
+        let Ok(decoded) = self.decode_variant(&variant, node_id)? else {
             return Ok(None);
         };
         let size = [decoded.pixmap.width(), decoded.pixmap.height()];
-        Ok(crate::raster::exact::lattice::ImageAlphaMask::from_rgba(
-            size,
-            decoded.pixmap.data(),
-        ))
+        let data = decoded.pixmap.data();
+        match crate::raster::exact::lattice::ImageAlphaMask::from_rgba(size, data, &self.budget) {
+            Err(DesignError::LimitExceeded { .. }) => {
+                self.make_room(usize::MAX, None);
+                crate::raster::exact::lattice::ImageAlphaMask::from_rgba(size, data, &self.budget)
+            }
+            other => other,
+        }
     }
 
     /// False after a diagnostic when the image cannot be decoded.

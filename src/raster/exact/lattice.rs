@@ -19,7 +19,9 @@ mod turned;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep, LEVEL_SLACK};
 pub use cells::PictureCells;
-pub use fading::{FadingGradient, FadingImage, ImageAlphaMask, ImageCutout, SilhouetteMask};
+pub use fading::{
+    FadingGradient, FadingImage, ImageAlphaMask, ImageAlphaMaskWriter, ImageCutout, SilhouetteMask,
+};
 pub use picture::{CellArea, HALVES_ONE, PictureAxis, PicturePart, Wanted};
 pub use silhouette::{RoundedBox, Silhouette};
 pub use turned::{TurnedAxes, TurnedPassCoords, TurnedTap};

@@ -520,3 +520,190 @@ fn invisible_inline_images_draw_nothing() {
         }
     }
 }
+
+fn oversized_half_transparent_png() -> Vec<u8> {
+    use std::sync::OnceLock;
+    static PNG: OnceLock<Vec<u8>> = OnceLock::new();
+    PNG.get_or_init(|| {
+        let (w, h) = (6000_u32, 6000_u32);
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().unwrap();
+        let mut stream = writer.stream_writer().unwrap();
+        let mut row = vec![0_u8; w as usize * 4];
+        for px in row[(w as usize / 2) * 4..].as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[200, 40, 40, 255]);
+        }
+        use std::io::Write;
+        for _ in 0..h {
+            stream.write_all(&row).unwrap();
+        }
+        stream.finish().unwrap();
+        drop(writer);
+        out
+    })
+    .clone()
+}
+
+#[test]
+fn oversized_transparent_png_drop_shadow_streams_charged_mask_and_falls_back_on_tight_budget() {
+    use crate::ir::ColorRgba;
+    use crate::raster::display_list::{EffectSource, FadingFill, ResolvedPaint};
+    use crate::raster::exact::image_levels::QuarterTurns;
+
+    let bytes = oversized_half_transparent_png();
+    // Charging check: 1-bit mask reserves ~4.5 MB while alive and releases on drop.
+    let budget = RequestMemoryBudget::new(8 * 1024 * 1024);
+    let assets_lazy = OneAsset {
+        bytes: bytes.clone(),
+        served: Served::Lazily,
+    };
+    let mut probe = CpuTinySkiaBackend::new(&assets_lazy, budget.clone());
+    let before = budget.current_bytes();
+    let mask = probe
+        .image_alpha_mask("asset_6k", "n1")
+        .expect("6000x6000 PNG alpha mask must stream without failing 128 MiB cap")
+        .expect("half-transparent PNG must produce a mask");
+    assert!(
+        budget.current_bytes() >= before + 4_500_000,
+        "mask bytes must be charged to budget: before={before} after={}",
+        budget.current_bytes()
+    );
+    assert!(!mask.shows(0, 0) && !mask.shows(2999, 5999));
+    assert!(mask.shows(3000, 0) && mask.shows(5999, 5999));
+    drop(mask);
+    assert_eq!(
+        budget.current_bytes(),
+        before,
+        "mask memory must be freed on drop"
+    );
+
+    let build_dl = |budget: RequestMemoryBudget| {
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 300.0, 300.0], None, budget).unwrap();
+        let rect = Rect::from_xywh(0.0, 0.0, 256.0, 256.0).unwrap();
+        let path = b
+            .push_tiny_skia_path(&PathBuilder::from_rect(rect))
+            .unwrap();
+        let mut transform = Transform2D::identity();
+        (transform.m02, transform.m12) = (20.0, 20.0);
+        let paint = ResolvedPaint::Image {
+            asset_hash: "asset_6k".to_owned(),
+            node_id: "n1".to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            turns: QuarterTurns::default(),
+            filters: None,
+            is_video_poster: false,
+            is_direct: false,
+        };
+        b.set_fading_fill(
+            path,
+            FadingFill {
+                paints: vec![(paint.clone(), 1.0)],
+                node_size: [256.0, 256.0],
+                node_transform: transform,
+            },
+        )
+        .unwrap();
+        b.push_cmd(PaintCmd::DropShadow {
+            source: EffectSource::RoundRect {
+                path,
+                rect: [0.0, 0.0, 256.0, 256.0],
+                radius: 0.0,
+                is_circle: false,
+                fill_rule: PathFillRule::NonZero,
+                transform,
+            },
+            color: ColorRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            offset: [0.0, 8.0],
+            radius: 8.0,
+            spread: 0.0,
+            show_behind_node: false,
+            blend_mode: BlendMode::Normal,
+            is_layered: false,
+        })
+        .unwrap();
+        b.push_cmd(PaintCmd::FillPath {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            transform,
+            node_size: [256.0, 256.0],
+            paint,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.finish()
+    };
+
+    let params = CpuReplayParams {
+        viewport_ts: Transform::identity(),
+        eff_scale: 1.0,
+        passes: Passes::Mean,
+        band_cull_active: false,
+        band_cull_pad_px: 0.0,
+    };
+
+    // Ample budget: succeeds and casts shadow only under the opaque right half.
+    for served in [Served::InMemory, Served::Lazily] {
+        let assets = OneAsset {
+            bytes: bytes.clone(),
+            served,
+        };
+        let dl_budget = RequestMemoryBudget::new(64 * 1024 * 1024);
+        let dl = build_dl(dl_budget.clone());
+        let mut target = Pixmap::new(300, 300).unwrap();
+        let mut diagnostics = Vec::new();
+        let before = dl_budget.current_bytes();
+        CpuTinySkiaBackend::new(&assets, dl_budget.clone())
+            .replay_into_pixmap(&dl, &mut target, params, &mut diagnostics)
+            .expect("6000x6000 PNG shadow export must succeed");
+        assert_eq!(dl_budget.current_bytes(), before);
+        let left_shadow = target.pixel(60, 280).unwrap().alpha();
+        let right_shadow = target.pixel(220, 280).unwrap().alpha();
+        assert_eq!(
+            left_shadow, 0,
+            "{served:?}: transparent left half must not cast"
+        );
+        assert!(right_shadow > 0, "{served:?}: opaque right half must cast");
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == "ShadowContentApproximated"),
+            "{served:?}: streamed mask must not approximate"
+        );
+    }
+
+    // Tight budget (fits fill mip + target, too small for 4.5 MB 1-bit mask):
+    // must NOT fail export; falls back to outline with ShadowContentApproximated.
+    let assets = OneAsset {
+        bytes,
+        served: Served::Lazily,
+    };
+    let tight = RequestMemoryBudget::new(3 * 1024 * 1024);
+    let dl = build_dl(tight.clone());
+    let mut target = Pixmap::new(300, 300).unwrap();
+    let mut diagnostics = Vec::new();
+    CpuTinySkiaBackend::new(&assets, tight)
+        .replay_into_pixmap(&dl, &mut target, params, &mut diagnostics)
+        .expect("tight budget must fall back to old shadow form instead of failing export");
+    assert!(
+        target.pixel(60, 280).unwrap().alpha() > 0,
+        "fallback outline shadow must still draw"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "ShadowContentApproximated"),
+        "fallback must emit ShadowContentApproximated"
+    );
+}

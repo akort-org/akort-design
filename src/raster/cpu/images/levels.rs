@@ -1,13 +1,50 @@
 //! Turns the rows of a decoded image into the premultiplied texels of one of its levels.
 
+use std::io::{Cursor, Read};
+
 use tiny_skia::{IntSize, Pixmap};
 
 use super::source::FilterKey;
 use super::source::level_bytes;
-use super::{DecodedAsset, DecodedImage, rgba_bytes};
+use super::{
+    DecodedAsset, DecodedImage, PNG_HEADER_LEN, design_from_io, rgba_bytes, streamable_png_size,
+};
+use crate::assets::reduce::stream_png_rows;
 use crate::error::{DesignError, DesignResult};
-use crate::limits::{MAX_IMAGE_DECODED_BYTES, MemoryReservation, RequestMemoryBudget};
+use crate::ir::AssetStream;
+use crate::limits::{
+    DesignLimits, MAX_IMAGE_DECODED_BYTES, MemoryReservation, RequestMemoryBudget,
+};
 use crate::raster::exact::image_levels::{ImageLevels, LevelBuilder, Premultiply};
+use crate::raster::exact::lattice::{ImageAlphaMask, ImageAlphaMaskWriter};
+
+/// Streams a non-interlaced PNG's base alpha into a 1-bit `ImageAlphaMask` without decoding full RGBA; `None` if not a streamable PNG.
+pub(super) fn stream_png_alpha_mask(
+    stream: AssetStream<'_>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<Option<ImageAlphaMask>>> {
+    let AssetStream {
+        byte_len,
+        mut reader,
+    } = stream;
+    let header_len = usize::try_from(byte_len).map_or(PNG_HEADER_LEN, |n| n.min(PNG_HEADER_LEN));
+    let mut header = vec![0; header_len];
+    reader.read_exact(&mut header).map_err(design_from_io)?;
+    let Some((w, h)) = streamable_png_size(&header) else {
+        return Ok(None);
+    };
+    let mut writer = ImageAlphaMaskWriter::new([w, h], budget)?;
+    let stream = AssetStream {
+        byte_len,
+        reader: Box::new(Cursor::new(header).chain(reader)),
+    };
+    let mut push = |row: &[u8]| writer.push_row(row);
+    match stream_png_rows(stream, &DesignLimits::default(), budget, &mut push) {
+        Ok(()) => Ok(Some(writer.finish())),
+        Err(DesignError::Validation(_)) => Ok(Some(None)),
+        Err(error) => Err(error),
+    }
+}
 
 /// Decoded pixels before anything is lost to their alpha.
 pub(super) struct StraightImage {

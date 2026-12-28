@@ -11,49 +11,123 @@ use super::super::image_levels::{
     ImageLevels, ImagePlacement, ImageSampling, ImageSpace, QuarterTurns,
 };
 use super::super::noise::NoiseTile;
+use crate::error::{DesignError, DesignResult};
+use crate::limits::{MAX_IMAGE_DECODED_BYTES, MemoryReservation, RequestMemoryBudget};
+
+#[derive(Debug)]
+struct MaskData {
+    size: [u32; 2],
+    bits: Box<[u64]>,
+    _reservation: MemoryReservation,
+}
 
 /// Packed 1-bit-per-texel `alpha > 0` mask of an image that has at least one transparent (`alpha == 0`) texel.
 #[derive(Debug, Clone)]
-pub struct ImageAlphaMask {
+pub struct ImageAlphaMask(Arc<MaskData>);
+
+/// Streams RGBA8 rows directly into a memory-budgeted 1-bit `ImageAlphaMask`.
+pub struct ImageAlphaMaskWriter {
     size: [u32; 2],
-    bits: Arc<[u64]>,
+    bits: Vec<u64>,
+    next_pixel: usize,
+    has_clear: bool,
+    reservation: MemoryReservation,
 }
 
-impl ImageAlphaMask {
-    /// Returns `None` if no texel has `alpha == 0` (an opaque/non-clear image stays on the closed form).
-    pub fn from_rgba(size: [u32; 2], rgba: &[u8]) -> Option<Self> {
+impl ImageAlphaMaskWriter {
+    pub fn new(size: [u32; 2], budget: &RequestMemoryBudget) -> DesignResult<Self> {
         let [w, h] = size;
-        let count = (w as usize).checked_mul(h as usize)?;
-        let pixels = rgba.as_chunks::<4>().0;
-        if count == 0 || pixels.len() < count {
-            return None;
+        let count = (w as usize)
+            .checked_mul(h as usize)
+            .filter(|&c| c > 0)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_IMAGE_DECODED_BYTES",
+                actual: u64::MAX,
+                max: MAX_IMAGE_DECODED_BYTES as u64,
+            })?;
+        let words = count.div_ceil(64);
+        let bytes = words.saturating_mul(std::mem::size_of::<u64>());
+        if bytes > MAX_IMAGE_DECODED_BYTES {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_IMAGE_DECODED_BYTES",
+                actual: bytes as u64,
+                max: MAX_IMAGE_DECODED_BYTES as u64,
+            });
         }
-        let pixels = &pixels[..count];
-        if !pixels.iter().any(|p| p[3] == 0) {
-            return None;
-        }
-        let mut bits = vec![0_u64; count.div_ceil(64)];
-        for (idx, p) in pixels.iter().enumerate() {
-            if p[3] > 0 {
-                bits[idx >> 6] |= 1_u64 << (idx & 63);
-            }
-        }
-        Some(Self {
+        let reservation = budget.try_reserve(bytes)?;
+        Ok(Self {
             size,
-            bits: Arc::from(bits),
+            bits: vec![0_u64; words],
+            next_pixel: 0,
+            has_clear: false,
+            reservation,
         })
     }
 
+    pub fn push_row(&mut self, row: &[u8]) -> DesignResult<()> {
+        let total = self.size[0] as usize * self.size[1] as usize;
+        for p in row.as_chunks::<4>().0 {
+            let idx = self.next_pixel;
+            if idx >= total {
+                break;
+            }
+            if p[3] > 0 {
+                self.bits[idx >> 6] |= 1_u64 << (idx & 63);
+            } else {
+                self.has_clear = true;
+            }
+            self.next_pixel = idx + 1;
+        }
+        Ok(())
+    }
+
+    /// Returns `None` if no texel had `alpha == 0` (releasing the reserved memory).
+    pub fn finish(self) -> Option<ImageAlphaMask> {
+        if !self.has_clear {
+            return None;
+        }
+        Some(ImageAlphaMask(Arc::new(MaskData {
+            size: self.size,
+            bits: self.bits.into_boxed_slice(),
+            _reservation: self.reservation,
+        })))
+    }
+}
+
+impl ImageAlphaMask {
+    /// Returns `Ok(None)` if no texel has `alpha == 0`; charges mask bytes to `budget`.
+    pub fn from_rgba(
+        size: [u32; 2],
+        rgba: &[u8],
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Option<Self>> {
+        let [w, h] = size;
+        let Some(count) = (w as usize).checked_mul(h as usize) else {
+            return Ok(None);
+        };
+        let pixels = rgba.as_chunks::<4>().0;
+        if count == 0 || pixels.len() < count {
+            return Ok(None);
+        }
+        let pixels = &pixels[..count];
+        if !pixels.iter().any(|p| p[3] == 0) {
+            return Ok(None);
+        }
+        let mut writer = ImageAlphaMaskWriter::new(size, budget)?;
+        writer.push_row(&rgba[..count * 4])?;
+        Ok(writer.finish())
+    }
+
     pub fn size(&self) -> [u32; 2] {
-        self.size
+        self.0.size
     }
 
     pub fn shows(&self, x: u32, y: u32) -> bool {
-        if x >= self.size[0] || y >= self.size[1] {
+        if x >= self.0.size[0] || y >= self.0.size[1] {
             return false;
         }
-        let idx = y as usize * self.size[0] as usize + x as usize;
-        ((self.bits[idx >> 6] >> (idx & 63)) & 1) != 0
+        let idx = y as usize * self.0.size[0] as usize + x as usize;
+        ((self.0.bits[idx >> 6] >> (idx & 63)) & 1) != 0
     }
 }
 

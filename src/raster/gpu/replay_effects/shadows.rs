@@ -16,10 +16,9 @@ use super::tent::{draw_tent_shadow, report_tent_shadow};
 use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ColorRgba};
-use crate::raster::cpu::{CpuTinySkiaBackend, ImageVariant};
+use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{LEAST_SIGMA, MAX_OFFSET_PX, clamp_effect_sigma, scaled_effect_i64};
-use crate::raster::exact::lattice::ImageAlphaMask;
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
 use crate::raster::raster_shadow::{ShadowImageMasks, has_lattice, image_shadow_approximated};
@@ -126,18 +125,18 @@ fn source_mask(
 }
 
 fn resolve_shadow_images(
-    session: &GpuReplaySession<'_>,
+    session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
     source: EffectSource,
 ) -> DesignResult<ShadowImageMasks> {
     let mut cpu = CpuTinySkiaBackend::new(session.assets, session.budget.clone());
-    ShadowImageMasks::resolve(dl, source, |asset_hash, node_id| {
-        let Ok(decoded) = cpu.decode_variant(&ImageVariant::full(asset_hash), node_id)? else {
-            return Ok(None);
-        };
-        let size = [decoded.pixmap.width(), decoded.pixmap.height()];
-        Ok(ImageAlphaMask::from_rgba(size, decoded.pixmap.data()))
-    })
+    let masks = ShadowImageMasks::resolve(dl, source, |asset_hash, node_id| {
+        cpu.image_alpha_mask(asset_hash, node_id)
+    })?;
+    for diagnostic in cpu.take_diagnostics() {
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
+    Ok(masks)
 }
 
 /// Composites the shadow under the active clips; its coverage itself is unclipped.

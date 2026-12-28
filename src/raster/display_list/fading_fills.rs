@@ -44,7 +44,7 @@ impl DisplayList {
 
 impl DisplayListBuilder {
     /// Does nothing for a path that has its fill already.
-    pub(super) fn set_fading_fill(
+    pub(in crate::raster) fn set_fading_fill(
         &mut self,
         path: PathId,
         mut fill: FadingFill,

@@ -33,7 +33,7 @@ mod tent;
 use backdrop::scale_premul;
 pub(crate) use noise::TextureSourceMemo;
 #[cfg(feature = "gpu")]
-pub(crate) use noise::{aligned_texture_source_box, texture_export_disp_mat};
+pub(crate) use noise::{aligned_texture_source_box, texture_canvas_disp_mat};
 pub(super) use tent::{CanvasFrame, TentEffect};
 
 #[derive(Debug, Clone, Copy)]

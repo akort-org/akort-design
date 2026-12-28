@@ -36,7 +36,7 @@ struct TextureSourceKey {
 }
 
 struct CachedTextureSource {
-    src_export: Vec<u8>,
+    src_canvas: Vec<u8>,
     shape_alphas: Option<[Vec<u8>; PASS_COUNT]>,
     _res: MemoryReservation,
 }
@@ -157,13 +157,12 @@ pub(crate) fn aligned_texture_source_box(
     (origin, size)
 }
 
-/// Computes the 2x2 matrix mapping Perlin `(dr, dg)` to export-pixel displacement `(dx_ex, dy_ex)`.
-pub(crate) fn texture_export_disp_mat(
+/// Computes the 2x2 matrix mapping Perlin `(dr, dg)` to canvas-texel displacement `(dx, dy)`.
+pub(crate) fn texture_canvas_disp_mat(
     canvas_from_node: crate::ir::Transform2D,
     radius: f32,
-    ss: u32,
 ) -> [f32; 4] {
-    let scale = f64::from(radius) * if ss == 2 { 0.5 } else { 1.0 };
+    let scale = f64::from(radius);
     [
         (f64::from(canvas_from_node.m00) * scale) as f32,
         (f64::from(canvas_from_node.m01) * scale) as f32,
@@ -172,52 +171,12 @@ pub(crate) fn texture_export_disp_mat(
     ]
 }
 
-fn resolve_passes_to_export(
-    passes: &[Pixmap; PASS_COUNT],
-    src_size: [u32; 2],
-    ss: u32,
-    rounding: crate::ir::FigmaRounding,
-) -> Vec<u8> {
-    let ew = src_size[0] / ss;
-    let eh = src_size[1] / ss;
-    let mut out = vec![0_u8; (ew as usize) * (eh as usize) * 4];
-    let sw = src_size[0] as usize;
-    let table = pass_store_table(rounding);
-    if ss == 2 {
-        for ey in 0..eh as usize {
-            let y0 = ey * 2;
-            let y1 = y0 + 1;
-            for ex in 0..ew as usize {
-                let x0 = ex * 2;
-                let x1 = x0 + 1;
-                let idx00 = (y0 * sw + x0) * 4;
-                let idx10 = (y0 * sw + x1) * 4;
-                let idx01 = (y1 * sw + x0) * 4;
-                let idx11 = (y1 * sw + x1) * 4;
-                let dst = (ey * (ew as usize) + ex) * 4;
-                for c in 0..4 {
-                    let per_pass = std::array::from_fn(|p| {
-                        let d = passes[p].data();
-                        let sum = usize::from(d[idx00 + c])
-                            + usize::from(d[idx10 + c])
-                            + usize::from(d[idx01 + c])
-                            + usize::from(d[idx11 + c]);
-                        table[sum]
-                    });
-                    out[dst + c] = blend_passes(per_pass);
-                }
-            }
-        }
-    } else {
-        for ey in 0..eh as usize {
-            for ex in 0..ew as usize {
-                let idx = (ey * sw + ex) * 4;
-                for c in 0..4 {
-                    let per_pass = std::array::from_fn(|p| passes[p].data()[idx + c]);
-                    out[idx + c] = blend_passes(per_pass);
-                }
-            }
-        }
+fn resolve_passes_to_canvas(passes: &[Pixmap; PASS_COUNT], src_size: [u32; 2]) -> Vec<u8> {
+    let len = (src_size[0] as usize) * (src_size[1] as usize) * 4;
+    let mut out = vec![0_u8; len];
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let per_pass = std::array::from_fn(|p| passes[p].data()[idx]);
+        *dst = blend_passes(per_pass);
     }
     out
 }
@@ -408,8 +367,7 @@ impl CpuTinySkiaBackend<'_> {
                 max: MAX_CPU_RENDER_PIXELS,
             });
         }
-        let export_size = [src_size[0] / ss, src_size[1] / ss];
-        if export_size[0] == 0 || export_size[1] == 0 {
+        if src_size[0] == 0 || src_size[1] == 0 {
             return Ok(());
         }
         let vp = view.canvas_viewport();
@@ -444,8 +402,8 @@ impl CpuTinySkiaBackend<'_> {
             {
                 memo.misses = memo.misses.saturating_add(1);
             }
-            let export_bytes = (export_size[0] as usize)
-                .saturating_mul(export_size[1] as usize)
+            let canvas_bytes = (src_size[0] as usize)
+                .saturating_mul(src_size[1] as usize)
                 .saturating_mul(4);
             let alpha_bytes = if spec.clip_to_shape {
                 (src_size[0] as usize)
@@ -454,8 +412,8 @@ impl CpuTinySkiaBackend<'_> {
             } else {
                 0
             };
-            let entry_bytes = export_bytes.saturating_add(alpha_bytes);
-            // Reserve memo entry before allocating source passes/export so the budget covers the simultaneous peak.
+            let entry_bytes = canvas_bytes.saturating_add(alpha_bytes);
+            // Reserve memo entry before allocating source passes so the budget covers the simultaneous peak.
             let entry_res = self
                 .try_reserve_evicting(entry_bytes)
                 .map_err(|err| match err {
@@ -491,7 +449,7 @@ impl CpuTinySkiaBackend<'_> {
             let src_arr: [Pixmap; PASS_COUNT] = src_pixmaps.try_into().map_err(|_| {
                 DesignError::Internal("expected 4 texture source passes".to_owned())
             })?;
-            let src_export = resolve_passes_to_export(&src_arr, src_size, ss, self.rounding);
+            let src_canvas = resolve_passes_to_canvas(&src_arr, src_size);
             let shape_alphas = if spec.clip_to_shape {
                 Some(std::array::from_fn(|p| {
                     src_arr[p]
@@ -508,7 +466,7 @@ impl CpuTinySkiaBackend<'_> {
             drop(src_arr);
             drop(_src_guards);
             let entry = Arc::new(CachedTextureSource {
-                src_export,
+                src_canvas,
                 shape_alphas,
                 _res: entry_res,
             });
@@ -516,7 +474,7 @@ impl CpuTinySkiaBackend<'_> {
             entry
         };
 
-        let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
+        let disp_mat = texture_canvas_disp_mat(canvas_from_node, radius);
         let source = NoiseGradientSource::for_seed(spec.seed);
         let source = &source;
         let stride = width as usize;
@@ -549,10 +507,9 @@ impl CpuTinySkiaBackend<'_> {
                             source,
                             &map,
                             disp_mat,
-                            &cached.src_export,
-                            export_size,
+                            &cached.src_canvas,
+                            src_size,
                             src_origin,
-                            ss,
                             spec.clip_to_shape,
                             [tx, ty],
                             off,
@@ -580,10 +537,9 @@ impl CpuTinySkiaBackend<'_> {
                                 source,
                                 &map,
                                 disp_mat,
-                                &cached.src_export,
-                                export_size,
+                                &cached.src_canvas,
+                                src_size,
                                 src_origin,
-                                ss,
                                 spec.clip_to_shape,
                                 [tx, ty],
                                 off,

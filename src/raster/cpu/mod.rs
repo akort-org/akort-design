@@ -9,7 +9,7 @@ mod svg_images;
 
 pub(crate) use effects::TextureSourceMemo;
 #[cfg(feature = "gpu")]
-pub(crate) use effects::{aligned_texture_source_box, texture_export_disp_mat};
+pub(crate) use effects::{aligned_texture_source_box, texture_canvas_disp_mat};
 #[cfg(feature = "gpu")]
 pub(crate) use images::ImagePaint;
 pub(crate) use images::ImageVariant;

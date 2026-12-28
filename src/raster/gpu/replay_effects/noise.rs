@@ -13,7 +13,7 @@ use super::passes::{bind_group, covers_weighted_cost, upload_uniform, view_of};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::ColorRgba;
 use crate::layout::compose_transform2d;
-use crate::raster::cpu::{aligned_texture_source_box, texture_export_disp_mat};
+use crate::raster::cpu::{aligned_texture_source_box, texture_canvas_disp_mat};
 use crate::raster::display_list::{NoiseSpec, TextureSpec};
 use crate::raster::exact::glass::unfused1;
 use crate::raster::exact::noise_field::{
@@ -292,8 +292,7 @@ pub fn draw_textured_layer(
             max: u64::from(limit),
         });
     }
-    let export_size = [src_size[0] / ss, src_size[1] / ss];
-    if export_size[0] == 0 || export_size[1] == 0 {
+    if src_size[0] == 0 || src_size[1] == 0 {
         return Ok(());
     }
 
@@ -316,16 +315,16 @@ pub fn draw_textured_layer(
         }
     };
     let (_src_msaa_tex, src_msaa_view) = src_frame.into_color();
-    let src_export = resolve_msaa_to_1x(
+    let src_canvas = resolve_msaa_to_1x(
         session,
         &src_msaa_view,
         src_size,
-        export_size,
+        src_size,
         session.rounding,
     )?;
-    let src_export_view = view_of(&src_export);
+    let src_canvas_view = view_of(&src_canvas);
 
-    let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
+    let disp_mat = texture_canvas_disp_mat(canvas_from_node, radius);
     let source = NoiseGradientSource::for_seed(spec.seed);
     let seed_params = source.uniform_params(2);
     let uniform = upload_uniform(session, TEXTURE_UNIFORM_BYTES, |out| {
@@ -333,8 +332,8 @@ pub fn draw_textured_layer(
         out.write_i32(dest_origin[1])?;
         out.write_i32(src_origin[0])?;
         out.write_i32(src_origin[1])?;
-        out.write_i32(export_size[0] as i32)?;
-        out.write_i32(export_size[1] as i32)?;
+        out.write_i32(src_size[0] as i32)?;
+        out.write_i32(src_size[1] as i32)?;
         out.write_i32(map.center_i[0])?;
         out.write_i32(map.center_i[1])?;
         out.write_f32(map.center_f[0])?;
@@ -366,7 +365,7 @@ pub fn draw_textured_layer(
         &[
             uniform.binding(),
             View(&src_msaa_view),
-            View(&src_export_view),
+            View(&src_canvas_view),
         ],
     );
     for tile in bounded_noise_tiles(area, submit_ops) {

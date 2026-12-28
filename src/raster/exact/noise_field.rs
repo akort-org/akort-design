@@ -604,17 +604,16 @@ pub fn bilinear_rgba_exact(src: &[u8], width: u32, height: u32, px: f32, py: f32
     )
 }
 
-/// Evaluates one `TEXTURE` (`GRAIN`) displacement sample into premultiplied RGBA8 bytes.
+/// Evaluates one `TEXTURE` (`GRAIN`) displacement sample from a canvas-resolution source into premultiplied RGBA8 bytes.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn eval_texture_sample(
     source: &NoiseGradientSource,
     map: &NoiseCoordMap,
-    export_disp_mat: [f32; 4],
-    src_export: &[u8],
+    canvas_disp_mat: [f32; 4],
+    src_canvas: &[u8],
     src_size: [u32; 2],
     src_origin_canvas: [i32; 2],
-    supersample: u32,
     clip_to_shape: bool,
     root_texel: [i32; 2],
     sample_offset: [f32; 2],
@@ -625,31 +624,20 @@ pub fn eval_texture_sample(
     }
     let [u, v] = map.sample_uv(root_texel, sample_offset);
     let [dr, dg] = perlin_3oct_multi(source, u, v, [CH_R, CH_G]);
-    let dx_ex = unfused1(unfused1(export_disp_mat[0] * dr) + unfused1(export_disp_mat[1] * dg));
-    let dy_ex = unfused1(unfused1(export_disp_mat[2] * dr) + unfused1(export_disp_mat[3] * dg));
-    let src_x = root_texel[0].wrapping_sub(src_origin_canvas[0]);
-    let src_y = root_texel[1].wrapping_sub(src_origin_canvas[1]);
-    let (base, sub) = if supersample == 2 {
-        (
-            [src_x >> 1, src_y >> 1],
-            [
-                unfused1(unfused1(unfused1((src_x & 1) as f32 + sample_offset[0]) * 0.5) - 0.5),
-                unfused1(unfused1(unfused1((src_y & 1) as f32 + sample_offset[1]) * 0.5) - 0.5),
-            ],
-        )
-    } else {
-        (
-            [src_x, src_y],
-            [
-                unfused1(sample_offset[0] - 0.5),
-                unfused1(sample_offset[1] - 0.5),
-            ],
-        )
-    };
-    let disp_rel = [unfused1(sub[0] + dx_ex), unfused1(sub[1] + dy_ex)];
-    let disp = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, disp_rel);
+    let dx = unfused1(unfused1(canvas_disp_mat[0] * dr) + unfused1(canvas_disp_mat[1] * dg));
+    let dy = unfused1(unfused1(canvas_disp_mat[2] * dr) + unfused1(canvas_disp_mat[3] * dg));
+    let base = [
+        root_texel[0].wrapping_sub(src_origin_canvas[0]),
+        root_texel[1].wrapping_sub(src_origin_canvas[1]),
+    ];
+    let sub = [
+        unfused1(sample_offset[0] - 0.5),
+        unfused1(sample_offset[1] - 0.5),
+    ];
+    let disp_rel = [unfused1(sub[0] + dx), unfused1(sub[1] + dy)];
+    let disp = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, disp_rel);
     let out = if clip_to_shape {
-        let orig = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, sub);
+        let orig = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, sub);
         let rest = unfused1(1.0 - disp[3]);
         std::array::from_fn(|c| unfused1(disp[c] + unfused1(rest * orig[c])))
     } else {
@@ -870,11 +858,10 @@ pub fn eval_texture_sample_cached(
     cache: &mut NoiseCellCache,
     source: &NoiseGradientSource,
     map: &NoiseCoordMap,
-    export_disp_mat: [f32; 4],
-    src_export: &[u8],
+    canvas_disp_mat: [f32; 4],
+    src_canvas: &[u8],
     src_size: [u32; 2],
     src_origin_canvas: [i32; 2],
-    supersample: u32,
     clip_to_shape: bool,
     root_texel: [i32; 2],
     sample_offset: [f32; 2],
@@ -885,31 +872,20 @@ pub fn eval_texture_sample_cached(
     }
     let [u, v] = map.sample_uv(root_texel, sample_offset);
     let [dr, dg] = cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G], 2);
-    let dx_ex = unfused1(unfused1(export_disp_mat[0] * dr) + unfused1(export_disp_mat[1] * dg));
-    let dy_ex = unfused1(unfused1(export_disp_mat[2] * dr) + unfused1(export_disp_mat[3] * dg));
-    let src_x = root_texel[0].wrapping_sub(src_origin_canvas[0]);
-    let src_y = root_texel[1].wrapping_sub(src_origin_canvas[1]);
-    let (base, sub) = if supersample == 2 {
-        (
-            [src_x >> 1, src_y >> 1],
-            [
-                unfused1(unfused1(unfused1((src_x & 1) as f32 + sample_offset[0]) * 0.5) - 0.5),
-                unfused1(unfused1(unfused1((src_y & 1) as f32 + sample_offset[1]) * 0.5) - 0.5),
-            ],
-        )
-    } else {
-        (
-            [src_x, src_y],
-            [
-                unfused1(sample_offset[0] - 0.5),
-                unfused1(sample_offset[1] - 0.5),
-            ],
-        )
-    };
-    let disp_rel = [unfused1(sub[0] + dx_ex), unfused1(sub[1] + dy_ex)];
-    let disp = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, disp_rel);
+    let dx = unfused1(unfused1(canvas_disp_mat[0] * dr) + unfused1(canvas_disp_mat[1] * dg));
+    let dy = unfused1(unfused1(canvas_disp_mat[2] * dr) + unfused1(canvas_disp_mat[3] * dg));
+    let base = [
+        root_texel[0].wrapping_sub(src_origin_canvas[0]),
+        root_texel[1].wrapping_sub(src_origin_canvas[1]),
+    ];
+    let sub = [
+        unfused1(sample_offset[0] - 0.5),
+        unfused1(sample_offset[1] - 0.5),
+    ];
+    let disp_rel = [unfused1(sub[0] + dx), unfused1(sub[1] + dy)];
+    let disp = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, disp_rel);
     let out = if clip_to_shape {
-        let orig = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, sub);
+        let orig = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, sub);
         let rest = unfused1(1.0 - disp[3]);
         std::array::from_fn(|c| unfused1(disp[c] + unfused1(rest * orig[c])))
     } else {

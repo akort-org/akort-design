@@ -496,3 +496,76 @@ fn cpu_single_band_matches_multi_band_for_noise_and_texture() {
         "CPU multi-band diverged from CPU whole"
     );
 }
+
+#[test]
+fn texture_samples_at_canvas_resolution_not_export_resolution() {
+    // At ss=2, +0.875 canvas texels inside a sharp edge must stay alpha 255 (1x export bilinear blurs to ~239).
+    let budget = RequestMemoryBudget::new(32 * 1024 * 1024);
+    let mut b = DisplayListBuilder::new([0.0, 0.0, 32.0, 32.0], None, budget.clone()).unwrap();
+    let rect = tiny_skia::PathBuilder::from_rect(
+        tiny_skia::Rect::from_xywh(8.0, 8.0, 16.0, 16.0).unwrap(),
+    );
+    let pid = b.push_tiny_skia_path(&rect).unwrap();
+    let push = b
+        .push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: None,
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    b.mark_texture_layer(
+        push,
+        TextureSpec {
+            transform: Transform2D {
+                m02: 8.0,
+                m12: 8.0,
+                ..Transform2D::identity()
+            },
+            node_size: [16.0, 16.0],
+            noise_size: [8.0, 8.0],
+            radius: 1.0e-4,
+            clip_to_shape: false,
+            seed: 0,
+        },
+    )
+    .unwrap();
+    b.push_cmd(PaintCmd::FillPath {
+        path: pid,
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D::identity(),
+        node_size: [16.0, 16.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    let dl = b.finish();
+
+    let mut backend = CpuTinySkiaBackend::new(&EmptyAssets, budget);
+    backend.supersample = 2;
+    let mut target = Pixmap::new(64, 64).unwrap();
+    let mut diags = Vec::new();
+    backend
+        .replay_into_pixmap(
+            &dl,
+            &mut target,
+            CpuReplayParams {
+                viewport_ts: tiny_skia::Transform::from_scale(2.0, 2.0),
+                eff_scale: 2.0,
+                passes: Passes::One(1),
+                band_cull_active: false,
+                band_cull_pad_px: 0.0,
+            },
+            &mut diags,
+        )
+        .unwrap();
+    // Canvas texel (16, 32) = design (8.0, 16.0); pass 1 sample offset x = 14/16 = +0.875 canvas texels.
+    let alpha = target.data()[(32 * 64 + 16) * 4 + 3];
+    assert_eq!(
+        alpha, 255,
+        "expected full alpha 255 at +0.875 canvas texels inside rect (1x export bilinear blurs to ~239), got {alpha}"
+    );
+}

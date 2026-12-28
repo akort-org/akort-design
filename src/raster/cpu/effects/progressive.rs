@@ -369,7 +369,16 @@ impl CpuTinySkiaBackend<'_> {
             let selection = BackdropSelection::Progressive {
                 any_sharp: axis.box_needs_sharp(edges),
             };
-            self.redrawn(dl, view, blur, glass, below, [lattice, lattice], selection)?
+            self.redrawn(
+                dl,
+                view,
+                blur,
+                glass,
+                below,
+                [lattice, lattice],
+                None,
+                selection,
+            )?
         };
         let rendered = match redrawn {
             Some(redrawn) => Some(self.progressive_bg_redrawn(

@@ -20,6 +20,7 @@ mod slice_parity_tests;
 mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+mod turned_glass;
 
 pub(super) use canvas::CanvasPipelines;
 pub(super) use glass::GlassPipelines;
@@ -109,7 +110,7 @@ impl LayerStack {
         let is_plain = self.open.iter().all(|layer| match layer {
             Layer::Isolated {
                 opacity,
-                blend_mode: BlendMode::Normal,
+                blend_mode: BlendMode::Normal | BlendMode::PassThrough,
                 bg_blurs,
                 ..
             } => *opacity >= 1.0 && bg_blurs.is_empty(),
@@ -361,7 +362,7 @@ pub fn pop_isolated_layer(
     if opacity <= 0.0 {
         return Ok(());
     }
-    if blend_mode == BlendMode::Normal {
+    if matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
         if let Some(glass) = blurred_backdrop(session, draw, layers, dl, &bg_blurs, below)? {
             return draw_layer(session, &layer, opacity, LayerBlend::OverGlass(&glass));
         }
@@ -380,7 +381,12 @@ pub fn pop_isolated_layer(
             )?;
         }
     }
-    draw_layer(session, &layer, opacity, LayerBlend::Isolated(blend_mode))
+    let blend = if blend_mode == BlendMode::PassThrough {
+        LayerBlend::FadeOver
+    } else {
+        LayerBlend::Isolated(blend_mode)
+    };
+    draw_layer(session, &layer, opacity, blend)
 }
 
 /// Current frame's pixels with every blur applied, over the union of their regions; `None` without an effect.

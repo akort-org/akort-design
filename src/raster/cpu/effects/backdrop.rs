@@ -14,7 +14,7 @@ use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{Backdrop, Cut, DisplayList, PathData, Reach};
 use crate::raster::effects::CanvasPage;
 use crate::raster::exact::lattice::{
-    BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells, Wanted,
+    BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells, TurnedAxes, Wanted,
 };
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{dithered, over, store};
@@ -46,6 +46,8 @@ pub(super) struct Redrawn {
     pub(super) edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright.
     pub(super) turned: Option<BoxClip>,
+    /// Rotated blur axes and box for a turned glass.
+    pub(super) turned_axes: Option<TurnedAxes>,
     /// Whether the cells beside the box weigh as well; what they hold beside a turned box is not known, so such a glass weighs its box alone.
     pub(super) shows_beyond: bool,
 }
@@ -108,10 +110,24 @@ impl CpuTinySkiaBackend<'_> {
         }
 
         let radius = f64::from(blur.radius) * f64::from(self.eff_scale);
-        let is_straight = blur.is_rect && !in_layer;
-        let ground = Lattice::of_glass(self.look.kernel, radius, is_straight, false);
-        let inside =
-            Lattice::of_glass(self.look.kernel, radius, is_straight, blur.is_in_round_clip);
+        let turned_axes = if blur.is_upright {
+            None
+        } else {
+            TurnedAxes::from_transform(view.canvas_viewport(), blur.transform, blur.path.bounds)
+        };
+        let [ground, inside] = match turned_axes {
+            Some(turned) => {
+                let lat = Lattice::of_turned_glass(self.look.kernel, radius, turned.l1);
+                [lat, lat]
+            }
+            None => {
+                let is_straight = blur.is_rect && !in_layer;
+                let ground = Lattice::of_glass(self.look.kernel, radius, is_straight, false);
+                let inside =
+                    Lattice::of_glass(self.look.kernel, radius, is_straight, blur.is_in_round_clip);
+                [ground, inside]
+            }
+        };
         let redrawn = if surfaces.is_in_blur() {
             None
         } else {
@@ -122,6 +138,7 @@ impl CpuTinySkiaBackend<'_> {
                 glass,
                 below,
                 [ground, inside],
+                turned_axes,
                 BackdropSelection::Even,
             )?
         };
@@ -159,6 +176,7 @@ impl CpuTinySkiaBackend<'_> {
         glass: [f64; 4],
         below: usize,
         [ground, inside]: [Lattice; 2],
+        turned_axes: Option<TurnedAxes>,
         selection: BackdropSelection,
     ) -> DesignResult<Option<Redrawn>> {
         let Some(underlay) = dl.underlay.as_deref() else {
@@ -177,7 +195,8 @@ impl CpuTinySkiaBackend<'_> {
         });
         // Edges may move to the grid of the picture, and a cell at the edge may hold what lies beside the glass.
         let cell = ground.cell_texels().ceil();
-        let margin = 1.0 + (cell + 3.0) / f64::from(ts.m00).min(f64::from(ts.m11));
+        let border_cells = if turned_axes.is_some() { 3.0 } else { 1.0 };
+        let margin = 1.0 + (cell * border_cells + 3.0) / f64::from(ts.m00).min(f64::from(ts.m11));
         let [x0, y0, x1, y1] = seen;
         let around = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
         let [_, _, width, height] = dl.crop_bounds;
@@ -241,11 +260,13 @@ impl CpuTinySkiaBackend<'_> {
                 }
             },
         )?;
+        let has_uv_box = turned_axes.is_some_and(|t| t.box_uv.is_some());
         let own_box = (PathData::rect(blur.path.bounds), blur.transform);
         Ok(Some(Redrawn {
             backdrop,
             edges: [[glass[0], glass[2]], [glass[1], glass[3]]],
-            turned: (!blur.is_upright).then_some(own_box),
+            turned: (!blur.is_upright && !has_uv_box).then_some(own_box),
+            turned_axes,
             shows_beyond: blur.is_upright,
         }))
     }
@@ -258,12 +279,23 @@ impl CpuTinySkiaBackend<'_> {
         [ground, inside]: [Lattice; 2],
         seen: &[Range<i32>; 2],
     ) -> DesignResult<BlurredCells> {
+        let reach_xy = redrawn.turned_axes.map(|t| t.reach_xy(ground));
         let axes_of = |lattice: Lattice| {
-            [0, 1].map(|axis: usize| PictureAxis::new(lattice, axis, seen[axis].clone()))
+            [0, 1].map(|axis: usize| match reach_xy {
+                Some(reach) => {
+                    PictureAxis::with_reach(lattice, axis, seen[axis].clone(), reach[axis])
+                }
+                None => PictureAxis::new(lattice, axis, seen[axis].clone()),
+            })
         };
         let axes = axes_of(ground);
         let edges = redrawn.edges;
-        let wanted = Wanted::Within(edges);
+        let wanted = if redrawn.turned_axes.is_some_and(|t| t.box_uv.is_some()) {
+            let pad = 3.0 * ground.cell_texels();
+            Wanted::Within(edges.map(|[lo, hi]| [lo - pad, hi + pad]))
+        } else {
+            Wanted::Within(edges)
+        };
         let places = [0, 1].map(|axis: usize| axes[axis].places(redrawn.edges[axis]));
         let clip = redrawn.turned.as_ref();
         let is_beside_shown = redrawn.shows_beyond && PictureAxis::shows_beside(&axes, edges);
@@ -282,6 +314,10 @@ impl CpuTinySkiaBackend<'_> {
                 };
                 cells = self.backdrop_cells(clip, list, &axes_of(inside), (view, pass), kept)?;
             }
+            if let Some(turned) = redrawn.turned_axes {
+                blurred.push(cells.blurred_turned(ground, &axes, &turned, pass, self.rounding));
+                continue;
+            }
             if !redrawn.shows_beyond {
                 blurred.push(cells.blurred(ground, true, self.rounding));
                 continue;
@@ -298,7 +334,11 @@ impl CpuTinySkiaBackend<'_> {
             };
             blurred.push(cells.boxed(ground, beyond.as_ref(), &places, pass, self.rounding));
         }
-        Ok(BlurredCells::Redrawn(axes, blurred, !redrawn.shows_beyond))
+        let has_holes = match redrawn.turned_axes {
+            Some(turned) => turned.box_uv.is_none(),
+            None => !redrawn.shows_beyond,
+        };
+        Ok(BlurredCells::Redrawn(axes, blurred, has_holes))
     }
 
     /// The cells of one list that are wanted, drawn within the box of a glass that is turned.

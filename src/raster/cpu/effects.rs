@@ -534,11 +534,12 @@ impl CpuTinySkiaBackend<'_> {
         layer: &Pixmap,
         (blurs, below): (&[ResolvedBgBlur], usize),
         opacity: f32,
+        blend_mode: BlendMode,
     ) -> DesignResult<()> {
         let glass = self.surface_under_glass(dl, surfaces, blurs, (below, true))?;
         let (target, clip) = surfaces.target_and_clip();
         let Some((region, glass, _glass_res)) = glass else {
-            let look = (opacity, BlendMode::Normal, self.rounding);
+            let look = (opacity, blend_mode, self.rounding);
             paint::composite_layer(target, layer, [0; 2], look, clip);
             return Ok(());
         };

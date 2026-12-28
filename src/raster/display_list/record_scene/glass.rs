@@ -88,13 +88,7 @@ pub(super) fn collect_background_blurs(
             report_unproven_progressive(ctx, node, frame, true)?;
             continue;
         }
-        if !is_upright_glass(transform) {
-            let message = format!(
-                "effect {} (background blur) is turned, and the grid that Figma blurs behind a turned layer is not known",
-                effect + 1
-            );
-            ctx.emit_diag("BlurKernelApproximation", node.id.as_str(), message)?;
-        } else if !is_exact_radius(radius) {
+        if !is_exact_radius(radius) {
             report_gaussian(ctx, node, effect)?;
         }
     }

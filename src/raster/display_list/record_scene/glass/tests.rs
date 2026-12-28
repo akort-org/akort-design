@@ -153,24 +153,23 @@ fn a_text_blurs_its_box_and_sees_what_its_letters_touch() {
     assert_eq!(found, ([20.0, 62.0, 162.0, 122.0], Some(wide)));
 }
 
-/// `bb-rot` in Figma's `BL3-glass` is up to two levels off.
+/// Turned background blurs now use the proven upright-tile L1 lattice and rotated separable tent passes.
 #[test]
-fn only_a_turned_blur_is_reported_as_such() {
-    let reports = |degrees: f32| {
+fn turned_blur_reports_approximation_only_for_non_exact_radius() {
+    let reports = |degrees: f32, radius: f32| {
         let mut root = blurred(&["a"]);
         root.fills = vec![solid(0.01)];
         root.rotation = degrees;
+        root.effects[0].kind = EffectKind::BackgroundBlur { radius };
         let (list, _) = record(vec![root, rect("a", [0.0, 0.0, 10.0, 10.0], 1.0)]);
         let found = list.diagnostics.iter();
         let found = found.filter(|diag| diag.code == "BlurKernelApproximation");
         found.map(|diag| diag.message.clone()).collect::<Vec<_>>()
     };
-    for upright in [0.0, 90.0, 180.0] {
-        assert_eq!(reports(upright), [""; 0], "{upright}");
+    for angle in [0.0, 12.0, 90.0, 180.0] {
+        assert_eq!(reports(angle, 6.0), [""; 0], "{angle}");
     }
-    let turned = reports(12.0);
-    assert_eq!(turned.len(), 1, "{turned:?}");
-    assert!(turned[0].contains("is turned"), "{turned:?}");
+    assert_eq!(reports(12.0, 3.0).len(), 1);
 }
 
 /// Read from the cells `ga-clip-same` and `ga-clip-20` of Figma's `G1-glass-alpha`.

@@ -193,7 +193,7 @@ impl<'t> SurfaceStack<'t> {
             || !self.frames.iter().all(|frame| match &frame.kind {
                 LayerKind::Isolated {
                     opacity,
-                    blend_mode: BlendMode::Normal,
+                    blend_mode: BlendMode::Normal | BlendMode::PassThrough,
                     bg_blurs,
                     ..
                 } => *opacity >= 1.0 && bg_blurs.is_empty(),
@@ -344,9 +344,9 @@ impl CpuTinySkiaBackend<'_> {
         let has_bg_blur = bg_blurs
             .iter()
             .any(|b| b.radius.is_finite() && b.radius > 0.0);
-        if has_bg_blur && blend_mode == BlendMode::Normal {
+        if has_bg_blur && matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
             let glass = (bg_blurs.as_slice(), below);
-            return self.composite_layer_over_glass(dl, s, &layer, glass, opacity);
+            return self.composite_layer_over_glass(dl, s, &layer, glass, opacity, blend_mode);
         }
         if has_bg_blur {
             for blur in &bg_blurs {

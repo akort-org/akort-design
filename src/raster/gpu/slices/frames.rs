@@ -504,7 +504,7 @@ impl Frames {
                         is_progressive: true,
                     }
                 }
-                None => frame.spill(shape, canvas.backdrop_reach(spec.radius)),
+                None => frame.spill(shape, canvas.backdrop_reach(spec.radius, spec.transform)),
             }
         };
         let mut below = Below::Nothing;
@@ -554,7 +554,7 @@ impl Frames {
                     whole
                 };
                 // Any other mode blends with the blurs where they are.
-                let copy = if *blend_mode == BlendMode::Normal {
+                let copy = if matches!(*blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
                     frame_bytes()
                 } else {
                     0

@@ -10,13 +10,14 @@ use super::canvas::flat_bytes;
 use super::glass::{blur_boxed, blur_picture};
 use super::passes::{Region, begin_cleared_pass, covers_cost, view_of};
 use super::picture::{Held, PictureWindow, draw_pictures};
+use super::turned_glass::blur_turned;
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{
     Backdrop, BgBlurSpec, Cut, DisplayList, PathData, PathFillRule, Reach,
 };
 use crate::raster::effects::{CanvasPage, is_upright_glass};
-use crate::raster::exact::lattice::{Lattice, PictureAxis, Wanted};
+use crate::raster::exact::lattice::{Lattice, PictureAxis, TurnedAxes, Wanted};
 use crate::raster::layer_bounds::Toucher;
 
 /// Part of a scene unit by which shapes have to overlap.
@@ -36,6 +37,8 @@ pub(super) struct Redrawn {
     pub(super) edges: [[f64; 2]; 2],
     /// The box of a glass that is not upright, in the space of its transform.
     pub(super) turned: Option<(PathData, Transform2D)>,
+    /// Rotated blur axes and box for a turned glass.
+    pub(super) turned_axes: Option<TurnedAxes>,
     /// Whether the cells beside the box weigh as well; what they hold beside a turned box is not known, so such a glass weighs its box alone.
     pub(super) shows_beyond: bool,
     /// The one colour of all that is below the glass and of what lies beyond its box.
@@ -46,12 +49,14 @@ impl Redrawn {
     /// `None` where reading the finished canvas is as good or all there is: over one flat opaque colour, over a page that is not known, and for a turned glass over one that is not opaque.
     ///
     /// The lattices are for the content of a round clip, which is wanted apart if its own is another one, and for all else; `below` is the command that starts the node of the glass, `glass` its box in pixels of the current frame and `whole` all that its blur reads there.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         session: &mut GpuReplaySession<'_>,
         layers: &LayerStack,
         dl: &DisplayList,
         spec: &BgBlurSpec,
         lattices: [Lattice; 2],
+        turned_axes: Option<TurnedAxes>,
         below: usize,
         bounds: ([f64; 4], Region),
     ) -> DesignResult<Option<Self>> {
@@ -61,6 +66,7 @@ impl Redrawn {
             dl,
             spec,
             lattices,
+            turned_axes,
             below,
             bounds,
             BackdropSelection::Even,
@@ -85,6 +91,7 @@ impl Redrawn {
             dl,
             spec,
             lattices,
+            None,
             below,
             bounds,
             BackdropSelection::Progressive { any_sharp },
@@ -98,6 +105,7 @@ impl Redrawn {
         dl: &DisplayList,
         spec: &BgBlurSpec,
         [ground, inside]: [Lattice; 2],
+        turned_axes: Option<TurnedAxes>,
         below: usize,
         (glass, whole): ([f64; 4], Region),
         selection: BackdropSelection,
@@ -121,7 +129,8 @@ impl Redrawn {
         });
         // Edges may move to the grid of the picture, and a cell at the edge may hold what lies beside the glass.
         let cell = ground.cell_texels().ceil();
-        let margin = 1.0 + (cell + 3.0) / f64::from(ts.m00).min(f64::from(ts.m11));
+        let border_cells = if turned_axes.is_some() { 3.0 } else { 1.0 };
+        let margin = 1.0 + (cell * border_cells + 3.0) / f64::from(ts.m00).min(f64::from(ts.m11));
         let around = [
             seen[0] - margin,
             seen[1] - margin,
@@ -208,7 +217,8 @@ impl Redrawn {
             None => flat_bytes(session, &backdrop.below, below_region)?,
             Some(_) => None,
         };
-        if of_below.is_some() && !shows_beyond {
+        let has_uv_box = turned_axes.is_some_and(|t| t.box_uv.is_some());
+        if of_below.is_some() && !shows_beyond && !has_uv_box {
             return Ok(None);
         }
         let of_beyond = if shows_beyond && cut.is_none() {
@@ -224,7 +234,7 @@ impl Redrawn {
         if of_below == of_beyond && of_below.is_some_and(|color| color[3] == 255) {
             return Ok(None);
         }
-        let turned = if is_upright {
+        let turned = if is_upright || has_uv_box {
             None
         } else {
             let own_box = PathData::rect(path_data(dl, spec.path)?.bounds);
@@ -234,6 +244,7 @@ impl Redrawn {
             backdrop,
             edges: [0, 1].map(|axis: usize| [axis, axis + 2].map(|at| glass[at] + origin[axis])),
             turned,
+            turned_axes,
             shows_beyond,
             flats: [of_below, of_beyond],
         }))
@@ -249,23 +260,28 @@ impl Redrawn {
         seen: Region,
     ) -> DesignResult<([PictureAxis; 2], PooledTexture, bool)> {
         let origin = session.current_frame()?.origin;
+        let reach_xy = self.turned_axes.map(|t| t.reach_xy(ground));
         let axes_of = |lattice: Lattice| {
             [0, 1].map(|axis: usize| {
                 let on_root = |at: i64| at as i32 + origin[axis];
                 let seen = on_root(seen.min[axis])..on_root(seen.max[axis]);
-                PictureAxis::new(lattice, axis, seen)
+                match reach_xy {
+                    Some(reach) => PictureAxis::with_reach(lattice, axis, seen, reach[axis]),
+                    None => PictureAxis::new(lattice, axis, seen),
+                }
             })
         };
+        let wanted = self.picture_wanted(ground);
         // Its keys are the indices of the commands of one list.
         let strokes = std::mem::take(&mut session.stroke_cache);
         let axes = axes_of(ground);
         let [of_below, of_beyond] = self.flats;
         let mut cells = match of_below {
             Some(flat) => flat_cells(session, &axes, flat),
-            None => self.pictures(session, &axes, &self.backdrop.below, None),
+            None => self.pictures(session, &axes, &self.backdrop.below, wanted, None),
         };
         if let (Ok(below), Some(list)) = (&cells, &self.backdrop.inside) {
-            cells = self.pictures(session, &axes_of(inside), list, Some(below));
+            cells = self.pictures(session, &axes_of(inside), list, wanted, Some(below));
         }
         let mut beyond = Ok(None);
         let places = [0, 1].map(|axis: usize| axes[axis].places(self.edges[axis]));
@@ -280,12 +296,26 @@ impl Redrawn {
         }
         session.stroke_cache = strokes;
         let (cells, beyond) = (cells?, beyond?);
+        if let Some(turned) = self.turned_axes {
+            let cells = blur_turned(session, ground, &axes, cells, &turned)?;
+            return Ok((axes, cells, turned.box_uv.is_none()));
+        }
         if !self.shows_beyond {
             let cells = blur_picture(session, ground, cells, true)?;
             return Ok((axes, cells, true));
         }
         let cells = blur_boxed(session, ground, cells, beyond.as_ref(), &places)?;
         Ok((axes, cells, false))
+    }
+
+    fn picture_wanted(&self, lattice: Lattice) -> Wanted {
+        if self.turned_axes.is_some_and(|t| t.box_uv.is_some()) {
+            let pad = 3.0 * lattice.cell_texels();
+            let expanded = self.edges.map(|[lo, hi]| [lo - pad, hi + pad]);
+            Wanted::Within(expanded)
+        } else {
+            Wanted::Within(self.edges)
+        }
     }
 
     /// The cells of a list beside the box of the glass, which does not cut it.
@@ -308,17 +338,13 @@ impl Redrawn {
         session: &mut GpuReplaySession<'_>,
         axes: &[PictureAxis; 2],
         list: &DisplayList,
+        wanted: Wanted,
         below: Option<&PooledTexture>,
     ) -> DesignResult<PooledTexture> {
         let held = Held::Needed(list);
-        draw_pictures(
-            session,
-            axes,
-            held,
-            Wanted::Within(self.edges),
-            below,
-            |session, window| self.draw(session, list, window),
-        )
+        draw_pictures(session, axes, held, wanted, below, |session, window| {
+            self.draw(session, list, window)
+        })
     }
 
     /// Draws a list, within the box of a glass that is turned.

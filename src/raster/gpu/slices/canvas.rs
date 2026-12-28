@@ -111,8 +111,11 @@ impl Canvas {
     }
 
     /// Texels around those that a background blur shows from which it computes them.
-    pub(super) fn backdrop_reach(&self, radius: f32) -> u32 {
-        lattice_blur_px(self.kernel, radius, self.eff_scale).ceil() as u32 + EDGE_SLACK
+    pub(super) fn backdrop_reach(&self, radius: f32, transform: Transform2D) -> u32 {
+        (lattice_blur_px(self.kernel, radius, self.eff_scale)
+            * crate::raster::effects::bg_blur_l1_scale(transform))
+        .ceil() as u32
+            + EDGE_SLACK
     }
 
     /// Whether the viewport maps scene axes straight onto canvas axes so redrawn glasses apply.

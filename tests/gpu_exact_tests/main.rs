@@ -30,6 +30,8 @@ mod isolation;
 #[cfg(feature = "gpu")]
 mod layers;
 #[cfg(feature = "gpu")]
+mod o4_groups;
+#[cfg(feature = "gpu")]
 mod opaque_edges;
 #[cfg(feature = "gpu")]
 mod raster_shadows;

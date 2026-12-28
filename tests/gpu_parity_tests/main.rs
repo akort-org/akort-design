@@ -33,6 +33,8 @@ mod noise_rtx4090_probe;
 #[cfg(feature = "gpu")]
 mod noise_texture;
 #[cfg(feature = "gpu")]
+mod o4_groups;
+#[cfg(feature = "gpu")]
 mod primitives;
 #[cfg(feature = "gpu")]
 mod progressive_blur;

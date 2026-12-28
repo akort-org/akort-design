@@ -14,7 +14,7 @@ use super::super::replay_draw::{DrawState, boolean_over_frame, source_canvas_bou
 use super::super::replay_state::{
     FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
 };
-use super::super::shaders::GLASS_WGSL;
+use super::super::shaders::{GLASS_WGSL, TURNED_GLASS_WGSL};
 use super::LayerStack;
 use super::canvas::{Canvas, canvas_area, canvas_behind};
 use super::composite::{Inside, draw_into_path};
@@ -23,6 +23,9 @@ use super::passes::{
     size_of_texture, upload_uniform, view_of,
 };
 use super::redrawn::Redrawn;
+use super::turned_glass::{
+    TURNED_BOUND_BYTES, TURNED_COORD_BYTES, TURNED_TAP_BYTES, TURNED_UNIFORM_BYTES,
+};
 use crate::error::DesignResult;
 use crate::raster::display_list::{
     BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule, ProgressiveBlurSpec,
@@ -30,7 +33,7 @@ use crate::raster::display_list::{
 use crate::raster::effects::{
     LEAST_SIGMA, clamp_effect_sigma, is_upright_glass, progressive_blur_px,
 };
-use crate::raster::exact::lattice::{CanvasAxis, CanvasStep, Lattice, PictureAxis};
+use crate::raster::exact::lattice::{CanvasAxis, CanvasStep, Lattice, PictureAxis, TurnedAxes};
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 
 const UNIFORM_BYTES: usize = 32;
@@ -49,6 +52,8 @@ pub struct GlassPipelines {
     down: wgpu::RenderPipeline,
     box_across: wgpu::RenderPipeline,
     box_down: wgpu::RenderPipeline,
+    pub(super) turned_layout: wgpu::BindGroupLayout,
+    pub(super) turned: wgpu::RenderPipeline,
     show_layout: wgpu::BindGroupLayout,
     /// Inside the stencil.
     show: ClipPair<wgpu::RenderPipeline>,
@@ -105,6 +110,26 @@ impl GlassPipelines {
         );
         let target = Target::msaa(COLOR_FORMAT).depth_stencil(unclipped);
         let show_layer = program.pipeline(device, "blurred_layer_4x", "fs_layer", target);
+        let turned_types = [
+            uniform_type(TURNED_UNIFORM_BYTES, false),
+            storage_type(TURNED_COORD_BYTES),
+            storage_type(TURNED_BOUND_BYTES),
+            storage_type(TURNED_TAP_BYTES),
+            texture_type(float, true),
+        ];
+        let turned_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("turned_glass.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(TURNED_GLASS_WGSL.into()),
+        });
+        let turned_layout = bind_group_layout(device, "turned_glass", &turned_types);
+        let layout = pipeline_layout("turned_glass", &turned_layout);
+        let turned_program = Program::fullscreen(&turned_module, &layout, "vs_fullscreen");
+        let turned = turned_program.pipeline(
+            device,
+            "glass_turned_4x",
+            "fs_turned",
+            Target::msaa(COLOR_FORMAT),
+        );
         Self {
             show_layer,
             sample: cells("glass_sample_4x", "fs_sample"),
@@ -112,6 +137,8 @@ impl GlassPipelines {
             down: cells("glass_down_4x", "fs_down"),
             box_across: cells("glass_box_across_4x", "fs_box_across"),
             box_down: cells("glass_box_down_4x", "fs_box_down"),
+            turned_layout,
+            turned,
             blur_layout,
             show_layout,
             show,
@@ -200,17 +227,40 @@ pub fn apply_background_blur(
 
     let origin = session.current_frame()?.origin;
     let radius = f64::from(spec.radius) * f64::from(session.eff_scale);
-    let is_straight = spec.is_rect && !in_layer;
-    let lattice = Lattice::of_glass(
-        session.look.kernel,
-        radius,
-        is_straight,
-        spec.is_in_round_clip,
-    );
-    let ground = Lattice::of_glass(session.look.kernel, radius, is_straight, false);
+    let turned_axes = if is_upright_glass(spec.transform) {
+        None
+    } else {
+        let bounds = path_data(dl, spec.path)?.bounds;
+        TurnedAxes::from_transform(session.viewport_ts, spec.transform, bounds)
+    };
+    let [ground, lattice] = match turned_axes {
+        Some(turned) => {
+            let lat = Lattice::of_turned_glass(session.look.kernel, radius, turned.l1);
+            [lat, lat]
+        }
+        None => {
+            let is_straight = spec.is_rect && !in_layer;
+            let lattice = Lattice::of_glass(
+                session.look.kernel,
+                radius,
+                is_straight,
+                spec.is_in_round_clip,
+            );
+            let ground = Lattice::of_glass(session.look.kernel, radius, is_straight, false);
+            [ground, lattice]
+        }
+    };
     let lattices = [ground, lattice];
-    if let Some(redrawn) = Redrawn::new(session, layers, dl, spec, lattices, below, (glass, whole))?
-    {
+    if let Some(redrawn) = Redrawn::new(
+        session,
+        layers,
+        dl,
+        spec,
+        lattices,
+        turned_axes,
+        below,
+        (glass, whole),
+    )? {
         let (axes, cells, has_holes) = redrawn.blurred(session, lattices, seen)?;
         let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
         return show(

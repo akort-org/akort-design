@@ -125,11 +125,11 @@ pub(super) fn sharp_command_read_pad_px(
     eff_scale: f32,
     kernel: BlurKernel,
 ) -> [u32; 2] {
-    let bg_reach = |slot: usize, radius: f32| -> u32 {
+    let bg_reach = |slot: usize, radius: f32, ts: Transform2D| -> u32 {
         if let Some(pspec) = dl.progressive_bg_blur(idx, slot) {
             progressive_blur_px(kernel, pspec, eff_scale).saturating_add(1)
         } else if clamp_effect_sigma(radius, eff_scale) > LEAST_SIGMA {
-            (lattice_blur_px(kernel, radius, eff_scale)
+            ((lattice_blur_px(kernel, radius, eff_scale) * bg_blur_l1_scale(ts))
                 .ceil()
                 .clamp(0.0, f64::from(1 << 24)) as u32)
                 .saturating_add(1)
@@ -143,7 +143,7 @@ pub(super) fn sharp_command_read_pad_px(
             .backdrop_reach_canvas_axes(eff_scale, viewport_ts, spec.transform)
             .map(|r| (r.ceil().clamp(0.0, f64::from(1 << 24)) as u32).saturating_add(1)),
         PaintCmd::BackgroundBlur { spec, .. } => {
-            let r = bg_reach(0, spec.radius);
+            let r = bg_reach(0, spec.radius, spec.transform);
             [r, r]
         }
         PaintCmd::PushIsolatedLayer {
@@ -154,7 +154,7 @@ pub(super) fn sharp_command_read_pad_px(
             let bg = bg_blurs
                 .iter()
                 .enumerate()
-                .map(|(slot, spec)| bg_reach(slot, spec.radius))
+                .map(|(slot, spec)| bg_reach(slot, spec.radius, spec.transform))
                 .max()
                 .unwrap_or(0);
             let tex = dl.texture_layer(idx).map_or([0, 0], |spec| {
@@ -484,6 +484,21 @@ pub(super) fn is_upright_glass(ts: Transform2D) -> bool {
     // Turns by whole quarters are stored with the rounding of sine and cosine.
     let slack = TURN_SLACK * (a + b + c + d);
     b.max(c) <= slack || a.max(d) <= slack
+}
+
+/// L1 axis-aligned margin factor for a turned background blur (1.0 when upright).
+pub(super) fn bg_blur_l1_scale(ts: Transform2D) -> f64 {
+    if is_upright_glass(ts) {
+        return 1.0;
+    }
+    let [a, b, c, d] = [ts.m00, ts.m01, ts.m10, ts.m11].map(f64::from);
+    let (lu, lv) = (a.hypot(c), b.hypot(d));
+    if !lu.is_finite() || !lv.is_finite() || lu <= 1e-9 || lv <= 1e-9 {
+        return 1.0;
+    }
+    let lx = (a / lu).abs() + (b / lv).abs();
+    let ly = (c / lu).abs() + (d / lv).abs();
+    lx.max(ly).max(1.0)
 }
 
 /// The error says why this shadow has no closed form, so that its path is drawn instead.

@@ -15,12 +15,14 @@ mod cells;
 mod fading;
 mod picture;
 mod silhouette;
+mod turned;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep, LEVEL_SLACK};
 pub use cells::PictureCells;
 pub use fading::{FadingGradient, FadingImage, ImageAlphaMask, ImageCutout, SilhouetteMask};
 pub use picture::{CellArea, HALVES_ONE, PictureAxis, PicturePart, Wanted};
 pub use silhouette::{RoundedBox, Silhouette};
+pub use turned::{TurnedAxes, TurnedPassCoords, TurnedTap};
 
 /// Texels along each side of a tile, whose cells hang on no other tile.
 pub const TILE_TEXELS: i64 = 512;
@@ -124,6 +126,21 @@ impl Lattice {
         }
     }
 
+    /// Of a turned background blur: upright 512-tile lattice with L1-expanded margin and 2x2 reduction.
+    pub fn of_turned_glass(kernel: BlurKernel, radius: f64, l1: f64) -> Self {
+        let scaled = match kernel {
+            BlurKernel::Tent => radius,
+            BlurKernel::Gaussian => f64::from(kernel.reach(1.0)) * radius,
+        };
+        let is_small = radius_parts(scaled) <= UNREDUCED_RADIUS * RADIUS_PARTS;
+        let per_cell = if is_small { 1 } else { 2 };
+        Self {
+            kernel,
+            leans: false,
+            ..Self::reduced_by_box(scaled, scaled * l1.max(1.0), per_cell)
+        }
+    }
+
     /// An unreduced lattice with `inside` cells per tile and `cells` total even cells per tile picture (used by progressive blur).
     pub fn unreduced(inside: i64, cells: i64) -> Self {
         Self {
@@ -178,11 +195,16 @@ impl Lattice {
     }
 
     fn reduced_by(radius: f64, per_cell: i64) -> Self {
+        Self::reduced_by_box(radius, radius, per_cell)
+    }
+
+    fn reduced_by_box(radius: f64, box_radius: f64, per_cell: i64) -> Self {
         let radius = radius_parts(radius);
+        let box_radius = radius_parts(box_radius);
         let texels = TILE_TEXELS * RADIUS_PARTS;
         let most = PICTURE_TEXELS / per_cell;
         // One cell for a tile at least, however far the blur reaches.
-        let full = rounded(texels * most, texels + 2 * radius).max(1);
+        let full = rounded(texels * most, texels + 2 * box_radius).max(1);
         let wanted = rounded(texels * CELLS_PER_RADIUS, radius);
         let is_full = per_cell == 1 || full <= wanted;
         let inside = if is_full { full } else { wanted.max(1) };
@@ -190,7 +212,7 @@ impl Lattice {
             most
         } else {
             // The picture keeps its size, on which its noise hangs, if that holds a cell more than the tent reads beyond the tile.
-            most.max(2 * ceil_div(inside * (texels + 2 * radius) + 2 * texels, 2 * texels))
+            most.max(2 * ceil_div(inside * (texels + 2 * box_radius) + 2 * texels, 2 * texels))
         };
         Self {
             cells,
@@ -221,18 +243,33 @@ impl Lattice {
         }
     }
 
-    /// The kernel over whole cells, read by the middle cell alone and one bilinear tap for each two cells beyond it.
-    pub fn tent(self) -> Tent {
-        let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);
-        let reach = (height - 1) / fall;
-        let exact = |cell: i64| match self.kernel {
+    fn exact_weight(self, cell: i64, height: i64, fall: i64, reach: i64) -> i64 {
+        match self.kernel {
             BlurKernel::Tent => (height - fall * cell).max(0),
             BlurKernel::Gaussian if cell > reach => 0,
             BlurKernel::Gaussian => {
                 let sigmas = GAUSSIAN_REACH * (fall * cell) as f64 / height as f64;
                 ((-sigmas * sigmas / 2.0).exp() * GAUSSIAN_PARTS).round() as i64
             }
-        };
+        }
+    }
+
+    /// Normalized unpaired kernel weights at integer cell distances `0..=reach`.
+    pub fn unpaired_weights(self) -> Vec<f64> {
+        let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);
+        let reach = (height - 1) / fall;
+        let raw: Vec<i64> = (0..=reach)
+            .map(|cell| self.exact_weight(cell, height, fall, reach))
+            .collect();
+        let sum = raw[0] + 2 * raw[1..].iter().sum::<i64>();
+        raw.into_iter().map(|v| v as f64 / sum as f64).collect()
+    }
+
+    /// The kernel over whole cells, read by the middle cell alone and one bilinear tap for each two cells beyond it.
+    pub fn tent(self) -> Tent {
+        let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);
+        let reach = (height - 1) / fall;
+        let exact = |cell: i64| self.exact_weight(cell, height, fall, reach);
         let pairs = (1..=reach)
             .step_by(2)
             .map(|near| (exact(near), exact(near + 1)));

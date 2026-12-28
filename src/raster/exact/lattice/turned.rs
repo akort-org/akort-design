@@ -1,0 +1,436 @@
+//! Turned background blurs: upright 512-tile L1 lattice with rotated separable tent passes.
+
+use super::canvas::divided;
+use super::{
+    FigmaRounding, Lattice, PASS_COUNT, PictureAxis, PictureCells, SAMPLE_OFFSETS_SIXTEENTHS,
+    SHARE_ONE,
+};
+use crate::ir::Transform2D;
+use crate::raster::exact::sampler::sampled;
+
+/// Angles whose smaller axis projection stays below this use paired bilinear taps.
+const PAIRED_AXIS_THRESHOLD: f64 = 0.01;
+
+/// One rotated blur tap: normalized weight and distance in lattice cells along the blur axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnedTap {
+    pub weight: f32,
+    pub dist: f32,
+}
+
+/// Local box of a turned glass mapped into canvas pixels along its `(u, v)` axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnedBox {
+    origin: [f64; 2],
+    inv_u: [f64; 2],
+    inv_v: [f64; 2],
+    size: [f64; 2],
+}
+
+/// Per-column and per-row local-axis coordinates in lattice cells for one turned blur pass.
+#[derive(Debug, Clone)]
+pub struct TurnedPassCoords {
+    pub columns: Vec<[f32; PASS_COUNT]>,
+    pub rows: Vec<[f32; PASS_COUNT]>,
+    pub box_len: f32,
+}
+
+/// Canvas-space blur axes, L1 margin factor, tap mode, and local box of a turned glass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnedAxes {
+    pub u_dir: [f64; 2],
+    pub v_dir: [f64; 2],
+    pub l1_x: f64,
+    pub l1_y: f64,
+    pub l1: f64,
+    pub is_paired: bool,
+    pub box_uv: Option<TurnedBox>,
+}
+
+impl TurnedAxes {
+    /// Derives rotated blur axes from `viewport` and `node` transforms and local `bounds`.
+    pub fn from_transform(vp: Transform2D, ts: Transform2D, bounds: [f32; 4]) -> Option<Self> {
+        let a = f64::from(vp.m00) * f64::from(ts.m00) + f64::from(vp.m01) * f64::from(ts.m10);
+        let b = f64::from(vp.m00) * f64::from(ts.m01) + f64::from(vp.m01) * f64::from(ts.m11);
+        let tx = f64::from(vp.m00) * f64::from(ts.m02)
+            + f64::from(vp.m01) * f64::from(ts.m12)
+            + f64::from(vp.m02);
+        let c = f64::from(vp.m10) * f64::from(ts.m00) + f64::from(vp.m11) * f64::from(ts.m10);
+        let d = f64::from(vp.m10) * f64::from(ts.m01) + f64::from(vp.m11) * f64::from(ts.m11);
+        let ty = f64::from(vp.m10) * f64::from(ts.m02)
+            + f64::from(vp.m11) * f64::from(ts.m12)
+            + f64::from(vp.m12);
+        let len_u = a.hypot(c);
+        let len_v = b.hypot(d);
+        if !len_u.is_finite() || !len_v.is_finite() || len_u <= 1e-9 || len_v <= 1e-9 {
+            return None;
+        }
+        let u_dir = [a / len_u, c / len_u];
+        let v_dir = [b / len_v, d / len_v];
+        let det = u_dir[0] * v_dir[1] - u_dir[1] * v_dir[0];
+        if !det.is_finite() || det.abs() <= 1e-9 {
+            return None;
+        }
+        let l1_x = u_dir[0].abs() + v_dir[0].abs();
+        let l1_y = u_dir[1].abs() + v_dir[1].abs();
+        let l1 = l1_x.max(l1_y).max(1.0);
+        let is_paired = u_dir[0].abs().min(u_dir[1].abs()) < PAIRED_AXIS_THRESHOLD
+            && v_dir[0].abs().min(v_dir[1].abs()) < PAIRED_AXIS_THRESHOLD;
+        let [bx0, by0, bx1, by1] = bounds.map(f64::from);
+        let w_px = (bx1 - bx0) * len_u;
+        let h_px = (by1 - by0) * len_v;
+        let box_uv = (w_px > 0.0 && h_px > 0.0).then(|| TurnedBox {
+            origin: [a * bx0 + b * by0 + tx, c * bx0 + d * by0 + ty],
+            inv_u: [v_dir[1] / det, -v_dir[0] / det],
+            inv_v: [-u_dir[1] / det, u_dir[0] / det],
+            size: [w_px, h_px],
+        });
+        Some(Self {
+            u_dir,
+            v_dir,
+            l1_x,
+            l1_y,
+            l1,
+            is_paired,
+            box_uv,
+        })
+    }
+
+    /// Extra lattice cells needed around `part.read` along canvas X and Y for both rotated passes.
+    pub fn reach_xy(&self, lattice: Lattice) -> [i64; 2] {
+        let r = lattice.tent().reach() as f64;
+        [
+            (r * self.l1_x).ceil() as i64 + 2,
+            (r * self.l1_y).ceil() as i64 + 2,
+        ]
+    }
+
+    /// Tap list shared by Pass 1 (`u`) and Pass 2 (`v`), entry 0 being the center tap.
+    pub fn taps(&self, lattice: Lattice) -> Vec<TurnedTap> {
+        if self.is_paired {
+            let tent = lattice.tent();
+            let mut out = Vec::with_capacity(tent.taps.len() + 1);
+            out.push(TurnedTap {
+                weight: tent.middle as f32,
+                dist: 0.0,
+            });
+            for (idx, tap) in tent.taps.iter().enumerate() {
+                let dist = (2 * idx + 1) as f64 + f64::from(tap.share) / f64::from(SHARE_ONE);
+                out.push(TurnedTap {
+                    weight: tap.weight as f32,
+                    dist: dist as f32,
+                });
+            }
+            return out;
+        }
+        let weights = lattice.unpaired_weights();
+        weights
+            .into_iter()
+            .enumerate()
+            .map(|(cell, weight)| TurnedTap {
+                weight: weight as f32,
+                dist: cell as f32,
+            })
+            .collect()
+    }
+
+    /// Precomputes local `u` (`pass_idx == 0`) or `v` (`pass_idx == 1`) coordinates in cells.
+    pub fn pass_coords(
+        &self,
+        axes: &[PictureAxis; 2],
+        lattice: Lattice,
+        pass_idx: usize,
+    ) -> Option<TurnedPassCoords> {
+        let uv = self.box_uv?;
+        let inv = if pass_idx == 0 { uv.inv_u } else { uv.inv_v };
+        let box_len = (uv.size[pass_idx] / lattice.cell_texels()) as f32;
+        let cell_texels = lattice.cell_texels();
+        let build = |axis: usize| {
+            let mut coords = vec![[0.0_f32; PASS_COUNT]; axes[axis].cells as usize];
+            for part in &axes[axis].parts {
+                let table = part.table();
+                for pass in 0..PASS_COUNT {
+                    let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][axis];
+                    let [scale, shift] = lattice.placement(part.tile(), sixteenths, 1);
+                    for cell in table.clone() {
+                        let canvas = (f64::from(cell - part.offset) + 0.5 - shift) / scale;
+                        let delta = canvas - uv.origin[axis];
+                        coords[cell as usize][pass] = ((delta * inv[axis]) / cell_texels) as f32;
+                    }
+                }
+            }
+            coords
+        };
+        Some(TurnedPassCoords {
+            columns: build(0),
+            rows: build(1),
+            box_len,
+        })
+    }
+
+    /// Inclusive-exclusive table cell bounds `[start, end]` of each cell's own tile part.
+    pub fn part_bounds(axis: &PictureAxis) -> Vec<[i32; 2]> {
+        let mut bounds = vec![[0_i32; 2]; axis.cells as usize];
+        for part in &axis.parts {
+            let table = part.table();
+            for cell in table.clone() {
+                bounds[cell as usize] = [table.start, table.end];
+            }
+        }
+        bounds
+    }
+}
+
+fn sample_turned(
+    src: &PictureCells,
+    fx: f32,
+    fy: f32,
+    x_bounds: [i32; 2],
+    y_bounds: [i32; 2],
+    weighed: bool,
+    mode: FigmaRounding,
+) -> [f32; 4] {
+    let qx = (fx * 256.0 - 0.5).ceil() as i32;
+    let qy = (fy * 256.0 - 0.5).ceil() as i32;
+    let (ix, sx) = (qx >> 8, (qx & 255) as u32);
+    let (iy, sy) = (qy >> 8, (qy & 255) as u32);
+    let width = src.width();
+    let cells = src.cells();
+    let get = |x: i32, y: i32| -> [u32; 4] {
+        if x < x_bounds[0] || x >= x_bounds[1] || y < y_bounds[0] || y >= y_bounds[1] {
+            return [0; 4];
+        }
+        let [r, g, b, a] = cells[y as usize * width + x as usize].map(u32::from);
+        if weighed {
+            [r * a, g * a, b * a, a]
+        } else {
+            [r, g, b, a]
+        }
+    };
+    let c00 = get(ix, iy);
+    let c10 = get(ix + 1, iy);
+    let c01 = get(ix, iy + 1);
+    let c11 = get(ix + 1, iy + 1);
+    let parts = std::array::from_fn(|ch| {
+        let top = c00[ch] * (SHARE_ONE - sx) + c10[ch] * sx;
+        let bot = c01[ch] * (SHARE_ONE - sx) + c11[ch] * sx;
+        let p = top * (SHARE_ONE - sy) + bot * sy;
+        if weighed && ch < 3 {
+            (p + 127) / 255
+        } else {
+            p
+        }
+    });
+    parts.map(|p| sampled(p, mode))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blur_turned_pass(
+    src: &PictureCells,
+    taps: &[TurnedTap],
+    dir: [f32; 2],
+    coords: Option<&TurnedPassCoords>,
+    x_bounds: &[[i32; 2]],
+    y_bounds: &[[i32; 2]],
+    pass: usize,
+    is_second: bool,
+    mode: FigmaRounding,
+) -> PictureCells {
+    let size = src.size();
+    let [cols, rows] = size;
+    let is_boxed = coords.is_some();
+    let box_len = coords.map_or(0.0, |c| c.box_len);
+    let weighed = !is_boxed && is_second;
+    let mut out = vec![[0_u8; 4]; cols * rows];
+    let w0 = taps[0].weight;
+    for row in 0..rows {
+        let yb = y_bounds[row];
+        let cy = row as f32;
+        let row_coord = coords.map_or(0.0, |c| c.rows[row][pass]);
+        for col in 0..cols {
+            let xb = x_bounds[col];
+            let cx = col as f32;
+            let coord = coords.map_or(0.0, |c| c.columns[col][pass] + row_coord);
+            let (fx0, fy0) = if is_boxed {
+                let delta = coord.clamp(0.0, box_len) - coord;
+                (cx + delta * dir[0], cy + delta * dir[1])
+            } else {
+                (cx, cy)
+            };
+            let mut sum = sample_turned(src, fx0, fy0, xb, yb, weighed, mode).map(|v| v * w0);
+            let mut weight = w0;
+            for tap in &taps[1..] {
+                let dist = tap.dist;
+                let dx = dist * dir[0];
+                let dy = dist * dir[1];
+                let c_neg = coord - dist;
+                if !is_boxed || (c_neg >= 0.0 && c_neg <= box_len) {
+                    let v = sample_turned(src, cx - dx, cy - dy, xb, yb, weighed, mode);
+                    for ch in 0..4 {
+                        sum[ch] += v[ch] * tap.weight;
+                    }
+                    weight += tap.weight;
+                }
+                let c_pos = coord + dist;
+                if !is_boxed || (c_pos >= 0.0 && c_pos <= box_len) {
+                    let v = sample_turned(src, cx + dx, cy + dy, xb, yb, weighed, mode);
+                    for ch in 0..4 {
+                        sum[ch] += v[ch] * tap.weight;
+                    }
+                    weight += tap.weight;
+                }
+            }
+            out[row * cols + col] = if is_boxed {
+                divided(&sum, weight)
+            } else if !is_second {
+                let [r, g, b, _] = divided(&sum, sum[3]);
+                [r, g, b, divided(&[sum[3]; 4], 1.0)[3]]
+            } else {
+                divided(&sum, sum[3])
+            };
+        }
+    }
+    PictureCells::from_raw(size, out)
+}
+
+impl PictureCells {
+    /// Separable 2-pass rotated tent blur along `turned.u_dir` then `turned.v_dir` matching `turned_glass.wgsl`.
+    pub fn blurred_turned(
+        self,
+        lattice: Lattice,
+        axes: &[PictureAxis; 2],
+        turned: &TurnedAxes,
+        pass: usize,
+        mode: FigmaRounding,
+    ) -> Self {
+        let taps = turned.taps(lattice);
+        let x_bounds = TurnedAxes::part_bounds(&axes[0]);
+        let y_bounds = TurnedAxes::part_bounds(&axes[1]);
+        let u_coords = turned.pass_coords(axes, lattice, 0);
+        let v_coords = turned.pass_coords(axes, lattice, 1);
+        let pass1 = blur_turned_pass(
+            &self,
+            &taps,
+            turned.u_dir.map(|v| v as f32),
+            u_coords.as_ref(),
+            &x_bounds,
+            &y_bounds,
+            pass,
+            false,
+            mode,
+        );
+        blur_turned_pass(
+            &pass1,
+            &taps,
+            turned.v_dir.map(|v| v as f32),
+            v_coords.as_ref(),
+            &x_bounds,
+            &y_bounds,
+            pass,
+            true,
+            mode,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::BlurKernel;
+
+    fn rot(deg: f64, scale: f64, tx: f64, ty: f64) -> Transform2D {
+        let r = deg.to_radians();
+        let (c, s) = (r.cos() * scale, r.sin() * scale);
+        Transform2D {
+            m00: c as f32,
+            m01: (-s) as f32,
+            m02: tx as f32,
+            m10: s as f32,
+            m11: c as f32,
+            m12: ty as f32,
+        }
+    }
+
+    #[test]
+    fn turned_lattice_matches_measured_l1_inside_counts() {
+        let cases: [(f64, f64, [i64; 4]); 8] = [
+            (0.1, 8.0, [241, 228, 216, 205]),
+            (5.0, 8.0, [240, 225, 213, 201]),
+            (15.0, 8.0, [238, 222, 208, 196]),
+            (20.0, 8.0, [237, 221, 206, 194]),
+            (45.0, 8.0, [235, 218, 202, 189]),
+            (20.0, 4.0, [246, 237, 229, 221]),
+            (20.0, 16.0, [221, 194, 171, 128]),
+            (20.0, 32.0, [194, 128, 85, 64]),
+        ];
+        for (deg, radius_des, expected) in cases {
+            let r = deg.to_radians();
+            let l1 = r.cos().abs() + r.sin().abs();
+            for (idx, want) in expected.into_iter().enumerate() {
+                let scale = (idx + 1) as f64;
+                let lat = Lattice::of_turned_glass(BlurKernel::Tent, radius_des * 2.0 * scale, l1);
+                assert_eq!(lat.inside(), want, "deg={deg} r={radius_des} scale={scale}");
+                assert_eq!(lat.per_cell(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn turned_axes_switches_paired_mode_and_handles_reflection() {
+        let vp = Transform2D {
+            m00: 2.0,
+            m01: 0.0,
+            m02: 0.0,
+            m10: 0.0,
+            m11: 2.0,
+            m12: 0.0,
+        };
+        let bounds = [0.0, 0.0, 140.0, 140.0];
+        let near_axis = TurnedAxes::from_transform(vp, rot(0.1, 1.0, 40.0, 40.0), bounds).unwrap();
+        assert!(near_axis.is_paired);
+        assert!(near_axis.box_uv.is_some());
+
+        let oblique = TurnedAxes::from_transform(vp, rot(20.0, 1.0, 40.0, 40.0), bounds).unwrap();
+        assert!(!oblique.is_paired);
+        assert!(oblique.box_uv.is_some());
+
+        let mut mirrored = rot(20.0, 1.0, 40.0, 40.0);
+        mirrored.m00 = -mirrored.m00;
+        mirrored.m10 = -mirrored.m10;
+        let refl = TurnedAxes::from_transform(vp, mirrored, bounds).unwrap();
+        assert!(!refl.is_paired);
+        assert!(refl.box_uv.is_some());
+    }
+
+    #[test]
+    fn flat_opaque_cells_stay_exact_under_turned_uv_box() {
+        let vp = Transform2D {
+            m00: 2.0,
+            m01: 0.0,
+            m02: 0.0,
+            m10: 0.0,
+            m11: 2.0,
+            m12: 0.0,
+        };
+        let bounds = [0.0, 0.0, 100.0, 80.0];
+        let turned = TurnedAxes::from_transform(vp, rot(20.0, 1.0, 50.0, 50.0), bounds).unwrap();
+        let lattice = Lattice::of_turned_glass(BlurKernel::Tent, 16.0, turned.l1);
+        let reach = turned.reach_xy(lattice);
+        let axes = [
+            PictureAxis::with_reach(lattice, 0, 40..300, reach[0]),
+            PictureAxis::with_reach(lattice, 1, 40..300, reach[1]),
+        ];
+        let flat = [93_u8, 142, 201, 255];
+        let size = axes.each_ref().map(|a| a.cells as usize);
+        let cells = PictureCells::from_raw(size, vec![flat; size[0] * size[1]]);
+        let blurred = cells.blurred_turned(lattice, &axes, &turned, 0, FigmaRounding::Export);
+        let part_x = &axes[0].parts[0];
+        let part_y = &axes[1].parts[0];
+        for row in part_y.shown() {
+            for col in part_x.shown() {
+                let px = blurred.cells()[row as usize * size[0] + col as usize];
+                assert_eq!(px, flat, "flat mismatch at ({col}, {row})");
+            }
+        }
+    }
+}

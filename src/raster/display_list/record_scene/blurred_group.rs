@@ -26,7 +26,7 @@ impl BlurredGroup {
         let [x, y] = self.page_shift;
         let cmd = ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
             opacity: self.opacity,
-            blend_mode: BlendMode::Normal,
+            blend_mode: BlendMode::PassThrough,
             layer_blur_radius: Some(self.radius),
             bg_blurs: self.bg_blurs,
             bounds_hint: (self.page_bounds)

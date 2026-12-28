@@ -209,7 +209,7 @@ fn layers_follow_blend_opacity_and_blur_rules() {
         panic!("expected a layer");
     };
     assert_eq!((*opacity, *layer_blur_radius), (0.5, Some(3.0)));
-    assert_eq!((*blend_mode, bg_blurs.len()), (BlendMode::Normal, 1));
+    assert_eq!((*blend_mode, bg_blurs.len()), (BlendMode::PassThrough, 1));
     // The node is 10 by 10, and the widest look of its blur reaches 3 * 1.5 * 35 / 32.
     assert_eq!(
         *bounds_hint,

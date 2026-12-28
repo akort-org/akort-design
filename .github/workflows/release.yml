@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and release (for example v1.0.0)"
-        required: true
+        description: "Existing git tag to build and release (for example v1.0.1); leave empty in a dry run to build the selected branch"
+        required: false
+        default: ""
         type: string
       dry_run:
         description: "Build and upload workflow artifacts without creating a GitHub release or publishing"
@@ -20,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && (inputs.tag || github.sha) || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -34,6 +35,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      ref: ${{ steps.resolve.outputs.ref }}
       version: ${{ steps.verify_version.outputs.version }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
       publish_crates: ${{ steps.channels.outputs.publish_crates }}
@@ -50,6 +52,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -63,19 +66,29 @@ jobs:
             TAG="$REF_NAME"
             DRY_RUN="false"
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [ -z "$TAG" ]; then
+            if [ "$DRY_RUN" != "true" ]; then
+              echo "ERROR: a real release needs a tag (only a dry run may build a branch)" >&2
+              exit 1
+            fi
+            REF="$COMMIT_SHA"
+          else
+            REF="refs/tags/$TAG"
+          fi
+          if [ -n "$TAG" ] && [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "ERROR: invalid release tag '$TAG' (expected vX.Y.Z)" >&2
             exit 1
           fi
           {
             echo "tag=$TAG"
+            echo "ref=$REF"
             echo "dry_run=$DRY_RUN"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Checkout tag
+      - name: Checkout release source
         uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          ref: ${{ steps.resolve.outputs.ref }}
           fetch-depth: 1
 
       - name: Verify tag matches Cargo.toml version
@@ -92,7 +105,7 @@ jobs:
           print(data["package"]["version"])
           PY
           )
-          if [ "$TAG" != "v$VERSION" ]; then
+          if [ -n "$TAG" ] && [ "$TAG" != "v$VERSION" ]; then
             echo "ERROR: tag '$TAG' does not match Cargo.toml version 'v$VERSION'" >&2
             exit 1
           fi
@@ -138,7 +151,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           {
             echo "## Release plan"
-            echo "- Tag: \`$TAG\` (Cargo.toml version \`$VERSION\`)"
+            echo "- Tag: \`${TAG:-none, building the selected branch}\` (Cargo.toml version \`$VERSION\`)"
             echo "- Dry run: \`$DRY_RUN\`"
             echo "- crates.io: \`$PUBLISH_CRATES\` (OIDC: \`$PUBLISH_CRATES_OIDC\`, token: \`$PUBLISH_CRATES_TOKEN\`)"
             echo "- Homebrew tap: \`$PUBLISH_HOMEBREW\`"
@@ -190,10 +203,10 @@ jobs:
             deb_arch: ""
             rpm_arch: ""
     steps:
-      - name: Checkout tag
+      - name: Checkout release source
         uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.ref }}
 
       - name: Install Rust 1.100.1 and target via rustup
         shell: bash
@@ -567,11 +580,11 @@ jobs:
             echo "Skipped because neither \`CARGO_REGISTRY_TOKEN\` secret nor \`CRATES_IO_TRUSTED_PUBLISHING=true\` variable is configured."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Checkout tag
+      - name: Checkout release source
         if: ${{ needs.plan.outputs.publish_crates == 'true' }}
         uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.ref }}
 
       - name: Install Rust 1.100.1 via rustup
         if: ${{ needs.plan.outputs.publish_crates == 'true' }}
@@ -625,11 +638,11 @@ jobs:
             echo "Skipped because \`HOMEBREW_TAP_TOKEN\` secret is not configured."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Checkout tag
+      - name: Checkout release source
         if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
         uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.ref }}
 
       - name: Download release checksums
         if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
@@ -700,11 +713,11 @@ jobs:
             echo "Skipped because \`AUR_SSH_PRIVATE_KEY\` secret is not configured."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Checkout tag
+      - name: Checkout release source
         if: ${{ needs.plan.outputs.publish_aur == 'true' }}
         uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.ref }}
 
       - name: Download release checksums
         if: ${{ needs.plan.outputs.publish_aur == 'true' }}

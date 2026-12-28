@@ -40,10 +40,164 @@ Under `--large-file` (`100,000` nodes / `256 MB`), **5 of 6** full real-world ki
 - **Read-only Figma MCP (`akort-design mcp`):** Stdio JSON-RPC 2.0 server exposing `get_metadata`, `get_design_context`, `get_variable_defs`, `get_screenshot`, `get_code_connect_map`, and `verify_design`.
 - **Git VCS toolkit (`akort-design vcs`):** Semantic `textconv`, three-way structural merge driver, recovery tools, and `install-git-drivers`.
 
+## Installation
+
+> **Note:** Nothing is published to crates.io, the Homebrew tap, AUR, or GitHub Releases yet; the install channels below become active once the first packaged release is published.
+
+Prebuilt Linux `gnu` binaries require **`glibc >= 2.35`**. On older Linux systems or minimal containers, use the static CPU-only `x86_64-unknown-linux-musl` build (`--no-default-features`). The Vulkan loader is optional at runtime (loaded dynamically by the GPU backend; the pure-Rust CPU backend works without it). Building from source requires Rust **MSRV `1.100.1`** (edition `2024`).
+
+### crates.io
+
+```bash
+cargo install akort-design --locked
+# CPU-only (without wgpu):
+cargo install akort-design --locked --no-default-features
+```
+
+### cargo-binstall
+
+```bash
+cargo binstall akort-design
+```
+
+### Homebrew (macOS & Linux)
+
+```bash
+brew install akort-org/tap/akort-design
+```
+
+### Arch Linux (AUR)
+
+```bash
+# Prebuilt binary (glibc >= 2.35)
+yay -S akort-design-bin
+# Or build from source
+yay -S akort-design
+```
+
+### Nix (Flake)
+
+```bash
+nix run github:akort-org/akort-design -- --version
+# Or install into your profile
+nix profile install github:akort-org/akort-design
+```
+
+### Debian / Ubuntu (`.deb`)
+
+Download `akort-design_<VERSION>-1_<amd64|arm64>.deb` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
+
+```bash
+sudo apt install ./akort-design_<VERSION>-1_amd64.deb
+```
+
+### Fedora / RHEL / openSUSE (`.rpm`)
+
+Download `akort-design-<VERSION>-1.<x86_64|aarch64>.rpm` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
+
+```bash
+sudo dnf install ./akort-design-<VERSION>-1.x86_64.rpm
+# openSUSE:
+sudo zypper install ./akort-design-<VERSION>-1.x86_64.rpm
+```
+
+### Alpine / Gentoo / Void
+
+Package definitions live in [packaging/](packaging/) ([APKBUILD](packaging/alpine/APKBUILD), [ebuild](packaging/gentoo/akort-design-1.0.0.ebuild), [Void template](packaging/void/template)) and are not yet in the official repositories. See [packaging/README.md](packaging/README.md) for current toolchain status and maintainer instructions.
+
+### Shell Installer (`curl`)
+
+[`packaging/install.sh`](packaging/install.sh) verifies the archive against `SHA256SUMS.txt` and installs to `$HOME/.local/bin` by default:
+
+```bash
+# Latest release
+curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | sh
+
+# Inspect before running
+curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh -o install.sh
+less install.sh
+sh install.sh
+
+# Pin a specific version
+curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | sh -s -- --version 1.0.0
+
+# Override target to the static CPU-only musl build (e.g., on glibc < 2.35)
+curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | \
+  AKORT_DESIGN_TARGET=x86_64-unknown-linux-musl sh
+```
+
+## Using as a Rust Library
+
+Add `akort-design` to `Cargo.toml`:
+
+```toml
+[dependencies]
+# Default: GPU (wgpu/WGSL) + CPU + SVG
+akort-design = "1.0.0"
+
+# CPU + SVG only (no wgpu dependency)
+# akort-design = { version = "1.0.0", default-features = false }
+```
+
+Minimal prelude example:
+
+```rust
+use akort_design::prelude::*;
+
+const SOURCE: &str = r#"
+design "Status Card" version=1 {
+  artboard "Card" id="card" w=240 h=100 fill=#0f172a layout=column p=16 gap=8 {
+    text "Ready" id="card.title" font="Inter" weight=600 size=18 color=#f8fafc
+  }
+}
+"#;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join("akort-design-readme-demo");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("card.akdesign"), SOURCE)?;
+
+    let engine = DesignEngine::new(&dir)?;
+    let fig = engine.compile_to_fig("card.akdesign", None, None)?;
+    let req = RenderRequest {
+        backend: RenderBackend::Cpu,
+        scale: 1.0,
+        ..RenderRequest::default()
+    };
+    let png = engine.render("card.akdesign", Some("card"), &req)?;
+    let svg = engine.export_svg("card.akdesign", Some("card"), None, None)?;
+
+    println!(
+        "fig={} bytes, png={}x{} ({} bytes), svg={} bytes",
+        fig.bytes_len,
+        png.output.image.width,
+        png.output.image.height,
+        png.output.png_bytes.len(),
+        svg.svg.len()
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+```
+
+### Cargo Features
+
+| Feature | Default | Behavior |
+|---|---|---|
+| `gpu` | Yes | Enables the `wgpu`/WGSL GPU backend (`RenderBackend::Gpu` and GPU selection under `RenderBackend::Auto`). |
+| `wasm` | No | Enables `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, and `js-sys` for `wasm32-unknown-unknown`. |
+| `default-features = false` | — | Pure-Rust CPU rasterizer and SVG exporter only (`RenderBackend::Gpu` returns an error; `RenderBackend::Auto` falls back to CPU with a structured `CapabilityDiagnostic`). |
+
+API documentation is published at [docs.rs/akort-design](https://docs.rs/akort-design). Runnable examples live in [examples/](examples/):
+
+- [examples/inspect_design.rs](examples/inspect_design.rs) — `cargo run --example inspect_design --locked`
+- [examples/compile_and_render.rs](examples/compile_and_render.rs) — `cargo run --example compile_and_render --locked`
+- [examples/lint_and_diff.rs](examples/lint_and_diff.rs) — `cargo run --example lint_and_diff --locked`
+
 ## Quick Start
 
 ```bash
-# Build (Rust edition 2024, MSRV 1.100.1)
+# Build from source (Rust edition 2024, MSRV 1.100.1)
 cargo build --release --locked
 
 # Render a .fig or .akdesign node to PNG (GPU with automatic CPU fallback)
@@ -96,6 +250,8 @@ Commands:
 - `src/raster/` — Shared `DisplayList`, exact Figma color/blur/glass/stroke math (`src/raster/exact/`), `wgpu`/WGSL GPU backend (`src/raster/gpu/`), pure-Rust CPU backend (`src/raster/cpu/`), and SVG exporter.
 - `src/engine/`, `src/lint/`, `src/parity/`, `src/vcs/`, `src/mcp/`, `src/bin/` — High-level engine API, design linter, parity harness, Git drivers, MCP server, and CLI binary.
 - `assets/` — Bundled fonts (`Inter`, `JetBrainsMono`), 105 Lucide SVG icons, and canonical Kiwi schema (`assets/kiwi/fig.kiwi.bin`).
+- `examples/` — Runnable Rust library examples (`inspect_design`, `compile_and_render`, `lint_and_diff`).
+- `packaging/`, `scripts/`, `flake.nix` — Distribution manifests, shell installer (`packaging/install.sh`), manifest sync tool (`scripts/update-packaging.py`), Nix flake, and maintainer guide ([packaging/README.md](packaging/README.md)).
 
 ## License
 

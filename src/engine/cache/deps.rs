@@ -46,6 +46,15 @@ pub(crate) struct Dependency {
     pub(crate) state: DependencyState,
 }
 
+impl Dependency {
+    pub(crate) fn content_sha256(&self) -> Option<String> {
+        match &self.state {
+            DependencyState::Content { sha256, .. } => Some(sha256.clone()),
+            DependencyState::Exists(_) | DependencyState::Listing { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TraceIncomplete {
     pub(crate) reason: String,
@@ -423,8 +432,11 @@ pub(in crate::engine) fn resolve_overlay_with_dep(
     };
     let limits = limits.clamped_to_hard_ceilings();
     let Some(rel_path) = explicit.theme_file.as_deref() else {
-        let (merged, _) = engine.resolve_effective_overlay_with_limits(doc, overlay, &limits)?;
-        return Ok((merged, None));
+        if explicit.active_modes.is_empty() && explicit.token_overrides.is_empty() {
+            return Ok((None, None));
+        }
+        let merged = merge_theme_overlays_for_doc(doc, std::slice::from_ref(explicit))?;
+        return Ok((Some(merged), None));
     };
     if rel_path.trim().is_empty() {
         return Err(DesignError::Validation(

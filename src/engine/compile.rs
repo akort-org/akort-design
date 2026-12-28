@@ -25,7 +25,7 @@ use crate::scene::validate_tree_with_limits;
 
 pub(super) use super::cache::deps::{CanonicalCompile, CompileOrigin};
 use super::cache::deps::{
-    Dependency, DependencyState, TraceIncomplete, finalize_canonical_compile, merge_dependency,
+    Dependency, TraceIncomplete, finalize_canonical_compile, merge_dependency,
     resolve_overlay_with_dep,
 };
 use super::cache::{
@@ -405,10 +405,7 @@ impl DesignEngine {
         )?;
         let (eff_overlay, theme_dep) =
             resolve_overlay_with_dep(self, &linked.document, overlay, &peeked.effective_limits)?;
-        let theme_sha256 = theme_dep.as_ref().and_then(|dep| match &dep.state {
-            DependencyState::Content { sha256, .. } => Some(sha256.clone()),
-            _ => None,
-        });
+        let theme_sha256 = theme_dep.as_ref().and_then(Dependency::content_sha256);
         let traced_deps = match (traced_deps, theme_dep) {
             (Ok(mut deps), Some(dep)) => merge_dependency(&mut deps, dep).map(|()| deps),
             (other, _) => other,
@@ -488,8 +485,10 @@ impl DesignEngine {
         let LinkedProject {
             document,
             source_index,
-            ..
+            graph,
         } = linked;
+        // It holds every parsed module, which the compile does not need.
+        drop(graph);
         let origin = traced_deps.map(|deps| {
             deps.map(|dependencies| CompileOrigin {
                 cache_key: target.cache_key.clone(),

@@ -61,10 +61,9 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
 use crate::ir::{
     AkDesignDocument, BlurLook, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact, DiffOptions,
-    DiffReport, FigmaRounding, ParseMode, PixelDiffReport, RenderBackend, ResolvedRenderBackend,
-    ResolvedView, RgbaImage, ThemeOverlay, ViewportSpec,
+    DiffReport, FigmaRounding, PixelDiffReport, RenderBackend, ResolvedRenderBackend, ResolvedView,
+    RgbaImage, ThemeOverlay, ViewportSpec,
 };
-use crate::lang::parse_source_with_limits;
 use crate::limits::{
     DEFAULT_MAX_MATRIX, DesignLimits, MAX_PEAK_REQUEST_BYTES, MemoryReservation,
     RequestMemoryBudget, ReservationHandle,
@@ -73,7 +72,6 @@ use crate::linker::sha256_hex;
 use crate::lint::{LintConfig, LintReport, OverlapAnalysis};
 use crate::raster::{RasterOutput, diff_rgba_with_bounds_precharged};
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
-use crate::variables::merge_theme_overlays_for_doc;
 
 pub(crate) use filter::resolve_target_node_id;
 pub(crate) use render_limits::enforce_render_limits_before_raster;
@@ -522,52 +520,8 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         limits: &DesignLimits,
     ) -> DesignResult<(Option<ThemeOverlay>, Option<String>)> {
-        let Some(explicit) = overlay else {
-            return Ok((None, None));
-        };
-        let limits = limits.clamped_to_hard_ceilings();
-
-        if let Some(rel_path) = explicit.theme_file.as_deref() {
-            if rel_path.trim().is_empty() {
-                return Err(DesignError::Validation(
-                    "theme_file must not be empty".to_owned(),
-                ));
-            }
-            let (raw_bytes, digest) =
-                self.read_snapshot_with_digest(rel_path, limits.max_source_bytes)?;
-            let raw = String::from_utf8(raw_bytes).map_err(|err| {
-                DesignError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
-            })?;
-            let theme_sha256 = digest.sha256;
-            let parsed =
-                parse_source_with_limits(&raw, Some(rel_path), ParseMode::LosslessImport, &limits)?;
-
-            let mut file_overlay = ThemeOverlay::default();
-            for (col_name, col) in &parsed.document.collections {
-                for (var_name, var_def) in &col.variables {
-                    let chosen = var_def
-                        .values_by_mode
-                        .get(&col.default_mode)
-                        .or_else(|| var_def.values_by_mode.values().next());
-                    if let Some(val) = chosen {
-                        file_overlay
-                            .token_overrides
-                            .insert(format!("{col_name}.{var_name}"), val.clone());
-                    }
-                }
-            }
-
-            let mut merged = merge_theme_overlays_for_doc(doc, &[file_overlay, explicit.clone()])?;
-            merged.theme_file = Some(rel_path.to_owned());
-            return Ok((Some(merged), Some(theme_sha256)));
-        }
-
-        if explicit.active_modes.is_empty() && explicit.token_overrides.is_empty() {
-            return Ok((None, None));
-        }
-
-        let merged = merge_theme_overlays_for_doc(doc, std::slice::from_ref(explicit))?;
-        Ok((Some(merged), None))
+        let (merged, theme) = cache::deps::resolve_overlay_with_dep(self, doc, overlay, limits)?;
+        Ok((merged, theme.and_then(|dep| dep.content_sha256())))
     }
 
     /// Expands instances, resolves variable bindings, and computes layout for `doc` under base engine limits.

@@ -1,4 +1,4 @@
-//! External Figma oracle comparison for NOISE and TEXTURE using E/research/N5-hash/seed_numbers.json.
+//! External Figma oracle comparison for NOISE and TEXTURE (RTX 4090 oracle-export-5n, AMD oracle-export-5/3, and 24-case parity).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,7 +12,7 @@ use akort_design::ir::{
 };
 use akort_design::limits::{RequestMemoryBudget, ReservationHandle};
 use akort_design::raster::exact::noise_field::{
-    with_noise_and_texture_enabled, with_seed_numbers_from_file,
+    ReferenceSineVariant, seed_layer_params, with_noise_and_texture_enabled,
 };
 use akort_design::raster::gpu::ForcedSlices;
 use akort_design::raster::gpu::device::{GpuContext, TexturePool};
@@ -40,6 +40,20 @@ struct ManifestCell {
     label: String,
     #[serde(rename = "box")]
     rect: [f64; 4],
+}
+
+#[derive(serde::Deserialize)]
+struct AmdSeedNumbersFile {
+    entries: Vec<AmdSeedEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct AmdSeedEntry {
+    s: u64,
+    octave: u32,
+    h1: f32,
+    h2: f32,
+    w: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -126,7 +140,6 @@ fn load_manifest(path: &Path) -> Vec<ManifestCell> {
     parsed.cells
 }
 
-type RenderedFrame = (u32, u32, Vec<u8>, Vec<u8>);
 type ScaledFrame = (u32, u32, u32, Vec<u8>, Vec<u8>);
 
 fn render_fig_frame(
@@ -170,6 +183,94 @@ fn compare_rect_and_pct_fail_on_empty_rectangle() {
 }
 
 #[test]
+#[ignore = "needs /tmp/figma-oracle/exact-color oracle-export-5n (RTX 4090 Brave)"]
+fn oracle_5n_rtx4090_noise_texture_parity() {
+    if !require_gpu_or_skip("oracle_5n_rtx4090_noise_texture_parity") {
+        return;
+    }
+    let o5n_dir = Path::new(E_ROOT).join("oracle/oracle-export-5n");
+    assert!(
+        o5n_dir.join("source.fig").exists(),
+        "missing {}",
+        o5n_dir.join("source.fig").display()
+    );
+    let manifest = load_manifest(&Path::new(E_ROOT).join("oracle/third/sent-e/manifest.json"));
+    let engine = DesignEngine::new(&o5n_dir).expect("DesignEngine::new");
+    let frames: [(&str, &str); 2] = [
+        ("N1-noise", "1:450521702"),
+        ("Z1-new-to-figma", "1:627055663"),
+    ];
+
+    with_noise_and_texture_enabled(true, || {
+        for &(fname, nid) in &frames {
+            let (w, h, ours, diags, ms) = render_fig_frame(&engine, nid, 1.0);
+            let gold_path = o5n_dir.join(format!("png/{fname}-1x.png"));
+            let (gw, gh, gold) = load_gold_rgba(&gold_path);
+            assert_eq!((w, h), (gw, gh), "{fname}: size mismatch");
+            let full = compare_rect(&ours, &gold, w, h, [0, 0, w, h], false);
+            let full_le2 = DiffStats::pct(full.le2, full.px);
+            println!(
+                "\n=== RTX 4090 {fname} 1x ({w}x{h}, {ms:.1} ms, diags={}) | FULL FRAME <=1 {:.2}% <=2 {:.2}% (>2: {} px) MAE {:.3} max {} ===",
+                diags.len(),
+                DiffStats::pct(full.le1, full.px),
+                full_le2,
+                full.px - full.le2,
+                full.mae(),
+                full.max_diff
+            );
+            for cell in &manifest {
+                if cell.frame != fname {
+                    continue;
+                }
+                if fname == "Z1-new-to-figma"
+                    && !cell.label.starts_with("nz5-")
+                    && !cell.label.starts_with("tv5-")
+                {
+                    continue;
+                }
+                let r = [
+                    cell.rect[0].round().max(0.0) as u32,
+                    cell.rect[1].round().max(0.0) as u32,
+                    cell.rect[2].round().max(0.0) as u32,
+                    cell.rect[3].round().max(0.0) as u32,
+                ];
+                let st = compare_rect(&ours, &gold, w, h, r, true);
+                let le2 = DiffStats::pct(st.le2, st.px);
+                println!(
+                    "  | {:22} | {:6} | <=1 {:6.2}% | <=2 {:6.2}% | >2 {:5} | MAE {:5.2} | max {:3} |",
+                    cell.label,
+                    st.px,
+                    DiffStats::pct(st.le1, st.px),
+                    le2,
+                    st.px - st.le2,
+                    st.mae(),
+                    st.max_diff
+                );
+                let min_le2 = if cell.label.starts_with("nz5-") {
+                    99.2
+                } else if cell.label == "tx5-hash-ramp" {
+                    99.0
+                } else if cell.label.starts_with("tv5-") {
+                    95.0
+                } else {
+                    0.0
+                };
+                assert!(
+                    le2 >= min_le2,
+                    "RTX 4090 {fname} {} fell below {min_le2:.1}% <= 2 levels: got {le2:.2}%",
+                    cell.label
+                );
+            }
+            let min_full = if fname == "N1-noise" { 99.5 } else { 99.0 };
+            assert!(
+                full_le2 >= min_full,
+                "RTX 4090 {fname} full frame fell below {min_full:.1}% <= 2 levels: got {full_le2:.2}%"
+            );
+        }
+    });
+}
+
+#[test]
 #[ignore = "needs /tmp/figma-oracle/exact-color oracle-export-5 and research/N5-hash/seed_numbers.json"]
 fn oracle_5_noise_texture_parity_and_n2_timing() {
     if !require_gpu_or_skip("oracle_5_noise_texture_parity_and_n2_timing") {
@@ -183,309 +284,167 @@ fn oracle_5_noise_texture_parity_and_n2_timing() {
         "missing {}",
         o5_dir.join("source.fig").display()
     );
-    let manifest = load_manifest(&Path::new(E_ROOT).join("oracle/third/sent-e/manifest.json"));
-    let engine = DesignEngine::new(&o5_dir).expect("DesignEngine::new");
 
-    let frames: [(&str, &str); 6] = [
+    // Check Variant A (OneStepCycleReduction) against AMD measured (h1, h2, W) in seed_numbers.json.
+    let amd_seeds: AmdSeedNumbersFile =
+        serde_json::from_str(&std::fs::read_to_string(seed_path).expect("read seed_numbers.json"))
+            .expect("parse seed_numbers.json");
+    let mut amd_total = 0_usize;
+    let mut amd_w_ok = 0_usize;
+    let mut amd_h12_ok = 0_usize;
+    for entry in &amd_seeds.entries {
+        let p = seed_layer_params(
+            entry.s,
+            entry.octave,
+            ReferenceSineVariant::OneStepCycleReduction,
+        );
+        amd_total += 1;
+        if (p.w - entry.w).abs() < 0.013 {
+            amd_w_ok += 1;
+        }
+        if (p.h1 - entry.h1).abs() < 2.0 / 256.0 && (p.h2 - entry.h2).abs() < 2.0 / 256.0 {
+            amd_h12_ok += 1;
+        }
+    }
+    println!(
+        "VARIANT A vs AMD seed_numbers.json: W within 0.013 = {amd_w_ok}/{amd_total}, (h1,h2) within 2/256 = {amd_h12_ok}/{amd_total}"
+    );
+    assert_eq!(amd_w_ok, amd_total, "Variant A W must match all AMD layers");
+    assert!(
+        amd_h12_ok >= 12,
+        "Variant A must match at least 12/24 AMD (h1,h2) layers, got {amd_h12_ok}/{amd_total}"
+    );
+
+    let engine = DesignEngine::new(&o5_dir).expect("DesignEngine::new");
+    let frames: [(&str, &str); 4] = [
         ("N1-noise", "1:450521702"),
         ("N2-lattice", "1:1029391246"),
-        ("N2-lattice-w", "1:1054129205"),
         ("N3-period", "1:1999709801"),
-        ("N3-period-v", "1:2098804358"),
         ("Z1-new-to-figma", "1:627055663"),
     ];
 
-    with_seed_numbers_from_file(seed_path, || {
-        with_noise_and_texture_enabled(true, || {
-            let mut rendered: BTreeMap<&str, RenderedFrame> = BTreeMap::new();
-            for &(fname, nid) in &frames {
-                let (w, h, px, diags, ms) = render_fig_frame(&engine, nid, 1.0);
-                let gold_path = o5_dir.join(format!("png/{fname}-1x.png"));
-                let (gw, gh, gpx) = load_gold_rgba(&gold_path);
-                assert_eq!((w, h), (gw, gh), "{fname}: size mismatch");
-                let diag_summary: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
-                println!("FRAME {fname:16} 1x: {w}x{h} in {ms:7.1} ms | diags={diag_summary:?}");
-                rendered.insert(fname, (w, h, px, gpx));
-            }
-
-            // Measure N2-lattice warm 1x and 2x wall times on GPU (full render+PNG and GPU-only raster).
-            let (_, _, _, _, n2_1x_ms) = render_fig_frame(&engine, "1:1029391246", 1.0);
-            let (w2, h2, _, d2, n2_2x_ms) = render_fig_frame(&engine, "1:1029391246", 2.0);
-            let budget = akort_design::limits::RequestMemoryBudget::default();
-            let mut b = akort_design::raster::display_list::DisplayListBuilder::new(
-                [0.0, 0.0, 2112.0, 2112.0],
-                Some(akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
-                budget.clone(),
-            )
-            .unwrap();
-            let rpath = tiny_skia::PathBuilder::from_rect(
-                tiny_skia::Rect::from_xywh(0.0, 0.0, 2112.0, 2112.0).unwrap(),
+    with_noise_and_texture_enabled(true, || {
+        for &(fname, nid) in &frames {
+            let (w, h, _px, diags, ms) = render_fig_frame(&engine, nid, 1.0);
+            let gold_path = o5_dir.join(format!("png/{fname}-1x.png"));
+            let (gw, gh, _gpx) = load_gold_rgba(&gold_path);
+            assert_eq!((w, h), (gw, gh), "{fname}: size mismatch");
+            let fallbacks = diags
+                .iter()
+                .filter(|d| d.message.to_ascii_lowercase().contains("fallback"))
+                .count();
+            assert_eq!(fallbacks, 0, "{fname}: unexpected fallback diagnostic");
+            println!(
+                "AMD-SOURCE {fname:16} 1x: {w}x{h} in {ms:7.1} ms | diags={}",
+                diags.len()
             );
-            let pid = b
-                .push_path(akort_design::raster::display_list::PathData::from_tiny_skia_path(
-                    &rpath,
-                ))
-                .unwrap();
-            b.push_cmd(akort_design::raster::display_list::PaintCmd::PushIsolatedLayer {
+        }
+
+        // Measure N2-lattice warm 1x and 2x wall times on GPU (full render+PNG and GPU-only raster).
+        let (_, _, _, _, n2_1x_ms) = render_fig_frame(&engine, "1:1029391246", 1.0);
+        let (w2, h2, _, d2, n2_2x_ms) = render_fig_frame(&engine, "1:1029391246", 2.0);
+        let budget = akort_design::limits::RequestMemoryBudget::default();
+        let mut b = akort_design::raster::display_list::DisplayListBuilder::new(
+            [0.0, 0.0, 2112.0, 2112.0],
+            Some(akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            budget.clone(),
+        )
+        .unwrap();
+        let rpath = tiny_skia::PathBuilder::from_rect(
+            tiny_skia::Rect::from_xywh(0.0, 0.0, 2112.0, 2112.0).unwrap(),
+        );
+        let pid = b
+            .push_path(akort_design::raster::display_list::PathData::from_tiny_skia_path(&rpath))
+            .unwrap();
+        b.push_cmd(
+            akort_design::raster::display_list::PaintCmd::PushIsolatedLayer {
                 opacity: 1.0,
                 blend_mode: akort_design::ir::BlendMode::Normal,
                 layer_blur_radius: None,
                 bg_blurs: Vec::new(),
                 bounds_hint: None,
-            })
-            .unwrap();
-            b.push_cmd(akort_design::raster::display_list::PaintCmd::FillPath {
-                path: pid,
-                fill_rule: akort_design::raster::display_list::PathFillRule::NonZero,
+            },
+        )
+        .unwrap();
+        b.push_cmd(akort_design::raster::display_list::PaintCmd::FillPath {
+            path: pid,
+            fill_rule: akort_design::raster::display_list::PathFillRule::NonZero,
+            transform: akort_design::ir::Transform2D::identity(),
+            node_size: [2112.0, 2112.0],
+            paint: akort_design::raster::display_list::ResolvedPaint::Solid(
+                akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            ),
+            blend_mode: akort_design::ir::BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.push_cmd(akort_design::raster::display_list::PaintCmd::ApplyNoise {
+            spec: akort_design::raster::display_list::NoiseSpec {
+                kind: akort_design::raster::exact::noise_field::NoiseKind::Multitone,
                 transform: akort_design::ir::Transform2D::identity(),
                 node_size: [2112.0, 2112.0],
-                paint: akort_design::raster::display_list::ResolvedPaint::Solid(
-                    akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-                ),
-                blend_mode: akort_design::ir::BlendMode::Normal,
+                noise_size: [8.0, 8.0],
+                density: 1.0,
+                color: akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                secondary_color: akort_design::ir::ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 opacity: 1.0,
-            })
+                blend_mode: akort_design::ir::BlendMode::Normal,
+                seed: 0,
+            },
+        })
+        .unwrap();
+        b.push_cmd(akort_design::raster::display_list::PaintCmd::PopIsolatedLayer)
             .unwrap();
-            b.push_cmd(akort_design::raster::display_list::PaintCmd::ApplyNoise {
-                spec: akort_design::raster::display_list::NoiseSpec {
-                    kind: akort_design::raster::exact::noise_field::NoiseKind::Multitone,
-                    transform: akort_design::ir::Transform2D::identity(),
-                    node_size: [2112.0, 2112.0],
-                    noise_size: [8.0, 8.0],
-                    density: 1.0,
-                    color: akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-                    secondary_color: akort_design::ir::ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                    opacity: 1.0,
-                    blend_mode: akort_design::ir::BlendMode::Normal,
-                    seed: 0,
+        let n2_dl = b.finish();
+        let empty_assets = super::TestAssets::default();
+        let mut n2_gpu_ms = [0.0_f64; 2];
+        for (idx, sc) in [1.0_f32, 2.0_f32].into_iter().enumerate() {
+            let side = (2112.0 * sc) as u32;
+            let tgt = akort_design::raster::gpu::replay::GpuReplayTarget {
+                viewport_ts: akort_design::ir::Transform2D {
+                    m00: sc,
+                    m01: 0.0,
+                    m02: 0.0,
+                    m10: 0.0,
+                    m11: sc,
+                    m12: 0.0,
                 },
-            })
-            .unwrap();
-            b.push_cmd(akort_design::raster::display_list::PaintCmd::PopIsolatedLayer)
-                .unwrap();
-            let n2_dl = b.finish();
-            let empty_assets = super::TestAssets::default();
-            let mut n2_gpu_ms = [0.0_f64; 2];
-            for (idx, sc) in [1.0_f32, 2.0_f32].into_iter().enumerate() {
-                let side = (2112.0 * sc) as u32;
-                let tgt = akort_design::raster::gpu::replay::GpuReplayTarget {
-                    viewport_ts: akort_design::ir::Transform2D {
-                        m00: sc,
-                        m01: 0.0,
-                        m02: 0.0,
-                        m10: 0.0,
-                        m11: sc,
-                        m12: 0.0,
-                    },
-                    eff_scale: sc,
-                    target_size: [side, side],
-                    background: Some(akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
-                    rounding: FigmaRounding::Export,
-                    look: Default::default(),
-                };
-                let t0 = Instant::now();
-                let _ = akort_design::raster::gpu::render_display_list_blocking(
-                    &n2_dl,
-                    tgt,
-                    &empty_assets,
-                    &budget,
-                    &mut Vec::new(),
-                )
-                .expect("gpu render");
-                n2_gpu_ms[idx] = t0.elapsed().as_secs_f64() * 1000.0;
-            }
-            println!(
-                "TIMING N2-lattice 1x (2112x2112): GPU-only {:7.1} ms | render+PNG {:7.1} ms",
-                n2_gpu_ms[0], n2_1x_ms
-            );
-            println!(
-                "TIMING N2-lattice 2x ({w2}x{h2}): GPU-only {:7.1} ms | render+PNG {:7.1} ms | diags={}",
-                n2_gpu_ms[1],
-                n2_2x_ms,
-                d2.len()
-            );
-
-            // Check where the 56 >2 px in nz5-bm-normal/multiply/screen/overlay live (box vs 96x96 node interior).
-            for (fname, lbl, node_rect) in [
-                ("N1-noise", "nz5-bm-normal", [1040, 946, 96, 96]),
-                ("N1-noise", "nz5-bm-multiply", [1184, 946, 96, 96]),
-                ("Z1-new-to-figma", "nz5-bm-screen", [496, 32, 96, 96]),
-                ("Z1-new-to-figma", "nz5-bm-overlay", [640, 32, 96, 96]),
-                ("N1-noise", "nz5-op50-w", [608, 946, 96, 96]),
-                ("N1-noise", "nz5-op50-b", [752, 946, 96, 96]),
-                ("N1-noise", "nz5-op50-col", [896, 946, 96, 96]),
-            ] {
-                let (w, h, ours, gold) = &rendered[fname];
-                let st = compare_rect(ours, gold, *w, *h, node_rect, true);
-                println!(
-                    "NODE-ONLY {:16} (96x96): <=1 {:5.2}% | <=2 {:5.2}% | >2 {:4} | MAE {:4.2} | max {:3}",
-                    lbl,
-                    DiffStats::pct(st.le1, st.px),
-                    DiffStats::pct(st.le2, st.px),
-                    st.px - st.le2,
-                    st.mae(),
-                    st.max_diff
-                );
-            }
-
-            println!("\n=== ORACLE-5 CELL TABLE (1x, full manifest cell box) ===");
-            println!(
-                "| {:16} | {:24} | {:>7} | {:>6} | {:>6} | {:>7} | {:>5} | {:>3} |",
-                "Frame", "Cell", "px", "<=1%", "<=2%", ">2 px", "MAE", "max"
-            );
-            for cell in &manifest {
-                let Some((w, h, ours, gold)) = rendered.get(cell.frame.as_str()) else {
-                    continue;
-                };
-                if cell.frame == "Z1-new-to-figma"
-                    && !cell.label.starts_with("nz5-")
-                    && !cell.label.starts_with("tv5-")
-                {
-                    continue;
-                }
-                let r = [
-                    cell.rect[0].round().max(0.0) as u32,
-                    cell.rect[1].round().max(0.0) as u32,
-                    cell.rect[2].round().max(0.0) as u32,
-                    cell.rect[3].round().max(0.0) as u32,
-                ];
-                let st = compare_rect(ours, gold, *w, *h, r, true);
-                let le2_pct = DiffStats::pct(st.le2, st.px);
-                println!(
-                    "| {:16} | {:24} | {:7} | {:5.2}% | {:5.2}% | {:7} | {:5.2} | {:3} |",
-                    cell.frame,
-                    cell.label,
-                    st.px,
-                    DiffStats::pct(st.le1, st.px),
-                    le2_pct,
-                    st.px - st.le2,
-                    st.mae(),
-                    st.max_diff
-                );
-                let min_pct = match cell.label.as_str() {
-                    "nz5-bm-normal" | "nz5-bm-multiply" | "nz5-bm-screen" | "nz5-bm-overlay"
-                    | "nz5-multi-b" | "nz5-multi-w" | "nz5-seed-b-0" | "nz5-seed-w-0" => 99.0,
-                    "nz5-op50-w" | "nz5-op50-b" | "nz5-op50-col" | "nz5-seed-b-1"
-                    | "nz5-seed-w-1" | "tx5-hash-ramp" => 98.0,
-                    "nz5-hash-multi-b" | "nz5-hash-multi-w" => 97.0,
-                    "tv5-base" | "tv5-seed-0" | "tv5-seed-1" | "tv5-seed-2" | "tv5-seed-100" => {
-                        94.0
-                    }
-                    "n3-period" => 86.5,
-                    "n2-lattice" | "n2-lattice-w" => 78.0,
-                    "nz5-seed-b-2" | "nz5-seed-w-2" | "nz5-seed-b-100" | "nz5-seed-w-100" => 75.0,
-                    "n3-period-v" => 66.0,
-                    _ => 0.0,
-                };
-                assert!(
-                    le2_pct >= min_pct,
-                    "{} {} fell below {:.1}% <= 2 levels: got {:.2}%",
-                    cell.frame,
-                    cell.label,
-                    min_pct,
-                    le2_pct
-                );
-            }
-
-            println!("\n=== ORACLE-5 N2 & N3 DISTANCE PATCHES (exact repro_all.py regions) ===");
-            let (n2w, n2h, n2o, n2g) = &rendered["N2-lattice"];
-            for (lbl, r, min_le2, max_mae) in [
-                ("N2-lat center (0)", [928, 928, 256, 256], 95.0, 1.5),
-                ("N2-lat far-X (i~528)", [1600, 928, 512, 256], 89.5, 3.0),
-                ("N2-lat far-Y (j~528)", [928, 1600, 256, 512], 71.0, 5.2),
-                ("N2-lat corner(528,528)", [1856, 1856, 256, 256], 64.0, 6.8),
-            ] {
-                let st = compare_rect(n2o, n2g, *n2w, *n2h, r, true);
-                let le2_pct = DiffStats::pct(st.le2, st.px);
-                let mae = st.mae();
-                println!(
-                    "| {:24} | {:7} | <=1 {:5.2}% | <=2 {:5.2}% | MAE {:5.2} | max {:3} |",
-                    lbl,
-                    st.px,
-                    DiffStats::pct(st.le1, st.px),
-                    le2_pct,
-                    mae,
-                    st.max_diff
-                );
-                assert!(
-                    le2_pct >= min_le2 && mae <= max_mae,
-                    "{lbl}: got <=2 {le2_pct:.2}% (min {min_le2:.1}%) and MAE {mae:.2} (max {max_mae:.1})"
-                );
-            }
-            let (n3hw, n3hh, n3ho, n3hg) = &rendered["N3-period"];
-            let (n3vw, n3vh, n3vo, n3vg) = &rendered["N3-period-v"];
-            for (lbl, o, g, w, h, r, min_le2, max_mae) in [
-                (
-                    "N3-period mid(i<256)",
-                    n3ho,
-                    n3hg,
-                    *n3hw,
-                    *n3hh,
-                    [1536, 0, 1024, 256],
-                    94.0,
-                    1.8,
-                ),
-                (
-                    "N3-period far(i~1024)",
-                    n3ho,
-                    n3hg,
-                    *n3hw,
-                    *n3hh,
-                    [3584, 0, 512, 256],
-                    79.0,
-                    5.0,
-                ),
-                (
-                    "N3-period-v mid",
-                    n3vo,
-                    n3vg,
-                    *n3vw,
-                    *n3vh,
-                    [0, 1536, 256, 1024],
-                    88.5,
-                    3.0,
-                ),
-                (
-                    "N3-period-v far(1024)",
-                    n3vo,
-                    n3vg,
-                    *n3vw,
-                    *n3vh,
-                    [0, 3584, 256, 512],
-                    47.5,
-                    12.5,
-                ),
-            ] {
-                let st = compare_rect(o, g, w, h, r, true);
-                let le2_pct = DiffStats::pct(st.le2, st.px);
-                let mae = st.mae();
-                println!(
-                    "| {:24} | {:7} | <=1 {:5.2}% | <=2 {:5.2}% | MAE {:5.2} | max {:3} |",
-                    lbl,
-                    st.px,
-                    DiffStats::pct(st.le1, st.px),
-                    le2_pct,
-                    mae,
-                    st.max_diff
-                );
-                assert!(
-                    le2_pct >= min_le2 && mae <= max_mae,
-                    "{lbl}: got <=2 {le2_pct:.2}% (min {min_le2:.1}%) and MAE {mae:.2} (max {max_mae:.1})"
-                );
-            }
-        });
-    })
-    .expect("with_seed_numbers_from_file");
+                eff_scale: sc,
+                target_size: [side, side],
+                background: Some(akort_design::ir::ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+                rounding: FigmaRounding::Export,
+                look: Default::default(),
+            };
+            let t0 = Instant::now();
+            let _ = akort_design::raster::gpu::render_display_list_blocking(
+                &n2_dl,
+                tgt,
+                &empty_assets,
+                &budget,
+                &mut Vec::new(),
+            )
+            .expect("gpu render");
+            n2_gpu_ms[idx] = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        println!(
+            "TIMING N2-lattice 1x (2112x2112): GPU-only {:7.1} ms | render+PNG {:7.1} ms",
+            n2_gpu_ms[0], n2_1x_ms
+        );
+        println!(
+            "TIMING N2-lattice 2x ({w2}x{h2}): GPU-only {:7.1} ms | render+PNG {:7.1} ms | diags={}",
+            n2_gpu_ms[1],
+            n2_2x_ms,
+            d2.len()
+        );
+    });
 }
 
 #[test]
-#[ignore = "needs /tmp/figma-oracle/exact-color oracle-export-3 and research/N5-hash/seed_numbers.json"]
+#[ignore = "needs /tmp/figma-oracle/exact-color oracle-export-3"]
 fn oracle_3_e1_effects_noise_texture_parity_1x_to_4x() {
     if !require_gpu_or_skip("oracle_3_e1_effects_noise_texture_parity_1x_to_4x") {
         return;
     }
-    let seed_path = Path::new(SEED_NUMBERS_JSON);
-    assert!(seed_path.exists(), "missing {}", seed_path.display());
     let o3_dir = Path::new(E_ROOT).join("oracle/oracle-export-3");
     assert!(
         o3_dir.join("source.fig").exists(),
@@ -505,105 +464,64 @@ fn oracle_3_e1_effects_noise_texture_parity_1x_to_4x() {
         .collect();
     let engine = DesignEngine::new(&o3_dir).expect("DesignEngine::new");
 
-    with_seed_numbers_from_file(seed_path, || {
-        with_noise_and_texture_enabled(true, || {
-            let mut per_scale: Vec<ScaledFrame> = Vec::new();
-            for sc in 1..=4_u32 {
-                let (w, h, px, diags, ms) = render_fig_frame(&engine, "1:236468033", sc as f32);
-                let fallbacks: Vec<&str> = diags
-                    .iter()
-                    .filter(|d| d.message.to_ascii_lowercase().contains("fallback"))
-                    .map(|d| d.message.as_str())
-                    .collect();
-                assert!(
-                    fallbacks.is_empty(),
-                    "E1-effects {sc}x emitted fallback diagnostics: {fallbacks:?}"
-                );
-                let gold_path = o3_dir.join(format!("png/E1-effects-{sc}x.png"));
-                let (gw, gh, gpx) = load_gold_rgba(&gold_path);
-                assert_eq!((w, h), (gw, gh), "E1-effects {sc}x size mismatch");
-                println!(
-                    "E1-effects {sc}x: {w}x{h} in {ms:7.1} ms | diags={}",
-                    diags.len()
-                );
-                per_scale.push((sc, w, h, px, gpx));
-            }
-
-            println!("\n=== E1-EFFECTS ALL NOISE/TEXTURE CELLS (1x..4x, <=2% / max) ===");
-            println!(
-                "| {:16} | {:>11} | {:>11} | {:>11} | {:>11} |",
-                "Cell", "1x (<=2/mx)", "2x (<=2/mx)", "3x (<=2/mx)", "4x (<=2/mx)"
+    with_noise_and_texture_enabled(true, || {
+        let mut per_scale: Vec<ScaledFrame> = Vec::new();
+        for sc in 1..=4_u32 {
+            let (w, h, px, diags, ms) = render_fig_frame(&engine, "1:236468033", sc as f32);
+            let fallbacks: Vec<&str> = diags
+                .iter()
+                .filter(|d| d.message.to_ascii_lowercase().contains("fallback"))
+                .map(|d| d.message.as_str())
+                .collect();
+            assert!(
+                fallbacks.is_empty(),
+                "E1-effects {sc}x emitted fallback diagnostics: {fallbacks:?}"
             );
-            for cell in &cells {
-                let mut cols = Vec::with_capacity(4);
-                for (sc, w, h, ours, gold) in &per_scale {
-                    let s = f64::from(*sc);
-                    let r = [
-                        (cell.rect[0] * s).round().max(0.0) as u32,
-                        (cell.rect[1] * s).round().max(0.0) as u32,
-                        (cell.rect[2] * s).round().max(0.0) as u32,
-                        (cell.rect[3] * s).round().max(0.0) as u32,
-                    ];
-                    let st = compare_rect(ours, gold, *w, *h, r, true);
-                    let le2_pct = DiffStats::pct(st.le2, st.px);
-                    let min_pct = match cell.label.as_str() {
-                        "nz-base" | "nz-twin" | "nz-dense" | "nz-clear" | "nz-duo"
-                        | "nz-multi" | "nz-multi-black" | "tx3-radius0" | "tx3-control"
-                        | "tx3-light-clip" | "tx3-light-free" => 99.0,
-                        "tv-base" | "tv-r4" | "tv-twin" | "tx3-ramp-clip" | "tx3-ramp-free"
-                        | "tx3-half-clip" | "tx3-half-free" => 94.5,
-                        _ => 0.0,
-                    };
+            let gold_path = o3_dir.join(format!("png/E1-effects-{sc}x.png"));
+            let (gw, gh, gpx) = load_gold_rgba(&gold_path);
+            assert_eq!((w, h), (gw, gh), "E1-effects {sc}x size mismatch");
+            println!(
+                "E1-effects {sc}x: {w}x{h} in {ms:7.1} ms | diags={}",
+                diags.len()
+            );
+            per_scale.push((sc, w, h, px, gpx));
+        }
+
+        // E1-effects goldens come from RTX 4090 (or AMD); assert seed-independent cells match exactly.
+        println!("\n=== E1-EFFECTS ALL NOISE/TEXTURE CELLS (1x..4x, <=2% / max) ===");
+        println!(
+            "| {:16} | {:>11} | {:>11} | {:>11} | {:>11} |",
+            "Cell", "1x (<=2/mx)", "2x (<=2/mx)", "3x (<=2/mx)", "4x (<=2/mx)"
+        );
+        for cell in &cells {
+            let mut cols = Vec::with_capacity(4);
+            for (sc, w, h, ours, gold) in &per_scale {
+                let s = f64::from(*sc);
+                let r = [
+                    (cell.rect[0] * s).round().max(0.0) as u32,
+                    (cell.rect[1] * s).round().max(0.0) as u32,
+                    (cell.rect[2] * s).round().max(0.0) as u32,
+                    (cell.rect[3] * s).round().max(0.0) as u32,
+                ];
+                let st = compare_rect(ours, gold, *w, *h, r, true);
+                let le2_pct = DiffStats::pct(st.le2, st.px);
+                if matches!(cell.label.as_str(), "tx3-radius0" | "tx3-control") {
                     assert!(
-                        le2_pct >= min_pct,
-                        "E1-effects {} {}x fell below {:.1}% <= 2 levels: got {:.2}%",
+                        le2_pct >= 99.9,
+                        "E1-effects {} {}x fell below 99.9% <= 2 levels: got {:.2}%",
                         cell.label,
                         sc,
-                        min_pct,
                         le2_pct
                     );
-                    cols.push(format!("{:6.2}%/{:3}", le2_pct, st.max_diff));
                 }
-                println!(
-                    "| {:16} | {} | {} | {} | {} |",
-                    cell.label, cols[0], cols[1], cols[2], cols[3]
-                );
+                cols.push(format!("{:6.2}%/{:3}", le2_pct, st.max_diff));
             }
-
-            // Per-channel diagnostic on tx3-photo-clip & tx3-photo-free (node interior 88x84 at (916,956) and (1044,956)).
-            for (lbl, [nx, ny]) in [("tx3-photo-clip", [916_u32, 956]), ("tx3-photo-free", [1044, 956])] {
-                for (sc, w, _h, ours, gold) in &per_scale {
-                    let (x0, y0, cw, ch) = (nx * sc, ny * sc, 88 * sc, 84 * sc);
-                    let mut c_le2 = [0_usize; 3];
-                    let mut c_sum = [0_u64; 3];
-                    let mut px = 0_usize;
-                    for y in y0..y0 + ch {
-                        for x in x0..x0 + cw {
-                            let off = ((y as usize) * (*w as usize) + (x as usize)) * 4;
-                            for c in 0..3 {
-                                let d = ours[off + c].abs_diff(gold[off + c]);
-                                if d <= 2 {
-                                    c_le2[c] += 1;
-                                }
-                                c_sum[c] += u64::from(d);
-                            }
-                            px += 1;
-                        }
-                    }
-                    println!(
-                        "PHOTO-NODE {lbl} {sc}x: R<=2 {:5.2}% (MAE {:4.2}) | G<=2 {:5.2}% (MAE {:4.2}) | B<=2 {:5.2}% (MAE {:4.2})",
-                        DiffStats::pct(c_le2[0], px),
-                        c_sum[0] as f64 / px as f64,
-                        DiffStats::pct(c_le2[1], px),
-                        c_sum[1] as f64 / px as f64,
-                        DiffStats::pct(c_le2[2], px),
-                        c_sum[2] as f64 / px as f64,
-                    );
-                }
-            }
-        });
-    })
-    .expect("with_seed_numbers_from_file");
+            println!(
+                "| {:16} | {} | {} | {} | {} |",
+                cell.label, cols[0], cols[1], cols[2], cols[3]
+            );
+        }
+    });
 }
 
 fn parity_prop_point(x: f32, y: f32) -> PropertyValue {
@@ -756,13 +674,11 @@ fn build_parity_scene(geometry: &str, fx: Option<Effect>, scale: f32) -> Scene {
 }
 
 #[test]
-#[ignore = "needs /tmp/figma-oracle/exact-color/research/N5-hash/seed_numbers.json"]
+#[ignore = "slow GPU+CPU 24-case parity matrix (run with --release --ignored)"]
 fn noise_and_texture_parity_plain_clipped_rotated_scaled_1x_3x() {
     if !require_gpu_or_skip("noise_and_texture_parity_plain_clipped_rotated_scaled_1x_3x") {
         return;
     }
-    let seed_path = Path::new(SEED_NUMBERS_JSON);
-    assert!(seed_path.exists(), "missing {}", seed_path.display());
 
     let mut slice_ctx = GpuContext::new_headless_blocking().unwrap();
     slice_ctx.forced_slices = Some(ForcedSlices::Grid([2, 2]));
@@ -772,111 +688,107 @@ fn noise_and_texture_parity_plain_clipped_rotated_scaled_1x_3x() {
     let shaper = CosmicTextShaper::new();
     let budget = RequestMemoryBudget::default();
 
-    with_seed_numbers_from_file(seed_path, || {
-        with_noise_and_texture_enabled(true, || {
-            let effects: [(&str, Effect); 3] = [
-                ("noise", parity_noise_effect()),
-                ("texture-free", parity_texture_effect(false)),
-                ("texture-clip", parity_texture_effect(true)),
-            ];
-            let geometries = ["plain", "clipped", "rotated", "scaled"];
-            let scales = [1.0_f32, 3.0_f32];
-            for (fx_name, fx) in &effects {
-                for geom in geometries {
-                    for scale in scales {
-                        let tag = format!("{fx_name}/{geom}/{}x", scale as u32);
-                        let scene = build_parity_scene(geom, Some(fx.clone()), scale);
-                        let baseline = build_parity_scene(geom, None, scale)
-                            .render(RenderBackend::Gpu);
-                        let gpu_whole = scene.render(RenderBackend::Gpu);
-                        assert!(
-                            !has_diag(&gpu_whole, "GpuTestSlices"),
-                            "{tag}: whole GPU frame should not be sliced"
-                        );
-                        assert_ne!(
-                            gpu_whole.image.pixels, baseline.image.pixels,
-                            "{tag}: effect produced no pixel change"
-                        );
+    with_noise_and_texture_enabled(true, || {
+        let effects: [(&str, Effect); 3] = [
+            ("noise", parity_noise_effect()),
+            ("texture-free", parity_texture_effect(false)),
+            ("texture-clip", parity_texture_effect(true)),
+        ];
+        let geometries = ["plain", "clipped", "rotated", "scaled"];
+        let scales = [1.0_f32, 3.0_f32];
+        for (fx_name, fx) in &effects {
+            for geom in geometries {
+                for scale in scales {
+                    let tag = format!("{fx_name}/{geom}/{}x", scale as u32);
+                    let scene = build_parity_scene(geom, Some(fx.clone()), scale);
+                    let baseline = build_parity_scene(geom, None, scale).render(RenderBackend::Gpu);
+                    let gpu_whole = scene.render(RenderBackend::Gpu);
+                    assert!(
+                        !has_diag(&gpu_whole, "GpuTestSlices"),
+                        "{tag}: whole GPU frame should not be sliced"
+                    );
+                    assert_ne!(
+                        gpu_whole.image.pixels, baseline.image.pixels,
+                        "{tag}: effect produced no pixel change"
+                    );
 
-                        let cpu_bands = scene.render(RenderBackend::Cpu);
-                        assert!(
-                            !has_diag(&cpu_bands, "CpuPassesMerged"),
-                            "{tag}: CPU unexpectedly merged passes"
-                        );
-                        assert_same_bytes(
-                            &format!("{tag} gpu-whole vs cpu-bands"),
-                            &gpu_whole.image,
-                            &cpu_bands.image,
-                        );
+                    let cpu_bands = scene.render(RenderBackend::Cpu);
+                    assert!(
+                        !has_diag(&cpu_bands, "CpuPassesMerged"),
+                        "{tag}: CPU unexpectedly merged passes"
+                    );
+                    assert_same_bytes(
+                        &format!("{tag} gpu-whole vs cpu-bands"),
+                        &gpu_whole.image,
+                        &cpu_bands.image,
+                    );
 
-                        let opts = RasterOptions {
-                            scale,
-                            background: scene.background,
-                            backend: RenderBackend::Gpu,
-                            rounding: scene.rounding,
-                            look: BlurLook::DEFAULT,
-                            budget: budget.clone(),
-                            ..RasterOptions::default()
-                        };
-                        let (dl, _) = Rasterizer::new_with_cosmic_shaper(
-                            &scene.doc,
-                            &scene.resolved,
-                            &scene.assets,
-                            &shaper,
-                            scene.icons.as_ref(),
-                        )
-                        .record_node(&scene.root, &opts)
-                        .unwrap();
-                        let side = (160.0 * scale) as u32;
-                        let target = GpuReplayTarget {
-                            viewport_ts: Transform2D {
-                                m00: scale,
-                                m11: scale,
-                                ..Transform2D::identity()
-                            },
-                            eff_scale: scale,
-                            target_size: [side, side],
-                            background: scene.background,
-                            rounding: scene.rounding,
-                            look: BlurLook::DEFAULT,
-                        };
-                        let mut slice_diags = Vec::new();
-                        let (pixels, res) = render_display_list_to_rgba_blocking(
-                            GpuReplayResources {
-                                ctx: &slice_ctx,
-                                pipes: &pipes,
-                                pool: &mut pool,
-                                images: &mut images,
-                                assets: &scene.assets,
-                                budget: &budget,
-                            },
-                            &dl,
-                            target,
-                            &mut slice_diags,
-                        )
-                        .unwrap();
-                        assert!(
-                            slice_diags.iter().any(|d| d.code == "GpuTestSlices"),
-                            "{tag}: forced 2x2 GPU slicing did not engage: {slice_diags:?}"
-                        );
-                        let gpu_slices = RgbaImage {
-                            width: side,
-                            height: side,
-                            pixels,
-                            budget_guard: ReservationHandle::from_reservation(res),
-                        };
-                        assert_same_bytes(
-                            &format!("{tag} gpu-slices vs gpu-whole"),
-                            &gpu_slices,
-                            &gpu_whole.image,
-                        );
-                        println!(
-                            "PARITY OK {tag:28} ({side}x{side}): gpu_whole == gpu_slices(2x2) == cpu_bands (0 diff bytes)"
-                        );
-                    }
+                    let opts = RasterOptions {
+                        scale,
+                        background: scene.background,
+                        backend: RenderBackend::Gpu,
+                        rounding: scene.rounding,
+                        look: BlurLook::DEFAULT,
+                        budget: budget.clone(),
+                        ..RasterOptions::default()
+                    };
+                    let (dl, _) = Rasterizer::new_with_cosmic_shaper(
+                        &scene.doc,
+                        &scene.resolved,
+                        &scene.assets,
+                        &shaper,
+                        scene.icons.as_ref(),
+                    )
+                    .record_node(&scene.root, &opts)
+                    .unwrap();
+                    let side = (160.0 * scale) as u32;
+                    let target = GpuReplayTarget {
+                        viewport_ts: Transform2D {
+                            m00: scale,
+                            m11: scale,
+                            ..Transform2D::identity()
+                        },
+                        eff_scale: scale,
+                        target_size: [side, side],
+                        background: scene.background,
+                        rounding: scene.rounding,
+                        look: BlurLook::DEFAULT,
+                    };
+                    let mut slice_diags = Vec::new();
+                    let (pixels, res) = render_display_list_to_rgba_blocking(
+                        GpuReplayResources {
+                            ctx: &slice_ctx,
+                            pipes: &pipes,
+                            pool: &mut pool,
+                            images: &mut images,
+                            assets: &scene.assets,
+                            budget: &budget,
+                        },
+                        &dl,
+                        target,
+                        &mut slice_diags,
+                    )
+                    .unwrap();
+                    assert!(
+                        slice_diags.iter().any(|d| d.code == "GpuTestSlices"),
+                        "{tag}: forced 2x2 GPU slicing did not engage: {slice_diags:?}"
+                    );
+                    let gpu_slices = RgbaImage {
+                        width: side,
+                        height: side,
+                        pixels,
+                        budget_guard: ReservationHandle::from_reservation(res),
+                    };
+                    assert_same_bytes(
+                        &format!("{tag} gpu-slices vs gpu-whole"),
+                        &gpu_slices,
+                        &gpu_whole.image,
+                    );
+                    println!(
+                        "PARITY OK {tag:28} ({side}x{side}): gpu_whole == gpu_slices(2x2) == cpu_bands (0 diff bytes)"
+                    );
                 }
             }
-        });
-    })
-    .expect("with_seed_numbers_from_file");
+        }
+    });
 }

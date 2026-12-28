@@ -93,7 +93,7 @@ impl FrameEntry {
     /// Verifies magic, version, SHA-256 checksum, section lengths, and head invariants before accepting `bytes`.
     pub(crate) fn parse(
         bytes: Vec<u8>,
-        charge: MemoryReservation,
+        mut charge: MemoryReservation,
     ) -> Result<Self, ListDecodeError> {
         if bytes.len() > MAX_LIST_ENTRY_BYTES {
             return Err(ListDecodeError::Limit(DesignError::LimitExceeded {
@@ -158,7 +158,7 @@ impl FrameEntry {
         }
 
         let mut reader = Reader::new(&bytes[HEADER_BYTES..head_end]);
-        let head = decode_head(&mut reader)?;
+        let head = decode_head(&mut reader, &mut charge)?;
         reader.finish()?;
         validate_entry_head(&head)?;
 
@@ -562,22 +562,60 @@ fn encode_head(head: &EntryHead, out: &mut Writer<'_>) -> Result<(), ListEncodeE
     Ok(())
 }
 
-fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
+fn charge_extra(charge: &mut MemoryReservation, extra: usize) -> Result<(), ListDecodeError> {
+    if extra == 0 {
+        return Ok(());
+    }
+    let next = charge.bytes().checked_add(extra).ok_or_else(|| {
+        ListDecodeError::Limit(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: u64::MAX,
+        })
+    })?;
+    charge.resize(next).map_err(ListDecodeError::Limit)
+}
+
+fn charge_vec<T>(charge: &mut MemoryReservation, count: usize) -> Result<(), ListDecodeError> {
+    let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+        ListDecodeError::Limit(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: u64::MAX,
+        })
+    })?;
+    charge_extra(charge, bytes)
+}
+
+fn read_charged_string(
+    r: &mut Reader<'_>,
+    charge: &mut MemoryReservation,
+) -> Result<String, ListDecodeError> {
+    let slice = r.read_str_slice()?;
+    charge_extra(charge, slice.len())?;
+    Ok(slice.to_owned())
+}
+
+fn decode_head(
+    r: &mut Reader<'_>,
+    charge: &mut MemoryReservation,
+) -> Result<EntryHead, ListDecodeError> {
     let key: [u8; 32] = r.read_array::<32>()?;
 
     let dep_count = r.read_count(6)?;
+    charge_vec::<Dependency>(charge, dep_count)?;
     let mut dependencies = Vec::with_capacity(dep_count);
     for _ in 0..dep_count {
-        let path = r.read_str_slice()?.to_owned();
+        let path = read_charged_string(r, charge)?;
         let tag_at = r.pos();
         let state = match r.read_u8()? {
             0 => DependencyState::Exists(r.read_bool()?),
             1 => DependencyState::Content {
                 len: r.read_u64()?,
-                sha256: r.read_str_slice()?.to_owned(),
+                sha256: read_charged_string(r, charge)?,
             },
             2 => {
-                let sha256 = r.read_str_slice()?.to_owned();
+                let sha256 = read_charged_string(r, charge)?;
                 let cap_at = r.pos();
                 let raw_cap = r.read_u64()?;
                 let cap = usize::try_from(raw_cap).map_err(|_| ListDecodeError::Invalid {
@@ -596,14 +634,15 @@ fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
         dependencies.push(Dependency { path, state });
     }
 
-    let container = r.read_str_slice()?.to_owned();
+    let container = read_charged_string(r, charge)?;
 
     let image_count = r.read_count(6)?;
+    charge_vec::<StoredImage>(charge, image_count)?;
     let mut images = Vec::with_capacity(image_count);
     for _ in 0..image_count {
-        let key = r.read_str_slice()?.to_owned();
+        let key = read_charged_string(r, charge)?;
         let entry = r.read_opt(|r| {
-            let name = r.read_str_slice()?.to_owned();
+            let name = read_charged_string(r, charge)?;
             let method = r.read_u16()?;
             let crc32 = r.read_u32()?;
             let compressed_size = r.read_u64()?;
@@ -619,7 +658,7 @@ fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
                 bytes: start..end,
             })
         })?;
-        let thumbnail = r.read_opt(|r| Ok(r.read_str_slice()?.to_owned()))?;
+        let thumbnail = r.read_opt(|r| read_charged_string(r, charge))?;
         images.push(StoredImage {
             key,
             entry,
@@ -627,7 +666,7 @@ fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
         });
     }
 
-    let emoji_fonts = r.read_opt(|r| Ok(r.read_str_slice()?.to_owned()))?;
+    let emoji_fonts = r.read_opt(|r| read_charged_string(r, charge))?;
 
     let size = r.read_f32_2()?;
     let background = r.read_opt(|r| {
@@ -655,11 +694,13 @@ fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
     };
 
     let crumb_count = r.read_count(10)?;
+    charge_vec::<NodeCrumb>(charge, crumb_count)?;
     let mut outside = Vec::with_capacity(crumb_count);
     for _ in 0..crumb_count {
-        let node_id = NodeId::new(r.read_str_slice()?);
-        let occurrence_id = r.read_opt(|r| Ok(OccurrenceId::new(r.read_str_slice()?)))?;
-        let name = r.read_str_slice()?.to_owned();
+        let node_id = NodeId::new(read_charged_string(r, charge)?);
+        let occurrence_id =
+            r.read_opt(|r| Ok(OccurrenceId::new(read_charged_string(r, charge)?)))?;
+        let name = read_charged_string(r, charge)?;
         let kind = read_node_kind(r)?;
         outside.push(NodeCrumb {
             node_id,
@@ -669,8 +710,8 @@ fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
         });
     }
 
-    let art_path = r.read_str_slice()?.to_owned();
-    let art_sha = r.read_str_slice()?.to_owned();
+    let art_path = read_charged_string(r, charge)?;
+    let art_sha = read_charged_string(r, charge)?;
     let len_at = r.pos();
     let raw_bytes_len = r.read_u64()?;
     let bytes_len = usize::try_from(raw_bytes_len).map_err(|_| ListDecodeError::Invalid {
@@ -686,11 +727,12 @@ fn decode_head(r: &mut Reader<'_>) -> Result<EntryHead, ListDecodeError> {
     };
 
     let diag_count = r.read_count(9)?;
+    charge_vec::<CapabilityDiagnostic>(charge, diag_count)?;
     let mut load_diagnostics = Vec::with_capacity(diag_count);
     for _ in 0..diag_count {
-        let code = r.read_str_slice()?.to_owned();
-        let node_id = r.read_opt(|r| Ok(r.read_str_slice()?.to_owned()))?;
-        let message = r.read_str_slice()?.to_owned();
+        let code = read_charged_string(r, charge)?;
+        let node_id = r.read_opt(|r| read_charged_string(r, charge))?;
+        let message = read_charged_string(r, charge)?;
         load_diagnostics.push(CapabilityDiagnostic {
             code,
             node_id,

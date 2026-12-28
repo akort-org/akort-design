@@ -465,3 +465,90 @@ fn list_entry_deduplicates_identical_image_ranges_and_rejects_overlaps_and_bad_h
         Err(EntryBuildError::InvalidHead("frame size"))
     ));
 }
+
+#[test]
+fn parse_charges_decoded_head_rows_and_strings_to_metadata_budget() {
+    let build_budget = RequestMemoryBudget::new(16 * 1024 * 1024);
+    let head = sample_head(1024);
+    let built = FrameEntry::assemble(head.clone(), b"", b"", &build_budget).unwrap();
+    let raw = built.bytes().to_vec();
+
+    // Exact room for raw bytes only must fail before decode_head allocates rows and strings.
+    let raw_only = RequestMemoryBudget::new(raw.len());
+    let charge = raw_only.try_reserve(raw.len()).unwrap();
+    let err = FrameEntry::parse(raw.clone(), charge).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ListDecodeError::Limit(DesignError::LimitExceeded { .. })
+        ),
+        "expected metadata limit error, got {err:?}"
+    );
+    assert_eq!(raw_only.current_bytes(), 0);
+
+    // Measure exact live charge on a generous budget, then test exact cap and cap - 1.
+    let generous = RequestMemoryBudget::new(16 * 1024 * 1024);
+    let parsed = FrameEntry::parse(raw.clone(), generous.try_reserve(raw.len()).unwrap()).unwrap();
+    let total_charged = generous.current_bytes();
+    let expected_head_bytes = head.dependencies.len() * std::mem::size_of::<Dependency>()
+        + head.images.len() * std::mem::size_of::<StoredImage>()
+        + head.outside.len() * std::mem::size_of::<NodeCrumb>()
+        + head.load_diagnostics.len() * std::mem::size_of::<CapabilityDiagnostic>()
+        + head
+            .dependencies
+            .iter()
+            .map(|d| {
+                d.path.len()
+                    + match &d.state {
+                        DependencyState::Exists(_) => 0,
+                        DependencyState::Content { sha256, .. }
+                        | DependencyState::Listing { sha256, .. } => sha256.len(),
+                    }
+            })
+            .sum::<usize>()
+        + head.container.len()
+        + head
+            .images
+            .iter()
+            .map(|i| {
+                i.key.len()
+                    + i.entry.as_ref().map_or(0, |e| e.name.len())
+                    + i.thumbnail.as_ref().map_or(0, String::len)
+            })
+            .sum::<usize>()
+        + head.emoji_fonts.as_ref().map_or(0, String::len)
+        + head
+            .outside
+            .iter()
+            .map(|c| {
+                c.node_id.as_str().len()
+                    + c.occurrence_id.as_ref().map_or(0, |o| o.as_str().len())
+                    + c.name.len()
+            })
+            .sum::<usize>()
+        + head.artifact.path.len()
+        + head.artifact.sha256.len()
+        + head
+            .load_diagnostics
+            .iter()
+            .map(|d| d.code.len() + d.node_id.as_ref().map_or(0, String::len) + d.message.len())
+            .sum::<usize>();
+    assert_eq!(total_charged, raw.len() + expected_head_bytes);
+    drop(parsed);
+    assert_eq!(generous.current_bytes(), 0);
+
+    let one_short = RequestMemoryBudget::new(total_charged - 1);
+    let err =
+        FrameEntry::parse(raw.clone(), one_short.try_reserve(raw.len()).unwrap()).unwrap_err();
+    assert!(matches!(
+        err,
+        ListDecodeError::Limit(DesignError::LimitExceeded { .. })
+    ));
+    assert_eq!(one_short.current_bytes(), 0);
+
+    let exact = RequestMemoryBudget::new(total_charged);
+    let parsed = FrameEntry::parse(raw.clone(), exact.try_reserve(raw.len()).unwrap()).unwrap();
+    assert_eq!(exact.current_bytes(), total_charged);
+    drop(parsed);
+    assert_eq!(exact.current_bytes(), 0);
+}

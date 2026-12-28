@@ -9,16 +9,16 @@
 
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "akort-design";
-  version = "1.0.0";
+  version = "1.1.0";
 
   src = fetchFromGitHub {
     owner = "akort-org";
     repo = "akort-design";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-M7jrQhouPw+y+Qu+ntczhF0Yy4udJgix6MTMQV+znZs=";
+    hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
   };
 
-  cargoHash = "sha256-D3v63HODm8vC7uvn6Rbk615YFxwrFGkbKvdjcTSkac4=";
+  cargoHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
   nativeCheckInputs = [ noto-fonts-color-emoji ];
 

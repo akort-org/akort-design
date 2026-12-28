@@ -2,7 +2,7 @@
 
 Standalone pure-Rust headless UI design engine, `.akdesign` DSL compiler, lossless binary `.fig` importer/exporter, deterministic GPU (`wgpu`/WGSL) and CPU rasterizer + SVG renderer, linter, visual/structural diff engine, Git VCS toolkit, and read-only Figma-compatible MCP server.
 
-## Figma Render Parity (`v1.0.0`)
+## Figma Render Parity (`v1.1.0`)
 
 Measured strictly at **`--threshold 0 --no-ignore-aa`** (exact straight-RGBA bytes, **zero pixel masks**) against Figma desktop exports across six real-world design systems (`2,614` clean screens, `1,006,969,395` pixels):
 
@@ -18,14 +18,16 @@ Measured strictly at **`--threshold 0 --no-ignore-aa`** (exact straight-RGBA byt
 
 - **Excluded external-source screens (not in the clean table above):** `62` screens (`71,193` masked px) are excluded solely because of non-reproducible external inputs: `5` screens with Apple-proprietary emoji artwork (vs bundled Noto emoji: `1` Vesuvite, `4` SDS) and `57` screens whose stored `.fig` `derivedTextData` is stale and silently re-kerned/re-wrapped by Figma at export (`54` Material 3, `3` SDS). `240` additional SDS targets whose reference PNGs came from Figma's REST API rather than desktop Export are tracked separately.
 - **Cross-hardware byte determinism:** **NVIDIA RTX 4090**, **AMD RADV (Ryzen iGPU)**, and the **pure CPU** renderer produce **`0` differing straight-RGBA bytes** across all `3,092 / 3,092` real screens, calibration sheets, and stress sheets.
-- **Remaining `12,465` pixels:** Roughly half come from Figma-side GPU/float artifacts (including un-cleared GPU scratch-texture leaks on outer shadow rows, `r=3` lattice blur ties, and `f32` Loop-Blinn cubic cancellation on DashStack), with the remainder split across round-clip glass outer edges, two focused Material 3 chips, and scattered single-pixel AA/corner bytes.
+- **Remaining `12,465` pixels (`6,806` Figma-side / `5,659` remaining):**
+  - **Figma's own bugs & GPU float artifacts (`6,806` px):** `3,370` px DashStack `f32` Loop-Blinn cubic cancellation noise, `2,713` px Material 3 GPU `r=3` lattice blur tie-breaking, and `723` px from Figma's un-cleared GPU scratch-texture leak on outer shadow rows.
+  - **Remaining renderer differences (`5,659` px):** `2,436` px SDS round-clip glass outer edges, `672` px two focused Material 3 chips, and `2,551` px scattered single-pixel edge/corner bytes across `1,006,969,395` pixels.
 
-### Newer Figma Effects (`v1.0.0`)
+### Newer Figma Effects (`v1.1.0`)
 
 All newer Figma effect payloads survive `.fig ↔ .akdesign` import and compilation losslessly. Every unsupported or approximate case emits an explicit structured diagnostic (no silent fallbacks):
 
 - **Rendered:** Liquid Glass (rounded rectangles), variable-width strokes (straight lines, curves, closed paths, inside alignment), progressive blur (upright layers), and wavering/dynamic strokes (`mt19937` PRNG seeded from `strokeSeed`).
-- **Preserved with warning (not yet rendered):** Noise and Texture effects stay switched off in `v1.0.0` (awaiting full seed-derivation rules) and emit explicit diagnostics when encountered; glass on ellipses/stars, rotated progressive blurs, round caps on thinning variable-width strokes, and very fine wavering steps also emit explicit warnings.
+- **Preserved with warning (not yet rendered):** Noise and Texture effects stay switched off in `v1.1.0` (awaiting full seed-derivation rules) and emit explicit diagnostics when encountered; glass on ellipses/stars, rotated progressive blurs, round caps on thinning variable-width strokes, and very fine wavering steps also emit explicit warnings.
 
 ### Lossless `.fig ↔ .akdesign` Round-Tripping
 
@@ -88,7 +90,7 @@ nix profile install github:akort-org/akort-design
 Download `akort-design_<VERSION>-1_<amd64|arm64>.deb` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
 
 ```bash
-VERSION=1.0.0 # the release you downloaded
+VERSION=1.1.0 # the release you downloaded
 sudo apt install "./akort-design_${VERSION}-1_amd64.deb"
 ```
 
@@ -97,7 +99,7 @@ sudo apt install "./akort-design_${VERSION}-1_amd64.deb"
 Download `akort-design-<VERSION>-1.<x86_64|aarch64>.rpm` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
 
 ```bash
-VERSION=1.0.0 # the release you downloaded
+VERSION=1.1.0 # the release you downloaded
 sudo dnf install "./akort-design-${VERSION}-1.x86_64.rpm"
 # openSUSE:
 sudo zypper install "./akort-design-${VERSION}-1.x86_64.rpm"
@@ -105,7 +107,7 @@ sudo zypper install "./akort-design-${VERSION}-1.x86_64.rpm"
 
 ### Alpine / Gentoo / Void
 
-Package definitions live in [packaging/](packaging/) ([APKBUILD](packaging/alpine/APKBUILD), [ebuild](packaging/gentoo/akort-design-1.0.0.ebuild), [Void template](packaging/void/template)) and are not yet in the official repositories. See [packaging/README.md](packaging/README.md) for current toolchain status and maintainer instructions.
+Package definitions live in [packaging/](packaging/) ([APKBUILD](packaging/alpine/APKBUILD), [ebuild](packaging/gentoo/akort-design-1.1.0.ebuild), [Void template](packaging/void/template)) and are not yet in the official repositories. See [packaging/README.md](packaging/README.md) for current toolchain status and maintainer instructions.
 
 ### Shell Installer (`curl`)
 
@@ -121,7 +123,7 @@ less install.sh
 sh install.sh
 
 # Pin a specific version
-curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | sh -s -- --version 1.0.0
+curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | sh -s -- --version 1.1.0
 
 # Override target to the static CPU-only musl build (e.g., on glibc < 2.35)
 curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | \
@@ -135,10 +137,10 @@ Add `akort-design` to `Cargo.toml`:
 ```toml
 [dependencies]
 # Default: GPU (wgpu/WGSL) + CPU + SVG
-akort-design = "1.0.0"
+akort-design = "1.1.0"
 
 # CPU + SVG only (no wgpu dependency)
-# akort-design = { version = "1.0.0", default-features = false }
+# akort-design = { version = "1.1.0", default-features = false }
 ```
 
 Minimal prelude example:
@@ -229,8 +231,10 @@ akort-design [--root DIR] [--json] [--large-file] <command> [options]
 
 Commands:
   check | build (compile) | import | sync-back | extract | tokens
-  fmt | lint | render (export) | diff | watch | mcp | parity | vcs
+  fmt | lint | icons | render (export) | diff | watch | mcp | parity | vcs
 ```
+
+> **Breaking `.akdesign` syntax change in `v1.1.0`:** `line-height` now strictly requires an explicit unit (`24px`, `155%`, or `auto`). Unitless values (e.g. `line-height=24` or `line-height=1.55`) fail loudly at parse time with a fix hint; existing `v1.0.0` `.akdesign` files using bare pixel line-heights need `px` added.
 
 ## Engineering & Security Guarantees
 

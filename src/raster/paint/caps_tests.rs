@@ -67,9 +67,10 @@ fn an_end_is_cut_along_the_sides_it_passes() {
     let path = pb.finish().unwrap();
     let cut = trim_ends(&path, |_| [12.0, 3.0]).unwrap();
     let bounds = cut.bounds();
+    let expected_y = (12.0_f32 * 12.0 - 10.0 * 10.0).sqrt();
     assert_near(
         [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()],
-        [10.0, 2.0, 10.0, 7.0],
+        [10.0, expected_y, 10.0, 7.0],
     );
 }
 
@@ -132,6 +133,45 @@ fn a_head_points_from_the_cut_to_the_tip() {
     };
     assert!((turn(StrokeCap::TriangleFilled) - 1.05).abs() < 0.05);
     assert!(turn(StrokeCap::Diamond).abs() < 0.01);
+}
+
+#[test]
+fn curved_head_cut_uses_euclidean_distance_from_tip() {
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 80.0);
+    pb.cubic_to(20.0, -20.0, 50.0, -20.0, 50.0, 40.0);
+    let path = pb.finish().unwrap();
+    let ends = line_ends(&path, 8.0, |_| [StrokeCap::TriangleArrow; 2]);
+    let [first, last] = ends[0].as_ref().unwrap();
+    let first_deg = first.outward[1].atan2(first.outward[0]).to_degrees();
+    let last_deg = last.outward[1].atan2(last.outward[0]).to_degrees();
+    assert!(
+        (first_deg - 103.6633).abs() < 0.002,
+        "first head angle {first_deg}"
+    );
+    assert!(
+        (last_deg - 80.0702).abs() < 0.002,
+        "last head angle {last_deg}"
+    );
+    let trimmed = line_between_heads(&path, StrokeCap::TriangleArrow, 8.0).unwrap();
+    let pts = trimmed.points();
+    let start_dist = (pts[0].x - 0.0).hypot(pts[0].y - 80.0);
+    let end = pts[pts.len() - 1];
+    let end_dist = (end.x - 50.0).hypot(end.y - 40.0);
+    assert!((start_dist - 36.0).abs() < 1e-3, "start dist {start_dist}");
+    assert!((end_dist - 36.0).abs() < 1e-3, "end dist {end_dist}");
+
+    let short = {
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        pb.cubic_to(2.0, 5.0, 4.0, 5.0, 6.0, 0.0);
+        pb.finish().unwrap()
+    };
+    assert!(line_between_heads(&short, StrokeCap::TriangleFilled, 4.0).is_none());
+    let short_ends = line_ends(&short, 4.0, |_| [StrokeCap::TriangleFilled; 2]);
+    let [s0, s1] = short_ends[0].as_ref().unwrap();
+    assert!(s0.outward[0].is_finite() && s0.outward[1].is_finite());
+    assert!(s1.outward[0].is_finite() && s1.outward[1].is_finite());
 }
 
 #[test]

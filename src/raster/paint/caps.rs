@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::f32::consts::FRAC_1_SQRT_2;
 
+use kurbo::{ParamCurve, PathSeg};
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Point, Stroke as SkiaStroke};
 
 use super::dashes::{Side, contours};
@@ -71,19 +72,30 @@ pub(crate) fn line_ends(
         }
         let end = |cap: StrokeCap, is_last: bool| {
             let cut = f64::from(CapShape::of(cap).line_end * weight);
-            // A hundredth of the weight gives the direction of the end itself.
-            let near = f64::from(weight * 0.01).min(whole);
-            let back = if cut > 0.0 && cut < whole { cut } else { near };
-            let place =
-                |length: f64| point_at(&sides, if is_last { whole - length } else { length });
-            let (tip, from) = (place(0.0), place(back));
             let side = if is_last { sides.last() } else { sides.first() };
-            let tangents = side.and_then(|side| ends_of(&side.segment().to_cubic()));
-            let outward = match tangents {
-                // The same direction as that of the line, whose corners the cap shares.
-                Some([_, end]) if cut <= 0.0 && is_last => end,
-                Some([start, _]) if cut <= 0.0 => -start,
-                _ => (tip - from).normalize(),
+            let tip = side.map_or(kurbo::Point::ZERO, |s| {
+                if is_last {
+                    s.segment().end()
+                } else {
+                    s.segment().start()
+                }
+            });
+            let outward = if cut > 0.0
+                && let Some((i, t)) = cut_from_end(&sides, cut, is_last)
+            {
+                (tip - sides[i].segment().eval(t)).normalize()
+            } else {
+                let tangents = side.and_then(|side| ends_of(&side.segment().to_cubic()));
+                match tangents {
+                    // The same direction as that of the line, whose corners the cap shares.
+                    Some([_, end]) if is_last => end,
+                    Some([start, _]) => -start,
+                    None => {
+                        let near = f64::from(weight * 0.01).min(whole);
+                        let from = point_at(&sides, if is_last { whole - near } else { near });
+                        (tip - from).normalize()
+                    }
+                }
             };
             LineEnd {
                 tip: Point::from_xy(tip.x as f32, tip.y as f32),
@@ -107,6 +119,87 @@ fn point_at(sides: &[Side], length: f64) -> kurbo::Point {
     kurbo::Point::ZERO
 }
 
+/// First point walking from an end where the subpath reaches Euclidean distance `cut` from that tip.
+fn cut_from_end(sides: &[Side], cut: f64, is_last: bool) -> Option<(usize, f64)> {
+    let last_side = sides.len().checked_sub(1)?;
+    if cut <= 0.0 {
+        return Some(if is_last { (last_side, 1.0) } else { (0, 0.0) });
+    }
+    let tip = if is_last {
+        sides[last_side].segment().end()
+    } else {
+        sides[0].segment().start()
+    };
+    let cut_sq = cut * cut;
+    for step in 0..sides.len() {
+        let i = if is_last { last_side - step } else { step };
+        if let Some(u) = segment_crosses_circle(sides[i].segment(), tip, cut_sq, is_last) {
+            return Some((i, if is_last { 1.0 - u } else { u }));
+        }
+    }
+    None
+}
+
+fn segment_crosses_circle(
+    seg: PathSeg,
+    tip: kurbo::Point,
+    cut_sq: f64,
+    reverse: bool,
+) -> Option<f64> {
+    let dist_sq = |p: kurbo::Point| (p - tip).hypot2();
+    let eval_u = |u: f64| seg.eval(if reverse { 1.0 - u } else { u });
+    if dist_sq(eval_u(0.0)) >= cut_sq {
+        return Some(0.0);
+    }
+    match seg {
+        PathSeg::Line(line) => {
+            let (a, b) = if reverse {
+                (line.p1, line.p0)
+            } else {
+                (line.p0, line.p1)
+            };
+            if dist_sq(b) < cut_sq {
+                return None;
+            }
+            let (d, v) = (b - a, a - tip);
+            let aa = d.hypot2();
+            if aa <= 0.0 {
+                return None;
+            }
+            let (bb, cc) = (v.dot(d), v.hypot2() - cut_sq);
+            let disc = (bb * bb - aa * cc).max(0.0);
+            Some(((-bb + disc.sqrt()) / aa).clamp(0.0, 1.0))
+        }
+        PathSeg::Quad(q) if [q.p0, q.p1, q.p2].into_iter().all(|p| dist_sq(p) < cut_sq) => None,
+        PathSeg::Cubic(c)
+            if [c.p0, c.p1, c.p2, c.p3]
+                .into_iter()
+                .all(|p| dist_sq(p) < cut_sq) =>
+        {
+            None
+        }
+        PathSeg::Quad(_) | PathSeg::Cubic(_) => {
+            const SAMPLES: u32 = 64;
+            for k in 1..=SAMPLES {
+                let hi = f64::from(k) / f64::from(SAMPLES);
+                if dist_sq(eval_u(hi)) >= cut_sq {
+                    let (mut lo, mut hi) = (f64::from(k - 1) / f64::from(SAMPLES), hi);
+                    for _ in 0..52 {
+                        let mid = 0.5 * (lo + hi);
+                        if dist_sq(eval_u(mid)) < cut_sq {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    return Some(0.5 * (lo + hi));
+                }
+            }
+            None
+        }
+    }
+}
+
 /// `path` as far as the heads of a stroke with one cap; `None` when they leave nothing of it.
 pub(crate) fn line_between_heads(
     path: &Path,
@@ -120,24 +213,38 @@ pub(crate) fn line_between_heads(
     trim_ends(path, |_| [end; 2]).map(Cow::Owned)
 }
 
-/// `path` without the given lengths at the start and the end of each open subpath, which `cut` gives by its number.
+/// `path` without the given Euclidean lengths at the start and the end of each open subpath.
 pub(crate) fn trim_ends(path: &Path, cut: impl Fn(usize) -> [f32; 2]) -> Option<Path> {
     let mut pb = PathBuilder::new();
     for (at, (sides, is_closed)) in contours(path).iter().enumerate() {
-        let [start, end] = if *is_closed { [0.0; 2] } else { cut(at) };
-        let whole: f64 = sides.iter().map(Side::length).sum();
-        let (from, to) = (f64::from(start), whole - f64::from(end));
-        let (mut passed, mut starts) = (0.0, true);
-        for side in sides {
-            let (first, last) = (from.max(passed), to.min(passed + side.length()));
-            if last > first {
-                side.push_between(first - passed, last - passed, starts, &mut pb);
+        if sides.is_empty() {
+            continue;
+        }
+        if *is_closed {
+            for (i, side) in sides.iter().enumerate() {
+                side.push_range(0.0, 1.0, i == 0, &mut pb);
+            }
+            pb.close();
+            continue;
+        }
+        let [start, end] = cut(at);
+        let Some((from_i, from_t)) = cut_from_end(sides, f64::from(start), false) else {
+            continue;
+        };
+        let Some((to_i, to_t)) = cut_from_end(sides, f64::from(end), true) else {
+            continue;
+        };
+        if from_i > to_i || (from_i == to_i && from_t >= to_t) {
+            continue;
+        }
+        let mut starts = true;
+        for (i, side) in sides.iter().enumerate().take(to_i + 1).skip(from_i) {
+            let a = if i == from_i { from_t } else { 0.0 };
+            let b = if i == to_i { to_t } else { 1.0 };
+            if b > a {
+                side.push_range(a, b, starts, &mut pb);
                 starts = false;
             }
-            passed += side.length();
-        }
-        if *is_closed && !starts {
-            pb.close();
         }
     }
     pb.finish()

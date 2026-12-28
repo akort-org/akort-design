@@ -20,6 +20,8 @@
 mod args;
 #[path = "akort_design/cmd_author/mod.rs"]
 mod cmd_author;
+#[path = "akort_design/cmd_icons.rs"]
+mod cmd_icons;
 #[path = "akort_design/cmd_parity.rs"]
 mod cmd_parity;
 #[path = "akort_design/cmd_vcs_mcp.rs"]
@@ -77,6 +79,7 @@ fn main() -> ExitCode {
             let json = cmd.json;
             let is_mcp = cmd.name == "mcp";
             let res = match cmd.name {
+                "icons" => cmd_icons::run_icons(&cmd),
                 "mcp"
                 | "parity"
                 | "vcs textconv"

@@ -255,6 +255,9 @@ const LUCIDE_ICONS: &[(&str, &str)] = &[
     ("zap", include_str!("../../assets/icons/zap.svg")),
 ];
 
+const MAX_DIAGNOSTIC_SUGGESTIONS: usize = 3;
+const MIN_CONTAINED_CHARS: usize = 3;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LucideIconResolver;
 
@@ -286,34 +289,70 @@ pub fn tint_svg_current_color(svg: &str, color_hex: &str) -> String {
 }
 
 pub fn suggest_icon_names(unknown: &str, limit: usize) -> Vec<&'static str> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let query = unknown.trim().to_ascii_lowercase();
+    let query = normalize_query(unknown);
     if query.is_empty() {
         return Vec::new();
     }
+    let names = LUCIDE_ICONS.iter().map(|(name, _)| *name);
+    rank_icon_names(&query, names, limit)
+}
 
-    let mut ranked: Vec<((u8, usize, &'static str), &'static str)> = LUCIDE_ICONS
-        .iter()
-        .map(|(name, _)| {
-            let dist = levenshtein(&query, name);
-            let tier = if *name == query {
+/// The `UnknownIconName` message; it only suggests icons that `icons` itself lists.
+pub(crate) fn unknown_icon_message(name: &str, icons: &dyn IconResolver) -> String {
+    let close = close_icon_names(name, icons.list_icons(), MAX_DIAGNOSTIC_SUGGESTIONS);
+    let hint = if close.is_empty() {
+        ".".to_owned()
+    } else {
+        format!("; did you mean: `{}`?", close.join("`, `"))
+    };
+    format!("unknown icon `{name}`{hint} Run `akort-design icons` to list all bundled icons.")
+}
+
+fn normalize_query(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn close_icon_names(unknown: &str, names: Vec<&'static str>, limit: usize) -> Vec<&'static str> {
+    let query = normalize_query(unknown);
+    let close = names.into_iter().filter(|name| is_close(&query, name));
+    rank_icon_names(&query, close, limit)
+}
+
+/// Close means that one name contains the other, or that at most a third of the characters differ.
+fn is_close(query: &str, name: &str) -> bool {
+    let name = &normalize_query(name);
+    let (query_len, name_len) = (query.chars().count(), name.chars().count());
+    let contained = query_len.min(name_len) >= MIN_CONTAINED_CHARS
+        && (name.contains(query) || query.contains(name));
+    let allowed = query_len.max(name_len) / 3;
+    contained
+        || query == name
+        || (query_len.abs_diff(name_len) <= allowed && levenshtein(query, name) <= allowed)
+}
+
+fn rank_icon_names(
+    query: &str,
+    names: impl Iterator<Item = &'static str>,
+    limit: usize,
+) -> Vec<&'static str> {
+    let mut ranked: Vec<(u8, usize, &'static str)> = names
+        .map(|name| {
+            let lower = normalize_query(name);
+            let tier = if lower == query {
                 0
-            } else if name.starts_with(&query) {
+            } else if lower.starts_with(query) {
                 1
-            } else if name.contains(&query) {
+            } else if lower.contains(query) {
                 2
             } else {
                 3
             };
-            ((tier, dist, *name), *name)
+            (tier, levenshtein(query, &lower), name)
         })
         .collect();
-
-    ranked.sort_by_key(|(key, _)| *key);
+    ranked.sort_unstable();
     ranked.truncate(limit);
-    ranked.into_iter().map(|(_, name)| name).collect()
+    ranked.into_iter().map(|(_, _, name)| name).collect()
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
@@ -331,4 +370,68 @@ fn levenshtein(a: &str, b: &str) -> usize {
     }
 
     prev[b_chars.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LucideIconResolver, close_icon_names, unknown_icon_message};
+    use crate::traits::IconResolver;
+
+    const LIST_HINT: &str = "Run `akort-design icons` to list all bundled icons.";
+
+    struct OnlyBell;
+
+    impl IconResolver for OnlyBell {
+        fn resolve_svg(&self, _name: &str) -> Option<&'static str> {
+            None
+        }
+
+        fn list_icons(&self) -> Vec<&'static str> {
+            vec!["bell"]
+        }
+    }
+
+    fn close(unknown: &str) -> Vec<&'static str> {
+        close_icon_names(unknown, LucideIconResolver.list_icons(), 3)
+    }
+
+    #[test]
+    fn typos_case_and_containment_are_close() {
+        for unknown in ["serch", "saerch", "Search", " search ", "search-icon"] {
+            assert_eq!(close(unknown).first(), Some(&"search"), "{unknown}");
+        }
+        let chevrons = close("chevron");
+        assert_eq!(chevrons.len(), 3);
+        assert!(chevrons.iter().all(|name| name.starts_with("chevron-")));
+    }
+
+    #[test]
+    fn nonsense_and_tiny_names_are_not_close() {
+        for unknown in ["", "  ", "q", "xq", "qqqqqqqq", "does-not-exist"] {
+            assert_eq!(close(unknown), Vec::<&str>::new(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn capitals_in_listed_names_do_not_hide_them() {
+        let listed = vec!["Home", "Bell"];
+        assert_eq!(close_icon_names("Hom", listed.clone(), 3), ["Home"]);
+        assert_eq!(close_icon_names("home", listed, 3), ["Home"]);
+    }
+
+    #[test]
+    fn message_suggests_only_icons_of_the_resolver_in_use() {
+        assert_eq!(
+            unknown_icon_message("serch", &LucideIconResolver),
+            format!("unknown icon `serch`; did you mean: `search`? {LIST_HINT}")
+        );
+        assert_eq!(
+            unknown_icon_message("bel", &OnlyBell),
+            format!("unknown icon `bel`; did you mean: `bell`? {LIST_HINT}")
+        );
+        assert_eq!(
+            unknown_icon_message("serch", &OnlyBell),
+            format!("unknown icon `serch`. {LIST_HINT}")
+        );
+    }
 }

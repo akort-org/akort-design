@@ -4,6 +4,7 @@
 mod authored_roundtrip;
 mod cache_render;
 mod common;
+mod line_height;
 mod render_scope;
 mod render_session;
 mod stored_layout;

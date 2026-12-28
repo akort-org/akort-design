@@ -297,7 +297,7 @@ fn full_layer_override_has_fixed_attribute_order() {
         layer,
         "name=\"a \\\"b\\\"\" locked=true arc=[0, 1.5, 0.5] stroke-weight=5 pt=11 pr=13 pb=14 pl=12 gap=9 row-gap=4 w=hug h=fill \
          font=\"Inter\" font-style=\"Bold\" font-weight=700 italic=true font-size=30 \
-         line-height=20 letter-spacing=2% auto-resize=height truncate=true max-lines=2 \
+         line-height=20px letter-spacing=2% auto-resize=height truncate=true max-lines=2 \
          align=right align-v=center list=[none, unordered 2] link=none",
     );
 }

@@ -6,6 +6,7 @@ mod guides;
 mod internal_components_syntax;
 mod lexer_parser;
 mod limits_regressions;
+mod line_height;
 mod nodes_paints;
 mod proportions;
 mod text_links;

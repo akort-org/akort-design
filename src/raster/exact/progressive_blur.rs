@@ -43,8 +43,8 @@ pub const MAX_TAPS: usize = 64;
 pub const MAX_CELL_RADIUS: f32 = 64.5;
 /// Upper cell-radius cutoff for enabling the sharp tile; oracle5 proves only 13 <= K < 17.
 pub const SHARP_TILE_MAX_R: f64 = 16.0;
-/// Canvas-texel radius up to which the progressive blur rule is proven against oracle3 (64 px at 1x, 16 px at 4x).
-pub const MAX_PROVEN_RADIUS_TEXELS: f64 = 128.0;
+/// Canvas-texel radius up to which the progressive blur rule is proven against oracle5 (256 px at 1x, 64 px at 4x).
+pub const MAX_PROVEN_RADIUS_TEXELS: f64 = 512.0;
 /// Same slack as `exact::lattice::canvas::LEVEL_SLACK` so flat colours stay flat across stores.
 pub const LEVEL_SLACK: f32 = 1.000_002;
 

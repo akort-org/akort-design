@@ -288,8 +288,9 @@ fn progressive_blur_narrowed_diagnostics_and_svg_export() {
     };
 
     for is_bg in [false, true] {
-        // Proven upright rect at r <= 64 px @ 1x -> silent.
+        // Proven upright rect up to R = 512 canvas texels (256 px @ 1x, 64 px @ 4x) -> silent.
         assert!(diag_msgs(&make_doc(is_bg, 64.0, false, false)).is_empty());
+        assert!(diag_msgs(&make_doc(is_bg, 256.0, false, false)).is_empty());
         // Turned node -> narrowed diagnostic.
         let turned = diag_msgs(&make_doc(is_bg, 12.0, true, false));
         assert!(
@@ -302,11 +303,11 @@ fn progressive_blur_narrowed_diagnostics_and_svg_export() {
             clipped.iter().any(|m| m.contains("non-rectangular clip")),
             "expected non-box clip diagnostic for is_bg={is_bg}, got {clipped:?}"
         );
-        // Radius > 64 px @ 1x (R > 128 canvas texels) -> narrowed diagnostic.
-        let huge = diag_msgs(&make_doc(is_bg, 65.0, false, false));
+        // Radius > 256 px @ 1x (R > 512 canvas texels) -> narrowed diagnostic.
+        let huge = diag_msgs(&make_doc(is_bg, 257.0, false, false));
         assert!(
-            huge.iter().any(|m| m.contains("128 canvas texels")),
-            "expected >128-texel diagnostic for is_bg={is_bg}, got {huge:?}"
+            huge.iter().any(|m| m.contains("512 canvas texels")),
+            "expected >512-texel diagnostic for is_bg={is_bg}, got {huge:?}"
         );
 
         // SVG export explicitly reports that progressive blur cannot be held.

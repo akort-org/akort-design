@@ -875,9 +875,9 @@ fn a_progressive_blur_is_drawn_as_progressive_without_spurious_diagnostic() {
             assert_eq!(codes(progressive), [""; 0], "{word}");
             assert_eq!(codes(even), [""; 0], "{word}");
         }
-        // Radius > 64 px @ 1x emits the narrowed ProgressiveBlurApproximated diagnostic.
+        // Radius > 256 px @ 1x (R > 512 canvas texels) emits the narrowed ProgressiveBlurApproximated diagnostic.
         let huge_doc = document(&format!(
-            "fill #ff000080\n{word} 65 start-radius=0 start=[0, 0.5] end=[1, 0.5]"
+            "fill #ff000080\n{word} 257 start-radius=0 start=[0, 0.5] end=[1, 0.5]"
         ));
         let huge_fig = compile_fig(&huge_doc, &AssetStore::new(), None).unwrap();
         std::fs::write(dir.path().join("huge.fig"), huge_fig).unwrap();
@@ -888,7 +888,7 @@ fn a_progressive_blur_is_drawn_as_progressive_without_spurious_diagnostic() {
         assert_eq!(
             codes(&huge),
             ["ProgressiveBlurApproximated"],
-            "{word} >64px"
+            "{word} >256px"
         );
     }
 }

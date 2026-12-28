@@ -94,10 +94,88 @@ fn turned_glass_cpu_gpu_parity_oblique_and_near_axis() {
         glass.effects = vec![effect(EffectKind::BackgroundBlur { radius })];
 
         let mut scene = Scene::board(180.0, 180.0, vec![frame, line, glass]);
-        scene.background = Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0));
+        scene.background = None;
         scene.rounding = FigmaRounding::Export;
-        let _ = assert_parity(&format!("e1_deg{deg}_r{radius}"), &scene);
+        scene.doc.pages = vec![PageMeta {
+            id: "page".into(),
+            background: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            root_children: vec![scene.root.clone()],
+            ..PageMeta::default()
+        }];
+        let (gpu, cpu) = assert_parity(&format!("e1_deg{deg}_r{radius}"), &scene);
+        assert!(
+            gpu.diagnostics
+                .iter()
+                .all(|d| d.code != "BlurKernelApproximation"),
+            "unexpected approximation diagnostic on gpu: {:?}",
+            gpu.diagnostics
+        );
+        assert!(
+            cpu.diagnostics
+                .iter()
+                .all(|d| d.code != "BlurKernelApproximation"),
+            "unexpected approximation diagnostic on cpu: {:?}",
+            cpu.diagnostics
+        );
+        if (deg - 45.0).abs() < 1e-3 && (radius - 8.0).abs() < 1e-3 {
+            let center = pixel_at(&gpu.image, 90, 90);
+            assert!(
+                center[0] >= 31,
+                "expected redrawn turned blur path (peak >= 31, canvas fallback gives 28): {center:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn multi_tile_turned_glass_30_13_deg_matches_across_cpu_bands_and_gpu() {
+    if !require_gpu_or_skip("multi_tile_turned_glass_30_13_deg") {
+        return;
+    }
+    let deg = 30.13_f32;
+    let side = 340.0_f32;
+    let mut frame = filled(
+        "bg",
+        NodeKind::Rectangle,
+        [0.0, 0.0, side, side],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    frame.blend_mode = BlendMode::Normal;
+
+    // Centered at (256, 256) so 2x supersampled coordinates cross both x=512 and y=512 tile boundaries,
+    // while 340 px height splits CPU supersampling across multiple bands.
+    let mut line = filled(
+        "line",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 1.0, 260.0],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    line.transform = rot_around(deg, 256.0, 256.0, 1.0, 260.0);
+
+    let mut glass = filled(
+        "glass",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 160.0, 160.0],
+        [1.0, 1.0, 1.0, 0.01],
+    );
+    glass.transform = rot_around(deg, 256.0, 256.0, 160.0, 160.0);
+    glass.effects = vec![effect(EffectKind::BackgroundBlur { radius: 8.0 })];
+
+    let mut scene = Scene::board(side, side, vec![frame, line, glass]);
+    scene.background = None;
+    scene.rounding = FigmaRounding::Export;
+    scene.doc.pages = vec![PageMeta {
+        id: "page".into(),
+        background: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+        root_children: vec![scene.root.clone()],
+        ..PageMeta::default()
+    }];
+    let (gpu, _) = assert_parity("e1_multi_tile_30_13_deg", &scene);
+    let center = pixel_at(&gpu.image, 256, 256);
+    assert!(
+        center[0] >= 30,
+        "expected turned blur peak across tile seam at (256,256): {center:?}"
+    );
 }
 
 #[test]

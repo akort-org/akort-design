@@ -141,3 +141,57 @@ fn turned_glass_whole_matches_sliced_across_paired_and_oblique_angles() {
         }
     }
 }
+
+#[test]
+fn multi_tile_turned_glass_30_13_deg_whole_matches_slices() {
+    let Some(mut gpu) = Gpu::open("multi_tile_turned_glass_30_13_deg") else {
+        return;
+    };
+    let deg = 30.13_f32;
+    let size = [340_u32, 340];
+    let dl = list(|b| {
+        b.set_underlay(opaque_page([0, 0, 0, 255]));
+        let frame = rect_path(b, [0.0, 0.0, 340.0, 340.0]);
+        b.push_cmd(fill(frame, [0, 0, 0, 255])).unwrap();
+        let line = rect_path(b, [0.0, 0.0, 1.0, 260.0]);
+        let line_ts = rot_around(deg, 256.0, 256.0, 1.0, 260.0);
+        b.push_cmd(PaintCmd::FillPath {
+            path: line,
+            fill_rule: PathFillRule::NonZero,
+            transform: line_ts,
+            node_size: [1.0, 260.0],
+            paint: akort_design::raster::display_list::ResolvedPaint::Solid(unit([
+                255, 255, 255, 255,
+            ])),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        let glass_path = rect_path(b, [0.0, 0.0, 160.0, 160.0]);
+        let glass_ts = rot_around(deg, 256.0, 256.0, 160.0, 160.0);
+        b.push_cmd(PaintCmd::BackgroundBlur {
+            spec: BgBlurSpec {
+                path: glass_path,
+                fill_rule: PathFillRule::NonZero,
+                transform: glass_ts,
+                radius: 8.0,
+                is_rect: false,
+                is_in_round_clip: false,
+                cut: None,
+                ink: None,
+            },
+            opacity: 1.0,
+        })
+        .unwrap();
+    });
+    for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
+        let view = View {
+            size,
+            canvas: Canvas::Double,
+            background: Some(unit([0, 0, 0, 255])),
+            rounding,
+        };
+        let whole = whole_pixels(&mut gpu, &dl, view);
+        assert_whole_and_sliced(&mut gpu, "multi_tile_turned_glass_30_13", &dl, view, &whole);
+    }
+}

@@ -242,12 +242,12 @@ Commands:
 
 ## Display-List Cache
 
-On a warm hit, `render` and `inspect-at` skip parsing, decoding, layout, shaping, and display-list recording and replay the cached display list directly.
+On a warm hit, `render` and `inspect-at` skip parsing, source/`.fig` decoding, layout, shaping, and display-list recording; they decode the cached display list and replay it directly.
 
 - **Location & cap:** Entries live in `.akort/design-cache/dl/` beside the workspace—including beside a plain `.fig`, always inside the `JailedFs` root—with its own `.akort/design-cache/.gitignore` containing `*`. The directory is capped at `1 GiB` and trimmed oldest-first down to `768 MiB`; `.akort-tmp-*` files older than an hour are also removed.
 - **When an entry is not used:** Any change to the source or project dependencies (compiled `.fig`, sidecar diagnostics, modules, listings, or files that appeared or disappeared), assets, theme file or overlay, fonts (including runtime `engine.shaper()` fonts and, when the list uses emoji, installed color emoji fonts), limits (`akdesign.toml`, effective `DesignLimits`, budget cap, or raised limits), or the running program (executable identity, compiler/format version, or `gpu` feature).
 - **Status values (`list_cache`):** `off`, `stored`, `hit`, `rebuilt` (stale or corrupt entry replaced), and `unavailable` (rendered without the cache, with a `DisplayListCacheUnavailable` diagnostic). In the CLI, `DisplayListCacheStale` prints as `note:`; other cache diagnostics print as `warning:`.
-- **Disabling & read-only folders:** Pass `--no-cache` to the CLI (disables only the display-list cache; `--direct` also bypasses the compiled `.fig` cache) or set `list_cache: ListCacheMode::Off` in `RenderRequest`. Read-only folders still render in memory and report `unavailable`.
+- **Disabling & read-only folders:** Pass `--no-cache` to the CLI (disables only the display-list cache; `--direct` also bypasses the compiled `.fig` cache) or set `list_cache: ListCacheMode::Off` in `RenderRequest`. In a read-only workspace, an existing up-to-date entry can still hit; misses render in memory and report `unavailable`.
 - **Never cached:** `--direct` (`render_direct`), repeated `--node` batch sessions, `diff`, `watch`, SVG export, caller-supplied budgets (`render_with_budget`), and frames limited by memory (neither stored nor reused).
 
 <!-- BENCH -->
@@ -294,14 +294,14 @@ Typed edits are represented by `EditOp` (`MoveNode`, `ResizeNode`, `SetFill`, `S
 
 - **`patch_source(source, file, ops, limits)`** rewrites only the edited value byte ranges and re-parses after each operation to prove the document matches `apply_to_document`.
 - **`DesignEngine::apply_edits(file, ops)`** resolves each node or token to its module, patches all affected modules, re-links the whole project through `TracedFs`, and commits atomically only if nothing observed changed before the exclusive lock. Returns `EditOutcome::Committed(CommitReport)` or `EditOutcome::Refused { op, reason }`.
-- **Refusals (`EditRefusal`):** `NodeNotFound`, `TokenNotFound`, `InvalidValue`, `PlacedByMatrix`, `SizedByLayout`, `NoSolidFill`, `TextHasSpans`, `BoundToToken`, `SeveralDeclarations`, and `BreaksProject`.
+- **Refusals (`EditRefusal`):** `NodeNotFound`, `TokenNotFound`, `InvalidValue`, `PlacedByMatrix`, `SizedByLayout`, `NoSolidFill`, `TextHasSpans`, `BoundToToken`, `SeveralDeclarations`, `BreaksProject`, and `CommentInsideValue`.
 - **Live display-list patching (`patch_display_list` → `LivePatch`):** Intentionally narrow today—anything unproven returns `LivePatch::NeedsFullRebuild(RebuildReason)`. Only `MoveNode`, `SetOpacity`, and `SetFill` with `FillValue::Color` are ever applied; `ResizeNode`, `SetText`, `SetOverride`, `SetToken`, and `FillValue::Token` always rebuild. The scene must have a single root `Frame` with no underlay, progressive blur, glass, noise, texture, layer blur, pattern paint, or closed-form blur; the target must be a single non-inlined, non-mask occurrence outside masks and instances with no visible effects.
   - `MoveNode` additionally requires a clipped root frame, no viewport, fixed/unbound square-cornered opacity-1 `Frame` ancestors without auto layout, `Min` constraints, no matrix/rotation/flip/size binding, no stored geometry, a subtree of plain rects/rounded rects/ellipses/non-round-clipped frames with solid fills and no strokes, and exact `1/256`-grid translations below `32,768`.
   - `SetOpacity` and `SetFill` also work under an open root. `SetOpacity` requires an unbound opacity with both old and new values in `(0, 1 - 1e-4)`. `SetFill` requires a plain rect/rounded rect/ellipse/frame with no shared fill style, no visible strokes, no token binding, exactly one visible fill matching `index`, and the same alpha.
 
 ## Release Notes (`v1.2.0`)
 
-- **Breaking change for library users:** `RenderRequest` and `RenderResult` have a new public field `list_cache` (`ListCacheMode` and `ListCacheStatus`). Existing struct literals must add `..RenderRequest::default()` (or `list_cache`).
+- **Breaking change for library users:** `RenderRequest` and `RenderResult` have a new public field `list_cache` (`ListCacheMode` and `ListCacheStatus`). Existing `RenderRequest` struct literals must add `..RenderRequest::default()` (or `list_cache`), and `RenderResult` struct literals must provide an explicit `list_cache: ListCacheStatus::...` field.
 - **Added:** Persistent display-list cache (`.akort/design-cache/dl/`, `render --no-cache`, `list_cache` status reporting); `inspect-at` CLI command and `DesignEngine::inspect_at` API; typed source edits (`EditOp`, `patch_source`, `DesignEngine::apply_edits`) and narrow live display-list patching (`patch_display_list`, `LivePatch`).
 - **Changed:** Creating a split project (`import --split` writing a first `akdesign.toml`) now creates `<design-root>/.gitignore` with `.akort/`, or appends `.akort/` while preserving existing bytes intact. `DisplayListCacheStale` prints as `note:` in the CLI.
 

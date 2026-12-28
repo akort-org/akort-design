@@ -229,9 +229,29 @@ fn curves_corners_and_closed_paths_are_proven_and_multi_subpath_reports() {
     .unwrap();
     assert!(matches!(curve.outline, StrokeLookResult::Drawn(Some(_))));
     assert!(
-        curve.diagnostics.is_empty(),
-        "curve={:?}",
+        curve
+            .diagnostics
+            .iter()
+            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("start stub")),
+        "expected curved start-stub diagnostic, got {:?}",
         curve.diagnostics
+    );
+
+    let closed_curve = build(
+        "M 0 20 C 0 0 20 0 20 20 C 20 40 0 40 0 20 Z",
+        &plain_stroke(2.0),
+        false,
+        dyn_stroke(0.6, 0.8, 0.5),
+    )
+    .unwrap();
+    assert!(matches!(
+        closed_curve.outline,
+        StrokeLookResult::Drawn(Some(_))
+    ));
+    assert!(
+        closed_curve.diagnostics.is_empty(),
+        "closed_curve={:?}",
+        closed_curve.diagnostics
     );
 
     let corner = build(

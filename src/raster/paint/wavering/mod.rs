@@ -89,6 +89,7 @@ pub(crate) fn wave_stroke_reach(
 #[derive(Default)]
 struct WaveNotes {
     small_step: bool,
+    open_curved_start: bool,
     clamped_wiggle: bool,
     clamped_smoothen: bool,
     truncated_seed: bool,
@@ -106,6 +107,10 @@ impl WaveNotes {
             (
                 self.small_step,
                 "this wavering stroke has a very small step (frequency * weight < 0.40); Figma's small-step floor is not known yet",
+            ),
+            (
+                self.open_curved_start,
+                "the start stub direction of a curved wavering stroke is approximated",
             ),
             (
                 self.has_dashes,
@@ -488,6 +493,14 @@ fn build_wavering_centerline(
         let ok = if *is_closed {
             build_closed_contour(&mut pb, segs, *total_len, params, *n)
         } else {
+            let stub_len = STUB_LEN.min(0.5 * *total_len);
+            if segs
+                .iter()
+                .take_while(|seg| seg.s_start < stub_len)
+                .any(|seg| !seg.is_straight())
+            {
+                notes.open_curved_start = true;
+            }
             build_open_contour(&mut pb, segs, *total_len, params, *n)
         };
         if !ok {

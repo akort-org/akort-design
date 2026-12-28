@@ -355,22 +355,14 @@ pub(super) fn close_surface_effects(
     if effects.is_empty() {
         return Ok(());
     }
-    if node.blend_mode == BlendMode::PassThrough
+    let has_texture = effects
+        .iter()
+        .any(|e| matches!(e, SurfaceEffect::Texture(_)));
+    if has_texture
+        && node.blend_mode == BlendMode::PassThrough
         && needs_backdrop(&ctx.builder.commands[content_start..])
     {
-        let has_noise = effects.iter().any(|e| matches!(e, SurfaceEffect::Noise(_)));
-        let has_texture = effects
-            .iter()
-            .any(|e| matches!(e, SurfaceEffect::Texture(_)));
-        let label = match (has_noise, has_texture) {
-            (true, true) => "noise and texture effects",
-            (true, false) => "noise effect",
-            (false, true) => "texture effect",
-            (false, false) => unreachable!(),
-        };
-        let message = format!(
-            "{label} on a pass-through layer isolates content that blends with what lies below it; that content is blended within the layer alone"
-        );
+        let message = "texture effect on a pass-through layer isolates content that blends with what lies below it; that content is blended within the layer alone".to_owned();
         ctx.emit_diag("NoiseGroupIsolated", node.id.as_str(), message)?;
     }
     for effect in effects {

@@ -672,18 +672,15 @@ fn passthrough_group_with_noise_or_texture_diagnoses_isolated_blending() {
     let tex = texture_effect([4.0, 4.0], 4.0, true);
 
     with_noise_and_texture_enabled(true, || {
-        // Multiply child inside pass-through group with NOISE must diagnose isolation (both GPU and CPU).
+        // Multiply child inside pass-through group with NOISE isolates as in Figma (oracle6 nz6-grp-mul); no diagnostic.
         let noise_scene = build_scene(BlendMode::Multiply, 1.0, mono_noise.clone());
         let (gpu_n, cpu_n) = assert_parity("pt-group-noise-multiply", &noise_scene);
         for (tag, out) in [("GPU", &gpu_n), ("CPU", &cpu_n)] {
             assert!(
-                out.diagnostics
+                !out.diagnostics
                     .iter()
-                    .any(|d| d.code == "NoiseGroupIsolated"
-                        && d.node_id.as_deref() == Some("grp")
-                        && d.message.contains("noise effect")
-                        && d.message.contains("pass-through")),
-                "{tag}: expected NoiseGroupIsolated for noise on pass-through group, got {:?}",
+                    .any(|d| d.code == "NoiseGroupIsolated"),
+                "{tag}: NOISE on pass-through group must not emit NoiseGroupIsolated, got {:?}",
                 out.diagnostics
             );
         }

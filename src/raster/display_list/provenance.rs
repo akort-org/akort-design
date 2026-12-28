@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::charge::{ArenaItem, push_charged, slot_bytes};
 use super::{DisplayList, PaintCmd};
 use crate::error::DesignResult;
-use crate::ir::{MaskKind, NodeDetails, NodeId, OccurrenceId, SourceSpan, Transform2D};
+use crate::ir::{MaskKind, NodeDetails, NodeId, NodeKind, OccurrenceId, SourceSpan, Transform2D};
 use crate::layout::transformed_rect_aabb;
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 
@@ -28,6 +28,7 @@ pub struct ClipScopeId(pub u32);
 pub struct NodeProvenance {
     pub occurrence_id: OccurrenceId,
     pub node_id: NodeId,
+    pub kind: NodeKind,
     pub parent: Option<ProvenanceId>,
     /// Half open: from its `BeginSubtree` to the command behind its `EndSubtree`.
     pub commands: Range<u32>,
@@ -96,14 +97,16 @@ pub(crate) enum NodeNotes<'a> {
 pub(crate) struct NodeFacts {
     pub(crate) occurrence_id: OccurrenceId,
     pub(crate) node_id: NodeId,
+    pub(crate) kind: NodeKind,
     pub(crate) transform: Transform2D,
     pub(crate) size: [f32; 2],
     pub(crate) scene_bounds: [f32; 4],
 }
 
 impl NodeFacts {
-    pub(super) fn new(
+    pub(super) fn with_kind(
         (occurrence_id, node_id): (OccurrenceId, NodeId),
+        kind: NodeKind,
         transform: Transform2D,
         size: [f32; 2],
     ) -> Self {
@@ -111,10 +114,16 @@ impl NodeFacts {
         Self {
             occurrence_id,
             node_id,
+            kind,
             transform,
             size,
             scene_bounds: bounds.into(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(ids: (OccurrenceId, NodeId), transform: Transform2D, size: [f32; 2]) -> Self {
+        Self::with_kind(ids, NodeKind::Frame, transform, size)
     }
 }
 
@@ -238,6 +247,7 @@ impl NodeTable {
         let NodeFacts {
             occurrence_id,
             node_id,
+            kind,
             transform,
             size,
             scene_bounds,
@@ -246,6 +256,7 @@ impl NodeTable {
         self.nodes.push(NodeProvenance {
             occurrence_id,
             node_id,
+            kind,
             parent: around.parent,
             commands,
             is_inlined,

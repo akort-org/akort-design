@@ -226,7 +226,7 @@ impl<'a> RecordContext<'a> {
             }
         };
         MarkedNode {
-            facts: NodeFacts::new(ids, transform, size),
+            facts: NodeFacts::with_kind(ids, occ.node.kind, transform, size),
             details,
         }
     }

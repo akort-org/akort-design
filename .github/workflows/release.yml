@@ -1,0 +1,764 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and release (for example v1.0.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and upload workflow artifacts without creating a GitHub release or publishing"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.verify_version.outputs.version }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      publish_crates: ${{ steps.channels.outputs.publish_crates }}
+      publish_crates_oidc: ${{ steps.channels.outputs.publish_crates_oidc }}
+      publish_crates_token: ${{ steps.channels.outputs.publish_crates_token }}
+      publish_homebrew: ${{ steps.channels.outputs.publish_homebrew }}
+      publish_aur: ${{ steps.channels.outputs.publish_aur }}
+    steps:
+      - name: Resolve tag and dry-run mode
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            if [ "$INPUT_DRY_RUN" = "false" ]; then
+              DRY_RUN="false"
+            else
+              DRY_RUN="true"
+            fi
+          else
+            TAG="$REF_NAME"
+            DRY_RUN="false"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: invalid release tag '$TAG' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "dry_run=$DRY_RUN"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Verify tag matches Cargo.toml version
+        id: verify_version
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as fh:
+              data = tomllib.load(fh)
+          print(data["package"]["version"])
+          PY
+          )
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "ERROR: tag '$TAG' does not match Cargo.toml version 'v$VERSION'" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Detect configured publish channels
+        id: channels
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.verify_version.outputs.version }}
+          DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CRATES_IO_TRUSTED_PUBLISHING: ${{ vars.CRATES_IO_TRUSTED_PUBLISHING }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          PUBLISH_CRATES_OIDC="false"
+          PUBLISH_CRATES_TOKEN="false"
+          PUBLISH_CRATES="false"
+          if [ "$CRATES_IO_TRUSTED_PUBLISHING" = "true" ]; then
+            PUBLISH_CRATES_OIDC="true"
+            PUBLISH_CRATES="true"
+          elif [ -n "$CARGO_REGISTRY_TOKEN" ]; then
+            PUBLISH_CRATES_TOKEN="true"
+            PUBLISH_CRATES="true"
+          fi
+          PUBLISH_HOMEBREW="false"
+          if [ -n "$HOMEBREW_TAP_TOKEN" ]; then
+            PUBLISH_HOMEBREW="true"
+          fi
+          PUBLISH_AUR="false"
+          if [ -n "$AUR_SSH_PRIVATE_KEY" ]; then
+            PUBLISH_AUR="true"
+          fi
+          {
+            echo "publish_crates=$PUBLISH_CRATES"
+            echo "publish_crates_oidc=$PUBLISH_CRATES_OIDC"
+            echo "publish_crates_token=$PUBLISH_CRATES_TOKEN"
+            echo "publish_homebrew=$PUBLISH_HOMEBREW"
+            echo "publish_aur=$PUBLISH_AUR"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Release plan"
+            echo "- Tag: \`$TAG\` (Cargo.toml version \`$VERSION\`)"
+            echo "- Dry run: \`$DRY_RUN\`"
+            echo "- crates.io: \`$PUBLISH_CRATES\` (OIDC: \`$PUBLISH_CRATES_OIDC\`, token: \`$PUBLISH_CRATES_TOKEN\`)"
+            echo "- Homebrew tap: \`$PUBLISH_HOMEBREW\`"
+            echo "- AUR: \`$PUBLISH_AUR\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            no_default_features: false
+            is_linux_gnu: true
+            is_linux_musl: false
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            no_default_features: false
+            is_linux_gnu: true
+            is_linux_musl: false
+            deb_arch: arm64
+            rpm_arch: aarch64
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+            no_default_features: true
+            is_linux_gnu: false
+            is_linux_musl: true
+            deb_arch: ""
+            rpm_arch: ""
+          - target: aarch64-apple-darwin
+            os: macos-15
+            no_default_features: false
+            is_linux_gnu: false
+            is_linux_musl: false
+            deb_arch: ""
+            rpm_arch: ""
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            no_default_features: false
+            is_linux_gnu: false
+            is_linux_musl: false
+            deb_arch: ""
+            rpm_arch: ""
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
+
+      - name: Install Rust 1.100.1 and target via rustup
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup target add --toolchain 1.100.1 "$TARGET"
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NO_DEFAULT_FEATURES: ${{ matrix.no_default_features }}
+        run: |
+          set -euo pipefail
+          # --bin avoids building the cdylib target, which musl +crt-static cannot link.
+          args=(build --release --locked --target "$TARGET" --bin akort-design)
+          if [ "$NO_DEFAULT_FEATURES" = "true" ]; then
+            args+=(--no-default-features)
+          fi
+          cargo "${args[@]}"
+
+      - name: Smoke test binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/$TARGET/release/akort-design"
+          test -x "$BIN"
+          OUT=$("$BIN" --version)
+          echo "Smoke test output: $OUT"
+          case "$OUT" in
+            *"$VERSION"*) ;;
+            *)
+              echo "ERROR: --version output '$OUT' does not contain '$VERSION'" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check Linux glibc symbol ceiling
+        if: ${{ matrix.is_linux_gnu }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          MAX_GLIBC_VERSION: "2.35"
+        run: |
+          set -euo pipefail
+          BIN="target/$TARGET/release/akort-design"
+          python3 - "$BIN" "$MAX_GLIBC_VERSION" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          bin_path = sys.argv[1]
+          max_allowed = tuple(int(part) for part in sys.argv[2].split("."))
+          output = subprocess.check_output(["readelf", "-W", "--version-info", bin_path], text=True)
+          versions = sorted(
+              {
+                  tuple(int(part) for part in match.group(1).split("."))
+                  for match in re.finditer(r"\bGLIBC_(\d+\.\d+(?:\.\d+)?)\b", output)
+              }
+          )
+          if not versions:
+              print(f"ERROR: no GLIBC_ version symbols found in {bin_path}", file=sys.stderr)
+              sys.exit(1)
+          highest = versions[-1]
+          highest_str = ".".join(str(part) for part in highest)
+          print(
+              f"GLIBC symbols in {bin_path}: {len(versions)} distinct, "
+              f"highest=GLIBC_{highest_str} (max allowed GLIBC_{sys.argv[2]})"
+          )
+          if highest > max_allowed:
+              print(
+                  f"ERROR: highest GLIBC_{highest_str} exceeds bound GLIBC_{sys.argv[2]}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+
+      - name: Verify musl binary is statically linked
+        if: ${{ matrix.is_linux_musl }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/$TARGET/release/akort-design"
+          file "$BIN"
+          if readelf -lW "$BIN" | grep -qE '^[[:space:]]*INTERP\b'; then
+            echo "ERROR: musl binary has a PT_INTERP dynamic loader segment" >&2
+            readelf -lW "$BIN" >&2
+            exit 1
+          fi
+          if readelf -dW "$BIN" 2>/dev/null | grep -q '(NEEDED)'; then
+            echo "ERROR: musl binary has DT_NEEDED shared library dependencies" >&2
+            readelf -dW "$BIN" >&2
+            exit 1
+          fi
+          echo "Verified static binary (no PT_INTERP, no DT_NEEDED): $BIN"
+
+      - name: Package release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          PKG_DIR="akort-design-v${VERSION}-${TARGET}"
+          STAGE="$RUNNER_TEMP/stage/$PKG_DIR"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/licenses"
+          install -m 0755 "target/$TARGET/release/akort-design" "$STAGE/akort-design"
+          install -m 0644 LICENSE "$STAGE/LICENSE"
+          install -m 0644 README.md "$STAGE/README.md"
+          install -m 0644 THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
+          install -m 0644 assets/fonts/OFL-Inter.txt "$STAGE/licenses/OFL-Inter.txt"
+          install -m 0644 assets/fonts/OFL-JetBrainsMono.txt "$STAGE/licenses/OFL-JetBrainsMono.txt"
+          install -m 0644 assets/icons/Lucide-LICENSE.txt "$STAGE/licenses/Lucide-LICENSE.txt"
+          ARCHIVE="dist/${PKG_DIR}.tar.gz"
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/stage" -czf "$ARCHIVE" "$PKG_DIR"
+          tar -tzf "$ARCHIVE"
+          if tar -tzf "$ARCHIVE" | grep -q '/\._'; then
+            echo "ERROR: AppleDouble metadata file found in $ARCHIVE" >&2
+            exit 1
+          fi
+
+      - name: Install pinned cargo-deb and cargo-generate-rpm
+        if: ${{ matrix.is_linux_gnu }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo install cargo-generate-rpm --version 0.21.1 --locked
+
+      - name: Build .deb and .rpm packages without rebuilding
+        if: ${{ matrix.is_linux_gnu }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          EXPECTED_DEB="akort-design_${VERSION}-1_${DEB_ARCH}.deb"
+          DEB_PATH=$(cargo deb --target "$TARGET" --no-build | tail -n 1)
+          if [ ! -f "$DEB_PATH" ]; then
+            echo "ERROR: cargo-deb output missing: $DEB_PATH" >&2
+            exit 1
+          fi
+          if [ "$(basename "$DEB_PATH")" != "$EXPECTED_DEB" ]; then
+            echo "ERROR: cargo-deb produced '$(basename "$DEB_PATH")', expected '$EXPECTED_DEB'" >&2
+            exit 1
+          fi
+          cp "$DEB_PATH" "dist/$EXPECTED_DEB"
+
+          EXPECTED_RPM="akort-design-${VERSION}-1.${RPM_ARCH}.rpm"
+          rm -rf "target/$TARGET/generate-rpm"
+          cargo generate-rpm --target "$TARGET"
+          shopt -s nullglob
+          RPM_MATCHES=( "target/$TARGET/generate-rpm"/*.rpm )
+          shopt -u nullglob
+          if [ "${#RPM_MATCHES[@]}" -ne 1 ] || [ ! -f "${RPM_MATCHES[0]}" ]; then
+            echo "ERROR: expected exactly 1 .rpm in target/$TARGET/generate-rpm, found ${#RPM_MATCHES[@]}" >&2
+            exit 1
+          fi
+          if [ "$(basename "${RPM_MATCHES[0]}")" != "$EXPECTED_RPM" ]; then
+            echo "ERROR: cargo-generate-rpm produced '$(basename "${RPM_MATCHES[0]}")', expected '$EXPECTED_RPM'" >&2
+            exit 1
+          fi
+          cp "${RPM_MATCHES[0]}" "dist/$EXPECTED_RPM"
+
+      - name: Install-test .deb package
+        if: ${{ matrix.is_linux_gnu }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          DEB_FILE="dist/akort-design_${VERSION}-1_${DEB_ARCH}.deb"
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"
+          sudo apt-get update
+          sudo apt-get install -y "./$DEB_FILE"
+          dpkg -s akort-design
+          INSTALLED_OUT=$(/usr/bin/akort-design --version)
+          echo "Installed .deb binary version: $INSTALLED_OUT"
+          case "$INSTALLED_OUT" in
+            *"$VERSION"*) ;;
+            *)
+              echo "ERROR: installed akort-design --version '$INSTALLED_OUT' does not contain '$VERSION'" >&2
+              exit 1
+              ;;
+          esac
+          sudo apt-get remove -y akort-design
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    name: Assemble and checksum release assets
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all 9 contract assets and generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "akort-design-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "akort-design-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "akort-design-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "akort-design-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "akort-design-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "akort-design-${VERSION}-1.aarch64.rpm"
+            "akort-design-${VERSION}-1.x86_64.rpm"
+            "akort-design_${VERSION}-1_amd64.deb"
+            "akort-design_${VERSION}-1_arm64.deb"
+          )
+          missing=0
+          for asset in "${expected[@]}"; do
+            if [ ! -f "dist/$asset" ]; then
+              echo "ERROR: missing expected release asset: $asset" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            ls -la dist >&2
+            exit 1
+          fi
+          actual_count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')
+          if [ "$actual_count" -ne "${#expected[@]}" ]; then
+            echo "ERROR: expected ${#expected[@]} assets in dist/, found $actual_count" >&2
+            ls -la dist >&2
+            exit 1
+          fi
+          (
+            cd dist
+            LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload assembled release assets
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Create GitHub release
+    needs: [plan, assemble]
+    if: ${{ needs.plan.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      source_sha256: ${{ steps.source_sha.outputs.source_sha256 }}
+    steps:
+      - name: Download assembled release assets
+        uses: actions/download-artifact@v7
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Verify checksums and refuse existing release
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum -c SHA256SUMS.txt
+          )
+          set +e
+          VIEW_OUT=$(gh release view "$TAG" 2>&1)
+          VIEW_RC=$?
+          set -e
+          if [ "$VIEW_RC" -eq 0 ]; then
+            echo "ERROR: GitHub release '$TAG' already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$VIEW_OUT" | grep -qi "release not found"; then
+            echo "ERROR: failed to check whether release '$TAG' exists: $VIEW_OUT" >&2
+            exit 1
+          fi
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes \
+            dist/*
+
+      - name: Measure GitHub source tarball SHA-256
+        id: source_sha
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SRC_TAR="$RUNNER_TEMP/source-${TAG}.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz" \
+            -o "$SRC_TAR"
+          SOURCE_SHA256=$(sha256sum "$SRC_TAR" | awk '{print $1}')
+          if [[ ! "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: invalid source archive SHA-256: $SOURCE_SHA256" >&2
+            exit 1
+          fi
+          echo "Measured source archive SHA-256: $SOURCE_SHA256"
+          echo "source_sha256=$SOURCE_SHA256" >> "$GITHUB_OUTPUT"
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [plan, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Notice skipped crates.io publish
+        if: ${{ needs.plan.outputs.publish_crates != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Publish crates.io skipped::Skipped crates.io publish because neither CARGO_REGISTRY_TOKEN secret nor CRATES_IO_TRUSTED_PUBLISHING=true repository variable is configured."
+          {
+            echo "### Publish crates.io: Skipped"
+            echo "Skipped because neither \`CARGO_REGISTRY_TOKEN\` secret nor \`CRATES_IO_TRUSTED_PUBLISHING=true\` variable is configured."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout tag
+        if: ${{ needs.plan.outputs.publish_crates == 'true' }}
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
+
+      - name: Install Rust 1.100.1 via rustup
+        if: ${{ needs.plan.outputs.publish_crates == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          cargo +1.100.1 --version
+
+      - name: Authenticate with crates.io via OIDC
+        if: ${{ needs.plan.outputs.publish_crates_oidc == 'true' }}
+        id: crates_auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crate with OIDC token
+        if: ${{ needs.plan.outputs.publish_crates_oidc == 'true' }}
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          cargo publish --locked
+
+      - name: Publish crate with registry token
+        if: ${{ needs.plan.outputs.publish_crates_token == 'true' }}
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo publish --locked
+
+  publish-homebrew:
+    name: Publish to Homebrew tap
+    needs: [plan, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Notice skipped Homebrew publish
+        if: ${{ needs.plan.outputs.publish_homebrew != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Publish Homebrew skipped::Skipped Homebrew tap publish because HOMEBREW_TAP_TOKEN secret is not configured."
+          {
+            echo "### Publish Homebrew tap: Skipped"
+            echo "Skipped because \`HOMEBREW_TAP_TOKEN\` secret is not configured."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout tag
+        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
+
+      - name: Download release checksums
+        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        uses: actions/download-artifact@v7
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Refresh and verify packaging manifests
+        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SOURCE_SHA256: ${{ needs.release.outputs.source_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/update-packaging.py \
+            --version "$VERSION" \
+            --sha256sums dist/SHA256SUMS.txt \
+            --source-sha256 "$SOURCE_SHA256"
+          python3 -B scripts/update-packaging.py --check --release --channel homebrew
+
+      - name: Checkout akort-org/homebrew-tap
+        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        uses: actions/checkout@v6
+        with:
+          repository: akort-org/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          persist-credentials: true
+
+      - name: Update Formula/akort-design.rb and push
+        if: ${{ needs.plan.outputs.publish_homebrew == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p homebrew-tap/Formula
+          cp packaging/homebrew/akort-design.rb homebrew-tap/Formula/akort-design.rb
+          cd homebrew-tap
+          git config user.name "akort-design release bot"
+          git config user.email "actions@users.noreply.github.com"
+          if [ -z "$(git status --porcelain Formula/akort-design.rb)" ]; then
+            echo "::notice title=Homebrew formula unchanged::Formula/akort-design.rb is already up to date for v${VERSION}."
+            exit 0
+          fi
+          git add Formula/akort-design.rb
+          git commit -m "akort-design ${VERSION}"
+          git push origin HEAD
+
+  publish-aur:
+    name: Publish to AUR
+    needs: [plan, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Notice skipped AUR publish
+        if: ${{ needs.plan.outputs.publish_aur != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Publish AUR skipped::Skipped AUR publish because AUR_SSH_PRIVATE_KEY secret is not configured."
+          {
+            echo "### Publish AUR: Skipped"
+            echo "Skipped because \`AUR_SSH_PRIVATE_KEY\` secret is not configured."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout tag
+        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
+
+      - name: Download release checksums
+        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        uses: actions/download-artifact@v7
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Refresh and verify packaging manifests
+        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SOURCE_SHA256: ${{ needs.release.outputs.source_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/update-packaging.py \
+            --version "$VERSION" \
+            --sha256sums dist/SHA256SUMS.txt \
+            --source-sha256 "$SOURCE_SHA256"
+          python3 -B scripts/update-packaging.py --check --release --channel aur-bin
+
+      - name: Push PKGBUILD and .SRCINFO to AUR
+        if: ${{ needs.plan.outputs.publish_aur == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          SSH_DIR="$RUNNER_TEMP/aur-ssh"
+          AUR_DIR="$RUNNER_TEMP/aur-repo"
+          rm -rf "$SSH_DIR" "$AUR_DIR"
+          mkdir -p "$SSH_DIR"
+          trap 'rm -rf "$SSH_DIR" "$AUR_DIR"' EXIT
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$SSH_DIR/id_aur"
+          chmod 600 "$SSH_DIR/id_aur"
+          # Pinned to aur.archlinux.org published Ed25519 fingerprint SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4.
+          cat <<'EOF' > "$SSH_DIR/known_hosts"
+          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+          EOF
+          chmod 644 "$SSH_DIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_aur -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes"
+          git clone ssh://aur@aur.archlinux.org/akort-design-bin.git "$AUR_DIR"
+          cp packaging/aur/akort-design-bin/PKGBUILD "$AUR_DIR/PKGBUILD"
+          cp packaging/aur/akort-design-bin/.SRCINFO "$AUR_DIR/.SRCINFO"
+          cd "$AUR_DIR"
+          git config user.name "akort-design release bot"
+          git config user.email "actions@users.noreply.github.com"
+          if [ -z "$(git status --porcelain PKGBUILD .SRCINFO)" ]; then
+            echo "::notice title=AUR package unchanged::akort-design-bin is already up to date for v${VERSION}."
+            exit 0
+          fi
+          git add PKGBUILD .SRCINFO
+          git commit -m "Update akort-design-bin to ${VERSION}"
+          git push origin HEAD:master

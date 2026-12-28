@@ -154,16 +154,7 @@ pub(crate) fn read_cached_diagnostics(
     cache_key: &str,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Vec<CapabilityDiagnostic>> {
-    let rel_path = cache_diag_rel_path(cache_key);
-    if !fs.exists(&rel_path)? {
-        return Ok(Vec::new());
-    }
-    let (bytes, _res) = match read_bytes_budgeted(fs, &rel_path, MAX_CACHE_DIAG_BYTES, budget) {
-        Ok(pair) => pair,
-        Err(DesignError::NotFound(_)) => return Ok(Vec::new()),
-        Err(err) => return Err(err),
-    };
-    Ok(parse_cached_diagnostics(&rel_path, &bytes))
+    read_cached_diagnostics_with_dep(fs, cache_key, budget).map(|(diags, _)| diags)
 }
 
 pub fn compute_project_cache_key(

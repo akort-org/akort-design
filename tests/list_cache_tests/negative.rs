@@ -587,3 +587,68 @@ fn noise_overrides_bypass_the_cache() {
     assert_eq!(picture_difference(&plain, &again), Vec::<&str>::new());
     clear_entries(dir.path());
 }
+
+#[test]
+fn sidecar_diagnostics_over_effective_project_cap_are_not_stored() {
+    let dir = TempDir::new().expect("tempdir");
+    let source = concat!(
+        "design \"cap\" version=1 {\n",
+        "  artboard \"A\" id=\"a\" w=80 h=80 fill=#ffffff {\n",
+        "    text \"1\" id=\"t1\" w=20 h=10 size=10 fill=#000000 hanging-punctuation=true\n",
+        "    text \"2\" id=\"t2\" w=20 h=10 size=10 fill=#000000 hanging-punctuation=true\n",
+        "    text \"3\" id=\"t3\" w=20 h=10 size=10 fill=#000000 hanging-punctuation=true\n",
+        "    text \"4\" id=\"t4\" w=20 h=10 size=10 fill=#000000 hanging-punctuation=true\n",
+        "    text \"5\" id=\"t5\" w=20 h=10 size=10 fill=#000000 hanging-punctuation=true\n",
+        "  }\n",
+        "}\n",
+    );
+    assert!(
+        source.len() < 600,
+        "source must fit under 600-byte cap: {}",
+        source.len()
+    );
+    write_file(dir.path(), "cap.akdesign", source.as_bytes());
+
+    let mut cfg = DesignEngineConfig::default();
+    cfg.limits.max_project_total_bytes = 600;
+    let eng = DesignEngine::with_config(dir.path(), cfg.clone()).expect("engine");
+    let req = RenderRequest::default();
+
+    let first = eng
+        .render("cap.akdesign", None, &req)
+        .expect("first cold render");
+    let (_, diag_path) = compiled_and_sidecar(dir.path(), &first);
+    let sidecar_len = fs::metadata(&diag_path).expect("sidecar metadata").len();
+    assert!(
+        sidecar_len > 600,
+        "sidecar must exceed 600-byte project cap, got {sidecar_len}"
+    );
+    assert_eq!(
+        first.list_cache,
+        ListCacheStatus::Unavailable,
+        "frame must not be stored when uncached sidecar reader rejects it: {:?}",
+        brief(&first.output.diagnostics)
+    );
+    assert_eq!(cache_diag_codes(&first), ["DisplayListCacheUnavailable"]);
+    assert!(
+        first.output.diagnostics.iter().any(|d| {
+            d.code == "DisplayListCacheUnavailable" && d.message.contains("MAX_PROJECT_TOTAL_BYTES")
+        }),
+        "expected reason naming MAX_PROJECT_TOTAL_BYTES: {:?}",
+        brief(&first.output.diagnostics)
+    );
+    assert!(
+        entries(dir.path()).is_empty(),
+        "no display-list cache entry may be written"
+    );
+
+    let eng2 = DesignEngine::with_config(dir.path(), cfg).expect("engine2");
+    let second_err = eng2
+        .render("cap.akdesign", None, &req)
+        .expect_err("second render must match uncached limit failure");
+    let off_err = eng2
+        .render("cap.akdesign", None, &off(&req))
+        .expect_err("uncached render must fail project total bytes cap");
+    assert_eq!(second_err.to_string(), off_err.to_string());
+    assert!(second_err.to_string().contains("MAX_PROJECT_TOTAL_BYTES"));
+}

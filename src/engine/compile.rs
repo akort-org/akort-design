@@ -503,8 +503,9 @@ impl DesignEngine {
         origin: CompileOrigin,
         artifact: &CompiledFigArtifact,
         budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
     ) -> DesignResult<CanonicalCompile> {
-        finalize_canonical_compile(self, origin, artifact, budget)
+        finalize_canonical_compile(self, origin, artifact, budget, limits)
     }
 
     pub(super) fn compile_fig_bytes_with_peeked(

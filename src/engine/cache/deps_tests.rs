@@ -507,7 +507,12 @@ fn canonical_compile_first_cold_run_matches_second_uncached_run_and_tracks_sidec
                 engine.open_compiled_fig_section(&compiled.artifact, &peeked.effective_limits)?;
             let section_digest = section.digest()?;
             assert_eq!(section_digest.sha256, compiled.artifact.sha256);
-            let canonical = engine.canonical_compile(origin, &compiled.artifact, &budget)?;
+            let canonical = engine.canonical_compile(
+                origin,
+                &compiled.artifact,
+                &budget,
+                &peeked.effective_limits,
+            )?;
             Ok((compiled, canonical, cache_key))
         })
         .unwrap();
@@ -616,7 +621,12 @@ fn canonical_compile_first_cold_run_matches_second_uncached_run_and_tracks_sidec
                 peeked,
             )?;
             let origin = origin.expect("complete origin");
-            engine.canonical_compile(origin, &compiled.artifact, &budget)
+            engine.canonical_compile(
+                origin,
+                &compiled.artifact,
+                &budget,
+                &peeked.effective_limits,
+            )
         })
         .unwrap();
     let corrupt_codes: Vec<&str> = corrupt_canonical
@@ -684,7 +694,12 @@ fn canonical_compile_tracks_absent_diag_sidecar_and_fig_load_tracks_source_and_t
             let cache_key = origin.cache_key.clone();
             let _section =
                 engine.open_compiled_fig_section(&compiled.artifact, &peeked.effective_limits)?;
-            let canonical = engine.canonical_compile(origin, &compiled.artifact, &budget)?;
+            let canonical = engine.canonical_compile(
+                origin,
+                &compiled.artifact,
+                &budget,
+                &peeked.effective_limits,
+            )?;
             Ok((canonical, cache_key))
         })
         .unwrap();

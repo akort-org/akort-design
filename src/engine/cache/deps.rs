@@ -21,7 +21,7 @@ use crate::linker::{
 use crate::variables::merge_theme_overlays_for_doc;
 
 use crate::engine::DesignEngine;
-use crate::engine::cache::{MAX_CACHE_DIAG_BYTES, read_cached_diagnostics_with_dep};
+use crate::engine::cache::read_cached_diagnostics_with_dep;
 
 const DIR_LISTING_DOMAIN: &[u8] = b"akort-design:dir-listing:v1\0";
 
@@ -602,12 +602,9 @@ pub(in crate::engine) fn finalize_canonical_compile(
     mut origin: CompileOrigin,
     artifact: &CompiledFigArtifact,
     budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
 ) -> DesignResult<CanonicalCompile> {
-    let mut fs_limits = engine.config().limits.clamped_to_hard_ceilings();
-    if fs_limits.max_project_total_bytes < MAX_CACHE_DIAG_BYTES {
-        fs_limits.max_project_total_bytes = MAX_CACHE_DIAG_BYTES;
-    }
-    let fs = engine.fs_for_limits(&fs_limits)?;
+    let fs = engine.fs_for_limits(limits)?;
     let (mut diagnostics, diag_dep) =
         read_cached_diagnostics_with_dep(&fs, &origin.cache_key, budget)?;
     diagnostics.extend(origin.appended);

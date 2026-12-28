@@ -313,7 +313,7 @@ impl DesignEngine {
             let section = self.open_compiled_fig_section(&compiled.artifact, &limits)?;
             let canonical = origin.map(|origin| match origin {
                 Ok(origin) => self
-                    .canonical_compile(origin, &compiled.artifact, &budget)
+                    .canonical_compile(origin, &compiled.artifact, &budget, &limits)
                     .map_err(|err| format!("failed to finalize canonical compile state: {err}")),
                 Err(incomplete) => Err(format!("incomplete dependency trace: {incomplete}")),
             });

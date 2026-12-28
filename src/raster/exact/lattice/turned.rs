@@ -1,5 +1,7 @@
 //! Turned background blurs: upright 512-tile L1 lattice with rotated separable tent passes.
 
+use std::ops::Range;
+
 use super::canvas::divided;
 use super::{
     FigmaRounding, Lattice, PASS_COUNT, PictureAxis, PictureCells, SAMPLE_OFFSETS_SIXTEENTHS,
@@ -7,6 +9,14 @@ use super::{
 };
 use crate::ir::Transform2D;
 use crate::raster::exact::sampler::sampled;
+
+/// One tile's range and offset inside a packed cell table (`PictureAxis` or `CanvasAxis`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TilePartSpan {
+    pub tile: i64,
+    pub offset: i32,
+    pub table: Range<i32>,
+}
 
 /// Angles whose smaller axis projection stays below this use paired bilinear taps.
 const PAIRED_AXIS_THRESHOLD: f64 = 0.01;
@@ -141,18 +151,34 @@ impl TurnedAxes {
         lattice: Lattice,
         pass_idx: usize,
     ) -> Option<TurnedPassCoords> {
+        let spans = axes.each_ref().map(picture_spans);
+        self.pass_coords_of(
+            [&spans[0], &spans[1]],
+            axes.each_ref().map(|a| a.cells),
+            lattice,
+            pass_idx,
+        )
+    }
+
+    /// Precomputes local `u`/`v` coordinates from generic tile spans (`PictureAxis` or `CanvasAxis`).
+    pub fn pass_coords_of(
+        &self,
+        parts: [&[TilePartSpan]; 2],
+        cells: [u32; 2],
+        lattice: Lattice,
+        pass_idx: usize,
+    ) -> Option<TurnedPassCoords> {
         let uv = self.box_uv?;
         let inv = if pass_idx == 0 { uv.inv_u } else { uv.inv_v };
         let box_len = (uv.size[pass_idx] / lattice.cell_texels()) as f32;
         let cell_texels = lattice.cell_texels();
         let build = |axis: usize| {
-            let mut coords = vec![[0.0_f32; PASS_COUNT]; axes[axis].cells as usize];
-            for part in &axes[axis].parts {
-                let table = part.table();
+            let mut coords = vec![[0.0_f32; PASS_COUNT]; cells[axis] as usize];
+            for part in parts[axis] {
                 for pass in 0..PASS_COUNT {
                     let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][axis];
-                    let [scale, shift] = lattice.placement(part.tile(), sixteenths, 1);
-                    for cell in table.clone() {
+                    let [scale, shift] = lattice.placement(part.tile, sixteenths, 1);
+                    for cell in part.table.clone() {
                         let canvas = (f64::from(cell - part.offset) + 0.5 - shift) / scale;
                         let delta = canvas - uv.origin[axis];
                         coords[cell as usize][pass] = ((delta * inv[axis]) / cell_texels) as f32;
@@ -170,15 +196,30 @@ impl TurnedAxes {
 
     /// Per-cell `[table.start, table.end, part.offset, 0]` for tile-local snapping and bounds clipping.
     pub fn part_bounds(axis: &PictureAxis) -> Vec<[i32; 4]> {
-        let mut bounds = vec![[0_i32; 4]; axis.cells as usize];
-        for part in &axis.parts {
-            let table = part.table();
-            for cell in table.clone() {
-                bounds[cell as usize] = [table.start, table.end, part.offset, 0];
+        Self::part_bounds_of(axis.cells, &picture_spans(axis))
+    }
+
+    /// Per-cell `[table.start, table.end, part.offset, 0]` from generic tile spans.
+    pub fn part_bounds_of(cells: u32, parts: &[TilePartSpan]) -> Vec<[i32; 4]> {
+        let mut bounds = vec![[0_i32; 4]; cells as usize];
+        for part in parts {
+            for cell in part.table.clone() {
+                bounds[cell as usize] = [part.table.start, part.table.end, part.offset, 0];
             }
         }
         bounds
     }
+}
+
+pub(crate) fn picture_spans(axis: &PictureAxis) -> Vec<TilePartSpan> {
+    axis.parts
+        .iter()
+        .map(|part| TilePartSpan {
+            tile: part.tile(),
+            offset: part.offset,
+            table: part.table(),
+        })
+        .collect()
 }
 
 fn sample_turned(
@@ -303,11 +344,25 @@ impl PictureCells {
         pass: usize,
         mode: FigmaRounding,
     ) -> Self {
+        let spans = axes.each_ref().map(picture_spans);
+        self.blurred_turned_spans(lattice, [&spans[0], &spans[1]], turned, pass, mode)
+    }
+
+    /// Same as [`Self::blurred_turned`], taking generic tile spans (`PictureAxis` or `CanvasAxis`).
+    pub fn blurred_turned_spans(
+        self,
+        lattice: Lattice,
+        parts: [&[TilePartSpan]; 2],
+        turned: &TurnedAxes,
+        pass: usize,
+        mode: FigmaRounding,
+    ) -> Self {
+        let cells = self.size().map(|n| n as u32);
         let taps = turned.taps(lattice);
-        let x_bounds = TurnedAxes::part_bounds(&axes[0]);
-        let y_bounds = TurnedAxes::part_bounds(&axes[1]);
-        let u_coords = turned.pass_coords(axes, lattice, 0);
-        let v_coords = turned.pass_coords(axes, lattice, 1);
+        let x_bounds = TurnedAxes::part_bounds_of(cells[0], parts[0]);
+        let y_bounds = TurnedAxes::part_bounds_of(cells[1], parts[1]);
+        let u_coords = turned.pass_coords_of(parts, cells, lattice, 0);
+        let v_coords = turned.pass_coords_of(parts, cells, lattice, 1);
         let pass1 = blur_turned_pass(
             &self,
             &taps,
@@ -319,6 +374,7 @@ impl PictureCells {
             false,
             mode,
         );
+        drop(self);
         blur_turned_pass(
             &pass1,
             &taps,

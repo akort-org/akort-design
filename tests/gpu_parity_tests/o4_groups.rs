@@ -1,8 +1,14 @@
 //! CPU vs GPU byte-exact parity tests for D8 blurred pass-through groups and E1 turned glass.
 
-use akort_design::ir::{BlendMode, ColorRgba, EffectKind, FigmaRounding, NodeKind, Transform2D};
+use akort_design::ir::{
+    BlendMode, ColorRgba, EffectKind, FigmaRounding, NodeId, NodeKind, PageMeta, Transform2D,
+};
+use akort_design::raster::{RasterOptions, Rasterizer, RenderBackend};
+use akort_design::text_icons::CosmicTextShaper;
 
-use super::{Scene, assert_parity, effect, filled, node, require_gpu_or_skip};
+use super::{
+    Scene, assert_parity, assert_same_bytes, effect, filled, node, pixel_at, require_gpu_or_skip,
+};
 
 fn rot_around(deg: f32, cx: f32, cy: f32, w: f32, h: f32) -> Transform2D {
     let r = deg.to_radians();
@@ -92,4 +98,97 @@ fn turned_glass_cpu_gpu_parity_oblique_and_near_axis() {
         scene.rounding = FigmaRounding::Export;
         let _ = assert_parity(&format!("e1_deg{deg}_r{radius}"), &scene);
     }
+}
+
+#[test]
+fn turned_glass_on_whole_page_runs_turned_passes_on_cpu_and_gpu() {
+    if !require_gpu_or_skip("turned_glass_on_whole_page_runs_turned_passes") {
+        return;
+    }
+    let deg = 45.0_f32;
+    let mut frame = filled(
+        "bg",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 180.0, 180.0],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    frame.blend_mode = BlendMode::Normal;
+
+    let mut line = filled(
+        "line",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 1.0, 160.0],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    line.transform = rot_around(deg, 90.0, 90.0, 1.0, 160.0);
+
+    let mut glass = filled(
+        "glass",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 110.0, 110.0],
+        [1.0, 1.0, 1.0, 0.01],
+    );
+    glass.transform = rot_around(deg, 90.0, 90.0, 110.0, 110.0);
+    glass.effects = vec![effect(EffectKind::BackgroundBlur { radius: 8.0 })];
+
+    let mut scene = Scene::board(180.0, 180.0, vec![frame, line, glass]);
+    let page_id = NodeId::new("page");
+    scene.doc.pages = vec![PageMeta {
+        id: page_id.clone(),
+        background: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+        root_children: vec![scene.root.clone()],
+        ..PageMeta::default()
+    }];
+    let shaper = CosmicTextShaper::new();
+    let render = |backend: RenderBackend| {
+        let opts = RasterOptions {
+            scale: 1.0,
+            background: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            backend,
+            rounding: FigmaRounding::Export,
+            ..RasterOptions::default()
+        };
+        Rasterizer::new_with_cosmic_shaper(
+            &scene.doc,
+            &scene.resolved,
+            &scene.assets,
+            &shaper,
+            scene.icons.as_ref(),
+        )
+        .render_page(&page_id, &opts)
+        .unwrap()
+    };
+    let gpu = render(RenderBackend::Gpu);
+    let cpu = render(RenderBackend::Cpu);
+    assert_same_bytes("whole-page turned glass", &gpu.image, &cpu.image);
+    // Compare against node export (which runs the redrawn turned blur path): at 45 deg center (90,90),
+    // upright canvas-axis blur spreads wider along X/Y (5-6 levels darker) than the rotated blur.
+    let node_out = Rasterizer::new_with_cosmic_shaper(
+        &scene.doc,
+        &scene.resolved,
+        &scene.assets,
+        &shaper,
+        scene.icons.as_ref(),
+    )
+    .render_node(
+        &scene.root,
+        &RasterOptions {
+            scale: 1.0,
+            background: None,
+            backend: RenderBackend::Gpu,
+            rounding: FigmaRounding::Export,
+            ..RasterOptions::default()
+        },
+    )
+    .unwrap();
+    assert_same_bytes(
+        "whole-page vs node turned glass",
+        &gpu.image,
+        &node_out.image,
+    );
+    let page_center = pixel_at(&gpu.image, 90, 90);
+    assert!(
+        page_center[0] >= 31,
+        "expected rotated blur peak >= 31 at 45 deg center: page={page_center:?}"
+    );
 }

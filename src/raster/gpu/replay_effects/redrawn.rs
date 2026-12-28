@@ -12,13 +12,14 @@ use super::passes::{Region, begin_cleared_pass, covers_cost, view_of};
 use super::picture::{Held, PictureWindow, draw_pictures};
 use super::turned_glass::blur_turned;
 use crate::error::DesignResult;
-use crate::ir::Transform2D;
+use crate::ir::{ColorRgba, Transform2D};
 use crate::raster::display_list::{
     Backdrop, BgBlurSpec, Cut, DisplayList, PathData, PathFillRule, Reach,
 };
 use crate::raster::effects::{CanvasPage, is_upright_glass};
 use crate::raster::exact::lattice::{Lattice, PictureAxis, TurnedAxes, Wanted};
 use crate::raster::layer_bounds::Toucher;
+use crate::raster::paint;
 
 /// Part of a scene unit by which shapes have to overlap.
 const SLIVER: f64 = 1e-3;
@@ -110,12 +111,24 @@ impl Redrawn {
         (glass, whole): ([f64; 4], Region),
         selection: BackdropSelection,
     ) -> DesignResult<Option<Self>> {
-        let (Some(underlay), _) = layers.page(dl) else {
-            return Ok(None);
-        };
         let is_upright = is_upright_glass(spec.transform);
-        let Some(behind) = CanvasPage::behind_glass(underlay, is_upright) else {
-            return Ok(None);
+        let (underlay, behind) = match layers.page(dl) {
+            (Some(underlay), _) => {
+                let Some(behind) = CanvasPage::behind_glass(underlay, is_upright) else {
+                    return Ok(None);
+                };
+                (Some(underlay), behind)
+            }
+            (None, _) if !is_upright && !layers.is_blurred() && dl.page_origin.is_some() => {
+                let Some(page) = dl
+                    .background
+                    .filter(|c| paint::background_bytes(Some(*c))[3] == 255)
+                else {
+                    return Ok(None);
+                };
+                (None, Some(ColorRgba { a: 1.0, ..page }))
+            }
+            (None, _) => return Ok(None),
         };
         let ts = session.viewport_ts;
         if ts.m01 != 0.0 || ts.m10 != 0.0 || ts.m00 <= 0.0 || ts.m11 <= 0.0 {
@@ -173,10 +186,9 @@ impl Redrawn {
             strip[(side + 2) % 4] = seen[side];
             strip
         });
-        let mut touchers = [underlay, dl].map(|list| {
-            let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
-            boxes.map(|area| toucher(list, area))
-        });
+        let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
+        let mut dl_touchers = boxes.map(|area| toucher(dl, area));
+        let mut ul_touchers = underlay.map(|ul| boxes.map(|area| toucher(ul, area)));
         // Read from the glasses of carbon 57561:3504, which leave nothing beyond the cut, and of the dialogs of sds. Their sides are all ties, and black is more frequent there. Open: Figma changes between black and clear along some of them, and above the glasses of 522:11573 and 522:11608 it is clear.
         let cut = spec.is_in_round_clip.then(|| {
             let [x, y] = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
@@ -195,7 +207,15 @@ impl Redrawn {
             (ground != inside, cut),
             session.budget,
             |list, cmd, reach| {
-                let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
+                let active = if std::ptr::eq(list, dl) {
+                    &mut dl_touchers
+                } else {
+                    match ul_touchers.as_mut() {
+                        Some(ul) => ul,
+                        None => return false,
+                    }
+                };
+                let [inner, beside @ ..] = active;
                 if is_progressive {
                     match reach {
                         Reach::Box => inner.touches(cmd),

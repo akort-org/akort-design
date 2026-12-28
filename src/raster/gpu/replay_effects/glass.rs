@@ -25,6 +25,7 @@ use super::passes::{
 use super::redrawn::Redrawn;
 use super::turned_glass::{
     TURNED_BOUND_BYTES, TURNED_COORD_BYTES, TURNED_TAP_BYTES, TURNED_UNIFORM_BYTES,
+    blur_turned_spans,
 };
 use crate::error::DesignResult;
 use crate::raster::display_list::{
@@ -272,16 +273,33 @@ pub fn apply_background_blur(
             opacity,
         );
     }
+    let pad = if turned_axes.is_some_and(|t| t.box_uv.is_some()) {
+        3.0 * lattice.cell_texels()
+    } else {
+        0.0
+    };
+    let reach_xy = turned_axes.map(|t| t.reach_xy(lattice));
     let axes = [0, 1].map(|axis: usize| {
         let from = f64::from(origin[axis]);
         let on_root = |[low, high]: [i64; 2]| low as i32 + origin[axis]..high as i32 + origin[axis];
-        CanvasAxis::new(
-            lattice,
-            axis,
-            on_root([seen.min[axis], seen.max[axis]]),
-            [glass[axis] + from, glass[axis + 2] + from],
-            on_root([held.min[axis], held.max[axis]]),
-        )
+        let edges = [glass[axis] + from - pad, glass[axis + 2] + from + pad];
+        match reach_xy {
+            Some(reach) => CanvasAxis::with_reach(
+                lattice,
+                axis,
+                on_root([seen.min[axis], seen.max[axis]]),
+                edges,
+                on_root([held.min[axis], held.max[axis]]),
+                reach[axis],
+            ),
+            None => CanvasAxis::new(
+                lattice,
+                axis,
+                on_root([seen.min[axis], seen.max[axis]]),
+                edges,
+                on_root([held.min[axis], held.max[axis]]),
+            ),
+        }
     });
     let region = Region {
         min: [0, 1].map(|axis: usize| i64::from(axes[axis].read.start - origin[axis])),
@@ -290,7 +308,8 @@ pub fn apply_background_blur(
     if axes.iter().any(|axis| axis.read.is_empty()) {
         return Ok(());
     }
-    let turned = if is_upright_glass(spec.transform) {
+    let has_uv_box = turned_axes.is_some_and(|t| t.box_uv.is_some());
+    let turned = if is_upright_glass(spec.transform) || has_uv_box {
         None
     } else {
         let own_box = PathData::rect(path_data(dl, spec.path)?.bounds);
@@ -299,9 +318,25 @@ pub fn apply_background_blur(
     };
     let canvas = canvas_behind(session, draw, layers, dl, region, whole, turned)?;
     let corner = [0, 1].map(|axis: usize| region.origin()[axis] + origin[axis]);
-    let cells = blur_cells(session, lattice, &axes, &canvas, corner)?;
-    let is_opaque = canvas.is_opaque;
-    drop(canvas);
+    let is_opaque = canvas.is_opaque && !has_uv_box;
+    let cells = match turned_axes {
+        Some(turned) => {
+            let sampled = sample_cells(session, lattice, &axes, &canvas, corner)?;
+            drop(canvas);
+            blur_turned_spans(
+                session,
+                lattice,
+                [&axes[0].parts, &axes[1].parts],
+                sampled,
+                &turned,
+            )?
+        }
+        None => {
+            let cells = blur_cells(session, lattice, &axes, &canvas, corner)?;
+            drop(canvas);
+            cells
+        }
+    };
     let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
     show(
         session,
@@ -419,6 +454,18 @@ fn upload_axes<T>(
     })
 }
 
+/// Samples the canvas into cells without blurring (used before rotated turned-glass passes).
+fn sample_cells(
+    session: &mut GpuReplaySession<'_>,
+    lattice: Lattice,
+    axes: &[CanvasAxis; 2],
+    canvas: &Canvas,
+    corner: [i32; 2],
+) -> DesignResult<PooledTexture> {
+    let glass = &session.pipes.glass;
+    run_canvas_passes(session, lattice, axes, canvas, corner, &[&glass.sample])
+}
+
 /// The canvas, whose first pixel is the root texel `corner`, blurred and weighed; every sample is the picture of one pass.
 fn blur_cells(
     session: &mut GpuReplaySession<'_>,
@@ -426,6 +473,25 @@ fn blur_cells(
     axes: &[CanvasAxis; 2],
     canvas: &Canvas,
     corner: [i32; 2],
+) -> DesignResult<PooledTexture> {
+    let glass = &session.pipes.glass;
+    run_canvas_passes(
+        session,
+        lattice,
+        axes,
+        canvas,
+        corner,
+        &[&glass.sample, &glass.across, &glass.down],
+    )
+}
+
+fn run_canvas_passes(
+    session: &mut GpuReplaySession<'_>,
+    lattice: Lattice,
+    axes: &[CanvasAxis; 2],
+    canvas: &Canvas,
+    corner: [i32; 2],
+    pipelines: &[&wgpu::RenderPipeline],
 ) -> DesignResult<PooledTexture> {
     let [across, down] = axes;
     let samples = [0, 1].map(|axis: usize| {
@@ -447,7 +513,6 @@ fn blur_cells(
         let mut weights = weights.iter();
         weights.try_for_each(|weight| out.write_f32(*weight as f32))
     })?;
-    let glass = &session.pipes.glass;
     CellPasses {
         size: [across, down].map(|axis| axis.samples.len() as u32),
         samples: Some(&samples),
@@ -455,12 +520,7 @@ fn blur_cells(
         is_opaque: canvas.is_opaque,
         beyond: None,
     }
-    .run(
-        session,
-        lattice,
-        canvas.samples.clone(),
-        &[&glass.sample, &glass.across, &glass.down],
-    )
+    .run(session, lattice, canvas.samples.clone(), pipelines)
 }
 
 /// Blurs the finished cells of pictures; all weigh the same, or as much as their alpha if they are else opaque.

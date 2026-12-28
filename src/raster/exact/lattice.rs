@@ -24,7 +24,7 @@ pub use fading::{
 };
 pub use picture::{CellArea, HALVES_ONE, PictureAxis, PicturePart, Wanted};
 pub use silhouette::{RoundedBox, Silhouette};
-pub use turned::{TurnedAxes, TurnedPassCoords, TurnedTap};
+pub use turned::{TilePartSpan, TurnedAxes, TurnedPassCoords, TurnedTap};
 
 /// Texels along each side of a tile, whose cells hang on no other tile.
 pub const TILE_TEXELS: i64 = 512;

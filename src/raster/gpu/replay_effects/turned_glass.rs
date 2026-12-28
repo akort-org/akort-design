@@ -11,7 +11,9 @@ use super::passes::{
     view_of,
 };
 use crate::error::DesignResult;
-use crate::raster::exact::lattice::{Lattice, PictureAxis, TurnedAxes, TurnedPassCoords};
+use crate::raster::exact::lattice::{
+    Lattice, PictureAxis, TilePartSpan, TurnedAxes, TurnedPassCoords,
+};
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 
 pub(super) const TURNED_UNIFORM_BYTES: usize = 32;
@@ -25,10 +27,11 @@ const FLAG_EXPORT: u32 = 4;
 
 fn upload_bounds(
     session: &mut GpuReplaySession<'_>,
-    axes: &[PictureAxis; 2],
+    cells: [u32; 2],
+    parts: [&[TilePartSpan]; 2],
 ) -> DesignResult<UploadSlice> {
-    let bx = TurnedAxes::part_bounds(&axes[0]);
-    let by = TurnedAxes::part_bounds(&axes[1]);
+    let bx = TurnedAxes::part_bounds_of(cells[0], parts[0]);
+    let by = TurnedAxes::part_bounds_of(cells[1], parts[1]);
     let kind = UploadKind::Storage;
     let align = session.default_alignment(kind);
     let bytes = (bx.len() + by.len()) * TURNED_BOUND_BYTES;
@@ -65,6 +68,27 @@ pub(super) fn blur_turned(
     session: &mut GpuReplaySession<'_>,
     lattice: Lattice,
     axes: &[PictureAxis; 2],
+    source: PooledTexture,
+    turned: &TurnedAxes,
+) -> DesignResult<PooledTexture> {
+    let spans = axes.each_ref().map(|axis| {
+        axis.parts
+            .iter()
+            .map(|p| TilePartSpan {
+                tile: p.tile(),
+                offset: p.offset,
+                table: p.table(),
+            })
+            .collect::<Vec<_>>()
+    });
+    blur_turned_spans(session, lattice, [&spans[0], &spans[1]], source, turned)
+}
+
+/// Same as [`blur_turned`], taking generic tile spans (`PictureAxis` or `CanvasAxis`).
+pub(super) fn blur_turned_spans(
+    session: &mut GpuReplaySession<'_>,
+    lattice: Lattice,
+    parts: [&[TilePartSpan]; 2],
     mut source: PooledTexture,
     turned: &TurnedAxes,
 ) -> DesignResult<PooledTexture> {
@@ -80,12 +104,12 @@ pub(super) fn blur_turned(
         }
         Ok(())
     })?;
-    let bounds_buf = upload_bounds(session, axes)?;
+    let bounds_buf = upload_bounds(session, size, parts)?;
     let is_export = session.rounding == FigmaRounding::Export;
     let loads = u64::from(4 * (2 * tap_count - 1));
 
     for (pass_idx, dir) in [turned.u_dir, turned.v_dir].into_iter().enumerate() {
-        let pass_coords = turned.pass_coords(axes, lattice, pass_idx);
+        let pass_coords = turned.pass_coords_of(parts, size, lattice, pass_idx);
         let is_boxed = pass_coords.is_some();
         let box_len = pass_coords.as_ref().map_or(0.0, |c| c.box_len);
         let coords_buf = match &pass_coords {

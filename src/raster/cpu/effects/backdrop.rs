@@ -7,7 +7,7 @@ use tiny_skia::{Pixmap, PremultipliedColorU8};
 use super::picture::{Extent, Kept};
 use super::{PixelRegion, ResolvedBgBlur};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::Transform2D;
+use crate::ir::{ColorRgba, Transform2D};
 use crate::limits::MemoryReservation;
 use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
 use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
@@ -149,11 +149,33 @@ impl CpuTinySkiaBackend<'_> {
                     on_root(0, [0, width.into()]),
                     on_root(1, [0, height.into()]),
                 ];
+                let pad = if turned_axes.is_some_and(|t| t.box_uv.is_some()) {
+                    3.0 * inside.cell_texels()
+                } else {
+                    0.0
+                };
+                let reach_xy = turned_axes.map(|t| t.reach_xy(inside));
                 let axes = [0, 1].map(|axis: usize| {
-                    let edges = [glass[axis], glass[axis + 2]];
-                    CanvasAxis::new(inside, axis, seen[axis].clone(), edges, held[axis].clone())
+                    let edges = [glass[axis] - pad, glass[axis + 2] + pad];
+                    match reach_xy {
+                        Some(reach) => CanvasAxis::with_reach(
+                            inside,
+                            axis,
+                            seen[axis].clone(),
+                            edges,
+                            held[axis].clone(),
+                            reach[axis],
+                        ),
+                        None => CanvasAxis::new(
+                            inside,
+                            axis,
+                            seen[axis].clone(),
+                            edges,
+                            held[axis].clone(),
+                        ),
+                    }
                 });
-                match self.blur_canvas(dl, surfaces, scratch, inside, axes)? {
+                match self.blur_canvas(dl, surfaces, scratch, inside, axes, turned_axes)? {
                     Some(cells) => cells,
                     None => return Ok(None),
                 }
@@ -179,11 +201,23 @@ impl CpuTinySkiaBackend<'_> {
         turned_axes: Option<TurnedAxes>,
         selection: BackdropSelection,
     ) -> DesignResult<Option<Redrawn>> {
-        let Some(underlay) = dl.underlay.as_deref() else {
-            return Ok(None);
-        };
-        let Some(behind) = CanvasPage::behind_glass(underlay, blur.is_upright) else {
-            return Ok(None);
+        let (underlay, behind) = match dl.underlay.as_deref() {
+            Some(underlay) => {
+                let Some(behind) = CanvasPage::behind_glass(underlay, blur.is_upright) else {
+                    return Ok(None);
+                };
+                (Some(underlay), behind)
+            }
+            None if !blur.is_upright && dl.page_origin.is_some() => {
+                let Some(page) = dl
+                    .background
+                    .filter(|c| paint::background_bytes(Some(*c))[3] == 255)
+                else {
+                    return Ok(None);
+                };
+                (None, Some(ColorRgba { a: 1.0, ..page }))
+            }
+            None => return Ok(None),
         };
         let ts = view.canvas_viewport();
         if ts.m01 != 0.0 || ts.m10 != 0.0 || ts.m00 <= 0.0 || ts.m11 <= 0.0 {
@@ -228,10 +262,11 @@ impl CpuTinySkiaBackend<'_> {
             strip[(side + 2) % 4] = seen[side];
             strip
         });
-        let mut touchers = [underlay, dl].map(|list| {
-            let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
-            boxes.map(|area| Toucher::new(list, ts, (self.eff_scale, self.look.kernel), size, area))
-        });
+        let boxes = [box_of, beside[0], beside[1], beside[2], beside[3]];
+        let toucher =
+            |list, area| Toucher::new(list, ts, (self.eff_scale, self.look.kernel), size, area);
+        let mut dl_touchers = boxes.map(|area| toucher(dl, area));
+        let mut ul_touchers = underlay.map(|ul| boxes.map(|area| toucher(ul, area)));
         // Read from the glasses of carbon 57561:3504, which leave nothing beyond the cut, and of the dialogs of sds. Their sides are all ties, and black is more frequent there. Open: Figma changes between black and clear along some of them, and above the glasses of 522:11573 and 522:11608 it is clear.
         let cut = blur.is_in_round_clip.then(|| {
             let [x, y] = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
@@ -248,7 +283,15 @@ impl CpuTinySkiaBackend<'_> {
             (ground != inside, cut),
             &self.budget,
             |list, cmd, reach| {
-                let [inner, beside @ ..] = &mut touchers[usize::from(std::ptr::eq(list, dl))];
+                let active = if std::ptr::eq(list, dl) {
+                    &mut dl_touchers
+                } else {
+                    match ul_touchers.as_mut() {
+                        Some(ul) => ul,
+                        None => return false,
+                    }
+                };
+                let [inner, beside @ ..] = active;
                 if is_progressive {
                     match reach {
                         Reach::Box => inner.touches(cmd),
@@ -389,6 +432,7 @@ impl CpuTinySkiaBackend<'_> {
         scratch: Option<Scratch<'_>>,
         lattice: Lattice,
         axes: [CanvasAxis; 2],
+        turned_axes: Option<TurnedAxes>,
     ) -> DesignResult<Option<BlurredCells>> {
         if axes.iter().any(|axis| axis.read.is_empty()) {
             return Ok(None);
@@ -432,10 +476,21 @@ impl CpuTinySkiaBackend<'_> {
         let data = pixels.data().as_chunks::<4>().0;
         let samples = (self.passes.range(), self.rounding);
         let is_opaque = page.is_weighed_by_alpha();
-        let blurred = BlurredCanvas::new(lattice, axes.each_ref(), is_opaque, samples, |x, y| {
+        let read_texel = |x: i32, y: i32| {
             let [x, y] = [x - corner[0], y - corner[1]].map(|at| at as usize);
             data[y * size[0] as usize + x]
-        });
+        };
+        let blurred = match turned_axes {
+            Some(turned) => BlurredCanvas::from_turned(
+                lattice,
+                axes.each_ref(),
+                &turned,
+                is_opaque,
+                samples,
+                read_texel,
+            ),
+            None => BlurredCanvas::new(lattice, axes.each_ref(), is_opaque, samples, read_texel),
+        };
         Ok(Some(BlurredCells::Canvas(axes, blurred)))
     }
 

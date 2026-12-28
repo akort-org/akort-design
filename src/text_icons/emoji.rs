@@ -30,6 +30,8 @@ const VARIATION_SELECTOR_16: char = '\u{FE0F}';
 const MAX_CACHED_EMOJI_SETS: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FONT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DIR_DEPTH: usize = 16;
 
 pub(crate) fn is_figma_emoji_family(family: &str) -> bool {
     family.eq_ignore_ascii_case(FIGMA_EMOJI_FAMILY)
@@ -47,12 +49,17 @@ pub(crate) enum EmojiRaster {
     Unavailable(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct EmojiCacheKey {
     source: EmojiSource,
     font_dirs: Vec<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
-    file_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    dir_stamps: Vec<Vec<(PathBuf, FileStamp)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    file_stamp: Option<FileStamp>,
 }
 
 impl EmojiCacheKey {
@@ -62,18 +69,71 @@ impl EmojiCacheKey {
                 source: source.clone(),
                 font_dirs: Vec::new(),
                 #[cfg(not(target_arch = "wasm32"))]
+                dir_stamps: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
                 file_stamp: std::fs::metadata(_path)
                     .ok()
+                    .filter(|meta| meta.is_file())
                     .map(|meta| (meta.len(), meta.modified().ok())),
             },
-            EmojiSource::Auto | EmojiSource::Apple | EmojiSource::Noto => Self {
-                source: source.clone(),
-                font_dirs: effective_font_dirs(extra_font_dirs),
+            EmojiSource::Auto | EmojiSource::Apple | EmojiSource::Noto => {
+                let font_dirs = effective_font_dirs(extra_font_dirs);
                 #[cfg(not(target_arch = "wasm32"))]
-                file_stamp: None,
-            },
+                let dir_stamps = font_dirs.iter().map(|dir| stamp_font_dir(dir)).collect();
+                Self {
+                    source: source.clone(),
+                    font_dirs,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    dir_stamps,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    file_stamp: None,
+                }
+            }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stamp_font_dir(dir: &std::path::Path) -> Vec<(PathBuf, FileStamp)> {
+    fn walk(dir: &std::path::Path, depth: usize, out: &mut Vec<(PathBuf, FileStamp)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if depth > 0 {
+                    walk(&path, depth - 1, out);
+                }
+            } else if meta.is_file() && is_font_extension(&path) {
+                out.push((path, (meta.len(), meta.modified().ok())));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, MAX_DIR_DEPTH, &mut out);
+    out.sort();
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_font_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| {
+            ["ttf", "otf", "ttc", "otc"]
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(ext))
+        })
+}
+
+fn emoji_cache() -> &'static Mutex<BTreeMap<EmojiCacheKey, Arc<Mutex<EmojiFonts>>>> {
+    static FONTS: OnceLock<Mutex<BTreeMap<EmojiCacheKey, Arc<Mutex<EmojiFonts>>>>> =
+        OnceLock::new();
+    FONTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 /// Draws one emoji sequence for a box `target_px` pixels wide; running out of budget is an error.
@@ -84,21 +144,24 @@ pub(crate) fn rasterize_emoji(
     extra_font_dirs: &[PathBuf],
     budget: &RequestMemoryBudget,
 ) -> DesignResult<EmojiRaster> {
-    static FONTS: OnceLock<Mutex<BTreeMap<EmojiCacheKey, Arc<Mutex<EmojiFonts>>>>> =
-        OnceLock::new();
     let key = EmojiCacheKey::for_request(source, extra_font_dirs);
     let entry = {
-        let mut cache = FONTS
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
+        let mut cache = emoji_cache()
             .lock()
             .map_err(|_| DesignError::Internal("emoji font cache mutex poisoned".to_owned()))?;
         if let Some(existing) = cache.get(&key) {
             Arc::clone(existing)
         } else {
+            let loaded = EmojiFonts::load(&key);
+            if loaded.faces.is_empty() {
+                let mut loaded = loaded;
+                drop(cache);
+                return loaded.rasterize(code_points, target_px, budget);
+            }
             if cache.len() >= MAX_CACHED_EMOJI_SETS {
                 cache.clear();
             }
-            let loaded = Arc::new(Mutex::new(EmojiFonts::load(&key)));
+            let loaded = Arc::new(Mutex::new(loaded));
             cache.insert(key, Arc::clone(&loaded));
             loaded
         }
@@ -847,5 +910,36 @@ mod tests {
         assert!(!is_figma_emoji_family(NOTO_EMOJI_FAMILY));
         assert_eq!((image.width(), image.height()), (2, 2));
         assert_eq!(reservation.bytes(), image.rgba().len());
+    }
+
+    #[test]
+    fn font_dir_changes_invalidate_emoji_cache_and_empty_results_are_not_pinned() {
+        let dir = tempfile::tempdir().expect("dir");
+        let dirs = [dir.path().to_path_buf()];
+        let key_empty = EmojiCacheKey::for_request(&EmojiSource::Apple, &dirs);
+
+        let budget = RequestMemoryBudget::default();
+        let res = rasterize_emoji(&PLAY, 18.0, &EmojiSource::Apple, &dirs, &budget).unwrap();
+        assert!(matches!(res, EmojiRaster::Unavailable(_)));
+        assert!(
+            !emoji_cache().lock().unwrap().contains_key(&key_empty),
+            "empty emoji font lookup must not be pinned in the process cache"
+        );
+
+        let font_path = dir.path().join("Added.ttf");
+        std::fs::write(&font_path, INTER_FONT_TTF).expect("write font");
+        let key_added = EmojiCacheKey::for_request(&EmojiSource::Apple, &dirs);
+        assert_ne!(
+            key_empty, key_added,
+            "adding a font file to a font dir must change the emoji cache key"
+        );
+
+        let grown = [INTER_FONT_TTF, &[0]].concat();
+        std::fs::write(&font_path, grown).expect("grow font");
+        let key_grown = EmojiCacheKey::for_request(&EmojiSource::Apple, &dirs);
+        assert_ne!(
+            key_added, key_grown,
+            "modifying a font file in a font dir must change the emoji cache key"
+        );
     }
 }

@@ -297,7 +297,7 @@ fn overrides_edit_existing_append_and_create_body() {
     assert!(text.contains("// keep comment\r\n"));
     assert!(text.contains("override btn.label text=\"New\"\r\n"));
     assert!(text.contains("override btn.bg fill=$c2\r\n"));
-    assert!(text.contains("override btn.block fill=#445566\r\n"));
+    assert!(text.contains("override btn.block {\r\n      fill #445566\r\n    }\r\n"));
     assert!(text.contains("override btn.none fill=#778899\r\n"));
     assert!(text.contains("override btn.icon visible=false\r\n"));
     assert!(text.contains("override btn.box opacity=0.9\r\n"));

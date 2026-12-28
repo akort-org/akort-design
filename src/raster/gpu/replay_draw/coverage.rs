@@ -89,6 +89,25 @@ pub(super) fn boolean_coverage<'d>(
     Ok(cached.and_then(|cached| cached.coverage.as_ref()))
 }
 
+/// The samples in `area` that a single path covers; `None` without any.
+pub(in crate::raster::gpu) fn path_samples(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    (path, fill_rule, transform): (
+        crate::raster::display_list::PathId,
+        PathFillRule,
+        crate::ir::Transform2D,
+    ),
+    region: crate::raster::gpu::replay_effects::Region,
+) -> DesignResult<Option<PooledTexture>> {
+    let leaf = BooleanExpr::Leaf {
+        path,
+        fill_rule,
+        transform,
+    };
+    Ok(eval_boolean(session, dl, &leaf, (PixelRect::of(region), [0.0; 2]))?.flatten())
+}
+
 /// The samples in `area` that a Boolean covers when it is moved by `offset` pixels; `None` without any.
 pub(super) fn moved_boolean(
     session: &mut GpuReplaySession<'_>,

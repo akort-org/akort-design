@@ -108,7 +108,23 @@ impl ImageSpace {
     ) -> Option<Self> {
         let level = |reduction| image.level_for(reduction);
         let placed = (placement, QuarterTurns::default());
-        Self::nearest(node_to_canvas, node_size, image, placed, level)
+        Self::nearest(node_to_canvas, node_size, image, placed, level, true)
+    }
+
+    /// Nearest-neighbor space over the full base image without card-tile shifts, for silhouette pictures sampled at texel centers.
+    pub fn nearest_whole_center(
+        node_to_canvas: Affine,
+        node_size: [f32; 2],
+        image: ImageLevels,
+        placed: (ImagePlacement, QuarterTurns),
+    ) -> Option<Self> {
+        let level = image.finest();
+        let whole = Self::nearest(node_to_canvas, node_size, image, placed, |_| level, false)?;
+        let is_empty_outside = matches!(placed.0, ImagePlacement::Fit | ImagePlacement::Crop(_));
+        Some(Self {
+            is_empty_outside,
+            ..whole
+        })
     }
 
     /// As an export with `sampling` reads the image; `origin` is the root texel of the canvas texel 0.
@@ -124,7 +140,14 @@ impl ImageSpace {
         let texels_per_px = match sampling {
             ImageSampling::Nearest => {
                 let level = |reduction| image.level_for(reduction);
-                return Self::nearest(node_to_canvas, node_size, image, (placement, turns), level);
+                return Self::nearest(
+                    node_to_canvas,
+                    node_size,
+                    image,
+                    (placement, turns),
+                    level,
+                    true,
+                );
             }
             ImageSampling::NearestOfWhole => None,
             ImageSampling::Cubic { texels_per_px } => Some(texels_per_px),
@@ -132,7 +155,7 @@ impl ImageSpace {
         // Such exports never read a reduced image.
         let level = image.finest();
         let placed = (placement, turns);
-        let whole = Self::nearest(node_to_canvas, node_size, image, placed, |_| level)?;
+        let whole = Self::nearest(node_to_canvas, node_size, image, placed, |_| level, true)?;
         let unit = unit_placement(node_size, turns.size(image.size(0)), placement)?;
         let size = image.size(level);
         let is_empty_outside = matches!(placement, ImagePlacement::Fit | ImagePlacement::Crop(_));
@@ -167,6 +190,7 @@ impl ImageSpace {
         image: ImageLevels,
         (placement, turns): (ImagePlacement, QuarterTurns),
         level_for: impl Fn(f64) -> u32,
+        use_card: bool,
     ) -> Option<Self> {
         let node = NodeBox::snapped(node_to_canvas, node_size);
         let full = image.size(0);
@@ -183,7 +207,8 @@ impl ImageSpace {
                 let mut maps = [map(0)?, map(1)?];
                 let ends = [0, 1].map(|axis: usize| lines[axis].ends(axes[axis][1]));
                 // On which quad Figma draws a fitted image is not known: neither the node nor the image in it fits all exports.
-                let card = CardQuad::new(axes, ends).filter(|_| placement != ImagePlacement::Fit);
+                let card = CardQuad::new(axes, ends)
+                    .filter(|_| use_card && placement != ImagePlacement::Fit);
                 for (map, step) in maps.iter_mut().zip(card.iter().flat_map(CardQuad::steps)) {
                     map.step = step;
                 }
@@ -297,6 +322,39 @@ impl ImageSpace {
         let mean = [color[0], color[1], color[2], alpha].map(store);
         let [red, green, blue, alpha] = mean.map(|byte| read_unit(byte, FigmaRounding::Export));
         Some([red * alpha, green * alpha, blue * alpha, alpha])
+    }
+
+    /// The texel of the level at picture texel center `(texel + 0.5)`; `None` paints nothing.
+    pub fn texel_center(&self, texel: [i64; 2]) -> Option<[u32; 2]> {
+        let found = match &self.position {
+            ImagePosition::Upright(maps) => {
+                let half = i64::from(UNITS_PER_TEXEL / 2);
+                let distance = [0, 1].map(|axis: usize| {
+                    let place = texel[axis]
+                        .saturating_mul(i64::from(UNITS_PER_TEXEL))
+                        .saturating_add(half);
+                    place
+                        .saturating_sub(i64::from(maps[axis].corner))
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+                });
+                [0, 1].map(|axis: usize| {
+                    maps[axis].texel(
+                        maps[axis].start,
+                        distance[axis],
+                        self.size[axis],
+                        self.repeats,
+                    )
+                })
+            }
+            ImagePosition::Turned(space) => {
+                let point = [texel[0] as f32 + 0.5, texel[1] as f32 + 0.5];
+                let place = space.at(point);
+                [0, 1].map(|axis: usize| turned_texel(place[axis], self.size[axis], self.repeats))
+            }
+        };
+        let [x, y] = found;
+        let is_outside = self.is_empty_outside && !(x.is_inside && y.is_inside);
+        (!is_outside).then_some([x.texel, y.texel])
     }
 
     /// The texel of the level that a pass reads for a canvas texel; `None` paints nothing. [`ImageReader`] is faster for many.

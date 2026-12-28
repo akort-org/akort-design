@@ -313,8 +313,12 @@ pub(super) fn lone_child_shape(
     let Some(form) = form else {
         return Ok(None);
     };
-    let recorded = ShapePath::build(ctx, node, size[0], size[1])?.recorded(ctx)?;
-    Ok(recorded.map(|(path, fill_rule)| EffectSource::RoundRect {
+    let Some((path, fill_rule)) = ShapePath::build(ctx, node, size[0], size[1])?.recorded(ctx)?
+    else {
+        return Ok(None);
+    };
+    super::fading::note_fading_image(ctx, node, path, (size, transform))?;
+    Ok(Some(EffectSource::RoundRect {
         path,
         rect: form.rect,
         radius: form.radius,

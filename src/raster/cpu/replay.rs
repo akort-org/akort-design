@@ -19,6 +19,7 @@ use crate::raster::hairline::{hairline_coverage, hairline_opacity, hairline_outl
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint::is_custom_blend_mode;
 use crate::raster::push_diagnostic_dedup_into;
+use crate::raster::raster_shadow::{ShadowImageMasks, has_lattice, image_shadow_approximated};
 
 use super::compositing::SurfaceStack;
 use super::effects::{
@@ -674,6 +675,20 @@ impl CpuTinySkiaBackend<'_> {
         Ok(entry)
     }
 
+    fn shadow_image_masks(
+        &mut self,
+        dl: &DisplayList,
+        source: EffectSource,
+        kind: ShadowKind,
+    ) -> DesignResult<ShadowImageMasks> {
+        if matches!(kind, ShadowKind::Inner) {
+            return Ok(ShadowImageMasks::empty());
+        }
+        ShadowImageMasks::resolve(dl, source, |asset_hash, node_id| {
+            self.image_alpha_mask(asset_hash, node_id)
+        })
+    }
+
     fn replay_shadow(
         &mut self,
         dl: &DisplayList,
@@ -682,6 +697,10 @@ impl CpuTinySkiaBackend<'_> {
         spec: ShadowSpec,
         kind: ShadowKind,
     ) -> DesignResult<()> {
+        let images = self.shadow_image_masks(dl, source, kind)?;
+        if let Some(diag) = image_shadow_approximated(source, spec.spread, spec.radius, &images) {
+            push_diagnostic_dedup_into(&mut self.diagnostics, diag);
+        }
         let view = surfaces.view();
         let (path, spread_path, fill_rule, transform) = match source {
             EffectSource::Path {
@@ -707,7 +726,7 @@ impl CpuTinySkiaBackend<'_> {
                     return Ok(());
                 };
                 let src = ShadowSource::Boolean(&coverage);
-                if self.replay_raster_shadow(dl, surfaces, source, src, spec, kind)? {
+                if self.replay_raster_shadow(dl, surfaces, source, &images, src, spec, kind)? {
                     return Ok(());
                 }
                 if !is_unblurred(spec, self.eff_scale) {
@@ -738,7 +757,7 @@ impl CpuTinySkiaBackend<'_> {
                     spread: source.kernel_spread(spec.spread),
                     ..spec
                 };
-                if self.replay_raster_shadow(dl, surfaces, source, own_src, spec, kind)? {
+                if self.replay_raster_shadow(dl, surfaces, source, &images, own_src, spec, kind)? {
                     return Ok(());
                 }
                 let offset = spec
@@ -773,12 +792,14 @@ impl CpuTinySkiaBackend<'_> {
             ..spec
         };
         let sources = [cast, own].map(ShadowSource::Path);
-        if let EffectSource::RoundRect {
-            rect,
-            radius,
-            is_circle,
-            ..
-        } = source
+        let skip_closed_form = !images.is_empty() && spec.spread == 0.0 && has_lattice(spec.radius);
+        if !skip_closed_form
+            && let EffectSource::RoundRect {
+                rect,
+                radius,
+                is_circle,
+                ..
+            } = source
         {
             let caster = RoundRectCaster {
                 rect,
@@ -790,18 +811,20 @@ impl CpuTinySkiaBackend<'_> {
                 return Ok(());
             }
         }
-        if self.replay_raster_shadow(dl, surfaces, source, sources[1], spec, kind)? {
+        if self.replay_raster_shadow(dl, surfaces, source, &images, sources[1], spec, kind)? {
             return Ok(());
         }
         self.apply_shadow(surfaces, sources, spec, kind)
     }
 
     /// False for a shadow with hard edges.
+    #[allow(clippy::too_many_arguments)]
     fn replay_raster_shadow(
         &mut self,
         dl: &DisplayList,
         surfaces: &mut SurfaceStack<'_>,
         source: EffectSource,
+        images: &ShadowImageMasks,
         own: ShadowSource<'_>,
         spec: ShadowSpec,
         kind: ShadowKind,
@@ -813,7 +836,7 @@ impl CpuTinySkiaBackend<'_> {
         let view = surfaces.view();
         let place = (view, self.surface_rows(view, surfaces.size().1));
         let surface = surfaces.target_and_clip();
-        self.apply_raster_shadow(dl, surface, source, own, spec, place)
+        self.apply_raster_shadow(dl, surface, (source, images), own, spec, place)
     }
 
     /// False if the shadow has no closed form after all and must be drawn from its path.

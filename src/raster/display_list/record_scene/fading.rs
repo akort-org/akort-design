@@ -1,7 +1,8 @@
 //! Fading gradient (and later image) casters for unspread blurred drop shadows.
 
 use crate::error::DesignResult;
-use crate::ir::{EffectKind, NodeKind, NodeRecord, Transform2D};
+use crate::ir::{EffectKind, ImageScaleMode, NodeKind, NodeRecord, PaintKind, Transform2D};
+use crate::raster::exact::image_levels::QuarterTurns;
 use crate::raster::run_own_color;
 
 use super::super::record_ctx::RecordContext;
@@ -130,7 +131,79 @@ fn text_has_mixed_paint(ctx: &RecordContext<'_>, node: &NodeRecord) -> bool {
     })
 }
 
-/// Lets a drop shadow without a spread fall only from where the gradients of the node show; reports one for which that is not known.
+/// Records `FadingFill` for a node whose visible fills are all images, so replay can test for transparent texels.
+pub(super) fn note_fading_image(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    path: PathId,
+    (node_size, node_transform): ([f32; 2], Transform2D),
+) -> DesignResult<()> {
+    if ctx.builder.has_fading_fill(path) {
+        return Ok(());
+    }
+    let Some(fill) = resolve_fading_images(ctx, node, node_size, node_transform)? else {
+        return Ok(());
+    };
+    ctx.builder.set_fading_fill(path, fill)
+}
+
+fn resolve_fading_images(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    node_size: [f32; 2],
+    node_transform: Transform2D,
+) -> DesignResult<Option<FadingFill>> {
+    let mut visible = node
+        .fills
+        .iter()
+        .filter(|fill| is_visible_paint(fill))
+        .peekable();
+    if visible.peek().is_none() {
+        let Some(asset_hash) = node
+            .image_asset
+            .as_deref()
+            .filter(|_| node.kind == NodeKind::Image)
+        else {
+            return Ok(None);
+        };
+        let paint = ResolvedPaint::Image {
+            asset_hash: asset_hash.to_owned(),
+            node_id: node.id.as_str().to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            turns: QuarterTurns::default(),
+            filters: None,
+            is_video_poster: false,
+            is_direct: false,
+        };
+        return Ok(Some(FadingFill {
+            paints: vec![(paint, 1.0)],
+            node_size,
+            node_transform,
+        }));
+    }
+    let mut paints = Vec::new();
+    for fill in visible {
+        if !matches!(fill.kind, PaintKind::Image { .. }) {
+            return Ok(None);
+        }
+        let Some(found) = ctx.resolve_paint(fill, node.id.as_str())? else {
+            return Ok(None);
+        };
+        if !matches!(found.paint, ResolvedPaint::Image { .. }) {
+            return Ok(None);
+        }
+        paints.push((found.paint, found.opacity));
+    }
+    Ok((!paints.is_empty()).then_some(FadingFill {
+        paints,
+        node_size,
+        node_transform,
+    }))
+}
+
+/// Lets a drop shadow without a spread fall only from where the gradients or transparent images of the node show; reports one for which that is not known.
 pub(super) fn note_fading_fill(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
@@ -138,6 +211,9 @@ pub(super) fn note_fading_fill(
     (node_size, node_transform): ([f32; 2], Transform2D),
     (effect, spread): (usize, f32),
 ) -> DesignResult<()> {
+    if let EffectSource::Path { path, .. } = source {
+        note_fading_image(ctx, node, path, (node_size, node_transform))?;
+    }
     if !fades_without_spread(node, spread) {
         return Ok(());
     }

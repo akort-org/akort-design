@@ -20,7 +20,7 @@ use super::closed_form::{
     Content, ShadowShape, ShadowSide, closed_form_rect, fades_without_spread, visible_strokes,
 };
 use super::cutouts::Cutout;
-use super::fading::{has_blurred_unspread_drop_shadow, note_fading_fill};
+use super::fading::{has_blurred_unspread_drop_shadow, note_fading_fill, note_fading_image};
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
 
@@ -429,6 +429,9 @@ pub(super) fn settle_shadows(
         } = outline
             && let Some(form) = closed_form_rect(node, size, transform, content, shadow)
         {
+            if shadow.side == ShadowSide::Drop {
+                note_fading_image(ctx, node, path, (size, node_transform))?;
+            }
             let new = EffectSource::RoundRect {
                 path,
                 rect: form.rect,
@@ -440,14 +443,18 @@ pub(super) fn settle_shadows(
             ctx.builder.set_shadow_source(command, new)?;
             continue;
         }
-        if shadow.side == ShadowSide::Drop && shadow.is_blurred() {
-            note_fading_fill(
-                ctx,
-                node,
-                source,
-                (size, node_transform),
-                (effect, shadow.spread),
-            )?;
+        if shadow.side == ShadowSide::Drop {
+            if shadow.is_blurred() {
+                note_fading_fill(
+                    ctx,
+                    node,
+                    source,
+                    (size, node_transform),
+                    (effect, shadow.spread),
+                )?;
+            } else if let EffectSource::Path { path, .. } = source {
+                note_fading_image(ctx, node, path, (size, node_transform))?;
+            }
         }
         let new = spread_source(ctx, node, source, size, shadow)?;
         ctx.builder.set_shadow_source(command, new)?;

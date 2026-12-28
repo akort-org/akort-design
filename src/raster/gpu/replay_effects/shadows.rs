@@ -16,10 +16,13 @@ use super::tent::{draw_tent_shadow, report_tent_shadow};
 use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ColorRgba};
+use crate::raster::cpu::{CpuTinySkiaBackend, ImageVariant};
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{LEAST_SIGMA, MAX_OFFSET_PX, clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::exact::lattice::ImageAlphaMask;
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
+use crate::raster::raster_shadow::{ShadowImageMasks, has_lattice, image_shadow_approximated};
 
 /// Flags of `fs_shadow_tint_knockout`.
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1;
@@ -122,6 +125,21 @@ fn source_mask(
     rasterize_source_alpha_mask(session, draw, dl, source, area, offset)
 }
 
+fn resolve_shadow_images(
+    session: &GpuReplaySession<'_>,
+    dl: &DisplayList,
+    source: EffectSource,
+) -> DesignResult<ShadowImageMasks> {
+    let mut cpu = CpuTinySkiaBackend::new(session.assets, session.budget.clone());
+    ShadowImageMasks::resolve(dl, source, |asset_hash, node_id| {
+        let Ok(decoded) = cpu.decode_variant(&ImageVariant::full(asset_hash), node_id)? else {
+            return Ok(None);
+        };
+        let size = [decoded.pixmap.width(), decoded.pixmap.height()];
+        Ok(ImageAlphaMask::from_rgba(size, decoded.pixmap.data()))
+    })
+}
+
 /// Composites the shadow under the active clips; its coverage itself is unclipped.
 pub fn draw_drop_shadow(
     session: &mut GpuReplaySession<'_>,
@@ -131,14 +149,23 @@ pub fn draw_drop_shadow(
     show_behind_node: bool,
 ) -> DesignResult<()> {
     let (sigma, spread, offset) = shadow_pixels(session, &shadow);
-    if draw_tent_shadow(
-        session,
-        dl,
-        &shadow,
-        TentKind::Drop,
-        offset,
-        show_behind_node,
-    )? {
+    let images = resolve_shadow_images(session, dl, shadow.source)?;
+    if let Some(diag) =
+        image_shadow_approximated(shadow.source, shadow.spread, shadow.radius, &images)
+    {
+        push_diagnostic_dedup_into(session.diagnostics, diag);
+    }
+    let skip_closed_form = !images.is_empty() && shadow.spread == 0.0 && has_lattice(shadow.radius);
+    if !skip_closed_form
+        && draw_tent_shadow(
+            session,
+            dl,
+            &shadow,
+            TentKind::Drop,
+            offset,
+            show_behind_node,
+        )?
+    {
         return Ok(());
     }
     let kind = HardShadow::Drop {
@@ -153,7 +180,7 @@ pub fn draw_drop_shadow(
         OwnSamples::Outside
     };
     let exact = exact_offset(session, &shadow);
-    if draw_raster_shadow(session, draw, dl, &shadow, exact, shown)? {
+    if draw_raster_shadow(session, draw, dl, &shadow, &images, exact, shown)? {
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();
@@ -213,7 +240,16 @@ pub fn draw_inner_shadow(
         return Ok(());
     }
     let exact = exact_offset(session, &shadow);
-    if draw_raster_shadow(session, draw, dl, &shadow, exact, OwnSamples::Inside)? {
+    let empty = ShadowImageMasks::empty();
+    if draw_raster_shadow(
+        session,
+        draw,
+        dl,
+        &shadow,
+        &empty,
+        exact,
+        OwnSamples::Inside,
+    )? {
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();

@@ -7,6 +7,7 @@ use tiny_skia::{Rect, Transform};
 use wgpu::BindingResource as Binding;
 
 pub use self::boolean::BooleanPipelines;
+pub(in crate::raster::gpu) use self::coverage::path_samples;
 use self::coverage::{
     CachedBoolean, average_coverage, boolean_coverage, boolean_extent, canvas_path_bounds,
     moved_boolean, opaque_core, rasterize_path, stroke_coverage,

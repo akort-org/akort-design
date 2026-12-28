@@ -13,6 +13,7 @@ pub(crate) use effects::{aligned_texture_source_box, texture_export_disp_mat};
 #[cfg(feature = "gpu")]
 pub(crate) use images::ImagePaint;
 pub(crate) use images::ImageVariant;
+pub(in crate::raster) use images::image_placement;
 #[cfg(all(test, feature = "gpu"))]
 pub(crate) use images::test_assets;
 #[cfg(feature = "gpu")]

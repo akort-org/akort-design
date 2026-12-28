@@ -1,6 +1,7 @@
 mod levels;
 mod source;
 
+pub(in crate::raster) use source::image_placement;
 pub(crate) use source::{ImagePaint, ImageVariant, PlacedImage};
 
 use std::io::{self, Cursor, Read};
@@ -358,6 +359,36 @@ impl CpuTinySkiaBackend<'_> {
     #[cfg(any(test, feature = "gpu"))]
     pub(crate) fn take_diagnostics(&mut self) -> Vec<CapabilityDiagnostic> {
         std::mem::take(&mut self.diagnostics)
+    }
+
+    /// Returns the transparent-pixel `alpha > 0` mask of `asset_hash` using the decoded image cache; `None` if opaque or undecodable.
+    pub(super) fn image_alpha_mask(
+        &mut self,
+        asset_hash: &str,
+        node_id: &str,
+    ) -> DesignResult<Option<crate::raster::exact::lattice::ImageAlphaMask>> {
+        let variant = ImageVariant::full(asset_hash);
+        if !self.decoded_images.contains_key(&variant) {
+            match self.decode_variant(&variant, node_id)? {
+                Ok(decoded) => {
+                    self.make_image_cache_room(decoded.reservation.bytes());
+                    self.decoded_images_total_bytes = self
+                        .decoded_images_total_bytes
+                        .saturating_add(decoded.reservation.bytes());
+                    self.decoded_images.insert(variant.clone(), decoded);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        self.touch_decoded_image_lru(&variant);
+        let Some(decoded) = self.decoded_images.get(&variant) else {
+            return Ok(None);
+        };
+        let size = [decoded.pixmap.width(), decoded.pixmap.height()];
+        Ok(crate::raster::exact::lattice::ImageAlphaMask::from_rgba(
+            size,
+            decoded.pixmap.data(),
+        ))
     }
 
     /// False after a diagnostic when the image cannot be decoded.

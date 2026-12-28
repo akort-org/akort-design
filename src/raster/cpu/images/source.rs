@@ -99,7 +99,7 @@ impl<'p> ImagePaint<'p> {
         let (placement, filters) = if *is_video_poster {
             (ImagePlacement::Fill, None)
         } else {
-            let placement = placement(*scale_mode, *image_transform, *scaling_factor);
+            let placement = image_placement(*scale_mode, *image_transform, *scaling_factor);
             (placement, *filters)
         };
         Some(Self {
@@ -122,7 +122,11 @@ fn unmeasured_adjustments(node_id: &str) -> CapabilityDiagnostic {
 }
 
 /// A crop that cannot be inverted shows the whole image, and a tile without a usable scale its own size.
-fn placement(mode: ImageScaleMode, crop: Option<Transform2D>, scale: f32) -> ImagePlacement {
+pub(in crate::raster) fn image_placement(
+    mode: ImageScaleMode,
+    crop: Option<Transform2D>,
+    scale: f32,
+) -> ImagePlacement {
     match mode {
         ImageScaleMode::Fill => ImagePlacement::Fill,
         ImageScaleMode::Fit => ImagePlacement::Fit,

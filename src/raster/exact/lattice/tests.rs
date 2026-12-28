@@ -445,3 +445,45 @@ fn a_blur_much_wider_than_a_tile_keeps_a_cell_for_each() {
         }
     }
 }
+
+#[test]
+fn transparent_image_mask_and_cutout_follow_binary_alpha() {
+    use super::super::image_levels::{ImagePlacement, QuarterTurns};
+    use kurbo::Affine;
+
+    // Image with no alpha == 0 texel (even with partial alpha 128) keeps closed form.
+    let translucent = [0, 0, 0, 128].repeat(16);
+    assert!(ImageAlphaMask::from_rgba([4, 4], &translucent).is_none());
+
+    // Left half alpha == 0, right half alpha == 3 (any non-zero alpha casts and cuts out).
+    let mut half = vec![0_u8; 4 * 4 * 4];
+    for y in 0..4 {
+        for x in 2..4 {
+            half[(y * 4 + x) * 4 + 3] = 3;
+        }
+    }
+    let mask = ImageAlphaMask::from_rgba([4, 4], &half).expect("clear texels present");
+    assert!(!mask.shows(0, 0) && !mask.shows(1, 3));
+    assert!(mask.shows(2, 0) && mask.shows(3, 3));
+
+    let img = FadingImage {
+        mask,
+        node_to_canvas: Affine::IDENTITY,
+        node_size: [4.0, 4.0],
+        placement: ImagePlacement::Fill,
+        turns: QuarterTurns::default(),
+    };
+    let cutout = ImageCutout::new(vec![img.clone()]).expect("valid cutout");
+    for pass in 0..4 {
+        assert!(!cutout.cuts([0, 1], pass));
+        assert!(!cutout.cuts([1, 1], pass));
+        assert!(cutout.cuts([2, 1], pass));
+        assert!(cutout.cuts([3, 1], pass));
+    }
+
+    let masked = Silhouette::Masked {
+        inner: Box::new(square(0.0, 4.0)),
+        mask: SilhouetteMask::Images(vec![img]),
+    };
+    assert_eq!(spans(&masked, [0.0; 2], 1), [(2, 4)]);
+}

@@ -8,7 +8,7 @@ use super::super::pipelines::{
     texture_type, uniform_type,
 };
 use super::super::replay::path_data;
-use super::super::replay_draw::{DrawState, boolean_samples};
+use super::super::replay_draw::{DrawState, boolean_samples, path_samples};
 use super::super::replay_state::{
     FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
 };
@@ -21,7 +21,9 @@ use crate::raster::effects::CanvasScale;
 use crate::raster::exact::lattice::{LatticeShadow, LatticeTables, TILE_TEXELS};
 use crate::raster::exact::{FigmaRounding, PASS_COUNT};
 use crate::raster::push_diagnostic_dedup_into;
-use crate::raster::raster_shadow::{Caster, RasterShadow, left_out_spread, raster_shadow};
+use crate::raster::raster_shadow::{
+    Caster, RasterShadow, ShadowImageMasks, left_out_spread, raster_shadow,
+};
 use crate::raster::transform2d_to_skia;
 
 const UNIFORM_BYTES: usize = 112;
@@ -84,6 +86,7 @@ pub(super) fn draw_raster_shadow(
     draw: &mut DrawState,
     dl: &DisplayList,
     shadow: &Shadow,
+    images: &ShadowImageMasks,
     offset: [f64; 2],
     shown: OwnSamples,
 ) -> DesignResult<bool> {
@@ -102,7 +105,8 @@ pub(super) fn draw_raster_shadow(
         is_inner: shown == OwnSamples::Inside,
         is_layered: shadow.is_layered,
     };
-    let Some(found) = raster_shadow(dl, caster, scale, (session.rounding, session.look))? else {
+    let Some(found) = raster_shadow(dl, caster, images, scale, (session.rounding, session.look))?
+    else {
         return Ok(false);
     };
     if let Some(diagnostic) = left_out_spread(shadow.source, shadow.spread) {
@@ -112,6 +116,7 @@ pub(super) fn draw_raster_shadow(
     let Some(seen) = session.visible_area(region.min, region.max)? else {
         return Ok(true);
     };
+    let mut owned_mask = None;
     let own = match shadow.source {
         _ if shown == OwnSamples::All => None,
         EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
@@ -120,6 +125,28 @@ pub(super) fn draw_raster_shadow(
                 return Ok(true);
             }
             own
+        }
+        EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        }
+        | EffectSource::RoundRect {
+            path,
+            fill_rule,
+            transform,
+            ..
+        }
+        | EffectSource::SpreadPath {
+            path,
+            fill_rule,
+            transform,
+            ..
+        } if shown == OwnSamples::Outside && found.cutout.is_some() => {
+            owned_mask = path_samples(session, dl, (path, fill_rule, transform), Region::of(seen))?;
+            owned_mask
+                .as_ref()
+                .map(|tex| (view_of(tex), seen.min.map(|v| v as i32)))
         }
         EffectSource::Path {
             path,
@@ -147,7 +174,16 @@ pub(super) fn draw_raster_shadow(
         }
     };
     cover(session, &found, region, shadow, (own, shown))?;
+    drop(owned_mask);
     Ok(true)
+}
+
+fn cutout_bytes(has_cutout: bool, width: u32, height: u32) -> usize {
+    if !has_cutout {
+        return 0;
+    }
+    let pixels = (width as usize).saturating_mul(height as usize);
+    pixels.div_ceil(8).saturating_mul(CELL_BYTES)
 }
 
 /// `own` bounds the shadow sample by sample as `shown` says and starts at the given pixel of the frame.
@@ -164,12 +200,17 @@ fn cover(
     let binding = session.ctx.limits.max_storage_buffer_binding_size;
     let most = MAX_COVER_CELL_BYTES.min(usize::try_from(binding).unwrap_or(usize::MAX));
     let [width, height] = visible.size();
-    if found.lattice.cell_bytes(width, height) <= most {
+    let has_cutout = own.1 == OwnSamples::Outside && own.0.is_some() && found.cutout.is_some();
+    let needed = found
+        .lattice
+        .cell_bytes(width, height)
+        .saturating_add(cutout_bytes(has_cutout, width, height));
+    if needed <= most {
         return cover_part(session, found, visible, shadow, &own);
     }
     // No tile reads the cells of another, so every texel gets the same as from one cover.
     let origin = session.current_frame()?.origin;
-    for part in visible.blocks(origin, block_texels(&found.lattice, most)) {
+    for part in visible.blocks(origin, block_texels(&found.lattice, has_cutout, most)) {
         session.submit_full()?;
         cover_part(session, found, part, shadow, &own)?;
     }
@@ -177,9 +218,14 @@ fn cover(
 }
 
 /// Side of the largest block of whole tiles whose cells take at most so many bytes, or of one tile.
-fn block_texels(lattice: &LatticeShadow, most: usize) -> i32 {
+fn block_texels(lattice: &LatticeShadow, has_cutout: bool, most: usize) -> i32 {
     let sides = (2..).map(|tiles| tiles * TILE_TEXELS as u32);
-    let fitting = sides.take_while(|side| lattice.cell_bytes(*side, *side) <= most);
+    let fitting = sides.take_while(|side| {
+        lattice
+            .cell_bytes(*side, *side)
+            .saturating_add(cutout_bytes(has_cutout, *side, *side))
+            <= most
+    });
     fitting.last().unwrap_or(TILE_TEXELS as u32) as i32
 }
 
@@ -194,7 +240,12 @@ fn cover_part(
     let shown = *shown;
     let origin = session.current_frame()?.origin;
     let [width, height] = visible.size();
-    let bytes = found.lattice.table_bytes(width, height);
+    let has_cutout = shown == OwnSamples::Outside && own.is_some() && found.cutout.is_some();
+    let extra_bytes = cutout_bytes(has_cutout, width, height);
+    let bytes = found
+        .lattice
+        .table_bytes(width, height)
+        .saturating_add(extra_bytes);
     let host = session.with_reclaim(|s| s.budget.try_reserve(bytes))?;
     let first = [0, 1].map(|axis: usize| origin[axis] + visible.min[axis] as i32);
     let tables = found.lattice.tables(
@@ -206,7 +257,29 @@ fn cover_part(
     if !is_inner && tables.cells.iter().all(|cell| *cell == [0; PASS_COUNT]) {
         return Ok(());
     }
-    let [steps, cells] = upload_tables(session, &tables)?;
+    let cutout_words = if let (true, Some(cutout)) = (has_cutout, &found.cutout) {
+        let pixels = (width as usize).saturating_mul(height as usize);
+        let mut words = vec![0_u32; pixels.div_ceil(8)];
+        for row in 0..height as usize {
+            let ty = first[1] + row as i32;
+            for col in 0..width as usize {
+                let tx = first[0] + col as i32;
+                let idx = row * width as usize + col;
+                let mut mask = 0_u32;
+                for pass in 0..PASS_COUNT {
+                    if cutout.cuts([tx, ty], pass) {
+                        mask |= 1_u32 << pass;
+                    }
+                }
+                words[idx >> 3] |= mask << ((idx & 7) * 4);
+            }
+        }
+        words
+    } else {
+        Vec::new()
+    };
+    let cutout_offset = tables.cells.len() as u32;
+    let [steps, cells] = upload_tables(session, &tables, &cutout_words)?;
     let own_corner = own.as_ref().map_or([0; 2], |(_, corner)| *corner);
     let rounding = session.rounding;
     let is_export = rounding == FigmaRounding::Export;
@@ -232,9 +305,14 @@ fn cover_part(
         for edge in found.samples.0 {
             out.write_i32(edge)?;
         }
-        out.write_vec4_u32([u32::from(is_export), 0, 0, 0])
+        out.write_vec4_u32([
+            u32::from(is_export),
+            u32::from(!cutout_words.is_empty()),
+            cutout_offset,
+            0,
+        ])
     })?;
-    drop((tables, host));
+    drop((tables, cutout_words, host));
 
     let ops_per_row = covers_cost(1, SAMPLE_LOADS, [width, 1]).submit_ops;
     for strip in strip_areas(visible, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
@@ -262,10 +340,11 @@ fn cover_part(
     Ok(())
 }
 
-/// The steps of all columns and then of all rows, and the cells.
+/// The steps of all columns and then of all rows, and the cells (plus optional packed cutout words).
 fn upload_tables(
     session: &mut GpuReplaySession<'_>,
     tables: &LatticeTables,
+    cutout_words: &[u32],
 ) -> DesignResult<[UploadSlice; 2]> {
     let kind = UploadKind::Storage;
     let align = session.default_alignment(kind);
@@ -278,10 +357,15 @@ fn upload_tables(
             out.write_u32(step.share)
         })
     })?;
-    let bytes = tables.cells.len() * CELL_BYTES;
+    let bytes = (tables.cells.len() + cutout_words.len()) * CELL_BYTES;
     let cells = session.upload_records(kind, align, bytes, |out| {
-        let mut cells = tables.cells.iter();
-        cells.try_for_each(|cell| out.write_u32(u32::from_le_bytes(*cell)))
+        for cell in &tables.cells {
+            out.write_u32(u32::from_le_bytes(*cell))?;
+        }
+        for &word in cutout_words {
+            out.write_u32(word)?;
+        }
+        Ok(())
     })?;
     Ok([steps, cells])
 }

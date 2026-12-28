@@ -181,6 +181,53 @@ fn fading_gradients_keep_opaque_strokes_children_and_text_transform() {
 }
 
 #[test]
+fn image_filled_shape_and_lone_frame_child_record_fading_fill_for_drop_shadows() {
+    let img_fill = Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Image {
+            asset_hash: "half_png".to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            rotation: 0.0,
+            filters: None,
+        },
+    };
+    // Direct image-filled rectangle keeps RoundRect source and attaches FadingFill on its path.
+    let mut rect = shadowed(NodeKind::Rectangle, &[]);
+    rect.fills = vec![img_fill.clone()];
+    rect.effects = vec![drop_shadow(16.0, 0.0)];
+    let list = record(vec![rect]);
+    let EffectSource::RoundRect { path, .. } = sources(&list)[0].0 else {
+        panic!("expected RoundRect closed-form source for image rect");
+    };
+    let fill = list
+        .fading_fill(path)
+        .expect("image rect must record FadingFill");
+    assert_eq!(fill.paints.len(), 1);
+    assert!(matches!(fill.paints[0].0, ResolvedPaint::Image { .. }));
+
+    // Unfilled frame with one image-filled child attaches FadingFill on the lone child's path.
+    let mut frame = shadowed(NodeKind::Frame, &[]);
+    frame.fills.clear();
+    frame.effects = vec![drop_shadow(16.0, 0.0)];
+    frame.children = vec![NodeId::new("a")];
+    let mut kid = child([0.0, 0.0, 80.0, 80.0]);
+    kid.fills = vec![img_fill];
+    let list = record(vec![frame, kid]);
+    let EffectSource::RoundRect { path, .. } = sources(&list)[0].0 else {
+        panic!("expected RoundRect lone-child source for image frame");
+    };
+    let fill = list
+        .fading_fill(path)
+        .expect("lone image child must record FadingFill");
+    assert_eq!(fill.paints.len(), 1);
+    assert!(matches!(fill.paints[0].0, ResolvedPaint::Image { .. }));
+}
+
+#[test]
 fn blurred_inner_shadow_spread_in_strokes_shrinks_the_ring_without_approximation() {
     let inner = |radius, spread| Effect {
         visible: true,

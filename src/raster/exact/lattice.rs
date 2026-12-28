@@ -18,7 +18,7 @@ mod silhouette;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep, LEVEL_SLACK};
 pub use cells::PictureCells;
-pub use fading::{FadingGradient, SilhouetteMask};
+pub use fading::{FadingGradient, FadingImage, ImageAlphaMask, ImageCutout, SilhouetteMask};
 pub use picture::{CellArea, HALVES_ONE, PictureAxis, PicturePart, Wanted};
 pub use silhouette::{RoundedBox, Silhouette};
 

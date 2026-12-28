@@ -365,7 +365,7 @@ fn chain(edges: &[Edge], pieces: &[Piece]) -> Result<Option<BezPath>, &'static s
             let turn = |&i: &usize| {
                 let ahead = speed_at(part_of(edges, &pieces[i]), 0.0);
                 let angle = back.cross(ahead).atan2(back.dot(ahead));
-                -angle.rem_euclid(std::f64::consts::TAU)
+                angle.rem_euclid(std::f64::consts::TAU)
             };
             let ways = leaving.get(&pieces[at].end).into_iter().flatten().copied();
             let next = ways

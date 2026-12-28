@@ -67,6 +67,41 @@ fn areas_add_up_and_every_ring_runs_the_same_way() {
 }
 
 #[test]
+fn exclude_rings_follow_each_crescent_instead_of_union_and_lens() {
+    let rings = |path: &BezPath| -> Vec<BezPath> {
+        let mut out = Vec::new();
+        for el in path.elements() {
+            if matches!(el, PathEl::MoveTo(_)) {
+                out.push(BezPath::new());
+            }
+            if let Some(ring) = out.last_mut() {
+                ring.push(*el);
+            }
+        }
+        out
+    };
+    let circles = outline(
+        BooleanOp::Exclude,
+        vec![circle(0.0, 0.0, 60.0), circle(36.0, 0.0, 60.0)],
+    );
+    let parts = rings(&circles);
+    assert_eq!(parts.len(), 2);
+    for part in &parts {
+        assert!(
+            part.area() > 0.0,
+            "each crescent of Exclude must wind positively, got area {}",
+            part.area()
+        );
+    }
+    assert!(
+        (parts[0].area() - parts[1].area()).abs() < 1e-3,
+        "symmetric circles produce equal crescents, got {} and {}",
+        parts[0].area(),
+        parts[1].area()
+    );
+}
+
+#[test]
 fn holes_and_separate_parts_get_rings_of_their_own() {
     let ring = outline(
         BooleanOp::Subtract,

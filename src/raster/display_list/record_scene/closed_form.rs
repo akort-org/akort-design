@@ -33,10 +33,10 @@ const TURN_SLACK: f32 = 5e-6;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Content {
     NoneShown,
-    /// With the least distance of a child's box from a side, and whether shown children all clip alongside a hidden sibling.
-    WithinOutline(f32, bool),
-    /// Shown children reach beyond the outline, but all are clipping frames within the node's box alongside a hidden sibling.
-    ClippedWithHidden,
+    /// With the least distance of the box of a child from a side of the node.
+    WithinOutline(f32),
+    /// Two or more direct children whose shown ones are all clipping frames within the node's box.
+    ClippedChildren,
     BeyondOutline,
 }
 
@@ -141,12 +141,10 @@ pub(super) fn closed_form_rect(
             // Open: no golden shows an inner shadow under the stroke of such a frame.
             Content::NoneShown => !(has_stroke && is_drop),
             // Open: gaps between a quarter of the radius, which is raster, and all of it.
-            Content::WithinOutline(gap, clipped_with_hidden) if is_drop => {
-                !has_stroke && (gap + GAP_SLACK >= radius || clipped_with_hidden)
-            }
-            Content::WithinOutline(_, _) => !has_stroke && radius == 0.0,
-            // Open: D4-chips proves hidden sibling + clipping child(ren), not whether hidden bounds/stroke/order matter.
-            Content::ClippedWithHidden => !has_stroke && is_drop,
+            Content::WithinOutline(gap) if is_drop => !has_stroke && gap + GAP_SLACK >= radius,
+            Content::WithinOutline(_) => !has_stroke && radius == 0.0,
+            // Read from Figma's D4-chips, C6-chips, and material3 59573:1188/1233.
+            Content::ClippedChildren => !has_stroke,
             Content::BeyondOutline => false,
         };
         if !is_closed {

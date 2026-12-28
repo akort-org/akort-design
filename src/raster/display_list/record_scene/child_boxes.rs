@@ -107,17 +107,19 @@ pub(super) fn least_gap(
     )
 }
 
-/// Whether `occ` has a hidden direct child and every shown direct child is a clipping frame within `frame`'s box.
-pub(super) fn is_clipped_with_hidden(
+/// Whether `occ` has at least two direct children and every shown one is a clipping frame within `frame`'s box.
+pub(super) fn has_clipped_children(
     ctx: &RecordContext<'_>,
     occ: &ResolvedOccurrence<'_>,
     frame: NodeFrame,
 ) -> bool {
     let (doc, resolved) = (ctx.doc, ctx.resolved);
-    let has_hidden = occ.children.iter().any(|(id, source)| {
-        resolve_occurrence(doc, resolved, id, source).is_some_and(|child| !child.node.visible)
-    });
-    if !has_hidden {
+    let direct = occ
+        .children
+        .iter()
+        .filter(|(id, source)| resolve_occurrence(doc, resolved, id, source).is_some())
+        .count();
+    if direct < 2 {
         return false;
     }
     let mut shown = shown_children(ctx, occ).peekable();

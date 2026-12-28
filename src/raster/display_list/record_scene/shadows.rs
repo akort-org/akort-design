@@ -419,7 +419,7 @@ pub(super) fn settle_shadows(
             continue;
         };
         let outline = match content {
-            Content::ClippedWithHidden => own_shape.unwrap_or(source),
+            Content::ClippedChildren => own_shape.unwrap_or(source),
             _ => source,
         };
         if let EffectSource::Path {
@@ -854,7 +854,7 @@ pub(super) fn blends_shadows(node: &NodeRecord) -> bool {
     blend_modes.clone().next().is_some() && blend_modes.all(is_plain)
 }
 
-/// Whether a drop shadow on a `ClippedWithHidden` frame takes the parent-only closed form (so child cutouts do not apply).
+/// Whether a drop shadow on a `ClippedChildren` frame takes the parent-only closed form (so child cutouts do not apply).
 pub(super) fn uses_parent_only_closed_form(
     node: &NodeRecord,
     size: [f32; 2],
@@ -862,7 +862,7 @@ pub(super) fn uses_parent_only_closed_form(
     effect: &crate::ir::Effect,
 ) -> bool {
     ShadowShape::of(effect).is_some_and(|shadow| {
-        closed_form_rect(node, size, transform, Content::ClippedWithHidden, shadow).is_some()
+        closed_form_rect(node, size, transform, Content::ClippedChildren, shadow).is_some()
     })
 }
 

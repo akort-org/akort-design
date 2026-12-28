@@ -46,7 +46,7 @@ mod undrawn;
 
 use blurred_group::{BlurredGroup, close_blurred_group};
 pub(super) use child_boxes::is_rect;
-use child_boxes::{is_clipped_with_hidden, least_gap, shows_children};
+use child_boxes::{has_clipped_children, least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{
@@ -632,13 +632,10 @@ fn shown_content(
 ) -> Content {
     if !shows_children(ctx, occ) {
         Content::NoneShown
+    } else if has_clipped_children(ctx, occ, frame) {
+        Content::ClippedChildren
     } else if is_within {
-        Content::WithinOutline(
-            least_gap(ctx, occ, frame),
-            is_clipped_with_hidden(ctx, occ, frame),
-        )
-    } else if is_clipped_with_hidden(ctx, occ, frame) {
-        Content::ClippedWithHidden
+        Content::WithinOutline(least_gap(ctx, occ, frame))
     } else {
         Content::BeyondOutline
     }
@@ -680,7 +677,7 @@ fn record_node_content(
             transform: world_ts,
         });
         let parent_only = (body == ShadowBody::ShapeAndContent
-            && is_clipped_with_hidden(ctx, occ, frame))
+            && has_clipped_children(ctx, occ, frame))
         .then_some((size, world_ts));
         let needs_child_cutouts = parent_only.is_none_or(|(size, ts)| {
             node.effects.iter().any(|effect| {

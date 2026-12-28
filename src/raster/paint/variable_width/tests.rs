@@ -295,6 +295,39 @@ fn open_and_untested_cases_emit_honest_diagnostics() {
 }
 
 #[test]
+fn narrow_width_peak_on_curve_is_drawn_and_reported() {
+    let st = plain_stroke(10.0);
+    let out = build(
+        "M 0 5 C 66 5 133 15 200 15",
+        &st,
+        true,
+        &[
+            wp(0.0, 0.0, 0.0, 0),
+            wp(0.10, 0.0, 0.0, 0),
+            wp(0.16, 1.0, 1.0, 0),
+            wp(0.22, 0.0, 0.0, 0),
+            wp(1.0, 0.0, 0.0, 0),
+        ],
+    );
+    let VariableWidthResult::Drawn(Some(path)) = out.outline else {
+        panic!("expected non-empty outline for narrow width peak on curve");
+    };
+    let b = path.compute_tight_bounds().unwrap();
+    // At q = 0.16, weight 10 * ascent 1.0 reaches ~10 px on each side of the curve.
+    assert!(
+        b.height() >= 18.0,
+        "peak height should approach 20 px, got bounds={b:?}"
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|(c, m)| *c == "VariableStrokeWidthApproximated" && m.contains("interior")),
+        "expected interior-knot curve diagnostic, got {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
 fn extreme_values_do_not_hang_or_produce_nan() {
     let st = plain_stroke(10.0);
     let out = build("M 0 24 L 96 24", &st, true, &[wp(0.5, 1.0, 1.0, 0)]);

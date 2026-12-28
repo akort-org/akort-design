@@ -71,6 +71,7 @@ struct Builder<'b> {
     budget: &'b RequestMemoryBudget,
     overflowed: bool,
     hit_depth_limit: bool,
+    had_curved_interior_knot: bool,
 }
 
 impl Builder<'_> {
@@ -356,22 +357,35 @@ fn build_seg_edges(
         return Ok(has_width);
     }
 
-    // Curved segments split at global q = 0.05 and q = 0.95 end stubs plus segment borders.
-    let mut cuts = [0.0_f64; 4];
-    let mut n_cuts = 0;
-    cuts[n_cuts] = q_start;
-    n_cuts += 1;
+    // Curved segments split at global q = 0.05, q = 0.95, segment borders, and interior width knots.
+    if profile.knots.len() > 2 {
+        builder.had_curved_interior_knot = true;
+    }
+    let first_knot = profile.knots.partition_point(|k| k.x <= q_start + POS_EPS);
+    let inner_knots = profile.knots[first_knot..]
+        .iter()
+        .take_while(|k| k.x < q_end - POS_EPS);
+    let mut raw_cuts: Vec<f64> = Vec::with_capacity(4 + inner_knots.clone().count());
+    raw_cuts.push(q_start);
     for stub in [CURVE_END_STUB_START, CURVE_END_STUB_END] {
         if stub > q_start + POS_EPS && stub < q_end - POS_EPS {
-            cuts[n_cuts] = stub;
-            n_cuts += 1;
+            raw_cuts.push(stub);
         }
     }
-    cuts[n_cuts] = q_end;
-    n_cuts += 1;
+    for knot in inner_knots {
+        raw_cuts.push(knot.x);
+    }
+    raw_cuts.push(q_end);
+    raw_cuts.sort_by(f64::total_cmp);
+    let mut cuts: Vec<f64> = Vec::with_capacity(raw_cuts.len());
+    for q in raw_cuts {
+        if cuts.last().is_none_or(|&prev| q - prev > POS_EPS) {
+            cuts.push(q);
+        }
+    }
 
     let mut has_width = false;
-    for pair in cuts[..n_cuts].windows(2) {
+    for pair in cuts.windows(2) {
         let interval = (pair[0], pair[1]);
         has_width |= subdivide_curve_side(
             builder, seg, profile, total_len, weight, -1.0, interval, 0, left_out,
@@ -517,6 +531,7 @@ fn push_approximation_diagnostics(
     diagnostics: &mut Vec<(&'static str, String)>,
     notes: &ProfileNotes,
     hit_depth_limit: bool,
+    had_curved_interior_knot: bool,
     had_non_miter_corner: bool,
     effective_align: StrokeAlign,
     line_cap: LineCap,
@@ -526,6 +541,10 @@ fn push_approximation_diagnostics(
         (
             hit_depth_limit,
             "the changing width of this curve hit the subdivision depth limit",
+        ),
+        (
+            had_curved_interior_knot,
+            "the changing width of this curve has interior width points; splitting at interior knots is approximated",
         ),
         (
             notes.clamped_values,
@@ -671,6 +690,7 @@ pub(crate) fn variable_width_stroke_outline(
         budget,
         overflowed: false,
         hit_depth_limit: false,
+        had_curved_interior_knot: false,
     };
 
     let mut had_non_miter_corner = false;
@@ -814,6 +834,7 @@ pub(crate) fn variable_width_stroke_outline(
         &mut diagnostics,
         &notes,
         builder.hit_depth_limit,
+        builder.had_curved_interior_knot,
         had_non_miter_corner,
         effective_align,
         line_cap,

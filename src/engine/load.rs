@@ -26,6 +26,7 @@ use crate::linker::{
     LinkedProject, MANIFEST_FILE, PeekedManifestSnapshot, ProjectGraph, link_project_with_limits,
     load_project_graph_with_limits, parse_manifest_toml, sha256_hex,
 };
+use crate::split_io::PROJECT_GITIGNORE;
 
 use super::cache::artifact_bytes_len;
 use super::{CompileFigOptions, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng, RenderRequest};
@@ -424,7 +425,7 @@ impl DesignEngine {
                 {
                     continue;
                 }
-                if digests.contains_key(&entry.rel_path) {
+                if entry.rel_path == PROJECT_GITIGNORE || digests.contains_key(&entry.rel_path) {
                     continue;
                 }
                 let next_files = total_files.saturating_add(1);

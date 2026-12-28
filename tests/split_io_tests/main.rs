@@ -1,6 +1,7 @@
 mod baselines;
 mod common;
 mod extract;
+mod gitignore;
 mod limits_regressions_a;
 mod limits_regressions_b;
 mod limits_regressions_c;

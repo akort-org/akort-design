@@ -1,0 +1,205 @@
+//! The root `.gitignore` of a new split project ignores `.akort/`.
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::Path;
+
+use akort_design::engine::{CommitReport, DesignEngine, DesignEngineConfig, RenderRequest};
+use akort_design::error::DesignError;
+use akort_design::lang::AkDesignFormatter;
+use akort_design::limits::{DesignLimits, MAX_SOURCE_BYTES, RequestMemoryBudget};
+use akort_design::split_io::plan_project_gitignore;
+use akort_design::split_io::split_import::split_import_with_budget;
+use tempfile::TempDir;
+
+use crate::common::build_rich_document;
+
+const NOT_UPDATED: &str = "ProjectGitignoreNotUpdated";
+
+fn project_with_fig() -> TempDir {
+    let mut source = "design \"D\" version=1 {\n".to_owned();
+    for at in 0..8 {
+        let x = at * 200;
+        writeln!(
+            source,
+            "  artboard \"Screen {at}\" id=\"screen-{at}\" x={x} w=100 h=80 fill=#ffffff {{}}"
+        )
+        .expect("write source");
+    }
+    source.push_str("}\n");
+    let seed = TempDir::new().expect("seed dir");
+    fs::write(seed.path().join("seed.akdesign"), source).expect("write seed");
+    let engine = DesignEngine::new(seed.path()).expect("seed engine");
+    let artifact = engine
+        .compile_to_fig("seed.akdesign", None, None)
+        .expect("compile seed");
+    let dir = TempDir::new().expect("project dir");
+    fs::copy(seed.path().join(artifact.path), dir.path().join("in.fig")).expect("copy fig");
+    dir
+}
+
+fn split_import(dir: &Path) -> CommitReport {
+    let engine = DesignEngine::new(dir).expect("engine");
+    let report = engine.split_import("in.fig").expect("split import");
+    assert!(dir.join("akdesign.toml").is_file());
+    report
+}
+
+fn gitignore(dir: &Path) -> Vec<u8> {
+    fs::read(dir.join(".gitignore")).expect("read .gitignore")
+}
+
+fn not_updated(report: &CommitReport) -> usize {
+    let codes = report.diagnostics.iter();
+    codes.filter(|found| found.code == NOT_UPDATED).count()
+}
+
+#[test]
+fn split_import_creates_or_extends_the_gitignore() {
+    let cases: [(Option<&[u8]>, &[u8]); 7] = [
+        (None, b".akort/\n"),
+        (Some(b"target\n"), b"target\n.akort/\n"),
+        (Some(b"a\r\nb\r\n"), b"a\r\nb\r\n.akort/\r\n"),
+        (Some(b"target"), b"target\n.akort/\n"),
+        (Some(b"\xff\xfe caf\xe9\n"), b"\xff\xfe caf\xe9\n.akort/\n"),
+        (Some(b"/.akort\nx"), b"/.akort\nx"),
+        (Some(b"!.akort/\n"), b"!.akort/\n"),
+    ];
+    for (existing, expected) in cases {
+        let dir = project_with_fig();
+        if let Some(bytes) = existing {
+            fs::write(dir.path().join(".gitignore"), bytes).expect("write .gitignore");
+        }
+        assert_eq!(not_updated(&split_import(dir.path())), 0);
+        assert_eq!(gitignore(dir.path()), expected);
+    }
+}
+
+#[test]
+fn a_second_import_leaves_the_gitignore_as_the_user_has_it() {
+    let dir = project_with_fig();
+    split_import(dir.path());
+    assert_eq!(split_import(dir.path()).applied_writes, 0);
+    assert_eq!(gitignore(dir.path()), b".akort/\n");
+
+    fs::write(dir.path().join(".gitignore"), b"mine\n").expect("edit .gitignore");
+    split_import(dir.path());
+    assert_eq!(gitignore(dir.path()), b"mine\n");
+    fs::remove_file(dir.path().join(".gitignore")).expect("remove .gitignore");
+    split_import(dir.path());
+    assert!(!dir.path().join(".gitignore").exists());
+}
+
+#[test]
+fn an_unusable_gitignore_gives_a_diagnostic_and_a_whole_import() {
+    let dir = project_with_fig();
+    let outside = dir.path().join("shared-ignore");
+    fs::write(&outside, b"target\n").expect("write link target");
+    symlink("shared-ignore", dir.path().join(".gitignore")).expect("symlink");
+    assert_eq!(not_updated(&split_import(dir.path())), 1);
+    assert_eq!(fs::read(&outside).expect("read link target"), b"target\n");
+
+    let dir = project_with_fig();
+    fs::create_dir(dir.path().join(".gitignore")).expect("directory");
+    assert_eq!(not_updated(&split_import(dir.path())), 1);
+
+    let dir = project_with_fig();
+    let oversized = vec![b'#'; MAX_SOURCE_BYTES + 1];
+    fs::write(dir.path().join(".gitignore"), &oversized).expect("oversized");
+    assert_eq!(not_updated(&split_import(dir.path())), 1);
+    assert_eq!(gitignore(dir.path()), oversized);
+}
+
+#[test]
+fn an_unreadable_gitignore_gives_a_diagnostic_and_a_whole_import() {
+    let dir = project_with_fig();
+    let path = dir.path().join(".gitignore");
+    fs::write(&path, b"target\n").expect("write .gitignore");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod");
+    if fs::read(&path).is_ok() {
+        eprintln!("skipped: this user can read files of mode 000");
+        return;
+    }
+    assert_eq!(not_updated(&split_import(dir.path())), 1);
+}
+
+#[test]
+fn the_gitignore_does_not_count_toward_the_project_file_limit() {
+    let dir = project_with_fig();
+    let files = split_import(dir.path()).applied_writes - 1;
+    let engine_for = |dir: &Path, max_project_files: usize| {
+        let config = DesignEngineConfig {
+            limits: DesignLimits {
+                max_project_files,
+                ..DesignLimits::default()
+            },
+            ..DesignEngineConfig::default()
+        };
+        DesignEngine::with_config(dir, config).expect("engine")
+    };
+
+    let exact = project_with_fig();
+    let engine = engine_for(exact.path(), files);
+    let report = engine.split_import("in.fig").expect("import at the limit");
+    assert_eq!(report.applied_writes, files + 1);
+    assert_eq!(gitignore(exact.path()), b".akort/\n");
+    fs::remove_file(exact.path().join("in.fig")).expect("remove fig");
+    engine
+        .compile_to_fig("akdesign.toml", None, None)
+        .expect("load at the limit");
+
+    fs::write(exact.path().join("screens/.gitignore"), b"x\n").expect("nested .gitignore");
+    let nested = engine.compile_to_fig("akdesign.toml", None, None);
+    assert!(
+        matches!(nested, Err(DesignError::LimitExceeded { .. })),
+        "a .gitignore in a subfolder still counts: {nested:?}"
+    );
+}
+
+#[test]
+fn a_gitignore_change_between_plan_and_commit_is_refused() {
+    for existing in [None, Some(b"target\n")] {
+        let dir = TempDir::new().expect("dir");
+        let path = dir.path().join(".gitignore");
+        if let Some(bytes) = existing {
+            fs::write(&path, bytes).expect("write .gitignore");
+        }
+        let engine = DesignEngine::new(dir.path()).expect("engine");
+        let (doc, assets) = build_rich_document();
+        let (limits, budget) = (DesignLimits::default(), RequestMemoryBudget::default());
+        let mut budgeted = split_import_with_budget(
+            &doc,
+            &assets,
+            &BTreeMap::new(),
+            &AkDesignFormatter::new(),
+            &limits,
+            &budget,
+        )
+        .expect("plan");
+        let found = plan_project_gitignore(engine.fs(), &mut budgeted, &limits, &budget);
+        assert_eq!(found.expect("plan .gitignore"), None);
+
+        fs::write(&path, b"changed\n").expect("concurrent change");
+        let result =
+            engine
+                .tx()
+                .commit_edit_plan_with_budget(&budgeted.plan, &limits, None, &budget);
+        assert!(matches!(result, Err(DesignError::Merge(_))), "{result:?}");
+        assert_eq!(gitignore(dir.path()), b"changed\n");
+        assert!(!dir.path().join("akdesign.toml").exists());
+    }
+}
+
+#[test]
+fn single_file_import_and_render_write_no_gitignore() {
+    let dir = project_with_fig();
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    engine.import("in.fig", "home").expect("import");
+    engine
+        .render("home.akdesign", None, &RenderRequest::default())
+        .expect("render");
+    assert!(!dir.path().join(".gitignore").exists());
+}

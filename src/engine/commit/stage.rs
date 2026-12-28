@@ -17,6 +17,7 @@ use crate::limits::{
     DesignLimits, HARD_MAX_PROJECT_FILES, HARD_MAX_PROJECT_TOTAL_BYTES, HARD_MAX_SOURCE_BYTES,
 };
 use crate::linker::MANIFEST_FILE;
+use crate::split_io::PROJECT_GITIGNORE;
 use crate::split_io::split_import::is_streamed_asset_path;
 
 use super::unix_ops::{
@@ -43,6 +44,11 @@ pub(super) fn generate_tx_id() -> String {
     let pid = std::process::id();
     let seq = TX_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("tx-{nanos:020}-{pid}-{seq:06}")
+}
+
+/// Workspace images and the user's root `.gitignore` do not count toward the project byte total.
+fn is_outside_byte_total(rel_path: &str) -> bool {
+    rel_path == PROJECT_GITIGNORE || is_streamed_asset_path(rel_path)
 }
 
 fn verify_existing_precondition(
@@ -387,7 +393,7 @@ impl TxManager {
         max_bytes: u64,
         buf: &mut StreamBuffer,
     ) -> DesignResult<Option<FileDigest>> {
-        if is_streamed_asset_path(rel_path) {
+        if is_outside_byte_total(rel_path) {
             return self.digest_live_file_if_exists(
                 rel_path,
                 HARD_MAX_PROJECT_TOTAL_BYTES as u64,
@@ -460,10 +466,13 @@ impl TxManager {
         buf: &mut StreamBuffer,
     ) -> DesignResult<PreparedPlan<'a>> {
         let max_files = limits.max_project_files.clamp(1, HARD_MAX_PROJECT_FILES);
-        if plan.writes.len() > max_files {
+        let counted = plan.writes.iter();
+        let counted = counted.filter(|write| write.rel_path != PROJECT_GITIGNORE);
+        let file_count = counted.count();
+        if file_count > max_files {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_PROJECT_FILES",
-                actual: plan.writes.len() as u64,
+                actual: file_count as u64,
                 max: max_files as u64,
             });
         }
@@ -473,7 +482,7 @@ impl TxManager {
         for write in &plan.writes {
             check_stream_source(write)?;
             let write_len = write.planned_len();
-            if is_streamed_asset_path(&write.rel_path) {
+            if is_outside_byte_total(&write.rel_path) {
                 let max_asset_bytes = HARD_MAX_PROJECT_TOTAL_BYTES as u64;
                 if write_len > max_asset_bytes {
                     return Err(total_bytes_exceeded(write_len, max_asset_bytes));

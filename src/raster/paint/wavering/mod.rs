@@ -9,7 +9,6 @@ use super::arclen::{
     ChordSeg, is_finite_f32, is_finite_f32_point, prepare_chord_contours, sample_chord_contour,
 };
 use super::caps::{CapShape, line_between_heads};
-use super::dashes::dashes_of;
 use super::offset::stroke_outline;
 use super::strokes::build_arrow_caps_path_budgeted;
 use super::variable_width::{VariableWidthResult, variable_width_stroke_outline};
@@ -92,12 +91,8 @@ struct WaveNotes {
     clamped_wiggle: bool,
     clamped_smoothen: bool,
     truncated_seed: bool,
-    has_dashes: bool,
     has_heads: bool,
-    has_caps: bool,
-    non_center_align: bool,
     custom_join_or_miter: bool,
-    multi_subpath: bool,
 }
 
 impl WaveNotes {
@@ -108,28 +103,12 @@ impl WaveNotes {
                 "the start stub direction of a curved wavering stroke is approximated",
             ),
             (
-                self.has_dashes,
-                "the wavering of a dashed stroke is approximated",
-            ),
-            (
                 self.has_heads,
                 "the wavering of this stroke with line heads is approximated",
             ),
             (
-                self.has_caps,
-                "the wavering of this stroke is approximated at its round or square caps",
-            ),
-            (
-                self.non_center_align,
-                "the wavering of an inside or outside stroke is approximated",
-            ),
-            (
                 self.custom_join_or_miter,
                 "the wavering of this stroke uses miter joins with Figma's 28.96 deg limit",
-            ),
-            (
-                self.multi_subpath,
-                "the wavering of a stroke with several subpaths is applied to each subpath separately",
             ),
             (
                 self.clamped_wiggle,
@@ -262,9 +241,6 @@ fn validate_params(
         StrokeCap::Square => LineCap::Square,
         _ => LineCap::Butt,
     };
-    if effective_align != StrokeAlign::Center {
-        notes.non_center_align = true;
-    }
     if stroke.join != StrokeJoin::Miter || (stroke.miter_limit - 4.0).abs() > 1e-3 {
         notes.custom_join_or_miter = true;
     }
@@ -307,21 +283,22 @@ fn build_open_contour(
     total_len: f64,
     params: &ValidWaveParams,
     n: usize,
+    seq: &mut WaveSequence,
 ) -> bool {
     let stub_len = STUB_LEN.min(0.5 * total_len);
-    let (p_start, _) = sample_chord_contour(segs, 0.0, true);
-    let (p_stub, _) = sample_chord_contour(segs, stub_len, true);
-    let (p_end, _) = sample_chord_contour(segs, total_len, false);
+    let (p_start, _) = sample_chord_contour(segs, 0.0);
+    let (p_stub, _) = sample_chord_contour(segs, stub_len);
+    let (p_end, _) = sample_chord_contour(segs, total_len);
     if !is_finite_f32_point(p_start) || !is_finite_f32_point(p_stub) || !is_finite_f32_point(p_end)
     {
         return false;
     }
 
-    let mut seq = WaveSequence::new(params.seed);
+    seq.start_contour();
     let mut pts = Vec::with_capacity(n);
     for k in 1..=n {
         let s = (k as f64 * params.d).min(total_len);
-        let (pt, normal) = sample_chord_contour(segs, s, true);
+        let (pt, normal) = sample_chord_contour(segs, s);
         let displaced = pt + normal * (params.amp * seq.next_u());
         if !is_finite_f32_point(displaced) {
             return false;
@@ -341,7 +318,7 @@ fn build_open_contour(
         return true;
     }
 
-    let (p_end_stub, _) = sample_chord_contour(segs, (total_len - stub_len).max(0.0), false);
+    let (p_end_stub, _) = sample_chord_contour(segs, (total_len - stub_len).max(0.0));
     if !is_finite_f32_point(p_end_stub) {
         return false;
     }
@@ -365,17 +342,18 @@ fn build_closed_contour(
     total_len: f64,
     params: &ValidWaveParams,
     n: usize,
+    seq: &mut WaveSequence,
 ) -> bool {
-    let (p0, _) = sample_chord_contour(segs, 0.0, true);
+    let (p0, _) = sample_chord_contour(segs, 0.0);
     if !is_finite_f32_point(p0) {
         return false;
     }
-    let mut seq = WaveSequence::new(params.seed);
+    seq.start_contour();
     let mut verts = Vec::with_capacity(n + 1);
     verts.push(p0);
     for k in 1..=n {
         let s = (k as f64 * params.d).min(total_len);
-        let (pt, normal) = sample_chord_contour(segs, s, true);
+        let (pt, normal) = sample_chord_contour(segs, s);
         let displaced = pt + normal * (params.amp * seq.next_u());
         if !is_finite_f32_point(displaced) {
             return false;
@@ -488,17 +466,11 @@ fn build_wavering_centerline(
         })?;
     let _wave_res = budget.try_reserve(est_bytes)?;
 
-    if prepared.len() > 1 {
-        notes.multi_subpath = true;
-    }
-    if params.line_cap != LineCap::Butt {
-        notes.has_caps = true;
-    }
-
     let mut pb = PathBuilder::new();
+    let mut seq = WaveSequence::new(params.seed);
     for (segs, is_closed, total_len, n) in &prepared {
         let ok = if *is_closed {
-            build_closed_contour(&mut pb, segs, *total_len, params, *n)
+            build_closed_contour(&mut pb, segs, *total_len, params, *n, &mut seq)
         } else {
             let stub_len = STUB_LEN.min(0.5 * *total_len);
             if segs
@@ -508,7 +480,7 @@ fn build_wavering_centerline(
             {
                 notes.open_curved_start = true;
             }
-            build_open_contour(&mut pb, segs, *total_len, params, *n)
+            build_open_contour(&mut pb, segs, *total_len, params, *n, &mut seq)
         };
         if !ok {
             diagnostics.push((
@@ -603,30 +575,9 @@ pub(crate) fn wavering_stroke_outline(
             diagnostics,
         });
     };
-    let base_path = if !stroke.dash_pattern.is_empty() {
-        match dashes_of(&trimmed, &stroke.dash_pattern, budget)? {
-            Some((dashed, _res)) => {
-                if matches!(dashed, Cow::Owned(_)) {
-                    notes.has_dashes = true;
-                }
-                dashed
-            }
-            None => {
-                notes.has_dashes = true;
-                notes.push_diagnostics(&mut diagnostics);
-                return Ok(StrokeLookOutcome {
-                    outline: StrokeLookResult::Drawn(heads),
-                    diagnostics,
-                });
-            }
-        }
-    } else {
-        trimmed
-    };
-
+    // Figma ignores dashPattern on wavering strokes (proven by W6 wv6-dashed).
     let centerline =
-        match build_wavering_centerline(&base_path, &params, &mut notes, &mut diagnostics, budget)?
-        {
+        match build_wavering_centerline(&trimmed, &params, &mut notes, &mut diagnostics, budget)? {
             CenterlineOutcome::Built(path) => path,
             CenterlineOutcome::FallbackEven => {
                 return Ok(StrokeLookOutcome {

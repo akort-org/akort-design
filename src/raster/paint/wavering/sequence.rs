@@ -59,19 +59,23 @@ impl Mt19937 {
     }
 }
 
-/// Streaming wavering displacement sequence yielding `u_k = d[6 + 4*(k - 1)]` for `k = 1, 2, ...`.
+/// Streaming wavering displacement sequence yielding 3 contour-start draws then 4 per vertex (`u_k` = 4th).
 pub(super) struct WaveSequence {
     rng: Mt19937,
 }
 
 impl WaveSequence {
     pub(super) fn new(seed: u32) -> Self {
-        let mut rng = Mt19937::new(seed);
-        // Skip d[0..3] (6 u32 draws); next_u skips 3 unused doubles before each u_k.
-        for _ in 0..6 {
-            let _ = rng.next_u32();
+        Self {
+            rng: Mt19937::new(seed),
         }
-        Self { rng }
+    }
+
+    /// Advances the 3 unused contour-start doubles (6 `u32` draws) shared across contours.
+    pub(super) fn start_contour(&mut self) {
+        for _ in 0..6 {
+            let _ = self.rng.next_u32();
+        }
     }
 
     pub(super) fn next_u(&mut self) -> f64 {
@@ -99,6 +103,7 @@ mod tests {
     #[test]
     fn wave_sequence_matches_reference_u_k_and_separates_seeds() {
         let mut s0 = WaveSequence::new(0);
+        s0.start_contour();
         let got0 = [s0.next_u(), s0.next_u(), s0.next_u()];
         let want0 = [
             -0.404_930_789_285_531_6,
@@ -108,9 +113,26 @@ mod tests {
         for (a, b) in got0.iter().zip(want0.iter()) {
             assert!((a - b).abs() <= 1e-15, "got {a}, want {b}");
         }
+        // Finish contour 1 (48 vertices total) and confirm contour 2 starts at double d[201].
+        for _ in 3..48 {
+            let _ = s0.next_u();
+        }
+        s0.start_contour();
+        let c2_first = s0.next_u();
+        let mut ref_rng = Mt19937::new(0);
+        for _ in 0..201 {
+            let _ = ref_rng.next_uniform_neg1_1();
+        }
+        let want_d201 = ref_rng.next_uniform_neg1_1();
+        assert!(
+            (c2_first - want_d201).abs() <= 1e-15,
+            "contour 2 first u: got {c2_first}, want {want_d201}"
+        );
 
         let mut s1 = WaveSequence::new(1);
+        s1.start_contour();
         let mut s2 = WaveSequence::new(2);
+        s2.start_contour();
         let u1 = s1.next_u();
         let u2 = s2.next_u();
         assert!((-1.0..=1.0).contains(&u1) && (-1.0..=1.0).contains(&u2));

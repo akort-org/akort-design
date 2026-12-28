@@ -315,35 +315,74 @@ fn curves_corners_and_closed_paths_are_proven_and_multi_subpath_reports() {
     );
 
     let multi = build(
-        "M 0 0 L 12 0 M 0 20 L 12 20",
+        "M 0 0 L 96 0 M 0 24 L 96 24",
         &plain_stroke(2.0),
         true,
-        dyn_stroke(0.5, 0.5, 0.5),
+        dyn_stroke(1.0, 1.0, 0.0),
     )
     .unwrap();
-    assert!(matches!(multi.outline, StrokeLookResult::Drawn(Some(_))));
     assert!(
-        multi
-            .diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("several subpaths")),
+        multi.diagnostics.is_empty(),
         "multi={:?}",
         multi.diagnostics
+    );
+    let StrokeLookResult::Drawn(Some(multi_path)) = multi.outline else {
+        panic!("expected Drawn(Some) for multi");
+    };
+    // Contour 2 continues the shared mt19937 stream (d[201], not reset to d[6]), so its y-offsets differ.
+    let single = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(2.0),
+        true,
+        dyn_stroke(1.0, 1.0, 0.0),
+    )
+    .unwrap();
+    let StrokeLookResult::Drawn(Some(single_path)) = single.outline else {
+        panic!("expected Drawn(Some) for single");
+    };
+    let bot_points: Vec<(i32, i32)> = multi_path
+        .points()
+        .iter()
+        .filter(|p| p.y > 12.0)
+        .map(|p| ((p.x * 100.0) as i32, (p.y * 100.0) as i32))
+        .collect();
+    let single_points: Vec<(i32, i32)> = single_path
+        .points()
+        .iter()
+        .map(|p| ((p.x * 100.0) as i32, (p.y * 100.0) as i32))
+        .collect();
+    assert_ne!(
+        bot_points, single_points,
+        "second contour must continue the shared PRNG instead of repeating contour 1"
     );
 }
 
 #[test]
 fn dashes_heads_caps_alignment_and_variable_width_combine_with_diagnostics() {
-    let mut dashed = plain_stroke(2.0);
-    dashed.dash_pattern = vec![4.0, 2.0];
-    let out = build("M 0 24 L 16 24", &dashed, true, dyn_stroke(0.5, 0.8, 0.5)).unwrap();
-    assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
+    let mut dashed = plain_stroke(3.0);
+    dashed.dash_pattern = vec![12.0, 6.0];
+    let dashed_out = build("M 0 24 L 96 24", &dashed, true, dyn_stroke(1.0, 0.8, 0.5)).unwrap();
+    let solid_out = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(3.0),
+        true,
+        dyn_stroke(1.0, 0.8, 0.5),
+    )
+    .unwrap();
     assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("dashed")),
+        dashed_out.diagnostics.is_empty(),
         "dashed={:?}",
-        out.diagnostics
+        dashed_out.diagnostics
+    );
+    let (StrokeLookResult::Drawn(Some(p_dash)), StrokeLookResult::Drawn(Some(p_solid))) =
+        (dashed_out.outline, solid_out.outline)
+    else {
+        panic!("expected Drawn(Some) for dashed and solid");
+    };
+    assert_eq!(
+        p_dash.points(),
+        p_solid.points(),
+        "Figma ignores dashPattern on wavering strokes"
     );
 
     let mut headed = plain_stroke(2.0);
@@ -358,34 +397,41 @@ fn dashes_heads_caps_alignment_and_variable_width_combine_with_diagnostics() {
         out.diagnostics
     );
 
-    let mut rounded = plain_stroke(2.0);
-    rounded.cap = StrokeCap::Round;
-    let out = build("M 0 24 L 9.6 24", &rounded, true, dyn_stroke(0.3, 0.8, 0.0)).unwrap();
-    assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("caps")),
-        "rounded={:?}",
-        out.diagnostics
-    );
+    for cap in [StrokeCap::Round, StrokeCap::Square] {
+        let mut capped = plain_stroke(6.0);
+        capped.cap = cap;
+        let out = build("M 0 24 L 96 24", &capped, true, dyn_stroke(1.0, 0.8, 0.5)).unwrap();
+        assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
+        assert!(
+            out.diagnostics.is_empty(),
+            "cap={cap:?} {:?}",
+            out.diagnostics
+        );
+    }
 
-    let mut aligned = plain_stroke(2.0);
+    // Closed 80x48 rect with d=2.0 hits TR corner at exact s=80.0 (k=40, u=-0.8988); incoming normal moves UP (y<0).
+    let mut aligned = plain_stroke(4.0);
     aligned.align = StrokeAlign::Outside;
     let out = build(
-        "M 0 0 L 6 0 L 6 6 L 0 6 Z",
+        "M 0 0 L 80 0 L 80 48 L 0 48 Z",
         &aligned,
         false,
-        dyn_stroke(1.0, 0.5, 0.5),
+        dyn_stroke(0.5, 0.8, 0.5),
     )
     .unwrap();
-    assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
+    assert!(out.diagnostics.is_empty(), "aligned={:?}", out.diagnostics);
+    let StrokeLookResult::Drawn(Some(rect_path)) = out.outline else {
+        panic!("expected Drawn(Some) for outside rect");
+    };
+    let tr_min_y = rect_path
+        .points()
+        .iter()
+        .filter(|p| p.x >= 76.0 && p.x <= 84.0 && p.y <= 4.0)
+        .map(|p| p.y)
+        .fold(f32::INFINITY, f32::min);
     assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("inside or outside")),
-        "aligned={:?}",
-        out.diagnostics
+        tr_min_y < -5.8,
+        "expected TR corner (s=80.0 exact) to displace UP via incoming normal, got tr_min_y={tr_min_y}"
     );
 
     let path = build_vector_path(&["M 0 24 L 9.6 24".to_owned()]).unwrap();

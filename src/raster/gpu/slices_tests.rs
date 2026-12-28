@@ -798,3 +798,70 @@ fn toucher_keeps_adjacent_bar_outside_sliver_at_page_origin() {
         "Toucher must not pull adjacent exterior bar across SLIVER"
     );
 }
+
+#[test]
+fn stacked_clipped_texture_layers_charge_all_simultaneously_open_scratch_frames() {
+    use crate::raster::display_list::{DisplayListBuilder, PathData, TextureSpec};
+
+    let build = |nested: bool, count: usize, box_rect: [f32; 4]| {
+        let budget = RequestMemoryBudget::default();
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 512.0, 512.0], None, budget).unwrap();
+        let rect = b.push_path(PathData::rect(box_rect)).unwrap();
+        let spec = TextureSpec {
+            transform: IDENTITY,
+            node_size: [box_rect[2] - box_rect[0], box_rect[3] - box_rect[1]],
+            noise_size: [8.0, 8.0],
+            radius: 4.0,
+            clip_to_shape: true,
+            seed: 0,
+        };
+        if nested {
+            for _ in 0..count {
+                let push = b
+                    .push_cmd(layer(BlendMode::Normal, None, Some(box_rect)))
+                    .unwrap();
+                b.mark_texture_layer(push, spec).unwrap();
+            }
+            b.push_cmd(fill(rect)).unwrap();
+            for _ in 0..count {
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            }
+        } else {
+            for _ in 0..count {
+                let push = b
+                    .push_cmd(layer(BlendMode::Normal, None, Some(box_rect)))
+                    .unwrap();
+                b.mark_texture_layer(push, spec).unwrap();
+                b.push_cmd(fill(rect)).unwrap();
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            }
+        }
+        b.finish()
+    };
+
+    // 512x512 output -> 1024x1024 2x supersampled canvas (1 Mi texels).
+    let canvas = canvas([512, 512]);
+    let stacked = build(true, 12, [16.0, 16.0, 496.0, 496.0]);
+    let sequential = build(false, 12, [16.0, 16.0, 496.0, 496.0]);
+    let bound_stacked = whole_frame_bound(&stacked, canvas.size);
+    let bound_seq = whole_frame_bound(&sequential, canvas.size);
+    let whole_planned = Cutter::new(&stacked, &canvas)
+        .slicer()
+        .whole_bytes()
+        .unwrap();
+
+    // 12 stacked clipped texture layers keep 1 root + 12 layers + 12 src frames open at once (>= 25 * 48 B/texel).
+    let actual_vram_floor = 25 * 48 * 1024 * 1024_u64;
+    assert!(
+        bound_stacked >= actual_vram_floor,
+        "whole_frame_bound ({bound_stacked}) must cover 12 simultaneously-open texture frames (>= {actual_vram_floor})"
+    );
+    assert!(
+        bound_stacked >= whole_planned,
+        "whole_frame_bound ({bound_stacked}) must bound Slicer::whole_bytes ({whole_planned}) for 12 stacked textures"
+    );
+    assert!(
+        bound_seq < actual_vram_floor / 2,
+        "12 sequential texture layers should only count 1 open scratch frame at a time, got {bound_seq}"
+    );
+}

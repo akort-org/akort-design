@@ -156,9 +156,17 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
     let backdrop = summary.backdrop_bytes(dl);
     let mut effects = 0_u64;
     let mut glass_tile = 0_u64;
-    let mut isolated_blurred: Vec<bool> = Vec::new();
+    let mut isolated_flags: Vec<(bool, bool)> = Vec::new();
     let mut blurred_depth = 0_usize;
+    let mut open_layers = 0_u64;
+    let mut open_textured = 0_u64;
+    let mut peak_stack = frame_bytes();
     for (at, cmd) in dl.commands.iter().enumerate() {
+        if opens_layer(cmd) {
+            open_layers += 1;
+        } else if closes_layer(cmd) {
+            open_layers = open_layers.saturating_sub(1);
+        }
         match cmd {
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius,
@@ -167,21 +175,21 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
             } => {
                 let is_blurred = layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0)
                     || dl.progressive_layer_blur(at).is_some();
-                isolated_blurred.push(is_blurred);
+                let is_textured = dl.texture_layer(at).is_some();
+                isolated_flags.push((is_blurred, is_textured));
                 blurred_depth += usize::from(is_blurred);
+                open_textured += u64::from(is_textured);
                 if !bg_blurs.is_empty() {
                     effects = effects.max(frame_bytes() + backdrop);
                 }
                 if dl.progressive_layer_blur(at).is_some() {
                     effects = effects.max(progressive_cells_bytes());
                 }
-                if dl.texture_layer(at).is_some() {
-                    effects = effects.max(frame_bytes() + pixel_bytes());
-                }
             }
             PaintCmd::PopIsolatedLayer => {
-                if isolated_blurred.pop().unwrap_or(false) {
-                    blurred_depth = blurred_depth.saturating_sub(1);
+                if let Some((was_blurred, was_textured)) = isolated_flags.pop() {
+                    blurred_depth = blurred_depth.saturating_sub(usize::from(was_blurred));
+                    open_textured = open_textured.saturating_sub(u64::from(was_textured));
                 }
             }
             PaintCmd::BackgroundBlur { .. } => {
@@ -204,11 +212,15 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
             }
             _ => {}
         }
+        // Stacked texture layers keep each enclosing source frame open while replaying inner levels.
+        let current_stack = frame_bytes()
+            .saturating_mul(1 + open_layers)
+            .saturating_add(open_textured.saturating_mul(frame_bytes() + pixel_bytes()));
+        peak_stack = peak_stack.max(current_stack);
     }
-    let layers = frame_bytes().saturating_mul(1 + summary.dl_depth);
     let texels = texels(FrameArea::full(size));
     texels
-        .saturating_mul(layers.saturating_add(effects))
+        .saturating_mul(peak_stack.saturating_add(effects))
         .saturating_add(glass_tile)
         .saturating_add(output_bytes(texels))
 }

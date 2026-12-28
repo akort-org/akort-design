@@ -2,8 +2,17 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{ErrorKind, Read as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(unix)]
+use rustix::fs::{FileType, Mode, OFlags};
+#[cfg(unix)]
+use rustix::io::{Errno, retry_on_intr};
 
 use cosmic_text::fontdb::{Database, FaceInfo, ID, Weight};
 use cosmic_text::harfrust::{BufferFlags, UnicodeBuffer};
@@ -145,31 +154,90 @@ pub(crate) fn rasterize_emoji(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<EmojiRaster> {
     let key = EmojiCacheKey::for_request(source, extra_font_dirs);
-    let entry = {
-        let mut cache = emoji_cache()
+    let cached = {
+        let cache = emoji_cache()
             .lock()
             .map_err(|_| DesignError::Internal("emoji font cache mutex poisoned".to_owned()))?;
-        if let Some(existing) = cache.get(&key) {
-            Arc::clone(existing)
-        } else {
-            let loaded = EmojiFonts::load(&key);
+        cache.get(&key).cloned()
+    };
+    let entry = match cached {
+        Some(existing) => existing,
+        None => {
+            let mut loaded = EmojiFonts::load(&key, budget)?;
             if loaded.faces.is_empty() {
-                let mut loaded = loaded;
-                drop(cache);
                 return loaded.rasterize(code_points, target_px, budget);
             }
-            if cache.len() >= MAX_CACHED_EMOJI_SETS {
-                cache.clear();
+            let mut cache = emoji_cache()
+                .lock()
+                .map_err(|_| DesignError::Internal("emoji font cache mutex poisoned".to_owned()))?;
+            if let Some(existing) = cache.get(&key) {
+                Arc::clone(existing)
+            } else {
+                if cache.len() >= MAX_CACHED_EMOJI_SETS {
+                    cache.clear();
+                }
+                let loaded = Arc::new(Mutex::new(loaded));
+                cache.insert(key, Arc::clone(&loaded));
+                loaded
             }
-            let loaded = Arc::new(Mutex::new(loaded));
-            cache.insert(key, Arc::clone(&loaded));
-            loaded
         }
     };
     entry
         .lock()
         .map_err(|_| DesignError::Internal("emoji font mutex poisoned".to_owned()))?
         .rasterize(code_points, target_px, budget)
+}
+
+#[cfg(unix)]
+fn open_regular_font_file(path: &std::path::Path) -> Result<(File, u64), String> {
+    let shown = path.display();
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let fd = retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty())).map_err(
+        |err| match err {
+            Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP => {
+                format!("requested emoji font `{shown}` is not a regular file")
+            }
+            other => {
+                let io_err = std::io::Error::from(other);
+                format!("requested emoji font `{shown}` cannot be read: {io_err}")
+            }
+        },
+    )?;
+    let st = rustix::fs::fstat(&fd).map_err(|err| {
+        let io_err = std::io::Error::from(err);
+        format!("requested emoji font `{shown}` cannot be read: {io_err}")
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "requested emoji font `{shown}` is not a regular file"
+        ));
+    }
+    let size = u64::try_from(st.st_size)
+        .map_err(|_| format!("requested emoji font `{shown}` has invalid size"))?;
+    Ok((File::from(fd), size))
+}
+
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+fn open_regular_font_file(path: &std::path::Path) -> Result<(File, u64), String> {
+    let shown = path.display();
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("requested emoji font `{shown}` cannot be read: {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "requested emoji font `{shown}` is not a regular file"
+        ));
+    }
+    let file = File::open(path)
+        .map_err(|err| format!("requested emoji font `{shown}` cannot be read: {err}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|err| format!("requested emoji font `{shown}` cannot be read: {err}"))?;
+    if !opened.file_type().is_file() {
+        return Err(format!(
+            "requested emoji font `{shown}` is not a regular file"
+        ));
+    }
+    Ok((file, opened.len()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -195,49 +263,92 @@ struct EmojiFonts {
 }
 
 impl EmojiFonts {
-    fn load(key: &EmojiCacheKey) -> Self {
+    fn load(key: &EmojiCacheKey, budget: &RequestMemoryBudget) -> DesignResult<Self> {
         match &key.source {
-            EmojiSource::FontFile(path) => Self::from_font_file(path),
+            EmojiSource::FontFile(path) => Self::from_font_file(path, budget),
             EmojiSource::Auto | EmojiSource::Apple | EmojiSource::Noto => {
-                Self::from_installed_dirs(&key.source, &key.font_dirs)
+                Ok(Self::from_installed_dirs(&key.source, &key.font_dirs))
             }
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn from_font_file(path: &std::path::Path) -> Self {
+    fn from_font_file(path: &std::path::Path, budget: &RequestMemoryBudget) -> DesignResult<Self> {
         let source = EmojiSource::FontFile(path.to_path_buf());
-        let fail = |msg: String| Self {
-            source: source.clone(),
-            faces: Vec::new(),
-            load_error: Some(msg),
-            swash: SwashCache::new(),
+        let fail = |msg: String| {
+            Ok(Self {
+                source: source.clone(),
+                faces: Vec::new(),
+                load_error: Some(msg),
+                swash: SwashCache::new(),
+            })
         };
         let shown = path.display();
-        let meta = match std::fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                return fail(format!(
-                    "requested emoji font `{shown}` cannot be read: {err}"
-                ));
-            }
+        let (mut file, size) = match open_regular_font_file(path) {
+            Ok(pair) => pair,
+            Err(msg) => return fail(msg),
         };
-        if meta.len() > MAX_FONT_FILE_BYTES {
+        if size > MAX_FONT_FILE_BYTES {
             let limit = MAX_FONT_FILE_BYTES / (1024 * 1024);
             return fail(format!(
                 "requested emoji font `{shown}` is larger than {limit} MiB"
             ));
         }
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return fail(format!(
-                    "requested emoji font `{shown}` cannot be read: {err}"
-                ));
+        let expected = usize::try_from(size).map_err(|_| DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: size,
+            max: budget.limit_bytes() as u64,
+        })?;
+        let mut reservation = budget.try_reserve(expected)?;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(expected).is_err() {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: size,
+                max: budget.limit_bytes() as u64,
+            });
+        }
+        bytes.resize(expected, 0);
+        let mut filled = 0usize;
+        while filled < expected {
+            match file.read(&mut bytes[filled..expected]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return fail(format!(
+                        "requested emoji font `{shown}` cannot be read: {err}"
+                    ));
+                }
             }
-        };
+        }
+        bytes.truncate(filled);
+        if filled == expected {
+            let mut probe = [0u8; 1];
+            loop {
+                match file.read(&mut probe) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        return fail(format!(
+                            "requested emoji font `{shown}` grew while being read"
+                        ));
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return fail(format!(
+                            "requested emoji font `{shown}` cannot be read: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+        let resident = bytes.capacity().max(bytes.len());
+        if resident != reservation.bytes() {
+            reservation.resize(resident)?;
+        }
         let mut db = Database::new();
         let ids = db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+        drop(reservation);
         if ids.is_empty() {
             return fail(format!(
                 "requested emoji font `{shown}` is not a usable font"
@@ -256,17 +367,17 @@ impl EmojiFonts {
             ));
         }
         faces.sort_by_key(|a| a.index);
-        Self {
+        Ok(Self {
             source,
             faces: faces.into_iter().map(EmojiFace::new).collect(),
             load_error: None,
             swash: SwashCache::new(),
-        }
+        })
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn from_font_file(path: &std::path::Path) -> Self {
-        Self {
+    fn from_font_file(path: &std::path::Path, _budget: &RequestMemoryBudget) -> DesignResult<Self> {
+        Ok(Self {
             source: EmojiSource::FontFile(path.to_path_buf()),
             faces: Vec::new(),
             load_error: Some(format!(
@@ -274,7 +385,7 @@ impl EmojiFonts {
                 path.display()
             )),
             swash: SwashCache::new(),
-        }
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -707,239 +818,5 @@ impl EmojiPixels {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fixtures::INTER_FONT_TTF;
-    use crate::ir::RgbaImage;
-    use crate::limits::ReservationHandle;
-    use crate::raster::encode_rgba_png_deterministic;
-
-    const PLAY: [u32; 2] = [0x25B6, 0xFE0F];
-
-    fn unavailable_reason(fonts: &mut EmojiFonts, code_points: &[u32]) -> String {
-        let budget = RequestMemoryBudget::default();
-        let raster = fonts.rasterize(code_points, 18.0, &budget).unwrap();
-        assert_eq!(budget.current_bytes(), 0);
-        match raster {
-            EmojiRaster::Unavailable(reason) => reason,
-            EmojiRaster::Image { image, .. } => panic!("unexpected image {image:?}"),
-        }
-    }
-
-    fn pixels(width: u32, height: u32, rgba: Vec<u8>) -> EmojiPixels {
-        let reservation = RequestMemoryBudget::default()
-            .try_reserve(rgba.capacity())
-            .unwrap();
-        EmojiPixels {
-            width,
-            height,
-            rgba,
-            reservation,
-        }
-    }
-
-    fn straight_png(width: u32, height: u32, pixels: Vec<u8>) -> Vec<u8> {
-        encode_rgba_png_deterministic(&RgbaImage {
-            width,
-            height,
-            pixels,
-            budget_guard: ReservationHandle::default(),
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn without_a_color_font_the_emoji_is_unavailable() {
-        let mut fonts = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Auto);
-        let reason = unavailable_reason(&mut fonts, &PLAY);
-        assert!(
-            reason.contains("no color emoji font is installed"),
-            "{reason}"
-        );
-        assert!(reason.contains("auto"), "{reason}");
-
-        let mut db = Database::new();
-        db.load_font_data(INTER_FONT_TTF.to_vec());
-        assert_eq!(db.len(), 1);
-        let mut fonts = EmojiFonts::from_database_for_source(&db, EmojiSource::Auto);
-        assert!(fonts.faces.is_empty(), "Inter has no color tables");
-        unavailable_reason(&mut fonts, &PLAY);
-    }
-
-    #[test]
-    fn explicit_sources_name_what_was_requested_when_missing_or_unusable() {
-        let mut apple = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Apple);
-        let reason = unavailable_reason(&mut apple, &PLAY);
-        assert!(
-            reason.contains("apple") && reason.contains(FIGMA_EMOJI_FAMILY),
-            "{reason}"
-        );
-
-        let mut noto = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Noto);
-        let reason = unavailable_reason(&mut noto, &PLAY);
-        assert!(
-            reason.contains("noto") && reason.contains(NOTO_EMOJI_FAMILY),
-            "{reason}"
-        );
-
-        let dir = tempfile::tempdir().expect("dir");
-        let missing = dir.path().join("missing.ttf");
-        let mut missing_fonts = EmojiFonts::from_font_file(&missing);
-        let reason = unavailable_reason(&mut missing_fonts, &PLAY);
-        assert!(reason.contains("missing.ttf"), "{reason}");
-
-        let plain = dir.path().join("Inter.ttf");
-        std::fs::write(&plain, INTER_FONT_TTF).expect("write inter");
-        let mut plain_fonts = EmojiFonts::from_font_file(&plain);
-        let reason = unavailable_reason(&mut plain_fonts, &PLAY);
-        assert!(
-            reason.contains("Inter.ttf") && reason.contains("no color"),
-            "{reason}"
-        );
-    }
-
-    #[test]
-    fn surrogate_code_points_are_unavailable() {
-        let mut fonts = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Auto);
-        let reason = unavailable_reason(&mut fonts, &[0xD83D]);
-        assert!(reason.contains("invalid Unicode scalar"), "{reason}");
-    }
-
-    #[test]
-    fn png_bitmaps_are_premultiplied_and_bgra_ones_reordered() {
-        let budget = RequestMemoryBudget::default();
-        let png = straight_png(2, 1, vec![200, 100, 50, 128, 90, 80, 70, 0]);
-        let decoded = decode_bitmap(&BitmapData::Png(&png), [2, 1], &budget)
-            .unwrap()
-            .unwrap();
-        assert_eq!((decoded.width, decoded.height), (2, 1));
-        assert_eq!(decoded.rgba, [100, 50, 25, 128, 0, 0, 0, 0]);
-
-        let bgra = BitmapData::Bgra(&[10, 20, 30, 40]);
-        let decoded = decode_bitmap(&bgra, [1, 1], &budget).unwrap().unwrap();
-        assert_eq!(decoded.rgba, [30, 20, 10, 40]);
-        assert!(decode_bitmap(&bgra, [2, 1], &budget).unwrap().is_err());
-        assert!(decode_bitmap(&bgra, [0, 1], &budget).unwrap().is_err());
-    }
-
-    #[test]
-    fn broken_png_is_unavailable_but_a_spent_budget_is_an_error() {
-        let png = straight_png(2, 2, vec![255; 16]);
-        let cut = BitmapData::Png(&png[..png.len() / 2]);
-        let roomy = RequestMemoryBudget::default();
-        assert!(decode_bitmap(&cut, [2, 2], &roomy).unwrap().is_err());
-
-        let spent = RequestMemoryBudget::new(8);
-        let err = decode_bitmap(&BitmapData::Png(&png), [2, 2], &spent).unwrap_err();
-        assert!(matches!(err, DesignError::LimitExceeded { .. }), "{err}");
-    }
-
-    #[test]
-    fn halving_averages_boxes_until_twice_the_target() {
-        let row = [
-            [0, 0, 0, 0],
-            [8, 4, 0, 8],
-            [40, 40, 40, 40],
-            [40, 40, 40, 40],
-        ]
-        .concat();
-        let halved = pixels(4, 2, row.repeat(2)).reduced_for(1.0).unwrap();
-        assert_eq!((halved.width, halved.height), (2, 1));
-        assert_eq!(halved.rgba, [4, 2, 0, 4, 40, 40, 40, 40]);
-        assert_eq!(halved.reservation.bytes(), halved.rgba.capacity());
-
-        let size = |width: u32, height: u32, target_px: f32| {
-            let rgba = vec![255; (width * height * 4) as usize];
-            let reduced = pixels(width, height, rgba).reduced_for(target_px).unwrap();
-            assert!(reduced.rgba.iter().all(|v| *v == 255));
-            (reduced.width, reduced.height)
-        };
-        assert_eq!(size(136, 128, 18.0), (68, 64));
-        assert_eq!(size(136, 128, 40.0), (136, 128));
-        assert_eq!(size(136, 128, 1.0), (17, 16));
-    }
-
-    #[test]
-    fn side_padding_is_trimmed_to_the_square_artwork_only_when_transparent() {
-        let trimmed = |width: u32, height: u32, rgba: Vec<u8>| {
-            let mut pixels = pixels(width, height, rgba);
-            pixels.trim_side_padding();
-            assert_eq!(
-                rgba_len([pixels.width, pixels.height]),
-                Some(pixels.rgba.len())
-            );
-            (pixels.width, pixels.height, pixels.rgba)
-        };
-        let (clear, ink) = ([0; 4], |v: u8| [v; 4]);
-
-        let padded = [clear, ink(1), ink(2), clear, clear, ink(3), ink(4), clear].concat();
-        let artwork = [ink(1), ink(2), ink(3), ink(4)].concat();
-        assert_eq!(trimmed(4, 2, padded), (2, 2, artwork.clone()));
-        let odd = [ink(1), ink(2), clear, ink(3), ink(4), clear].concat();
-        assert_eq!(trimmed(3, 2, odd), (2, 2, artwork.clone()));
-
-        // A drawing that is narrower than the square keeps the rest of its padding.
-        let narrow = [clear, clear, ink(1), clear, clear, clear, ink(2), clear].concat();
-        let kept = [clear, ink(1), clear, ink(2)].concat();
-        assert_eq!(trimmed(4, 2, narrow), (2, 2, kept));
-
-        for column in [0, 3] {
-            let mut wide = vec![0; 4 * 2 * 4];
-            wide[4 * (4 + column) + 3] = 1;
-            assert_eq!(trimmed(4, 2, wide.clone()), (4, 2, wide));
-        }
-        assert_eq!(trimmed(2, 2, artwork.clone()), (2, 2, artwork));
-        assert_eq!(trimmed(1, 2, vec![0; 8]), (1, 2, vec![0; 8]));
-    }
-
-    #[test]
-    fn raster_reservation_covers_exactly_the_shared_pixels() {
-        let raster = pixels(2, 2, vec![7; 16])
-            .into_raster(FIGMA_EMOJI_FAMILY.to_owned())
-            .unwrap();
-        let EmojiRaster::Image {
-            image,
-            family,
-            _reservation: reservation,
-        } = raster
-        else {
-            panic!("expected an image");
-        };
-        assert_eq!(family, FIGMA_EMOJI_FAMILY);
-        assert!(is_figma_emoji_family(&family));
-        assert!(!is_figma_emoji_family(NOTO_EMOJI_FAMILY));
-        assert_eq!((image.width(), image.height()), (2, 2));
-        assert_eq!(reservation.bytes(), image.rgba().len());
-    }
-
-    #[test]
-    fn font_dir_changes_invalidate_emoji_cache_and_empty_results_are_not_pinned() {
-        let dir = tempfile::tempdir().expect("dir");
-        let dirs = [dir.path().to_path_buf()];
-        let key_empty = EmojiCacheKey::for_request(&EmojiSource::Apple, &dirs);
-
-        let budget = RequestMemoryBudget::default();
-        let res = rasterize_emoji(&PLAY, 18.0, &EmojiSource::Apple, &dirs, &budget).unwrap();
-        assert!(matches!(res, EmojiRaster::Unavailable(_)));
-        assert!(
-            !emoji_cache().lock().unwrap().contains_key(&key_empty),
-            "empty emoji font lookup must not be pinned in the process cache"
-        );
-
-        let font_path = dir.path().join("Added.ttf");
-        std::fs::write(&font_path, INTER_FONT_TTF).expect("write font");
-        let key_added = EmojiCacheKey::for_request(&EmojiSource::Apple, &dirs);
-        assert_ne!(
-            key_empty, key_added,
-            "adding a font file to a font dir must change the emoji cache key"
-        );
-
-        let grown = [INTER_FONT_TTF, &[0]].concat();
-        std::fs::write(&font_path, grown).expect("grow font");
-        let key_grown = EmojiCacheKey::for_request(&EmojiSource::Apple, &dirs);
-        assert_ne!(
-            key_added, key_grown,
-            "modifying a font file in a font dir must change the emoji cache key"
-        );
-    }
-}
+#[path = "emoji_tests.rs"]
+mod tests;

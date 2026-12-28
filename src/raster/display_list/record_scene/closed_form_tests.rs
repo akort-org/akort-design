@@ -970,3 +970,5 @@ fn letters_cast_the_shadow_of_a_text() {
 
 #[path = "closed_form_blur_tests.rs"]
 mod blurs;
+#[path = "closed_form_chip_tests.rs"]
+mod chips;

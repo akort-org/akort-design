@@ -45,7 +45,7 @@ mod undrawn;
 
 use blurred_group::{BlurredGroup, close_blurred_group};
 pub(super) use child_boxes::is_rect;
-use child_boxes::{least_gap, shows_children};
+use child_boxes::{is_clipped_with_hidden, least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{
@@ -635,7 +635,12 @@ fn shown_content(
     if !shows_children(ctx, occ) {
         Content::NoneShown
     } else if is_within {
-        Content::WithinOutline(least_gap(ctx, occ, frame))
+        Content::WithinOutline(
+            least_gap(ctx, occ, frame),
+            is_clipped_with_hidden(ctx, occ, frame),
+        )
+    } else if is_clipped_with_hidden(ctx, occ, frame) {
+        Content::ClippedWithHidden
     } else {
         Content::BeyondOutline
     }
@@ -827,7 +832,7 @@ fn record_node_content(
         Some(source) => source,
         None => empty_source(ctx, world_ts)?,
     };
-    settle_shadows(ctx, node, source, size, content, &shadows)?;
+    settle_shadows(ctx, node, source, own_shape, size, content, &shadows)?;
     noise::close_surface_effects(ctx, &surface_effects)?;
     Ok(())
 }

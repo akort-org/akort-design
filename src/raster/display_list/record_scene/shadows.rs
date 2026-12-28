@@ -404,6 +404,7 @@ pub(super) fn settle_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
+    own_shape: Option<EffectSource>,
     size: [f32; 2],
     content: Content,
     shadows: &[RecordedShadow],
@@ -413,11 +414,15 @@ pub(super) fn settle_shadows(
         let Some(shadow) = recorded else {
             continue;
         };
+        let outline = match content {
+            Content::ClippedWithHidden => own_shape.unwrap_or(source),
+            _ => source,
+        };
         if let EffectSource::Path {
             path,
             fill_rule,
             transform,
-        } = source
+        } = outline
             && let Some(form) = closed_form_rect(node, size, transform, content, shadow)
         {
             let new = EffectSource::RoundRect {
@@ -748,7 +753,7 @@ pub(in crate::raster::display_list) fn record_drop_shadows(
     size: [f32; 2],
 ) -> DesignResult<()> {
     let shadows = push_drop_shadows(ctx, node, source, &[])?;
-    settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
+    settle_shadows(ctx, node, source, None, size, Content::NoneShown, &shadows)
 }
 
 /// Whether the visible drop shadows all blend normally, so an unclipped container with children can isolate them first.
@@ -821,7 +826,7 @@ pub(in crate::raster::display_list) fn record_inner_shadows(
     size: [f32; 2],
 ) -> DesignResult<()> {
     let shadows = push_inner_shadows(ctx, node, source)?;
-    settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
+    settle_shadows(ctx, node, source, None, size, Content::NoneShown, &shadows)
 }
 
 /// Records the inner shadows for [`settle_shadows`].

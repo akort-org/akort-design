@@ -23,7 +23,7 @@ const SQUARE_RADIUS: f32 = 1e-4;
 /// Units by which four equal radii may differ.
 const RADIUS_SLACK: f32 = 1e-3;
 /// Units by which a child may come closer to a side than the radius.
-const GAP_SLACK: f32 = 1e-2;
+pub(super) const GAP_SLACK: f32 = 1e-2;
 /// Skew that rounding leaves in the transform of an upright node.
 const SKEW_SLACK: f32 = 1e-6;
 /// The same for a turned node, relative to its scale.
@@ -33,8 +33,10 @@ const TURN_SLACK: f32 = 5e-6;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Content {
     NoneShown,
-    /// With the least distance of the box of a child from a side of the node.
-    WithinOutline(f32),
+    /// With the least distance of a child's box from a side, and whether shown children all clip alongside a hidden sibling.
+    WithinOutline(f32, bool),
+    /// Shown children reach beyond the outline, but all are clipping frames within the node's box alongside a hidden sibling.
+    ClippedWithHidden,
     BeyondOutline,
 }
 
@@ -139,8 +141,12 @@ pub(super) fn closed_form_rect(
             // Open: no golden shows an inner shadow under the stroke of such a frame.
             Content::NoneShown => !(has_stroke && is_drop),
             // Open: gaps between a quarter of the radius, which is raster, and all of it.
-            Content::WithinOutline(gap) if is_drop => !has_stroke && gap + GAP_SLACK >= radius,
-            Content::WithinOutline(_) => !has_stroke && radius == 0.0,
+            Content::WithinOutline(gap, clipped_with_hidden) if is_drop => {
+                !has_stroke && (gap + GAP_SLACK >= radius || clipped_with_hidden)
+            }
+            Content::WithinOutline(_, _) => !has_stroke && radius == 0.0,
+            // Open: D4-chips proves hidden sibling + clipping child(ren), not whether hidden bounds/stroke/order matter.
+            Content::ClippedWithHidden => !has_stroke && is_drop,
             Content::BeyondOutline => false,
         };
         if !is_closed {

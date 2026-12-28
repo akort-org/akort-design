@@ -8,6 +8,8 @@ use super::super::record_ctx::RecordContext;
 use super::super::record_silhouette::to_scene;
 use super::super::{PathData, PathVerb};
 use super::NodeFrame;
+use super::closed_form::GAP_SLACK;
+use super::shadows::is_frame;
 
 pub(super) fn scene_box(ts: &Transform2D, w: f32, h: f32) -> [f32; 4] {
     let corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
@@ -103,6 +105,33 @@ pub(super) fn least_gap(
             if gap >= least { least } else { gap }
         },
     )
+}
+
+/// Whether `occ` has a hidden direct child and every shown direct child is a clipping frame within `frame`'s box.
+pub(super) fn is_clipped_with_hidden(
+    ctx: &RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+    frame: NodeFrame,
+) -> bool {
+    let (doc, resolved) = (ctx.doc, ctx.resolved);
+    let has_hidden = occ.children.iter().any(|(id, source)| {
+        resolve_occurrence(doc, resolved, id, source).is_some_and(|child| !child.node.visible)
+    });
+    if !has_hidden {
+        return false;
+    }
+    let mut shown = shown_children(ctx, occ).peekable();
+    if shown.peek().is_none() {
+        return false;
+    }
+    shown.all(|child| {
+        let node = child.node.as_ref();
+        is_frame(node)
+            && node.clips_content
+            && gaps(ctx, frame, &child)
+                .into_iter()
+                .all(|gap| gap + GAP_SLACK >= 0.0)
+    })
 }
 
 /// Is the path one rectangle along its axes and nothing else?

@@ -377,3 +377,86 @@ fn malformed_glass_fields_and_non_normal_effect_blend_mode_emit_diagnostics() {
         kiwi_list.diagnostics
     );
 }
+
+#[test]
+fn boolean_glass_resolves_outline_at_drawn_scale_and_reports_empty_outline() {
+    use crate::ir::{BooleanOp, EFFECT_WORDS, EffectValue, Transform2D};
+
+    let word = EFFECT_WORDS.iter().find(|w| w.word == "glass").unwrap();
+    let glass = Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: word.effect(&[
+            ("depth", EffectValue::Float(20.0)),
+            ("refraction", EffectValue::Float(0.0)),
+            ("light", EffectValue::Float(0.5)),
+        ]),
+    };
+
+    // Union of a 0.00005 x 100 rect scaled by 2,000,000 in X draws a 100x100 square at scene scale.
+    let mut leaf = node("leaf", NodeKind::Rectangle, [0.0, 0.0, 0.00005, 100.0], &[]);
+    leaf.fills = vec![solid(1.0)];
+    let mut scaled_bool = node(
+        "scaled_bool",
+        NodeKind::BooleanOperation,
+        [0.0, 0.0, 0.00005, 100.0],
+        &["leaf"],
+    );
+    scaled_bool.boolean_op = Some(BooleanOp::Union);
+    scaled_bool.transform = Transform2D {
+        m00: 2_000_000.0,
+        m11: 1.0,
+        ..Transform2D::identity()
+    };
+    scaled_bool.fills = vec![solid(0.1)];
+    scaled_bool.effects = vec![glass.clone()];
+    let list = record_root(
+        vec![scaled_bool, leaf],
+        &ResolvedView::default(),
+        "scaled_bool",
+    );
+    let glass_cmd = list.commands.iter().find_map(|c| match c {
+        PaintCmd::Glass { spec, .. } => Some(*spec),
+        _ => None,
+    });
+    assert!(
+        glass_cmd.is_some(),
+        "scaled Boolean that draws 100x100 must keep its Glass command; cmds={:?}, diags={:?}",
+        command_tags(&list),
+        list.diagnostics
+    );
+    let spec = glass_cmd.unwrap();
+    let path = list.path(spec.path).expect("glass path exists");
+    assert!(
+        !path.is_empty(),
+        "resolved Boolean glass path must be non-empty"
+    );
+
+    // A Boolean whose outline genuinely resolves empty (Subtract A - A) must emit a diagnostic, never drop silently.
+    let mut a = node("a", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
+    a.fills = vec![solid(1.0)];
+    let mut b = node("b", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
+    b.fills = vec![solid(1.0)];
+    let mut empty_bool = node(
+        "empty_bool",
+        NodeKind::BooleanOperation,
+        [0.0, 0.0, 40.0, 40.0],
+        &["a", "b"],
+    );
+    empty_bool.boolean_op = Some(BooleanOp::Subtract);
+    empty_bool.fills = vec![solid(0.1)];
+    empty_bool.effects = vec![glass];
+    let empty_list = record_root(
+        vec![empty_bool, a, b],
+        &ResolvedView::default(),
+        "empty_bool",
+    );
+    assert!(
+        empty_list
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated" && d.message.contains("outline")),
+        "expected GlassEffectApproximated diagnostic when Boolean outline resolves empty, got {:?}",
+        empty_list.diagnostics
+    );
+}

@@ -41,7 +41,7 @@ pub(crate) fn record_boolean_expr(
     }
 }
 
-/// Resolves the closed node-local outline path of a `BooleanOperation` for outline-based effects like `GLASS`.
+/// Resolves the closed node-local outline path of a `BooleanOperation` at its drawn scene scale for `GLASS`.
 pub(crate) fn boolean_outline_path(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
@@ -54,9 +54,16 @@ pub(crate) fn boolean_outline_path(
     match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
         BuiltExpr::Expr(expr) => {
             let bool_id = ctx.builder.push_boolean(expr)?;
-            match stroke_line(ctx, bool_id, world_ts) {
+            match glass_outline(ctx, bool_id, world_ts) {
                 Ok(Some(path)) => Ok(Some((ctx.push_skia_path(&path)?, PathFillRule::NonZero))),
-                Ok(None) => Ok(None),
+                Ok(None) => {
+                    ctx.emit_diag(
+                        "GlassEffectApproximated",
+                        node.id.as_str(),
+                        "glass effect skipped on Boolean whose outline resolved empty".to_owned(),
+                    )?;
+                    Ok(None)
+                }
                 Err(problem) => {
                     ctx.emit_diag(
                         "GlassEffectApproximated",
@@ -337,6 +344,22 @@ fn report_approximate(
 ) -> DesignResult<()> {
     let msg = format!("the stroke in or around this Boolean is approximated: {problem}");
     ctx.emit_diag("BooleanStrokeApproximation", node.id.as_str(), msg)
+}
+
+/// Solves the Boolean outline at scene scale so tiny local edges under large transforms are not welded away, then maps back to local space.
+fn glass_outline(
+    ctx: &RecordContext<'_>,
+    id: BooleanId,
+    world_ts: Transform2D,
+) -> Result<Option<Path>, &'static str> {
+    let to_scene = transform2d_to_affine(world_ts);
+    if to_scene.determinant() == 0.0 {
+        return Ok(None);
+    }
+    let expr = ctx.builder.boolean(id).ok_or("it was not recorded")?;
+    let shape = shape_of(ctx, expr, Affine::IDENTITY).ok_or("the outline of a part is broken")?;
+    let outline = outline_of(&shape)?;
+    Ok(outline.and_then(|outline| skia_path(&outline, to_scene.inverse())))
 }
 
 /// The outline of a Boolean in the space of its layer, which its strokes follow.

@@ -379,20 +379,16 @@ fn strokes_have_a_changing_width_or_waver() {
     };
     assert_eq!(parts(points[0]), (0.0, 0.0, 0.0, Some(0)));
     assert_eq!(parts(points[1]), (1.0, 1.0, 1.0, Some(2)));
-    let diags = reported(&row, &[]);
+    assert_eq!(reported(&row, &[]), []);
+    let outside = "stroke #000000 weight=8 align=outside\nwidth-point 0 ascent=0 descent=0\nwidth-point 1 ascent=1 descent=1";
+    let diags = reported(outside, &[]);
     assert!(
         diags
             .iter()
-            .all(|(code, _)| code == "VariableStrokeWidthApproximated"),
-        "expected narrowed VariableStrokeWidthApproximated diagnostics on closed rect with segment=2, got {diags:?}"
+            .any(|(code, m)| code == "VariableStrokeWidthApproximated"
+                && m.contains("outside-aligned")),
+        "expected outside-aligned diagnostic, got {diags:?}"
     );
-    assert!(
-        diags
-            .iter()
-            .any(|(_, m)| m.contains("segment other than 0"))
-    );
-    assert!(diags.iter().any(|(_, m)| m.contains("closed")));
-    assert!(diags.iter().any(|(_, m)| m.contains("corners")));
 
     let row = format!("{stroke}\ndynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0.5");
     let wire = round_trip(&row, &none);

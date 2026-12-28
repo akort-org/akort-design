@@ -169,7 +169,7 @@ fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
         svg.svg
     );
 
-    // Curved variable-width stroke reports approximation in SVG too.
+    // Curved variable-width stroke exports without approximation diagnostics now that curves are proven.
     let (mut cdoc, mut cnode) = wp_vector(
         "M 0 80 C 20 -20 50 -20 50 40 C 50 100 80 100 96 10",
         12.0,
@@ -206,12 +206,8 @@ fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
     )
     .unwrap();
     assert!(
-        csvg.diagnostics
-            .iter()
-            .any(|d| d.code == "VariableStrokeWidthApproximated"
-                && d.message
-                    .contains("up to about a third of a pixel beside Figma's edge on curves")),
-        "expected curve diagnostic in SVG export, got {:?}",
+        csvg.diagnostics.is_empty(),
+        "expected no diagnostics for proven curved variable-width stroke in SVG export, got {:?}",
         csvg.diagnostics
     );
 }

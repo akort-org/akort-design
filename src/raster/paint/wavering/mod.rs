@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use kurbo::Point;
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Stroke as SkiaStroke};
 
-use super::arclen::{is_finite_f32, is_finite_f32_point};
+use super::arclen::{
+    ChordSeg, is_finite_f32, is_finite_f32_point, prepare_chord_contours, sample_chord_contour,
+};
 use super::caps::{CapShape, line_between_heads};
 use super::dashes::dashes_of;
 use super::offset::stroke_outline;
@@ -18,10 +20,8 @@ use crate::ir::{
 };
 use crate::raster::RequestMemoryBudget;
 
-use sampler::{WaveSeg, prepare_wave_contours, sample_wave_contour};
 use sequence::WaveSequence;
 
-mod sampler;
 mod sequence;
 
 /// Figma's 28.96 deg default miter limit: `1 / sin(14.48 deg) = 3.9993274`.
@@ -299,15 +299,15 @@ fn push_corner_quad(pb: &mut PathBuilder, cur: &mut Point, a: Point, ctrl: Point
 
 fn build_open_contour(
     pb: &mut PathBuilder,
-    segs: &[WaveSeg],
+    segs: &[ChordSeg],
     total_len: f64,
     params: &ValidWaveParams,
     n: usize,
 ) -> bool {
     let stub_len = STUB_LEN.min(0.5 * total_len);
-    let (p_start, _) = sample_wave_contour(segs, 0.0, true);
-    let (p_stub, _) = sample_wave_contour(segs, stub_len, true);
-    let (p_end, _) = sample_wave_contour(segs, total_len, false);
+    let (p_start, _) = sample_chord_contour(segs, 0.0, true);
+    let (p_stub, _) = sample_chord_contour(segs, stub_len, true);
+    let (p_end, _) = sample_chord_contour(segs, total_len, false);
     if !is_finite_f32_point(p_start) || !is_finite_f32_point(p_stub) || !is_finite_f32_point(p_end)
     {
         return false;
@@ -317,7 +317,7 @@ fn build_open_contour(
     let mut pts = Vec::with_capacity(n);
     for k in 1..=n {
         let s = (k as f64 * params.d).min(total_len);
-        let (pt, normal) = sample_wave_contour(segs, s, true);
+        let (pt, normal) = sample_chord_contour(segs, s, true);
         let displaced = pt + normal * (params.amp * seq.next_u());
         if !is_finite_f32_point(displaced) {
             return false;
@@ -337,7 +337,7 @@ fn build_open_contour(
         return true;
     }
 
-    let (p_end_stub, _) = sample_wave_contour(segs, (total_len - stub_len).max(0.0), false);
+    let (p_end_stub, _) = sample_chord_contour(segs, (total_len - stub_len).max(0.0), false);
     if !is_finite_f32_point(p_end_stub) {
         return false;
     }
@@ -357,12 +357,12 @@ fn build_open_contour(
 
 fn build_closed_contour(
     pb: &mut PathBuilder,
-    segs: &[WaveSeg],
+    segs: &[ChordSeg],
     total_len: f64,
     params: &ValidWaveParams,
     n: usize,
 ) -> bool {
-    let (p0, _) = sample_wave_contour(segs, 0.0, true);
+    let (p0, _) = sample_chord_contour(segs, 0.0, true);
     if !is_finite_f32_point(p0) {
         return false;
     }
@@ -371,7 +371,7 @@ fn build_closed_contour(
     verts.push(p0);
     for k in 1..=n {
         let s = (k as f64 * params.d).min(total_len);
-        let (pt, normal) = sample_wave_contour(segs, s, true);
+        let (pt, normal) = sample_chord_contour(segs, s, true);
         let displaced = pt + normal * (params.amp * seq.next_u());
         if !is_finite_f32_point(displaced) {
             return false;
@@ -412,17 +412,17 @@ fn build_wavering_centerline(
     diagnostics: &mut Vec<(&'static str, String)>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<CenterlineOutcome> {
-    let (prepared_contours, _contour_res) = prepare_wave_contours(base_path, budget)?;
+    let (prepared_contours, _contour_res) = prepare_chord_contours(base_path, budget)?;
     let prep_bytes = prepared_contours
         .len()
-        .checked_mul(std::mem::size_of::<(&[WaveSeg], bool, f64, usize)>())
+        .checked_mul(std::mem::size_of::<(&[ChordSeg], bool, f64, usize)>())
         .ok_or(DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,
             max: budget.limit_bytes() as u64,
         })?;
     let _prep_res = budget.try_reserve(prep_bytes)?;
-    let mut prepared: Vec<(&[WaveSeg], bool, f64, usize)> =
+    let mut prepared: Vec<(&[ChordSeg], bool, f64, usize)> =
         Vec::with_capacity(prepared_contours.len());
     let mut total_verts: usize = 0;
 

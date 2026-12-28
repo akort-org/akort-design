@@ -88,7 +88,7 @@ fn zero_width_stroked_rect_is_empty_in_union_and_subtract_and_forwards_diagnosti
     zero_rect.strokes.push(Stroke {
         paint: paint(),
         weight: 4.0,
-        align: StrokeAlign::Center,
+        align: StrokeAlign::Outside,
         ..Stroke::default()
     });
     zero_rect.stroke_look = Some(Box::new(StrokeLook {

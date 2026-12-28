@@ -1,13 +1,13 @@
 //! Outline builder for strokes of changing width (`variableWidthPoints`).
 
-use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, Point, Vec2};
+use kurbo::{CubicBez, ParamCurve, Point};
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder};
 
 use super::arclen::{
-    ContourSeg, is_finite_f32, is_finite_f32_point, is_real_corner, prepare_contours,
+    ChordSeg, is_finite_f32, is_finite_f32_point, is_real_corner, prepare_chord_contours,
 };
 use super::caps::CapShape;
-use super::offset::{MAX_HALVINGS, PART_BYTES, push_cap_with_half, push_join_with_half, side_of};
+use super::offset::{PART_BYTES, push_cap_with_half, push_join_with_half, side_of};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{Stroke, StrokeAlign, StrokeCap, StrokeJoin, WidthPoint};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
@@ -16,8 +16,10 @@ use profile::{POS_EPS, ProfileNotes, WidthProfile};
 
 mod profile;
 
-const CURVE_TOL_PX: f64 = 0.002;
-const CUSP_MIN_HALVINGS: u32 = 6;
+const CURVE_END_STUB_START: f64 = 0.05;
+const CURVE_END_STUB_END: f64 = 0.95;
+const CURVE_SUBDIV_TOL_REL: f64 = 0.01;
+const MAX_SUBDIV_DEPTH: u32 = 8;
 
 /// Whether the variable-width builder produced an outline or deferred to the plain stroker.
 pub(crate) enum VariableWidthResult {
@@ -62,45 +64,13 @@ impl Edge {
     }
 }
 
-fn offset_and_deriv(
-    seg: &ContourSeg,
-    profile: &WidthProfile,
-    piece: usize,
-    total_len: f64,
-    weight: f64,
-    t: f64,
-    sign: f64,
-) -> (Point, Vec2, f64) {
-    let p = seg.curve.eval(t);
-    let d1_curve = seg.curve.deriv();
-    let d1 = d1_curve.eval(t).to_vec2();
-    let d2 = d1_curve.deriv().eval(t).to_vec2();
-    let speed = d1.hypot();
-    let q = ((seg.s_start + seg.arclen_at(t)) / total_len).clamp(0.0, 1.0);
-    let (a, da_dq) = profile.eval_piece(piece, q);
-    let h = weight * a;
-    if speed > 1e-9 {
-        let tangent = d1 / speed;
-        let normal = side_of(tangent);
-        let kappa = d1.cross(d2) / (speed * speed * speed);
-        let factor = 1.0 - sign * h * kappa;
-        let dh_dt = weight * da_dq * (speed / total_len);
-        let pos = p + normal * (sign * h);
-        let deriv = d1 * factor + normal * (sign * dh_dt);
-        (pos, deriv, factor)
-    } else {
-        let tangent = if t <= 0.5 { seg.ends[0] } else { seg.ends[1] };
-        let normal = side_of(tangent);
-        (p + normal * (sign * h), Vec2::ZERO, 1.0)
-    }
-}
-
 struct Builder<'b> {
     pb: PathBuilder,
     parts: usize,
     reserved: MemoryReservation,
     budget: &'b RequestMemoryBudget,
     overflowed: bool,
+    hit_depth_limit: bool,
 }
 
 impl Builder<'_> {
@@ -170,22 +140,103 @@ impl Builder<'_> {
     }
 }
 
+fn eval_seg_side(
+    seg: &ChordSeg,
+    profile: &WidthProfile,
+    total_len: f64,
+    weight: f64,
+    sign: f64,
+    q: f64,
+) -> (Point, f64) {
+    let local_s = (q * total_len - seg.s_start).clamp(0.0, seg.len);
+    let (pos, normal) = seg.sample_local(local_s);
+    let h = weight * profile.eval(q);
+    (pos + normal * (sign * h), h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subdivide_curve_side(
+    builder: &mut Builder<'_>,
+    seg: &ChordSeg,
+    profile: &WidthProfile,
+    total_len: f64,
+    weight: f64,
+    sign: f64,
+    (qa, qb): (f64, f64),
+    depth: u32,
+    out: &mut Vec<Edge>,
+) -> DesignResult<bool> {
+    let dq = qb - qa;
+    let (p0, h0) = eval_seg_side(seg, profile, total_len, weight, sign, qa);
+    let (pa, ha) = eval_seg_side(seg, profile, total_len, weight, sign, qa + 0.25 * dq);
+    let (pb, hb) = eval_seg_side(seg, profile, total_len, weight, sign, qa + 0.75 * dq);
+    let (p3, h3) = eval_seg_side(seg, profile, total_len, weight, sign, qb);
+    let p1 = Point::new(
+        (24.0 * pa.x - 8.0 * pb.x - 10.0 * p0.x + 3.0 * p3.x) / 9.0,
+        (24.0 * pa.y - 8.0 * pb.y - 10.0 * p0.y + 3.0 * p3.y) / 9.0,
+    );
+    let p2 = Point::new(
+        (24.0 * pb.x - 8.0 * pa.x - 10.0 * p3.x + 3.0 * p0.x) / 9.0,
+        (24.0 * pb.y - 8.0 * pa.y - 10.0 * p3.y + 3.0 * p0.y) / 9.0,
+    );
+    let cubic = CubicBez::new(p0, p1, p2, p3);
+    let qm = 0.5 * (qa + qb);
+    let (om, hm) = eval_seg_side(seg, profile, total_len, weight, sign, qm);
+    let has_width = h0 > 0.0 || ha > 0.0 || hm > 0.0 || hb > 0.0 || h3 > 0.0;
+    let bm = cubic.eval(0.5);
+    let euc_mid = (bm - om).hypot();
+    let ctrl_len = (p1 - p0).hypot() + (p2 - p1).hypot() + (p3 - p2).hypot();
+    if ctrl_len > 1e-9 && euc_mid > CURVE_SUBDIV_TOL_REL * ctrl_len {
+        if depth < MAX_SUBDIV_DEPTH {
+            let mut w = has_width;
+            w |= subdivide_curve_side(
+                builder,
+                seg,
+                profile,
+                total_len,
+                weight,
+                sign,
+                (qa, qm),
+                depth + 1,
+                out,
+            )?;
+            w |= subdivide_curve_side(
+                builder,
+                seg,
+                profile,
+                total_len,
+                weight,
+                sign,
+                (qm, qb),
+                depth + 1,
+                out,
+            )?;
+            return Ok(w);
+        }
+        builder.hit_depth_limit = true;
+    }
+    builder.charge()?;
+    out.push(Edge::Cubic(cubic));
+    Ok(has_width)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_straight_subinterval(
     builder: &mut Builder<'_>,
-    seg: &ContourSeg,
+    seg: &ChordSeg,
     profile: &WidthProfile,
     piece: usize,
     total_len: f64,
     weight: f64,
-    (ta, tb): (f64, f64),
-    out: &mut Vec<[Edge; 2]>,
+    (qa, qb): (f64, f64),
+    left_out: &mut Vec<Edge>,
+    right_out: &mut Vec<Edge>,
 ) -> DesignResult<bool> {
-    let pa = seg.curve.eval(ta);
-    let pb = seg.curve.eval(tb);
+    let ta = ((qa * total_len - seg.s_start) / seg.len).clamp(0.0, 1.0);
+    let tb = ((qb * total_len - seg.s_start) / seg.len).clamp(0.0, 1.0);
+    let pa = seg.curve.p0.lerp(seg.curve.p3, ta);
+    let pb = seg.curve.p0.lerp(seg.curve.p3, tb);
     let normal = side_of(seg.ends[0]);
-    let qa = ((seg.s_start + ta * seg.len) / total_len).clamp(0.0, 1.0);
-    let qb = ((seg.s_start + tb * seg.len) / total_len).clamp(0.0, 1.0);
     let dq = qb - qa;
     let (aa, daa) = profile.eval_piece(piece, qa);
     let (ab, dab) = profile.eval_piece(piece, qb);
@@ -193,150 +244,103 @@ fn emit_straight_subinterval(
     let h3 = weight * ab;
     let h1 = weight * (aa + (dq / 3.0) * daa);
     let h2 = weight * (ab - (dq / 3.0) * dab);
+    if h1 < 0.0 || h2 < 0.0 {
+        let mut w = false;
+        w |= subdivide_curve_side(
+            builder,
+            seg,
+            profile,
+            total_len,
+            weight,
+            -1.0,
+            (qa, qb),
+            0,
+            left_out,
+        )?;
+        w |= subdivide_curve_side(
+            builder,
+            seg,
+            profile,
+            total_len,
+            weight,
+            1.0,
+            (qa, qb),
+            0,
+            right_out,
+        )?;
+        return Ok(w);
+    }
     let has_width = h0 > 0.0 || h1 > 0.0 || h2 > 0.0 || h3 > 0.0;
     builder.charge()?;
     if profile.is_piece_linear(piece) {
-        let pair = [-1.0, 1.0]
-            .map(|sign| Edge::Line(pa + normal * (sign * h0), pb + normal * (sign * h3)));
-        out.push(pair);
+        left_out.push(Edge::Line(pa - normal * h0, pb - normal * h3));
+        right_out.push(Edge::Line(pa + normal * h0, pb + normal * h3));
     } else if profile.is_piece_quadratic(piece) {
         let mid = pa.midpoint(pb);
         let h_mid = weight * (aa + 0.5 * dq * daa);
-        let pair = [-1.0, 1.0].map(|sign| {
-            Edge::Quad(
-                pa + normal * (sign * h0),
-                mid + normal * (sign * h_mid),
-                pb + normal * (sign * h3),
-            )
-        });
-        out.push(pair);
+        left_out.push(Edge::Quad(
+            pa - normal * h0,
+            mid - normal * h_mid,
+            pb - normal * h3,
+        ));
+        right_out.push(Edge::Quad(
+            pa + normal * h0,
+            mid + normal * h_mid,
+            pb + normal * h3,
+        ));
     } else {
         let c1 = pa.lerp(pb, 1.0 / 3.0);
         let c2 = pa.lerp(pb, 2.0 / 3.0);
-        let pair = [-1.0, 1.0].map(|sign| {
-            Edge::Cubic(CubicBez::new(
-                pa + normal * (sign * h0),
-                c1 + normal * (sign * h1),
-                c2 + normal * (sign * h2),
-                pb + normal * (sign * h3),
-            ))
-        });
-        out.push(pair);
+        left_out.push(Edge::Cubic(CubicBez::new(
+            pa - normal * h0,
+            c1 - normal * h1,
+            c2 - normal * h2,
+            pb - normal * h3,
+        )));
+        right_out.push(Edge::Cubic(CubicBez::new(
+            pa + normal * h0,
+            c1 + normal * h1,
+            c2 + normal * h2,
+            pb + normal * h3,
+        )));
     }
     Ok(has_width)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fit_curve_subinterval(
+fn build_seg_edges(
     builder: &mut Builder<'_>,
-    seg: &ContourSeg,
-    profile: &WidthProfile,
-    piece: usize,
-    total_len: f64,
-    weight: f64,
-    tol2: f64,
-    (ta, tb): (f64, f64),
-    halvings: u32,
-    out: &mut Vec<[Edge; 2]>,
-) -> DesignResult<()> {
-    let dt = tb - ta;
-    let mut cubics = [CubicBez::new(Point::ZERO, Point::ZERO, Point::ZERO, Point::ZERO); 2];
-    let mut ok = true;
-    for (idx, sign) in [-1.0, 1.0].into_iter().enumerate() {
-        let (oa, oda, fa) = offset_and_deriv(seg, profile, piece, total_len, weight, ta, sign);
-        let (ob, odb, fb) = offset_and_deriv(seg, profile, piece, total_len, weight, tb, sign);
-        let p1 = oa + oda * (dt / 3.0);
-        let p2 = ob - odb * (dt / 3.0);
-        let cubic = if [p1.x, p1.y, p2.x, p2.y].iter().all(|v| v.is_finite()) {
-            CubicBez::new(oa, p1, p2, ob)
-        } else {
-            CubicBez::new(oa, oa, ob, ob)
-        };
-        cubics[idx] = cubic;
-        if ok && halvings < MAX_HALVINGS {
-            let tm = 0.5 * (ta + tb);
-            let (_, _, fm) = offset_and_deriv(seg, profile, piece, total_len, weight, tm, sign);
-            let cusp_flip =
-                (fa * fb < 0.0 || fa * fm < 0.0 || fm * fb < 0.0) && halvings < CUSP_MIN_HALVINGS;
-            if cusp_flip {
-                ok = false;
-            } else {
-                for u in [0.25, 0.5, 0.75] {
-                    let (ot, _, _) =
-                        offset_and_deriv(seg, profile, piece, total_len, weight, ta + u * dt, sign);
-                    if (ot - cubic.eval(u)).hypot2() > tol2 {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if ok || halvings >= MAX_HALVINGS {
-        builder.charge()?;
-        out.push(cubics.map(Edge::Cubic));
-        return Ok(());
-    }
-    let tm = 0.5 * (ta + tb);
-    fit_curve_subinterval(
-        builder,
-        seg,
-        profile,
-        piece,
-        total_len,
-        weight,
-        tol2,
-        (ta, tm),
-        halvings + 1,
-        out,
-    )?;
-    fit_curve_subinterval(
-        builder,
-        seg,
-        profile,
-        piece,
-        total_len,
-        weight,
-        tol2,
-        (tm, tb),
-        halvings + 1,
-        out,
-    )
-}
-
-fn build_seg_parts(
-    builder: &mut Builder<'_>,
-    seg: &ContourSeg,
+    seg: &ChordSeg,
     profile: &WidthProfile,
     total_len: f64,
     weight: f64,
-    tol2: f64,
-    out: &mut Vec<[Edge; 2]>,
+    left_out: &mut Vec<Edge>,
+    right_out: &mut Vec<Edge>,
 ) -> DesignResult<bool> {
     let q_start = (seg.s_start / total_len).clamp(0.0, 1.0);
     let q_end = ((seg.s_start + seg.len) / total_len).clamp(0.0, 1.0);
-    let mut breaks: Vec<f64> = vec![0.0];
-    let first_knot = profile.knots.partition_point(|k| k.x <= q_start + POS_EPS);
-    for knot in &profile.knots[first_knot..] {
-        if knot.x >= q_end - POS_EPS {
-            break;
-        }
-        let local_s = knot.x * total_len - seg.s_start;
-        let t = seg.param_at_arclen(local_s);
-        if let Some(&prev) = breaks.last()
-            && t > prev + POS_EPS
-            && t < 1.0 - POS_EPS
-        {
-            breaks.push(t);
-        }
+    if q_end - q_start <= POS_EPS {
+        return Ok(false);
     }
-    breaks.push(1.0);
-    let mut has_width = false;
-    for pair in breaks.windows(2) {
-        let (ta, tb) = (pair[0], pair[1]);
-        let q_mid = ((seg.s_start + seg.arclen_at(0.5 * (ta + tb))) / total_len).clamp(0.0, 1.0);
-        let piece = profile.piece_for(q_mid);
-        if seg.is_straight {
+
+    if seg.is_straight() {
+        let mut breaks: Vec<f64> = vec![q_start];
+        let first_knot = profile.knots.partition_point(|k| k.x <= q_start + POS_EPS);
+        for knot in &profile.knots[first_knot..] {
+            if knot.x >= q_end - POS_EPS {
+                break;
+            }
+            if let Some(&prev) = breaks.last()
+                && knot.x > prev + POS_EPS
+            {
+                breaks.push(knot.x);
+            }
+        }
+        breaks.push(q_end);
+        let mut has_width = false;
+        for pair in breaks.windows(2) {
+            let (qa, qb) = (pair[0], pair[1]);
+            let piece = profile.piece_for(0.5 * (qa + qb));
             has_width |= emit_straight_subinterval(
                 builder,
                 seg,
@@ -344,92 +348,196 @@ fn build_seg_parts(
                 piece,
                 total_len,
                 weight,
-                (ta, tb),
-                out,
-            )?;
-        } else {
-            let qa = ((seg.s_start + seg.arclen_at(ta)) / total_len).clamp(0.0, 1.0);
-            let qb = ((seg.s_start + seg.arclen_at(tb)) / total_len).clamp(0.0, 1.0);
-            has_width |= profile.eval_piece(piece, qa).0 > 0.0
-                || profile.eval_piece(piece, q_mid).0 > 0.0
-                || profile.eval_piece(piece, qb).0 > 0.0;
-            fit_curve_subinterval(
-                builder,
-                seg,
-                profile,
-                piece,
-                total_len,
-                weight,
-                tol2,
-                (ta, tb),
-                0,
-                out,
+                (qa, qb),
+                left_out,
+                right_out,
             )?;
         }
+        return Ok(has_width);
+    }
+
+    // Curved segments split at global q = 0.05 and q = 0.95 end stubs plus segment borders.
+    let mut cuts = [0.0_f64; 4];
+    let mut n_cuts = 0;
+    cuts[n_cuts] = q_start;
+    n_cuts += 1;
+    for stub in [CURVE_END_STUB_START, CURVE_END_STUB_END] {
+        if stub > q_start + POS_EPS && stub < q_end - POS_EPS {
+            cuts[n_cuts] = stub;
+            n_cuts += 1;
+        }
+    }
+    cuts[n_cuts] = q_end;
+    n_cuts += 1;
+
+    let mut has_width = false;
+    for pair in cuts[..n_cuts].windows(2) {
+        let interval = (pair[0], pair[1]);
+        has_width |= subdivide_curve_side(
+            builder, seg, profile, total_len, weight, -1.0, interval, 0, left_out,
+        )?;
+        has_width |= subdivide_curve_side(
+            builder, seg, profile, total_len, weight, 1.0, interval, 0, right_out,
+        )?;
     }
     Ok(has_width)
 }
 
-fn emit_run_ring(builder: &mut Builder<'_>, start_pt: Point, end_pt: Point, parts: &[[Edge; 2]]) {
-    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+fn emit_run_ring(
+    builder: &mut Builder<'_>,
+    start_pt: Point,
+    end_pt: Point,
+    left_edges: &[Edge],
+    right_edges: &[Edge],
+) {
+    let (Some(left_first), Some(left_last), Some(right_last)) =
+        (left_edges.first(), left_edges.last(), right_edges.last())
+    else {
         return;
     };
     builder.move_to(start_pt);
-    builder.line_to_if_moved(start_pt, first[0].start());
-    for [left, _] in parts {
-        builder.edge(*left);
+    builder.line_to_if_moved(start_pt, left_first.start());
+    for &edge in left_edges {
+        builder.edge(edge);
     }
-    builder.line_to_if_moved(last[0].end(), end_pt);
-    builder.line_to_if_moved(end_pt, last[1].end());
-    for [_, right] in parts.iter().rev() {
-        builder.edge(right.reverse());
+    builder.line_to_if_moved(left_last.end(), end_pt);
+    builder.line_to_if_moved(end_pt, right_last.end());
+    for &edge in right_edges.iter().rev() {
+        builder.edge(edge.reverse());
     }
     builder.pb.close();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_corner_join(
+    builder: &mut Builder<'_>,
+    prev: &ChordSeg,
+    curr: &ChordSeg,
+    profile: &WidthProfile,
+    total_len: f64,
+    weight: f64,
+    line_join: LineJoin,
+    miter_limit: f32,
+) -> DesignResult<()> {
+    let q_end = ((prev.s_start + prev.len) / total_len).clamp(0.0, 1.0);
+    let q_start = (curr.s_start / total_len).clamp(0.0, 1.0);
+    let (ap, dap) = profile.eval_at(q_end);
+    let (ac, dac) = profile.eval_at(q_start);
+    let hp = weight * ap;
+    let hc = weight * ac;
+    let max_h = hp.max(hc);
+    if max_h <= 0.0 {
+        return Ok(());
+    }
+
+    let at = curr.curve.p0;
+    let tp = prev.ends[1];
+    let tc = curr.ends[0];
+    if line_join == LineJoin::Round {
+        let reach = max_h * f64::from(miter_limit);
+        if !is_finite_f32(at.x + reach)
+            || !is_finite_f32(at.x - reach)
+            || !is_finite_f32(at.y + reach)
+            || !is_finite_f32(at.y - reach)
+        {
+            builder.overflowed = true;
+        } else {
+            builder.charge()?;
+            push_join_with_half(
+                &mut builder.pb,
+                at,
+                [tp, tc],
+                max_h,
+                (line_join, miter_limit),
+            );
+        }
+        return Ok(());
+    }
+
+    let cross = tp.cross(tc);
+    let outer_sign = if cross >= 0.0 { -1.0 } else { 1.0 };
+    let np = side_of(tp) * outer_sign;
+    let nc = side_of(tc) * outer_sign;
+    let p_end = at + np * hp;
+    let p_start = at + nc * hc;
+    if !is_finite_f32_point(at) || !is_finite_f32_point(p_end) || !is_finite_f32_point(p_start) {
+        builder.overflowed = true;
+        return Ok(());
+    }
+
+    let miter_pt = if line_join == LineJoin::Miter {
+        let dhp = weight * dap / total_len;
+        let dhc = weight * dac / total_len;
+        // Figma outer miter rays tilt outward by +|dh/ds| * N_out even where dh/ds < 0.
+        let dp = tp + np * dhp.abs();
+        let dc = tc + nc * dhc.abs();
+        let det = dp.cross(dc);
+        if det.abs() > 1e-12 {
+            let rhs = p_start - p_end;
+            let t = rhs.cross(dc) / det;
+            let u = rhs.cross(dp) / det;
+            if t >= 0.0 && u <= 0.0 {
+                let candidate = p_end + dp * t;
+                let max_reach = f64::from(miter_limit) * max_h;
+                if (candidate - at).hypot() <= max_reach && is_finite_f32_point(candidate) {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (first_pt, second_pt) = if cross >= 0.0 {
+        (p_end, p_start)
+    } else {
+        (p_start, p_end)
+    };
+    builder.charge()?;
+    builder.move_to(at);
+    builder.line_to_if_moved(at, first_pt);
+    if let Some(m) = miter_pt {
+        builder.line_to_if_moved(first_pt, m);
+        builder.line_to_if_moved(m, second_pt);
+    } else {
+        builder.line_to_if_moved(first_pt, second_pt);
+    }
+    builder.pb.close();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_approximation_diagnostics(
     diagnostics: &mut Vec<(&'static str, String)>,
     notes: &ProfileNotes,
-    had_curve: bool,
-    had_closed: bool,
-    had_corner: bool,
+    hit_depth_limit: bool,
+    had_non_miter_corner: bool,
     effective_align: StrokeAlign,
     line_cap: LineCap,
     non_empty_contours: usize,
 ) {
     let items = [
         (
-            had_curve,
-            "the changing width of this stroke is approximated: up to about a third of a pixel beside Figma's edge on curves",
-        ),
-        (
-            notes.larger_descent,
-            "a width point has a descent larger than its ascent; both sides use its ascent",
-        ),
-        (
-            notes.monotonic_inner,
-            "the changing width keeps rising or falling through an inner point; its slope there is approximated",
-        ),
-        (
-            notes.nonzero_segment,
-            "a width point names a segment other than 0; positions run by length along the whole line",
+            hit_depth_limit,
+            "the changing width of this curve hit the subdivision depth limit",
         ),
         (
             notes.clamped_values,
             "some width points had out-of-range, duplicate or invalid values and were clamped",
         ),
         (
-            had_closed,
-            "the changing width of a closed stroke is approximated",
+            effective_align == StrokeAlign::Outside,
+            "the changing width of an outside-aligned stroke is approximated",
         ),
         (
-            effective_align != StrokeAlign::Center,
-            "the changing width of an inside or outside stroke is approximated",
-        ),
-        (
-            had_corner,
-            "the changing width of this stroke is approximated at its corners",
+            had_non_miter_corner,
+            "the changing width of this stroke is approximated at bevel or round corners",
         ),
         (
             line_cap != LineCap::Butt && non_empty_contours > 0,
@@ -519,11 +627,8 @@ pub(crate) fn variable_width_stroke_outline(
     } else {
         stroke.align
     };
-    let effective_weight = if effective_align == StrokeAlign::Center {
-        f64::from(stroke.weight)
-    } else {
-        f64::from(stroke.weight) * 2.0
-    };
+    // Figma does not double strokeWeight for INSIDE (and OUTSIDE mirrors INSIDE).
+    let effective_weight = f64::from(stroke.weight);
     if !is_finite_f32(effective_weight) || !is_finite_f32(effective_weight * profile.max_ascent) {
         diagnostics.push((
             "StrokeLookNotDrawn",
@@ -551,12 +656,8 @@ pub(crate) fn variable_width_stroke_outline(
     } else {
         4.0
     };
-    let join_look = (line_join, miter_limit);
 
-    let tol = CURVE_TOL_PX.min((effective_weight * profile.max_ascent * 1e-3).max(1e-4));
-    let tol2 = tol * tol;
-
-    let (prepared_contours, _contour_res) = prepare_contours(path, budget)?;
+    let (prepared_contours, _contour_res) = prepare_chord_contours(path, budget)?;
     let max_contour_segs = prepared_contours
         .iter()
         .map(|c| c.segs.len())
@@ -569,11 +670,10 @@ pub(crate) fn variable_width_stroke_outline(
         reserved: budget.try_reserve(path.verbs().len().saturating_mul(PART_BYTES))?,
         budget,
         overflowed: false,
+        hit_depth_limit: false,
     };
 
-    let mut had_curve = false;
-    let mut had_closed = false;
-    let mut had_corner = false;
+    let mut had_non_miter_corner = false;
     let mut non_empty_contours = 0usize;
     let mut had_zero_length_with_cap = false;
 
@@ -588,8 +688,6 @@ pub(crate) fn variable_width_stroke_outline(
             continue;
         }
         non_empty_contours += 1;
-        had_closed |= is_closed;
-        had_curve |= segs.iter().any(|seg| !seg.is_straight);
 
         let count = segs.len();
         let mut corners = vec![false; count];
@@ -597,32 +695,42 @@ pub(crate) fn variable_width_stroke_outline(
             let next = (i + 1) % count;
             if (is_closed || i + 1 < count) && is_real_corner(segs[i].ends[1], segs[next].ends[0]) {
                 corners[i] = true;
-                had_corner = true;
+                if line_join != LineJoin::Miter {
+                    had_non_miter_corner = true;
+                }
             }
         }
 
-        let mut run_parts: Vec<[Edge; 2]> = Vec::new();
+        let mut left_edges: Vec<Edge> = Vec::new();
+        let mut right_edges: Vec<Edge> = Vec::new();
         let mut run_has_width = false;
         let mut run_start = segs[0].curve.p0;
         for (i, seg) in segs.iter().enumerate() {
-            if run_parts.is_empty() {
+            if left_edges.is_empty() {
                 run_start = seg.curve.p0;
                 run_has_width = false;
             }
-            run_has_width |= build_seg_parts(
+            run_has_width |= build_seg_edges(
                 &mut builder,
                 seg,
                 &profile,
                 total_len,
                 effective_weight,
-                tol2,
-                &mut run_parts,
+                &mut left_edges,
+                &mut right_edges,
             )?;
             if corners[i] || i + 1 == count {
                 if run_has_width {
-                    emit_run_ring(&mut builder, run_start, seg.curve.p3, &run_parts);
+                    emit_run_ring(
+                        &mut builder,
+                        run_start,
+                        seg.curve.p3,
+                        &left_edges,
+                        &right_edges,
+                    );
                 }
-                run_parts.clear();
+                left_edges.clear();
+                right_edges.clear();
             }
         }
 
@@ -631,32 +739,16 @@ pub(crate) fn variable_width_stroke_outline(
                 continue;
             }
             let next = (i + 1) % count;
-            let q = if next == 0 {
-                0.0
-            } else {
-                (segs[next].s_start / total_len).clamp(0.0, 1.0)
-            };
-            let half = effective_weight * profile.eval(q);
-            if half > 0.0 {
-                let reach = half * f64::from(miter_limit);
-                let at = segs[next].curve.p0;
-                if !is_finite_f32(at.x + reach)
-                    || !is_finite_f32(at.x - reach)
-                    || !is_finite_f32(at.y + reach)
-                    || !is_finite_f32(at.y - reach)
-                {
-                    builder.overflowed = true;
-                } else {
-                    builder.charge()?;
-                    push_join_with_half(
-                        &mut builder.pb,
-                        at,
-                        [segs[i].ends[1], segs[next].ends[0]],
-                        half,
-                        join_look,
-                    );
-                }
-            }
+            emit_corner_join(
+                &mut builder,
+                &segs[i],
+                &segs[next],
+                &profile,
+                total_len,
+                effective_weight,
+                line_join,
+                miter_limit,
+            )?;
         }
 
         if !is_closed && line_cap != LineCap::Butt {
@@ -721,9 +813,8 @@ pub(crate) fn variable_width_stroke_outline(
     push_approximation_diagnostics(
         &mut diagnostics,
         &notes,
-        had_curve,
-        had_closed,
-        had_corner,
+        builder.hit_depth_limit,
+        had_non_miter_corner,
         effective_align,
         line_cap,
         non_empty_contours,

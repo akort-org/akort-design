@@ -505,7 +505,7 @@ fn dense_cubic_path_charges_arc_storage_and_rejects_f32_overflow() {
 
 #[test]
 fn many_one_segment_subpaths_charge_exact_contour_and_wave_capacities() {
-    use super::sampler::{WaveContour, WaveSeg, prepare_wave_contours};
+    use crate::raster::paint::arclen::{ChordContour, ChordSeg, prepare_chord_contours};
 
     const N: usize = 2_000;
     let mut pb = PathBuilder::new();
@@ -517,17 +517,17 @@ fn many_one_segment_subpaths_charge_exact_contour_and_wave_capacities() {
     let path = pb.finish().unwrap();
 
     let probe = RequestMemoryBudget::new(16 * 1024 * 1024);
-    let (prepared, res) = prepare_wave_contours(&path, &probe).unwrap();
-    let actual_bytes = prepared.capacity() * std::mem::size_of::<WaveContour>()
+    let (prepared, res) = prepare_chord_contours(&path, &probe).unwrap();
+    let actual_bytes = prepared.capacity() * std::mem::size_of::<ChordContour>()
         + prepared
             .iter()
-            .map(|c| c.segs.capacity() * std::mem::size_of::<WaveSeg>())
+            .map(|c| c.segs.capacity() * std::mem::size_of::<ChordSeg>())
             .sum::<usize>();
     assert_eq!(prepared.capacity(), N);
     assert!(prepared.iter().all(|c| c.segs.capacity() == 1));
     assert!(
         res.bytes() >= actual_bytes,
-        "prepare_wave_contours reserved {} < actual heap {actual_bytes}",
+        "prepare_chord_contours reserved {} < actual heap {actual_bytes}",
         res.bytes()
     );
     let prep_bytes = res.bytes();

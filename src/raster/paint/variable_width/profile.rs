@@ -18,9 +18,6 @@ pub(super) struct WidthProfile {
 
 #[derive(Default)]
 pub(super) struct ProfileNotes {
-    pub(super) larger_descent: bool,
-    pub(super) monotonic_inner: bool,
-    pub(super) nonzero_segment: bool,
     pub(super) clamped_values: bool,
 }
 
@@ -39,18 +36,11 @@ impl WidthProfile {
         }
         let mut notes = ProfileNotes::default();
         let mut clean: Vec<(f64, f64)> = Vec::with_capacity(points.len() + 2);
+        // Figma ignores both `descent` and `segmentId`; both sides use `ascent` over total path length.
         for pt in points {
             if !pt.position.is_finite() || !pt.ascent.is_finite() {
                 notes.clamped_values = true;
                 continue;
-            }
-            if !pt.descent.is_finite() {
-                notes.clamped_values = true;
-            } else if pt.descent > pt.ascent {
-                notes.larger_descent = true;
-            }
-            if pt.segment != 0 {
-                notes.nonzero_segment = true;
             }
             let pos = if (0.0..=1.0).contains(&pt.position) {
                 f64::from(pt.position)
@@ -100,24 +90,30 @@ impl WidthProfile {
         }
 
         let n = dedup.len();
-        let secants: Vec<f64> = dedup
+        let hs: Vec<f64> = dedup.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        let ds: Vec<f64> = dedup
             .windows(2)
-            .map(|w| (w[1].1 - w[0].1) / (w[1].0 - w[0].0))
+            .zip(&hs)
+            .map(|(w, &h)| (w[1].1 - w[0].1) / h)
             .collect();
         let mut slopes = vec![0.0_f64; n];
         if n == 2 {
-            slopes[0] = secants[0];
-            slopes[1] = secants[0];
+            slopes[0] = ds[0];
+            slopes[1] = ds[0];
         } else {
             for i in 1..n - 1 {
-                let (d0, d1) = (secants[i - 1], secants[i]);
+                let (d0, d1) = (ds[i - 1], ds[i]);
                 if d0 * d1 > 0.0 {
-                    notes.monotonic_inner = true;
-                    slopes[i] = 2.0 * d0 * d1 / (d0 + d1);
+                    let (h0, h1) = (hs[i - 1], hs[i]);
+                    slopes[i] = (h0 + h1) / (h0 / d0 + h1 / d1);
                 }
             }
-            slopes[0] = 2.0 * secants[0] - slopes[1];
-            slopes[n - 1] = 2.0 * secants[n - 2] - slopes[n - 2];
+            slopes[0] = if slopes[1] == 0.0 { 2.0 * ds[0] } else { ds[0] };
+            slopes[n - 1] = if slopes[n - 2] == 0.0 {
+                2.0 * ds[n - 2]
+            } else {
+                ds[n - 2]
+            };
         }
         let max_ascent = dedup.iter().map(|&(_, v)| v).fold(0.0_f64, f64::max);
         let knots = dedup
@@ -148,8 +144,12 @@ impl WidthProfile {
         (a.max(0.0), da_du / h)
     }
 
+    pub(super) fn eval_at(&self, q: f64) -> (f64, f64) {
+        self.eval_piece(self.piece_for(q), q)
+    }
+
     pub(super) fn eval(&self, q: f64) -> f64 {
-        self.eval_piece(self.piece_for(q), q).0
+        self.eval_at(q).0
     }
 
     pub(super) fn is_piece_linear(&self, piece: usize) -> bool {

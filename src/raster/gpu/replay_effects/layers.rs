@@ -8,9 +8,11 @@ use super::super::pipelines::{
     COLOR_FORMAT, COVERAGE_FORMAT, ClipPair, MSAA_SAMPLES, Program, Target, bind_group_layout,
     depth_stencil, texture_type, uniform_type,
 };
-use super::super::replay_state::{FrameArea, GpuReplaySession};
+use super::super::replay_state::{FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, strip_areas};
 use super::super::shaders::LAYER_WGSL;
-use super::passes::{Region, begin_cleared_pass, bind_group, covers_cost, upload_uniform, view_of};
+use super::passes::{
+    Region, begin_cleared_pass, begin_load_pass, bind_group, covers_cost, upload_uniform, view_of,
+};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, FigmaRounding, MaskKind};
 use crate::raster::exact::store;
@@ -134,7 +136,6 @@ pub(super) fn seed_frame(
     corner: [i32; 2],
 ) -> DesignResult<()> {
     let size = session.current_frame()?.size;
-    session.charge(covers_cost(1, 1, size))?;
     let seed = LayerCover {
         layer: parent,
         luminance: false,
@@ -146,7 +147,12 @@ pub(super) fn seed_frame(
     };
     let inputs = seed.bind(session)?;
     let pipeline = &session.pipes.layer.seed.unclipped;
-    draw(session, FrameArea::full(size), pipeline, &inputs)
+    let ops_per_row = covers_cost(1, 1, [size[0], 1]).submit_ops;
+    for strip in strip_areas(FrameArea::full(size), ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_cost(1, 1, strip.size()))?;
+        draw(session, strip, pipeline, &inputs)?;
+    }
+    Ok(())
 }
 
 /// Reduces a closed mask source to the mask value of every sample.
@@ -157,7 +163,6 @@ pub(super) fn extract_mask(
 ) -> DesignResult<LayerPixels> {
     let region = source.region;
     let [width, height] = region.size();
-    session.charge(covers_cost(1, 1, [width, height]))?;
     let extract = LayerCover {
         layer: &view_of(&source.texture),
         luminance: kind == MaskKind::Luminance,
@@ -178,11 +183,28 @@ pub(super) fn extract_mask(
     let pipeline = &session.pipes.layer.mask;
     let target = view_of(&texture);
     let clear = wgpu::Color::TRANSPARENT;
-    let mut pass = begin_cleared_pass(&mut session.encoder, &target, clear);
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
+    let ops_per_row = covers_cost(1, 1, [width, 1]).submit_ops;
+    for (idx, strip) in strip_areas(
+        FrameArea::full([width, height]),
+        ops_per_row,
+        MAX_DRAW_TEXEL_OPS,
+        1,
+    )
+    .enumerate()
+    {
+        session.charge(covers_cost(1, 1, strip.size()))?;
+        let mut pass = if idx == 0 {
+            begin_cleared_pass(&mut session.encoder, &target, clear)
+        } else {
+            begin_load_pass(&mut session.encoder, &target)
+        };
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(LayerPixels { texture, region })
 }
 
@@ -210,28 +232,38 @@ pub(super) fn draw_layer(
     let Some(visible) = session.visible_area(region.min, region.max)? else {
         return Ok(());
     };
-    let pipes = &session.pipes.layer;
-    let (pipelines, extra, blend_mode, loads) = match blend {
-        LayerBlend::Isolated(mode) => (&pipes.blend, None, mode, 2),
-        LayerBlend::Seeded => (&pipes.fade, None, BlendMode::Normal, 2),
-        LayerBlend::OverGlass(glass) => (&pipes.over_glass, Some(glass), BlendMode::Normal, 3),
-        LayerBlend::Masked(mask) => (&pipes.masked, Some(mask), BlendMode::Normal, 3),
+    let (extra, blend_mode, loads) = match blend {
+        LayerBlend::Isolated(mode) => (None, mode, 2),
+        LayerBlend::Seeded => (None, BlendMode::Normal, 2),
+        LayerBlend::OverGlass(glass) => (Some(glass), BlendMode::Normal, 3),
+        LayerBlend::Masked(mask) => (Some(mask), BlendMode::Normal, 3),
     };
-    session.charge(covers_cost(1, loads, visible.size()))?;
-    let below = session.backdrop_unless_blank(visible)?;
-    let below = below.as_ref().map(view_of);
-    let cover = LayerCover {
-        layer: &view_of(texture),
-        luminance: false,
-        corner: region.origin(),
-        below: below.as_ref(),
-        extra,
-        opacity,
-        blend_mode,
-    };
-    let inputs = cover.bind(session)?;
-    let clipped = session.sync_clips(visible)?;
-    draw(session, visible, pipelines.select(clipped), &inputs)
+    let ops_per_row = covers_cost(1, loads, [visible.size()[0], 1]).submit_ops;
+    let layer_view = view_of(texture);
+    for strip in strip_areas(visible, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_cost(1, loads, strip.size()))?;
+        let below = session.backdrop_unless_blank(strip)?;
+        let below = below.as_ref().map(view_of);
+        let cover = LayerCover {
+            layer: &layer_view,
+            luminance: false,
+            corner: region.origin(),
+            below: below.as_ref(),
+            extra,
+            opacity,
+            blend_mode,
+        };
+        let inputs = cover.bind(session)?;
+        let clipped = session.sync_clips(strip)?;
+        let pipelines = match blend {
+            LayerBlend::Isolated(_) => &session.pipes.layer.blend,
+            LayerBlend::Seeded => &session.pipes.layer.fade,
+            LayerBlend::OverGlass(_) => &session.pipes.layer.over_glass,
+            LayerBlend::Masked(_) => &session.pipes.layer.masked,
+        };
+        draw(session, strip, pipelines.select(clipped), &inputs)?;
+    }
+    Ok(())
 }
 
 fn draw(

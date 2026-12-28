@@ -8,7 +8,9 @@ use super::super::pack::{
     CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform,
 };
 use super::super::pipelines::MSAA_SAMPLES;
-use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{
+    FrameArea, GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
+};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, Transform2D};
 
@@ -377,12 +379,6 @@ impl PassGroups {
     }
 }
 
-/// Texel reads of a pass over `areas` at `taps` per pixel.
-pub(super) fn pass_texels(areas: &[FrameArea], taps: u32) -> u64 {
-    let pixels = areas.iter().map(|area| texel_count(area.size()));
-    pixels.sum::<u64>().saturating_mul(u64::from(taps))
-}
-
 /// [`post_pass`] that runs only in `areas` and leaves the other pixels zero.
 pub(super) fn post_pass_in(
     session: &mut GpuReplaySession<'_>,
@@ -393,18 +389,30 @@ pub(super) fn post_pass_in(
     taps: u32,
     groups: &PassGroups,
 ) -> DesignResult<PooledTexture> {
-    let texels = pass_texels(areas, taps);
-    session.charge(GpuCost::new(areas.len() as u64, texels))?;
     let target = session.acquire_1x(format, size)?;
     let view = view_of(&target);
     let clear = wgpu::Color::TRANSPARENT;
-    let mut pass = begin_cleared_pass(&mut session.encoder, &view, clear);
+    let mut cleared = false;
     for area in areas {
-        let ([x, y], [width, height]) = (area.min, area.size());
-        pass.set_scissor_rect(x, y, width, height);
-        groups.draw(&mut pass, pipeline);
+        let ops_per_row = u64::from(area.size()[0]).saturating_mul(u64::from(taps));
+        for strip in strip_areas(*area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+            let ([x, y], [width, height]) = (strip.min, strip.size());
+            let texels = (u64::from(width) * u64::from(height)).saturating_mul(u64::from(taps));
+            session.charge(GpuCost::new(1, texels))?;
+            let mut pass = if !cleared {
+                cleared = true;
+                begin_cleared_pass(&mut session.encoder, &view, clear)
+            } else {
+                begin_load_pass(&mut session.encoder, &view)
+            };
+            pass.set_scissor_rect(x, y, width, height);
+            groups.draw(&mut pass, pipeline);
+            drop(pass);
+        }
     }
-    drop(pass);
+    if !cleared {
+        drop(begin_cleared_pass(&mut session.encoder, &view, clear));
+    }
     Ok(target)
 }
 

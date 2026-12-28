@@ -544,11 +544,6 @@ fn run_blur_h_pass(
     is_export: u32,
     half: &PooledTexture,
 ) -> DesignResult<()> {
-    // Writes a single MSAA sample (`sample_mask = 1 << pass_index`), not all 4 samples.
-    let ops = u64::from(dst_size[0])
-        .saturating_mul(u64::from(dst_size[1]))
-        .saturating_mul(u64::from(4 * tap_count));
-    session.charge(GpuCost::new(1, ops))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(src_size[0])?;
         out.write_i32(src_size[1])?;
@@ -566,25 +561,27 @@ fn run_blur_h_pass(
     let inputs = [uniform.binding(), taps.binding(), View(src_view)];
     let bg = bind_group(session, &session.pipes.refract.blur_layout, &inputs);
     let target = view_of(half);
-    let mut pass = session
-        .encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("glass_blur_h_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-    pass.set_scissor_rect(0, 0, dst_size[0], dst_size[1]);
-    pass.set_pipeline(&session.pipes.refract.blur_h_pass);
-    pass.set_bind_group(0, &bg, &[]);
-    pass.draw(0..3, 0..1);
+    // Writes a single MSAA sample (`sample_mask = 1 << pass_index`), not all 4 samples.
+    let loads = u64::from(4 * tap_count);
+    let ops_per_row = u64::from(dst_size[0]).saturating_mul(loads);
+    for strip in strip_areas(
+        FrameArea::full(dst_size),
+        ops_per_row,
+        MAX_DRAW_TEXEL_OPS,
+        1,
+    ) {
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        let ops = u64::from(w)
+            .saturating_mul(u64::from(h))
+            .saturating_mul(loads);
+        session.charge(GpuCost::new(1, ops))?;
+        let mut pass = begin_load_pass(&mut session.encoder, &target);
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(&session.pipes.refract.blur_h_pass);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(())
 }
 

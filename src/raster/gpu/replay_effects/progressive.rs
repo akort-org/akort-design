@@ -35,7 +35,7 @@ use crate::raster::effects::{
 };
 use crate::raster::exact::lattice::{CanvasStep, PictureAxis, PicturePart, TILE_TEXELS, Wanted};
 use crate::raster::exact::progressive_blur::{
-    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable, axes_bytes,
+    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable,
     sharp_read_range,
 };
 use crate::raster::exact::{PASS_COUNT, store};
@@ -284,14 +284,12 @@ pub(super) fn blur_progressive_cells(
     let _rects_res = reserve_host_checked(session, &[rect_slots])?;
     let (pass1_rects, _) = build_rects(pad1);
     let (pass2_rects, _) = build_rects([0, 0]);
-    let loads1 = table.avg_loads_in(axis, &pass1_rects);
-    let loads2 = table.avg_loads_in(axis, &pass2_rects);
 
     for stage in 0..2 {
-        let (rects, (texel_loads, submit_loads)) = if stage == 0 {
-            (&pass1_rects, loads1)
+        let rects = if stage == 0 {
+            &pass1_rects
         } else {
-            (&pass2_rects, loads2)
+            &pass2_rects
         };
         let dir = axis.pass_direction(stage);
         let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
@@ -322,20 +320,42 @@ pub(super) fn blur_progressive_cells(
         } else {
             &pipes.blur_layer
         };
-        let mut sub_rects: Vec<([u32; 4], u64, u64)> = Vec::with_capacity(rects.len());
+        let mut strip_count = 0_usize;
         for &[x, y, w, h] in rects {
+            let (_, submit_loads) = table.max_loads_in_rect(axis, [x, y, w, h]);
+            let submit_per_row = u64::from(w)
+                .saturating_mul(u64::from(MSAA_SAMPLES))
+                .saturating_mul(submit_loads);
+            let area = FrameArea {
+                min: [x, y],
+                max: [x + w, y + h],
+            };
+            strip_count = strip_count
+                .saturating_add(strip_areas(area, submit_per_row, MAX_DRAW_TEXEL_OPS, 1).count());
+        }
+        let _sub_res = reserve_host_checked(
+            session,
+            &[strip_count.checked_mul(size_of::<([u32; 4], u64, u64)>())],
+        )?;
+        let mut sub_rects: Vec<([u32; 4], u64, u64)> = Vec::with_capacity(strip_count);
+        for &[x, y, w, h] in rects {
+            let (_, submit_loads) = table.max_loads_in_rect(axis, [x, y, w, h]);
             let row_samples = u64::from(w).saturating_mul(u64::from(MSAA_SAMPLES));
             let submit_per_row = row_samples.saturating_mul(submit_loads);
-            let texels_per_row = row_samples.saturating_mul(texel_loads);
             let area = FrameArea {
                 min: [x, y],
                 max: [x + w, y + h],
             };
             for strip in strip_areas(area, submit_per_row, MAX_DRAW_TEXEL_OPS, 1) {
                 let [sw, sh] = strip.size();
-                let texels = texels_per_row.saturating_mul(u64::from(sh));
-                let submit = submit_per_row.saturating_mul(u64::from(sh));
-                sub_rects.push(([strip.min[0], strip.min[1], sw, sh], texels, submit));
+                let rect = [strip.min[0], strip.min[1], sw, sh];
+                let (strip_texels, strip_submit) = table.max_loads_in_rect(axis, rect);
+                let samples = row_samples.saturating_mul(u64::from(sh));
+                sub_rects.push((
+                    rect,
+                    samples.saturating_mul(strip_texels),
+                    samples.saturating_mul(strip_submit),
+                ));
             }
         }
         if sub_rects.is_empty() {
@@ -533,12 +553,15 @@ pub(in crate::raster::gpu) fn draw_progressive_blurred_layer<'a>(
     if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
         push_diagnostic_dedup_into(session.diagnostics, progressive_radius_cap_diagnostic());
     }
+    let _axes_res = reserve_host_checked(
+        session,
+        &[ProgressiveAxis::estimate_picture_axes_bytes(&root_seen)],
+    )?;
     let axes = axis.picture_axes(&root_seen);
     check_progressive_cells_edge(&axes)?;
     let _meta_res = reserve_host_checked(
         session,
         &[
-            axes_bytes(&axes),
             ProgressiveTable::estimate_bytes(&axes),
             ProgressiveSharpGrid::estimate_bytes(&axis, &root_seen),
         ],
@@ -628,7 +651,6 @@ fn sample_canvas_cells(
     canvas: &PooledTexture,
 ) -> DesignResult<PooledTexture> {
     let size = axes.each_ref().map(|a| a.cells);
-    session.charge(covers_cost(1, 1, size))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_vec4_u32([size[0], size[1], 0, 0])?;
         out.write_vec4_u32([0; 4])
@@ -666,15 +688,24 @@ fn sample_canvas_cells(
         View(&src_view),
     ];
     let inputs = bind_group(session, &pipes.blur_layout, &inputs);
-    let mut pass = begin_cleared_pass(
-        &mut session.encoder,
-        &view_of(&target),
-        wgpu::Color::TRANSPARENT,
-    );
-    pass.set_pipeline(&pipes.sample_canvas);
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
+    let target_view = view_of(&target);
+    let ops_per_row = covers_cost(1, 1, [size[0], 1]).submit_ops;
+    for (idx, strip) in
+        strip_areas(FrameArea::full(size), ops_per_row, MAX_DRAW_TEXEL_OPS, 1).enumerate()
+    {
+        session.charge(covers_cost(1, 1, strip.size()))?;
+        let mut pass = if idx == 0 {
+            begin_cleared_pass(&mut session.encoder, &target_view, wgpu::Color::TRANSPARENT)
+        } else {
+            begin_load_pass(&mut session.encoder, &target_view)
+        };
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(&pipes.sample_canvas);
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(target)
 }
 
@@ -750,12 +781,15 @@ pub(super) fn apply_progressive_bg(
     if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
         push_diagnostic_dedup_into(session.diagnostics, progressive_radius_cap_diagnostic());
     }
+    let _axes_res = reserve_host_checked(
+        session,
+        &[ProgressiveAxis::estimate_picture_axes_bytes(&root_seen)],
+    )?;
     let axes = axis.picture_axes(&root_seen);
     check_progressive_cells_edge(&axes)?;
     let _meta_res = reserve_host_checked(
         session,
         &[
-            axes_bytes(&axes),
             ProgressiveTable::estimate_bytes(&axes),
             ProgressiveSharpGrid::estimate_bytes(&axis, &root_seen),
             ProgressiveTable::box_limits_bytes(&axes),

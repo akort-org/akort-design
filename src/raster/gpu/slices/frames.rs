@@ -21,6 +21,7 @@ use crate::raster::effects::{
     FADED_LAYER_PAD, SharpDrawnBounds, isolated_layer_blur_px, progressive_blur_px,
     sharp_command_read_pad_px, sharp_drawn_bounds,
 };
+use crate::raster::exact::glass::GlassLattice;
 use crate::raster::exact::progressive_blur::progressive_bg_border_pad_canvas_px;
 use crate::raster::layer_bounds::LayerBounds;
 
@@ -182,7 +183,8 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
                 effects = effects.max(frame_bytes() + backdrop);
             }
             PaintCmd::Glass { spec, .. } => {
-                let n = spec.params.lattice_cells() as u32;
+                // Rounded `GlassLattice::n_cells` can reach `n_cap + 2` depending on scale.
+                let n = spec.params.lattice_cells() as u32 + 2;
                 glass_tile = glass_tile.max(summary.glass_tile_bytes(n));
                 if blurred_depth > 0 {
                     effects = effects.max(frame_bytes() + backdrop);
@@ -612,14 +614,15 @@ impl Frames {
                     PaintCmd::Glass { spec, .. } => {
                         let shape = clip_box(dl, canvas, Some((spec.path, spec.transform)));
                         let visible = overlap(overlap(shape, frame.region), frame.visible());
-                        let n_cap = spec.params.lattice_cells() as u32;
-                        let tile_bytes = summary.glass_tile_bytes(n_cap);
+                        let n_cells = GlassLattice::new(spec.params, f64::from(canvas.eff_scale))
+                            .n_cells as u32;
+                        let tile_bytes = summary.glass_tile_bytes(n_cells);
                         self.steps.push((
                             command,
                             Step::Glass {
                                 visible,
                                 tile_bytes,
-                                tile_side: 2 * n_cap,
+                                tile_side: 2 * n_cells,
                             },
                         ));
                         if frame.is_blurred || !canvas.is_axis_aligned() {

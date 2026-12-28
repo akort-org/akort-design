@@ -12,7 +12,9 @@ use crate::raster::gpu::pipelines::{
     COVERAGE_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
 };
 use crate::raster::gpu::replay_effects::pass_radii;
-use crate::raster::gpu::replay_state::{GpuCost, GpuReplaySession, UploadKind};
+use crate::raster::gpu::replay_state::{
+    FrameArea, GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, strip_areas,
+};
 use crate::raster::gpu::shaders::BOOLEAN_WGSL;
 
 const UNIFORM_BYTES: usize = 24;
@@ -77,13 +79,15 @@ struct Step {
     op: u32,
 }
 
-/// Runs one pass into a cleared `target`; the caller charges it.
+/// Runs one pass into `target`, splitting into strips within `MAX_DRAW_TEXEL_OPS`.
 fn run(
     session: &mut GpuReplaySession<'_>,
     pipeline: &wgpu::RenderPipeline,
     step: Step,
     [a, b]: [Option<&PooledTexture>; 2],
     target: &PooledTexture,
+    size: [u32; 2],
+    loads_per_sample: u64,
 ) -> DesignResult<()> {
     let kind = UploadKind::Uniform;
     let align = session.default_alignment(kind);
@@ -101,10 +105,40 @@ fn run(
     let [a, b] = textures;
     let inputs = bind(session, &pipes.boolean.layout, &[uniform.binding(), a, b]);
     let target = view(target);
-    let mut pass = clearing_pass(&mut session.encoder, "boolean", &target);
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
+    let ops_per_row = msaa_texels([size[0], 1]).saturating_mul(loads_per_sample);
+    for (idx, strip) in
+        strip_areas(FrameArea::full(size), ops_per_row, MAX_DRAW_TEXEL_OPS, 1).enumerate()
+    {
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        session.charge(GpuCost::new(
+            1,
+            msaa_texels([w, h]).saturating_mul(loads_per_sample),
+        ))?;
+        let mut pass = if idx == 0 {
+            clearing_pass(&mut session.encoder, "boolean", &target)
+        } else {
+            session
+                .encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("boolean"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+        };
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(())
 }
 
@@ -116,7 +150,6 @@ pub(super) fn combine_masks(
     rhs: &PooledTexture,
     size: [u32; 2],
 ) -> DesignResult<PooledTexture> {
-    session.charge(GpuCost::new(1, msaa_texels(size).saturating_mul(2)))?;
     // The `BOOLEAN_*` ids of boolean.wgsl.
     let op = match op {
         BooleanOp::Union => 0,
@@ -130,7 +163,15 @@ pub(super) fn combine_masks(
         ..Step::default()
     };
     let pipeline = &session.pipes.boolean.combine;
-    run(session, pipeline, step, [Some(lhs), Some(rhs)], &target)?;
+    run(
+        session,
+        pipeline,
+        step,
+        [Some(lhs), Some(rhs)],
+        &target,
+        size,
+        2,
+    )?;
     Ok(target)
 }
 
@@ -145,14 +186,21 @@ pub(super) fn move_mask(
     area: PixelRect,
 ) -> DesignResult<PooledTexture> {
     let size = area.size();
-    session.charge(GpuCost::new(1, msaa_texels(size)))?;
     let target = acquire_msaa(session, PoolTextureFormat::R8Unorm, size)?;
     let step = Step {
         corner: corner_in(source, area),
         ..Step::default()
     };
     let pipeline = &session.pipes.boolean.shift;
-    run(session, pipeline, step, [Some(source.mask), None], &target)?;
+    run(
+        session,
+        pipeline,
+        step,
+        [Some(source.mask), None],
+        &target,
+        size,
+        1,
+    )?;
     Ok(target)
 }
 
@@ -163,14 +211,21 @@ pub(super) fn average_mask(
     area: PixelRect,
 ) -> DesignResult<PooledTexture> {
     let size = area.size();
-    session.charge(GpuCost::new(1, msaa_texels(size)))?;
     let target = acquire_mask(session, size)?;
     let step = Step {
         corner: corner_in(source, area),
         ..Step::default()
     };
     let pipeline = &session.pipes.boolean.average;
-    run(session, pipeline, step, [Some(source.mask), None], &target)?;
+    run(
+        session,
+        pipeline,
+        step,
+        [Some(source.mask), None],
+        &target,
+        size,
+        1,
+    )?;
     Ok(target)
 }
 
@@ -194,7 +249,6 @@ pub(super) fn morph(
     for (side, axis) in size.into_iter().zip([[1, 0], [0, 1]]) {
         for radius in pass_radii(radius.min(side)) {
             let window = u64::from((2 * radius + 1).min(side));
-            session.charge(GpuCost::new(1, msaa_texels(size).saturating_mul(window)))?;
             let target = acquire_msaa(session, PoolTextureFormat::R8Unorm, size)?;
             let step = Step {
                 axis,
@@ -202,7 +256,15 @@ pub(super) fn morph(
                 ..Step::default()
             };
             let input = result.as_ref().unwrap_or(source);
-            run(session, pipeline, step, [Some(input), None], &target)?;
+            run(
+                session,
+                pipeline,
+                step,
+                [Some(input), None],
+                &target,
+                size,
+                window,
+            )?;
             result = Some(target);
         }
     }

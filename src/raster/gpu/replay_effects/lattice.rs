@@ -9,7 +9,9 @@ use super::super::pipelines::{
 };
 use super::super::replay::path_data;
 use super::super::replay_draw::{DrawState, boolean_samples};
-use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{
+    FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
+};
 use super::super::shaders::LATTICE_WGSL;
 use super::Shadow;
 use super::passes::{Region, bind_group, covers_cost, frame_region, upload_uniform, view_of};
@@ -190,7 +192,6 @@ fn cover_part(
     (own, shown): &(Option<(wgpu::TextureView, [i32; 2])>, OwnSamples),
 ) -> DesignResult<()> {
     let shown = *shown;
-    session.charge(covers_cost(1, SAMPLE_LOADS, visible.size()))?;
     let origin = session.current_frame()?.origin;
     let [width, height] = visible.size();
     let bytes = found.lattice.table_bytes(width, height);
@@ -234,25 +235,30 @@ fn cover_part(
         out.write_vec4_u32([u32::from(is_export), 0, 0, 0])
     })?;
     drop((tables, host));
-    let backdrop = session.copy_backdrop_msaa(visible)?;
-    let clipped = session.sync_clips(visible)?;
 
-    let pipes = &session.pipes.lattice;
-    let backdrop = view_of(&backdrop);
-    let unused = &session.pipes.dummies.dummy_msaa_4x_r16f;
-    let inputs = [
-        uniform.binding(),
-        steps.binding(),
-        cells.binding(),
-        wgpu::BindingResource::TextureView(&backdrop),
-        session.ctx.noise.binding(session.look.dither),
-        wgpu::BindingResource::TextureView(own.as_ref().map_or(unused, |(own, _)| own)),
-    ];
-    let inputs = bind_group(session, &pipes.layout, &inputs);
-    let pass = session.frame_pass(visible)?;
-    pass.set_pipeline(pipes.covers.select(clipped));
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
+    let ops_per_row = covers_cost(1, SAMPLE_LOADS, [width, 1]).submit_ops;
+    for strip in strip_areas(visible, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_cost(1, SAMPLE_LOADS, strip.size()))?;
+        let backdrop = session.copy_backdrop_msaa(strip)?;
+        let clipped = session.sync_clips(strip)?;
+
+        let pipes = &session.pipes.lattice;
+        let backdrop = view_of(&backdrop);
+        let unused = &session.pipes.dummies.dummy_msaa_4x_r16f;
+        let inputs = [
+            uniform.binding(),
+            steps.binding(),
+            cells.binding(),
+            wgpu::BindingResource::TextureView(&backdrop),
+            session.ctx.noise.binding(session.look.dither),
+            wgpu::BindingResource::TextureView(own.as_ref().map_or(unused, |(own, _)| own)),
+        ];
+        let inputs = bind_group(session, &pipes.layout, &inputs);
+        let pass = session.frame_pass(strip)?;
+        pass.set_pipeline(pipes.covers.select(clipped));
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+    }
     Ok(())
 }
 

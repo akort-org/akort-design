@@ -463,6 +463,19 @@ fn gpu_backdrop_winding_and_draw_charges() {
     assert_eq!(work(&session), (5, texels));
     session.charge_post_pass(10, 3, 7).unwrap();
     assert_eq!(work(&session), (6, texels + 210));
+    let over_submit = session.charge(GpuCost::new(
+        1,
+        super::replay_state::MAX_SUBMIT_TEXEL_OPS + 1,
+    ));
+    assert!(matches!(
+        over_submit,
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_SUBMIT_TEXEL_OPS",
+            ..
+        })
+    ));
+    // Rejected charge must not mutate work counters.
+    assert_eq!(work(&session), (6, texels + 210));
     let oversized = session.charge_post_pass(u32::MAX, u32::MAX, u32::MAX);
     assert!(matches!(oversized, Err(DesignError::LimitExceeded { .. })));
     session.flush_and_wait().unwrap();

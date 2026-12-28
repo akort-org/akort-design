@@ -2,7 +2,10 @@
 
 use super::boxes::DirtyBoxes;
 use super::clips::FrameArea;
-use super::{GpuCost, GpuReplaySession, color_attachment, msaa_samples, no_open_frame};
+use super::{
+    GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, color_attachment, msaa_samples, no_open_frame,
+    strip_areas,
+};
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture};
@@ -70,9 +73,7 @@ impl GpuReplaySession<'_> {
         {
             return Ok(copy.clone());
         }
-        let texels = stale.iter().map(|part| msaa_samples(part.size())).sum();
-        self.charge(GpuCost::new(stale.len() as u64, texels))?;
-        let first = known.is_none();
+        let mut first = known.is_none();
         let (copy, view) = match known {
             Some(known) => known,
             None => {
@@ -95,22 +96,38 @@ impl GpuReplaySession<'_> {
         };
         // WebGPU copies multisampled textures only as a whole, so a pass loads each sample instead.
         let groups = self.msaa_read_groups("backdrop-copy", uniform)?;
-        let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
-        let load = if first {
-            wgpu::LoadOp::Clear(frame.backdrop.clear)
-        } else {
-            wgpu::LoadOp::Load
-        };
-        let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("backdrop-copy"),
-            color_attachments: &[Some(color_attachment(&view, load))],
-            depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
-            ..Default::default()
-        });
+        let mut drew = false;
         for part in &stale {
-            groups.draw(&mut pass, &self.pipes.bg_blur_lerp_full_4x.unclipped, *part);
+            let ops_per_row = msaa_samples([part.size()[0], 1]);
+            for strip in strip_areas(*part, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+                self.charge(GpuCost::new(1, msaa_samples(strip.size())))?;
+                let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
+                let load = if first {
+                    first = false;
+                    wgpu::LoadOp::Clear(frame.backdrop.clear)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("backdrop-copy"),
+                    color_attachments: &[Some(color_attachment(&view, load))],
+                    depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
+                    ..Default::default()
+                });
+                groups.draw(&mut pass, &self.pipes.bg_blur_lerp_full_4x.unclipped, strip);
+                drew = true;
+            }
         }
-        drop(pass);
+        if !drew && first {
+            let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
+            let load = wgpu::LoadOp::Clear(frame.backdrop.clear);
+            drop(self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("backdrop-copy"),
+                color_attachments: &[Some(color_attachment(&view, load))],
+                depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
+                ..Default::default()
+            }));
+        }
         let backdrop = &mut self.current_frame_mut()?.backdrop;
         backdrop.stale.remove(area);
         // Kept only now, because a new texture holds nothing useful before the pass above.

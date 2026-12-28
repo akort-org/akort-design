@@ -376,3 +376,35 @@ fn sharp_trigger_follows_per_pass_jitter_and_rmax_16() {
         "ramp tile with r_min=6 and r_max>16 must disable sharp"
     );
 }
+
+#[test]
+fn picture_axes_bytes_pre_estimate_matches_allocated_and_max_loads_bounds_all_msaa_samples() {
+    let axis = ProgressiveAxis::new([0.0, 0.0], [10.0, 0.0], 0.0, 32.0, BlurKernel::Tent);
+    let seen = [-10..700, 0..512];
+    let axes = axis.picture_axes(&seen);
+    assert_eq!(
+        ProgressiveAxis::estimate_picture_axes_bytes(&seen),
+        axes_bytes(&axes)
+    );
+    let table = ProgressiveTable::new(&axis, &axes);
+    let p0 = &axes[0].parts[0];
+    let p1 = &axes[1].parts[0];
+    let rx = p0.table().start as u32;
+    let rw = p0.table().len() as u32;
+    let ry = p1.table().start as u32;
+    let rh = p1.table().len() as u32;
+    let (loads, submit) = table.max_loads_in_rect(&axis, [rx, ry, rw, rh]);
+    for pass in 0..PASS_COUNT {
+        for cx in [rx as usize, (rx + rw - 1) as usize] {
+            for cy in [ry as usize, (ry + rh - 1) as usize] {
+                let r = table.radius_at_cell(&axis, cx, cy, pass);
+                let expected = if r <= 1.0 {
+                    1
+                } else {
+                    1 + 2 * u64::from(((r.ceil() as u32).saturating_sub(1)).min(axis.max_taps))
+                };
+                assert!(loads >= expected && submit >= expected);
+            }
+        }
+    }
+}

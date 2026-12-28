@@ -9,7 +9,9 @@ use super::super::pipelines::{
     texture_type, uniform_type,
 };
 use super::super::replay::path_data;
-use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{
+    FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
+};
 use super::super::shaders::TENT_WGSL;
 use super::Shadow;
 use super::passes::{Region, bind_group, covers_cost, frame_region, upload_uniform, view_of};
@@ -177,7 +179,6 @@ fn cover(
     let Some(visible) = session.visible_area(region.min, region.max)? else {
         return Ok(());
     };
-    session.charge(covers_cost(1, SAMPLE_LOADS, visible.size()))?;
     let origin = session.current_frame()?.origin;
     let bytes = table_bytes(visible.size());
     let host = session.with_reclaim(|s| s.budget.try_reserve(bytes))?;
@@ -192,9 +193,14 @@ fn cover(
         write_uniform(out, &tables, origin, shadow, rounding)
     })?;
     drop((tables, host));
-    let backdrop = session.copy_backdrop_msaa(visible)?;
-    let clipped = session.sync_clips(visible)?;
-    draw(session, visible, clipped, (&uniform, &lines, &backdrop))
+    let ops_per_row = covers_cost(1, SAMPLE_LOADS, [visible.size()[0], 1]).submit_ops;
+    for strip in strip_areas(visible, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_cost(1, SAMPLE_LOADS, strip.size()))?;
+        let backdrop = session.copy_backdrop_msaa(strip)?;
+        let clipped = session.sync_clips(strip)?;
+        draw(session, strip, clipped, (&uniform, &lines, &backdrop))?;
+    }
+    Ok(())
 }
 
 fn draw(

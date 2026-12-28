@@ -19,7 +19,8 @@ use crate::raster::gpu::flatten::{CanvasTransform, Outline};
 use crate::raster::gpu::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
 use crate::raster::gpu::replay::{boolean_expr, path_data};
 use crate::raster::gpu::replay_state::{
-    FrameArea, GpuCost, GpuReplaySession, UploadKind, fan_cost, largest_filled_core,
+    FrameArea, GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, fan_cost,
+    largest_filled_core, strip_areas,
 };
 
 /// The part of a Boolean that was drawn last.
@@ -217,7 +218,6 @@ pub(super) fn rasterize_path(
     let Some(samples) = rasterize_samples(session, path, fill_rule, mask_ts, size)? else {
         return Ok(None);
     };
-    session.charge(GpuCost::new(1, msaa_texels(size)))?;
     resolve_mask(session, &samples, size).map(Some)
 }
 
@@ -315,12 +315,38 @@ fn resolve_mask(
     ];
     let textures = bind(session, &pipes.layouts.composite_bg1_bgl, &textures);
     let target_view = view(&target);
-    let mut pass = clearing_pass(&mut session.encoder, "mask-resolve", &target_view);
-    pass.set_pipeline(&pipes.resolve_msaa_r8_1x);
-    pass.set_bind_group(0, &params, &[]);
-    pass.set_bind_group(1, &textures, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
+    let ops_per_row = msaa_texels([size[0], 1]);
+    for (idx, strip) in
+        strip_areas(FrameArea::full(size), ops_per_row, MAX_DRAW_TEXEL_OPS, 1).enumerate()
+    {
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        session.charge(GpuCost::new(1, msaa_texels([w, h])))?;
+        let mut pass = if idx == 0 {
+            clearing_pass(&mut session.encoder, "mask-resolve", &target_view)
+        } else {
+            session
+                .encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("mask-resolve"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+        };
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(&session.pipes.resolve_msaa_r8_1x);
+        pass.set_bind_group(0, &params, &[]);
+        pass.set_bind_group(1, &textures, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(target)
 }
 

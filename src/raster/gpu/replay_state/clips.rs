@@ -422,7 +422,9 @@ impl GpuReplaySession<'_> {
             .map(|&index| &*frame.clip_stack[index].flat)
             .zip(boxes.iter().map(Vec::as_slice));
         let cost = clip_sync_cost(&clears, flats, frame.size);
-        self.charge(cost)?;
+        // Check total work cap atomically before mutating clip state; `encode_clip_marks` charges per bounded draw.
+        let mut dry = self.work.clone();
+        dry.charge(cost.draws, cost.texels)?;
         for &index in &pending {
             self.upload_clip(index)?;
         }

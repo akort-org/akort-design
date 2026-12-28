@@ -12,11 +12,13 @@ use super::super::pipelines::{
 };
 use super::super::replay::{path_data, replay_commands};
 use super::super::replay_draw::DrawState;
-use super::super::replay_state::{FrameArea, GpuReplaySession, clear_color, fills_area, internal};
+use super::super::replay_state::{
+    FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, clear_color, fills_area, internal, strip_areas,
+};
 use super::super::shaders::CANVAS_WGSL;
 use super::passes::{
-    Region, begin_cleared_pass, bind_group, composite_groups, covers_cost, region_uniform,
-    upload_uniform, view_of,
+    Region, begin_cleared_pass, begin_load_pass, bind_group, composite_groups, covers_cost,
+    region_uniform, upload_uniform, view_of,
 };
 use super::{LayerStack, pop_layer_samples, push_layer_frame};
 use crate::error::DesignResult;
@@ -141,14 +143,17 @@ fn clip_samples(
     if open > 0
         && let Some(visible) = session.visible_area(all.min, all.max)?
     {
-        session.charge(covers_cost(1, 1, visible.size()))?;
         // The shader copies the samples outside of its region.
         let uniform = region_uniform(COMPOSITE_MODE_BG_BLUR_LERP, [0; 2], [0; 2], size);
         let view = view_of(samples);
         let copy = composite_groups(session, uniform, [None, None, Some(&view)])?;
-        let clipped = session.sync_clips(visible)?;
-        let pipeline = session.pipes.bg_blur_lerp_full_4x.select(clipped);
-        copy.draw(session.frame_pass(visible)?, pipeline);
+        let ops_per_row = covers_cost(1, 1, [visible.size()[0], 1]).submit_ops;
+        for strip in strip_areas(visible, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+            session.charge(covers_cost(1, 1, strip.size()))?;
+            let clipped = session.sync_clips(strip)?;
+            let pipeline = session.pipes.bg_blur_lerp_full_4x.select(clipped);
+            copy.draw(session.frame_pass(strip)?, pipeline);
+        }
     }
     for _ in 0..open {
         session.pop_clip()?;
@@ -211,7 +216,6 @@ fn frame_over(
         Ground::Flat(bytes) => (*bytes, 0, pipes.dummies.dummy_msaa_4x_rgba.clone()),
         Ground::Samples(texture) => ([0; 4], 1, view_of(texture)),
     };
-    session.charge(covers_cost(1, 3, size))?;
     let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
         out.write_vec4_u32(flat.map(u32::from))?;
         for value in shift.into_iter().chain([has_canvas, 0]) {
@@ -224,11 +228,23 @@ fn frame_over(
     let canvas = session.acquire_frame_color(size)?;
     let target = view_of(&canvas);
     let clear = wgpu::Color::TRANSPARENT;
-    let mut pass = begin_cleared_pass(&mut session.encoder, &target, clear);
-    pass.set_pipeline(&pipes.canvas.over);
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
+    let ops_per_row = covers_cost(1, 3, [size[0], 1]).submit_ops;
+    for (idx, strip) in
+        strip_areas(FrameArea::full(size), ops_per_row, MAX_DRAW_TEXEL_OPS, 1).enumerate()
+    {
+        session.charge(covers_cost(1, 3, strip.size()))?;
+        let mut pass = if idx == 0 {
+            begin_cleared_pass(&mut session.encoder, &target, clear)
+        } else {
+            begin_load_pass(&mut session.encoder, &target)
+        };
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(&session.pipes.canvas.over);
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(canvas)
 }
 

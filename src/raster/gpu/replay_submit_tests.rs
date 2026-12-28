@@ -450,3 +450,71 @@ fn heavy_passes_split_into_multiple_bounded_submissions() {
         );
     }
 }
+
+#[test]
+fn redrawn_glass_frost512_splits_within_submit_cap_and_matches_cpu() {
+    let Some(mut rig) = Rig::new("redrawn_glass_frost512_splits_within_submit_cap") else {
+        return;
+    };
+    rig.budget = RequestMemoryBudget::new(128 * MIB);
+    let size = [256, 256];
+    let tgt = target(size, 1.0);
+    let budget = RequestMemoryBudget::new(64 * MIB);
+    let mut b = DisplayListBuilder::new(
+        [0.0, 0.0, size[0] as f32, size[1] as f32],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget,
+    )
+    .unwrap();
+    let left = rect(&mut b, [0.0, 0.0, 128.0, 256.0]);
+    let right = rect(&mut b, [128.0, 0.0, 128.0, 256.0]);
+    let panel = rect(&mut b, [0.0, 0.0, 256.0, 256.0]);
+    b.push_cmd(fill_rgb(left, ColorRgba::new(0.1, 0.2, 0.8, 1.0)))
+        .unwrap();
+    b.push_cmd(fill_rgb(right, ColorRgba::new(0.9, 0.3, 0.1, 1.0)))
+        .unwrap();
+    b.push_cmd(PaintCmd::Glass {
+        spec: GlassSpec {
+            path: panel,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D::identity(),
+            params: GlassParams {
+                size: [256.0, 256.0],
+                corner_radii: [0.0; 4],
+                depth: 20.0,
+                refraction: 0.8,
+                dispersion: 0.0,
+                light: 0.0,
+                angle_deg: 45.0,
+                frost: 512.0,
+                bevel: 0.0,
+                reflection: 50.0,
+            },
+        },
+        opacity: 1.0,
+    })
+    .unwrap();
+    let dl = b.finish();
+    let assets = OnePng {
+        hash: String::new(),
+        bytes: Vec::new(),
+    };
+
+    let _ = rig.ctx.submissions().take_max_texels();
+    let before = rig.ctx.submissions().submitted();
+    let mut diags = Vec::new();
+    let (gpu_px, _) =
+        render_display_list_to_rgba_blocking(rig.resources(), &dl, tgt, &mut diags).unwrap();
+    let submits = rig.ctx.submissions().submitted() - before;
+    let max_texels = rig.ctx.submissions().take_max_texels();
+    assert!(
+        max_texels <= MAX_SUBMIT_TEXEL_OPS,
+        "redrawn glass frost=512 exceeded MAX_SUBMIT_TEXEL_OPS: {max_texels} > {MAX_SUBMIT_TEXEL_OPS} (submits={submits})"
+    );
+    assert!(
+        submits >= 8,
+        "expected redrawn glass frost=512 to split across >= 8 submissions, got {submits}"
+    );
+    let cpu_px = cpu_2x_rgba(&dl, tgt, &assets);
+    assert_eq!(gpu_px, cpu_px, "strip-split redrawn glass GPU != CPU");
+}

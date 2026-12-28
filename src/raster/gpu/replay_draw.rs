@@ -224,16 +224,18 @@ fn paint_shape(
     };
     let row_step = if paint.uniform.cubic_texel != 0 { 2 } else { 1 };
     let draw_part = |session: &mut GpuReplaySession<'_>, part: FrameArea| -> DesignResult<()> {
+        let frame_size = session.current_frame()?.size;
         let [w, h] = part.size();
         let probe_h = h.clamp(1, 2);
-        let probe_ops = cover_read_cost(&paint.uniform, [w, probe_h], !is_direct, high_winding)
+        let shape_ops = match shape {
+            Shape::Path(flat) => scissored_fan_cost(flat, part, frame_size).submit_ops,
+            Shape::Run(run) => run.cost(part, frame_size).submit_ops,
+            Shape::Mask { .. } => msaa_texels(part.size()),
+        };
+        let read_per_row = cover_read_cost(&paint.uniform, [w, probe_h], !is_direct, high_winding)
             .submit_ops
-            .saturating_add(msaa_texels([w, probe_h]).saturating_mul(if is_direct {
-                1
-            } else {
-                2
-            }));
-        let ops_per_row = probe_ops.div_ceil(u64::from(probe_h));
+            .div_ceil(u64::from(probe_h));
+        let ops_per_row = read_per_row.saturating_add(shape_ops.div_ceil(u64::from(h.max(1))));
         for strip in strip_areas(part, ops_per_row, MAX_DRAW_TEXEL_OPS, row_step) {
             let rect = PixelRect {
                 min: strip.min.map(|v| v as i32),
@@ -426,7 +428,7 @@ fn fill_path<'p>(
     paint_shape(session, Shape::Path(&flat), paint, blend_mode)
 }
 
-/// Resets the depth of `clears` to 0.0 and marks uploaded `clips` in their boxes; must NOT charge `work`, because `sync_clips` already did.
+/// Resets the depth of `clears` to 0.0 and marks uploaded `clips` in their boxes, charging each bounded draw.
 pub fn encode_clip_marks(
     session: &mut GpuReplaySession<'_>,
     clears: &[FrameArea],
@@ -434,12 +436,12 @@ pub fn encode_clip_marks(
 ) -> DesignResult<()> {
     let size = session.current_frame()?.size;
     let uniform = session.upload_paint_uniform(&white_uniform(size))?;
-    let pipes = session.pipes;
     let mut marks = Vec::with_capacity(clips.len());
     for ClipMark { clip, boxes } in clips {
         let fan = Fan::new(session, &clip.flat, clip.mesh.clone(), uniform.clone())?;
         let [first, ..] = boxes[..] else { continue };
         let winding = fan.winding(session, size, first)?.map(|winding| {
+            let pipes = session.pipes;
             let accumulated = view(&winding);
             let resources = [&accumulated, &pipes.dummies.dummy_msaa_4x_rg16f];
             let resources = resources.map(Binding::TextureView);
@@ -447,33 +449,49 @@ pub fn encode_clip_marks(
             // Held until the pass is recorded, so that no later clip reuses the texture.
             (winding, group)
         });
-        marks.push((fan, clip.inverted, boxes, winding));
+        marks.push((fan, &clip.flat, clip.inverted, boxes, winding));
     }
 
     if let Some((fan, ..)) = marks.first() {
         let [width, height] = size.map(|side| side as f32);
         for area in clears {
-            let pass = session.colorless_pass(*area)?;
-            // An empty depth range turns the 1.0 that this pipeline marks unstencilled samples with into 0.0.
-            pass.set_viewport(0.0, 0.0, width, height, 0.0, 0.0);
-            fan.fullscreen(pass, &pipes.depth_clip_normal_8bit_4x, None);
-            pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+            let ops_per_row = msaa_texels([area.size()[0], 1]);
+            for strip in strip_areas(*area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+                session.charge(GpuCost::new(1, msaa_texels(strip.size())))?;
+                let pipe = &session.pipes.depth_clip_normal_8bit_4x;
+                let pass = session.colorless_pass(strip)?;
+                // An empty depth range turns the 1.0 that this pipeline marks unstencilled samples with into 0.0.
+                pass.set_viewport(0.0, 0.0, width, height, 0.0, 0.0);
+                fan.fullscreen(pass, pipe, None);
+                pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+            }
         }
     }
-    for (fan, inverted, boxes, winding) in &marks {
+    for (fan, flat, inverted, boxes, winding) in &marks {
         let group = winding.as_ref().map(|(_, group)| group);
-        let mark = match (inverted, group.is_some()) {
-            (false, false) => &pipes.depth_clip_normal_8bit_4x,
-            (true, false) => &pipes.depth_clip_inverted_8bit_4x,
-            (false, true) => &pipes.depth_clip_normal_hw_4x,
-            (true, true) => &pipes.depth_clip_inverted_hw_4x,
-        };
         for area in *boxes {
-            let pass = session.colorless_pass(*area)?;
-            if group.is_none() {
-                fan.stencil(pass, pipes, FanTarget::Color);
+            let [w, h] = area.size();
+            let total = GpuCost::new(1, msaa_texels([w, h]))
+                .plus(scissored_fan_cost(flat, *area, size))
+                .submit_ops;
+            let ops_per_row = total.div_ceil(u64::from(h.max(1)));
+            for strip in strip_areas(*area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+                let cost = GpuCost::new(1, msaa_texels(strip.size()))
+                    .plus(scissored_fan_cost(flat, strip, size));
+                session.charge(cost)?;
+                let pipes = session.pipes;
+                let mark = match (inverted, group.is_some()) {
+                    (false, false) => &pipes.depth_clip_normal_8bit_4x,
+                    (true, false) => &pipes.depth_clip_inverted_8bit_4x,
+                    (false, true) => &pipes.depth_clip_normal_hw_4x,
+                    (true, true) => &pipes.depth_clip_inverted_hw_4x,
+                };
+                let pass = session.colorless_pass(strip)?;
+                if group.is_none() {
+                    fan.stencil(pass, pipes, FanTarget::Color);
+                }
+                fan.fullscreen(pass, mark, group);
             }
-            fan.fullscreen(pass, mark, group);
         }
     }
     Ok(())

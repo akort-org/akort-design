@@ -4,7 +4,9 @@ use super::device::{PoolTextureFormat, PooledTexture};
 use super::pipelines::{
     COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
 };
-use super::replay_state::{GpuReplaySession, TargetFrame, internal};
+use super::replay_state::{
+    FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, TargetFrame, internal, strip_areas,
+};
 use super::shaders::RESOLVE_WGSL;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::FigmaRounding;
@@ -109,8 +111,7 @@ pub(super) fn resolve_msaa_to_1x(
         return Err(internal(message));
     };
     let table = pipes.table(rounding)?;
-    let [width, height] = dst_size;
-    session.charge_post_pass(width, height, loads)?;
+    let [width, _] = dst_size;
     let output = session.acquire_1x(PoolTextureFormat::Rgba8Unorm, dst_size)?;
     let output_view = output.texture().create_view(&Default::default());
     let inputs = session
@@ -130,24 +131,43 @@ pub(super) fn resolve_msaa_to_1x(
                 },
             ],
         });
-    let encoder = &mut session.encoder;
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("final-resolve"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &output_view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        ..Default::default()
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
+    let ops_per_row = u64::from(width).saturating_mul(u64::from(loads));
+    for (idx, strip) in strip_areas(
+        FrameArea::full(dst_size),
+        ops_per_row,
+        MAX_DRAW_TEXEL_OPS,
+        1,
+    )
+    .enumerate()
+    {
+        let ([x, y], [sw, sh]) = (strip.min, strip.size());
+        session.charge_post_pass(sw, sh, loads)?;
+        let load = if idx == 0 {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = session
+            .encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("final-resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        pass.set_scissor_rect(x, y, sw, sh);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(output)
 }
 

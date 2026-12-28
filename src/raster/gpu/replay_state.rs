@@ -83,6 +83,16 @@ impl GpuCost {
             submit_ops: self.submit_ops.saturating_add(other.submit_ops),
         }
     }
+
+    /// Cost of a hardware `LoadOp::Clear` on an MSAA frame: charges MSAA samples to work and 1x pixels to submission ops.
+    pub(super) const fn clear(size: [u32; 2]) -> Self {
+        let pixels = (size[0] as u64).saturating_mul(size[1] as u64);
+        Self {
+            draws: 1,
+            texels: pixels.saturating_mul(MSAA_SAMPLES as u64),
+            submit_ops: pixels,
+        }
+    }
 }
 
 fn msaa_samples([width, height]: [u32; 2]) -> u64 {
@@ -488,7 +498,7 @@ impl<'a> GpuReplaySession<'a> {
     ) -> DesignResult<()> {
         use wgpu::TextureUsages as Usage;
 
-        self.charge(GpuCost::new(1, msaa_samples(size)))?;
+        self.charge(GpuCost::clear(size))?;
         let color_msaa = self.acquire_frame_color(size)?;
         let depth_stencil = self.acquire_texture(TextureKey {
             width: size[0],
@@ -617,8 +627,15 @@ impl<'a> GpuReplaySession<'a> {
         })
     }
 
-    /// Charges both counters or neither; submits earlier recorded work if adding `cost` would exceed the per-submission bound.
+    /// Charges both counters or neither; rejects any single charge above `MAX_SUBMIT_TEXEL_OPS` and submits earlier recorded work if adding `cost` would exceed the per-submission bound.
     pub fn charge(&mut self, cost: GpuCost) -> DesignResult<()> {
+        if cost.submit_ops > MAX_SUBMIT_TEXEL_OPS {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_SUBMIT_TEXEL_OPS",
+                actual: cost.submit_ops,
+                max: MAX_SUBMIT_TEXEL_OPS,
+            });
+        }
         self.work.charge(cost.draws, cost.texels)?;
         self.submit_before(cost.submit_ops)?;
         self.encoder.draws = self.encoder.draws.saturating_add(cost.draws);

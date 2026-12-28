@@ -444,6 +444,24 @@ impl ProgressiveAxis {
         Lattice::unreduced(self.inside, self.cells)
     }
 
+    /// Exact heap byte size of `picture_axes(seen)` computed before allocating its vectors.
+    pub fn estimate_picture_axes_bytes(seen: &[Range<i32>; 2]) -> Option<usize> {
+        let mut total = 0_usize;
+        for range in seen {
+            if range.is_empty() {
+                continue;
+            }
+            let steps = range.len().checked_mul(size_of::<CanvasStep>())?;
+            let t0 = i64::from(range.start).div_euclid(TILE_TEXELS);
+            let t1 = ceil_div(i64::from(range.end), TILE_TEXELS);
+            let parts = usize::try_from((t1 - t0).max(0))
+                .ok()?
+                .checked_mul(size_of::<PicturePart>())?;
+            total = total.checked_add(steps)?.checked_add(parts)?;
+        }
+        Some(total)
+    }
+
     pub fn picture_axes(&self, seen: &[Range<i32>; 2]) -> [PictureAxis; 2] {
         let lattice = self.lattice();
         [0, 1].map(|axis| PictureAxis::with_reach(lattice, axis, seen[axis].clone(), self.reach))
@@ -655,41 +673,33 @@ impl ProgressiveTable {
         r.min(MAX_CELL_RADIUS)
     }
 
-    /// Estimated average raw texel loads and shader-weighted submission ops per shaded cell-sample across `rects` (`[x, y, w, h]`).
-    pub fn avg_loads_in(&self, axis: &ProgressiveAxis, rects: &[[u32; 4]]) -> (u64, u64) {
+    /// Conservative max raw texel loads and shader-weighted submission ops per shaded cell-sample across `rect` (`[x, y, w, h]`) and all MSAA samples.
+    pub fn max_loads_in_rect(
+        &self,
+        axis: &ProgressiveAxis,
+        [rx, ry, rw, rh]: [u32; 4],
+    ) -> (u64, u64) {
+        if rw == 0 || rh == 0 {
+            return (1, 1);
+        }
         let tap_factor = if axis.is_upright { 1_u64 } else { 4_u64 };
-        let mut total_texels = 0_u64;
-        let mut total_submit = 0_u64;
-        let mut count = 0_u64;
-        for &[rx, ry, rw, rh] in rects {
-            let (x0, y0) = (rx as usize, ry as usize);
-            let (x1, y1) = ((rx + rw) as usize, (ry + rh) as usize);
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-            let step_x = ((x1 - x0) / 16).max(1);
-            let step_y = ((y1 - y0) / 16).max(1);
-            for cy in (y0..y1).step_by(step_y) {
-                for cx in (x0..x1).step_by(step_x) {
-                    let r = self.radius_at_cell(axis, cx, cy, 0);
-                    let (loads, submit) = if r <= 1.0 {
-                        (1, 1)
-                    } else {
-                        let taps = ((r.ceil() as u32).saturating_sub(1)).min(axis.max_taps);
-                        let raw = 1 + 2 * u64::from(taps);
-                        (raw, raw * tap_factor + 16)
-                    };
-                    total_texels += loads;
-                    total_submit += submit;
-                    count += 1;
+        let (x0, x1) = (rx as usize, (rx + rw - 1) as usize);
+        let (y0, y1) = (ry as usize, (ry + rh - 1) as usize);
+        let mut max_r = 0.0_f32;
+        for cy in [y0, y1] {
+            for cx in [x0, x1] {
+                for pass in 0..PASS_COUNT {
+                    max_r = max_r.max(self.radius_at_cell(axis, cx, cy, pass));
                 }
             }
         }
-        let denom = count.max(1);
-        (
-            total_texels.div_ceil(denom).max(1),
-            total_submit.div_ceil(denom).max(1),
-        )
+        if max_r <= 1.0 {
+            (1, 1)
+        } else {
+            let taps = ((max_r.ceil() as u32).saturating_sub(1)).min(axis.max_taps);
+            let raw = 1 + 2 * u64::from(taps);
+            (raw, raw * tap_factor + 16)
+        }
     }
 
     /// Nearest canvas texel coordinate for every cell column/row in `axes` (or `i32::MIN` outside `held`), and the bounding read range inside `held`.

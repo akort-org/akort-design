@@ -19,7 +19,7 @@ use crate::raster::effects::{
 };
 use crate::raster::exact::lattice::{PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::progressive_blur::{
-    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable, axes_bytes,
+    MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable,
     blur_pass_bg_into, blur_pass_layer_into, div_exact, evaluate_texel, prefix_sum_bytes,
     sharp_read_range,
 };
@@ -146,6 +146,8 @@ impl CpuTinySkiaBackend<'_> {
         if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
             push_diagnostic_dedup_into(&mut self.diagnostics, progressive_radius_cap_diagnostic());
         }
+        let _axes_res =
+            self.reserve_checked(ProgressiveAxis::estimate_picture_axes_bytes(&seen))?;
         let axes = axis.picture_axes(&seen);
         let max_cells = axes[0].cells.max(axes[1].cells);
         if max_cells > MAX_RENDER_EDGE {
@@ -156,7 +158,6 @@ impl CpuTinySkiaBackend<'_> {
             });
         }
         let _meta_res = self.reserve_checked(checked_add_all(&[
-            axes_bytes(&axes),
             ProgressiveTable::estimate_bytes(&axes),
             ProgressiveSharpGrid::estimate_bytes(&axis, &seen),
         ]))?;
@@ -341,6 +342,7 @@ impl CpuTinySkiaBackend<'_> {
         if axis.rc_max > MAX_PROVEN_RADIUS_TEXELS {
             push_diagnostic_dedup_into(&mut self.diagnostics, progressive_radius_cap_diagnostic());
         }
+        let _axes_res = self.reserve_checked(ProgressiveAxis::estimate_picture_axes_bytes(seen))?;
         let axes = axis.picture_axes(seen);
         let max_cells = axes[0].cells.max(axes[1].cells);
         if max_cells > MAX_RENDER_EDGE {
@@ -351,7 +353,6 @@ impl CpuTinySkiaBackend<'_> {
             });
         }
         let _meta_res = self.reserve_checked(checked_add_all(&[
-            axes_bytes(&axes),
             ProgressiveTable::estimate_bytes(&axes),
             ProgressiveSharpGrid::estimate_bytes(&axis, seen),
             ProgressiveTable::box_limits_bytes(&axes),

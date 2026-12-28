@@ -41,6 +41,8 @@ pub const PROGRESSIVE_PICTURE_TEXELS: i64 = 1024;
 pub const MAX_TAPS: usize = 64;
 /// Maximum cell radius when the lattice hits its 1-cell-per-tile floor.
 pub const MAX_CELL_RADIUS: f32 = 64.5;
+/// Upper cell-radius cutoff for enabling the sharp tile; oracle5 proves only 13 <= K < 17.
+pub const SHARP_TILE_MAX_R: f64 = 16.0;
 /// Canvas-texel radius up to which the progressive blur rule is proven against oracle3 (64 px at 1x, 16 px at 4x).
 pub const MAX_PROVEN_RADIUS_TEXELS: f64 = 128.0;
 /// Same slack as `exact::lattice::canvas::LEVEL_SLACK` so flat colours stay flat across stores.
@@ -454,20 +456,82 @@ impl ProgressiveAxis {
         (self.rc_start + (self.rc_end - self.rc_start) * t) / self.cell_texels()
     }
 
-    /// True iff `m < 512` and the minimum local cell radius over the 512x512 tile `(tx, ty)` is `<= 1.0`.
-    pub fn tile_needs_sharp(&self, tx: i64, ty: i64) -> bool {
+    /// True iff `m < 512` and at the jittered corners of tile `(tx, ty)` in `pass`, `r_min <= 1` or `r_max <= 16`.
+    pub fn tile_needs_sharp(&self, tx: i64, ty: i64, pass: usize) -> bool {
         if self.inside >= TILE_TEXELS {
             return false;
         }
-        let xs = [(tx * TILE_TEXELS) as f64, ((tx + 1) * TILE_TEXELS) as f64];
-        let ys = [(ty * TILE_TEXELS) as f64, ((ty + 1) * TILE_TEXELS) as f64];
+        let jx = (f64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][0]) - 8.0) / 16.0;
+        let jy = (f64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][1]) - 8.0) / 16.0;
+        let xs = [
+            (tx * TILE_TEXELS) as f64 + jx,
+            ((tx + 1) * TILE_TEXELS) as f64 + jx,
+        ];
+        let ys = [
+            (ty * TILE_TEXELS) as f64 + jy,
+            ((ty + 1) * TILE_TEXELS) as f64 + jy,
+        ];
         let mut r_min = f64::INFINITY;
+        let mut r_max = f64::NEG_INFINITY;
         for &y in &ys {
             for &x in &xs {
-                r_min = r_min.min(self.radius_at(x, y));
+                let r = self.radius_at(x, y);
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
             }
         }
-        r_min <= 1.0
+        r_min <= 1.0 || r_max <= SHARP_TILE_MAX_R
+    }
+
+    /// 4-bit per-pass mask of whether tile `(tx, ty)` enables the sharp tile.
+    pub fn tile_sharp_mask(&self, tx: i64, ty: i64) -> u32 {
+        if self.inside >= TILE_TEXELS {
+            return 0;
+        }
+        let mut mask = 0_u32;
+        for pass in 0..PASS_COUNT {
+            if self.tile_needs_sharp(tx, ty, pass) {
+                mask |= 1_u32 << pass;
+            }
+        }
+        mask
+    }
+
+    /// True iff any tile overlapping canvas box `edges` (`[[x0, x1], [y0, y1]]`) enables sharp in any pass.
+    pub fn box_needs_sharp(&self, edges: [[f64; 2]; 2]) -> bool {
+        if self.inside >= TILE_TEXELS {
+            return false;
+        }
+        let tile_span = |e: [f64; 2]| -> Option<(i64, i64)> {
+            if !e[0].is_finite() || !e[1].is_finite() || e[0] >= e[1] {
+                return None;
+            }
+            let t0 = (e[0].floor() as i64).div_euclid(TILE_TEXELS);
+            let t1 = ceil_div(e[1].ceil() as i64, TILE_TEXELS);
+            Some((t0, t1))
+        };
+        let (Some((tx0, tx1)), Some((ty0, ty1))) = (tile_span(edges[0]), tile_span(edges[1]))
+        else {
+            return false;
+        };
+        let count = (tx1 - tx0).saturating_mul(ty1 - ty0);
+        if count > 4096 {
+            let mut r_min = f64::INFINITY;
+            for y in [edges[1][0], edges[1][1]] {
+                for x in [edges[0][0], edges[0][1]] {
+                    r_min = r_min.min(self.radius_at(x, y));
+                }
+            }
+            return r_min <= SHARP_TILE_MAX_R;
+        }
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                if self.tile_sharp_mask(tx, ty) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Pass direction vector: `0` is perpendicular (`v_perp`), `1` is parallel (`v_par`).
@@ -666,13 +730,14 @@ impl ProgressiveTable {
     }
 }
 
-/// Precomputed 1024-grid sub-steps and tile flags for sharp-enabled tiles (`m < 512` and `min r <= 1`).
+/// Precomputed 1024-grid sub-steps and per-pass tile masks for sharp-enabled tiles (`m < 512`).
 #[derive(Debug, Clone)]
 pub struct ProgressiveSharpGrid {
     pub any_sharp: bool,
+    pub pass_mask: u32,
     pub tile_min: [i32; 2],
     pub tile_count: [u32; 2],
-    /// Row-major `(ty - tile_min[1]) * tile_count[0] + (tx - tile_min[0])`, `1` if sharp-enabled.
+    /// Row-major `(ty - tile_min[1]) * tile_count[0] + (tx - tile_min[0])`, bit `pass` set iff sharp-enabled.
     pub tile_sharp: Vec<u32>,
     /// For each seen column/row: `[sub0 (+0.25), sub1 (+0.75)]` table steps.
     pub sub_steps: [Vec<[CanvasStep; 2]>; 2],
@@ -704,6 +769,7 @@ impl ProgressiveSharpGrid {
         if seen[0].is_empty() || seen[1].is_empty() || axis.inside >= TILE_TEXELS {
             return Self {
                 any_sharp: false,
+                pass_mask: 0,
                 tile_min: [0, 0],
                 tile_count: [1, 1],
                 tile_sharp: vec![0],
@@ -721,17 +787,18 @@ impl ProgressiveSharpGrid {
         let nx = (tx1 - tx0).max(1) as u32;
         let ny = (ty1 - ty0).max(1) as u32;
         let mut tile_sharp = Vec::with_capacity((nx * ny) as usize);
-        let mut any_sharp = false;
+        let mut pass_mask = 0_u32;
         for ty in ty0..ty1 {
             for tx in tx0..tx1 {
-                let sharp = axis.tile_needs_sharp(tx, ty);
-                any_sharp |= sharp;
-                tile_sharp.push(u32::from(sharp));
+                let mask = axis.tile_sharp_mask(tx, ty);
+                pass_mask |= mask;
+                tile_sharp.push(mask);
             }
         }
-        if !any_sharp {
+        if pass_mask == 0 {
             return Self {
                 any_sharp: false,
+                pass_mask: 0,
                 tile_min: [tx0 as i32, ty0 as i32],
                 tile_count: [nx, ny],
                 tile_sharp,
@@ -768,6 +835,7 @@ impl ProgressiveSharpGrid {
         let (sy, uy) = build_axis(1);
         Self {
             any_sharp: true,
+            pass_mask,
             tile_min: [tx0 as i32, ty0 as i32],
             tile_count: [nx, ny],
             tile_sharp,
@@ -777,8 +845,13 @@ impl ProgressiveSharpGrid {
     }
 
     #[inline]
-    pub fn is_tile_sharp(&self, x: i32, y: i32) -> bool {
-        if !self.any_sharp {
+    pub fn any_sharp_in_pass(&self, pass: usize) -> bool {
+        (self.pass_mask & (1_u32 << pass)) != 0
+    }
+
+    #[inline]
+    pub fn is_tile_sharp(&self, x: i32, y: i32, pass: usize) -> bool {
+        if !self.any_sharp_in_pass(pass) {
             return false;
         }
         let tx = x.div_euclid(TILE_TEXELS as i32) - self.tile_min[0];
@@ -786,7 +859,8 @@ impl ProgressiveSharpGrid {
         if tx < 0 || ty < 0 || tx as u32 >= self.tile_count[0] || ty as u32 >= self.tile_count[1] {
             return false;
         }
-        self.tile_sharp[ty as usize * self.tile_count[0] as usize + tx as usize] != 0
+        (self.tile_sharp[ty as usize * self.tile_count[0] as usize + tx as usize] & (1_u32 << pass))
+            != 0
     }
 }
 

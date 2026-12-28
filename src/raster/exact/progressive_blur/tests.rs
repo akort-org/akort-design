@@ -76,20 +76,28 @@ fn sharp_blend_weight_matches_p5_rational_law() {
 }
 
 #[test]
-fn tile_sharp_trigger_follows_m_below_512_and_corner_min_r() {
+fn tile_sharp_trigger_follows_m_below_512_and_corner_bounds() {
     let axis_2x = ProgressiveAxis::new([0.0, 0.0], [0.0, 200.0], 0.0, 64.0, BlurKernel::Tent);
     assert_eq!(axis_2x.inside, 512);
-    assert!(!axis_2x.tile_needs_sharp(0, 0));
+    assert_eq!(axis_2x.tile_sharp_mask(0, 0), 0);
 
     let axis_4x = ProgressiveAxis::new([0.0, 100.0], [0.0, 600.0], 0.0, 128.0, BlurKernel::Tent);
     assert_eq!(axis_4x.inside, 256);
-    assert!(axis_4x.tile_needs_sharp(0, 0));
-    assert!(!axis_4x.tile_needs_sharp(0, 1));
+    assert_eq!(axis_4x.tile_sharp_mask(0, 0), 0b1111);
+    assert_eq!(axis_4x.tile_sharp_mask(0, 1), 0);
 
     let axis_start8 =
         ProgressiveAxis::new([0.0, 100.0], [0.0, 600.0], 64.0, 128.0, BlurKernel::Tent);
     assert_eq!(axis_start8.inside, 256);
-    assert!(!axis_start8.tile_needs_sharp(0, 0));
+    assert_eq!(axis_start8.tile_sharp_mask(0, 0), 0);
+
+    // pf5-ramp32 at 4x (m=128, h=4): ty=3 spans r in [9, 13] (ON), ty=4 spans r in [13, 17] (OFF).
+    let ramp32 = ProgressiveAxis::new([0.0, 384.0], [0.0, 8576.0], 0.0, 256.0, BlurKernel::Tent);
+    assert_eq!(ramp32.inside, 128);
+    assert_eq!(ramp32.tile_sharp_mask(0, 3), 0b1111);
+    assert_eq!(ramp32.tile_sharp_mask(0, 4), 0);
+    assert!(ramp32.box_needs_sharp([[0.0, 100.0], [1536.0, 2560.0]]));
+    assert!(!ramp32.box_needs_sharp([[0.0, 100.0], [2048.0, 2560.0]]));
 }
 
 #[test]
@@ -323,4 +331,48 @@ fn sharp_read_range_respects_512_tile_edges_and_interior_seams() {
     assert_eq!(sharp_read_range(&(0..300)), [0, 301]);
     assert_eq!(sharp_read_range(&(300..512)), [299, 512]);
     assert_eq!(sharp_read_range(&(511..513)), [510, 514]);
+}
+
+#[test]
+fn sharp_trigger_follows_per_pass_jitter_and_rmax_16() {
+    // pf5-plat-0.5 at 4x (m=128, h=4): on ty=2 (y=1024..1536), passes 0-1 have r_min=1 (ON), passes 2-3 have r_min>1 and r_max>16 (OFF).
+    let plat05 = ProgressiveAxis::new([0.0, 1024.0], [0.0, 1664.0], 4.0, 256.0, BlurKernel::Tent);
+    assert_eq!(plat05.inside, 128);
+    let seen = [0..2, 1024..1026];
+    let axes = plat05.picture_axes(&seen);
+    let sharp = ProgressiveSharpGrid::new(&plat05, &axes, &seen);
+    let cells = vec![[0_u8; 4]; axes[0].cells as usize * axes[1].cells as usize];
+    let stride = axes[0].cells as usize;
+    let eval = |pass: usize| {
+        evaluate_texel(
+            &cells,
+            stride,
+            &plat05,
+            &axes,
+            &sharp,
+            0,
+            0,
+            [0, 1024],
+            pass,
+            FigmaRounding::Export,
+            |_, _| [255; 4],
+        )[0]
+    };
+    assert!(eval(0) > 0.5 && eval(1) > 0.5, "passes 0-1 must use sharp");
+    assert_eq!(eval(2), 0.0, "pass 2 must not use sharp");
+    assert_eq!(eval(3), 0.0, "pass 3 must not use sharp");
+
+    // pf5-plat-3 at 4x (m=128, h=4): plateau tile ty=1 has r_max<=16 (ON), ramp tile ty=2 has r in [6,52] (OFF).
+    let plat3 = ProgressiveAxis::new([0.0, 1024.0], [0.0, 1664.0], 24.0, 256.0, BlurKernel::Tent);
+    let seen_plat = [0..2, 600..602];
+    let axes_plat = plat3.picture_axes(&seen_plat);
+    let sharp_plat = ProgressiveSharpGrid::new(&plat3, &axes_plat, &seen_plat);
+    assert!(sharp_plat.any_sharp, "r_max=6 <= 16 must enable sharp");
+    let seen_ramp = [0..2, 1100..1102];
+    let axes_ramp = plat3.picture_axes(&seen_ramp);
+    let sharp_ramp = ProgressiveSharpGrid::new(&plat3, &axes_ramp, &seen_ramp);
+    assert!(
+        !sharp_ramp.any_sharp,
+        "ramp tile with r_min=6 and r_max>16 must disable sharp"
+    );
 }

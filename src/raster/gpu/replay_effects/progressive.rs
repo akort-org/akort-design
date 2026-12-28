@@ -775,7 +775,7 @@ pub(super) fn apply_progressive_bg(
         [lattice, lattice],
         below,
         (glass, whole),
-        sharp_grid.any_sharp,
+        axis.box_needs_sharp(edges),
     )? {
         debug_assert!(redrawn.backdrop.inside.is_none());
         let strokes = std::mem::take(&mut session.stroke_cache);

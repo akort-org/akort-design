@@ -351,7 +351,7 @@ fn interp_blurred(x_low: u32, x_share: u32, y_low: u32, y_share: u32, s: u32) ->
     return top * (SHARE_ONE - y_share) + bottom * y_share;
 }
 
-fn is_tile_sharp_at(texel: vec2<i32>) -> bool {
+fn is_tile_sharp_at(texel: vec2<i32>, s: u32) -> bool {
     if (u.flags & 2u) == 0u {
         return false;
     }
@@ -360,7 +360,7 @@ fn is_tile_sharp_at(texel: vec2<i32>) -> bool {
     if tx < 0 || ty < 0 || u32(tx) >= u.tile_count.x || u32(ty) >= u.tile_count.y {
         return false;
     }
-    return tile_sharp[u32(ty) * u.tile_count.x + u32(tx)] != 0u;
+    return (tile_sharp[u32(ty) * u.tile_count.x + u32(tx)] & (1u << s)) != 0u;
 }
 
 fn sharp_bytes(local: vec2<i32>, s: u32) -> vec4<u32> {
@@ -381,7 +381,7 @@ fn sharp_bytes(local: vec2<i32>, s: u32) -> vec4<u32> {
 fn evaluate_color(texel: vec2<i32>, s: u32) -> vec4<f32> {
     let at = vec2<u32>(texel - u.first);
     let is_export = u.flags & 1u;
-    if !is_tile_sharp_at(texel) {
+    if !is_tile_sharp_at(texel, s) {
         let sx = steps[at.x];
         let sy = steps[u.columns + at.y];
         let parts = interp_blurred(sx.low, sx.shares[s], sy.low, sy.shares[s], s);

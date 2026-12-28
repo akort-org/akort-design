@@ -477,7 +477,7 @@ pub fn evaluate_texel(
     mode: FigmaRounding,
     sharp_at: impl Fn(i32, i32) -> [u8; 4],
 ) -> [f32; 4] {
-    if !sharp.is_tile_sharp(canvas_xy[0], canvas_xy[1]) {
+    if !sharp.is_tile_sharp(canvas_xy[0], canvas_xy[1], pass) {
         return sample_cells(
             cells,
             stride,

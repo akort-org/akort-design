@@ -238,7 +238,9 @@ impl CpuTinySkiaBackend<'_> {
             drop(nz);
             drop(p1);
 
-            let sharp_pass = if let Some((sharp_origin, [sharp_w, sharp_h])) = sharp_rect {
+            let sharp_pass = if sharp_grid.any_sharp_in_pass(pass)
+                && let Some((sharp_origin, [sharp_w, sharp_h])) = sharp_rect
+            {
                 let saved = (self.passes, self.visible_rows.take());
                 let sharp_view =
                     view.shifted(sharp_origin[0] - corner[0], sharp_origin[1] - corner[1]);
@@ -364,7 +366,7 @@ impl CpuTinySkiaBackend<'_> {
             None
         } else {
             let selection = BackdropSelection::Progressive {
-                any_sharp: sharp_grid.any_sharp,
+                any_sharp: axis.box_needs_sharp(edges),
             };
             self.redrawn(dl, view, blur, glass, below, [lattice, lattice], selection)?
         };
@@ -557,7 +559,7 @@ impl CpuTinySkiaBackend<'_> {
             }
             drop(p1);
 
-            let sharp_pass = if sharp_grid.any_sharp {
+            let sharp_pass = if sharp_grid.any_sharp_in_pass(pass) {
                 let saved = (self.passes, self.visible_rows.take());
                 let strokes = std::mem::take(&mut self.stroke_cache);
                 let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);

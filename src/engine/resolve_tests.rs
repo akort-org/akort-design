@@ -321,7 +321,7 @@ fn a_scoped_import_holds_the_nodes_of_a_full_one() {
     let whole = view(&full, None);
     for target in full.nodes.keys().map(NodeId::as_str) {
         let targets = [target];
-        let scoped = import(RenderScope::for_targets(Some(&targets), false));
+        let scoped = import(RenderScope::for_targets(Some(&targets), false, Some(1.0)));
         for (id, node) in &scoped.nodes {
             let same = NodeRecord {
                 children: full.nodes[id].children.clone(),
@@ -335,7 +335,7 @@ fn a_scoped_import_holds_the_nodes_of_a_full_one() {
         assert_part_of(&whole, &part, &[&root], target);
         assert_eq!(crop(&scoped, &part, target), crop(&full, &whole, target));
     }
-    let plain = import(RenderScope::for_targets(Some(&["chip"]), false));
+    let plain = import(RenderScope::for_targets(Some(&["chip"]), false, Some(1.0)));
     assert!(plain.nodes.contains_key(&NodeId::new("chip.dot")));
     assert!(!plain.nodes.contains_key(&NodeId::new("two")));
 }
@@ -397,7 +397,7 @@ fn scoped_import_of_large_files_stays_within_its_budget() {
         assert!(!targets.is_empty(), "{suite}");
         let section = FileSection::open_external(&dir.join("source.fig")).expect("open");
         let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::large_file());
-        let scope = RenderScope::for_targets(Some(&targets), false);
+        let scope = RenderScope::for_targets(Some(&targets), false, Some(1.0));
         let started = std::time::Instant::now();
         let (doc, _assets) =
             import_fig_for_render(FigImportSource::File(&section), scope, &budget, &limits)

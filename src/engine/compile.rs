@@ -281,7 +281,7 @@ impl DesignEngine {
         budget: Option<&RequestMemoryBudget>,
     ) -> DesignResult<SvgExportOutput> {
         let targets = node_id.as_ref().map(std::slice::from_ref);
-        let scope = RenderScope::for_targets(targets, viewport.is_some());
+        let scope = RenderScope::for_targets(targets, viewport.is_some(), Some(1.0));
         let inputs = self.load_doc_assets_for_direct_render(file, overlay, scope, budget, None)?;
         let asset_store = WorkspaceAssetStore::from_asset_store(inputs.assets);
         let first_page = || inputs.doc.pages.first().map(|page| page.id.as_str());

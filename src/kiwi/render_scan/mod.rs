@@ -31,23 +31,37 @@ const SLICE_ENTRY_BYTES: usize = MAP_ENTRY_BYTES + size_of::<WireNodeSlice>();
 const SET_ENTRY_BYTES: usize = 16;
 
 /// What will be drawn, and so which records an import must keep.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum RenderScope<'a> {
     Document,
     /// `whole_pages` widens every target to all roots of its page.
     Targets {
         targets: &'a [&'a str],
         whole_pages: bool,
+        /// The smallest export scale; a glass reads farther, in design px, the smaller it is. `None` when unknown.
+        scale: Option<f32>,
     },
 }
 
 impl<'a> RenderScope<'a> {
     /// `None` is the whole document; `whole_pages` is true when a viewport is set, as in `roots_of_targets`.
-    pub(crate) fn for_targets(targets: Option<&'a [&'a str]>, whole_pages: bool) -> Self {
+    pub(crate) fn for_targets(
+        targets: Option<&'a [&'a str]>,
+        whole_pages: bool,
+        scale: Option<f32>,
+    ) -> Self {
         targets.map_or(Self::Document, |targets| Self::Targets {
             targets,
             whole_pages,
+            scale,
         })
+    }
+
+    fn scale(self) -> Option<f32> {
+        match self {
+            Self::Document => None,
+            Self::Targets { scale, .. } => scale,
+        }
     }
 }
 
@@ -105,6 +119,7 @@ pub(crate) fn read_scoped_message(
     let RenderScope::Targets {
         targets,
         whole_pages,
+        scale,
     } = scope
     else {
         return Ok(message);
@@ -122,6 +137,7 @@ pub(crate) fn read_scoped_message(
     let wider = RenderScope::Targets {
         targets: &with_layers,
         whole_pages,
+        scale,
     };
     let read = match read_targets(data, schema, wider, budget, limits) {
         Err(DesignError::LimitExceeded { .. }) => {
@@ -158,7 +174,13 @@ fn read_targets(
             is_removed: node.is_removed,
         }
     }));
-    let layers = LayerReader::new(schema, &skeleton, &mut kept, budget, limits)?;
+    let layers = LayerReader::new(
+        schema,
+        &skeleton,
+        &mut kept,
+        scope.scale(),
+        (budget, limits),
+    )?;
     let file = FileIndex::new(skeleton, &kept, scope, budget)?;
 
     let mut copier = RecordCopier {
@@ -388,6 +410,7 @@ mod tests {
         RenderScope::Targets {
             targets,
             whole_pages: false,
+            scale: Some(1.0),
         }
     }
 
@@ -581,12 +604,16 @@ mod tests {
     #[test]
     fn no_targets_means_the_document() {
         let targets = ["1:2"];
-        assert_eq!(RenderScope::for_targets(None, true), RenderScope::Document);
         assert_eq!(
-            RenderScope::for_targets(Some(&targets), true),
+            RenderScope::for_targets(None, true, None),
+            RenderScope::Document
+        );
+        assert_eq!(
+            RenderScope::for_targets(Some(&targets), true, Some(0.5)),
             RenderScope::Targets {
                 targets: &targets,
-                whole_pages: true
+                whole_pages: true,
+                scale: Some(0.5),
             }
         );
     }
@@ -677,17 +704,32 @@ mod tests {
             )
             .with("effects", list([glass_fx])),
         ];
-        let budget = RequestMemoryBudget::default();
-        let scoped =
-            import_of(records, only(&["1:20"]), &DesignLimits::default(), &budget).unwrap();
-        let kept: BTreeSet<WireGuid> = scoped.store.node_slices.keys().copied().collect();
-        assert!(
-            kept.contains(&WireGuid::new(1, 10)),
-            "expected sibling 1:10 read by glass inside clipping frame to be kept; kept={kept:?}"
-        );
-        assert!(
-            !kept.contains(&WireGuid::new(1, 12)),
-            "clipped-out children must not pull in far sibling 1:12; kept={kept:?}"
-        );
+        let kept_at = |scale: Option<f32>| -> BTreeSet<WireGuid> {
+            let budget = RequestMemoryBudget::default();
+            let scope = RenderScope::Targets {
+                targets: &["1:20"],
+                whole_pages: false,
+                scale,
+            };
+            let limits = DesignLimits::default();
+            let scoped = import_of(records.clone(), scope, &limits, &budget).unwrap();
+            scoped.store.node_slices.keys().copied().collect()
+        };
+        let (near, far) = (WireGuid::new(1, 10), WireGuid::new(1, 12));
+        for scale in [Some(1.0), Some(4.0), Some(0.5)] {
+            let kept = kept_at(scale);
+            assert!(
+                kept.contains(&near),
+                "the glass reads 1:10 at {scale:?}: {kept:?}"
+            );
+            assert!(
+                !kept.contains(&far),
+                "nothing reads 1:12 at {scale:?}: {kept:?}"
+            );
+        }
+        // The lattice of the glass is made of canvas px, so a tiny export, or an unknown one, may read that far.
+        for scale in [Some(1.0 / 128.0), None] {
+            assert!(kept_at(scale).contains(&far), "1:12 left out at {scale:?}");
+        }
     }
 }

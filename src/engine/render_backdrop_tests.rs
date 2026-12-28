@@ -58,7 +58,7 @@ fn exported(layers: &str, target: &str) -> (Vec<u8>, Vec<String>) {
             .expect("import")
     };
     let targets = [target];
-    let (scoped, assets) = import(RenderScope::for_targets(Some(&targets), false));
+    let (scoped, assets) = import(RenderScope::for_targets(Some(&targets), false, Some(1.0)));
     let found = render(&scoped, assets);
     let (whole, assets) = import(RenderScope::Document);
     assert!(found == render(&whole, assets), "render-only document");
@@ -192,7 +192,7 @@ fn a_target_without_a_blur_keeps_nothing_of_the_layers_below_it() {
         let layers = [below, hidden, first, bound, unseen, glass(effect)];
         let (_dir, _engine, bytes) = workspace(&layers.join("\n"));
         let targets = ["glass"];
-        let scope = RenderScope::for_targets(Some(&targets), false);
+        let scope = RenderScope::for_targets(Some(&targets), false, Some(1.0));
         let source = FigImportSource::Bytes(&bytes);
         let (doc, _assets) =
             import_fig_for_render(source, scope, &budget, &limits).expect("import");

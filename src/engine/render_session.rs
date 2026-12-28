@@ -117,7 +117,9 @@ impl DesignEngine {
         req: &RenderRequest,
         direct: bool,
     ) -> DesignResult<RenderSession<'_>> {
-        self.open_session(file, nodes, req, direct, &|_| Ok(req.overlay.clone()))
+        self.open_session(file, nodes, (req, req.known_scale()), direct, &|_| {
+            Ok(req.overlay.clone())
+        })
     }
 
     /// `targets` must share their source, mode, theme and viewport.
@@ -141,20 +143,28 @@ impl DesignEngine {
             viewport: first.viewport.clone(),
             ..RenderRequest::default()
         };
-        self.open_session(&first.source, nodes.as_deref(), &req, false, &|doc| {
-            build_parity_overlay(doc, first.mode.as_deref(), first.theme.as_deref())
-        })
+        let scale = targets
+            .iter()
+            .map(|t| t.scale)
+            .fold(f32::INFINITY, f32::min);
+        self.open_session(
+            &first.source,
+            nodes.as_deref(),
+            (&req, Some(scale)),
+            false,
+            &|doc| build_parity_overlay(doc, first.mode.as_deref(), first.theme.as_deref()),
+        )
     }
 
     fn open_session(
         &self,
         file: &str,
         nodes: Option<&[&str]>,
-        req: &RenderRequest,
+        (req, scale): (&RenderRequest, Option<f32>),
         direct: bool,
         overlay_for: OverlayFor<'_>,
     ) -> DesignResult<RenderSession<'_>> {
-        let scope = RenderScope::for_targets(nodes, req.viewport.is_some());
+        let scope = RenderScope::for_targets(nodes, req.viewport.is_some(), scale);
         let (source, budget, limits) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let budget = Self::effective_budget(None, &peeked.effective_limits);

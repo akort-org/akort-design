@@ -58,6 +58,7 @@ pub(crate) fn select_records(
     let RenderScope::Targets {
         targets,
         whole_pages,
+        ..
     } = scope
     else {
         return keep_everything(skeleton, None, budget);
@@ -389,6 +390,7 @@ mod tests {
         let scope = RenderScope::Targets {
             targets,
             whole_pages,
+            scale: Some(1.0),
         };
         let kept = select_records(skeleton, scope, &budget).unwrap();
         assert_eq!(kept.unplaced_target, None);
@@ -480,6 +482,7 @@ mod tests {
             let scope = RenderScope::Targets {
                 targets: &["1:10", target],
                 whole_pages: false,
+                scale: Some(1.0),
             };
             let kept = select_records(&skeleton, scope, &budget).unwrap();
             assert_eq!(kept.unplaced_target, Some(1), "{target}");
@@ -639,6 +642,7 @@ mod tests {
         let scope = RenderScope::Targets {
             targets: &["1:11"],
             whole_pages: false,
+            scale: Some(1.0),
         };
         let kept = select_records(&skeleton, scope, &budget).unwrap();
         assert_eq!(kept.blobs, [2, 6]);
@@ -664,6 +668,7 @@ mod tests {
         let scope = RenderScope::Targets {
             targets: &["1:10"],
             whole_pages: false,
+            scale: Some(1.0),
         };
         let kept = select_records(&skeleton, scope, &budget).unwrap();
         assert_eq!(kept.records, [0, 1, 5]);

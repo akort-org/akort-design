@@ -134,6 +134,7 @@ pub(super) struct FoundLayers {
 /// Takes the layers out of the records of the second pass.
 pub(super) struct LayerReader<'a> {
     schema: &'a KiwiSchema,
+    scale: Option<f32>,
     index: SchemaIndex<'a>,
     fields: FieldSelection,
     projector: LayerProjector<'a>,
@@ -158,8 +159,8 @@ impl<'a> LayerReader<'a> {
         schema: &'a KiwiSchema,
         skeleton: &Skeleton,
         kept: &mut KeptRecords,
-        budget: &'a RequestMemoryBudget,
-        limits: &'a DesignLimits,
+        scale: Option<f32>,
+        (budget, limits): (&'a RequestMemoryBudget, &'a DesignLimits),
     ) -> DesignResult<Option<Self>> {
         let (items, mut reservation) = kept.take_layers_below(budget)?;
         if items.is_empty() {
@@ -195,6 +196,7 @@ impl<'a> LayerReader<'a> {
         }
         Ok(Some(Self {
             schema,
+            scale,
             index: SchemaIndex::new(schema),
             fields: FieldSelection::new(schema, "NodeChange", LAYER_FIELDS)?,
             projector: LayerProjector::new(schema, limits),
@@ -241,7 +243,7 @@ impl<'a> LayerReader<'a> {
                 || (node.visible && node.effects.iter().any(is_shown));
         }
         let glass_reach = if item.is_target {
-            target_glass_reach(self.schema, &node)
+            target_glass_reach(self.schema, &node, self.scale)
         } else {
             0.0
         };
@@ -296,7 +298,11 @@ impl<'a> LayerReader<'a> {
     }
 }
 
-fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 {
+fn target_glass_reach(
+    schema: &KiwiSchema,
+    node: &crate::ir::NodeRecord,
+    scale: Option<f32>,
+) -> f32 {
     let mut reach = 0.0_f64;
     for effect in node.effects.iter().filter(|e| e.visible) {
         if let Some(pb) = crate::ir::ProgressiveBlur::of(&effect.kind)
@@ -306,7 +312,7 @@ fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 
                 crate::raster::exact::progressive_blur::progressive_bg_backdrop_reach_design(
                     pb.max_radius(),
                     std::f64::consts::SQRT_2,
-                    None,
+                    scale,
                 ),
             );
             continue;
@@ -332,7 +338,7 @@ fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 
                 bevel: glass.bevel,
                 reflection: glass.reflection,
             };
-            reach = reach.max(params.backdrop_reach_design(None));
+            reach = reach.max(params.backdrop_reach_design(scale));
         }
     }
     reach as f32
@@ -369,6 +375,7 @@ mod tests {
         let scope = RenderScope::Targets {
             targets,
             whole_pages: whole,
+            scale: Some(1.0),
         };
         let kept = select_records(&skeleton, scope, &budget).unwrap();
         let layers = kept.layers_below.iter();
@@ -447,7 +454,7 @@ mod tests {
             }
             .into_effect(),
         });
-        let reach = target_glass_reach(&schema, &glass);
+        let reach = target_glass_reach(&schema, &glass, None);
         assert!(
             reach >= 4.0,
             "expected progressive bg reach >= 4, got {reach}"
@@ -524,7 +531,7 @@ mod tests {
             }
             .into_effect(),
         });
-        let reach = target_glass_reach(&schema, &glass);
+        let reach = target_glass_reach(&schema, &glass, None);
         assert!(
             reach >= 10.0,
             "scoped import reach for r=7 must cover downscaled 6..9 px outside glass, got {reach}"
@@ -556,7 +563,7 @@ mod tests {
                 )),
             },
         });
-        let reach = target_glass_reach(&schema, &glass);
+        let reach = target_glass_reach(&schema, &glass, None);
         assert!(
             reach >= 12.0,
             "scoped import reach for frost=1 GLASS must cover downscaled page content 12 px away, got {reach}"

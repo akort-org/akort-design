@@ -107,7 +107,7 @@ impl DesignEngine {
         budget: Option<&RequestMemoryBudget>,
     ) -> DesignResult<RenderResult> {
         let targets = node_id.as_ref().map(std::slice::from_ref);
-        let scope = RenderScope::for_targets(targets, req.viewport.is_some());
+        let scope = RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());
         let inputs = self.load_doc_assets_for_direct_render(
             file,
             req.overlay.as_ref(),
@@ -251,7 +251,7 @@ impl DesignEngine {
             diagnostics,
         } = compiled;
         let targets = node_id.as_ref().map(std::slice::from_ref);
-        let scope = RenderScope::for_targets(targets, req.viewport.is_some());
+        let scope = RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());
         let source = FigImportSource::Bytes(&fig_bytes);
         let mut imported = import_fig_for_render(source, scope, budget, limits)?;
         imported.0.mark_compiled_from_akdesign();
@@ -289,7 +289,7 @@ impl DesignEngine {
         limits: &DesignLimits,
     ) -> DesignResult<RenderResult> {
         let targets = node_id.as_ref().map(std::slice::from_ref);
-        let scope = RenderScope::for_targets(targets, req.viewport.is_some());
+        let scope = RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());
         let source = FigImportSource::File(section);
         let mut imported = import_fig_for_render(source, scope, budget, limits)?;
         imported.0.mark_compiled_from_akdesign();

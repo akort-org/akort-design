@@ -114,6 +114,13 @@ pub struct RenderRequest {
     pub look: BlurLook,
 }
 
+impl RenderRequest {
+    /// The export scale, or `None` when `max_edge` may shrink it.
+    pub(crate) fn known_scale(&self) -> Option<f32> {
+        self.max_edge.is_none().then_some(self.scale)
+    }
+}
+
 impl Default for RenderRequest {
     fn default() -> Self {
         Self {

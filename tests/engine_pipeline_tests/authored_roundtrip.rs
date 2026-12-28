@@ -667,7 +667,7 @@ fn a_stored_layout_has_the_lines_and_advances_of_figma() {
     let field =
         |value: &KiwiValue, key: &str| value.field(key).and_then(KiwiValue::as_f32).unwrap();
     for (attrs, top_height_ascent, baseline, height) in [
-        ("size=10 line-height=12", [0.0, 13.2, 10.0], 9.6, 24.0),
+        ("size=10 line-height=12px", [0.0, 13.2, 10.0], 9.6, 24.0),
         ("size=11", [0.0, 15.0, 11.0], 11.46, 30.0),
     ] {
         let ws = Workspace::single(&format!(
@@ -740,8 +740,8 @@ fn trimmed_and_underlined_texts_look_the_same_from_a_fig_file() {
         r##"design "Lines" version=1 {
   artboard "Screen" id="screen" w=360 h=160 fill=#ffffff {
     frame "Row" id="row" x=10 y=10 h=hug w=hug layout=row p=4 gap=8 fill=#eeeeee {
-      text "Hxg" id="trim" font="Inter" size=24 line-height=40 color=#000000 auto-resize=width-and-height leading-trim=cap-height
-      text "Hxg" id="whole" font="Inter" size=24 line-height=40 color=#000000 auto-resize=width-and-height
+      text "Hxg" id="trim" font="Inter" size=24 line-height=40px color=#000000 auto-resize=width-and-height leading-trim=cap-height
+      text "Hxg" id="whole" font="Inter" size=24 line-height=40px color=#000000 auto-resize=width-and-height
     }
     text "underlined" id="line" x=10 y=80 w=200 h=40 font="Inter" size=24 color=#000000 decoration=underline decoration-thickness=3 underline-offset=6 decoration-color=#ff0000
   }
@@ -939,8 +939,8 @@ fn overridden_instance_text_keeps_shared_style_font_weight_on_roundtrip() {
     let source = r##"
 design "TextWeightRoundtrip" version=1 {
   styles {
-    text "title-sm" font="Inter" weight=600 size=13 line-height=18
-    text "italic-md" font="Inter" weight=500 italic=true size=14 line-height=20
+    text "title-sm" font="Inter" weight=600 size=13 line-height=18px
+    text "italic-md" font="Inter" weight=500 italic=true size=14 line-height=20px
   }
   component "RepoCard" id="card" w=260 h=hug layout=column gap=4 p=12 fill=#ffffff {
     text "akort" id="card.name" color=#111827 auto-resize=width-and-height text-style=@title-sm

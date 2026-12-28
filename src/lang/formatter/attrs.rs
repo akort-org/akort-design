@@ -812,7 +812,7 @@ fn format_layer_font_attrs(out: &mut String, font: &LayerFontOverride) {
         None => {}
         Some(LineHeight::Auto) => out.push_str(" line-height=auto"),
         Some(LineHeight::Pixels(px)) => {
-            let _ = write!(out, " line-height={}", fmt_f32(px));
+            let _ = write!(out, " line-height={}px", fmt_f32(px));
         }
         Some(LineHeight::Percent(pct)) => {
             let _ = write!(out, " line-height={}%", fmt_f32(pct));

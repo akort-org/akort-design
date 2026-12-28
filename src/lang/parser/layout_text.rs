@@ -1,9 +1,9 @@
 use crate::error::DesignResult;
 use crate::ir::{
     Align, AutoLayout, DecorationLength, DecorationStyle, GridPlacement, Justify, LayoutMode,
-    LeadingTrim, LetterSpacing, LineHeight, LineList, ListStyle, NodeKind, NodeRecord, Padding,
-    SizingMode, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration,
-    TextRun, TextStyle, canonical_list, set_font_axis, set_opentype_feature,
+    LeadingTrim, LetterSpacing, LineList, ListStyle, NodeKind, NodeRecord, Padding, SizingMode,
+    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun,
+    TextStyle, canonical_list, set_font_axis, set_opentype_feature,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -516,20 +516,6 @@ impl<'a> Parser<'a> {
                 format!("unknown grid child alignment `{s}`"),
                 Some("expected start, center, end, or stretch"),
             )),
-        }
-    }
-
-    pub(super) fn parse_line_height(&mut self) -> DesignResult<LineHeight> {
-        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "auto") {
-            self.advance();
-            return Ok(LineHeight::Auto);
-        }
-        let v = self.expect_f32("line-height")?;
-        if self.peek().kind == TokenKind::Percent {
-            self.advance();
-            Ok(LineHeight::Percent(v))
-        } else {
-            Ok(LineHeight::Pixels(v))
         }
     }
 

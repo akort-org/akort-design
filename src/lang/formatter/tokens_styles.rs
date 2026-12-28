@@ -454,7 +454,7 @@ pub(super) fn format_text_style_attrs(
     match ts.line_height {
         LineHeight::Auto => {}
         LineHeight::Pixels(px) => {
-            let _ = write!(out, " line-height={}", fmt_f32(px));
+            let _ = write!(out, " line-height={}px", fmt_f32(px));
         }
         LineHeight::Percent(pct) => {
             let _ = write!(out, " line-height={}%", fmt_f32(pct));

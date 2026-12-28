@@ -294,3 +294,34 @@ fn two_backdrop_redraws_same_region_different_colors_give_different_pixels() {
     assert_eq!(&red_out.data()[center..center + 4], &[255, 0, 0, 255]);
     assert_eq!(&blue_out.data()[center..center + 4], &[0, 0, 255, 255]);
 }
+
+#[test]
+fn texture_memo_reserves_entry_before_peak_allocation() {
+    // 1100x1100 clipped texture at ss=1: 4 source passes (~19.7 MiB) + export/alpha (~9.8 MiB) > 24 MiB peak.
+    let budget = RequestMemoryBudget::new(24 * 1024 * 1024);
+    let dl = build_stacked_clipped(1100, 1, &budget);
+    let mut backend = CpuTinySkiaBackend::new(&EmptyAssets, budget.clone());
+    backend.supersample = 1;
+    let mut target = Pixmap::new(1100, 1100).unwrap();
+    let mut diags = Vec::new();
+    let err = backend
+        .replay_into_pixmap(
+            &dl,
+            &mut target,
+            CpuReplayParams {
+                viewport_ts: tiny_skia::Transform::identity(),
+                eff_scale: 1.0,
+                passes: Passes::One(0),
+                band_cull_active: false,
+                band_cull_pad_px: 0.0,
+            },
+            &mut diags,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DesignError::LimitExceeded { .. }),
+        "expected LimitExceeded before peak exceeds 24 MiB budget, got {err:?}"
+    );
+    drop(dl);
+    assert_eq!(budget.current_bytes(), 0);
+}

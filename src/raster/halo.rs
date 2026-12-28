@@ -96,6 +96,7 @@ impl<'a> HaloWalker<'a> {
                         child_src,
                         parent_ts,
                         parent_origin,
+                        None,
                         canvas_reach_2x,
                         in_layer_blur,
                         depth,
@@ -117,6 +118,7 @@ impl<'a> HaloWalker<'a> {
                         next_src,
                         parent_ts,
                         parent_origin,
+                        None,
                         group_canvas_reach_2x,
                         in_layer_blur,
                         depth,
@@ -139,6 +141,7 @@ impl<'a> HaloWalker<'a> {
                 child_src,
                 parent_ts,
                 parent_origin,
+                None,
                 canvas_reach_2x,
                 in_layer_blur,
                 depth,
@@ -157,6 +160,7 @@ impl<'a> HaloWalker<'a> {
         source_id: &NodeId,
         parent_ts: Transform2D,
         parent_origin: Option<(f32, f32)>,
+        override_world_ts: Option<Transform2D>,
         canvas_reach_2x: f64,
         in_layer_blur: bool,
         depth: usize,
@@ -176,7 +180,7 @@ impl<'a> HaloWalker<'a> {
         }
         let (world_ts, abs_origin) = resolve_node_world_transform(
             node,
-            self.resolved.world_transforms.get(occ_id).copied(),
+            override_world_ts.or_else(|| self.resolved.world_transforms.get(occ_id).copied()),
             lookup_layout_box(self.resolved, occ_id, node),
             parent_ts,
             parent_origin,
@@ -422,10 +426,22 @@ fn discover_effective_scene_roots(
     roots
 }
 
+#[cfg(test)]
 pub(crate) fn compute_supersample_halo_pad(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     roots: Option<&[(OccurrenceId, NodeId)]>,
+    (scale, kernel): (f32, BlurKernel),
+) -> u32 {
+    compute_supersample_halo_pad_seeded(doc, resolved, roots, None, (scale, kernel))
+}
+
+/// Computes the supersample halo pad, optionally seeding a standalone root with the recorder's world transform.
+pub(crate) fn compute_supersample_halo_pad_seeded(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    roots: Option<&[(OccurrenceId, NodeId)]>,
+    root_seed: Option<(Transform2D, Option<(f32, f32)>)>,
     (scale, kernel): (f32, BlurKernel),
 ) -> u32 {
     if !scale.is_finite() || scale <= 0.0 {
@@ -438,11 +454,16 @@ pub(crate) fn compute_supersample_halo_pad(
     let mut walker = HaloWalker::new(doc, resolved, (eff_scale, kernel));
     match roots {
         Some([(occ_id, source_id)]) => {
+            let (override_ts, parent_origin) = match root_seed {
+                Some((ts, origin)) => (Some(ts), origin),
+                None => (None, None),
+            };
             walker.walk_node(
                 occ_id,
                 source_id,
                 Transform2D::identity(),
-                None,
+                parent_origin,
+                override_ts,
                 0.0,
                 false,
                 0,
@@ -594,6 +615,82 @@ mod tests {
             assert!(
                 pad_uncached >= 28,
                 "expected scaled+rotated pad >= 28, got {pad_uncached}"
+            );
+        });
+    }
+
+    #[test]
+    fn standalone_child_of_scaled_frame_gets_scaled_texture_halo_pad() {
+        let mut size_map = BTreeMap::new();
+        size_map.insert("x".to_owned(), PropertyValue::Float(4.0));
+        size_map.insert("y".to_owned(), PropertyValue::Float(4.0));
+        let mut fields = BTreeMap::new();
+        fields.insert("noiseSize".to_owned(), PropertyValue::Object(size_map));
+        fields.insert("radius".to_owned(), PropertyValue::Float(10.0));
+        fields.insert("clipToShape".to_owned(), PropertyValue::Bool(false));
+        let tex = Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::Exotic {
+                kind: "GRAIN".to_owned(),
+                raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
+            },
+        };
+
+        let mut child = crate::ir::NodeRecord {
+            id: NodeId::new("child"),
+            parent: Some(NodeId::new("frame")),
+            kind: NodeKind::Rectangle,
+            name: "child".to_owned(),
+            width: 40.0,
+            height: 40.0,
+            ..crate::ir::NodeRecord::default()
+        };
+        child.effects.push(tex);
+        let frame = crate::ir::NodeRecord {
+            id: NodeId::new("frame"),
+            kind: NodeKind::Frame,
+            name: "frame".to_owned(),
+            width: 100.0,
+            height: 100.0,
+            transform: Transform2D {
+                m00: 4.0,
+                m11: 4.0,
+                ..Transform2D::identity()
+            },
+            children: vec![NodeId::new("child")],
+            ..crate::ir::NodeRecord::default()
+        };
+        let mut doc = AkDesignDocument::default();
+        doc.pages.push(crate::ir::PageMeta {
+            id: NodeId::new("page"),
+            name: "page".to_owned(),
+            root_children: vec![NodeId::new("frame")],
+            ..crate::ir::PageMeta::default()
+        });
+        doc.nodes.insert(frame.id.clone(), frame);
+        doc.nodes.insert(child.id.clone(), child);
+
+        let resolved = ResolvedView::default();
+        let target = crate::raster::transforms::resolve_standalone_target(
+            &doc,
+            &resolved,
+            &NodeId::new("child"),
+        )
+        .expect("standalone target");
+        let root = [(target.occ.occ_id.clone(), target.occ.source_id.clone())];
+        with_noise_and_texture_enabled(true, || {
+            let pad = compute_supersample_halo_pad_seeded(
+                &doc,
+                &resolved,
+                Some(&root),
+                Some((target.root_world_ts, target.parent_origin)),
+                (1.0, BlurKernel::Tent),
+            );
+            // 4x parent scale * 1.24 * 10 * 2x supersample = 99.2 -> ceil + 2 = 102 -> /2 = 51 px.
+            assert!(
+                pad >= 51,
+                "expected standalone child of 4x frame halo pad >= 51, got {pad}"
             );
         });
     }

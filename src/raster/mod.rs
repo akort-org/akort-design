@@ -267,6 +267,7 @@ impl<'a> Rasterizer<'a> {
             opts.background,
             opts,
             Some(&root_occ),
+            Some((target.root_world_ts, target.parent_origin)),
             || self.record_target(&target, opts),
         )
     }
@@ -370,7 +371,7 @@ impl<'a> Rasterizer<'a> {
 
         let (crop_x, crop_y, crop_w, crop_h) = crop_bounds;
         let background = opts.background.or(page.background);
-        self.render_surface(crop_bounds, background, opts, Some(&ordered), || {
+        self.render_surface(crop_bounds, background, opts, Some(&ordered), None, || {
             display_list::record_page_display_list(
                 self.record_inputs(opts.budget.clone()),
                 &ordered,
@@ -386,11 +387,19 @@ impl<'a> Rasterizer<'a> {
         background: Option<ColorRgba>,
         opts: &RasterOptions,
         roots: Option<&[(OccurrenceId, NodeId)]>,
+        root_seed: Option<(Transform2D, Option<(f32, f32)>)>,
         record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
     ) -> DesignResult<RasterOutput> {
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if opts.backend != RenderBackend::Cpu {
-            return self.render_surface_gpu(crop_bounds, background, opts, roots, record);
+            return self.render_surface_gpu(
+                crop_bounds,
+                background,
+                opts,
+                roots,
+                root_seed,
+                record,
+            );
         }
         let backend_diag = GPU_UNAVAILABLE
             .filter(|_| opts.backend != RenderBackend::Cpu)
@@ -400,6 +409,7 @@ impl<'a> Rasterizer<'a> {
             background,
             opts,
             roots,
+            root_seed,
             ResolvedRenderBackend::Cpu,
             backend_diag,
             record,
@@ -413,6 +423,7 @@ impl<'a> Rasterizer<'a> {
         background: Option<ColorRgba>,
         opts: &RasterOptions,
         roots: Option<&[(OccurrenceId, NodeId)]>,
+        root_seed: Option<(Transform2D, Option<(f32, f32)>)>,
         record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
     ) -> DesignResult<RasterOutput> {
         let (_, _, base_w, base_h) = crop_bounds;
@@ -457,6 +468,7 @@ impl<'a> Rasterizer<'a> {
                     background,
                     opts,
                     roots,
+                    root_seed,
                     ResolvedRenderBackend::Cpu,
                     Some(gpu_fallback_diag(&err.to_string())),
                     || Ok((display_list, recorded)),

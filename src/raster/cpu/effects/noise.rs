@@ -439,6 +439,17 @@ impl CpuTinySkiaBackend<'_> {
                 0
             };
             let entry_bytes = export_bytes.saturating_add(alpha_bytes);
+            // Reserve memo entry before allocating source passes/export so the budget covers the simultaneous peak.
+            let entry_res = self
+                .try_reserve_evicting(entry_bytes)
+                .map_err(|err| match err {
+                    DesignError::LimitExceeded { actual, max, .. } => DesignError::LimitExceeded {
+                        limit: "TEXTURE_SOURCE_MEMO_BYTES",
+                        actual,
+                        max,
+                    },
+                    other => other,
+                })?;
 
             let saved_passes = self.passes;
             let saved_rows = self.visible_rows.take();
@@ -480,17 +491,6 @@ impl CpuTinySkiaBackend<'_> {
             };
             drop(src_arr);
             drop(_src_guards);
-            // Charge memo entry strictly to the request budget; never silently bypass memo to 4^n.
-            let entry_res = self
-                .try_reserve_evicting(entry_bytes)
-                .map_err(|err| match err {
-                    DesignError::LimitExceeded { actual, max, .. } => DesignError::LimitExceeded {
-                        limit: "TEXTURE_SOURCE_MEMO_BYTES",
-                        actual,
-                        max,
-                    },
-                    other => other,
-                })?;
             let entry = Arc::new(CachedTextureSource {
                 src_export,
                 shape_alphas,

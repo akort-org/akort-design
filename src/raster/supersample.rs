@@ -1,21 +1,27 @@
 use tiny_skia::{Pixmap, Transform};
 
 use crate::error::{DesignError, DesignResult};
+#[cfg(test)]
+use crate::ir::{AkDesignDocument, ResolvedView};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, NodeId, OccurrenceId, ResolvedRenderBackend,
-    ResolvedView, cpu_approximation_diag, extend_diagnostics_dedup,
+    CapabilityDiagnostic, ColorRgba, NodeId, OccurrenceId, ResolvedRenderBackend,
+    cpu_approximation_diag, extend_diagnostics_dedup,
 };
 use crate::limits::{MAX_CPU_RENDER_PIXELS, MAX_RENDER_EDGE, RequestMemoryBudget};
 
+#[cfg(test)]
+use super::BlurKernel;
 use super::coverage::Passes;
 use super::cpu::{CpuReplayParams, CpuTinySkiaBackend, TextureSourceMemo};
 use super::display_list::{DisplayList, PaintCmd};
 use super::exact::image_levels::ImageSampling;
 use super::exact::{PASS_BLEND_STEPS, PASS_COUNT, blend_pass, pass_store_table};
+#[cfg(test)]
 use super::halo::compute_supersample_halo_pad;
+use super::halo::compute_supersample_halo_pad_seeded;
 use super::paint::fill_background;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
-use super::{BlurKernel, BlurLook, FigmaRounding, RasterOptions, RasterOutput, Rasterizer};
+use super::{BlurLook, FigmaRounding, RasterOptions, RasterOutput, Rasterizer};
 
 const SS_BASE_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
 const SS_MIN_BAND_CAP_BYTES: usize = 256 * 1024;
@@ -48,6 +54,7 @@ pub(super) struct Bands {
     multi_band: bool,
 }
 
+#[cfg(test)]
 pub(super) fn plan_banded_supersample(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -337,6 +344,7 @@ impl<'a> Rasterizer<'a> {
         background: Option<ColorRgba>,
         opts: &RasterOptions,
         roots: Option<&[(OccurrenceId, NodeId)]>,
+        root_seed: Option<(crate::ir::Transform2D, Option<(f32, f32)>)>,
         backend_used: ResolvedRenderBackend,
         backend_diag: Option<CapabilityDiagnostic>,
         record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
@@ -346,15 +354,14 @@ impl<'a> Rasterizer<'a> {
         let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
 
         let (display_list, recorded_diagnostics) = record()?;
-        let plan = plan_banded_supersample(
+        let pad_2x = compute_supersample_halo_pad_seeded(
             self.doc,
             self.resolved,
             roots,
-            &opts.budget,
-            px_w,
-            px_h,
+            root_seed,
             (scale, opts.look.kernel),
         );
+        let plan = plan_bands(&opts.budget, [px_w, px_h], scale, 2, pad_2x);
 
         let mut scene = Scene {
             backend: CpuTinySkiaBackend::new(self.assets, opts.budget.clone()),
@@ -405,10 +412,11 @@ impl<'a> Rasterizer<'a> {
             SupersamplePlan::Inactive => false,
         };
         if !is_doubled {
-            let pad = compute_supersample_halo_pad(
+            let pad = compute_supersample_halo_pad_seeded(
                 self.doc,
                 self.resolved,
                 roots,
+                root_seed,
                 (scale, opts.look.kernel),
             );
             let plan = plan_bands(&opts.budget, [px_w, px_h], scale, 1, pad);

@@ -28,6 +28,8 @@ pub(crate) enum Isolated {
     List(Box<DisplayList>),
     /// Drawn in closed form by its parent, so the node has no commands of its own.
     InlinedChild,
+    /// Behind an alpha or luminance mask whose source reads the backdrop, so isolation lacks true coverage.
+    BackdropDependentMask,
 }
 
 /// Which part of a recorded display list to turn into an opaque coverage probe.
@@ -360,6 +362,9 @@ impl DisplayList {
         for scope_id in scopes {
             let scope = self.clip_scope_row(scope_id)?;
             let (slice, pop) = self.scope_open_slice(scope_id, scope)?;
+            if self.is_backdrop_dependent_mask(scope, &slice) {
+                return Ok(Isolated::BackdropDependentMask);
+            }
             if slice.start < min_start {
                 return Err(DesignError::Internal(format!(
                     "ancestor scope {} at {}..{} overlaps prior command {min_start}",
@@ -567,12 +572,7 @@ impl DisplayList {
     ) -> DesignResult<ProbeOutcome> {
         let scope = self.clip_scope_row(scope_id)?;
         let (open_slice, pop) = self.scope_open_slice(scope_id, scope)?;
-        if let ClipKind::Mask(kind) = scope.kind
-            && kind != MaskKind::Vector
-            && self.commands[open_slice.start + 1..open_slice.end - 1]
-                .iter()
-                .any(reads_backdrop)
-        {
+        if self.is_backdrop_dependent_mask(scope, &open_slice) {
             let prefix_end =
                 u32::try_from(open_slice.end).map_err(|_| DesignError::LimitExceeded {
                     limit: "DISPLAY_LIST_MAX_COMMANDS",
@@ -593,6 +593,13 @@ impl DisplayList {
         push_white_rect(&mut builder, canvas, Transform2D::identity())?;
         builder.push_cmd(pop)?;
         Ok(ProbeOutcome::List(Box::new(builder.finish())))
+    }
+
+    fn is_backdrop_dependent_mask(&self, scope: &ClipScope, open_slice: &Range<usize>) -> bool {
+        matches!(scope.kind, ClipKind::Mask(kind) if kind != MaskKind::Vector)
+            && self.commands[open_slice.start + 1..open_slice.end - 1]
+                .iter()
+                .any(reads_backdrop)
     }
 
     fn derived_builder(&self, budget: &RequestMemoryBudget) -> DesignResult<DisplayListBuilder> {

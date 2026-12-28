@@ -619,3 +619,33 @@ fn isolate_preserves_stroke_spec_and_booleans() {
     });
     assert_eq!(found, Some(stroke));
 }
+
+#[test]
+fn isolate_behind_backdrop_dependent_mask_returns_typed_unavailable() {
+    let mut parent = frame_node("parent", [0.0, 0.0, 60.0, 60.0], &["mask", "child"]);
+    parent.clips_content = true;
+    let mut mask = rect_node(
+        "mask",
+        [10.0, 10.0, 30.0, 30.0],
+        ColorRgba::new(0.0, 0.0, 0.0, 0.5),
+    );
+    mask.is_mask = true;
+    mask.mask_kind = Some(MaskKind::Luminance);
+    mask.effects = vec![effect(EffectKind::BackgroundBlur { radius: 8.0 })];
+    let child = rect_node(
+        "child",
+        [10.0, 10.0, 30.0, 30.0],
+        ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+    );
+    let list = record_page(vec![parent, mask, child], [0.0, 0.0, 60.0, 60.0]);
+    let budget = RequestMemoryBudget::new(8 * MIB);
+
+    assert!(matches!(
+        list.isolate(id_of(&list, "child"), &budget).unwrap(),
+        Isolated::BackdropDependentMask
+    ));
+    assert!(matches!(
+        list.isolate(id_of(&list, "mask"), &budget).unwrap(),
+        Isolated::List(_)
+    ));
+}

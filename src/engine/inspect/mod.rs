@@ -166,7 +166,15 @@ impl DesignEngine {
             } else {
                 match list.isolate(pid, &budget) {
                     Ok(Isolated::InlinedChild) => {
-                        push_unavailable_diag(&mut diagnostics, row);
+                        push_unavailable_diag(&mut diagnostics, row, "inlined node");
+                        None
+                    }
+                    Ok(Isolated::BackdropDependentMask) => {
+                        push_unavailable_diag(
+                            &mut diagnostics,
+                            row,
+                            "node lies behind a backdrop-dependent mask",
+                        );
                         None
                     }
                     Ok(Isolated::List(iso_list)) => {
@@ -535,14 +543,18 @@ fn find_instance(
     None
 }
 
-fn push_unavailable_diag(diagnostics: &mut Vec<CapabilityDiagnostic>, row: &NodeProvenance) {
+fn push_unavailable_diag(
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    row: &NodeProvenance,
+    reason: &str,
+) {
     extend_diagnostics_dedup(
         diagnostics,
         vec![CapabilityDiagnostic {
             code: DIAG_ELEMENT_UNAVAILABLE.to_owned(),
             node_id: Some(row.node_id.as_str().to_owned()),
             message: format!(
-                "element picture unavailable for inlined node `{}` (occurrence `{}`)",
+                "element picture unavailable for node `{}` (occurrence `{}`): {reason}",
                 row.node_id, row.occurrence_id
             ),
         }],

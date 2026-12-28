@@ -77,3 +77,62 @@ fn element_pngs_stay_charged_in_budget_and_overflow_degrades_with_diagnostic() {
         );
     }
 }
+
+#[test]
+fn element_behind_backdrop_dependent_mask_reports_unavailable_diagnostic() {
+    let src = r##"design "BackdropMaskElement" version=1 {
+  artboard "Board" id="board" x=0 y=0 w=80 h=80 clip=true {
+    rect "White below" id="bg" x=0 y=0 w=80 h=80 fill=#ffffff
+    frame "Group" id="group" x=0 y=0 w=80 h=80 {
+      rect "Mask" id="mask" x=10 y=10 w=20 h=20 fill=#00000080 mask=luminance {
+        backdrop-blur 10
+      }
+      rect "Content" id="content" x=10 y=10 w=20 h=20 fill=#ff0000
+    }
+  }
+}
+"##;
+    let dir = crate::write_akdesign(src);
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let report = engine
+        .inspect_at(
+            "scene.akdesign",
+            Some("board"),
+            &InspectRequest {
+                x: 20.0,
+                y: 20.0,
+                depth: InspectDepth::All,
+                render: RenderRequest {
+                    backend: RenderBackend::Cpu,
+                    ..RenderRequest::default()
+                },
+                ..InspectRequest::default()
+            },
+        )
+        .expect("inspect_at");
+
+    assert!(
+        report.rgba[0] > report.rgba[1],
+        "expected masked red content to tint white bg, got {:?}",
+        report.rgba
+    );
+    let ids: Vec<&str> = report.hits.iter().map(|h| h.node_id.as_str()).collect();
+    assert_eq!(ids, ["content", "bg"]);
+    assert!(
+        report.hits[0].element.is_none(),
+        "element behind backdrop-dependent mask must be None"
+    );
+    assert!(
+        report.diagnostics.iter().any(|d| {
+            d.code == "InspectElementUnavailable"
+                && d.node_id.as_deref() == Some("content")
+                && d.message.contains("backdrop")
+        }),
+        "expected InspectElementUnavailable naming `content` with backdrop reason, got {:?}",
+        report.diagnostics
+    );
+    assert!(
+        report.hits[1].element.is_some(),
+        "background rect not behind mask should still have an element picture"
+    );
+}

@@ -145,6 +145,48 @@ fn color_face_index_changes_fingerprint() {
 }
 
 #[test]
+fn equal_ranking_faces_keep_insertion_order_in_both_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let z_path = dir.path().join("z_first.ttf");
+    let a_path = dir.path().join("a_second.ttf");
+    let bytes_z = minimal_colr_font_bytes();
+    let mut bytes_a = bytes_z.clone();
+    bytes_a.push(0);
+    std::fs::write(&z_path, &bytes_z).unwrap();
+    std::fs::write(&a_path, &bytes_a).unwrap();
+
+    let face_bytes = |fonts: &EmojiFonts| -> Vec<Vec<u8>> {
+        fonts
+            .faces
+            .iter()
+            .map(|face| {
+                face.system
+                    .db()
+                    .with_face_data(face.id, |data, _| data.to_vec())
+                    .unwrap()
+            })
+            .collect()
+    };
+
+    let mut db_za = Database::new();
+    db_za.push_face_info(file_face_info("Same Emoji", 0, z_path.clone()));
+    db_za.push_face_info(file_face_info("Same Emoji", 0, a_path.clone()));
+    let fonts_za = EmojiFonts::from_database(&db_za);
+    assert_eq!(
+        face_bytes(&fonts_za),
+        vec![bytes_z.clone(), bytes_a.clone()]
+    );
+
+    let mut db_az = Database::new();
+    db_az.push_face_info(file_face_info("Same Emoji", 0, a_path));
+    db_az.push_face_info(file_face_info("Same Emoji", 0, z_path));
+    let fonts_az = EmojiFonts::from_database(&db_az);
+    assert_eq!(face_bytes(&fonts_az), vec![bytes_a, bytes_z]);
+
+    assert_ne!(fonts_za.fingerprint, fonts_az.fingerprint);
+}
+
+#[test]
 fn installed_emoji_fingerprint_is_stable_and_cached() {
     let start = Instant::now();
     let first = installed_emoji_fingerprint().unwrap();

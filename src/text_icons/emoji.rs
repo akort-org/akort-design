@@ -1,7 +1,7 @@
 //! Color emoji rendering.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -79,6 +79,12 @@ fn installed_fonts() -> Database {
     Database::new()
 }
 
+struct CachedBytes {
+    bytes: SharedFontData,
+    digest: [u8; 32],
+    len: usize,
+}
+
 struct LoadedColorFace<'a> {
     info: &'a FaceInfo,
     bytes: SharedFontData,
@@ -92,6 +98,31 @@ struct UnreadableFace {
     reason: String,
 }
 
+fn unreadable_reason(info: &FaceInfo) -> String {
+    match &info.source {
+        Source::File(path) => match std::fs::File::open(path) {
+            Ok(_) => match std::fs::metadata(path) {
+                Ok(meta) if meta.is_dir() => "face source is a directory".to_owned(),
+                Ok(_) => "face data could not be read".to_owned(),
+                Err(err) => err.to_string(),
+            },
+            Err(err) => err.to_string(),
+        },
+        _ => "face data could not be read".to_owned(),
+    }
+}
+
+fn load_owned_file(path: &Path) -> Result<CachedBytes, String> {
+    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let len = bytes.len();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    Ok(CachedBytes {
+        bytes: Arc::new(bytes),
+        digest,
+        len,
+    })
+}
+
 /// Color faces in order of preference.
 struct EmojiFonts {
     faces: Vec<EmojiFace>,
@@ -101,96 +132,84 @@ struct EmojiFonts {
 
 impl EmojiFonts {
     fn from_database(db: &Database) -> Self {
-        let mut file_groups: BTreeMap<&Path, Vec<&FaceInfo>> = BTreeMap::new();
-        let mut binary_faces: Vec<(&FaceInfo, &SharedFontData)> = Vec::new();
-        let mut shared_groups: BTreeMap<&Path, (&SharedFontData, Vec<&FaceInfo>)> = BTreeMap::new();
-        for face in db.faces() {
-            match &face.source {
-                Source::Binary(data) => binary_faces.push((face, data)),
-                Source::File(path) => file_groups.entry(path.as_path()).or_default().push(face),
-                Source::SharedFile(path, data) => {
-                    shared_groups
-                        .entry(path.as_path())
-                        .or_insert_with(|| (data, Vec::new()))
-                        .1
-                        .push(face);
-                }
-            }
-        }
-
         let mut color_faces: Vec<LoadedColorFace<'_>> = Vec::new();
         let mut unreadable: Vec<UnreadableFace> = Vec::new();
+        let mut file_cache: HashMap<&Path, Result<CachedBytes, String>> = HashMap::new();
+        let mut shared_cache: HashMap<&Path, CachedBytes> = HashMap::new();
+        let mut binary_digests: HashMap<(usize, usize), [u8; 32]> = HashMap::new();
 
-        for (path, group) in file_groups {
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    let matching: Vec<&FaceInfo> = group
-                        .into_iter()
-                        .filter(|face| has_color_glyphs(&bytes, face.index))
-                        .collect();
-                    if !matching.is_empty() {
-                        let len = bytes.len();
-                        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-                        let shared: SharedFontData = Arc::new(bytes);
-                        for info in matching {
-                            color_faces.push(LoadedColorFace {
-                                info,
-                                bytes: Arc::clone(&shared),
-                                digest,
-                                len,
+        for info in db.faces() {
+            match db.with_face_data(info.id, has_color_glyphs) {
+                Some(false) => continue,
+                None => {
+                    unreadable.push(UnreadableFace {
+                        family: family_name(info).to_owned(),
+                        index: info.index,
+                        reason: unreadable_reason(info),
+                    });
+                    continue;
+                }
+                Some(true) => {}
+            }
+
+            match &info.source {
+                Source::File(path) => {
+                    let entry = file_cache
+                        .entry(path.as_path())
+                        .or_insert_with(|| load_owned_file(path));
+                    match entry {
+                        Ok(cached) => {
+                            if has_color_glyphs((*cached.bytes).as_ref(), info.index) {
+                                color_faces.push(LoadedColorFace {
+                                    info,
+                                    bytes: Arc::clone(&cached.bytes),
+                                    digest: cached.digest,
+                                    len: cached.len,
+                                });
+                            }
+                        }
+                        Err(reason) => {
+                            unreadable.push(UnreadableFace {
+                                family: family_name(info).to_owned(),
+                                index: info.index,
+                                reason: reason.clone(),
                             });
                         }
                     }
                 }
-                Err(err) => {
-                    let reason = err.to_string();
-                    for face in group {
-                        unreadable.push(UnreadableFace {
-                            family: family_name(face).to_owned(),
-                            index: face.index,
-                            reason: reason.clone(),
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut binary_digests: HashMap<(usize, usize), [u8; 32]> = HashMap::new();
-        for (info, data) in binary_faces {
-            let slice = (**data).as_ref();
-            if has_color_glyphs(slice, info.index) {
-                let len = slice.len();
-                let key = (slice.as_ptr() as usize, len);
-                let digest = *binary_digests
-                    .entry(key)
-                    .or_insert_with(|| Sha256::digest(slice).into());
-                color_faces.push(LoadedColorFace {
-                    info,
-                    bytes: Arc::clone(data),
-                    digest,
-                    len,
-                });
-            }
-        }
-
-        for (_, (data, group)) in shared_groups {
-            let slice = (**data).as_ref();
-            let matching: Vec<&FaceInfo> = group
-                .into_iter()
-                .filter(|face| has_color_glyphs(slice, face.index))
-                .collect();
-            if !matching.is_empty() {
-                let bytes = slice.to_vec();
-                let len = bytes.len();
-                let digest: [u8; 32] = Sha256::digest(&bytes).into();
-                let shared: SharedFontData = Arc::new(bytes);
-                for info in matching {
+                Source::Binary(data) => {
+                    let slice = (**data).as_ref();
+                    let len = slice.len();
+                    let key = (slice.as_ptr() as usize, len);
+                    let digest = *binary_digests
+                        .entry(key)
+                        .or_insert_with(|| Sha256::digest(slice).into());
                     color_faces.push(LoadedColorFace {
                         info,
-                        bytes: Arc::clone(&shared),
+                        bytes: Arc::clone(data),
                         digest,
                         len,
                     });
+                }
+                Source::SharedFile(path, data) => {
+                    let cached = shared_cache.entry(path.as_path()).or_insert_with(|| {
+                        let bytes = (**data).as_ref().to_vec();
+                        let len = bytes.len();
+                        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                        CachedBytes {
+                            bytes: Arc::new(bytes),
+                            digest,
+                            len,
+                        }
+                    });
+                    if has_color_glyphs((*cached.bytes).as_ref(), info.index) {
+                        color_faces.push(LoadedColorFace {
+                            info,
+                            bytes: Arc::clone(&cached.bytes),
+                            digest: cached.digest,
+                            len: cached.len,
+                        });
+                    }
                 }
             }
         }

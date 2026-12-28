@@ -160,6 +160,7 @@ pub(super) fn blur_mask_tile(
                 &half,
             )?;
             drop(picture);
+            session.submit_full()?;
         }
         Ok(())
     })();

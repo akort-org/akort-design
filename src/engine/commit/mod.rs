@@ -380,6 +380,39 @@ impl TxManager {
         manifest_precondition: Option<&FilePrecondition>,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<CommitReport> {
+        self.commit_edit_plan_inner(plan, hooks, limits, manifest_precondition, budget, None)
+    }
+
+    /// `check` runs under the exclusive lock, before anything is staged. Its error ends the transaction with nothing written.
+    #[cfg(unix)]
+    pub(crate) fn commit_edit_plan_checked(
+        &self,
+        plan: &EditPlan,
+        limits: &DesignLimits,
+        manifest_precondition: Option<&FilePrecondition>,
+        budget: &RequestMemoryBudget,
+        check: &dyn Fn() -> DesignResult<()>,
+    ) -> DesignResult<CommitReport> {
+        self.commit_edit_plan_inner(
+            plan,
+            &CommitHooks::none(),
+            limits,
+            manifest_precondition,
+            budget,
+            Some(check),
+        )
+    }
+
+    #[cfg(unix)]
+    fn commit_edit_plan_inner(
+        &self,
+        plan: &EditPlan,
+        hooks: &CommitHooks,
+        limits: &DesignLimits,
+        manifest_precondition: Option<&FilePrecondition>,
+        budget: &RequestMemoryBudget,
+        check: Option<&dyn Fn() -> DesignResult<()>>,
+    ) -> DesignResult<CommitReport> {
         let _lock = self.acquire_exclusive_lock()?;
         if let Some(tx_id) = self.first_active_tx_id()? {
             return Err(DesignError::InterruptedTransactionPending { tx_id });
@@ -388,6 +421,9 @@ impl TxManager {
         let effective_limits = limits.clamped_to_hard_ceilings();
         if let Some(precond) = manifest_precondition {
             self.revalidate_manifest_precondition(precond, &effective_limits, &mut buf)?;
+        }
+        if let Some(check) = check {
+            check()?;
         }
         let prepared =
             self.validate_and_prepare_ops_with_limit(plan, &effective_limits, &mut buf)?;
@@ -466,6 +502,18 @@ impl TxManager {
         _limits: &DesignLimits,
         _manifest_precondition: Option<&FilePrecondition>,
         _budget: &RequestMemoryBudget,
+    ) -> DesignResult<CommitReport> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn commit_edit_plan_checked(
+        &self,
+        _plan: &EditPlan,
+        _limits: &DesignLimits,
+        _manifest_precondition: Option<&FilePrecondition>,
+        _budget: &RequestMemoryBudget,
+        _check: &dyn Fn() -> DesignResult<()>,
     ) -> DesignResult<CommitReport> {
         Err(DesignError::UnsupportedPlatformJail)
     }

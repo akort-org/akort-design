@@ -120,7 +120,7 @@ fn move_and_resize_preserve_comments_crlf_and_siblings() {
     assert!(text.contains("/* c1 */ x=35.5 /* c2 */ y=-4 w=80 h=60 fill=#112233\r\n"));
     assert!(text.contains("rect \"B\" id=\"b\" fill=#445566 x=5 y=6 // keep me\r\n"));
     assert!(text.contains("text \"NotSize\" id=\"t\" size=18 w=120 h=24\r\n"));
-    assert!(text.contains("rect \"Shadowed\" id=\"sh\" size=40 w=70 h=30\r\n"));
+    assert!(text.contains("rect \"Shadowed\" id=\"sh\" size=30 w=70\r\n"));
 
     let (eq_text, _) = patch_ok(
         source,

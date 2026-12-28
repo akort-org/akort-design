@@ -395,3 +395,49 @@ fn p1_text_change_composition_and_seeded_random() {
         .document;
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn p2_width_height_size_attribute_order() {
+    let limits = DesignLimits::default();
+    let cases = [
+        (r#"rect id="r" w=5 size=10 h=20"#, 12.0_f32, 11.0_f32, None),
+        (r#"rect id="r" h=20 size=10 w=5"#, 12.0, 11.0, None),
+        (
+            r#"rect id="r" w=5 size=/* keep */ 10 h=20"#,
+            12.0,
+            11.0,
+            Some("/* keep */"),
+        ),
+        (r#"rect id="r" size=40 w=50"#, 70.0, 30.0, None),
+        (r#"rect id="r" size=40 h=50"#, 70.0, 30.0, None),
+    ];
+    for (src, w, h, comment) in cases {
+        let res = patch_source(
+            src,
+            None,
+            &[EditOp::ResizeNode {
+                node: id("r"),
+                width: w,
+                height: h,
+            }],
+            &limits,
+        )
+        .unwrap_or_else(|e| panic!("patch_source failed on `{src}`: {e:?}"));
+        let SourcePatch::Patched { text, changes } = res else {
+            panic!("expected Patched for `{src}`, got {res:?}");
+        };
+        assert_reconstructs(src, &text, &changes);
+        if let Some(c) = comment {
+            assert!(text.contains(c), "comment `{c}` missing in `{text}`");
+        }
+        let doc = parse_source_with_limits(&text, None, ParseMode::LosslessImport, &limits)
+            .expect("parse")
+            .document;
+        let rec = &doc.nodes[&id("r")];
+        assert_eq!(
+            (rec.width, rec.height),
+            (w, h),
+            "wrong dims for `{src}` -> `{text}`"
+        );
+    }
+}

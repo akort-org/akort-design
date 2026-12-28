@@ -193,10 +193,11 @@ fn plan_resize(
     let mut edits = Vec::new();
     let mut inserts = String::new();
 
-    if let Some((size_idx, size_attr)) = last_size
-        && last_w.is_none_or(|(wi, _)| size_idx > wi)
-        && last_h.is_none_or(|(hi, _)| size_idx > hi)
-    {
+    let size_controls_w = last_size.is_some_and(|(si, _)| last_w.is_none_or(|(wi, _)| si > wi));
+    let size_controls_h = last_size.is_some_and(|(si, _)| last_h.is_none_or(|(hi, _)| si > hi));
+
+    if size_controls_w && size_controls_h {
+        let (_, size_attr) = last_size.ok_or(EditRefusal::NodeNotFound)?;
         if normalize_f32(width) == normalize_f32(height) {
             edits.push(TextChange {
                 range: size_attr.value.clone(),
@@ -220,8 +221,19 @@ fn plan_resize(
         return Ok(plain_plan(edits));
     }
 
-    for (found, key, val) in [(last_w, "w", w_fmt), (last_h, "h", h_fmt)] {
-        if let Some((_, attr)) = found {
+    let eff_w = if size_controls_w {
+        last_size.map(|(_, a)| a)
+    } else {
+        last_w.map(|(_, a)| a)
+    };
+    let eff_h = if size_controls_h {
+        last_size.map(|(_, a)| a)
+    } else {
+        last_h.map(|(_, a)| a)
+    };
+
+    for (found, key, val) in [(eff_w, "w", w_fmt), (eff_h, "h", h_fmt)] {
+        if let Some(attr) = found {
             edits.push(TextChange {
                 range: attr.value.clone(),
                 inserted: val,

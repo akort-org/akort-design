@@ -290,7 +290,7 @@ fn incomplete_dependency_trace_stops_edit_with_reason() {
     };
     let patched = BTreeMap::new();
 
-    let err = relink_and_trace(&bad_fs, "akdesign.toml", &patched, &peeked, &budget)
+    let err = relink_and_trace(&bad_fs, "akdesign.toml", &[], &patched, &peeked, &budget)
         .expect_err("incomplete trace must fail loudly");
 
     assert!(
@@ -397,4 +397,54 @@ fn patched_fs_rejects_writes_and_respects_size_limits() {
             .expect("stream")
             .is_none()
     );
+}
+
+#[test]
+fn concurrent_workspace_growth_before_commit_lock_fails_limit_check() {
+    let dir = TempDir::new().expect("tempdir");
+    let input =
+        r#"design "Cap" version=1 { artboard id="root" w=16 h=16 { text "a" id="t" w=16 h=16 } }"#;
+    fs::write(dir.path().join("main.akdesign"), input).expect("write main");
+    let engine = DesignEngine::with_config(
+        dir.path(),
+        crate::engine::DesignEngineConfig {
+            limits: DesignLimits {
+                max_project_total_bytes: 200,
+                ..DesignLimits::default()
+            },
+            ..crate::engine::DesignEngineConfig::default()
+        },
+    )
+    .expect("engine");
+    let extra = dir.path().join("extra.txt");
+
+    let res = with_before_commit_hook(
+        move || {
+            fs::write(extra, vec![b'z'; 120]).expect("concurrent write");
+        },
+        || {
+            engine.apply_edits(
+                "main.akdesign",
+                &[EditOp::SetText {
+                    node: NodeId::new("t"),
+                    content: "longer text".to_owned(),
+                }],
+            )
+        },
+    );
+    assert!(
+        matches!(
+            res,
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_TOTAL_BYTES",
+                ..
+            })
+        ),
+        "expected LimitExceeded under commit lock, got: {res:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("main.akdesign")).expect("unchanged"),
+        input
+    );
+    assert_no_pending_tx(dir.path());
 }

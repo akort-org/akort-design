@@ -445,14 +445,27 @@ impl DesignEngine {
         &self,
         limits: &DesignLimits,
     ) -> DesignResult<BTreeMap<String, FileDigest>> {
+        self.collect_workspace_census(limits, None)
+    }
+
+    pub(super) fn collect_workspace_census(
+        &self,
+        limits: &DesignLimits,
+        overrides: Option<&BTreeMap<&str, u64>>,
+    ) -> DesignResult<BTreeMap<String, FileDigest>> {
         let limits = limits.clamped_to_hard_ceilings();
-        let max_files = limits.max_project_files;
-        let max_total_bytes = limits.max_project_total_bytes as u64;
-        let mut digests = BTreeMap::new();
-        let mut visited_dirs = BTreeSet::new();
+        let (max_files, max_bytes) = (
+            limits.max_project_files,
+            limits.max_project_total_bytes as u64,
+        );
+        let (mut digests, mut visited_dirs) = (BTreeMap::new(), BTreeSet::new());
         let mut stack = vec![String::new()];
-        let mut total_files: usize = 0;
-        let mut total_bytes: u64 = 0;
+        let (mut total_files, mut total_bytes) = (0usize, 0u64);
+        let check = |limit, actual, max| {
+            (actual <= max)
+                .then_some(())
+                .ok_or(DesignError::LimitExceeded { limit, actual, max })
+        };
 
         while let Some(dir) = stack.pop() {
             if !visited_dirs.insert(dir.clone()) {
@@ -470,46 +483,35 @@ impl DesignEngine {
                     }
                     continue;
                 }
-                if let Some((parent, _)) = entry.rel_path.rsplit_once('/')
-                    && is_ignored_dir(parent)
+                let p = entry.rel_path.as_str();
+                if p.rsplit_once('/').is_some_and(|(d, _)| is_ignored_dir(d))
+                    || p == PROJECT_GITIGNORE
+                    || digests.contains_key(p)
                 {
                     continue;
                 }
-                if entry.rel_path == PROJECT_GITIGNORE || digests.contains_key(&entry.rel_path) {
-                    continue;
-                }
                 let next_files = total_files.saturating_add(1);
-                if next_files > max_files {
-                    return Err(DesignError::LimitExceeded {
-                        limit: "MAX_PROJECT_FILES",
-                        actual: next_files as u64,
-                        max: max_files as u64,
-                    });
-                }
-                if is_streamed_digest_path(&entry.rel_path) {
-                    match self.fs.stat_digest_streamed(&entry.rel_path) {
-                        Ok(digest) => {
-                            total_files = next_files;
-                            digests.insert(entry.rel_path, digest);
-                        }
-                        Err(DesignError::NotFound(_)) => {}
-                        Err(err) => return Err(err),
-                    }
-                    continue;
-                }
-                let remaining = max_total_bytes.saturating_sub(total_bytes) as usize;
-                match self.fs.stat_digest_with_limit(&entry.rel_path, remaining) {
+                check("MAX_PROJECT_FILES", next_files as u64, max_files as u64)?;
+                let streamed = is_streamed_digest_path(p);
+                let stat_res = if let Some(&len) = overrides.and_then(|ov| ov.get(p)) {
+                    Ok(FileDigest {
+                        len,
+                        mtime_nanos: 0,
+                        sha256: String::new(),
+                    })
+                } else if streamed {
+                    self.fs.stat_digest_streamed(p)
+                } else {
+                    self.fs
+                        .stat_digest_with_limit(p, max_bytes.saturating_sub(total_bytes) as usize)
+                };
+                match stat_res {
                     Ok(digest) => {
-                        let next_total = total_bytes.saturating_add(digest.len);
-                        if next_total > max_total_bytes {
-                            return Err(DesignError::LimitExceeded {
-                                limit: "MAX_PROJECT_TOTAL_BYTES",
-                                actual: next_total,
-                                max: max_total_bytes,
-                            });
+                        if !streamed {
+                            total_bytes = total_bytes.saturating_add(digest.len);
+                            check("MAX_PROJECT_TOTAL_BYTES", total_bytes, max_bytes)?;
                         }
                         total_files = next_files;
-                        total_bytes = next_total;
                         digests.insert(entry.rel_path, digest);
                     }
                     Err(DesignError::NotFound(_)) => continue,
@@ -521,14 +523,27 @@ impl DesignEngine {
                         return Err(DesignError::LimitExceeded {
                             limit: "MAX_PROJECT_TOTAL_BYTES",
                             actual: total_bytes.saturating_add(actual),
-                            max: max_total_bytes,
+                            max: max_bytes,
                         });
                     }
                     Err(err) => return Err(err),
                 }
             }
         }
-
+        for (&path, &len) in overrides.into_iter().flatten() {
+            if is_ignored_digest_path(path)
+                || path == PROJECT_GITIGNORE
+                || digests.contains_key(path)
+            {
+                continue;
+            }
+            total_files = total_files.saturating_add(1);
+            check("MAX_PROJECT_FILES", total_files as u64, max_files as u64)?;
+            if !is_streamed_digest_path(path) {
+                total_bytes = total_bytes.saturating_add(len);
+                check("MAX_PROJECT_TOTAL_BYTES", total_bytes, max_bytes)?;
+            }
+        }
         Ok(digests)
     }
 

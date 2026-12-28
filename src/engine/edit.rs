@@ -1,19 +1,22 @@
 //! Edits of authored source, verified by re-linking and committed to the workspace.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::edit::{EditOp, EditRefusal, SourcePatch, patch_source};
+use crate::edit::{EditOp, EditRefusal, FillValue, OverrideEdit, SourcePatch, patch_source};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{DirEntryMeta, FileDigest, FileSection, WorkspaceFs};
-use crate::ir::{EditPlan, FilePrecondition, NodeId, ParseMode, PlannedFileWrite};
+use crate::ir::{
+    AkDesignDocument, EditPlan, FilePrecondition, NodeId, ParseMode, PlannedFileWrite, ThemeOverlay,
+};
 use crate::lang::AkDesignParser;
 use crate::limits::{DesignLimits, HARD_MAX_PROJECT_TOTAL_BYTES, RequestMemoryBudget};
 use crate::linker::{
     LinkedProject, PeekedManifestSnapshot, link_project_with_limits,
     load_project_graph_with_limits, sha256_hex,
 };
+use crate::variables::resolve::resolve_document_bindings_with_limits;
 
 use super::cache::deps::{Dependency, TracedFs, first_change};
 use super::load::is_fig_path;
@@ -73,6 +76,13 @@ impl DesignEngine {
                     "dependency `{changed_path}` changed before commit"
                 )));
             }
+            let planned_lens: BTreeMap<&str, u64> = prepared
+                .plan
+                .writes
+                .iter()
+                .map(|w| (w.rel_path.as_str(), w.planned_len()))
+                .collect();
+            self.collect_workspace_census(&prepared.peeked.effective_limits, Some(&planned_lens))?;
             Ok(())
         };
 
@@ -170,11 +180,11 @@ impl DesignEngine {
             }
 
             let fs = self.fs_for_limits(&peeked.effective_limits)?;
-            let observed = match relink_and_trace(&fs, file, &patched_texts, &peeked, &eff_budget)?
-            {
-                Ok(observed) => observed,
-                Err(reason) => return Ok(PrepareResult::Refused { op: 0, reason }),
-            };
+            let observed =
+                match relink_and_trace(&fs, file, ops, &patched_texts, &peeked, &eff_budget)? {
+                    Ok(observed) => observed,
+                    Err(reason) => return Ok(PrepareResult::Refused { op: 0, reason }),
+                };
 
             let unchanged_deps: Vec<Dependency> = observed
                 .into_iter()
@@ -270,6 +280,7 @@ fn resolve_token_module(
 fn relink_and_trace(
     fs: &dyn WorkspaceFs,
     file: &str,
+    ops: &[EditOp],
     patched_texts: &BTreeMap<String, String>,
     peeked: &PeekedManifestSnapshot,
     eff_budget: &RequestMemoryBudget,
@@ -298,13 +309,80 @@ fn relink_and_trace(
             incomplete.reason
         ))
     })?;
-    if let Err(err) = link_project_with_limits(re_graph, &peeked.effective_limits) {
+    let linked = match link_project_with_limits(re_graph, &peeked.effective_limits) {
+        Ok(linked) => linked,
+        Err(err) if is_project_break_error(&err) => {
+            return Ok(Err(EditRefusal::BreaksProject(err.to_string())));
+        }
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = verify_resolved_tokens(&linked.document, ops, &peeked.effective_limits) {
         if is_project_break_error(&err) {
             return Ok(Err(EditRefusal::BreaksProject(err.to_string())));
         }
         return Err(err);
     }
     Ok(Ok(observed))
+}
+
+/// Resolves the patched document for every affected token collection and its modes (plus default bindings when a fill/override binds a token).
+fn verify_resolved_tokens(
+    doc: &AkDesignDocument,
+    ops: &[EditOp],
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let mut affected: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut binds_token = false;
+    for op in ops {
+        match op {
+            EditOp::SetToken {
+                collection, mode, ..
+            } => {
+                let modes = affected.entry(collection.as_str()).or_default();
+                if let Some(m) = mode {
+                    modes.insert(m.clone());
+                }
+            }
+            EditOp::SetFill {
+                value: FillValue::Token(_),
+                ..
+            }
+            | EditOp::SetOverride {
+                value: OverrideEdit::Fill(FillValue::Token(_)),
+                ..
+            } => {
+                binds_token = true;
+            }
+            _ => {}
+        }
+    }
+    if affected.is_empty() && !binds_token {
+        return Ok(());
+    }
+
+    resolve_document_bindings_with_limits(doc, None, limits)?;
+    for (col_name, mut modes) in affected {
+        let Some(col) = doc.collections.get(col_name) else {
+            continue;
+        };
+        for m in &col.modes {
+            modes.insert(m.name.clone());
+        }
+        for var in col.variables.values() {
+            for m in var.values_by_mode.keys() {
+                modes.insert(m.clone());
+            }
+        }
+        modes.remove(&col.default_mode);
+        for mode_name in modes {
+            let overlay = ThemeOverlay {
+                active_modes: BTreeMap::from([(col_name.to_owned(), mode_name)]),
+                ..ThemeOverlay::default()
+            };
+            resolve_document_bindings_with_limits(doc, Some(&overlay), limits)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_project_break_error(err: &DesignError) -> bool {

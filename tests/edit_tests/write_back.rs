@@ -4,10 +4,11 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use akort_design::edit::{EditOp, EditRefusal, FillValue, OverrideEdit};
-use akort_design::engine::DesignEngine;
 use akort_design::engine::edit::EditOutcome;
+use akort_design::engine::{DesignEngine, DesignEngineConfig, RenderRequest};
 use akort_design::error::DesignError;
 use akort_design::ir::{ColorRgba, NodeId, VariableValue};
+use akort_design::limits::DesignLimits;
 
 fn write_file(root: &Path, rel: &str, contents: &[u8]) {
     let full = root.join(rel);
@@ -507,4 +508,153 @@ fn fig_file_is_refused_with_validation_error() {
         matches!(err, DesignError::Validation(ref msg) if msg.contains("source.fig")),
         "expected Validation error mentioning source.fig, got: {err:?}"
     );
+}
+
+#[test]
+fn p1_token_alias_cycles_and_broken_resolution_refused_as_breaks_project() {
+    let dir = TempDir::new().expect("tempdir");
+    let input = concat!(
+        "design \"Cycle\" version=1 {\n",
+        "  tokens Palette modes=[light, dark] default=light {\n",
+        "    color a = #ff0000 dark=#aa0000\n",
+        "    color b = #00ff00 dark=$a\n",
+        "    float gap = 8\n",
+        "  }\n",
+        "  artboard \"Root\" id=\"root\" w=16 h=16 fill=$a\n",
+        "}\n",
+    );
+    write_file(dir.path(), "main.akdesign", input.as_bytes());
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let before_sha = engine
+        .render_direct("main.akdesign", Some("root"), &RenderRequest::default())
+        .expect("initial render")
+        .output
+        .png_sha256;
+
+    let bad_ops = [
+        // Self-alias cycle in default mode.
+        EditOp::SetToken {
+            collection: "Palette".to_owned(),
+            name: "a".to_owned(),
+            mode: None,
+            value: VariableValue::Alias {
+                collection: "Palette".to_owned(),
+                name: "a".to_owned(),
+            },
+        },
+        // Two-hop cycle in non-default mode (`dark`: a -> b -> a).
+        EditOp::SetToken {
+            collection: "Palette".to_owned(),
+            name: "a".to_owned(),
+            mode: Some("dark".to_owned()),
+            value: VariableValue::Alias {
+                collection: "Palette".to_owned(),
+                name: "b".to_owned(),
+            },
+        },
+        // Alias to non-existent token.
+        EditOp::SetToken {
+            collection: "Palette".to_owned(),
+            name: "a".to_owned(),
+            mode: None,
+            value: VariableValue::Alias {
+                collection: "Palette".to_owned(),
+                name: "missing".to_owned(),
+            },
+        },
+        // Type-mismatched alias (color -> float).
+        EditOp::SetToken {
+            collection: "Palette".to_owned(),
+            name: "a".to_owned(),
+            mode: None,
+            value: VariableValue::Alias {
+                collection: "Palette".to_owned(),
+                name: "gap".to_owned(),
+            },
+        },
+        // Fill bound to a float token.
+        EditOp::SetFill {
+            node: id("root"),
+            index: 0,
+            value: FillValue::Token("gap".to_owned()),
+        },
+    ];
+
+    for op in bad_ops {
+        let (idx, reason) = expect_refused(
+            engine
+                .apply_edits("main.akdesign", &[op.clone()])
+                .expect("apply_edits returns Ok(Refused)"),
+        );
+        assert_eq!(idx, 0, "op={op:?}");
+        assert!(
+            matches!(reason, EditRefusal::BreaksProject(_)),
+            "expected BreaksProject for {op:?}, got {reason:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.akdesign")).expect("read"),
+            input
+        );
+    }
+
+    let after_sha = engine
+        .render_direct("main.akdesign", Some("root"), &RenderRequest::default())
+        .expect("render still succeeds")
+        .output
+        .png_sha256;
+    assert_eq!(after_sha, before_sha);
+}
+
+#[test]
+fn p1_edit_growing_workspace_past_byte_limit_is_rejected() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = DesignEngine::with_config(
+        dir.path(),
+        DesignEngineConfig {
+            limits: DesignLimits {
+                max_project_total_bytes: 256,
+                ..DesignLimits::default()
+            },
+            ..DesignEngineConfig::default()
+        },
+    )
+    .expect("engine");
+    let input = r#"design "Example" version=1 { artboard id="root" w=16 h=16 { text "a" id="t" w=16 h=16 } }"#;
+    write_file(dir.path(), "main.akdesign", input.as_bytes());
+    write_file(dir.path(), "notes.txt", &vec![b'x'; 160]);
+
+    let before_sha = engine
+        .render_direct("main.akdesign", Some("root"), &RenderRequest::default())
+        .expect("before render")
+        .output
+        .png_sha256;
+
+    let op = EditOp::SetText {
+        node: id("t"),
+        content: "a sufficiently long edit to exceed the workspace budget".to_owned(),
+    };
+    let err = engine
+        .apply_edits("main.akdesign", &[op])
+        .expect_err("workspace byte limit must reject edit");
+    assert!(
+        matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_TOTAL_BYTES",
+                actual,
+                max: 256,
+            } if actual > 256
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("main.akdesign")).expect("unchanged"),
+        input
+    );
+    let after_sha = engine
+        .render_direct("main.akdesign", Some("root"), &RenderRequest::default())
+        .expect("after render still works")
+        .output
+        .png_sha256;
+    assert_eq!(after_sha, before_sha);
 }

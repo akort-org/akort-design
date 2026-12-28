@@ -11,24 +11,30 @@ use crate::ir::{
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::raster::frame::FrameTap;
 use crate::raster::{RasterOptions, RasterOutput, Rasterizer};
 use crate::traits::{ParitySession, RenderAndCompare};
 
-use super::filter::{render_target_from_rasterizer, validate_render_request};
-use super::load::is_fig_path;
+use super::filter::draw_target_from_rasterizer;
 use super::render_session::validate_compared_target;
 use super::{
     CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, ListCacheStatus, RenderRequest,
     RenderResult, RenderedPngPayload, enforce_render_limits_before_raster, into_png_payload,
 };
 
+pub(super) struct RasterizedFrame {
+    pub(super) output: RasterOutput,
+    pub(super) is_budget_bound: bool,
+}
+
 impl DesignEngine {
     /// Renders `file` (or `node_id`, defaulting to the first page) under `req`.
     ///
-    /// For `.akdesign` inputs, compiles to the `.fig` cache first and re-imports for rasterization;
-    /// for `.fig` inputs, delegates to [`Self::render_direct`]. Under [`crate::ir::RenderBackend::Auto`],
-    /// falls back to CPU with a `"GpuFallbackToCpu"` diagnostic if GPU is unavailable or fails on a
-    /// CPU-sized surface.
+    /// Uses the display-list cache when `req.list_cache` is [`crate::engine::ListCacheMode::ReadWrite`],
+    /// replaying a verified hit without parsing, decoding, layout, shaping, or recording, and storing
+    /// a safe cold render. For `.akdesign` inputs, cold runs compile to the `.fig` cache first and
+    /// re-import for rasterization. Under [`crate::ir::RenderBackend::Auto`], falls back to CPU with
+    /// a `"GpuFallbackToCpu"` diagnostic if GPU is unavailable or fails on a CPU-sized surface.
     ///
     /// # Errors
     /// Returns [`DesignError::InvalidParams`] for non-positive/non-finite `scale` or `max_edge == Some(0)`,
@@ -41,10 +47,13 @@ impl DesignEngine {
         node_id: Option<&str>,
         req: &RenderRequest,
     ) -> DesignResult<RenderResult> {
-        self.render_inner(file, node_id, req, None)
+        Ok(self.draw(file, node_id, req, None, false)?.result)
     }
 
     /// Same as [`Self::render`], charging allocations to caller-provided `budget`.
+    ///
+    /// Always keeps the display-list cache [`ListCacheStatus::Off`] regardless of `req.list_cache`,
+    /// because another holder of `budget` can change available memory concurrently.
     ///
     /// # Errors
     /// Returns [`DesignError::LimitExceeded`] if `budget` exceeds [`crate::limits::MAX_PEAK_REQUEST_BYTES`]
@@ -57,43 +66,7 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
     ) -> DesignResult<RenderResult> {
         enforce_budget_ceiling(budget)?;
-        self.render_inner(file, node_id, req, Some(budget))
-    }
-
-    fn render_inner(
-        &self,
-        file: &str,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: Option<&RequestMemoryBudget>,
-    ) -> DesignResult<RenderResult> {
-        if is_fig_path(file) {
-            return self.render_direct_inner(file, node_id, req, budget);
-        }
-        let (compiled, section, effective_limits, effective_budget) =
-            self.tx.with_read_lock(|| {
-                let peeked = self.peek_manifest_under_fence()?;
-                let effective_budget = Self::effective_budget(budget, &peeked.effective_limits);
-                validate_render_request(req)?;
-                let compiled = self.compile_fig_artifact_with_peeked(
-                    file,
-                    req.overlay.as_ref(),
-                    req.viewport.as_ref(),
-                    &effective_budget,
-                    &peeked,
-                )?;
-                let section =
-                    self.open_compiled_fig_section(&compiled.artifact, &peeked.effective_limits)?;
-                Ok((compiled, section, peeked.effective_limits, effective_budget))
-            })?;
-        self.render_from_compiled_fig_section_with_limits(
-            compiled,
-            &section,
-            node_id,
-            req,
-            &effective_budget,
-            &effective_limits,
-        )
+        Ok(self.draw(file, node_id, req, Some(budget), false)?.result)
     }
 
     /// Renders `file` (or `node_id`) directly from linked `.akdesign` or streamed `.fig` without writing an intermediate compiled `.fig` cache entry.
@@ -161,7 +134,7 @@ impl DesignEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_doc_to_raster_output_with_limits(
+    pub(super) fn draw_doc_with_limits(
         &self,
         doc: &AkDesignDocument,
         assets: AssetStore,
@@ -170,7 +143,8 @@ impl DesignEngine {
         req: &RenderRequest,
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
-    ) -> DesignResult<RasterOutput> {
+        tap: Option<&mut dyn FrameTap>,
+    ) -> DesignResult<(RasterizedFrame, WorkspaceAssetStore)> {
         let limits = limits.clamped_to_hard_ceilings();
         // Without a node the raster draws the first page.
         let target = node_id.or_else(|| doc.pages.first().map(|page| page.id.as_str()));
@@ -182,11 +156,31 @@ impl DesignEngine {
             target.as_ref().map(std::slice::from_ref),
         )?;
         let assets = WorkspaceAssetStore::from_asset_store(assets);
-        self.rasterize_resolved_with_limits(doc, &resolved, &assets, node_id, req, budget, &limits)
+        let frame = self.draw_resolved_with_limits(
+            doc, &resolved, &assets, node_id, req, budget, &limits, tap,
+        )?;
+        Ok((frame, assets))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn rasterize_resolved_with_limits(
+    fn render_doc_to_raster_output_with_limits(
+        &self,
+        doc: &AkDesignDocument,
+        assets: AssetStore,
+        overlay: Option<&ThemeOverlay>,
+        node_id: Option<&str>,
+        req: &RenderRequest,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<RasterOutput> {
+        Ok(self
+            .draw_doc_with_limits(doc, assets, overlay, node_id, req, budget, limits, None)?
+            .0
+            .output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_resolved_with_limits(
         &self,
         doc: &AkDesignDocument,
         resolved: &ResolvedView,
@@ -195,7 +189,8 @@ impl DesignEngine {
         req: &RenderRequest,
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
-    ) -> DesignResult<RasterOutput> {
+        tap: Option<&mut dyn FrameTap>,
+    ) -> DesignResult<RasterizedFrame> {
         let effective_limits = limits.clamped_to_hard_ceilings();
         let effective_budget = Self::effective_budget(Some(budget), &effective_limits);
         let assets = asset_store.as_asset_store();
@@ -224,14 +219,44 @@ impl DesignEngine {
             rounding: req.rounding,
             look: req.look,
         };
-        let mut output = render_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts)?;
+        let drawn = draw_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts, tap)?;
+        let is_budget_bound = drawn.is_budget_bound;
+        let mut output = drawn.into_output(&opts.budget)?;
         let fonts = self.shaper.font_diagnostics().to_vec();
         extend_diagnostics_dedup(&mut output.diagnostics, fonts);
         // Reopening re-checks each file identity, in case a decoder hid a mid-render change.
         for source in assets.lazy_sources.values() {
             source.open()?;
         }
-        Ok(output)
+        Ok(RasterizedFrame {
+            output,
+            is_budget_bound,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rasterize_resolved_with_limits(
+        &self,
+        doc: &AkDesignDocument,
+        resolved: &ResolvedView,
+        asset_store: &WorkspaceAssetStore,
+        node_id: Option<&str>,
+        req: &RenderRequest,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<RasterOutput> {
+        Ok(self
+            .draw_resolved_with_limits(
+                doc,
+                resolved,
+                asset_store,
+                node_id,
+                req,
+                budget,
+                limits,
+                None,
+            )?
+            .output)
     }
 
     pub(super) fn render_compiled_fig_to_png_payload_with_limits(
@@ -306,23 +331,6 @@ impl DesignEngine {
             )));
         }
         Ok(section)
-    }
-
-    fn render_from_compiled_fig_section_with_limits(
-        &self,
-        compiled: CompiledFig,
-        section: &FileSection,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-        limits: &DesignLimits,
-    ) -> DesignResult<RenderResult> {
-        let targets = node_id.as_ref().map(std::slice::from_ref);
-        let scope = RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());
-        let source = FigImportSource::File(section);
-        let mut imported = import_fig_for_render(source, scope, budget, limits)?;
-        imported.0.mark_compiled_from_akdesign();
-        self.render_imported_fig_with_limits(compiled, imported, node_id, req, budget, limits)
     }
 
     fn render_imported_fig_with_limits(

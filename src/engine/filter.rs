@@ -7,8 +7,10 @@ use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, LintSeverity, McpContentBlock, NodeId, OccurrenceId,
     ResolvedView, SplitProject, ThemeOverlay, ViewportSpec,
 };
+use crate::limits::DesignLimits;
 use crate::lint::{LintPreset, LintReport, OverlapAnalysis};
-use crate::raster::{RasterOptions, RasterOutput, Rasterizer};
+use crate::raster::frame::{DrawnFrame, FrameHead, FrameTap};
+use crate::raster::{PixelLimit, RasterOptions, Rasterizer, pixel_limit};
 use crate::scene::subtree_ids;
 
 use super::RenderRequest;
@@ -25,6 +27,44 @@ pub(super) fn validate_render_request(req: &RenderRequest) -> DesignResult<()> {
             "render `max_edge` must be > 0".to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Enforces surface-edge and pixel limits on a cached frame identically to `enforce_render_limits_before_raster`.
+pub(super) fn enforce_frame_surface_limits(
+    head: FrameHead,
+    req: &RenderRequest,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let limits = limits.clamped_to_hard_ceilings();
+    if !req.scale.is_finite() || req.scale <= 0.0 {
+        return Err(DesignError::InvalidParams(format!(
+            "invalid raster scale {}: expected finite positive number",
+            req.scale
+        )));
+    }
+    let (px_w, px_h, _) = head.surface_size(&RasterOptions {
+        scale: req.scale,
+        max_edge: req.max_edge,
+        ..RasterOptions::default()
+    })?;
+    if px_w > limits.max_render_edge || px_h > limits.max_render_edge {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_RENDER_EDGE",
+            actual: u64::from(px_w.max(px_h)),
+            max: u64::from(limits.max_render_edge),
+        });
+    }
+    let of_backend = pixel_limit(req.backend);
+    let limit = if limits.max_render_pixels < of_backend.max {
+        PixelLimit {
+            max: limits.max_render_pixels,
+            ..PixelLimit::GPU
+        }
+    } else {
+        of_backend
+    };
+    limit.check([px_w, px_h])?;
     Ok(())
 }
 
@@ -95,21 +135,22 @@ pub(super) fn resolve_split_project_node_id(project: &SplitProject, raw_id: &str
     direct
 }
 
-pub(super) fn render_target_from_rasterizer(
+pub(super) fn draw_target_from_rasterizer(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     rasterizer: &Rasterizer<'_>,
     node_id: Option<&str>,
     opts: &RasterOptions,
-) -> DesignResult<RasterOutput> {
+    tap: Option<&mut dyn FrameTap>,
+) -> DesignResult<DrawnFrame> {
     if let Some(raw) = node_id {
         let target_id = resolve_target_node_id(doc, resolved, raw)?;
-        rasterizer.render_node(&target_id, opts)
+        rasterizer.draw(&target_id, opts, tap)
     } else {
         let first_page = doc.pages.first().ok_or_else(|| {
             DesignError::NotFound("document contains no pages to render".to_owned())
         })?;
-        rasterizer.render_page(&first_page.id, opts)
+        rasterizer.draw(&first_page.id, opts, tap)
     }
 }
 

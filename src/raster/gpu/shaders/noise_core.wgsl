@@ -82,20 +82,16 @@ fn normalize_exact(vx: f32, vy: f32) -> vec2<f32> {
     return vec2<f32>(scale_exact(vx, len), scale_exact(vy, len));
 }
 
-fn two_prod(a: f32, b: f32) -> vec2<f32> {
-    let p = unfused1(a * b);
-    let ca = unfused1(SPLIT_F32 * a);
-    let a_hi = unfused1(ca - unfused1(ca - a));
-    let a_lo = unfused1(a - a_hi);
-    let cb = unfused1(SPLIT_F32 * b);
-    let b_hi = unfused1(cb - unfused1(cb - b));
-    let b_lo = unfused1(b - b_hi);
-    let t0 = unfused1(unfused1(a_hi * b_hi) - p);
-    let t1 = unfused1(t0 + unfused1(a_hi * b_lo));
-    let t2 = unfused1(t1 + unfused1(a_lo * b_hi));
-    let err = unfused1(t2 + unfused1(a_lo * b_lo));
-    return vec2<f32>(p, err);
-}
+const DOT_U_Y_HI: f32 = 78.21875;
+const DOT_U_Y_LO: f32 = 0.014251709;
+const NEG_PI_5DEC_HI: f32 = -3.1416016;
+const NEG_PI_5DEC_LO: f32 = 1.1444092e-5;
+const M_U_HI: f32 = 438.5;
+const M_U_LO: f32 = 0.045288086;
+const DOT_X_Y_HI: f32 = 78.21875;
+const DOT_X_Y_LO: f32 = 0.011253357;
+const DOT_Y_Y_HI: f32 = 31.210938;
+const DOT_Y_Y_LO: f32 = -0.0009384155;
 
 fn two_sum(a: f32, b: f32) -> vec2<f32> {
     let s = unfused1(a + b);
@@ -104,10 +100,17 @@ fn two_sum(a: f32, b: f32) -> vec2<f32> {
     return vec2<f32>(s, err);
 }
 
-fn fma_exact(a: f32, b: f32, c: f32) -> f32 {
-    let p = two_prod(a, b);
-    let s = two_sum(p.x, c);
-    return unfused1(s.x + unfused1(s.y + p.y));
+fn fma_const(a: f32, a_hi: f32, a_lo: f32, b: f32, c: f32) -> f32 {
+    let p = unfused1(a * b);
+    let cb = unfused1(SPLIT_F32 * b);
+    let b_hi = unfused1(cb - unfused1(cb - b));
+    let b_lo = unfused1(b - b_hi);
+    let t0 = unfused1(unfused1(a_hi * b_hi) - p);
+    let t1 = unfused1(t0 + unfused1(a_hi * b_lo));
+    let t2 = unfused1(t1 + unfused1(a_lo * b_hi));
+    let pe = unfused1(t2 + unfused1(a_lo * b_lo));
+    let s = two_sum(p, c);
+    return unfused1(s.x + unfused1(s.y + pe));
 }
 
 fn fract_exact(x: f32) -> f32 {
@@ -115,19 +118,16 @@ fn fract_exact(x: f32) -> f32 {
 }
 
 fn sfu_sq_k19(dx: u32) -> u32 {
-    var sq = 0u;
-    for (var i = 2u; i < 17u; i = i + 1u) {
-        if ((dx >> i) & 1u) != 0u {
-            if 2u * i >= 19u {
-                sq = sq + (1u << (2u * i - 19u));
-            }
-            let min_j = max(18u - i, i + 1u);
-            if min_j < 17u {
-                sq = sq + ((dx >> min_j) << (i + min_j + 1u - 19u));
-            }
-        }
-    }
-    return sq;
+    let hi = dx >> 9u;
+    let lo = dx & 0x1ffu;
+    return ((hi * hi) >> 1u)
+        + ((hi >> 1u) & 1u) * (lo >> 8u)
+        + ((hi >> 2u) & 1u) * (lo >> 7u)
+        + ((hi >> 3u) & 1u) * (lo >> 6u)
+        + ((hi >> 4u) & 1u) * (lo >> 5u)
+        + ((hi >> 5u) & 1u) * (lo >> 4u)
+        + ((hi >> 6u) & 1u) * (lo >> 3u)
+        + ((hi >> 7u) & 1u) * (lo >> 2u);
 }
 
 fn mufu_sin_quadrant_rtx4090(t23: u32) -> u32 {
@@ -217,11 +217,11 @@ fn mufu_sin_rtx4090(theta: f32) -> f32 {
 fn corner_spatial(i: i32, j: i32) -> vec3<f32> {
     let xf = f32(i);
     let yf = f32(j);
-    let dt = fma_exact(DOT_U_Y, yf, unfused1(DOT_U_X * xf));
+    let dt = fma_const(DOT_U_Y, DOT_U_Y_HI, DOT_U_Y_LO, yf, unfused1(DOT_U_X * xf));
     let q = floor(unfused1(dt * INV_PI_5DEC));
-    let sn = fma_exact(-PI_5DEC, q, dt);
+    let sn = fma_const(-PI_5DEC, NEG_PI_5DEC_HI, NEG_PI_5DEC_LO, q, dt);
     let sv = mufu_sin_rtx4090(unfused1(E_5DEC * sn));
-    let u_val = fract_exact(fma_exact(M_U, sv, SQRT3_5DEC));
+    let u_val = fract_exact(fma_const(M_U, M_U_HI, M_U_LO, sv, SQRT3_5DEC));
     return vec3<f32>(u_val, xf, yf);
 }
 
@@ -234,11 +234,11 @@ fn grad_from_spatial(spatial: vec3<f32>, params: vec3<f32>) -> vec2<f32> {
     let h_scalar = params.z;
     let px1 = unfused1(xf * h1);
     let py1 = unfused1(yf * h1);
-    let dot_x = fma_exact(DOT_X_Y, py1, unfused1(DOT_X_X * px1));
+    let dot_x = fma_const(DOT_X_Y, DOT_X_Y_HI, DOT_X_Y_LO, py1, unfused1(DOT_X_X * px1));
     let tx = unfused1(unfused1(dot_x * 0.25) * 0.25);
     let px2 = unfused1(xf * h2);
     let py2 = unfused1(yf * h2);
-    let dot_y = fma_exact(DOT_Y_Y, py2, unfused1(DOT_Y_X * px2));
+    let dot_y = fma_const(DOT_Y_Y, DOT_Y_Y_HI, DOT_Y_Y_LO, py2, unfused1(DOT_Y_X * px2));
     let ty = unfused1(unfused1(dot_y * 0.25) * 0.25);
     let sx = mufu_sin_rtx4090(tx);
     let sy = mufu_sin_rtx4090(ty);

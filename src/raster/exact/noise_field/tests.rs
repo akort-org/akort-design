@@ -361,6 +361,7 @@ fn closed_form_seed_law_distinct_seeds_and_channel_shift_without_hook() {
 }
 
 #[test]
+#[allow(clippy::approx_constant)]
 fn o6_noise_rules_dot_ph_luminance_and_multitone_abs_threshold() {
     // 1. Luminance weights are 0.213, 0.715, 0.072 (proved on oracle6 N6-noise).
     assert_eq!(noise_luminance(1.0, 0.0, 0.0), 0.213_f32);
@@ -422,4 +423,38 @@ fn o6_noise_rules_dot_ph_luminance_and_multitone_abs_threshold() {
         }
     }
     assert!(found_neg, "expected at least one sample with na < -0.25");
+}
+
+#[test]
+#[allow(clippy::approx_constant)]
+fn branchless_sfu_sq_k19_and_fma_const_match_bit_for_bit() {
+    for dx in 0..(1_u32 << 17) {
+        let mut ref_sq = 0_u32;
+        for i in 2_u32..17 {
+            if ((dx >> i) & 1) != 0 {
+                if 2 * i >= 19 {
+                    ref_sq += 1_u32 << (2 * i - 19);
+                }
+                let min_j = (18 - i).max(i + 1);
+                if min_j < 17 {
+                    ref_sq += (dx >> min_j) << (i + min_j + 1 - 19);
+                }
+            }
+        }
+        assert_eq!(rtx4090_sin::sfu_sq_k19(dx), ref_sq, "dx={dx}");
+    }
+    let cases = [
+        (78.233_f32, 78.21875, 0.014251709, -192.0, 2494.0416),
+        (-3.14159_f32, -3.1416016, 1.1444092e-5, 1234.0, 3878.2),
+        (438.5453_f32, 438.5, 0.045288086, -0.73125, 1.73205),
+        (78.23_f32, 78.21875, 0.011253357, 137.42, -512.1),
+        (31.21_f32, 31.210938, -0.0009384155, -88.75, 401.3),
+    ];
+    for (a, a_hi, a_lo, b, c) in cases {
+        assert_eq!(
+            formula::fma_const_f32(a, a_hi, a_lo, b, c).to_bits(),
+            fma_exact_f32(a, b, c).to_bits(),
+            "a={a} b={b} c={c}"
+        );
+    }
 }

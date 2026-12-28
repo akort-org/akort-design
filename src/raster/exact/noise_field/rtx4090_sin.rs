@@ -80,24 +80,19 @@ pub fn mul_rz_f32_nonneg(a: f32, b: f32) -> f32 {
     }
 }
 
-/// Truncated symmetric squarer (`K = 19`) on 17-bit intra-segment offset `dx`, pure `u32` matching WGSL.
+/// Branchless truncated symmetric squarer (`K = 19`) on 17-bit intra-segment offset `dx`, pure `u32` matching WGSL.
 #[inline]
-fn sfu_sq_k19(dx: u32) -> u32 {
-    let mut sq = 0_u32;
-    let mut i = 2_u32;
-    while i < 17 {
-        if ((dx >> i) & 1) != 0 {
-            if 2 * i >= 19 {
-                sq += 1_u32 << (2 * i - 19);
-            }
-            let min_j = if 18 - i > i + 1 { 18 - i } else { i + 1 };
-            if min_j < 17 {
-                sq += (dx >> min_j) << (i + min_j + 1 - 19);
-            }
-        }
-        i += 1;
-    }
-    sq
+pub(crate) fn sfu_sq_k19(dx: u32) -> u32 {
+    let hi = dx >> 9;
+    let lo = dx & 0x1ff;
+    ((hi * hi) >> 1)
+        + ((hi >> 1) & 1) * (lo >> 8)
+        + ((hi >> 2) & 1) * (lo >> 7)
+        + ((hi >> 3) & 1) * (lo >> 6)
+        + ((hi >> 4) & 1) * (lo >> 5)
+        + ((hi >> 5) & 1) * (lo >> 4)
+        + ((hi >> 6) & 1) * (lo >> 3)
+        + ((hi >> 7) & 1) * (lo >> 2)
 }
 
 /// Pure-`u32` evaluation of RTX 4090 `MUFU.SIN` on quadrant phase `t23 in 0..2^23`, mirroring `noise_core.wgsl`.

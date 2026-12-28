@@ -24,8 +24,8 @@ use crate::raster::push_diagnostic_dedup_into;
 
 const NOISE_UNIFORM_BYTES: usize = 288;
 const TEXTURE_UNIFORM_BYTES: usize = 192;
-// Weighted texel-op equivalent per portable 15-round MUFU.SIN (calibrated to ~5 ns/sample on RTX 4090).
-const PORTABLE_SINE_SUBMIT_OPS: u64 = 6;
+// Weighted texel-op equivalent per branchless MUFU.SIN (7-term sfu_sq_k19 + pre-split fma_const).
+const PORTABLE_SINE_SUBMIT_OPS: u64 = 2;
 const NOISE_MONO_DUO_SUBMIT_OPS: u64 = 84 * PORTABLE_SINE_SUBMIT_OPS;
 const NOISE_MULTI_SUBMIT_OPS: u64 = 120 * PORTABLE_SINE_SUBMIT_OPS;
 const TEXTURE_ALU_SUBMIT_OPS: u64 = 60 * PORTABLE_SINE_SUBMIT_OPS;

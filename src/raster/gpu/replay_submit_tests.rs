@@ -579,9 +579,9 @@ fn noise_2048_layer_splits_into_bounded_submissions_for_real_sine_work() {
         max_texels <= MAX_SUBMIT_TEXEL_OPS,
         "2048x2048 noise exceeded MAX_SUBMIT_TEXEL_OPS: {max_texels} > {MAX_SUBMIT_TEXEL_OPS}"
     );
-    // 2048x2048 at 2x SS (4096x4096, 67.1M MSAA samples) * 84 sines * 6 ops/sine = 33.8B ops >= 150 submits.
+    // 2048x2048 at 2x SS (4096x4096, 67.1M MSAA samples) * 84 sines * 2 ops/sine = 11.3B ops >= 50 submits.
     assert!(
-        submits >= 150,
-        "2048x2048 monotone noise must split for real portable-sine work (>= 150 submits), got {submits}"
+        submits >= 50,
+        "2048x2048 monotone noise must split for real portable-sine work (>= 50 submits), got {submits}"
     );
 }

@@ -1,40 +1,41 @@
 //! Draws a request from a cached display list, or records and stores one.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
-use crate::assets::{WorkspaceAssetStore, normalize_asset_hash};
+use crate::assets::WorkspaceAssetStore;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileSection;
 use crate::ir::{
-    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, NodeCrumb, NodeId,
-    ResolvedRenderBackend, SourceSpan, ThemeOverlay, extend_diagnostics_dedup,
+    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, ResolvedRenderBackend, ThemeOverlay,
+    extend_diagnostics_dedup,
 };
-use crate::kiwi::convert::{
-    FigImportSource, RenderOnlyDocument, StoredImage, import_fig_for_render,
-};
+use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
-use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::PeekedManifestSnapshot;
 use crate::raster::RasterOptions;
-use crate::raster::display_list::codec::{ListDecodeError, Writer, encode_list, encode_nodes};
-use crate::raster::display_list::{DisplayList, MAX_FRAME_METADATA_BYTES, NodeNotes};
+use crate::raster::display_list::MAX_FRAME_METADATA_BYTES;
+use crate::raster::display_list::codec::ListDecodeError;
 use crate::raster::exact::noise_field::has_test_override;
-use crate::raster::frame::{FrameHead, FrameTap, render_frame};
-use crate::text_icons::emoji::installed_emoji_fingerprint;
+use crate::raster::frame::{FrameTap, render_frame};
 use crate::text_icons::shaper::FontState;
 
 use super::cache::deps::{CanonicalCompile, Dependency, DependencyState, LoadedFigForRender};
-use super::cache::list_entry::{EntryHead, FrameEntry, MAX_LIST_ENTRY_BYTES};
+use super::cache::list_entry::FrameEntry;
 use super::cache::list_key::{ListKeyInput, build_identity, list_request_key};
 use super::cache::list_store::{
-    CacheHit, LookupOutcome, StoreOutcome, cache_corrupt_diag, cache_unavailable_diag,
-    lookup_list_entry, store_list_entry,
+    CacheHit, LookupOutcome, StoreOutcome, cache_corrupt_diag, cache_stale_diag,
+    cache_unavailable_diag, lookup_list_entry, store_list_entry,
 };
 use super::filter::{enforce_frame_surface_limits, validate_render_request};
 use super::load::is_fig_path;
 use super::{
     CompiledFig, DesignEngine, ListCacheMode, ListCacheStatus, RenderRequest, RenderResult,
 };
+
+mod capture;
+
+use capture::{CapturedFrame, EntryTap};
 
 pub(super) struct Drawn {
     pub(super) result: RenderResult,
@@ -44,152 +45,6 @@ pub(super) struct Drawn {
     pub(super) entry_error: Option<String>,
     pub(super) assets: WorkspaceAssetStore,
     pub(super) budget: RequestMemoryBudget,
-}
-
-struct CapturedFrame {
-    frame: FrameHead,
-    halo_pad: u32,
-    outside: Vec<NodeCrumb>,
-    list_bytes: Vec<u8>,
-    nodes_bytes: Vec<u8>,
-    _encode_reservation: MemoryReservation,
-    images: Vec<StoredImage>,
-    emoji_fonts: Option<String>,
-}
-
-impl CapturedFrame {
-    fn assemble(
-        self,
-        key: [u8; 32],
-        container: String,
-        dependencies: Vec<Dependency>,
-        drawn_by: ResolvedRenderBackend,
-        artifact: CompiledFigArtifact,
-        load_diagnostics: Vec<CapabilityDiagnostic>,
-        metadata: &RequestMemoryBudget,
-    ) -> Result<FrameEntry, String> {
-        let head = EntryHead {
-            key,
-            dependencies,
-            container,
-            images: self.images,
-            emoji_fonts: self.emoji_fonts,
-            frame: self.frame,
-            halo_pad: self.halo_pad,
-            drawn_by,
-            outside: self.outside,
-            artifact,
-            load_diagnostics,
-        };
-        FrameEntry::assemble(head, &self.list_bytes, &self.nodes_bytes, metadata)
-            .map_err(|err| err.to_string())
-    }
-}
-
-struct EntryTap<'a> {
-    sources: Option<&'a BTreeMap<NodeId, SourceSpan>>,
-    metadata: RequestMemoryBudget,
-    assets: &'a AssetStore,
-    captured: Option<Result<CapturedFrame, String>>,
-}
-
-impl FrameTap for EntryTap<'_> {
-    fn notes(&self) -> NodeNotes<'_> {
-        NodeNotes::Details {
-            sources: self.sources,
-        }
-    }
-
-    fn metadata(&self) -> &RequestMemoryBudget {
-        &self.metadata
-    }
-
-    fn recorded(
-        &mut self,
-        frame: FrameHead,
-        list: &DisplayList,
-        halo_pad: u32,
-        outside: Vec<NodeCrumb>,
-    ) {
-        self.captured = Some((|| {
-            let mut list_bytes = Vec::new();
-            let image_names = encode_list(
-                list,
-                &mut Writer::new(&mut list_bytes, MAX_LIST_ENTRY_BYTES),
-            )
-            .map_err(|err| err.to_string())?;
-            let mut nodes_bytes = Vec::new();
-            let remaining = MAX_LIST_ENTRY_BYTES.saturating_sub(list_bytes.len());
-            encode_nodes(list, &mut Writer::new(&mut nodes_bytes, remaining))
-                .map_err(|err| err.to_string())?;
-            let encode_reservation = self
-                .metadata
-                .try_reserve(list_bytes.len().saturating_add(nodes_bytes.len()))
-                .map_err(|err| err.to_string())?;
-            let images = collect_stored_images(self.assets, image_names)?;
-            let emoji_fonts = if list.uses_emoji_fonts() {
-                Some(installed_emoji_fingerprint().map_err(|err| err.to_string())?)
-            } else {
-                None
-            };
-            Ok(CapturedFrame {
-                frame,
-                halo_pad,
-                outside,
-                list_bytes,
-                nodes_bytes,
-                _encode_reservation: encode_reservation,
-                images,
-                emoji_fonts,
-            })
-        })());
-    }
-}
-
-fn collect_stored_images(
-    assets: &AssetStore,
-    image_names: BTreeSet<String>,
-) -> Result<Vec<StoredImage>, String> {
-    let mut pending: VecDeque<String> = image_names.into_iter().collect();
-    let mut rows: BTreeMap<String, StoredImage> = BTreeMap::new();
-    while let Some(raw_key) = pending.pop_front() {
-        let key = if assets.contains(&raw_key) || assets.thumbnail_of(&raw_key).is_some() {
-            raw_key
-        } else if let Some(norm) = normalize_asset_hash(&raw_key)
-            && (assets.contains(&norm) || assets.thumbnail_of(&norm).is_some())
-        {
-            norm
-        } else {
-            raw_key
-        };
-        if rows.contains_key(&key) {
-            continue;
-        }
-        let thumbnail = assets.thumbnail_of(&key).map(str::to_owned);
-        if let Some(thumb) = &thumbnail {
-            pending.push_back(thumb.clone());
-        }
-        if assets.blobs.contains_key(&key) {
-            return Err(format!("in-memory image blob `{key}` has no archive entry"));
-        }
-        let entry = match assets.lazy_sources.get(&key) {
-            Some(source) => match source.archive_entry() {
-                Ok(Some(archive)) => Some(archive),
-                Ok(None) => return Err(format!("image `{key}` comes from a non-archive source")),
-                Err(err) => return Err(format!("failed to read archive entry for `{key}`: {err}")),
-            },
-            None => None,
-        };
-        rows.insert(
-            key.clone(),
-            StoredImage {
-                key,
-                entry,
-                thumbnail,
-            },
-        );
-    }
-    Ok(rows.into_values().collect())
 }
 
 enum StorePlan {
@@ -243,7 +98,8 @@ enum ReadLockOutcome {
 }
 
 enum HitDrop {
-    Corrupt(CapabilityDiagnostic),
+    /// The entry is of no use any more and is written again.
+    Replace(CapabilityDiagnostic),
     Unavailable(CapabilityDiagnostic),
 }
 
@@ -504,7 +360,7 @@ impl DesignEngine {
         )
         .map_err(|err| {
             if let Some(msg) = decode_corrupt {
-                HitDrop::Corrupt(cache_corrupt_diag(msg))
+                HitDrop::Replace(cache_corrupt_diag(msg))
             } else if let Some(limit_err) = decode_limit {
                 unavail(limit_err.to_string())
             } else {
@@ -518,10 +374,12 @@ impl DesignEngine {
             ));
         }
         if drawn.backend_used != head.drawn_by {
-            return Err(unavail(format!(
-                "cached display-list replay used {:?} instead of stored {:?}",
-                drawn.backend_used, head.drawn_by
-            )));
+            // Else each further call would draw twice for as long as the stored backend is away.
+            let detail = format!(
+                "drawn by {:?}, but {:?} is what draws now",
+                head.drawn_by, drawn.backend_used
+            );
+            return Err(HitDrop::Replace(cache_stale_diag("backend", Some(&detail))));
         }
 
         let mut output = drawn
@@ -566,7 +424,7 @@ impl DesignEngine {
             let budget = Self::effective_budget(None, &limits);
             validate_render_request(req)?;
             let plan = match &drop_reason {
-                HitDrop::Corrupt(diag) => match self.prepare_request_key(
+                HitDrop::Replace(diag) => match self.prepare_request_key(
                     file,
                     node_id,
                     req,
@@ -901,81 +759,7 @@ fn fonts_unchanged(shaper: &crate::text_icons::CosmicTextShaper, expected: &Font
 }
 
 #[cfg(test)]
-mod test_hooks {
-    use std::cell::{Cell, RefCell};
-
-    thread_local! {
-        static COUNTS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
-        static BEFORE_HIT: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
-        static BEFORE_STORE: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) struct Counters {
-        pub(super) cold_loads: usize,
-        pub(super) layout_and_records: usize,
-        pub(super) hit_replays: usize,
-    }
-
-    fn bump(idx: usize) {
-        COUNTS.with(|c| {
-            let mut v = c.get();
-            v[idx] += 1;
-            c.set(v);
-        });
-    }
-
-    pub(super) fn reset_counters() {
-        COUNTS.with(|c| c.set([0; 3]));
-    }
-    pub(super) fn counters() -> Counters {
-        let [cold_loads, layout_and_records, hit_replays] = COUNTS.with(Cell::get);
-        Counters {
-            cold_loads,
-            layout_and_records,
-            hit_replays,
-        }
-    }
-    pub(super) fn count_cold_load() {
-        bump(0);
-    }
-    pub(super) fn count_layout_and_record() {
-        bump(1);
-    }
-    pub(super) fn count_hit_replay() {
-        bump(2);
-    }
-    pub(super) fn run_before_hit_replay() {
-        BEFORE_HIT.with(|s| {
-            if let Some(h) = s.borrow_mut().as_mut() {
-                h();
-            }
-        });
-    }
-    pub(super) fn run_before_store() {
-        BEFORE_STORE.with(|s| {
-            if let Some(h) = s.borrow_mut().as_mut() {
-                h();
-            }
-        });
-    }
-
-    pub(super) struct HookGuard(bool);
-    impl Drop for HookGuard {
-        fn drop(&mut self) {
-            let slot = if self.0 { &BEFORE_HIT } else { &BEFORE_STORE };
-            slot.with(|s| *s.borrow_mut() = None);
-        }
-    }
-    pub(super) fn on_before_hit_replay(f: impl FnMut() + 'static) -> HookGuard {
-        BEFORE_HIT.with(|s| *s.borrow_mut() = Some(Box::new(f)));
-        HookGuard(true)
-    }
-    pub(super) fn on_before_store(f: impl FnMut() + 'static) -> HookGuard {
-        BEFORE_STORE.with(|s| *s.borrow_mut() = Some(Box::new(f)));
-        HookGuard(false)
-    }
-}
+mod test_hooks;
 
 #[cfg(test)]
 #[path = "list_render_tests.rs"]

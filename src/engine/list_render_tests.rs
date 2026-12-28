@@ -23,7 +23,7 @@ use crate::engine::{
 };
 use crate::error::DesignError;
 use crate::fixtures::JETBRAINS_MONO_FONT_TTF;
-use crate::ir::{ColorRgba, NodeId, RenderBackend};
+use crate::ir::{ColorRgba, NodeId, RenderBackend, ResolvedRenderBackend};
 use crate::kiwi::convert::{FigImportSource, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, MAX_CPU_RENDER_PIXELS, RequestMemoryBudget};
@@ -508,6 +508,39 @@ fn surface_and_pixel_limits_match_cold_errors() {
             max
         } if max == MAX_CPU_RENDER_PIXELS
     ));
+}
+
+#[test]
+fn an_entry_of_another_backend_is_replaced_once() {
+    let (dir, engine) = simple_akdesign_workspace();
+    let req = RenderRequest::default();
+    let render = || engine.render("main.akdesign", Some("root"), &req).unwrap();
+    let first = render();
+    assert_eq!(first.list_cache, ListCacheStatus::Stored);
+
+    let files = list_akdl_files(dir.path());
+    let budget = RequestMemoryBudget::new(MAX_FRAME_METADATA_BYTES);
+    let raw = fs::read(&files[0]).unwrap();
+    let charge = budget.try_reserve(raw.len()).unwrap();
+    let stored = FrameEntry::parse(raw, charge).unwrap();
+    assert_eq!(stored.head().drawn_by, ResolvedRenderBackend::Cpu);
+    let head = EntryHead {
+        drawn_by: ResolvedRenderBackend::Gpu,
+        ..stored.head().clone()
+    };
+    let list = stored.list_with_nodes(&budget, &budget).unwrap();
+    let foreign = FrameEntry::encode(head, &list, &budget).unwrap();
+    fs::write(&files[0], foreign.bytes()).unwrap();
+
+    let second = render();
+    assert_eq!(second.list_cache, ListCacheStatus::Rebuilt);
+    let stale = |d: &&crate::ir::CapabilityDiagnostic| d.code == DIAG_CACHE_STALE;
+    assert_eq!(second.output.diagnostics.iter().filter(stale).count(), 1);
+    assert_eq!(second.output.image.pixels, first.output.image.pixels);
+
+    let third = render();
+    assert_eq!(third.list_cache, ListCacheStatus::Hit);
+    assert_eq!(third.output, first.output);
 }
 
 #[test]

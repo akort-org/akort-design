@@ -17,6 +17,7 @@ pub(crate) mod effect_words;
 pub mod export_preset;
 pub mod guides;
 pub mod hash;
+pub mod inspect;
 pub mod layer_visual;
 pub mod layout;
 pub mod mcp;
@@ -58,6 +59,7 @@ pub(crate) use effect_words::*;
 pub use export_preset::*;
 pub use guides::*;
 pub use hash::{CanonicalJsonSerializer, sha256_canonical_json, try_sha256_canonical_json};
+pub use inspect::*;
 pub use layer_visual::*;
 pub use layout::*;
 pub use mcp::{

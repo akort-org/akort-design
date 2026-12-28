@@ -5,13 +5,13 @@ use tiny_skia::Path;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, FontFaceData, GradientStop,
-    ImageScaleMode, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, PatternPaint,
+    ImageScaleMode, MaskKind, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, PatternPaint,
     PreparedRenderData, PreservedFigData, ResolvedView, Transform2D, UnknownPaintRaw, WireGuid,
 };
 use crate::kiwi::{
     KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema,
 };
-use crate::layout::{compose_transform2d, resolve_node_world_transform};
+use crate::layout::{ResolvedOccurrence, compose_transform2d, resolve_node_world_transform};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::raster::exact::image_levels::QuarterTurns;
 use crate::raster::geometry::{
@@ -22,9 +22,11 @@ use crate::raster::paint::undrawn::{Output, paint_approximations};
 use crate::raster::transforms::{lookup_layout_box, transform2d_to_skia};
 use crate::traits::{IconResolver, TextShaper};
 
+use super::details::details_of;
+use super::provenance::{MarkedNode, NodeFacts, NodeMarks};
 use super::{
-    DisplayList, DisplayListBuilder, PackedGradientStop, PathData, PathId, PathVerb, ResolvedPaint,
-    StopRange,
+    DisplayList, DisplayListBuilder, NodeNotes, PackedGradientStop, PaintCmd, PathData,
+    PathFillRule, PathId, PathVerb, ResolvedPaint, StopRange,
 };
 
 pub(crate) struct RecordInputs<'a> {
@@ -128,6 +130,7 @@ pub(crate) struct RecordContext<'a> {
     pub(crate) limits: DesignLimits,
     pub(crate) budget: RequestMemoryBudget,
     pub(crate) builder: DisplayListBuilder,
+    notes: NodeNotes<'a>,
     /// The sources of the patterns being recorded, outermost first.
     pub(super) pattern_sources: Vec<NodeId>,
     /// That of the page, or of the tile being recorded if its source lies on a resolved page.
@@ -147,12 +150,30 @@ pub(crate) struct RecordContext<'a> {
 }
 
 impl<'a> RecordContext<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         inputs: RecordInputs<'a>,
         crop_bounds: [f32; 4],
         background: Option<ColorRgba>,
     ) -> DesignResult<Self> {
-        let builder = DisplayListBuilder::new(crop_bounds, background, inputs.budget.clone())?;
+        let metadata = RequestMemoryBudget::new(super::MAX_FRAME_METADATA_BYTES);
+        let notes = NodeNotes::default();
+        Self::with_notes(inputs, crop_bounds, background, notes, &metadata)
+    }
+
+    /// What `notes` asks for is charged to `metadata`.
+    pub(super) fn with_notes(
+        inputs: RecordInputs<'a>,
+        crop_bounds: [f32; 4],
+        background: Option<ColorRgba>,
+        notes: NodeNotes<'a>,
+        metadata: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        let mut builder = DisplayListBuilder::new(crop_bounds, background, inputs.budget.clone())?;
+        builder.marks = match notes {
+            NodeNotes::Off => NodeMarks::off(),
+            NodeNotes::Provenance | NodeNotes::Details { .. } => NodeMarks::new(metadata),
+        };
         let mut ctx = Self {
             doc: inputs.doc,
             resolved: inputs.resolved,
@@ -163,6 +184,7 @@ impl<'a> RecordContext<'a> {
             limits: inputs.limits,
             budget: inputs.budget,
             builder,
+            notes,
             pattern_sources: Vec::new(),
             scene_remap: None,
             page_remap: None,
@@ -178,6 +200,71 @@ impl<'a> RecordContext<'a> {
         };
         ctx.extend_diagnostics_dedup(&inputs.resolved.diagnostics, None)?;
         Ok(ctx)
+    }
+
+    /// For what is drawn into another list, whose nodes nobody asks for.
+    pub(super) fn without_notes(
+        inputs: RecordInputs<'a>,
+        crop_bounds: [f32; 4],
+        background: Option<ColorRgba>,
+    ) -> DesignResult<Self> {
+        let none = RequestMemoryBudget::new(0);
+        Self::with_notes(inputs, crop_bounds, background, NodeNotes::Off, &none)
+    }
+
+    fn marked(
+        &self,
+        occ: &ResolvedOccurrence<'_>,
+        (transform, size): (Transform2D, [f32; 2]),
+    ) -> MarkedNode {
+        let ids = (occ.occ_id.clone(), occ.source_id.clone());
+        let details = match self.notes {
+            NodeNotes::Off | NodeNotes::Provenance => None,
+            NodeNotes::Details { sources } => {
+                let details = details_of(self.doc, self.resolved, occ, sources);
+                Some(Box::new(details))
+            }
+        };
+        MarkedNode {
+            facts: NodeFacts::new(ids, transform, size),
+            details,
+        }
+    }
+
+    /// Names the node of the `BeginSubtree` that was recorded last; `placed` is its transform to the scene and its size.
+    pub(super) fn note_node(
+        &mut self,
+        occ: &ResolvedOccurrence<'_>,
+        placed: (Transform2D, [f32; 2]),
+    ) {
+        let mut marks = std::mem::replace(&mut self.builder.marks, NodeMarks::off());
+        marks.note_node(|| self.marked(occ, placed));
+        self.builder.marks = marks;
+    }
+
+    /// The same for the child whose picture that node draws itself.
+    pub(super) fn note_inlined_child(
+        &mut self,
+        occ: &ResolvedOccurrence<'_>,
+        placed: (Transform2D, [f32; 2]),
+    ) {
+        let mut marks = std::mem::replace(&mut self.builder.marks, NodeMarks::off());
+        marks.note_inlined_child(|| self.marked(occ, placed));
+        self.builder.marks = marks;
+    }
+
+    /// Opens a mask group and names the layer that masks.
+    pub(super) fn push_mask_group(
+        &mut self,
+        occ: &ResolvedOccurrence<'_>,
+        kind: MaskKind,
+        vector_mask: Option<(PathId, PathFillRule, Transform2D)>,
+    ) -> DesignResult<()> {
+        self.builder
+            .push_cmd(PaintCmd::PushMaskGroup { kind, vector_mask })?;
+        let marks = &mut self.builder.marks;
+        marks.note_mask(|| (occ.occ_id.clone(), occ.source_id.clone()));
+        Ok(())
     }
 
     /// What this context was made from, for a second list of the same document.

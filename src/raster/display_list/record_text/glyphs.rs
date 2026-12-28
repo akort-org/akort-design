@@ -322,7 +322,10 @@ fn push_emoji<'g>(
     }
     let raster = match cache.entry((code_points, target_px.to_bits())) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => entry.insert(rasterize_emoji(code_points, target_px, &ctx.budget)?),
+        Entry::Vacant(entry) => {
+            ctx.builder.uses_emoji_fonts = true;
+            entry.insert(rasterize_emoji(code_points, target_px, &ctx.budget)?)
+        }
     };
     match raster {
         EmojiRaster::Image { image, .. } => {

@@ -45,7 +45,7 @@ mod undrawn;
 
 use blurred_group::{BlurredGroup, close_blurred_group};
 pub(super) use child_boxes::is_rect;
-use child_boxes::{least_gap, shows_children};
+use child_boxes::{least_gap, lone_child, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{
@@ -199,6 +199,7 @@ pub(crate) fn record_node_subtree(
         None
     };
     let begin = ctx.builder.begin_subtree(cull_bounds)?;
+    ctx.note_node(&occ, (world_ts, [w, h]));
     record_composited_node(ctx, &occ, frame)?;
     ctx.builder.end_subtree(begin)
 }
@@ -235,10 +236,7 @@ pub(crate) fn record_children_with_masks(
         });
         if kind == MaskKind::Vector && !child.node.kind.has_single_outline() {
             // These outlines are no single path, so they are drawn as an opaque alpha mask.
-            ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
-                kind: MaskKind::Alpha,
-                vector_mask: None,
-            })?;
+            ctx.push_mask_group(&child, MaskKind::Alpha, None)?;
             if !record_mask_outline(ctx, &child, parent_world_ts, parent_origin)? {
                 let (code, message) = EMPTY_OUTLINE_MASK;
                 ctx.emit_diag(code, child.node.id.as_str(), message.to_owned())?;
@@ -246,23 +244,14 @@ pub(crate) fn record_children_with_masks(
         } else if kind == MaskKind::Vector
             && let Some(node) = drawn_mask(&child.node)
         {
-            ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
-                kind: MaskKind::Alpha,
-                vector_mask: None,
-            })?;
+            ctx.push_mask_group(&child, MaskKind::Alpha, None)?;
             let frame = mask_frame(ctx, &child, parent_world_ts, parent_origin);
             record_composited_node(ctx, &alone(&child, node), frame)?;
         } else if kind == MaskKind::Vector {
             let mask = record_vector_mask(ctx, &child, parent_world_ts, parent_origin)?;
-            ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
-                kind,
-                vector_mask: Some(mask),
-            })?;
+            ctx.push_mask_group(&child, kind, Some(mask))?;
         } else {
-            ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
-                kind,
-                vector_mask: None,
-            })?;
+            ctx.push_mask_group(&child, kind, None)?;
             record_node_subtree(
                 ctx,
                 &child.occ_id,
@@ -520,7 +509,15 @@ fn record_layers_and_content(
     if let Some((effect, radius, None)) = layer_blur {
         let content = shown_content(ctx, occ, frame, true);
         let blurred = match blurred_rect(ctx, node, frame, &mut shape, content, radius)? {
-            None => blurred_child(ctx, occ, frame, radius)?,
+            None => {
+                let blurred = blurred_child(ctx, occ, frame, radius)?;
+                if blurred.is_some()
+                    && let Some((child, size, transform)) = lone_child(ctx, occ, frame)
+                {
+                    ctx.note_inlined_child(&child, (transform, size));
+                }
+                blurred
+            }
             blurred => blurred,
         };
         if let Some(blurred) = blurred {

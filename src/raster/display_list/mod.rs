@@ -3,6 +3,7 @@ mod builder;
 mod charge;
 mod commands;
 mod constant_paint;
+mod details;
 mod direct_images;
 #[cfg(test)]
 mod effect_source_tests;
@@ -13,6 +14,7 @@ mod noise;
 mod origin_tests;
 pub mod path_data;
 mod progressive;
+mod provenance;
 pub(crate) mod record_boolean;
 pub(crate) mod record_ctx;
 mod record_entry;
@@ -39,11 +41,17 @@ pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb, inset_fill_path_for_opaque_inside_stroke,
 };
 pub use progressive::ProgressiveBlurSpec;
+pub use provenance::{
+    ClipKind, ClipOwner, ClipScope, ClipScopeId, NodeProvenance, NodesLost, ProvenanceId,
+};
+pub(crate) use provenance::{MAX_FRAME_METADATA_BYTES, NodeNotes};
 pub(crate) use record_ctx::{RecordContext, RecordInputs};
 use record_entry::move_page_bounds;
 #[cfg(test)]
 use record_entry::whole_pixel_origin;
-pub(crate) use record_entry::{record_node_display_list, record_page_display_list};
+pub(crate) use record_entry::{
+    record_node_display_list, record_node_frame, record_page_display_list, record_page_frame,
+};
 pub(crate) use record_strokes::{
     ExpandedStroke, StrokeAlignClip, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
 };
@@ -89,6 +97,9 @@ pub struct DisplayList {
     progressive_bg_blurs: Vec<((u32, u32), ProgressiveBlurSpec)>,
     /// `TEXTURE` (`GRAIN`) layers keyed by `PushIsolatedLayer` command index.
     texture_layers: Vec<(u32, TextureSpec)>,
+    /// Whether recording it asked for an installed emoji font.
+    uses_emoji_fonts: bool,
+    nodes: provenance::ListNodes,
     pub diagnostics: Vec<CapabilityDiagnostic>,
     pub budget_guard: ReservationHandle,
 }

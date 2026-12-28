@@ -68,7 +68,7 @@ pub(in crate::raster::display_list) fn record_underlay(
     let color = page.and_then(|page| page.background);
 
     let crop_bounds = ctx.builder.crop_bounds;
-    let mut below = RecordContext::new(ctx.inputs(), crop_bounds, color)?;
+    let mut below = RecordContext::without_notes(ctx.inputs(), crop_bounds, color)?;
     below.set_scene_origin(origin);
     let layers = layers_below(ctx, target, page, blurs)?;
     let to_scene = Transform2D {
@@ -81,6 +81,7 @@ pub(in crate::raster::display_list) fn record_underlay(
     move_page_bounds(&mut below.builder.commands, origin);
     let (underlay, diagnostics) = below.finish_with_diagnostics();
     ctx.extend_diagnostics_dedup(&diagnostics, None)?;
+    ctx.builder.uses_emoji_fonts |= underlay.uses_emoji_fonts();
 
     let is_empty = underlay.background.is_none() && underlay.commands.is_empty();
     Ok((!is_empty).then_some(underlay))

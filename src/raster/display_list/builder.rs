@@ -3,6 +3,7 @@ use tiny_skia::Path;
 use super::charge::{
     push_charged, release_freed, reserve_charged, roll_back, shrink_arena, slot_bytes,
 };
+use super::provenance::{ListNodes, MAX_FRAME_METADATA_BYTES, NodeMark, NodeMarks};
 use super::{
     BooleanExpr, BooleanId, DisplayList, EffectSource, FadingFill, GlyphRun, PackedGradientStop,
     PaintCmd, PathData, PathId, ProgressiveBlurSpec, RoundedOutline, StopRange, TextureSpec,
@@ -33,6 +34,8 @@ pub struct DisplayListBuilder {
     pub(super) texture_layers: Vec<(u32, TextureSpec)>,
     pub(super) diagnostics: Vec<CapabilityDiagnostic>,
     pub(super) known_diagnostics: DiagnosticIndex,
+    pub(super) uses_emoji_fonts: bool,
+    pub(super) marks: NodeMarks,
     pub(super) open_clips: usize,
     pub(super) saved_open_clips: Vec<usize>,
     pub(super) budget: RequestMemoryBudget,
@@ -65,6 +68,8 @@ impl DisplayListBuilder {
             texture_layers: Vec::new(),
             diagnostics: Vec::new(),
             known_diagnostics: DiagnosticIndex::default(),
+            uses_emoji_fonts: false,
+            marks: NodeMarks::new(&RequestMemoryBudget::new(MAX_FRAME_METADATA_BYTES)),
             open_clips: 0,
             saved_open_clips: Vec::new(),
             budget,
@@ -180,6 +185,7 @@ impl DisplayListBuilder {
         let idx = self.commands.len();
         let saved_cap = self.saved_open_clips.capacity();
         let saved_bytes = self.reservation.bytes();
+        let mark = NodeMark::of(&cmd);
         if opens_surface(&cmd) {
             reserve_charged(
                 &mut self.saved_open_clips,
@@ -198,6 +204,9 @@ impl DisplayListBuilder {
                 &mut self.reservation,
             )?;
             return Err(err);
+        }
+        if let Some(mark) = mark {
+            self.marks.push(mark);
         }
         self.track_open_clips();
         Ok(idx)
@@ -416,14 +425,24 @@ impl DisplayListBuilder {
     pub fn finish(mut self) -> DisplayList {
         debug_assert!(self.glyph_runs_fit(), "a glyph run lost its commands");
         debug_assert!(self.rounded_rects_fit(), "a rounded rect lost its path");
+        let index_bytes = DiagnosticIndex::heap_bytes(self.diagnostics.len());
+        self.known_diagnostics = DiagnosticIndex::default();
+        self.release(&[index_bytes.checked_sub(DiagnosticIndex::heap_bytes(0))]);
+        let marks = std::mem::replace(&mut self.marks, NodeMarks::off());
+        let nodes = marks.into_nodes(&self.commands);
+        DisplayList {
+            nodes,
+            ..self.seal()
+        }
+    }
+
+    /// The list without a node table; for a builder that never indexed its diagnostics.
+    pub(super) fn seal(mut self) -> DisplayList {
         let scratch = std::mem::take(&mut self.saved_open_clips);
         let scratch_bytes = slot_bytes::<usize>(scratch.capacity());
         drop(scratch);
-        let index_bytes = DiagnosticIndex::heap_bytes(self.diagnostics.len());
-        self.known_diagnostics = DiagnosticIndex::default();
         let freed = [
             scratch_bytes,
-            index_bytes.checked_sub(DiagnosticIndex::heap_bytes(0)),
             shrink_arena(&mut self.paths),
             shrink_arena(&mut self.gradient_stops),
             shrink_arena(&mut self.booleans),
@@ -436,14 +455,7 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.texture_layers),
             shrink_arena(&mut self.diagnostics),
         ];
-        // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
-        if let Err(err) = release_freed(&freed, &self.budget, &mut self.reservation) {
-            self.diagnostics.push(CapabilityDiagnostic {
-                code: "DisplayListReservationNotReleased".to_owned(),
-                node_id: None,
-                message: format!("display list kept its growth reservation: {err}"),
-            });
-        }
+        self.release(&freed);
         DisplayList {
             crop_bounds: self.crop_bounds,
             page_origin: self.page_origin,
@@ -460,8 +472,21 @@ impl DisplayListBuilder {
             progressive_layer_blurs: self.progressive_layer_blurs,
             progressive_bg_blurs: self.progressive_bg_blurs,
             texture_layers: self.texture_layers,
+            uses_emoji_fonts: self.uses_emoji_fonts,
+            nodes: ListNodes::default(),
             diagnostics: self.diagnostics,
             budget_guard: ReservationHandle::from_reservation(self.reservation),
+        }
+    }
+
+    fn release(&mut self, freed: &[Option<usize>]) {
+        // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
+        if let Err(err) = release_freed(freed, &self.budget, &mut self.reservation) {
+            self.diagnostics.push(CapabilityDiagnostic {
+                code: "DisplayListReservationNotReleased".to_owned(),
+                node_id: None,
+                message: format!("display list kept its growth reservation: {err}"),
+            });
         }
     }
 }

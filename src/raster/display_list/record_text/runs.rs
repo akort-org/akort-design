@@ -20,6 +20,22 @@ impl GlyphRun {
     pub fn commands(self) -> Range<usize> {
         self.start as usize..self.end as usize
     }
+
+    pub(in crate::raster::display_list) fn from_range(
+        commands: Range<usize>,
+    ) -> DesignResult<Self> {
+        let index = |at: usize| {
+            u32::try_from(at).map_err(|_| DesignError::LimitExceeded {
+                limit: "DISPLAY_LIST_MAX_COMMANDS",
+                actual: at as u64,
+                max: u64::from(u32::MAX),
+            })
+        };
+        Ok(Self {
+            start: index(commands.start)?,
+            end: index(commands.end)?,
+        })
+    }
 }
 
 /// Neighbouring glyphs of one text, each drawn with the same `fills` paints in a row.
@@ -42,20 +58,6 @@ fn run_paint(cmd: &PaintCmd) -> Option<(&ResolvedPaint, BlendMode, f32)> {
         } => Some((paint, *blend_mode, *opacity)),
         _ => None,
     }
-}
-
-fn glyph_run(commands: Range<usize>) -> DesignResult<GlyphRun> {
-    let index = |at: usize| {
-        u32::try_from(at).map_err(|_| DesignError::LimitExceeded {
-            limit: "DISPLAY_LIST_MAX_COMMANDS",
-            actual: at as u64,
-            max: u64::from(u32::MAX),
-        })
-    };
-    Ok(GlyphRun {
-        start: index(commands.start)?,
-        end: index(commands.end)?,
-    })
 }
 
 /// Whether the runs are in order, apart from each other, and hold only fills of one paint each.
@@ -98,7 +100,7 @@ impl DisplayListBuilder {
         let Some(paint) = self.commands.get(last).and_then(run_paint) else {
             return Ok(());
         };
-        let GlyphRun { start, end } = glyph_run(last..last + 1)?;
+        let GlyphRun { start, end } = GlyphRun::from_range(last..last + 1)?;
         if let Some(run) = self.glyph_runs.last_mut()
             && run.end == start
             && run.commands().start >= text_start
@@ -110,7 +112,10 @@ impl DisplayListBuilder {
         self.push_glyph_run(GlyphRun { start, end })
     }
 
-    fn push_glyph_run(&mut self, run: GlyphRun) -> DesignResult<()> {
+    pub(in crate::raster::display_list) fn push_glyph_run(
+        &mut self,
+        run: GlyphRun,
+    ) -> DesignResult<()> {
         reserve_charged(
             &mut self.glyph_runs,
             1,
@@ -123,7 +128,10 @@ impl DisplayListBuilder {
     }
 
     /// Marks the last `fills` commands as all the fills of one glyph, bottom to top.
-    pub(super) fn mark_filled_glyph(&mut self, fills: usize) -> DesignResult<()> {
+    pub(in crate::raster::display_list) fn mark_filled_glyph(
+        &mut self,
+        fills: usize,
+    ) -> DesignResult<()> {
         let end = self.commands.len();
         let start = end.saturating_sub(fills);
         if let Some(stack) = &mut self.fill_stack
@@ -138,7 +146,7 @@ impl DisplayListBuilder {
     }
 
     /// Lets each fill of the open stack cover all its glyphs before the next fill begins.
-    pub(super) fn close_fill_stack(&mut self) -> DesignResult<()> {
+    pub(in crate::raster::display_list) fn close_fill_stack(&mut self) -> DesignResult<()> {
         let Some(FillStack { start, end, fills }) = self.fill_stack.take() else {
             return Ok(());
         };
@@ -154,7 +162,7 @@ impl DisplayListBuilder {
         }
         for first in (start..end).step_by(glyphs.max(1)) {
             if self.commands.get(first).and_then(run_paint).is_some() {
-                self.push_glyph_run(glyph_run(first..first + glyphs)?)?;
+                self.push_glyph_run(GlyphRun::from_range(first..first + glyphs)?)?;
             }
         }
         Ok(())
@@ -182,6 +190,7 @@ impl DisplayListBuilder {
             )));
         };
         moved.rotate_right(1);
+        self.marks.follow_to_front(moved);
         for cmd in moved {
             if let PaintCmd::BeginSubtree { end_index, .. } = cmd {
                 *end_index += 1;
@@ -217,6 +226,8 @@ impl DisplayListBuilder {
 
     /// Drops the commands from `len` on, which must be balanced, and what the runs hold of them.
     pub(in crate::raster::display_list) fn truncate_commands(&mut self, len: usize) {
+        self.marks
+            .drop_tail(self.commands.get(len..).unwrap_or_default());
         self.commands.truncate(len);
         while let Some(run) = self.glyph_runs.last_mut() {
             if run.commands().start < len {

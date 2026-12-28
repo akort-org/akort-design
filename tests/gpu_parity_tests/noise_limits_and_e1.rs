@@ -115,16 +115,18 @@ fn svg_export_reports_noise_and_texture_messages_for_switch_off_and_on() {
     let shaper = CosmicTextShaper::new();
 
     // Switch off: keeps existing UnsupportedEffectDiagnostic messages.
-    let svg_off = export_svg_with_budget(
-        &scene.doc,
-        &scene.root,
-        &scene.resolved,
-        &scene.assets,
-        &shaper,
-        scene.icons.as_ref(),
-        &RequestMemoryBudget::default(),
-    )
-    .unwrap();
+    let svg_off = with_noise_and_texture_enabled(false, || {
+        export_svg_with_budget(
+            &scene.doc,
+            &scene.root,
+            &scene.resolved,
+            &scene.assets,
+            &shaper,
+            scene.icons.as_ref(),
+            &RequestMemoryBudget::default(),
+        )
+        .unwrap()
+    });
     assert!(
         svg_off
             .diagnostics
@@ -350,7 +352,7 @@ fn seed_zero_emits_approximation_diagnostic_once_per_effect() {
         assert_eq!(approx_cpu.len(), 3, "CPU mismatch: {approx_cpu:?}");
         for d in approx_gpu.into_iter().chain(approx_cpu) {
             assert!(
-                d.message.contains("Figma's formula") && d.message.contains("given card"),
+                d.message.contains("Figma's formula") && d.message.contains("other cards"),
                 "unexpected approximation message: {d:?}"
             );
         }

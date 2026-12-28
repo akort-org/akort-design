@@ -89,7 +89,7 @@ pub fn noise_approximated_diag(effect: &str, node_id: Option<String>) -> Capabil
         code: "NoiseEffectApproximated".to_owned(),
         node_id,
         message: format!(
-            "{effect} uses Figma's formula with a portable sine; grains may lie elsewhere than on a given card"
+            "{effect} uses Figma's formula with the sine of an RTX 4090; Figma draws other grains on other cards"
         ),
     }
 }

@@ -1,18 +1,18 @@
 use super::*;
 
 #[test]
-fn switch_is_off_by_default_and_scoped_guard_restores() {
-    const { assert!(!DRAW_NOISE_AND_TEXTURE) };
-    assert!(!noise_and_texture_enabled());
-    let inside = with_noise_and_texture_enabled(true, || {
-        assert!(noise_and_texture_enabled());
-        with_noise_and_texture_enabled(false, || {
-            assert!(!noise_and_texture_enabled());
+fn switch_is_on_by_default_and_scoped_guard_restores() {
+    const { assert!(DRAW_NOISE_AND_TEXTURE) };
+    assert!(noise_and_texture_enabled());
+    let inside = with_noise_and_texture_enabled(false, || {
+        assert!(!noise_and_texture_enabled());
+        with_noise_and_texture_enabled(true, || {
+            assert!(noise_and_texture_enabled());
             42
         })
     });
     assert_eq!(inside, 42);
-    assert!(!noise_and_texture_enabled());
+    assert!(noise_and_texture_enabled());
 }
 
 #[test]

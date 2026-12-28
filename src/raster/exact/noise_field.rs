@@ -19,8 +19,8 @@ pub use formula::{
     sin_exact_f32,
 };
 
-/// Production switch: while `false`, `NOISE` and `TEXTURE` stay skipped as unsupported.
-pub const DRAW_NOISE_AND_TEXTURE: bool = false;
+/// While `false`, `NOISE` and `TEXTURE` are skipped with a diagnostic.
+pub const DRAW_NOISE_AND_TEXTURE: bool = true;
 
 thread_local! {
     static TEST_ENABLE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

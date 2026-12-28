@@ -321,7 +321,7 @@ fn newer_effects_have_words_and_the_fields_of_figma() {
         if !name.starts_with("progressive") {
             let message = format!("unsupported {name} skipped during rasterization");
             let expected = ("UnsupportedEffectDiagnostic".to_owned(), message);
-            let is_drawn = name == "glass effect";
+            let is_drawn = matches!(name, "glass effect" | "noise effect" | "texture effect");
             assert_ne!(reported(row, &[]).contains(&expected), is_drawn, "{row}");
         }
     }

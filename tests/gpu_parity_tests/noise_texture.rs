@@ -576,7 +576,8 @@ fn noise_switch_off_skips_with_diagnostic() {
         BlendMode::Normal,
     ));
     let scene = Scene::board(48.0, 48.0, vec![rect]);
-    let (gpu, _cpu) = assert_parity("noise-switch-off", &scene);
+    let (gpu, _cpu) =
+        with_noise_and_texture_enabled(false, || assert_parity("noise-switch-off", &scene));
     assert!(
         gpu.diagnostics
             .iter()

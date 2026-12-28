@@ -62,11 +62,80 @@ impl Edge {
             Self::Cubic(c) => Self::Cubic(CubicBez::new(c.p3, c.p2, c.p1, c.p0)),
         }
     }
+
+    fn pb_points(self) -> usize {
+        match self {
+            Self::Line(..) => 1,
+            Self::Quad(..) => 2,
+            Self::Cubic(..) => 3,
+        }
+    }
+}
+
+struct EdgeList {
+    items: Vec<Edge>,
+    res: MemoryReservation,
+}
+
+impl EdgeList {
+    fn new(budget: &RequestMemoryBudget) -> DesignResult<Self> {
+        Ok(Self {
+            items: Vec::new(),
+            res: budget.try_reserve(0)?,
+        })
+    }
+
+    fn push(&mut self, edge: Edge, budget: &RequestMemoryBudget) -> DesignResult<()> {
+        let cap = self.items.capacity();
+        if self.items.len() == cap {
+            let ovf = || DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            };
+            let next = if cap == 0 {
+                4
+            } else {
+                cap.checked_mul(2).ok_or_else(ovf)?
+            };
+            let next_bytes = next
+                .checked_mul(std::mem::size_of::<Edge>())
+                .ok_or_else(ovf)?;
+            self.res.resize(next_bytes)?;
+            self.items
+                .try_reserve_exact(next - self.items.len())
+                .map_err(|_| ovf())?;
+            let actual_bytes = self
+                .items
+                .capacity()
+                .checked_mul(std::mem::size_of::<Edge>())
+                .ok_or_else(ovf)?;
+            if actual_bytes > self.res.bytes() {
+                self.res.resize(actual_bytes)?;
+            }
+        }
+        self.items.push(edge);
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    fn as_slice(&self) -> &[Edge] {
+        &self.items
+    }
 }
 
 struct Builder<'b> {
     pb: PathBuilder,
-    parts: usize,
+    pb_verbs: usize,
+    pb_points: usize,
+    extra_pb_bytes: usize,
     reserved: MemoryReservation,
     budget: &'b RequestMemoryBudget,
     overflowed: bool,
@@ -75,17 +144,40 @@ struct Builder<'b> {
 }
 
 impl Builder<'_> {
-    fn charge(&mut self) -> DesignResult<()> {
-        self.parts += 1;
-        let bytes = self.parts.saturating_mul(PART_BYTES);
-        if bytes > self.reserved.bytes() {
-            let more = bytes.checked_mul(2).ok_or(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: self.budget.limit_bytes() as u64,
-            })?;
-            self.reserved.resize(more)?;
+    fn reserve_pb(
+        &mut self,
+        add_verbs: usize,
+        add_points: usize,
+        add_extra: usize,
+    ) -> DesignResult<()> {
+        let ovf = || DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: self.budget.limit_bytes() as u64,
+        };
+        let verbs = self.pb_verbs.checked_add(add_verbs).ok_or_else(ovf)?;
+        let points = self.pb_points.checked_add(add_points).ok_or_else(ovf)?;
+        let extra = self.extra_pb_bytes.checked_add(add_extra).ok_or_else(ovf)?;
+        let verbs_cap = if verbs == 0 {
+            0
+        } else {
+            verbs.checked_next_power_of_two().ok_or_else(ovf)?.max(8)
+        };
+        let points_cap = if points == 0 {
+            0
+        } else {
+            points.checked_next_power_of_two().ok_or_else(ovf)?.max(4)
+        };
+        let needed = verbs_cap
+            .checked_add(points_cap.checked_mul(8).ok_or_else(ovf)?)
+            .and_then(|n| n.checked_add(extra))
+            .ok_or_else(ovf)?;
+        if needed > self.reserved.bytes() {
+            self.reserved.resize(needed)?;
         }
+        self.pb_verbs = verbs;
+        self.pb_points = points;
+        self.extra_pb_bytes = extra;
         Ok(())
     }
 
@@ -165,7 +257,7 @@ fn subdivide_curve_side(
     sign: f64,
     (qa, qb): (f64, f64),
     depth: u32,
-    out: &mut Vec<Edge>,
+    out: &mut EdgeList,
 ) -> DesignResult<bool> {
     let dq = qb - qa;
     let (p0, h0) = eval_seg_side(seg, profile, total_len, weight, sign, qa);
@@ -216,8 +308,7 @@ fn subdivide_curve_side(
         }
         builder.hit_depth_limit = true;
     }
-    builder.charge()?;
-    out.push(Edge::Cubic(cubic));
+    out.push(Edge::Cubic(cubic), builder.budget)?;
     Ok(has_width)
 }
 
@@ -230,8 +321,8 @@ fn emit_straight_subinterval(
     total_len: f64,
     weight: f64,
     (qa, qb): (f64, f64),
-    left_out: &mut Vec<Edge>,
-    right_out: &mut Vec<Edge>,
+    left_out: &mut EdgeList,
+    right_out: &mut EdgeList,
 ) -> DesignResult<bool> {
     let ta = ((qa * total_len - seg.s_start) / seg.len).clamp(0.0, 1.0);
     let tb = ((qb * total_len - seg.s_start) / seg.len).clamp(0.0, 1.0);
@@ -272,38 +363,47 @@ fn emit_straight_subinterval(
         return Ok(w);
     }
     let has_width = h0 > 0.0 || h1 > 0.0 || h2 > 0.0 || h3 > 0.0;
-    builder.charge()?;
     if profile.is_piece_linear(piece) {
-        left_out.push(Edge::Line(pa - normal * h0, pb - normal * h3));
-        right_out.push(Edge::Line(pa + normal * h0, pb + normal * h3));
+        left_out.push(
+            Edge::Line(pa - normal * h0, pb - normal * h3),
+            builder.budget,
+        )?;
+        right_out.push(
+            Edge::Line(pa + normal * h0, pb + normal * h3),
+            builder.budget,
+        )?;
     } else if profile.is_piece_quadratic(piece) {
         let mid = pa.midpoint(pb);
         let h_mid = weight * (aa + 0.5 * dq * daa);
-        left_out.push(Edge::Quad(
-            pa - normal * h0,
-            mid - normal * h_mid,
-            pb - normal * h3,
-        ));
-        right_out.push(Edge::Quad(
-            pa + normal * h0,
-            mid + normal * h_mid,
-            pb + normal * h3,
-        ));
+        left_out.push(
+            Edge::Quad(pa - normal * h0, mid - normal * h_mid, pb - normal * h3),
+            builder.budget,
+        )?;
+        right_out.push(
+            Edge::Quad(pa + normal * h0, mid + normal * h_mid, pb + normal * h3),
+            builder.budget,
+        )?;
     } else {
         let c1 = pa.lerp(pb, 1.0 / 3.0);
         let c2 = pa.lerp(pb, 2.0 / 3.0);
-        left_out.push(Edge::Cubic(CubicBez::new(
-            pa - normal * h0,
-            c1 - normal * h1,
-            c2 - normal * h2,
-            pb - normal * h3,
-        )));
-        right_out.push(Edge::Cubic(CubicBez::new(
-            pa + normal * h0,
-            c1 + normal * h1,
-            c2 + normal * h2,
-            pb + normal * h3,
-        )));
+        left_out.push(
+            Edge::Cubic(CubicBez::new(
+                pa - normal * h0,
+                c1 - normal * h1,
+                c2 - normal * h2,
+                pb - normal * h3,
+            )),
+            builder.budget,
+        )?;
+        right_out.push(
+            Edge::Cubic(CubicBez::new(
+                pa + normal * h0,
+                c1 + normal * h1,
+                c2 + normal * h2,
+                pb + normal * h3,
+            )),
+            builder.budget,
+        )?;
     }
     Ok(has_width)
 }
@@ -315,8 +415,8 @@ fn build_seg_edges(
     profile: &WidthProfile,
     total_len: f64,
     weight: f64,
-    left_out: &mut Vec<Edge>,
-    right_out: &mut Vec<Edge>,
+    left_out: &mut EdgeList,
+    right_out: &mut EdgeList,
 ) -> DesignResult<bool> {
     let q_start = (seg.s_start / total_len).clamp(0.0, 1.0);
     let q_end = ((seg.s_start + seg.len) / total_len).clamp(0.0, 1.0);
@@ -325,12 +425,18 @@ fn build_seg_edges(
     }
 
     if seg.is_straight() {
-        let mut breaks: Vec<f64> = vec![q_start];
         let first_knot = profile.knots.partition_point(|k| k.x <= q_start + POS_EPS);
-        for knot in &profile.knots[first_knot..] {
-            if knot.x >= q_end - POS_EPS {
-                break;
-            }
+        let inner_count = profile.knots[first_knot..]
+            .iter()
+            .take_while(|k| k.x < q_end - POS_EPS)
+            .count();
+        let breaks_cap = inner_count + 2;
+        let _breaks_res = builder
+            .budget
+            .try_reserve(breaks_cap.saturating_mul(std::mem::size_of::<f64>()))?;
+        let mut breaks: Vec<f64> = Vec::with_capacity(breaks_cap);
+        breaks.push(q_start);
+        for knot in &profile.knots[first_knot..first_knot + inner_count] {
             if let Some(&prev) = breaks.last()
                 && knot.x > prev + POS_EPS
             {
@@ -365,7 +471,11 @@ fn build_seg_edges(
     let inner_knots = profile.knots[first_knot..]
         .iter()
         .take_while(|k| k.x < q_end - POS_EPS);
-    let mut raw_cuts: Vec<f64> = Vec::with_capacity(4 + inner_knots.clone().count());
+    let cuts_cap = 4 + inner_knots.clone().count();
+    let _cuts_res = builder
+        .budget
+        .try_reserve(cuts_cap.saturating_mul(2 * std::mem::size_of::<f64>()))?;
+    let mut raw_cuts: Vec<f64> = Vec::with_capacity(cuts_cap);
     raw_cuts.push(q_start);
     for stub in [CURVE_END_STUB_START, CURVE_END_STUB_END] {
         if stub > q_start + POS_EPS && stub < q_end - POS_EPS {
@@ -403,12 +513,17 @@ fn emit_run_ring(
     end_pt: Point,
     left_edges: &[Edge],
     right_edges: &[Edge],
-) {
+) -> DesignResult<()> {
     let (Some(left_first), Some(left_last), Some(right_last)) =
         (left_edges.first(), left_edges.last(), right_edges.last())
     else {
-        return;
+        return Ok(());
     };
+    let add_verbs = 5 + left_edges.len() + right_edges.len();
+    let add_points = 4
+        + left_edges.iter().map(|e| e.pb_points()).sum::<usize>()
+        + right_edges.iter().map(|e| e.pb_points()).sum::<usize>();
+    builder.reserve_pb(add_verbs, add_points, 0)?;
     builder.move_to(start_pt);
     builder.line_to_if_moved(start_pt, left_first.start());
     for &edge in left_edges {
@@ -420,6 +535,7 @@ fn emit_run_ring(
         builder.edge(edge.reverse());
     }
     builder.pb.close();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,7 +572,7 @@ fn emit_corner_join(
         {
             builder.overflowed = true;
         } else {
-            builder.charge()?;
+            builder.reserve_pb(0, 0, PART_BYTES)?;
             push_join_with_half(
                 &mut builder.pb,
                 at,
@@ -513,7 +629,7 @@ fn emit_corner_join(
     } else {
         (p_start, p_end)
     };
-    builder.charge()?;
+    builder.reserve_pb(5, 4, 0)?;
     builder.move_to(at);
     builder.line_to_if_moved(at, first_pt);
     if let Some(m) = miter_pt {
@@ -685,8 +801,10 @@ pub(crate) fn variable_width_stroke_outline(
     let _corners_res = budget.try_reserve(max_contour_segs)?;
     let mut builder = Builder {
         pb: PathBuilder::new(),
-        parts: 0,
-        reserved: budget.try_reserve(path.verbs().len().saturating_mul(PART_BYTES))?,
+        pb_verbs: 0,
+        pb_points: 0,
+        extra_pb_bytes: 0,
+        reserved: budget.try_reserve(0)?,
         budget,
         overflowed: false,
         hit_depth_limit: false,
@@ -721,8 +839,8 @@ pub(crate) fn variable_width_stroke_outline(
             }
         }
 
-        let mut left_edges: Vec<Edge> = Vec::new();
-        let mut right_edges: Vec<Edge> = Vec::new();
+        let mut left_edges = EdgeList::new(budget)?;
+        let mut right_edges = EdgeList::new(budget)?;
         let mut run_has_width = false;
         let mut run_start = segs[0].curve.p0;
         for (i, seg) in segs.iter().enumerate() {
@@ -745,9 +863,9 @@ pub(crate) fn variable_width_stroke_outline(
                         &mut builder,
                         run_start,
                         seg.curve.p3,
-                        &left_edges,
-                        &right_edges,
-                    );
+                        left_edges.as_slice(),
+                        right_edges.as_slice(),
+                    )?;
                 }
                 left_edges.clear();
                 right_edges.clear();
@@ -783,7 +901,7 @@ pub(crate) fn variable_width_stroke_outline(
                 {
                     builder.overflowed = true;
                 } else {
-                    builder.charge()?;
+                    builder.reserve_pb(0, 0, PART_BYTES)?;
                     push_cap_with_half(&mut builder.pb, at, -segs[0].ends[0], h_start, line_cap);
                 }
             }
@@ -799,7 +917,7 @@ pub(crate) fn variable_width_stroke_outline(
                 {
                     builder.overflowed = true;
                 } else {
-                    builder.charge()?;
+                    builder.reserve_pb(0, 0, PART_BYTES)?;
                     push_cap_with_half(&mut builder.pb, at, last.ends[1], h_end, line_cap);
                 }
             }

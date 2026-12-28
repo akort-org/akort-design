@@ -425,3 +425,40 @@ fn dense_paths_charge_contour_and_arc_storage_and_reject_f32_overflow() {
         out.diagnostics
     );
 }
+
+#[test]
+fn many_knots_on_one_segment_reserve_both_edge_vecs_and_path_before_growth() {
+    let path = crate::raster::build_vector_path(&["M 0 24 L 1000 24".to_owned()]).unwrap();
+    let knots: Vec<WidthPoint> = (0..=1000)
+        .map(|i| {
+            let pos = i as f32 / 1000.0;
+            let a = if i % 2 == 0 { 0.25 } else { 1.0 };
+            wp(pos, a, a, 0)
+        })
+        .collect();
+    let edge_floor = 1000 * 2 * std::mem::size_of::<Edge>();
+
+    // Budget below the two edge vectors alone must fail before they grow past it.
+    let tight = RequestMemoryBudget::new(edge_floor - 1);
+    let err = variable_width_stroke_outline(&path, &plain_stroke(10.0), true, &knots, &tight);
+    assert!(
+        matches!(err, Err(DesignError::LimitExceeded { .. })),
+        "expected LimitExceeded when budget ({}) < two edge vectors ({edge_floor}); peak={}",
+        edge_floor - 1,
+        tight.peak_bytes()
+    );
+
+    // With sufficient budget, peak reservation covers both edge vectors and the built path.
+    let roomy = RequestMemoryBudget::new(BUDGET);
+    let out =
+        variable_width_stroke_outline(&path, &plain_stroke(10.0), true, &knots, &roomy).unwrap();
+    let VariableWidthResult::Drawn(Some(outline)) = out.outline else {
+        panic!("expected drawn outline");
+    };
+    let path_bytes = outline.verbs().len() + outline.points().len() * 8;
+    assert!(
+        roomy.peak_bytes() >= edge_floor + path_bytes,
+        "peak_bytes={} < edge_floor({edge_floor}) + path_bytes({path_bytes})",
+        roomy.peak_bytes()
+    );
+}

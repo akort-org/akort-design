@@ -7,6 +7,7 @@ use crate::ir::{ColorRgba, EffectKind, PropertyValue, UnknownEffectRaw};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum EffectValue {
     Float(f32),
+    Uint(u32),
     Bool(bool),
     Color(ColorRgba),
     Point([f32; 2]),
@@ -81,6 +82,7 @@ pub(crate) const END_RADIUS: &str = "radius";
 const NOISE_SIZE: EffectField = field("noiseSize", "size", EffectValue::Point([1.0; 2]));
 const DENSITY: EffectField = field("density", "density", EffectValue::Float(0.5));
 const NOISE_COLOR: EffectField = field("color", "color", EffectValue::Color(BLACK));
+const NOISE_SEED: EffectField = optional("seed", "seed", EffectValue::Uint(0));
 
 const PROGRESSIVE_TYPE: Option<(&str, &str)> = Some(("blurOpType", "PROGRESSIVE"));
 
@@ -108,7 +110,7 @@ pub(crate) const EFFECT_WORDS: [EffectWord; 7] = [
         wire_type: "NOISE",
         wire_variant: Some(("noiseType", "MONOTONE")),
         name: "noise effect",
-        fields: &[NOISE_SIZE, DENSITY, NOISE_COLOR],
+        fields: &[NOISE_SIZE, DENSITY, NOISE_COLOR, NOISE_SEED],
     },
     EffectWord {
         word: "noise",
@@ -121,6 +123,7 @@ pub(crate) const EFFECT_WORDS: [EffectWord; 7] = [
             DENSITY,
             NOISE_COLOR,
             field("secondaryColor", "secondary-color", EffectValue::Color(RED)),
+            NOISE_SEED,
         ],
     },
     EffectWord {
@@ -134,6 +137,7 @@ pub(crate) const EFFECT_WORDS: [EffectWord; 7] = [
             DENSITY,
             NOISE_COLOR,
             field("opacity", "opacity", EffectValue::Float(1.0)),
+            NOISE_SEED,
         ],
     },
     EffectWord {
@@ -146,6 +150,7 @@ pub(crate) const EFFECT_WORDS: [EffectWord; 7] = [
             NOISE_SIZE,
             field("radius", "radius", EffectValue::Float(4.0)),
             field("clipToShape", "clip", EffectValue::Bool(true)),
+            NOISE_SEED,
         ],
     },
     EffectWord {
@@ -189,6 +194,7 @@ impl EffectValue {
     fn into_property(self) -> PropertyValue {
         match self {
             Self::Float(value) => float(value),
+            Self::Uint(value) => PropertyValue::Uint(u64::from(value)),
             Self::Bool(value) => PropertyValue::Bool(value),
             Self::Color(color) => object([
                 ("a", color.a),
@@ -208,6 +214,11 @@ impl EffectValue {
         };
         Some(match self {
             Self::Float(_) => Self::Float(number(value).filter(|value| value.is_finite())?),
+            Self::Uint(_) => match value {
+                PropertyValue::Uint(value) => Self::Uint(u32::try_from(*value).ok()?),
+                PropertyValue::Int(value) => Self::Uint(u32::try_from(*value).ok()?),
+                _ => return None,
+            },
             Self::Bool(_) => match value {
                 PropertyValue::Bool(value) => Self::Bool(*value),
                 _ => return None,
@@ -747,7 +758,7 @@ mod tests {
             let Some(PropertyValue::Object(fields)) = &mut raw.metadata else {
                 panic!("no fields");
             };
-            fields.insert("seed".to_owned(), PropertyValue::Uint(3));
+            fields.insert("unknownExtra".to_owned(), PropertyValue::Uint(3));
             assert!(EffectWord::of(&kind, &raw).is_none());
         }
     }
@@ -780,6 +791,11 @@ mod tests {
         let eff = noise.into_effect();
         assert!(is_noise_effect(&eff));
         assert_eq!(NoiseEffect::of(&eff), Some(noise));
+        if let EffectKind::Exotic { kind, raw } = &eff {
+            let (word, vals) = EffectWord::of(kind, raw).expect("noise with seed has words");
+            assert_eq!((word.word, word.variant), ("noise", Some("duo")));
+            assert!(vals.contains(&("seed", EffectValue::Uint(7))));
+        }
 
         let tex = TextureEffect {
             size: [4.0, 2.0],
@@ -791,6 +807,11 @@ mod tests {
         let teff = tex.into_effect();
         assert!(is_texture_effect(&teff));
         assert_eq!(TextureEffect::of(&teff), Some(tex));
+        if let EffectKind::Exotic { kind, raw } = &teff {
+            let (word, vals) = EffectWord::of(kind, raw).expect("texture with seed has words");
+            assert_eq!((word.word, word.variant), ("texture", None));
+            assert!(vals.contains(&("seed", EffectValue::Uint(3))));
+        }
 
         // Whole numbers in 0..=u32::MAX stay unadjusted; fractional, negative, overflow or non-numeric flag seed_adjusted.
         for (val, want_seed, want_adj) in [

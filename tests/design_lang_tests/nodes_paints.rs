@@ -627,3 +627,81 @@ design "Unknown Raw" version=1 {
         }
     }
 }
+
+#[test]
+fn noise_and_texture_seed_parse_format_and_rejects_invalid_values() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"design "Seeds" version=1 {
+  rect "R" id="r" w=40 h=40 {
+    noise mono size=2
+    noise mono size=2 seed=0
+    noise duo size=2 seed=2133
+    noise multi size=2 opacity=0.5 seed=4294967295
+    texture size=4 radius=8
+    texture size=4 radius=8 clip=false seed=0
+    texture size=4 radius=8 seed=2133
+  }
+}
+"#;
+    let parsed = parser.parse(src, ParseMode::Strict).unwrap();
+    let formatted = formatter.format(&parsed.document);
+    assert!(formatted.contains("noise mono size=2\n"), "{formatted}");
+    assert!(
+        formatted.contains("noise mono size=2 seed=0\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("noise duo size=2 seed=2133\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("noise multi size=2 opacity=0.5 seed=4294967295\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("texture size=4 radius=8\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("texture size=4 radius=8 clip=false seed=0\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("texture size=4 radius=8 seed=2133\n"),
+        "{formatted}"
+    );
+    let reparsed = parser.parse(&formatted, ParseMode::Strict).unwrap();
+    assert_eq!(reparsed.document, parsed.document);
+
+    for (line, bad_val) in [
+        ("noise mono seed=-1", "-1"),
+        ("noise duo seed=1.5", "1.5"),
+        ("noise multi seed=4294967296", "4294967296"),
+        ("noise mono seed=1e3", "1e3"),
+        ("texture seed=\"abc\"", "abc"),
+        ("texture seed=foo", "foo"),
+    ] {
+        let bad_src = format!(
+            "design \"Bad\" version=1 {{\n  rect \"R\" id=\"r\" {{\n    {line}\n  }}\n}}\n"
+        );
+        let err = parser.parse(&bad_src, ParseMode::Strict).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("seed") && msg.contains(bad_val),
+            "{line}: expected error naming `seed` and `{bad_val}`, got: {msg}"
+        );
+    }
+
+    let glass_err = parser
+        .parse(
+            "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    glass seed=1\n  }\n}\n",
+            ParseMode::Strict,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        glass_err.contains("unknown `glass` attribute `seed`"),
+        "unexpected glass seed error: {glass_err}"
+    );
+}

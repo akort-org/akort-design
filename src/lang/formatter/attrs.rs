@@ -520,6 +520,7 @@ fn format_effect_in_words(
         is_told_apart = true;
         let _ = match value {
             EffectValue::Float(value) => write!(out, " {name}={}", fmt_f32(*value)),
+            EffectValue::Uint(value) => write!(out, " {name}={value}"),
             EffectValue::Bool(value) => write!(out, " {name}={value}"),
             EffectValue::Color(value) => write!(out, " {name}={}", format_color(*value)),
             EffectValue::Point([x, y]) if x == y => write!(out, " {name}={}", fmt_f32(*x)),

@@ -209,6 +209,7 @@ fn texture_slices_equal_whole_for_clip_and_free() {
                 noise_size: [4.0, 4.0],
                 radius: 8.0,
                 clip_to_shape: clip,
+                seed: 0,
             },
         )
         .unwrap();
@@ -390,6 +391,7 @@ fn texture_negative_scene_coords_moved_onto_canvas_renders_and_matches() {
             noise_size: [4.0, 4.0],
             radius: 4.0,
             clip_to_shape: false,
+            seed: 0,
         },
     )
     .unwrap();
@@ -509,6 +511,7 @@ fn texture_negative_scene_coords_moved_onto_canvas_renders_and_matches() {
             noise_size: [0.0, 0.0],
             radius: 4.0,
             clip_to_shape: false,
+            seed: 0,
         },
     )
     .unwrap();

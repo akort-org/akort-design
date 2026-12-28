@@ -228,6 +228,7 @@ fn noise_all_variants_scales_1x_to_4x_and_slices_match_cpu_gpu() {
                 secondary_color: red,
                 opacity: 1.0,
                 blend_mode: BlendMode::Normal,
+                seed: 0,
             },
         })
         .unwrap();

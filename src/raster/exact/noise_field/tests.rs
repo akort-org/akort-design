@@ -16,16 +16,76 @@ fn switch_is_off_by_default_and_scoped_guard_restores() {
 }
 
 #[test]
-fn placeholder_gradients_are_unit_and_exact_in_storage_bytes() {
-    let src = NoiseGradientSource::global();
-    assert!(src.is_placeholder());
-    assert_eq!(src.width(), PLACEHOLDER_TILE_SIDE);
-    assert_eq!(src.height(), PLACEHOLDER_TILE_SIDE);
+fn committed_seed_numbers_returns_none_and_hook_resolves_seed_plus_channel() {
+    for s in [0, 1, 2, 3, 4, 100] {
+        for oct in 0..NOISE_OCTAVES as u32 {
+            assert_eq!(
+                seed_numbers(s, oct),
+                None,
+                "committed code must not embed measured seed numbers"
+            );
+        }
+    }
+
+    // Synthetic test triples (not measured values) verifying S = seed + ch and unknown-seed fallback.
+    let entries: Vec<(u32, u32, [f32; 3])> = (0..5_u32)
+        .flat_map(|s| {
+            (0..3_u32).map(move |oct| {
+                (
+                    s,
+                    oct,
+                    [
+                        ((s * 31 + oct * 17 + 11) % 255 + 1) as f32 / 256.0,
+                        ((s * 73 + oct * 41 + 19) % 1023 + 1) as f32 / 1024.0,
+                        0.05 + 0.03 * (s * 3 + oct) as f32,
+                    ],
+                )
+            })
+        })
+        .collect();
+
+    with_seed_numbers(&entries, || {
+        let (s0, r0) = NoiseGradientSource::for_seed(0, 4);
+        assert_eq!(r0, SeedResolution::Exact);
+        let (s1, r1) = NoiseGradientSource::for_seed(1, 4);
+        assert_eq!(r1, SeedResolution::Exact);
+        // S = seed + ch: seed 0 channel G/B/A equals seed 1 channel R/G/B identically.
+        for oct in 0..NOISE_OCTAVES as u32 {
+            for j in [-129, -1, 0, 1, 129] {
+                for i in [-129, -1, 0, 1, 129] {
+                    assert_eq!(s0.grad(i, j, CH_G, oct), s1.grad(i, j, CH_R, oct));
+                    assert_eq!(s0.grad(i, j, CH_B, oct), s1.grad(i, j, CH_G, oct));
+                    assert_eq!(s0.grad(i, j, CH_A, oct), s1.grad(i, j, CH_B, oct));
+                }
+            }
+        }
+        // Unknown seed falls back to seed 0 and emits a diagnostic naming the seed.
+        let (s7, r7) = NoiseGradientSource::for_seed(7, 4);
+        assert_eq!(r7, SeedResolution::UnknownSeedUsingSeedZero(7));
+        assert_eq!(s7, s0);
+        let diag = r7.diagnostic("noise effect", None).unwrap();
+        assert!(
+            diag.message.contains("7"),
+            "diagnostic must name seed: {diag:?}"
+        );
+        assert!(
+            diag.message.contains("seed 0"),
+            "diagnostic must note seed 0 fallback: {diag:?}"
+        );
+    });
+}
+
+#[test]
+fn formula_gradients_are_unit_origin_is_diag_and_non_periodic() {
+    let (src, _) = NoiseGradientSource::for_seed(0, 4);
     assert_eq!(src.grad(0, 0, CH_R, 0), normalize_exact(-1.0, -1.0));
+    // Must not wrap modulo 128 like the old placeholder table did.
+    assert_ne!(src.grad(1, 0, CH_R, 0), src.grad(129, 0, CH_R, 0));
+    assert_ne!(src.grad(0, 1, CH_R, 0), src.grad(0, 129, CH_R, 0));
     for ch in 0..NOISE_CHANNELS as u32 {
         for oct in 0..NOISE_OCTAVES as u32 {
-            for j in [-130, -1, 0, 1, 63, 127, 255] {
-                for i in [-130, -1, 0, 1, 63, 127, 255] {
+            for j in [-1024, -130, -1, 0, 1, 63, 129, 1024] {
+                for i in [-1024, -130, -1, 0, 1, 63, 129, 1024] {
                     let [gx, gy] = src.grad(i, j, ch, oct);
                     let len = (gx * gx + gy * gy).sqrt();
                     assert!(
@@ -36,47 +96,52 @@ fn placeholder_gradients_are_unit_and_exact_in_storage_bytes() {
             }
         }
     }
-    let bytes = src.to_storage_bytes();
-    assert_eq!(bytes.len(), src.storage_bytes_len());
-    assert_eq!(
-        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-        src.width()
+}
+
+#[test]
+fn portable_fma_and_sin_match_double_precision_closely() {
+    let mut max_sin_err = 0.0_f64;
+    for k in -2000..=2000 {
+        let x = (k as f32) * 3.17;
+        let got = f64::from(sin_exact_f32(x));
+        let want = f64::from(x).sin();
+        max_sin_err = max_sin_err.max((got - want).abs());
+    }
+    assert!(
+        max_sin_err < 2.0e-7,
+        "sin_exact_f32 error too large: {max_sin_err:.3e}"
     );
-    assert_eq!(
-        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-        src.height()
-    );
-    assert_eq!(
-        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-        src.width() - 1
-    );
-    assert_eq!(
-        u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-        src.height() - 1
-    );
-    let gx0 = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
-    let gy0 = f32::from_le_bytes(bytes[20..24].try_into().unwrap());
-    assert_eq!(
-        [gx0.to_bits(), gy0.to_bits()],
-        src.grad(0, 0, 0, 0).map(f32::to_bits)
-    );
+    // Exact FMA check on large lattice coordinates (N2/N3 range).
+    let pi = 3.14159_f32;
+    let inv_pi = 1.0_f32 / pi;
+    for &(i, j) in &[(1024, 528), (-768, 1024), (528, -1024)] {
+        let xf = i as f32;
+        let yf = j as f32;
+        let dt_got = fma_exact_f32(12.9898_f32, xf, 78.233_f32 * yf);
+        let dt_ref = (f64::from(12.9898_f32) * f64::from(xf) + f64::from(78.233_f32 * yf)) as f32;
+        assert_eq!(dt_got.to_bits(), dt_ref.to_bits());
+        let q = (dt_got * inv_pi).floor();
+        let sn_got = fma_exact_f32(-pi, q, dt_got);
+        let sn_ref = (f64::from(dt_got) - f64::from(pi) * f64::from(q)) as f32;
+        assert_eq!(sn_got.to_bits(), sn_ref.to_bits());
+    }
 }
 
 #[test]
 fn perlin_vanishes_at_integer_lattice_points_and_stays_bounded() {
-    let src = NoiseGradientSource::global();
+    let (src, _) = NoiseGradientSource::for_seed(0, 4);
     for ch in 0..NOISE_CHANNELS as u32 {
         for j in -4..=4 {
             for i in -4..=4 {
-                assert_eq!(perlin_3oct(src, i as f32, j as f32, ch), 0.0);
-                assert_eq!(noise_channel(src, i as f32, j as f32, ch), 0.5);
+                assert_eq!(perlin_3oct(&src, i as f32, j as f32, ch), 0.0);
+                assert_eq!(noise_channel(&src, i as f32, j as f32, ch), 0.5);
             }
         }
     }
     let mut max_abs = 0.0_f32;
     for y in -40..=40 {
         for x in -40..=40 {
-            let v = perlin_3oct(src, x as f32 * 0.13, y as f32 * 0.17, CH_R);
+            let v = perlin_3oct(&src, x as f32 * 0.13, y as f32 * 0.17, CH_R);
             assert!(v.is_finite());
             max_abs = max_abs.max(v.abs());
         }
@@ -110,7 +175,7 @@ fn coord_map_is_translation_invariant_like_nz_twin() {
 
 #[test]
 fn thresholds_obey_duo_mono_identity_and_density_monotonicity() {
-    let src = NoiseGradientSource::global();
+    let (src, _) = NoiseGradientSource::for_seed(0, 4);
     let black = ColorRgba::new(0.0, 0.0, 0.0, 1.0);
     let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
     let mono = NoiseEvalParams {
@@ -140,26 +205,26 @@ fn thresholds_obey_duo_mono_identity_and_density_monotonicity() {
     for y in -20..=20 {
         for x in -20..=20 {
             let (u, v) = (x as f32 * 0.19, y as f32 * 0.23);
-            let cm = eval_noise_color(src, u, v, &mono);
-            let cd = eval_noise_color(src, u, v, &duo);
+            let cm = eval_noise_color(&src, u, v, &mono);
+            let cd = eval_noise_color(&src, u, v, &duo);
             // Duotone lower threshold (`L < d/2`) selects `secondary_color` on the exact same mask as monotone.
             assert_eq!(cm[3] > 0.0, cd[0] > 0.5 && cd[3] > 0.0);
-            let c_lo = eval_noise_color(src, u, v, &mono_low);
-            let c_hi = eval_noise_color(src, u, v, &mono_high);
+            let c_lo = eval_noise_color(&src, u, v, &mono_low);
+            let c_hi = eval_noise_color(&src, u, v, &mono_high);
             if c_lo[3] > 0.0 {
                 assert!(cm[3] > 0.0);
             }
             if cm[3] > 0.0 {
                 assert!(c_hi[3] > 0.0);
             }
-            assert_eq!(eval_noise_color(src, u, v, &mono_zero), [0.0; 4]);
+            assert_eq!(eval_noise_color(&src, u, v, &mono_zero), [0.0; 4]);
         }
     }
 }
 
 #[test]
 fn lattice_extents_stay_exact_and_safe_at_extremes() {
-    let src = NoiseGradientSource::global();
+    let (src, _) = NoiseGradientSource::for_seed(0, 4);
     for coord in [
         0.0,
         1_048_576.0_f32 + 0.25,
@@ -172,7 +237,7 @@ fn lattice_extents_stay_exact_and_safe_at_extremes() {
         f32::NEG_INFINITY,
         f32::NAN,
     ] {
-        let v = perlin_3oct(src, coord, -coord, CH_R);
+        let v = perlin_3oct(&src, coord, -coord, CH_R);
         assert!(v.is_finite(), "non-finite perlin at {coord}");
         assert!(v.abs() < TEXTURE_REACH_FACTOR as f32);
     }

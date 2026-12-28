@@ -16,6 +16,7 @@ pub struct NoiseSpec {
     pub secondary_color: ColorRgba,
     pub opacity: f32,
     pub blend_mode: BlendMode,
+    pub seed: u32,
 }
 
 /// One `TEXTURE` (`GRAIN`) displacement attached to a `PushIsolatedLayer` command.
@@ -26,6 +27,7 @@ pub struct TextureSpec {
     pub noise_size: [f32; 2],
     pub radius: f32,
     pub clip_to_shape: bool,
+    pub seed: u32,
 }
 
 impl TextureSpec {

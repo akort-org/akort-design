@@ -4,7 +4,7 @@ use crate::error::DesignResult;
 use crate::ir::{ColorRgba, EffectKind, NodeRecord, NoiseEffectKind};
 use crate::raster::exact::noise_field::{
     MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MAX_TEXTURE_STACK_DEPTH, MIN_NOISE_SIZE, NoiseKind,
-    noise_and_texture_enabled,
+    noise_and_texture_enabled, resolve_seed_params,
 };
 
 use super::super::record_ctx::RecordContext;
@@ -132,14 +132,6 @@ pub(super) fn collect_surface_effects(
                 )?;
                 continue;
             }
-            if noise.seed.is_some() {
-                ctx.emit_diag(
-                    "NoiseEffectApproximated",
-                    node.id.as_str(),
-                    "noise effect seed is not yet proven against Figma; default gradient source used"
-                        .to_owned(),
-                )?;
-            }
             let Some(noise_size) =
                 sanitize_noise_size(ctx, node.id.as_str(), noise.size, "noise effect")?
             else {
@@ -168,6 +160,12 @@ pub(super) fn collect_surface_effects(
                 NoiseEffectKind::Duotone => NoiseKind::Duotone,
                 NoiseEffectKind::Multitone => NoiseKind::Multitone,
             };
+            let seed = noise.seed.unwrap_or(0);
+            let needed_channels = if kind == NoiseKind::Multitone { 4 } else { 3 };
+            let (_, seed_res) = resolve_seed_params(seed, needed_channels);
+            if let Some(diag) = seed_res.diagnostic("noise effect", None) {
+                ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
+            }
             let opacity = if kind == NoiseKind::Multitone
                 && (!noise.opacity.is_finite() || !(0.0..=1.0).contains(&noise.opacity))
             {
@@ -208,6 +206,7 @@ pub(super) fn collect_surface_effects(
                 secondary_color,
                 opacity,
                 blend_mode: effect.blend_mode,
+                seed,
             }));
         } else if kind == "GRAIN" {
             let Some(tex) = ctx.decode_texture(raw)? else {
@@ -225,14 +224,6 @@ pub(super) fn collect_surface_effects(
                     "texture effect skipped on degenerate node transform or size".to_owned(),
                 )?;
                 continue;
-            }
-            if tex.seed.is_some() {
-                ctx.emit_diag(
-                    "NoiseEffectApproximated",
-                    node.id.as_str(),
-                    "texture effect seed is not yet proven against Figma; default gradient source used"
-                        .to_owned(),
-                )?;
             }
             let radius = if !tex.radius.is_finite() || tex.radius < 0.0 {
                 ctx.emit_diag(
@@ -272,6 +263,11 @@ pub(super) fn collect_surface_effects(
                 )?;
                 continue;
             }
+            let seed = tex.seed.unwrap_or(0);
+            let (_, seed_res) = resolve_seed_params(seed, 2);
+            if let Some(diag) = seed_res.diagnostic("texture effect", None) {
+                ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
+            }
             texture_count += 1;
             effects.push(SurfaceEffect::Texture(TextureSpec {
                 transform: frame.world_ts,
@@ -279,6 +275,7 @@ pub(super) fn collect_surface_effects(
                 noise_size,
                 radius,
                 clip_to_shape: tex.clip_to_shape,
+                seed,
             }));
         }
     }

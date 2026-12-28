@@ -15,11 +15,32 @@ struct TextureUniform {
     src_canvas_size: vec2<i32>,
     _pad0: u32,
     _pad1: u32,
+    seed_params: array<vec4<f32>, 6>,
 }
 
 @group(0) @binding(0) var<uniform> u: TextureUniform;
-@group(0) @binding(2) var src_msaa: texture_multisampled_2d<f32>;
-@group(0) @binding(3) var src_export: texture_2d<f32>;
+@group(0) @binding(1) var src_msaa: texture_multisampled_2d<f32>;
+@group(0) @binding(2) var src_export: texture_2d<f32>;
+
+fn perlin_3oct_rg(u_in: f32, v_in: f32) -> vec2<f32> {
+    let uu = clamp_lattice_coord(u_in);
+    let vv = clamp_lattice_coord(v_in);
+    let o0 = perlin_octave_2(uu, vv, u.seed_params[0].xyz, u.seed_params[3].xyz);
+    let o1 = perlin_octave_2(
+        unfused1(uu * 2.0),
+        unfused1(vv * 2.0),
+        u.seed_params[1].xyz,
+        u.seed_params[4].xyz,
+    );
+    let o2 = perlin_octave_2(
+        unfused1(uu * 4.0),
+        unfused1(vv * 4.0),
+        u.seed_params[2].xyz,
+        u.seed_params[5].xyz,
+    );
+    let s1 = unfused2(o0 + unfused2(0.5 * o1));
+    return unfused2(s1 + unfused2(0.25 * o2));
+}
 
 fn fetch_src(x: i32, y: i32) -> vec4<f32> {
     if x < 0 || y < 0 || x >= u.src_size.x || y >= u.src_size.y {
@@ -78,10 +99,9 @@ fn fs_texture(
     }
     let off = sample_offset(s);
     let uv = map_sample_uv(root, off, u.center_i, u.center_f, u.inv_row0, u.inv_row1);
-    let dr = perlin_3oct(uv.x, uv.y, CH_R);
-    let dg = perlin_3oct(uv.x, uv.y, CH_G);
-    let dx_ex = unfused1(unfused1(u.disp_row0.x * dr) + unfused1(u.disp_row0.y * dg));
-    let dy_ex = unfused1(unfused1(u.disp_row1.x * dr) + unfused1(u.disp_row1.y * dg));
+    let d = perlin_3oct_rg(uv.x, uv.y);
+    let dx_ex = unfused1(unfused1(u.disp_row0.x * d.x) + unfused1(u.disp_row0.y * d.y));
+    let dy_ex = unfused1(unfused1(u.disp_row1.x * d.x) + unfused1(u.disp_row1.y * d.y));
     var base = src_at;
     var sub = vec2<f32>(unfused1(off.x - 0.5), unfused1(off.y - 0.5));
     if u.supersample == 2u {

@@ -6,7 +6,6 @@ pub mod images;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod layer_bounds_tests;
 mod noise;
-mod noise_field;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod out_of_memory_tests;
 pub mod pack;

@@ -14,8 +14,9 @@ use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
 use crate::raster::exact::noise_field::{
-    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseEvalParams, NoiseGradientSource,
-    canvas_sample_offset, eval_noise_sample, eval_texture_sample, noise_mapping_refused_diag,
+    MAX_TEXTURE_STACK_DEPTH, NoiseCellCache, NoiseCoordMap, NoiseEvalParams, NoiseGradientSource,
+    canvas_sample_offset, eval_noise_sample_cached, eval_texture_sample_cached,
+    noise_mapping_refused_diag,
 };
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
 use crate::raster::push_diagnostic_dedup_into;
@@ -260,7 +261,14 @@ impl CpuTinySkiaBackend<'_> {
             opacity: spec.opacity,
             blend_mode: spec.blend_mode,
         };
-        let source = NoiseGradientSource::global();
+        let needed_channels =
+            if spec.kind == crate::raster::exact::noise_field::NoiseKind::Multitone {
+                4
+            } else {
+                3
+            };
+        let (source, _) = NoiseGradientSource::for_seed(spec.seed, needed_channels);
+        let source = &source;
         let rounding = self.rounding;
         let width = target.width();
         let height = target.height();
@@ -271,6 +279,7 @@ impl CpuTinySkiaBackend<'_> {
         let corner = view.frame.texel();
         let stride = width as usize;
         let data = target.data_mut();
+        let mut cell_cache = NoiseCellCache::new();
         match self.passes {
             Passes::One(pass) => {
                 let off = canvas_sample_offset(pass);
@@ -282,8 +291,16 @@ impl CpuTinySkiaBackend<'_> {
                             continue;
                         }
                         let tx = corner[0].wrapping_add(x as i32);
-                        *px =
-                            eval_noise_sample(source, &map, &params, [tx, ty], off, *px, rounding);
+                        *px = eval_noise_sample_cached(
+                            &mut cell_cache,
+                            source,
+                            &map,
+                            &params,
+                            [tx, ty],
+                            off,
+                            *px,
+                            rounding,
+                        );
                     }
                 }
             }
@@ -300,7 +317,8 @@ impl CpuTinySkiaBackend<'_> {
                         let tx = corner[0].wrapping_add(x as i32);
                         let mut sum = [0_usize; 4];
                         for off in offs {
-                            let sample = eval_noise_sample(
+                            let sample = eval_noise_sample_cached(
+                                &mut cell_cache,
                                 source,
                                 &map,
                                 &params,
@@ -501,7 +519,8 @@ impl CpuTinySkiaBackend<'_> {
         };
 
         let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
-        let source = NoiseGradientSource::global();
+        let (source, _) = NoiseGradientSource::for_seed(spec.seed, 2);
+        let source = &source;
         let stride = width as usize;
         let sw = src_size[0] as i32;
         let sh = src_size[1] as i32;
@@ -516,6 +535,7 @@ impl CpuTinySkiaBackend<'_> {
             alphas[(ly as usize) * (sw as usize) + (lx as usize)]
         };
 
+        let mut cell_cache = NoiseCellCache::new();
         match self.passes {
             Passes::One(pass) => {
                 let off = canvas_sample_offset(pass);
@@ -526,7 +546,8 @@ impl CpuTinySkiaBackend<'_> {
                     for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let tx = corner[0].wrapping_add(x as i32);
                         let shape_a = shape_pass.map_or(255, |a| alpha_at(a, [tx, ty]));
-                        *px = eval_texture_sample(
+                        *px = eval_texture_sample_cached(
+                            &mut cell_cache,
                             source,
                             &map,
                             disp_mat,
@@ -556,7 +577,8 @@ impl CpuTinySkiaBackend<'_> {
                                 .shape_alphas
                                 .as_ref()
                                 .map_or(255, |a| alpha_at(&a[pass], [tx, ty]));
-                            let sample = eval_texture_sample(
+                            let sample = eval_texture_sample_cached(
+                                &mut cell_cache,
                                 source,
                                 &map,
                                 disp_mat,

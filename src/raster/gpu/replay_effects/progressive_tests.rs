@@ -443,6 +443,7 @@ fn sharp_children_read_pad_includes_glass_bg_blur_and_texture() {
             noise_size: [4.0, 4.0],
             radius: 6.0,
             clip_to_shape: false,
+            seed: 0,
         },
     )
     .unwrap();

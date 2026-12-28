@@ -1,7 +1,6 @@
 //! Exact 3-octave cubic Perlin noise field shared by Figma `NOISE` and `TEXTURE` (`GRAIN`) effects.
 
 use std::cell::Cell;
-use std::sync::LazyLock;
 
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 
@@ -11,7 +10,13 @@ use super::glass::{div_exact, sqrt_exact, unfused1};
 use super::resolve::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use super::store::store;
 
-/// Production switch: while `false`, `NOISE` and `TEXTURE` stay skipped as unsupported (placeholder hash only).
+pub mod formula;
+pub use formula::{
+    SeedResolution, corner_spatial, fma_exact_f32, grad_from_spatial, resolve_seed_params,
+    seed_numbers, sin_exact_f32, with_seed_numbers, with_seed_numbers_from_file,
+};
+
+/// Production switch: while `false`, `NOISE` and `TEXTURE` stay skipped as unsupported.
 pub const DRAW_NOISE_AND_TEXTURE: bool = false;
 
 thread_local! {
@@ -81,9 +86,6 @@ pub const MAX_TEXTURE_RADIUS: f32 = 512.0;
 /// Maximum nested/stacked `TEXTURE` layers evaluated simultaneously (bounds work and recursion).
 pub const MAX_TEXTURE_STACK_DEPTH: usize = 16;
 
-/// Default placeholder tile side (power of two): `12 * 128 * 128 * 8 = 1.5 MiB`.
-pub const PLACEHOLDER_TILE_SIDE: u32 = 128;
-
 /// Exact 16 subpixel places in `[0, 1]^2` of an export pixel under Figma's 2x2 supersampling x 4x MSAA (S8).
 pub const SAMPLE_OFFSETS_16: [[f32; 2]; 16] = build_sample_offsets_16();
 
@@ -136,135 +138,38 @@ pub fn normalize_exact(vx: f32, vy: f32) -> [f32; 2] {
     [scale(vx), scale(vy)]
 }
 
-/// Pre-normalized 2D lattice gradients for `(i, j, channel, octave)`, shared verbatim by CPU and GPU.
-#[derive(Debug, Clone, PartialEq)]
+/// Closed-form lattice gradient parameters (`[h1/16, h2/16, w]` per channel and octave) shared by CPU and GPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoiseGradientSource {
-    width: u32,
-    height: u32,
-    gradients: Vec<[f32; 2]>,
-    is_placeholder: bool,
+    /// Pre-scaled `[h1 / 16.0, h2 / 16.0, w]` per `[channel][octave]`.
+    pub params: [[[f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS],
 }
-
-/// Byte length of the 4-`u32` header preceding gradient vectors in GPU storage layout.
-pub const GRADIENT_HEADER_BYTES: usize = 16;
 
 impl NoiseGradientSource {
-    /// Builds a source of power-of-two tile dimensions `(width, height)` from a per-lattice generator.
-    pub fn from_fn(
-        width: u32,
-        height: u32,
-        is_placeholder: bool,
-        mut fill: impl FnMut(i32, i32, u32, u32) -> [f32; 2],
-    ) -> Self {
-        assert!(width.is_power_of_two() && width > 0);
-        assert!(height.is_power_of_two() && height > 0);
-        let plane_len = (width as usize) * (height as usize);
-        let mut gradients = Vec::with_capacity(NOISE_PLANES * plane_len);
-        for channel in 0..NOISE_CHANNELS as u32 {
-            for octave in 0..NOISE_OCTAVES as u32 {
-                for j in 0..height {
-                    for i in 0..width {
-                        gradients.push(fill(i as i32, j as i32, channel, octave));
-                    }
-                }
-            }
-        }
-        Self {
-            width,
-            height,
-            gradients,
-            is_placeholder,
-        }
+    /// Resolves closed-form gradient parameters for `seed` across `needed_channels` via [`seed_numbers`].
+    pub fn for_seed(seed: u32, needed_channels: usize) -> (Self, SeedResolution) {
+        let (params, resolution) = resolve_seed_params(seed, needed_channels);
+        (Self { params }, resolution)
     }
 
-    /// Deterministic integer-hash placeholder source (`128x128` per `(channel, octave)` plane).
-    pub fn placeholder() -> Self {
-        Self::from_fn(
-            PLACEHOLDER_TILE_SIDE,
-            PLACEHOLDER_TILE_SIDE,
-            true,
-            placeholder_grad,
-        )
-    }
-
-    /// Global shared source used by CPU and uploaded once to the GPU.
-    pub fn global() -> &'static Self {
-        static GLOBAL: LazyLock<NoiseGradientSource> =
-            LazyLock::new(NoiseGradientSource::placeholder);
-        &GLOBAL
-    }
-
-    #[inline]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    #[inline]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    #[inline]
-    pub fn is_placeholder(&self) -> bool {
-        self.is_placeholder
-    }
-
-    /// Whole-number lattice gradient lookup `(gx, gy)` matching `noise_field.wgsl::grad_at` bit-for-bit.
+    /// Evaluates the closed-form unit lattice gradient `(gx, gy)` matching `noise_core.wgsl::grad_from_spatial`.
     #[inline]
     pub fn grad(&self, i: i32, j: i32, channel: u32, octave: u32) -> [f32; 2] {
-        let ix = (i as u32) & (self.width - 1);
-        let iy = (j as u32) & (self.height - 1);
-        let plane = channel * NOISE_OCTAVES as u32 + octave;
-        let idx = ((plane * self.height + iy) * self.width + ix) as usize;
-        self.gradients[idx]
+        let spatial = corner_spatial(i, j);
+        grad_from_spatial(spatial, self.params[channel as usize][octave as usize])
     }
 
-    /// Byte length of [`Self::to_storage_bytes`].
-    pub fn storage_bytes_len(&self) -> usize {
-        GRADIENT_HEADER_BYTES + self.gradients.len() * size_of::<[f32; 2]>()
-    }
-
-    /// Serializes header + unit gradients for a read-only WGSL storage buffer (no driver filtering).
-    pub fn to_storage_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.storage_bytes_len());
-        for word in [self.width, self.height, self.width - 1, self.height - 1] {
-            bytes.extend_from_slice(&word.to_le_bytes());
+    /// Packs `[h1/16, h2/16, w, 0.0]` for `channels` (`2` for TEXTURE, `4` for NOISE) x `3` octaves into uniform floats.
+    pub fn uniform_params(&self, channels: usize) -> Vec<[f32; 4]> {
+        let count = channels.min(NOISE_CHANNELS);
+        let mut out = Vec::with_capacity(count * NOISE_OCTAVES);
+        for ch_params in self.params.iter().take(count) {
+            for &[h1, h2, w] in ch_params {
+                out.push([h1, h2, w, 0.0]);
+            }
         }
-        for [gx, gy] in &self.gradients {
-            bytes.extend_from_slice(&gx.to_le_bytes());
-            bytes.extend_from_slice(&gy.to_le_bytes());
-        }
-        bytes
+        out
     }
-}
-
-fn pcg32_step(mut state: u32) -> u32 {
-    state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    let word = ((state >> ((state >> 28).wrapping_add(4))) ^ state).wrapping_mul(277_803_737);
-    (word >> 22) ^ word
-}
-
-fn placeholder_grad(i: i32, j: i32, channel: u32, octave: u32) -> [f32; 2] {
-    if i == 0 && j == 0 {
-        return normalize_exact(-1.0, -1.0);
-    }
-    let mix = pcg32_step(
-        (i as u32)
-            .wrapping_mul(374_761_393)
-            .wrapping_add((j as u32).wrapping_mul(668_265_263))
-            .wrapping_add(channel.wrapping_mul(2_246_822_519))
-            .wrapping_add(octave.wrapping_mul(3_266_489_917)),
-    );
-    let hx = pcg32_step(mix ^ 0x9e37_79b9);
-    let hy = pcg32_step(hx ^ 0x85eb_ca6b);
-    let to_unit = |h: u32| ((h >> 8) as f32) * (1.0 / 16_777_216.0);
-    let mut vx = 2.0 * to_unit(hx) - 1.0;
-    let mut vy = 2.0 * to_unit(hy) - 1.0;
-    if vx == 0.0 && vy == 0.0 {
-        vx = -1.0;
-        vy = -1.0;
-    }
-    normalize_exact(vx, vy)
 }
 
 /// Cubic Hermite fade `t^2 * (3 - 2t)` matching `noise_field.wgsl::fade_cubic` bit-for-bit.
@@ -285,15 +190,15 @@ pub fn clamp_lattice_coord(value: f32) -> f32 {
     }
 }
 
-/// One octave of 2D cubic Perlin gradient noise at `(x, y)` using `source`.
+/// Evaluates `N` channels of one 2D cubic Perlin octave sharing `corner_spatial` across all `N` channels.
 #[inline]
-pub fn perlin_octave(
+pub fn perlin_octave_multi<const N: usize>(
     source: &NoiseGradientSource,
     x: f32,
     y: f32,
-    channel: u32,
+    channels: [u32; N],
     octave: u32,
-) -> f32 {
+) -> [f32; N] {
     let fl_x = x.floor();
     let fl_y = y.floor();
     let i0 = fl_x as i32;
@@ -305,27 +210,59 @@ pub fn perlin_octave(
     let sx = fade_cubic(fx);
     let sy = fade_cubic(fy);
 
-    let dot = |g: [f32; 2], dx: f32, dy: f32| unfused1(unfused1(g[0] * dx) + unfused1(g[1] * dy));
-    let d00 = dot(source.grad(i0, j0, channel, octave), fx, fy);
-    let d10 = dot(source.grad(i0 + 1, j0, channel, octave), fx1, fy);
-    let d01 = dot(source.grad(i0, j0 + 1, channel, octave), fx, fy1);
-    let d11 = dot(source.grad(i0 + 1, j0 + 1, channel, octave), fx1, fy1);
+    let s00 = corner_spatial(i0, j0);
+    let s10 = corner_spatial(i0 + 1, j0);
+    let s01 = corner_spatial(i0, j0 + 1);
+    let s11 = corner_spatial(i0 + 1, j0 + 1);
 
-    let ix0 = unfused1(d00 + unfused1(sx * unfused1(d10 - d00)));
-    let ix1 = unfused1(d01 + unfused1(sx * unfused1(d11 - d01)));
-    unfused1(ix0 + unfused1(sy * unfused1(ix1 - ix0)))
+    let dot = |g: [f32; 2], dx: f32, dy: f32| unfused1(unfused1(g[0] * dx) + unfused1(g[1] * dy));
+    std::array::from_fn(|k| {
+        let p = source.params[channels[k] as usize][octave as usize];
+        let d00 = dot(grad_from_spatial(s00, p), fx, fy);
+        let d10 = dot(grad_from_spatial(s10, p), fx1, fy);
+        let d01 = dot(grad_from_spatial(s01, p), fx, fy1);
+        let d11 = dot(grad_from_spatial(s11, p), fx1, fy1);
+        let ix0 = unfused1(d00 + unfused1(sx * unfused1(d10 - d00)));
+        let ix1 = unfused1(d01 + unfused1(sx * unfused1(d11 - d01)));
+        unfused1(ix0 + unfused1(sy * unfused1(ix1 - ix0)))
+    })
+}
+
+/// One octave of 2D cubic Perlin gradient noise at `(x, y)` using `source`.
+#[inline]
+pub fn perlin_octave(
+    source: &NoiseGradientSource,
+    x: f32,
+    y: f32,
+    channel: u32,
+    octave: u32,
+) -> f32 {
+    perlin_octave_multi(source, x, y, [channel], octave)[0]
+}
+
+/// Unclamped 3-octave Perlin sum across `N` channels sharing `corner_spatial` per octave.
+#[inline]
+pub fn perlin_3oct_multi<const N: usize>(
+    source: &NoiseGradientSource,
+    u: f32,
+    v: f32,
+    channels: [u32; N],
+) -> [f32; N] {
+    let u = clamp_lattice_coord(u);
+    let v = clamp_lattice_coord(v);
+    let o0 = perlin_octave_multi(source, u, v, channels, 0);
+    let o1 = perlin_octave_multi(source, u * 2.0, v * 2.0, channels, 1);
+    let o2 = perlin_octave_multi(source, u * 4.0, v * 4.0, channels, 2);
+    std::array::from_fn(|k| {
+        let s1 = unfused1(o0[k] + unfused1(0.5 * o1[k]));
+        unfused1(s1 + unfused1(0.25 * o2[k]))
+    })
 }
 
 /// Unclamped 3-octave Perlin sum `sum_{k=0..3} 2^{-k} * perlin(2^k u, 2^k v)` (range `[-1.24, +1.24]`).
 #[inline]
 pub fn perlin_3oct(source: &NoiseGradientSource, u: f32, v: f32, channel: u32) -> f32 {
-    let u = clamp_lattice_coord(u);
-    let v = clamp_lattice_coord(v);
-    let o0 = perlin_octave(source, u, v, channel, 0);
-    let o1 = perlin_octave(source, u * 2.0, v * 2.0, channel, 1);
-    let o2 = perlin_octave(source, u * 4.0, v * 4.0, channel, 2);
-    let s1 = unfused1(o0 + unfused1(0.5 * o1));
-    unfused1(s1 + unfused1(0.25 * o2))
+    perlin_3oct_multi(source, u, v, [channel])[0]
 }
 
 /// Unclamped channel noise value `0.5 + perlin_3oct(u, v, channel)`.
@@ -485,9 +422,10 @@ pub fn eval_noise_color(
     let threshold = unfused1(0.5 * density);
     match params.kind {
         NoiseKind::Monotone => {
-            let nr = noise_channel(source, u, v, CH_R);
-            let ng = noise_channel(source, u, v, CH_G);
-            let nb = noise_channel(source, u, v, CH_B);
+            let [pr, pg, pb] = perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B]);
+            let nr = unfused1(0.5 + pr);
+            let ng = unfused1(0.5 + pg);
+            let nb = unfused1(0.5 + pb);
             if noise_luminance(nr, ng, nb) < threshold {
                 premul_color(params.color)
             } else {
@@ -495,9 +433,10 @@ pub fn eval_noise_color(
             }
         }
         NoiseKind::Duotone => {
-            let nr = noise_channel(source, u, v, CH_R);
-            let ng = noise_channel(source, u, v, CH_G);
-            let nb = noise_channel(source, u, v, CH_B);
+            let [pr, pg, pb] = perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B]);
+            let nr = unfused1(0.5 + pr);
+            let ng = unfused1(0.5 + pg);
+            let nb = unfused1(0.5 + pb);
             let lum = noise_luminance(nr, ng, nb);
             if lum < threshold {
                 premul_color(params.secondary_color)
@@ -518,9 +457,10 @@ pub fn eval_noise_color(
                 if a <= 0.0 {
                     return [0.0; 4];
                 }
-                let nr = noise_channel(source, u, v, CH_R).clamp(0.0, 1.0);
-                let ng = noise_channel(source, u, v, CH_G).clamp(0.0, 1.0);
-                let nb = noise_channel(source, u, v, CH_B).clamp(0.0, 1.0);
+                let [pr, pg, pb] = perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B]);
+                let nr = unfused1(0.5 + pr).clamp(0.0, 1.0);
+                let ng = unfused1(0.5 + pg).clamp(0.0, 1.0);
+                let nb = unfused1(0.5 + pb).clamp(0.0, 1.0);
                 [unfused1(nr * a), unfused1(ng * a), unfused1(nb * a), a]
             } else {
                 [0.0; 4]
@@ -638,8 +578,267 @@ pub fn eval_texture_sample(
         return [0; 4];
     }
     let [u, v] = map.sample_uv(root_texel, sample_offset);
-    let dr = perlin_3oct(source, u, v, CH_R);
-    let dg = perlin_3oct(source, u, v, CH_G);
+    let [dr, dg] = perlin_3oct_multi(source, u, v, [CH_R, CH_G]);
+    let dx_ex = unfused1(unfused1(export_disp_mat[0] * dr) + unfused1(export_disp_mat[1] * dg));
+    let dy_ex = unfused1(unfused1(export_disp_mat[2] * dr) + unfused1(export_disp_mat[3] * dg));
+    let src_x = root_texel[0].wrapping_sub(src_origin_canvas[0]);
+    let src_y = root_texel[1].wrapping_sub(src_origin_canvas[1]);
+    let (base, sub) = if supersample == 2 {
+        (
+            [src_x >> 1, src_y >> 1],
+            [
+                unfused1(unfused1(unfused1((src_x & 1) as f32 + sample_offset[0]) * 0.5) - 0.5),
+                unfused1(unfused1(unfused1((src_y & 1) as f32 + sample_offset[1]) * 0.5) - 0.5),
+            ],
+        )
+    } else {
+        (
+            [src_x, src_y],
+            [
+                unfused1(sample_offset[0] - 0.5),
+                unfused1(sample_offset[1] - 0.5),
+            ],
+        )
+    };
+    let disp_rel = [unfused1(sub[0] + dx_ex), unfused1(sub[1] + dy_ex)];
+    let disp = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, disp_rel);
+    let out = if clip_to_shape {
+        let orig = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, sub);
+        let rest = unfused1(1.0 - disp[3]);
+        std::array::from_fn(|c| unfused1(disp[c] + unfused1(rest * orig[c])))
+    } else {
+        disp
+    };
+    out.map(store)
+}
+
+/// Stack-only 1-cell cache per octave for CPU row scans; returns bit-identical gradients with zero heap allocation.
+#[derive(Debug, Clone)]
+pub struct NoiseCellCache {
+    octaves: [CachedCell; NOISE_OCTAVES],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedCell {
+    valid: bool,
+    i0: i32,
+    j0: i32,
+    grads: [[[f32; 2]; 4]; NOISE_CHANNELS],
+}
+
+impl NoiseCellCache {
+    pub fn new() -> Self {
+        Self {
+            octaves: [CachedCell {
+                valid: false,
+                i0: 0,
+                j0: 0,
+                grads: [[[0.0; 2]; 4]; NOISE_CHANNELS],
+            }; NOISE_OCTAVES],
+        }
+    }
+
+    #[inline]
+    fn cell_grads(
+        &mut self,
+        source: &NoiseGradientSource,
+        i0: i32,
+        j0: i32,
+        octave: usize,
+        channels: usize,
+    ) -> &[[[f32; 2]; 4]; NOISE_CHANNELS] {
+        let slot = &mut self.octaves[octave];
+        if !slot.valid || slot.i0 != i0 || slot.j0 != j0 {
+            let s00 = corner_spatial(i0, j0);
+            let s10 = corner_spatial(i0 + 1, j0);
+            let s01 = corner_spatial(i0, j0 + 1);
+            let s11 = corner_spatial(i0 + 1, j0 + 1);
+            for ch in 0..channels {
+                let p = source.params[ch][octave];
+                slot.grads[ch] = [
+                    grad_from_spatial(s00, p),
+                    grad_from_spatial(s10, p),
+                    grad_from_spatial(s01, p),
+                    grad_from_spatial(s11, p),
+                ];
+            }
+            slot.valid = true;
+            slot.i0 = i0;
+            slot.j0 = j0;
+        }
+        &slot.grads
+    }
+
+    #[inline]
+    fn perlin_octave_cached<const N: usize>(
+        &mut self,
+        source: &NoiseGradientSource,
+        x: f32,
+        y: f32,
+        channels: [u32; N],
+        octave: usize,
+        fill_channels: usize,
+    ) -> [f32; N] {
+        let fl_x = x.floor();
+        let fl_y = y.floor();
+        let i0 = fl_x as i32;
+        let j0 = fl_y as i32;
+        let fx = unfused1(x - fl_x);
+        let fy = unfused1(y - fl_y);
+        let fx1 = unfused1(fx - 1.0);
+        let fy1 = unfused1(fy - 1.0);
+        let sx = fade_cubic(fx);
+        let sy = fade_cubic(fy);
+        let grads = self.cell_grads(source, i0, j0, octave, fill_channels);
+        let dot =
+            |g: [f32; 2], dx: f32, dy: f32| unfused1(unfused1(g[0] * dx) + unfused1(g[1] * dy));
+        std::array::from_fn(|k| {
+            let g = grads[channels[k] as usize];
+            let d00 = dot(g[0], fx, fy);
+            let d10 = dot(g[1], fx1, fy);
+            let d01 = dot(g[2], fx, fy1);
+            let d11 = dot(g[3], fx1, fy1);
+            let ix0 = unfused1(d00 + unfused1(sx * unfused1(d10 - d00)));
+            let ix1 = unfused1(d01 + unfused1(sx * unfused1(d11 - d01)));
+            unfused1(ix0 + unfused1(sy * unfused1(ix1 - ix0)))
+        })
+    }
+
+    #[inline]
+    pub fn perlin_3oct_multi<const N: usize>(
+        &mut self,
+        source: &NoiseGradientSource,
+        u: f32,
+        v: f32,
+        channels: [u32; N],
+        fill_channels: usize,
+    ) -> [f32; N] {
+        let u = clamp_lattice_coord(u);
+        let v = clamp_lattice_coord(v);
+        let o0 = self.perlin_octave_cached(source, u, v, channels, 0, fill_channels);
+        let o1 = self.perlin_octave_cached(
+            source,
+            unfused1(u * 2.0),
+            unfused1(v * 2.0),
+            channels,
+            1,
+            fill_channels,
+        );
+        let o2 = self.perlin_octave_cached(
+            source,
+            unfused1(u * 4.0),
+            unfused1(v * 4.0),
+            channels,
+            2,
+            fill_channels,
+        );
+        std::array::from_fn(|k| {
+            let s1 = unfused1(o0[k] + unfused1(0.5 * o1[k]));
+            unfused1(s1 + unfused1(0.25 * o2[k]))
+        })
+    }
+}
+
+impl Default for NoiseCellCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Evaluates one `NOISE` sample using a stack-local [`NoiseCellCache`], bit-identical to [`eval_noise_sample`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn eval_noise_sample_cached(
+    cache: &mut NoiseCellCache,
+    source: &NoiseGradientSource,
+    map: &NoiseCoordMap,
+    params: &NoiseEvalParams,
+    root_texel: [i32; 2],
+    sample_offset: [f32; 2],
+    dst: [u8; 4],
+    rounding: FigmaRounding,
+) -> [u8; 4] {
+    if dst[3] == 0 {
+        return [0; 4];
+    }
+    let density = if params.density.is_finite() {
+        params.density.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if density <= 0.0 {
+        return blend_atop(params.blend_mode, [0.0; 4], dst, rounding);
+    }
+    let [u, v] = map.sample_uv(root_texel, sample_offset);
+    let threshold = unfused1(0.5 * density);
+    let noise = match params.kind {
+        NoiseKind::Monotone => {
+            let [pr, pg, pb] = cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B], 3);
+            let lum = noise_luminance(unfused1(0.5 + pr), unfused1(0.5 + pg), unfused1(0.5 + pb));
+            if lum < threshold {
+                premul_color(params.color)
+            } else {
+                [0.0; 4]
+            }
+        }
+        NoiseKind::Duotone => {
+            let [pr, pg, pb] = cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B], 3);
+            let lum = noise_luminance(unfused1(0.5 + pr), unfused1(0.5 + pg), unfused1(0.5 + pb));
+            if lum < threshold {
+                premul_color(params.secondary_color)
+            } else if lum > unfused1(1.0 - threshold) {
+                premul_color(params.color)
+            } else {
+                [0.0; 4]
+            }
+        }
+        NoiseKind::Multitone => {
+            let [pr, pg, pb, pa] =
+                cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B, CH_A], 4);
+            if unfused1(0.5 + pa) < threshold {
+                let a = if params.opacity.is_finite() {
+                    params.opacity.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if a <= 0.0 {
+                    [0.0; 4]
+                } else {
+                    let nr = unfused1(0.5 + pr).clamp(0.0, 1.0);
+                    let ng = unfused1(0.5 + pg).clamp(0.0, 1.0);
+                    let nb = unfused1(0.5 + pb).clamp(0.0, 1.0);
+                    [unfused1(nr * a), unfused1(ng * a), unfused1(nb * a), a]
+                }
+            } else {
+                [0.0; 4]
+            }
+        }
+    };
+    blend_atop(params.blend_mode, noise, dst, rounding)
+}
+
+/// Evaluates one `TEXTURE` sample using a stack-local [`NoiseCellCache`], bit-identical to [`eval_texture_sample`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn eval_texture_sample_cached(
+    cache: &mut NoiseCellCache,
+    source: &NoiseGradientSource,
+    map: &NoiseCoordMap,
+    export_disp_mat: [f32; 4],
+    src_export: &[u8],
+    src_size: [u32; 2],
+    src_origin_canvas: [i32; 2],
+    supersample: u32,
+    clip_to_shape: bool,
+    root_texel: [i32; 2],
+    sample_offset: [f32; 2],
+    shape_alpha: u8,
+) -> [u8; 4] {
+    if clip_to_shape && shape_alpha == 0 {
+        return [0; 4];
+    }
+    let [u, v] = map.sample_uv(root_texel, sample_offset);
+    let [dr, dg] = cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G], 2);
     let dx_ex = unfused1(unfused1(export_disp_mat[0] * dr) + unfused1(export_disp_mat[1] * dg));
     let dy_ex = unfused1(unfused1(export_disp_mat[2] * dr) + unfused1(export_disp_mat[3] * dg));
     let src_x = root_texel[0].wrapping_sub(src_origin_canvas[0]);

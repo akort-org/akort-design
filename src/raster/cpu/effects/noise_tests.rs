@@ -38,6 +38,7 @@ fn build_stacked_clipped(side: u32, depth: usize, budget: &RequestMemoryBudget) 
                 noise_size: [8.0, 8.0],
                 radius: 2.0,
                 clip_to_shape: true,
+                seed: 0,
             },
         )
         .unwrap();
@@ -248,6 +249,7 @@ fn two_backdrop_redraws_same_region_different_colors_give_different_pixels() {
                 noise_size: [4.0, 4.0],
                 radius: 4.0,
                 clip_to_shape: true,
+                seed: 0,
             },
         )
         .unwrap();

@@ -5,8 +5,7 @@ use wgpu::BindingResource::TextureView as View;
 use super::super::final_resolve::resolve_msaa_to_1x;
 use super::super::pack::blend_id;
 use super::super::pipelines::{
-    COLOR_FORMAT, Program, Target, bind_group_layout, depth_stencil, storage_type, texture_type,
-    uniform_type,
+    COLOR_FORMAT, Program, Target, bind_group_layout, depth_stencil, texture_type, uniform_type,
 };
 use super::super::replay_state::{FrameArea, GpuReplaySession};
 use super::super::shaders::{NOISE_FIELD_WGSL, TEXTURE_FIELD_WGSL};
@@ -18,12 +17,13 @@ use crate::raster::cpu::{aligned_texture_source_box, texture_export_disp_mat};
 use crate::raster::display_list::{NoiseSpec, TextureSpec};
 use crate::raster::exact::glass::unfused1;
 use crate::raster::exact::noise_field::{
-    GRADIENT_HEADER_BYTES, MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, noise_mapping_refused_diag,
+    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseGradientSource, NoiseKind,
+    noise_mapping_refused_diag,
 };
 use crate::raster::push_diagnostic_dedup_into;
 
-const NOISE_UNIFORM_BYTES: usize = 96;
-const TEXTURE_UNIFORM_BYTES: usize = 96;
+const NOISE_UNIFORM_BYTES: usize = 288;
+const TEXTURE_UNIFORM_BYTES: usize = 192;
 
 #[derive(Debug)]
 pub struct NoisePipelines {
@@ -46,7 +46,6 @@ impl NoisePipelines {
 
         let noise_types = [
             uniform_type(NOISE_UNIFORM_BYTES, false),
-            storage_type(GRADIENT_HEADER_BYTES + 8),
             texture_type(float, true),
         ];
         let noise_layout = bind_group_layout(device, "noise_field", &noise_types);
@@ -68,7 +67,6 @@ impl NoisePipelines {
 
         let texture_types = [
             uniform_type(TEXTURE_UNIFORM_BYTES, false),
-            storage_type(GRADIENT_HEADER_BYTES + 8),
             texture_type(float, true),
             texture_type(float, false),
         ];
@@ -145,6 +143,13 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         0.0
     };
     let blend = blend_id(spec.blend_mode, session.rounding);
+    let needed_channels = if spec.kind == NoiseKind::Multitone {
+        4
+    } else {
+        3
+    };
+    let (source, _) = NoiseGradientSource::for_seed(spec.seed, needed_channels);
+    let seed_params = source.uniform_params(4);
     let uniform = upload_uniform(session, NOISE_UNIFORM_BYTES, |out| {
         out.write_i32(origin[0])?;
         out.write_i32(origin[1])?;
@@ -167,6 +172,11 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         for v in premul(spec.secondary_color) {
             out.write_f32(v)?;
         }
+        for row in &seed_params {
+            for &v in row {
+                out.write_f32(v)?;
+            }
+        }
         Ok(())
     })?;
     session.charge(covers_cost(1, 1, area.size()))?;
@@ -174,14 +184,7 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
     let group = bind_group(
         session,
         &session.pipes.noise.noise_layout,
-        &[
-            uniform.binding(),
-            session
-                .ctx
-                .noise_field
-                .binding(&session.ctx.device, &session.ctx.queue),
-            View(&src_view),
-        ],
+        &[uniform.binding(), View(&src_view)],
     );
     let pipeline = &session.pipes.noise.noise_4x;
     let pass = session.frame_pass(area)?;
@@ -276,6 +279,8 @@ pub fn draw_textured_layer(
     let src_export_view = view_of(&src_export);
 
     let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
+    let (source, _) = NoiseGradientSource::for_seed(spec.seed, 2);
+    let seed_params = source.uniform_params(2);
     let uniform = upload_uniform(session, TEXTURE_UNIFORM_BYTES, |out| {
         out.write_i32(dest_origin[0])?;
         out.write_i32(dest_origin[1])?;
@@ -298,7 +303,13 @@ pub fn draw_textured_layer(
         out.write_i32(src_size[0] as i32)?;
         out.write_i32(src_size[1] as i32)?;
         out.write_u32(0)?;
-        out.write_u32(0)
+        out.write_u32(0)?;
+        for row in &seed_params {
+            for &v in row {
+                out.write_f32(v)?;
+            }
+        }
+        Ok(())
     })?;
     let taps = if spec.clip_to_shape { 9 } else { 4 };
     session.charge(covers_cost(1, taps, area.size()))?;
@@ -307,10 +318,6 @@ pub fn draw_textured_layer(
         &session.pipes.noise.texture_layout,
         &[
             uniform.binding(),
-            session
-                .ctx
-                .noise_field
-                .binding(&session.ctx.device, &session.ctx.queue),
             View(&src_msaa_view),
             View(&src_export_view),
         ],

@@ -7,6 +7,7 @@ use cosmic_text::{
     fontdb,
     skrifa::{FontRef, MetadataProvider, Tag, raw::TableProvider},
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
@@ -118,6 +119,31 @@ struct FaceRegistrationMeta {
 /// Styles whose line height is kept.
 const MAX_LINE_HEIGHTS: usize = 1024;
 
+pub(super) enum InitialFontSource<'a> {
+    Embedded,
+    FontDirs(&'a str),
+    System,
+}
+
+pub(super) fn initial_font_hasher(source: InitialFontSource<'_>) -> Sha256 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"font_state:v1\0");
+    match source {
+        InitialFontSource::Embedded => {
+            hasher.update(b"embedded\0");
+        }
+        InitialFontSource::FontDirs(fingerprint) => {
+            hasher.update(b"dirs\0");
+            hasher.update((fingerprint.len() as u64).to_le_bytes());
+            hasher.update(fingerprint.as_bytes());
+        }
+        InitialFontSource::System => {
+            hasher.update(b"system\0");
+        }
+    }
+    hasher
+}
+
 pub(super) struct ShaperState {
     pub(super) font_system: FontSystem,
     pub(super) faces_by_db_id: HashMap<fontdb::ID, FaceEntry>,
@@ -125,6 +151,8 @@ pub(super) struct ShaperState {
     pub(super) retained_font_bytes: usize,
     pub(super) budget: Option<RequestMemoryBudget>,
     pub(super) font_reservations: Vec<MemoryReservation>,
+    font_generation: u64,
+    font_hasher: Sha256,
     /// Natural line heights by family, weight and italic.
     line_heights: HashMap<(String, u16, bool), f32>,
 }
@@ -165,6 +193,7 @@ impl ShaperState {
         retained_font_bytes: usize,
         budget: Option<RequestMemoryBudget>,
         font_reservations: Vec<MemoryReservation>,
+        font_hasher: Sha256,
     ) -> Self {
         let font_system = FontSystem::new_with_locale_and_db("en-US".to_owned(), db);
         let mut state = Self {
@@ -174,10 +203,32 @@ impl ShaperState {
             retained_font_bytes,
             budget,
             font_reservations,
+            font_generation: 0,
+            font_hasher,
             line_heights: HashMap::new(),
         };
         state.register_all_faces();
         state
+    }
+
+    pub(super) fn font_state(&self) -> super::FontState {
+        super::FontState {
+            generation: self.font_generation,
+            digest: hex::encode(self.font_hasher.clone().finalize()),
+        }
+    }
+
+    pub(super) fn next_font_generation(&self) -> DesignResult<u64> {
+        self.font_generation
+            .checked_add(1)
+            .ok_or_else(|| DesignError::Internal("font generation overflow".to_owned()))
+    }
+
+    pub(super) fn record_runtime_font(&mut self, bytes: &[u8], next_generation: u64) {
+        self.font_hasher.update(b"runtime\0");
+        self.font_hasher.update((bytes.len() as u64).to_le_bytes());
+        self.font_hasher.update(bytes);
+        self.font_generation = next_generation;
     }
 
     fn register_all_faces(&mut self) {
@@ -390,13 +441,20 @@ pub(super) fn build_embedded_db() -> fontdb::Database {
     db
 }
 
-pub(super) fn build_db_from_font_bytes(fonts: Vec<Vec<u8>>) -> (fontdb::Database, usize) {
+pub(super) fn build_db_from_font_bytes(fonts: Vec<Vec<u8>>) -> (fontdb::Database, usize, Sha256) {
     let mut db = fontdb::Database::new();
     let mut retained_bytes = 0usize;
+    let mut hasher = Sha256::new();
+    hasher.update(b"font_state:v1\0bytes_only\0");
     for bytes in fonts {
         let byte_len = bytes.len();
-        let ids = db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
+        let source = Arc::new(bytes);
+        let ids = db.load_font_source(fontdb::Source::Binary(
+            Arc::clone(&source) as Arc<dyn AsRef<[u8]> + Sync + Send>
+        ));
         if !ids.is_empty() {
+            hasher.update((byte_len as u64).to_le_bytes());
+            hasher.update(source.as_slice());
             retained_bytes = retained_bytes.saturating_add(byte_len);
         }
     }
@@ -412,7 +470,7 @@ pub(super) fn build_db_from_font_bytes(fonts: Vec<Vec<u8>>) -> (fontdb::Database
         db.set_serif_family(family.clone());
         db.set_monospace_family(family);
     }
-    (db, retained_bytes)
+    (db, retained_bytes, hasher)
 }
 
 fn slugify(input: &str) -> String {

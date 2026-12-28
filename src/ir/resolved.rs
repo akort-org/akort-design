@@ -2,6 +2,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Cursor, Read};
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -51,10 +52,28 @@ impl fmt::Debug for AssetStream<'_> {
     }
 }
 
+/// A ZIP member as the central directory describes it.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    pub name: String,
+    pub method: u16,
+    pub crc32: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    /// From its local header to the end of its data.
+    pub bytes: Range<u64>,
+}
+
 pub trait AssetStreamSource: Send + Sync {
     fn byte_len(&self) -> u64;
     /// Opens a fresh reader at offset 0; may be called more than once.
     fn open(&self) -> DesignResult<AssetStream<'_>>;
+    /// The ZIP member behind the asset; `None` for any other source.
+    #[doc(hidden)]
+    fn archive_entry(&self) -> DesignResult<Option<ArchiveEntry>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone)]
@@ -71,6 +90,10 @@ impl AssetSourceHandle {
 
     pub fn open(&self) -> DesignResult<AssetStream<'_>> {
         self.0.open()
+    }
+
+    pub(crate) fn archive_entry(&self) -> DesignResult<Option<ArchiveEntry>> {
+        self.0.archive_entry()
     }
 }
 

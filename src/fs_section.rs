@@ -1,7 +1,9 @@
 //! Bounded file-section reads.
 
+use std::fmt;
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -11,8 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
+use crate::kiwi::convert::MAX_VERIFIED_IMAGE_BYTES;
 use crate::kiwi::wire::is_zip_archive;
-use crate::limits::DesignLimits;
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -57,7 +60,130 @@ fn mtime_nanos(meta: &Metadata) -> io::Result<i128> {
 struct SectionFile {
     label: String,
     identity: FileIdentity,
-    file: Mutex<File>,
+    content: SectionContent,
+}
+
+#[derive(Debug)]
+enum SectionContent {
+    Open(Mutex<File>),
+    Copied(RangeCopy),
+}
+
+/// A range of the file and where its bytes start in the copy.
+#[derive(Debug, PartialEq, Eq)]
+struct CopiedSpan {
+    file: Range<u64>,
+    start: usize,
+}
+
+/// The bytes of some ranges of a file, taken in file order.
+struct RangeCopy {
+    /// Ascending, not empty, neither overlapping nor touching.
+    spans: Vec<CopiedSpan>,
+    /// The first span that is not complete yet.
+    next: usize,
+    bytes: Vec<u8>,
+    _reservation: MemoryReservation,
+}
+
+impl fmt::Debug for RangeCopy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RangeCopy")
+            .field("spans", &self.spans)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RangeCopy {
+    fn new(
+        ranges: &[Range<u64>],
+        file_len: u64,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        let (spans, total) = plan_spans(ranges, file_len)?;
+        let reservation = budget.try_reserve(total)?;
+        Ok(Self {
+            spans,
+            next: 0,
+            bytes: Vec::with_capacity(total),
+            _reservation: reservation,
+        })
+    }
+
+    /// Keeps what the ranges need of `chunk`, which lies at `offset` and follows the chunk before it.
+    fn append(&mut self, offset: u64, chunk: &[u8]) {
+        let chunk_end = offset + chunk.len() as u64;
+        while let Some(CopiedSpan { file, .. }) = self.spans.get(self.next) {
+            if file.start >= chunk_end {
+                break;
+            }
+            let from = (file.start.max(offset) - offset) as usize;
+            let to = (file.end.min(chunk_end) - offset) as usize;
+            self.bytes.extend_from_slice(&chunk[from..to]);
+            if file.end > chunk_end {
+                break;
+            }
+            self.next += 1;
+        }
+    }
+
+    /// `None` unless one span holds all of `offset..offset + len`.
+    fn get(&self, offset: u64, len: u64) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        let end = offset.checked_add(len)?;
+        let after = self.spans.partition_point(|span| span.file.start <= offset);
+        let span = &self.spans[after.checked_sub(1)?];
+        if end > span.file.end {
+            return None;
+        }
+        let start = span.start + usize::try_from(offset - span.file.start).ok()?;
+        self.bytes.get(start..start + usize::try_from(len).ok()?)
+    }
+}
+
+/// Checks untrusted `ranges` and returns them sorted, with touching ones joined, and their total length.
+fn plan_spans(ranges: &[Range<u64>], file_len: u64) -> DesignResult<(Vec<CopiedSpan>, usize)> {
+    if let Some(bad) = ranges
+        .iter()
+        .find(|range| range.start > range.end || range.end > file_len)
+    {
+        return Err(DesignError::InvalidParams(format!(
+            "range {bad:?} is reversed or outside a file of {file_len} bytes"
+        )));
+    }
+    let mut sorted: Vec<_> = ranges.iter().filter(|range| !range.is_empty()).collect();
+    sorted.sort_unstable_by_key(|range| range.start);
+    if let Some(pair) = sorted.windows(2).find(|pair| pair[0].end > pair[1].start) {
+        return Err(DesignError::InvalidParams(format!(
+            "ranges {:?} and {:?} overlap",
+            pair[0], pair[1]
+        )));
+    }
+    // Disjoint ranges inside the file, so the sum cannot overflow.
+    let total: u64 = sorted.iter().map(|range| range.end - range.start).sum();
+    if total > MAX_VERIFIED_IMAGE_BYTES as u64 {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_VERIFIED_IMAGE_BYTES",
+            actual: total,
+            max: MAX_VERIFIED_IMAGE_BYTES as u64,
+        });
+    }
+    let mut spans: Vec<CopiedSpan> = Vec::new();
+    let mut start = 0_usize;
+    for range in sorted {
+        match spans.last_mut() {
+            Some(last) if last.file.end == range.start => last.file.end = range.end,
+            _ => spans.push(CopiedSpan {
+                file: range.clone(),
+                start,
+            }),
+        }
+        start += (range.end - range.start) as usize;
+    }
+    Ok((spans, start))
 }
 
 /// Read-only handle on one regular file, pinned to the identity seen at open. Cheap to clone (Arc).
@@ -79,7 +205,7 @@ impl FileSection {
             inner: Arc::new(SectionFile {
                 label,
                 identity,
-                file: Mutex::new(file),
+                content: SectionContent::Open(Mutex::new(file)),
             }),
         })
     }
@@ -103,7 +229,10 @@ impl FileSection {
 
     /// Errors when the open file no longer has the identity seen at open.
     pub fn verify_unchanged(&self) -> DesignResult<()> {
-        self.check_identity(&self.lock_file())
+        match &self.inner.content {
+            SectionContent::Open(file) => self.check_identity(&lock_file(file)),
+            SectionContent::Copied(_) => Ok(()),
+        }
     }
 
     /// Exact positional read; verifies identity after reading.
@@ -125,6 +254,9 @@ impl FileSection {
                     self.len()
                 ))
             })?;
+        if let SectionContent::Copied(copy) = &self.inner.content {
+            self.copied(copy, offset, len)?;
+        }
         Ok(SectionReader {
             section: self.clone(),
             pos: offset,
@@ -134,6 +266,33 @@ impl FileSection {
 
     /// Whole-file SHA-256 in STREAM_CHUNK_BYTES chunks.
     pub fn digest(&self) -> DesignResult<FileDigest> {
+        self.digest_chunks(|_, _| ())
+    }
+
+    /// Hashes the file and copies `ranges` from the same reads; the copy fails reads outside of them.
+    pub(crate) fn digest_and_copy(
+        &self,
+        ranges: &[Range<u64>],
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<(FileDigest, FileSection)> {
+        let mut copy = RangeCopy::new(ranges, self.len(), budget)?;
+        let digest = self.digest_chunks(|offset, chunk| copy.append(offset, chunk))?;
+        Ok((digest, self.with_copy(copy)))
+    }
+
+    fn with_copy(&self, copy: RangeCopy) -> FileSection {
+        FileSection {
+            inner: Arc::new(SectionFile {
+                label: self.inner.label.clone(),
+                identity: self.inner.identity,
+                content: SectionContent::Copied(copy),
+            }),
+        }
+    }
+
+    /// Lends each chunk to `seen` with its offset, after it was hashed.
+    fn digest_chunks(&self, mut seen: impl FnMut(u64, &[u8])) -> DesignResult<FileDigest> {
+        let mut offset = 0_u64;
         let mut reader = self.reader(0, self.len())?;
         let mut hasher = Sha256::new();
         let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
@@ -143,6 +302,8 @@ impl FileSection {
                 break;
             }
             hasher.update(&chunk[..read_n]);
+            seen(offset, &chunk[..read_n]);
+            offset += read_n as u64;
         }
         Ok(FileDigest {
             len: self.len(),
@@ -181,12 +342,13 @@ impl FileSection {
         Ok(())
     }
 
-    fn lock_file(&self) -> MutexGuard<'_, File> {
-        // Every read seeks first, so a lock poisoned by another thread leaves no state to repair.
-        self.inner
-            .file
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn copied<'a>(&self, copy: &'a RangeCopy, offset: u64, len: u64) -> DesignResult<&'a [u8]> {
+        copy.get(offset, len).ok_or_else(|| {
+            DesignError::InvalidParams(format!(
+                "range at offset {offset} with length {len} was not copied from file `{}`",
+                self.label()
+            ))
+        })
     }
 
     fn check_identity(&self, file: &File) -> DesignResult<()> {
@@ -200,7 +362,13 @@ impl FileSection {
     }
 
     fn read_some_at(&self, offset: u64, buf: &mut [u8]) -> DesignResult<usize> {
-        let mut file = self.lock_file();
+        let mut file = match &self.inner.content {
+            SectionContent::Open(file) => lock_file(file),
+            SectionContent::Copied(copy) => {
+                buf.copy_from_slice(self.copied(copy, offset, buf.len() as u64)?);
+                return Ok(buf.len());
+            }
+        };
         file.seek(SeekFrom::Start(offset))?;
         let read_n = loop {
             match file.read(buf) {
@@ -212,6 +380,11 @@ impl FileSection {
         self.check_identity(&file)?;
         Ok(read_n)
     }
+}
+
+fn lock_file(file: &Mutex<File>) -> MutexGuard<'_, File> {
+    // Every read seeks first, so a lock poisoned by another thread leaves no state to repair.
+    file.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Unbuffered reader over one range of a [`FileSection`].
@@ -310,6 +483,9 @@ fn open_external_file(path: &Path) -> DesignResult<File> {
     }
     Ok(File::open(path)?)
 }
+
+#[cfg(test)]
+mod verified_tests;
 
 #[cfg(test)]
 mod tests {

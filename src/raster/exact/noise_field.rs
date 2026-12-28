@@ -375,6 +375,30 @@ impl NoiseCoordMap {
         let v = unfused1(unfused1(self.inv_linear[2] * dx) + unfused1(self.inv_linear[3] * dy));
         [u, v]
     }
+
+    /// Whether any corner of the painted canvas rectangle `[origin, origin + size)` exceeds `MAX_LATTICE_COORD`.
+    pub fn area_exceeds_lattice_limit(&self, origin: [i32; 2], size: [u32; 2]) -> bool {
+        if size[0] == 0 || size[1] == 0 {
+            return false;
+        }
+        let x0 = origin[0];
+        let y0 = origin[1];
+        let x1 = origin[0].wrapping_add_unsigned(size[0] - 1);
+        let y1 = origin[1].wrapping_add_unsigned(size[1] - 1);
+        for (tx, ox) in [(x0, 0.0_f32), (x1, 1.0_f32)] {
+            for (ty, oy) in [(y0, 0.0_f32), (y1, 1.0_f32)] {
+                let [u, v] = self.sample_uv([tx, ty], [ox, oy]);
+                if !u.is_finite()
+                    || !v.is_finite()
+                    || u.abs() > MAX_LATTICE_COORD
+                    || v.abs() > MAX_LATTICE_COORD
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Variant of Figma's `NOISE` effect.
@@ -489,31 +513,7 @@ pub(crate) fn noise_mapping_refused_diag(effect: &str) -> CapabilityDiagnostic {
     }
 }
 
-/// Whether the node's own lattice extent (plus optional `extra_reach` in node units) exceeds `MAX_LATTICE_COORD`.
-pub fn noise_extent_exceeds_lattice_limit(
-    node_size: [f32; 2],
-    noise_size: [f32; 2],
-    extra_reach: f32,
-) -> bool {
-    let reach = if extra_reach.is_finite() && extra_reach > 0.0 {
-        f64::from(extra_reach)
-    } else {
-        0.0
-    };
-    for axis in 0..2 {
-        let sz = f64::from(noise_size[axis]);
-        let half = 0.5 * f64::from(node_size[axis]).abs() + reach;
-        if !sz.is_finite() || sz <= 0.0 || !half.is_finite() {
-            return true;
-        }
-        if half / sz > f64::from(MAX_LATTICE_COORD) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Diagnostic emitted when a `NOISE` or `TEXTURE` lattice extent exceeds `MAX_LATTICE_COORD` and is clamped.
+/// Diagnostic emitted when a `NOISE` or `TEXTURE` painted lattice extent exceeds `MAX_LATTICE_COORD` and is clamped.
 pub(crate) fn noise_lattice_clamped_diag(effect: &str) -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: "NoiseEffectClamped".to_owned(),

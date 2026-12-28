@@ -297,30 +297,49 @@ fn blend_atop_preserves_layer_alpha_and_handles_modes() {
 }
 
 #[test]
-fn lattice_clamp_detector_flags_512_at_min_size_and_unclipped_texture_reach() {
-    assert!(noise_extent_exceeds_lattice_limit(
-        [512.0, 512.0],
-        [0.0001, 0.0001],
-        0.0
-    ));
-    assert!(!noise_extent_exceeds_lattice_limit(
-        [32.0, 32.0],
-        [0.0001, 0.0001],
-        0.0
-    ));
-    assert!(!noise_extent_exceeds_lattice_limit(
-        [400.0, 400.0],
-        [0.0001, 0.0001],
-        0.0
-    ));
-    assert!(noise_extent_exceeds_lattice_limit(
-        [400.0, 400.0],
-        [0.0001, 0.0001],
-        (TEXTURE_REACH_FACTOR * 16.0) as f32
-    ));
+fn lattice_clamp_detector_uses_painted_area_including_far_children_and_reach() {
+    let id = Transform2D::identity();
+    let map_512 = NoiseCoordMap::new(id, [512.0, 512.0], [0.0001, 0.0001]).unwrap();
+    assert!(map_512.area_exceeds_lattice_limit([0, 0], [512, 512]));
+    // Painted center 32x32 of a 512x512 node stays well inside the lattice limit.
+    assert!(!map_512.area_exceeds_lattice_limit([240, 240], [32, 32]));
+    // Tiny 10x10 node with a painted area at x=300..320 (e.g. unclipped group child) exceeds the limit.
+    let map_10 = NoiseCoordMap::new(id, [10.0, 10.0], [0.0001, 0.0001]).unwrap();
+    assert!(!map_10.area_exceeds_lattice_limit([0, 0], [10, 10]));
+    assert!(map_10.area_exceeds_lattice_limit([300, 0], [20, 16]));
+    // Unclipped texture reach beyond a 400x400 box.
+    let map_400 = NoiseCoordMap::new(id, [400.0, 400.0], [0.0001, 0.0001]).unwrap();
+    assert!(!map_400.area_exceeds_lattice_limit([0, 0], [400, 400]));
+    assert!(map_400.area_exceeds_lattice_limit([-20, -20], [440, 440]));
     let diag = noise_lattice_clamped_diag("noise effect");
     assert_eq!(diag.code, "NoiseEffectClamped");
     assert!(diag.message.contains("lattice"));
+}
+
+#[test]
+fn rtx4090_theta0_rounds_product_before_adding_base_unlike_amd_spec() {
+    // At k = 0 for S = 101 and S = 102, rounding S * 91.3458 before + 12.345 differs by 1 ULP from fused SPEC.md (AMD).
+    for s in [101_u64, 102_u64] {
+        let sf = s as f32;
+        let rtx_theta0 = unfused1(unfused1(sf * 91.3458_f32) + 12.345_f32);
+        let amd_theta0 = fma_cpu_f32(sf, 91.3458_f32, 12.345_f32);
+        assert_eq!(
+            rtx_theta0.to_bits().abs_diff(amd_theta0.to_bits()),
+            1,
+            "S={s}, k=0 must differ by 1 ULP between RTX 4090 (unfused + 12.345) and AMD SPEC (fused)"
+        );
+        let got = seed_layer_params(s, 0, ReferenceSineVariant::Rtx4090Mufu);
+        let expected_h = {
+            let p = unfused1(rtx4090_sin::mufu_sin_rtx4090(rtx_theta0) * 43_758.547_f32);
+            unfused1(p - p.floor())
+        };
+        let amd_order_h = {
+            let p = unfused1(rtx4090_sin::mufu_sin_rtx4090(amd_theta0) * 43_758.547_f32);
+            unfused1(p - p.floor())
+        };
+        assert_eq!(got.h.to_bits(), expected_h.to_bits());
+        assert_ne!(got.h.to_bits(), amd_order_h.to_bits());
+    }
 }
 
 #[test]

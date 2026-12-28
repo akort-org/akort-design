@@ -17,8 +17,8 @@ use crate::raster::cpu::{aligned_texture_source_box, texture_export_disp_mat};
 use crate::raster::display_list::{NoiseSpec, TextureSpec};
 use crate::raster::exact::glass::unfused1;
 use crate::raster::exact::noise_field::{
-    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseGradientSource, NoiseKind, TEXTURE_REACH_FACTOR,
-    noise_extent_exceeds_lattice_limit, noise_lattice_clamped_diag, noise_mapping_refused_diag,
+    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseGradientSource, NoiseKind,
+    noise_lattice_clamped_diag, noise_mapping_refused_diag,
 };
 use crate::raster::push_diagnostic_dedup_into;
 
@@ -35,7 +35,7 @@ fn bounded_noise_tiles(area: FrameArea, submit_ops: u64) -> impl Iterator<Item =
     let ops_per_col = covers_weighted_cost(1, 1, submit_ops, [1, 1])
         .submit_ops
         .max(1);
-    let target_rows = area.size()[1].min(4).max(1);
+    let target_rows = area.size()[1].clamp(1, 4);
     let max_cols = (MAX_DRAW_TEXEL_OPS / (ops_per_col * u64::from(target_rows))).max(1) as u32;
     let width = area.size()[0];
     let tile_w = width.min(max_cols.max(2) & !1).max(1);
@@ -148,21 +148,25 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         );
         return Ok(());
     };
-    if spec.density.is_finite()
-        && spec.density > 0.0
-        && noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, 0.0)
-    {
-        push_diagnostic_dedup_into(
-            session.diagnostics,
-            noise_lattice_clamped_diag("noise effect"),
-        );
-    }
     let (origin, size, needed) = {
         let frame = session.current_frame()?;
         (frame.origin, frame.size, frame.needed)
     };
     let area = FrameArea::full(size);
     let area = if needed.is_empty() { area } else { needed };
+    let painted_origin = [
+        origin[0].wrapping_add_unsigned(area.min[0]),
+        origin[1].wrapping_add_unsigned(area.min[1]),
+    ];
+    if spec.density.is_finite()
+        && spec.density > 0.0
+        && map.area_exceeds_lattice_limit(painted_origin, area.size())
+    {
+        push_diagnostic_dedup_into(
+            session.diagnostics,
+            noise_lattice_clamped_diag("noise effect"),
+        );
+    }
     let Some(src) = session.backdrop_unless_blank(area)? else {
         return Ok(());
     };
@@ -249,17 +253,6 @@ pub fn draw_textured_layer(
     if radius <= 0.0 {
         return content(session);
     }
-    let extra_reach = if spec.clip_to_shape {
-        0.0
-    } else {
-        (TEXTURE_REACH_FACTOR * f64::from(radius)) as f32
-    };
-    if noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, extra_reach) {
-        push_diagnostic_dedup_into(
-            session.diagnostics,
-            noise_lattice_clamped_diag("texture effect"),
-        );
-    }
     let (dest_origin, dest_size, needed) = {
         let frame = session.current_frame()?;
         (frame.origin, frame.size, frame.needed)
@@ -275,6 +268,12 @@ pub fn draw_textured_layer(
         dest_origin[0].wrapping_add_unsigned(area.min[0]),
         dest_origin[1].wrapping_add_unsigned(area.min[1]),
     ];
+    if map.area_exceeds_lattice_limit(area_origin, area.size()) {
+        push_diagnostic_dedup_into(
+            session.diagnostics,
+            noise_lattice_clamped_diag("texture effect"),
+        );
+    }
     let (src_origin, src_size) = aligned_texture_source_box(
         area_origin,
         area.size(),

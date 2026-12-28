@@ -528,10 +528,64 @@ fn rtx4090_verify_all_2_23_reduced_values_and_quadrants() {
             .collect()
     };
 
-    // 1. Test ALL 2^23 reduced values in quadrant 0 (in 8 chunks of 2^20 = 1,048,576 each).
+    // 1. Test every reachable reduced phase in 0..2^23 (proving each phase reached and bracketing any unreachable in f32).
     let inv_tau = f32::from_bits(0x3e22_f983);
     let inv_tau_f64 = f64::from(inv_tau);
+    let u25_of = |xc: f32| -> u32 {
+        let u = mul_rz_f32_nonneg(xc, inv_tau);
+        let frac = f64::from(u) - f64::from(u).floor();
+        (frac * ((1_u64 << 25) as f64)).floor() as u32
+    };
+    let folded_of = |u25: u32| -> u32 {
+        let q = u25 >> 23;
+        let t23 = u25 & 0x7f_ffff;
+        if (q & 1) != 0 { t23 ^ 0x7f_ffff } else { t23 }
+    };
+    let find_preimage = |t23: u32| -> Option<f32> {
+        // First search quadrant 0 (u in [0, 0.25)): monotone in x, covers 100% of t23 < 5,340,353 and ~78.5% above.
+        let u0 = (f64::from(t23) + 0.5) / ((1_u64 << 25) as f64);
+        let base0 = ((u0 / inv_tau_f64) as f32).to_bits();
+        let mut lo_u = 0_u32;
+        let mut hi_u = u32::MAX;
+        for delta in -2_i32..=2_i32 {
+            let Some(bits) = base0.checked_add_signed(delta) else {
+                continue;
+            };
+            let xc = f32::from_bits(bits);
+            let u25 = u25_of(xc);
+            if (u25 >> 23) == 0 && (u25 & 0x7f_ffff) == t23 {
+                return Some(xc);
+            }
+            if u25 < t23 {
+                lo_u = lo_u.max(u25);
+            } else {
+                hi_u = hi_u.min(u25);
+            }
+        }
+        // Monotonicity proof: consecutive f32 values strictly bracket t23 in quadrant 0.
+        assert!(
+            lo_u < t23 && hi_u > t23,
+            "Q0 search failed to bracket t23={t23}: lo={lo_u} hi={hi_u}"
+        );
+        // Above x = 1.0 (t23 >= 5,340,353), quadrant 1 (folded = t23_q1 ^ 0x7fffff) hits additional odd folded phases.
+        let t23_q1 = t23 ^ 0x7f_ffff;
+        let u1 = (f64::from((1_u32 << 23) + t23_q1) + 0.5) / ((1_u64 << 25) as f64);
+        let base1 = ((u1 / inv_tau_f64) as f32).to_bits();
+        for delta in -2_i32..=2_i32 {
+            let Some(bits) = base1.checked_add_signed(delta) else {
+                continue;
+            };
+            let xc = f32::from_bits(bits);
+            let u25 = u25_of(xc);
+            if (u25 >> 23) == 1 && folded_of(u25) == t23 {
+                return Some(xc);
+            }
+        }
+        None
+    };
+
     let mut total_tested = 0_u64;
+    let mut total_unreachable = 0_u64;
     let mut total_exact_bits = 0_u64;
     let mut total_exact_abs = 0_u64;
     let mut max_ulp = 0_u32;
@@ -540,25 +594,20 @@ fn rtx4090_verify_all_2_23_reduced_values_and_quadrants() {
     for chunk_idx in 0..8_u32 {
         let base = chunk_idx * CHUNK;
         let mut xs = Vec::with_capacity(CHUNK as usize);
+        let mut phases = Vec::with_capacity(CHUNK as usize);
         for offset in 0..CHUNK {
             let t23 = base + offset;
-            let u_target = (f64::from(t23) + 0.5) / ((1_u64 << 25) as f64);
-            let mut x = (u_target / inv_tau_f64) as f32;
-            // Adjust x by +-1 ULP if needed so floor(4 * mul_rz(x, 0x3e22f983) * 2^23) == t23.
-            let check = |xc: f32| -> u32 {
-                let u = mul_rz_f32_nonneg(xc, inv_tau);
-                (f64::from(u) * ((1_u64 << 25) as f64)).floor() as u32
-            };
-            let got = check(x);
-            if got < t23 {
-                x = f32::from_bits(x.to_bits() + 1);
-            } else if got > t23 && x.to_bits() > 0 {
-                x = f32::from_bits(x.to_bits() - 1);
+            if let Some(x) = find_preimage(t23) {
+                let got_folded = folded_of(u25_of(x));
+                assert_eq!(got_folded, t23, "preimage x={x:e} missed phase {t23}");
+                xs.push(x);
+                phases.push(t23);
+            } else {
+                total_unreachable += 1;
             }
-            xs.push(x);
         }
         let ys = gpu_sin_batch(&xs);
-        for (offset, (&x, &gpu)) in xs.iter().zip(&ys).enumerate() {
+        for ((&t23, &x), &gpu) in phases.iter().zip(&xs).zip(&ys) {
             let pred = mufu_sin_rtx4090(x);
             total_tested += 1;
             if pred.to_bits() == gpu.to_bits() {
@@ -571,18 +620,27 @@ fn rtx4090_verify_all_2_23_reduced_values_and_quadrants() {
                     total_exact_abs += 1;
                 }
                 if first_mismatches.len() < 12 {
-                    first_mismatches.push((base + offset as u32, x, pred, gpu, ulp));
+                    first_mismatches.push((t23, x, pred, gpu, ulp));
                 }
             }
         }
     }
+    assert_eq!(
+        total_unreachable, 0,
+        "every phase in 0..2^23 is reachable in f32 (ulp(x)*inv_tau <= 0.6366*2^-25 on [0, pi/2])"
+    );
+    assert_eq!(
+        total_tested,
+        1_u64 << 23,
+        "must test all 8,388,608 distinct phases in 0..2^23"
+    );
     println!(
-        "ALL 2^23 QUADRANT-0 VALUES: bit-exact={total_exact_bits}/{total_tested} ({:.6}%), val-exact={total_exact_abs}/{total_tested}, max_ulp={max_ulp}",
+        "ALL REACHABLE PHASES IN 0..2^23: bit-exact={total_exact_bits}/{total_tested} ({:.6}%), val-exact={total_exact_abs}/{total_tested}, f32-unreachable={total_unreachable}, max_ulp={max_ulp}",
         (total_exact_bits as f64) * 100.0 / (total_tested as f64)
     );
     for (t23, x, pred, gpu, ulp) in &first_mismatches {
         println!(
-            "  Q0 mismatch t23={t23} (seg={}, dx={}): x={x:.9e} pred={pred:.9e} ({:08x}) gpu={gpu:.9e} ({:08x}) ulp={ulp}",
+            "  phase mismatch t23={t23} (seg={}, dx={}): x={x:.9e} pred={pred:.9e} ({:08x}) gpu={gpu:.9e} ({:08x}) ulp={ulp}",
             t23 >> 17,
             t23 & 0x1_ffff,
             pred.to_bits(),
@@ -591,7 +649,7 @@ fn rtx4090_verify_all_2_23_reduced_values_and_quadrants() {
     }
     assert_eq!(
         total_exact_bits, total_tested,
-        "portable mufu_sin_rtx4090 must match RTX 4090 bit-for-bit across all 2^23 Q0 values"
+        "portable mufu_sin_rtx4090 must match RTX 4090 bit-for-bit across all reachable phases in 0..2^23"
     );
 
     // 2. Test all 4 quadrants (262,144 pts across [-2pi, 2pi]) + 65,536 large SPEC arguments up to S=2^24!

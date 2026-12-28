@@ -15,9 +15,8 @@ use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
 use crate::raster::exact::noise_field::{
     MAX_TEXTURE_STACK_DEPTH, NoiseCellCache, NoiseCoordMap, NoiseEvalParams, NoiseGradientSource,
-    TEXTURE_REACH_FACTOR, canvas_sample_offset, eval_noise_sample_cached,
-    eval_texture_sample_cached, noise_extent_exceeds_lattice_limit, noise_lattice_clamped_diag,
-    noise_mapping_refused_diag,
+    canvas_sample_offset, eval_noise_sample_cached, eval_texture_sample_cached,
+    noise_lattice_clamped_diag, noise_mapping_refused_diag,
 };
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
 use crate::raster::push_diagnostic_dedup_into;
@@ -240,9 +239,17 @@ impl CpuTinySkiaBackend<'_> {
             );
             return Ok(());
         };
+        let width = target.width();
+        let height = target.height();
+        let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
+        if width == 0 || top >= bottom {
+            return Ok(());
+        }
+        let corner = view.frame.texel();
+        let painted_origin = [corner[0], corner[1].wrapping_add_unsigned(top)];
         if spec.density.is_finite()
             && spec.density > 0.0
-            && noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, 0.0)
+            && map.area_exceeds_lattice_limit(painted_origin, [width, bottom - top])
         {
             push_diagnostic_dedup_into(
                 &mut self.diagnostics,
@@ -260,13 +267,6 @@ impl CpuTinySkiaBackend<'_> {
         let source = NoiseGradientSource::for_seed(spec.seed);
         let source = &source;
         let rounding = self.rounding;
-        let width = target.width();
-        let height = target.height();
-        let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
-        if width == 0 || top >= bottom {
-            return Ok(());
-        }
-        let corner = view.frame.texel();
         let stride = width as usize;
         let data = target.data_mut();
         let mut cell_cache = NoiseCellCache::new();
@@ -355,22 +355,19 @@ impl CpuTinySkiaBackend<'_> {
         if radius <= 0.0 {
             return self.replay_part(dl, range, layer, view, false, memo);
         }
-        let extra_reach = if spec.clip_to_shape {
-            0.0
-        } else {
-            (TEXTURE_REACH_FACTOR * f64::from(radius)) as f32
-        };
-        if noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, extra_reach) {
-            push_diagnostic_dedup_into(
-                &mut self.diagnostics,
-                noise_lattice_clamped_diag("texture effect"),
-            );
-        }
         let width = layer.width();
         let height = layer.height();
         let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
         if width == 0 || top >= bottom {
             return Ok(());
+        }
+        let corner = view.frame.texel();
+        let painted_origin = [corner[0], corner[1].wrapping_add_unsigned(top)];
+        if map.area_exceeds_lattice_limit(painted_origin, [width, bottom - top]) {
+            push_diagnostic_dedup_into(
+                &mut self.diagnostics,
+                noise_lattice_clamped_diag("texture effect"),
+            );
         }
         let content_hint = match bounds_hint {
             Some(hint) => Some(hint),
@@ -384,11 +381,10 @@ impl CpuTinySkiaBackend<'_> {
             )?
             .get(push_idx),
         };
-        let corner = view.frame.texel();
         let ss = self.supersample.max(1);
         let reach = spec.read_reach_xy_px(view.canvas_viewport());
         let (src_origin, src_size) = aligned_texture_source_box(
-            [corner[0], corner[1].wrapping_add_unsigned(top)],
+            painted_origin,
             [width, bottom - top],
             reach,
             ss,

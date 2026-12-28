@@ -199,7 +199,11 @@ pub fn reference_sine(theta: f32, variant: ReferenceSineVariant) -> f32 {
     }
 }
 
-/// Evaluates the closed-form SPEC chain `(S, octave) -> (H, h1, h2, W)` on CPU.
+/// Evaluates the closed-form seed chain `(S, octave) -> (H, h1, h2, W)` on CPU.
+///
+/// For `Rtx4090Mufu`, `theta_0` rounds `fma(S, 91.3458, k * 57.123)` (so for `k = 0`, `S * 91.3458`)
+/// before adding `12.345`; this follows the RTX 4090 `oracle-export-5n` pictures (24 of 24 layers),
+/// whereas `SPEC.md` (`fma(S, 91.3458, k * 57.123 + 12.345)`) was fitted to AMD.
 #[inline]
 pub fn seed_layer_params(
     s_index: u64,
@@ -208,7 +212,7 @@ pub fn seed_layer_params(
 ) -> SeedLayerParams {
     let s_f32 = s_index as f32;
     let theta0 = match variant {
-        // NVIDIA RTX 4090 evaluates dot(vec2(S, k), vec2(91.3458, 57.123)) before + 12.345.
+        // RTX 4090 rounds dot(vec2(S, k), vec2(91.3458, 57.123)) before + 12.345 (24/24 layers on oracle-export-5n).
         ReferenceSineVariant::Rtx4090Mufu => {
             unfused1(fma_cpu_f32(s_f32, SEED_MUL, unfused1((octave as f32) * OCT_STEP)) + OCT_BASE)
         }

@@ -241,6 +241,32 @@ fn extreme_values_emit_diagnostics_and_stay_byte_exact_cpu_gpu() {
                 "NoiseEffectClamped",
             ),
             (
+                "noise-seed-fractional",
+                {
+                    let mut fx = noise_fx("MONOTONE", [2.0, 2.0], 0.5, black, 1.0, None);
+                    if let EffectKind::Exotic { raw, .. } = &mut fx.kind
+                        && let Some(PropertyValue::Object(m)) = &mut raw.metadata
+                    {
+                        m.insert("seed".to_owned(), PropertyValue::Float(1.7));
+                    }
+                    fx
+                },
+                "NoiseEffectClamped",
+            ),
+            (
+                "tex-seed-negative",
+                {
+                    let mut fx = texture_fx([4.0, 4.0], 4.0, true, None);
+                    if let EffectKind::Exotic { raw, .. } = &mut fx.kind
+                        && let Some(PropertyValue::Object(m)) = &mut raw.metadata
+                    {
+                        m.insert("seed".to_owned(), PropertyValue::Int(-3));
+                    }
+                    fx
+                },
+                "NoiseEffectClamped",
+            ),
+            (
                 "tex-radius-neg",
                 texture_fx([4.0, 4.0], -5.0, false, None),
                 "NoiseEffectClamped",
@@ -461,6 +487,35 @@ fn lattice_coord_clamp_emits_diagnostic_for_noise_and_texture_cpu_and_gpu() {
                     .iter()
                     .any(|d| d.code == "NoiseEffectClamped" && d.message.contains("lattice")),
                 "{tag} unclipped texture reach must diagnose lattice clamp, got {:?}",
+                out.diagnostics
+            );
+        }
+
+        // Tiny 10x10 unclipped group with child at x=300..320 (painted area exceeds lattice limit, node box does not).
+        let child = filled(
+            "far-child",
+            NodeKind::Rectangle,
+            [300.0, 0.0, 20.0, 16.0],
+            [0.5, 0.5, 0.5, 1.0],
+        );
+        let mut grp = super::node("tiny-grp", NodeKind::Group, [0.0, 0.0, 10.0, 10.0]);
+        grp.children = vec![child.id.clone()];
+        grp.effects.push(noise_fx(
+            "MULTITONE",
+            [0.0001, 0.0001],
+            1.0,
+            black,
+            1.0,
+            None,
+        ));
+        let grp_scene = Scene::board(336.0, 32.0, vec![grp]).with_nodes(vec![child]);
+        let (gpu_g, cpu_g) = assert_parity("noise-tiny-group-far-child-clamped", &grp_scene);
+        for (tag, out) in [("GPU", &gpu_g), ("CPU", &cpu_g)] {
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.code == "NoiseEffectClamped" && d.message.contains("lattice")),
+                "{tag} unclipped group with far child must diagnose lattice clamp, got {:?}",
                 out.diagnostics
             );
         }

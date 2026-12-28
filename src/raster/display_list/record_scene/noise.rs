@@ -162,6 +162,16 @@ pub(super) fn collect_surface_effects(
                 NoiseEffectKind::Multitone => NoiseKind::Multitone,
             };
             let seed = noise.seed.unwrap_or(0);
+            if noise.seed_adjusted {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "noise seed was not a whole number in 0..={} and was adjusted to {seed}",
+                        u32::MAX
+                    ),
+                )?;
+            }
             let needed_channels = if kind == NoiseKind::Multitone {
                 4_u64
             } else {
@@ -276,6 +286,16 @@ pub(super) fn collect_surface_effects(
                 continue;
             }
             let seed = tex.seed.unwrap_or(0);
+            if tex.seed_adjusted {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "texture seed was not a whole number in 0..={} and was adjusted to {seed}",
+                        u32::MAX
+                    ),
+                )?;
+            }
             let diag = noise_approximated_diag("texture effect", None);
             ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
             if u64::from(seed) + 1 > MAX_EXACT_SEED_F32 {

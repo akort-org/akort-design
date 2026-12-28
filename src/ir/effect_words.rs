@@ -435,6 +435,8 @@ pub struct NoiseEffect {
     pub secondary_color: ColorRgba,
     pub opacity: f32,
     pub seed: Option<u32>,
+    /// True when the raw `seed` field was non-integral, out of `u32` range, or non-numeric and had to be adjusted.
+    pub seed_adjusted: bool,
 }
 
 /// Decoded fields of a Figma `GRAIN` (`TEXTURE`) effect.
@@ -444,6 +446,8 @@ pub struct TextureEffect {
     pub radius: f32,
     pub clip_to_shape: bool,
     pub seed: Option<u32>,
+    /// True when the raw `seed` field was non-integral, out of `u32` range, or non-numeric and had to be adjusted.
+    pub seed_adjusted: bool,
 }
 
 fn read_prop_point(
@@ -475,13 +479,46 @@ fn read_prop_color(
     )
 }
 
-fn read_prop_seed(fields: &BTreeMap<String, PropertyValue>) -> Option<u32> {
-    match fields.get("seed")? {
-        PropertyValue::Uint(v) => u32::try_from(*v).ok(),
-        PropertyValue::Int(v) => u32::try_from(*v).ok(),
-        PropertyValue::Float(v) if v.is_finite() && *v >= 0.0 => Some(*v as u32),
-        _ => None,
+pub(crate) fn decode_seed_u64(v: u64) -> (u32, bool) {
+    match u32::try_from(v) {
+        Ok(s) => (s, false),
+        Err(_) => (u32::MAX, true),
     }
+}
+
+pub(crate) fn decode_seed_i64(v: i64) -> (u32, bool) {
+    if v < 0 {
+        (0, true)
+    } else if v > i64::from(u32::MAX) {
+        (u32::MAX, true)
+    } else {
+        (v as u32, false)
+    }
+}
+
+pub(crate) fn decode_seed_f64(v: f64) -> (u32, bool) {
+    if !v.is_finite() || v < 0.0 {
+        return (0, true);
+    }
+    let max_u32 = f64::from(u32::MAX);
+    if v > max_u32 {
+        return (u32::MAX, true);
+    }
+    let adjusted = v.fract() != 0.0;
+    (v.trunc() as u32, adjusted)
+}
+
+fn read_prop_seed(fields: &BTreeMap<String, PropertyValue>) -> (Option<u32>, bool) {
+    let Some(raw) = fields.get("seed") else {
+        return (None, false);
+    };
+    let (seed, adjusted) = match raw {
+        PropertyValue::Uint(v) => decode_seed_u64(*v),
+        PropertyValue::Int(v) => decode_seed_i64(*v),
+        PropertyValue::Float(v) => decode_seed_f64(*v),
+        _ => (0, true),
+    };
+    (Some(seed), adjusted)
 }
 
 impl NoiseEffect {
@@ -504,6 +541,7 @@ impl NoiseEffect {
         };
         let density = fields.get("density").and_then(number).unwrap_or(0.5);
         let opacity = fields.get("opacity").and_then(number).unwrap_or(1.0);
+        let (seed, seed_adjusted) = read_prop_seed(fields);
         Some(Self {
             kind,
             size: read_prop_point(fields, "noiseSize", [1.0, 1.0]),
@@ -511,7 +549,8 @@ impl NoiseEffect {
             color: read_prop_color(fields, "color", BLACK),
             secondary_color: read_prop_color(fields, "secondaryColor", RED),
             opacity,
-            seed: read_prop_seed(fields),
+            seed,
+            seed_adjusted,
         })
     }
 
@@ -577,11 +616,13 @@ impl TextureEffect {
             Some(PropertyValue::Bool(v)) => *v,
             _ => true,
         };
+        let (seed, seed_adjusted) = read_prop_seed(fields);
         Some(Self {
             size: read_prop_point(fields, "noiseSize", [1.0, 1.0]),
             radius,
             clip_to_shape,
-            seed: read_prop_seed(fields),
+            seed,
+            seed_adjusted,
         })
     }
 
@@ -734,6 +775,7 @@ mod tests {
             secondary_color: RED,
             opacity: 1.0,
             seed: Some(7),
+            seed_adjusted: false,
         };
         let eff = noise.into_effect();
         assert!(is_noise_effect(&eff));
@@ -744,9 +786,27 @@ mod tests {
             radius: 8.0,
             clip_to_shape: false,
             seed: Some(3),
+            seed_adjusted: false,
         };
         let teff = tex.into_effect();
         assert!(is_texture_effect(&teff));
         assert_eq!(TextureEffect::of(&teff), Some(tex));
+
+        // Whole numbers in 0..=u32::MAX stay unadjusted; fractional, negative, overflow or non-numeric flag seed_adjusted.
+        for (val, want_seed, want_adj) in [
+            (PropertyValue::Uint(42), 42_u32, false),
+            (PropertyValue::Int(42), 42, false),
+            (PropertyValue::Float(42.0), 42, false),
+            (PropertyValue::Float(1.7), 1, true),
+            (PropertyValue::Int(-5), 0, true),
+            (PropertyValue::Uint(u64::MAX), u32::MAX, true),
+            (PropertyValue::Float(f64::NAN), 0, true),
+            (PropertyValue::String("bad".to_owned()), 0, true),
+        ] {
+            let mut m = BTreeMap::new();
+            m.insert("seed".to_owned(), val);
+            let got = read_prop_seed(&m);
+            assert_eq!(got, (Some(want_seed), want_adj));
+        }
     }
 }

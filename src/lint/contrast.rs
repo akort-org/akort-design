@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    AkDesignDocument, ColorRgba, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView,
-    TextPaintSource, TextRun, TextStyle, VariableValue, node_text_paint_source,
+    AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind,
+    ResolvedView, TextPaintSource, TextRun, TextStyle, VariableValue, node_text_paint_source,
 };
 use crate::layout::materialize_node_bindings;
 
@@ -285,28 +285,24 @@ fn scale_alpha(color: ColorRgba, factor: f32) -> ColorRgba {
     )
 }
 
-fn page_backdrop(doc: &AkDesignDocument, root_source_id: &NodeId) -> ColorRgba {
-    for page in &doc.pages {
-        if (page.id == *root_source_id || page.root_children.iter().any(|id| id == root_source_id))
-            && let Some(bg) = page.background
-        {
-            return if bg.a < 1.0 {
-                composite_over(bg, OPAQUE_WHITE)
-            } else {
-                bg
-            };
-        }
-    }
-    if doc.pages.len() == 1
-        && let Some(bg) = doc.pages[0].background
-    {
-        return if bg.a < 1.0 {
+/// `None` when no page states a background, so what lies behind the root is unknown.
+fn page_backdrop(doc: &AkDesignDocument, root_source_id: &NodeId) -> Option<ColorRgba> {
+    let own = doc
+        .pages
+        .iter()
+        .filter(|page| page.id == *root_source_id || page.root_children.contains(root_source_id))
+        .find_map(|page| page.background);
+    let only = || match doc.pages.as_slice() {
+        [page] => page.background,
+        _ => None,
+    };
+    own.or_else(only).map(|bg| {
+        if bg.a < 1.0 {
             composite_over(bg, OPAQUE_WHITE)
         } else {
             bg
-        };
-    }
-    OPAQUE_WHITE
+        }
+    })
 }
 
 fn parent_step<'a>(
@@ -342,7 +338,7 @@ fn collect_ancestors_and_backdrop<'a>(
     occ_id: &OccurrenceId,
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
-) -> (Vec<(OccurrenceId, &'a NodeRecord)>, ColorRgba) {
+) -> (Vec<(OccurrenceId, &'a NodeRecord)>, Option<ColorRgba>) {
     let mut visited = BTreeSet::new();
     visited.insert(occ_id.clone());
 
@@ -385,6 +381,40 @@ pub fn has_visible_ancestor_chain(
         .all(|(_, anc_node)| anc_node.visible && anc_node.opacity > 0.0)
 }
 
+/// Text of a component definition that paints nothing behind it: only an instance knows its backdrop.
+pub(crate) fn has_unknown_backdrop(
+    occ_id: &OccurrenceId,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> bool {
+    let (ancestors, page_bg) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
+    let outermost = ancestors
+        .iter()
+        .rev()
+        .find(|(_, node)| !matches!(node.kind, NodeKind::Document | NodeKind::Canvas));
+    page_bg.is_none()
+        && outermost.is_some_and(|(_, node)| {
+            matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
+        })
+        && !ancestors
+            .iter()
+            .any(|(occ, node)| paints_backdrop(occ, node, resolved))
+}
+
+/// Unlike `resolve_node_fill_stack`, also true for gradients, images and other non-solid fills.
+fn paints_backdrop(occ_id: &OccurrenceId, node: &NodeRecord, resolved: &ResolvedView) -> bool {
+    if resolve_node_fill_stack(occ_id, node, resolved).is_some_and(|fill| fill.a > 0.0) {
+        return true;
+    }
+    let painted = PaintedNode::new(occ_id, node, resolved);
+    painted.node.fills.iter().any(|paint| match &paint.kind {
+        PaintKind::Solid { .. } => {
+            solid_paint_color(paint, painted.token_view()).is_some_and(|color| color.a > 0.0)
+        }
+        _ => paint.visible && paint.opacity > 0.0,
+    })
+}
+
 pub fn resolve_effective_text_pair(
     occ_id: &OccurrenceId,
     text_fg: ColorRgba,
@@ -392,6 +422,7 @@ pub fn resolve_effective_text_pair(
     resolved: &ResolvedView,
 ) -> (ColorRgba, ColorRgba) {
     let (ancestors, page_bg) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
+    let page_bg = page_bg.unwrap_or(OPAQUE_WHITE);
     let mut fg_layer = text_fg;
     let mut bg_layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
 
@@ -422,6 +453,7 @@ pub fn resolve_effective_background(
     resolved: &ResolvedView,
 ) -> ColorRgba {
     let (ancestors, page_bg) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
+    let page_bg = page_bg.unwrap_or(OPAQUE_WHITE);
     let mut bg_layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
 
     for (anc_occ, anc_node) in &ancestors {
@@ -439,13 +471,13 @@ pub fn resolve_effective_background(
     composite_over(bg_layer, page_bg)
 }
 
-/// Text node as the renderers paint it, with occurrence bindings and shared styles applied.
-struct PaintedText<'a> {
+/// Node as the renderers paint it, with occurrence bindings and shared styles applied.
+struct PaintedNode<'a> {
     node: Cow<'a, NodeRecord>,
     resolved: &'a ResolvedView,
 }
 
-impl<'a> PaintedText<'a> {
+impl<'a> PaintedNode<'a> {
     fn new(occ_id: &OccurrenceId, node: &'a NodeRecord, resolved: &'a ResolvedView) -> Self {
         let source_id = resolved
             .instances
@@ -537,7 +569,7 @@ pub fn resolve_text_foreground(
     node: &NodeRecord,
     resolved: &ResolvedView,
 ) -> Option<ColorRgba> {
-    let painted = PaintedText::new(occ_id, node, resolved);
+    let painted = PaintedNode::new(occ_id, node, resolved);
     painted.with_node_opacity(painted.node_color()?)
 }
 
@@ -548,7 +580,7 @@ pub fn resolve_run_foreground(
     run: &TextRun,
     resolved: &ResolvedView,
 ) -> Option<ColorRgba> {
-    let painted = PaintedText::new(occ_id, node, resolved);
+    let painted = PaintedNode::new(occ_id, node, resolved);
     painted.with_node_opacity(painted.run_color(run_idx, run)?)
 }
 
@@ -556,8 +588,7 @@ pub fn resolve_run_foreground(
 mod tests {
     use super::*;
     use crate::ir::{
-        BlendMode, ExpandedInstance, FontSpec, LintSeverity, NodeKind, PageMeta, TextData,
-        TextStyle,
+        BlendMode, ExpandedInstance, FontSpec, LintSeverity, PageMeta, TextData, TextStyle,
     };
     use crate::lint::rules::LintConfig;
     use crate::lint::{RULE_WCAG_CONTRAST, lint_view};

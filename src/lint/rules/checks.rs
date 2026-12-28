@@ -583,6 +583,7 @@ pub(crate) fn run_rules(
                 && node.opacity > 0.0
                 && !text.content.trim().is_empty()
                 && contrast::has_visible_ancestor_chain(occ_id, doc, resolved)
+                && !contrast::has_unknown_backdrop(occ_id, doc, resolved)
             {
                 let has_uncovered = has_uncovered_text(&text.content, &text.runs, true);
                 if has_uncovered

@@ -8,8 +8,10 @@ use super::super::pack::{
 };
 use super::super::pipelines::{ClipPair, paint_uniform_binding};
 use super::super::replay_draw::{Fan, FanTarget};
-use super::super::replay_state::{FrameArea, GpuReplaySession};
-use super::passes::{Region, bind_group, covers_cost, size_of_texture, to_f32, view_of};
+use super::super::replay_state::{FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, strip_areas};
+use super::passes::{
+    Region, bind_group, covers_cost, covers_weighted_cost, size_of_texture, to_f32, view_of,
+};
 use crate::error::DesignResult;
 use crate::ir::BlendMode;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
@@ -125,14 +127,14 @@ pub(super) enum Inside<'i> {
     Samples(&'i PooledTexture, &'i FlattenedPath),
 }
 
-/// Draws over the samples of `region` that are `inside`, under the active clips; `bind` gets a snapshot of the frame, and every sample loads `loads` texels beside it.
+/// Draws over the samples of `region` that are `inside`, under the active clips; `bind` gets a snapshot of the frame, and every sample loads `loads.0` texels (`loads.1` shader-weighted ops) beside it.
 pub(super) fn draw_into_path(
     session: &mut GpuReplaySession<'_>,
     inside: Inside<'_>,
     region: Region,
-    loads: u64,
+    loads: (u64, u64),
     pipelines: &ClipPair<wgpu::RenderPipeline>,
-    bind: impl FnOnce(&GpuReplaySession<'_>, &wgpu::TextureView) -> wgpu::BindGroup,
+    mut bind: impl FnMut(&GpuReplaySession<'_>, &wgpu::TextureView) -> wgpu::BindGroup,
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
     let Some(visible) = session.visible_area(region.min, region.max)? else {
@@ -143,15 +145,7 @@ pub(super) fn draw_into_path(
         Inside::Samples(samples, flat) => (flat, Some(samples)),
     };
     let converts = samples.is_some() || flat.route != WindingRoute::Stencil8;
-    session.charge_flattened_draw(flat, 0)?;
-    // The conversion loads the winding.
     let conversion = u64::from(converts);
-    session.charge(covers_cost(
-        1 + conversion,
-        conversion + 1 + loads,
-        visible.size(),
-    ))?;
-    let backdrop = session.copy_backdrop_msaa(visible)?;
     let paint = image_paint(
         target,
         [0; 2],
@@ -164,28 +158,42 @@ pub(super) fn draw_into_path(
         session.upload_paint_uniform(&paint)?,
     );
     let fan = Fan::new(session, flat, Some(mesh), paint)?;
-    let inputs = bind(session, &view_of(&backdrop));
-    let clipped = session.sync_clips(visible)?;
     // A sample of a mask counts as one turn.
-    let winding = match samples {
+    let winding_tex = match samples {
         Some(_) => None,
         None => fan.winding(session, target, FrameArea::full(target))?,
     };
-    let winding = samples.or(winding.as_ref()).map(|total| {
+    let winding = samples.or(winding_tex.as_ref()).map(|total| {
         let total = view_of(total);
         let views = [View(&total), View(&pipes.dummies.dummy_msaa_4x_rg16f)];
         bind_group(session, &pipes.layouts.stencil_bg1_winding_bgl, &views)
     });
-
-    let pass = session.frame_pass(visible)?;
-    match &winding {
-        Some(winding) => {
-            fan.fullscreen(pass, &pipes.high_winding_to_stencil_4x, Some(winding));
+    let (texel_loads, submit_loads) = loads;
+    let ops_per_row =
+        covers_cost(1, conversion + 2 + submit_loads, [visible.size()[0], 1]).submit_ops;
+    for (idx, strip) in strip_areas(visible, ops_per_row, MAX_DRAW_TEXEL_OPS, 1).enumerate() {
+        if idx == 0 {
+            session.charge_flattened_draw(flat, 0)?;
         }
-        None => fan.stencil(pass, pipes, FanTarget::Color),
+        session.charge(covers_weighted_cost(
+            1 + conversion,
+            conversion + 1 + texel_loads,
+            conversion + 1 + submit_loads,
+            strip.size(),
+        ))?;
+        let backdrop = session.copy_backdrop_msaa(strip)?;
+        let inputs = bind(session, &view_of(&backdrop));
+        let clipped = session.sync_clips(strip)?;
+        let pass = session.frame_pass(strip)?;
+        match &winding {
+            Some(winding) => {
+                fan.fullscreen(pass, &pipes.high_winding_to_stencil_4x, Some(winding));
+            }
+            None => fan.stencil(pass, pipes, FanTarget::Color),
+        }
+        pass.set_pipeline(pipelines.select(clipped));
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
     }
-    pass.set_pipeline(pipelines.select(clipped));
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
     Ok(())
 }

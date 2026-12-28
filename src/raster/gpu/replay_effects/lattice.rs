@@ -168,6 +168,7 @@ fn cover(
     // No tile reads the cells of another, so every texel gets the same as from one cover.
     let origin = session.current_frame()?.origin;
     for part in visible.blocks(origin, block_texels(&found.lattice, most)) {
+        session.submit_full()?;
         cover_part(session, found, part, shadow, &own)?;
     }
     Ok(())

@@ -50,17 +50,37 @@ const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
 pub struct GpuCost {
     pub draws: u64,
     pub texels: u64,
+    /// Shader-weighted ops (`>= texels`) used to split Vulkan submissions and heavy single draws.
+    pub submit_ops: u64,
 }
 
 impl GpuCost {
     pub const fn new(draws: u64, texels: u64) -> Self {
-        Self { draws, texels }
+        Self {
+            draws,
+            texels,
+            submit_ops: texels,
+        }
+    }
+
+    pub const fn weighted(draws: u64, texels: u64, submit_ops: u64) -> Self {
+        let submit_ops = if submit_ops > texels {
+            submit_ops
+        } else {
+            texels
+        };
+        Self {
+            draws,
+            texels,
+            submit_ops,
+        }
     }
 
     pub const fn plus(self, other: Self) -> Self {
         Self {
             draws: self.draws.saturating_add(other.draws),
             texels: self.texels.saturating_add(other.texels),
+            submit_ops: self.submit_ops.saturating_add(other.submit_ops),
         }
     }
 }
@@ -207,6 +227,37 @@ impl MsaaReadGroups {
 const MAX_RECORDED_PASSES: u32 = 512;
 /// The same for draws, about 12 KiB for each, because thousands of them can share one pass.
 const MAX_RECORDED_DRAWS: u64 = 4096;
+/// Most weighted texel ops recorded in one GPU submission, keeping every job far below the kernel ring timeout on integrated GPUs.
+pub(in crate::raster::gpu) const MAX_SUBMIT_TEXEL_OPS: u64 = 200_000_000;
+/// Most weighted texel ops encoded in a single draw before splitting it into disjoint scissored strips.
+pub(in crate::raster::gpu) const MAX_DRAW_TEXEL_OPS: u64 = MAX_SUBMIT_TEXEL_OPS / 2;
+
+/// Splits `area` into horizontal strips of height a multiple of `row_step` (`>= 1`) so each strip stays within `max_ops`.
+pub(in crate::raster::gpu) fn strip_areas(
+    area: FrameArea,
+    ops_per_row: u64,
+    max_ops: u64,
+    row_step: u32,
+) -> impl Iterator<Item = FrameArea> {
+    let height = area.size()[1];
+    let step = row_step.max(1);
+    let strip_h = if ops_per_row == 0 || height == 0 {
+        height.max(1)
+    } else {
+        let raw = (max_ops / ops_per_row).clamp(1, u64::from(height)) as u32;
+        if raw >= height {
+            height
+        } else {
+            (raw / step).max(1).saturating_mul(step).min(height)
+        }
+    };
+    (area.min[1]..area.max[1])
+        .step_by(strip_h as usize)
+        .map(move |y0| FrameArea {
+            min: [area.min[0], y0],
+            max: [area.max[0], y0.saturating_add(strip_h).min(area.max[1])],
+        })
+}
 
 /// Encoder that keeps one render pass open for successive draws into the current frame.
 ///
@@ -220,6 +271,8 @@ pub struct FrameEncoder {
     recorded: u32,
     /// Draws charged since the last submission.
     draws: u64,
+    /// Weighted texel ops charged since the last submission.
+    texels: u64,
 }
 
 impl FrameEncoder {
@@ -229,6 +282,7 @@ impl FrameEncoder {
             commands,
             recorded: 0,
             draws: 0,
+            texels: 0,
         }
     }
 
@@ -236,16 +290,26 @@ impl FrameEncoder {
         self.frame_pass = None;
     }
 
-    /// Hands out what was recorded and starts over with `next`.
-    pub(super) fn replaced(&mut self, next: wgpu::CommandEncoder) -> wgpu::CommandEncoder {
+    /// Hands out what was recorded and its weighted texel ops, and starts over with `next`.
+    pub(super) fn replaced(&mut self, next: wgpu::CommandEncoder) -> (wgpu::CommandEncoder, u64) {
         self.end_frame_pass();
-        (self.recorded, self.draws) = (0, 0);
-        std::mem::replace(&mut self.commands, next)
+        let texels = self.texels;
+        (self.recorded, self.draws, self.texels) = (0, 0, 0);
+        (std::mem::replace(&mut self.commands, next), texels)
     }
 
     /// Whether so much is recorded that it had better be submitted.
     pub(super) fn is_full(&self) -> bool {
-        self.recorded >= MAX_RECORDED_PASSES || self.draws >= MAX_RECORDED_DRAWS
+        self.recorded >= MAX_RECORDED_PASSES
+            || self.draws >= MAX_RECORDED_DRAWS
+            || self.texels >= MAX_SUBMIT_TEXEL_OPS
+    }
+
+    /// Whether adding `incoming_texels` would push a non-empty recording past the per-submission bound.
+    pub(super) fn would_overflow(&self, incoming_texels: u64) -> bool {
+        self.is_full()
+            || (self.texels > 0
+                && self.texels.saturating_add(incoming_texels) > MAX_SUBMIT_TEXEL_OPS)
     }
 
     fn frame_pass(&mut self, frame: &TargetFrame) -> &mut wgpu::RenderPass<'static> {
@@ -553,10 +617,12 @@ impl<'a> GpuReplaySession<'a> {
         })
     }
 
-    /// Charges both counters or neither; must run before the work is encoded.
+    /// Charges both counters or neither; submits earlier recorded work if adding `cost` would exceed the per-submission bound.
     pub fn charge(&mut self, cost: GpuCost) -> DesignResult<()> {
         self.work.charge(cost.draws, cost.texels)?;
+        self.submit_before(cost.submit_ops)?;
         self.encoder.draws = self.encoder.draws.saturating_add(cost.draws);
+        self.encoder.texels = self.encoder.texels.saturating_add(cost.submit_ops);
         Ok(())
     }
 

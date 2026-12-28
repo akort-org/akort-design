@@ -553,6 +553,8 @@ impl Drop for VramReservation {
 struct SubmissionState {
     open: AtomicU64,
     retired: AtomicU64,
+    /// Peak weighted texel ops seen in a single submission since the last reset.
+    max_texels: AtomicU64,
     /// Charges whose owner is gone while the GPU may still use the memory.
     orphans: Mutex<Vec<(u64, VramReservation)>>,
 }
@@ -569,6 +571,7 @@ impl Default for SubmissionTracker {
             state: Arc::new(SubmissionState {
                 open: AtomicU64::new(1),
                 retired: AtomicU64::new(0),
+                max_texels: AtomicU64::new(0),
                 orphans: Mutex::default(),
             }),
         }
@@ -584,6 +587,15 @@ impl SubmissionTracker {
     /// Every submission up to this epoch has left the GPU.
     pub fn retired(&self) -> u64 {
         self.state.retired.load(Ordering::Acquire)
+    }
+
+    pub(super) fn record_texels(&self, texels: u64) {
+        self.state.max_texels.fetch_max(texels, Ordering::AcqRel);
+    }
+
+    /// Peak weighted texel ops submitted in one batch since the previous call.
+    pub fn take_max_texels(&self) -> u64 {
+        self.state.max_texels.swap(0, Ordering::AcqRel)
     }
 
     /// Call it only after the queue took the commands, or an earlier callback could retire them.

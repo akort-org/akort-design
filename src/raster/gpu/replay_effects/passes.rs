@@ -250,6 +250,21 @@ pub(super) fn covers_cost(draws: u64, ops: u64, size: [u32; 2]) -> GpuCost {
     GpuCost::new(draws, samples.saturating_mul(ops))
 }
 
+/// [`covers_cost`] when shader ALU weight per sample (`submit_ops`) exceeds raw texel loads (`ops`).
+pub(super) fn covers_weighted_cost(
+    draws: u64,
+    ops: u64,
+    submit_ops: u64,
+    size: [u32; 2],
+) -> GpuCost {
+    let samples = texel_count(size).saturating_mul(u64::from(MSAA_SAMPLES));
+    GpuCost::weighted(
+        draws,
+        samples.saturating_mul(ops),
+        samples.saturating_mul(submit_ops),
+    )
+}
+
 pub(super) fn to_f32(size: [u32; 2]) -> [f32; 2] {
     size.map(|side| side as f32)
 }
@@ -268,6 +283,21 @@ pub(super) fn begin_cleared_pass<'e>(
     view: &wgpu::TextureView,
     clear: wgpu::Color,
 ) -> wgpu::RenderPass<'e> {
+    begin_color_pass(encoder, view, wgpu::LoadOp::Clear(clear))
+}
+
+pub(super) fn begin_load_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+) -> wgpu::RenderPass<'e> {
+    begin_color_pass(encoder, view, wgpu::LoadOp::Load)
+}
+
+fn begin_color_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("effect"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -275,7 +305,7 @@ pub(super) fn begin_cleared_pass<'e>(
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(clear),
+                load,
                 store: wgpu::StoreOp::Store,
             },
         })],
@@ -479,6 +509,7 @@ pub(super) fn spread_mask_in(
         let total = spread.unsigned_abs().min(size[axis] - 1);
         let mut reached = 0;
         for radius in pass_radii(total) {
+            session.submit_full()?;
             reached += radius;
             let areas = areas(axis, reached);
             let uniform = MorphUniform {

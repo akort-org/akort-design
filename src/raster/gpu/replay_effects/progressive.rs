@@ -10,13 +10,16 @@ use super::super::pipelines::{
 };
 use super::super::replay::{current_core, path_data, replay_core};
 use super::super::replay_draw::DrawState;
-use super::super::replay_state::{GpuCost, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{
+    FrameArea, GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
+};
 use super::super::shaders::PROGRESSIVE_BLUR_WGSL;
 use super::LayerStack;
 use super::canvas::canvas_behind;
 use super::composite::{Inside, draw_into_path};
 use super::passes::{
-    Region, begin_cleared_pass, bind_group, covers_cost, size_of_texture, upload_uniform, view_of,
+    Region, begin_cleared_pass, begin_load_pass, bind_group, covers_cost, covers_weighted_cost,
+    size_of_texture, upload_uniform, view_of,
 };
 use super::picture::{Held, PictureWindow, draw_pictures, draw_pictures_into};
 use super::redrawn::{Redrawn, flat_cells};
@@ -278,22 +281,17 @@ pub(super) fn blur_progressive_cells(
         .checked_mul(axes[1].parts.len())
         .and_then(|n| n.checked_mul(2 * size_of::<[u32; 4]>()));
     let _rects_res = reserve_host_checked(session, &[rect_slots])?;
-    let (pass1_rects, pass1_texels) = build_rects(pad1);
-    let (pass2_rects, pass2_texels) = build_rects([0, 0]);
+    let (pass1_rects, _) = build_rects(pad1);
+    let (pass2_rects, _) = build_rects([0, 0]);
     let loads1 = table.avg_loads_in(axis, &pass1_rects);
     let loads2 = table.avg_loads_in(axis, &pass2_rects);
 
     for stage in 0..2 {
-        let (rects, texels, loads) = if stage == 0 {
-            (&pass1_rects, pass1_texels, loads1)
+        let (rects, (texel_loads, submit_loads)) = if stage == 0 {
+            (&pass1_rects, loads1)
         } else {
-            (&pass2_rects, pass2_texels, loads2)
+            (&pass2_rects, loads2)
         };
-        let samples = texels.saturating_mul(u64::from(MSAA_SAMPLES));
-        session.charge(GpuCost::new(
-            rects.len().max(1) as u64,
-            samples.saturating_mul(loads),
-        ))?;
         let dir = axis.pass_direction(stage);
         let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
             out.write_vec4_u32([size[0], size[1], axis.max_taps, flags])?;
@@ -303,6 +301,7 @@ pub(super) fn blur_progressive_cells(
             out.write_f32(axis.r_delta_cells)
         })?;
         let target = session.acquire_frame_color(size)?;
+        let target_view = view_of(&target);
         let pipes = &session.pipes.progressive;
         let lim_bind = match &limits_upload {
             Some(slice) => slice.binding(),
@@ -322,18 +321,66 @@ pub(super) fn blur_progressive_cells(
         } else {
             &pipes.blur_layer
         };
-        let mut pass = begin_cleared_pass(
-            &mut session.encoder,
-            &view_of(&target),
-            wgpu::Color::TRANSPARENT,
-        );
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &inputs, &[]);
+        let mut sub_rects: Vec<([u32; 4], u64, u64)> = Vec::with_capacity(rects.len());
         for &[x, y, w, h] in rects {
-            pass.set_scissor_rect(x, y, w, h);
-            pass.draw(0..3, 0..1);
+            let row_samples = u64::from(w).saturating_mul(u64::from(MSAA_SAMPLES));
+            let submit_per_row = row_samples.saturating_mul(submit_loads);
+            let texels_per_row = row_samples.saturating_mul(texel_loads);
+            let area = FrameArea {
+                min: [x, y],
+                max: [x + w, y + h],
+            };
+            for strip in strip_areas(area, submit_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+                let [sw, sh] = strip.size();
+                let texels = texels_per_row.saturating_mul(u64::from(sh));
+                let submit = submit_per_row.saturating_mul(u64::from(sh));
+                sub_rects.push(([strip.min[0], strip.min[1], sw, sh], texels, submit));
+            }
         }
-        drop(pass);
+        if sub_rects.is_empty() {
+            session.charge(GpuCost::new(1, 0))?;
+            drop(begin_cleared_pass(
+                &mut session.encoder,
+                &target_view,
+                wgpu::Color::TRANSPARENT,
+            ));
+        } else {
+            let mut idx = 0_usize;
+            let mut first_pass = true;
+            while idx < sub_rects.len() {
+                let start = idx;
+                let mut batch_texels = 0_u64;
+                let mut batch_submit = 0_u64;
+                while idx < sub_rects.len() {
+                    let next = batch_submit.saturating_add(sub_rects[idx].2);
+                    if idx > start && next > MAX_DRAW_TEXEL_OPS {
+                        break;
+                    }
+                    batch_texels = batch_texels.saturating_add(sub_rects[idx].1);
+                    batch_submit = next;
+                    idx += 1;
+                }
+                session.charge(GpuCost::weighted(
+                    (idx - start) as u64,
+                    batch_texels,
+                    batch_submit,
+                ))?;
+                let mut pass = if first_pass {
+                    first_pass = false;
+                    begin_cleared_pass(&mut session.encoder, &target_view, wgpu::Color::TRANSPARENT)
+                } else {
+                    begin_load_pass(&mut session.encoder, &target_view)
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &inputs, &[]);
+                for &([x, y, w, h], _, _) in &sub_rects[start..idx] {
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
+                drop(pass);
+            }
+        }
+        drop(target_view);
         source = target;
     }
     Ok(source)
@@ -533,8 +580,11 @@ pub(in crate::raster::gpu) fn draw_progressive_blurred_layer<'a>(
         ([0, 0], None)
     };
 
-    let loads = if sharp_grid.any_sharp { 20 } else { 6 };
-    session.charge(covers_cost(1, loads, seen.size()))?;
+    let (texel_loads, submit_loads) = if sharp_grid.any_sharp {
+        (20_u64, 48_u64)
+    } else {
+        (6_u64, 6_u64)
+    };
     let steps = axes.each_ref().map(|a| a.steps.as_slice());
     let bufs = upload_show(
         session,
@@ -550,11 +600,20 @@ pub(in crate::raster::gpu) fn draw_progressive_blurred_layer<'a>(
     )?;
     let blank = &session.pipes.dummies.dummy_msaa_4x_rgba;
     let inputs = bind_show(session, &bufs, &cells, sharp_tex.as_ref(), blank);
-    let pipeline = &session.pipes.progressive.show_layer;
-    let pass = session.frame_pass(seen)?;
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
+    let ops_per_row = covers_cost(1, submit_loads, [seen.size()[0], 1]).submit_ops;
+    for strip in strip_areas(seen, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_weighted_cost(
+            1,
+            texel_loads,
+            submit_loads,
+            strip.size(),
+        ))?;
+        let pipeline = &session.pipes.progressive.show_layer;
+        let pass = session.frame_pass(strip)?;
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+    }
     Ok(())
 }
 
@@ -646,7 +705,11 @@ fn show_progressive_bg(
         is_opaque,
         opacity,
     )?;
-    let loads = if sharp.any_sharp { 22 } else { 7 };
+    let loads = if sharp.any_sharp {
+        (22_u64, 50_u64)
+    } else {
+        (7_u64, 7_u64)
+    };
     let show_bg = &session.pipes.progressive.show_bg;
     draw_into_path(
         session,

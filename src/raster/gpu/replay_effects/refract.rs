@@ -11,7 +11,9 @@ use super::super::pipelines::{
 };
 use super::super::replay::{frames_of, path_data, replay_core};
 use super::super::replay_draw::{DrawState, source_canvas_bounds};
-use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{
+    FrameArea, GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
+};
 use super::super::shaders::REFRACT_WGSL;
 use super::super::slices::Needs;
 use super::LayerStack;
@@ -19,8 +21,8 @@ use super::canvas::{Canvas, canvas_area, canvas_behind};
 use super::composite::{Inside, draw_into_path};
 use super::glass::seen_outline_box;
 use super::passes::{
-    Region, begin_cleared_pass, bind_group, covers_cost, frame_region, size_of_texture,
-    upload_uniform, view_of,
+    Region, begin_cleared_pass, begin_load_pass, bind_group, covers_cost, frame_region,
+    size_of_texture, upload_uniform, view_of,
 };
 use super::picture::SceneView;
 use crate::error::DesignResult;
@@ -223,9 +225,9 @@ pub fn apply_glass(
     let tiles_x = GlassLattice::tile_range(root_seen[0].clone());
     let tiles_y = GlassLattice::tile_range(root_seen[1].clone());
     let loads = if spec.params.safe_dispersion() == 0.0 {
-        5_u64
+        (5_u64, 29_u64)
     } else {
-        77_u64
+        (77_u64, 101_u64)
     };
 
     for ty in tiles_y {
@@ -480,7 +482,7 @@ fn blur_tile(
 
     let blurred_tex_size = [tile_bucket(cell_w, cell_cap), tile_bucket(cell_h, cell_cap)];
     let blurred = session.acquire_frame_color(blurred_tex_size)?;
-    session.charge(covers_cost(1, u64::from(2 * tap_v_count), [cell_w, cell_h]))?;
+    let blurred_view = view_of(&blurred);
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(cell_w as i32)?;
         out.write_i32(half_h as i32)?;
@@ -498,12 +500,30 @@ fn blur_tile(
     let half_view = view_of(&half);
     let inputs = [uniform.binding(), taps_v.binding(), View(&half_view)];
     let bg = bind_group(session, &session.pipes.refract.blur_layout, &inputs);
-    let mut pass = begin_cleared_pass(&mut session.encoder, &view_of(&blurred), clear);
-    pass.set_scissor_rect(0, 0, cell_w, cell_h);
-    pass.set_pipeline(&session.pipes.refract.blur_v);
-    pass.set_bind_group(0, &bg, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
+    let loads = u64::from(2 * tap_v_count);
+    let ops_per_row = covers_cost(1, loads, [cell_w, 1]).texels;
+    for (idx, strip) in strip_areas(
+        FrameArea::full([cell_w, cell_h]),
+        ops_per_row,
+        MAX_DRAW_TEXEL_OPS,
+        1,
+    )
+    .enumerate()
+    {
+        session.charge(covers_cost(1, loads, strip.size()))?;
+        let mut pass = if idx == 0 {
+            begin_cleared_pass(&mut session.encoder, &blurred_view, clear)
+        } else {
+            begin_load_pass(&mut session.encoder, &blurred_view)
+        };
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(&session.pipes.refract.blur_v);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
+    drop(blurred_view);
     drop(half_view);
     drop(half);
     Ok(blurred)
@@ -582,7 +602,6 @@ fn run_blur_h_all(
     is_export: u32,
     half: &PooledTexture,
 ) -> DesignResult<()> {
-    session.charge(covers_cost(1, u64::from(4 * tap_count), dst_size))?;
     let uniform = upload_uniform(session, BLUR_UNIFORM_BYTES, |out| {
         out.write_i32(src_size[0])?;
         out.write_i32(src_size[1])?;
@@ -598,17 +617,32 @@ fn run_blur_h_all(
         out.write_u32(0)
     })?;
     let src_view = view_of(src);
+    let half_view = view_of(half);
     let inputs = [uniform.binding(), taps.binding(), View(&src_view)];
     let bg = bind_group(session, &session.pipes.refract.blur_layout, &inputs);
-    let mut pass = begin_cleared_pass(
-        &mut session.encoder,
-        &view_of(half),
-        wgpu::Color::TRANSPARENT,
-    );
-    pass.set_scissor_rect(0, 0, dst_size[0], dst_size[1]);
-    pass.set_pipeline(&session.pipes.refract.blur_h_all);
-    pass.set_bind_group(0, &bg, &[]);
-    pass.draw(0..3, 0..1);
+    let loads = u64::from(4 * tap_count);
+    let ops_per_row = covers_cost(1, loads, [dst_size[0], 1]).texels;
+    for (idx, strip) in strip_areas(
+        FrameArea::full(dst_size),
+        ops_per_row,
+        MAX_DRAW_TEXEL_OPS,
+        1,
+    )
+    .enumerate()
+    {
+        session.charge(covers_cost(1, loads, strip.size()))?;
+        let mut pass = if idx == 0 {
+            begin_cleared_pass(&mut session.encoder, &half_view, wgpu::Color::TRANSPARENT)
+        } else {
+            begin_load_pass(&mut session.encoder, &half_view)
+        };
+        let ([x, y], [w, h]) = (strip.min, strip.size());
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(&session.pipes.refract.blur_h_all);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+    }
     Ok(())
 }
 

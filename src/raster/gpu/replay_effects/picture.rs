@@ -166,6 +166,7 @@ pub(super) fn draw_pictures_into<'a>(
     let draw_all = |session: &mut GpuReplaySession<'a>| {
         for part in parts {
             for pass in 0..PASS_COUNT {
+                session.submit_full()?;
                 let side = across.side();
                 let placement = [0, 1].map(|axis: usize| axes[axis].placement(part[axis], pass));
                 canvas.placed(placement, side).set(session);

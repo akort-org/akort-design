@@ -20,6 +20,8 @@ mod replay_retire_tests;
 pub mod replay_state;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod replay_state_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod replay_submit_tests;
 mod replay_supersample;
 pub mod replay_upload;
 pub mod shaders;

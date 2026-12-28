@@ -284,6 +284,35 @@ fn set_image_space(uniform: &mut PaintUniform, space: ImageSpace) {
 /// Loads of one WGSL `gradient_paint` call: two table entries and the noise.
 pub(super) const GRADIENT_READS: u64 = 3;
 
+/// Equivalent texel ops per active sample for `adjust.wgsl` (sRGB <-> linear Newton roots plus active stages).
+pub(super) fn adjustment_ops(
+    adjustments: Option<crate::raster::exact::image_levels::Adjustments>,
+) -> u64 {
+    let mut ops = 48_u64;
+    let Some(adj) = adjustments else {
+        return ops;
+    };
+    let [
+        exposure,
+        contrast,
+        saturation,
+        temperature,
+        tint,
+        highlights,
+        shadows,
+    ] = adj.values();
+    if contrast != 0.0 || temperature != 0.0 || tint != 0.0 {
+        ops += 16;
+    }
+    if exposure != 0.0 || highlights != 0.0 || shadows != 0.0 {
+        ops += 48;
+    }
+    if saturation != 0.0 {
+        ops += 16;
+    }
+    ops
+}
+
 fn report_video_poster(session: &mut GpuReplaySession<'_>, node_id: &str, has_poster: bool) {
     let message = if has_poster {
         "video paint rendered via static poster fallback"

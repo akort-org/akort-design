@@ -568,9 +568,11 @@ impl ProgressiveTable {
         r.min(MAX_CELL_RADIUS)
     }
 
-    /// Estimated average texel loads per shaded cell-sample across `rects` (`[x, y, w, h]`).
-    pub fn avg_loads_in(&self, axis: &ProgressiveAxis, rects: &[[u32; 4]]) -> u64 {
-        let mut total = 0_u64;
+    /// Estimated average raw texel loads and shader-weighted submission ops per shaded cell-sample across `rects` (`[x, y, w, h]`).
+    pub fn avg_loads_in(&self, axis: &ProgressiveAxis, rects: &[[u32; 4]]) -> (u64, u64) {
+        let tap_factor = if axis.is_upright { 1_u64 } else { 4_u64 };
+        let mut total_texels = 0_u64;
+        let mut total_submit = 0_u64;
         let mut count = 0_u64;
         for &[rx, ry, rw, rh] in rects {
             let (x0, y0) = (rx as usize, ry as usize);
@@ -583,18 +585,24 @@ impl ProgressiveTable {
             for cy in (y0..y1).step_by(step_y) {
                 for cx in (x0..x1).step_by(step_x) {
                     let r = self.radius_at_cell(axis, cx, cy, 0);
-                    let loads = if r <= 1.0 {
-                        1
+                    let (loads, submit) = if r <= 1.0 {
+                        (1, 1)
                     } else {
                         let taps = ((r.ceil() as u32).saturating_sub(1)).min(axis.max_taps);
-                        1 + 2 * u64::from(taps)
+                        let raw = 1 + 2 * u64::from(taps);
+                        (raw, raw * tap_factor + 16)
                     };
-                    total += loads;
+                    total_texels += loads;
+                    total_submit += submit;
                     count += 1;
                 }
             }
         }
-        total.div_ceil(count.max(1)).max(1)
+        let denom = count.max(1);
+        (
+            total_texels.div_ceil(denom).max(1),
+            total_submit.div_ceil(denom).max(1),
+        )
     }
 
     /// Nearest canvas texel coordinate for every cell column/row in `axes` (or `i32::MIN` outside `held`), and the bounding read range inside `held`.

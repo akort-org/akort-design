@@ -11,14 +11,16 @@ use super::super::pipelines::{
 };
 use super::super::replay::path_data;
 use super::super::replay_draw::{DrawState, boolean_over_frame, source_canvas_bounds};
-use super::super::replay_state::{FrameArea, GpuReplaySession, UploadKind, UploadSlice};
+use super::super::replay_state::{
+    FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
+};
 use super::super::shaders::GLASS_WGSL;
 use super::LayerStack;
 use super::canvas::{Canvas, canvas_area, canvas_behind};
 use super::composite::{Inside, draw_into_path};
 use super::passes::{
-    Region, begin_cleared_pass, bind_group, covers_cost, frame_region, size_of_texture,
-    upload_uniform, view_of,
+    Region, begin_cleared_pass, begin_load_pass, bind_group, covers_cost, frame_region,
+    size_of_texture, upload_uniform, view_of,
 };
 use super::redrawn::Redrawn;
 use crate::error::DesignResult;
@@ -512,7 +514,6 @@ impl CellPasses<'_> {
             } else {
                 u64::from(4 * pairs + 1)
             };
-            session.charge(covers_cost(1, loads, size))?;
             let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
                 let has_beyond = u32::from(self.beyond.is_some());
                 out.write_vec4_u32([size[0], size[1], pairs, 0])?;
@@ -524,6 +525,7 @@ impl CellPasses<'_> {
                 ])
             })?;
             let target = session.acquire_frame_color(size)?;
+            let target_view = view_of(&target);
             let from = view_of(&source);
             let inputs = [
                 uniform.binding(),
@@ -534,12 +536,25 @@ impl CellPasses<'_> {
                 View(&beyond),
             ];
             let inputs = bind_group(session, &pipes.glass.blur_layout, &inputs);
+            let ops_per_row = covers_cost(1, loads, [size[0], 1]).texels;
             let clear = wgpu::Color::TRANSPARENT;
-            let mut pass = begin_cleared_pass(&mut session.encoder, &view_of(&target), clear);
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &inputs, &[]);
-            pass.draw(0..3, 0..1);
-            drop(pass);
+            for (idx, strip) in
+                strip_areas(FrameArea::full(size), ops_per_row, MAX_DRAW_TEXEL_OPS, 1).enumerate()
+            {
+                session.charge(covers_cost(1, loads, strip.size()))?;
+                let mut pass = if idx == 0 {
+                    begin_cleared_pass(&mut session.encoder, &target_view, clear)
+                } else {
+                    begin_load_pass(&mut session.encoder, &target_view)
+                };
+                let ([x, y], [w, h]) = (strip.min, strip.size());
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &inputs, &[]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+            }
+            drop(target_view);
             source = target;
         }
         Ok(source)
@@ -561,7 +576,7 @@ pub(super) fn show(
         session,
         inside,
         seen,
-        SHOW_LOADS,
+        (SHOW_LOADS, SHOW_LOADS),
         &glass.show,
         |session, backdrop| bind_show(session, [&uniform, &steps], cells, backdrop),
     )
@@ -574,16 +589,19 @@ pub(super) fn show_layer(
     axes: &[PictureAxis; 2],
     cells: &PooledTexture,
 ) -> DesignResult<()> {
-    session.charge(covers_cost(1, SHOW_LOADS, seen.size()))?;
     let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
     let (uniform, steps) = upload_show(session, Region::of(seen), steps, false, 1.0)?;
     let blank = &session.pipes.dummies.dummy_msaa_4x_rgba;
     let inputs = bind_show(session, [&uniform, &steps], cells, blank);
-    let pipes = session.pipes;
-    let pass = session.frame_pass(seen)?;
-    pass.set_pipeline(&pipes.glass.show_layer);
-    pass.set_bind_group(0, &inputs, &[]);
-    pass.draw(0..3, 0..1);
+    let ops_per_row = covers_cost(1, SHOW_LOADS, [seen.size()[0], 1]).texels;
+    for strip in strip_areas(seen, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
+        session.charge(covers_cost(1, SHOW_LOADS, strip.size()))?;
+        let pipes = session.pipes;
+        let pass = session.frame_pass(strip)?;
+        pass.set_pipeline(&pipes.glass.show_layer);
+        pass.set_bind_group(0, &inputs, &[]);
+        pass.draw(0..3, 0..1);
+    }
     Ok(())
 }
 

@@ -16,19 +16,23 @@ pub(super) use self::encode::{Fan, FanTarget};
 pub use self::hard_shadow::{
     HardShadow, ShadowOutline, draw_hard_boolean_shadow, draw_hard_shadow,
 };
-use self::paint::{GRADIENT_READS, ReadyPaint, rect_path, report_unusable_image, resolve_paint};
+use self::paint::{
+    GRADIENT_READS, ReadyPaint, adjustment_ops, rect_path, report_unusable_image, resolve_paint,
+};
 use self::runs::RunShape;
 use super::device::PooledTexture;
 use super::flatten::{CanvasTransform, FlattenedPath, Outline, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
-    CardPlace, PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_CARD, PAINT_FLAG_NEAREST,
-    PAINT_FLAG_TEXELS, PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_id,
+    CardPlace, PAINT_BLEND_SHIFT, PAINT_FLAG_ADJUSTED, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_CARD,
+    PAINT_FLAG_NEAREST, PAINT_FLAG_TEXELS, PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform,
+    blend_id,
 };
 use super::replay::path_data;
 use super::replay_effects::Region;
 use super::replay_state::{
-    ClipMark, FrameArea, GpuCost, GpuReplaySession, scissored_fan_cost, stroke_res_scale,
+    ClipMark, FrameArea, GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, scissored_fan_cost,
+    strip_areas, stroke_res_scale,
 };
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, StrokeAlign, Transform2D};
@@ -211,15 +215,40 @@ fn paint_shape(
     let Some(seen) = visible(session, area)? else {
         return Ok(());
     };
+    let is_direct =
+        matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal) && paint.is_direct();
+    let high_winding = match shape {
+        Shape::Path(flat) => flat.route != WindingRoute::Stencil8,
+        Shape::Run(_) => false,
+        Shape::Mask { .. } => true,
+    };
+    let row_step = if paint.uniform.cubic_texel != 0 { 2 } else { 1 };
+    let draw_part = |session: &mut GpuReplaySession<'_>, part: FrameArea| -> DesignResult<()> {
+        let [w, h] = part.size();
+        let probe_h = h.clamp(1, 2);
+        let probe_ops = cover_read_cost(&paint.uniform, [w, probe_h], !is_direct, high_winding)
+            .submit_ops
+            .saturating_add(msaa_texels([w, probe_h]).saturating_mul(if is_direct {
+                1
+            } else {
+                2
+            }));
+        let ops_per_row = probe_ops.div_ceil(u64::from(probe_h));
+        for strip in strip_areas(part, ops_per_row, MAX_DRAW_TEXEL_OPS, row_step) {
+            let rect = PixelRect {
+                min: strip.min.map(|v| v as i32),
+                max: strip.max.map(|v| v as i32),
+            };
+            cover_shape(session, shape, rect, paint, blend_mode)?;
+        }
+        Ok(())
+    };
     if paint.card.is_none() {
-        return cover_shape(session, shape, area, paint, blend_mode);
+        return draw_part(session, seen);
     }
-    for part in card::parts(seen, session.current_frame()?.origin) {
-        let part = PixelRect {
-            min: part.min.map(|v| v as i32),
-            max: part.max.map(|v| v as i32),
-        };
-        cover_shape(session, shape, part, paint, blend_mode)?;
+    let origin = session.current_frame()?.origin;
+    for part in card::parts(seen, origin) {
+        draw_part(session, part)?;
     }
     Ok(())
 }
@@ -244,7 +273,7 @@ fn cover_read_cost(
         PAINT_KIND_SOLID | PAINT_KIND_IMAGE => 0,
         _ => fragments.saturating_mul(GRADIENT_READS),
     };
-    let image_reads = if uniform.paint_kind == PAINT_KIND_IMAGE {
+    let (image_reads, adjust_extra) = if uniform.paint_kind == PAINT_KIND_IMAGE {
         // Four texels are the bilinear footprint.
         let taps = if let Some(kernel) = &uniform.cubic {
             4 * u64::from(kernel.reach.unsigned_abs()).pow(2)
@@ -260,9 +289,14 @@ fn cover_read_cost(
             0 => fragments,
             _ => msaa_texels(size.map(|side| side.div_ceil(2))),
         };
-        reading.saturating_mul(taps)
+        let extra = if uniform.flags & PAINT_FLAG_ADJUSTED != 0 {
+            reading.saturating_mul(adjustment_ops(uniform.adjustments))
+        } else {
+            0
+        };
+        (reading.saturating_mul(taps), extra)
     } else {
-        0
+        (0, 0)
     };
     let backdrop_reads = if reads_backdrop { msaa_texels(size) } else { 0 };
     let winding_reads = if high_winding { msaa_texels(size) } else { 0 };
@@ -270,7 +304,7 @@ fn cover_read_cost(
         .saturating_add(image_reads)
         .saturating_add(backdrop_reads)
         .saturating_add(winding_reads);
-    GpuCost::new(0, total)
+    GpuCost::weighted(0, total, total.saturating_add(adjust_extra))
 }
 
 fn cover_shape(

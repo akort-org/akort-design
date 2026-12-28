@@ -350,6 +350,18 @@ impl GpuReplaySession<'_> {
         if !self.encoder.is_full() {
             return Ok(());
         }
+        self.submit_bounded()
+    }
+
+    /// Submits what is already recorded if adding `incoming_texels` would exceed the per-submission cap.
+    pub(super) fn submit_before(&mut self, incoming_texels: u64) -> DesignResult<()> {
+        if !self.encoder.would_overflow(incoming_texels) {
+            return Ok(());
+        }
+        self.submit_bounded()
+    }
+
+    fn submit_bounded(&mut self) -> DesignResult<()> {
         let submission = self.submit()?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(earlier) = std::mem::replace(&mut self.in_flight, submission) {
@@ -362,7 +374,8 @@ impl GpuReplaySession<'_> {
 
     fn submit(&mut self) -> DesignResult<Option<wgpu::SubmissionIndex>> {
         ensure_healthy(self.ctx)?;
-        let recorded = self.encoder.replaced(new_encoder(self.ctx));
+        let (recorded, texels) = self.encoder.replaced(new_encoder(self.ctx));
+        self.ctx.submissions().record_texels(texels);
         let submission = self.ctx.submit([recorded.finish()]);
         self.pool.recording_submitted();
         self.hold_retained();
@@ -389,6 +402,7 @@ impl GpuReplaySession<'_> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn flush_and_wait(&mut self) -> DesignResult<()> {
         let submission = self.submit()?;
+        self.in_flight = None;
         wait_for_submission(self.ctx, submission)
     }
 

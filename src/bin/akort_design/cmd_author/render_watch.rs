@@ -71,11 +71,6 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
     let look = explicit_look.unwrap_or_default();
     let direct = cmd.has("--direct");
     let no_cache = cmd.has("--no-cache");
-    if fmt == "svg" && no_cache {
-        return Err(invalid_param(
-            "`--no-cache` is not supported for SVG render output",
-        ));
-    }
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
 
     if is_fig && (cmd.theme.is_matrix() || cmd.theme.max_matrix.is_some()) {

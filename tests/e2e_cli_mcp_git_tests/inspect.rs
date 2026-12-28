@@ -120,7 +120,8 @@ fn inspect_usage_errors_and_negative_coordinates() {
         assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", out.stderr);
     }
 
-    let svg_no_cache = run_akort(&[
+    let svg_plain = run_akort_ok(&["--root", root, "render", "stack.akdesign", "-f", "svg"]);
+    let svg_no_cache = run_akort_ok(&[
         "--root",
         root,
         "render",
@@ -129,12 +130,7 @@ fn inspect_usage_errors_and_negative_coordinates() {
         "svg",
         "--no-cache",
     ]);
-    assert_eq!(
-        svg_no_cache.status.code(),
-        Some(2),
-        "{}",
-        svg_no_cache.stderr
-    );
+    assert_eq!(svg_no_cache.stdout, svg_plain.stdout);
 
     // Negative values must parse as numbers and reach the engine's out-of-picture error.
     for args in [

@@ -73,7 +73,7 @@ fn cpu_2x_rgba(dl: &DisplayList, target: GpuReplayTarget) -> Vec<u8> {
 
 fn max_diff(a: &[u8], b: &[u8]) -> (usize, u8) {
     let (mut count, mut worst) = (0, 0);
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
         let d = (0..4).map(|c| pa[c].abs_diff(pb[c])).max().unwrap();
         if d > 0 {
             count += 1;
@@ -497,15 +497,13 @@ fn large_radius_effects_slices_match_whole_and_cpu() {
                 for y in 0..board[1] as usize {
                     for x in 0..w {
                         let i = (y * w + x) * 4;
-                        if whole[i..i + 4] != sliced[i..i + 4] {
-                            if shown < 10 {
-                                sample.push_str(&format!(
-                                    " ({x},{y}):w={:?}/s={:?}",
-                                    &whole[i..i + 4],
-                                    &sliced[i..i + 4]
-                                ));
-                                shown += 1;
-                            }
+                        if whole[i..i + 4] != sliced[i..i + 4] && shown < 10 {
+                            sample.push_str(&format!(
+                                " ({x},{y}):w={:?}/s={:?}",
+                                &whole[i..i + 4],
+                                &sliced[i..i + 4]
+                            ));
+                            shown += 1;
                         }
                     }
                 }

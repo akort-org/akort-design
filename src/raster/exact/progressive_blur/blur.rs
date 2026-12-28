@@ -200,17 +200,18 @@ pub fn blur_pass_layer_into(
                 } else {
                     let dx = jf * vx;
                     let dy = jf * vy;
-                    let (dnx, qnx) = quantize_shift(-dx);
-                    let (dny, qny) = quantize_shift(-dy);
-                    let (dpx, qpx) = quantize_shift(dx);
-                    let (dpy, qpy) = quantize_shift(dy);
-                    let (cx_i, cy_i) = (cx as i32, cy as i32);
+                    let lx = (cx as i32 - bx[0]) as f32;
+                    let ly = (cy as i32 - by[0]) as f32;
+                    let (nx, qnx) = quantize_shift(lx - dx);
+                    let (ny, qny) = quantize_shift(ly - dy);
+                    let (px, qpx) = quantize_shift(lx + dx);
+                    let (py, qpy) = quantize_shift(ly + dy);
                     (
                         sample_bilinear_256(
                             src,
                             width,
-                            (cx_i + dnx, qnx),
-                            (cy_i + dny, qny),
+                            (bx[0] + nx, qnx),
+                            (by[0] + ny, qny),
                             bx,
                             by,
                             mode,
@@ -218,8 +219,8 @@ pub fn blur_pass_layer_into(
                         sample_bilinear_256(
                             src,
                             width,
-                            (cx_i + dpx, qpx),
-                            (cy_i + dpy, qpy),
+                            (bx[0] + px, qpx),
+                            (by[0] + py, qpy),
                             bx,
                             by,
                             mode,
@@ -296,6 +297,8 @@ pub fn blur_pass_bg_into(
         let [ky_min, ky_max] = limits[1][cy][pass];
         let cy_clamped = (cy as i32 * 256).clamp(ky_min, ky_max);
         let (ciy, cqy) = (cy_clamped >> 8, (cy_clamped & 255) as u32);
+        let ky_min_f = (ky_min - by[0] * 256) as f32 * 0.003_906_25;
+        let ky_max_f = (ky_max - by[0] * 256) as f32 * 0.003_906_25;
         for cx in 0..width {
             let bx = table.col_bounds[cx];
             let [kx_min, kx_max] = limits[0][cx][pass];
@@ -324,6 +327,8 @@ pub fn blur_pass_bg_into(
             };
             let mut acc = center.map(|v| v * w0);
             let mut wsum = w0;
+            let kx_min_f = (kx_min - bx[0] * 256) as f32 * 0.003_906_25;
+            let kx_max_f = (kx_max - bx[0] * 256) as f32 * 0.003_906_25;
             for j in 1..=max_j {
                 let jf = j as f32;
                 let wj = if is_gaussian {
@@ -374,19 +379,20 @@ pub fn blur_pass_bg_into(
                             wsum += wj;
                         }
                     } else {
-                        let (dix, qx) = quantize_shift((sgn as f32) * (jf * vx));
-                        let (diy, qy) = quantize_shift((sgn as f32) * (jf * vy));
-                        let ix = cx as i32 + dix;
-                        let iy = cy as i32 + diy;
-                        let tx_256 = ix * 256 + qx as i32;
-                        let ty_256 = iy * 256 + qy as i32;
-                        if tx_256 >= kx_min
-                            && tx_256 <= kx_max
-                            && ty_256 >= ky_min
-                            && ty_256 <= ky_max
-                        {
-                            let s =
-                                sample_bilinear_256(src, width, (ix, qx), (iy, qy), bx, by, mode);
+                        let tx = (cx as i32 - bx[0]) as f32 + (sgn as f32) * (jf * vx);
+                        let ty = (cy as i32 - by[0]) as f32 + (sgn as f32) * (jf * vy);
+                        if tx >= kx_min_f && tx <= kx_max_f && ty >= ky_min_f && ty <= ky_max_f {
+                            let (ix, qx) = quantize_shift(tx);
+                            let (iy, qy) = quantize_shift(ty);
+                            let s = sample_bilinear_256(
+                                src,
+                                width,
+                                (bx[0] + ix, qx),
+                                (by[0] + iy, qy),
+                                bx,
+                                by,
+                                mode,
+                            );
                             for ch in 0..4 {
                                 acc[ch] += s[ch] * wj;
                             }

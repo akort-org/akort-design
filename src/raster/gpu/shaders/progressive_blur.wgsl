@@ -179,12 +179,14 @@ fn fs_blur_layer(
         } else {
             let dx = unfused1(jf * b.dir.x);
             let dy = unfused1(jf * b.dir.y);
-            let nx = quantize_shift(-dx);
-            let ny = quantize_shift(-dy);
-            let px = quantize_shift(dx);
-            let py = quantize_shift(dy);
-            s_neg = sample_bilinear_256(cx + nx.x, u32(nx.y), cy + ny.x, u32(ny.y), bx, by, is_export, s);
-            s_pos = sample_bilinear_256(cx + px.x, u32(px.y), cy + py.x, u32(py.y), bx, by, is_export, s);
+            let lx = f32(cx - bx.x);
+            let ly = f32(cy - by.x);
+            let nx = quantize_shift(unfused1(lx - dx));
+            let ny = quantize_shift(unfused1(ly - dy));
+            let px = quantize_shift(unfused1(lx + dx));
+            let py = quantize_shift(unfused1(ly + dy));
+            s_neg = sample_bilinear_256(bx.x + nx.x, u32(nx.y), by.x + ny.x, u32(ny.y), bx, by, is_export, s);
+            s_pos = sample_bilinear_256(bx.x + px.x, u32(px.y), by.x + py.x, u32(py.y), bx, by, is_export, s);
         }
         let pair_sum = unfused(s_neg + s_pos);
         acc = unfused(acc + unfused(pair_sum * wj));
@@ -236,6 +238,10 @@ fn fs_blur_bg(
     }
     var acc = unfused(center * w0);
     var wsum = w0;
+    let kx_min_f = unfused1(f32(kx_min - bx.x * 256) * 0.00390625);
+    let kx_max_f = unfused1(f32(kx_max - bx.x * 256) * 0.00390625);
+    let ky_min_f = unfused1(f32(ky_min - by.x * 256) * 0.00390625);
+    let ky_max_f = unfused1(f32(ky_max - by.x * 256) * 0.00390625);
 
     for (var j = 1; j <= max_j; j++) {
         let jf = f32(j);
@@ -266,14 +272,12 @@ fn fs_blur_bg(
             } else {
                 let dx = unfused1(jf * b.dir.x);
                 let dy = unfused1(jf * b.dir.y);
-                let qx = quantize_shift(unfused1(f32(sgn) * dx));
-                let qy = quantize_shift(unfused1(f32(sgn) * dy));
-                let ix = cx + qx.x;
-                let iy = cy + qy.x;
-                let tx_256 = ix * 256 + qx.y;
-                let ty_256 = iy * 256 + qy.y;
-                if tx_256 >= kx_min && tx_256 <= kx_max && ty_256 >= ky_min && ty_256 <= ky_max {
-                    let tap = sample_bilinear_256(ix, u32(qx.y), iy, u32(qy.y), bx, by, is_export, s);
+                let tx = unfused1(f32(cx - bx.x) + unfused1(f32(sgn) * dx));
+                let ty = unfused1(f32(cy - by.x) + unfused1(f32(sgn) * dy));
+                if tx >= kx_min_f && tx <= kx_max_f && ty >= ky_min_f && ty <= ky_max_f {
+                    let qx = quantize_shift(tx);
+                    let qy = quantize_shift(ty);
+                    let tap = sample_bilinear_256(bx.x + qx.x, u32(qx.y), by.x + qy.x, u32(qy.y), bx, by, is_export, s);
                     acc = unfused(acc + unfused(tap * wj));
                     wsum = unfused1(wsum + wj);
                 }

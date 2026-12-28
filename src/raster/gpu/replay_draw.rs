@@ -9,9 +9,10 @@ use wgpu::BindingResource as Binding;
 pub use self::boolean::BooleanPipelines;
 pub(in crate::raster::gpu) use self::coverage::path_samples;
 use self::coverage::{
-    CachedBoolean, average_coverage, boolean_coverage, boolean_extent, canvas_path_bounds,
-    moved_boolean, opaque_core, rasterize_path, stroke_coverage,
+    CachedBoolean, average_coverage, boolean_coverage, moved_boolean, opaque_core, rasterize_path,
+    stroke_coverage,
 };
+pub use self::coverage::{source_canvas_bounds, source_canvas_bounds_moved};
 use self::encode::{Cover, CoverInputs, PixelRect, bind, msaa_texels, view, white_uniform};
 pub(super) use self::encode::{Fan, FanTarget};
 pub use self::hard_shadow::{
@@ -859,35 +860,6 @@ pub fn draw_inline_image(
     let image = session.with_reclaim(|s| s.images.inline_image(s.ctx, s.budget, image))?;
     let nearest = samples_nearest(quad.image_to_canvas(&image));
     quad.fill(session, image, nearest, blend_mode, opacity)
-}
-
-/// Unclipped `[x0, y0, x1, y1]` of what `source` itself covers in current-frame pixels, or `None` when it cannot cover any.
-pub fn source_canvas_bounds(
-    session: &GpuReplaySession<'_>,
-    dl: &DisplayList,
-    source: &EffectSource,
-) -> DesignResult<Option<[f64; 4]>> {
-    match *source {
-        EffectSource::Path {
-            path, transform, ..
-        }
-        | EffectSource::RoundRect {
-            path, transform, ..
-        }
-        | EffectSource::SpreadPath {
-            path, transform, ..
-        } => {
-            let canvas_ts = session.canvas_ts(transform)?;
-            Ok(canvas_path_bounds(path_data(dl, path)?.cubic(), &canvas_ts))
-        }
-        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
-            let bounds = boolean_extent(session, dl, id)?;
-            Ok(
-                bounds
-                    .map(|PixelRect { min, max }| [min[0], min[1], max[0], max[1]].map(f64::from)),
-            )
-        }
-    }
 }
 
 /// Unclipped 1x `R8Unorm` coverage of `region`, with `source` moved by `offset` pixels, which Booleans round to whole ones; charges its work, never syncs clips or touches the current frame, `None` when empty.

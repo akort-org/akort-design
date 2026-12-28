@@ -106,6 +106,7 @@ pub(crate) fn aligned_texture_source_box(
     reach: [u32; 2],
     ss: u32,
     viewport_ts: crate::ir::Transform2D,
+    page_origin: Option<[f32; 2]>,
     content_hint: Option<[f32; 4]>,
 ) -> ([i32; 2], [u32; 2]) {
     let rx = i64::from(reach[0]);
@@ -124,29 +125,14 @@ pub(crate) fn aligned_texture_source_box(
         if hint.is_empty() {
             return ([0, 0], [0, 0]);
         }
-        let corners = [
-            (f64::from(hint.left), f64::from(hint.top)),
-            (f64::from(hint.right), f64::from(hint.top)),
-            (f64::from(hint.left), f64::from(hint.bottom)),
-            (f64::from(hint.right), f64::from(hint.bottom)),
-        ];
-        let mut cx0 = f64::INFINITY;
-        let mut cy0 = f64::INFINITY;
-        let mut cx1 = f64::NEG_INFINITY;
-        let mut cy1 = f64::NEG_INFINITY;
-        for (px, py) in corners {
-            let tx = f64::from(viewport_ts.m00) * px
-                + f64::from(viewport_ts.m01) * py
-                + f64::from(viewport_ts.m02);
-            let ty = f64::from(viewport_ts.m10) * px
-                + f64::from(viewport_ts.m11) * py
-                + f64::from(viewport_ts.m12);
-            cx0 = cx0.min(tx);
-            cy0 = cy0.min(ty);
-            cx1 = cx1.max(tx);
-            cy1 = cy1.max(ty);
-        }
-        if cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite() {
+        if let Some([cx0, cy0, cx1, cy1]) =
+            crate::raster::outline::CanvasTransform::scene_bounds_in_frame(
+                viewport_ts,
+                [0; 2],
+                page_origin,
+                [hint.left, hint.top, hint.right, hint.bottom],
+            )
+        {
             const PAD: i64 = 4;
             sx0 = sx0.max(clamp_f64_to_i64(cx0.floor()).saturating_sub(PAD));
             sy0 = sy0.max(clamp_f64_to_i64(cy0.floor()).saturating_sub(PAD));
@@ -407,6 +393,7 @@ impl CpuTinySkiaBackend<'_> {
             reach,
             ss,
             view.canvas_viewport(),
+            view.page_origin,
             content_hint,
         );
         let max_edge = src_size[0].max(src_size[1]);

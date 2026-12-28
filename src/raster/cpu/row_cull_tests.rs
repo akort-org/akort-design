@@ -333,3 +333,37 @@ fn groups_that_report_diagnostics_or_split_subtrees_are_never_skipped() {
     assert!(!is_self_contained(&[begin]));
     assert!(!is_self_contained(&[PaintCmd::EndSubtree]));
 }
+
+#[test]
+fn row_cull_keeps_path_shifted_into_band_by_page_origin() {
+    // At page_origin y = 1e8 (ULP = 8), m12 = 4.5 rounds up to +8.0, shifting +21 texels at 6x.
+    let mut s = Scene::new();
+    let rect = s.path(&PathBuilder::from_rect(
+        Rect::from_xywh(4.0, 0.0, 10.0, 1.0).unwrap(),
+    ));
+    s.cmd(PaintCmd::FillPath {
+        path: rect,
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D {
+            m12: 4.5,
+            ..Transform2D::identity()
+        },
+        node_size: [10.0, 1.0],
+        paint: solid(0.2),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    });
+    let mut dl = s.0.finish();
+    dl.page_origin = Some([0.0, 100_000_000.0]);
+    // Unrounded y is [27..33]; PageStart shifts +37 texels to [64..70] inside band [60..80].
+    let whole = replay(&dl, 6.0, 0.0, None);
+    let banded = replay(&dl, 6.0, 0.0, Some(60..80));
+    let row_bytes = (W * 4) as usize;
+    let slice_whole = &whole.data()[60 * row_bytes..80 * row_bytes];
+    let slice_banded = &banded.data()[60 * row_bytes..80 * row_bytes];
+    assert!(
+        slice_whole.iter().any(|&v| v != 0),
+        "shifted rect must land in rows 60..80"
+    );
+    assert_eq!(slice_banded, slice_whole, "row cull dropped shifted path");
+}

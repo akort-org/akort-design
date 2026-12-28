@@ -53,7 +53,7 @@ impl<'d> SlicePlanner<'d> {
     ) -> Self {
         Self {
             dl,
-            canvas: Canvas::of(target, 2),
+            canvas: Canvas::of(target, 2, dl.page_origin),
             budget,
             max_texture_side,
             vram_cap,

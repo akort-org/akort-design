@@ -93,6 +93,89 @@ impl PageStart {
         let rel = self.world_tex[axis] - tile_center;
         f64::from(rel) + middle - self.exact_t[axis]
     }
+
+    /// Sound `[min, max]` of [`Self::shift`] over every texel in `[lo, hi]`.
+    fn shift_range(self, axis: usize, lo: f64, hi: f64) -> [f64; 2] {
+        let (t_lo, t_hi) = ((lo / TILE_TEXELS).floor(), (hi / TILE_TEXELS).floor());
+        if !t_lo.is_finite() || !t_hi.is_finite() {
+            return [f64::NEG_INFINITY, f64::INFINITY];
+        }
+        if t_lo == t_hi {
+            let s = self.shift(axis, lo);
+            return [s, s];
+        }
+        let span = t_hi - t_lo;
+        if span <= 16.0 {
+            let mut min_s = f64::INFINITY;
+            let mut max_s = f64::NEG_INFINITY;
+            let count = span as u64;
+            for step in 0..=count {
+                let s = self.shift(axis, (t_lo + step as f64) * TILE_TEXELS);
+                min_s = min_s.min(s);
+                max_s = max_s.max(s);
+            }
+            return [min_s, max_s];
+        }
+        let m_max = (((t_lo + 0.5) * TILE_TEXELS)
+            .abs()
+            .max(((t_hi + 0.5) * TILE_TEXELS).abs())) as f32;
+        let tc_max = (f64::from(self.orig_tex[axis]).abs() + f64::from(m_max)) as f32;
+        let rel_max = (f64::from(self.world_tex[axis]).abs() + f64::from(tc_max)) as f32;
+        let err = 0.5 * (f32_ulp(m_max) + f32_ulp(tc_max) + f32_ulp(rel_max));
+        let base =
+            f64::from(self.world_tex[axis]) - f64::from(self.orig_tex[axis]) - self.exact_t[axis];
+        let (s_lo, s_hi) = (self.shift(axis, lo), self.shift(axis, hi));
+        [
+            s_lo.min(s_hi).min(base - err),
+            s_lo.max(s_hi).max(base + err),
+        ]
+    }
+
+    /// Sound upper bound on `|shift|` for any node whose texels lie inside `canvas_box`.
+    fn max_shift_in_box(
+        viewport: Transform2D,
+        scene_origin: [f32; 2],
+        canvas_box: [f64; 4],
+    ) -> [f64; 2] {
+        let scale = [viewport.m00, viewport.m11];
+        if viewport.m01 != 0.0
+            || viewport.m10 != 0.0
+            || !scale.iter().all(|v| v.is_finite() && *v != 0.0)
+        {
+            return [0.0; 2];
+        }
+        let v_shift = [viewport.m02, viewport.m12];
+        [0, 1].map(|axis: usize| {
+            let s = scale[axis];
+            let s_abs = f64::from(s).abs();
+            let orig_page = f64::from(scene_origin[axis]) - f64::from(v_shift[axis]) / f64::from(s);
+            let t_max = canvas_box[axis].abs().max(canvas_box[axis + 2].abs());
+            let orig_page_f = orig_page as f32;
+            let world_page_max = (orig_page.abs() + t_max / s_abs) as f32;
+            let orig_tex = orig_page_f * s;
+            let world_tex_max = world_page_max * s;
+            let m_max = (t_max + TILE_TEXELS) as f32;
+            let tc_max = (f64::from(orig_tex).abs() + f64::from(m_max)) as f32;
+            let rel_max = (f64::from(world_tex_max).abs() + f64::from(tc_max)) as f32;
+            let pad = 0.5 * s_abs * (f32_ulp(orig_page_f) + f32_ulp(world_page_max))
+                + 0.5
+                    * (f32_ulp(orig_tex)
+                        + f32_ulp(world_tex_max)
+                        + f32_ulp(m_max)
+                        + f32_ulp(tc_max)
+                        + f32_ulp(rel_max));
+            if pad.is_finite() { pad } else { f64::INFINITY }
+        })
+    }
+}
+
+fn f32_ulp(v: f32) -> f64 {
+    let a = v.abs();
+    if a.is_finite() {
+        f64::from(a.next_up()) - f64::from(a)
+    } else {
+        f64::INFINITY
+    }
 }
 
 impl CanvasTransform {
@@ -169,14 +252,92 @@ impl CanvasTransform {
         Self { origin, ..self }
     }
 
-    /// The box of a path in texels of the frame; `None` for one without points or beyond f32.
+    /// The box of a path in texels of the frame, including any f32 page-place shift; `None` without points or beyond finite coords.
     pub fn bounds_of(&self, path: &PathData) -> Option<[f64; 4]> {
-        let path = path.to_tiny_skia_path()?;
-        let bounds = path.transform(self.to_skia())?.bounds();
-        Some(self.in_frame([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]))
+        let skia = path.to_tiny_skia_path()?;
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for p in skia.points() {
+            let mapped = self.to_canvas * Point::new(f64::from(p.x), f64::from(p.y));
+            if !mapped.is_finite() {
+                return None;
+            }
+            min = [min[0].min(mapped.x), min[1].min(mapped.y)];
+            max = [max[0].max(mapped.x), max[1].max(mapped.y)];
+        }
+        self.finish_canvas_bounds([min[0], min[1], max[0], max[1]])
+    }
+
+    /// The box of a local rectangle in texels of the frame, including any f32 page-place shift; `None` if non-finite.
+    pub fn bounds_of_rect(&self, [x0, y0, x1, y1]: [f32; 4]) -> Option<[f64; 4]> {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let mapped = self.to_canvas * Point::new(f64::from(x), f64::from(y));
+            if !mapped.is_finite() {
+                return None;
+            }
+            min = [min[0].min(mapped.x), min[1].min(mapped.y)];
+            max = [max[0].max(mapped.x), max[1].max(mapped.y)];
+        }
+        self.finish_canvas_bounds([min[0], min[1], max[0], max[1]])
+    }
+
+    /// Sound per-axis texel slack for f32 page-place rounding of any node drawn inside `canvas_box`.
+    pub fn page_shift_pad(
+        viewport: Transform2D,
+        page_origin: Option<[f32; 2]>,
+        canvas_box: [f64; 4],
+    ) -> [f64; 2] {
+        match page_origin {
+            Some(origin) => PageStart::max_shift_in_box(viewport, origin, canvas_box),
+            None => [0.0; 2],
+        }
+    }
+
+    /// Maps a scene-space `[x0, y0, x1, y1]` box into frame texels, widened by any f32 page-place shift; `None` if non-finite.
+    pub fn scene_bounds_in_frame(
+        viewport: Transform2D,
+        origin: [i32; 2],
+        page_origin: Option<[f32; 2]>,
+        [x0, y0, x1, y1]: [f32; 4],
+    ) -> Option<[f64; 4]> {
+        let to_canvas = transform2d_to_affine(viewport);
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let mapped = to_canvas * Point::new(f64::from(x), f64::from(y));
+            if !mapped.is_finite() {
+                return None;
+            }
+            min = [min[0].min(mapped.x), min[1].min(mapped.y)];
+            max = [max[0].max(mapped.x), max[1].max(mapped.y)];
+        }
+        let pad = Self::page_shift_pad(viewport, page_origin, [min[0], min[1], max[0], max[1]]);
+        let [ox, oy] = origin.map(f64::from);
+        let out = [
+            min[0] - pad[0] - ox,
+            min[1] - pad[1] - oy,
+            max[0] + pad[0] - ox,
+            max[1] + pad[1] - oy,
+        ];
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    }
+
+    fn finish_canvas_bounds(&self, [mut x0, mut y0, mut x1, mut y1]: [f64; 4]) -> Option<[f64; 4]> {
+        if let Some(page) = self.page {
+            let [sx0, sx1] = page.shift_range(0, x0, x1);
+            let [sy0, sy1] = page.shift_range(1, y0, y1);
+            (x0, x1) = (x0 + sx0, x1 + sx1);
+            (y0, y1) = (y0 + sy0, y1 + sy1);
+        }
+        let [ox, oy] = self.origin.map(f64::from);
+        let out = [x0 - ox, y0 - oy, x1 - ox, y1 - oy];
+        out.iter().all(|v| v.is_finite()).then_some(out)
     }
 
     /// `[x0, y0, x1, y1]` of the canvas in texels of the frame.
+    #[cfg(test)]
     pub fn in_frame(&self, [x0, y0, x1, y1]: [f32; 4]) -> [f64; 4] {
         let [x, y] = self.origin.map(f64::from);
         let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(f64::from);

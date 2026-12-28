@@ -72,6 +72,7 @@ fn aligned_texture_source_box_reads_ltrb_and_avoids_i64_overflow() {
         [8, 8],
         2,
         vp,
+        None,
         Some([-40.0, -40.0, -10.0, -10.0]),
     );
     assert_eq!(origin, [16, 16]);
@@ -84,6 +85,7 @@ fn aligned_texture_source_box_reads_ltrb_and_avoids_i64_overflow() {
         [8, 8],
         1,
         Transform2D::identity(),
+        None,
         Some([50.0, 50.0, 70.0, 70.0]),
     );
     assert_eq!(pos_origin, [46, 46]);
@@ -96,6 +98,7 @@ fn aligned_texture_source_box_reads_ltrb_and_avoids_i64_overflow() {
         [100, 100],
         2,
         Transform2D::identity(),
+        None,
         Some([-1.0e30, -1.0e30, 1.0e30, 1.0e30]),
     );
     assert!(huge_size[0] > 0 && huge_size[1] > 0);

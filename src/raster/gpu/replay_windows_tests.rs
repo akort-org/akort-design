@@ -111,7 +111,7 @@ fn scene() -> DisplayList {
 #[test]
 fn boxes_hold_what_commands_draw_and_two_texels_more() {
     let budget = RequestMemoryBudget::new(MIB);
-    let canvas = Canvas::of(&TARGET, 2);
+    let canvas = Canvas::of(&TARGET, 2, None);
     let frames = Frames::derive(&scene(), &canvas, &budget).unwrap();
     let boxed = |command: usize| frames.boxes.around(command..command + 1).unwrap();
     let FrameArea { min, max } = boxed(0);

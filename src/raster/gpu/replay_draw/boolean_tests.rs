@@ -6,7 +6,7 @@ use crate::ir::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{
-    BooleanExpr, DisplayListBuilder, PaintCmd, PathFillRule, ResolvedPaint,
+    BooleanExpr, DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, ResolvedPaint,
 };
 use crate::raster::gpu::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
@@ -125,4 +125,186 @@ fn a_thick_stroke_of_a_boolean_is_as_wide_as_its_weight() {
             assert_eq!(*pixel, expected, "{align:?} at {x}, {y}");
         }
     }
+}
+
+fn cpu_render_like_gpu(dl: &DisplayList, target: GpuReplayTarget) -> Vec<u8> {
+    let [w, h] = target.target_size;
+    let (ss_w, ss_h) = (w * 2, h * 2);
+    let mut out = tiny_skia::Pixmap::new(w, h).unwrap();
+    let mut backend =
+        crate::raster::cpu::CpuTinySkiaBackend::new(&NoAssets, RequestMemoryBudget::new(64 * MIB));
+    backend.supersample = 2;
+    backend.look = target.look;
+    let whole_ts = tiny_skia::Transform::from_scale(target.eff_scale * 2.0, target.eff_scale * 2.0);
+    let mut scratch = tiny_skia::Pixmap::new(ss_w, ss_h).unwrap();
+    let mut order =
+        [(crate::raster::exact::PASS_COUNT - 1, 255_u8); crate::raster::exact::PASS_COUNT];
+    for (at, step) in crate::raster::exact::PASS_BLEND_STEPS.iter().enumerate() {
+        order[at + 1] = (step.pass, step.weight);
+    }
+    for (pass, weight) in order {
+        crate::raster::paint::fill_background(&mut scratch, target.background);
+        let params = crate::raster::cpu::CpuReplayParams {
+            viewport_ts: whole_ts,
+            eff_scale: target.eff_scale * 2.0,
+            passes: crate::raster::coverage::Passes::One(pass),
+            band_cull_active: false,
+            band_cull_pad_px: 0.0,
+        };
+        backend
+            .replay_band_into_pixmap(dl, &mut scratch, params, 0..ss_h, &mut Vec::new())
+            .unwrap();
+        crate::raster::supersample::downsample_2x_band_into_canvas(
+            &scratch,
+            &mut out,
+            [0, 0, h],
+            target.rounding,
+            weight,
+        );
+    }
+    let mut rgba = out.data().to_vec();
+    crate::raster::exact::unpremultiply_pixels(&mut rgba, target.rounding);
+    rgba
+}
+
+#[test]
+fn boolean_bounds_at_far_page_origin_match_cpu_and_gpu() {
+    let Some(mut gpu) = Gpu::open("boolean_bounds_at_far_page_origin") else {
+        return;
+    };
+    const W: u32 = 40;
+    const H: u32 = 8;
+    let budget = RequestMemoryBudget::new(64 * MIB);
+    let mut b =
+        DisplayListBuilder::new([0.0, 0.0, W as f32, H as f32], None, budget.clone()).unwrap();
+    let path = push_rects(&mut b, &[[0.0, 0.0, 10.536, 4.0]]);
+    let shift = Transform2D {
+        m02: 0.125,
+        ..Transform2D::identity()
+    };
+    let leaf = BooleanExpr::Leaf {
+        path,
+        fill_rule: PathFillRule::NonZero,
+        transform: shift,
+    };
+    let bool_id = b
+        .push_boolean(BooleanExpr::Combine {
+            op: BooleanOp::Union,
+            children: vec![leaf.clone(), leaf],
+        })
+        .unwrap();
+    b.push_cmd(PaintCmd::FillBoolean {
+        bool_id,
+        transform: shift,
+        node_size: [10.536, 4.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    let mut dl = b.finish();
+    dl.page_origin = Some([1_000_001.0, 0.0]);
+
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D {
+            m00: 3.0,
+            m11: 3.0,
+            ..Transform2D::identity()
+        },
+        eff_scale: 3.0,
+        target_size: [W, H],
+        background: None,
+        rounding: FigmaRounding::Export,
+        look: BlurLook::DEFAULT,
+    };
+    let cpu_rgba = cpu_render_like_gpu(&dl, target);
+    let px32 = ((2 * W + 32) * 4) as usize;
+    assert!(
+        cpu_rgba[px32 + 3] > 0,
+        "CPU should cover sample 64.125 at x=32, got {:?}",
+        &cpu_rgba[px32..px32 + 4]
+    );
+
+    let resources = GpuReplayResources {
+        ctx: &gpu.ctx,
+        pipes: &gpu.pipes,
+        pool: &mut gpu.pool,
+        images: &mut gpu.images,
+        assets: &NoAssets,
+        budget: &budget,
+    };
+    let mut gpu_diags = Vec::new();
+    let (gpu_rgba, _res) =
+        render_display_list_to_rgba_blocking(resources, &dl, target, &mut gpu_diags).unwrap();
+    assert!(gpu_diags.is_empty(), "{gpu_diags:?}");
+    assert_eq!(
+        &gpu_rgba[px32..px32 + 4],
+        &cpu_rgba[px32..px32 + 4],
+        "GPU lost sample 64.125 at x=32"
+    );
+    assert_eq!(gpu_rgba, cpu_rgba, "CPU and GPU must be byte-equal");
+}
+
+#[test]
+fn overlapping_glyph_run_at_far_page_origin_matches_cpu_and_gpu() {
+    let Some(mut gpu) = Gpu::open("overlapping_glyph_run_at_far_page_origin") else {
+        return;
+    };
+    const W: u32 = 56;
+    const H: u32 = 16;
+    let budget = RequestMemoryBudget::new(64 * MIB);
+    let mut b =
+        DisplayListBuilder::new([0.0, 0.0, W as f32, H as f32], None, budget.clone()).unwrap();
+    // At page_origin x = 1e8 (ULP = 8), m02 = 4.5 shifts +37 texels (+18.5 output px) at 3x.
+    let g1 = push_rects(&mut b, &[[0.0, 2.0, 4.0, 6.0]]);
+    let g2 = push_rects(&mut b, &[[2.0, 2.0, 4.0, 6.0]]);
+    for path in [g1, g2] {
+        b.push_cmd(PaintCmd::FillPath {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D {
+                m02: 4.5,
+                ..Transform2D::identity()
+            },
+            node_size: [6.0, 6.0],
+            paint: ResolvedPaint::Solid(ColorRgba::new(0.8, 0.2, 0.1, 0.5)),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.mark_glyph(0).unwrap();
+    }
+    let mut dl = b.finish();
+    dl.page_origin = Some([100_000_000.0, 0.0]);
+
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D {
+            m00: 3.0,
+            m11: 3.0,
+            ..Transform2D::identity()
+        },
+        eff_scale: 3.0,
+        target_size: [W, H],
+        background: None,
+        rounding: FigmaRounding::Export,
+        look: BlurLook::DEFAULT,
+    };
+    let cpu_rgba = cpu_render_like_gpu(&dl, target);
+    // Overlap must blend once (alpha ~127), never twice (~191), and land past unrounded x=30.
+    let overlap_px = ((8 * W + 40) * 4) as usize;
+    assert_eq!(cpu_rgba[overlap_px + 3], 127, "overlap must blend once");
+
+    let resources = GpuReplayResources {
+        ctx: &gpu.ctx,
+        pipes: &gpu.pipes,
+        pool: &mut gpu.pool,
+        images: &mut gpu.images,
+        assets: &NoAssets,
+        budget: &budget,
+    };
+    let mut gpu_diags = Vec::new();
+    let (gpu_rgba, _res) =
+        render_display_list_to_rgba_blocking(resources, &dl, target, &mut gpu_diags).unwrap();
+    assert!(gpu_diags.is_empty(), "{gpu_diags:?}");
+    assert_eq!(gpu_rgba, cpu_rgba, "glyph run CPU and GPU must match");
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tiny_skia::{Mask, MaskType, Pixmap, Point};
+use tiny_skia::{Mask, MaskType, Pixmap};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
@@ -657,34 +657,20 @@ fn layer_roi(
     let Some(bounds) = scene_bounds else {
         return full_surface;
     };
-    if bounds.iter().any(|v| !v.is_finite()) {
+    let Some([c_min_x, c_min_y, c_max_x, c_max_y]) =
+        crate::raster::outline::CanvasTransform::scene_bounds_in_frame(
+            view.canvas_viewport(),
+            view.frame.texel(),
+            view.page_origin,
+            bounds,
+        )
+    else {
         return full_surface;
-    }
-    let [left, top, right, bottom] = bounds;
-    let corners = [
-        Point::from_xy(left, top),
-        Point::from_xy(right, top),
-        Point::from_xy(right, bottom),
-        Point::from_xy(left, bottom),
-    ];
-    let mut c_min_x = f32::INFINITY;
-    let mut c_min_y = f32::INFINITY;
-    let mut c_max_x = f32::NEG_INFINITY;
-    let mut c_max_y = f32::NEG_INFINITY;
-    for mut pt in corners {
-        viewport_ts.map_point(&mut pt);
-        if !pt.x.is_finite() || !pt.y.is_finite() {
-            return full_surface;
-        }
-        c_min_x = c_min_x.min(pt.x);
-        c_min_y = c_min_y.min(pt.y);
-        c_max_x = c_max_x.max(pt.x);
-        c_max_y = c_max_y.max(pt.y);
-    }
-    let min_x = (f64::from(c_min_x).floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
-    let min_y = (f64::from(c_min_y).floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
-    let max_x = (f64::from(c_max_x).ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(cw));
-    let max_y = (f64::from(c_max_y).ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(ch));
+    };
+    let min_x = (c_min_x.floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
+    let min_y = (c_min_y.floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
+    let max_x = (c_max_x.ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(cw));
+    let max_y = (c_max_y.ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(ch));
     if min_x >= max_x || min_y >= max_y {
         return None;
     }

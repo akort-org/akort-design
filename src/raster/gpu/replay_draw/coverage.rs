@@ -49,7 +49,14 @@ pub(super) fn boolean_extent(
     id: BooleanId,
 ) -> DesignResult<Option<PixelRect>> {
     let limit = PixelRect::of(session.current_frame()?.whole);
-    let bounds = boolean_bounds(session, dl, boolean_expr(dl, id)?, dl.boolean_anchor(id), 0)?;
+    let bounds = boolean_bounds(
+        session,
+        dl,
+        boolean_expr(dl, id)?,
+        dl.boolean_anchor(id),
+        [0.0; 2],
+        0,
+    )?;
     let bounds = bounds.map(|bounds| bounds.intersect(limit));
     Ok(bounds.filter(|bounds| !bounds.is_empty()))
 }
@@ -126,19 +133,22 @@ pub(super) fn moved_boolean(
     .flatten())
 }
 
-/// Pixels that `expr` can cover, or `None` when no operand has a path; also enforces the depth limit.
+/// Pixels that `expr` can cover when moved by `offset` texels, or `None` when no operand has a path; also enforces the depth limit.
 pub(super) fn boolean_bounds(
     session: &GpuReplaySession<'_>,
     dl: &DisplayList,
     expr: &BooleanExpr,
     anchor: Option<[f32; 2]>,
+    offset: [f64; 2],
     depth: usize,
 ) -> DesignResult<Option<PixelRect>> {
     let (op, children) = match expr {
         BooleanExpr::Leaf {
             path, transform, ..
         } => {
-            let canvas_ts = session.canvas_ts_anchored(*transform, anchor)?;
+            let canvas_ts = session
+                .canvas_ts_anchored(*transform, anchor)?
+                .moved(offset);
             let bounds = canvas_path_bounds(path_data(dl, *path)?.cubic(), &canvas_ts);
             return Ok(bounds.map(PixelRect::touching));
         }
@@ -153,7 +163,7 @@ pub(super) fn boolean_bounds(
     }
     let mut total: Option<PixelRect> = None;
     for child in children {
-        let Some(next) = boolean_bounds(session, dl, child, anchor, depth + 1)? else {
+        let Some(next) = boolean_bounds(session, dl, child, anchor, offset, depth + 1)? else {
             continue;
         };
         total = Some(match (total, op) {
@@ -215,6 +225,50 @@ fn eval_boolean(
 /// Bounds of the control points in frame pixels, as the CPU sizes its effects; `None` without a drawable path.
 pub(super) fn canvas_path_bounds(path: &PathData, canvas_ts: &CanvasTransform) -> Option<[f64; 4]> {
     canvas_ts.bounds_of(path)
+}
+
+/// Unclipped `[x0, y0, x1, y1]` of what `source` itself covers in current-frame pixels, or `None` when it cannot cover any.
+pub fn source_canvas_bounds(
+    session: &GpuReplaySession<'_>,
+    dl: &DisplayList,
+    source: &crate::raster::display_list::EffectSource,
+) -> DesignResult<Option<[f64; 4]>> {
+    source_canvas_bounds_moved(session, dl, source, [0.0; 2])
+}
+
+/// Like [`source_canvas_bounds`], with `source` moved by `offset` texels so paths include any moved f32 page-place shift.
+pub fn source_canvas_bounds_moved(
+    session: &GpuReplaySession<'_>,
+    dl: &DisplayList,
+    source: &crate::raster::display_list::EffectSource,
+    offset: [f64; 2],
+) -> DesignResult<Option<[f64; 4]>> {
+    use crate::raster::display_list::EffectSource;
+    match *source {
+        EffectSource::Path {
+            path, transform, ..
+        }
+        | EffectSource::RoundRect {
+            path, transform, ..
+        }
+        | EffectSource::SpreadPath {
+            path, transform, ..
+        } => {
+            let canvas_ts = session.canvas_ts(transform)?.moved(offset);
+            Ok(canvas_path_bounds(path_data(dl, path)?.cubic(), &canvas_ts))
+        }
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
+            let bounds = boolean_extent(session, dl, id)?;
+            Ok(bounds.map(|PixelRect { min, max }| {
+                [
+                    f64::from(min[0]) + offset[0],
+                    f64::from(min[1]) + offset[1],
+                    f64::from(max[0]) + offset[0],
+                    f64::from(max[1]) + offset[1],
+                ]
+            }))
+        }
+    }
 }
 
 /// Pixels of a mask of `size` that [`rasterize_path`] fills with 255; encodes nothing.

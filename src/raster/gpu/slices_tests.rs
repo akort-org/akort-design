@@ -45,7 +45,7 @@ fn canvas(output: [u32; 2]) -> Canvas {
         rounding: FigmaRounding::DEFAULT,
         look: BlurLook::DEFAULT,
     };
-    Canvas::of(&target, 2)
+    Canvas::of(&target, 2, None)
 }
 
 /// `PathId(0)` covers this box, in output pixels.
@@ -727,5 +727,74 @@ fn glass_planning_is_linear_for_5k_and_10k_off_canvas_glasses() {
     assert!(
         visits_10k <= visits_5k * 3,
         "visits scaled super-linearly: 5k={visits_5k}, 10k={visits_10k}"
+    );
+}
+
+#[test]
+fn command_boxes_and_layer_bounds_widen_for_far_page_origin() {
+    let budget = RequestMemoryBudget::new(MIB);
+    let mut dl = scene([0.0, 0.0, 1.0, 4.0], vec![fill(PathId(0))]);
+    dl.commands[0] = PaintCmd::FillPath {
+        path: PathId(0),
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D {
+            m02: 4.5,
+            ..Transform2D::identity()
+        },
+        node_size: [1.0, 4.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    };
+    dl.page_origin = Some([100_000_000.0, 0.0]);
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D {
+            m00: 3.0,
+            m11: 3.0,
+            ..Transform2D::identity()
+        },
+        eff_scale: 3.0,
+        target_size: [40, 16],
+        background: None,
+        rounding: FigmaRounding::Export,
+        look: BlurLook::DEFAULT,
+    };
+    let canvas = Canvas::of(&target, 2, dl.page_origin);
+    let frames = Frames::derive(&dl, &canvas, &budget).unwrap();
+    let area = frames.boxes.around(0..1).unwrap();
+    // Unrounded right edge is (4.5 + 1.0) * 6 = 33 texels; PageStart shifts it to 54 texels.
+    assert!(
+        area.max[0] >= 54,
+        "CommandBoxes missed PageStart-shifted texel 54: {area:?}"
+    );
+}
+
+#[test]
+fn toucher_keeps_adjacent_bar_outside_sliver_at_page_origin() {
+    use crate::raster::layer_bounds::Toucher;
+
+    let mut dl = scene([400.0, 406.0, 10.0, 150.0], vec![fill(PathId(0))]);
+    dl.page_origin = Some([5408.0, 5720.0]);
+    let viewport = Transform2D {
+        m00: 2.0,
+        m11: 2.0,
+        ..Transform2D::identity()
+    };
+    let sliver = 1.0 / 1024.0;
+    let mut toucher = Toucher::new(
+        &dl,
+        viewport,
+        (2.0, BlurLook::DEFAULT.kernel),
+        [3072, 1536],
+        [
+            410.0 + sliver,
+            426.0 + sliver,
+            540.0 - sliver,
+            526.0 - sliver,
+        ],
+    );
+    assert!(
+        !toucher.touches(&dl.commands[0]),
+        "Toucher must not pull adjacent exterior bar across SLIVER"
     );
 }

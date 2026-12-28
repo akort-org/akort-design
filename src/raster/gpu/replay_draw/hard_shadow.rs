@@ -82,21 +82,18 @@ pub fn draw_hard_boolean_shadow(
     kind: HardShadow,
     (color, blend_mode): (ColorRgba, BlendMode),
 ) -> DesignResult<()> {
-    let Some(own) = boolean_bounds(session, dl, boolean_expr(dl, id)?, dl.boolean_anchor(id), 0)?
-    else {
+    let expr = boolean_expr(dl, id)?;
+    let anchor = dl.boolean_anchor(id);
+    let reach_offset = match kind {
+        HardShadow::Drop { .. } => offset,
+        HardShadow::Inner => [0.0; 2],
+    };
+    let Some(reach) = boolean_bounds(session, dl, expr, anchor, reach_offset, 0)? else {
         return Ok(());
     };
     let frame = Region::full(session.current_frame()?.size);
     let Some(wanted) = session.needed_area(frame.min, frame.max)? else {
         return Ok(());
-    };
-    let reach = match kind {
-        HardShadow::Drop { .. } => {
-            let [least, most] =
-                [f64::floor, f64::ceil].map(|round| offset.map(|v| round(v) as i32));
-            own.shifted(least).union(own.shifted(most))
-        }
-        HardShadow::Inner => own,
     };
     let area = reach.intersect(PixelRect::of(Region::of(wanted)));
     if area.is_empty() {

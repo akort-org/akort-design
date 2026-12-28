@@ -2,7 +2,8 @@ use super::super::device::PooledTexture;
 use super::super::pack::{COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform};
 use super::super::replay_draw::{
     DrawState, HardShadow, MaskRegion, ShadowOutline, draw_hard_boolean_shadow, draw_hard_shadow,
-    rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
+    rasterize_source_alpha_mask, source_canvas_bounds, source_canvas_bounds_moved,
+    source_opaque_core,
 };
 use super::super::replay_state::GpuReplaySession;
 use super::cells::{composite_inside, sample_cells};
@@ -187,12 +188,12 @@ pub fn draw_drop_shadow(
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();
-    let Some(bounds) = source_canvas_bounds(session, dl, &cast)? else {
+    let Some(bounds) = source_canvas_bounds_moved(session, dl, &cast, offset)? else {
         return Ok(());
     };
     let pad = spread.saturating_abs() + 2;
     let limit = session.current_frame()?.whole;
-    let Some(whole) = Region::around(bounds, offset, pad, limit) else {
+    let Some(whole) = Region::around(bounds, [0.0; 2], pad, limit) else {
         return Ok(());
     };
     let Some(seen) = session.needed_area(whole.min, whole.max)? else {
@@ -292,8 +293,8 @@ fn inner_shadow_coverage(
     own: Region,
     (spread, offset): (i64, [f64; 2]),
 ) -> DesignResult<(PooledTexture, Region)> {
-    let bounds = source_canvas_bounds(session, dl, cast)?;
-    let hole = bounds.map(|bounds| Region::moved(bounds, offset));
+    let bounds = source_canvas_bounds_moved(session, dl, cast, offset)?;
+    let hole = bounds.map(|bounds| Region::moved(bounds, [0.0; 2]));
     let work = inner_shadow_region(own, hole, spread);
     let work = cut_to_texture_limit(session, work, own);
     let hole = hole.filter(|hole| hole.intersect(work).is_some());

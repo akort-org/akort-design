@@ -142,24 +142,21 @@ pub(super) fn layer_region(
     scene_bounds: Option<[f32; 4]>,
     pad: u32,
 ) -> DesignResult<Option<Region>> {
-    let whole = session.current_frame()?.whole;
+    let frame = session.current_frame()?;
+    let whole = frame.whole;
     let full = Some(whole);
     let canvas_ts = session.canvas_ts(Transform2D::identity())?;
-    let ts = canvas_ts.to_skia();
-    let Some([left, top, right, bottom]) = scene_bounds.filter(|_| ts.invert().is_some()) else {
+    let Some(scene_bounds) = scene_bounds.filter(|_| canvas_ts.to_skia().invert().is_some()) else {
         return Ok(full);
     };
-    let [mut min, mut max] = [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]];
-    for (x, y) in [(left, top), (right, top), (right, bottom), (left, bottom)] {
-        let mut point = tiny_skia::Point::from_xy(x, y);
-        ts.map_point(&mut point);
-        if !point.x.is_finite() || !point.y.is_finite() {
-            return Ok(full);
-        }
-        min = [min[0].min(point.x), min[1].min(point.y)];
-        max = [max[0].max(point.x), max[1].max(point.y)];
-    }
-    let bounds = canvas_ts.in_frame([min[0], min[1], max[0], max[1]]);
+    let Some(bounds) = crate::raster::outline::CanvasTransform::scene_bounds_in_frame(
+        session.viewport_ts,
+        frame.origin,
+        session.page_origin,
+        scene_bounds,
+    ) else {
+        return Ok(full);
+    };
     Ok(Region::around(bounds, [0.0; 2], i64::from(pad), whole))
 }
 

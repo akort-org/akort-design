@@ -74,18 +74,26 @@ impl ShadowSource<'_> {
         (to_px(offset[0]), to_px(offset[1]))
     }
 
-    fn bounds(self) -> Option<[f64; 4]> {
+    fn bounds(self, offset: (f64, f64)) -> Option<[f64; 4]> {
         match self {
-            Self::Path(shape) => shape.place.bounds_of(&shape.outline),
+            Self::Path(shape) => shape
+                .place
+                .moved([offset.0, offset.1])
+                .bounds_of(&shape.outline),
             Self::Boolean(coverage) => {
                 let (x0, y0, x1, y1) = coverage.bounds?;
-                Some([x0, y0, x1, y1].map(f64::from))
+                Some([
+                    f64::from(x0) + offset.0,
+                    f64::from(y0) + offset.1,
+                    f64::from(x1) + offset.0,
+                    f64::from(y1) + offset.1,
+                ])
             }
         }
     }
 
     fn region(self, offset: (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<PixelRegion> {
-        PixelRegion::around(self.bounds()?, offset, pad, cw, ch)
+        PixelRegion::around(self.bounds(offset)?, (0.0, 0.0), pad, cw, ch)
     }
 
     fn rasterize_into(
@@ -282,8 +290,8 @@ impl CpuTinySkiaBackend<'_> {
         let Some(region) = own.region((0.0, 0.0), 0, target.width(), target.height()) else {
             return Ok(());
         };
-        let mut work = cast.bounds().map_or(region, |b| {
-            let hole = PixelRegion::uncut(b, offset);
+        let mut work = cast.bounds(offset).map_or(region, |b| {
+            let hole = PixelRegion::uncut(b, (0.0, 0.0));
             inner_shadow_region(region, hole, i64::from(spread_px))
         });
         let (ww, wh) = (work.width(), work.height());

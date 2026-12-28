@@ -260,6 +260,7 @@ pub fn draw_textured_layer(
         reach,
         ss,
         session.viewport_ts,
+        session.page_origin,
         content_hint,
     );
     let max_side = src_size[0].max(src_size[1]);

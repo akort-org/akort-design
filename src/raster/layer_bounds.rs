@@ -10,6 +10,7 @@ use crate::raster::display_list::{
 use crate::raster::effects::{
     MAX_OFFSET_PX, lattice_blur_px, progressive_blur_px, scaled_effect_i64,
 };
+use crate::raster::outline::CanvasTransform;
 use crate::raster::paint::CapShape;
 use crate::raster::raster_shadow::lattice_reach_px;
 use crate::raster::shadow_box::{
@@ -83,7 +84,7 @@ impl<'d> Toucher<'d> {
         target_size: [u32; 2],
         area: [f64; 4],
     ) -> Self {
-        let scene = Scene::new(dl, viewport_ts, (eff_scale, kernel), target_size);
+        let scene = Scene::exact(dl, viewport_ts, (eff_scale, kernel), target_size);
         Self { scene, area }
     }
 
@@ -113,6 +114,8 @@ pub(super) struct Scene<'d> {
     /// Row-major inverse of the viewport's linear part.
     inverse: [f64; 4],
     max_side: i64,
+    /// Widens scene boxes by `PageStart` f32 rounding for ROI/cull planning; off for exact backdrop hit-tests.
+    pad_page: bool,
     /// The latest Boolean, because its fills, strokes and shadows follow each other.
     boolean: Option<(BooleanId, Extent)>,
 }
@@ -122,8 +125,28 @@ impl<'d> Scene<'d> {
     pub(super) fn new(
         dl: &'d DisplayList,
         viewport: Transform2D,
+        scale: (f32, BlurKernel),
+        size: [u32; 2],
+    ) -> Option<Self> {
+        Self::with_pad(dl, viewport, scale, size, true)
+    }
+
+    /// Scene bounds without `PageStart` padding, for exact scene-space hit tests such as `Toucher`.
+    fn exact(
+        dl: &'d DisplayList,
+        viewport: Transform2D,
+        scale: (f32, BlurKernel),
+        size: [u32; 2],
+    ) -> Option<Self> {
+        Self::with_pad(dl, viewport, scale, size, false)
+    }
+
+    fn with_pad(
+        dl: &'d DisplayList,
+        viewport: Transform2D,
         (eff_scale, kernel): (f32, BlurKernel),
         [width, height]: [u32; 2],
+        pad_page: bool,
     ) -> Option<Self> {
         let linear = [viewport.m00, viewport.m01, viewport.m10, viewport.m11];
         let [a, b, c, d] = linear.map(f64::from);
@@ -140,6 +163,7 @@ impl<'d> Scene<'d> {
             per_px,
             inverse,
             max_side: i64::from(width.max(height)),
+            pad_page,
             boolean: None,
         })
     }
@@ -155,19 +179,46 @@ impl<'d> Scene<'d> {
 
     /// Where `cmd` can draw non-transparent pixels (excludes backdrop read reach of glass/background blur).
     pub(super) fn drawn(&mut self, cmd: &PaintCmd) -> Extent {
-        match cmd {
+        let extent = match cmd {
             PaintCmd::BackgroundBlur { spec, .. } => self
                 .path(spec.path, &spec.transform)
                 .grown(self.px(REGION_PAD_PX)),
             PaintCmd::Glass { spec, .. } => self
                 .path(spec.path, &spec.transform)
                 .grown(self.px(REGION_PAD_PX)),
-            _ => self.touched_with(None, cmd),
+            _ => return self.touched_with(None, cmd),
+        };
+        self.with_page_pad(extent)
+    }
+
+    fn with_page_pad(&self, extent: Extent) -> Extent {
+        if !self.pad_page {
+            return extent;
         }
+        let (Some(origin), Extent::Known([x0, y0, x1, y1])) = (self.dl.page_origin, extent) else {
+            return extent;
+        };
+        let to_canvas = crate::raster::transforms::transform2d_to_affine(self.viewport);
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let p = to_canvas * kurbo::Point::new(x, y);
+            if !p.is_finite() {
+                return Extent::Unknown;
+            }
+            min = [min[0].min(p.x), min[1].min(p.y)];
+            max = [max[0].max(p.x), max[1].max(p.y)];
+        }
+        let pad = CanvasTransform::page_shift_pad(
+            self.viewport,
+            Some(origin),
+            [min[0], min[1], max[0], max[1]],
+        );
+        extent.grown(self.px(pad[0].max(pad[1])))
     }
 
     fn touched_with(&mut self, command: Option<usize>, cmd: &PaintCmd) -> Extent {
-        match cmd {
+        let extent = match cmd {
             PaintCmd::FillPath {
                 path, transform, ..
             } => self.path(*path, transform),
@@ -221,7 +272,8 @@ impl<'d> Scene<'d> {
                 Extent::mapped(transform, [0.0, 0.0, width, height])
             }
             _ => Extent::Empty,
-        }
+        };
+        self.with_page_pad(extent)
     }
 
     fn px(&self, pixels: f64) -> f64 {
@@ -277,7 +329,7 @@ impl<'d> Scene<'d> {
         {
             return extent;
         }
-        let extent = boolean_box(self.dl, id);
+        let extent = self.with_page_pad(boolean_box(self.dl, id));
         self.boolean = Some((id, extent));
         extent
     }
@@ -299,8 +351,10 @@ impl<'d> Scene<'d> {
         // Masks move and grow by whole pixels, which rounds up to half a pixel each.
         let pad = self.px(REGION_PAD_PX + 1.0);
         let node = self.source(source);
-        node.union(self.shadow(source, offset, radius, spread))
-            .grown(pad)
+        self.with_page_pad(
+            node.union(self.shadow(source, offset, radius, spread))
+                .grown(pad),
+        )
     }
 
     /// The shadow alone, without the pixels by which its replay may round.

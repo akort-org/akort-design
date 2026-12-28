@@ -522,14 +522,14 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Ok(());
         };
+        let place = surfaces.view().place(cmd.transform);
         let ink = expanded.stroke_path.bounds;
         if expanded.arrow_caps_path.is_none()
             && !matches!(cmd.paint, ResolvedPaint::Image { .. })
-            && self.draws_no_visible_row(surfaces.view(), ink, ts, 0.0)
+            && self.draws_no_visible_row(surfaces.view(), ink, place, 0.0)
         {
             return Ok(());
         }
-        let place = surfaces.view().place(cmd.transform);
         let geom = PaintGeometry {
             shape: Shape {
                 outline: (&expanded.stroke_path).into(),

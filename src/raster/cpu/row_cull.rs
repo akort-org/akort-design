@@ -1,7 +1,5 @@
 use std::ops::Range;
 
-use tiny_skia::{Point, Transform};
-
 use crate::error::DesignResult;
 use crate::ir::{BlurKernel, Transform2D};
 use crate::limits::MAX_RENDER_EDGE;
@@ -10,6 +8,7 @@ use crate::raster::effects::{
     FADED_LAYER_PAD, isolated_layer_blur_px, lattice_blur_px, progressive_blur_px,
 };
 use crate::raster::layer_bounds::{Extent, Scene};
+use crate::raster::outline::CanvasTransform;
 
 use super::replay::malformed;
 use super::{CpuTinySkiaBackend, ReplayView};
@@ -108,21 +107,33 @@ impl VisibleRows {
         }
     }
 
-    fn miss(self, view: ReplayView, [x0, y0, x1, y1]: [f32; 4], ts: Transform, grow: f64) -> bool {
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
-            let mut pt = Point::from_xy(x, y);
-            ts.map_point(&mut pt);
-            if !pt.x.is_finite() || !pt.y.is_finite() {
-                return false;
-            }
-            min_y = min_y.min(f64::from(pt.y));
-            max_y = max_y.max(f64::from(pt.y));
-        }
+    fn miss_bounds(self, view: ReplayView, bounds: Option<[f64; 4]>, grow: f64) -> bool {
+        let Some([_, min_y, _, max_y]) = bounds else {
+            return false;
+        };
         let surface_top = f64::from(view.roi_offset.1);
         let grow = grow + AA_MARGIN_PX;
         max_y + surface_top + grow < self.top || min_y + surface_top - grow > self.bottom
+    }
+
+    fn miss_node(
+        self,
+        view: ReplayView,
+        rect: [f32; 4],
+        place: CanvasTransform,
+        grow: f64,
+    ) -> bool {
+        self.miss_bounds(view, place.bounds_of_rect(rect), grow)
+    }
+
+    fn miss_scene(self, view: ReplayView, rect: [f32; 4], grow: f64) -> bool {
+        let bounds = CanvasTransform::scene_bounds_in_frame(
+            view.canvas_viewport(),
+            view.frame.texel(),
+            view.page_origin,
+            rect,
+        );
+        self.miss_bounds(view, bounds, grow)
     }
 }
 
@@ -144,11 +155,16 @@ impl CpuTinySkiaBackend<'_> {
         &self,
         view: ReplayView,
         bounds: [f32; 4],
-        ts: Transform,
+        place: CanvasTransform,
         grow: f64,
     ) -> bool {
         self.visible_rows
-            .is_some_and(|rows| rows.miss(view, bounds, ts, grow))
+            .is_some_and(|rows| rows.miss_node(view, bounds, place, grow))
+    }
+
+    fn scene_draws_no_visible_row(&self, view: ReplayView, bounds: [f32; 4], grow: f64) -> bool {
+        self.visible_rows
+            .is_some_and(|rows| rows.miss_scene(view, bounds, grow))
     }
 
     /// Rows of the surface under `view` that must be exact; `None` when that is all of them.
@@ -170,10 +186,9 @@ impl CpuTinySkiaBackend<'_> {
         let Some(cmd) = dl.commands.get(idx).filter(|_| self.visible_rows.is_some()) else {
             return Ok(None);
         };
-        let scene_ts = view.canvas_ts(Transform2D::identity());
         let path_missed = |id, transform: &Transform2D, grow| {
             dl.path(id).is_some_and(|path| {
-                self.draws_no_visible_row(view, path.bounds, view.canvas_ts(*transform), grow)
+                self.draws_no_visible_row(view, path.bounds, view.place(*transform), grow)
             })
         };
         let opens_group = match cmd {
@@ -192,7 +207,7 @@ impl CpuTinySkiaBackend<'_> {
                         Extent::Empty | Extent::Unknown => false,
                         Extent::Known(bounds) => {
                             let bounds = bounds.map(|v| v as f32);
-                            self.draws_no_visible_row(view, bounds, scene_ts, AA_MARGIN_PX)
+                            self.scene_draws_no_visible_row(view, bounds, AA_MARGIN_PX)
                         }
                     });
                 return Ok(missed.then_some(idx + 1));
@@ -219,12 +234,12 @@ impl CpuTinySkiaBackend<'_> {
                     .texture_layer(idx)
                     .map_or(0, |spec| spec.output_reach_xy_px(view.canvas_viewport())[1]);
                 let grow = blur_grow.saturating_add(tex_grow) + 2;
-                self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
+                self.scene_draws_no_visible_row(view, *bounds, grow as f64)
             }
             PaintCmd::PushPassThroughLayer {
                 roi_scene_bounds: Some(bounds),
                 ..
-            } => self.draws_no_visible_row(view, *bounds, scene_ts, f64::from(FADED_LAYER_PAD)),
+            } => self.scene_draws_no_visible_row(view, *bounds, f64::from(FADED_LAYER_PAD)),
             _ => false,
         };
         if !opens_group {

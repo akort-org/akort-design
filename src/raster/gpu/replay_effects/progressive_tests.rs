@@ -156,6 +156,7 @@ fn progressive_blur_charges_quad_cell_density_in_slicer() {
         eff_scale: 2.0,
         kernel: TARGET.look.kernel,
         size: [SIZE[0] * 2, SIZE[1] * 2],
+        page_origin: None,
     };
     let core = FrameArea::full(canvas.size);
     let prog_dl = progressive_layer_list(false);

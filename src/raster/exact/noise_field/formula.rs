@@ -47,6 +47,11 @@ thread_local! {
     static TEST_SEED_NUMBERS: RefCell<Option<SeedTable>> = const { RefCell::new(None) };
 }
 
+#[inline]
+pub(super) fn has_seed_override() -> bool {
+    TEST_SEED_NUMBERS.with(|cell| cell.borrow().is_some())
+}
+
 #[derive(serde::Deserialize)]
 struct SeedNumbersFile {
     entries: Vec<SeedNumberEntry>,
@@ -327,4 +332,40 @@ pub fn grad_from_spatial(spatial: [f32; 3], params: [f32; 3]) -> [f32; 2] {
     let vx = unfused1(unfused1(2.0 * hx) - 1.0);
     let vy = unfused1(unfused1(2.0 * hy) - 1.0);
     normalize_exact(vx, vy)
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::super::{
+        DRAW_NOISE_AND_TEXTURE, has_test_override, noise_and_texture_enabled,
+        with_noise_and_texture_enabled,
+    };
+    use super::with_seed_numbers;
+
+    #[test]
+    fn test_override_tracks_both_noise_and_seed_switches() {
+        assert!(!has_test_override());
+        assert_eq!(noise_and_texture_enabled(), DRAW_NOISE_AND_TEXTURE);
+
+        with_noise_and_texture_enabled(true, || {
+            assert!(has_test_override());
+            assert!(noise_and_texture_enabled());
+        });
+        assert!(!has_test_override());
+
+        with_noise_and_texture_enabled(false, || {
+            assert!(has_test_override());
+            assert!(!noise_and_texture_enabled());
+        });
+        assert!(!has_test_override());
+
+        with_seed_numbers(&[(0, 0, [1.0, 2.0, 3.0])], || {
+            assert!(has_test_override());
+            with_noise_and_texture_enabled(true, || {
+                assert!(has_test_override());
+            });
+            assert!(has_test_override());
+        });
+        assert!(!has_test_override());
+    }
 }

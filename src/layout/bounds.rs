@@ -50,6 +50,31 @@ pub fn invert_transform2d(t: Transform2D) -> Option<Transform2D> {
     let m10 = f64::from(t.m10);
     let m11 = f64::from(t.m11);
     let m12 = f64::from(t.m12);
+    // Match tiny_skia's scale+translate path without the determinant floor while requiring finite output.
+    if m01 == 0.0 && m10 == 0.0 {
+        if !m00.is_finite() || !m11.is_finite() || m00 == 0.0 || m11 == 0.0 {
+            return None;
+        }
+        let i00 = 1.0 / m00;
+        let i11 = 1.0 / m11;
+        let mut out = Transform2D {
+            m00: i00 as f32,
+            m01: 0.0,
+            m02: (-m02 * i00) as f32,
+            m10: 0.0,
+            m11: i11 as f32,
+            m12: (-m12 * i11) as f32,
+        };
+        if !(out.m00.is_finite()
+            && out.m02.is_finite()
+            && out.m11.is_finite()
+            && out.m12.is_finite())
+        {
+            return None;
+        }
+        out.normalize();
+        return Some(out);
+    }
     let det = m00 * m11 - m01 * m10;
     if !det.is_finite() || det.abs() <= INVERT_DET_LIMIT {
         return None;
@@ -815,146 +840,5 @@ pub fn apply_constraints(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::{BlendMode, ColorRgba, Effect};
-
-    fn node(kind: NodeKind) -> NodeRecord {
-        NodeRecord {
-            kind,
-            ..NodeRecord::default()
-        }
-    }
-
-    fn with_shadow(mut node: NodeRecord) -> NodeRecord {
-        node.effects.push(Effect {
-            visible: true,
-            kind: EffectKind::DropShadow {
-                color: ColorRgba::default(),
-                offset_x: 0.0,
-                offset_y: 4.0,
-                radius: 2.0,
-                spread: 0.0,
-                show_shadow_behind_node: false,
-            },
-            blend_mode: BlendMode::Normal,
-        });
-        node
-    }
-
-    fn at(x: f32, y: f32) -> Transform2D {
-        Transform2D {
-            m02: x,
-            m12: y,
-            ..Transform2D::identity()
-        }
-    }
-
-    #[test]
-    fn ink_replaces_the_layout_box_and_keeps_its_fraction() {
-        let text = node(NodeKind::Text);
-        let boxed = compute_transformed_render_bounds(&text, at(-1.0, 0.0), 106.0, 16.0, &[]);
-        assert_eq!(boxed, (-1.0, 0.0, 106.0, 16.0));
-        let ink = [0.75, 3.0, 105.5, 14.0];
-        let inked = compute_ink_render_bounds(&text, at(-1.0, 0.0), ink, &[]);
-        assert_eq!(inked, (-0.25, 3.0, 104.75, 11.0));
-        let shadowed = compute_ink_render_bounds(&with_shadow(text), at(-1.0, 0.0), ink, &[]);
-        assert_eq!(shadowed, (-2.25, 3.0, 108.75, 17.0));
-    }
-
-    #[test]
-    fn a_group_is_as_large_as_its_children() {
-        let group = node(NodeKind::Group);
-        assert_eq!(compute_group_render_bounds(&group, &[]), None);
-        let children = [
-            (-0.25, 3.0, 100.0, 11.0),
-            (f32::NAN, 0.0, 1.0, 1.0),
-            (1.0, 20.0, 50.0, 8.0),
-        ];
-        let hugged = compute_group_render_bounds(&group, &children);
-        assert_eq!(hugged, Some((-0.25, 3.0, 100.0, 25.0)));
-        let shadowed = compute_group_render_bounds(&with_shadow(group), &children);
-        assert_eq!(shadowed, Some((-2.25, 3.0, 104.0, 31.0)));
-    }
-
-    fn matrix(values: [f32; 6]) -> Transform2D {
-        let [m00, m01, m02, m10, m11, m12] = values;
-        Transform2D {
-            m00,
-            m01,
-            m02,
-            m10,
-            m11,
-            m12,
-        }
-    }
-
-    #[test]
-    fn the_origin_ignores_rotation_and_flips() {
-        let plain = NodeRecord::default();
-        // 40 x 20 at 10, 30: a quarter turn, a horizontal flip, a vertical flip, and none.
-        for values in [
-            [0.0, -1.0, 40.0, 1.0, 0.0, 20.0],
-            [-1.0, 0.0, 50.0, 0.0, 1.0, 30.0],
-            [1.0, 0.0, 10.0, 0.0, -1.0, 50.0],
-            [1.0, 0.0, 10.0, 0.0, 1.0, 30.0],
-        ] {
-            let origin = unrotated_origin(&plain, matrix(values), 40.0, 20.0);
-            assert_eq!(origin, (10.0, 30.0), "{values:?}");
-        }
-        let scaled = matrix([2.0, 0.0, 7.0, 0.0, 2.0, 8.0]);
-        assert_eq!(unrotated_origin(&plain, scaled, 40.0, 20.0), (7.0, 8.0));
-
-        // An instance can skew a layer by a little that is itself a clean quarter turn.
-        let skewed = matrix([0.0, -1.0, 40.0, 1.0, 1.2e-4, 20.0]);
-        assert_eq!(unrotated_origin(&plain, skewed, 40.0, 20.0), (40.0, 20.0));
-        let turned = NodeRecord {
-            rotation: 90.0,
-            ..NodeRecord::default()
-        };
-        let (x, y) = unrotated_origin(&turned, skewed, 40.0, 20.0);
-        assert!(
-            (x - 10.0).abs() < 0.01 && (y - 30.0).abs() < 0.01,
-            "{x} {y}"
-        );
-    }
-
-    #[test]
-    fn invert_and_resolve_small_scale_parent_without_cached_world_transform() {
-        let parent_world = matrix([0.0005, 0.0, 0.0, 0.0, 0.0005, 0.0]);
-        let inv = invert_transform2d(parent_world)
-            .expect("det 2.5e-7 exceeds tiny_skia (1/4096)^3 limit");
-        assert!((inv.m00 - 2000.0).abs() < 1e-2, "{inv:?}");
-        assert!((inv.m11 - 2000.0).abs() < 1e-2, "{inv:?}");
-
-        let child = node(NodeKind::Rectangle);
-        let bx = LayoutBox {
-            x: 10.0,
-            y: 20.0,
-            width: 30.0,
-            height: 40.0,
-            ..LayoutBox::default()
-        };
-        let (world, origin) =
-            resolve_node_world_transform(&child, None, Some(bx), parent_world, Some((0.0, 0.0)));
-        assert_eq!(origin, (10.0, 20.0));
-        assert!(
-            (world.m02 - 10.0).abs() < 1e-3 && (world.m12 - 20.0).abs() < 1e-3,
-            "child landed at ({}, {}) instead of (10, 20)",
-            world.m02,
-            world.m12
-        );
-
-        // Singular and below-(1/4096)^3 determinants are still refused.
-        assert_eq!(invert_transform2d(matrix([0.0; 6])), None);
-        assert_eq!(
-            invert_transform2d(matrix([1e-6, 0.0, 0.0, 0.0, 1e-6, 0.0])),
-            None
-        );
-        // Finite check still rejects overflowing inverse translation.
-        assert_eq!(
-            invert_transform2d(matrix([1e-4, 0.0, 1e35, 0.0, 1e-4, 0.0])),
-            None
-        );
-    }
-}
+#[path = "bounds_tests.rs"]
+mod tests;

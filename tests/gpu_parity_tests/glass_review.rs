@@ -326,3 +326,66 @@ fn glass_standalone_downscaled_matches_whole_page_crop() {
     }
     let _ = assert_parity("downscaled glass standalone", &page_scene);
 }
+
+#[test]
+fn tiny_scale_parent_places_child_at_world_offset_on_cpu_and_gpu() {
+    if !require_gpu_or_skip("tiny_scale_parent_places_child_at_world_offset_on_cpu_and_gpu") {
+        return;
+    }
+    let child = filled(
+        "child",
+        NodeKind::Rectangle,
+        [2_000_000.0, 2_000_000.0, 3_000_000.0, 3_000_000.0],
+        [1.0, 0.0, 0.0, 1.0],
+    );
+    let mut parent = node(
+        "parent",
+        NodeKind::Frame,
+        [12.0, 8.0, 10_000_000.0, 10_000_000.0],
+    );
+    parent.fills.clear();
+    parent.transform.m00 = 0.000_003;
+    parent.transform.m11 = 0.000_003;
+    parent.children = vec![NodeId::new("child")];
+
+    let mut scene = Scene::board(40.0, 40.0, vec![parent]);
+    scene.doc.nodes.insert(child.id.clone(), child);
+    scene.background = Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0));
+    scene.rounding = FigmaRounding::Export;
+    // Populate layout boxes without cached world_transforms so resolve_node_world_transform uses invert_transform2d.
+    scene.resolved.layout.insert(
+        akort_design::ir::OccurrenceId::new("parent"),
+        akort_design::ir::LayoutBox {
+            x: 12.0,
+            y: 8.0,
+            width: 30.0,
+            height: 30.0,
+            ..Default::default()
+        },
+    );
+    scene.resolved.layout.insert(
+        akort_design::ir::OccurrenceId::new("child"),
+        akort_design::ir::LayoutBox {
+            x: 18.0,
+            y: 14.0,
+            width: 3_000_000.0,
+            height: 3_000_000.0,
+            ..Default::default()
+        },
+    );
+
+    let (gpu, cpu) = assert_parity("tiny scale parent child placement", &scene);
+    assert_same_bytes("tiny scale parent child placement", &gpu.image, &cpu.image);
+
+    // Child must be drawn at (18..27, 14..23), NOT at parent origin (12, 8).
+    assert_eq!(
+        crate::pixel_at(&cpu.image, 14, 10),
+        [255, 255, 255, 255],
+        "pixel (14, 10) must stay white (child misplaced at parent origin)"
+    );
+    assert_eq!(
+        crate::pixel_at(&cpu.image, 22, 18),
+        [255, 0, 0, 255],
+        "pixel (22, 18) inside (18..27, 14..23) must be red"
+    );
+}

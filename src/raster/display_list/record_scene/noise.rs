@@ -1,7 +1,7 @@
 //! Recording helpers for Figma `NOISE` and `TEXTURE` (`GRAIN`) effects.
 
 use crate::error::DesignResult;
-use crate::ir::{ColorRgba, EffectKind, NodeRecord, NoiseEffectKind};
+use crate::ir::{BlendMode, ColorRgba, EffectKind, NodeRecord, NoiseEffectKind};
 use crate::raster::exact::noise_field::{
     MAX_EXACT_SEED_F32, MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MAX_TEXTURE_STACK_DEPTH,
     MIN_NOISE_SIZE, NoiseKind, noise_and_texture_enabled, noise_approximated_diag,
@@ -10,6 +10,7 @@ use crate::raster::exact::noise_field::{
 use super::super::record_ctx::RecordContext;
 use super::super::{NoiseSpec, PaintCmd, TextureSpec};
 use super::NodeFrame;
+use super::blurred_group::needs_backdrop;
 use super::isolation::plain_layer;
 
 fn sanitize_color(
@@ -327,10 +328,30 @@ pub(super) fn open_surface_effects(
 /// Emits `ApplyNoise` commands and closes the layers opened by [`open_surface_effects`] in exact effect order.
 pub(super) fn close_surface_effects(
     ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    content_start: usize,
     effects: &[SurfaceEffect],
 ) -> DesignResult<()> {
     if effects.is_empty() {
         return Ok(());
+    }
+    if node.blend_mode == BlendMode::PassThrough
+        && needs_backdrop(&ctx.builder.commands[content_start..])
+    {
+        let has_noise = effects.iter().any(|e| matches!(e, SurfaceEffect::Noise(_)));
+        let has_texture = effects
+            .iter()
+            .any(|e| matches!(e, SurfaceEffect::Texture(_)));
+        let label = match (has_noise, has_texture) {
+            (true, true) => "noise and texture effects",
+            (true, false) => "noise effect",
+            (false, true) => "texture effect",
+            (false, false) => unreachable!(),
+        };
+        let message = format!(
+            "{label} on a pass-through layer isolates content that blends with what lies below it; that content is blended within the layer alone"
+        );
+        ctx.emit_diag("NoiseGroupIsolated", node.id.as_str(), message)?;
     }
     for effect in effects {
         match *effect {

@@ -60,7 +60,7 @@ pub(super) fn close_blurred_group(
 }
 
 /// Whether a command blends with what lies below the first one, or blurs it.
-fn needs_backdrop(commands: &[PaintCmd]) -> bool {
+pub(super) fn needs_backdrop(commands: &[PaintCmd]) -> bool {
     // Layers that start empty.
     let mut open = 0_usize;
     commands.iter().any(|cmd| {

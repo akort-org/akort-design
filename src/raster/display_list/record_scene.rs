@@ -658,8 +658,9 @@ fn record_node_content(
     let surface_effects = noise::collect_surface_effects(ctx, node, frame)?;
     if node.kind == NodeKind::BooleanOperation {
         noise::open_surface_effects(ctx, &surface_effects)?;
+        let layer_start = ctx.builder.commands.len();
         record_boolean_operation(ctx, node, &occ.children, world_ts, frame.abs_origin, w, h)?;
-        noise::close_surface_effects(ctx, &surface_effects)?;
+        noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
         return Ok(());
     }
 
@@ -789,7 +790,7 @@ fn record_node_content(
         shadows.extend(push_inner_shadows(ctx, node, source)?);
     }
     if shadows.is_empty() {
-        noise::close_surface_effects(ctx, &surface_effects)?;
+        noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
         return Ok(());
     }
     let own_shape = match body {
@@ -819,7 +820,7 @@ fn record_node_content(
         settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
         if falls_into_strokes {
             settle_shadows_in_strokes(ctx, node, caster, source, (size, world_ts), &inner)?;
-            noise::close_surface_effects(ctx, &surface_effects)?;
+            noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
             return Ok(());
         }
         shadows = inner;
@@ -872,7 +873,7 @@ fn record_node_content(
         content,
         &shadows,
     )?;
-    noise::close_surface_effects(ctx, &surface_effects)?;
+    noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
     Ok(())
 }
 

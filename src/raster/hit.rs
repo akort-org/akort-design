@@ -371,3 +371,6 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "hit_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "hit_window_tests.rs"]
+mod window_tests;

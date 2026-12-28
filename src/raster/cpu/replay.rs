@@ -8,7 +8,8 @@ use crate::ir::{BlendMode, StrokeAlign, Transform2D};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathFillRule,
-    ResolvedPaint, StrokeAlignClip, StrokeSpec, expand_stroke_path_for_scale,
+    ProgressiveBlurSpec, ResolvedPaint, StrokeAlignClip, StrokeSpec, TextureSpec,
+    expand_stroke_path_for_scale,
 };
 use crate::raster::effects::{
     RoundRectCaster, layer_blur_px, progressive_blur_px, tent_fallback_diagnostic,
@@ -51,6 +52,13 @@ struct CmdPaint<'c> {
 enum ShadowKind {
     Drop { show_behind_node: bool },
     Inner,
+}
+
+#[derive(Clone, Copy)]
+enum EffectLayer {
+    Textured(TextureSpec),
+    Progressive(ProgressiveBlurSpec),
+    Blur(f32),
 }
 
 impl CpuTinySkiaBackend<'_> {
@@ -282,59 +290,65 @@ impl CpuTinySkiaBackend<'_> {
                         resolved,
                         *bounds_hint,
                     )?;
-                    if !pushed {
-                        next = index_after_group(dl, idx)?;
-                    } else if let Some(spec) = tex {
-                        let end = index_after_group(dl, idx)?;
-                        if !CAPTURE_MASK || end <= range.end {
-                            next = end - 1;
-                            let layer_view = surfaces.view();
-                            let (layer, _) = surfaces.target_and_clip();
-                            self.draw_textured_layer(
-                                dl,
-                                idx,
-                                idx + 1..next,
-                                layer,
-                                layer_view,
-                                spec,
-                                *bounds_hint,
-                                memo,
-                            )?;
-                        }
+                    let effect = if let Some(spec) = tex {
+                        Some(EffectLayer::Textured(spec))
                     } else if let Some(spec) = prog
                         .filter(|s| progressive_blur_px(self.look.kernel, *s, self.eff_scale) > 0)
                     {
+                        Some(EffectLayer::Progressive(spec))
+                    } else {
+                        layer_blur_radius
+                            .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
+                            .map(EffectLayer::Blur)
+                    };
+                    if !pushed {
+                        next = index_after_group(dl, idx)?;
+                    } else if let Some(effect) = effect {
                         let end = index_after_group(dl, idx)?;
+                        let layer_view = surfaces.view();
+                        let (layer, _) = surfaces.target_and_clip();
                         if !CAPTURE_MASK || end <= range.end {
                             next = end - 1;
-                            let layer_view = surfaces.view();
-                            let (layer, _) = surfaces.target_and_clip();
-                            self.draw_progressive_blurred_layer(
+                            match effect {
+                                EffectLayer::Textured(spec) => self.draw_textured_layer(
+                                    dl,
+                                    idx,
+                                    idx + 1..next,
+                                    layer,
+                                    layer_view,
+                                    spec,
+                                    *bounds_hint,
+                                    memo,
+                                )?,
+                                EffectLayer::Progressive(spec) => self
+                                    .draw_progressive_blurred_layer(
+                                        dl,
+                                        idx + 1..next,
+                                        layer,
+                                        layer_view,
+                                        spec,
+                                        memo,
+                                    )?,
+                                EffectLayer::Blur(radius) => self.draw_blurred_layer(
+                                    dl,
+                                    idx + 1..next,
+                                    layer,
+                                    layer_view,
+                                    radius,
+                                    memo,
+                                )?,
+                            }
+                        } else {
+                            // Capture mask inside effect layers on the same isolated surface ordinary replay uses.
+                            let in_blur = !matches!(effect, EffectLayer::Textured(_));
+                            return self.replay_onto_inner::<true>(
                                 dl,
-                                idx + 1..next,
-                                layer,
-                                layer_view,
-                                spec,
+                                idx + 1..range.end,
+                                SurfaceStack::new(layer, layer_view, in_blur),
+                                self.params_at(layer_view),
                                 memo,
-                            )?;
-                        }
-                    } else if let Some(radius) = layer_blur_radius
-                        .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
-                    {
-                        let end = index_after_group(dl, idx)?;
-                        if !CAPTURE_MASK || end <= range.end {
-                            // The command that closes the layer.
-                            next = end - 1;
-                            let layer_view = surfaces.view();
-                            let (layer, _) = surfaces.target_and_clip();
-                            self.draw_blurred_layer(
-                                dl,
-                                idx + 1..next,
-                                layer,
-                                layer_view,
-                                radius,
-                                memo,
-                            )?;
+                                captured,
+                            );
                         }
                     }
                 }

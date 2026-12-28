@@ -8,7 +8,10 @@ use serde::Serialize;
 use super::charge::{ArenaItem, push_charged, slot_bytes};
 use super::{DisplayList, PaintCmd};
 use crate::error::DesignResult;
-use crate::ir::{MaskKind, NodeDetails, NodeId, NodeKind, OccurrenceId, SourceSpan, Transform2D};
+use crate::ir::{
+    ColorRgba, MaskKind, NodeDetails, NodeId, NodeKind, OccurrenceId, PaintKindDetails, SourceSpan,
+    Transform2D,
+};
 use crate::layout::transformed_rect_aabb;
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 
@@ -672,6 +675,41 @@ impl DisplayList {
     /// Whether it, its underlay or one of its pattern cells asked for an installed emoji font.
     pub(crate) fn uses_emoji_fonts(&self) -> bool {
         self.uses_emoji_fonts
+    }
+
+    pub(super) fn set_node_placement(
+        &mut self,
+        index: usize,
+        transform: Transform2D,
+        scene_bounds: [f32; 4],
+    ) {
+        if let Some(row) = self.nodes.table.nodes.get_mut(index) {
+            row.transform = transform;
+            row.scene_bounds = scene_bounds;
+        }
+    }
+
+    pub(super) fn set_detail_opacity(&mut self, index: usize, opacity: f32) {
+        if let Some(detail) = self.nodes.table.details.get_mut(index) {
+            detail.opacity = opacity;
+        }
+    }
+
+    pub(super) fn set_detail_solid_fill_color(
+        &mut self,
+        index: usize,
+        fill_index: usize,
+        color: ColorRgba,
+    ) {
+        if let Some(detail) = self.nodes.table.details.get_mut(index)
+            && let Some(paint) = detail.fills.get_mut(fill_index)
+            && let PaintKindDetails::Solid {
+                color: dst,
+                token: None,
+            } = &mut paint.kind
+        {
+            *dst = color;
+        }
     }
 }
 

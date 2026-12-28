@@ -4,6 +4,7 @@ mod cache_sources_errors;
 mod elements_and_geometry;
 mod gpu;
 mod hit_rows;
+mod review_regressions;
 
 use std::fs;
 use std::io::Cursor;

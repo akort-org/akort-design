@@ -1,0 +1,79 @@
+//! Regression tests for inspect-at budget accounting, backdrop masks, and windowed probing.
+
+use akort_design::engine::inspect::{InspectDepth, InspectRequest};
+use akort_design::engine::{DesignEngine, DesignEngineConfig, RenderRequest};
+use akort_design::ir::RenderBackend;
+
+use crate::write_file;
+
+#[test]
+fn element_pngs_stay_charged_in_budget_and_overflow_degrades_with_diagnostic() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let layers = 48usize;
+    let mut src = String::from(
+        "design \"PngBudget\" version=1 {\n  artboard \"Board\" id=\"board\" x=0 y=0 w=140 h=140 {\n",
+    );
+    for i in 0..layers {
+        let shift = (i % 12) as f32 * 0.05;
+        src.push_str(&format!(
+            "    rect \"L{i}\" id=\"layer.{i}\" x=0 y=0 w=140 h=140 {{\n      fill angular(#ff0000 0.0, #00ff00 {:.2}, #0000ff {:.2}, #ffff00 1.0)\n    }}\n",
+            0.25 + shift,
+            0.60 + shift * 0.5,
+        ));
+    }
+    src.push_str("  }\n}\n");
+    write_file(dir.path(), "scene.akdesign", src.as_bytes());
+
+    let budget_bytes = 1_850_000usize;
+    let mut cfg = DesignEngineConfig::default();
+    cfg.limits.max_peak_request_bytes = budget_bytes;
+    let engine = DesignEngine::with_config(dir.path(), cfg).expect("engine");
+
+    let report = engine
+        .inspect_at(
+            "scene.akdesign",
+            Some("board"),
+            &InspectRequest {
+                x: 70.0,
+                y: 70.0,
+                pad_px: 70,
+                depth: InspectDepth::All,
+                render: RenderRequest {
+                    backend: RenderBackend::Cpu,
+                    ..RenderRequest::default()
+                },
+                ..InspectRequest::default()
+            },
+        )
+        .expect("inspect_at must degrade element pictures instead of failing");
+
+    assert_eq!(report.hits.len(), layers);
+    let total_png_bytes: usize = report.context.png_bytes.len()
+        + report
+            .hits
+            .iter()
+            .filter_map(|h| h.element.as_ref())
+            .map(|p| p.png_bytes.len())
+            .sum::<usize>();
+    assert!(
+        total_png_bytes <= budget_bytes,
+        "retained report PNGs ({total_png_bytes} bytes) exceeded request budget ({budget_bytes} bytes)"
+    );
+
+    let some_count = report.hits.iter().filter(|h| h.element.is_some()).count();
+    let none_count = report.hits.iter().filter(|h| h.element.is_none()).count();
+    assert!(some_count > 0, "expected early hits to fit in budget");
+    assert!(none_count > 0, "expected later hits to exhaust budget");
+
+    for hit in report.hits.iter().filter(|h| h.element.is_none()) {
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.code == "InspectPicturesLimited"
+                    && d.node_id.as_deref() == Some(hit.node_id.as_str())
+            }),
+            "expected InspectPicturesLimited naming `{}` in {:?}",
+            hit.node_id,
+            report.diagnostics
+        );
+    }
+}

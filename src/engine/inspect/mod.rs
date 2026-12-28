@@ -12,7 +12,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     CapabilityDiagnostic, NodeCrumb, NodeDetails, NodeKind, RgbaImage, extend_diagnostics_dedup,
 };
-use crate::limits::{RequestMemoryBudget, ReservationHandle};
+use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::raster::display_list::{
     ClipOwner, ClipScopeId, DisplayList, Isolated, MAX_FRAME_METADATA_BYTES, NodeProvenance,
     ProvenanceId,
@@ -76,8 +76,10 @@ impl DesignEngine {
         let pixel = pixel_for_point(req.x, req.y, scale_applied, picture_size)?;
         let rgba = pixel_rgba(&image, pixel)?;
         let (ctx_origin, ctx_size) = context_rect(pixel, picture_size, req.pad_px);
-        let context = crop_and_encode_picture(&mut image, ctx_origin, ctx_size, &budget)?;
+        let (context, context_png_res) =
+            crop_and_encode_picture(&mut image, ctx_origin, ctx_size, &budget)?;
         drop(image);
+        let mut held_png_reservations = vec![context_png_res];
 
         // Step 3: decode a fresh display list with node table and details from the encoded entry.
         let entry = match entry {
@@ -155,39 +157,87 @@ impl DesignEngine {
             })?;
 
             let element = if pictures_attempted >= MAX_ELEMENT_PICTURES {
-                push_limited_diag(&mut diagnostics, row);
+                push_limited_diag(
+                    &mut diagnostics,
+                    row,
+                    &format!("exceeded {MAX_ELEMENT_PICTURES} element pictures"),
+                );
                 None
             } else {
-                match list.isolate(pid, &budget)? {
-                    Isolated::InlinedChild => {
+                match list.isolate(pid, &budget) {
+                    Ok(Isolated::InlinedChild) => {
                         push_unavailable_diag(&mut diagnostics, row);
                         None
                     }
-                    Isolated::List(iso_list) => {
-                        pictures_attempted += 1;
-                        let mut drawn_elem = render_frame(
+                    Ok(Isolated::List(iso_list)) => {
+                        match render_frame(
                             element_head,
                             &element_opts,
                             &assets,
                             || Ok(*iso_list),
                             &|| halo_pad,
-                        )?;
-                        extend_diagnostics_dedup(
-                            &mut diagnostics,
-                            std::mem::take(&mut drawn_elem.diagnostics),
-                        );
-                        let pic = match non_transparent_bounds(&drawn_elem.image) {
-                            Some((origin, size)) => Some(crop_and_encode_picture(
-                                &mut drawn_elem.image,
-                                origin,
-                                size,
-                                &budget,
-                            )?),
-                            None => None,
-                        };
-                        drop(drawn_elem);
-                        pic
+                        ) {
+                            Ok(mut drawn_elem) => {
+                                extend_diagnostics_dedup(
+                                    &mut diagnostics,
+                                    std::mem::take(&mut drawn_elem.diagnostics),
+                                );
+                                let pic = match non_transparent_bounds(&drawn_elem.image) {
+                                    Some((origin, size)) => match crop_and_encode_picture(
+                                        &mut drawn_elem.image,
+                                        origin,
+                                        size,
+                                        &budget,
+                                    ) {
+                                        Ok((pic, png_res)) => {
+                                            held_png_reservations.push(png_res);
+                                            pictures_attempted += 1;
+                                            Some(pic)
+                                        }
+                                        Err(DesignError::LimitExceeded { limit, actual, max }) => {
+                                            push_limited_diag(
+                                                &mut diagnostics,
+                                                row,
+                                                &format!(
+                                                    "budget cannot hold another picture ({limit}: {actual} > {max})"
+                                                ),
+                                            );
+                                            None
+                                        }
+                                        Err(err) => return Err(err),
+                                    },
+                                    None => {
+                                        pictures_attempted += 1;
+                                        None
+                                    }
+                                };
+                                drop(drawn_elem);
+                                pic
+                            }
+                            Err(DesignError::LimitExceeded { limit, actual, max }) => {
+                                push_limited_diag(
+                                    &mut diagnostics,
+                                    row,
+                                    &format!(
+                                        "budget cannot hold another picture ({limit}: {actual} > {max})"
+                                    ),
+                                );
+                                None
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
+                    Err(DesignError::LimitExceeded { limit, actual, max }) => {
+                        push_limited_diag(
+                            &mut diagnostics,
+                            row,
+                            &format!(
+                                "budget cannot hold another picture ({limit}: {actual} > {max})"
+                            ),
+                        );
+                        None
+                    }
+                    Err(err) => return Err(err),
                 }
             };
 
@@ -195,6 +245,7 @@ impl DesignEngine {
         }
 
         drop(list);
+        drop(held_png_reservations);
 
         Ok(InspectReport {
             file: file.to_owned(),
@@ -298,7 +349,7 @@ fn crop_and_encode_picture(
     origin_px: [u32; 2],
     size: [u32; 2],
     budget: &RequestMemoryBudget,
-) -> DesignResult<InspectPicture> {
+) -> DesignResult<(InspectPicture, MemoryReservation)> {
     let [ox, oy] = origin_px;
     let [cw, ch] = size;
     if ox != 0 || oy != 0 || cw != image.width || ch != image.height {
@@ -321,12 +372,14 @@ fn crop_and_encode_picture(
         image.budget_guard = ReservationHandle::from_reservation(crop_res);
     }
     let (png_bytes, png_res) = encode_rgba_png_deterministic_budgeted(image, budget)?;
-    drop(png_res);
-    Ok(InspectPicture {
-        origin_px,
-        size,
-        png_bytes,
-    })
+    Ok((
+        InspectPicture {
+            origin_px,
+            size,
+            png_bytes,
+        },
+        png_res,
+    ))
 }
 
 fn build_hit(
@@ -496,14 +549,18 @@ fn push_unavailable_diag(diagnostics: &mut Vec<CapabilityDiagnostic>, row: &Node
     );
 }
 
-fn push_limited_diag(diagnostics: &mut Vec<CapabilityDiagnostic>, row: &NodeProvenance) {
+fn push_limited_diag(
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    row: &NodeProvenance,
+    reason: &str,
+) {
     extend_diagnostics_dedup(
         diagnostics,
         vec![CapabilityDiagnostic {
             code: DIAG_PICTURES_LIMITED.to_owned(),
             node_id: Some(row.node_id.as_str().to_owned()),
             message: format!(
-                "element picture skipped for node `{}` (occurrence `{}`): exceeded {MAX_ELEMENT_PICTURES} element pictures",
+                "element picture skipped for node `{}` (occurrence `{}`): {reason}",
                 row.node_id, row.occurrence_id
             ),
         }],

@@ -22,8 +22,10 @@ use crate::limits::MAX_AST_DEPTH;
 const TIED_RADIUS: f32 = 3.0;
 /// Canvas texels between a curve and its lines.
 const TOLERANCE: f64 = 0.002;
-// A full 2x MAX_RENDER_EDGE (32,768 texel) circle flattens to ~9,000 segments at TOLERANCE=0.002; 1,000,000 leaves >100x headroom while bounding flatten memory to ~48 MiB.
-const MAX_SHADOW_FLATTEN_SEGMENTS: usize = 1_000_000;
+/// Of one curve, whose lines are reserved at once. A circle over the largest canvas needs about 9,000.
+const MAX_CURVE_SEGMENTS: usize = 1_000_000;
+/// Of a whole outline. The estimate is high, about 50 for a curve of 5 texels, so this still allows 300,000 of those.
+const MAX_SHADOW_FLATTEN_SEGMENTS: usize = 16_000_000;
 
 /// Is a shadow with this blur drawn from the lattice, unless it has a closed form? All others have hard edges.
 pub(super) fn has_lattice(radius: f32) -> bool {
@@ -468,6 +470,14 @@ fn shadow_flatten_limit(actual: u64) -> DesignError {
     }
 }
 
+fn curve_limit() -> DesignError {
+    DesignError::LimitExceeded {
+        limit: "SHADOW_CURVE_SEGMENTS",
+        actual: u64::MAX,
+        max: MAX_CURVE_SEGMENTS as u64,
+    }
+}
+
 fn check_finite_point(p: Point) -> DesignResult<()> {
     if !p.x.is_finite() || !p.y.is_finite() {
         return Err(DesignError::InvalidParams(format!(
@@ -481,11 +491,11 @@ fn check_finite_point(p: Point) -> DesignResult<()> {
 fn quad_subdiv_upper_bound(q: QuadBez, tol: f64) -> DesignResult<usize> {
     let len = (q.p1 - q.p0).hypot() + (q.p2 - q.p1).hypot();
     if !len.is_finite() {
-        return Err(shadow_flatten_limit(u64::MAX));
+        return Err(curve_limit());
     }
     let est = (len / tol).sqrt().ceil();
-    if !est.is_finite() || est > MAX_SHADOW_FLATTEN_SEGMENTS as f64 {
-        return Err(shadow_flatten_limit(u64::MAX));
+    if !est.is_finite() || est > MAX_CURVE_SEGMENTS as f64 {
+        return Err(curve_limit());
     }
     Ok((est as usize).max(1))
 }
@@ -534,8 +544,8 @@ fn check_flatten_work(elements: &[PathEl]) -> DesignResult<()> {
                     let cubic = CubicBez::new(p0, p1, p2, p3);
                     let iter = cubic.to_quads(TOLERANCE * TO_QUAD_TOL);
                     let n_quads = iter.size_hint().0;
-                    if n_quads > MAX_SHADOW_FLATTEN_SEGMENTS {
-                        return Err(shadow_flatten_limit(n_quads as u64));
+                    if n_quads > MAX_CURVE_SEGMENTS {
+                        return Err(curve_limit());
                     }
                     let remain_tol = TOLERANCE * (1.0 - TO_QUAD_TOL);
                     for (_, _, q) in iter {
@@ -885,11 +895,27 @@ mod tests {
             matches!(
                 err,
                 DesignError::LimitExceeded {
-                    limit: "SHADOW_FLATTEN_SEGMENTS",
+                    limit: "SHADOW_CURVE_SEGMENTS",
                     ..
                 }
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn an_outline_of_many_small_curves_is_not_refused() {
+        let mut elements = Vec::new();
+        for at in 0..100_000 {
+            let x = f64::from(at % 1000) * 8.0;
+            let y = f64::from(at / 1000) * 8.0;
+            elements.push(PathEl::MoveTo(Point::new(x, y)));
+            elements.push(PathEl::QuadTo(
+                Point::new(x + 2.5, y + 2.5),
+                Point::new(x + 5.0, y),
+            ));
+            elements.push(PathEl::ClosePath);
+        }
+        assert!(canvas_lines(elements).unwrap().len() >= 100_000);
     }
 }

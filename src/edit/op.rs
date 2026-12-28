@@ -86,7 +86,7 @@ pub enum EditRefusal {
     SeveralDeclarations {
         files: Vec<String>,
     },
-    /// The project does not link with the change.
+    /// The project does not link with the change. All edits of a call are linked together, so it is reported for the first one, whichever caused it.
     BreaksProject(String),
 }
 

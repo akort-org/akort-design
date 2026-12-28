@@ -294,10 +294,7 @@ fn codec_every_flipped_byte_errors_or_replays_safely() {
             damaged[pos] ^= 0xFF;
             let t0 = Instant::now();
             if let Ok(decoded) = decode_list(&damaged, &budget) {
-                // Skip replay when crop_bounds[0..2] saturates i32::MAX in cpu/effects/progressive.rs:138.
-                if pos >= 8 {
-                    try_fast_replay(&decoded);
-                }
+                try_fast_replay(&decoded);
             }
             assert!(
                 t0.elapsed() < Duration::from_secs(5),

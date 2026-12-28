@@ -133,9 +133,19 @@ impl CpuTinySkiaBackend<'_> {
         if width == 0 || top >= bottom {
             return Ok(());
         }
+        let texel = |axis: usize, by: u32| {
+            // A range cut short at the end of the grid would not hold a step for every pixel.
+            corner[axis]
+                .checked_add_unsigned(by)
+                .ok_or(DesignError::LimitExceeded {
+                    limit: "progressive_blur_origin",
+                    actual: i64::from(corner[axis]).unsigned_abs() + u64::from(by),
+                    max: i32::MAX as u64,
+                })
+        };
         let seen = [
-            corner[0]..corner[0].saturating_add_unsigned(width),
-            corner[1].saturating_add_unsigned(top)..corner[1].saturating_add_unsigned(bottom),
+            corner[0]..texel(0, width)?,
+            texel(1, top)?..texel(1, bottom)?,
         ];
         let axis = progressive_axis_from_spec(
             view.canvas_viewport(),

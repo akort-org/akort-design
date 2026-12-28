@@ -307,3 +307,131 @@ fn glass_polygon_vector_boolean_and_optics_cpu_gpu_parity() {
     let gpu = scene.render(RenderBackend::Gpu);
     assert_same_bytes("non-rect glass shapes cpu vs gpu", &gpu.image, &cpu.image);
 }
+
+#[test]
+fn scaled_turned_and_downscaled_outline_glass_has_no_tile_seam_highlight() {
+    if !require_gpu_or_skip("scaled_turned_and_downscaled_outline_glass_has_no_tile_seam_highlight")
+    {
+        return;
+    }
+    // 160x100 closed vector scaled by 4 (640x400 on canvas, crossing x=512 canvas texels at x=256 design px).
+    let mut vec_node = filled(
+        "scaled-vec",
+        NodeKind::Vector,
+        [0.0, 0.0, 160.0, 100.0],
+        [1.0, 1.0, 1.0, 0.01],
+    );
+    vec_node.transform = Transform2D {
+        m00: 4.0,
+        m11: 4.0,
+        ..Transform2D::identity()
+    };
+    vec_node.vector = Some(VectorData {
+        path_commands: vec!["M 0 0 L 160 0 L 160 100 L 0 100 Z".to_owned()],
+        ..VectorData::default()
+    });
+    vec_node.effects = vec![glass_effect(GlassCfg {
+        depth: 20.0,
+        refraction: 0.0,
+        light: 0.5,
+        angle: 90.0,
+        ..GlassCfg::default()
+    })];
+    let bg = filled(
+        "black",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 660.0, 420.0],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    let mut scene = Scene::board(660.0, 420.0, vec![bg, vec_node]);
+    scene.rounding = FigmaRounding::Export;
+    let cpu = scene.render(RenderBackend::Cpu);
+    let gpu = scene.render(RenderBackend::Gpu);
+    assert_same_bytes("scaled 4x vector glass cpu vs gpu", &gpu.image, &cpu.image);
+
+    // Design x=255..257 (canvas texels 510..514) is 255 px inside the 640-wide shape: must stay flat (~3), no seam highlight.
+    for x in 250..=262 {
+        let px = pixel_at(&cpu.image, x, 200);
+        assert!(
+            px[0] <= 6 && px[1] <= 6 && px[2] <= 6,
+            "false tile-seam highlight at x={x}, y=200: {px:?}"
+        );
+    }
+
+    // Turned 30-deg scaled ellipse and downscaled 0.25x ellipse must also match CPU=GPU with no seam artifacts.
+    let ang = 30.0_f32.to_radians();
+    let mut turned = filled(
+        "turned-el",
+        NodeKind::Ellipse,
+        [0.0, 0.0, 160.0, 120.0],
+        [1.0, 1.0, 1.0, 0.01],
+    );
+    turned.transform = Transform2D {
+        m00: 3.0 * ang.cos(),
+        m01: -3.0 * ang.sin(),
+        m02: 120.0,
+        m10: 3.0 * ang.sin(),
+        m11: 3.0 * ang.cos(),
+        m12: 20.0,
+    };
+    turned.effects = vec![glass_effect(GlassCfg {
+        depth: 20.0,
+        refraction: 0.0,
+        light: 0.5,
+        angle: 45.0,
+        ..GlassCfg::default()
+    })];
+    let bg_t = filled(
+        "black-t",
+        NodeKind::Rectangle,
+        [0.0, 0.0, 620.0, 460.0],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    let mut turned_scene = Scene::board(620.0, 460.0, vec![bg_t, turned]);
+    turned_scene.rounding = FigmaRounding::Export;
+    let t_cpu = turned_scene.render(RenderBackend::Cpu);
+    let t_gpu = turned_scene.render(RenderBackend::Gpu);
+    assert_same_bytes(
+        "turned scaled ellipse glass cpu vs gpu",
+        &t_gpu.image,
+        &t_cpu.image,
+    );
+
+    let mut down_scene = Scene::board(
+        660.0,
+        420.0,
+        vec![
+            filled(
+                "black-d",
+                NodeKind::Rectangle,
+                [0.0, 0.0, 660.0, 420.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ),
+            {
+                let mut el = filled(
+                    "down-el",
+                    NodeKind::Ellipse,
+                    [40.0, 40.0, 580.0, 340.0],
+                    [1.0, 1.0, 1.0, 0.01],
+                );
+                el.effects = vec![glass_effect(GlassCfg {
+                    depth: 20.0,
+                    refraction: 0.0,
+                    light: 0.5,
+                    angle: 90.0,
+                    ..GlassCfg::default()
+                })];
+                el
+            },
+        ],
+    );
+    down_scene.scale = 0.25;
+    down_scene.rounding = FigmaRounding::Export;
+    let d_cpu = down_scene.render(RenderBackend::Cpu);
+    let d_gpu = down_scene.render(RenderBackend::Gpu);
+    assert_same_bytes(
+        "downscaled 0.25x ellipse glass cpu vs gpu",
+        &d_gpu.image,
+        &d_cpu.image,
+    );
+}

@@ -75,10 +75,14 @@ impl CpuTinySkiaBackend<'_> {
         let taps_v = lattice.tent_taps_v();
         let use_outline_mask = !spec.is_rounded_box && spec.params.effective_depth() > 1.0e-9;
         let mask_cfg = if use_outline_mask {
-            let ml = GlassLattice::new_outline_mask(spec.params, f64::from(self.eff_scale));
+            let ml = GlassLattice::new_outline_mask(
+                spec.params,
+                f64::from(self.eff_scale),
+                xform.fwd_linear,
+            );
             let mt_h = ml.tent_taps();
             let mt_v = ml.tent_taps_v();
-            let m_step = outline_step_canvas_axes(spec.params, xform.fwd_linear);
+            let m_step = outline_step_canvas_axes(spec.params, xform.fwd_linear, ml);
             let mut b = DisplayListBuilder::new(dl.crop_bounds, None, self.budget.clone())?;
             let pid = b.push_rounded_path(path.clone(), rounded)?;
             b.push_cmd(PaintCmd::FillPath {

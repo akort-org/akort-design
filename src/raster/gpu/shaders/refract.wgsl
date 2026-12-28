@@ -461,14 +461,24 @@ fn fs_glass_refract(
     if rf.flags.y != 0u {
         if depth > 1.0e-9 {
             let step_d = unfused1(depth * GLASS_MASK_STEP_RATIO);
-            let step_x = vec2<f32>(
+            var step_x = vec2<f32>(
                 unfused1(rf.fwd_linear.x * step_d),
                 unfused1(rf.fwd_linear.z * step_d),
             );
-            let step_y = vec2<f32>(
+            var step_y = vec2<f32>(
                 unfused1(rf.fwd_linear.y * step_d),
                 unfused1(rf.fwd_linear.w * step_d),
             );
+            let max_step = rf.mask_lattice.z;
+            let step_max = max(
+                max(abs(step_x.x), abs(step_x.y)),
+                max(abs(step_y.x), abs(step_y.y)),
+            );
+            if max_step > 0.0 && step_max > max_step {
+                let shrink = ratio_exact(max_step, step_max);
+                step_x = vec2<f32>(unfused1(step_x.x * shrink), unfused1(step_x.y * shrink));
+                step_y = vec2<f32>(unfused1(step_y.x * shrink), unfused1(step_y.y * shrink));
+            }
             let hx_p = sample_mask_tile(root, step_x, s);
             let hx_m = sample_mask_tile(root, -step_x, s);
             let hy_p = sample_mask_tile(root, step_y, s);

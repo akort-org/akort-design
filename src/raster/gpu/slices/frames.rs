@@ -637,8 +637,19 @@ impl Frames {
                         let with_mask =
                             !spec.is_rounded_box && spec.params.effective_depth() > 1.0e-9;
                         let mask_n = if with_mask {
-                            GlassLattice::new_outline_mask(spec.params, f64::from(canvas.eff_scale))
-                                .n_cells as u32
+                            let fwd = crate::raster::exact::glass::GlassTransform::from_canvas_ts(
+                                canvas.viewport_ts,
+                                spec.transform,
+                            )
+                            .map_or([canvas.eff_scale, 0.0, 0.0, canvas.eff_scale], |xf| {
+                                xf.fwd_linear
+                            });
+                            GlassLattice::new_outline_mask(
+                                spec.params,
+                                f64::from(canvas.eff_scale),
+                                fwd,
+                            )
+                            .n_cells as u32
                         } else {
                             0
                         };

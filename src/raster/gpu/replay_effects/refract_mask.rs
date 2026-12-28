@@ -44,12 +44,13 @@ impl OutlineMaskPlan {
         if spec.is_rounded_box || spec.params.effective_depth() <= 1.0e-9 {
             return Ok(None);
         }
-        let lattice = GlassLattice::new_outline_mask(spec.params, f64::from(session.eff_scale));
+        let lattice =
+            GlassLattice::new_outline_mask(spec.params, f64::from(session.eff_scale), fwd_linear);
         let taps_h = lattice.tent_taps();
         let taps_v = lattice.tent_taps_v();
         let taps_h_slice = upload_taps(session, &taps_h)?;
         let taps_v_slice = upload_taps(session, &taps_v)?;
-        let step_axes = outline_step_canvas_axes(spec.params, fwd_linear);
+        let step_axes = outline_step_canvas_axes(spec.params, fwd_linear, lattice);
 
         let path = dl
             .path(spec.path)

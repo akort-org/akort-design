@@ -751,9 +751,15 @@ fn upload_refract_uniform(
 ) -> DesignResult<UploadSlice> {
     let is_export = u32::from(session.rounding == FigmaRounding::Export);
     let is_outline = u32::from(mask_info.is_some());
-    let (mask_origin, mask_size, mask_inv_h, mask_half) = match mask_info {
-        Some((mo, ms, ml)) => (mo, ms, ml.inv_cell_size_f32(), ml.half_n_minus_half()),
-        None => ([0, 0], [0, 0], 0.0, 0.0),
+    let (mask_origin, mask_size, mask_inv_h, mask_half, mask_max_step) = match mask_info {
+        Some((mo, ms, ml)) => (
+            mo,
+            ms,
+            ml.inv_cell_size_f32(),
+            ml.half_n_minus_half(),
+            ml.max_mask_step_f32(),
+        ),
+        None => ([0, 0], [0, 0], 0.0, 0.0, 0.0),
     };
     let light_dir = params.light_dir_local(xform.fwd_linear);
     let radii = params.effective_radii();
@@ -801,7 +807,7 @@ fn upload_refract_uniform(
             opacity,
             mask_inv_h,
             mask_half,
-            0.0,
+            mask_max_step,
             0.0,
         ] {
             out.write_f32(v)?;

@@ -57,33 +57,56 @@ impl GlassLattice {
         }
     }
 
-    /// Per-tile lattice for a non-rounded-rect outline coverage blur (`r_mask = 0.5 * D`, padded for `0.8 * D`).
-    pub fn new_outline_mask(params: GlassParams, eff_scale: f64) -> Self {
+    /// Per-tile lattice for a non-rounded-rect outline coverage blur (`r_mask = 0.5 * D`, padded to hold `step + r_mask` in canvas texels).
+    pub fn new_outline_mask(params: GlassParams, eff_scale: f64, fwd_linear: [f32; 4]) -> Self {
         let scale = if eff_scale.is_finite() && eff_scale > 0.0 {
             eff_scale
         } else {
             1.0
         };
+        let sx = f64::from(fwd_linear[0]).hypot(f64::from(fwd_linear[1]));
+        let sy = f64::from(fwd_linear[2]).hypot(f64::from(fwd_linear[3]));
+        let axis_scale = sx.max(sy);
+        let mask_scale = if axis_scale.is_finite() && axis_scale > 0.0 {
+            axis_scale
+        } else {
+            scale
+        };
         let n_cap = params.lattice_cells();
         let depth = f64::from(params.effective_depth());
-        let p_des = params
-            .padding_design()
-            .max(0.8 * depth)
-            .min(f64::from(super::MAX_GLASS_RADIUS));
-        let p_c = scale * p_des;
-        let r_c = scale * (0.5 * depth);
+        let step_c = mask_scale * (f64::from(super::GLASS_MASK_STEP_RATIO) * depth);
+        let r_c = mask_scale * (f64::from(super::GLASS_MASK_RADIUS_RATIO) * depth);
+        let need_c = step_c + r_c;
+        let base_p = (scale * params.padding_design()).max(need_c);
+        let n_f = n_cap as f64;
+        let base_h = (TILE_TEXELS as f64 + 2.0 * base_p) / n_f;
+        let p_raw = if need_c + 1.5 * base_h > base_p {
+            ((need_c + 1.5 * TILE_TEXELS as f64 / n_f) / (1.0 - 3.0 / n_f)).max(base_p)
+        } else {
+            base_p
+        };
+        let max_p = TILE_TEXELS as f64 * (n_f - 4.0);
+        let p_c = p_raw.clamp(0.0, max_p);
         let raw_m = (512.0 * (2 * n_cap) as f64) / (512.0 + 2.0 * p_c);
         let m_2n = (raw_m + 0.5).floor().clamp(1.0, (2 * n_cap) as f64) as i64;
         let half_cells = (((512.0 + 2.0 * p_c) * m_2n as f64) / 2048.0).ceil() as i64;
         let n_cells = (2 * half_cells).clamp(n_cap, n_cap + 2);
         let h_cell = 1024.0 / m_2n as f64;
-        let r_tent = (r_c / h_cell).clamp(0.0, n_cells as f64);
+        let max_r = (n_cells as f64 * 0.5 - 2.0).max(0.0);
+        let r_tent = (r_c / h_cell).clamp(0.0, max_r);
         Self {
             n_cap,
             n_cells,
             m_2n,
             r_tent,
         }
+    }
+
+    /// Maximum gradient step in canvas texels guaranteed to sample strictly inside `0..n_cells` from any texel in the tile.
+    #[inline]
+    pub fn max_mask_step_f32(self) -> f32 {
+        (((self.n_cells as f64 * 0.5 - 2.0) * self.cell_size()) - (TILE_TEXELS as f64 * 0.5))
+            .max(0.0) as f32
     }
 
     /// Backdrop render texel size `g = 512 / m_2n` in canvas texels.

@@ -228,14 +228,24 @@ pub fn eval_outline_geometry(
         return ([0.0, 0.0], [0.0, 0.0]);
     }
     let step_d = unfused1(depth * GLASS_MASK_STEP_RATIO);
-    let step_x = [
+    let mut step_x = [
         unfused1(xform.fwd_linear[0] * step_d),
         unfused1(xform.fwd_linear[2] * step_d),
     ];
-    let step_y = [
+    let mut step_y = [
         unfused1(xform.fwd_linear[1] * step_d),
         unfused1(xform.fwd_linear[3] * step_d),
     ];
+    let max_step = mask.lattice.max_mask_step_f32();
+    let step_max = step_x[0]
+        .abs()
+        .max(step_x[1].abs())
+        .max(step_y[0].abs().max(step_y[1].abs()));
+    if max_step > 0.0 && step_max > max_step {
+        let shrink = ratio_exact(max_step, step_max);
+        step_x = [unfused1(step_x[0] * shrink), unfused1(step_x[1] * shrink)];
+        step_y = [unfused1(step_y[0] * shrink), unfused1(step_y[1] * shrink)];
+    }
     let hx_p = sample_mask_at(root, tile, step_x, mask);
     let hx_m = sample_mask_at(root, tile, [-step_x[0], -step_x[1]], mask);
     let hy_p = sample_mask_at(root, tile, step_y, mask);
@@ -289,15 +299,28 @@ pub fn outline_specular_light(n_out: [f32; 2], light: f32, light_dir: [f32; 2]) 
     unfused1(unfused1(light * side_k) * ang_w)
 }
 
-/// Maximum canvas-texel reach of the 4-tap cross finite difference along each canvas axis.
+/// Maximum canvas-texel reach of the 4-tap cross finite difference along each canvas axis, bounded by the mask lattice.
 #[inline]
-pub fn outline_step_canvas_axes(params: GlassParams, fwd_linear: [f32; 4]) -> [f64; 2] {
+pub fn outline_step_canvas_axes(
+    params: GlassParams,
+    fwd_linear: [f32; 4],
+    lattice: GlassLattice,
+) -> [f64; 2] {
     let step_d = f64::from(params.effective_depth()) * f64::from(GLASS_MASK_STEP_RATIO);
-    let sx = f64::from(fwd_linear[0]).abs() + f64::from(fwd_linear[1]).abs();
-    let sy = f64::from(fwd_linear[2]).abs() + f64::from(fwd_linear[3]).abs();
+    let cap = f64::from(lattice.max_mask_step_f32());
+    let sx = f64::from(fwd_linear[0]).hypot(f64::from(fwd_linear[1]));
+    let sy = f64::from(fwd_linear[2]).hypot(f64::from(fwd_linear[3]));
     [
-        if sx.is_finite() { sx * step_d } else { 0.0 },
-        if sy.is_finite() { sy * step_d } else { 0.0 },
+        if sx.is_finite() {
+            (sx * step_d).min(cap)
+        } else {
+            0.0
+        },
+        if sy.is_finite() {
+            (sy * step_d).min(cap)
+        } else {
+            0.0
+        },
     ]
 }
 
@@ -332,9 +355,26 @@ mod tests {
             bevel: 0.0,
             reflection: 0.0,
         };
-        let lat_zero = GlassLattice::new_outline_mask(p_zero_refr, 2.0);
+        let lat_zero = GlassLattice::new_outline_mask(p_zero_refr, 2.0, [2.0, 0.0, 0.0, 2.0]);
         assert!(lat_zero.tent_taps().len() <= 128);
         assert!(lat_zero.r_tent > 5.0);
+
+        // Scaled 4x at 1x export (fwd_linear = 8x): padding must hold 48px step + 80px blur.
+        let lat_4x = GlassLattice::new_outline_mask(p_zero_refr, 2.0, [8.0, 0.0, 0.0, 8.0]);
+        assert!(
+            f64::from(lat_4x.max_mask_step_f32()) >= 48.0,
+            "4x scaled mask must hold 48px step, got {}",
+            lat_4x.max_mask_step_f32()
+        );
+        // Unscaled gl5-ellipse/gl5-star keeps exact m_2n = 904.
+        let p_el = GlassParams {
+            refraction: 0.8,
+            ..p_zero_refr
+        };
+        assert_eq!(
+            GlassLattice::new_outline_mask(p_el, 2.0, [2.0, 0.0, 0.0, 2.0]).m_2n,
+            904
+        );
 
         let p_huge = GlassParams {
             size: [2000.0, 2000.0],
@@ -342,7 +382,7 @@ mod tests {
             refraction: 0.8,
             ..p_zero_refr
         };
-        let lat_huge = GlassLattice::new_outline_mask(p_huge, 4.0);
+        let lat_huge = GlassLattice::new_outline_mask(p_huge, 4.0, [4.0, 0.0, 0.0, 4.0]);
         assert!(lat_huge.tent_taps().len() <= 200);
     }
 

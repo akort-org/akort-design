@@ -196,6 +196,14 @@ pub struct BlurredCanvas {
 }
 
 impl BlurredCanvas {
+    /// Bytes retained by the output cell table alone, or `None` on overflow.
+    pub fn retained_bytes(axes: [&CanvasAxis; 2]) -> Option<usize> {
+        let [across, down] = axes.map(|axis| axis.samples.len());
+        across
+            .checked_mul(down)?
+            .checked_mul(size_of::<[Pixel; PASS_COUNT]>())
+    }
+
     /// Bytes that this takes at most, with those it works in.
     pub fn bytes(axes: [&CanvasAxis; 2]) -> usize {
         let [across, down] = axes.map(|axis| axis.samples.len());
@@ -203,6 +211,21 @@ impl BlurredCanvas {
         cells * size_of::<[Pixel; PASS_COUNT]>()
             + cells * size_of::<Pixel>()
             + across * size_of::<Pixel>()
+    }
+
+    /// Peak bytes for [`Self::from_turned`] (retained output, two live pass tables, and staging).
+    pub fn turned_bytes(
+        axes: [&CanvasAxis; 2],
+        turned: &TurnedAxes,
+        lattice: Lattice,
+    ) -> Option<usize> {
+        let [across, down] = axes.map(|axis| axis.samples.len());
+        let cell_bytes = across.checked_mul(down)?.checked_mul(size_of::<Pixel>())?;
+        let out_bytes = cell_bytes.checked_mul(PASS_COUNT)?;
+        let work_bytes = cell_bytes.checked_mul(2)?;
+        let size = [u32::try_from(across).ok()?, u32::try_from(down).ok()?];
+        let staging = turned.staging_bytes(lattice, size)?;
+        out_bytes.checked_add(work_bytes)?.checked_add(staging)
     }
 
     /// Samples the canvas and runs the separable turned blur passes matching GPU `sample_cells` + `blur_turned_spans`.

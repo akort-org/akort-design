@@ -84,7 +84,7 @@ fn finish_pass_means(sums: &[[u16; 4]], dst: &mut [[u8; 4]]) {
 }
 
 impl CpuTinySkiaBackend<'_> {
-    fn budget_overflow_err(&self) -> DesignError {
+    pub(super) fn budget_overflow_err(&self) -> DesignError {
         DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,

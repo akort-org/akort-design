@@ -256,6 +256,12 @@ impl Lattice {
         }
     }
 
+    /// Kernel reach in lattice cells, computed without allocating.
+    pub fn reach(self) -> usize {
+        let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);
+        ((height - 1) / fall).max(0) as usize
+    }
+
     /// Normalized unpaired kernel weights at integer cell distances `0..=reach`.
     pub fn unpaired_weights(self) -> Vec<f64> {
         let (height, fall) = (self.radius * self.inside, TILE_TEXELS * RADIUS_PARTS);

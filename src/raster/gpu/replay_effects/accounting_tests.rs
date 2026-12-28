@@ -10,10 +10,12 @@ use super::super::replay_state::{FrameArea, GpuReplayInputs, GpuReplaySession, f
 use super::composite::{Inside, composite_image};
 use super::glass::{SHOW_LOADS, show};
 use super::passes::{Region, composite_pass, region_uniform, view_of};
-use crate::ir::{BlendMode, CapabilityDiagnostic, FigmaRounding, Transform2D};
+use super::turned_glass::blur_turned;
+use crate::error::DesignError;
+use crate::ir::{BlendMode, BlurKernel, CapabilityDiagnostic, FigmaRounding, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{PathData, PathFillRule, PathVerb};
-use crate::raster::exact::lattice::{CanvasAxis, Lattice};
+use crate::raster::exact::lattice::{CanvasAxis, Lattice, PictureAxis, TurnedAxes};
 use crate::traits::AssetLookup;
 
 const MIB: usize = 1024 * 1024;
@@ -180,5 +182,67 @@ fn gpu_shadow_tint_charges_the_shape_load_with_and_without_a_shape() {
     }
     session.flush_and_wait().unwrap();
     session.finish().unwrap();
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
+#[test]
+fn gpu_turned_blur_charges_auxiliary_reads_and_respects_budget() {
+    let Some(mut rig) = Rig::new("gpu_turned_blur_charges_auxiliary_reads") else {
+        return;
+    };
+    let rad = 20.0_f64.to_radians();
+    let (c, s) = (rad.cos() as f32, rad.sin() as f32);
+    let ts = Transform2D {
+        m00: c,
+        m01: -s,
+        m02: 4.0,
+        m10: s,
+        m11: c,
+        m12: 4.0,
+    };
+    let turned = TurnedAxes::from_transform(Transform2D::identity(), ts, [0.0, 0.0, 40.0, 40.0])
+        .expect("non-degenerate turned axes");
+    let lattice = Lattice::of_turned_glass(BlurKernel::Tent, 16.0, turned.l1);
+    let reach = turned.reach_xy(lattice);
+    let axes = [
+        PictureAxis::with_reach(lattice, 0, 0..48, reach[0]),
+        PictureAxis::with_reach(lattice, 1, 0..48, reach[1]),
+    ];
+    let size = axes.each_ref().map(|a| a.cells);
+    let tap_count = turned.taps(lattice).len() as u64;
+    let samples = 4 * u64::from(size[0]) * u64::from(size[1]);
+    // Two passes: each sample reads 4*(2*taps-1) source texels + taps + 2 bounds + 2 coords.
+    let expected_loads_per_pass = 4 * (2 * tap_count - 1) + tap_count + 4;
+    let expected_submit_per_pass = expected_loads_per_pass + 16;
+    rig.ctx.submissions().take_max_texels();
+    let mut session = rig.session();
+    let cells = session.acquire_frame_color(size).unwrap();
+    let (_, texels) = charged(&mut session, |s| {
+        let _ = blur_turned(s, lattice, &axes, cells, &turned).unwrap();
+    });
+    assert_eq!(
+        texels,
+        2 * samples * expected_loads_per_pass,
+        "turned blur must charge auxiliary storage reads in addition to texture loads"
+    );
+    session.flush_and_wait().unwrap();
+    session.finish().unwrap();
+    let submitted = rig.ctx.submissions().take_max_texels();
+    assert!(
+        submitted >= 2 * samples * expected_submit_per_pass,
+        "turned blur submit_ops ({submitted}) must include software divisions (>= {})",
+        2 * samples * expected_submit_per_pass
+    );
+
+    // Tight host budget must fail with LimitExceeded before allocating staging arrays.
+    rig.budget = RequestMemoryBudget::new(16);
+    let mut tight = rig.session();
+    let cells = tight.acquire_frame_color(size).unwrap();
+    let err = blur_turned(&mut tight, lattice, &axes, cells, &turned).unwrap_err();
+    assert!(
+        matches!(err, DesignError::LimitExceeded { .. }),
+        "expected LimitExceeded under tight host budget, got {err:?}"
+    );
+    drop(tight);
     ensure_healthy(&rig.ctx).unwrap();
 }

@@ -115,6 +115,45 @@ impl TurnedAxes {
         ]
     }
 
+    /// Number of taps produced by [`Self::taps`], computed without allocating.
+    pub fn tap_count(&self, lattice: Lattice) -> usize {
+        let reach = lattice.reach();
+        if self.is_paired {
+            reach.div_ceil(2) + 1
+        } else {
+            reach + 1
+        }
+    }
+
+    /// Host bytes for [`Self::taps`], or `None` on overflow.
+    pub fn taps_bytes(&self, lattice: Lattice) -> Option<usize> {
+        self.tap_count(lattice).checked_mul(size_of::<TurnedTap>())
+    }
+
+    /// Host bytes for both axes of [`Self::part_bounds_of`], or `None` on overflow.
+    pub fn bounds_bytes(cells: [u32; 2]) -> Option<usize> {
+        (cells[0] as usize)
+            .checked_add(cells[1] as usize)?
+            .checked_mul(size_of::<[i32; 4]>())
+    }
+
+    /// Host bytes for one pass of [`Self::pass_coords_of`], or `None` on overflow.
+    pub fn coords_bytes(&self, cells: [u32; 2]) -> Option<usize> {
+        if self.box_uv.is_none() {
+            return Some(0);
+        }
+        (cells[0] as usize)
+            .checked_add(cells[1] as usize)?
+            .checked_mul(size_of::<[f32; PASS_COUNT]>())
+    }
+
+    /// Peak host staging bytes for taps, bounds, and one pass of coordinates.
+    pub fn staging_bytes(&self, lattice: Lattice, cells: [u32; 2]) -> Option<usize> {
+        self.taps_bytes(lattice)?
+            .checked_add(Self::bounds_bytes(cells)?)?
+            .checked_add(self.coords_bytes(cells)?)
+    }
+
     /// Tap list shared by Pass 1 (`u`) and Pass 2 (`v`), entry 0 being the center tap.
     pub fn taps(&self, lattice: Lattice) -> Vec<TurnedTap> {
         if self.is_paired {
@@ -362,7 +401,6 @@ impl PictureCells {
         let x_bounds = TurnedAxes::part_bounds_of(cells[0], parts[0]);
         let y_bounds = TurnedAxes::part_bounds_of(cells[1], parts[1]);
         let u_coords = turned.pass_coords_of(parts, cells, lattice, 0);
-        let v_coords = turned.pass_coords_of(parts, cells, lattice, 1);
         let pass1 = blur_turned_pass(
             &self,
             &taps,
@@ -374,7 +412,9 @@ impl PictureCells {
             false,
             mode,
         );
+        drop(u_coords);
         drop(self);
+        let v_coords = turned.pass_coords_of(parts, cells, lattice, 1);
         blur_turned_pass(
             &pass1,
             &taps,

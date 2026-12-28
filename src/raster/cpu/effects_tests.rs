@@ -468,3 +468,80 @@ fn a_glass_blurs_in_the_cells_that_figma_takes_for_it() {
     ];
     assert!(is_near(&faded, &expected), "{faded:?}");
 }
+
+#[test]
+fn turned_glass_cpu_redrawn_reserves_source_and_pass_tables() {
+    let white = ColorRgba::new(1.0, 1.0, 1.0, 1.0);
+    let build_budget = RequestMemoryBudget::new(8 * 1024 * 1024);
+    let crop = [0.0, 0.0, 300.0, 300.0];
+    let mut b = DisplayListBuilder::new(crop, None, build_budget.clone()).unwrap();
+    let page = DisplayListBuilder::new(crop, Some(white), build_budget).unwrap();
+    b.set_underlay(page.finish());
+    fill(&mut b, crop, ColorRgba::new(0.1, 0.2, 0.3, 1.0));
+    let rad = 30.0_f32.to_radians();
+    let (c, s) = (rad.cos(), rad.sin());
+    let ts = Transform2D {
+        m00: c,
+        m01: -s,
+        m02: 150.0,
+        m10: s,
+        m11: c,
+        m12: 30.0,
+    };
+    let rect = tiny_skia::PathBuilder::from_rect(
+        tiny_skia::Rect::from_xywh(0.0, 0.0, 180.0, 180.0).unwrap(),
+    );
+    let path = b.push_tiny_skia_path(&rect).unwrap();
+    b.push_cmd(PaintCmd::BackgroundBlur {
+        spec: BgBlurSpec {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            transform: ts,
+            radius: 4.0,
+            is_rect: true,
+            is_in_round_clip: false,
+            cut: None,
+            ink: None,
+        },
+        opacity: 1.0,
+    })
+    .unwrap();
+    let dl = b.finish();
+
+    let params = CpuReplayParams {
+        viewport_ts: Transform::from_scale(2.0, 2.0),
+        eff_scale: 2.0,
+        passes: Passes::Mean,
+        band_cull_active: false,
+        band_cull_pad_px: 0.0,
+    };
+    let mut target = Pixmap::new(600, 600).unwrap();
+    let generous = RequestMemoryBudget::new(64 * 1024 * 1024);
+    CpuTinySkiaBackend::new(&NoAssets, generous.clone())
+        .replay_into_pixmap(&dl, &mut target, params, &mut Vec::new())
+        .unwrap();
+    assert_eq!(generous.current_bytes(), 0);
+    // Output pixmap alone is <= 1.0 MiB; 4 retained pass tables + 1 working table + staging > 1.8 MiB.
+    let min_expected = 1_800_000;
+    assert!(
+        generous.peak_bytes() >= min_expected,
+        "expected redrawn turned blur peak_bytes >= {min_expected}, got {}",
+        generous.peak_bytes()
+    );
+
+    let tight = RequestMemoryBudget::new(generous.peak_bytes().saturating_sub(64 * 1024));
+    let err = CpuTinySkiaBackend::new(&NoAssets, tight.clone())
+        .replay_into_pixmap(&dl, &mut target, params, &mut Vec::new())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::error::DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            }
+        ),
+        "expected LimitExceeded under tight budget, got {err:?}"
+    );
+    assert_eq!(tight.current_bytes(), 0);
+}

@@ -23,6 +23,8 @@ mod glass_review;
 #[cfg(feature = "gpu")]
 mod large_edges;
 #[cfg(feature = "gpu")]
+mod list_cache;
+#[cfg(feature = "gpu")]
 mod looks;
 #[cfg(feature = "gpu")]
 mod noise_limits_and_e1;

@@ -217,6 +217,8 @@ impl ShaperState {
         self.font_hasher.update((bytes.len() as u64).to_le_bytes());
         self.font_hasher.update(bytes);
         self.font_generation = next_generation;
+        // A style may have been measured with the face that stood in for this one.
+        self.line_heights.clear();
     }
 
     fn register_all_faces(&mut self) {

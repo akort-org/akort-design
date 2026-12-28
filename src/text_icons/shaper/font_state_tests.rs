@@ -108,3 +108,34 @@ fn concurrent_font_loads_advance_generation_atomically() {
     let final_state = shaper.font_state().unwrap();
     assert_eq!(final_state.generation, 4);
 }
+
+#[test]
+fn a_font_loaded_late_counts_like_one_loaded_first() {
+    let style = |family: &str| {
+        let mut style = crate::ir::TextStyle::default();
+        style.font.family = family.to_owned();
+        style
+    };
+    let height = |shaper: &CosmicTextShaper, family: &str| {
+        shaper
+            .state
+            .lock()
+            .unwrap()
+            .natural_line_height(&style(family))
+    };
+    let new = || CosmicTextShaper::from_font_bytes_only(vec![INTER_FONT_TTF.to_vec()]);
+    let (late, first) = (new(), new());
+    let before = height(&late, "JetBrains Mono");
+    for shaper in [&late, &first] {
+        shaper
+            .try_load_font_bytes(JETBRAINS_MONO_FONT_TTF.to_vec())
+            .unwrap();
+    }
+    assert_eq!(late.font_state().unwrap(), first.font_state().unwrap());
+    let after = height(&late, "JetBrains Mono");
+    assert_eq!(after, height(&first, "JetBrains Mono"));
+    assert_ne!(
+        after, before,
+        "the fonts must differ, or this shows nothing"
+    );
+}

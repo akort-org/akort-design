@@ -228,7 +228,7 @@ fn heavy_glass_dl(size: [u32; 2]) -> DisplayList {
             transform: Transform2D::identity(),
             params: GlassParams {
                 size: [size[0] as f32, size[1] as f32],
-                corner_radius: 16.0,
+                corner_radii: [16.0; 4],
                 depth: 40.0,
                 refraction: 0.9,
                 dispersion: 0.5,

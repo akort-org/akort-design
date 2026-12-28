@@ -323,7 +323,7 @@ fn glass_scene(board: [u32; 2], [gx, gy, gw, gh]: [f32; 4], in_blurred_layer: bo
             },
             params: GlassParams {
                 size: [gw, gh],
-                corner_radius: 16.0,
+                corner_radii: [16.0; 4],
                 depth: 40.0,
                 refraction: 0.9,
                 dispersion: 0.4,

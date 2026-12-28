@@ -211,8 +211,12 @@ akort-design render design.fig --node 1:2 --scale 2 --backend auto -o screen.png
 akort-design render design.fig --node 1:2 --node 1:3 -o out/
 
 # Import a .fig into a modular .akdesign project and build it back
-akort-design import design.fig -o ./my-design --large-file
+# (creating a split project also ensures <project>/.gitignore ignores .akort/)
+akort-design import design.fig --split -o ./my-design --large-file
 akort-design build ./my-design -o rebuilt.fig --large-file
+
+# Inspect what lies at a point of a rendered picture
+akort-design inspect-at card.akdesign --node card --x 32 --y 24 --depth all --out insp
 
 # Exact byte-for-byte visual diff between two versions
 akort-design diff base.fig head.fig --node 1:2 --visual --threshold 0 --no-ignore-aa
@@ -231,10 +235,75 @@ akort-design [--root DIR] [--json] [--large-file] <command> [options]
 
 Commands:
   check | build (compile) | import | sync-back | extract | tokens
-  fmt | lint | icons | render (export) | diff | watch | mcp | parity | vcs
+  fmt | lint | icons | render (export) | inspect-at | diff | watch | mcp | parity | vcs
 ```
 
 > **Breaking `.akdesign` syntax change in `v1.1.0`:** `line-height` now strictly requires an explicit unit (`24px`, `155%`, or `auto`). Unitless values (e.g. `line-height=24` or `line-height=1.55`) fail loudly at parse time with a fix hint; existing `v1.0.0` `.akdesign` files using bare pixel line-heights need `px` added.
+
+## Display-List Cache
+
+On a warm hit, `render` and `inspect-at` skip parsing, decoding, layout, shaping, and display-list recording and replay the cached display list directly.
+
+- **Location & cap:** Entries live in `.akort/design-cache/dl/` beside the workspace—including beside a plain `.fig`, always inside the `JailedFs` root—with its own `.akort/design-cache/.gitignore` containing `*`. The directory is capped at `1 GiB` and trimmed oldest-first down to `768 MiB`; `.akort-tmp-*` files older than an hour are also removed.
+- **When an entry is not used:** Any change to the source or project dependencies (compiled `.fig`, sidecar diagnostics, modules, listings, or files that appeared or disappeared), assets, theme file or overlay, fonts (including runtime `engine.shaper()` fonts and, when the list uses emoji, installed color emoji fonts), limits (`akdesign.toml`, effective `DesignLimits`, budget cap, or raised limits), or the running program (executable identity, compiler/format version, or `gpu` feature).
+- **Status values (`list_cache`):** `off`, `stored`, `hit`, `rebuilt` (stale or corrupt entry replaced), and `unavailable` (rendered without the cache, with a `DisplayListCacheUnavailable` diagnostic). In the CLI, `DisplayListCacheStale` prints as `note:`; other cache diagnostics print as `warning:`.
+- **Disabling & read-only folders:** Pass `--no-cache` to the CLI (disables only the display-list cache; `--direct` also bypasses the compiled `.fig` cache) or set `list_cache: ListCacheMode::Off` in `RenderRequest`. Read-only folders still render in memory and report `unavailable`.
+- **Never cached:** `--direct` (`render_direct`), repeated `--node` batch sessions, `diff`, `watch`, SVG export, caller-supplied budgets (`render_with_budget`), and frames limited by memory (neither stored nor reused).
+
+<!-- BENCH -->
+
+## Inspecting a Rendered Pixel (`inspect-at`)
+
+```text
+akort-design inspect-at <file> --x <f32> --y <f32> [--node ID] [--depth N|all] [--pad PX]
+    [-s|--scale S] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>]
+    [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--mode M] [--theme FILE]
+    [--set K=V] [--viewport WxH] [--no-cache] [-o|--out DIR] [--json]
+```
+
+Running against `card.akdesign` (a `240×100` `Card` artboard containing `text "Ready" id="card.title"`):
+
+```console
+$ akort-design inspect-at card.akdesign --node card --x 32 --y 24 --depth all --backend cpu --out insp
+pixel (32, 24) point (32, 24) #dbdee2ff | 240x100 @1x | backend cpu | cache stored
+context: insp/context.png (49x49 at 8,0)
+[0] Text "Ready" id=card.title occ=card/card.title
+  source: card.akdesign:3:5
+  world: [16, 16, 71, 38]  local: [0, 0, 55, 22]
+  opacity: 1  blend: PassThrough
+  fills: #f8fafcff
+  text: "Ready" | Inter Semi Bold w600 18px lh=auto ls=0px align=Left/Top color=#f8fafcff
+  ancestors: Canvas "Page 1" > Frame "Card"
+  element: insp/element_0.png (53x18 at 17,20)
+[1] Frame "Card" id=card
+  source: card.akdesign:2:3
+  world: [0, 0, 240, 100]  local: [0, 0, 240, 100]
+  opacity: 1  blend: PassThrough
+  fills: #0f172aff
+  ancestors: Canvas "Page 1"
+  element: insp/element_1.png (240x100 at 0,0)
+```
+
+- **What counts as a hit:** Each pixel uses 16 fixed samples (2×2 texels × 4 pass samples). A node hits when one of its own draw commands, painted opaque (or a text or icon box), covers a sample also covered by every enclosing clip and mask. Mask layers themselves never hit (they appear in `clips`), closed-form blurred rectangles and inlined children hit via their sharp outline, and hidden or opacity-0 nodes never hit. Hits are ordered front to back.
+- **What an element picture shows:** `element_<idx>.png` draws the node and its subtree at the same transform, scale, and canvas grid, with its own opacity, layer, and effects and its ancestors' clips and masks, but without ancestor opacity, blend modes, or effects. Background blurs and glass see nothing behind. The PNG is cropped to its non-transparent bounds (`origin_px`). An inlined child of a bare blurred frame gets `element: None` with `InspectElementUnavailable`, and at most 64 element pictures are rendered per call (`InspectPicturesLimited`).
+- **Rust API:** `DesignEngine::inspect_at(file, node_id, &InspectRequest)` returns `InspectReport` with `pixel`, `rgba`, `hits: Vec<InspectHit>`, `has_more`, `context: InspectPicture`, `list_cache`, and `diagnostics` (re-exported in `akort_design::prelude`).
+
+## Editing Designs
+
+Typed edits are represented by `EditOp` (`MoveNode`, `ResizeNode`, `SetFill`, `SetOpacity`, `SetText`, `SetOverride`, `SetToken`):
+
+- **`patch_source(source, file, ops, limits)`** rewrites only the edited value byte ranges and re-parses after each operation to prove the document matches `apply_to_document`.
+- **`DesignEngine::apply_edits(file, ops)`** resolves each node or token to its module, patches all affected modules, re-links the whole project through `TracedFs`, and commits atomically only if nothing observed changed before the exclusive lock. Returns `EditOutcome::Committed(CommitReport)` or `EditOutcome::Refused { op, reason }`.
+- **Refusals (`EditRefusal`):** `NodeNotFound`, `TokenNotFound`, `InvalidValue`, `PlacedByMatrix`, `SizedByLayout`, `NoSolidFill`, `TextHasSpans`, `BoundToToken`, `SeveralDeclarations`, and `BreaksProject`.
+- **Live display-list patching (`patch_display_list` → `LivePatch`):** Intentionally narrow today—anything unproven returns `LivePatch::NeedsFullRebuild(RebuildReason)`. Only `MoveNode`, `SetOpacity`, and `SetFill` with `FillValue::Color` are ever applied; `ResizeNode`, `SetText`, `SetOverride`, `SetToken`, and `FillValue::Token` always rebuild. The scene must have a single root `Frame` with no underlay, progressive blur, glass, noise, texture, layer blur, pattern paint, or closed-form blur; the target must be a single non-inlined, non-mask occurrence outside masks and instances with no visible effects.
+  - `MoveNode` additionally requires a clipped root frame, no viewport, fixed/unbound square-cornered opacity-1 `Frame` ancestors without auto layout, `Min` constraints, no matrix/rotation/flip/size binding, no stored geometry, a subtree of plain rects/rounded rects/ellipses/non-round-clipped frames with solid fills and no strokes, and exact `1/256`-grid translations below `32,768`.
+  - `SetOpacity` and `SetFill` also work under an open root. `SetOpacity` requires an unbound opacity with both old and new values in `(0, 1 - 1e-4)`. `SetFill` requires a plain rect/rounded rect/ellipse/frame with no shared fill style, no visible strokes, no token binding, exactly one visible fill matching `index`, and the same alpha.
+
+## Release Notes (`v1.2.0`)
+
+- **Breaking change for library users:** `RenderRequest` and `RenderResult` have a new public field `list_cache` (`ListCacheMode` and `ListCacheStatus`). Existing struct literals must add `..RenderRequest::default()` (or `list_cache`).
+- **Added:** Persistent display-list cache (`.akort/design-cache/dl/`, `render --no-cache`, `list_cache` status reporting); `inspect-at` CLI command and `DesignEngine::inspect_at` API; typed source edits (`EditOp`, `patch_source`, `DesignEngine::apply_edits`) and narrow live display-list patching (`patch_display_list`, `LivePatch`).
+- **Changed:** Creating a split project (`import --split` writing a first `akdesign.toml`) now creates `<design-root>/.gitignore` with `.akort/`, or appends `.akort/` while preserving existing bytes intact. `DisplayListCacheStale` prints as `note:` in the CLI.
 
 ## Engineering & Security Guarantees
 

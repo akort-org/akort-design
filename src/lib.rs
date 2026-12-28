@@ -104,6 +104,124 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! ## Display-List Cache
+//!
+//! ```
+//! use akort_design::prelude::*;
+//!
+//! let dir = tempfile::tempdir()?;
+//! std::fs::write(
+//!     dir.path().join("badge.akdesign"),
+//!     r#"
+//! design "Cache Demo" version=1 {
+//!   artboard "Badge" id="badge" w=120 h=48 fill=#0f172a {
+//!     rect "Dot" id="dot" x=12 y=12 w=24 h=24 fill=#22c55e
+//!   }
+//! }
+//! "#,
+//! )?;
+//!
+//! let engine = DesignEngine::new(dir.path())?;
+//! let req = RenderRequest {
+//!     backend: RenderBackend::Cpu,
+//!     scale: 1.0,
+//!     ..RenderRequest::default()
+//! };
+//!
+//! let first = engine.render("badge.akdesign", Some("badge"), &req)?;
+//! assert_eq!(first.list_cache, ListCacheStatus::Stored);
+//!
+//! let second = engine.render("badge.akdesign", Some("badge"), &req)?;
+//! assert_eq!(second.list_cache, ListCacheStatus::Hit);
+//! assert_eq!(first.output.png_sha256, second.output.png_sha256);
+//!
+//! let uncached = engine.render(
+//!     "badge.akdesign",
+//!     Some("badge"),
+//!     &RenderRequest {
+//!         list_cache: ListCacheMode::Off,
+//!         ..req
+//!     },
+//! )?;
+//! assert_eq!(uncached.list_cache, ListCacheStatus::Off);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Inspect a Rendered Pixel
+//!
+//! ```
+//! use akort_design::prelude::*;
+//!
+//! let dir = tempfile::tempdir()?;
+//! std::fs::write(
+//!     dir.path().join("card.akdesign"),
+//!     r#"
+//! design "Inspect Demo" version=1 {
+//!   artboard "Card" id="card" w=160 h=80 fill=#0f172a {
+//!     rect "Accent" id="accent" x=20 y=20 w=40 h=40 fill=#3b82f6
+//!   }
+//! }
+//! "#,
+//! )?;
+//!
+//! let engine = DesignEngine::new(dir.path())?;
+//! let req = InspectRequest {
+//!     x: 32.0,
+//!     y: 32.0,
+//!     depth: InspectDepth::All,
+//!     pad_px: 12,
+//!     render: RenderRequest {
+//!         backend: RenderBackend::Cpu,
+//!         scale: 1.0,
+//!         ..RenderRequest::default()
+//!     },
+//! };
+//! let report = engine.inspect_at("card.akdesign", Some("card"), &req)?;
+//! assert_eq!(report.pixel, [32, 32]);
+//! assert_eq!(report.rgba, [0x3b, 0x82, 0xf6, 0xff]);
+//! assert_eq!(report.hits.first().map(|h| h.node_id.as_str()), Some("accent"));
+//! assert!(report.hits[0].element.is_some());
+//! assert!(report.context.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Apply Verified Source Edits
+//!
+//! ```
+//! use akort_design::prelude::*;
+//!
+//! let dir = tempfile::tempdir()?;
+//! let path = dir.path().join("banner.akdesign");
+//! std::fs::write(
+//!     &path,
+//!     r#"
+//! design "Edit Demo" version=1 {
+//!   artboard "Hero" id="hero" w=160 h=80 fill=#0f172a {
+//!     rect "Accent" id="accent" x=16 y=16 w=48 h=48 fill=#3b82f6
+//!   }
+//! }
+//! "#,
+//! )?;
+//!
+//! let engine = DesignEngine::new(dir.path())?;
+//! let outcome = engine.apply_edits(
+//!     "banner.akdesign",
+//!     &[EditOp::SetFill {
+//!         node: NodeId::new("accent"),
+//!         index: 0,
+//!         value: FillValue::Color(ColorRgba::from_hex("#ef4444").ok_or("bad hex")?),
+//!     }],
+//! )?;
+//! match outcome {
+//!     EditOutcome::Committed(report) => assert_eq!(report.applied_writes, 1),
+//!     EditOutcome::Refused { op, reason } => {
+//!         return Err(format!("op {op} refused: {reason}").into());
+//!     }
+//! }
+//! assert!(std::fs::read_to_string(&path)?.contains("#ef4444"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! ## Lint a Design
 //!
 //! ```

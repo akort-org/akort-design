@@ -15,9 +15,8 @@ use crate::ir::{
     link_target_missing, missing_link_targets, stored_paint_conflict,
 };
 use crate::kiwi::convert::{
-    RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
-    compile_fig_with_budget_and_limits, lost_thumbnails, missing_envelope, moved_components,
-    unused_in_slices,
+    RenderOnlyDocument, compile_fig_to_writer_with_diagnostics, compile_fig_with_diagnostics,
+    lost_thumbnails, missing_envelope, moved_components, unused_in_slices,
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -671,15 +670,14 @@ impl DesignEngine {
             doc,
             assets,
             prepared,
-            diagnostics,
+            mut diagnostics,
         } = self.prepare_fig_encoder_input(doc, opts, target)?;
         let cache_rel = cache_rel_path(cache_key);
-        write_cached_diagnostics(fs, cache_key, &diagnostics)?;
         let _write_buffer = budget.try_reserve(STREAM_CHUNK_BYTES)?;
         let mut encoded = None;
         fs.write_atomic_stream(&cache_rel, &mut |file| {
             let mut out = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
-            let stream = compile_fig_to_writer_with_budget_and_limits(
+            let (stream, export_diagnostics) = compile_fig_to_writer_with_diagnostics(
                 doc.as_ref(),
                 assets.as_asset_store(),
                 prepared.as_ref(),
@@ -689,6 +687,8 @@ impl DesignEngine {
             )?;
             out.flush()?;
             encoded = Some(stream);
+            extend_diagnostics_dedup(&mut diagnostics, export_diagnostics);
+            write_cached_diagnostics(fs, cache_key, &diagnostics)?;
             Ok(())
         })?;
         let encoded = encoded.ok_or_else(|| {
@@ -749,15 +749,16 @@ impl DesignEngine {
             doc,
             assets,
             prepared,
-            diagnostics,
+            mut diagnostics,
         } = self.prepare_fig_encoder_input(doc, opts, target)?;
-        let fig_bytes = compile_fig_with_budget_and_limits(
+        let (fig_bytes, export_diagnostics) = compile_fig_with_diagnostics(
             doc.as_ref(),
             assets.as_asset_store(),
             prepared.as_ref(),
             budget,
             limits,
         )?;
+        extend_diagnostics_dedup(&mut diagnostics, export_diagnostics);
         drop((prepared, assets, doc));
 
         if fig_bytes.len() > limits.max_fig_input_bytes {

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use tiny_skia::Path;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{ImportDiagnostics, NodeKind, NodeRecord, Stroke, VectorData};
+use crate::ir::{
+    CapabilityDiagnostic, DiagnosticList, ImportDiagnostics, NodeKind, NodeRecord, Stroke,
+    VectorData,
+};
 use crate::kiwi::schema_table::KiwiValue;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::record_strokes::all_subpaths_closed;
@@ -41,6 +44,7 @@ impl Windings<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn export_node_vector_geometry(
     nc: &mut BTreeMap<String, KiwiValue>,
     node: &NodeRecord,
@@ -49,6 +53,7 @@ pub(super) fn export_node_vector_geometry(
     out_sz: (f32, f32),
     budget: &RequestMemoryBudget,
     blobs: &mut BlobTable<'_>,
+    diagnostics: &mut DiagnosticList,
 ) -> DesignResult<()> {
     let settled;
     let vd = if vd.blob_numbers().all(|number| blobs.holds(number)) {
@@ -136,15 +141,29 @@ pub(super) fn export_node_vector_geometry(
             true,
             budget,
         )?;
+        for (code, message) in outcome.diagnostics {
+            diagnostics.push(CapabilityDiagnostic {
+                code: code.to_owned(),
+                node_id: Some(node.id.as_str().to_owned()),
+                message,
+            });
+        }
         let outlines = match outcome.plan {
             Some(VectorStrokePlan::VertexStyledArea(area)) => {
                 let mut commands = Vec::new();
                 push_path_segments(&mut commands, &area);
                 vec![wire_geom("NONZERO", blobs.intern(commands)?)]
             }
-            Some(VectorStrokePlan::Lines { cmds, paths }) => {
-                expand_vector_strokes(node, &cmds, &paths, stroke, outcome.closed, budget, blobs)?
-            }
+            Some(VectorStrokePlan::Lines { cmds, paths }) => expand_vector_strokes(
+                node,
+                &cmds,
+                &paths,
+                stroke,
+                outcome.closed,
+                budget,
+                blobs,
+                diagnostics,
+            )?,
             None => Vec::new(),
         };
         // An unfilled open path has no fill edge; Figma would paint fillGeometry as an area.
@@ -220,6 +239,7 @@ pub(super) fn export_node_vector_geometry(
                 closed,
                 budget,
                 blobs,
+                diagnostics,
             )?;
             if !sg.is_empty() {
                 ins(nc, "strokeGeometry", KiwiValue::Array(sg));
@@ -360,6 +380,7 @@ fn expand_vector_strokes(
     closed: bool,
     budget: &RequestMemoryBudget,
     blobs: &mut BlobTable<'_>,
+    diagnostics: &mut DiagnosticList,
 ) -> DesignResult<Vec<KiwiValue>> {
     if let Some(look) = node
         .stroke_look
@@ -372,6 +393,13 @@ fn expand_vector_strokes(
                 continue;
             };
             let outcome = stroke_look_outline(path, stroke, !closed, look, budget)?;
+            for (code, message) in outcome.diagnostics {
+                diagnostics.push(CapabilityDiagnostic {
+                    code: code.to_owned(),
+                    node_id: Some(node.id.as_str().to_owned()),
+                    message,
+                });
+            }
             match outcome.outline {
                 StrokeLookResult::Drawn(Some(area)) => {
                     let mut commands = Vec::new();

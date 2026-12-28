@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, Align, BooleanOp, CompiledGeometry, ConstraintAxis, FontFaceData, LayoutMode,
-    NodeId, NodeKind, NodeRecord, OccurrenceId, PreparedRenderData, PreservedFigData, SizingMode,
-    TEXT_LEVEL, TextGrowth, Transform2D, VariableType, WireGuid,
+    AkDesignDocument, Align, BooleanOp, CompiledGeometry, ConstraintAxis, DiagnosticList,
+    FontFaceData, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, PreparedRenderData,
+    PreservedFigData, SizingMode, TEXT_LEVEL, TextGrowth, Transform2D, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -99,6 +99,7 @@ pub(super) struct NodeExportState<'a, 'b, 'c> {
     pub(super) emitted_nodes: &'a mut BTreeSet<NodeId>,
     pub(super) grid_col_track_guids: &'a mut BTreeMap<NodeId, Vec<WireGuid>>,
     pub(super) grid_row_track_guids: &'a mut BTreeMap<NodeId, Vec<WireGuid>>,
+    pub(super) diagnostics: &'a mut DiagnosticList,
 }
 
 struct NodeStep<'a> {
@@ -746,7 +747,16 @@ fn export_one_node(
     export_node_layout_and_shapes(&mut nc, &step, container, raw_ref, c, s);
     emit_grid_child_align(&mut nc, node)?;
     if let Some(vd) = &node.vector {
-        export_node_vector_geometry(&mut nc, node, vd, raw_ref, (out_w, out_h), budget, s.blobs)?;
+        export_node_vector_geometry(
+            &mut nc,
+            node,
+            vd,
+            raw_ref,
+            (out_w, out_h),
+            budget,
+            s.blobs,
+            s.diagnostics,
+        )?;
     }
     if let Some(text) = &node.text {
         export_node_text_and_derived(

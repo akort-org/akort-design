@@ -321,3 +321,51 @@ fn stroke_seed_roundtrips_distinguishing_absent_zero_and_nonzero() {
         assert_eq!(seed_of(&imported, name), want, "fig import {name}");
     }
 }
+
+#[test]
+fn fig_build_and_render_carry_stroke_look_outline_diagnostics() {
+    use akort_design::engine::{DesignEngine, RenderRequest};
+
+    let src = r##"design "WaveDiag" version=1 {
+  page "Page" id="page" {
+    frame "Board" id="board" x=0 y=0 w=120 h=40 fill=#ffffff {
+      vector "small" id="small" x=10 y=10 w=96 h=20 stroke-path="M 0 10 L 96 10" {
+        stroke #000000 weight=0.25 align=center
+        dynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0
+      }
+    }
+  }
+}
+"##;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("design.akdesign"), src).unwrap();
+    let engine = DesignEngine::new(dir.path()).unwrap();
+
+    let (_, build_diags) = engine
+        .compile_to_fig_reported("design.akdesign", None, None)
+        .unwrap();
+    assert!(
+        build_diags
+            .iter()
+            .any(|d| d.code == "WaveringStrokeApproximated" && d.message.contains("0.40")),
+        "expected WaveringStrokeApproximated in .fig build result, got {:?}",
+        build_diags
+    );
+
+    let req = RenderRequest {
+        scale: 1.0,
+        ..RenderRequest::default()
+    };
+    let rendered = engine
+        .render("design.akdesign", Some("board"), &req)
+        .unwrap();
+    assert!(
+        rendered
+            .output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "WaveringStrokeApproximated" && d.message.contains("0.40")),
+        "expected WaveringStrokeApproximated in PNG render through built .fig, got {:?}",
+        rendered.output.diagnostics
+    );
+}

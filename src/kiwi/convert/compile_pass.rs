@@ -4,9 +4,9 @@ use std::io::Write;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, AssetStore, CompactWireStore, DocumentColorProfile, ImportDiagnostics,
-    LayoutMode, NodeId, PageMeta, PluginDataRecord, PreparedRenderData, PreservedFigData,
-    Transform2D, VariableType, WireByteRange, WireGuid,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompactWireStore, DiagnosticList,
+    DocumentColorProfile, ImportDiagnostics, LayoutMode, NodeId, PageMeta, PluginDataRecord,
+    PreparedRenderData, PreservedFigData, Transform2D, VariableType, WireByteRange, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, encode_field_with_budget,
@@ -544,9 +544,22 @@ pub fn compile_fig_with_budget_and_limits(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<u8>> {
+    Ok(compile_fig_with_diagnostics(doc, assets, prepared, budget, limits)?.0)
+}
+
+pub(crate) fn compile_fig_with_diagnostics(
+    doc: &AkDesignDocument,
+    assets: &AssetStore,
+    prepared: Option<&PreparedRenderData>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(Vec<u8>, Vec<CapabilityDiagnostic>)> {
     let l = limits.clamped_to_hard_ceilings();
     let eff = budget.with_effective_cap(l.max_peak_request_bytes);
-    compile_fig_inner(doc, assets, prepared, &eff, &l)
+    let mut diagnostics = DiagnosticList::default();
+    let message = compile_message(doc, assets, prepared, &eff, &l, &mut diagnostics)?;
+    let bytes = pack_fig_to_vec(doc, assets, message, &eff, &l)?;
+    Ok((bytes, diagnostics.into_vec()))
 }
 
 /// Writes the same archive as `compile_fig_with_budget_and_limits`, without holding media in memory.
@@ -558,10 +571,23 @@ pub fn compile_fig_to_writer_with_budget_and_limits(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<CompiledFigStream> {
+    Ok(compile_fig_to_writer_with_diagnostics(doc, assets, prepared, out, budget, limits)?.0)
+}
+
+pub(crate) fn compile_fig_to_writer_with_diagnostics(
+    doc: &AkDesignDocument,
+    assets: &AssetStore,
+    prepared: Option<&PreparedRenderData>,
+    out: &mut dyn Write,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(CompiledFigStream, Vec<CapabilityDiagnostic>)> {
     let l = limits.clamped_to_hard_ceilings();
     let eff = budget.with_effective_cap(l.max_peak_request_bytes);
-    let message = compile_message(doc, assets, prepared, &eff, &l)?;
-    pack_fig_to_writer(doc, assets, message, out, &eff, &l)
+    let mut diagnostics = DiagnosticList::default();
+    let message = compile_message(doc, assets, prepared, &eff, &l, &mut diagnostics)?;
+    let stream = pack_fig_to_writer(doc, assets, message, out, &eff, &l)?;
+    Ok((stream, diagnostics.into_vec()))
 }
 
 fn compile_fig_inner(
@@ -571,7 +597,8 @@ fn compile_fig_inner(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<u8>> {
-    let message = compile_message(doc, assets, prepared, budget, limits)?;
+    let mut diagnostics = DiagnosticList::default();
+    let message = compile_message(doc, assets, prepared, budget, limits, &mut diagnostics)?;
     pack_fig_to_vec(doc, assets, message, budget, limits)
 }
 
@@ -582,6 +609,7 @@ fn compile_message(
     prepared: Option<&PreparedRenderData>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
+    diagnostics: &mut DiagnosticList,
 ) -> DesignResult<CompiledMessage> {
     let preserved = doc.preserved.as_deref();
     let owned_schema = preserved
@@ -813,6 +841,7 @@ fn compile_message(
         emitted_nodes: &mut emitted_nodes,
         grid_col_track_guids: &mut grid_col_track_guids,
         grid_row_track_guids: &mut grid_row_track_guids,
+        diagnostics,
     };
     for (page_idx, page) in effective_pages.iter().enumerate() {
         let pg = page_to_g[&page.id];

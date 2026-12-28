@@ -48,6 +48,9 @@ pub use compile_pass::{
     compile_fig, compile_fig_to_writer_with_budget_and_limits, compile_fig_with_budget,
     compile_fig_with_budget_and_limits, compile_fig_with_limits,
 };
+pub(crate) use compile_pass::{
+    compile_fig_to_writer_with_diagnostics, compile_fig_with_diagnostics,
+};
 pub use geometry::{
     DecodedVectorNetwork, decode_commands_blob, decode_commands_blob_with_budget,
     decode_vector_network_blob, decode_vector_network_blob_with_budget,

@@ -139,3 +139,52 @@ fn a_font_loaded_late_counts_like_one_loaded_first() {
         "the fonts must differ, or this shows nothing"
     );
 }
+
+#[test]
+fn runtime_loaded_monospace_face_refreshes_monospace_index_and_keeps_face_ids() {
+    use crate::traits::TextShaper as _;
+
+    let shaper = CosmicTextShaper::from_font_bytes_only(vec![INTER_FONT_TTF.to_vec()]);
+    let inter_ids: Vec<(String, cosmic_text::fontdb::ID)> = {
+        let state = shaper.state.lock().unwrap();
+        state
+            .db_id_by_face_id
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    };
+    assert!(!inter_ids.is_empty());
+
+    let mono_face_ids = shaper
+        .try_load_font_bytes(JETBRAINS_MONO_FONT_TTF.to_vec())
+        .unwrap();
+    assert!(!mono_face_ids.is_empty());
+
+    {
+        let state = shaper.state.lock().unwrap();
+        assert_eq!(state.font_system.locale(), "en-US");
+        for (face_id, db_id) in &inter_ids {
+            assert_eq!(state.db_id_by_face_id.get(face_id), Some(db_id));
+            assert!(state.faces_by_db_id.contains_key(db_id));
+        }
+        for face_id in &mono_face_ids {
+            let db_id = *state
+                .db_id_by_face_id
+                .get(face_id)
+                .expect("runtime face registered");
+            let face_info = state.font_system.db().face(db_id).expect("face in db");
+            assert!(face_info.monospaced, "JetBrains Mono must be monospaced");
+            assert!(
+                state.font_system.is_monospace(db_id),
+                "FontSystem monospace index must include runtime-loaded monospace face {face_id}"
+            );
+        }
+    }
+
+    for (face_id, _) in &inter_ids {
+        assert!(shaper.font_face(face_id).is_some(), "kept {face_id}");
+    }
+    for face_id in &mono_face_ids {
+        assert!(shaper.font_face(face_id).is_some(), "loaded {face_id}");
+    }
+}

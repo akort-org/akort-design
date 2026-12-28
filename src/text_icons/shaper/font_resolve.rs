@@ -219,6 +219,12 @@ impl ShaperState {
         self.font_generation = next_generation;
         // A style may have been measured with the face that stood in for this one.
         self.line_heights.clear();
+        // Rebuild FontSystem over the updated DB so its monospace index and internal caches stay current.
+        let placeholder =
+            FontSystem::new_with_locale_and_db(String::new(), fontdb::Database::new());
+        let (locale, db) =
+            std::mem::replace(&mut self.font_system, placeholder).into_locale_and_db();
+        self.font_system = FontSystem::new_with_locale_and_db(locale, db);
     }
 
     fn register_all_faces(&mut self) {

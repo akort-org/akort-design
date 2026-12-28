@@ -194,6 +194,7 @@ fn codec_nodes_and_skippable_details_round_trip() {
         facts: NodeFacts {
             occurrence_id: OccurrenceId::new("root"),
             node_id: NodeId::new("1:1"),
+            kind: NodeKind::Icon,
             transform: Transform2D::identity(),
             size: [20.0, 20.0],
             scene_bounds: [0.0, 0.0, 20.0, 20.0],
@@ -204,6 +205,7 @@ fn codec_nodes_and_skippable_details_round_trip() {
         facts: NodeFacts {
             occurrence_id: OccurrenceId::new("root/inlined"),
             node_id: NodeId::new("1:2"),
+            kind: NodeKind::Rectangle,
             transform: Transform2D::identity(),
             size: [10.0, 10.0],
             scene_bounds: [5.0, 5.0, 15.0, 15.0],

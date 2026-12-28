@@ -609,7 +609,7 @@ fn decode_typography_details(
     })
 }
 
-fn write_node_kind(out: &mut Writer<'_>, kind: NodeKind) -> Result<(), ListEncodeError> {
+pub(super) fn write_node_kind(out: &mut Writer<'_>, kind: NodeKind) -> Result<(), ListEncodeError> {
     let tag = match kind {
         NodeKind::Document => 0,
         NodeKind::Canvas => 1,
@@ -636,7 +636,7 @@ fn write_node_kind(out: &mut Writer<'_>, kind: NodeKind) -> Result<(), ListEncod
     out.write_u8(tag)
 }
 
-fn read_node_kind(r: &mut Reader<'_>) -> Result<NodeKind, ListDecodeError> {
+pub(super) fn read_node_kind(r: &mut Reader<'_>) -> Result<NodeKind, ListDecodeError> {
     let at = r.pos();
     match r.read_u8()? {
         0 => Ok(NodeKind::Document),

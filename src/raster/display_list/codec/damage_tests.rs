@@ -605,6 +605,7 @@ fn codec_shared_pattern_dag_and_validation_invariants() {
         facts: NodeFacts {
             occurrence_id: crate::ir::OccurrenceId::new("a"),
             node_id: crate::ir::NodeId::new("1:1"),
+            kind: crate::ir::NodeKind::Frame,
             transform: Transform2D::identity(),
             size: [4.0, 4.0],
             scene_bounds: [0.0, 0.0, 4.0, 4.0],

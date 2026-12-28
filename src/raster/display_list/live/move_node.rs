@@ -51,6 +51,13 @@ pub(super) fn plan_move(
     if ctx.target_idx == ctx.root_idx || resolved.viewport.is_some() {
         return Err(RebuildReason::PlacedByLayout);
     }
+    // Without a clip the crop of the picture follows what the root holds; no other edit moves that.
+    let root_row = &list.nodes()[ctx.root_idx];
+    let root_occ = resolve_occurrence(doc, resolved, &root_row.occurrence_id, &root_row.node_id)
+        .ok_or(RebuildReason::UnprovenScene)?;
+    if !root_occ.node.clips_content {
+        return Err(RebuildReason::UnprovenScene);
+    }
     let target_row = &list.nodes()[ctx.target_idx];
     check_move_target_placement(ctx.raw_target, &ctx.target_occ.node, target_row, resolved)?;
 

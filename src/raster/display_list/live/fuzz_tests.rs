@@ -112,6 +112,18 @@ fn live_randomised_edits_over_all_test_akdesign_files() {
     .expect("parse sample")
     .document;
     docs.push(("parsed_clipped_sample".to_owned(), parsed_sample));
+    let open_source = PARSED_CLIPPED_AKDESIGN
+        .replace(" clip=true", "")
+        .replace("x=68 y=12 w=40", "x=100 y=70 w=60");
+    let open_sample = parse_source(
+        &open_source,
+        Some("open_sample.akdesign"),
+        ParseMode::Strict,
+    )
+    .expect("parse open sample")
+    .document;
+    let open_idx = docs.len();
+    docs.push(("parsed_open_sample".to_owned(), open_sample));
     docs.push(("synthetic_rich_origin_0".to_owned(), rich_scene([0.0, 0.0])));
     docs.push((
         "synthetic_rich_origin_offset".to_owned(),
@@ -123,6 +135,7 @@ fn live_randomised_edits_over_all_test_akdesign_files() {
     let mut applied_from_files = 0usize;
     let mut applied_by_op = [0usize; 3];
     let mut rebuild_total = 0usize;
+    let mut applied_open = [0usize; 3];
 
     for (doc_idx, (_label, doc)) in docs.iter().enumerate() {
         let is_file_doc = doc_idx < loaded_files;
@@ -208,6 +221,9 @@ fn live_randomised_edits_over_all_test_akdesign_files() {
                         }
                         if let Some(k) = kind_idx {
                             applied_by_op[k] += 1;
+                            if doc_idx == open_idx {
+                                applied_open[k] += 1;
+                            }
                         }
                     }
                     LivePatch::NeedsFullRebuild(_) => {
@@ -229,6 +245,9 @@ fn live_randomised_edits_over_all_test_akdesign_files() {
         applied_by_op[2],
         rebuild_total
     );
+    eprintln!("live_randomised: without a root clip {applied_open:?}");
+    assert_eq!(applied_open[0], 0, "a move can change an open crop");
+    assert!(applied_open[1] > 0 && applied_open[2] > 0);
     assert!(
         applied_total > 0,
         "expected Applied edits in randomised run"

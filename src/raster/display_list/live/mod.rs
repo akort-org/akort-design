@@ -296,7 +296,7 @@ fn check_scene(
 
     let root_occ = resolve_occurrence(doc, resolved, &root_row.occurrence_id, &root_row.node_id)
         .ok_or(RebuildReason::UnprovenScene)?;
-    if root_occ.node.kind != NodeKind::Frame || !root_occ.node.clips_content {
+    if root_occ.node.kind != NodeKind::Frame {
         return Err(RebuildReason::UnprovenScene);
     }
 

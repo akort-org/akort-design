@@ -1,6 +1,8 @@
 //! Encoding and decoding of node provenance marks and the skippable node-details section.
 
-use super::node_details::{decode_node_details, encode_node_details};
+use super::node_details::{
+    decode_node_details, encode_node_details, read_node_kind, write_node_kind,
+};
 use super::wire::{Reader, Writer, read_transform, write_transform};
 use super::{ListDecodeError, ListEncodeError};
 use crate::error::DesignError;
@@ -441,6 +443,7 @@ fn write_node_facts(out: &mut Writer<'_>, row: &NodeProvenance) -> Result<(), Li
     let NodeProvenance {
         occurrence_id,
         node_id,
+        kind,
         parent: _,
         commands: _,
         is_inlined: _,
@@ -451,6 +454,7 @@ fn write_node_facts(out: &mut Writer<'_>, row: &NodeProvenance) -> Result<(), Li
     } = row;
     out.write_str(occurrence_id.as_str())?;
     out.write_str(node_id.as_str())?;
+    write_node_kind(out, *kind)?;
     write_transform(out, transform)?;
     out.write_f32_2(*size)?;
     out.write_f32_4(*scene_bounds)
@@ -463,6 +467,7 @@ fn read_marked_node(
 ) -> Result<MarkedNode, ListDecodeError> {
     let occ = read_meta_string(r, metadata, res)?;
     let node = read_meta_string(r, metadata, res)?;
+    let kind = read_node_kind(r)?;
     let transform = read_transform(r)?;
     let size = r.read_f32_2()?;
     let scene_bounds = r.read_f32_4()?;
@@ -470,6 +475,7 @@ fn read_marked_node(
         facts: NodeFacts {
             occurrence_id: OccurrenceId::new(occ),
             node_id: NodeId::new(node),
+            kind,
             transform,
             size,
             scene_bounds,

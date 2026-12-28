@@ -10,6 +10,7 @@ use super::Parser;
 use super::primitives::{
     is_node_keyword, parse_blend_mode, parse_mask_kind, parse_node_keyword, token_desc,
 };
+use super::syntax::{AttrSyntax, FillSyntax, NodeSyntax, OverrideSyntax};
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_page_block(&mut self) -> DesignResult<()> {
@@ -75,17 +76,22 @@ impl<'a> Parser<'a> {
     ) -> DesignResult<NodeId> {
         self.enter_depth()?;
         let res = (|| {
-            let (mut node, start_tok) = self.parse_node_header(parent, order_idx, slot_name)?;
+            let (mut node, start_tok, mut node_syntax) =
+                self.parse_node_header(parent, order_idx, slot_name)?;
 
             if self.peek().kind == TokenKind::LBrace {
+                let body_start = self.peek().start_byte;
                 self.advance();
-                self.parse_node_body(&mut node)?;
-                self.expect_token(TokenKind::RBrace, "`}`")?;
+                self.parse_node_body(&mut node, node_syntax.as_mut())?;
+                let rbrace_end = self.expect_token(TokenKind::RBrace, "`}`")?.end_byte;
+                if let Some(ns) = &mut node_syntax {
+                    ns.body = Some(body_start..rbrace_end);
+                }
             }
 
             self.check_list(&node, &start_tok)?;
             self.check_slice(&node, &start_tok)?;
-            Ok(self.finish_node(node, start_tok))
+            Ok(self.finish_node(node, start_tok, node_syntax))
         })();
         self.leave_depth();
         res
@@ -131,8 +137,12 @@ impl<'a> Parser<'a> {
         parent: Option<NodeId>,
         order_idx: usize,
         slot_name: Option<String>,
-    ) -> DesignResult<(Box<NodeRecord>, Token)> {
+    ) -> DesignResult<(Box<NodeRecord>, Token, Option<NodeSyntax>)> {
         let start_tok = self.peek().clone();
+        let mut node_syntax = self
+            .syntax
+            .is_some()
+            .then(|| NodeSyntax::new(start_tok.start_byte));
         let kw = self.expect_ident("node keyword")?;
         let (kind, is_artboard) = parse_node_keyword(&kw).ok_or_else(|| {
             self.error_at(&start_tok, format!("unknown node keyword `{kw}`"), None)
@@ -213,10 +223,38 @@ impl<'a> Parser<'a> {
             if key == "id" {
                 let id_tok = self.peek().clone();
                 let val = self.expect_string("node id")?;
+                if let Some(ns) = &mut node_syntax {
+                    ns.attrs.push(AttrSyntax {
+                        key,
+                        value: id_tok.start_byte..id_tok.end_byte,
+                        is_token: false,
+                    });
+                }
                 explicit_id = Some((val, id_tok));
+            } else if let Some(ns) = &mut node_syntax {
+                let val_start = self.peek().start_byte;
+                let is_token = matches!(self.peek().kind, TokenKind::TokenRef(_));
+                let fills_before = node.fills.len();
+                self.apply_node_attr(&mut node, &key, &key_tok)?;
+                let val_range = val_start..self.prev_end_byte();
+                ns.attrs.push(AttrSyntax {
+                    key,
+                    value: val_range.clone(),
+                    is_token,
+                });
+                if node.fills.len() > fills_before {
+                    ns.fills.push(FillSyntax {
+                        color: Some(val_range),
+                        is_token,
+                    });
+                }
             } else {
                 self.apply_node_attr(&mut node, &key, &key_tok)?;
             }
+        }
+
+        if let Some(ns) = &mut node_syntax {
+            ns.header_end = self.prev_end_byte();
         }
 
         if let Some(link) = self.take_link(None)?
@@ -229,14 +267,32 @@ impl<'a> Parser<'a> {
         node.id = node_id;
         node.source_id = source_id;
 
-        Ok((node, start_tok))
+        Ok((node, start_tok, node_syntax))
     }
 
     #[inline(never)]
-    fn finish_node(&mut self, node: Box<NodeRecord>, start_tok: Token) -> NodeId {
+    fn finish_node(
+        &mut self,
+        node: Box<NodeRecord>,
+        start_tok: Token,
+        node_syntax: Option<NodeSyntax>,
+    ) -> NodeId {
         let node_id = node.id.clone();
-        self.spans
-            .insert(node_id.clone(), self.span_from(&start_tok));
+        let end_byte = self.prev_end_byte();
+        if let (Some(syntax), Some(mut ns)) = (&mut self.syntax, node_syntax) {
+            ns.span = start_tok.start_byte..end_byte;
+            syntax.nodes.insert(node_id.clone(), ns);
+        }
+        self.spans.insert(
+            node_id.clone(),
+            SourceSpan {
+                file: self.file.clone().unwrap_or_default(),
+                start_byte: start_tok.start_byte,
+                end_byte,
+                line: start_tok.line,
+                col: start_tok.col,
+            },
+        );
         self.doc.nodes.insert(node_id.clone(), *node);
         node_id
     }
@@ -251,7 +307,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_node_body(&mut self, node: &mut NodeRecord) -> DesignResult<()> {
+    fn parse_node_body(
+        &mut self,
+        node: &mut NodeRecord,
+        mut node_syntax: Option<&mut NodeSyntax>,
+    ) -> DesignResult<()> {
         let node_id = node.id.clone();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             let dtok = self.peek().clone();
@@ -305,7 +365,7 @@ impl<'a> Parser<'a> {
                 let child_id = self.parse_node(Some(node_id.clone()), idx, None)?;
                 node.children.push(child_id);
             } else {
-                self.parse_node_directive(node, &kw, &dtok)?;
+                self.parse_node_directive(node, &kw, &dtok, node_syntax.as_deref_mut())?;
             }
         }
         Ok(())
@@ -317,12 +377,20 @@ impl<'a> Parser<'a> {
         node: &mut NodeRecord,
         kw: &str,
         dtok: &Token,
+        node_syntax: Option<&mut NodeSyntax>,
     ) -> DesignResult<()> {
         match kw {
             "fill" => {
                 self.advance();
-                let paint = self.parse_paint_body()?;
-                node.fills.push(paint);
+                if let Some(ns) = node_syntax {
+                    let mut fill_syn = FillSyntax::default();
+                    let paint = self.parse_paint_body(Some(&mut fill_syn))?;
+                    ns.fills.push(fill_syn);
+                    node.fills.push(paint);
+                } else {
+                    let paint = self.parse_paint_body(None)?;
+                    node.fills.push(paint);
+                }
             }
             "stroke" => {
                 self.advance();
@@ -384,6 +452,7 @@ impl<'a> Parser<'a> {
                 if self.peek().kind == TokenKind::Eq {
                     self.advance();
                 }
+                let val_start = self.peek().start_byte;
                 let tok_name = match &self.peek().kind {
                     TokenKind::TokenRef(t) => {
                         let t = t.clone();
@@ -404,6 +473,14 @@ impl<'a> Parser<'a> {
                         ));
                     }
                 };
+                let val_end = self.prev_end_byte();
+                if let Some(ns) = node_syntax {
+                    ns.attrs.push(AttrSyntax {
+                        key: format!("bind:{field}"),
+                        value: val_start..val_end,
+                        is_token: true,
+                    });
+                }
                 if field == "text.color"
                     && let Some(text) = &mut node.text
                     && text.default_style.color_token.is_none()
@@ -454,8 +531,15 @@ impl<'a> Parser<'a> {
             }
             "override" => {
                 self.advance();
-                let ov = self.parse_instance_override()?;
-                node.instance_overrides.push(ov);
+                if let Some(ns) = node_syntax {
+                    let mut ov_syn = OverrideSyntax::default();
+                    let ov = self.parse_instance_override(Some(&mut ov_syn))?;
+                    ns.overrides.push(ov_syn);
+                    node.instance_overrides.push(ov);
+                } else {
+                    let ov = self.parse_instance_override(None)?;
+                    node.instance_overrides.push(ov);
+                }
             }
             "span" => {
                 self.advance();

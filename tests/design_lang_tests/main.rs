@@ -9,6 +9,7 @@ mod limits_regressions;
 mod line_height;
 mod nodes_paints;
 mod proportions;
+mod syntax_map;
 mod text_links;
 mod text_lists;
 mod token_semantics;

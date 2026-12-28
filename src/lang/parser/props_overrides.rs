@@ -10,6 +10,7 @@ use crate::lang::lexer::TokenKind;
 
 use super::Parser;
 use super::primitives::token_desc;
+use super::syntax::OverrideSyntax;
 
 const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, lock-ratio, aspect-ratio, layout-guides, export, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list, link, link-to, link-new-tab";
 
@@ -66,13 +67,22 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(super) fn parse_instance_override(&mut self) -> DesignResult<InstanceOverride> {
+    pub(super) fn parse_instance_override(
+        &mut self,
+        override_syntax: Option<&mut OverrideSyntax>,
+    ) -> DesignResult<InstanceOverride> {
         let start_tok = self.peek().clone();
         let target_path = self.expect_ident_or_string("override target path")?;
 
         if self.peek().kind == TokenKind::Eq {
             self.advance();
+            let val_start = self.peek().start_byte;
             let val = self.parse_property_value()?;
+            if let Some(ov_syn) = override_syntax {
+                ov_syn.target_path = target_path.clone();
+                ov_syn.key = None;
+                ov_syn.value = Some(val_start..self.prev_end_byte());
+            }
             return Ok(InstanceOverride {
                 target_path,
                 value: OverrideValue::Property(val),
@@ -80,6 +90,7 @@ impl<'a> Parser<'a> {
         }
 
         if self.peek().kind == TokenKind::LBrace {
+            let block_start = self.peek().start_byte;
             self.advance();
             self.enter_depth()?;
             let mut paints = Vec::new();
@@ -93,10 +104,15 @@ impl<'a> Parser<'a> {
                         None,
                     ));
                 }
-                paints.push(self.parse_paint_body()?);
+                paints.push(self.parse_paint_body(None)?);
             }
             self.leave_depth();
-            self.expect_token(TokenKind::RBrace, "`}`")?;
+            let rbrace_end = self.expect_token(TokenKind::RBrace, "`}`")?.end_byte;
+            if let Some(ov_syn) = override_syntax {
+                ov_syn.target_path = target_path.clone();
+                ov_syn.key = None;
+                ov_syn.value = Some(block_start..rbrace_end);
+            }
             return Ok(InstanceOverride {
                 target_path,
                 value: OverrideValue::Fills(paints),
@@ -107,6 +123,7 @@ impl<'a> Parser<'a> {
             && self.peek_at(1).kind == TokenKind::LBrace
         {
             self.advance();
+            let block_start = self.peek().start_byte;
             self.advance();
             self.enter_depth()?;
             let mut paints = Vec::new();
@@ -122,10 +139,15 @@ impl<'a> Parser<'a> {
                         None,
                     ));
                 }
-                paints.push(self.parse_paint_body()?);
+                paints.push(self.parse_paint_body(None)?);
             }
             self.leave_depth();
-            self.expect_token(TokenKind::RBrace, "`}`")?;
+            let rbrace_end = self.expect_token(TokenKind::RBrace, "`}`")?.end_byte;
+            if let Some(ov_syn) = override_syntax {
+                ov_syn.target_path = target_path.clone();
+                ov_syn.key = Some("stroke-paints".to_owned());
+                ov_syn.value = Some(block_start..rbrace_end);
+            }
             return Ok(InstanceOverride {
                 target_path,
                 value: OverrideValue::StrokePaints(paints),
@@ -136,7 +158,13 @@ impl<'a> Parser<'a> {
             && self.peek_at(1).kind == TokenKind::LBrace
         {
             self.advance();
+            let block_start = self.peek().start_byte;
             let layer = self.parse_layer_override()?;
+            if let Some(ov_syn) = override_syntax {
+                ov_syn.target_path = target_path.clone();
+                ov_syn.key = Some("layer".to_owned());
+                ov_syn.value = Some(block_start..self.prev_end_byte());
+            }
             return Ok(InstanceOverride {
                 target_path,
                 value: OverrideValue::Layer(Box::new(layer)),
@@ -154,6 +182,7 @@ impl<'a> Parser<'a> {
         let key_tok = self.advance().clone();
         let key = self.expect_ident_str(&key_tok)?;
         self.expect_token(TokenKind::Eq, "`=`")?;
+        let val_start = self.peek().start_byte;
         let value = match key.as_str() {
             "text" => OverrideValue::Text(self.expect_string("override text")?),
             "icon" => OverrideValue::Icon(self.expect_string("override icon")?),
@@ -195,6 +224,12 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
+
+        if let Some(ov_syn) = override_syntax {
+            ov_syn.target_path = target_path.clone();
+            ov_syn.key = Some(key);
+            ov_syn.value = Some(val_start..self.prev_end_byte());
+        }
 
         Ok(InstanceOverride { target_path, value })
     }

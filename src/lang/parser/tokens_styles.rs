@@ -10,6 +10,7 @@ use crate::lang::lexer::TokenKind;
 
 use super::Parser;
 use super::primitives::token_desc;
+use super::syntax::TokenSyntax;
 
 struct ThemeOverrideEntry {
     var_type: Option<VariableType>,
@@ -97,10 +98,19 @@ impl<'a> Parser<'a> {
             let var_name = self.expect_ident_or_string("token name")?;
 
             let mut values_by_mode = BTreeMap::new();
+            let mut default_range = None;
+            let mut mode_ranges = BTreeMap::new();
             if self.peek().kind == TokenKind::Eq {
                 self.advance();
-                let default_val = self.parse_variable_value(var_type, &name)?;
-                values_by_mode.insert(default_mode.clone(), default_val);
+                if self.syntax.is_some() {
+                    let val_start = self.peek().start_byte;
+                    let default_val = self.parse_variable_value(var_type, &name)?;
+                    default_range = Some(val_start..self.prev_end_byte());
+                    values_by_mode.insert(default_mode.clone(), default_val);
+                } else {
+                    let default_val = self.parse_variable_value(var_type, &name)?;
+                    values_by_mode.insert(default_mode.clone(), default_val);
+                }
             }
             let mut description = None;
             let mut usage = None;
@@ -119,8 +129,28 @@ impl<'a> Parser<'a> {
                             name: mode_key.clone(),
                         });
                     }
-                    let val = self.parse_variable_value(var_type, &name)?;
-                    values_by_mode.insert(mode_key, val);
+                    if self.syntax.is_some() {
+                        let val_start = self.peek().start_byte;
+                        let val = self.parse_variable_value(var_type, &name)?;
+                        mode_ranges.insert(mode_key.clone(), val_start..self.prev_end_byte());
+                        values_by_mode.insert(mode_key, val);
+                    } else {
+                        let val = self.parse_variable_value(var_type, &name)?;
+                        values_by_mode.insert(mode_key, val);
+                    }
+                }
+            }
+
+            if self.syntax.is_some() {
+                let end = self.prev_end_byte();
+                if let Some(syntax) = &mut self.syntax {
+                    syntax.tokens.push(TokenSyntax {
+                        collection: name.clone(),
+                        name: var_name.clone(),
+                        default: default_range,
+                        modes: mode_ranges,
+                        end,
+                    });
                 }
             }
 
@@ -206,9 +236,23 @@ impl<'a> Parser<'a> {
             if self.is_ident_or_string_attr_start() {
                 let name = self.expect_ident_or_string("token name")?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
+                let val_start = self.peek().start_byte;
                 let value = self.parse_untyped_variable_value(&col_name)?;
+                let val_end = self.prev_end_byte();
                 let description = self.parse_optional_theme_description()?;
                 let usage = self.parse_optional_theme_usage()?;
+                if self.syntax.is_some() {
+                    let end = self.prev_end_byte();
+                    if let Some(syntax) = &mut self.syntax {
+                        syntax.tokens.push(TokenSyntax {
+                            collection: col_name.clone(),
+                            name: name.clone(),
+                            default: None,
+                            modes: BTreeMap::from([(mode_name.clone(), val_start..val_end)]),
+                            end,
+                        });
+                    }
+                }
                 entries.push(ThemeOverrideEntry {
                     var_type: None,
                     semantic: None,
@@ -229,9 +273,23 @@ impl<'a> Parser<'a> {
                 })?;
                 let name = self.expect_ident_or_string("token name")?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
+                let val_start = self.peek().start_byte;
                 let value = self.parse_variable_value(var_type, &col_name)?;
+                let val_end = self.prev_end_byte();
                 let description = self.parse_optional_theme_description()?;
                 let usage = self.parse_optional_theme_usage()?;
+                if self.syntax.is_some() {
+                    let end = self.prev_end_byte();
+                    if let Some(syntax) = &mut self.syntax {
+                        syntax.tokens.push(TokenSyntax {
+                            collection: col_name.clone(),
+                            name: name.clone(),
+                            default: None,
+                            modes: BTreeMap::from([(mode_name.clone(), val_start..val_end)]),
+                            end,
+                        });
+                    }
+                }
                 entries.push(ThemeOverrideEntry {
                     var_type: Some(var_type),
                     semantic,
@@ -503,7 +561,7 @@ impl<'a> Parser<'a> {
                                     None,
                                 ));
                             }
-                            style.paints.push(self.parse_paint_body()?);
+                            style.paints.push(self.parse_paint_body(None)?);
                         }
                         self.leave_depth();
                         self.expect_token(TokenKind::RBrace, "`}`")?;

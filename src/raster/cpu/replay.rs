@@ -19,7 +19,9 @@ use crate::raster::hairline::{hairline_coverage, hairline_opacity, hairline_outl
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint::is_custom_blend_mode;
 use crate::raster::push_diagnostic_dedup_into;
-use crate::raster::raster_shadow::{ShadowImageMasks, has_lattice, image_shadow_approximated};
+use crate::raster::raster_shadow::{
+    ShadowImageMasks, has_lattice, has_shadow_spread, image_shadow_approximated,
+};
 
 use super::compositing::SurfaceStack;
 use super::effects::{
@@ -792,7 +794,9 @@ impl CpuTinySkiaBackend<'_> {
             ..spec
         };
         let sources = [cast, own].map(ShadowSource::Path);
-        let skip_closed_form = !images.is_empty() && spec.spread == 0.0 && has_lattice(spec.radius);
+        let skip_closed_form = !images.is_empty()
+            && !has_shadow_spread(source, spec.spread)
+            && has_lattice(spec.radius);
         if !skip_closed_form
             && let EffectSource::RoundRect {
                 rect,

@@ -261,6 +261,106 @@ fn fully_clear_gradient_above_fading_gradient_does_not_suppress_fading_shadow() 
 }
 
 #[test]
+fn spread_shadow_on_unequal_radii_transparent_image_emits_approximation_diagnostic() {
+    use crate::raster::coverage::Passes;
+    use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
+    use crate::traits::AssetLookup;
+    use tiny_skia::{Pixmap, Transform};
+
+    struct MemAssets {
+        half: Vec<u8>,
+        opaque: Vec<u8>,
+    }
+    impl AssetLookup for MemAssets {
+        fn get_asset(&self, hash: &str) -> Option<&[u8]> {
+            match hash {
+                "half" => Some(&self.half),
+                "opaque" => Some(&self.opaque),
+                _ => None,
+            }
+        }
+    }
+    let encode_png = |alpha_left: u8| {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 8, 8);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        let mut data = Vec::with_capacity(8 * 8 * 4);
+        for _ in 0..8 {
+            for x in 0..8 {
+                let a = if x < 4 { alpha_left } else { 255 };
+                data.extend_from_slice(&[200, 40, 40, a]);
+            }
+        }
+        w.write_image_data(&data).unwrap();
+        drop(w);
+        out
+    };
+    let assets = MemAssets {
+        half: encode_png(0),
+        opaque: encode_png(255),
+    };
+
+    let run = |hash: &str| {
+        let mut rect = shadowed(NodeKind::RoundedRectangle, &[]);
+        rect.corner_radii = CornerRadii {
+            top_left: 4.0,
+            top_right: 12.0,
+            bottom_right: 4.0,
+            bottom_left: 12.0,
+        };
+        rect.fills = vec![Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Image {
+                asset_hash: hash.to_owned(),
+                scale_mode: ImageScaleMode::Fill,
+                image_transform: None,
+                scaling_factor: 1.0,
+                rotation: 0.0,
+                filters: None,
+            },
+        }];
+        rect.effects = vec![drop_shadow(8.0, 4.0)];
+        let list = record(vec![rect]);
+        assert!(
+            matches!(sources(&list)[0].0, EffectSource::SpreadPath { .. }),
+            "unequal radii with spread 4 must record SpreadPath"
+        );
+        let mut target = Pixmap::new(80, 80).unwrap();
+        let mut diags = Vec::new();
+        let params = CpuReplayParams {
+            viewport_ts: Transform::identity(),
+            eff_scale: 1.0,
+            passes: Passes::Mean,
+            band_cull_active: false,
+            band_cull_pad_px: 0.0,
+        };
+        CpuTinySkiaBackend::new(&assets, RequestMemoryBudget::default())
+            .replay_into_pixmap(&list, &mut target, params, &mut diags)
+            .unwrap();
+        diags
+    };
+
+    let half_diags = run("half");
+    assert!(
+        half_diags
+            .iter()
+            .any(|d| d.code == "ShadowContentApproximated"),
+        "spread shadow on transparent image must emit ShadowContentApproximated, got: {half_diags:?}"
+    );
+    let opaque_diags = run("opaque");
+    assert!(
+        !opaque_diags
+            .iter()
+            .any(|d| d.code == "ShadowContentApproximated"),
+        "opaque image must not emit ShadowContentApproximated"
+    );
+}
+
+#[test]
 fn blurred_inner_shadow_spread_in_strokes_shrinks_the_ring_without_approximation() {
     let inner = |radius, spread| Effect {
         visible: true,

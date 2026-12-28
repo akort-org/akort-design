@@ -214,7 +214,7 @@ pub(super) fn note_fading_fill(
     (node_size, node_transform): ([f32; 2], Transform2D),
     (effect, spread): (usize, f32),
 ) -> DesignResult<()> {
-    if let EffectSource::Path { path, .. } = source {
+    if let EffectSource::Path { path, .. } | EffectSource::SpreadPath { path, .. } = source {
         note_fading_image(ctx, node, path, (node_size, node_transform))?;
     }
     if !fades_without_spread(node, spread) {

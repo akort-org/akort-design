@@ -21,7 +21,9 @@ use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{LEAST_SIGMA, MAX_OFFSET_PX, clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
-use crate::raster::raster_shadow::{ShadowImageMasks, has_lattice, image_shadow_approximated};
+use crate::raster::raster_shadow::{
+    ShadowImageMasks, has_lattice, has_shadow_spread, image_shadow_approximated,
+};
 
 /// Flags of `fs_shadow_tint_knockout`.
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1;
@@ -154,7 +156,9 @@ pub fn draw_drop_shadow(
     {
         push_diagnostic_dedup_into(session.diagnostics, diag);
     }
-    let skip_closed_form = !images.is_empty() && shadow.spread == 0.0 && has_lattice(shadow.radius);
+    let skip_closed_form = !images.is_empty()
+        && !has_shadow_spread(shadow.source, shadow.spread)
+        && has_lattice(shadow.radius);
     if !skip_closed_form
         && draw_tent_shadow(
             session,

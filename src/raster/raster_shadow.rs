@@ -188,13 +188,33 @@ fn collect_source_leaves(dl: &DisplayList, source: EffectSource, out: &mut Vec<P
     }
     match source {
         EffectSource::Path { path, .. } | EffectSource::RoundRect { path, .. } => out.push(path),
-        EffectSource::SpreadPath { spread_path, .. } => out.push(spread_path),
-        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { cast: id, .. } => {
+        EffectSource::SpreadPath {
+            path, spread_path, ..
+        } => {
+            out.push(path);
+            out.push(spread_path);
+        }
+        EffectSource::Boolean(id) => {
             if let Some(expr) = dl.boolean(id) {
                 walk(expr, out);
             }
         }
+        EffectSource::SpreadBoolean { own, cast } => {
+            for id in [own, cast] {
+                if let Some(expr) = dl.boolean(id) {
+                    walk(expr, out);
+                }
+            }
+        }
     }
+}
+
+/// Whether `source` or `spread` applies a non-zero spread (even after `kernel_spread` clears it on `SpreadPath`/`SpreadBoolean`).
+pub(super) fn has_shadow_spread(source: EffectSource, spread: f32) -> bool {
+    matches!(
+        source,
+        EffectSource::SpreadPath { .. } | EffectSource::SpreadBoolean { .. }
+    ) || (spread.is_finite() && spread != 0.0)
 }
 
 /// Reports a spread or unblurred drop shadow on a transparent-pixel image, whose outline casts instead of its alpha.
@@ -204,7 +224,7 @@ pub(super) fn image_shadow_approximated(
     radius: f32,
     images: &ShadowImageMasks,
 ) -> Option<CapabilityDiagnostic> {
-    let is_handled = has_lattice(radius) && source.kernel_spread(spread) == 0.0;
+    let is_handled = has_lattice(radius) && !has_shadow_spread(source, spread);
     (!images.is_empty() && !is_handled).then(|| CapabilityDiagnostic {
         code: "ShadowContentApproximated".to_owned(),
         node_id: None,
@@ -248,7 +268,7 @@ pub(super) fn raster_shadow(
         shift_y,
     ]);
     let to_canvas = Affine::translate((offset_x, offset_y)) * at_rest;
-    let apply_fades = !caster.is_inner && caster.spread == 0.0;
+    let apply_fades = !caster.is_inner && !has_shadow_spread(caster.source, caster.spread);
     let mut outlines = Outlines::new(dl, images, to_canvas, look.dither, apply_fades);
     let silhouette = match caster.source {
         EffectSource::RoundRect {

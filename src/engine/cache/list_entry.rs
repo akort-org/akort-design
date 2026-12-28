@@ -566,24 +566,25 @@ fn charge_extra(charge: &mut MemoryReservation, extra: usize) -> Result<(), List
     if extra == 0 {
         return Ok(());
     }
-    let next = charge.bytes().checked_add(extra).ok_or_else(|| {
-        ListDecodeError::Limit(DesignError::LimitExceeded {
+    let next = charge
+        .bytes()
+        .checked_add(extra)
+        .ok_or(ListDecodeError::Limit(DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,
             max: u64::MAX,
-        })
-    })?;
+        }))?;
     charge.resize(next).map_err(ListDecodeError::Limit)
 }
 
 fn charge_vec<T>(charge: &mut MemoryReservation, count: usize) -> Result<(), ListDecodeError> {
-    let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
-        ListDecodeError::Limit(DesignError::LimitExceeded {
+    let bytes = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or(ListDecodeError::Limit(DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,
             max: u64::MAX,
-        })
-    })?;
+        }))?;
     charge_extra(charge, bytes)
 }
 

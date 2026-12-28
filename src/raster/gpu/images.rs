@@ -130,6 +130,7 @@ impl<T: Charged> ImageLru<T> {
         self.clock
     }
 
+    #[cfg(any(test, target_arch = "wasm32"))]
     fn get(&mut self, key: &ImageKey) -> Option<Arc<T>> {
         let now = self.tick();
         let entry = self.entries.get_mut(key)?;

@@ -2,7 +2,7 @@
 
 use tiny_skia::{PathBuilder, Rect};
 
-use super::super::readback::readback_texture_rgba_blocking;
+use super::super::readback::{readback_texture_rgba_blocking, wait_for_submission};
 use super::tests::{MIB, Rig, fill, list};
 use super::*;
 use crate::ir::{BlendMode, BlurLook, FigmaRounding};
@@ -10,7 +10,18 @@ use crate::raster::display_list::{BgBlurSpec, EffectSource, PathFillRule, Resolv
 
 /// Premultiplied pixels and the codes of what the frame tells.
 fn render(rig: &mut Rig, dl: &DisplayList, target_size: [u32; 2]) -> (Vec<u8>, Vec<String>) {
-    rig.budget = RequestMemoryBudget::default();
+    let (pixels, codes, _) = render_within(rig, dl, target_size, RequestMemoryBudget::default());
+    (pixels, codes)
+}
+
+/// [`render`] with a budget for the replay alone, and with its outcome.
+fn render_within(
+    rig: &mut Rig,
+    dl: &DisplayList,
+    target_size: [u32; 2],
+    budget: RequestMemoryBudget,
+) -> (Vec<u8>, Vec<String>, GpuOutcome) {
+    rig.budget = budget;
     let target = GpuReplayTarget {
         viewport_ts: Transform2D::identity(),
         eff_scale: 1.0,
@@ -19,14 +30,23 @@ fn render(rig: &mut Rig, dl: &DisplayList, target_size: [u32; 2]) -> (Vec<u8>, V
         rounding: FigmaRounding::Export,
         look: BlurLook::DEFAULT,
     };
-    let mut found = Vec::new();
-    let texture = render_display_list_to_texture(rig.resources(), dl, target, &mut found).unwrap();
+    let (mut found, mut outcome) = (Vec::new(), GpuOutcome::Clean);
+    let drawn = render_display_list_to_texture_reported(
+        rig.resources(),
+        dl,
+        target,
+        &mut found,
+        &mut outcome,
+    );
+    let texture = futures_executor::block_on(drawn).unwrap();
+    wait_for_submission(&rig.ctx, None).unwrap();
     rig.resources().pool.trim();
+    rig.budget = RequestMemoryBudget::default();
     let ([width, height], ctx) = (target_size, &rig.ctx);
     let (vram, texture) = (ctx.vram_budget(), texture.texture());
     let read = readback_texture_rgba_blocking(ctx, vram, &rig.budget, texture, width, height, None);
     let codes = found.iter().map(|found| found.code.clone()).collect();
-    (read.unwrap().0, codes)
+    (read.unwrap().0, codes, outcome)
 }
 
 /// The shadow of an outline over the whole frame, in a colour that takes three planes of cells.
@@ -116,8 +136,41 @@ fn a_frame_with_too_many_vertices_is_cut_into_slices() {
             b.push_cmd(cmd).unwrap();
         }
     });
-    let (_, codes) = render(&mut rig, &dl, SIZE);
+    let budget = RequestMemoryBudget::default();
+    let (_, codes, outcome) = render_within(&mut rig, &dl, SIZE, budget);
     assert_eq!(codes, ["GpuSliceRetry"]);
+    // The cap is a constant, so free memory had no say in it.
+    assert_eq!(outcome, GpuOutcome::Clean);
+}
+
+#[test]
+fn a_frame_that_too_little_memory_changed_is_reported_although_it_succeeds() {
+    let Some(mut rig) = Rig::new("a_frame_that_too_little_memory_changed") else {
+        return;
+    };
+    const SIZE: [u32; 2] = [400, 300];
+    let dl = tinted_shadow(SIZE);
+    let (double, codes, outcome) =
+        render_within(&mut rig, &dl, SIZE, RequestMemoryBudget::default());
+    assert_eq!((codes, outcome), (vec![], GpuOutcome::Clean));
+
+    let host = RequestMemoryBudget::new(14 * MIB);
+    let (from_host, codes, outcome) = render_within(&mut rig, &dl, SIZE, host);
+    assert_eq!(codes, ["GpuSupersampleFallback"]);
+    assert_eq!(outcome, GpuOutcome::MemoryLimited);
+    assert!(from_host != double);
+
+    for (left, code) in [(12, "GpuSupersampleFallback"), (28, "GpuSliceRetry")] {
+        let vram = rig.ctx.vram_budget();
+        let taken = vram.limit_bytes() - left * MIB as u64;
+        let _held = vram.try_reserve(taken).unwrap();
+        let budget = RequestMemoryBudget::default();
+        let (pixels, codes, outcome) = render_within(&mut rig, &dl, SIZE, budget);
+        assert_eq!(codes, [code], "{left} MiB of VRAM");
+        assert_eq!(outcome, GpuOutcome::MemoryLimited, "{left} MiB of VRAM");
+        let single = code == "GpuSupersampleFallback";
+        assert!(pixels == if single { &from_host } else { &double }[..]);
+    }
 }
 
 #[test]

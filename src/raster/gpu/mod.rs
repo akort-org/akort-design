@@ -35,7 +35,7 @@ use crate::error::{DesignError, DesignResult};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::render_display_list_blocking;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::{GpuPrewarm, prewarm};
+pub(crate) use native::{GpuPrewarm, prewarm, render_display_list_reported_blocking};
 #[cfg(not(target_arch = "wasm32"))]
 pub use shutdown::shutdown_blocking;
 pub use slices::ForcedSlices;
@@ -62,6 +62,29 @@ pub const NATIVE_VRAM_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_GPU_SLICE_BYTES: u64 = 7 * 512 * 1024 * 1024;
 /// Default VRAM budget for wasm32 targets (256 MiB).
 pub const WASM_VRAM_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Name of the request budget in errors.
+const HOST_LIMIT: &str = "MAX_PEAK_REQUEST_BYTES";
+
+/// How a frame came about. Written through an out parameter, so that an error leaves it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GpuOutcome {
+    #[default]
+    NoDevice,
+    /// Every step that was taken follows from the list and the size alone.
+    Clean,
+    /// Free memory of the host or the device decided at least one step.
+    MemoryLimited,
+}
+
+impl GpuOutcome {
+    /// Nothing takes a noted memory limit back; other limits compare constants with the list and the size.
+    fn note_limit(&mut self, limit: &str) {
+        if matches!(limit, HOST_LIMIT | device::VRAM_LIMIT) {
+            *self = Self::MemoryLimited;
+        }
+    }
+}
 
 /// Per-frame GPU work counters; callers must charge strictly before encoding the work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,12 +173,13 @@ mod native {
     use std::sync::{Mutex, OnceLock, PoisonError};
     use std::thread::{self, JoinHandle};
 
+    use super::GpuOutcome;
     use super::device::{GpuContext, TexturePool};
     use super::images::GpuImageCache;
     use super::pipelines::GpuPipelines;
     use super::readback::{ensure_healthy, wait_for_submission};
     use super::replay::{
-        GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
+        GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_reported_blocking,
     };
     use crate::assets::normalize_asset_hash;
     use crate::error::{DesignError, DesignResult};
@@ -238,7 +262,19 @@ mod native {
         render_in_slot(slot, dl, target, assets, budget, diagnostics)
     }
 
-    /// Takes the runtime out while rendering, so that a panic leaves an empty slot behind.
+    /// [`render_display_list_blocking`] that also tells in `outcome` whether free memory decided how the frame was drawn.
+    pub(crate) fn render_display_list_reported_blocking(
+        dl: &DisplayList,
+        target: GpuReplayTarget,
+        assets: &dyn AssetLookup,
+        budget: &RequestMemoryBudget,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        outcome: &mut GpuOutcome,
+    ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+        let slot = RUNTIME.get_or_init(RuntimeSlot::default);
+        render_in_slot_reported(slot, dl, target, assets, budget, diagnostics, outcome)
+    }
+
     pub(super) fn render_in_slot(
         slot: &RuntimeSlot,
         dl: &DisplayList,
@@ -247,12 +283,44 @@ mod native {
         budget: &RequestMemoryBudget,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+        let outcome = &mut GpuOutcome::NoDevice;
+        render_in_slot_reported(slot, dl, target, assets, budget, diagnostics, outcome)
+    }
+
+    pub(super) fn render_in_slot_reported(
+        slot: &RuntimeSlot,
+        dl: &DisplayList,
+        target: GpuReplayTarget,
+        assets: &dyn AssetLookup,
+        budget: &RequestMemoryBudget,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        outcome: &mut GpuOutcome,
+    ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+        *outcome = GpuOutcome::NoDevice;
+        let rendered = draw_in_slot(slot, dl, target, assets, budget, diagnostics, outcome);
+        if let Err(DesignError::LimitExceeded { limit, .. }) = &rendered {
+            outcome.note_limit(limit);
+        }
+        rendered
+    }
+
+    /// Takes the runtime out while rendering, so that a panic leaves an empty slot behind.
+    fn draw_in_slot(
+        slot: &RuntimeSlot,
+        dl: &DisplayList,
+        target: GpuReplayTarget,
+        assets: &dyn AssetLookup,
+        budget: &RequestMemoryBudget,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        outcome: &mut GpuOutcome,
+    ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
         // Before the runtime leaves its slot, because an unreadable asset says nothing against it.
         let keep_images = cached_images_are_valid(dl, assets)?;
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let cached = slot.take();
         let healthy = cached.filter(|runtime| ensure_healthy(&runtime.ctx).is_ok());
         let mut runtime = healthy.map_or_else(CachedGpuRuntime::new, Ok)?;
+        *outcome = GpuOutcome::Clean;
         if let Some(software) = runtime.ctx.software_adapter_diagnostic() {
             push_diagnostic_dedup_into(diagnostics, software);
         }
@@ -267,10 +335,19 @@ mod native {
             assets,
             budget,
         };
-        let rendered = render_display_list_to_rgba_blocking(resources, dl, target, diagnostics);
+        let rendered = render_display_list_to_rgba_reported_blocking(
+            resources,
+            dl,
+            target,
+            diagnostics,
+            outcome,
+        );
         let (rendered, reusable) = settle_frame(&runtime.ctx, rendered);
         if reusable {
             *slot = Some(runtime);
+        } else if runtime.ctx.take_out_of_memory().is_some() {
+            // No retry was left, so the replay passed the refused allocation on as a plain render error.
+            *outcome = GpuOutcome::MemoryLimited;
         }
         rendered
     }
@@ -340,7 +417,8 @@ mod native_tests {
 
     use super::device::GpuContext;
     use super::native::{
-        RuntimeSlot, cached_images_are_valid, prewarm_slot, render_in_slot, settle_frame,
+        RuntimeSlot, cached_images_are_valid, prewarm_slot, render_in_slot,
+        render_in_slot_reported, settle_frame,
     };
     use super::readback::{ensure_healthy, gpu_or_skip};
     use super::replay::GpuReplayTarget;
@@ -595,6 +673,42 @@ mod native_tests {
         let (error, reusable) = settle(&ctx, Err(limit()));
         let error = error.unwrap_err().to_string();
         assert!(!reusable && error.contains("TEST") && error.contains("validation"));
+    }
+
+    #[test]
+    fn only_limits_of_free_memory_are_noted_and_a_frame_without_a_device_says_so() {
+        for (limit, expected) in [
+            (WORK_LIMIT, GpuOutcome::Clean),
+            (FLATTEN_LIMIT, GpuOutcome::Clean),
+            ("MAX_GPU_TEXTURE_DIMENSION", GpuOutcome::Clean),
+            (device::VRAM_LIMIT, GpuOutcome::MemoryLimited),
+        ] {
+            let mut outcome = GpuOutcome::Clean;
+            outcome.note_limit(limit);
+            assert_eq!(outcome, expected, "{limit}");
+        }
+        // Names the limit that the budget itself reports.
+        let host = RequestMemoryBudget::new(1).try_reserve(2);
+        assert!(
+            matches!(host, Err(DesignError::LimitExceeded { limit, .. }) if limit == HOST_LIMIT)
+        );
+
+        // The first look at the images fails, before any device is asked for.
+        let (slot, mut outcome) = (RuntimeSlot::default(), GpuOutcome::Clean);
+        let dl = list_of(vec![image_fill(&"0f".repeat(32))]);
+        let assets = LazyAssets { broken: true };
+        let budget = RequestMemoryBudget::new(MIB);
+        let failed = render_in_slot_reported(
+            &slot,
+            &dl,
+            TARGET,
+            &assets,
+            &budget,
+            &mut Vec::new(),
+            &mut outcome,
+        );
+        assert!(failed.is_err());
+        assert_eq!(outcome, GpuOutcome::NoDevice);
     }
 
     #[test]

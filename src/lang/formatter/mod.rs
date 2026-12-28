@@ -312,7 +312,7 @@ fn push_indent(out: &mut String, indent: usize) {
     }
 }
 
-fn format_color(c: ColorRgba) -> String {
+pub(crate) fn format_color(c: ColorRgba) -> String {
     let c = ColorRgba::new(c.r, c.g, c.b, c.a);
     let hex = c.to_hex_string();
     if ColorRgba::from_hex(&hex) == Some(c) {
@@ -328,12 +328,12 @@ fn format_color(c: ColorRgba) -> String {
     }
 }
 
-fn fmt_f32(v: f32) -> String {
+pub(crate) fn fmt_f32(v: f32) -> String {
     let v = normalize_f32(v);
     format!("{v}")
 }
 
-fn escape_str(s: &str) -> String {
+pub(crate) fn escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

@@ -33,6 +33,7 @@ mod child_boxes;
 mod clip_reach;
 mod closed_form;
 mod cutouts;
+mod fading;
 mod fills;
 mod glass;
 mod isolation;
@@ -775,11 +776,16 @@ fn record_node_content(
         ShadowBody::Shape | ShadowBody::ShapeAndContent => shape.effect_source(ctx, world_ts)?,
         ShadowBody::Content => None,
     };
+    let fading_own = if drop_shadows > 0 {
+        fading::clone_fading_shape(ctx, node, own_shape, (size, world_ts))?
+    } else {
+        own_shape
+    };
     if let Some(caster) = caster
         && (drop_shadows > 0 || falls_into_strokes)
     {
         let fill = match caster {
-            PaintedCaster::ShapeAndStrokes(_) => own_shape,
+            PaintedCaster::ShapeAndStrokes(_) => fading_own,
             PaintedCaster::Strokes(_) => None,
         };
         let source =
@@ -802,8 +808,13 @@ fn record_node_content(
         (own_shape, Content::NoneShown)
     } else {
         let content = content_start..ctx.builder.commands.len();
-        let source =
-            record_silhouette(ctx, node, own_shape, content.clone(), SilhouetteUse::Shadow)?;
+        let source = record_silhouette(
+            ctx,
+            node,
+            fading_own,
+            content.clone(),
+            SilhouetteUse::Shadow,
+        )?;
         if let (None, Some(found)) = (own_shape, source)
             && is_container(node)
             // Open: no golden shows a frame that clips.
@@ -825,14 +836,22 @@ fn record_node_content(
             let others = usize::from(own_shape.is_some()) + strokes.count();
             mark_layered(ctx, content, others, &shadows);
         }
-        let shown = shown_content(ctx, occ, frame, source == own_shape);
+        let shown = shown_content(ctx, occ, frame, source == fading_own);
         (source, shown)
     };
     let source = match source {
         Some(source) => source,
         None => empty_source(ctx, world_ts)?,
     };
-    settle_shadows(ctx, node, source, own_shape, size, content, &shadows)?;
+    settle_shadows(
+        ctx,
+        node,
+        source,
+        own_shape,
+        (size, world_ts),
+        content,
+        &shadows,
+    )?;
     noise::close_surface_effects(ctx, &surface_effects)?;
     Ok(())
 }

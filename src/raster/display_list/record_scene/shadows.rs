@@ -13,14 +13,14 @@ use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{
-    BooleanExpr, BooleanId, EffectSource, FadingFill, PaintCmd, PathData, PathFillRule, PathId,
-    ResolvedPaint,
+    BooleanExpr, BooleanId, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
 };
 use super::child_boxes::is_rect;
 use super::closed_form::{
     Content, ShadowShape, ShadowSide, closed_form_rect, fades_without_spread, visible_strokes,
 };
 use super::cutouts::Cutout;
+use super::fading::{has_blurred_unspread_drop_shadow, note_fading_fill};
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
 
@@ -103,7 +103,10 @@ pub(super) fn painted_caster(node: &NodeRecord, shape: &ShapePath) -> Option<Pai
         reach.inside = reach.inside.max(inside);
     }
     if has_visible_fill(node) || (node.kind == NodeKind::Image && node.image_asset.is_some()) {
-        (reach.out > 0.0).then_some(PaintedCaster::ShapeAndStrokes(reach))
+        let fading_inside = reach.inside > 0.0
+            && fades_without_spread(node, 0.0)
+            && has_blurred_unspread_drop_shadow(node);
+        (reach.out > 0.0 || fading_inside).then_some(PaintedCaster::ShapeAndStrokes(reach))
     } else {
         (reach.out + reach.inside > 0.0).then_some(PaintedCaster::Strokes(reach))
     }
@@ -406,7 +409,7 @@ pub(super) fn settle_shadows(
     node: &NodeRecord,
     source: EffectSource,
     own_shape: Option<EffectSource>,
-    size: [f32; 2],
+    (size, node_transform): ([f32; 2], Transform2D),
     content: Content,
     shadows: &[RecordedShadow],
 ) -> DesignResult<()> {
@@ -438,7 +441,13 @@ pub(super) fn settle_shadows(
             continue;
         }
         if shadow.side == ShadowSide::Drop && shadow.is_blurred() {
-            note_fading_fill(ctx, node, source, size, (effect, shadow.spread))?;
+            note_fading_fill(
+                ctx,
+                node,
+                source,
+                (size, node_transform),
+                (effect, shadow.spread),
+            )?;
         }
         let new = spread_source(ctx, node, source, size, shadow)?;
         ctx.builder.set_shadow_source(command, new)?;
@@ -447,46 +456,6 @@ pub(super) fn settle_shadows(
         }
     }
     Ok(())
-}
-
-/// Lets a drop shadow without a spread fall only from where the gradient of the node shows; reports one for which that is not known.
-///
-/// Read from Figma's cells `gradient-alpha` in `SH7-casters` and `fade-*` in `SH9-behind`. Open, no golden: several such fills, and a fading fill with strokes or children around it.
-fn note_fading_fill(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    source: EffectSource,
-    node_size: [f32; 2],
-    (effect, spread): (usize, f32),
-) -> DesignResult<()> {
-    if !fades_without_spread(node, spread) {
-        return Ok(());
-    }
-    let mut fills = node.fills.iter().filter(|fill| is_visible_paint(fill));
-    if let (EffectSource::Path { path, .. }, Some(fill), None) =
-        (source, fills.next(), fills.next())
-    {
-        if ctx.builder.has_fading_fill(path) {
-            return Ok(());
-        }
-        // A gradient of one colour shows everywhere.
-        if let Some(found) = ctx.resolve_paint(fill, node.id.as_str())?
-            && found.paint.constant_color().is_none()
-        {
-            let fill = FadingFill {
-                gradient: found.paint,
-                node_size,
-                opacity: found.opacity,
-            };
-            ctx.builder.set_fading_fill(path, fill)?;
-        }
-        return Ok(());
-    }
-    let message = format!(
-        "effect {} (drop shadow) is cast by the whole outline of this layer, also where its gradients show nothing",
-        effect + 1
-    );
-    ctx.emit_diag("ShadowContentApproximated", node.id.as_str(), message)
 }
 
 /// Names what casts the drop shadows of a node with strokes that count: `silhouette` is what they and its fill cover.
@@ -525,7 +494,13 @@ pub(super) fn settle_stroked_shadows(
         }
         let source = grown.unwrap_or(silhouette);
         if shadow.is_blurred() && matches!(caster, PaintedCaster::ShapeAndStrokes(_)) {
-            note_fading_fill(ctx, node, source, size, (effect, shadow.spread))?;
+            note_fading_fill(
+                ctx,
+                node,
+                source,
+                (size, transform),
+                (effect, shadow.spread),
+            )?;
         }
         // The outlines hold the spread already; next to one it only sizes regions.
         let spread = match source {
@@ -834,6 +809,15 @@ pub(super) fn stroked_cutout(
     }
 }
 
+fn source_transform(source: EffectSource) -> Transform2D {
+    match source {
+        EffectSource::Path { transform, .. }
+        | EffectSource::RoundRect { transform, .. }
+        | EffectSource::SpreadPath { transform, .. } => transform,
+        EffectSource::Boolean(_) | EffectSource::SpreadBoolean { .. } => Transform2D::identity(),
+    }
+}
+
 pub(in crate::raster::display_list) fn record_drop_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
@@ -841,7 +825,15 @@ pub(in crate::raster::display_list) fn record_drop_shadows(
     size: [f32; 2],
 ) -> DesignResult<()> {
     let shadows = push_drop_shadows(ctx, node, source, &[])?;
-    settle_shadows(ctx, node, source, None, size, Content::NoneShown, &shadows)
+    settle_shadows(
+        ctx,
+        node,
+        source,
+        None,
+        (size, source_transform(source)),
+        Content::NoneShown,
+        &shadows,
+    )
 }
 
 /// Whether the visible drop shadows all blend normally, so an unclipped container with children can isolate them first.
@@ -914,7 +906,15 @@ pub(in crate::raster::display_list) fn record_inner_shadows(
     size: [f32; 2],
 ) -> DesignResult<()> {
     let shadows = push_inner_shadows(ctx, node, source)?;
-    settle_shadows(ctx, node, source, None, size, Content::NoneShown, &shadows)
+    settle_shadows(
+        ctx,
+        node,
+        source,
+        None,
+        (size, source_transform(source)),
+        Content::NoneShown,
+        &shadows,
+    )
 }
 
 /// Records the inner shadows for [`settle_shadows`].

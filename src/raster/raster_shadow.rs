@@ -10,7 +10,9 @@ use super::display_list::{
 };
 use super::effects::{CanvasScale, lattice_blur_px};
 use super::exact::gradient::{GradientShape, GradientTable};
-use super::exact::lattice::{FadingGradient, LatticeShadow, RoundedBox, Silhouette};
+use super::exact::lattice::{
+    FadingGradient, LatticeShadow, RoundedBox, Silhouette, SilhouetteMask,
+};
 use super::exact::noise::NoiseTile;
 use super::exact::{FigmaRounding, SampleBox};
 use super::transforms::transform2d_to_affine;
@@ -102,7 +104,12 @@ pub(super) fn raster_shadow(
         shift_y,
     ]);
     let to_canvas = Affine::translate((offset_x, offset_y)) * at_rest;
-    let mut outlines = Outlines::new(dl, to_canvas);
+    let mut outlines = Outlines::new(
+        dl,
+        to_canvas,
+        look.dither,
+        !caster.is_inner && caster.spread == 0.0,
+    );
     let silhouette = match caster.source {
         EffectSource::RoundRect {
             rect,
@@ -135,7 +142,7 @@ pub(super) fn raster_shadow(
         LatticeShadow::new(silhouette, color, blur, rounding)
     };
     if caster.is_inner {
-        let mut own = Outlines::new(dl, at_rest);
+        let mut own = Outlines::new(dl, at_rest, false, false);
         own.source(caster.source, false)?;
         let reach = grown(own.bounds, 1.0);
         return Ok(Some(RasterShadow {
@@ -145,10 +152,6 @@ pub(super) fn raster_shadow(
             color,
         }));
     }
-    let lattice = match fading_gradient(dl, caster.source, to_canvas, look.dither)? {
-        Some(fade) => lattice.faded_by(fade),
-        None => lattice,
-    };
     // The cells reach a little further, but Figma draws no more than this box (material3 58966:3975 and 3972).
     let reach = grown([x0, y0, x1, y1], f64::from(look.kernel.reach(1.0)) * radius);
     Ok(Some(RasterShadow {
@@ -159,71 +162,75 @@ pub(super) fn raster_shadow(
     }))
 }
 
-/// The gradient of a caster that does not cast from all of its outline.
-fn fading_gradient(
+/// The fading gradient mask of a single silhouette leaf, if any.
+fn fading_gradients(
     dl: &DisplayList,
-    source: EffectSource,
+    path: PathId,
     to_canvas: Affine,
     dithers: bool,
-) -> DesignResult<Option<FadingGradient>> {
-    let EffectSource::Path {
-        path, transform, ..
-    } = source
-    else {
-        return Ok(None);
-    };
+) -> DesignResult<Option<SilhouetteMask>> {
     let Some(fill) = dl.fading_fill(path) else {
         return Ok(None);
     };
-    let (shape, stops, paint) = match fill.gradient {
-        ResolvedPaint::LinearGradient { stops, transform } => {
-            (GradientShape::Linear, stops, transform)
-        }
-        ResolvedPaint::RadialGradient { stops, transform } => {
-            (GradientShape::Radial, stops, transform)
-        }
-        ResolvedPaint::AngularGradient { stops, transform } => {
-            (GradientShape::Angular, stops, transform)
-        }
-        ResolvedPaint::DiamondGradient { stops, transform } => {
-            (GradientShape::Diamond, stops, transform)
-        }
-        ResolvedPaint::Solid(_)
-        | ResolvedPaint::Constant(_)
-        | ResolvedPaint::Image { .. }
-        | ResolvedPaint::Pattern { .. } => {
-            let message = "a fill that is no gradient was noted as a fading one";
-            return Err(DesignError::Internal(message.to_owned()));
-        }
-    };
-    let stops = dl.stops(stops).iter();
-    let table = GradientTable::new(shape, stops.map(|stop| (stop.position, stop.color)));
-    let Some(table) = table else {
-        return Ok(None);
-    };
-    Ok(Some(FadingGradient {
-        table,
-        shape,
-        node_to_canvas: to_canvas * transform2d_to_affine(transform),
-        node_size: fill.node_size,
-        paint: transform2d_to_affine(paint),
-        opacity: fill.opacity,
-        noise: NoiseTile::of(dithers).map_err(|error| DesignError::Render(error.to_string()))?,
-    }))
+    let noise = NoiseTile::of(dithers).map_err(|error| DesignError::Render(error.to_string()))?;
+    let node_to_canvas = to_canvas * transform2d_to_affine(fill.node_transform);
+    let mut gradients = Vec::with_capacity(fill.paints.len());
+    for (paint, opacity) in &fill.paints {
+        let (shape, stops, paint_ts) = match *paint {
+            ResolvedPaint::LinearGradient { stops, transform } => {
+                (GradientShape::Linear, stops, transform)
+            }
+            ResolvedPaint::RadialGradient { stops, transform } => {
+                (GradientShape::Radial, stops, transform)
+            }
+            ResolvedPaint::AngularGradient { stops, transform } => {
+                (GradientShape::Angular, stops, transform)
+            }
+            ResolvedPaint::DiamondGradient { stops, transform } => {
+                (GradientShape::Diamond, stops, transform)
+            }
+            ResolvedPaint::Image { .. } => return Ok(None),
+            ResolvedPaint::Solid(_)
+            | ResolvedPaint::Constant(_)
+            | ResolvedPaint::Pattern { .. } => {
+                let message = "a fill that is neither gradient nor image was noted as a fading one";
+                return Err(DesignError::Internal(message.to_owned()));
+            }
+        };
+        let stops = dl.stops(stops).iter();
+        let Some(table) = GradientTable::new(shape, stops.map(|stop| (stop.position, stop.color)))
+        else {
+            continue;
+        };
+        gradients.push(FadingGradient {
+            table,
+            shape,
+            node_to_canvas,
+            node_size: fill.node_size,
+            paint: transform2d_to_affine(paint_ts),
+            opacity: *opacity,
+            noise,
+        });
+    }
+    Ok((!gradients.is_empty()).then_some(SilhouetteMask::Gradients(gradients)))
 }
 
 /// Brings outlines of the display list to the canvas and keeps the box around all of them.
 struct Outlines<'d> {
     dl: &'d DisplayList,
     to_canvas: Affine,
+    dithers: bool,
+    apply_fades: bool,
     bounds: [f64; 4],
 }
 
 impl<'d> Outlines<'d> {
-    fn new(dl: &'d DisplayList, to_canvas: Affine) -> Self {
+    fn new(dl: &'d DisplayList, to_canvas: Affine, dithers: bool, apply_fades: bool) -> Self {
         Self {
             dl,
             to_canvas,
+            dithers,
+            apply_fades,
             bounds: [
                 f64::INFINITY,
                 f64::INFINITY,
@@ -317,27 +324,40 @@ impl<'d> Outlines<'d> {
         transform: Transform2D,
     ) -> DesignResult<Option<Silhouette>> {
         let to_canvas = self.to_canvas * transform2d_to_affine(transform);
-        match self.dl.rounded_rect(path) {
-            Some(rounded) if rounded.is_ellipse() => self.ellipse(path, transform),
+        let found = match self.dl.rounded_rect(path) {
+            Some(rounded) if rounded.is_ellipse() => self.ellipse(path, transform)?,
             // A box that is drawn, from which a shader cuts the corners.
             Some(rounded) if rounded.is_primitive() => {
                 if let Some(found) =
                     self.rounded_box(rounded.rect, Some(&rounded), to_canvas, true)?
                 {
-                    return Ok(Some(found));
+                    Some(found)
+                } else {
+                    let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
+                    let sides = Rect::new(x0, y0, x1, y1).path_elements(TOLERANCE);
+                    let sides = sides.map(|element| to_canvas * element).collect();
+                    let sides = self.silhouette(sides, PathFillRule::NonZero)?;
+                    let parts = sides.into_iter().chain(self.round(&rounded, to_canvas)?);
+                    Some(Silhouette::Combined {
+                        op: BooleanOp::Intersect,
+                        parts: parts.collect(),
+                    })
                 }
-                let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
-                let sides = Rect::new(x0, y0, x1, y1).path_elements(TOLERANCE);
-                let sides = sides.map(|element| to_canvas * element).collect();
-                let sides = self.silhouette(sides, PathFillRule::NonZero)?;
-                let parts = sides.into_iter().chain(self.round(&rounded, to_canvas)?);
-                Ok(Some(Silhouette::Combined {
-                    op: BooleanOp::Intersect,
-                    parts: parts.collect(),
-                }))
             }
-            _ => self.silhouette(path_elements(self.path(path)?, to_canvas), fill_rule),
+            _ => self.silhouette(path_elements(self.path(path)?, to_canvas), fill_rule)?,
+        };
+        let Some(sil) = found else {
+            return Ok(None);
+        };
+        if self.apply_fades
+            && let Some(mask) = fading_gradients(self.dl, path, self.to_canvas, self.dithers)?
+        {
+            return Ok(Some(Silhouette::Masked {
+                inner: Box::new(sil),
+                mask,
+            }));
         }
+        Ok(Some(sil))
     }
 
     /// A box with the corners of an outline, or the ellipse in it, if its sides run along the canvas.
@@ -607,7 +627,7 @@ mod tests {
         ];
         let dl = builder.finish();
         for (path, is_cut) in cases {
-            let mut outlines = Outlines::new(&dl, Affine::IDENTITY);
+            let mut outlines = Outlines::new(&dl, Affine::IDENTITY, false, false);
             let found = outlines.outline(path, PathFillRule::NonZero, Transform2D::identity());
             let found = found.unwrap().unwrap();
             assert_eq!(matches!(found, Silhouette::Rounded(_)), is_cut);
@@ -669,7 +689,8 @@ mod tests {
                 ([4.375, 6.8125], [0.75, 2.303]),
                 ([9.0, 7.5], [0.484375, 1.1015625]),
             ] {
-                let mut outlines = Outlines::new(&dl, Affine::translate((at[0], at[1])));
+                let mut outlines =
+                    Outlines::new(&dl, Affine::translate((at[0], at[1])), false, false);
                 let found = if kind == Kind::Clip {
                     let children = vec![leaf(path), leaf(all)];
                     let op = BooleanOp::Intersect;

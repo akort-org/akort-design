@@ -1,15 +1,33 @@
-//! Gradients that fade to nothing, by the path that they fill, for the shadow that this path casts.
+//! Fading fills (gradients that fade to alpha 0, or images with transparent pixels), by the path they fill.
 
-use super::charge::reserve_charged;
+use super::charge::{ArenaItem, budget_overflow_err, reserve_charged, slot_bytes};
 use super::{DisplayList, DisplayListBuilder, PathId, ResolvedPaint};
 use crate::error::DesignResult;
+use crate::ir::Transform2D;
 
-/// The one fill of a node, a gradient with a translucent stop.
+/// Fading paints of a single node leaf, evaluated in that node's coordinate space (`node_transform`).
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::raster) struct FadingFill {
-    pub(in crate::raster) gradient: ResolvedPaint,
+    pub(in crate::raster) paints: Vec<(ResolvedPaint, f32)>,
     pub(in crate::raster) node_size: [f32; 2],
-    pub(in crate::raster) opacity: f32,
+    pub(in crate::raster) node_transform: Transform2D,
+}
+
+impl FadingFill {
+    pub(super) fn compact(&mut self) {
+        for (paint, _) in &mut self.paints {
+            paint.compact();
+        }
+        self.paints.shrink_to_fit();
+    }
+
+    pub(super) fn owned_heap_bytes(&self) -> Option<usize> {
+        let mut total = slot_bytes::<(ResolvedPaint, f32)>(self.paints.capacity())?;
+        for (paint, _) in &self.paints {
+            total = total.checked_add(paint.owned_heap_bytes()?)?;
+        }
+        Some(total)
+    }
 }
 
 fn place(entries: &[(PathId, FadingFill)], path: PathId) -> Result<usize, usize> {
@@ -26,14 +44,22 @@ impl DisplayList {
 
 impl DisplayListBuilder {
     /// Does nothing for a path that has its fill already.
-    pub(super) fn set_fading_fill(&mut self, path: PathId, fill: FadingFill) -> DesignResult<()> {
+    pub(super) fn set_fading_fill(
+        &mut self,
+        path: PathId,
+        mut fill: FadingFill,
+    ) -> DesignResult<()> {
         let Err(at) = place(&self.fading_fills, path) else {
             return Ok(());
         };
+        fill.compact();
+        let inner_heap = fill
+            .owned_heap_bytes()
+            .ok_or_else(|| budget_overflow_err(&self.budget))?;
         reserve_charged(
             &mut self.fading_fills,
             1,
-            0,
+            inner_heap,
             &self.budget,
             &mut self.reservation,
         )?;

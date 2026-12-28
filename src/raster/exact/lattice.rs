@@ -18,7 +18,7 @@ mod silhouette;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep, LEVEL_SLACK};
 pub use cells::PictureCells;
-pub use fading::FadingGradient;
+pub use fading::{FadingGradient, SilhouetteMask};
 pub use picture::{CellArea, HALVES_ONE, PictureAxis, PicturePart, Wanted};
 pub use silhouette::{RoundedBox, Silhouette};
 
@@ -427,8 +427,6 @@ pub fn blurred(
 #[derive(Debug, Clone)]
 pub struct LatticeShadow {
     silhouette: Silhouette,
-    /// Where in the silhouette the caster shows, if not everywhere.
-    fade: Option<FadingGradient>,
     /// Premultiplied colour from 0 to 1.
     color: [f64; 4],
     /// Of the export, as the mean of a cell is stored like the pixels of a pass.
@@ -551,19 +549,10 @@ impl LatticeShadow {
         let lattice = Lattice::of(kernel, radius);
         Self {
             silhouette,
-            fade: None,
             color,
             rounding,
             lattice,
             tent: lattice.tent(),
-        }
-    }
-
-    /// The shadow of a node that is filled with this gradient.
-    pub fn faded_by(self, fade: FadingGradient) -> Self {
-        Self {
-            fade: Some(fade),
-            ..self
         }
     }
 
@@ -696,9 +685,13 @@ impl LatticeShadow {
         let mut covered = vec![0_u8; width * (cells_y.end - cells_y.start) as usize];
         let columns = per_cell * cells_x.start..per_cell * cells_x.end;
         let rows = per_cell * cells_y.start..per_cell * cells_y.end;
-        // Without a place the gradient is not drawn either, which its fill reports.
-        let fade = (self.fade.as_ref()).and_then(|fade| fade.placed(places, self.rounding));
-        let mut scan = RowScan::new(&self.silhouette, places, rows.clone());
+        let mut scan = RowScan::new(
+            &self.silhouette,
+            places,
+            rows.clone(),
+            columns.clone(),
+            self.rounding,
+        );
         for (row, at) in rows.enumerate() {
             let bits = if per_cell == 1 {
                 ALL_SAMPLES
@@ -710,11 +703,7 @@ impl LatticeShadow {
             let spans = scan.spans(at).into_iter();
             let spans = spans
                 .map(|span| span.start.max(columns.start)..span.end.min(columns.end))
-                .filter(|span| !span.is_empty())
-                .flat_map(|span| match &fade {
-                    Some(fade) => fade.shown(at, span),
-                    None => vec![span],
-                });
+                .filter(|span| !span.is_empty());
             for span in spans {
                 let [from, to] = [span.start, span.end].map(|end| (end - columns.start) as usize);
                 if per_cell == 1 {

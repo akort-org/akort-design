@@ -55,7 +55,7 @@ fn a_fill_that_blends_with_nothing_below_still_takes_the_closed_form() {
 }
 
 #[test]
-fn a_shadow_without_a_spread_knows_the_one_gradient_that_casts_it() {
+fn a_shadow_without_a_spread_knows_the_gradients_that_cast_it() {
     let fading = |root: &NodeRecord| {
         let list = record(vec![root.clone()]);
         let EffectSource::Path { path, .. } = sources(&list)[0].0 else {
@@ -75,18 +75,109 @@ fn a_shadow_without_a_spread_knows_the_one_gradient_that_casts_it() {
     root.effects = vec![drop_shadow(16.0, 0.0)];
     let (found, notes) = fading(&root);
     let found = found.unwrap();
+    assert_eq!(found.paints.len(), 1);
     assert!(matches!(
-        found.gradient,
+        found.paints[0].0,
         ResolvedPaint::LinearGradient { .. }
     ));
-    assert_eq!((found.node_size, found.opacity, notes), (SIZE, 0.5, 0));
+    assert_eq!((found.node_size, found.paints[0].1, notes), (SIZE, 0.5, 0));
 
-    // Without a blur the outline casts, and several fills are not known.
+    // Without a blur the outline casts; multiple fading fills are kept together.
     root.effects = vec![drop_shadow(0.0, 0.0)];
     assert_eq!(fading(&root), (None, 0));
     root.effects = vec![drop_shadow(16.0, 0.0)];
     root.fills.push(fill);
-    assert_eq!(fading(&root), (None, 1));
+    let (both, notes) = fading(&root);
+    assert_eq!(both.unwrap().paints.len(), 2);
+    assert_eq!(notes, 0);
+}
+
+#[test]
+fn fading_gradients_keep_opaque_strokes_children_and_text_transform() {
+    let mut fill = gradient(2);
+    if let PaintKind::GradientLinear { stops, .. } = &mut fill.kind {
+        stops[1].color.a = 0.0;
+    }
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let mut node = shadowed(NodeKind::Rectangle, &[]);
+        node.fills = vec![fill.clone()];
+        node.strokes = vec![Stroke {
+            paint: solid(1.0),
+            weight: 4.0,
+            align,
+            ..Stroke::default()
+        }];
+        node.effects = vec![drop_shadow(16.0, 0.0)];
+        let list = record(vec![node]);
+        let notes = list
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "ShadowContentApproximated")
+            .count();
+        assert_eq!(notes, 0, "{align:?}");
+        let EffectSource::Boolean(id) = sources(&list)[0].0 else {
+            panic!("{align:?}: expected combined fill + stroke silhouette");
+        };
+        let BooleanExpr::Combine {
+            op: BooleanOp::Union,
+            children,
+        } = list.boolean(id).unwrap()
+        else {
+            panic!("{align:?}: expected union of fading fill and stroke");
+        };
+        assert_eq!(children.len(), 2, "{align:?}");
+        let fill_path = children
+            .iter()
+            .find_map(|child| match *child {
+                BooleanExpr::Leaf { path, .. } => Some(path),
+                _ => None,
+            })
+            .expect("expected fill leaf");
+        let stroke_kids = children
+            .iter()
+            .find_map(|child| match child {
+                BooleanExpr::Combine { children, .. } => Some(children),
+                _ => None,
+            })
+            .expect("expected align-clipped stroke");
+        assert!(list.fading_fill(fill_path).is_some(), "{align:?}");
+        // Stroke clip base must NOT carry the fading fill.
+        let BooleanExpr::Leaf {
+            path: base_path, ..
+        } = stroke_kids[1]
+        else {
+            panic!("{align:?}: expected stroke base leaf");
+        };
+        assert_ne!(fill_path, base_path, "{align:?}");
+        assert!(list.fading_fill(base_path).is_none(), "{align:?}");
+    }
+
+    // Unclipped frame with fading fill + opaque child (both inside and non-overlapping outside).
+    for kid_box in [[5.0, 4.0, 20.0, 10.0], [150.0, 4.0, 20.0, 10.0]] {
+        let mut frame = shadowed(NodeKind::Frame, &[]);
+        frame.fills = vec![fill.clone()];
+        frame.effects = vec![drop_shadow(16.0, 0.0)];
+        frame.children = vec![NodeId::new("a")];
+        let kid = child(kid_box);
+        let list = record(vec![frame, kid]);
+        let notes = list
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "ShadowContentApproximated")
+            .count();
+        assert_eq!(notes, 0, "{kid_box:?}");
+        let EffectSource::Boolean(id) = sources(&list)[0].0 else {
+            panic!("{kid_box:?}: expected union of fading frame and child");
+        };
+        let BooleanExpr::Combine { children, .. } = list.boolean(id).unwrap() else {
+            panic!("{kid_box:?}: expected union");
+        };
+        let fading_leaves = children
+            .iter()
+            .filter(|c| matches!(c, BooleanExpr::Leaf { path, .. } if list.fading_fill(*path).is_some()))
+            .count();
+        assert_eq!(fading_leaves, 1, "{kid_box:?}");
+    }
 }
 
 #[test]

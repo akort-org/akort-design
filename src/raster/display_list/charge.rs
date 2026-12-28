@@ -393,6 +393,10 @@ mod tests {
                 d.code.capacity() + d.message.capacity() + node_id
             })
             .sum();
+        let fading_heap: usize = fading_fills
+            .iter()
+            .map(|(_, fill)| fill.owned_heap_bytes().unwrap_or(0))
+            .sum();
         vec_bytes(paths)
             + vec_bytes(stops)
             + vec_bytes(booleans)
@@ -403,6 +407,7 @@ mod tests {
             + vec_bytes(diagnostics)
             + path_heap
             + diag_heap
+            + fading_heap
             + booleans.iter().map(expr_bytes).sum::<usize>()
             + commands.iter().map(cmd_bytes).sum::<usize>()
     }

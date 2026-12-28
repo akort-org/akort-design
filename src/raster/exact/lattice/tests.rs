@@ -245,7 +245,14 @@ fn square(corner: f64, side: f64) -> Silhouette {
 
 fn spans(shape: &Silhouette, shift: [f64; 2], row: i64) -> Vec<(i64, i64)> {
     let places = shift.map(|shift| [1.0, shift]);
-    let found = RowScan::new(shape, places, row..row + 1).spans(row);
+    let found = RowScan::new(
+        shape,
+        places,
+        row..row + 1,
+        -1024..1024,
+        FigmaRounding::Export,
+    )
+    .spans(row);
     found.iter().map(|span| (span.start, span.end)).collect()
 }
 

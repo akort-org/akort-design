@@ -1,4 +1,4 @@
-//! The gradient of a node in the picture that casts its shadow: whatever is stored of it there casts at full strength.
+//! Alpha masks on a silhouette leaf: whatever stores non-zero alpha in the silhouette picture casts at full strength.
 
 use std::ops::Range;
 
@@ -8,7 +8,7 @@ use super::super::FigmaRounding;
 use super::super::gradient::{GradientShape, GradientSpace, GradientTable, dithered_texel};
 use super::super::noise::NoiseTile;
 
-/// Read from Figma's cells `gradient-alpha` in `SH7-casters` and `fade-*` in `SH9-behind`.
+/// One fading gradient of a node in the silhouette picture that casts its shadow.
 #[derive(Debug, Clone)]
 pub struct FadingGradient {
     pub table: GradientTable,
@@ -28,10 +28,10 @@ impl FadingGradient {
         &self,
         [[across, x], [down, y]]: [[f64; 2]; 2],
         rounding: FigmaRounding,
-    ) -> Option<PlacedFade<'_>> {
+    ) -> Option<PlacedGradient<'_>> {
         let to_picture = Affine::new([across, 0.0, 0.0, down, x, y]) * self.node_to_canvas;
         let space = GradientSpace::new(self.shape, to_picture, self.node_size, self.paint)?;
-        Some(PlacedFade {
+        Some(PlacedGradient {
             fade: self,
             space,
             rounding,
@@ -39,13 +39,37 @@ impl FadingGradient {
     }
 }
 
-pub(super) struct PlacedFade<'f> {
+/// Mask applied to a single silhouette leaf (`Silhouette::Masked`): a texel casts iff any gradient shows.
+#[derive(Debug, Clone)]
+pub enum SilhouetteMask {
+    Gradients(Vec<FadingGradient>),
+}
+
+impl SilhouetteMask {
+    pub(super) fn placed(
+        &self,
+        places: [[f64; 2]; 2],
+        rounding: FigmaRounding,
+    ) -> Option<PlacedMask<'_>> {
+        match self {
+            Self::Gradients(gradients) => {
+                let placed: Vec<_> = gradients
+                    .iter()
+                    .filter_map(|g| g.placed(places, rounding))
+                    .collect();
+                (!placed.is_empty()).then_some(PlacedMask::Gradients(placed))
+            }
+        }
+    }
+}
+
+pub(super) struct PlacedGradient<'f> {
     fade: &'f FadingGradient,
     space: GradientSpace,
     rounding: FigmaRounding,
 }
 
-impl PlacedFade<'_> {
+impl PlacedGradient<'_> {
     /// Whether a texel of the picture, which has a noise of its own, stores more than nothing.
     fn shows(&self, x: i64, y: i64) -> bool {
         let position = self.space.position([x as f32 + 0.5, y as f32 + 0.5]);
@@ -53,6 +77,18 @@ impl PlacedFade<'_> {
         let noise = self.fade.noise.units_at(x as u32, y as u32);
         let color = self.fade.table.sample(position);
         dithered_texel(color, self.fade.opacity, noise, self.rounding)[3] > 0
+    }
+}
+
+pub(super) enum PlacedMask<'m> {
+    Gradients(Vec<PlacedGradient<'m>>),
+}
+
+impl PlacedMask<'_> {
+    fn shows(&self, x: i64, y: i64) -> bool {
+        match self {
+            Self::Gradients(gradients) => gradients.iter().any(|g| g.shows(x, y)),
+        }
     }
 
     /// The parts of `texels` in a row that show.

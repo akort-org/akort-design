@@ -52,6 +52,13 @@ pub(crate) struct CpuReplayParams {
     pub(crate) band_cull_pad_px: f32,
 }
 
+/// Coverage captured at `BeginMaskContent` during a prefix replay, relative to the root target.
+pub(crate) struct CapturedMask {
+    pub(crate) mask: Mask,
+    pub(crate) origin: (i32, i32),
+    pub(crate) _res: MemoryReservation,
+}
+
 /// Scene-to-pixel mapping of the surface being drawn; ROI offsets are post-translated.
 #[derive(Debug, Clone, Copy)]
 struct ReplayView {
@@ -234,6 +241,34 @@ impl<'a> CpuTinySkiaBackend<'a> {
         diagnostics: &mut Vec<CapabilityDiagnostic>,
         memo: &mut TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
+        self.set_band_visible_rows(display_list, params, kept_rows);
+        self.replay_pass(display_list, target, params, diagnostics, memo)
+    }
+
+    /// Replays `0..prefix_end` over a band and captures mask coverage at `BeginMaskContent`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replay_mask_prefix_band_with_memo<'d>(
+        &mut self,
+        display_list: &'d DisplayList,
+        target: &mut Pixmap,
+        params: CpuReplayParams,
+        kept_rows: Range<u32>,
+        prefix_end: usize,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        memo: &mut TextureSourceMemo<'d>,
+    ) -> DesignResult<Option<CapturedMask>> {
+        self.set_band_visible_rows(display_list, params, kept_rows);
+        self.run_pass(display_list, params, diagnostics, |backend| {
+            backend.replay_mask_prefix(display_list, prefix_end, target, params, memo)
+        })
+    }
+
+    fn set_band_visible_rows(
+        &mut self,
+        display_list: &DisplayList,
+        params: CpuReplayParams,
+        kept_rows: Range<u32>,
+    ) {
         let vp = Transform2D {
             m00: params.viewport_ts.sx,
             m01: params.viewport_ts.kx,
@@ -249,7 +284,6 @@ impl<'a> CpuTinySkiaBackend<'a> {
             params.eff_scale,
             self.look.kernel,
         ));
-        self.replay_pass(display_list, target, params, diagnostics, memo)
     }
 
     fn replay_pass<'d>(
@@ -260,6 +294,18 @@ impl<'a> CpuTinySkiaBackend<'a> {
         diagnostics: &mut Vec<CapabilityDiagnostic>,
         memo: &mut TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
+        self.run_pass(display_list, params, diagnostics, |backend| {
+            backend.replay_commands(display_list, target, params, memo)
+        })
+    }
+
+    fn run_pass<T>(
+        &mut self,
+        display_list: &DisplayList,
+        params: CpuReplayParams,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        run: impl FnOnce(&mut Self) -> DesignResult<T>,
+    ) -> DesignResult<T> {
         self.eff_scale = params.eff_scale;
         self.passes = params.passes;
         self.boolean_cache = None;
@@ -271,7 +317,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
         if self.last_pass.replace(identity) != Some(identity) {
             self.clear_stroke_cache();
         }
-        let result = self.replay_commands(display_list, target, params, memo);
+        let result = run(self);
         self.boolean_cache = None;
         extend_diagnostics_dedup(diagnostics, self.diagnostics.drain(..));
         result

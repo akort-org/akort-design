@@ -286,15 +286,38 @@ impl GlassParams {
             .min(f64::from(MAX_GLASS_RADIUS))
     }
 
-    /// Maximum backdrop reach in design px for scale-independent underlay and render-scan queries.
+    fn reach_design_at_eff(self, eff: f64) -> f64 {
+        let lattice = GlassLattice::new(self, eff);
+        let frost_c = eff * f64::from(self.effective_frost());
+        let raw_disp = self.raw_max_displacement_design();
+        let cap = lattice.max_tile_displacement();
+        let margin = lattice.cell_size() * 3.0 + 4.0;
+        let canvas_px = (frost_c + eff * raw_disp).min(cap) + margin;
+        (canvas_px / eff).ceil().min(f64::from(f32::MAX) * 0.25)
+    }
+
+    /// Maximum backdrop reach in design px for underlay and scoped render-scan queries.
+    ///
+    /// Pass `Some(scale)` when the export scale is known (unchanged for `scale >= 1.0`, expanded
+    /// for downscales where canvas lattice cells widen in design px); pass `None` when unknown.
     #[inline]
-    pub fn backdrop_reach_design(self) -> f64 {
+    pub fn backdrop_reach_design(self, export_scale: Option<f32>) -> f64 {
         let pad = self.padding_design();
         let tile_cap = pad + TILE_TEXELS as f64;
-        (f64::from(self.effective_frost()) + self.max_displacement_design())
+        let base = (f64::from(self.effective_frost()) + self.max_displacement_design())
             .max(pad)
             .min(tile_cap)
-            .min(f64::from(MAX_GLASS_RADIUS))
+            .min(f64::from(MAX_GLASS_RADIUS));
+        match export_scale.filter(|scale| scale.is_finite() && *scale > 0.0) {
+            Some(scale) if scale >= 1.0 => base,
+            Some(scale) => {
+                let s = f64::from(scale);
+                base.max(self.reach_design_at_eff(s))
+                    .max(self.reach_design_at_eff(2.0 * s))
+            }
+            // GLASS stays active at every positive scale, so unknown-scale import caps at MAX_GLASS_RADIUS.
+            None => f64::from(MAX_GLASS_RADIUS),
+        }
     }
 
     /// Per-axis maximum canvas-texel displacement from `fwd_linear`, bounded by the rounded lattice span.

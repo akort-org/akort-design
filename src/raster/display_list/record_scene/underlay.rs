@@ -218,8 +218,10 @@ fn blur_boxes(
                     let [x0, y0, x1, y1] = path.bounds;
                     let (min_x, min_y, max_x, max_y) =
                         transformed_rect_aabb(spec.transform, x0, y0, x1, y1);
-                    let reach =
-                        glass_scene_reach(spec.transform, spec.params.backdrop_reach_design());
+                    let reach = glass_scene_reach(
+                        spec.transform,
+                        spec.params.backdrop_reach_design(export_scale),
+                    );
                     let local = [min_x - reach, min_y - reach, max_x + reach, max_y + reach];
                     boxes.push(BlurBox {
                         bounds: [local[0] + x, local[1] + y, local[2] + x, local[3] + y],

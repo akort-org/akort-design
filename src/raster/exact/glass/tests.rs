@@ -354,7 +354,7 @@ fn end_to_end_1d_bars_matches_gl_refract_at_1x() {
 fn backdrop_reach_and_limit_clamping_diagnostics() {
     let normal = base_params();
     assert!(normal.clamped_limit_reason().is_none());
-    assert!(normal.backdrop_reach_canvas(2.0) > normal.backdrop_reach_design() * 2.0);
+    assert!(normal.backdrop_reach_canvas(2.0) > normal.backdrop_reach_design(Some(1.0)) * 2.0);
 
     let mut huge_frost = normal;
     huge_frost.frost = MAX_GLASS_RADIUS + 1.0;
@@ -371,7 +371,31 @@ fn backdrop_reach_and_limit_clamping_diagnostics() {
     huge_reach.depth = 10_000.0;
     huge_reach.refraction = 5.0;
     assert!(huge_reach.clamped_limit_reason().is_some());
-    assert!(huge_reach.backdrop_reach_design() <= f64::from(MAX_GLASS_RADIUS));
+    assert!(huge_reach.backdrop_reach_design(Some(1.0)) <= f64::from(MAX_GLASS_RADIUS));
+
+    // Downscales expand design-space reach as canvas lattice cells widen; scales >= 1 stay unchanged.
+    let frost_only = GlassParams {
+        size: [100.0, 112.0],
+        corner_radii: [0.0; 4],
+        depth: 0.0,
+        refraction: 0.0,
+        dispersion: 0.0,
+        light: 0.0,
+        angle_deg: 45.0,
+        frost: 1.0,
+        bevel: 0.0,
+        reflection: 0.0,
+    };
+    let at_1 = frost_only.backdrop_reach_design(Some(1.0));
+    let at_4 = frost_only.backdrop_reach_design(Some(4.0));
+    let at_0125 = frost_only.backdrop_reach_design(Some(0.125));
+    let at_001 = frost_only.backdrop_reach_design(Some(0.01));
+    let unknown = frost_only.backdrop_reach_design(None);
+    assert_eq!(at_1, 1.0);
+    assert_eq!(at_4, at_1);
+    assert!(at_0125 >= 41.0, "scale 0.125 reach too small: {at_0125}");
+    assert!(at_001 > at_0125);
+    assert!(unknown >= at_001 && unknown <= f64::from(MAX_GLASS_RADIUS));
 
     // High reflectionDistance (gv-reflect: r_ref = 20) stays bounded by one 512-texel tile's lattice span.
     let mut reflect = normal;

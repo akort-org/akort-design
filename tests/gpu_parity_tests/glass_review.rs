@@ -223,3 +223,106 @@ fn scaled_glass_over_bar_with_slice_seam_at_rim_matches_whole_and_cpu() {
         assert_same_bytes(&format!("{label} (whole vs cpu)"), &whole, &cpu.image);
     }
 }
+
+#[test]
+fn glass_standalone_downscaled_matches_whole_page_crop() {
+    if !require_gpu_or_skip("glass_standalone_downscaled_matches_whole_page_crop") {
+        return;
+    }
+    let scale = 0.125_f32;
+    let red = filled(
+        "red",
+        NodeKind::Rectangle,
+        [68.0, 0.0, 10.0, 128.0],
+        [1.0, 0.0, 0.0, 1.0],
+    );
+    let mut glass = filled(
+        "glass",
+        NodeKind::Rectangle,
+        [80.0, 8.0, 100.0, 112.0],
+        [1.0, 1.0, 1.0, 1.0 / 255.0],
+    );
+    glass.effects = vec![glass_effect_raw([
+        ("refractionRadius", 0.0),
+        ("refractionIntensity", 0.0),
+        ("specularIntensity", 0.0),
+        ("specularAngle", 45.0),
+        ("chromaticAberration", 0.0),
+        ("radius", 1.0),
+    ])];
+
+    let mut artboard = node("artboard", NodeKind::Frame, [0.0, 0.0, 256.0, 128.0]);
+    artboard.children = vec![NodeId::new("glass")];
+    artboard.fills.clear();
+
+    let mut page_scene = Scene::board(256.0, 128.0, vec![]);
+    page_scene.doc.nodes.clear();
+    page_scene.doc.nodes.insert(red.id.clone(), red.clone());
+    page_scene.doc.nodes.insert(glass.id.clone(), glass.clone());
+    page_scene
+        .doc
+        .nodes
+        .insert(artboard.id.clone(), artboard.clone());
+    page_scene.doc.pages = vec![akort_design::ir::PageMeta {
+        id: "page".into(),
+        background: None,
+        root_children: vec![NodeId::new("red"), NodeId::new("artboard")],
+        ..akort_design::ir::PageMeta::default()
+    }];
+    page_scene.root = NodeId::new("artboard");
+    page_scene.scale = scale;
+    page_scene.background = None;
+    page_scene.rounding = FigmaRounding::Export;
+
+    // Whole-page render with an outer 256x128 wrapper holding [red, artboard].
+    let mut whole_scene = Scene::board(256.0, 128.0, vec![red, artboard]);
+    whole_scene.doc.nodes.insert(glass.id.clone(), glass);
+    whole_scene
+        .doc
+        .nodes
+        .get_mut(&whole_scene.root)
+        .unwrap()
+        .fills
+        .clear();
+    whole_scene.scale = scale;
+    whole_scene.background = None;
+    whole_scene.rounding = FigmaRounding::Export;
+
+    let (whole_gpu, whole_cpu) = assert_parity("downscaled glass whole page", &whole_scene);
+    assert_same_bytes(
+        "downscaled glass whole page",
+        &whole_gpu.image,
+        &whole_cpu.image,
+    );
+
+    let solo_cpu = page_scene.render(RenderBackend::Cpu);
+    let solo_gpu = page_scene.render(RenderBackend::Gpu);
+    assert_same_bytes(
+        "downscaled glass standalone",
+        &solo_gpu.image,
+        &solo_cpu.image,
+    );
+
+    // Pixel (10, 8) lies on the left edge of the glass and must show the red bar behind the artboard.
+    let whole_px = crate::pixel_at(&whole_cpu.image, 10, 8);
+    let solo_px = crate::pixel_at(&solo_cpu.image, 10, 8);
+    assert!(
+        whole_px[0] > whole_px[1] && whole_px[3] > 10,
+        "expected red tint at whole-page pixel (10, 8), got {whole_px:?}"
+    );
+    assert_eq!(
+        solo_px, whole_px,
+        "standalone pixel (10, 8) {solo_px:?} != whole-page {whole_px:?}"
+    );
+    // Every pixel inside the glass box (x = 10..22, y = 1..15) must match the whole-page render.
+    for y in 1..15 {
+        for x in 10..22 {
+            assert_eq!(
+                crate::pixel_at(&solo_cpu.image, x, y),
+                crate::pixel_at(&whole_cpu.image, x, y),
+                "standalone vs whole-page mismatch at ({x}, {y})"
+            );
+        }
+    }
+    let _ = assert_parity("downscaled glass standalone", &page_scene);
+}

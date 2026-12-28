@@ -332,7 +332,7 @@ fn target_glass_reach(schema: &KiwiSchema, node: &crate::ir::NodeRecord) -> f32 
                 bevel: glass.bevel,
                 reflection: glass.reflection,
             };
-            reach = reach.max(params.backdrop_reach_design());
+            reach = reach.max(params.backdrop_reach_design(None));
         }
     }
     reach as f32
@@ -528,6 +528,38 @@ mod tests {
         assert!(
             reach >= 10.0,
             "scoped import reach for r=7 must cover downscaled 6..9 px outside glass, got {reach}"
+        );
+    }
+
+    #[test]
+    fn glass_scoped_import_covers_downscaled_border_sibling() {
+        let schema = KiwiSchema {
+            defs: Vec::new(),
+            defs_by_name: std::collections::BTreeMap::new(),
+        };
+        let mut glass = crate::ir::NodeRecord {
+            width: 100.0,
+            height: 112.0,
+            ..crate::ir::NodeRecord::default()
+        };
+        glass.transform.m02 = 80.0;
+        glass.transform.m12 = 8.0;
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("radius".to_owned(), crate::ir::PropertyValue::Float(1.0));
+        glass.effects.push(Effect {
+            visible: true,
+            blend_mode: crate::ir::BlendMode::Normal,
+            kind: EffectKind::Exotic {
+                kind: "GLASS".to_owned(),
+                raw: crate::ir::UnknownEffectRaw::from_metadata(crate::ir::PropertyValue::Object(
+                    map,
+                )),
+            },
+        });
+        let reach = target_glass_reach(&schema, &glass);
+        assert!(
+            reach >= 12.0,
+            "scoped import reach for frost=1 GLASS must cover downscaled page content 12 px away, got {reach}"
         );
     }
 }

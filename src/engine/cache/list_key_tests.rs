@@ -346,6 +346,77 @@ fn list_key_build_identity_is_stable_within_process() {
     assert_ne!(first, [0u8; 32]);
 }
 
+#[cfg(unix)]
+#[test]
+fn engine_constructors_initialize_program_identity_before_binary_replacement() {
+    use std::fs;
+    use std::os::fd::OwnedFd;
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
+
+    use super::{ENGINE_INIT_CALLS, hash_unix_exe_metadata};
+    use crate::engine::{DesignEngine, DesignEngineConfig};
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let before_new = ENGINE_INIT_CALLS.load(Ordering::Relaxed);
+    let _eng =
+        DesignEngine::with_config(dir.path(), DesignEngineConfig::default()).expect("with_config");
+    let after_new = ENGINE_INIT_CALLS.load(Ordering::Relaxed);
+    assert!(
+        after_new > before_new,
+        "DesignEngine::with_config must invoke init_build_identity_for_engine"
+    );
+
+    let root_file = fs::File::open(dir.path()).expect("open root dir");
+    let root_fd = OwnedFd::from(root_file);
+    let _eng_fd = DesignEngine::from_verified_root_fd(
+        dir.path().display().to_string(),
+        root_fd,
+        DesignEngineConfig::default(),
+    )
+    .expect("from_verified_root_fd");
+    let after_fd = ENGINE_INIT_CALLS.load(Ordering::Relaxed);
+    assert!(
+        after_fd > after_new,
+        "DesignEngine::from_verified_root_fd must invoke init_build_identity_for_engine"
+    );
+
+    // Capturing at construction pins build A's identity even if the path is atomically replaced before first render.
+    let exe_path = dir.path().join("akort-bin");
+    let replacement = dir.path().join("akort-bin.new");
+    fs::write(&exe_path, b"build-a").expect("write build A");
+    let meta_a = fs::metadata(&exe_path).expect("stat build A");
+    let expected_a = hash_unix_exe_metadata(&meta_a);
+
+    let slot: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
+    let capture = |path: &std::path::Path| {
+        slot.get_or_init(|| {
+            let meta = fs::metadata(path).map_err(|err| format!("stat failed: {err}"))?;
+            Ok(hash_unix_exe_metadata(&meta))
+        })
+        .clone()
+    };
+    let _ = capture(&exe_path);
+
+    fs::write(&replacement, b"build-b-longer").expect("write build B");
+    fs::rename(&replacement, &exe_path).expect("atomic replace");
+    let meta_b = fs::metadata(&exe_path).expect("stat build B");
+    assert_ne!(hash_unix_exe_metadata(&meta_b), expected_a);
+    assert_eq!(capture(&exe_path).expect("pinned identity"), expected_a);
+
+    // An unreadable path stays a typed error for later cache lookups instead of failing construction.
+    let err_slot: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
+    let missing = dir.path().join("missing-bin");
+    let err = err_slot
+        .get_or_init(|| {
+            let meta = fs::metadata(&missing).map_err(|e| format!("stat failed: {e}"))?;
+            Ok(hash_unix_exe_metadata(&meta))
+        })
+        .clone()
+        .unwrap_err();
+    assert!(err.contains("stat failed"));
+}
+
 #[test]
 fn list_key_from_peeked_matches_explicit_input() {
     let base = OwnedKeyFixture::base();

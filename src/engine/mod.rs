@@ -348,6 +348,7 @@ impl DesignEngine {
         let root = root.as_ref();
         let fs = JailedFs::new_with_limits(root, config.limits)?;
         let tx = TxManager::new(root)?;
+        cache::list_key::init_build_identity_for_engine();
         Ok(Self {
             fs,
             tx,
@@ -378,6 +379,7 @@ impl DesignEngine {
         let tx_fd = root_fd.try_clone()?;
         let fs = JailedFs::from_root_fd(root_display.clone(), root_fd)?.with_limits(config.limits);
         let tx = TxManager::from_root_fd_with_display(root_display, tx_fd)?;
+        cache::list_key::init_build_identity_for_engine();
         Ok(Self {
             fs,
             tx,

@@ -72,10 +72,24 @@ pub(crate) fn key_hex(key: &[u8; 32]) -> String {
     hex::encode(key)
 }
 
+static IDENTITY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
+#[cfg(test)]
+static ENGINE_INIT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Process-wide identity of the running executable, hashed once from its inode and timestamps.
 pub(crate) fn build_identity() -> Result<[u8; 32], String> {
-    static IDENTITY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
     IDENTITY.get_or_init(compute_build_identity).clone()
+}
+
+/// Captures program identity at first engine construction outside Linux without failing the constructor.
+pub(crate) fn init_build_identity_for_engine() {
+    #[cfg(test)]
+    ENGINE_INIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Replacing the program between process start and first engine construction with a build of the same version remains open.
+        let _ = build_identity();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -88,6 +102,7 @@ fn compute_build_identity() -> Result<[u8; 32], String> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn compute_build_identity() -> Result<[u8; 32], String> {
+    // Taken at first engine construction; replacing the binary between process start and first engine with the same version remains open.
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable: {err}"))?;
     let meta = std::fs::metadata(&exe)
@@ -113,6 +128,7 @@ fn hash_unix_exe_metadata(meta: &std::fs::Metadata) -> [u8; 32] {
 
 #[cfg(all(not(unix), not(target_arch = "wasm32")))]
 fn compute_build_identity() -> Result<[u8; 32], String> {
+    // Taken at first engine construction; replacing the binary between process start and first engine with the same version remains open.
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable: {err}"))?;
     let meta = std::fs::metadata(&exe)

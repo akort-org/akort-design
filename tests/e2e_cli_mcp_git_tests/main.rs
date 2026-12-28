@@ -8,6 +8,7 @@ mod git_recover;
 mod grouped_warnings;
 mod icons;
 mod import_gitignore;
+mod inspect;
 mod render_batch;
 
 use std::collections::BTreeMap;

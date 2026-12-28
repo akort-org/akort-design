@@ -62,7 +62,7 @@ pub(super) fn tapered_round_cap_reach(h: f64, slope_out: f64) -> f64 {
     }
 }
 
-/// Upper bound on the normal half-extent of a tapered round cap (equals `h` for non-widening ends).
+/// Maximum normal half-extent of a tapered round cap's control points (equals `h` for `slope_out <= 0`).
 pub(super) fn tapered_round_cap_peak_half(h: f64, slope_out: f64) -> f64 {
     if !h.is_finite() || h <= 0.0 {
         return 0.0;
@@ -75,6 +75,18 @@ pub(super) fn tapered_round_cap_peak_half(h: f64, slope_out: f64) -> f64 {
         .into_iter()
         .flat_map(|c| [c.p0.y, c.p1.y, c.p2.y, c.p3.y])
         .fold(h, |acc, y| acc.max(y.abs()))
+}
+
+/// Maximum radial reach of a tapered round cap's control points from the endpoint in any direction.
+pub(super) fn tapered_round_cap_radial_bound(h: f64, slope_out: f64) -> f64 {
+    if !h.is_finite() || h <= 0.0 {
+        return 0.0;
+    }
+    let cubics = tapered_round_cap_cubics(Point::ZERO, Vec2::new(1.0, 0.0), h, slope_out);
+    cubics
+        .into_iter()
+        .flat_map(|c| [c.p0, c.p1, c.p2, c.p3])
+        .fold(h, |acc, p| acc.max(p.x.hypot(p.y)))
 }
 
 /// Four cubics tracing a tapered round cap from `at - normal * h` through the tip to `at + normal * h`.
@@ -187,7 +199,7 @@ pub(crate) fn variable_width_line_cap_extents(
     .then_some(out)
 }
 
-/// Peak normal half-width of a variable-width round cap given an estimated path length `span_len`.
+/// Maximum radial reach of a variable-width round cap in any direction given span length `span_len`.
 pub(crate) fn variable_width_round_cap_peak(
     points: &[WidthPoint],
     weight: f32,
@@ -206,8 +218,8 @@ pub(crate) fn variable_width_round_cap_peak(
     let len = f64::from(span_len);
     let (a0, da0) = profile.eval_at(0.0);
     let (a1, da1) = profile.eval_at(1.0);
-    let p0 = tapered_round_cap_peak_half(w * a0, -w * da0 / len);
-    let p1 = tapered_round_cap_peak_half(w * a1, w * da1 / len);
+    let p0 = tapered_round_cap_radial_bound(w * a0, -w * da0 / len);
+    let p1 = tapered_round_cap_radial_bound(w * a1, w * da1 / len);
     let peak = p0.max(p1) as f32;
     peak.is_finite().then_some(peak)
 }

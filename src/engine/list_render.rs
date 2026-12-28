@@ -137,11 +137,18 @@ impl DesignEngine {
             return self.finish_cold_draw(loaded, node_id, req, StorePlan::Off, keep_entry);
         }
 
+        // Creating a device takes longer than checking an entry, so both run at once. Held until the frame is drawn.
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        let mut _gpu_prewarm = None;
         let outcome = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let limits = peeked.effective_limits.clamped_to_hard_ceilings();
             let eff_budget = Self::effective_budget(None, &limits);
             validate_render_request(req)?;
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            {
+                _gpu_prewarm = Some(crate::raster::gpu::prewarm(req.backend));
+            }
             let plan = match self.prepare_request_key(
                 file,
                 node_id,

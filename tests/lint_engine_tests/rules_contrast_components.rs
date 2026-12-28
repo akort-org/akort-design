@@ -9,9 +9,14 @@ use crate::common::config_only;
 
 const LIGHT_TEXT: &str = r##"text "Label" id="label" x=8 y=8 w=100 h=20 font="Inter" size=14 fill=#f0f0f0 color=#f0f0f0"##;
 
+const PHOTO: &[u8] = include_bytes!(
+    "../fixtures/first_version_project/assets/7cb78957faaa62b71d5817708932e11535e1d9d5c824dfc0496b214567aa576f.png"
+);
+
 /// Messages of the contrast errors of a document with these top-level blocks.
 fn contrast(body: &str) -> Vec<String> {
     let dir = TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("photo.png"), PHOTO).expect("write image");
     let source = format!("design \"D\" version=1 {{\n{body}\n}}\n");
     std::fs::write(dir.path().join("d.akdesign"), source).expect("write design");
     let engine = DesignEngine::new(dir.path()).expect("engine");
@@ -120,6 +125,12 @@ fn a_stroke_style_is_not_a_backdrop() {
 fn text_on_a_filled_child_is_still_reported() {
     let row = format!("frame \"Row\" id=\"row\" w=110 h=30 fill=#eeeeee {{\n{LIGHT_TEXT}\n}}");
     assert_one(&component("", &row), "#eeeeee");
+}
+
+#[test]
+fn text_on_an_image_without_fills_is_still_reported() {
+    let photo = format!("image \"photo.png\" id=\"photo\" w=110 h=30 {{\n{LIGHT_TEXT}\n}}");
+    assert_one(&component("", &photo), "#ffffff");
 }
 
 #[test]

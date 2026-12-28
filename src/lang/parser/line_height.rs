@@ -47,8 +47,9 @@ impl Parser<'_> {
         // Six decimals hide the error of the product: 1.1 * 100 is 110.00000000000001.
         let percent = (multiplier * 1e8).round() / 1e6;
         // Only suggest a percentage that reads back as the same multiplier.
-        let is_exact =
-            (percent as f32).is_finite() && (percent / 100.0) as f32 == multiplier as f32;
+        let is_exact = (percent as f32).is_finite()
+            && (percent as f32 == 0.0) == (multiplier == 0.0)
+            && (percent / 100.0) as f32 == multiplier as f32;
         if !is_exact || multiplier < 0.0 {
             return self.error_at(number, "line-height needs a unit", Some(FORMS_HINT));
         }

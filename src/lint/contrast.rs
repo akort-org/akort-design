@@ -418,17 +418,24 @@ fn paints_backdrop(
             .and_then(|t| lookup_token_color(resolved, t));
         color.map_or(0.0, |color| color.a)
     };
-    drawn.node.fills.iter().any(|paint| {
-        let inked = match &paint.kind {
-            PaintKind::Solid { color, token_ref } => color.a > 0.0 || token_alpha(token_ref) > 0.0,
-            kind if !kind.stops().is_empty() => kind
-                .stops()
-                .iter()
-                .any(|stop| stop.color.a > 0.0 || token_alpha(&stop.token_ref) > 0.0),
-            _ => true,
-        };
-        paint.visible && paint.opacity > 0.0 && inked
-    })
+    // The renderers draw the asset of an image node that states no fills.
+    let is_bare_image = drawn.node.kind == NodeKind::Image
+        && drawn.node.fills.is_empty()
+        && drawn.node.image_asset.is_some();
+    is_bare_image
+        || drawn.node.fills.iter().any(|paint| {
+            let inked = match &paint.kind {
+                PaintKind::Solid { color, token_ref } => {
+                    color.a > 0.0 || token_alpha(token_ref) > 0.0
+                }
+                kind if !kind.stops().is_empty() => kind
+                    .stops()
+                    .iter()
+                    .any(|stop| stop.color.a > 0.0 || token_alpha(&stop.token_ref) > 0.0),
+                _ => true,
+            };
+            paint.visible && paint.opacity > 0.0 && inked
+        })
 }
 
 pub fn resolve_effective_text_pair(

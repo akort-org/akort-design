@@ -30,10 +30,10 @@ fn check_groups_its_warnings_by_rule_and_names_the_lint_command() {
     assert_eq!(lines[0], "OK `d.akdesign`: 0 errors, 3 warnings, 0 info");
     assert_eq!(lines[1].trim(), "2  min-text-size");
     assert_eq!(lines[2].trim(), "1  no-empty-frames");
-    // The root is quoted when the temporary directory's path needs it.
     let hint = lines[3];
     assert!(hint.starts_with("Run `akort-design --root "), "{text}");
-    assert!(hint.contains(root), "{text}");
+    // The root is shell-quoted when the temporary directory's path needs it.
+    assert!(hint.contains(&root.replace('\'', "'\\''")), "{text}");
     assert!(hint.contains(" lint d.akdesign` for details"), "{text}");
 
     let listed = run_akort_ok(&["--root", root, "lint", "d.akdesign"]).stdout;

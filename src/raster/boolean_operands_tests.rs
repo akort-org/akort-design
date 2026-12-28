@@ -200,3 +200,121 @@ fn zero_width_stroked_rect_is_empty_in_union_and_subtract_and_forwards_diagnosti
         "boolean_shape Subtract(empty, small) must have empty outline"
     );
 }
+
+#[test]
+fn stroke_only_vector_renders_in_svg_and_boolean_for_plain_variable_and_wavering() {
+    use crate::ir::{DynamicStroke, NodeId, PageMeta, StrokeLook, WidthPoint};
+    use crate::raster::svg_export::export_svg_with_budget;
+    use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
+    use crate::traits::AssetLookup;
+
+    struct NoAssets;
+    impl AssetLookup for NoAssets {
+        fn get_asset(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+    let shaper = CosmicTextShaper::new();
+    let icons = LucideIconResolver;
+
+    let cases: [(&str, Option<StrokeLook>); 3] = [
+        ("plain", None),
+        (
+            "variable_width",
+            Some(StrokeLook {
+                width_points: vec![
+                    WidthPoint {
+                        position: 0.0,
+                        ascent: 0.2,
+                        descent: 0.2,
+                        segment: 0,
+                    },
+                    WidthPoint {
+                        position: 1.0,
+                        ascent: 1.0,
+                        descent: 1.0,
+                        segment: 0,
+                    },
+                ],
+                dynamic: None,
+                stroke_seed: None,
+            }),
+        ),
+        (
+            "wavering",
+            Some(StrokeLook {
+                width_points: Vec::new(),
+                dynamic: Some(DynamicStroke {
+                    frequency: 0.4,
+                    wiggle: 0.8,
+                    smoothen: 0.0,
+                }),
+                stroke_seed: Some(1),
+            }),
+        ),
+    ];
+
+    let budget = RequestMemoryBudget::new(1 << 24);
+    for (label, look) in cases {
+        let mut vec_node = NodeRecord {
+            id: NodeId::new("v"),
+            name: "v".to_owned(),
+            kind: NodeKind::Vector,
+            width: 200.0,
+            height: 20.0,
+            strokes: vec![Stroke {
+                paint: paint(),
+                weight: 10.0,
+                align: StrokeAlign::Center,
+                ..Stroke::default()
+            }],
+            vector: Some(VectorData {
+                stroke_path_commands: vec!["M 0 5 L 200 15".to_owned()],
+                ..VectorData::default()
+            }),
+            stroke_look: look.map(Box::new),
+            ..NodeRecord::default()
+        };
+        vec_node.normalize();
+
+        // 1. Boolean operand must produce a non-empty expanded outline.
+        let outcome = operand(&vec_node, [200.0, 20.0], &budget).unwrap();
+        let OperandShape::Owned(area) = outcome.shape else {
+            panic!("{label}: expected non-empty Owned Boolean operand for stroke-only vector");
+        };
+        let path = build_node_path(&area, 200.0, 20.0)
+            .unwrap()
+            .expect("expanded operand path");
+        assert!(
+            path.bounds().width() > 190.0 && path.bounds().height() > 10.0,
+            "{label}: unexpected operand bounds {:?}",
+            path.bounds()
+        );
+
+        // 2. SVG export must emit a <path ...> (not an empty <g>).
+        let page_id = NodeId::new("page");
+        let mut doc = AkDesignDocument::default();
+        doc.pages.push(PageMeta {
+            id: page_id.clone(),
+            name: "Page".to_owned(),
+            background: None,
+            root_children: vec![vec_node.id.clone()],
+        });
+        doc.nodes.insert(vec_node.id.clone(), vec_node);
+        let svg = export_svg_with_budget(
+            &doc,
+            &page_id,
+            &ResolvedView::default(),
+            &NoAssets,
+            &shaper,
+            &icons,
+            &budget,
+        )
+        .unwrap();
+        assert!(
+            svg.svg.contains("<path "),
+            "{label}: SVG dropped stroke-only vector:\n{}",
+            svg.svg
+        );
+    }
+}

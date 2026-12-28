@@ -5,12 +5,11 @@ use tiny_skia::FillRule;
 use super::boolean_outline::{BooleanShape, outline_of, skia_path};
 use super::display_list::record_fills::is_visible_paint;
 use super::display_list::record_strokes::{
-    all_subpaths_closed, expand_stroke_path_for_scale, per_side_stroke, stroke_spec,
+    expand_stroke_path_for_scale, per_side_stroke, stroke_spec,
 };
 use super::display_list::{PathData, StrokeAlignClip};
-use super::geometry::thin_shape_stroke;
 use super::paint::{StrokeLookResult, node_has_active_wavering, stroke_look_outline};
-use super::vector_outline::path_text;
+use super::vector_outline::{StrokeGeometry, path_text, resolve_node_stroke_geometry};
 use super::{
     build_node_local_transform, build_node_path, resolve_fill_rule, resolve_occurrence_box,
 };
@@ -163,23 +162,52 @@ fn stroke_shape(
         }
         return Ok(sides.map(|sides| leaf(&sides.path, sides.fill_rule.to_skia())));
     }
-    let thin = thin_shape_stroke(node, w, h, stroke);
-    let path = match &thin {
-        Some(thin) => Some(thin.path.clone()),
-        None => build_node_path(node, w, h)?,
-    };
-    let Some(path) = path else {
+    let Some(geom) = resolve_node_stroke_geometry(node, w, h, stroke)? else {
         return Ok(None);
     };
-    let is_open = thin.is_some() || (node.kind == NodeKind::Vector && !all_subpaths_closed(&path));
+    let (path, is_open, weight, thin) = match geom {
+        StrokeGeometry::BakedOutlines {
+            outlines,
+            fill_path,
+        } => {
+            let parts: Vec<BooleanShape> =
+                outlines.iter().map(|(p, rule)| leaf(p, *rule)).collect();
+            if parts.is_empty() {
+                return Ok(None);
+            }
+            let band = BooleanShape::Combine {
+                op: BooleanOp::Union,
+                parts,
+            };
+            if let Some(fill) = fill_path {
+                let op = match stroke.align {
+                    crate::ir::StrokeAlign::Inside => BooleanOp::Intersect,
+                    crate::ir::StrokeAlign::Outside => BooleanOp::Subtract,
+                    crate::ir::StrokeAlign::Center => return Ok(Some(band)),
+                };
+                let inside = leaf(&fill, resolve_fill_rule(node));
+                return Ok(Some(BooleanShape::Combine {
+                    op,
+                    parts: vec![band, inside],
+                }));
+            }
+            return Ok(Some(band));
+        }
+        StrokeGeometry::Centerline {
+            path,
+            open_shape,
+            weight,
+            thin,
+        } => (path, open_shape, weight, thin),
+    };
     if let Some(look) = node
         .stroke_look
         .as_deref()
         .filter(|look| look.has_variable_width() || look.has_wavering())
     {
         let mut eff_stroke = stroke.clone();
-        if let Some(thin) = &thin {
-            eff_stroke.weight = thin.weight;
+        if thin.is_some() {
+            eff_stroke.weight = weight;
             eff_stroke.align = crate::ir::StrokeAlign::Center;
         }
         let outcome = stroke_look_outline(&path, &eff_stroke, is_open, look, budget)?;
@@ -203,8 +231,8 @@ fn stroke_shape(
         }
     }
     let mut spec = stroke_spec(node, stroke, [w, h], is_open);
-    if let Some(thin) = &thin {
-        spec.weight = thin.weight;
+    if thin.is_some() {
+        spec.weight = weight;
     }
     let data = PathData::from_tiny_skia_path(&path);
     let area = expand_stroke_path_for_scale(&data, [w, h], &spec, 1.0, budget)?;

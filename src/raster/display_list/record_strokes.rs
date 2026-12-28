@@ -20,7 +20,9 @@ use crate::raster::paint::{
     StrokeLookResult, build_arrow_caps_path_budgeted, dash_and_stroke_budgeted,
     fit_and_stroke_budgeted, line_between_heads, node_has_active_wavering, stroke_look_outline,
 };
-use crate::raster::vector_outline::{mixes_caps_or_joins, straddling, stroke_with_vertex_styles};
+use crate::raster::vector_outline::{
+    mixes_caps_or_joins, straddling, stroke_with_vertex_styles, vector_stroke_fallback_commands,
+};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 
 use super::record_ctx::RecordContext;
@@ -364,15 +366,8 @@ fn prepare_stored_strokes(
     }
 
     // Tier 4: Unbaked Vector stroke centerline fallback (or editable outline when stored stroke is stale).
-    let fallback_cmds = if !vd.stroke_path_commands.is_empty() {
-        Some(&vd.stroke_path_commands)
-    } else if !vec_stored_current && vd.path_commands.is_empty() && !vd.outline.is_empty() {
-        Some(&vd.outline)
-    } else {
-        None
-    };
     if is_vec
-        && let Some(cmds) = fallback_cmds
+        && let Some(cmds) = vector_stroke_fallback_commands(vd, !vec_stored_current)
         && let Some(p) = ctx
             .build_vector_path_for_node(cmds, node.id.as_str())?
             .and_then(|p| scale_vector_path_for_node(node, p, w, h))

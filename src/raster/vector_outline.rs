@@ -1,16 +1,21 @@
 //! What single vertices of a vector change: rounded corners of its outline, and caps and joins of its stroke.
 
-use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Transform};
+use tiny_skia::{FillRule, LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     CornerRadii, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap, StrokeJoin, VectorData,
 };
 use crate::limits::RequestMemoryBudget;
-use crate::raster::geometry::{build_node_path, build_vector_path_checked, thin_shape_stroke};
+use crate::raster::display_list::record_strokes::all_subpaths_closed;
+use crate::raster::geometry::{
+    ThinStroke, build_node_path, build_vector_path, build_vector_path_checked,
+    scale_vector_path_for_node, thin_shape_stroke,
+};
 use crate::raster::paint::{
     CapShape, build_skia_stroke, fit_and_stroke_budgeted, line_ends, push_cap, push_join, trim_ends,
 };
+use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 
 /// Handle length of a quarter circle with radius 1.
 const KAPPA: f64 = 0.552_284_749_8;
@@ -541,6 +546,109 @@ pub(crate) fn push_half_circle(
     out.cubic_to(a[0], a[1], b[0], b[1], tip[0], tip[1]);
     out.cubic_to(c[0], c[1], d[0], d[1], end[0], end[1]);
     out.close();
+}
+
+/// Resolved geometry for stroking a node: either a centreline to expand or stored filled outlines.
+pub(crate) enum StrokeGeometry {
+    Centerline {
+        path: Path,
+        open_shape: bool,
+        weight: f32,
+        thin: Option<ThinStroke>,
+    },
+    BakedOutlines {
+        outlines: Vec<(Path, FillRule)>,
+        fill_path: Option<Path>,
+    },
+}
+
+/// Fallback centreline path strings for a vector without a current stored outline.
+pub(crate) fn vector_stroke_fallback_commands(
+    vd: &VectorData,
+    allow_outline: bool,
+) -> Option<&[String]> {
+    if !vd.stroke_path_commands.is_empty() {
+        Some(&vd.stroke_path_commands)
+    } else if allow_outline && vd.path_commands.is_empty() && !vd.outline.is_empty() {
+        Some(&vd.outline)
+    } else {
+        None
+    }
+}
+
+/// Resolves the centreline or stored stroke outline of `node` as the rasterizer does.
+pub(crate) fn resolve_node_stroke_geometry(
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+    stroke: &Stroke,
+) -> DesignResult<Option<StrokeGeometry>> {
+    if let Some(thin) = thin_shape_stroke(node, w, h, stroke) {
+        let path = thin.path.clone();
+        let weight = thin.weight;
+        return Ok(Some(StrokeGeometry::Centerline {
+            path,
+            open_shape: true,
+            weight,
+            thin: Some(thin),
+        }));
+    }
+    if node.kind == NodeKind::Vector
+        && let Some(vd) = node.vector.as_ref()
+    {
+        if let Some(cmds) = vector_stroke_fallback_commands(vd, true)
+            && let Some(path) =
+                build_vector_path(cmds).and_then(|p| scale_vector_path_for_node(node, p, w, h))
+        {
+            let open_shape = !all_subpaths_closed(&path);
+            return Ok(Some(StrokeGeometry::Centerline {
+                path,
+                open_shape,
+                weight: stroke.weight,
+                thin: None,
+            }));
+        }
+        if let Some(path) = build_node_path(node, w, h)? {
+            let open_shape = !all_subpaths_closed(&path);
+            return Ok(Some(StrokeGeometry::Centerline {
+                path,
+                open_shape,
+                weight: stroke.weight,
+                thin: None,
+            }));
+        }
+        if !vd.baked_stroke_paths.is_empty() {
+            let default_rule = resolve_fill_rule(node);
+            let mut outlines = Vec::with_capacity(vd.baked_stroke_paths.len());
+            for (i, cmd) in vd.baked_stroke_paths.iter().enumerate() {
+                let rule = vd
+                    .baked_stroke_windings
+                    .get(i)
+                    .map_or(default_rule, |s| fill_rule_from_str(s));
+                if let Some(p) = build_vector_path(std::slice::from_ref(cmd))
+                    .and_then(|p| scale_vector_path_for_node(node, p, w, h))
+                {
+                    outlines.push((p, rule));
+                }
+            }
+            if !outlines.is_empty() {
+                return Ok(Some(StrokeGeometry::BakedOutlines {
+                    outlines,
+                    fill_path: None,
+                }));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(path) = build_node_path(node, w, h)? else {
+        return Ok(None);
+    };
+    Ok(Some(StrokeGeometry::Centerline {
+        path,
+        open_shape: node.kind == NodeKind::Line,
+        weight: stroke.weight,
+        thin: None,
+    }))
 }
 
 #[cfg(test)]

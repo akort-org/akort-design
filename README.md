@@ -207,6 +207,9 @@ cargo build --release --locked
 # Render a .fig or .akdesign node to PNG (GPU with automatic CPU fallback)
 akort-design render design.fig --node 1:2 --scale 2 --backend auto -o screen.png
 
+# Load extra font directories (ahead of OPENPENCIL_FONT_DIRS) and pick an emoji font
+akort-design render design.fig --node 1:2 --font-dir ./fonts --emoji noto -o screen.png
+
 # Batch-render multiple nodes while loading the file and GPU once
 akort-design render design.fig --node 1:2 --node 1:3 -o out/
 
@@ -233,6 +236,11 @@ Commands:
   check | build (compile) | import | sync-back | extract | tokens
   fmt | lint | icons | render (export) | diff | watch | mcp | parity | vcs
 ```
+
+### Fonts and Color Emoji
+
+- **`--font-dir DIR`** (repeatable on `render`/`export`, `build`/`compile`, `check`, `lint`, `diff`, `watch`, `parity`, `mcp`): searches each directory recursively ahead of `OPENPENCIL_FONT_DIRS`, emitting `BuiltInFontReplaced` and `FontDirUnusable` diagnostics and scoping the compile cache key. In the Rust library API, set `DesignEngineConfig::font_dirs`.
+- **`--emoji <auto|apple|noto|PATH>`** (on `render` PNG, `diff --visual`, `parity --engine rust`, `mcp`): selects the color emoji font (`auto` tries Apple Color Emoji, Noto Color Emoji, then other installed color fonts; `apple`, `noto`, or a font file path restrict rendering to that source only). Missing sources or glyphs emit `EmojiGlyphUnavailable` without silent fallback, and rendering with a non-Apple emoji font emits a once-per-run `EmojiFontNotFigma` diagnostic. Apple Color Emoji is proprietary and may not be redistributed; install or point to your own copy. In the Rust library API, set `DesignEngineConfig::emoji` or override per call via `RenderRequest::emoji`.
 
 > **Breaking `.akdesign` syntax change in `v1.1.0`:** `line-height` now strictly requires an explicit unit (`24px`, `155%`, or `auto`). Unitless values (e.g. `line-height=24` or `line-height=1.55`) fail loudly at parse time with a fix hint; existing `v1.0.0` `.akdesign` files using bare pixel line-heights need `px` added.
 

@@ -222,6 +222,11 @@ impl DesignEngine {
             backend: req.backend,
             rounding: req.rounding,
             look: req.look,
+            emoji: req
+                .emoji
+                .clone()
+                .unwrap_or_else(|| self.config.emoji.clone()),
+            font_dirs: self.config.font_dirs.clone(),
         };
         let mut output = render_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts)?;
         let fonts = self.shaper.font_diagnostics().to_vec();

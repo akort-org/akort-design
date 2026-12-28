@@ -62,25 +62,32 @@ const DIFF_PCT_TOLERANCE: f64 = 1e-6;
 pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
     match cmd.name {
         "mcp" => {
-            let engine =
-                DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?;
+            let engine = DesignEngine::with_config(
+                cmd.root.as_deref().unwrap_or("."),
+                cmd.engine_config()?,
+            )?;
             // An interrupted commit blocks the read; the server must still start, and every call reports the state.
             if let Err(err) = crate::cmd_author::warn_raised_limits(&engine) {
                 eprintln!("warning[ManifestLimitsUnknown]: {err}");
+            }
+            for diag in engine.shaper().font_diagnostics() {
+                eprintln!("warning[{}]: {}", diag.code, diag.message);
             }
             run_stdio_server(&engine).map_err(DesignError::Io)?;
             Ok(0)
         }
         "parity" => run_parity(cmd),
         "vcs textconv" => {
-            let limits = cmd.engine_config().limits;
+            let limits = cmd.engine_config()?.limits;
             run_vcs_textconv(cmd.pos(0), &limits)
         }
         "vcs merge" => run_vcs_merge(cmd),
         "vcs recover" => {
-            let r =
-                DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?
-                    .recover_transactions()?;
+            let r = DesignEngine::with_config(
+                cmd.root.as_deref().unwrap_or("."),
+                cmd.engine_config()?,
+            )?
+            .recover_transactions()?;
             if cmd.json {
                 print_json(&r)?;
             } else {
@@ -372,7 +379,7 @@ fn retained_uncovered_bytes(doc: &AkDesignDocument, assets: Option<&AssetStore>)
 }
 
 fn run_vcs_merge(cmd: &ParsedCmd) -> DesignResult<u8> {
-    let limits = cmd.engine_config().limits;
+    let limits = cmd.engine_config()?.limits;
     let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
     Ok(run_vcs_merge_with_budget(
         cmd.pos(0),

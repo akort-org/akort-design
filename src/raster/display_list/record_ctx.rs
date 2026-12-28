@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use tiny_skia::Path;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, FontFaceData, GradientStop,
-    ImageScaleMode, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, PatternPaint,
+    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, EmojiSource, FontFaceData,
+    GradientStop, ImageScaleMode, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, PatternPaint,
     PreparedRenderData, PreservedFigData, ResolvedView, Transform2D, UnknownPaintRaw, WireGuid,
 };
 use crate::kiwi::{
@@ -36,6 +37,8 @@ pub(crate) struct RecordInputs<'a> {
     pub(crate) cosmic_shaper: Option<&'a crate::text_icons::CosmicTextShaper>,
     pub(crate) limits: DesignLimits,
     pub(crate) budget: RequestMemoryBudget,
+    pub(crate) emoji: EmojiSource,
+    pub(crate) font_dirs: &'a [PathBuf],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +130,8 @@ pub(crate) struct RecordContext<'a> {
     pub(crate) cosmic_shaper: Option<&'a crate::text_icons::CosmicTextShaper>,
     pub(crate) limits: DesignLimits,
     pub(crate) budget: RequestMemoryBudget,
+    pub(crate) emoji: EmojiSource,
+    pub(crate) font_dirs: &'a [PathBuf],
     pub(crate) builder: DisplayListBuilder,
     /// The sources of the patterns being recorded, outermost first.
     pub(super) pattern_sources: Vec<NodeId>,
@@ -162,6 +167,8 @@ impl<'a> RecordContext<'a> {
             cosmic_shaper: inputs.cosmic_shaper,
             limits: inputs.limits,
             budget: inputs.budget,
+            emoji: inputs.emoji,
+            font_dirs: inputs.font_dirs,
             builder,
             pattern_sources: Vec::new(),
             scene_remap: None,
@@ -191,6 +198,8 @@ impl<'a> RecordContext<'a> {
             cosmic_shaper: self.cosmic_shaper,
             limits: self.limits,
             budget: self.budget.clone(),
+            emoji: self.emoji.clone(),
+            font_dirs: self.font_dirs,
         }
     }
 

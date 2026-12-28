@@ -1,8 +1,9 @@
 //! Color emoji text icon tests.
 
 use akort_design::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, DerivedTextData, DerivedTextGlyph, NodeId,
-    NodeKind, NodeRecord, PreservedFigData, RawBlobRef, ResolvedView, RgbaImage, WireGuid,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, DerivedTextData, DerivedTextGlyph,
+    EmojiSource, NodeId, NodeKind, NodeRecord, PreservedFigData, RawBlobRef, ResolvedView,
+    RgbaImage, WireGuid,
 };
 use akort_design::raster::display_list::{DisplayList, InlineImage, PaintCmd};
 use akort_design::raster::{RasterOptions, Rasterizer};
@@ -107,6 +108,14 @@ impl Drawn {
 
 /// Draws a black "▶ Play" text node from saved glyphs, the way an imported Figma file does.
 fn draw(glyphs: Vec<DerivedTextGlyph>, glyph_blobs: Vec<u32>) -> Drawn {
+    draw_with_options(glyphs, glyph_blobs, RasterOptions::default())
+}
+
+fn draw_with_options(
+    glyphs: Vec<DerivedTextGlyph>,
+    glyph_blobs: Vec<u32>,
+    options: RasterOptions,
+) -> Drawn {
     let guid = WireGuid::new(1, 42);
     let mut preserved = PreservedFigData::default();
     let blobs = &mut preserved.extra_blobs;
@@ -140,7 +149,6 @@ fn draw(glyphs: Vec<DerivedTextGlyph>, glyph_blobs: Vec<u32>) -> Drawn {
 
     let (resolved, shaper) = (ResolvedView::default(), CosmicTextShaper::new());
     let rasterizer = Rasterizer::new(&doc, &resolved, &NoAssets, &shaper, &LucideIconResolver);
-    let options = RasterOptions::default();
     let (list, diagnostics) = rasterizer.record_node(&id, &options).expect("record");
     let output = rasterizer.render_node(&id, &options).expect("render");
     Drawn {
@@ -233,4 +241,52 @@ fn outline_glyphs_beside_an_emoji_still_fill() {
         count += 1;
     }
     assert_eq!(count, 49);
+}
+
+#[test]
+fn emoji_source_options_do_not_fall_back_and_report_non_figma_font_once() {
+    require_noto_color_emoji();
+    let second = DerivedTextGlyph {
+        position_x: Some(24.0),
+        first_character: Some(2),
+        ..emoji_glyph(&PLAY)
+    };
+    let noto = draw_with_options(
+        vec![emoji_glyph(&PLAY), second],
+        vec![PLACEHOLDER_BLOB],
+        RasterOptions {
+            emoji: EmojiSource::Noto,
+            ..RasterOptions::default()
+        },
+    );
+    assert_eq!(noto.inline_images().len(), 2);
+    let non_figma: Vec<_> = noto
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "EmojiFontNotFigma")
+        .collect();
+    assert_eq!(non_figma.len(), 1, "{:?}", noto.diagnostics);
+    assert!(non_figma[0].node_id.is_none(), "{:?}", non_figma[0]);
+    assert!(
+        non_figma[0].message.contains("Noto Color Emoji")
+            && non_figma[0].message.contains("Apple Color Emoji"),
+        "{:?}",
+        non_figma[0]
+    );
+
+    let apple = draw_with_options(
+        vec![emoji_glyph(&PLAY)],
+        vec![PLACEHOLDER_BLOB],
+        RasterOptions {
+            emoji: EmojiSource::Apple,
+            ..RasterOptions::default()
+        },
+    );
+    assert!(apple.inline_images().is_empty());
+    let unavailable = apple.unavailable();
+    assert_eq!(unavailable.len(), 1, "{:?}", apple.diagnostics);
+    assert!(
+        unavailable[0].contains("apple") && unavailable[0].contains("Apple Color Emoji"),
+        "{unavailable:?}"
+    );
 }

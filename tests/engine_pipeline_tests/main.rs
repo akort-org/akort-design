@@ -4,6 +4,7 @@
 mod authored_roundtrip;
 mod cache_render;
 mod common;
+mod font_emoji_options;
 mod line_height;
 mod render_scope;
 mod render_session;

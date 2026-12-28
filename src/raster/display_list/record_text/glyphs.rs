@@ -10,9 +10,10 @@ use tiny_skia::{PathBuilder, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData,
-    DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
-    ResolvedView, ShapedGlyphRun, StoredStyleColor, TextData, WireGuid,
+    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, DecorationRect,
+    DerivedSymbolText, DerivedTextData, DerivedTextGlyph, EmojiSource, FontFaceData, NodeKind,
+    NodeRecord, OccurrenceId, PreservedFigData, ResolvedView, ShapedGlyphRun, StoredStyleColor,
+    TextData, WireGuid,
 };
 use crate::limits::MemoryReservation;
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
@@ -20,7 +21,9 @@ use crate::raster::{
     estimate_shaped_text_bytes, own_text_style_color, run_own_color, run_style_for_cluster,
     utf16_offset_to_utf8,
 };
-use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
+use crate::text_icons::emoji::{
+    EmojiRaster, FIGMA_EMOJI_FAMILY, is_figma_emoji_family, rasterize_emoji,
+};
 
 use super::super::record_ctx::{CachedGlyphBlob, RecordContext};
 use super::super::{PaintCmd, PathData, PathId};
@@ -322,10 +325,32 @@ fn push_emoji<'g>(
     }
     let raster = match cache.entry((code_points, target_px.to_bits())) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => entry.insert(rasterize_emoji(code_points, target_px, &ctx.budget)?),
+        Entry::Vacant(entry) => entry.insert(rasterize_emoji(
+            code_points,
+            target_px,
+            &ctx.emoji,
+            ctx.font_dirs,
+            &ctx.budget,
+        )?),
     };
     match raster {
-        EmojiRaster::Image { image, .. } => {
+        EmojiRaster::Image { image, family, .. } => {
+            if !is_figma_emoji_family(family) {
+                let message = match &ctx.emoji {
+                    EmojiSource::FontFile(path) => format!(
+                        "emoji drawn with '{family}' from `{}` (asked for that font file); Figma draws emoji with '{FIGMA_EMOJI_FAMILY}'",
+                        path.display()
+                    ),
+                    other => format!(
+                        "emoji drawn with '{family}' (asked for '{other}'); Figma draws emoji with '{FIGMA_EMOJI_FAMILY}'"
+                    ),
+                };
+                ctx.push_diagnostic_dedup(CapabilityDiagnostic {
+                    code: "EmojiFontNotFigma".to_owned(),
+                    node_id: None,
+                    message,
+                })?;
+            }
             let [image_w, image_h] = [image.width(), image.height()].map(|side| side as f32);
             let fit = (w / image_w).min(h / image_h);
             let node_size = [image_w * fit, image_h * fit];

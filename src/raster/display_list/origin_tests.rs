@@ -23,6 +23,8 @@ pub(super) fn record_export(nodes: Vec<NodeRecord>, resolved: &ResolvedView) -> 
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(4 * 1024 * 1024),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let target = StandaloneTarget {
         occ: resolve_root_occurrence(&doc, resolved, &root).unwrap(),

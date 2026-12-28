@@ -56,10 +56,13 @@ pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
 
 pub(super) fn open_file(cmd: &ParsedCmd) -> DesignResult<(DesignEngine, String)> {
     let (ws, rel) = resolve_workspace_and_file(cmd.root.as_deref(), cmd.pos(0))?;
-    let engine = DesignEngine::with_config(&ws, cmd.engine_config())?;
+    let engine = DesignEngine::with_config(&ws, cmd.engine_config()?)?;
     // These report it among their own diagnostics.
     if !matches!(cmd.name, "build" | "render" | "import") {
         warn_raised_limits(&engine)?;
+        if matches!(cmd.name, "check" | "lint" | "watch") {
+            emit_diagnostics_stderr(engine.shaper().font_diagnostics());
+        }
     }
     Ok((engine, rel))
 }
@@ -231,7 +234,7 @@ fn run_extract(cmd: &ParsedCmd) -> DesignResult<u8> {
         .opt("--to")
         .ok_or_else(|| invalid_param("`extract` requires --to <path>"))?;
     let engine =
-        DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?;
+        DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config()?)?;
     warn_raised_limits(&engine)?;
     let pascal = match cmd.opt("--name") {
         Some(n) => n.to_owned(),

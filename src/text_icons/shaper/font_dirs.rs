@@ -15,6 +15,7 @@ use crate::ir::CapabilityDiagnostic;
 use crate::linker::sha256_hex;
 
 pub(super) const FONT_DIRS_VAR: &str = "OPENPENCIL_FONT_DIRS";
+const EXTRA_DIRS_LABEL: &str = "font_dirs";
 const UNUSABLE: &str = "FontDirUnusable";
 const REPLACED: &str = "BuiltInFontReplaced";
 /// All fonts of the directories together; they stay in memory.
@@ -40,8 +41,36 @@ impl FontDirs {
     }
 
     /// Loads the fonts of `dirs`, a list like `PATH`, into `db`, which holds the built-in ones.
+    #[cfg(test)]
     pub(super) fn load(dirs: &OsStr, db: &mut fontdb::Database) -> Self {
+        Self::load_with_extra(&[], Some(dirs), db)
+    }
+
+    /// Loads `extra` directories first, then any `PATH`-like `env_dirs`, into `db`.
+    pub(super) fn load_with_extra(
+        extra: &[PathBuf],
+        env_dirs: Option<&OsStr>,
+        db: &mut fontdb::Database,
+    ) -> Self {
+        let mut entries: Vec<(PathBuf, &'static str)> = extra
+            .iter()
+            .map(|dir| (dir.clone(), EXTRA_DIRS_LABEL))
+            .collect();
+        if let Some(dirs) = env_dirs {
+            entries.extend(
+                std::env::split_paths(dirs)
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map(|dir| (dir, FONT_DIRS_VAR)),
+            );
+        }
+        Self::load_entries(&entries, db)
+    }
+
+    fn load_entries(entries: &[(PathBuf, &'static str)], db: &mut fontdb::Database) -> Self {
         let mut out = Self::default();
+        if entries.is_empty() {
+            return out;
+        }
         let built_in: Vec<fontdb::FaceInfo> = db.faces().cloned().collect();
         let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
         for face in &built_in {
@@ -51,18 +80,18 @@ impl FontDirs {
         }
         let copies = seen.clone();
         let mut content: Vec<u8> = Vec::new();
-        for dir in std::env::split_paths(dirs).filter(|dir| !dir.as_os_str().is_empty()) {
+        for (dir, source) in entries {
             let mut files = Vec::new();
-            out.find_fonts(&dir, MAX_DEPTH, &mut files);
+            out.find_fonts(dir, source, MAX_DEPTH, &mut files);
             files.sort();
             if files.is_empty() && dir.is_dir() {
                 out.report(
                     UNUSABLE,
-                    format!("{FONT_DIRS_VAR}: `{}` holds no font", dir.display()),
+                    format!("{source}: `{}` holds no font", dir.display()),
                 );
             }
             for file in files {
-                let Some(bytes) = out.read_font(&file) else {
+                let Some(bytes) = out.read_font(&file, source) else {
                     continue;
                 };
                 let digest: [u8; 32] = Sha256::digest(&bytes).into();
@@ -73,16 +102,13 @@ impl FontDirs {
                 let ids = db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
                 if ids.is_empty() {
                     let file = file.display();
-                    out.report(
-                        UNUSABLE,
-                        format!("{FONT_DIRS_VAR}: `{file}` is no usable font"),
-                    );
+                    out.report(UNUSABLE, format!("{source}: `{file}` is no usable font"));
                     continue;
                 }
                 content.extend(digest);
                 out.loaded_bytes += len;
                 for id in ids {
-                    out.replace_built_in(db, &built_in, id, &file);
+                    out.replace_built_in(db, &built_in, id, &file, source);
                 }
             }
         }
@@ -95,16 +121,13 @@ impl FontDirs {
         out
     }
 
-    fn find_fonts(&mut self, dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    fn find_fonts(&mut self, dir: &Path, source: &str, depth: usize, files: &mut Vec<PathBuf>) {
         let entries = std::fs::read_dir(dir).and_then(Iterator::collect::<Result<Vec<_>, _>>);
         let entries = match entries {
             Ok(entries) => entries,
             Err(err) => {
                 let dir = dir.display();
-                self.report(
-                    UNUSABLE,
-                    format!("{FONT_DIRS_VAR}: `{dir}` cannot be read: {err}"),
-                );
+                self.report(UNUSABLE, format!("{source}: `{dir}` cannot be read: {err}"));
                 return;
             }
         };
@@ -113,9 +136,9 @@ impl FontDirs {
             if path.is_dir() {
                 if depth == 0 {
                     let dir = path.display();
-                    self.report(UNUSABLE, format!("{FONT_DIRS_VAR}: `{dir}` lies too deep"));
+                    self.report(UNUSABLE, format!("{source}: `{dir}` lies too deep"));
                 } else {
-                    self.find_fonts(&path, depth - 1, files);
+                    self.find_fonts(&path, source, depth - 1, files);
                 }
             } else if is_font_name(&path) {
                 files.push(path);
@@ -123,21 +146,20 @@ impl FontDirs {
         }
     }
 
-    fn read_font(&mut self, file: &Path) -> Option<Vec<u8>> {
+    fn read_font(&mut self, file: &Path, source: &str) -> Option<Vec<u8>> {
         let shown = file.display();
         let len = std::fs::metadata(file).map_or(0, |meta| meta.len());
         if self.loaded_bytes as u64 + len > MAX_BYTES {
             let limit = MAX_BYTES / (1024 * 1024);
-            let message = format!(
-                "{FONT_DIRS_VAR}: `{shown}` is left out, the fonts take more than {limit} MiB"
-            );
+            let message =
+                format!("{source}: `{shown}` is left out, the fonts take more than {limit} MiB");
             self.report(UNUSABLE, message);
             return None;
         }
         match std::fs::read(file) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
-                let message = format!("{FONT_DIRS_VAR}: `{shown}` cannot be read: {err}");
+                let message = format!("{source}: `{shown}` cannot be read: {err}");
                 self.report(UNUSABLE, message);
                 None
             }
@@ -151,6 +173,7 @@ impl FontDirs {
         built_in: &[fontdb::FaceInfo],
         id: fontdb::ID,
         file: &Path,
+        source: &str,
     ) {
         let Some(new) = db.face(id).cloned() else {
             return;
@@ -165,7 +188,7 @@ impl FontDirs {
             };
             db.remove_face(old.id);
             let message = format!(
-                "the font '{family}' of `{}` ({FONT_DIRS_VAR}) is used in place of the built-in '{}'",
+                "the font '{family}' of `{}` ({source}) is used in place of the built-in '{}'",
                 file.display(),
                 old.post_script_name,
             );
@@ -239,5 +262,41 @@ mod tests {
         assert_eq!(codes(&dirs), [UNUSABLE; 3], "{:?}", dirs.diagnostics);
         assert!(dirs.fingerprint.is_some());
         assert_eq!(db.len(), 1);
+    }
+
+    #[test]
+    fn extra_dirs_precede_env_dirs_and_differ_in_fingerprint() {
+        let extra = tempfile::tempdir().expect("extra");
+        let env = tempfile::tempdir().expect("env");
+        let first = [INTER_FONT_TTF, &[1]].concat();
+        let second = [INTER_FONT_TTF, &[2]].concat();
+        std::fs::write(extra.path().join("First.ttf"), &first).expect("first");
+        std::fs::write(env.path().join("Second.ttf"), &second).expect("second");
+
+        let mut db_ab = inter_only();
+        let dirs_ab = FontDirs::load_with_extra(
+            &[extra.path().to_path_buf()],
+            Some(env.path().as_os_str()),
+            &mut db_ab,
+        );
+        assert_eq!(codes(&dirs_ab), [REPLACED]);
+        assert!(dirs_ab.diagnostics[0].message.contains("First.ttf"));
+        let queried = db_ab
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name("Inter")],
+                ..fontdb::Query::default()
+            })
+            .expect("query Inter");
+        let chosen_len = db_ab.with_face_data(queried, |bytes, _| bytes.len());
+        assert_eq!(chosen_len, Some(first.len()));
+
+        let mut db_ba = inter_only();
+        let dirs_ba = FontDirs::load_with_extra(
+            &[env.path().to_path_buf()],
+            Some(extra.path().as_os_str()),
+            &mut db_ba,
+        );
+        assert!(dirs_ba.diagnostics[0].message.contains("Second.ttf"));
+        assert_ne!(dirs_ab.fingerprint, dirs_ba.fingerprint);
     }
 }

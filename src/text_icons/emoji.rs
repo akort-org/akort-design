@@ -1,7 +1,9 @@
 //! Color emoji rendering.
 
 use std::cmp::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cosmic_text::fontdb::{Database, FaceInfo, ID, Weight};
 use cosmic_text::harfrust::{BufferFlags, UnicodeBuffer};
@@ -16,64 +18,168 @@ use cosmic_text::{CacheKey, CacheKeyFlags, Font, FontSystem, SwashCache, SwashCo
 
 use crate::assets::png_budget::decode_png_stream;
 use crate::error::{DesignError, DesignResult};
-use crate::ir::AssetStream;
+use crate::ir::{AssetStream, EmojiSource};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::InlineImage;
 
+pub(crate) const FIGMA_EMOJI_FAMILY: &str = "Apple Color Emoji";
+const NOTO_EMOJI_FAMILY: &str = "Noto Color Emoji";
 /// Figma's own preference: its default emoji set is Apple's, then Noto.
-const PREFERRED_FAMILIES: [&str; 2] = ["Apple Color Emoji", "Noto Color Emoji"];
+const PREFERRED_FAMILIES: [&str; 2] = [FIGMA_EMOJI_FAMILY, NOTO_EMOJI_FAMILY];
 const VARIATION_SELECTOR_16: char = '\u{FE0F}';
+const MAX_CACHED_EMOJI_SETS: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FONT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn is_figma_emoji_family(family: &str) -> bool {
+    family.eq_ignore_ascii_case(FIGMA_EMOJI_FAMILY)
+}
 
 #[derive(Debug)]
 pub(crate) enum EmojiRaster {
     /// The reservation covers the pixels of `image`.
     Image {
         image: InlineImage,
+        family: String,
         _reservation: MemoryReservation,
     },
-    /// Why no installed font can draw the sequence.
+    /// Why the chosen emoji source cannot draw the sequence.
     Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EmojiCacheKey {
+    source: EmojiSource,
+    font_dirs: Vec<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    file_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+impl EmojiCacheKey {
+    fn for_request(source: &EmojiSource, extra_font_dirs: &[PathBuf]) -> Self {
+        match source {
+            EmojiSource::FontFile(_path) => Self {
+                source: source.clone(),
+                font_dirs: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                file_stamp: std::fs::metadata(_path)
+                    .ok()
+                    .map(|meta| (meta.len(), meta.modified().ok())),
+            },
+            EmojiSource::Auto | EmojiSource::Apple | EmojiSource::Noto => Self {
+                source: source.clone(),
+                font_dirs: effective_font_dirs(extra_font_dirs),
+                #[cfg(not(target_arch = "wasm32"))]
+                file_stamp: None,
+            },
+        }
+    }
 }
 
 /// Draws one emoji sequence for a box `target_px` pixels wide; running out of budget is an error.
 pub(crate) fn rasterize_emoji(
     code_points: &[u32],
     target_px: f32,
+    source: &EmojiSource,
+    extra_font_dirs: &[PathBuf],
     budget: &RequestMemoryBudget,
 ) -> DesignResult<EmojiRaster> {
-    static FONTS: OnceLock<Mutex<EmojiFonts>> = OnceLock::new();
-    FONTS
-        .get_or_init(|| Mutex::new(EmojiFonts::from_database(&installed_fonts())))
+    static FONTS: OnceLock<Mutex<BTreeMap<EmojiCacheKey, Arc<Mutex<EmojiFonts>>>>> =
+        OnceLock::new();
+    let key = EmojiCacheKey::for_request(source, extra_font_dirs);
+    let entry = {
+        let mut cache = FONTS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .map_err(|_| DesignError::Internal("emoji font cache mutex poisoned".to_owned()))?;
+        if let Some(existing) = cache.get(&key) {
+            Arc::clone(existing)
+        } else {
+            if cache.len() >= MAX_CACHED_EMOJI_SETS {
+                cache.clear();
+            }
+            let loaded = Arc::new(Mutex::new(EmojiFonts::load(&key)));
+            cache.insert(key, Arc::clone(&loaded));
+            loaded
+        }
+    };
+    entry
         .lock()
         .map_err(|_| DesignError::Internal("emoji font mutex poisoned".to_owned()))?
         .rasterize(code_points, target_px, budget)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn installed_fonts() -> Database {
-    let mut db = Database::new();
-    db.load_system_fonts();
-    if let Some(dirs) = std::env::var_os("OPENPENCIL_FONT_DIRS") {
-        for dir in std::env::split_paths(&dirs) {
-            db.load_fonts_dir(dir);
-        }
+fn effective_font_dirs(extra_font_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = extra_font_dirs.to_vec();
+    if let Some(env_dirs) = std::env::var_os("OPENPENCIL_FONT_DIRS") {
+        dirs.extend(std::env::split_paths(&env_dirs).filter(|dir| !dir.as_os_str().is_empty()));
     }
-    db
+    dirs
 }
 
 #[cfg(target_arch = "wasm32")]
-fn installed_fonts() -> Database {
-    Database::new()
+fn effective_font_dirs(_extra_font_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    Vec::new()
 }
 
-/// Color faces in order of preference.
+/// Color faces in order of preference for one [`EmojiSource`].
 struct EmojiFonts {
+    source: EmojiSource,
     faces: Vec<EmojiFace>,
+    load_error: Option<String>,
     swash: SwashCache,
 }
 
 impl EmojiFonts {
-    fn from_database(db: &Database) -> Self {
+    fn load(key: &EmojiCacheKey) -> Self {
+        match &key.source {
+            EmojiSource::FontFile(path) => Self::from_font_file(path),
+            EmojiSource::Auto | EmojiSource::Apple | EmojiSource::Noto => {
+                Self::from_installed_dirs(&key.source, &key.font_dirs)
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_font_file(path: &std::path::Path) -> Self {
+        let source = EmojiSource::FontFile(path.to_path_buf());
+        let fail = |msg: String| Self {
+            source: source.clone(),
+            faces: Vec::new(),
+            load_error: Some(msg),
+            swash: SwashCache::new(),
+        };
+        let shown = path.display();
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                return fail(format!(
+                    "requested emoji font `{shown}` cannot be read: {err}"
+                ));
+            }
+        };
+        if meta.len() > MAX_FONT_FILE_BYTES {
+            let limit = MAX_FONT_FILE_BYTES / (1024 * 1024);
+            return fail(format!(
+                "requested emoji font `{shown}` is larger than {limit} MiB"
+            ));
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return fail(format!(
+                    "requested emoji font `{shown}` cannot be read: {err}"
+                ));
+            }
+        };
+        let mut db = Database::new();
+        let ids = db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+        if ids.is_empty() {
+            return fail(format!(
+                "requested emoji font `{shown}` is not a usable font"
+            ));
+        }
         let mut faces: Vec<&FaceInfo> = db
             .faces()
             .filter(|face| {
@@ -81,9 +187,73 @@ impl EmojiFonts {
                     .unwrap_or(false)
             })
             .collect();
-        faces.sort_by(|a, b| compare_faces(a, b));
+        if faces.is_empty() {
+            return fail(format!(
+                "requested emoji font `{shown}` has no color emoji glyphs"
+            ));
+        }
+        faces.sort_by_key(|a| a.index);
         Self {
+            source,
             faces: faces.into_iter().map(EmojiFace::new).collect(),
+            load_error: None,
+            swash: SwashCache::new(),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn from_font_file(path: &std::path::Path) -> Self {
+        Self {
+            source: EmojiSource::FontFile(path.to_path_buf()),
+            faces: Vec::new(),
+            load_error: Some(format!(
+                "requested emoji font `{}` cannot be loaded on wasm32",
+                path.display()
+            )),
+            swash: SwashCache::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_installed_dirs(source: &EmojiSource, font_dirs: &[PathBuf]) -> Self {
+        let mut ranked: Vec<(usize, FaceInfo)> = Vec::new();
+        for (rank, dir) in font_dirs.iter().enumerate() {
+            let mut db = Database::new();
+            db.load_fonts_dir(dir);
+            collect_color_faces(&db, source, rank, &mut ranked);
+        }
+        let mut sys = Database::new();
+        sys.load_system_fonts();
+        collect_color_faces(&sys, source, font_dirs.len(), &mut ranked);
+        ranked.sort_by(|(ra, a), (rb, b)| compare_ranked_faces((*ra, a), (*rb, b)));
+        Self {
+            source: source.clone(),
+            faces: ranked
+                .into_iter()
+                .map(|(_, info)| EmojiFace::new(&info))
+                .collect(),
+            load_error: None,
+            swash: SwashCache::new(),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn from_installed_dirs(source: &EmojiSource, _font_dirs: &[PathBuf]) -> Self {
+        Self::from_database_for_source(&Database::new(), source.clone())
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn from_database_for_source(db: &Database, source: EmojiSource) -> Self {
+        let mut ranked: Vec<(usize, FaceInfo)> = Vec::new();
+        collect_color_faces(db, &source, 0, &mut ranked);
+        ranked.sort_by(|(ra, a), (rb, b)| compare_ranked_faces((*ra, a), (*rb, b)));
+        Self {
+            source,
+            faces: ranked
+                .into_iter()
+                .map(|(_, info)| EmojiFace::new(&info))
+                .collect(),
+            load_error: None,
             swash: SwashCache::new(),
         }
     }
@@ -94,25 +264,84 @@ impl EmojiFonts {
         target_px: f32,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<EmojiRaster> {
-        let unavailable = |reason: &str| Ok(EmojiRaster::Unavailable(reason.to_owned()));
+        let unavailable = |reason: String| Ok(EmojiRaster::Unavailable(reason));
         let text: Option<String> = code_points.iter().copied().map(char::from_u32).collect();
         let Some(text) = text else {
-            return unavailable("the sequence holds an invalid Unicode scalar value");
+            return unavailable("the sequence holds an invalid Unicode scalar value".to_owned());
         };
+        if let Some(err) = &self.load_error {
+            return unavailable(err.clone());
+        }
         if self.faces.is_empty() {
-            return unavailable("no color emoji font is installed");
+            return unavailable(missing_source_reason(&self.source));
         }
         let mut reasons = Vec::with_capacity(self.faces.len());
         for face in &mut self.faces {
             match face.rasterize(&mut self.swash, &text, target_px, budget)? {
                 Ok(mut pixels) => {
                     pixels.trim_side_padding();
-                    return pixels.reduced_for(target_px)?.into_raster();
+                    return pixels
+                        .reduced_for(target_px)?
+                        .into_raster(face.family.clone());
                 }
                 Err(reason) => reasons.push(format!("{}: {reason}", face.family)),
             }
         }
-        Ok(EmojiRaster::Unavailable(reasons.join("; ")))
+        let detail = reasons.join("; ");
+        unavailable(format!(
+            "requested emoji source `{}` could not draw it ({detail})",
+            self.source
+        ))
+    }
+}
+
+fn missing_source_reason(source: &EmojiSource) -> String {
+    match source {
+        EmojiSource::Auto => {
+            "no color emoji font is installed (requested emoji source `auto`)".to_owned()
+        }
+        EmojiSource::Apple => {
+            format!("requested emoji source `apple` (`{FIGMA_EMOJI_FAMILY}`) is not installed")
+        }
+        EmojiSource::Noto => {
+            format!("requested emoji source `noto` (`{NOTO_EMOJI_FAMILY}`) is not installed")
+        }
+        EmojiSource::FontFile(path) => format!(
+            "requested emoji font `{}` has no color emoji glyphs",
+            path.display()
+        ),
+    }
+}
+
+fn face_matches_source(face: &FaceInfo, source: &EmojiSource) -> bool {
+    let has_family = |wanted: &str| {
+        face.families
+            .iter()
+            .any(|(family, _)| family.eq_ignore_ascii_case(wanted))
+    };
+    match source {
+        EmojiSource::Auto | EmojiSource::FontFile(_) => true,
+        EmojiSource::Apple => has_family(FIGMA_EMOJI_FAMILY),
+        EmojiSource::Noto => has_family(NOTO_EMOJI_FAMILY),
+    }
+}
+
+fn collect_color_faces(
+    db: &Database,
+    source: &EmojiSource,
+    source_rank: usize,
+    out: &mut Vec<(usize, FaceInfo)>,
+) {
+    for face in db.faces() {
+        if !face_matches_source(face, source) {
+            continue;
+        }
+        if db
+            .with_face_data(face.id, has_color_glyphs)
+            .unwrap_or(false)
+        {
+            out.push((source_rank, face.clone()));
+        }
     }
 }
 
@@ -128,15 +357,23 @@ fn family_name(face: &FaceInfo) -> &str {
     family.unwrap_or(&face.post_script_name)
 }
 
-fn compare_faces(a: &FaceInfo, b: &FaceInfo) -> Ordering {
-    let rank = |face: &FaceInfo| {
-        let preferred = PREFERRED_FAMILIES
+fn compare_ranked_faces(
+    (rank_a, a): (usize, &FaceInfo),
+    (rank_b, b): (usize, &FaceInfo),
+) -> Ordering {
+    let preferred = |face: &FaceInfo| {
+        PREFERRED_FAMILIES
             .iter()
-            .position(|name| face.families.iter().any(|(family, _)| family == name));
-        preferred.unwrap_or(PREFERRED_FAMILIES.len())
+            .position(|name| {
+                face.families
+                    .iter()
+                    .any(|(family, _)| family.eq_ignore_ascii_case(name))
+            })
+            .unwrap_or(PREFERRED_FAMILIES.len())
     };
-    rank(a)
-        .cmp(&rank(b))
+    preferred(a)
+        .cmp(&preferred(b))
+        .then_with(|| rank_a.cmp(&rank_b))
         .then_with(|| family_name(a).cmp(family_name(b)))
         .then_with(|| a.index.cmp(&b.index))
 }
@@ -392,7 +629,7 @@ impl EmojiPixels {
         (self.width, self.height) = (width, height);
     }
 
-    fn into_raster(mut self) -> DesignResult<EmojiRaster> {
+    fn into_raster(mut self, family: String) -> DesignResult<EmojiRaster> {
         // Sharing the pixels copies them, so both buffers exist for a moment.
         let len = self.rgba.len();
         self.reservation.resize(self.rgba.capacity() + len)?;
@@ -400,6 +637,7 @@ impl EmojiPixels {
         self.reservation.resize(len)?;
         Ok(EmojiRaster::Image {
             image,
+            family,
             _reservation: self.reservation,
         })
     }
@@ -449,21 +687,57 @@ mod tests {
 
     #[test]
     fn without_a_color_font_the_emoji_is_unavailable() {
-        let mut fonts = EmojiFonts::from_database(&Database::new());
+        let mut fonts = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Auto);
         let reason = unavailable_reason(&mut fonts, &PLAY);
-        assert_eq!(reason, "no color emoji font is installed");
+        assert!(
+            reason.contains("no color emoji font is installed"),
+            "{reason}"
+        );
+        assert!(reason.contains("auto"), "{reason}");
 
         let mut db = Database::new();
         db.load_font_data(INTER_FONT_TTF.to_vec());
         assert_eq!(db.len(), 1);
-        let mut fonts = EmojiFonts::from_database(&db);
+        let mut fonts = EmojiFonts::from_database_for_source(&db, EmojiSource::Auto);
         assert!(fonts.faces.is_empty(), "Inter has no color tables");
         unavailable_reason(&mut fonts, &PLAY);
     }
 
     #[test]
+    fn explicit_sources_name_what_was_requested_when_missing_or_unusable() {
+        let mut apple = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Apple);
+        let reason = unavailable_reason(&mut apple, &PLAY);
+        assert!(
+            reason.contains("apple") && reason.contains(FIGMA_EMOJI_FAMILY),
+            "{reason}"
+        );
+
+        let mut noto = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Noto);
+        let reason = unavailable_reason(&mut noto, &PLAY);
+        assert!(
+            reason.contains("noto") && reason.contains(NOTO_EMOJI_FAMILY),
+            "{reason}"
+        );
+
+        let dir = tempfile::tempdir().expect("dir");
+        let missing = dir.path().join("missing.ttf");
+        let mut missing_fonts = EmojiFonts::from_font_file(&missing);
+        let reason = unavailable_reason(&mut missing_fonts, &PLAY);
+        assert!(reason.contains("missing.ttf"), "{reason}");
+
+        let plain = dir.path().join("Inter.ttf");
+        std::fs::write(&plain, INTER_FONT_TTF).expect("write inter");
+        let mut plain_fonts = EmojiFonts::from_font_file(&plain);
+        let reason = unavailable_reason(&mut plain_fonts, &PLAY);
+        assert!(
+            reason.contains("Inter.ttf") && reason.contains("no color"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn surrogate_code_points_are_unavailable() {
-        let mut fonts = EmojiFonts::from_database(&Database::new());
+        let mut fonts = EmojiFonts::from_database_for_source(&Database::new(), EmojiSource::Auto);
         let reason = unavailable_reason(&mut fonts, &[0xD83D]);
         assert!(reason.contains("invalid Unicode scalar"), "{reason}");
     }
@@ -557,14 +831,20 @@ mod tests {
 
     #[test]
     fn raster_reservation_covers_exactly_the_shared_pixels() {
-        let raster = pixels(2, 2, vec![7; 16]).into_raster().unwrap();
+        let raster = pixels(2, 2, vec![7; 16])
+            .into_raster(FIGMA_EMOJI_FAMILY.to_owned())
+            .unwrap();
         let EmojiRaster::Image {
             image,
+            family,
             _reservation: reservation,
         } = raster
         else {
             panic!("expected an image");
         };
+        assert_eq!(family, FIGMA_EMOJI_FAMILY);
+        assert!(is_figma_emoji_family(&family));
+        assert!(!is_figma_emoji_family(NOTO_EMOJI_FAMILY));
         assert_eq!((image.width(), image.height()), (2, 2));
         assert_eq!(reservation.bytes(), image.rgba().len());
     }

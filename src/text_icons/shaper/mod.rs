@@ -15,6 +15,7 @@ pub(crate) use font_metrics::{FontHeights, line_pitch};
 
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use cosmic_text::{AttrsList, FontSystem, ShapeLine, ShapeWord, Shaping, fontdb};
@@ -40,6 +41,7 @@ pub struct CosmicTextShaper {
     state: Mutex<ShaperState>,
     font_diagnostics: Vec<CapabilityDiagnostic>,
     font_fingerprint: Option<String>,
+    extra_font_dirs: Vec<PathBuf>,
 }
 
 impl Default for CosmicTextShaper {
@@ -60,28 +62,43 @@ impl CosmicTextShaper {
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
+            extra_font_dirs: Vec::new(),
         }
     }
 
     /// The built-in fonts and those of the directories in `OPENPENCIL_FONT_DIRS`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_font_dirs() -> Self {
-        let Some(dirs) = std::env::var_os(FONT_DIRS_VAR) else {
+        Self::with_extra_font_dirs(&[])
+    }
+
+    /// The built-in fonts, `extra_dirs` first, then the directories in `OPENPENCIL_FONT_DIRS`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_extra_font_dirs(extra_dirs: &[PathBuf]) -> Self {
+        let env_dirs = std::env::var_os(FONT_DIRS_VAR);
+        if extra_dirs.is_empty() && env_dirs.is_none() {
             return Self::new();
-        };
+        }
         let mut db = build_embedded_db();
-        let fonts = FontDirs::load(&dirs, &mut db);
+        let fonts = FontDirs::load_with_extra(extra_dirs, env_dirs.as_deref(), &mut db);
         let bytes = embedded_font_bytes_len() + fonts.loaded_bytes;
         Self {
             state: Mutex::new(ShaperState::from_db(db, bytes, None, Vec::new())),
             font_diagnostics: fonts.diagnostics,
             font_fingerprint: fonts.fingerprint,
+            extra_font_dirs: extra_dirs.to_vec(),
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn with_font_dirs() -> Self {
-        Self::new()
+    pub fn with_extra_font_dirs(extra_dirs: &[PathBuf]) -> Self {
+        let mut shaper = Self::new();
+        shaper.extra_font_dirs = extra_dirs.to_vec();
+        shaper
+    }
+
+    /// Additional font directories passed explicitly ahead of `OPENPENCIL_FONT_DIRS`.
+    pub fn extra_font_dirs(&self) -> &[PathBuf] {
+        &self.extra_font_dirs
     }
 
     /// What the font directories replace and what in them cannot be used.
@@ -107,6 +124,7 @@ impl CosmicTextShaper {
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
+            extra_font_dirs: Vec::new(),
         })
     }
 
@@ -124,6 +142,7 @@ impl CosmicTextShaper {
             state: Mutex::new(ShaperState::from_db(db, embedded_bytes, None, Vec::new())),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
+            extra_font_dirs: Vec::new(),
         }
     }
 
@@ -133,6 +152,7 @@ impl CosmicTextShaper {
             state: Mutex::new(ShaperState::from_db(db, retained_bytes, None, Vec::new())),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
+            extra_font_dirs: Vec::new(),
         }
     }
 
@@ -171,6 +191,7 @@ impl CosmicTextShaper {
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
+            extra_font_dirs: Vec::new(),
         })
     }
 

@@ -281,6 +281,8 @@ mod tests {
             cosmic_shaper: Some(&shaper),
             limits: DesignLimits::default(),
             budget: RequestMemoryBudget::new(64 * 1024 * 1024),
+            emoji: crate::ir::EmojiSource::Auto,
+            font_dirs: &[],
         };
         let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap();
         let (occ, id) = (OccurrenceId::new("t1"), NodeId::new("t1"));

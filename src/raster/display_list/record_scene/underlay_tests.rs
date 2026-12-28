@@ -76,6 +76,8 @@ fn with_doc<T>(
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(4 * 1024 * 1024),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     record(&doc, inputs)
 }

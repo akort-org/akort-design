@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -220,6 +221,77 @@ impl Default for BlurLook {
     }
 }
 
+/// Which color font renders emoji glyphs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum EmojiSource {
+    /// Apple Color Emoji first, then Noto Color Emoji, then any other installed color font.
+    #[default]
+    Auto,
+    /// Only Apple Color Emoji (Figma's default; proprietary and not bundled).
+    Apple,
+    /// Only Noto Color Emoji.
+    Noto,
+    /// Only the color font file at this path.
+    FontFile(PathBuf),
+}
+
+impl fmt::Display for EmojiSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Apple => f.write_str("apple"),
+            Self::Noto => f.write_str("noto"),
+            Self::FontFile(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+impl FromStr for EmojiSource {
+    type Err = DesignError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(DesignError::InvalidParams(
+                "invalid emoji source ``: expected `auto`, `apple`, `noto`, or a font file path"
+                    .to_owned(),
+            ));
+        }
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("apple") {
+            Ok(Self::Apple)
+        } else if trimmed.eq_ignore_ascii_case("noto") {
+            Ok(Self::Noto)
+        } else {
+            Ok(Self::FontFile(PathBuf::from(s)))
+        }
+    }
+}
+
+impl Serialize for EmojiSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Apple => serializer.serialize_str("apple"),
+            Self::Noto => serializer.serialize_str("noto"),
+            Self::FontFile(path) => match path.to_str() {
+                Some(s) => serializer.serialize_str(s),
+                None => Err(serde::ser::Error::custom(
+                    "emoji font path is not valid UTF-8",
+                )),
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EmojiSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// How a comparison renders its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RenderSettings {
@@ -363,6 +435,36 @@ mod tests {
             BlurKernel::from_str("box"),
             Err(DesignError::InvalidParams(message))
                 if message == "invalid blur kernel `box`: expected `tent` or `gaussian`"
+        ));
+    }
+
+    #[test]
+    fn emoji_source_defaults_displays_parses_and_roundtrips_json() {
+        assert_eq!(EmojiSource::default(), EmojiSource::Auto);
+        for (variant, expected) in [
+            (EmojiSource::Auto, "auto"),
+            (EmojiSource::Apple, "apple"),
+            (EmojiSource::Noto, "noto"),
+            (
+                EmojiSource::FontFile(PathBuf::from("/tmp/MyEmoji.ttf")),
+                "/tmp/MyEmoji.ttf",
+            ),
+        ] {
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(EmojiSource::from_str(expected).unwrap(), variant);
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let round_trip: EmojiSource = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_trip, variant);
+        }
+        assert_eq!(
+            EmojiSource::from_str(" Apple ").unwrap(),
+            EmojiSource::Apple
+        );
+        assert_eq!(EmojiSource::from_str("NOTO").unwrap(), EmojiSource::Noto);
+        assert!(matches!(
+            EmojiSource::from_str("   "),
+            Err(DesignError::InvalidParams(_))
         ));
     }
 

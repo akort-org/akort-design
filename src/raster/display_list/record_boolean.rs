@@ -465,6 +465,8 @@ pub(crate) mod test_support {
             cosmic_shaper: None,
             limits: DesignLimits::default(),
             budget: RequestMemoryBudget::new(4 * 1024 * 1024),
+            emoji: crate::ir::EmojiSource::Auto,
+            font_dirs: &[],
         };
         let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 200.0, 200.0], None).unwrap();
         record(&mut ctx).unwrap();

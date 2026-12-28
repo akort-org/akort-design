@@ -69,6 +69,12 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
         ));
     }
     let look = explicit_look.unwrap_or_default();
+    let explicit_emoji = cmd.opt_emoji()?;
+    if fmt == "svg" && explicit_emoji.is_some() {
+        return Err(invalid_param(
+            "`--emoji` is not supported for SVG render output",
+        ));
+    }
     let direct = cmd.has("--direct");
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
 
@@ -94,6 +100,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             backend,
             rounding,
             look,
+            emoji: explicit_emoji,
         };
         return run_render_batch(
             &engine,
@@ -259,6 +266,7 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         backend: args.backend,
         rounding: args.rounding,
         look: args.look,
+        emoji: None,
     };
     let res = if args.direct {
         engine.render_direct(args.rel, args.node, &req)?
@@ -325,7 +333,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             (p, b, h)
         }
     };
-    let engine = DesignEngine::new(&ws)?;
+    let engine = DesignEngine::with_config(&ws, cmd.engine_config()?)?;
     let threshold = cmd.opt_f32("--threshold")?.unwrap_or(0.1);
     let ignore_aa = if cmd.has("--no-ignore-aa") {
         false
@@ -359,6 +367,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             backend,
             rounding: FigmaRounding::DEFAULT,
             look,
+            emoji: None,
         };
         let mut b_out = engine.render(&base_rel, node, &req)?.output;
         let head_backend =

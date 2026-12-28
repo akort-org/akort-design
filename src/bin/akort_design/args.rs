@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use akort_design::engine::DesignEngineConfig;
 use akort_design::error::{DesignError, DesignResult, ErrorCode};
 use akort_design::ir::{
-    BlurKernel, BlurLook, FigmaRounding, RenderBackend, ThemeOverlay, ViewportSpec,
+    BlurKernel, BlurLook, EmojiSource, FigmaRounding, RenderBackend, ThemeOverlay, ViewportSpec,
 };
 use akort_design::limits::DesignLimits;
 use akort_design::parity::parse_size_spec;
@@ -120,12 +121,29 @@ pub struct ParsedCmd {
 }
 
 impl ParsedCmd {
-    pub fn engine_config(&self) -> DesignEngineConfig {
+    pub fn engine_config(&self) -> DesignResult<DesignEngineConfig> {
         let mut cfg = DesignEngineConfig::default();
         if self.large_file {
             cfg.limits = DesignLimits::large_file();
         }
-        cfg
+        cfg.font_dirs = self.font_dirs();
+        if let Some(emoji) = self.opt_emoji()? {
+            cfg.emoji = emoji;
+        }
+        Ok(cfg)
+    }
+
+    pub fn font_dirs(&self) -> Vec<PathBuf> {
+        self.list("--font-dir")
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    pub fn opt_emoji(&self) -> DesignResult<Option<EmojiSource>> {
+        self.opt("--emoji")
+            .map(str::parse::<EmojiSource>)
+            .transpose()
     }
 
     pub fn pos(&self, idx: usize) -> &str {
@@ -228,7 +246,16 @@ type SpecRow = (
 );
 
 const SPECS: &[SpecRow] = &[
-    ("check", "", false, 1, 1, "<file>", "", "--lossless"),
+    (
+        "check",
+        "",
+        false,
+        1,
+        1,
+        "<file>",
+        "--font-dir",
+        "--lossless",
+    ),
     (
         "build",
         "compile",
@@ -236,7 +263,7 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "-o=--out --out",
+        "-o=--out --out --font-dir",
         "",
     ),
     (
@@ -271,7 +298,16 @@ const SPECS: &[SpecRow] = &[
         "",
     ),
     ("fmt", "", false, 1, 1, "<file>", "", "--check --assign-ids"),
-    ("lint", "", true, 1, 1, "<file>", "--preset", "--fix"),
+    (
+        "lint",
+        "",
+        true,
+        1,
+        1,
+        "<file>",
+        "--preset --font-dir",
+        "--fix",
+    ),
     (
         "render",
         "export",
@@ -279,7 +315,7 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither -o=--out --out",
+        "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither --font-dir --emoji -o=--out --out",
         "--direct",
     ),
     (
@@ -289,7 +325,7 @@ const SPECS: &[SpecRow] = &[
         2,
         2,
         "<base> <head>",
-        "--node --threshold --ignore-aa -f=--format --format --backend --blur-kernel --dither",
+        "--node --threshold --ignore-aa -f=--format --format --backend --blur-kernel --dither --font-dir --emoji",
         "--visual --no-ignore-aa",
     ),
     (
@@ -299,11 +335,11 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--interval-ms --max-ticks",
+        "--interval-ms --max-ticks --font-dir",
         "--once",
     ),
     ("icons", "", false, 0, 1, "[query]", "", ""),
-    ("mcp", "", false, 0, 0, "", "", ""),
+    ("mcp", "", false, 0, 0, "", "--font-dir --emoji", ""),
     (
         "parity",
         "",
@@ -311,7 +347,7 @@ const SPECS: &[SpecRow] = &[
         0,
         1,
         "[manifest]",
-        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend --rounding --blur-kernel --dither",
+        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend --rounding --blur-kernel --dither --emoji",
         "--fail-fast --keep-going --no-ignore-aa",
     ),
     ("vcs textconv", "", false, 1, 1, "<path>", "", ""),
@@ -557,6 +593,9 @@ pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliActi
         if vals.contains_key("--backend") {
             return Err(invalid_param("`--backend` on `diff` requires `--visual`"));
         }
+        if vals.contains_key("--emoji") {
+            return Err(invalid_param("`--emoji` on `diff` requires `--visual`"));
+        }
     }
 
     Ok(CliAction::Run(Box::new(ParsedCmd {
@@ -653,19 +692,26 @@ pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
 
 pub fn usage_text(topic: Option<&str>) -> &'static str {
     match topic {
+        Some("build") => {
+            "Usage: akort-design build <file> [--font-dir DIR]... [-o|--out PATH]\n\
+Repeat --font-dir to load extra font directories ahead of OPENPENCIL_FONT_DIRS.\n"
+        }
         Some("render") => {
-            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--direct] [-o|--out PATH]\n\
+            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--direct] [-o|--out PATH]\n\
        akort-design render <file> --node ID --node ID... [-o|--out DIR] [options]\n\
 Repeat --node to render many nodes as PNG while loading the file and the GPU once. Each PNG is\n\
 written to DIR/<ID>.png, with `_` for characters other than letters, digits, `.`, `-` and `_`.\n\
 A node that fails does not stop the others; the exit code is 1 when any node failed.\n\
-With --json, `nodes` lists one `result` or `error` per node, in the order given.\n"
+With --json, `nodes` lists one `result` or `error` per node, in the order given.\n\
+Repeat --font-dir to search extra font directories ahead of OPENPENCIL_FONT_DIRS (PNG and SVG).\n\
+--emoji picks the color emoji font for PNG: auto (Apple, Noto, others), apple, noto, or a font file path.\n\
+Apple Color Emoji is proprietary and may not be redistributed; install or point to your own copy.\n"
         }
         Some("diff") => {
-            "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
+            "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
         }
         Some("parity") => {
-            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast] [--keep-going]\n"
+            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast] [--keep-going]\n"
         }
         Some("icons") => {
             "Usage: akort-design icons [query] [--json]\n\
@@ -683,7 +729,11 @@ Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n
           render|export, diff, watch, icons, mcp, parity, vcs\n\
 --large-file raises the limits to 100,000 nodes and a project of 256 MB. A file of 90,000 nodes takes\n\
 about 1 GB of memory to import and up to 2.5 GB to build: MAX_PEAK_REQUEST_BYTES does not count the nodes.\n\
-Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust).\n\
+Commands that shape or draw text (render, build, check, lint, diff, watch, parity, mcp) accept\n\
+repeatable --font-dir DIR, searched ahead of OPENPENCIL_FONT_DIRS.\n\
+Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust)\n\
+and --emoji <auto|apple|noto|PATH> (plus mcp); auto tries Apple Color Emoji, Noto Color Emoji, then others.\n\
+Apple Color Emoji is proprietary and may not be redistributed; install or point to your own copy.\n\
 render PNG and parity --engine rust accept --rounding <export|plugin>: whose rounding to reproduce,\n\
 Figma's Export button (default) or a plugin's exportAsync.\n\
 All three accept --blur-kernel <tent|gaussian> and --dither <on|off>, Figma's look being tent and on:\n\

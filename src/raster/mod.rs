@@ -45,7 +45,8 @@ mod transforms;
 pub(crate) mod vector_outline;
 
 pub use crate::ir::{
-    BlurKernel, BlurLook, FigmaRounding, RenderBackend, ResolvedRenderBackend, gpu_fallback_diag,
+    BlurKernel, BlurLook, EmojiSource, FigmaRounding, RenderBackend, ResolvedRenderBackend,
+    gpu_fallback_diag,
 };
 pub use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(crate) use geometry::{
@@ -104,6 +105,10 @@ pub struct RasterOptions {
     pub rounding: FigmaRounding,
     /// Blur kernel and dither selection ([`BlurLook::DEFAULT`] by default).
     pub look: BlurLook,
+    /// Color emoji font selection ([`EmojiSource::Auto`] by default).
+    pub emoji: EmojiSource,
+    /// Extra font directories searched ahead of `OPENPENCIL_FONT_DIRS` for emoji lookup.
+    pub font_dirs: Vec<std::path::PathBuf>,
 }
 
 impl Default for RasterOptions {
@@ -116,6 +121,8 @@ impl Default for RasterOptions {
             backend: RenderBackend::Cpu,
             rounding: FigmaRounding::DEFAULT,
             look: BlurLook::DEFAULT,
+            emoji: EmojiSource::Auto,
+            font_dirs: Vec::new(),
         }
     }
 }
@@ -276,6 +283,10 @@ impl<'a> Rasterizer<'a> {
         &self,
         budget: RequestMemoryBudget,
     ) -> display_list::RecordInputs<'_> {
+        let font_dirs = self.cosmic_shaper.map_or(
+            &[][..],
+            crate::text_icons::CosmicTextShaper::extra_font_dirs,
+        );
         display_list::RecordInputs {
             doc: self.doc,
             resolved: self.resolved,
@@ -285,6 +296,27 @@ impl<'a> Rasterizer<'a> {
             cosmic_shaper: self.cosmic_shaper,
             limits: self.limits,
             budget,
+            emoji: EmojiSource::Auto,
+            font_dirs,
+        }
+    }
+
+    pub(crate) fn record_inputs_for<'o>(
+        &'o self,
+        opts: &'o RasterOptions,
+    ) -> display_list::RecordInputs<'o> {
+        let font_dirs = if !opts.font_dirs.is_empty() {
+            opts.font_dirs.as_slice()
+        } else {
+            self.cosmic_shaper.map_or(
+                &[][..],
+                crate::text_icons::CosmicTextShaper::extra_font_dirs,
+            )
+        };
+        display_list::RecordInputs {
+            emoji: opts.emoji.clone(),
+            font_dirs,
+            ..self.record_inputs(opts.budget.clone())
         }
     }
 
@@ -344,7 +376,7 @@ impl<'a> Rasterizer<'a> {
             .surface_size(base_w.max(1.0), base_h.max(1.0))
             .ok()
             .map(|(_, _, scale)| scale);
-        let inputs = self.record_inputs(opts.budget.clone());
+        let inputs = self.record_inputs_for(opts);
         display_list::record_node_display_list(inputs, target, opts.background, export_scale)
     }
 
@@ -434,7 +466,7 @@ impl<'a> Rasterizer<'a> {
         let background = opts.background.or(page.background);
         self.render_surface(crop_bounds, background, opts, Some(&ordered), None, || {
             display_list::record_page_display_list(
-                self.record_inputs(opts.budget.clone()),
+                self.record_inputs_for(opts),
                 &ordered,
                 [crop_x, crop_y, crop_w, crop_h],
                 background,

@@ -269,6 +269,24 @@ impl FromStr for EmojiSource {
     }
 }
 
+#[derive(Serialize)]
+struct EmojiFileSer<'a> {
+    file: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmojiFileDe {
+    file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EmojiSourceDe {
+    Name(String),
+    File(EmojiFileDe),
+}
+
 impl Serialize for EmojiSource {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -276,7 +294,7 @@ impl Serialize for EmojiSource {
             Self::Apple => serializer.serialize_str("apple"),
             Self::Noto => serializer.serialize_str("noto"),
             Self::FontFile(path) => match path.to_str() {
-                Some(s) => serializer.serialize_str(s),
+                Some(file) => EmojiFileSer { file }.serialize(serializer),
                 None => Err(serde::ser::Error::custom(
                     "emoji font path is not valid UTF-8",
                 )),
@@ -287,8 +305,18 @@ impl Serialize for EmojiSource {
 
 impl<'de> Deserialize<'de> for EmojiSource {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        raw.parse().map_err(serde::de::Error::custom)
+        match EmojiSourceDe::deserialize(deserializer)? {
+            EmojiSourceDe::Name(raw) => raw.parse().map_err(serde::de::Error::custom),
+            EmojiSourceDe::File(EmojiFileDe { file }) => {
+                if file.as_os_str().is_empty() {
+                    Err(serde::de::Error::custom(
+                        "emoji font path must not be empty",
+                    ))
+                } else {
+                    Ok(Self::FontFile(file))
+                }
+            }
+        }
     }
 }
 
@@ -441,19 +469,20 @@ mod tests {
     #[test]
     fn emoji_source_defaults_displays_parses_and_roundtrips_json() {
         assert_eq!(EmojiSource::default(), EmojiSource::Auto);
-        for (variant, expected) in [
-            (EmojiSource::Auto, "auto"),
-            (EmojiSource::Apple, "apple"),
-            (EmojiSource::Noto, "noto"),
+        for (variant, expected_display, expected_json) in [
+            (EmojiSource::Auto, "auto", r#""auto""#),
+            (EmojiSource::Apple, "apple", r#""apple""#),
+            (EmojiSource::Noto, "noto", r#""noto""#),
             (
                 EmojiSource::FontFile(PathBuf::from("/tmp/MyEmoji.ttf")),
                 "/tmp/MyEmoji.ttf",
+                r#"{"file":"/tmp/MyEmoji.ttf"}"#,
             ),
         ] {
-            assert_eq!(variant.to_string(), expected);
-            assert_eq!(EmojiSource::from_str(expected).unwrap(), variant);
+            assert_eq!(variant.to_string(), expected_display);
+            assert_eq!(EmojiSource::from_str(expected_display).unwrap(), variant);
             let json = serde_json::to_string(&variant).unwrap();
-            assert_eq!(json, format!("\"{expected}\""));
+            assert_eq!(json, expected_json);
             let round_trip: EmojiSource = serde_json::from_str(&json).unwrap();
             assert_eq!(round_trip, variant);
         }
@@ -466,6 +495,17 @@ mod tests {
             EmojiSource::from_str("   "),
             Err(DesignError::InvalidParams(_))
         ));
+
+        for name in ["apple", "noto", "auto", " Apple ", "/tmp/MyEmoji.ttf"] {
+            let file = EmojiSource::FontFile(PathBuf::from(name));
+            let json = serde_json::to_string(&file).unwrap();
+            let round_trip: EmojiSource = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_trip, file, "FontFile({name:?}) must stay a FontFile");
+        }
+        assert_eq!(
+            serde_json::from_str::<EmojiSource>(r#""/tmp/MyEmoji.ttf""#).unwrap(),
+            EmojiSource::FontFile(PathBuf::from("/tmp/MyEmoji.ttf"))
+        );
     }
 
     #[test]

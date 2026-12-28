@@ -584,15 +584,7 @@ fn run_vcs_install_git_drivers(
             .to_string_lossy()
             .into_owned(),
     };
-    let quoted_bin = if !bin_path.is_empty()
-        && bin_path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
-    {
-        bin_path.clone()
-    } else {
-        format!("'{}'", bin_path.replace('\'', "'\\''"))
-    };
+    let quoted_bin = io_util::shell_quote(&bin_path);
 
     let attrs_path = ws.join(".gitattributes");
     let prev_attrs = match io_util::read_regular_file_budgeted(

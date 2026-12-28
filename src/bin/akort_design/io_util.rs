@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -575,4 +576,15 @@ pub fn ensure_jailed_subdir(
         ));
     }
     Ok(VerifiedJailedDir { path: canon_dest })
+}
+
+/// `raw` as one word of a POSIX shell command.
+pub fn shell_quote(raw: &str) -> Cow<'_, str> {
+    let is_plain =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':');
+    if !raw.is_empty() && raw.bytes().all(is_plain) {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(format!("'{}'", raw.replace('\'', "'\\''")))
+    }
 }

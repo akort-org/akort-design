@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 mod check_and_build;
+mod check_summary;
 mod cli_mcp;
 mod git_recover;
 mod grouped_warnings;

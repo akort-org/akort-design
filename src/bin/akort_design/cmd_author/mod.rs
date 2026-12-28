@@ -1,3 +1,4 @@
+mod check_summary;
 mod import;
 mod json_out;
 mod render_batch;
@@ -27,6 +28,7 @@ use crate::args::{ParsedCmd, ThemeFlags, invalid_param, print_json};
 use crate::io_util::write_file_atomic;
 use crate::resolve_workspace_and_file;
 
+use check_summary::{lint_command, warning_summary};
 use json_out::{
     BuildJsonOutput, CheckJsonOutput, ExtractJsonOutput, FmtCheckJsonOutput, FmtWriteJsonOutput,
     LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput, emit_diagnostics_of,
@@ -89,6 +91,10 @@ fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
             "OK `{rel}`: 0 errors, {} warnings, {} info",
             r.lint.warning_count, r.lint.info_count
         );
+        if r.lint.warning_count > 0 {
+            let lint = lint_command(cmd.root.as_deref(), cmd.large_file, cmd.pos(0));
+            print!("{}", warning_summary(&r.lint.issues, &lint));
+        }
     }
     Ok(0)
 }

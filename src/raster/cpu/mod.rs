@@ -141,8 +141,6 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     eff_scale: f32,
     passes: Passes,
     pub(crate) supersample: u32,
-    /// Full 2x canvas size during windowed hit-test replay (`None` for ordinary rendering).
-    pub(crate) hit_full_canvas: Option<[u32; 2]>,
     pub(super) rounding: FigmaRounding,
     pub(super) look: BlurLook,
     pub(super) sampling: ImageSampling,
@@ -167,7 +165,6 @@ impl<'a> CpuTinySkiaBackend<'a> {
             eff_scale: 1.0,
             passes: Passes::Mean,
             supersample: 1,
-            hit_full_canvas: None,
             rounding: FigmaRounding::DEFAULT,
             look: BlurLook::DEFAULT,
             sampling: ImageSampling::Nearest,
@@ -248,24 +245,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
         self.replay_pass(display_list, target, params, diagnostics, memo)
     }
 
-    /// Replays `0..prefix_end` over a window without row culling and captures mask coverage at `BeginMaskContent`.
-    pub(crate) fn replay_mask_prefix_window_with_memo<'d>(
-        &mut self,
-        display_list: &'d DisplayList,
-        target: &mut Pixmap,
-        params: CpuReplayParams,
-        prefix_end: usize,
-        diagnostics: &mut Vec<CapabilityDiagnostic>,
-        memo: &mut TextureSourceMemo<'d>,
-    ) -> DesignResult<Option<CapturedMask>> {
-        self.visible_rows = None;
-        self.run_pass(display_list, params, diagnostics, |backend| {
-            backend.replay_mask_prefix(display_list, prefix_end, target, params, memo)
-        })
-    }
-
     /// Replays `0..prefix_end` over a band and captures mask coverage at `BeginMaskContent`.
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn replay_mask_prefix_band_with_memo<'d>(
         &mut self,

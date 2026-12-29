@@ -4,17 +4,17 @@ use std::sync::Arc;
 use tiny_skia::{Mask, Pixmap};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, Transform2D};
+use crate::ir::{BlendMode, StrokeAlign, Transform2D};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{
-    DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathFillRule,
-    ProgressiveBlurSpec, ResolvedPaint, StrokeAlignClip, StrokeSpec, TextureSpec,
-    expand_stroke_path_for_scale,
+    BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathFillRule,
+    ResolvedPaint, StrokeAlignClip, StrokeSpec, expand_stroke_path_for_scale,
 };
 use crate::raster::effects::{
     RoundRectCaster, layer_blur_px, progressive_blur_px, tent_fallback_diagnostic,
 };
 use crate::raster::exact::tent::TentKind;
+use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::hairline::{hairline_coverage, hairline_opacity, hairline_outline};
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint::is_custom_blend_mode;
@@ -31,31 +31,26 @@ use super::{CachedStroke, CapturedMask, CpuReplayParams, CpuTinySkiaBackend, Rep
 #[path = "replay_helpers.rs"]
 mod replay_helpers;
 
-use replay_helpers::{is_outside_band, resolve_bg_blur, subtree_end, with_shadow_reach};
+use replay_helpers::{
+    is_outside_band, max_boolean_stroke_weight, resolve_bg_blur, subtree_end, with_shadow_reach,
+};
 pub(super) use replay_helpers::{malformed, path_data, shape};
 
 const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-pub(super) struct CmdPaint<'c> {
-    pub(super) transform: Transform2D,
-    pub(super) node_size: [f32; 2],
-    pub(super) paint: &'c ResolvedPaint,
-    pub(super) blend_mode: BlendMode,
-    pub(super) opacity: f32,
+struct CmdPaint<'c> {
+    transform: Transform2D,
+    node_size: [f32; 2],
+    paint: &'c ResolvedPaint,
+    blend_mode: BlendMode,
+    opacity: f32,
 }
 
 #[derive(Clone, Copy)]
 enum ShadowKind {
     Drop { show_behind_node: bool },
     Inner,
-}
-
-#[derive(Clone, Copy)]
-enum EffectLayer {
-    Textured(TextureSpec),
-    Progressive(ProgressiveBlurSpec),
-    Blur(f32),
 }
 
 impl CpuTinySkiaBackend<'_> {
@@ -287,65 +282,59 @@ impl CpuTinySkiaBackend<'_> {
                         resolved,
                         *bounds_hint,
                     )?;
-                    let effect = if let Some(spec) = tex {
-                        Some(EffectLayer::Textured(spec))
+                    if !pushed {
+                        next = index_after_group(dl, idx)?;
+                    } else if let Some(spec) = tex {
+                        let end = index_after_group(dl, idx)?;
+                        if !CAPTURE_MASK || end <= range.end {
+                            next = end - 1;
+                            let layer_view = surfaces.view();
+                            let (layer, _) = surfaces.target_and_clip();
+                            self.draw_textured_layer(
+                                dl,
+                                idx,
+                                idx + 1..next,
+                                layer,
+                                layer_view,
+                                spec,
+                                *bounds_hint,
+                                memo,
+                            )?;
+                        }
                     } else if let Some(spec) = prog
                         .filter(|s| progressive_blur_px(self.look.kernel, *s, self.eff_scale) > 0)
                     {
-                        Some(EffectLayer::Progressive(spec))
-                    } else {
-                        layer_blur_radius
-                            .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
-                            .map(EffectLayer::Blur)
-                    };
-                    if !pushed {
-                        next = index_after_group(dl, idx)?;
-                    } else if let Some(effect) = effect {
                         let end = index_after_group(dl, idx)?;
-                        let layer_view = surfaces.view();
-                        let (layer, _) = surfaces.target_and_clip();
                         if !CAPTURE_MASK || end <= range.end {
                             next = end - 1;
-                            match effect {
-                                EffectLayer::Textured(spec) => self.draw_textured_layer(
-                                    dl,
-                                    idx,
-                                    idx + 1..next,
-                                    layer,
-                                    layer_view,
-                                    spec,
-                                    *bounds_hint,
-                                    memo,
-                                )?,
-                                EffectLayer::Progressive(spec) => self
-                                    .draw_progressive_blurred_layer(
-                                        dl,
-                                        idx + 1..next,
-                                        layer,
-                                        layer_view,
-                                        spec,
-                                        memo,
-                                    )?,
-                                EffectLayer::Blur(radius) => self.draw_blurred_layer(
-                                    dl,
-                                    idx + 1..next,
-                                    layer,
-                                    layer_view,
-                                    radius,
-                                    memo,
-                                )?,
-                            }
-                        } else {
-                            // Capture mask inside effect layers on the same isolated surface ordinary replay uses.
-                            let in_blur = !matches!(effect, EffectLayer::Textured(_));
-                            return self.replay_onto_inner::<true>(
+                            let layer_view = surfaces.view();
+                            let (layer, _) = surfaces.target_and_clip();
+                            self.draw_progressive_blurred_layer(
                                 dl,
-                                idx + 1..range.end,
-                                SurfaceStack::new(layer, layer_view, in_blur),
-                                self.params_at(layer_view),
+                                idx + 1..next,
+                                layer,
+                                layer_view,
+                                spec,
                                 memo,
-                                captured,
-                            );
+                            )?;
+                        }
+                    } else if let Some(radius) = layer_blur_radius
+                        .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
+                    {
+                        let end = index_after_group(dl, idx)?;
+                        if !CAPTURE_MASK || end <= range.end {
+                            // The command that closes the layer.
+                            next = end - 1;
+                            let layer_view = surfaces.view();
+                            let (layer, _) = surfaces.target_and_clip();
+                            self.draw_blurred_layer(
+                                dl,
+                                idx + 1..next,
+                                layer,
+                                layer_view,
+                                radius,
+                                memo,
+                            )?;
                         }
                     }
                 }
@@ -912,5 +901,80 @@ impl CpuTinySkiaBackend<'_> {
             }
             ShadowKind::Inner => self.apply_inner_shadow(target, clip, sources, spec, rows),
         }
+    }
+
+    fn replay_boolean(
+        &mut self,
+        dl: &DisplayList,
+        surfaces: &mut SurfaceStack<'_>,
+        idx: usize,
+        id: BooleanId,
+        stroke: Option<(f32, StrokeAlign)>,
+        cmd: CmdPaint<'_>,
+    ) -> DesignResult<()> {
+        if cmd.opacity <= 0.0 || stroke.is_some_and(|(w, _)| !w.is_finite() || w <= 0.0) {
+            return Ok(());
+        }
+        let (view, (cw, ch)) = (surfaces.view(), surfaces.size());
+        let Some(coverage) = self.boolean_coverage(dl, id, view, (cw, ch))? else {
+            return Ok(());
+        };
+        let Some(raw_bounds) = coverage.bounds else {
+            return Ok(());
+        };
+        let ts = view.canvas_ts(cmd.transform);
+        let [w, h] = cmd.node_size;
+        let max_weight = max_boolean_stroke_weight(&dl.commands, idx, id);
+        let Some(rect_path) =
+            build_boolean_paint_rect_path(ts, w, h, raw_bounds, cw, ch, max_weight, self.eff_scale)
+        else {
+            return Ok(());
+        };
+        let rect_path = PathData::from_tiny_skia_path(&rect_path);
+        let geom = PaintGeometry {
+            shape: Shape {
+                outline: (&rect_path).into(),
+                fill_rule: PathFillRule::NonZero,
+                place: view.place(cmd.transform),
+            },
+            is_sharp_rect: false,
+            cut_bounds: None,
+            place: view.place(cmd.transform),
+            transform: ts,
+            node_size: cmd.node_size,
+            rows: self.surface_rows(view, ch),
+        };
+        let owned_mask = match stroke {
+            Some((weight, align)) => {
+                let Some(mask) = self.boolean_stroke_mask(&coverage, raw_bounds, weight, align)?
+                else {
+                    return Ok(());
+                };
+                Some(mask)
+            }
+            None if surfaces.has_active_clip() => {
+                let (mut mask, res) = self.alloc_mask_evicting(cw, ch)?;
+                mask.data_mut().copy_from_slice(coverage.mask.data());
+                Some((mask, res))
+            }
+            None => None,
+        };
+        let (target, clip) = surfaces.target_and_clip();
+        let clipped = owned_mask.map(|(mut mask, res)| {
+            if let Some(parent_clip) = clip {
+                intersect_mask_in_place(&mut mask, parent_clip);
+            }
+            (mask, res)
+        });
+        let paint_mask = clipped.as_ref().map_or(&coverage.mask, |(m, _)| m);
+        self.dispatch_paint_fill(
+            dl,
+            target,
+            Some(paint_mask),
+            geom,
+            cmd.paint,
+            cmd.blend_mode,
+            cmd.opacity,
+        )
     }
 }

@@ -1,6 +1,6 @@
 //! Which nodes of a display list cover a pixel.
 
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::Transform;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlurLook, FigmaRounding, NodeKind};
@@ -13,7 +13,6 @@ use super::display_list::{ClipScopeId, DisplayList, PaintCmd, Probe, ProbeOutcom
 use super::exact::PASS_COUNT;
 use super::layer_bounds::{Extent, Toucher};
 use super::supersample::set_up_replay;
-use super::surface::alloc_budgeted_pixmap;
 use super::transforms::skia_to_transform2d;
 
 #[path = "hit_replay.rs"]
@@ -21,11 +20,14 @@ mod replay;
 #[path = "hit_window.rs"]
 mod window;
 
-use replay::analyze_commands;
+use replay::{analyze_commands, or_unproven};
 
 /// Bit `4 * texel + pass` of the 16 samples of one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SampleSet(u16);
+
+/// How much of each sample is covered, in the order of the bits of [`SampleSet`].
+type SampleAlphas = [u8; 16];
 
 impl SampleSet {
     const EMPTY: Self = Self(0);
@@ -43,12 +45,9 @@ impl SampleSet {
         Self(self.0 & other.0)
     }
 
-    fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    fn set(&mut self, texel: usize, pass: usize) {
-        self.0 |= 1_u16 << (4 * texel + pass);
+    fn covered(alphas: SampleAlphas) -> Self {
+        let bits = alphas.iter().enumerate();
+        Self(bits.fold(0, |set, (bit, alpha)| set | u16::from(*alpha > 0) << bit))
     }
 }
 
@@ -74,33 +73,58 @@ pub(crate) struct HitWork {
     pub(crate) mask_drawn: usize,
 }
 
-/// Why a backdrop-dependent mask scope could not be evaluated on a single surface within budget.
+/// Why the samples of a node or a mask are not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnresolvedMaskReason {
-    LimitExceeded {
+pub(crate) enum UnprovenReason {
+    /// Drawing what they depend on takes more than one surface or the budget holds.
+    Limit {
         limit: &'static str,
         actual: u64,
         max: u64,
     },
+    /// The mask reads the backdrop inside a layer with a blur or a texture, which the replay draws in a picture of its own.
+    InEffectLayer,
+    /// The replay cuts its work area at the edge of the canvas, and the window does not span the canvas.
+    DependsOnCanvasEdge,
 }
 
-/// Backdrop-dependent mask scope whose coverage was treated as open because its reads exceeded limits.
+impl std::fmt::Display for UnprovenReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit { limit, actual, max } => {
+                write!(f, "drawing it for this pixel exceeds {limit} ({actual} > {max})")
+            }
+            Self::InEffectLayer => f.write_str(
+                "it reads the backdrop inside a layer with a blur, a progressive blur or a texture",
+            ),
+            Self::DependsOnCanvasEdge => f.write_str(
+                "a stroke or an inner shadow is so large that its shape depends on the edge of the picture",
+            ),
+        }
+    }
+}
+
+/// What could not be checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UnresolvedMask {
-    pub(crate) scope: ClipScopeId,
-    pub(crate) reason: UnresolvedMaskReason,
+pub(crate) enum UnprovenPart {
+    /// A hit that counts because its bounds cover the pixel.
+    Node(ProvenanceId),
+    /// A clip or a mask that counts as open.
+    Scope(ClipScopeId),
 }
 
-/// Outcome of [`hits_at`]: hits front-to-back and any unresolved backdrop masks.
+/// Outcome of [`hits_at`]: hits front-to-back, and the parts that were not checked exactly, each once.
 #[derive(Debug, Default)]
 pub(crate) struct HitResult {
     pub(crate) hits: Vec<ProvenanceId>,
     #[cfg(test)]
     pub(crate) work: HitWork,
-    pub(crate) unresolved_masks: Vec<UnresolvedMask>,
+    pub(crate) unproven: Vec<(UnprovenPart, UnprovenReason)>,
 }
 
 /// Front-to-back nodes covering one pixel of `list` on the 16-sample 2x CPU grid, up to `limit`.
+///
+/// What cannot be checked exactly never hides a node: it counts as covering, and is listed in [`HitResult::unproven`].
 pub(crate) fn hits_at(
     list: &DisplayList,
     grid: HitGrid,
@@ -149,7 +173,6 @@ pub(crate) fn hits_at(
         grid.size[0].saturating_mul(2),
         grid.size[1].saturating_mul(2),
     ];
-    backend.hit_full_canvas = Some(target_2x);
     let mut toucher = Toucher::new(
         list,
         skia_to_transform2d(whole_ts),
@@ -158,8 +181,6 @@ pub(crate) fn hits_at(
         pixel_area,
     );
 
-    let (mut mini_2x2, _mini_res) = alloc_budgeted_pixmap(budget, 2, 2)?;
-    let mut unresolved_masks = Vec::new();
     let mut state = HitState {
         list,
         grid,
@@ -168,9 +189,8 @@ pub(crate) fn hits_at(
         canvas_scene,
         budget,
         backend: &mut backend,
-        mini_2x2: &mut mini_2x2,
         scope_cache: vec![None; list.clip_scopes().len()],
-        unresolved_masks: &mut unresolved_masks,
+        unproven: Vec::new(),
         #[cfg(test)]
         work: &mut work,
     };
@@ -205,19 +225,7 @@ pub(crate) fn hits_at(
             {
                 continue;
             }
-            let ProbeOutcome::List(probe_list) = list.probe(Probe::Box(owner), budget)? else {
-                continue;
-            };
-            #[cfg(test)]
-            {
-                state.work.candidates += 1;
-            }
-            let samples = state.eval_candidate(&probe_list)?;
-            if samples.is_empty() {
-                continue;
-            }
-            let allowed = state.eval_scope(row.clip)?;
-            if samples.intersects(allowed) {
+            if state.is_hit(Probe::Box(owner), owner, row.clip)? {
                 hit_nodes[owner.0 as usize] = true;
                 hits.push(owner);
             }
@@ -238,25 +246,7 @@ pub(crate) fn hits_at(
         {
             continue;
         }
-        let probe_list = match list.probe(Probe::Command(idx as u32), budget)? {
-            ProbeOutcome::List(probed) => probed,
-            ProbeOutcome::NoSurface => continue,
-            ProbeOutcome::BackdropMask { .. } => {
-                return Err(DesignError::Internal(format!(
-                    "command probe {idx} unexpectedly returned BackdropMask"
-                )));
-            }
-        };
-        #[cfg(test)]
-        {
-            state.work.candidates += 1;
-        }
-        let samples = state.eval_candidate(&probe_list)?;
-        if samples.is_empty() {
-            continue;
-        }
-        let allowed = state.eval_scope(info.scope)?;
-        if samples.intersects(allowed) {
+        if state.is_hit(Probe::Command(idx as u32), target_node, info.scope)? {
             hit_nodes[target_node.0 as usize] = true;
             hits.push(target_node);
         }
@@ -264,9 +254,9 @@ pub(crate) fn hits_at(
 
     Ok(HitResult {
         hits,
+        unproven: state.unproven,
         #[cfg(test)]
         work,
-        unresolved_masks,
     })
 }
 
@@ -278,9 +268,8 @@ struct HitState<'a, 'b> {
     canvas_scene: [f32; 4],
     budget: &'a RequestMemoryBudget,
     backend: &'b mut CpuTinySkiaBackend<'a>,
-    mini_2x2: &'b mut Pixmap,
     scope_cache: Vec<Option<SampleSet>>,
-    unresolved_masks: &'b mut Vec<UnresolvedMask>,
+    unproven: Vec<(UnprovenPart, UnprovenReason)>,
     #[cfg(test)]
     work: &'b mut HitWork,
 }
@@ -296,13 +285,38 @@ impl HitState<'_, '_> {
             .is_some_and(SampleSet::is_empty)
     }
 
-    fn eval_candidate(&mut self, probe_list: &DisplayList) -> DesignResult<SampleSet> {
-        let samples = self.replay_mini_2x2(probe_list)?;
-        #[cfg(test)]
-        {
-            self.work.drawn += probe_list.commands.len() * PASS_COUNT;
+    /// Whether `part` of `node` covers a sample that `scope` lets through. Its bounds are known to cover the pixel.
+    fn is_hit(
+        &mut self,
+        part: Probe,
+        node: ProvenanceId,
+        scope: Option<ClipScopeId>,
+    ) -> DesignResult<bool> {
+        let own = match or_unproven(self.list.probe(part, self.budget))? {
+            Ok(ProbeOutcome::List(probe)) => {
+                #[cfg(test)]
+                {
+                    self.work.candidates += 1;
+                    self.work.drawn += probe.commands.len() * PASS_COUNT;
+                }
+                self.probe_list(&probe)?.map(SampleSet::covered)
+            }
+            Ok(ProbeOutcome::NoSurface) => return Ok(false),
+            Ok(ProbeOutcome::BackdropMask { .. }) => {
+                return Err(DesignError::Internal(
+                    "the probe of a node unexpectedly returned a mask".to_owned(),
+                ));
+            }
+            Err(reason) => Err(reason),
+        };
+        let samples = own.unwrap_or(SampleSet::ALL);
+        if samples.is_empty() || !samples.intersects(self.eval_scope(scope)?) {
+            return Ok(false);
         }
-        Ok(samples)
+        if let Err(reason) = own {
+            self.unproven.push((UnprovenPart::Node(node), reason));
+        }
+        Ok(true)
     }
 
     fn eval_scope(&mut self, scope: Option<ClipScopeId>) -> DesignResult<SampleSet> {
@@ -341,45 +355,33 @@ impl HitState<'_, '_> {
                 self.scope_cache[id.0 as usize] = Some(SampleSet::EMPTY);
                 continue;
             }
-            let outcome = self.list.probe(
-                Probe::Scope {
-                    scope: id,
-                    canvas: self.canvas_scene,
-                },
-                self.budget,
-            )?;
-            let own = match outcome {
-                ProbeOutcome::NoSurface => SampleSet::EMPTY,
-                ProbeOutcome::List(probe_list) => {
-                    let samples = self.replay_standalone_window(&probe_list)?;
+            let part = Probe::Scope {
+                scope: id,
+                canvas: self.canvas_scene,
+            };
+            let own = match or_unproven(self.list.probe(part, self.budget))? {
+                Ok(ProbeOutcome::NoSurface) => Ok(SampleSet::EMPTY),
+                Ok(ProbeOutcome::List(probe)) => {
                     #[cfg(test)]
                     {
-                        self.work.mask_drawn += probe_list.commands.len() * PASS_COUNT;
+                        self.work.mask_drawn += probe.commands.len() * PASS_COUNT;
                     }
-                    samples
+                    self.probe_list(&probe)?.map(SampleSet::covered)
                 }
-                ProbeOutcome::BackdropMask { prefix } => {
-                    let prefix_end = usize::try_from(prefix.end).map_err(|_| {
-                        DesignError::Internal(format!(
-                            "backdrop mask prefix end {} does not fit usize",
-                            prefix.end
-                        ))
-                    })?;
-                    let samples = match self.replay_backdrop_mask_window(prefix_end)? {
-                        Ok(samples) => samples,
-                        Err(reason) => {
-                            self.unresolved_masks
-                                .push(UnresolvedMask { scope: id, reason });
-                            SampleSet::ALL
-                        }
-                    };
+                Ok(ProbeOutcome::BackdropMask { prefix }) => {
                     #[cfg(test)]
                     {
                         self.work.mask_drawn += prefix.len() * PASS_COUNT;
                     }
-                    samples
+                    self.probe_backdrop_mask(prefix.end as usize)?
+                        .map(SampleSet::covered)
                 }
+                Err(reason) => Err(reason),
             };
+            let own = own.unwrap_or_else(|reason| {
+                self.unproven.push((UnprovenPart::Scope(id), reason));
+                SampleSet::ALL
+            });
             allowed = allowed.intersect(own);
             self.scope_cache[id.0 as usize] = Some(allowed);
         }
@@ -435,3 +437,5 @@ mod tests;
 #[cfg(test)]
 #[path = "hit_window_tests.rs"]
 mod window_tests;
+#[cfg(test)]
+pub(crate) use window_tests::{PartCounts, check_against_full_picture};

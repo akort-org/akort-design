@@ -220,7 +220,7 @@ pub(super) fn hit_names(
 ) -> Vec<String> {
     let budget = RequestMemoryBudget::new(16 * MIB);
     let result = hits_at(list, g, limit, assets, &budget).unwrap();
-    assert!(result.unresolved_masks.is_empty());
+    assert_eq!(result.unproven, []);
     result
         .hits
         .into_iter()

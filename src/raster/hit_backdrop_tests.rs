@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use tiny_skia::Pixmap;
 
-use super::{HitGrid, hits_at};
+use super::{HitGrid, UnprovenPart, UnprovenReason, hits_at};
 use crate::assets::WorkspaceAssetStore;
 use crate::ir::{
     AkDesignDocument, BlendMode, BlurLook, ColorRgba, CornerRadii, FigmaRounding, MaskKind, NodeId,
@@ -15,9 +15,9 @@ use crate::raster::RasterOptions;
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, TextureSourceMemo};
 use crate::raster::display_list::{
-    BgBlurSpec, DisplayList, DisplayListBuilder, GlassSpec, MAX_FRAME_METADATA_BYTES, NodeNotes,
-    PaintCmd, PathData, PathFillRule, PathId, RecordContext, RecordInputs, ResolvedPaint,
-    RoundedOutline, TextureSpec, record_page_frame, record_scene,
+    BgBlurSpec, ClipScopeId, DisplayList, DisplayListBuilder, GlassSpec, MAX_FRAME_METADATA_BYTES,
+    NodeNotes, PaintCmd, PathData, PathFillRule, PathId, RecordContext, RecordInputs,
+    ResolvedPaint, RoundedOutline, TextureSpec, record_page_frame, record_scene,
 };
 use crate::raster::exact::PASS_COUNT;
 use crate::raster::exact::glass::GlassParams;
@@ -170,7 +170,7 @@ fn hit_names(list: &DisplayList, g: HitGrid) -> Vec<String> {
     let budget = RequestMemoryBudget::new(16 * MIB);
     let assets = WorkspaceAssetStore::new();
     let result = hits_at(list, g, 16, &assets, &budget).unwrap();
-    assert!(result.unresolved_masks.is_empty());
+    assert_eq!(result.unproven, []);
     result
         .hits
         .into_iter()
@@ -516,14 +516,25 @@ fn backdrop_mask_inside_blurred_layer_and_passthrough_group() {
             ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
         },
     );
-    assert_eq!(
-        hit_names(&blurred_list, grid([20, 20], [40, 40], 10)),
-        ["blurred_masked", "inner_sibling"]
-    );
-    assert_eq!(
-        hit_names(&blurred_list, grid([5, 5], [40, 40], 10)),
-        ["inner_sibling"]
-    );
+    // The mask is not known there, so it hides nothing.
+    for pixel in [[20, 20], [5, 5]] {
+        let budget = RequestMemoryBudget::new(16 * MIB);
+        let assets = WorkspaceAssetStore::new();
+        let found = hits_at(
+            &blurred_list,
+            grid(pixel, [40, 40], 10),
+            16,
+            &assets,
+            &budget,
+        );
+        let found = found.unwrap();
+        assert_eq!(found.hits.len(), 2);
+        let unproven = (
+            UnprovenPart::Scope(ClipScopeId(0)),
+            UnprovenReason::InEffectLayer,
+        );
+        assert_eq!(found.unproven, [unproven]);
+    }
 
     let pt_list = build_with_ctx(
         vec![

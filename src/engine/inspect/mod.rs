@@ -14,11 +14,11 @@ use crate::ir::{
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::raster::display_list::{
-    ClipOwner, ClipScopeId, DisplayList, Isolated, MAX_FRAME_METADATA_BYTES, NodeProvenance,
-    ProvenanceId,
+    ClipKind, ClipOwner, ClipScopeId, DisplayList, Isolated, MAX_FRAME_METADATA_BYTES,
+    NodeProvenance, ProvenanceId,
 };
 use crate::raster::frame::{FrameHead, render_frame};
-use crate::raster::hit::{HitGrid, HitResult, UnresolvedMask, UnresolvedMaskReason, hits_at};
+use crate::raster::hit::{HitGrid, HitResult, UnprovenPart, UnprovenReason, hits_at};
 use crate::raster::{RasterOptions, encode_rgba_png_deterministic_budgeted};
 
 use super::DesignEngine;
@@ -28,7 +28,7 @@ use errors::{decode_error_to_design, entry_error_to_design, nodes_lost_to_design
 const MAX_ELEMENT_PICTURES: usize = 64;
 const DIAG_ELEMENT_UNAVAILABLE: &str = "InspectElementUnavailable";
 const DIAG_PICTURES_LIMITED: &str = "InspectPicturesLimited";
-const DIAG_MASK_UNRESOLVED: &str = "InspectMaskUnresolved";
+const DIAG_HIT_UNPROVEN: &str = "InspectHitUnproven";
 
 impl DesignEngine {
     /// Inspects what lies at `(req.x, req.y)` of the rendered picture for `file` (or `node_id`).
@@ -37,11 +37,20 @@ impl DesignEngine {
     /// cropped context image, runs 16-sample hit testing on the recorded display list, and renders
     /// isolated element pictures for up to 64 hits while keeping report PNGs charged in the budget.
     ///
-    /// When a backdrop-dependent mask reads a window that fits neither a single CPU surface nor the
-    /// request memory budget, `inspect_at` succeeds with exact `rgba` and `context`, emits one
-    /// `InspectMaskUnresolved` diagnostic naming the masking node, decides hits behind that mask by
-    /// their own shape and other scopes, and leaves their element pictures `None` with
-    /// `InspectElementUnavailable`.
+    /// # Unproven hits
+    /// A hit is unproven if the node's own shape, or a clip or mask around it, could not be checked
+    /// exactly:
+    /// - what it depends on takes a larger surface than the CPU draws, or more than the request
+    ///   memory budget has left;
+    /// - the mask reads the backdrop (background blur, glass) and lies inside a layer with a blur, a
+    ///   progressive blur or a texture;
+    /// - an inside or centered Boolean stroke or an inner shadow, there or in the source of the mask,
+    ///   is so large that its shape depends on the edge of the picture.
+    ///
+    /// Such a part counts as covering the pixel, a node by its box or bounds, so no node is hidden
+    /// because of it; everything else still decides exactly. Each such node or mask gets one
+    /// `InspectHitUnproven` diagnostic that names it and the reason. `rgba` and `context` are always
+    /// exact.
     ///
     /// # Errors
     /// Returns [`DesignError::InvalidParams`] if `(req.x, req.y)` is not finite or lies outside the
@@ -128,11 +137,11 @@ impl DesignEngine {
         };
         let HitResult {
             hits: mut hit_ids,
-            unresolved_masks,
+            unproven,
             ..
         } = hits_at(&list, grid, ask, &assets, &budget)?;
-        for unresolved in unresolved_masks {
-            push_unresolved_mask_diag(&mut diagnostics, &list, unresolved);
+        for (part, reason) in unproven {
+            push_unproven_diag(&mut diagnostics, &list, part, reason);
         }
         let has_more = match cap {
             Some(want) if hit_ids.len() > want => {
@@ -593,46 +602,50 @@ fn push_limited_diag(
     );
 }
 
-fn push_unresolved_mask_diag(
+fn push_unproven_diag(
     diagnostics: &mut Vec<CapabilityDiagnostic>,
     list: &DisplayList,
-    unresolved: UnresolvedMask,
+    part: UnprovenPart,
+    reason: UnprovenReason,
 ) {
-    let (mask_node_id, owner_label) = match list.clip_scopes().get(unresolved.scope.0 as usize) {
-        Some(scope) => match &scope.owner {
-            ClipOwner::Mask {
-                node_id,
-                occurrence_id,
-            } => (
-                Some(node_id.as_str().to_owned()),
-                format!("mask node `{node_id}` (occurrence `{occurrence_id}`)"),
-            ),
-            ClipOwner::Node(pid) => match list.nodes().get(pid.0 as usize) {
-                Some(row) => (
-                    Some(row.node_id.as_str().to_owned()),
-                    format!(
-                        "node `{}` (occurrence `{}`)",
-                        row.node_id, row.occurrence_id
-                    ),
-                ),
-                None => (None, format!("clip scope {}", unresolved.scope.0)),
-            },
-            ClipOwner::Unknown => (None, format!("clip scope {}", unresolved.scope.0)),
-        },
-        None => (None, format!("clip scope {}", unresolved.scope.0)),
+    let node_row = |id: ProvenanceId| {
+        let row = list.nodes().get(id.0 as usize)?;
+        Some((&row.node_id, &row.occurrence_id))
     };
-    let UnresolvedMaskReason::LimitExceeded { limit, actual, max } = unresolved.reason;
+    let (what, named, effect) = match part {
+        UnprovenPart::Node(id) => ("shape", node_row(id), "it counts by its bounds"),
+        UnprovenPart::Scope(id) => {
+            let scope = list.clip_scopes().get(id.0 as usize);
+            let named = scope.and_then(|scope| match &scope.owner {
+                ClipOwner::Mask {
+                    node_id,
+                    occurrence_id,
+                } => Some((node_id, occurrence_id)),
+                ClipOwner::Node(id) => node_row(*id),
+                ClipOwner::Unknown => None,
+            });
+            let what = match scope.map(|scope| scope.kind) {
+                Some(ClipKind::Mask(_)) => "mask",
+                _ => "clip",
+            };
+            (what, named, "hits behind it count as if it were open")
+        }
+    };
+    let owner = named.map_or_else(
+        || "an unknown node".to_owned(),
+        |(node, occurrence)| format!("node `{node}` (occurrence `{occurrence}`)"),
+    );
     extend_diagnostics_dedup(
         diagnostics,
         vec![CapabilityDiagnostic {
-            code: DIAG_MASK_UNRESOLVED.to_owned(),
-            node_id: mask_node_id,
-            message: format!(
-                "backdrop-dependent mask coverage unresolved for {owner_label}: {limit} ({actual} > {max}); hits behind it were decided without its backdrop coverage"
-            ),
+            code: DIAG_HIT_UNPROVEN.to_owned(),
+            node_id: named.map(|(node, _)| node.as_str().to_owned()),
+            message: format!("{what} of {owner} could not be checked: {reason}; {effect}"),
         }],
     );
 }
 
+#[cfg(test)]
+mod random_tests;
 #[cfg(test)]
 mod tests;

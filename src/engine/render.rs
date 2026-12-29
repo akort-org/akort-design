@@ -36,6 +36,10 @@ impl DesignEngine {
     /// re-import for rasterization. Under [`crate::ir::RenderBackend::Auto`], falls back to CPU with
     /// a `"GpuFallbackToCpu"` diagnostic if GPU is unavailable or fails on a CPU-sized surface.
     ///
+    /// If `.akort/design-cache` cannot take the compiled `.fig`, it is written to a file without a name in
+    /// [`std::env::temp_dir`], or to memory charged to the request if that fails too, and the artifact has
+    /// an empty `path`. Limits and result stay the same.
+    ///
     /// # Errors
     /// Returns [`DesignError::InvalidParams`] for non-positive/non-finite `scale` or `max_edge == Some(0)`,
     /// [`DesignError::NotFound`] if the file, page, or `node_id` is missing, [`DesignError::LimitExceeded`]
@@ -324,12 +328,7 @@ impl DesignEngine {
         limits: &DesignLimits,
     ) -> DesignResult<FileSection> {
         let section = self.open_fig_section(&artifact.path, limits)?;
-        if section.digest()?.sha256 != artifact.sha256 {
-            return Err(DesignError::Merge(format!(
-                "compiled file `{}` changed concurrently before it was rendered",
-                artifact.path
-            )));
-        }
+        check_compiled_fig(&section, artifact)?;
         Ok(section)
     }
 
@@ -418,6 +417,20 @@ impl DesignEngine {
             effective_budget,
         })
     }
+}
+
+/// The importer must read the bytes that the compile wrote.
+pub(super) fn check_compiled_fig(
+    section: &FileSection,
+    artifact: &CompiledFigArtifact,
+) -> DesignResult<()> {
+    if section.digest()?.sha256 == artifact.sha256 {
+        return Ok(());
+    }
+    Err(DesignError::Merge(format!(
+        "compiled file `{}` changed concurrently before it was rendered",
+        section.label()
+    )))
 }
 
 impl RenderAndCompare for DesignEngine {

@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use crate::assets::WorkspaceAssetStore;
@@ -8,8 +7,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::{JailedFs, WorkspaceFs as _};
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, LINK_TARGET_MISSING,
-    NodeId, ParseMode, PreparedRenderData, SourceSpan, ThemeOverlay, ViewportSpec, absent_records,
-    assumed_ratios, check_text_fill_color_conflict, extend_diagnostics_dedup, is_file_reference,
+    ParseMode, ThemeOverlay, ViewportSpec, absent_records, assumed_ratios,
+    check_text_fill_color_conflict, extend_diagnostics_dedup, is_file_reference,
     link_target_missing, missing_link_targets, stored_paint_conflict,
 };
 use crate::kiwi::convert::{
@@ -28,7 +27,7 @@ use super::cache::deps::{
     resolve_overlay_with_dep,
 };
 use super::cache::fig_write::{
-    CacheLookupStep, WrittenFig, lookup_cached_fig_or_fallback, write_or_compile_fig_in_memory,
+    CacheLookupStep, FigEncoder, UnkeptFig, WrittenFig, lookup_cached_fig_step,
 };
 use super::cache::{
     BakeContext, bake_document, build_prepared_render_data, cache_rel_path,
@@ -80,16 +79,11 @@ pub(super) struct DirectRenderInputs {
     _gpu_prewarm: Option<crate::raster::gpu::GpuPrewarm>,
 }
 
-pub(super) enum CompiledForRender {
-    OnDisk {
-        compiled: CompiledFig,
-        origin: Option<Result<CompileOrigin, TraceIncomplete>>,
-    },
-    InMemory {
-        compiled: CompiledFigBytes,
-        sources: BTreeMap<NodeId, SourceSpan>,
-        fallback_reason: String,
-    },
+pub(super) struct CompiledForRender {
+    pub(super) compiled: CompiledFig,
+    pub(super) origin: Option<Result<CompileOrigin, TraceIncomplete>>,
+    /// Where the file is when the design cache could not take it.
+    pub(super) unkept: Option<UnkeptFig>,
 }
 
 /// The cache slot of one compile, with the jail, limits and budget it runs under.
@@ -98,13 +92,6 @@ struct FigCompileTarget {
     cache_key: String,
     limits: DesignLimits,
     budget: RequestMemoryBudget,
-}
-
-struct FigEncoderInput<'a> {
-    doc: Cow<'a, AkDesignDocument>,
-    assets: WorkspaceAssetStore,
-    prepared: Option<PreparedRenderData>,
-    diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 struct LoadedCompileSource {
@@ -462,7 +449,7 @@ impl DesignEngine {
         Ok(compiled)
     }
 
-    /// Compiles `file` for rendering, falling back to an in-memory `.fig` if `.akort/design-cache` cannot be written.
+    /// Compiles `file` for rendering, also when `.akort/design-cache` cannot take the file; it then exists for this request only.
     pub(super) fn compile_fig_artifact_for_render(
         &self,
         file: &str,
@@ -484,14 +471,19 @@ impl DesignEngine {
         peeked: &PeekedManifestSnapshot,
         trace: bool,
     ) -> DesignResult<(CompiledFig, Option<Result<CompileOrigin, TraceIncomplete>>)> {
-        match self.compile_fig_artifact_impl_inner(
+        let CompiledForRender {
+            compiled,
+            origin,
+            unkept,
+        } = self.compile_fig_artifact_impl_inner(
             file, overlay, viewport, budget, peeked, trace, false,
-        )? {
-            CompiledForRender::OnDisk { compiled, origin } => Ok((compiled, origin)),
-            CompiledForRender::InMemory { .. } => Err(DesignError::Internal(
-                "in-memory fallback ran when persistence was required".to_owned(),
-            )),
-        }
+        )?;
+        let written = WrittenFig {
+            artifact: compiled.artifact,
+            diagnostics: compiled.diagnostics,
+            unkept,
+        };
+        Ok((written.into_kept()?, origin))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -503,7 +495,7 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
         trace: bool,
-        allow_in_memory_fallback: bool,
+        may_stay_unkept: bool,
     ) -> DesignResult<CompiledForRender> {
         let LoadedCompileSource {
             linked,
@@ -532,53 +524,28 @@ impl DesignEngine {
         // It holds every parsed module, which the compile does not need.
         drop(graph);
         let sources = source_index.node_to_file;
-        match self.compile_document_to_fig_artifact_or_memory(
-            Cow::Owned(document),
-            &opts,
-            &target,
-            allow_in_memory_fallback,
-        )? {
-            WrittenFig::OnDisk {
+        let WrittenFig {
+            artifact,
+            mut diagnostics,
+            unkept,
+        } = self.write_document_as_fig(Cow::Owned(document), &opts, &target, may_stay_unkept)?;
+        let origin = traced_deps.map(|deps| {
+            deps.map(|dependencies| CompileOrigin {
+                cache_key: target.cache_key.clone(),
+                dependencies,
+                sources,
+                appended: appended.clone(),
+            })
+        });
+        diagnostics.extend(appended);
+        Ok(CompiledForRender {
+            compiled: CompiledFig {
                 artifact,
-                mut diagnostics,
-            } => {
-                let origin = traced_deps.map(|deps| {
-                    deps.map(|dependencies| CompileOrigin {
-                        cache_key: target.cache_key.clone(),
-                        dependencies,
-                        sources,
-                        appended: appended.clone(),
-                    })
-                });
-                diagnostics.extend(appended);
-                Ok(CompiledForRender::OnDisk {
-                    compiled: CompiledFig {
-                        artifact,
-                        diagnostics,
-                    },
-                    origin,
-                })
-            }
-            WrittenFig::InMemory {
-                artifact,
-                fig_bytes,
-                guard,
-                mut diagnostics,
-                fallback_reason,
-            } => {
-                diagnostics.extend(appended);
-                Ok(CompiledForRender::InMemory {
-                    compiled: CompiledFigBytes {
-                        artifact,
-                        fig_bytes,
-                        guard,
-                        diagnostics,
-                    },
-                    sources,
-                    fallback_reason,
-                })
-            }
-        }
+                diagnostics,
+            },
+            origin,
+            unkept,
+        })
     }
 
     /// Under the read lock of the compile, after `open_compiled_fig_section` returned the section that will be imported.
@@ -686,26 +653,16 @@ impl DesignEngine {
         opts: &CompileFigOptions<'_>,
         target: &FigCompileTarget,
     ) -> DesignResult<CompiledFig> {
-        match self.compile_document_to_fig_artifact_or_memory(doc, opts, target, false)? {
-            WrittenFig::OnDisk {
-                artifact,
-                diagnostics,
-            } => Ok(CompiledFig {
-                artifact,
-                diagnostics,
-            }),
-            WrittenFig::InMemory { .. } => Err(DesignError::Internal(
-                "in-memory fallback ran when persistence was required".to_owned(),
-            )),
-        }
+        self.write_document_as_fig(doc, opts, target, false)?
+            .into_kept()
     }
 
-    fn compile_document_to_fig_artifact_or_memory(
+    fn write_document_as_fig(
         &self,
         doc: Cow<'_, AkDesignDocument>,
         opts: &CompileFigOptions<'_>,
         target: &FigCompileTarget,
-        allow_in_memory_fallback: bool,
+        may_stay_unkept: bool,
     ) -> DesignResult<WrittenFig> {
         if !opts.persist_cache {
             return Err(DesignError::Internal(
@@ -716,43 +673,25 @@ impl DesignEngine {
         let FigCompileTarget {
             fs,
             cache_key,
-            limits,
             budget,
+            ..
         } = target;
 
-        let fallback_reason =
-            match lookup_cached_fig_or_fallback(fs, cache_key, budget, allow_in_memory_fallback)? {
-                CacheLookupStep::Hit {
+        let unusable = match lookup_cached_fig_step(fs, cache_key, budget, may_stay_unkept)? {
+            CacheLookupStep::Hit {
+                artifact,
+                diagnostics,
+            } => {
+                return Ok(WrittenFig {
                     artifact,
                     diagnostics,
-                } => {
-                    return Ok(WrittenFig::OnDisk {
-                        artifact,
-                        diagnostics,
-                    });
-                }
-                CacheLookupStep::Miss { fallback_reason } => fallback_reason,
-            };
-
-        let FigEncoderInput {
-            doc,
-            assets,
-            prepared,
-            diagnostics,
-        } = self.prepare_fig_encoder_input(doc, opts, target)?;
-
-        write_or_compile_fig_in_memory(
-            fs,
-            cache_key,
-            doc,
-            assets,
-            prepared,
-            diagnostics,
-            budget,
-            limits,
-            fallback_reason,
-            allow_in_memory_fallback,
-        )
+                    unkept: None,
+                });
+            }
+            CacheLookupStep::Miss { unusable } => unusable,
+        };
+        self.prepare_fig_encoder(doc, opts, target)?
+            .write(fs, cache_key, unusable, may_stay_unkept)
     }
 
     fn compile_document_to_fig_bytes(
@@ -795,12 +734,13 @@ impl DesignEngine {
             }
         }
 
-        let FigEncoderInput {
+        let FigEncoder {
             doc,
             assets,
             prepared,
             mut diagnostics,
-        } = self.prepare_fig_encoder_input(doc, opts, target)?;
+            ..
+        } = self.prepare_fig_encoder(doc, opts, target)?;
         let (fig_bytes, export_diagnostics) = compile_fig_with_diagnostics(
             doc.as_ref(),
             assets.as_asset_store(),
@@ -842,12 +782,12 @@ impl DesignEngine {
     }
 
     /// Lays out, themes, bakes and shapes `doc`; keeps only what the encoder reads.
-    fn prepare_fig_encoder_input<'a>(
+    fn prepare_fig_encoder<'a>(
         &self,
         doc: Cow<'a, AkDesignDocument>,
         opts: &CompileFigOptions<'_>,
-        target: &FigCompileTarget,
-    ) -> DesignResult<FigEncoderInput<'a>> {
+        target: &'a FigCompileTarget,
+    ) -> DesignResult<FigEncoder<'a>> {
         let FigCompileTarget {
             fs, limits, budget, ..
         } = target;
@@ -949,11 +889,13 @@ impl DesignEngine {
 
         let rebuilt =
             into_owned_document(doc_to_compile).or_else(|| into_owned_document(source_doc));
-        Ok(FigEncoderInput {
+        Ok(FigEncoder {
             doc: rebuilt.map_or(doc, Cow::Owned),
             assets,
             prepared,
             diagnostics,
+            budget,
+            limits,
         })
     }
 }

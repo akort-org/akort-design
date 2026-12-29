@@ -172,7 +172,7 @@ impl Default for RenderRequest {
     }
 }
 
-/// Rendered output paired with [`CompiledFigArtifact`] metadata (empty path/hash for direct `.akdesign` renders; empty path with hash and length when an in-memory fallback compile runs because `.akort/design-cache` cannot be written).
+/// Rendered output paired with [`CompiledFigArtifact`] metadata (empty path/hash for direct `.akdesign` renders; empty path with hash and length when `.akort/design-cache` cannot take the compiled file, which then exists for this render only).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderResult {
     /// Compiled or source `.fig` artifact metadata associated with this render.

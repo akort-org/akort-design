@@ -17,6 +17,10 @@ use crate::kiwi::convert::MAX_VERIFIED_IMAGE_BYTES;
 use crate::kiwi::wire::is_zip_archive;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
+pub(crate) mod scratch;
+
+use scratch::MemoryFile;
+
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,18 @@ impl FileIdentity {
             #[cfg(unix)]
             ino: meta.ino(),
         })
+    }
+
+    /// Bytes in memory have no time and no inode.
+    fn of_memory(len: u64) -> Self {
+        Self {
+            len,
+            mtime_nanos: 0,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+        }
     }
 }
 
@@ -67,6 +83,7 @@ struct SectionFile {
 enum SectionContent {
     Open(Mutex<File>),
     Copied(RangeCopy),
+    Memory(MemoryFile),
 }
 
 /// A range of the file and where its bytes start in the copy.
@@ -201,13 +218,18 @@ impl FileSection {
             return Err(not_regular_err(&label));
         }
         let identity = FileIdentity::from_metadata(&meta)?;
-        Ok(Self {
+        let content = SectionContent::Open(Mutex::new(file));
+        Ok(Self::with_content(label, identity, content))
+    }
+
+    fn with_content(label: String, identity: FileIdentity, content: SectionContent) -> Self {
+        Self {
             inner: Arc::new(SectionFile {
                 label,
                 identity,
-                content: SectionContent::Open(Mutex::new(file)),
+                content,
             }),
-        })
+        }
     }
 
     /// External path: no symlink, no FIFO stall, regular file only.
@@ -231,7 +253,7 @@ impl FileSection {
     pub fn verify_unchanged(&self) -> DesignResult<()> {
         match &self.inner.content {
             SectionContent::Open(file) => self.check_identity(&lock_file(file)),
-            SectionContent::Copied(_) => Ok(()),
+            SectionContent::Copied(_) | SectionContent::Memory(_) => Ok(()),
         }
     }
 
@@ -281,13 +303,8 @@ impl FileSection {
     }
 
     fn with_copy(&self, copy: RangeCopy) -> FileSection {
-        FileSection {
-            inner: Arc::new(SectionFile {
-                label: self.inner.label.clone(),
-                identity: self.inner.identity,
-                content: SectionContent::Copied(copy),
-            }),
-        }
+        let label = self.inner.label.clone();
+        Self::with_content(label, self.inner.identity, SectionContent::Copied(copy))
     }
 
     /// Lends each chunk to `seen` with its offset, after it was hashed.
@@ -367,6 +384,12 @@ impl FileSection {
             SectionContent::Copied(copy) => {
                 buf.copy_from_slice(self.copied(copy, offset, buf.len() as u64)?);
                 return Ok(buf.len());
+            }
+            SectionContent::Memory(file) => {
+                let piece = file.piece_at(offset);
+                let read_n = piece.len().min(buf.len());
+                buf[..read_n].copy_from_slice(&piece[..read_n]);
+                return Ok(read_n);
             }
         };
         file.seek(SeekFrom::Start(offset))?;

@@ -20,7 +20,9 @@ use crate::raster::exact::noise_field::has_test_override;
 use crate::raster::frame::{FrameTap, render_frame};
 use crate::text_icons::shaper::FontState;
 
+use super::cache::DESIGN_CACHE_DIR;
 use super::cache::deps::{CanonicalCompile, Dependency, DependencyState, LoadedFigForRender};
+use super::cache::fig_write::UnkeptFig;
 use super::cache::list_entry::FrameEntry;
 use super::cache::list_key::{ListKeyInput, build_identity, list_request_key};
 use super::cache::list_store::{
@@ -30,9 +32,9 @@ use super::cache::list_store::{
 use super::compile::CompiledForRender;
 use super::filter::{enforce_frame_surface_limits, validate_render_request};
 use super::load::is_fig_path;
+use super::render::check_compiled_fig;
 use super::{
-    CompiledFig, CompiledFigBytes, DesignEngine, ListCacheMode, ListCacheStatus, RenderRequest,
-    RenderResult,
+    CompiledFig, DesignEngine, ListCacheMode, ListCacheStatus, RenderRequest, RenderResult,
 };
 
 mod capture;
@@ -84,18 +86,18 @@ struct ColdAkDesignSource {
     compiled: CompiledFig,
     section: FileSection,
     canonical: Option<Result<CanonicalCompile, String>>,
+    unkept: Option<UnkeptSource>,
 }
 
-struct ColdAkDesignInMemorySource {
-    compiled: CompiledFigBytes,
+/// About a compiled file that the design cache could not take.
+struct UnkeptSource {
+    reason: String,
     sources: BTreeMap<NodeId, SourceSpan>,
-    fallback_reason: String,
 }
 
 enum ColdSource {
     Fig(Box<ColdFigSource>),
     AkDesign(Box<ColdAkDesignSource>),
-    AkDesignInMemory(Box<ColdAkDesignInMemorySource>),
 }
 
 struct HitRead {
@@ -125,10 +127,10 @@ struct ColdInputs {
     overlay: Option<ThemeOverlay>,
     artifact: CompiledFigArtifact,
     load_diags: Vec<CapabilityDiagnostic>,
-    section: Option<FileSection>,
+    section: FileSection,
     sources: BTreeMap<NodeId, SourceSpan>,
     canonical: Result<CanonicalCompile, String>,
-    in_memory_fallback: Option<String>,
+    unkept_reason: Option<String>,
 }
 
 impl DesignEngine {
@@ -302,15 +304,20 @@ impl DesignEngine {
                 _gpu_prewarm: gpu_prewarm,
             }))
         } else {
-            match self.compile_fig_artifact_for_render(
+            let CompiledForRender {
+                compiled,
+                origin,
+                unkept,
+            } = self.compile_fig_artifact_for_render(
                 file,
                 req.overlay.as_ref(),
                 req.viewport.as_ref(),
                 &budget,
                 peeked,
                 need_trace,
-            )? {
-                CompiledForRender::OnDisk { compiled, origin } => {
+            )?;
+            ColdSource::AkDesign(Box::new(match unkept {
+                None => {
                     let section = self.open_compiled_fig_section(&compiled.artifact, &limits)?;
                     let canonical = origin.map(|origin| match origin {
                         Ok(origin) => self
@@ -322,22 +329,28 @@ impl DesignEngine {
                             Err(format!("incomplete dependency trace: {incomplete}"))
                         }
                     });
-                    ColdSource::AkDesign(Box::new(ColdAkDesignSource {
+                    ColdAkDesignSource {
                         compiled,
                         section,
                         canonical,
-                    }))
+                        unkept: None,
+                    }
                 }
-                CompiledForRender::InMemory {
-                    compiled,
-                    sources,
-                    fallback_reason,
-                } => ColdSource::AkDesignInMemory(Box::new(ColdAkDesignInMemorySource {
-                    compiled,
-                    sources,
-                    fallback_reason,
-                })),
-            }
+                Some(UnkeptFig { section, reason }) => {
+                    section.preflight_fig(&limits)?;
+                    check_compiled_fig(&section, &compiled.artifact)?;
+                    let sources = origin.and_then(Result::ok).map(|origin| origin.sources);
+                    ColdAkDesignSource {
+                        compiled,
+                        section,
+                        canonical: None,
+                        unkept: Some(UnkeptSource {
+                            reason,
+                            sources: sources.unwrap_or_default(),
+                        }),
+                    }
+                }
+            }))
         };
         Ok(ColdLoaded {
             limits,
@@ -521,7 +534,7 @@ impl DesignEngine {
         let asset_store = WorkspaceAssetStore::from_asset_store(inputs.assets);
         let metadata = RequestMemoryBudget::new(MAX_FRAME_METADATA_BYTES);
         let sources = (!inputs.sources.is_empty()).then_some(&inputs.sources);
-        let can_store = plan.wants_store() && inputs.in_memory_fallback.is_none();
+        let can_store = plan.wants_store() && inputs.unkept_reason.is_none();
         let mut tap = (can_store || keep_entry).then(|| EntryTap {
             sources,
             metadata: metadata.clone(),
@@ -552,8 +565,8 @@ impl DesignEngine {
             plan,
             captured,
             inputs.canonical,
-            inputs.section.as_ref(),
-            inputs.in_memory_fallback,
+            &inputs.section,
+            inputs.unkept_reason,
             &inputs.artifact,
             frame.is_budget_bound,
             output.backend_used,
@@ -581,8 +594,8 @@ impl DesignEngine {
         plan: StorePlan,
         captured: Option<Result<CapturedFrame, EntryCaptureError>>,
         canonical: Result<CanonicalCompile, String>,
-        section: Option<&FileSection>,
-        in_memory_fallback: Option<String>,
+        section: &FileSection,
+        unkept_reason: Option<String>,
         artifact: &CompiledFigArtifact,
         is_budget_bound: bool,
         drawn_by: ResolvedRenderBackend,
@@ -603,7 +616,7 @@ impl DesignEngine {
                 return (None, None);
             }
             let container = if artifact.path.is_empty() {
-                "<in-memory>".to_owned()
+                "<not kept>".to_owned()
             } else {
                 artifact.path.clone()
             };
@@ -632,18 +645,10 @@ impl DesignEngine {
             }
         };
 
-        if let Some(reason) = in_memory_fallback {
-            let mut diags = Vec::new();
-            if let StorePlan::Store {
-                prior_diag: Some(diag),
-                ..
-            } = plan
-            {
-                diags.push(diag);
-            }
-            diags.push(cache_unavailable_diag(reason));
+        if let Some(reason) = unkept_reason {
             let (e, err) = keep_mem(captured);
-            return (ListCacheStatus::Unavailable, diags, e, err);
+            let (status, diags) = report_unkept(plan, &reason);
+            return (status, diags, e, err);
         }
 
         let (key, font_state, prior_diag, is_rebuild) = match plan {
@@ -664,13 +669,6 @@ impl DesignEngine {
         };
 
         let mut diags: Vec<CapabilityDiagnostic> = prior_diag.into_iter().collect();
-        let Some(section) = section else {
-            diags.push(cache_unavailable_diag(
-                "compiled artifact has no on-disk file section",
-            ));
-            let (e, err) = keep_mem(captured);
-            return (ListCacheStatus::Unavailable, diags, e, err);
-        };
         let canonical = match check_store_safety(
             &self.shaper,
             &font_state,
@@ -763,10 +761,10 @@ fn unpack_cold_source(
                 overlay: loaded.overlay,
                 artifact: loaded.artifact,
                 load_diags: load_diagnostics,
-                section: Some(loaded.section),
+                section: loaded.section,
                 sources: BTreeMap::new(),
                 canonical,
-                in_memory_fallback: None,
+                unkept_reason: None,
             })
         }
         ColdSource::AkDesign(ak) => {
@@ -774,6 +772,7 @@ fn unpack_cold_source(
                 compiled,
                 section,
                 canonical,
+                unkept,
             } = *ak;
             let targets = node_id.as_ref().map(std::slice::from_ref);
             let scope =
@@ -783,54 +782,40 @@ fn unpack_cold_source(
             doc.mark_compiled_from_akdesign();
             let canonical =
                 canonical.unwrap_or_else(|| Err("dependency trace was not requested".to_owned()));
-            let sources = canonical
-                .as_ref()
-                .map(|c| c.sources.clone())
-                .unwrap_or_default();
+            let (sources, unkept_reason) = match (unkept, &canonical) {
+                (Some(unkept), _) => (unkept.sources, Some(unkept.reason)),
+                (None, Ok(canonical)) => (canonical.sources.clone(), None),
+                (None, Err(_)) => (BTreeMap::new(), None),
+            };
             Ok(ColdInputs {
                 doc,
                 assets,
                 overlay: None,
                 artifact: compiled.artifact,
                 load_diags: compiled.diagnostics,
-                section: Some(section),
+                section,
                 sources,
                 canonical,
-                in_memory_fallback: None,
-            })
-        }
-        ColdSource::AkDesignInMemory(mem) => {
-            let ColdAkDesignInMemorySource {
-                compiled,
-                sources,
-                fallback_reason,
-            } = *mem;
-            let CompiledFigBytes {
-                artifact,
-                fig_bytes,
-                guard,
-                diagnostics,
-            } = compiled;
-            let targets = node_id.as_ref().map(std::slice::from_ref);
-            let scope =
-                RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());
-            let (mut doc, assets) =
-                import_fig_for_render(FigImportSource::Bytes(&fig_bytes), scope, budget, limits)?;
-            doc.mark_compiled_from_akdesign();
-            drop((fig_bytes, guard));
-            Ok(ColdInputs {
-                doc,
-                assets,
-                overlay: None,
-                artifact,
-                load_diags: diagnostics,
-                section: None,
-                sources,
-                canonical: Err(fallback_reason.clone()),
-                in_memory_fallback: Some(fallback_reason),
+                unkept_reason,
             })
         }
     }
+}
+
+/// Status and diagnostics of a render whose compiled file the design cache could not take, for `reason`.
+fn report_unkept(plan: StorePlan, reason: &str) -> (ListCacheStatus, Vec<CapabilityDiagnostic>) {
+    let message =
+        format!("the compiled `.fig` could not be kept in `{DESIGN_CACHE_DIR}`: {reason}");
+    let (prior, unavailable) = match plan {
+        StorePlan::Off => (None, cache_unavailable_diag(message)),
+        StorePlan::SkipUnavailable(mut diag) => {
+            diag.message = format!("{}; {message}", diag.message);
+            (None, diag)
+        }
+        StorePlan::Store { prior_diag, .. } => (prior_diag, cache_unavailable_diag(message)),
+    };
+    let diags = prior.into_iter().chain([unavailable]).collect();
+    (ListCacheStatus::Unavailable, diags)
 }
 
 fn check_store_safety(
@@ -870,6 +855,9 @@ mod test_hooks;
 
 #[cfg(test)]
 mod readonly_tests;
+
+#[cfg(test)]
+mod unkept_tests;
 
 #[cfg(test)]
 #[path = "list_render_tests.rs"]

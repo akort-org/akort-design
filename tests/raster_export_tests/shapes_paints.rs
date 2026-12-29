@@ -426,7 +426,11 @@ fn f64_asymmetric_per_side_strokes_preserve_rounded_corner_continuity() {
             corner_red >= 2,
             "{label}: center corner must stay continuous"
         );
-        assert_eq!(pixel_at(img, 8, 8)[3], 0);
+        let corner = pixel_at(img, 8, 8)[3];
+        assert_eq!(
+            corner, 255,
+            "{label}: Figma draws centred sides as bars that ignore the radius"
+        );
     }
 
     let (outside_png, outside_svg) = render_align(StrokeAlign::Outside);

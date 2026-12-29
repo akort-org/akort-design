@@ -282,6 +282,34 @@ fn random_patterns_decide_as_in_git() {
     assert!(matched > 300, "only {matched} of the files said anything");
 }
 
+/// What the user finds after an import: either every work file is ignored, or a rule of theirs is about them.
+#[test]
+fn the_outcome_holds_in_git() {
+    let Some(git) = Git::new() else { return };
+    let negations = [
+        "",
+        "!.akort/\n",
+        "!.akort/design.lock\n",
+        "!*/\n",
+        "!*.lock\n",
+        "!file\n",
+    ];
+    for pattern in PATTERNS {
+        for negation in negations {
+            let text = format!("{pattern}\n{negation}").into_bytes();
+            let text = match classify_work_dir_ignore(&text) {
+                WorkDirIgnoreState::Negated => continue,
+                WorkDirIgnoreState::Ignored => text,
+                WorkDirIgnoreState::NotMatched => append_work_dir_ignore(&text),
+            };
+            let shown = String::from_utf8_lossy(&text);
+            let verdicts = git.verdicts(&text);
+            let mut files = verdicts[1..].iter();
+            assert!(files.all(|v| *v == Some(Verdict::Ignore)), "{shown:?}");
+        }
+    }
+}
+
 #[test]
 fn many_stars_take_no_time() {
     let pattern = "*a".repeat(100_000);
@@ -298,8 +326,20 @@ fn a_wildcard_decides_for_the_work_directory() {
         (".akor?/\n", WorkDirIgnoreState::Ignored),
         (".akort/*\n", WorkDirIgnoreState::Ignored),
         (".akort/**\n!.akort/f*\n", WorkDirIgnoreState::Negated),
-        // A list of what is wanted: `*` still ignores every file of the work directory.
-        ("*\n!*/\n!*.akdesign\n", WorkDirIgnoreState::Ignored),
+        // A list of what is wanted would also show the designs among the work files, so the line is added.
+        ("*\n!*/\n!*.akdesign\n", WorkDirIgnoreState::NotMatched),
+        // Exceptions for something inside are the user's, whether they take effect or not.
+        (
+            "*\n!.akort/\n!.akort/conflicts/\n!.akort/conflicts/*.akdesign\n",
+            WorkDirIgnoreState::Negated,
+        ),
+        ("!.akort/design.lock\n", WorkDirIgnoreState::Negated),
+        ("!/.akor?/tx/**\n", WorkDirIgnoreState::Negated),
+        (
+            ".akort/\n!.akort/design.lock\n",
+            WorkDirIgnoreState::Ignored,
+        ),
+        (".akort/*\n!keep.txt\n", WorkDirIgnoreState::NotMatched),
         (".akort/tx/\n", WorkDirIgnoreState::NotMatched),
         // Meant for other files, so the line is added.
         ("*.lock\n!*.lock\n", WorkDirIgnoreState::NotMatched),

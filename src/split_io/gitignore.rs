@@ -15,7 +15,7 @@ const NOT_UPDATED: &str = "ProjectGitignoreNotUpdated";
 
 const WORK_DIR: &str = ".akort";
 
-/// Files as they lie in the work directory; it is ignored if every one of them is.
+/// Files as they lie in the work directory.
 const WORK_FILES: [&str; 5] = [
     ".akort/file",
     ".akort/design.lock",
@@ -265,20 +265,37 @@ fn parse_rules(existing: &[u8]) -> Vec<Rule<'_>> {
         .collect()
 }
 
+impl Rule<'_> {
+    /// Whether the rule names the work directory, or something inside it, and does not just meet it as `*` does.
+    fn is_about_work_dir(&self) -> bool {
+        let pattern = self.pattern.strip_prefix(b"/").unwrap_or(self.pattern);
+        let first = pattern.split(|byte| *byte == b'/').next().unwrap_or(b"");
+        first.iter().any(u8::is_ascii_alphanumeric) && glob_matches(first, WORK_DIR.as_bytes())
+    }
+}
+
 fn classify_work_dir_ignore(existing: &[u8]) -> WorkDirIgnoreState {
     let rules = parse_rules(existing);
-    let mut files = WORK_FILES.iter();
-    if files.all(|file| verdict_for(&rules, file, false) == Some(Verdict::Ignore)) {
+    // Only this says something about every file: Git never looks into an ignored directory.
+    if verdict_for(&rules, WORK_DIR, true) == Some(Verdict::Ignore) {
         return WorkDirIgnoreState::Ignored;
     }
-    // A negation counts as meant for the work directory if it names it or any file in it.
-    let negated = verdict_for(&rules, WORK_DIR, true) == Some(Verdict::Negate)
-        || verdict_for(&rules, WORK_FILES[0], false) == Some(Verdict::Negate);
-    if negated {
-        WorkDirIgnoreState::Negated
-    } else {
-        WorkDirIgnoreState::NotMatched
+    let is_negation = |rule: &&Rule<'_>| rule.verdict == Verdict::Negate;
+    if rules
+        .iter()
+        .filter(is_negation)
+        .any(Rule::is_about_work_dir)
+    {
+        return WorkDirIgnoreState::Negated;
     }
+    // Such as `.akort/*`. With exceptions about, a few files would prove nothing for the others.
+    let mut files = WORK_FILES.iter();
+    if !rules.iter().any(|rule| is_negation(&rule))
+        && files.all(|file| verdict_for(&rules, file, false) == Some(Verdict::Ignore))
+    {
+        return WorkDirIgnoreState::Ignored;
+    }
+    WorkDirIgnoreState::NotMatched
 }
 
 fn append_work_dir_ignore(existing: &[u8]) -> Vec<u8> {

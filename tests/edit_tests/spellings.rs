@@ -294,3 +294,30 @@ fn token_values_go_to_the_mode_they_name() {
         Err(EditRefusal::InvalidValue(reason)) if reason.contains("mode `x`")
     ));
 }
+
+#[test]
+fn a_binding_of_the_first_solid_fill_guards_it_wherever_it_stands() {
+    let source = r##"design "D" version=1 {
+  tokens P {
+    color ink = #111111
+  }
+  artboard "A" id="a" w=20 h=20 {
+    rect "R" id="r" w=10 h=10 {
+      fill linear(#ff0000 0, #0000ff 1)
+      fill #00ff00
+      fill #ffffff
+      bind fill $P.ink
+    }
+  }
+}
+"##;
+    for value in [FillValue::Color(color()), token("P.ink")] {
+        let refused = patch(source, set_fill(1, value)).expect_err("bound");
+        assert!(
+            matches!(refused, EditRefusal::BoundToToken { .. }),
+            "{refused:?}"
+        );
+    }
+    let text = patch(source, set_fill(2, FillValue::Color(color()))).expect("free");
+    assert_eq!(text, source.replace("#ffffff", "#c0ffee"));
+}

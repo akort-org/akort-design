@@ -201,6 +201,20 @@ pub fn apply_to_document(doc: &mut AkDesignDocument, op: &EditOp) -> Result<(), 
                     token: tok.to_owned(),
                 });
             }
+            // The shorthand for the first fill colours the first solid one, wherever that stands.
+            let first_solid = rec
+                .fills
+                .iter()
+                .position(|paint| matches!(paint.kind, PaintKind::Solid { .. }));
+            if *index > 0
+                && first_solid == Some(*index)
+                && let Some(token) =
+                    effective_binding(&rec.variable_bindings.fields, BindingField::Fill(0))
+            {
+                return Err(EditRefusal::BoundToToken {
+                    token: token.to_owned(),
+                });
+            }
             if *index < rec.fills.len() {
                 let old_tok = check_solid_fill_paint(&rec.fills[*index], value)?;
                 rec.fills[*index].kind = fill_value_to_kind(value);

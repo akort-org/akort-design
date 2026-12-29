@@ -56,6 +56,9 @@ pub struct AttrSyntax {
 /// `color` is `None` unless the fill is one plain colour or token.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FillSyntax {
+    /// The whole paint with its attributes: behind the keyword `fill` in a body, behind `fill=` or
+    /// `color=` in a header, up to the end of its last word. Comments can stand between its words.
+    pub paint: Range<usize>,
     pub color: Option<Range<usize>>,
     pub is_token: bool,
 }

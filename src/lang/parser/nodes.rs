@@ -244,6 +244,7 @@ impl<'a> Parser<'a> {
                 });
                 if node.fills.len() > fills_before {
                     ns.fills.push(FillSyntax {
+                        paint: val_range.clone(),
                         color: Some(val_range),
                         is_token,
                     });

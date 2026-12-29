@@ -36,8 +36,21 @@ fn assert_all_ranges_utf8(source: &str, syntax: &ModuleSyntax) {
             assert!(source[body.clone()].ends_with('}'));
         }
         for (idx, fill) in node.fills.iter().enumerate() {
+            check_range(&format!("{id}.fill[{idx}].paint"), &fill.paint);
+            let in_header = fill.paint.start < node.header_end;
+            let before = &source[node.span.start..fill.paint.start];
+            assert!(
+                before
+                    .trim_end()
+                    .ends_with(if in_header { "=" } else { "fill" })
+                    || before.contains("//")
+                    || before.contains("/*"),
+                "{id}.fill[{idx}].paint does not follow its keyword"
+            );
+            assert!(!fill.paint.is_empty() && fill.paint.end <= node.span.end);
             if let Some(color) = &fill.color {
                 check_range(&format!("{id}.fill[{idx}]"), color);
+                assert!(fill.paint.start <= color.start && color.end <= fill.paint.end);
             }
         }
         for (idx, ov) in node.overrides.iter().enumerate() {
@@ -188,6 +201,22 @@ design "Fills" version=1 {
         (Some("rgba(1, 0, 0, 0.5)"), false)
     );
 
+    let paints: Vec<&str> = two.fills.iter().map(|f| &source[f.paint.clone()]).collect();
+    assert_eq!(
+        paints,
+        [
+            "#aa0000",
+            "$bg opacity=0.5",
+            "solid color=#00ff00",
+            "solid color=$accent",
+            "solid token=\"bg\"",
+            "#123456 token=\"bg\"",
+            "#111111 color=#222222",
+            "linear(#000000 0, #ffffff 1)",
+            "rgba(1, 0, 0, 0.5)",
+        ]
+    );
+
     let w_attr = two.attrs.iter().find(|a| a.key == "w").unwrap();
     assert!(w_attr.is_token);
     assert_eq!(&source[w_attr.value.clone()], "$width");
@@ -215,6 +244,7 @@ design "Fills" version=1 {
         styled.fills[0].color.clone().map(|r| &source[r]),
         Some("#abcdef")
     );
+    assert_eq!(&source[styled.fills[0].paint.clone()], "#abcdef");
 
     let label = &syntax.nodes[&NodeId::new("label")];
     assert!(label.fills.is_empty());
@@ -226,6 +256,19 @@ design "Fills" version=1 {
     let label_color = label.attrs.iter().find(|a| a.key == "color").unwrap();
     assert!(label_color.is_token);
     assert_eq!(&source[label_color.value.clone()], "$bg");
+}
+
+#[test]
+fn a_paint_range_keeps_comments_between_its_words_and_none_around_it() {
+    let source = "rect id=\"r\" fill = /* a */ rgba(1, /* b */ 0, 0, 1) /* c */ {\r\n  fill /* d */ #fff // e\r\n    token = \"x\" /* f */\r\n  stroke #000\r\n}";
+    let (_, syntax) = parse_with_syntax(source, None, ParseMode::Strict, &DesignLimits::default())
+        .expect("parse_with_syntax must succeed");
+    let fills = &syntax.nodes[&NodeId::new("r")].fills;
+    let paints: Vec<&str> = fills.iter().map(|f| &source[f.paint.clone()]).collect();
+    assert_eq!(
+        paints,
+        ["rgba(1, /* b */ 0, 0, 1)", "#fff // e\r\n    token = \"x\""]
+    );
 }
 
 #[test]

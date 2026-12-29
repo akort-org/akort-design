@@ -299,6 +299,7 @@ impl<'a> Parser<'a> {
         &mut self,
         mut fill_syntax: Option<&mut FillSyntax>,
     ) -> DesignResult<Paint> {
+        let paint_start = self.peek().start_byte;
         let mut paint = self.parse_paint_head(fill_syntax.as_deref_mut())?;
         while self.is_attr_start() {
             let key_tok = self.advance().clone();
@@ -334,6 +335,9 @@ impl<'a> Parser<'a> {
                     None,
                 ));
             }
+        }
+        if let Some(fs) = fill_syntax {
+            fs.paint = paint_start..self.prev_end_byte();
         }
         Ok(paint)
     }

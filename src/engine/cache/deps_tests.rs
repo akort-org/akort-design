@@ -757,7 +757,14 @@ fn canonical_compile_tracks_absent_diag_sidecar_and_fig_load_tracks_source_and_t
         loaded.section.digest().unwrap().sha256,
         loaded.artifact.sha256
     );
-    assert_eq!(loaded.dependencies.len(), 2);
+    let paths: Vec<&str> = loaded
+        .dependencies
+        .iter()
+        .map(|d| d.path.as_str())
+        .collect();
+    // The theme may not get a twin with the other extension.
+    assert_eq!(paths, ["dark.akd", "dark.akdesign", "source.fig"]);
+    assert_eq!(loaded.dependencies[0].state, DependencyState::Exists(false));
     assert_eq!(
         first_change(engine.fs(), &loaded.dependencies).unwrap(),
         None

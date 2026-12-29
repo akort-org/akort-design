@@ -174,16 +174,16 @@ fn absent_sidecar_that_now_exists_misses_and_so_does_an_edited_one() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kitchen_sink.fig");
     fs::copy(fixture, dir.path().join("in.fig")).expect("copy");
     engine(dir.path()).import("in.fig", "doc").expect("import");
-    let sidecar = dir.path().join("doc.akdesign.fig-envelope.json");
+    let sidecar = dir.path().join("doc.akd.fig-envelope.json");
     let envelope = fs::read_to_string(&sidecar).expect("sidecar");
     fs::remove_file(&sidecar).expect("remove sidecar");
 
-    must_miss(dir.path(), "doc.akdesign", Some("100:7"), || {
+    must_miss(dir.path(), "doc.akd", Some("100:7"), || {
         fs::write(&sidecar, &envelope).expect("restore sidecar");
     });
     // Same meaning, other bytes.
     fs::write(&sidecar, format!("{envelope}\n\n")).expect("edit sidecar");
-    must_rebuild(dir.path(), "doc.akdesign", Some("100:7"));
+    must_rebuild(dir.path(), "doc.akd", Some("100:7"));
 }
 
 #[test]

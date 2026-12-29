@@ -180,3 +180,37 @@ fn a_render_with_the_cache_off_says_off_and_reports_the_compiled_file_on_its_own
             .is_file()
     );
 }
+
+#[test]
+fn a_build_without_memory_for_its_buffer_opens_nothing() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(
+        dir.path(),
+        "app.akdesign",
+        br##"design "T" version=1 {
+  artboard "Card" id="card" x=0 y=0 w=200 h=60 {
+    text "Hello" id="t" x=0 y=0 size=14
+  }
+}
+"##,
+    );
+    let build = |cap: usize| {
+        let limits = DesignLimits {
+            max_peak_request_bytes: cap,
+            ..DesignLimits::default()
+        };
+        let config = DesignEngineConfig {
+            limits,
+            ..DesignEngineConfig::default()
+        };
+        DesignEngine::with_config(dir.path(), config)
+            .expect("engine")
+            .compile_to_fig("app.akdesign", None, None)
+    };
+    // Everything before the writer fits into this, its buffer of 64 KiB does not.
+    for cap in (840_000..=920_000).step_by(20_000) {
+        let err = build(cap).expect_err("too little memory");
+        assert!(matches!(err, DesignError::LimitExceeded { .. }), "{err}");
+        assert!(!dir.path().join(".akort/design-cache").exists(), "{err}");
+    }
+}

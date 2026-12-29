@@ -58,7 +58,12 @@ fn unlinked_file_in(dir: &std::path::Path) -> io::Result<File> {
         let path = dir.join(name);
         match options.open(&path) {
             Ok(file) => {
-                std::fs::remove_file(&path)?;
+                std::fs::remove_file(&path).map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!("`{}` stays there: {err}", path.display()),
+                    )
+                })?;
                 return Ok(file);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => taken = Some(err),

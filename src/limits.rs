@@ -455,6 +455,11 @@ impl RequestMemoryBudgetInner {
         self.peak_bytes.fetch_max(bytes, Ordering::AcqRel);
         self.windows.note(bytes);
     }
+
+    fn give_back(&self, born: usize, bytes: usize) {
+        self.windows.note_release(born, bytes);
+        self.current_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
 }
 
 /// The nodes of a document are not charged, nor their copies in the modules of a split project: some 4 KB for each node and copy,
@@ -518,11 +523,14 @@ impl RequestMemoryBudget {
     /// Reserves `bytes` against this request budget BEFORE allocation. The returned
     /// [`MemoryReservation`] releases `bytes` automatically when dropped.
     pub fn try_reserve(&self, bytes: usize) -> DesignResult<MemoryReservation> {
+        // Read first: a window that opens meanwhile then counts too much rather than too little.
+        let born = self.inner.windows.now();
         if bytes == 0 {
             return Ok(MemoryReservation {
                 inner: Arc::clone(&self.inner),
                 cap_bytes: self.cap_bytes,
                 bytes: 0,
+                born,
             });
         }
         loop {
@@ -550,6 +558,7 @@ impl RequestMemoryBudget {
                     inner: Arc::clone(&self.inner),
                     cap_bytes: self.cap_bytes,
                     bytes,
+                    born,
                 });
             }
         }
@@ -562,6 +571,8 @@ pub struct MemoryReservation {
     inner: Arc<RequestMemoryBudgetInner>,
     cap_bytes: usize,
     bytes: usize,
+    /// Before which windows it was made.
+    born: usize,
 }
 
 impl MemoryReservation {
@@ -577,7 +588,7 @@ impl MemoryReservation {
         }
         if new_bytes < self.bytes {
             let delta = self.bytes - new_bytes;
-            self.inner.current_bytes.fetch_sub(delta, Ordering::AcqRel);
+            self.inner.give_back(self.born, delta);
             self.bytes = new_bytes;
             return Ok(());
         }
@@ -616,6 +627,7 @@ impl MemoryReservation {
             "MemoryReservation::absorb requires reservations from the same RequestMemoryBudget"
         );
         self.cap_bytes = self.cap_bytes.min(other.cap_bytes);
+        self.born = self.born.min(other.born);
         if other.bytes > 0 {
             self.bytes = self.bytes.saturating_add(other.bytes);
             other.bytes = 0;
@@ -625,9 +637,7 @@ impl MemoryReservation {
     /// Releases the reserved bytes immediately rather than waiting for [`Drop`].
     pub fn release(mut self) {
         if self.bytes > 0 {
-            self.inner
-                .current_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.inner.give_back(self.born, self.bytes);
             self.bytes = 0;
         }
     }
@@ -636,9 +646,7 @@ impl MemoryReservation {
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.inner
-                .current_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.inner.give_back(self.born, self.bytes);
             self.bytes = 0;
         }
     }

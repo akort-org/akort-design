@@ -163,13 +163,12 @@ pub(in crate::engine) struct FigEncoder<'a> {
 type EncodedFig = (CompiledFigStream, Vec<CapabilityDiagnostic>);
 
 impl FigEncoder<'_> {
-    /// Every file is written here, wherever it lies.
+    /// Every file is written here, wherever it lies. The caller has reserved [`STREAM_CHUNK_BYTES`] before it opened `out`.
     fn encode_to(
         &self,
         out: &mut dyn Write,
         write_err: &mut Option<bool>,
     ) -> DesignResult<EncodedFig> {
-        let _buffer = self.budget.try_reserve(STREAM_CHUNK_BYTES)?;
         let mut out = WriteTracker {
             inner: BufWriter::with_capacity(STREAM_CHUNK_BYTES, out),
             write_err,
@@ -214,6 +213,8 @@ impl FigEncoder<'_> {
         cache_key: &str,
     ) -> DesignResult<Result<WrittenFig, DesignError>> {
         let cache_rel = cache_rel_path(cache_key);
+        // A request without this memory leaves no folder behind.
+        let _buffer = self.budget.try_reserve(STREAM_CHUNK_BYTES)?;
         let mut encoded: Option<EncodedFig> = None;
         let mut has_started = false;
         let mut write_err = None;
@@ -247,6 +248,7 @@ impl FigEncoder<'_> {
 
     /// Into a file without a name in the temporary folder, or into charged memory if that folder cannot take it either.
     fn write_unkept(&self, cache_reason: String) -> DesignResult<WrittenFig> {
+        let _buffer = self.budget.try_reserve(STREAM_CHUNK_BYTES)?;
         let (section, reason, (stream, diagnostics)) = match self.write_to_temp_folder()? {
             Ok((section, encoded)) => (section, cache_reason, encoded),
             Err(temp_reason) => {

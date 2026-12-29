@@ -17,6 +17,7 @@ pub enum ToolId {
     GetScreenshot,
     GetCodeConnectMap,
     VerifyDesign,
+    GetAuthoringDocs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +132,12 @@ pub struct VerifyDesignArgs {
     pub params: VerifyDesignParams,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetAuthoringDocsArgs {
+    pub topics: Vec<String>,
+    pub query: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedToolCall {
     GetMetadata(GetMetadataArgs),
@@ -139,6 +146,7 @@ pub enum ParsedToolCall {
     GetScreenshot(GetScreenshotArgs),
     GetCodeConnectMap(GetCodeConnectMapArgs),
     VerifyDesign(VerifyDesignArgs),
+    GetAuthoringDocs(GetAuthoringDocsArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,7 +230,7 @@ pub fn grouped_schema() -> GroupedToolSchema {
     );
     properties.insert(
         "file".to_owned(),
-        PropertySchema::string().with_description("Design file path"),
+        PropertySchema::string().with_description("Design file path; none for docs"),
     );
     properties.insert(
         "args".to_owned(),
@@ -232,7 +240,7 @@ pub fn grouped_schema() -> GroupedToolSchema {
     GroupedToolSchema {
         name: GROUPED_TOOL_NAME.to_owned(),
         description: "Read-only design inspect, render, and verify".to_owned(),
-        input_schema: InputSchema::object(properties, vec!["action".to_owned(), "file".to_owned()]),
+        input_schema: InputSchema::object(properties, vec!["action".to_owned()]),
     }
 }
 

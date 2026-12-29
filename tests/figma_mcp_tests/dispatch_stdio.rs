@@ -11,7 +11,7 @@ use akort_design::mcp::{
 use crate::common::{MockDesignService, RecordedCall, run_stdio_json, run_stdio_raw};
 
 #[test]
-fn stdio_lifecycle_and_all_six_tools_success() {
+fn stdio_lifecycle_and_all_six_file_tools_success() {
     let service = MockDesignService::new();
     let requests = [
         json!({

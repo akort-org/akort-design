@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
+use crate::docs_embed;
 use crate::error::{DesignError, ErrorCode};
 use crate::ir::{
     CodeConnectEntry, CodeConnectLabel, JsonRpcErrorObject, JsonRpcId, McpCodeConnectEntry,
@@ -199,10 +200,21 @@ fn code_connect_map_to_mcp_result(map: &BTreeMap<String, CodeConnectEntry>) -> M
     McpToolResult::ok(summary, McpStructuredContent::CodeConnectMap(wire))
 }
 
+/// Clients read either the text or the structured content, so both carry the Markdown.
+fn docs_to_mcp_result(markdown: String) -> McpToolResult {
+    let content = PropertyValue::String(markdown.clone());
+    let wire = BTreeMap::from([("markdown".to_owned(), content)]);
+    McpToolResult::ok(markdown, McpStructuredContent::Custom(wire))
+}
+
 fn oversized_tool_result(tool_name: &str, actual_bytes: usize, max_bytes: usize) -> McpToolResult {
     let message = if tool_name == "get_screenshot" {
         format!(
             "Serialized response ({actual_bytes} bytes) exceeds MAX_MCP_RESPONSE_BYTES ({max_bytes} bytes). Retry with a lower scale or smaller maxEdge, or target a narrower nodeId."
+        )
+    } else if tool_name == "get_authoring_docs" {
+        format!(
+            "Serialized response ({actual_bytes} bytes) exceeds MAX_MCP_RESPONSE_BYTES ({max_bytes} bytes). Ask for fewer topics, or use query."
         )
     } else {
         format!(
@@ -267,6 +279,10 @@ fn dispatch_parsed_call(
                 }
             }),
         ParsedToolCall::VerifyDesign(args) => service.verify_design(&args.file, &args.params),
+        ParsedToolCall::GetAuthoringDocs(args) => {
+            docs_embed::lookup(&args.topics, args.query.as_deref())
+                .map(|found| docs_to_mcp_result(found.to_text()))
+        }
     };
 
     match outcome {

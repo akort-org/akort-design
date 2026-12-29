@@ -20,6 +20,8 @@
 mod args;
 #[path = "akort_design/cmd_author/mod.rs"]
 mod cmd_author;
+#[path = "akort_design/cmd_docs.rs"]
+mod cmd_docs;
 #[path = "akort_design/cmd_icons.rs"]
 mod cmd_icons;
 #[path = "akort_design/cmd_parity.rs"]
@@ -79,6 +81,7 @@ fn main() -> ExitCode {
             let json = cmd.json;
             let is_mcp = cmd.name == "mcp";
             let res = match cmd.name {
+                "docs" => cmd_docs::run_docs(&cmd),
                 "icons" => cmd_icons::run_icons(&cmd),
                 "mcp"
                 | "parity"

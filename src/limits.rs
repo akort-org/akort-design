@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
 
+mod window;
+
+pub use window::MemoryWindow;
+
 pub const MAX_FIG_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ZIP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ZIP_ENTRIES: usize = 1_024;
@@ -442,6 +446,15 @@ fn resolve_optional_cap(caller: Option<u64>, manifest: Option<u64>) -> Option<u6
 struct RequestMemoryBudgetInner {
     current_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
+    windows: window::OpenWindows,
+}
+
+impl RequestMemoryBudgetInner {
+    /// Call it after `current_bytes` rose to `bytes`.
+    fn note_peak(&self, bytes: usize) {
+        self.peak_bytes.fetch_max(bytes, Ordering::AcqRel);
+        self.windows.note(bytes);
+    }
 }
 
 /// The nodes of a document are not charged, nor their copies in the modules of a split project: some 4 KB for each node and copy,
@@ -468,6 +481,7 @@ impl RequestMemoryBudget {
             inner: Arc::new(RequestMemoryBudgetInner {
                 current_bytes: AtomicUsize::new(0),
                 peak_bytes: AtomicUsize::new(0),
+                windows: window::OpenWindows::default(),
             }),
             cap_bytes: limit_bytes,
         }
@@ -531,7 +545,7 @@ impl RequestMemoryBudget {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.inner.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                self.inner.note_peak(next);
                 return Ok(MemoryReservation {
                     inner: Arc::clone(&self.inner),
                     cap_bytes: self.cap_bytes,
@@ -588,7 +602,7 @@ impl MemoryReservation {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.inner.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                self.inner.note_peak(next);
                 self.bytes = new_bytes;
                 return Ok(());
             }

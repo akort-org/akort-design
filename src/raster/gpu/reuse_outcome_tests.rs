@@ -29,6 +29,9 @@ const TARGET: GpuReplayTarget = GpuReplayTarget {
     look: BlurLook::DEFAULT,
 };
 
+/// 1024x1024 pixels, whose decoding needs more than 12 MiB at any level.
+const PROGRESSIVE_JPEG: &[u8] = include_bytes!("../../../tests/fixtures/progressive_1024.jpg");
+
 struct OneAsset(String, Vec<u8>);
 
 impl AssetLookup for OneAsset {
@@ -189,4 +192,39 @@ fn reused_gpu_image_icon_and_inline_under_tight_budget_count_as_memory_limited()
         GpuOutcome::MemoryLimited,
         "reused inline image under tight host budget must mark frame MemoryLimited"
     );
+}
+
+#[test]
+fn an_earlier_peak_of_the_request_does_not_hide_what_a_reused_image_needed() {
+    if gpu_or_skip("an_earlier_peak_does_not_hide_what_a_reused_image_needed").is_none() {
+        return;
+    }
+    let slot = RuntimeSlot::default();
+    let hash = "cd".repeat(32);
+    let dl = list_of(vec![image_fill(&hash)]);
+    let assets = OneAsset(hash, PROGRESSIVE_JPEG.to_vec());
+    let run = |budget: &RequestMemoryBudget| {
+        let (mut diags, mut outcome) = (Vec::new(), GpuOutcome::NoDevice);
+        let (pixels, _res) = render_in_slot_reported(
+            &slot,
+            &dl,
+            TARGET,
+            &assets,
+            budget,
+            &mut diags,
+            &mut outcome,
+        )
+        .unwrap();
+        (pixels, outcome)
+    };
+
+    let primed = RequestMemoryBudget::new(64 * MIB);
+    primed.try_reserve(24 * MIB).unwrap().release();
+    let (first, outcome) = run(&primed);
+    assert_eq!(outcome, GpuOutcome::Clean);
+    let (tight, outcome) = run(&RequestMemoryBudget::new(6 * MIB));
+    assert_eq!(tight, first, "reused pixels must not change");
+    assert_eq!(outcome, GpuOutcome::MemoryLimited);
+    let (_, outcome) = run(&RequestMemoryBudget::new(32 * MIB));
+    assert_eq!(outcome, GpuOutcome::Clean);
 }

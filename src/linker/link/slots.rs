@@ -188,13 +188,7 @@ impl LinkerState<'_> {
                 }
                 cloned
             }
-            None => SourceSpan {
-                file: module_path.to_owned(),
-                start_byte: 0,
-                end_byte: 0,
-                line: 1,
-                col: 1,
-            },
+            None => SourceSpan::file_only(module_path),
         };
 
         self.node_owners

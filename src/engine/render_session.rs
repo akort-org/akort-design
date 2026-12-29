@@ -20,8 +20,8 @@ use super::compile::DirectRenderDoc;
 use super::filter::{build_parity_overlay, format_capability_diagnostics, validate_render_request};
 use super::load::is_fig_path;
 use super::{
-    CompileFigOptions, DesignEngine, RenderRequest, RenderResult, SSIM_CHECK_DISABLED,
-    diff_rgba_normalized, into_png_payload,
+    CompileFigOptions, DesignEngine, ListCacheStatus, RenderRequest, RenderResult,
+    SSIM_CHECK_DISABLED, diff_rgba_normalized, into_png_payload,
 };
 
 type OverlayFor<'a> = &'a dyn Fn(&AkDesignDocument) -> DesignResult<Option<ThemeOverlay>>;
@@ -315,6 +315,7 @@ impl RenderSession<'_> {
         Ok(RenderResult {
             artifact: self.artifact.clone(),
             output,
+            list_cache: ListCacheStatus::Off,
         })
     }
 

@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::error::{DesignError, DesignResult};
 use crate::fs_section::{FileSection, STREAM_CHUNK_BYTES, design_from_io};
 use crate::ir::{
-    AssetSnapshot, AssetSourceHandle, AssetStore, AssetStream, AssetStreamSource, CompactWireStore,
-    FigMetaJson, UnloadedLayers,
+    ArchiveEntry, AssetSnapshot, AssetSourceHandle, AssetStore, AssetStream, AssetStreamSource,
+    CompactWireStore, FigMetaJson, UnloadedLayers,
 };
 use crate::kiwi::render_scan::{FileIndex, RenderScope, ScopedMessage, read_scoped_message};
 use crate::kiwi::schema_table::{KiwiSchema, decode_binary_schema_with_limits};
@@ -27,6 +27,10 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use super::blob_table::CaptureMode;
 use super::utf::{detect_image_ext, find_canvas_entry_name, sha256_hex};
 
+/// Most bytes of ZIP members, headers included, that a verified copy may keep.
+pub(crate) const MAX_VERIFIED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+const IMAGE_FOLDER: &str = "images/";
 const SHA256_HEX_BYTES: usize = 64;
 /// Retained bytes per streamed image besides its names: source, four digests, and map slots at half fill.
 const IMAGE_INDEX_BYTES: usize = size_of::<ZipImageSource>()
@@ -34,6 +38,21 @@ const IMAGE_INDEX_BYTES: usize = size_of::<ZipImageSource>()
     + 2 * (size_of::<(String, String)>()
         + size_of::<(String, AssetSourceHandle)>()
         + size_of::<(String, AssetSnapshot)>());
+
+/// Map slots at half fill for one registered thumbnail.
+const THUMBNAIL_INDEX_BYTES: usize = 2 * size_of::<(String, String)>();
+/// Longest magic that `detect_image_ext` looks at.
+const IMAGE_MAGIC_BYTES: usize = 12;
+
+/// What the asset store of the import says about one name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredImage {
+    pub(crate) key: String,
+    /// `None` if the source does not hold it.
+    pub(crate) entry: Option<ArchiveEntry>,
+    /// Independent of `entry`: an image that is absent may have a thumbnail, too.
+    pub(crate) thumbnail: Option<String>,
+}
 
 pub(super) struct ImportedMedia {
     pub(super) assets: AssetStore,
@@ -156,6 +175,10 @@ impl AssetStreamSource for ZipImageSource {
             byte_len: self.byte_len(),
             reader: Box::new(self.entry.open(&self.budget)?),
         })
+    }
+
+    fn archive_entry(&self) -> DesignResult<Option<ArchiveEntry>> {
+        self.entry.archive_entry().map(Some)
     }
 }
 
@@ -314,7 +337,7 @@ fn read_media_entries(
             if let Ok(meta_json) = serde_json::from_slice::<FigMetaJson>(&data) {
                 media.meta_file_name = meta_json.file_name;
             }
-        } else if let Some(hash_key) = name.strip_prefix("images/")
+        } else if let Some(hash_key) = name.strip_prefix(IMAGE_FOLDER)
             && !hash_key.is_empty()
         {
             register_lazy_image(entry, hash_key, &mut chunk, budget, media)?;
@@ -354,6 +377,29 @@ fn register_lazy_image(
     budget: &RequestMemoryBudget,
     media: &mut ImportedMedia,
 ) -> DesignResult<()> {
+    let byte_len = admit_image(entry, hash_key, budget, &mut media.reservation)?;
+    let (canonical_sha, ext) = hash_image(entry, chunk, budget)?;
+    media
+        .wire_to_sha256
+        .insert(hash_key.to_ascii_lowercase(), canonical_sha.clone());
+    insert_zip_image(
+        &mut media.assets,
+        entry.clone(),
+        canonical_sha,
+        ext,
+        byte_len,
+        budget,
+    );
+    Ok(())
+}
+
+/// Checks the declared size of an image, charges its place in the index and returns the size.
+fn admit_image(
+    entry: &ZipEntry,
+    hash_key: &str,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<usize> {
     entry.require_size_within(entry.expansion_limit(), ENTRY_EXPANSION_LIMIT)?;
     let byte_len = usize::try_from(entry.uncompressed_size()).map_err(|_| {
         DesignError::Codec(format!(
@@ -364,26 +410,71 @@ fn register_lazy_image(
     let name_bytes = entry.name().len().saturating_add(hash_key.len());
     reserve_additional(
         budget,
-        &mut media.reservation,
+        reservation,
         IMAGE_INDEX_BYTES.saturating_add(name_bytes),
     )?;
-    let (canonical_sha, ext) = hash_image(entry, chunk, budget)?;
+    Ok(byte_len)
+}
+
+fn insert_zip_image(
+    assets: &mut AssetStore,
+    entry: ZipEntry,
+    sha256: String,
+    ext: &str,
+    byte_len: usize,
+    budget: &RequestMemoryBudget,
+) {
     let snapshot = AssetSnapshot {
-        sha256: canonical_sha.clone(),
+        sha256: sha256.clone(),
         ext: ext.to_owned(),
         width: None,
         height: None,
         byte_len,
     };
-    media
-        .wire_to_sha256
-        .insert(hash_key.to_ascii_lowercase(), canonical_sha.clone());
     let source = AssetSourceHandle::new(ZipImageSource {
-        entry: entry.clone(),
+        entry,
         budget: budget.clone(),
     });
-    media.assets.insert_lazy(canonical_sha, source, snapshot);
-    Ok(())
+    assets.insert_lazy(sha256, source, snapshot);
+}
+
+/// The images and thumbnails of an import, read from `copy` alone, charged as the import charges them.
+pub(crate) fn open_stored_images(
+    copy: &FileSection,
+    images: &[StoredImage],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<AssetStore> {
+    let mut assets = AssetStore::new();
+    let mut reservation = budget.try_reserve(0)?;
+    for StoredImage {
+        key,
+        entry,
+        thumbnail,
+    } in images
+    {
+        if let Some(stored) = entry {
+            let entry = ZipEntry::from_archive(copy.clone(), stored)?;
+            let hash_key = entry
+                .name()
+                .strip_prefix(IMAGE_FOLDER)
+                .filter(|hash_key| !hash_key.is_empty())
+                .ok_or_else(|| {
+                    DesignError::Codec(format!("ZIP entry `{}` is not an image", entry.name()))
+                })?;
+            let byte_len = admit_image(&entry, hash_key, budget, &mut reservation)?;
+            let mut magic = [0_u8; IMAGE_MAGIC_BYTES];
+            let filled = fill_chunk(&mut entry.open(budget)?, &mut magic)?;
+            let ext = detect_image_ext(&magic[..filled]);
+            insert_zip_image(&mut assets, entry, key.clone(), ext, byte_len, budget);
+        }
+        if let Some(thumbnail) = thumbnail {
+            let bytes = THUMBNAIL_INDEX_BYTES + key.len() + thumbnail.len();
+            reserve_additional(budget, &mut reservation, bytes)?;
+            assets.register_thumbnail(key.clone(), thumbnail.clone());
+        }
+    }
+    assets.attach_reservation(reservation);
+    Ok(assets)
 }
 
 /// Streams one image and returns its SHA-256 and the extension of its magic bytes.
@@ -498,3 +589,6 @@ fn read_from_bytes<T>(
         },
     ))
 }
+
+#[cfg(test)]
+mod verified_tests;

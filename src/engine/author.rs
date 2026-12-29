@@ -25,7 +25,7 @@ use crate::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
 };
 use crate::split_io::sync_back::sync_back_with_budget;
-use crate::split_io::{extract_component_with_limits, unreadable_texts};
+use crate::split_io::{extract_component_with_limits, plan_project_gitignore, unreadable_texts};
 use crate::traits::DesignFormatter as _;
 use crate::variables::{
     TokenExportFormat, enumerate_mode_matrices, export_tokens_with_overlay, resolve_tokens,
@@ -111,7 +111,7 @@ impl DesignEngine {
                 &effective_budget,
                 &peeked.effective_limits,
             )?;
-            let diagnostics = doc
+            let mut diagnostics = doc
                 .preserved
                 .as_ref()
                 .map(|p| p.import_diagnostics().to_capability_diagnostics())
@@ -120,7 +120,7 @@ impl DesignEngine {
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
             let formatter = AkDesignFormatter::new();
-            let budgeted = split_import_with_budget(
+            let mut budgeted = split_import_with_budget(
                 &doc,
                 &assets,
                 &existing_digests,
@@ -128,6 +128,12 @@ impl DesignEngine {
                 &peeked.effective_limits,
                 &effective_budget,
             )?;
+            diagnostics.extend(plan_project_gitignore(
+                &self.fs,
+                &mut budgeted,
+                &peeked.effective_limits,
+                &effective_budget,
+            )?);
             Ok((budgeted, diagnostics, effective_budget, peeked))
         })?;
 

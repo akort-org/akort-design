@@ -1,15 +1,15 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
 
 use crate::assets::{ValidationMode, WorkspaceAssetStore};
 use crate::error::{DesignError, DesignResult, ParseDiagnostic};
+use crate::fs::is_uncapped_project_file;
 use crate::fs::{FileDigest, FileSection, WorkspaceFs as _};
 use crate::fs_section::design_from_io;
 use crate::ir::{
-    AkDesignDocument, AssetSourceHandle, AssetStore, AssetStream, CapabilityDiagnostic, ColorRgba,
-    CompiledFigArtifact, FilePrecondition, NodeId, OccurrenceId, Paint, PaintKind, ParseMode,
-    ProjectLimitsConfig, RenderBackend, ResolvedView, SplitProject, ThemeOverlay, VariableValue,
+    AkDesignDocument, AssetSourceHandle, AssetStore, AssetStream, CapabilityDiagnostic,
+    CompiledFigArtifact, FilePrecondition, NodeId, OccurrenceId, ParseMode, ProjectLimitsConfig,
+    RenderBackend, SplitProject, ThemeOverlay,
 };
 use crate::kiwi::convert::{
     FigImportSource, RenderOnlyDocument, import_fig_for_render,
@@ -17,7 +17,6 @@ use crate::kiwi::convert::{
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::lang::AkDesignParser;
-use crate::layout::materialize_node_bindings;
 use crate::limits::{
     DesignLimits, HARD_MAX_PROJECT_TOTAL_BYTES, HARD_MAX_SOURCE_BYTES, MAX_SOURCE_BYTES,
     MemoryReservation, RequestMemoryBudget,
@@ -28,10 +27,18 @@ use crate::linker::{
 };
 
 use super::cache::artifact_bytes_len;
+use super::cache::deps::{
+    LoadedFigForRender, TraceIncomplete, TracedDeps, fig_render_dependencies,
+    load_graph_maybe_traced, resolve_overlay_with_dep,
+};
 use super::{CompileFigOptions, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng, RenderRequest};
 
 /// Mirrors `assets::store::ALLOWED_EXTENSIONS`, which is private to that module.
 const STREAMED_ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+mod theme;
+
+pub(super) use theme::apply_effective_theme_to_doc;
 
 impl DesignEngine {
     /// Opens a workspace `.fig` for seekable reading after checking the container limits.
@@ -252,6 +259,38 @@ impl DesignEngine {
         crate::assets::png_budget::read_bytes_budgeted(&fs, rel_path, max_bytes, budget)
     }
 
+    pub(super) fn load_fig_for_render_traced(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        scope: RenderScope<'_>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<LoadedFigForRender> {
+        let limits = &peeked.effective_limits;
+        let eff_budget = Self::effective_budget(Some(budget), limits);
+        let section = self.open_fig_section(file, limits)?;
+        let digest = section.digest()?;
+        let artifact = CompiledFigArtifact {
+            path: file.to_owned(),
+            sha256: digest.sha256.clone(),
+            bytes_len: artifact_bytes_len(digest.len)?,
+            cache_hit: false,
+        };
+        let (doc, assets) =
+            import_fig_for_render(FigImportSource::File(&section), scope, &eff_budget, limits)?;
+        let (overlay, theme_dep) = resolve_overlay_with_dep(self, &doc, overlay, limits)?;
+        let dependencies = fig_render_dependencies(file, digest, theme_dep)?;
+        Ok(LoadedFigForRender {
+            doc,
+            assets,
+            overlay,
+            artifact,
+            section,
+            dependencies,
+        })
+    }
+
     pub(super) fn load_fig_for_render_with_peeked(
         &self,
         file: &str,
@@ -265,20 +304,26 @@ impl DesignEngine {
         Option<ThemeOverlay>,
         CompiledFigArtifact,
     )> {
-        let limits = &peeked.effective_limits;
-        let eff_budget = Self::effective_budget(Some(budget), limits);
-        let section = self.open_fig_section(file, limits)?;
-        let digest = section.digest()?;
-        let artifact = CompiledFigArtifact {
-            path: file.to_owned(),
-            sha256: digest.sha256,
-            bytes_len: artifact_bytes_len(digest.len)?,
-            cache_hit: false,
-        };
-        let (doc, assets) =
-            import_fig_for_render(FigImportSource::File(&section), scope, &eff_budget, limits)?;
-        let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(&doc, overlay, limits)?;
-        Ok((doc, assets, eff_overlay, artifact))
+        let loaded = self.load_fig_for_render_traced(file, overlay, scope, budget, peeked)?;
+        Ok((loaded.doc, loaded.assets, loaded.overlay, loaded.artifact))
+    }
+
+    pub(super) fn load_and_link_traced(
+        &self,
+        file: &str,
+        parse_mode: ParseMode,
+        budget: Option<&RequestMemoryBudget>,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<(LinkedProject, TracedDeps)> {
+        let (linked, traced) = self.load_and_link_impl(file, parse_mode, budget, peeked, true)?;
+        Ok((
+            linked,
+            traced.unwrap_or_else(|| {
+                Err(TraceIncomplete {
+                    reason: "traced load returned no dependency log".to_owned(),
+                })
+            }),
+        ))
     }
 
     pub(super) fn load_and_link_with_peeked(
@@ -288,24 +333,32 @@ impl DesignEngine {
         budget: Option<&RequestMemoryBudget>,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<LinkedProject> {
+        Ok(self
+            .load_and_link_impl(file, parse_mode, budget, peeked, false)?
+            .0)
+    }
+
+    fn load_and_link_impl(
+        &self,
+        file: &str,
+        parse_mode: ParseMode,
+        budget: Option<&RequestMemoryBudget>,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<(LinkedProject, Option<TracedDeps>)> {
         let existing_digests =
             self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
         Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;
         let fs = self.fs_for_limits(&peeked.effective_limits)?;
-        let parser = AkDesignParser::new();
         let eff_budget = Self::effective_budget(budget, &peeked.effective_limits);
-        let graph = load_project_graph_with_limits(
-            &fs,
-            &parser,
-            file,
-            parse_mode,
-            Some(&eff_budget),
-            &peeked.effective_limits,
-            Some(peeked.manifest_sha256.as_deref()),
-        )?;
+        let (graph, traced) =
+            load_graph_maybe_traced(&fs, file, parse_mode, &eff_budget, peeked, trace)?;
         Self::verify_graph_digests_with_peeked(&graph, &existing_digests, peeked)?;
         drop(existing_digests);
-        link_project_with_limits(graph, &peeked.effective_limits)
+        Ok((
+            link_project_with_limits(graph, &peeked.effective_limits)?,
+            traced,
+        ))
     }
 
     pub(super) fn resolve_diff_subtree_root_with_limits(
@@ -394,14 +447,27 @@ impl DesignEngine {
         &self,
         limits: &DesignLimits,
     ) -> DesignResult<BTreeMap<String, FileDigest>> {
+        self.collect_workspace_census(limits, None)
+    }
+
+    pub(super) fn collect_workspace_census(
+        &self,
+        limits: &DesignLimits,
+        overrides: Option<&BTreeMap<&str, u64>>,
+    ) -> DesignResult<BTreeMap<String, FileDigest>> {
         let limits = limits.clamped_to_hard_ceilings();
-        let max_files = limits.max_project_files;
-        let max_total_bytes = limits.max_project_total_bytes as u64;
-        let mut digests = BTreeMap::new();
-        let mut visited_dirs = BTreeSet::new();
+        let (max_files, max_bytes) = (
+            limits.max_project_files,
+            limits.max_project_total_bytes as u64,
+        );
+        let (mut digests, mut visited_dirs) = (BTreeMap::new(), BTreeSet::new());
         let mut stack = vec![String::new()];
-        let mut total_files: usize = 0;
-        let mut total_bytes: u64 = 0;
+        let (mut total_files, mut total_bytes) = (0usize, 0u64);
+        let check = |limit, actual, max| {
+            (actual <= max)
+                .then_some(())
+                .ok_or(DesignError::LimitExceeded { limit, actual, max })
+        };
 
         while let Some(dir) = stack.pop() {
             if !visited_dirs.insert(dir.clone()) {
@@ -419,46 +485,35 @@ impl DesignEngine {
                     }
                     continue;
                 }
-                if let Some((parent, _)) = entry.rel_path.rsplit_once('/')
-                    && is_ignored_dir(parent)
+                let p = entry.rel_path.as_str();
+                if p.rsplit_once('/').is_some_and(|(d, _)| is_ignored_dir(d))
+                    || is_uncapped_project_file(p, false)
+                    || digests.contains_key(p)
                 {
                     continue;
                 }
-                if digests.contains_key(&entry.rel_path) {
-                    continue;
-                }
                 let next_files = total_files.saturating_add(1);
-                if next_files > max_files {
-                    return Err(DesignError::LimitExceeded {
-                        limit: "MAX_PROJECT_FILES",
-                        actual: next_files as u64,
-                        max: max_files as u64,
-                    });
-                }
-                if is_streamed_digest_path(&entry.rel_path) {
-                    match self.fs.stat_digest_streamed(&entry.rel_path) {
-                        Ok(digest) => {
-                            total_files = next_files;
-                            digests.insert(entry.rel_path, digest);
-                        }
-                        Err(DesignError::NotFound(_)) => {}
-                        Err(err) => return Err(err),
-                    }
-                    continue;
-                }
-                let remaining = max_total_bytes.saturating_sub(total_bytes) as usize;
-                match self.fs.stat_digest_with_limit(&entry.rel_path, remaining) {
+                check("MAX_PROJECT_FILES", next_files as u64, max_files as u64)?;
+                let streamed = is_streamed_digest_path(p);
+                let stat_res = if let Some(&len) = overrides.and_then(|ov| ov.get(p)) {
+                    Ok(FileDigest {
+                        len,
+                        mtime_nanos: 0,
+                        sha256: String::new(),
+                    })
+                } else if streamed {
+                    self.fs.stat_digest_streamed(p)
+                } else {
+                    self.fs
+                        .stat_digest_with_limit(p, max_bytes.saturating_sub(total_bytes) as usize)
+                };
+                match stat_res {
                     Ok(digest) => {
-                        let next_total = total_bytes.saturating_add(digest.len);
-                        if next_total > max_total_bytes {
-                            return Err(DesignError::LimitExceeded {
-                                limit: "MAX_PROJECT_TOTAL_BYTES",
-                                actual: next_total,
-                                max: max_total_bytes,
-                            });
+                        if !streamed {
+                            total_bytes = total_bytes.saturating_add(digest.len);
+                            check("MAX_PROJECT_TOTAL_BYTES", total_bytes, max_bytes)?;
                         }
                         total_files = next_files;
-                        total_bytes = next_total;
                         digests.insert(entry.rel_path, digest);
                     }
                     Err(DesignError::NotFound(_)) => continue,
@@ -470,14 +525,27 @@ impl DesignEngine {
                         return Err(DesignError::LimitExceeded {
                             limit: "MAX_PROJECT_TOTAL_BYTES",
                             actual: total_bytes.saturating_add(actual),
-                            max: max_total_bytes,
+                            max: max_bytes,
                         });
                     }
                     Err(err) => return Err(err),
                 }
             }
         }
-
+        for (&path, &len) in overrides.into_iter().flatten() {
+            if is_ignored_digest_path(path)
+                || is_uncapped_project_file(path, false)
+                || digests.contains_key(path)
+            {
+                continue;
+            }
+            total_files = total_files.saturating_add(1);
+            check("MAX_PROJECT_FILES", total_files as u64, max_files as u64)?;
+            if !is_streamed_digest_path(path) {
+                total_bytes = total_bytes.saturating_add(len);
+                check("MAX_PROJECT_TOTAL_BYTES", total_bytes, max_bytes)?;
+            }
+        }
         Ok(digests)
     }
 
@@ -680,235 +748,6 @@ pub(super) fn verify_graph_digests(
         }
     }
     Ok(())
-}
-
-fn find_matching_token_override<'a>(
-    overrides: &'a BTreeMap<String, VariableValue>,
-    col_key: &str,
-    col_name: &str,
-    var_name: &str,
-) -> Option<&'a VariableValue> {
-    let mut col_name_match: Option<&'a VariableValue> = None;
-    let mut bare_match: Option<&'a VariableValue> = None;
-    for (raw_key, value) in overrides {
-        let trimmed = raw_key.trim().trim_start_matches('$');
-        if let Some(rest) = trimmed.strip_prefix(col_key)
-            && let Some(var_part) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('/'))
-            && var_part == var_name
-        {
-            return Some(value);
-        }
-        if col_name_match.is_none()
-            && let Some(rest) = trimmed.strip_prefix(col_name)
-            && let Some(var_part) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('/'))
-            && var_part == var_name
-        {
-            col_name_match = Some(value);
-        }
-        if bare_match.is_none() && trimmed == var_name {
-            bare_match = Some(value);
-        }
-    }
-    col_name_match.or(bare_match)
-}
-
-fn lookup_resolved_color(
-    token_ref: &str,
-    tokens: &BTreeMap<String, VariableValue>,
-) -> Option<ColorRgba> {
-    let trimmed = token_ref.trim().trim_start_matches('$');
-    if let Some(VariableValue::Color(c)) = tokens.get(trimmed) {
-        return Some(*c);
-    }
-    if let Some((col, rest)) = trimmed.split_once('/')
-        && let Some(VariableValue::Color(c)) = tokens.get(&format!("{col}.{rest}"))
-    {
-        return Some(*c);
-    }
-    let suffix = format!(".{trimmed}");
-    let mut matched = None;
-    for (k, v) in tokens {
-        if k.ends_with(&suffix)
-            && let VariableValue::Color(c) = v
-        {
-            if matched.is_some() {
-                return None;
-            }
-            matched = Some(*c);
-        }
-    }
-    matched
-}
-
-fn materialize_paint_color_from_tokens(
-    paint: &mut Paint,
-    tokens: &BTreeMap<String, VariableValue>,
-) {
-    match &mut paint.kind {
-        PaintKind::Solid {
-            color,
-            token_ref: Some(tok),
-        } => {
-            if let Some(resolved) = lookup_resolved_color(tok, tokens) {
-                *color = resolved;
-            }
-        }
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            for stop in stops {
-                if let Some(tok) = stop.token_ref.as_deref()
-                    && let Some(resolved) = lookup_resolved_color(tok, tokens)
-                {
-                    stop.color = resolved;
-                }
-            }
-        }
-        PaintKind::Solid {
-            token_ref: None, ..
-        }
-        | PaintKind::Image { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Custom { .. } => {}
-    }
-}
-
-pub(super) fn apply_effective_theme_to_doc(
-    doc: &mut AkDesignDocument,
-    overlay: &ThemeOverlay,
-    resolved: &ResolvedView,
-) {
-    for (col_key, col) in &mut doc.collections {
-        let (prev_default_id, prev_default_name) = col
-            .modes
-            .iter()
-            .find(|m| m.id == col.default_mode || m.name == col.default_mode)
-            .map(|m| (m.id.clone(), Some(m.name.clone())))
-            .unwrap_or_else(|| {
-                if !col.default_mode.is_empty() {
-                    (col.default_mode.clone(), None)
-                } else if let Some(first) = col.modes.first() {
-                    (first.id.clone(), Some(first.name.clone()))
-                } else {
-                    ("default".to_owned(), None)
-                }
-            });
-        let requested_mode = overlay
-            .active_modes
-            .get(col_key)
-            .or_else(|| overlay.active_modes.get(&col.name));
-        if let Some(req) = requested_mode
-            && let Some(matched) = col.modes.iter().find(|m| m.id == *req || m.name == *req)
-        {
-            let target_mode = matched.id.clone();
-            if target_mode != prev_default_id {
-                let all_modes: Vec<(String, String)> = col
-                    .modes
-                    .iter()
-                    .map(|m| (m.id.clone(), m.name.clone()))
-                    .collect();
-                for var_def in col.variables.values_mut() {
-                    let Some(fallback) = var_def
-                        .values_by_mode
-                        .get(&prev_default_id)
-                        .or_else(|| {
-                            prev_default_name
-                                .as_deref()
-                                .and_then(|name| var_def.values_by_mode.get(name))
-                        })
-                        .or_else(|| var_def.values_by_mode.get(&col.default_mode))
-                        .cloned()
-                    else {
-                        continue;
-                    };
-                    // Materialize the previous default verbatim into every sparse mode before promoting a new default.
-                    for (mode_id, mode_name) in &all_modes {
-                        let has_explicit = (!mode_id.is_empty()
-                            && var_def.values_by_mode.contains_key(mode_id))
-                            || (!mode_name.is_empty()
-                                && var_def.values_by_mode.contains_key(mode_name));
-                        if !has_explicit {
-                            let key = if !mode_id.is_empty() {
-                                mode_id.clone()
-                            } else {
-                                mode_name.clone()
-                            };
-                            var_def.values_by_mode.insert(key, fallback.clone());
-                        }
-                    }
-                }
-            }
-            col.default_mode = target_mode;
-        }
-
-        let active_mode_id = if !col.default_mode.is_empty() {
-            col.default_mode.clone()
-        } else if let Some(first) = col.modes.first() {
-            first.id.clone()
-        } else {
-            "default".to_owned()
-        };
-
-        let col_name = col.name.clone();
-        let mode_ids: Vec<String> = col.modes.iter().map(|m| m.id.clone()).collect();
-        for (var_name, var_def) in &mut col.variables {
-            if let Some(override_val) =
-                find_matching_token_override(&overlay.token_overrides, col_key, &col_name, var_name)
-            {
-                if mode_ids.is_empty() {
-                    var_def
-                        .values_by_mode
-                        .insert(active_mode_id.clone(), override_val.clone());
-                } else {
-                    for mid in &mode_ids {
-                        var_def
-                            .values_by_mode
-                            .insert(mid.clone(), override_val.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    for style in doc.styles.values_mut() {
-        for paint in &mut style.paints {
-            materialize_paint_color_from_tokens(paint, &resolved.tokens.values);
-        }
-    }
-
-    let mut node_to_occ: BTreeMap<NodeId, OccurrenceId> = BTreeMap::new();
-    let mut stack: Vec<(NodeId, OccurrenceId)> = Vec::new();
-    for page in &doc.pages {
-        for root_id in &page.root_children {
-            let occ = OccurrenceId::new(root_id.as_str());
-            if node_to_occ.insert(root_id.clone(), occ.clone()).is_none() {
-                stack.push((root_id.clone(), occ));
-            }
-        }
-    }
-    while let Some((nid, occ)) = stack.pop() {
-        if let Some(node) = doc.nodes.get(&nid) {
-            for cid in &node.children {
-                let child_occ = occ.child(cid.as_str());
-                if node_to_occ.insert(cid.clone(), child_occ.clone()).is_none() {
-                    stack.push((cid.clone(), child_occ));
-                }
-            }
-        }
-    }
-
-    for (nid, node) in &mut doc.nodes {
-        let occ_id = node_to_occ
-            .get(nid)
-            .cloned()
-            .unwrap_or_else(|| OccurrenceId::new(nid.as_str()));
-        let materialized = materialize_node_bindings(node, &occ_id, Some(nid), resolved);
-        if let Cow::Owned(updated) = materialized {
-            *node = updated;
-        }
-    }
 }
 
 pub(super) fn parse_mode_for_validation(mode: ValidationMode) -> ParseMode {

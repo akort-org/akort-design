@@ -1,5 +1,5 @@
 use akort_design::engine::render_pool::run_ordered;
-use akort_design::engine::{DesignEngine, RenderRequest, RenderResult};
+use akort_design::engine::{DesignEngine, ListCacheStatus, RenderRequest, RenderResult};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{BlurKernel, BlurLook, ThemeOverlay, ViewportSpec};
 use akort_design::linker::sha256_hex;
@@ -47,10 +47,11 @@ fn workspace() -> (TempDir, DesignEngine) {
     (dir, engine)
 }
 
-/// Everything of a render except the cache flag, which depends on what ran before.
+/// Everything of a render except cache flags, which depend on what ran before.
 fn essence(result: DesignResult<RenderResult>) -> RenderResult {
     let mut result = result.expect("render");
     result.artifact.cache_hit = false;
+    result.list_cache = ListCacheStatus::Off;
     result
 }
 

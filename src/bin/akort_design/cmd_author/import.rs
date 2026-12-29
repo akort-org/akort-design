@@ -12,7 +12,7 @@ use akort_design::linker::MANIFEST_FILE;
 use akort_design::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
 };
-use akort_design::split_io::unreadable_texts;
+use akort_design::split_io::{plan_project_gitignore, unreadable_texts};
 
 use crate::args::{ParsedCmd, invalid_param};
 use crate::{io_util, path_to_slash};
@@ -258,7 +258,7 @@ fn commit_imported_fig(
         &eff_budget,
         &peeked.effective_limits,
     )?;
-    let budgeted = dest_engine.tx().with_read_lock(|| {
+    let (budgeted, gitignore_diagnostic) = dest_engine.tx().with_read_lock(|| {
         let existing_digests =
             dest_engine.collect_workspace_digests_for_limits(&peeked.effective_limits)?;
         if existing_digests
@@ -309,7 +309,13 @@ fn commit_imported_fig(
                 };
             }
         }
-        Ok(budgeted)
+        let gitignore_diagnostic = plan_project_gitignore(
+            dest_engine.fs(),
+            &mut budgeted,
+            &peeked.effective_limits,
+            &eff_budget,
+        )?;
+        Ok((budgeted, gitignore_diagnostic))
     })?;
     let diagnostics = doc
         .preserved
@@ -324,6 +330,7 @@ fn commit_imported_fig(
         &eff_budget,
     )?;
     report.diagnostics = diagnostics;
+    report.diagnostics.extend(gitignore_diagnostic);
     report.diagnostics.extend(peeked.raised_limits.clone());
     let unread = unreadable_texts(&budgeted.plan, &peeked.effective_limits);
     report.diagnostics.extend(unread);

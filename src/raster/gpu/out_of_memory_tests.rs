@@ -2,8 +2,9 @@
 
 use std::sync::PoisonError;
 
+use super::GpuOutcome;
 use super::device::{PoolTextureFormat, TextureKey};
-use super::native::{RuntimeSlot, prewarm_slot, render_in_slot};
+use super::native::{RuntimeSlot, prewarm_slot, render_in_slot, render_in_slot_reported};
 use super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
 use super::replay::tests::{MIB, NoAssets, Rendered, Rig, SIZE, every_variant, list_of};
 use super::replay::{GpuReplayTarget, render_display_list_to_rgba_blocking};
@@ -193,4 +194,51 @@ fn a_failed_frame_frees_its_budget_and_the_next_one_gets_a_new_device() {
     assert_out_of_memory(render(&every_variant()));
     assert!(runtime().is_none());
     assert!(render(&every_variant()).unwrap() == expected);
+}
+
+#[test]
+fn a_refused_allocation_is_reported_whether_or_not_a_retry_saves_the_frame() {
+    if gpu_or_skip("a_refused_allocation_is_reported").is_none() {
+        return;
+    }
+    let slot = RuntimeSlot::default();
+    prewarm_slot(&slot);
+    let budget = RequestMemoryBudget::new(8 * MIB);
+    let render = |refuse_above: u64, single_texel: bool| {
+        if let Some(runtime) = slot.lock().unwrap().as_mut() {
+            runtime.ctx.memory().simulated.refuse_above(refuse_above);
+            runtime.ctx.single_texel = single_texel;
+        }
+        // Whatever an earlier frame left there must not survive.
+        let (mut found, mut outcome) = (Vec::new(), GpuOutcome::MemoryLimited);
+        let (dl, view) = (every_variant(), view(FRAME));
+        let rendered = render_in_slot_reported(
+            &slot,
+            &dl,
+            view,
+            &NoAssets,
+            &budget,
+            &mut found,
+            &mut outcome,
+        );
+        let fell_back = found.iter().any(|d| d.code == "GpuSupersampleFallback");
+        let rendered = rendered.map(|(pixels, _reservation)| pixels);
+        (rendered, fell_back, outcome)
+    };
+    let (double, fell_back, outcome) = render(u64::MAX, false);
+    assert_eq!((fell_back, outcome), (false, GpuOutcome::Clean));
+
+    let (single, fell_back, outcome) = render(DEPTH_2X - 1, false);
+    assert_eq!((fell_back, outcome), (true, GpuOutcome::MemoryLimited));
+    assert!(single.unwrap() != double.unwrap());
+
+    // The error ends the runtime, so each of these frames needs a new one.
+    for single_texel in [false, true] {
+        prewarm_slot(&slot);
+        let (failed, _, outcome) = render(0, single_texel);
+        assert_out_of_memory(failed);
+        assert_eq!(outcome, GpuOutcome::MemoryLimited, "{single_texel}");
+    }
+    let (_, _, outcome) = render(u64::MAX, false);
+    assert_eq!(outcome, GpuOutcome::Clean);
 }

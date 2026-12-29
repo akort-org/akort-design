@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 
 use tiny_skia::Transform;
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlurLook, CapabilityDiagnostic, FigmaRounding};
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 use crate::raster::coverage::Passes;
@@ -77,6 +77,14 @@ impl PatternCell {
         &self.list
     }
 
+    pub(crate) fn shorter_side(&self) -> f64 {
+        self.shorter_side
+    }
+
+    pub(crate) fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
     /// The picture for a canvas with `canvas_scale` texels per unit.
     pub(crate) fn picture(
         &self,
@@ -85,6 +93,24 @@ impl PatternCell {
         assets: &dyn AssetLookup,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<PatternPicture> {
+        if !canvas_scale.is_finite() || canvas_scale <= 0.0 {
+            return Err(DesignError::Render(format!(
+                "pattern cell `{}` requires a finite positive canvas scale, got {canvas_scale}",
+                self.node_id
+            )));
+        }
+        if !self.shorter_side.is_finite()
+            || self.shorter_side <= 0.0
+            || self
+                .size
+                .iter()
+                .any(|side| !side.is_finite() || *side <= 0.0)
+        {
+            return Err(DesignError::Render(format!(
+                "pattern cell `{}` has non-positive or non-finite dimensions",
+                self.node_id
+            )));
+        }
         let request = Request {
             canvas_scale,
             rounding,
@@ -148,5 +174,52 @@ impl PatternCell {
             diagnostics,
             _charge: ReservationHandle::from_reservation(charge),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PatternCell;
+    use crate::error::DesignError;
+    use crate::ir::{BlurLook, FigmaRounding};
+    use crate::limits::RequestMemoryBudget;
+    use crate::raster::display_list::DisplayListBuilder;
+    use crate::traits::AssetLookup;
+
+    struct NoAssets;
+
+    impl AssetLookup for NoAssets {
+        fn get_asset(&self, _hash: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn pattern_picture_rejects_non_positive_and_non_finite_scale() {
+        let budget = RequestMemoryBudget::new(1024 * 1024);
+        let list = DisplayListBuilder::new([0.0, 0.0, 8.0, 8.0], None, budget.clone())
+            .unwrap()
+            .finish();
+        let cell = PatternCell::new(list, [8.0, 8.0], 8.0, "pat-1".to_owned());
+        assert_eq!(cell.shorter_side(), 8.0);
+        assert_eq!(cell.node_id(), "pat-1");
+
+        let style = (FigmaRounding::Export, BlurLook::default());
+        for bad_scale in [
+            0.0_f32,
+            -0.0_f32,
+            -1.0_f32,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let err = cell
+                .picture(bad_scale, style, &NoAssets, &budget)
+                .expect_err("invalid scale must fail immediately");
+            assert!(
+                matches!(err, DesignError::Render(_)),
+                "scale {bad_scale:?} gave {err:?}"
+            );
+        }
     }
 }

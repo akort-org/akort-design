@@ -475,6 +475,20 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(());
         }
 
+        let (mask, mask_res) = self.finish_mask_source(s)?;
+        let group = self.alloc_pixmap_evicting(mask.width(), mask.height())?;
+        let kind = LayerKind::MaskContent {
+            mask,
+            _mask_res: mask_res,
+        };
+        s.push_frame(kind, group, s.view());
+        Ok(())
+    }
+
+    pub(super) fn finish_mask_source(
+        &mut self,
+        s: &mut SurfaceStack<'_>,
+    ) -> DesignResult<(Mask, MemoryReservation)> {
         let (kind, source, source_res) = s.pop_surface("BeginMaskContent")?;
         let LayerKind::MaskSource { mask_type } = kind else {
             return Err(unbalanced("BeginMaskContent"));
@@ -493,13 +507,7 @@ impl CpuTinySkiaBackend<'_> {
         if let Some(parent_clip) = s.active_clip() {
             intersect_mask_in_place(&mut mask, parent_clip);
         }
-        let group = self.alloc_pixmap_evicting(mask.width(), mask.height())?;
-        let kind = LayerKind::MaskContent {
-            mask,
-            _mask_res: mask_res,
-        };
-        s.push_frame(kind, group, s.view());
-        Ok(())
+        Ok((mask, mask_res))
     }
 
     pub(super) fn pop_mask_group(&mut self, s: &mut SurfaceStack<'_>) -> DesignResult<()> {

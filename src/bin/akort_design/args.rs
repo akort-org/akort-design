@@ -280,7 +280,17 @@ const SPECS: &[SpecRow] = &[
         1,
         "<file>",
         "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither -o=--out --out",
-        "--direct",
+        "--direct --no-cache",
+    ),
+    (
+        "inspect-at",
+        "",
+        true,
+        1,
+        1,
+        "<file>",
+        "--x --y --node --depth --pad -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither -o=--out --out",
+        "--no-cache",
     ),
     (
         "diff",
@@ -654,12 +664,27 @@ pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
 pub fn usage_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("render") => {
-            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--direct] [-o|--out PATH]\n\
+            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--direct] [--no-cache] [-o|--out PATH]\n\
        akort-design render <file> --node ID --node ID... [-o|--out DIR] [options]\n\
-Repeat --node to render many nodes as PNG while loading the file and the GPU once. Each PNG is\n\
-written to DIR/<ID>.png, with `_` for characters other than letters, digits, `.`, `-` and `_`.\n\
+--no-cache disables only the display-list cache; --direct also bypasses the compiled .fig cache.\n\
+Repeat --node to render many nodes as PNG while loading the file and the GPU once. Several --node\n\
+values are drawn in one session without the display-list cache. Each PNG is written to DIR/<ID>.png,\n\
+with `_` for characters other than letters, digits, `.`, `-` and `_`.\n\
 A node that fails does not stop the others; the exit code is 1 when any node failed.\n\
 With --json, `nodes` lists one `result` or `error` per node, in the order given.\n"
+        }
+        Some("inspect-at") => {
+            "Usage: akort-design inspect-at <file> --x <f32> --y <f32> [--node ID] [--depth N|all] [--pad PX] [-s|--scale S] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--mode M] [--theme FILE] [--set K=V] [--viewport WxH] [--no-cache] [-o|--out DIR] [--json]\n\
+Inspect what lies at (x, y), in units of the target from the upper-left corner of its picture.\n\
+--x and --y are required. A hit is a node whose own draw command (or a text or icon box) covers\n\
+at least one of the pixel's 16 fixed samples (2x2 texels x 4 pass samples) that every enclosing\n\
+clip and mask also covers. Mask layers themselves are never hits; closed-form blurred rectangles\n\
+and inlined children hit via their sharp outline. Hits are listed front to back.\n\
+--depth defaults to 1; 0 or `all` shows every hit. --pad defaults to 24 px around the point.\n\
+--no-cache disables only the display-list cache.\n\
+--out DIR creates DIR and writes context.png and element_<idx>.png (indexed from 0 in hit order)\n\
+atomically. Without --out, nothing is written except the cache.\n\
+With --json, prints the full report without picture bytes, plus `files: { context, elements }` when --out is given.\n"
         }
         Some("diff") => {
             "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
@@ -680,7 +705,7 @@ With --json, print `query`, `count`, `icons` and `suggestions`, the closest name
         _ => {
             "Usage: akort-design [--root DIR] [--json] [--large-file] <command> [options]\n\
 Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n\
-          render|export, diff, watch, icons, mcp, parity, vcs\n\
+          render|export, inspect-at, diff, watch, icons, mcp, parity, vcs\n\
 --large-file raises the limits to 100,000 nodes and a project of 256 MB. A file of 90,000 nodes takes\n\
 about 1 GB of memory to import and up to 2.5 GB to build: MAX_PEAK_REQUEST_BYTES does not count the nodes.\n\
 Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust).\n\

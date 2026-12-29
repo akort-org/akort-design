@@ -18,7 +18,7 @@ use super::replay_supersample::{
     step_diagnostic,
 };
 use super::slices::{Canvas, Frames, Need, Needs, Slice, SlicePlan, is_draw};
-use super::{FLATTEN_LIMIT, GpuWorkTracker, WORK_LIMIT};
+use super::{FLATTEN_LIMIT, GpuOutcome, GpuWorkTracker, WORK_LIMIT};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D, extend_diagnostics_dedup,
@@ -724,17 +724,46 @@ async fn replay_frame(
 /// A 2x frame that needs too much memory is drawn in slices. One that still runs out of it is retried
 /// in smaller slices, and one over the texel or the vertex cap in slices with caps of their own; only then does 1x replace them.
 pub async fn render_display_list_to_texture_async(
-    mut resources: GpuReplayResources<'_>,
+    resources: GpuReplayResources<'_>,
     dl: &DisplayList,
     target: GpuReplayTarget,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<PooledTexture> {
+    let outcome = &mut GpuOutcome::Clean;
+    render_display_list_to_texture_reported(resources, dl, target, diagnostics, outcome).await
+}
+
+/// [`render_display_list_to_texture_async`] that notes in `outcome` when a memory limit made it retry.
+pub(super) async fn render_display_list_to_texture_reported(
+    resources: GpuReplayResources<'_>,
+    dl: &DisplayList,
+    target: GpuReplayTarget,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    outcome: &mut GpuOutcome,
+) -> DesignResult<PooledTexture> {
+    let cap = resources.ctx.vram_budget().limit_bytes();
+    render_display_list_to_texture_reported_with_cap(
+        resources,
+        dl,
+        target,
+        cap,
+        diagnostics,
+        outcome,
+    )
+    .await
+}
+
+async fn render_display_list_to_texture_reported_with_cap(
+    mut resources: GpuReplayResources<'_>,
+    dl: &DisplayList,
+    target: GpuReplayTarget,
+    cap: u64,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    outcome: &mut GpuOutcome,
+) -> DesignResult<PooledTexture> {
     extend_diagnostics_dedup(diagnostics, dl.diagnostics.iter().cloned());
     let ctx = resources.ctx;
-    let (longest, cap) = (
-        ctx.limits.max_texture_dimension_2d,
-        ctx.vram_budget().limit_bytes(),
-    );
+    let longest = ctx.limits.max_texture_dimension_2d;
     if let Some(forced) = ctx.forced_slices {
         push_diagnostic_dedup_into(diagnostics, forced.diagnostic());
     }
@@ -750,6 +779,7 @@ pub async fn render_display_list_to_texture_async(
         SupersamplePlan::Inactive => (ReplayAttempt::Single, single.clone()),
         SupersamplePlan::Active(plan) => (ReplayAttempt::Double, plan),
         SupersamplePlan::Refused { limit, actual, max } => {
+            outcome.note_limit(limit);
             let refused = step_diagnostic(Step::Single, &limit_reason(limit, actual, max));
             push_diagnostic_dedup_into(diagnostics, refused);
             (ReplayAttempt::Single, single.clone())
@@ -802,6 +832,7 @@ pub async fn render_display_list_to_texture_async(
         } else {
             return Err(failed);
         };
+        outcome.note_limit(limit);
         // Submissions in flight still hold host budget and VRAM that the retry needs.
         wait_for_submitted_work_async(ctx).await?;
         resources.pool.trim();
@@ -854,12 +885,26 @@ pub async fn render_display_list_to_rgba_async(
     target: GpuReplayTarget,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let outcome = &mut GpuOutcome::Clean;
+    render_display_list_to_rgba_reported(resources, dl, target, diagnostics, outcome).await
+}
+
+/// [`render_display_list_to_rgba_async`] that notes in `outcome` when a memory limit made it retry.
+async fn render_display_list_to_rgba_reported(
+    resources: GpuReplayResources<'_>,
+    dl: &DisplayList,
+    target: GpuReplayTarget,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    outcome: &mut GpuOutcome,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     let (ctx, budget, pool) = (resources.ctx, resources.budget, resources.pool);
     let resources = GpuReplayResources {
         pool: &mut *pool,
         ..resources
     };
-    let texture = render_display_list_to_texture_async(resources, dl, target, diagnostics).await?;
+    let texture =
+        render_display_list_to_texture_reported(resources, dl, target, diagnostics, outcome)
+            .await?;
     // Uploads and idle textures still in flight stay charged until their submission retires.
     wait_for_submitted_work_async(ctx).await?;
     // Idle textures stay charged and could leave no room for the staging buffer.
@@ -882,6 +927,23 @@ pub fn render_display_list_to_rgba_blocking(
         dl,
         target,
         diagnostics,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn render_display_list_to_rgba_reported_blocking(
+    resources: GpuReplayResources<'_>,
+    dl: &DisplayList,
+    target: GpuReplayTarget,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    outcome: &mut GpuOutcome,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    futures_executor::block_on(render_display_list_to_rgba_reported(
+        resources,
+        dl,
+        target,
+        diagnostics,
+        outcome,
     ))
 }
 

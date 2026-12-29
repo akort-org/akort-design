@@ -1,4 +1,4 @@
-use super::super::BgBlurSpec;
+use super::super::{BgBlurSpec, PathId};
 use super::*;
 use crate::raster::display_list::RoundedOutline;
 use crate::raster::display_list::record_boolean::test_support::command_tags;

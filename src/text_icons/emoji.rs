@@ -1,9 +1,11 @@
 //! Color emoji rendering.
 
 use std::cmp::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use cosmic_text::fontdb::{Database, FaceInfo, ID, Weight};
+use cosmic_text::fontdb::{Database, FaceInfo, ID, Source, Weight};
 use cosmic_text::harfrust::{BufferFlags, UnicodeBuffer};
 use cosmic_text::skrifa::{
     FontRef, GlyphId, MetadataProvider, Tag,
@@ -13,6 +15,7 @@ use cosmic_text::skrifa::{
     raw::TableProvider,
 };
 use cosmic_text::{CacheKey, CacheKeyFlags, Font, FontSystem, SwashCache, SwashContent};
+use sha2::{Digest as _, Sha256};
 
 use crate::assets::png_budget::decode_png_stream;
 use crate::error::{DesignError, DesignResult};
@@ -35,18 +38,28 @@ pub(crate) enum EmojiRaster {
     Unavailable(String),
 }
 
+type SharedFontData = Arc<dyn AsRef<[u8]> + Sync + Send>;
+
+fn emoji_fonts() -> DesignResult<MutexGuard<'static, EmojiFonts>> {
+    static FONTS: OnceLock<Mutex<EmojiFonts>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| Mutex::new(EmojiFonts::from_database(&installed_fonts())))
+        .lock()
+        .map_err(|_| DesignError::Internal("emoji font mutex poisoned".to_owned()))
+}
+
+/// Content digest of the ordered color emoji faces and unreadable installed font faces.
+pub(crate) fn installed_emoji_fingerprint() -> DesignResult<String> {
+    Ok(emoji_fonts()?.fingerprint.clone())
+}
+
 /// Draws one emoji sequence for a box `target_px` pixels wide; running out of budget is an error.
 pub(crate) fn rasterize_emoji(
     code_points: &[u32],
     target_px: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<EmojiRaster> {
-    static FONTS: OnceLock<Mutex<EmojiFonts>> = OnceLock::new();
-    FONTS
-        .get_or_init(|| Mutex::new(EmojiFonts::from_database(&installed_fonts())))
-        .lock()
-        .map_err(|_| DesignError::Internal("emoji font mutex poisoned".to_owned()))?
-        .rasterize(code_points, target_px, budget)
+    emoji_fonts()?.rasterize(code_points, target_px, budget)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,24 +79,155 @@ fn installed_fonts() -> Database {
     Database::new()
 }
 
+struct CachedBytes {
+    bytes: SharedFontData,
+    digest: [u8; 32],
+    len: usize,
+}
+
+struct LoadedColorFace<'a> {
+    info: &'a FaceInfo,
+    bytes: SharedFontData,
+    digest: [u8; 32],
+    len: usize,
+}
+
+struct UnreadableFace {
+    family: String,
+    index: u32,
+    reason: String,
+}
+
+fn unreadable_reason(info: &FaceInfo) -> String {
+    match &info.source {
+        Source::File(path) => match std::fs::File::open(path) {
+            Ok(_) => match std::fs::metadata(path) {
+                Ok(meta) if meta.is_dir() => "face source is a directory".to_owned(),
+                Ok(_) => "face data could not be read".to_owned(),
+                Err(err) => err.to_string(),
+            },
+            Err(err) => err.to_string(),
+        },
+        _ => "face data could not be read".to_owned(),
+    }
+}
+
+fn load_owned_file(path: &Path) -> Result<CachedBytes, String> {
+    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let len = bytes.len();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    Ok(CachedBytes {
+        bytes: Arc::new(bytes),
+        digest,
+        len,
+    })
+}
+
 /// Color faces in order of preference.
 struct EmojiFonts {
     faces: Vec<EmojiFace>,
+    fingerprint: String,
     swash: SwashCache,
 }
 
 impl EmojiFonts {
     fn from_database(db: &Database) -> Self {
-        let mut faces: Vec<&FaceInfo> = db
-            .faces()
-            .filter(|face| {
-                db.with_face_data(face.id, has_color_glyphs)
-                    .unwrap_or(false)
-            })
-            .collect();
-        faces.sort_by(|a, b| compare_faces(a, b));
+        let mut color_faces: Vec<LoadedColorFace<'_>> = Vec::new();
+        let mut unreadable: Vec<UnreadableFace> = Vec::new();
+        let mut file_cache: HashMap<&Path, Result<CachedBytes, String>> = HashMap::new();
+        let mut shared_cache: HashMap<&Path, CachedBytes> = HashMap::new();
+        let mut binary_digests: HashMap<(usize, usize), [u8; 32]> = HashMap::new();
+
+        for info in db.faces() {
+            match db.with_face_data(info.id, has_color_glyphs) {
+                Some(false) => continue,
+                None => {
+                    unreadable.push(UnreadableFace {
+                        family: family_name(info).to_owned(),
+                        index: info.index,
+                        reason: unreadable_reason(info),
+                    });
+                    continue;
+                }
+                Some(true) => {}
+            }
+
+            match &info.source {
+                Source::File(path) => {
+                    let entry = file_cache
+                        .entry(path.as_path())
+                        .or_insert_with(|| load_owned_file(path));
+                    match entry {
+                        Ok(cached) => {
+                            if has_color_glyphs((*cached.bytes).as_ref(), info.index) {
+                                color_faces.push(LoadedColorFace {
+                                    info,
+                                    bytes: Arc::clone(&cached.bytes),
+                                    digest: cached.digest,
+                                    len: cached.len,
+                                });
+                            }
+                        }
+                        Err(reason) => {
+                            unreadable.push(UnreadableFace {
+                                family: family_name(info).to_owned(),
+                                index: info.index,
+                                reason: reason.clone(),
+                            });
+                        }
+                    }
+                }
+                Source::Binary(data) => {
+                    let slice = (**data).as_ref();
+                    let len = slice.len();
+                    let key = (slice.as_ptr() as usize, len);
+                    let digest = *binary_digests
+                        .entry(key)
+                        .or_insert_with(|| Sha256::digest(slice).into());
+                    color_faces.push(LoadedColorFace {
+                        info,
+                        bytes: Arc::clone(data),
+                        digest,
+                        len,
+                    });
+                }
+                Source::SharedFile(path, data) => {
+                    let cached = shared_cache.entry(path.as_path()).or_insert_with(|| {
+                        let bytes = (**data).as_ref().to_vec();
+                        let len = bytes.len();
+                        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                        CachedBytes {
+                            bytes: Arc::new(bytes),
+                            digest,
+                            len,
+                        }
+                    });
+                    if has_color_glyphs((*cached.bytes).as_ref(), info.index) {
+                        color_faces.push(LoadedColorFace {
+                            info,
+                            bytes: Arc::clone(&cached.bytes),
+                            digest: cached.digest,
+                            len: cached.len,
+                        });
+                    }
+                }
+            }
+        }
+
+        color_faces.sort_by(|a, b| compare_faces(a.info, b.info));
+        unreadable.sort_by(|a, b| {
+            a.family
+                .cmp(&b.family)
+                .then_with(|| a.index.cmp(&b.index))
+                .then_with(|| a.reason.cmp(&b.reason))
+        });
+        let fingerprint = compute_emoji_fingerprint(&color_faces, &unreadable);
         Self {
-            faces: faces.into_iter().map(EmojiFace::new).collect(),
+            faces: color_faces
+                .into_iter()
+                .map(|face| EmojiFace::new(face.info, face.bytes))
+                .collect(),
+            fingerprint,
             swash: SwashCache::new(),
         }
     }
@@ -114,6 +258,37 @@ impl EmojiFonts {
         }
         Ok(EmojiRaster::Unavailable(reasons.join("; ")))
     }
+}
+
+fn compute_emoji_fingerprint(
+    faces: &[LoadedColorFace<'_>],
+    unreadable: &[UnreadableFace],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"emoji_fonts:v1\0");
+    hasher.update((faces.len() as u64).to_le_bytes());
+    for face in faces {
+        hasher.update(b"face\0");
+        let family = family_name(face.info).as_bytes();
+        hasher.update((family.len() as u64).to_le_bytes());
+        hasher.update(family);
+        hasher.update(face.info.index.to_le_bytes());
+        hasher.update(face.info.weight.0.to_le_bytes());
+        hasher.update((face.len as u64).to_le_bytes());
+        hasher.update(face.digest);
+    }
+    hasher.update((unreadable.len() as u64).to_le_bytes());
+    for face in unreadable {
+        hasher.update(b"unreadable\0");
+        let family = face.family.as_bytes();
+        hasher.update((family.len() as u64).to_le_bytes());
+        hasher.update(family);
+        hasher.update(face.index.to_le_bytes());
+        let reason = face.reason.as_bytes();
+        hasher.update((reason.len() as u64).to_le_bytes());
+        hasher.update(reason);
+    }
+    hex::encode(hasher.finalize())
 }
 
 fn has_color_glyphs(data: &[u8], index: u32) -> bool {
@@ -151,9 +326,11 @@ struct EmojiFace {
 }
 
 impl EmojiFace {
-    fn new(info: &FaceInfo) -> Self {
+    fn new(info: &FaceInfo, bytes: SharedFontData) -> Self {
+        let mut face_info = info.clone();
+        face_info.source = Source::Binary(bytes);
         let mut db = Database::new();
-        let id = db.push_face_info(info.clone());
+        let id = db.push_face_info(face_info);
         Self {
             family: family_name(info).to_owned(),
             id,
@@ -569,3 +746,7 @@ mod tests {
         assert_eq!(reservation.bytes(), image.rgba().len());
     }
 }
+
+#[cfg(test)]
+#[path = "emoji_tests.rs"]
+mod emoji_tests;

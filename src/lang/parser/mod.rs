@@ -11,12 +11,14 @@ mod primitives;
 mod proportions;
 mod props_overrides;
 mod stroke_looks;
+pub mod syntax;
 mod tokens_styles;
 mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::links::LinkWords;
+use self::syntax::ModuleSyntax;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, INTERNAL_COMPONENTS_PAGE_ID, ModuleKind, NodeId,
@@ -64,6 +66,17 @@ pub fn parse_source_with_limits(
     mode: ParseMode,
     limits: &DesignLimits,
 ) -> DesignResult<ParsedModule> {
+    let (module, _) = parse_source_inner(source, file, mode, limits, false)?;
+    Ok(module)
+}
+
+pub(super) fn parse_source_inner(
+    source: &str,
+    file: Option<&str>,
+    mode: ParseMode,
+    limits: &DesignLimits,
+    with_syntax: bool,
+) -> DesignResult<(ParsedModule, Option<ModuleSyntax>)> {
     let limits = limits.clamped_to_hard_ceilings();
     let tokens = lex_with_limits(source, file, &limits)?;
     let reserved_literals: BTreeSet<String> = tokens
@@ -100,6 +113,7 @@ pub fn parse_source_with_limits(
         slots: BTreeMap::new(),
         slot_fills: BTreeMap::new(),
         spans: BTreeMap::new(),
+        syntax: with_syntax.then(ModuleSyntax::default),
         preservation_ref: None,
         has_design_wrapper: false,
         has_theme_override: false,
@@ -136,6 +150,7 @@ pub(super) struct Parser<'a> {
     pub(super) slots: BTreeMap<NodeId, Vec<SlotDecl>>,
     pub(super) slot_fills: BTreeMap<NodeId, Vec<SlotFill>>,
     pub(super) spans: BTreeMap<NodeId, SourceSpan>,
+    pub(super) syntax: Option<ModuleSyntax>,
     pub(super) preservation_ref: Option<String>,
     pub(super) has_design_wrapper: bool,
     pub(super) has_theme_override: bool,
@@ -147,7 +162,7 @@ pub(super) struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn parse_file(mut self) -> DesignResult<ParsedModule> {
+    fn parse_file(mut self) -> DesignResult<(ParsedModule, Option<ModuleSyntax>)> {
         while !self.is_eof() {
             let tok = self.peek().clone();
             match &tok.kind {
@@ -235,17 +250,20 @@ impl<'a> Parser<'a> {
         self.doc.normalize();
         let kind = self.infer_module_kind();
 
-        Ok(ParsedModule {
-            kind,
-            rel_path: self.file.unwrap_or_default(),
-            uses: self.uses,
-            slots: self.slots,
-            slot_fills: self.slot_fills,
-            document: self.doc,
-            spans: self.spans,
-            preservation_ref: self.preservation_ref,
-            made_ids,
-        })
+        Ok((
+            ParsedModule {
+                kind,
+                rel_path: self.file.unwrap_or_default(),
+                uses: self.uses,
+                slots: self.slots,
+                slot_fills: self.slot_fills,
+                document: self.doc,
+                spans: self.spans,
+                preservation_ref: self.preservation_ref,
+                made_ids,
+            },
+            self.syntax,
+        ))
     }
 
     fn infer_module_kind(&self) -> ModuleKind {
@@ -310,6 +328,14 @@ impl<'a> Parser<'a> {
                 }
             }
             self.slot_fills.insert(new_k, fills);
+        }
+
+        if let Some(syntax) = &mut self.syntax {
+            let old_nodes = std::mem::take(&mut syntax.nodes);
+            for (k, v) in old_nodes {
+                let new_k = remap.get(&k).cloned().unwrap_or(k);
+                syntax.nodes.insert(new_k, v);
+            }
         }
     }
 

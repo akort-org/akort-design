@@ -57,9 +57,16 @@ fn repeated_node_flags_render_like_single_commands() {
             entry["result"]["out"],
             json!(out.join(file).to_string_lossy())
         );
+        assert_eq!(entry["result"]["list_cache"], json!("off"));
+        assert!(
+            matches!(single["list_cache"].as_str(), Some("stored" | "hit")),
+            "unexpected single list_cache: {}",
+            single["list_cache"]
+        );
         for value in [&mut single, &mut entry["result"]] {
             value["out"] = Value::Null;
             value["cache_hit"] = Value::Null;
+            value["list_cache"] = Value::Null;
         }
         assert_eq!(entry["result"], single);
         assert_eq!(

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use akort_design::engine::{DesignEngine, RenderRequest, RenderResult, WatchConfig};
+use akort_design::engine::{DesignEngine, ListCacheMode, RenderRequest, RenderResult, WatchConfig};
 use akort_design::error::DesignResult;
 use akort_design::ir::{
     BlurLook, DiffOptions, FigmaRounding, ParityTarget, RenderBackend, ResolvedRenderBackend,
@@ -70,6 +70,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
     }
     let look = explicit_look.unwrap_or_default();
     let direct = cmd.has("--direct");
+    let no_cache = cmd.has("--no-cache");
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
 
     if is_fig && (cmd.theme.is_matrix() || cmd.theme.max_matrix.is_some()) {
@@ -94,6 +95,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             backend,
             rounding,
             look,
+            list_cache: ListCacheMode::Off,
         };
         return run_render_batch(
             &engine,
@@ -139,6 +141,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
                     look,
                     out_p: out_p.as_deref(),
                     direct,
+                    no_cache,
                     is_fig,
                 },
             )?;
@@ -183,6 +186,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             look,
             out_p,
             direct,
+            no_cache,
             is_fig,
         },
     )?;
@@ -213,6 +217,7 @@ struct RenderOneArgs<'a> {
     look: BlurLook,
     out_p: Option<&'a Path>,
     direct: bool,
+    no_cache: bool,
     is_fig: bool,
 }
 
@@ -259,6 +264,11 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         backend: args.backend,
         rounding: args.rounding,
         look: args.look,
+        list_cache: if args.no_cache {
+            ListCacheMode::Off
+        } else {
+            ListCacheMode::ReadWrite
+        },
     };
     let res = if args.direct {
         engine.render_direct(args.rel, args.node, &req)?
@@ -294,6 +304,7 @@ pub(super) fn write_png_output(
         compiled_fig_path: res.artifact.path,
         compiled_fig_sha256: res.artifact.sha256,
         cache_hit: res.artifact.cache_hit,
+        list_cache: res.list_cache,
         direct,
         backend_used,
         look: look.changed(),
@@ -359,6 +370,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             backend,
             rounding: FigmaRounding::DEFAULT,
             look,
+            list_cache: ListCacheMode::Off,
         };
         let mut b_out = engine.render(&base_rel, node, &req)?.output;
         let head_backend =

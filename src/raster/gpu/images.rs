@@ -13,7 +13,7 @@ use super::readback::wait_for_submission;
 use super::readback::{RowLayout, StagingCharge, ensure_buffer_size, ensure_healthy};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, Transform2D};
-use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::limits::{MemoryReservation, MemoryWindow, RequestMemoryBudget};
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedAsset, ImageVariant};
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, PaintCmd};
@@ -63,6 +63,11 @@ pub struct GpuImage {
     alpha: ImageAlpha,
     diagnostics: Vec<CapabilityDiagnostic>,
     vram: Arc<VramReservation>,
+    /// The most host memory that decoding and uploading it took at one time.
+    #[cfg(not(target_arch = "wasm32"))]
+    upload_host_bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    upload_staging_vram: u64,
 }
 
 impl GpuImage {
@@ -100,6 +105,8 @@ impl Charged for GpuImage {
 struct LruEntry<T> {
     value: Arc<T>,
     last_used: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    request_epoch: u64,
 }
 
 /// GPU-independent LRU; entries still held by a caller or being uploaded are never evicted.
@@ -124,6 +131,7 @@ impl<T: Charged> ImageLru<T> {
         self.clock
     }
 
+    #[cfg(any(test, target_arch = "wasm32"))]
     fn get(&mut self, key: &ImageKey) -> Option<Arc<T>> {
         let now = self.tick();
         let entry = self.entries.get_mut(key)?;
@@ -131,15 +139,43 @@ impl<T: Charged> ImageLru<T> {
         Some(Arc::clone(&entry.value))
     }
 
-    fn insert(&mut self, key: ImageKey, value: T) -> Arc<T> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_with_epoch(&mut self, key: &ImageKey, current_epoch: u64) -> Option<(Arc<T>, bool)> {
+        let now = self.tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = now;
+        let from_earlier = current_epoch == 0 || entry.request_epoch != current_epoch;
+        if current_epoch != 0 {
+            entry.request_epoch = current_epoch;
+        }
+        Some((Arc::clone(&entry.value), from_earlier))
+    }
+
+    fn insert(&mut self, key: ImageKey, value: T, request_epoch: u64) -> Arc<T> {
         let value = Arc::new(value);
         let last_used = self.tick();
+        #[cfg(target_arch = "wasm32")]
+        let _ = request_epoch;
         let entry = LruEntry {
             value: Arc::clone(&value),
             last_used,
+            #[cfg(not(target_arch = "wasm32"))]
+            request_epoch,
         };
         self.entries.insert(key, entry);
         value
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn evictable_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .filter(|entry| {
+                Arc::strong_count(&entry.value) == 1
+                    && Arc::strong_count(T::charge(&entry.value)) == 1
+            })
+            .map(|entry| T::charge(&entry.value).bytes())
+            .sum()
     }
 
     fn evict_oldest(&mut self) -> bool {
@@ -175,6 +211,10 @@ pub struct GpuImageCache {
     lru: ImageLru<GpuImage>,
     // Every upload in flight holds one clone, so the count needs no separate bookkeeping.
     upload_token: Arc<()>,
+    #[cfg(not(target_arch = "wasm32"))]
+    request_epoch: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    reuse_limit: Option<&'static str>,
 }
 
 impl GpuImageCache {
@@ -182,6 +222,69 @@ impl GpuImageCache {
         Self {
             lru: ImageLru::new(ctx.vram_budget().clone()),
             upload_token: Arc::new(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            request_epoch: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            reuse_limit: None,
+        }
+    }
+
+    /// Starts a new render request so textures from earlier requests are checked against its budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn begin_request(&mut self) {
+        self.request_epoch = self.request_epoch.wrapping_add(1).max(1);
+        self.reuse_limit = None;
+    }
+
+    /// Returns the memory limit name if a reused texture from an earlier request exceeded this request's budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_reuse_limit(&mut self) -> Option<&'static str> {
+        self.reuse_limit.take()
+    }
+
+    fn get_cached(
+        &mut self,
+        key: &ImageKey,
+        budget: &RequestMemoryBudget,
+    ) -> Option<Arc<GpuImage>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (cached, from_earlier) = self.lru.get_with_epoch(key, self.request_epoch)?;
+            if from_earlier {
+                self.check_reuse_budget(budget, &cached);
+            }
+            Some(cached)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = budget;
+            self.lru.get(key)
+        }
+    }
+
+    fn insert_cached(&mut self, key: ImageKey, image: GpuImage) -> Arc<GpuImage> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let epoch = self.request_epoch;
+        #[cfg(target_arch = "wasm32")]
+        let epoch = 0;
+        self.lru.insert(key, image, epoch)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_reuse_budget(&mut self, budget: &RequestMemoryBudget, image: &GpuImage) {
+        if let Some(limit) = host_limit(budget, image.upload_host_bytes) {
+            self.reuse_limit.get_or_insert(limit);
+        }
+        match self.lru.vram.try_reserve(image.upload_staging_vram) {
+            Ok(reservation) => drop(reservation),
+            Err(DesignError::LimitExceeded { limit, .. }) => {
+                let evictable = self.lru.evictable_bytes();
+                let active = self.lru.vram.current_bytes().saturating_sub(evictable);
+                if active.saturating_add(image.upload_staging_vram) > self.lru.vram.limit_bytes() {
+                    self.reuse_limit.get_or_insert(limit);
+                }
+            }
+            Err(_) => {}
         }
     }
 
@@ -217,19 +320,21 @@ impl GpuImageCache {
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<Option<Arc<GpuImage>>> {
         let key = ImageKey::Asset(variant.clone());
-        if let Some(cached) = self.lru.get(&key) {
+        if let Some(cached) = self.get_cached(&key, budget) {
             return Ok(Some(cached));
         }
         let uploaded = self.retry_after_uploads(ctx, |cache| {
+            let window = budget.open_window();
             let asset = match decode_asset(budget, assets, variant, node_id)? {
                 Ok(asset) => asset,
                 Err(diagnostic) => return Ok(Err(diagnostic)),
             };
             let size = (asset.pixmap.width(), asset.pixmap.height());
-            cache.upload(ctx, budget, size, asset.pixmap.data()).map(Ok)
+            let image = cache.upload(ctx, budget, &window, size, asset.pixmap.data())?;
+            Ok(Ok(image))
         })?;
         match uploaded {
-            Ok(image) => Ok(Some(self.lru.insert(key, image))),
+            Ok(image) => Ok(Some(self.insert_cached(key, image))),
             Err(diagnostic) => {
                 push_diagnostic_dedup_into(diagnostics, diagnostic);
                 Ok(None)
@@ -248,17 +353,18 @@ impl GpuImageCache {
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<Arc<GpuImage>> {
         let key = ImageKey::svg(tinted_svg, px_size);
-        let image = match self.lru.get(&key) {
+        let image = match self.get_cached(&key, budget) {
             Some(cached) => cached,
             None => {
                 let uploaded = self.retry_after_uploads(ctx, |cache| {
-                    let (pixmap, _res, found) =
+                    let window = budget.open_window();
+                    let (pixmap, _pixmap_res, found) =
                         rasterize_svg(budget, tinted_svg, svg_size, px_size)?;
-                    let mut image = cache.upload(ctx, budget, px_size, pixmap.data())?;
+                    let mut image = cache.upload(ctx, budget, &window, px_size, pixmap.data())?;
                     image.diagnostics = found;
                     Ok(image)
                 })?;
-                self.lru.insert(key, uploaded)
+                self.insert_cached(key, uploaded)
             }
         };
         // Cache hits must report the same degradations as the first rasterization.
@@ -276,13 +382,14 @@ impl GpuImageCache {
         image: &InlineImage,
     ) -> DesignResult<Arc<GpuImage>> {
         let key = ImageKey::inline(image);
-        if let Some(cached) = self.lru.get(&key) {
+        if let Some(cached) = self.get_cached(&key, budget) {
             return Ok(cached);
         }
         let size = (image.width(), image.height());
-        let uploaded =
-            self.retry_after_uploads(ctx, |cache| cache.upload(ctx, budget, size, image.rgba()))?;
-        Ok(self.lru.insert(key, uploaded))
+        let uploaded = self.retry_after_uploads(ctx, |cache| {
+            cache.upload(ctx, budget, &budget.open_window(), size, image.rgba())
+        })?;
+        Ok(self.insert_cached(key, uploaded))
     }
 
     // Uploads in flight hold host and staging memory, so native waits for them before giving up.
@@ -309,11 +416,12 @@ impl GpuImageCache {
         result
     }
 
-    /// Uploads premultiplied RGBA8 `pixels` in tight rows.
+    /// Uploads premultiplied RGBA8 `pixels` in tight rows; `window` was opened before they were made.
     fn upload(
         &mut self,
         ctx: &GpuContext,
         budget: &RequestMemoryBudget,
+        window: &MemoryWindow,
         (width, height): (u32, u32),
         pixels: &[u8],
     ) -> DesignResult<GpuImage> {
@@ -330,6 +438,10 @@ impl GpuImageCache {
         let layout = RowLayout::new(key.width, key.height)?;
         ensure_buffer_size(ctx, &layout)?;
         let host = StagingCharge::reserve_host(budget, &layout)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let upload_host_bytes = window.growth_bytes();
+        #[cfg(target_arch = "wasm32")]
+        let _ = window;
         let texture_res = Arc::new(self.lru.reserve_evicting(layout.tight_bytes as u64)?);
         let staging_res = self.lru.reserve_evicting(layout.staging_bytes)?;
         let charge = StagingCharge::new(host, staging_res);
@@ -388,7 +500,20 @@ impl GpuImageCache {
             alpha: ImageAlpha::of(pixels),
             diagnostics: Vec::new(),
             vram: texture_res,
+            #[cfg(not(target_arch = "wasm32"))]
+            upload_host_bytes,
+            #[cfg(not(target_arch = "wasm32"))]
+            upload_staging_vram: layout.staging_bytes,
         })
+    }
+}
+
+/// The limit that making a texture anew under `budget` would exceed.
+#[cfg(not(target_arch = "wasm32"))]
+fn host_limit(budget: &RequestMemoryBudget, upload_host_bytes: usize) -> Option<&'static str> {
+    match budget.try_reserve(upload_host_bytes) {
+        Err(DesignError::LimitExceeded { limit, .. }) => Some(limit),
+        Ok(_) | Err(_) => None,
     }
 }
 
@@ -498,7 +623,7 @@ mod tests {
 
     fn cached(lru: &mut ImageLru<Uploaded>, name: &str, bytes: u64) -> Arc<Uploaded> {
         let reservation = lru.reserve_evicting(bytes).unwrap();
-        lru.insert(key(name), Uploaded(Arc::new(reservation)))
+        lru.insert(key(name), Uploaded(Arc::new(reservation)), 0)
     }
 
     #[test]
@@ -600,6 +725,34 @@ mod tests {
             assert_eq!(diagnostic.code, code);
             assert_eq!(diagnostic.node_id.as_deref(), Some("n1"));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_decode_peak_of_a_reduced_image_does_not_depend_on_earlier_use() {
+        let jpeg = include_bytes!("../../../tests/fixtures/progressive_1024.jpg");
+        let assets = OneAsset(jpeg.to_vec());
+        let variant = ImageVariant {
+            level: 1,
+            ..ImageVariant::full("asset")
+        };
+        let needed = |earlier: usize| {
+            let budget = RequestMemoryBudget::new(64 * MIB);
+            budget.try_reserve(earlier).unwrap().release();
+            let window = budget.open_window();
+            let asset = decode_asset(&budget, &assets, &variant, "n1")
+                .unwrap()
+                .unwrap();
+            assert_eq!((asset.pixmap.width(), asset.pixmap.height()), (512, 512));
+            window.growth_bytes()
+        };
+        let bytes = needed(24 * MIB);
+        assert_eq!(bytes, needed(0));
+        assert!(bytes > 12 * MIB, "{bytes}");
+        let tight = RequestMemoryBudget::new(6 * MIB);
+        assert_eq!(host_limit(&tight, bytes), Some("MAX_PEAK_REQUEST_BYTES"));
+        let roomy = RequestMemoryBudget::new(32 * MIB);
+        assert_eq!(host_limit(&roomy, bytes), None);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::lang::lexer::{Token, TokenKind};
 
 use super::Parser;
 use super::primitives::{parse_blend_mode, token_desc};
+use super::syntax::FillSyntax;
 
 fn bind_solid_token(node: &mut NodeRecord, paint: &Paint, field: &str) {
     if let PaintKind::Solid {
@@ -138,13 +139,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_paint_head(&mut self) -> DesignResult<Paint> {
+    fn parse_paint_head(&mut self, fill_syntax: Option<&mut FillSyntax>) -> DesignResult<Paint> {
         let mut paint = Paint::default();
         if self.is_color_start() {
+            let start = self.peek().start_byte;
             paint.kind = PaintKind::Solid {
                 color: self.expect_color()?,
                 token_ref: None,
             };
+            if let Some(fs) = fill_syntax {
+                fs.color = Some(start..self.prev_end_byte());
+                fs.is_token = false;
+            }
             return Ok(paint);
         }
         let tok = self.peek().clone();
@@ -157,6 +163,10 @@ impl<'a> Parser<'a> {
                     color: ColorRgba::default(),
                     token_ref: Some(name),
                 };
+                if let Some(fs) = fill_syntax {
+                    fs.color = Some(tok.start_byte..tok.end_byte);
+                    fs.is_token = true;
+                }
             }
             TokenKind::Ident(s) if s == "solid" => {
                 self.advance();
@@ -285,19 +295,49 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn parse_paint_body(&mut self) -> DesignResult<Paint> {
-        let mut paint = self.parse_paint_head()?;
+    pub(super) fn parse_paint_body(
+        &mut self,
+        mut fill_syntax: Option<&mut FillSyntax>,
+    ) -> DesignResult<Paint> {
+        let paint_start = self.peek().start_byte;
+        let mut paint = self.parse_paint_head(fill_syntax.as_deref_mut())?;
         while self.is_attr_start() {
             let key_tok = self.advance().clone();
             let key = self.expect_ident_str(&key_tok)?;
             self.expect_token(TokenKind::Eq, "`=`")?;
-            if !self.apply_paint_attr(&mut paint, &key, &key_tok)? {
+            if let Some(fs) = fill_syntax.as_deref_mut() {
+                let is_solid = matches!(&paint.kind, PaintKind::Solid { .. });
+                let val_start = self.peek().start_byte;
+                let val_is_token = matches!(self.peek().kind, TokenKind::TokenRef(_));
+                if !self.apply_paint_attr(&mut paint, &key, &key_tok)? {
+                    return Err(self.error_at(
+                        &key_tok,
+                        format!("unknown paint attribute `{key}`"),
+                        None,
+                    ));
+                }
+                if is_solid && key == "color" {
+                    if fs.color.is_some() || fs.is_token {
+                        fs.color = None;
+                        fs.is_token = fs.is_token || val_is_token;
+                    } else {
+                        fs.color = Some(val_start..self.prev_end_byte());
+                        fs.is_token = val_is_token;
+                    }
+                } else if is_solid && key == "token" {
+                    fs.color = None;
+                    fs.is_token = true;
+                }
+            } else if !self.apply_paint_attr(&mut paint, &key, &key_tok)? {
                 return Err(self.error_at(
                     &key_tok,
                     format!("unknown paint attribute `{key}`"),
                     None,
                 ));
             }
+        }
+        if let Some(fs) = fill_syntax {
+            fs.paint = paint_start..self.prev_end_byte();
         }
         Ok(paint)
     }
@@ -566,7 +606,7 @@ impl<'a> Parser<'a> {
                                 | "custom"
                         ) =>
                     {
-                        stroke.paint = self.parse_paint_head()?;
+                        stroke.paint = self.parse_paint_head(None)?;
                     }
                     _ => {}
                 }

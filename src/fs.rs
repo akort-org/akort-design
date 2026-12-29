@@ -7,6 +7,8 @@
 //! fails with [`DesignError::UnsupportedPlatformJail`]. No public in-memory backend is provided;
 //! callers needing custom storage implement [`WorkspaceFs`].
 
+mod cache_files;
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -57,6 +59,11 @@ pub struct DirEntryMeta {
     pub is_dir: bool,
 }
 
+/// Returns `true` for the root `.gitignore` file, which belongs to the user's repository and does not consume a project file-cap slot.
+pub(crate) fn is_uncapped_project_file(rel_path: &str, is_dir: bool) -> bool {
+    !is_dir && rel_path == crate::split_io::PROJECT_GITIGNORE
+}
+
 /// Jailed workspace filesystem interface used by the linker, asset store, and engine.
 pub trait WorkspaceFs: Send + Sync {
     /// Human-readable display path of the workspace root.
@@ -101,7 +108,7 @@ pub trait WorkspaceFs: Send + Sync {
     fn exists(&self, rel_path: &str) -> DesignResult<bool>;
     /// Lists direct regular-file and directory children of `rel_path` (`""` or `"."` for root), sorted lexicographically.
     fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>>;
-    /// Post-operation fallback that clamps `max_entries` to `HARD_MAX_PROJECT_FILES` and checks `entries.len()` after delegating to `self.list_dir`; custom external backends over untrusted or large directories SHOULD override this with streaming/preflight enforcement (as `JailedFs` does) so memory and I/O remain bounded prior to full enumeration.
+    /// Post-operation fallback that clamps `max_entries` to `HARD_MAX_PROJECT_FILES` and checks counted entries after delegating to `self.list_dir`; custom external backends over untrusted or large directories SHOULD override this with streaming/preflight enforcement (as `JailedFs` does) so memory and I/O remain bounded prior to full enumeration.
     fn list_dir_with_limit(
         &self,
         rel_path: &str,
@@ -109,10 +116,14 @@ pub trait WorkspaceFs: Send + Sync {
     ) -> DesignResult<Vec<DirEntryMeta>> {
         let max_entries = max_entries.min(HARD_MAX_PROJECT_FILES);
         let entries = self.list_dir(rel_path)?;
-        if entries.len() > max_entries {
+        let counted = entries
+            .iter()
+            .filter(|e| !is_uncapped_project_file(&e.rel_path, e.is_dir))
+            .count();
+        if counted > max_entries {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_PROJECT_FILES",
-                actual: entries.len() as u64,
+                actual: counted as u64,
                 max: max_entries as u64,
             });
         }
@@ -729,6 +740,7 @@ impl WorkspaceFs for JailedFs {
             Dir::read_from(dir_handle.as_fd()).map_err(|err| DesignError::Io(err.into()))?;
         let prefix = components.join("/");
         let mut entries = Vec::new();
+        let mut counted = 0usize;
         for entry_res in dir_iter {
             let entry = entry_res.map_err(|err| DesignError::Io(err.into()))?;
             let raw_name = entry.file_name();
@@ -750,18 +762,21 @@ impl WorkspaceFs for JailedFs {
             let Ok(name) = raw_name.to_str() else {
                 continue;
             };
-            if entries.len() >= max_entries {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_PROJECT_FILES",
-                    actual: (entries.len() + 1) as u64,
-                    max: max_entries as u64,
-                });
-            }
             let entry_rel = if prefix.is_empty() {
                 name.to_string()
             } else {
                 format!("{prefix}/{name}")
             };
+            if !is_uncapped_project_file(&entry_rel, is_dir) {
+                if counted >= max_entries {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_PROJECT_FILES",
+                        actual: (counted + 1) as u64,
+                        max: max_entries as u64,
+                    });
+                }
+                counted += 1;
+            }
             entries.push(DirEntryMeta {
                 rel_path: entry_rel,
                 is_dir,

@@ -352,7 +352,7 @@ impl CellPainter<'_> {
             ctx.emit_diag("PatternTileLimit", node_id, message)?;
             return Ok(None);
         }
-        let mut inner = RecordContext::new(ctx.inputs(), bounds, None)?;
+        let mut inner = RecordContext::without_notes(ctx.inputs(), bounds, None)?;
         inner.pattern_sources.clone_from(&ctx.pattern_sources);
         inner.pattern_sources.push(source_id.clone());
         inner.page_remap = ctx.page_remap;
@@ -360,6 +360,7 @@ impl CellPainter<'_> {
             self.record_tile(&mut inner, origin)?;
         }
         let list = inner.finish_layered();
+        ctx.builder.uses_emoji_fonts |= list.uses_emoji_fonts();
         ctx.extend_diagnostics_dedup(&list.diagnostics, Some(node_id))?;
         let shorter_side = self.grid.x.size.min(self.grid.y.size);
         let cell = PatternCell::new(list, size, shorter_side, node_id.to_owned());

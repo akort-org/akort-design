@@ -56,6 +56,7 @@ pub use geometry::{
     decode_vector_network_blob, decode_vector_network_blob_with_budget,
 };
 pub use import_media::FigImportSource;
+pub(crate) use import_media::{MAX_VERIFIED_IMAGE_BYTES, StoredImage, open_stored_images};
 pub use import_pass::{
     import_fig, import_fig_source_with_budget_and_limits, import_fig_with_budget,
     import_fig_with_budget_and_limits, import_fig_with_limits,

@@ -1,5 +1,6 @@
 mod check_summary;
 mod import;
+mod inspect;
 mod json_out;
 mod render_batch;
 mod render_watch;
@@ -48,6 +49,7 @@ pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
         "fmt" => run_fmt(cmd),
         "lint" => run_lint(cmd),
         "render" => render_watch::run_render(cmd),
+        "inspect-at" => inspect::run_inspect(cmd),
         "diff" => render_watch::run_diff(cmd),
         "watch" => render_watch::run_watch(cmd),
         other => Err(invalid_param(format!("unhandled command `{other}`"))),
@@ -58,7 +60,7 @@ pub(super) fn open_file(cmd: &ParsedCmd) -> DesignResult<(DesignEngine, String)>
     let (ws, rel) = resolve_workspace_and_file(cmd.root.as_deref(), cmd.pos(0))?;
     let engine = DesignEngine::with_config(&ws, cmd.engine_config())?;
     // These report it among their own diagnostics.
-    if !matches!(cmd.name, "build" | "render" | "import") {
+    if !matches!(cmd.name, "build" | "render" | "inspect-at" | "import") {
         warn_raised_limits(&engine)?;
     }
     Ok((engine, rel))

@@ -29,6 +29,12 @@ pub(crate) fn noise_and_texture_enabled() -> bool {
     TEST_ENABLE_OVERRIDE.with(|cell| cell.get().unwrap_or(DRAW_NOISE_AND_TEXTURE))
 }
 
+/// Whether a thread-local test override for noise/texture drawing or seed numbers is installed.
+#[inline]
+pub(crate) fn has_test_override() -> bool {
+    TEST_ENABLE_OVERRIDE.with(|cell| cell.get().is_some()) || formula::has_seed_override()
+}
+
 /// Runs `f` with `NOISE` and `TEXTURE` drawing temporarily enabled or disabled on this thread.
 ///
 /// For tests only. Release builds hold it as well, because the integration tests run in release.

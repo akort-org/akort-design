@@ -1,17 +1,16 @@
 use std::io::Write as _;
 
-use sha2::{Digest, Sha256};
 use tiny_skia::{Mask, Pixmap, PremultipliedColorU8};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CapabilityDiagnostic, ResolvedRenderBackend, RgbaImage};
+use crate::ir::RgbaImage;
 use crate::limits::{
     MAX_CPU_RENDER_PIXELS, MAX_IMAGE_DECODED_BYTES, MAX_RENDER_EDGE, MAX_RENDER_PIXELS,
-    MemoryReservation, RequestMemoryBudget,
+    MemoryReservation, RequestMemoryBudget, ReservationHandle,
 };
 
 use super::exact::unpremultiply_pixels;
-use super::{FigmaRounding, RasterOptions, RasterOutput};
+use super::{FigmaRounding, RasterOptions};
 
 /// Bytes of the largest surface of the CPU.
 pub const MAX_SURFACE_BYTES: usize = (MAX_CPU_RENDER_PIXELS as usize) * 4;
@@ -278,36 +277,20 @@ pub(super) fn compute_surface_size(
     Ok((px_w, px_h, scale))
 }
 
-pub(super) fn finalize_raster_output(
+pub(super) fn straight_image(
     canvas: Pixmap,
     canvas_res: MemoryReservation,
     rounding: FigmaRounding,
-    scale_applied: f32,
-    diagnostics: Vec<CapabilityDiagnostic>,
-    backend_used: ResolvedRenderBackend,
-    budget: &RequestMemoryBudget,
-) -> DesignResult<RasterOutput> {
-    let width = canvas.width();
-    let height = canvas.height();
+) -> RgbaImage {
+    let (width, height) = (canvas.width(), canvas.height());
     let mut pixels = canvas.take();
     unpremultiply_pixels(&mut pixels, rounding);
-    let image = RgbaImage {
+    RgbaImage {
         width,
         height,
         pixels,
-        budget_guard: crate::limits::ReservationHandle::from_reservation(canvas_res),
-    };
-    let (png_bytes, png_res) = encode_rgba_png_deterministic_budgeted(&image, budget)?;
-    let png_sha256 = hex::encode(Sha256::digest(&png_bytes));
-    Ok(RasterOutput {
-        image,
-        png_bytes,
-        png_sha256,
-        scale_applied,
-        diagnostics,
-        backend_used,
-        budget_guard: crate::limits::ReservationHandle::from_reservation(png_res),
-    })
+        budget_guard: ReservationHandle::from_reservation(canvas_res),
+    }
 }
 
 pub(super) fn lerp_premul_pixel(

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use akort_design::engine::{CommitReport, DesignDiffResult, WatchTickResult};
+use akort_design::engine::inspect::InspectReport;
+use akort_design::engine::{CommitReport, DesignDiffResult, ListCacheStatus, WatchTickResult};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
     BlurLook, CapabilityDiagnostic, CompiledFigArtifact, LintFixPlan, LintIssue,
@@ -129,6 +130,7 @@ pub(super) struct RenderPngOutput {
     pub(super) compiled_fig_path: String,
     pub(super) compiled_fig_sha256: String,
     pub(super) cache_hit: bool,
+    pub(super) list_cache: ListCacheStatus,
     #[serde(skip_serializing_if = "is_false")]
     pub(super) direct: bool,
     pub(super) backend_used: ResolvedRenderBackend,
@@ -208,11 +210,20 @@ pub(super) fn emit_diagnostics_of(
     extend_diagnostics_dedup(&mut unique, diagnostics.iter().cloned());
     let short = summarize_diagnostics(&unique);
     for d in &short {
-        match d.node_id.as_deref() {
-            Some(node_id) => {
-                eprintln!("{source}warning[{}] ({node_id}): {}", d.code, d.message);
+        if d.code == "DisplayListCacheStale" {
+            match d.node_id.as_deref() {
+                Some(node_id) => {
+                    eprintln!("{source}note: [{}] ({node_id}): {}", d.code, d.message);
+                }
+                None => eprintln!("{source}note: [{}]: {}", d.code, d.message),
             }
-            None => eprintln!("{source}warning[{}]: {}", d.code, d.message),
+        } else {
+            match d.node_id.as_deref() {
+                Some(node_id) => {
+                    eprintln!("{source}warning[{}] ({node_id}): {}", d.code, d.message);
+                }
+                None => eprintln!("{source}warning[{}]: {}", d.code, d.message),
+            }
         }
     }
     if short.len() < unique.len() {
@@ -235,4 +246,18 @@ pub(super) struct WatchOnceJsonOutput<'a> {
 pub(super) struct WatchRecompiledJsonOutput<'a> {
     pub(super) event: &'static str,
     pub(super) tick: &'a WatchTickResult,
+}
+
+#[derive(Serialize)]
+pub(super) struct InspectFilesJson {
+    pub(super) context: String,
+    pub(super) elements: Vec<Option<String>>,
+}
+
+#[derive(Serialize)]
+pub(super) struct InspectJsonOutput<'a> {
+    #[serde(flatten)]
+    pub(super) report: &'a InspectReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) files: Option<InspectFilesJson>,
 }

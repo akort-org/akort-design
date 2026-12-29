@@ -17,8 +17,10 @@ pub(crate) mod corner_radii;
 pub(crate) mod cpu;
 pub mod display_list;
 pub mod exact;
+pub(crate) mod frame;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub(crate) mod hit;
 pub mod paint;
 pub mod pixel_diff;
 pub mod svg_export;
@@ -48,6 +50,7 @@ pub use crate::ir::{
     BlurKernel, BlurLook, FigmaRounding, RenderBackend, ResolvedRenderBackend, gpu_fallback_diag,
 };
 pub use crate::limits::{MemoryReservation, RequestMemoryBudget};
+pub(crate) use frame::pixel_limit;
 pub(crate) use geometry::{
     build_node_path, build_rounded_rect_path, build_vector_path, build_vector_path_checked,
     line_stroke_ends, path_to_svg_d, size_is_resized,
@@ -63,29 +66,22 @@ pub use surface::{
 };
 pub(crate) use surface::{PixelLimit, alloc_budgeted_mask, alloc_budgeted_pixmap};
 pub use svg_export::{SvgExportOutput, export_svg, export_svg_with_assets, export_svg_with_budget};
-use transforms::StandaloneTarget;
 pub(crate) use transforms::{
     build_node_local_transform, compute_page_crop_bounds, covers_masked_siblings,
     resolve_occurrence_box, resolve_standalone_target, transform2d_to_affine, transform2d_to_skia,
 };
 
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-use sha2::{Digest, Sha256};
 use tiny_skia::FillRule;
 
-use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, OccurrenceId,
-    PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage,
-    ShapedGlyphRun, ShapedText, TextData, TextPaintSource, TextStyle, Transform2D, VariableValue,
+    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, Paint,
+    PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage, ShapedGlyphRun,
+    ShapedText, TextData, TextPaintSource, TextStyle, Transform2D, VariableValue,
     node_text_paint_source,
 };
-use crate::layout::resolve_root_occurrence;
 use crate::limits::{DesignLimits, ReservationHandle};
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
 use crate::variables::resolve::{normalize_token_key, resolve_alias_target};
-
-use display_list::DisplayList;
 
 /// Configuration for [`Rasterizer`] node, page, and artboard renders.
 #[derive(Debug, Clone)]
@@ -137,45 +133,6 @@ pub struct RasterOutput {
     pub backend_used: ResolvedRenderBackend,
     /// RAII reservation tracking `png_bytes` in the request memory budget.
     pub budget_guard: ReservationHandle,
-}
-
-const GPU_UNAVAILABLE: Option<&str> = if cfg!(not(feature = "gpu")) {
-    Some("GPU backend requires the `gpu` crate feature")
-} else if cfg!(target_arch = "wasm32") {
-    Some("blocking GPU rendering is unavailable on wasm32; use `WasmGpuRenderer`")
-} else {
-    None
-};
-
-/// What a picture for `backend` must keep to, before it is known whether a GPU fails.
-pub(crate) fn pixel_limit(backend: RenderBackend) -> PixelLimit {
-    if backend == RenderBackend::Cpu || GPU_UNAVAILABLE.is_some() {
-        PixelLimit::CPU
-    } else {
-        PixelLimit::GPU
-    }
-}
-
-/// Whether the CPU may draw a picture that the GPU failed to draw; the error names both limits.
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-fn ensure_cpu_can_replace_gpu(size: [u32; 2], failed: &DesignError) -> DesignResult<()> {
-    if PixelLimit::CPU.check(size).is_ok() {
-        return Ok(());
-    }
-    let ([width, height], [cpu, gpu]) = (size, [PixelLimit::CPU, PixelLimit::GPU]);
-    Err(DesignError::Render(format!(
-        "the GPU failed to draw {width}x{height} px ({failed}), and that is too large for the CPU: {} is {}, {} is {}",
-        cpu.name, cpu.max, gpu.name, gpu.max
-    )))
-}
-
-fn ensure_backend_available(backend: RenderBackend) -> DesignResult<()> {
-    match GPU_UNAVAILABLE {
-        Some(reason) if backend == RenderBackend::Gpu => {
-            Err(DesignError::UnsupportedFeature(reason.to_owned()))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Single root artboard output yielded by [`Rasterizer::render_artboards_streaming`].
@@ -286,279 +243,6 @@ impl<'a> Rasterizer<'a> {
             limits: self.limits,
             budget,
         }
-    }
-
-    /// Renders a page or standalone node to RGBA and deterministic PNG under `opts`.
-    ///
-    /// Under [`RenderBackend::Auto`], falls back to CPU with a `"GpuFallbackToCpu"` diagnostic if
-    /// GPU is unavailable or fails and the surface fits [`crate::limits::MAX_CPU_RENDER_PIXELS`].
-    ///
-    /// # Errors
-    /// Returns [`DesignError::NotFound`] if `node_id` is absent, [`DesignError::UnsupportedFeature`]
-    /// if [`RenderBackend::Gpu`] is requested without GPU support, [`DesignError::InvalidParams`]
-    /// on invalid scale/bounds, [`DesignError::LimitExceeded`] on pixel/edge/budget caps, or
-    /// [`DesignError::Render`] if GPU fails on a surface too large for CPU fallback.
-    pub fn render_node(
-        &self,
-        node_id: &NodeId,
-        opts: &RasterOptions,
-    ) -> DesignResult<RasterOutput> {
-        ensure_backend_available(opts.backend)?;
-        if let Some(page) = self.doc.pages.iter().find(|p| &p.id == node_id) {
-            return self.render_page_inner(page, opts);
-        }
-
-        let target = self.standalone_target(node_id)?;
-        let root_occ = [(target.occ.occ_id.clone(), target.occ.source_id.clone())];
-        self.render_surface(
-            target.crop_bounds,
-            opts.background,
-            opts,
-            Some(&root_occ),
-            Some((target.root_world_ts, target.parent_origin)),
-            || self.record_target(&target, opts),
-        )
-    }
-
-    /// Records the commands that [`Self::render_node`] replays for a node other than a page.
-    pub fn record_node(
-        &self,
-        node_id: &NodeId,
-        opts: &RasterOptions,
-    ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
-        self.record_target(&self.standalone_target(node_id)?, opts)
-    }
-
-    fn standalone_target(&self, node_id: &NodeId) -> DesignResult<StandaloneTarget<'_>> {
-        resolve_standalone_target(self.doc, self.resolved, node_id)
-            .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))
-    }
-
-    fn record_target(
-        &self,
-        target: &StandaloneTarget<'_>,
-        opts: &RasterOptions,
-    ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
-        let (_, _, base_w, base_h) = target.crop_bounds;
-        let export_scale = opts
-            .surface_size(base_w.max(1.0), base_h.max(1.0))
-            .ok()
-            .map(|(_, _, scale)| scale);
-        let inputs = self.record_inputs(opts.budget.clone());
-        display_list::record_node_display_list(inputs, target, opts.background, export_scale)
-    }
-
-    /// Renders an entire page cropped to its root children under `opts`.
-    ///
-    /// # Errors
-    /// Returns [`DesignError::NotFound`] if `page_id` is absent, or the same backend, limit, and
-    /// render errors as [`Self::render_node`].
-    pub fn render_page(
-        &self,
-        page_id: &NodeId,
-        opts: &RasterOptions,
-    ) -> DesignResult<RasterOutput> {
-        ensure_backend_available(opts.backend)?;
-        let page = self
-            .doc
-            .pages
-            .iter()
-            .find(|p| &p.id == page_id)
-            .ok_or_else(|| DesignError::NotFound(format!("page `{page_id}` not found")))?;
-        self.render_page_inner(page, opts)
-    }
-
-    /// Renders each root child of `page_id` in order, invoking `on_artboard` per item so callers can drop outputs as they stream.
-    ///
-    /// # Errors
-    /// Returns [`DesignError::NotFound`] if `page_id` is missing, any render error from [`Self::render_node`], or the first error from `on_artboard`.
-    pub fn render_artboards_streaming<F>(
-        &self,
-        page_id: &NodeId,
-        opts: &RasterOptions,
-        mut on_artboard: F,
-    ) -> DesignResult<()>
-    where
-        F: FnMut(ArtboardRender) -> DesignResult<()>,
-    {
-        ensure_backend_available(opts.backend)?;
-        let page = self
-            .doc
-            .pages
-            .iter()
-            .find(|p| &p.id == page_id)
-            .ok_or_else(|| DesignError::NotFound(format!("page `{page_id}` not found")))?;
-        for child_id in &page.root_children {
-            let output = self.render_node(child_id, opts)?;
-            on_artboard(ArtboardRender {
-                node_id: child_id.clone(),
-                output,
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Renders all root children of `page_id` and collects them into a `Vec`.
-    ///
-    /// # Errors
-    /// Returns the same errors as [`Self::render_artboards_streaming`].
-    pub fn render_artboards(
-        &self,
-        page_id: &NodeId,
-        opts: &RasterOptions,
-    ) -> DesignResult<Vec<(NodeId, RasterOutput)>> {
-        let mut results = Vec::new();
-        self.render_artboards_streaming(page_id, opts, |artboard| {
-            results.push(artboard.into_parts());
-            Ok(())
-        })?;
-        Ok(results)
-    }
-
-    fn render_page_inner(
-        &self,
-        page: &PageMeta,
-        opts: &RasterOptions,
-    ) -> DesignResult<RasterOutput> {
-        let crop_bounds = compute_page_crop_bounds(self.doc, self.resolved, page);
-        let ordered: Vec<(OccurrenceId, NodeId)> = page
-            .root_children
-            .iter()
-            .filter_map(|child_id| {
-                resolve_root_occurrence(self.doc, self.resolved, child_id)
-                    .map(|occ| (occ.occ_id, occ.source_id))
-            })
-            .collect();
-
-        let (crop_x, crop_y, crop_w, crop_h) = crop_bounds;
-        let background = opts.background.or(page.background);
-        self.render_surface(crop_bounds, background, opts, Some(&ordered), None, || {
-            display_list::record_page_display_list(
-                self.record_inputs(opts.budget.clone()),
-                &ordered,
-                [crop_x, crop_y, crop_w, crop_h],
-                background,
-            )
-        })
-    }
-
-    fn render_surface(
-        &self,
-        crop_bounds: (f32, f32, f32, f32),
-        background: Option<ColorRgba>,
-        opts: &RasterOptions,
-        roots: Option<&[(OccurrenceId, NodeId)]>,
-        root_seed: Option<(Transform2D, Option<(f32, f32)>)>,
-        record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
-    ) -> DesignResult<RasterOutput> {
-        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        if opts.backend != RenderBackend::Cpu {
-            return self.render_surface_gpu(
-                crop_bounds,
-                background,
-                opts,
-                roots,
-                root_seed,
-                record,
-            );
-        }
-        let backend_diag = GPU_UNAVAILABLE
-            .filter(|_| opts.backend != RenderBackend::Cpu)
-            .map(gpu_fallback_diag);
-        self.render_surface_with_banded_supersample(
-            crop_bounds,
-            background,
-            opts,
-            roots,
-            root_seed,
-            ResolvedRenderBackend::Cpu,
-            backend_diag,
-            record,
-        )
-    }
-
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    fn render_surface_gpu(
-        &self,
-        crop_bounds: (f32, f32, f32, f32),
-        background: Option<ColorRgba>,
-        opts: &RasterOptions,
-        roots: Option<&[(OccurrenceId, NodeId)]>,
-        root_seed: Option<(Transform2D, Option<(f32, f32)>)>,
-        record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
-    ) -> DesignResult<RasterOutput> {
-        let (_, _, base_w, base_h) = crop_bounds;
-        let (width, height, scale) =
-            surface::compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
-        // Refuses what cannot fit before anything is recorded.
-        let pixels = PixelLimit::GPU.check([width, height])?;
-        drop(opts.budget.try_reserve(pixels.saturating_mul(4))?);
-        let (display_list, recorded) = record()?;
-        // The list may be recorded relative to another origin than `crop_bounds`.
-        let [crop_x, crop_y, ..] = display_list.crop_bounds;
-
-        let target = gpu::replay::GpuReplayTarget {
-            viewport_ts: Transform2D {
-                m00: scale,
-                m01: 0.0,
-                m02: -crop_x * scale,
-                m10: 0.0,
-                m11: scale,
-                m12: -crop_y * scale,
-            },
-            eff_scale: scale,
-            target_size: [width, height],
-            background,
-            rounding: opts.rounding,
-            look: opts.look,
-        };
-        let mut gpu_diagnostics = Vec::new();
-        let rendered = gpu::render_display_list_blocking(
-            &display_list,
-            target,
-            self.assets,
-            &opts.budget,
-            &mut gpu_diagnostics,
-        );
-        let (pixels, pixels_res) = match rendered {
-            Ok(rendered) => rendered,
-            Err(err) if opts.backend == RenderBackend::Auto => {
-                ensure_cpu_can_replace_gpu([width, height], &err)?;
-                return self.render_surface_with_banded_supersample(
-                    crop_bounds,
-                    background,
-                    opts,
-                    roots,
-                    root_seed,
-                    ResolvedRenderBackend::Cpu,
-                    Some(gpu_fallback_diag(&err.to_string())),
-                    || Ok((display_list, recorded)),
-                );
-            }
-            Err(err) => return Err(err),
-        };
-        // Release the IR reservation before PNG encoding charges the same budget.
-        drop(display_list);
-
-        let mut diagnostics = recorded;
-        crate::ir::extend_diagnostics_dedup(&mut diagnostics, gpu_diagnostics);
-        let image = RgbaImage {
-            width,
-            height,
-            pixels,
-            budget_guard: ReservationHandle::from_reservation(pixels_res),
-        };
-        let (png_bytes, png_res) = encode_rgba_png_deterministic_budgeted(&image, &opts.budget)?;
-        let png_sha256 = hex::encode(Sha256::digest(&png_bytes));
-        Ok(RasterOutput {
-            image,
-            png_bytes,
-            png_sha256,
-            scale_applied: scale,
-            diagnostics,
-            backend_used: ResolvedRenderBackend::Gpu,
-            budget_guard: ReservationHandle::from_reservation(png_res),
-        })
     }
 }
 
@@ -803,105 +487,9 @@ pub(crate) fn utf16_offset_to_utf8(s: &str, u16_offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::NodeKind;
 
     #[test]
     fn raster_options_defaults_to_cpu_backend() {
         assert_eq!(RasterOptions::default().backend, RenderBackend::Cpu);
-    }
-
-    fn render_rect(backend: RenderBackend) -> DesignResult<RasterOutput> {
-        let id = NodeId::new("rect");
-        let mut doc = AkDesignDocument::default();
-        doc.nodes.insert(
-            id.clone(),
-            NodeRecord {
-                id: id.clone(),
-                kind: NodeKind::Rectangle,
-                name: "rect".to_owned(),
-                width: 16.0,
-                height: 8.0,
-                ..NodeRecord::default()
-            },
-        );
-        let resolved = ResolvedView::default();
-        let assets = crate::assets::WorkspaceAssetStore::new();
-        let shaper = crate::text_icons::CosmicTextShaper::new();
-        let icons = crate::text_icons::LucideIconResolver::new();
-        let opts = RasterOptions {
-            backend,
-            ..RasterOptions::default()
-        };
-        Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons).render_node(&id, &opts)
-    }
-
-    fn count(output: &RasterOutput, code: &str) -> usize {
-        let found = output.diagnostics.iter().filter(|diag| diag.code == code);
-        found.count()
-    }
-
-    #[test]
-    fn cpu_backend_stays_on_cpu_without_a_fallback_diagnostic() {
-        let output = render_rect(RenderBackend::Cpu).unwrap();
-        assert_eq!(output.backend_used, ResolvedRenderBackend::Cpu);
-        assert_eq!(count(&output, "GpuFallbackToCpu"), 0);
-        assert_eq!(count(&output, "CpuRenderApproximation"), 0);
-    }
-
-    #[test]
-    fn each_backend_has_its_own_most_pixels() {
-        const {
-            assert!(PixelLimit::CPU.max < PixelLimit::GPU.max);
-        }
-        let error = |limit: PixelLimit, size| limit.check(size).unwrap_err().to_string();
-        assert_eq!(PixelLimit::CPU.check([8192, 4096]).unwrap(), 33_554_432);
-        assert_eq!(PixelLimit::GPU.check([8192, 8192]).unwrap(), 67_108_864);
-        assert!(error(PixelLimit::CPU, [8192, 4097]).contains("MAX_CPU_RENDER_PIXELS"));
-        let too_large = error(PixelLimit::GPU, [8192, 8193]);
-        assert!(too_large.contains("for MAX_RENDER_PIXELS: actual 67117056 > max 67108864"));
-        assert!(error(PixelLimit::GPU, [16_385, 1]).contains("MAX_RENDER_EDGE"));
-        assert!(error(PixelLimit::GPU, [u32::MAX; 2]).contains("MAX_RENDER_EDGE"));
-
-        assert_eq!(pixel_limit(RenderBackend::Cpu), PixelLimit::CPU);
-        let blocking_gpu = cfg!(all(feature = "gpu", not(target_arch = "wasm32")));
-        let of_gpu = [PixelLimit::CPU, PixelLimit::GPU][usize::from(blocking_gpu)];
-        for backend in [RenderBackend::Gpu, RenderBackend::Auto] {
-            assert_eq!(pixel_limit(backend), of_gpu, "{backend}");
-        }
-    }
-
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    #[test]
-    fn a_failed_gpu_is_replaced_only_where_the_cpu_may_draw() {
-        let failed = DesignError::Render("GPU device lost".to_owned());
-        assert!(ensure_cpu_can_replace_gpu([8192, 4096], &failed).is_ok());
-        let error = ensure_cpu_can_replace_gpu([8192, 4097], &failed).unwrap_err();
-        let error = error.to_string();
-        for part in [
-            "8192x4097",
-            "GPU device lost",
-            "MAX_CPU_RENDER_PIXELS is 33554432",
-            ", MAX_RENDER_PIXELS is 67108864",
-        ] {
-            assert!(error.contains(part), "{part}: {error}");
-        }
-    }
-
-    #[test]
-    fn auto_backend_reports_a_fallback_exactly_when_it_lands_on_cpu() {
-        let output = render_rect(RenderBackend::Auto).unwrap();
-        let expected = match output.backend_used {
-            ResolvedRenderBackend::Gpu => 0,
-            ResolvedRenderBackend::Cpu => 1,
-        };
-        assert_eq!(count(&output, "GpuFallbackToCpu"), expected);
-        assert_eq!((output.image.width, output.image.height), (16, 8));
-    }
-
-    #[cfg(not(feature = "gpu"))]
-    #[test]
-    fn gpu_backend_requires_the_crate_feature() {
-        let err = render_rect(RenderBackend::Gpu).unwrap_err();
-        assert!(matches!(err, DesignError::UnsupportedFeature(_)));
     }
 }

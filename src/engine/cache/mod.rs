@@ -1,5 +1,10 @@
 mod bake;
+pub(super) mod deps;
+pub(super) mod fig_write;
 mod invalidation;
+pub(super) mod list_entry;
+pub(super) mod list_key;
+pub(super) mod list_store;
 mod prepare;
 
 pub(super) use bake::{BakeContext, bake_document};
@@ -25,7 +30,7 @@ use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
 pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r46");
 pub const SCHEMA_VERSION: &str = "fig-kiwi-101";
 pub const DESIGN_CACHE_DIR: &str = ".akort/design-cache";
-const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InvalidationReport {
@@ -100,28 +105,57 @@ fn encode_diagnostics(diagnostics: &[CapabilityDiagnostic], max: usize) -> Desig
     }
 }
 
+pub(crate) fn parse_cached_diagnostics(rel_path: &str, bytes: &[u8]) -> Vec<CapabilityDiagnostic> {
+    match serde_json::from_slice::<Vec<CapabilityDiagnostic>>(bytes) {
+        Ok(diags) => diags,
+        Err(err) => vec![CapabilityDiagnostic {
+            code: "CompileCacheDiagnosticsCorrupt".to_owned(),
+            node_id: None,
+            message: format!("failed to parse cached compile diagnostics `{rel_path}`: {err}"),
+        }],
+    }
+}
+
+pub(crate) fn read_cached_diagnostics_with_dep(
+    fs: &dyn WorkspaceFs,
+    cache_key: &str,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<CapabilityDiagnostic>, deps::Dependency)> {
+    let rel_path = cache_diag_rel_path(cache_key);
+    let absent = |path: String| {
+        (
+            Vec::new(),
+            deps::Dependency {
+                path,
+                state: deps::DependencyState::Exists(false),
+            },
+        )
+    };
+    if !fs.exists(&rel_path)? {
+        return Ok(absent(rel_path));
+    }
+    let (bytes, _res) = match read_bytes_budgeted(fs, &rel_path, MAX_CACHE_DIAG_BYTES, budget) {
+        Ok(pair) => pair,
+        Err(DesignError::NotFound(_)) => return Ok(absent(rel_path)),
+        Err(err) => return Err(err),
+    };
+    let dep = deps::Dependency {
+        path: rel_path.clone(),
+        state: deps::DependencyState::Content {
+            len: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+        },
+    };
+    let diags = parse_cached_diagnostics(&rel_path, &bytes);
+    Ok((diags, dep))
+}
+
 pub(crate) fn read_cached_diagnostics(
     fs: &dyn WorkspaceFs,
     cache_key: &str,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Vec<CapabilityDiagnostic>> {
-    let rel_path = cache_diag_rel_path(cache_key);
-    if !fs.exists(&rel_path)? {
-        return Ok(Vec::new());
-    }
-    let (bytes, _res) = match read_bytes_budgeted(fs, &rel_path, MAX_CACHE_DIAG_BYTES, budget) {
-        Ok(pair) => pair,
-        Err(DesignError::NotFound(_)) => return Ok(Vec::new()),
-        Err(err) => return Err(err),
-    };
-    match serde_json::from_slice::<Vec<CapabilityDiagnostic>>(&bytes) {
-        Ok(diags) => Ok(diags),
-        Err(err) => Ok(vec![CapabilityDiagnostic {
-            code: "CompileCacheDiagnosticsCorrupt".to_owned(),
-            node_id: None,
-            message: format!("failed to parse cached compile diagnostics `{rel_path}`: {err}"),
-        }]),
-    }
+    read_cached_diagnostics_with_dep(fs, cache_key, budget).map(|(diags, _)| diags)
 }
 
 pub fn compute_project_cache_key(

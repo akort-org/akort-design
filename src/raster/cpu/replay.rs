@@ -26,7 +26,7 @@ use super::effects::{
 };
 use super::images::PaintGeometry;
 use super::row_cull::index_after_group;
-use super::{CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
+use super::{CachedStroke, CapturedMask, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 
 #[path = "replay_helpers.rs"]
 mod replay_helpers;
@@ -64,6 +64,32 @@ impl CpuTinySkiaBackend<'_> {
         let root_view = ReplayView::new(params.viewport_ts, dl);
         let surfaces = SurfaceStack::new(target, root_view, false);
         self.replay_onto(dl, 0..dl.commands.len(), surfaces, params, memo)
+    }
+
+    pub(super) fn replay_mask_prefix<'d>(
+        &mut self,
+        dl: &'d DisplayList,
+        prefix_end: usize,
+        target: &mut Pixmap,
+        params: CpuReplayParams,
+        memo: &mut super::TextureSourceMemo<'d>,
+    ) -> DesignResult<Option<CapturedMask>> {
+        if prefix_end == 0
+            || !matches!(
+                dl.commands.get(prefix_end - 1),
+                Some(PaintCmd::BeginMaskContent)
+            )
+        {
+            return Err(malformed(
+                prefix_end.saturating_sub(1),
+                "mask prefix must end at BeginMaskContent",
+            ));
+        }
+        let root_view = ReplayView::new(params.viewport_ts, dl);
+        let surfaces = SurfaceStack::new(target, root_view, false);
+        let mut captured = None;
+        self.replay_onto_inner::<true>(dl, 0..prefix_end, surfaces, params, memo, &mut captured)?;
+        Ok(captured)
     }
 
     /// Draws the commands `range`, which close all that they open, over `target`, which lies at `view`; `is_in_blur` if they are the content of a blurred layer.
@@ -145,9 +171,22 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         dl: &'d DisplayList,
         range: Range<usize>,
+        surfaces: SurfaceStack<'_>,
+        params: CpuReplayParams,
+        memo: &mut super::TextureSourceMemo<'d>,
+    ) -> DesignResult<()> {
+        let mut ignored = None;
+        self.replay_onto_inner::<false>(dl, range, surfaces, params, memo, &mut ignored)
+    }
+
+    fn replay_onto_inner<'d, const CAPTURE_MASK: bool>(
+        &mut self,
+        dl: &'d DisplayList,
+        range: Range<usize>,
         mut surfaces: SurfaceStack<'_>,
         params: CpuReplayParams,
         memo: &mut super::TextureSourceMemo<'d>,
+        captured: &mut Option<CapturedMask>,
     ) -> DesignResult<()> {
         let params = with_shadow_reach(dl, params, self.look.kernel);
         let mut open_subtrees: Vec<usize> = Vec::new();
@@ -246,48 +285,57 @@ impl CpuTinySkiaBackend<'_> {
                     if !pushed {
                         next = index_after_group(dl, idx)?;
                     } else if let Some(spec) = tex {
-                        next = index_after_group(dl, idx)? - 1;
-                        let layer_view = surfaces.view();
-                        let (layer, _) = surfaces.target_and_clip();
-                        self.draw_textured_layer(
-                            dl,
-                            idx,
-                            idx + 1..next,
-                            layer,
-                            layer_view,
-                            spec,
-                            *bounds_hint,
-                            memo,
-                        )?;
+                        let end = index_after_group(dl, idx)?;
+                        if !CAPTURE_MASK || end <= range.end {
+                            next = end - 1;
+                            let layer_view = surfaces.view();
+                            let (layer, _) = surfaces.target_and_clip();
+                            self.draw_textured_layer(
+                                dl,
+                                idx,
+                                idx + 1..next,
+                                layer,
+                                layer_view,
+                                spec,
+                                *bounds_hint,
+                                memo,
+                            )?;
+                        }
                     } else if let Some(spec) = prog
                         .filter(|s| progressive_blur_px(self.look.kernel, *s, self.eff_scale) > 0)
                     {
-                        next = index_after_group(dl, idx)? - 1;
-                        let layer_view = surfaces.view();
-                        let (layer, _) = surfaces.target_and_clip();
-                        self.draw_progressive_blurred_layer(
-                            dl,
-                            idx + 1..next,
-                            layer,
-                            layer_view,
-                            spec,
-                            memo,
-                        )?;
+                        let end = index_after_group(dl, idx)?;
+                        if !CAPTURE_MASK || end <= range.end {
+                            next = end - 1;
+                            let layer_view = surfaces.view();
+                            let (layer, _) = surfaces.target_and_clip();
+                            self.draw_progressive_blurred_layer(
+                                dl,
+                                idx + 1..next,
+                                layer,
+                                layer_view,
+                                spec,
+                                memo,
+                            )?;
+                        }
                     } else if let Some(radius) = layer_blur_radius
                         .filter(|r| layer_blur_px(self.look.kernel, *r, self.eff_scale) > 0)
                     {
-                        // The command that closes the layer.
-                        next = index_after_group(dl, idx)? - 1;
-                        let layer_view = surfaces.view();
-                        let (layer, _) = surfaces.target_and_clip();
-                        self.draw_blurred_layer(
-                            dl,
-                            idx + 1..next,
-                            layer,
-                            layer_view,
-                            radius,
-                            memo,
-                        )?;
+                        let end = index_after_group(dl, idx)?;
+                        if !CAPTURE_MASK || end <= range.end {
+                            // The command that closes the layer.
+                            next = end - 1;
+                            let layer_view = surfaces.view();
+                            let (layer, _) = surfaces.target_and_clip();
+                            self.draw_blurred_layer(
+                                dl,
+                                idx + 1..next,
+                                layer,
+                                layer_view,
+                                radius,
+                                memo,
+                            )?;
+                        }
                     }
                 }
                 PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(dl, &mut surfaces)?,
@@ -309,7 +357,19 @@ impl CpuTinySkiaBackend<'_> {
                     };
                     self.push_mask_group(&mut surfaces, *kind, vector)?;
                 }
-                PaintCmd::BeginMaskContent => self.begin_mask_content(&mut surfaces)?,
+                PaintCmd::BeginMaskContent => {
+                    if CAPTURE_MASK && idx + 1 == range.end {
+                        let (mask, res) = self.finish_mask_source(&mut surfaces)?;
+                        let (ox, oy) = surfaces.view().roi_offset;
+                        *captured = Some(CapturedMask {
+                            mask,
+                            origin: (ox as i32, oy as i32),
+                            _res: res,
+                        });
+                        return Ok(());
+                    }
+                    self.begin_mask_content(&mut surfaces)?;
+                }
                 PaintCmd::PopMaskGroup => self.pop_mask_group(&mut surfaces)?,
                 PaintCmd::BackgroundBlur { spec, opacity } => {
                     let prog = dl.progressive_bg_blur(idx, 0);
@@ -440,6 +500,9 @@ impl CpuTinySkiaBackend<'_> {
                 }
             }
             idx = next;
+        }
+        if CAPTURE_MASK {
+            return Ok(());
         }
         if !open_subtrees.is_empty() {
             return Err(malformed(idx, "subtree left open at the end of the list"));

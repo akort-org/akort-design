@@ -17,10 +17,16 @@ pub mod watch;
 
 mod author;
 mod compile;
+mod diff;
+pub mod edit;
 mod filter;
+pub mod inspect;
+mod list_cache_types;
+mod list_render;
 mod load;
 mod mcp_service;
 mod render;
+mod render_limits;
 pub mod render_pool;
 pub mod render_session;
 mod resolve;
@@ -36,6 +42,7 @@ pub use commit::{
     RecoveryReport, TX_ACTIVE_DIR, TX_RETIRED_DIR, TX_STAGING_DIR, TxManager, TxManifest,
     TxManifestOp, TxOpKind,
 };
+pub use list_cache_types::{ListCacheMode, ListCacheStatus};
 pub use render_session::RenderSession;
 pub use watch::{
     WatchChanges, WatchConfig, WatchTickResult, WorkspaceWatcher, scan_workspace_with_limits,
@@ -43,39 +50,31 @@ pub use watch::{
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Cursor, Read as _};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetValidationResult;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
-use crate::fs_section::design_from_io;
 use crate::ir::{
-    AkDesignDocument, AssetSourceHandle, AssetStore, BlurLook, CapabilityDiagnostic, ColorRgba,
-    CompiledFigArtifact, DiffOptions, DiffReport, FigmaRounding, ParseMode, PixelDiffReport,
-    RenderBackend, ResolvedRenderBackend, ResolvedView, RgbaImage, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, BlurLook, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact, DiffOptions,
+    DiffReport, FigmaRounding, PixelDiffReport, RenderBackend, ResolvedRenderBackend, ResolvedView,
+    RgbaImage, ThemeOverlay, ViewportSpec,
 };
-use crate::lang::parse_source_with_limits;
 use crate::limits::{
-    DEFAULT_MAX_MATRIX, DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE,
-    MAX_IMAGE_ENCODED_BYTES, MAX_PEAK_REQUEST_BYTES, MemoryReservation, RequestMemoryBudget,
-    ReservationHandle,
+    DEFAULT_MAX_MATRIX, DesignLimits, MAX_PEAK_REQUEST_BYTES, MemoryReservation,
+    RequestMemoryBudget, ReservationHandle,
 };
 use crate::linker::sha256_hex;
 use crate::lint::{LintConfig, LintReport, OverlapAnalysis};
-use crate::raster::{
-    PixelLimit, RasterOptions, RasterOutput, compute_page_crop_bounds,
-    diff_rgba_with_bounds_precharged, pixel_limit, resolve_standalone_target,
-};
+use crate::raster::{RasterOutput, diff_rgba_with_bounds_precharged};
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
-use crate::variables::merge_theme_overlays_for_doc;
 
 pub(crate) use filter::resolve_target_node_id;
+pub(crate) use render_limits::enforce_render_limits_before_raster;
 pub(crate) use resolve::resolve_document_view;
 use resolve::resolve_scoped_view;
 
@@ -145,6 +144,9 @@ pub struct RenderRequest {
     /// Blur kernel and dithering mode ([`BlurLook::DEFAULT`] by default).
     #[serde(default)]
     pub look: BlurLook,
+    /// Whether the display-list cache may be used ([`ListCacheMode::ReadWrite`] by default).
+    #[serde(default)]
+    pub list_cache: ListCacheMode,
 }
 
 impl RenderRequest {
@@ -165,17 +167,20 @@ impl Default for RenderRequest {
             backend: RenderBackend::Cpu,
             rounding: FigmaRounding::DEFAULT,
             look: BlurLook::DEFAULT,
+            list_cache: ListCacheMode::ReadWrite,
         }
     }
 }
 
-/// Rendered output paired with the [`CompiledFigArtifact`] metadata (empty path/hash for direct `.akdesign` renders).
+/// Rendered output paired with [`CompiledFigArtifact`] metadata (empty path/hash for direct `.akdesign` renders; empty path with hash and length when `.akort/design-cache` cannot take the compiled file, which then exists for this render only).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderResult {
     /// Compiled or source `.fig` artifact metadata associated with this render.
     pub artifact: CompiledFigArtifact,
     /// Rasterized RGBA image, deterministic PNG bytes, backend used, and diagnostics.
     pub output: RasterOutput,
+    /// What the display-list cache did for this render.
+    pub list_cache: ListCacheStatus,
 }
 
 impl RenderResult {
@@ -343,6 +348,7 @@ impl DesignEngine {
         let root = root.as_ref();
         let fs = JailedFs::new_with_limits(root, config.limits)?;
         let tx = TxManager::new(root)?;
+        cache::list_key::init_build_identity_for_engine();
         Ok(Self {
             fs,
             tx,
@@ -373,6 +379,7 @@ impl DesignEngine {
         let tx_fd = root_fd.try_clone()?;
         let fs = JailedFs::from_root_fd(root_display.clone(), root_fd)?.with_limits(config.limits);
         let tx = TxManager::from_root_fd_with_display(root_display, tx_fd)?;
+        cache::list_key::init_build_identity_for_engine();
         Ok(Self {
             fs,
             tx,
@@ -438,7 +445,7 @@ impl DesignEngine {
         self.fs_for_limits(limits)?.read_bytes(rel_path, max_bytes)
     }
 
-    /// Walks the workspace (skipping `.akort`, `.git`, `target`, `node_modules`) and hashes every file under `limits`.
+    /// Walks the workspace (skipping `.akort`, `.git`, `target`, `node_modules` and the root `.gitignore`) and hashes every file under `limits`.
     ///
     /// # Errors
     /// Returns [`DesignError::LimitExceeded`] on file count or byte total caps, [`DesignError::PathOutsideRoot`], or [`DesignError::Io`].
@@ -515,52 +522,8 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         limits: &DesignLimits,
     ) -> DesignResult<(Option<ThemeOverlay>, Option<String>)> {
-        let Some(explicit) = overlay else {
-            return Ok((None, None));
-        };
-        let limits = limits.clamped_to_hard_ceilings();
-
-        if let Some(rel_path) = explicit.theme_file.as_deref() {
-            if rel_path.trim().is_empty() {
-                return Err(DesignError::Validation(
-                    "theme_file must not be empty".to_owned(),
-                ));
-            }
-            let (raw_bytes, digest) =
-                self.read_snapshot_with_digest(rel_path, limits.max_source_bytes)?;
-            let raw = String::from_utf8(raw_bytes).map_err(|err| {
-                DesignError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
-            })?;
-            let theme_sha256 = digest.sha256;
-            let parsed =
-                parse_source_with_limits(&raw, Some(rel_path), ParseMode::LosslessImport, &limits)?;
-
-            let mut file_overlay = ThemeOverlay::default();
-            for (col_name, col) in &parsed.document.collections {
-                for (var_name, var_def) in &col.variables {
-                    let chosen = var_def
-                        .values_by_mode
-                        .get(&col.default_mode)
-                        .or_else(|| var_def.values_by_mode.values().next());
-                    if let Some(val) = chosen {
-                        file_overlay
-                            .token_overrides
-                            .insert(format!("{col_name}.{var_name}"), val.clone());
-                    }
-                }
-            }
-
-            let mut merged = merge_theme_overlays_for_doc(doc, &[file_overlay, explicit.clone()])?;
-            merged.theme_file = Some(rel_path.to_owned());
-            return Ok((Some(merged), Some(theme_sha256)));
-        }
-
-        if explicit.active_modes.is_empty() && explicit.token_overrides.is_empty() {
-            return Ok((None, None));
-        }
-
-        let merged = merge_theme_overlays_for_doc(doc, std::slice::from_ref(explicit))?;
-        Ok((Some(merged), None))
+        let (merged, theme) = cache::deps::resolve_overlay_with_dep(self, doc, overlay, limits)?;
+        Ok((merged, theme.and_then(|dep| dep.content_sha256())))
     }
 
     /// Expands instances, resolves variable bindings, and computes layout for `doc` under base engine limits.
@@ -706,282 +669,4 @@ pub(super) fn scope_cache_key_for_limits(base_key: &str, limits: &DesignLimits) 
         limits.max_fig_container_bytes,
     );
     sha256_hex(payload.as_bytes())
-}
-
-pub(super) fn enforce_render_limits_before_raster(
-    doc: &AkDesignDocument,
-    resolved: &ResolvedView,
-    assets: &AssetStore,
-    node_id: Option<&str>,
-    req: &RenderRequest,
-    limits: &DesignLimits,
-) -> DesignResult<()> {
-    if !req.scale.is_finite() || req.scale <= 0.0 {
-        return Err(DesignError::InvalidParams(format!(
-            "invalid raster scale {}: expected finite positive number",
-            req.scale
-        )));
-    }
-    let (_, _, base_w, base_h) = if let Some(raw) = node_id {
-        let target_id = resolve_target_node_id(doc, resolved, raw)?;
-        if let Some(page) = doc.pages.iter().find(|p| p.id == target_id) {
-            compute_page_crop_bounds(doc, resolved, page)
-        } else {
-            let target = resolve_standalone_target(doc, resolved, &target_id)
-                .ok_or_else(|| DesignError::NotFound(format!("node `{target_id}` not found")))?;
-            target.crop_bounds
-        }
-    } else {
-        let page = doc.pages.first().ok_or_else(|| {
-            DesignError::NotFound("document contains no pages to render".to_owned())
-        })?;
-        compute_page_crop_bounds(doc, resolved, page)
-    };
-    let (px_w, px_h, _) = RasterOptions {
-        scale: req.scale,
-        max_edge: req.max_edge,
-        ..RasterOptions::default()
-    }
-    .surface_size(base_w.max(1.0), base_h.max(1.0))?;
-    if px_w > limits.max_render_edge || px_h > limits.max_render_edge {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_RENDER_EDGE",
-            actual: u64::from(px_w.max(px_h)),
-            max: u64::from(limits.max_render_edge),
-        });
-    }
-    let of_backend = pixel_limit(req.backend);
-    let limit = if limits.max_render_pixels < of_backend.max {
-        PixelLimit {
-            max: limits.max_render_pixels,
-            ..PixelLimit::GPU
-        }
-    } else {
-        of_backend
-    };
-    limit.check([px_w, px_h])?;
-    enforce_image_limits(assets, limits)
-}
-
-const IMAGE_HEADER_PREFIX_BYTES: u64 = 64 * 1024;
-
-struct ImageHeader {
-    width: u32,
-    height: u32,
-    /// Non-interlaced PNGs are box-reduced by a power of two while decoding.
-    reducible: bool,
-}
-
-fn enforce_image_limits(assets: &AssetStore, limits: &DesignLimits) -> DesignResult<()> {
-    if limits.max_image_edge >= MAX_IMAGE_EDGE
-        && limits.max_image_decoded_bytes >= MAX_IMAGE_DECODED_BYTES
-    {
-        return Ok(());
-    }
-    for bytes in assets.blobs.values() {
-        if let Some(header) = probe_image_header(bytes) {
-            enforce_image_header_limits(&header, limits)?;
-        }
-    }
-    for (hash, source) in &assets.lazy_sources {
-        if !assets.blobs.contains_key(hash)
-            && let Some(header) = probe_streamed_image_header(source)?
-        {
-            enforce_image_header_limits(&header, limits)?;
-        }
-    }
-    Ok(())
-}
-
-fn probe_image_header(bytes: &[u8]) -> Option<ImageHeader> {
-    const PNG_INTERLACE_OFFSET: usize = 28;
-    let reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let format = reader.format()?;
-    if !matches!(
-        format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
-    ) {
-        return None;
-    }
-    let (width, height) = reader.into_dimensions().ok()?;
-    (width > 0 && height > 0).then(|| ImageHeader {
-        width,
-        height,
-        reducible: format == ImageFormat::Png && bytes.get(PNG_INTERLACE_OFFSET) == Some(&0),
-    })
-}
-
-/// Grows the prefix only when metadata pushes the dimensions past it.
-fn probe_streamed_image_header(source: &AssetSourceHandle) -> DesignResult<Option<ImageHeader>> {
-    let max = MAX_IMAGE_ENCODED_BYTES as u64;
-    let mut reader = source.open()?.reader;
-    let mut prefix = Vec::new();
-    let mut target = IMAGE_HEADER_PREFIX_BYTES;
-    loop {
-        let wanted = target - prefix.len() as u64;
-        let read = reader
-            .by_ref()
-            .take(wanted)
-            .read_to_end(&mut prefix)
-            .map_err(design_from_io)?;
-        let header = probe_image_header(&prefix);
-        if header.is_some() || (read as u64) < wanted {
-            return Ok(header);
-        }
-        if target >= max {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_IMAGE_ENCODED_BYTES",
-                actual: source.byte_len(),
-                max,
-            });
-        }
-        target = target.saturating_mul(2).min(max);
-    }
-}
-
-fn enforce_image_header_limits(header: &ImageHeader, limits: &DesignLimits) -> DesignResult<()> {
-    let edge = header.width.max(header.height);
-    if edge > limits.max_image_edge {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_IMAGE_EDGE",
-            actual: u64::from(edge),
-            max: u64::from(limits.max_image_edge),
-        });
-    }
-    let max = limits.max_image_decoded_bytes as u64;
-    let decoded_at = |shift: u32| {
-        u64::from(header.width.div_ceil(1 << shift))
-            .saturating_mul(u64::from(header.height.div_ceil(1 << shift)))
-            .saturating_mul(4)
-    };
-    let max_shift = if header.reducible { edge.ilog2() } else { 0 };
-    if (0..=max_shift).any(|shift| decoded_at(shift) <= max) {
-        return Ok(());
-    }
-    Err(DesignError::LimitExceeded {
-        limit: "MAX_IMAGE_DECODED_BYTES",
-        actual: decoded_at(0),
-        max,
-    })
-}
-
-#[cfg(test)]
-mod image_limit_tests {
-    use super::*;
-    use crate::ir::{AssetSnapshot, AssetStream, AssetStreamSource};
-
-    struct Source {
-        bytes: Vec<u8>,
-        corrupt: bool,
-    }
-
-    struct FailingReader;
-
-    impl std::io::Read for FailingReader {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "crc mismatch",
-            ))
-        }
-    }
-
-    impl AssetStreamSource for Source {
-        fn byte_len(&self) -> u64 {
-            self.bytes.len() as u64
-        }
-
-        fn open(&self) -> DesignResult<AssetStream<'_>> {
-            let mut stream = AssetStream::from_slice(&self.bytes);
-            if self.corrupt {
-                stream.reader = Box::new(FailingReader);
-            }
-            Ok(stream)
-        }
-    }
-
-    fn encode(format: ImageFormat) -> Vec<u8> {
-        let mut out = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(64, 32)
-            .write_to(&mut out, format)
-            .unwrap();
-        out.into_inner()
-    }
-
-    fn interlaced_png() -> Vec<u8> {
-        let mut png = encode(ImageFormat::Png);
-        png[28] = 1;
-        let crc = crc32fast::hash(&png[12..29]);
-        png[29..33].copy_from_slice(&crc.to_be_bytes());
-        png
-    }
-
-    fn jpeg_with_large_metadata() -> Vec<u8> {
-        let mut jpeg = encode(ImageFormat::Jpeg);
-        let mut segments = Vec::new();
-        for _ in 0..3 {
-            segments.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0xFF]);
-            segments.resize(segments.len() + 0xFFFD, 0);
-        }
-        jpeg.splice(2..2, segments);
-        jpeg
-    }
-
-    fn lazy_store(bytes: Vec<u8>, corrupt: bool) -> AssetStore {
-        let mut store = AssetStore::new();
-        let source = AssetSourceHandle::new(Source { bytes, corrupt });
-        store.insert_lazy("a", source, AssetSnapshot::default());
-        store
-    }
-
-    fn check_both(bytes: Vec<u8>, limits: &DesignLimits) -> Option<&'static str> {
-        let mut blob = AssetStore::new();
-        blob.insert("a", bytes.clone(), AssetSnapshot::default());
-        let [blob, lazy] =
-            [blob, lazy_store(bytes, false)].map(|store| {
-                match enforce_image_limits(&store, limits) {
-                    Ok(()) => None,
-                    Err(DesignError::LimitExceeded { limit, .. }) => Some(limit),
-                    Err(err) => panic!("unexpected error: {err}"),
-                }
-            });
-        assert_eq!(blob, lazy, "blob and lazy assets must agree");
-        blob
-    }
-
-    #[test]
-    fn blob_and_lazy_images_share_edge_and_decoded_limits() {
-        let edge = DesignLimits {
-            max_image_edge: 63,
-            ..DesignLimits::default()
-        };
-        let decoded = DesignLimits {
-            max_image_decoded_bytes: 64 * 32 * 4 - 1,
-            ..DesignLimits::default()
-        };
-        let png = encode(ImageFormat::Png);
-        assert_eq!(check_both(png.clone(), &edge), Some("MAX_IMAGE_EDGE"));
-        assert_eq!(check_both(png, &decoded), None);
-        for bytes in [
-            interlaced_png(),
-            encode(ImageFormat::Jpeg),
-            encode(ImageFormat::WebP),
-            jpeg_with_large_metadata(),
-        ] {
-            assert_eq!(check_both(bytes, &decoded), Some("MAX_IMAGE_DECODED_BYTES"));
-        }
-    }
-
-    #[test]
-    fn lazy_read_errors_are_propagated() {
-        let limits = DesignLimits {
-            max_image_edge: 63,
-            ..DesignLimits::default()
-        };
-        let store = lazy_store(encode(ImageFormat::Png), true);
-        let err = enforce_image_limits(&store, &limits).unwrap_err();
-        assert!(matches!(err, DesignError::Io(_)), "{err}");
-    }
 }

@@ -8,6 +8,7 @@ mod transforms;
 pub use resolve_occ::{
     ResolvedOccurrence, materialize_node_bindings, resolve_occurrence, resolve_root_occurrence,
 };
+pub(crate) use resolve_occ::{allow_style_slot, binding_fallback_keys};
 pub(crate) use transforms::compute_world_transforms_of_roots;
 pub use transforms::{compute_world_transforms, compute_world_transforms_with_limits};
 

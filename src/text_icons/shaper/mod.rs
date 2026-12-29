@@ -32,9 +32,15 @@ use crate::traits::TextShaper;
 use self::font_dirs::{FONT_DIRS_VAR, FontDirs};
 use self::font_resolve::{
     ShaperState, build_db_from_font_bytes, build_embedded_db, embedded_font_bytes_len,
-    normalize_font_features,
+    initial_font_hasher, normalize_font_features,
 };
 use self::layout::{shape_lines, shape_with_state};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FontState {
+    pub(crate) generation: u64,
+    pub(crate) digest: String,
+}
 
 pub struct CosmicTextShaper {
     state: Mutex<ShaperState>,
@@ -57,6 +63,7 @@ impl CosmicTextShaper {
                 embedded_bytes,
                 None,
                 Vec::new(),
+                initial_font_hasher(b"embedded", None),
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
@@ -72,8 +79,12 @@ impl CosmicTextShaper {
         let mut db = build_embedded_db();
         let fonts = FontDirs::load(&dirs, &mut db);
         let bytes = embedded_font_bytes_len() + fonts.loaded_bytes;
+        let hasher = match fonts.fingerprint.as_deref() {
+            Some(fingerprint) => initial_font_hasher(b"dirs", Some(fingerprint)),
+            None => initial_font_hasher(b"embedded", None),
+        };
         Self {
-            state: Mutex::new(ShaperState::from_db(db, bytes, None, Vec::new())),
+            state: Mutex::new(ShaperState::from_db(db, bytes, None, Vec::new(), hasher)),
             font_diagnostics: fonts.diagnostics,
             font_fingerprint: fonts.fingerprint,
         }
@@ -94,6 +105,15 @@ impl CosmicTextShaper {
         self.font_fingerprint.as_deref()
     }
 
+    /// Content digest and generation read atomically with the font set.
+    pub(crate) fn font_state(&self) -> DesignResult<FontState> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DesignError::Internal("text shaper mutex poisoned".to_owned()))?;
+        Ok(state.font_state())
+    }
+
     pub fn new_with_budget(budget: RequestMemoryBudget) -> DesignResult<Self> {
         let embedded_bytes = embedded_font_bytes_len();
         let reservation = budget.try_reserve(embedded_bytes)?;
@@ -104,6 +124,7 @@ impl CosmicTextShaper {
                 embedded_bytes,
                 Some(budget),
                 vec![reservation],
+                initial_font_hasher(b"embedded", None),
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
@@ -121,16 +142,28 @@ impl CosmicTextShaper {
         db.set_monospace_family("JetBrains Mono");
         let embedded_bytes = embedded_font_bytes_len();
         Self {
-            state: Mutex::new(ShaperState::from_db(db, embedded_bytes, None, Vec::new())),
+            state: Mutex::new(ShaperState::from_db(
+                db,
+                embedded_bytes,
+                None,
+                Vec::new(),
+                initial_font_hasher(b"system", None),
+            )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
         }
     }
 
     pub fn from_font_bytes_only(fonts: Vec<Vec<u8>>) -> Self {
-        let (db, retained_bytes) = build_db_from_font_bytes(fonts);
+        let (db, retained_bytes, hasher) = build_db_from_font_bytes(fonts);
         Self {
-            state: Mutex::new(ShaperState::from_db(db, retained_bytes, None, Vec::new())),
+            state: Mutex::new(ShaperState::from_db(
+                db,
+                retained_bytes,
+                None,
+                Vec::new(),
+                hasher,
+            )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
         }
@@ -152,7 +185,7 @@ impl CosmicTextShaper {
                     })?;
         }
         let mut reservation = budget.try_reserve(total_bytes)?;
-        let (db, retained_bytes) = build_db_from_font_bytes(fonts);
+        let (db, retained_bytes, hasher) = build_db_from_font_bytes(fonts);
         if retained_bytes < total_bytes {
             reservation.resize(retained_bytes)?;
         }
@@ -168,6 +201,7 @@ impl CosmicTextShaper {
                 retained_bytes,
                 Some(budget),
                 reservations,
+                hasher,
             )),
             font_diagnostics: Vec::new(),
             font_fingerprint: None,
@@ -180,14 +214,18 @@ impl CosmicTextShaper {
             .lock()
             .map_err(|_| DesignError::Internal("text shaper mutex poisoned".to_owned()))?;
         let byte_len = bytes.len();
+        let next_generation = state.next_font_generation()?;
         let reservation = match state.budget.clone() {
             Some(budget) => Some(budget.try_reserve(byte_len)?),
             None => None,
         };
+        let source = Arc::new(bytes);
         let ids: Vec<fontdb::ID> = state
             .font_system
             .db_mut()
-            .load_font_source(fontdb::Source::Binary(Arc::new(bytes)))
+            .load_font_source(fontdb::Source::Binary(
+                Arc::clone(&source) as Arc<dyn AsRef<[u8]> + Sync + Send>
+            ))
             .into_iter()
             .collect();
         if ids.is_empty() {
@@ -203,6 +241,7 @@ impl CosmicTextShaper {
                 registered.push(face_id);
             }
         }
+        state.record_runtime_font(source.as_slice(), next_generation);
         Ok(registered)
     }
 
@@ -572,3 +611,6 @@ fn split_shape_line_on_feature_boundaries(
         }
     }
 }
+
+#[cfg(test)]
+mod font_state_tests;

@@ -1,41 +1,44 @@
 use std::borrow::Cow;
-use std::io::{BufWriter, Write as _};
 use std::ops::Deref;
 
 use crate::assets::WorkspaceAssetStore;
-use crate::assets::png_budget::{enforce_budget_ceiling, read_and_decode_png_budgeted};
+use crate::assets::png_budget::enforce_budget_ceiling;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{JailedFs, WorkspaceFs as _};
-use crate::fs_section::STREAM_CHUNK_BYTES;
 use crate::ir::{
-    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    LINK_TARGET_MISSING, ParseMode, PixelDiffReport, PreparedRenderData, RenderBackend,
-    ResolvedRenderBackend, ThemeOverlay, ViewportSpec, absent_records, assumed_ratios,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, LINK_TARGET_MISSING,
+    ParseMode, ThemeOverlay, ViewportSpec, absent_records, assumed_ratios,
     check_text_fill_color_conflict, extend_diagnostics_dedup, is_file_reference,
     link_target_missing, missing_link_targets, stored_paint_conflict,
 };
 use crate::kiwi::convert::{
-    RenderOnlyDocument, compile_fig_to_writer_with_diagnostics, compile_fig_with_diagnostics,
-    lost_thumbnails, missing_envelope, moved_components, unused_in_slices,
+    RenderOnlyDocument, compile_fig_with_diagnostics, lost_thumbnails, missing_envelope,
+    moved_components, unused_in_slices,
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, PeekedManifestSnapshot, ProjectGraph, sha256_hex};
 use crate::raster::{SvgExportOutput, export_svg_with_budget};
 use crate::scene::validate_tree_with_limits;
-use crate::vcs::{diff_document_subtrees, diff_documents};
 
+pub(super) use super::cache::deps::{CanonicalCompile, CompileOrigin};
+use super::cache::deps::{
+    Dependency, TraceIncomplete, finalize_canonical_compile, merge_dependency,
+    resolve_overlay_with_dep,
+};
+use super::cache::fig_write::{
+    CacheLookupStep, FigEncoder, UnkeptFig, WrittenFig, lookup_cached_fig_step,
+};
 use super::cache::{
-    BakeContext, artifact_bytes_len, bake_document, build_prepared_render_data, cache_rel_path,
-    compute_invalidation_closure, compute_project_cache_key, lookup_cached_fig,
-    read_cached_diagnostics, view_covers_roots, with_transient_components,
-    write_cached_diagnostics,
+    BakeContext, bake_document, build_prepared_render_data, cache_rel_path,
+    compute_invalidation_closure, compute_project_cache_key, read_cached_diagnostics,
+    view_covers_roots, with_transient_components, write_cached_diagnostics,
 };
 use super::filter::{resolve_target_node_id, validate_render_request};
 use super::load::{apply_effective_theme_to_doc, is_fig_path};
 use super::{
-    CompileFigOptions, CompiledFig, CompiledFigBytes, DesignDiffResult, DesignEngine,
-    RenderRequest, diff_rgba_normalized, scope_cache_key_for_limits,
+    CompileFigOptions, CompiledFig, CompiledFigBytes, DesignEngine, RenderRequest,
+    scope_cache_key_for_limits,
 };
 
 /// Lent out only by reference, so the render-only variant stays private to rendering.
@@ -76,6 +79,13 @@ pub(super) struct DirectRenderInputs {
     _gpu_prewarm: Option<crate::raster::gpu::GpuPrewarm>,
 }
 
+pub(super) struct CompiledForRender {
+    pub(super) compiled: CompiledFig,
+    pub(super) origin: Option<Result<CompileOrigin, TraceIncomplete>>,
+    /// Where the file is when the design cache could not take it.
+    pub(super) unkept: Option<UnkeptFig>,
+}
+
 /// The cache slot of one compile, with the jail, limits and budget it runs under.
 struct FigCompileTarget {
     fs: JailedFs,
@@ -84,11 +94,12 @@ struct FigCompileTarget {
     budget: RequestMemoryBudget,
 }
 
-struct FigEncoderInput<'a> {
-    doc: Cow<'a, AkDesignDocument>,
-    assets: WorkspaceAssetStore,
-    prepared: Option<PreparedRenderData>,
-    diagnostics: Vec<CapabilityDiagnostic>,
+struct LoadedCompileSource {
+    linked: LinkedProject,
+    eff_overlay: Option<ThemeOverlay>,
+    theme_sha256: Option<String>,
+    budget: RequestMemoryBudget,
+    traced_deps: Option<Result<Vec<Dependency>, TraceIncomplete>>,
 }
 
 impl DesignEngine {
@@ -231,7 +242,7 @@ impl DesignEngine {
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             let gpu_prewarm = validate_req.map(|req| crate::raster::gpu::prewarm(req.backend));
             if is_fig_path(file) {
-                let (doc, assets, eff_overlay, artifact) = self.load_fig_for_render_with_peeked(
+                let loaded = self.load_fig_for_render_traced(
                     file,
                     overlay,
                     scope,
@@ -239,11 +250,11 @@ impl DesignEngine {
                     &peeked,
                 )?;
                 return Ok(DirectRenderInputs {
-                    doc: DirectRenderDoc::Fig(Box::new(doc)),
+                    doc: DirectRenderDoc::Fig(Box::new(loaded.doc)),
                     diagnostics: peeked.raised_limits.into_iter().collect(),
-                    assets,
-                    overlay: eff_overlay,
-                    artifact,
+                    assets: loaded.assets,
+                    overlay: loaded.overlay,
+                    artifact: loaded.artifact,
                     limits: peeked.effective_limits,
                     budget: effective_budget,
                     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -340,222 +351,88 @@ impl DesignEngine {
         Ok(output)
     }
 
-    /// Computes a semantic diff between `base_file` and `head_file` (optionally scoped to `node_id`), plus a CPU visual pixel diff when `visual` is `true`.
-    /// # Errors
-    /// Returns [`DesignError::NotFound`] if `node_id` is missing from both files, [`DesignError::UnsupportedFeature`] for expanded instance occurrences, or load/render/diff errors.
-    pub fn diff(
-        &self,
-        base_file: &str,
-        head_file: &str,
-        node_id: Option<&str>,
-        visual: bool,
-        opts: DiffOptions,
-    ) -> DesignResult<DesignDiffResult> {
-        self.diff_with_backend(
-            base_file,
-            head_file,
-            node_id,
-            visual,
-            opts,
-            RenderBackend::Cpu,
-        )
-    }
-
-    /// Same as [`Self::diff`], selecting `backend` for visual rendering (if `Auto` falls back to CPU on `base_file`, `head_file` also renders on CPU).
-    /// # Errors
-    /// Returns the same errors as [`Self::diff`], plus [`DesignError::UnsupportedFeature`] or [`DesignError::Render`] for GPU failures.
-    pub fn diff_with_backend(
-        &self,
-        base_file: &str,
-        head_file: &str,
-        node_id: Option<&str>,
-        visual: bool,
-        opts: DiffOptions,
-        backend: RenderBackend,
-    ) -> DesignResult<DesignDiffResult> {
-        self.diff_with_effective_limits_and_backend(
-            base_file, head_file, node_id, visual, opts, backend,
-        )
-        .map(|(result, _)| result)
-    }
-
-    pub(super) fn diff_with_effective_limits(
-        &self,
-        base_file: &str,
-        head_file: &str,
-        node_id: Option<&str>,
-        visual: bool,
-        opts: DiffOptions,
-    ) -> DesignResult<(DesignDiffResult, DesignLimits)> {
-        self.diff_with_effective_limits_and_backend(
-            base_file,
-            head_file,
-            node_id,
-            visual,
-            opts,
-            RenderBackend::Cpu,
-        )
-    }
-
-    pub(super) fn diff_with_effective_limits_and_backend(
-        &self,
-        base_file: &str,
-        head_file: &str,
-        node_id: Option<&str>,
-        visual: bool,
-        opts: DiffOptions,
-        backend: RenderBackend,
-    ) -> DesignResult<(DesignDiffResult, DesignLimits)> {
-        let (base, head, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            let effective_budget =
-                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-            let base = self.load_doc_and_optional_png_with_peeked(
-                base_file,
-                node_id,
-                visual.then_some(backend),
-                &effective_budget,
-                &peeked,
-            )?;
-            let head_render_backend = visual.then(|| {
-                if backend == RenderBackend::Auto
-                    && base
-                        .png
-                        .as_ref()
-                        .is_some_and(|p| p.backend_used == ResolvedRenderBackend::Cpu)
-                {
-                    RenderBackend::Cpu
-                } else {
-                    backend
-                }
-            });
-            let head = self.load_doc_and_optional_png_with_peeked(
-                head_file,
-                node_id,
-                head_render_backend,
-                &effective_budget,
-                &peeked,
-            )?;
-            Ok((base, head, peeked.effective_limits, effective_budget))
-        })?;
-        let semantic = if let Some(raw_node_id) = node_id {
-            let resolve = |doc: &AkDesignDocument| {
-                self.resolve_diff_subtree_root_with_limits(doc, raw_node_id, &effective_limits)
-            };
-            let base_root = resolve(&base.doc)?;
-            let head_root = resolve(&head.doc)?;
-            if base_root.is_none() && head_root.is_none() {
-                return Err(DesignError::NotFound(format!(
-                    "node `{raw_node_id}` not found in base `{base_file}` or head `{head_file}`"
-                )));
-            }
-            diff_document_subtrees(&base.doc, &head.doc, base_root.as_ref(), head_root.as_ref())
-        } else {
-            diff_documents(&base.doc, &head.doc)
-        };
-        let (base_png, head_png) = (base.png, head.png);
-        drop((base.doc, head.doc));
-
-        let mut diagnostics = Vec::new();
-        let mut backend_used = None;
-        let mut backend_used_right = None;
-        let visual_report = if let (Some(base_payload), Some(head_payload)) = (base_png, head_png) {
-            backend_used = Some(base_payload.backend_used);
-            backend_used_right = Some(head_payload.backend_used);
-            let (rgba_a, base_diags) = self.decode_rendered_png_with_limits(
-                base_payload,
-                &effective_limits,
-                &effective_budget,
-            )?;
-            let (rgba_b, head_diags) = self.decode_rendered_png_with_limits(
-                head_payload,
-                &effective_limits,
-                &effective_budget,
-            )?;
-            extend_diagnostics_dedup(&mut diagnostics, base_diags);
-            extend_diagnostics_dedup(&mut diagnostics, head_diags);
-            Some(diff_rgba_normalized(
-                &rgba_a,
-                &rgba_b,
-                opts,
-                &effective_budget,
-            )?)
-        } else {
-            None
-        };
-
-        Ok((
-            DesignDiffResult {
-                semantic,
-                visual: visual_report,
-                diagnostics,
-                backend_used,
-                backend_used_right,
-            },
-            effective_limits,
-        ))
-    }
-
-    /// Reads two workspace-relative PNG files under a read lock and compares them using `opts` and `budget`.
-    /// # Errors
-    /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::Codec`], [`DesignError::InvalidParams`], or [`DesignError::LimitExceeded`].
-    pub fn diff_png_files(
-        &self,
-        png_a_rel: &str,
-        png_b_rel: &str,
-        opts: DiffOptions,
-        budget: &RequestMemoryBudget,
-    ) -> DesignResult<PixelDiffReport> {
-        enforce_budget_ceiling(budget)?;
-        let (rgba_a, rgba_b, effective_budget) = self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            drop(self.collect_and_verify_workspace_digests(&peeked)?);
-            let effective_budget =
-                budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
-            let fs = self.fs_for_limits(&peeked.effective_limits)?;
-            let rgba_a = read_and_decode_png_budgeted(
-                &fs,
-                png_a_rel,
-                &peeked.effective_limits,
-                &effective_budget,
-            )?;
-            let rgba_b = read_and_decode_png_budgeted(
-                &fs,
-                png_b_rel,
-                &peeked.effective_limits,
-                &effective_budget,
-            )?;
-            Ok((rgba_a, rgba_b, effective_budget))
-        })?;
-        diff_rgba_normalized(&rgba_a, &rgba_b, opts, &effective_budget)
-    }
-
     fn load_compile_source_with_peeked(
         &self,
         file: &str,
         overlay: Option<&ThemeOverlay>,
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
-    ) -> DesignResult<(
-        LinkedProject,
-        Option<ThemeOverlay>,
-        Option<String>,
-        RequestMemoryBudget,
-    )> {
+    ) -> DesignResult<LoadedCompileSource> {
+        self.load_compile_source_impl(file, overlay, budget, peeked, false)
+    }
+
+    fn load_compile_source_impl(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<LoadedCompileSource> {
         enforce_budget_ceiling(budget)?;
         let effective_budget = Self::effective_budget(Some(budget), &peeked.effective_limits);
-        let linked = self.load_and_link_with_peeked(
+        if !trace {
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                peeked,
+            )?;
+            let (eff_overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay,
+                &peeked.effective_limits,
+            )?;
+            return Ok(LoadedCompileSource {
+                linked,
+                eff_overlay,
+                theme_sha256,
+                budget: effective_budget,
+                traced_deps: None,
+            });
+        }
+        let (linked, traced_deps) = self.load_and_link_traced(
             file,
             ParseMode::LosslessImport,
             Some(&effective_budget),
             peeked,
         )?;
-        let (eff_overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
-            &linked.document,
-            overlay,
-            &peeked.effective_limits,
-        )?;
-        Ok((linked, eff_overlay, theme_sha256, effective_budget))
+        let (eff_overlay, theme_dep) =
+            resolve_overlay_with_dep(self, &linked.document, overlay, &peeked.effective_limits)?;
+        let theme_sha256 = theme_dep.as_ref().and_then(Dependency::content_sha256);
+        let traced_deps = match (traced_deps, theme_dep) {
+            (Ok(mut deps), Some(dep)) => merge_dependency(&mut deps, dep).map(|()| deps),
+            (other, _) => other,
+        };
+        Ok(LoadedCompileSource {
+            linked,
+            eff_overlay,
+            theme_sha256,
+            budget: effective_budget,
+            traced_deps: Some(traced_deps),
+        })
+    }
+
+    /// Compiles `file` into the design cache and returns the observed inputs alongside the artifact.
+    #[cfg(test)]
+    pub(super) fn compile_fig_artifact_traced(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<(CompiledFig, Result<CompileOrigin, TraceIncomplete>)> {
+        let (compiled, origin) =
+            self.compile_fig_artifact_impl(file, overlay, viewport, budget, peeked, true)?;
+        Ok((
+            compiled,
+            origin.unwrap_or_else(|| {
+                Err(TraceIncomplete {
+                    reason: "traced compile returned no origin".to_owned(),
+                })
+            }),
+        ))
     }
 
     /// Compiles `file` into the design cache without holding the output or its images in memory.
@@ -567,8 +444,66 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<CompiledFig> {
-        let (linked, eff_overlay, theme_sha256, budget) =
-            self.load_compile_source_with_peeked(file, overlay, budget, peeked)?;
+        let (compiled, _) =
+            self.compile_fig_artifact_impl(file, overlay, viewport, budget, peeked, false)?;
+        Ok(compiled)
+    }
+
+    /// Compiles `file` for rendering, also when `.akort/design-cache` cannot take the file; it then exists for this request only.
+    pub(super) fn compile_fig_artifact_for_render(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<CompiledForRender> {
+        self.compile_fig_artifact_impl_inner(file, overlay, viewport, budget, peeked, trace, true)
+    }
+
+    fn compile_fig_artifact_impl(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+    ) -> DesignResult<(CompiledFig, Option<Result<CompileOrigin, TraceIncomplete>>)> {
+        let CompiledForRender {
+            compiled,
+            origin,
+            unkept,
+        } = self.compile_fig_artifact_impl_inner(
+            file, overlay, viewport, budget, peeked, trace, false,
+        )?;
+        let written = WrittenFig {
+            artifact: compiled.artifact,
+            diagnostics: compiled.diagnostics,
+            unkept,
+        };
+        Ok((written.into_kept()?, origin))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_fig_artifact_impl_inner(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        trace: bool,
+        may_stay_unkept: bool,
+    ) -> DesignResult<CompiledForRender> {
+        let LoadedCompileSource {
+            linked,
+            eff_overlay,
+            theme_sha256,
+            budget,
+            traced_deps,
+        } = self.load_compile_source_impl(file, overlay, budget, peeked, trace)?;
         let opts = CompileFigOptions {
             eff_overlay: eff_overlay.as_ref(),
             theme_sha256: theme_sha256.as_deref(),
@@ -577,12 +512,51 @@ impl DesignEngine {
             persist_cache: true,
         };
         let target = self.fig_compile_target(&linked, &opts, &budget, &peeked.effective_limits)?;
-        let missing = missing_ids(&linked.graph);
-        let mut compiled =
-            self.compile_document_to_fig_artifact(into_document(linked), &opts, &target)?;
-        let own = missing.into_iter().chain(peeked.raised_limits.clone());
-        compiled.diagnostics.extend(own);
-        Ok(compiled)
+        let appended: Vec<CapabilityDiagnostic> = missing_ids(&linked.graph)
+            .into_iter()
+            .chain(peeked.raised_limits.clone())
+            .collect();
+        let LinkedProject {
+            document,
+            source_index,
+            graph,
+        } = linked;
+        // It holds every parsed module, which the compile does not need.
+        drop(graph);
+        let sources = source_index.node_to_file;
+        let WrittenFig {
+            artifact,
+            mut diagnostics,
+            unkept,
+        } = self.write_document_as_fig(Cow::Owned(document), &opts, &target, may_stay_unkept)?;
+        let origin = traced_deps.map(|deps| {
+            deps.map(|dependencies| CompileOrigin {
+                cache_key: target.cache_key.clone(),
+                dependencies,
+                sources,
+                appended: appended.clone(),
+            })
+        });
+        diagnostics.extend(appended);
+        Ok(CompiledForRender {
+            compiled: CompiledFig {
+                artifact,
+                diagnostics,
+            },
+            origin,
+            unkept,
+        })
+    }
+
+    /// Under the read lock of the compile, after `open_compiled_fig_section` returned the section that will be imported.
+    pub(super) fn canonical_compile(
+        &self,
+        origin: CompileOrigin,
+        artifact: &CompiledFigArtifact,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<CanonicalCompile> {
+        finalize_canonical_compile(self, origin, artifact, budget, limits)
     }
 
     pub(super) fn compile_fig_bytes_with_peeked(
@@ -594,8 +568,13 @@ impl DesignEngine {
         peeked: &PeekedManifestSnapshot,
         persist_cache: bool,
     ) -> DesignResult<CompiledFigBytes> {
-        let (linked, eff_overlay, theme_sha256, budget) =
-            self.load_compile_source_with_peeked(file, overlay, budget, peeked)?;
+        let LoadedCompileSource {
+            linked,
+            eff_overlay,
+            theme_sha256,
+            budget,
+            ..
+        } = self.load_compile_source_with_peeked(file, overlay, budget, peeked)?;
         let opts = CompileFigOptions {
             eff_overlay: eff_overlay.as_ref(),
             theme_sha256: theme_sha256.as_deref(),
@@ -674,6 +653,17 @@ impl DesignEngine {
         opts: &CompileFigOptions<'_>,
         target: &FigCompileTarget,
     ) -> DesignResult<CompiledFig> {
+        self.write_document_as_fig(doc, opts, target, false)?
+            .into_kept()
+    }
+
+    fn write_document_as_fig(
+        &self,
+        doc: Cow<'_, AkDesignDocument>,
+        opts: &CompileFigOptions<'_>,
+        target: &FigCompileTarget,
+        may_stay_unkept: bool,
+    ) -> DesignResult<WrittenFig> {
         if !opts.persist_cache {
             return Err(DesignError::Internal(
                 "a `.fig` artifact is always written to the design cache, but the caller asked for no cache write"
@@ -683,58 +673,25 @@ impl DesignEngine {
         let FigCompileTarget {
             fs,
             cache_key,
-            limits,
             budget,
+            ..
         } = target;
 
-        let hash_buffer = budget.try_reserve(STREAM_CHUNK_BYTES)?;
-        let cached = lookup_cached_fig(fs, cache_key)?;
-        drop(hash_buffer);
-        if let Some(artifact) = cached {
-            let diagnostics = read_cached_diagnostics(fs, cache_key, budget)?;
-            return Ok(CompiledFig {
+        let unusable = match lookup_cached_fig_step(fs, cache_key, budget, may_stay_unkept)? {
+            CacheLookupStep::Hit {
                 artifact,
                 diagnostics,
-            });
-        }
-
-        let FigEncoderInput {
-            doc,
-            assets,
-            prepared,
-            mut diagnostics,
-        } = self.prepare_fig_encoder_input(doc, opts, target)?;
-        let cache_rel = cache_rel_path(cache_key);
-        let _write_buffer = budget.try_reserve(STREAM_CHUNK_BYTES)?;
-        let mut encoded = None;
-        fs.write_atomic_stream(&cache_rel, &mut |file| {
-            let mut out = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
-            let (stream, export_diagnostics) = compile_fig_to_writer_with_diagnostics(
-                doc.as_ref(),
-                assets.as_asset_store(),
-                prepared.as_ref(),
-                &mut out,
-                budget,
-                limits,
-            )?;
-            out.flush()?;
-            encoded = Some(stream);
-            extend_diagnostics_dedup(&mut diagnostics, export_diagnostics);
-            write_cached_diagnostics(fs, cache_key, &diagnostics)?;
-            Ok(())
-        })?;
-        let encoded = encoded.ok_or_else(|| {
-            DesignError::Internal(format!("`{cache_rel}` was written without encoding a file"))
-        })?;
-        Ok(CompiledFig {
-            artifact: CompiledFigArtifact {
-                path: cache_rel,
-                sha256: encoded.sha256,
-                bytes_len: artifact_bytes_len(encoded.bytes_len)?,
-                cache_hit: false,
-            },
-            diagnostics,
-        })
+            } => {
+                return Ok(WrittenFig {
+                    artifact,
+                    diagnostics,
+                    unkept: None,
+                });
+            }
+            CacheLookupStep::Miss { unusable } => unusable,
+        };
+        self.prepare_fig_encoder(doc, opts, target)?
+            .write(fs, cache_key, unusable, may_stay_unkept)
     }
 
     fn compile_document_to_fig_bytes(
@@ -777,12 +734,13 @@ impl DesignEngine {
             }
         }
 
-        let FigEncoderInput {
+        let FigEncoder {
             doc,
             assets,
             prepared,
             mut diagnostics,
-        } = self.prepare_fig_encoder_input(doc, opts, target)?;
+            ..
+        } = self.prepare_fig_encoder(doc, opts, target)?;
         let (fig_bytes, export_diagnostics) = compile_fig_with_diagnostics(
             doc.as_ref(),
             assets.as_asset_store(),
@@ -824,12 +782,12 @@ impl DesignEngine {
     }
 
     /// Lays out, themes, bakes and shapes `doc`; keeps only what the encoder reads.
-    fn prepare_fig_encoder_input<'a>(
+    fn prepare_fig_encoder<'a>(
         &self,
         doc: Cow<'a, AkDesignDocument>,
         opts: &CompileFigOptions<'_>,
-        target: &FigCompileTarget,
-    ) -> DesignResult<FigEncoderInput<'a>> {
+        target: &'a FigCompileTarget,
+    ) -> DesignResult<FigEncoder<'a>> {
         let FigCompileTarget {
             fs, limits, budget, ..
         } = target;
@@ -931,11 +889,13 @@ impl DesignEngine {
 
         let rebuilt =
             into_owned_document(doc_to_compile).or_else(|| into_owned_document(source_doc));
-        Ok(FigEncoderInput {
+        Ok(FigEncoder {
             doc: rebuilt.map_or(doc, Cow::Owned),
             assets,
             prepared,
             diagnostics,
+            budget,
+            limits,
         })
     }
 }

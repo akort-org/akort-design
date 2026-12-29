@@ -1,17 +1,18 @@
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, openat, renameat, statat,
+    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, fchmod, flock, fstat, openat, renameat,
+    statat,
 };
 use rustix::io::{Errno, retry_on_intr};
 
 use crate::error::{DesignError, DesignResult};
-use crate::fs::FileDigest;
+use crate::fs::{FileDigest, is_uncapped_project_file};
 use crate::ir::{AssetStream, EditPlan, FilePrecondition, PlannedFileWrite, PlannedStreamSource};
 use crate::limits::{
     DesignLimits, HARD_MAX_PROJECT_FILES, HARD_MAX_PROJECT_TOTAL_BYTES, HARD_MAX_SOURCE_BYTES,
@@ -43,6 +44,50 @@ pub(super) fn generate_tx_id() -> String {
     let pid = std::process::id();
     let seq = TX_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("tx-{nanos:020}-{pid}-{seq:06}")
+}
+
+/// Workspace images and the user's root `.gitignore` do not count toward the project byte total.
+fn is_outside_byte_total(rel_path: &str) -> bool {
+    is_uncapped_project_file(rel_path, false) || is_streamed_asset_path(rel_path)
+}
+
+fn write_new_file_with_mode(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    bytes: &[u8],
+    mode: Mode,
+) -> DesignResult<()> {
+    let exact = Mode::from_raw_mode(mode.bits() & 0o777);
+    let open_mode = Mode::from_raw_mode(exact.bits() | 0o200);
+    let fd = retry_on_intr(|| {
+        openat(
+            dir_fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            open_mode,
+        )
+    })
+    .map_err(io_err)?;
+    let mut file = File::from(fd);
+    file.write_all(bytes)?;
+    retry_on_intr(|| fchmod(file.as_fd(), exact)).map_err(io_err)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn apply_mode_at(dir_fd: BorrowedFd<'_>, name: &str, mode: Mode) -> DesignResult<()> {
+    let exact = Mode::from_raw_mode(mode.bits() & 0o777);
+    let fd = retry_on_intr(|| {
+        openat(
+            dir_fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    })
+    .map_err(io_err)?;
+    retry_on_intr(|| fchmod(fd.as_fd(), exact)).map_err(io_err)?;
+    fsync_fd(fd.as_fd())
 }
 
 fn verify_existing_precondition(
@@ -185,17 +230,31 @@ impl TxManager {
 
         for (pos, item) in prepared_ops.iter().enumerate() {
             let idx_name = item.op.idx.to_string();
-            if let Some(live_len) = item.backup_len {
-                self.stage_live_backup(backups_fd.as_fd(), &idx_name, &item.op, live_len, buf)?;
-            }
-            match item.staged {
-                Some(StagedContent::Bytes(bytes)) => {
+            let live_mode = if let Some(live_len) = item.backup_len {
+                Some(self.stage_live_backup(
+                    backups_fd.as_fd(),
+                    &idx_name,
+                    &item.op,
+                    live_len,
+                    buf,
+                )?)
+            } else {
+                None
+            };
+            match (item.staged, live_mode) {
+                (Some(StagedContent::Bytes(bytes)), Some(mode)) => {
+                    write_new_file_with_mode(staged_fd.as_fd(), &idx_name, bytes, mode)?;
+                }
+                (Some(StagedContent::Bytes(bytes)), None) => {
                     write_new_file_at(staged_fd.as_fd(), &idx_name, bytes)?;
                 }
-                Some(StagedContent::Stream(stream)) => {
+                (Some(StagedContent::Stream(stream)), mode) => {
                     stage_stream(staged_fd.as_fd(), &idx_name, &item.op, stream, buf)?;
+                    if let Some(mode) = mode {
+                        apply_mode_at(staged_fd.as_fd(), &idx_name, mode)?;
+                    }
                 }
-                None => {}
+                (None, _) => {}
             }
             if pos == 0 {
                 hooks.check_failpoint(CommitFailpoint::DuringStaging)?;
@@ -221,13 +280,14 @@ impl TxManager {
         op: &TxManifestOp,
         live_len: u64,
         buf: &mut StreamBuffer,
-    ) -> DesignResult<()> {
-        let Some((fd, _st)) = self.open_live_file_if_exists(&op.rel_path)? else {
+    ) -> DesignResult<Mode> {
+        let Some((fd, st)) = self.open_live_file_if_exists(&op.rel_path)? else {
             return Err(DesignError::Merge(format!(
                 "{} was removed concurrently before its backup was staged",
                 op.rel_path
             )));
         };
+        let live_mode = Mode::from_raw_mode(st.st_mode & 0o777);
         let copied = write_new_stream_at(backups_fd, idx_name, File::from(fd), live_len, buf)?;
         if op.pre_sha256.as_deref() != Some(copied.sha256.as_str()) {
             return Err(DesignError::Merge(format!(
@@ -235,7 +295,8 @@ impl TxManager {
                 op.rel_path
             )));
         }
-        Ok(())
+        apply_mode_at(backups_fd, idx_name, live_mode)?;
+        Ok(live_mode)
     }
 
     pub(super) fn try_acquire_shared_lock(&self) -> DesignResult<Option<LockGuard>> {
@@ -387,7 +448,7 @@ impl TxManager {
         max_bytes: u64,
         buf: &mut StreamBuffer,
     ) -> DesignResult<Option<FileDigest>> {
-        if is_streamed_asset_path(rel_path) {
+        if is_outside_byte_total(rel_path) {
             return self.digest_live_file_if_exists(
                 rel_path,
                 HARD_MAX_PROJECT_TOTAL_BYTES as u64,
@@ -460,10 +521,15 @@ impl TxManager {
         buf: &mut StreamBuffer,
     ) -> DesignResult<PreparedPlan<'a>> {
         let max_files = limits.max_project_files.clamp(1, HARD_MAX_PROJECT_FILES);
-        if plan.writes.len() > max_files {
+        let counted = plan
+            .writes
+            .iter()
+            .filter(|write| !is_uncapped_project_file(&write.rel_path, false));
+        let file_count = counted.count();
+        if file_count > max_files {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_PROJECT_FILES",
-                actual: plan.writes.len() as u64,
+                actual: file_count as u64,
                 max: max_files as u64,
             });
         }
@@ -473,7 +539,7 @@ impl TxManager {
         for write in &plan.writes {
             check_stream_source(write)?;
             let write_len = write.planned_len();
-            if is_streamed_asset_path(&write.rel_path) {
+            if is_outside_byte_total(&write.rel_path) {
                 let max_asset_bytes = HARD_MAX_PROJECT_TOTAL_BYTES as u64;
                 if write_len > max_asset_bytes {
                     return Err(total_bytes_exceeded(write_len, max_asset_bytes));

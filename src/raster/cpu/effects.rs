@@ -33,7 +33,7 @@ mod tent;
 use backdrop::scale_premul;
 pub(crate) use noise::TextureSourceMemo;
 #[cfg(feature = "gpu")]
-pub(crate) use noise::{aligned_texture_source_box, texture_export_disp_mat};
+pub(crate) use noise::{aligned_texture_source_box, texture_canvas_disp_mat};
 pub(super) use tent::{CanvasFrame, TentEffect};
 
 #[derive(Debug, Clone, Copy)]
@@ -74,18 +74,26 @@ impl ShadowSource<'_> {
         (to_px(offset[0]), to_px(offset[1]))
     }
 
-    fn bounds(self) -> Option<[f64; 4]> {
+    fn bounds(self, offset: (f64, f64)) -> Option<[f64; 4]> {
         match self {
-            Self::Path(shape) => shape.place.bounds_of(&shape.outline),
+            Self::Path(shape) => shape
+                .place
+                .moved([offset.0, offset.1])
+                .bounds_of(&shape.outline),
             Self::Boolean(coverage) => {
                 let (x0, y0, x1, y1) = coverage.bounds?;
-                Some([x0, y0, x1, y1].map(f64::from))
+                Some([
+                    f64::from(x0) + offset.0,
+                    f64::from(y0) + offset.1,
+                    f64::from(x1) + offset.0,
+                    f64::from(y1) + offset.1,
+                ])
             }
         }
     }
 
     fn region(self, offset: (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<PixelRegion> {
-        PixelRegion::around(self.bounds()?, offset, pad, cw, ch)
+        PixelRegion::around(self.bounds(offset)?, (0.0, 0.0), pad, cw, ch)
     }
 
     fn rasterize_into(
@@ -123,6 +131,8 @@ pub(super) struct ResolvedBgBlur {
     pub(super) is_rect: bool,
     pub(super) is_upright: bool,
     pub(super) is_in_round_clip: bool,
+    /// See `BgBlurSpec::clip_shadow`.
+    pub(super) clip_shadow: Option<[f32; 4]>,
     /// See `BgBlurSpec::cut`.
     pub(super) cut: Option<EffectSource>,
     /// See `BgBlurSpec::ink`.
@@ -282,8 +292,8 @@ impl CpuTinySkiaBackend<'_> {
         let Some(region) = own.region((0.0, 0.0), 0, target.width(), target.height()) else {
             return Ok(());
         };
-        let mut work = cast.bounds().map_or(region, |b| {
-            let hole = PixelRegion::uncut(b, offset);
+        let mut work = cast.bounds(offset).map_or(region, |b| {
+            let hole = PixelRegion::uncut(b, (0.0, 0.0));
             inner_shadow_region(region, hole, i64::from(spread_px))
         });
         let (ww, wh) = (work.width(), work.height());
@@ -441,7 +451,7 @@ impl CpuTinySkiaBackend<'_> {
         let view = view.shifted(left, top);
         let shown = match blur.cut {
             None => region.localize(blur.shape()),
-            Some(EffectSource::Boolean(id)) => {
+            Some(EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. }) => {
                 let size = (mask.width(), mask.height());
                 let Some(coverage) = self.boolean_coverage(dl, id, view, size)? else {
                     return Ok(None);
@@ -473,18 +483,19 @@ impl CpuTinySkiaBackend<'_> {
         Ok(Some((mask, res)))
     }
 
-    /// The box of the shape: Figma's glass shows nothing that lies beside it.
+    /// The box of the shape plus any canvas-fallback border read; `None` if inactive or off-surface.
     fn background_blur_region(
         &self,
         blur: &ResolvedBgBlur,
         (cw, ch): (u32, u32),
+        pad: i64,
     ) -> Option<PixelRegion> {
         let bounds = blur.place.bounds_of(&blur.path)?;
-        let region = PixelRegion::around(bounds, (0.0, 0.0), 0, cw, ch);
+        let region = PixelRegion::around(bounds, (0.0, 0.0), pad, cw, ch);
         region.filter(|_| self.blurs_backdrop(blur))
     }
 
-    /// The innermost surface with every blur applied, over the union of their regions; `None` without an effect.
+    /// The innermost surface with every blur applied, over the union of their read regions; `None` without an effect.
     fn surface_under_glass(
         &mut self,
         dl: &DisplayList,
@@ -493,9 +504,21 @@ impl CpuTinySkiaBackend<'_> {
         node: (usize, bool),
     ) -> DesignResult<Option<(PixelRegion, Pixmap, MemoryReservation)>> {
         let size = surfaces.size();
+        let viewport = surfaces.view().canvas_viewport();
+        let pad_of = |blur: &ResolvedBgBlur| {
+            crate::raster::effects::bg_blur_canvas_read_pad_px(
+                self.look.kernel,
+                self.eff_scale,
+                viewport,
+                blur.transform,
+                blur.path.bounds,
+                blur.radius,
+                blur.progressive,
+            )
+        };
         let regions = blurs
             .iter()
-            .filter_map(|blur| self.background_blur_region(blur, size));
+            .filter_map(|blur| self.background_blur_region(blur, size, pad_of(blur)));
         let Some(whole) = regions.reduce(PixelRegion::union) else {
             return Ok(None);
         };
@@ -507,7 +530,7 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(None);
         };
         for blur in blurs {
-            if self.background_blur_region(blur, size).is_none() {
+            if self.background_blur_region(blur, size, 0).is_none() {
                 continue;
             }
             let scratch = Some((&pixmap, whole));
@@ -534,11 +557,12 @@ impl CpuTinySkiaBackend<'_> {
         layer: &Pixmap,
         (blurs, below): (&[ResolvedBgBlur], usize),
         opacity: f32,
+        blend_mode: BlendMode,
     ) -> DesignResult<()> {
         let glass = self.surface_under_glass(dl, surfaces, blurs, (below, true))?;
         let (target, clip) = surfaces.target_and_clip();
         let Some((region, glass, _glass_res)) = glass else {
-            let look = (opacity, BlendMode::Normal, self.rounding);
+            let look = (opacity, blend_mode, self.rounding);
             paint::composite_layer(target, layer, [0; 2], look, clip);
             return Ok(());
         };

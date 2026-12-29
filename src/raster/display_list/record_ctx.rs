@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use tiny_skia::Path;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, FontFaceData, GradientStop,
-    ImageScaleMode, MaskKind, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, PatternPaint,
-    PreparedRenderData, PreservedFigData, ResolvedView, Transform2D, UnknownPaintRaw, WireGuid,
+    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, EmojiSource, FontFaceData,
+    GradientStop, ImageScaleMode, MaskKind, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind,
+    PatternPaint, PreparedRenderData, PreservedFigData, ResolvedView, Transform2D, UnknownPaintRaw,
+    WireGuid,
 };
 use crate::kiwi::{
     KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema,
@@ -38,6 +40,8 @@ pub(crate) struct RecordInputs<'a> {
     pub(crate) cosmic_shaper: Option<&'a crate::text_icons::CosmicTextShaper>,
     pub(crate) limits: DesignLimits,
     pub(crate) budget: RequestMemoryBudget,
+    pub(crate) emoji: EmojiSource,
+    pub(crate) font_dirs: &'a [PathBuf],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +133,8 @@ pub(crate) struct RecordContext<'a> {
     pub(crate) cosmic_shaper: Option<&'a crate::text_icons::CosmicTextShaper>,
     pub(crate) limits: DesignLimits,
     pub(crate) budget: RequestMemoryBudget,
+    pub(crate) emoji: EmojiSource,
+    pub(crate) font_dirs: &'a [PathBuf],
     pub(crate) builder: DisplayListBuilder,
     notes: NodeNotes<'a>,
     /// The sources of the patterns being recorded, outermost first.
@@ -183,6 +189,8 @@ impl<'a> RecordContext<'a> {
             cosmic_shaper: inputs.cosmic_shaper,
             limits: inputs.limits,
             budget: inputs.budget,
+            emoji: inputs.emoji,
+            font_dirs: inputs.font_dirs,
             builder,
             notes,
             pattern_sources: Vec::new(),
@@ -278,6 +286,8 @@ impl<'a> RecordContext<'a> {
             cosmic_shaper: self.cosmic_shaper,
             limits: self.limits,
             budget: self.budget.clone(),
+            emoji: self.emoji.clone(),
+            font_dirs: self.font_dirs,
         }
     }
 

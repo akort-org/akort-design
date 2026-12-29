@@ -148,7 +148,7 @@ impl CpuTinySkiaBackend<'_> {
             .map_err(|error| DesignError::Render(error.to_string()))?;
         let (width, height) = (target.width(), target.height());
         let around = |bounds, pad| PixelRegion::around(bounds, (0.0, 0.0), pad, width, height);
-        let own_bounds = own.and_then(ShadowSource::bounds);
+        let own_bounds = own.and_then(|src| src.bounds((0.0, 0.0)));
         let bounds = match effect.kind {
             TentKind::Drop => Some(effect.reach),
             TentKind::Inner => own_bounds,

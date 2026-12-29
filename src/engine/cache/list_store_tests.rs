@@ -26,7 +26,7 @@ use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, ResolvedPaint,
 };
-use crate::raster::exact::noise_field::{with_noise_and_texture_enabled, with_seed_numbers};
+use crate::raster::exact::noise_field::with_noise_and_texture_enabled;
 use crate::raster::frame::FrameHead;
 
 const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-payload-for-cache-test";
@@ -523,7 +523,7 @@ fn list_store_reports_corrupt_for_flipped_byte_and_wrong_key_and_unavailable_for
 }
 
 #[test]
-fn list_store_bypasses_cache_on_noise_seed_override_missing_identity_and_file_in_place_of_dir() {
+fn list_store_bypasses_cache_on_noise_override_missing_identity_and_file_in_place_of_dir() {
     let ws = TestWorkspace::new([0x77; 32]);
 
     with_noise_and_texture_enabled(true, || {
@@ -532,19 +532,9 @@ fn list_store_bypasses_cache_on_noise_seed_override_missing_identity_and_file_in
             StoreOutcome::Unavailable(d) if d.code == DIAG_CACHE_UNAVAILABLE
         ));
         assert!(matches!(
-            lookup_list_entry(&ws.jail, &ws.key, &ws.req_budget, &ws.meta_budget),
-            LookupOutcome::Unavailable(d) if d.code == DIAG_CACHE_UNAVAILABLE
-        ));
-    });
-    assert!(!ws.dir.path().join(list_entry_rel_path(&ws.key)).exists());
-
-    with_seed_numbers(&[(0, 0, [1.0, 2.0, 3.0])], || {
-        assert!(matches!(
-            store_list_entry(&ws.jail, &ws.entry),
-            StoreOutcome::Unavailable(d) if d.code == DIAG_CACHE_UNAVAILABLE
-        ));
-        assert!(matches!(
-            lookup_list_entry(&ws.jail, &ws.key, &ws.req_budget, &ws.meta_budget),
+            lookup_list_entry(&ws.jail, &ws.key, &ws.req_budget, &ws.meta_budget, || Ok(
+                "emoji-v1".to_owned()
+            )),
             LookupOutcome::Unavailable(d) if d.code == DIAG_CACHE_UNAVAILABLE
         ));
     });
@@ -577,7 +567,9 @@ fn list_store_bypasses_cache_on_noise_seed_override_missing_identity_and_file_in
     std::fs::create_dir_all(ws.dir.path().join(".akort/design-cache")).unwrap();
     std::fs::write(ws.dir.path().join(LIST_CACHE_DIR), b"blocking file").unwrap();
     assert!(matches!(
-        lookup_list_entry(&ws.jail, &ws.key, &ws.req_budget, &ws.meta_budget),
+        lookup_list_entry(&ws.jail, &ws.key, &ws.req_budget, &ws.meta_budget, || Ok(
+                "emoji-v1".to_owned()
+            )),
         LookupOutcome::Unavailable(d) if d.code == DIAG_CACHE_UNAVAILABLE
     ));
     assert!(matches!(

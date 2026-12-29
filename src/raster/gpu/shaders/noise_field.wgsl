@@ -25,8 +25,8 @@ struct NoiseUniform {
 @group(0) @binding(1) var src_msaa: texture_multisampled_2d<f32>;
 
 fn noise_luminance(r: f32, g: f32, b: f32) -> f32 {
-    let rg = unfused1(unfused1(0.2126 * r) + unfused1(0.7152 * g));
-    return unfused1(rg + unfused1(0.0722 * b));
+    let rg = unfused1(unfused1(0.213 * r) + unfused1(0.715 * g));
+    return unfused1(rg + unfused1(0.072 * b));
 }
 
 fn perlin_3oct_rgb(u_in: f32, v_in: f32) -> vec3<f32> {
@@ -97,7 +97,7 @@ fn eval_noise_color(uu: f32, vv: f32) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let na = unfused1(0.5 + perlin_3oct_alpha(uu, vv));
-    if na < threshold {
+    if abs(na) < threshold {
         if u.opacity <= 0.0 {
             return vec4<f32>(0.0);
         }

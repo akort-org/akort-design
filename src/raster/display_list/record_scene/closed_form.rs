@@ -23,7 +23,7 @@ const SQUARE_RADIUS: f32 = 1e-4;
 /// Units by which four equal radii may differ.
 const RADIUS_SLACK: f32 = 1e-3;
 /// Units by which a child may come closer to a side than the radius.
-const GAP_SLACK: f32 = 1e-2;
+pub(super) const GAP_SLACK: f32 = 1e-2;
 /// Skew that rounding leaves in the transform of an upright node.
 const SKEW_SLACK: f32 = 1e-6;
 /// The same for a turned node, relative to its scale.
@@ -35,6 +35,8 @@ pub(super) enum Content {
     NoneShown,
     /// With the least distance of the box of a child from a side of the node.
     WithinOutline(f32),
+    /// Two or more direct children whose shown ones are all clipping frames within the node's box.
+    ClippedChildren,
     BeyondOutline,
 }
 
@@ -141,6 +143,8 @@ pub(super) fn closed_form_rect(
             // Open: gaps between a quarter of the radius, which is raster, and all of it.
             Content::WithinOutline(gap) if is_drop => !has_stroke && gap + GAP_SLACK >= radius,
             Content::WithinOutline(_) => !has_stroke && radius == 0.0,
+            // Read from Figma's D4-chips, C6-chips, and material3 59573:1188/1233.
+            Content::ClippedChildren => !has_stroke,
             Content::BeyondOutline => false,
         };
         if !is_closed {
@@ -307,8 +311,12 @@ pub(super) fn lone_child_shape(
     let Some(form) = form else {
         return Ok(None);
     };
-    let recorded = ShapePath::build(ctx, node, size[0], size[1])?.recorded(ctx)?;
-    Ok(recorded.map(|(path, fill_rule)| EffectSource::RoundRect {
+    let Some((path, fill_rule)) = ShapePath::build(ctx, node, size[0], size[1])?.recorded(ctx)?
+    else {
+        return Ok(None);
+    };
+    super::fading::note_fading_image(ctx, node, path, (size, transform))?;
+    Ok(Some(EffectSource::RoundRect {
         path,
         rect: form.rect,
         radius: form.radius,

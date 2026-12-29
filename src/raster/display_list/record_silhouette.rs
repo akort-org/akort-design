@@ -145,6 +145,11 @@ impl Part {
         let data = builder.path(path).filter(|data| !data.is_empty())?;
         let [x0, y0, x1, y1] = data.bounds;
         let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let convex = if builder.has_fading_fill(path) {
+            None
+        } else {
+            Convex::of(data, fill_rule, &transform)
+        };
         Some(Self {
             expr: BooleanExpr::Leaf {
                 path,
@@ -152,7 +157,7 @@ impl Part {
                 transform,
             },
             bounds: PathData::compute_bounds(&corners.map(|corner| to_scene(&transform, corner))),
-            convex: Convex::of(data, fill_rule, &transform),
+            convex,
         })
     }
 
@@ -319,9 +324,10 @@ fn union_of(builder: &mut DisplayListBuilder, parts: Vec<Part>) -> DesignResult<
         let is_plain = matches!(
             part.expr,
             BooleanExpr::Leaf {
+                path,
                 fill_rule: PathFillRule::NonZero,
                 ..
-            }
+            } if !builder.has_fading_fill(path)
         );
         if !is_plain {
             operands.push(part);
@@ -505,7 +511,9 @@ pub(super) fn box_of_silhouette(
         | EffectSource::SpreadPath {
             path, transform, ..
         } => leaf(path, &transform),
-        EffectSource::Boolean(id) => of(builder.boolean(id)?, &leaf),
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
+            of(builder.boolean(id)?, &leaf)
+        }
     }
 }
 

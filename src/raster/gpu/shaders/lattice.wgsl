@@ -14,6 +14,8 @@ struct LatticeUniform {
     color: vec4<f32>, // premultiplied; the ink of an inner shadow, whose cells are its light
     shown: vec4<i32>, // `SampleBox` in raster/exact/resolve.rs
     is_export: u32,
+    has_cutout: u32,
+    cutout_offset: u32,
 }
 
 // Byte layout frozen by `upload_tables` in replay_effects/lattice.rs.
@@ -79,10 +81,24 @@ fn evaluate(texel: vec2<i32>, s: u32) -> vec4<f32> {
     return sampled(sum, u.is_export);
 }
 
-fn is_cut(pixel: vec2<i32>, s: u32) -> bool {
+fn cutout_allows_cut(texel: vec2<i32>, s: u32) -> bool {
+    if u.has_cutout == 0u {
+        return true;
+    }
+    let at = vec2<u32>(texel - u.first);
+    let idx = at.y * u.columns + at.x;
+    let word = cells[u.cutout_offset + (idx >> 3u)];
+    let shift = (idx & 7u) * 4u + s;
+    return ((word >> shift) & 1u) != 0u;
+}
+
+fn is_cut(pixel: vec2<i32>, texel: vec2<i32>, s: u32) -> bool {
     let at = pixel - u.own_corner;
     let inside = all(at >= vec2<i32>(0)) && all(at < vec2<i32>(textureDimensions(own)));
     let is_own = u.own_use != 0u && inside && textureLoad(own, at, s).r >= 0.5;
+    if u.own_use == 1u && is_own {
+        return cutout_allows_cut(texel, s);
+    }
     return select(is_own, !is_own, u.own_use == 2u);
 }
 
@@ -99,7 +115,7 @@ fn fs_lattice(
     let color = evaluate(texel, s);
     // The cells of an inner shadow hold the light in the node.
     let shows = select(color.a > 0.0, color.a < FULL_ALPHA, u.is_inner != 0u);
-    if !shows || is_cut(vec2<i32>(pos.xy), s) {
+    if !shows || is_cut(vec2<i32>(pos.xy), texel, s) {
         discard;
     }
     let noise = noise_at(noise_tile, texel);

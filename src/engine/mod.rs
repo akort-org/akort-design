@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -61,8 +61,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
 use crate::ir::{
     AkDesignDocument, BlurLook, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact, DiffOptions,
-    DiffReport, FigmaRounding, PixelDiffReport, RenderBackend, ResolvedRenderBackend, ResolvedView,
-    RgbaImage, ThemeOverlay, ViewportSpec,
+    DiffReport, EmojiSource, FigmaRounding, PixelDiffReport, RenderBackend, ResolvedRenderBackend,
+    ResolvedView, RgbaImage, ThemeOverlay, ViewportSpec,
 };
 use crate::limits::{
     DEFAULT_MAX_MATRIX, DesignLimits, MAX_PEAK_REQUEST_BYTES, MemoryReservation,
@@ -90,6 +90,10 @@ pub struct DesignEngineConfig {
     pub max_matrix: usize,
     /// Whether `akdesign.toml` `[limits]` may raise limits up to hard ceilings when caller limits are at or above defaults (default `true`).
     pub allow_manifest_limits: bool,
+    /// Extra font directories searched ahead of `OPENPENCIL_FONT_DIRS`.
+    pub font_dirs: Vec<PathBuf>,
+    /// Default color emoji font source for renders (`EmojiSource::Auto` by default).
+    pub emoji: EmojiSource,
 }
 
 impl Default for DesignEngineConfig {
@@ -98,6 +102,8 @@ impl Default for DesignEngineConfig {
             limits: DesignLimits::default(),
             max_matrix: DEFAULT_MAX_MATRIX,
             allow_manifest_limits: true,
+            font_dirs: Vec::new(),
+            emoji: EmojiSource::Auto,
         }
     }
 }
@@ -147,6 +153,9 @@ pub struct RenderRequest {
     /// Whether the display-list cache may be used ([`ListCacheMode::ReadWrite`] by default).
     #[serde(default)]
     pub list_cache: ListCacheMode,
+    /// Optional per-render color emoji font override (`None` inherits [`DesignEngineConfig::emoji`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<EmojiSource>,
 }
 
 impl RenderRequest {
@@ -168,6 +177,7 @@ impl Default for RenderRequest {
             rounding: FigmaRounding::DEFAULT,
             look: BlurLook::DEFAULT,
             list_cache: ListCacheMode::ReadWrite,
+            emoji: None,
         }
     }
 }
@@ -349,10 +359,11 @@ impl DesignEngine {
         let fs = JailedFs::new_with_limits(root, config.limits)?;
         let tx = TxManager::new(root)?;
         cache::list_key::init_build_identity_for_engine();
+        let shaper = CosmicTextShaper::with_extra_font_dirs(&config.font_dirs);
         Ok(Self {
             fs,
             tx,
-            shaper: CosmicTextShaper::with_font_dirs(),
+            shaper,
             icons: LucideIconResolver::new(),
             config,
         })
@@ -380,10 +391,11 @@ impl DesignEngine {
         let fs = JailedFs::from_root_fd(root_display.clone(), root_fd)?.with_limits(config.limits);
         let tx = TxManager::from_root_fd_with_display(root_display, tx_fd)?;
         cache::list_key::init_build_identity_for_engine();
+        let shaper = CosmicTextShaper::with_extra_font_dirs(&config.font_dirs);
         Ok(Self {
             fs,
             tx,
-            shaper: CosmicTextShaper::with_font_dirs(),
+            shaper,
             icons: LucideIconResolver::new(),
             config,
         })

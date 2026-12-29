@@ -14,7 +14,6 @@ use crate::kiwi::convert::{MAX_VERIFIED_IMAGE_BYTES, open_stored_images};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::codec::ListDecodeError;
 use crate::raster::exact::noise_field::has_test_override;
-use crate::text_icons::emoji::installed_emoji_fingerprint;
 
 pub(crate) const LIST_CACHE_DIR: &str = ".akort/design-cache/dl";
 pub(crate) const CACHE_GITIGNORE_PATH: &str = ".akort/design-cache/.gitignore";
@@ -107,6 +106,7 @@ pub(crate) fn lookup_list_entry(
     key: &[u8; 32],
     request_budget: &RequestMemoryBudget,
     metadata_budget: &RequestMemoryBudget,
+    emoji_fingerprint: impl FnOnce() -> DesignResult<String>,
 ) -> LookupOutcome {
     lookup_list_entry_with(
         fs,
@@ -114,7 +114,7 @@ pub(crate) fn lookup_list_entry(
         request_budget,
         metadata_budget,
         build_identity(),
-        installed_emoji_fingerprint,
+        emoji_fingerprint,
     )
 }
 
@@ -128,9 +128,7 @@ pub(crate) fn lookup_list_entry_with(
     emoji_fingerprint: impl FnOnce() -> DesignResult<String>,
 ) -> LookupOutcome {
     if has_test_override() {
-        return LookupOutcome::Unavailable(cache_unavailable_diag(
-            "noise or seed test override is active",
-        ));
+        return LookupOutcome::Unavailable(cache_unavailable_diag("noise test override is active"));
     }
     if let Err(reason) = program_identity {
         return LookupOutcome::Unavailable(cache_unavailable_diag(reason));
@@ -287,9 +285,7 @@ pub(crate) fn store_list_entry_with(
     now_nanos: i128,
 ) -> StoreOutcome {
     if has_test_override() {
-        return StoreOutcome::Unavailable(cache_unavailable_diag(
-            "noise or seed test override is active",
-        ));
+        return StoreOutcome::Unavailable(cache_unavailable_diag("noise test override is active"));
     }
     if let Err(reason) = program_identity {
         return StoreOutcome::Unavailable(cache_unavailable_diag(reason));

@@ -25,6 +25,7 @@ use super::passes::{
     size_of_texture, upload_uniform, view_of,
 };
 use super::picture::SceneView;
+use super::refract_mask::{OutlineMaskPlan, blur_mask_tile};
 use crate::error::DesignResult;
 use crate::raster::display_list::{DisplayList, EffectSource, GlassSpec};
 use crate::raster::exact::glass::{GlassLattice, GlassTentTap, GlassTransform};
@@ -33,19 +34,21 @@ use crate::raster::exact::{FigmaRounding, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS}
 use crate::raster::layer_bounds::Toucher;
 
 const SAMPLE_CANVAS_UNIFORM_BYTES: usize = 16;
-const BLUR_UNIFORM_BYTES: usize = 48;
+pub(super) const BLUR_UNIFORM_BYTES: usize = 48;
 const TAP_BYTES: usize = 16;
-const REFRACT_UNIFORM_BYTES: usize = 160;
+const REFRACT_UNIFORM_BYTES: usize = 192;
 const COORD_RECORD_BYTES: usize = 4 * PASS_COUNT;
 
 #[derive(Debug)]
 pub struct RefractPipelines {
     sample_layout: wgpu::BindGroupLayout,
     sample_canvas: wgpu::RenderPipeline,
-    blur_layout: wgpu::BindGroupLayout,
+    pub(super) blur_layout: wgpu::BindGroupLayout,
     blur_h_pass: wgpu::RenderPipeline,
     blur_h_all: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
+    pub(super) mask_blur_h_pass: wgpu::RenderPipeline,
+    pub(super) mask_blur_v: wgpu::RenderPipeline,
     refract_layout: wgpu::BindGroupLayout,
     show: ClipPair<wgpu::RenderPipeline>,
 }
@@ -106,9 +109,22 @@ impl RefractPipelines {
             "fs_glass_blur_v",
             Target::msaa(COLOR_FORMAT),
         );
+        let mask_blur_h_pass = blur_prog.pipeline(
+            device,
+            "glass_mask_blur_h_pass_4x",
+            "fs_glass_mask_blur_h_pass",
+            Target::msaa(COLOR_FORMAT),
+        );
+        let mask_blur_v = blur_prog.pipeline(
+            device,
+            "glass_mask_blur_v_4x",
+            "fs_glass_mask_blur_v",
+            Target::msaa(COLOR_FORMAT),
+        );
 
         let refract_types = [
             uniform_type(REFRACT_UNIFORM_BYTES, false),
+            texture_type(float, true),
             texture_type(float, true),
             texture_type(float, true),
         ];
@@ -127,6 +143,8 @@ impl RefractPipelines {
             blur_h_pass,
             blur_h_all,
             blur_v,
+            mask_blur_h_pass,
+            mask_blur_v,
             refract_layout,
             show,
         }
@@ -194,6 +212,7 @@ pub fn apply_glass(
     let max_disp = spec
         .params
         .max_displacement_canvas_axes(lattice, xform.fwd_linear);
+    let mask_plan = OutlineMaskPlan::build(session, dl, spec, xform.fwd_linear)?;
 
     let redrawn = if layers.is_blurred() {
         None
@@ -224,11 +243,19 @@ pub fn apply_glass(
     let tile_side = TILE_TEXELS as i32;
     let tiles_x = GlassLattice::tile_range(root_seen[0].clone());
     let tiles_y = GlassLattice::tile_range(root_seen[1].clone());
-    let loads = if spec.params.safe_dispersion() == 0.0 {
+    let base_loads = if spec.params.safe_dispersion() == 0.0 {
         (5_u64, 29_u64)
     } else {
         (77_u64, 101_u64)
     };
+    let mask_extra = if mask_plan.is_some() {
+        let disp_taps = u64::from(spec.params.safe_refraction() != 0.0) * 4;
+        let bevel_taps = u64::from(spec.params.safe_bevel() > 0.0);
+        4_u64 * (4 + disp_taps + bevel_taps)
+    } else {
+        0_u64
+    };
+    let loads = (base_loads.0 + mask_extra, base_loads.1 + mask_extra);
 
     for ty in tiles_y {
         let y_lo = root_seen[1].start.max(ty * tile_side);
@@ -254,6 +281,10 @@ pub fn apply_glass(
             if cell_x.is_empty() || pic_x.is_empty() {
                 continue;
             }
+            let mask_tile = match mask_plan.as_ref() {
+                Some(plan) => blur_mask_tile(session, plan, [tx, ty], x_lo..x_hi, y_lo..y_hi)?,
+                None => None,
+            };
             let blurred = blur_tile(
                 session,
                 redrawn.as_ref(),
@@ -272,12 +303,17 @@ pub fn apply_glass(
                 min: [i64::from(x_lo - origin[0]), i64::from(y_lo - origin[1])],
                 max: [i64::from(x_hi - origin[0]), i64::from(y_hi - origin[1])],
             };
+            let mask_info = mask_tile
+                .as_ref()
+                .zip(mask_plan.as_ref())
+                .map(|(mt, plan)| (mt.origin, mt.size, plan.lattice));
             let uniform = upload_refract_uniform(
                 session,
                 origin,
                 [tx, ty],
                 [cell_x.start, cell_y.start],
                 [cell_x.len() as i32, cell_y.len() as i32],
+                mask_info,
                 xform,
                 spec.params,
                 lattice,
@@ -292,18 +328,26 @@ pub fn apply_glass(
                 &pipes.show,
                 |session, backdrop| {
                     let bv = view_of(&blurred);
-                    let inputs = [uniform.binding(), View(&bv), View(backdrop)];
+                    let mv = mask_tile.as_ref().map(|mt| view_of(&mt.texture));
+                    let mask_view = mv.as_ref().unwrap_or(&bv);
+                    let inputs = [
+                        uniform.binding(),
+                        View(&bv),
+                        View(backdrop),
+                        View(mask_view),
+                    ];
                     bind_group(session, &session.pipes.refract.refract_layout, &inputs)
                 },
             )?;
             drop(blurred);
+            drop(mask_tile);
         }
     }
     Ok(())
 }
 
 /// Power-of-two bucket `>= side` (minimum 32), capped at `max_side`, so successive tiles reuse pooled textures immediately.
-fn tile_bucket(side: u32, max_side: u32) -> u32 {
+pub(super) fn tile_bucket(side: u32, max_side: u32) -> u32 {
     side.max(32).next_power_of_two().min(max_side)
 }
 
@@ -358,7 +402,7 @@ fn glass_redrawn(
     Ok(Some(backdrop))
 }
 
-fn upload_taps(
+pub(super) fn upload_taps(
     session: &mut GpuReplaySession<'_>,
     taps: &[GlassTentTap],
 ) -> DesignResult<UploadSlice> {
@@ -705,12 +749,24 @@ fn upload_refract_uniform(
     tile: [i32; 2],
     cell_origin: [i32; 2],
     cell_size: [i32; 2],
+    mask_info: Option<([i32; 2], [i32; 2], GlassLattice)>,
     xform: GlassTransform,
     params: crate::raster::exact::glass::GlassParams,
     lattice: GlassLattice,
     opacity: f32,
 ) -> DesignResult<UploadSlice> {
     let is_export = u32::from(session.rounding == FigmaRounding::Export);
+    let is_outline = u32::from(mask_info.is_some());
+    let (mask_origin, mask_size, mask_inv_h, mask_half, mask_max_step) = match mask_info {
+        Some((mo, ms, ml)) => (
+            mo,
+            ms,
+            ml.inv_cell_size_f32(),
+            ml.half_n_minus_half(),
+            ml.max_mask_step_f32(),
+        ),
+        None => ([0, 0], [0, 0], 0.0, 0.0, 0.0),
+    };
     let light_dir = params.light_dir_local(xform.fwd_linear);
     let radii = params.effective_radii();
     upload_uniform(session, REFRACT_UNIFORM_BYTES, |out| {
@@ -722,6 +778,10 @@ fn upload_refract_uniform(
         out.write_i32(cell_origin[1])?;
         out.write_i32(cell_size[0])?;
         out.write_i32(cell_size[1])?;
+        out.write_i32(mask_origin[0])?;
+        out.write_i32(mask_origin[1])?;
+        out.write_i32(mask_size[0])?;
+        out.write_i32(mask_size[1])?;
         for v in [
             xform.inv_row0[0],
             xform.inv_row0[1],
@@ -751,9 +811,13 @@ fn upload_refract_uniform(
             lattice.half_n_minus_half(),
             params.safe_reflection(),
             opacity,
+            mask_inv_h,
+            mask_half,
+            mask_max_step,
+            0.0,
         ] {
             out.write_f32(v)?;
         }
-        out.write_vec4_u32([is_export, 0, 0, 0])
+        out.write_vec4_u32([is_export, is_outline, 0, 0])
     })
 }

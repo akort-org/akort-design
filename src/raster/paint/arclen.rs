@@ -8,7 +8,6 @@ use crate::error::{DesignError, DesignResult};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
 const CHORD_STEPS: usize = 32;
-const BOUNDARY_EPS: f64 = 1e-12;
 const DEG_LEN_EPS: f64 = 1e-9;
 
 /// Whether `v` stays finite after narrowing to `f32` for `tiny_skia::PathBuilder`.
@@ -211,22 +210,14 @@ pub(super) fn prepare_chord_contours(
     Ok((out, reservation))
 }
 
-/// Evaluates `(point, left_unit_normal)` at arc length `s`; corners take outgoing normal when `prefer_outgoing`.
-pub(super) fn sample_chord_contour(
-    segs: &[ChordSeg],
-    s: f64,
-    prefer_outgoing: bool,
-) -> (Point, Vec2) {
+/// Evaluates `(point, left_unit_normal)` at arc length `s` using literal `s <= seg.end` segment lookup.
+pub(super) fn sample_chord_contour(segs: &[ChordSeg], s: f64) -> (Point, Vec2) {
     let last_idx = segs.len() - 1;
     let total = segs[last_idx].s_start + segs[last_idx].len;
     let sv = s.clamp(0.0, total);
-    let idx = if prefer_outgoing {
-        segs.partition_point(|seg| seg.s_start + seg.len <= sv + BOUNDARY_EPS)
-            .min(last_idx)
-    } else {
-        segs.partition_point(|seg| seg.s_start + seg.len < sv - BOUNDARY_EPS)
-            .min(last_idx)
-    };
+    let idx = segs
+        .partition_point(|seg| seg.s_start + seg.len < sv)
+        .min(last_idx);
     let seg = &segs[idx];
     seg.sample_local(sv - seg.s_start)
 }

@@ -514,3 +514,94 @@ fn an_empty_boolean_inside_a_boolean_is_empty_and_not_unknown() {
         assert!(!unknown, "{op:?}: {codes:?}");
     }
 }
+
+#[test]
+fn vector_mask_svg_diagnostic_names_only_present_extras_including_texture() {
+    use crate::ir::{Effect, EffectKind, PropertyValue, UnknownEffectRaw};
+
+    let svg_mask_messages = |mut mask: NodeRecord| -> Vec<String> {
+        (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Vector));
+        let mut content = node("red", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
+        content.fills = vec![red()];
+        let root = node(
+            "root",
+            NodeKind::Frame,
+            [0.0, 0.0, 40.0, 40.0],
+            &["mask", "red"],
+        );
+        let doc = AkDesignDocument {
+            nodes: [root, mask, content]
+                .into_iter()
+                .map(|n| (n.id.clone(), n))
+                .collect(),
+            ..AkDesignDocument::default()
+        };
+        let (resolved, id) = (ResolvedView::default(), NodeId::new("root"));
+        let (shaper, icons) = (CosmicTextShaper::new(), LucideIconResolver::new());
+        let svg = export_svg_with_budget(
+            &doc,
+            &id,
+            &resolved,
+            &EmptyAssets,
+            &shaper,
+            &icons,
+            &RequestMemoryBudget::default(),
+        )
+        .unwrap();
+        svg.diagnostics
+            .into_iter()
+            .filter(|d| d.code == "VectorMaskStrokeIgnored")
+            .map(|d| d.message)
+            .collect()
+    };
+
+    // Unclipped texture alone: must name texture and must NOT claim strokes, shadows or blur.
+    let mut tex_fields = BTreeMap::new();
+    tex_fields.insert("radius".to_owned(), PropertyValue::Float(6.0));
+    tex_fields.insert("clipToShape".to_owned(), PropertyValue::Bool(false));
+    let mut tex_mask = node("mask", NodeKind::Rectangle, [8.0, 8.0, 24.0, 24.0], &[]);
+    tex_mask.fills = vec![red()];
+    tex_mask.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "GRAIN".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(tex_fields)),
+        },
+    });
+    let tex_msgs = svg_mask_messages(tex_mask);
+    assert_eq!(tex_msgs.len(), 1, "expected 1 diagnostic, got {tex_msgs:?}");
+    assert!(
+        tex_msgs[0].contains("texture")
+            && !tex_msgs[0].contains("stroke")
+            && !tex_msgs[0].contains("shadow")
+            && !tex_msgs[0].contains("blur"),
+        "unexpected texture-only mask message: {:?}",
+        tex_msgs[0]
+    );
+
+    // Stroke + layer blur: must name strokes and blur, NOT shadows or texture.
+    let mut sb_mask = node("mask", NodeKind::Rectangle, [8.0, 8.0, 24.0, 24.0], &[]);
+    sb_mask.fills = vec![red()];
+    sb_mask.strokes.push(Stroke {
+        paint: red(),
+        weight: 4.0,
+        align: crate::ir::StrokeAlign::Outside,
+        ..Stroke::default()
+    });
+    sb_mask.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 4.0 },
+    });
+    let sb_msgs = svg_mask_messages(sb_mask);
+    assert_eq!(sb_msgs.len(), 1, "expected 1 diagnostic, got {sb_msgs:?}");
+    assert!(
+        sb_msgs[0].contains("strokes")
+            && sb_msgs[0].contains("blur")
+            && !sb_msgs[0].contains("shadow")
+            && !sb_msgs[0].contains("texture"),
+        "unexpected stroke+blur mask message: {:?}",
+        sb_msgs[0]
+    );
+}

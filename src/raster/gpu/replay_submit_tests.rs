@@ -146,6 +146,7 @@ fn heavy_bg_blur_dl(size: [u32; 2]) -> DisplayList {
             radius: 32.0,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         },
@@ -239,6 +240,7 @@ fn heavy_glass_dl(size: [u32; 2]) -> DisplayList {
                 bevel: 0.2,
                 reflection: 0.2,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -490,6 +492,7 @@ fn redrawn_glass_frost512_splits_within_submit_cap_and_matches_cpu() {
                 bevel: 0.0,
                 reflection: 50.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -517,4 +520,69 @@ fn redrawn_glass_frost512_splits_within_submit_cap_and_matches_cpu() {
     );
     let cpu_px = cpu_2x_rgba(&dl, tgt, &assets);
     assert_eq!(gpu_px, cpu_px, "strip-split redrawn glass GPU != CPU");
+}
+
+#[test]
+fn noise_2048_layer_splits_into_bounded_submissions_for_real_sine_work() {
+    let Some(mut rig) =
+        Rig::new("noise_2048_layer_splits_into_bounded_submissions_for_real_sine_work")
+    else {
+        return;
+    };
+    rig.budget = RequestMemoryBudget::new(256 * MIB);
+    let size = [2048, 2048];
+    let tgt = target(size, 1.0);
+    let budget = RequestMemoryBudget::new(64 * MIB);
+    let mut b = DisplayListBuilder::new(
+        [0.0, 0.0, size[0] as f32, size[1] as f32],
+        Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget,
+    )
+    .unwrap();
+    let panel = rect(&mut b, [0.0, 0.0, size[0] as f32, size[1] as f32]);
+    b.push_cmd(PaintCmd::PushIsolatedLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        layer_blur_radius: None,
+        bg_blurs: Vec::new(),
+        bounds_hint: None,
+    })
+    .unwrap();
+    b.push_cmd(fill_rgb(panel, ColorRgba::new(0.2, 0.4, 0.7, 1.0)))
+        .unwrap();
+    b.push_cmd(PaintCmd::ApplyNoise {
+        spec: NoiseSpec {
+            kind: NoiseKind::Monotone,
+            transform: Transform2D::identity(),
+            node_size: [size[0] as f32, size[1] as f32],
+            noise_size: [8.0, 8.0],
+            density: 0.5,
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            secondary_color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            seed: 0,
+        },
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    let dl = b.finish();
+
+    let _ = rig.ctx.submissions().take_max_texels();
+    let before = rig.ctx.submissions().submitted();
+    let mut diags = Vec::new();
+    let (gpu_px, _) =
+        render_display_list_to_rgba_blocking(rig.resources(), &dl, tgt, &mut diags).unwrap();
+    let submits = rig.ctx.submissions().submitted() - before;
+    let max_texels = rig.ctx.submissions().take_max_texels();
+    assert_eq!(gpu_px.len(), (size[0] * size[1] * 4) as usize);
+    assert!(
+        max_texels <= MAX_SUBMIT_TEXEL_OPS,
+        "2048x2048 noise exceeded MAX_SUBMIT_TEXEL_OPS: {max_texels} > {MAX_SUBMIT_TEXEL_OPS}"
+    );
+    // 2048x2048 at 2x SS (4096x4096, 67.1M MSAA samples) * 84 sines * 2 ops/sine = 11.3B ops >= 50 submits.
+    assert!(
+        submits >= 50,
+        "2048x2048 monotone noise must split for real portable-sine work (>= 50 submits), got {submits}"
+    );
 }

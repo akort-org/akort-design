@@ -252,6 +252,7 @@ fn codec_every_flipped_byte_errors_or_replays_safely() {
                 is_in_round_clip: false,
                 cut: None,
                 ink: None,
+                clip_shadow: None,
             },
             opacity: 1.0,
         })
@@ -319,7 +320,7 @@ fn codec_every_flipped_byte_errors_or_replays_safely() {
 #[test]
 fn codec_huge_counts_reject_immediately_under_tiny_budget() {
     let tiny = RequestMemoryBudget::new(64 * 1024);
-    for section in 0..10 {
+    for section in 0..11 {
         let mut buf = Vec::new();
         write_empty_list_header(&mut buf);
         for _ in 0..section {
@@ -389,7 +390,8 @@ fn codec_rejects_100k_nested_blurred_layers_cells_and_booleans() {
     let mut wire_layers = Vec::new();
     write_empty_list_header(&mut wire_layers);
     let mut w = Writer::new(&mut wire_layers, BIG_LIMIT);
-    for _ in 0..5 {
+    // Images, cells, paths, stops, Booleans and their anchors.
+    for _ in 0..6 {
         w.write_u32(0).unwrap();
     }
     w.write_u32(200_000).unwrap();

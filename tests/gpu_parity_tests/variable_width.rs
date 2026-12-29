@@ -104,7 +104,17 @@ fn variable_width_scene() -> Scene {
         stroke_seed: None,
     }));
 
-    Scene::board(400.0, 260.0, vec![base, peak, late, curve, rect])
+    let mut round_cap = wp_vector(
+        "wp_round_cap",
+        [20.0, 210.0, 96.0, 48.0],
+        "M 16 24 L 80 24",
+        16.0,
+        [0.0, 0.0, 0.0, 1.0],
+        vec![wp(0.0, 0.5, 0.5), wp(1.0, 1.0, 1.0)],
+    );
+    round_cap.strokes[0].cap = StrokeCap::Round;
+
+    Scene::board(400.0, 280.0, vec![base, peak, late, curve, rect, round_cap])
 }
 
 #[test]

@@ -324,7 +324,7 @@ impl Rasterizer<'_> {
             seed: None,
         };
         let record = |tap: Option<&dyn FrameTap>| {
-            let inputs = self.record_inputs(opts.budget.clone());
+            let inputs = self.record_inputs_for(opts);
             match tap {
                 None => record_page_display_list(inputs, &roots, crop, background),
                 Some(tap) => {
@@ -403,7 +403,7 @@ impl Rasterizer<'_> {
             .surface_size(base_w.max(1.0), base_h.max(1.0))
             .ok()
             .map(|(_, _, scale)| scale);
-        let inputs = self.record_inputs(opts.budget.clone());
+        let inputs = self.record_inputs_for(opts);
         let background = opts.background;
         let Some(tap) = tap else {
             return record_node_display_list(inputs, target, background, export_scale);

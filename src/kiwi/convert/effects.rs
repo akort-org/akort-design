@@ -111,12 +111,7 @@ impl NoiseEffect {
             .field("opacity")
             .and_then(KiwiValue::as_f32)
             .unwrap_or(1.0);
-        let seed = obj.field("seed").and_then(|v| match v {
-            KiwiValue::Uint(n) => Some(*n),
-            KiwiValue::Int(n) => u32::try_from(*n).ok(),
-            KiwiValue::Float(n) if n.is_finite() && *n >= 0.0 => Some(*n as u32),
-            _ => None,
-        });
+        let (seed, seed_adjusted) = decode_kiwi_seed(obj.field("seed"));
         Some(Self {
             kind,
             size,
@@ -125,6 +120,7 @@ impl NoiseEffect {
             secondary_color,
             opacity,
             seed,
+            seed_adjusted,
         })
     }
 
@@ -153,17 +149,13 @@ impl TextureEffect {
             .field("clipToShape")
             .and_then(KiwiValue::as_bool)
             .unwrap_or(true);
-        let seed = obj.field("seed").and_then(|v| match v {
-            KiwiValue::Uint(n) => Some(*n),
-            KiwiValue::Int(n) => u32::try_from(*n).ok(),
-            KiwiValue::Float(n) if n.is_finite() && *n >= 0.0 => Some(*n as u32),
-            _ => None,
-        });
+        let (seed, seed_adjusted) = decode_kiwi_seed(obj.field("seed"));
         Self {
             size,
             radius,
             clip_to_shape,
             seed,
+            seed_adjusted,
         }
     }
 
@@ -176,6 +168,19 @@ impl TextureEffect {
         };
         Ok(Some(Self::from_kiwi(&KiwiValue::Object(fields))))
     }
+}
+
+fn decode_kiwi_seed(val: Option<&KiwiValue>) -> (Option<u32>, bool) {
+    let Some(v) = val else {
+        return (None, false);
+    };
+    let (seed, adjusted) = match v {
+        KiwiValue::Uint(n) => (*n, false),
+        KiwiValue::Int(n) => crate::ir::effect_words::decode_seed_i64(i64::from(*n)),
+        KiwiValue::Float(n) => crate::ir::effect_words::decode_seed_f64(f64::from(*n)),
+        _ => (0, true),
+    };
+    (Some(seed), adjusted)
 }
 
 fn is_progressive(effect: &KiwiValue) -> bool {
@@ -213,7 +218,9 @@ pub(super) fn effect_for(
     if crate::raster::exact::noise_field::noise_and_texture_enabled() {
         match effect.field("type").and_then(KiwiValue::as_str) {
             Some("NOISE") => {
-                if let Some(noise) = NoiseEffect::from_kiwi(effect) {
+                if let Some(noise) = NoiseEffect::from_kiwi(effect)
+                    && !noise.seed_adjusted
+                {
                     return Effect {
                         kind: noise.into_effect(),
                         ..read
@@ -221,10 +228,13 @@ pub(super) fn effect_for(
                 }
             }
             Some("GRAIN") => {
-                return Effect {
-                    kind: TextureEffect::from_kiwi(effect).into_effect(),
-                    ..read
-                };
+                let tex = TextureEffect::from_kiwi(effect);
+                if !tex.seed_adjusted {
+                    return Effect {
+                        kind: tex.into_effect(),
+                        ..read
+                    };
+                }
             }
             _ => {}
         }

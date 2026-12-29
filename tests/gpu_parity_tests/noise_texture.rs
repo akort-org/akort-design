@@ -576,7 +576,8 @@ fn noise_switch_off_skips_with_diagnostic() {
         BlendMode::Normal,
     ));
     let scene = Scene::board(48.0, 48.0, vec![rect]);
-    let (gpu, _cpu) = assert_parity("noise-switch-off", &scene);
+    let (gpu, _cpu) =
+        with_noise_and_texture_enabled(false, || assert_parity("noise-switch-off", &scene));
     assert!(
         gpu.diagnostics
             .iter()
@@ -630,5 +631,86 @@ fn texture_displaces_and_matches_gpu_and_cpu() {
             spilled > 20,
             "expected unclipped texture to spill outside rect, got {spilled} pixels"
         );
+    });
+}
+
+#[test]
+fn passthrough_group_with_noise_or_texture_diagnoses_isolated_blending() {
+    if !require_gpu_or_skip("passthrough_group_with_noise_or_texture_diagnoses_isolated_blending") {
+        return;
+    }
+    let build_scene = |child_mode: BlendMode, group_opacity: f32, fx: Effect| {
+        let bg = filled(
+            "bg",
+            NodeKind::Rectangle,
+            [0.0, 0.0, 64.0, 64.0],
+            [0.5, 0.5, 0.5, 1.0],
+        );
+        let mut child = filled(
+            "orange",
+            NodeKind::Rectangle,
+            [12.0, 12.0, 40.0, 40.0],
+            [1.0, 0.5, 0.0, 1.0],
+        );
+        child.blend_mode = child_mode;
+        let mut group = super::node("grp", NodeKind::Group, [12.0, 12.0, 40.0, 40.0]);
+        group.blend_mode = BlendMode::PassThrough;
+        group.opacity = group_opacity;
+        group.children = vec![child.id.clone()];
+        group.effects.push(fx);
+        Scene::board(64.0, 64.0, vec![bg, group]).with_nodes(vec![child])
+    };
+    let mono_noise = noise_effect(
+        "MONOTONE",
+        [2.0, 2.0],
+        0.5,
+        ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+        None,
+        None,
+        BlendMode::Normal,
+    );
+    let tex = texture_effect([4.0, 4.0], 4.0, true);
+
+    with_noise_and_texture_enabled(true, || {
+        // Multiply child inside pass-through group with NOISE isolates as in Figma (oracle6 nz6-grp-mul); no diagnostic.
+        let noise_scene = build_scene(BlendMode::Multiply, 1.0, mono_noise.clone());
+        let (gpu_n, cpu_n) = assert_parity("pt-group-noise-multiply", &noise_scene);
+        for (tag, out) in [("GPU", &gpu_n), ("CPU", &cpu_n)] {
+            assert!(
+                !out.diagnostics
+                    .iter()
+                    .any(|d| d.code == "NoiseGroupIsolated"),
+                "{tag}: NOISE on pass-through group must not emit NoiseGroupIsolated, got {:?}",
+                out.diagnostics
+            );
+        }
+
+        // Same for TEXTURE.
+        let tex_scene = build_scene(BlendMode::Multiply, 1.0, tex);
+        let (gpu_t, cpu_t) = assert_parity("pt-group-texture-multiply", &tex_scene);
+        for (tag, out) in [("GPU", &gpu_t), ("CPU", &cpu_t)] {
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.code == "NoiseGroupIsolated"
+                        && d.node_id.as_deref() == Some("grp")
+                        && d.message.contains("texture effect")),
+                "{tag}: expected NoiseGroupIsolated for texture on pass-through group, got {:?}",
+                out.diagnostics
+            );
+        }
+
+        // Negative control: plain Normal child inside faded pass-through group with NOISE must not emit NoiseGroupIsolated.
+        let plain_scene = build_scene(BlendMode::Normal, 0.5, mono_noise);
+        let (gpu_p, cpu_p) = assert_parity("pt-group-noise-plain-faded", &plain_scene);
+        for (tag, out) in [("GPU", &gpu_p), ("CPU", &cpu_p)] {
+            assert!(
+                !out.diagnostics
+                    .iter()
+                    .any(|d| d.code == "NoiseGroupIsolated"),
+                "{tag}: plain child must not emit NoiseGroupIsolated, got {:?}",
+                out.diagnostics
+            );
+        }
     });
 }

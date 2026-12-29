@@ -43,6 +43,8 @@ fn with_doc<T>(
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: budget.clone(),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     record(&doc, inputs)
 }

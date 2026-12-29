@@ -59,6 +59,26 @@ fn an_outside_side_reaches_into_the_corners() {
 }
 
 #[test]
+fn centred_sides_ignore_round_corners() {
+    // The oracle's cells w3-4-0-4-0-center-r24 and w3-8-2-4-0-center-r24.
+    let (bounds, area) = measured(&strokes(
+        [4.0, 0.0, 4.0, 0.0],
+        24.0,
+        StrokeAlign::Center,
+        &[],
+    ));
+    assert_near(bounds, [0.0, -2.0, 80.0, 82.0]);
+    assert!((area - 2.0 * 80.0 * 4.0).abs() < 0.01, "{area}");
+    let (bounds, _) = measured(&strokes(
+        [8.0, 2.0, 4.0, 0.0],
+        24.0,
+        StrokeAlign::Center,
+        &[],
+    ));
+    assert_near(bounds, [0.0, -4.0, 81.0, 82.0]);
+}
+
+#[test]
 fn sides_that_meet_outside_have_a_square_join() {
     let (bounds, area) = measured(&strokes(
         [4.0, 6.0, 0.0, 0.0],

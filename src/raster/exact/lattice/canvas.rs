@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use super::{
-    FigmaRounding, Lattice, PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, Tent, TilePart,
+    FigmaRounding, Lattice, PASS_COUNT, PictureCells, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, Tent,
+    TilePart, TilePartSpan, TurnedAxes,
 };
 use crate::raster::exact::sampler::sampled;
 use crate::raster::exact::store::{STORE_LEVELS, store, store_level};
@@ -35,6 +36,8 @@ pub struct CanvasAxis {
     pub steps: Vec<CanvasStep>,
     /// Canvas texels that the cells read.
     pub read: Range<i32>,
+    /// Tile spans of `samples` for turned blur passes.
+    pub parts: Vec<TilePartSpan>,
 }
 
 impl CanvasAxis {
@@ -46,19 +49,39 @@ impl CanvasAxis {
         glass: [f64; 2],
         held: Range<i32>,
     ) -> Self {
+        let reach = lattice.tent().reach() as i64;
+        Self::with_reach(lattice, axis, seen, glass, held, reach)
+    }
+
+    /// Like [`Self::new`], with explicit cell padding `reach` around each tile's read range.
+    pub fn with_reach(
+        lattice: Lattice,
+        axis: usize,
+        seen: Range<i32>,
+        glass: [f64; 2],
+        held: Range<i32>,
+        reach: i64,
+    ) -> Self {
         let tent = lattice.tent();
         let shares: Vec<f64> = tent.shares().collect();
-        let reach = tent.reach() as i64;
+        let reach = reach.max(1);
         let mut found = Self {
             seen: seen.clone(),
             samples: Vec::new(),
             weights: Vec::new(),
             steps: Vec::new(),
             read: held.end..held.start,
+            parts: Vec::new(),
         };
         for part in TilePart::all(seen, lattice) {
             let first = found.samples.len();
             let cells = part.read.start - reach..part.read.end + reach;
+            let count = (cells.end - cells.start) as i32;
+            found.parts.push(TilePartSpan {
+                tile: part.tile,
+                offset: first as i32 - cells.start as i32,
+                table: first as i32..first as i32 + count,
+            });
             let passes: [Vec<[Option<i32>; 2]>; PASS_COUNT] = std::array::from_fn(|pass| {
                 let sixteenths = SAMPLE_OFFSETS_SIXTEENTHS[pass][axis];
                 let [scale, shift] = lattice.placement(part.tile, sixteenths, lattice.per_cell);
@@ -122,6 +145,44 @@ impl CanvasAxis {
         }
         found
     }
+
+    /// Samples one MSAA pass of canvas texels into a cell table matching `fs_sample` in `glass.wgsl`.
+    pub fn sample_pass(
+        [across, down]: [&Self; 2],
+        pass: usize,
+        texel: impl Fn(i32, i32) -> Pixel,
+    ) -> PictureCells {
+        let size = [across.samples.len(), down.samples.len()];
+        let mut raw = vec![[0_u8; 4]; size[0] * size[1]];
+        let read = |x: Option<i32>, y: Option<i32>| x.zip(y).map_or([0; 4], |(x, y)| texel(x, y));
+        for (row, y_pair) in down.samples.iter().map(|t| t[pass]).enumerate() {
+            if y_pair == [None; 2] {
+                continue;
+            }
+            let out_row = &mut raw[row * size[0]..(row + 1) * size[0]];
+            for (dst, x_pair) in out_row
+                .iter_mut()
+                .zip(across.samples.iter().map(|t| t[pass]))
+            {
+                let [left, right] = x_pair;
+                let mut color = read(left, y_pair[0]);
+                if left != right || y_pair[0] != y_pair[1] {
+                    let all = [
+                        color,
+                        read(right, y_pair[0]),
+                        read(left, y_pair[1]),
+                        read(right, y_pair[1]),
+                    ];
+                    color = std::array::from_fn(|ch| {
+                        let sum: u32 = all.iter().map(|px| u32::from(px[ch])).sum();
+                        store_level(sum * STORE_LEVELS / (4 * 255))
+                    });
+                }
+                *dst = color;
+            }
+        }
+        PictureCells::from_raw(size, raw)
+    }
 }
 
 type Pixel = [u8; 4];
@@ -135,6 +196,14 @@ pub struct BlurredCanvas {
 }
 
 impl BlurredCanvas {
+    /// Bytes retained by the output cell table alone, or `None` on overflow.
+    pub fn retained_bytes(axes: [&CanvasAxis; 2]) -> Option<usize> {
+        let [across, down] = axes.map(|axis| axis.samples.len());
+        across
+            .checked_mul(down)?
+            .checked_mul(size_of::<[Pixel; PASS_COUNT]>())
+    }
+
     /// Bytes that this takes at most, with those it works in.
     pub fn bytes(axes: [&CanvasAxis; 2]) -> usize {
         let [across, down] = axes.map(|axis| axis.samples.len());
@@ -142,6 +211,47 @@ impl BlurredCanvas {
         cells * size_of::<[Pixel; PASS_COUNT]>()
             + cells * size_of::<Pixel>()
             + across * size_of::<Pixel>()
+    }
+
+    /// Peak bytes for [`Self::from_turned`] (retained output, two live pass tables, and staging).
+    pub fn turned_bytes(
+        axes: [&CanvasAxis; 2],
+        turned: &TurnedAxes,
+        lattice: Lattice,
+    ) -> Option<usize> {
+        let [across, down] = axes.map(|axis| axis.samples.len());
+        let cell_bytes = across.checked_mul(down)?.checked_mul(size_of::<Pixel>())?;
+        let out_bytes = cell_bytes.checked_mul(PASS_COUNT)?;
+        let work_bytes = cell_bytes.checked_mul(2)?;
+        let size = [u32::try_from(across).ok()?, u32::try_from(down).ok()?];
+        let staging = turned.staging_bytes(lattice, size)?;
+        out_bytes.checked_add(work_bytes)?.checked_add(staging)
+    }
+
+    /// Samples the canvas and runs the separable turned blur passes matching GPU `sample_cells` + `blur_turned_spans`.
+    pub fn from_turned(
+        lattice: Lattice,
+        [across, down]: [&CanvasAxis; 2],
+        turned: &TurnedAxes,
+        is_opaque: bool,
+        (passes, mode): (Range<usize>, FigmaRounding),
+        texel: impl Fn(i32, i32) -> Pixel,
+    ) -> Self {
+        let stride = across.samples.len();
+        let mut cells = vec![[[0; 4]; PASS_COUNT]; stride * down.samples.len()];
+        let spans = [across.parts.as_slice(), down.parts.as_slice()];
+        for pass in passes {
+            let sampled = CanvasAxis::sample_pass([across, down], pass, &texel);
+            let blurred = sampled.blurred_turned_spans(lattice, spans, turned, pass, mode);
+            for (dst, &src) in cells.iter_mut().zip(blurred.cells()) {
+                dst[pass] = src;
+            }
+        }
+        Self {
+            stride,
+            cells,
+            is_opaque: is_opaque && turned.box_uv.is_none(),
+        }
     }
 
     /// Of some passes; the cells of the others say nothing. `texel` is the canvas at the texel of a column and a row that the axes read; if it `is_opaque`, its alpha is what weighs.

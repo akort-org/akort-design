@@ -213,6 +213,8 @@ pub(super) fn extract_mask(
 pub(super) enum LayerBlend<'g> {
     /// S7 and then the blend mode, for a layer that started transparent.
     Isolated(BlendMode),
+    /// S6p of an isolated pass-through layer over the frame below.
+    FadeOver,
     /// S6p, for a layer that started with the pixels below it.
     Seeded,
     /// S6p of a layer over the background blurs of the frame below.
@@ -234,7 +236,7 @@ pub(super) fn draw_layer(
     };
     let (extra, blend_mode, loads) = match blend {
         LayerBlend::Isolated(mode) => (None, mode, 2),
-        LayerBlend::Seeded => (None, BlendMode::Normal, 2),
+        LayerBlend::FadeOver | LayerBlend::Seeded => (None, BlendMode::Normal, 2),
         LayerBlend::OverGlass(glass) => (Some(glass), BlendMode::Normal, 3),
         LayerBlend::Masked(mask) => (Some(mask), BlendMode::Normal, 3),
     };
@@ -257,8 +259,8 @@ pub(super) fn draw_layer(
         let clipped = session.sync_clips(strip)?;
         let pipelines = match blend {
             LayerBlend::Isolated(_) => &session.pipes.layer.blend,
+            LayerBlend::FadeOver | LayerBlend::OverGlass(_) => &session.pipes.layer.over_glass,
             LayerBlend::Seeded => &session.pipes.layer.fade,
-            LayerBlend::OverGlass(_) => &session.pipes.layer.over_glass,
             LayerBlend::Masked(_) => &session.pipes.layer.masked,
         };
         draw(session, strip, pipelines.select(clipped), &inputs)?;

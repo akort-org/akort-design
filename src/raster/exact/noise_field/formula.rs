@@ -1,33 +1,46 @@
-//! Closed-form Figma `NOISE` / `TEXTURE` gradient hash and narrow `seed_numbers` lookup.
+//! Closed-form Figma `NOISE` / `TEXTURE` seed law, reference sine, and lattice gradient hash.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::path::Path;
-
-use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
 
 use super::super::glass::unfused1;
+use super::rtx4090_sin::mufu_sin_rtx4090;
 use super::{NOISE_CHANNELS, NOISE_OCTAVES, normalize_exact};
 
+/// Largest integer `S = seed + channel` represented exactly in IEEE-754 `f32` (`2^24`).
+pub const MAX_EXACT_SEED_F32: u64 = 1 << 24;
+
 const SPLIT_F32: f32 = 4097.0;
+const SPLIT_F64: f64 = 134_217_729.0;
+const INV_TAU_F32: f32 = f32::from_bits(0x3e22_f983);
+const SEED_MUL: f32 = 91.3458;
+const OCT_STEP: f32 = 57.123;
+const OCT_BASE: f32 = 12.345;
+const HASH_SCALE: f32 = 43_758.547;
+const H1_OFF: f32 = 2.6457;
+const H2_OFF: f32 = 3.6055;
+
 const DOT_U_X: f32 = 12.9898;
 const DOT_U_Y: f32 = 78.233;
-// Figma's spatial hash uses exact 5-decimal pi and e literals (0-ULP proven in N5-hash).
+// Figma's spatial hash uses exact 5-decimal pi, e, sqrt(3), and golden-ratio literals.
 #[allow(clippy::approx_constant)]
 const PI_5DEC: f32 = 3.14159;
 const INV_PI_5DEC: f32 = 1.0_f32 / PI_5DEC;
 #[allow(clippy::approx_constant)]
 const E_5DEC: f32 = 2.71828;
-const SQRT3_FRAC_5DEC: f32 = 0.73205;
+const SQRT3_5DEC: f32 = 1.73205;
 const M_U: f32 = 438.5453;
+
 const DOT_X_X: f32 = 12.42;
 const DOT_X_Y: f32 = 78.23;
 const DOT_Y_X: f32 = -19.98;
 const DOT_Y_Y: f32 = 31.21;
-const M0_X: f32 = 330.3458;
-const M0_Y: f32 = 333.5441;
-const ALPHA: f32 = 2.6342;
+#[allow(clippy::approx_constant)]
+const PHI_5DEC: f32 = 1.61803;
+const INV_PHI_5DEC: f32 = 0.61803;
+const OFFSET_X: f32 = 18.345;
+const OFFSET_Y: f32 = 21.543;
+const BASE_312: f32 = 312.0;
+
 const INV_PIO2: f32 = f32::from_bits(0x3f22_f983);
 const PIO2_0: f32 = f32::from_bits(0x3fc9_0fdb);
 const PIO2_1: f32 = f32::from_bits(0xb33b_bd2e);
@@ -41,188 +54,201 @@ const COS_C4: f32 = f32::from_bits(0x3d2a_aaab);
 const COS_C6: f32 = f32::from_bits(0xbab6_0b61);
 const COS_C8: f32 = f32::from_bits(0x37d0_0d01);
 
-type SeedTable = BTreeMap<(u32, u32), [f32; 3]>;
+const PIO2_F64_0: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
+const PIO2_F64_1: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
+const PIO2_F64_2: f64 = f64::from_bits(0xb91f_1976_b7ed_8fbc);
+const INV_PIO2_F64: f64 = 2.0 / std::f64::consts::PI;
 
-thread_local! {
-    static TEST_SEED_NUMBERS: RefCell<Option<SeedTable>> = const { RefCell::new(None) };
-}
-
-#[inline]
-pub(super) fn has_seed_override() -> bool {
-    TEST_SEED_NUMBERS.with(|cell| cell.borrow().is_some())
-}
-
-#[derive(serde::Deserialize)]
-struct SeedNumbersFile {
-    entries: Vec<SeedNumberEntry>,
-}
-
-#[derive(serde::Deserialize)]
-struct SeedNumberEntry {
-    s: u32,
-    octave: u32,
-    h1: f32,
-    h2: f32,
-    w: f32,
-}
-
-/// Built-in `(h1, h2, w)` table for seed 0 (`s in 0..4, octave in 0..3`); pending owner approval.
-fn builtin_seed_numbers(_s: u32, _octave: u32) -> Option<[f32; 3]> {
-    None
-}
-
-/// Returns the measured `(h1, h2, w)` triple for `s = seed + channel` and `octave` (`0..3`).
-///
-/// Returns `None` in committed code until the owner approves embedding seed 0's numbers;
-/// tests and measurements supply `seed_numbers.json` via [`with_seed_numbers_from_file`].
-pub fn seed_numbers(s: u32, octave: u32) -> Option<[f32; 3]> {
-    if octave >= NOISE_OCTAVES as u32 {
-        return None;
-    }
-    TEST_SEED_NUMBERS
-        .with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .and_then(|table| table.get(&(s, octave)).copied())
-        })
-        .or_else(|| builtin_seed_numbers(s, octave))
-}
-
-/// Runs `f` with a temporary per-`(s, octave)` `(h1, h2, w)` table installed on this thread.
-///
-/// For tests and measurements only; kept in release builds because integration tests run in release.
-#[doc(hidden)]
-pub fn with_seed_numbers<T>(entries: &[(u32, u32, [f32; 3])], f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<SeedTable>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_SEED_NUMBERS.with(|cell| {
-                *cell.borrow_mut() = self.0.take();
-            });
-        }
-    }
-    let mut table = BTreeMap::new();
-    for &(s, octave, triple) in entries {
-        table.insert((s, octave), triple);
-    }
-    let prev = TEST_SEED_NUMBERS.with(|cell| cell.borrow_mut().replace(table));
-    let _reset = Reset(prev);
-    f()
-}
-
-/// Loads `(h1, h2, w)` triples from a `seed_numbers.json` file and runs `f` with them installed.
-///
-/// For `#[ignore]` tests and measurements only; kept in release builds because integration tests run in release.
-#[doc(hidden)]
-pub fn with_seed_numbers_from_file<T>(path: &Path, f: impl FnOnce() -> T) -> DesignResult<T> {
-    let text = std::fs::read_to_string(path).map_err(|err| {
-        DesignError::Internal(format!(
-            "failed to read noise seed numbers `{}`: {err}",
-            path.display()
-        ))
-    })?;
-    let parsed: SeedNumbersFile = serde_json::from_str(&text).map_err(|err| {
-        DesignError::Internal(format!(
-            "failed to parse noise seed numbers `{}`: {err}",
-            path.display()
-        ))
-    })?;
-    let entries: Vec<(u32, u32, [f32; 3])> = parsed
-        .entries
-        .into_iter()
-        .map(|e| (e.s, e.octave, [e.h1, e.h2, e.w]))
-        .collect();
-    Ok(with_seed_numbers(&entries, f))
-}
-
-/// Outcome of resolving `(h1, h2, w)` triples for a `NOISE` or `TEXTURE` draw's `seed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeedResolution {
+/// Variant of the CPU reference sine used for the per-layer `seed -> (H, h1, h2)` chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferenceSineVariant {
+    /// Variant A: correctly rounded sine after one-step `f32` cycle reduction with `0x3e22f983`.
+    OneStepCycleReduction,
+    /// Variant B: exact mathematical sine rounded to `f32`.
     Exact,
-    UnknownSeedUsingSeedZero(u32),
-    UnconfiguredFallback { seed: u32 },
+    /// Variant C (default): portable pure-`u32` bit-exact RTX 4090 `FMUL.RZ(x, 0x3e22f983)` + `MUFU.SIN`.
+    #[default]
+    Rtx4090Mufu,
 }
 
-impl SeedResolution {
-    /// Emits a `NoiseEffectApproximated` diagnostic explaining why the effect may differ from Figma.
-    pub fn diagnostic(self, effect: &str, node_id: Option<String>) -> CapabilityDiagnostic {
-        let message = match self {
-            Self::Exact => format!(
-                "{effect} uses a portable sine instead of Figma's card-dependent sine; near the centre a few pixels in a hundred may differ, more beyond 64 lattice cells from the centre"
-            ),
-            Self::UnknownSeedUsingSeedZero(seed) => format!(
-                "{effect} seed {seed} is unknown; drawing with seed 0 gradient numbers (near the centre a few pixels in a hundred may differ, more beyond 64 lattice cells from the centre)"
-            ),
-            Self::UnconfiguredFallback { seed } => {
-                if seed == 0 {
-                    format!(
-                        "{effect} seed numbers are not configured; drawing with fallback gradient numbers"
-                    )
-                } else {
-                    format!(
-                        "{effect} seed {seed} is unknown and seed numbers are not configured; drawing with fallback gradient numbers"
-                    )
-                }
-            }
-        };
-        CapabilityDiagnostic {
-            code: "NoiseEffectApproximated".to_owned(),
-            node_id,
-            message,
-        }
+/// Default reference sine variant used by production rendering.
+pub const DEFAULT_REFERENCE_SINE: ReferenceSineVariant = ReferenceSineVariant::Rtx4090Mufu;
+
+/// Per-layer scalars derived from `S = seed + channel` and octave `k in 0..3`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeedLayerParams {
+    pub h: f32,
+    pub h1: f32,
+    pub h2: f32,
+    pub w: f32,
+}
+
+/// Diagnostic emitted once per `NOISE` or `TEXTURE` effect noting card-dependent grain placement.
+pub fn noise_approximated_diag(effect: &str, node_id: Option<String>) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "NoiseEffectApproximated".to_owned(),
+        node_id,
+        message: format!(
+            "{effect} uses Figma's formula with the sine of an RTX 4090; Figma draws other grains on other cards"
+        ),
     }
 }
 
-/// Non-measured deterministic fallback triple used only when `seed_numbers(ch, oct)` itself returns `None`.
-fn unconfigured_fallback_triple(channel: u32, octave: u32) -> [f32; 3] {
-    let idx = channel * NOISE_OCTAVES as u32 + octave;
-    let nx = ((idx.wrapping_mul(53).wrapping_add(37)) % 251 + 3) as f32;
-    let ny = ((idx.wrapping_mul(197).wrapping_add(113)) % 1019 + 3) as f32;
-    let w = 0.05 + 0.04 * (idx as f32);
-    [nx / 256.0, ny / 1024.0, w]
+/// Exact Veltkamp-Dekker two-product `a * b = p + err` in `f64` without hardware FMA.
+#[inline]
+fn two_prod_f64(a: f64, b: f64) -> [f64; 2] {
+    let p = a * b;
+    let ca = SPLIT_F64 * a;
+    let a_hi = ca - (ca - a);
+    let a_lo = a - a_hi;
+    let cb = SPLIT_F64 * b;
+    let b_hi = cb - (cb - b);
+    let b_lo = b - b_hi;
+    let err = (((a_hi * b_hi - p) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+    [p, err]
 }
 
-/// Resolves pre-scaled `[h1/16, h2/16, w]` parameters for all 4 channels x 3 octaves from `seed_numbers`.
-pub fn resolve_seed_params(
-    seed: u32,
-    needed_channels: usize,
-) -> ([[[f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS], SeedResolution) {
-    let mut out = [[[0.0_f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS];
-    let mut any_missing = false;
-    let mut any_unconfigured = false;
-    let needed = needed_channels.min(NOISE_CHANNELS);
-    for (ch_idx, ch_slot) in out.iter_mut().enumerate() {
-        let ch = ch_idx as u32;
-        for (oct_idx, slot) in ch_slot.iter_mut().enumerate() {
-            let oct = oct_idx as u32;
-            let triple = match seed.checked_add(ch).and_then(|s| seed_numbers(s, oct)) {
-                Some(exact) => exact,
-                None => {
-                    if ch_idx < needed {
-                        any_missing = true;
-                    }
-                    match seed_numbers(ch, oct) {
-                        Some(seed0) => seed0,
-                        None => {
-                            if ch_idx < needed {
-                                any_unconfigured = true;
-                            }
-                            unconfigured_fallback_triple(ch, oct)
-                        }
-                    }
-                }
-            };
-            *slot = [triple[0] * 0.0625, triple[1] * 0.0625, triple[2]];
+/// Exact Knuth two-sum `a + b = s + err` in `f64`.
+#[inline]
+fn two_sum_f64(a: f64, b: f64) -> [f64; 2] {
+    let s = a + b;
+    let bb = s - a;
+    let err = (a - (s - bb)) + (b - bb);
+    [s, err]
+}
+
+/// Portable single-rounded IEEE-754 `fmaf(a, b, c)` on CPU using exact `f64` arithmetic.
+#[inline]
+pub fn fma_cpu_f32(a: f32, b: f32, c: f32) -> f32 {
+    let p = f64::from(a) * f64::from(b);
+    let [s, err] = two_sum_f64(p, f64::from(c));
+    if err != 0.0 && s.is_finite() {
+        let bits = s.to_bits();
+        // Break exact f32 midpoint ties using the exact remainder sign to prevent double rounding.
+        if (bits & 0x1fff_ffff) == 0x1000_0000 {
+            let same_sign = (s >= 0.0) == (err > 0.0);
+            let nudged = if same_sign { bits + 1 } else { bits - 1 };
+            return f64::from_bits(nudged) as f32;
         }
     }
-    let resolution = if !any_missing {
-        SeedResolution::Exact
-    } else if any_unconfigured {
-        SeedResolution::UnconfiguredFallback { seed }
+    s as f32
+}
+
+/// Pure-`f64` Taylor kernel accurate to `< 1 ULP` of `f64` for `|r| <= pi/4`, zero `libm` calls.
+#[inline]
+fn trig_kernel_f64(r: f64, quadrant: i32) -> f32 {
+    let r2 = r * r;
+    let val = if (quadrant & 1) == 0 {
+        let mut s = 1.0 / 355_687_428_096_000.0;
+        s = s * r2 - 1.0 / 1_307_674_368_000.0;
+        s = s * r2 + 1.0 / 6_227_020_800.0;
+        s = s * r2 - 1.0 / 39_916_800.0;
+        s = s * r2 + 1.0 / 362_880.0;
+        s = s * r2 - 1.0 / 5_040.0;
+        s = s * r2 + 1.0 / 120.0;
+        s = s * r2 - 1.0 / 6.0;
+        r + (r * r2) * s
     } else {
-        SeedResolution::UnknownSeedUsingSeedZero(seed)
+        let mut c = -1.0 / 6_402_373_705_728_000.0;
+        c = c * r2 + 1.0 / 20_922_789_888_000.0;
+        c = c * r2 - 1.0 / 87_178_291_200.0;
+        c = c * r2 + 1.0 / 479_001_600.0;
+        c = c * r2 - 1.0 / 3_628_800.0;
+        c = c * r2 + 1.0 / 40_320.0;
+        c = c * r2 - 1.0 / 720.0;
+        c = c * r2 + 1.0 / 24.0;
+        c = c * r2 - 0.5;
+        1.0 + r2 * c
     };
-    (out, resolution)
+    let signed = if (quadrant & 2) != 0 { -val } else { val };
+    signed as f32
+}
+
+/// Portable CPU reference sine behind the single switchable `ReferenceSineVariant` interface.
+#[inline]
+pub fn reference_sine(theta: f32, variant: ReferenceSineVariant) -> f32 {
+    if !theta.is_finite() {
+        return 0.0;
+    }
+    match variant {
+        ReferenceSineVariant::OneStepCycleReduction => {
+            let turns = unfused1(theta * INV_TAU_F32);
+            let frac = fract_exact_f32(turns);
+            let scaled = f64::from(frac) * 4.0;
+            let q_f = (scaled + 0.5).floor();
+            let rem_q = scaled - q_f;
+            let r = rem_q * PIO2_F64_0;
+            trig_kernel_f64(r, (q_f as i64 & 3) as i32)
+        }
+        ReferenceSineVariant::Exact => {
+            let x = f64::from(theta);
+            if x.abs() > 1.0e15 {
+                return 0.0;
+            }
+            let k = (x * INV_PIO2_F64 + 0.5).floor();
+            let [p0, e0] = two_prod_f64(k, PIO2_F64_0);
+            let [r0, er0] = two_sum_f64(x, -p0);
+            let r1 = er0 - e0;
+            let [p1, e1] = two_prod_f64(k, PIO2_F64_1);
+            let [r2, er2] = two_sum_f64(r0, -p1);
+            let r3 = (r1 + er2) - e1;
+            let r = (r2 + r3) - k * PIO2_F64_2;
+            trig_kernel_f64(r, (k as i64 & 3) as i32)
+        }
+        ReferenceSineVariant::Rtx4090Mufu => mufu_sin_rtx4090(theta),
+    }
+}
+
+/// Evaluates the closed-form seed chain `(S, octave) -> (H, h1, h2, W)` on CPU.
+///
+/// For `Rtx4090Mufu`, `theta_0` rounds `fma(S, 91.3458, k * 57.123)` (so for `k = 0`, `S * 91.3458`)
+/// before adding `12.345`; this follows the RTX 4090 `oracle-export-5n` pictures (24 of 24 layers),
+/// whereas `SPEC.md` (`fma(S, 91.3458, k * 57.123 + 12.345)`) was fitted to AMD.
+#[inline]
+pub fn seed_layer_params(
+    s_index: u64,
+    octave: u32,
+    variant: ReferenceSineVariant,
+) -> SeedLayerParams {
+    let s_f32 = s_index as f32;
+    let theta0 = match variant {
+        // RTX 4090 rounds dot(vec2(S, k), vec2(91.3458, 57.123)) before + 12.345 (24/24 layers on oracle-export-5n).
+        ReferenceSineVariant::Rtx4090Mufu => {
+            unfused1(fma_cpu_f32(s_f32, SEED_MUL, unfused1((octave as f32) * OCT_STEP)) + OCT_BASE)
+        }
+        ReferenceSineVariant::OneStepCycleReduction | ReferenceSineVariant::Exact => {
+            let gamma_k = unfused1(unfused1((octave as f32) * OCT_STEP) + OCT_BASE);
+            fma_cpu_f32(s_f32, SEED_MUL, gamma_k)
+        }
+    };
+    let h = fract_exact_f32(unfused1(reference_sine(theta0, variant) * HASH_SCALE));
+    let theta1 = fma_cpu_f32(unfused1(h + H1_OFF), SEED_MUL, OCT_BASE);
+    let h1 = fract_exact_f32(unfused1(reference_sine(theta1, variant) * HASH_SCALE));
+    let theta2 = fma_cpu_f32(unfused1(h + H2_OFF), SEED_MUL, OCT_BASE);
+    let h2 = fract_exact_f32(unfused1(reference_sine(theta2, variant) * HASH_SCALE));
+    let w = unfused1(INV_PHI_5DEC * h);
+    SeedLayerParams { h, h1, h2, w }
+}
+
+/// Computes `[h1, h2, H]` for all 4 channels x 3 octaves using `variant`.
+pub fn resolve_seed_params_with_variant(
+    seed: u32,
+    variant: ReferenceSineVariant,
+) -> [[[f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS] {
+    let mut out = [[[0.0_f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS];
+    for (ch_idx, ch_slot) in out.iter_mut().enumerate() {
+        let s_index = u64::from(seed) + ch_idx as u64;
+        for (oct_idx, slot) in ch_slot.iter_mut().enumerate() {
+            let p = seed_layer_params(s_index, oct_idx as u32, variant);
+            *slot = [p.h1, p.h2, p.h];
+        }
+    }
+    out
+}
+
+/// Computes `[h1, h2, H]` for all 4 channels x 3 octaves using [`DEFAULT_REFERENCE_SINE`].
+pub fn resolve_seed_params(seed: u32) -> [[[f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS] {
+    resolve_seed_params_with_variant(seed, DEFAULT_REFERENCE_SINE)
 }
 
 /// Exact Veltkamp-Dekker two-product `a * b = p + err` without hardware FMA, bit-identical to WGSL.
@@ -264,12 +290,6 @@ pub fn fract_exact_f32(x: f32) -> f32 {
     unfused1(x - x.floor())
 }
 
-#[inline]
-pub fn fract_prod_f32(a: f32, b: f32) -> f32 {
-    let [p, pe] = two_prod_f32(a, b);
-    fract_exact_f32(unfused1(fract_exact_f32(p) + pe))
-}
-
 /// Portable `< 1 ULP` mathematical `sin(x)` for `|x| <= 1e8` using 3-part `pi/2` reduction and Horner poly.
 #[inline]
 pub fn sin_exact_f32(x: f32) -> f32 {
@@ -302,70 +322,78 @@ pub fn sin_exact_f32(x: f32) -> f32 {
     if (q & 2) != 0 { -val } else { val }
 }
 
-/// Shared per-vertex spatial quantities `[U(i, j), dx(i, j), dy(i, j)]`, identical across channels and octaves.
+const DOT_U_Y_HI: f32 = 78.21875;
+const DOT_U_Y_LO: f32 = 0.014251709;
+const NEG_PI_5DEC_HI: f32 = -3.1416016;
+const NEG_PI_5DEC_LO: f32 = 1.1444092e-5;
+const M_U_HI: f32 = 438.5;
+const M_U_LO: f32 = 0.045288086;
+const DOT_X_Y_HI: f32 = 78.21875;
+const DOT_X_Y_LO: f32 = 0.011253357;
+const DOT_Y_Y_HI: f32 = 31.210938;
+const DOT_Y_Y_LO: f32 = -0.0009384155;
+
+/// Software `fma(a, b, c)` with pre-split constant `(a, a_hi, a_lo)`, bit-identical to [`fma_exact_f32`].
+#[inline]
+pub(crate) fn fma_const_f32(a: f32, a_hi: f32, a_lo: f32, b: f32, c: f32) -> f32 {
+    let p = unfused1(a * b);
+    let cb = unfused1(SPLIT_F32 * b);
+    let b_hi = unfused1(cb - unfused1(cb - b));
+    let b_lo = unfused1(b - b_hi);
+    let t0 = unfused1(unfused1(a_hi * b_hi) - p);
+    let t1 = unfused1(t0 + unfused1(a_hi * b_lo));
+    let t2 = unfused1(t1 + unfused1(a_lo * b_hi));
+    let pe = unfused1(t2 + unfused1(a_lo * b_lo));
+    let [s, se] = two_sum_f32(p, c);
+    unfused1(s + unfused1(se + pe))
+}
+
+/// Shared per-vertex spatial quantities `[U(i, j), i as f32, j as f32]`, identical across channels and octaves.
 #[inline]
 pub fn corner_spatial(i: i32, j: i32) -> [f32; 3] {
     let xf = i as f32;
     let yf = j as f32;
-    let dt = fma_exact_f32(DOT_U_X, xf, unfused1(DOT_U_Y * yf));
+    let dt = fma_const_f32(DOT_U_Y, DOT_U_Y_HI, DOT_U_Y_LO, yf, unfused1(DOT_U_X * xf));
     let q = unfused1(dt * INV_PI_5DEC).floor();
-    let sn = fma_exact_f32(-PI_5DEC, q, dt);
-    let sv = sin_exact_f32(unfused1(E_5DEC * sn));
-    let raw = unfused1(M_U * sv);
-    let u_val = fract_exact_f32(unfused1(fract_exact_f32(raw) + SQRT3_FRAC_5DEC));
-    let dx = fma_exact_f32(DOT_X_Y, yf, unfused1(DOT_X_X * xf));
-    let dy = fma_exact_f32(DOT_Y_Y, yf, unfused1(DOT_Y_X * xf));
-    [u_val, dx, dy]
+    let sn = fma_const_f32(-PI_5DEC, NEG_PI_5DEC_HI, NEG_PI_5DEC_LO, q, dt);
+    let sv = mufu_sin_rtx4090(unfused1(E_5DEC * sn));
+    let u_val = fract_exact_f32(fma_const_f32(M_U, M_U_HI, M_U_LO, sv, SQRT3_5DEC));
+    [u_val, xf, yf]
 }
 
-/// Evaluates unit lattice gradient `(gx, gy)` from shared `corner_spatial` and pre-scaled `[h1/16, h2/16, w]`.
+/// Evaluates unit lattice gradient `(gx, gy)` from shared `corner_spatial` and `[h1, h2, H]`.
 #[inline]
 pub fn grad_from_spatial(spatial: [f32; 3], params: [f32; 3]) -> [f32; 2] {
-    let [u_val, dx, dy] = spatial;
-    let [h1_div_16, h2_div_16, w] = params;
-    let sx = sin_exact_f32(unfused1(h1_div_16 * dx));
-    let sy = sin_exact_f32(unfused1(h2_div_16 * dy));
-    let mx = unfused1(M0_X + unfused1(unfused1(ALPHA * w) * u_val));
-    let my = unfused1(M0_Y + unfused1(w * u_val));
-    let hx = fract_prod_f32(mx, sx);
-    let hy = fract_prod_f32(my, sy);
+    let [u_val, xf, yf] = spatial;
+    let [h1, h2, h_scalar] = params;
+    let px1 = unfused1(xf * h1);
+    let py1 = unfused1(yf * h1);
+    let dot_x = fma_const_f32(
+        DOT_X_Y,
+        DOT_X_Y_HI,
+        DOT_X_Y_LO,
+        py1,
+        unfused1(DOT_X_X * px1),
+    );
+    let tx = unfused1(unfused1(dot_x * 0.25) * 0.25);
+    let px2 = unfused1(xf * h2);
+    let py2 = unfused1(yf * h2);
+    let dot_y = fma_const_f32(
+        DOT_Y_Y,
+        DOT_Y_Y_HI,
+        DOT_Y_Y_LO,
+        py2,
+        unfused1(DOT_Y_X * px2),
+    );
+    let ty = unfused1(unfused1(dot_y * 0.25) * 0.25);
+    let sx = mufu_sin_rtx4090(tx);
+    let sy = mufu_sin_rtx4090(ty);
+    let hu = unfused1(h_scalar * u_val);
+    let mx = unfused1(unfused1(unfused1(hu * PHI_5DEC) + OFFSET_X) + BASE_312);
+    let my = unfused1(unfused1(unfused1(hu * INV_PHI_5DEC) + OFFSET_Y) + BASE_312);
+    let hx = fract_exact_f32(unfused1(mx * sx));
+    let hy = fract_exact_f32(unfused1(my * sy));
     let vx = unfused1(unfused1(2.0 * hx) - 1.0);
     let vy = unfused1(unfused1(2.0 * hy) - 1.0);
     normalize_exact(vx, vy)
-}
-
-#[cfg(test)]
-mod override_tests {
-    use super::super::{
-        DRAW_NOISE_AND_TEXTURE, has_test_override, noise_and_texture_enabled,
-        with_noise_and_texture_enabled,
-    };
-    use super::with_seed_numbers;
-
-    #[test]
-    fn test_override_tracks_both_noise_and_seed_switches() {
-        assert!(!has_test_override());
-        assert_eq!(noise_and_texture_enabled(), DRAW_NOISE_AND_TEXTURE);
-
-        with_noise_and_texture_enabled(true, || {
-            assert!(has_test_override());
-            assert!(noise_and_texture_enabled());
-        });
-        assert!(!has_test_override());
-
-        with_noise_and_texture_enabled(false, || {
-            assert!(has_test_override());
-            assert!(!noise_and_texture_enabled());
-        });
-        assert!(!has_test_override());
-
-        with_seed_numbers(&[(0, 0, [1.0, 2.0, 3.0])], || {
-            assert!(has_test_override());
-            with_noise_and_texture_enabled(true, || {
-                assert!(has_test_override());
-            });
-            assert!(has_test_override());
-        });
-        assert!(!has_test_override());
-    }
 }

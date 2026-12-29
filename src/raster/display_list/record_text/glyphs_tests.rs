@@ -82,6 +82,8 @@ fn record(derived: DerivedTextData, uses_stored: bool) -> DisplayList {
         cosmic_shaper: Some(&shaper),
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(64 * 1024 * 1024),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap();
     let world = Transform2D::identity();

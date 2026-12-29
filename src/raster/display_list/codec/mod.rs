@@ -14,9 +14,10 @@ use std::fmt;
 use commands::{decode_cmd, encode_cmd};
 use specs::{DecodeTables, EncodeTables};
 use tables::{
-    collect_tables, decode_booleans, decode_diagnostics, decode_inline_images, decode_paths,
-    decode_pattern_cells, decode_side_tables, decode_stops, encode_booleans, encode_diagnostics,
-    encode_inline_images, encode_paths, encode_pattern_cells, encode_side_tables, encode_stops,
+    collect_tables, decode_boolean_anchors, decode_booleans, decode_diagnostics,
+    decode_inline_images, decode_paths, decode_pattern_cells, decode_side_tables, decode_stops,
+    encode_boolean_anchors, encode_booleans, encode_diagnostics, encode_inline_images,
+    encode_paths, encode_pattern_cells, encode_side_tables, encode_stops,
 };
 use validate::{crop_bounds_ok, replay_depth, validate_builder};
 use wire::{read_color, write_color};
@@ -30,7 +31,7 @@ use crate::error::DesignError;
 use crate::limits::RequestMemoryBudget;
 
 /// Raise it with every change of the bytes or of what a recorded list means.
-pub(crate) const DL_CACHE_FORMAT_VERSION: u32 = 1;
+pub(crate) const DL_CACHE_FORMAT_VERSION: u32 = 2;
 
 pub(crate) const MAX_LIST_NESTING: usize = 32;
 pub(crate) const MAX_BOOLEAN_DEPTH: usize = 256;
@@ -126,6 +127,7 @@ pub(super) fn encode_list_at(
         paths,
         gradient_stops,
         booleans,
+        boolean_anchors,
         commands,
         glyph_runs: _,
         rounded_rects: _,
@@ -151,6 +153,7 @@ pub(super) fn encode_list_at(
     encode_paths(paths, out)?;
     encode_stops(gradient_stops, out)?;
     encode_booleans(booleans, out)?;
+    encode_boolean_anchors(boolean_anchors, out)?;
 
     let mut enc_tables = EncodeTables {
         inline_index: &collected.inline_index,
@@ -226,6 +229,7 @@ pub(super) fn decode_list_at(
     decode_paths(r, &mut builder)?;
     decode_stops(r, &mut builder)?;
     decode_booleans(r, &mut builder)?;
+    decode_boolean_anchors(r, &mut builder)?;
 
     let mut inline_used = vec![false; inline_images.len()];
     let mut cells_used = vec![false; pattern_cells.len()];
@@ -283,5 +287,7 @@ pub(super) fn decode_list_at(
 mod damage_tests;
 #[cfg(test)]
 mod nodes_tests;
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod tests;

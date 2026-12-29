@@ -69,6 +69,8 @@ fn export(nodes: Vec<NodeRecord>, target: &str, emoji: Option<u32>) -> DisplayLi
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(16 * 1024 * 1024),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let target = resolve_standalone_target(&doc, &resolved, &NodeId::new(target)).unwrap();
     let recorded = record_node_display_list(inputs, &target, None, Some(1.0));

@@ -31,7 +31,7 @@ use crate::linker::sha256_hex;
 use crate::raster::display_list::codec::DL_CACHE_FORMAT_VERSION;
 use crate::raster::display_list::live::{LivePatch, patch_display_list};
 use crate::raster::display_list::{MAX_FRAME_METADATA_BYTES, NodeNotes, record_node_frame};
-use crate::raster::exact::noise_field::{with_noise_and_texture_enabled, with_seed_numbers};
+use crate::raster::exact::noise_field::with_noise_and_texture_enabled;
 use crate::raster::frame::{FrameHead, render_frame};
 use crate::raster::{RasterOptions, Rasterizer};
 
@@ -688,23 +688,6 @@ fn noise_and_seed_overrides_bypass_cache_without_reading_or_writing() {
     assert_eq!(res_noise.list_cache, ListCacheStatus::Unavailable);
     assert_eq!(
         res_noise
-            .output
-            .diagnostics
-            .iter()
-            .filter(|d| d.code == DIAG_CACHE_UNAVAILABLE)
-            .count(),
-        1
-    );
-    assert!(list_akdl_files(dir.path()).is_empty());
-
-    let res_seed = with_seed_numbers(&[(1, 1, [0.0, 0.0, 0.0])], || {
-        engine
-            .render("main.akdesign", Some("root"), &req)
-            .expect("render under seed override")
-    });
-    assert_eq!(res_seed.list_cache, ListCacheStatus::Unavailable);
-    assert_eq!(
-        res_seed
             .output
             .diagnostics
             .iter()

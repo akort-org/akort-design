@@ -257,3 +257,104 @@ fn a_moved_shape_snaps_where_it_ends_up() {
     let moved = still.moved([0.4 * step, 3.0]).cropped_at([-2, 1]);
     assert_eq!(moved.vertex(Point::ZERO), [2.0 + STEP, 2.0]);
 }
+
+/// D6-place-32137 at 3x: integer-offset texts stay put while a far rotated ellipse rounds its page place in f32.
+#[test]
+fn page_place_rounds_node_and_tile_centre_together_in_f32() {
+    let page_y = 32_137.7_f32;
+    let origin_y = page_y.trunc();
+    let frac_y = page_y - origin_y;
+    let viewport = ts([6.0, 0.0, 0.0, 0.0, 6.0, -6.0 * frac_y]);
+    let text = ts([1.0, 0.0, 16.0, 0.0, 1.0, 16.0 + frac_y]);
+    let canvas_text =
+        CanvasTransform::new(viewport, text, [0; 2]).on_page(viewport, Some([0.0, origin_y]));
+    assert_eq!(canvas_text.vertex(Point::new(0.0, 5.5))[1], 129.0);
+
+    let e1 = ts([
+        0.469_471_6,
+        -0.882_947_6,
+        237.892_32,
+        0.882_947_6,
+        0.469_471_6,
+        809.794_7 + frac_y,
+    ]);
+    let canvas_e1 =
+        CanvasTransform::new(viewport, e1, [0; 2]).on_page(viewport, Some([0.0, origin_y]));
+    let expected_y = ((f64::from(
+        ((32_137.7_f32 + 809.794_7_f32) * 6.0_f32) - (32_137.7_f32 * 6.0_f32 + 4864.0_f32),
+    ) + 4864.0)
+        * 256.0)
+        .round_ties_even()
+        / 256.0;
+    assert_eq!(canvas_e1.vertex(Point::ZERO)[1], expected_y as f32);
+}
+
+/// Dashstack 0:22042 at 2x: a Boolean operand with fractional local offset keeps sub-ULP precision when anchored to the Boolean.
+#[test]
+fn boolean_operand_anchored_to_boolean_keeps_sub_ulp_offset() {
+    let viewport = ts([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
+    let operand = ts([1.0, 0.0, 341.0 + 1.559_957, 0.0, 1.0, 209.0]);
+    let anchored = CanvasTransform::new(viewport, operand, [0; 2]).on_page_anchored(
+        viewport,
+        Some([36_687.0, 0.0]),
+        Some([341.0, 209.0]),
+    );
+    let exact = ((f64::from(341.0_f32 + 1.559_957_f32) * 2.0) * 256.0).round_ties_even() / 256.0;
+    assert_eq!(anchored.vertex(Point::ZERO)[0], exact as f32);
+    // Unanchored rounding at 37,028 loses sub-1/128 bits.
+    let unanchored =
+        CanvasTransform::new(viewport, operand, [0; 2]).on_page(viewport, Some([36_687.0, 0.0]));
+    assert_ne!(unanchored.vertex(Point::ZERO)[0], exact as f32);
+}
+
+#[test]
+fn bounds_of_includes_page_place_rounding() {
+    let viewport = ts([6.0, 0.0, 0.0, 0.0, 6.0, 0.0]);
+    let node = ts([1.0, 0.0, 0.125, 0.0, 1.0, 0.0]);
+    let canvas_ts =
+        CanvasTransform::new(viewport, node, [0; 2]).on_page(viewport, Some([1_000_001.0, 0.0]));
+    let rect = PathData::rect([0.0, 0.0, 10.536, 4.0]);
+    let right_vertex = f64::from(canvas_ts.vertex(Point::new(10.536, 0.0))[0]);
+    assert!(right_vertex > 64.21, "rounded edge {right_vertex}");
+    let bounds = canvas_ts.bounds_of(&rect).unwrap();
+    assert!(
+        bounds[2] >= right_vertex,
+        "bounds right {} lost rounded vertex {right_vertex}",
+        bounds[2]
+    );
+}
+
+#[test]
+fn bounds_and_page_shift_pad_cover_multi_tile_and_far_page_origins() {
+    let viewport = ts([6.0, 0.0, 0.0, 0.0, 6.0, 0.0]);
+    let page = Some([100_000_000.0, -100_000_000.0]);
+    let node = ts([1.0, 0.0, 4.5, 0.0, 1.0, 4.5]);
+    let canvas_ts = CanvasTransform::new(viewport, node, [0; 2]).on_page(viewport, page);
+    // Spans multiple 512-texel tiles (0..=2000 scene = 0..=12000 texels).
+    let wide = PathData::rect([0.0, 0.0, 2000.0, 2000.0]);
+    let bounds = canvas_ts.bounds_of(&wide).unwrap();
+    for (x, y) in [(0.0, 0.0), (2000.0, 0.0), (0.0, 2000.0), (2000.0, 2000.0)] {
+        let v = canvas_ts.vertex(Point::new(x, y));
+        assert!(
+            f64::from(v[0]) >= bounds[0] - 1e-3 && f64::from(v[0]) <= bounds[2] + 1e-3,
+            "x vertex {} outside {:?}",
+            v[0],
+            bounds
+        );
+        assert!(
+            f64::from(v[1]) >= bounds[1] - 1e-3 && f64::from(v[1]) <= bounds[3] + 1e-3,
+            "y vertex {} outside {:?}",
+            v[1],
+            bounds
+        );
+    }
+    let scene_box =
+        CanvasTransform::scene_bounds_in_frame(viewport, [0; 2], page, [4.5, 4.5, 2004.5, 2004.5])
+            .unwrap();
+    assert!(scene_box[0] <= bounds[0] && scene_box[2] >= bounds[2]);
+    assert!(scene_box[1] <= bounds[1] && scene_box[3] >= bounds[3]);
+    // At zero page origin, slack stays tiny so normal scenes do not bloat.
+    let near =
+        CanvasTransform::page_shift_pad(viewport, Some([0.0; 2]), [0.0, 0.0, 4096.0, 4096.0]);
+    assert!(near[0] < 0.01 && near[1] < 0.01, "{near:?}");
+}

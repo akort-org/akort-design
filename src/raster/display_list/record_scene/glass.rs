@@ -2,8 +2,8 @@
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, EffectKind, GlassEffect, NodeKind, NodeRecord, Paint, PaintKind, ProgressiveBlur,
-    Transform2D, is_glass_effect,
+    BlendMode, EffectKind, GlassEffect, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
+    PaintKind, ProgressiveBlur, Transform2D, is_glass_effect,
 };
 use crate::raster::effects::is_upright_glass;
 use crate::raster::exact::glass::GlassParams;
@@ -88,13 +88,7 @@ pub(super) fn collect_background_blurs(
             report_unproven_progressive(ctx, node, frame, true)?;
             continue;
         }
-        if !is_upright_glass(transform) {
-            let message = format!(
-                "effect {} (background blur) is turned, and the grid that Figma blurs behind a turned layer is not known",
-                effect + 1
-            );
-            ctx.emit_diag("BlurKernelApproximation", node.id.as_str(), message)?;
-        } else if !is_exact_radius(radius) {
+        if !is_exact_radius(radius) {
             report_gaussian(ctx, node, effect)?;
         }
     }
@@ -108,6 +102,7 @@ pub(super) fn collect_background_blurs(
             radius,
             is_rect: is_plain_rect(node) && is_upright_glass(transform),
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         });
@@ -129,12 +124,54 @@ fn is_one_rect(ctx: &RecordContext<'_>, silhouette: EffectSource) -> bool {
 /// Says of the blurs from the command `start` on that a clip to round corners cuts what lies there.
 ///
 /// Read from Figma's cell `ga-clip-20` in `G1-glass-alpha`: a clip that cuts nothing does not count.
-pub(super) fn mark_in_round_clip(ctx: &mut RecordContext<'_>, start: usize) {
+pub(super) fn mark_in_round_clip(
+    ctx: &mut RecordContext<'_>,
+    (node, frame): (&NodeRecord, NodeFrame),
+    start: usize,
+) {
+    let shadow = drop_shadow_box(node, frame);
     for command in ctx.builder.commands.iter_mut().skip(start) {
         for blur in blurs_of(command) {
             blur.is_in_round_clip = true;
+            blur.clip_shadow = joined(blur.clip_shadow, shadow);
         }
     }
+}
+
+fn joined(one: Option<[f32; 4]>, other: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    let (Some(a), Some(b)) = (one, other) else {
+        return one.or(other);
+    };
+    let [x0, y0, x1, y1] = a;
+    Some([x0.min(b[0]), y0.min(b[1]), x1.max(b[2]), y1.max(b[3])])
+}
+
+/// The box in the scene of all that the drop shadows of a frame paint.
+fn drop_shadow_box(node: &NodeRecord, frame: NodeFrame) -> Option<[f32; 4]> {
+    let effects = node.effects.iter().filter(|effect| effect.visible);
+    let boxes = effects.filter_map(|effect| match effect.kind {
+        EffectKind::DropShadow {
+            color,
+            offset_x,
+            offset_y,
+            radius,
+            spread,
+            ..
+        } if color.a > 0.0 => {
+            let reach = radius + spread;
+            let (x, y) = (offset_x - reach, offset_y - reach);
+            let own = frame.world_ts;
+            let ts = Transform2D {
+                m02: own.m00 * x + own.m01 * y + own.m02,
+                m12: own.m10 * x + own.m11 * y + own.m12,
+                ..own
+            };
+            let sides = [frame.w, frame.h].map(|side| side + 2.0 * reach);
+            (sides[0] > 0.0 && sides[1] > 0.0).then(|| scene_box(&ts, sides[0], sides[1]))
+        }
+        _ => None,
+    });
+    boxes.fold(None, |all, one| joined(all, Some(one)))
 }
 
 /// The blurs that a command shows below what follows it.
@@ -216,6 +253,7 @@ pub(super) fn settle_content_blurs(
 pub(super) fn collect_glass_effects(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
+    children: &[(OccurrenceId, NodeId)],
     shape: &mut ShapePath,
     frame: NodeFrame,
 ) -> DesignResult<Vec<GlassSpec>> {
@@ -226,20 +264,30 @@ pub(super) fn collect_glass_effects(
     if !has_glass {
         return Ok(Vec::new());
     }
-    let Some((path, fill_rule)) = shape.recorded(ctx)? else {
+    let outline = if node.kind == NodeKind::BooleanOperation {
+        super::super::record_boolean::boolean_outline_path(
+            ctx,
+            node,
+            children,
+            frame.world_ts,
+            frame.abs_origin,
+            frame.w,
+            frame.h,
+        )?
+    } else {
+        shape.recorded(ctx)?
+    };
+    let Some((path, fill_rule)) = outline else {
         return Ok(Vec::new());
     };
+    let is_rounded_box = is_rect_like_kind(node.kind);
     let radii = node.corner_radii;
-    let corner_radii = if node.kind == NodeKind::Ellipse {
-        [frame.w.min(frame.h) * 0.5; 4]
-    } else {
-        [
-            radii.top_left,
-            radii.top_right,
-            radii.bottom_right,
-            radii.bottom_left,
-        ]
-    };
+    let corner_radii = [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ];
     let mut specs = Vec::new();
     for (effect_idx, effect) in node.effects.iter().enumerate() {
         if !effect.visible {
@@ -299,6 +347,7 @@ pub(super) fn collect_glass_effects(
             fill_rule,
             transform: frame.world_ts,
             params,
+            is_rounded_box,
         });
     }
     Ok(specs)
@@ -369,13 +418,22 @@ fn report_glass_approximations(
             ),
         )?;
     }
-    let is_rounded_box = is_rect_like_kind(node.kind) && node.corner_smoothing <= 1e-4;
-    if !is_rounded_box {
+    if !is_rect_like_kind(node.kind) {
+        if glass.bevel > 0.0 && glass.light <= 0.0 {
+            ctx.emit_diag(
+                code,
+                id,
+                format!(
+                    "effect {at} (glass) on a non-rounded-box outline has bevelSize > 0; its height-field bevel profile was fitted on one reference cell (gl6-el-bevel10)"
+                ),
+            )?;
+        }
+    } else if node.corner_smoothing > 1e-4 {
         ctx.emit_diag(
             code,
             id,
             format!(
-                "effect {at} (glass) is on a shape other than a rounded box; its SDF and normal are approximated as a rounded box"
+                "effect {at} (glass) is on a smooth-corner box; its SDF and normal are approximated as circular corners"
             ),
         )?;
     }

@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use super::super::FigmaRounding;
+use super::fading::{PlacedMask, SilhouetteMask};
 use crate::ir::BooleanOp;
 
 /// Parts of a texel to which a rasteriser rounds the ends of a line, halves to the even one.
@@ -24,6 +26,11 @@ pub enum Silhouette {
     Combined {
         op: BooleanOp,
         parts: Vec<Self>,
+    },
+    /// A shape whose silhouette texels cast only where `mask` has non-zero alpha.
+    Masked {
+        inner: Box<Self>,
+        mask: SilhouetteMask,
     },
 }
 
@@ -95,7 +102,13 @@ impl Silhouette {
         places: [[f64; 2]; 2],
         rows: Range<i64>,
     ) -> Vec<Vec<Range<i64>>> {
-        let mut scan = RowScan::new(self, places, rows.clone());
+        let mut scan = RowScan::new(
+            self,
+            places,
+            rows.clone(),
+            i64::MIN / 2..i64::MAX / 2,
+            FigmaRounding::Export,
+        );
         rows.map(|row| scan.spans(row)).collect()
     }
 }
@@ -109,9 +122,9 @@ struct SnappedLine {
 }
 
 /// Walks down the rows of texels of a picture of a shape, which has one sample in the middle of each.
-pub(super) struct RowScan(ScanShape);
+pub(super) struct RowScan<'s>(ScanShape<'s>);
 
-enum ScanShape {
+enum ScanShape<'s> {
     Outline {
         /// Sorted by the upper end.
         lines: Vec<SnappedLine>,
@@ -130,24 +143,41 @@ enum ScanShape {
         op: BooleanOp,
         parts: Vec<Self>,
     },
+    Masked {
+        inner: Box<Self>,
+        mask: Option<PlacedMask<'s>>,
+        columns: Range<i64>,
+    },
 }
 
 type Spans = Vec<Range<i64>>;
 
-impl RowScan {
-    /// `places` holds scale and shift from the canvas to the picture along both axes; only `rows` will be asked for.
-    pub(super) fn new(shape: &Silhouette, places: [[f64; 2]; 2], rows: Range<i64>) -> Self {
-        Self(ScanShape::of(shape, places, &rows))
+impl<'s> RowScan<'s> {
+    /// `places` holds scale and shift from the canvas to the picture along both axes; only `rows` and `columns` will be asked for.
+    pub(super) fn new(
+        shape: &'s Silhouette,
+        places: [[f64; 2]; 2],
+        rows: Range<i64>,
+        columns: Range<i64>,
+        rounding: FigmaRounding,
+    ) -> Self {
+        Self(ScanShape::of(shape, places, &rows, &columns, rounding))
     }
 
     /// Texels inside the shape in this row, which must not lie above the one before.
     pub(super) fn spans(&mut self, row: i64) -> Spans {
-        self.0.spans(row * UNITS + UNITS / 2)
+        self.0.spans(row, row * UNITS + UNITS / 2)
     }
 }
 
-impl ScanShape {
-    fn of(shape: &Silhouette, places: [[f64; 2]; 2], rows: &Range<i64>) -> Self {
+impl<'s> ScanShape<'s> {
+    fn of(
+        shape: &'s Silhouette,
+        places: [[f64; 2]; 2],
+        rows: &Range<i64>,
+        columns: &Range<i64>,
+        rounding: FigmaRounding,
+    ) -> Self {
         match shape {
             Silhouette::Outline {
                 lines,
@@ -214,13 +244,18 @@ impl ScanShape {
                 op: *op,
                 parts: parts
                     .iter()
-                    .map(|part| Self::of(part, places, rows))
+                    .map(|part| Self::of(part, places, rows, columns, rounding))
                     .collect(),
+            },
+            Silhouette::Masked { inner, mask } => Self::Masked {
+                inner: Box::new(Self::of(inner, places, rows, columns, rounding)),
+                mask: mask.placed(places, rounding),
+                columns: columns.clone(),
             },
         }
     }
 
-    fn spans(&mut self, row: i64) -> Spans {
+    fn spans(&mut self, row_idx: i64, row: i64) -> Spans {
         match self {
             Self::Outline {
                 lines,
@@ -255,10 +290,26 @@ impl ScanShape {
             Self::Combined { op, parts } => {
                 let op = *op;
                 let mut parts = parts.iter_mut();
-                let first = parts.next().map(|part| part.spans(row));
+                let first = parts.next().map(|part| part.spans(row_idx, row));
                 parts.fold(first.unwrap_or_default(), |found, part| {
-                    combined(op, &found, &part.spans(row))
+                    combined(op, &found, &part.spans(row_idx, row))
                 })
+            }
+            Self::Masked {
+                inner,
+                mask,
+                columns,
+            } => {
+                let spans = inner.spans(row_idx, row);
+                let Some(mask) = mask else {
+                    return spans;
+                };
+                spans
+                    .into_iter()
+                    .map(|span| span.start.max(columns.start)..span.end.min(columns.end))
+                    .filter(|span| !span.is_empty())
+                    .flat_map(|span| mask.shown(row_idx, span))
+                    .collect()
             }
         }
     }

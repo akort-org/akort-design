@@ -164,6 +164,8 @@ impl DesignEngine {
             backend: req.render.backend,
             rounding: req.render.rounding,
             look: req.render.look,
+            emoji: self.emoji_source(&req.render).clone(),
+            font_dirs: self.config.font_dirs.clone(),
         };
         let mut hits = Vec::with_capacity(hit_ids.len());
         let mut pictures_attempted = 0usize;

@@ -1,5 +1,6 @@
 use super::{
-    BgBlurSpec, BooleanExpr, PaintCmd, PathData, ProgressiveBlurSpec, ResolvedPaint, TextureSpec,
+    BgBlurSpec, BooleanExpr, BooleanId, PaintCmd, PathData, ProgressiveBlurSpec, ResolvedPaint,
+    TextureSpec,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
@@ -22,6 +23,14 @@ impl ArenaItem for (u32, ProgressiveBlurSpec) {
 }
 
 impl ArenaItem for ((u32, u32), ProgressiveBlurSpec) {
+    fn compact(&mut self) {}
+
+    fn owned_heap_bytes(&self) -> Option<usize> {
+        Some(0)
+    }
+}
+
+impl ArenaItem for (BooleanId, [f32; 2]) {
     fn compact(&mut self) {}
 
     fn owned_heap_bytes(&self) -> Option<usize> {
@@ -393,6 +402,10 @@ mod tests {
                 d.code.capacity() + d.message.capacity() + node_id
             })
             .sum();
+        let fading_heap: usize = fading_fills
+            .iter()
+            .map(|(_, fill)| fill.owned_heap_bytes().unwrap_or(0))
+            .sum();
         vec_bytes(paths)
             + vec_bytes(stops)
             + vec_bytes(booleans)
@@ -403,6 +416,7 @@ mod tests {
             + vec_bytes(diagnostics)
             + path_heap
             + diag_heap
+            + fading_heap
             + booleans.iter().map(expr_bytes).sum::<usize>()
             + commands.iter().map(cmd_bytes).sum::<usize>()
     }
@@ -579,6 +593,7 @@ mod tests {
             radius: 2.0,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         };

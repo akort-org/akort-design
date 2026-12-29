@@ -16,7 +16,9 @@ use super::canvas::{Canvas, clip_box, grown, overlap, texels};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, MaskKind, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::{BgBlurSpec, DisplayList, PaintCmd, ProgressiveBlurSpec};
+use crate::raster::display_list::{
+    BgBlurSpec, DisplayList, PaintCmd, PathFillRule, PathId, PathVerb, ProgressiveBlurSpec,
+};
 use crate::raster::effects::{
     FADED_LAYER_PAD, SharpDrawnBounds, isolated_layer_blur_px, progressive_blur_px,
     sharp_command_read_pad_px, sharp_drawn_bounds,
@@ -48,6 +50,43 @@ pub(super) fn mask_bytes() -> u64 {
     let mask = PoolTextureFormat::R8Unorm.bytes_per_sample();
     let depth = PoolTextureFormat::Depth24PlusStencil8.bytes_per_sample();
     (mask + depth) * u64::from(MSAA_SAMPLES) + 3 * mask
+}
+
+/// Bytes per texel of chunked high-winding scratch (`R16Float` + two `Rg16Float` MSAA 4x buffers).
+fn chunked_winding_bytes() -> u64 {
+    let single = PoolTextureFormat::R16Float.bytes_per_sample();
+    let carry = PoolTextureFormat::Rg16Float.bytes_per_sample();
+    (single + 2 * carry) * u64::from(MSAA_SAMPLES)
+}
+
+/// Extra bytes per texel when a chunked high-winding draw (`72` B/texel) exceeds `frame_bytes()` (`48` B/texel).
+fn chunked_winding_extra_bytes() -> u64 {
+    drawn_bytes()
+        .saturating_add(chunked_winding_bytes())
+        .saturating_sub(frame_bytes())
+}
+
+/// Whether `path` under `fill_rule` can reach `STENCIL8_WINDING_LIMIT` (`128`) and enter the chunked winding route.
+fn may_chunk_winding(dl: &DisplayList, path: PathId, fill_rule: PathFillRule) -> bool {
+    if fill_rule != PathFillRule::NonZero {
+        return false;
+    }
+    let Some(data) = dl.path(path) else {
+        return false;
+    };
+    let mut turns = 0_usize;
+    for verb in &data.verbs {
+        turns += match verb {
+            PathVerb::LineTo => 1,
+            PathVerb::QuadTo => 2,
+            PathVerb::CubicTo => 3,
+            PathVerb::MoveTo | PathVerb::Close => 0,
+        };
+        if turns >= 128 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bytes per canvas texel for the two 4x-density (1024-cell/tile) ping-pong textures of a progressive blur.
@@ -91,8 +130,8 @@ impl BackdropSummary {
         page.max(cells)
     }
 
-    /// Peak VRAM of one redrawn glass tile (`<= 2n x 2n` picture with nested backdrop layers + `n x 2n` half + `n x n` blurred).
-    fn glass_tile_bytes(self, n_cap: u32) -> u64 {
+    /// Peak VRAM of one redrawn glass tile (`<= 2n x 2n` picture + `n x 2n` half + `n x n` blurred, plus outline mask / chunked winding when needed).
+    fn glass_tile_bytes(self, n_cap: u32, with_outline_mask: bool, chunked_mask: bool) -> u64 {
         let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample() * u64::from(MSAA_SAMPLES);
         let n = u64::from(n_cap);
         let side = 2 * n;
@@ -104,7 +143,20 @@ impl BackdropSummary {
                 .saturating_add(masks),
         );
         let blur = (n * side + n * n).saturating_mul(samples);
-        picture.saturating_add(blur)
+        let outline_mask = if with_outline_mask {
+            (n * n).saturating_mul(samples)
+        } else {
+            0
+        };
+        let backdrop_peak = picture.saturating_add(blur).saturating_add(outline_mask);
+        if with_outline_mask && chunked_mask {
+            // Nonzero high-winding mask takes 72 B/texel (`drawn_bytes + chunked_winding_bytes`) on `2n x 2n` alongside `half`.
+            let mask_pic = (side * side).saturating_mul(drawn_bytes() + chunked_winding_bytes());
+            let mask_half = (n * side).saturating_mul(samples);
+            backdrop_peak.max(mask_pic.saturating_add(mask_half))
+        } else {
+            backdrop_peak
+        }
     }
 }
 
@@ -151,9 +203,17 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
     let backdrop = summary.backdrop_bytes(dl);
     let mut effects = 0_u64;
     let mut glass_tile = 0_u64;
-    let mut isolated_blurred: Vec<bool> = Vec::new();
+    let mut isolated_flags: Vec<(bool, bool)> = Vec::new();
     let mut blurred_depth = 0_usize;
+    let mut open_layers = 0_u64;
+    let mut open_textured = 0_u64;
+    let mut peak_stack = frame_bytes();
     for (at, cmd) in dl.commands.iter().enumerate() {
+        if opens_layer(cmd) {
+            open_layers += 1;
+        } else if closes_layer(cmd) {
+            open_layers = open_layers.saturating_sub(1);
+        }
         match cmd {
             PaintCmd::PushIsolatedLayer {
                 layer_blur_radius,
@@ -162,21 +222,21 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
             } => {
                 let is_blurred = layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0)
                     || dl.progressive_layer_blur(at).is_some();
-                isolated_blurred.push(is_blurred);
+                let is_textured = dl.texture_layer(at).is_some();
+                isolated_flags.push((is_blurred, is_textured));
                 blurred_depth += usize::from(is_blurred);
+                open_textured += u64::from(is_textured);
                 if !bg_blurs.is_empty() {
                     effects = effects.max(frame_bytes() + backdrop);
                 }
                 if dl.progressive_layer_blur(at).is_some() {
                     effects = effects.max(progressive_cells_bytes());
                 }
-                if dl.texture_layer(at).is_some() {
-                    effects = effects.max(frame_bytes() + pixel_bytes());
-                }
             }
             PaintCmd::PopIsolatedLayer => {
-                if isolated_blurred.pop().unwrap_or(false) {
-                    blurred_depth = blurred_depth.saturating_sub(1);
+                if let Some((was_blurred, was_textured)) = isolated_flags.pop() {
+                    blurred_depth = blurred_depth.saturating_sub(usize::from(was_blurred));
+                    open_textured = open_textured.saturating_sub(u64::from(was_textured));
                 }
             }
             PaintCmd::BackgroundBlur { .. } => {
@@ -185,7 +245,12 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
             PaintCmd::Glass { spec, .. } => {
                 // Rounded `GlassLattice::n_cells` can reach `n_cap + 2` depending on scale.
                 let n = spec.params.lattice_cells() as u32 + 2;
-                glass_tile = glass_tile.max(summary.glass_tile_bytes(n));
+                let with_mask = !spec.is_rounded_box && spec.params.effective_depth() > 1.0e-9;
+                let chunked = may_chunk_winding(dl, spec.path, spec.fill_rule);
+                glass_tile = glass_tile.max(summary.glass_tile_bytes(n, with_mask, chunked));
+                if chunked {
+                    effects = effects.max(chunked_winding_extra_bytes());
+                }
                 if blurred_depth > 0 {
                     effects = effects.max(frame_bytes() + backdrop);
                 }
@@ -198,11 +263,15 @@ pub(in crate::raster::gpu) fn whole_frame_bound(dl: &DisplayList, size: [u32; 2]
             }
             _ => {}
         }
+        // Stacked texture layers keep each enclosing source frame open while replaying inner levels.
+        let current_stack = frame_bytes()
+            .saturating_mul(1 + open_layers)
+            .saturating_add(open_textured.saturating_mul(frame_bytes() + pixel_bytes()));
+        peak_stack = peak_stack.max(current_stack);
     }
-    let layers = frame_bytes().saturating_mul(1 + summary.dl_depth);
     let texels = texels(FrameArea::full(size));
     texels
-        .saturating_mul(layers.saturating_add(effects))
+        .saturating_mul(peak_stack.saturating_add(effects))
         .saturating_add(glass_tile)
         .saturating_add(output_bytes(texels))
 }
@@ -504,7 +573,7 @@ impl Frames {
                         is_progressive: true,
                     }
                 }
-                None => frame.spill(shape, canvas.backdrop_reach(spec.radius)),
+                None => frame.spill(shape, canvas.backdrop_reach(spec.radius, spec.transform)),
             }
         };
         let mut below = Below::Nothing;
@@ -554,7 +623,7 @@ impl Frames {
                     whole
                 };
                 // Any other mode blends with the blurs where they are.
-                let copy = if *blend_mode == BlendMode::Normal {
+                let copy = if matches!(*blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
                     frame_bytes()
                 } else {
                     0
@@ -616,13 +685,45 @@ impl Frames {
                         let visible = overlap(overlap(shape, frame.region), frame.visible());
                         let n_cells = GlassLattice::new(spec.params, f64::from(canvas.eff_scale))
                             .n_cells as u32;
-                        let tile_bytes = summary.glass_tile_bytes(n_cells);
+                        let with_mask =
+                            !spec.is_rounded_box && spec.params.effective_depth() > 1.0e-9;
+                        let mask_n = if with_mask {
+                            let fwd = crate::raster::exact::glass::GlassTransform::from_canvas_ts(
+                                canvas.viewport_ts,
+                                spec.transform,
+                            )
+                            .map_or([canvas.eff_scale, 0.0, 0.0, canvas.eff_scale], |xf| {
+                                xf.fwd_linear
+                            });
+                            GlassLattice::new_outline_mask(
+                                spec.params,
+                                f64::from(canvas.eff_scale),
+                                fwd,
+                            )
+                            .n_cells as u32
+                        } else {
+                            0
+                        };
+                        let n_peak = n_cells.max(mask_n);
+                        let chunked = may_chunk_winding(dl, spec.path, spec.fill_rule);
+                        let mut tile_bytes = summary.glass_tile_bytes(n_peak, with_mask, chunked);
+                        if chunked {
+                            let samples = PoolTextureFormat::Rgba8Unorm.bytes_per_sample()
+                                * u64::from(MSAA_SAMPLES);
+                            let held_tiles = (1 + u64::from(with_mask))
+                                * u64::from(n_peak)
+                                * u64::from(n_peak)
+                                * samples;
+                            let main_extra =
+                                texels(frame.region).saturating_mul(chunked_winding_extra_bytes());
+                            tile_bytes = tile_bytes.max(main_extra.saturating_add(held_tiles));
+                        }
                         self.steps.push((
                             command,
                             Step::Glass {
                                 visible,
                                 tile_bytes,
-                                tile_side: 2 * n_cells,
+                                tile_side: 2 * n_peak,
                             },
                         ));
                         if frame.is_blurred || !canvas.is_axis_aligned() {

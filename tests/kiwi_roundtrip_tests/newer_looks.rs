@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use akort_design::engine::{DesignEngine, RenderRequest};
+use akort_design::engine::{DesignEngine, ListCacheMode, RenderRequest};
 use akort_design::ir::{
     AkDesignDocument, AssetSnapshot, AssetStore, ParseMode, PreservedFigData, TEXT_LEVEL,
 };
@@ -321,7 +321,7 @@ fn newer_effects_have_words_and_the_fields_of_figma() {
         if !name.starts_with("progressive") {
             let message = format!("unsupported {name} skipped during rasterization");
             let expected = ("UnsupportedEffectDiagnostic".to_owned(), message);
-            let is_drawn = name == "glass effect";
+            let is_drawn = matches!(name, "glass effect" | "noise effect" | "texture effect");
             assert_ne!(reported(row, &[]).contains(&expected), is_drawn, "{row}");
         }
     }
@@ -834,7 +834,11 @@ fn a_progressive_blur_is_drawn_as_progressive_without_spurious_diagnostic() {
         std::fs::write(dir.path().join("doc.akdesign"), text).unwrap();
         let fig = compile_fig(&doc, &AssetStore::new(), None).unwrap();
         std::fs::write(dir.path().join("doc.fig"), fig).unwrap();
-        let request = RenderRequest::default();
+        // `doc.akdesign` changes between the calls, which the display-list cache would note.
+        let request = RenderRequest {
+            list_cache: ListCacheMode::Off,
+            ..RenderRequest::default()
+        };
         let board = Some("board");
         [
             engine.render("doc.akdesign", board, &request),

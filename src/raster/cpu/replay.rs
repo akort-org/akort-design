@@ -3,38 +3,35 @@ use std::sync::Arc;
 
 use tiny_skia::{Mask, Pixmap};
 
-use crate::error::{DesignError, DesignResult};
+use crate::error::DesignResult;
 use crate::ir::{BlendMode, StrokeAlign, Transform2D};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{
-    BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathFillRule,
-    ResolvedPaint, StrokeAlignClip, StrokeSpec, expand_stroke_path_for_scale,
+    BooleanId, DisplayList, ExpandedStroke, PaintCmd, PathData, PathFillRule, ResolvedPaint,
+    StrokeAlignClip, StrokeSpec, expand_stroke_path_for_scale,
 };
-use crate::raster::effects::{
-    RoundRectCaster, layer_blur_px, progressive_blur_px, tent_fallback_diagnostic,
-};
-use crate::raster::exact::tent::TentKind;
+use crate::raster::effects::{layer_blur_px, progressive_blur_px};
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::hairline::{hairline_coverage, hairline_opacity, hairline_outline};
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint::is_custom_blend_mode;
-use crate::raster::push_diagnostic_dedup_into;
 
 use super::compositing::SurfaceStack;
-use super::effects::{
-    ShadowSource, ShadowSpec, TentEffect, fractional_effect_offset, is_unblurred,
-};
+use super::effects::ShadowSpec;
 use super::images::PaintGeometry;
 use super::row_cull::index_after_group;
 use super::{CachedStroke, CapturedMask, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 
 #[path = "replay_helpers.rs"]
 mod replay_helpers;
+#[path = "replay_shadows.rs"]
+mod replay_shadows;
 
 use replay_helpers::{
     is_outside_band, max_boolean_stroke_weight, resolve_bg_blur, subtree_end, with_shadow_reach,
 };
 pub(super) use replay_helpers::{malformed, path_data, shape};
+use replay_shadows::ShadowKind;
 
 const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
@@ -45,12 +42,6 @@ struct CmdPaint<'c> {
     paint: &'c ResolvedPaint,
     blend_mode: BlendMode,
     opacity: f32,
-}
-
-#[derive(Clone, Copy)]
-enum ShadowKind {
-    Drop { show_behind_node: bool },
-    Inner,
 }
 
 impl CpuTinySkiaBackend<'_> {
@@ -582,14 +573,14 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Ok(());
         };
+        let place = surfaces.view().place(cmd.transform);
         let ink = expanded.stroke_path.bounds;
         if expanded.arrow_caps_path.is_none()
             && !matches!(cmd.paint, ResolvedPaint::Image { .. })
-            && self.draws_no_visible_row(surfaces.view(), ink, ts, 0.0)
+            && self.draws_no_visible_row(surfaces.view(), ink, place, 0.0)
         {
             return Ok(());
         }
-        let place = surfaces.view().place(cmd.transform);
         let geom = PaintGeometry {
             shape: Shape {
                 outline: (&expanded.stroke_path).into(),
@@ -735,172 +726,6 @@ impl CpuTinySkiaBackend<'_> {
             self.stroke_cache_bytes = self.stroke_cache_bytes.saturating_add(bytes);
         }
         Ok(entry)
-    }
-
-    fn replay_shadow(
-        &mut self,
-        dl: &DisplayList,
-        surfaces: &mut SurfaceStack<'_>,
-        source: EffectSource,
-        spec: ShadowSpec,
-        kind: ShadowKind,
-    ) -> DesignResult<()> {
-        let view = surfaces.view();
-        let (path, spread_path, fill_rule, transform) = match source {
-            EffectSource::Path {
-                path,
-                fill_rule,
-                transform,
-            }
-            | EffectSource::RoundRect {
-                path,
-                fill_rule,
-                transform,
-                ..
-            } => (path, None, fill_rule, transform),
-            EffectSource::SpreadPath {
-                path,
-                spread_path,
-                fill_rule,
-                transform,
-            } => (path, Some(spread_path), fill_rule, transform),
-            EffectSource::Boolean(id) => {
-                let size = surfaces.size();
-                let Some(coverage) = self.boolean_coverage(dl, id, view, size)? else {
-                    return Ok(());
-                };
-                let src = ShadowSource::Boolean(&coverage);
-                if self.replay_raster_shadow(dl, surfaces, source, src, spec, kind)? {
-                    return Ok(());
-                }
-                if !is_unblurred(spec, self.eff_scale) {
-                    return self.apply_shadow(surfaces, [src; 2], spec, kind);
-                }
-                // Nothing but its edges tells how far it moves.
-                let offset = spec
-                    .offset
-                    .map(|v| fractional_effect_offset(v, self.eff_scale));
-                let moved = self.moved_boolean_coverage(dl, id, (view, offset), size)?;
-                let Some(moved) = moved else {
-                    return Ok(());
-                };
-                let spec = ShadowSpec {
-                    offset: [0.0; 2],
-                    ..spec
-                };
-                let sources = [ShadowSource::Boolean(&moved), src];
-                return self.apply_shadow(surfaces, sources, spec, kind);
-            }
-        };
-        let own = shape(dl, view, path, fill_rule, transform)?;
-        if own.outline.is_empty() {
-            return Ok(());
-        }
-        let cast = match spread_path {
-            Some(id) if path_data(dl, id)?.is_empty() => {
-                let message = format!("spread path {} is empty", id.0);
-                return Err(DesignError::Internal(message));
-            }
-            Some(id) => shape(dl, view, id, fill_rule, transform)?,
-            None => own,
-        };
-        let spec = ShadowSpec {
-            spread: source.kernel_spread(spec.spread),
-            ..spec
-        };
-        let sources = [cast, own].map(ShadowSource::Path);
-        if let EffectSource::RoundRect {
-            rect,
-            radius,
-            is_circle,
-            ..
-        } = source
-        {
-            let caster = RoundRectCaster {
-                rect,
-                radius,
-                transform,
-                is_circle,
-            };
-            if self.replay_tent_shadow(surfaces, caster, sources[1], spec, kind)? {
-                return Ok(());
-            }
-        }
-        if self.replay_raster_shadow(dl, surfaces, source, sources[1], spec, kind)? {
-            return Ok(());
-        }
-        self.apply_shadow(surfaces, sources, spec, kind)
-    }
-
-    /// False for a shadow with hard edges.
-    fn replay_raster_shadow(
-        &mut self,
-        dl: &DisplayList,
-        surfaces: &mut SurfaceStack<'_>,
-        source: EffectSource,
-        own: ShadowSource<'_>,
-        spec: ShadowSpec,
-        kind: ShadowKind,
-    ) -> DesignResult<bool> {
-        let own = match kind {
-            ShadowKind::Drop { show_behind_node } => ((!show_behind_node).then_some(own), false),
-            ShadowKind::Inner => (Some(own), true),
-        };
-        let view = surfaces.view();
-        let place = (view, self.surface_rows(view, surfaces.size().1));
-        let surface = surfaces.target_and_clip();
-        self.apply_raster_shadow(dl, surface, source, own, spec, place)
-    }
-
-    /// False if the shadow has no closed form after all and must be drawn from its path.
-    fn replay_tent_shadow(
-        &mut self,
-        surfaces: &mut SurfaceStack<'_>,
-        caster: RoundRectCaster,
-        own: ShadowSource<'_>,
-        spec: ShadowSpec,
-        kind: ShadowKind,
-    ) -> DesignResult<bool> {
-        if self.look.is_gaussian() && spec.radius > 0.0 {
-            return Ok(false);
-        }
-        let view = surfaces.view();
-        let frame = view.frame;
-        let (tent_kind, own) = match kind {
-            ShadowKind::Drop { show_behind_node } => {
-                (TentKind::Drop, (!show_behind_node).then_some(own))
-            }
-            ShadowKind::Inner => (TentKind::Inner, Some(own)),
-        };
-        match TentEffect::new(tent_kind, caster, spec, (view, frame, self.eff_scale)) {
-            Ok(effect) => {
-                let rows = self.surface_rows(view, surfaces.size().1);
-                let (target, clip) = surfaces.target_and_clip();
-                self.apply_tent_shadow(target, clip, own, effect, spec, rows)?;
-                Ok(true)
-            }
-            Err(reason) => {
-                push_diagnostic_dedup_into(&mut self.diagnostics, tent_fallback_diagnostic(reason));
-                Ok(false)
-            }
-        }
-    }
-
-    fn apply_shadow(
-        &mut self,
-        surfaces: &mut SurfaceStack<'_>,
-        sources: [ShadowSource<'_>; 2],
-        spec: ShadowSpec,
-        kind: ShadowKind,
-    ) -> DesignResult<()> {
-        let rows = self.surface_rows(surfaces.view(), surfaces.size().1);
-        let (target, clip) = surfaces.target_and_clip();
-        match kind {
-            ShadowKind::Drop { show_behind_node } => {
-                self.apply_drop_shadow(target, clip, sources, spec, show_behind_node, rows)
-            }
-            ShadowKind::Inner => self.apply_inner_shadow(target, clip, sources, spec, rows),
-        }
     }
 
     fn replay_boolean(

@@ -342,6 +342,11 @@ pub(super) fn encode_effect_source(
             write_fill_rule(out, *fill_rule)?;
             write_transform(out, transform)
         }
+        EffectSource::SpreadBoolean { own, cast } => {
+            out.write_u8(4)?;
+            out.write_u32(own.0)?;
+            out.write_u32(cast.0)
+        }
     }
 }
 
@@ -368,6 +373,10 @@ pub(super) fn decode_effect_source(r: &mut Reader<'_>) -> Result<EffectSource, L
             fill_rule: read_fill_rule(r)?,
             transform: read_transform(r)?,
         }),
+        4 => Ok(EffectSource::SpreadBoolean {
+            own: BooleanId(r.read_u32()?),
+            cast: BooleanId(r.read_u32()?),
+        }),
         _ => Err(ListDecodeError::Invalid {
             what: "EffectSource",
             at,
@@ -386,6 +395,7 @@ pub(super) fn encode_bg_blur_spec(
         radius,
         is_rect,
         is_in_round_clip,
+        clip_shadow,
         cut,
         ink,
     } = spec;
@@ -395,6 +405,7 @@ pub(super) fn encode_bg_blur_spec(
     out.write_f32(*radius)?;
     out.write_bool(*is_rect)?;
     out.write_bool(*is_in_round_clip)?;
+    out.write_opt(clip_shadow.as_ref(), |out, rect| out.write_f32_4(*rect))?;
     out.write_opt(cut.as_ref(), |out, src| encode_effect_source(src, out))?;
     out.write_opt(ink.as_ref(), |out, rect| out.write_f32_4(*rect))
 }
@@ -407,6 +418,7 @@ pub(super) fn decode_bg_blur_spec(r: &mut Reader<'_>) -> Result<BgBlurSpec, List
         radius: r.read_f32()?,
         is_rect: r.read_bool()?,
         is_in_round_clip: r.read_bool()?,
+        clip_shadow: r.read_opt(Reader::read_f32_4)?,
         cut: r.read_opt(decode_effect_source)?,
         ink: r.read_opt(Reader::read_f32_4)?,
     })
@@ -421,6 +433,7 @@ pub(super) fn encode_glass_spec(
         fill_rule,
         transform,
         params,
+        is_rounded_box,
     } = spec;
     let GlassParams {
         size,
@@ -446,7 +459,8 @@ pub(super) fn encode_glass_spec(
     out.write_f32(angle_deg)?;
     out.write_f32(frost)?;
     out.write_f32(bevel)?;
-    out.write_f32(reflection)
+    out.write_f32(reflection)?;
+    out.write_bool(*is_rounded_box)
 }
 
 pub(super) fn decode_glass_spec(r: &mut Reader<'_>) -> Result<GlassSpec, ListDecodeError> {
@@ -466,6 +480,7 @@ pub(super) fn decode_glass_spec(r: &mut Reader<'_>) -> Result<GlassSpec, ListDec
             bevel: r.read_f32()?,
             reflection: r.read_f32()?,
         },
+        is_rounded_box: r.read_bool()?,
     })
 }
 

@@ -69,6 +69,18 @@ impl PictureCells {
         self.cells
     }
 
+    pub(super) fn size(&self) -> [usize; 2] {
+        self.size
+    }
+
+    pub(super) fn width(&self) -> usize {
+        self.size[0]
+    }
+
+    pub(super) fn from_raw(size: [usize; 2], cells: Vec<Pixel>) -> Self {
+        Self { size, cells }
+    }
+
     /// Writes the cells of an area of one part over those `below`; `texel` is the picture of `pass` at a column and a row.
     pub fn reduce(
         &mut self,

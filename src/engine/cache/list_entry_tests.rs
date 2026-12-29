@@ -66,6 +66,8 @@ fn sample_list(budget: &RequestMemoryBudget) -> DisplayList {
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: budget.clone(),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let target = resolve_standalone_target(&doc, &resolved, &NodeId::new("1:1")).unwrap();
     let (list, _) = record_node_frame(

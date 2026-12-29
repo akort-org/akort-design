@@ -404,6 +404,8 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: budget.clone(),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let (dl, _) = record_node_display_list(
         inputs,
@@ -468,4 +470,173 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
             "slice grid {grid:?} differed from whole frame"
         );
     }
+}
+
+#[test]
+fn widening_round_cap_bounds_hold_cap_bulge_on_line_and_vector() {
+    let points = vec![wp(0.0, 0.25, 0.25, 0), wp(1.0, 1.0, 1.0, 0)];
+    let (doc, mut node) = wp_vector("M 0 0 L 16 0", 16.0, points);
+    node.width = 16.0;
+    node.height = 0.0;
+    node.strokes[0].cap = StrokeCap::Round;
+    let mut doc = doc;
+    doc.nodes.insert(node.id.clone(), node.clone());
+
+    let (dl, _) = record(&doc, &node);
+    let outline = match dl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => dl.path(*path).expect("outline path"),
+        other => panic!("expected FillPath, got {other:?}"),
+    };
+    let [ox0, oy0, ox1, oy1] = outline.bounds;
+    let vbox = stroked_box(&node, [0.0, 0.0, 16.0, 0.0], false);
+    assert!(
+        vbox[0] <= ox0 && vbox[1] <= oy0 && vbox[2] >= ox1 && vbox[3] >= oy1,
+        "vector stroked_box {vbox:?} must enclose outline bounds {:?}",
+        outline.bounds
+    );
+
+    let mut line = node.clone();
+    line.kind = NodeKind::Line;
+    line.width = 32.0;
+    line.vector = None;
+    let mut ldoc = AkDesignDocument::default();
+    ldoc.nodes.insert(line.id.clone(), line.clone());
+    let (ldl, _) = record(&ldoc, &line);
+    let lout = match ldl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => ldl.path(*path).expect("line outline"),
+        other => panic!("expected FillPath, got {other:?}"),
+    };
+    let [lx0, ly0, lx1, ly1] = lout.bounds;
+    let lbox = stroked_box(&line, [0.0, 0.0, 32.0, 0.0], false);
+    assert!(
+        lbox[0] <= lx0 && lbox[1] <= ly0 && lbox[2] >= lx1 && lbox[3] >= ly1,
+        "line stroked_box {lbox:?} must enclose outline bounds {:?}",
+        lout.bounds
+    );
+}
+
+#[test]
+fn diagonal_widening_round_cap_is_not_cropped_on_standalone_export() {
+    use crate::raster::transforms::resolve_standalone_target;
+    use crate::raster::{RasterOptions, Rasterizer, RenderBackend};
+
+    let d = 100.0_f32 * std::f32::consts::FRAC_1_SQRT_2;
+    let points = vec![wp(0.0, 0.5, 0.5, 0), wp(1.0, 1.0, 1.0, 0)];
+    let (mut doc, mut vec_node) = wp_vector(&format!("M 0 0 L {d} {d}"), 100.0, points);
+    vec_node.id = NodeId::new("diag-vec");
+    vec_node.width = d;
+    vec_node.height = d;
+    vec_node.strokes[0].cap = StrokeCap::Round;
+    vec_node.strokes[0].join = StrokeJoin::Bevel;
+    doc.nodes.insert(vec_node.id.clone(), vec_node.clone());
+
+    let (dl, _) = record(&doc, &vec_node);
+    let outline = match dl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => dl.path(*path).expect("outline path"),
+        other => panic!("expected FillPath, got {other:?}"),
+    };
+    let [ox0, oy0, ox1, oy1] = outline.bounds;
+    let vbox = stroked_box(&vec_node, [0.0, 0.0, d, d], false);
+    assert!(
+        vbox[0] <= ox0 && vbox[1] <= oy0 && vbox[2] >= ox1 && vbox[3] >= oy1,
+        "diagonal vector stroked_box {vbox:?} must enclose outline bounds {:?}",
+        outline.bounds
+    );
+
+    let (ox, oy) = (150.0_f32, 150.0_f32);
+    let mut placed = vec_node.clone();
+    placed.id = NodeId::new("placed-diag-vec");
+    (placed.transform.m02, placed.transform.m12) = (ox, oy);
+    let board = NodeRecord {
+        id: NodeId::new("board"),
+        name: "board".to_owned(),
+        kind: NodeKind::Frame,
+        is_artboard: true,
+        width: 420.0,
+        height: 420.0,
+        children: vec![placed.id.clone()],
+        ..NodeRecord::default()
+    };
+    doc.nodes.insert(board.id.clone(), board);
+    doc.nodes.insert(placed.id.clone(), placed);
+
+    let resolved = ResolvedView::default();
+    let noop = Noop;
+    let assets = NoAssets;
+    let rast = Rasterizer::new(&doc, &resolved, &assets, &noop, &noop);
+    let opts = RasterOptions {
+        scale: 1.0,
+        backend: RenderBackend::Cpu,
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        budget: RequestMemoryBudget::new(32 * 1024 * 1024),
+        ..RasterOptions::default()
+    };
+    let alone = rast.render_node(&vec_node.id, &opts).unwrap();
+    let full = rast.render_node(&NodeId::new("board"), &opts).unwrap();
+    let crop = resolve_standalone_target(&doc, &resolved, &vec_node.id)
+        .unwrap()
+        .crop_bounds;
+    let (cx0, cy0) = ((ox + crop.0).floor() as i32, (oy + crop.1).floor() as i32);
+    let (cw, ch) = (alone.image.width as i32, alone.image.height as i32);
+    let (bw, bh) = (full.image.width as i32, full.image.height as i32);
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = ((y * bw + x) * 4) as usize;
+            let px = &full.image.pixels[i..i + 4];
+            let inside = x >= cx0 && x < cx0 + cw && y >= cy0 && y < cy0 + ch;
+            if !inside {
+                assert_eq!(
+                    px,
+                    &[255, 255, 255, 255],
+                    "diagonal widening round cap clipped at board ({x}, {y}), crop={crop:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn widening_square_cap_bounds_hold_flared_corners_on_line_and_diagonal_vector() {
+    let points = vec![wp(0.0, 0.25, 0.25, 0), wp(1.0, 1.0, 1.0, 0)];
+    let mut line = wp_vector("M 0 0 L 32 0", 16.0, points.clone()).1;
+    line.kind = NodeKind::Line;
+    line.width = 32.0;
+    line.height = 0.0;
+    line.vector = None;
+    line.strokes[0].cap = StrokeCap::Square;
+    let mut ldoc = AkDesignDocument::default();
+    ldoc.nodes.insert(line.id.clone(), line.clone());
+    let (ldl, _) = record(&ldoc, &line);
+    let lout = match ldl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => ldl.path(*path).expect("line outline"),
+        other => panic!("expected FillPath, got {other:?}"),
+    };
+    let [lx0, ly0, lx1, ly1] = lout.bounds;
+    let lbox = stroked_box(&line, [0.0, 0.0, 32.0, 0.0], false);
+    assert!(
+        lbox[0] <= lx0 && lbox[1] <= ly0 && lbox[2] >= lx1 && lbox[3] >= ly1,
+        "line stroked_box {lbox:?} must enclose flared square cap bounds {:?}",
+        lout.bounds
+    );
+
+    let d = 32.0_f32 * std::f32::consts::FRAC_1_SQRT_2;
+    let (mut doc, mut vec_node) = wp_vector(&format!("M 0 0 L {d} {d}"), 16.0, points);
+    vec_node.id = NodeId::new("diag-sq-vec");
+    vec_node.width = d;
+    vec_node.height = d;
+    vec_node.strokes[0].cap = StrokeCap::Square;
+    vec_node.strokes[0].join = StrokeJoin::Bevel;
+    doc.nodes.insert(vec_node.id.clone(), vec_node.clone());
+    let (dl, _) = record(&doc, &vec_node);
+    let outline = match dl.commands.as_slice() {
+        [PaintCmd::FillPath { path, .. }] => dl.path(*path).expect("outline path"),
+        other => panic!("expected FillPath, got {other:?}"),
+    };
+    let [ox0, oy0, ox1, oy1] = outline.bounds;
+    let vbox = stroked_box(&vec_node, [0.0, 0.0, d, d], false);
+    assert!(
+        vbox[0] <= ox0 && vbox[1] <= oy0 && vbox[2] >= ox1 && vbox[3] >= oy1,
+        "diagonal vector stroked_box {vbox:?} must enclose flared square cap bounds {:?}",
+        outline.bounds
+    );
 }

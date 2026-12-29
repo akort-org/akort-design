@@ -90,8 +90,12 @@ pub(crate) fn per_side_stroke(
         };
         return Ok(Some(ring(problem)));
     }
-    if stroke.align == StrokeAlign::Center && is_round([w, h], radii) {
-        let problem = "no export has shown centred sides of different weights on round corners";
+    // Rectangles draw centred sides as straight bars, as in the oracle's cells w3-*-center-r24; a frame was never seen.
+    let is_shown =
+        !is_dashed && matches!(node.kind, NodeKind::Rectangle | NodeKind::RoundedRectangle);
+    if stroke.align == StrokeAlign::Center && is_round([w, h], radii) && !is_shown {
+        let problem =
+            "no export has shown such centred sides of different weights on round corners";
         return Ok(Some(ring(Some(problem))));
     }
     let sides = SideStrokes {

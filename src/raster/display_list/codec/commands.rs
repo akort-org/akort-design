@@ -316,8 +316,8 @@ pub(super) fn decode_cmd(
             let opacity = r.read_f32()?;
             let blend_mode = read_blend_mode(r)?;
             let layer_blur_radius = r.read_opt(Reader::read_f32)?;
-            // Minimum BgBlurSpec is 37 bytes (PathId + fill_rule + transform + radius + 4 flags).
-            let count = r.read_count(37)?;
+            // Minimum BgBlurSpec is 38 bytes (PathId + fill_rule + transform + radius + 5 flags).
+            let count = r.read_count(38)?;
             let blurs_res = reserve_temp(tables.budget, slot_bytes::<BgBlurSpec>(count))?;
             let mut bg_blurs = Vec::with_capacity(count);
             for _ in 0..count {

@@ -40,8 +40,9 @@ fn only_even_corners_without_a_stroke_are_cut_from_a_box() {
         (push([8.0, 8.0, 0.0, 8.0], false), false),
     ];
     let dl = builder.finish();
+    let empty = ShadowImageMasks::empty();
     for (path, is_cut) in cases {
-        let mut outlines = Outlines::new(&dl, Affine::IDENTITY);
+        let mut outlines = Outlines::new(&dl, &empty, Affine::IDENTITY, false, false);
         let found = outlines.outline(path, PathFillRule::NonZero, Transform2D::identity());
         let found = found.unwrap().unwrap();
         assert_eq!(matches!(found, Silhouette::Rounded(_)), is_cut);
@@ -103,7 +104,9 @@ fn round_corners_hold_the_samples_of_true_circles() {
             ([4.375, 6.8125], [0.75, 2.303]),
             ([9.0, 7.5], [0.484375, 1.1015625]),
         ] {
-            let mut outlines = Outlines::new(&dl, Affine::translate((at[0], at[1])));
+            let empty = ShadowImageMasks::empty();
+            let mut outlines =
+                Outlines::new(&dl, &empty, Affine::translate((at[0], at[1])), false, false);
             let found = if kind == Kind::Clip {
                 let children = vec![leaf(path), leaf(all)];
                 let op = BooleanOp::Intersect;
@@ -198,6 +201,7 @@ fn extreme_shadow_flatten_returns_limit_exceeded_instead_of_oom() {
     let err = raster_shadow(
         &dl,
         caster,
+        &ShadowImageMasks::empty(),
         scale,
         (FigmaRounding::Export, BlurLook::default()),
     )

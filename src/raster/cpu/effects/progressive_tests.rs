@@ -124,6 +124,7 @@ fn progressive_bg_canvas_charges_live_buffers_and_releases_guards() {
                 radius: 8.0,
                 is_rect: true,
                 is_in_round_clip: false,
+                clip_shadow: None,
                 cut: None,
                 ink: None,
             },

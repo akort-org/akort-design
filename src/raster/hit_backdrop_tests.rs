@@ -97,6 +97,8 @@ fn build_with_ctx(
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(16 * MIB),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let mut ctx = RecordContext::new(inputs, crop, background).unwrap();
     build(&mut ctx);
@@ -127,6 +129,7 @@ fn glass_spec(path: PathId) -> GlassSpec {
             bevel: 1.0,
             reflection: 0.1,
         },
+        is_rounded_box: true,
     }
 }
 
@@ -140,6 +143,7 @@ fn bg_blur_spec(path: PathId) -> BgBlurSpec {
         is_in_round_clip: false,
         cut: None,
         ink: None,
+        clip_shadow: None,
     }
 }
 
@@ -456,6 +460,7 @@ fn backdrop_mask_inside_round_clip() {
                             size: [40.0, 40.0],
                             ..glass_spec(full).params
                         },
+                        is_rounded_box: true,
                     },
                     opacity: 1.0,
                 })
@@ -760,6 +765,8 @@ fn large_screen_depth_1_reports_hit_work_and_stays_fast() {
         cosmic_shaper: Some(&shaper),
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(64 * MIB),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let roots = [(OccurrenceId::new("root"), NodeId::new("root"))];
     let metadata = RequestMemoryBudget::new(MAX_FRAME_METADATA_BYTES);
@@ -811,6 +818,8 @@ fn bench_material3_screen_depth_1() {
         cosmic_shaper: Some(&shaper),
         limits,
         budget: RequestMemoryBudget::new(512 * MIB),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let (list, _) =
         crate::raster::display_list::record_node_display_list(inputs, &target, None, Some(1.0))

@@ -44,6 +44,8 @@ fn make_ctx<'a>(
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(1024 * 1024),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap()
 }

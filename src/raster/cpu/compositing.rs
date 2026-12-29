@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tiny_skia::{Mask, MaskType, Pixmap, Point};
+use tiny_skia::{Mask, MaskType, Pixmap};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
@@ -193,7 +193,7 @@ impl<'t> SurfaceStack<'t> {
             || !self.frames.iter().all(|frame| match &frame.kind {
                 LayerKind::Isolated {
                     opacity,
-                    blend_mode: BlendMode::Normal,
+                    blend_mode: BlendMode::Normal | BlendMode::PassThrough,
                     bg_blurs,
                     ..
                 } => *opacity >= 1.0 && bg_blurs.is_empty(),
@@ -344,9 +344,9 @@ impl CpuTinySkiaBackend<'_> {
         let has_bg_blur = bg_blurs
             .iter()
             .any(|b| b.radius.is_finite() && b.radius > 0.0);
-        if has_bg_blur && blend_mode == BlendMode::Normal {
+        if has_bg_blur && matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
             let glass = (bg_blurs.as_slice(), below);
-            return self.composite_layer_over_glass(dl, s, &layer, glass, opacity);
+            return self.composite_layer_over_glass(dl, s, &layer, glass, opacity, blend_mode);
         }
         if has_bg_blur {
             for blur in &bg_blurs {
@@ -575,7 +575,7 @@ impl CpuTinySkiaBackend<'_> {
         let expr = dl.boolean(id).ok_or_else(|| {
             DesignError::Internal(format!("display list has no boolean expression {}", id.0))
         })?;
-        let found = self.eval_boolean_expr(dl, expr, at, size, 0)?;
+        let found = self.eval_boolean_expr(dl, expr, dl.boolean_anchor(id), at, size, 0)?;
         Ok(
             found.map(|BooleanPart { mask, bounds, res }| BooleanCoverage {
                 bounds: covered_bounds(&mask, bounds),
@@ -589,6 +589,7 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         dl: &DisplayList,
         expr: &BooleanExpr,
+        anchor: Option<[f32; 2]>,
         (view, offset): (ReplayView, [f64; 2]),
         size: (u32, u32),
         bool_depth: usize,
@@ -601,7 +602,7 @@ impl CpuTinySkiaBackend<'_> {
             } => {
                 let leaf = shape(dl, view, *path, *fill_rule, *transform)?;
                 let leaf = Shape {
-                    place: leaf.place.moved(offset),
+                    place: view.place_anchored(*transform, anchor).moved(offset),
                     ..leaf
                 };
                 if leaf.outline.is_empty() {
@@ -625,8 +626,14 @@ impl CpuTinySkiaBackend<'_> {
                 }
                 let mut acc: Option<BooleanPart> = None;
                 for child in children {
-                    let Some(rhs) =
-                        self.eval_boolean_expr(dl, child, (view, offset), size, bool_depth + 1)?
+                    let Some(rhs) = self.eval_boolean_expr(
+                        dl,
+                        child,
+                        anchor,
+                        (view, offset),
+                        size,
+                        bool_depth + 1,
+                    )?
                     else {
                         continue;
                     };
@@ -658,34 +665,20 @@ fn layer_roi(
     let Some(bounds) = scene_bounds else {
         return full_surface;
     };
-    if bounds.iter().any(|v| !v.is_finite()) {
+    let Some([c_min_x, c_min_y, c_max_x, c_max_y]) =
+        crate::raster::outline::CanvasTransform::scene_bounds_in_frame(
+            view.canvas_viewport(),
+            view.frame.texel(),
+            view.page_origin,
+            bounds,
+        )
+    else {
         return full_surface;
-    }
-    let [left, top, right, bottom] = bounds;
-    let corners = [
-        Point::from_xy(left, top),
-        Point::from_xy(right, top),
-        Point::from_xy(right, bottom),
-        Point::from_xy(left, bottom),
-    ];
-    let mut c_min_x = f32::INFINITY;
-    let mut c_min_y = f32::INFINITY;
-    let mut c_max_x = f32::NEG_INFINITY;
-    let mut c_max_y = f32::NEG_INFINITY;
-    for mut pt in corners {
-        viewport_ts.map_point(&mut pt);
-        if !pt.x.is_finite() || !pt.y.is_finite() {
-            return full_surface;
-        }
-        c_min_x = c_min_x.min(pt.x);
-        c_min_y = c_min_y.min(pt.y);
-        c_max_x = c_max_x.max(pt.x);
-        c_max_y = c_max_y.max(pt.y);
-    }
-    let min_x = (f64::from(c_min_x).floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
-    let min_y = (f64::from(c_min_y).floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
-    let max_x = (f64::from(c_max_x).ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(cw));
-    let max_y = (f64::from(c_max_y).ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(ch));
+    };
+    let min_x = (c_min_x.floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
+    let min_y = (c_min_y.floor().clamp(-1e9, 1e9) as i64 - extra_pad).max(0);
+    let max_x = (c_max_x.ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(cw));
+    let max_y = (c_max_y.ceil().clamp(-1e9, 1e9) as i64 + extra_pad).min(i64::from(ch));
     if min_x >= max_x || min_y >= max_y {
         return None;
     }

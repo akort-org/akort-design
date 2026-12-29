@@ -1,12 +1,13 @@
 //! Text whose glyphs overlap, blended once where they do.
 
-use tiny_skia::{Mask, Pixmap, Point, Transform};
+use tiny_skia::{Mask, Pixmap, Transform};
 
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, Transform2D};
 use crate::raster::coverage::Shape;
 use crate::raster::display_list::{DisplayList, GlyphRun, PaintCmd, PathData, PathFillRule};
 use crate::raster::masks::intersect_mask_in_place;
+use crate::raster::outline::CanvasTransform;
 
 use super::CpuTinySkiaBackend;
 use super::compositing::SurfaceStack;
@@ -36,17 +37,10 @@ fn shows_overlaps(cmd: Option<&PaintCmd>) -> bool {
     }
 }
 
-/// The pixels that a path with `bounds` can touch; `None` if it lies beside the canvas.
-fn pixel_box([x0, y0, x1, y1]: [f32; 4], ts: Transform, size: (u32, u32)) -> Option<PixelBox> {
-    let mut corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(|[x, y]| Point::from_xy(x, y));
-    ts.map_points(&mut corners);
-    let [mut left, mut top] = [f32::INFINITY; 2];
-    let [mut right, mut bottom] = [f32::NEG_INFINITY; 2];
-    for p in corners {
-        (left, right) = (left.min(p.x), right.max(p.x));
-        (top, bottom) = (top.min(p.y), bottom.max(p.y));
-    }
-    let (w, h) = (size.0 as f32, size.1 as f32);
+/// The pixels that a path can touch; `None` if it lies beside the canvas.
+fn pixel_box(path: &PathData, place: CanvasTransform, size: (u32, u32)) -> Option<PixelBox> {
+    let [left, top, right, bottom] = place.bounds_of(path)?;
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
     let found = [
         left.floor().clamp(0.0, w) as u32,
         top.floor().clamp(0.0, h) as u32,
@@ -117,9 +111,9 @@ impl CpuTinySkiaBackend<'_> {
             else {
                 return Err(malformed(at, "a glyph run holds more than fills"));
             };
-            let bounds = path_data(dl, *path)?.bounds;
+            let outline = path_data(dl, *path)?;
             if self.index_after_hidden(dl, at, view)?.is_none()
-                && let Some(found) = pixel_box(bounds, view.canvas_ts(*transform), size)
+                && let Some(found) = pixel_box(outline, view.place(*transform), size)
             {
                 glyphs.push((at, found));
             }

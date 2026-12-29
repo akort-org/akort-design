@@ -100,18 +100,11 @@ fn fs_texture(
     let off = sample_offset(s);
     let uv = map_sample_uv(root, off, u.center_i, u.center_f, u.inv_row0, u.inv_row1);
     let d = perlin_3oct_rg(uv.x, uv.y);
-    let dx_ex = unfused1(unfused1(u.disp_row0.x * d.x) + unfused1(u.disp_row0.y * d.y));
-    let dy_ex = unfused1(unfused1(u.disp_row1.x * d.x) + unfused1(u.disp_row1.y * d.y));
-    var base = src_at;
-    var sub = vec2<f32>(unfused1(off.x - 0.5), unfused1(off.y - 0.5));
-    if u.supersample == 2u {
-        base = vec2<i32>(src_at.x >> 1u, src_at.y >> 1u);
-        sub = vec2<f32>(
-            unfused1(unfused1(unfused1(f32(src_at.x & 1) + off.x) * 0.5) - 0.5),
-            unfused1(unfused1(unfused1(f32(src_at.y & 1) + off.y) * 0.5) - 0.5),
-        );
-    }
-    let disp_rel = vec2<f32>(unfused1(sub.x + dx_ex), unfused1(sub.y + dy_ex));
+    let dx = unfused1(unfused1(u.disp_row0.x * d.x) + unfused1(u.disp_row0.y * d.y));
+    let dy = unfused1(unfused1(u.disp_row1.x * d.x) + unfused1(u.disp_row1.y * d.y));
+    let base = src_at;
+    let sub = vec2<f32>(unfused1(off.x - 0.5), unfused1(off.y - 0.5));
+    let disp_rel = vec2<f32>(unfused1(sub.x + dx), unfused1(sub.y + dy));
     let disp = bilinear_src_rel(base, disp_rel);
     var out = disp;
     if u.clip_to_shape != 0u {

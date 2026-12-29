@@ -13,20 +13,42 @@ use super::passes::{bind_group, covers_weighted_cost, upload_uniform, view_of};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::ColorRgba;
 use crate::layout::compose_transform2d;
-use crate::raster::cpu::{aligned_texture_source_box, texture_export_disp_mat};
+use crate::raster::cpu::{aligned_texture_source_box, texture_canvas_disp_mat};
 use crate::raster::display_list::{NoiseSpec, TextureSpec};
 use crate::raster::exact::glass::unfused1;
 use crate::raster::exact::noise_field::{
-    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseGradientSource, NoiseKind, TEXTURE_REACH_FACTOR,
-    noise_extent_exceeds_lattice_limit, noise_lattice_clamped_diag, noise_mapping_refused_diag,
+    MAX_TEXTURE_STACK_DEPTH, NoiseCoordMap, NoiseGradientSource, NoiseKind,
+    noise_lattice_clamped_diag, noise_mapping_refused_diag,
 };
 use crate::raster::push_diagnostic_dedup_into;
 
 const NOISE_UNIFORM_BYTES: usize = 288;
 const TEXTURE_UNIFORM_BYTES: usize = 192;
-const NOISE_MONO_DUO_SUBMIT_OPS: u64 = 48;
-const NOISE_MULTI_SUBMIT_OPS: u64 = 64;
-const TEXTURE_ALU_SUBMIT_OPS: u64 = 32;
+// Weighted texel-op equivalent per branchless MUFU.SIN (7-term sfu_sq_k19 + pre-split fma_const).
+const PORTABLE_SINE_SUBMIT_OPS: u64 = 2;
+const NOISE_MONO_DUO_SUBMIT_OPS: u64 = 84 * PORTABLE_SINE_SUBMIT_OPS;
+const NOISE_MULTI_SUBMIT_OPS: u64 = 120 * PORTABLE_SINE_SUBMIT_OPS;
+const TEXTURE_ALU_SUBMIT_OPS: u64 = 60 * PORTABLE_SINE_SUBMIT_OPS;
+
+/// Yields disjoint sub-rectangles of `area` each staying within `MAX_DRAW_TEXEL_OPS` while keeping strips >= 4 rows tall when possible.
+fn bounded_noise_tiles(area: FrameArea, submit_ops: u64) -> impl Iterator<Item = FrameArea> {
+    let ops_per_col = covers_weighted_cost(1, 1, submit_ops, [1, 1])
+        .submit_ops
+        .max(1);
+    let target_rows = area.size()[1].clamp(1, 4);
+    let max_cols = (MAX_DRAW_TEXEL_OPS / (ops_per_col * u64::from(target_rows))).max(1) as u32;
+    let width = area.size()[0];
+    let tile_w = width.min(max_cols.max(2) & !1).max(1);
+    let ops_per_row = covers_weighted_cost(1, 1, submit_ops, [tile_w, 1]).submit_ops;
+    strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 2).flat_map(move |strip| {
+        (strip.min[0]..strip.max[0])
+            .step_by(tile_w as usize)
+            .map(move |x0| FrameArea {
+                min: [x0, strip.min[1]],
+                max: [x0.saturating_add(tile_w).min(strip.max[0]), strip.max[1]],
+            })
+    })
+}
 
 #[derive(Debug)]
 pub struct NoisePipelines {
@@ -126,21 +148,25 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         );
         return Ok(());
     };
-    if spec.density.is_finite()
-        && spec.density > 0.0
-        && noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, 0.0)
-    {
-        push_diagnostic_dedup_into(
-            session.diagnostics,
-            noise_lattice_clamped_diag("noise effect"),
-        );
-    }
     let (origin, size, needed) = {
         let frame = session.current_frame()?;
         (frame.origin, frame.size, frame.needed)
     };
     let area = FrameArea::full(size);
     let area = if needed.is_empty() { area } else { needed };
+    let painted_origin = [
+        origin[0].wrapping_add_unsigned(area.min[0]),
+        origin[1].wrapping_add_unsigned(area.min[1]),
+    ];
+    if spec.density.is_finite()
+        && spec.density > 0.0
+        && map.area_exceeds_lattice_limit(painted_origin, area.size())
+    {
+        push_diagnostic_dedup_into(
+            session.diagnostics,
+            noise_lattice_clamped_diag("noise effect"),
+        );
+    }
     let Some(src) = session.backdrop_unless_blank(area)? else {
         return Ok(());
     };
@@ -155,12 +181,7 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
         0.0
     };
     let blend = blend_id(spec.blend_mode, session.rounding);
-    let needed_channels = if spec.kind == NoiseKind::Multitone {
-        4
-    } else {
-        3
-    };
-    let (source, _) = NoiseGradientSource::for_seed(spec.seed, needed_channels);
+    let source = NoiseGradientSource::for_seed(spec.seed);
     let seed_params = source.uniform_params(4);
     let uniform = upload_uniform(session, NOISE_UNIFORM_BYTES, |out| {
         out.write_i32(origin[0])?;
@@ -202,11 +223,10 @@ pub fn apply_noise(session: &mut GpuReplaySession<'_>, spec: &NoiseSpec) -> Desi
     } else {
         NOISE_MONO_DUO_SUBMIT_OPS
     };
-    let ops_per_row = covers_weighted_cost(1, 1, submit_ops, [area.size()[0], 1]).submit_ops;
-    for strip in strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
-        session.charge(covers_weighted_cost(1, 1, submit_ops, strip.size()))?;
+    for tile in bounded_noise_tiles(area, submit_ops) {
+        session.charge(covers_weighted_cost(1, 1, submit_ops, tile.size()))?;
         let pipeline = &session.pipes.noise.noise_4x;
-        let pass = session.frame_pass(strip)?;
+        let pass = session.frame_pass(tile)?;
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
@@ -233,17 +253,6 @@ pub fn draw_textured_layer(
     if radius <= 0.0 {
         return content(session);
     }
-    let extra_reach = if spec.clip_to_shape {
-        0.0
-    } else {
-        (TEXTURE_REACH_FACTOR * f64::from(radius)) as f32
-    };
-    if noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, extra_reach) {
-        push_diagnostic_dedup_into(
-            session.diagnostics,
-            noise_lattice_clamped_diag("texture effect"),
-        );
-    }
     let (dest_origin, dest_size, needed) = {
         let frame = session.current_frame()?;
         (frame.origin, frame.size, frame.needed)
@@ -259,12 +268,19 @@ pub fn draw_textured_layer(
         dest_origin[0].wrapping_add_unsigned(area.min[0]),
         dest_origin[1].wrapping_add_unsigned(area.min[1]),
     ];
+    if map.area_exceeds_lattice_limit(area_origin, area.size()) {
+        push_diagnostic_dedup_into(
+            session.diagnostics,
+            noise_lattice_clamped_diag("texture effect"),
+        );
+    }
     let (src_origin, src_size) = aligned_texture_source_box(
         area_origin,
         area.size(),
         reach,
         ss,
         session.viewport_ts,
+        session.page_origin,
         content_hint,
     );
     let max_side = src_size[0].max(src_size[1]);
@@ -276,8 +292,7 @@ pub fn draw_textured_layer(
             max: u64::from(limit),
         });
     }
-    let export_size = [src_size[0] / ss, src_size[1] / ss];
-    if export_size[0] == 0 || export_size[1] == 0 {
+    if src_size[0] == 0 || src_size[1] == 0 {
         return Ok(());
     }
 
@@ -300,25 +315,25 @@ pub fn draw_textured_layer(
         }
     };
     let (_src_msaa_tex, src_msaa_view) = src_frame.into_color();
-    let src_export = resolve_msaa_to_1x(
+    let src_canvas = resolve_msaa_to_1x(
         session,
         &src_msaa_view,
         src_size,
-        export_size,
+        src_size,
         session.rounding,
     )?;
-    let src_export_view = view_of(&src_export);
+    let src_canvas_view = view_of(&src_canvas);
 
-    let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
-    let (source, _) = NoiseGradientSource::for_seed(spec.seed, 2);
+    let disp_mat = texture_canvas_disp_mat(canvas_from_node, radius);
+    let source = NoiseGradientSource::for_seed(spec.seed);
     let seed_params = source.uniform_params(2);
     let uniform = upload_uniform(session, TEXTURE_UNIFORM_BYTES, |out| {
         out.write_i32(dest_origin[0])?;
         out.write_i32(dest_origin[1])?;
         out.write_i32(src_origin[0])?;
         out.write_i32(src_origin[1])?;
-        out.write_i32(export_size[0] as i32)?;
-        out.write_i32(export_size[1] as i32)?;
+        out.write_i32(src_size[0] as i32)?;
+        out.write_i32(src_size[1] as i32)?;
         out.write_i32(map.center_i[0])?;
         out.write_i32(map.center_i[1])?;
         out.write_f32(map.center_f[0])?;
@@ -350,14 +365,13 @@ pub fn draw_textured_layer(
         &[
             uniform.binding(),
             View(&src_msaa_view),
-            View(&src_export_view),
+            View(&src_canvas_view),
         ],
     );
-    let ops_per_row = covers_weighted_cost(1, taps, submit_ops, [area.size()[0], 1]).submit_ops;
-    for strip in strip_areas(area, ops_per_row, MAX_DRAW_TEXEL_OPS, 1) {
-        session.charge(covers_weighted_cost(1, taps, submit_ops, strip.size()))?;
+    for tile in bounded_noise_tiles(area, submit_ops) {
+        session.charge(covers_weighted_cost(1, taps, submit_ops, tile.size()))?;
         let pipeline = &session.pipes.noise.texture_4x;
-        let pass = session.frame_pass(strip)?;
+        let pass = session.frame_pass(tile)?;
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);

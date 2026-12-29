@@ -17,9 +17,9 @@ pub use crate::error::{DesignError, DesignResult, ErrorCode};
 pub use crate::fs::{JailedFs, WorkspaceFs};
 pub use crate::ir::{
     AkDesignDocument, BlurLook, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact, DiffChange,
-    DiffKind, DiffOptions, DiffReport, FigmaRounding, LintIssue, LintSeverity, NodeId, NodeKind,
-    NodeRecord, ParseMode, ParsedModule, PixelDiffReport, RenderBackend, ResolvedRenderBackend,
-    ThemeOverlay, VariableValue, ViewportSpec,
+    DiffKind, DiffOptions, DiffReport, EmojiSource, FigmaRounding, LintIssue, LintSeverity, NodeId,
+    NodeKind, NodeRecord, ParseMode, ParsedModule, PixelDiffReport, RenderBackend,
+    ResolvedRenderBackend, ThemeOverlay, VariableValue, ViewportSpec,
 };
 pub use crate::lang::{AkDesignFormatter, AkDesignParser, parse_source, parse_source_with_limits};
 pub use crate::limits::{DesignLimits, RequestMemoryBudget};

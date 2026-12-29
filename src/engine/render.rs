@@ -225,6 +225,8 @@ impl DesignEngine {
             backend: req.backend,
             rounding: req.rounding,
             look: req.look,
+            emoji: self.emoji_source(req).clone(),
+            font_dirs: self.config.font_dirs.clone(),
         };
         let drawn = draw_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts, tap)?;
         let is_budget_bound = drawn.is_budget_bound;

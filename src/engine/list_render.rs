@@ -6,8 +6,8 @@ use crate::assets::WorkspaceAssetStore;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileSection;
 use crate::ir::{
-    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, NodeId, ResolvedRenderBackend,
-    SourceSpan, ThemeOverlay, extend_diagnostics_dedup,
+    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, EmojiSource, NodeId,
+    ResolvedRenderBackend, SourceSpan, ThemeOverlay, extend_diagnostics_dedup,
 };
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -18,6 +18,7 @@ use crate::raster::display_list::MAX_FRAME_METADATA_BYTES;
 use crate::raster::display_list::codec::ListDecodeError;
 use crate::raster::exact::noise_field::has_test_override;
 use crate::raster::frame::{FrameTap, render_frame};
+use crate::text_icons::emoji::emoji_fingerprint;
 use crate::text_icons::shaper::FontState;
 
 use super::cache::DESIGN_CACHE_DIR;
@@ -183,7 +184,13 @@ impl DesignEngine {
                 Ok((key, font_state)) => {
                     let fs = self.fs_for_limits(&limits)?;
                     let metadata = RequestMemoryBudget::new(MAX_FRAME_METADATA_BYTES);
-                    match lookup_list_entry(&fs, &key, &eff_budget, &metadata) {
+                    match lookup_list_entry(&fs, &key, &eff_budget, &metadata, || {
+                        emoji_fingerprint(
+                            self.emoji_source(req),
+                            &self.config.font_dirs,
+                            &eff_budget,
+                        )
+                    }) {
                         LookupOutcome::Hit(hit) => {
                             return Ok(ReadLockOutcome::Hit(Box::new(HitRead {
                                 hit,
@@ -246,6 +253,11 @@ impl DesignEngine {
         }
     }
 
+    /// The emoji fonts that `req` asks for, or else those of the engine.
+    pub(super) fn emoji_source<'r>(&'r self, req: &'r RenderRequest) -> &'r EmojiSource {
+        req.emoji.as_ref().unwrap_or(&self.config.emoji)
+    }
+
     fn prepare_request_key(
         &self,
         file: &str,
@@ -255,9 +267,7 @@ impl DesignEngine {
         budget_cap: usize,
     ) -> Result<([u8; 32], FontState), CapabilityDiagnostic> {
         if has_test_override() {
-            return Err(cache_unavailable_diag(
-                "noise or seed test override is active",
-            ));
+            return Err(cache_unavailable_diag("noise test override is active"));
         }
         let program_identity = build_identity().map_err(cache_unavailable_diag)?;
         let font_state = self.shaper.font_state().map_err(cache_unavailable_diag)?;
@@ -269,6 +279,7 @@ impl DesignEngine {
             peeked,
             budget_cap,
             &font_state,
+            &self.config,
         );
         Ok((list_request_key(&input), font_state))
     }
@@ -396,6 +407,8 @@ impl DesignEngine {
             backend: req.backend,
             rounding: req.rounding,
             look: req.look,
+            emoji: self.emoji_source(req).clone(),
+            font_dirs: self.config.font_dirs.clone(),
         };
         let (mut decode_corrupt, mut decode_limit) = (None, None);
         let drawn = render_frame(
@@ -543,6 +556,9 @@ impl DesignEngine {
             metadata: metadata.clone(),
             assets: asset_store.as_asset_store(),
             collect_images: can_store,
+            emoji: self.emoji_source(req),
+            font_dirs: &self.config.font_dirs,
+            budget: &budget,
             captured: None,
         });
         let frame = self.draw_resolved_with_limits(

@@ -235,6 +235,7 @@ impl Scene<'_> {
             radius: self.random.between(2.0, 12.0),
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: if self.random.chance(30) {
                 Some(EffectSource::Boolean(self.shapes()))
             } else {

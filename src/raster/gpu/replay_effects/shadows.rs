@@ -2,7 +2,8 @@ use super::super::device::PooledTexture;
 use super::super::pack::{COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform};
 use super::super::replay_draw::{
     DrawState, HardShadow, MaskRegion, ShadowOutline, draw_hard_boolean_shadow, draw_hard_shadow,
-    rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
+    rasterize_source_alpha_mask, source_canvas_bounds, source_canvas_bounds_moved,
+    source_opaque_core,
 };
 use super::super::replay_state::GpuReplaySession;
 use super::cells::{composite_inside, sample_cells};
@@ -16,10 +17,14 @@ use super::tent::{draw_tent_shadow, report_tent_shadow};
 use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ColorRgba};
+use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{LEAST_SIGMA, MAX_OFFSET_PX, clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
+use crate::raster::raster_shadow::{
+    ShadowImageMasks, has_lattice, has_shadow_spread, image_shadow_approximated,
+};
 
 /// Flags of `fs_shadow_tint_knockout`.
 const SHADOW_KNOCK_OUT_SHAPE: u32 = 1;
@@ -33,7 +38,7 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
     let spread = shadow.source.kernel_spread(shadow.spread);
     let spread = scaled_effect_i64(spread, scale, i64::from(width.max(height)));
     let offset = match shadow.source {
-        EffectSource::Boolean(_) => shadow
+        EffectSource::Boolean(_) | EffectSource::SpreadBoolean { .. } => shadow
             .offset
             .map(|v| scaled_effect_i64(v, scale, MAX_OFFSET_PX) as f64),
         EffectSource::Path { .. }
@@ -99,7 +104,9 @@ fn hard_outlines(source: EffectSource) -> Option<[ShadowOutline; 2]> {
             transform,
             ..
         } => Some((path, fill_rule, transform)),
-        EffectSource::SpreadPath { .. } | EffectSource::Boolean(_) => None,
+        EffectSource::SpreadPath { .. }
+        | EffectSource::Boolean(_)
+        | EffectSource::SpreadBoolean { .. } => None,
     };
     let (cast, own) = source.cast_and_own();
     Some([outline(cast)?, outline(own)?])
@@ -120,6 +127,21 @@ fn source_mask(
     rasterize_source_alpha_mask(session, draw, dl, source, area, offset)
 }
 
+fn resolve_shadow_images(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    source: EffectSource,
+) -> DesignResult<ShadowImageMasks> {
+    let mut cpu = CpuTinySkiaBackend::new(session.assets, session.budget.clone());
+    let masks = ShadowImageMasks::resolve(dl, source, |asset_hash, node_id| {
+        cpu.image_alpha_mask(asset_hash, node_id)
+    })?;
+    for diagnostic in cpu.take_diagnostics() {
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
+    Ok(masks)
+}
+
 /// Composites the shadow under the active clips; its coverage itself is unclipped.
 pub fn draw_drop_shadow(
     session: &mut GpuReplaySession<'_>,
@@ -129,14 +151,25 @@ pub fn draw_drop_shadow(
     show_behind_node: bool,
 ) -> DesignResult<()> {
     let (sigma, spread, offset) = shadow_pixels(session, &shadow);
-    if draw_tent_shadow(
-        session,
-        dl,
-        &shadow,
-        TentKind::Drop,
-        offset,
-        show_behind_node,
-    )? {
+    let images = resolve_shadow_images(session, dl, shadow.source)?;
+    if let Some(diag) =
+        image_shadow_approximated(shadow.source, shadow.spread, shadow.radius, &images)
+    {
+        push_diagnostic_dedup_into(session.diagnostics, diag);
+    }
+    let skip_closed_form = !images.is_empty()
+        && !has_shadow_spread(shadow.source, shadow.spread)
+        && has_lattice(shadow.radius);
+    if !skip_closed_form
+        && draw_tent_shadow(
+            session,
+            dl,
+            &shadow,
+            TentKind::Drop,
+            offset,
+            show_behind_node,
+        )?
+    {
         return Ok(());
     }
     let kind = HardShadow::Drop {
@@ -151,16 +184,16 @@ pub fn draw_drop_shadow(
         OwnSamples::Outside
     };
     let exact = exact_offset(session, &shadow);
-    if draw_raster_shadow(session, draw, dl, &shadow, exact, shown)? {
+    if draw_raster_shadow(session, draw, dl, &shadow, &images, exact, shown)? {
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();
-    let Some(bounds) = source_canvas_bounds(session, dl, &cast)? else {
+    let Some(bounds) = source_canvas_bounds_moved(session, dl, &cast, offset)? else {
         return Ok(());
     };
     let pad = spread.saturating_abs() + 2;
     let limit = session.current_frame()?.whole;
-    let Some(whole) = Region::around(bounds, offset, pad, limit) else {
+    let Some(whole) = Region::around(bounds, [0.0; 2], pad, limit) else {
         return Ok(());
     };
     let Some(seen) = session.needed_area(whole.min, whole.max)? else {
@@ -211,7 +244,16 @@ pub fn draw_inner_shadow(
         return Ok(());
     }
     let exact = exact_offset(session, &shadow);
-    if draw_raster_shadow(session, draw, dl, &shadow, exact, OwnSamples::Inside)? {
+    let empty = ShadowImageMasks::empty();
+    if draw_raster_shadow(
+        session,
+        draw,
+        dl,
+        &shadow,
+        &empty,
+        exact,
+        OwnSamples::Inside,
+    )? {
         return Ok(());
     }
     let (cast, own) = shadow.source.cast_and_own();
@@ -251,8 +293,8 @@ fn inner_shadow_coverage(
     own: Region,
     (spread, offset): (i64, [f64; 2]),
 ) -> DesignResult<(PooledTexture, Region)> {
-    let bounds = source_canvas_bounds(session, dl, cast)?;
-    let hole = bounds.map(|bounds| Region::moved(bounds, offset));
+    let bounds = source_canvas_bounds_moved(session, dl, cast, offset)?;
+    let hole = bounds.map(|bounds| Region::moved(bounds, [0.0; 2]));
     let work = inner_shadow_region(own, hole, spread);
     let work = cut_to_texture_limit(session, work, own);
     let hole = hole.filter(|hole| hole.intersect(work).is_some());

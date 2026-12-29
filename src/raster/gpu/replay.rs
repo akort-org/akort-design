@@ -96,6 +96,7 @@ pub(super) fn frames_of(
         eff_scale: session.eff_scale,
         kernel: session.look.kernel,
         size: session.target_size,
+        page_origin: dl.page_origin,
     };
     Frames::derive_for(dl, commands, &canvas, session.budget)
 }
@@ -162,6 +163,7 @@ fn replay_list(
                     eff_scale: session.eff_scale,
                     kernel: session.look.kernel,
                     size: session.target_size,
+                    page_origin: dl.page_origin,
                 };
                 Frames::derive_bounds_only(dl, commands.clone(), &canvas, session.budget)?
             } else {
@@ -790,7 +792,7 @@ async fn render_display_list_to_texture_reported_with_cap(
         if let Some(inexact) = plan.inexact_diagnostic() {
             push_diagnostic_dedup_into(diagnostics, inexact);
         }
-        let canvas = Canvas::of(&target, attempt.factor());
+        let canvas = Canvas::of(&target, attempt.factor(), dl.page_origin);
         let (pool_limit, budget) = (planner.pool_limit(&plan), resources.budget);
         let mut derived = None;
         let frames = if attempt == ReplayAttempt::Single {

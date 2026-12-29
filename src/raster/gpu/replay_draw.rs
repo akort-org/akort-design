@@ -7,10 +7,12 @@ use tiny_skia::{Rect, Transform};
 use wgpu::BindingResource as Binding;
 
 pub use self::boolean::BooleanPipelines;
+pub(in crate::raster::gpu) use self::coverage::path_samples;
 use self::coverage::{
-    CachedBoolean, average_coverage, boolean_coverage, boolean_extent, canvas_path_bounds,
-    moved_boolean, opaque_core, rasterize_path, stroke_coverage,
+    CachedBoolean, average_coverage, boolean_coverage, moved_boolean, opaque_core, rasterize_path,
+    stroke_coverage,
 };
+pub use self::coverage::{source_canvas_bounds, source_canvas_bounds_moved};
 use self::encode::{Cover, CoverInputs, PixelRect, bind, msaa_texels, view, white_uniform};
 pub(super) use self::encode::{Fan, FanTarget};
 pub use self::hard_shadow::{
@@ -860,35 +862,6 @@ pub fn draw_inline_image(
     quad.fill(session, image, nearest, blend_mode, opacity)
 }
 
-/// Unclipped `[x0, y0, x1, y1]` of what `source` itself covers in current-frame pixels, or `None` when it cannot cover any.
-pub fn source_canvas_bounds(
-    session: &GpuReplaySession<'_>,
-    dl: &DisplayList,
-    source: &EffectSource,
-) -> DesignResult<Option<[f64; 4]>> {
-    match *source {
-        EffectSource::Path {
-            path, transform, ..
-        }
-        | EffectSource::RoundRect {
-            path, transform, ..
-        }
-        | EffectSource::SpreadPath {
-            path, transform, ..
-        } => {
-            let canvas_ts = session.canvas_ts(transform)?;
-            Ok(canvas_path_bounds(path_data(dl, path)?.cubic(), &canvas_ts))
-        }
-        EffectSource::Boolean(id) => {
-            let bounds = boolean_extent(session, dl, id)?;
-            Ok(
-                bounds
-                    .map(|PixelRect { min, max }| [min[0], min[1], max[0], max[1]].map(f64::from)),
-            )
-        }
-    }
-}
-
 /// Unclipped 1x `R8Unorm` coverage of `region`, with `source` moved by `offset` pixels, which Booleans round to whole ones; charges its work, never syncs clips or touches the current frame, `None` when empty.
 pub fn rasterize_source_alpha_mask(
     session: &mut GpuReplaySession<'_>,
@@ -921,7 +894,7 @@ pub fn rasterize_source_alpha_mask(
             let mask_ts = mask_ts.cropped_at(region.origin);
             rasterize_path(session, path, fill_rule, &mask_ts, region.size)
         }
-        EffectSource::Boolean(id) => {
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
             let offset = offset.map(|v| v.round() as i32);
             let target = PixelRect::of_region(region);
             let wanted = target.shifted(offset.map(i32::saturating_neg));

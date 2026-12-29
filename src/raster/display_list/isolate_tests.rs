@@ -267,9 +267,9 @@ fn isolate_remaps_all_indices_and_side_tables() {
     b.set_fading_fill(
         round_p,
         FadingFill {
-            gradient: grad_paint.clone(),
+            paints: vec![(grad_paint.clone(), 1.0)],
             node_size: [20.0, 20.0],
-            opacity: 1.0,
+            node_transform: Transform2D::identity(),
         },
     )
     .unwrap();
@@ -453,7 +453,7 @@ fn isolate_remaps_all_indices_and_side_tables() {
         .unwrap();
     assert!(iso.rounded_rect(gp).is_some());
     assert_eq!(iso.stops(gs).len(), 2);
-    let ResolvedPaint::LinearGradient { stops: fs, .. } = iso.fading_fill(gp).unwrap().gradient
+    let ResolvedPaint::LinearGradient { stops: fs, .. } = iso.fading_fill(gp).unwrap().paints[0].0
     else {
         panic!("expected gradient fading fill");
     };

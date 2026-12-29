@@ -45,7 +45,7 @@ fn canvas(output: [u32; 2]) -> Canvas {
         rounding: FigmaRounding::DEFAULT,
         look: BlurLook::DEFAULT,
     };
-    Canvas::of(&target, 2)
+    Canvas::of(&target, 2, None)
 }
 
 /// `PathId(0)` covers this box, in output pixels.
@@ -159,6 +159,7 @@ fn spec(radius: f32) -> BgBlurSpec {
         radius,
         is_rect: true,
         is_in_round_clip: false,
+        clip_shadow: None,
         cut: None,
         ink: None,
     }
@@ -611,6 +612,7 @@ fn glass_charges_one_tile_only_where_touched_and_expands_root_only_in_blurred_la
             bevel: 0.0,
             reflection: 0.0,
         },
+        is_rounded_box: true,
     };
     let reach = canvas.glass_reach(&spec);
     assert!(reach > 40, "expected reach > 40 canvas texels, got {reach}");
@@ -679,6 +681,7 @@ fn glass_planning_is_linear_for_5k_and_10k_off_canvas_glasses() {
             bevel: 0.0,
             reflection: 0.0,
         },
+        is_rounded_box: true,
     };
 
     let measure = |n: usize| {
@@ -725,5 +728,141 @@ fn glass_planning_is_linear_for_5k_and_10k_off_canvas_glasses() {
     assert!(
         visits_10k <= visits_5k * 3,
         "visits scaled super-linearly: 5k={visits_5k}, 10k={visits_10k}"
+    );
+}
+
+#[test]
+fn command_boxes_and_layer_bounds_widen_for_far_page_origin() {
+    let budget = RequestMemoryBudget::new(MIB);
+    let mut dl = scene([0.0, 0.0, 1.0, 4.0], vec![fill(PathId(0))]);
+    dl.commands[0] = PaintCmd::FillPath {
+        path: PathId(0),
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D {
+            m02: 4.5,
+            ..Transform2D::identity()
+        },
+        node_size: [1.0, 4.0],
+        paint: ResolvedPaint::Solid(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    };
+    dl.page_origin = Some([100_000_000.0, 0.0]);
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D {
+            m00: 3.0,
+            m11: 3.0,
+            ..Transform2D::identity()
+        },
+        eff_scale: 3.0,
+        target_size: [40, 16],
+        background: None,
+        rounding: FigmaRounding::Export,
+        look: BlurLook::DEFAULT,
+    };
+    let canvas = Canvas::of(&target, 2, dl.page_origin);
+    let frames = Frames::derive(&dl, &canvas, &budget).unwrap();
+    let area = frames.boxes.around(0..1).unwrap();
+    // Unrounded right edge is (4.5 + 1.0) * 6 = 33 texels; PageStart shifts it to 54 texels.
+    assert!(
+        area.max[0] >= 54,
+        "CommandBoxes missed PageStart-shifted texel 54: {area:?}"
+    );
+}
+
+#[test]
+fn toucher_keeps_adjacent_bar_outside_sliver_at_page_origin() {
+    use crate::raster::layer_bounds::Toucher;
+
+    let mut dl = scene([400.0, 406.0, 10.0, 150.0], vec![fill(PathId(0))]);
+    dl.page_origin = Some([5408.0, 5720.0]);
+    let viewport = Transform2D {
+        m00: 2.0,
+        m11: 2.0,
+        ..Transform2D::identity()
+    };
+    let sliver = 1.0 / 1024.0;
+    let mut toucher = Toucher::new(
+        &dl,
+        viewport,
+        (2.0, BlurLook::DEFAULT.kernel),
+        [3072, 1536],
+        [
+            410.0 + sliver,
+            426.0 + sliver,
+            540.0 - sliver,
+            526.0 - sliver,
+        ],
+    );
+    assert!(
+        !toucher.touches(&dl.commands[0]),
+        "Toucher must not pull adjacent exterior bar across SLIVER"
+    );
+}
+
+#[test]
+fn stacked_clipped_texture_layers_charge_all_simultaneously_open_scratch_frames() {
+    use crate::raster::display_list::{DisplayListBuilder, PathData, TextureSpec};
+
+    let build = |nested: bool, count: usize, box_rect: [f32; 4]| {
+        let budget = RequestMemoryBudget::default();
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 512.0, 512.0], None, budget).unwrap();
+        let rect = b.push_path(PathData::rect(box_rect)).unwrap();
+        let spec = TextureSpec {
+            transform: IDENTITY,
+            node_size: [box_rect[2] - box_rect[0], box_rect[3] - box_rect[1]],
+            noise_size: [8.0, 8.0],
+            radius: 4.0,
+            clip_to_shape: true,
+            seed: 0,
+        };
+        if nested {
+            for _ in 0..count {
+                let push = b
+                    .push_cmd(layer(BlendMode::Normal, None, Some(box_rect)))
+                    .unwrap();
+                b.mark_texture_layer(push, spec).unwrap();
+            }
+            b.push_cmd(fill(rect)).unwrap();
+            for _ in 0..count {
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            }
+        } else {
+            for _ in 0..count {
+                let push = b
+                    .push_cmd(layer(BlendMode::Normal, None, Some(box_rect)))
+                    .unwrap();
+                b.mark_texture_layer(push, spec).unwrap();
+                b.push_cmd(fill(rect)).unwrap();
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            }
+        }
+        b.finish()
+    };
+
+    // 512x512 output -> 1024x1024 2x supersampled canvas (1 Mi texels).
+    let canvas = canvas([512, 512]);
+    let stacked = build(true, 12, [16.0, 16.0, 496.0, 496.0]);
+    let sequential = build(false, 12, [16.0, 16.0, 496.0, 496.0]);
+    let bound_stacked = whole_frame_bound(&stacked, canvas.size);
+    let bound_seq = whole_frame_bound(&sequential, canvas.size);
+    let whole_planned = Cutter::new(&stacked, &canvas)
+        .slicer()
+        .whole_bytes()
+        .unwrap();
+
+    // 12 stacked clipped texture layers keep 1 root + 12 layers + 12 src frames open at once (>= 25 * 48 B/texel).
+    let actual_vram_floor = 25 * 48 * 1024 * 1024_u64;
+    assert!(
+        bound_stacked >= actual_vram_floor,
+        "whole_frame_bound ({bound_stacked}) must cover 12 simultaneously-open texture frames (>= {actual_vram_floor})"
+    );
+    assert!(
+        bound_stacked >= whole_planned,
+        "whole_frame_bound ({bound_stacked}) must bound Slicer::whole_bytes ({whole_planned}) for 12 stacked textures"
+    );
+    assert!(
+        bound_seq < actual_vram_floor / 2,
+        "12 sequential texture layers should only count 1 open scratch frame at a time, got {bound_seq}"
     );
 }

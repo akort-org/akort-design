@@ -602,6 +602,7 @@ impl DesignService for DesignEngine {
             rounding: FigmaRounding::DEFAULT,
             look,
             list_cache: ListCacheMode::Off,
+            emoji: None,
         };
         let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
             let peek = self.peek_manifest_under_fence()?;

@@ -193,7 +193,9 @@ pub(crate) fn source_box(shapes: &impl Shapes, source: &EffectSource) -> Extent 
         | EffectSource::SpreadPath {
             path, transform, ..
         } => path_box(shapes, *path, transform),
-        EffectSource::Boolean(id) => boolean_box(shapes, *id),
+        EffectSource::Boolean(id) | EffectSource::SpreadBoolean { own: id, .. } => {
+            boolean_box(shapes, *id)
+        }
     }
 }
 
@@ -207,6 +209,7 @@ pub(crate) fn shadow_box(shapes: &impl Shapes, source: &EffectSource, throw: Thr
             transform,
             ..
         } => path_box(shapes, *spread_path, transform),
+        EffectSource::SpreadBoolean { cast, .. } => boolean_box(shapes, *cast),
         EffectSource::RoundRect {
             rect, transform, ..
         } if throw.blur > 0.0 => Extent::mapped(transform, rect.map(f64::from)).union(node),

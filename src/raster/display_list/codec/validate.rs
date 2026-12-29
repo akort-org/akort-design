@@ -130,6 +130,10 @@ fn check_effect_source(
             check_path(spread_path, paths_len, at)
         }
         EffectSource::Boolean(id) => check_bool_id(id, booleans_len, at),
+        EffectSource::SpreadBoolean { own, cast } => {
+            check_bool_id(own, booleans_len, at)?;
+            check_bool_id(cast, booleans_len, at)
+        }
     }
 }
 
@@ -182,6 +186,17 @@ pub(super) fn validate_builder(
 
     for expr in &builder.booleans {
         check_boolean_paths(expr, paths_len, at)?;
+    }
+
+    let anchors = &builder.boolean_anchors;
+    if !anchors.windows(2).all(|pair| pair[0].0.0 < pair[1].0.0) {
+        return Err(ListDecodeError::Invalid {
+            what: "boolean_anchors not strictly ascending",
+            at,
+        });
+    }
+    for (id, _) in anchors {
+        check_bool_id(*id, booleans_len, at)?;
     }
 
     let mut open: Vec<OpenFrame> = Vec::new();
@@ -327,21 +342,21 @@ pub(super) fn validate_builder(
     }
     for (path_id, fill) in &builder.fading_fills {
         check_path(*path_id, paths_len, at)?;
-        match fill.gradient {
-            ResolvedPaint::LinearGradient { stops, .. }
-            | ResolvedPaint::RadialGradient { stops, .. }
-            | ResolvedPaint::AngularGradient { stops, .. }
-            | ResolvedPaint::DiamondGradient { stops, .. } => {
-                check_stops(stops, stops_len, at)?;
-            }
-            ResolvedPaint::Solid(_)
-            | ResolvedPaint::Constant(_)
-            | ResolvedPaint::Image { .. }
-            | ResolvedPaint::Pattern { .. } => {
-                return Err(ListDecodeError::Invalid {
-                    what: "fading_fill paint must be a gradient",
-                    at,
-                });
+        for (paint, _) in &fill.paints {
+            match paint {
+                ResolvedPaint::LinearGradient { .. }
+                | ResolvedPaint::RadialGradient { .. }
+                | ResolvedPaint::AngularGradient { .. }
+                | ResolvedPaint::DiamondGradient { .. }
+                | ResolvedPaint::Image { .. } => check_paint(paint, stops_len, at)?,
+                ResolvedPaint::Solid(_)
+                | ResolvedPaint::Constant(_)
+                | ResolvedPaint::Pattern { .. } => {
+                    return Err(ListDecodeError::Invalid {
+                        what: "fading_fill paint must be a gradient or an image",
+                        at,
+                    });
+                }
             }
         }
     }
@@ -491,13 +506,9 @@ fn replay_depth_inner(
                     }
                     max_depth = max_depth.max(total);
                     for blur in bg_blurs {
-                        if let Some(EffectSource::Boolean(id)) = blur.cut {
-                            let h = cached_bool_height(
-                                list,
-                                id,
-                                left.checked_sub(open_recursive)?,
-                                &mut bool_heights,
-                            )?;
+                        if let Some(cut) = blur.cut {
+                            let rem = left.checked_sub(open_recursive)?;
+                            let h = source_height(list, cut, rem, &mut bool_heights)?;
                             max_depth = max_depth.max(open_recursive + h);
                         }
                     }
@@ -551,12 +562,10 @@ fn replay_depth_inner(
                 }
             }
             PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } => {
-                if let EffectSource::Boolean(id) = source {
-                    let rem = left.checked_sub(open_recursive)?;
-                    let h = cached_bool_height(list, *id, rem, &mut bool_heights)?;
-                    max_depth = max_depth.max(open_recursive + h);
-                    note_non_backdrop(&mut layer_stack, h);
-                }
+                let rem = left.checked_sub(open_recursive)?;
+                let h = source_height(list, *source, rem, &mut bool_heights)?;
+                max_depth = max_depth.max(open_recursive + h);
+                note_non_backdrop(&mut layer_stack, h);
             }
             PaintCmd::BackgroundBlur { spec, .. } => {
                 let backdrop = max_backdrop(&layer_stack);
@@ -565,9 +574,9 @@ fn replay_depth_inner(
                     return None;
                 }
                 max_depth = max_depth.max(total);
-                if let Some(EffectSource::Boolean(id)) = spec.cut {
+                if let Some(cut) = spec.cut {
                     let rem = left.checked_sub(open_recursive)?;
-                    let h = cached_bool_height(list, id, rem, &mut bool_heights)?;
+                    let h = source_height(list, cut, rem, &mut bool_heights)?;
                     max_depth = max_depth.max(open_recursive + h);
                 }
             }
@@ -595,6 +604,25 @@ fn replay_depth_inner(
     }
 
     Some(max_depth)
+}
+
+/// Height of the highest Boolean of `source`; 0 for paths.
+fn source_height(
+    list: &DisplayList,
+    source: EffectSource,
+    rem: usize,
+    cache: &mut [Option<usize>],
+) -> Option<usize> {
+    match source {
+        EffectSource::Path { .. }
+        | EffectSource::RoundRect { .. }
+        | EffectSource::SpreadPath { .. } => Some(0),
+        EffectSource::Boolean(id) => cached_bool_height(list, id, rem, cache),
+        EffectSource::SpreadBoolean { own, cast } => {
+            let own = cached_bool_height(list, own, rem, cache)?;
+            Some(own.max(cached_bool_height(list, cast, rem, cache)?))
+        }
+    }
 }
 
 fn cached_bool_height(

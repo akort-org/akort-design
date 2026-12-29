@@ -81,6 +81,8 @@ fn record_details(
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget,
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let target = resolve_standalone_target(doc, resolved, &NodeId::new(root_id)).unwrap();
     let notes = NodeNotes::Details { sources };

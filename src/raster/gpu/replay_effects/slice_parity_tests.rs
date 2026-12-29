@@ -146,6 +146,7 @@ fn pb64_scene(
             radius,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         },
@@ -215,6 +216,7 @@ fn plain_bg_scene(
             radius,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         },
@@ -333,6 +335,7 @@ fn glass_scene(board: [u32; 2], [gx, gy, gw, gh]: [f32; 4], in_blurred_layer: bo
                 bevel: 0.2,
                 reflection: 0.2,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -514,4 +517,154 @@ fn large_radius_effects_slices_match_whole_and_cpu() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn outline_glass_on_seam_slices_match_whole_and_cpu() {
+    let Some(mut rig) = Rig::new("outline_glass_on_seam_slices_match_whole_and_cpu") else {
+        return;
+    };
+    let board = [256, 256];
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: board,
+        background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        rounding: FigmaRounding::Export,
+        look: BlurLook {
+            kernel: BlurKernel::Tent,
+            dither: false,
+        },
+    };
+    let mut b = DisplayListBuilder::new(
+        [0.0, 0.0, board[0] as f32, board[1] as f32],
+        None,
+        RequestMemoryBudget::default(),
+    )
+    .unwrap();
+    let left = rect(&mut b, [0.0, 0.0, 128.0, board[1] as f32]);
+    let right = rect(&mut b, [128.0, 0.0, 128.0, board[1] as f32]);
+    let mut pb = PathBuilder::new();
+    pb.move_to(48.0, 0.0);
+    pb.line_to(96.0, 48.0);
+    pb.line_to(48.0, 96.0);
+    pb.line_to(0.0, 48.0);
+    pb.close();
+    let diamond = b.push_tiny_skia_path(&pb.finish().unwrap()).unwrap();
+    b.push_cmd(fill_rgb(left, ColorRgba::new(0.1, 0.2, 0.9, 1.0)))
+        .unwrap();
+    b.push_cmd(fill_rgb(right, ColorRgba::new(0.95, 0.6, 0.1, 1.0)))
+        .unwrap();
+    b.push_cmd(PaintCmd::Glass {
+        spec: GlassSpec {
+            path: diamond,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D {
+                m02: 80.0,
+                m12: 80.0,
+                ..Transform2D::identity()
+            },
+            params: GlassParams {
+                size: [96.0, 96.0],
+                corner_radii: [0.0; 4],
+                depth: 20.0,
+                refraction: 0.8,
+                dispersion: 0.3,
+                light: 0.5,
+                angle_deg: 45.0,
+                frost: 4.0,
+                bevel: 0.0,
+                reflection: 0.1,
+            },
+            is_rounded_box: false,
+        },
+        opacity: 1.0,
+    })
+    .unwrap();
+    let dl = b.finish();
+    let cpu = cpu_2x_rgba(&dl, target);
+    rig.ctx.forced_slices = None;
+    let whole = render_display_list_to_rgba_blocking(rig.resources(), &dl, target, &mut Vec::new())
+        .unwrap()
+        .0;
+    rig.ctx.forced_slices = Some(ForcedSlices::Grid([2, 2]));
+    let sliced =
+        render_display_list_to_rgba_blocking(rig.resources(), &dl, target, &mut Vec::new())
+            .unwrap()
+            .0;
+    assert_eq!(
+        max_diff(&whole, &cpu).0,
+        0,
+        "whole GPU != CPU on outline glass"
+    );
+    assert_eq!(
+        max_diff(&sliced, &whole).0,
+        0,
+        "sliced GPU != whole GPU on outline glass"
+    );
+
+    // 160x100 closed vector scaled by 4 crossing the x=512 canvas texel tile seam and a 2x2 slice seam.
+    let sboard = [660, 420];
+    let starget = GpuReplayTarget {
+        target_size: sboard,
+        ..target
+    };
+    let mut sb = DisplayListBuilder::new(
+        [0.0, 0.0, sboard[0] as f32, sboard[1] as f32],
+        None,
+        RequestMemoryBudget::default(),
+    )
+    .unwrap();
+    let sbg = rect(&mut sb, [0.0, 0.0, sboard[0] as f32, sboard[1] as f32]);
+    let svec = rect(&mut sb, [0.0, 0.0, 160.0, 100.0]);
+    sb.push_cmd(fill_rgb(sbg, ColorRgba::new(0.0, 0.0, 0.0, 1.0)))
+        .unwrap();
+    sb.push_cmd(PaintCmd::Glass {
+        spec: GlassSpec {
+            path: svec,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D {
+                m00: 4.0,
+                m11: 4.0,
+                ..Transform2D::identity()
+            },
+            params: GlassParams {
+                size: [160.0, 100.0],
+                corner_radii: [0.0; 4],
+                depth: 20.0,
+                refraction: 0.0,
+                dispersion: 0.0,
+                light: 0.5,
+                angle_deg: 90.0,
+                frost: 0.0,
+                bevel: 0.0,
+                reflection: 0.0,
+            },
+            is_rounded_box: false,
+        },
+        opacity: 1.0,
+    })
+    .unwrap();
+    let sdl = sb.finish();
+    let scpu = cpu_2x_rgba(&sdl, starget);
+    rig.ctx.forced_slices = None;
+    let swhole =
+        render_display_list_to_rgba_blocking(rig.resources(), &sdl, starget, &mut Vec::new())
+            .unwrap()
+            .0;
+    rig.ctx.forced_slices = Some(ForcedSlices::Grid([2, 2]));
+    let ssliced =
+        render_display_list_to_rgba_blocking(rig.resources(), &sdl, starget, &mut Vec::new())
+            .unwrap()
+            .0;
+    assert_eq!(
+        max_diff(&swhole, &scpu).0,
+        0,
+        "scaled outline glass whole GPU != CPU"
+    );
+    assert_eq!(
+        max_diff(&ssliced, &swhole).0,
+        0,
+        "scaled outline glass sliced GPU != whole GPU"
+    );
 }

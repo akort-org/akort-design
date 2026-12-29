@@ -5,7 +5,7 @@ use crate::lang::lexer::{Token, TokenKind};
 use super::Parser;
 
 impl Parser<'_> {
-    /// `blur 10`, `blur 10 start-radius=0 start=[0.5, 0] end=[0.5, 1]`, `noise duo size=2`, `texture`, `glass`: what follows the word.
+    /// `blur 10`, `blur 10 start-radius=0 start=[0.5, 0] end=[0.5, 1]`, `noise duo size=2 seed=2133`, `texture seed=2133`, `glass`: what follows the word.
     pub(super) fn parse_effect_in_words(
         &mut self,
         word: &str,
@@ -83,6 +83,7 @@ impl Parser<'_> {
     ) -> DesignResult<EffectValue> {
         Ok(match default {
             EffectValue::Float(_) => EffectValue::Float(self.expect_f32(name)?),
+            EffectValue::Uint(_) => EffectValue::Uint(self.expect_effect_u32(name)?),
             EffectValue::Bool(_) => EffectValue::Bool(self.expect_bool(name)?),
             EffectValue::Color(_) => EffectValue::Color(self.expect_color()?),
             // One number stands for both.
@@ -94,5 +95,26 @@ impl Parser<'_> {
                 EffectValue::Point([parts[0], parts[1]])
             }
         })
+    }
+
+    fn expect_effect_u32(&mut self, name: &str) -> DesignResult<u32> {
+        let tok = self.peek().clone();
+        let raw = &self.source[tok.start_byte..tok.end_byte];
+        if let TokenKind::Number(_) = tok.kind
+            && !raw.contains(['.', 'e', 'E', '-', '+'])
+            && let Ok(val) = raw.parse::<u32>()
+        {
+            self.advance();
+            return Ok(val);
+        }
+        let found = if raw.is_empty() { "end of input" } else { raw };
+        Err(self.error_at(
+            &tok,
+            format!(
+                "invalid `{name}` value `{found}`: expected whole number in 0..={}",
+                u32::MAX
+            ),
+            None,
+        ))
     }
 }

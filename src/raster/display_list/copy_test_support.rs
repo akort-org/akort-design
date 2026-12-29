@@ -42,6 +42,8 @@ pub(super) fn record_page(nodes: Vec<NodeRecord>, crop: [f32; 4]) -> DisplayList
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(16 * MIB),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let roots = [(OccurrenceId::new(root.as_str()), NodeId::new(root))];
     record_page_display_list(inputs, &roots, crop, None)
@@ -176,6 +178,7 @@ pub(super) fn glass_spec(path: PathId) -> GlassSpec {
             bevel: 1.0,
             reflection: 0.1,
         },
+        is_rounded_box: true,
     }
 }
 
@@ -189,6 +192,7 @@ pub(super) fn bg_blur_spec(path: PathId, cut: Option<EffectSource>) -> BgBlurSpe
         is_in_round_clip: false,
         cut,
         ink: None,
+        clip_shadow: None,
     }
 }
 

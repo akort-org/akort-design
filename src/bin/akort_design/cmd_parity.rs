@@ -67,12 +67,18 @@ pub(crate) fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
             "`--blur-kernel` and `--dither` are not supported with `--engine openpencil`",
         ));
     }
+    let emoji = cmd.opt_emoji()?;
+    if engine_kind == ParityEngine::OpenPencil && emoji.is_some() {
+        return Err(invalid_param(
+            "`--emoji` is not supported with `--engine openpencil`",
+        ));
+    }
     let ignore_aa = if cmd.has("--no-ignore-aa") {
         Some(false)
     } else {
         cmd.opt_bool("--ignore-aa")?
     };
-    let engine = DesignEngine::with_config(&ws_root, cmd.engine_config())?;
+    let engine = DesignEngine::with_config(&ws_root, cmd.engine_config()?)?;
     let op_cfg = (engine_kind == ParityEngine::OpenPencil)
         .then(|| resolve_openpencil_config(&ws_root, cmd))
         .transpose()?;
@@ -153,11 +159,19 @@ fn resolve_openpencil_config(ws_root: &Path, cmd: &ParsedCmd) -> DesignResult<Op
         .or_else(|| env_val("AKORT_OPENPENCIL_BIN"))
         .or_else(|| env_val("OPENPENCIL_BIN"))
         .unwrap_or_else(|| "openpencil".to_owned());
-    let font_dir = cmd
-        .opt("--font-dir")
-        .map(str::to_owned)
-        .or_else(|| env_val("OPENPENCIL_FONT_DIRS"))
-        .unwrap_or_else(|| default_font_dir(ws_root));
+    let cli_dirs = cmd.font_dirs();
+    let font_dir = if !cli_dirs.is_empty() {
+        let mut all = cli_dirs;
+        if let Some(env_dirs) = std::env::var_os("OPENPENCIL_FONT_DIRS") {
+            all.extend(std::env::split_paths(&env_dirs).filter(|d| !d.as_os_str().is_empty()));
+        }
+        std::env::join_paths(all)
+            .map_err(|err| invalid_param(format!("invalid `--font-dir` list: {err}")))?
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        env_val("OPENPENCIL_FONT_DIRS").unwrap_or_else(|| default_font_dir(ws_root))
+    };
     let timeout_secs = cmd.opt_num("--timeout-secs")?.unwrap_or(60);
     validate_timeout_secs(timeout_secs)?;
     Ok(OpenPencilConfig {

@@ -15,9 +15,8 @@ use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, NoiseSpec, TextureSpec};
 use crate::raster::exact::noise_field::{
     MAX_TEXTURE_STACK_DEPTH, NoiseCellCache, NoiseCoordMap, NoiseEvalParams, NoiseGradientSource,
-    TEXTURE_REACH_FACTOR, canvas_sample_offset, eval_noise_sample_cached,
-    eval_texture_sample_cached, noise_extent_exceeds_lattice_limit, noise_lattice_clamped_diag,
-    noise_mapping_refused_diag,
+    canvas_sample_offset, eval_noise_sample_cached, eval_texture_sample_cached,
+    noise_lattice_clamped_diag, noise_mapping_refused_diag,
 };
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store_table};
 use crate::raster::push_diagnostic_dedup_into;
@@ -37,7 +36,7 @@ struct TextureSourceKey {
 }
 
 struct CachedTextureSource {
-    src_export: Vec<u8>,
+    src_canvas: Vec<u8>,
     shape_alphas: Option<[Vec<u8>; PASS_COUNT]>,
     _res: MemoryReservation,
 }
@@ -106,6 +105,7 @@ pub(crate) fn aligned_texture_source_box(
     reach: [u32; 2],
     ss: u32,
     viewport_ts: crate::ir::Transform2D,
+    page_origin: Option<[f32; 2]>,
     content_hint: Option<[f32; 4]>,
 ) -> ([i32; 2], [u32; 2]) {
     let rx = i64::from(reach[0]);
@@ -124,29 +124,14 @@ pub(crate) fn aligned_texture_source_box(
         if hint.is_empty() {
             return ([0, 0], [0, 0]);
         }
-        let corners = [
-            (f64::from(hint.left), f64::from(hint.top)),
-            (f64::from(hint.right), f64::from(hint.top)),
-            (f64::from(hint.left), f64::from(hint.bottom)),
-            (f64::from(hint.right), f64::from(hint.bottom)),
-        ];
-        let mut cx0 = f64::INFINITY;
-        let mut cy0 = f64::INFINITY;
-        let mut cx1 = f64::NEG_INFINITY;
-        let mut cy1 = f64::NEG_INFINITY;
-        for (px, py) in corners {
-            let tx = f64::from(viewport_ts.m00) * px
-                + f64::from(viewport_ts.m01) * py
-                + f64::from(viewport_ts.m02);
-            let ty = f64::from(viewport_ts.m10) * px
-                + f64::from(viewport_ts.m11) * py
-                + f64::from(viewport_ts.m12);
-            cx0 = cx0.min(tx);
-            cy0 = cy0.min(ty);
-            cx1 = cx1.max(tx);
-            cy1 = cy1.max(ty);
-        }
-        if cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite() {
+        if let Some([cx0, cy0, cx1, cy1]) =
+            crate::raster::outline::CanvasTransform::scene_bounds_in_frame(
+                viewport_ts,
+                [0; 2],
+                page_origin,
+                [hint.left, hint.top, hint.right, hint.bottom],
+            )
+        {
             const PAD: i64 = 4;
             sx0 = sx0.max(clamp_f64_to_i64(cx0.floor()).saturating_sub(PAD));
             sy0 = sy0.max(clamp_f64_to_i64(cy0.floor()).saturating_sub(PAD));
@@ -172,13 +157,12 @@ pub(crate) fn aligned_texture_source_box(
     (origin, size)
 }
 
-/// Computes the 2x2 matrix mapping Perlin `(dr, dg)` to export-pixel displacement `(dx_ex, dy_ex)`.
-pub(crate) fn texture_export_disp_mat(
+/// Computes the 2x2 matrix mapping Perlin `(dr, dg)` to canvas-texel displacement `(dx, dy)`.
+pub(crate) fn texture_canvas_disp_mat(
     canvas_from_node: crate::ir::Transform2D,
     radius: f32,
-    ss: u32,
 ) -> [f32; 4] {
-    let scale = f64::from(radius) * if ss == 2 { 0.5 } else { 1.0 };
+    let scale = f64::from(radius);
     [
         (f64::from(canvas_from_node.m00) * scale) as f32,
         (f64::from(canvas_from_node.m01) * scale) as f32,
@@ -187,52 +171,12 @@ pub(crate) fn texture_export_disp_mat(
     ]
 }
 
-fn resolve_passes_to_export(
-    passes: &[Pixmap; PASS_COUNT],
-    src_size: [u32; 2],
-    ss: u32,
-    rounding: crate::ir::FigmaRounding,
-) -> Vec<u8> {
-    let ew = src_size[0] / ss;
-    let eh = src_size[1] / ss;
-    let mut out = vec![0_u8; (ew as usize) * (eh as usize) * 4];
-    let sw = src_size[0] as usize;
-    let table = pass_store_table(rounding);
-    if ss == 2 {
-        for ey in 0..eh as usize {
-            let y0 = ey * 2;
-            let y1 = y0 + 1;
-            for ex in 0..ew as usize {
-                let x0 = ex * 2;
-                let x1 = x0 + 1;
-                let idx00 = (y0 * sw + x0) * 4;
-                let idx10 = (y0 * sw + x1) * 4;
-                let idx01 = (y1 * sw + x0) * 4;
-                let idx11 = (y1 * sw + x1) * 4;
-                let dst = (ey * (ew as usize) + ex) * 4;
-                for c in 0..4 {
-                    let per_pass = std::array::from_fn(|p| {
-                        let d = passes[p].data();
-                        let sum = usize::from(d[idx00 + c])
-                            + usize::from(d[idx10 + c])
-                            + usize::from(d[idx01 + c])
-                            + usize::from(d[idx11 + c]);
-                        table[sum]
-                    });
-                    out[dst + c] = blend_passes(per_pass);
-                }
-            }
-        }
-    } else {
-        for ey in 0..eh as usize {
-            for ex in 0..ew as usize {
-                let idx = (ey * sw + ex) * 4;
-                for c in 0..4 {
-                    let per_pass = std::array::from_fn(|p| passes[p].data()[idx + c]);
-                    out[idx + c] = blend_passes(per_pass);
-                }
-            }
-        }
+fn resolve_passes_to_canvas(passes: &[Pixmap; PASS_COUNT], src_size: [u32; 2]) -> Vec<u8> {
+    let len = (src_size[0] as usize) * (src_size[1] as usize) * 4;
+    let mut out = vec![0_u8; len];
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let per_pass = std::array::from_fn(|p| passes[p].data()[idx]);
+        *dst = blend_passes(per_pass);
     }
     out
 }
@@ -254,9 +198,17 @@ impl CpuTinySkiaBackend<'_> {
             );
             return Ok(());
         };
+        let width = target.width();
+        let height = target.height();
+        let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
+        if width == 0 || top >= bottom {
+            return Ok(());
+        }
+        let corner = view.frame.texel();
+        let painted_origin = [corner[0], corner[1].wrapping_add_unsigned(top)];
         if spec.density.is_finite()
             && spec.density > 0.0
-            && noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, 0.0)
+            && map.area_exceeds_lattice_limit(painted_origin, [width, bottom - top])
         {
             push_diagnostic_dedup_into(
                 &mut self.diagnostics,
@@ -271,22 +223,9 @@ impl CpuTinySkiaBackend<'_> {
             opacity: spec.opacity,
             blend_mode: spec.blend_mode,
         };
-        let needed_channels =
-            if spec.kind == crate::raster::exact::noise_field::NoiseKind::Multitone {
-                4
-            } else {
-                3
-            };
-        let (source, _) = NoiseGradientSource::for_seed(spec.seed, needed_channels);
+        let source = NoiseGradientSource::for_seed(spec.seed);
         let source = &source;
         let rounding = self.rounding;
-        let width = target.width();
-        let height = target.height();
-        let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
-        if width == 0 || top >= bottom {
-            return Ok(());
-        }
-        let corner = view.frame.texel();
         let stride = width as usize;
         let data = target.data_mut();
         let mut cell_cache = NoiseCellCache::new();
@@ -375,22 +314,19 @@ impl CpuTinySkiaBackend<'_> {
         if radius <= 0.0 {
             return self.replay_part(dl, range, layer, view, false, memo);
         }
-        let extra_reach = if spec.clip_to_shape {
-            0.0
-        } else {
-            (TEXTURE_REACH_FACTOR * f64::from(radius)) as f32
-        };
-        if noise_extent_exceeds_lattice_limit(spec.node_size, spec.noise_size, extra_reach) {
-            push_diagnostic_dedup_into(
-                &mut self.diagnostics,
-                noise_lattice_clamped_diag("texture effect"),
-            );
-        }
         let width = layer.width();
         let height = layer.height();
         let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));
         if width == 0 || top >= bottom {
             return Ok(());
+        }
+        let corner = view.frame.texel();
+        let painted_origin = [corner[0], corner[1].wrapping_add_unsigned(top)];
+        if map.area_exceeds_lattice_limit(painted_origin, [width, bottom - top]) {
+            push_diagnostic_dedup_into(
+                &mut self.diagnostics,
+                noise_lattice_clamped_diag("texture effect"),
+            );
         }
         let content_hint = match bounds_hint {
             Some(hint) => Some(hint),
@@ -404,15 +340,15 @@ impl CpuTinySkiaBackend<'_> {
             )?
             .get(push_idx),
         };
-        let corner = view.frame.texel();
         let ss = self.supersample.max(1);
         let reach = spec.read_reach_xy_px(view.canvas_viewport());
         let (src_origin, src_size) = aligned_texture_source_box(
-            [corner[0], corner[1].wrapping_add_unsigned(top)],
+            painted_origin,
             [width, bottom - top],
             reach,
             ss,
             view.canvas_viewport(),
+            view.page_origin,
             content_hint,
         );
         let max_edge = src_size[0].max(src_size[1]);
@@ -431,8 +367,7 @@ impl CpuTinySkiaBackend<'_> {
                 max: MAX_CPU_RENDER_PIXELS,
             });
         }
-        let export_size = [src_size[0] / ss, src_size[1] / ss];
-        if export_size[0] == 0 || export_size[1] == 0 {
+        if src_size[0] == 0 || src_size[1] == 0 {
             return Ok(());
         }
         let vp = view.canvas_viewport();
@@ -467,8 +402,8 @@ impl CpuTinySkiaBackend<'_> {
             {
                 memo.misses = memo.misses.saturating_add(1);
             }
-            let export_bytes = (export_size[0] as usize)
-                .saturating_mul(export_size[1] as usize)
+            let canvas_bytes = (src_size[0] as usize)
+                .saturating_mul(src_size[1] as usize)
                 .saturating_mul(4);
             let alpha_bytes = if spec.clip_to_shape {
                 (src_size[0] as usize)
@@ -477,8 +412,8 @@ impl CpuTinySkiaBackend<'_> {
             } else {
                 0
             };
-            let entry_bytes = export_bytes.saturating_add(alpha_bytes);
-            // Reserve memo entry before allocating source passes/export so the budget covers the simultaneous peak.
+            let entry_bytes = canvas_bytes.saturating_add(alpha_bytes);
+            // Reserve memo entry before allocating source passes so the budget covers the simultaneous peak.
             let entry_res = self
                 .try_reserve_evicting(entry_bytes)
                 .map_err(|err| match err {
@@ -514,7 +449,7 @@ impl CpuTinySkiaBackend<'_> {
             let src_arr: [Pixmap; PASS_COUNT] = src_pixmaps.try_into().map_err(|_| {
                 DesignError::Internal("expected 4 texture source passes".to_owned())
             })?;
-            let src_export = resolve_passes_to_export(&src_arr, src_size, ss, self.rounding);
+            let src_canvas = resolve_passes_to_canvas(&src_arr, src_size);
             let shape_alphas = if spec.clip_to_shape {
                 Some(std::array::from_fn(|p| {
                     src_arr[p]
@@ -531,7 +466,7 @@ impl CpuTinySkiaBackend<'_> {
             drop(src_arr);
             drop(_src_guards);
             let entry = Arc::new(CachedTextureSource {
-                src_export,
+                src_canvas,
                 shape_alphas,
                 _res: entry_res,
             });
@@ -539,8 +474,8 @@ impl CpuTinySkiaBackend<'_> {
             entry
         };
 
-        let disp_mat = texture_export_disp_mat(canvas_from_node, radius, ss);
-        let (source, _) = NoiseGradientSource::for_seed(spec.seed, 2);
+        let disp_mat = texture_canvas_disp_mat(canvas_from_node, radius);
+        let source = NoiseGradientSource::for_seed(spec.seed);
         let source = &source;
         let stride = width as usize;
         let sw = src_size[0] as i32;
@@ -572,10 +507,9 @@ impl CpuTinySkiaBackend<'_> {
                             source,
                             &map,
                             disp_mat,
-                            &cached.src_export,
-                            export_size,
+                            &cached.src_canvas,
+                            src_size,
                             src_origin,
-                            ss,
                             spec.clip_to_shape,
                             [tx, ty],
                             off,
@@ -603,10 +537,9 @@ impl CpuTinySkiaBackend<'_> {
                                 source,
                                 &map,
                                 disp_mat,
-                                &cached.src_export,
-                                export_size,
+                                &cached.src_canvas,
+                                src_size,
                                 src_origin,
-                                ss,
                                 spec.clip_to_shape,
                                 [tx, ty],
                                 off,

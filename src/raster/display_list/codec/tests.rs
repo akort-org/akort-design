@@ -174,12 +174,15 @@ pub(super) fn every_variant_list() -> DisplayList {
     b.set_fading_fill(
         path,
         FadingFill {
-            gradient: ResolvedPaint::LinearGradient {
-                stops,
-                transform: id,
-            },
+            paints: vec![(
+                ResolvedPaint::LinearGradient {
+                    stops,
+                    transform: id,
+                },
+                0.8,
+            )],
             node_size: [20.0, 12.0],
-            opacity: 0.8,
+            node_transform: id,
         },
     )
     .unwrap();
@@ -205,6 +208,7 @@ pub(super) fn every_variant_list() -> DisplayList {
         is_in_round_clip: false,
         cut: Some(EffectSource::Boolean(bool_id)),
         ink: Some([0.0, 0.0, 20.0, 12.0]),
+        clip_shadow: None,
     };
     let inline = InlineImage::new(2, 2, [255, 0, 128, 255].repeat(4)).unwrap();
 
@@ -431,6 +435,7 @@ pub(super) fn every_variant_list() -> DisplayList {
                 bevel: 1.0,
                 reflection: 0.3,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -533,7 +538,7 @@ pub(super) fn every_variant_list() -> DisplayList {
 
 #[test]
 fn codec_every_variant_round_trips_bit_exact_and_replays_identically() {
-    assert_eq!(DL_CACHE_FORMAT_VERSION, 1);
+    assert_eq!(DL_CACHE_FORMAT_VERSION, 2);
     let original = every_variant_list();
     let (bytes1, images1) = encode_to_vec(&original);
 

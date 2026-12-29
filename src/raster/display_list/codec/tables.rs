@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::specs::{DecodeTables, EncodeTables, decode_paint, encode_paint};
+use super::specs::{DecodeTables, EncodeTables, decode_paint, encode_paint, reserve_temp};
 use super::validate::{path_points_match_verbs, pattern_cell_scale_ok};
 use super::wire::{
     Reader, Writer, read_boolean_op, read_color, read_fill_rule, read_transform, write_boolean_op,
@@ -19,7 +19,7 @@ use crate::raster::display_list::charge::{
     budget_overflow_err, push_charged, reserve_charged, slot_bytes,
 };
 use crate::raster::display_list::{
-    BooleanExpr, DisplayList, DisplayListBuilder, FadingFill, GlyphRun, InlineImage,
+    BooleanExpr, BooleanId, DisplayList, DisplayListBuilder, FadingFill, GlyphRun, InlineImage,
     PackedGradientStop, PaintCmd, PathData, PathId, PathVerb, ProgressiveBlurSpec, ResolvedPaint,
     RoundedOutline, TextureSpec,
 };
@@ -212,7 +212,9 @@ pub(super) fn collect_tables<'a>(
         }
     }
     for (_, fill) in &list.fading_fills {
-        note_paint(&fill.gradient)?;
+        for (paint, _) in &fill.paints {
+            note_paint(paint)?;
+        }
     }
 
     Ok(CollectedTables {
@@ -493,6 +495,36 @@ pub(super) fn encode_booleans(
     Ok(())
 }
 
+pub(super) fn encode_boolean_anchors(
+    anchors: &[(BooleanId, [f32; 2])],
+    out: &mut Writer<'_>,
+) -> Result<(), ListEncodeError> {
+    out.write_len(anchors.len())?;
+    for (id, anchor) in anchors {
+        out.write_u32(id.0)?;
+        out.write_f32_2(*anchor)?;
+    }
+    Ok(())
+}
+
+pub(super) fn decode_boolean_anchors(
+    r: &mut Reader<'_>,
+    builder: &mut DisplayListBuilder,
+) -> Result<(), ListDecodeError> {
+    let count = r.read_count(12)?;
+    for _ in 0..count {
+        let entry = (BooleanId(r.read_u32()?), r.read_f32_2()?);
+        push_charged(
+            &mut builder.boolean_anchors,
+            entry,
+            &builder.budget,
+            &mut builder.reservation,
+        )
+        .map_err(ListDecodeError::Limit)?;
+    }
+    Ok(())
+}
+
 fn encode_boolean_expr(
     expr: &BooleanExpr,
     left: usize,
@@ -617,14 +649,18 @@ pub(super) fn encode_side_tables(
     out.write_len(list.fading_fills.len())?;
     for (path_id, fill) in &list.fading_fills {
         let FadingFill {
-            gradient,
+            paints,
             node_size,
-            opacity,
+            node_transform,
         } = fill;
         out.write_u32(path_id.0)?;
-        encode_paint(gradient, out, tables)?;
+        out.write_len(paints.len())?;
+        for (paint, opacity) in paints {
+            encode_paint(paint, out, tables)?;
+            out.write_f32(*opacity)?;
+        }
         out.write_f32_2(*node_size)?;
-        out.write_f32(*opacity)?;
+        write_transform(out, node_transform)?;
     }
 
     out.write_len(list.progressive_layer_blurs.len())?;
@@ -693,45 +729,41 @@ pub(super) fn decode_side_tables(
         }
     }
 
-    let fading_count = r.read_count(17)?;
-    if fading_count > 0 {
-        reserve_charged(
-            &mut builder.fading_fills,
-            fading_count,
-            0,
-            &builder.budget,
-            &mut builder.reservation,
-        )
-        .map_err(ListDecodeError::Limit)?;
-        for _ in 0..fading_count {
-            let entry_at = r.pos();
-            let path = PathId(r.read_u32()?);
-            let (gradient, hold) = decode_paint(r, tables)?;
-            let is_gradient = matches!(
-                gradient,
-                ResolvedPaint::LinearGradient { .. }
-                    | ResolvedPaint::RadialGradient { .. }
-                    | ResolvedPaint::AngularGradient { .. }
-                    | ResolvedPaint::DiamondGradient { .. }
-            );
-            if !is_gradient {
-                return Err(ListDecodeError::Invalid {
-                    what: "fading_fill paint must be a gradient",
-                    at: entry_at,
-                });
-            }
-            let node_size = r.read_f32_2()?;
-            let opacity = r.read_f32()?;
-            drop(hold);
-            builder.fading_fills.push((
-                path,
-                FadingFill {
-                    gradient,
-                    node_size,
-                    opacity,
-                },
-            ));
+    // PathId + paint count + node_size + transform.
+    let fading_count = r.read_count(40)?;
+    let mut last_path = None;
+    for _ in 0..fading_count {
+        let entry_at = r.pos();
+        let path = PathId(r.read_u32()?);
+        // The builder would drop a second fill of the same path without a word.
+        if last_path.is_some_and(|last| path <= last) {
+            return Err(ListDecodeError::Invalid {
+                what: "fading_fills not strictly ascending",
+                at: entry_at,
+            });
         }
+        last_path = Some(path);
+        // The smallest paint that may fade, an image without names, and its opacity.
+        let paint_count = r.read_count(23)?;
+        let mut holds = vec![reserve_temp(
+            &builder.budget,
+            slot_bytes::<(ResolvedPaint, f32)>(paint_count),
+        )?];
+        let mut paints = Vec::with_capacity(paint_count);
+        for _ in 0..paint_count {
+            let (paint, hold) = decode_paint(r, tables)?;
+            holds.extend(hold);
+            paints.push((paint, r.read_f32()?));
+        }
+        let fill = FadingFill {
+            paints,
+            node_size: r.read_f32_2()?,
+            node_transform: read_transform(r)?,
+        };
+        drop(holds);
+        builder
+            .set_fading_fill(path, fill)
+            .map_err(ListDecodeError::Limit)?;
     }
 
     let layer_blur_count = r.read_count(28)?;

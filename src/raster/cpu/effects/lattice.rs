@@ -8,7 +8,7 @@ use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::{blend, dithered, is_shaded, store, under_light};
 use crate::raster::push_diagnostic_dedup_into;
-use crate::raster::raster_shadow::{Caster, left_out_spread, raster_shadow};
+use crate::raster::raster_shadow::{Caster, ShadowImageMasks, left_out_spread, raster_shadow};
 
 use super::{
     CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec, fractional_effect_offset,
@@ -21,7 +21,7 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         dl: &DisplayList,
         (target, clip): (&mut Pixmap, Option<&Mask>),
-        source: EffectSource,
+        (source, images): (EffectSource, &ShadowImageMasks),
         (own, is_inner): (Option<ShadowSource<'_>>, bool),
         spec: ShadowSpec,
         (view, rows): (ReplayView, Option<(u32, u32)>),
@@ -40,7 +40,8 @@ impl CpuTinySkiaBackend<'_> {
         let (width, height) = (target.width(), target.height());
         let frame = view.frame;
         let scale = frame.scale(view, self.eff_scale);
-        let Some(found) = raster_shadow(dl, caster, scale, (self.rounding, self.look))? else {
+        let Some(found) = raster_shadow(dl, caster, images, scale, (self.rounding, self.look))?
+        else {
             return Ok(false);
         };
         if let Some(diagnostic) = left_out_spread(source, spec.spread) {
@@ -81,18 +82,34 @@ impl CpuTinySkiaBackend<'_> {
         for row in 0..lines as usize {
             for column in 0..columns as usize {
                 let to = (region.min_y as usize + row) * stride + region.min_x as usize + column;
-                let covered = own.map_or(0, |own| own[row * columns as usize + column]);
                 let seen = clip.map_or(255, |mask| mask[to]);
-                let shown = if is_inner { covered } else { 255 - covered };
-                let cover = f32::from(shown) / 255.0 * (f32::from(seen) / 255.0);
-                if cover <= 0.0 {
+                if seen == 0 {
                     continue;
+                }
+                let covered = own.map_or(0, |own| own[row * columns as usize + column]);
+                if found.cutout.is_none() {
+                    let shown = if is_inner { covered } else { 255 - covered };
+                    if shown == 0 {
+                        continue;
+                    }
                 }
                 let texel = [first_column + column as i32, first_row + row as i32];
                 let offset = noise.at(texel[0] as u32, texel[1] as u32);
                 let below = pixels[to];
                 pixels[to] = self.passes.mean(|pass| {
-                    if !found.samples.holds(texel, pass) {
+                    let shown = if is_inner {
+                        covered
+                    } else if let Some(cutout) = &found.cutout {
+                        if cutout.cuts(texel, pass) {
+                            255 - covered
+                        } else {
+                            255
+                        }
+                    } else {
+                        255 - covered
+                    };
+                    let cover = f32::from(shown) / 255.0 * (f32::from(seen) / 255.0);
+                    if cover <= 0.0 || !found.samples.holds(texel, pass) {
                         return below;
                     }
                     let color = tables.evaluate(column, row, pass, self.rounding);

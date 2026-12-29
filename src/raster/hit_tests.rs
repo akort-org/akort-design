@@ -159,6 +159,8 @@ pub(super) fn record_doc(
         cosmic_shaper: Some(&shaper),
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(32 * MIB),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let roots: Vec<_> = doc.pages[0]
         .root_children
@@ -188,6 +190,8 @@ pub(super) fn build_with_ctx(
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(16 * MIB),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let mut ctx = RecordContext::new(inputs, crop, None).unwrap();
     build(&mut ctx);

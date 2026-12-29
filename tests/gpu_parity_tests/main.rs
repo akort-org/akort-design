@@ -21,6 +21,8 @@ mod glass_effect;
 #[cfg(feature = "gpu")]
 mod glass_review;
 #[cfg(feature = "gpu")]
+mod glass_shapes;
+#[cfg(feature = "gpu")]
 mod large_edges;
 #[cfg(feature = "gpu")]
 mod list_cache;
@@ -31,7 +33,11 @@ mod noise_limits_and_e1;
 #[cfg(feature = "gpu")]
 mod noise_oracle_compare;
 #[cfg(feature = "gpu")]
+mod noise_rtx4090_probe;
+#[cfg(feature = "gpu")]
 mod noise_texture;
+#[cfg(feature = "gpu")]
+mod o4_groups;
 #[cfg(feature = "gpu")]
 mod primitives;
 #[cfg(feature = "gpu")]

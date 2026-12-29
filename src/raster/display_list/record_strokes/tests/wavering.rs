@@ -301,6 +301,8 @@ fn wavering_strokes_with_shadow_match_between_whole_frame_and_slices() {
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget,
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let dl = record_node_display_list(
         inputs,

@@ -85,13 +85,9 @@ impl Side {
         self.segment.eval(self.parameter_at(length))
     }
 
-    /// Adds the part between two lengths along the side.
-    pub(super) fn push_between(&self, from: f64, to: f64, starts: bool, pb: &mut PathBuilder) {
-        let span = Span {
-            side: 0,
-            from: self.parameter_at(from),
-            to: self.parameter_at(to),
-        };
+    /// Adds the part between two parameter values along the side.
+    pub(super) fn push_range(&self, from: f64, to: f64, starts: bool, pb: &mut PathBuilder) {
+        let span = Span { side: 0, from, to };
         self.push_to(&span, starts, pb);
     }
 

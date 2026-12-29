@@ -10,7 +10,7 @@ use akort_design::ir::{
     BlurKernel, BlurLook, ColorRgba, FigmaRounding, RenderBackend, ThemeOverlay, ViewportSpec,
 };
 use akort_design::kiwi::read_zip_archive;
-use akort_design::raster::exact::noise_field::{with_noise_and_texture_enabled, with_seed_numbers};
+use akort_design::raster::exact::noise_field::with_noise_and_texture_enabled;
 use tempfile::TempDir;
 
 use crate::common::{
@@ -554,12 +554,7 @@ fn noise_overrides_bypass_the_cache() {
     type Wrap<'a> = &'a dyn Fn(&dyn Fn() -> RenderResult) -> RenderResult;
     let noise: Wrap = &|f| with_noise_and_texture_enabled(false, f);
     let noise_on: Wrap = &|f| with_noise_and_texture_enabled(true, f);
-    let seeds: Wrap = &|f| with_seed_numbers(&[(0, 0, [1.0, 2.0, 3.0])], f);
-    for (label, wrap) in [
-        ("noise off", noise),
-        ("noise on", noise_on),
-        ("seeds", seeds),
-    ] {
+    for (label, wrap) in [("noise off", noise), ("noise on", noise_on)] {
         let res = wrap(&|| eng.render(FEATURES, Some("grain"), &req).expect("render"));
         let uncached = wrap(&|| {
             eng.render(FEATURES, Some("grain"), &off(&req))

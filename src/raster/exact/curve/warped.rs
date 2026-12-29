@@ -6,10 +6,8 @@ use crate::error::DesignResult;
 /// Control points in units, from the first grid point of the curve.
 pub(super) type FreeCubic = [[f64; 2]; 4];
 
-/// How far from its chord a control point of an S must lie for the cut, in units of the node.
-///
-/// A guess between two curves of an export: one of 0.004 stays whole, one of 0.68 is cut.
-const LEAST_S_HEIGHT: f32 = 0.05;
+/// Twice the least control-point triangle area for cutting an S at its chord, in node units squared.
+const LEAST_S_TWICE_AREA: f32 = 0.1;
 
 /// Every triangle over the control points moves its part of the curve by the affine map that rounds its corners.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -161,7 +159,7 @@ fn halves_of_s([a, b, c, d]: [[f32; 2]; 4]) -> Option<[[[f64; 2]; 4]; 2]> {
     let [along, down] = [d[0] - a[0], d[1] - a[1]];
     let side = |point: [f32; 2]| along * (point[1] - a[1]) - down * (point[0] - a[0]);
     let [first, second] = [side(b), side(c)];
-    let is_high = first.abs().max(second.abs()) > LEAST_S_HEIGHT * along.hypot(down);
+    let is_high = first.abs().max(second.abs()) > LEAST_S_TWICE_AREA;
     if !is_high || first * second >= 0.0 {
         return None;
     }

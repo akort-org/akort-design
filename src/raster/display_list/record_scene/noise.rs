@@ -1,15 +1,16 @@
 //! Recording helpers for Figma `NOISE` and `TEXTURE` (`GRAIN`) effects.
 
 use crate::error::DesignResult;
-use crate::ir::{ColorRgba, EffectKind, NodeRecord, NoiseEffectKind};
+use crate::ir::{BlendMode, ColorRgba, EffectKind, NodeRecord, NoiseEffectKind};
 use crate::raster::exact::noise_field::{
-    MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MAX_TEXTURE_STACK_DEPTH, MIN_NOISE_SIZE, NoiseKind,
-    noise_and_texture_enabled, resolve_seed_params,
+    MAX_EXACT_SEED_F32, MAX_NOISE_SIZE, MAX_TEXTURE_RADIUS, MAX_TEXTURE_STACK_DEPTH,
+    MIN_NOISE_SIZE, NoiseKind, noise_and_texture_enabled, noise_approximated_diag,
 };
 
 use super::super::record_ctx::RecordContext;
 use super::super::{NoiseSpec, PaintCmd, TextureSpec};
 use super::NodeFrame;
+use super::blurred_group::needs_backdrop;
 use super::isolation::plain_layer;
 
 fn sanitize_color(
@@ -161,10 +162,32 @@ pub(super) fn collect_surface_effects(
                 NoiseEffectKind::Multitone => NoiseKind::Multitone,
             };
             let seed = noise.seed.unwrap_or(0);
-            let needed_channels = if kind == NoiseKind::Multitone { 4 } else { 3 };
-            let (_, seed_res) = resolve_seed_params(seed, needed_channels);
-            let diag = seed_res.diagnostic("noise effect", None);
+            if noise.seed_adjusted {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "noise seed was not a whole number in 0..={} and was adjusted to {seed}",
+                        u32::MAX
+                    ),
+                )?;
+            }
+            let needed_channels = if kind == NoiseKind::Multitone {
+                4_u64
+            } else {
+                3_u64
+            };
+            let diag = noise_approximated_diag("noise effect", None);
             ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
+            if u64::from(seed) + needed_channels - 1 > MAX_EXACT_SEED_F32 {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "noise seed {seed} exceeds {MAX_EXACT_SEED_F32}; seed + channel is rounded in f32 and adjacent channels may share gradients"
+                    ),
+                )?;
+            }
             let opacity = if kind == NoiseKind::Multitone
                 && (!noise.opacity.is_finite() || !(0.0..=1.0).contains(&noise.opacity))
             {
@@ -263,9 +286,27 @@ pub(super) fn collect_surface_effects(
                 continue;
             }
             let seed = tex.seed.unwrap_or(0);
-            let (_, seed_res) = resolve_seed_params(seed, 2);
-            let diag = seed_res.diagnostic("texture effect", None);
+            if tex.seed_adjusted {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "texture seed was not a whole number in 0..={} and was adjusted to {seed}",
+                        u32::MAX
+                    ),
+                )?;
+            }
+            let diag = noise_approximated_diag("texture effect", None);
             ctx.emit_diag(diag.code.as_str(), node.id.as_str(), diag.message)?;
+            if u64::from(seed) + 1 > MAX_EXACT_SEED_F32 {
+                ctx.emit_diag(
+                    "NoiseEffectClamped",
+                    node.id.as_str(),
+                    format!(
+                        "texture seed {seed} exceeds {MAX_EXACT_SEED_F32}; seed + channel is rounded in f32 and adjacent channels may share gradients"
+                    ),
+                )?;
+            }
             texture_count += 1;
             effects.push(SurfaceEffect::Texture(TextureSpec {
                 transform: frame.world_ts,
@@ -307,10 +348,22 @@ pub(super) fn open_surface_effects(
 /// Emits `ApplyNoise` commands and closes the layers opened by [`open_surface_effects`] in exact effect order.
 pub(super) fn close_surface_effects(
     ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    content_start: usize,
     effects: &[SurfaceEffect],
 ) -> DesignResult<()> {
     if effects.is_empty() {
         return Ok(());
+    }
+    let has_texture = effects
+        .iter()
+        .any(|e| matches!(e, SurfaceEffect::Texture(_)));
+    if has_texture
+        && node.blend_mode == BlendMode::PassThrough
+        && needs_backdrop(&ctx.builder.commands[content_start..])
+    {
+        let message = "texture effect on a pass-through layer isolates content that blends with what lies below it; that content is blended within the layer alone".to_owned();
+        ctx.emit_diag("NoiseGroupIsolated", node.id.as_str(), message)?;
     }
     for effect in effects {
         match *effect {

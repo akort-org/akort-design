@@ -100,6 +100,7 @@ fn progressive_bg_list() -> DisplayList {
             radius: 12.0,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         },
@@ -156,6 +157,7 @@ fn progressive_blur_charges_quad_cell_density_in_slicer() {
         eff_scale: 2.0,
         kernel: TARGET.look.kernel,
         size: [SIZE[0] * 2, SIZE[1] * 2],
+        page_origin: None,
     };
     let core = FrameArea::full(canvas.size);
     let prog_dl = progressive_layer_list(false);
@@ -338,6 +340,7 @@ fn progressive_layer_sharp_tile_with_glass_matches_slices_whole_and_cpu() {
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })
@@ -408,6 +411,7 @@ fn sharp_children_read_pad_includes_glass_bg_blur_and_texture() {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -420,6 +424,7 @@ fn sharp_children_read_pad_includes_glass_bg_blur_and_texture() {
             radius: 8.0,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         },
@@ -542,6 +547,7 @@ fn progressive_layer_sharp_frost_16000_renders_equal_on_gpu_and_cpu() {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })
@@ -643,6 +649,7 @@ fn progressive_layer_sharp_30_glass_panels_at_4x_renders_equal_on_gpu_and_cpu() 
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })
@@ -777,6 +784,7 @@ fn progressive_layer_sharp_bounded_matches_unlimited_and_preserves_unknown_error
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })

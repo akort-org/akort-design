@@ -92,6 +92,8 @@ fn build_list(
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(16 * MIB),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let mut ctx = RecordContext::new(inputs, crop, None).unwrap();
     build(&mut ctx);
@@ -205,6 +207,7 @@ fn backdrop_mask_inside_blur_progressive_and_texture_layers_is_unproven() {
                         is_in_round_clip: false,
                         cut: None,
                         ink: None,
+                        clip_shadow: None,
                     },
                     opacity: 1.0,
                 })
@@ -475,6 +478,7 @@ fn windowed_samples_equal_full_samples_across_effects() {
                         is_in_round_clip: false,
                         cut: None,
                         ink: None,
+                        clip_shadow: None,
                     },
                     opacity: 1.0,
                 })
@@ -523,6 +527,7 @@ fn windowed_samples_equal_full_samples_across_effects() {
                             bevel: 1.0,
                             reflection: 0.1,
                         },
+                        is_rounded_box: true,
                     },
                     opacity: 1.0,
                 })

@@ -199,22 +199,54 @@ fn vertex_count_rounds_f32_ratio_and_small_step_emits_diagnostic() {
         p963.verbs().len()
     );
 
-    // Step 0.25 * 0.3 = 0.075 < 0.40 emits WaveringStrokeApproximated instead of hiding a floor.
-    let small = build(
-        "M 0 24 L 24 24",
-        &plain_stroke(0.25),
+    // Small-step floor: raw_d < 0.20 maps to 0.10 + 0.5 * raw_d, proven without diagnostics.
+    let fw002 = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(0.5),
         true,
-        dyn_stroke(0.3, 0.8, 0.5),
+        dyn_stroke(0.04, 2.0, 0.0),
     )
     .unwrap();
-    assert!(matches!(small.outline, StrokeLookResult::Drawn(Some(_))));
     assert!(
-        small
-            .diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("0.40")),
-        "small={:?}",
-        small.diagnostics
+        fw002.diagnostics.is_empty(),
+        "fw002={:?}",
+        fw002.diagnostics
+    );
+    let StrokeLookResult::Drawn(Some(p002)) = fw002.outline else {
+        panic!("expected Drawn(Some) for fw002");
+    };
+    // Compare against raw_d = 0.11 (if raw_d were 0.02, N would be 4800 -> ~6x more verbs).
+    let fw005 = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(0.5),
+        true,
+        dyn_stroke(0.1, 2.0, 0.0),
+    )
+    .unwrap();
+    assert!(
+        fw005.diagnostics.is_empty(),
+        "fw005={:?}",
+        fw005.diagnostics
+    );
+    let StrokeLookResult::Drawn(Some(p005)) = fw005.outline else {
+        panic!("expected Drawn(Some) for fw005");
+    };
+    assert!(
+        p002.verbs().len() < p005.verbs().len() * 2,
+        "expected fw002 (N=872) close to fw005 (N=768), got {} vs {}",
+        p002.verbs().len(),
+        p005.verbs().len()
+    );
+    // At x = 96.0, N=872 stops at 95.92 (dropping clamped k=873 where u[872] = +0.9524).
+    let end_max_y = p002
+        .points()
+        .iter()
+        .filter(|pt| pt.x >= 95.98)
+        .map(|pt| pt.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        end_max_y < 24.8,
+        "expected clamped k=873 (y~24.95) dropped on fw002, got end_max_y={end_max_y}"
     );
 }
 
@@ -283,35 +315,74 @@ fn curves_corners_and_closed_paths_are_proven_and_multi_subpath_reports() {
     );
 
     let multi = build(
-        "M 0 0 L 12 0 M 0 20 L 12 20",
+        "M 0 0 L 96 0 M 0 24 L 96 24",
         &plain_stroke(2.0),
         true,
-        dyn_stroke(0.5, 0.5, 0.5),
+        dyn_stroke(1.0, 1.0, 0.0),
     )
     .unwrap();
-    assert!(matches!(multi.outline, StrokeLookResult::Drawn(Some(_))));
     assert!(
-        multi
-            .diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("several subpaths")),
+        multi.diagnostics.is_empty(),
         "multi={:?}",
         multi.diagnostics
+    );
+    let StrokeLookResult::Drawn(Some(multi_path)) = multi.outline else {
+        panic!("expected Drawn(Some) for multi");
+    };
+    // Contour 2 continues the shared mt19937 stream (d[201], not reset to d[6]), so its y-offsets differ.
+    let single = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(2.0),
+        true,
+        dyn_stroke(1.0, 1.0, 0.0),
+    )
+    .unwrap();
+    let StrokeLookResult::Drawn(Some(single_path)) = single.outline else {
+        panic!("expected Drawn(Some) for single");
+    };
+    let bot_points: Vec<(i32, i32)> = multi_path
+        .points()
+        .iter()
+        .filter(|p| p.y > 12.0)
+        .map(|p| ((p.x * 100.0) as i32, (p.y * 100.0) as i32))
+        .collect();
+    let single_points: Vec<(i32, i32)> = single_path
+        .points()
+        .iter()
+        .map(|p| ((p.x * 100.0) as i32, (p.y * 100.0) as i32))
+        .collect();
+    assert_ne!(
+        bot_points, single_points,
+        "second contour must continue the shared PRNG instead of repeating contour 1"
     );
 }
 
 #[test]
 fn dashes_heads_caps_alignment_and_variable_width_combine_with_diagnostics() {
-    let mut dashed = plain_stroke(2.0);
-    dashed.dash_pattern = vec![4.0, 2.0];
-    let out = build("M 0 24 L 16 24", &dashed, true, dyn_stroke(0.5, 0.8, 0.5)).unwrap();
-    assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
+    let mut dashed = plain_stroke(3.0);
+    dashed.dash_pattern = vec![12.0, 6.0];
+    let dashed_out = build("M 0 24 L 96 24", &dashed, true, dyn_stroke(1.0, 0.8, 0.5)).unwrap();
+    let solid_out = build(
+        "M 0 24 L 96 24",
+        &plain_stroke(3.0),
+        true,
+        dyn_stroke(1.0, 0.8, 0.5),
+    )
+    .unwrap();
     assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("dashed")),
+        dashed_out.diagnostics.is_empty(),
         "dashed={:?}",
-        out.diagnostics
+        dashed_out.diagnostics
+    );
+    let (StrokeLookResult::Drawn(Some(p_dash)), StrokeLookResult::Drawn(Some(p_solid))) =
+        (dashed_out.outline, solid_out.outline)
+    else {
+        panic!("expected Drawn(Some) for dashed and solid");
+    };
+    assert_eq!(
+        p_dash.points(),
+        p_solid.points(),
+        "Figma ignores dashPattern on wavering strokes"
     );
 
     let mut headed = plain_stroke(2.0);
@@ -326,34 +397,41 @@ fn dashes_heads_caps_alignment_and_variable_width_combine_with_diagnostics() {
         out.diagnostics
     );
 
-    let mut rounded = plain_stroke(2.0);
-    rounded.cap = StrokeCap::Round;
-    let out = build("M 0 24 L 9.6 24", &rounded, true, dyn_stroke(0.3, 0.8, 0.0)).unwrap();
-    assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("caps")),
-        "rounded={:?}",
-        out.diagnostics
-    );
+    for cap in [StrokeCap::Round, StrokeCap::Square] {
+        let mut capped = plain_stroke(6.0);
+        capped.cap = cap;
+        let out = build("M 0 24 L 96 24", &capped, true, dyn_stroke(1.0, 0.8, 0.5)).unwrap();
+        assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
+        assert!(
+            out.diagnostics.is_empty(),
+            "cap={cap:?} {:?}",
+            out.diagnostics
+        );
+    }
 
-    let mut aligned = plain_stroke(2.0);
+    // Closed 80x48 rect with d=2.0 hits TR corner at exact s=80.0 (k=40, u=-0.8988); incoming normal moves UP (y<0).
+    let mut aligned = plain_stroke(4.0);
     aligned.align = StrokeAlign::Outside;
     let out = build(
-        "M 0 0 L 6 0 L 6 6 L 0 6 Z",
+        "M 0 0 L 80 0 L 80 48 L 0 48 Z",
         &aligned,
         false,
-        dyn_stroke(1.0, 0.5, 0.5),
+        dyn_stroke(0.5, 0.8, 0.5),
     )
     .unwrap();
-    assert!(matches!(out.outline, StrokeLookResult::Drawn(Some(_))));
+    assert!(out.diagnostics.is_empty(), "aligned={:?}", out.diagnostics);
+    let StrokeLookResult::Drawn(Some(rect_path)) = out.outline else {
+        panic!("expected Drawn(Some) for outside rect");
+    };
+    let tr_min_y = rect_path
+        .points()
+        .iter()
+        .filter(|p| p.x >= 76.0 && p.x <= 84.0 && p.y <= 4.0)
+        .map(|p| p.y)
+        .fold(f32::INFINITY, f32::min);
     assert!(
-        out.diagnostics
-            .iter()
-            .any(|(c, m)| *c == "WaveringStrokeApproximated" && m.contains("inside or outside")),
-        "aligned={:?}",
-        out.diagnostics
+        tr_min_y < -5.8,
+        "expected TR corner (s=80.0 exact) to displace UP via incoming normal, got tr_min_y={tr_min_y}"
     );
 
     let path = build_vector_path(&["M 0 24 L 9.6 24".to_owned()]).unwrap();
@@ -401,7 +479,7 @@ fn extreme_values_limits_memory_budget_and_zero_length_behave_safely() {
     assert_eq!(freq0.diagnostics[0].0, "StrokeLookNotDrawn");
 
     let tiny_freq = build(
-        "M 0 24 L 100 24",
+        "M 0 24 L 10000 24",
         &plain_stroke(2.0),
         true,
         dyn_stroke(1e-6, 0.8, 0.5),

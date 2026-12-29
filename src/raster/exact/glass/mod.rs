@@ -1,10 +1,17 @@
 //! Exact Figma `GLASS` effect math: rounded-box SDF, outward normal, refraction, dispersion, specular light, and 512-tile direct `2n -> n` tent lattice.
 
 mod lattice;
+mod outline;
 
 pub use lattice::{
     GlassLattice, GlassTentTap, blur_direct_h, blur_direct_v, sample_tile_bilinear,
     tile_sample_coord,
+};
+pub use outline::{
+    GLASS_MASK_DISP_PER_STEP, GLASS_MASK_DISP_STEP_RATIO, GLASS_MASK_MIN_GRAD,
+    GLASS_MASK_RADIUS_RATIO, GLASS_MASK_STEP_DESIGN, OutlineMaskField, blur_mask_direct_h,
+    blur_mask_direct_v, eval_outline_geometry, outline_specular_light, outline_step_canvas_axes,
+    pack_u24_bytes, sample_mask_bilinear, unpack_u24_bytes,
 };
 
 use crate::ir::Transform2D;
@@ -750,6 +757,36 @@ pub fn evaluate_glass_sample(
     cell_origin: [i32; 2],
     rounding: FigmaRounding,
 ) -> [u8; 4] {
+    evaluate_glass_sample_with_mask(
+        root,
+        tile,
+        pass,
+        params,
+        lattice,
+        xform,
+        cells,
+        cell_size,
+        cell_origin,
+        None,
+        rounding,
+    )
+}
+
+/// Evaluates one root canvas texel using either the analytical rounded-box SDF (`mask = None`) or the blurred outline height field (`mask = Some(...)`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_glass_sample_with_mask(
+    root: [i32; 2],
+    tile: [i32; 2],
+    pass: usize,
+    params: &GlassParams,
+    lattice: GlassLattice,
+    xform: GlassTransform,
+    cells: &[[u8; 4]],
+    cell_size: [usize; 2],
+    cell_origin: [i32; 2],
+    mask: Option<OutlineMaskField<'_>>,
+    rounding: FigmaRounding,
+) -> [u8; 4] {
     let off = SAMPLE_OFFSETS_SIXTEENTHS[pass].map(|v| f32::from(v) * (1.0 / 16.0));
     let sx_c = unfused1(root[0] as f32 + off[0]);
     let sy_c = unfused1(root[1] as f32 + off[1]);
@@ -761,7 +798,27 @@ pub fn evaluate_glass_sample(
         unfused1(unfused1(xform.inv_row1[0] * sx_c) + unfused1(xform.inv_row1[1] * sy_c))
             + xform.inv_row1[2],
     );
-    let (disp_d, d, n_out) = eval_geometry(lx, ly, params);
+    let light_dir = params.light_dir_local(xform.fwd_linear);
+    let (disp_d, l_term) = match mask {
+        Some(mask_field) => {
+            let (disp, n_out, light_rad) =
+                eval_outline_geometry(root, tile, lx, ly, params, xform, mask_field);
+            let light = outline_specular_light(n_out, params.safe_light(), light_dir, light_rad);
+            (disp, light)
+        }
+        None => {
+            let (disp, d, n_out) = eval_geometry(lx, ly, params);
+            let light = specular_light(
+                d,
+                params.effective_depth(),
+                params.safe_bevel(),
+                n_out,
+                params.safe_light(),
+                light_dir,
+            );
+            (disp, light)
+        }
+    };
     let disp_cx = unfused1(
         unfused1(xform.fwd_linear[0] * disp_d[0]) + unfused1(xform.fwd_linear[1] * disp_d[1]),
     );
@@ -807,14 +864,6 @@ pub fn evaluate_glass_sample(
         acc
     };
 
-    let l_term = specular_light(
-        d,
-        params.effective_depth(),
-        params.safe_bevel(),
-        n_out,
-        params.safe_light(),
-        params.light_dir_local(xform.fwd_linear),
-    );
     if l_term != 0.0 && color[3] > 0.0 {
         let delta = unfused1(l_term * color[3]);
         color[0] = unfused1(color[0] + delta).clamp(0.0, color[3]);

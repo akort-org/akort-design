@@ -23,6 +23,7 @@ pub struct DisplayListBuilder {
     pub(super) paths: Vec<PathData>,
     pub(super) gradient_stops: Vec<PackedGradientStop>,
     pub(super) booleans: Vec<BooleanExpr>,
+    pub(super) boolean_anchors: Vec<(BooleanId, [f32; 2])>,
     pub(super) commands: Vec<PaintCmd>,
     pub(super) glyph_runs: Vec<GlyphRun>,
     /// Glyphs of the text being recorded that several fills cover.
@@ -58,6 +59,7 @@ impl DisplayListBuilder {
             paths: Vec::new(),
             gradient_stops: Vec::new(),
             booleans: Vec::new(),
+            boolean_anchors: Vec::new(),
             commands: Vec::new(),
             glyph_runs: Vec::new(),
             fill_stack: None,
@@ -179,6 +181,22 @@ impl DisplayListBuilder {
             &mut self.reservation,
         )?;
         Ok(BooleanId(raw_id))
+    }
+
+    /// Records a Boolean whose operands stay relative to `anchor` in scene space.
+    pub fn push_boolean_at(
+        &mut self,
+        expr: BooleanExpr,
+        anchor: [f32; 2],
+    ) -> DesignResult<BooleanId> {
+        let id = self.push_boolean(expr)?;
+        push_charged(
+            &mut self.boolean_anchors,
+            (id, anchor),
+            &self.budget,
+            &mut self.reservation,
+        )?;
+        Ok(id)
     }
 
     pub fn push_cmd(&mut self, cmd: PaintCmd) -> DesignResult<usize> {
@@ -446,6 +464,7 @@ impl DisplayListBuilder {
             shrink_arena(&mut self.paths),
             shrink_arena(&mut self.gradient_stops),
             shrink_arena(&mut self.booleans),
+            shrink_arena(&mut self.boolean_anchors),
             shrink_arena(&mut self.commands),
             shrink_arena(&mut self.glyph_runs),
             shrink_arena(&mut self.rounded_rects),
@@ -465,6 +484,7 @@ impl DisplayListBuilder {
             paths: self.paths,
             gradient_stops: self.gradient_stops,
             booleans: self.booleans,
+            boolean_anchors: self.boolean_anchors,
             commands: self.commands,
             glyph_runs: self.glyph_runs,
             rounded_rects: self.rounded_rects,

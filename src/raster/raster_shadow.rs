@@ -1,17 +1,23 @@
 //! Which drop shadows are drawn from the lattice of `exact::lattice`, on both backends.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use kurbo::{Affine, Arc, CubicBez, Ellipse, PathEl, Point, QuadBez, Rect, Shape, Vec2};
 
+use super::cpu::image_placement;
 use super::display_list::{
     BooleanExpr, DisplayList, EffectSource, PathData, PathFillRule, PathId, PathVerb,
     ResolvedPaint, RoundedOutline,
 };
 use super::effects::{CanvasScale, lattice_blur_px};
 use super::exact::gradient::{GradientShape, GradientTable};
-use super::exact::lattice::{FadingGradient, LatticeShadow, RoundedBox, Silhouette};
+use super::exact::image_levels::{ImagePlacement, QuarterTurns};
+use super::exact::lattice::{
+    FadingGradient, FadingImage, ImageAlphaMask, ImageCutout, LatticeShadow, RoundedBox,
+    Silhouette, SilhouetteMask,
+};
 use super::exact::noise::NoiseTile;
 use super::exact::{FigmaRounding, SampleBox};
 use super::transforms::transform2d_to_affine;
@@ -74,6 +80,163 @@ pub(super) struct Caster {
     pub(super) is_layered: bool,
 }
 
+/// One resolved transparent-pixel image layer attached to a silhouette leaf `PathId`.
+#[derive(Debug, Clone)]
+struct ResolvedShadowImage {
+    mask: ImageAlphaMask,
+    placement: ImagePlacement,
+    turns: QuarterTurns,
+    node_size: [f32; 2],
+    node_transform: Transform2D,
+}
+
+/// Transparent-pixel image alpha masks resolved at replay time for the leaves of a drop shadow.
+#[derive(Debug, Default)]
+pub(super) struct ShadowImageMasks {
+    by_path: BTreeMap<PathId, Vec<ResolvedShadowImage>>,
+}
+
+impl ShadowImageMasks {
+    pub(super) fn empty() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_path.is_empty()
+    }
+
+    pub(super) fn resolve(
+        dl: &DisplayList,
+        source: EffectSource,
+        mut decode: impl FnMut(&str, &str) -> DesignResult<Option<ImageAlphaMask>>,
+    ) -> DesignResult<Self> {
+        let mut leaves = Vec::new();
+        collect_source_leaves(dl, source, &mut leaves);
+        let mut by_path = BTreeMap::new();
+        for path in leaves {
+            if by_path.contains_key(&path) {
+                continue;
+            }
+            let Some(fill) = dl.fading_fill(path) else {
+                continue;
+            };
+            if fill.paints.is_empty()
+                || !fill
+                    .paints
+                    .iter()
+                    .all(|(p, _)| matches!(p, ResolvedPaint::Image { .. }))
+            {
+                continue;
+            }
+            let mut resolved = Vec::with_capacity(fill.paints.len());
+            let mut all_clear = true;
+            for (paint, _) in &fill.paints {
+                let ResolvedPaint::Image {
+                    asset_hash,
+                    node_id,
+                    scale_mode,
+                    image_transform,
+                    scaling_factor,
+                    turns,
+                    ..
+                } = paint
+                else {
+                    all_clear = false;
+                    break;
+                };
+                let Some(mask) = decode(asset_hash, node_id)? else {
+                    all_clear = false;
+                    break;
+                };
+                resolved.push(ResolvedShadowImage {
+                    mask,
+                    placement: image_placement(*scale_mode, *image_transform, *scaling_factor),
+                    turns: *turns,
+                    node_size: fill.node_size,
+                    node_transform: fill.node_transform,
+                });
+            }
+            if all_clear && !resolved.is_empty() {
+                by_path.insert(path, resolved);
+            }
+        }
+        Ok(Self { by_path })
+    }
+
+    fn cutout(&self, at_rest: Affine) -> Option<ImageCutout> {
+        let mut layers = Vec::new();
+        for list in self.by_path.values() {
+            for item in list {
+                layers.push(FadingImage {
+                    mask: item.mask.clone(),
+                    node_to_canvas: at_rest * transform2d_to_affine(item.node_transform),
+                    node_size: item.node_size,
+                    placement: item.placement,
+                    turns: item.turns,
+                });
+            }
+        }
+        ImageCutout::new(layers)
+    }
+}
+
+fn collect_source_leaves(dl: &DisplayList, source: EffectSource, out: &mut Vec<PathId>) {
+    fn walk(expr: &BooleanExpr, out: &mut Vec<PathId>) {
+        match expr {
+            BooleanExpr::Leaf { path, .. } => out.push(*path),
+            BooleanExpr::Combine { children, .. } => {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+        }
+    }
+    match source {
+        EffectSource::Path { path, .. } | EffectSource::RoundRect { path, .. } => out.push(path),
+        EffectSource::SpreadPath {
+            path, spread_path, ..
+        } => {
+            out.push(path);
+            out.push(spread_path);
+        }
+        EffectSource::Boolean(id) => {
+            if let Some(expr) = dl.boolean(id) {
+                walk(expr, out);
+            }
+        }
+        EffectSource::SpreadBoolean { own, cast } => {
+            for id in [own, cast] {
+                if let Some(expr) = dl.boolean(id) {
+                    walk(expr, out);
+                }
+            }
+        }
+    }
+}
+
+/// Whether `source` or `spread` applies a non-zero spread (even after `kernel_spread` clears it on `SpreadPath`/`SpreadBoolean`).
+pub(super) fn has_shadow_spread(source: EffectSource, spread: f32) -> bool {
+    matches!(
+        source,
+        EffectSource::SpreadPath { .. } | EffectSource::SpreadBoolean { .. }
+    ) || (spread.is_finite() && spread != 0.0)
+}
+
+/// Reports a spread or unblurred drop shadow on a transparent-pixel image, whose outline casts instead of its alpha.
+pub(super) fn image_shadow_approximated(
+    source: EffectSource,
+    spread: f32,
+    radius: f32,
+    images: &ShadowImageMasks,
+) -> Option<CapabilityDiagnostic> {
+    let is_handled = has_lattice(radius) && !has_shadow_spread(source, spread);
+    (!images.is_empty() && !is_handled).then(|| CapabilityDiagnostic {
+        code: "ShadowContentApproximated".to_owned(),
+        node_id: None,
+        message: "a drop shadow with a spread or hard edge on a transparent image is cast by its whole outline".to_owned(),
+    })
+}
+
 /// A shadow on the lattice and the box it can reach, in canvas texels; the box of the node for an inner one.
 #[derive(Debug)]
 pub(super) struct RasterShadow {
@@ -83,12 +246,15 @@ pub(super) struct RasterShadow {
     pub(super) samples: SampleBox,
     /// Premultiplied; the ink of an inner shadow, whose cells hold the light that falls into the node.
     pub(super) color: [f32; 4],
+    /// Nearest-neighbor `alpha > 0` cutout for `show_behind_node = false` on transparent-pixel image casters.
+    pub(super) cutout: Option<ImageCutout>,
 }
 
 /// `None` for a shadow with hard edges.
 pub(super) fn raster_shadow(
     dl: &DisplayList,
     caster: Caster,
+    images: &ShadowImageMasks,
     scale: CanvasScale,
     (rounding, look): (FigmaRounding, BlurLook),
 ) -> DesignResult<Option<RasterShadow>> {
@@ -107,7 +273,8 @@ pub(super) fn raster_shadow(
         shift_y,
     ]);
     let to_canvas = Affine::translate((offset_x, offset_y)) * at_rest;
-    let mut outlines = Outlines::new(dl, to_canvas);
+    let apply_fades = !caster.is_inner && !has_shadow_spread(caster.source, caster.spread);
+    let mut outlines = Outlines::new(dl, images, to_canvas, look.dither, apply_fades);
     let silhouette = match caster.source {
         EffectSource::RoundRect {
             rect,
@@ -140,7 +307,8 @@ pub(super) fn raster_shadow(
         LatticeShadow::new(silhouette, color, blur, rounding)
     };
     if caster.is_inner {
-        let mut own = Outlines::new(dl, at_rest);
+        let empty = ShadowImageMasks::empty();
+        let mut own = Outlines::new(dl, &empty, at_rest, false, false);
         own.source(caster.source, false)?;
         let reach = grown(own.bounds, 1.0);
         return Ok(Some(RasterShadow {
@@ -148,12 +316,10 @@ pub(super) fn raster_shadow(
             reach,
             samples: SampleBox::ALL,
             color,
+            cutout: None,
         }));
     }
-    let lattice = match fading_gradient(dl, caster.source, to_canvas, look.dither)? {
-        Some(fade) => lattice.faded_by(fade),
-        None => lattice,
-    };
+    let cutout = apply_fades.then(|| images.cutout(at_rest)).flatten();
     // The cells reach a little further, but Figma draws no more than this box (material3 58966:3975 and 3972).
     let reach = grown([x0, y0, x1, y1], f64::from(look.kernel.reach(1.0)) * radius);
     Ok(Some(RasterShadow {
@@ -161,74 +327,106 @@ pub(super) fn raster_shadow(
         reach,
         samples: SampleBox::new(reach),
         color,
+        cutout,
     }))
 }
 
-/// The gradient of a caster that does not cast from all of its outline.
-fn fading_gradient(
+fn fading_images(
+    images: &ShadowImageMasks,
+    path: PathId,
+    to_canvas: Affine,
+) -> Option<SilhouetteMask> {
+    let items = images.by_path.get(&path)?;
+    let layers: Vec<_> = items
+        .iter()
+        .map(|item| FadingImage {
+            mask: item.mask.clone(),
+            node_to_canvas: to_canvas * transform2d_to_affine(item.node_transform),
+            node_size: item.node_size,
+            placement: item.placement,
+            turns: item.turns,
+        })
+        .collect();
+    (!layers.is_empty()).then_some(SilhouetteMask::Images(layers))
+}
+
+/// The fading gradient mask of a single silhouette leaf, if any.
+fn fading_gradients(
     dl: &DisplayList,
-    source: EffectSource,
+    path: PathId,
     to_canvas: Affine,
     dithers: bool,
-) -> DesignResult<Option<FadingGradient>> {
-    let EffectSource::Path {
-        path, transform, ..
-    } = source
-    else {
-        return Ok(None);
-    };
+) -> DesignResult<Option<SilhouetteMask>> {
     let Some(fill) = dl.fading_fill(path) else {
         return Ok(None);
     };
-    let (shape, stops, paint) = match fill.gradient {
-        ResolvedPaint::LinearGradient { stops, transform } => {
-            (GradientShape::Linear, stops, transform)
-        }
-        ResolvedPaint::RadialGradient { stops, transform } => {
-            (GradientShape::Radial, stops, transform)
-        }
-        ResolvedPaint::AngularGradient { stops, transform } => {
-            (GradientShape::Angular, stops, transform)
-        }
-        ResolvedPaint::DiamondGradient { stops, transform } => {
-            (GradientShape::Diamond, stops, transform)
-        }
-        ResolvedPaint::Solid(_)
-        | ResolvedPaint::Constant(_)
-        | ResolvedPaint::Image { .. }
-        | ResolvedPaint::Pattern { .. } => {
-            let message = "a fill that is no gradient was noted as a fading one";
-            return Err(DesignError::Internal(message.to_owned()));
-        }
-    };
-    let stops = dl.stops(stops).iter();
-    let table = GradientTable::new(shape, stops.map(|stop| (stop.position, stop.color)));
-    let Some(table) = table else {
-        return Ok(None);
-    };
-    Ok(Some(FadingGradient {
-        table,
-        shape,
-        node_to_canvas: to_canvas * transform2d_to_affine(transform),
-        node_size: fill.node_size,
-        paint: transform2d_to_affine(paint),
-        opacity: fill.opacity,
-        noise: NoiseTile::of(dithers).map_err(|error| DesignError::Render(error.to_string()))?,
-    }))
+    let noise = NoiseTile::of(dithers).map_err(|error| DesignError::Render(error.to_string()))?;
+    let node_to_canvas = to_canvas * transform2d_to_affine(fill.node_transform);
+    let mut gradients = Vec::with_capacity(fill.paints.len());
+    for (paint, opacity) in &fill.paints {
+        let (shape, stops, paint_ts) = match *paint {
+            ResolvedPaint::LinearGradient { stops, transform } => {
+                (GradientShape::Linear, stops, transform)
+            }
+            ResolvedPaint::RadialGradient { stops, transform } => {
+                (GradientShape::Radial, stops, transform)
+            }
+            ResolvedPaint::AngularGradient { stops, transform } => {
+                (GradientShape::Angular, stops, transform)
+            }
+            ResolvedPaint::DiamondGradient { stops, transform } => {
+                (GradientShape::Diamond, stops, transform)
+            }
+            ResolvedPaint::Image { .. } => return Ok(None),
+            ResolvedPaint::Solid(_)
+            | ResolvedPaint::Constant(_)
+            | ResolvedPaint::Pattern { .. } => {
+                let message = "a fill that is neither gradient nor image was noted as a fading one";
+                return Err(DesignError::Internal(message.to_owned()));
+            }
+        };
+        let stops = dl.stops(stops).iter();
+        let Some(table) = GradientTable::new(shape, stops.map(|stop| (stop.position, stop.color)))
+        else {
+            continue;
+        };
+        gradients.push(FadingGradient {
+            table,
+            shape,
+            node_to_canvas,
+            node_size: fill.node_size,
+            paint: transform2d_to_affine(paint_ts),
+            opacity: *opacity,
+            noise,
+        });
+    }
+    Ok((!gradients.is_empty()).then_some(SilhouetteMask::Gradients(gradients)))
 }
 
 /// Brings outlines of the display list to the canvas and keeps the box around all of them.
 struct Outlines<'d> {
     dl: &'d DisplayList,
+    images: &'d ShadowImageMasks,
     to_canvas: Affine,
+    dithers: bool,
+    apply_fades: bool,
     bounds: [f64; 4],
 }
 
 impl<'d> Outlines<'d> {
-    fn new(dl: &'d DisplayList, to_canvas: Affine) -> Self {
+    fn new(
+        dl: &'d DisplayList,
+        images: &'d ShadowImageMasks,
+        to_canvas: Affine,
+        dithers: bool,
+        apply_fades: bool,
+    ) -> Self {
         Self {
             dl,
+            images,
             to_canvas,
+            dithers,
+            apply_fades,
             bounds: [
                 f64::INFINITY,
                 f64::INFINITY,
@@ -259,6 +457,14 @@ impl<'d> Outlines<'d> {
                 transform,
             } => (if casts { spread_path } else { path }, fill_rule, transform),
             EffectSource::Boolean(id) => {
+                let expr = self.dl.boolean(id).ok_or_else(|| {
+                    let message = format!("display list has no boolean expression {}", id.0);
+                    DesignError::Internal(message)
+                })?;
+                return self.boolean(expr, 0);
+            }
+            EffectSource::SpreadBoolean { own, cast } => {
+                let id = if casts { cast } else { own };
                 let expr = self.dl.boolean(id).ok_or_else(|| {
                     let message = format!("display list has no boolean expression {}", id.0);
                     DesignError::Internal(message)
@@ -314,27 +520,44 @@ impl<'d> Outlines<'d> {
         transform: Transform2D,
     ) -> DesignResult<Option<Silhouette>> {
         let to_canvas = self.to_canvas * transform2d_to_affine(transform);
-        match self.dl.rounded_rect(path) {
-            Some(rounded) if rounded.is_ellipse() => self.ellipse(path, transform),
+        let found = match self.dl.rounded_rect(path) {
+            Some(rounded) if rounded.is_ellipse() => self.ellipse(path, transform)?,
             // A box that is drawn, from which a shader cuts the corners.
             Some(rounded) if rounded.is_primitive() => {
                 if let Some(found) =
                     self.rounded_box(rounded.rect, Some(&rounded), to_canvas, true)?
                 {
-                    return Ok(Some(found));
+                    Some(found)
+                } else {
+                    let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
+                    let sides = Rect::new(x0, y0, x1, y1).path_elements(TOLERANCE);
+                    let sides = sides.map(|element| to_canvas * element).collect();
+                    let sides = self.silhouette(sides, PathFillRule::NonZero)?;
+                    let parts = sides.into_iter().chain(self.round(&rounded, to_canvas)?);
+                    Some(Silhouette::Combined {
+                        op: BooleanOp::Intersect,
+                        parts: parts.collect(),
+                    })
                 }
-                let [x0, y0, x1, y1] = rounded.rect.map(f64::from);
-                let sides = Rect::new(x0, y0, x1, y1).path_elements(TOLERANCE);
-                let sides = sides.map(|element| to_canvas * element).collect();
-                let sides = self.silhouette(sides, PathFillRule::NonZero)?;
-                let parts = sides.into_iter().chain(self.round(&rounded, to_canvas)?);
-                Ok(Some(Silhouette::Combined {
-                    op: BooleanOp::Intersect,
-                    parts: parts.collect(),
-                }))
             }
-            _ => self.silhouette(path_elements(self.path(path)?, to_canvas), fill_rule),
+            _ => self.silhouette(path_elements(self.path(path)?, to_canvas), fill_rule)?,
+        };
+        let Some(sil) = found else {
+            return Ok(None);
+        };
+        if self.apply_fades {
+            let mask = match fading_gradients(self.dl, path, self.to_canvas, self.dithers)? {
+                Some(mask) => Some(mask),
+                None => fading_images(self.images, path, self.to_canvas),
+            };
+            if let Some(mask) = mask {
+                return Ok(Some(Silhouette::Masked {
+                    inner: Box::new(sil),
+                    mask,
+                }));
+            }
         }
+        Ok(Some(sil))
     }
 
     /// A box with the corners of an outline, or the ellipse in it, if its sides run along the canvas.

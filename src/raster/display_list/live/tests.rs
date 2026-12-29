@@ -162,6 +162,8 @@ pub(super) fn record_target(
         cosmic_shaper: Some(shaper),
         limits: DesignLimits::default(),
         budget,
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     match target {
         Target::Node(id) => {

@@ -164,14 +164,35 @@ fn an_s_is_cut_where_it_crosses_its_chord() {
         }
     }
 
-    // The contour lines of 0:12113 show that a curve this close to its chord stays whole.
+    // The contour lines of 0:12113 and their 2x RE1 copy stay whole; longer flat S-curves of D5-flat-S are cut.
     let flat = [
         [74.621124, 7.703252],
         [76.156624, 7.8658533],
         [77.79876, 8.028455],
         [79.5262, 8.211382],
     ];
+    let flat_re1 = [
+        [149.24225, 15.406504],
+        [152.31325, 15.731707],
+        [155.59752, 16.05691],
+        [159.0524, 16.422764],
+    ];
+    let ds_30_004 = [
+        [5.104242, 1.0],
+        [14.4998, 4.42396],
+        [23.899462, 7.836644],
+        [33.29502, 11.260604],
+    ];
+    let ds_30_03 = [
+        [5.104242, 1.0],
+        [14.490908, 4.4483924],
+        [23.908354, 7.812212],
+        [33.29502, 11.260604],
+    ];
     assert_eq!(drawn_parts(flat).count(), 1);
+    assert_eq!(drawn_parts(flat_re1).count(), 1);
+    assert_eq!(drawn_parts(ds_30_004).count(), 2);
+    assert_eq!(drawn_parts(ds_30_03).count(), 2);
 }
 
 /// The outlined buttons of an export (material3) show the corners of 16 px at the lower left of nodes with these heights.

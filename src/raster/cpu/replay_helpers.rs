@@ -172,6 +172,7 @@ pub(super) fn resolve_bg_blur(
         is_rect: spec.is_rect,
         is_upright: is_upright_glass(spec.transform),
         is_in_round_clip: spec.is_in_round_clip,
+        clip_shadow: spec.clip_shadow,
         cut: spec.cut,
         ink: spec.ink,
     }))

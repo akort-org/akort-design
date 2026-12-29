@@ -153,24 +153,58 @@ fn a_text_blurs_its_box_and_sees_what_its_letters_touch() {
     assert_eq!(found, ([20.0, 62.0, 162.0, 122.0], Some(wide)));
 }
 
-/// `bb-rot` in Figma's `BL3-glass` is up to two levels off.
+/// Turned background blurs now use the proven upright-tile L1 lattice and rotated separable tent passes.
 #[test]
-fn only_a_turned_blur_is_reported_as_such() {
-    let reports = |degrees: f32| {
+fn turned_blur_reports_approximation_only_for_non_exact_radius() {
+    let reports = |degrees: f32, radius: f32| {
         let mut root = blurred(&["a"]);
         root.fills = vec![solid(0.01)];
         root.rotation = degrees;
+        root.effects[0].kind = EffectKind::BackgroundBlur { radius };
         let (list, _) = record(vec![root, rect("a", [0.0, 0.0, 10.0, 10.0], 1.0)]);
         let found = list.diagnostics.iter();
         let found = found.filter(|diag| diag.code == "BlurKernelApproximation");
         found.map(|diag| diag.message.clone()).collect::<Vec<_>>()
     };
-    for upright in [0.0, 90.0, 180.0] {
-        assert_eq!(reports(upright), [""; 0], "{upright}");
+    for angle in [0.0, 12.0, 90.0, 180.0] {
+        assert_eq!(reports(angle, 6.0), [""; 0], "{angle}");
     }
-    let turned = reports(12.0);
-    assert_eq!(turned.len(), 1, "{turned:?}");
-    assert!(turned[0].contains("is turned"), "{turned:?}");
+    assert_eq!(reports(12.0, 3.0).len(), 1);
+}
+
+#[test]
+fn a_blur_knows_what_the_shadows_of_its_round_clip_paint() {
+    let shadow = |offset_y: f32, radius: f32, spread: f32, visible: bool| Effect {
+        visible,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
+            offset_x: 0.0,
+            offset_y,
+            radius,
+            spread,
+            show_shadow_behind_node: false,
+        },
+    };
+    let found = |effects: Vec<Effect>| {
+        let mut root = node("root", NodeKind::Frame, BOX, &["glass"]);
+        (root.clips_content, root.corner_radii) = (true, CornerRadii::uniform(8.0));
+        root.effects = effects;
+        let mut glass = rect("glass", [0.0, 0.0, BOX[2], BOX[3]], 1.0);
+        glass.effects = blurred(&[]).effects;
+        record(vec![root, glass]).1.clip_shadow
+    };
+    assert_eq!(found(Vec::new()), None);
+    assert_eq!(found(vec![shadow(4.0, 4.0, 0.0, false)]), None);
+    let small = shadow(4.0, 4.0, 0.0, true);
+    let [x, y, w, h] = BOX;
+    let want = [x - 4.0, y, x + w + 4.0, y + h + 8.0];
+    assert_eq!(found(vec![small.clone()]), Some(want));
+    let both = [x - 28.0, y - 12.0, x + w + 28.0, y + h + 44.0];
+    assert_eq!(
+        found(vec![small, shadow(16.0, 32.0, -4.0, true)]),
+        Some(both)
+    );
 }
 
 /// Read from the cells `ga-clip-same` and `ga-clip-20` of Figma's `G1-glass-alpha`.
@@ -376,5 +410,153 @@ fn malformed_glass_fields_and_non_normal_effect_blend_mode_emit_diagnostics() {
             .any(|d| d.code == "GlassFieldDefaulted" && d.message.contains("radius")),
         "expected GlassFieldDefaulted on Kiwi wire path, got {:?}",
         kiwi_list.diagnostics
+    );
+}
+
+#[test]
+fn boolean_glass_resolves_outline_at_drawn_scale_and_reports_empty_outline() {
+    use crate::ir::{BooleanOp, EFFECT_WORDS, EffectValue, Transform2D};
+
+    let word = EFFECT_WORDS.iter().find(|w| w.word == "glass").unwrap();
+    let glass = Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: word.effect(&[
+            ("depth", EffectValue::Float(20.0)),
+            ("refraction", EffectValue::Float(0.0)),
+            ("light", EffectValue::Float(0.5)),
+        ]),
+    };
+
+    // Union of a 0.00005 x 100 rect scaled by 2,000,000 in X draws a 100x100 square at scene scale.
+    let mut leaf = node("leaf", NodeKind::Rectangle, [0.0, 0.0, 0.00005, 100.0], &[]);
+    leaf.fills = vec![solid(1.0)];
+    let mut scaled_bool = node(
+        "scaled_bool",
+        NodeKind::BooleanOperation,
+        [0.0, 0.0, 0.00005, 100.0],
+        &["leaf"],
+    );
+    scaled_bool.boolean_op = Some(BooleanOp::Union);
+    scaled_bool.transform = Transform2D {
+        m00: 2_000_000.0,
+        m11: 1.0,
+        ..Transform2D::identity()
+    };
+    scaled_bool.fills = vec![solid(0.1)];
+    scaled_bool.effects = vec![glass.clone()];
+    let list = record_root(
+        vec![scaled_bool, leaf],
+        &ResolvedView::default(),
+        "scaled_bool",
+    );
+    let glass_cmd = list.commands.iter().find_map(|c| match c {
+        PaintCmd::Glass { spec, .. } => Some(*spec),
+        _ => None,
+    });
+    assert!(
+        glass_cmd.is_some(),
+        "scaled Boolean that draws 100x100 must keep its Glass command; cmds={:?}, diags={:?}",
+        command_tags(&list),
+        list.diagnostics
+    );
+    let spec = glass_cmd.unwrap();
+    let path = list.path(spec.path).expect("glass path exists");
+    assert!(
+        !path.is_empty(),
+        "resolved Boolean glass path must be non-empty"
+    );
+
+    // A Boolean whose outline genuinely resolves empty (Subtract A - A) must emit a diagnostic, never drop silently.
+    let mut a = node("a", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
+    a.fills = vec![solid(1.0)];
+    let mut b = node("b", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
+    b.fills = vec![solid(1.0)];
+    let mut empty_bool = node(
+        "empty_bool",
+        NodeKind::BooleanOperation,
+        [0.0, 0.0, 40.0, 40.0],
+        &["a", "b"],
+    );
+    empty_bool.boolean_op = Some(BooleanOp::Subtract);
+    empty_bool.fills = vec![solid(0.1)];
+    empty_bool.effects = vec![glass];
+    let empty_list = record_root(
+        vec![empty_bool, a, b],
+        &ResolvedView::default(),
+        "empty_bool",
+    );
+    assert!(
+        empty_list
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated" && d.message.contains("outline")),
+        "expected GlassEffectApproximated diagnostic when Boolean outline resolves empty, got {:?}",
+        empty_list.diagnostics
+    );
+}
+
+#[test]
+fn non_rect_glass_drops_diagnostic_for_proven_cases_and_keeps_it_for_bevel_and_reflection() {
+    use crate::ir::{EFFECT_WORDS, EffectValue};
+
+    let word = EFFECT_WORDS.iter().find(|w| w.word == "glass").unwrap();
+    let make_ellipse = |fields: &[(&'static str, EffectValue)]| {
+        let mut el = node("el", NodeKind::Ellipse, [0.0, 0.0, 80.0, 72.0], &[]);
+        el.fills = vec![solid(0.01)];
+        el.effects = vec![Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: word.effect(fields),
+        }];
+        record_root(vec![el], &ResolvedView::default(), "el")
+    };
+
+    // Plain ellipse glass (depth, refraction, light, dispersion, frost) is proven by oracle6.
+    let plain = make_ellipse(&[
+        ("depth", EffectValue::Float(20.0)),
+        ("refraction", EffectValue::Float(0.8)),
+        ("light", EffectValue::Float(0.5)),
+        ("dispersion", EffectValue::Float(1.0)),
+        ("frost", EffectValue::Float(8.0)),
+    ]);
+    assert!(
+        !plain
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated"),
+        "proven plain ellipse glass must not emit GlassEffectApproximated: {:?}",
+        plain.diagnostics
+    );
+
+    // Non-rect bevel (even with light = 0) stays single-point fitted and must emit diagnostic.
+    let bevel_only = make_ellipse(&[
+        ("depth", EffectValue::Float(20.0)),
+        ("refraction", EffectValue::Float(0.8)),
+        ("light", EffectValue::Float(0.0)),
+        ("bevel", EffectValue::Float(10.0)),
+    ]);
+    assert!(
+        bevel_only
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated" && d.message.contains("bevel")),
+        "non-rect glass with bevel > 0 must emit GlassEffectApproximated: {:?}",
+        bevel_only.diagnostics
+    );
+
+    // Non-rect reflection stays fitted on one cell and must emit diagnostic.
+    let refl = make_ellipse(&[
+        ("depth", EffectValue::Float(20.0)),
+        ("refraction", EffectValue::Float(0.8)),
+        ("light", EffectValue::Float(0.5)),
+        ("reflection", EffectValue::Float(20.0)),
+    ]);
+    assert!(
+        refl.diagnostics
+            .iter()
+            .any(|d| d.code == "GlassEffectApproximated" && d.message.contains("reflection")),
+        "non-rect glass with reflection > 0 must emit GlassEffectApproximated: {:?}",
+        refl.diagnostics
     );
 }

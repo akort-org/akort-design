@@ -287,3 +287,26 @@ fn an_undashed_stroke_expands_to_a_ring_where_that_is_exact() {
         assert_eq!(codes(&dl), want, "{case}");
     }
 }
+
+#[test]
+fn centred_sides_of_their_own_weight_are_bars_on_rectangles_only() {
+    let doc = AkDesignDocument::default();
+    let rectangle = NodeRecord {
+        stroke_weights: Some(StrokeWeights {
+            top: 8.0,
+            right: 2.0,
+            bottom: 4.0,
+            left: 0.0,
+        }),
+        ..round_box([88.0, 84.0], 24.0, 1.0, StrokeAlign::Center)
+    };
+    assert_eq!(codes(&record(&doc, &rectangle).0), "");
+    let frame = NodeRecord {
+        kind: NodeKind::Frame,
+        ..rectangle.clone()
+    };
+    assert_eq!(codes(&record(&doc, &frame).0), APPROXIMATE);
+    let mut dashed = rectangle;
+    dashed.strokes[0].dash_pattern = vec![4.0, 4.0];
+    assert_eq!(codes(&record(&doc, &dashed).0), APPROXIMATE);
+}

@@ -348,6 +348,10 @@ impl DesignEngine {
             &inputs.budget,
         )?;
         extend_diagnostics_dedup(&mut output.diagnostics, inputs.diagnostics);
+        extend_diagnostics_dedup(
+            &mut output.diagnostics,
+            self.shaper.font_diagnostics().to_vec(),
+        );
         Ok(output)
     }
 

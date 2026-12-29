@@ -88,7 +88,9 @@ impl<'l, 'b> ResourceCopier<'l, 'b> {
             .push_rounded_path(path, self.list.rounded_rect(id))?;
         self.paths.insert(id.0, new);
         if let Some(mut fill) = self.list.fading_fill(id).cloned() {
-            self.paint(&mut fill.gradient)?;
+            for (paint, _) in &mut fill.paints {
+                self.paint(paint)?;
+            }
             self.builder.set_fading_fill(new, fill)?;
         }
         Ok(new)
@@ -108,7 +110,10 @@ impl<'l, 'b> ResourceCopier<'l, 'b> {
                 BooleanExpr::Combine { children, .. } => left.extend(children),
             }
         }
-        let new = self.builder.push_boolean(expr)?;
+        let new = match self.list.boolean_anchor(id) {
+            Some(anchor) => self.builder.push_boolean_at(expr, anchor)?,
+            None => self.builder.push_boolean(expr)?,
+        };
         self.booleans.insert(id.0, new);
         Ok(new)
     }
@@ -136,6 +141,10 @@ impl<'l, 'b> ResourceCopier<'l, 'b> {
                 *spread_path = self.path(*spread_path)?;
             }
             EffectSource::Boolean(id) => *id = self.boolean(*id)?,
+            EffectSource::SpreadBoolean { own, cast } => {
+                *own = self.boolean(*own)?;
+                *cast = self.boolean(*cast)?;
+            }
         }
         Ok(())
     }

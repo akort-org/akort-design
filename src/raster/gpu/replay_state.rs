@@ -590,9 +590,18 @@ impl<'a> GpuReplaySession<'a> {
 
     /// Where `scene_ts` puts a shape on the canvas and in the current frame.
     pub fn canvas_ts(&self, scene_ts: Transform2D) -> DesignResult<CanvasTransform> {
+        self.canvas_ts_anchored(scene_ts, None)
+    }
+
+    /// Like [`Self::canvas_ts`], anchoring f32 page rounding at `anchor` for Boolean operands.
+    pub fn canvas_ts_anchored(
+        &self,
+        scene_ts: Transform2D,
+        anchor: Option<[f32; 2]>,
+    ) -> DesignResult<CanvasTransform> {
         let origin = self.current_frame()?.origin;
         let canvas_ts = CanvasTransform::new(self.viewport_ts, scene_ts, origin);
-        Ok(canvas_ts.on_page(self.viewport_ts, self.page_origin))
+        Ok(canvas_ts.on_page_anchored(self.viewport_ts, self.page_origin, anchor))
     }
 
     /// Flattens `path` for the current frame, charging the host budget and the vertex caps.

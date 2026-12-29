@@ -7,6 +7,7 @@ mod constant_paint;
 mod copy;
 mod details;
 mod direct_images;
+mod effect_source;
 #[cfg(test)]
 mod effect_source_tests;
 mod fading_fills;
@@ -33,11 +34,12 @@ mod rounded_rects;
 pub(in crate::raster) use backdrop::{Backdrop, Cut, Reach};
 pub use builder::DisplayListBuilder;
 pub use commands::{
-    BgBlurSpec, BooleanExpr, EffectSource, GlassSpec, PackedGradientStop, PaintCmd, ResolvedPaint,
-    StopRange, StrokeSpec,
+    BgBlurSpec, BooleanExpr, GlassSpec, PackedGradientStop, PaintCmd, ResolvedPaint, StopRange,
+    StrokeSpec,
 };
 pub(crate) use constant_paint::straight_color;
 pub(crate) use copy::{Isolated, Probe, ProbeOutcome};
+pub use effect_source::EffectSource;
 pub(in crate::raster) use fading_fills::FadingFill;
 pub use inline_image::InlineImage;
 pub use noise::{NoiseSpec, TextureSpec};
@@ -67,12 +69,8 @@ use crate::limits::ReservationHandle;
 #[cfg(test)]
 use crate::{
     error::{DesignError, DesignResult},
-    ir::{
-        BlendMode, BooleanOp, CornerRadii, OccurrenceId, StrokeAlign, StrokeCap, StrokeJoin,
-        Transform2D,
-    },
+    ir::{BlendMode, BooleanOp, CornerRadii, StrokeAlign, StrokeCap, StrokeJoin, Transform2D},
     limits::RequestMemoryBudget,
-    raster::transforms::StandaloneTarget,
 };
 
 #[derive(Debug)]
@@ -90,6 +88,8 @@ pub struct DisplayList {
     pub paths: Vec<PathData>,
     pub gradient_stops: Vec<PackedGradientStop>,
     pub booleans: Vec<BooleanExpr>,
+    /// Scene-space anchor of each `BOOLEAN_OPERATION` so operands keep sub-ULP offsets relative to the Boolean.
+    boolean_anchors: Vec<(BooleanId, [f32; 2])>,
     pub commands: Vec<PaintCmd>,
     glyph_runs: Vec<GlyphRun>,
     rounded_rects: Vec<(PathId, RoundedOutline)>,
@@ -132,6 +132,14 @@ impl DisplayList {
         usize::try_from(id.0)
             .ok()
             .and_then(|idx| self.booleans.get(idx))
+    }
+
+    pub fn boolean_anchor(&self, id: BooleanId) -> Option<[f32; 2]> {
+        let at = self
+            .boolean_anchors
+            .binary_search_by_key(&id.0, |(bid, _)| bid.0)
+            .ok()?;
+        Some(self.boolean_anchors[at].1)
     }
 
     pub fn progressive_layer_blur(&self, cmd: usize) -> Option<ProgressiveBlurSpec> {

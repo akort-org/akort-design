@@ -6,7 +6,7 @@ use super::fill::mixed;
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, FigmaRounding};
 use crate::raster::RequestMemoryBudget;
-use crate::raster::exact::{blend, blend_layer, over, store};
+use crate::raster::exact::{blend, blend_layer, fade_seeded, over, store};
 
 /// Blends `src` as a fill or a shadow, whose source is stored before it is blended.
 pub fn composite_custom_blend(
@@ -45,7 +45,14 @@ pub(crate) fn composite_layer(
     (opacity, mode, rounding): (f32, BlendMode, FigmaRounding),
     mask: Option<&Mask>,
 ) {
-    if matches!(mode, BlendMode::Normal | BlendMode::PassThrough) {
+    if mode == BlendMode::PassThrough {
+        let fade = store(opacity);
+        composite_pixels(dst, layer, corner, mask, Empty::Skipped, |source, below| {
+            fade_seeded(over(source, below), below, fade)
+        });
+        return;
+    }
+    if mode == BlendMode::Normal {
         let nothing = [0; 4];
         let stored: [u8; 256] = std::array::from_fn(|byte| {
             blend_layer(mode, [byte as u8; 4], opacity, nothing, rounding)[0]

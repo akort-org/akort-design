@@ -11,13 +11,16 @@ use super::resolve::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use super::store::store;
 
 pub mod formula;
+pub mod rtx4090_sin;
 pub use formula::{
-    SeedResolution, corner_spatial, fma_exact_f32, grad_from_spatial, resolve_seed_params,
-    seed_numbers, sin_exact_f32, with_seed_numbers, with_seed_numbers_from_file,
+    DEFAULT_REFERENCE_SINE, MAX_EXACT_SEED_F32, ReferenceSineVariant, SeedLayerParams,
+    corner_spatial, fma_cpu_f32, fma_exact_f32, grad_from_spatial, noise_approximated_diag,
+    reference_sine, resolve_seed_params, resolve_seed_params_with_variant, seed_layer_params,
+    sin_exact_f32,
 };
 
-/// Production switch: while `false`, `NOISE` and `TEXTURE` stay skipped as unsupported.
-pub const DRAW_NOISE_AND_TEXTURE: bool = false;
+/// While `false`, `NOISE` and `TEXTURE` are skipped with a diagnostic.
+pub const DRAW_NOISE_AND_TEXTURE: bool = true;
 
 thread_local! {
     static TEST_ENABLE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -29,10 +32,10 @@ pub(crate) fn noise_and_texture_enabled() -> bool {
     TEST_ENABLE_OVERRIDE.with(|cell| cell.get().unwrap_or(DRAW_NOISE_AND_TEXTURE))
 }
 
-/// Whether a thread-local test override for noise/texture drawing or seed numbers is installed.
+/// Whether a thread-local test override for noise/texture drawing is installed.
 #[inline]
 pub(crate) fn has_test_override() -> bool {
-    TEST_ENABLE_OVERRIDE.with(|cell| cell.get().is_some()) || formula::has_seed_override()
+    TEST_ENABLE_OVERRIDE.with(|cell| cell.get().is_some())
 }
 
 /// Runs `f` with `NOISE` and `TEXTURE` drawing temporarily enabled or disabled on this thread.
@@ -144,18 +147,26 @@ pub fn normalize_exact(vx: f32, vy: f32) -> [f32; 2] {
     [scale(vx), scale(vy)]
 }
 
-/// Closed-form lattice gradient parameters (`[h1/16, h2/16, w]` per channel and octave) shared by CPU and GPU.
+/// Closed-form lattice gradient parameters (`[h1, h2, H]` per channel and octave) shared by CPU and GPU.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoiseGradientSource {
-    /// Pre-scaled `[h1 / 16.0, h2 / 16.0, w]` per `[channel][octave]`.
+    /// Per-layer `[h1, h2, H]` parameters per `[channel][octave]`.
     pub params: [[[f32; 3]; NOISE_OCTAVES]; NOISE_CHANNELS],
 }
 
 impl NoiseGradientSource {
-    /// Resolves closed-form gradient parameters for `seed` across `needed_channels` via [`seed_numbers`].
-    pub fn for_seed(seed: u32, needed_channels: usize) -> (Self, SeedResolution) {
-        let (params, resolution) = resolve_seed_params(seed, needed_channels);
-        (Self { params }, resolution)
+    /// Computes closed-form gradient parameters for `seed` using [`DEFAULT_REFERENCE_SINE`].
+    pub fn for_seed(seed: u32) -> Self {
+        Self {
+            params: resolve_seed_params(seed),
+        }
+    }
+
+    /// Computes closed-form gradient parameters for `seed` using an explicit [`ReferenceSineVariant`].
+    pub fn for_seed_with_variant(seed: u32, variant: ReferenceSineVariant) -> Self {
+        Self {
+            params: resolve_seed_params_with_variant(seed, variant),
+        }
     }
 
     /// Evaluates the closed-form unit lattice gradient `(gx, gy)` matching `noise_core.wgsl::grad_from_spatial`.
@@ -165,13 +176,13 @@ impl NoiseGradientSource {
         grad_from_spatial(spatial, self.params[channel as usize][octave as usize])
     }
 
-    /// Packs `[h1/16, h2/16, w, 0.0]` for `channels` (`2` for TEXTURE, `4` for NOISE) x `3` octaves into uniform floats.
+    /// Packs `[h1, h2, H, 0.0]` for `channels` (`2` for TEXTURE, `4` for NOISE) x `3` octaves into uniform floats.
     pub fn uniform_params(&self, channels: usize) -> Vec<[f32; 4]> {
         let count = channels.min(NOISE_CHANNELS);
         let mut out = Vec::with_capacity(count * NOISE_OCTAVES);
         for ch_params in self.params.iter().take(count) {
-            for &[h1, h2, w] in ch_params {
-                out.push([h1, h2, w, 0.0]);
+            for &[h1, h2, h] in ch_params {
+                out.push([h1, h2, h, 0.0]);
             }
         }
         out
@@ -288,11 +299,11 @@ pub fn noise_rgba(source: &NoiseGradientSource, u: f32, v: f32) -> [f32; 4] {
     ]
 }
 
-/// Unclamped Rec.709 luminance `0.2126*R + 0.7152*G + 0.0722*B`.
+/// Unclamped luminance `0.213*R + 0.715*G + 0.072*B` matching Figma's noise shader.
 #[inline]
 pub fn noise_luminance(r: f32, g: f32, b: f32) -> f32 {
-    let rg = unfused1(unfused1(0.2126 * r) + unfused1(0.7152 * g));
-    unfused1(rg + unfused1(0.0722 * b))
+    let rg = unfused1(unfused1(0.213 * r) + unfused1(0.715 * g));
+    unfused1(rg + unfused1(0.072 * b))
 }
 
 /// Maps root canvas sample `(texel + sample_offset)` to node-center-anchored lattice `(u, v)`.
@@ -369,6 +380,30 @@ impl NoiseCoordMap {
         let u = unfused1(unfused1(self.inv_linear[0] * dx) + unfused1(self.inv_linear[1] * dy));
         let v = unfused1(unfused1(self.inv_linear[2] * dx) + unfused1(self.inv_linear[3] * dy));
         [u, v]
+    }
+
+    /// Whether any corner of the painted canvas rectangle `[origin, origin + size)` exceeds `MAX_LATTICE_COORD`.
+    pub fn area_exceeds_lattice_limit(&self, origin: [i32; 2], size: [u32; 2]) -> bool {
+        if size[0] == 0 || size[1] == 0 {
+            return false;
+        }
+        let x0 = origin[0];
+        let y0 = origin[1];
+        let x1 = origin[0].wrapping_add_unsigned(size[0] - 1);
+        let y1 = origin[1].wrapping_add_unsigned(size[1] - 1);
+        for (tx, ox) in [(x0, 0.0_f32), (x1, 1.0_f32)] {
+            for (ty, oy) in [(y0, 0.0_f32), (y1, 1.0_f32)] {
+                let [u, v] = self.sample_uv([tx, ty], [ox, oy]);
+                if !u.is_finite()
+                    || !v.is_finite()
+                    || u.abs() > MAX_LATTICE_COORD
+                    || v.abs() > MAX_LATTICE_COORD
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -454,7 +489,7 @@ pub fn eval_noise_color(
         }
         NoiseKind::Multitone => {
             let na = noise_channel(source, u, v, CH_A);
-            if na < threshold {
+            if na.abs() < threshold {
                 let a = if params.opacity.is_finite() {
                     params.opacity.clamp(0.0, 1.0)
                 } else {
@@ -484,31 +519,7 @@ pub(crate) fn noise_mapping_refused_diag(effect: &str) -> CapabilityDiagnostic {
     }
 }
 
-/// Whether the node's own lattice extent (plus optional `extra_reach` in node units) exceeds `MAX_LATTICE_COORD`.
-pub fn noise_extent_exceeds_lattice_limit(
-    node_size: [f32; 2],
-    noise_size: [f32; 2],
-    extra_reach: f32,
-) -> bool {
-    let reach = if extra_reach.is_finite() && extra_reach > 0.0 {
-        f64::from(extra_reach)
-    } else {
-        0.0
-    };
-    for axis in 0..2 {
-        let sz = f64::from(noise_size[axis]);
-        let half = 0.5 * f64::from(node_size[axis]).abs() + reach;
-        if !sz.is_finite() || sz <= 0.0 || !half.is_finite() {
-            return true;
-        }
-        if half / sz > f64::from(MAX_LATTICE_COORD) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Diagnostic emitted when a `NOISE` or `TEXTURE` lattice extent exceeds `MAX_LATTICE_COORD` and is clamped.
+/// Diagnostic emitted when a `NOISE` or `TEXTURE` painted lattice extent exceeds `MAX_LATTICE_COORD` and is clamped.
 pub(crate) fn noise_lattice_clamped_diag(effect: &str) -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: "NoiseEffectClamped".to_owned(),
@@ -599,17 +610,16 @@ pub fn bilinear_rgba_exact(src: &[u8], width: u32, height: u32, px: f32, py: f32
     )
 }
 
-/// Evaluates one `TEXTURE` (`GRAIN`) displacement sample into premultiplied RGBA8 bytes.
+/// Evaluates one `TEXTURE` (`GRAIN`) displacement sample from a canvas-resolution source into premultiplied RGBA8 bytes.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn eval_texture_sample(
     source: &NoiseGradientSource,
     map: &NoiseCoordMap,
-    export_disp_mat: [f32; 4],
-    src_export: &[u8],
+    canvas_disp_mat: [f32; 4],
+    src_canvas: &[u8],
     src_size: [u32; 2],
     src_origin_canvas: [i32; 2],
-    supersample: u32,
     clip_to_shape: bool,
     root_texel: [i32; 2],
     sample_offset: [f32; 2],
@@ -620,31 +630,20 @@ pub fn eval_texture_sample(
     }
     let [u, v] = map.sample_uv(root_texel, sample_offset);
     let [dr, dg] = perlin_3oct_multi(source, u, v, [CH_R, CH_G]);
-    let dx_ex = unfused1(unfused1(export_disp_mat[0] * dr) + unfused1(export_disp_mat[1] * dg));
-    let dy_ex = unfused1(unfused1(export_disp_mat[2] * dr) + unfused1(export_disp_mat[3] * dg));
-    let src_x = root_texel[0].wrapping_sub(src_origin_canvas[0]);
-    let src_y = root_texel[1].wrapping_sub(src_origin_canvas[1]);
-    let (base, sub) = if supersample == 2 {
-        (
-            [src_x >> 1, src_y >> 1],
-            [
-                unfused1(unfused1(unfused1((src_x & 1) as f32 + sample_offset[0]) * 0.5) - 0.5),
-                unfused1(unfused1(unfused1((src_y & 1) as f32 + sample_offset[1]) * 0.5) - 0.5),
-            ],
-        )
-    } else {
-        (
-            [src_x, src_y],
-            [
-                unfused1(sample_offset[0] - 0.5),
-                unfused1(sample_offset[1] - 0.5),
-            ],
-        )
-    };
-    let disp_rel = [unfused1(sub[0] + dx_ex), unfused1(sub[1] + dy_ex)];
-    let disp = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, disp_rel);
+    let dx = unfused1(unfused1(canvas_disp_mat[0] * dr) + unfused1(canvas_disp_mat[1] * dg));
+    let dy = unfused1(unfused1(canvas_disp_mat[2] * dr) + unfused1(canvas_disp_mat[3] * dg));
+    let base = [
+        root_texel[0].wrapping_sub(src_origin_canvas[0]),
+        root_texel[1].wrapping_sub(src_origin_canvas[1]),
+    ];
+    let sub = [
+        unfused1(sample_offset[0] - 0.5),
+        unfused1(sample_offset[1] - 0.5),
+    ];
+    let disp_rel = [unfused1(sub[0] + dx), unfused1(sub[1] + dy)];
+    let disp = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, disp_rel);
     let out = if clip_to_shape {
-        let orig = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, sub);
+        let orig = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, sub);
         let rest = unfused1(1.0 - disp[3]);
         std::array::from_fn(|c| unfused1(disp[c] + unfused1(rest * orig[c])))
     } else {
@@ -836,7 +835,7 @@ pub fn eval_noise_sample_cached(
         NoiseKind::Multitone => {
             let [pr, pg, pb, pa] =
                 cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G, CH_B, CH_A], 4);
-            if unfused1(0.5 + pa) < threshold {
+            if unfused1(0.5 + pa).abs() < threshold {
                 let a = if params.opacity.is_finite() {
                     params.opacity.clamp(0.0, 1.0)
                 } else {
@@ -865,11 +864,10 @@ pub fn eval_texture_sample_cached(
     cache: &mut NoiseCellCache,
     source: &NoiseGradientSource,
     map: &NoiseCoordMap,
-    export_disp_mat: [f32; 4],
-    src_export: &[u8],
+    canvas_disp_mat: [f32; 4],
+    src_canvas: &[u8],
     src_size: [u32; 2],
     src_origin_canvas: [i32; 2],
-    supersample: u32,
     clip_to_shape: bool,
     root_texel: [i32; 2],
     sample_offset: [f32; 2],
@@ -880,31 +878,20 @@ pub fn eval_texture_sample_cached(
     }
     let [u, v] = map.sample_uv(root_texel, sample_offset);
     let [dr, dg] = cache.perlin_3oct_multi(source, u, v, [CH_R, CH_G], 2);
-    let dx_ex = unfused1(unfused1(export_disp_mat[0] * dr) + unfused1(export_disp_mat[1] * dg));
-    let dy_ex = unfused1(unfused1(export_disp_mat[2] * dr) + unfused1(export_disp_mat[3] * dg));
-    let src_x = root_texel[0].wrapping_sub(src_origin_canvas[0]);
-    let src_y = root_texel[1].wrapping_sub(src_origin_canvas[1]);
-    let (base, sub) = if supersample == 2 {
-        (
-            [src_x >> 1, src_y >> 1],
-            [
-                unfused1(unfused1(unfused1((src_x & 1) as f32 + sample_offset[0]) * 0.5) - 0.5),
-                unfused1(unfused1(unfused1((src_y & 1) as f32 + sample_offset[1]) * 0.5) - 0.5),
-            ],
-        )
-    } else {
-        (
-            [src_x, src_y],
-            [
-                unfused1(sample_offset[0] - 0.5),
-                unfused1(sample_offset[1] - 0.5),
-            ],
-        )
-    };
-    let disp_rel = [unfused1(sub[0] + dx_ex), unfused1(sub[1] + dy_ex)];
-    let disp = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, disp_rel);
+    let dx = unfused1(unfused1(canvas_disp_mat[0] * dr) + unfused1(canvas_disp_mat[1] * dg));
+    let dy = unfused1(unfused1(canvas_disp_mat[2] * dr) + unfused1(canvas_disp_mat[3] * dg));
+    let base = [
+        root_texel[0].wrapping_sub(src_origin_canvas[0]),
+        root_texel[1].wrapping_sub(src_origin_canvas[1]),
+    ];
+    let sub = [
+        unfused1(sample_offset[0] - 0.5),
+        unfused1(sample_offset[1] - 0.5),
+    ];
+    let disp_rel = [unfused1(sub[0] + dx), unfused1(sub[1] + dy)];
+    let disp = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, disp_rel);
     let out = if clip_to_shape {
-        let orig = bilinear_rgba_rel(src_export, src_size[0], src_size[1], base, sub);
+        let orig = bilinear_rgba_rel(src_canvas, src_size[0], src_size[1], base, sub);
         let rest = unfused1(1.0 - disp[3]);
         std::array::from_fn(|c| unfused1(disp[c] + unfused1(rest * orig[c])))
     } else {

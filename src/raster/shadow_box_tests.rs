@@ -575,6 +575,94 @@ fn random_node(random: &mut Random, depth: u32, nodes: &mut Vec<NodeRecord>) -> 
 }
 
 #[test]
+fn faded_turned_background_blur_stays_inside_backdrop_surface() {
+    let mut ground = node("ground", NodeKind::Rectangle, [0.0, 0.0, 200.0, 160.0], &[]);
+    ground.fills = vec![red(0.9)];
+    let mut bar = node("bar", NodeKind::Rectangle, [40.0, 40.0, 24.0, 80.0], &[]);
+    bar.fills = vec![red(0.15)];
+    let mut glass = faded("glass", [0.0, 0.0, 50.0, 26.0], &[]);
+    glass.transform = turned(35.0, 1.0, [58.0, 62.0]);
+    glass.fills = vec![red(0.4)];
+    glass.effects = vec![Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::BackgroundBlur { radius: 8.0 },
+    }];
+    let root = node(
+        "root",
+        NodeKind::Frame,
+        [0.0, 0.0, 200.0, 160.0],
+        &["ground", "bar", "glass"],
+    );
+    let scenes = [TENT, GAUSSIAN].map(|look| {
+        let dl = record_root(
+            vec![root.clone(), ground.clone(), bar.clone(), glass.clone()],
+            &ResolvedView::default(),
+            "root",
+        );
+        (format!("{look:?}"), dl, look)
+    });
+    assert_boxes_change_nothing(
+        "faded_turned_background_blur_stays_inside_backdrop_surface",
+        scenes.into_iter(),
+    );
+
+    #[cfg(feature = "gpu")]
+    if let Some(mut rig) =
+        crate::raster::gpu::replay::tests::Rig::new("faded_turned_background_blur_cpu_gpu_parity")
+    {
+        let dl = record_root(
+            vec![root, ground, bar, glass],
+            &ResolvedView::default(),
+            "root",
+        );
+        let [w, h] = [200_u32, 160_u32];
+        let (ss_w, ss_h) = (w * 2, h * 2);
+        for look in [TENT, GAUSSIAN] {
+            let mut out = Pixmap::new(w, h).unwrap();
+            let mut backend =
+                CpuTinySkiaBackend::new(&NoAssets, RequestMemoryBudget::new(64 << 20));
+            backend.supersample = 2;
+            backend.look = look;
+            let whole_ts = Transform::from_scale(2.0, 2.0);
+            let mut scratch = Pixmap::new(ss_w, ss_h).unwrap();
+            let mut order =
+                [(crate::raster::exact::PASS_COUNT - 1, 255_u8); crate::raster::exact::PASS_COUNT];
+            for (at, step) in crate::raster::exact::PASS_BLEND_STEPS.iter().enumerate() {
+                order[at + 1] = (step.pass, step.weight);
+            }
+            for (pass, weight) in order {
+                crate::raster::paint::fill_background(&mut scratch, None);
+                let params = CpuReplayParams {
+                    viewport_ts: whole_ts,
+                    eff_scale: 2.0,
+                    passes: Passes::One(pass),
+                    band_cull_active: false,
+                    band_cull_pad_px: 0.0,
+                };
+                backend
+                    .replay_band_into_pixmap(&dl, &mut scratch, params, 0..ss_h, &mut Vec::new())
+                    .unwrap();
+                crate::raster::supersample::downsample_2x_band_into_canvas(
+                    &scratch,
+                    &mut out,
+                    [0, 0, h],
+                    crate::ir::FigmaRounding::DEFAULT,
+                    weight,
+                );
+            }
+            let mut cpu_rgba = out.data().to_vec();
+            crate::raster::exact::unpremultiply_pixels(
+                &mut cpu_rgba,
+                crate::ir::FigmaRounding::DEFAULT,
+            );
+            let (gpu_rgba, _) = on_gpu::draw(&mut rig, &dl, look, (on_gpu::Frame::SMALL, [1, 1]));
+            assert_eq!(gpu_rgba, cpu_rgba, "{look:?}: CPU and GPU must match");
+        }
+    }
+}
+
+#[test]
 fn no_box_of_a_random_document_cuts_what_it_draws() {
     const SCENES: u32 = 120;
     let mut random = Random(0x0DD_5EED);

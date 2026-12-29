@@ -597,7 +597,11 @@ fn glass_sizes_zero_tiny_huge_and_diagnostics_match_cpu_and_gpu() {
     let mut oval_scene = Scene::board(96.0, 96.0, vec![bar, oval]);
     oval_scene.rounding = FigmaRounding::Export;
     let (gpu, _) = assert_parity("ellipse glass", &oval_scene);
-    assert!(has_diag(&gpu, "GlassEffectApproximated"));
+    assert!(
+        !has_diag(&gpu, "GlassEffectApproximated"),
+        "plain glass on an ellipse is verified: {:?}",
+        gpu.diagnostics
+    );
 
     // SVG export must report SvgUnsupportedGlass.
     let svg_scene = bar_backdrop_scene(glass_effect(cfg), 16.0, 1.0);
@@ -691,6 +695,7 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
                     bevel: 0.0,
                     reflection: 0.0,
                 },
+                is_rounded_box: true,
             },
             opacity: 1.0,
         })
@@ -873,6 +878,7 @@ fn glass_1000x1000_at_2x_reports_bounded_vram_and_cpu_memory() {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     })

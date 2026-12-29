@@ -7,14 +7,31 @@ use super::arclen::{
     ChordSeg, is_finite_f32, is_finite_f32_point, is_real_corner, prepare_chord_contours,
 };
 use super::caps::CapShape;
-use super::offset::{PART_BYTES, push_cap_with_half, push_join_with_half, side_of};
+use super::offset::{PART_BYTES, push_join_with_half, side_of};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{Stroke, StrokeAlign, StrokeCap, StrokeJoin, WidthPoint};
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
+use caps::emit_open_cap;
+pub(crate) use caps::{variable_width_cap_radial_peak, variable_width_line_cap_extents};
+use edges::{Edge, EdgeList};
 use profile::{POS_EPS, ProfileNotes, WidthProfile};
 
+mod caps;
+mod edges;
 mod profile;
+
+fn interp4_cubic(p0: Point, pa: Point, pb: Point, p3: Point) -> CubicBez {
+    let p1 = Point::new(
+        (24.0 * pa.x - 8.0 * pb.x - 10.0 * p0.x + 3.0 * p3.x) / 9.0,
+        (24.0 * pa.y - 8.0 * pb.y - 10.0 * p0.y + 3.0 * p3.y) / 9.0,
+    );
+    let p2 = Point::new(
+        (24.0 * pb.x - 8.0 * pa.x - 10.0 * p3.x + 3.0 * p0.x) / 9.0,
+        (24.0 * pb.y - 8.0 * pa.y - 10.0 * p3.y + 3.0 * p0.y) / 9.0,
+    );
+    CubicBez::new(p0, p1, p2, p3)
+}
 
 const CURVE_END_STUB_START: f64 = 0.05;
 const CURVE_END_STUB_END: f64 = 0.95;
@@ -33,104 +50,6 @@ pub(crate) struct VariableWidthOutcome {
     pub(crate) diagnostics: Vec<(&'static str, String)>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Edge {
-    Line(Point, Point),
-    Quad(Point, Point, Point),
-    Cubic(CubicBez),
-}
-
-impl Edge {
-    fn start(self) -> Point {
-        match self {
-            Self::Line(p0, _) | Self::Quad(p0, _, _) => p0,
-            Self::Cubic(c) => c.p0,
-        }
-    }
-
-    fn end(self) -> Point {
-        match self {
-            Self::Line(_, p1) | Self::Quad(_, _, p1) => p1,
-            Self::Cubic(c) => c.p3,
-        }
-    }
-
-    fn reverse(self) -> Self {
-        match self {
-            Self::Line(p0, p1) => Self::Line(p1, p0),
-            Self::Quad(p0, p1, p2) => Self::Quad(p2, p1, p0),
-            Self::Cubic(c) => Self::Cubic(CubicBez::new(c.p3, c.p2, c.p1, c.p0)),
-        }
-    }
-
-    fn pb_points(self) -> usize {
-        match self {
-            Self::Line(..) => 1,
-            Self::Quad(..) => 2,
-            Self::Cubic(..) => 3,
-        }
-    }
-}
-
-struct EdgeList {
-    items: Vec<Edge>,
-    res: MemoryReservation,
-}
-
-impl EdgeList {
-    fn new(budget: &RequestMemoryBudget) -> DesignResult<Self> {
-        Ok(Self {
-            items: Vec::new(),
-            res: budget.try_reserve(0)?,
-        })
-    }
-
-    fn push(&mut self, edge: Edge, budget: &RequestMemoryBudget) -> DesignResult<()> {
-        let cap = self.items.capacity();
-        if self.items.len() == cap {
-            let ovf = || DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: budget.limit_bytes() as u64,
-            };
-            let next = if cap == 0 {
-                4
-            } else {
-                cap.checked_mul(2).ok_or_else(ovf)?
-            };
-            let next_bytes = next
-                .checked_mul(std::mem::size_of::<Edge>())
-                .ok_or_else(ovf)?;
-            self.res.resize(next_bytes)?;
-            self.items
-                .try_reserve_exact(next - self.items.len())
-                .map_err(|_| ovf())?;
-            let actual_bytes = self
-                .items
-                .capacity()
-                .checked_mul(std::mem::size_of::<Edge>())
-                .ok_or_else(ovf)?;
-            if actual_bytes > self.res.bytes() {
-                self.res.resize(actual_bytes)?;
-            }
-        }
-        self.items.push(edge);
-        Ok(())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    fn as_slice(&self) -> &[Edge] {
-        &self.items
-    }
-}
-
 struct Builder<'b> {
     pb: PathBuilder,
     pb_verbs: usize,
@@ -140,7 +59,6 @@ struct Builder<'b> {
     budget: &'b RequestMemoryBudget,
     overflowed: bool,
     hit_depth_limit: bool,
-    had_curved_interior_knot: bool,
 }
 
 impl Builder<'_> {
@@ -264,22 +182,17 @@ fn subdivide_curve_side(
     let (pa, ha) = eval_seg_side(seg, profile, total_len, weight, sign, qa + 0.25 * dq);
     let (pb, hb) = eval_seg_side(seg, profile, total_len, weight, sign, qa + 0.75 * dq);
     let (p3, h3) = eval_seg_side(seg, profile, total_len, weight, sign, qb);
-    let p1 = Point::new(
-        (24.0 * pa.x - 8.0 * pb.x - 10.0 * p0.x + 3.0 * p3.x) / 9.0,
-        (24.0 * pa.y - 8.0 * pb.y - 10.0 * p0.y + 3.0 * p3.y) / 9.0,
-    );
-    let p2 = Point::new(
-        (24.0 * pb.x - 8.0 * pa.x - 10.0 * p3.x + 3.0 * p0.x) / 9.0,
-        (24.0 * pb.y - 8.0 * pa.y - 10.0 * p3.y + 3.0 * p0.y) / 9.0,
-    );
-    let cubic = CubicBez::new(p0, p1, p2, p3);
+    let cubic = interp4_cubic(p0, pa, pb, p3);
+    let (p1, p2) = (cubic.p1, cubic.p2);
     let qm = 0.5 * (qa + qb);
     let (om, hm) = eval_seg_side(seg, profile, total_len, weight, sign, qm);
     let has_width = h0 > 0.0 || ha > 0.0 || hm > 0.0 || hb > 0.0 || h3 > 0.0;
     let bm = cubic.eval(0.5);
-    let euc_mid = (bm - om).hypot();
     let ctrl_len = (p1 - p0).hypot() + (p2 - p1).hypot() + (p3 - p2).hypot();
-    if ctrl_len > 1e-9 && euc_mid > CURVE_SUBDIV_TOL_REL * ctrl_len {
+    let deriv_mid = ((p3 - p0) + (p2 - p1)) * 0.75;
+    if ctrl_len > 1e-9
+        && (bm - om).hypot2() > (CURVE_SUBDIV_TOL_REL * CURVE_SUBDIV_TOL_REL) * deriv_mid.hypot2()
+    {
         if depth < MAX_SUBDIV_DEPTH {
             let mut w = has_width;
             w |= subdivide_curve_side(
@@ -464,9 +377,6 @@ fn build_seg_edges(
     }
 
     // Curved segments split at global q = 0.05, q = 0.95, segment borders, and interior width knots.
-    if profile.knots.len() > 2 {
-        builder.had_curved_interior_knot = true;
-    }
     let first_knot = profile.knots.partition_point(|k| k.x <= q_start + POS_EPS);
     let inner_knots = profile.knots[first_knot..]
         .iter()
@@ -647,20 +557,16 @@ fn push_approximation_diagnostics(
     diagnostics: &mut Vec<(&'static str, String)>,
     notes: &ProfileNotes,
     hit_depth_limit: bool,
-    had_curved_interior_knot: bool,
     had_non_miter_corner: bool,
     effective_align: StrokeAlign,
-    line_cap: LineCap,
+    had_curved_square_cap: bool,
+    had_curved_profile_cap: bool,
     non_empty_contours: usize,
 ) {
     let items = [
         (
             hit_depth_limit,
             "the changing width of this curve hit the subdivision depth limit",
-        ),
-        (
-            had_curved_interior_knot,
-            "the changing width of this curve has interior width points; splitting at interior knots is approximated",
         ),
         (
             notes.clamped_values,
@@ -675,8 +581,12 @@ fn push_approximation_diagnostics(
             "the changing width of this stroke is approximated at bevel or round corners",
         ),
         (
-            line_cap != LineCap::Butt && non_empty_contours > 0,
-            "the changing width of this stroke is approximated at its round or square caps",
+            had_curved_square_cap,
+            "the changing width of this stroke is approximated at square caps on curved paths",
+        ),
+        (
+            had_curved_profile_cap,
+            "the changing width of this stroke is approximated at caps on a curved width profile",
         ),
         (
             non_empty_contours > 1,
@@ -688,25 +598,6 @@ fn push_approximation_diagnostics(
             diagnostics.push(("VariableStrokeWidthApproximated", msg.to_owned()));
         }
     }
-}
-
-/// Half-widths `(h_start, h_end, h_max)` along a centered stroke from `WidthProfile::build`.
-pub(crate) fn variable_width_half_extents(
-    points: &[WidthPoint],
-    weight: f32,
-) -> Option<(f32, f32, f32)> {
-    if points.is_empty() || !weight.is_finite() || weight <= 0.0 {
-        return None;
-    }
-    let (profile, _) = WidthProfile::build(points).ok()?;
-    let w = f64::from(weight);
-    let (h0, h1, hmax) = (
-        w * profile.eval(0.0),
-        w * profile.eval(1.0),
-        w * profile.max_ascent,
-    );
-    let (h0, h1, hmax) = (h0 as f32, h1 as f32, hmax as f32);
-    (h0.is_finite() && h1.is_finite() && hmax.is_finite()).then_some((h0, h1, hmax))
 }
 
 /// Builds the filled outline of a stroke with `variableWidthPoints`, or reports why it fell back.
@@ -808,21 +699,18 @@ pub(crate) fn variable_width_stroke_outline(
         budget,
         overflowed: false,
         hit_depth_limit: false,
-        had_curved_interior_knot: false,
     };
 
     let mut had_non_miter_corner = false;
+    let mut had_curved_square_cap = false;
+    let mut had_curved_profile_cap = false;
     let mut non_empty_contours = 0usize;
-    let mut had_zero_length_with_cap = false;
 
     for contour in &prepared_contours {
         let segs = &contour.segs;
         let is_closed = contour.is_closed;
         let total_len = contour.total_len;
         if segs.is_empty() || total_len <= POS_EPS {
-            if line_cap != LineCap::Butt {
-                had_zero_length_with_cap = true;
-            }
             continue;
         }
         non_empty_contours += 1;
@@ -890,35 +778,43 @@ pub(crate) fn variable_width_stroke_outline(
         }
 
         if !is_closed && line_cap != LineCap::Butt {
-            let h_start = effective_weight * profile.eval(0.0);
+            let (a_start, da_start) = profile.eval_at(0.0);
+            let h_start = effective_weight * a_start;
+            let m_start = -effective_weight * da_start / total_len;
             if h_start > 0.0 {
-                let at = segs[0].curve.p0;
-                let reach = h_start * std::f64::consts::SQRT_2;
-                if !is_finite_f32(at.x + reach)
-                    || !is_finite_f32(at.x - reach)
-                    || !is_finite_f32(at.y + reach)
-                    || !is_finite_f32(at.y - reach)
-                {
-                    builder.overflowed = true;
-                } else {
-                    builder.reserve_pb(0, 0, PART_BYTES)?;
-                    push_cap_with_half(&mut builder.pb, at, -segs[0].ends[0], h_start, line_cap);
+                emit_open_cap(
+                    &mut builder,
+                    segs[0].curve.p0,
+                    -segs[0].ends[0],
+                    h_start,
+                    m_start,
+                    line_cap,
+                )?;
+                if !profile.is_piece_linear(0) {
+                    had_curved_profile_cap = true;
+                }
+                if line_cap == LineCap::Square && !segs[0].is_straight() {
+                    had_curved_square_cap = true;
                 }
             }
             let last = &segs[count - 1];
-            let h_end = effective_weight * profile.eval(1.0);
+            let (a_end, da_end) = profile.eval_at(1.0);
+            let h_end = effective_weight * a_end;
+            let m_end = effective_weight * da_end / total_len;
             if h_end > 0.0 {
-                let at = last.curve.p3;
-                let reach = h_end * std::f64::consts::SQRT_2;
-                if !is_finite_f32(at.x + reach)
-                    || !is_finite_f32(at.x - reach)
-                    || !is_finite_f32(at.y + reach)
-                    || !is_finite_f32(at.y - reach)
-                {
-                    builder.overflowed = true;
-                } else {
-                    builder.reserve_pb(0, 0, PART_BYTES)?;
-                    push_cap_with_half(&mut builder.pb, at, last.ends[1], h_end, line_cap);
+                emit_open_cap(
+                    &mut builder,
+                    last.curve.p3,
+                    last.ends[1],
+                    h_end,
+                    m_end,
+                    line_cap,
+                )?;
+                if !profile.is_piece_linear(profile.knots.len() - 2) {
+                    had_curved_profile_cap = true;
+                }
+                if line_cap == LineCap::Square && !last.is_straight() {
+                    had_curved_square_cap = true;
                 }
             }
         }
@@ -936,26 +832,14 @@ pub(crate) fn variable_width_stroke_outline(
         });
     }
 
-    if non_empty_contours == 0 && had_zero_length_with_cap {
-        diagnostics.push((
-            "StrokeLookNotDrawn",
-            "the changing width of this zero-length stroke is ignored; it is an even line"
-                .to_owned(),
-        ));
-        return Ok(VariableWidthOutcome {
-            outline: VariableWidthResult::FallbackEven,
-            diagnostics,
-        });
-    }
-
     push_approximation_diagnostics(
         &mut diagnostics,
         &notes,
         builder.hit_depth_limit,
-        builder.had_curved_interior_knot,
         had_non_miter_corner,
         effective_align,
-        line_cap,
+        had_curved_square_cap,
+        had_curved_profile_cap,
         non_empty_contours,
     );
 

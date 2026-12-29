@@ -4,6 +4,7 @@
 mod check_and_build;
 mod check_summary;
 mod cli_mcp;
+mod font_emoji;
 mod git_recover;
 mod grouped_warnings;
 mod icons;

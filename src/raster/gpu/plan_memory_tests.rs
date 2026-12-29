@@ -40,6 +40,7 @@ fn spec() -> BgBlurSpec {
         radius: 5.0,
         is_rect: true,
         is_in_round_clip: false,
+        clip_shadow: None,
         cut: None,
         ink: None,
     }
@@ -70,6 +71,7 @@ fn glass_effect() -> PaintCmd {
                 bevel: 0.0,
                 reflection: 0.0,
             },
+            is_rounded_box: true,
         },
         opacity: 1.0,
     }
@@ -338,4 +340,131 @@ fn a_whole_frame_stays_within_the_memory_of_its_plan() {
             drop(pin);
         }
     }
+}
+
+#[test]
+fn high_winding_nonzero_outline_glass_stays_within_plan_memory() {
+    let Some(mut rig) = Rig::new("high_winding_nonzero_outline_glass_stays_within_plan_memory")
+    else {
+        return;
+    };
+    let size = [256, 256];
+    let target = GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size: size,
+        background: None,
+        rounding: FigmaRounding::DEFAULT,
+        look: BlurLook::DEFAULT,
+    };
+    let dl = list(|b| {
+        let bg = b
+            .push_tiny_skia_path(&PathBuilder::from_rect(
+                Rect::from_xywh(0.0, 0.0, 256.0, 256.0).unwrap(),
+            ))
+            .unwrap();
+        let mut pb = PathBuilder::new();
+        // 1,050 overlapping contours -> 2,100 fan triangles (> 2048) -> HighWindingRg16FloatChunked (72 B/texel).
+        for _ in 0..1050 {
+            pb.push_rect(Rect::from_xywh(96.0, 96.0, 64.0, 64.0).unwrap());
+        }
+        let high_winding = b.push_tiny_skia_path(&pb.finish().unwrap()).unwrap();
+        b.push_cmd(PaintCmd::FillPath {
+            path: bg,
+            fill_rule: RULE,
+            transform: Transform2D::identity(),
+            node_size: [256.0, 256.0],
+            paint: ResolvedPaint::Solid(ColorRgba::new(0.2, 0.5, 0.7, 1.0)),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.push_cmd(PaintCmd::Glass {
+            spec: GlassSpec {
+                path: high_winding,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                params: GlassParams {
+                    size: [64.0, 64.0],
+                    corner_radii: [0.0; 4],
+                    depth: 20.0,
+                    refraction: 0.8,
+                    dispersion: 0.0,
+                    light: 0.5,
+                    angle_deg: 45.0,
+                    frost: 2.0,
+                    bevel: 0.0,
+                    reflection: 0.0,
+                },
+                is_rounded_box: false,
+            },
+            opacity: 1.0,
+        })
+        .unwrap();
+    });
+    let budget = RequestMemoryBudget::new(8 * MIB);
+    let mut planner = SlicePlanner::new(&dl, &target, &budget, 8192, u64::MAX);
+    let planned = planner.slicer().unwrap().whole_bytes().unwrap();
+    assert!(planned <= whole_frame_bound(&dl, planner.canvas.size));
+    // Verify the tile plan actually reserved the 72 B/texel chunked mask peak (> 48 B/texel EvenOdd baseline).
+    let eo_dl = list(|b| {
+        let bg = b
+            .push_tiny_skia_path(&PathBuilder::from_rect(
+                Rect::from_xywh(0.0, 0.0, 256.0, 256.0).unwrap(),
+            ))
+            .unwrap();
+        let mut pb = PathBuilder::new();
+        for _ in 0..1050 {
+            pb.push_rect(Rect::from_xywh(96.0, 96.0, 64.0, 64.0).unwrap());
+        }
+        let p = b.push_tiny_skia_path(&pb.finish().unwrap()).unwrap();
+        b.push_cmd(PaintCmd::FillPath {
+            path: bg,
+            fill_rule: RULE,
+            transform: Transform2D::identity(),
+            node_size: [256.0, 256.0],
+            paint: ResolvedPaint::Solid(ColorRgba::new(0.2, 0.5, 0.7, 1.0)),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+        b.push_cmd(PaintCmd::Glass {
+            spec: GlassSpec {
+                path: p,
+                fill_rule: PathFillRule::EvenOdd,
+                transform: Transform2D::identity(),
+                params: GlassParams {
+                    size: [64.0, 64.0],
+                    corner_radii: [0.0; 4],
+                    depth: 20.0,
+                    refraction: 0.8,
+                    dispersion: 0.0,
+                    light: 0.5,
+                    angle_deg: 45.0,
+                    frost: 2.0,
+                    bevel: 0.0,
+                    reflection: 0.0,
+                },
+                is_rounded_box: false,
+            },
+            opacity: 1.0,
+        })
+        .unwrap();
+    });
+    let mut eo_planner = SlicePlanner::new(&eo_dl, &target, &budget, 8192, u64::MAX);
+    let eo_planned = eo_planner.slicer().unwrap().whole_bytes().unwrap();
+    assert!(
+        planned > eo_planned,
+        "NonZero high-winding plan ({planned}) must exceed EvenOdd plan ({eo_planned}) by chunked winding bytes"
+    );
+    let left = planned + planned / 100 + 6 * UPLOAD_CHUNK_BYTES;
+    rig.resources().pool.trim();
+    let vram = rig.ctx.vram_budget().clone();
+    assert_eq!(vram.current_bytes(), 0);
+    let pin = vram.try_reserve(vram.limit_bytes() - left).unwrap();
+    let mut found = Vec::new();
+    render_display_list_to_texture(rig.resources(), &dl, target, &mut found).unwrap();
+    assert!(found.is_empty(), "diagnostics: {found:?}");
+    wait_for_submission(&rig.ctx, None).unwrap();
+    drop(pin);
 }

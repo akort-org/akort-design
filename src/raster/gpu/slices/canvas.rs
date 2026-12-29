@@ -1,7 +1,5 @@
 //! The canvas of one attempt and the boxes that clips, layers and shadows have on it.
 
-use kurbo::Point;
-
 use super::super::flatten::CanvasTransform;
 use super::super::replay::GpuReplayTarget;
 use super::super::replay_state::FrameArea;
@@ -9,7 +7,7 @@ use crate::ir::{BlurKernel, Transform2D};
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, GlassSpec, PaintCmd, PathId, PathVerb,
 };
-use crate::raster::effects::lattice_blur_px;
+use crate::raster::effects::bg_blur_read_reach_px;
 use crate::raster::layer_bounds::{Extent, Scene};
 use crate::raster::raster_shadow::has_lattice;
 
@@ -20,6 +18,7 @@ pub(in crate::raster::gpu) struct Canvas {
     pub(in crate::raster::gpu) eff_scale: f32,
     pub(in crate::raster::gpu) kernel: BlurKernel,
     pub(in crate::raster::gpu) size: [u32; 2],
+    pub(in crate::raster::gpu) page_origin: Option<[f32; 2]>,
 }
 
 /// Texels by which the edges of regions and masks are rounded outwards.
@@ -29,7 +28,11 @@ const MARGIN: u32 = 2;
 
 impl Canvas {
     /// `factor` canvas texels for each output pixel along both axes.
-    pub(in crate::raster::gpu) fn of(target: &GpuReplayTarget, factor: u32) -> Self {
+    pub(in crate::raster::gpu) fn of(
+        target: &GpuReplayTarget,
+        factor: u32,
+        page_origin: Option<[f32; 2]>,
+    ) -> Self {
         let (ts, scale) = (target.viewport_ts, factor as f32);
         Self {
             viewport_ts: Transform2D {
@@ -43,6 +46,7 @@ impl Canvas {
             eff_scale: target.eff_scale * scale,
             kernel: target.look.kernel,
             size: target.target_size.map(|side| side.saturating_mul(factor)),
+            page_origin,
         }
     }
 
@@ -67,7 +71,12 @@ impl Canvas {
         else {
             return None;
         };
-        if has_lattice(*radius) && !matches!(source, EffectSource::Boolean(_)) {
+        if has_lattice(*radius)
+            && !matches!(
+                source,
+                EffectSource::Boolean(_) | EffectSource::SpreadBoolean { .. }
+            )
+        {
             return None;
         }
         let read = EDGE_SLACK.saturating_add(self.length(*spread));
@@ -106,8 +115,9 @@ impl Canvas {
     }
 
     /// Texels around those that a background blur shows from which it computes them.
-    pub(super) fn backdrop_reach(&self, radius: f32) -> u32 {
-        lattice_blur_px(self.kernel, radius, self.eff_scale).ceil() as u32 + EDGE_SLACK
+    pub(super) fn backdrop_reach(&self, radius: f32, transform: Transform2D) -> u32 {
+        bg_blur_read_reach_px(self.kernel, radius, self.eff_scale, transform).ceil() as u32
+            + EDGE_SLACK
     }
 
     /// Whether the viewport maps scene axes straight onto canvas axes so redrawn glasses apply.
@@ -127,31 +137,24 @@ impl Canvas {
     }
 
     /// Texels of the canvas that a box in the space of `transform` touches, with one more for rounding and `pad` more on all sides; all of them when that is unknown.
-    pub(super) fn touched(
-        &self,
-        transform: Transform2D,
-        [x0, y0, x1, y1]: [f32; 4],
-        pad: u32,
-    ) -> FrameArea {
+    pub(super) fn touched(&self, transform: Transform2D, rect: [f32; 4], pad: u32) -> FrameArea {
         let whole = FrameArea::full(self.size);
-        let to_canvas = CanvasTransform::new(self.viewport_ts, transform, [0; 2]).to_canvas();
-        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-            .map(|(x, y)| to_canvas * Point::new(f64::from(x), f64::from(y)));
-        if !corners.iter().all(|corner| corner.is_finite()) {
+        let bounds = if transform == Transform2D::identity() {
+            CanvasTransform::scene_bounds_in_frame(self.viewport_ts, [0; 2], self.page_origin, rect)
+        } else {
+            CanvasTransform::new(self.viewport_ts, transform, [0; 2])
+                .on_page(self.viewport_ts, self.page_origin)
+                .bounds_of_rect(rect)
+        };
+        let Some([x0, y0, x1, y1]) = bounds else {
             return whole;
-        }
-        let corners = [
-            corners.map(|corner| corner.x),
-            corners.map(|corner| corner.y),
-        ];
+        };
         let pad = f64::from(pad) + 1.0;
-        let least = corners.map(|axis| axis.into_iter().fold(f64::INFINITY, f64::min));
-        let most = corners.map(|axis| axis.into_iter().fold(f64::NEG_INFINITY, f64::max));
         // The casts saturate, and the overlap cuts both corners at the canvas.
         overlap(
             FrameArea {
-                min: least.map(|v| (v - pad).floor() as u32),
-                max: most.map(|v| (v + pad).ceil() as u32),
+                min: [x0, y0].map(|v| (v - pad).floor() as u32),
+                max: [x1, y1].map(|v| (v + pad).ceil() as u32),
             },
             whole,
         )

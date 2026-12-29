@@ -55,6 +55,7 @@ pub(super) fn run_inspect(cmd: &ParsedCmd) -> DesignResult<u8> {
             backend,
             rounding,
             look,
+            emoji: cmd.opt_emoji()?,
             list_cache,
         },
     };

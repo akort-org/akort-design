@@ -13,13 +13,14 @@ use super::super::record_ctx::RecordContext;
 use super::super::record_fills::is_visible_paint;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{
-    BooleanExpr, EffectSource, FadingFill, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+    BooleanExpr, BooleanId, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
 };
 use super::child_boxes::is_rect;
 use super::closed_form::{
     Content, ShadowShape, ShadowSide, closed_form_rect, fades_without_spread, visible_strokes,
 };
 use super::cutouts::Cutout;
+use super::fading::{has_blurred_unspread_drop_shadow, note_fading_fill, note_fading_image};
 use super::undrawn::effect_name;
 use super::{NodeFrame, ShapePath};
 
@@ -102,7 +103,10 @@ pub(super) fn painted_caster(node: &NodeRecord, shape: &ShapePath) -> Option<Pai
         reach.inside = reach.inside.max(inside);
     }
     if has_visible_fill(node) || (node.kind == NodeKind::Image && node.image_asset.is_some()) {
-        (reach.out > 0.0).then_some(PaintedCaster::ShapeAndStrokes(reach))
+        let fading_inside = reach.inside > 0.0
+            && fades_without_spread(node, 0.0)
+            && has_blurred_unspread_drop_shadow(node);
+        (reach.out > 0.0 || fading_inside).then_some(PaintedCaster::ShapeAndStrokes(reach))
     } else {
         (reach.out + reach.inside > 0.0).then_some(PaintedCaster::Strokes(reach))
     }
@@ -404,7 +408,8 @@ pub(super) fn settle_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
-    size: [f32; 2],
+    own_shape: Option<EffectSource>,
+    (size, node_transform): ([f32; 2], Transform2D),
     content: Content,
     shadows: &[RecordedShadow],
 ) -> DesignResult<()> {
@@ -413,13 +418,20 @@ pub(super) fn settle_shadows(
         let Some(shadow) = recorded else {
             continue;
         };
+        let outline = match content {
+            Content::ClippedChildren => own_shape.unwrap_or(source),
+            _ => source,
+        };
         if let EffectSource::Path {
             path,
             fill_rule,
             transform,
-        } = source
+        } = outline
             && let Some(form) = closed_form_rect(node, size, transform, content, shadow)
         {
+            if shadow.side == ShadowSide::Drop {
+                note_fading_image(ctx, node, path, (size, node_transform))?;
+            }
             let new = EffectSource::RoundRect {
                 path,
                 rect: form.rect,
@@ -431,8 +443,18 @@ pub(super) fn settle_shadows(
             ctx.builder.set_shadow_source(command, new)?;
             continue;
         }
-        if shadow.side == ShadowSide::Drop && shadow.is_blurred() {
-            note_fading_fill(ctx, node, source, size, (effect, shadow.spread))?;
+        if shadow.side == ShadowSide::Drop {
+            if shadow.is_blurred() {
+                note_fading_fill(
+                    ctx,
+                    node,
+                    source,
+                    (size, node_transform),
+                    (effect, shadow.spread),
+                )?;
+            } else if let EffectSource::Path { path, .. } = source {
+                note_fading_image(ctx, node, path, (size, node_transform))?;
+            }
         }
         let new = spread_source(ctx, node, source, size, shadow)?;
         ctx.builder.set_shadow_source(command, new)?;
@@ -441,46 +463,6 @@ pub(super) fn settle_shadows(
         }
     }
     Ok(())
-}
-
-/// Lets a drop shadow without a spread fall only from where the gradient of the node shows; reports one for which that is not known.
-///
-/// Read from Figma's cells `gradient-alpha` in `SH7-casters` and `fade-*` in `SH9-behind`. Open, no golden: several such fills, and a fading fill with strokes or children around it.
-fn note_fading_fill(
-    ctx: &mut RecordContext<'_>,
-    node: &NodeRecord,
-    source: EffectSource,
-    node_size: [f32; 2],
-    (effect, spread): (usize, f32),
-) -> DesignResult<()> {
-    if !fades_without_spread(node, spread) {
-        return Ok(());
-    }
-    let mut fills = node.fills.iter().filter(|fill| is_visible_paint(fill));
-    if let (EffectSource::Path { path, .. }, Some(fill), None) =
-        (source, fills.next(), fills.next())
-    {
-        if ctx.builder.has_fading_fill(path) {
-            return Ok(());
-        }
-        // A gradient of one colour shows everywhere.
-        if let Some(found) = ctx.resolve_paint(fill, node.id.as_str())?
-            && found.paint.constant_color().is_none()
-        {
-            let fill = FadingFill {
-                gradient: found.paint,
-                node_size,
-                opacity: found.opacity,
-            };
-            ctx.builder.set_fading_fill(path, fill)?;
-        }
-        return Ok(());
-    }
-    let message = format!(
-        "effect {} (drop shadow) is cast by the whole outline of this layer, also where its gradients show nothing",
-        effect + 1
-    );
-    ctx.emit_diag("ShadowContentApproximated", node.id.as_str(), message)
 }
 
 /// Names what casts the drop shadows of a node with strokes that count: `silhouette` is what they and its fill cover.
@@ -519,7 +501,13 @@ pub(super) fn settle_stroked_shadows(
         }
         let source = grown.unwrap_or(silhouette);
         if shadow.is_blurred() && matches!(caster, PaintedCaster::ShapeAndStrokes(_)) {
-            note_fading_fill(ctx, node, source, size, (effect, shadow.spread))?;
+            note_fading_fill(
+                ctx,
+                node,
+                source,
+                (size, transform),
+                (effect, shadow.spread),
+            )?;
         }
         // The outlines hold the spread already; next to one it only sizes regions.
         let spread = match source {
@@ -540,16 +528,25 @@ pub(super) fn settle_stroked_shadows(
 pub(super) fn settle_shadows_in_strokes(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
+    caster: PaintedCaster,
     silhouette: EffectSource,
+    (size, transform): ([f32; 2], Transform2D),
     shadows: &[RecordedShadow],
 ) -> DesignResult<()> {
     for &RecordedShadow { command, effect } in shadows {
         let Some(shadow) = node.effects.get(effect).and_then(ShadowShape::of) else {
             continue;
         };
-        ctx.builder.set_shadow_source(command, silhouette)?;
         let spread = painted_spread(node, shadow.spread);
-        if spread != 0.0 {
+        let has_spread = spread.is_finite() && spread != 0.0;
+        let shrunk = if shadow.is_blurred() && has_spread && has_plain_strokes(node) {
+            spread_strokes_inner(ctx, node, caster, silhouette, (size, transform), -spread)?
+        } else {
+            None
+        };
+        let source = shrunk.unwrap_or(silhouette);
+        ctx.builder.set_shadow_source(command, source)?;
+        if has_spread && shrunk.is_none() {
             let drawn = if shadow.is_blurred() {
                 "is left out"
             } else {
@@ -562,7 +559,6 @@ pub(super) fn settle_shadows_in_strokes(
             ctx.emit_diag("ShadowSpreadApproximated", node.id.as_str(), message)?;
         }
         if shadow.is_blurred() {
-            // The strokes would have to shrink, for which there is no outline.
             ctx.builder.set_shadow_spread(command, 0.0)?;
         }
         if shadow.is_blurred() && !is_exact_radius(shadow.radius) {
@@ -570,6 +566,85 @@ pub(super) fn settle_shadows_in_strokes(
         }
     }
     Ok(())
+}
+
+fn source_as_boolean(
+    ctx: &mut RecordContext<'_>,
+    source: EffectSource,
+) -> DesignResult<Option<BooleanId>> {
+    match source {
+        EffectSource::Boolean(id) => Ok(Some(id)),
+        EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        } => Ok(Some(ctx.builder.push_boolean(BooleanExpr::Leaf {
+            path,
+            fill_rule,
+            transform,
+        })?)),
+        _ => Ok(None),
+    }
+}
+
+/// Shrinks or grows both edges of a stroke ring by `outset` (`-spread`) for a blurred inner shadow.
+fn spread_strokes_inner(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    caster: PaintedCaster,
+    silhouette: EffectSource,
+    (size, transform): ([f32; 2], Transform2D),
+    outset: f32,
+) -> DesignResult<Option<EffectSource>> {
+    let PaintedCaster::Strokes(reach) = caster else {
+        return Ok(None);
+    };
+    let outer_outset = reach.out + outset;
+    let hole_outset = -(reach.inside + outset);
+    if !(grows_whole(node)
+        && outer_outset.is_finite()
+        && hole_outset.is_finite()
+        && outer_outset.abs() <= MAX_SPREAD_OUTLINE)
+    {
+        return Ok(None);
+    }
+    let Some(own) = source_as_boolean(ctx, silhouette)? else {
+        return Ok(None);
+    };
+    let fill_rule = PathFillRule::NonZero;
+    let empty_leaf = |ctx: &mut RecordContext<'_>| -> DesignResult<BooleanId> {
+        let path = ctx.builder.push_path(PathData::empty())?;
+        ctx.builder.push_boolean(BooleanExpr::Leaf {
+            path,
+            fill_rule,
+            transform,
+        })
+    };
+    let cast = if reach.out + reach.inside + 2.0 * outset <= 0.0 {
+        empty_leaf(ctx)?
+    } else if let Some(outer) = grown_outline(ctx, node, size, outer_outset)? {
+        match grown_outline(ctx, node, size, hole_outset)? {
+            Some(hole) => {
+                let children = [outer, hole].map(|path| BooleanExpr::Leaf {
+                    path,
+                    fill_rule,
+                    transform,
+                });
+                ctx.builder.push_boolean(BooleanExpr::Combine {
+                    op: BooleanOp::Subtract,
+                    children: children.into(),
+                })?
+            }
+            None => ctx.builder.push_boolean(BooleanExpr::Leaf {
+                path: outer,
+                fill_rule,
+                transform,
+            })?,
+        }
+    } else {
+        empty_leaf(ctx)?
+    };
+    Ok(Some(EffectSource::SpreadBoolean { own, cast }))
 }
 
 /// The closed form of a filled rectangle that solid strokes make larger, and its spread.
@@ -741,14 +816,31 @@ pub(super) fn stroked_cutout(
     }
 }
 
+fn source_transform(source: EffectSource) -> Transform2D {
+    match source {
+        EffectSource::Path { transform, .. }
+        | EffectSource::RoundRect { transform, .. }
+        | EffectSource::SpreadPath { transform, .. } => transform,
+        EffectSource::Boolean(_) | EffectSource::SpreadBoolean { .. } => Transform2D::identity(),
+    }
+}
+
 pub(in crate::raster::display_list) fn record_drop_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
     size: [f32; 2],
 ) -> DesignResult<()> {
-    let shadows = push_drop_shadows(ctx, node, source, &[])?;
-    settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
+    let shadows = push_drop_shadows(ctx, node, source, &[], None)?;
+    settle_shadows(
+        ctx,
+        node,
+        source,
+        None,
+        (size, source_transform(source)),
+        Content::NoneShown,
+        &shadows,
+    )
 }
 
 /// Whether the visible drop shadows all blend normally, so an unclipped container with children can isolate them first.
@@ -762,12 +854,25 @@ pub(super) fn blends_shadows(node: &NodeRecord) -> bool {
     blend_modes.clone().next().is_some() && blend_modes.all(is_plain)
 }
 
+/// Whether a drop shadow on a `ClippedChildren` frame takes the parent-only closed form (so child cutouts do not apply).
+pub(super) fn uses_parent_only_closed_form(
+    node: &NodeRecord,
+    size: [f32; 2],
+    transform: Transform2D,
+    effect: &crate::ir::Effect,
+) -> bool {
+    ShadowShape::of(effect).is_some_and(|shadow| {
+        closed_form_rect(node, size, transform, Content::ClippedChildren, shadow).is_some()
+    })
+}
+
 /// Records the drop shadows for [`settle_shadows`].
 pub(super) fn push_drop_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
     cutouts: &[Cutout],
+    parent_only: Option<([f32; 2], Transform2D)>,
 ) -> DesignResult<Vec<RecordedShadow>> {
     let mut recorded = Vec::new();
     for (effect, drawn) in node.effects.iter().enumerate().filter(|(_, e)| e.visible) {
@@ -780,13 +885,10 @@ pub(super) fn push_drop_shadows(
             show_shadow_behind_node,
         } = drawn.kind
         {
-            // A clipping unfilled frame with `show_shadow_behind_node == false` knocks out its own clip box
-            // so the shadow of its children does not bleed into transparent gaps inside the frame.
-            let cutouts = if show_shadow_behind_node {
-                &[]
-            } else {
-                cutouts
-            };
+            let skips_cutouts = show_shadow_behind_node
+                || parent_only
+                    .is_some_and(|(size, ts)| uses_parent_only_closed_form(node, size, ts, drawn));
+            let cutouts = if skips_cutouts { &[] } else { cutouts };
             for cutout in cutouts {
                 ctx.builder.push_cmd(PaintCmd::PushClip {
                     path: cutout.path,
@@ -821,7 +923,15 @@ pub(in crate::raster::display_list) fn record_inner_shadows(
     size: [f32; 2],
 ) -> DesignResult<()> {
     let shadows = push_inner_shadows(ctx, node, source)?;
-    settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
+    settle_shadows(
+        ctx,
+        node,
+        source,
+        None,
+        (size, source_transform(source)),
+        Content::NoneShown,
+        &shadows,
+    )
 }
 
 /// Records the inner shadows for [`settle_shadows`].

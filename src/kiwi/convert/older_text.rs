@@ -47,8 +47,8 @@ pub(super) fn completed(
     {
         own.stroke_look.get_or_insert_default().stroke_seed = Some(seed);
     }
-    if level < 5 {
-        complete_effects(&mut own.effects, &stored.effects);
+    if level < 12 {
+        complete_effects(&mut own.effects, &stored.effects, level);
     }
     if level < 7
         && let (Some(own), Some(stored)) = (&mut own.text, &stored.text)
@@ -116,7 +116,7 @@ pub(super) fn completed_style<'s>(
     names: &BTreeMap<WireGuid, String>,
     level: u32,
 ) -> Cow<'s, SharedStyle> {
-    let Some(raw) = raw.filter(|_| level < 10) else {
+    let Some(raw) = raw.filter(|_| level < 12) else {
         return Cow::Borrowed(own);
     };
     let mut all = own.clone();
@@ -130,8 +130,8 @@ pub(super) fn completed_style<'s>(
     for (own, stored) in all.paints.iter_mut().zip(&stored.paints) {
         complete_paint(own, stored, level);
     }
-    if level < 5 {
-        complete_effects(&mut all.effects, &stored.effects);
+    if level < 12 {
+        complete_effects(&mut all.effects, &stored.effects, level);
     }
     if let Some(own) = all.text_style.as_mut().filter(|_| level < 1) {
         unlevelled::complete_style(own, &stored.text);
@@ -139,9 +139,9 @@ pub(super) fn completed_style<'s>(
     Cow::Owned(all)
 }
 
-fn complete_effects(own: &mut [Effect], stored: &[Effect]) {
+fn complete_effects(own: &mut [Effect], stored: &[Effect], level: u32) {
     for (own, stored) in own.iter_mut().zip(stored) {
-        if says_less(&own.kind, &stored.kind) {
+        if says_less(&own.kind, &stored.kind, level) {
             own.kind.clone_from(&stored.kind);
         }
     }
@@ -282,13 +282,16 @@ fn complete_override_paints(own: &mut [InstanceOverride], stored: &[InstanceOver
 }
 
 /// Whether `own` is what an import made of the effect `stored` before it had words for it: its bytes, or a plain blur.
-fn says_less(own: &EffectKind, stored: &EffectKind) -> bool {
+fn says_less(own: &EffectKind, stored: &EffectKind, level: u32) -> bool {
     let EffectKind::Exotic { kind, raw } = stored else {
         return false;
     };
     let Some((_, values)) = EffectWord::of(kind, raw) else {
         return false;
     };
+    if level >= 5 {
+        return matches!(own, EffectKind::Exotic { kind: own, raw } if own == kind && matches!(kind.as_str(), "NOISE" | "GRAIN") && !raw.kiwi_bytes.is_empty());
+    }
     let ends_at = |radius: f32| values.contains(&(END_RADIUS, EffectValue::Float(radius)));
     match own {
         EffectKind::Exotic { kind: own, raw } => own == kind && !raw.kiwi_bytes.is_empty(),

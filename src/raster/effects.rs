@@ -5,7 +5,10 @@ use crate::ir::{BlurKernel, CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::{MAX_RENDER_EDGE, RequestMemoryBudget};
 
 use super::display_list::{DisplayList, PaintCmd, ProgressiveBlurSpec};
-use super::exact::progressive_blur::{ProgressiveAxis, sharp_read_range};
+use super::exact::lattice::{Lattice, TurnedAxes};
+use super::exact::progressive_blur::{
+    ProgressiveAxis, progressive_bg_border_pad_canvas_px, sharp_read_range,
+};
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::exact::tinted;
 use super::layer_bounds::{self, Extent};
@@ -125,11 +128,11 @@ pub(super) fn sharp_command_read_pad_px(
     eff_scale: f32,
     kernel: BlurKernel,
 ) -> [u32; 2] {
-    let bg_reach = |slot: usize, radius: f32| -> u32 {
+    let bg_reach = |slot: usize, radius: f32, ts: Transform2D| -> u32 {
         if let Some(pspec) = dl.progressive_bg_blur(idx, slot) {
             progressive_blur_px(kernel, pspec, eff_scale).saturating_add(1)
         } else if clamp_effect_sigma(radius, eff_scale) > LEAST_SIGMA {
-            (lattice_blur_px(kernel, radius, eff_scale)
+            (bg_blur_read_reach_px(kernel, radius, eff_scale, ts)
                 .ceil()
                 .clamp(0.0, f64::from(1 << 24)) as u32)
                 .saturating_add(1)
@@ -143,7 +146,7 @@ pub(super) fn sharp_command_read_pad_px(
             .backdrop_reach_canvas_axes(eff_scale, viewport_ts, spec.transform)
             .map(|r| (r.ceil().clamp(0.0, f64::from(1 << 24)) as u32).saturating_add(1)),
         PaintCmd::BackgroundBlur { spec, .. } => {
-            let r = bg_reach(0, spec.radius);
+            let r = bg_reach(0, spec.radius, spec.transform);
             [r, r]
         }
         PaintCmd::PushIsolatedLayer {
@@ -154,7 +157,7 @@ pub(super) fn sharp_command_read_pad_px(
             let bg = bg_blurs
                 .iter()
                 .enumerate()
-                .map(|(slot, spec)| bg_reach(slot, spec.radius))
+                .map(|(slot, spec)| bg_reach(slot, spec.radius, spec.transform))
                 .max()
                 .unwrap_or(0);
             let tex = dl.texture_layer(idx).map_or([0, 0], |spec| {
@@ -484,6 +487,74 @@ pub(super) fn is_upright_glass(ts: Transform2D) -> bool {
     // Turns by whole quarters are stored with the rounding of sine and cosine.
     let slack = TURN_SLACK * (a + b + c + d);
     b.max(c) <= slack || a.max(d) <= slack
+}
+
+/// Canvas-texel read reach around a background blur, including turned-blur cell reach and halo.
+pub(super) fn bg_blur_read_reach_px(
+    kernel: BlurKernel,
+    radius: f32,
+    eff_scale: f32,
+    transform: Transform2D,
+) -> f64 {
+    let base = lattice_blur_px(kernel, radius, eff_scale);
+    if is_upright_glass(transform) {
+        return base;
+    }
+    let l1 = bg_blur_l1_scale(transform);
+    let turned_radius = f64::from(radius) * f64::from(eff_scale);
+    if !turned_radius.is_finite() || turned_radius <= 0.0 {
+        return base * l1;
+    }
+    let lat = Lattice::of_turned_glass(kernel, turned_radius, l1);
+    let cells = (lat.tent().reach() as f64 * l1).ceil() + 3.0;
+    (base * l1).max(cells * lat.cell_texels())
+}
+
+/// Extra canvas texels around a background blur's outline that its canvas-fallback path reads.
+pub(super) fn bg_blur_canvas_read_pad_px(
+    kernel: BlurKernel,
+    eff_scale: f32,
+    viewport: Transform2D,
+    transform: Transform2D,
+    path_bounds: [f32; 4],
+    radius: f32,
+    progressive: Option<ProgressiveBlurSpec>,
+) -> i64 {
+    if let Some(pspec) = progressive {
+        let rc_max = f64::from(kernel.reach(pspec.max_radius())) * f64::from(eff_scale);
+        let border = progressive_bg_border_pad_canvas_px(rc_max, pspec.s_theta()).ceil();
+        return (border.max(2.0).clamp(0.0, f64::from(1 << 24)) as i64) + 2;
+    }
+    if is_upright_glass(transform) {
+        return 0;
+    }
+    let Some(turned) = TurnedAxes::from_transform(viewport, transform, path_bounds) else {
+        return 0;
+    };
+    if turned.box_uv.is_none() {
+        return 0;
+    }
+    let lattice =
+        Lattice::of_turned_glass(kernel, f64::from(radius) * f64::from(eff_scale), turned.l1);
+    ((3.0 * lattice.cell_texels())
+        .ceil()
+        .clamp(0.0, f64::from(1 << 24)) as i64)
+        + 2
+}
+
+/// L1 axis-aligned margin factor for a turned background blur (1.0 when upright).
+pub(super) fn bg_blur_l1_scale(ts: Transform2D) -> f64 {
+    if is_upright_glass(ts) {
+        return 1.0;
+    }
+    let [a, b, c, d] = [ts.m00, ts.m01, ts.m10, ts.m11].map(f64::from);
+    let (lu, lv) = (a.hypot(c), b.hypot(d));
+    if !lu.is_finite() || !lv.is_finite() || lu <= 1e-9 || lv <= 1e-9 {
+        return 1.0;
+    }
+    let lx = (a / lu).abs() + (b / lv).abs();
+    let ly = (c / lu).abs() + (d / lv).abs();
+    lx.max(ly).max(1.0)
 }
 
 /// The error says why this shadow has no closed form, so that its path is drawn instead.

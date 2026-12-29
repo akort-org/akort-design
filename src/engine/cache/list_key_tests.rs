@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::{ListKeyInput, build_identity, key_hex, list_request_key};
-use crate::engine::{ListCacheMode, RenderRequest};
+use crate::engine::{DesignEngineConfig, ListCacheMode, RenderRequest};
 use crate::ir::{
-    BlurKernel, BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, RenderBackend,
-    ThemeOverlay, VariableValue, ViewportSpec,
+    BlurKernel, BlurLook, CapabilityDiagnostic, ColorRgba, EmojiSource, FigmaRounding,
+    RenderBackend, ThemeOverlay, VariableValue, ViewportSpec,
 };
 use crate::limits::DesignLimits;
 use crate::text_icons::shaper::FontState;
@@ -22,6 +23,8 @@ struct OwnedKeyFixture {
     raised_limits: Option<CapabilityDiagnostic>,
     manifest_sha256: Option<String>,
     font_state: FontState,
+    emoji: EmojiSource,
+    font_dirs: Vec<PathBuf>,
     noise_and_texture_enabled: bool,
 }
 
@@ -61,6 +64,7 @@ impl OwnedKeyFixture {
                 backend: RenderBackend::Cpu,
                 rounding: FigmaRounding::Export,
                 look: BlurLook::DEFAULT,
+                emoji: None,
                 list_cache: ListCacheMode::ReadWrite,
             },
             limits: DesignLimits::default(),
@@ -71,6 +75,8 @@ impl OwnedKeyFixture {
                 generation: 0,
                 digest: "font-digest-0".to_owned(),
             },
+            emoji: EmojiSource::Auto,
+            font_dirs: Vec::new(),
             noise_and_texture_enabled: false,
         }
     }
@@ -89,6 +95,8 @@ impl OwnedKeyFixture {
             raised_limits: self.raised_limits.as_ref(),
             manifest_sha256: self.manifest_sha256.as_deref(),
             font_state: &self.font_state,
+            emoji: &self.emoji,
+            font_dirs: &self.font_dirs,
             noise_and_texture_enabled: self.noise_and_texture_enabled,
         };
         list_request_key(&input)
@@ -331,6 +339,58 @@ fn list_key_must_miss_on_font_state() {
 }
 
 #[test]
+fn list_key_must_miss_on_emoji_source_and_font_dirs() {
+    let file = |name: &str| EmojiSource::FontFile(PathBuf::from(name));
+    assert_must_miss("emoji", |f| f.emoji = EmojiSource::Noto);
+    assert_must_miss("emoji file", |f| f.emoji = file("a.ttf"));
+    let with_file = |name| {
+        let mut fixture = OwnedKeyFixture::base();
+        fixture.emoji = file(name);
+        fixture.key()
+    };
+    assert_ne!(with_file("a.ttf"), with_file("b.ttf"));
+    assert_must_miss("font_dirs", |f| f.font_dirs = vec![PathBuf::from("fonts")]);
+}
+
+#[test]
+fn a_request_without_an_emoji_source_takes_the_one_of_the_engine() {
+    let peeked = crate::linker::PeekedManifestSnapshot {
+        manifest_precondition: crate::ir::FilePrecondition::Absent,
+        manifest_sha256: None,
+        effective_limits: DesignLimits::default(),
+        raised_limits: None,
+    };
+    let base = OwnedKeyFixture::base();
+    let key = |of_engine: EmojiSource, of_request: Option<EmojiSource>| {
+        let config = DesignEngineConfig {
+            emoji: of_engine,
+            ..DesignEngineConfig::default()
+        };
+        let request = RenderRequest {
+            emoji: of_request,
+            ..base.request.clone()
+        };
+        let identity = &base.program_identity;
+        list_request_key(&ListKeyInput::from_peeked(
+            identity,
+            &base.file,
+            None,
+            &request,
+            &peeked,
+            base.budget_cap,
+            &base.font_state,
+            &config,
+        ))
+    };
+    let (auto, noto) = (EmojiSource::Auto, EmojiSource::Noto);
+    assert_eq!(
+        key(noto.clone(), None),
+        key(auto.clone(), Some(noto.clone()))
+    );
+    assert_ne!(key(noto, None), key(auto, None));
+}
+
+#[test]
 fn list_key_must_miss_on_noise_and_texture_switch() {
     assert_must_miss("noise_and_texture_enabled", |f| {
         f.noise_and_texture_enabled = true;
@@ -426,6 +486,11 @@ fn list_key_from_peeked_matches_explicit_input() {
         effective_limits: base.limits,
         raised_limits: base.raised_limits.clone(),
     };
+    let config = DesignEngineConfig {
+        emoji: base.emoji.clone(),
+        font_dirs: base.font_dirs.clone(),
+        ..DesignEngineConfig::default()
+    };
     let from_peeked = ListKeyInput::from_peeked(
         &base.program_identity,
         &base.file,
@@ -434,6 +499,7 @@ fn list_key_from_peeked_matches_explicit_input() {
         &peeked,
         base.budget_cap,
         &base.font_state,
+        &config,
     );
     let explicit = ListKeyInput {
         compiler_version: crate::engine::cache::COMPILER_VERSION,
@@ -448,6 +514,8 @@ fn list_key_from_peeked_matches_explicit_input() {
         raised_limits: base.raised_limits.as_ref(),
         manifest_sha256: base.manifest_sha256.as_deref(),
         font_state: &base.font_state,
+        emoji: &base.emoji,
+        font_dirs: &base.font_dirs,
         noise_and_texture_enabled: crate::raster::exact::noise_field::noise_and_texture_enabled(),
     };
     assert_eq!(list_request_key(&from_peeked), list_request_key(&explicit));

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::assets::normalize_asset_hash;
 use crate::engine::cache::deps::Dependency;
@@ -10,7 +11,7 @@ use crate::engine::cache::list_entry::{
 };
 use crate::error::DesignError;
 use crate::ir::{
-    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, NodeCrumb, NodeId,
+    AssetStore, CapabilityDiagnostic, CompiledFigArtifact, EmojiSource, NodeCrumb, NodeId,
     ResolvedRenderBackend, SourceSpan,
 };
 use crate::kiwi::convert::StoredImage;
@@ -18,7 +19,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::codec::{ListEncodeError, Writer, encode_list, encode_nodes};
 use crate::raster::display_list::{DisplayList, NodeNotes};
 use crate::raster::frame::{FrameHead, FrameTap};
-use crate::text_icons::emoji::installed_emoji_fingerprint;
+use crate::text_icons::emoji::emoji_fingerprint;
 
 #[derive(Debug)]
 pub(in crate::engine) enum EntryCaptureError {
@@ -103,6 +104,9 @@ pub(super) struct EntryTap<'a> {
     pub(super) metadata: RequestMemoryBudget,
     pub(super) assets: &'a AssetStore,
     pub(super) collect_images: bool,
+    pub(super) emoji: &'a EmojiSource,
+    pub(super) font_dirs: &'a [PathBuf],
+    pub(super) budget: &'a RequestMemoryBudget,
     pub(super) captured: Option<Result<CapturedFrame, EntryCaptureError>>,
 }
 
@@ -143,7 +147,7 @@ impl FrameTap for EntryTap<'_> {
                 let images = collect_stored_images(self.assets, image_names)?;
                 let emoji_fonts = if list.uses_emoji_fonts() {
                     Some(
-                        installed_emoji_fingerprint()
+                        emoji_fingerprint(self.emoji, self.font_dirs, self.budget)
                             .map_err(EntryCaptureError::EmojiFingerprint)?,
                     )
                 } else {

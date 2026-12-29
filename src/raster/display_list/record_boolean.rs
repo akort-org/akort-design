@@ -33,8 +33,61 @@ pub(crate) fn record_boolean_expr(
     abs_origin: (f32, f32),
 ) -> DesignResult<Option<BooleanId>> {
     match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
-        BuiltExpr::Expr(expr) => ctx.builder.push_boolean(expr).map(Some),
+        BuiltExpr::Expr(expr) => ctx
+            .builder
+            .push_boolean_at(expr, [world_ts.m02, world_ts.m12])
+            .map(Some),
         BuiltExpr::Empty | BuiltExpr::NoChildren => Ok(None),
+    }
+}
+
+/// Resolves the closed node-local outline path of a `BooleanOperation` at its drawn scene scale for `GLASS`.
+pub(crate) fn boolean_outline_path(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    children: &[(OccurrenceId, NodeId)],
+    world_ts: Transform2D,
+    abs_origin: (f32, f32),
+    w: f32,
+    h: f32,
+) -> DesignResult<Option<(super::PathId, PathFillRule)>> {
+    match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
+        BuiltExpr::Expr(expr) => {
+            let bool_id = ctx.builder.push_boolean(expr)?;
+            match glass_outline(ctx, bool_id, world_ts) {
+                Ok(Some(path)) => Ok(Some((ctx.push_skia_path(&path)?, PathFillRule::NonZero))),
+                Ok(None) => {
+                    ctx.emit_diag(
+                        "GlassEffectApproximated",
+                        node.id.as_str(),
+                        "glass effect skipped on Boolean whose outline resolved empty".to_owned(),
+                    )?;
+                    Ok(None)
+                }
+                Err(problem) => {
+                    ctx.emit_diag(
+                        "GlassEffectApproximated",
+                        node.id.as_str(),
+                        format!("glass effect skipped on Boolean whose outline could not be built: {problem}"),
+                    )?;
+                    Ok(None)
+                }
+            }
+        }
+        BuiltExpr::Empty => Ok(None),
+        BuiltExpr::NoChildren => {
+            let path = match node.vector.as_ref() {
+                Some(vector) => ctx
+                    .build_vector_path_for_node(&vector.path_commands, node.id.as_str())?
+                    .and_then(|p| scale_vector_path_for_node(node, p, w, h)),
+                None => None,
+            };
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let rule = PathFillRule::from_skia(resolve_fill_rule(node));
+            Ok(Some((ctx.push_skia_path(&path)?, rule)))
+        }
     }
 }
 
@@ -204,7 +257,9 @@ pub(crate) fn record_boolean_operation(
     h: f32,
 ) -> DesignResult<()> {
     let bool_id = match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
-        BuiltExpr::Expr(expr) => ctx.builder.push_boolean(expr)?,
+        BuiltExpr::Expr(expr) => ctx
+            .builder
+            .push_boolean_at(expr, [world_ts.m02, world_ts.m12])?,
         BuiltExpr::Empty => return ctx.collect_node_paint_diagnostics(node, true, true),
         BuiltExpr::NoChildren => return record_vector_fallback(ctx, node, world_ts, w, h),
     };
@@ -289,6 +344,22 @@ fn report_approximate(
 ) -> DesignResult<()> {
     let msg = format!("the stroke in or around this Boolean is approximated: {problem}");
     ctx.emit_diag("BooleanStrokeApproximation", node.id.as_str(), msg)
+}
+
+/// Solves the Boolean outline at scene scale so tiny local edges under large transforms are not welded away, then maps back to local space.
+fn glass_outline(
+    ctx: &RecordContext<'_>,
+    id: BooleanId,
+    world_ts: Transform2D,
+) -> Result<Option<Path>, &'static str> {
+    let to_scene = transform2d_to_affine(world_ts);
+    if to_scene.determinant() == 0.0 {
+        return Ok(None);
+    }
+    let expr = ctx.builder.boolean(id).ok_or("it was not recorded")?;
+    let shape = shape_of(ctx, expr, Affine::IDENTITY).ok_or("the outline of a part is broken")?;
+    let outline = outline_of(&shape)?;
+    Ok(outline.and_then(|outline| skia_path(&outline, to_scene.inverse())))
 }
 
 /// The outline of a Boolean in the space of its layer, which its strokes follow.
@@ -465,6 +536,8 @@ pub(crate) mod test_support {
             cosmic_shaper: None,
             limits: DesignLimits::default(),
             budget: RequestMemoryBudget::new(4 * 1024 * 1024),
+            emoji: crate::ir::EmojiSource::Auto,
+            font_dirs: &[],
         };
         let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 200.0, 200.0], None).unwrap();
         record(&mut ctx).unwrap();

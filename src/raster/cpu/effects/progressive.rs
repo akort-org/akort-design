@@ -84,7 +84,7 @@ fn finish_pass_means(sums: &[[u16; 4]], dst: &mut [[u8; 4]]) {
 }
 
 impl CpuTinySkiaBackend<'_> {
-    fn budget_overflow_err(&self) -> DesignError {
+    pub(super) fn budget_overflow_err(&self) -> DesignError {
         DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,
@@ -379,7 +379,16 @@ impl CpuTinySkiaBackend<'_> {
             let selection = BackdropSelection::Progressive {
                 any_sharp: axis.box_needs_sharp(edges),
             };
-            self.redrawn(dl, view, blur, glass, below, [lattice, lattice], selection)?
+            self.redrawn(
+                dl,
+                view,
+                blur,
+                glass,
+                below,
+                [lattice, lattice],
+                None,
+                selection,
+            )?
         };
         let rendered = match redrawn {
             Some(redrawn) => Some(self.progressive_bg_redrawn(
@@ -637,11 +646,9 @@ impl CpuTinySkiaBackend<'_> {
     ) -> DesignResult<Option<(Pixmap, MemoryReservation)>> {
         let view = surfaces.view();
         let corner = view.frame.texel();
-        let (width, height) = surfaces.size();
-        let held = [
-            corner[0]..corner[0].saturating_add_unsigned(width),
-            corner[1]..corner[1].saturating_add_unsigned(height),
-        ];
+        let Some(held) = super::backdrop::seen_surfaces_held(surfaces, scratch) else {
+            return Ok(None);
+        };
         let _coords_res = self.reserve_checked(ProgressiveTable::canvas_samples_bytes(axes))?;
         let (coords, mut reads) = ProgressiveTable::canvas_samples(axis, axes, &held);
         if sharp_grid.any_sharp {

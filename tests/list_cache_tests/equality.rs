@@ -75,6 +75,89 @@ fn equal_glass_noise_and_texture() {
     );
 }
 
+const NEWER_LOOKS: &str = r##"design "newer" version=1 {
+  page "Home" id="p.home" {
+    rect "Back" id="back" x=0 y=0 w=360 h=300 { fill linear(#2563eb 0, #f59e0b 1) }
+    ellipse "Round glass" id="glass.round" x=10 y=10 w=70 h=60 fill=#ffffff20 {
+      glass depth=12 refraction=0.8 light=0.6 angle=45 dispersion=0.5 frost=4
+      shadow x=4 y=6 blur=8 spread=0 color=#00000080
+    }
+    star "Star glass" id="glass.star" x=90 y=10 w=80 h=80 fill=#ffffff20 {
+      glass depth=10 refraction=0.7 light=0.5 frost=2
+    }
+    boolean "Boolean glass" id="glass.bool" x=180 y=10 w=60 h=60 op=union fill=#ffffff20 {
+      glass depth=10 refraction=0.7 light=0.5 frost=2
+      rect "a" id="glass.bool.a" x=0 y=0 w=40 h=40
+      ellipse "b" id="glass.bool.b" x=15 y=15 w=40 h=40
+    }
+    rect "Ring" id="ring" x=260 y=16 w=70 h=50 radius=12 {
+      stroke #111827 weight=5 align=inside
+      shadow x=3 y=5 blur=6 spread=4 color=#000000a0
+    }
+    rect "Fading" id="fading" x=10 y=100 w=70 h=50 radius=8 {
+      fill linear(#ef4444 0, #ef444400 1)
+      fill radial(#22c55e 0, #22c55e00 1)
+      shadow x=4 y=8 blur=10 spread=0 color=#000000c0
+    }
+    frame "Clipped blur" id="clip.blur" x=100 y=100 w=80 h=60 radius=16 clip=true fill=#ffffff30 {
+      backdrop-blur 8
+      shadow x=0 y=6 blur=8 spread=0 color=#00000080
+      rect "In" id="clip.blur.in" x=40 y=30 w=60 h=50 fill=#9333ea80
+    }
+    rect "Waves" id="waves" x=200 y=100 w=90 h=50 {
+      stroke #111827 weight=4 align=center
+      dynamic-stroke frequency=0.3 wiggle=0.8 smoothen=0.5 seed=7
+    }
+    rect "Widths" id="widths" x=200 y=180 w=90 h=50 {
+      stroke #111827 weight=8 align=center
+      width-point 0 ascent=0.2 descent=0.2
+      width-point 1 ascent=1 descent=1
+    }
+    rect "Turned blur" id="blur.turned" x=20 y=180 w=80 h=60 rotation=30 fill=#ffffff30 {
+      backdrop-blur 12 start-radius=0 start=[0.5, 0] end=[0.5, 1]
+    }
+    ellipse "Grain" id="grain" x=120 y=190 w=60 h=60 fill=#ffffff {
+      noise multi size=[2, 2] density=0.7 opacity=0.8
+      texture size=[3, 3] radius=5
+    }
+  }
+}
+"##;
+
+#[test]
+fn equal_newer_looks_of_figma() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    write_file(dir.path(), "newer.akdesign", NEWER_LOOKS.as_bytes());
+    let mut tally = Tally::default();
+    for target in [
+        None,
+        Some("glass.round"),
+        Some("glass.star"),
+        Some("glass.bool"),
+        Some("ring"),
+        Some("fading"),
+        Some("clip.blur"),
+        Some("waves"),
+        Some("widths"),
+        Some("blur.turned"),
+        Some("grain"),
+    ] {
+        let result = tally.case(
+            target.unwrap_or("page"),
+            dir.path(),
+            "newer.akdesign",
+            target,
+            &RenderRequest::default(),
+        );
+        for diag in result.iter().flat_map(|r| &r.output.diagnostics) {
+            if diag.code.contains("Unsupported") || diag.message.contains("skipped") {
+                tally.fail(format!("{target:?} is not exercised: {}", diag.message));
+            }
+        }
+    }
+    tally.finish("newer looks");
+}
+
 #[test]
 fn equal_clips_masks_and_booleans() {
     check_targets(

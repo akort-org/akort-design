@@ -1,14 +1,15 @@
 //! The key of a render request in the display-list cache.
 
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::engine::RenderRequest;
 use crate::engine::cache::COMPILER_VERSION;
+use crate::engine::{DesignEngineConfig, RenderRequest};
 use crate::ir::{
-    BlurKernel, BlurLook, CapabilityDiagnostic, ColorRgba, FigmaRounding, RenderBackend,
-    ThemeOverlay, VariableValue, ViewportSpec,
+    BlurKernel, BlurLook, CapabilityDiagnostic, ColorRgba, EmojiSource, FigmaRounding,
+    RenderBackend, ThemeOverlay, VariableValue, ViewportSpec,
 };
 use crate::limits::DesignLimits;
 use crate::linker::PeekedManifestSnapshot;
@@ -35,11 +36,16 @@ pub(crate) struct ListKeyInput<'a> {
     pub(crate) raised_limits: Option<&'a CapabilityDiagnostic>,
     pub(crate) manifest_sha256: Option<&'a str>,
     pub(crate) font_state: &'a FontState,
+    /// What the request asks for, or else the engine.
+    pub(crate) emoji: &'a EmojiSource,
+    /// Extra directories of the engine, which diagnostics name.
+    pub(crate) font_dirs: &'a [PathBuf],
     pub(crate) noise_and_texture_enabled: bool,
 }
 
 impl<'a> ListKeyInput<'a> {
     /// Populates build constants, manifest snapshot fields, and the active noise/texture switch.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_peeked(
         program_identity: &'a [u8; 32],
         file: &'a str,
@@ -48,6 +54,7 @@ impl<'a> ListKeyInput<'a> {
         peeked: &'a PeekedManifestSnapshot,
         budget_cap: usize,
         font_state: &'a FontState,
+        config: &'a DesignEngineConfig,
     ) -> Self {
         Self {
             compiler_version: COMPILER_VERSION,
@@ -62,6 +69,8 @@ impl<'a> ListKeyInput<'a> {
             raised_limits: peeked.raised_limits.as_ref(),
             manifest_sha256: peeked.manifest_sha256.as_deref(),
             font_state,
+            emoji: request.emoji.as_ref().unwrap_or(&config.emoji),
+            font_dirs: &config.font_dirs,
             noise_and_texture_enabled: noise_and_texture_enabled(),
         }
     }
@@ -293,6 +302,7 @@ impl KeyHasher {
             backend,
             rounding,
             look,
+            emoji: _, // `ListKeyInput::emoji` holds the one in effect.
             list_cache: _,
         } = req;
         self.opt(overlay.as_ref(), Self::theme_overlay);
@@ -396,6 +406,24 @@ impl KeyHasher {
         self.str(digest);
     }
 
+    fn path(&mut self, path: &Path) {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        self.usize(bytes.len());
+        self.0.update(bytes);
+    }
+
+    fn emoji(&mut self, source: &EmojiSource) {
+        match source {
+            EmojiSource::Auto => self.u8(0),
+            EmojiSource::Apple => self.u8(1),
+            EmojiSource::Noto => self.u8(2),
+            EmojiSource::FontFile(path) => {
+                self.u8(3);
+                self.path(path);
+            }
+        }
+    }
+
     fn finish(self) -> [u8; 32] {
         self.0.finalize().into()
     }
@@ -416,6 +444,8 @@ pub(crate) fn list_request_key(input: &ListKeyInput<'_>) -> [u8; 32] {
         raised_limits,
         manifest_sha256,
         font_state,
+        emoji,
+        font_dirs,
         noise_and_texture_enabled,
     } = input;
 
@@ -432,6 +462,11 @@ pub(crate) fn list_request_key(input: &ListKeyInput<'_>) -> [u8; 32] {
     h.opt(*raised_limits, KeyHasher::diagnostic);
     h.opt(*manifest_sha256, KeyHasher::str);
     h.font_state(font_state);
+    h.emoji(emoji);
+    h.usize(font_dirs.len());
+    for dir in *font_dirs {
+        h.path(dir);
+    }
     h.bool(*noise_and_texture_enabled);
     h.finish()
 }

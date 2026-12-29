@@ -46,8 +46,8 @@ pub(crate) use absent::{
     absent_records, absent_style, absent_token, file_id, is_absent, is_file_reference, was_imported,
 };
 pub use backend::{
-    BlurKernel, BlurLook, FigmaRounding, RenderBackend, RenderSettings, ResolvedRenderBackend,
-    cpu_approximation_diag, gpu_fallback_diag,
+    BlurKernel, BlurLook, EmojiSource, FigmaRounding, RenderBackend, RenderSettings,
+    ResolvedRenderBackend, cpu_approximation_diag, gpu_fallback_diag,
 };
 pub use binding::*;
 pub use code_connect::*;

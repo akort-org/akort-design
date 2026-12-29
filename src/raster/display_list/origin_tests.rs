@@ -1,9 +1,12 @@
 //! A node is recorded relative to the whole-pixel origin of its crop, wherever it lies on the page.
 use super::record_boolean::test_support::{node, solid};
 use super::*;
-use crate::ir::{AkDesignDocument, BooleanOp, LayoutBox, NodeKind, NodeRecord, ResolvedView};
+use crate::ir::{
+    AkDesignDocument, BooleanOp, LayoutBox, NodeKind, NodeRecord, OccurrenceId, ResolvedView,
+};
 use crate::layout::resolve_root_occurrence;
 use crate::limits::DesignLimits;
+use crate::raster::transforms::StandaloneTarget;
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
 
 /// Records the first node as an export whose crop starts at the origin of that node.
@@ -23,6 +26,8 @@ pub(super) fn record_export(nodes: Vec<NodeRecord>, resolved: &ResolvedView) -> 
         cosmic_shaper: None,
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(4 * 1024 * 1024),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let target = StandaloneTarget {
         occ: resolve_root_occurrence(&doc, resolved, &root).unwrap(),

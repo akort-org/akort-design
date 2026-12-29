@@ -59,11 +59,11 @@ pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
                 }
         });
     let commit = if let Some(r) = cmd.root.as_deref() {
-        run_import_with_root(Path::new(r), fig, out, split, cmd.engine_config())?
+        run_import_with_root(Path::new(r), fig, out, split, cmd.engine_config()?)?
     } else if split {
         let dir = out.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&dir)?;
-        let engine = DesignEngine::with_config(&dir, cmd.engine_config())?;
+        let engine = DesignEngine::with_config(&dir, cmd.engine_config()?)?;
         match try_rel_inside(&dir, Path::new(fig)) {
             Some(rel) => engine.split_import(&rel)?,
             None => import_external(&engine, Path::new(fig), &request_budget(&engine)?, None)?,
@@ -76,7 +76,7 @@ pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
             .unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let stem = derive_stem(out_p.file_name().and_then(|s| s.to_str()), fig)?;
-        let engine = DesignEngine::with_config(dir, cmd.engine_config())?;
+        let engine = DesignEngine::with_config(dir, cmd.engine_config()?)?;
         match try_rel_inside(dir, Path::new(fig)) {
             Some(rel) => engine.import(&rel, &stem)?,
             None => import_external(

@@ -9,10 +9,11 @@ mod svg_images;
 
 pub(crate) use effects::TextureSourceMemo;
 #[cfg(feature = "gpu")]
-pub(crate) use effects::{aligned_texture_source_box, texture_export_disp_mat};
+pub(crate) use effects::{aligned_texture_source_box, texture_canvas_disp_mat};
 #[cfg(feature = "gpu")]
 pub(crate) use images::ImagePaint;
 pub(crate) use images::ImageVariant;
+pub(in crate::raster) use images::image_placement;
 #[cfg(all(test, feature = "gpu"))]
 pub(crate) use images::test_assets;
 #[cfg(feature = "gpu")]
@@ -91,6 +92,13 @@ impl ReplayView {
         let viewport = self.canvas_viewport();
         let canvas_ts = CanvasTransform::new(viewport, scene_ts, self.frame.texel());
         canvas_ts.on_page(viewport, self.page_origin)
+    }
+
+    /// Like [`Self::place`], anchoring f32 page rounding at `anchor` for Boolean operands.
+    fn place_anchored(&self, scene_ts: Transform2D, anchor: Option<[f32; 2]>) -> CanvasTransform {
+        let viewport = self.canvas_viewport();
+        let canvas_ts = CanvasTransform::new(viewport, scene_ts, self.frame.texel());
+        canvas_ts.on_page_anchored(viewport, self.page_origin, anchor)
     }
 
     fn canvas_ts(&self, scene_ts: Transform2D) -> Transform {

@@ -948,6 +948,8 @@ fn letters_cast_the_shadow_of_a_text() {
         cosmic_shaper: Some(&shaper),
         limits: DesignLimits::default(),
         budget: RequestMemoryBudget::new(64 * 1024 * 1024),
+        emoji: crate::ir::EmojiSource::Auto,
+        font_dirs: &[],
     };
     let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 200.0, 200.0], None).unwrap();
     let (occ, id) = (OccurrenceId::new("root"), NodeId::new("root"));
@@ -970,3 +972,5 @@ fn letters_cast_the_shadow_of_a_text() {
 
 #[path = "closed_form_blur_tests.rs"]
 mod blurs;
+#[path = "closed_form_chip_tests.rs"]
+mod chips;

@@ -26,7 +26,7 @@ impl BlurredGroup {
         let [x, y] = self.page_shift;
         let cmd = ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
             opacity: self.opacity,
-            blend_mode: BlendMode::Normal,
+            blend_mode: BlendMode::PassThrough,
             layer_blur_radius: Some(self.radius),
             bg_blurs: self.bg_blurs,
             bounds_hint: (self.page_bounds)
@@ -60,7 +60,7 @@ pub(super) fn close_blurred_group(
 }
 
 /// Whether a command blends with what lies below the first one, or blurs it.
-fn needs_backdrop(commands: &[PaintCmd]) -> bool {
+pub(super) fn needs_backdrop(commands: &[PaintCmd]) -> bool {
     // Layers that start empty.
     let mut open = 0_usize;
     commands.iter().any(|cmd| {

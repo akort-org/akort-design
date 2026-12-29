@@ -303,21 +303,30 @@
 //! compilation use [`DesignEngine::compile_to_fig_reported`], because
 //! [`DesignEngine::compile_to_fig`] returns the artifact alone.
 //!
-//! # Fonts and `OPENPENCIL_FONT_DIRS`
+//! # Fonts, `--font-dir`, `OPENPENCIL_FONT_DIRS`, and Color Emoji
 //!
 //! Two font families (`Inter` and `JetBrains Mono`) and 105 Lucide SVG icons
 //! are embedded in the crate so headless rendering works with zero external
 //! assets. On non-`wasm32` targets, [`DesignEngine`] initializes
-//! [`text_icons::CosmicTextShaper::with_font_dirs`], which inspects the
-//! `OPENPENCIL_FONT_DIRS` environment variable (`PATH`-separated directories,
-//! scanned recursively up to depth 16 for `.ttf`, `.otf`, `.ttc`, and `.otc`
-//! files, up to 512 MiB total, and also consulted for color emoji fonts):
+//! [`text_icons::CosmicTextShaper::with_extra_font_dirs`], which searches
+//! [`DesignEngineConfig::font_dirs`] first and then the `OPENPENCIL_FONT_DIRS`
+//! environment variable (`PATH`-separated directories, scanned recursively up
+//! to depth 16 for `.ttf`, `.otf`, `.ttc`, and `.otc` files, up to 512 MiB
+//! total, and also consulted for color emoji fonts):
 //!
 //! - A loaded font whose family matches a built-in face replaces that built-in
 //!   face and records a `BuiltInFontReplaced` diagnostic.
 //! - Byte-identical copies of embedded fonts are skipped without diagnostics.
 //! - Missing directories, unreadable files, or invalid font binaries emit
 //!   `FontDirUnusable` diagnostics while remaining valid fonts still load.
+//!
+//! Color emoji font selection is controlled by [`EmojiSource`] on
+//! [`DesignEngineConfig::emoji`] (and optionally overridden per render on
+//! [`RenderRequest::emoji`]): `Auto` (Apple Color Emoji, Noto Color Emoji, then
+//! other installed color fonts), `Apple`, `Noto`, or `FontFile(PathBuf)`.
+//! Missing or unsupported glyphs emit explicit diagnostics without silent
+//! substitution, and rendering with a non-Apple emoji font emits a once-per-run
+//! `EmojiFontNotFigma` diagnostic.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -374,7 +383,7 @@ pub use crate::engine::{
 pub use crate::error::{DesignError, DesignResult, ErrorCode};
 pub use crate::fs::JailedFs;
 pub use crate::ir::{
-    AkDesignDocument, CompiledFigArtifact, DiffOptions, DiffReport, NodeId, ParseMode,
+    AkDesignDocument, CompiledFigArtifact, DiffOptions, DiffReport, EmojiSource, NodeId, ParseMode,
     ParsedModule, PixelDiffReport, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
     ViewportSpec,
 };

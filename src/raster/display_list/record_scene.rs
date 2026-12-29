@@ -33,6 +33,7 @@ mod child_boxes;
 mod clip_reach;
 mod closed_form;
 mod cutouts;
+mod fading;
 mod fills;
 mod glass;
 mod isolation;
@@ -45,7 +46,7 @@ mod undrawn;
 
 use blurred_group::{BlurredGroup, close_blurred_group};
 pub(super) use child_boxes::is_rect;
-use child_boxes::{least_gap, lone_child, shows_children};
+use child_boxes::{has_clipped_children, least_gap, lone_child, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;
 use closed_form::{
@@ -59,13 +60,13 @@ use glass::{
     settle_content_blurs,
 };
 use isolation::{fade_single_draw, isolates_node, isolates_round_clip, may_draw_once, plain_layer};
-pub(crate) use masks::{drawn_mask, effective_mask_kind, is_blank_mask};
+pub(crate) use masks::{drawn_mask, drawn_mask_extras, effective_mask_kind, is_blank_mask};
 use shadows::{
     PaintedCaster, ShadowBody, blends_shadows, empty_source, has_visible_effect, has_visible_fill,
     is_container, is_unclipped_frame, mark_layered, painted_caster, push_drop_shadows,
     push_inner_shadows, record_node_strokes, report_gaussian, report_inner_shadows_of_lines,
     settle_lone_shadows, settle_shadows, settle_shadows_in_strokes, settle_stroked_shadows,
-    shadow_body, shadow_source, stroked_cutout,
+    shadow_body, shadow_source, stroked_cutout, uses_parent_only_closed_form,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -73,11 +74,8 @@ pub(super) use underlay::record_underlay;
 use undrawn::report_undrawn;
 pub(crate) use undrawn::undrawn_strokes;
 
-/// Reported by the SVG export, which cuts with the outline alone.
-pub(crate) const STROKED_MASK_IGNORED: (&str, &str) = (
-    "VectorMaskStrokeIgnored",
-    "this vector mask also cuts with its strokes, shadows and blur, which the SVG leaves out",
-);
+/// Code reported by the SVG export when a vector mask cuts with extras beyond its plain outline.
+pub(crate) const VECTOR_MASK_EXTRAS_IGNORED_CODE: &str = "VectorMaskStrokeIgnored";
 /// Diagnostics of the outline masks on groups, as code and message; the SVG export emits them too.
 pub(crate) const EMPTY_OUTLINE_MASK: (&str, &str) = (
     "EmptyOutlineMask",
@@ -499,7 +497,7 @@ fn record_layers_and_content(
 
     let mut shape = ShapePath::build(ctx, node, frame.w, frame.h)?;
     let (mut bg_blurs, mut bg_progs) = collect_background_blurs(ctx, node, &mut shape, frame)?;
-    let glasses = collect_glass_effects(ctx, node, &mut shape, frame)?;
+    let glasses = collect_glass_effects(ctx, node, &occ.children, &mut shape, frame)?;
     let has_layer_compositing = layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4;
     let opacity = node.opacity.clamp(0.0, 1.0);
     // Children are stored in page space; `move_page_bounds` moves the bounds of a layer to the scene.
@@ -631,6 +629,8 @@ fn shown_content(
 ) -> Content {
     if !shows_children(ctx, occ) {
         Content::NoneShown
+    } else if has_clipped_children(ctx, occ, frame) {
+        Content::ClippedChildren
     } else if is_within {
         Content::WithinOutline(least_gap(ctx, occ, frame))
     } else {
@@ -649,8 +649,9 @@ fn record_node_content(
     let surface_effects = noise::collect_surface_effects(ctx, node, frame)?;
     if node.kind == NodeKind::BooleanOperation {
         noise::open_surface_effects(ctx, &surface_effects)?;
+        let layer_start = ctx.builder.commands.len();
         record_boolean_operation(ctx, node, &occ.children, world_ts, frame.abs_origin, w, h)?;
-        noise::close_surface_effects(ctx, &surface_effects)?;
+        noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
         return Ok(());
     }
 
@@ -672,13 +673,33 @@ fn record_node_content(
             fill_rule,
             transform: world_ts,
         });
-        let mut cutouts = child_cutouts(ctx, occ, frame, body, &mut shape)?;
+        let parent_only = (body == ShadowBody::ShapeAndContent
+            && has_clipped_children(ctx, occ, frame))
+        .then_some((size, world_ts));
+        let needs_child_cutouts = parent_only.is_none_or(|(size, ts)| {
+            node.effects.iter().any(|effect| {
+                effect.visible
+                    && matches!(
+                        effect.kind,
+                        EffectKind::DropShadow {
+                            show_shadow_behind_node: false,
+                            ..
+                        }
+                    )
+                    && !uses_parent_only_closed_form(node, size, ts, effect)
+            })
+        });
+        let mut cutouts = if needs_child_cutouts {
+            child_cutouts(ctx, occ, frame, body, &mut shape)?
+        } else {
+            Vec::new()
+        };
         cutouts.extend(own);
         let blends = !node.clips_content && !occ.children.is_empty() && blends_shadows(node);
         if blends {
             ctx.builder.push_cmd(plain_layer())?;
         }
-        shadows = push_drop_shadows(ctx, node, source, &cutouts)?;
+        shadows = push_drop_shadows(ctx, node, source, &cutouts, parent_only)?;
         if blends {
             ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
         }
@@ -734,7 +755,7 @@ fn record_node_content(
                 &ctx.budget,
             )?)
     {
-        mark_in_round_clip(ctx, children_start);
+        mark_in_round_clip(ctx, (node, frame), children_start);
         if isolates_round_clip(ctx, occ) {
             ctx.builder
                 .enclose_commands(layer_start, plain_layer(), PaintCmd::PopIsolatedLayer)?;
@@ -760,18 +781,23 @@ fn record_node_content(
         shadows.extend(push_inner_shadows(ctx, node, source)?);
     }
     if shadows.is_empty() {
-        noise::close_surface_effects(ctx, &surface_effects)?;
+        noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
         return Ok(());
     }
     let own_shape = match body {
         ShadowBody::Shape | ShadowBody::ShapeAndContent => shape.effect_source(ctx, world_ts)?,
         ShadowBody::Content => None,
     };
+    let fading_own = if drop_shadows > 0 {
+        fading::clone_fading_shape(ctx, node, own_shape, (size, world_ts))?
+    } else {
+        own_shape
+    };
     if let Some(caster) = caster
         && (drop_shadows > 0 || falls_into_strokes)
     {
         let fill = match caster {
-            PaintedCaster::ShapeAndStrokes(_) => own_shape,
+            PaintedCaster::ShapeAndStrokes(_) => fading_own,
             PaintedCaster::Strokes(_) => None,
         };
         let source =
@@ -784,8 +810,8 @@ fn record_node_content(
         let inner = shadows.split_off(drop_shadows);
         settle_stroked_shadows(ctx, node, caster, source, (size, world_ts), &shadows)?;
         if falls_into_strokes {
-            settle_shadows_in_strokes(ctx, node, source, &inner)?;
-            noise::close_surface_effects(ctx, &surface_effects)?;
+            settle_shadows_in_strokes(ctx, node, caster, source, (size, world_ts), &inner)?;
+            noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
             return Ok(());
         }
         shadows = inner;
@@ -794,8 +820,13 @@ fn record_node_content(
         (own_shape, Content::NoneShown)
     } else {
         let content = content_start..ctx.builder.commands.len();
-        let source =
-            record_silhouette(ctx, node, own_shape, content.clone(), SilhouetteUse::Shadow)?;
+        let source = record_silhouette(
+            ctx,
+            node,
+            fading_own,
+            content.clone(),
+            SilhouetteUse::Shadow,
+        )?;
         if let (None, Some(found)) = (own_shape, source)
             && is_container(node)
             // Open: no golden shows a frame that clips.
@@ -817,15 +848,23 @@ fn record_node_content(
             let others = usize::from(own_shape.is_some()) + strokes.count();
             mark_layered(ctx, content, others, &shadows);
         }
-        let shown = shown_content(ctx, occ, frame, source == own_shape);
+        let shown = shown_content(ctx, occ, frame, source == fading_own);
         (source, shown)
     };
     let source = match source {
         Some(source) => source,
         None => empty_source(ctx, world_ts)?,
     };
-    settle_shadows(ctx, node, source, size, content, &shadows)?;
-    noise::close_surface_effects(ctx, &surface_effects)?;
+    settle_shadows(
+        ctx,
+        node,
+        source,
+        own_shape,
+        (size, world_ts),
+        content,
+        &shadows,
+    )?;
+    noise::close_surface_effects(ctx, node, layer_start, &surface_effects)?;
     Ok(())
 }
 

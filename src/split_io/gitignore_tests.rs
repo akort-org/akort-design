@@ -180,7 +180,9 @@ impl Git {
             .expect("git check-ignore");
         let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
         let found: Vec<Option<Verdict>> = fields
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|line| match line[2] {
                 b"" => None,
                 pattern if pattern.starts_with(b"!") => Some(Verdict::Negate),

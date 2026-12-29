@@ -269,6 +269,32 @@ Wall time of a whole `akort-design render` process, including its start and the 
 
 A hit saves the decoding and layout of the design, so it pays off for large files. Starting the GPU and drawing the pixels take as long as before; for the other three screens a GPU hit is no faster within the noise of the measurement.
 
+## Profiling and Benchmarks
+
+`render` (and `export`), `inspect-at`, `check`, and `build` (and `compile`) accept `--profile` and `--trace-out <path.json>`:
+
+```bash
+# Print the stage and paint-op waterfall (plus any GPU pass timings and notes on stderr)
+akort-design render design.fig --profile -o screen.png
+
+# Write a Chrome trace without printing the waterfall (open in ui.perfetto.dev)
+akort-design render design.fig --trace-out trace.json -o screen.png
+
+# Include the structured `profile` report in `--json` output (unchanged without `--profile`)
+akort-design render design.fig --profile --json -o screen.png
+```
+
+- **`--profile`** prints a breakdown of wall time by stage, paint op, GPU passes (when the adapter supports timestamp queries), counters, cache outcome, and notes on stderr; with `--json`, it attaches the `profile` object to the JSON response.
+- **`--trace-out <path.json>`** collects the same events and writes a Chrome Trace Event file for `ui.perfetto.dev` without printing the waterfall or altering `--json` output unless `--profile` is also passed.
+- **Rust library API:** call `DesignEngine::set_profiling(true)` before rendering, inspecting, checking, or compiling, then retrieve the `ProfileReport` with `DesignEngine::take_last_profile()`.
+- **Sampling profilers:** build with `cargo build --profile profiling --locked` (release optimizations with debug symbols) and run under `perf` or `samply`.
+- **Repeatable benchmarks:** `scripts/bench.py` runs cold and warm cache measurements across GPU and CPU in isolated temporary copies and supports saving and diffing runs:
+
+```bash
+python3 scripts/bench.py --save before.json
+python3 scripts/bench.py --compare before.json after.json
+```
+
 ## Inspecting a Rendered Pixel (`inspect-at`)
 
 ```text

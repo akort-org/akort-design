@@ -21,7 +21,7 @@ Toolchain and build status measured `2026-12-28` (MSRV `1.100.1`):
 | `flake.nix`, `packaging/nix/package.nix` | Nix flake & Nixpkgs (`pkgs/by-name`) | Nix / Hydra | `nixos-unstable` `rustc 1.100.1` OK; `x86_64-linux` built with tests. Nixpkgs dropped `x86_64-darwin`, so `flake.nix` pins `nixpkgs-26.05-darwin` + `oxalica/rust-overlay` (EOL end of 2026). `aarch64` not built; no Nixpkgs PR yet. |
 | `packaging/alpine/APKBUILD` | Alpine Linux `aports` (`testing/`) | Alpine builders (`abuild`) | Alpine edge `rust 1.101.0` OK; `x86_64` built with tests. `aarch64` not built; no MR yet. |
 | `packaging/void/template` | Void Linux `void-packages` | Void `xbps-src` | **BLOCKED:** Void ships `rust 1.99.0` (< MSRV `1.100.1`). Not built. |
-| `packaging/gentoo/akort-design-1.1.0.ebuild`, `packaging/gentoo/metadata.xml` | Gentoo GURU | Portage / user build | **BLOCKED:** Gentoo has no `rust >= 1.100.1` in tree, and Gentoo forbids AI-generated contributions (must be rewritten by a human). Not built. |
+| `packaging/gentoo/akort-design-1.2.0.ebuild`, `packaging/gentoo/metadata.xml` | Gentoo GURU | Portage / user build | **BLOCKED:** Gentoo has no `rust >= 1.100.1` in tree, and Gentoo forbids AI-generated contributions (must be rewritten by a human). Not built. |
 
 ## 2. Release Order & Workflow Facts
 
@@ -170,4 +170,4 @@ Toolchain and build status measured `2026-12-28` (MSRV `1.100.1`):
 - **Blockers:**
   1. **Toolchain:** Gentoo has no `dev-lang/rust >= 1.100.1` in tree as of `2026-12-28`.
   2. **AI contribution ban:** The Gentoo Council's [AI Policy](https://wiki.gentoo.org/wiki/Project:Council/AI_policy) expressly **forbids contributing any content created with the assistance of NLP/generative AI tools** to Gentoo, including [Gentoo GURU](https://wiki.gentoo.org/wiki/Project:GURU) ebuilds and `metadata.xml`.
-- **Action:** **Do not submit** `packaging/gentoo/akort-design-1.1.0.ebuild` or `packaging/gentoo/metadata.xml` to GURU, because they were machine-written. Once Gentoo has `dev-lang/rust >= 1.100.1`, a human contributor must author the ebuild and `metadata.xml` independently without AI assistance (using standard Gentoo tools such as `cargo-ebuild`, `pkgdev manifest`, and `pkgcheck scan`) and submit via the GURU workflow.
+- **Action:** **Do not submit** `packaging/gentoo/akort-design-1.2.0.ebuild` or `packaging/gentoo/metadata.xml` to GURU, because they were machine-written. Once Gentoo has `dev-lang/rust >= 1.100.1`, a human contributor must author the ebuild and `metadata.xml` independently without AI assistance (using standard Gentoo tools such as `cargo-ebuild`, `pkgdev manifest`, and `pkgcheck scan`) and submit via the GURU workflow.

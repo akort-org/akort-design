@@ -758,7 +758,7 @@ fn record_node_content(
                 &ctx.budget,
             )?)
     {
-        mark_in_round_clip(ctx, children_start);
+        mark_in_round_clip(ctx, (node, frame), children_start);
         if isolates_round_clip(ctx, occ) {
             ctx.builder
                 .enclose_commands(layer_start, plain_layer(), PaintCmd::PopIsolatedLayer)?;

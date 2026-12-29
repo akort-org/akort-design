@@ -174,6 +174,7 @@ fn a_canvas_too_long_for_exact_samples_that_no_cut_shortens_is_reported() {
                 radius,
                 is_rect: true,
                 is_in_round_clip: false,
+                clip_shadow: None,
                 cut: None,
                 ink: None,
             };

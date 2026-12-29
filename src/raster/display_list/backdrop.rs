@@ -13,6 +13,8 @@ use crate::limits::RequestMemoryBudget;
 
 /// Farthest that the fill of a frame lies within its outline, under an opaque inside stroke.
 const FILL_INSET: f32 = 0.51;
+/// What a shadow may lie beyond a glass by the rounding of its box alone.
+const SHADOW_SLIVER: f64 = 1e-3;
 
 /// What Figma draws behind a glass.
 pub(in crate::raster) struct Backdrop {
@@ -29,8 +31,49 @@ pub(in crate::raster) struct Backdrop {
 pub(in crate::raster) struct Cut {
     /// In the scene.
     pub(in crate::raster) bounds: [f32; 4],
-    /// Whether black lies beyond its left, upper, right and lower side; else nothing does.
+    /// Whether its left, upper, right and lower side cut the content of the clip too, and not only what lies around that.
+    pub(in crate::raster) is_closed: [bool; 4],
+    /// Whether black lies beyond a side; else nothing does.
     pub(in crate::raster) is_black: [bool; 4],
+}
+
+impl Cut {
+    /// Around the glass `seen` of the scene, `gap` wider; `is_tie` says of each side whether it lies halfway between two places of the grid.
+    ///
+    /// The content is cut only where a drop shadow of the clipping frame reaches beyond the side. Read from the cells `h-base`, `h-shadow` and `r-315-plain` of oracle7; without a shadow they show the content beyond the clip.
+    /// Black is read from the dialogs of sds, whose sides are all ties. Without a shadow it needs layers below the exported frame (`has_ground`), as 522:11573 has them and `r-315-plain` has not. Open: along some of them Figma changes between black and clear, and not alike in two screens with the same boxes.
+    pub(in crate::raster) fn around(
+        seen: [f64; 4],
+        gap: [f64; 2],
+        is_tie: [bool; 4],
+        shadow: Option<[f32; 4]>,
+        has_ground: bool,
+    ) -> Self {
+        let outward = [-1.0, -1.0, 1.0, 1.0];
+        let is_closed = [0, 1, 2, 3].map(|side: usize| {
+            shadow.is_some_and(|shadow| {
+                (f64::from(shadow[side]) - seen[side]) * outward[side] > SHADOW_SLIVER
+            })
+        });
+        Self {
+            bounds: [0, 1, 2, 3]
+                .map(|side: usize| (seen[side] + outward[side] * gap[side % 2]) as f32),
+            is_closed,
+            is_black: [0, 1, 2, 3]
+                .map(|side: usize| (is_closed[side] || has_ground) && is_tie[side]),
+        }
+    }
+
+    /// The box that cuts the content of the clip, as wide as `area` where it is open.
+    fn of_content(&self, area: [f32; 4]) -> [f32; 4] {
+        [0, 1, 2, 3].map(|side: usize| {
+            if self.is_closed[side] {
+                self.bounds[side]
+            } else {
+                area[side]
+            }
+        })
+    }
 }
 
 /// Where a command has to draw to count; Figma leaves out what only touches the box of a glass.
@@ -84,6 +127,10 @@ impl DisplayList {
                 push_ground(&mut beyond, strip, ColorRgba::new(0.0, 0.0, 0.0, 1.0))?;
             }
         }
+        let content = cut.and_then(|cut| {
+            let start = self.outermost_round_clip(self.commands.get(..end)?)?;
+            Some((start, cut.of_content(area)))
+        });
         let cut = cut.map(|cut| cut.bounds);
         self.fill_endlessly(&mut beyond, end, area)?;
         if let Some(underlay) = self.underlay.as_deref() {
@@ -92,9 +139,15 @@ impl DisplayList {
             copier.cut = cut;
             copier.copy(0..all, all, &mut |cmd| touches(underlay, cmd, Reach::Edge))?;
         }
-        let mut copier = Copier::new(self, &mut beyond);
-        (copier.endless, copier.cut) = (Some(area), cut);
-        copier.copy(0..end, end, &mut |cmd| touches(self, cmd, Reach::Edge))?;
+        let parts = match content {
+            Some((start, wide)) => [Some((0..start, cut)), Some((start..end, Some(wide)))],
+            None => [Some((0..end, cut)), None],
+        };
+        for (range, cut) in parts.into_iter().flatten() {
+            let mut copier = Copier::new(self, &mut beyond);
+            (copier.endless, copier.cut) = (Some(area), cut);
+            copier.copy(range, end, &mut |cmd| touches(self, cmd, Reach::Edge))?;
+        }
         Ok(Backdrop {
             below: below.finish(),
             inside: (!inside.commands.is_empty()).then_some(inside),

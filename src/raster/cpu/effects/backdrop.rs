@@ -267,14 +267,11 @@ impl CpuTinySkiaBackend<'_> {
             |list, area| Toucher::new(list, ts, (self.eff_scale, self.look.kernel), size, area);
         let mut dl_touchers = boxes.map(|area| toucher(dl, area));
         let mut ul_touchers = underlay.map(|ul| boxes.map(|area| toucher(ul, area)));
-        // Read from the glasses of carbon 57561:3504, which leave nothing beyond the cut, and of the dialogs of sds. Their sides are all ties, and black is more frequent there. Open: Figma changes between black and clear along some of them, and above the glasses of 522:11573 and 522:11608 it is clear.
         let cut = blur.is_in_round_clip.then(|| {
-            let [x, y] = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
-            let bounds = [seen[0] - x, seen[1] - y, seen[2] + x, seen[3] + y];
-            Cut {
-                bounds: bounds.map(|v| v as f32),
-                is_black: glass.map(|edge| inside.ties_at(edge)),
-            }
+            let has_ground = underlay.is_some_and(|list| !list.commands.is_empty());
+            let gap = [ts.m00, ts.m11].map(|scale| inside.texel() / f64::from(scale));
+            let is_tie = glass.map(|edge| inside.ties_at(edge));
+            Cut::around(seen, gap, is_tie, blur.clip_shadow, has_ground)
         });
         let backdrop = dl.backdrop(
             below,

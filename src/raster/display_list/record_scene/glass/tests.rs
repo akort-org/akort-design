@@ -172,6 +172,41 @@ fn turned_blur_reports_approximation_only_for_non_exact_radius() {
     assert_eq!(reports(12.0, 3.0).len(), 1);
 }
 
+#[test]
+fn a_blur_knows_what_the_shadows_of_its_round_clip_paint() {
+    let shadow = |offset_y: f32, radius: f32, spread: f32, visible: bool| Effect {
+        visible,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
+            offset_x: 0.0,
+            offset_y,
+            radius,
+            spread,
+            show_shadow_behind_node: false,
+        },
+    };
+    let found = |effects: Vec<Effect>| {
+        let mut root = node("root", NodeKind::Frame, BOX, &["glass"]);
+        (root.clips_content, root.corner_radii) = (true, CornerRadii::uniform(8.0));
+        root.effects = effects;
+        let mut glass = rect("glass", [0.0, 0.0, BOX[2], BOX[3]], 1.0);
+        glass.effects = blurred(&[]).effects;
+        record(vec![root, glass]).1.clip_shadow
+    };
+    assert_eq!(found(Vec::new()), None);
+    assert_eq!(found(vec![shadow(4.0, 4.0, 0.0, false)]), None);
+    let small = shadow(4.0, 4.0, 0.0, true);
+    let [x, y, w, h] = BOX;
+    let want = [x - 4.0, y, x + w + 4.0, y + h + 8.0];
+    assert_eq!(found(vec![small.clone()]), Some(want));
+    let both = [x - 28.0, y - 12.0, x + w + 28.0, y + h + 44.0];
+    assert_eq!(
+        found(vec![small, shadow(16.0, 32.0, -4.0, true)]),
+        Some(both)
+    );
+}
+
 /// Read from the cells `ga-clip-same` and `ga-clip-20` of Figma's `G1-glass-alpha`.
 #[test]
 fn a_round_clip_counts_for_a_blur_only_if_it_cuts_or_is_filled() {

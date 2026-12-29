@@ -6,16 +6,13 @@ use crate::{
     Scene, assert_parity, assert_same_bytes, effect, filled, node, pixel_at, require_gpu_or_skip,
 };
 
-/// sds 315:30280 without the letters and shadows: a dialog over a frame that clips to round corners, whose content ends at the right and goes on above and below.
-#[test]
-fn a_glass_in_a_round_clip_darkens_at_its_edge() {
-    if !require_gpu_or_skip("a_glass_in_a_round_clip_darkens_at_its_edge") {
-        return;
-    }
+/// sds 315:30280 without the letters: a dialog over a frame that clips to round corners, whose content ends at the right and goes on above and below.
+fn dialog_in_round_clip(shadow: Option<EffectKind>) -> Scene {
     let grey = [245.0 / 255.0, 245.0 / 255.0, 245.0 / 255.0, 1.0];
     let mut frame = node("frame", NodeKind::Frame, [28.0, 12.0, 375.0, 812.0]);
     (frame.clips_content, frame.corner_radii) = (true, CornerRadii::uniform(16.0));
     frame.children = ["hero", "dialog"].map(Into::into).into();
+    frame.effects = shadow.map(effect).into_iter().collect();
     let hero = filled(
         "hero",
         NodeKind::Rectangle,
@@ -39,8 +36,36 @@ fn a_glass_in_a_round_clip_darkens_at_its_edge() {
         root_children: vec![scene.root.clone()],
         ..PageMeta::default()
     }];
-    let (gpu, _) = assert_parity("a glass in a round clip", &scene);
-    for (x, y, level) in [
+    scene
+}
+
+fn drop_shadow([x, y]: [f32; 2], radius: f32, spread: f32) -> EffectKind {
+    EffectKind::DropShadow {
+        color: ColorRgba::new(0.05, 0.05, 0.05, 0.1),
+        offset_x: x,
+        offset_y: y,
+        radius,
+        spread,
+        show_shadow_behind_node: false,
+    }
+}
+
+fn assert_greys(what: &str, scene: &Scene, places: &[(u32, u32, u8)]) {
+    let (gpu, cpu) = assert_parity(what, scene);
+    assert_same_bytes(what, &gpu.image, &cpu.image);
+    for &(x, y, level) in places {
+        let found = pixel_at(&gpu.image, x, y);
+        assert_eq!(found, [level, level, level, 255], "{what}: {x}, {y}");
+    }
+}
+
+/// The shadow is the larger one of the two in the file.
+#[test]
+fn a_glass_in_a_round_clip_with_a_shadow_darkens_at_its_edge() {
+    if !require_gpu_or_skip("a_glass_in_a_round_clip_with_a_shadow") {
+        return;
+    }
+    let places = [
         (200, 12, 252),
         (200, 13, 253),
         (402, 60, 252),
@@ -48,10 +73,22 @@ fn a_glass_in_a_round_clip_darkens_at_its_edge() {
         (300, 822, 253),
         (200, 823, 252),
         (28, 60, 253),
-    ] {
-        let found = pixel_at(&gpu.image, x, y);
-        assert_eq!(found, [level, level, level, 255], "{x}, {y}");
+    ];
+    let shadow = drop_shadow([0.0, 16.0], 32.0, -4.0);
+    assert_greys("shadow", &dialog_in_round_clip(Some(shadow)), &places);
+}
+
+/// Read from the cells `r-315-plain` and `h-shadow` of oracle7: the round clip cuts nothing behind a glass but where its shadow reaches.
+#[test]
+fn a_round_clip_cuts_what_a_glass_shows_only_on_the_sides_with_a_shadow() {
+    if !require_gpu_or_skip("a_round_clip_cuts_only_with_a_shadow") {
+        return;
     }
+    let plain = [(200, 12, 253), (200, 13, 253), (200, 823, 253)];
+    assert_greys("no shadow", &dialog_in_round_clip(None), &plain);
+    let below = [(200, 12, 253), (200, 823, 252)];
+    let shadow = drop_shadow([0.0, 4.0], 4.0, 0.0);
+    assert_greys("below", &dialog_in_round_clip(Some(shadow)), &below);
 }
 
 /// Black and a glass over it, both 100 px large, but for the black that is `narrower`; `clip` makes them the content of a frame with round corners that is so much wider on each side. They lie in a tile as in Figma's sheet `G1-glass-alpha`.

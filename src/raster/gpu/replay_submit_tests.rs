@@ -146,6 +146,7 @@ fn heavy_bg_blur_dl(size: [u32; 2]) -> DisplayList {
             radius: 32.0,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         },

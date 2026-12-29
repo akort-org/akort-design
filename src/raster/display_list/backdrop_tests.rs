@@ -58,6 +58,7 @@ fn blur(path: PathId) -> BgBlurSpec {
         radius: 4.0,
         is_rect: true,
         is_in_round_clip: false,
+        clip_shadow: None,
         cut: None,
         ink: None,
     }
@@ -375,7 +376,11 @@ fn beyond_a_glass_in_a_round_clip_a_wider_box_cuts_all_but_the_fill_of_the_frame
     let cut = [5.0, 5.0, 45.0, 45.0];
     let beyond = |is_black| {
         let bounds = cut;
-        let cut = Some(Cut { bounds, is_black });
+        let cut = Some(Cut {
+            bounds,
+            is_closed: [true; 4],
+            is_black,
+        });
         let found = list.backdrop(4, AREA, Some(PAGE), (true, cut), &budget, |_, _, _| true);
         found.unwrap().beyond
     };
@@ -405,6 +410,39 @@ fn beyond_a_glass_in_a_round_clip_a_wider_box_cuts_all_but_the_fill_of_the_frame
         [0, 1, 2, 4, 5, 6].map(bounds),
         [[0.0, 0.0, 50.0, 5.0], cut, NEAR, AREA, cut, NEAR]
     );
+}
+
+/// Read from the cells `h-base` and `h-shadow` of oracle7.
+#[test]
+fn a_side_without_a_shadow_leaves_the_content_of_the_clip_whole() {
+    let list = list(|b| {
+        let near = b.push_path(PathData::rect(NEAR)).unwrap();
+        let round = push_round(b);
+        for cmd in [fill(near), clip(round), fill(near)] {
+            b.push_cmd(cmd).unwrap();
+        }
+    });
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let seen = [6.0, 6.0, 44.0, 44.0];
+    let below = Some([7.0, 7.0, 43.0, 50.0]);
+    let cut = Cut::around(seen, [1.0; 2], [true; 4], below, false);
+    assert_eq!(cut.is_black, [false, false, false, true]);
+    let found = list.backdrop(3, AREA, None, (true, Some(cut)), &budget, |_, _, _| true);
+    let beyond = found.unwrap().beyond;
+    let clips: Vec<_> = beyond
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCmd::PushClip { path, .. } => Some(beyond.path(*path).unwrap().bounds),
+            _ => None,
+        })
+        .collect();
+    let [x0, y0, x1, _] = AREA;
+    assert_eq!(clips, [[5.0, 5.0, 45.0, 45.0], [x0, y0, x1, 45.0]]);
+
+    let over_layers = Cut::around(seen, [1.0; 2], [true, true, false, true], None, true);
+    assert_eq!(over_layers.is_closed, [false; 4]);
+    assert_eq!(over_layers.is_black, [true, true, false, true]);
 }
 
 #[test]

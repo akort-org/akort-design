@@ -183,6 +183,7 @@ fn blur_spec(path: PathId, radius: f32) -> BgBlurSpec {
         radius,
         is_rect: true,
         is_in_round_clip: false,
+        clip_shadow: None,
         cut: None,
         ink: None,
     }

@@ -65,6 +65,7 @@ fn glass(b: &mut DisplayListBuilder, xywh: [f32; 4]) {
         radius: 8.0,
         is_rect: true,
         is_in_round_clip: false,
+        clip_shadow: None,
         cut: None,
         ink: None,
     };
@@ -183,6 +184,7 @@ fn a_boolean_cuts_what_a_background_blur_shows() {
                 radius: 8.0,
                 is_rect: true,
                 is_in_round_clip: false,
+                clip_shadow: None,
                 cut: is_cut.then_some(EffectSource::Boolean(cut)),
                 ink: None,
             };
@@ -500,6 +502,7 @@ fn turned_glass_cpu_redrawn_reserves_source_and_pass_tables() {
             radius: 4.0,
             is_rect: true,
             is_in_round_clip: false,
+            clip_shadow: None,
             cut: None,
             ink: None,
         },

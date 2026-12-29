@@ -35,6 +35,7 @@ fn spec(path: PathId) -> BgBlurSpec {
         radius: 2.0,
         is_rect: true,
         is_in_round_clip: false,
+        clip_shadow: None,
         cut: None,
         ink: None,
     }

@@ -131,6 +131,8 @@ pub(super) struct ResolvedBgBlur {
     pub(super) is_rect: bool,
     pub(super) is_upright: bool,
     pub(super) is_in_round_clip: bool,
+    /// See `BgBlurSpec::clip_shadow`.
+    pub(super) clip_shadow: Option<[f32; 4]>,
     /// See `BgBlurSpec::cut`.
     pub(super) cut: Option<EffectSource>,
     /// See `BgBlurSpec::ink`.

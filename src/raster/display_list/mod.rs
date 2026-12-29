@@ -157,6 +157,8 @@ pub struct BgBlurSpec {
     pub is_rect: bool,
     /// Whether one of the open clips has round corners.
     pub is_in_round_clip: bool,
+    /// The box in the scene of what the drop shadows of such a frame paint.
+    pub clip_shadow: Option<[f32; 4]>,
     /// What the blur shows in, if that is not the path, which then is only its box.
     pub cut: Option<EffectSource>,
     /// The box in the scene that what lies behind has to touch to count, if that is not the box of the path.

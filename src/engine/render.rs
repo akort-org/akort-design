@@ -16,6 +16,7 @@ use crate::raster::{RasterOptions, RasterOutput, Rasterizer};
 use crate::traits::{ParitySession, RenderAndCompare};
 
 use super::filter::draw_target_from_rasterizer;
+use super::profiling::record_list_cache_outcome;
 use super::render_session::validate_compared_target;
 use super::{
     CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, ListCacheStatus, RenderRequest,
@@ -53,7 +54,11 @@ impl DesignEngine {
         node_id: Option<&str>,
         req: &RenderRequest,
     ) -> DesignResult<RenderResult> {
-        Ok(self.draw(file, node_id, req, None, false)?.result)
+        self.profiled("render", || {
+            let result = self.draw(file, node_id, req, None, false)?.result;
+            record_list_cache_outcome(result.list_cache);
+            Ok(result)
+        })
     }
 
     /// Same as [`Self::render`], charging allocations to caller-provided `budget`.
@@ -72,8 +77,12 @@ impl DesignEngine {
         req: &RenderRequest,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<RenderResult> {
-        enforce_budget_ceiling(budget)?;
-        Ok(self.draw(file, node_id, req, Some(budget), false)?.result)
+        self.profiled("render_with_budget", || {
+            enforce_budget_ceiling(budget)?;
+            let result = self.draw(file, node_id, req, Some(budget), false)?.result;
+            record_list_cache_outcome(result.list_cache);
+            Ok(result)
+        })
     }
 
     /// Renders `file` (or `node_id`) directly from linked `.akd` or streamed `.fig` without writing an intermediate compiled `.fig` cache entry.
@@ -88,7 +97,11 @@ impl DesignEngine {
         node_id: Option<&str>,
         req: &RenderRequest,
     ) -> DesignResult<RenderResult> {
-        self.render_direct_inner(file, node_id, req, None)
+        self.profiled("render_direct", || {
+            let result = self.render_direct_inner(file, node_id, req, None)?;
+            record_list_cache_outcome(result.list_cache);
+            Ok(result)
+        })
     }
 
     /// Same as [`Self::render_direct`], charging allocations to caller-provided `budget`.
@@ -103,8 +116,12 @@ impl DesignEngine {
         req: &RenderRequest,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<RenderResult> {
-        enforce_budget_ceiling(budget)?;
-        self.render_direct_inner(file, node_id, req, Some(budget))
+        self.profiled("render_direct_with_budget", || {
+            enforce_budget_ceiling(budget)?;
+            let result = self.render_direct_inner(file, node_id, req, Some(budget))?;
+            record_list_cache_outcome(result.list_cache);
+            Ok(result)
+        })
     }
 
     fn render_direct_inner(

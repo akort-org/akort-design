@@ -115,9 +115,11 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<CompiledFigArtifact> {
-        Ok(self
-            .compile_to_fig_inner(file, overlay, viewport, None)?
-            .artifact)
+        self.profiled("compile_to_fig", || {
+            Ok(self
+                .compile_to_fig_inner(file, overlay, viewport, None)?
+                .artifact)
+        })
     }
 
     /// `compile_to_fig` with what was approximated or left out while the texts were shaped.
@@ -129,8 +131,10 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<(CompiledFigArtifact, Vec<CapabilityDiagnostic>)> {
-        let compiled = self.compile_to_fig_inner(file, overlay, viewport, None)?;
-        Ok((compiled.artifact, compiled.diagnostics))
+        self.profiled("compile_to_fig_reported", || {
+            let compiled = self.compile_to_fig_inner(file, overlay, viewport, None)?;
+            Ok((compiled.artifact, compiled.diagnostics))
+        })
     }
 
     /// Compiles `file` to a cached `.fig` artifact while charging allocations to `budget` (must not exceed `MAX_PEAK_REQUEST_BYTES`).
@@ -143,10 +147,12 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<CompiledFigArtifact> {
-        enforce_budget_ceiling(budget)?;
-        Ok(self
-            .compile_to_fig_inner(file, overlay, viewport, Some(budget))?
-            .artifact)
+        self.profiled("compile_to_fig_with_budget", || {
+            enforce_budget_ceiling(budget)?;
+            Ok(self
+                .compile_to_fig_inner(file, overlay, viewport, Some(budget))?
+                .artifact)
+        })
     }
 
     fn compile_to_fig_inner(
@@ -179,7 +185,9 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<SvgExportOutput> {
-        self.export_svg_inner(file, node_id, overlay, viewport, None)
+        self.profiled("export_svg", || {
+            self.export_svg_inner(file, node_id, overlay, viewport, None)
+        })
     }
 
     /// Same as [`Self::export_svg`], charging allocations to `budget`.
@@ -193,8 +201,10 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<SvgExportOutput> {
-        enforce_budget_ceiling(budget)?;
-        self.export_svg_inner(file, node_id, overlay, viewport, Some(budget))
+        self.profiled("export_svg_with_budget", || {
+            enforce_budget_ceiling(budget)?;
+            self.export_svg_inner(file, node_id, overlay, viewport, Some(budget))
+        })
     }
 
     /// Exports `file` directly to SVG (identical code path to [`Self::export_svg`]).
@@ -207,7 +217,9 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<SvgExportOutput> {
-        self.export_svg_inner(file, node_id, overlay, viewport, None)
+        self.profiled("export_svg_direct", || {
+            self.export_svg_inner(file, node_id, overlay, viewport, None)
+        })
     }
 
     /// Exports `file` directly to SVG under `budget` (identical code path to [`Self::export_svg_with_budget`]).
@@ -221,8 +233,10 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<SvgExportOutput> {
-        enforce_budget_ceiling(budget)?;
-        self.export_svg_inner(file, node_id, overlay, viewport, Some(budget))
+        self.profiled("export_svg_direct_with_budget", || {
+            enforce_budget_ceiling(budget)?;
+            self.export_svg_inner(file, node_id, overlay, viewport, Some(budget))
+        })
     }
 
     pub(super) fn load_doc_assets_for_direct_render(

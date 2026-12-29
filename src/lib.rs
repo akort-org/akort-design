@@ -369,6 +369,7 @@ pub mod linker;
 pub mod lint;
 pub mod mcp;
 pub mod parity;
+pub mod perf;
 pub mod raster;
 pub mod scene;
 pub mod source_path;
@@ -391,5 +392,6 @@ pub use crate::ir::{
 pub use crate::lang::{AkDesignFormatter, AkDesignParser, parse_source, parse_source_with_limits};
 pub use crate::limits::DesignLimits;
 pub use crate::lint::{LintConfig, LintPreset, LintReport};
+pub use crate::perf::{ProfileHandle, ProfileReport, ProfileSession};
 pub use crate::raster::SvgExportOutput;
 pub use crate::vcs::diff_documents;

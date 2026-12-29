@@ -24,6 +24,10 @@ pub use crate::ir::{
 pub use crate::lang::{AkDesignFormatter, AkDesignParser, parse_source, parse_source_with_limits};
 pub use crate::limits::{DesignLimits, RequestMemoryBudget};
 pub use crate::lint::{LintConfig, LintPreset, LintReport, lint_view};
+pub use crate::perf::{
+    CacheOutcome, Counter, GpuPass, OpStat, PaintOp, ProfileCounters, ProfileHandle, ProfileNote,
+    ProfileReport, ProfileSession, Stage, StageCategory, StageStat,
+};
 pub use crate::raster::SvgExportOutput;
 pub use crate::raster::display_list::live::{LivePatch, RebuildReason, patch_display_list};
 pub use crate::traits::{DesignFormatter, DesignParser};

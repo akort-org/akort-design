@@ -25,6 +25,7 @@ mod list_cache_types;
 mod list_render;
 mod load;
 mod mcp_service;
+mod profiling;
 mod render;
 mod render_limits;
 pub mod render_pool;
@@ -274,6 +275,7 @@ pub struct DesignEngine {
     shaper: CosmicTextShaper,
     icons: LucideIconResolver,
     config: DesignEngineConfig,
+    profiling: profiling::ProfilingState,
 }
 
 impl fmt::Debug for DesignEngine {
@@ -366,6 +368,7 @@ impl DesignEngine {
             shaper,
             icons: LucideIconResolver::new(),
             config,
+            profiling: profiling::ProfilingState::default(),
         })
     }
 
@@ -398,6 +401,7 @@ impl DesignEngine {
             shaper,
             icons: LucideIconResolver::new(),
             config,
+            profiling: profiling::ProfilingState::default(),
         })
     }
 

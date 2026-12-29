@@ -25,7 +25,9 @@ where
 {
     let next = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
+    let perf_handle = crate::perf::handle();
     let work = || {
+        let _perf = perf_handle.enter();
         let mut done = Vec::new();
         while !stopped.load(Ordering::Acquire) {
             let index = next.fetch_add(1, Ordering::Relaxed);

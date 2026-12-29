@@ -263,51 +263,61 @@ impl DesignEngine {
     /// # Errors
     /// Returns parse, link, manifest, invalid `spacing_grid`, limit, or I/O errors; validation and lint issues themselves are returned inside [`CheckReport`].
     pub fn check(&self, file: &str, mode: ValidationMode) -> DesignResult<CheckReport> {
-        let parse_mode = parse_mode_for_validation(mode);
-        let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            let effective_budget =
-                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-            let fs = self.fs_for_limits(&peeked.effective_limits)?;
-            let linked =
-                self.load_and_link_with_peeked(file, parse_mode, Some(&effective_budget), &peeked)?;
-            let module_files: Vec<(&str, ModuleKind)> = linked
-                .graph
-                .modules
-                .values()
-                .map(|m| (m.rel_path.as_str(), m.kind))
-                .collect();
-            let validation = validate_project_strict(
-                &fs,
+        self.profiled("check", || {
+            let parse_mode = parse_mode_for_validation(mode);
+            let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
+                let peeked = self.peek_manifest_under_fence()?;
+                let effective_budget =
+                    RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+                let fs = self.fs_for_limits(&peeked.effective_limits)?;
+                let linked = self.load_and_link_with_peeked(
+                    file,
+                    parse_mode,
+                    Some(&effective_budget),
+                    &peeked,
+                )?;
+                let module_files: Vec<(&str, ModuleKind)> = linked
+                    .graph
+                    .modules
+                    .values()
+                    .map(|m| (m.rel_path.as_str(), m.kind))
+                    .collect();
+                let validation = validate_project_strict(
+                    &fs,
+                    &linked.document,
+                    &module_files,
+                    mode,
+                    linked.graph.manifest.manifest.rules.allow_orphan_assets,
+                    &peeked.effective_limits,
+                    &effective_budget,
+                )?;
+                Ok((linked, validation, peeked.effective_limits))
+            })?;
+            let resolved = self.resolve_linked_view_with_limits(
                 &linked.document,
-                &module_files,
-                mode,
-                linked.graph.manifest.manifest.rules.allow_orphan_assets,
-                &peeked.effective_limits,
-                &effective_budget,
+                None,
+                None,
+                &effective_limits,
             )?;
-            Ok((linked, validation, peeked.effective_limits))
-        })?;
-        let resolved =
-            self.resolve_linked_view_with_limits(&linked.document, None, None, &effective_limits)?;
-        let lint_config = LintConfig {
-            min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
-            max_overlap_checks: effective_limits.max_overlap_checks,
-            max_overlap_reports: effective_limits.max_overlap_reports,
-            ..LintConfig::default()
-        }
-        .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
-        let lint = lint_view(
-            &linked.document,
-            &resolved,
-            Some(&linked.source_index),
-            &lint_config,
-        );
-        let passed = !validation.has_errors() && lint.error_count == 0;
-        Ok(CheckReport {
-            validation,
-            lint,
-            passed,
+            let lint_config = LintConfig {
+                min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
+                max_overlap_checks: effective_limits.max_overlap_checks,
+                max_overlap_reports: effective_limits.max_overlap_reports,
+                ..LintConfig::default()
+            }
+            .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
+            let lint = lint_view(
+                &linked.document,
+                &resolved,
+                Some(&linked.source_index),
+                &lint_config,
+            );
+            let passed = !validation.has_errors() && lint.error_count == 0;
+            Ok(CheckReport {
+                validation,
+                lint,
+                passed,
+            })
         })
     }
 
@@ -316,69 +326,79 @@ impl DesignEngine {
     /// # Errors
     /// Returns [`DesignError::Validation`] on any validation or lint error, plus all parse, link, limit, and I/O errors of [`Self::check`].
     pub fn check_strict(&self, file: &str, mode: ValidationMode) -> DesignResult<CheckReport> {
-        let parse_mode = parse_mode_for_validation(mode);
-        let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            let effective_budget =
-                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-            let fs = self.fs_for_limits(&peeked.effective_limits)?;
-            let linked =
-                self.load_and_link_with_peeked(file, parse_mode, Some(&effective_budget), &peeked)?;
-            let module_files: Vec<(&str, ModuleKind)> = linked
-                .graph
-                .modules
-                .values()
-                .map(|m| (m.rel_path.as_str(), m.kind))
-                .collect();
-            let allow_orphans = linked.graph.manifest.manifest.rules.allow_orphan_assets;
-            check_project_strict(
-                &fs,
+        self.profiled("check_strict", || {
+            let parse_mode = parse_mode_for_validation(mode);
+            let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
+                let peeked = self.peek_manifest_under_fence()?;
+                let effective_budget =
+                    RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+                let fs = self.fs_for_limits(&peeked.effective_limits)?;
+                let linked = self.load_and_link_with_peeked(
+                    file,
+                    parse_mode,
+                    Some(&effective_budget),
+                    &peeked,
+                )?;
+                let module_files: Vec<(&str, ModuleKind)> = linked
+                    .graph
+                    .modules
+                    .values()
+                    .map(|m| (m.rel_path.as_str(), m.kind))
+                    .collect();
+                let allow_orphans = linked.graph.manifest.manifest.rules.allow_orphan_assets;
+                check_project_strict(
+                    &fs,
+                    &linked.document,
+                    &module_files,
+                    mode,
+                    allow_orphans,
+                    &peeked.effective_limits,
+                    &effective_budget,
+                )?;
+                let validation = validate_project_strict(
+                    &fs,
+                    &linked.document,
+                    &module_files,
+                    mode,
+                    allow_orphans,
+                    &peeked.effective_limits,
+                    &effective_budget,
+                )?;
+                Ok((linked, validation, peeked.effective_limits))
+            })?;
+            let resolved = self.resolve_linked_view_with_limits(
                 &linked.document,
-                &module_files,
-                mode,
-                allow_orphans,
-                &peeked.effective_limits,
-                &effective_budget,
+                None,
+                None,
+                &effective_limits,
             )?;
-            let validation = validate_project_strict(
-                &fs,
+            let lint_config = LintConfig {
+                min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
+                max_overlap_checks: effective_limits.max_overlap_checks,
+                max_overlap_reports: effective_limits.max_overlap_reports,
+                ..LintConfig::default()
+            }
+            .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
+            let lint = lint_view(
                 &linked.document,
-                &module_files,
-                mode,
-                allow_orphans,
-                &peeked.effective_limits,
-                &effective_budget,
-            )?;
-            Ok((linked, validation, peeked.effective_limits))
-        })?;
-        let resolved =
-            self.resolve_linked_view_with_limits(&linked.document, None, None, &effective_limits)?;
-        let lint_config = LintConfig {
-            min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
-            max_overlap_checks: effective_limits.max_overlap_checks,
-            max_overlap_reports: effective_limits.max_overlap_reports,
-            ..LintConfig::default()
-        }
-        .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
-        let lint = lint_view(
-            &linked.document,
-            &resolved,
-            Some(&linked.source_index),
-            &lint_config,
-        );
-        if lint.error_count > 0 {
-            let messages: Vec<String> = lint
-                .issues
-                .iter()
-                .filter(|issue| issue.severity == LintSeverity::Error)
-                .map(|issue| format!("[{}] {}", issue.rule, issue.message))
-                .collect();
-            return Err(DesignError::Validation(messages.join("; ")));
-        }
-        Ok(CheckReport {
-            validation,
-            lint,
-            passed: true,
+                &resolved,
+                Some(&linked.source_index),
+                &lint_config,
+            );
+            if lint.error_count > 0 {
+                let messages: Vec<String> = lint
+                    .issues
+                    .iter()
+                    .filter(|issue| issue.severity == LintSeverity::Error)
+                    .map(|issue| format!("[{}] {}", issue.rule, issue.message))
+                    .collect();
+                return Err(DesignError::Validation(messages.join("; ")));
+            }
+            Ok(CheckReport {
+                validation,
+                lint,
+                passed: true,
+            })
         })
     }
 

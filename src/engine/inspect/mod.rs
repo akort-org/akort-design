@@ -23,6 +23,7 @@ use crate::raster::{RasterOptions, encode_rgba_png_deterministic_budgeted};
 
 use super::DesignEngine;
 use super::list_render::Drawn;
+use super::profiling::record_list_cache_outcome;
 use errors::{decode_error_to_design, entry_error_to_design, nodes_lost_to_design};
 
 const MAX_ELEMENT_PICTURES: usize = 64;
@@ -57,6 +58,19 @@ impl DesignEngine {
     /// picture, [`DesignError::LimitExceeded`] if the picture cannot be encoded by the display-list
     /// codec or its node table exceeds the metadata limit, or any error of [`Self::render`].
     pub fn inspect_at(
+        &self,
+        file: &str,
+        node_id: Option<&str>,
+        req: &InspectRequest,
+    ) -> DesignResult<InspectReport> {
+        self.profiled("inspect_at", || {
+            let report = self.inspect_at_inner(file, node_id, req)?;
+            record_list_cache_outcome(report.list_cache);
+            Ok(report)
+        })
+    }
+
+    fn inspect_at_inner(
         &self,
         file: &str,
         node_id: Option<&str>,

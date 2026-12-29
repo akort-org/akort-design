@@ -219,8 +219,11 @@ pub(super) fn hit_names(
     assets: &dyn AssetLookup,
 ) -> Vec<String> {
     let budget = RequestMemoryBudget::new(16 * MIB);
-    let (hits, _) = hits_at(list, g, limit, assets, &budget).unwrap();
-    hits.into_iter()
+    let result = hits_at(list, g, limit, assets, &budget).unwrap();
+    assert!(result.unresolved_masks.is_empty());
+    result
+        .hits
+        .into_iter()
         .map(|id| {
             list.nodes()[id.0 as usize]
                 .occurrence_id
@@ -233,7 +236,7 @@ pub(super) fn hit_names(
 pub(super) fn hit_ids(list: &DisplayList, g: HitGrid, limit: usize) -> Vec<ProvenanceId> {
     let budget = RequestMemoryBudget::new(16 * MIB);
     let assets = WorkspaceAssetStore::new();
-    hits_at(list, g, limit, &assets, &budget).unwrap().0
+    hits_at(list, g, limit, &assets, &budget).unwrap().hits
 }
 
 fn effect(kind: EffectKind) -> Effect {

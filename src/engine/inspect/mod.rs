@@ -18,7 +18,7 @@ use crate::raster::display_list::{
     ProvenanceId,
 };
 use crate::raster::frame::{FrameHead, render_frame};
-use crate::raster::hit::{HitGrid, hits_at};
+use crate::raster::hit::{HitGrid, HitResult, UnresolvedMask, UnresolvedMaskReason, hits_at};
 use crate::raster::{RasterOptions, encode_rgba_png_deterministic_budgeted};
 
 use super::DesignEngine;
@@ -28,13 +28,20 @@ use errors::{decode_error_to_design, entry_error_to_design, nodes_lost_to_design
 const MAX_ELEMENT_PICTURES: usize = 64;
 const DIAG_ELEMENT_UNAVAILABLE: &str = "InspectElementUnavailable";
 const DIAG_PICTURES_LIMITED: &str = "InspectPicturesLimited";
+const DIAG_MASK_UNRESOLVED: &str = "InspectMaskUnresolved";
 
 impl DesignEngine {
     /// Inspects what lies at `(req.x, req.y)` of the rendered picture for `file` (or `node_id`).
     ///
     /// Renders the exact same picture as [`Self::render`], samples the straight RGBA pixel and
     /// cropped context image, runs 16-sample hit testing on the recorded display list, and renders
-    /// isolated element pictures for up to 64 hits.
+    /// isolated element pictures for up to 64 hits while keeping report PNGs charged in the budget.
+    ///
+    /// When a backdrop-dependent mask reads a window that fits neither a single CPU surface nor the
+    /// request memory budget, `inspect_at` succeeds with exact `rgba` and `context`, emits one
+    /// `InspectMaskUnresolved` diagnostic naming the masking node, decides hits behind that mask by
+    /// their own shape and other scopes, and leaves their element pictures `None` with
+    /// `InspectElementUnavailable`.
     ///
     /// # Errors
     /// Returns [`DesignError::InvalidParams`] if `(req.x, req.y)` is not finite or lies outside the
@@ -119,7 +126,14 @@ impl DesignEngine {
             InspectDepth::All => (list.nodes().len(), None),
             InspectDepth::Front(n) => (n.get().saturating_add(1), Some(n.get())),
         };
-        let (mut hit_ids, _work) = hits_at(&list, grid, ask, &assets, &budget)?;
+        let HitResult {
+            hits: mut hit_ids,
+            unresolved_masks,
+            ..
+        } = hits_at(&list, grid, ask, &assets, &budget)?;
+        for unresolved in unresolved_masks {
+            push_unresolved_mask_diag(&mut diagnostics, &list, unresolved);
+        }
         let has_more = match cap {
             Some(want) if hit_ids.len() > want => {
                 hit_ids.truncate(want);
@@ -574,6 +588,47 @@ fn push_limited_diag(
             message: format!(
                 "element picture skipped for node `{}` (occurrence `{}`): {reason}",
                 row.node_id, row.occurrence_id
+            ),
+        }],
+    );
+}
+
+fn push_unresolved_mask_diag(
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    list: &DisplayList,
+    unresolved: UnresolvedMask,
+) {
+    let (mask_node_id, owner_label) = match list.clip_scopes().get(unresolved.scope.0 as usize) {
+        Some(scope) => match &scope.owner {
+            ClipOwner::Mask {
+                node_id,
+                occurrence_id,
+            } => (
+                Some(node_id.as_str().to_owned()),
+                format!("mask node `{node_id}` (occurrence `{occurrence_id}`)"),
+            ),
+            ClipOwner::Node(pid) => match list.nodes().get(pid.0 as usize) {
+                Some(row) => (
+                    Some(row.node_id.as_str().to_owned()),
+                    format!(
+                        "node `{}` (occurrence `{}`)",
+                        row.node_id, row.occurrence_id
+                    ),
+                ),
+                None => (None, format!("clip scope {}", unresolved.scope.0)),
+            },
+            ClipOwner::Unknown => (None, format!("clip scope {}", unresolved.scope.0)),
+        },
+        None => (None, format!("clip scope {}", unresolved.scope.0)),
+    };
+    let UnresolvedMaskReason::LimitExceeded { limit, actual, max } = unresolved.reason;
+    extend_diagnostics_dedup(
+        diagnostics,
+        vec![CapabilityDiagnostic {
+            code: DIAG_MASK_UNRESOLVED.to_owned(),
+            node_id: mask_node_id,
+            message: format!(
+                "backdrop-dependent mask coverage unresolved for {owner_label}: {limit} ({actual} > {max}); hits behind it were decided without its backdrop coverage"
             ),
         }],
     );

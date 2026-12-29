@@ -1,13 +1,16 @@
 //! Command-stack analysis and per-pass CPU replay helpers for [`super::hits_at`].
 
+#[cfg(test)]
 use std::ops::Range;
 
 use tiny_skia::{Pixmap, Transform};
 
-use super::{HitGrid, HitState, SampleSet};
+#[cfg(test)]
+use super::HitGrid;
+use super::window::{check_window_surface_limits, compute_probe_window};
+use super::{HitState, SampleSet, UnresolvedMaskReason};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
-use crate::limits::MAX_RENDER_EDGE;
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::{CapturedMask, CpuReplayParams, TextureSourceMemo};
 use crate::raster::display_list::{ClipScopeId, DisplayList, PaintCmd, ProvenanceId};
@@ -42,6 +45,7 @@ pub(super) struct AnalyzedList {
     pub(super) inlined_child: Vec<Option<ProvenanceId>>,
 }
 
+#[cfg(test)]
 struct BandLayout {
     band_w: u32,
     band_h: u32,
@@ -83,30 +87,34 @@ impl HitState<'_, '_> {
         Ok(samples)
     }
 
-    /// Replays a `StrokeBoolean` probe on a padded window so dilation/erosion sees nearby edges.
-    pub(super) fn replay_padded_window(
+    pub(super) fn replay_standalone_window(
         &mut self,
         probe_list: &DisplayList,
-        pad: u32,
     ) -> DesignResult<SampleSet> {
+        let win = compute_probe_window(
+            probe_list,
+            0..probe_list.commands.len(),
+            self.grid,
+            self.whole_ts,
+            self.eff_scale,
+            false,
+        );
+        if win.is_target_2x2(self.grid.pixel) {
+            return self.replay_mini_2x2(probe_list);
+        }
         self.backend.clear_stroke_cache();
-        let cw = self.grid.size[0].saturating_mul(2);
-        let ch = self.grid.size[1].saturating_mul(2);
-        let tx0 = self.grid.pixel[0].saturating_mul(2);
-        let ty0 = self.grid.pixel[1].saturating_mul(2);
-        let x0 = tx0.saturating_sub(pad);
-        let y0 = ty0.saturating_sub(pad);
-        let x1 = tx0.saturating_add(2).saturating_add(pad).min(cw);
-        let y1 = ty0.saturating_add(2).saturating_add(pad).min(ch);
-        let (mut win, _win_res) = alloc_budgeted_pixmap(self.budget, x1 - x0, y1 - y0)?;
+        let (mut surface, _res) = alloc_budgeted_pixmap(self.budget, win.width, win.height)?;
         let viewport_ts =
-            Transform::from_translate(-(x0 as f32), -(y0 as f32)).pre_concat(self.whole_ts);
-        let origin = [tx0 - x0, ty0 - y0];
+            Transform::from_translate(-(win.x0 as f32), -(win.y0 as f32)).pre_concat(self.whole_ts);
+        let origin = [
+            self.grid.pixel[0].saturating_mul(2) - win.x0,
+            self.grid.pixel[1].saturating_mul(2) - win.y0,
+        ];
         let mut diagnostics = Vec::new();
         let mut memo = TextureSourceMemo::new(probe_list);
         let mut samples = SampleSet::EMPTY;
         for pass in 0..PASS_COUNT {
-            win.data_mut().fill(0);
+            surface.data_mut().fill(0);
             let params = CpuReplayParams {
                 viewport_ts,
                 eff_scale: self.eff_scale,
@@ -116,17 +124,87 @@ impl HitState<'_, '_> {
             };
             self.backend.replay_into_pixmap_with_memo(
                 probe_list,
-                &mut win,
+                &mut surface,
                 params,
                 &mut diagnostics,
                 &mut memo,
             )?;
-            samples = samples.union(sample_bits_from_pixmap(&win, origin, pass));
+            samples = samples.union(sample_bits_from_pixmap(&surface, origin, pass));
         }
         Ok(samples)
     }
 
-    pub(super) fn replay_standalone_band(
+    pub(super) fn replay_backdrop_mask_window(
+        &mut self,
+        prefix_end: usize,
+    ) -> DesignResult<Result<SampleSet, UnresolvedMaskReason>> {
+        let win = compute_probe_window(
+            self.list,
+            0..prefix_end,
+            self.grid,
+            self.whole_ts,
+            self.eff_scale,
+            true,
+        );
+        if let Err(reason) = check_window_surface_limits(win) {
+            return Ok(Err(reason));
+        }
+        let (mut surface, _res) = match alloc_budgeted_pixmap(self.budget, win.width, win.height) {
+            Ok(allocated) => allocated,
+            Err(DesignError::LimitExceeded { limit, actual, max }) => {
+                return Ok(Err(UnresolvedMaskReason::LimitExceeded {
+                    limit,
+                    actual,
+                    max,
+                }));
+            }
+            Err(err) => return Err(err),
+        };
+        let viewport_ts =
+            Transform::from_translate(-(win.x0 as f32), -(win.y0 as f32)).pre_concat(self.whole_ts);
+        let target_origin = [
+            (self.grid.pixel[0].saturating_mul(2) - win.x0) as i32,
+            (self.grid.pixel[1].saturating_mul(2) - win.y0) as i32,
+        ];
+        let mut diagnostics: Vec<CapabilityDiagnostic> = Vec::new();
+        let mut memo = TextureSourceMemo::new(self.list);
+        let mut samples = SampleSet::EMPTY;
+        for pass in 0..PASS_COUNT {
+            fill_background(&mut surface, self.list.background);
+            let params = CpuReplayParams {
+                viewport_ts,
+                eff_scale: self.eff_scale,
+                passes: Passes::One(pass),
+                band_cull_active: false,
+                band_cull_pad_px: 0.0,
+            };
+            let captured = match self.backend.replay_mask_prefix_window_with_memo(
+                self.list,
+                &mut surface,
+                params,
+                prefix_end,
+                &mut diagnostics,
+                &mut memo,
+            ) {
+                Ok(captured) => captured,
+                Err(DesignError::LimitExceeded { limit, actual, max }) => {
+                    return Ok(Err(UnresolvedMaskReason::LimitExceeded {
+                        limit,
+                        actual,
+                        max,
+                    }));
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(captured) = captured {
+                samples = samples.union(sample_bits_from_captured(&captured, target_origin, pass));
+            }
+        }
+        Ok(Ok(samples))
+    }
+
+    #[cfg(test)]
+    pub(super) fn replay_standalone_band_for_test(
         &mut self,
         probe_list: &DisplayList,
         pad: u32,
@@ -162,7 +240,8 @@ impl HitState<'_, '_> {
         Ok(samples)
     }
 
-    pub(super) fn replay_backdrop_mask_band(
+    #[cfg(test)]
+    pub(super) fn replay_backdrop_mask_band_for_test(
         &mut self,
         prefix_end: usize,
     ) -> DesignResult<SampleSet> {
@@ -200,6 +279,7 @@ impl HitState<'_, '_> {
     }
 }
 
+#[cfg(test)]
 fn band_layout(grid: HitGrid, pad: u32) -> DesignResult<BandLayout> {
     let [px_w, px_h] = grid.size;
     let py = grid.pixel[1];
@@ -397,78 +477,6 @@ pub(super) fn analyze_commands(list: &DisplayList) -> DesignResult<AnalyzedList>
         cmd_info,
         inlined_child,
     })
-}
-
-pub(super) fn boolean_stroke_pad_texels(probe_list: &DisplayList, eff_scale: f32) -> Option<u32> {
-    let mut max_weight: Option<f32> = None;
-    for cmd in &probe_list.commands {
-        if let PaintCmd::StrokeBoolean { weight, .. } = cmd {
-            max_weight = Some(max_weight.map_or(*weight, |prev| prev.max(*weight)));
-        }
-    }
-    let weight = max_weight?;
-    if !weight.is_finite() || weight <= 0.0 {
-        return Some(2);
-    }
-    let px = (f64::from(weight) * f64::from(eff_scale))
-        .ceil()
-        .clamp(0.0, f64::from(MAX_RENDER_EDGE)) as u32;
-    Some(px.saturating_add(2))
-}
-
-/// Returns `Some(pad)` when a standalone scope probe needs a full-width band instead of 2x2 texels.
-pub(super) fn scope_band_pad(probe_list: &DisplayList, grid: HitGrid) -> Option<u32> {
-    let mut pad: Option<u32> = None;
-    for (idx, cmd) in probe_list.commands.iter().enumerate() {
-        let extra = match cmd {
-            PaintCmd::BeginSubtree { .. }
-            | PaintCmd::EndSubtree
-            | PaintCmd::FillPath { .. }
-            | PaintCmd::StrokePath { .. }
-            | PaintCmd::FillBoolean { .. }
-            | PaintCmd::DrawSvgIcon { .. }
-            | PaintCmd::DrawInlineImage { .. }
-            | PaintCmd::PushClip { .. }
-            | PaintCmd::PopClip
-            | PaintCmd::PushMaskGroup { .. }
-            | PaintCmd::BeginMaskContent
-            | PaintCmd::PopMaskGroup
-            | PaintCmd::PopIsolatedLayer
-            | PaintCmd::PushPassThroughLayer { .. }
-            | PaintCmd::PopPassThroughLayer => None,
-            PaintCmd::PushIsolatedLayer {
-                layer_blur_radius,
-                bg_blurs,
-                ..
-            } => {
-                let has_effect = layer_blur_radius.is_some_and(|r| r.is_finite() && r > 0.0)
-                    || !bg_blurs.is_empty()
-                    || probe_list.progressive_layer_blur(idx).is_some()
-                    || probe_list.texture_layer(idx).is_some();
-                has_effect.then_some(grid.halo_pad)
-            }
-            PaintCmd::StrokeBoolean { weight, .. } => {
-                let stroke_pad = if weight.is_finite() && *weight > 0.0 {
-                    (f64::from(*weight) * f64::from(grid.scale))
-                        .ceil()
-                        .clamp(0.0, f64::from(MAX_RENDER_EDGE)) as u32
-                        + 2
-                } else {
-                    2
-                };
-                Some(grid.halo_pad.max(stroke_pad))
-            }
-            PaintCmd::BackgroundBlur { .. }
-            | PaintCmd::Glass { .. }
-            | PaintCmd::ApplyNoise { .. }
-            | PaintCmd::DropShadow { .. }
-            | PaintCmd::InnerShadow { .. } => Some(grid.halo_pad),
-        };
-        if let Some(needed) = extra {
-            pad = Some(pad.map_or(needed, |cur| cur.max(needed)));
-        }
-    }
-    pad
 }
 
 fn sample_bits_from_pixmap(pixmap: &Pixmap, origin: [u32; 2], pass: usize) -> SampleSet {

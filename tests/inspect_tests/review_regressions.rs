@@ -42,7 +42,6 @@ fn element_pngs_stay_charged_in_budget_and_overflow_degrades_with_diagnostic() {
                     backend: RenderBackend::Cpu,
                     ..RenderRequest::default()
                 },
-                ..InspectRequest::default()
             },
         )
         .expect("inspect_at must degrade element pictures instead of failing");

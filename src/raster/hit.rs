@@ -9,6 +9,7 @@ use crate::traits::AssetLookup;
 
 use super::cpu::CpuTinySkiaBackend;
 use super::display_list::{ClipScopeId, DisplayList, PaintCmd, Probe, ProbeOutcome, ProvenanceId};
+#[cfg(test)]
 use super::exact::PASS_COUNT;
 use super::layer_bounds::{Extent, Toucher};
 use super::supersample::set_up_replay;
@@ -17,8 +18,10 @@ use super::transforms::skia_to_transform2d;
 
 #[path = "hit_replay.rs"]
 mod replay;
+#[path = "hit_window.rs"]
+mod window;
 
-use replay::{analyze_commands, boolean_stroke_pad_texels, scope_band_pad};
+use replay::analyze_commands;
 
 /// Bit `4 * texel + pass` of the 16 samples of one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +63,7 @@ pub(crate) struct HitGrid {
     pub(crate) halo_pad: u32,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HitWork {
     pub(crate) scanned: usize,
@@ -70,6 +74,32 @@ pub(crate) struct HitWork {
     pub(crate) mask_drawn: usize,
 }
 
+/// Why a backdrop-dependent mask scope could not be evaluated on a single surface within budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnresolvedMaskReason {
+    LimitExceeded {
+        limit: &'static str,
+        actual: u64,
+        max: u64,
+    },
+}
+
+/// Backdrop-dependent mask scope whose coverage was treated as open because its reads exceeded limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnresolvedMask {
+    pub(crate) scope: ClipScopeId,
+    pub(crate) reason: UnresolvedMaskReason,
+}
+
+/// Outcome of [`hits_at`]: hits front-to-back and any unresolved backdrop masks.
+#[derive(Debug, Default)]
+pub(crate) struct HitResult {
+    pub(crate) hits: Vec<ProvenanceId>,
+    #[cfg(test)]
+    pub(crate) work: HitWork,
+    pub(crate) unresolved_masks: Vec<UnresolvedMask>,
+}
+
 /// Front-to-back nodes covering one pixel of `list` on the 16-sample 2x CPU grid, up to `limit`.
 pub(crate) fn hits_at(
     list: &DisplayList,
@@ -77,7 +107,8 @@ pub(crate) fn hits_at(
     limit: usize,
     assets: &dyn AssetLookup,
     budget: &RequestMemoryBudget,
-) -> DesignResult<(Vec<ProvenanceId>, HitWork)> {
+) -> DesignResult<HitResult> {
+    #[cfg(test)]
     let mut work = HitWork::default();
     if limit == 0
         || list.nodes().is_empty()
@@ -89,7 +120,7 @@ pub(crate) fn hits_at(
         || grid.pixel[0] >= grid.size[0]
         || grid.pixel[1] >= grid.size[1]
     {
-        return Ok((Vec::new(), work));
+        return Ok(HitResult::default());
     }
 
     let analyzed = analyze_commands(list)?;
@@ -118,6 +149,7 @@ pub(crate) fn hits_at(
         grid.size[0].saturating_mul(2),
         grid.size[1].saturating_mul(2),
     ];
+    backend.hit_full_canvas = Some(target_2x);
     let mut toucher = Toucher::new(
         list,
         skia_to_transform2d(whole_ts),
@@ -127,6 +159,7 @@ pub(crate) fn hits_at(
     );
 
     let (mut mini_2x2, _mini_res) = alloc_budgeted_pixmap(budget, 2, 2)?;
+    let mut unresolved_masks = Vec::new();
     let mut state = HitState {
         list,
         grid,
@@ -137,6 +170,8 @@ pub(crate) fn hits_at(
         backend: &mut backend,
         mini_2x2: &mut mini_2x2,
         scope_cache: vec![None; list.clip_scopes().len()],
+        unresolved_masks: &mut unresolved_masks,
+        #[cfg(test)]
         work: &mut work,
     };
 
@@ -147,7 +182,10 @@ pub(crate) fn hits_at(
         if hits.len() >= limit {
             break;
         }
-        state.work.scanned += 1;
+        #[cfg(test)]
+        {
+            state.work.scanned += 1;
+        }
         let info = analyzed.cmd_info[idx];
         if info.in_mask {
             continue;
@@ -170,7 +208,10 @@ pub(crate) fn hits_at(
             let ProbeOutcome::List(probe_list) = list.probe(Probe::Box(owner), budget)? else {
                 continue;
             };
-            state.work.candidates += 1;
+            #[cfg(test)]
+            {
+                state.work.candidates += 1;
+            }
             let samples = state.eval_candidate(&probe_list)?;
             if samples.is_empty() {
                 continue;
@@ -206,7 +247,10 @@ pub(crate) fn hits_at(
                 )));
             }
         };
-        state.work.candidates += 1;
+        #[cfg(test)]
+        {
+            state.work.candidates += 1;
+        }
         let samples = state.eval_candidate(&probe_list)?;
         if samples.is_empty() {
             continue;
@@ -218,7 +262,12 @@ pub(crate) fn hits_at(
         }
     }
 
-    Ok((hits, work))
+    Ok(HitResult {
+        hits,
+        #[cfg(test)]
+        work,
+        unresolved_masks,
+    })
 }
 
 struct HitState<'a, 'b> {
@@ -231,6 +280,8 @@ struct HitState<'a, 'b> {
     backend: &'b mut CpuTinySkiaBackend<'a>,
     mini_2x2: &'b mut Pixmap,
     scope_cache: Vec<Option<SampleSet>>,
+    unresolved_masks: &'b mut Vec<UnresolvedMask>,
+    #[cfg(test)]
     work: &'b mut HitWork,
 }
 
@@ -246,11 +297,11 @@ impl HitState<'_, '_> {
     }
 
     fn eval_candidate(&mut self, probe_list: &DisplayList) -> DesignResult<SampleSet> {
-        let samples = match boolean_stroke_pad_texels(probe_list, self.eff_scale) {
-            Some(pad) => self.replay_padded_window(probe_list, pad)?,
-            None => self.replay_mini_2x2(probe_list)?,
-        };
-        self.work.drawn += probe_list.commands.len() * PASS_COUNT;
+        let samples = self.replay_mini_2x2(probe_list)?;
+        #[cfg(test)]
+        {
+            self.work.drawn += probe_list.commands.len() * PASS_COUNT;
+        }
         Ok(samples)
     }
 
@@ -300,11 +351,11 @@ impl HitState<'_, '_> {
             let own = match outcome {
                 ProbeOutcome::NoSurface => SampleSet::EMPTY,
                 ProbeOutcome::List(probe_list) => {
-                    let samples = match scope_band_pad(&probe_list, self.grid) {
-                        Some(pad) => self.replay_standalone_band(&probe_list, pad)?,
-                        None => self.replay_mini_2x2(&probe_list)?,
-                    };
-                    self.work.mask_drawn += probe_list.commands.len() * PASS_COUNT;
+                    let samples = self.replay_standalone_window(&probe_list)?;
+                    #[cfg(test)]
+                    {
+                        self.work.mask_drawn += probe_list.commands.len() * PASS_COUNT;
+                    }
                     samples
                 }
                 ProbeOutcome::BackdropMask { prefix } => {
@@ -314,8 +365,18 @@ impl HitState<'_, '_> {
                             prefix.end
                         ))
                     })?;
-                    let samples = self.replay_backdrop_mask_band(prefix_end)?;
-                    self.work.mask_drawn += prefix.len() * PASS_COUNT;
+                    let samples = match self.replay_backdrop_mask_window(prefix_end)? {
+                        Ok(samples) => samples,
+                        Err(reason) => {
+                            self.unresolved_masks
+                                .push(UnresolvedMask { scope: id, reason });
+                            SampleSet::ALL
+                        }
+                    };
+                    #[cfg(test)]
+                    {
+                        self.work.mask_drawn += prefix.len() * PASS_COUNT;
+                    }
                     samples
                 }
             };

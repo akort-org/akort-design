@@ -169,8 +169,11 @@ fn grid(pixel: [u32; 2], size: [u32; 2], halo_pad: u32) -> HitGrid {
 fn hit_names(list: &DisplayList, g: HitGrid) -> Vec<String> {
     let budget = RequestMemoryBudget::new(16 * MIB);
     let assets = WorkspaceAssetStore::new();
-    let (hits, _) = hits_at(list, g, 16, &assets, &budget).unwrap();
-    hits.into_iter()
+    let result = hits_at(list, g, 16, &assets, &budget).unwrap();
+    assert!(result.unresolved_masks.is_empty());
+    result
+        .hits
+        .into_iter()
         .map(|id| {
             list.nodes()[id.0 as usize]
                 .occurrence_id
@@ -754,8 +757,8 @@ fn large_screen_depth_1_reports_hit_work_and_stays_fast() {
 
     let budget = RequestMemoryBudget::new(32 * MIB);
     let t0 = Instant::now();
-    let (hits, work) =
-        hits_at(&list, grid([730, 460], [1440, 900], 0), 1, &assets, &budget).unwrap();
+    let result = hits_at(&list, grid([730, 460], [1440, 900], 0), 1, &assets, &budget).unwrap();
+    let (hits, work) = (result.hits, result.work);
     let elapsed = t0.elapsed();
     assert_eq!(hits.len(), 1);
     assert_eq!(work.candidates, 1);
@@ -811,10 +814,10 @@ fn bench_material3_screen_depth_1() {
     let mut last_hits = Vec::new();
     for _ in 0..7 {
         let t0 = Instant::now();
-        let (hits, work) = hits_at(&list, g, 1, &assets, &budget).unwrap();
+        let result = hits_at(&list, g, 1, &assets, &budget).unwrap();
         times.push(t0.elapsed());
-        last_work = work;
-        last_hits = hits;
+        last_work = result.work;
+        last_hits = result.hits;
     }
     times.sort();
     eprintln!(

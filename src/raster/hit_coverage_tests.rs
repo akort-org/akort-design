@@ -275,10 +275,11 @@ fn nested_masks_count_both_in_mask_drawn_and_cache_per_scope() {
     );
 
     let budget = RequestMemoryBudget::new(8 * MIB);
-    let (hits, work) = hits_at(&list, grid([20, 20], [40, 40]), 10, &assets, &budget).unwrap();
-    assert_eq!(hits.len(), 2);
+    let result = hits_at(&list, grid([20, 20], [40, 40]), 10, &assets, &budget).unwrap();
+    assert!(result.unresolved_masks.is_empty());
+    assert_eq!(result.hits.len(), 2);
     // Both masks probed once each (5 cmds * 4 passes = 20 each), cached across "b" and "a".
-    assert_eq!(work.mask_drawn, (5 + 5) * 4);
-    assert_eq!(work.candidates, 2);
-    assert_eq!(work.drawn, 2 * 4);
+    assert_eq!(result.work.mask_drawn, (5 + 5) * 4);
+    assert_eq!(result.work.candidates, 2);
+    assert_eq!(result.work.drawn, 2 * 4);
 }

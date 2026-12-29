@@ -2,32 +2,32 @@
 
 Standalone pure-Rust headless UI design engine, `.akdesign` DSL compiler, lossless binary `.fig` importer/exporter, deterministic GPU (`wgpu`/WGSL) and CPU rasterizer + SVG renderer, linter, visual/structural diff engine, Git VCS toolkit, and read-only Figma-compatible MCP server.
 
-## Figma Render Parity (`v1.1.0`)
+## Figma Render Parity (`v1.2.0`)
 
-Measured strictly at **`--threshold 0 --no-ignore-aa`** (exact straight-RGBA bytes, **zero pixel masks**) against Figma desktop exports across six real-world design systems (`2,614` clean screens, `1,006,969,395` pixels):
+Measured strictly at **`--threshold 0 --no-ignore-aa`** (exact straight-RGBA bytes, **zero pixel masks**) against Figma desktop exports across six real-world design systems (`2,676` screens, ~`1.04` billion pixels), on an RTX 4090:
 
-| Design System | Scale | Clean Screens | Byte-Exact Screens | Changed Pixels / Total Pixels |
+| Design System | Scale | Screens | Wrong Pixels `v1.1.0` | Wrong Pixels `v1.2.0` |
 |---|---:|---:|---:|---:|
-| Umcode | `1×` | `18` | `0` | `313 / 23,273,184` |
-| Vesuvite | `1×` | `12` | `5` | `60 / 15,552,000` |
-| IBM Carbon v11 | `1×` | `85` | `27` | `576 / 123,570,603` |
-| DashStack | `2×` | `103` | `8` | `3,370 / 634,809,600` |
-| Material 3 | `1×` | `373` | `296` | `5,067 / 125,806,514` |
-| Figma Simple Design System (SDS) | `1×` | `2,023` | `1,953` | `3,079 / 83,957,494` |
-| **Total** | — | **`2,614`** | **`2,289`** | **`12,465 / 1,006,969,395`** |
+| Umcode | `1×` | `18` | `313` | `313` |
+| Vesuvite | `1×` | `13` | `78` | `78` |
+| IBM Carbon v11 | `1×` | `85` | `576` | `576` |
+| DashStack | `2×` | `103` | `3,370` | `3,369` |
+| Material 3 | `1×` | `427` | `5,157` | `4,485` |
+| Figma Simple Design System (SDS) | `1×` | `2,030` | `3,353` | `3,353` |
+| **Total** | — | **`2,676`** | **`12,847`** | **`12,174`** |
 
-- **Excluded external-source screens (not in the clean table above):** `62` screens (`71,193` masked px) are excluded solely because of non-reproducible external inputs: `5` screens with Apple-proprietary emoji artwork (vs bundled Noto emoji: `1` Vesuvite, `4` SDS) and `57` screens whose stored `.fig` `derivedTextData` is stale and silently re-kerned/re-wrapped by Figma at export (`54` Material 3, `3` SDS). `240` additional SDS targets whose reference PNGs came from Figma's REST API rather than desktop Export are tracked separately.
+`673` pixels were fixed and `0` broken against `v1.1.0`. (The `v1.1.0` README listed `12,465`, because it left `62` screens out of its table; the counts above include the unexcused pixels of those screens.)
+
+- **Remaining `12,174` pixels:** `9,241` px are Figma's own renderer bugs and non-determinism (`f32` curve cancellation, `r=3` blur ties, uncleared GPU scratch textures), and `2,933` px are scattered sub-pixel differences of `±1` level. `2` px remain on the visual parity gate.
+- **Excused external inputs (not counted above):** `71,193` px on `62` screens depend on inputs that cannot be reproduced: `5` screens with Apple-proprietary emoji artwork (`1` Vesuvite, `4` SDS) and `57` screens whose stored `.fig` `derivedTextData` is stale and silently re-kerned/re-wrapped by Figma at export (`54` Material 3, `3` SDS). `240` additional SDS targets whose reference PNGs came from Figma's REST API rather than desktop Export are tracked separately.
 - **Cross-hardware byte determinism:** **NVIDIA RTX 4090**, **AMD RADV (Ryzen iGPU)**, and the **pure CPU** renderer produce **`0` differing straight-RGBA bytes** across all `3,092 / 3,092` real screens, calibration sheets, and stress sheets.
-- **Remaining `12,465` pixels (`6,806` Figma-side / `5,659` remaining):**
-  - **Figma's own bugs & GPU float artifacts (`6,806` px):** `3,370` px DashStack `f32` Loop-Blinn cubic cancellation noise, `2,713` px Material 3 GPU `r=3` lattice blur tie-breaking, and `723` px from Figma's un-cleared GPU scratch-texture leak on outer shadow rows.
-  - **Remaining renderer differences (`5,659` px):** `2,436` px SDS round-clip glass outer edges, `672` px two focused Material 3 chips, and `2,551` px scattered single-pixel edge/corner bytes across `1,006,969,395` pixels.
 
-### Newer Figma Effects (`v1.1.0`)
+### Newer Figma Effects (`v1.2.0`)
 
 All newer Figma effect payloads survive `.fig ↔ .akdesign` import and compilation losslessly. Every unsupported or approximate case emits an explicit structured diagnostic (no silent fallbacks):
 
-- **Rendered:** Liquid Glass (rounded rectangles), variable-width strokes (straight lines, curves, closed paths, inside alignment), progressive blur (upright layers), and wavering/dynamic strokes (`mt19937` PRNG seeded from `strokeSeed`).
-- **Preserved with warning (not yet rendered):** Noise and Texture effects stay switched off in `v1.1.0` (awaiting full seed-derivation rules) and emit explicit diagnostics when encountered; glass on ellipses/stars, rotated progressive blurs, round caps on thinning variable-width strokes, and very fine wavering steps also emit explicit warnings.
+- **Rendered:** Liquid Glass on rounded rectangles, ellipses, stars, and free shapes; variable-width strokes with their caps; wavering/dynamic strokes (`mt19937` PRNG seeded from `strokeSeed`); upright and rotated progressive blurs; strokes of a different width per side on rounded rectangles; and Noise and Texture, which `v1.1.0` skipped.
+- **Rendered with a warning:** Figma's grain depends on the graphics card that draws it. Noise and Texture reproduce the grain of an RTX 4090 on every backend and report `NoiseEffectApproximated`. Strong glass reflections, bevels on free shapes, round caps on curved width profiles, and progressive blurs above `256` px at `1×` are not proven against Figma and report `GlassEffectApproximated`, `VariableStrokeWidthApproximated`, or `ProgressiveBlurApproximated`.
 
 ### Lossless `.fig ↔ .akdesign` Round-Tripping
 
@@ -90,7 +90,7 @@ nix profile install github:akort-org/akort-design
 Download `akort-design_<VERSION>-1_<amd64|arm64>.deb` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
 
 ```bash
-VERSION=1.1.0 # the release you downloaded
+VERSION=1.2.0 # the release you downloaded
 sudo apt install "./akort-design_${VERSION}-1_amd64.deb"
 ```
 
@@ -99,7 +99,7 @@ sudo apt install "./akort-design_${VERSION}-1_amd64.deb"
 Download `akort-design-<VERSION>-1.<x86_64|aarch64>.rpm` from [GitHub Releases](https://github.com/akort-org/akort-design/releases):
 
 ```bash
-VERSION=1.1.0 # the release you downloaded
+VERSION=1.2.0 # the release you downloaded
 sudo dnf install "./akort-design-${VERSION}-1.x86_64.rpm"
 # openSUSE:
 sudo zypper install "./akort-design-${VERSION}-1.x86_64.rpm"
@@ -107,7 +107,7 @@ sudo zypper install "./akort-design-${VERSION}-1.x86_64.rpm"
 
 ### Alpine / Gentoo / Void
 
-Package definitions live in [packaging/](packaging/) ([APKBUILD](packaging/alpine/APKBUILD), [ebuild](packaging/gentoo/akort-design-1.1.0.ebuild), [Void template](packaging/void/template)) and are not yet in the official repositories. See [packaging/README.md](packaging/README.md) for current toolchain status and maintainer instructions.
+Package definitions live in [packaging/](packaging/) ([APKBUILD](packaging/alpine/APKBUILD), [ebuild](packaging/gentoo/akort-design-1.2.0.ebuild), [Void template](packaging/void/template)) and are not yet in the official repositories. See [packaging/README.md](packaging/README.md) for current toolchain status and maintainer instructions.
 
 ### Shell Installer (`curl`)
 
@@ -123,7 +123,7 @@ less install.sh
 sh install.sh
 
 # Pin a specific version
-curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | sh -s -- --version 1.1.0
+curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | sh -s -- --version 1.2.0
 
 # Override target to the static CPU-only musl build (e.g., on glibc < 2.35)
 curl -fsSL https://raw.githubusercontent.com/akort-org/akort-design/main/packaging/install.sh | \
@@ -137,10 +137,10 @@ Add `akort-design` to `Cargo.toml`:
 ```toml
 [dependencies]
 # Default: GPU (wgpu/WGSL) + CPU + SVG
-akort-design = "1.1.0"
+akort-design = "1.2.0"
 
 # CPU + SVG only (no wgpu dependency)
-# akort-design = { version = "1.1.0", default-features = false }
+# akort-design = { version = "1.2.0", default-features = false }
 ```
 
 Minimal prelude example:
@@ -243,8 +243,8 @@ Commands:
 
 ### Fonts and Color Emoji
 
-- **`--font-dir DIR`** (repeatable on `render`/`export`, `build`/`compile`, `check`, `lint`, `diff`, `watch`, `parity`, `mcp`): searches each directory recursively ahead of `OPENPENCIL_FONT_DIRS`, emitting `BuiltInFontReplaced` and `FontDirUnusable` diagnostics and scoping the compile cache key. In the Rust library API, set `DesignEngineConfig::font_dirs`.
-- **`--emoji <auto|apple|noto|PATH>`** (on `render` PNG, `diff --visual`, `parity --engine rust`, `mcp`): selects the color emoji font (`auto` tries Apple Color Emoji, Noto Color Emoji, then other installed color fonts; `apple`, `noto`, or a font file path restrict rendering to that source only). Missing sources or glyphs emit `EmojiGlyphUnavailable` without silent fallback, and rendering with a non-Apple emoji font emits a once-per-run `EmojiFontNotFigma` diagnostic. Apple Color Emoji is proprietary and may not be redistributed; install or point to your own copy. In the Rust library API, set `DesignEngineConfig::emoji` or override per call via `RenderRequest::emoji`.
+- **`--font-dir DIR`** (repeatable on `render`/`export`, `build`/`compile`, `check`, `lint`, `diff`, `watch`, `parity`, `mcp`, `inspect-at`): searches each directory recursively ahead of `OPENPENCIL_FONT_DIRS`, emitting `BuiltInFontReplaced` and `FontDirUnusable` diagnostics and scoping the compile cache key. In the Rust library API, set `DesignEngineConfig::font_dirs`.
+- **`--emoji <auto|apple|noto|PATH>`** (on `render` PNG, `inspect-at`, `diff --visual`, `parity --engine rust`, `mcp`): selects the color emoji font (`auto` tries Apple Color Emoji, Noto Color Emoji, then other installed color fonts; `apple`, `noto`, or a font file path restrict rendering to that source only). Missing sources or glyphs emit `EmojiGlyphUnavailable` without silent fallback, and rendering with a non-Apple emoji font emits a once-per-run `EmojiFontNotFigma` diagnostic. Apple Color Emoji is proprietary and may not be redistributed; install or point to your own copy. In the Rust library API, set `DesignEngineConfig::emoji` or override per call via `RenderRequest::emoji`.
 
 > **Breaking `.akdesign` syntax change in `v1.1.0`:** `line-height` now strictly requires an explicit unit (`24px`, `155%`, or `auto`). Unitless values (e.g. `line-height=24` or `line-height=1.55`) fail loudly at parse time with a fix hint; existing `v1.0.0` `.akdesign` files using bare pixel line-heights need `px` added.
 
@@ -258,7 +258,16 @@ On a warm hit, `render` and `inspect-at` skip parsing, source/`.fig` decoding, l
 - **Disabling & read-only folders:** Pass `--no-cache` to the CLI (disables only the display-list cache; `--direct` also bypasses the compiled `.fig` cache) or set `list_cache: ListCacheMode::Off` in `RenderRequest`. In a read-only workspace, an existing up-to-date entry can still hit; on a miss the picture and the limits are the same as in a writable one. The compiled `.fig` then goes to an unnamed file in the system's temporary folder, or to memory if that fails too, and the status is `unavailable` (`off` with `--no-cache`).
 - **Never cached:** `--direct` (`render_direct`), repeated `--node` batch sessions, `diff`, `watch`, SVG export, caller-supplied budgets (`render_with_budget`), and frames limited by memory (neither stored nor reused).
 
-<!-- BENCH -->
+Wall time of a whole `akort-design render` process, including its start and the PNG file (median of 3; Ryzen 9 7900X, RTX 4090, on a machine that was also running other work). *Cold* records and stores the entry, *warm* is a hit:
+
+| Screen | `.fig` | Output | GPU cold | GPU warm | CPU cold | CPU warm |
+|---|---:|---:|---:|---:|---:|---:|
+| Material 3 `50723:10929` | `57.8 MB` | `352×580` | `1,361 ms` | `284 ms` | `1,507 ms` | `115 ms` |
+| Umcode `1:2` | `1.0 MB` | `1720×1240` | `504 ms` | `518 ms` | `1,294 ms` | `1,042 ms` |
+| Vesuvite `1:2` | `0.4 MB` | `1440×900` | `399 ms` | `390 ms` | `1,160 ms` | `1,017 ms` |
+| DashStack `0:20272` (`2×`) | `16.7 MB` | `2880×2140` | `540 ms` | `563 ms` | `6,715 ms` | `6,466 ms` |
+
+A hit saves the decoding and layout of the design, so it pays off for large files. Starting the GPU and drawing the pixels take as long as before; for the other three screens a GPU hit is no faster within the noise of the measurement.
 
 ## Inspecting a Rendered Pixel (`inspect-at`)
 
@@ -309,8 +318,9 @@ Typed edits are represented by `EditOp` (`MoveNode`, `ResizeNode`, `SetFill`, `S
 
 ## Release Notes (`v1.2.0`)
 
-- **Breaking change for library users:** `RenderRequest` and `RenderResult` have a new public field `list_cache` (`ListCacheMode` and `ListCacheStatus`). Existing `RenderRequest` struct literals must add `..RenderRequest::default()` (or `list_cache`), and `RenderResult` struct literals must provide an explicit `list_cache: ListCacheStatus::...` field.
-- **Added:** Persistent display-list cache (`.akort/design-cache/dl/`, `render --no-cache`, `list_cache` status reporting); `inspect-at` CLI command and `DesignEngine::inspect_at` API; typed source edits (`EditOp`, `patch_source`, `DesignEngine::apply_edits`) and narrow live display-list patching (`patch_display_list`, `LivePatch`).
+- **Breaking change for library users:** `RenderRequest` and `RenderResult` have a new public field `list_cache` (`ListCacheMode` and `ListCacheStatus`); `RenderRequest` also has `emoji`, `DesignEngineConfig` has `font_dirs` and `emoji`, and `RasterOptions` has `emoji` and `font_dirs`. Existing struct literals of these three must name the new fields or end in `..Default::default()`, and `RenderResult` struct literals must provide an explicit `list_cache: ListCacheStatus::...` field.
+- **Added:** Persistent display-list cache (`.akort/design-cache/dl/`, `render --no-cache`, `list_cache` status reporting); `inspect-at` CLI command and `DesignEngine::inspect_at` API; typed source edits (`EditOp`, `patch_source`, `DesignEngine::apply_edits`) and narrow live display-list patching (`patch_display_list`, `LivePatch`); `--font-dir` and `--emoji`.
+- **Rendering:** Noise and Texture are drawn, glass works on any outline, and strokes, progressive blurs, and image or gradient shadows are closer to Figma, so pictures of designs with these effects change. The cache key covers the emoji source, the font directories, and the fonts themselves.
 - **Changed:** Creating a split project (`import --split` writing a first `akdesign.toml`) now creates `<design-root>/.gitignore` with `.akort/`, or appends `.akort/` while preserving existing bytes intact. Existing rules are read with Git's glob rules: a file that already ignores `.akort/` stays as it is, and so does one whose last matching rule re-includes it with `!`, which is reported as `ProjectGitignoreNotUpdated`. `DisplayListCacheStale` prints as `note:` in the CLI. The root `.gitignore` no longer counts against the file and size limits of a project. Files that a commit replaces keep their permissions. A valid `.akdesign` now also renders where `.akort/design-cache` cannot be written; v1.1.0 failed there.
 
 ## Engineering & Security Guarantees

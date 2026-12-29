@@ -342,6 +342,8 @@ fn p1_gitignore_follows_git_whitespace_and_negation_semantics() {
         b"\xef\xbb\xbf.akort/\n",
         b"\\.akort/\n",
         b"!.akort/\n.akort/\n",
+        b".[a]kort/\n",
+        b"**/.akort/**\n",
     ] {
         let dir = project_with_fig();
         fs::write(dir.path().join(".gitignore"), already_ignored).expect("write .gitignore");
@@ -355,7 +357,12 @@ fn p1_gitignore_follows_git_whitespace_and_negation_semantics() {
     }
 
     // Negation that leaves `.akort/` unignored in the end: respect user decision (leave untouched) AND report ProjectGitignoreNotUpdated.
-    for negated in [b"!.akort/\n".as_slice(), b".akort/\n!.akort/\n"] {
+    for negated in [
+        b"!.akort/\n".as_slice(),
+        b".akort/\n!.akort/\n",
+        b".akort/\n!.akor?/\n",
+        b".akort/*\n!.akort/[a-z]*\n",
+    ] {
         let dir = project_with_fig();
         fs::write(dir.path().join(".gitignore"), negated).expect("write .gitignore");
         let report = split_import(dir.path());
@@ -373,7 +380,7 @@ fn p1_gitignore_follows_git_whitespace_and_negation_semantics() {
         .output()
         .is_ok_and(|o| o.status.success())
     {
-        let cases: [(&[u8], bool); 11] = [
+        let cases: [(&[u8], bool); 15] = [
             (b".akort/\n", true),
             (b".akort/   \n", true),
             (b".akort/  \r\n", true),
@@ -385,6 +392,10 @@ fn p1_gitignore_follows_git_whitespace_and_negation_semantics() {
             (b"/.akort//\n", true),
             (b"!.akort/\n", false),
             (b".akort/\n!.akort/\n", false),
+            (b".akort/\n!.akor?/\n", false),
+            (b".akort/*\n!.akort/[a-z]*\n", false),
+            (b".akor?/\n", true),
+            (b"*\n!*/\n!*.akdesign\n", true),
         ];
         for (initial, expect_git_ignores_after) in cases {
             let dir = project_with_fig();

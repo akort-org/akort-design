@@ -13,11 +13,16 @@ pub(crate) const PROJECT_GITIGNORE: &str = ".gitignore";
 const IGNORE_LINE: &[u8] = b".akort/";
 const NOT_UPDATED: &str = "ProjectGitignoreNotUpdated";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkDirRule {
-    Ignore,
-    Negate,
-}
+const WORK_DIR: &str = ".akort";
+
+/// Files as they lie in the work directory; it is ignored if every one of them is.
+const WORK_FILES: [&str; 5] = [
+    ".akort/file",
+    ".akort/design.lock",
+    ".akort/tx/staging/file",
+    ".akort/conflicts/file",
+    ".akort/design-cache/dl/file",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkDirIgnoreState {
@@ -26,86 +31,253 @@ enum WorkDirIgnoreState {
     Negated,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Ignore,
+    Negate,
+}
+
+/// One line of a `.gitignore`, taken apart as Git's `parse_path_pattern` does.
+struct Rule<'a> {
+    verdict: Verdict,
+    directory_only: bool,
+    /// Without a slash the pattern meets the last name of a path, else the whole path.
+    name_only: bool,
+    pattern: &'a [u8],
+}
+
 fn strip_unescaped_trailing_spaces(line: &[u8]) -> &[u8] {
-    let mut end = line.len();
-    while end > 0 && line[end - 1] == b' ' {
-        let mut backslashes = 0usize;
-        let mut i = end - 1;
-        while i > 0 && line[i - 1] == b'\\' {
-            backslashes += 1;
-            i -= 1;
+    let mut end = 0usize;
+    let mut at = 0usize;
+    while at < line.len() {
+        let step = if line[at] == b'\\' { 2 } else { 1 };
+        if line[at] != b' ' {
+            end = (at + step).min(line.len());
         }
-        if backslashes % 2 == 1 {
-            break;
-        }
-        end -= 1;
+        at += step;
     }
     &line[..end]
 }
 
-fn unescape_pattern(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'\\' {
-            let next = *raw.get(i + 1)?;
-            out.push(next);
-            i += 2;
-        } else {
-            out.push(raw[i]);
-            i += 1;
+impl<'a> Rule<'a> {
+    fn parse(raw_line: &'a [u8]) -> Option<Self> {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        // Git reads a line as a C string.
+        let line = line.split(|byte| *byte == 0).next().unwrap_or(line);
+        if line.starts_with(b"#") {
+            return None;
         }
+        let line = strip_unescaped_trailing_spaces(line);
+        let (verdict, pattern) = match line.strip_prefix(b"!") {
+            Some(rest) => (Verdict::Negate, rest),
+            None => (Verdict::Ignore, line),
+        };
+        let (directory_only, pattern) = match pattern.strip_suffix(b"/") {
+            Some(rest) => (true, rest),
+            None => (false, pattern),
+        };
+        (!pattern.is_empty()).then(|| Self {
+            verdict,
+            directory_only,
+            name_only: !pattern.contains(&b'/'),
+            pattern,
+        })
     }
-    Some(out)
+
+    fn matches(&self, path: &str, is_dir: bool) -> bool {
+        if self.directory_only && !is_dir {
+            return false;
+        }
+        if self.name_only {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            return glob_matches(self.pattern, name.as_bytes());
+        }
+        let pattern = self.pattern.strip_prefix(b"/").unwrap_or(self.pattern);
+        glob_matches(pattern, path.as_bytes())
+    }
 }
 
-/// Classifies one `.gitignore` line under Git's whitespace, escape, and negation rules for root `.akort/`.
-fn classify_work_dir_line(raw_line: &[u8]) -> Option<WorkDirRule> {
-    let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-    if line.is_empty() || line[0] == b'#' {
-        return None;
-    }
-    let line = strip_unescaped_trailing_spaces(line);
-    if line.is_empty() {
-        return None;
-    }
-    let (rule, pattern) = if let Some(rest) = line.strip_prefix(b"!") {
-        (WorkDirRule::Negate, rest)
-    } else {
-        (WorkDirRule::Ignore, line)
-    };
-    let pattern = pattern.strip_prefix(b"/").unwrap_or(pattern);
-    let pattern = if pattern.ends_with(b"/") {
-        let mut backslashes = 0usize;
-        let mut i = pattern.len() - 1;
-        while i > 0 && pattern[i - 1] == b'\\' {
-            backslashes += 1;
-            i -= 1;
+/// Bytes a `[...]` of a pattern stands for.
+struct ByteSet {
+    bytes: [bool; 256],
+    negated: bool,
+}
+
+impl ByteSet {
+    /// Reads the set behind its `[`; gives it with the position behind its `]`, or `None` if it is malformed.
+    fn parse(pattern: &[u8], mut at: usize) -> Option<(Self, usize)> {
+        let negated = matches!(pattern.get(at), Some(b'!' | b'^'));
+        at += usize::from(negated);
+        let mut bytes = [false; 256];
+        // Start of a possible range; none right behind a range or a class.
+        let mut previous: Option<u8> = None;
+        let mut first = true;
+        loop {
+            let byte = *pattern.get(at)?;
+            if byte == b']' && !first {
+                return Some((Self { bytes, negated }, at + 1));
+            }
+            first = false;
+            let next = pattern.get(at + 1).copied();
+            if byte == b'-'
+                && let Some(low) = previous
+                && next.is_some_and(|end| end != b']')
+            {
+                at += 1;
+                if pattern[at] == b'\\' {
+                    at += 1;
+                }
+                let high = *pattern.get(at)?;
+                for inside in low..=high {
+                    bytes[usize::from(inside)] = true;
+                }
+                previous = None;
+            } else if byte == b'['
+                && next == Some(b':')
+                && let Some(len) = pattern[at + 2..].iter().position(|b| *b == b']')
+                && len > 0
+                && pattern[at + 1 + len] == b':'
+            {
+                let class = byte_class(&pattern[at + 2..at + 1 + len])?;
+                for inside in 0..=u8::MAX {
+                    bytes[usize::from(inside)] |= class(&inside);
+                }
+                at += 2 + len;
+                previous = None;
+            } else {
+                if byte == b'\\' {
+                    at += 1;
+                }
+                let own = *pattern.get(at)?;
+                bytes[usize::from(own)] = true;
+                previous = Some(own);
+            }
+            at += 1;
         }
-        if backslashes.is_multiple_of(2) {
-            &pattern[..pattern.len() - 1]
-        } else {
-            pattern
+    }
+
+    fn holds(&self, byte: u8) -> bool {
+        byte != b'/' && self.bytes[usize::from(byte)] != self.negated
+    }
+}
+
+fn byte_class(name: &[u8]) -> Option<fn(&u8) -> bool> {
+    Some(match name {
+        b"alnum" => u8::is_ascii_alphanumeric,
+        b"alpha" => u8::is_ascii_alphabetic,
+        b"blank" => |byte| matches!(byte, b' ' | b'\t'),
+        b"cntrl" => u8::is_ascii_control,
+        b"digit" => u8::is_ascii_digit,
+        b"graph" => u8::is_ascii_graphic,
+        b"lower" => u8::is_ascii_lowercase,
+        b"print" => |byte| matches!(byte, b' '..=b'~'),
+        b"punct" => u8::is_ascii_punctuation,
+        b"space" => u8::is_ascii_whitespace,
+        b"upper" => u8::is_ascii_uppercase,
+        b"xdigit" => u8::is_ascii_hexdigit,
+        _ => return None,
+    })
+}
+
+/// Git's `wildmatch` with `WM_PATHNAME`: `reached[i]` says that the pattern so far can stand for `text[..i]`.
+fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let mut reached = vec![false; text.len() + 1];
+    reached[0] = true;
+    let mut at = 0usize;
+    while at < pattern.len() {
+        if !reached.contains(&true) {
+            return false;
         }
-    } else {
-        pattern
+        if pattern[at] == b'*' {
+            let stars = pattern[at..].iter().take_while(|b| **b == b'*').count();
+            let rest = &pattern[at + stars..];
+            let deep = stars > 1
+                && (at == 0 || pattern[at - 1] == b'/')
+                && (rest.is_empty() || rest.starts_with(b"/") || rest.starts_with(b"\\/"));
+            at += stars;
+            let before = reached.clone();
+            for i in 1..reached.len() {
+                reached[i] |= reached[i - 1] && (deep || text[i - 1] != b'/');
+            }
+            // `**/` also stands for no directory at all.
+            if deep && rest.starts_with(b"/") {
+                for i in (1..reached.len()).rev() {
+                    reached[i] = before[i] || (reached[i - 1] && text[i - 1] == b'/');
+                }
+                reached[0] = before[0];
+                at += 1;
+            }
+            continue;
+        }
+        let set = match pattern[at] {
+            b'[' => match ByteSet::parse(pattern, at + 1) {
+                Some((set, end)) => {
+                    at = end;
+                    Some(set)
+                }
+                None => return false,
+            },
+            _ => None,
+        };
+        let mut wanted = None;
+        if set.is_none() {
+            if pattern[at] != b'?' {
+                at += usize::from(pattern[at] == b'\\');
+                let Some(byte) = pattern.get(at) else {
+                    return false;
+                };
+                wanted = Some(*byte);
+            }
+            at += 1;
+        }
+        for i in (0..text.len()).rev() {
+            let fits = match (&set, wanted) {
+                (Some(set), _) => set.holds(text[i]),
+                (None, Some(byte)) => text[i] == byte,
+                (None, None) => text[i] != b'/',
+            };
+            reached[i + 1] = reached[i] && fits;
+        }
+        reached[0] = false;
+    }
+    reached[text.len()]
+}
+
+/// What the last rule that matches says about `path`; nothing below an ignored directory can be re-included.
+fn verdict_for(rules: &[Rule<'_>], path: &str, is_dir: bool) -> Option<Verdict> {
+    let last = |path: &str, is_dir: bool| {
+        let mut newest_first = rules.iter().rev();
+        newest_first
+            .find(|rule| rule.matches(path, is_dir))
+            .map(|rule| rule.verdict)
     };
-    let unescaped = unescape_pattern(pattern)?;
-    (unescaped == b".akort").then_some(rule)
+    let mut parents = path.match_indices('/').map(|(at, _)| &path[..at]);
+    if parents.any(|parent| last(parent, true) == Some(Verdict::Ignore)) {
+        return Some(Verdict::Ignore);
+    }
+    last(path, is_dir)
+}
+
+fn parse_rules(existing: &[u8]) -> Vec<Rule<'_>> {
+    let body = existing.strip_prefix(b"\xef\xbb\xbf").unwrap_or(existing);
+    body.split(|byte| *byte == b'\n')
+        .filter_map(Rule::parse)
+        .collect()
 }
 
 fn classify_work_dir_ignore(existing: &[u8]) -> WorkDirIgnoreState {
-    let body = existing.strip_prefix(b"\xef\xbb\xbf").unwrap_or(existing);
-    let mut last: Option<WorkDirRule> = None;
-    for line in body.split(|byte| *byte == b'\n') {
-        if let Some(rule) = classify_work_dir_line(line) {
-            last = Some(rule);
-        }
+    let rules = parse_rules(existing);
+    let mut files = WORK_FILES.iter();
+    if files.all(|file| verdict_for(&rules, file, false) == Some(Verdict::Ignore)) {
+        return WorkDirIgnoreState::Ignored;
     }
-    match last {
-        None => WorkDirIgnoreState::NotMatched,
-        Some(WorkDirRule::Ignore) => WorkDirIgnoreState::Ignored,
-        Some(WorkDirRule::Negate) => WorkDirIgnoreState::Negated,
+    // A negation counts as meant for the work directory if it names it or any file in it.
+    let negated = verdict_for(&rules, WORK_DIR, true) == Some(Verdict::Negate)
+        || verdict_for(&rules, WORK_FILES[0], false) == Some(Verdict::Negate);
+    if negated {
+        WorkDirIgnoreState::Negated
+    } else {
+        WorkDirIgnoreState::NotMatched
     }
 }
 
@@ -181,7 +353,7 @@ pub fn plan_project_gitignore(
             code: NOT_UPDATED.to_owned(),
             node_id: None,
             message: format!(
-                "`{PROJECT_GITIGNORE}` re-includes `.akort/` via a negation rule, so it was left as it is"
+                "`{PROJECT_GITIGNORE}` re-includes `.akort/` or files in it with a `!` rule, so it was left as it is"
             ),
         })),
         WorkDirIgnoreState::NotMatched => {
@@ -201,82 +373,5 @@ pub fn plan_project_gitignore(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn appends_one_line_and_keeps_every_byte() {
-        let cases: [(&[u8], &[u8]); 8] = [
-            (b"", b".akort/\n"),
-            (b"target\n", b"target\n.akort/\n"),
-            (b"target", b"target\n.akort/\n"),
-            (b"a\r\nb\r\n", b"a\r\nb\r\n.akort/\r\n"),
-            (b"a\r\nb", b"a\r\nb\r\n.akort/\r\n"),
-            (b"\xff\xfe\n", b"\xff\xfe\n.akort/\n"),
-            (
-                b"# .akort/\nx/.akort\n.akort/cache\n",
-                b"# .akort/\nx/.akort\n.akort/cache\n.akort/\n",
-            ),
-            (b"  .akort/\n", b"  .akort/\n.akort/\n"),
-        ];
-        for (existing, expected) in cases {
-            assert_eq!(
-                classify_work_dir_ignore(existing),
-                WorkDirIgnoreState::NotMatched,
-                "{existing:?}"
-            );
-            assert_eq!(append_work_dir_ignore(existing), expected);
-        }
-    }
-
-    #[test]
-    fn git_whitespace_escapes_and_last_match_rules() {
-        for spelling in [".akort", ".akort/", "/.akort", "/.akort/", "\\.akort/"] {
-            for line in [spelling.to_owned(), format!("{spelling}   \r")] {
-                let text = format!("target\n{line}\nnode_modules\n");
-                assert_eq!(
-                    classify_work_dir_ignore(text.as_bytes()),
-                    WorkDirIgnoreState::Ignored,
-                    "{line:?}"
-                );
-            }
-            let negated = format!("target\n!{spelling}\nnode_modules\n");
-            assert_eq!(
-                classify_work_dir_ignore(negated.as_bytes()),
-                WorkDirIgnoreState::Negated,
-                "negated {spelling:?}"
-            );
-        }
-
-        assert_eq!(
-            classify_work_dir_ignore(b".akort/\n!.akort/\n"),
-            WorkDirIgnoreState::Negated
-        );
-        assert_eq!(
-            classify_work_dir_ignore(b"!.akort/\n.akort/\n"),
-            WorkDirIgnoreState::Ignored
-        );
-        assert_eq!(
-            classify_work_dir_ignore(b"\xef\xbb\xbf.akort/\n"),
-            WorkDirIgnoreState::Ignored
-        );
-
-        for non_matching in [
-            b" .akort/\n".as_slice(),
-            b"  .akort/\n",
-            b".akort/\t\n",
-            b".akort/\\ \n",
-            b".akort/  \\ \n",
-            b".akort/   \\\n",
-            b".akort\\\\\n",
-            b"/.akort//\n",
-            b"\\!.akort/\n",
-        ] {
-            assert_eq!(
-                classify_work_dir_ignore(non_matching),
-                WorkDirIgnoreState::NotMatched,
-                "{non_matching:?}"
-            );
-        }
-    }
-}
+#[path = "gitignore_tests.rs"]
+mod tests;

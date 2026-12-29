@@ -7,15 +7,17 @@ use crate::ir::{
     binding_covers_field, effective_binding, normalize_f32,
 };
 use crate::lang::formatter::{escape_str, fmt_f32};
-use crate::lang::lexer::{Token, TokenKind, lex_with_limits};
-use crate::lang::parser::syntax::{AttrSyntax, ModuleSyntax, NodeSyntax, TokenSyntax};
+use crate::lang::lexer::{TokenKind, lex_with_limits};
+use crate::lang::parser::syntax::{AttrSyntax, ModuleSyntax, NodeSyntax};
 use crate::limits::DesignLimits;
 
 use super::op::{
     EditOp, EditRefusal, FillValue, OverrideEdit, TextChange, check_override_fills,
-    format_fill_value, format_ident_or_string, format_override_edit, format_variable_value,
-    override_matches, validate_token_value,
+    format_fill_value, format_override_edit, override_matches,
 };
+use super::paint::{find_block_paint, plan_solid_paint};
+use super::place::{create_body, insert_first_in_body, insert_last_in_body, keep_tokens_apart};
+use super::plan_token::plan_token;
 use super::source_patch::{check_bound_field, has_linear_transform};
 
 pub(super) struct OpPlan {
@@ -23,7 +25,7 @@ pub(super) struct OpPlan {
     pub(super) header_fill_binding: bool,
 }
 
-fn plain_plan(raw_edits: Vec<TextChange>) -> OpPlan {
+pub(super) fn plain_plan(raw_edits: Vec<TextChange>) -> OpPlan {
     OpPlan {
         raw_edits,
         header_fill_binding: false,
@@ -31,6 +33,19 @@ fn plain_plan(raw_edits: Vec<TextChange>) -> OpPlan {
 }
 
 pub(super) fn plan_op(
+    source: &str,
+    file: Option<&str>,
+    doc: &AkDesignDocument,
+    syntax: &ModuleSyntax,
+    op: &EditOp,
+    limits: &DesignLimits,
+) -> Result<OpPlan, EditRefusal> {
+    let mut plan = plan_edits(source, file, doc, syntax, op, limits)?;
+    keep_tokens_apart(source, &mut plan.raw_edits);
+    Ok(plan)
+}
+
+fn plan_edits(
     source: &str,
     file: Option<&str>,
     doc: &AkDesignDocument,
@@ -56,14 +71,17 @@ pub(super) fn plan_op(
             doc,
             syntax,
         ),
-        EditOp::SetText { node, content } => plan_header_attr(
-            node,
-            "content",
-            BindingField::TextContent,
-            format!("\"{}\"", escape_str(content)),
-            doc,
-            syntax,
-        ),
+        EditOp::SetText { node, content } => {
+            check_list_lines(source, file, node, content, syntax, limits)?;
+            plan_header_attr(
+                node,
+                "content",
+                BindingField::TextContent,
+                format!("\"{}\"", escape_str(content)),
+                doc,
+                syntax,
+            )
+        }
         EditOp::SetOverride {
             instance,
             target_path,
@@ -95,6 +113,36 @@ pub(super) fn plan_op(
             limits,
         ),
     }
+}
+
+/// `list=[...]` may not speak of more lines than the text has.
+fn check_list_lines(
+    source: &str,
+    file: Option<&str>,
+    node: &NodeId,
+    content: &str,
+    syntax: &ModuleSyntax,
+    limits: &DesignLimits,
+) -> Result<(), EditRefusal> {
+    let ns = syntax.nodes.get(node).ok_or(EditRefusal::NodeNotFound)?;
+    let lists = ns.attrs.iter().rev().filter(|attr| attr.key == "list");
+    let mut values = lists.map(|attr| &source[attr.value.clone()]);
+    let Some(list) = values.find(|value| value.starts_with('[')) else {
+        return Ok(());
+    };
+    let tokens = lex_with_limits(list, file, limits)
+        .map_err(|err| EditRefusal::InvalidValue(err.to_string()))?;
+    let entries = tokens
+        .iter()
+        .filter(|token| matches!(token.kind, TokenKind::Ident(_)))
+        .count();
+    let lines = content.split('\n').count();
+    if entries > lines {
+        return Err(EditRefusal::InvalidValue(format!(
+            "`list` of the node speaks of {entries} lines, but the new text has {lines}"
+        )));
+    }
+    Ok(())
 }
 
 fn plan_header_attr(
@@ -281,66 +329,42 @@ fn plan_fill(
         });
     }
 
-    let formatted = format_fill_value(value);
     if index < rec.fills.len() {
-        let fill_syn = ns.fills.get(index).ok_or(EditRefusal::NoSolidFill)?;
-        let Some(range) = fill_syn.color.clone() else {
-            if fill_syn.is_token {
-                let token = match &rec.fills[index].kind {
+        let fill = ns.fills.get(index).ok_or(EditRefusal::NoSolidFill)?;
+        let in_header = fill.paint.start < ns.header_end;
+        let mut header_fill_binding = false;
+        if in_header && matches!(value, FillValue::Token(_)) {
+            if index != 0 {
+                if matches!(
+                    rec.fills[index].kind,
                     PaintKind::Solid {
-                        token_ref: Some(tok),
+                        token_ref: Some(_),
                         ..
-                    } => tok.clone(),
-                    _ => {
-                        effective_binding(&rec.variable_bindings.fields, BindingField::Fill(index))
-                            .unwrap_or_default()
-                            .to_owned()
                     }
-                };
+                ) {
+                    return Err(EditRefusal::InvalidValue(
+                        "header fill token also binds the first fill".to_owned(),
+                    ));
+                }
+                let edits = plan_move_header_fill_to_body(
+                    source,
+                    file,
+                    ns,
+                    index,
+                    &format_fill_value(value),
+                    limits,
+                )?;
+                return Ok(plain_plan(edits));
+            }
+            if let Some(token) = header_fill_token_after(ns, rec, index) {
                 return Err(EditRefusal::BoundToToken { token });
             }
-            return Err(EditRefusal::NoSolidFill);
-        };
-
-        let in_header = range.start < ns.header_end;
-        if in_header && matches!(value, FillValue::Token(_)) {
-            let first_solid = rec
-                .fills
-                .iter()
-                .position(|p| matches!(p.kind, PaintKind::Solid { .. }));
-            let later_header_token = header_fill_token_after(ns, rec, index);
-            if index == 0 && first_solid == Some(0) {
-                if let Some(tok) = later_header_token {
-                    return Err(EditRefusal::BoundToToken { token: tok });
-                }
-                return Ok(OpPlan {
-                    raw_edits: vec![TextChange {
-                        range,
-                        inserted: formatted,
-                    }],
-                    header_fill_binding: true,
-                });
-            }
-            if matches!(
-                rec.fills[index].kind,
-                PaintKind::Solid {
-                    token_ref: Some(_),
-                    ..
-                }
-            ) {
-                return Err(EditRefusal::InvalidValue(
-                    "header fill token also binds the first fill".to_owned(),
-                ));
-            }
-            return plan_move_header_fill_to_body(
-                source, file, ns, index, &range, &formatted, limits,
-            );
+            header_fill_binding = true;
         }
-
-        return Ok(plain_plan(vec![TextChange {
-            range,
-            inserted: formatted,
-        }]));
+        return Ok(OpPlan {
+            raw_edits: plan_solid_paint(source, file, &fill.paint, value, limits)?,
+            header_fill_binding,
+        });
     }
 
     if rec.fills.is_empty() && index == 0 {
@@ -349,23 +373,31 @@ fn plan_fill(
                 token: tok.to_owned(),
             });
         }
-        let header_fill_binding = matches!(value, FillValue::Token(_));
-        let edit = if rec.text.as_ref().is_some_and(|t| t.no_fill)
-            && let Some(attr) = find_last_attr(ns, "fill")
-        {
-            TextChange {
-                range: attr.value.clone(),
-                inserted: formatted,
+        let formatted = format_fill_value(value);
+        let mut none_attrs: Vec<&AttrSyntax> = ns
+            .attrs
+            .iter()
+            .filter(|attr| attr.key == "fill" && &source[attr.value.clone()] == "none")
+            .collect();
+        let raw_edits = match none_attrs.pop() {
+            Some(last) => {
+                let mut edits = vec![TextChange {
+                    range: last.value.clone(),
+                    inserted: formatted,
+                }];
+                for attr in none_attrs {
+                    edits.push(remove_header_attr(source, file, ns, &attr.value, limits)?);
+                }
+                edits
             }
-        } else {
-            TextChange {
+            None => vec![TextChange {
                 range: ns.header_end..ns.header_end,
                 inserted: format!(" fill={formatted}"),
-            }
+            }],
         };
         return Ok(OpPlan {
-            raw_edits: vec![edit],
-            header_fill_binding,
+            raw_edits,
+            header_fill_binding: matches!(value, FillValue::Token(_)),
         });
     }
 
@@ -386,13 +418,11 @@ fn header_fill_token_after(
     after_index: usize,
 ) -> Option<String> {
     let mut last_tok: Option<String> = None;
-    for (i, fs) in ns.fills.iter().enumerate().skip(after_index + 1) {
-        let Some(r) = &fs.color else {
-            continue;
-        };
-        if r.start >= ns.header_end {
-            break;
-        }
+    let header_fills = ns
+        .fills
+        .iter()
+        .take_while(|fs| fs.paint.start < ns.header_end);
+    for (i, _) in header_fills.enumerate().skip(after_index + 1) {
         if let Some(Paint {
             kind:
                 PaintKind::Solid {
@@ -408,94 +438,49 @@ fn header_fill_token_after(
     last_tok
 }
 
-/// Moves the last header fill into the first line of the node body so `$token` does not trigger the header's implicit fill-0 binding.
+/// Moves the last header fill to the front of the node body so `$token` does not trigger the header's implicit fill-0 binding.
 fn plan_move_header_fill_to_body(
     source: &str,
     file: Option<&str>,
     ns: &NodeSyntax,
     index: usize,
-    value_range: &Range<usize>,
     formatted: &str,
     limits: &DesignLimits,
-) -> Result<OpPlan, EditRefusal> {
+) -> Result<Vec<TextChange>, EditRefusal> {
     let last_header_fill = ns
         .fills
         .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, fs)| fs.color.as_ref().is_some_and(|r| r.start < ns.header_end))
-        .map(|(i, _)| i);
+        .rposition(|fill| fill.paint.start < ns.header_end);
     if last_header_fill != Some(index) {
         return Err(EditRefusal::InvalidValue(
             "cannot bind a non-last header fill to a token without binding fill 0 or reordering fills"
                 .to_owned(),
         ));
     }
-
-    let key_span = find_attr_key_span(source, file, ns.span.start, value_range, limits)
-        .ok_or_else(|| {
-            EditRefusal::InvalidValue("cannot locate header fill attribute".to_owned())
-        })?;
-    let bytes = source.as_bytes();
-    let mut remove_start = key_span.start;
-    while remove_start > ns.span.start && matches!(bytes[remove_start - 1], b' ' | b'\t') {
-        remove_start -= 1;
-    }
-
-    let nl = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+    let removal = remove_header_attr(source, file, ns, &ns.fills[index].paint, limits)?;
+    let line = format!("fill {formatted}");
+    let insertion = match &ns.body {
+        Some(body) => insert_first_in_body(source, ns, body, &line),
+        None => create_body(source, ns, &line),
     };
-    let base_indent = line_indent_at(source, ns.span.start);
-    let child_indent = format!("{base_indent}  ");
+    Ok(vec![removal, insertion])
+}
 
-    if let Some(body) = &ns.body {
-        let after_brace = body.start + 1;
-        let insert = if source[after_brace..].starts_with("\r\n") {
-            let at = after_brace + 2;
-            TextChange {
-                range: at..at,
-                inserted: format!("{child_indent}fill {formatted}{nl}"),
-            }
-        } else if source[after_brace..].starts_with('\n') {
-            let at = after_brace + 1;
-            TextChange {
-                range: at..at,
-                inserted: format!("{child_indent}fill {formatted}{nl}"),
-            }
-        } else {
-            TextChange {
-                range: after_brace..after_brace,
-                inserted: format!(" fill {formatted}"),
-            }
-        };
-        return Ok(plain_plan(vec![
-            TextChange {
-                range: remove_start..value_range.end,
-                inserted: String::new(),
-            },
-            insert,
-        ]));
-    }
-
-    let body_block = format!(" {{{nl}{child_indent}fill {formatted}{nl}{base_indent}}}");
-    if value_range.end == ns.header_end {
-        return Ok(plain_plan(vec![TextChange {
-            range: remove_start..value_range.end,
-            inserted: body_block,
-        }]));
-    }
-    Ok(plain_plan(vec![
-        TextChange {
-            range: remove_start..value_range.end,
-            inserted: String::new(),
-        },
-        TextChange {
-            range: ns.header_end..ns.header_end,
-            inserted: body_block,
-        },
-    ]))
+/// Removes `key=value` from a header together with the blanks before it.
+fn remove_header_attr(
+    source: &str,
+    file: Option<&str>,
+    ns: &NodeSyntax,
+    value: &Range<usize>,
+    limits: &DesignLimits,
+) -> Result<TextChange, EditRefusal> {
+    let key = find_attr_key_span(source, file, ns.span.start, value, limits)
+        .ok_or_else(|| EditRefusal::InvalidValue("cannot locate header attribute".to_owned()))?;
+    let before = source[ns.span.start..key.start].trim_end_matches([' ', '\t']);
+    Ok(TextChange {
+        range: ns.span.start + before.len()..value.end,
+        inserted: String::new(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -528,362 +513,51 @@ fn plan_override(
             && (ov_syn.key.as_deref() == Some(key)
                 || (ov_syn.key.is_none() && matches!(value, OverrideEdit::Fill(_))))
     }) {
+        let range = ov_syn.value.clone().ok_or_else(|| {
+            EditRefusal::InvalidValue("override value range unavailable".to_owned())
+        })?;
         if let (Some(OverrideValue::Fills(paints)), OverrideEdit::Fill(fv)) =
             (rec.instance_overrides.get(idx).map(|ov| &ov.value), value)
         {
             check_override_fills(paints, fv)?;
+            let paint = if ov_syn.key.is_none() {
+                find_block_paint(source, file, &range, limits)?
+            } else {
+                (!paints.is_empty()).then(|| range.clone())
+            };
+            if let Some(paint) = paint {
+                return Ok(plain_plan(plan_solid_paint(
+                    source, file, &paint, fv, limits,
+                )?));
+            }
+            if ov_syn.key.is_none() {
+                let at = range.end - 1;
+                let gap = if source[..at].ends_with(char::is_whitespace) {
+                    ""
+                } else {
+                    " "
+                };
+                return Ok(plain_plan(vec![TextChange {
+                    range: at..at,
+                    inserted: format!("{gap}fill {formatted_value} "),
+                }]));
+            }
         }
-        let range = ov_syn.value.clone().ok_or_else(|| {
-            EditRefusal::InvalidValue("override value range unavailable".to_owned())
-        })?;
-        if ov_syn.key.is_none()
-            && let Some(narrow) =
-                narrow_fill_override_block(source, file, &range, &formatted_value, limits)
-        {
-            return Ok(plain_plan(vec![narrow]));
-        }
-        let inserted = if ov_syn.key.is_none() {
-            format!("{key}={formatted_value}")
-        } else {
-            formatted_value
-        };
-        return Ok(plain_plan(vec![TextChange { range, inserted }]));
+        return Ok(plain_plan(vec![TextChange {
+            range,
+            inserted: formatted_value,
+        }]));
     }
 
-    let nl = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let base_indent = line_indent_at(source, ns.span.start);
-    let child_indent = format!("{base_indent}  ");
     let line = format!(
         "override \"{}\" {key}={formatted_value}",
         escape_str(target_path)
     );
-
-    let edit = if let Some(body) = &ns.body {
-        let close_pos = body.end.saturating_sub(1);
-        let line_start = source[..close_pos].rfind('\n').map_or(0, |pos| pos + 1);
-        if source[line_start..close_pos]
-            .bytes()
-            .all(|b| b == b' ' || b == b'\t')
-        {
-            TextChange {
-                range: line_start..line_start,
-                inserted: format!("{child_indent}{line}{nl}"),
-            }
-        } else {
-            TextChange {
-                range: close_pos..close_pos,
-                inserted: format!("{nl}{child_indent}{line}{nl}{base_indent}"),
-            }
-        }
-    } else {
-        TextChange {
-            range: ns.header_end..ns.header_end,
-            inserted: format!(" {{{nl}{child_indent}{line}{nl}{base_indent}}}"),
-        }
+    let edit = match &ns.body {
+        Some(body) => insert_last_in_body(source, ns, body, &line),
+        None => create_body(source, ns, &line),
     };
     Ok(plain_plan(vec![edit]))
-}
-
-/// Narrows an `override "target" { ... }` fill block edit to the inner color/token value so surrounding trivia and comments stay intact.
-fn narrow_fill_override_block(
-    source: &str,
-    file: Option<&str>,
-    block_range: &Range<usize>,
-    formatted_value: &str,
-    limits: &DesignLimits,
-) -> Option<TextChange> {
-    let slice = source.get(block_range.clone())?;
-    let tokens = lex_with_limits(slice, file, limits).ok()?;
-    if tokens.len() < 3
-        || tokens.first()?.kind != TokenKind::LBrace
-        || tokens.get(tokens.len() - 2)?.kind != TokenKind::RBrace
-    {
-        return None;
-    }
-    let rbrace_idx = tokens.len() - 2;
-    if rbrace_idx == 1 {
-        let insert_at = block_range.start + tokens[rbrace_idx].start_byte;
-        let prev_is_ws = source
-            .as_bytes()
-            .get(insert_at.saturating_sub(1))
-            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-        let inserted = if prev_is_ws {
-            format!("fill {formatted_value} ")
-        } else {
-            format!(" fill {formatted_value} ")
-        };
-        return Some(TextChange {
-            range: insert_at..insert_at,
-            inserted,
-        });
-    }
-    if !matches!(&tokens[1].kind, TokenKind::Ident(k) if k == "fill") {
-        return None;
-    }
-
-    let (head_color, solid_end, mut idx) = match scan_paint_value(&tokens, 2, rbrace_idx) {
-        Some((span, next)) => (Some(span), None, next),
-        None if matches!(&tokens.get(2)?.kind, TokenKind::Ident(s) if s == "solid") => {
-            (None, Some(tokens[2].end_byte), 3)
-        }
-        None => return None,
-    };
-
-    let mut color_attr: Option<Range<usize>> = None;
-    let mut color_attr_count = 0usize;
-    while idx < rbrace_idx {
-        let TokenKind::Ident(attr_key) = &tokens[idx].kind else {
-            return None;
-        };
-        if tokens.get(idx + 1).map(|t| &t.kind) != Some(&TokenKind::Eq) {
-            return None;
-        }
-        let val_idx = idx + 2;
-        if val_idx >= rbrace_idx {
-            return None;
-        }
-        let (val_span, next) = scan_attr_value(&tokens, val_idx, rbrace_idx)?;
-        if attr_key == "color" {
-            color_attr = Some(val_span);
-            color_attr_count += 1;
-        }
-        idx = next;
-    }
-
-    if let Some(rel) = head_color {
-        if color_attr_count > 0 {
-            return None;
-        }
-        return Some(TextChange {
-            range: (block_range.start + rel.start)..(block_range.start + rel.end),
-            inserted: formatted_value.to_owned(),
-        });
-    }
-    if color_attr_count == 1
-        && let Some(rel) = color_attr
-    {
-        return Some(TextChange {
-            range: (block_range.start + rel.start)..(block_range.start + rel.end),
-            inserted: formatted_value.to_owned(),
-        });
-    }
-    if color_attr_count == 0
-        && let Some(end) = solid_end
-    {
-        let at = block_range.start + end;
-        return Some(TextChange {
-            range: at..at,
-            inserted: format!(" color={formatted_value}"),
-        });
-    }
-    None
-}
-
-fn scan_paint_value(tokens: &[Token], start: usize, limit: usize) -> Option<(Range<usize>, usize)> {
-    let tok = tokens.get(start)?;
-    match &tok.kind {
-        TokenKind::HexColor(_) | TokenKind::TokenRef(_) => {
-            Some((tok.start_byte..tok.end_byte, start + 1))
-        }
-        TokenKind::Ident(name)
-            if (name == "rgb" || name == "rgba")
-                && tokens.get(start + 1).map(|t| &t.kind) == Some(&TokenKind::LParen) =>
-        {
-            let mut j = start + 2;
-            while j < limit && tokens[j].kind != TokenKind::RParen {
-                j += 1;
-            }
-            if j >= limit {
-                return None;
-            }
-            Some((tok.start_byte..tokens[j].end_byte, j + 1))
-        }
-        _ => None,
-    }
-}
-
-fn scan_attr_value(tokens: &[Token], start: usize, limit: usize) -> Option<(Range<usize>, usize)> {
-    if let Some(found) = scan_paint_value(tokens, start, limit) {
-        return Some(found);
-    }
-    let tok = tokens.get(start)?;
-    match &tok.kind {
-        TokenKind::Ident(_) | TokenKind::StringLit(_) | TokenKind::Number(_) => {
-            if tokens.get(start + 1).map(|t| &t.kind) == Some(&TokenKind::Percent) {
-                Some((tok.start_byte..tokens[start + 1].end_byte, start + 2))
-            } else {
-                Some((tok.start_byte..tok.end_byte, start + 1))
-            }
-        }
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_token(
-    source: &str,
-    file: Option<&str>,
-    collection: &str,
-    name: &str,
-    mode: Option<&str>,
-    value: &crate::ir::VariableValue,
-    doc: &AkDesignDocument,
-    syntax: &ModuleSyntax,
-    limits: &DesignLimits,
-) -> Result<OpPlan, EditRefusal> {
-    let col = doc
-        .collections
-        .get(collection)
-        .ok_or(EditRefusal::TokenNotFound)?;
-    let var = col.variables.get(name).ok_or(EditRefusal::TokenNotFound)?;
-    let effective_mode = mode.unwrap_or(col.default_mode.as_str());
-    let is_default_mode = effective_mode == col.default_mode;
-    validate_token_value(var.var_type, value)?;
-
-    let entries: Vec<&TokenSyntax> = syntax
-        .tokens
-        .iter()
-        .filter(|t| t.collection == collection && t.name == name)
-        .collect();
-    if entries.is_empty() {
-        return Err(EditRefusal::TokenNotFound);
-    }
-
-    let formatted = format_variable_value(value, collection);
-    let file_label = file.unwrap_or_default().to_owned();
-    let matching_existing: Vec<Range<usize>> = entries
-        .iter()
-        .filter_map(|t| {
-            t.modes
-                .get(effective_mode)
-                .cloned()
-                .or_else(|| is_default_mode.then(|| t.default.clone()).flatten())
-        })
-        .collect();
-
-    if matching_existing.len() > 1 {
-        return Err(EditRefusal::SeveralDeclarations {
-            files: vec![file_label; matching_existing.len()],
-        });
-    }
-    if let Some(range) = matching_existing.into_iter().next() {
-        return Ok(plain_plan(vec![TextChange {
-            range,
-            inserted: formatted,
-        }]));
-    }
-
-    let theme_blocks = scan_theme_override_blocks(source, file, limits);
-    let declarations: Vec<&TokenSyntax> = entries
-        .iter()
-        .copied()
-        .filter(|t| {
-            t.default.is_some() || !theme_blocks.iter().any(|(range, _)| range.contains(&t.end))
-        })
-        .collect();
-    if declarations.is_empty() {
-        return Err(EditRefusal::InvalidValue(
-            "cannot add a new mode to a theme-override entry".to_owned(),
-        ));
-    }
-    if declarations.len() > 1 {
-        return Err(EditRefusal::SeveralDeclarations {
-            files: vec![file_label; declarations.len()],
-        });
-    }
-    let decl = declarations[0];
-    if !col.modes.iter().any(|m| m.name == effective_mode)
-        && theme_blocks
-            .iter()
-            .any(|(range, target)| range.start >= decl.end && target.as_deref() == Some(collection))
-    {
-        return Err(EditRefusal::InvalidValue(
-            "cannot add a new mode before a later theme-override block for this collection"
-                .to_owned(),
-        ));
-    }
-    let mode_key = format_ident_or_string(effective_mode);
-    Ok(plain_plan(vec![TextChange {
-        range: decl.end..decl.end,
-        inserted: format!(" {mode_key}={formatted}"),
-    }]))
-}
-
-fn scan_theme_override_blocks(
-    source: &str,
-    file: Option<&str>,
-    limits: &DesignLimits,
-) -> Vec<(Range<usize>, Option<String>)> {
-    let Ok(tokens) = lex_with_limits(source, file, limits) else {
-        return Vec::new();
-    };
-    let mut blocks = Vec::new();
-    let mut stack: Vec<Option<(usize, Option<String>)>> = Vec::new();
-    let mut pending: Option<Option<String>> = None;
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let tok = &tokens[i];
-        match &tok.kind {
-            TokenKind::Ident(s) if stack.len() <= 1 && (s == "theme-override" || s == "theme") => {
-                let mut j = i + 1;
-                let mut target = match tokens.get(j).map(|t| &t.kind) {
-                    Some(TokenKind::Ident(n) | TokenKind::StringLit(n)) => {
-                        j += 1;
-                        Some(n.clone())
-                    }
-                    _ => None,
-                };
-                while let Some(t) = tokens.get(j) {
-                    if matches!(t.kind, TokenKind::LBrace | TokenKind::Eof) {
-                        break;
-                    }
-                    if matches!(&t.kind, TokenKind::Ident(k) if k == "base" || k == "collection")
-                        && matches!(tokens.get(j + 1).map(|t| &t.kind), Some(TokenKind::Eq))
-                        && let Some(TokenKind::Ident(n) | TokenKind::StringLit(n)) =
-                            tokens.get(j + 2).map(|t| &t.kind)
-                    {
-                        target = Some(n.clone());
-                        j += 3;
-                        continue;
-                    }
-                    j += 1;
-                }
-                pending = Some(target);
-                i = j;
-                continue;
-            }
-            TokenKind::Ident(s)
-                if stack.len() <= 1
-                    && matches!(
-                        s.as_str(),
-                        "design"
-                            | "tokens"
-                            | "styles"
-                            | "code-connect"
-                            | "page"
-                            | "internal-components"
-                    ) =>
-            {
-                pending = None;
-            }
-            TokenKind::LBrace => {
-                stack.push(pending.take().map(|target| (tok.start_byte, target)));
-            }
-            TokenKind::RBrace => {
-                if let Some(Some((start, target))) = stack.pop() {
-                    blocks.push((start..tok.end_byte, target));
-                }
-                pending = None;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    blocks
 }
 
 fn find_last_attr<'a>(ns: &'a NodeSyntax, key: &str) -> Option<&'a AttrSyntax> {
@@ -907,14 +581,4 @@ fn find_attr_key_span(
     let (key_tok, eq_tok) = (&tokens[val_pos - 2], &tokens[val_pos - 1]);
     (eq_tok.kind == TokenKind::Eq && matches!(key_tok.kind, TokenKind::Ident(_)))
         .then_some((search_start + key_tok.start_byte)..(search_start + key_tok.end_byte))
-}
-
-fn line_indent_at(source: &str, byte_pos: usize) -> &str {
-    let line_start = source[..byte_pos].rfind('\n').map_or(0, |pos| pos + 1);
-    let prefix = &source[line_start..byte_pos];
-    let len = prefix
-        .bytes()
-        .take_while(|b| *b == b' ' || *b == b'\t')
-        .count();
-    &prefix[..len]
 }

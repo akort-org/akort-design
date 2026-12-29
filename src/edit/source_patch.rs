@@ -2,8 +2,9 @@
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BindingField, InstanceOverride, NodeKind, NodeRecord, OverrideValue, Paint,
-    PaintKind, ParseMode, SizingMode, VariableMode, effective_binding, normalize_f32,
+    AkDesignDocument, BindingField, CODE_PLATFORMS, InstanceOverride, NodeKind, NodeRecord,
+    OverrideValue, Paint, PaintKind, ParseMode, SizingMode, VariableMode, effective_binding,
+    normalize_f32,
 };
 use crate::lang::parser::syntax::parse_with_syntax;
 use crate::limits::DesignLimits;
@@ -99,6 +100,9 @@ pub fn patch_source(
             )?;
 
         if new_module.document != expected {
+            if let Some(reason) = moved_mode_refusal(&new_module.document, &expected, op) {
+                return Ok(SourcePatch::Refused { op: op_idx, reason });
+            }
             return Err(DesignError::Internal(format!(
                 "source patch proof failed for op {op_idx}: re-parsed document differs from expected"
             )));
@@ -125,6 +129,31 @@ pub fn patch_source(
     })?;
 
     Ok(SourcePatch::Patched { text, changes })
+}
+
+/// A mode is listed where the source names it first, so a value for it on an earlier token can move it.
+fn moved_mode_refusal(
+    found: &AkDesignDocument,
+    expected: &AkDesignDocument,
+    op: &EditOp,
+) -> Option<EditRefusal> {
+    let EditOp::SetToken {
+        collection,
+        mode: Some(mode),
+        ..
+    } = op
+    else {
+        return None;
+    };
+    let modes = &expected.collections.get(collection)?.modes;
+    let mut reordered = found.clone();
+    let own = &mut reordered.collections.get_mut(collection)?.modes;
+    own.sort_by_key(|own| modes.iter().position(|mode| mode.name == own.name));
+    (reordered == *expected).then(|| {
+        EditRefusal::InvalidValue(format!(
+            "a value for the mode `{mode}` here would move it before modes that later tokens name first"
+        ))
+    })
 }
 
 /// Applies `op` directly to a parsed [`AkDesignDocument`].
@@ -266,11 +295,14 @@ pub fn apply_to_document(doc: &mut AkDesignDocument, op: &EditOp) -> Result<(), 
                 return Err(EditRefusal::TokenNotFound);
             }
             validate_token_value(var.var_type, value)?;
-            if effective_mode == "description" && !col.modes.iter().any(|m| m.name == "description")
-            {
-                return Err(EditRefusal::InvalidValue(
-                    "mode name `description` collides with token description attribute".to_owned(),
-                ));
+            let is_attribute = matches!(effective_mode, "description" | "scopes")
+                || CODE_PLATFORMS
+                    .iter()
+                    .any(|(word, _)| *word == effective_mode);
+            if is_attribute && !col.modes.iter().any(|m| m.name == effective_mode) {
+                return Err(EditRefusal::InvalidValue(format!(
+                    "mode name `{effective_mode}` collides with the token attribute of that name"
+                )));
             }
             let mut normalized = value.clone();
             normalized.normalize();

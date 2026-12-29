@@ -549,15 +549,6 @@ design "Refuse" version=1 {
         ),
         (
             EditOp::SetFill {
-                node: id("dc"),
-                index: 0,
-                value: col("#ff0000"),
-            },
-            |r| matches!(r, EditRefusal::NoSolidFill),
-            "dual color fill",
-        ),
-        (
-            EditOp::SetFill {
                 node: id("fs"),
                 index: 1,
                 value: col("#ff0000"),
@@ -609,15 +600,6 @@ design "Refuse" version=1 {
             },
             |r| matches!(r, EditRefusal::BoundToToken { token } if token == "c"),
             "bind fills[1]",
-        ),
-        (
-            EditOp::SetFill {
-                node: id("ptk"),
-                index: 0,
-                value: tok("c"),
-            },
-            |r| matches!(r, EditRefusal::BoundToToken { token } if token == "c"),
-            "solid token=",
         ),
         (
             EditOp::SetText {

@@ -186,7 +186,7 @@ fn duplicate_subtree_cross_file_and_intra_file_thresholds() {
         idx.node_to_file.insert(
             c1,
             SourceSpan {
-                file: "screens/home.akdesign".to_owned(),
+                file: "screens/home.akd".to_owned(),
                 line: 10,
                 ..SourceSpan::default()
             },
@@ -194,7 +194,7 @@ fn duplicate_subtree_cross_file_and_intra_file_thresholds() {
         idx.node_to_file.insert(
             c2,
             SourceSpan {
-                file: "screens/billing.akdesign".to_owned(),
+                file: "screens/billing.akd".to_owned(),
                 line: 20,
                 ..SourceSpan::default()
             },
@@ -210,7 +210,7 @@ fn duplicate_subtree_cross_file_and_intra_file_thresholds() {
         let hint = dup.fix_hint.as_deref().unwrap_or("");
         assert!(
             hint.contains(
-                "akort-design extract card-a-root --to components/order-summary-card.akdesign"
+                "akort-design extract card-a-root --to components/order-summary-card.akd"
             ),
             "unexpected extract hint: {hint}"
         );

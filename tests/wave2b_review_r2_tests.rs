@@ -251,7 +251,7 @@ fn find_akdesign_with(dir: &Path, needle: &str) -> (PathBuf, String) {
             let p = e.expect("entry").path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "akdesign") {
+            } else if p.extension().is_some_and(|x| x == "akd") {
                 let text = fs::read_to_string(&p).expect("read");
                 if text.contains(needle) {
                     return (p, text);
@@ -259,7 +259,7 @@ fn find_akdesign_with(dir: &Path, needle: &str) -> (PathBuf, String) {
             }
         }
     }
-    panic!("no .akdesign containing `{needle}` in {}", dir.display());
+    panic!("no .akd containing `{needle}` in {}", dir.display());
 }
 
 #[test]

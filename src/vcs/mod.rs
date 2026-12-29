@@ -266,9 +266,9 @@ pub fn format_textconv_summary(doc: &AkDesignDocument) -> String {
     out
 }
 
-/// Returns the `.gitattributes` lines wiring `*.fig` and `*.akdesign` to the `akort-design` diff and merge drivers.
+/// Returns the `.gitattributes` lines wiring `*.fig`, `*.akd`, and `*.akdesign` to the `akort-design` diff and merge drivers.
 pub fn gitattributes_snippet() -> &'static str {
-    "*.fig diff=akort-design merge=akort-design\n*.akdesign diff=akort-design merge=akort-design\n"
+    "*.fig diff=akort-design merge=akort-design\n*.akd diff=akort-design merge=akort-design\n*.akdesign diff=akort-design merge=akort-design\n"
 }
 
 /// Returns the `.gitconfig` snippet configuring the `akort-design` `textconv` diff and 3-way merge drivers.

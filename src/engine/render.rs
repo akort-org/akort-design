@@ -32,7 +32,7 @@ impl DesignEngine {
     ///
     /// Uses the display-list cache when `req.list_cache` is [`crate::engine::ListCacheMode::ReadWrite`],
     /// replaying a verified hit without parsing, decoding, layout, shaping, or recording, and storing
-    /// a safe cold render. For `.akdesign` inputs, cold runs compile to the `.fig` cache first and
+    /// a safe cold render. For `.akd` inputs, cold runs compile to the `.fig` cache first and
     /// re-import for rasterization. Under [`crate::ir::RenderBackend::Auto`], falls back to CPU with
     /// a `"GpuFallbackToCpu"` diagnostic if GPU is unavailable or fails on a CPU-sized surface.
     ///
@@ -76,9 +76,9 @@ impl DesignEngine {
         Ok(self.draw(file, node_id, req, Some(budget), false)?.result)
     }
 
-    /// Renders `file` (or `node_id`) directly from linked `.akdesign` or streamed `.fig` without writing an intermediate compiled `.fig` cache entry.
+    /// Renders `file` (or `node_id`) directly from linked `.akd` or streamed `.fig` without writing an intermediate compiled `.fig` cache entry.
     ///
-    /// For `.akdesign` inputs, `RenderResult::artifact` has empty `path`/`sha256` and `bytes_len == 0`.
+    /// For `.akd` inputs, `RenderResult::artifact` has empty `path`/`sha256` and `bytes_len == 0`.
     ///
     /// # Errors
     /// Returns the same validation, lookup, limit, backend, and render errors as [`Self::render`].

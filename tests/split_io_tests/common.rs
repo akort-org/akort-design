@@ -378,7 +378,7 @@ pub fn plan_to_split_project(
             let parsed: PreservedFigData =
                 serde_json::from_slice(&write.contents).expect("parse preserved");
             preservation = Some(parsed.into());
-        } else if write.rel_path.ends_with(".akdesign") {
+        } else if write.rel_path.ends_with(".akd") {
             let module: ParsedModule =
                 serde_json::from_slice(&write.contents).expect("parse module");
             modules.insert(write.rel_path.clone(), module);

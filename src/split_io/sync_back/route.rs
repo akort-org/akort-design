@@ -8,6 +8,7 @@ use crate::ir::{
     ParsedModule, SourceId, SplitProject, WireGuid,
 };
 use crate::linker::strip_collection_prefix;
+use crate::source_path::{SOURCE_EXT, strip_source_ext};
 use crate::split_io::disambiguate_filename;
 use crate::split_io::split_import::ComponentPlaces;
 
@@ -54,7 +55,7 @@ impl SyncRouter<'_> {
             return existing.clone();
         }
         let kebab = disambiguate_filename("main", &mut self.used_page_names);
-        let rel_path = format!("pages/{kebab}.akdesign");
+        let rel_path = format!("pages/{kebab}{SOURCE_EXT}");
         self.updated_modules.insert(
             rel_path.clone(),
             new_empty_module(
@@ -75,7 +76,7 @@ impl SyncRouter<'_> {
             node.name.as_str()
         };
         let kebab = disambiguate_filename(label, &mut self.used_screen_names);
-        let rel_path = format!("screens/{kebab}.akdesign");
+        let rel_path = format!("screens/{kebab}{SOURCE_EXT}");
         self.updated_modules.insert(
             rel_path.clone(),
             new_empty_module(
@@ -95,7 +96,7 @@ impl SyncRouter<'_> {
             node.name.as_str()
         };
         let kebab = disambiguate_filename(label, &mut self.used_component_names);
-        let rel_path = format!("components/{kebab}.akdesign");
+        let rel_path = format!("components/{kebab}{SOURCE_EXT}");
         self.updated_modules.insert(
             rel_path.clone(),
             new_empty_module(
@@ -227,7 +228,7 @@ pub(super) fn collect_used_stems(
     let mut used = BTreeSet::new();
     for path in project.modules.keys().chain(existing_digests.keys()) {
         if let Some(rest) = path.strip_prefix(prefix)
-            && let Some(stem) = rest.strip_suffix(".akdesign")
+            && let Some(stem) = strip_source_ext(rest)
             && !stem.contains('/')
         {
             used.insert(stem.to_owned());

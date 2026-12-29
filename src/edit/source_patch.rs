@@ -1,4 +1,4 @@
-//! Minimal byte-range patching of `.akdesign` source text with round-trip proof.
+//! Minimal byte-range patching of `.akd` source text with round-trip proof.
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{

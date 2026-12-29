@@ -1,4 +1,4 @@
-//! Comment extraction and preservation checks driven by the `.akdesign` lexer.
+//! Comment extraction and preservation checks driven by the `.akd` lexer.
 
 use std::ops::Range;
 

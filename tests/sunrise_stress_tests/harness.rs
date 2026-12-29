@@ -347,7 +347,7 @@ pub(crate) fn assert_oracle_a_all(
 }
 
 pub(crate) fn single_rt(src: &Path, ws: &Path, out: &Path, tag: &str) -> String {
-    let ak = ws.join("sunrise.akdesign");
+    let ak = ws.join("sunrise.akd");
     let (ss, aks, wss, os) = (pstr(src), pstr(&ak), pstr(ws), pstr(out));
     run_akort_ok(
         &["import", &ss, "--large-file", "-o", &aks],
@@ -358,7 +358,7 @@ pub(crate) fn single_rt(src: &Path, ws: &Path, out: &Path, tag: &str) -> String 
         &wss,
         "--large-file",
         "build",
-        "sunrise.akdesign",
+        "sunrise.akd",
         "-o",
         &os,
     ];

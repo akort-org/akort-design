@@ -29,11 +29,11 @@ design "Metric Card" version=1 {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("metric.akdesign"), CARD_SOURCE)?;
+    fs::write(dir.path().join("metric.akd"), CARD_SOURCE)?;
 
     let engine = DesignEngine::new(dir.path())?;
 
-    let artifact = engine.compile_to_fig("metric.akdesign", None, None)?;
+    let artifact = engine.compile_to_fig("metric.akd", None, None)?;
     println!(
         "Compiled .fig: {} bytes (sha256={})",
         artifact.bytes_len, artifact.sha256
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         scale: 2.0,
         ..RenderRequest::default()
     };
-    let rendered = engine.render("metric.akdesign", Some("metric-card"), &req)?;
+    let rendered = engine.render("metric.akd", Some("metric-card"), &req)?;
     let png_path = dir.path().join("metric-card.png");
     fs::write(&png_path, &rendered.output.png_bytes)?;
     println!(
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         png_path.display()
     );
 
-    let svg = engine.export_svg("metric.akdesign", Some("metric-card"), None, None)?;
+    let svg = engine.export_svg("metric.akd", Some("metric-card"), None, None)?;
     let svg_path = dir.path().join("metric-card.svg");
     fs::write(&svg_path, svg.svg.as_bytes())?;
     println!(

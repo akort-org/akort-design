@@ -33,7 +33,7 @@ fn akdesign_files(dir: &Path) -> Vec<std::path::PathBuf> {
         let path = entry.unwrap().path();
         if path.is_dir() {
             out.extend(akdesign_files(&path));
-        } else if path.extension().and_then(|e| e.to_str()) == Some("akdesign") {
+        } else if path.extension().and_then(|e| e.to_str()) == Some("akd") {
             out.push(path);
         }
     }
@@ -49,7 +49,7 @@ fn roundtrip_via_engine(fig: &[u8], split: bool, strip_envelope: bool) -> Vec<u8
         ("akdesign.toml", "preservation/fig-envelope.json")
     } else {
         engine.import("in.fig", "doc").unwrap();
-        ("doc.akdesign", "doc.akdesign.fig-envelope.json")
+        ("doc.akd", "doc.akd.fig-envelope.json")
     };
     if strip_envelope {
         std::fs::remove_file(dir.path().join(envelope)).unwrap();

@@ -16,7 +16,7 @@ use super::import_pass::import_fig_inner;
 pub(crate) struct RenderOnlyDocument(AkDesignDocument);
 
 impl RenderOnlyDocument {
-    /// Marks a render-only import that came from compiling `.akdesign` so layout runs through the engine.
+    /// Marks a render-only import that came from compiling `.akd` so layout runs through the engine.
     pub(crate) fn mark_compiled_from_akdesign(&mut self) {
         if let Some(preserved) = self.0.preserved.as_mut()
             && let Some(render_only) = preserved.wire_store.render_only.as_mut()

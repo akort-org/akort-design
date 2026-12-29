@@ -568,7 +568,7 @@ fn f228_centerline_export_includes_arrow_cap_geometry() {
     };
     let mem = RequestMemoryBudget::default();
     let compile_and_reimport = |cap: &str| {
-        let doc = parse_source(&make_src(cap), Some("a.akdesign"), ParseMode::Strict)
+        let doc = parse_source(&make_src(cap), Some("a.akd"), ParseMode::Strict)
             .expect("parse")
             .document;
         let fig = compile_fig_with_budget(&doc, &AssetStore::new(), None, &mem).expect("compile");
@@ -606,7 +606,7 @@ fn f228_centerline_export_includes_arrow_cap_geometry() {
             .clone();
         let out = eng
             .render(
-                "arr.akdesign",
+                "arr.akd",
                 Some(board_id.as_str()),
                 &RenderRequest::default(),
             )
@@ -627,13 +627,9 @@ fn f228_centerline_export_includes_arrow_cap_geometry() {
         );
     }
 
-    let doc = parse_source(
-        &make_src("line-arrow"),
-        Some("a.akdesign"),
-        ParseMode::Strict,
-    )
-    .expect("parse")
-    .document;
+    let doc = parse_source(&make_src("line-arrow"), Some("a.akd"), ParseMode::Strict)
+        .expect("parse")
+        .document;
     let tiny = RequestMemoryBudget::new(64);
     assert!(compile_fig_with_budget(&doc, &AssetStore::new(), None, &tiny).is_err());
     assert_eq!(tiny.current_bytes(), 0);
@@ -698,7 +694,7 @@ fn f229_legacy_lossless_stroke_path_preserved_no_double_stroke() {
     eng.import("out.fig", "out").expect("import");
     let r = eng
         .render(
-            "out.akdesign",
+            "out.akd",
             Some(vec_node(&reimp).id.as_str()),
             &RenderRequest::default(),
         )

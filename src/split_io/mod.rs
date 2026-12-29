@@ -1,6 +1,6 @@
 //! Split-project import, component extraction, preservation sidecars, and `.fig` sync-back.
 //!
-//! Converts imported `.fig` documents into single-file or multi-file `.akdesign` edit plans
+//! Converts imported `.fig` documents into single-file or multi-file `.akd` edit plans
 //! ([`plan_single_file_import_with_limits`], [`split_import_with_limits`]), merges edits from
 //! an external `.fig` back into split modules ([`sync_back_with_limits`]), extracts reusable
 //! components ([`extract_component_with_limits`]), and builds preservation sidecars
@@ -24,6 +24,7 @@ use crate::fs::FileDigest;
 use crate::ir::{
     FilePrecondition, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, is_valid_source_id,
 };
+use crate::source_path::strip_source_ext;
 
 pub(crate) use crate::ir::hash::sha256_canonical_json;
 pub use baselines::{
@@ -245,9 +246,16 @@ pub(crate) fn node_uses_tokens_or_styles(node: &NodeRecord) -> bool {
     })
 }
 
+/// Where an import puts all collections and styles.
+pub(crate) const TOKENS_MODULE: &str = "tokens/tokens.akd";
+
+pub(crate) fn is_tokens_module(rel_path: &str) -> bool {
+    strip_source_ext(rel_path) == Some("tokens/tokens")
+}
+
 pub(crate) fn module_alias_from_path(rel_path: &str) -> String {
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    let stem = file_name.strip_suffix(".akdesign").unwrap_or(file_name);
+    let stem = strip_source_ext(file_name).unwrap_or(file_name);
     if is_kebab_case(stem) {
         stem.to_owned()
     } else {

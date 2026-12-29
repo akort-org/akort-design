@@ -25,7 +25,7 @@ pub(crate) const MISSING_ID_PREFIX: &str = "__missing_";
 pub(crate) const IMPLICIT_PAGE_ID: &str = "page.default";
 pub(crate) const IMPLICIT_PAGE_NAME: &str = "Page 1";
 
-/// Deterministic `.akdesign` source formatter and missing-ID assigner implementing [`DesignFormatter`].
+/// Deterministic `.akd` source formatter and missing-ID assigner implementing [`DesignFormatter`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AkDesignFormatter;
 

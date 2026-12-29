@@ -105,14 +105,14 @@ fn find_ak(r: &Path, s: &str) -> PathBuf {
             let p = e.unwrap().path();
             if p.is_dir() && p.file_name().is_some_and(|n| n != ".akort") {
                 st.push(p);
-            } else if p.extension().is_some_and(|x| x == "akdesign")
+            } else if p.extension().is_some_and(|x| x == "akd")
                 && std::fs::read_to_string(&p).unwrap().contains(s)
             {
                 return p;
             }
         }
     }
-    panic!("missing .akdesign with `{s}`");
+    panic!("missing .akd with `{s}`");
 }
 
 #[test]
@@ -437,9 +437,9 @@ fn f148_emitted_geometry_and_theme_override_single_and_split() {
         frame \"EditCard\" id=\"c.e\" x=10 y=20 w=200 h=80 fill=$brand.primary { text \"Before\" id=\"l.e\" x=8 y=8 w=100 h=20 color=#ffffff }\
         frame \"KeepCard\" id=\"c.k\" x=300 y=40 w=150 h=60 fill=#8899aa { text \"Untouched\" id=\"l.k\" x=8 y=8 w=100 h=20 color=#000000 }\
       } }";
-    wf(bd.path(), "b.akdesign", src.as_bytes());
+    wf(bd.path(), "b.akd", src.as_bytes());
     let b_eng = DesignEngine::new(bd.path()).unwrap();
-    let b_art = b_eng.compile_to_fig("b.akdesign", None, None).unwrap();
+    let b_art = b_eng.compile_to_fig("b.akd", None, None).unwrap();
     let base_fig = std::fs::read(bd.path().join(&b_art.path)).unwrap();
     let ov_c = ColorRgba::from_hex("#ee3311").unwrap();
     let mut ov = ThemeOverlay::default();
@@ -460,7 +460,7 @@ fn f148_emitted_geometry_and_theme_override_single_and_split() {
             "akdesign.toml"
         } else {
             eng.import("base.fig", "app").unwrap();
-            "app.akdesign"
+            "app.akd"
         };
         let ep = find_ak(d.path(), "Before");
         let s = std::fs::read_to_string(&ep).unwrap();

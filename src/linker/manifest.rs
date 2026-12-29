@@ -12,6 +12,7 @@ use crate::ir::{
     SharedPreservedFigData, is_valid_spacing_grid,
 };
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget, ReservationHandle};
+use crate::source_path::{strip_source_ext, twin_error, twin_path};
 
 mod sidecar_scan;
 
@@ -228,6 +229,22 @@ pub fn single_file_sidecar_path(entrypoint: &str) -> String {
     format!("{entrypoint}.fig-envelope.json")
 }
 
+/// The envelope of `entrypoint`, which may still carry the other source extension after the source was renamed.
+pub(super) fn existing_single_file_sidecar(
+    fs: &dyn WorkspaceFs,
+    entrypoint: &str,
+) -> DesignResult<String> {
+    let own = single_file_sidecar_path(entrypoint);
+    let Some(twin) = twin_path(&own) else {
+        return Ok(own);
+    };
+    match (fs.exists(&own)?, fs.exists(&twin)?) {
+        (true, true) => Err(twin_error(&own, &twin)),
+        (false, true) => Ok(twin),
+        (_, false) => Ok(own),
+    }
+}
+
 fn annotate_sidecar_error(rel_path: &str, err: DesignError) -> DesignError {
     match err {
         DesignError::Validation(msg) => match msg.strip_prefix("invalid preservation sidecar: ") {
@@ -382,8 +399,7 @@ pub fn load_preservation_sidecar(
 
 fn derive_single_file_name(entrypoint: &str) -> String {
     let file_name = entrypoint.rsplit('/').next().unwrap_or(entrypoint);
-    let stem = file_name
-        .strip_suffix(".akdesign")
+    let stem = strip_source_ext(file_name)
         .or_else(|| file_name.rsplit_once('.').map(|(s, _)| s))
         .unwrap_or(file_name);
     if stem.trim().is_empty() {

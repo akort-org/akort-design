@@ -194,12 +194,12 @@ fn f182_constrained_stretching_text_updates_geometry_on_size() {
     let dir = TempDir::new().expect("tempdir");
     write_file(
         dir.path(),
-        "seed.akdesign",
+        "seed.akd",
         b"artboard \"Resize\" id=\"resize\" w=400 h=200 fill=#ffffff {\n  text \"One Two Three Four Five Six Seven Eight Nine Ten\" id=\"resize.body\" x=20 y=20 w=360 h=120 constraints-h=stretch font=\"Inter\" size=16 color=#111827\n}\n",
     );
     let engine = DesignEngine::new(dir.path()).expect("engine");
     let seed_art = engine
-        .compile_to_fig("seed.akdesign", None, None)
+        .compile_to_fig("seed.akd", None, None)
         .expect("compile seed");
     let seed_bytes = engine
         .fs()
@@ -208,12 +208,12 @@ fn f182_constrained_stretching_text_updates_geometry_on_size() {
     write_file(dir.path(), "seed.fig", &seed_bytes);
     engine.import("seed.fig", "imported").expect("import seed");
     let sidecar_bytes =
-        fs::read(dir.path().join("imported.akdesign.fig-envelope.json")).expect("read sidecar");
+        fs::read(dir.path().join("imported.akd.fig-envelope.json")).expect("read sidecar");
     let sidecar: PreservedFigData = serde_json::from_slice(&sidecar_bytes).expect("parse sidecar");
     assert!(!sidecar.derived_text.is_empty() && !sidecar.saved_geometry.is_empty());
     let compile_import = |vp: Option<&ViewportSpec>| {
         let art = engine
-            .compile_to_fig("imported.akdesign", None, vp)
+            .compile_to_fig("imported.akd", None, vp)
             .expect("compile");
         let bytes = engine
             .fs()

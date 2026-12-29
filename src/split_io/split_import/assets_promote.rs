@@ -21,6 +21,7 @@ use crate::limits::{
     ReservationHandle,
 };
 use crate::linker::sha256_hex;
+use crate::source_path::ensure_free_of_twin;
 use crate::split_io::{disambiguate_source_id, precondition_for};
 
 const STREAMED_ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
@@ -93,12 +94,18 @@ impl<'a> PlannedWrites<'a> {
         Ok(())
     }
 
+    /// Refuses `rel_path` where the same source exists with the other extension.
+    pub(super) fn ensure_free_of_twin(&self, rel_path: &str) -> DesignResult<()> {
+        ensure_free_of_twin(rel_path, |twin| self.existing_digests.contains_key(twin))
+    }
+
     /// Plans a write whose `contents` charge is held by the caller.
     pub(super) fn push_uncharged_write(
         &mut self,
         rel_path: String,
         contents: Vec<u8>,
     ) -> DesignResult<()> {
+        self.ensure_free_of_twin(&rel_path)?;
         self.record_project_output(&rel_path, contents.len())?;
         self.writes.push(PlannedFileWrite {
             precondition: precondition_for(&rel_path, self.existing_digests),

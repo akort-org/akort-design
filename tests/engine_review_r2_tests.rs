@@ -413,17 +413,17 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
         rect \"Dep\" id=\"sib.dep\" w=50 h=30 fill=#00ff00 }\
       frame \"Keep\" id=\"keep.frame\" x=0 y=100 w=200 h=60 {\
         text \"Untouched\" id=\"keep.text\" x=8 y=8 w=100 h=20 color=#000000 } } }";
-    wf(bd.path(), "b.akdesign", src.as_bytes());
+    wf(bd.path(), "b.akd", src.as_bytes());
     let b_art = DesignEngine::new(bd.path())
         .unwrap()
-        .compile_to_fig("b.akdesign", None, None)
+        .compile_to_fig("b.akd", None, None)
         .unwrap();
     let base_fig = read_f(&bd.path().join(&b_art.path));
     let d = TempDir::new().unwrap();
     wf(d.path(), "base.fig", &base_fig);
     let eng = DesignEngine::new(d.path()).unwrap();
     eng.import("base.fig", "app").unwrap();
-    let imported = load_doc(&JailedFs::new(d.path()).unwrap(), "app.akdesign");
+    let imported = load_doc(&JailedFs::new(d.path()).unwrap(), "app.akd");
     let keep_nid = imported
         .nodes
         .values()
@@ -432,7 +432,7 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
         .id
         .clone();
     // DerivedTextData is re-emitted via PreservedFigData::derived_text when no wire_store slice shadows it.
-    let sc_rel = single_file_sidecar_path("app.akdesign");
+    let sc_rel = single_file_sidecar_path("app.akd");
     let mut pres: PreservedFigData =
         serde_json::from_slice(&read_f(&d.path().join(&sc_rel))).unwrap();
     let keep_guid = *pres.source_to_wire.get(&keep_nid).unwrap();
@@ -493,7 +493,7 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
     }
     pres.derived_text.insert(keep_guid, snap);
     wf(d.path(), &sc_rel, &serde_json::to_vec(&pres).unwrap());
-    let ak_path = d.path().join("app.akdesign");
+    let ak_path = d.path().join("app.akd");
     let ak_src = std::fs::read_to_string(&ak_path).unwrap();
     let patched = ak_src
         .lines()
@@ -508,7 +508,7 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
         .join("\n");
     assert_ne!(ak_src.trim_end(), patched.trim_end());
     std::fs::write(&ak_path, patched).unwrap();
-    let out_art = eng.compile_to_fig("app.akdesign", None, None).unwrap();
+    let out_art = eng.compile_to_fig("app.akd", None, None).unwrap();
     let out_fig = read_f(&d.path().join(&out_art.path));
     let out_doc = import_fig(&out_fig).unwrap().0;
     let dep = out_doc.nodes.values().find(|n| n.name == "Dep").unwrap();

@@ -662,7 +662,7 @@ fn engine_exempts_fig_and_image_files_from_project_total_bytes() {
 
     let engine = DesignEngine::new(dir.path()).expect("engine");
     engine.import("big.fig", "imported").expect("import");
-    assert!(dir.path().join("imported.akdesign").is_file());
+    assert!(dir.path().join("imported.akd").is_file());
     let written = fs::read(
         dir.path()
             .join("assets")

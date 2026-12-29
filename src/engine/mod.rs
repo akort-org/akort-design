@@ -1,7 +1,7 @@
 //! Workspace-jailed design engine coordinating compile, render, lint, diff, watch, and commit pipelines.
 //!
 //! [`DesignEngine`] is the primary entry point for operating on a workspace directory of
-//! `.akdesign` modules and `.fig` files through [`crate::fs::JailedFs`] and [`TxManager`].
+//! `.akd` modules and `.fig` files through [`crate::fs::JailedFs`] and [`TxManager`].
 //! It exposes build/cache compilation ([`DesignEngine::compile_to_fig`]), raster/SVG rendering
 //! ([`DesignEngine::render`], [`DesignEngine::render_direct`], [`RenderSession`],
 //! [`DesignEngine::export_svg`]), authoring workflows (`import`, `split_import`, `sync_back`,
@@ -122,7 +122,7 @@ pub struct CheckReport {
 /// Result of [`DesignEngine::fmt`], containing canonicalized file contents and an optional commit receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FormatReport {
-    /// Map of workspace-relative `.akdesign` paths to their formatted source text.
+    /// Map of workspace-relative `.akd` paths to their formatted source text.
     pub formatted_files: BTreeMap<String, String>,
     /// Atomic transaction receipt when `write` was `true`; `None` for dry-run formatting.
     pub commit: Option<CommitReport>,
@@ -182,7 +182,7 @@ impl Default for RenderRequest {
     }
 }
 
-/// Rendered output paired with [`CompiledFigArtifact`] metadata (empty path/hash for direct `.akdesign` renders; empty path with hash and length when `.akort/design-cache` cannot take the compiled file, which then exists for this render only).
+/// Rendered output paired with [`CompiledFigArtifact`] metadata (empty path/hash for direct `.akd` renders; empty path with hash and length when `.akort/design-cache` cannot take the compiled file, which then exists for this render only).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderResult {
     /// Compiled or source `.fig` artifact metadata associated with this render.
@@ -535,7 +535,7 @@ impl DesignEngine {
         limits: &DesignLimits,
     ) -> DesignResult<(Option<ThemeOverlay>, Option<String>)> {
         let (merged, theme) = cache::deps::resolve_overlay_with_dep(self, doc, overlay, limits)?;
-        Ok((merged, theme.and_then(|dep| dep.content_sha256())))
+        Ok((merged, theme.first().and_then(|dep| dep.content_sha256())))
     }
 
     /// Expands instances, resolves variable bindings, and computes layout for `doc` under base engine limits.

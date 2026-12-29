@@ -7,7 +7,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{NodeId, ParseMode, ParsedModule};
 use crate::limits::DesignLimits;
 
-/// Byte-range syntax map for a parsed `.akdesign` module.
+/// Byte-range syntax map for a parsed `.akd` module.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleSyntax {
     pub nodes: BTreeMap<NodeId, NodeSyntax>,
@@ -81,7 +81,7 @@ pub struct TokenSyntax {
     pub end: usize,
 }
 
-/// Parses `.akdesign` source text into a normalized [`ParsedModule`] together with
+/// Parses `.akd` source text into a normalized [`ParsedModule`] together with
 /// its byte-range [`ModuleSyntax`] map.
 ///
 /// # Errors

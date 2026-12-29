@@ -1,4 +1,4 @@
-//! Standalone pure-Rust headless UI design engine, `.akdesign` DSL compiler,
+//! Standalone pure-Rust headless UI design engine, `.akd` DSL compiler,
 //! lossless binary `.fig` importer/exporter, deterministic GPU (`wgpu`/WGSL) and
 //! CPU rasterizer + SVG renderer, design linter, structural and pixel diff
 //! engine, Git VCS toolkit, and read-only Figma-compatible MCP server.
@@ -8,7 +8,7 @@
 //!
 //! # Architecture Pipeline
 //!
-//! 1. **Authoring & Import** — Parse static `.akdesign` files ([`lang`]) and link
+//! 1. **Authoring & Import** — Parse static `.akd` files ([`lang`]) and link
 //!    modular projects ([`linker`], [`split_io`]), or decode binary `.fig` Kiwi
 //!    archives ([`kiwi`]) into an [`AkDesignDocument`] plus [`ir::AssetStore`].
 //! 2. **Resolution & Layout** — Resolve multi-mode design tokens and theme
@@ -37,7 +37,7 @@
 //!
 //! Import the curated facade via [`prelude`] or top-level re-exports.
 //!
-//! ## Parse, Inspect, and Format `.akdesign`
+//! ## Parse, Inspect, and Format `.akd`
 //!
 //! ```
 //! use akort_design::prelude::*;
@@ -54,7 +54,7 @@
 //! }
 //! "#;
 //!
-//! let parsed = parse_source(SRC, Some("card.akdesign"), ParseMode::Strict)?;
+//! let parsed = parse_source(SRC, Some("card.akd"), ParseMode::Strict)?;
 //! let doc = &parsed.document;
 //! assert_eq!(doc.name, "Status Card");
 //! assert_eq!(doc.pages.len(), 1);
@@ -66,14 +66,14 @@
 //! # Ok::<(), DesignError>(())
 //! ```
 //!
-//! ## Compile `.akdesign` to `.fig` and Render PNG + SVG on CPU
+//! ## Compile `.akd` to `.fig` and Render PNG + SVG on CPU
 //!
 //! ```
 //! use akort_design::prelude::*;
 //!
 //! let dir = tempfile::tempdir()?;
 //! std::fs::write(
-//!     dir.path().join("card.akdesign"),
+//!     dir.path().join("card.akd"),
 //!     r#"
 //! design "Render Demo" version=1 {
 //!   artboard "Card" id="card" w=200 h=100 fill=#1e293b layout=column p=16 {
@@ -84,7 +84,7 @@
 //! )?;
 //!
 //! let engine = DesignEngine::new(dir.path())?;
-//! let fig = engine.compile_to_fig("card.akdesign", None, None)?;
+//! let fig = engine.compile_to_fig("card.akd", None, None)?;
 //! assert!(fig.bytes_len > 0);
 //! assert!(!fig.sha256.is_empty());
 //!
@@ -93,12 +93,12 @@
 //!     scale: 1.0,
 //!     ..RenderRequest::default()
 //! };
-//! let png = engine.render("card.akdesign", Some("card"), &req)?;
+//! let png = engine.render("card.akd", Some("card"), &req)?;
 //! assert_eq!(png.backend_used(), ResolvedRenderBackend::Cpu);
 //! assert!(png.output.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 //! assert_eq!((png.output.image.width, png.output.image.height), (200, 100));
 //!
-//! let svg = engine.export_svg("card.akdesign", Some("card"), None, None)?;
+//! let svg = engine.export_svg("card.akd", Some("card"), None, None)?;
 //! assert!(svg.svg.contains("<svg"));
 //! assert!(svg.svg.contains("Hello"));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -111,7 +111,7 @@
 //!
 //! let dir = tempfile::tempdir()?;
 //! std::fs::write(
-//!     dir.path().join("badge.akdesign"),
+//!     dir.path().join("badge.akd"),
 //!     r#"
 //! design "Cache Demo" version=1 {
 //!   artboard "Badge" id="badge" w=120 h=48 fill=#0f172a {
@@ -128,15 +128,15 @@
 //!     ..RenderRequest::default()
 //! };
 //!
-//! let first = engine.render("badge.akdesign", Some("badge"), &req)?;
+//! let first = engine.render("badge.akd", Some("badge"), &req)?;
 //! assert_eq!(first.list_cache, ListCacheStatus::Stored);
 //!
-//! let second = engine.render("badge.akdesign", Some("badge"), &req)?;
+//! let second = engine.render("badge.akd", Some("badge"), &req)?;
 //! assert_eq!(second.list_cache, ListCacheStatus::Hit);
 //! assert_eq!(first.output.png_sha256, second.output.png_sha256);
 //!
 //! let uncached = engine.render(
-//!     "badge.akdesign",
+//!     "badge.akd",
 //!     Some("badge"),
 //!     &RenderRequest {
 //!         list_cache: ListCacheMode::Off,
@@ -154,7 +154,7 @@
 //!
 //! let dir = tempfile::tempdir()?;
 //! std::fs::write(
-//!     dir.path().join("card.akdesign"),
+//!     dir.path().join("card.akd"),
 //!     r#"
 //! design "Inspect Demo" version=1 {
 //!   artboard "Card" id="card" w=160 h=80 fill=#0f172a {
@@ -176,7 +176,7 @@
 //!         ..RenderRequest::default()
 //!     },
 //! };
-//! let report = engine.inspect_at("card.akdesign", Some("card"), &req)?;
+//! let report = engine.inspect_at("card.akd", Some("card"), &req)?;
 //! assert_eq!(report.pixel, [32, 32]);
 //! assert_eq!(report.rgba, [0x3b, 0x82, 0xf6, 0xff]);
 //! assert_eq!(report.hits.first().map(|h| h.node_id.as_str()), Some("accent"));
@@ -191,7 +191,7 @@
 //! use akort_design::prelude::*;
 //!
 //! let dir = tempfile::tempdir()?;
-//! let path = dir.path().join("banner.akdesign");
+//! let path = dir.path().join("banner.akd");
 //! std::fs::write(
 //!     &path,
 //!     r#"
@@ -205,7 +205,7 @@
 //!
 //! let engine = DesignEngine::new(dir.path())?;
 //! let outcome = engine.apply_edits(
-//!     "banner.akdesign",
+//!     "banner.akd",
 //!     &[EditOp::SetFill {
 //!         node: NodeId::new("accent"),
 //!         index: 0,
@@ -229,7 +229,7 @@
 //!
 //! let dir = tempfile::tempdir()?;
 //! std::fs::write(
-//!     dir.path().join("screen.akdesign"),
+//!     dir.path().join("screen.akd"),
 //!     r#"
 //! design "Lint Demo" version=1 {
 //!   artboard "Screen" id="screen" w=320 h=180 fill=#ffffff {
@@ -241,7 +241,7 @@
 //!
 //! let engine = DesignEngine::new(dir.path())?;
 //! let report = engine.lint(
-//!     "screen.akdesign",
+//!     "screen.akd",
 //!     &LintConfig::for_preset(LintPreset::All),
 //!     None,
 //!     None,
@@ -258,7 +258,7 @@
 //!
 //! let dir = tempfile::tempdir()?;
 //! std::fs::write(
-//!     dir.path().join("v1.akdesign"),
+//!     dir.path().join("v1.akd"),
 //!     r#"
 //! design "Banner" version=1 {
 //!   artboard "Hero" id="hero" w=160 h=80 fill=#0f172a {
@@ -268,7 +268,7 @@
 //! "#,
 //! )?;
 //! std::fs::write(
-//!     dir.path().join("v2.akdesign"),
+//!     dir.path().join("v2.akd"),
 //!     r#"
 //! design "Banner" version=1 {
 //!   artboard "Hero" id="hero" w=160 h=80 fill=#0f172a {
@@ -279,7 +279,7 @@
 //! )?;
 //!
 //! let engine = DesignEngine::new(dir.path())?;
-//! let diff = engine.diff("v1.akdesign", "v2.akdesign", Some("hero"), true, DiffOptions::default())?;
+//! let diff = engine.diff("v1.akd", "v2.akd", Some("hero"), true, DiffOptions::default())?;
 //! assert!(!diff.semantic.changes.is_empty());
 //! assert!(diff.visual.as_ref().is_some_and(|v| v.changed_pixels > 0));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -371,6 +371,7 @@ pub mod mcp;
 pub mod parity;
 pub mod raster;
 pub mod scene;
+pub mod source_path;
 pub mod split_io;
 pub mod text_icons;
 pub mod variables;

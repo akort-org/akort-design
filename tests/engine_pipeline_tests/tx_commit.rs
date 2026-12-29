@@ -858,12 +858,12 @@ fn cli_large_file_allows_check_build_and_textconv_above_default_artboard_limit()
             "artboard \"Board {i}\" id=\"board-{i}\" w=100 h=100 fill=#ffffff\n"
         ));
     }
-    write_workspace_file(dir.path(), "design.akdesign", source.as_bytes());
+    write_workspace_file(dir.path(), "design.akd", source.as_bytes());
     let bin = env!("CARGO_BIN_EXE_akort-design");
     let root = dir.path().to_str().expect("utf8 root");
 
     let denied = Command::new(bin)
-        .args(["--root", root, "check", "design.akdesign"])
+        .args(["--root", root, "check", "design.akd"])
         .output()
         .expect("run cli check without --large-file");
     assert!(!denied.status.success());
@@ -876,7 +876,7 @@ fn cli_large_file_allows_check_build_and_textconv_above_default_artboard_limit()
 
     run_cli(
         bin,
-        &["--root", root, "--large-file", "check", "design.akdesign"],
+        &["--root", root, "--large-file", "check", "design.akd"],
     );
     let out_fig = dir.path().join("out.fig");
     let out_fig_str = out_fig.to_str().expect("utf8 out.fig");
@@ -887,7 +887,7 @@ fn cli_large_file_allows_check_build_and_textconv_above_default_artboard_limit()
             root,
             "--large-file",
             "build",
-            "design.akdesign",
+            "design.akd",
             "--out",
             out_fig_str,
         ],
@@ -937,7 +937,7 @@ fn cli_large_file_allows_check_build_and_textconv_above_default_artboard_limit()
             let mut names: Vec<_> = std::fs::read_dir(split_dir.join(sub))
                 .ok()?
                 .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-                .filter(|n| n.ends_with(".akdesign"))
+                .filter(|n| n.ends_with(".akd"))
                 .collect();
             names.sort();
             names.into_iter().next().map(|n| format!("{sub}/{n}"))

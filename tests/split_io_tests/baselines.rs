@@ -475,7 +475,7 @@ fn f13_split_import_preserves_existing_retained_baselines() {
     let title_id = NodeId::new("screen.home.hero.title");
     for (plan, sidecar_path) in [
         (&split_plan, "preservation/fig-envelope.json"),
-        (&single_plan, "edited.akdesign.fig-envelope.json"),
+        (&single_plan, "edited.akd.fig-envelope.json"),
     ] {
         let sidecar = parse_sidecar_write(plan, sidecar_path);
         assert_eq!(
@@ -718,7 +718,7 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
         std::fs::create_dir_all(full.parent().expect("dir")).expect("mkdir");
         std::fs::write(&full, &w.contents).expect("write");
     }
-    let home_path = ws.path().join("screens/home.akdesign");
+    let home_path = ws.path().join("screens/home.akd");
     let home_src = std::fs::read_to_string(&home_path).expect("home");
     assert!(home_src.contains("fill pattern {") && !home_src.contains("kiwi("));
     assert!(home_src.contains("effect-exotic \"GLASS\" {"));
@@ -797,7 +797,7 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
     let mut h_mod = p
         .parse_with_file(
             &home_src,
-            Some("screens/home.akdesign"),
+            Some("screens/home.akd"),
             ParseMode::LosslessImport,
         )
         .expect("parse");

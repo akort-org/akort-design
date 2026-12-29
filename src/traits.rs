@@ -18,7 +18,7 @@ use crate::ir::{
     ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 
-/// Parses `.akdesign` source text into a [`ParsedModule`].
+/// Parses `.akd` source text into a [`ParsedModule`].
 pub trait DesignParser: Send + Sync {
     /// Parses `source` under `mode` with default limits.
     ///
@@ -40,9 +40,9 @@ pub trait DesignParser: Send + Sync {
     }
 }
 
-/// Formats IR documents and modules back into canonical `.akdesign` text.
+/// Formats IR documents and modules back into canonical `.akd` text.
 pub trait DesignFormatter: Send + Sync {
-    /// Formats a standalone [`AkDesignDocument`] as a single-file `.akdesign` source string.
+    /// Formats a standalone [`AkDesignDocument`] as a single-file `.akd` source string.
     fn format(&self, doc: &AkDesignDocument) -> String;
     /// Formats a [`ParsedModule`], preserving its module kind, imports, slots, and preservation reference.
     ///

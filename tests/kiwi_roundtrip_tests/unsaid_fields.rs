@@ -41,14 +41,14 @@ fn an_import_counts_what_only_the_envelope_holds_and_a_build_without_it_warns() 
     assert!(message.contains("2 occurrences"), "{message}");
 
     let build = || {
-        let built = engine.compile_to_fig_reported("doc.akdesign", None, None);
+        let built = engine.compile_to_fig_reported("doc.akd", None, None);
         built.expect("build").1
     };
     let found = build();
     let quiet = |code: &str| found.iter().all(|found| found.code != code);
     assert!(quiet(PROTOTYPE) && quiet("EnvelopeMissing"), "{found:?}");
 
-    std::fs::remove_file(path("doc.akdesign.fig-envelope.json")).expect("remove");
+    std::fs::remove_file(path("doc.akd.fig-envelope.json")).expect("remove");
     let found = build();
     let message = only(&found, "EnvelopeMissing");
     assert!(message.starts_with("3 node(s)"), "{message}");

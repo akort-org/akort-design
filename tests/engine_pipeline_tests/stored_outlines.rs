@@ -20,8 +20,8 @@ const SOURCE: &str = r##"design "Shapes" version=1 {
   }
 }
 "##;
-const TEXT: &str = "back.akdesign";
-const ENVELOPE: &str = "back.akdesign.fig-envelope.json";
+const TEXT: &str = "back.akd";
+const ENVELOPE: &str = "back.akd.fig-envelope.json";
 
 struct Imported {
     dir: TempDir,
@@ -160,7 +160,7 @@ fn a_number_without_envelope_and_path_is_an_error() {
 
     std::fs::remove_file(imported.root().join(ENVELOPE)).unwrap();
     let error = imported.compile(TEXT, "broken.fig").unwrap_err();
-    for part in ["`Ring`", "back.akdesign", "envelope", "path"] {
+    for part in ["`Ring`", "back.akd", "envelope", "path"] {
         assert!(error.contains(part), "{error}");
     }
 }

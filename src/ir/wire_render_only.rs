@@ -108,12 +108,12 @@ impl RenderOnlyMessage {
         &self.0.facts
     }
 
-    /// Whether this render-only import came from compiling an `.akdesign` document.
+    /// Whether this render-only import came from compiling an `.akd` document.
     pub fn is_compiled_from_akdesign(&self) -> bool {
         self.0.compiled_from_akdesign
     }
 
-    /// Marks this uniquely owned message as compiled from `.akdesign` so layout runs through the engine.
+    /// Marks this uniquely owned message as compiled from `.akd` so layout runs through the engine.
     pub(crate) fn mark_compiled_from_akdesign(&mut self) {
         if let Some(message) = Arc::get_mut(&mut self.0) {
             message.compiled_from_akdesign = true;

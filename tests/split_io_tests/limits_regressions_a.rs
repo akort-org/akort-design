@@ -114,8 +114,8 @@ fn split_import_and_sync_back_preserve_section_nested_components() {
         .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
         .collect();
 
-    assert!(!by_path.contains_key("components/local-comp.akdesign"));
-    assert!(by_path.contains_key("components/shared-comp.akdesign"));
+    assert!(!by_path.contains_key("components/local-comp.akd"));
+    assert!(by_path.contains_key("components/shared-comp.akd"));
 
     let temp = TempDir::new().expect("tempdir");
     for write in &plan.writes {
@@ -323,10 +323,10 @@ fn section_nested_artboard_component_promoted_without_screen_to_page_edge() {
         .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
         .collect();
 
-    assert!(by_path.contains_key("components/status-pill.akdesign"));
-    let home_src = std::str::from_utf8(by_path["screens/home.akdesign"]).expect("home utf8");
-    assert!(!home_src.contains("pages/app.akdesign"));
-    assert!(home_src.contains("components/status-pill.akdesign"));
+    assert!(by_path.contains_key("components/status-pill.akd"));
+    let home_src = std::str::from_utf8(by_path["screens/home.akd"]).expect("home utf8");
+    assert!(!home_src.contains("pages/app.akd"));
+    assert!(home_src.contains("components/status-pill.akd"));
 
     let temp = TempDir::new().expect("tempdir");
     for write in &plan.writes {
@@ -589,15 +589,13 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
         .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
         .collect();
 
-    assert!(by_path.contains_key("components/badge.akdesign"));
-    let screen_a_src =
-        std::str::from_utf8(by_path["screens/screen-a.akdesign"]).expect("screen-a utf8");
-    let screen_b_src =
-        std::str::from_utf8(by_path["screens/screen-b.akdesign"]).expect("screen-b utf8");
-    assert!(screen_a_src.contains("components/badge.akdesign"));
-    assert!(screen_a_src.contains("tokens/tokens.akdesign"));
-    assert!(screen_b_src.contains("components/badge.akdesign"));
-    assert!(!screen_b_src.contains("screens/screen-a.akdesign"));
+    assert!(by_path.contains_key("components/badge.akd"));
+    let screen_a_src = std::str::from_utf8(by_path["screens/screen-a.akd"]).expect("screen-a utf8");
+    let screen_b_src = std::str::from_utf8(by_path["screens/screen-b.akd"]).expect("screen-b utf8");
+    assert!(screen_a_src.contains("components/badge.akd"));
+    assert!(screen_a_src.contains("tokens/tokens.akd"));
+    assert!(screen_b_src.contains("components/badge.akd"));
+    assert!(!screen_b_src.contains("screens/screen-a.akd"));
 
     let temp = TempDir::new().expect("tempdir");
     for write in &plan.writes {

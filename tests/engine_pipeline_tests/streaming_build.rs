@@ -370,7 +370,7 @@ fn seed_imported_workspace(work: &Path) -> DesignEngine {
 fn umcode_scale_sidecar_loads_and_compiles_under_peak_budget() {
     let work = TempDir::new().expect("work tempdir");
     let engine = seed_imported_workspace(work.path());
-    let rel = single_file_sidecar_path("imported.akdesign");
+    let rel = single_file_sidecar_path("imported.akd");
     let (mut expected, _, _) = load_preservation_sidecar(engine.fs(), &rel)
         .expect("load imported sidecar")
         .expect("import writes a sidecar");
@@ -405,7 +405,7 @@ fn umcode_scale_sidecar_loads_and_compiles_under_peak_budget() {
     drop((loaded, expected));
     assert_eq!(budget.current_bytes(), 0);
 
-    let artifact = compile_checked(&engine, work.path(), "imported.akdesign");
+    let artifact = compile_checked(&engine, work.path(), "imported.akd");
     assert!(!artifact.cache_hit);
 }
 

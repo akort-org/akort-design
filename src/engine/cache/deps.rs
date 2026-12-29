@@ -18,6 +18,7 @@ use crate::limits::{DesignLimits, HARD_MAX_PROJECT_FILES, RequestMemoryBudget};
 use crate::linker::{
     PeekedManifestSnapshot, ProjectGraph, load_project_graph_with_limits, sha256_hex,
 };
+use crate::source_path::{ensure_no_twin, twin_path};
 use crate::variables::merge_theme_overlays_for_doc;
 
 use crate::engine::DesignEngine;
@@ -411,37 +412,43 @@ pub(crate) fn merge_dependency(
     Ok(())
 }
 
+/// The first dependency is the theme file itself, if there is one.
 pub(in crate::engine) fn resolve_overlay_with_dep(
     engine: &DesignEngine,
     doc: &AkDesignDocument,
     overlay: Option<&ThemeOverlay>,
     limits: &DesignLimits,
-) -> DesignResult<(Option<ThemeOverlay>, Option<Dependency>)> {
+) -> DesignResult<(Option<ThemeOverlay>, Vec<Dependency>)> {
     let Some(explicit) = overlay else {
-        return Ok((None, None));
+        return Ok((None, Vec::new()));
     };
     let limits = limits.clamped_to_hard_ceilings();
     let Some(rel_path) = explicit.theme_file.as_deref() else {
         if explicit.active_modes.is_empty() && explicit.token_overrides.is_empty() {
-            return Ok((None, None));
+            return Ok((None, Vec::new()));
         }
         let merged = merge_theme_overlays_for_doc(doc, std::slice::from_ref(explicit))?;
-        return Ok((Some(merged), None));
+        return Ok((Some(merged), Vec::new()));
     };
     if rel_path.trim().is_empty() {
         return Err(DesignError::Validation(
             "theme_file must not be empty".to_owned(),
         ));
     }
+    ensure_no_twin(engine.fs(), rel_path)?;
     let (raw_bytes, digest) =
         engine.read_snapshot_with_digest(rel_path, limits.max_source_bytes)?;
-    let dep = Dependency {
+    let mut deps = vec![Dependency {
         path: rel_path.to_owned(),
         state: DependencyState::Content {
             len: digest.len,
             sha256: digest.sha256,
         },
-    };
+    }];
+    deps.extend(twin_path(rel_path).map(|path| Dependency {
+        path,
+        state: DependencyState::Exists(false),
+    }));
     let raw = String::from_utf8(raw_bytes).map_err(|err| {
         DesignError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
     })?;
@@ -465,7 +472,7 @@ pub(in crate::engine) fn resolve_overlay_with_dep(
 
     let mut merged = merge_theme_overlays_for_doc(doc, &[file_overlay, explicit.clone()])?;
     merged.theme_file = Some(rel_path.to_owned());
-    Ok((Some(merged), Some(dep)))
+    Ok((Some(merged), deps))
 }
 
 fn merge_state(
@@ -582,7 +589,7 @@ pub(in crate::engine) fn load_graph_maybe_traced(
 pub(in crate::engine) fn fig_render_dependencies(
     file: &str,
     digest: FileDigest,
-    theme_dep: Option<Dependency>,
+    theme_deps: Vec<Dependency>,
 ) -> DesignResult<Vec<Dependency>> {
     let mut deps = vec![Dependency {
         path: file.to_owned(),
@@ -591,7 +598,7 @@ pub(in crate::engine) fn fig_render_dependencies(
             sha256: digest.sha256,
         },
     }];
-    if let Some(dep) = theme_dep {
+    for dep in theme_deps {
         merge_dependency(&mut deps, dep).map_err(|err| DesignError::Merge(err.reason))?;
     }
     Ok(deps)

@@ -199,7 +199,7 @@ fn single_file_import_and_render_write_no_gitignore() {
     let engine = DesignEngine::new(dir.path()).expect("engine");
     engine.import("in.fig", "home").expect("import");
     engine
-        .render("home.akdesign", None, &RenderRequest::default())
+        .render("home.akd", None, &RenderRequest::default())
         .expect("render");
     assert!(!dir.path().join(".gitignore").exists());
 }

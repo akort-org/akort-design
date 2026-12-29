@@ -513,8 +513,9 @@ fn decode_akdesign_or_empty(
             max: limits.max_source_bytes as u64,
         });
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| DesignError::Codec(format!("`{label}` is not valid UTF-8 .akdesign: {e}")))?;
+    let text = std::str::from_utf8(bytes).map_err(|e| {
+        DesignError::Codec(format!("`{label}` is not valid UTF-8 .akd source: {e}"))
+    })?;
     if text.trim().is_empty() {
         return Ok(AkDesignDocument::default());
     }

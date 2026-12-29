@@ -11,6 +11,7 @@ use crate::ir::{
     AkDesignDocument, LintIssue, LintSeverity, ModuleKind, NodeKind, is_valid_source_id,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::source_path::strip_source_ext;
 use crate::traits::AssetLookup;
 
 pub use document::{check_document, validate_document};
@@ -79,7 +80,7 @@ impl AssetValidationResult {
 }
 
 pub fn is_valid_kebab_filename(filename: &str) -> bool {
-    let Some(stem) = filename.strip_suffix(".akdesign") else {
+    let Some(stem) = strip_source_ext(filename) else {
         return false;
     };
     is_valid_kebab_segment(stem)
@@ -143,7 +144,7 @@ pub fn validate_filename(rel_path: &str, kind: ModuleKind) -> DesignResult<()> {
     };
     if !is_valid_kebab_filename(filename) {
         return Err(DesignError::Validation(format!(
-            "invalid filename `{filename}` in `{rel_path}`: expected kebab-case `.akdesign` (`^[a-z][a-z0-9-]*\\.akdesign$`)"
+            "invalid filename `{filename}` in `{rel_path}`: expected kebab-case `.akd` or `.akdesign` (`^[a-z][a-z0-9-]*\\.akd(esign)?$`)"
         )));
     }
 
@@ -349,7 +350,7 @@ pub fn validate_module_filenames(
                 line: None,
                 message: err.to_string(),
                 fix_hint: Some(
-                    "use kebab-case `.akdesign` filenames under the matching module directory"
+                    "use kebab-case `.akd` filenames under the matching module directory"
                         .to_owned(),
                 ),
             });

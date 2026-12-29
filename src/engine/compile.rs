@@ -401,13 +401,15 @@ impl DesignEngine {
             Some(&effective_budget),
             peeked,
         )?;
-        let (eff_overlay, theme_dep) =
+        let (eff_overlay, theme_deps) =
             resolve_overlay_with_dep(self, &linked.document, overlay, &peeked.effective_limits)?;
-        let theme_sha256 = theme_dep.as_ref().and_then(Dependency::content_sha256);
-        let traced_deps = match (traced_deps, theme_dep) {
-            (Ok(mut deps), Some(dep)) => merge_dependency(&mut deps, dep).map(|()| deps),
-            (other, _) => other,
-        };
+        let theme_sha256 = theme_deps.first().and_then(Dependency::content_sha256);
+        let traced_deps = traced_deps.and_then(|mut deps| {
+            for dep in theme_deps {
+                merge_dependency(&mut deps, dep)?;
+            }
+            Ok(deps)
+        });
         Ok(LoadedCompileSource {
             linked,
             eff_overlay,

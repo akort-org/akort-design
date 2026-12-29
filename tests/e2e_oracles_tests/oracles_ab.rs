@@ -95,7 +95,7 @@ fn kind_for(rel: &str, layout: Layout) -> ModuleKind {
 fn apply_override_edit(dir: &Path, layout: Layout, in_id: &str, tgt: &str, fill: &str, text: &str) {
     let mut mods = BTreeMap::new();
     for (rel, bytes) in collect_tree(dir) {
-        if !rel.ends_with(".akdesign") {
+        if !rel.ends_with(".akd") {
             continue;
         }
         let src = std::str::from_utf8(&bytes).expect("utf8");
@@ -360,8 +360,8 @@ fn oracle_b_second_roundtrip_sha256_and_canonical_tree_determinism() {
     let b_single = PassBudget::start("oracle-b-single", env.pass_budget());
     for (suite, orig) in &env.suites {
         let (s1, s2) = run_pair(Layout::Single, orig, suite, "s", &b_single);
-        let src = format!("{suite}.akdesign");
-        let env_f = format!("{suite}.akdesign.fig-envelope.json");
+        let src = format!("{suite}.akd");
+        let env_f = format!("{suite}.akd.fig-envelope.json");
         let (t1, t2) = (collect_tree(&s1.work_dir), collect_tree(&s2.work_dir));
         assert!(
             t1.get(&src).is_some_and(|b| !b.is_empty()),

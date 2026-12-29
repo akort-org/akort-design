@@ -43,7 +43,7 @@ use crate::raster::{
 };
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
 
-const INLINE_ENTRYPOINT: &str = "inline.akdesign";
+const INLINE_ENTRYPOINT: &str = "inline.akd";
 
 /// Rejection reason; JS receives an `Error` with a `code` and the message `[code] message`.
 #[derive(Debug)]
@@ -244,7 +244,7 @@ impl InlineSource {
             return Ok(&self.0);
         }
         Err(DesignError::NotFound(format!(
-            "`{rel_path}`: an in-browser .akdesign source cannot reference other files"
+            "`{rel_path}`: an in-browser .akd source cannot reference other files"
         )))
     }
 }
@@ -277,13 +277,13 @@ impl WorkspaceFs for InlineSource {
 
     fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
         Err(DesignError::NotFound(format!(
-            "`{rel_path}`: an in-browser .akdesign source has no directories"
+            "`{rel_path}`: an in-browser .akd source has no directories"
         )))
     }
 
     fn write_atomic(&self, rel_path: &str, _contents: &[u8]) -> DesignResult<()> {
         Err(DesignError::ReadOnlyViolation(format!(
-            "cannot write `{rel_path}` next to an in-browser .akdesign source"
+            "cannot write `{rel_path}` next to an in-browser .akd source"
         )))
     }
 
@@ -386,7 +386,7 @@ impl WasmGpuRenderer {
         Self::init(canvas).await.map_err(JsValue::from)
     }
 
-    /// Renders a single-file `.akdesign` source to the canvas, which is resized to the frame.
+    /// Renders a single-file `.akd` source to the canvas, which is resized to the frame.
     pub async fn render_akdesign_str(
         &self,
         source: String,

@@ -103,7 +103,7 @@ pub struct DesignLimits {
     pub max_schema_defs: usize,
     /// Maximum decoded `NodeChange` records in a `.fig` message (default 50,000, hard max 100,000).
     pub max_node_changes: usize,
-    /// Maximum byte size of a single `.akdesign` or manifest source file (default 4 MiB, hard max 32 MiB).
+    /// Maximum byte size of a single `.akd` or manifest source file (default 4 MiB, hard max 32 MiB).
     pub max_source_bytes: usize,
     /// Maximum AST or scene-tree nesting depth (default 128, hard max 256).
     pub max_ast_depth: usize,

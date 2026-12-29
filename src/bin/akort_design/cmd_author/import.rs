@@ -9,6 +9,7 @@ use akort_design::kiwi::convert::{FigImportSource, import_fig_source_with_budget
 use akort_design::lang::AkDesignFormatter;
 use akort_design::limits::{HARD_MAX_PROJECT_TOTAL_BYTES, RequestMemoryBudget};
 use akort_design::linker::MANIFEST_FILE;
+use akort_design::source_path::strip_source_ext;
 use akort_design::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
 };
@@ -420,16 +421,17 @@ fn try_rel_inside(root: &Path, path: &Path) -> Option<String> {
     ap.strip_prefix(&ar).ok().map(path_to_slash)
 }
 
+/// Keeps a source extension that `--out` names.
 fn derive_stem(out: Option<&str>, fig: &str) -> DesignResult<String> {
     let raw = match out {
-        Some(o) => o.strip_suffix(".akdesign").unwrap_or(o).to_owned(),
+        Some(o) => o.to_owned(),
         None => Path::new(fig)
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid_param(format!("invalid `{fig}`")))?
             .to_owned(),
     };
-    if raw.trim().is_empty() {
+    if strip_source_ext(&raw).unwrap_or(&raw).trim().is_empty() {
         return Err(invalid_param("empty output stem"));
     }
     Ok(raw)

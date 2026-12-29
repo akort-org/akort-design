@@ -93,7 +93,7 @@ fn sunrise_single_file_roundtrip_oracle_a_and_oracle_b() {
 
     let (rt1, s1) = (tmp.path().join("rt1.fig"), tmp.path().join("s1"));
     let sha1 = single_rt(&orig, &s1, &rt1, "rt1");
-    let dsl_sha = sha256_file(&s1.join("sunrise.akdesign"));
+    let dsl_sha = sha256_file(&s1.join("sunrise.akd"));
     eprintln!("SUNRISE_BASELINE akdesign_sha256={dsl_sha} rt1_sha256={sha1}");
     assert_eq!(dsl_sha, BASELINE_AKDESIGN_SHA256, "imported DSL drifted");
     assert_eq!(sha1, BASELINE_REBUILT_FIG_SHA256, "rebuilt .fig drifted");
@@ -147,16 +147,16 @@ fn sunrise_cover_edit_selective_invalidation_and_oracle_c() {
     let refs = orig_refs(&tools, &orig);
     let tmp = TempDir::new().expect("tempdir");
     let ws = tmp.path().join("edit-ws");
-    let ak = ws.join("sunrise.akdesign");
+    let ak = ws.join("sunrise.akd");
     let edited = tmp.path().join("edited.fig");
     let (os, aks, wss, eds) = (pstr(&orig), pstr(&ak), pstr(&ws), pstr(&edited));
 
     run_akort_ok(&["import", &os, "--large-file", "-o", &aks], "import edit");
 
-    let src = fs::read_to_string(&ak).expect("read sunrise.akdesign");
+    let src = fs::read_to_string(&ak).expect("read sunrise.akd");
     let mut m = parse_source_with_limits(
         &src,
-        Some("sunrise.akdesign"),
+        Some("sunrise.akd"),
         ParseMode::LosslessImport,
         &DesignLimits::large_file(),
     )
@@ -189,7 +189,7 @@ fn sunrise_cover_edit_selective_invalidation_and_oracle_c() {
         &wss,
         "--large-file",
         "build",
-        "sunrise.akdesign",
+        "sunrise.akd",
         "-o",
         &eds,
     ];
@@ -214,7 +214,7 @@ fn sunrise_cover_edit_selective_invalidation_and_oracle_c() {
         let lbl_r = format!("render {}", t.0);
         let out = run_akort_render(
             Some(&wss),
-            "sunrise.akdesign",
+            "sunrise.akd",
             t.1,
             ("png", &rp),
             &["--json"],
@@ -231,7 +231,7 @@ fn sunrise_cover_edit_selective_invalidation_and_oracle_c() {
         }
         let pt = parity_target(
             format!("sunrise_edited_{}", t.0),
-            "sunrise.akdesign".to_owned(),
+            "sunrise.akd".to_owned(),
             t.1,
         );
         let mem = sunrise_budget();
@@ -278,7 +278,7 @@ fn sunrise_vcs_textconv_and_default_limit_rejection() {
         tc1.stdout_len
     );
 
-    let fail_ak = tmp.path().join("fail.akdesign");
+    let fail_ak = tmp.path().join("fail.akd");
     let fail_s = pstr(&fail_ak);
     let fail = run_akort_raw(
         &["--json", "import", &os, "-o", &fail_s],
@@ -338,16 +338,13 @@ fn sunrise_direct_fig_and_akdesign_cli_render() {
     assert!(!rejected.status.success(), "--all-modes on .fig must fail");
 
     let ws = tmp.path().join("direct-ws");
-    let (ak, akd_png) = (
-        ws.join("sunrise.akdesign"),
-        tmp.path().join("akd_direct.png"),
-    );
+    let (ak, akd_png) = (ws.join("sunrise.akd"), tmp.path().join("akd_direct.png"));
     let (wss, aks, ap_s) = (pstr(&ws), pstr(&ak), pstr(&akd_png));
     run_akort_ok(&["import", &os, "--large-file", "-o", &aks], "import ws");
 
     let akd_out = run_akort_render(
         Some(&wss),
-        "sunrise.akdesign",
+        "sunrise.akd",
         "31:66",
         ("png", &ap_s),
         &["--json", "--direct"],

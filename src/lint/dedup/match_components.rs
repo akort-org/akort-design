@@ -8,6 +8,7 @@ use crate::lint::rules::{
     LintConfig, RULE_NO_DUPLICATE_SUBTREE, RULE_PREFER_EXISTING_COMPONENT, make_issue,
     node_location,
 };
+use crate::source_path::{LEGACY_SOURCE_EXT, SOURCE_EXT, strip_source_ext};
 
 use super::SubtreeArena;
 use super::eligibility::{OverrideEligibility, check_arena_eligibility};
@@ -93,9 +94,7 @@ fn component_qualified_name(
         })
         .unwrap_or("components");
     let without_prefix = raw_module.strip_prefix("./").unwrap_or(raw_module);
-    let cleaned = without_prefix
-        .strip_suffix(".akdesign")
-        .unwrap_or(without_prefix);
+    let cleaned = strip_source_ext(without_prefix).unwrap_or(without_prefix);
     let module = if cleaned.is_empty() {
         "components"
     } else {
@@ -143,15 +142,19 @@ fn pick_extract_target_path(kebab: &str, source_index: Option<&ProjectSourceInde
             existing.insert(f.strip_prefix("./").unwrap_or(f.as_str()));
         }
     }
-    let base = format!("components/{kebab}.akdesign");
-    if !existing.contains(base.as_str()) {
-        return base;
+    let is_free = |stem: &str| {
+        let taken = |ext| existing.contains(format!("{stem}{ext}").as_str());
+        !taken(SOURCE_EXT) && !taken(LEGACY_SOURCE_EXT)
+    };
+    let base = format!("components/{kebab}");
+    if is_free(&base) {
+        return format!("{base}{SOURCE_EXT}");
     }
     let mut suffix = 2usize;
     loop {
-        let candidate = format!("components/{kebab}-{suffix}.akdesign");
-        if !existing.contains(candidate.as_str()) {
-            return candidate;
+        let candidate = format!("{base}-{suffix}");
+        if is_free(&candidate) {
+            return format!("{candidate}{SOURCE_EXT}");
         }
         suffix += 1;
     }

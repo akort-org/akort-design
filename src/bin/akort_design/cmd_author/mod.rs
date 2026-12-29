@@ -25,6 +25,8 @@ use akort_design::limits::DesignLimits;
 use akort_design::lint::{LintConfig, LintPreset};
 use akort_design::variables::TokenExportFormat;
 
+use akort_design::source_path::strip_source_ext;
+
 use crate::args::{ParsedCmd, ThemeFlags, invalid_param, print_json};
 use crate::io_util::write_file_atomic;
 use crate::resolve_workspace_and_file;
@@ -446,8 +448,7 @@ fn derive_pascal(kebab_path: &str) -> DesignResult<String> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| invalid_param(format!("invalid --to `{kebab_path}`")))?;
-    let out: String = name
-        .strip_suffix(".akdesign")
+    let out: String = strip_source_ext(name)
         .unwrap_or(name)
         .split(['-', '_'])
         .filter_map(|p| {

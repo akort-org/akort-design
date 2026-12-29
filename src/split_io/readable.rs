@@ -4,13 +4,14 @@ use crate::error::DesignError;
 use crate::ir::{CapabilityDiagnostic, EditPlan, ParseMode};
 use crate::lang::parser::parse_source_with_limits;
 use crate::limits::DesignLimits;
+use crate::source_path::is_source_path;
 
 /// One line for each text of `plan` that no command could read, which is a mistake of ours and not of the file.
 ///
 /// The record in the envelope is whole, so nothing is lost; but a build would stop there.
 pub fn unreadable_texts(plan: &EditPlan, limits: &DesignLimits) -> Vec<CapabilityDiagnostic> {
     let texts = plan.writes.iter();
-    let texts = texts.filter(|write| write.rel_path.ends_with(".akdesign"));
+    let texts = texts.filter(|write| is_source_path(&write.rel_path));
     let errors = texts.filter_map(|write| {
         let path = write.rel_path.as_str();
         let read = std::str::from_utf8(&write.contents)

@@ -237,7 +237,7 @@ fn f215_f218_baked_stroke_outline_and_open_centerline_parity() {
     eng.import("baked.fig", "baked").expect("import");
     let req = RenderRequest::default();
     let r0 = eng
-        .render("baked.akdesign", Some(vn.id.as_str()), &req)
+        .render("baked.akd", Some(vn.id.as_str()), &req)
         .expect("render");
     let im0 = &r0.output.image;
     let (dx, dy) = ((im0.width - 120) / 2, (im0.height - 100) / 2);
@@ -253,8 +253,8 @@ fn f215_f218_baked_stroke_outline_and_open_centerline_parity() {
         "path-windings=[\"ODD\", \"NONZERO\"] stroke-path=\"M 10 80 L 110 80\" ",
         "fill=#e51a1a stroke=#1a4de5 stroke-weight=6 stroke-align=center\n}\n"
     );
-    wf(wp, "mixed.akdesign", mixed.as_bytes());
-    let mixed_doc = parse_source(mixed, Some("mixed.akdesign"), ParseMode::Strict)
+    wf(wp, "mixed.akd", mixed.as_bytes());
+    let mixed_doc = parse_source(mixed, Some("mixed.akd"), ParseMode::Strict)
         .expect("parse mixed")
         .document;
     let mixed_vd = vec_node(&mixed_doc).vector.as_ref().expect("mixed vd");
@@ -273,7 +273,7 @@ fn f215_f218_baked_stroke_outline_and_open_centerline_parity() {
     .render_node(&NodeId::from("board"), &RasterOptions::default())
     .expect("rust direct unbaked render");
     let art = eng
-        .compile_to_fig("mixed.akdesign", None, None)
+        .compile_to_fig("mixed.akd", None, None)
         .expect("compile");
     let fb = eng
         .fs()

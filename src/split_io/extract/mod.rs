@@ -15,6 +15,7 @@ use crate::ir::{
 };
 use crate::limits::DesignLimits;
 use crate::linker::graph::{classify_module_path, validate_folder_dag_edge};
+use crate::source_path::{ensure_free_of_twin, is_source_path, strip_source_ext};
 use crate::split_io::split_import::disambiguate_alias;
 use crate::split_io::{
     check_source_size_with_limit, disambiguate_source_id, is_kebab_case, is_pascal_case,
@@ -65,6 +66,9 @@ pub fn extract_component_with_limits(
             "target component path `{target_kebab_path}` already exists"
         )));
     }
+    ensure_free_of_twin(target_kebab_path, |twin| {
+        project.modules.contains_key(twin) || existing_digests.contains_key(twin)
+    })?;
 
     let (owner_rel_path, owner_module) = project
         .modules
@@ -415,15 +419,15 @@ fn validate_component_target_path(target_kebab_path: &str) -> DesignResult<&str>
         || target_kebab_path.contains("..")
     {
         return Err(DesignError::Validation(format!(
-            "invalid component path `{target_kebab_path}`: must be `components/<kebab-name>.akdesign`"
+            "invalid component path `{target_kebab_path}`: must be `components/<kebab-name>.akd`"
         )));
     }
     let Some(stem) = target_kebab_path
         .strip_prefix("components/")
-        .and_then(|rest| rest.strip_suffix(".akdesign"))
+        .and_then(strip_source_ext)
     else {
         return Err(DesignError::Validation(format!(
-            "invalid component path `{target_kebab_path}`: must match `components/<kebab-name>.akdesign`"
+            "invalid component path `{target_kebab_path}`: must match `components/<kebab-name>.akd`"
         )));
     };
     if stem.contains('/') || !is_kebab_case(stem) {
@@ -489,9 +493,9 @@ pub(super) fn classify_validated_module_path(
     node_id: &NodeId,
     rel_path: &str,
 ) -> DesignResult<ModuleKind> {
-    if !rel_path.ends_with(".akdesign") {
+    if !is_source_path(rel_path) {
         return Err(DesignError::Validation(format!(
-            "cannot extract `{node_id}`: module path `{rel_path}` must end with `.akdesign`"
+            "cannot extract `{node_id}`: module path `{rel_path}` must end with `.akd` (or `.akdesign`)"
         )));
     }
     classify_module_path(rel_path, false).map_err(|err| {

@@ -97,7 +97,7 @@ fn every_record_comes_back_from_one_file_and_from_a_split_project() {
         let (report, entry) = if split {
             (engine.split_import("in.fig"), "akdesign.toml")
         } else {
-            (engine.import("in.fig", "doc"), "doc.akdesign")
+            (engine.import("in.fig", "doc"), "doc.akd")
         };
         report.expect("import");
         let built = engine.compile_to_fig_reported(entry, None, None);

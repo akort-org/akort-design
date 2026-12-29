@@ -279,8 +279,8 @@ impl DesignEngine {
         };
         let (doc, assets) =
             import_fig_for_render(FigImportSource::File(&section), scope, &eff_budget, limits)?;
-        let (overlay, theme_dep) = resolve_overlay_with_dep(self, &doc, overlay, limits)?;
-        let dependencies = fig_render_dependencies(file, digest, theme_dep)?;
+        let (overlay, theme_deps) = resolve_overlay_with_dep(self, &doc, overlay, limits)?;
+        let dependencies = fig_render_dependencies(file, digest, theme_deps)?;
         Ok(LoadedFigForRender {
             doc,
             assets,

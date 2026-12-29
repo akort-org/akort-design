@@ -4,7 +4,9 @@ use crate::ir::{
     ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule,
     UseDecl, is_file_reference,
 };
-use crate::split_io::{module_alias_from_path, node_uses_tokens_or_styles};
+use crate::split_io::{
+    TOKENS_MODULE, is_tokens_module, module_alias_from_path, node_uses_tokens_or_styles,
+};
 
 pub(crate) const SYMBOL_ONLY_PAGE_ALIAS_PREFIX: &str = "ref_";
 
@@ -144,7 +146,7 @@ pub(crate) fn wire_module_uses(
 ) {
     let component_name_to_module = build_component_name_index(modules);
     let token_collections: BTreeSet<String> = modules
-        .get("tokens/tokens.akdesign")
+        .get(TOKENS_MODULE)
         .map(|m| {
             m.document
                 .collections
@@ -179,7 +181,7 @@ pub(crate) fn wire_module_uses(
                 .values()
                 .any(node_uses_tokens_or_styles)
         {
-            needed_paths.insert("tokens/tokens.akdesign".to_owned());
+            needed_paths.insert(TOKENS_MODULE.to_owned());
         }
 
         for page in &module.document.pages {
@@ -283,7 +285,7 @@ pub(crate) fn wire_module_uses(
                 }
             }
 
-            if let Some(tok_alias) = path_to_alias.get("tokens/tokens.akdesign") {
+            if let Some(tok_alias) = path_to_alias.get(TOKENS_MODULE) {
                 let known_token_aliases: BTreeSet<String> = module_mut
                     .uses
                     .iter()
@@ -408,7 +410,7 @@ pub(crate) fn merge_page_uses_preserving_ownership(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| module_alias_from_path(path))
-        } else if path == "tokens/tokens.akdesign" {
+        } else if is_tokens_module(path) {
             "tokens".to_owned()
         } else {
             module_alias_from_path(path)
@@ -442,7 +444,7 @@ pub(crate) fn merge_uses_preserving_aliases(
         if by_path.contains_key(path) {
             continue;
         }
-        let base_alias = if path == "tokens/tokens.akdesign" {
+        let base_alias = if is_tokens_module(path) {
             "tokens".to_owned()
         } else {
             module_alias_from_path(path)

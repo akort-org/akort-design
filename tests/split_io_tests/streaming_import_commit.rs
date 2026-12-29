@@ -436,7 +436,7 @@ fn sidecar_bytes_are_charged_until_the_guard_drops() {
 
     let planners: [(&str, Planner<'_>); 3] = [
         (
-            "home.akdesign.fig-envelope.json",
+            "home.akd.fig-envelope.json",
             Box::new(|budget| {
                 plan_single_file_import_with_budget(
                     "home",
@@ -759,7 +759,7 @@ fn engine_imports_stream_images_larger_than_the_request_budget() {
             "akdesign.toml"
         } else {
             engine.import("design.fig", "home").expect("import");
-            "home.akdesign"
+            "home.akd"
         };
         assert!(dir.path().join(main_file).is_file());
         for sha in &digests {

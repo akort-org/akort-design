@@ -21,7 +21,7 @@ BuildRequires:  twitter-twemoji-fonts
 Recommends:     vulkan-loader
 
 %description
-Standalone pure-Rust headless UI design engine, .akdesign DSL compiler,
+Standalone pure-Rust headless UI design engine, .akd DSL compiler,
 lossless binary .fig importer/exporter, deterministic GPU/CPU rasterizer,
 linter, Git VCS toolkit, and read-only Figma-compatible MCP server.
 

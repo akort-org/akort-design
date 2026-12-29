@@ -19,9 +19,11 @@ use crate::kiwi::stream::{
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::linker::manifest::{
-    LoadedManifest, MANIFEST_FILE, PRESERVATION_SIDECAR_PATH, load_manifest_with_size_and_expected,
-    load_preservation_sidecar_with_budget_and_limits, sha256_hex, single_file_sidecar_path,
+    LoadedManifest, MANIFEST_FILE, PRESERVATION_SIDECAR_PATH, existing_single_file_sidecar,
+    load_manifest_with_size_and_expected, load_preservation_sidecar_with_budget_and_limits,
+    sha256_hex,
 };
+use crate::source_path::ensure_no_twin;
 use crate::split_io::split_import::is_streamed_asset_path;
 use crate::traits::DesignParser;
 
@@ -138,8 +140,7 @@ fn load_project_graph_impl(
         let discovered = discover_project_modules(fs, &limits, fs_limit_mode)?;
         if discovered.is_empty() {
             return Err(DesignError::NotFound(
-                "no .akdesign modules found under tokens/, components/, screens/, or pages/"
-                    .to_owned(),
+                "no .akd modules found under tokens/, components/, screens/, or pages/".to_owned(),
             ));
         }
         (MANIFEST_FILE.to_owned(), discovered)
@@ -162,6 +163,7 @@ fn load_project_graph_impl(
     while let Some(rel_path) = queue.pop_front() {
         let kind = classify_module_path(&rel_path, manifest.is_single_file)?;
         check_next_file_limit(total_files, &limits)?;
+        ensure_no_twin(fs, &rel_path)?;
         let source = fs.read_to_string(&rel_path, limits.max_source_bytes)?;
         let byte_len = source.len();
         record_file(&mut total_files, &mut total_bytes, byte_len, &limits)?;
@@ -215,7 +217,7 @@ fn load_project_graph_impl(
     let mut envelope_blobs: BTreeMap<String, EnvelopeBlobs> = BTreeMap::new();
 
     let primary_sidecar = if manifest.is_single_file {
-        single_file_sidecar_path(&normalized_entrypoint)
+        existing_single_file_sidecar(fs, &normalized_entrypoint)?
     } else {
         PRESERVATION_SIDECAR_PATH.to_owned()
     };

@@ -30,11 +30,11 @@ fn extract_component_validates_and_rewrites_call_site() {
 
     // Reject invalid target paths and names.
     for bad_path in [
-        "screens/hero-card.akdesign",
-        "components/HeroCard.akdesign",
-        "components/hero_card.akdesign",
-        "components/sub/hero-card.akdesign",
-        "components/primary-button.akdesign",
+        "screens/hero-card.akd",
+        "components/HeroCard.akd",
+        "components/hero_card.akd",
+        "components/sub/hero-card.akd",
+        "components/primary-button.akd",
     ] {
         assert!(
             matches!(
@@ -53,7 +53,7 @@ fn extract_component_validates_and_rewrites_call_site() {
                 extract_component(
                     &project,
                     &hero_id,
-                    "components/hero-card.akdesign",
+                    "components/hero-card.akd",
                     bad_name,
                     &digests,
                     &formatter
@@ -69,7 +69,7 @@ fn extract_component_validates_and_rewrites_call_site() {
         extract_component(
             &project,
             &NodeId::new("screen.home"),
-            "components/home-comp.akdesign",
+            "components/home-comp.akd",
             "HomeComp",
             &digests,
             &formatter
@@ -80,7 +80,7 @@ fn extract_component_validates_and_rewrites_call_site() {
         extract_component(
             &project,
             &NodeId::new("comp.btn"),
-            "components/btn-copy.akdesign",
+            "components/btn-copy.akd",
             "BtnCopy",
             &digests,
             &formatter
@@ -90,12 +90,12 @@ fn extract_component_validates_and_rewrites_call_site() {
 
     // Reject missing existing digest for source module.
     let mut missing_digests = digests.clone();
-    missing_digests.remove("screens/home.akdesign");
+    missing_digests.remove("screens/home.akd");
     assert!(matches!(
         extract_component(
             &project,
             &hero_id,
-            "components/hero-card.akdesign",
+            "components/hero-card.akd",
             "HeroCard",
             &missing_digests,
             &formatter
@@ -107,7 +107,7 @@ fn extract_component_validates_and_rewrites_call_site() {
     let plan = extract_component(
         &project,
         &hero_id,
-        "components/hero-card.akdesign",
+        "components/hero-card.akd",
         "HeroCard",
         &digests,
         &formatter,
@@ -120,7 +120,7 @@ fn extract_component_validates_and_rewrites_call_site() {
     let comp_write = plan
         .writes
         .iter()
-        .find(|w| w.rel_path == "components/hero-card.akdesign")
+        .find(|w| w.rel_path == "components/hero-card.akd")
         .expect("new component write");
     assert_eq!(comp_write.precondition, FilePrecondition::Absent);
     let comp_mod: ParsedModule =
@@ -150,23 +150,23 @@ fn extract_component_validates_and_rewrites_call_site() {
         comp_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "tokens/tokens.akdesign")
+            .any(|u| u.module_path == "tokens/tokens.akd")
     );
     assert!(
         comp_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "components/primary-button.akdesign")
+            .any(|u| u.module_path == "components/primary-button.akd")
     );
 
     let home_write = plan
         .writes
         .iter()
-        .find(|w| w.rel_path == "screens/home.akdesign")
+        .find(|w| w.rel_path == "screens/home.akd")
         .expect("updated home write");
     assert_eq!(
         home_write.precondition,
-        FilePrecondition::from_digest(&digests["screens/home.akdesign"])
+        FilePrecondition::from_digest(&digests["screens/home.akd"])
     );
     let updated_home: ParsedModule =
         serde_json::from_slice(&home_write.contents).expect("parse updated home");
@@ -183,9 +183,10 @@ fn extract_component_validates_and_rewrites_call_site() {
             .contains_key(&NodeId::new("screen.home.hero.btn"))
     );
     assert!(
-        updated_home.uses.iter().any(|u| {
-            u.module_path == "components/hero-card.akdesign" && u.alias == "hero-card"
-        })
+        updated_home
+            .uses
+            .iter()
+            .any(|u| { u.module_path == "components/hero-card.akd" && u.alias == "hero-card" })
     );
 
     let instance = &updated_home.document.nodes[&hero_id];
@@ -206,10 +207,10 @@ fn extract_component_validates_and_rewrites_call_site() {
     // Apply edits to project and prove post-merge invariants hold cleanly.
     project
         .modules
-        .insert("components/hero-card.akdesign".to_owned(), comp_mod);
+        .insert("components/hero-card.akd".to_owned(), comp_mod);
     project
         .modules
-        .insert("screens/home.akdesign".to_owned(), updated_home);
+        .insert("screens/home.akd".to_owned(), updated_home);
     validate_merged_modules(&project.modules).expect("post-extract project valid");
 }
 
@@ -295,7 +296,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
         extract_component(
             &project,
             &NodeId::new("screen.home.hero.btn"),
-            "components/btn-wrap.akdesign",
+            "components/btn-wrap.akd",
             "BtnWrap",
             &digests,
             &formatter,
@@ -307,7 +308,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     let mut artboard_desc_project = project.clone();
     artboard_desc_project
         .modules
-        .get_mut("screens/home.akdesign")
+        .get_mut("screens/home.akd")
         .expect("home")
         .document
         .nodes
@@ -318,7 +319,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
         extract_component(
             &artboard_desc_project,
             &hero_id,
-            "components/hero-card.akdesign",
+            "components/hero-card.akd",
             "HeroCard",
             &digests,
             &formatter,
@@ -330,7 +331,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     let plan = extract_component(
         &project,
         &hero_id,
-        "components/hero-card.akdesign",
+        "components/hero-card.akd",
         "HeroCard",
         &digests,
         &formatter,
@@ -341,7 +342,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
         &plan
             .writes
             .iter()
-            .find(|w| w.rel_path == "components/hero-card.akdesign")
+            .find(|w| w.rel_path == "components/hero-card.akd")
             .expect("comp write")
             .contents,
     )
@@ -350,7 +351,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
         &plan
             .writes
             .iter()
-            .find(|w| w.rel_path == "screens/home.akdesign")
+            .find(|w| w.rel_path == "screens/home.akd")
             .expect("home write")
             .contents,
     )
@@ -442,7 +443,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     {
         let card_mod = project
             .modules
-            .get_mut("components/card-shell.akdesign")
+            .get_mut("components/card-shell.akd")
             .expect("card mod");
         card_mod
             .document
@@ -486,7 +487,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     }];
     project
         .modules
-        .get_mut("screens/home.akdesign")
+        .get_mut("screens/home.akd")
         .expect("home")
         .document
         .nodes
@@ -497,7 +498,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
         extract_component(
             &project,
             &inner_id,
-            "components/card-body.akdesign",
+            "components/card-body.akd",
             "CardBody",
             &digests,
             &formatter,
@@ -508,7 +509,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     // Path-qualified but non-overridable override (Property on Text descendant) must be rejected.
     project
         .modules
-        .get_mut("screens/home.akdesign")
+        .get_mut("screens/home.akd")
         .expect("home")
         .document
         .nodes
@@ -522,7 +523,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
         extract_component(
             &project,
             &inner_id,
-            "components/card-body.akdesign",
+            "components/card-body.akd",
             "CardBody",
             &digests,
             &formatter,
@@ -533,7 +534,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     // Path-qualified eligible Text override on Text descendant must succeed.
     project
         .modules
-        .get_mut("screens/home.akdesign")
+        .get_mut("screens/home.akd")
         .expect("home")
         .document
         .nodes
@@ -546,7 +547,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     extract_component(
         &project,
         &inner_id,
-        "components/card-body.akdesign",
+        "components/card-body.akd",
         "CardBody",
         &digests,
         &formatter,

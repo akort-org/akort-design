@@ -52,7 +52,7 @@ fn a_stop_keeps_a_variable_whose_name_is_a_path() {
         let (report, entry) = if split {
             (engine.split_import("in.fig"), "akdesign.toml")
         } else {
-            (engine.import("in.fig", "doc"), "doc.akdesign")
+            (engine.import("in.fig", "doc"), "doc.akd")
         };
         report.expect("import");
         let built = engine.compile_to_fig_reported(entry, None, None);

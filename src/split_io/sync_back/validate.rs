@@ -6,6 +6,7 @@ use crate::ir::{
     SourceId, SplitProject, VariableValue,
 };
 use crate::linker::{classify_module_path, validate_folder_dag_edge, validate_rel_module_path};
+use crate::source_path::is_source_path;
 
 use super::plan::{
     validate_paint_token_refs, validate_style_ref_in_modules, validate_token_ref_in_modules,
@@ -23,7 +24,7 @@ pub(super) fn validate_manifest_and_edited_pages(
                 "empty page entry in project manifest".to_owned(),
             ));
         }
-        if entry.contains('/') || entry.ends_with(".akdesign") {
+        if entry.contains('/') || is_source_path(entry) {
             validate_rel_module_path(entry)
                 .map_err(|err| DesignError::Validation(err.to_string()))?;
         }

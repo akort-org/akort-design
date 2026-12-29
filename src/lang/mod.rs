@@ -1,4 +1,4 @@
-//! Lexer, parser, and canonical formatter for the `.akdesign` DSL.
+//! Lexer, parser, and canonical formatter for the `.akd` DSL.
 //!
 //! Provides tokenization ([`lex`], [`lex_with_limits`]), recursive-descent parsing
 //! ([`parse_source`], [`parse_source_with_limits`], [`AkDesignParser`]), and deterministic

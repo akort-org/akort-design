@@ -14,11 +14,12 @@ use crate::ir::{
 use crate::lang::parser::parse_source_with_limits;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
-use crate::split_io::disambiguate_filename;
+use crate::source_path::SOURCE_EXT;
 use crate::split_io::split_import::{
     BudgetedEditPlan, ComponentPlaces, apply_promoted_components, child_order_around,
     is_top_level_on_page, validate_document_budgets_with_limits,
 };
+use crate::split_io::{TOKENS_MODULE, disambiguate_filename};
 use crate::traits::DesignFormatter;
 
 use self::plan::{SyncBackPlanState, build_sync_back_edit_plan};
@@ -175,7 +176,7 @@ pub fn sync_back_with_budget(
                 page.name.as_str()
             };
             let kebab = disambiguate_filename(label, &mut used_page_names);
-            let rel_path = format!("pages/{kebab}.akdesign");
+            let rel_path = format!("pages/{kebab}{SOURCE_EXT}");
             updated_modules.insert(
                 rel_path.clone(),
                 new_empty_module(
@@ -359,7 +360,7 @@ pub fn sync_back_with_budget(
         } else if let Some(path) = &default_token_module {
             path.clone()
         } else {
-            let rel_path = "tokens/tokens.akdesign".to_owned();
+            let rel_path = TOKENS_MODULE.to_owned();
             updated_modules.insert(
                 rel_path.clone(),
                 new_empty_module(
@@ -385,7 +386,7 @@ pub fn sync_back_with_budget(
         } else if let Some(path) = &default_token_module {
             path.clone()
         } else {
-            let rel_path = "tokens/tokens.akdesign".to_owned();
+            let rel_path = TOKENS_MODULE.to_owned();
             updated_modules.insert(
                 rel_path.clone(),
                 new_empty_module(

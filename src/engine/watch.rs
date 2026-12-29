@@ -7,10 +7,12 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, WorkspaceFs};
 use crate::ir::CompiledFigArtifact;
 use crate::limits::{DesignLimits, MAX_PROJECT_FILES};
+use crate::source_path::{LEGACY_SOURCE_EXT, SOURCE_EXT};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_WATCH_EXTENSIONS: &[&str] = &[
-    ".akdesign",
+    SOURCE_EXT,
+    LEGACY_SOURCE_EXT,
     ".toml",
     ".json",
     ".png",

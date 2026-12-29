@@ -35,16 +35,13 @@ fn split_import_losslessly_partitions_multi_page_document() {
     );
     assert_eq!(
         project.manifest.pages,
-        vec![
-            "pages/app.akdesign".to_owned(),
-            "pages/library.akdesign".to_owned(),
-        ]
+        vec!["pages/app.akd".to_owned(), "pages/library.akd".to_owned(),]
     );
     assert!(project.manifest.rules.strict_ids);
 
     let tokens_mod = project
         .modules
-        .get("tokens/tokens.akdesign")
+        .get("tokens/tokens.akd")
         .expect("tokens module");
     assert_eq!(tokens_mod.kind, ModuleKind::Token);
     assert!(tokens_mod.document.collections.contains_key("colors"));
@@ -52,14 +49,14 @@ fn split_import_losslessly_partitions_multi_page_document() {
 
     let btn_mod = project
         .modules
-        .get("components/primary-button.akdesign")
+        .get("components/primary-button.akd")
         .expect("button component");
     assert_eq!(btn_mod.kind, ModuleKind::Component);
     assert!(
         btn_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "tokens/tokens.akdesign")
+            .any(|u| u.module_path == "tokens/tokens.akd")
     );
     assert!(matches!(
         &btn_mod.document.nodes[&NodeId::new("comp.btn")].fills[0].kind,
@@ -68,13 +65,13 @@ fn split_import_losslessly_partitions_multi_page_document() {
 
     let card_mod = project
         .modules
-        .get("components/card-shell.akdesign")
+        .get("components/card-shell.akd")
         .expect("card component");
     assert!(
         card_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "components/primary-button.akdesign")
+            .any(|u| u.module_path == "components/primary-button.akd")
     );
     assert_eq!(
         card_mod.document.nodes[&NodeId::new("comp.card.cta")].component_id,
@@ -83,7 +80,7 @@ fn split_import_losslessly_partitions_multi_page_document() {
 
     let home_mod = project
         .modules
-        .get("screens/home.akdesign")
+        .get("screens/home.akd")
         .expect("home screen");
     assert_eq!(home_mod.kind, ModuleKind::Screen);
     assert_eq!(
@@ -99,13 +96,13 @@ fn split_import_losslessly_partitions_multi_page_document() {
         home_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "tokens/tokens.akdesign")
+            .any(|u| u.module_path == "tokens/tokens.akd")
     );
     assert!(
         home_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "components/primary-button.akdesign")
+            .any(|u| u.module_path == "components/primary-button.akd")
     );
     assert!(home_mod.document.code_connect.contains_key("screen.home"));
     assert_eq!(
@@ -115,7 +112,7 @@ fn split_import_losslessly_partitions_multi_page_document() {
 
     let settings_mod = project
         .modules
-        .get("screens/settings.akdesign")
+        .get("screens/settings.akd")
         .expect("settings screen");
     assert_eq!(settings_mod.kind, ModuleKind::Screen);
     assert_eq!(
@@ -128,7 +125,7 @@ fn split_import_losslessly_partitions_multi_page_document() {
         1
     );
 
-    let app_page = project.modules.get("pages/app.akdesign").expect("app page");
+    let app_page = project.modules.get("pages/app.akd").expect("app page");
     assert_eq!(app_page.kind, ModuleKind::Page);
     assert_eq!(app_page.document.pages.len(), 1);
     assert_eq!(
@@ -156,13 +153,13 @@ fn split_import_losslessly_partitions_multi_page_document() {
         app_page
             .uses
             .iter()
-            .any(|u| u.module_path == "screens/home.akdesign")
+            .any(|u| u.module_path == "screens/home.akd")
     );
     assert!(
         app_page
             .uses
             .iter()
-            .any(|u| u.module_path == "screens/settings.akdesign")
+            .any(|u| u.module_path == "screens/settings.akd")
     );
 
     let mut merged_ids = BTreeSet::new();
@@ -386,12 +383,12 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
         .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
         .collect();
 
-    // Section-nested artboard must stay inside pages/app.akdesign, not extracted under screens/.
-    assert!(!by_path.contains_key("screens/nested-card.akdesign"));
-    assert!(by_path.contains_key("screens/home.akdesign"));
-    assert!(by_path.contains_key("components/primary-button.akdesign"));
-    assert!(by_path.contains_key("pages/app.akdesign"));
-    assert!(by_path.contains_key("pages/library.akdesign"));
+    // Section-nested artboard must stay inside pages/app.akd, not extracted under screens/.
+    assert!(!by_path.contains_key("screens/nested-card.akd"));
+    assert!(by_path.contains_key("screens/home.akd"));
+    assert!(by_path.contains_key("components/primary-button.akd"));
+    assert!(by_path.contains_key("pages/app.akd"));
+    assert!(by_path.contains_key("pages/library.akd"));
 
     // Canonical 64-hex asset path resolved via preserved.asset_wire_to_sha256.
     let expected_asset_path = format!("assets/{canonical_asset_sha}.png");
@@ -406,13 +403,10 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
     );
     assert_eq!(
         manifest.pages,
-        vec![
-            "pages/app.akdesign".to_owned(),
-            "pages/library.akdesign".to_owned(),
-        ]
+        vec!["pages/app.akd".to_owned(), "pages/library.akd".to_owned(),]
     );
 
-    let home_src = std::str::from_utf8(by_path["screens/home.akdesign"]).expect("utf8 home");
+    let home_src = std::str::from_utf8(by_path["screens/home.akd"]).expect("utf8 home");
     assert!(home_src.contains("component=\"primary-button.comp.btn\""));
 
     let sidecar: PreservedFigData =
@@ -544,7 +538,7 @@ fn f32_split_import_persists_exact_page_root_order() {
         parsed_manifest
             .manifest
             .page_root_order
-            .get("pages/app.akdesign"),
+            .get("pages/app.akd"),
         Some(&vec![
             "screen.a".to_owned(),
             "note.mid".to_owned(),

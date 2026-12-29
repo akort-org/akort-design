@@ -50,7 +50,7 @@ fn single_file_import_emits_source_sidecar_and_assets() {
     let formatter = MockFormatter::new();
     let existing_main = make_digest(7, 1_700_000_000_123_456_789);
     let mut existing_digests = BTreeMap::new();
-    existing_digests.insert("dashboard.akdesign".to_owned(), existing_main.clone());
+    existing_digests.insert("dashboard.akd".to_owned(), existing_main.clone());
 
     let plan = plan_single_file_import("dashboard", &doc, &assets, &existing_digests, &formatter)
         .expect("plan single file import");
@@ -62,14 +62,14 @@ fn single_file_import_emits_source_sidecar_and_assets() {
         .map(|w| (w.rel_path.as_str(), w))
         .collect();
 
-    let main_write = by_path.get("dashboard.akdesign").expect("main write");
+    let main_write = by_path.get("dashboard.akd").expect("main write");
     assert_eq!(
         main_write.precondition,
         FilePrecondition::from_digest(&existing_main)
     );
 
     let sidecar_write = by_path
-        .get("dashboard.akdesign.fig-envelope.json")
+        .get("dashboard.akd.fig-envelope.json")
         .expect("sidecar write");
     assert_eq!(sidecar_write.precondition, FilePrecondition::Absent);
 
@@ -557,7 +557,7 @@ fn plan_single_file_import_with_limits_honors_custom_limits() {
         &DesignLimits::large_file(),
     )
     .expect("large_file limits should allow MAX_ARTBOARDS + 1 artboards");
-    assert!(plan.writes.iter().any(|w| w.rel_path == "many-ab.akdesign"));
+    assert!(plan.writes.iter().any(|w| w.rel_path == "many-ab.akd"));
 
     let mut over_hard = AkDesignDocument::default();
     for i in 0..=HARD_MAX_ARTBOARDS {
@@ -724,7 +724,7 @@ fn split_import_with_limits_auto_profile_tracks_emitted_page_syntax_depth() {
     let page_127_write = plan_127
         .writes
         .iter()
-        .find(|w| w.rel_path.starts_with("pages/") && w.rel_path.ends_with(".akdesign"))
+        .find(|w| w.rel_path.starts_with("pages/") && w.rel_path.ends_with(".akd"))
         .expect("page module emitted");
     let page_127_src = std::str::from_utf8(&page_127_write.contents).expect("utf8 page");
     assert!(
@@ -775,7 +775,7 @@ fn split_import_with_limits_auto_profile_tracks_emitted_page_syntax_depth() {
     let page_127_fill_write = plan_127_fill
         .writes
         .iter()
-        .find(|w| w.rel_path.starts_with("pages/") && w.rel_path.ends_with(".akdesign"))
+        .find(|w| w.rel_path.starts_with("pages/") && w.rel_path.ends_with(".akd"))
         .expect("page module emitted");
     let page_127_fill_src = std::str::from_utf8(&page_127_fill_write.contents).expect("utf8 page");
     assert!(
@@ -825,7 +825,7 @@ fn split_import_with_limits_auto_profile_tracks_emitted_page_syntax_depth() {
     let page_128_write = plan_128
         .writes
         .iter()
-        .find(|w| w.rel_path.starts_with("pages/") && w.rel_path.ends_with(".akdesign"))
+        .find(|w| w.rel_path.starts_with("pages/") && w.rel_path.ends_with(".akd"))
         .expect("page module emitted");
     let page_128_src = std::str::from_utf8(&page_128_write.contents).expect("utf8 page");
     assert!(matches!(

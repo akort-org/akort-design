@@ -109,7 +109,7 @@ fn built(target: &str, entry: &str, edit: bool) -> (Vec<u8>, Vec<CapabilityDiagn
 #[test]
 fn an_instance_of_an_absent_component_comes_back_with_all_it_states() {
     let stored = wire_nodes(&source());
-    for (target, entry) in [("single", "doc.akdesign"), ("split", "akdesign.toml")] {
+    for (target, entry) in [("single", "doc.akd"), ("split", "akdesign.toml")] {
         let (bytes, found) = built(target, entry, false);
         let messages = absent(&found);
         assert_eq!(messages.len(), 2, "one for each component: {found:?}");
@@ -131,7 +131,7 @@ fn an_instance_of_an_absent_component_comes_back_with_all_it_states() {
 #[test]
 fn an_edited_instance_keeps_the_reference_and_its_overrides() {
     let stored = wire_nodes(&source());
-    let edited = wire_nodes(&built("single", "doc.akdesign", true).0);
+    let edited = wire_nodes(&built("single", "doc.akd", true).0);
     let symbol = |nodes: &std::collections::BTreeMap<(u32, u32), KiwiValue>| {
         let data = nodes[&(1, 40)].field("symbolData").cloned();
         data.expect("symbolData")
@@ -169,7 +169,7 @@ fn edited_layer(target: &str, has_envelope: bool) -> (TempDir, DesignEngine, Str
         ("akdesign.toml", "preservation/fig-envelope.json")
     } else {
         engine.import("in.fig", "doc").expect("import");
-        ("doc.akdesign", "doc.akdesign.fig-envelope.json")
+        ("doc.akd", "doc.akd.fig-envelope.json")
     };
     let texts = walk(dir.path());
     let edited = texts.iter().filter(|path| {
@@ -202,7 +202,7 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     });
     found
-        .filter(|path| path.extension().is_some_and(|ext| ext == "akdesign"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "akd"))
         .collect()
 }
 
@@ -329,12 +329,12 @@ fn an_edited_paint_style_keeps_absent_tokens() {
     std::fs::write(dir.path().join("in.fig"), &source).expect("write");
     let engine = DesignEngine::new(dir.path()).expect("engine");
     engine.import("in.fig", "doc").expect("import");
-    let path = dir.path().join("doc.akdesign");
+    let path = dir.path().join("doc.akd");
     let body = std::fs::read_to_string(&path).expect("read");
     let edited = body.replacen("paint \"Ink\"", "paint \"Ink\" description=\"Edited\"", 1);
     assert_ne!(edited, body);
     std::fs::write(&path, edited).expect("write");
-    let built = engine.compile_to_fig_reported("doc.akdesign", None, None);
+    let built = engine.compile_to_fig_reported("doc.akd", None, None);
     let bytes = std::fs::read(dir.path().join(built.expect("build").0.path)).expect("read .fig");
     let ids = |fig: &[u8]| {
         let record = wire_nodes(fig)[&(1, 60)].clone();

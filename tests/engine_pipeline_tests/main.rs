@@ -8,6 +8,7 @@ mod font_emoji_options;
 mod line_height;
 mod render_scope;
 mod render_session;
+mod source_ext;
 mod stored_layout;
 mod stored_outlines;
 mod streaming_build;
@@ -268,11 +269,11 @@ fn cold_compile_selective_invalidation_single_file_sidecar() {
         .import("seed.fig", "imported")
         .expect("single-file import");
     assert!(import_report.tx_id.is_some());
-    assert!(work_dir.path().join("imported.akdesign").exists());
+    assert!(work_dir.path().join("imported.akd").exists());
     assert!(
         work_dir
             .path()
-            .join("imported.akdesign.fig-envelope.json")
+            .join("imported.akd.fig-envelope.json")
             .exists()
     );
 
@@ -281,7 +282,7 @@ fn cold_compile_selective_invalidation_single_file_sidecar() {
     let graph = load_project_graph(
         engine.fs(),
         &parser,
-        "imported.akdesign",
+        "imported.akd",
         ParseMode::LosslessImport,
     )
     .expect("load imported single file");
@@ -297,9 +298,9 @@ fn cold_compile_selective_invalidation_single_file_sidecar() {
     let card_b_id = find_node_id_by_name(&linked.document.nodes, "Card B");
     let board_b_id = find_node_id_by_name(&linked.document.nodes, "Board B");
 
-    let raw = std::fs::read_to_string(work_dir.path().join("imported.akdesign")).unwrap();
+    let raw = std::fs::read_to_string(work_dir.path().join("imported.akd")).unwrap();
     let mut parsed = parser
-        .parse_with_file(&raw, Some("imported.akdesign"), ParseMode::LosslessImport)
+        .parse_with_file(&raw, Some("imported.akd"), ParseMode::LosslessImport)
         .expect("parse imported single file");
     parsed
         .document
@@ -310,12 +311,12 @@ fn cold_compile_selective_invalidation_single_file_sidecar() {
     let edited_src = formatter
         .format_module(&parsed)
         .expect("format edited single file");
-    write_workspace_file(work_dir.path(), "imported.akdesign", edited_src.as_bytes());
+    write_workspace_file(work_dir.path(), "imported.akd", edited_src.as_bytes());
 
     let edited_graph = load_project_graph(
         engine.fs(),
         &parser,
-        "imported.akdesign",
+        "imported.akd",
         ParseMode::LosslessImport,
     )
     .expect("reload edited single file");
@@ -329,7 +330,7 @@ fn cold_compile_selective_invalidation_single_file_sidecar() {
     assert!(!inv.invalidated_nodes.contains(&board_b_id));
 
     let recompiled = engine
-        .compile_to_fig("imported.akdesign", None, None)
+        .compile_to_fig("imported.akd", None, None)
         .expect("compile edited single file");
     let out_bytes = std::fs::read(work_dir.path().join(&recompiled.path)).expect("read output fig");
     let budget = RequestMemoryBudget::new(64 * 1024 * 1024);

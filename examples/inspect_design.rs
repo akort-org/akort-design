@@ -26,11 +26,7 @@ design "Inspector Sample" version=1 {
 "#;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let parsed = parse_source(
-        DASHBOARD_SOURCE,
-        Some("overview.akdesign"),
-        ParseMode::Strict,
-    )?;
+    let parsed = parse_source(DASHBOARD_SOURCE, Some("overview.akd"), ParseMode::Strict)?;
     let doc = &parsed.document;
 
     println!("Document: {} (v{})", doc.name, doc.version);
@@ -50,14 +46,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let formatted = AkDesignFormatter::new().format(doc);
-    let reparsed = parse_source(&formatted, Some("formatted.akdesign"), ParseMode::Strict)?;
+    let reparsed = parse_source(&formatted, Some("formatted.akd"), ParseMode::Strict)?;
     println!(
         "Formatted and re-parsed {} nodes.",
         reparsed.document.nodes.len()
     );
 
     let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("overview.akdesign"), &formatted)?;
+    fs::write(dir.path().join("overview.akd"), &formatted)?;
     let engine = DesignEngine::new(dir.path())?;
 
     let light_overlay = ThemeOverlay {

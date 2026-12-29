@@ -5,6 +5,7 @@ use crate::fs::WorkspaceFs;
 use crate::ir::{ModuleKind, NodeId, NodeKind, PageMeta, PaintKind, ParsedModule};
 use crate::limits::DesignLimits;
 use crate::linker::manifest::LoadedManifest;
+use crate::source_path::is_source_path;
 
 use super::{FsLimitMode, LoadedModule};
 
@@ -59,9 +60,9 @@ pub(crate) fn is_synthetic_default_page(parsed: &ParsedModule, page: &PageMeta) 
 
 pub(super) fn validate_akdesign_module_path(path: &str) -> DesignResult<String> {
     let normalized = validate_rel_module_path(path)?;
-    if !normalized.ends_with(".akdesign") {
+    if !is_source_path(&normalized) {
         return Err(DesignError::Link(format!(
-            "module path `{normalized}` must end with `.akdesign`"
+            "module path `{normalized}` must end with `.akd` (or `.akdesign`)"
         )));
     }
     Ok(normalized)
@@ -316,7 +317,7 @@ pub(super) fn discover_project_modules(
             for entry in entries {
                 if entry.is_dir {
                     dir_queue.push_back(entry.rel_path);
-                } else if entry.rel_path.ends_with(".akdesign") {
+                } else if is_source_path(&entry.rel_path) {
                     found.insert(entry.rel_path);
                     if found.len() > max_files {
                         return Err(DesignError::LimitExceeded {

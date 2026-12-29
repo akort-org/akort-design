@@ -105,7 +105,7 @@ maintainer = "Akort <akort-org@users.noreply.github.com>"
 copyright = "2026, Akort Contributors"
 license-file = ["LICENSE", "0"]
 extended-description = """\
-Standalone pure-Rust headless UI design engine, .akdesign DSL compiler, \
+Standalone pure-Rust headless UI design engine, .akd DSL compiler, \
 lossless binary .fig importer/exporter, deterministic GPU (wgpu/WGSL) and CPU \
 rasterizer + SVG renderer, design linter, visual/structural diff engine, \
 Git VCS toolkit, and read-only Figma-compatible MCP server."""

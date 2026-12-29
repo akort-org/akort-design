@@ -124,7 +124,7 @@ fn a_nested_component_comes_back_in_its_place() {
         let source = doc(kind, is_artboard);
         let dir = project(&source);
         // A component inside a component stays in its file.
-        let own_file = dir.path().join("components/holder-card.akdesign").exists();
+        let own_file = dir.path().join("components/holder-card.akd").exists();
         assert_eq!(own_file, kind != NodeKind::Component, "{kind:?}");
         let linked = link(&dir);
         assert_eq!(tree(&linked), tree(&source), "{kind:?} {is_artboard}");
@@ -135,7 +135,7 @@ fn a_nested_component_comes_back_in_its_place() {
 #[test]
 fn an_edited_stand_in_stays_an_instance() {
     let dir = project(&doc(NodeKind::Frame, true));
-    let path = dir.path().join("screens/holder.akdesign");
+    let path = dir.path().join("screens/holder.akd");
     let body = std::fs::read_to_string(&path).expect("read");
     let is_stand_in = |line: &&str| line.contains("component=");
     let line = body.lines().find(is_stand_in).expect("stand-in");
@@ -152,10 +152,10 @@ fn an_edited_stand_in_stays_an_instance() {
 #[test]
 fn a_component_that_was_taken_away_is_not_missed() {
     let dir = project(&doc(NodeKind::Section, false));
-    for file in ["components/holder-card.akdesign", "screens/home.akdesign"] {
+    for file in ["components/holder-card.akd", "screens/home.akd"] {
         std::fs::remove_file(dir.path().join(file)).expect("remove");
     }
-    let page = dir.path().join("pages/page.akdesign");
+    let page = dir.path().join("pages/page.akd");
     let body = std::fs::read_to_string(&page).expect("read");
     let kept = body.lines().filter(|line| !line.contains("use \""));
     std::fs::write(&page, kept.collect::<Vec<_>>().join("\n")).expect("write");

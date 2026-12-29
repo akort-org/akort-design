@@ -26,13 +26,13 @@ design "Checkout Banner" version=1 {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("v1.akdesign"), V1_SOURCE)?;
-    fs::write(dir.path().join("v2.akdesign"), V2_SOURCE)?;
+    fs::write(dir.path().join("v1.akd"), V1_SOURCE)?;
+    fs::write(dir.path().join("v2.akd"), V2_SOURCE)?;
 
     let engine = DesignEngine::new(dir.path())?;
 
     let lint = engine.lint(
-        "v1.akdesign",
+        "v1.akd",
         &LintConfig::for_preset(LintPreset::All),
         None,
         None,
@@ -52,8 +52,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let diff = engine.diff(
-        "v1.akdesign",
-        "v2.akdesign",
+        "v1.akd",
+        "v2.akd",
         Some("banner"),
         true,
         DiffOptions::default(),

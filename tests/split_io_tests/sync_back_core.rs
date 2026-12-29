@@ -61,7 +61,7 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
         NodeId::new("screen.profile"),
     ];
 
-    // Delete Settings artboard so screens/settings.akdesign becomes empty and is deleted.
+    // Delete Settings artboard so screens/settings.akd becomes empty and is deleted.
     edited.nodes.remove(&NodeId::new("screen.settings"));
 
     // Add a brand-new artboard Profile.
@@ -79,10 +79,10 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
     let plan = sync_back(&edited, &project, &digests, &formatter).expect("sync back");
 
     assert_eq!(plan.deletes.len(), 1);
-    assert_eq!(plan.deletes[0].rel_path, "screens/settings.akdesign");
+    assert_eq!(plan.deletes[0].rel_path, "screens/settings.akd");
     assert_eq!(
         plan.deletes[0].precondition,
-        FilePrecondition::from_digest(&digests["screens/settings.akdesign"])
+        FilePrecondition::from_digest(&digests["screens/settings.akd"])
     );
 
     let writes: BTreeMap<&str, _> = plan
@@ -91,10 +91,10 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
         .map(|w| (w.rel_path.as_str(), w))
         .collect();
 
-    let home_write = writes.get("screens/home.akdesign").expect("home updated");
+    let home_write = writes.get("screens/home.akd").expect("home updated");
     assert_eq!(
         home_write.precondition,
-        FilePrecondition::from_digest(&digests["screens/home.akdesign"])
+        FilePrecondition::from_digest(&digests["screens/home.akd"])
     );
     let home_mod: ParsedModule = serde_json::from_slice(&home_write.contents).expect("parse home");
     assert_eq!(
@@ -106,10 +106,10 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
         "Updated Headline"
     );
 
-    let page_write = writes.get("pages/app.akdesign").expect("app page updated");
+    let page_write = writes.get("pages/app.akd").expect("app page updated");
     assert_eq!(
         page_write.precondition,
-        FilePrecondition::from_digest(&digests["pages/app.akdesign"])
+        FilePrecondition::from_digest(&digests["pages/app.akd"])
     );
     let page_mod: ParsedModule = serde_json::from_slice(&page_write.contents).expect("parse page");
     assert!(
@@ -122,17 +122,17 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
         !page_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "screens/settings.akdesign")
+            .any(|u| u.module_path == "screens/settings.akd")
     );
     assert!(
         page_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "screens/profile.akdesign")
+            .any(|u| u.module_path == "screens/profile.akd")
     );
 
     let profile_write = writes
-        .get("screens/profile.akdesign")
+        .get("screens/profile.akd")
         .expect("new profile screen");
     assert_eq!(profile_write.precondition, FilePrecondition::Absent);
 
@@ -202,7 +202,7 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
 
     // Missing existing digest for modified module must fail validation.
     let mut incomplete_digests = digests.clone();
-    incomplete_digests.remove("screens/home.akdesign");
+    incomplete_digests.remove("screens/home.akd");
     let err = sync_back(&edited, &project, &incomplete_digests, &formatter)
         .expect_err("missing digest must fail");
     assert!(matches!(err, DesignError::Validation(_)));
@@ -261,9 +261,9 @@ fn sync_back_rejects_post_merge_invariant_violations() {
     // 4. Duplicate NodeId across modules (direct validator check).
     let mut dup_modules = project.modules.clone();
     let dup_node =
-        dup_modules["screens/home.akdesign"].document.nodes[&NodeId::new("screen.home")].clone();
+        dup_modules["screens/home.akd"].document.nodes[&NodeId::new("screen.home")].clone();
     dup_modules
-        .get_mut("screens/settings.akdesign")
+        .get_mut("screens/settings.akd")
         .expect("settings mod")
         .document
         .nodes
@@ -327,17 +327,16 @@ fn sync_back_cross_screen_reparenting_migrates_subtree_cleanly() {
         .collect();
 
     let home_mod: ParsedModule =
-        serde_json::from_slice(&writes["screens/home.akdesign"].contents).expect("parse home");
+        serde_json::from_slice(&writes["screens/home.akd"].contents).expect("parse home");
     let settings_mod: ParsedModule =
-        serde_json::from_slice(&writes["screens/settings.akdesign"].contents)
-            .expect("parse settings");
+        serde_json::from_slice(&writes["screens/settings.akd"].contents).expect("parse settings");
 
     assert!(!home_mod.document.nodes.contains_key(&hero_id));
     assert!(
         !home_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "screens/settings.akdesign")
+            .any(|u| u.module_path == "screens/settings.akd")
     );
 
     assert!(settings_mod.document.nodes.contains_key(&hero_id));
@@ -357,19 +356,19 @@ fn sync_back_cross_screen_reparenting_migrates_subtree_cleanly() {
         !settings_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "screens/home.akdesign")
+            .any(|u| u.module_path == "screens/home.akd")
     );
     assert!(
         settings_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "components/primary-button.akdesign")
+            .any(|u| u.module_path == "components/primary-button.akd")
     );
     assert!(
         settings_mod
             .uses
             .iter()
-            .any(|u| u.module_path == "tokens/tokens.akdesign")
+            .any(|u| u.module_path == "tokens/tokens.akd")
     );
     assert_eq!(
         settings_mod.document.nodes[&NodeId::new("screen.home.hero.btn")].component_id,
@@ -378,10 +377,10 @@ fn sync_back_cross_screen_reparenting_migrates_subtree_cleanly() {
 
     project
         .modules
-        .insert("screens/home.akdesign".to_owned(), home_mod);
+        .insert("screens/home.akd".to_owned(), home_mod);
     project
         .modules
-        .insert("screens/settings.akdesign".to_owned(), settings_mod);
+        .insert("screens/settings.akd".to_owned(), settings_mod);
     validate_merged_modules(&project.modules).expect("reparented project valid");
 }
 

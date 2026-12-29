@@ -31,10 +31,11 @@ use crate::lang::formatter::{
 };
 use crate::lang::lexer::{Token, TokenKind, lex_with_limits};
 use crate::limits::DesignLimits;
+use crate::source_path::strip_source_ext;
 
 use self::primitives::{is_node_keyword, parse_node_keyword, token_desc};
 
-/// Parses `.akdesign` source text into a normalized [`ParsedModule`] using [`DesignLimits::default`].
+/// Parses `.akd` source text into a normalized [`ParsedModule`] using [`DesignLimits::default`].
 ///
 /// `file` is recorded on `ParsedModule::rel_path`, source spans, and parse diagnostics.
 ///
@@ -50,7 +51,7 @@ pub fn parse_source(
     parse_source_with_limits(source, file, mode, &DesignLimits::default())
 }
 
-/// Parses `.akdesign` source text into a normalized [`ParsedModule`] under `limits` clamped to hard ceilings.
+/// Parses `.akd` source text into a normalized [`ParsedModule`] under `limits` clamped to hard ceilings.
 ///
 /// In [`ParseMode::Strict`], every page and node must specify a unique dot-kebab-case `id`.
 /// In [`ParseMode::DraftAssignIds`] and [`ParseMode::LosslessImport`], omitted IDs are synthesized
@@ -592,7 +593,7 @@ impl<'a> Parser<'a> {
 
 fn derive_alias_from_path(path: &str) -> String {
     let base = path.rsplit('/').next().unwrap_or(path);
-    let stem = base.strip_suffix(".akdesign").unwrap_or(base);
+    let stem = strip_source_ext(base).unwrap_or(base);
     if stem.is_empty() {
         "mod".to_owned()
     } else {

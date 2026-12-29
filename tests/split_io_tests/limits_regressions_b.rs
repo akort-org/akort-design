@@ -76,11 +76,11 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
         .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
         .collect();
 
-    let app_src = std::str::from_utf8(by_path["pages/app.akdesign"]).expect("app utf8");
-    let lib_src = std::str::from_utf8(by_path["pages/library.akdesign"]).expect("lib utf8");
-    assert!(app_src.contains("use \"components/button.akdesign\" as ref_button"));
+    let app_src = std::str::from_utf8(by_path["pages/app.akd"]).expect("app utf8");
+    let lib_src = std::str::from_utf8(by_path["pages/library.akd"]).expect("lib utf8");
+    assert!(app_src.contains("use \"components/button.akd\" as ref_button"));
     assert!(app_src.contains("component=\"ref_button.comp.btn\""));
-    assert!(lib_src.contains("use \"components/button.akdesign\" as button"));
+    assert!(lib_src.contains("use \"components/button.akd\" as button"));
     assert!(lib_src.contains("component=\"button.comp.btn\""));
 
     let temp = TempDir::new().expect("tempdir");
@@ -150,12 +150,11 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
         std::fs::write(&full, &write.contents).expect("write synced");
     }
 
-    let app_after = std::fs::read_to_string(temp.path().join("pages/app.akdesign")).expect("app");
-    let lib_after =
-        std::fs::read_to_string(temp.path().join("pages/library.akdesign")).expect("lib");
-    assert!(app_after.contains("use \"components/button.akdesign\" as button"));
+    let app_after = std::fs::read_to_string(temp.path().join("pages/app.akd")).expect("app");
+    let lib_after = std::fs::read_to_string(temp.path().join("pages/library.akd")).expect("lib");
+    assert!(app_after.contains("use \"components/button.akd\" as button"));
     assert!(app_after.contains("component=\"button.comp.btn\""));
-    assert!(lib_after.contains("use \"components/button.akdesign\" as ref_button"));
+    assert!(lib_after.contains("use \"components/button.akd\" as ref_button"));
     assert!(lib_after.contains("component=\"ref_button.comp.btn\""));
 
     let reloaded_graph = load_project_graph(
@@ -177,7 +176,7 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
             .contains(&NodeId::new("comp.btn"))
     );
 
-    // Regression: owned component named `RefCard` (`components/ref-card.akdesign`) and
+    // Regression: owned component named `RefCard` (`components/ref-card.akd`) and
     // component ID `brand.primary` alongside an unrelated `brand` token import survive sync_back.
     let mut ref_card_doc = AkDesignDocument {
         name: "RefCard Brand Test".to_owned(),
@@ -257,7 +256,7 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
         rc_linked.document.pages[0]
             .root_children
             .contains(&NodeId::new("brand.primary")),
-        "owned components/ref-card.akdesign must remain in page root_children"
+        "owned components/ref-card.akd must remain in page root_children"
     );
 
     let mut rc_project = SplitProject {
@@ -270,10 +269,10 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
         preservation: rc_graph.preservation.clone(),
         assets: AssetStore::new(),
     };
-    // Simulate an unrelated `brand` token alias on pages/app.akdesign before sync_back.
-    if let Some(app_mod) = rc_project.modules.get_mut("pages/app.akdesign") {
+    // Simulate an unrelated `brand` token alias on pages/app.akd before sync_back.
+    if let Some(app_mod) = rc_project.modules.get_mut("pages/app.akd") {
         for u in &mut app_mod.uses {
-            if u.module_path == "tokens/tokens.akdesign" {
+            if u.module_path == "tokens/tokens.akd" {
                 u.alias = "brand".to_owned();
             }
         }
@@ -290,8 +289,8 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
     let rc_app_write = rc_sync
         .writes
         .iter()
-        .find(|w| w.rel_path == "pages/app.akdesign")
-        .expect("updated pages/app.akdesign");
+        .find(|w| w.rel_path == "pages/app.akd")
+        .expect("updated pages/app.akd");
     let rc_app_text = std::str::from_utf8(&rc_app_write.contents).expect("utf8");
     assert!(
         rc_app_text.contains("component=\"ref-card.brand.primary\""),
@@ -405,7 +404,7 @@ fn f33_sync_back_reparses_figma_wire_ids_losslessly() {
     let home_write = sync_plan
         .writes
         .iter()
-        .find(|w| w.rel_path == "screens/home.akdesign")
+        .find(|w| w.rel_path == "screens/home.akd")
         .expect("updated home screen");
     let home_src = std::str::from_utf8(&home_write.contents).expect("home utf8");
     assert!(home_src.contains("id=\"1:2\""));
@@ -681,7 +680,7 @@ fn sync_back_with_limits_enforces_custom_limits() {
         ok_plan
             .writes
             .iter()
-            .any(|w| w.rel_path == "screens/home.akdesign")
+            .any(|w| w.rel_path == "screens/home.akd")
     );
 }
 

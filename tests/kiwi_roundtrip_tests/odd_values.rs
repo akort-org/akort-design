@@ -30,7 +30,7 @@ fn round_trip(source: &[u8]) -> Vec<CapabilityDiagnostic> {
         let (report, entry) = if split {
             (engine.split_import("in.fig"), "akdesign.toml")
         } else {
-            (engine.import("in.fig", "doc"), "doc.akdesign")
+            (engine.import("in.fig", "doc"), "doc.akd")
         };
         said.extend(report.expect("import").diagnostics);
         let built = engine.compile_to_fig_reported(entry, None, None);
@@ -161,13 +161,13 @@ fn an_instance_of_a_deleted_component_fails_the_build() {
     std::fs::write(dir.path().join("in.fig"), &source).expect("write");
     let engine = DesignEngine::new(dir.path()).expect("engine");
     engine.import("in.fig", "doc").expect("import");
-    let path = dir.path().join("doc.akdesign");
+    let path = dir.path().join("doc.akd");
     let body = std::fs::read_to_string(&path).expect("read");
     let kept = body.lines().filter(|line| !line.contains("component \""));
     let kept: Vec<_> = kept.collect();
     assert_eq!(kept.len() + 1, body.lines().count(), "{body}");
     std::fs::write(&path, kept.join("\n")).expect("write");
-    let error = engine.compile_to_fig_reported("doc.akdesign", None, None);
+    let error = engine.compile_to_fig_reported("doc.akd", None, None);
     let error = error.expect_err("the component is gone").to_string();
     assert!(error.contains("unresolved component `1:10`"), "{error}");
 }

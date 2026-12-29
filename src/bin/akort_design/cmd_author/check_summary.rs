@@ -111,12 +111,12 @@ mod tests {
     #[test]
     fn the_command_keeps_the_global_flags_and_quotes_paths() {
         assert_eq!(
-            lint_command(None, false, "a.akdesign"),
-            "akort-design lint a.akdesign"
+            lint_command(None, false, "a.akd"),
+            "akort-design lint a.akd"
         );
         assert_eq!(
-            lint_command(Some("my dir"), true, "it's.akdesign"),
-            "akort-design --root 'my dir' --large-file lint 'it'\\''s.akdesign'"
+            lint_command(Some("my dir"), true, "it's.akd"),
+            "akort-design --root 'my dir' --large-file lint 'it'\\''s.akd'"
         );
     }
 }

@@ -16,7 +16,7 @@ pub enum ErrorCode {
     InvalidParams,
     /// Relative path escaped the workspace jail, used forbidden syntax, or traversed a symlink.
     PathOutsideRoot,
-    /// Lexing or parsing `.akdesign` or manifest input failed.
+    /// Lexing or parsing `.akd` or manifest input failed.
     ParseError,
     /// Referenced file, page, node, style, or token does not exist.
     NotFound,

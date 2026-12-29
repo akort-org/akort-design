@@ -49,7 +49,7 @@ impl DesignEngine {
         import_fig_source_with_budget_and_limits(FigImportSource::File(&section), budget, limits)
     }
 
-    /// Imports a workspace `.fig` file into a single `.akdesign` file (`{out_stem}.akdesign`), sidecar, and assets via an atomic transaction.
+    /// Imports a workspace `.fig` file into a single `.akd` file (`{out_stem}.akd`, or `out_stem` itself if it ends in `.akd` or `.akdesign`), sidecar, and assets via an atomic transaction.
     ///
     /// # Errors
     /// Returns [`DesignError::PathOutsideRoot`], [`DesignError::NotFound`], [`DesignError::Codec`], [`DesignError::LimitExceeded`], [`DesignError::Merge`] on concurrent edits, or transaction commit errors.
@@ -659,7 +659,7 @@ impl DesignEngine {
         Ok((plan, commit))
     }
 
-    /// Projects a `.fig` or `.akdesign` workspace file to validated inspector v1 JSON under `opts`.
+    /// Projects a `.fig` or `.akd` workspace file to validated inspector v1 JSON under `opts`.
     ///
     /// # Errors
     /// Returns [`DesignError::Validation`] if no projectable artboards exist or schema validation fails, [`DesignError::LimitExceeded`], or load/compile/layout errors.

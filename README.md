@@ -1,6 +1,6 @@
 # akort-design
 
-Standalone pure-Rust headless UI design engine, `.akdesign` DSL compiler, lossless binary `.fig` importer/exporter, deterministic GPU (`wgpu`/WGSL) and CPU rasterizer + SVG renderer, linter, visual/structural diff engine, Git VCS toolkit, and read-only Figma-compatible MCP server.
+Standalone pure-Rust headless UI design engine, `.akd` DSL compiler, lossless binary `.fig` importer/exporter, deterministic GPU (`wgpu`/WGSL) and CPU rasterizer + SVG renderer, linter, visual/structural diff engine, Git VCS toolkit, and read-only Figma-compatible MCP server.
 
 ## Figma Render Parity (`v1.2.0`)
 
@@ -24,18 +24,18 @@ Measured strictly at **`--threshold 0 --no-ignore-aa`** (exact straight-RGBA byt
 
 ### Newer Figma Effects (`v1.2.0`)
 
-All newer Figma effect payloads survive `.fig ↔ .akdesign` import and compilation losslessly. Every unsupported or approximate case emits an explicit structured diagnostic (no silent fallbacks):
+All newer Figma effect payloads survive `.fig ↔ .akd` import and compilation losslessly. Every unsupported or approximate case emits an explicit structured diagnostic (no silent fallbacks):
 
 - **Rendered:** Liquid Glass on rounded rectangles, ellipses, stars, and free shapes; variable-width strokes with their caps; wavering/dynamic strokes (`mt19937` PRNG seeded from `strokeSeed`); upright and rotated progressive blurs; strokes of a different width per side on rounded rectangles; and Noise and Texture, which `v1.1.0` skipped.
 - **Rendered with a warning:** Figma's grain depends on the graphics card that draws it. Noise and Texture reproduce the grain of an RTX 4090 on every backend and report `NoiseEffectApproximated`. Strong glass reflections, bevels on free shapes, round caps on curved width profiles, and progressive blurs above `256` px at `1×` are not proven against Figma and report `GlassEffectApproximated`, `VariableStrokeWidthApproximated`, or `ProgressiveBlurApproximated`.
 
-### Lossless `.fig ↔ .akdesign` Round-Tripping
+### Lossless `.fig ↔ .akd` Round-Tripping
 
-Under `--large-file` (`100,000` nodes / `256 MB`), **5 of 6** full real-world kits round-trip `.fig → .akdesign → .fig` with identical nodes: Material 3 (`91,485` nodes), DashStack (`40,920`), Umcode (`10,765`), SDS (`9,676`), and Vesuvite (`2,915`). IBM Carbon v11 (`187,757` nodes) exceeds the `100,000`-node cap.
+Under `--large-file` (`100,000` nodes / `256 MB`), **5 of 6** full real-world kits round-trip `.fig → .akd → .fig` with identical nodes: Material 3 (`91,485` nodes), DashStack (`40,920`), Umcode (`10,765`), SDS (`9,676`), and Vesuvite (`2,915`). IBM Carbon v11 (`187,757` nodes) exceeds the `100,000`-node cap.
 
 ## Capabilities
 
-- **`.akdesign` native format:** Static, design-only declarative syntax (zero scripting, expressions, or control flow) with semantic IDs, design tokens, multi-mode theme overlays, and Code Connect mappings.
+- **`.akd` native format:** Static, design-only declarative syntax (zero scripting, expressions, or control flow) with semantic IDs, design tokens, multi-mode theme overlays, and Code Connect mappings. Older `.akdesign` files stay accepted everywhere; the manifest is `akdesign.toml`.
 - **`.fig` Kiwi binary codec:** Deterministic pure-Rust reader and writer (`flate2` `rust_backend` + `ruzstd`, SHA-1 image asset hashing) that opens directly in Figma.
 - **Unified DisplayList + GPU / CPU / SVG renderers:** Single `DisplayList` recorded once and replayed across `wgpu`/WGSL GPU (`67M px` per-image cap), pure-Rust CPU (`33.5M px` cap), and SVG backends. Supports `--rounding <export|plugin>` (Figma desktop Export vs plugin `exportAsync`), `--blur-kernel <tent|gaussian>`, and `--dither <on|off>`.
 - **Modular project layout:** Enforces acyclic folder-DAG rules (`tokens/`, `themes/`, `components/`, `screens/`, `pages/`, `preservation/`, `assets/`) inside a root-scoped `JailedFs` workspace jail.
@@ -159,17 +159,17 @@ design "Status Card" version=1 {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join("akort-design-readme-demo");
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("card.akdesign"), SOURCE)?;
+    std::fs::write(dir.join("card.akd"), SOURCE)?;
 
     let engine = DesignEngine::new(&dir)?;
-    let fig = engine.compile_to_fig("card.akdesign", None, None)?;
+    let fig = engine.compile_to_fig("card.akd", None, None)?;
     let req = RenderRequest {
         backend: RenderBackend::Cpu,
         scale: 1.0,
         ..RenderRequest::default()
     };
-    let png = engine.render("card.akdesign", Some("card"), &req)?;
-    let svg = engine.export_svg("card.akdesign", Some("card"), None, None)?;
+    let png = engine.render("card.akd", Some("card"), &req)?;
+    let svg = engine.export_svg("card.akd", Some("card"), None, None)?;
 
     println!(
         "fig={} bytes, png={}x{} ({} bytes), svg={} bytes",
@@ -204,7 +204,7 @@ API documentation is published at [docs.rs/akort-design](https://docs.rs/akort-d
 # Build from source (Rust edition 2024, MSRV 1.100.1)
 cargo build --release --locked
 
-# Render a .fig or .akdesign node to PNG (GPU with automatic CPU fallback)
+# Render a .fig or .akd node to PNG (GPU with automatic CPU fallback)
 akort-design render design.fig --node 1:2 --scale 2 --backend auto -o screen.png
 
 # Load extra font directories (ahead of OPENPENCIL_FONT_DIRS) and pick an emoji font
@@ -213,13 +213,13 @@ akort-design render design.fig --node 1:2 --font-dir ./fonts --emoji noto -o scr
 # Batch-render multiple nodes while loading the file and GPU once
 akort-design render design.fig --node 1:2 --node 1:3 -o out/
 
-# Import a .fig into a modular .akdesign project and build it back
+# Import a .fig into a modular .akd project and build it back
 # (creating a split project also ensures <project>/.gitignore ignores .akort/)
 akort-design import design.fig --split -o ./my-design --large-file
 akort-design build ./my-design -o rebuilt.fig --large-file
 
 # Inspect what lies at a point of a rendered picture
-akort-design inspect-at card.akdesign --node card --x 32 --y 24 --depth all --out insp
+akort-design inspect-at card.akd --node card --x 32 --y 24 --depth all --out insp
 
 # Exact byte-for-byte visual diff between two versions
 akort-design diff base.fig head.fig --node 1:2 --visual --threshold 0 --no-ignore-aa
@@ -278,14 +278,14 @@ akort-design inspect-at <file> --x <f32> --y <f32> [--node ID] [--depth N|all] [
     [--set K=V] [--viewport WxH] [--no-cache] [-o|--out DIR] [--json]
 ```
 
-Running against `card.akdesign` (a `240×100` `Card` artboard containing `text "Ready" id="card.title"`):
+Running against `card.akd` (a `240×100` `Card` artboard containing `text "Ready" id="card.title"`):
 
 ```console
-$ akort-design inspect-at card.akdesign --node card --x 32 --y 24 --depth all --backend cpu --out insp
+$ akort-design inspect-at card.akd --node card --x 32 --y 24 --depth all --backend cpu --out insp
 pixel (32, 24) point (32, 24) #dbdee2ff | 240x100 @1x | backend cpu | cache stored
 context: insp/context.png (49x49 at 8,0)
 [0] Text "Ready" id=card.title occ=card/card.title
-  source: card.akdesign:3:5
+  source: card.akd:3:5
   world: [16, 16, 71, 38]  local: [0, 0, 55, 22]
   opacity: 1  blend: PassThrough
   fills: #f8fafcff
@@ -293,7 +293,7 @@ context: insp/context.png (49x49 at 8,0)
   ancestors: Canvas "Page 1" > Frame "Card"
   element: insp/element_0.png (53x18 at 17,20)
 [1] Frame "Card" id=card
-  source: card.akdesign:2:3
+  source: card.akd:2:3
   world: [0, 0, 240, 100]  local: [0, 0, 240, 100]
   opacity: 1  blend: PassThrough
   fills: #0f172aff
@@ -321,7 +321,8 @@ Typed edits are represented by `EditOp` (`MoveNode`, `ResizeNode`, `SetFill`, `S
 - **Breaking change for library users:** `RenderRequest` and `RenderResult` have a new public field `list_cache` (`ListCacheMode` and `ListCacheStatus`); `RenderRequest` also has `emoji`, `DesignEngineConfig` has `font_dirs` and `emoji`, and `RasterOptions` has `emoji` and `font_dirs`. Existing struct literals of these three must name the new fields or end in `..Default::default()`, and `RenderResult` struct literals must provide an explicit `list_cache: ListCacheStatus::...` field.
 - **Added:** Persistent display-list cache (`.akort/design-cache/dl/`, `render --no-cache`, `list_cache` status reporting); `inspect-at` CLI command and `DesignEngine::inspect_at` API; typed source edits (`EditOp`, `patch_source`, `DesignEngine::apply_edits`) and narrow live display-list patching (`patch_display_list`, `LivePatch`); `--font-dir` and `--emoji`.
 - **Rendering:** Noise and Texture are drawn, glass works on any outline, and strokes, progressive blurs, and image or gradient shadows are closer to Figma, so pictures of designs with these effects change. The cache key covers the emoji source, the font directories, and the fonts themselves.
-- **Changed:** Creating a split project (`import --split` writing a first `akdesign.toml`) now creates `<design-root>/.gitignore` with `.akort/`, or appends `.akort/` while preserving existing bytes intact. Existing rules are read with Git's glob rules: a file that already ignores `.akort/` stays as it is, and so does one whose last matching rule re-includes it with `!`, which is reported as `ProjectGitignoreNotUpdated`. `DisplayListCacheStale` prints as `note:` in the CLI. The root `.gitignore` no longer counts against the file and size limits of a project. Files that a commit replaces keep their permissions. A valid `.akdesign` now also renders where `.akort/design-cache` cannot be written; v1.1.0 failed there.
+- **Source files are `.akd` now:** `import` and `sync-back` write `.akd` files (`pages/home.akd`, `card.akd.fig-envelope.json`), while `.akdesign` files are read as before and may be mixed with them. `import --out card.akdesign` still writes that name. `card.akd` and `card.akdesign` in one directory, or their two envelopes, are an error. The manifest stays `akdesign.toml`. Run `akort-design vcs install-git-drivers` again so that Git also uses the drivers for `*.akd`.
+- **Changed:** Creating a split project (`import --split` writing a first `akdesign.toml`) now creates `<design-root>/.gitignore` with `.akort/`, or appends `.akort/` while preserving existing bytes intact. Existing rules are read with Git's glob rules: a file that already ignores `.akort/` stays as it is, and so does one whose last matching rule re-includes it with `!`, which is reported as `ProjectGitignoreNotUpdated`. `DisplayListCacheStale` prints as `note:` in the CLI. The root `.gitignore` no longer counts against the file and size limits of a project. Files that a commit replaces keep their permissions. A valid `.akd` now also renders where `.akort/design-cache` cannot be written; v1.1.0 failed there.
 
 ## Engineering & Security Guarantees
 
@@ -337,7 +338,7 @@ Typed edits are represented by `EditOp` (`MoveNode`, `ResizeNode`, `SetFill`, `S
 
 ## Repository Layout
 
-- `src/ir/`, `src/lang/`, `src/linker/`, `src/split_io/` — Typed IR, `.akdesign` parser/formatter, project linker, and modular project I/O.
+- `src/ir/`, `src/lang/`, `src/linker/`, `src/split_io/` — Typed IR, `.akd` parser/formatter, project linker, and modular project I/O.
 - `src/kiwi/` — Lossless Figma Kiwi binary schema decoder/encoder and `.fig` archive compiler.
 - `src/layout/`, `src/scene/`, `src/text_icons/`, `src/variables/` — Taffy layout engine, scene graph & component instance resolution, Cosmic Text shaping & bundled Lucide icons, and multi-mode variables.
 - `src/raster/` — Shared `DisplayList`, exact Figma color/blur/glass/stroke math (`src/raster/exact/`), `wgpu`/WGSL GPU backend (`src/raster/gpu/`), pure-Rust CPU backend (`src/raster/cpu/`), and SVG exporter.

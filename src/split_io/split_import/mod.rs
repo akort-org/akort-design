@@ -7,8 +7,11 @@ use crate::ir::{
     ProjectManifest,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
+use crate::linker::single_file_sidecar_path;
+use crate::source_path::{SOURCE_EXT, is_source_path};
 use crate::split_io::{
-    check_source_size_with_limit, disambiguate_filename, serialize_fig_envelope_sidecar,
+    TOKENS_MODULE, check_source_size_with_limit, disambiguate_filename,
+    serialize_fig_envelope_sidecar,
 };
 use crate::traits::DesignFormatter;
 
@@ -45,6 +48,7 @@ pub struct BudgetedEditPlan {
     pub guard: ReservationHandle,
 }
 
+/// `stem` may end in `.akd` or `.akd`, which then names the source; without one it becomes `.akd`.
 pub fn plan_single_file_import(
     stem: &str,
     doc: &AkDesignDocument,
@@ -95,6 +99,11 @@ pub fn plan_single_file_import_with_budget(
     let clamped = limits.clamped_to_hard_ceilings();
     let limits = &clamped;
     validate_file_stem(stem)?;
+    let source = if is_source_path(stem) {
+        stem.to_owned()
+    } else {
+        format!("{stem}{SOURCE_EXT}")
+    };
     let _summary = validate_document_budgets_with_limits(doc, limits)?;
 
     let formatted = formatter.format(doc);
@@ -105,16 +114,15 @@ pub fn plan_single_file_import_with_budget(
     )?;
 
     let mut planned = PlannedWrites::new(existing_digests, limits, budget);
-    planned.push_planned_write(format!("{stem}.akdesign"), formatted.into_bytes())?;
+    planned.push_planned_write(source.clone(), formatted.into_bytes())?;
+    let envelope = single_file_sidecar_path(&source);
+    // Without an envelope of its own the source would take up that of its twin.
+    planned.ensure_free_of_twin(&envelope)?;
 
     if let Some(preserved) = doc.preserved.as_deref() {
         let (sidecar_bytes, sidecar_reservation) =
             serialize_fig_envelope_sidecar(preserved, doc, budget)?;
-        planned.push_reserved_write(
-            format!("{stem}.akdesign.fig-envelope.json"),
-            sidecar_bytes,
-            sidecar_reservation,
-        )?;
+        planned.push_reserved_write(envelope, sidecar_bytes, sidecar_reservation)?;
     }
 
     planned.append_asset_writes(assets, doc.preserved.as_deref())?;
@@ -125,7 +133,7 @@ pub fn plan_single_file_import_with_budget(
 
     Ok(BudgetedEditPlan {
         plan: EditPlan {
-            description: format!("single-file import `{stem}.akdesign`"),
+            description: format!("single-file import `{source}`"),
             writes,
             deletes: Vec::new(),
         },
@@ -189,7 +197,7 @@ pub fn split_import_with_budget(
 
     let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
     if has_tokens {
-        let tokens_path = "tokens/tokens.akdesign".to_owned();
+        let tokens_path = TOKENS_MODULE.to_owned();
         let mut module = new_parsed_module(
             ModuleKind::Token,
             tokens_path.clone(),
@@ -268,7 +276,7 @@ pub fn split_import_with_budget(
             page.name.as_str()
         };
         let kebab = disambiguate_filename(label, &mut used_page_names);
-        let rel_path = format!("pages/{kebab}.akdesign");
+        let rel_path = format!("pages/{kebab}{SOURCE_EXT}");
         page_paths.push(rel_path.clone());
         page_id_to_path.insert(page.id.clone(), rel_path.clone());
         let mut module = new_parsed_module(
@@ -290,7 +298,7 @@ pub fn split_import_with_budget(
         .collect();
 
     if !unclaimed_ids.is_empty() && page_paths.is_empty() {
-        let fallback_path = "pages/main.akdesign".to_owned();
+        let fallback_path = format!("pages/main{SOURCE_EXT}");
         let fallback_page = PageMeta {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
@@ -574,7 +582,7 @@ fn extract_root_modules(
             root_node.name.as_str()
         };
         let kebab = disambiguate_filename(label, &mut used_names);
-        let rel_path = format!("{dir}/{kebab}.akdesign");
+        let rel_path = format!("{dir}/{kebab}{SOURCE_EXT}");
         let subtree_ids = collect_subtree_ids(doc, &root_id, &state.claimed, max_ast_depth)?;
         let mut mod_nodes = BTreeMap::new();
         for id in subtree_ids {

@@ -215,7 +215,7 @@ fn the_reduced_image_of_a_paint_survives_a_project_as_text() {
         let (report, entry) = if split {
             (engine.split_import("in.fig"), "akdesign.toml")
         } else {
-            (engine.import("in.fig", "doc"), "doc.akdesign")
+            (engine.import("in.fig", "doc"), "doc.akd")
         };
         report.unwrap();
         let path = engine
@@ -246,13 +246,13 @@ fn a_project_imported_without_its_reduced_images_says_so() {
         let engine = DesignEngine::new(dir.path()).unwrap();
         engine.import("in.fig", "doc").unwrap();
         if is_old {
-            let envelope = path("doc.akdesign.fig-envelope.json");
+            let envelope = path("doc.akd.fig-envelope.json");
             let text = std::fs::read_to_string(&envelope).unwrap();
             let start = text.find("\"image_thumbnails\"").unwrap();
             let end = start + text[start..].find("},").unwrap() + 2;
             std::fs::write(&envelope, [&text[..start], &text[end..]].concat()).unwrap();
         }
-        let found = engine.compile_to_fig_reported("doc.akdesign", None, None);
+        let found = engine.compile_to_fig_reported("doc.akd", None, None);
         let found = found.unwrap().1.into_iter();
         let mut found = found.filter(|found| found.code == "ReducedImagesNotImported");
         found.next().map(|found| found.message)

@@ -445,7 +445,7 @@ pub(crate) fn import_and_build(
     let fp = pstr(fig);
     let entry = match layout {
         Layout::Single => {
-            let e = format!("{suite}.akdesign");
+            let e = format!("{suite}.akd");
             let os = pstr(&dir.join(&e));
             run_akort(
                 &["import", &fp, "-o", &os],

@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::lang::formatter::{escape_str, fmt_f32, format_color};
 
-/// A single typed edit to an `.akdesign` document or source file.
+/// A single typed edit to an `.akd` document or source file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EditOp {
     MoveNode {
@@ -121,7 +121,7 @@ pub struct TextChange {
     pub inserted: String,
 }
 
-/// Result of attempting to patch `.akdesign` source text.
+/// Result of attempting to patch `.akd` source text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourcePatch {
     Patched {

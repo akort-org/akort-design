@@ -39,6 +39,9 @@ use super::{
 
 mod capture;
 
+/// The render worked without the cache of compiled files, and the display-list cache was not asked for.
+const DIAG_FIG_CACHE_UNAVAILABLE: &str = "CompiledFigCacheUnavailable";
+
 pub(super) use capture::EntryCaptureError;
 use capture::{CapturedFrame, EntryMeta, EntryTap};
 
@@ -807,7 +810,14 @@ fn report_unkept(plan: StorePlan, reason: &str) -> (ListCacheStatus, Vec<Capabil
     let message =
         format!("the compiled `.fig` could not be kept in `{DESIGN_CACHE_DIR}`: {reason}");
     let (prior, unavailable) = match plan {
-        StorePlan::Off => (None, cache_unavailable_diag(message)),
+        StorePlan::Off => {
+            let diag = CapabilityDiagnostic {
+                code: DIAG_FIG_CACHE_UNAVAILABLE.to_owned(),
+                node_id: None,
+                message,
+            };
+            return (ListCacheStatus::Off, vec![diag]);
+        }
         StorePlan::SkipUnavailable(mut diag) => {
             diag.message = format!("{}; {message}", diag.message);
             (None, diag)

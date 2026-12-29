@@ -1,16 +1,20 @@
 //! Renders whose compiled `.fig` cannot be kept: same limits, same memory and same status as with a writable folder.
 
+use std::fs;
 use std::path::Path;
 
 use akort_design::engine::{
-    DesignEngine, DesignEngineConfig, ListCacheMode, RenderRequest, RenderResult,
+    DesignEngine, DesignEngineConfig, ListCacheMode, ListCacheStatus, RenderRequest, RenderResult,
 };
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::limits::DesignLimits;
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use tempfile::TempDir;
 
-use crate::common::{add_asset, brief, picture_difference, write_file};
+use crate::common::{add_asset, brief, engine, off, picture_difference, write_file};
+
+const LIST_UNAVAILABLE: &str = "DisplayListCacheUnavailable";
+const FIG_UNAVAILABLE: &str = "CompiledFigCacheUnavailable";
 
 /// A file in place of the cache folder also stops a user who may write everywhere.
 fn block_cache(root: &Path) {
@@ -82,6 +86,13 @@ fn render_with(
         .render("app.akdesign", Some("card"), &req)
 }
 
+fn cache_codes(res: &RenderResult) -> Vec<&str> {
+    let codes = res.output.diagnostics.iter().map(|d| d.code.as_str());
+    codes
+        .filter(|code| [LIST_UNAVAILABLE, FIG_UNAVAILABLE].contains(code))
+        .collect()
+}
+
 /// Renders the same design with a writable and a blocked cache folder.
 fn both(
     make: fn() -> TempDir,
@@ -134,4 +145,38 @@ fn images_that_are_not_drawn_need_no_more_memory_without_a_cache_folder() {
         .map(|res| res.expect("render under 5,000,000 bytes"));
     assert!(kept.artifact.bytes_len > 2_000_000, "the images are in it");
     assert_eq!(picture_difference(&kept, &unkept), Vec::<&str>::new());
+}
+
+#[test]
+fn a_render_with_the_cache_off_says_off_and_reports_the_compiled_file_on_its_own() {
+    let dir = small_design();
+    block_cache(dir.path());
+    let engine = engine(dir.path());
+    let req = RenderRequest::default();
+    let no_cache = engine
+        .render("app.akdesign", Some("card"), &off(&req))
+        .expect("off");
+    let own_budget = engine
+        .render_with_budget(
+            "app.akdesign",
+            Some("card"),
+            &req,
+            &RequestMemoryBudget::default(),
+        )
+        .expect("own budget");
+    for (label, res) in [("off", &no_cache), ("own budget", &own_budget)] {
+        assert_eq!(res.list_cache, ListCacheStatus::Off, "{label}");
+        assert_eq!(cache_codes(res), [FIG_UNAVAILABLE], "{label}");
+    }
+
+    let cached = engine
+        .render("app.akdesign", Some("card"), &req)
+        .expect("cache on");
+    assert_eq!(cached.list_cache, ListCacheStatus::Unavailable);
+    assert_eq!(cache_codes(&cached), [LIST_UNAVAILABLE]);
+    assert!(
+        fs::metadata(dir.path().join(".akort/design-cache"))
+            .expect("blocker")
+            .is_file()
+    );
 }

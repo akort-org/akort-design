@@ -80,8 +80,8 @@ fn the_picture_is_the_same_wherever_the_file_lies_and_the_diagnostic_names_each_
         for (mode, status, code) in [
             (
                 ListCacheMode::Off,
-                ListCacheStatus::Unavailable,
-                "DisplayListCacheUnavailable",
+                ListCacheStatus::Off,
+                "CompiledFigCacheUnavailable",
             ),
             (
                 ListCacheMode::ReadWrite,

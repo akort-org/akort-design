@@ -38,7 +38,9 @@ impl DesignEngine {
     ///
     /// If `.akort/design-cache` cannot take the compiled `.fig`, it is written to a file without a name in
     /// [`std::env::temp_dir`], or to memory charged to the request if that fails too, and the artifact has
-    /// an empty `path`. Limits and result stay the same.
+    /// an empty `path`. Limits and result stay the same. With the display-list cache on, the status is
+    /// [`ListCacheStatus::Unavailable`] and a `"DisplayListCacheUnavailable"` diagnostic says why; with the
+    /// cache off, it stays [`ListCacheStatus::Off`] and a `"CompiledFigCacheUnavailable"` diagnostic does.
     ///
     /// # Errors
     /// Returns [`DesignError::InvalidParams`] for non-positive/non-finite `scale` or `max_edge == Some(0)`,
@@ -57,7 +59,8 @@ impl DesignEngine {
     /// Same as [`Self::render`], charging allocations to caller-provided `budget`.
     ///
     /// Always keeps the display-list cache [`ListCacheStatus::Off`] regardless of `req.list_cache`,
-    /// because another holder of `budget` can change available memory concurrently.
+    /// because another holder of `budget` can change available memory concurrently. A compiled `.fig` that
+    /// `.akort/design-cache` cannot take is reported as `"CompiledFigCacheUnavailable"` only.
     ///
     /// # Errors
     /// Returns [`DesignError::LimitExceeded`] if `budget` exceeds [`crate::limits::MAX_PEAK_REQUEST_BYTES`]

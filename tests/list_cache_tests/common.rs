@@ -79,7 +79,9 @@ pub fn clear_entries(root: &Path) {
 pub fn without_cache_diags(diags: &[CapabilityDiagnostic]) -> Vec<CapabilityDiagnostic> {
     diags
         .iter()
-        .filter(|d| !d.code.starts_with("DisplayListCache"))
+        .filter(|d| {
+            !d.code.starts_with("DisplayListCache") && d.code != "CompiledFigCacheUnavailable"
+        })
         .cloned()
         .collect()
 }

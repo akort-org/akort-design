@@ -9,11 +9,19 @@ use akort_design::error::DesignError;
 use tempfile::TempDir;
 
 use crate::common::{
-    add_asset, brief, cache_diag_codes, engine, off, picture, picture_difference,
-    without_cache_diags, write_file,
+    add_asset, brief, engine, off, picture, picture_difference, without_cache_diags, write_file,
 };
 
 const UNAVAILABLE: &str = "DisplayListCacheUnavailable";
+const FIG_UNAVAILABLE: &str = "CompiledFigCacheUnavailable";
+
+/// Status and the only cache diagnostic of a render whose compiled file cannot be kept.
+fn unkept(mode: ListCacheMode) -> (ListCacheStatus, &'static str) {
+    match mode {
+        ListCacheMode::ReadWrite => (ListCacheStatus::Unavailable, UNAVAILABLE),
+        ListCacheMode::Off => (ListCacheStatus::Off, FIG_UNAVAILABLE),
+    }
+}
 
 #[cfg(unix)]
 struct PermGuard(Vec<(PathBuf, u32)>);
@@ -80,22 +88,30 @@ fn fig_workspace() -> TempDir {
 }
 
 fn assert_exactly_one_unavailable(diags: &[akort_design::ir::CapabilityDiagnostic], label: &str) {
+    assert_only_cache_diag(diags, UNAVAILABLE, label);
+}
+
+fn assert_only_cache_diag(
+    diags: &[akort_design::ir::CapabilityDiagnostic],
+    code: &str,
+    label: &str,
+) {
     let codes: Vec<&str> = diags
         .iter()
-        .filter(|d| d.code.starts_with("DisplayListCache"))
+        .filter(|d| d.code.starts_with("DisplayListCache") || d.code == FIG_UNAVAILABLE)
         .map(|d| d.code.as_str())
         .collect();
     assert_eq!(
         codes,
-        vec![UNAVAILABLE],
-        "{label}: expected exactly one {UNAVAILABLE}, got {:?}",
+        vec![code],
+        "{label}: expected exactly one {code}, got {:?}",
         brief(diags)
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn akdesign_read_only_folder_and_akort_without_older_compiled_file_fall_back_in_memory() {
+fn akdesign_read_only_folder_and_akort_without_older_compiled_file_render_the_same() {
     for target_kind in ["folder", "akort"] {
         let baseline_dir = akdesign_workspace_with_image_and_diag();
         let baseline_rw = engine(baseline_dir.path())
@@ -135,7 +151,8 @@ fn akdesign_read_only_folder_and_akort_without_older_compiled_file_fall_back_in_
                 let res = engine(dir.path())
                     .render("app.akdesign", Some("card"), &req)
                     .unwrap_or_else(|e| panic!("{label}: render failed: {e}"));
-                assert_eq!(res.list_cache, ListCacheStatus::Unavailable, "{label}");
+                let (status, code) = unkept(req.list_cache);
+                assert_eq!(res.list_cache, status, "{label}");
                 assert_eq!(
                     picture_difference(&baseline_rw, &res),
                     Vec::<&str>::new(),
@@ -146,7 +163,7 @@ fn akdesign_read_only_folder_and_akort_without_older_compiled_file_fall_back_in_
                     without_cache_diags(&baseline_rw.output.diagnostics),
                     "{label}: non-cache diagnostics must match writable render"
                 );
-                assert_exactly_one_unavailable(&res.output.diagnostics, &label);
+                assert_only_cache_diag(&res.output.diagnostics, code, &label);
                 assert!(
                     res.artifact.path.is_empty(),
                     "{label}: expected empty artifact path, got {:?}",
@@ -213,7 +230,7 @@ fn akdesign_read_only_with_older_compiled_file_handles_both_hit_and_miss() {
                 .expect("read-only compile-hit off");
             assert_eq!(off_res.list_cache, ListCacheStatus::Off, "hit off {call}");
             assert_eq!(picture_difference(&baseline, &off_res), Vec::<&str>::new());
-            assert!(cache_diag_codes(&off_res).is_empty());
+            assert_eq!(off_res.output.diagnostics, baseline.output.diagnostics);
             assert_eq!(off_res.artifact.path, compiled.path);
             assert!(off_res.artifact.cache_hit);
         }
@@ -257,17 +274,14 @@ fn akdesign_read_only_with_older_compiled_file_handles_both_hit_and_miss() {
                 let res = engine(dir.path())
                     .render("app.akdesign", Some("card"), &req)
                     .unwrap_or_else(|e| panic!("{label}/{call}: {e}"));
-                assert_eq!(
-                    res.list_cache,
-                    ListCacheStatus::Unavailable,
-                    "{label}/{call}"
-                );
+                let (status, code) = unkept(req.list_cache);
+                assert_eq!(res.list_cache, status, "{label}/{call}");
                 assert_eq!(picture_difference(&baseline, &res), Vec::<&str>::new());
                 assert_eq!(
                     without_cache_diags(&res.output.diagnostics),
                     without_cache_diags(&baseline.output.diagnostics)
                 );
-                assert_exactly_one_unavailable(&res.output.diagnostics, label);
+                assert_only_cache_diag(&res.output.diagnostics, code, label);
                 assert!(res.artifact.path.is_empty());
                 assert_eq!(res.artifact.sha256, baseline.artifact.sha256);
                 assert_eq!(res.artifact.bytes_len, baseline.artifact.bytes_len);
@@ -320,7 +334,7 @@ fn fig_read_only_folder_and_akort_succeed_on_first_and_second_call() {
 }
 
 #[test]
-fn akdesign_file_in_place_of_design_cache_falls_back_with_single_unavailable_diagnostic() {
+fn akdesign_file_in_place_of_design_cache_renders_with_a_single_cache_diagnostic() {
     let baseline_dir = akdesign_workspace_with_image_and_diag();
     let baseline = engine(baseline_dir.path())
         .render("app.akdesign", Some("card"), &RenderRequest::default())
@@ -341,17 +355,14 @@ fn akdesign_file_in_place_of_design_cache_falls_back_with_single_unavailable_dia
             let res = engine(dir.path())
                 .render("app.akdesign", Some("card"), &req)
                 .unwrap_or_else(|e| panic!("{label}/{call}: {e}"));
-            assert_eq!(
-                res.list_cache,
-                ListCacheStatus::Unavailable,
-                "{label}/{call}"
-            );
+            let (status, code) = unkept(mode);
+            assert_eq!(res.list_cache, status, "{label}/{call}");
             assert_eq!(picture_difference(&baseline, &res), Vec::<&str>::new());
             assert_eq!(
                 without_cache_diags(&res.output.diagnostics),
                 without_cache_diags(&baseline.output.diagnostics)
             );
-            assert_exactly_one_unavailable(&res.output.diagnostics, label);
+            assert_only_cache_diag(&res.output.diagnostics, code, label);
             assert!(res.artifact.path.is_empty());
             assert_eq!(res.artifact.sha256, baseline.artifact.sha256);
             assert_eq!(res.artifact.bytes_len, baseline.artifact.bytes_len);

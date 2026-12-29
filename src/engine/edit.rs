@@ -1,6 +1,6 @@
 //! Edits of authored source, verified by re-linking and committed to the workspace.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +8,8 @@ use crate::edit::{EditOp, EditRefusal, FillValue, OverrideEdit, SourcePatch, pat
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{DirEntryMeta, FileDigest, FileSection, WorkspaceFs};
 use crate::ir::{
-    AkDesignDocument, EditPlan, FilePrecondition, NodeId, ParseMode, PlannedFileWrite, ThemeOverlay,
+    AkDesignDocument, EditPlan, FilePrecondition, NodeId, OverrideValue, PaintKind, ParseMode,
+    PlannedFileWrite, VariableType,
 };
 use crate::lang::AkDesignParser;
 use crate::limits::{DesignLimits, HARD_MAX_PROJECT_TOTAL_BYTES, RequestMemoryBudget};
@@ -16,11 +17,15 @@ use crate::linker::{
     LinkedProject, PeekedManifestSnapshot, link_project_with_limits,
     load_project_graph_with_limits, sha256_hex,
 };
-use crate::variables::resolve::resolve_document_bindings_with_limits;
+use crate::variables::resolve::{resolve_alias_target, resolve_document_bindings_with_limits};
 
 use super::cache::deps::{Dependency, TracedFs, first_change};
 use super::load::is_fig_path;
 use super::{CommitReport, DesignEngine};
+
+mod alias_modes;
+
+use alias_modes::{MAX_ALIAS_STEPS, check_changed_aliases};
 
 /// Outcome of [`DesignEngine::apply_edits`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,11 +185,18 @@ impl DesignEngine {
             }
 
             let fs = self.fs_for_limits(&peeked.effective_limits)?;
-            let observed =
-                match relink_and_trace(&fs, file, ops, &patched_texts, &peeked, &eff_budget)? {
-                    Ok(observed) => observed,
-                    Err(reason) => return Ok(PrepareResult::Refused { op: 0, reason }),
-                };
+            let observed = match relink_and_trace(
+                &fs,
+                file,
+                ops,
+                &linked.document,
+                &patched_texts,
+                &peeked,
+                &eff_budget,
+            )? {
+                Ok(observed) => observed,
+                Err(reason) => return Ok(PrepareResult::Refused { op: 0, reason }),
+            };
 
             let unchanged_deps: Vec<Dependency> = observed
                 .into_iter()
@@ -281,6 +293,7 @@ fn relink_and_trace(
     fs: &dyn WorkspaceFs,
     file: &str,
     ops: &[EditOp],
+    before: &AkDesignDocument,
     patched_texts: &BTreeMap<String, String>,
     peeked: &PeekedManifestSnapshot,
     eff_budget: &RequestMemoryBudget,
@@ -316,73 +329,104 @@ fn relink_and_trace(
         }
         Err(err) => return Err(err),
     };
-    if let Err(err) = verify_resolved_tokens(&linked.document, ops, &peeked.effective_limits) {
-        if is_project_break_error(&err) {
-            return Ok(Err(EditRefusal::BreaksProject(err.to_string())));
-        }
-        return Err(err);
+    if let Some(reason) =
+        token_break_reason(before, &linked.document, ops, &peeked.effective_limits)?
+    {
+        return Ok(Err(EditRefusal::BreaksProject(reason)));
     }
     Ok(Ok(observed))
 }
 
-/// Resolves the patched document for every affected token collection and its modes (plus default bindings when a fill/override binds a token).
-fn verify_resolved_tokens(
-    doc: &AkDesignDocument,
+/// Says why the project resolves worse than `before` the edits; a failure that was there already is no reason.
+fn token_break_reason(
+    before: &AkDesignDocument,
+    after: &AkDesignDocument,
     ops: &[EditOp],
     limits: &DesignLimits,
-) -> DesignResult<()> {
-    let mut affected: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    let mut binds_token = false;
+) -> DesignResult<Option<String>> {
+    let writes_token = ops.iter().any(|op| matches!(op, EditOp::SetToken { .. }));
+    let binds_token = ops.iter().any(|op| op_binds_token(op).is_some());
+    if !writes_token && !binds_token {
+        return Ok(None);
+    }
+    if writes_token && let Err(reason) = check_changed_aliases(before, after, MAX_ALIAS_STEPS) {
+        return Ok(Some(reason));
+    }
     for op in ops {
-        match op {
-            EditOp::SetToken {
-                collection, mode, ..
-            } => {
-                let modes = affected.entry(collection.as_str()).or_default();
-                if let Some(m) = mode {
-                    modes.insert(m.clone());
-                }
-            }
-            EditOp::SetFill {
-                value: FillValue::Token(_),
-                ..
-            }
-            | EditOp::SetOverride {
-                value: OverrideEdit::Fill(FillValue::Token(_)),
-                ..
-            } => {
-                binds_token = true;
-            }
-            _ => {}
+        if let Some((node, value)) = op_binds_token(op)
+            && let Some(reason) = unusable_fill_token(after, node, value)
+        {
+            return Ok(Some(reason));
         }
     }
-    if affected.is_empty() && !binds_token {
-        return Ok(());
+    match resolve_document_bindings_with_limits(after, None, limits) {
+        Ok(_) => Ok(None),
+        Err(err) if is_project_break_error(&err) => {
+            let resolved_before = resolve_document_bindings_with_limits(before, None, limits);
+            Ok(resolved_before.is_ok().then(|| err.to_string()))
+        }
+        Err(err) => Err(err),
     }
+}
 
-    resolve_document_bindings_with_limits(doc, None, limits)?;
-    for (col_name, mut modes) in affected {
-        let Some(col) = doc.collections.get(col_name) else {
-            continue;
-        };
-        for m in &col.modes {
-            modes.insert(m.name.clone());
-        }
-        for var in col.variables.values() {
-            for m in var.values_by_mode.keys() {
-                modes.insert(m.clone());
-            }
-        }
-        modes.remove(&col.default_mode);
-        for mode_name in modes {
-            let overlay = ThemeOverlay {
-                active_modes: BTreeMap::from([(col_name.to_owned(), mode_name)]),
-                ..ThemeOverlay::default()
-            };
-            resolve_document_bindings_with_limits(doc, Some(&overlay), limits)?;
-        }
+/// The node and the fill that `op` binds to a token.
+fn op_binds_token(op: &EditOp) -> Option<(&NodeId, BoundFill<'_>)> {
+    match op {
+        EditOp::SetFill {
+            node,
+            index,
+            value: FillValue::Token(_),
+        } => Some((node, BoundFill::Own(*index))),
+        EditOp::SetOverride {
+            instance,
+            target_path,
+            value: OverrideEdit::Fill(FillValue::Token(_)),
+        } => Some((instance, BoundFill::Override(target_path))),
+        _ => None,
     }
-    Ok(())
+}
+
+enum BoundFill<'a> {
+    Own(usize),
+    Override(&'a str),
+}
+
+/// Reads the token from the linked node, where the linker has already replaced module aliases.
+fn unusable_fill_token(
+    doc: &AkDesignDocument,
+    node: &NodeId,
+    fill: BoundFill<'_>,
+) -> Option<String> {
+    let rec = doc.nodes.get(node)?;
+    let paint = match fill {
+        BoundFill::Own(index) => rec.fills.get(index)?,
+        BoundFill::Override(path) => {
+            let mut overrides = rec.instance_overrides.iter().rev();
+            overrides.find_map(|ov| match &ov.value {
+                OverrideValue::Fills(paints) if ov.target_path == path => paints.first(),
+                _ => None,
+            })?
+        }
+    };
+    let PaintKind::Solid {
+        token_ref: Some(token),
+        ..
+    } = &paint.kind
+    else {
+        return None;
+    };
+    let (collection, name) = match resolve_alias_target(doc, "", token) {
+        Ok(found) => found,
+        Err(err) => return Some(err.to_string()),
+    };
+    let var_type = doc
+        .collections
+        .get(&collection)?
+        .variables
+        .get(&name)?
+        .var_type;
+    (var_type != VariableType::Color)
+        .then(|| format!("token `{collection}.{name}` must resolve to Color, got {var_type:?}"))
 }
 
 fn is_project_break_error(err: &DesignError) -> bool {

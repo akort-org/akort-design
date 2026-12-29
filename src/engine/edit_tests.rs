@@ -290,8 +290,16 @@ fn incomplete_dependency_trace_stops_edit_with_reason() {
     };
     let patched = BTreeMap::new();
 
-    let err = relink_and_trace(&bad_fs, "akdesign.toml", &[], &patched, &peeked, &budget)
-        .expect_err("incomplete trace must fail loudly");
+    let err = relink_and_trace(
+        &bad_fs,
+        "akdesign.toml",
+        &[],
+        &AkDesignDocument::default(),
+        &patched,
+        &peeked,
+        &budget,
+    )
+    .expect_err("incomplete trace must fail loudly");
 
     assert!(
         matches!(&err, DesignError::Merge(msg) if msg.contains("conflicting observations") && msg.contains("preservation/fig-envelope.json")),

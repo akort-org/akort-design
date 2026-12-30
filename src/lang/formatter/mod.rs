@@ -5,6 +5,7 @@ mod guides;
 mod module;
 mod nodes;
 mod stroke_looks;
+pub(crate) mod token_refs;
 mod tokens_styles;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod documentation;
+mod faded_refs;
+mod faded_refs_errors;
 mod formatter;
 mod guides;
 mod internal_components_syntax;

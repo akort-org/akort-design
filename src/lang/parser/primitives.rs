@@ -6,6 +6,7 @@ use crate::ir::{
 use crate::lang::lexer::{Token, TokenKind};
 
 use super::Parser;
+use super::color_refs::explain_faded;
 
 static EOF_TOKEN: Token = Token {
     kind: TokenKind::Eof,
@@ -299,7 +300,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(TokenKind::RParen, "`)`")?;
                 Ok(ColorRgba::new(r, g, b, a))
             }
-            _ => Err(self.error_at(
+            _ => Err(self.diagnostic(
                 &tok,
                 format!("expected color, found `{}`", token_desc(&tok.kind)),
                 Some("use #rgb, #rgba, #rrggbb, #rrggbbaa, or rgba(r, g, b, a)"),
@@ -479,12 +480,22 @@ impl<'a> Parser<'a> {
         message: impl Into<String>,
         hint: Option<&str>,
     ) -> DesignError {
+        self.diagnostic(tok, explain_faded(&tok.kind, message.into()), hint)
+    }
+
+    /// An error whose message stands as it is, also at a faded reference.
+    pub(super) fn diagnostic(
+        &self,
+        tok: &Token,
+        message: String,
+        hint: Option<&str>,
+    ) -> DesignError {
         DesignError::Parse(Box::new(ParseDiagnostic {
             file: self.file.clone(),
             line: tok.line,
             col: tok.col,
             span: (tok.start_byte, tok.end_byte),
-            message: message.into(),
+            message,
             hint: hint.map(ToOwned::to_owned),
         }))
     }

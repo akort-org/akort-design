@@ -1,4 +1,5 @@
 mod alias_modes;
+mod faded_refs;
 mod generated_sources;
 mod live;
 mod source_patch;

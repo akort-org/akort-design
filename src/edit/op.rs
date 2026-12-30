@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     BlendMode, ColorRgba, NodeId, OverrideValue, Paint, PaintKind, VariableType, VariableValue,
-    normalize_f32,
+    authored_ref, normalize_f32, split_ref,
 };
+use crate::lang::formatter::token_refs::color_ref_text;
 use crate::lang::formatter::{escape_str, fmt_f32, format_color};
 
 /// A single typed edit to an `.akd` document or source file.
@@ -104,7 +105,9 @@ impl fmt::Display for EditRefusal {
             Self::SizedByLayout => f.write_str("node size is controlled by layout (fill or hug)"),
             Self::NoSolidFill => f.write_str("fill is absent or not a plain solid color"),
             Self::TextHasSpans => f.write_str("text node has styled spans"),
-            Self::BoundToToken { token } => write!(f, "value is bound to token `{token}`"),
+            Self::BoundToToken { token } => {
+                write!(f, "value is bound to token `{}`", authored_ref(token))
+            }
             Self::SeveralDeclarations { files } => {
                 write!(f, "token has several declarations: {}", files.join(", "))
             }
@@ -165,9 +168,10 @@ pub(super) fn validate_color(c: ColorRgba) -> Result<(), EditRefusal> {
 pub(super) fn validate_fill_value(value: &FillValue) -> Result<(), EditRefusal> {
     match value {
         FillValue::Color(c) => validate_color(*c),
-        FillValue::Token(tok) if is_valid_ref_name(tok) => Ok(()),
+        FillValue::Token(tok) if color_ref_text(tok).is_some() => Ok(()),
         FillValue::Token(tok) => Err(EditRefusal::InvalidValue(format!(
-            "invalid token reference `{tok}`"
+            "invalid token reference `{}`",
+            authored_ref(tok)
         ))),
     }
 }
@@ -194,6 +198,14 @@ pub(super) fn validate_token_value(
                 return Err(EditRefusal::InvalidValue(
                     "alias collection and name must not be empty".to_owned(),
                 ));
+            }
+            let (_, alpha) =
+                split_ref(name).map_err(|error| EditRefusal::InvalidValue(error.to_string()))?;
+            if alpha.is_some() && var_type != VariableType::Color {
+                return Err(EditRefusal::InvalidValue(format!(
+                    "unexpected alpha in `{}`; `/alpha` works only on colours",
+                    authored_ref(name)
+                )));
             }
             Ok(())
         }
@@ -284,7 +296,7 @@ pub(super) fn override_edit_to_value(edit: &OverrideEdit) -> OverrideValue {
 pub(super) fn format_fill_value(value: &FillValue) -> String {
     match value {
         FillValue::Color(c) => format_color(*c),
-        FillValue::Token(tok) => format!("${tok}"),
+        FillValue::Token(tok) => authored_ref(tok),
     }
 }
 
@@ -305,8 +317,10 @@ pub(super) fn format_variable_value(value: &VariableValue, current_collection: &
         VariableValue::String(s) => format!("\"{}\"", escape_str(s)),
         VariableValue::Boolean(b) => if *b { "true" } else { "false" }.to_owned(),
         VariableValue::Alias { collection, name } => {
-            if collection == current_collection && is_valid_ref_name(name) {
-                format!("${name}")
+            if collection == current_collection
+                && let Some(reference) = color_ref_text(name)
+            {
+                reference
             } else {
                 format!(
                     "alias(\"{}\", \"{}\")",
@@ -330,14 +344,6 @@ pub(super) fn format_ident_or_string(s: &str) -> String {
     } else {
         format!("\"{}\"", escape_str(s))
     }
-}
-
-pub(super) fn is_valid_ref_name(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('.')
-        && !s.ends_with('.')
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
 pub(super) fn apply_raw_edits(

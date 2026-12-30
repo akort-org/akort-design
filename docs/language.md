@@ -121,7 +121,7 @@ keyword "Name" id="kebab.id" key=value ... { children and directives }
 The name and the body are both optional. Later siblings are drawn on top of earlier ones.
 
 ### Page
-`page "Name" id="page.home" bg=#f5f5f5 { ... }`. A page takes `id` and `bg` (aliases `background`, `fill`), which must be a literal color, and contains only nodes. If you don't declare a `page`, top-level nodes go on an implicit "Page 1".
+`page "Name" id="page.home" bg=#f5f5f5 { ... }`. A page takes `id` and `bg` (aliases `background`, `fill`), which is a color or a color token such as `$bg.page`, and contains only nodes. `bg-token="..."` names a token that `$` can't spell. If you don't declare a `page`, top-level nodes go on an implicit "Page 1".
 
 ### Node keywords
 | Keyword | Description | The string after it is |

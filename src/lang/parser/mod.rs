@@ -1,3 +1,4 @@
+mod color_refs;
 mod documentation;
 mod effect_words;
 mod export_presets;

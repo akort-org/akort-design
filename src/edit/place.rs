@@ -128,5 +128,6 @@ pub(super) fn keep_tokens_apart(source: &str, edits: &mut [TextChange]) {
 
 fn runs_together(left: Option<char>, right: Option<char>) -> bool {
     let in_word = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.');
-    left.is_some_and(in_word) && right.is_some_and(in_word)
+    // The alpha of `$blue/20%` runs up to the next blank.
+    left.is_some_and(|ch| in_word(ch) || ch == '%') && right.is_some_and(in_word)
 }

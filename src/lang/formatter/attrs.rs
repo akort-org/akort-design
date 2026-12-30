@@ -21,6 +21,7 @@ use super::guides::{format_layout_guide, format_ruler};
 use super::module::{
     format_auto_layout_attrs, format_matrix, format_size_attrs, format_transform_attrs,
 };
+use super::token_refs::{color_ref_text, write_color_attr};
 use super::tokens_styles::{format_link, format_text_style_attrs};
 use super::{
     escape_str, fmt_align, fmt_blend_mode, fmt_constraint_axis, fmt_f32, fmt_image_scale_mode,
@@ -214,8 +215,8 @@ pub(super) fn format_node_body_directives(
         out.push_str("bind ");
         write_ident_or_string(out, field);
         out.push_str(" = ");
-        if is_valid_ref_name(token) {
-            let _ = writeln!(out, "${token}");
+        if let Some(reference) = color_ref_text(token) {
+            let _ = writeln!(out, "{reference}");
         } else {
             let _ = writeln!(out, "\"{}\"", escape_str(token));
         }
@@ -251,7 +252,7 @@ pub(super) fn inline_solid_paint(paint: &Paint) -> Option<String> {
         PaintKind::Solid {
             color,
             token_ref: Some(tok),
-        } if *color == ColorRgba::default() && is_valid_ref_name(tok) => Some(format!("${tok}")),
+        } if *color == ColorRgba::default() => color_ref_text(tok),
         PaintKind::Solid {
             color,
             token_ref: None,
@@ -270,8 +271,8 @@ pub(super) fn format_fill_directive(out: &mut String, paint: &Paint, indent: usi
 fn format_paint_body(out: &mut String, paint: &Paint) {
     match &paint.kind {
         PaintKind::Solid { color, token_ref } => match token_ref {
-            Some(tok) if is_valid_ref_name(tok) => {
-                let _ = write!(out, "${tok}");
+            Some(tok) if let Some(reference) = color_ref_text(tok) => {
+                out.push_str(&reference);
                 if *color != ColorRgba::default() {
                     let _ = write!(out, " color={}", format_color(*color));
                 }
@@ -432,10 +433,8 @@ fn format_gradient_paint(
         if i > 0 {
             out.push_str(", ");
         }
-        if let Some(tok) = &stop.token_ref
-            && is_valid_ref_name(tok)
-        {
-            let _ = write!(out, "${tok}");
+        if let Some(reference) = stop.token_ref.as_deref().and_then(color_ref_text) {
+            out.push_str(&reference);
             if stop.color != ColorRgba::default() {
                 let _ = write!(out, " {}", format_color(stop.color));
             }
@@ -537,6 +536,7 @@ fn format_effect_in_words(
 
 pub(super) fn format_effect_directive(out: &mut String, effect: &Effect, indent: usize) {
     push_indent(out, indent);
+    let token = effect.color_token.as_deref();
     match &effect.kind {
         EffectKind::DropShadow {
             color,
@@ -548,13 +548,14 @@ pub(super) fn format_effect_directive(out: &mut String, effect: &Effect, indent:
         } => {
             let _ = write!(
                 out,
-                "shadow x={} y={} blur={} spread={} color={}",
+                "shadow x={} y={} blur={} spread={}",
                 fmt_f32(*offset_x),
                 fmt_f32(*offset_y),
                 fmt_f32(*radius),
-                fmt_f32(*spread),
-                format_color(*color)
+                fmt_f32(*spread)
             );
+            let shown = (token.is_none() || *color != ColorRgba::default()).then_some(*color);
+            write_color_attr(out, "color", shown, token);
             if *show_shadow_behind_node {
                 out.push_str(" behind=true");
             }
@@ -568,13 +569,14 @@ pub(super) fn format_effect_directive(out: &mut String, effect: &Effect, indent:
         } => {
             let _ = write!(
                 out,
-                "inner-shadow x={} y={} blur={} spread={} color={}",
+                "inner-shadow x={} y={} blur={} spread={}",
                 fmt_f32(*offset_x),
                 fmt_f32(*offset_y),
                 fmt_f32(*radius),
-                fmt_f32(*spread),
-                format_color(*color)
+                fmt_f32(*spread)
             );
+            let shown = (token.is_none() || *color != ColorRgba::default()).then_some(*color);
+            write_color_attr(out, "color", shown, token);
         }
         EffectKind::LayerBlur { radius } => {
             let _ = write!(out, "blur {}", fmt_f32(*radius));
